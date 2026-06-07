@@ -1,0 +1,538 @@
+// =============================================================================
+// CnCoder Models - 模型路由器
+// =============================================================================
+// 智能模型路由：根据任务复杂度自动选择最优模型。
+//
+// 路由策略：
+//   简单任务 → 快速廉价模型（Haiku / GPT-5-mini）
+//   中等任务 → 平衡模型（Sonnet / GPT-5）
+//   复杂任务 → 最强模型（Opus / GPT-5.4）
+//   探索任务 → 轻量模型（Haiku）
+//   用户可手动指定模型，覆盖自动路由
+// =============================================================================
+
+use crate::error::ModelResult;
+use crate::provider::ModelProvider;
+use crate::types::{ChatRequest, ChatResponse, ChatStreamChunk};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+// =============================================================================
+// 任务复杂度级别
+// =============================================================================
+
+/// 任务复杂度级别
+///
+/// 用于模型路由决策。根据用户输入的特征自动判断任务复杂度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TaskComplexity {
+    /// 简单任务：代码补全、语法检查、单行修改
+    Simple,
+    /// 中等任务：代码重构、Bug修复、单文件修改
+    Medium,
+    /// 复杂任务：架构设计、大型重构、跨模块改动
+    Complex,
+    /// 探索任务：文件搜索、代码分析、信息收集
+    Exploration,
+}
+
+impl TaskComplexity {
+    /// 根据用户输入的内容自动判断任务复杂度
+    ///
+    /// 判断规则：
+    /// - 包含"架构"、"设计"、"重构"等关键词 → Complex
+    /// - 包含"搜索"、"查找"、"分析"、"探索"等关键词 → Exploration
+    /// - 短消息 (< 50 字符) → Simple
+    /// - 默认 → Medium
+    pub fn from_user_input(input: &str) -> Self {
+        let input_lower = input.to_lowercase();
+
+        // 复杂任务关键词
+        let complex_keywords = [
+            "架构", "设计", "重构", "重写", "迁移", "architecture",
+            "design", "refactor", "rewrite", "migrate", "overhaul",
+        ];
+        if complex_keywords.iter().any(|k| input_lower.contains(k)) {
+            return Self::Complex;
+        }
+
+        // 探索任务关键词
+        let exploration_keywords = [
+            "搜索", "查找", "探索", "分析", "查看", "检查",
+            "search", "find", "explore", "analyze", "check", "look",
+        ];
+        if exploration_keywords.iter().any(|k| input_lower.contains(k)) {
+            return Self::Exploration;
+        }
+
+        // 简单任务：短消息（中文信息密度高，阈值适当降低）
+        if input.chars().count() < 20 {
+            return Self::Simple;
+        }
+
+        // 默认中等
+        Self::Medium
+    }
+}
+
+// =============================================================================
+// 路由配置
+// =============================================================================
+
+/// 模型路由配置
+#[derive(Debug, Clone)]
+pub struct RouterConfig {
+    /// 简单任务使用的模型
+    pub simple_model: String,
+    /// 中等任务使用的模型
+    pub medium_model: String,
+    /// 复杂任务使用的模型
+    pub complex_model: String,
+    /// 探索任务使用的模型
+    pub exploration_model: String,
+    /// 用户手动指定的模型（覆盖自动路由）
+    pub user_override: Option<String>,
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            simple_model: "gpt-5-mini".to_string(),
+            medium_model: "gpt-5".to_string(),
+            complex_model: "gpt-5.4".to_string(),
+            exploration_model: "gpt-5-mini".to_string(),
+            user_override: None,
+        }
+    }
+}
+
+impl RouterConfig {
+    /// 创建适用于 Anthropic 模型的配置
+    pub fn anthropic() -> Self {
+        Self {
+            simple_model: "claude-haiku-4-20250514".to_string(),
+            medium_model: "claude-sonnet-4-20250514".to_string(),
+            complex_model: "claude-opus-4-20250514".to_string(),
+            exploration_model: "claude-haiku-4-20250514".to_string(),
+            user_override: None,
+        }
+    }
+}
+
+// =============================================================================
+// 模型路由器
+// =============================================================================
+
+/// 模型路由器
+///
+/// 管理多个模型提供商，根据任务复杂度自动选择最优模型。
+///
+/// # 使用示例
+///
+/// ```ignore
+/// let mut router = ModelRouter::new();
+/// router.add_provider("openai", openai_provider).await?;
+/// router.add_provider("anthropic", anthropic_provider).await?;
+///
+/// // 自动路由
+/// let (provider_name, model) = router.route("重构用户认证模块")?;
+/// ```
+pub struct ModelRouter {
+    /// 已注册的提供商（名称 → 提供商）
+    providers: HashMap<String, Arc<dyn ModelProvider>>,
+
+    /// 默认提供商名称
+    default_provider: Option<String>,
+
+    /// 路由配置
+    config: RouterConfig,
+
+    /// 提供商对应的路由配置
+    provider_configs: HashMap<String, RouterConfig>,
+}
+
+impl ModelRouter {
+    /// 创建新的模型路由器
+    pub fn new() -> Self {
+        Self {
+            providers: HashMap::new(),
+            default_provider: None,
+            config: RouterConfig::default(),
+            provider_configs: HashMap::new(),
+        }
+    }
+
+    /// 添加模型提供商
+    pub fn add_provider(
+        &mut self,
+        name: impl Into<String>,
+        provider: Arc<dyn ModelProvider>,
+        config: Option<RouterConfig>,
+    ) {
+        let name = name.into();
+        if self.default_provider.is_none() {
+            self.default_provider = Some(name.clone());
+        }
+        if let Some(cfg) = config {
+            self.provider_configs.insert(name.clone(), cfg);
+        }
+        self.providers.insert(name, provider);
+    }
+
+    /// 设置默认提供商
+    pub fn set_default_provider(&mut self, name: impl Into<String>) {
+        self.default_provider = Some(name.into());
+    }
+
+    /// 获取默认提供商
+    pub fn default_provider_name(&self) -> Option<&str> {
+        self.default_provider.as_deref()
+    }
+
+    /// 获取提供商数量
+    pub fn provider_count(&self) -> usize {
+        self.providers.len()
+    }
+
+    /// 用户手动指定模型（覆盖自动路由）
+    pub fn set_user_override(&mut self, model: Option<String>) {
+        self.config.user_override = model;
+    }
+
+    /// 自动路由：根据任务复杂度选择最优模型
+    ///
+    /// # 参数
+    /// - `user_input`: 用户输入，用于判断任务复杂度
+    ///
+    /// # 返回
+    /// - `(provider_name, model_name)`: 选中的提供商名称和模型名称
+    pub fn route(&self, user_input: &str) -> ModelResult<(String, String)> {
+        // 如果用户手动指定了模型，直接使用
+        if let Some(ref user_model) = self.config.user_override {
+            let provider_name = self
+                .default_provider
+                .as_ref()
+                .ok_or_else(|| crate::error::ModelError::ApiError("没有注册任何模型提供商".to_string()))?;
+            return Ok((provider_name.clone(), user_model.clone()));
+        }
+
+        // 判断任务复杂度
+        let complexity = TaskComplexity::from_user_input(user_input);
+
+        // 根据复杂度选择模型
+        let model = match complexity {
+            TaskComplexity::Simple => &self.config.simple_model,
+            TaskComplexity::Medium => &self.config.medium_model,
+            TaskComplexity::Complex => &self.config.complex_model,
+            TaskComplexity::Exploration => &self.config.exploration_model,
+        };
+
+        let provider_name = self
+            .default_provider
+            .as_ref()
+            .ok_or_else(|| crate::error::ModelError::ApiError("没有注册任何模型提供商".to_string()))?;
+
+        tracing::info!(
+            "模型路由: 任务复杂度={:?}, 提供商={}, 模型={}",
+            complexity,
+            provider_name,
+            model
+        );
+
+        Ok((provider_name.clone(), model.clone()))
+    }
+
+    /// 获取指定提供商的引用
+    pub fn get_provider(&self, name: &str) -> Option<&Arc<dyn ModelProvider>> {
+        self.providers.get(name)
+    }
+
+    /// 列出所有注册的提供商
+    pub fn list_providers(&self) -> Vec<&str> {
+        self.providers.keys().map(|s| s.as_str()).collect()
+    }
+
+    /// 获取指定提供商支持的模型列表
+    pub fn list_models(&self, provider_name: &str) -> Option<&[String]> {
+        self.providers
+            .get(provider_name)
+            .map(|p| p.config().available_models.as_slice())
+    }
+
+    /// 路由并执行推理
+    ///
+    /// 根据用户输入自动选择模型，然后调用对应 provider 的 chat 方法。
+    /// 这是 ModelRouter 的核心便捷方法，将路由决策和推理调用合二为一。
+    ///
+    /// # 参数
+    /// - `user_input`: 用户输入，用于判断任务复杂度并选择模型
+    /// - `request`: 推理请求（model 字段会被路由结果覆盖）
+    ///
+    /// # 返回
+    /// 模型的推理响应
+    pub async fn route_and_chat(
+        &self,
+        user_input: &str,
+        mut request: ChatRequest,
+    ) -> ModelResult<ChatResponse> {
+        let (provider_name, model_name) = self.route(user_input)?;
+        let provider = self.providers.get(&provider_name)
+            .ok_or_else(|| crate::error::ModelError::ApiError(format!("提供商 {} 未注册", provider_name)))?;
+
+        // 设置请求中的模型为路由选择的模型
+        request.model = model_name;
+
+        tracing::info!(
+            "路由推理: 提供商={}, 模型={}",
+            provider_name,
+            request.model
+        );
+
+        provider.chat(request).await
+    }
+
+    /// 路由并执行流式推理
+    ///
+    /// 根据用户输入自动选择模型，然后调用对应 provider 的 chat_stream 方法。
+    /// 返回可以动态分发的 Stream，适用于需要实时展示输出的场景。
+    ///
+    /// # 参数
+    /// - `user_input`: 用户输入，用于判断任务复杂度并选择模型
+    /// - `request`: 推理请求（model 字段会被路由结果覆盖）
+    ///
+    /// # 返回
+    /// 流式响应的 Stream
+    pub async fn route_and_chat_stream(
+        &self,
+        user_input: &str,
+        mut request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>> {
+        let (provider_name, model_name) = self.route(user_input)?;
+        let provider = self.providers.get(&provider_name)
+            .ok_or_else(|| crate::error::ModelError::ApiError(format!("提供商 {} 未注册", provider_name)))?;
+
+        // 设置请求中的模型为路由选择的模型
+        request.model = model_name;
+
+        tracing::info!(
+            "路由流式推理: 提供商={}, 模型={}",
+            provider_name,
+            request.model
+        );
+
+        provider.chat_stream(request).await
+    }
+
+    /// 获取路由决策信息（不执行推理）
+    ///
+    /// 返回路由选择的提供商名称和模型名称，供调用方显示路由信息。
+    pub fn route_info(&self, user_input: &str) -> ModelResult<(String, String)> {
+        self.route(user_input)
+    }
+}
+
+impl Default for ModelRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ModelResult;
+    use crate::provider::{ModelProvider, ProviderConfig, ProviderType};
+    use crate::types::{ChatMessage, ChatRequest, ChatResponse, Choice, Usage};
+
+    /// 测试用的 Mock 模型提供商
+    struct MockProvider {
+        config: ProviderConfig,
+        response: ChatResponse,
+    }
+
+    impl MockProvider {
+        fn new(model: &str, response_text: &str) -> Self {
+            Self {
+                config: ProviderConfig::openai("mock-key"),
+                response: ChatResponse {
+                    id: "mock-id".to_string(),
+                    model: model.to_string(),
+                    choices: vec![Choice {
+                        index: 0,
+                        message: ChatMessage::assistant(response_text),
+                        finish_reason: "stop".to_string(),
+                    }],
+                    usage: Usage {
+                        prompt_tokens: 10,
+                        completion_tokens: 20,
+                        total_tokens: 30,
+                    },
+                    thinking: None,
+                },
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for MockProvider {
+        async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+            Ok(self.response.clone())
+        }
+
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    #[test]
+    fn test_task_complexity_simple() {
+        let complexity = TaskComplexity::from_user_input("hello");
+        assert_eq!(complexity, TaskComplexity::Simple);
+    }
+
+    #[test]
+    fn test_task_complexity_complex() {
+        let complexity = TaskComplexity::from_user_input("帮我重构用户认证模块的架构");
+        assert_eq!(complexity, TaskComplexity::Complex);
+    }
+
+    #[test]
+    fn test_task_complexity_exploration() {
+        let complexity = TaskComplexity::from_user_input("搜索项目中所有的API端点");
+        assert_eq!(complexity, TaskComplexity::Exploration);
+    }
+
+    #[test]
+    fn test_task_complexity_medium() {
+        let complexity = TaskComplexity::from_user_input(
+            "修复登录页面的按钮样式问题，用户反馈按钮在移动端显示不正常",
+        );
+        assert_eq!(complexity, TaskComplexity::Medium);
+    }
+
+    #[test]
+    fn test_router_config_default() {
+        let config = RouterConfig::default();
+        assert_eq!(config.simple_model, "gpt-5-mini");
+        assert_eq!(config.complex_model, "gpt-5.4");
+    }
+
+    #[test]
+    fn test_router_config_anthropic() {
+        let config = RouterConfig::anthropic();
+        assert_eq!(config.simple_model, "claude-haiku-4-20250514");
+        assert_eq!(config.complex_model, "claude-opus-4-20250514");
+    }
+
+    #[test]
+    fn test_router_new_empty() {
+        let router = ModelRouter::new();
+        assert_eq!(router.provider_count(), 0);
+        assert!(router.default_provider_name().is_none());
+    }
+
+    #[test]
+    fn test_router_add_provider() {
+        let mut router = ModelRouter::new();
+        let provider = MockProvider::new("gpt-5", "你好");
+        router.add_provider("openai", Arc::new(provider), None);
+        assert_eq!(router.provider_count(), 1);
+        assert_eq!(router.default_provider_name(), Some("openai"));
+    }
+
+    #[test]
+    fn test_router_list_providers() {
+        let mut router = ModelRouter::new();
+        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5", "你好")), None);
+        router.add_provider("anthropic", Arc::new(MockProvider::new("claude-sonnet-4-20250514", "你好")), None);
+
+        let providers = router.list_providers();
+        assert_eq!(providers.len(), 2);
+    }
+
+    #[test]
+    fn test_route_simple_task() {
+        let mut router = ModelRouter::new();
+        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5-mini", "你好")), None);
+
+        let (provider, model) = router.route("hi").unwrap();
+        assert_eq!(provider, "openai");
+        assert_eq!(model, "gpt-5-mini"); // 简单任务 → simple_model
+    }
+
+    #[test]
+    fn test_route_complex_task() {
+        let mut router = ModelRouter::new();
+        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5.4", "你好")), None);
+
+        let (provider, model) = router.route("帮我重构整个系统架构").unwrap();
+        assert_eq!(provider, "openai");
+        assert_eq!(model, "gpt-5.4"); // 复杂任务 → complex_model
+    }
+
+    #[test]
+    fn test_route_user_override() {
+        let mut router = ModelRouter::new();
+        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5", "你好")), None);
+        router.set_user_override(Some("o4".to_string()));
+
+        let (_, model) = router.route("帮我重构整个系统架构").unwrap();
+        assert_eq!(model, "o4"); // 用户覆盖优先
+    }
+
+    #[test]
+    fn test_route_no_provider_error() {
+        let router = ModelRouter::new();
+        let result = router.route("hello");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_route_and_chat() {
+        let mut router = ModelRouter::new();
+        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5-mini", "简单回复")), None);
+
+        let request = ChatRequest::new("any", vec![ChatMessage::user("hi")]);
+        let response = router.route_and_chat("hi", request).await.unwrap();
+
+        assert_eq!(response.choices.len(), 1);
+        assert_eq!(response.choices[0].message.content, "简单回复");
+    }
+
+    #[tokio::test]
+    async fn test_route_and_chat_no_provider() {
+        let router = ModelRouter::new();
+        let request = ChatRequest::new("any", vec![ChatMessage::user("hi")]);
+        let result = router.route_and_chat("hi", request).await;
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_route_info() {
+        let mut router = ModelRouter::new();
+        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5", "你好")), None);
+
+        let (provider, model) = router.route_info("帮我重构架构").unwrap();
+        assert_eq!(provider, "openai");
+        assert_eq!(model, "gpt-5.4"); // 复杂任务
+    }
+
+    #[test]
+    fn test_set_default_provider() {
+        let mut router = ModelRouter::new();
+        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5", "你好")), None);
+        router.add_provider("anthropic", Arc::new(MockProvider::new("claude-sonnet-4-20250514", "你好")), None);
+
+        assert_eq!(router.default_provider_name(), Some("openai"));
+        router.set_default_provider("anthropic");
+        assert_eq!(router.default_provider_name(), Some("anthropic"));
+    }
+}

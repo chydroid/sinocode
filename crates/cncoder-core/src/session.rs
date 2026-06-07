@@ -1,0 +1,570 @@
+// =============================================================================
+// CnCoder Core - 会话管理
+// =============================================================================
+// 会话管理负责：
+// 1. 会话生命周期管理：创建、保存、恢复
+// 2. 会话状态持久化：保存到本地磁盘
+// 3. 会话分支：支持从任意点创建分支探索不同方案
+// 4. Undo/Redo：支持操作级别的撤销和重做
+// =============================================================================
+
+use crate::agent::{AgentLoop, AgentLoopConfig, AgentState};
+use crate::context::{ContextManager, TokenBudget};
+use crate::error::{CoreError, CoreResult};
+use cncoder_models::provider::ModelProvider;
+use cncoder_tools::executor::ToolExecutor;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tracing::info;
+use uuid::Uuid;
+
+// =============================================================================
+// 会话标识符
+// =============================================================================
+
+/// 唯一的会话 ID
+///
+/// 使用 UUID v4 确保全局唯一性。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionId(pub Uuid);
+
+impl SessionId {
+    /// 生成新的会话 ID
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl Default for SessionId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// =============================================================================
+// 会话状态
+// =============================================================================
+
+/// 会话的当前状态
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionStatus {
+    /// 新建会话，尚未开始
+    New,
+    /// Agent 正在运行
+    Running,
+    /// 正在等待用户输入
+    WaitingForUser,
+    /// 正在等待用户审批
+    WaitingForApproval,
+    /// 会话已暂停
+    Paused,
+    /// 会话已完成
+    Completed,
+    /// 会话因错误终止
+    Error,
+}
+
+impl SessionStatus {
+    /// 是否为活跃状态（正在处理）
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Running | Self::WaitingForUser | Self::WaitingForApproval)
+    }
+}
+
+// =============================================================================
+// 会话配置
+// =============================================================================
+
+/// 会话配置
+///
+/// 每个会话都有独立的配置，可以通过用户覆盖全局配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionConfig {
+    /// Agent Loop 配置
+    pub agent_config: AgentLoopConfig,
+
+    /// 上下文窗口容量（tokens）
+    pub context_window: usize,
+
+    /// 是否启用 Plan Mode（只读探索，不修改文件）
+    pub plan_mode: bool,
+
+    /// 是否自动批准低风险操作
+    pub auto_approve_low_risk: bool,
+
+    /// 项目根目录
+    pub root_path: Option<String>,
+
+    /// 工作目录（相对根目录）
+    pub working_dir: Option<String>,
+
+    /// 是否持久化会话
+    pub persist: bool,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            agent_config: AgentLoopConfig::default(),
+            context_window: 200_000,
+            plan_mode: false,
+            auto_approve_low_risk: true,
+            root_path: None,
+            working_dir: None,
+            persist: true,
+        }
+    }
+}
+
+// =============================================================================
+// 会话快照
+// =============================================================================
+
+/// 会话快照
+///
+/// 保存某个时间点的完整会话状态，用于分支创建和撤销。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    /// 快照 ID
+    pub id: Uuid,
+
+    /// 创建时间
+    pub created_at: DateTime<Utc>,
+
+    /// Agent 状态
+    pub agent_state: AgentState,
+
+    /// 上下文管理器状态
+    pub context_summary: String,
+
+    /// 用户消息历史
+    pub user_messages: Vec<String>,
+
+    /// 最后用户输入
+    pub last_user_input: Option<String>,
+}
+
+// =============================================================================
+// 会话实体
+// =============================================================================
+
+/// 会话
+///
+/// 表示一个完整的 CnCoder 会话，包含：
+/// - ID、创建时间、更新时间
+/// - Agent Loop 状态
+/// - 上下文管理器
+/// - 配置
+/// - 快照历史（用于 undo/redo 和分支）
+pub struct Session {
+    /// 会话 ID
+    id: SessionId,
+
+    /// 创建时间
+    created_at: DateTime<Utc>,
+
+    /// 最后更新时间
+    updated_at: DateTime<Utc>,
+
+    /// 当前状态
+    status: SessionStatus,
+
+    /// 配置
+    config: SessionConfig,
+
+    /// Agent Loop
+    agent_loop: AgentLoop,
+
+    /// 上下文管理器
+    context: ContextManager,
+
+    /// 标题（从第一条用户消息提取）
+    title: Option<String>,
+
+    /// 快照历史，用于 undo/redo
+    snapshots: Vec<SessionSnapshot>,
+
+    /// 当前快照索引（用于 undo/redo）
+    snapshot_index: usize,
+}
+
+impl Session {
+    /// 创建新会话
+    ///
+    /// # 参数
+    /// - `config`: 会话配置，如果为 None 则使用默认配置
+    /// - `provider`: 模型提供商
+    /// - `executor`: 工具执行器
+    pub fn new(
+        config: Option<SessionConfig>,
+        provider: Arc<dyn ModelProvider>,
+        executor: Arc<ToolExecutor>,
+    ) -> Self {
+        let mut config = config.unwrap_or_default();
+        let agent_config = std::mem::take(&mut config.agent_config);
+        let context_window = config.context_window;
+
+        let now = Utc::now();
+        let id = SessionId::new();
+
+        info!("创建新会话: {}", id.to_string());
+
+        Self {
+            id,
+            created_at: now,
+            updated_at: now,
+            status: SessionStatus::New,
+            config,
+            agent_loop: AgentLoop::new(agent_config, provider, executor),
+            context: ContextManager::new(
+                TokenBudget::new(context_window),
+                (context_window as f64 * 0.75) as usize,
+            ),
+            title: None,
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+        }
+    }
+
+    /// 获取会话 ID
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// 获取创建时间
+    pub fn created_at(&self) -> DateTime<Utc> {
+        self.created_at
+    }
+
+    /// 获取最后更新时间
+    pub fn updated_at(&self) -> DateTime<Utc> {
+        self.updated_at
+    }
+
+    /// 获取当前状态
+    pub fn status(&self) -> &SessionStatus {
+        &self.status
+    }
+
+    /// 获取配置
+    pub fn config(&self) -> &SessionConfig {
+        &self.config
+    }
+
+    /// 获取配置的可变引用（用于动态修改）
+    pub fn config_mut(&mut self) -> &mut SessionConfig {
+        &mut self.config
+    }
+
+    /// 获取 Agent Loop 引用
+    pub fn agent_loop(&self) -> &AgentLoop {
+        &self.agent_loop
+    }
+
+    /// 获取 Agent Loop 可变引用
+    pub fn agent_loop_mut(&mut self) -> &mut AgentLoop {
+        &mut self.agent_loop
+    }
+
+    /// 获取上下文管理器引用
+    pub fn context(&self) -> &ContextManager {
+        &self.context
+    }
+
+    /// 获取上下文管理器可变引用
+    pub fn context_mut(&mut self) -> &mut ContextManager {
+        &mut self.context
+    }
+
+    /// 获取会话标题
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// 设置会话标题
+    pub fn set_title(&mut self, title: String) {
+        self.title = Some(title);
+        self.touch();
+    }
+
+    /// 更新最后修改时间
+    fn touch(&mut self) {
+        self.updated_at = Utc::now();
+    }
+
+    /// 获取当前 Token 使用量
+    pub fn token_usage(&self) -> usize {
+        self.context.token_usage()
+    }
+
+    /// 获取总容量
+    pub fn total_capacity(&self) -> usize {
+        self.context.builder().budget().total_capacity
+    }
+
+    /// 检查是否需要压缩
+    pub fn needs_compaction(&self) -> bool {
+        self.context.needs_compaction()
+    }
+
+    /// 创建当前状态的快照
+    ///
+    /// 快照用于 undo/redo 和会话分支。
+    pub fn create_snapshot(&mut self) -> SessionSnapshot {
+        let snapshot = SessionSnapshot {
+            id: Uuid::new_v4(),
+            created_at: Utc::now(),
+            agent_state: self.agent_loop.state(),
+            // TODO: 保存完整的上下文状态
+            context_summary: format!(
+                "{} tokens, {} messages",
+                self.context.token_usage(),
+                self.context.builder().message_count()
+            ),
+            user_messages: Vec::new(),
+            last_user_input: None,
+        };
+
+        self.snapshots.push(snapshot.clone());
+        self.snapshot_index = self.snapshots.len() - 1;
+        self.touch();
+
+        snapshot
+    }
+
+    /// 撤销到上一个快照
+    ///
+    /// # 返回
+    /// - `Ok(())`: 撤销成功
+    /// - `Err(CoreError)`: 已经在最开始，无法撤销
+    pub fn undo(&mut self) -> CoreResult<()> {
+        if self.snapshot_index == 0 {
+            return Err(CoreError::SessionError("已经没有更早的快照可以撤销".to_string()));
+        }
+        self.snapshot_index -= 1;
+        // TODO: 恢复快照状态
+        self.touch();
+        Ok(())
+    }
+
+    /// 重做被撤销的快照
+    ///
+    /// # 返回
+    /// - `Ok(())`: 重做成功
+    /// - `Err(CoreError)`: 已经在最新，无法重做
+    pub fn redo(&mut self) -> CoreResult<()> {
+        if self.snapshot_index >= self.snapshots.len() - 1 {
+            return Err(CoreError::SessionError("已经是最新的快照，无法重做".to_string()));
+        }
+        self.snapshot_index += 1;
+        // TODO: 恢复快照状态
+        self.touch();
+        Ok(())
+    }
+
+    /// 获取快照数量
+    pub fn snapshot_count(&self) -> usize {
+        self.snapshots.len()
+    }
+
+    /// 创建会话分支
+    ///
+    /// 从当前会话状态创建一个新的分支，保留原会话不变。
+    /// 这允许你探索不同的方案而不影响原始会话。
+    ///
+    /// 注意：分支共享同一个 provider 和 executor 实例。
+    pub fn branch(&self) -> CoreResult<Session> {
+        // Session 需要 provider 和 executor，但它们在 AgentLoop 中被消费了
+        // 分支功能在当前架构下需要重新设计
+        // TODO: 重构 AgentLoop 使 provider/executor 可克隆
+        Err(CoreError::SessionError(
+            "会话分支功能需要重构以支持新的 AgentLoop 架构".to_string(),
+        ))
+    }
+
+    /// 将会话序列化为 JSON 用于持久化
+    pub fn to_json(&self) -> CoreResult<String> {
+        serde_json::to_string(self).map_err(CoreError::SerializationError)
+    }
+
+    /// 从 JSON 反序列化恢复会话
+    pub fn from_json(json: &str) -> CoreResult<Self> {
+        let session: Session = serde_json::from_str(json)?;
+        Ok(session)
+    }
+}
+
+// 手动实现 Serialize 和 Deserialize
+impl Serialize for Session {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct SessionSerialize<'a> {
+            id: SessionId,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+            status: SessionStatus,
+            config: &'a SessionConfig,
+            agent_state: AgentState,
+            title: &'a Option<String>,
+            snapshots: &'a Vec<SessionSnapshot>,
+            snapshot_index: usize,
+        }
+
+        let s = SessionSerialize {
+            id: self.id,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            status: self.status.clone(),
+            config: &self.config,
+            agent_state: self.agent_loop.state(),
+            title: &self.title,
+            snapshots: &self.snapshots,
+            snapshot_index: self.snapshot_index,
+        };
+        s.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Session {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct SessionDeserialize {
+            id: SessionId,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+            status: SessionStatus,
+            config: SessionConfig,
+            agent_state: AgentState,
+            title: Option<String>,
+            snapshots: Vec<SessionSnapshot>,
+            snapshot_index: usize,
+        }
+
+        // Session 反序列化需要 provider 和 executor，
+        // 但它们无法从 JSON 中恢复。这是一个已知的架构限制。
+        // TODO: 重构 Session 使其可以在反序列化后重新绑定 provider/executor
+        let _data = SessionDeserialize::deserialize(deserializer)?;
+
+        Err(serde::de::Error::custom(
+            "Session 反序列化需要 provider 和 executor，请使用 SessionManager 恢复会话",
+        ))
+    }
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cncoder_models::provider::{ModelProvider, ProviderConfig, ProviderType};
+    use cncoder_models::types::ChatRequest;
+    use cncoder_models::error::ModelResult;
+    use cncoder_tools::registry::ToolRegistry;
+    use cncoder_tools::types::ToolContext;
+
+    /// 测试用 Mock 模型提供商
+    struct MockProvider;
+
+    #[async_trait::async_trait]
+    impl ModelProvider for MockProvider {
+        async fn chat(&self, _request: ChatRequest) -> ModelResult<cncoder_models::types::ChatResponse> {
+            Err(cncoder_models::error::ModelError::ApiError("Mock provider".to_string()))
+        }
+        fn provider_type(&self) -> ProviderType { ProviderType::OpenAI }
+        fn config(&self) -> &ProviderConfig {
+            static CONFIG: std::sync::OnceLock<ProviderConfig> = std::sync::OnceLock::new();
+            CONFIG.get_or_init(|| ProviderConfig::openai("test-key"))
+        }
+    }
+
+    /// 创建测试用 Session
+    fn create_test_session() -> Session {
+        let provider = Arc::new(MockProvider) as Arc<dyn ModelProvider>;
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        Session::new(None, provider, executor)
+    }
+
+    #[test]
+    fn test_session_new() {
+        let session = create_test_session();
+        assert_eq!(session.status(), &SessionStatus::New);
+        assert!(session.title().is_none());
+        assert_eq!(session.token_usage(), 0);
+    }
+
+    #[test]
+    fn test_session_set_title() {
+        let mut session = create_test_session();
+        session.set_title("测试会话".to_string());
+        assert_eq!(session.title(), Some("测试会话"));
+    }
+
+    #[test]
+    fn test_create_snapshot() {
+        let mut session = create_test_session();
+        assert_eq!(session.snapshot_count(), 0);
+        session.create_snapshot();
+        assert_eq!(session.snapshot_count(), 1);
+    }
+
+    #[test]
+    fn test_undo_redo() {
+        let mut session = create_test_session();
+        session.create_snapshot();
+        session.create_snapshot();
+        session.create_snapshot();
+
+        assert_eq!(session.snapshot_count(), 3);
+        assert_eq!(session.snapshot_index, 2);
+
+        // 撤销两次
+        assert!(session.undo().is_ok());
+        assert!(session.undo().is_ok());
+        assert_eq!(session.snapshot_index, 0);
+
+        // 无法再撤销
+        assert!(session.undo().is_err());
+
+        // 重做两次
+        assert!(session.redo().is_ok());
+        assert!(session.redo().is_ok());
+        assert_eq!(session.snapshot_index, 2);
+
+        // 无法再重做
+        assert!(session.redo().is_err());
+    }
+
+    #[test]
+    fn test_session_branch_returns_error() {
+        let session = create_test_session();
+        let result = session.branch();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_serialization() {
+        let mut session = create_test_session();
+        session.set_title("测试序列化".to_string());
+        session.create_snapshot();
+
+        let json = session.to_json().unwrap();
+        assert!(!json.is_empty());
+    }
+}

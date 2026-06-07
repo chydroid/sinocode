@@ -1,0 +1,1056 @@
+// =============================================================================
+// CnCoder Plugins - Claude Code 插件兼容层
+// =============================================================================
+// 实现 Claude Code 插件目录的读取和解析，同时支持 .claude/ 和 .cncoder/ 目录。
+// 项目指令文件查找顺序：CNCODER.md → CLAUDE.md（优先 CnCoder 自有格式）
+// =============================================================================
+
+use crate::commands::SlashCommand;
+use crate::error::{PluginError, PluginResult};
+use crate::hooks::{Hook, HookEvent, HookType};
+use crate::skills::{Skill, SkillMetadata};
+use crate::subagents::SubagentConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use tracing::{debug, warn};
+
+/// Claude Code 插件目录结构
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaudeCodePlugin {
+    /// 项目指令文件内容（CLAUDE.md 或 CNCODER.md）
+    pub project_instructions: Option<String>,
+    /// 设置
+    pub settings: Option<ClaudeCodeSettings>,
+    /// 规则文件
+    pub rules: Vec<RuleFile>,
+    /// Skills
+    pub skills: Vec<Skill>,
+    /// Hooks
+    pub hooks: Vec<Hook>,
+    /// 斜杠命令
+    pub commands: Vec<SlashCommand>,
+    /// Subagents
+    pub subagents: Vec<SubagentConfig>,
+    /// MCP 服务器配置
+    pub mcp_servers: HashMap<String, serde_json::Value>,
+}
+
+impl ClaudeCodePlugin {
+    /// 创建空的插件结构
+    pub fn empty() -> Self {
+        Self {
+            project_instructions: None,
+            settings: None,
+            rules: Vec::new(),
+            skills: Vec::new(),
+            hooks: Vec::new(),
+            commands: Vec::new(),
+            subagents: Vec::new(),
+            mcp_servers: HashMap::new(),
+        }
+    }
+
+    /// 合并另一个插件到当前插件（当前插件优先）
+    pub fn merge(&mut self, other: ClaudeCodePlugin) {
+        // 项目指令：当前优先
+        if self.project_instructions.is_none() {
+            self.project_instructions = other.project_instructions;
+        }
+        // 设置：当前优先
+        if self.settings.is_none() {
+            self.settings = other.settings;
+        }
+        // 规则、Skills、Hooks、Commands、Subagents：追加
+        self.rules.extend(other.rules);
+        self.skills.extend(other.skills);
+        self.hooks.extend(other.hooks);
+        self.commands.extend(other.commands);
+        self.subagents.extend(other.subagents);
+        // MCP 服务器：当前优先，补充缺失的
+        for (key, value) in other.mcp_servers {
+            self.mcp_servers.entry(key).or_insert(value);
+        }
+    }
+}
+
+/// Claude Code 设置文件
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaudeCodeSettings {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
+/// 规则文件
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleFile {
+    pub name: String,
+    pub content: String,
+    pub path: PathBuf,
+}
+
+/// hooks.json 文件结构
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HooksFile {
+    #[serde(default)]
+    hooks: Vec<HookEntry>,
+}
+
+/// hooks.json 中的单个 Hook 条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HookEntry {
+    event: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    script: Option<String>,
+    #[serde(default)]
+    matcher: Option<String>,
+    #[serde(default)]
+    status_message: Option<String>,
+}
+
+/// mcp/servers.json 文件结构
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct McpServersFile {
+    #[serde(default)]
+    mcp_servers: HashMap<String, serde_json::Value>,
+}
+
+/// 插件兼容层
+pub struct PluginCompatLayer {
+    /// 项目根目录
+    project_root: PathBuf,
+}
+
+impl PluginCompatLayer {
+    /// 创建新的插件兼容层
+    pub fn new(project_root: PathBuf) -> Self {
+        Self { project_root }
+    }
+
+    /// 加载 .claude/ 目录中的所有插件
+    pub async fn load_claude_plugins(&self) -> PluginResult<ClaudeCodePlugin> {
+        let claude_dir = self.project_root.join(".claude");
+        if !claude_dir.exists() {
+            debug!(".claude/ 目录不存在: {:?}", claude_dir);
+            return Ok(ClaudeCodePlugin::empty());
+        }
+        self.load_plugins_from_dir(&claude_dir).await
+    }
+
+    /// 加载 .cncoder/ 目录中的所有插件（CnCoder 自有格式）
+    pub async fn load_cncoder_plugins(&self) -> PluginResult<ClaudeCodePlugin> {
+        let cncoder_dir = self.project_root.join(".cncoder");
+        if !cncoder_dir.exists() {
+            debug!(".cncoder/ 目录不存在: {:?}", cncoder_dir);
+            return Ok(ClaudeCodePlugin::empty());
+        }
+        self.load_plugins_from_dir(&cncoder_dir).await
+    }
+
+    /// 从指定目录加载所有插件组件
+    async fn load_plugins_from_dir(&self, plugin_dir: &Path) -> PluginResult<ClaudeCodePlugin> {
+        let project_instructions = self.load_project_instructions().await;
+        let settings = self.load_settings(plugin_dir).await?;
+        let rules = self.load_rules(plugin_dir).await;
+        let skills = self.load_skills(plugin_dir).await;
+        let hooks = self.load_hooks(plugin_dir).await?;
+        let commands = self.load_commands(plugin_dir).await;
+        let subagents = self.load_subagents(plugin_dir).await?;
+        let mcp_servers = self.load_mcp_servers(plugin_dir).await?;
+
+        Ok(ClaudeCodePlugin {
+            project_instructions,
+            settings,
+            rules,
+            skills,
+            hooks,
+            commands,
+            subagents,
+            mcp_servers,
+        })
+    }
+
+    /// 加载项目指令文件（优先 CNCODER.md，回退 CLAUDE.md）
+    pub async fn load_project_instructions(&self) -> Option<String> {
+        // 优先查找 CNCODER.md
+        let cncoder_md = self.project_root.join("CNCODER.md");
+        if cncoder_md.exists() {
+            match tokio::fs::read_to_string(&cncoder_md).await {
+                Ok(content) => {
+                    debug!("加载项目指令文件: CNCODER.md");
+                    return Some(content);
+                }
+                Err(e) => {
+                    warn!("读取 CNCODER.md 失败: {}", e);
+                }
+            }
+        }
+
+        // 回退到 CLAUDE.md
+        let claude_md = self.project_root.join("CLAUDE.md");
+        if claude_md.exists() {
+            match tokio::fs::read_to_string(&claude_md).await {
+                Ok(content) => {
+                    debug!("加载项目指令文件: CLAUDE.md");
+                    return Some(content);
+                }
+                Err(e) => {
+                    warn!("读取 CLAUDE.md 失败: {}", e);
+                }
+            }
+        }
+
+        debug!("未找到项目指令文件（CNCODER.md 或 CLAUDE.md）");
+        None
+    }
+
+    /// 加载设置文件（settings.json）
+    async fn load_settings(&self, plugin_dir: &Path) -> PluginResult<Option<ClaudeCodeSettings>> {
+        let settings_path = plugin_dir.join("settings.json");
+        if !settings_path.exists() {
+            debug!("设置文件不存在: {:?}", settings_path);
+            return Ok(None);
+        }
+
+        let content = tokio::fs::read_to_string(&settings_path).await?;
+        let settings: ClaudeCodeSettings = serde_json::from_str(&content).map_err(|e| {
+            PluginError::InvalidConfig {
+                message: format!("解析 settings.json 失败: {}", e),
+                path: settings_path.clone(),
+            }
+        })?;
+
+        debug!("加载设置文件: {:?}", settings_path);
+        Ok(Some(settings))
+    }
+
+    /// 加载规则文件（rules/ 目录下的 .md 文件）
+    pub async fn load_rules(&self, plugin_dir: &Path) -> Vec<RuleFile> {
+        let rules_dir = plugin_dir.join("rules");
+        if !rules_dir.exists() {
+            debug!("规则目录不存在: {:?}", rules_dir);
+            return Vec::new();
+        }
+
+        let mut rules = Vec::new();
+        let mut entries = match tokio::fs::read_dir(&rules_dir).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!("读取规则目录失败: {}", e);
+                return Vec::new();
+            }
+        };
+
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+
+                match tokio::fs::read_to_string(&path).await {
+                    Ok(content) => {
+                        debug!("加载规则文件: {:?}", path);
+                        rules.push(RuleFile {
+                            name,
+                            content,
+                            path: path.clone(),
+                        });
+                    }
+                    Err(e) => {
+                        warn!("读取规则文件失败 {:?}: {}", path, e);
+                    }
+                }
+            }
+        }
+
+        rules
+    }
+
+    /// 加载 Skills（skills/ 目录下的每个子目录是一个 Skill，包含 SKILL.md）
+    pub async fn load_skills(&self, plugin_dir: &Path) -> Vec<Skill> {
+        let skills_dir = plugin_dir.join("skills");
+        if !skills_dir.exists() {
+            debug!("Skills 目录不存在: {:?}", skills_dir);
+            return Vec::new();
+        }
+
+        let mut skills = Vec::new();
+        let mut entries = match tokio::fs::read_dir(&skills_dir).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!("读取 Skills 目录失败: {}", e);
+                return Vec::new();
+            }
+        };
+
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            // 只处理子目录
+            if path.is_dir() {
+                if let Some(skill) = self.load_single_skill(&path).await {
+                    skills.push(skill);
+                }
+            }
+        }
+
+        skills
+    }
+
+    /// 从单个 Skill 目录加载 Skill
+    async fn load_single_skill(&self, skill_dir: &Path) -> Option<Skill> {
+        let skill_md = skill_dir.join("SKILL.md");
+        if !skill_md.exists() {
+            warn!("Skill 目录缺少 SKILL.md: {:?}", skill_dir);
+            return None;
+        }
+
+        let content = tokio::fs::read_to_string(&skill_md).await.ok()?;
+        let skill_name = skill_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        // 尝试从 SKILL.md 内容解析元数据
+        let metadata = self.parse_skill_metadata(&skill_name, &content);
+
+        // 收集支持文件和脚本
+        let mut supporting_files = Vec::new();
+        let mut scripts = Vec::new();
+
+        if let Ok(mut entries) = tokio::fs::read_dir(skill_dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let entry_path = entry.path();
+                if entry_path == skill_md {
+                    continue;
+                }
+                let file_name = entry_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                if file_name.starts_with('.') {
+                    continue; // 跳过隐藏文件
+                }
+
+                let relative = entry_path
+                    .strip_prefix(&self.project_root)
+                    .unwrap_or(&entry_path)
+                    .to_string_lossy()
+                    .to_string();
+
+                if entry_path.is_file() {
+                    let ext = entry_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    match ext {
+                        "sh" | "ps1" | "py" | "js" | "ts" => {
+                            scripts.push(relative);
+                        }
+                        _ => {
+                            supporting_files.push(relative);
+                        }
+                    }
+                }
+            }
+        }
+
+        debug!("加载 Skill: {}", skill_name);
+        Some(Skill {
+            metadata,
+            content,
+            supporting_files,
+            scripts,
+        })
+    }
+
+    /// 从 SKILL.md 内容解析元数据
+    fn parse_skill_metadata(&self, name: &str, content: &str) -> SkillMetadata {
+        // 尝试从 YAML front matter 解析元数据
+        if let Some(front_matter) = self.extract_yaml_front_matter(content) {
+            if let Ok(meta) = serde_yaml::from_str::<SkillMetadata>(&front_matter) {
+                return meta;
+            }
+        }
+
+        // 回退：从内容推断元数据
+        let description = content
+            .lines()
+            .find(|line| !line.trim().is_empty() && !line.trim().starts_with('#'))
+            .unwrap_or("无描述")
+            .trim()
+            .to_string();
+
+        SkillMetadata {
+            name: name.to_string(),
+            description,
+            version: "1.0.0".to_string(),
+            disable_model_invocation: false,
+            tags: Vec::new(),
+            author: None,
+        }
+    }
+
+    /// 提取 YAML front matter（--- 包裹的部分）
+    fn extract_yaml_front_matter(&self, content: &str) -> Option<String> {
+        let trimmed = content.trim_start();
+        if !trimmed.starts_with("---") {
+            return None;
+        }
+
+        let rest = &trimmed[3..];
+        let end = rest.find("---")?;
+        Some(rest[..end].trim().to_string())
+    }
+
+    /// 加载 Hooks（hooks/hooks.json）
+    pub async fn load_hooks(&self, plugin_dir: &Path) -> PluginResult<Vec<Hook>> {
+        let hooks_path = plugin_dir.join("hooks").join("hooks.json");
+        if !hooks_path.exists() {
+            debug!("Hooks 文件不存在: {:?}", hooks_path);
+            return Ok(Vec::new());
+        }
+
+        let content = tokio::fs::read_to_string(&hooks_path).await?;
+        let hooks_file: HooksFile = serde_json::from_str(&content).map_err(|e| {
+            PluginError::HookParseFailed {
+                reason: format!("解析 hooks.json 失败: {}", e),
+            }
+        })?;
+
+        let mut hooks = Vec::new();
+        for entry in hooks_file.hooks {
+            match self.parse_hook_entry(entry) {
+                Ok(hook) => hooks.push(hook),
+                Err(e) => {
+                    warn!("跳过无效 Hook: {}", e);
+                }
+            }
+        }
+
+        debug!("加载 {} 个 Hooks", hooks.len());
+        Ok(hooks)
+    }
+
+    /// 解析单个 Hook 条目
+    fn parse_hook_entry(&self, entry: HookEntry) -> PluginResult<Hook> {
+        let event = match entry.event.as_str() {
+            "PreToolUse" => HookEvent::PreToolUse,
+            "PostToolUse" => HookEvent::PostToolUse,
+            "UserPromptSubmit" => HookEvent::UserPromptSubmit,
+            "Stop" => HookEvent::Stop,
+            "SessionStart" => HookEvent::SessionStart,
+            "SessionStop" => HookEvent::SessionStop,
+            "Notification" => HookEvent::Notification,
+            "SubagentStart" => HookEvent::SubagentStart,
+            "SubagentStop" => HookEvent::SubagentStop,
+            "TaskCompleted" => HookEvent::TaskCompleted,
+            "PreCompact" => HookEvent::PreCompact,
+            "PreCheckpoint" => HookEvent::PreCheckpoint,
+            "PostRewind" => HookEvent::PostRewind,
+            _ => {
+                return Err(PluginError::HookParseFailed {
+                    reason: format!("未知的 Hook 事件类型: {}", entry.event),
+                });
+            }
+        };
+
+        // 兼容旧格式：command/script → 新格式 HookType::Command
+        // 先计算 name，避免部分移动问题
+        let name = entry.command.as_ref()
+            .or(entry.script.as_ref())
+            .cloned()
+            .unwrap_or_else(|| "unnamed".to_string());
+
+        let (hook_type, command, prompt) = if let Some(cmd) = entry.command {
+            (HookType::Command, Some(cmd), None)
+        } else if let Some(path) = entry.script {
+            // 旧格式的 script 也映射为 Command 类型
+            (HookType::Command, Some(path), None)
+        } else {
+            return Err(PluginError::HookParseFailed {
+                reason: "Hook 必须指定 command 或 script".to_string(),
+            });
+        };
+
+        Ok(Hook {
+            name,
+            event,
+            hook_type,
+            command,
+            prompt,
+            agent_config: None,
+            matcher: entry.matcher,
+            enabled: true,
+            status_message: entry.status_message,
+        })
+    }
+
+    /// 加载斜杠命令（commands/ 目录下的 .md 文件）
+    pub async fn load_commands(&self, plugin_dir: &Path) -> Vec<SlashCommand> {
+        let commands_dir = plugin_dir.join("commands");
+        if !commands_dir.exists() {
+            debug!("命令目录不存在: {:?}", commands_dir);
+            return Vec::new();
+        }
+
+        let mut commands = Vec::new();
+        let mut entries = match tokio::fs::read_dir(&commands_dir).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!("读取命令目录失败: {}", e);
+                return Vec::new();
+            }
+        };
+
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+
+                match tokio::fs::read_to_string(&path).await {
+                    Ok(content) => {
+                        let command = self.parse_command_file(&name, &content);
+                        debug!("加载斜杠命令: /{}", name);
+                        commands.push(command);
+                    }
+                    Err(e) => {
+                        warn!("读取命令文件失败 {:?}: {}", path, e);
+                    }
+                }
+            }
+        }
+
+        commands
+    }
+
+    /// 解析命令 .md 文件
+    fn parse_command_file(&self, name: &str, content: &str) -> SlashCommand {
+        // 尝试从 YAML front matter 解析命令元数据
+        if let Some(front_matter) = self.extract_yaml_front_matter(content) {
+            if let Ok(cmd) = serde_yaml::from_str::<SlashCommand>(&front_matter) {
+                return cmd;
+            }
+        }
+
+        // 回退：从内容推断
+        let description = content
+            .lines()
+            .find(|line| !line.trim().is_empty() && !line.trim().starts_with('#'))
+            .unwrap_or("自定义命令")
+            .trim()
+            .to_string();
+
+        SlashCommand {
+            name: name.to_string(),
+            description,
+            args: Vec::new(),
+            handler: content.to_string(),
+        }
+    }
+
+    /// 加载 Subagents（subagents/ 目录下的 .json 或 .yaml 文件）
+    async fn load_subagents(&self, plugin_dir: &Path) -> PluginResult<Vec<SubagentConfig>> {
+        let subagents_dir = plugin_dir.join("subagents");
+        if !subagents_dir.exists() {
+            debug!("Subagents 目录不存在: {:?}", subagents_dir);
+            return Ok(Vec::new());
+        }
+
+        let mut subagents = Vec::new();
+        let mut entries = match tokio::fs::read_dir(&subagents_dir).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!("读取 Subagents 目录失败: {}", e);
+                return Ok(Vec::new());
+            }
+        };
+
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let content = match tokio::fs::read_to_string(&path).await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("读取 Subagent 配置失败 {:?}: {}", path, e);
+                    continue;
+                }
+            };
+
+            let config: SubagentConfig = match ext {
+                "json" => match serde_json::from_str(&content) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        warn!("解析 Subagent JSON 失败 {:?}: {}", path, e);
+                        continue;
+                    }
+                },
+                "yaml" | "yml" => match serde_yaml::from_str(&content) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        warn!("解析 Subagent YAML 失败 {:?}: {}", path, e);
+                        continue;
+                    }
+                },
+                _ => continue,
+            };
+
+            debug!("加载 Subagent: {}", config.name);
+            subagents.push(config);
+        }
+
+        Ok(subagents)
+    }
+
+    /// 加载 MCP 服务器配置（mcp/servers.json）
+    pub async fn load_mcp_servers(
+        &self,
+        plugin_dir: &Path,
+    ) -> PluginResult<HashMap<String, serde_json::Value>> {
+        let servers_path = plugin_dir.join("mcp").join("servers.json");
+        if !servers_path.exists() {
+            debug!("MCP 服务器配置文件不存在: {:?}", servers_path);
+            return Ok(HashMap::new());
+        }
+
+        let content = tokio::fs::read_to_string(&servers_path).await?;
+        let servers_file: McpServersFile = serde_json::from_str(&content).map_err(|e| {
+            PluginError::InvalidConfig {
+                message: format!("解析 mcp/servers.json 失败: {}", e),
+                path: servers_path,
+            }
+        })?;
+
+        debug!("加载 {} 个 MCP 服务器配置", servers_file.mcp_servers.len());
+        Ok(servers_file.mcp_servers)
+    }
+
+    /// 加载所有插件（优先 .cncoder/，回退 .claude/）
+    pub async fn load_all(&self) -> PluginResult<ClaudeCodePlugin> {
+        // 先加载 .claude/ 作为基础
+        let claude_plugin = self.load_claude_plugins().await?;
+        // 再加载 .cncoder/ 覆盖/补充
+        let cncoder_plugin = self.load_cncoder_plugins().await?;
+
+        let mut result = cncoder_plugin;
+        // 将 .claude/ 的内容合并到 .cncoder/ 中（.cncoder/ 优先）
+        result.merge(claude_plugin);
+
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// 创建临时测试目录结构
+    async fn create_test_dir(structure: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        match structure {
+            "claude" => {
+                // .claude/ 目录结构
+                let claude_dir = root.join(".claude");
+                fs::create_dir_all(claude_dir.join("rules")).unwrap();
+                fs::create_dir_all(claude_dir.join("skills").join("review")).unwrap();
+                fs::create_dir_all(claude_dir.join("hooks")).unwrap();
+                fs::create_dir_all(claude_dir.join("commands")).unwrap();
+                fs::create_dir_all(claude_dir.join("mcp")).unwrap();
+
+                // CLAUDE.md
+                fs::write(root.join("CLAUDE.md"), "# Claude Instructions\nUse Rust best practices.").unwrap();
+
+                // settings.json
+                fs::write(
+                    claude_dir.join("settings.json"),
+                    r#"{"model": "claude-3", "temperature": 0.7, "max_tokens": 4096}"#,
+                ).unwrap();
+
+                // rules/rust-style.md
+                fs::write(
+                    claude_dir.join("rules").join("rust-style.md"),
+                    "# Rust Style\nFollow standard Rust conventions.",
+                ).unwrap();
+
+                // skills/review/SKILL.md
+                fs::write(
+                    claude_dir.join("skills").join("review").join("SKILL.md"),
+                    "---\nname: review\ndescription: Code review skill\nversion: 1.0.0\ndisable_model_invocation: false\ntags: [review]\nauthor: test\n---\n# Review Skill\nReview code for quality.",
+                ).unwrap();
+
+                // hooks/hooks.json
+                fs::write(
+                    claude_dir.join("hooks").join("hooks.json"),
+                    r#"{"hooks": [{"event": "PreToolUse", "command": "echo 'before tool'", "matcher": "Edit", "status_message": "Running pre-tool hook"}]}"#,
+                ).unwrap();
+
+                // commands/commit.md
+                fs::write(
+                    claude_dir.join("commands").join("commit.md"),
+                    "# Commit Command\nGenerate a commit message.",
+                ).unwrap();
+
+                // mcp/servers.json
+                fs::write(
+                    claude_dir.join("mcp").join("servers.json"),
+                    r#"{"mcp_servers": {"github": {"type": "stdio", "command": "github-mcp-server"}}}"#,
+                ).unwrap();
+            }
+            "cncoder" => {
+                // .cncoder/ 目录结构
+                let cncoder_dir = root.join(".cncoder");
+                fs::create_dir_all(cncoder_dir.join("rules")).unwrap();
+                fs::create_dir_all(cncoder_dir.join("skills").join("deploy")).unwrap();
+                fs::create_dir_all(cncoder_dir.join("hooks")).unwrap();
+                fs::create_dir_all(cncoder_dir.join("commands")).unwrap();
+                fs::create_dir_all(cncoder_dir.join("mcp")).unwrap();
+
+                // CNCODER.md
+                fs::write(root.join("CNCODER.md"), "# CnCoder Instructions\n中文优先。").unwrap();
+
+                // settings.json
+                fs::write(
+                    cncoder_dir.join("settings.json"),
+                    r#"{"model": "cncoder-v1", "temperature": 0.5}"#,
+                ).unwrap();
+
+                // rules/chinese-style.md
+                fs::write(
+                    cncoder_dir.join("rules").join("chinese-style.md"),
+                    "# 中文风格\n注释使用中文。",
+                ).unwrap();
+
+                // skills/deploy/SKILL.md
+                fs::write(
+                    cncoder_dir.join("skills").join("deploy").join("SKILL.md"),
+                    "---\nname: deploy\ndescription: Deploy skill\nversion: 1.0.0\ndisable_model_invocation: true\ntags: [deploy]\n---\n# Deploy Skill\nDeploy the project.",
+                ).unwrap();
+
+                // hooks/hooks.json
+                fs::write(
+                    cncoder_dir.join("hooks").join("hooks.json"),
+                    r#"{"hooks": [{"event": "SessionStart", "command": "echo 'session start'"}]}"#,
+                ).unwrap();
+
+                // commands/build.md
+                fs::write(
+                    cncoder_dir.join("commands").join("build.md"),
+                    "# Build Command\nBuild the project.",
+                ).unwrap();
+
+                // mcp/servers.json
+                fs::write(
+                    cncoder_dir.join("mcp").join("servers.json"),
+                    r#"{"mcp_servers": {"database": {"type": "stdio", "command": "db-mcp-server"}}}"#,
+                ).unwrap();
+            }
+            "both" => {
+                // 同时存在 .claude/ 和 .cncoder/
+                let claude_dir = root.join(".claude");
+                let cncoder_dir = root.join(".cncoder");
+                fs::create_dir_all(claude_dir.join("rules")).unwrap();
+                fs::create_dir_all(claude_dir.join("hooks")).unwrap();
+                fs::create_dir_all(cncoder_dir.join("rules")).unwrap();
+                fs::create_dir_all(cncoder_dir.join("hooks")).unwrap();
+
+                // CLAUDE.md 和 CNCODER.md 同时存在
+                fs::write(root.join("CLAUDE.md"), "Claude instructions").unwrap();
+                fs::write(root.join("CNCODER.md"), "CnCoder instructions").unwrap();
+
+                // .claude/rules/style.md
+                fs::write(
+                    claude_dir.join("rules").join("style.md"),
+                    "Claude style rule",
+                ).unwrap();
+
+                // .cncoder/rules/chinese.md
+                fs::write(
+                    cncoder_dir.join("rules").join("chinese.md"),
+                    "CnCoder 中文规则",
+                ).unwrap();
+
+                // .claude/hooks/hooks.json
+                fs::write(
+                    claude_dir.join("hooks").join("hooks.json"),
+                    r#"{"hooks": [{"event": "PreToolUse", "command": "echo claude-hook"}]}"#,
+                ).unwrap();
+
+                // .cncoder/hooks/hooks.json
+                fs::write(
+                    cncoder_dir.join("hooks").join("hooks.json"),
+                    r#"{"hooks": [{"event": "SessionStart", "command": "echo cncoder-hook"}]}"#,
+                ).unwrap();
+            }
+            "empty" => {
+                // 空目录，无任何插件文件
+            }
+            _ => {}
+        }
+
+        dir
+    }
+
+    #[tokio::test]
+    async fn test_load_claude_plugins() {
+        let dir = create_test_dir("claude").await;
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let plugin = layer.load_claude_plugins().await.unwrap();
+
+        // 验证项目指令
+        assert!(plugin.project_instructions.is_some());
+        assert!(plugin.project_instructions.unwrap().contains("Claude Instructions"));
+
+        // 验证设置
+        assert!(plugin.settings.is_some());
+        let settings = plugin.settings.unwrap();
+        assert_eq!(settings.model, Some("claude-3".to_string()));
+        assert_eq!(settings.temperature, Some(0.7));
+        assert_eq!(settings.max_tokens, Some(4096));
+
+        // 验证规则
+        assert_eq!(plugin.rules.len(), 1);
+        assert_eq!(plugin.rules[0].name, "rust-style");
+
+        // 验证 Skills
+        assert_eq!(plugin.skills.len(), 1);
+        assert_eq!(plugin.skills[0].metadata.name, "review");
+        assert_eq!(plugin.skills[0].metadata.tags, vec!["review"]);
+
+        // 验证 Hooks
+        assert_eq!(plugin.hooks.len(), 1);
+        assert!(matches!(plugin.hooks[0].event, HookEvent::PreToolUse));
+
+        // 验证命令
+        assert_eq!(plugin.commands.len(), 1);
+        assert_eq!(plugin.commands[0].name, "commit");
+
+        // 验证 MCP 服务器
+        assert_eq!(plugin.mcp_servers.len(), 1);
+        assert!(plugin.mcp_servers.contains_key("github"));
+    }
+
+    #[tokio::test]
+    async fn test_load_cncoder_plugins() {
+        let dir = create_test_dir("cncoder").await;
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let plugin = layer.load_cncoder_plugins().await.unwrap();
+
+        // 验证项目指令
+        assert!(plugin.project_instructions.is_some());
+        assert!(plugin.project_instructions.unwrap().contains("CnCoder Instructions"));
+
+        // 验证设置
+        assert!(plugin.settings.is_some());
+        let settings = plugin.settings.unwrap();
+        assert_eq!(settings.model, Some("cncoder-v1".to_string()));
+
+        // 验证规则
+        assert_eq!(plugin.rules.len(), 1);
+        assert_eq!(plugin.rules[0].name, "chinese-style");
+
+        // 验证 Skills
+        assert_eq!(plugin.skills.len(), 1);
+        assert_eq!(plugin.skills[0].metadata.name, "deploy");
+        assert!(plugin.skills[0].metadata.disable_model_invocation);
+
+        // 验证 MCP 服务器
+        assert_eq!(plugin.mcp_servers.len(), 1);
+        assert!(plugin.mcp_servers.contains_key("database"));
+    }
+
+    #[tokio::test]
+    async fn test_load_all_with_both_dirs() {
+        let dir = create_test_dir("both").await;
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let plugin = layer.load_all().await.unwrap();
+
+        // CNCODER.md 优先于 CLAUDE.md
+        assert!(plugin.project_instructions.is_some());
+        assert!(plugin.project_instructions.unwrap().contains("CnCoder instructions"));
+
+        // 规则应合并两个目录的
+        assert_eq!(plugin.rules.len(), 2);
+
+        // Hooks 应合并
+        assert_eq!(plugin.hooks.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_load_empty_dir() {
+        let dir = create_test_dir("empty").await;
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let plugin = layer.load_all().await.unwrap();
+
+        assert!(plugin.project_instructions.is_none());
+        assert!(plugin.settings.is_none());
+        assert!(plugin.rules.is_empty());
+        assert!(plugin.skills.is_empty());
+        assert!(plugin.hooks.is_empty());
+        assert!(plugin.commands.is_empty());
+        assert!(plugin.subagents.is_empty());
+        assert!(plugin.mcp_servers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_project_instructions_priority() {
+        let dir = create_test_dir("both").await;
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+
+        let instructions = layer.load_project_instructions().await;
+        assert!(instructions.is_some());
+        // CNCODER.md 应优先于 CLAUDE.md
+        assert!(instructions.unwrap().contains("CnCoder instructions"));
+    }
+
+    #[tokio::test]
+    async fn test_claude_md_fallback() {
+        let dir = create_test_dir("claude").await;
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+
+        let instructions = layer.load_project_instructions().await;
+        assert!(instructions.is_some());
+        // 只有 CLAUDE.md 时应回退到它
+        assert!(instructions.unwrap().contains("Claude Instructions"));
+    }
+
+    #[test]
+    fn test_extract_yaml_front_matter() {
+        let layer = PluginCompatLayer::new(PathBuf::from("/tmp"));
+
+        let content = "---\nname: test\ndescription: Test skill\n---\n# Content\nBody text";
+        let fm = layer.extract_yaml_front_matter(content);
+        assert!(fm.is_some());
+        assert!(fm.unwrap().contains("name: test"));
+
+        let no_fm = "# No front matter\nJust content";
+        assert!(layer.extract_yaml_front_matter(no_fm).is_none());
+    }
+
+    #[test]
+    fn test_parse_hook_entry() {
+        let layer = PluginCompatLayer::new(PathBuf::from("/tmp"));
+
+        // 有效的 Command Hook
+        let entry = HookEntry {
+            event: "PreToolUse".to_string(),
+            command: Some("echo test".to_string()),
+            script: None,
+            matcher: Some("Edit".to_string()),
+            status_message: Some("Running".to_string()),
+        };
+        let hook = layer.parse_hook_entry(entry).unwrap();
+        assert!(matches!(hook.event, HookEvent::PreToolUse));
+        assert!(matches!(hook.hook_type, HookType::Command));
+
+        // 有效的 Script Hook（映射为 Command 类型）
+        let entry = HookEntry {
+            event: "PostToolUse".to_string(),
+            command: None,
+            script: Some("./hook.sh".to_string()),
+            matcher: None,
+            status_message: None,
+        };
+        let hook = layer.parse_hook_entry(entry).unwrap();
+        assert!(matches!(hook.event, HookEvent::PostToolUse));
+        assert!(matches!(hook.hook_type, HookType::Command));
+
+        // 无效：未知事件
+        let entry = HookEntry {
+            event: "UnknownEvent".to_string(),
+            command: Some("echo".to_string()),
+            script: None,
+            matcher: None,
+            status_message: None,
+        };
+        assert!(layer.parse_hook_entry(entry).is_err());
+
+        // 无效：缺少 command 和 script
+        let entry = HookEntry {
+            event: "PreToolUse".to_string(),
+            command: None,
+            script: None,
+            matcher: None,
+            status_message: None,
+        };
+        assert!(layer.parse_hook_entry(entry).is_err());
+    }
+
+    #[test]
+    fn test_claude_code_plugin_merge() {
+        let mut base = ClaudeCodePlugin {
+            project_instructions: Some("CnCoder instructions".to_string()),
+            settings: Some(ClaudeCodeSettings {
+                model: Some("cncoder-v1".to_string()),
+                temperature: Some(0.5),
+                max_tokens: None,
+            }),
+            rules: vec![RuleFile {
+                name: "chinese".to_string(),
+                content: "中文规则".to_string(),
+                path: PathBuf::from(".cncoder/rules/chinese.md"),
+            }],
+            skills: Vec::new(),
+            hooks: Vec::new(),
+            commands: Vec::new(),
+            subagents: Vec::new(),
+            mcp_servers: {
+                let mut m = HashMap::new();
+                m.insert("database".to_string(), serde_json::json!({"type": "stdio"}));
+                m
+            },
+        };
+
+        let other = ClaudeCodePlugin {
+            project_instructions: Some("Claude instructions".to_string()),
+            settings: Some(ClaudeCodeSettings {
+                model: Some("claude-3".to_string()),
+                temperature: Some(0.7),
+                max_tokens: Some(4096),
+            }),
+            rules: vec![RuleFile {
+                name: "style".to_string(),
+                content: "Style rule".to_string(),
+                path: PathBuf::from(".claude/rules/style.md"),
+            }],
+            skills: Vec::new(),
+            hooks: Vec::new(),
+            commands: Vec::new(),
+            subagents: Vec::new(),
+            mcp_servers: {
+                let mut m = HashMap::new();
+                m.insert("github".to_string(), serde_json::json!({"type": "stdio"}));
+                m
+            },
+        };
+
+        base.merge(other);
+
+        // base 优先
+        assert_eq!(base.project_instructions, Some("CnCoder instructions".to_string()));
+        assert_eq!(base.settings.as_ref().unwrap().model, Some("cncoder-v1".to_string()));
+        // 规则合并
+        assert_eq!(base.rules.len(), 2);
+        // MCP 合并，base 优先
+        assert!(base.mcp_servers.contains_key("database"));
+        assert!(base.mcp_servers.contains_key("github"));
+    }
+}

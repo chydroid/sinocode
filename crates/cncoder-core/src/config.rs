@@ -1,0 +1,770 @@
+// =============================================================================
+// CnCoder Core - 配置管理系统
+// =============================================================================
+// 管理 CnCoder 的全局配置，支持：
+// 1. 从 TOML 配置文件加载配置
+// 2. 环境变量覆盖配置项
+// 3. 多层级配置文件查找（项目级 → 用户级）
+// 4. API Key 安全获取（配置文件 + 环境变量回退）
+// =============================================================================
+
+use crate::agent::AgentLoopConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tracing::{debug, info, warn};
+
+// =============================================================================
+// 配置文件常量
+// =============================================================================
+
+/// 配置目录名称
+const CONFIG_DIR_NAME: &str = ".cncoder";
+
+/// 配置文件名称
+const CONFIG_FILE_NAME: &str = "config.toml";
+
+// =============================================================================
+// 环境变量名称
+// =============================================================================
+
+/// 环境变量：默认模型
+const ENV_DEFAULT_MODEL: &str = "CNCODER_MODEL";
+
+/// 环境变量：默认提供商
+const ENV_DEFAULT_PROVIDER: &str = "CNCODER_PROVIDER";
+
+/// 环境变量：上下文窗口大小
+const ENV_CONTEXT_WINDOW: &str = "CNCODER_CONTEXT_WINDOW";
+
+/// 环境变量：项目根目录
+const ENV_PROJECT_ROOT: &str = "CNCODER_PROJECT_ROOT";
+
+/// 已知的提供商 API Key 环境变量映射
+const PROVIDER_ENV_KEYS: &[(&str, &str)] = &[
+    ("openai", "OPENAI_API_KEY"),
+    ("anthropic", "ANTHROPIC_API_KEY"),
+    ("deepseek", "DEEPSEEK_API_KEY"),
+    ("google", "GOOGLE_API_KEY"),
+    ("zhipu", "ZHIPU_API_KEY"),
+    ("moonshot", "MOONSHOT_API_KEY"),
+    ("qwen", "DASHSCOPE_API_KEY"),
+];
+
+// =============================================================================
+// 配置结构定义
+// =============================================================================
+
+/// CnCoder 全局配置
+///
+/// 支持从 TOML 文件加载和序列化，同时支持环境变量覆盖。
+/// 配置文件查找顺序：当前目录/.cncoder/config.toml → ~/.cncoder/config.toml
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CnCoderConfig {
+    /// 通用配置
+    #[serde(default)]
+    pub general: GeneralConfig,
+
+    /// API Keys（提供商名称 → Key）
+    #[serde(default)]
+    pub api_keys: HashMap<String, String>,
+
+    /// Agent Loop 配置
+    #[serde(default)]
+    pub agent: AgentLoopConfig,
+
+    /// 沙箱配置
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+}
+
+/// 通用配置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeneralConfig {
+    /// 默认模型提供商
+    #[serde(default = "default_provider")]
+    pub default_provider: String,
+
+    /// 默认模型
+    #[serde(default = "default_model")]
+    pub default_model: String,
+
+    /// 上下文窗口大小（Token 数）
+    #[serde(default = "default_context_window")]
+    pub context_window: usize,
+
+    /// 项目根目录
+    #[serde(default)]
+    pub project_root: Option<String>,
+
+    /// 所有配置的提供商
+    #[serde(default)]
+    pub providers: Vec<ProviderEntry>,
+}
+
+/// 提供商配置条目
+///
+/// 对应 TOML 配置中的 `[[general.providers]]` 数组项。
+/// 每个条目定义一个可用的模型提供商及其连接信息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderEntry {
+    /// 提供商名称（唯一标识，如 "openai", "anthropic"）
+    pub name: String,
+
+    /// 提供商类型（"openai", "anthropic", "ollama" 等）
+    pub provider_type: String,
+
+    /// 默认模型名称
+    pub model: String,
+
+    /// API Key 环境变量名（如 "OPENAI_API_KEY"）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+
+    /// 自定义 API 基础 URL
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            default_provider: default_provider(),
+            default_model: default_model(),
+            context_window: default_context_window(),
+            project_root: None,
+            providers: Vec::new(),
+        }
+    }
+}
+
+/// 沙箱配置（配置文件级别）
+///
+/// 仅包含用户可配置的沙箱选项，运行时沙箱配置由 cncoder-sandbox 管理。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxConfig {
+    /// 是否启用网络访问
+    #[serde(default = "default_network_enabled")]
+    pub network_enabled: bool,
+
+    /// 是否严格模式（所有操作需显式授权）
+    #[serde(default = "default_strict_mode")]
+    pub strict_mode: bool,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            network_enabled: default_network_enabled(),
+            strict_mode: default_strict_mode(),
+        }
+    }
+}
+
+// =============================================================================
+// 默认值函数
+// =============================================================================
+
+fn default_provider() -> String {
+    "openai".to_string()
+}
+
+fn default_model() -> String {
+    "gpt-5".to_string()
+}
+
+fn default_context_window() -> usize {
+    200_000
+}
+
+fn default_network_enabled() -> bool {
+    true
+}
+
+fn default_strict_mode() -> bool {
+    false
+}
+
+// =============================================================================
+// 配置文件路径
+// =============================================================================
+
+/// 获取项目级配置文件路径：当前目录/.cncoder/config.toml
+fn project_config_path() -> Option<PathBuf> {
+    env::current_dir()
+        .ok()
+        .map(|dir| dir.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME))
+}
+
+/// 获取用户级配置文件路径：~/.cncoder/config.toml
+fn user_config_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|dir| dir.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME))
+}
+
+/// 按优先级查找配置文件
+///
+/// 查找顺序：当前目录/.cncoder/config.toml → ~/.cncoder/config.toml
+/// 返回第一个存在的配置文件路径，如果都不存在则返回 None。
+fn find_config_file() -> Option<PathBuf> {
+    if let Some(path) = project_config_path() {
+        if path.exists() {
+            debug!("找到项目级配置文件: {:?}", path);
+            return Some(path);
+        }
+    }
+
+    if let Some(path) = user_config_path() {
+        if path.exists() {
+            debug!("找到用户级配置文件: {:?}", path);
+            return Some(path);
+        }
+    }
+
+    None
+}
+
+// =============================================================================
+// 配置加载与保存
+// =============================================================================
+
+impl CnCoderConfig {
+    /// 从文件加载配置
+    ///
+    /// 按优先级查找配置文件，合并默认值，并应用环境变量覆盖。
+    /// 如果没有找到配置文件，返回默认配置。
+    pub fn load() -> Self {
+        let mut config = match find_config_file() {
+            Some(path) => Self::load_from_file(&path).unwrap_or_else(|e| {
+                warn!("加载配置文件失败 {:?}: {}，使用默认配置", path, e);
+                Self::default()
+            }),
+            None => {
+                info!("未找到配置文件，使用默认配置");
+                Self::default()
+            }
+        };
+
+        // 应用环境变量覆盖
+        config.apply_env_overrides();
+
+        // 规范化 api_keys 为小写键名
+        config.api_keys = config
+            .api_keys
+            .drain()
+            .map(|(k, v)| (k.to_lowercase(), v))
+            .collect();
+
+        config
+    }
+
+    /// 从指定文件路径加载配置
+    pub fn load_from_file(path: &Path) -> Result<Self, ConfigError> {
+        let content = fs::read_to_string(path)
+            .map_err(|e| ConfigError::IoError(e.to_string()))?;
+        let config: CnCoderConfig = toml::from_str(&content)
+            .map_err(|e| ConfigError::ParseError(e.to_string()))?;
+        info!("成功加载配置文件: {:?}", path);
+        Ok(config)
+    }
+
+    /// 保存配置到文件
+    ///
+    /// 如果配置目录不存在，会自动创建。
+    /// 默认保存到用户级配置路径（~/.cncoder/config.toml）。
+    pub fn save(&self) -> Result<(), ConfigError> {
+        self.save_to_user_dir()
+    }
+
+    /// 保存配置到用户级目录
+    pub fn save_to_user_dir(&self) -> Result<(), ConfigError> {
+        let path = user_config_path().ok_or_else(|| {
+            ConfigError::IoError("无法确定用户主目录".to_string())
+        })?;
+        self.save_to_file(&path)
+    }
+
+    /// 保存配置到项目级目录
+    pub fn save_to_project_dir(&self) -> Result<(), ConfigError> {
+        let path = project_config_path().ok_or_else(|| {
+            ConfigError::IoError("无法确定当前工作目录".to_string())
+        })?;
+        self.save_to_file(&path)
+    }
+
+    /// 保存配置到指定文件路径
+    ///
+    /// 自动创建不存在的配置目录。
+    pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
+        // 确保目录存在
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| ConfigError::IoError(format!("创建配置目录失败: {}", e)))?;
+        }
+
+        let content = toml::to_string_pretty(self)
+            .map_err(|e| ConfigError::SerializeError(e.to_string()))?;
+
+        fs::write(path, content)
+            .map_err(|e| ConfigError::IoError(format!("写入配置文件失败: {}", e)))?;
+
+        info!("配置已保存到: {:?}", path);
+        Ok(())
+    }
+
+    /// 获取指定提供商的 API Key
+    ///
+    /// 查找顺序：
+    /// 1. 配置文件中的 api_keys 字段
+    /// 2. 环境变量（如 OPENAI_API_KEY, ANTHROPIC_API_KEY 等）
+    pub fn get_api_key(&self, provider: &str) -> Option<String> {
+        let provider_lower = provider.to_lowercase();
+
+        // 1. 从配置文件查找
+        if let Some(key) = self.api_keys.get(&provider_lower) {
+            if !key.is_empty() {
+                debug!("从配置文件获取 {} 的 API Key", provider);
+                return Some(key.clone());
+            }
+        }
+
+        // 2. 从环境变量查找
+        for (name, env_key) in PROVIDER_ENV_KEYS {
+            if *name == provider_lower {
+                if let Ok(key) = env::var(env_key) {
+                    if !key.is_empty() {
+                        debug!("从环境变量 {} 获取 {} 的 API Key", env_key, provider);
+                        return Some(key);
+                    }
+                }
+            }
+        }
+
+        // 3. 尝试通用环境变量格式：{PROVIDER}_API_KEY
+        let env_key = format!("{}_API_KEY", provider_lower);
+        if let Ok(key) = env::var(&env_key) {
+            if !key.is_empty() {
+                debug!("从环境变量 {} 获取 {} 的 API Key", env_key, provider);
+                return Some(key);
+            }
+        }
+
+        None
+    }
+
+    /// 应用环境变量覆盖
+    ///
+    /// 环境变量优先级高于配置文件，用于 CI/CD 等场景。
+    fn apply_env_overrides(&mut self) {
+        if let Ok(val) = env::var(ENV_DEFAULT_PROVIDER) {
+            debug!("环境变量覆盖默认提供商: {} → {}", self.general.default_provider, val);
+            self.general.default_provider = val;
+        }
+
+        if let Ok(val) = env::var(ENV_DEFAULT_MODEL) {
+            debug!("环境变量覆盖默认模型: {} → {}", self.general.default_model, val);
+            self.general.default_model = val;
+        }
+
+        if let Ok(val) = env::var(ENV_CONTEXT_WINDOW) {
+            if let Ok(window) = val.parse::<usize>() {
+                debug!("环境变量覆盖上下文窗口: {} → {}", self.general.context_window, window);
+                self.general.context_window = window;
+            }
+        }
+
+        if let Ok(val) = env::var(ENV_PROJECT_ROOT) {
+            debug!("环境变量覆盖项目根目录: {:?}", val);
+            self.general.project_root = Some(val);
+        }
+    }
+
+    /// 初始化默认配置文件
+    ///
+    /// 在用户主目录创建 .cncoder/config.toml，包含默认配置和注释说明。
+    pub fn init() -> Result<PathBuf, ConfigError> {
+        let path = user_config_path().ok_or_else(|| {
+            ConfigError::IoError("无法确定用户主目录".to_string())
+        })?;
+
+        if path.exists() {
+            return Err(ConfigError::IoError(format!(
+                "配置文件已存在: {:?}，如需重置请先删除",
+                path
+            )));
+        }
+
+        let config = Self::default();
+        config.save_to_file(&path)?;
+        Ok(path)
+    }
+}
+
+// =============================================================================
+// 错误类型
+// =============================================================================
+
+/// 配置管理错误
+#[derive(Debug)]
+pub enum ConfigError {
+    /// IO 错误（文件读写、目录创建等）
+    IoError(String),
+
+    /// 配置文件解析错误
+    ParseError(String),
+
+    /// 配置序列化错误
+    SerializeError(String),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigError::IoError(msg) => write!(f, "配置 IO 错误: {}", msg),
+            ConfigError::ParseError(msg) => write!(f, "配置解析错误: {}", msg),
+            ConfigError::SerializeError(msg) => write!(f, "配置序列化错误: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 测试默认配置值
+    #[test]
+    fn test_default_config() {
+        let config = CnCoderConfig::default();
+
+        assert_eq!(config.general.default_provider, "openai");
+        assert_eq!(config.general.default_model, "gpt-5");
+        assert_eq!(config.general.context_window, 200_000);
+        assert!(config.general.project_root.is_none());
+        assert!(config.api_keys.is_empty());
+        assert!(config.sandbox.network_enabled);
+        assert!(!config.sandbox.strict_mode);
+    }
+
+    /// 测试 Agent Loop 默认配置
+    #[test]
+    fn test_agent_default_config() {
+        let config = CnCoderConfig::default();
+
+        assert_eq!(config.agent.max_iterations, 100);
+        assert_eq!(config.agent.inference_timeout_secs, 120);
+        assert_eq!(config.agent.compaction_threshold, 150_000);
+        assert!(config.agent.auto_approve_low_risk);
+        assert!(!config.agent.plan_mode);
+    }
+
+    /// 测试配置序列化和反序列化
+    #[test]
+    fn test_serialize_deserialize() {
+        let mut config = CnCoderConfig::default();
+        config.general.default_provider = "anthropic".to_string();
+        config.general.default_model = "claude-4-sonnet".to_string();
+        config.api_keys.insert("openai".to_string(), "sk-test-key".to_string());
+        config.agent.max_iterations = 50;
+        config.sandbox.strict_mode = true;
+
+        // 序列化为 TOML
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+
+        // 反序列化
+        let deserialized: CnCoderConfig = toml::from_str(&toml_str).unwrap();
+
+        assert_eq!(deserialized.general.default_provider, "anthropic");
+        assert_eq!(deserialized.general.default_model, "claude-4-sonnet");
+        assert_eq!(deserialized.api_keys.get("openai").unwrap(), "sk-test-key");
+        assert_eq!(deserialized.agent.max_iterations, 50);
+        assert!(deserialized.sandbox.strict_mode);
+    }
+
+    /// 测试配置文件保存和加载
+    #[test]
+    fn test_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME);
+
+        let mut config = CnCoderConfig::default();
+        config.general.default_provider = "deepseek".to_string();
+        config.general.default_model = "deepseek-v3".to_string();
+        config.api_keys.insert("deepseek".to_string(), "sk-ds-test".to_string());
+
+        // 保存
+        config.save_to_file(&config_path).unwrap();
+        assert!(config_path.exists());
+
+        // 加载
+        let loaded = CnCoderConfig::load_from_file(&config_path).unwrap();
+        assert_eq!(loaded.general.default_provider, "deepseek");
+        assert_eq!(loaded.general.default_model, "deepseek-v3");
+        assert_eq!(loaded.api_keys.get("deepseek").unwrap(), "sk-ds-test");
+    }
+
+    /// 测试配置目录自动创建
+    #[test]
+    fn test_auto_create_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        // 嵌套不存在的目录
+        let config_path = dir.path().join("a").join("b").join("config.toml");
+
+        let config = CnCoderConfig::default();
+        config.save_to_file(&config_path).unwrap();
+        assert!(config_path.exists());
+    }
+
+    /// 测试从不存在的文件加载
+    #[test]
+    fn test_load_nonexistent_file() {
+        let result = CnCoderConfig::load_from_file(Path::new("/nonexistent/config.toml"));
+        assert!(result.is_err());
+    }
+
+    /// 测试从无效 TOML 加载
+    #[test]
+    fn test_load_invalid_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        fs::write(&config_path, "invalid [[[[ toml").unwrap();
+
+        let result = CnCoderConfig::load_from_file(&config_path);
+        assert!(result.is_err());
+    }
+
+    /// 测试 API Key 获取 - 从配置文件
+    #[test]
+    fn test_get_api_key_from_config() {
+        let mut config = CnCoderConfig::default();
+        config.api_keys.insert("openai".to_string(), "sk-from-config".to_string());
+
+        // 清除环境变量，确保从配置文件获取
+        env::remove_var("OPENAI_API_KEY");
+
+        let key = config.get_api_key("openai");
+        assert_eq!(key, Some("sk-from-config".to_string()));
+    }
+
+    /// 测试 API Key 获取 - 大小写不敏感
+    #[test]
+    fn test_get_api_key_case_insensitive() {
+        let mut config = CnCoderConfig::default();
+        config.api_keys.insert("OpenAI".to_string(), "sk-test".to_string());
+
+        env::remove_var("OPENAI_API_KEY");
+
+        // 手动插入大写 key 时，get_api_key 使用 to_lowercase 查找，
+        // 但 HashMap key 仍是 "OpenAI"，所以小写查找不匹配。
+        // 通过 load() 加载的配置会自动规范化为小写。
+        let key = config.get_api_key("openai");
+        assert_eq!(key, None);
+
+        // 使用小写 key
+        config.api_keys.insert("openai".to_string(), "sk-test-lower".to_string());
+        let key = config.get_api_key("OpenAI");
+        assert_eq!(key, Some("sk-test-lower".to_string()));
+    }
+
+    /// 测试 API Key 获取 - 空字符串视为未设置
+    #[test]
+    fn test_get_api_key_empty_string() {
+        let mut config = CnCoderConfig::default();
+        config.api_keys.insert("openai".to_string(), "".to_string());
+
+        env::remove_var("OPENAI_API_KEY");
+
+        let key = config.get_api_key("openai");
+        assert_eq!(key, None);
+    }
+
+    /// 测试 API Key 获取 - 未配置时返回 None
+    #[test]
+    fn test_get_api_key_not_found() {
+        let config = CnCoderConfig::default();
+
+        // 清除可能存在的环境变量
+        env::remove_var("OPENAI_API_KEY");
+
+        let key = config.get_api_key("openai");
+        assert_eq!(key, None);
+    }
+
+    /// 测试完整的 TOML 配置解析
+    #[test]
+    fn test_full_toml_parse() {
+        let toml_str = r#"
+[general]
+default_provider = "anthropic"
+default_model = "claude-4-sonnet"
+context_window = 100000
+project_root = "/home/user/project"
+
+[[general.providers]]
+name = "openai"
+provider_type = "openai"
+model = "gpt-5"
+api_key_env = "OPENAI_API_KEY"
+
+[[general.providers]]
+name = "anthropic"
+provider_type = "anthropic"
+model = "claude-sonnet-4-20250514"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[api_keys]
+openai = "sk-openai-key"
+anthropic = "sk-ant-key"
+
+[agent]
+max_iterations = 50
+inference_timeout_secs = 60
+compaction_threshold = 100000
+auto_approve_low_risk = false
+plan_mode = true
+
+[sandbox]
+network_enabled = false
+strict_mode = true
+"#;
+
+        let config: CnCoderConfig = toml::from_str(toml_str).unwrap();
+
+        assert_eq!(config.general.default_provider, "anthropic");
+        assert_eq!(config.general.default_model, "claude-4-sonnet");
+        assert_eq!(config.general.context_window, 100_000);
+        assert_eq!(config.general.project_root, Some("/home/user/project".to_string()));
+
+        // 验证 providers 解析
+        assert_eq!(config.general.providers.len(), 2);
+        assert_eq!(config.general.providers[0].name, "openai");
+        assert_eq!(config.general.providers[0].provider_type, "openai");
+        assert_eq!(config.general.providers[0].model, "gpt-5");
+        assert_eq!(config.general.providers[0].api_key_env, Some("OPENAI_API_KEY".to_string()));
+        assert_eq!(config.general.providers[1].name, "anthropic");
+        assert_eq!(config.general.providers[1].provider_type, "anthropic");
+        assert_eq!(config.general.providers[1].model, "claude-sonnet-4-20250514");
+
+        assert_eq!(config.api_keys.get("openai").unwrap(), "sk-openai-key");
+        assert_eq!(config.api_keys.get("anthropic").unwrap(), "sk-ant-key");
+
+        assert_eq!(config.agent.max_iterations, 50);
+        assert_eq!(config.agent.inference_timeout_secs, 60);
+        assert_eq!(config.agent.compaction_threshold, 100_000);
+        assert!(!config.agent.auto_approve_low_risk);
+        assert!(config.agent.plan_mode);
+
+        assert!(!config.sandbox.network_enabled);
+        assert!(config.sandbox.strict_mode);
+    }
+
+    /// 测试部分 TOML 配置（缺失字段使用默认值）
+    #[test]
+    fn test_partial_toml_parse() {
+        let toml_str = r#"
+[general]
+default_provider = "deepseek"
+"#;
+
+        let config: CnCoderConfig = toml::from_str(toml_str).unwrap();
+
+        // 指定的值
+        assert_eq!(config.general.default_provider, "deepseek");
+        // 未指定的值使用默认值
+        assert_eq!(config.general.default_model, "gpt-5");
+        assert_eq!(config.general.context_window, 200_000);
+        assert!(config.api_keys.is_empty());
+        assert_eq!(config.agent.max_iterations, 100);
+        assert!(config.sandbox.network_enabled);
+    }
+
+    /// 测试空 TOML 配置（全部使用默认值）
+    #[test]
+    fn test_empty_toml_parse() {
+        let config: CnCoderConfig = toml::from_str("").unwrap();
+        assert_eq!(config.general.default_provider, "openai");
+        assert_eq!(config.general.default_model, "gpt-5");
+        assert_eq!(config.general.context_window, 200_000);
+    }
+
+    /// 测试 ConfigError 显示
+    #[test]
+    fn test_config_error_display() {
+        let err = ConfigError::IoError("文件不存在".to_string());
+        assert_eq!(format!("{}", err), "配置 IO 错误: 文件不存在");
+
+        let err = ConfigError::ParseError("无效的 TOML".to_string());
+        assert_eq!(format!("{}", err), "配置解析错误: 无效的 TOML");
+
+        let err = ConfigError::SerializeError("序列化失败".to_string());
+        assert_eq!(format!("{}", err), "配置序列化错误: 序列化失败");
+    }
+
+    /// 测试配置文件路径查找
+    #[test]
+    fn test_config_paths() {
+        // 项目级路径
+        let proj_path = project_config_path();
+        assert!(proj_path.is_some());
+        assert!(proj_path.unwrap().ends_with(CONFIG_FILE_NAME));
+
+        // 用户级路径
+        let user_path = user_config_path();
+        assert!(user_path.is_some());
+        assert!(user_path.unwrap().ends_with(CONFIG_FILE_NAME));
+    }
+
+    /// 测试 ProviderEntry 序列化和反序列化
+    #[test]
+    fn test_provider_entry_serialize_deserialize() {
+        let entry = ProviderEntry {
+            name: "openai".to_string(),
+            provider_type: "openai".to_string(),
+            model: "gpt-5".to_string(),
+            api_key_env: Some("OPENAI_API_KEY".to_string()),
+            base_url: None,
+        };
+
+        let toml_str = toml::to_string(&entry).unwrap();
+        let deserialized: ProviderEntry = toml::from_str(&toml_str).unwrap();
+
+        assert_eq!(deserialized.name, "openai");
+        assert_eq!(deserialized.provider_type, "openai");
+        assert_eq!(deserialized.model, "gpt-5");
+        assert_eq!(deserialized.api_key_env, Some("OPENAI_API_KEY".to_string()));
+        assert_eq!(deserialized.base_url, None);
+    }
+
+    /// 测试 providers 配置为空时的默认值
+    #[test]
+    fn test_providers_default_empty() {
+        let config = CnCoderConfig::default();
+        assert!(config.general.providers.is_empty());
+    }
+
+    /// 测试带 base_url 的 ProviderEntry
+    #[test]
+    fn test_provider_entry_with_base_url() {
+        let toml_str = r#"
+[general]
+default_provider = "custom"
+
+[[general.providers]]
+name = "custom"
+provider_type = "openai"
+model = "custom-model"
+base_url = "https://api.custom.com/v1"
+"#;
+
+        let config: CnCoderConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.general.providers.len(), 1);
+        assert_eq!(config.general.providers[0].base_url, Some("https://api.custom.com/v1".to_string()));
+        assert_eq!(config.general.providers[0].api_key_env, None);
+    }
+}

@@ -1,0 +1,144 @@
+// =============================================================================
+// CnCoder Server - 会话管理 Handler
+// =============================================================================
+// 处理会话的创建、查询、删除等操作。
+// =============================================================================
+
+use crate::error::ApiError;
+use crate::state::AppState;
+use crate::types::{CreateSessionRequest, SessionDetail, SessionInfo};
+use axum::extract::{Path, State};
+use axum::Json;
+
+/// 创建新会话
+///
+/// POST /api/sessions
+pub async fn create_session(
+    State(state): State<AppState>,
+    Json(req): Json<CreateSessionRequest>,
+) -> Result<Json<SessionInfo>, ApiError> {
+    // 生成会话 ID
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now();
+
+    // 获取当前配置中的默认模型
+    let config = state.config.read().await;
+    let model = config.general.default_model.clone();
+    let root_path = req
+        .root_path
+        .or_else(|| config.general.project_root.clone());
+    drop(config);
+
+    // 构建会话数据并保存
+    let session_data = cncoder_core::session_store::SessionData {
+        id: session_id.clone(),
+        title: req.title.clone(),
+        created_at: now,
+        updated_at: now,
+        status: cncoder_core::session::SessionStatus::New,
+        config: cncoder_core::session::SessionConfig {
+            plan_mode: req.plan_mode,
+            root_path,
+            ..Default::default()
+        },
+        messages: Vec::new(),
+    };
+
+    // 序列化并保存到文件
+    let json = serde_json::to_string_pretty(&session_data)
+        .map_err(|e| ApiError::session_create_failed(e.to_string()))?;
+
+    // 确保存储目录存在
+    let home = dirs::home_dir().ok_or_else(|| ApiError::internal("无法确定用户主目录"))?;
+    let dir = home.join(".cncoder").join("sessions");
+    tokio::fs::create_dir_all(&dir).await?;
+    let file_path = dir.join(format!("{}.json", session_id));
+    tokio::fs::write(&file_path, json).await?;
+
+    tracing::info!("创建会话: {}", session_id);
+
+    Ok(Json(SessionInfo {
+        id: session_id,
+        title: req.title,
+        created_at: now.to_rfc3339(),
+        updated_at: now.to_rfc3339(),
+        status: cncoder_core::session::SessionStatus::New,
+        message_count: 0,
+        model,
+    }))
+}
+
+/// 列出所有会话
+///
+/// GET /api/sessions
+pub async fn list_sessions(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<SessionInfo>>, ApiError> {
+    let metadata_list = state
+        .session_store
+        .list()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let sessions: Vec<SessionInfo> = metadata_list
+        .into_iter()
+        .map(|m| SessionInfo {
+            id: m.id,
+            title: m.title,
+            created_at: m.created_at.to_rfc3339(),
+            updated_at: m.updated_at.to_rfc3339(),
+            status: m.status,
+            message_count: m.message_count,
+            model: m.model,
+        })
+        .collect();
+
+    Ok(Json(sessions))
+}
+
+/// 获取会话详情
+///
+/// GET /api/sessions/:id
+pub async fn get_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<SessionDetail>, ApiError> {
+    let data = state
+        .session_store
+        .load(&id)
+        .await
+        .map_err(|_| ApiError::session_not_found(&id))?;
+
+    Ok(Json(SessionDetail {
+        id: data.id,
+        title: data.title,
+        created_at: data.created_at.to_rfc3339(),
+        updated_at: data.updated_at.to_rfc3339(),
+        status: data.status,
+        message_count: data.messages.len(),
+        model: "unknown".to_string(),
+        plan_mode: data.config.plan_mode,
+        root_path: data.config.root_path,
+    }))
+}
+
+/// 删除会话
+///
+/// DELETE /api/sessions/:id
+pub async fn delete_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state
+        .session_store
+        .delete(&id)
+        .await
+        .map_err(|_| ApiError::session_not_found(&id))?;
+
+    tracing::info!("删除会话: {}", id);
+
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "message": format!("会话 {} 已删除", id)
+    })))
+}

@@ -1,0 +1,47 @@
+[package]
+name = "cncoder-core"
+version = "0.1.0-alpha"
+edition = "2021"
+description = "CnCoder 核心引擎：Agent Loop 状态机、上下文管理、Prompt 构建、会话管理"
+authors = ["CnCoder Team"]
+license = "Apache-2.0"
+repository = "https://github.com/cncoder-community/cncoder"
+
+[dependencies]
+# 异步运行时
+tokio = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+
+# 序列化
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+# 目录路径
+dirs = { workspace = true }
+
+# 错误处理
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+
+# 日志
+tracing = { workspace = true }
+
+# UUID & 时间
+uuid = { workspace = true }
+chrono = { workspace = true }
+
+# 哈希计算
+sha2 = "0.10"
+
+# 内部依赖
+cncoder-models = { workspace = true }
+cncoder-tools = { workspace = true }
+cncoder-sandbox = { workspace = true }
+cncoder-plugins = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+pretty_assertions = { workspace = true }
+tempfile = "3"

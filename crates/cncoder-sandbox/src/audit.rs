@@ -1,0 +1,387 @@
+// =============================================================================
+// CnCoder Sandbox - 审计日志
+// =============================================================================
+
+use crate::error::{SandboxError, SandboxResult};
+use crate::permission::{ApprovalResult, OperationType, RiskLevel};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+/// 审计日志条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: String,
+    pub timestamp: DateTime<Utc>,
+    pub operation: OperationType,
+    pub target: String,
+    pub risk_level: RiskLevel,
+    pub result: ApprovalResult,
+    pub details: Option<String>,
+}
+
+/// 审计日志查询过滤器
+#[derive(Debug, Clone, Default)]
+pub struct AuditFilter {
+    /// 按操作类型过滤
+    pub operation: Option<OperationType>,
+    /// 按风险等级过滤（大于等于）
+    pub min_risk: Option<RiskLevel>,
+    /// 只看被拒绝的操作
+    pub denied_only: bool,
+    /// 时间范围起始
+    pub from: Option<DateTime<Utc>>,
+    /// 时间范围结束
+    pub to: Option<DateTime<Utc>>,
+}
+
+/// 审计日志管理器
+pub struct AuditLogger {
+    /// 日志文件路径
+    log_file: PathBuf,
+    /// 内存中的日志条目（最近 N 条）
+    recent_entries: VecDeque<AuditEntry>,
+    /// 最大内存条目数
+    max_entries: usize,
+}
+
+/// 默认最大内存条目数
+const DEFAULT_MAX_ENTRIES: usize = 1000;
+
+impl AuditLogger {
+    pub fn new(log_dir: PathBuf) -> Self {
+        // 确保日志目录存在
+        let log_file = log_dir.join("sandbox_audit.jsonl");
+        Self {
+            log_file,
+            recent_entries: VecDeque::with_capacity(DEFAULT_MAX_ENTRIES),
+            max_entries: DEFAULT_MAX_ENTRIES,
+        }
+    }
+
+    /// 使用自定义最大条目数创建
+    pub fn with_max_entries(log_dir: PathBuf, max_entries: usize) -> Self {
+        let log_file = log_dir.join("sandbox_audit.jsonl");
+        Self {
+            log_file,
+            recent_entries: VecDeque::with_capacity(max_entries),
+            max_entries,
+        }
+    }
+
+    /// 记录操作
+    pub async fn log(&mut self, entry: AuditEntry) {
+        tracing::info!(
+            "[AUDIT] {}: {:?} {} -> {:?}",
+            entry.timestamp,
+            entry.operation,
+            entry.target,
+            entry.result
+        );
+
+        // 添加到内存
+        if self.recent_entries.len() >= self.max_entries {
+            self.recent_entries.pop_front();
+        }
+        self.recent_entries.push_back(entry);
+    }
+
+    /// 创建一条审计日志
+    pub fn create_entry(
+        operation: OperationType,
+        target: String,
+        risk_level: RiskLevel,
+        result: ApprovalResult,
+        details: Option<String>,
+    ) -> AuditEntry {
+        AuditEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now(),
+            operation,
+            target,
+            risk_level,
+            result,
+            details,
+        }
+    }
+
+    /// 查询日志
+    pub fn query(&self, filter: AuditFilter) -> Vec<&AuditEntry> {
+        self.recent_entries
+            .iter()
+            .filter(|entry| {
+                // 按操作类型过滤
+                if let Some(ref op) = filter.operation {
+                    if std::mem::discriminant(&entry.operation) != std::mem::discriminant(op) {
+                        return false;
+                    }
+                }
+
+                // 按风险等级过滤
+                if let Some(ref min_risk) = filter.min_risk {
+                    if entry.risk_level < *min_risk {
+                        return false;
+                    }
+                }
+
+                // 只看被拒绝的操作
+                if filter.denied_only && entry.result.is_allowed() {
+                    return false;
+                }
+
+                // 时间范围过滤
+                if let Some(from) = filter.from {
+                    if entry.timestamp < from {
+                        return false;
+                    }
+                }
+                if let Some(to) = filter.to {
+                    if entry.timestamp > to {
+                        return false;
+                    }
+                }
+
+                true
+            })
+            .collect()
+    }
+
+    /// 获取最近的高风险操作
+    pub fn recent_high_risk(&self, count: usize) -> Vec<&AuditEntry> {
+        self.recent_entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.risk_level >= RiskLevel::High)
+            .take(count)
+            .collect()
+    }
+
+    /// 持久化日志到磁盘（JSONL 格式：每行一个 JSON 对象）
+    pub async fn flush(&self) -> SandboxResult<()> {
+        // 确保目录存在
+        if let Some(parent) = self.log_file.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| SandboxError::AuditError(format!("创建日志目录失败: {}", e)))?;
+        }
+
+        // 将内存中的条目追加写入文件
+        let mut lines = String::new();
+        for entry in &self.recent_entries {
+            let json = serde_json::to_string(entry)
+                .map_err(|e| SandboxError::AuditError(format!("序列化日志条目失败: {}", e)))?;
+            lines.push_str(&json);
+            lines.push('\n');
+        }
+
+        if !lines.is_empty() {
+            tokio::fs::write(&self.log_file, lines.as_bytes())
+                .await
+                .map_err(|e| SandboxError::AuditError(format!("写入日志文件失败: {}", e)))?;
+        }
+
+        Ok(())
+    }
+
+    /// 加载历史日志
+    pub async fn load(&mut self) -> SandboxResult<()> {
+        if !self.log_file.exists() {
+            return Ok(());
+        }
+
+        let content = tokio::fs::read_to_string(&self.log_file)
+            .await
+            .map_err(|e| SandboxError::AuditError(format!("读取日志文件失败: {}", e)))?;
+
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            match serde_json::from_str::<AuditEntry>(line) {
+                Ok(entry) => {
+                    if self.recent_entries.len() >= self.max_entries {
+                        self.recent_entries.pop_front();
+                    }
+                    self.recent_entries.push_back(entry);
+                }
+                Err(e) => {
+                    tracing::warn!("跳过无法解析的日志行: {} (错误: {})", line, e);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// 获取所有内存中的日志条目
+    pub fn entries(&self) -> &VecDeque<AuditEntry> {
+        &self.recent_entries
+    }
+
+    /// 获取内存中的日志条目数量
+    pub fn count(&self) -> usize {
+        self.recent_entries.len()
+    }
+
+    /// 获取日志文件路径
+    pub fn log_file_path(&self) -> &PathBuf {
+        &self.log_file
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::permission::OperationType;
+
+    fn make_entry(
+        operation: OperationType,
+        target: &str,
+        risk_level: RiskLevel,
+        result: ApprovalResult,
+    ) -> AuditEntry {
+        AuditEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now(),
+            operation,
+            target: target.to_string(),
+            risk_level,
+            result,
+            details: None,
+        }
+    }
+
+    #[test]
+    fn test_create_entry() {
+        let entry = AuditLogger::create_entry(
+            OperationType::FileRead,
+            "src/main.rs".to_string(),
+            RiskLevel::Low,
+            ApprovalResult::Approved,
+            None,
+        );
+        assert!(!entry.id.is_empty());
+        assert_eq!(entry.target, "src/main.rs");
+    }
+
+    #[tokio::test]
+    async fn test_log_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = AuditLogger::new(dir.path().to_path_buf());
+
+        let entry1 = make_entry(
+            OperationType::FileRead,
+            "src/main.rs",
+            RiskLevel::Low,
+            ApprovalResult::Approved,
+        );
+        let entry2 = make_entry(
+            OperationType::CommandExecute,
+            "rm -rf /",
+            RiskLevel::Dangerous,
+            ApprovalResult::Denied {
+                reason: "危险命令".to_string(),
+            },
+        );
+
+        logger.log(entry1).await;
+        logger.log(entry2).await;
+
+        assert_eq!(logger.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_query_by_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = AuditLogger::new(dir.path().to_path_buf());
+
+        logger.log(make_entry(OperationType::FileRead, "a.rs", RiskLevel::Low, ApprovalResult::Approved)).await;
+        logger.log(make_entry(OperationType::CommandExecute, "ls", RiskLevel::Low, ApprovalResult::Approved)).await;
+        logger.log(make_entry(OperationType::FileRead, "b.rs", RiskLevel::Low, ApprovalResult::Approved)).await;
+
+        let filter = AuditFilter {
+            operation: Some(OperationType::FileRead),
+            ..Default::default()
+        };
+        let results = logger.query(filter);
+        assert_eq!(results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_query_denied_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = AuditLogger::new(dir.path().to_path_buf());
+
+        logger.log(make_entry(OperationType::FileRead, "a.rs", RiskLevel::Low, ApprovalResult::Approved)).await;
+        logger.log(make_entry(
+            OperationType::CommandExecute,
+            "sudo rm -rf /",
+            RiskLevel::Dangerous,
+            ApprovalResult::Denied { reason: "危险".to_string() },
+        )).await;
+
+        let filter = AuditFilter {
+            denied_only: true,
+            ..Default::default()
+        };
+        let results = logger.query(filter);
+        assert_eq!(results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_recent_high_risk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = AuditLogger::new(dir.path().to_path_buf());
+
+        logger.log(make_entry(OperationType::FileRead, "a.rs", RiskLevel::Low, ApprovalResult::Approved)).await;
+        logger.log(make_entry(OperationType::CommandExecute, "sudo ls", RiskLevel::High, ApprovalResult::Denied { reason: "sudo".to_string() })).await;
+        logger.log(make_entry(OperationType::FileDelete, "b.rs", RiskLevel::Dangerous, ApprovalResult::Denied { reason: "危险".to_string() })).await;
+
+        let results = logger.recent_high_risk(10);
+        assert_eq!(results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_flush_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+
+        // 写入
+        let mut logger = AuditLogger::new(path.clone());
+        logger.log(make_entry(OperationType::FileRead, "test.rs", RiskLevel::Low, ApprovalResult::Approved)).await;
+        logger.log(make_entry(
+            OperationType::CommandExecute,
+            "rm -rf /",
+            RiskLevel::Dangerous,
+            ApprovalResult::Denied { reason: "危险".to_string() },
+        )).await;
+        logger.flush().await.unwrap();
+
+        // 读取
+        let mut logger2 = AuditLogger::new(path);
+        logger2.load().await.unwrap();
+        assert_eq!(logger2.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_max_entries_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = AuditLogger::with_max_entries(dir.path().to_path_buf(), 3);
+
+        for i in 0..5 {
+            logger.log(make_entry(
+                OperationType::FileRead,
+                &format!("file_{}.rs", i),
+                RiskLevel::Low,
+                ApprovalResult::Approved,
+            )).await;
+        }
+
+        // 应该只保留最后 3 条
+        assert_eq!(logger.count(), 3);
+    }
+}

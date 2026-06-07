@@ -1,0 +1,30 @@
+// =============================================================================
+// CnCoder Plugins - 插件系统
+// =============================================================================
+// 插件系统管理 CnCoder 的扩展机制，完全兼容 Claude Code 插件格式：
+// 1. Skills - 按需加载的工作流知识
+// 2. Hooks - 操作前后插入的自定义逻辑
+// 3. Subagents - 独立的 Agent 实例，隔离上下文
+// 4. Slash Commands - 自定义斜杠命令
+// =============================================================================
+
+pub mod commands;
+pub mod compat;
+pub mod error;
+pub mod hooks;
+pub mod runtime;
+pub mod skills;
+pub mod subagents;
+
+pub use commands::SlashCommand;
+pub use compat::{ClaudeCodePlugin, ClaudeCodeSettings, PluginCompatLayer, RuleFile};
+pub use error::{PluginError, PluginResult};
+pub use hooks::{
+    AgentHookConfig, Hook, HookContext, HookEvent, HookManager, HookResult, HookType,
+};
+pub use runtime::{
+    ConversationMessage, HookExecutionResult, PluginRuntime, SkillContext,
+    SkillExecutionResult,
+};
+pub use skills::{Skill, SkillMetadata};
+pub use subagents::{SubagentConfig, SubagentType};

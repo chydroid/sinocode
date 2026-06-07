@@ -1,0 +1,289 @@
+// =============================================================================
+// CnCoder Server - 请求/响应类型定义
+// =============================================================================
+// 定义 REST API 的请求体和响应体 JSON 结构。
+// =============================================================================
+
+use cncoder_core::SessionStatus;
+use cncoder_models::types::ChatMessage;
+use serde::{Deserialize, Serialize};
+
+// =============================================================================
+// 会话相关类型
+// =============================================================================
+
+/// 创建会话请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSessionRequest {
+    /// 会话标题（可选）
+    pub title: Option<String>,
+    /// 项目根目录（可选）
+    pub root_path: Option<String>,
+    /// 是否 Plan Mode
+    #[serde(default)]
+    pub plan_mode: bool,
+}
+
+/// 会话信息响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInfo {
+    /// 会话 ID
+    pub id: String,
+    /// 会话标题
+    pub title: Option<String>,
+    /// 创建时间
+    pub created_at: String,
+    /// 最后更新时间
+    pub updated_at: String,
+    /// 当前状态
+    pub status: SessionStatus,
+    /// 消息数量
+    pub message_count: usize,
+    /// 使用的模型名称
+    pub model: String,
+}
+
+/// 会话详情响应（包含配置信息）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionDetail {
+    /// 会话 ID
+    pub id: String,
+    /// 会话标题
+    pub title: Option<String>,
+    /// 创建时间
+    pub created_at: String,
+    /// 最后更新时间
+    pub updated_at: String,
+    /// 当前状态
+    pub status: SessionStatus,
+    /// 消息数量
+    pub message_count: usize,
+    /// 使用的模型名称
+    pub model: String,
+    /// 是否 Plan Mode
+    pub plan_mode: bool,
+    /// 项目根目录
+    pub root_path: Option<String>,
+}
+
+// =============================================================================
+// 对话相关类型
+// =============================================================================
+
+/// 发送消息请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatRequest {
+    /// 用户消息
+    pub message: String,
+    /// 指定模型（可选，覆盖默认路由）
+    pub model: Option<String>,
+}
+
+/// 对话消息响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessageInfo {
+    /// 消息角色
+    pub role: String,
+    /// 消息内容
+    pub content: String,
+    /// 工具调用（仅 assistant 角色）
+    pub tool_calls: Option<Vec<serde_json::Value>>,
+}
+
+impl From<&ChatMessage> for ChatMessageInfo {
+    fn from(msg: &ChatMessage) -> Self {
+        Self {
+            role: msg.role.clone(),
+            content: msg.content.clone(),
+            tool_calls: msg.tool_calls.as_ref().map(|tcs| {
+                tcs.iter()
+                    .map(|tc| {
+                        serde_json::json!({
+                            "id": tc.id,
+                            "type": tc.call_type,
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            }
+                        })
+                    })
+                    .collect()
+            }),
+        }
+    }
+}
+
+/// SSE 流式事件
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum SseEvent {
+    /// 流式文本 Token
+    #[serde(rename = "token")]
+    Token { content: String },
+    /// 工具调用开始
+    #[serde(rename = "tool_call")]
+    ToolCall {
+        call_id: String,
+        tool_name: String,
+        arguments: String,
+    },
+    /// 工具执行结果
+    #[serde(rename = "tool_result")]
+    ToolResult {
+        call_id: String,
+        tool_name: String,
+        success: bool,
+        content: String,
+    },
+    /// Agent 完成
+    #[serde(rename = "done")]
+    Done { output: String },
+    /// 错误
+    #[serde(rename = "error")]
+    Error { message: String },
+}
+
+// =============================================================================
+// 配置相关类型
+// =============================================================================
+
+/// 配置更新请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateConfigRequest {
+    /// 默认提供商（可选）
+    pub default_provider: Option<String>,
+    /// 默认模型（可选）
+    pub default_model: Option<String>,
+    /// 上下文窗口大小（可选）
+    pub context_window: Option<usize>,
+    /// 项目根目录（可选）
+    pub project_root: Option<String>,
+    /// 是否启用网络访问（可选）
+    pub network_enabled: Option<bool>,
+    /// 是否严格模式（可选）
+    pub strict_mode: Option<bool>,
+}
+
+// =============================================================================
+// 工具相关类型
+// =============================================================================
+
+/// 工具信息响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolInfo {
+    /// 工具名称
+    pub name: String,
+    /// 工具描述
+    pub description: String,
+    /// 工具分类
+    pub category: String,
+    /// 风险等级
+    pub risk_level: String,
+    /// 参数 Schema
+    pub parameters: serde_json::Value,
+    /// 是否需要审批
+    pub requires_approval: bool,
+}
+
+/// 执行工具请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecuteToolRequest {
+    /// 工具参数（JSON 对象）
+    pub arguments: serde_json::Value,
+}
+
+/// 执行工具响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecuteToolResponse {
+    /// 是否成功
+    pub success: bool,
+    /// 结果内容
+    pub content: Option<String>,
+    /// 错误信息
+    pub error: Option<String>,
+    /// 执行耗时（毫秒）
+    pub duration_ms: u64,
+}
+
+// =============================================================================
+// 文件操作相关类型
+// =============================================================================
+
+/// 文件树请求
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileTreeRequest {
+    /// 根目录路径
+    pub path: String,
+    /// 递归深度（可选，默认 3）
+    pub depth: Option<usize>,
+}
+
+/// 文件树节点
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileTreeNode {
+    /// 文件/目录名称
+    pub name: String,
+    /// 完整路径
+    pub path: String,
+    /// 是否为目录
+    pub is_dir: bool,
+    /// 子节点（仅目录有）
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub children: Vec<FileTreeNode>,
+}
+
+/// 读取文件响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadFileResponse {
+    /// 文件路径
+    pub path: String,
+    /// 文件内容
+    pub content: String,
+}
+
+/// 写入文件请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteFileRequest {
+    /// 文件路径
+    pub path: String,
+    /// 文件内容
+    pub content: String,
+}
+
+/// 编辑文件请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditFileRequest {
+    /// 文件路径
+    pub path: String,
+    /// 要替换的旧内容
+    pub old_str: String,
+    /// 替换后的新内容
+    pub new_str: String,
+}
+
+// =============================================================================
+// 模型相关类型
+// =============================================================================
+
+/// 模型信息响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    /// 提供商名称
+    pub provider: String,
+    /// 提供商类型
+    pub provider_type: String,
+    /// 默认模型
+    pub default_model: String,
+    /// 可用模型列表
+    pub available_models: Vec<String>,
+}
+
+/// 切换模型请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwitchModelRequest {
+    /// 提供商名称（可选）
+    pub provider: Option<String>,
+    /// 模型名称
+    pub model: String,
+}

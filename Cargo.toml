@@ -1,0 +1,111 @@
+# =============================================================================
+# CnCoder - 中国人的编码神器
+# AI 开发框架 - Rust Workspace 根配置
+# =============================================================================
+# Phase 0: 项目骨架搭建
+# 版本: 0.1.0-alpha
+# 许可证: Apache License 2.0
+# =============================================================================
+
+[workspace]
+# 工作区包含的所有 crate 成员
+members = [
+    "crates/cncoder-core",      # 核心引擎：Agent Loop、上下文管理、会话管理
+    "crates/cncoder-models",    # 模型抽象层：多模型统一接口与适配器
+    "crates/cncoder-tools",     # 工具系统：内置工具 + MCP 客户端
+    "crates/cncoder-sandbox",   # 安全沙箱：权限控制、沙箱隔离、审计日志
+    "crates/cncoder-plugins",   # 插件系统：Skills/Hooks/Subagents/Commands
+    "crates/cncoder-cli",       # CLI 界面：终端交互、命令解析
+    "crates/cncoder-server",    # 本地 HTTP 服务：供 GUI 调用的后端服务
+    "gui/src-tauri",            # Tauri GUI 桌面应用
+]
+
+# 全局依赖解析策略：使用最新的兼容版本
+resolver = "2"
+
+# =============================================================================
+# Workspace 级别的依赖版本统一管理
+# 所有 crate 通过 `workspace = true` 引用，确保版本一致性
+# =============================================================================
+[workspace.dependencies]
+# ── 异步运行时 ──
+tokio = { version = "1", features = ["full"] }
+
+# ── 序列化 ──
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.8"
+
+# ── 命令行解析 ──
+clap = { version = "4", features = ["derive"] }
+
+# ── HTTP 客户端 (用于模型 API 调用) ──
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "charset", "http2"] }
+
+# ── JSON-RPC (用于 MCP 协议通信) ──
+jsonrpsee = { version = "0.24", features = ["client"] }
+
+# ── 日志与追踪 ──
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# ── 错误处理 ──
+thiserror = "2"
+anyhow = "1"
+
+# ── 异步工具 ──
+futures = "0.3"
+async-trait = "0.1"
+
+# ── 数据存储 ──
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# ── UUID 生成 ──
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# ── 时间处理 ──
+chrono = { version = "0.4", features = ["serde"] }
+
+# ── HTTP 服务器 ──
+axum = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+
+# ── 文件搜索 ──
+glob = "0.3"
+
+# ── 测试工具 ──
+proptest = "1"
+pretty_assertions = "1"
+tempfile = "3"
+
+# ── 目录路径 ──
+dirs = "5"
+
+# ── 内部 crate 依赖 ──
+cncoder-core = { path = "crates/cncoder-core" }
+cncoder-models = { path = "crates/cncoder-models" }
+cncoder-tools = { path = "crates/cncoder-tools" }
+cncoder-sandbox = { path = "crates/cncoder-sandbox" }
+cncoder-plugins = { path = "crates/cncoder-plugins" }
+
+# =============================================================================
+# 全局 Profile 配置
+# =============================================================================
+[profile.release]
+# 发布构建优化：平衡性能和编译时间
+opt-level = 3
+lto = "thin"          # 薄 LTO：减少二进制体积，编译时间可控
+codegen-units = 1     # 单一代码生成单元：最大化优化
+strip = true          # 去除调试符号
+panic = "abort"       # 发布模式使用 abort 减少二进制体积
+
+[profile.dev]
+# 开发构建优化：快速编译
+opt-level = 0
+debug = true
+
+[profile.test]
+# 测试构建：启用一些优化以加速测试运行
+opt-level = 1

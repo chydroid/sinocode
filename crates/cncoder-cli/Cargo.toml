@@ -1,0 +1,51 @@
+[package]
+name = "cncoder-cli"
+version = "0.1.0-alpha"
+edition = "2021"
+description = "CnCoder CLI：终端交互界面、命令解析"
+authors = ["CnCoder Team"]
+license = "Apache-2.0"
+repository = "https://github.com/cncoder-community/cncoder"
+
+# CLI 是二进制 crate
+[[bin]]
+name = "cncoder"
+path = "src/main.rs"
+
+[dependencies]
+# 异步运行时
+tokio = { workspace = true }
+
+# 命令行解析
+clap = { workspace = true }
+
+# 日志
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# 错误处理
+anyhow = { workspace = true }
+
+# 序列化
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# 异步流处理
+futures = { workspace = true }
+
+# 行编辑（支持历史、补全）
+rustyline = "14"
+
+# TUI 界面
+ratatui = "0.29"
+crossterm = "0.28"
+
+# HTTP 客户端（用于自动更新检查）
+reqwest = { workspace = true }
+
+# 内部依赖
+cncoder-core = { workspace = true }
+cncoder-models = { workspace = true }
+cncoder-tools = { workspace = true }
+cncoder-sandbox = { workspace = true }
+cncoder-plugins = { workspace = true }

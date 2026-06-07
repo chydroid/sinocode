@@ -1,0 +1,1021 @@
+// =============================================================================
+// CnCoder Plugins - 插件运行时
+// =============================================================================
+// 管理所有已加载的插件，提供执行接口：
+// 1. Hook 执行 - 在 Agent 操作前后插入自定义逻辑
+// 2. Skill 执行 - 按需加载工作流知识并注入 Prompt
+// 3. Slash Command 执行 - 自定义斜杠命令
+// 4. Subagent 管理 - 提供 Subagent 配置查询
+// =============================================================================
+
+use crate::commands::SlashCommand;
+use crate::compat::{ClaudeCodePlugin, PluginCompatLayer, RuleFile};
+use crate::error::{PluginError, PluginResult};
+use crate::hooks::{HookContext, HookEvent, HookManager, HookResult};
+use crate::skills::Skill;
+use crate::subagents::SubagentConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+use tracing::{debug, info, warn};
+
+/// 插件运行时
+///
+/// 管理所有已加载的插件，提供执行接口
+pub struct PluginRuntime {
+    /// 已加载的插件
+    plugin: ClaudeCodePlugin,
+    /// 项目根目录
+    project_root: PathBuf,
+    /// Hook 管理器（增强版，支持 3 种 Hook 类型）
+    hook_manager: Arc<RwLock<HookManager>>,
+    /// Hook 执行结果缓存
+    hook_results: Arc<RwLock<HashMap<String, HookResult>>>,
+}
+
+/// Hook 执行结果（兼容旧接口）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookExecutionResult {
+    /// Hook 名称
+    pub hook_name: String,
+    /// 触发的事件类型
+    pub event: HookEvent,
+    /// 是否执行成功
+    pub success: bool,
+    /// 命令标准输出
+    pub output: Option<String>,
+    /// 错误信息
+    pub error: Option<String>,
+    /// 执行耗时（毫秒）
+    pub duration_ms: u64,
+}
+
+impl From<HookResult> for HookExecutionResult {
+    fn from(result: HookResult) -> Self {
+        Self {
+            hook_name: result.hook_name,
+            event: HookEvent::PreToolUse, // 默认值，实际使用时由调用方设置
+            success: result.proceed,
+            output: result.output,
+            error: result.reason,
+            duration_ms: result.duration_ms,
+        }
+    }
+}
+
+/// Skill 执行上下文
+#[derive(Debug, Clone)]
+pub struct SkillContext {
+    /// 项目根目录
+    pub project_root: PathBuf,
+    /// 当前正在编辑的文件
+    pub current_file: Option<PathBuf>,
+    /// 用户消息
+    pub user_message: String,
+    /// 对话历史
+    pub conversation_history: Vec<ConversationMessage>,
+}
+
+/// 简化的对话消息（避免对 cncoder-models 的直接依赖）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationMessage {
+    /// 消息角色
+    pub role: String,
+    /// 消息内容
+    pub content: String,
+}
+
+/// Skill 执行结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillExecutionResult {
+    /// Skill 名称
+    pub skill_name: String,
+    /// Skill 的指令内容（注入到 Prompt 中）
+    pub instructions: String,
+    /// Skill 引用的相关文件
+    pub relevant_files: Vec<PathBuf>,
+    /// 是否执行成功
+    pub success: bool,
+}
+
+impl PluginRuntime {
+    /// 创建新的插件运行时
+    ///
+    /// 从项目根目录加载所有插件（.cncoder/ 和 .claude/）
+    pub async fn new(project_root: PathBuf) -> PluginResult<Self> {
+        let compat = PluginCompatLayer::new(project_root.clone());
+        let plugin = compat.load_all().await?;
+
+        // 创建 Hook 管理器并从插件加载 Hook
+        let mut hook_manager = HookManager::new();
+        hook_manager.set_project_root(project_root.clone());
+        for hook in &plugin.hooks {
+            hook_manager.register(hook.clone());
+        }
+
+        // 尝试从 settings.json 加载 Hook 配置
+        for dir_name in &[".cncoder", ".claude"] {
+            let settings_path = project_root.join(dir_name).join("settings.json");
+            if settings_path.exists() {
+                if let Err(e) = hook_manager.load_from_settings(&settings_path).await {
+                    warn!("从 {} 加载 Hook 配置失败: {}", settings_path.display(), e);
+                }
+            }
+        }
+
+        info!(
+            "插件运行时初始化完成: {} 个 Skills, {} 个 Hooks, {} 个命令, {} 个 Subagents",
+            plugin.skills.len(),
+            hook_manager.list_hooks().len(),
+            plugin.commands.len(),
+            plugin.subagents.len(),
+        );
+
+        Ok(Self {
+            plugin,
+            project_root,
+            hook_manager: Arc::new(RwLock::new(hook_manager)),
+            hook_results: Arc::new(RwLock::new(HashMap::new())),
+        })
+    }
+
+    /// 创建空的插件运行时（作为初始化失败的回退）
+    pub fn empty(project_root: PathBuf) -> Self {
+        Self {
+            plugin: ClaudeCodePlugin::empty(),
+            project_root,
+            hook_manager: Arc::new(RwLock::new(HookManager::new())),
+            hook_results: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// 重新加载插件
+    pub async fn reload(&mut self) -> PluginResult<()> {
+        let compat = PluginCompatLayer::new(self.project_root.clone());
+        self.plugin = compat.load_all().await?;
+        self.hook_results.write().await.clear();
+
+        // 重新加载 Hook 管理器
+        let mut hook_manager = HookManager::new();
+        hook_manager.set_project_root(self.project_root.clone());
+        for hook in &self.plugin.hooks {
+            hook_manager.register(hook.clone());
+        }
+        *self.hook_manager.write().await = hook_manager;
+
+        info!("插件运行时重新加载完成");
+        Ok(())
+    }
+
+    /// 获取项目指令（CNCODER.md / CLAUDE.md）
+    pub fn project_instructions(&self) -> Option<&str> {
+        self.plugin.project_instructions.as_deref()
+    }
+
+    /// 获取所有规则
+    pub fn rules(&self) -> &[RuleFile] {
+        &self.plugin.rules
+    }
+
+    // =========================================================================
+    // Hook 执行
+    // =========================================================================
+
+    /// 执行指定事件类型的所有 Hooks
+    ///
+    /// 使用增强版 HookManager 执行，支持 Command/Prompt/Agent 三种类型。
+    /// 返回所有 Hook 的执行结果。
+    pub async fn execute_hooks(
+        &self,
+        event: HookEvent,
+        context: &HookContext,
+    ) -> Vec<HookExecutionResult> {
+        let manager = self.hook_manager.read().await;
+        let results = manager.execute_hooks(event.clone(), context).await;
+
+        // 转换为兼容的 HookExecutionResult
+        let compat_results: Vec<HookExecutionResult> = results
+            .into_iter()
+            .map(|r| HookExecutionResult {
+                hook_name: r.hook_name.clone(),
+                event: event.clone(),
+                success: r.proceed,
+                output: r.output.clone(),
+                error: r.reason.clone(),
+                duration_ms: r.duration_ms,
+            })
+            .collect();
+
+        // 缓存结果
+        let mut cache = self.hook_results.write().await;
+        for result in &compat_results {
+            cache.insert(result.hook_name.clone(), HookResult {
+                hook_name: result.hook_name.clone(),
+                proceed: result.success,
+                reason: result.error.clone(),
+                modified_input: None,
+                output: result.output.clone(),
+                duration_ms: result.duration_ms,
+            });
+        }
+
+        compat_results
+    }
+
+    /// 检查 Hook 是否允许操作继续
+    ///
+    /// 如果任何 Hook 返回 "deny" 或执行失败，则操作被阻止
+    pub fn should_proceed(&self, results: &[HookExecutionResult]) -> bool {
+        for result in results {
+            // 执行失败的 Hook 阻止操作
+            if !result.success {
+                warn!("Hook '{}' 执行失败，操作被阻止", result.hook_name);
+                return false;
+            }
+
+            // 输出包含 "deny" 的 Hook 阻止操作
+            if let Some(ref output) = result.output {
+                if output.trim().eq_ignore_ascii_case("deny")
+                    || output.trim().to_lowercase().contains("deny")
+                {
+                    warn!(
+                        "Hook '{}' 返回 deny，操作被阻止",
+                        result.hook_name
+                    );
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+
+    /// 获取 Hook 管理器引用
+    pub fn hook_manager(&self) -> &Arc<RwLock<HookManager>> {
+        &self.hook_manager
+    }
+
+    // =========================================================================
+    // Skill 执行
+    // =========================================================================
+
+    /// 查找匹配用户输入的 Skill
+    ///
+    /// 匹配策略：
+    /// 1. 精确匹配 Skill 名称
+    /// 2. 匹配 Skill 标签（中英文不敏感）
+    /// 3. 匹配 Skill 描述中的关键词
+    pub fn find_matching_skill(&self, user_input: &str) -> Option<&Skill> {
+        let input_lower = user_input.to_lowercase();
+
+        // 1. 精确匹配名称
+        if let Some(skill) = self
+            .plugin
+            .skills
+            .iter()
+            .find(|s| s.metadata.name.to_lowercase() == input_lower)
+        {
+            return Some(skill);
+        }
+
+        // 2. 匹配标签（中英文不敏感）
+        if let Some(skill) = self.plugin.skills.iter().find(|s| {
+            s.metadata
+                .tags
+                .iter()
+                .any(|tag| tag.to_lowercase() == input_lower)
+        }) {
+            return Some(skill);
+        }
+
+        // 3. 匹配描述中的关键词
+        if let Some(skill) = self.plugin.skills.iter().find(|s| {
+            let desc_lower = s.metadata.description.to_lowercase();
+            // 支持空格分隔的多个关键词
+            input_lower
+                .split_whitespace()
+                .all(|keyword| desc_lower.contains(keyword))
+        }) {
+            return Some(skill);
+        }
+
+        None
+    }
+
+    /// 执行 Skill
+    ///
+    /// 读取 Skill 的完整内容（SKILL.md），返回 Skill 的指令文本，
+    /// 用于注入到 Prompt 中。Skill 不直接执行，而是作为上下文提供给模型。
+    pub async fn execute_skill(
+        &self,
+        skill_name: &str,
+        context: &SkillContext,
+    ) -> PluginResult<SkillExecutionResult> {
+        let skill = self
+            .plugin
+            .skills
+            .iter()
+            .find(|s| s.metadata.name == skill_name)
+            .ok_or_else(|| PluginError::Other(format!("未找到 Skill: {}", skill_name)))?;
+
+        // 构建 Skill 指令文本
+        let mut instructions = format!(
+            "# Skill: {}\n\n{}\n\n## 上下文信息\n- 项目目录: {}\n- 用户消息: {}",
+            skill.metadata.name,
+            skill.content,
+            context.project_root.display(),
+            context.user_message,
+        );
+
+        if let Some(ref file) = context.current_file {
+            instructions.push_str(&format!("\n- 当前文件: {}", file.display()));
+        }
+
+        // 收集相关文件路径
+        let relevant_files: Vec<PathBuf> = skill
+            .supporting_files
+            .iter()
+            .chain(skill.scripts.iter())
+            .map(|p| self.project_root.join(p))
+            .collect();
+
+        debug!("执行 Skill: {}, 指令长度: {} 字节", skill_name, instructions.len());
+
+        Ok(SkillExecutionResult {
+            skill_name: skill_name.to_string(),
+            instructions,
+            relevant_files,
+            success: true,
+        })
+    }
+
+    /// 获取所有 Skill 的元数据摘要（用于 Prompt 注入）
+    ///
+    /// 生成一个简洁的 Skill 列表，描述每个 Skill 的名称和用途，
+    /// 以便模型了解可用的 Skill 并决定是否使用。
+    pub fn skill_metadata_summary(&self) -> String {
+        if self.plugin.skills.is_empty() {
+            return "当前没有可用的 Skill。".to_string();
+        }
+
+        let mut summary = String::from("## 可用的 Skills\n\n");
+        for skill in &self.plugin.skills {
+            summary.push_str(&format!(
+                "- **{}**: {}",
+                skill.metadata.name, skill.metadata.description
+            ));
+            if !skill.metadata.tags.is_empty() {
+                summary.push_str(&format!(" [标签: {}]", skill.metadata.tags.join(", ")));
+            }
+            if skill.metadata.disable_model_invocation {
+                summary.push_str(" (需手动触发)");
+            }
+            summary.push('\n');
+        }
+        summary
+    }
+
+    // =========================================================================
+    // Slash Command 执行
+    // =========================================================================
+
+    /// 查找斜杠命令
+    pub fn find_command(&self, name: &str) -> Option<&SlashCommand> {
+        self.plugin.commands.iter().find(|c| c.name == name)
+    }
+
+    /// 执行斜杠命令
+    ///
+    /// 如果命令有 handler（可执行脚本），执行它；
+    /// 否则返回命令的帮助文本（handler 内容作为模板）
+    pub async fn execute_command(
+        &self,
+        name: &str,
+        args: &[String],
+    ) -> PluginResult<String> {
+        let command = self
+            .find_command(name)
+            .ok_or_else(|| PluginError::Other(format!("未找到命令: /{}", name)))?;
+
+        // 检查 handler 是否看起来像可执行脚本
+        let handler = command.handler.trim();
+
+        // 如果 handler 以 shebang (#!) 开头或是一个可执行命令行，
+        // 则尝试执行它
+        if handler.starts_with("#!") || self.is_executable_command(handler) {
+            // 将参数拼接到命令中
+            let full_command = if args.is_empty() {
+                handler.to_string()
+            } else {
+                format!("{} {}", handler, args.join(" "))
+            };
+
+            debug!("执行斜杠命令: /{} -> {}", name, full_command);
+
+            #[cfg(target_os = "windows")]
+            let mut cmd = tokio::process::Command::new("cmd");
+            #[cfg(target_os = "windows")]
+            cmd.args(["/C", &full_command]);
+
+            #[cfg(not(target_os = "windows"))]
+            let mut cmd = tokio::process::Command::new("sh");
+            #[cfg(not(target_os = "windows"))]
+            cmd.args(["-c", &full_command]);
+
+            let output = cmd
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .current_dir(&self.project_root)
+                .output()
+                .await?;
+
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                return Err(PluginError::Other(format!(
+                    "命令 /{} 执行失败: {}",
+                    name,
+                    stderr.trim()
+                )));
+            }
+
+            Ok(stdout)
+        } else {
+            // handler 是模板/帮助文本，直接返回
+            // 替换参数占位符
+            let mut result = handler.to_string();
+            for (i, arg) in args.iter().enumerate() {
+                result = result.replace(&format!("{{{{arg_{}}}}}", i), arg);
+                result = result.replace(&format!("{{{{args[{}]}}}}", i), arg);
+            }
+            // 替换所有参数占位符
+            result = result.replace("{{args}}", &args.join(" "));
+
+            Ok(result)
+        }
+    }
+
+    /// 判断 handler 是否是可执行命令
+    ///
+    /// 简单启发式：如果 handler 是单行且不包含 Markdown 语法，
+    /// 则认为它是可执行命令
+    fn is_executable_command(&self, handler: &str) -> bool {
+        let trimmed = handler.trim();
+        // 单行且不以 # 开头（Markdown 标题）且不包含换行
+        !trimmed.contains('\n') && !trimmed.starts_with('#')
+    }
+
+    /// 获取所有可用命令列表
+    ///
+    /// 返回 (命令名, 描述) 的列表
+    pub fn list_commands(&self) -> Vec<(&str, &str)> {
+        self.plugin
+            .commands
+            .iter()
+            .map(|c| (c.name.as_str(), c.description.as_str()))
+            .collect()
+    }
+
+    // =========================================================================
+    // Subagent 管理
+    // =========================================================================
+
+    /// 获取 Subagent 配置
+    pub fn get_subagent(&self, name: &str) -> Option<&SubagentConfig> {
+        self.plugin.subagents.iter().find(|s| s.name == name)
+    }
+
+    /// 列出所有 Subagent
+    ///
+    /// 返回 (名称, 描述) 的列表
+    pub fn list_subagents(&self) -> Vec<(&str, &str)> {
+        self.plugin
+            .subagents
+            .iter()
+            .map(|s| (s.name.as_str(), s.description.as_str()))
+            .collect()
+    }
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::CommandArg;
+    use crate::hooks::{Hook, HookType};
+    use crate::skills::SkillMetadata;
+    use crate::subagents::SubagentType;
+    use std::fs;
+
+    /// 创建测试用的 PluginRuntime（不依赖文件系统）
+    fn create_test_runtime() -> PluginRuntime {
+        let plugin = ClaudeCodePlugin {
+            project_instructions: Some("测试项目指令".to_string()),
+            settings: None,
+            rules: vec![RuleFile {
+                name: "test-rule".to_string(),
+                content: "测试规则内容".to_string(),
+                path: PathBuf::from(".cncoder/rules/test.md"),
+            }],
+            skills: vec![
+                Skill {
+                    metadata: SkillMetadata {
+                        name: "review".to_string(),
+                        description: "Code review skill 代码审查技能".to_string(),
+                        version: "1.0.0".to_string(),
+                        disable_model_invocation: false,
+                        tags: vec!["review".to_string(), "审查".to_string()],
+                        author: None,
+                    },
+                    content: "# Review Skill\n审查代码质量。".to_string(),
+                    supporting_files: vec!["review/checklist.md".to_string()],
+                    scripts: vec![],
+                },
+                Skill {
+                    metadata: SkillMetadata {
+                        name: "deploy".to_string(),
+                        description: "Deploy the project 部署项目".to_string(),
+                        version: "1.0.0".to_string(),
+                        disable_model_invocation: true,
+                        tags: vec!["deploy".to_string(), "部署".to_string()],
+                        author: None,
+                    },
+                    content: "# Deploy Skill\n部署项目到服务器。".to_string(),
+                    supporting_files: vec![],
+                    scripts: vec!["deploy.sh".to_string()],
+                },
+                Skill {
+                    metadata: SkillMetadata {
+                        name: "security-review".to_string(),
+                        description: "Security audit and vulnerability scan 安全审计与漏洞扫描".to_string(),
+                        version: "1.0.0".to_string(),
+                        disable_model_invocation: false,
+                        tags: vec!["security".to_string(), "安全".to_string(), "review".to_string()],
+                        author: None,
+                    },
+                    content: "# Security Review\n安全审查流程。".to_string(),
+                    supporting_files: vec![],
+                    scripts: vec![],
+                },
+            ],
+            hooks: vec![
+                Hook {
+                    name: "edit-check".to_string(),
+                    event: HookEvent::PreToolUse,
+                    hook_type: HookType::Command,
+                    command: Some("echo allowed".to_string()),
+                    prompt: None,
+                    agent_config: None,
+                    matcher: Some("Edit".to_string()),
+                    enabled: true,
+                    status_message: Some("检查编辑权限".to_string()),
+                },
+                Hook {
+                    name: "bash-check".to_string(),
+                    event: HookEvent::PreToolUse,
+                    hook_type: HookType::Command,
+                    command: Some("echo deny".to_string()),
+                    prompt: None,
+                    agent_config: None,
+                    matcher: Some("Bash".to_string()),
+                    enabled: true,
+                    status_message: Some("检查命令执行权限".to_string()),
+                },
+                Hook {
+                    name: "session-start".to_string(),
+                    event: HookEvent::SessionStart,
+                    hook_type: HookType::Command,
+                    command: Some("echo session started".to_string()),
+                    prompt: None,
+                    agent_config: None,
+                    matcher: None,
+                    enabled: true,
+                    status_message: None,
+                },
+            ],
+            commands: vec![
+                SlashCommand {
+                    name: "commit".to_string(),
+                    description: "生成提交信息".to_string(),
+                    args: vec![CommandArg {
+                        name: "message".to_string(),
+                        description: "提交信息".to_string(),
+                        required: false,
+                    }],
+                    handler: "# Commit Command\n生成规范的 Git 提交信息。".to_string(),
+                },
+                SlashCommand {
+                    name: "build".to_string(),
+                    description: "构建项目".to_string(),
+                    args: vec![],
+                    handler: "cargo build --release".to_string(),
+                },
+            ],
+            subagents: vec![
+                SubagentConfig {
+                    name: "explorer".to_string(),
+                    subagent_type: SubagentType::Explore,
+                    description: "探索代码库结构".to_string(),
+                    allowed_tools: vec!["Grep".to_string(), "Read".to_string()],
+                    disallowed_tools: vec!["Edit".to_string()],
+                    model: None,
+                    max_iterations: Some(10),
+                },
+                SubagentConfig {
+                    name: "reviewer".to_string(),
+                    subagent_type: SubagentType::Review,
+                    description: "代码审查".to_string(),
+                    allowed_tools: vec!["Read".to_string(), "Grep".to_string()],
+                    disallowed_tools: vec![],
+                    model: None,
+                    max_iterations: Some(5),
+                },
+            ],
+            mcp_servers: HashMap::new(),
+        };
+
+        // 创建 Hook 管理器
+        let mut hook_manager = HookManager::new();
+        for hook in &plugin.hooks {
+            hook_manager.register(hook.clone());
+        }
+
+        PluginRuntime {
+            plugin,
+            project_root: PathBuf::from("/tmp/test-project"),
+            hook_manager: Arc::new(RwLock::new(hook_manager)),
+            hook_results: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    // ---- Skill 查找测试 ----
+
+    #[test]
+    fn test_find_skill_by_exact_name() {
+        let runtime = create_test_runtime();
+
+        // 精确匹配名称（不区分大小写）
+        let skill = runtime.find_matching_skill("review");
+        assert!(skill.is_some());
+        assert_eq!(skill.unwrap().metadata.name, "review");
+
+        let skill = runtime.find_matching_skill("Review");
+        assert!(skill.is_some());
+        assert_eq!(skill.unwrap().metadata.name, "review");
+
+        let skill = runtime.find_matching_skill("DEPLOY");
+        assert!(skill.is_some());
+        assert_eq!(skill.unwrap().metadata.name, "deploy");
+    }
+
+    #[test]
+    fn test_find_skill_by_tag() {
+        let runtime = create_test_runtime();
+
+        // 通过标签匹配
+        let skill = runtime.find_matching_skill("审查");
+        assert!(skill.is_some());
+        assert_eq!(skill.unwrap().metadata.name, "review");
+
+        let skill = runtime.find_matching_skill("部署");
+        assert!(skill.is_some());
+        assert_eq!(skill.unwrap().metadata.name, "deploy");
+
+        let skill = runtime.find_matching_skill("安全");
+        assert!(skill.is_some());
+        assert_eq!(skill.unwrap().metadata.name, "security-review");
+    }
+
+    #[test]
+    fn test_find_skill_by_description_keyword() {
+        let runtime = create_test_runtime();
+
+        // 通过描述中的关键词匹配
+        let skill = runtime.find_matching_skill("代码审查");
+        assert!(skill.is_some());
+        assert_eq!(skill.unwrap().metadata.name, "review");
+
+        let skill = runtime.find_matching_skill("漏洞扫描");
+        assert!(skill.is_some());
+        assert_eq!(skill.unwrap().metadata.name, "security-review");
+    }
+
+    #[test]
+    fn test_find_skill_not_found() {
+        let runtime = create_test_runtime();
+
+        let skill = runtime.find_matching_skill("nonexistent");
+        assert!(skill.is_none());
+    }
+
+    // ---- Hook 结果判断测试 ----
+
+    #[test]
+    fn test_should_proceed_all_success() {
+        let results = vec![
+            HookExecutionResult {
+                hook_name: "hook1".to_string(),
+                event: HookEvent::PreToolUse,
+                success: true,
+                output: Some("allowed".to_string()),
+                error: None,
+                duration_ms: 10,
+            },
+            HookExecutionResult {
+                hook_name: "hook2".to_string(),
+                event: HookEvent::PreToolUse,
+                success: true,
+                output: Some("ok".to_string()),
+                error: None,
+                duration_ms: 5,
+            },
+        ];
+
+        let runtime = create_test_runtime();
+        assert!(runtime.should_proceed(&results));
+    }
+
+    #[test]
+    fn test_should_proceed_deny_output() {
+        let results = vec![
+            HookExecutionResult {
+                hook_name: "hook1".to_string(),
+                event: HookEvent::PreToolUse,
+                success: true,
+                output: Some("deny".to_string()),
+                error: None,
+                duration_ms: 10,
+            },
+        ];
+
+        let runtime = create_test_runtime();
+        assert!(!runtime.should_proceed(&results));
+    }
+
+    #[test]
+    fn test_should_proceed_deny_in_output() {
+        let results = vec![
+            HookExecutionResult {
+                hook_name: "hook1".to_string(),
+                event: HookEvent::PreToolUse,
+                success: true,
+                output: Some("Operation deny: not allowed".to_string()),
+                error: None,
+                duration_ms: 10,
+            },
+        ];
+
+        let runtime = create_test_runtime();
+        assert!(!runtime.should_proceed(&results));
+    }
+
+    #[test]
+    fn test_should_proceed_failed_hook() {
+        let results = vec![
+            HookExecutionResult {
+                hook_name: "hook1".to_string(),
+                event: HookEvent::PreToolUse,
+                success: false,
+                output: None,
+                error: Some("command not found".to_string()),
+                duration_ms: 10,
+            },
+        ];
+
+        let runtime = create_test_runtime();
+        assert!(!runtime.should_proceed(&results));
+    }
+
+    #[test]
+    fn test_should_proceed_empty_results() {
+        let runtime = create_test_runtime();
+        assert!(runtime.should_proceed(&[]));
+    }
+
+    // ---- 命令列表测试 ----
+
+    #[test]
+    fn test_list_commands() {
+        let runtime = create_test_runtime();
+        let commands = runtime.list_commands();
+
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0], ("commit", "生成提交信息"));
+        assert_eq!(commands[1], ("build", "构建项目"));
+    }
+
+    #[test]
+    fn test_find_command() {
+        let runtime = create_test_runtime();
+
+        let cmd = runtime.find_command("commit");
+        assert!(cmd.is_some());
+        assert_eq!(cmd.unwrap().name, "commit");
+
+        let cmd = runtime.find_command("nonexistent");
+        assert!(cmd.is_none());
+    }
+
+    // ---- Subagent 测试 ----
+
+    #[test]
+    fn test_list_subagents() {
+        let runtime = create_test_runtime();
+        let subagents = runtime.list_subagents();
+
+        assert_eq!(subagents.len(), 2);
+        assert_eq!(subagents[0], ("explorer", "探索代码库结构"));
+        assert_eq!(subagents[1], ("reviewer", "代码审查"));
+    }
+
+    #[test]
+    fn test_get_subagent() {
+        let runtime = create_test_runtime();
+
+        let subagent = runtime.get_subagent("explorer");
+        assert!(subagent.is_some());
+        assert_eq!(subagent.unwrap().name, "explorer");
+
+        let subagent = runtime.get_subagent("nonexistent");
+        assert!(subagent.is_none());
+    }
+
+    // ---- 项目指令和规则测试 ----
+
+    #[test]
+    fn test_project_instructions() {
+        let runtime = create_test_runtime();
+        assert_eq!(runtime.project_instructions(), Some("测试项目指令"));
+    }
+
+    #[test]
+    fn test_rules() {
+        let runtime = create_test_runtime();
+        assert_eq!(runtime.rules().len(), 1);
+        assert_eq!(runtime.rules()[0].name, "test-rule");
+    }
+
+    // ---- Skill 元数据摘要测试 ----
+
+    #[test]
+    fn test_skill_metadata_summary() {
+        let runtime = create_test_runtime();
+        let summary = runtime.skill_metadata_summary();
+
+        assert!(summary.contains("review"));
+        assert!(summary.contains("deploy"));
+        assert!(summary.contains("security-review"));
+        assert!(summary.contains("需手动触发")); // deploy 的 disable_model_invocation
+    }
+
+    // ---- Skill 执行测试 ----
+
+    #[test]
+    fn test_hook_context_to_json() {
+        let context = HookContext::new(HookEvent::PreToolUse)
+            .with_tool_name("Edit")
+            .with_tool_args(serde_json::json!({"file": "test.rs"}))
+            .with_file_path("/tmp/test.rs");
+
+        let json = context.to_json();
+        assert_eq!(json["tool_name"], "Edit");
+        assert_eq!(json["file_path"], "/tmp/test.rs");
+        assert!(json["tool_args"]["file"].is_string());
+    }
+
+    // ---- Skill 执行测试 ----
+
+    #[tokio::test]
+    async fn test_execute_skill() {
+        let runtime = create_test_runtime();
+        let context = SkillContext {
+            project_root: PathBuf::from("/tmp/test-project"),
+            current_file: Some(PathBuf::from("/tmp/test-project/src/main.rs")),
+            user_message: "审查这段代码".to_string(),
+            conversation_history: vec![],
+        };
+
+        let result = runtime.execute_skill("review", &context).await.unwrap();
+        assert_eq!(result.skill_name, "review");
+        assert!(result.success);
+        assert!(result.instructions.contains("Review Skill"));
+        assert!(result.instructions.contains("审查这段代码"));
+        assert!(!result.relevant_files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_execute_skill_not_found() {
+        let runtime = create_test_runtime();
+        let context = SkillContext {
+            project_root: PathBuf::from("/tmp/test-project"),
+            current_file: None,
+            user_message: "test".to_string(),
+            conversation_history: vec![],
+        };
+
+        let result = runtime.execute_skill("nonexistent", &context).await;
+        assert!(result.is_err());
+    }
+
+    // ---- 命令执行测试 ----
+
+    #[tokio::test]
+    async fn test_execute_command_template() {
+        let runtime = create_test_runtime();
+        // commit 命令的 handler 是 Markdown 模板，应直接返回
+        let result = runtime.execute_command("commit", &[]).await.unwrap();
+        assert!(result.contains("Commit Command"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_command_not_found() {
+        let runtime = create_test_runtime();
+        let result = runtime.execute_command("nonexistent", &[]).await;
+        assert!(result.is_err());
+    }
+
+    // ---- 基于 Hook 事件的过滤测试 ----
+
+    #[tokio::test]
+    async fn test_execute_hooks_filters_by_event() {
+        let runtime = create_test_runtime();
+        let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
+
+        // PreToolUse 事件应该匹配 edit-check Hook（matcher = "Edit"）
+        let results = runtime.execute_hooks(HookEvent::PreToolUse, &context).await;
+        // 只有一个 Hook 匹配（matcher = "Edit"）
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].hook_name, "edit-check");
+    }
+
+    #[tokio::test]
+    async fn test_execute_hooks_session_start() {
+        let runtime = create_test_runtime();
+        let context = HookContext::new(HookEvent::SessionStart);
+
+        let results = runtime.execute_hooks(HookEvent::SessionStart, &context).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].hook_name, "session-start");
+    }
+
+    #[tokio::test]
+    async fn test_execute_hooks_no_match() {
+        let runtime = create_test_runtime();
+        let context = HookContext::new(HookEvent::PostToolUse).with_tool_name("Read");
+
+        let results = runtime.execute_hooks(HookEvent::PostToolUse, &context).await;
+        assert!(results.is_empty());
+    }
+
+    // ---- 集成测试：从文件系统加载 ----
+
+    #[tokio::test]
+    async fn test_runtime_from_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 创建 .cncoder/ 目录结构
+        let cncoder_dir = root.join(".cncoder");
+        fs::create_dir_all(cncoder_dir.join("skills").join("test-skill")).unwrap();
+        fs::create_dir_all(cncoder_dir.join("commands")).unwrap();
+        fs::create_dir_all(cncoder_dir.join("hooks")).unwrap();
+
+        // CNCODER.md
+        fs::write(root.join("CNCODER.md"), "# 测试项目\n这是测试指令。").unwrap();
+
+        // skills/test-skill/SKILL.md
+        fs::write(
+            cncoder_dir.join("skills").join("test-skill").join("SKILL.md"),
+            "---\nname: test-skill\ndescription: 测试技能\nversion: 1.0.0\ndisable_model_invocation: false\ntags: [test]\n---\n# Test Skill\n这是一个测试技能。",
+        ).unwrap();
+
+        // commands/test.md
+        fs::write(
+            cncoder_dir.join("commands").join("test.md"),
+            "# Test Command\n测试命令。",
+        ).unwrap();
+
+        let runtime = PluginRuntime::new(root.to_path_buf()).await.unwrap();
+
+        // 验证项目指令
+        assert_eq!(runtime.project_instructions(), Some("# 测试项目\n这是测试指令。"));
+
+        // 验证 Skill
+        let skill = runtime.find_matching_skill("test-skill");
+        assert!(skill.is_some());
+
+        // 验证命令
+        let cmd = runtime.find_command("test");
+        assert!(cmd.is_some());
+
+        // 验证元数据摘要
+        let summary = runtime.skill_metadata_summary();
+        assert!(summary.contains("test-skill"));
+    }
+}

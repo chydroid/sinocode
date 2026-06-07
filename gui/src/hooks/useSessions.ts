@@ -1,0 +1,124 @@
+import { useState, useCallback, useRef, useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  SessionMetadata,
+  SessionDetail,
+} from "../types";
+
+export function useSessions() {
+  const [sessions, setSessions] = useState<SessionMetadata[]>([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<SessionMetadata[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+
+  // 搜索防抖定时器
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 加载会话列表
+  const loadSessions = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const result = await invoke<SessionMetadata[]>("list_sessions");
+      setSessions(result);
+    } catch (err) {
+      console.error("加载会话列表失败:", err);
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
+  // 搜索会话（带防抖）
+  const searchSessions = useCallback(async (query: string) => {
+    if (!query.trim()) {
+      setSearchResults([]);
+      return;
+    }
+
+    // 清除之前的定时器
+    if (searchTimerRef.current) {
+      clearTimeout(searchTimerRef.current);
+    }
+
+    // 300ms 防抖
+    searchTimerRef.current = setTimeout(async () => {
+      setIsSearching(true);
+      try {
+        // 后端 search_sessions 接受 query: String 参数
+        const result = await invoke<SessionMetadata[]>("search_sessions", {
+          query,
+        });
+        setSearchResults(result);
+      } catch (err) {
+        console.error("搜索会话失败:", err);
+        setSearchResults([]);
+      } finally {
+        setIsSearching(false);
+      }
+    }, 300);
+  }, []);
+
+  // 当搜索关键词变化时触发搜索
+  useEffect(() => {
+    searchSessions(searchQuery);
+    // 组件卸载时清理定时器
+    return () => {
+      if (searchTimerRef.current) {
+        clearTimeout(searchTimerRef.current);
+      }
+    };
+  }, [searchQuery, searchSessions]);
+
+  // 获取会话详情
+  const getSession = useCallback(async (id: string) => {
+    try {
+      // 后端返回 serde_json::Value
+      const data = await invoke<Record<string, unknown>>("get_session", { id });
+      // 转换为 SessionDetail 格式
+      return data as unknown as SessionDetail;
+    } catch (err) {
+      console.error("获取会话详情失败:", err);
+      return null;
+    }
+  }, []);
+
+  // 删除会话
+  const deleteSession = useCallback(async (id: string) => {
+    try {
+      await invoke("delete_session", { id });
+      // 从列表中移除
+      setSessions((prev) => prev.filter((s) => s.id !== id));
+      // 从搜索结果中移除
+      setSearchResults((prev) => prev.filter((r) => r.id !== id));
+      return true;
+    } catch (err) {
+      console.error("删除会话失败:", err);
+      return false;
+    }
+  }, []);
+
+  // 导出会话
+  const exportSession = useCallback(async (id: string, format: string) => {
+    try {
+      const content = await invoke<string>("export_session", { id, format });
+      return content;
+    } catch (err) {
+      console.error("导出会话失败:", err);
+      return null;
+    }
+  }, []);
+
+  return {
+    sessions,
+    isLoading,
+    searchQuery,
+    searchResults,
+    isSearching,
+    loadSessions,
+    searchSessions,
+    getSession,
+    deleteSession,
+    exportSession,
+    setSearchQuery,
+  };
+}

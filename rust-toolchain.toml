@@ -1,0 +1,5 @@
+# Rust 工具链版本
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy", "rust-docs"]
+targets = ["x86_64-unknown-linux-gnu"]

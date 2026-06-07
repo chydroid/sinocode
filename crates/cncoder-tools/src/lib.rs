@@ -1,0 +1,22 @@
+// =============================================================================
+// CnCoder Tools - 工具系统库入口
+// =============================================================================
+// 工具系统是 Agent 与外部世界交互的桥梁，负责：
+// 1. 工具注册与发现
+// 2. 工具执行引擎
+// 3. 内置核心工具集
+// 4. MCP 客户端（Phase 1+）
+// =============================================================================
+
+pub mod error;
+pub mod executor;
+pub mod mcp;
+pub mod registry;
+pub mod types;
+
+// 重新导出核心类型
+pub use error::ToolError;
+pub use executor::ToolExecutor;
+pub use mcp::{McpClient, McpServerConfig};
+pub use registry::ToolRegistry;
+pub use types::*;

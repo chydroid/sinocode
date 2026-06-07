@@ -1,0 +1,574 @@
+// =============================================================================
+// CnCoder Models - 通用类型定义
+// =============================================================================
+// 定义模型层中使用的通用数据结构：
+// - ChatMessage: 对话消息
+// - ChatRequest: 模型推理请求
+// - ChatResponse: 模型推理响应
+// - ToolDefinition: 工具定义（模型可调用的工具）
+// - ToolCall: 工具调用请求
+// =============================================================================
+
+use serde::{Deserialize, Serialize};
+
+// =============================================================================
+// 扩展思考（Extended Thinking）
+// =============================================================================
+
+/// 扩展思考配置
+///
+/// 参考 Claude Code 的 Extended Thinking 设计，允许模型在复杂问题上
+/// 有更多"思考时间"，思考过程对用户可见。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtendedThinkingConfig {
+    /// 是否启用扩展思考
+    pub enabled: bool,
+    /// 思考预算（Token 数）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u32>,
+    /// 思考级别
+    pub effort_level: EffortLevel,
+}
+
+/// 思考级别（参考 Claude Code 的 effort level）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortLevel {
+    /// 低 - 快速响应，最少思考
+    Low,
+    /// 中 - 平衡思考深度和速度
+    Medium,
+    /// 高 - 深度思考
+    High,
+    /// 极高 - 最深度推理（Opus 模型专用）
+    XHigh,
+}
+
+impl Default for ExtendedThinkingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            budget_tokens: None,
+            effort_level: EffortLevel::Medium,
+        }
+    }
+}
+
+impl ExtendedThinkingConfig {
+    /// 创建启用扩展思考的配置
+    pub fn enabled(budget_tokens: u32) -> Self {
+        Self {
+            enabled: true,
+            budget_tokens: Some(budget_tokens),
+            effort_level: EffortLevel::Medium,
+        }
+    }
+
+    /// 根据思考级别获取默认预算 Token 数
+    pub fn default_budget_for_level(level: &EffortLevel) -> u32 {
+        match level {
+            EffortLevel::Low => 4_000,
+            EffortLevel::Medium => 10_000,
+            EffortLevel::High => 32_000,
+            EffortLevel::XHigh => 64_000,
+        }
+    }
+}
+
+/// 思考内容块
+///
+/// 表示模型在扩展思考过程中产生的内容。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThinkingBlock {
+    /// 思考内容
+    pub thinking: String,
+    /// Token 数
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_count: Option<u32>,
+}
+
+// =============================================================================
+// 对话消息
+// =============================================================================
+
+/// 对话消息
+///
+/// 表示对话中的一条消息，可以是用户消息、系统指令或模型响应。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    /// 消息角色：system, user, assistant, tool
+    pub role: String,
+
+    /// 消息内容
+    pub content: String,
+
+    /// 工具调用（仅 assistant 角色）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+
+    /// 工具调用 ID（仅 tool 角色）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+
+    /// 消息名称（可选，用于区分同角色的多个消息）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ChatMessage {
+    /// 创建用户消息
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    /// 创建系统消息
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    /// 创建助手消息
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    /// 创建带工具调用的助手消息
+    pub fn assistant_with_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    /// 创建工具结果消息
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+            name: None,
+        }
+    }
+}
+
+// =============================================================================
+// 模型推理请求
+// =============================================================================
+
+/// 模型推理请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatRequest {
+    /// 模型标识符（如 "gpt-5", "claude-sonnet-4-20250514"）
+    pub model: String,
+
+    /// 对话消息列表
+    pub messages: Vec<ChatMessage>,
+
+    /// 可用工具列表
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ToolDefinition>>,
+
+    /// 工具选择策略
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+
+    /// 最大输出 Token 数
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+
+    /// 温度参数（0.0-2.0）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+
+    /// 是否启用流式输出
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+
+    /// 停止词
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Vec<String>>,
+
+    /// 扩展思考配置
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extended_thinking: Option<ExtendedThinkingConfig>,
+}
+
+impl ChatRequest {
+    /// 创建新的请求
+    pub fn new(model: impl Into<String>, messages: Vec<ChatMessage>) -> Self {
+        Self {
+            model: model.into(),
+            messages,
+            tools: None,
+            tool_choice: None,
+            max_tokens: None,
+            temperature: None,
+            stream: None,
+            stop: None,
+            extended_thinking: None,
+        }
+    }
+
+    /// 设置可用工具
+    pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
+        self.tools = Some(tools);
+        self
+    }
+
+    /// 设置工具选择策略
+    pub fn with_tool_choice(mut self, choice: ToolChoice) -> Self {
+        self.tool_choice = Some(choice);
+        self
+    }
+
+    /// 设置最大输出 Token
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// 设置温度
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    /// 启用流式输出
+    pub fn with_stream(mut self, stream: bool) -> Self {
+        self.stream = Some(stream);
+        self
+    }
+
+    /// 设置扩展思考配置
+    pub fn with_extended_thinking(mut self, config: ExtendedThinkingConfig) -> Self {
+        self.extended_thinking = Some(config);
+        self
+    }
+}
+
+// =============================================================================
+// 模型推理响应
+// =============================================================================
+
+/// 模型推理响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatResponse {
+    /// 响应 ID
+    pub id: String,
+
+    /// 使用的模型
+    pub model: String,
+
+    /// 响应消息列表
+    pub choices: Vec<Choice>,
+
+    /// 使用统计
+    pub usage: Usage,
+
+    /// 扩展思考内容（如果启用了 extended thinking）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingBlock>,
+}
+
+/// 响应选项
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Choice {
+    /// 选项索引
+    pub index: u32,
+
+    /// 响应消息
+    pub message: ChatMessage,
+
+    /// 终止原因：stop, length, tool_calls, content_filter
+    pub finish_reason: String,
+}
+
+/// Token 使用统计
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Usage {
+    /// 输入 Token 数
+    pub prompt_tokens: u32,
+
+    /// 输出 Token 数
+    pub completion_tokens: u32,
+
+    /// 总 Token 数
+    pub total_tokens: u32,
+}
+
+// =============================================================================
+// 流式响应
+// =============================================================================
+
+/// 流式响应块
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatStreamChunk {
+    /// 响应块 ID
+    pub id: String,
+
+    /// 模型
+    pub model: String,
+
+    /// 增量内容
+    pub choices: Vec<StreamChoice>,
+}
+
+/// 流式响应选项
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamChoice {
+    /// 选项索引
+    pub index: u32,
+
+    /// 增量消息
+    pub delta: DeltaMessage,
+
+    /// 终止原因
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+}
+
+/// 增量消息
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeltaMessage {
+    /// 增量内容
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+
+    /// 增量工具调用
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
+
+    /// 增量思考内容（扩展思考模式下的思考片段）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+}
+
+/// 增量工具调用
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallDelta {
+    /// 工具调用索引
+    pub index: u32,
+
+    /// 工具调用 ID
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+
+    /// 工具名称
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
+    /// 工具参数（JSON 字符串片段）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+}
+
+// =============================================================================
+// 工具定义
+// =============================================================================
+
+/// 工具定义（符合 OpenAI Function Calling 格式）
+///
+/// 兼容 Claude Code 的 Tool 格式和 MCP 协议的 Tool 定义。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    /// 工具类型（通常为 "function"）
+    #[serde(rename = "type")]
+    pub tool_type: String,
+
+    /// 工具函数定义
+    pub function: FunctionDefinition,
+}
+
+/// 函数定义
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionDefinition {
+    /// 函数名称（建议使用前缀命名，如 file_read, git_commit）
+    pub name: String,
+
+    /// 函数描述（精简为"何时使用"，而非"是什么"）
+    pub description: String,
+
+    /// 参数 JSON Schema
+    pub parameters: serde_json::Value,
+}
+
+/// 工具调用请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// 工具调用 ID
+    pub id: String,
+
+    /// 工具类型
+    #[serde(rename = "type")]
+    pub call_type: String,
+
+    /// 函数调用详情
+    pub function: FunctionCall,
+}
+
+/// 函数调用详情
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionCall {
+    /// 函数名称
+    pub name: String,
+
+    /// 函数参数（JSON 字符串）
+    pub arguments: String,
+}
+
+// =============================================================================
+// 工具选择策略
+// =============================================================================
+
+/// 工具选择策略
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToolChoice {
+    /// 不调用任何工具
+    None,
+    /// 自动选择（模型自行决定）
+    Auto,
+    /// 必须调用指定工具
+    Specific {
+        #[serde(rename = "type")]
+        choice_type: String,
+        function: ToolChoiceFunction,
+    },
+}
+
+impl ToolChoice {
+    /// 序列化为 OpenAI API 兼容的 JSON 值
+    pub fn to_api_value(&self) -> serde_json::Value {
+        match self {
+            ToolChoice::None => serde_json::json!("none"),
+            ToolChoice::Auto => serde_json::json!("auto"),
+            ToolChoice::Specific { choice_type, function } => serde_json::json!({
+                "type": choice_type,
+                "function": function
+            }),
+        }
+    }
+}
+
+/// 指定工具选择
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolChoiceFunction {
+    pub name: String,
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_chat_message_user() {
+        let msg = ChatMessage::user("Hello");
+        assert_eq!(msg.role, "user");
+        assert_eq!(msg.content, "Hello");
+    }
+
+    #[test]
+    fn test_chat_request_builder() {
+        let request = ChatRequest::new("gpt-5", vec![ChatMessage::user("Hi")])
+            .with_temperature(0.7)
+            .with_max_tokens(4096)
+            .with_stream(true);
+
+        assert_eq!(request.model, "gpt-5");
+        assert_eq!(request.temperature, Some(0.7));
+        assert_eq!(request.max_tokens, Some(4096));
+        assert_eq!(request.stream, Some(true));
+    }
+
+    #[test]
+    fn test_tool_definition_serialization() {
+        let tool = ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionDefinition {
+                name: "read_file".to_string(),
+                description: "读取文件内容".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"}
+                    },
+                    "required": ["path"]
+                }),
+            },
+        };
+
+        let json = serde_json::to_string(&tool).unwrap();
+        assert!(json.contains("read_file"));
+        assert!(json.contains("function"));
+    }
+
+    #[test]
+    fn test_extended_thinking_config_default() {
+        let config = ExtendedThinkingConfig::default();
+        assert!(!config.enabled);
+        assert_eq!(config.effort_level, EffortLevel::Medium);
+        assert_eq!(config.budget_tokens, None);
+    }
+
+    #[test]
+    fn test_extended_thinking_config_enabled() {
+        let config = ExtendedThinkingConfig::enabled(10_000);
+        assert!(config.enabled);
+        assert_eq!(config.budget_tokens, Some(10_000));
+    }
+
+    #[test]
+    fn test_effort_level_budget() {
+        assert_eq!(ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::Low), 4_000);
+        assert_eq!(ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::Medium), 10_000);
+        assert_eq!(ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::High), 32_000);
+        assert_eq!(ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::XHigh), 64_000);
+    }
+
+    #[test]
+    fn test_chat_request_with_extended_thinking() {
+        let request = ChatRequest::new("claude-sonnet-4-20250514", vec![ChatMessage::user("Hi")])
+            .with_extended_thinking(ExtendedThinkingConfig::enabled(10_000));
+
+        assert!(request.extended_thinking.is_some());
+        let config = request.extended_thinking.unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.budget_tokens, Some(10_000));
+    }
+
+    #[test]
+    fn test_thinking_block_serialization() {
+        let block = ThinkingBlock {
+            thinking: "让我思考一下这个问题...".to_string(),
+            token_count: Some(50),
+        };
+        let json = serde_json::to_string(&block).unwrap();
+        assert!(json.contains("thinking"));
+        assert!(json.contains("token_count"));
+    }
+}

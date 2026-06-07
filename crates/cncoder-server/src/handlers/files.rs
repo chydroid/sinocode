@@ -1,0 +1,288 @@
+// =============================================================================
+// CnCoder Server - 文件操作 Handler
+// =============================================================================
+// 处理文件树查询、文件读取、写入和编辑操作。
+// =============================================================================
+
+use crate::error::ApiError;
+use crate::state::AppState;
+use crate::types::{EditFileRequest, FileTreeNode, ReadFileResponse, WriteFileRequest};
+use axum::extract::{Query, State};
+use axum::Json;
+use serde::Deserialize;
+use std::path::{Component, Path, PathBuf};
+
+/// 需要忽略的目录名称
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "__pycache__",
+    ".vscode",
+    ".idea",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    "vendor",
+    ".cache",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".terraform",
+];
+
+/// 文件读取查询参数
+#[derive(Debug, Deserialize)]
+pub struct ReadFileQuery {
+    /// 文件路径
+    pub path: String,
+}
+
+/// 文件树查询参数
+#[derive(Debug, Deserialize)]
+pub struct FileTreeQuery {
+    /// 根目录路径
+    pub path: Option<String>,
+    /// 递归深度
+    pub depth: Option<usize>,
+}
+
+/// 规范化路径，解析 `.` 和 `..` 组件
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut components = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !components.is_empty() {
+                    components.pop();
+                }
+            }
+            c => components.push(c),
+        }
+    }
+    components.iter().collect()
+}
+
+/// 验证路径是否在项目根目录内，防止路径遍历攻击
+fn validate_path_within_root(file_path: &str, project_root: &Path) -> Result<PathBuf, ApiError> {
+    let path = Path::new(file_path);
+    if path.is_absolute() {
+        return Err(ApiError::bad_request(format!(
+            "不允许使用绝对路径: {}",
+            file_path
+        )));
+    }
+    let full_path = normalize_path(&project_root.join(path));
+    if !full_path.starts_with(project_root) {
+        return Err(ApiError::bad_request(format!(
+            "路径逃逸出项目根目录: {}",
+            file_path
+        )));
+    }
+    Ok(full_path)
+}
+
+/// 获取文件树
+///
+/// GET /api/files/tree
+pub async fn get_file_tree(
+    State(state): State<AppState>,
+    Query(query): Query<FileTreeQuery>,
+) -> Result<Json<FileTreeNode>, ApiError> {
+    let config = state.config.read().await;
+    let root_path = query
+        .path
+        .or_else(|| config.general.project_root.clone())
+        .unwrap_or_else(|| ".".to_string());
+    drop(config);
+
+    let max_depth = query.depth.unwrap_or(3);
+    let root = Path::new(&root_path);
+
+    if !root.exists() {
+        return Err(ApiError::file_not_found(&root_path));
+    }
+
+    let tree = build_file_tree(root, max_depth, 0)?;
+
+    Ok(Json(tree))
+}
+
+/// 读取文件内容
+///
+/// GET /api/files/read?path=xxx
+pub async fn read_file(
+    State(state): State<AppState>,
+    Query(query): Query<ReadFileQuery>,
+) -> Result<Json<ReadFileResponse>, ApiError> {
+    let config = state.config.read().await;
+    let project_root = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
+    drop(config);
+
+    let path = validate_path_within_root(&query.path, Path::new(&project_root))?;
+
+    if !path.exists() {
+        return Err(ApiError::file_not_found(&query.path));
+    }
+
+    if !path.is_file() {
+        return Err(ApiError::bad_request(format!(
+            "路径不是文件: {}",
+            query.path
+        )));
+    }
+
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| ApiError::file_read_failed(e.to_string()))?;
+
+    Ok(Json(ReadFileResponse {
+        path: query.path,
+        content,
+    }))
+}
+
+/// 写入文件
+///
+/// POST /api/files/write
+pub async fn write_file(
+    State(state): State<AppState>,
+    Json(req): Json<WriteFileRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let config = state.config.read().await;
+    let project_root = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
+    drop(config);
+
+    let path = validate_path_within_root(&req.path, Path::new(&project_root))?;
+
+    // 自动创建父目录
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| ApiError::file_write_failed(e.to_string()))?;
+    }
+
+    tokio::fs::write(&path, &req.content)
+        .await
+        .map_err(|e| ApiError::file_write_failed(e.to_string()))?;
+
+    tracing::info!("文件已写入: {}", req.path);
+
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "message": format!("文件已写入: {}", req.path)
+    })))
+}
+
+/// 编辑文件（查找替换）
+///
+/// POST /api/files/edit
+pub async fn edit_file(
+    State(state): State<AppState>,
+    Json(req): Json<EditFileRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let config = state.config.read().await;
+    let project_root = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
+    drop(config);
+
+    let path = validate_path_within_root(&req.path, Path::new(&project_root))?;
+
+    if !path.exists() {
+        return Err(ApiError::file_not_found(&req.path));
+    }
+
+    // 读取文件内容
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| ApiError::file_read_failed(e.to_string()))?;
+
+    // 查找匹配
+    let match_count = content.matches(&req.old_str).count();
+    if match_count == 0 {
+        return Err(ApiError::bad_request("未找到要替换的内容"));
+    }
+    if match_count > 1 {
+        return Err(ApiError::bad_request(format!(
+            "找到 {} 处匹配，old_str 必须唯一匹配",
+            match_count
+        )));
+    }
+
+    // 执行替换
+    let new_content = content.replacen(&req.old_str, &req.new_str, 1);
+
+    // 写回文件
+    tokio::fs::write(&path, &new_content)
+        .await
+        .map_err(|e| ApiError::file_write_failed(e.to_string()))?;
+
+    tracing::info!("文件已编辑: {} (替换了 1 处)", req.path);
+
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "message": format!("文件已编辑: {} (替换了 1 处)", req.path)
+    })))
+}
+
+/// 递归构建文件树
+fn build_file_tree(path: &Path, max_depth: usize, current_depth: usize) -> Result<FileTreeNode, ApiError> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let is_dir = path.is_dir();
+
+    let children = if is_dir && current_depth < max_depth {
+        // 检查是否在忽略列表中
+        if IGNORED_DIRS.contains(&name.as_str()) {
+            Vec::new()
+        } else {
+            let mut entries: Vec<FileTreeNode> = Vec::new();
+
+            if let Ok(read_dir) = std::fs::read_dir(path) {
+                let mut dir_entries: Vec<_> = read_dir.filter_map(|e| e.ok()).collect();
+
+                // 排序：目录在前，文件在后，同类型按名称排序
+                dir_entries.sort_by(|a, b| {
+                    let a_is_dir = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    let b_is_dir = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    match (a_is_dir, b_is_dir) {
+                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => std::cmp::Ordering::Greater,
+                        _ => a.file_name().cmp(&b.file_name()),
+                    }
+                });
+
+                for entry in dir_entries {
+                    let entry_name = entry.file_name().to_string_lossy().to_string();
+                    // 跳过忽略的目录
+                    if IGNORED_DIRS.contains(&entry_name.as_str()) {
+                        continue;
+                    }
+                    // 跳过隐藏文件/目录（以 . 开头，但排除 .cncoder）
+                    if entry_name.starts_with('.') && entry_name != ".cncoder" {
+                        continue;
+                    }
+
+                    if let Ok(child) = build_file_tree(&entry.path(), max_depth, current_depth + 1) {
+                        entries.push(child);
+                    }
+                }
+            }
+
+            entries
+        }
+    } else {
+        Vec::new()
+    };
+
+    Ok(FileTreeNode {
+        name,
+        path: path.to_string_lossy().to_string(),
+        is_dir,
+        children,
+    })
+}

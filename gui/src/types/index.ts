@@ -1,0 +1,196 @@
+// 文件条目
+export interface FileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  children?: FileEntry[];
+}
+
+// 聊天消息
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  timestamp: number;
+  model?: string;
+  tokensUsed?: number;
+  toolCalls?: ToolCall[];
+  isError?: boolean;
+}
+
+// 工具调用
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  result?: unknown;
+  status: "pending" | "running" | "completed" | "error";
+}
+
+// 应用配置
+export interface AppConfig {
+  model: string;
+  theme: string;
+  language: string;
+}
+
+// 工具信息
+export interface ToolInfo {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+// =============================================================================
+// AI 内联补全
+// =============================================================================
+
+/// 内联补全请求
+export interface InlineCompletionRequest {
+  file_path: string;
+  content: string;
+  cursor_line: number;
+  cursor_column: number;
+  language?: string;
+  context_lines?: number;
+}
+
+/// 内联补全响应
+export interface InlineCompletionResponse {
+  completion: string;
+  confidence: number;
+  model: string;
+  latency_ms: number;
+}
+
+// =============================================================================
+// 项目仪表盘
+// =============================================================================
+
+/// Token 使用统计
+export interface TokenUsageStats {
+  today: number;
+  week: number;
+  month: number;
+  by_model: Record<string, number>;
+  input_tokens: number;
+  output_tokens: number;
+}
+
+/// 任务信息
+export interface TaskInfo {
+  id: string;
+  description: string;
+  status: "active" | "completed" | "failed";
+  tokens_used: number;
+  created_at: string;
+}
+
+/// 成本估算
+export interface CostEstimate {
+  today: number;
+  week: number;
+  month: number;
+  budget: number | null;
+  currency: string;
+}
+
+/// 活动记录
+export interface ActivityRecord {
+  id: string;
+  action: string;
+  target: string;
+  timestamp: string;
+  tokens_used: number;
+}
+
+/// 仪表盘统计数据
+export interface DashboardStats {
+  token_usage: TokenUsageStats;
+  tasks: TaskInfo[];
+  cost: CostEstimate;
+  recent_activities: ActivityRecord[];
+}
+
+// =============================================================================
+// 会话历史相关类型
+// =============================================================================
+
+// 会话元数据
+export interface SessionMetadata {
+  id: string;
+  title: string | null;
+  createdAt: string;
+  updatedAt: string;
+  status: string;
+  messageCount: number;
+  model: string;
+}
+
+// 会话消息（历史记录中的消息格式）
+export interface SessionMessage {
+  role: string;
+  content: string;
+  timestamp: string;
+  model: string | null;
+  tokensUsed: number | null;
+  toolCalls: unknown[] | null;
+}
+
+// 会话详情
+export interface SessionDetail {
+  id: string;
+  title: string | null;
+  createdAt: string;
+  updatedAt: string;
+  status: string;
+  messages: SessionMessage[];
+}
+
+// 搜索会话请求
+export interface SearchSessionsRequest {
+  query: string;
+  limit?: number;
+}
+
+// 搜索结果
+export interface SearchResult {
+  sessionId: string;
+  sessionTitle: string | null;
+  matchingMessageIndex: number;
+  matchingContent: string;
+  relevance: number;
+}
+
+// =============================================================================
+// 插件管理相关类型
+// =============================================================================
+
+// 插件信息
+export interface PluginInfo {
+  name: string;
+  description: string;
+  version: string;
+  enabled: boolean;
+  source: "local" | "registry" | "git";
+  category: "skill" | "hook" | "command" | "subagent";
+  config: Record<string, unknown> | null;
+}
+
+// 启用/禁用插件请求
+export interface TogglePluginRequest {
+  name: string;
+  enabled: boolean;
+}
+
+// 安装插件请求
+export interface InstallPluginRequest {
+  source: string;
+  name?: string;
+}
+
+// 更新插件配置请求
+export interface UpdatePluginConfigRequest {
+  name: string;
+  config: Record<string, unknown>;
+}

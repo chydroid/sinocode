@@ -1,0 +1,41 @@
+// =============================================================================
+// CnCoder Core - 核心引擎库入口
+// =============================================================================
+// 本模块是 CnCoder 的核心引擎，负责：
+// 1. Agent Loop 状态机：驱动 AI Agent 的推理-执行循环
+// 2. 上下文管理：Prompt 构建、上下文压缩、Token 预算管理
+// 3. 会话管理：会话生命周期、持久化、恢复
+// =============================================================================
+// Phase 0 实现范围：
+//   - Agent Loop 状态机定义与状态转换
+//   - 基础 Prompt 构建管线
+//   - 会话结构定义
+// =============================================================================
+
+pub mod agent;
+pub mod checkpoint;
+pub mod config;
+pub mod context;
+pub mod error;
+pub mod memory;
+pub mod prompt_cache;
+pub mod session;
+pub mod session_store;
+pub mod subagent;
+
+// 重新导出核心类型，方便外部使用
+pub use agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentLoopState, AgentOutput, AgentState, AgentStreamEvent};
+pub use checkpoint::{
+    Checkpoint, CheckpointManager, CheckpointMeta, CheckpointTrigger, FileSnapshot, RewindResult,
+};
+pub use config::{CnCoderConfig, ConfigError, GeneralConfig, ProviderEntry, SandboxConfig};
+pub use context::{CompactionResult, ContextManager, PromptBuilder, TokenBudget};
+pub use error::CoreError;
+pub use memory::{MemoryContent, MemoryManager};
+pub use prompt_cache::{CacheEntry, PromptCache};
+pub use session::{Session, SessionConfig, SessionId, SessionStatus};
+pub use session_store::{SessionData, SessionMetadata, SessionStore};
+pub use subagent::{
+    SubagentConfig, SubagentInfo, SubagentManager, SubagentPermission, SubagentResult,
+    SubagentStatus, SubagentType,
+};

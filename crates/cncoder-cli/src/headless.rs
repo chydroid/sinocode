@@ -1,0 +1,510 @@
+// =============================================================================
+// CnCoder CLI - Headless 模式
+// =============================================================================
+// 非交互式运行模式，用于 CI/CD 自动化场景。
+// 支持三种权限模式：Suggest、AutoEdit、FullAuto。
+// =============================================================================
+
+use cncoder_core::config::CnCoderConfig;
+use cncoder_models::provider::{ModelProvider, OpenAiProvider, ProviderConfig};
+use cncoder_models::router::ModelRouter;
+use cncoder_models::types::{
+    ChatMessage, ChatRequest, ChatStreamChunk, ToolCall, ToolDefinition,
+};
+use cncoder_tools::executor::ToolExecutor;
+use cncoder_tools::registry::ToolRegistry;
+use cncoder_tools::types::ToolContext;
+use futures::StreamExt;
+use std::sync::Arc;
+use tracing::warn;
+
+/// Headless 运行配置
+#[derive(Debug, Clone)]
+pub struct HeadlessConfig {
+    /// 要执行的提示词
+    pub prompt: String,
+    /// 最大迭代次数
+    pub max_iterations: usize,
+    /// 权限模式
+    pub permission_mode: PermissionMode,
+    /// 输出格式
+    pub output_format: OutputFormat,
+    /// 工作目录
+    pub working_dir: Option<String>,
+    /// 指定模型
+    pub model: Option<String>,
+}
+
+/// 权限模式
+#[derive(Debug, Clone, PartialEq)]
+pub enum PermissionMode {
+    /// 建议模式 - 只显示建议，不执行
+    Suggest,
+    /// 自动编辑模式 - 自动执行文件修改，命令需确认
+    AutoEdit,
+    /// 完全自动模式 - 自动执行所有操作
+    FullAuto,
+}
+
+impl PermissionMode {
+    /// 从字符串解析权限模式
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "suggest" => Some(Self::Suggest),
+            "auto-edit" | "autoedit" => Some(Self::AutoEdit),
+            "full-auto" | "fullauto" | "auto" => Some(Self::FullAuto),
+            _ => None,
+        }
+    }
+}
+
+/// 输出格式
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutputFormat {
+    /// 纯文本
+    Text,
+    /// JSON 格式
+    Json,
+    /// 静默模式（只输出最终结果）
+    Quiet,
+}
+
+impl OutputFormat {
+    /// 从字符串解析输出格式
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "text" => Some(Self::Text),
+            "json" => Some(Self::Json),
+            "quiet" | "silent" => Some(Self::Quiet),
+            _ => None,
+        }
+    }
+}
+
+/// Headless 运行结果
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HeadlessResult {
+    /// 最终输出
+    pub output: String,
+    /// 使用的 Token 数
+    pub tokens_used: usize,
+    /// 执行的迭代次数
+    pub iterations: usize,
+    /// 是否成功
+    pub success: bool,
+    /// 执行时间（毫秒）
+    pub duration_ms: u64,
+}
+
+/// 运行 Headless 模式
+pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResult> {
+    let start = std::time::Instant::now();
+
+    // 1. 加载配置
+    let app_config = CnCoderConfig::load();
+
+    // 2. 确定工作目录
+    let working_dir = config
+        .working_dir
+        .clone()
+        .or(app_config.general.project_root.clone())
+        .unwrap_or_else(|| ".".to_string());
+
+    // 3. 创建模型路由器
+    let model_name = config
+        .model
+        .clone()
+        .unwrap_or_else(|| app_config.general.default_model.clone());
+    let router = create_headless_router(&app_config, &model_name)?;
+
+    // 4. 创建工具执行器
+    let plan_mode = config.permission_mode == PermissionMode::Suggest;
+    let skip_approval = config.permission_mode == PermissionMode::FullAuto;
+    let executor = create_headless_executor(plan_mode, skip_approval, &working_dir);
+
+    // 5. 获取当前模型名
+    let current_model = router
+        .get_provider(router.default_provider_name().unwrap_or(""))
+        .map(|p| p.default_model().to_string())
+        .unwrap_or(model_name);
+
+    // 6. 获取工具定义
+    let tools: Vec<ToolDefinition> = executor
+        .registry()
+        .all()
+        .iter()
+        .map(|tool| ToolDefinition {
+            tool_type: "function".to_string(),
+            function: cncoder_models::types::FunctionDefinition {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters: tool.parameters.clone(),
+            },
+        })
+        .collect();
+
+    // 7. 执行 Agent 循环
+    let mut messages = vec![ChatMessage::user(&config.prompt)];
+    let mut total_tokens = 0usize;
+    let mut iterations = 0usize;
+    let mut final_output = String::new();
+    let mut success = true;
+
+    for i in 0..config.max_iterations {
+        iterations = i + 1;
+
+        // 构建推理请求
+        let mut request = ChatRequest::new(&current_model, messages.clone());
+        if !tools.is_empty() {
+            request = request.with_tools(tools.clone());
+        }
+        let max_tokens = router
+            .get_provider(router.default_provider_name().unwrap_or(""))
+            .map(|p| p.max_output_tokens())
+            .unwrap_or(4096);
+        request = request.with_max_tokens(max_tokens);
+
+        // 推理
+        let (content, tool_calls) = match try_stream_inference(&router, &config.prompt, request)
+            .await
+        {
+            Ok(result) => result,
+            Err(e) => {
+                final_output = format!("推理失败: {}", e);
+                success = false;
+                break;
+            }
+        };
+
+        // 添加助手消息
+        let assistant_msg = if tool_calls.is_empty() {
+            ChatMessage::assistant(&content)
+        } else {
+            ChatMessage::assistant_with_tools(&content, tool_calls.clone())
+        };
+        messages.push(assistant_msg);
+
+        // 粗略估算 token 使用量
+        total_tokens += content.chars().count() / 4;
+
+        // 如果没有工具调用，输出最终结果
+        if tool_calls.is_empty() {
+            final_output = content;
+            break;
+        }
+
+        // 执行工具调用
+        for tc in &tool_calls {
+            let tool_name = &tc.function.name;
+            let args: serde_json::Value =
+                serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
+
+            // 权限检查
+            if config.permission_mode == PermissionMode::Suggest {
+                // 建议模式：不执行，只记录
+                let msg = format!("[建议] 执行工具: {}({})", tool_name, truncate_str(&tc.function.arguments, 100));
+                if config.output_format != OutputFormat::Quiet {
+                    eprintln!("{}", msg);
+                }
+                messages.push(ChatMessage::tool_result(
+                    &tc.id,
+                    format!("建议模式：跳过执行 {}", tool_name),
+                ));
+                continue;
+            }
+
+            // 执行工具
+            let result = executor.execute(tool_name, &args).await;
+            match result {
+                Ok(exec_result) => {
+                    let result_content = if exec_result.success {
+                        exec_result.content.unwrap_or_default()
+                    } else {
+                        format!(
+                            "工具执行失败: {}",
+                            exec_result.error.as_deref().unwrap_or("未知错误")
+                        )
+                    };
+
+                    if config.output_format != OutputFormat::Quiet {
+                        eprintln!(
+                            "[工具] {} - {} ({}ms)",
+                            tool_name,
+                            if exec_result.success { "成功" } else { "失败" },
+                            exec_result.duration_ms
+                        );
+                    }
+
+                    messages.push(ChatMessage::tool_result(&tc.id, &result_content));
+                }
+                Err(e) => {
+                    let err_msg = format!("工具执行错误: {}", e);
+                    if config.output_format != OutputFormat::Quiet {
+                        eprintln!("[工具] {} - 错误: {}", tool_name, e);
+                    }
+                    messages.push(ChatMessage::tool_result(&tc.id, &err_msg));
+                }
+            }
+        }
+    }
+
+    // 如果达到最大迭代次数
+    if iterations >= config.max_iterations && final_output.is_empty() {
+        final_output = "达到最大迭代次数限制".to_string();
+        success = false;
+    }
+
+    let duration_ms = start.elapsed().as_millis() as u64;
+
+    // 输出结果
+    let result = HeadlessResult {
+        output: final_output.clone(),
+        tokens_used: total_tokens,
+        iterations,
+        success,
+        duration_ms,
+    };
+
+    match config.output_format {
+        OutputFormat::Text => {
+            println!("{}", final_output);
+        }
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        OutputFormat::Quiet => {
+            println!("{}", final_output);
+        }
+    }
+
+    Ok(result)
+}
+
+/// 创建 Headless 模式的模型路由器
+fn create_headless_router(config: &CnCoderConfig, model: &str) -> anyhow::Result<ModelRouter> {
+    let mut router = ModelRouter::new();
+
+    if !config.general.providers.is_empty() {
+        for entry in &config.general.providers {
+            let api_key = entry
+                .api_key_env
+                .as_ref()
+                .and_then(|env_var| std::env::var(env_var).ok())
+                .or_else(|| config.get_api_key(&entry.name));
+
+            let provider: Arc<dyn ModelProvider> = match entry.provider_type.as_str() {
+                "openai" => {
+                    let key = api_key.unwrap_or_default();
+                    let mut pc = ProviderConfig::openai(&key);
+                    pc.default_model = entry.model.clone();
+                    if let Some(ref base_url) = entry.base_url {
+                        pc.base_url = base_url.clone();
+                    }
+                    Arc::new(OpenAiProvider::new(pc)?)
+                }
+                _ => {
+                    let key = api_key.unwrap_or_default();
+                    let mut pc = ProviderConfig::openai(&key);
+                    pc.default_model = entry.model.clone();
+                    if let Some(ref base_url) = entry.base_url {
+                        pc.base_url = base_url.clone();
+                    }
+                    Arc::new(OpenAiProvider::new(pc)?)
+                }
+            };
+            router.add_provider(&entry.name, provider, None);
+        }
+    }
+
+    if router.provider_count() == 0 {
+        let api_key = config
+            .get_api_key("openai")
+            .ok_or_else(|| anyhow::anyhow!("API Key 未配置"))?;
+        let mut pc = ProviderConfig::openai(&api_key);
+        pc.default_model = model.to_string();
+        let provider: Arc<dyn ModelProvider> = Arc::new(OpenAiProvider::new(pc)?);
+        router.add_provider("openai", provider, None);
+    }
+
+    if router.default_provider_name().is_none() {
+        router.set_default_provider(&config.general.default_provider);
+    }
+
+    Ok(router)
+}
+
+/// 创建 Headless 模式的工具执行器
+fn create_headless_executor(
+    plan_mode: bool,
+    skip_approval: bool,
+    working_dir: &str,
+) -> Arc<ToolExecutor> {
+    let registry = Arc::new(ToolRegistry::default());
+    let context = ToolContext {
+        working_dir: working_dir.to_string(),
+        plan_mode,
+        skip_approval,
+        timeout_ms: 60_000,
+    };
+    Arc::new(ToolExecutor::new(registry, context))
+}
+
+/// 尝试流式推理
+async fn try_stream_inference(
+    router: &ModelRouter,
+    user_input: &str,
+    request: ChatRequest,
+) -> anyhow::Result<(String, Vec<ToolCall>)> {
+    // 尝试流式推理
+    match router.route_and_chat_stream(user_input, request.clone()).await {
+        Ok(stream) => collect_stream(stream).await,
+        Err(_) => {
+            // 回退到非流式
+            let response = router
+                .route_and_chat(user_input, request)
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let choice = response
+                .choices
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("模型返回空响应"))?;
+            Ok((choice.message.content, choice.message.tool_calls.unwrap_or_default()))
+        }
+    }
+}
+
+/// 从流式响应中收集完整内容
+async fn collect_stream(
+    mut stream: Box<
+        dyn futures::Stream<Item = cncoder_models::error::ModelResult<ChatStreamChunk>>
+            + Unpin
+            + Send,
+    >,
+) -> anyhow::Result<(String, Vec<ToolCall>)> {
+    let mut content = String::new();
+    let mut tool_calls_map: std::collections::HashMap<u32, ToolCall> =
+        std::collections::HashMap::new();
+
+    while let Some(chunk_result) = stream.next().await {
+        match chunk_result {
+            Ok(chunk) => {
+                for choice in chunk.choices {
+                    if let Some(token) = choice.delta.content {
+                        content.push_str(&token);
+                    }
+                    if let Some(deltas) = choice.delta.tool_calls {
+                        for delta in deltas {
+                            let entry = tool_calls_map
+                                .entry(delta.index)
+                                .or_insert_with(|| ToolCall {
+                                    id: String::new(),
+                                    call_type: "function".to_string(),
+                                    function: cncoder_models::types::FunctionCall {
+                                        name: String::new(),
+                                        arguments: String::new(),
+                                    },
+                                });
+                            if let Some(id) = delta.id {
+                                entry.id = id;
+                            }
+                            if let Some(name) = delta.name {
+                                entry.function.name = name;
+                            }
+                            if let Some(args) = delta.arguments {
+                                entry.function.arguments.push_str(&args);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("流式响应块错误: {}", e);
+            }
+        }
+    }
+
+    let mut tool_calls: Vec<ToolCall> = tool_calls_map.into_values().collect();
+    tool_calls.sort_by_key(|tc| tc.id.clone());
+
+    Ok((content, tool_calls))
+}
+
+/// 截断字符串（字符级别，UTF-8 安全）
+fn truncate_str(s: &str, max_len: usize) -> String {
+    if s.chars().count() <= max_len {
+        s.to_string()
+    } else {
+        format!("{}...", s.chars().take(max_len).collect::<String>())
+    }
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_permission_mode_from_str() {
+        assert_eq!(PermissionMode::from_str("suggest"), Some(PermissionMode::Suggest));
+        assert_eq!(PermissionMode::from_str("auto-edit"), Some(PermissionMode::AutoEdit));
+        assert_eq!(PermissionMode::from_str("autoedit"), Some(PermissionMode::AutoEdit));
+        assert_eq!(PermissionMode::from_str("full-auto"), Some(PermissionMode::FullAuto));
+        assert_eq!(PermissionMode::from_str("auto"), Some(PermissionMode::FullAuto));
+        assert_eq!(PermissionMode::from_str("unknown"), None);
+    }
+
+    #[test]
+    fn test_output_format_from_str() {
+        assert_eq!(OutputFormat::from_str("text"), Some(OutputFormat::Text));
+        assert_eq!(OutputFormat::from_str("json"), Some(OutputFormat::Json));
+        assert_eq!(OutputFormat::from_str("quiet"), Some(OutputFormat::Quiet));
+        assert_eq!(OutputFormat::from_str("silent"), Some(OutputFormat::Quiet));
+        assert_eq!(OutputFormat::from_str("unknown"), None);
+    }
+
+    #[test]
+    fn test_headless_config() {
+        let config = HeadlessConfig {
+            prompt: "修复 bug".to_string(),
+            max_iterations: 50,
+            permission_mode: PermissionMode::AutoEdit,
+            output_format: OutputFormat::Json,
+            working_dir: Some("/tmp/project".to_string()),
+            model: Some("gpt-5".to_string()),
+        };
+
+        assert_eq!(config.prompt, "修复 bug");
+        assert_eq!(config.max_iterations, 50);
+        assert_eq!(config.permission_mode, PermissionMode::AutoEdit);
+        assert_eq!(config.output_format, OutputFormat::Json);
+    }
+
+    #[test]
+    fn test_headless_result_serialization() {
+        let result = HeadlessResult {
+            output: "修复完成".to_string(),
+            tokens_used: 1500,
+            iterations: 5,
+            success: true,
+            duration_ms: 3200,
+        };
+
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(json.contains("修复完成"));
+        assert!(json.contains("1500"));
+
+        let deserialized: HeadlessResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.output, "修复完成");
+        assert_eq!(deserialized.tokens_used, 1500);
+    }
+
+    #[test]
+    fn test_truncate_str() {
+        assert_eq!(truncate_str("hello", 10), "hello");
+        assert_eq!(truncate_str("hello world", 5), "hello...");
+    }
+}

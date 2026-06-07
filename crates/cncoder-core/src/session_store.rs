@@ -1,0 +1,785 @@
+// =============================================================================
+// CnCoder Core - 会话持久化存储
+// =============================================================================
+// 负责会话的持久化存储和恢复，包括：
+// 1. 会话数据的序列化与反序列化
+// 2. 会话文件的读写（每个会话一个 JSON 文件）
+// 3. 会话元数据的列表查询（不加载完整对话历史）
+// 4. 会话的导出（Markdown / JSON）
+// =============================================================================
+
+use crate::error::{CoreError, CoreResult};
+use crate::session::{Session, SessionConfig, SessionStatus};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use tracing::{debug, info, warn};
+
+// =============================================================================
+// 会话元数据
+// =============================================================================
+
+/// 会话元数据（用于列表显示，不包含完整对话历史）
+///
+/// 在列出所有会话时使用，避免加载每个会话的完整对话记录，
+/// 从而提升列表查询性能。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMetadata {
+    /// 会话 ID
+    pub id: String,
+    /// 会话标题
+    pub title: Option<String>,
+    /// 创建时间
+    pub created_at: DateTime<Utc>,
+    /// 最后更新时间
+    pub updated_at: DateTime<Utc>,
+    /// 当前状态
+    pub status: SessionStatus,
+    /// 消息数量
+    pub message_count: usize,
+    /// 使用的模型名称
+    pub model: String,
+}
+
+// =============================================================================
+// 可序列化的会话数据
+// =============================================================================
+
+/// 可序列化的会话数据
+///
+/// 包含会话的完整信息，用于持久化存储和恢复。
+/// messages 字段使用 serde_json::Value 存储，避免对 ChatMessage 的直接依赖。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionData {
+    /// 会话 ID
+    pub id: String,
+    /// 会话标题
+    pub title: Option<String>,
+    /// 创建时间
+    pub created_at: DateTime<Utc>,
+    /// 最后更新时间
+    pub updated_at: DateTime<Utc>,
+    /// 当前状态
+    pub status: SessionStatus,
+    /// 会话配置
+    pub config: SessionConfig,
+    /// 对话消息列表（ChatMessage 的 JSON 序列化形式）
+    pub messages: Vec<serde_json::Value>,
+}
+
+// =============================================================================
+// 会话存储管理器
+// =============================================================================
+
+/// 会话存储管理器
+///
+/// 负责会话的持久化存储和恢复。每个会话保存为一个独立的 JSON 文件，
+/// 存储目录默认为 `~/.cncoder/sessions/`。
+///
+/// # 存储结构
+///
+/// ```text
+/// ~/.cncoder/sessions/
+///   ├── {session_id_1}.json
+///   ├── {session_id_2}.json
+///   └── ...
+/// ```
+pub struct SessionStore {
+    /// 会话存储目录
+    storage_dir: PathBuf,
+}
+
+impl SessionStore {
+    /// 创建新的 SessionStore
+    ///
+    /// # 参数
+    /// - `storage_dir`: 会话存储目录路径，通常为 `~/.cncoder/sessions/`
+    pub fn new(storage_dir: PathBuf) -> Self {
+        Self { storage_dir }
+    }
+
+    /// 使用默认路径创建 SessionStore
+    ///
+    /// 默认路径为 `~/.cncoder/sessions/`。
+    pub fn default_path() -> CoreResult<Self> {
+        let home = dirs::home_dir().ok_or_else(|| {
+            CoreError::SessionError("无法确定用户主目录".to_string())
+        })?;
+        let storage_dir = home.join(".cncoder").join("sessions");
+        Ok(Self::new(storage_dir))
+    }
+
+    /// 确保存储目录存在
+    async fn ensure_dir(&self) -> CoreResult<()> {
+        if !self.storage_dir.exists() {
+            tokio::fs::create_dir_all(&self.storage_dir).await?;
+            info!("创建会话存储目录: {:?}", self.storage_dir);
+        }
+        Ok(())
+    }
+
+    /// 获取会话文件路径
+    ///
+    /// 每个会话保存为 `{storage_dir}/{session_id}.json`
+    /// 验证 session_id 为合法的 UUID 格式，防止路径遍历攻击
+    fn session_file_path(&self, id: &str) -> CoreResult<PathBuf> {
+        // 验证 id 是合法的 UUID 格式
+        if uuid::Uuid::parse_str(id).is_err() {
+            return Err(CoreError::SessionError(format!(
+                "无效的会话 ID 格式: {}",
+                id
+            )));
+        }
+        Ok(self.storage_dir.join(format!("{}.json", id)))
+    }
+
+    /// 保存会话
+    ///
+    /// 将会话数据和消息列表序列化为 JSON 并写入文件。
+    /// 如果存储目录不存在，会自动创建。
+    ///
+    /// # 参数
+    /// - `session`: 会话实例
+    /// - `messages`: 对话消息列表
+    pub async fn save(
+        &self,
+        session: &Session,
+        messages: &[cncoder_models::types::ChatMessage],
+    ) -> CoreResult<()> {
+        self.ensure_dir().await?;
+
+        let data = SessionData {
+            id: session.id().to_string(),
+            title: session.title().map(|s| s.to_string()),
+            created_at: session.created_at(),
+            updated_at: session.updated_at(),
+            status: session.status().clone(),
+            config: session.config().clone(),
+            messages: messages
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+
+        let json = serde_json::to_string_pretty(&data)?;
+        let path = self.session_file_path(&session.id().to_string())?;
+
+        tokio::fs::write(&path, json).await?;
+        debug!("会话已保存: {:?}", path);
+
+        Ok(())
+    }
+
+    /// 加载会话数据
+    ///
+    /// 从文件中读取并反序列化会话数据。
+    ///
+    /// # 参数
+    /// - `id`: 会话 ID 字符串
+    pub async fn load(&self, id: &str) -> CoreResult<SessionData> {
+        let path = self.session_file_path(id)?;
+
+        if !path.exists() {
+            return Err(CoreError::SessionError(format!(
+                "会话文件不存在: {}",
+                id
+            )));
+        }
+
+        let content = tokio::fs::read_to_string(&path).await?;
+        let data: SessionData = serde_json::from_str(&content)?;
+        debug!("会话已加载: {:?}", path);
+
+        Ok(data)
+    }
+
+    /// 列出所有会话元数据
+    ///
+    /// 扫描存储目录中的所有会话文件，仅读取元数据部分，
+    /// 不加载完整的对话历史，以提升查询性能。
+    pub async fn list(&self) -> CoreResult<Vec<SessionMetadata>> {
+        self.ensure_dir().await?;
+
+        let mut metadata_list = Vec::new();
+
+        let mut entries = tokio::fs::read_dir(&self.storage_dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+
+            // 只处理 .json 文件
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+
+            // 读取文件内容并提取元数据
+            match tokio::fs::read_to_string(&path).await {
+                Ok(content) => {
+                    // 尝试只解析元数据部分，避免反序列化完整的 messages
+                    match Self::extract_metadata(&content) {
+                        Ok(metadata) => metadata_list.push(metadata),
+                        Err(e) => {
+                            warn!("解析会话元数据失败 {:?}: {}", path, e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("读取会话文件失败 {:?}: {}", path, e);
+                }
+            }
+        }
+
+        // 按更新时间降序排列（最近更新的排在前面）
+        metadata_list.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
+
+        Ok(metadata_list)
+    }
+
+    /// 从 JSON 内容中提取元数据（不反序列化完整 messages）
+    ///
+    /// 通过先解析为 serde_json::Value，再提取元数据字段，
+    /// 避免反序列化大量对话消息。
+    fn extract_metadata(content: &str) -> CoreResult<SessionMetadata> {
+        let value: serde_json::Value = serde_json::from_str(content)?;
+
+        let id = value["id"]
+            .as_str()
+            .ok_or_else(|| CoreError::SessionError("会话数据缺少 id 字段".to_string()))?
+            .to_string();
+
+        let title = value["title"].as_str().map(|s| s.to_string());
+
+        let created_at: DateTime<Utc> = serde_json::from_value(value["created_at"].clone())
+            .map_err(|e| CoreError::SessionError(format!("解析 created_at 失败: {}", e)))?;
+
+        let updated_at: DateTime<Utc> = serde_json::from_value(value["updated_at"].clone())
+            .map_err(|e| CoreError::SessionError(format!("解析 updated_at 失败: {}", e)))?;
+
+        let status: SessionStatus = serde_json::from_value(value["status"].clone())
+            .map_err(|e| CoreError::SessionError(format!("解析 status 失败: {}", e)))?;
+
+        let message_count = value["messages"]
+            .as_array()
+            .map(|arr| arr.len())
+            .unwrap_or(0);
+
+        // 从 config 中提取模型名称，如果没有则使用默认值
+        let model = value["config"]["agent_config"]["model"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string();
+
+        Ok(SessionMetadata {
+            id,
+            title,
+            created_at,
+            updated_at,
+            status,
+            message_count,
+            model,
+        })
+    }
+
+    /// 删除会话
+    ///
+    /// 删除指定 ID 的会话文件。
+    ///
+    /// # 参数
+    /// - `id`: 会话 ID 字符串
+    pub async fn delete(&self, id: &str) -> CoreResult<()> {
+        let path = self.session_file_path(id)?;
+
+        if !path.exists() {
+            return Err(CoreError::SessionError(format!(
+                "会话文件不存在: {}",
+                id
+            )));
+        }
+
+        tokio::fs::remove_file(&path).await?;
+        info!("会话已删除: {:?}", path);
+
+        Ok(())
+    }
+
+    /// 导出会话为 Markdown
+    ///
+    /// 将会话数据格式化为 Markdown 文本，每条消息标注角色。
+    ///
+    /// # 格式示例
+    ///
+    /// ```markdown
+    /// # 会话标题
+    ///
+    /// > 创建时间: 2024-01-01 12:00:00 UTC
+    /// > 状态: Completed
+    ///
+    /// ## 👤 User
+    ///
+    /// 请帮我创建一个 Rust 项目
+    ///
+    /// ## 🤖 Assistant
+    ///
+    /// 好的，我来帮你创建...
+    /// ```
+    pub fn export_markdown(data: &SessionData) -> String {
+        let mut md = String::new();
+
+        // 标题
+        let title = data
+            .title
+            .as_deref()
+            .unwrap_or("未命名会话");
+        md.push_str(&format!("# {}\n\n", title));
+
+        // 元数据
+        md.push_str(&format!(
+            "> 创建时间: {}\n",
+            data.created_at.format("%Y-%m-%d %H:%M:%S UTC")
+        ));
+        md.push_str(&format!(
+            "> 更新时间: {}\n",
+            data.updated_at.format("%Y-%m-%d %H:%M:%S UTC")
+        ));
+        md.push_str(&format!("> 状态: {:?}\n", data.status));
+        md.push_str(&format!("> 消息数: {}\n\n", data.messages.len()));
+
+        // 消息列表
+        for msg_value in &data.messages {
+            let role = msg_value["role"].as_str().unwrap_or("unknown");
+            let content = msg_value["content"].as_str().unwrap_or("");
+
+            let (icon, label) = match role {
+                "system" => ("⚙️", "System"),
+                "user" => ("👤", "User"),
+                "assistant" => ("🤖", "Assistant"),
+                "tool" => ("🔧", "Tool"),
+                _ => ("❓", role),
+            };
+
+            md.push_str(&format!("## {} {}\n\n", icon, label));
+            md.push_str(&format!("{}\n\n", content));
+
+            // 如果有工具调用，也输出
+            if let Some(tool_calls) = msg_value["tool_calls"].as_array() {
+                for tc in tool_calls {
+                    let name = tc["function"]["name"].as_str().unwrap_or("unknown");
+                    let args = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                    md.push_str(&format!("**调用工具:** `{}`\n", name));
+                    md.push_str(&format!("```json\n{}\n```\n\n", args));
+                }
+            }
+        }
+
+        md
+    }
+
+    /// 导出会话为 JSON
+    ///
+    /// 将会话数据序列化为格式化的 JSON 字符串。
+    pub fn export_json(data: &SessionData) -> CoreResult<String> {
+        serde_json::to_string_pretty(data).map_err(CoreError::SerializationError)
+    }
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionConfig;
+    use cncoder_models::provider::{ModelProvider, ProviderConfig, ProviderType};
+    use cncoder_models::types::ChatMessage;
+    use cncoder_models::error::ModelResult;
+    use cncoder_models::types::ChatRequest;
+    use cncoder_tools::executor::ToolExecutor;
+    use cncoder_tools::registry::ToolRegistry;
+    use cncoder_tools::types::ToolContext;
+    use std::sync::Arc;
+
+    /// 测试用 Mock 模型提供商
+    struct MockProvider;
+
+    #[async_trait::async_trait]
+    impl ModelProvider for MockProvider {
+        async fn chat(&self, _request: ChatRequest) -> ModelResult<cncoder_models::types::ChatResponse> {
+            Err(cncoder_models::error::ModelError::ApiError("Mock provider".to_string()))
+        }
+        fn provider_type(&self) -> ProviderType { ProviderType::OpenAI }
+        fn config(&self) -> &ProviderConfig {
+            static CONFIG: std::sync::OnceLock<ProviderConfig> = std::sync::OnceLock::new();
+            CONFIG.get_or_init(|| ProviderConfig::openai("test-key"))
+        }
+    }
+
+    /// 创建测试用 Session
+    fn create_test_session() -> Session {
+        let provider = Arc::new(MockProvider) as Arc<dyn ModelProvider>;
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        Session::new(None, provider, executor)
+    }
+
+    /// 创建测试用消息列表
+    fn create_test_messages() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::system("你是一个有帮助的助手"),
+            ChatMessage::user("请帮我创建一个 Rust 项目"),
+            ChatMessage::assistant("好的，我来帮你创建一个 Rust 项目。"),
+        ]
+    }
+
+    /// 测试 SessionStore 创建
+    #[test]
+    fn test_session_store_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        assert_eq!(store.storage_dir, dir.path());
+    }
+
+    /// 测试默认路径创建
+    #[test]
+    fn test_session_store_default_path() {
+        let store = SessionStore::default_path();
+        assert!(store.is_ok());
+        let store = store.unwrap();
+        assert!(store.storage_dir.to_string_lossy().contains(".cncoder"));
+        assert!(store.storage_dir.to_string_lossy().contains("sessions"));
+    }
+
+    /// 测试会话保存和加载
+    #[tokio::test]
+    async fn test_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let session = create_test_session();
+        let messages = create_test_messages();
+        let session_id = session.id().to_string();
+
+        // 保存
+        store.save(&session, &messages).await.unwrap();
+
+        // 验证文件存在
+        let file_path = dir.path().join(format!("{}.json", session_id));
+        assert!(file_path.exists());
+
+        // 加载
+        let loaded = store.load(&session_id).await.unwrap();
+        assert_eq!(loaded.id, session_id);
+        assert_eq!(loaded.messages.len(), 3);
+        assert_eq!(loaded.status, SessionStatus::New);
+    }
+
+    /// 测试保存时自动创建目录
+    #[tokio::test]
+    async fn test_auto_create_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested_dir = dir.path().join("a").join("b").join("sessions");
+        let store = SessionStore::new(nested_dir.clone());
+
+        let session = create_test_session();
+        let messages = create_test_messages();
+
+        // 保存到不存在的嵌套目录
+        store.save(&session, &messages).await.unwrap();
+        assert!(nested_dir.exists());
+    }
+
+    /// 测试加载不存在的会话
+    #[tokio::test]
+    async fn test_load_nonexistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let result = store.load("nonexistent-id").await;
+        assert!(result.is_err());
+    }
+
+    /// 测试列出会话
+    #[tokio::test]
+    async fn test_list_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        // 保存两个会话
+        let session1 = create_test_session();
+        let id1 = session1.id().to_string();
+        store.save(&session1, &create_test_messages()).await.unwrap();
+
+        let session2 = create_test_session();
+        let id2 = session2.id().to_string();
+        store.save(&session2, &create_test_messages()).await.unwrap();
+
+        // 列出所有会话
+        let list = store.list().await.unwrap();
+        assert_eq!(list.len(), 2);
+
+        // 验证元数据
+        let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&id1.as_str()));
+        assert!(ids.contains(&id2.as_str()));
+
+        // 验证消息数量
+        for metadata in &list {
+            assert_eq!(metadata.message_count, 3);
+        }
+    }
+
+    /// 测试列出空目录
+    #[tokio::test]
+    async fn test_list_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let list = store.list().await.unwrap();
+        assert!(list.is_empty());
+    }
+
+    /// 测试删除会话
+    #[tokio::test]
+    async fn test_delete_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let session = create_test_session();
+        let id = session.id().to_string();
+        store.save(&session, &create_test_messages()).await.unwrap();
+
+        // 删除
+        store.delete(&id).await.unwrap();
+
+        // 验证文件已删除
+        let file_path = dir.path().join(format!("{}.json", id));
+        assert!(!file_path.exists());
+
+        // 再次加载应失败
+        let result = store.load(&id).await;
+        assert!(result.is_err());
+    }
+
+    /// 测试删除不存在的会话
+    #[tokio::test]
+    async fn test_delete_nonexistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let result = store.delete("nonexistent-id").await;
+        assert!(result.is_err());
+    }
+
+    /// 测试导出 Markdown
+    #[test]
+    fn test_export_markdown() {
+        let data = SessionData {
+            id: "test-id".to_string(),
+            title: Some("测试会话".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::Completed,
+            config: SessionConfig::default(),
+            messages: vec![
+                serde_json::to_value(ChatMessage::system("系统提示")).unwrap(),
+                serde_json::to_value(ChatMessage::user("你好")).unwrap(),
+                serde_json::to_value(ChatMessage::assistant("你好！")).unwrap(),
+            ],
+        };
+
+        let md = SessionStore::export_markdown(&data);
+
+        assert!(md.contains("# 测试会话"));
+        assert!(md.contains("👤 User"));
+        assert!(md.contains("🤖 Assistant"));
+        assert!(md.contains("⚙️ System"));
+        assert!(md.contains("你好"));
+        assert!(md.contains("你好！"));
+    }
+
+    /// 测试导出 Markdown - 未命名会话
+    #[test]
+    fn test_export_markdown_no_title() {
+        let data = SessionData {
+            id: "test-id".to_string(),
+            title: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::New,
+            config: SessionConfig::default(),
+            messages: vec![],
+        };
+
+        let md = SessionStore::export_markdown(&data);
+        assert!(md.contains("# 未命名会话"));
+    }
+
+    /// 测试导出 Markdown - 带工具调用的消息
+    #[test]
+    fn test_export_markdown_with_tool_calls() {
+        let tool_call_msg = serde_json::json!({
+            "role": "assistant",
+            "content": "让我读取文件",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": "{\"path\": \"/test.txt\"}"
+                }
+            }]
+        });
+
+        let data = SessionData {
+            id: "test-id".to_string(),
+            title: Some("工具调用测试".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::Running,
+            config: SessionConfig::default(),
+            messages: vec![tool_call_msg],
+        };
+
+        let md = SessionStore::export_markdown(&data);
+        assert!(md.contains("调用工具"));
+        assert!(md.contains("read_file"));
+    }
+
+    /// 测试导出 JSON
+    #[test]
+    fn test_export_json() {
+        let data = SessionData {
+            id: "test-id".to_string(),
+            title: Some("测试会话".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::Completed,
+            config: SessionConfig::default(),
+            messages: vec![
+                serde_json::to_value(ChatMessage::user("你好")).unwrap(),
+            ],
+        };
+
+        let json = SessionStore::export_json(&data).unwrap();
+
+        // 验证 JSON 格式正确
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["id"], "test-id");
+        assert_eq!(parsed["title"], "测试会话");
+        assert_eq!(parsed["messages"].as_array().unwrap().len(), 1);
+    }
+
+    /// 测试 SessionData 序列化和反序列化
+    #[test]
+    fn test_session_data_roundtrip() {
+        let data = SessionData {
+            id: "roundtrip-id".to_string(),
+            title: Some("往返测试".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::WaitingForUser,
+            config: SessionConfig::default(),
+            messages: vec![
+                serde_json::to_value(ChatMessage::user("测试消息")).unwrap(),
+                serde_json::to_value(ChatMessage::assistant("回复消息")).unwrap(),
+            ],
+        };
+
+        let json = serde_json::to_string(&data).unwrap();
+        let deserialized: SessionData = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.id, data.id);
+        assert_eq!(deserialized.title, data.title);
+        assert_eq!(deserialized.status, data.status);
+        assert_eq!(deserialized.messages.len(), data.messages.len());
+    }
+
+    /// 测试 extract_metadata
+    #[test]
+    fn test_extract_metadata() {
+        let data = SessionData {
+            id: "meta-test-id".to_string(),
+            title: Some("元数据测试".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::Running,
+            config: SessionConfig::default(),
+            messages: vec![
+                serde_json::to_value(ChatMessage::user("消息1")).unwrap(),
+                serde_json::to_value(ChatMessage::assistant("消息2")).unwrap(),
+                serde_json::to_value(ChatMessage::user("消息3")).unwrap(),
+            ],
+        };
+
+        let json = serde_json::to_string(&data).unwrap();
+        let metadata = SessionStore::extract_metadata(&json).unwrap();
+
+        assert_eq!(metadata.id, "meta-test-id");
+        assert_eq!(metadata.title, Some("元数据测试".to_string()));
+        assert_eq!(metadata.status, SessionStatus::Running);
+        assert_eq!(metadata.message_count, 3);
+    }
+
+    /// 测试 extract_metadata - 缺少必要字段
+    #[test]
+    fn test_extract_metadata_missing_fields() {
+        let json = r#"{"title": "no id"}"#;
+        let result = SessionStore::extract_metadata(json);
+        assert!(result.is_err());
+    }
+
+    /// 测试完整流程：保存 → 列表 → 加载 → 删除
+    #[tokio::test]
+    async fn test_full_workflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        // 创建并保存会话
+        let session = create_test_session();
+        let mut messages = create_test_messages();
+        let id = session.id().to_string();
+
+        store.save(&session, &messages).await.unwrap();
+
+        // 列表查询
+        let list = store.list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
+
+        // 加载
+        let loaded = store.load(&id).await.unwrap();
+        assert_eq!(loaded.id, id);
+        assert_eq!(loaded.messages.len(), 3);
+
+        // 追加消息并重新保存
+        messages.push(ChatMessage::user("追加消息"));
+        store.save(&session, &messages).await.unwrap();
+
+        // 重新加载验证
+        let loaded = store.load(&id).await.unwrap();
+        assert_eq!(loaded.messages.len(), 4);
+
+        // 删除
+        store.delete(&id).await.unwrap();
+        let list = store.list().await.unwrap();
+        assert!(list.is_empty());
+    }
+
+    /// 测试会话文件路径生成
+    #[test]
+    fn test_session_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        // 合法 UUID 应成功
+        let valid_uuid = uuid::Uuid::new_v4().to_string();
+        let path = store.session_file_path(&valid_uuid).unwrap();
+        assert_eq!(
+            path,
+            dir.path().join(format!("{}.json", valid_uuid))
+        );
+
+        // 非法 ID 应失败
+        assert!(store.session_file_path("abc-123").is_err());
+        assert!(store.session_file_path("../../etc/passwd").is_err());
+    }
+}

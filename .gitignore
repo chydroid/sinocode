@@ -1,0 +1,42 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Node.js / GUI
+gui/node_modules/
+gui/dist/
+gui/.vite/
+
+# Tauri
+gui/src-tauri/target/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# CnCoder runtime
+.cncoder/
+.claude/
+
+# Logs
+*.log
+
+# Install temp files
+rs_*.txt
+rustc_ver*.txt
+rustup_*.txt
+test_*.txt
