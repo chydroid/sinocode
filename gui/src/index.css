@@ -2,7 +2,156 @@
 @tailwind components;
 @tailwind utilities;
 
-/* 全局基础样式 */
+/* =============================================================================
+   主题 CSS 变量定义
+   ============================================================================= */
+
+/* 深色主题（默认） */
+:root,
+[data-theme="dark"] {
+  --surface: #1e1e2e;
+  --surface-secondary: #181825;
+  --surface-tertiary: #11111b;
+  --surface-hover: #313244;
+  --surface-active: #45475a;
+
+  --border: #313244;
+  --border-hover: #45475a;
+  --border-active: #585b70;
+
+  --text: #cdd6f4;
+  --text-secondary: #a6adc8;
+  --text-tertiary: #6c7086;
+  --text-inverse: #1e1e2e;
+
+  --accent: #1470f5;
+  --accent-hover: #0d5ae1;
+  --accent-muted: rgba(20, 112, 245, 0.15);
+
+  --success: #a6e3a1;
+  --warning: #f9e2af;
+  --error: #f38ba8;
+  --info: #89b4fa;
+
+  /* 终端专用变量 */
+  --terminal-bg: #1e1e1e;
+  --terminal-toolbar: #252526;
+  --terminal-border: #3c3c3c;
+  --terminal-cursor: #aeafad;
+  --terminal-green: #a6e3a1;
+  --terminal-red: #f38ba8;
+  --terminal-yellow: #f9e2af;
+  --terminal-text: #cdd6f4;
+
+  /* Markdown 代码块 */
+  --code-bg: #181825;
+  --code-inline-bg: #2a2a3e;
+  --code-inline-color: #f38ba8;
+  --code-border: #313244;
+
+  /* 滚动条 */
+  --scrollbar-thumb: #45475a;
+  --scrollbar-thumb-hover: #585b70;
+}
+
+/* 浅色主题 */
+[data-theme="light"] {
+  --surface: #eff1f5;
+  --surface-secondary: #e6e9ef;
+  --surface-tertiary: #dce0e8;
+  --surface-hover: #ccd0da;
+  --surface-active: #bcc0cc;
+
+  --border: #bcc0cc;
+  --border-hover: #9ca0ac;
+  --border-active: #7c7f93;
+
+  --text: #4c4f69;
+  --text-secondary: #5c5f77;
+  --text-tertiary: #8c8fa1;
+  --text-inverse: #eff1f5;
+
+  --accent: #1470f5;
+  --accent-hover: #0d5ae1;
+  --accent-muted: rgba(20, 112, 245, 0.1);
+
+  --success: #40a02b;
+  --warning: #df8e1d;
+  --error: #d20f39;
+  --info: #1e66f5;
+
+  /* 终端专用变量 */
+  --terminal-bg: #1e1e1e;
+  --terminal-toolbar: #252526;
+  --terminal-border: #3c3c3c;
+  --terminal-cursor: #aeafad;
+  --terminal-green: #a6e3a1;
+  --terminal-red: #f38ba8;
+  --terminal-yellow: #f9e2af;
+  --terminal-text: #cdd6f4;
+
+  /* Markdown 代码块 */
+  --code-bg: #e6e9ef;
+  --code-inline-bg: #ccd0da;
+  --code-inline-color: #d20f39;
+  --code-border: #bcc0cc;
+
+  /* 滚动条 */
+  --scrollbar-thumb: #bcc0cc;
+  --scrollbar-thumb-hover: #9ca0ac;
+}
+
+/* 高对比度主题 */
+[data-theme="high-contrast"] {
+  --surface: #000000;
+  --surface-secondary: #0a0a0a;
+  --surface-tertiary: #141414;
+  --surface-hover: #1a1a1a;
+  --surface-active: #2a2a2a;
+
+  --border: #6c7086;
+  --border-hover: #9ca0ac;
+  --border-active: #cdd6f4;
+
+  --text: #ffffff;
+  --text-secondary: #e0e0e0;
+  --text-tertiary: #b0b0b0;
+  --text-inverse: #000000;
+
+  --accent: #3b9eff;
+  --accent-hover: #5bb0ff;
+  --accent-muted: rgba(59, 158, 255, 0.2);
+
+  --success: #00ff00;
+  --warning: #ffff00;
+  --error: #ff4444;
+  --info: #4488ff;
+
+  /* 终端专用变量 */
+  --terminal-bg: #000000;
+  --terminal-toolbar: #0a0a0a;
+  --terminal-border: #6c7086;
+  --terminal-cursor: #ffffff;
+  --terminal-green: #00ff00;
+  --terminal-red: #ff4444;
+  --terminal-yellow: #ffff00;
+  --terminal-text: #ffffff;
+
+  /* Markdown 代码块 */
+  --code-bg: #0a0a0a;
+  --code-inline-bg: #1a1a1a;
+  --code-inline-color: #ff6b6b;
+  --code-border: #6c7086;
+
+  /* 滚动条 */
+  --scrollbar-thumb: #6c7086;
+  --scrollbar-thumb-hover: #9ca0ac;
+}
+
+/* =============================================================================
+   全局基础样式
+   ============================================================================= */
+
 * {
   margin: 0;
   padding: 0;
@@ -23,7 +172,10 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* 自定义滚动条 */
+/* =============================================================================
+   自定义滚动条
+   ============================================================================= */
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -34,24 +186,30 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #313244;
+  background: var(--scrollbar-thumb);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #45475a;
+  background: var(--scrollbar-thumb-hover);
 }
 
-/* 拖拽区域 */
+/* =============================================================================
+   拖拽区域
+   ============================================================================= */
+
 [data-tauri-drag-region] {
   -webkit-user-select: none;
   user-select: none;
 }
 
-/* Markdown 渲染样式 */
+/* =============================================================================
+   Markdown 渲染样式
+   ============================================================================= */
+
 .prose pre {
-  background: #181825;
-  border: 1px solid #313244;
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
   border-radius: 6px;
   padding: 12px;
   overflow-x: auto;
@@ -63,8 +221,34 @@ body {
 }
 
 .prose :not(pre) > code {
-  background: #2a2a3e;
+  background: var(--code-inline-bg);
   padding: 2px 6px;
   border-radius: 4px;
-  color: #f38ba8;
+  color: var(--code-inline-color);
+}
+
+/* =============================================================================
+   通用组件类
+   ============================================================================= */
+
+@layer components {
+  /* 输入框基础样式 */
+  .input {
+    @apply bg-surface-hover text-text text-sm border border-border rounded-lg px-3 py-2 outline-none focus:border-accent placeholder:text-text-tertiary;
+  }
+
+  /* 主按钮 */
+  .btn-primary {
+    @apply px-3 py-1.5 text-xs bg-accent hover:bg-accent-hover text-white rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  /* 次要按钮 */
+  .btn-secondary {
+    @apply px-3 py-1.5 text-xs text-text-secondary hover:text-text border border-border hover:border-border-hover rounded-lg transition-colors;
+  }
+
+  /* 危险按钮 */
+  .btn-danger {
+    @apply px-3 py-1.5 text-xs bg-error/20 hover:bg-error/30 text-error rounded-lg transition-colors;
+  }
 }

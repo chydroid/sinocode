@@ -1,0 +1,513 @@
+// =============================================================================
+// CnCoder Sandbox - OS 级沙箱隔离
+// =============================================================================
+// 提供 OS 级别的进程隔离，限制子进程的文件系统、网络等资源访问。
+//
+// 平台支持：
+//   Linux:   bubblewrap (bwrap) - namespace/seccomp 隔离
+//   macOS:   sandbox-exec (Seatbelt) - 策略文件隔离
+//   Windows: 降级为进程级限制（超时控制）
+//
+// 当 OS 沙箱不可用时，自动降级为直接执行。
+// =============================================================================
+
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use tracing::info;
+
+// =============================================================================
+// OS 沙箱配置
+// =============================================================================
+
+/// OS 沙箱配置
+///
+/// 定义 OS 级沙箱的隔离策略，包括文件系统访问、网络、资源限制等。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OsSandboxConfig {
+    /// 是否启用 OS 级沙箱
+    #[serde(default)]
+    pub enabled: bool,
+    /// 允许读写的目录
+    #[serde(default)]
+    pub writable_dirs: Vec<String>,
+    /// 只读目录
+    #[serde(default)]
+    pub readonly_dirs: Vec<String>,
+    /// 禁止访问的目录
+    #[serde(default)]
+    pub denied_dirs: Vec<String>,
+    /// 允许的网络访问
+    #[serde(default)]
+    pub network: NetworkPolicy,
+    /// 内存限制（MB）
+    pub memory_limit_mb: Option<u32>,
+    /// CPU 时间限制（秒）
+    pub cpu_time_limit_secs: Option<u32>,
+}
+
+impl Default for OsSandboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            writable_dirs: vec![],
+            readonly_dirs: vec![],
+            denied_dirs: vec![],
+            network: NetworkPolicy::Disabled,
+            memory_limit_mb: None,
+            cpu_time_limit_secs: None,
+        }
+    }
+}
+
+/// 网络访问策略
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkPolicy {
+    /// 完全禁止网络
+    #[default]
+    Disabled,
+    /// 允许特定主机
+    AllowedHosts(Vec<String>),
+    /// 允许所有网络
+    Full,
+}
+
+// =============================================================================
+// 沙箱执行输出
+// =============================================================================
+
+/// 沙箱执行输出
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxOutput {
+    /// 标准输出
+    pub stdout: String,
+    /// 标准错误
+    pub stderr: String,
+    /// 退出码
+    pub exit_code: Option<i32>,
+    /// 是否超时
+    pub timed_out: bool,
+}
+
+// =============================================================================
+// 沙箱错误
+// =============================================================================
+
+/// 沙箱执行错误
+#[derive(Debug, thiserror::Error)]
+pub enum OsSandboxError {
+    /// 执行错误
+    #[error("执行错误: {0}")]
+    ExecutionError(String),
+    /// 配置错误
+    #[error("配置错误: {0}")]
+    ConfigError(String),
+}
+
+// =============================================================================
+// 核心执行函数
+// =============================================================================
+
+/// 在 OS 沙箱中执行命令
+///
+/// 根据当前平台选择合适的沙箱实现：
+/// - Linux: bubblewrap (bwrap)
+/// - macOS: sandbox-exec (Seatbelt)
+/// - Windows: 进程级限制（降级方案）
+///
+/// 如果 OS 沙箱未启用（`config.enabled == false`），直接执行命令。
+pub async fn execute_in_sandbox(
+    config: &OsSandboxConfig,
+    command: &str,
+    args: &[&str],
+    working_dir: &Path,
+) -> Result<SandboxOutput, OsSandboxError> {
+    if !config.enabled {
+        // 未启用 OS 沙箱，直接执行
+        return execute_directly(command, args, working_dir).await;
+    }
+
+    info!(
+        "OS 沙箱执行: {} {} (工作目录: {})",
+        command,
+        args.join(" "),
+        working_dir.display()
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        execute_with_bubblewrap(config, command, args, working_dir).await
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        execute_with_seatbelt(config, command, args, working_dir).await
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        execute_with_process_limits(config, command, args, working_dir).await
+    }
+
+    // 对于其他平台（如 wasm 等），直接执行
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        execute_directly(command, args, working_dir).await
+    }
+}
+
+// =============================================================================
+// Linux: bubblewrap 执行
+// =============================================================================
+
+#[cfg(target_os = "linux")]
+async fn execute_with_bubblewrap(
+    config: &OsSandboxConfig,
+    command: &str,
+    args: &[&str],
+    working_dir: &Path,
+) -> Result<SandboxOutput, OsSandboxError> {
+    // 检查 bwrap 是否可用
+    if which::which("bwrap").is_err() {
+        warn!("bwrap 不可用，降级为直接执行");
+        return execute_directly(command, args, working_dir).await;
+    }
+
+    let mut bwrap_args = vec![
+        "--unshare-all".to_string(),
+        "--die-with-parent".to_string(),
+    ];
+
+    // 挂载项目目录为可写
+    for dir in &config.writable_dirs {
+        bwrap_args.push("--bind".to_string());
+        bwrap_args.push(dir.clone());
+        bwrap_args.push(dir.clone());
+    }
+
+    // 挂载只读目录
+    for dir in &config.readonly_dirs {
+        bwrap_args.push("--ro-bind".to_string());
+        bwrap_args.push(dir.clone());
+        bwrap_args.push(dir.clone());
+    }
+
+    // 网络策略
+    if config.network == NetworkPolicy::Disabled {
+        bwrap_args.push("--unshare-net".to_string());
+    }
+
+    // proc 和 dev
+    bwrap_args.push("--proc".to_string());
+    bwrap_args.push("/proc".to_string());
+    bwrap_args.push("--dev".to_string());
+    bwrap_args.push("/dev".to_string());
+
+    // 执行命令
+    bwrap_args.push("--".to_string());
+    bwrap_args.push(command.to_string());
+    for arg in args {
+        bwrap_args.push(arg.to_string());
+    }
+
+    debug!("bwrap 参数: {:?}", bwrap_args);
+
+    let output = tokio::process::Command::new("bwrap")
+        .args(&bwrap_args)
+        .current_dir(working_dir)
+        .output()
+        .await
+        .map_err(|e| OsSandboxError::ExecutionError(format!("bwrap 执行失败: {}", e)))?;
+
+    Ok(SandboxOutput {
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        exit_code: output.status.code(),
+        timed_out: false,
+    })
+}
+
+// =============================================================================
+// macOS: sandbox-exec (Seatbelt) 执行
+// =============================================================================
+
+#[cfg(target_os = "macos")]
+async fn execute_with_seatbelt(
+    config: &OsSandboxConfig,
+    command: &str,
+    args: &[&str],
+    working_dir: &Path,
+) -> Result<SandboxOutput, OsSandboxError> {
+    // 生成 Seatbelt 策略
+    let policy = generate_seatbelt_policy(config);
+
+    let policy_file = std::env::temp_dir().join(format!(
+        "cncoder_sandbox_{}.sb",
+        std::process::id()
+    ));
+    tokio::fs::write(&policy_file, &policy)
+        .await
+        .map_err(|e| OsSandboxError::ExecutionError(format!("写入策略文件失败: {}", e)))?;
+
+    debug!("Seatbelt 策略文件: {:?}", policy_file);
+
+    let output = tokio::process::Command::new("sandbox-exec")
+        .arg("-p")
+        .arg(&policy_file)
+        .arg(command)
+        .args(args)
+        .current_dir(working_dir)
+        .output()
+        .await
+        .map_err(|e| OsSandboxError::ExecutionError(format!("sandbox-exec 执行失败: {}", e)))?;
+
+    // 清理策略文件
+    let _ = tokio::fs::remove_file(&policy_file).await;
+
+    Ok(SandboxOutput {
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        exit_code: output.status.code(),
+        timed_out: false,
+    })
+}
+
+/// 生成 Seatbelt 策略
+#[cfg(target_os = "macos")]
+fn generate_seatbelt_policy(config: &OsSandboxConfig) -> String {
+    let mut rules = Vec::new();
+
+    // 默认拒绝
+    rules.push("(version 1)".to_string());
+    rules.push("(deny default)".to_string());
+
+    // 允许读写目录
+    for dir in &config.writable_dirs {
+        rules.push(format!(
+            "(allow file-read* file-write* (subpath \"{}\"))",
+            dir
+        ));
+    }
+
+    // 允许只读目录
+    for dir in &config.readonly_dirs {
+        rules.push(format!("(allow file-read* (subpath \"{}\"))", dir));
+    }
+
+    // 网络策略
+    match &config.network {
+        NetworkPolicy::Disabled => {
+            rules.push("(deny network*)".to_string());
+        }
+        NetworkPolicy::AllowedHosts(hosts) => {
+            rules.push("(deny network*)".to_string());
+            for host in hosts {
+                rules.push(format!("(allow network* (host \"{}\"))", host));
+            }
+        }
+        NetworkPolicy::Full => {
+            rules.push("(allow network*)".to_string());
+        }
+    }
+
+    // 允许进程执行
+    rules.push("(allow process-exec)".to_string());
+    rules.push("(allow process-fork)".to_string());
+    rules.push("(allow signal)".to_string());
+    rules.push("(allow sysctl-read)".to_string());
+
+    rules.join("\n")
+}
+
+// =============================================================================
+// Windows: 进程级限制（降级方案）
+// =============================================================================
+
+#[cfg(target_os = "windows")]
+async fn execute_with_process_limits(
+    config: &OsSandboxConfig,
+    command: &str,
+    args: &[&str],
+    working_dir: &Path,
+) -> Result<SandboxOutput, OsSandboxError> {
+    // Windows 没有 bubblewrap/sandbox-exec 等工具
+    // 降级为：超时限制
+    // 注意：这不是真正的 OS 级隔离，只是进程级限制
+    info!("Windows 平台使用进程级限制（降级方案）");
+
+    let timeout = config
+        .cpu_time_limit_secs
+        .map(|s| std::time::Duration::from_secs(s as u64))
+        .unwrap_or(std::time::Duration::from_secs(120));
+
+    let result = tokio::time::timeout(timeout, async {
+        tokio::process::Command::new(command)
+            .args(args)
+            .current_dir(working_dir)
+            .output()
+            .await
+    })
+    .await;
+
+    match result {
+        Ok(Ok(output)) => Ok(SandboxOutput {
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            exit_code: output.status.code(),
+            timed_out: false,
+        }),
+        Ok(Err(e)) => Err(OsSandboxError::ExecutionError(format!("执行失败: {}", e))),
+        Err(_) => Ok(SandboxOutput {
+            stdout: String::new(),
+            stderr: "命令超时".to_string(),
+            exit_code: None,
+            timed_out: true,
+        }),
+    }
+}
+
+// =============================================================================
+// 直接执行（无沙箱）
+// =============================================================================
+
+/// 直接执行命令（无沙箱隔离）
+async fn execute_directly(
+    command: &str,
+    args: &[&str],
+    working_dir: &Path,
+) -> Result<SandboxOutput, OsSandboxError> {
+    let output = tokio::process::Command::new(command)
+        .args(args)
+        .current_dir(working_dir)
+        .output()
+        .await
+        .map_err(|e| OsSandboxError::ExecutionError(format!("执行失败: {}", e)))?;
+
+    Ok(SandboxOutput {
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        exit_code: output.status.code(),
+        timed_out: false,
+    })
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_os_sandbox_config_default() {
+        let config = OsSandboxConfig::default();
+        assert!(!config.enabled);
+        assert!(config.writable_dirs.is_empty());
+        assert!(config.readonly_dirs.is_empty());
+        assert!(config.denied_dirs.is_empty());
+        assert_eq!(config.network, NetworkPolicy::Disabled);
+        assert!(config.memory_limit_mb.is_none());
+        assert!(config.cpu_time_limit_secs.is_none());
+    }
+
+    #[test]
+    fn test_network_policy_serialization() {
+        let policy = NetworkPolicy::AllowedHosts(vec!["api.openai.com".to_string()]);
+        let json = serde_json::to_string(&policy).unwrap();
+        assert!(json.contains("allowed_hosts"));
+
+        let disabled = NetworkPolicy::Disabled;
+        let json = serde_json::to_string(&disabled).unwrap();
+        assert!(json.contains("disabled"));
+
+        let full = NetworkPolicy::Full;
+        let json = serde_json::to_string(&full).unwrap();
+        assert!(json.contains("full"));
+    }
+
+    #[test]
+    fn test_network_policy_deserialization() {
+        // 直接序列化/反序列化测试
+        let policy = NetworkPolicy::AllowedHosts(vec!["api.openai.com".to_string()]);
+        let json = serde_json::to_string(&policy).unwrap();
+        let deserialized: NetworkPolicy = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized, policy);
+    }
+
+    #[test]
+    fn test_os_sandbox_config_serialization() {
+        let config = OsSandboxConfig {
+            enabled: true,
+            writable_dirs: vec!["/tmp/project".to_string()],
+            readonly_dirs: vec!["/usr".to_string()],
+            denied_dirs: vec!["/etc/shadow".to_string()],
+            network: NetworkPolicy::AllowedHosts(vec!["api.openai.com".to_string()]),
+            memory_limit_mb: Some(512),
+            cpu_time_limit_secs: Some(30),
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("enabled"));
+        assert!(json.contains("/tmp/project"));
+        assert!(json.contains("allowed_hosts"));
+
+        let deserialized: OsSandboxConfig = serde_json::from_str(&json).unwrap();
+        assert!(deserialized.enabled);
+        assert_eq!(deserialized.writable_dirs.len(), 1);
+        assert_eq!(deserialized.memory_limit_mb, Some(512));
+    }
+
+    #[test]
+    fn test_sandbox_output_serialization() {
+        let output = SandboxOutput {
+            stdout: "hello".to_string(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            timed_out: false,
+        };
+        let json = serde_json::to_string(&output).unwrap();
+        let deserialized: SandboxOutput = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.stdout, "hello");
+        assert_eq!(deserialized.exit_code, Some(0));
+        assert!(!deserialized.timed_out);
+    }
+
+    #[tokio::test]
+    async fn test_execute_directly() {
+        // 测试直接执行（不启用沙箱）
+        let result = execute_directly(
+            if cfg!(target_os = "windows") { "cmd" } else { "echo" },
+            if cfg!(target_os = "windows") {
+                &["/C", "echo", "hello"]
+            } else {
+                &["hello"]
+            },
+            Path::new("."),
+        )
+        .await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.stdout.contains("hello") || output.stderr.contains("hello"));
+        assert!(!output.timed_out);
+    }
+
+    #[tokio::test]
+    async fn test_execute_in_sandbox_disabled() {
+        // 未启用沙箱时应直接执行
+        let config = OsSandboxConfig::default();
+        assert!(!config.enabled);
+
+        let result = execute_in_sandbox(
+            &config,
+            if cfg!(target_os = "windows") { "cmd" } else { "echo" },
+            if cfg!(target_os = "windows") {
+                &["/C", "echo", "test"]
+            } else {
+                &["test"]
+            },
+            Path::new("."),
+        )
+        .await;
+        assert!(result.is_ok());
+    }
+}

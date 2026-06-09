@@ -51,6 +51,7 @@ const PROVIDER_ENV_KEYS: &[(&str, &str)] = &[
     ("zhipu", "ZHIPU_API_KEY"),
     ("moonshot", "MOONSHOT_API_KEY"),
     ("qwen", "DASHSCOPE_API_KEY"),
+    ("wenxin", "WENXIN_API_KEY"),
 ];
 
 // =============================================================================
@@ -113,7 +114,7 @@ pub struct ProviderEntry {
     /// 提供商名称（唯一标识，如 "openai", "anthropic"）
     pub name: String,
 
-    /// 提供商类型（"openai", "anthropic", "ollama" 等）
+    /// 提供商类型（"openai", "anthropic", "ollama", "deepseek", "qwen", "zhipu", "wenxin" 等）
     pub provider_type: String,
 
     /// 默认模型名称
@@ -126,6 +127,10 @@ pub struct ProviderEntry {
     /// 自定义 API 基础 URL
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+
+    /// Secret Key 环境变量名（文心一言需要，如 "WENXIN_SECRET_KEY"）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_key_env: Option<String>,
 }
 
 impl Default for GeneralConfig {
@@ -398,6 +403,61 @@ impl CnCoderConfig {
         let config = Self::default();
         config.save_to_file(&path)?;
         Ok(path)
+    }
+}
+
+// =============================================================================
+// 输出风格
+// =============================================================================
+
+/// 输出风格
+///
+/// 控制 Agent 输出的风格和详细程度。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputStyle {
+    /// 默认风格
+    #[default]
+    Default,
+    /// 详细解释风格
+    Explanatory,
+    /// 教学风格
+    Learning,
+    /// 自定义风格
+    Custom {
+        /// 自定义指令
+        instructions: String,
+    },
+}
+
+impl std::fmt::Display for OutputStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OutputStyle::Default => write!(f, "default"),
+            OutputStyle::Explanatory => write!(f, "explanatory"),
+            OutputStyle::Learning => write!(f, "learning"),
+            OutputStyle::Custom { instructions } => write!(f, "custom: {}", instructions),
+        }
+    }
+}
+
+impl OutputStyle {
+    /// 获取输出风格对应的提示词指令
+    pub fn to_instruction(&self) -> &'static str {
+        match self {
+            OutputStyle::Default => "",
+            OutputStyle::Explanatory => "\n\n请详细解释你的每一步推理过程，包括为什么选择这种方法、有哪些替代方案、以及权衡考虑。",
+            OutputStyle::Learning => "\n\n请以教学的方式回答，解释概念、指出常见陷阱、提供最佳实践建议，帮助用户理解背后的原理。",
+            OutputStyle::Custom { .. } => "",
+        }
+    }
+
+    /// 获取自定义指令（仅 Custom 类型有值）
+    pub fn custom_instructions(&self) -> Option<&str> {
+        match self {
+            OutputStyle::Custom { instructions } => Some(instructions),
+            _ => None,
+        }
     }
 }
 
@@ -729,6 +789,7 @@ default_provider = "deepseek"
             model: "gpt-5".to_string(),
             api_key_env: Some("OPENAI_API_KEY".to_string()),
             base_url: None,
+            secret_key_env: None,
         };
 
         let toml_str = toml::to_string(&entry).unwrap();

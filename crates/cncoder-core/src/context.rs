@@ -19,6 +19,7 @@
 // =============================================================================
 
 use crate::error::CoreResult;
+use cncoder_models::provider::ModelProvider;
 use cncoder_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -106,6 +107,36 @@ impl TokenBudget {
             file_content: (50_000.0 * ratio) as usize,
             tool_results: (20_000.0 * ratio) as usize,
             buffer: (82_000.0 * ratio) as usize,
+            used: 0,
+        }
+    }
+
+    /// 根据模型能力创建预算
+    ///
+    /// 根据模型的上下文窗口大小动态分配各部分的 Token 预算。
+    /// 对于大上下文窗口（如 1M Token），会适当调整各部分比例。
+    pub fn for_model(context_window: usize) -> Self {
+        let total = context_window;
+        let fixed = (total as f64 * 0.09).min(18_000.0) as usize;
+        let mcp = (total as f64 * 0.025).min(5_000.0) as usize;
+        let dynamic = total.saturating_sub(fixed + mcp);
+
+        Self {
+            total_capacity: total,
+            system_prompt: (fixed as f64 * 0.2) as usize,
+            sandbox_config: (fixed as f64 * 0.1) as usize,
+            project_instructions: (fixed as f64 * 0.2) as usize,
+            rules: (fixed as f64 * 0.1) as usize,
+            skills_metadata: (fixed as f64 * 0.2) as usize,
+            mcp_tools: mcp,
+            conversation_history: (dynamic as f64 * 0.15) as usize,
+            file_content: (dynamic as f64 * 0.30) as usize,
+            tool_results: (dynamic as f64 * 0.10) as usize,
+            buffer: dynamic.saturating_sub(
+                (dynamic as f64 * 0.15) as usize
+                    + (dynamic as f64 * 0.30) as usize
+                    + (dynamic as f64 * 0.10) as usize,
+            ),
             used: 0,
         }
     }
@@ -231,6 +262,24 @@ pub struct PromptBuilder {
 
     /// 压缩阈值
     compaction_threshold: usize,
+
+    /// 沙箱配置内容
+    sandbox_config: String,
+
+    /// 开发者指令内容
+    developer_instructions: String,
+
+    /// 项目指令内容
+    project_instructions: String,
+
+    /// 目录指令（目录路径 -> 指令内容）
+    directory_instructions: Vec<(String, String)>,
+
+    /// Skills 元数据
+    skills_metadata: String,
+
+    /// 活跃规则列表
+    active_rules: Vec<String>,
 }
 
 impl PromptBuilder {
@@ -240,6 +289,12 @@ impl PromptBuilder {
             budget,
             messages: Vec::new(),
             compaction_threshold,
+            sandbox_config: String::new(),
+            developer_instructions: String::new(),
+            project_instructions: String::new(),
+            directory_instructions: Vec::new(),
+            skills_metadata: String::new(),
+            active_rules: Vec::new(),
         }
     }
 
@@ -280,9 +335,10 @@ impl PromptBuilder {
     pub fn add_sandbox_config(&mut self, content: String) -> CoreResult<()> {
         let tokens = TokenBudget::estimate_tokens(&content);
         self.budget.used += tokens;
+        self.sandbox_config = content;
         self.messages.push(PromptMessage {
             role: "developer".to_string(),
-            content,
+            content: self.sandbox_config.clone(),
             source: MessageSource::Sandbox,
             priority: 2,
         });
@@ -293,9 +349,10 @@ impl PromptBuilder {
     pub fn add_developer_instructions(&mut self, content: String) -> CoreResult<()> {
         let tokens = TokenBudget::estimate_tokens(&content);
         self.budget.used += tokens;
+        self.developer_instructions = content;
         self.messages.push(PromptMessage {
             role: "developer".to_string(),
-            content,
+            content: self.developer_instructions.clone(),
             source: MessageSource::Developer,
             priority: 3,
         });
@@ -312,9 +369,10 @@ impl PromptBuilder {
             );
         }
         self.budget.used += tokens;
+        self.project_instructions = content;
         self.messages.push(PromptMessage {
             role: "user".to_string(),
-            content,
+            content: self.project_instructions.clone(),
             source: MessageSource::Project,
             priority: 4,
         });
@@ -328,6 +386,8 @@ impl PromptBuilder {
     pub fn add_directory_instructions(&mut self, content: String, _depth: usize) -> CoreResult<()> {
         let tokens = TokenBudget::estimate_tokens(&content);
         self.budget.used += tokens;
+        // 使用占位目录名，实际调用时可扩展
+        self.directory_instructions.push((".".to_string(), content.clone()));
         self.messages.push(PromptMessage {
             role: "user".to_string(),
             content,
@@ -344,9 +404,10 @@ impl PromptBuilder {
     pub fn add_skills_metadata(&mut self, content: String) -> CoreResult<()> {
         let tokens = TokenBudget::estimate_tokens(&content);
         self.budget.used += tokens;
+        self.skills_metadata = content;
         self.messages.push(PromptMessage {
             role: "user".to_string(),
-            content,
+            content: self.skills_metadata.clone(),
             source: MessageSource::Skills,
             priority: 6,
         });
@@ -357,6 +418,7 @@ impl PromptBuilder {
     pub fn add_rules(&mut self, content: String) -> CoreResult<()> {
         let tokens = TokenBudget::estimate_tokens(&content);
         self.budget.used += tokens;
+        self.active_rules.push(content.clone());
         self.messages.push(PromptMessage {
             role: "user".to_string(),
             content,
@@ -436,6 +498,53 @@ impl PromptBuilder {
         sorted
     }
 
+    /// 按分层顺序构建系统提示词
+    ///
+    /// 将系统核心指令、沙箱配置、开发者指令、项目指令、目录指令、
+    /// Skills 元数据和活跃规则按优先级顺序组装为单个系统提示词字符串。
+    pub fn build_system_message(&self) -> String {
+        let mut parts = Vec::new();
+
+        // 系统核心指令
+        for msg in &self.messages {
+            if msg.role == "system" {
+                parts.push(msg.content.clone());
+            }
+        }
+
+        // 沙箱配置
+        if !self.sandbox_config.is_empty() {
+            parts.push(format!("--- 沙箱配置 ---\n{}", self.sandbox_config));
+        }
+
+        // 开发者指令
+        if !self.developer_instructions.is_empty() {
+            parts.push(format!("--- 开发者指令 ---\n{}", self.developer_instructions));
+        }
+
+        // 项目指令
+        if !self.project_instructions.is_empty() {
+            parts.push(format!("--- 项目指令 ---\n{}", self.project_instructions));
+        }
+
+        // 目录指令
+        for (dir, instructions) in &self.directory_instructions {
+            parts.push(format!("--- 目录指令 ({}) ---\n{}", dir, instructions));
+        }
+
+        // Skills 元数据
+        if !self.skills_metadata.is_empty() {
+            parts.push(format!("--- 已启用 Skills ---\n{}", self.skills_metadata));
+        }
+
+        // 活跃规则
+        for rule in &self.active_rules {
+            parts.push(rule.clone());
+        }
+
+        parts.join("\n\n")
+    }
+
     /// 检查是否需要压缩
     pub fn needs_compaction(&self) -> bool {
         self.budget.needs_compaction(self.compaction_threshold)
@@ -445,6 +554,12 @@ impl PromptBuilder {
     pub fn reset(&mut self) {
         self.messages.clear();
         self.budget.used = 0;
+        self.sandbox_config.clear();
+        self.developer_instructions.clear();
+        self.project_instructions.clear();
+        self.directory_instructions.clear();
+        self.skills_metadata.clear();
+        self.active_rules.clear();
     }
 
     /// 获取当前消息数量
@@ -712,7 +827,8 @@ impl ContextManager {
     ///
     /// 1. 保存重要信息到长期记忆
     /// 2. 压缩对话历史
-    /// 3. 返回压缩后的消息列表和压缩结果
+    /// 3. 更新 builder 内部状态
+    /// 4. 返回压缩后的消息列表和压缩结果
     pub fn auto_compact(&mut self, messages: &[ChatMessage]) -> (Vec<ChatMessage>, CompactionResult) {
         let tokens_before = self.current_tokens();
         let messages_before = messages.len();
@@ -730,6 +846,43 @@ impl ContextManager {
 
         // 执行压缩
         let compressed = self.compact(messages);
+
+        // 更新 builder 状态：清空旧消息，添加压缩后的消息
+        self.builder.messages.clear();
+        self.builder.budget.used = 0;
+
+        // 添加压缩后的摘要作为系统消息
+        if let Some(ref summary) = self.compacted_summary {
+            let summary_tokens = TokenBudget::estimate_tokens(summary);
+            self.builder.budget.used += summary_tokens;
+            self.builder.messages.push(PromptMessage {
+                role: "system".to_string(),
+                content: format!("[压缩的对话摘要]\n{}", summary),
+                source: MessageSource::System,
+                priority: 1,
+            });
+        }
+
+        // 保留最近的消息
+        let recent_count = compressed.len().min(4);
+        for msg in compressed.iter().rev().take(recent_count).rev() {
+            let tokens = TokenBudget::estimate_tokens(&msg.content);
+            self.builder.budget.used += tokens;
+            let source = match msg.role.as_str() {
+                "system" => MessageSource::System,
+                "user" => MessageSource::User,
+                "assistant" => MessageSource::Assistant,
+                "tool" => MessageSource::ToolResult,
+                _ => MessageSource::Conversation,
+            };
+            self.builder.messages.push(PromptMessage {
+                role: msg.role.clone(),
+                content: msg.content.clone(),
+                source,
+                priority: 8,
+            });
+        }
+
         let tokens_after = self.current_tokens();
 
         // 计算压缩的对话轮数（非系统消息）
@@ -748,11 +901,182 @@ impl ContextManager {
         (compressed, result)
     }
 
+    /// 获取压缩后的消息列表（从 builder 中获取）
+    pub fn compacted_messages(&self) -> Vec<ChatMessage> {
+        self.builder
+            .messages
+            .iter()
+            .map(|pm| ChatMessage {
+                role: pm.role.clone(),
+                content: pm.content.clone(),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            })
+            .collect()
+    }
+
     /// 重置上下文管理器
     pub fn reset(&mut self) {
         self.builder.reset();
         self.compacted_summary = None;
         self.compaction_count = 0;
+    }
+
+    /// 使用 LLM 生成压缩摘要
+    ///
+    /// 参考 Claude Code 的上下文压缩：使用 LLM 摘要替代关键词匹配，
+    /// 保留更多语义信息。如果模型不可用则降级到关键词压缩。
+    pub async fn compact_with_llm(
+        &mut self,
+        provider: &dyn ModelProvider,
+    ) -> CoreResult<()> {
+        // 先克隆消息列表，避免借用冲突
+        let messages_clone: Vec<PromptMessage> = self.builder.messages.clone();
+        let messages = &messages_clone;
+
+        // 过滤出对话消息
+        let conversation: Vec<&PromptMessage> = messages
+            .iter()
+            .filter(|m| matches!(m.source, MessageSource::Conversation | MessageSource::User | MessageSource::Assistant | MessageSource::ToolResult))
+            .collect();
+
+        if conversation.is_empty() {
+            // 没有对话消息，使用普通压缩
+            return Ok(());
+        }
+
+        // 构建压缩提示词
+        let conversation_text = conversation
+            .iter()
+            .map(|m| format!("{}: {}", m.role, m.content.chars().take(300).collect::<String>()))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let compact_prompt = format!(
+            "请将以下对话压缩为一个简洁的摘要，保留以下关键信息：\n\
+             1. 讨论的主要话题和目标\n\
+             2. 已做出的重要决策及原因\n\
+             3. 已完成的工作\n\
+             4. 未完成的任务和下一步\n\
+             5. 重要的技术细节（如 API 名称、配置值等）\n\n\
+             对话内容:\n{}",
+            conversation_text
+        );
+
+        let request = cncoder_models::types::ChatRequest::new(
+            provider.default_model(),
+            vec![ChatMessage::user(compact_prompt)],
+        );
+
+        match provider.chat(request).await {
+            Ok(response) => {
+                if let Some(choice) = response.choices.into_iter().next() {
+                    let summary = choice.message.content;
+
+                    // 保存系统消息
+                    let system_messages: Vec<PromptMessage> = messages
+                        .iter()
+                        .filter(|m| m.source == MessageSource::System)
+                        .cloned()
+                        .collect();
+
+                    // 保留最近几条消息
+                    let recent_count = 4usize;
+                    let recent: Vec<PromptMessage> = messages
+                        .iter()
+                        .rev()
+                        .filter(|m| m.source != MessageSource::System)
+                        .take(recent_count)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+
+                    let messages_len_before = messages.len();
+
+                    // 用摘要替换历史消息
+                    self.builder.messages.clear();
+                    self.builder.budget.used = 0;
+
+                    // 恢复系统消息
+                    for msg in &system_messages {
+                        let tokens = TokenBudget::estimate_tokens(&msg.content);
+                        self.builder.budget.used += tokens;
+                        self.builder.messages.push(msg.clone());
+                    }
+
+                    // 插入摘要
+                    let summary_tokens = TokenBudget::estimate_tokens(&summary);
+                    self.builder.budget.used += summary_tokens;
+                    self.builder.messages.push(PromptMessage {
+                        role: "system".to_string(),
+                        content: format!("[会话摘要]\n{}", summary),
+                        source: MessageSource::System,
+                        priority: 1,
+                    });
+
+                    // 追加最近消息
+                    for msg in &recent {
+                        let tokens = TokenBudget::estimate_tokens(&msg.content);
+                        self.builder.budget.used += tokens;
+                        self.builder.messages.push(msg.clone());
+                    }
+
+                    self.compaction_count += 1;
+                    self.compacted_summary = Some(summary);
+
+                    debug!(
+                        "LLM 压缩完成 (第 {} 次), 消息数: {} → {}",
+                        self.compaction_count,
+                        messages_len_before,
+                        self.builder.messages.len()
+                    );
+                }
+                Ok(())
+            }
+            Err(_) => {
+                // 降级到关键词压缩
+                debug!("LLM 压缩失败，降级到关键词压缩");
+                // 使用 compact 方法作为降级方案
+                let compressed = self.compact(
+                    &messages
+                        .iter()
+                        .map(|m| ChatMessage {
+                            role: m.role.clone(),
+                            content: m.content.clone(),
+                            tool_calls: None,
+                            tool_call_id: None,
+                            name: None,
+                        })
+                        .collect::<Vec<_>>(),
+                );
+
+                // 更新 builder
+                self.builder.messages.clear();
+                self.builder.budget.used = 0;
+                for msg in &compressed {
+                    let tokens = TokenBudget::estimate_tokens(&msg.content);
+                    self.builder.budget.used += tokens;
+                    let source = match msg.role.as_str() {
+                        "system" => MessageSource::System,
+                        "user" => MessageSource::User,
+                        "assistant" => MessageSource::Assistant,
+                        "tool" => MessageSource::ToolResult,
+                        _ => MessageSource::Conversation,
+                    };
+                    self.builder.messages.push(PromptMessage {
+                        role: msg.role.clone(),
+                        content: msg.content.clone(),
+                        source,
+                        priority: 8,
+                    });
+                }
+
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1196,5 +1520,25 @@ mod tests {
         let ctx = ContextManager::new(budget, 150_000);
         // 初始使用率应接近 0
         assert!(ctx.usage_ratio() < 0.01);
+    }
+
+    #[test]
+    fn test_token_budget_for_model_200k() {
+        let budget = TokenBudget::for_model(200_000);
+        assert_eq!(budget.total_capacity, 200_000);
+        assert!(budget.system_prompt > 0);
+        assert!(budget.conversation_history > 0);
+        assert!(budget.file_content > 0);
+        assert!(budget.buffer > 0);
+    }
+
+    #[test]
+    fn test_token_budget_for_model_1m() {
+        let budget = TokenBudget::for_model(1_000_000);
+        assert_eq!(budget.total_capacity, 1_000_000);
+        // 1M 上下文窗口应该有更大的动态空间
+        assert!(budget.conversation_history > 100_000);
+        assert!(budget.file_content > 200_000);
+        assert!(budget.buffer > 400_000);
     }
 }

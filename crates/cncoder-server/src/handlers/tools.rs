@@ -9,6 +9,7 @@ use crate::state::AppState;
 use crate::types::{ExecuteToolRequest, ExecuteToolResponse, ToolInfo};
 use axum::extract::{Path, State};
 use axum::Json;
+use cncoder_tools::types::RiskLevel;
 
 /// 列出可用工具
 ///
@@ -42,8 +43,23 @@ pub async fn execute_tool(
     Json(req): Json<ExecuteToolRequest>,
 ) -> Result<Json<ExecuteToolResponse>, ApiError> {
     // 检查工具是否存在
-    if !state.executor.registry().contains(&tool_name) {
-        return Err(ApiError::tool_not_found(&tool_name));
+    let tool = state
+        .executor
+        .registry()
+        .get(&tool_name)
+        .ok_or_else(|| ApiError::tool_not_found(&tool_name))?;
+
+    // 高风险工具需要审批，直接拒绝
+    if tool.risk_level >= RiskLevel::High {
+        return Err(ApiError::forbidden(format!(
+            "工具 '{}' 为{}风险操作，需要审批",
+            tool_name,
+            match tool.risk_level {
+                RiskLevel::High => "高",
+                RiskLevel::Dangerous => "危险",
+                _ => "中",
+            }
+        )));
     }
 
     // 执行工具

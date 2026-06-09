@@ -1,7 +1,11 @@
 import { useState, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import ReactMarkdown from "react-markdown";
-import { FiSend, FiCpu, FiChevronDown, FiChevronRight } from "react-icons/fi";
+// @ts-expect-error react-syntax-highlighter 没有类型声明
+import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
+// @ts-expect-error react-syntax-highlighter 没有类型声明
+import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
+import { FiSend, FiCpu, FiChevronDown, FiChevronRight, FiMessageSquare } from "react-icons/fi";
 import type { ChatMessage, ToolCall } from "../types";
 
 export default function ChatPanel() {
@@ -104,7 +108,7 @@ export default function ChatPanel() {
     return (
       <div
         key={toolCall.id}
-        className="my-1 border border-border rounded bg-surface-lighter/50"
+        className="my-1 border border-border rounded bg-surface-active/50"
       >
         <div
           className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-xs"
@@ -115,29 +119,29 @@ export default function ChatPanel() {
           ) : (
             <FiChevronRight className="w-3 h-3" />
           )}
-          <FiCpu className="w-3 h-3 text-yellow-400" />
-          <span className="font-mono text-yellow-300">{toolCall.name}</span>
+          <FiCpu className="w-3 h-3 text-warning" />
+          <span className="font-mono text-warning">{toolCall.name}</span>
           {toolCall.status === "running" && (
-            <span className="text-yellow-400 animate-pulse">运行中...</span>
+            <span className="text-warning animate-pulse">运行中...</span>
           )}
           {toolCall.status === "completed" && (
-            <span className="text-green-400">完成</span>
+            <span className="text-success">完成</span>
           )}
           {toolCall.status === "error" && (
-            <span className="text-red-400">失败</span>
+            <span className="text-error">失败</span>
           )}
         </div>
         {isExpanded && (
-          <div className="px-3 pb-2 text-xs font-mono text-gray-400 border-t border-border">
+          <div className="px-3 pb-2 text-xs font-mono text-text-secondary border-t border-border">
             <div className="mt-1">
-              <span className="text-gray-500">输入:</span>
+              <span className="text-text-tertiary">输入:</span>
               <pre className="mt-0.5 whitespace-pre-wrap">
                 {JSON.stringify(toolCall.arguments, null, 2)}
               </pre>
             </div>
-            {toolCall.result && (
+            {toolCall.result !== undefined && (
               <div className="mt-1">
-                <span className="text-gray-500">输出:</span>
+                <span className="text-text-tertiary">输出:</span>
                 <pre className="mt-0.5 whitespace-pre-wrap">
                   {typeof toolCall.result === "string"
                     ? toolCall.result
@@ -155,13 +159,13 @@ export default function ChatPanel() {
     <div className="flex flex-col h-full">
       {/* 标题栏 */}
       <div className="flex items-center justify-between px-3 py-2 border-b border-border">
-        <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider">
+        <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider">
           AI 助手
         </span>
         <select
           value={selectedModel}
           onChange={(e) => setSelectedModel(e.target.value)}
-          className="bg-surface-lighter text-xs text-gray-300 border border-border rounded px-2 py-1 outline-none focus:border-primary-500"
+          className="bg-surface-active text-xs text-text-secondary border border-border rounded px-2 py-1 outline-none focus:border-accent"
         >
           <option value="deepseek-chat">DeepSeek Chat</option>
           <option value="deepseek-reasoner">DeepSeek Reasoner</option>
@@ -173,11 +177,11 @@ export default function ChatPanel() {
       {/* 消息列表 */}
       <div className="flex-1 overflow-auto px-3 py-2 space-y-3">
         {messages.length === 0 && (
-          <div className="flex items-center justify-center h-full text-gray-500 text-sm">
+          <div className="flex items-center justify-center h-full text-text-tertiary text-sm">
             <div className="text-center">
-              <p className="text-2xl mb-2">🤖</p>
+              <FiMessageSquare className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
               <p>向 AI 助手提问</p>
-              <p className="text-xs mt-1 text-gray-600">
+              <p className="text-xs mt-1 text-text-tertiary">
                 Ctrl+Enter 发送消息
               </p>
             </div>
@@ -194,15 +198,38 @@ export default function ChatPanel() {
             <div
               className={`max-w-[90%] rounded-lg px-3 py-2 text-sm ${
                 msg.role === "user"
-                  ? "bg-primary-600 text-white"
+                  ? "bg-accent text-white"
                   : msg.isError
-                  ? "bg-red-900/30 text-red-300 border border-red-800/50"
-                  : "bg-surface-light text-gray-200"
+                  ? "bg-error/15 text-error border border-error/30"
+                  : "bg-surface-hover text-text"
               }`}
             >
               {msg.role === "assistant" ? (
                 <div className="prose prose-invert prose-sm max-w-none">
-                  <ReactMarkdown>{msg.content}</ReactMarkdown>
+                  <ReactMarkdown
+                    components={{
+                      code({ className, children, ...props }) {
+                        const match = /language-(\w+)/.exec(className || "");
+                        // 有语言标记的代码块使用语法高亮
+                        return match ? (
+                          <SyntaxHighlighter
+                            style={oneDark}
+                            language={match[1]}
+                            PreTag="div"
+                            {...props}
+                          >
+                            {String(children).replace(/\n$/, "")}
+                          </SyntaxHighlighter>
+                        ) : (
+                          <code className={className} {...props}>
+                            {children}
+                          </code>
+                        );
+                      },
+                    }}
+                  >
+                    {msg.content}
+                  </ReactMarkdown>
                 </div>
               ) : (
                 <p className="whitespace-pre-wrap">{msg.content}</p>
@@ -213,7 +240,7 @@ export default function ChatPanel() {
             </div>
 
             {/* 元信息 */}
-            <div className="flex items-center gap-2 mt-0.5 text-[10px] text-gray-600">
+            <div className="flex items-center gap-2 mt-0.5 text-[10px] text-text-tertiary">
               {msg.model && <span>{msg.model}</span>}
               {msg.tokensUsed !== undefined && (
                 <span>{msg.tokensUsed} tokens</span>
@@ -226,7 +253,7 @@ export default function ChatPanel() {
         {/* 加载指示器 */}
         {isLoading && (
           <div className="flex items-start">
-            <div className="bg-surface-light rounded-lg px-3 py-2 text-sm text-gray-400">
+            <div className="bg-surface-hover rounded-lg px-3 py-2 text-sm text-text-secondary">
               <span className="animate-pulse">思考中...</span>
             </div>
           </div>
@@ -245,12 +272,12 @@ export default function ChatPanel() {
             onKeyDown={handleKeyDown}
             placeholder="输入消息... (Ctrl+Enter 发送)"
             rows={1}
-            className="flex-1 bg-surface-light text-sm text-gray-200 border border-border rounded-lg px-3 py-2 resize-none outline-none focus:border-primary-500 placeholder-gray-600"
+            className="input flex-1 resize-none"
           />
           <button
             onClick={handleSend}
             disabled={!input.trim() || isLoading}
-            className="p-2 bg-primary-600 hover:bg-primary-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors"
+            className="btn-primary p-2"
           >
             <FiSend className="w-4 h-4" />
           </button>

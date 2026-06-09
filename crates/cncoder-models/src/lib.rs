@@ -22,6 +22,9 @@ pub mod types;
 
 // 重新导出核心类型
 pub use error::ModelError;
-pub use provider::{ModelProvider, ProviderConfig, ProviderType};
+pub use provider::{
+    create_provider, AnthropicProvider, DeepSeekProvider, ModelProvider, OpenAiProvider,
+    ProviderConfig, ProviderType, QwenProvider, WenxinProvider, ZhipuProvider,
+};
 pub use router::ModelRouter;
 pub use types::*;

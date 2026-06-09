@@ -37,9 +37,7 @@ pub async fn chat(
     // 构建消息列表
     let mut messages: Vec<cncoder_models::types::ChatMessage> = session_data
         .messages
-        .iter()
-        .filter_map(|v| serde_json::from_value(v.clone()).ok())
-        .collect();
+        .clone();
 
     // 添加用户消息
     messages.push(cncoder_models::types::ChatMessage::user(&req.message));
@@ -49,7 +47,7 @@ pub async fn chat(
 
     // 在后台启动推理任务
     let router = state.router.clone();
-    let _executor = state.executor.clone();
+    let executor = state.executor.clone();
     let session_store = state.session_store.clone();
     let session_id_clone = session_id.clone();
     let user_message = req.message.clone();
@@ -62,91 +60,133 @@ pub async fn chat(
         let provider = router_guard.get_provider(&provider_name).cloned();
 
         if let Some(provider) = provider {
-            // 构建推理请求
-            let chat_request = cncoder_models::types::ChatRequest::new(&model, messages.clone())
+            // 工具调用循环
+            let mut messages = messages.clone();
+            let mut iterations = 0;
+            let max_iterations = 20;
+            let mut final_content = String::new();
+
+            loop {
+                if iterations >= max_iterations {
+                    let _ = tx
+                        .send(SseEvent::Error {
+                            message: format!("工具调用循环超过最大迭代次数 ({})", max_iterations),
+                        })
+                        .await;
+                    break;
+                }
+                iterations += 1;
+
+                // 构建推理请求
+                let chat_request = cncoder_models::types::ChatRequest::new(
+                    &model,
+                    messages.clone(),
+                )
                 .with_max_tokens(provider.max_output_tokens());
 
-            // 尝试流式推理
-            match provider.chat_stream(chat_request).await {
-                Ok(mut stream) => {
-                    let mut full_content = String::new();
-
-                    while let Some(chunk_result) = futures::StreamExt::next(&mut stream).await {
-                        match chunk_result {
-                            Ok(chunk) => {
-                                for choice in chunk.choices {
-                                    if let Some(token) = choice.delta.content {
-                                        full_content.push_str(&token);
-                                        let _ = tx
-                                            .send(SseEvent::Token { content: token })
-                                            .await;
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!("流式响应块错误: {}", e);
-                            }
-                        }
+                // 尝试推理（非流式，便于处理工具调用）
+                let response = match provider.chat(chat_request).await {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        let _ = tx
+                            .send(SseEvent::Error {
+                                message: format!("推理失败: {}", e),
+                            })
+                            .await;
+                        break;
                     }
+                };
 
-                    // 发送完成事件
+                // 提取响应内容
+                let choice = match response.choices.into_iter().next() {
+                    Some(c) => c,
+                    None => {
+                        let _ = tx
+                            .send(SseEvent::Error {
+                                message: "模型返回空响应".to_string(),
+                            })
+                            .await;
+                        break;
+                    }
+                };
+
+                let content = choice.message.content.clone();
+                let tool_calls = choice.message.tool_calls.clone().unwrap_or_default();
+
+                // 添加助手消息到历史
+                messages.push(choice.message);
+
+                // 检查是否有工具调用
+                if tool_calls.is_empty() {
+                    // 没有工具调用，结束循环
+                    final_content = content;
+                    // 发送 Token 事件（完整内容）
                     let _ = tx
-                        .send(SseEvent::Done {
-                            output: full_content.clone(),
+                        .send(SseEvent::Token {
+                            content: final_content.clone(),
+                        })
+                        .await;
+                    break;
+                }
+
+                // 执行工具调用
+                for tc in &tool_calls {
+                    // 发送 ToolCall 事件
+                    let _ = tx
+                        .send(SseEvent::ToolCall {
+                            call_id: tc.id.clone(),
+                            tool_name: tc.function.name.clone(),
+                            arguments: tc.function.arguments.clone(),
                         })
                         .await;
 
-                    // 保存对话历史
-                    save_chat_history(
-                        &session_store,
-                        &session_id_clone,
-                        &user_message,
-                        &full_content,
-                    )
-                    .await;
-                }
-                Err(_) => {
-                    // 流式不可用，回退到非流式
-                    let chat_request =
-                        cncoder_models::types::ChatRequest::new(&model, messages.clone())
-                            .with_max_tokens(provider.max_output_tokens());
+                    // 执行工具
+                    let args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
+                        .unwrap_or(serde_json::Value::Null);
+                    let result = executor.execute(&tc.function.name, &args).await;
 
-                    match provider.chat(chat_request).await {
-                        Ok(response) => {
-                            let content = response
-                                .choices
-                                .into_iter()
-                                .next()
-                                .map(|c| c.message.content)
-                                .unwrap_or_default();
-
-                            // 将完整内容作为单个 Token 发送
-                            let _ = tx
-                                .send(SseEvent::Token {
-                                    content: content.clone(),
-                                })
-                                .await;
-                            let _ = tx.send(SseEvent::Done { output: content.clone() }).await;
-
-                            // 保存对话历史
-                            save_chat_history(
-                                &session_store,
-                                &session_id_clone,
-                                &user_message,
-                                &content,
-                            )
-                            .await;
+                    let (success, result_str) = match result {
+                        Ok(r) => {
+                            let content = r.content.unwrap_or_default();
+                            (r.success, content)
                         }
-                        Err(e) => {
-                            let _ = tx
-                                .send(SseEvent::Error {
-                                    message: e.to_string(),
-                                })
-                                .await;
-                        }
-                    }
+                        Err(e) => (false, format!("{{\"error\": \"{}\"}}", e)),
+                    };
+
+                    // 发送 ToolResult 事件
+                    let _ = tx
+                        .send(SseEvent::ToolResult {
+                            call_id: tc.id.clone(),
+                            tool_name: tc.function.name.clone(),
+                            success,
+                            content: result_str.clone(),
+                        })
+                        .await;
+
+                    // 添加工具结果到消息
+                    messages.push(cncoder_models::types::ChatMessage::tool_result(
+                        &tc.id,
+                        &result_str,
+                    ));
                 }
+                // 继续循环，让模型处理工具结果
             }
+
+            // 发送完成事件
+            let _ = tx
+                .send(SseEvent::Done {
+                    output: final_content.clone(),
+                })
+                .await;
+
+            // 保存对话历史
+            save_chat_history(
+                &session_store,
+                &session_id_clone,
+                &user_message,
+                &final_content,
+            )
+            .await;
         } else {
             let _ = tx
                 .send(SseEvent::Error {
@@ -189,11 +229,7 @@ pub async fn get_messages(
     let messages: Vec<ChatMessageInfo> = data
         .messages
         .iter()
-        .filter_map(|v| {
-            let msg: Option<cncoder_models::types::ChatMessage> =
-                serde_json::from_value(v.clone()).ok();
-            msg.as_ref().map(ChatMessageInfo::from)
-        })
+        .map(ChatMessageInfo::from)
         .collect();
 
     Ok(Json(messages))
@@ -209,14 +245,14 @@ async fn save_chat_history(
     // 重新加载会话数据
     if let Ok(mut data) = session_store.load(session_id).await {
         // 添加用户消息
-        data.messages.push(serde_json::to_value(
+        data.messages.push(
             cncoder_models::types::ChatMessage::user(user_message),
-        ).unwrap_or_default());
+        );
 
         // 添加助手回复
-        data.messages.push(serde_json::to_value(
+        data.messages.push(
             cncoder_models::types::ChatMessage::assistant(assistant_message),
-        ).unwrap_or_default());
+        );
 
         // 更新时间
         data.updated_at = chrono::Utc::now();

@@ -35,6 +35,7 @@
 // =============================================================================
 
 use crate::checkpoint::{CheckpointManager, CheckpointTrigger};
+use crate::config::OutputStyle;
 use crate::context::{ContextManager, TokenBudget};
 use crate::error::{CoreError, CoreResult};
 use crate::memory::MemoryManager;
@@ -45,10 +46,11 @@ use cncoder_models::types::{
     ChatMessage, ChatRequest, ChatStreamChunk, EffortLevel, ExtendedThinkingConfig, ToolCall, ToolDefinition,
 };
 use cncoder_tools::executor::ToolExecutor;
-use cncoder_tools::types::ToolExecutionResult;
+use cncoder_tools::types::{RiskLevel, ToolExecutionResult};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -135,6 +137,101 @@ impl AgentState {
             AgentState::Inferring | AgentState::Executing | AgentState::WaitingApproval
         )
     }
+}
+
+// =============================================================================
+// 代码审查维度
+// =============================================================================
+
+/// 代码审查维度
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDimension {
+    /// 安全性审查
+    Security,
+    /// 性能审查
+    Performance,
+    /// 可维护性审查
+    Maintainability,
+    /// 代码风格审查
+    Style,
+}
+
+impl fmt::Display for ReviewDimension {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            ReviewDimension::Security => "安全性",
+            ReviewDimension::Performance => "性能",
+            ReviewDimension::Maintainability => "可维护性",
+            ReviewDimension::Style => "代码风格",
+        };
+        write!(f, "{}", name)
+    }
+}
+
+/// 审查问题
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewIssue {
+    /// 严重程度（critical / high / medium / low / info）
+    pub severity: String,
+    /// 文件路径
+    pub file_path: Option<String>,
+    /// 行号
+    pub line_number: Option<u32>,
+    /// 问题描述
+    pub description: String,
+    /// 修复建议
+    pub fix_suggestion: Option<String>,
+}
+
+/// 审查结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewResult {
+    /// 审查维度
+    pub dimension: String,
+    /// 发现的问题
+    pub issues: Vec<ReviewIssue>,
+    /// 总体评分 (1-10)
+    pub score: u8,
+    /// 建议
+    pub suggestions: Vec<String>,
+}
+
+/// 复杂性问题
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComplexityIssue {
+    /// 复杂性类型
+    pub issue_type: String,
+    /// 位置
+    pub location: String,
+    /// 描述
+    pub description: String,
+}
+
+/// 简化建议
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimplifySuggestion {
+    /// 建议类型
+    pub suggestion_type: String,
+    /// 描述
+    pub description: String,
+    /// 原始代码
+    pub original: Option<String>,
+    /// 简化后代码
+    pub simplified: Option<String>,
+}
+
+/// 简化结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimplifyResult {
+    /// 目标文件
+    pub file_path: String,
+    /// 发现的复杂性
+    pub complexities: Vec<ComplexityIssue>,
+    /// 简化建议
+    pub suggestions: Vec<SimplifySuggestion>,
+    /// 可节省的代码行数
+    pub lines_savable: u32,
 }
 
 // =============================================================================
@@ -292,6 +389,93 @@ pub enum AgentStreamEvent {
 
     /// 错误
     Error(String),
+
+    /// 需要用户审批
+    ApprovalRequired {
+        /// 工具名称
+        tool_name: String,
+        /// 风险等级
+        risk_level: String,
+        /// 工具参数
+        args: String,
+    },
+
+    /// 计划已生成（Plan Mode）
+    PlanGenerated {
+        /// 计划文件路径
+        plan_path: String,
+        /// 计划内容
+        content: String,
+    },
+
+    /// 计划已批准
+    PlanApproved {
+        /// 待执行步骤数
+        steps: usize,
+    },
+
+    /// 计划已拒绝
+    PlanRejected,
+
+    /// 审查开始
+    ReviewStarted {
+        /// 审查维度
+        dimension: String,
+    },
+
+    /// 审查完成
+    ReviewCompleted {
+        /// 审查维度
+        dimension: String,
+        /// 评分 (1-10)
+        score: u8,
+        /// 发现问题数
+        issue_count: usize,
+    },
+
+    /// 简化分析开始
+    SimplifyStarted {
+        /// 目标文件路径
+        file_path: String,
+    },
+
+    /// 简化分析完成
+    SimplifyCompleted {
+        /// 目标文件路径
+        file_path: String,
+        /// 简化建议数
+        suggestion_count: usize,
+        /// 可节省行数
+        lines_savable: u32,
+    },
+}
+
+/// 审批决定
+///
+/// 外部通过此枚举向 Agent Loop 提交审批结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ApprovalDecision {
+    /// 批准执行
+    Approved,
+    /// 拒绝执行
+    Rejected {
+        /// 拒绝原因
+        reason: String,
+    },
+}
+
+/// 计划步骤
+///
+/// 在 Plan Mode 下，Agent 不直接执行工具调用，
+/// 而是将工具调用记录为计划步骤，等待用户审批后再执行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlannedStep {
+    /// 工具名称
+    pub tool_name: String,
+    /// 工具参数（JSON 字符串）
+    pub args: String,
+    /// 风险等级
+    pub risk_level: String,
 }
 
 // =============================================================================
@@ -315,6 +499,10 @@ pub struct AgentLoopConfig {
 
     /// 是否启用 Plan Mode（只读探索，不修改文件）
     pub plan_mode: bool,
+
+    /// 输出风格
+    #[serde(default)]
+    pub output_style: OutputStyle,
 }
 
 impl Default for AgentLoopConfig {
@@ -325,6 +513,7 @@ impl Default for AgentLoopConfig {
             compaction_threshold: 150_000,
             auto_approve_low_risk: true,
             plan_mode: false,
+            output_style: OutputStyle::Default,
         }
     }
 }
@@ -450,6 +639,24 @@ pub struct AgentLoop {
 
     /// 长期记忆管理器（可选）
     memory: Option<MemoryManager>,
+
+    /// 待审批的工具调用
+    pending_tool_call: Option<ToolCall>,
+
+    /// 待审批工具的风险等级
+    pending_risk_level: Option<RiskLevel>,
+
+    /// 审批请求发送端（外部可通过此 channel 发送审批结果）
+    approval_tx: Option<mpsc::Sender<ApprovalDecision>>,
+
+    /// 审批结果接收端
+    approval_rx: Option<mpsc::Receiver<ApprovalDecision>>,
+
+    /// 项目根目录（用于生成计划文件）
+    project_root: PathBuf,
+
+    /// Plan Mode 下记录的计划步骤
+    planned_steps: Vec<PlannedStep>,
 }
 
 impl AgentLoop {
@@ -471,6 +678,9 @@ impl AgentLoop {
 
         // 创建事件 channel，缓冲区大小 256
         let (event_tx, event_rx) = mpsc::channel(256);
+
+        // 创建审批 channel，缓冲区大小 16
+        let (approval_tx, approval_rx) = mpsc::channel(16);
 
         // 从工具注册表导出工具定义
         let tools = executor
@@ -513,6 +723,12 @@ impl AgentLoop {
             last_user_input: None,
             extended_thinking: ExtendedThinkingConfig::default(),
             memory: None,
+            pending_tool_call: None,
+            pending_risk_level: None,
+            approval_tx: Some(approval_tx),
+            approval_rx: Some(approval_rx),
+            project_root: PathBuf::from("."),
+            planned_steps: Vec::new(),
         }
     }
 
@@ -626,6 +842,539 @@ impl AgentLoop {
     /// 获取长期记忆管理器引用
     pub fn memory(&self) -> Option<&MemoryManager> {
         self.memory.as_ref()
+    }
+
+    /// 设置项目根目录
+    ///
+    /// 用于 Plan Mode 生成计划文件时确定保存路径。
+    pub fn set_project_root(&mut self, root: PathBuf) {
+        self.project_root = root;
+    }
+
+    /// 获取项目根目录
+    pub fn project_root(&self) -> &PathBuf {
+        &self.project_root
+    }
+
+    /// 获取待审批的计划步骤
+    pub fn planned_steps(&self) -> &[PlannedStep] {
+        &self.planned_steps
+    }
+
+    // =========================================================================
+    // Review / Simplify 命令
+    // =========================================================================
+
+    /// 执行代码审查
+    ///
+    /// 为每个审查维度启动只读子代理并行审查代码，
+    /// 汇总审查结果后输出结构化报告。
+    /// 当前实现为框架+事件系统，实际审查逻辑通过子代理的 prompt 注入实现。
+    pub async fn execute_review(
+        &mut self,
+        dimensions: Vec<ReviewDimension>,
+        file_paths: Option<Vec<String>>,
+    ) -> CoreResult<Vec<ReviewResult>> {
+        let mut results = Vec::new();
+
+        for dimension in dimensions {
+            let prompt = self.build_review_prompt(&dimension, &file_paths);
+
+            // 记录审查开始事件
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::ReviewStarted {
+                    dimension: dimension.to_string(),
+                })
+                .await;
+
+            // 如果有子代理管理器，通过子代理执行审查
+            let result = if let Some(ref manager) = self.subagent_manager {
+                let config = crate::subagent::SubagentConfig {
+                    agent_type: crate::subagent::SubagentType::Explore,
+                    name: format!("review_{}", dimension),
+                    description: format!("{}审查代理", dimension),
+                    permission: crate::subagent::SubagentPermission::ReadOnly,
+                    system_prompt_prefix: Some(prompt),
+                    max_iterations: 10,
+                    max_tokens: 50_000,
+                    allowed_tools: Some(vec![
+                        "read_file".to_string(),
+                        "search_files".to_string(),
+                        "search_content".to_string(),
+                    ]),
+                    model_selection: crate::subagent::ModelSelectionStrategy::Auto {
+                        simple_model: Some("deepseek-chat".to_string()),
+                        medium_model: Some(self.provider.default_model().to_string()),
+                        complex_model: Some(self.provider.default_model().to_string()),
+                    },
+                    execution_mode: crate::subagent::SubagentExecutionMode::default(),
+                };
+
+                match manager.execute(config, "请审查代码并报告发现的问题。".to_string()).await {
+                    Ok(sub_result) => {
+                        // 尝试从子代理输出中解析审查结果
+                        parse_review_output(&dimension, &sub_result.output)
+                    }
+                    Err(e) => {
+                        warn!("审查子代理执行失败 ({}): {}", dimension, e);
+                        ReviewResult {
+                            dimension: dimension.to_string(),
+                            issues: vec![],
+                            score: 0,
+                            suggestions: vec![format!("审查子代理执行失败: {}", e)],
+                        }
+                    }
+                }
+            } else {
+                // 没有子代理管理器，返回空结果框架
+                ReviewResult {
+                    dimension: dimension.to_string(),
+                    issues: vec![],
+                    score: 8,
+                    suggestions: vec![],
+                }
+            };
+
+            // 记录审查完成事件
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::ReviewCompleted {
+                    dimension: dimension.to_string(),
+                    score: result.score,
+                    issue_count: result.issues.len(),
+                })
+                .await;
+
+            results.push(result);
+        }
+
+        Ok(results)
+    }
+
+    /// 构建审查提示词
+    fn build_review_prompt(
+        &self,
+        dimension: &ReviewDimension,
+        file_paths: &Option<Vec<String>>,
+    ) -> String {
+        let files_desc = match file_paths {
+            Some(paths) => paths.join(", "),
+            None => "整个项目".to_string(),
+        };
+
+        match dimension {
+            ReviewDimension::Security => format!(
+                "你是一个安全性审查专家。请对以下文件进行安全性审查: {}\n\n\
+                 关注以下方面:\n\
+                 1. SQL 注入、XSS、CSRF 等常见漏洞\n\
+                 2. 敏感信息泄露（硬编码密钥、日志中的敏感数据）\n\
+                 3. 不安全的加密算法或随机数生成器\n\
+                 4. 路径遍历、命令注入等攻击向量\n\
+                 5. 权限和认证问题\n\n\
+                 请以结构化格式输出每个问题，包含严重程度、文件路径、行号、描述和修复建议。\n\
+                 输出格式:\n\
+                 ## 评分: X/10\n\
+                 ## 问题:\n\
+                 - [严重程度] 文件:行号 - 描述 (修复建议)\n\
+                 ## 建议:\n\
+                 - 建议内容",
+                files_desc
+            ),
+            ReviewDimension::Performance => format!(
+                "你是一个性能审查专家。请对以下文件进行性能审查: {}\n\n\
+                 关注以下方面:\n\
+                 1. 不必要的内存分配和拷贝\n\
+                 2. O(n²) 或更高复杂度的算法\n\
+                 3. 阻塞 I/O 操作\n\
+                 4. 缺少缓存或重复计算\n\
+                 5. 资源泄露（未关闭的连接、文件句柄）\n\n\
+                 请以结构化格式输出每个问题，包含严重程度、文件路径、行号、描述和修复建议。\n\
+                 输出格式:\n\
+                 ## 评分: X/10\n\
+                 ## 问题:\n\
+                 - [严重程度] 文件:行号 - 描述 (修复建议)\n\
+                 ## 建议:\n\
+                 - 建议内容",
+                files_desc
+            ),
+            ReviewDimension::Maintainability => format!(
+                "你是一个可维护性审查专家。请对以下文件进行可维护性审查: {}\n\n\
+                 关注以下方面:\n\
+                 1. 过长的函数或方法（>50行）\n\
+                 2. 过深的嵌套（>3层）\n\
+                 3. 重复代码\n\
+                 4. 缺少错误处理\n\
+                 5. 不清晰的命名和注释\n\n\
+                 请以结构化格式输出每个问题，包含严重程度、文件路径、行号、描述和修复建议。\n\
+                 输出格式:\n\
+                 ## 评分: X/10\n\
+                 ## 问题:\n\
+                 - [严重程度] 文件:行号 - 描述 (修复建议)\n\
+                 ## 建议:\n\
+                 - 建议内容",
+                files_desc
+            ),
+            ReviewDimension::Style => format!(
+                "你是一个代码风格审查专家。请对以下文件进行代码风格审查: {}\n\n\
+                 关注以下方面:\n\
+                 1. 命名规范一致性\n\
+                 2. 代码格式化问题\n\
+                 3. 注释质量\n\
+                 4. 模块组织\n\
+                 5. API 设计一致性\n\n\
+                 请以结构化格式输出每个问题，包含严重程度、文件路径、行号、描述和修复建议。\n\
+                 输出格式:\n\
+                 ## 评分: X/10\n\
+                 ## 问题:\n\
+                 - [严重程度] 文件:行号 - 描述 (修复建议)\n\
+                 ## 建议:\n\
+                 - 建议内容",
+                files_desc
+            ),
+        }
+    }
+
+    /// 执行代码简化分析
+    ///
+    /// 审查代码后自动提出简化建议，识别冗余代码、过度抽象、不必要的复杂性。
+    /// 当前实现为框架+事件系统，实际简化逻辑通过子代理的 prompt 注入实现。
+    pub async fn execute_simplify(
+        &mut self,
+        file_paths: Vec<String>,
+    ) -> CoreResult<Vec<SimplifyResult>> {
+        let mut results = Vec::new();
+
+        for file_path in &file_paths {
+            let prompt = format!(
+                "你是一个代码简化专家。请分析以下文件的代码复杂性，并提出简化建议: {}\n\n\
+                 关注以下方面:\n\
+                 1. 过度抽象（不必要的 trait、泛型、设计模式）\n\
+                 2. 冗余代码（重复逻辑、无用变量）\n\
+                 3. 不必要的复杂性（过度嵌套、复杂条件）\n\
+                 4. 可合并的函数或模块\n\
+                 5. 可用标准库替代的自定义实现\n\n\
+                 对每个简化建议，提供原始代码和简化后的代码。\n\
+                 输出格式:\n\
+                 ## 复杂性问题:\n\
+                 - [类型] 位置 - 描述\n\
+                 ## 简化建议:\n\
+                 - [类型] 描述\n\
+                   原始: `代码`\n\
+                   简化: `代码`\n\
+                 ## 可节省行数: X",
+                file_path
+            );
+
+            // 记录简化分析开始事件
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::SimplifyStarted {
+                    file_path: file_path.clone(),
+                })
+                .await;
+
+            // 如果有子代理管理器，通过子代理执行简化分析
+            let result = if let Some(ref manager) = self.subagent_manager {
+                let config = crate::subagent::SubagentConfig {
+                    agent_type: crate::subagent::SubagentType::Explore,
+                    name: format!("simplify_{}", file_path.replace(['/', '\\', '.'], "_")),
+                    description: format!("简化分析代理: {}", file_path),
+                    permission: crate::subagent::SubagentPermission::ReadOnly,
+                    system_prompt_prefix: Some(prompt),
+                    max_iterations: 10,
+                    max_tokens: 50_000,
+                    allowed_tools: Some(vec![
+                        "read_file".to_string(),
+                        "search_files".to_string(),
+                        "search_content".to_string(),
+                    ]),
+                    model_selection: crate::subagent::ModelSelectionStrategy::Auto {
+                        simple_model: Some("deepseek-chat".to_string()),
+                        medium_model: Some(self.provider.default_model().to_string()),
+                        complex_model: Some(self.provider.default_model().to_string()),
+                    },
+                    execution_mode: crate::subagent::SubagentExecutionMode::default(),
+                };
+
+                match manager.execute(config, "请分析代码复杂性并提出简化建议。".to_string()).await {
+                    Ok(sub_result) => {
+                        parse_simplify_output(file_path, &sub_result.output)
+                    }
+                    Err(e) => {
+                        warn!("简化分析子代理执行失败 ({}): {}", file_path, e);
+                        SimplifyResult {
+                            file_path: file_path.clone(),
+                            complexities: vec![],
+                            suggestions: vec![],
+                            lines_savable: 0,
+                        }
+                    }
+                }
+            } else {
+                // 没有子代理管理器，返回空结果框架
+                SimplifyResult {
+                    file_path: file_path.clone(),
+                    complexities: vec![],
+                    suggestions: vec![],
+                    lines_savable: 0,
+                }
+            };
+
+            // 记录简化分析完成事件
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::SimplifyCompleted {
+                    file_path: file_path.clone(),
+                    suggestion_count: result.suggestions.len(),
+                    lines_savable: result.lines_savable,
+                })
+                .await;
+
+            results.push(result);
+        }
+
+        Ok(results)
+    }
+
+    /// 生成会话回顾摘要
+    ///
+    /// 参考 Claude Code 的 /recap 功能：返回会话时自动总结之前的内容。
+    /// 使用模型生成摘要，如果模型不可用则降级为简单统计。
+    pub async fn recap(&self) -> CoreResult<String> {
+        if self.messages.is_empty() {
+            return Ok("这是一个新会话，没有历史消息。".to_string());
+        }
+
+        // 构建回顾提示词
+        let conversation = self
+            .messages
+            .iter()
+            .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+            .map(|m| {
+                format!(
+                    "{:?}: {}",
+                    m.role,
+                    m.content.chars().take(500).collect::<String>()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let recap_prompt = format!(
+            "请为以下对话生成一个简洁的回顾摘要，包括：\n\
+             1. 讨论的主要话题\n\
+             2. 已完成的工作\n\
+             3. 未完成的任务\n\
+             4. 重要的决策和结论\n\n\
+             对话内容:\n{}",
+            conversation
+        );
+
+        // 使用模型生成摘要
+        let request = ChatRequest::new(
+            self.provider.default_model(),
+            vec![ChatMessage::user(recap_prompt)],
+        );
+
+        match self.provider.chat(request).await {
+            Ok(response) => {
+                if let Some(choice) = response.choices.into_iter().next() {
+                    Ok(choice.message.content)
+                } else {
+                    Ok("模型返回空响应。".to_string())
+                }
+            }
+            Err(_) => {
+                // 降级：使用简单摘要
+                let user_count = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "user")
+                    .count();
+                let assistant_count = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "assistant")
+                    .count();
+                Ok(format!(
+                    "会话回顾: 共 {} 条用户消息, {} 条助手回复。会话内容较长，建议使用 /compact 压缩。",
+                    user_count, assistant_count
+                ))
+            }
+        }
+    }
+
+    /// 批准当前计划，切换到执行模式并逐步执行计划步骤
+    pub async fn approve_plan(&mut self) -> CoreResult<()> {
+        if self.planned_steps.is_empty() {
+            return Err(CoreError::Internal("没有待审批的计划".to_string()));
+        }
+
+        let steps_count = self.planned_steps.len();
+
+        // 退出 plan mode
+        self.config.plan_mode = false;
+
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::PlanApproved { steps: steps_count })
+            .await;
+
+        // 逐步执行计划
+        for step in self.planned_steps.drain(..) {
+            let args: serde_json::Value = serde_json::from_str(&step.args)
+                .unwrap_or(serde_json::Value::Null);
+
+            // 发送工具调用开始事件
+            let call_id = uuid::Uuid::new_v4().to_string();
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::ToolCallStarted {
+                    call_id: call_id.clone(),
+                    tool_name: step.tool_name.clone(),
+                    arguments: step.args.clone(),
+                })
+                .await;
+
+            let result = self.executor.execute(&step.tool_name, &args).await;
+
+            match result {
+                Ok(exec_result) => {
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::ToolCallFinished {
+                            call_id: call_id.clone(),
+                            tool_name: step.tool_name.clone(),
+                            success: exec_result.success,
+                            duration_ms: exec_result.duration_ms,
+                        })
+                        .await;
+
+                    let result_content = if exec_result.success {
+                        exec_result.content.unwrap_or_default()
+                    } else {
+                        format!(
+                            "工具执行失败: {}",
+                            exec_result.error.unwrap_or_else(|| "未知错误".to_string())
+                        )
+                    };
+                    self.messages.push(ChatMessage::tool_result(&call_id, &result_content));
+                }
+                Err(e) => {
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::ToolCallFinished {
+                            call_id: call_id.clone(),
+                            tool_name: step.tool_name.clone(),
+                            success: false,
+                            duration_ms: 0,
+                        })
+                        .await;
+
+                    let error_feedback = format!(
+                        "工具 '{}' 执行失败: {}",
+                        step.tool_name, e
+                    );
+                    self.messages.push(ChatMessage::tool_result(&call_id, error_feedback));
+                }
+            }
+        }
+
+        // 重新启用 plan mode（审批执行完毕后恢复）
+        self.config.plan_mode = true;
+
+        Ok(())
+    }
+
+    /// 拒绝当前计划，清空计划步骤
+    pub async fn reject_plan(&mut self) -> CoreResult<()> {
+        self.planned_steps.clear();
+        let _ = self.event_tx.send(AgentStreamEvent::PlanRejected).await;
+        Ok(())
+    }
+
+    /// 在 Plan Mode 下生成计划文件
+    async fn generate_plan(&mut self, analysis: &str) -> CoreResult<()> {
+        let plan_dir = self.project_root.join(".cncoder").join("plans");
+        tokio::fs::create_dir_all(&plan_dir).await?;
+
+        let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+        let plan_file = plan_dir.join(format!("plan_{}.md", timestamp));
+
+        // 构建计划步骤描述
+        let steps_text = self
+            .planned_steps
+            .iter()
+            .enumerate()
+            .map(|(i, step)| {
+                format!(
+                    "{}. **{}** (风险: {})\n   参数: `{}`",
+                    i + 1,
+                    step.tool_name,
+                    step.risk_level,
+                    truncate_str(&step.args, 200)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let plan_content = format!(
+            "# 执行计划\n\n\
+             生成时间: {}\n\n\
+             ## 分析\n\n{}\n\n\
+             ## 计划步骤\n\n{}\n\n\
+             ## 状态\n\n⏳ 等待审批\n\n\
+             ---\n\n\
+             *此计划由 CnCoder Plan Mode 自动生成，审批后将自动执行*",
+            chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+            analysis,
+            if steps_text.is_empty() { "（无工具调用步骤）".to_string() } else { steps_text }
+        );
+
+        tokio::fs::write(&plan_file, &plan_content).await?;
+
+        let plan_path = plan_file.to_string_lossy().to_string();
+        info!("计划文件已生成: {}", plan_path);
+
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::PlanGenerated {
+                plan_path: plan_path.clone(),
+                content: plan_content,
+            })
+            .await;
+
+        Ok(())
+    }
+
+    /// 获取审批请求发送端
+    ///
+    /// 外部通过此发送端提交审批决定。
+    /// 调用此方法会取出内部的发送端，后续调用将返回 None。
+    pub fn approval_sender(&mut self) -> Option<mpsc::Sender<ApprovalDecision>> {
+        self.approval_tx.take()
+    }
+
+    /// 提交审批决定
+    ///
+    /// 便捷方法，直接通过内部 channel 发送审批决定。
+    /// 如果 approval_tx 已被取出，则此方法无效。
+    pub async fn submit_approval(&mut self, decision: ApprovalDecision) {
+        if let Some(tx) = &self.approval_tx {
+            let _ = tx.send(decision).await;
+        }
+    }
+
+    /// 判断工具是否为危险级别
+    ///
+    /// Dangerous 级别工具强制进入审批流程，且不可自动批准。
+    fn is_dangerous_tool(&self, tool_name: &str) -> bool {
+        if let Some(tool) = self.executor.registry().get(tool_name) {
+            tool.risk_level == RiskLevel::Dangerous
+        } else {
+            false
+        }
     }
 
     /// 获取检查点管理器可变引用（如果存在）
@@ -797,13 +1546,51 @@ impl AgentLoop {
                 }
 
                 AgentState::WaitingApproval => {
-                    // 等待审批状态：当前骨架实现中自动批准低风险操作
-                    if self.config.auto_approve_low_risk {
-                        self.handle_event(AgentEvent::UserApproved).await?;
+                    // 等待审批状态：阻塞等待外部审批信号
+                    if let Some(ref mut approval_rx) = self.approval_rx {
+                        match approval_rx.recv().await {
+                            Some(ApprovalDecision::Approved) => {
+                                info!("用户批准操作，进入执行状态");
+                                self.handle_event(AgentEvent::UserApproved).await?;
+                            }
+                            Some(ApprovalDecision::Rejected { reason }) => {
+                                info!("用户拒绝操作: {}", reason);
+                                // 清除待审批状态
+                                self.pending_tool_call = None;
+                                self.pending_risk_level = None;
+                                self.handle_event(AgentEvent::UserRejected).await?;
+                                let output = AgentOutput::Error(format!("用户拒绝操作: {}", reason));
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentStreamEvent::Done {
+                                        output: output.clone(),
+                                    })
+                                    .await;
+                                return Ok(output);
+                            }
+                            None => {
+                                // Channel 已关闭，视为拒绝
+                                warn!("审批 channel 已关闭，自动拒绝操作");
+                                self.pending_tool_call = None;
+                                self.pending_risk_level = None;
+                                self.handle_event(AgentEvent::UserRejected).await?;
+                                let output = AgentOutput::Error("审批通道已关闭".to_string());
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentStreamEvent::Done {
+                                        output: output.clone(),
+                                    })
+                                    .await;
+                                return Ok(output);
+                            }
+                        }
                     } else {
-                        // 暂时自动拒绝
+                        // 没有 approval_rx，无法等待审批，拒绝操作
+                        warn!("未设置审批通道，自动拒绝操作");
+                        self.pending_tool_call = None;
+                        self.pending_risk_level = None;
                         self.handle_event(AgentEvent::UserRejected).await?;
-                        let output = AgentOutput::Error("用户拒绝操作".to_string());
+                        let output = AgentOutput::Error("未设置审批通道".to_string());
                         let _ = self
                             .event_tx
                             .send(AgentStreamEvent::Done {
@@ -823,7 +1610,7 @@ impl AgentLoop {
 
     /// 步骤：构建 Prompt
     ///
-    /// 从上下文管理器构建发送给模型的消息列表，
+    /// 使用 ContextManager 的 PromptBuilder 按分层顺序构建发送给模型的消息列表，
     /// 检查是否需要压缩，然后推进到推理状态。
     async fn step_build_prompt(&mut self) -> CoreResult<()> {
         debug!("步骤: 构建 Prompt");
@@ -841,20 +1628,46 @@ impl AgentLoop {
             return Ok(());
         }
 
-        // 如果有长期记忆，将记忆摘要注入系统提示词
+        // 使用 PromptBuilder 构建分层 Prompt
+        let builder = self.context.builder();
+        let mut system_prompt = builder.build_system_message();
+
+        // 注入输出风格指令
+        let style_instruction = match &self.config.output_style {
+            OutputStyle::Default => String::new(),
+            OutputStyle::Explanatory => "\n\n请详细解释你的每一步推理过程，包括为什么选择这种方法、有哪些替代方案、以及权衡考虑。".to_string(),
+            OutputStyle::Learning => "\n\n请以教学的方式回答，解释概念、指出常见陷阱、提供最佳实践建议，帮助用户理解背后的原理。".to_string(),
+            OutputStyle::Custom { instructions } => format!("\n\n{}", instructions),
+        };
+        if !style_instruction.is_empty() {
+            system_prompt.push_str(&style_instruction);
+        }
+
+        // 构建最终消息列表
+        let mut final_messages = Vec::new();
+
+        // 1. 系统提示词
+        if !system_prompt.is_empty() {
+            final_messages.push(ChatMessage::system(&system_prompt));
+        }
+
+        // 2. 记忆摘要（注入到系统提示词后）
         if let Some(ref memory) = self.memory {
             let summary = memory.memory_summary().await;
             if !summary.is_empty() {
-                // 检查是否已有记忆注入（避免重复）
-                let has_memory = self.messages.iter().any(|m| {
-                    m.role == "system" && m.content.contains("[项目记忆]")
-                });
-                if !has_memory {
-                    self.messages.insert(0, ChatMessage::system(&summary));
-                    debug!("已注入长期记忆摘要到系统提示词");
+                if let Some(system_msg) = final_messages.first_mut() {
+                    system_msg.content = format!("{}\n\n--- 长期记忆 ---\n{}", system_msg.content, summary);
+                } else {
+                    final_messages.push(ChatMessage::system(&summary));
                 }
             }
         }
+
+        // 3. 对话历史
+        final_messages.extend(self.messages.clone());
+
+        // 用构建好的消息列表替换 self.messages，供后续推理使用
+        self.messages = final_messages;
 
         // Prompt 构建完成，推进到推理状态
         self.handle_event(AgentEvent::PromptBuilt).await?;
@@ -946,8 +1759,33 @@ impl AgentLoop {
                 self.extended_thinking.budget_tokens, self.extended_thinking.effort_level);
         }
 
-        // 尝试流式推理
-        let response_result = self.try_stream_inference(request.clone()).await;
+        // 尝试流式推理（带 10 分钟总超时）
+        let inference_timeout = std::time::Duration::from_secs(600);
+        let response_result = tokio::time::timeout(
+            inference_timeout,
+            self.try_stream_inference(request.clone()),
+        )
+        .await;
+
+        let response_result = match response_result {
+            Ok(result) => result,
+            Err(_) => {
+                let err_msg = "推理超时（10分钟）".to_string();
+                error!("{}", err_msg);
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(err_msg.clone()))
+                    .await;
+                self.state = AgentLoopState {
+                    state: AgentState::Error,
+                    iteration: self.state.iteration,
+                    previous_state: Some(self.state.state),
+                    error_message: Some(err_msg.clone()),
+                    waiting_for_user: false,
+                };
+                return Err(CoreError::ModelError(err_msg));
+            }
+        };
 
         match response_result {
             Ok((content, tool_calls)) => {
@@ -980,6 +1818,10 @@ impl AgentLoop {
     /// 步骤：决策
     ///
     /// 解析模型输出，判断是工具调用还是最终回复。
+    /// 如果工具需要审批，根据风险等级和配置决定是否进入 WaitingApproval 状态。
+    ///
+    /// 在 Plan Mode 下，工具调用不会立即执行，而是记录为计划步骤，
+    /// 推理完成后生成计划文件，等待用户审批。
     async fn step_decide(&mut self) -> CoreResult<()> {
         debug!("步骤: 决策");
 
@@ -1003,7 +1845,43 @@ impl AgentLoop {
                 })
                 .await;
 
-            // 检查是否需要审批（高风险工具）
+            // Plan Mode：不执行工具，记录为计划步骤
+            if self.config.plan_mode {
+                for tc in &tool_calls {
+                    let tool_name = tc.function.name.clone();
+                    let tool_args = tc.function.arguments.clone();
+
+                    // 获取工具的风险等级
+                    let risk_level = self
+                        .executor
+                        .registry()
+                        .get(&tool_name)
+                        .map(|t| format!("{:?}", t.risk_level))
+                        .unwrap_or_else(|| "Unknown".to_string());
+
+                    self.planned_steps.push(PlannedStep {
+                        tool_name,
+                        args: tool_args,
+                        risk_level,
+                    });
+                }
+
+                // 继续推理（不执行工具），回到 BuildingPrompt
+                // 将工具调用信息作为 assistant 消息保留在历史中（已在 step_infer 中添加）
+                // 添加模拟工具结果，让模型知道工具调用已被记录为计划
+                for tc in &tool_calls {
+                    let plan_feedback = format!(
+                        "[Plan Mode] 工具调用 '{}' 已记录为计划步骤，等待审批后执行。",
+                        tc.function.name
+                    );
+                    self.messages.push(ChatMessage::tool_result(&tc.id, &plan_feedback));
+                }
+
+                self.handle_event(AgentEvent::ToolExecutionComplete).await?;
+                return Ok(());
+            }
+
+            // 检查是否需要审批（高风险或危险工具）
             let needs_approval = tool_calls.iter().any(|tc| {
                 self.executor
                     .registry()
@@ -1012,14 +1890,77 @@ impl AgentLoop {
                     .unwrap_or(false)
             });
 
-            if needs_approval && !self.config.auto_approve_low_risk {
-                // 需要用户审批
-                // 注：当前骨架实现中，直接进入执行状态
-                // TODO: Phase 1 实现完整的审批流程
-                self.handle_event(AgentEvent::ToolCallRequested).await?;
-            } else {
-                self.handle_event(AgentEvent::ToolCallRequested).await?;
+            if needs_approval {
+                // 找到需要审批的工具调用（取第一个需要审批的）
+                let approval_tc = tool_calls
+                    .iter()
+                    .find(|tc| {
+                        self.executor
+                            .registry()
+                            .get(&tc.function.name)
+                            .map(|t| t.requires_approval)
+                            .unwrap_or(false)
+                    })
+                    .unwrap();
+
+                let tool_name = approval_tc.function.name.clone();
+                let tool_args = approval_tc.function.arguments.clone();
+
+                // 获取工具的风险等级
+                let risk_level = self
+                    .executor
+                    .registry()
+                    .get(&tool_name)
+                    .map(|t| t.risk_level)
+                    .unwrap_or(RiskLevel::High);
+
+                // Dangerous 级别强制进入审批，不可自动批准
+                let is_dangerous = self.is_dangerous_tool(&tool_name);
+
+                if is_dangerous || !self.config.auto_approve_low_risk {
+                    // Dangerous 工具或未启用自动批准，进入 WaitingApproval 状态
+                    self.pending_tool_call = Some(approval_tc.clone());
+                    self.pending_risk_level = Some(risk_level);
+
+                    let risk_level_str = format!("{:?}", risk_level);
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::ApprovalRequired {
+                            tool_name: tool_name.clone(),
+                            risk_level: risk_level_str.clone(),
+                            args: tool_args.clone(),
+                        })
+                        .await;
+
+                    self.transition_to(AgentState::WaitingApproval, None);
+                    return Ok(());
+                }
+
+                // auto_approve_low_risk=true 且非 Dangerous，检查风险等级
+                if risk_level > RiskLevel::Low {
+                    // 中风险及以上仍需审批
+                    self.pending_tool_call = Some(approval_tc.clone());
+                    self.pending_risk_level = Some(risk_level);
+
+                    let risk_level_str = format!("{:?}", risk_level);
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::ApprovalRequired {
+                            tool_name: tool_name.clone(),
+                            risk_level: risk_level_str.clone(),
+                            args: tool_args.clone(),
+                        })
+                        .await;
+
+                    self.transition_to(AgentState::WaitingApproval, None);
+                    return Ok(());
+                }
+
+                // 低风险，自动批准，直接进入执行
             }
+
+            // 不需要审批或已自动批准，进入执行
+            self.handle_event(AgentEvent::ToolCallRequested).await?;
         } else {
             // 模型返回最终回复
             let _ = self
@@ -1029,6 +1970,13 @@ impl AgentLoop {
                     has_tool_calls: false,
                 })
                 .await;
+
+            // Plan Mode：推理完成后如果有计划步骤，生成计划文件
+            if self.config.plan_mode && !self.planned_steps.is_empty() {
+                if let Err(e) = self.generate_plan(&content).await {
+                    warn!("生成计划文件失败: {}", e);
+                }
+            }
 
             self.handle_event(AgentEvent::FinalResponse).await?;
         }
@@ -1175,7 +2123,7 @@ impl AgentLoop {
                         .push(ChatMessage::tool_result(&call_id, &result_content));
                 }
                 Err(e) => {
-                    // 工具执行出错
+                    // 工具执行出错，添加结构化反馈帮助模型修正
                     let err_msg = format!("{}", e);
                     warn!("工具 '{}' 执行失败: {}", tool_name, err_msg);
 
@@ -1190,9 +2138,13 @@ impl AgentLoop {
                         .await;
 
                     // 将错误结果也作为 tool 消息添加，让模型知道执行失败
+                    let error_feedback = format!(
+                        "工具 '{}' 执行失败: {}\n提示: 请检查参数是否正确，或尝试使用其他工具完成目标。",
+                        tool_name, err_msg
+                    );
                     self.messages.push(ChatMessage::tool_result(
                         &call_id,
-                        format!("工具执行错误: {}", err_msg),
+                        error_feedback,
                     ));
                 }
             }
@@ -1420,11 +2372,9 @@ impl AgentLoop {
         }
 
         // 将工具调用按索引排序
-        let mut tool_calls: Vec<ToolCall> = tool_calls_map.into_values().collect();
-        tool_calls.sort_by_key(|tc| {
-            // 按 id 中的数字排序（如果 id 格式为 "call_xxx"）
-            tc.id.clone()
-        });
+        let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
+        tool_calls.sort_by_key(|(idx, _)| *idx);
+        let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
 
         Ok((content, tool_calls))
     }
@@ -1459,12 +2409,13 @@ impl AgentLoop {
     /// 执行 task 工具：启动子代理执行任务
     ///
     /// 拦截 task 工具调用，将任务委托给 SubagentManager 执行。
+    /// 根据任务描述自动选择模型（简单任务用轻量模型，复杂任务用强力模型）。
     /// 如果未设置 SubagentManager，回退到普通工具执行。
     async fn execute_task_tool(
         &self,
         args: &serde_json::Value,
     ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
-        use crate::subagent::{SubagentConfig, SubagentType};
+        use crate::subagent::{ModelSelectionStrategy, SubagentConfig, SubagentType};
 
         // 如果没有设置子代理管理器，回退到普通工具执行
         let manager = match self.subagent_manager {
@@ -1490,12 +2441,20 @@ impl AgentLoop {
             .unwrap_or("general");
 
         // 根据类型选择内置配置或创建自定义配置
+        // 使用 Auto 模型选择策略，根据任务复杂度自动选模型
+        let auto_model_selection = ModelSelectionStrategy::Auto {
+            simple_model: Some("deepseek-chat".to_string()),
+            medium_model: Some(self.provider.default_model().to_string()),
+            complex_model: Some("claude-sonnet-4-20250514".to_string()),
+        };
+
         let config = match agent_type_str {
             "explore" => SubagentConfig {
                 agent_type: SubagentType::Explore,
                 name: "explore".to_string(),
                 description: description.to_string(),
                 permission: crate::subagent::SubagentPermission::ReadOnly,
+                system_prompt_prefix: None,
                 max_iterations: 10,
                 max_tokens: 50_000,
                 allowed_tools: Some(vec![
@@ -1503,13 +2462,15 @@ impl AgentLoop {
                     "search_files".to_string(),
                     "search_content".to_string(),
                 ]),
-                ..Default::default()
+                model_selection: auto_model_selection,
+                execution_mode: crate::subagent::SubagentExecutionMode::default(),
             },
             "plan" => SubagentConfig {
                 agent_type: SubagentType::Plan,
                 name: "plan".to_string(),
                 description: description.to_string(),
                 permission: crate::subagent::SubagentPermission::ReadOnly,
+                system_prompt_prefix: None,
                 max_iterations: 15,
                 max_tokens: 80_000,
                 allowed_tools: Some(vec![
@@ -1517,16 +2478,20 @@ impl AgentLoop {
                     "search_files".to_string(),
                     "search_content".to_string(),
                 ]),
-                ..Default::default()
+                model_selection: auto_model_selection,
+                execution_mode: crate::subagent::SubagentExecutionMode::default(),
             },
             _ => SubagentConfig {
                 agent_type: SubagentType::General,
                 name: "general".to_string(),
                 description: description.to_string(),
                 permission: crate::subagent::SubagentPermission::FullAccess,
+                system_prompt_prefix: None,
                 max_iterations: 20,
                 max_tokens: 100_000,
-                ..Default::default()
+                allowed_tools: None,
+                model_selection: auto_model_selection,
+                execution_mode: crate::subagent::SubagentExecutionMode::default(),
             },
         };
 
@@ -1745,6 +2710,253 @@ impl AgentLoop {
             error_message: None,
             waiting_for_user: true,
         };
+    }
+}
+
+// =============================================================================
+// 辅助函数
+// =============================================================================
+
+/// 截断字符串到指定长度（字符级别，UTF-8 安全）
+fn truncate_str(s: &str, max_len: usize) -> String {
+    if s.chars().count() <= max_len {
+        s.to_string()
+    } else {
+        format!("{}...", s.chars().take(max_len).collect::<String>())
+    }
+}
+
+/// 从子代理输出中解析审查结果
+///
+/// 尝试从 LLM 的文本输出中提取结构化的审查信息。
+/// 如果解析失败，将原始输出作为建议返回。
+fn parse_review_output(dimension: &ReviewDimension, output: &str) -> ReviewResult {
+    let mut score: u8 = 8;
+    let mut issues: Vec<ReviewIssue> = Vec::new();
+    let mut suggestions: Vec<String> = Vec::new();
+
+    // 尝试提取评分
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("## 评分") || trimmed.starts_with("# 评分") {
+            // 尝试从 "## 评分: X/10" 或 "## 评分：X/10" 中提取数字
+            // 同时支持 ASCII 冒号和全角冒号
+            let after_label = if let Some(pos) = trimmed.find('：') {
+                &trimmed[pos + '：'.len_utf8()..]
+            } else if let Some(pos) = trimmed.find(':') {
+                &trimmed[pos + 1..]
+            } else {
+                continue;
+            };
+            let num_str: String = after_label.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(s) = num_str.parse::<u8>() {
+                if (1..=10).contains(&s) {
+                    score = s;
+                }
+            }
+        }
+    }
+
+    // 解析问题行（格式: - [严重程度] 文件:行号 - 描述 (修复建议)）
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("- [") {
+            // 提取严重程度
+            if let Some(end_bracket) = trimmed.find(']') {
+                let severity = trimmed[3..end_bracket].trim().to_string();
+                let rest = &trimmed[end_bracket + 1..].trim_start();
+
+                // 尝试提取文件路径和行号
+                let (file_path, line_number, description, fix_suggestion) =
+                    parse_issue_detail(rest);
+
+                issues.push(ReviewIssue {
+                    severity,
+                    file_path,
+                    line_number,
+                    description,
+                    fix_suggestion,
+                });
+            }
+        } else if trimmed.starts_with("- ") && !trimmed.starts_with("- [") {
+            // 普通建议行
+            suggestions.push(trimmed[2..].trim().to_string());
+        }
+    }
+
+    ReviewResult {
+        dimension: dimension.to_string(),
+        issues,
+        score,
+        suggestions,
+    }
+}
+
+/// 解析问题详情
+fn parse_issue_detail(rest: &str) -> (Option<String>, Option<u32>, String, Option<String>) {
+    // 尝试匹配 "文件:行号 - 描述 (修复建议)" 格式
+    let rest = rest.trim_start_matches('-').trim();
+
+    // 尝试提取修复建议（括号内的内容）
+    let (main_part, fix_suggestion) = if let Some(start) = rest.rfind('(') {
+        if let Some(end) = rest.rfind(')') {
+            if start < end {
+                let fix = rest[start + 1..end].trim().to_string();
+                let main = rest[..start].trim().to_string();
+                (main, Some(fix))
+            } else {
+                (rest.to_string(), None)
+            }
+        } else {
+            (rest.to_string(), None)
+        }
+    } else {
+        (rest.to_string(), None)
+    };
+
+    // 尝试从 main_part 中提取文件路径和行号
+    let dash_pos = main_part.find(" - ");
+    if let Some(pos) = dash_pos {
+        let location_part = main_part[..pos].trim();
+        let description = main_part[pos + 3..].trim().to_string();
+
+        // 尝试解析 "文件:行号" 格式
+        if let Some(colon_pos) = location_part.rfind(':') {
+            let file_str = location_part[..colon_pos].trim().to_string();
+            let line_str = &location_part[colon_pos + 1..];
+            let line_num = line_str.trim().parse::<u32>().ok();
+            (Some(file_str), line_num, description, fix_suggestion)
+        } else {
+            (Some(location_part.to_string()), None, description, fix_suggestion)
+        }
+    } else {
+        (None, None, main_part, fix_suggestion)
+    }
+}
+
+/// 从子代理输出中解析简化结果
+///
+/// 尝试从 LLM 的文本输出中提取结构化的简化信息。
+fn parse_simplify_output(file_path: &str, output: &str) -> SimplifyResult {
+    let mut complexities: Vec<ComplexityIssue> = Vec::new();
+    let mut suggestions: Vec<SimplifySuggestion> = Vec::new();
+    let mut lines_savable: u32 = 0;
+
+    // 第一遍：解析复杂性问题，但跳过简化建议区域的行
+    let mut in_suggestions_section = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+
+        // 跟踪是否进入简化建议区域
+        if trimmed.starts_with("## 简化建议") {
+            in_suggestions_section = true;
+            continue;
+        }
+        if trimmed.starts_with("## ") && in_suggestions_section {
+            in_suggestions_section = false;
+        }
+
+        // 解析复杂性问题（格式: - [类型] 位置 - 描述），跳过简化建议区域
+        if !in_suggestions_section && trimmed.starts_with("- [") && !trimmed.contains("位置") {
+            if let Some(end_bracket) = trimmed.find(']') {
+                let issue_type = trimmed[3..end_bracket].trim().to_string();
+                let rest = &trimmed[end_bracket + 1..].trim_start();
+                let rest = rest.trim_start_matches('-').trim();
+
+                let dash_pos = rest.find(" - ");
+                if let Some(pos) = dash_pos {
+                    let location = rest[..pos].trim().to_string();
+                    let description = rest[pos + 3..].trim().to_string();
+                    complexities.push(ComplexityIssue {
+                        issue_type,
+                        location,
+                        description,
+                    });
+                } else {
+                    complexities.push(ComplexityIssue {
+                        issue_type,
+                        location: String::new(),
+                        description: rest.to_string(),
+                    });
+                }
+            }
+        }
+
+        // 解析可节省行数（同时支持 ASCII 冒号和全角冒号）
+        if trimmed.contains("可节省行数") {
+            let num_str = if let Some(pos) = trimmed.find('：') {
+                let after = &trimmed[pos + '：'.len_utf8()..];
+                after.trim().chars().take_while(|c| c.is_ascii_digit()).collect::<String>()
+            } else if let Some(pos) = trimmed.find(':') {
+                let after = &trimmed[pos + 1..];
+                after.trim().chars().take_while(|c| c.is_ascii_digit()).collect::<String>()
+            } else {
+                String::new()
+            };
+            if let Ok(n) = num_str.parse::<u32>() {
+                lines_savable = n;
+            }
+        }
+    }
+
+    // 将非问题、非元数据的行作为简化建议
+    let mut in_suggestions = false;
+    let mut current_suggestion: Option<SimplifySuggestion> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("## 简化建议") {
+            in_suggestions = true;
+            continue;
+        }
+        if trimmed.starts_with("## ") && in_suggestions {
+            in_suggestions = false;
+            if let Some(s) = current_suggestion.take() {
+                suggestions.push(s);
+            }
+            continue;
+        }
+
+        if in_suggestions && trimmed.starts_with("- [") {
+            // 保存之前的建议
+            if let Some(s) = current_suggestion.take() {
+                suggestions.push(s);
+            }
+
+            if let Some(end_bracket) = trimmed.find(']') {
+                let suggestion_type = trimmed[3..end_bracket].trim().to_string();
+                let description = trimmed[end_bracket + 1..].trim_start_matches('-').trim().to_string();
+                current_suggestion = Some(SimplifySuggestion {
+                    suggestion_type,
+                    description,
+                    original: None,
+                    simplified: None,
+                });
+            }
+        } else if in_suggestions {
+            if let Some(ref mut s) = current_suggestion {
+                if trimmed.starts_with("原始:") || trimmed.starts_with("原始：") {
+                    let code = trimmed.trim_start_matches("原始:").trim_start_matches("原始：").trim();
+                    s.original = Some(code.trim_start_matches('`').trim_end_matches('`').to_string());
+                } else if trimmed.starts_with("简化:") || trimmed.starts_with("简化：") {
+                    let code = trimmed.trim_start_matches("简化:").trim_start_matches("简化：").trim();
+                    s.simplified = Some(code.trim_start_matches('`').trim_end_matches('`').to_string());
+                }
+            }
+        }
+    }
+
+    // 保存最后一个建议
+    if let Some(s) = current_suggestion.take() {
+        suggestions.push(s);
+    }
+
+    SimplifyResult {
+        file_path: file_path.to_string(),
+        complexities,
+        suggestions,
+        lines_savable,
     }
 }
 
@@ -2171,5 +3383,190 @@ mod tests {
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains("Thinking"));
         assert!(json.contains("让我分析一下"));
+    }
+
+    // ── Review/Simplify 类型测试 ──
+
+    /// 测试 ReviewDimension 序列化
+    #[test]
+    fn test_review_dimension_serialization() {
+        let security = ReviewDimension::Security;
+        let json = serde_json::to_string(&security).unwrap();
+        assert!(json.contains("security"));
+
+        let style = ReviewDimension::Style;
+        let json = serde_json::to_string(&style).unwrap();
+        assert!(json.contains("style"));
+    }
+
+    /// 测试 ReviewDimension Display
+    #[test]
+    fn test_review_dimension_display() {
+        assert_eq!(format!("{}", ReviewDimension::Security), "安全性");
+        assert_eq!(format!("{}", ReviewDimension::Performance), "性能");
+        assert_eq!(format!("{}", ReviewDimension::Maintainability), "可维护性");
+        assert_eq!(format!("{}", ReviewDimension::Style), "代码风格");
+    }
+
+    /// 测试 ReviewIssue 序列化
+    #[test]
+    fn test_review_issue_serialization() {
+        let issue = ReviewIssue {
+            severity: "high".to_string(),
+            file_path: Some("src/main.rs".to_string()),
+            line_number: Some(42),
+            description: "潜在的安全漏洞".to_string(),
+            fix_suggestion: Some("使用参数化查询".to_string()),
+        };
+        let json = serde_json::to_string(&issue).unwrap();
+        assert!(json.contains("high"));
+        assert!(json.contains("src/main.rs"));
+        assert!(json.contains("42"));
+        assert!(json.contains("潜在的安全漏洞"));
+
+        let deserialized: ReviewIssue = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.severity, "high");
+        assert_eq!(deserialized.line_number, Some(42));
+    }
+
+    /// 测试 ReviewResult 序列化
+    #[test]
+    fn test_review_result_serialization() {
+        let result = ReviewResult {
+            dimension: "安全性".to_string(),
+            issues: vec![ReviewIssue {
+                severity: "critical".to_string(),
+                file_path: None,
+                line_number: None,
+                description: "硬编码密钥".to_string(),
+                fix_suggestion: None,
+            }],
+            score: 5,
+            suggestions: vec!["移除硬编码密钥".to_string()],
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(json.contains("安全性"));
+        assert!(json.contains("critical"));
+        assert!(json.contains("5"));
+
+        let deserialized: ReviewResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.score, 5);
+        assert_eq!(deserialized.issues.len(), 1);
+        assert_eq!(deserialized.suggestions.len(), 1);
+    }
+
+    /// 测试 SimplifyResult 序列化
+    #[test]
+    fn test_simplify_result_serialization() {
+        let result = SimplifyResult {
+            file_path: "src/lib.rs".to_string(),
+            complexities: vec![ComplexityIssue {
+                issue_type: "过度抽象".to_string(),
+                location: "第100行".to_string(),
+                description: "不必要的泛型参数".to_string(),
+            }],
+            suggestions: vec![SimplifySuggestion {
+                suggestion_type: "简化".to_string(),
+                description: "移除不必要的泛型".to_string(),
+                original: Some("fn foo<T: Clone>(x: T)".to_string()),
+                simplified: Some("fn foo(x: &str)".to_string()),
+            }],
+            lines_savable: 15,
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(json.contains("src/lib.rs"));
+        assert!(json.contains("过度抽象"));
+        assert!(json.contains("15"));
+
+        let deserialized: SimplifyResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.lines_savable, 15);
+        assert_eq!(deserialized.complexities.len(), 1);
+        assert_eq!(deserialized.suggestions.len(), 1);
+        assert_eq!(deserialized.suggestions[0].original, Some("fn foo<T: Clone>(x: T)".to_string()));
+    }
+
+    /// 测试 Review 事件序列化
+    #[test]
+    fn test_review_event_serialization() {
+        let started = AgentStreamEvent::ReviewStarted {
+            dimension: "安全性".to_string(),
+        };
+        let json = serde_json::to_string(&started).unwrap();
+        assert!(json.contains("ReviewStarted"));
+        assert!(json.contains("安全性"));
+
+        let completed = AgentStreamEvent::ReviewCompleted {
+            dimension: "性能".to_string(),
+            score: 7,
+            issue_count: 3,
+        };
+        let json = serde_json::to_string(&completed).unwrap();
+        assert!(json.contains("ReviewCompleted"));
+        assert!(json.contains("7"));
+        assert!(json.contains("3"));
+    }
+
+    /// 测试 Simplify 事件序列化
+    #[test]
+    fn test_simplify_event_serialization() {
+        let started = AgentStreamEvent::SimplifyStarted {
+            file_path: "src/main.rs".to_string(),
+        };
+        let json = serde_json::to_string(&started).unwrap();
+        assert!(json.contains("SimplifyStarted"));
+        assert!(json.contains("src/main.rs"));
+
+        let completed = AgentStreamEvent::SimplifyCompleted {
+            file_path: "src/main.rs".to_string(),
+            suggestion_count: 5,
+            lines_savable: 20,
+        };
+        let json = serde_json::to_string(&completed).unwrap();
+        assert!(json.contains("SimplifyCompleted"));
+        assert!(json.contains("5"));
+        assert!(json.contains("20"));
+    }
+
+    /// 测试 parse_review_output 函数
+    #[test]
+    fn test_parse_review_output() {
+        let output = "\
+## 评分: 7/10
+## 问题:
+- [high] src/main.rs:42 - 硬编码密钥 (使用环境变量)
+- [medium] src/lib.rs:100 - 未验证输入 (添加输入验证)
+## 建议:
+- 移除所有硬编码的密钥
+- 添加输入验证中间件";
+
+        let result = parse_review_output(&ReviewDimension::Security, output);
+        assert_eq!(result.score, 7);
+        assert_eq!(result.issues.len(), 2);
+        assert_eq!(result.issues[0].severity, "high");
+        assert_eq!(result.issues[0].file_path, Some("src/main.rs".to_string()));
+        assert_eq!(result.issues[0].line_number, Some(42));
+        assert_eq!(result.issues[0].fix_suggestion, Some("使用环境变量".to_string()));
+        assert_eq!(result.suggestions.len(), 2);
+    }
+
+    /// 测试 parse_simplify_output 函数
+    #[test]
+    fn test_parse_simplify_output() {
+        let output = "\
+## 复杂性问题:
+- [过度抽象] 第100行 - 不必要的泛型参数
+## 简化建议:
+- [简化] 移除不必要的泛型
+  原始: `fn foo<T: Clone>(x: T)`
+  简化: `fn foo(x: &str)`
+## 可节省行数: 15";
+
+        let result = parse_simplify_output("src/lib.rs", output);
+        assert_eq!(result.file_path, "src/lib.rs");
+        assert_eq!(result.complexities.len(), 1);
+        assert_eq!(result.complexities[0].issue_type, "过度抽象");
+        assert_eq!(result.suggestions.len(), 1);
+        assert_eq!(result.suggestions[0].suggestion_type, "简化");
+        assert_eq!(result.lines_savable, 15);
     }
 }

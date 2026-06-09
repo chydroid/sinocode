@@ -66,7 +66,7 @@ impl From<HookResult> for HookExecutionResult {
 }
 
 /// Skill 执行上下文
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillContext {
     /// 项目根目录
     pub project_root: PathBuf,
@@ -306,8 +306,8 @@ impl PluginRuntime {
 
     /// 执行 Skill
     ///
-    /// 读取 Skill 的完整内容（SKILL.md），返回 Skill 的指令文本，
-    /// 用于注入到 Prompt 中。Skill 不直接执行，而是作为上下文提供给模型。
+    /// 当 `disable_model_invocation=true` 时，执行脚本并返回结果；
+    /// 否则将 SKILL.md 内容作为指令注入到 Prompt 中供模型使用。
     pub async fn execute_skill(
         &self,
         skill_name: &str,
@@ -320,6 +320,22 @@ impl PluginRuntime {
             .find(|s| s.metadata.name == skill_name)
             .ok_or_else(|| PluginError::Other(format!("未找到 Skill: {}", skill_name)))?;
 
+        // 检查是否禁用模型调用（直接执行脚本）
+        if skill.metadata.disable_model_invocation && !skill.scripts.is_empty() {
+            // 执行第一个脚本
+            let script_path = &skill.scripts[0];
+            let full_path = self.project_root.join(script_path);
+            let output = self.run_skill_script(&full_path.to_string_lossy(), context).await?;
+            return Ok(SkillExecutionResult {
+                skill_name: skill_name.to_string(),
+                instructions: output,
+                relevant_files: vec![],
+                success: true,
+            });
+            // 没有脚本，继续走默认逻辑（将 SKILL.md 内容注入 Prompt）
+        }
+
+        // 默认行为：将 SKILL.md 内容注入 Prompt
         // 构建 Skill 指令文本
         let mut instructions = format!(
             "# Skill: {}\n\n{}\n\n## 上下文信息\n- 项目目录: {}\n- 用户消息: {}",
@@ -349,6 +365,46 @@ impl PluginRuntime {
             relevant_files,
             success: true,
         })
+    }
+
+    /// 执行 Skill 脚本
+    ///
+    /// 在项目根目录下执行脚本，将上下文信息通过环境变量传入。
+    /// Windows 使用 cmd /C，其他平台使用 sh -c。
+    async fn run_skill_script(&self, script: &str, context: &SkillContext) -> PluginResult<String> {
+        let context_json = serde_json::to_string(context)
+            .map_err(|e| PluginError::Other(format!("序列化 Skill 上下文失败: {}", e)))?;
+
+        #[cfg(target_os = "windows")]
+        let mut cmd = tokio::process::Command::new("cmd");
+        #[cfg(target_os = "windows")]
+        cmd.args(["/C", script]);
+
+        #[cfg(not(target_os = "windows"))]
+        let mut cmd = tokio::process::Command::new("sh");
+        #[cfg(not(target_os = "windows"))]
+        cmd.args(["-c", script]);
+
+        let output = cmd
+            .env("CNCODER_SKILL_CONTEXT", &context_json)
+            .env("CNCODER_PROJECT_ROOT", self.project_root.to_string_lossy().to_string())
+            .current_dir(&self.project_root)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| PluginError::Other(format!("脚本执行失败: {}", e)))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(PluginError::Other(format!(
+                "脚本退出码: {}, 错误: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
     /// 获取所有 Skill 的元数据摘要（用于 Prompt 注入）

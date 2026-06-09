@@ -105,6 +105,11 @@ impl ApiError {
         Self::new("BAD_REQUEST", msg)
     }
 
+    /// 权限不足
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self::new("FORBIDDEN", msg)
+    }
+
     /// 内部错误
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::new("INTERNAL_ERROR", msg)
@@ -123,6 +128,7 @@ impl IntoResponse for ApiError {
         let status = match self.code.as_str() {
             "SESSION_NOT_FOUND" | "FILE_NOT_FOUND" | "TOOL_NOT_FOUND" => StatusCode::NOT_FOUND,
             "BAD_REQUEST" | "CONFIG_ALREADY_EXISTS" => StatusCode::BAD_REQUEST,
+            "FORBIDDEN" => StatusCode::FORBIDDEN,
             "INTERNAL_ERROR" | "CHAT_FAILED" | "CONFIG_LOAD_FAILED" | "CONFIG_SAVE_FAILED"
             | "SESSION_CREATE_FAILED" | "TOOL_EXECUTION_FAILED" | "FILE_READ_FAILED"
             | "FILE_WRITE_FAILED" | "MODEL_SWITCH_FAILED" | "NO_PROVIDER" => {

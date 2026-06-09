@@ -43,6 +43,13 @@ crossterm = "0.28"
 # HTTP 客户端（用于自动更新检查）
 reqwest = { workspace = true }
 
+# UUID & 时间
+uuid = { workspace = true }
+chrono = { workspace = true }
+
+# 目录路径
+dirs = { workspace = true }
+
 # 内部依赖
 cncoder-core = { workspace = true }
 cncoder-models = { workspace = true }

@@ -11,12 +11,19 @@
 pub mod error;
 pub mod executor;
 pub mod mcp;
+pub mod patch;
 pub mod registry;
+pub mod tool_search;
 pub mod types;
 
 // 重新导出核心类型
 pub use error::ToolError;
 pub use executor::ToolExecutor;
-pub use mcp::{McpClient, McpServerConfig};
+pub use mcp::{
+    McpClient, McpHttpClient, McpServerConfig, McpTool, McpTransportConfig, PromptArgument,
+    PromptInfo, PromptMessage, PromptMessageContent, PromptResult, ResourceContent, ResourceInfo,
+};
 pub use registry::ToolRegistry;
+pub use tool_search::{SearchableTool, ToolSearchIndex};
 pub use types::*;
+pub use patch::{PatchOperation, PatchResult, apply_patch_operation, parse_unified_diff, execute_apply_patch};

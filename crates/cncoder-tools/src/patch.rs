@@ -1,0 +1,813 @@
+// =============================================================================
+// CnCoder Tools - 结构化 Patch 工具
+// =============================================================================
+// 支持基于 unified diff 格式的代码修改，比简单字符串替换更精确和安全。
+// 提供四种操作：replace、insert、delete、create。
+// =============================================================================
+
+use crate::error::{ToolError, ToolResult};
+use crate::types::{ToolContext, ToolExecutionResult};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Patch 操作类型
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type")]
+pub enum PatchOperation {
+    /// 替换文件内容（基于上下文行匹配）
+    #[serde(rename = "replace")]
+    Replace {
+        /// 文件路径（相对于项目根目录）
+        file_path: String,
+        /// 要替换的旧内容（上下文行 + 待替换行）
+        old_content: String,
+        /// 替换后的新内容
+        new_content: String,
+    },
+    /// 在指定位置插入内容
+    #[serde(rename = "insert")]
+    Insert {
+        /// 文件路径（相对于项目根目录）
+        file_path: String,
+        /// 插入位置前的内容（用于定位）
+        after: String,
+        /// 要插入的内容
+        content: String,
+    },
+    /// 删除指定内容
+    #[serde(rename = "delete")]
+    Delete {
+        /// 文件路径（相对于项目根目录）
+        file_path: String,
+        /// 要删除的内容
+        content: String,
+    },
+    /// 创建新文件
+    #[serde(rename = "create")]
+    Create {
+        /// 文件路径（相对于项目根目录）
+        file_path: String,
+        /// 文件内容
+        content: String,
+    },
+}
+
+impl PatchOperation {
+    /// 获取操作对应的文件路径
+    pub fn file_path(&self) -> &str {
+        match self {
+            PatchOperation::Replace { file_path, .. } => file_path,
+            PatchOperation::Insert { file_path, .. } => file_path,
+            PatchOperation::Delete { file_path, .. } => file_path,
+            PatchOperation::Create { file_path, .. } => file_path,
+        }
+    }
+}
+
+/// 应用 Patch 操作的结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchResult {
+    /// 操作类型
+    pub operation: String,
+    /// 文件路径
+    pub file_path: String,
+    /// 是否成功
+    pub success: bool,
+    /// 变更描述
+    pub description: String,
+    /// 失败原因（如果有）
+    pub error: Option<String>,
+}
+
+/// 应用单个 Patch 操作
+pub async fn apply_patch_operation(
+    operation: &PatchOperation,
+    context: &ToolContext,
+) -> Result<PatchResult, ToolError> {
+    match operation {
+        PatchOperation::Replace {
+            file_path,
+            old_content,
+            new_content,
+        } => apply_replace(context, file_path, old_content, new_content).await,
+        PatchOperation::Insert {
+            file_path,
+            after,
+            content,
+        } => apply_insert(context, file_path, after, content).await,
+        PatchOperation::Delete {
+            file_path,
+            content,
+        } => apply_delete(context, file_path, content).await,
+        PatchOperation::Create {
+            file_path,
+            content,
+        } => apply_create(context, file_path, content).await,
+    }
+}
+
+/// 解析文件路径，验证安全性
+fn resolve_patch_path(file_path: &str, context: &ToolContext) -> ToolResult<std::path::PathBuf> {
+    let path = Path::new(file_path);
+
+    // 拒绝绝对路径
+    if path.is_absolute() {
+        return Err(ToolError::PermissionDenied(format!(
+            "不允许使用绝对路径: {}",
+            file_path
+        )));
+    }
+
+    let working_dir = std::path::PathBuf::from(&context.working_dir);
+    let full_path = normalize_path(&working_dir.join(path));
+
+    // 验证解析后的路径仍在工作目录内
+    if !full_path.starts_with(&working_dir) {
+        return Err(ToolError::PermissionDenied(format!(
+            "路径逃逸出工作目录: {}",
+            file_path
+        )));
+    }
+
+    Ok(full_path)
+}
+
+/// 规范化路径，解析 `.` 和 `..` 组件
+fn normalize_path(path: &Path) -> std::path::PathBuf {
+    let mut components = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !components.is_empty() {
+                    components.pop();
+                }
+            }
+            c => components.push(c),
+        }
+    }
+    components.iter().collect()
+}
+
+async fn apply_replace(
+    context: &ToolContext,
+    file_path: &str,
+    old_content: &str,
+    new_content: &str,
+) -> Result<PatchResult, ToolError> {
+    let full_path = resolve_patch_path(file_path, context)?;
+
+    // 读取文件
+    let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+
+    // 查找并替换
+    if !content.contains(old_content) {
+        // 尝试模糊匹配（忽略空白差异）
+        let normalized_old = normalize_whitespace(old_content);
+        let normalized_content = normalize_whitespace(&content);
+        if normalized_content.contains(&normalized_old) {
+            return Err(ToolError::ExecutionFailed {
+                tool: "apply_patch".to_string(),
+                message: "未找到精确匹配，但存在空白差异的匹配。请使用精确的内容进行替换。".to_string(),
+            });
+        }
+        return Err(ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: "未找到要替换的内容。请检查 old_content 是否与文件中的内容完全一致。".to_string(),
+        });
+    }
+
+    // 检查是否有多处匹配
+    let match_count = content.matches(old_content).count();
+    if match_count > 1 {
+        return Err(ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!(
+                "找到 {} 处匹配，替换操作不唯一。请提供更多上下文行以唯一标识替换位置。",
+                match_count
+            ),
+        });
+    }
+
+    let new_file_content = content.replacen(old_content, new_content, 1);
+
+    // 写入文件
+    tokio::fs::write(&full_path, &new_file_content)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+        })?;
+
+    Ok(PatchResult {
+        operation: "replace".to_string(),
+        file_path: file_path.to_string(),
+        success: true,
+        description: format!("替换了 {} 字节的内容", old_content.len()),
+        error: None,
+    })
+}
+
+async fn apply_insert(
+    context: &ToolContext,
+    file_path: &str,
+    after: &str,
+    content: &str,
+) -> Result<PatchResult, ToolError> {
+    let full_path = resolve_patch_path(file_path, context)?;
+
+    let file_content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+
+    let pos = file_content.find(after).ok_or_else(|| {
+        ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: "未找到插入位置标记。请检查 'after' 内容是否与文件中的内容一致。".to_string(),
+        }
+    })?;
+
+    let insert_pos = pos + after.len();
+    let mut new_content = String::with_capacity(file_content.len() + content.len());
+    new_content.push_str(&file_content[..insert_pos]);
+    new_content.push('\n');
+    new_content.push_str(content);
+    new_content.push_str(&file_content[insert_pos..]);
+
+    tokio::fs::write(&full_path, &new_content)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+        })?;
+
+    Ok(PatchResult {
+        operation: "insert".to_string(),
+        file_path: file_path.to_string(),
+        success: true,
+        description: format!("在指定位置后插入了 {} 字节", content.len()),
+        error: None,
+    })
+}
+
+async fn apply_delete(
+    context: &ToolContext,
+    file_path: &str,
+    content: &str,
+) -> Result<PatchResult, ToolError> {
+    let full_path = resolve_patch_path(file_path, context)?;
+
+    let file_content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+
+    if !file_content.contains(content) {
+        return Err(ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: "未找到要删除的内容。请检查 content 是否与文件中的内容一致。".to_string(),
+        });
+    }
+
+    let match_count = file_content.matches(content).count();
+    if match_count > 1 {
+        return Err(ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!(
+                "找到 {} 处匹配，删除操作不唯一。请提供更多上下文。",
+                match_count
+            ),
+        });
+    }
+
+    let new_content = file_content.replacen(content, "", 1);
+    // 清理多余空行
+    let new_content = new_content.replace("\n\n\n", "\n\n");
+
+    tokio::fs::write(&full_path, &new_content)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+        })?;
+
+    Ok(PatchResult {
+        operation: "delete".to_string(),
+        file_path: file_path.to_string(),
+        success: true,
+        description: format!("删除了 {} 字节的内容", content.len()),
+        error: None,
+    })
+}
+
+async fn apply_create(
+    context: &ToolContext,
+    file_path: &str,
+    content: &str,
+) -> Result<PatchResult, ToolError> {
+    let full_path = resolve_patch_path(file_path, context)?;
+
+    // 检查文件是否已存在
+    if full_path.exists() {
+        return Err(ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!(
+                "文件已存在: {}。如需覆盖请使用 replace 操作。",
+                file_path
+            ),
+        });
+    }
+
+    // 创建父目录
+    if let Some(parent) = full_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "apply_patch".to_string(),
+                message: format!("创建目录 '{}' 失败: {}", parent.display(), e),
+            })?;
+    }
+
+    tokio::fs::write(&full_path, content)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+        })?;
+
+    Ok(PatchResult {
+        operation: "create".to_string(),
+        file_path: file_path.to_string(),
+        success: true,
+        description: format!("创建了新文件，共 {} 字节", content.len()),
+        error: None,
+    })
+}
+
+/// 标准化空白（用于模糊匹配）
+fn normalize_whitespace(s: &str) -> String {
+    s.lines()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 解析 unified diff 格式的 patch
+pub fn parse_unified_diff(diff: &str) -> ToolResult<Vec<PatchOperation>> {
+    let mut operations = Vec::new();
+    let mut current_file: Option<String> = None;
+    let mut old_lines: Vec<String> = Vec::new();
+    let mut new_lines: Vec<String> = Vec::new();
+    let mut in_hunk = false;
+
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("--- ") {
+            // 旧文件名
+            current_file = Some(rest.trim().to_string());
+            old_lines.clear();
+            new_lines.clear();
+            in_hunk = false;
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            // 新文件名
+            let new_file = rest.trim().to_string();
+            if current_file.is_none() {
+                current_file = Some(new_file);
+            }
+        } else if line.starts_with("@@") {
+            // Hunk 头
+            in_hunk = true;
+        } else if in_hunk {
+            if let Some(rest) = line.strip_prefix('-') {
+                old_lines.push(rest.to_string());
+            } else if let Some(rest) = line.strip_prefix('+') {
+                new_lines.push(rest.to_string());
+            } else if let Some(rest) = line.strip_prefix(' ') {
+                // 上下文行
+                old_lines.push(rest.to_string());
+                new_lines.push(rest.to_string());
+            }
+        }
+    }
+
+    // 如果有收集到的变更，生成 Replace 操作
+    if let Some(file_path) = current_file {
+        if !old_lines.is_empty() || !new_lines.is_empty() {
+            let old_content = old_lines.join("\n");
+            let new_content = new_lines.join("\n");
+            if old_content != new_content {
+                operations.push(PatchOperation::Replace {
+                    file_path,
+                    old_content,
+                    new_content,
+                });
+            }
+        }
+    }
+
+    Ok(operations)
+}
+
+/// 执行 apply_patch 工具
+///
+/// 参数: operations (必须，数组)
+pub async fn execute_apply_patch(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let operations = args.get("operations").ok_or_else(|| {
+        ToolError::InvalidArguments {
+            tool: "apply_patch".to_string(),
+            message: "缺少必需参数 operations".to_string(),
+        }
+    })?;
+
+    let ops: Vec<PatchOperation> =
+        serde_json::from_value(operations.clone()).map_err(|e| ToolError::InvalidArguments {
+            tool: "apply_patch".to_string(),
+            message: format!("解析 Patch 操作失败: {}", e),
+        })?;
+
+    if ops.is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: "apply_patch".to_string(),
+            message: "operations 不能为空".to_string(),
+        });
+    }
+
+    let mut results = Vec::with_capacity(ops.len());
+    for op in &ops {
+        match apply_patch_operation(op, context).await {
+            Ok(result) => results.push(result),
+            Err(e) => results.push(PatchResult {
+                operation: format!("{:?}", op),
+                file_path: op.file_path().to_string(),
+                success: false,
+                description: String::new(),
+                error: Some(e.to_string()),
+            }),
+        }
+    }
+
+    let success_count = results.iter().filter(|r| r.success).count();
+    let fail_count = results.len() - success_count;
+
+    let output = serde_json::to_string_pretty(&results)
+        .unwrap_or_else(|_| format!("成功: {}, 失败: {}", success_count, fail_count));
+
+    if fail_count == 0 {
+        Ok(ToolExecutionResult::success("apply_patch", output))
+    } else {
+        Ok(ToolExecutionResult::failure(
+            "apply_patch",
+            format!(
+                "部分操作失败: 成功 {}, 失败 {}",
+                success_count, fail_count
+            ),
+        ))
+    }
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 创建测试用的上下文
+    fn test_context(temp_dir: &std::path::Path) -> ToolContext {
+        ToolContext {
+            working_dir: temp_dir.to_string_lossy().to_string(),
+            plan_mode: false,
+            skip_approval: true,
+            timeout_ms: 5000,
+            max_file_read_size: 10 * 1024 * 1024,
+            command_timeout_secs: 0,
+            os_sandbox_config: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_apply_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "hello world\nfoo bar\n")
+            .await
+            .unwrap();
+
+        let op = PatchOperation::Replace {
+            file_path: "test.txt".to_string(),
+            old_content: "hello world".to_string(),
+            new_content: "hello rust".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path()))
+            .await
+            .unwrap();
+        assert!(result.success);
+
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(content, "hello rust\nfoo bar\n");
+    }
+
+    #[tokio::test]
+    async fn test_apply_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "line1\nline2\n")
+            .await
+            .unwrap();
+
+        let op = PatchOperation::Insert {
+            file_path: "test.txt".to_string(),
+            after: "line1".to_string(),
+            content: "inserted line".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path()))
+            .await
+            .unwrap();
+        assert!(result.success);
+
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert!(content.contains("inserted line"));
+        assert!(content.contains("line1"));
+        assert!(content.contains("line2"));
+    }
+
+    #[tokio::test]
+    async fn test_apply_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "line1\nto_delete\nline3\n")
+            .await
+            .unwrap();
+
+        let op = PatchOperation::Delete {
+            file_path: "test.txt".to_string(),
+            content: "to_delete\n".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path()))
+            .await
+            .unwrap();
+        assert!(result.success);
+
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert!(!content.contains("to_delete"));
+    }
+
+    #[tokio::test]
+    async fn test_apply_create() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let op = PatchOperation::Create {
+            file_path: "new_file.txt".to_string(),
+            content: "new content".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path()))
+            .await
+            .unwrap();
+        assert!(result.success);
+
+        let content = tokio::fs::read_to_string(dir.path().join("new_file.txt"))
+            .await
+            .unwrap();
+        assert_eq!(content, "new content");
+    }
+
+    #[tokio::test]
+    async fn test_replace_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "hello world\n")
+            .await
+            .unwrap();
+
+        let op = PatchOperation::Replace {
+            file_path: "test.txt".to_string(),
+            old_content: "not found".to_string(),
+            new_content: "replacement".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path())).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_replace_multiple_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "dup\ndup\n").await.unwrap();
+
+        let op = PatchOperation::Replace {
+            file_path: "test.txt".to_string(),
+            old_content: "dup".to_string(),
+            new_content: "unique".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path())).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_create_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "existing").await.unwrap();
+
+        let op = PatchOperation::Create {
+            file_path: "test.txt".to_string(),
+            content: "new".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path())).await;
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_unified_diff() {
+        let diff = "--- a/test.txt\n+++ b/test.txt\n@@ -1,3 +1,3 @@\n line1\n-old\n+new\n line3\n";
+        let ops = parse_unified_diff(diff).unwrap();
+        assert!(!ops.is_empty());
+        assert_eq!(ops[0].file_path(), "a/test.txt");
+    }
+
+    #[tokio::test]
+    async fn test_apply_patch_via_executor() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "hello world\n")
+            .await
+            .unwrap();
+
+        let args = serde_json::json!({
+            "operations": [
+                {
+                    "type": "replace",
+                    "file_path": "test.txt",
+                    "old_content": "hello world",
+                    "new_content": "hello rust"
+                }
+            ]
+        });
+
+        let result = execute_apply_patch(&args, &test_context(dir.path()))
+            .await
+            .unwrap();
+        assert!(result.success);
+
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(content, "hello rust\n");
+    }
+
+    #[tokio::test]
+    async fn test_apply_patch_multiple_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "line1\nline2\nline3\n")
+            .await
+            .unwrap();
+
+        let args = serde_json::json!({
+            "operations": [
+                {
+                    "type": "replace",
+                    "file_path": "test.txt",
+                    "old_content": "line1",
+                    "new_content": "replaced1"
+                },
+                {
+                    "type": "create",
+                    "file_path": "new.txt",
+                    "content": "new file content"
+                }
+            ]
+        });
+
+        let result = execute_apply_patch(&args, &test_context(dir.path()))
+            .await
+            .unwrap();
+        assert!(result.success);
+
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(content, "replaced1\nline2\nline3\n");
+
+        let new_content = tokio::fs::read_to_string(dir.path().join("new.txt"))
+            .await
+            .unwrap();
+        assert_eq!(new_content, "new file content");
+    }
+
+    #[tokio::test]
+    async fn test_path_traversal_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let op = PatchOperation::Create {
+            file_path: "../../../etc/malicious.txt".to_string(),
+            content: "bad".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path())).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_absolute_path_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let op = PatchOperation::Create {
+            file_path: "/etc/malicious.txt".to_string(),
+            content: "bad".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path())).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_create_with_subdirectory() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let op = PatchOperation::Create {
+            file_path: "sub/dir/new_file.txt".to_string(),
+            content: "nested content".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path()))
+            .await
+            .unwrap();
+        assert!(result.success);
+
+        let content = tokio::fs::read_to_string(dir.path().join("sub/dir/new_file.txt"))
+            .await
+            .unwrap();
+        assert_eq!(content, "nested content");
+    }
+
+    #[tokio::test]
+    async fn test_replace_whitespace_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "hello  world\n")
+            .await
+            .unwrap();
+
+        let op = PatchOperation::Replace {
+            file_path: "test.txt".to_string(),
+            old_content: "hello world".to_string(), // 只有一个空格，文件中有两个
+            new_content: "replaced".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path())).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_delete_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "line1\nline2\n")
+            .await
+            .unwrap();
+
+        let op = PatchOperation::Delete {
+            file_path: "test.txt".to_string(),
+            content: "not_exist".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path())).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_insert_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "line1\nline2\n")
+            .await
+            .unwrap();
+
+        let op = PatchOperation::Insert {
+            file_path: "test.txt".to_string(),
+            after: "not_exist".to_string(),
+            content: "inserted".to_string(),
+        };
+
+        let result = apply_patch_operation(&op, &test_context(dir.path())).await;
+        assert!(result.is_err());
+    }
+}

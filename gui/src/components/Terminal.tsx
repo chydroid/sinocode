@@ -62,7 +62,6 @@ export default function Terminal({ onClose }: TerminalProps) {
       if (e.key === "c" && e.ctrlKey) {
         e.preventDefault();
         if (isRunning) {
-          // 简单模式下无法真正中断，追加提示
           setInput("");
         }
         return;
@@ -118,9 +117,21 @@ export default function Terminal({ onClose }: TerminalProps) {
   );
 
   return (
-    <div className="flex flex-col h-full bg-[#1e1e1e] text-gray-200 font-mono text-sm">
+    <div
+      className="flex flex-col h-full font-mono text-sm"
+      style={{
+        backgroundColor: "var(--terminal-bg)",
+        color: "var(--terminal-text)",
+      }}
+    >
       {/* 终端控制栏 */}
-      <div className="flex items-center justify-between px-2 py-1 bg-[#252526] border-b border-[#3c3c3c]">
+      <div
+        className="flex items-center justify-between px-2 py-1 border-b"
+        style={{
+          backgroundColor: "var(--terminal-toolbar)",
+          borderColor: "var(--terminal-border)",
+        }}
+      >
         {/* 标签页 */}
         <div className="flex items-center gap-1">
           {tabs.map((tab) => (
@@ -128,14 +139,21 @@ export default function Terminal({ onClose }: TerminalProps) {
               key={tab.id}
               className={`flex items-center gap-1 px-3 py-1 rounded-t text-xs cursor-pointer transition-colors ${
                 tab.id === activeTabId
-                  ? "bg-[#1e1e1e] text-white border-t-2 border-primary-500"
-                  : "bg-[#2d2d2d] text-gray-400 hover:text-gray-200"
+                  ? "border-t-2 border-accent"
+                  : "opacity-60 hover:opacity-100"
               }`}
+              style={{
+                backgroundColor:
+                  tab.id === activeTabId
+                    ? "var(--terminal-bg)"
+                    : "var(--terminal-toolbar)",
+                color: tab.id === activeTabId ? "var(--terminal-text)" : "var(--terminal-cursor)",
+              }}
               onClick={() => setActiveTabId(tab.id)}
             >
               <span>{tab.title}</span>
               <button
-                className="ml-1 hover:text-red-400 transition-colors"
+                className="ml-1 hover:text-error transition-colors"
                 onClick={(e) => {
                   e.stopPropagation();
                   closeTab(tab.id);
@@ -147,7 +165,7 @@ export default function Terminal({ onClose }: TerminalProps) {
             </div>
           ))}
           <button
-            className="p-1 text-gray-400 hover:text-white transition-colors"
+            className="p-1 opacity-60 hover:opacity-100 transition-opacity"
             onClick={addTab}
             title="新建终端 (Ctrl+Shift+`)"
           >
@@ -158,14 +176,14 @@ export default function Terminal({ onClose }: TerminalProps) {
         {/* 操作按钮 */}
         <div className="flex items-center gap-2">
           <button
-            className="p-1 text-gray-400 hover:text-white transition-colors"
+            className="p-1 opacity-60 hover:opacity-100 transition-opacity"
             onClick={clearOutputs}
             title="清屏 (Ctrl+L)"
           >
             <FiTrash2 className="w-3.5 h-3.5" />
           </button>
           <button
-            className="p-1 text-gray-400 hover:text-white transition-colors"
+            className="p-1 opacity-60 hover:opacity-100 transition-opacity"
             onClick={onClose}
             title="关闭终端"
           >
@@ -181,7 +199,7 @@ export default function Terminal({ onClose }: TerminalProps) {
         onClick={() => inputRef.current?.focus()}
       >
         {outputs.length === 0 && (
-          <div className="text-gray-500">
+          <div style={{ color: "var(--terminal-cursor)" }}>
             CnCoder 内置终端 v0.1.0{"\n"}
             输入命令并按 Enter 执行。{"\n"}
             提示：不支持交互式命令（如 vim, top）。{"\n\n"}
@@ -190,21 +208,40 @@ export default function Terminal({ onClose }: TerminalProps) {
         {outputs.map((output, index) => (
           <span
             key={index}
-            className={
-              output.stream === "stderr" ? "text-red-400" : "text-gray-200"
-            }
+            style={{
+              color:
+                output.stream === "stderr"
+                  ? "var(--terminal-red)"
+                  : "var(--terminal-text)",
+            }}
           >
             {output.data}
           </span>
         ))}
         {isRunning && (
-          <span className="text-yellow-400 animate-pulse">▌</span>
+          <span
+            className="animate-pulse"
+            style={{ color: "var(--terminal-cursor)" }}
+          >
+            ▌
+          </span>
         )}
       </div>
 
       {/* 命令输入区域 */}
-      <div className="flex items-center px-3 py-2 border-t border-[#3c3c3c] bg-[#252526]">
-        <span className="text-green-400 mr-2 select-none">$</span>
+      <div
+        className="flex items-center px-3 py-2 border-t"
+        style={{
+          borderColor: "var(--terminal-border)",
+          backgroundColor: "var(--terminal-toolbar)",
+        }}
+      >
+        <span
+          className="mr-2 select-none"
+          style={{ color: "var(--terminal-green)" }}
+        >
+          $
+        </span>
         <input
           ref={inputRef}
           type="text"
@@ -212,7 +249,8 @@ export default function Terminal({ onClose }: TerminalProps) {
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
           disabled={isRunning}
-          className="flex-1 bg-transparent outline-none text-gray-200 placeholder-gray-600 disabled:opacity-50"
+          className="flex-1 bg-transparent outline-none placeholder:text-text-tertiary disabled:opacity-50"
+          style={{ color: "var(--terminal-text)" }}
           placeholder={isRunning ? "命令执行中..." : "输入命令..."}
           spellCheck={false}
           autoComplete="off"

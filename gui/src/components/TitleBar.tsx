@@ -6,7 +6,11 @@ import {
   FiClock,
   FiPackage,
   FiGrid,
+  FiSun,
+  FiMoon,
+  FiTerminal,
 } from "react-icons/fi";
+import { useTheme } from "../hooks/useTheme";
 
 interface TitleBarProps {
   onToggleFileTree: () => void;
@@ -14,11 +18,13 @@ interface TitleBarProps {
   onToggleSessionHistory: () => void;
   onTogglePluginManager: () => void;
   onToggleDashboard: () => void;
+  onToggleTerminal: () => void;
   fileTreeCollapsed: boolean;
   chatPanelCollapsed: boolean;
   sessionHistoryActive: boolean;
   pluginManagerActive: boolean;
   dashboardVisible: boolean;
+  terminalOpen: boolean;
 }
 
 export default function TitleBar({
@@ -27,20 +33,30 @@ export default function TitleBar({
   onToggleSessionHistory,
   onTogglePluginManager,
   onToggleDashboard,
+  onToggleTerminal,
   fileTreeCollapsed,
   chatPanelCollapsed,
   sessionHistoryActive,
   pluginManagerActive,
   dashboardVisible,
+  terminalOpen,
 }: TitleBarProps) {
+  const { theme, toggleTheme } = useTheme();
+
+  // 打开设置面板
+  const handleOpenSettings = () => {
+    // TODO: 打开设置面板
+    console.log("打开设置面板");
+  };
+
   return (
-    <div className="flex items-center justify-between h-9 px-3 bg-surface-dark border-b border-border select-none" data-tauri-drag-region>
+    <div className="flex items-center justify-between h-9 px-3 bg-surface-secondary border-b border-border select-none" data-tauri-drag-region>
       {/* 左侧：菜单和项目名 */}
       <div className="flex items-center gap-2" data-tauri-drag-region>
         {/* 项目图标和名称 */}
-        <FiFolder className="w-4 h-4 text-primary-400" />
-        <span className="text-sm font-medium text-gray-200">CnCoder</span>
-        <span className="text-xs text-gray-500">v0.1.0-alpha</span>
+        <FiFolder className="w-4 h-4 text-accent" />
+        <span className="text-sm font-medium text-text">CnCoder</span>
+        <span className="text-xs text-text-tertiary">v0.1.0-alpha</span>
       </div>
 
       {/* 右侧：工具栏按钮 */}
@@ -49,8 +65,8 @@ export default function TitleBar({
           onClick={onToggleDashboard}
           className={`p-1.5 rounded transition-colors ${
             dashboardVisible
-              ? "bg-surface-lighter text-white"
-              : "text-gray-400 hover:bg-surface-light hover:text-white"
+              ? "bg-surface-active text-text"
+              : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           title={dashboardVisible ? "返回编辑器" : "打开仪表盘"}
         >
@@ -60,8 +76,8 @@ export default function TitleBar({
           onClick={onToggleFileTree}
           className={`p-1.5 rounded transition-colors ${
             !fileTreeCollapsed
-              ? "bg-surface-lighter text-white"
-              : "text-gray-400 hover:bg-surface-light hover:text-white"
+              ? "bg-surface-active text-text"
+              : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           title={fileTreeCollapsed ? "显示文件树" : "隐藏文件树"}
         >
@@ -71,8 +87,8 @@ export default function TitleBar({
           onClick={onToggleChatPanel}
           className={`p-1.5 rounded transition-colors ${
             !chatPanelCollapsed
-              ? "bg-surface-lighter text-white"
-              : "text-gray-400 hover:bg-surface-light hover:text-white"
+              ? "bg-surface-active text-text"
+              : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           title={chatPanelCollapsed ? "显示 AI 面板" : "隐藏 AI 面板"}
         >
@@ -82,8 +98,8 @@ export default function TitleBar({
           onClick={onToggleSessionHistory}
           className={`p-1.5 rounded transition-colors ${
             sessionHistoryActive
-              ? "bg-surface-lighter text-white"
-              : "text-gray-400 hover:bg-surface-light hover:text-white"
+              ? "bg-surface-active text-text"
+              : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           title="会话历史"
         >
@@ -93,15 +109,45 @@ export default function TitleBar({
           onClick={onTogglePluginManager}
           className={`p-1.5 rounded transition-colors ${
             pluginManagerActive
-              ? "bg-surface-lighter text-white"
-              : "text-gray-400 hover:bg-surface-light hover:text-white"
+              ? "bg-surface-active text-text"
+              : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           title="插件管理"
         >
           <FiPackage className="w-4 h-4" />
         </button>
         <button
-          className="p-1.5 rounded text-gray-400 hover:bg-surface-light hover:text-white transition-colors"
+          onClick={onToggleTerminal}
+          className={`p-1.5 rounded transition-colors ${
+            terminalOpen
+              ? "bg-surface-active text-text"
+              : "text-text-secondary hover:bg-surface-hover hover:text-text"
+          }`}
+          title="切换终端 (Ctrl+`)"
+        >
+          <FiTerminal className="w-4 h-4" />
+        </button>
+
+        {/* 分隔线 */}
+        <div className="w-px h-4 bg-border mx-1" />
+
+        {/* 主题切换 */}
+        <button
+          onClick={toggleTheme}
+          className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
+          title={`切换主题（当前: ${theme === "dark" ? "深色" : theme === "light" ? "浅色" : "高对比度"}）`}
+        >
+          {theme === "light" ? (
+            <FiSun className="w-4 h-4" />
+          ) : (
+            <FiMoon className="w-4 h-4" />
+          )}
+        </button>
+
+        {/* 设置按钮 */}
+        <button
+          onClick={handleOpenSettings}
+          className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
           title="设置"
         >
           <FiSettings className="w-4 h-4" />

@@ -207,39 +207,57 @@ impl ModelRouter {
     /// # 返回
     /// - `(provider_name, model_name)`: 选中的提供商名称和模型名称
     pub fn route(&self, user_input: &str) -> ModelResult<(String, String)> {
-        // 如果用户手动指定了模型，直接使用
+        // 如果用户手动指定了模型，搜索支持该模型的提供商
         if let Some(ref user_model) = self.config.user_override {
-            let provider_name = self
-                .default_provider
-                .as_ref()
-                .ok_or_else(|| crate::error::ModelError::ApiError("没有注册任何模型提供商".to_string()))?;
-            return Ok((provider_name.clone(), user_model.clone()));
+            for (name, provider) in &self.providers {
+                if provider.config().available_models.contains(user_model) {
+                    return Ok((name.clone(), user_model.clone()));
+                }
+            }
+            // 用户指定的模型不在任何提供商的可用列表中，返回错误
+            return Err(crate::error::ModelError::ApiError(format!(
+                "模型 '{}' 不在任何已注册提供商的可用模型列表中", user_model
+            )));
         }
 
         // 判断任务复杂度
         let complexity = TaskComplexity::from_user_input(user_input);
 
         // 根据复杂度选择模型
-        let model = match complexity {
+        let target_model = match complexity {
             TaskComplexity::Simple => &self.config.simple_model,
             TaskComplexity::Medium => &self.config.medium_model,
             TaskComplexity::Complex => &self.config.complex_model,
             TaskComplexity::Exploration => &self.config.exploration_model,
         };
 
+        // 搜索支持该模型的提供商
+        for (name, provider) in &self.providers {
+            if provider.config().available_models.contains(target_model) {
+                tracing::info!(
+                    "模型路由: 任务复杂度={:?}, 提供商={}, 模型={}",
+                    complexity,
+                    name,
+                    target_model
+                );
+                return Ok((name.clone(), target_model.clone()));
+            }
+        }
+
+        // 回退到默认提供商
         let provider_name = self
             .default_provider
             .as_ref()
             .ok_or_else(|| crate::error::ModelError::ApiError("没有注册任何模型提供商".to_string()))?;
 
         tracing::info!(
-            "模型路由: 任务复杂度={:?}, 提供商={}, 模型={}",
+            "模型路由(回退): 任务复杂度={:?}, 提供商={}, 模型={}",
             complexity,
             provider_name,
-            model
+            target_model
         );
 
-        Ok((provider_name.clone(), model.clone()))
+        Ok((provider_name.clone(), target_model.clone()))
     }
 
     /// 获取指定提供商的引用
@@ -328,6 +346,35 @@ impl ModelRouter {
     /// 返回路由选择的提供商名称和模型名称，供调用方显示路由信息。
     pub fn route_info(&self, user_input: &str) -> ModelResult<(String, String)> {
         self.route(user_input)
+    }
+
+    /// 获取模型的上下文窗口大小
+    ///
+    /// 根据已知模型的规格返回上下文窗口大小（Token 数）。
+    /// 未知模型默认返回 200_000。
+    pub fn get_context_window(&self, model: &str) -> usize {
+        match model {
+            // OpenAI
+            "gpt-4o" | "gpt-4o-mini" => 128_000,
+            "gpt-5" => 256_000,
+            "gpt-5.4" => 1_000_000,
+            "o1" | "o1-pro" => 200_000,
+            "o3" | "o3-mini" => 200_000,
+            // Anthropic
+            "claude-sonnet-4-20250514" => 200_000,
+            "claude-opus-4-20250514" => 200_000,
+            "claude-haiku-3-20250514" => 200_000,
+            "claude-opus-4-6-20250605" => 1_000_000,
+            // DeepSeek
+            "deepseek-chat" => 128_000,
+            "deepseek-reasoner" => 128_000,
+            // Qwen
+            "qwen-max" => 128_000,
+            "qwen-plus" => 128_000,
+            "qwen-turbo" => 128_000,
+            // 默认
+            _ => 200_000,
+        }
     }
 }
 
@@ -534,5 +581,19 @@ mod tests {
         assert_eq!(router.default_provider_name(), Some("openai"));
         router.set_default_provider("anthropic");
         assert_eq!(router.default_provider_name(), Some("anthropic"));
+    }
+
+    #[test]
+    fn test_get_context_window() {
+        let router = ModelRouter::new();
+
+        // 已知模型
+        assert_eq!(router.get_context_window("gpt-5"), 256_000);
+        assert_eq!(router.get_context_window("gpt-5.4"), 1_000_000);
+        assert_eq!(router.get_context_window("claude-sonnet-4-20250514"), 200_000);
+        assert_eq!(router.get_context_window("deepseek-chat"), 128_000);
+
+        // 未知模型使用默认值
+        assert_eq!(router.get_context_window("unknown-model"), 200_000);
     }
 }

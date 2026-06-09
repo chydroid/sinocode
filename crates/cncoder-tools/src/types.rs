@@ -213,6 +213,15 @@ pub struct ToolContext {
 
     /// 超时时间（毫秒）
     pub timeout_ms: u64,
+
+    /// 最大文件读取大小（字节），0 表示不限制
+    pub max_file_read_size: usize,
+
+    /// 命令执行超时（秒），0 表示使用 timeout_ms
+    pub command_timeout_secs: u64,
+
+    /// OS 级沙箱配置（可选）
+    pub os_sandbox_config: Option<cncoder_sandbox::OsSandboxConfig>,
 }
 
 impl Default for ToolContext {
@@ -222,6 +231,9 @@ impl Default for ToolContext {
             plan_mode: false,
             skip_approval: false,
             timeout_ms: 30_000,
+            max_file_read_size: 10 * 1024 * 1024, // 10MB
+            command_timeout_secs: 120,
+            os_sandbox_config: None,
         }
     }
 }

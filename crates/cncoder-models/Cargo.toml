@@ -16,6 +16,9 @@ futures = { workspace = true }
 # HTTP 客户端
 reqwest = { workspace = true }
 
+# 字节处理
+bytes = { workspace = true }
+
 # 序列化
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -26,6 +29,9 @@ anyhow = { workspace = true }
 
 # 日志
 tracing = { workspace = true }
+
+# 时间
+chrono = { workspace = true }
 
 # 内部依赖
 cncoder-tools = { workspace = true }

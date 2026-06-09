@@ -13,6 +13,7 @@ import {
   FiRotateCcw,
 } from "react-icons/fi";
 import { usePlugins } from "../hooks/usePlugins";
+import { ConfirmDialog } from "./ConfirmDialog";
 import type { FrontendPluginInfo } from "../hooks/usePlugins";
 
 interface PluginManagerProps {
@@ -28,12 +29,12 @@ const CATEGORY_TABS = [
   { key: "subagent", label: "Subagents" },
 ] as const;
 
-// 分类标签颜色
+// 分类标签颜色（使用主题变量）
 const CATEGORY_COLORS: Record<string, string> = {
-  skill: "bg-purple-900/30 text-purple-400",
-  hook: "bg-orange-900/30 text-orange-400",
-  command: "bg-cyan-900/30 text-cyan-400",
-  subagent: "bg-pink-900/30 text-pink-400",
+  skill: "bg-accent/15 text-accent",
+  hook: "bg-warning/15 text-warning",
+  command: "bg-info/15 text-info",
+  subagent: "bg-error/15 text-error",
 };
 
 // 来源标签
@@ -76,6 +77,12 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     message: string;
   } | null>(null);
 
+  // 卸载确认对话框
+  const [uninstallConfirm, setUninstallConfirm] = useState<{
+    open: boolean;
+    pluginName: string;
+  }>({ open: false, pluginName: "" });
+
   // 初始化加载
   useEffect(() => {
     loadPlugins();
@@ -116,8 +123,13 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     }
   };
 
-  // 卸载插件
-  const handleUninstall = async (name: string) => {
+  // 卸载插件（带确认）
+  const handleUninstallRequest = (name: string) => {
+    setUninstallConfirm({ open: true, pluginName: name });
+  };
+
+  const handleUninstallConfirm = async () => {
+    const name = uninstallConfirm.pluginName;
     const success = await uninstallPlugin(name);
     if (success) {
       showFeedback("success", `已卸载 ${name}`);
@@ -125,6 +137,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     } else {
       showFeedback("error", "卸载失败");
     }
+    setUninstallConfirm({ open: false, pluginName: "" });
   };
 
   // 打开配置编辑
@@ -153,20 +166,20 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     <div className="flex flex-col h-full">
       {/* 标题栏 */}
       <div className="flex items-center justify-between px-3 py-2 border-b border-border">
-        <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider">
+        <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider">
           插件管理
         </span>
         <div className="flex items-center gap-1">
           <button
             onClick={() => setShowInstall(!showInstall)}
-            className="flex items-center gap-1 px-2 py-1 text-xs bg-primary-600 hover:bg-primary-700 text-white rounded transition-colors"
+            className="btn-primary flex items-center gap-1"
           >
             <FiPlus className="w-3 h-3" />
             安装
           </button>
           <button
             onClick={onClose}
-            className="p-1 rounded text-gray-400 hover:bg-surface-light hover:text-white transition-colors"
+            className="p-1 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
             title="关闭"
           >
             <FiX className="w-4 h-4" />
@@ -176,8 +189,8 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
 
       {/* 安装面板 */}
       {showInstall && (
-        <div className="px-3 py-2 border-b border-border bg-surface-lighter/30">
-          <div className="text-xs text-gray-400 mb-1.5">
+        <div className="px-3 py-2 border-b border-border bg-surface-active/30">
+          <div className="text-xs text-text-secondary mb-1.5">
             输入插件来源（URL 或本地路径）
           </div>
           <div className="flex items-center gap-2">
@@ -186,7 +199,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
               value={installingSource}
               onChange={(e) => setInstallingSource(e.target.value)}
               placeholder="https://... 或 /path/to/plugin"
-              className="flex-1 bg-surface-light text-sm text-gray-200 border border-border rounded-lg px-3 py-1.5 outline-none focus:border-primary-500 placeholder-gray-600"
+              className="input flex-1 py-1.5"
               onKeyDown={(e) => {
                 if (e.key === "Enter") handleInstall();
               }}
@@ -194,7 +207,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
             <button
               onClick={handleInstall}
               disabled={!installingSource.trim() || isInstalling}
-              className="px-3 py-1.5 text-xs bg-primary-600 hover:bg-primary-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg transition-colors"
+              className="btn-primary"
             >
               {isInstalling ? "安装中..." : "安装"}
             </button>
@@ -210,8 +223,8 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
             onClick={() => setFilter(tab.key)}
             className={`px-2.5 py-1 text-xs rounded-full transition-colors whitespace-nowrap ${
               filter === tab.key
-                ? "bg-primary-600 text-white"
-                : "text-gray-400 hover:bg-surface-light hover:text-gray-200"
+                ? "bg-accent text-white"
+                : "text-text-secondary hover:bg-surface-hover hover:text-text"
             }`}
           >
             {tab.label}
@@ -224,8 +237,8 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
         <div
           className={`flex items-center gap-2 px-3 py-1.5 text-xs ${
             feedback.type === "success"
-              ? "bg-green-900/20 text-green-400"
-              : "bg-red-900/20 text-red-400"
+              ? "bg-success/15 text-success"
+              : "bg-error/15 text-error"
           }`}
         >
           {feedback.type === "success" ? (
@@ -240,17 +253,17 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
       {/* 插件列表 */}
       <div className="flex-1 overflow-auto">
         {isLoading && (
-          <div className="flex items-center justify-center py-8 text-gray-500 text-sm">
+          <div className="flex items-center justify-center py-8 text-text-tertiary text-sm">
             加载中...
           </div>
         )}
 
         {!isLoading && plugins.length === 0 && (
-          <div className="flex items-center justify-center py-8 text-gray-500 text-sm">
+          <div className="flex items-center justify-center py-8 text-text-tertiary text-sm">
             <div className="text-center">
-              <FiPackage className="w-8 h-8 mx-auto mb-2 text-gray-600" />
+              <FiPackage className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
               <p>暂无插件</p>
-              <p className="text-xs mt-1 text-gray-600">
+              <p className="text-xs mt-1 text-text-tertiary">
                 点击上方"安装"按钮添加插件
               </p>
             </div>
@@ -261,7 +274,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
           <div key={plugin.name} className="border-b border-border/50">
             {/* 插件条目 */}
             <div
-              className="px-3 py-2 hover:bg-surface-light/50 cursor-pointer transition-colors"
+              className="px-3 py-2 hover:bg-surface-hover/50 cursor-pointer transition-colors"
               onClick={() =>
                 setExpandedPlugin(
                   expandedPlugin === plugin.name ? null : plugin.name
@@ -271,33 +284,33 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
               <div className="flex items-center gap-2">
                 {/* 展开/折叠图标 */}
                 {expandedPlugin === plugin.name ? (
-                  <FiChevronDown className="w-3 h-3 text-gray-500 flex-shrink-0" />
+                  <FiChevronDown className="w-3 h-3 text-text-tertiary flex-shrink-0" />
                 ) : (
-                  <FiChevronRight className="w-3 h-3 text-gray-500 flex-shrink-0" />
+                  <FiChevronRight className="w-3 h-3 text-text-tertiary flex-shrink-0" />
                 )}
 
                 {/* 插件信息 */}
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="text-sm text-gray-200 truncate">
+                    <span className="text-sm text-text truncate">
                       {plugin.name}
                     </span>
-                    <span className="text-[10px] text-gray-500">
+                    <span className="text-[10px] text-text-tertiary">
                       v{plugin.version}
                     </span>
                     <span
                       className={`text-[10px] px-1.5 py-0.5 rounded ${
                         CATEGORY_COLORS[plugin.category] ||
-                        "bg-gray-700/30 text-gray-400"
+                        "bg-surface-active text-text-tertiary"
                       }`}
                     >
                       {plugin.category}
                     </span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-700/30 text-gray-400">
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface-active text-text-tertiary">
                       {SOURCE_LABELS[plugin.source] || plugin.source}
                     </span>
                   </div>
-                  <div className="text-xs text-gray-500 mt-0.5 truncate">
+                  <div className="text-xs text-text-tertiary mt-0.5 truncate">
                     {plugin.description}
                   </div>
                 </div>
@@ -309,7 +322,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                     handleToggle(plugin.name, !plugin.enabled);
                   }}
                   className={`relative w-9 h-5 rounded-full transition-colors flex-shrink-0 ${
-                    plugin.enabled ? "bg-primary-600" : "bg-gray-600"
+                    plugin.enabled ? "bg-accent" : "bg-surface-active"
                   }`}
                 >
                   <span
@@ -323,32 +336,32 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
 
             {/* 展开详情 */}
             {expandedPlugin === plugin.name && (
-              <div className="px-3 py-2 bg-surface-lighter/30">
+              <div className="px-3 py-2 bg-surface-active/30">
                 {/* 插件详情 */}
-                <div className="space-y-1.5 text-xs text-gray-400">
+                <div className="space-y-1.5 text-xs text-text-secondary">
                   <div className="flex items-center gap-2">
-                    <span className="text-gray-500 w-12">名称:</span>
-                    <span className="text-gray-200">{plugin.name}</span>
+                    <span className="text-text-tertiary w-12">名称:</span>
+                    <span className="text-text">{plugin.name}</span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="text-gray-500 w-12">版本:</span>
-                    <span className="text-gray-200">{plugin.version}</span>
+                    <span className="text-text-tertiary w-12">版本:</span>
+                    <span className="text-text">{plugin.version}</span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="text-gray-500 w-12">来源:</span>
-                    <span className="text-gray-200">
+                    <span className="text-text-tertiary w-12">来源:</span>
+                    <span className="text-text">
                       {SOURCE_LABELS[plugin.source] || plugin.source}
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="text-gray-500 w-12">分类:</span>
-                    <span className="text-gray-200">{plugin.category}</span>
+                    <span className="text-text-tertiary w-12">分类:</span>
+                    <span className="text-text">{plugin.category}</span>
                   </div>
                   <div className="flex items-start gap-2">
-                    <span className="text-gray-500 w-12 flex-shrink-0">
+                    <span className="text-text-tertiary w-12 flex-shrink-0">
                       描述:
                     </span>
-                    <span className="text-gray-300">{plugin.description}</span>
+                    <span className="text-text-secondary">{plugin.description}</span>
                   </div>
                 </div>
 
@@ -356,14 +369,14 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                 <div className="flex items-center gap-2 mt-3">
                   <button
                     onClick={() => handleEditConfig(plugin.name)}
-                    className="flex items-center gap-1 text-xs text-gray-400 hover:text-gray-200 transition-colors"
+                    className="flex items-center gap-1 text-xs text-text-secondary hover:text-text transition-colors"
                   >
                     <FiSettings className="w-3 h-3" />
                     配置
                   </button>
                   <button
-                    onClick={() => handleUninstall(plugin.name)}
-                    className="flex items-center gap-1 text-xs text-red-400 hover:text-red-300 transition-colors"
+                    onClick={() => handleUninstallRequest(plugin.name)}
+                    className="flex items-center gap-1 text-xs text-error hover:text-error/80 transition-colors"
                   >
                     <FiTrash2 className="w-3 h-3" />
                     卸载
@@ -373,33 +386,33 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                 {/* 配置编辑器 */}
                 {editingPlugin === plugin.name && (
                   <div className="mt-3 border-t border-border pt-3">
-                    <div className="text-xs text-gray-400 mb-1.5">
+                    <div className="text-xs text-text-secondary mb-1.5">
                       插件配置（JSON）
                     </div>
                     <textarea
                       value={editConfig}
                       onChange={(e) => setEditConfig(e.target.value)}
-                      className="w-full h-40 bg-surface-light text-xs text-gray-200 border border-border rounded-lg px-3 py-2 resize-none outline-none focus:border-primary-500 font-mono"
+                      className="input w-full h-40 font-mono"
                       spellCheck={false}
                     />
                     <div className="flex items-center gap-2 mt-2">
                       <button
                         onClick={handleSaveConfig}
-                        className="flex items-center gap-1 px-2.5 py-1 text-xs bg-primary-600 hover:bg-primary-700 text-white rounded transition-colors"
+                        className="btn-primary flex items-center gap-1"
                       >
                         <FiSave className="w-3 h-3" />
                         保存
                       </button>
                       <button
                         onClick={handleResetConfig}
-                        className="flex items-center gap-1 px-2.5 py-1 text-xs text-gray-400 hover:text-gray-200 border border-border rounded transition-colors"
+                        className="btn-secondary flex items-center gap-1"
                       >
                         <FiRotateCcw className="w-3 h-3" />
                         重置
                       </button>
                       <button
                         onClick={() => setEditingPlugin(null)}
-                        className="flex items-center gap-1 px-2.5 py-1 text-xs text-gray-400 hover:text-gray-200 border border-border rounded transition-colors"
+                        className="btn-secondary"
                       >
                         取消
                       </button>
@@ -411,6 +424,18 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
           </div>
         ))}
       </div>
+
+      {/* 卸载确认对话框 */}
+      <ConfirmDialog
+        open={uninstallConfirm.open}
+        title="卸载插件"
+        message={`确定要卸载插件「${uninstallConfirm.pluginName}」吗？此操作不可撤销。`}
+        confirmLabel="卸载"
+        cancelLabel="取消"
+        variant="danger"
+        onConfirm={handleUninstallConfirm}
+        onCancel={() => setUninstallConfirm({ open: false, pluginName: "" })}
+      />
     </div>
   );
 }

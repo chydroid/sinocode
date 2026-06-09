@@ -1,5 +1,10 @@
 import Layout from "./components/Layout";
+import { ThemeProvider } from "./hooks/useTheme";
 
 export default function App() {
-  return <Layout />;
+  return (
+    <ThemeProvider>
+      <Layout />
+    </ThemeProvider>
+  );
 }

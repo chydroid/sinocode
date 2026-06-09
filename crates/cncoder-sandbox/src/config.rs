@@ -2,6 +2,7 @@
 // CnCoder Sandbox - 沙箱配置
 // =============================================================================
 
+use crate::os_sandbox::OsSandboxConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -37,6 +38,10 @@ pub struct SandboxConfig {
 
     /// 命令执行超时（秒）
     pub command_timeout_secs: u64,
+
+    /// OS 级沙箱配置
+    #[serde(default)]
+    pub os_sandbox: OsSandboxConfig,
 }
 
 impl Default for SandboxConfig {
@@ -69,6 +74,7 @@ impl Default for SandboxConfig {
             strict_mode: false,
             max_file_read_size: 10 * 1024 * 1024, // 10MB
             command_timeout_secs: 120,
+            os_sandbox: OsSandboxConfig::default(),
         }
     }
 }

@@ -16,26 +16,32 @@ pub mod agent;
 pub mod checkpoint;
 pub mod config;
 pub mod context;
+pub mod dreaming;
 pub mod error;
 pub mod memory;
+pub mod outcomes;
 pub mod prompt_cache;
+pub mod scheduler;
 pub mod session;
 pub mod session_store;
 pub mod subagent;
 
 // 重新导出核心类型，方便外部使用
-pub use agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentLoopState, AgentOutput, AgentState, AgentStreamEvent};
+pub use agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentLoopState, AgentOutput, AgentState, AgentStreamEvent, ApprovalDecision, PlannedStep, ReviewDimension, ReviewIssue, ReviewResult, ComplexityIssue, SimplifySuggestion, SimplifyResult};
 pub use checkpoint::{
     Checkpoint, CheckpointManager, CheckpointMeta, CheckpointTrigger, FileSnapshot, RewindResult,
 };
-pub use config::{CnCoderConfig, ConfigError, GeneralConfig, ProviderEntry, SandboxConfig};
+pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig};
 pub use context::{CompactionResult, ContextManager, PromptBuilder, TokenBudget};
+pub use dreaming::{DreamingConfig, DreamingEngine, DreamMemory, PatternType};
 pub use error::CoreError;
 pub use memory::{MemoryContent, MemoryManager};
+pub use outcomes::{Criterion, CriterionScore, Outcome, OutcomeGrade};
 pub use prompt_cache::{CacheEntry, PromptCache};
-pub use session::{Session, SessionConfig, SessionId, SessionStatus};
+pub use scheduler::{CronSchedule, ScheduledTask, ScheduleMode, SchedulerEvent, TaskScheduler, parse_cron, parse_interval};
+pub use session::{Session, SessionConfig, SessionId, SessionSnapshot, SessionStatus};
 pub use session_store::{SessionData, SessionMetadata, SessionStore};
 pub use subagent::{
-    SubagentConfig, SubagentInfo, SubagentManager, SubagentPermission, SubagentResult,
-    SubagentStatus, SubagentType,
+    ModelSelectionStrategy, SubagentConfig, SubagentExecutionMode, SubagentInfo, SubagentManager, SubagentPermission,
+    SubagentResult, SubagentStatus, SubagentType, TaskComplexity,
 };

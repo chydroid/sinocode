@@ -85,8 +85,10 @@ impl ToolExecutor {
 
         // 3. 风险等级检查
         if tool.requires_approval && !self.context.skip_approval {
-            // TODO: Phase 1 实现审批流程
-            tracing::warn!("工具 '{}' 需要用户审批", tool_name);
+            return Err(ToolError::RequiresApproval(format!(
+                "工具 '{}' 需要审批才能执行",
+                tool_name
+            )));
         }
 
         tracing::debug!("执行工具: {} (参数: {})", tool_name, args);
@@ -105,18 +107,33 @@ impl ToolExecutor {
     /// 批量执行工具（并行）
     ///
     /// 对于标记为 parallelizable 的工具，可以并行执行。
+    /// 如果所有工具都可并行且调用数大于 1，使用 join_all 并行执行；
+    /// 否则串行执行。
     pub async fn execute_batch(
         &self,
         calls: &[(String, serde_json::Value)],
     ) -> Vec<ToolResult<ToolExecutionResult>> {
-        let mut results = Vec::with_capacity(calls.len());
+        // 检查是否所有调用都可并行
+        let can_parallel = calls.iter().all(|(name, _)| {
+            self.registry.get(name)
+                .map(|t| t.parallelizable)
+                .unwrap_or(true)
+        });
 
-        for (tool_name, args) in calls {
-            let result = self.execute(tool_name, args).await;
-            results.push(result);
+        if can_parallel && calls.len() > 1 {
+            // 并行执行
+            let futures: Vec<_> = calls.iter()
+                .map(|(tool_name, args)| self.execute(tool_name, args))
+                .collect();
+            futures::future::join_all(futures).await
+        } else {
+            // 串行执行
+            let mut results = Vec::with_capacity(calls.len());
+            for (tool_name, args) in calls {
+                results.push(self.execute(tool_name, args).await);
+            }
+            results
         }
-
-        results
     }
 }
 
@@ -138,6 +155,7 @@ async fn match_tool_and_execute(
         "search_files" => execute_search_files(args, context).await,
         "search_content" => execute_search_content(args, context).await,
         "run_command" => execute_run_command(args, context).await,
+        "apply_patch" => crate::patch::execute_apply_patch(args, context).await,
         "task" => execute_task(args, context).await,
         _ => Err(ToolError::ExecutionFailed {
             tool: tool_name.to_string(),
@@ -180,13 +198,42 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
         )));
     }
 
+    // 拒绝路径遍历（.. 组件）
+    let path_str = path.to_string_lossy();
+    if path_str.contains("..") {
+        return Err(ToolError::PermissionDenied(format!(
+            "路径遍历不允许: {}",
+            file_path
+        )));
+    }
+
+    // Windows 上额外检查反斜杠路径遍历和绝对路径
+    #[cfg(target_os = "windows")]
+    {
+        if path_str.contains("..\\") || path_str.contains("\\..") {
+            return Err(ToolError::PermissionDenied(format!(
+                "路径遍历不允许: {}",
+                file_path
+            )));
+        }
+        // 检查 Windows 绝对路径（C:\, D:\ 等）
+        let bytes = path_str.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            return Err(ToolError::PermissionDenied(format!(
+                "绝对路径不允许: {}",
+                file_path
+            )));
+        }
+    }
+
     let working_dir = PathBuf::from(&context.working_dir);
     let full_path = normalize_path(&working_dir.join(path));
+    let root_normalized = normalize_path(&working_dir);
 
     // 验证解析后的路径仍在工作目录内
-    if !full_path.starts_with(&working_dir) {
+    if !full_path.starts_with(&root_normalized) {
         return Err(ToolError::PermissionDenied(format!(
-            "路径逃逸出工作目录: {}",
+            "路径超出项目范围: {}",
             file_path
         )));
     }
@@ -254,6 +301,17 @@ async fn execute_read_file(
         lines[start..end].join("\n")
     } else {
         content
+    };
+
+    // 检查文件大小限制
+    let result_content = if context.max_file_read_size > 0
+        && result_content.len() > context.max_file_read_size
+    {
+        let mut truncated = result_content[..context.max_file_read_size].to_string();
+        truncated.push_str("\n\n[文件过大，已截断]");
+        truncated
+    } else {
+        result_content
     };
 
     Ok(ToolExecutionResult::success("read_file", result_content))
@@ -541,9 +599,71 @@ async fn execute_search_content(
     Ok(ToolExecutionResult::success("search_content", result))
 }
 
+// =============================================================================
+// 危险命令黑名单
+// =============================================================================
+
+/// 危险命令黑名单
+///
+/// 包含可能对系统造成严重破坏的命令模式。
+/// 注意：`format` 只匹配独立命令，不匹配 `rustfmt` 等安全命令。
+const DANGEROUS_COMMANDS: &[&str] = &[
+    "rm -rf /",
+    "rm -rf /*",
+    "rm -rf ~",
+    "rm -rf ~/*",
+    "del /s /q C:\\",
+    "format ",
+    "shutdown",
+    "reboot",
+    "mkfs",
+    "dd if=",
+    ":(){ :|:& };:",
+    "chmod -R 777 /",
+    "chown -R",
+];
+
+/// 检查命令是否危险
+///
+/// 通过黑名单匹配和模式匹配检测危险命令。
+/// 故意避免误杀安全命令（如 `rustfmt` 不匹配 `format`）。
+fn is_dangerous_command(command: &str) -> bool {
+    let cmd_lower = command.to_lowercase();
+    let cmd_trimmed = cmd_lower.trim();
+
+    // 精确匹配黑名单
+    for dangerous in DANGEROUS_COMMANDS {
+        if cmd_trimmed.contains(&dangerous.to_lowercase()) {
+            return true;
+        }
+    }
+
+    // 模式匹配：管道到 shell
+    if cmd_trimmed.contains("| sh") || cmd_trimmed.contains("| bash") || cmd_trimmed.contains("| zsh") {
+        return true;
+    }
+
+    // 模式匹配：重定向到关键系统文件
+    if cmd_trimmed.contains("> /etc/") || cmd_trimmed.contains(">> /etc/") {
+        return true;
+    }
+
+    // 模式匹配：curl/wget 管道到 shell（远程代码执行）
+    if (cmd_trimmed.contains("curl") || cmd_trimmed.contains("wget"))
+        && (cmd_trimmed.contains("| sh") || cmd_trimmed.contains("| bash"))
+    {
+        return true;
+    }
+
+    false
+}
+
 /// 执行 run_command：执行 shell 命令
 ///
 /// 参数: command (必须), cwd (可选), timeout_ms (可选)
+///
+/// 当 OS 级沙箱启用时，使用沙箱执行命令以实现 OS 级隔离；
+/// 否则使用常规的 shell 命令执行。
 async fn execute_run_command(
     args: &serde_json::Value,
     context: &ToolContext,
@@ -553,12 +673,74 @@ async fn execute_run_command(
         message: "缺少必需参数 command".to_string(),
     })?;
 
+    // 检查危险命令黑名单
+    if is_dangerous_command(command) {
+        return Ok(ToolExecutionResult::failure(
+            "run_command",
+            format!("危险命令被阻止: {}", command),
+        ));
+    }
+
     let cwd = get_optional_string_arg(args, "cwd")
         .map(|p| resolve_path(p, context))
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
 
     let timeout_ms = get_optional_u64_arg(args, "timeout_ms").unwrap_or(context.timeout_ms);
+
+    // 检查是否启用 OS 级沙箱
+    if let Some(ref os_sandbox_config) = context.os_sandbox_config {
+        if os_sandbox_config.enabled {
+            tracing::info!("OS 沙箱已启用，使用沙箱执行命令");
+            // 将完整命令通过 shell 执行
+            let (shell, shell_arg) = if cfg!(target_os = "windows") {
+                ("cmd", vec!["/C".to_string(), command.to_string()])
+            } else {
+                ("sh", vec!["-c".to_string(), command.to_string()])
+            };
+
+            let shell_args: Vec<&str> = shell_arg.iter().map(|s| s.as_str()).collect();
+
+            let output = cncoder_sandbox::os_sandbox::execute_in_sandbox(
+                os_sandbox_config,
+                shell,
+                &shell_args,
+                &cwd,
+            )
+            .await
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "run_command".to_string(),
+                message: format!("OS 沙箱执行失败: {}", e),
+            })?;
+
+            let result_content = if output.exit_code == Some(0) {
+                if output.stderr.is_empty() {
+                    output.stdout
+                } else {
+                    format!("{}\n[stderr] {}", output.stdout, output.stderr)
+                }
+            } else if output.timed_out {
+                "命令在 OS 沙箱中超时".to_string()
+            } else {
+                format!(
+                    "命令退出码: {}\n[stdout] {}\n[stderr] {}",
+                    output.exit_code.unwrap_or(-1),
+                    output.stdout,
+                    output.stderr
+                )
+            };
+
+            return Ok(ToolExecutionResult::success("run_command", result_content));
+        }
+    }
+
+    // 常规执行（无 OS 沙箱）
+    // 优先使用沙箱配置的命令超时
+    let effective_timeout = if context.command_timeout_secs > 0 {
+        std::time::Duration::from_secs(context.command_timeout_secs)
+    } else {
+        std::time::Duration::from_millis(timeout_ms)
+    };
 
     // 根据操作系统选择 shell
     let (shell, shell_arg) = if cfg!(target_os = "windows") {
@@ -576,12 +758,12 @@ async fn execute_run_command(
 
     // 执行命令，带超时控制
     let output = tokio::time::timeout(
-        std::time::Duration::from_millis(timeout_ms),
+        effective_timeout,
         cmd.output(),
     )
     .await
     .map_err(|_| ToolError::TimeoutError(format!(
-        "命令执行超时 ({}ms): {}", timeout_ms, command
+        "命令执行超时 ({:?}): {}", effective_timeout, command
     )))?
     .map_err(|e| ToolError::ExecutionFailed {
         tool: "run_command".to_string(),
@@ -656,6 +838,9 @@ mod tests {
             plan_mode: false,
             skip_approval: true,
             timeout_ms: 5000,
+            max_file_read_size: 10 * 1024 * 1024,
+            command_timeout_secs: 0,
+            os_sandbox_config: None,
         }
     }
 

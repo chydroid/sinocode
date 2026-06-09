@@ -20,6 +20,77 @@ use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
 // =============================================================================
+// 任务复杂度级别
+// =============================================================================
+
+/// 任务复杂度级别
+///
+/// 用于子代理模型选择决策。根据任务描述的特征自动判断复杂度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskComplexity {
+    /// 简单任务：格式化、重命名、查找、列出
+    Simple,
+    /// 中等任务：默认复杂度
+    Medium,
+    /// 复杂任务：重构、设计、架构、优化、多文件
+    Complex,
+}
+
+// =============================================================================
+// 子代理模型选择策略
+// =============================================================================
+
+/// 子代理模型选择策略
+///
+/// 控制子代理创建时如何选择模型。支持三种策略：
+/// - 与主代理使用相同模型
+/// - 固定使用指定模型
+/// - 根据任务复杂度自动选择模型
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ModelSelectionStrategy {
+    /// 使用与主代理相同的模型
+    #[default]
+    SameAsParent,
+    /// 使用指定模型
+    Fixed {
+        /// 模型名称
+        model: String,
+        /// 提供商名称（可选，None 时使用默认提供商）
+        provider: Option<String>,
+    },
+    /// 根据任务复杂度自动选择
+    Auto {
+        /// 简单任务使用的模型
+        simple_model: Option<String>,
+        /// 中等任务使用的模型
+        medium_model: Option<String>,
+        /// 复杂任务使用的模型
+        complex_model: Option<String>,
+    },
+}
+
+// =============================================================================
+// 子代理执行模式
+// =============================================================================
+
+/// 子代理执行模式
+///
+/// 参考 Claude Code 的 Fork Subagents 设计：
+/// - Inline: 同进程同上下文执行（默认）
+/// - Fork: 独立上下文，共享文件系统
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentExecutionMode {
+    /// 内联执行（同进程，同上下文）
+    #[default]
+    Inline,
+    /// Fork 执行（独立上下文，共享文件系统）
+    Fork,
+}
+
+// =============================================================================
 // 子代理类型与权限
 // =============================================================================
 
@@ -82,6 +153,12 @@ pub struct SubagentConfig {
     pub max_tokens: usize,
     /// 允许的工具列表（None 表示全部允许）
     pub allowed_tools: Option<Vec<String>>,
+    /// 模型选择策略
+    #[serde(default)]
+    pub model_selection: ModelSelectionStrategy,
+    /// 执行模式
+    #[serde(default)]
+    pub execution_mode: SubagentExecutionMode,
 }
 
 impl Default for SubagentConfig {
@@ -95,6 +172,8 @@ impl Default for SubagentConfig {
             max_iterations: 20,
             max_tokens: 100_000,
             allowed_tools: None,
+            model_selection: ModelSelectionStrategy::default(),
+            execution_mode: SubagentExecutionMode::default(),
         }
     }
 }
@@ -181,15 +260,23 @@ pub struct SubagentManager {
     executor: Arc<ToolExecutor>,
     /// 活跃的子代理
     active_agents: Arc<tokio::sync::RwLock<Vec<ActiveSubagent>>>,
+    /// 默认提供商名称
+    default_provider: String,
+    /// 默认模型名称
+    default_model: String,
 }
 
 impl SubagentManager {
     /// 创建子代理管理器
     pub fn new(provider: Arc<dyn ModelProvider>, executor: Arc<ToolExecutor>) -> Self {
+        let default_model = provider.default_model().to_string();
+        let default_provider = format!("{:?}", provider.provider_type()).to_lowercase();
         Self {
             provider,
             executor,
             active_agents: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            default_provider,
+            default_model,
         }
     }
 
@@ -287,6 +374,8 @@ impl SubagentManager {
             let provider = self.provider.clone();
             let executor = self.executor.clone();
             let active_agents = self.active_agents.clone();
+            let default_provider = self.default_provider.clone();
+            let default_model = self.default_model.clone();
 
             join_set.spawn(async move {
                 // 在每个 tokio task 中创建独立的 SubagentManager
@@ -294,6 +383,8 @@ impl SubagentManager {
                     provider,
                     executor,
                     active_agents,
+                    default_provider,
+                    default_model,
                 };
                 manager.execute(config, task).await
             });
@@ -386,6 +477,8 @@ impl SubagentManager {
                     "search_files".to_string(),
                     "search_content".to_string(),
                 ]),
+                model_selection: ModelSelectionStrategy::default(),
+                execution_mode: SubagentExecutionMode::default(),
             },
             // Plan: 规划代理
             SubagentConfig {
@@ -401,6 +494,8 @@ impl SubagentManager {
                     "search_files".to_string(),
                     "search_content".to_string(),
                 ]),
+                model_selection: ModelSelectionStrategy::default(),
+                execution_mode: SubagentExecutionMode::default(),
             },
             // General: 通用代理
             SubagentConfig {
@@ -412,6 +507,8 @@ impl SubagentManager {
                 max_iterations: 20,
                 max_tokens: 100_000,
                 allowed_tools: None,
+                model_selection: ModelSelectionStrategy::default(),
+                execution_mode: SubagentExecutionMode::default(),
             },
         ]
     }
@@ -423,7 +520,36 @@ impl SubagentManager {
     /// 运行子代理的 Agent Loop
     ///
     /// 独立于主对话，拥有自己的对话历史和工具集。
+    /// 根据 execution_mode 选择不同的执行路径：
+    /// - Inline: 同进程执行（默认）
+    /// - Fork: 独立上下文，共享文件系统（框架实现）
     async fn run_agent_loop(
+        &self,
+        id: &str,
+        config: &SubagentConfig,
+        task: &str,
+    ) -> CoreResult<(String, usize, usize)> {
+        match &config.execution_mode {
+            SubagentExecutionMode::Fork => {
+                info!("子代理 [{}] 使用 Fork 模式执行", id);
+                // Fork 模式：创建独立的 AgentLoop 实例
+                // 共享文件系统（同一个 project_root）
+                // 独立上下文（新的空消息列表）
+                // 独立模型（根据 model_selection 选择）
+                // 结果通过文件系统或事件通道返回
+                //
+                // 当前为框架实现，实际执行逻辑与 Inline 相同
+                // 真正的进程隔离需要后续完善
+                self.run_agent_loop_inline(id, config, task).await
+            }
+            SubagentExecutionMode::Inline => {
+                self.run_agent_loop_inline(id, config, task).await
+            }
+        }
+    }
+
+    /// 内联执行子代理的 Agent Loop
+    async fn run_agent_loop_inline(
         &self,
         id: &str,
         config: &SubagentConfig,
@@ -471,9 +597,9 @@ impl SubagentManager {
                 }
             }
 
-            // 构建推理请求
-            let model = self.provider.default_model().to_string();
-            let mut request = ChatRequest::new(model, messages.clone());
+            // 根据模型选择策略选择模型
+            let (_, selected_model) = self.select_model(&config.model_selection, task);
+            let mut request = ChatRequest::new(selected_model, messages.clone());
 
             // 附加工具定义
             if !tools.is_empty() && self.provider.supports_tools() {
@@ -522,15 +648,15 @@ impl SubagentManager {
                 let tool_name = tc.function.name.clone();
                 let call_id = tc.id.clone();
 
-                // 权限检查：只读代理不允许执行写操作
-                self.check_permission(config, &tool_name)?;
-
-                // 工具过滤：检查是否在允许列表中
-                self.check_tool_allowed(config, &tool_name)?;
-
                 // 解析工具参数
                 let args: serde_json::Value =
                     serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
+
+                // 权限检查：只读代理不允许执行写操作
+                self.check_permission(config, &tool_name, &args)?;
+
+                // 工具过滤：检查是否在允许列表中
+                self.check_tool_allowed(config, &tool_name)?;
 
                 debug!("子代理 [{}] 执行工具: {}", id, tool_name);
 
@@ -567,6 +693,70 @@ impl SubagentManager {
             .unwrap_or_default();
 
         Ok((final_output, total_tokens, iterations))
+    }
+
+    /// 根据策略选择模型
+    ///
+    /// 返回 (提供商名称, 模型名称)。
+    /// 对于 SameAsParent 策略，使用主代理的当前模型；
+    /// 对于 Fixed 策略，使用指定模型；
+    /// 对于 Auto 策略，根据任务描述估算复杂度后选择对应模型。
+    fn select_model(&self, strategy: &ModelSelectionStrategy, task_description: &str) -> (String, String) {
+        match strategy {
+            ModelSelectionStrategy::SameAsParent => {
+                (self.default_provider.clone(), self.default_model.clone())
+            }
+            ModelSelectionStrategy::Fixed { model, provider } => {
+                let provider = provider.clone().unwrap_or_else(|| self.default_provider.clone());
+                (provider, model.clone())
+            }
+            ModelSelectionStrategy::Auto { simple_model, medium_model, complex_model } => {
+                let complexity = self.estimate_complexity(task_description);
+                match complexity {
+                    TaskComplexity::Simple => {
+                        let model = simple_model.clone().unwrap_or_else(|| self.default_model.clone());
+                        info!("子代理自动选模型: 复杂度=Simple, 模型={}", model);
+                        (self.default_provider.clone(), model)
+                    }
+                    TaskComplexity::Medium => {
+                        let model = medium_model.clone().unwrap_or_else(|| self.default_model.clone());
+                        info!("子代理自动选模型: 复杂度=Medium, 模型={}", model);
+                        (self.default_provider.clone(), model)
+                    }
+                    TaskComplexity::Complex => {
+                        let model = complex_model.clone().unwrap_or_else(|| self.default_model.clone());
+                        info!("子代理自动选模型: 复杂度=Complex, 模型={}", model);
+                        (self.default_provider.clone(), model)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 估算任务复杂度
+    ///
+    /// 根据任务描述中的关键词判断复杂度。
+    /// - 包含"重构"、"设计"、"架构"等关键词 → Complex
+    /// - 包含"格式化"、"重命名"、"查找"等关键词 → Simple
+    /// - 其他 → Medium
+    fn estimate_complexity(&self, description: &str) -> TaskComplexity {
+        let desc = description.to_lowercase();
+
+        // 简单任务关键词
+        let simple_keywords = ["格式化", "重命名", "查找", "列出", "format", "rename", "find", "list", "简单", "simple"];
+        // 复杂任务关键词
+        let complex_keywords = ["重构", "设计", "架构", "优化", "refactor", "design", "architect", "optimize", "复杂", "complex", "多文件"];
+
+        let simple_score = simple_keywords.iter().filter(|k| desc.contains(*k)).count();
+        let complex_score = complex_keywords.iter().filter(|k| desc.contains(*k)).count();
+
+        if complex_score > simple_score {
+            TaskComplexity::Complex
+        } else if simple_score > 0 {
+            TaskComplexity::Simple
+        } else {
+            TaskComplexity::Medium
+        }
     }
 
     /// 根据子代理类型构建系统提示词
@@ -647,7 +837,7 @@ impl SubagentManager {
     }
 
     /// 检查工具调用是否被权限允许
-    fn check_permission(&self, config: &SubagentConfig, tool_name: &str) -> CoreResult<()> {
+    fn check_permission(&self, config: &SubagentConfig, tool_name: &str, args: &serde_json::Value) -> CoreResult<()> {
         match &config.permission {
             SubagentPermission::ReadOnly => {
                 // 只读代理：只允许低风险工具
@@ -662,13 +852,34 @@ impl SubagentManager {
                 }
                 Ok(())
             }
-            SubagentPermission::RestrictedWrite(_) => {
-                // 限制写入代理：中风险及以下允许，高风险需要检查路径
+            SubagentPermission::RestrictedWrite(allowed_dirs) => {
+                // 检查文件修改工具的目标路径是否在允许的目录内
+                if Self::is_file_modifying_tool(tool_name) {
+                    if let Some(path) = Self::extract_path_from_args(args) {
+                        let path_str = path.to_string_lossy();
+                        let in_allowed_dir = allowed_dirs.iter().any(|dir| {
+                            path_str.starts_with(dir) || path.starts_with(dir)
+                        });
+                        if !in_allowed_dir {
+                            return Err(CoreError::ToolError(format!(
+                                "受限写入子代理不允许修改目录外的文件: {} (允许的目录: {:?})",
+                                path_str, allowed_dirs
+                            )));
+                        }
+                    }
+                }
+                // 命令执行类工具不允许
+                if Self::is_command_tool(tool_name) {
+                    return Err(CoreError::ToolError(format!(
+                        "受限写入子代理不允许执行命令: '{}'", tool_name
+                    )));
+                }
+                // 高风险工具也不允许
                 let tool = self.executor.registry().get(tool_name);
                 if let Some(tool) = tool {
                     if tool.risk_level >= RiskLevel::High {
                         return Err(CoreError::ToolError(format!(
-                            "限制写入子代理不允许执行高风险工具 '{}'（风险等级: {:?}）",
+                            "受限写入子代理不允许执行高风险工具 '{}'（风险等级: {:?}）",
                             tool_name, tool.risk_level
                         )));
                     }
@@ -677,6 +888,42 @@ impl SubagentManager {
             }
             SubagentPermission::FullAccess => Ok(()),
         }
+    }
+
+    /// 判断工具是否为文件修改类工具
+    fn is_file_modifying_tool(tool_name: &str) -> bool {
+        matches!(
+            tool_name,
+            "write_file"
+                | "edit_file"
+                | "create_file"
+                | "delete_file"
+                | "move_file"
+                | "replace_in_file"
+                | "insert_content"
+                | "remove_content"
+                | "apply_diff"
+                | "apply_patch"
+        )
+    }
+
+    /// 判断工具是否为命令执行类工具
+    fn is_command_tool(tool_name: &str) -> bool {
+        matches!(tool_name, "run_command" | "execute" | "shell" | "bash")
+    }
+
+    /// 从工具参数中提取文件路径
+    fn extract_path_from_args(args: &serde_json::Value) -> Option<std::path::PathBuf> {
+        if let Some(path) = args.get("file_path").and_then(|v| v.as_str()) {
+            return Some(std::path::PathBuf::from(path));
+        }
+        if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+            return Some(std::path::PathBuf::from(path));
+        }
+        if let Some(path) = args.get("directory").and_then(|v| v.as_str()) {
+            return Some(std::path::PathBuf::from(path));
+        }
+        None
     }
 
     /// 检查工具是否在允许列表中
@@ -792,6 +1039,7 @@ mod tests {
         assert_eq!(config.max_iterations, 20);
         assert_eq!(config.max_tokens, 100_000);
         assert!(config.allowed_tools.is_none());
+        assert_eq!(config.model_selection, ModelSelectionStrategy::SameAsParent);
     }
 
     #[test]
@@ -805,6 +1053,8 @@ mod tests {
             max_iterations: 10,
             max_tokens: 50_000,
             allowed_tools: Some(vec!["read_file".to_string()]),
+            model_selection: ModelSelectionStrategy::SameAsParent,
+            execution_mode: SubagentExecutionMode::default(),
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -1052,13 +1302,15 @@ mod tests {
             ..Default::default()
         };
 
+        let empty_args = serde_json::json!({});
+
         // 只读代理允许低风险工具
-        assert!(manager.check_permission(&config, "read_file").is_ok());
-        assert!(manager.check_permission(&config, "search_files").is_ok());
+        assert!(manager.check_permission(&config, "read_file", &empty_args).is_ok());
+        assert!(manager.check_permission(&config, "search_files", &empty_args).is_ok());
 
         // 只读代理不允许中风险及以上工具
-        assert!(manager.check_permission(&config, "write_file").is_err());
-        assert!(manager.check_permission(&config, "run_command").is_err());
+        assert!(manager.check_permission(&config, "write_file", &empty_args).is_err());
+        assert!(manager.check_permission(&config, "run_command", &empty_args).is_err());
     }
 
     #[test]
@@ -1070,12 +1322,17 @@ mod tests {
             ..Default::default()
         };
 
-        // 限制写入代理允许低风险和中风险工具
-        assert!(manager.check_permission(&config, "read_file").is_ok());
-        assert!(manager.check_permission(&config, "write_file").is_ok());
+        // 限制写入代理允许低风险工具
+        assert!(manager.check_permission(&config, "read_file", &serde_json::json!({})).is_ok());
 
-        // 限制写入代理不允许高风险工具
-        assert!(manager.check_permission(&config, "run_command").is_err());
+        // 限制写入代理允许修改允许目录内的文件
+        assert!(manager.check_permission(&config, "write_file", &serde_json::json!({"file_path": "/src/main.rs"})).is_ok());
+
+        // 限制写入代理不允许修改允许目录外的文件
+        assert!(manager.check_permission(&config, "write_file", &serde_json::json!({"file_path": "/etc/config.toml"})).is_err());
+
+        // 限制写入代理不允许执行命令
+        assert!(manager.check_permission(&config, "run_command", &serde_json::json!({})).is_err());
     }
 
     #[test]
@@ -1087,10 +1344,12 @@ mod tests {
             ..Default::default()
         };
 
+        let empty_args = serde_json::json!({});
+
         // 完全权限允许所有工具
-        assert!(manager.check_permission(&config, "read_file").is_ok());
-        assert!(manager.check_permission(&config, "write_file").is_ok());
-        assert!(manager.check_permission(&config, "run_command").is_ok());
+        assert!(manager.check_permission(&config, "read_file", &empty_args).is_ok());
+        assert!(manager.check_permission(&config, "write_file", &empty_args).is_ok());
+        assert!(manager.check_permission(&config, "run_command", &empty_args).is_ok());
     }
 
     // ── 工具允许列表检查测试 ──
@@ -1204,5 +1463,171 @@ mod tests {
         let manager = create_test_manager();
         let result = manager.cancel("nonexistent-id").await;
         assert!(result.is_err());
+    }
+
+    // ── TaskComplexity 测试 ──
+
+    #[test]
+    fn test_task_complexity_serialization() {
+        let simple = TaskComplexity::Simple;
+        let json = serde_json::to_string(&simple).unwrap();
+        assert!(json.contains("simple"));
+
+        let complex = TaskComplexity::Complex;
+        let json = serde_json::to_string(&complex).unwrap();
+        assert!(json.contains("complex"));
+    }
+
+    // ── ModelSelectionStrategy 测试 ──
+
+    #[test]
+    fn test_model_selection_strategy_default() {
+        let strategy = ModelSelectionStrategy::default();
+        assert_eq!(strategy, ModelSelectionStrategy::SameAsParent);
+    }
+
+    #[test]
+    fn test_model_selection_strategy_serialization() {
+        let same = ModelSelectionStrategy::SameAsParent;
+        let json = serde_json::to_string(&same).unwrap();
+        assert!(json.contains("same_as_parent"));
+
+        let fixed = ModelSelectionStrategy::Fixed {
+            model: "gpt-5-mini".to_string(),
+            provider: Some("openai".to_string()),
+        };
+        let json = serde_json::to_string(&fixed).unwrap();
+        assert!(json.contains("fixed"));
+        assert!(json.contains("gpt-5-mini"));
+
+        let auto = ModelSelectionStrategy::Auto {
+            simple_model: Some("deepseek-chat".to_string()),
+            medium_model: Some("gpt-5".to_string()),
+            complex_model: Some("claude-sonnet-4-20250514".to_string()),
+        };
+        let json = serde_json::to_string(&auto).unwrap();
+        assert!(json.contains("auto"));
+        assert!(json.contains("deepseek-chat"));
+    }
+
+    #[test]
+    fn test_model_selection_strategy_deserialization() {
+        let json = r#"{"type":"fixed","model":"gpt-5-mini","provider":"openai"}"#;
+        let strategy: ModelSelectionStrategy = serde_json::from_str(json).unwrap();
+        match strategy {
+            ModelSelectionStrategy::Fixed { model, provider } => {
+                assert_eq!(model, "gpt-5-mini");
+                assert_eq!(provider, Some("openai".to_string()));
+            }
+            _ => panic!("期望 Fixed 策略"),
+        }
+    }
+
+    // ── select_model 测试 ──
+
+    #[test]
+    fn test_select_model_same_as_parent() {
+        let manager = create_test_manager();
+        let strategy = ModelSelectionStrategy::SameAsParent;
+        let (provider, model) = manager.select_model(&strategy, "任意任务");
+        assert_eq!(provider, "openai");
+        assert_eq!(model, manager.default_model);
+    }
+
+    #[test]
+    fn test_select_model_fixed() {
+        let manager = create_test_manager();
+        let strategy = ModelSelectionStrategy::Fixed {
+            model: "deepseek-chat".to_string(),
+            provider: Some("deepseek".to_string()),
+        };
+        let (provider, model) = manager.select_model(&strategy, "任意任务");
+        assert_eq!(provider, "deepseek");
+        assert_eq!(model, "deepseek-chat");
+    }
+
+    #[test]
+    fn test_select_model_fixed_no_provider() {
+        let manager = create_test_manager();
+        let strategy = ModelSelectionStrategy::Fixed {
+            model: "deepseek-chat".to_string(),
+            provider: None,
+        };
+        let (provider, model) = manager.select_model(&strategy, "任意任务");
+        assert_eq!(provider, manager.default_provider);
+        assert_eq!(model, "deepseek-chat");
+    }
+
+    #[test]
+    fn test_select_model_auto_simple() {
+        let manager = create_test_manager();
+        let strategy = ModelSelectionStrategy::Auto {
+            simple_model: Some("deepseek-chat".to_string()),
+            medium_model: Some("gpt-5".to_string()),
+            complex_model: Some("claude-sonnet-4-20250514".to_string()),
+        };
+        let (_, model) = manager.select_model(&strategy, "查找所有 TODO 注释");
+        assert_eq!(model, "deepseek-chat");
+    }
+
+    #[test]
+    fn test_select_model_auto_complex() {
+        let manager = create_test_manager();
+        let strategy = ModelSelectionStrategy::Auto {
+            simple_model: Some("deepseek-chat".to_string()),
+            medium_model: Some("gpt-5".to_string()),
+            complex_model: Some("claude-sonnet-4-20250514".to_string()),
+        };
+        let (_, model) = manager.select_model(&strategy, "重构整个认证模块的架构");
+        assert_eq!(model, "claude-sonnet-4-20250514");
+    }
+
+    #[test]
+    fn test_select_model_auto_medium() {
+        let manager = create_test_manager();
+        let strategy = ModelSelectionStrategy::Auto {
+            simple_model: Some("deepseek-chat".to_string()),
+            medium_model: Some("gpt-5".to_string()),
+            complex_model: Some("claude-sonnet-4-20250514".to_string()),
+        };
+        let (_, model) = manager.select_model(&strategy, "修复登录页面的按钮样式问题");
+        assert_eq!(model, "gpt-5");
+    }
+
+    #[test]
+    fn test_select_model_auto_fallback_to_default() {
+        let manager = create_test_manager();
+        let strategy = ModelSelectionStrategy::Auto {
+            simple_model: None,
+            medium_model: None,
+            complex_model: None,
+        };
+        let (_, model) = manager.select_model(&strategy, "任意任务");
+        assert_eq!(model, manager.default_model);
+    }
+
+    // ── estimate_complexity 测试 ──
+
+    #[test]
+    fn test_estimate_complexity_simple() {
+        let manager = create_test_manager();
+        assert_eq!(manager.estimate_complexity("查找所有 TODO 注释"), TaskComplexity::Simple);
+        assert_eq!(manager.estimate_complexity("列出项目中的文件"), TaskComplexity::Simple);
+        assert_eq!(manager.estimate_complexity("format the code"), TaskComplexity::Simple);
+    }
+
+    #[test]
+    fn test_estimate_complexity_complex() {
+        let manager = create_test_manager();
+        assert_eq!(manager.estimate_complexity("重构整个认证模块"), TaskComplexity::Complex);
+        assert_eq!(manager.estimate_complexity("设计新的架构方案"), TaskComplexity::Complex);
+        assert_eq!(manager.estimate_complexity("refactor the module"), TaskComplexity::Complex);
+    }
+
+    #[test]
+    fn test_estimate_complexity_medium() {
+        let manager = create_test_manager();
+        assert_eq!(manager.estimate_complexity("修复登录页面的按钮样式问题"), TaskComplexity::Medium);
+        assert_eq!(manager.estimate_complexity("添加一个新的 API 端点"), TaskComplexity::Medium);
     }
 }

@@ -7,12 +7,14 @@ import TitleBar from "./TitleBar";
 import SessionHistory from "./SessionHistory";
 import PluginManager from "./PluginManager";
 import Dashboard from "./Dashboard";
+import Terminal from "./Terminal";
 import type { SessionDetail } from "../types";
 
 // 面板最小宽度
 const MIN_PANEL_WIDTH = 200;
 const FILE_TREE_DEFAULT_WIDTH = 260;
 const CHAT_PANEL_DEFAULT_WIDTH = 360;
+const TERMINAL_DEFAULT_HEIGHT = 200;
 
 // 右侧面板类型
 type RightPanel = "chat" | "sessionHistory" | "pluginManager";
@@ -28,35 +30,51 @@ export default function Layout() {
   const [rightPanel, setRightPanel] = useState<RightPanel>("chat");
   // 仪表盘可见状态
   const [dashboardVisible, setDashboardVisible] = useState(false);
+  // 终端面板状态
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [terminalHeight, setTerminalHeight] = useState(TERMINAL_DEFAULT_HEIGHT);
 
   // 拖拽调整宽度
-  const dragging = useRef<"fileTree" | "chatPanel" | null>(null);
+  const dragging = useRef<"fileTree" | "chatPanel" | "terminal" | null>(null);
   const startX = useRef(0);
+  const startY = useRef(0);
   const startWidth = useRef(0);
+  const startHeight = useRef(0);
 
   const handleMouseDown = useCallback(
-    (panel: "fileTree" | "chatPanel", e: React.MouseEvent) => {
+    (panel: "fileTree" | "chatPanel" | "terminal", e: React.MouseEvent) => {
       e.preventDefault();
       dragging.current = panel;
       startX.current = e.clientX;
-      startWidth.current =
-        panel === "fileTree" ? fileTreeWidth : chatPanelWidth;
-      document.body.style.cursor = "col-resize";
+      startY.current = e.clientY;
+      if (panel === "fileTree") {
+        startWidth.current = fileTreeWidth;
+      } else if (panel === "chatPanel") {
+        startWidth.current = chatPanelWidth;
+      } else {
+        startHeight.current = terminalHeight;
+      }
+      document.body.style.cursor = panel === "terminal" ? "row-resize" : "col-resize";
       document.body.style.userSelect = "none";
     },
-    [fileTreeWidth, chatPanelWidth]
+    [fileTreeWidth, chatPanelWidth, terminalHeight]
   );
 
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
       if (!dragging.current) return;
-      const delta = e.clientX - startX.current;
       if (dragging.current === "fileTree") {
+        const delta = e.clientX - startX.current;
         const newWidth = Math.max(MIN_PANEL_WIDTH, startWidth.current + delta);
         setFileTreeWidth(newWidth);
-      } else {
+      } else if (dragging.current === "chatPanel") {
+        const delta = e.clientX - startX.current;
         const newWidth = Math.max(MIN_PANEL_WIDTH, startWidth.current - delta);
         setChatPanelWidth(newWidth);
+      } else if (dragging.current === "terminal") {
+        const delta = e.clientY - startY.current;
+        const newHeight = Math.max(100, startHeight.current - delta);
+        setTerminalHeight(newHeight);
       }
     };
 
@@ -78,14 +96,11 @@ export default function Layout() {
   const handleToggleRightPanel = useCallback(
     (panel: RightPanel) => {
       if (rightPanelCollapsed) {
-        // 面板已折叠，展开并切换到指定面板
         setRightPanelCollapsed(false);
         setRightPanel(panel);
       } else if (rightPanel === panel) {
-        // 当前已显示该面板，折叠
         setRightPanelCollapsed(true);
       } else {
-        // 切换到其他面板
         setRightPanel(panel);
       }
     },
@@ -95,13 +110,17 @@ export default function Layout() {
   // 会话恢复处理
   const handleSelectSession = useCallback(
     (_session: SessionDetail) => {
-      // 切换到聊天面板并恢复会话
       setRightPanel("chat");
       setRightPanelCollapsed(false);
       // TODO: 将 session.messages 传递给 ChatPanel
     },
     []
   );
+
+  // 切换终端
+  const handleToggleTerminal = useCallback(() => {
+    setTerminalOpen((prev) => !prev);
+  }, []);
 
   // 渲染右侧面板内容
   const renderRightPanel = () => {
@@ -123,7 +142,7 @@ export default function Layout() {
   };
 
   return (
-    <div className="flex flex-col h-screen bg-surface text-gray-200">
+    <div className="flex flex-col h-screen bg-surface text-text">
       {/* 标题栏 */}
       <TitleBar
         onToggleFileTree={() => setFileTreeCollapsed(!fileTreeCollapsed)}
@@ -131,11 +150,13 @@ export default function Layout() {
         onToggleSessionHistory={() => handleToggleRightPanel("sessionHistory")}
         onTogglePluginManager={() => handleToggleRightPanel("pluginManager")}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
+        onToggleTerminal={handleToggleTerminal}
         fileTreeCollapsed={fileTreeCollapsed}
         chatPanelCollapsed={rightPanelCollapsed || rightPanel !== "chat"}
         sessionHistoryActive={!rightPanelCollapsed && rightPanel === "sessionHistory"}
         pluginManagerActive={!rightPanelCollapsed && rightPanel === "pluginManager"}
         dashboardVisible={dashboardVisible}
+        terminalOpen={terminalOpen}
       />
 
       {/* 主体区域 */}
@@ -145,21 +166,40 @@ export default function Layout() {
           <>
             <div
               style={{ width: fileTreeWidth }}
-              className="flex-shrink-0 border-r border-border bg-surface-dark overflow-auto"
+              className="flex-shrink-0 border-r border-border bg-surface-secondary overflow-auto transition-all duration-200"
             >
               <FileTree />
             </div>
             {/* 拖拽分隔条 */}
             <div
-              className="w-1 cursor-col-resize bg-transparent hover:bg-primary-500/30 transition-colors flex-shrink-0"
+              className="w-1.5 cursor-col-resize bg-transparent hover:bg-accent/30 transition-colors flex-shrink-0"
               onMouseDown={(e) => handleMouseDown("fileTree", e)}
             />
           </>
         )}
 
-        {/* 中间区域：编辑器或仪表盘 */}
-        <div className="flex-1 overflow-hidden">
-          {dashboardVisible ? <Dashboard /> : <Editor />}
+        {/* 中间区域：编辑器或仪表盘 + 终端 */}
+        <div className="flex-1 flex flex-col overflow-hidden">
+          <div className="flex-1 overflow-hidden">
+            {dashboardVisible ? <Dashboard /> : <Editor />}
+          </div>
+
+          {/* 底部终端面板 */}
+          {terminalOpen && !dashboardVisible && (
+            <>
+              {/* 终端拖拽分隔条 */}
+              <div
+                className="h-1.5 cursor-row-resize bg-transparent hover:bg-accent/30 transition-colors flex-shrink-0"
+                onMouseDown={(e) => handleMouseDown("terminal", e)}
+              />
+              <div
+                style={{ height: terminalHeight }}
+                className="flex-shrink-0 overflow-hidden transition-all duration-200"
+              >
+                <Terminal onClose={() => setTerminalOpen(false)} />
+              </div>
+            </>
+          )}
         </div>
 
         {/* 右侧面板（仪表盘模式下隐藏） */}
@@ -167,12 +207,12 @@ export default function Layout() {
           <>
             {/* 拖拽分隔条 */}
             <div
-              className="w-1 cursor-col-resize bg-transparent hover:bg-primary-500/30 transition-colors flex-shrink-0"
+              className="w-1.5 cursor-col-resize bg-transparent hover:bg-accent/30 transition-colors flex-shrink-0"
               onMouseDown={(e) => handleMouseDown("chatPanel", e)}
             />
             <div
               style={{ width: chatPanelWidth }}
-              className="flex-shrink-0 border-l border-border bg-surface-dark overflow-hidden flex flex-col"
+              className="flex-shrink-0 border-l border-border bg-surface-secondary overflow-hidden flex flex-col transition-all duration-200"
             >
               {renderRightPanel()}
             </div>
@@ -181,7 +221,10 @@ export default function Layout() {
       </div>
 
       {/* 底部状态栏 */}
-      <StatusBar />
+      <StatusBar
+        terminalOpen={terminalOpen}
+        onToggleTerminal={handleToggleTerminal}
+      />
     </div>
   );
 }

@@ -11,6 +11,9 @@ mod state;
 mod types;
 
 use axum::{routing::delete, routing::get, routing::post, routing::put, Router};
+use axum::middleware::{self, Next};
+use axum::extract::Request;
+use axum::http::StatusCode;
 use cncoder_core::{CnCoderConfig, SessionStore};
 use cncoder_models::router::ModelRouter;
 use cncoder_plugins::runtime::PluginRuntime;
@@ -25,6 +28,36 @@ use tokio::sync::RwLock;
 use axum::http::Method;
 use tower_http::cors::{Any, CorsLayer};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+
+/// API 认证中间件
+///
+/// 如果配置了 `server_api_key`，则检查请求的 Authorization 头。
+/// 未配置时，所有请求直接放行（默认不启用认证）。
+async fn auth_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<axum::response::Response, StatusCode> {
+    // 如果配置了 API Key，则检查认证
+    if let Some(ref api_key) = state.server_api_key {
+        let auth_header = request
+            .headers()
+            .get("Authorization")
+            .and_then(|v| v.to_str().ok());
+
+        match auth_header {
+            Some(header) if header.starts_with("Bearer ") => {
+                let token = &header[7..];
+                if token != api_key {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
+            }
+            _ => return Err(StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    Ok(next.run(request).await)
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -58,6 +91,9 @@ async fn main() -> anyhow::Result<()> {
         plan_mode: config.agent.plan_mode,
         skip_approval: config.agent.auto_approve_low_risk,
         timeout_ms: 30_000,
+        max_file_read_size: 10 * 1024 * 1024,
+        command_timeout_secs: 120,
+        os_sandbox_config: None,
     };
     let executor = Arc::new(ToolExecutor::new(registry, tool_context));
     tracing::info!("工具执行器已初始化");
@@ -82,6 +118,9 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("沙箱守卫已初始化");
 
     // ── 构建应用状态 ──
+    // 从环境变量读取服务器 API Key（可选，设置后启用认证）
+    let server_api_key = std::env::var("CNCODER_SERVER_API_KEY").ok();
+
     let app_state = AppState {
         config: Arc::new(RwLock::new(config)),
         session_store: Arc::new(session_store),
@@ -89,7 +128,14 @@ async fn main() -> anyhow::Result<()> {
         executor,
         plugin_runtime: Arc::new(RwLock::new(plugin_runtime)),
         sandbox_guard: Arc::new(RwLock::new(sandbox_guard)),
+        server_api_key: server_api_key.clone(),
     };
+
+    if server_api_key.is_some() {
+        tracing::info!("服务器认证已启用（Bearer Token 模式）");
+    } else {
+        tracing::warn!("服务器认证未启用，建议设置 CNCODER_SERVER_API_KEY 环境变量");
+    }
 
     // ── CORS 配置 ──
     let cors = CorsLayer::new()
@@ -153,6 +199,7 @@ async fn main() -> anyhow::Result<()> {
             post(handlers::models::switch_model),
         )
         .layer(cors)
+        .layer(middleware::from_fn_with_state(app_state.clone(), auth_middleware))
         .with_state(app_state);
 
     // ── 启动服务 ──

@@ -39,6 +39,10 @@ pub enum ModelError {
     #[error("响应解析失败: {0}")]
     ParseError(String),
 
+    /// 请求构建失败
+    #[error("请求错误: {0}")]
+    RequestError(String),
+
     /// 流式响应错误
     #[error("流式响应错误: {0}")]
     StreamError(String),

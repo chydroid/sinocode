@@ -9,8 +9,9 @@
 // =============================================================================
 
 use crate::error::{CoreError, CoreResult};
-use crate::session::{Session, SessionConfig, SessionStatus};
+use crate::session::{Session, SessionConfig, SessionSnapshot, SessionStatus};
 use chrono::{DateTime, Utc};
+use cncoder_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tracing::{debug, info, warn};
@@ -48,7 +49,6 @@ pub struct SessionMetadata {
 /// 可序列化的会话数据
 ///
 /// 包含会话的完整信息，用于持久化存储和恢复。
-/// messages 字段使用 serde_json::Value 存储，避免对 ChatMessage 的直接依赖。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionData {
     /// 会话 ID
@@ -63,8 +63,14 @@ pub struct SessionData {
     pub status: SessionStatus,
     /// 会话配置
     pub config: SessionConfig,
-    /// 对话消息列表（ChatMessage 的 JSON 序列化形式）
-    pub messages: Vec<serde_json::Value>,
+    /// 对话消息列表
+    pub messages: Vec<ChatMessage>,
+    /// 快照历史（用于 undo/redo）
+    #[serde(default)]
+    pub snapshots: Vec<SessionSnapshot>,
+    /// 当前快照索引
+    #[serde(default)]
+    pub snapshot_index: usize,
 }
 
 // =============================================================================
@@ -144,28 +150,38 @@ impl SessionStore {
     pub async fn save(
         &self,
         session: &Session,
-        messages: &[cncoder_models::types::ChatMessage],
+        messages: &[ChatMessage],
     ) -> CoreResult<()> {
         self.ensure_dir().await?;
 
-        let data = SessionData {
-            id: session.id().to_string(),
-            title: session.title().map(|s| s.to_string()),
-            created_at: session.created_at(),
-            updated_at: session.updated_at(),
-            status: session.status().clone(),
-            config: session.config().clone(),
-            messages: messages
-                .iter()
-                .map(serde_json::to_value)
-                .collect::<Result<Vec<_>, _>>()?,
-        };
+        let mut data = session.to_data();
+        // 使用传入的 messages 覆盖（可能比 session 内部的更新）
+        data.messages = messages.to_vec();
 
         let json = serde_json::to_string_pretty(&data)?;
         let path = self.session_file_path(&session.id().to_string())?;
 
         tokio::fs::write(&path, json).await?;
         debug!("会话已保存: {:?}", path);
+
+        Ok(())
+    }
+
+    /// 直接保存会话数据
+    ///
+    /// 当无法通过 `Session` 对象保存时（例如从 GUI 层没有完整的 Session 实例），
+    /// 可以直接传入 `SessionData` 进行保存。会话数据中的 `id` 字段用于确定文件名。
+    ///
+    /// # 参数
+    /// - `data`: 会话数据
+    pub async fn save_data(&self, data: &SessionData) -> CoreResult<()> {
+        self.ensure_dir().await?;
+
+        let json = serde_json::to_string_pretty(data)?;
+        let path = self.session_file_path(&data.id)?;
+
+        tokio::fs::write(&path, json).await?;
+        debug!("会话数据已保存: {:?}", path);
 
         Ok(())
     }
@@ -344,28 +360,23 @@ impl SessionStore {
         md.push_str(&format!("> 消息数: {}\n\n", data.messages.len()));
 
         // 消息列表
-        for msg_value in &data.messages {
-            let role = msg_value["role"].as_str().unwrap_or("unknown");
-            let content = msg_value["content"].as_str().unwrap_or("");
-
-            let (icon, label) = match role {
+        for msg in &data.messages {
+            let (icon, label) = match msg.role.as_str() {
                 "system" => ("⚙️", "System"),
                 "user" => ("👤", "User"),
                 "assistant" => ("🤖", "Assistant"),
                 "tool" => ("🔧", "Tool"),
-                _ => ("❓", role),
+                _ => ("❓", msg.role.as_str()),
             };
 
             md.push_str(&format!("## {} {}\n\n", icon, label));
-            md.push_str(&format!("{}\n\n", content));
+            md.push_str(&format!("{}\n\n", msg.content));
 
             // 如果有工具调用，也输出
-            if let Some(tool_calls) = msg_value["tool_calls"].as_array() {
+            if let Some(tool_calls) = &msg.tool_calls {
                 for tc in tool_calls {
-                    let name = tc["function"]["name"].as_str().unwrap_or("unknown");
-                    let args = tc["function"]["arguments"].as_str().unwrap_or("{}");
-                    md.push_str(&format!("**调用工具:** `{}`\n", name));
-                    md.push_str(&format!("```json\n{}\n```\n\n", args));
+                    md.push_str(&format!("**调用工具:** `{}`\n", tc.function.name));
+                    md.push_str(&format!("```json\n{}\n```\n\n", tc.function.arguments));
                 }
             }
         }
@@ -580,10 +591,12 @@ mod tests {
             status: SessionStatus::Completed,
             config: SessionConfig::default(),
             messages: vec![
-                serde_json::to_value(ChatMessage::system("系统提示")).unwrap(),
-                serde_json::to_value(ChatMessage::user("你好")).unwrap(),
-                serde_json::to_value(ChatMessage::assistant("你好！")).unwrap(),
+                ChatMessage::system("系统提示"),
+                ChatMessage::user("你好"),
+                ChatMessage::assistant("你好！"),
             ],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -607,6 +620,8 @@ mod tests {
             status: SessionStatus::New,
             config: SessionConfig::default(),
             messages: vec![],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -616,19 +631,6 @@ mod tests {
     /// 测试导出 Markdown - 带工具调用的消息
     #[test]
     fn test_export_markdown_with_tool_calls() {
-        let tool_call_msg = serde_json::json!({
-            "role": "assistant",
-            "content": "让我读取文件",
-            "tool_calls": [{
-                "id": "call_1",
-                "type": "function",
-                "function": {
-                    "name": "read_file",
-                    "arguments": "{\"path\": \"/test.txt\"}"
-                }
-            }]
-        });
-
         let data = SessionData {
             id: "test-id".to_string(),
             title: Some("工具调用测试".to_string()),
@@ -636,7 +638,20 @@ mod tests {
             updated_at: Utc::now(),
             status: SessionStatus::Running,
             config: SessionConfig::default(),
-            messages: vec![tool_call_msg],
+            messages: vec![
+                ChatMessage::assistant_with_tools("让我读取文件", vec![
+                    cncoder_models::types::ToolCall {
+                        id: "call_1".to_string(),
+                        call_type: "function".to_string(),
+                        function: cncoder_models::types::FunctionCall {
+                            name: "read_file".to_string(),
+                            arguments: "{\"path\": \"/test.txt\"}".to_string(),
+                        },
+                    },
+                ]),
+            ],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -655,8 +670,10 @@ mod tests {
             status: SessionStatus::Completed,
             config: SessionConfig::default(),
             messages: vec![
-                serde_json::to_value(ChatMessage::user("你好")).unwrap(),
+                ChatMessage::user("你好"),
             ],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
         };
 
         let json = SessionStore::export_json(&data).unwrap();
@@ -679,9 +696,11 @@ mod tests {
             status: SessionStatus::WaitingForUser,
             config: SessionConfig::default(),
             messages: vec![
-                serde_json::to_value(ChatMessage::user("测试消息")).unwrap(),
-                serde_json::to_value(ChatMessage::assistant("回复消息")).unwrap(),
+                ChatMessage::user("测试消息"),
+                ChatMessage::assistant("回复消息"),
             ],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -704,10 +723,12 @@ mod tests {
             status: SessionStatus::Running,
             config: SessionConfig::default(),
             messages: vec![
-                serde_json::to_value(ChatMessage::user("消息1")).unwrap(),
-                serde_json::to_value(ChatMessage::assistant("消息2")).unwrap(),
-                serde_json::to_value(ChatMessage::user("消息3")).unwrap(),
+                ChatMessage::user("消息1"),
+                ChatMessage::assistant("消息2"),
+                ChatMessage::user("消息3"),
             ],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
         };
 
         let json = serde_json::to_string(&data).unwrap();

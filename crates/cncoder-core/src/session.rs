@@ -11,7 +11,9 @@
 use crate::agent::{AgentLoop, AgentLoopConfig, AgentState};
 use crate::context::{ContextManager, TokenBudget};
 use crate::error::{CoreError, CoreResult};
+use crate::session_store::SessionData;
 use cncoder_models::provider::ModelProvider;
+use cncoder_models::types::ChatMessage;
 use cncoder_tools::executor::ToolExecutor;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -149,6 +151,10 @@ pub struct SessionSnapshot {
 
     /// 最后用户输入
     pub last_user_input: Option<String>,
+
+    /// 对话消息列表（用于 undo/redo 恢复）
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
 }
 
 // =============================================================================
@@ -187,6 +193,9 @@ pub struct Session {
 
     /// 标题（从第一条用户消息提取）
     title: Option<String>,
+
+    /// 对话消息历史
+    messages: Vec<ChatMessage>,
 
     /// 快照历史，用于 undo/redo
     snapshots: Vec<SessionSnapshot>,
@@ -228,6 +237,7 @@ impl Session {
                 (context_window as f64 * 0.75) as usize,
             ),
             title: None,
+            messages: Vec::new(),
             snapshots: Vec::new(),
             snapshot_index: 0,
         }
@@ -294,6 +304,22 @@ impl Session {
         self.touch();
     }
 
+    /// 获取对话消息历史
+    pub fn messages(&self) -> &[ChatMessage] {
+        &self.messages
+    }
+
+    /// 获取对话消息历史的可变引用
+    pub fn messages_mut(&mut self) -> &mut Vec<ChatMessage> {
+        &mut self.messages
+    }
+
+    /// 设置对话消息历史
+    pub fn set_messages(&mut self, messages: Vec<ChatMessage>) {
+        self.messages = messages;
+        self.touch();
+    }
+
     /// 更新最后修改时间
     fn touch(&mut self) {
         self.updated_at = Utc::now();
@@ -317,12 +343,12 @@ impl Session {
     /// 创建当前状态的快照
     ///
     /// 快照用于 undo/redo 和会话分支。
+    /// 保存当前对话消息历史，以便 undo/redo 时恢复。
     pub fn create_snapshot(&mut self) -> SessionSnapshot {
         let snapshot = SessionSnapshot {
             id: Uuid::new_v4(),
             created_at: Utc::now(),
             agent_state: self.agent_loop.state(),
-            // TODO: 保存完整的上下文状态
             context_summary: format!(
                 "{} tokens, {} messages",
                 self.context.token_usage(),
@@ -330,6 +356,7 @@ impl Session {
             ),
             user_messages: Vec::new(),
             last_user_input: None,
+            messages: self.messages.clone(),
         };
 
         self.snapshots.push(snapshot.clone());
@@ -349,7 +376,8 @@ impl Session {
             return Err(CoreError::SessionError("已经没有更早的快照可以撤销".to_string()));
         }
         self.snapshot_index -= 1;
-        // TODO: 恢复快照状态
+        let snapshot = &self.snapshots[self.snapshot_index];
+        self.messages = snapshot.messages.clone();
         self.touch();
         Ok(())
     }
@@ -364,7 +392,8 @@ impl Session {
             return Err(CoreError::SessionError("已经是最新的快照，无法重做".to_string()));
         }
         self.snapshot_index += 1;
-        // TODO: 恢复快照状态
+        let snapshot = &self.snapshots[self.snapshot_index];
+        self.messages = snapshot.messages.clone();
         self.touch();
         Ok(())
     }
@@ -390,14 +419,71 @@ impl Session {
     }
 
     /// 将会话序列化为 JSON 用于持久化
+    ///
+    /// 使用 SessionData 作为中间格式，只序列化可恢复的数据。
     pub fn to_json(&self) -> CoreResult<String> {
-        serde_json::to_string(self).map_err(CoreError::SerializationError)
+        let data = self.to_data();
+        serde_json::to_string_pretty(&data).map_err(CoreError::SerializationError)
     }
 
-    /// 从 JSON 反序列化恢复会话
-    pub fn from_json(json: &str) -> CoreResult<Self> {
-        let session: Session = serde_json::from_str(json)?;
-        Ok(session)
+    /// 从 SessionData 恢复会话
+    ///
+    /// 需要提供 provider 和 executor 来重建 AgentLoop。
+    pub fn from_data(
+        data: SessionData,
+        provider: Arc<dyn ModelProvider>,
+        executor: Arc<ToolExecutor>,
+    ) -> Self {
+        let mut config = SessionConfig::default();
+        config.agent_config = data.config.agent_config.clone();
+        config.context_window = data.config.context_window;
+        config.plan_mode = data.config.plan_mode;
+        config.auto_approve_low_risk = data.config.auto_approve_low_risk;
+        config.root_path = data.config.root_path.clone();
+        config.working_dir = data.config.working_dir.clone();
+        config.persist = data.config.persist;
+
+        let agent_config = data.config.agent_config.clone();
+        let context_window = data.config.context_window;
+
+        // 解析 SessionId
+        let id = uuid::Uuid::parse_str(&data.id)
+            .map(SessionId)
+            .unwrap_or_else(|_| SessionId::new());
+
+        Self {
+            id,
+            created_at: data.created_at,
+            updated_at: data.updated_at,
+            status: data.status,
+            config,
+            agent_loop: AgentLoop::new(agent_config, provider, executor),
+            context: ContextManager::new(
+                TokenBudget::new(context_window),
+                (context_window as f64 * 0.75) as usize,
+            ),
+            title: data.title,
+            messages: data.messages,
+            snapshots: data.snapshots,
+            snapshot_index: data.snapshot_index,
+        }
+    }
+
+    /// 导出为 SessionData
+    ///
+    /// 将 Session 转为可序列化的 SessionData，用于持久化存储。
+    pub fn to_data(&self) -> SessionData {
+        SessionData {
+            id: self.id.to_string(),
+            title: self.title.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            status: self.status.clone(),
+            config: self.config.clone(),
+            messages: self.messages.clone(),
+            snapshots: self.snapshots.clone(),
+            snapshot_index: self.snapshot_index,
+        }
     }
 }
 
@@ -416,6 +502,7 @@ impl Serialize for Session {
             config: &'a SessionConfig,
             agent_state: AgentState,
             title: &'a Option<String>,
+            messages: &'a Vec<ChatMessage>,
             snapshots: &'a Vec<SessionSnapshot>,
             snapshot_index: usize,
         }
@@ -428,6 +515,7 @@ impl Serialize for Session {
             config: &self.config,
             agent_state: self.agent_loop.state(),
             title: &self.title,
+            messages: &self.messages,
             snapshots: &self.snapshots,
             snapshot_index: self.snapshot_index,
         };
@@ -450,17 +538,21 @@ impl<'de> Deserialize<'de> for Session {
             config: SessionConfig,
             agent_state: AgentState,
             title: Option<String>,
+            #[serde(default)]
+            messages: Vec<ChatMessage>,
+            #[serde(default)]
             snapshots: Vec<SessionSnapshot>,
+            #[serde(default)]
             snapshot_index: usize,
         }
 
         // Session 反序列化需要 provider 和 executor，
         // 但它们无法从 JSON 中恢复。这是一个已知的架构限制。
-        // TODO: 重构 Session 使其可以在反序列化后重新绑定 provider/executor
+        // 请使用 Session::from_data() 方法恢复会话。
         let _data = SessionDeserialize::deserialize(deserializer)?;
 
         Err(serde::de::Error::custom(
-            "Session 反序列化需要 provider 和 executor，请使用 SessionManager 恢复会话",
+            "Session 反序列化需要 provider 和 executor，请使用 Session::from_data() 恢复会话",
         ))
     }
 }

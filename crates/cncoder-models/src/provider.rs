@@ -13,8 +13,13 @@
 use crate::error::{ModelError, ModelResult};
 use crate::types::*;
 use async_trait::async_trait;
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 
 // =============================================================================
 // 模型提供商类型
@@ -36,7 +41,9 @@ pub enum ProviderType {
     /// 通义千问 API
     Qwen,
     /// 智谱 GLM API
-    ZhipuGLM,
+    Zhipu,
+    /// 文心一言 API
+    Wenxin,
     /// 自定义兼容 OpenAI 格式的 API
     Custom(String),
 }
@@ -56,6 +63,10 @@ pub struct ProviderConfig {
 
     /// API Key
     pub api_key: Option<String>,
+
+    /// Secret Key（文心一言需要）
+    #[serde(default)]
+    pub secret_key: Option<String>,
 
     /// 默认模型名称
     pub default_model: String,
@@ -92,6 +103,7 @@ impl ProviderConfig {
             provider_type: ProviderType::OpenAI,
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: Some(api_key.into()),
+            secret_key: None,
             default_model: "gpt-5".to_string(),
             available_models: vec![
                 "gpt-5".to_string(),
@@ -116,6 +128,7 @@ impl ProviderConfig {
             provider_type: ProviderType::Anthropic,
             base_url: "https://api.anthropic.com/v1".to_string(),
             api_key: Some(api_key.into()),
+            secret_key: None,
             default_model: "claude-sonnet-4-20250514".to_string(),
             available_models: vec![
                 "claude-opus-4-20250514".to_string(),
@@ -139,6 +152,7 @@ impl ProviderConfig {
             provider_type: ProviderType::Ollama,
             base_url: "http://localhost:11434/v1".to_string(),
             api_key: None,
+            secret_key: None,
             default_model: model.clone(),
             available_models: vec![model],
             max_context_window: 128_000,
@@ -150,6 +164,189 @@ impl ProviderConfig {
             extra: HashMap::new(),
         }
     }
+
+    /// 创建 DeepSeek 配置
+    ///
+    /// DeepSeek API 兼容 OpenAI 格式，base_url 为 https://api.deepseek.com
+    pub fn deepseek(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::DeepSeek,
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "deepseek-chat".to_string(),
+            available_models: vec![
+                "deepseek-chat".to_string(),
+                "deepseek-reasoner".to_string(),
+            ],
+            max_context_window: 128_000,
+            max_output_tokens: 8_192,
+            supports_tools: true,
+            supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// 创建通义千问配置
+    ///
+    /// 通过 DashScope API 访问，兼容 OpenAI 格式
+    pub fn qwen(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Qwen,
+            base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "qwen-plus".to_string(),
+            available_models: vec![
+                "qwen-turbo".to_string(),
+                "qwen-plus".to_string(),
+                "qwen-max".to_string(),
+                "qwen-coder-plus".to_string(),
+            ],
+            max_context_window: 128_000,
+            max_output_tokens: 8_192,
+            supports_tools: true,
+            supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// 创建智谱 GLM 配置
+    ///
+    /// 兼容 OpenAI 格式
+    pub fn zhipu(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Zhipu,
+            base_url: "https://open.bigmodel.cn/api/paas/v4".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "glm-4-plus".to_string(),
+            available_models: vec![
+                "glm-4-plus".to_string(),
+                "glm-4-flash".to_string(),
+                "codegeex-4".to_string(),
+            ],
+            max_context_window: 128_000,
+            max_output_tokens: 4_096,
+            supports_tools: true,
+            supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// 创建文心一言配置
+    ///
+    /// 使用百度 API，需要 api_key 和 secret_key
+    pub fn wenxin(api_key: impl Into<String>, secret_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Wenxin,
+            base_url: "https://aip.baidubce.com".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: Some(secret_key.into()),
+            default_model: "ernie-4.0-8k".to_string(),
+            available_models: vec![
+                "ernie-4.0-8k".to_string(),
+                "ernie-4.0-turbo-8k".to_string(),
+                "ernie-speed-128k".to_string(),
+            ],
+            max_context_window: 128_000,
+            max_output_tokens: 4_096,
+            supports_tools: true,
+            supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+}
+
+// =============================================================================
+// SSE 流解析辅助函数
+// =============================================================================
+
+/// 从缓冲区中提取下一个完整的 SSE 事件
+///
+/// SSE 事件以空行（\n\n）分隔。此函数查找事件边界，
+/// 提取事件文本并从缓冲区中移除已处理的部分。
+fn extract_sse_event(buffer: &mut String) -> Option<String> {
+    let boundary = buffer.find("\n\n")?;
+    let event_end = boundary + 2;
+    let event_text = buffer[..boundary].to_string();
+    buffer.drain(..event_end);
+    Some(event_text)
+}
+
+// =============================================================================
+// 带重试的 HTTP 请求
+// =============================================================================
+
+/// 默认最大重试次数
+const DEFAULT_MAX_RETRIES: u32 = 3;
+
+/// 带重试的 HTTP 请求
+///
+/// 对 429 限流和 5xx 服务器错误使用指数退避重试，
+/// 4xx 客户端错误（除 429 外）不重试。
+async fn request_with_retry(
+    _client: &reqwest::Client,
+    request_builder: reqwest::RequestBuilder,
+    max_retries: u32,
+) -> ModelResult<reqwest::Response> {
+    let mut last_error = None;
+    for attempt in 0..=max_retries {
+        let request = request_builder
+            .try_clone()
+            .ok_or_else(|| ModelError::RequestError("无法克隆请求".to_string()))?;
+
+        match request.send().await {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    return Ok(response);
+                }
+                // 429 限流或 5xx 服务器错误，重试
+                if status.as_u16() == 429 || status.is_server_error() {
+                    let delay = std::time::Duration::from_millis(1000 * 2u64.pow(attempt));
+                    tracing::warn!(
+                        "HTTP {} (重试 {}/{}, 等待 {:?})",
+                        status, attempt, max_retries, delay
+                    );
+                    tokio::time::sleep(delay).await;
+                    last_error = Some(ModelError::ApiError(format!(
+                        "HTTP {} (重试 {}/{})",
+                        status, attempt, max_retries
+                    )));
+                    continue;
+                }
+                // 4xx 客户端错误，不重试
+                return Err(ModelError::ApiError(format!(
+                    "HTTP {}: {}",
+                    status,
+                    response.text().await.unwrap_or_default()
+                )));
+            }
+            Err(e) => {
+                if attempt < max_retries {
+                    let delay = std::time::Duration::from_millis(500 * 2u64.pow(attempt));
+                    tracing::warn!(
+                        "请求失败: {} (重试 {}/{}, 等待 {:?})",
+                        e, attempt, max_retries, delay
+                    );
+                    tokio::time::sleep(delay).await;
+                    last_error = Some(ModelError::RequestError(e.to_string()));
+                    continue;
+                }
+                return Err(ModelError::RequestError(e.to_string()));
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| ModelError::RequestError("重试次数耗尽".to_string())))
 }
 
 // =============================================================================
@@ -274,35 +471,36 @@ impl ModelProvider for OpenAiProvider {
     async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
         let url = format!("{}/chat/completions", self.config.base_url);
 
-        // 构建请求体
-        let body = serde_json::json!({
+        // 条件性构建请求体，避免包含 null 字段
+        let mut body = serde_json::json!({
             "model": request.model,
             "messages": request.messages,
-            "tools": request.tools,
-            "tool_choice": request.tool_choice,
-            "max_tokens": request.max_tokens,
-            "temperature": request.temperature,
             "stream": false,
         });
 
+        if let Some(ref tools) = request.tools {
+            if !tools.is_empty() {
+                body["tools"] = serde_json::json!(tools);
+            }
+        }
+        if let Some(ref tc) = request.tool_choice {
+            body["tool_choice"] = tc.to_api_value();
+        }
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(temperature);
+        }
+
         tracing::debug!("OpenAI API 请求: {} ({} 条消息)", request.model, request.messages.len());
 
-        let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(ModelError::HttpError)?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(ModelError::ApiError(format!(
-                "OpenAI API 返回错误 ({}): {}",
-                status, error_text
-            )));
-        }
+        let response = request_with_retry(
+            &self.client,
+            self.client.post(&url).json(&body),
+            DEFAULT_MAX_RETRIES,
+        )
+        .await?;
 
         let chat_response: ChatResponse = response.json().await.map_err(ModelError::HttpError)?;
         Ok(chat_response)
@@ -315,51 +513,44 @@ impl ModelProvider for OpenAiProvider {
     {
         let url = format!("{}/chat/completions", self.config.base_url);
 
-        let mut stream_request = request;
-        stream_request.stream = Some(true);
+        // 条件性构建请求体，避免包含 null 字段
+        let mut body = serde_json::json!({
+            "model": request.model,
+            "messages": request.messages,
+            "stream": true,
+        });
 
-        let response = self
-            .client
-            .post(&url)
-            .json(&stream_request)
-            .send()
-            .await
-            .map_err(ModelError::HttpError)?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(ModelError::ApiError(format!(
-                "OpenAI 流式 API 返回错误 ({}): {}",
-                status, error_text
-            )));
+        if let Some(ref tools) = request.tools {
+            if !tools.is_empty() {
+                body["tools"] = serde_json::json!(tools);
+            }
+        }
+        if let Some(ref tc) = request.tool_choice {
+            body["tool_choice"] = tc.to_api_value();
+        }
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(temperature);
         }
 
-        // 将响应流转换为 ChatStreamChunk 流
-        use futures::StreamExt;
-        let stream = response
-            .bytes_stream()
-            .map(|result| match result {
-                Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes).to_string();
-                    // 解析 SSE 格式
-                    for line in text.lines() {
-                        if let Some(data) = line.strip_prefix("data: ") {
-                            if data == "[DONE]" {
-                                continue;
-                            }
-                            if let Ok(chunk) = serde_json::from_str::<ChatStreamChunk>(data) {
-                                return Ok(chunk);
-                            }
-                        }
-                    }
-                    Err(ModelError::StreamError("无法解析流式响应".to_string()))
-                }
-                Err(e) => Err(ModelError::HttpError(e)),
-            })
-            .boxed();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(300), // 流式推理 5 分钟超时
+            request_with_retry(
+                &self.client,
+                self.client.post(&url).json(&body),
+                DEFAULT_MAX_RETRIES,
+            ),
+        )
+        .await
+        .map_err(|_| ModelError::TimeoutError("流式推理超时（5分钟）".to_string()))??;
 
-        Ok(Box::new(stream))
+        // 使用带行缓冲的 SSE 流解析器，解决 TCP 分包问题
+        let byte_stream = response.bytes_stream().boxed();
+        let sse_stream = OpenAiSseStream::new(byte_stream);
+
+        Ok(Box::new(sse_stream))
     }
 
     fn provider_type(&self) -> ProviderType {
@@ -368,6 +559,90 @@ impl ModelProvider for OpenAiProvider {
 
     fn config(&self) -> &ProviderConfig {
         &self.config
+    }
+}
+
+// =============================================================================
+// OpenAI SSE 流解析器（带行缓冲）
+// =============================================================================
+
+/// OpenAI SSE 流解析器，带行缓冲
+///
+/// 解决 TCP 分包导致 SSE 事件被截断的问题。
+/// 通过缓冲区累积数据，只在收到完整 SSE 事件时才解析。
+pub struct OpenAiSseStream {
+    /// 底层字节流
+    stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    /// 行缓冲区
+    buffer: String,
+    /// 是否完成
+    done: bool,
+}
+
+impl OpenAiSseStream {
+    /// 创建新的 OpenAI SSE 流解析器
+    pub fn new(
+        stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    ) -> Self {
+        Self {
+            stream,
+            buffer: String::new(),
+            done: false,
+        }
+    }
+}
+
+impl Stream for OpenAiSseStream {
+    type Item = ModelResult<ChatStreamChunk>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        loop {
+            if this.done {
+                return Poll::Ready(None);
+            }
+
+            // 尝试从缓冲区提取完整的 SSE 事件
+            if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+                // 解析 SSE 事件中的 data 行
+                for line in event_text.lines() {
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        let data = data.trim();
+                        if data == "[DONE]" {
+                            this.done = true;
+                            return Poll::Ready(None);
+                        }
+                        if let Ok(chunk) = serde_json::from_str::<ChatStreamChunk>(data) {
+                            return Poll::Ready(Some(Ok(chunk)));
+                        }
+                        // 解析失败，跳过此行继续
+                    }
+                }
+                // 没有有效的 data 行，继续提取下一个事件
+                continue;
+            }
+
+            // 缓冲区中没有完整事件，从底层流读取更多数据
+            match this.stream.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    // 统一换行符，简化后续解析
+                    this.buffer.push_str(&text.replace("\r\n", "\n"));
+                    continue;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Some(Err(ModelError::HttpError(e))));
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => {
+                    return Poll::Pending;
+                }
+            }
+        }
     }
 }
 
@@ -427,6 +702,95 @@ impl AnthropicProvider {
             })
             .collect()
     }
+
+    /// 将通用消息格式转换为 Anthropic API 格式
+    ///
+    /// Anthropic API 的消息格式与 OpenAI 不同：
+    /// - system 消息需要从 messages 中提取，放入请求体的 system 字段
+    /// - assistant 消息包含 tool_calls 时，需要使用 content blocks 数组格式
+    /// - tool 角色消息需要转换为 user 角色的 tool_result 格式
+    /// - 连续的 tool 消息需要合并到同一个 user 消息中
+    fn convert_messages(&self, messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+        let mut result = Vec::new();
+        for m in messages {
+            match m.role.as_str() {
+                "system" => {
+                    result.push(serde_json::json!({
+                        "role": "system",
+                        "content": m.content,
+                    }));
+                }
+                "user" => {
+                    result.push(serde_json::json!({
+                        "role": "user",
+                        "content": m.content,
+                    }));
+                }
+                "assistant" => {
+                    if let Some(tool_calls) = &m.tool_calls {
+                        // 有工具调用时，使用 content blocks 数组格式
+                        let mut content_blocks = Vec::new();
+                        // 保留文本内容
+                        if !m.content.is_empty() {
+                            content_blocks.push(serde_json::json!({
+                                "type": "text",
+                                "text": m.content,
+                            }));
+                        }
+                        // 添加 tool_use 块
+                        for tc in tool_calls {
+                            let input: serde_json::Value = serde_json::from_str(&tc.function.arguments)
+                                .unwrap_or(serde_json::Value::Null);
+                            content_blocks.push(serde_json::json!({
+                                "type": "tool_use",
+                                "id": tc.id,
+                                "name": tc.function.name,
+                                "input": input,
+                            }));
+                        }
+                        result.push(serde_json::json!({
+                            "role": "assistant",
+                            "content": content_blocks,
+                        }));
+                    } else {
+                        // 无工具调用时，使用字符串格式
+                        result.push(serde_json::json!({
+                            "role": "assistant",
+                            "content": m.content,
+                        }));
+                    }
+                }
+                "tool" => {
+                    // 转换为 Anthropic 的 tool_result 格式
+                    let tool_result_block = serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+                        "content": m.content,
+                    });
+
+                    // 检查前一条消息是否也是 tool 转换的 user 消息，如果是则合并
+                    if let Some(last) = result.last_mut() {
+                        if last["role"].as_str() == Some("user") && last["content"].is_array() {
+                            if let Some(arr) = last["content"].as_array() {
+                                if arr.iter().any(|b| b["type"].as_str() == Some("tool_result")) {
+                                    last["content"].as_array_mut().unwrap().push(tool_result_block);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    // 新建 user 消息
+                    result.push(serde_json::json!({
+                        "role": "user",
+                        "content": [tool_result_block],
+                    }));
+                }
+                _ => {}
+            }
+        }
+        result
+    }
 }
 
 #[async_trait]
@@ -434,43 +798,22 @@ impl ModelProvider for AnthropicProvider {
     async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
         let url = format!("{}/messages", self.config.base_url);
 
+        // 使用 convert_messages 转换消息格式
+        let mut messages = self.convert_messages(&request.messages);
+
         // 提取 system 消息
-        let system_messages: Vec<String> = request
-            .messages
-            .iter()
-            .filter(|m| m.role == "system")
-            .map(|m| m.content.clone())
-            .collect();
-
-        let system_prompt = if system_messages.is_empty() {
-            None
-        } else {
-            Some(system_messages.join("\n\n"))
+        let system_prompt = {
+            let system_parts: Vec<String> = messages.iter()
+                .filter(|m| m["role"].as_str() == Some("system"))
+                .map(|m| m["content"].as_str().unwrap_or("").to_string())
+                .collect();
+            if system_parts.is_empty() {
+                None
+            } else {
+                Some(system_parts.join("\n\n"))
+            }
         };
-
-        // 提取非 system 消息
-        let messages: Vec<serde_json::Value> = request
-            .messages
-            .iter()
-            .filter(|m| m.role != "system")
-            .map(|m| {
-                let mut msg = serde_json::json!({
-                    "role": m.role,
-                    "content": m.content,
-                });
-                if let Some(ref tool_calls) = m.tool_calls {
-                    msg["content"] = serde_json::json!(
-                        tool_calls.iter().map(|tc| serde_json::json!({
-                            "type": "tool_use",
-                            "id": tc.id,
-                            "name": tc.function.name,
-                            "input": serde_json::from_str::<serde_json::Value>(&tc.function.arguments).unwrap_or_default(),
-                        })).collect::<Vec<_>>()
-                    );
-                }
-                msg
-            })
-            .collect();
+        messages.retain(|m| m["role"].as_str() != Some("system"));
 
         // 构建 Anthropic 请求体
         let mut body = serde_json::json!({
@@ -505,22 +848,12 @@ impl ModelProvider for AnthropicProvider {
 
         tracing::debug!("Anthropic API 请求: {} ({} 条消息)", request.model, request.messages.len());
 
-        let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(ModelError::HttpError)?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(ModelError::ApiError(format!(
-                "Anthropic API 返回错误 ({}): {}",
-                status, error_text
-            )));
-        }
+        let response = request_with_retry(
+            &self.client,
+            self.client.post(&url).json(&body),
+            DEFAULT_MAX_RETRIES,
+        )
+        .await?;
 
         // 解析 Anthropic 响应并转换为统一格式
         let anthropic_response: serde_json::Value =
@@ -555,18 +888,44 @@ impl ModelProvider for AnthropicProvider {
             })
             .unwrap_or_default();
 
+        // 提取 tool_use 类型的 content block，转换为 ToolCall 列表
+        let tool_calls: Vec<crate::types::ToolCall> = anthropic_response["content"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|block| block["type"] == "tool_use")
+                    .map(|block| crate::types::ToolCall {
+                        id: block["id"].as_str().unwrap_or("").to_string(),
+                        call_type: "function".to_string(),
+                        function: crate::types::FunctionCall {
+                            name: block["name"].as_str().unwrap_or("").to_string(),
+                            arguments: serde_json::to_string(&block["input"])
+                                .unwrap_or_else(|_| "{}".to_string()),
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let usage = anthropic_response["usage"].clone();
         let response_id = anthropic_response["id"]
             .as_str()
             .unwrap_or("unknown")
             .to_string();
 
+        // 构建 assistant 消息：如果有 tool_calls 则附带
+        let assistant_message = if tool_calls.is_empty() {
+            ChatMessage::assistant(content)
+        } else {
+            ChatMessage::assistant_with_tools(content, tool_calls)
+        };
+
         Ok(ChatResponse {
             id: response_id,
             model: request.model,
             choices: vec![Choice {
                 index: 0,
-                message: ChatMessage::assistant(content),
+                message: assistant_message,
                 finish_reason: anthropic_response["stop_reason"]
                     .as_str()
                     .unwrap_or("stop")
@@ -589,6 +948,707 @@ impl ModelProvider for AnthropicProvider {
 
     fn config(&self) -> &ProviderConfig {
         &self.config
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let url = format!("{}/messages", self.config.base_url);
+
+        // 转换消息格式
+        let mut messages = self.convert_messages(&request.messages);
+
+        // 提取 system 消息
+        let system = {
+            let system_parts: Vec<String> = messages.iter()
+                .filter(|m| m["role"].as_str() == Some("system"))
+                .map(|m| m["content"].as_str().unwrap_or("").to_string())
+                .collect();
+            system_parts.join("\n\n")
+        };
+        messages.retain(|m| m["role"].as_str() != Some("system"));
+
+        // 构建请求体
+        let mut body = serde_json::json!({
+            "model": request.model,
+            "messages": messages,
+            "stream": true,
+            "max_tokens": request.max_tokens.unwrap_or(4096),
+        });
+
+        if !system.is_empty() {
+            body["system"] = serde_json::json!(system);
+        }
+
+        if let Some(ref tools) = request.tools {
+            if !tools.is_empty() {
+                body["tools"] = serde_json::json!(Self::convert_tools(tools));
+            }
+        }
+
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(temperature);
+        }
+
+        // 扩展思考
+        if let Some(ref thinking_config) = request.extended_thinking {
+            if thinking_config.enabled {
+                let budget = thinking_config.budget_tokens
+                    .unwrap_or_else(|| ExtendedThinkingConfig::default_budget_for_level(&thinking_config.effort_level));
+                body["thinking"] = serde_json::json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                });
+            }
+        }
+
+        tracing::debug!("Anthropic 流式 API 请求: {} ({} 条消息)", request.model, request.messages.len());
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(300), // 流式推理 5 分钟超时
+            request_with_retry(
+                &self.client,
+                self.client.post(&url).json(&body),
+                DEFAULT_MAX_RETRIES,
+            ),
+        )
+        .await
+        .map_err(|_| ModelError::TimeoutError("流式推理超时（5分钟）".to_string()))??;
+
+        // 使用带行缓冲的 SSE 流解析器
+        let byte_stream = response.bytes_stream().boxed();
+        let sse_stream = AnthropicSseStream::new(byte_stream);
+
+        Ok(Box::new(sse_stream))
+    }
+}
+
+// =============================================================================
+// Anthropic SSE 流解析器（带行缓冲）
+// =============================================================================
+
+/// Anthropic SSE 流解析器，带行缓冲
+///
+/// 解析 Anthropic 的 SSE 事件格式，支持以下事件类型：
+/// - `message_start` → 初始化消息（提取 id 和 model）
+/// - `content_block_start` → 新内容块开始（tool_use 块产生 ToolCallDelta）
+/// - `content_block_delta` → 内容增量（text_delta / input_json_delta / thinking_delta）
+/// - `content_block_stop` → 内容块结束
+/// - `message_delta` → 消息级增量（stop_reason）
+/// - `message_stop` → 消息结束
+pub struct AnthropicSseStream {
+    /// 底层字节流
+    stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    /// 行缓冲区
+    buffer: String,
+    /// 消息 ID（从 message_start 事件中提取）
+    message_id: String,
+    /// 模型名称（从 message_start 事件中提取）
+    model: String,
+    /// 是否完成
+    done: bool,
+}
+
+impl AnthropicSseStream {
+    /// 创建新的 Anthropic SSE 流解析器
+    pub fn new(
+        stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    ) -> Self {
+        Self {
+            stream,
+            buffer: String::new(),
+            message_id: String::new(),
+            model: String::new(),
+            done: false,
+        }
+    }
+
+    /// 解析 Anthropic SSE 事件并转换为 ChatStreamChunk
+    fn parse_event(&mut self, event_type: &str, data: &str) -> Option<ModelResult<ChatStreamChunk>> {
+        let parsed: serde_json::Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(ModelError::ParseError(format!("解析 Anthropic SSE 事件失败: {}", e)))),
+        };
+
+        match event_type {
+            "message_start" => {
+                // 提取消息 ID 和模型名称
+                if let Some(msg) = parsed["message"].as_object() {
+                    self.message_id = msg["id"].as_str().unwrap_or("").to_string();
+                    self.model = msg["model"].as_str().unwrap_or("").to_string();
+                }
+                // message_start 不产生输出块
+                None
+            }
+            "content_block_start" => {
+                let index = parsed["index"].as_u64().unwrap_or(0) as u32;
+                let block_type = parsed["content_block"]["type"].as_str().unwrap_or("");
+
+                match block_type {
+                    "tool_use" => {
+                        let id = parsed["content_block"]["id"].as_str().unwrap_or("").to_string();
+                        let name = parsed["content_block"]["name"].as_str().unwrap_or("").to_string();
+                        Some(Ok(ChatStreamChunk {
+                            id: self.message_id.clone(),
+                            model: self.model.clone(),
+                            choices: vec![StreamChoice {
+                                index: 0,
+                                delta: DeltaMessage {
+                                    content: None,
+                                    tool_calls: Some(vec![ToolCallDelta {
+                                        index,
+                                        id: Some(id),
+                                        name: Some(name),
+                                        arguments: None,
+                                    }]),
+                                    thinking: None,
+                                },
+                                finish_reason: None,
+                            }],
+                        }))
+                    }
+                    // thinking 和 text 块的开始不需要输出
+                    _ => None,
+                }
+            }
+            "content_block_delta" => {
+                let index = parsed["index"].as_u64().unwrap_or(0) as u32;
+                let delta_type = parsed["delta"]["type"].as_str().unwrap_or("");
+
+                match delta_type {
+                    "text_delta" => {
+                        let text = parsed["delta"]["text"].as_str().unwrap_or("").to_string();
+                        Some(Ok(ChatStreamChunk {
+                            id: self.message_id.clone(),
+                            model: self.model.clone(),
+                            choices: vec![StreamChoice {
+                                index: 0,
+                                delta: DeltaMessage {
+                                    content: Some(text),
+                                    tool_calls: None,
+                                    thinking: None,
+                                },
+                                finish_reason: None,
+                            }],
+                        }))
+                    }
+                    "input_json_delta" => {
+                        let partial_json = parsed["delta"]["partial_json"].as_str().unwrap_or("").to_string();
+                        Some(Ok(ChatStreamChunk {
+                            id: self.message_id.clone(),
+                            model: self.model.clone(),
+                            choices: vec![StreamChoice {
+                                index: 0,
+                                delta: DeltaMessage {
+                                    content: None,
+                                    tool_calls: Some(vec![ToolCallDelta {
+                                        index,
+                                        id: None,
+                                        name: None,
+                                        arguments: Some(partial_json),
+                                    }]),
+                                    thinking: None,
+                                },
+                                finish_reason: None,
+                            }],
+                        }))
+                    }
+                    "thinking_delta" => {
+                        let thinking = parsed["delta"]["thinking"].as_str().unwrap_or("").to_string();
+                        Some(Ok(ChatStreamChunk {
+                            id: self.message_id.clone(),
+                            model: self.model.clone(),
+                            choices: vec![StreamChoice {
+                                index: 0,
+                                delta: DeltaMessage {
+                                    content: None,
+                                    tool_calls: None,
+                                    thinking: Some(thinking),
+                                },
+                                finish_reason: None,
+                            }],
+                        }))
+                    }
+                    _ => None,
+                }
+            }
+            "message_delta" => {
+                let stop_reason = parsed["delta"]["stop_reason"]
+                    .as_str()
+                    .unwrap_or("stop")
+                    .to_string();
+                Some(Ok(ChatStreamChunk {
+                    id: self.message_id.clone(),
+                    model: self.model.clone(),
+                    choices: vec![StreamChoice {
+                        index: 0,
+                        delta: DeltaMessage {
+                            content: None,
+                            tool_calls: None,
+                            thinking: None,
+                        },
+                        finish_reason: Some(stop_reason),
+                    }],
+                }))
+            }
+            "content_block_stop" | "message_stop" => {
+                // 这些事件不需要输出
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Stream for AnthropicSseStream {
+    type Item = ModelResult<ChatStreamChunk>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        loop {
+            if this.done {
+                return Poll::Ready(None);
+            }
+
+            // 尝试从缓冲区提取完整的 SSE 事件
+            if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+                // 解析 SSE 事件中的 event 和 data 行
+                let mut event_type = "";
+                let mut data = "";
+
+                for line in event_text.lines() {
+                    if let Some(et) = line.strip_prefix("event: ") {
+                        event_type = et.trim();
+                    } else if let Some(d) = line.strip_prefix("data: ") {
+                        data = d.trim();
+                    }
+                }
+
+                if !data.is_empty() {
+                    if let Some(result) = this.parse_event(event_type, data) {
+                        return Poll::Ready(Some(result));
+                    }
+                    // 事件不产生输出，继续提取下一个事件
+                    continue;
+                }
+
+                // 没有有效数据，继续提取下一个事件
+                continue;
+            }
+
+            // 缓冲区中没有完整事件，从底层流读取更多数据
+            match this.stream.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    // 统一换行符，简化后续解析
+                    this.buffer.push_str(&text.replace("\r\n", "\n"));
+                    continue;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Some(Err(ModelError::HttpError(e))));
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => {
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// DeepSeek 提供商实现
+// =============================================================================
+
+/// DeepSeek API 提供商
+///
+/// DeepSeek API 兼容 OpenAI 格式，直接复用 OpenAiProvider 的逻辑。
+/// 差异：
+/// - base_url: https://api.deepseek.com/v1
+/// - 支持 deepseek-chat 和 deepseek-reasoner 模型
+/// - reasoner 模型返回 reasoning_content 字段
+pub struct DeepSeekProvider {
+    /// 内部使用 OpenAI 兼容实现
+    inner: OpenAiProvider,
+}
+
+impl DeepSeekProvider {
+    /// 创建新的 DeepSeek 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        Ok(Self {
+            inner: OpenAiProvider::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for DeepSeekProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.inner.chat(request).await
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        self.inner.chat_stream(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::DeepSeek
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
+// =============================================================================
+// 通义千问（Qwen）提供商实现
+// =============================================================================
+
+/// 通义千问（Qwen）API 提供商
+///
+/// 通过 DashScope API 访问，兼容 OpenAI 格式。
+/// base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+pub struct QwenProvider {
+    /// 内部使用 OpenAI 兼容实现
+    inner: OpenAiProvider,
+}
+
+impl QwenProvider {
+    /// 创建新的通义千问提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        Ok(Self {
+            inner: OpenAiProvider::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for QwenProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.inner.chat(request).await
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        self.inner.chat_stream(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Qwen
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
+// =============================================================================
+// 智谱 GLM 提供商实现
+// =============================================================================
+
+/// 智谱 GLM API 提供商
+///
+/// 兼容 OpenAI 格式。
+/// base_url: https://open.bigmodel.cn/api/paas/v4
+pub struct ZhipuProvider {
+    /// 内部使用 OpenAI 兼容实现
+    inner: OpenAiProvider,
+}
+
+impl ZhipuProvider {
+    /// 创建新的智谱 GLM 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        Ok(Self {
+            inner: OpenAiProvider::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for ZhipuProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.inner.chat(request).await
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        self.inner.chat_stream(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Zhipu
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
+// =============================================================================
+// 文心一言提供商实现
+// =============================================================================
+
+/// 文心一言 API 提供商
+///
+/// 使用百度 API，格式与 OpenAI 不同。
+/// 需要先获取 access_token，再调用 chat 接口。
+pub struct WenxinProvider {
+    /// 提供商配置
+    config: ProviderConfig,
+    /// HTTP 客户端
+    client: reqwest::Client,
+    /// 缓存的 access_token
+    access_token: tokio::sync::RwLock<Option<String>>,
+    /// access_token 过期时间
+    token_expires_at: tokio::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>,
+}
+
+impl WenxinProvider {
+    /// 创建新的文心一言提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .map_err(ModelError::HttpError)?;
+
+        Ok(Self {
+            config,
+            client,
+            access_token: tokio::sync::RwLock::new(None),
+            token_expires_at: tokio::sync::RwLock::new(None),
+        })
+    }
+
+    /// 获取 access_token
+    ///
+    /// 文心一言使用 OAuth 2.0 获取 access_token，有效期 30 天。
+    /// 缓存 token 直到过期。
+    async fn get_access_token(&self) -> ModelResult<String> {
+        // 检查缓存的 token 是否有效
+        {
+            let token = self.access_token.read().await;
+            let expires_at = self.token_expires_at.read().await;
+            if let (Some(t), Some(exp)) = (token.as_ref(), expires_at.as_ref()) {
+                if *exp > chrono::Utc::now() {
+                    return Ok(t.clone());
+                }
+            }
+        }
+
+        // 获取新 token
+        let api_key = self.config.api_key.as_ref()
+            .ok_or_else(|| ModelError::MissingApiKey("文心 API Key 未配置".to_string()))?;
+        let secret_key = self.config.secret_key.as_ref()
+            .ok_or_else(|| ModelError::MissingApiKey("文心 Secret Key 未配置".to_string()))?;
+
+        let url = format!(
+            "https://aip.baidubce.com/oauth/2.0/token?grant_type=client_credentials&client_id={}&client_secret={}",
+            api_key, secret_key
+        );
+
+        let resp = self.client.post(&url).send().await
+            .map_err(|e| ModelError::RequestError(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let error_text = resp.text().await.unwrap_or_default();
+            return Err(ModelError::ApiError(format!(
+                "获取文心 access_token 失败 ({}): {}", status, error_text
+            )));
+        }
+
+        let data: serde_json::Value = resp.json().await
+            .map_err(|e| ModelError::ParseError(e.to_string()))?;
+
+        let token = data.get("access_token")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ModelError::ApiError("获取文心 access_token 失败".to_string()))?
+            .to_string();
+
+        // 缓存 token，设置 29 天过期（留 1 天余量）
+        let mut cached_token = self.access_token.write().await;
+        let mut expires_at = self.token_expires_at.write().await;
+        *cached_token = Some(token.clone());
+        *expires_at = Some(chrono::Utc::now() + chrono::Duration::days(29));
+
+        Ok(token)
+    }
+
+    /// 根据模型名称获取文心 API 的 chat 端点 URL
+    fn get_chat_url(model: &str, access_token: &str) -> String {
+        // 文心一言不同模型使用不同的端点
+        let endpoint = match model {
+            "ernie-4.0-8k" => "rpc/2.0/ai_custom/v1/wenxinworkshop/chat/completions_pro",
+            "ernie-4.0-turbo-8k" => "rpc/2.0/ai_custom/v1/wenxinworkshop/chat/ernie-4.0-turbo-8k",
+            "ernie-speed-128k" => "rpc/2.0/ai_custom/v1/wenxinworkshop/chat/ernie-speed-128k",
+            _ => "rpc/2.0/ai_custom/v1/wenxinworkshop/chat/completions_pro",
+        };
+        format!("https://aip.baidubce.com/{}?access_token={}", endpoint, access_token)
+    }
+
+    /// 将通用 ChatMessage 转换为文心 API 格式
+    fn convert_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+        let mut result = Vec::new();
+        for m in messages {
+            match m.role.as_str() {
+                "system" => {
+                    result.push(serde_json::json!({
+                        "role": "user",
+                        "content": m.content,
+                    }));
+                    result.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": "好的，我明白了。",
+                    }));
+                }
+                "user" => {
+                    result.push(serde_json::json!({
+                        "role": "user",
+                        "content": m.content,
+                    }));
+                }
+                "assistant" => {
+                    result.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": m.content,
+                    }));
+                }
+                "tool" => {
+                    // 文心一言的 tool 消息格式不同，简化处理
+                    result.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": format!("[工具结果] {}", m.content),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+}
+
+#[async_trait]
+impl ModelProvider for WenxinProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        let access_token = self.get_access_token().await?;
+        let url = Self::get_chat_url(&request.model, &access_token);
+
+        let messages = Self::convert_messages(&request.messages);
+
+        let mut body = serde_json::json!({
+            "messages": messages,
+        });
+
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_output_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(temperature);
+        }
+
+        tracing::debug!("文心一言 API 请求: {} ({} 条消息)", request.model, request.messages.len());
+
+        let response = self.client.post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(ModelError::HttpError)?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let error_text = response.text().await.unwrap_or_default();
+            return Err(ModelError::ApiError(format!(
+                "文心一言 API 返回错误 ({}): {}", status, error_text
+            )));
+        }
+
+        let wenxin_response: serde_json::Value = response.json().await
+            .map_err(ModelError::HttpError)?;
+
+        // 解析文心一言响应
+        let content = wenxin_response["result"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+
+        let usage = wenxin_response["usage"].clone();
+
+        Ok(ChatResponse {
+            id: wenxin_response["id"].as_str().unwrap_or("wenxin").to_string(),
+            model: request.model,
+            choices: vec![Choice {
+                index: 0,
+                message: ChatMessage::assistant(&content),
+                finish_reason: wenxin_response["finish_reason"]
+                    .as_str()
+                    .unwrap_or("stop")
+                    .to_string(),
+            }],
+            usage: Usage {
+                prompt_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0) as u32,
+                completion_tokens: usage["completion_tokens"].as_u64().unwrap_or(0) as u32,
+                total_tokens: usage["total_tokens"].as_u64().unwrap_or(0) as u32,
+            },
+            thinking: None,
+        })
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Wenxin
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        &self.config
+    }
+}
+
+// =============================================================================
+// 创建提供商工厂函数
+// =============================================================================
+
+/// 根据配置创建对应的模型提供商
+///
+/// 根据 ProviderType 自动选择合适的实现类。
+pub fn create_provider(config: ProviderConfig) -> ModelResult<Arc<dyn ModelProvider>> {
+    match config.provider_type {
+        ProviderType::OpenAI | ProviderType::Ollama | ProviderType::LMStudio => {
+            Ok(Arc::new(OpenAiProvider::new(config)?))
+        }
+        ProviderType::Anthropic => {
+            Ok(Arc::new(AnthropicProvider::new(config)?))
+        }
+        ProviderType::DeepSeek => {
+            Ok(Arc::new(DeepSeekProvider::new(config)?))
+        }
+        ProviderType::Qwen => {
+            Ok(Arc::new(QwenProvider::new(config)?))
+        }
+        ProviderType::Zhipu => {
+            Ok(Arc::new(ZhipuProvider::new(config)?))
+        }
+        ProviderType::Wenxin => {
+            Ok(Arc::new(WenxinProvider::new(config)?))
+        }
+        ProviderType::Custom(_) => {
+            // 自定义类型默认使用 OpenAI 兼容接口
+            Ok(Arc::new(OpenAiProvider::new(config)?))
+        }
     }
 }
 

@@ -1,8 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import Editor, { OnMount, Monaco } from "@monaco-editor/react";
 import { invoke } from "@tauri-apps/api/core";
-import { FiX, FiCircle } from "react-icons/fi";
+import { FiX, FiCircle, FiCode } from "react-icons/fi";
 import { useInlineCompletion } from "../hooks/useInlineCompletion";
+import { useTheme } from "../hooks/useTheme";
 
 // 打开的标签页
 interface Tab {
@@ -76,6 +77,7 @@ export default function EditorPanel() {
   const providerRef = useRef<ReturnType<Monaco["languages"]["registerInlineCompletionsProvider"]> | null>(null);
   const { requestCompletion, dismissCompletion } =
     useInlineCompletion();
+  const { isDark, isHighContrast } = useTheme();
 
   // 注册内联补全 Provider
   const registerInlineCompletionProvider = useCallback(
@@ -212,6 +214,36 @@ export default function EditorPanel() {
     [activeTab]
   );
 
+  // 保存文件
+  const handleSave = useCallback(async () => {
+    if (!activeTab) return;
+    const currentTab = tabs.find((t) => t.path === activeTab);
+    if (!currentTab) return;
+    try {
+      await invoke("write_file", { path: currentTab.path, content: currentTab.content });
+      // 更新 originalContent 标记为已保存
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.path === activeTab ? { ...t, originalContent: t.content } : t
+        )
+      );
+    } catch (err) {
+      console.error("保存文件失败:", err);
+    }
+  }, [activeTab, tabs]);
+
+  // Ctrl+S 保存快捷键
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "s") {
+        e.preventDefault();
+        handleSave();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [handleSave]);
+
   // 编辑器挂载
   const handleEditorMount: OnMount = useCallback(
     (editor, monacoInstance) => {
@@ -238,10 +270,13 @@ export default function EditorPanel() {
 
   const currentTab = tabs.find((t) => t.path === activeTab);
 
+  // Monaco 主题跟随应用主题
+  const monacoTheme = isDark || isHighContrast ? "vs-dark" : "vs";
+
   return (
     <div className="flex flex-col h-full">
       {/* 标签栏 */}
-      <div className="flex items-center bg-surface-dark border-b border-border overflow-x-auto">
+      <div className="flex items-center bg-surface-secondary border-b border-border overflow-x-auto">
         {tabs.map((tab) => {
           const isActive = tab.path === activeTab;
           const isModified = tab.content !== tab.originalContent;
@@ -250,17 +285,17 @@ export default function EditorPanel() {
               key={tab.path}
               className={`flex items-center gap-1.5 px-3 py-1.5 text-sm cursor-pointer border-r border-border select-none whitespace-nowrap ${
                 isActive
-                  ? "bg-surface text-white border-t-2 border-t-primary-500"
-                  : "bg-surface-dark text-gray-400 hover:bg-surface-light"
+                  ? "bg-surface text-text border-t-2 border-t-accent"
+                  : "bg-surface-secondary text-text-tertiary hover:bg-surface-hover"
               }`}
               onClick={() => setActiveTab(tab.path)}
             >
               <span className="truncate max-w-[120px]">{tab.name}</span>
               {isModified && (
-                <FiCircle className="w-2.5 h-2.5 text-primary-400 flex-shrink-0 fill-current" />
+                <FiCircle className="w-2.5 h-2.5 text-accent flex-shrink-0 fill-current" />
               )}
               <button
-                className="p-0.5 hover:bg-surface-lighter rounded ml-1"
+                className="p-0.5 hover:bg-surface-active rounded ml-1"
                 onClick={(e) => closeTab(tab.path, e)}
               >
                 <FiX className="w-3 h-3" />
@@ -279,7 +314,7 @@ export default function EditorPanel() {
             value={currentTab.content}
             onChange={handleEditorChange}
             onMount={handleEditorMount}
-            theme="vs-dark"
+            theme={monacoTheme}
             options={{
               fontSize: 14,
               fontFamily: '"JetBrains Mono", "Fira Code", monospace',
@@ -298,10 +333,10 @@ export default function EditorPanel() {
             }}
           />
         ) : (
-          <div className="flex items-center justify-center h-full text-gray-500">
+          <div className="flex items-center justify-center h-full text-text-tertiary">
             <div className="text-center">
-              <p className="text-4xl mb-4">⌨️</p>
-              <p className="text-lg">CnCoder</p>
+              <FiCode className="w-12 h-12 mx-auto mb-4 text-text-tertiary" />
+              <p className="text-lg text-text">CnCoder</p>
               <p className="text-sm mt-2">打开文件或文件夹开始编码</p>
             </div>
           </div>

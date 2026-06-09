@@ -345,6 +345,9 @@ fn create_headless_executor(
         plan_mode,
         skip_approval,
         timeout_ms: 60_000,
+        max_file_read_size: 10 * 1024 * 1024,
+        command_timeout_secs: 120,
+        os_sandbox_config: None,
     };
     Arc::new(ToolExecutor::new(registry, context))
 }

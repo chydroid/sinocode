@@ -3,17 +3,68 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   FiFolder,
   FiFile,
+  FiFileText,
+  FiCode,
+  FiSettings,
+  FiHash,
   FiChevronRight,
   FiChevronDown,
   FiPlus,
   FiTrash2,
+  FiFolderPlus,
 } from "react-icons/fi";
 import type { FileEntry } from "../types";
+
+// 根据文件扩展名获取图标
+function getFileIcon(filename: string) {
+  const ext = filename.split(".").pop()?.toLowerCase() || "";
+  switch (ext) {
+    case "rs":
+      return <FiSettings className="w-4 h-4 text-warning flex-shrink-0" />;
+    case "ts":
+    case "tsx":
+    case "js":
+    case "jsx":
+      return <FiCode className="w-4 h-4 text-info flex-shrink-0" />;
+    case "json":
+    case "toml":
+    case "yaml":
+    case "yml":
+      return <FiHash className="w-4 h-4 text-warning flex-shrink-0" />;
+    case "md":
+    case "txt":
+      return <FiFileText className="w-4 h-4 text-text-secondary flex-shrink-0" />;
+    default:
+      return <FiFile className="w-4 h-4 text-text-tertiary flex-shrink-0" />;
+  }
+}
+
+// 右键菜单项
+interface ContextMenuItem {
+  label: string;
+  icon: React.ReactNode;
+  onClick: () => void;
+  danger?: boolean;
+}
 
 export default function FileTree() {
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
   const [rootPath, setRootPath] = useState<string>("");
+
+  // 右键菜单
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    entry: FileEntry;
+  } | null>(null);
+
+  // 新建文件/文件夹对话框
+  const [newItemDialog, setNewItemDialog] = useState<{
+    type: "file" | "folder";
+    parentPath: string;
+  } | null>(null);
+  const [newItemName, setNewItemName] = useState("");
 
   // 加载文件列表
   useEffect(() => {
@@ -47,8 +98,66 @@ export default function FileTree() {
   // 右键菜单
   const handleContextMenu = (e: React.MouseEvent, entry: FileEntry) => {
     e.preventDefault();
-    // TODO: 实现右键菜单（新建文件/文件夹、删除、重命名）
-    console.log("右键菜单:", entry.name);
+    setContextMenu({ x: e.clientX, y: e.clientY, entry });
+  };
+
+  // 点击其他区域关闭右键菜单
+  useEffect(() => {
+    const handleClick = () => setContextMenu(null);
+    document.addEventListener("click", handleClick);
+    return () => document.removeEventListener("click", handleClick);
+  }, []);
+
+  // 新建文件
+  const handleNewFile = (parentPath?: string) => {
+    setNewItemDialog({ type: "file", parentPath: parentPath || rootPath });
+    setNewItemName("");
+  };
+
+  // 新建文件夹
+  const handleNewFolder = (parentPath?: string) => {
+    setNewItemDialog({ type: "folder", parentPath: parentPath || rootPath });
+    setNewItemName("");
+  };
+
+  // 确认新建
+  const handleConfirmNew = async () => {
+    if (!newItemDialog || !newItemName.trim()) return;
+    try {
+      const fullPath = `${newItemDialog.parentPath}/${newItemName.trim()}`;
+      if (newItemDialog.type === "file") {
+        await invoke("write_file", { path: fullPath, content: "" });
+      } else {
+        await invoke("create_dir", { path: fullPath });
+      }
+      loadFiles(rootPath);
+    } catch (e) {
+      console.error("创建失败:", e);
+    }
+    setNewItemDialog(null);
+    setNewItemName("");
+  };
+
+  // 删除文件/文件夹
+  const handleDelete = async (path: string) => {
+    try {
+      await invoke("delete_file", { path });
+      loadFiles(rootPath);
+    } catch (e) {
+      console.error("删除失败:", e);
+    }
+  };
+
+  // 打开项目文件夹
+  const handleOpenFolder = async () => {
+    try {
+      const selected = await invoke<string>("open_folder_dialog");
+      if (selected) {
+        setRootPath(selected);
+      }
+    } catch (e) {
+      console.error("打开文件夹失败:", e);
+    }
   };
 
   // 递归渲染文件树节点
@@ -58,7 +167,7 @@ export default function FileTree() {
     return (
       <div key={entry.path}>
         <div
-          className="flex items-center gap-1 px-2 py-0.5 cursor-pointer hover:bg-surface-light text-sm select-none"
+          className="flex items-center gap-1 px-2 py-0.5 cursor-pointer hover:bg-surface-hover text-sm select-none"
           style={{ paddingLeft: `${depth * 16 + 8}px` }}
           onClick={() => {
             if (entry.is_dir) {
@@ -75,19 +184,19 @@ export default function FileTree() {
           {entry.is_dir ? (
             <>
               {isExpanded ? (
-                <FiChevronDown className="w-4 h-4 text-gray-400 flex-shrink-0" />
+                <FiChevronDown className="w-4 h-4 text-text-secondary flex-shrink-0" />
               ) : (
-                <FiChevronRight className="w-4 h-4 text-gray-400 flex-shrink-0" />
+                <FiChevronRight className="w-4 h-4 text-text-secondary flex-shrink-0" />
               )}
-              <FiFolder className="w-4 h-4 text-yellow-400 flex-shrink-0" />
+              <FiFolder className="w-4 h-4 text-warning flex-shrink-0" />
             </>
           ) : (
             <>
               <span className="w-4 flex-shrink-0" />
-              <FiFile className="w-4 h-4 text-blue-400 flex-shrink-0" />
+              {getFileIcon(entry.name)}
             </>
           )}
-          <span className="truncate ml-1">{entry.name}</span>
+          <span className="truncate ml-1 text-text">{entry.name}</span>
         </div>
         {/* 递归渲染子目录 */}
         {entry.is_dir && isExpanded && entry.children && (
@@ -99,17 +208,59 @@ export default function FileTree() {
     );
   };
 
+  // 右键菜单项
+  const getContextMenuItems = (): ContextMenuItem[] => {
+    if (!contextMenu) return [];
+    const entry = contextMenu.entry;
+    const items: ContextMenuItem[] = [];
+
+    if (entry.is_dir) {
+      items.push({
+        label: "新建文件",
+        icon: <FiPlus className="w-3 h-3" />,
+        onClick: () => handleNewFile(entry.path),
+      });
+      items.push({
+        label: "新建文件夹",
+        icon: <FiFolderPlus className="w-3 h-3" />,
+        onClick: () => handleNewFolder(entry.path),
+      });
+    }
+    items.push({
+      label: "删除",
+      icon: <FiTrash2 className="w-3 h-3" />,
+      onClick: () => handleDelete(entry.path),
+      danger: true,
+    });
+    return items;
+  };
+
   return (
     <div className="flex flex-col h-full">
       {/* 标题栏 */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-border text-xs font-semibold text-gray-400 uppercase tracking-wider">
+      <div className="flex items-center justify-between px-3 py-2 border-b border-border text-xs font-semibold text-text-secondary uppercase tracking-wider">
         <span>资源管理器</span>
         <div className="flex gap-1">
-          <button className="p-1 hover:bg-surface-lighter rounded" title="新建文件">
+          <button
+            className="p-1 hover:bg-surface-active rounded"
+            title="新建文件"
+            onClick={() => handleNewFile()}
+          >
             <FiPlus className="w-3.5 h-3.5" />
           </button>
-          <button className="p-1 hover:bg-surface-lighter rounded" title="删除">
-            <FiTrash2 className="w-3.5 h-3.5" />
+          <button
+            className="p-1 hover:bg-surface-active rounded"
+            title="新建文件夹"
+            onClick={() => handleNewFolder()}
+          >
+            <FiFolderPlus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            className="p-1 hover:bg-surface-active rounded"
+            title="打开项目文件夹"
+            onClick={handleOpenFolder}
+          >
+            <FiFolder className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
@@ -117,13 +268,89 @@ export default function FileTree() {
       {/* 文件树内容 */}
       <div className="flex-1 overflow-auto py-1">
         {files.length === 0 ? (
-          <div className="px-3 py-4 text-sm text-gray-500 text-center">
-            {rootPath ? "空目录" : "请打开项目文件夹"}
+          <div className="px-3 py-4 text-sm text-text-tertiary text-center">
+            {rootPath ? "空目录" : (
+              <>
+                <p>请打开项目文件夹</p>
+                <button
+                  className="mt-2 text-accent hover:text-accent-hover text-xs"
+                  onClick={handleOpenFolder}
+                >
+                  点击打开
+                </button>
+              </>
+            )}
           </div>
         ) : (
           files.map((entry) => renderNode(entry))
         )}
       </div>
+
+      {/* 右键菜单 */}
+      {contextMenu && (
+        <div
+          className="fixed bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+        >
+          {getContextMenuItems().map((item, i) => (
+            <button
+              key={i}
+              onClick={() => {
+                item.onClick();
+                setContextMenu(null);
+              }}
+              className={`flex items-center gap-2 w-full px-3 py-1.5 text-xs transition-colors ${
+                item.danger
+                  ? "text-error hover:bg-surface-hover"
+                  : "text-text hover:bg-surface-hover"
+              }`}
+            >
+              {item.icon}
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* 新建文件/文件夹对话框 */}
+      {newItemDialog && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 animate-fade-in"
+          onClick={() => setNewItemDialog(null)}
+        >
+          <div
+            className="bg-surface border border-border rounded-xl shadow-2xl p-6 max-w-sm w-full mx-4 animate-slide-up"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-text font-semibold text-base">
+              新建{newItemDialog.type === "file" ? "文件" : "文件夹"}
+            </h3>
+            <input
+              type="text"
+              value={newItemName}
+              onChange={(e) => setNewItemName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleConfirmNew();
+                if (e.key === "Escape") setNewItemDialog(null);
+              }}
+              placeholder={newItemDialog.type === "file" ? "文件名" : "文件夹名"}
+              className="input w-full mt-3"
+              autoFocus
+            />
+            <div className="flex justify-end gap-2 mt-4">
+              <button
+                className="btn-secondary"
+                onClick={() => setNewItemDialog(null)}
+              >
+                取消
+              </button>
+              <button className="btn-primary" onClick={handleConfirmNew}>
+                创建
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,11 +1,14 @@
 // =============================================================================
-// CnCoder Tools - MCP 客户端（stdio 传输）
+// CnCoder Tools - MCP 客户端（stdio + HTTP+SSE 传输）
 // =============================================================================
-// 实现 MCP (Model Context Protocol) 客户端，通过 stdio 与 MCP 服务器通信。
-// MCP 使用 JSON-RPC 2.0 协议，每行一个 JSON 对象，以换行符分隔。
+// 实现 MCP (Model Context Protocol) 客户端，支持两种传输方式：
+// 1. stdio 传输：通过子进程 stdin/stdout 与 MCP 服务器通信
+// 2. HTTP+SSE 传输：通过 HTTP POST 发送请求，SSE 接收响应
+//
+// MCP 使用 JSON-RPC 2.0 协议。
 //
 // 启动流程：
-// 1. spawn 子进程
+// 1. 建立连接（spawn 子进程 或 HTTP 连接）
 // 2. 发送 initialize 请求
 // 3. 发送 initialized 通知
 // 4. 调用 tools/list 获取可用工具
@@ -13,6 +16,7 @@
 
 use crate::error::{ToolError, ToolResult};
 use crate::types::ToolExecutionResult;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -21,6 +25,45 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
+
+// =============================================================================
+// MCP 传输配置
+// =============================================================================
+
+/// MCP 传输配置
+///
+/// 支持 stdio 和 HTTP 两种传输方式。
+/// stdio 传输通过子进程与 MCP 服务器通信，
+/// HTTP 传输通过 HTTP POST 请求与远程 MCP 服务器通信。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum McpTransportConfig {
+    /// stdio 传输：启动子进程，通过 stdin/stdout 通信
+    #[serde(rename = "stdio")]
+    Stdio {
+        /// 启动命令
+        command: String,
+        /// 命令参数
+        #[serde(default)]
+        args: Vec<String>,
+        /// 环境变量
+        #[serde(default)]
+        env: HashMap<String, String>,
+    },
+    /// HTTP 传输：通过 HTTP POST 请求与远程 MCP 服务器通信
+    #[serde(rename = "http")]
+    Http {
+        /// 服务器 URL
+        url: String,
+        /// 自定义请求头
+        #[serde(default)]
+        headers: HashMap<String, String>,
+    },
+}
+
+// =============================================================================
+// MCP 服务器配置（向后兼容）
+// =============================================================================
 
 /// MCP 服务器配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +78,21 @@ pub struct McpServerConfig {
     pub env: HashMap<String, String>,
 }
 
+impl McpServerConfig {
+    /// 转换为 stdio 传输配置
+    pub fn to_transport_config(&self) -> McpTransportConfig {
+        McpTransportConfig::Stdio {
+            command: self.command.clone(),
+            args: self.args.clone(),
+            env: self.env.clone(),
+        }
+    }
+}
+
+// =============================================================================
+// MCP 数据类型
+// =============================================================================
+
 /// MCP 工具定义（从 MCP 服务器获取）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpTool {
@@ -45,6 +103,78 @@ pub struct McpTool {
     /// 输入参数 Schema（JSON Schema 格式）
     pub input_schema: serde_json::Value,
 }
+
+/// MCP 资源信息
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceInfo {
+    pub uri: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+}
+
+/// MCP 资源内容
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceContent {
+    pub uri: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    pub text: Option<String>,
+    pub blob: Option<String>, // base64 编码
+}
+
+/// MCP 提示词信息
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub arguments: Option<Vec<PromptArgument>>,
+}
+
+/// MCP 提示词参数
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptArgument {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub required: Option<bool>,
+}
+
+/// MCP 提示词结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptResult {
+    #[serde(default)]
+    pub description: Option<String>,
+    pub messages: Vec<PromptMessage>,
+}
+
+/// MCP 提示词消息
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptMessage {
+    pub role: String,
+    pub content: PromptMessageContent,
+}
+
+/// MCP 提示词消息内容
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum PromptMessageContent {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "image")]
+    Image { data: String, mime_type: String },
+    #[serde(rename = "resource")]
+    Resource { resource: ResourceContent },
+}
+
+// =============================================================================
+// JSON-RPC 内部类型
+// =============================================================================
 
 /// JSON-RPC 2.0 请求
 #[derive(Debug, Serialize)]
@@ -86,13 +216,17 @@ struct JsonRpcError {
     data: Option<serde_json::Value>,
 }
 
-/// MCP 客户端
+// =============================================================================
+// Stdio MCP 客户端
+// =============================================================================
+
+/// stdio 传输的 MCP 客户端
 ///
-/// 通过 stdio 与 MCP 服务器通信，支持工具列表查询和工具调用。
-pub struct McpClient {
+/// 通过子进程的 stdin/stdout 与 MCP 服务器通信。
+struct StdioMcpClient {
     /// 服务器配置
     config: McpServerConfig,
-    /// 子进程（内部可变，用于启动/停止）
+    /// 子进程
     child: Option<Child>,
     /// 子进程的 stdin 写入端
     stdin: Option<Arc<Mutex<tokio::process::ChildStdin>>>,
@@ -104,9 +238,9 @@ pub struct McpClient {
     next_id: Arc<AtomicU64>,
 }
 
-impl McpClient {
-    /// 创建新的 MCP 客户端
-    pub fn new(config: McpServerConfig) -> Self {
+impl StdioMcpClient {
+    /// 创建新的 stdio MCP 客户端
+    fn new(config: McpServerConfig) -> Self {
         Self {
             config,
             child: None,
@@ -118,13 +252,7 @@ impl McpClient {
     }
 
     /// 启动 MCP 服务器并初始化
-    ///
-    /// 流程：
-    /// 1. spawn 子进程
-    /// 2. 发送 initialize 请求
-    /// 3. 发送 initialized 通知
-    /// 4. 获取工具列表
-    pub async fn start(&mut self) -> ToolResult<()> {
+    async fn start(&mut self) -> ToolResult<()> {
         if self.child.is_some() {
             return Err(ToolError::Internal("MCP 服务器已在运行".to_string()));
         }
@@ -157,7 +285,7 @@ impl McpClient {
         self.stdin = Some(Arc::new(Mutex::new(stdin)));
         self.stdout = Some(Arc::new(Mutex::new(BufReader::new(stdout))));
 
-        tracing::info!("MCP 服务器 '{}' 已启动", self.config.name);
+        tracing::info!("MCP 服务器 '{}' 已启动 (stdio)", self.config.name);
 
         // 2. 发送 initialize 请求
         let init_params = serde_json::json!({
@@ -165,12 +293,12 @@ impl McpClient {
             "capabilities": {},
             "clientInfo": {
                 "name": "cncoder",
-                "version": "0.1.0"
+                "version": env!("CARGO_PKG_VERSION")
             }
         });
 
-        let init_result = self.send_request("initialize", init_params).await?;
-        tracing::debug!("MCP initialize 响应: {:?}", init_result);
+        let _init_result = self.send_request("initialize", init_params).await?;
+        tracing::debug!("MCP initialize 响应已收到");
 
         // 3. 发送 initialized 通知
         self.send_notification("notifications/initialized", None).await?;
@@ -184,9 +312,8 @@ impl McpClient {
     }
 
     /// 停止 MCP 服务器
-    pub async fn stop(&mut self) -> ToolResult<()> {
+    async fn stop(&mut self) -> ToolResult<()> {
         if let Some(mut child) = self.child.take() {
-            // 尝试优雅关闭
             let _ = child.kill().await;
             let _ = child.wait().await;
             tracing::info!("MCP 服务器 '{}' 已停止", self.config.name);
@@ -198,13 +325,13 @@ impl McpClient {
     }
 
     /// 列出可用工具
-    pub async fn list_tools(&mut self) -> ToolResult<Vec<McpTool>> {
+    async fn list_tools(&mut self) -> ToolResult<Vec<McpTool>> {
         self.tools = self.fetch_tools().await?;
         Ok(self.tools.clone())
     }
 
     /// 调用工具
-    pub async fn call_tool(
+    async fn call_tool(
         &self,
         name: &str,
         arguments: serde_json::Value,
@@ -216,7 +343,6 @@ impl McpClient {
 
         match self.send_request("tools/call", params).await {
             Ok(result) => {
-                // MCP tools/call 返回格式: { content: [{ type: "text", text: "..." }], isError: bool }
                 let content = extract_tool_result_text(&result);
                 let is_error = result
                     .get("isError")
@@ -231,6 +357,61 @@ impl McpClient {
             }
             Err(e) => Ok(ToolExecutionResult::failure(name, e.to_string())),
         }
+    }
+
+    /// 列出 MCP 服务器提供的资源
+    async fn list_resources(&mut self) -> ToolResult<Vec<ResourceInfo>> {
+        let result = self.send_request("resources/list", serde_json::json!({})).await?;
+        let resources = result
+            .get("resources")
+            .cloned()
+            .unwrap_or(serde_json::Value::Array(vec![]));
+        serde_json::from_value(resources)
+            .map_err(|e| ToolError::Internal(format!("解析资源列表失败: {}", e)))
+    }
+
+    /// 读取 MCP 资源
+    async fn read_resource(&mut self, uri: &str) -> ToolResult<Vec<ResourceContent>> {
+        let result = self
+            .send_request(
+                "resources/read",
+                serde_json::json!({
+                    "uri": uri,
+                }),
+            )
+            .await?;
+        let contents = result
+            .get("contents")
+            .cloned()
+            .unwrap_or(serde_json::Value::Array(vec![]));
+        serde_json::from_value(contents)
+            .map_err(|e| ToolError::Internal(format!("解析资源内容失败: {}", e)))
+    }
+
+    /// 列出 MCP 服务器提供的提示词模板
+    async fn list_prompts(&mut self) -> ToolResult<Vec<PromptInfo>> {
+        let result = self.send_request("prompts/list", serde_json::json!({})).await?;
+        let prompts = result
+            .get("prompts")
+            .cloned()
+            .unwrap_or(serde_json::Value::Array(vec![]));
+        serde_json::from_value(prompts)
+            .map_err(|e| ToolError::Internal(format!("解析提示词列表失败: {}", e)))
+    }
+
+    /// 获取 MCP 提示词模板
+    async fn get_prompt(
+        &mut self,
+        name: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> ToolResult<PromptResult> {
+        let mut params = serde_json::json!({ "name": name });
+        if let Some(args) = arguments {
+            params["arguments"] = args;
+        }
+        let result = self.send_request("prompts/get", params).await?;
+        serde_json::from_value(result)
+            .map_err(|e| ToolError::Internal(format!("解析提示词结果失败: {}", e)))
     }
 
     /// 发送 JSON-RPC 请求并获取响应
@@ -274,33 +455,48 @@ impl McpClient {
 
         tracing::debug!("MCP 发送请求: method={}, id={}", method, id);
 
-        // 读取响应（逐行读取，直到找到匹配 id 的响应）
+        // 读取响应，跳过通知消息
         let response = {
             let mut stdout_guard = stdout.lock().await;
-            let mut line = String::new();
 
-            // 设置读取超时
-            let read_result = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                stdout_guard.read_line(&mut line),
-            )
-            .await
-            .map_err(|_| ToolError::TimeoutError(format!(
-                "等待 MCP 服务器响应超时 (method={})", method
-            )))?
-            .map_err(|e| ToolError::Internal(format!("读取 MCP 服务器 stdout 失败: {}", e)))?;
+            loop {
+                let mut line = String::new();
 
-            if read_result == 0 {
-                return Err(ToolError::Internal("MCP 服务器关闭了 stdout".to_string()));
+                // 设置读取超时
+                let read_result = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    stdout_guard.read_line(&mut line),
+                )
+                .await
+                .map_err(|_| ToolError::TimeoutError(format!(
+                    "等待 MCP 服务器响应超时 (method={})", method
+                )))?
+                .map_err(|e| ToolError::Internal(format!("读取 MCP 服务器 stdout 失败: {}", e)))?;
+
+                if read_result == 0 {
+                    return Err(ToolError::Internal("MCP 服务器关闭了 stdout".to_string()));
+                }
+
+                // 解析 JSON-RPC 响应
+                let response: serde_json::Value = serde_json::from_str(line.trim())
+                    .map_err(|e| ToolError::Internal(format!(
+                        "解析 MCP 服务器响应失败: {} (原始内容: {:?})", e, line.trim()
+                    )))?;
+
+                // 检查是否为通知（没有 id 字段或有 method 字段）
+                if response.get("id").is_none() || response.get("method").is_some() {
+                    tracing::debug!("跳过 MCP 通知: {:?}", response);
+                    continue;
+                }
+
+                // 这是正常响应，解析为 JsonRpcResponse
+                let response: JsonRpcResponse = serde_json::from_value(response)
+                    .map_err(|e| ToolError::Internal(format!(
+                        "解析 MCP 服务器响应失败: {} (原始内容: {:?})", e, line.trim()
+                    )))?;
+
+                break response;
             }
-
-            // 解析 JSON-RPC 响应
-            let response: JsonRpcResponse = serde_json::from_str(line.trim())
-                .map_err(|e| ToolError::Internal(format!(
-                    "解析 MCP 服务器响应失败: {} (原始内容: {:?})", e, line.trim()
-                )))?;
-
-            response
         };
 
         // 检查是否有错误
@@ -354,7 +550,6 @@ impl McpClient {
     async fn fetch_tools(&self) -> ToolResult<Vec<McpTool>> {
         let result = self.send_request("tools/list", serde_json::json!({})).await?;
 
-        // tools/list 返回格式: { tools: [{ name, description, inputSchema }] }
         let tools_value = result
             .get("tools")
             .ok_or_else(|| ToolError::Internal("MCP tools/list 响应缺少 tools 字段".to_string()))?;
@@ -366,15 +561,418 @@ impl McpClient {
     }
 }
 
-impl Drop for McpClient {
+impl Drop for StdioMcpClient {
     fn drop(&mut self) {
-        // 尝试在 drop 时杀死子进程
         if let Some(mut child) = self.child.take() {
-            // 同步 kill 不可用，使用 start_kill
             let _ = child.start_kill();
         }
     }
 }
+
+// =============================================================================
+// HTTP+SSE MCP 客户端
+// =============================================================================
+
+/// MCP HTTP+SSE 传输客户端
+///
+/// 实现 MCP 协议的 Streamable HTTP 传输（2025-03-26 规范）。
+/// 通过 HTTP POST 发送 JSON-RPC 请求，支持 JSON 响应和 SSE 响应。
+pub struct McpHttpClient {
+    /// 服务器 URL
+    server_url: String,
+    /// 自定义请求头
+    headers: HashMap<String, String>,
+    /// HTTP 客户端
+    client: reqwest::Client,
+    /// 请求 ID 计数器
+    next_id: u64,
+    /// 会话 ID（服务器返回）
+    session_id: Option<String>,
+}
+
+impl McpHttpClient {
+    /// 创建新的 HTTP MCP 客户端
+    pub fn new(server_url: String) -> Self {
+        Self {
+            server_url,
+            headers: HashMap::new(),
+            client: reqwest::Client::new(),
+            next_id: 1,
+            session_id: None,
+        }
+    }
+
+    /// 创建带自定义请求头的 HTTP MCP 客户端
+    pub fn with_headers(server_url: String, headers: HashMap<String, String>) -> Self {
+        Self {
+            server_url,
+            headers,
+            client: reqwest::Client::new(),
+            next_id: 1,
+            session_id: None,
+        }
+    }
+
+    /// 初始化连接
+    pub async fn initialize(&mut self) -> ToolResult<()> {
+        let result = self.send_request("initialize", serde_json::json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "cncoder",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        })).await?;
+
+        tracing::debug!("MCP HTTP initialize 响应: {:?}", result);
+
+        // 发送 initialized 通知
+        self.send_notification("notifications/initialized", serde_json::json!({})).await?;
+
+        tracing::info!("MCP HTTP 客户端已初始化，连接到: {}", self.server_url);
+        Ok(())
+    }
+
+    /// 发送 JSON-RPC 请求
+    async fn send_request(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> ToolResult<serde_json::Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+
+        let mut builder = self.client.post(&self.server_url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .json(&request);
+
+        // 添加会话 ID
+        if let Some(ref session_id) = self.session_id {
+            builder = builder.header("mcp-session-id", session_id);
+        }
+
+        // 添加自定义请求头
+        for (key, value) in &self.headers {
+            builder = builder.header(key.as_str(), value.as_str());
+        }
+
+        let response = builder.send().await
+            .map_err(|e| ToolError::Internal(format!("HTTP 请求失败: {}", e)))?;
+
+        // 保存 session ID
+        if let Some(sid) = response.headers().get("mcp-session-id") {
+            self.session_id = sid.to_str().ok().map(|s| s.to_string());
+        }
+
+        let content_type = response.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+
+        if content_type.contains("text/event-stream") {
+            // SSE 响应：解析事件流
+            self.handle_sse_response(response).await
+        } else {
+            // JSON 响应
+            let data: serde_json::Value = response.json().await
+                .map_err(|e| ToolError::Internal(format!("解析 HTTP 响应失败: {}", e)))?;
+
+            if let Some(error) = data.get("error") {
+                let msg = error.get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("未知错误");
+                return Err(ToolError::ExecutionFailed {
+                    tool: method.to_string(),
+                    message: format!("MCP 服务器返回错误: {}", msg),
+                });
+            }
+
+            Ok(data.get("result").cloned().unwrap_or(serde_json::Value::Null))
+        }
+    }
+
+    /// 处理 SSE 响应
+    async fn handle_sse_response(&self, response: reqwest::Response) -> ToolResult<serde_json::Value> {
+        let mut stream = response.bytes_stream();
+        let mut buffer = String::new();
+        let mut result = serde_json::Value::Null;
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| ToolError::Internal(format!("读取 SSE 失败: {}", e)))?;
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+            // 解析 SSE 事件（以双换行分隔）
+            while let Some(event_end) = buffer.find("\n\n") {
+                let event_text = buffer[..event_end].to_string();
+                buffer = buffer[event_end + 2..].to_string();
+
+                // 解析事件中的 data 行
+                for line in event_text.lines() {
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        if let Ok(data_value) = serde_json::from_str::<serde_json::Value>(data) {
+                            // 检查是否有错误
+                            if let Some(error) = data_value.get("error") {
+                                let msg = error.get("message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("未知错误");
+                                return Err(ToolError::ExecutionFailed {
+                                    tool: "sse".to_string(),
+                                    message: format!("MCP SSE 错误: {}", msg),
+                                });
+                            }
+                            if let Some(r) = data_value.get("result") {
+                                result = r.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// 发送 JSON-RPC 通知（无 id）
+    async fn send_notification(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> ToolResult<()> {
+        let notification = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+
+        let mut builder = self.client.post(&self.server_url)
+            .header("content-type", "application/json")
+            .json(&notification);
+
+        if let Some(ref session_id) = self.session_id {
+            builder = builder.header("mcp-session-id", session_id);
+        }
+
+        // 添加自定义请求头
+        for (key, value) in &self.headers {
+            builder = builder.header(key.as_str(), value.as_str());
+        }
+
+        builder.send().await
+            .map_err(|e| ToolError::Internal(format!("发送 HTTP 通知失败: {}", e)))?;
+
+        tracing::debug!("MCP HTTP 发送通知: method={}", method);
+        Ok(())
+    }
+
+    /// 获取工具列表
+    pub async fn fetch_tools(&mut self) -> ToolResult<Vec<McpTool>> {
+        let result = self.send_request("tools/list", serde_json::json!({})).await?;
+        let tools = result.get("tools").cloned().unwrap_or(serde_json::Value::Array(vec![]));
+        serde_json::from_value(tools)
+            .map_err(|e| ToolError::Internal(format!("解析工具列表失败: {}", e)))
+    }
+
+    /// 调用工具
+    pub async fn call_tool(&mut self, name: &str, arguments: serde_json::Value) -> ToolResult<ToolExecutionResult> {
+        match self.send_request("tools/call", serde_json::json!({
+            "name": name,
+            "arguments": arguments,
+        })).await {
+            Ok(result) => {
+                let content = extract_tool_result_text(&result);
+                let is_error = result
+                    .get("isError")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                if is_error {
+                    Ok(ToolExecutionResult::failure(name, content))
+                } else {
+                    Ok(ToolExecutionResult::success(name, content))
+                }
+            }
+            Err(e) => Ok(ToolExecutionResult::failure(name, e.to_string())),
+        }
+    }
+
+    /// 列出资源
+    pub async fn list_resources(&mut self) -> ToolResult<Vec<ResourceInfo>> {
+        let result = self.send_request("resources/list", serde_json::json!({})).await?;
+        let resources = result.get("resources").cloned().unwrap_or(serde_json::Value::Array(vec![]));
+        serde_json::from_value(resources)
+            .map_err(|e| ToolError::Internal(format!("解析资源列表失败: {}", e)))
+    }
+
+    /// 读取资源
+    pub async fn read_resource(&mut self, uri: &str) -> ToolResult<Vec<ResourceContent>> {
+        let result = self.send_request("resources/read", serde_json::json!({"uri": uri})).await?;
+        let contents = result.get("contents").cloned().unwrap_or(serde_json::Value::Array(vec![]));
+        serde_json::from_value(contents)
+            .map_err(|e| ToolError::Internal(format!("解析资源内容失败: {}", e)))
+    }
+
+    /// 列出提示词
+    pub async fn list_prompts(&mut self) -> ToolResult<Vec<PromptInfo>> {
+        let result = self.send_request("prompts/list", serde_json::json!({})).await?;
+        let prompts = result.get("prompts").cloned().unwrap_or(serde_json::Value::Array(vec![]));
+        serde_json::from_value(prompts)
+            .map_err(|e| ToolError::Internal(format!("解析提示词列表失败: {}", e)))
+    }
+
+    /// 获取提示词
+    pub async fn get_prompt(&mut self, name: &str, arguments: Option<serde_json::Value>) -> ToolResult<PromptResult> {
+        let mut params = serde_json::json!({"name": name});
+        if let Some(args) = arguments {
+            params["arguments"] = args;
+        }
+        let result = self.send_request("prompts/get", params).await?;
+        serde_json::from_value(result)
+            .map_err(|e| ToolError::Internal(format!("解析提示词结果失败: {}", e)))
+    }
+}
+
+// =============================================================================
+// 统一 MCP 客户端（支持 stdio 和 HTTP 传输）
+// =============================================================================
+
+/// MCP 客户端
+///
+/// 统一接口，支持 stdio 和 HTTP 两种传输方式。
+/// 根据配置自动选择传输方式。
+pub struct McpClient {
+    /// 内部传输客户端
+    inner: McpClientInner,
+}
+
+/// MCP 客户端内部传输
+enum McpClientInner {
+    /// stdio 传输
+    Stdio(Box<StdioMcpClient>),
+    /// HTTP 传输
+    Http(McpHttpClient),
+}
+
+impl McpClient {
+    /// 创建新的 stdio MCP 客户端（向后兼容）
+    pub fn new(config: McpServerConfig) -> Self {
+        Self {
+            inner: McpClientInner::Stdio(Box::new(StdioMcpClient::new(config))),
+        }
+    }
+
+    /// 根据传输配置创建 MCP 客户端
+    pub fn from_transport_config(config: &McpTransportConfig) -> Self {
+        match config {
+            McpTransportConfig::Stdio { command, args, env } => {
+                let server_config = McpServerConfig {
+                    name: "stdio-server".to_string(),
+                    command: command.clone(),
+                    args: args.clone(),
+                    env: env.clone(),
+                };
+                Self {
+                    inner: McpClientInner::Stdio(Box::new(StdioMcpClient::new(server_config))),
+                }
+            }
+            McpTransportConfig::Http { url, headers } => {
+                Self {
+                    inner: McpClientInner::Http(McpHttpClient::with_headers(
+                        url.clone(),
+                        headers.clone(),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// 启动 MCP 客户端并初始化
+    pub async fn start(&mut self) -> ToolResult<()> {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => client.start().await,
+            McpClientInner::Http(client) => client.initialize().await,
+        }
+    }
+
+    /// 停止 MCP 客户端
+    pub async fn stop(&mut self) -> ToolResult<()> {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => client.stop().await,
+            McpClientInner::Http(_) => {
+                // HTTP 客户端无需显式停止
+                tracing::info!("MCP HTTP 客户端已断开");
+                Ok(())
+            }
+        }
+    }
+
+    /// 列出可用工具
+    pub async fn list_tools(&mut self) -> ToolResult<Vec<McpTool>> {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => client.list_tools().await,
+            McpClientInner::Http(client) => client.fetch_tools().await,
+        }
+    }
+
+    /// 调用工具
+    pub async fn call_tool(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> ToolResult<ToolExecutionResult> {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => client.call_tool(name, arguments).await,
+            McpClientInner::Http(client) => client.call_tool(name, arguments).await,
+        }
+    }
+
+    /// 列出 MCP 服务器提供的资源
+    pub async fn list_resources(&mut self) -> ToolResult<Vec<ResourceInfo>> {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => client.list_resources().await,
+            McpClientInner::Http(client) => client.list_resources().await,
+        }
+    }
+
+    /// 读取 MCP 资源
+    pub async fn read_resource(&mut self, uri: &str) -> ToolResult<Vec<ResourceContent>> {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => client.read_resource(uri).await,
+            McpClientInner::Http(client) => client.read_resource(uri).await,
+        }
+    }
+
+    /// 列出 MCP 服务器提供的提示词模板
+    pub async fn list_prompts(&mut self) -> ToolResult<Vec<PromptInfo>> {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => client.list_prompts().await,
+            McpClientInner::Http(client) => client.list_prompts().await,
+        }
+    }
+
+    /// 获取 MCP 提示词模板
+    pub async fn get_prompt(
+        &mut self,
+        name: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> ToolResult<PromptResult> {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => client.get_prompt(name, arguments).await,
+            McpClientInner::Http(client) => client.get_prompt(name, arguments).await,
+        }
+    }
+}
+
+// =============================================================================
+// 辅助函数
+// =============================================================================
 
 /// 从 MCP tools/call 结果中提取文本内容
 fn extract_tool_result_text(result: &serde_json::Value) -> String {
@@ -421,14 +1019,12 @@ mod tests {
             },
         };
 
-        // 序列化
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("test-server"));
         assert!(json.contains("node"));
         assert!(json.contains("server.js"));
         assert!(json.contains("API_KEY"));
 
-        // 反序列化
         let deserialized: McpServerConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.name, "test-server");
         assert_eq!(deserialized.command, "node");
@@ -450,6 +1046,84 @@ mod tests {
         assert_eq!(deserialized.name, "minimal");
         assert!(deserialized.args.is_empty());
         assert!(deserialized.env.is_empty());
+    }
+
+    #[test]
+    fn test_mcp_transport_config_stdio() {
+        let config = McpTransportConfig::Stdio {
+            command: "node".to_string(),
+            args: vec!["server.js".to_string()],
+            env: HashMap::new(),
+        };
+
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"type\":\"stdio\""));
+        assert!(json.contains("node"));
+
+        let deserialized: McpTransportConfig = serde_json::from_str(&json).unwrap();
+        match deserialized {
+            McpTransportConfig::Stdio { command, .. } => {
+                assert_eq!(command, "node");
+            }
+            _ => panic!("期望 Stdio 变体"),
+        }
+    }
+
+    #[test]
+    fn test_mcp_transport_config_http() {
+        let config = McpTransportConfig::Http {
+            url: "http://localhost:3000/mcp".to_string(),
+            headers: {
+                let mut h = HashMap::new();
+                h.insert("Authorization".to_string(), "Bearer token123".to_string());
+                h
+            },
+        };
+
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"type\":\"http\""));
+        assert!(json.contains("http://localhost:3000/mcp"));
+
+        let deserialized: McpTransportConfig = serde_json::from_str(&json).unwrap();
+        match deserialized {
+            McpTransportConfig::Http { url, headers } => {
+                assert_eq!(url, "http://localhost:3000/mcp");
+                assert_eq!(headers.get("Authorization").unwrap(), "Bearer token123");
+            }
+            _ => panic!("期望 Http 变体"),
+        }
+    }
+
+    #[test]
+    fn test_mcp_transport_config_http_minimal() {
+        let json = r#"{"type":"http","url":"http://localhost:8080/mcp"}"#;
+        let config: McpTransportConfig = serde_json::from_str(json).unwrap();
+        match config {
+            McpTransportConfig::Http { url, headers } => {
+                assert_eq!(url, "http://localhost:8080/mcp");
+                assert!(headers.is_empty());
+            }
+            _ => panic!("期望 Http 变体"),
+        }
+    }
+
+    #[test]
+    fn test_mcp_server_config_to_transport_config() {
+        let config = McpServerConfig {
+            name: "test".to_string(),
+            command: "node".to_string(),
+            args: vec!["server.js".to_string()],
+            env: HashMap::new(),
+        };
+
+        let transport = config.to_transport_config();
+        match transport {
+            McpTransportConfig::Stdio { command, args, .. } => {
+                assert_eq!(command, "node");
+                assert_eq!(args, vec!["server.js"]);
+            }
+            _ => panic!("期望 Stdio 变体"),
+        }
     }
 
     #[test]
@@ -486,15 +1160,28 @@ mod tests {
         };
 
         let client = McpClient::new(config);
-        assert!(client.child.is_none());
-        assert!(client.stdin.is_none());
-        assert!(client.stdout.is_none());
-        assert!(client.tools.is_empty());
+        match client.inner {
+            McpClientInner::Stdio(_) => {} // 预期
+            McpClientInner::Http(_) => panic!("期望 Stdio 传输"),
+        }
+    }
+
+    #[test]
+    fn test_mcp_client_from_http_config() {
+        let config = McpTransportConfig::Http {
+            url: "http://localhost:3000/mcp".to_string(),
+            headers: HashMap::new(),
+        };
+
+        let client = McpClient::from_transport_config(&config);
+        match client.inner {
+            McpClientInner::Http(_) => {} // 预期
+            McpClientInner::Stdio(_) => panic!("期望 Http 传输"),
+        }
     }
 
     #[test]
     fn test_extract_tool_result_text() {
-        // 标准格式
         let result = serde_json::json!({
             "content": [
                 {"type": "text", "text": "hello"},
@@ -503,7 +1190,6 @@ mod tests {
         });
         assert_eq!(extract_tool_result_text(&result), "hello\nworld");
 
-        // 单条内容
         let result = serde_json::json!({
             "content": [
                 {"type": "text", "text": "single"}
@@ -511,13 +1197,11 @@ mod tests {
         });
         assert_eq!(extract_tool_result_text(&result), "single");
 
-        // 空内容，降级为整个 JSON 字符串
         let result = serde_json::json!({
             "content": []
         });
         assert_eq!(extract_tool_result_text(&result), "{\"content\":[]}");
 
-        // 无 content 字段，降级为字符串
         let result = serde_json::json!({"status": "ok"});
         assert!(extract_tool_result_text(&result).contains("ok"));
     }
@@ -549,7 +1233,6 @@ mod tests {
         let json = serde_json::to_string(&notification).unwrap();
         assert!(json.contains("\"jsonrpc\":\"2.0\""));
         assert!(json.contains("\"method\":\"notifications/initialized\""));
-        // params 为 None 时不应序列化
         assert!(!json.contains("\"params\""));
     }
 
@@ -565,5 +1248,25 @@ mod tests {
         assert!(response.result.is_none());
         assert!(response.error.is_some());
         assert_eq!(response.error.unwrap().message, "Invalid Request");
+    }
+
+    #[test]
+    fn test_mcp_http_client_new() {
+        let client = McpHttpClient::new("http://localhost:3000/mcp".to_string());
+        assert_eq!(client.server_url, "http://localhost:3000/mcp");
+        assert!(client.session_id.is_none());
+        assert_eq!(client.next_id, 1);
+    }
+
+    #[test]
+    fn test_mcp_http_client_with_headers() {
+        let mut headers = HashMap::new();
+        headers.insert("Authorization".to_string(), "Bearer token".to_string());
+        let client = McpHttpClient::with_headers(
+            "http://localhost:3000/mcp".to_string(),
+            headers,
+        );
+        assert_eq!(client.headers.len(), 1);
+        assert_eq!(client.headers.get("Authorization").unwrap(), "Bearer token");
     }
 }

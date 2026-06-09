@@ -27,6 +27,10 @@ pub enum ToolError {
     #[error("工具权限不足: {0}")]
     PermissionDenied(String),
 
+    /// 需要审批
+    #[error("需要审批: {0}")]
+    RequiresApproval(String),
+
     /// 工具注册冲突
     #[error("工具名称冲突: {0}")]
     NameConflict(String),

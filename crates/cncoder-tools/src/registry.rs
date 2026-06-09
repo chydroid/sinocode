@@ -205,6 +205,37 @@ impl ToolRegistry {
 
         self.register(
             Tool::new(
+                "apply_patch",
+                "结构化 Patch 工具，支持 replace/insert/delete/create 四种操作，比简单字符串替换更精确安全。当需要精确修改文件内容时使用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "operations": {
+                        "type": "array",
+                        "description": "要执行的 Patch 操作列表",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {"type": "string", "enum": ["replace", "insert", "delete", "create"], "description": "操作类型"},
+                                "file_path": {"type": "string", "description": "文件路径（相对于项目根目录）"},
+                                "old_content": {"type": "string", "description": "要替换的旧内容（replace 操作需要）"},
+                                "new_content": {"type": "string", "description": "替换后的新内容（replace 操作需要）"},
+                                "after": {"type": "string", "description": "插入位置前的内容（insert 操作需要）"},
+                                "content": {"type": "string", "description": "要插入或删除的内容"}
+                            },
+                            "required": ["type", "file_path"]
+                        }
+                    }
+                },
+                "required": ["operations"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
                 "search_files",
                 "按 glob 模式搜索文件。当需要查找匹配特定模式的文件时使用。",
                 ToolCategory::FileSystem,

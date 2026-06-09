@@ -12,7 +12,13 @@
 use clap::{Parser, Subcommand};
 use cncoder_core::checkpoint::CheckpointManager;
 use cncoder_core::config::CnCoderConfig;
-use cncoder_models::provider::{AnthropicProvider, ModelProvider, OpenAiProvider, ProviderConfig};
+use cncoder_core::session_store::SessionStore;
+use cncoder_core::agent::{ReviewDimension, ReviewResult, SimplifyResult};
+use cncoder_core::scheduler::TaskScheduler;
+use cncoder_models::provider::{
+    AnthropicProvider, DeepSeekProvider, ModelProvider, OpenAiProvider, ProviderConfig,
+    QwenProvider, WenxinProvider, ZhipuProvider,
+};
 use cncoder_models::router::{ModelRouter, RouterConfig};
 use cncoder_models::types::{
     ChatMessage, ChatRequest, ChatStreamChunk, EffortLevel, ExtendedThinkingConfig, ToolCall, ToolDefinition,
@@ -170,6 +176,39 @@ pub enum SessionAction {
 }
 
 // =============================================================================
+// 输出风格
+// =============================================================================
+
+/// 输出风格
+///
+/// 控制模型回复的呈现方式。
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutputStyle {
+    /// 默认风格
+    Default,
+    /// 解释性风格（附带详细解释）
+    Explanatory,
+    /// 学习风格（附带知识点说明）
+    Learning,
+    /// 自定义风格
+    Custom {
+        /// 自定义指令
+        instructions: String,
+    },
+}
+
+impl std::fmt::Display for OutputStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OutputStyle::Default => write!(f, "默认"),
+            OutputStyle::Explanatory => write!(f, "解释性"),
+            OutputStyle::Learning => write!(f, "学习"),
+            OutputStyle::Custom { instructions } => write!(f, "自定义({})", instructions),
+        }
+    }
+}
+
+// =============================================================================
 // REPL 会话状态
 // =============================================================================
 
@@ -196,6 +235,9 @@ struct ReplSession {
     /// 是否 Plan 模式
     plan_mode: bool,
 
+    /// Plan Mode 下记录的计划步骤
+    planned_steps: Vec<cncoder_core::agent::PlannedStep>,
+
     /// 累计 Token 使用统计
     total_prompt_tokens: u64,
     total_completion_tokens: u64,
@@ -208,6 +250,12 @@ struct ReplSession {
 
     /// 检查点管理器（可选，用于 /rewind 回滚）
     checkpoint_manager: Option<CheckpointManager>,
+
+    /// 定时任务调度器（用于 /schedule 和 /loop 命令）
+    scheduler: TaskScheduler,
+
+    /// 输出风格
+    output_style: OutputStyle,
 }
 
 impl ReplSession {
@@ -240,11 +288,14 @@ impl ReplSession {
             tools,
             current_model,
             plan_mode,
+            planned_steps: Vec::new(),
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             max_tool_iterations: 50,
             extended_thinking: ExtendedThinkingConfig::default(),
             checkpoint_manager: None,
+            scheduler: TaskScheduler::new(),
+            output_style: OutputStyle::Default,
         }
     }
 
@@ -339,6 +390,32 @@ impl ReplSession {
 
                 // 显示工具调用信息
                 println!("\n[工具调用] {}({})", tool_name, truncate_str(&tc.function.arguments, 100));
+
+                // Plan Mode：不执行工具，记录为计划步骤
+                if self.plan_mode {
+                    // 获取工具的风险等级
+                    let risk_level = self
+                        .executor
+                        .registry()
+                        .get(tool_name)
+                        .map(|t| format!("{:?}", t.risk_level))
+                        .unwrap_or_else(|| "Unknown".to_string());
+
+                    self.planned_steps.push(cncoder_core::agent::PlannedStep {
+                        tool_name: tool_name.clone(),
+                        args: tc.function.arguments.clone(),
+                        risk_level,
+                    });
+
+                    // 添加模拟工具结果
+                    let plan_feedback = format!(
+                        "[Plan Mode] 工具调用 '{}' 已记录为计划步骤，等待审批后执行。",
+                        tool_name
+                    );
+                    println!("[Plan Mode] {}", plan_feedback);
+                    self.messages.push(ChatMessage::tool_result(call_id, &plan_feedback));
+                    continue;
+                }
 
                 // 解析工具参数
                 let args: serde_json::Value =
@@ -576,6 +653,83 @@ impl ReplSession {
         }
     }
 
+    /// 批准当前计划，逐步执行计划步骤
+    async fn approve_plan(&mut self) -> anyhow::Result<()> {
+        if self.planned_steps.is_empty() {
+            println!("当前没有待审批的计划");
+            return Ok(());
+        }
+
+        let steps_count = self.planned_steps.len();
+        println!("✅ 批准计划，共 {} 个步骤", steps_count);
+
+        // 临时退出 plan mode 执行计划
+        self.plan_mode = false;
+        if let Some(ctx) = Arc::get_mut(&mut self.executor) {
+            ctx.context_mut().plan_mode = false;
+        }
+
+        for (i, step) in self.planned_steps.drain(..).enumerate() {
+            println!("\n[{}/{}] 执行: {} (风险: {})", i + 1, steps_count, step.tool_name, step.risk_level);
+
+            let args: serde_json::Value = serde_json::from_str(&step.args)
+                .unwrap_or(serde_json::json!({}));
+
+            let result = self.executor.execute(&step.tool_name, &args).await;
+
+            match result {
+                Ok(exec_result) => {
+                    if exec_result.success {
+                        println!("  ✅ 成功 (耗时: {}ms)", exec_result.duration_ms);
+                    } else {
+                        println!("  ❌ 失败: {}", exec_result.error.as_deref().unwrap_or("未知错误"));
+                    }
+                }
+                Err(e) => {
+                    println!("  ❌ 执行错误: {}", e);
+                }
+            }
+        }
+
+        // 恢复 plan mode
+        self.plan_mode = true;
+        if let Some(ctx) = Arc::get_mut(&mut self.executor) {
+            ctx.context_mut().plan_mode = true;
+        }
+
+        println!("\n计划执行完毕");
+        Ok(())
+    }
+
+    /// 拒绝当前计划，清空计划步骤
+    fn reject_plan(&mut self) {
+        if self.planned_steps.is_empty() {
+            println!("当前没有待审批的计划");
+            return;
+        }
+
+        let count = self.planned_steps.len();
+        self.planned_steps.clear();
+        println!("❌ 已拒绝计划，清空 {} 个步骤", count);
+    }
+
+    /// 显示当前计划
+    fn show_plan(&self) {
+        if self.planned_steps.is_empty() {
+            println!("当前没有待审批的计划");
+            return;
+        }
+
+        println!("📋 当前计划 (共 {} 个步骤):", self.planned_steps.len());
+        println!("{}", "─".repeat(60));
+        for (i, step) in self.planned_steps.iter().enumerate() {
+            println!("  {}. {} (风险: {})", i + 1, step.tool_name, step.risk_level);
+            println!("     参数: {}", truncate_str(&step.args, 100));
+        }
+        println!("{}", "─".repeat(60));
+        println!("使用 /approve 批准执行，/reject 拒绝计划");
+    }
+
     /// 切换扩展思考模式
     fn toggle_thinking(&mut self) {
         self.extended_thinking.enabled = !self.extended_thinking.enabled;
@@ -650,24 +804,649 @@ impl ReplSession {
         println!("上下文已压缩: {} → {} 条消息", msg_count, self.messages.len());
     }
 
+    /// 执行代码审查
+    ///
+    /// 通过路由器调用模型，对指定文件或项目进行多维度审查。
+    async fn execute_review(&mut self, file_args: &str) -> anyhow::Result<()> {
+        let file_paths: Vec<String> = if file_args.is_empty() {
+            Vec::new()
+        } else {
+            file_args.split_whitespace().map(String::from).collect()
+        };
+
+        let dimensions = vec![
+            ReviewDimension::Security,
+            ReviewDimension::Performance,
+            ReviewDimension::Maintainability,
+            ReviewDimension::Style,
+        ];
+
+        println!("\n🔍 开始代码审查...");
+        if file_paths.is_empty() {
+            println!("   范围: 整个项目");
+        } else {
+            println!("   范围: {}", file_paths.join(", "));
+        }
+        println!("   维度: {}\n", dimensions.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", "));
+
+        let file_paths_opt = if file_paths.is_empty() { None } else { Some(file_paths) };
+
+        // 为每个维度调用模型进行审查
+        let mut results: Vec<ReviewResult> = Vec::new();
+        for dimension in &dimensions {
+            println!("📋 审查维度: {} ...", dimension);
+
+            let prompt = self.build_review_prompt(dimension, &file_paths_opt);
+            self.messages.push(ChatMessage::user(&prompt));
+
+            // 调用模型
+            let model = self.current_model.clone();
+            let mut request = ChatRequest::new(&model, self.messages.clone());
+            if !self.tools.is_empty() {
+                request = request.with_tools(self.tools.clone());
+            }
+            let max_tokens = self.router.get_provider(
+                self.router.default_provider_name().unwrap_or("")
+            ).map(|p| p.max_output_tokens()).unwrap_or(4096);
+            request = request.with_max_tokens(max_tokens);
+
+            let (content, tool_calls) = match self.try_route_stream_inference(&prompt, request).await {
+                Ok(result) => result,
+                Err(_) => {
+                    match self.try_route_non_stream_inference(&prompt).await {
+                        Ok(result) => result,
+                        Err(e) => {
+                            println!("   ❌ 审查失败: {}", e);
+                            self.messages.pop(); // 移除用户消息
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            // 将助手响应添加到对话历史
+            let assistant_msg = if tool_calls.is_empty() {
+                ChatMessage::assistant(&content)
+            } else {
+                ChatMessage::assistant_with_tools(&content, tool_calls)
+            };
+            self.messages.push(assistant_msg);
+
+            // 解析审查结果
+            let result = self.parse_review_output_from_text(dimension, &content);
+            results.push(result);
+            println!();
+        }
+
+        // 输出审查报告
+        self.print_review_report(&results);
+
+        Ok(())
+    }
+
+    /// 构建审查提示词
+    fn build_review_prompt(&self, dimension: &ReviewDimension, file_paths: &Option<Vec<String>>) -> String {
+        let files_desc = match file_paths {
+            Some(paths) => paths.join(", "),
+            None => "整个项目".to_string(),
+        };
+
+        match dimension {
+            ReviewDimension::Security => format!(
+                "请对以下文件进行安全性审查: {}\n\n\
+                 关注以下方面:\n\
+                 1. SQL 注入、XSS、CSRF 等常见漏洞\n\
+                 2. 敏感信息泄露（硬编码密钥、日志中的敏感数据）\n\
+                 3. 不安全的加密算法或随机数生成器\n\
+                 4. 路径遍历、命令注入等攻击向量\n\
+                 5. 权限和认证问题\n\n\
+                 请以结构化格式输出:\n\
+                 ## 评分: X/10\n\
+                 ## 问题:\n\
+                 - [严重程度] 文件:行号 - 描述 (修复建议)\n\
+                 ## 建议:\n\
+                 - 建议内容",
+                files_desc
+            ),
+            ReviewDimension::Performance => format!(
+                "请对以下文件进行性能审查: {}\n\n\
+                 关注以下方面:\n\
+                 1. 不必要的内存分配和拷贝\n\
+                 2. O(n²) 或更高复杂度的算法\n\
+                 3. 阻塞 I/O 操作\n\
+                 4. 缺少缓存或重复计算\n\
+                 5. 资源泄露（未关闭的连接、文件句柄）\n\n\
+                 请以结构化格式输出:\n\
+                 ## 评分: X/10\n\
+                 ## 问题:\n\
+                 - [严重程度] 文件:行号 - 描述 (修复建议)\n\
+                 ## 建议:\n\
+                 - 建议内容",
+                files_desc
+            ),
+            ReviewDimension::Maintainability => format!(
+                "请对以下文件进行可维护性审查: {}\n\n\
+                 关注以下方面:\n\
+                 1. 过长的函数或方法（>50行）\n\
+                 2. 过深的嵌套（>3层）\n\
+                 3. 重复代码\n\
+                 4. 缺少错误处理\n\
+                 5. 不清晰的命名和注释\n\n\
+                 请以结构化格式输出:\n\
+                 ## 评分: X/10\n\
+                 ## 问题:\n\
+                 - [严重程度] 文件:行号 - 描述 (修复建议)\n\
+                 ## 建议:\n\
+                 - 建议内容",
+                files_desc
+            ),
+            ReviewDimension::Style => format!(
+                "请对以下文件进行代码风格审查: {}\n\n\
+                 关注以下方面:\n\
+                 1. 命名规范一致性\n\
+                 2. 代码格式化问题\n\
+                 3. 注释质量\n\
+                 4. 模块组织\n\
+                 5. API 设计一致性\n\n\
+                 请以结构化格式输出:\n\
+                 ## 评分: X/10\n\
+                 ## 问题:\n\
+                 - [严重程度] 文件:行号 - 描述 (修复建议)\n\
+                 ## 建议:\n\
+                 - 建议内容",
+                files_desc
+            ),
+        }
+    }
+
+    /// 从模型输出文本中解析审查结果
+    fn parse_review_output_from_text(&self, dimension: &ReviewDimension, output: &str) -> ReviewResult {
+        let mut score: u8 = 8;
+        let mut issues = Vec::new();
+        let mut suggestions = Vec::new();
+
+        // 提取评分
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("## 评分") || trimmed.starts_with("# 评分") {
+                if let Some(num_part) = trimmed.split(':').nth(1) {
+                    let num_str: String = num_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(s) = num_str.parse::<u8>() {
+                        if (1..=10).contains(&s) {
+                            score = s;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 解析问题行
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("- [") {
+                if let Some(end_bracket) = trimmed.find(']') {
+                    let severity = trimmed[3..end_bracket].trim().to_string();
+                    let rest = trimmed[end_bracket + 1..].trim_start_matches('-').trim().to_string();
+
+                    // 尝试提取修复建议
+                    let (main_part, fix_suggestion) = if let Some(start) = rest.rfind('(') {
+                        if let Some(end) = rest.rfind(')') {
+                            if start < end {
+                                (rest[..start].trim().to_string(), Some(rest[start+1..end].trim().to_string()))
+                            } else {
+                                (rest.clone(), None)
+                            }
+                        } else {
+                            (rest.clone(), None)
+                        }
+                    } else {
+                        (rest.clone(), None)
+                    };
+
+                    // 尝试提取文件路径和行号
+                    let (file_path, line_number, description) = if let Some(pos) = main_part.find(" - ") {
+                        let loc = main_part[..pos].trim().to_string();
+                        let desc = main_part[pos+3..].trim().to_string();
+                        if let Some(colon_pos) = loc.rfind(':') {
+                            let line_num = loc[colon_pos+1..].trim().parse::<u32>().ok();
+                            (Some(loc[..colon_pos].trim().to_string()), line_num, desc)
+                        } else {
+                            (Some(loc), None, desc)
+                        }
+                    } else {
+                        (None, None, main_part)
+                    };
+
+                    issues.push(cncoder_core::agent::ReviewIssue {
+                        severity,
+                        file_path,
+                        line_number,
+                        description,
+                        fix_suggestion,
+                    });
+                }
+            } else if trimmed.starts_with("- ") && !trimmed.starts_with("- [") {
+                suggestions.push(trimmed[2..].trim().to_string());
+            }
+        }
+
+        ReviewResult {
+            dimension: dimension.to_string(),
+            issues,
+            score,
+            suggestions,
+        }
+    }
+
+    /// 打印审查报告
+    fn print_review_report(&self, results: &[ReviewResult]) {
+        println!("\n{}", "═".repeat(60));
+        println!("📋 代码审查报告");
+        println!("{}", "═".repeat(60));
+
+        let mut total_score: u32 = 0;
+        let mut total_issues: usize = 0;
+
+        for result in results {
+            total_score += result.score as u32;
+            total_issues += result.issues.len();
+
+            println!("\n┌─ {} 审查 (评分: {}/10) ─┐", result.dimension, result.score);
+
+            if result.issues.is_empty() {
+                println!("│ ✅ 未发现问题");
+            } else {
+                for issue in &result.issues {
+                    let severity_icon = match issue.severity.as_str() {
+                        "critical" => "🔴",
+                        "high" => "🟠",
+                        "medium" => "🟡",
+                        "low" => "🟢",
+                        _ => "ℹ️",
+                    };
+                    let location = match (&issue.file_path, &issue.line_number) {
+                        (Some(f), Some(l)) => format!("{}:{}", f, l),
+                        (Some(f), None) => f.clone(),
+                        _ => "N/A".to_string(),
+                    };
+                    println!("│ {} [{}] {} - {}", severity_icon, issue.severity, location, issue.description);
+                    if let Some(fix) = &issue.fix_suggestion {
+                        println!("│    💡 修复: {}", fix);
+                    }
+                }
+            }
+
+            if !result.suggestions.is_empty() {
+                println!("│");
+                for suggestion in &result.suggestions {
+                    println!("│ 💡 {}", suggestion);
+                }
+            }
+
+            println!("└{}┘", "─".repeat(40));
+        }
+
+        let avg_score = if !results.is_empty() { total_score / results.len() as u32 } else { 0 };
+        println!("\n📊 总体评分: {}/10 | 发现问题: {} 个", avg_score, total_issues);
+        println!("{}", "═".repeat(60));
+    }
+
+    /// 执行代码简化分析
+    ///
+    /// 通过路由器调用模型，对指定文件进行简化分析。
+    async fn execute_simplify(&mut self, file_args: &str) -> anyhow::Result<()> {
+        let file_paths: Vec<String> = if file_args.is_empty() {
+            println!("❌ 请指定要简化分析的文件路径: /simplify <文件路径>");
+            return Ok(());
+        } else {
+            file_args.split_whitespace().map(String::from).collect()
+        };
+
+        println!("\n🔧 开始代码简化分析...");
+        println!("   文件: {}\n", file_paths.join(", "));
+
+        let mut results: Vec<SimplifyResult> = Vec::new();
+
+        for file_path in &file_paths {
+            println!("📄 分析: {} ...", file_path);
+
+            let prompt = format!(
+                "请分析以下文件的代码复杂性，并提出简化建议: {}\n\n\
+                 关注以下方面:\n\
+                 1. 过度抽象（不必要的 trait、泛型、设计模式）\n\
+                 2. 冗余代码（重复逻辑、无用变量）\n\
+                 3. 不必要的复杂性（过度嵌套、复杂条件）\n\
+                 4. 可合并的函数或模块\n\
+                 5. 可用标准库替代的自定义实现\n\n\
+                 对每个简化建议，提供原始代码和简化后的代码。\n\
+                 输出格式:\n\
+                 ## 复杂性问题:\n\
+                 - [类型] 位置 - 描述\n\
+                 ## 简化建议:\n\
+                 - [类型] 描述\n\
+                   原始: `代码`\n\
+                   简化: `代码`\n\
+                 ## 可节省行数: X",
+                file_path
+            );
+
+            self.messages.push(ChatMessage::user(&prompt));
+
+            // 调用模型
+            let model = self.current_model.clone();
+            let mut request = ChatRequest::new(&model, self.messages.clone());
+            if !self.tools.is_empty() {
+                request = request.with_tools(self.tools.clone());
+            }
+            let max_tokens = self.router.get_provider(
+                self.router.default_provider_name().unwrap_or("")
+            ).map(|p| p.max_output_tokens()).unwrap_or(4096);
+            request = request.with_max_tokens(max_tokens);
+
+            let (content, tool_calls) = match self.try_route_stream_inference(&prompt, request).await {
+                Ok(result) => result,
+                Err(_) => {
+                    match self.try_route_non_stream_inference(&prompt).await {
+                        Ok(result) => result,
+                        Err(e) => {
+                            println!("   ❌ 简化分析失败: {}", e);
+                            self.messages.pop();
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            let assistant_msg = if tool_calls.is_empty() {
+                ChatMessage::assistant(&content)
+            } else {
+                ChatMessage::assistant_with_tools(&content, tool_calls)
+            };
+            self.messages.push(assistant_msg);
+
+            // 解析简化结果
+            let result = self.parse_simplify_output_from_text(file_path, &content);
+            results.push(result);
+            println!();
+        }
+
+        // 输出简化报告
+        self.print_simplify_report(&results);
+
+        Ok(())
+    }
+
+    /// 从模型输出文本中解析简化结果
+    fn parse_simplify_output_from_text(&self, file_path: &str, output: &str) -> SimplifyResult {
+        let mut complexities = Vec::new();
+        let mut suggestions = Vec::new();
+        let mut lines_savable: u32 = 0;
+
+        for line in output.lines() {
+            let trimmed = line.trim();
+
+            // 解析复杂性问题
+            if trimmed.starts_with("- [") && !trimmed.contains("简化建议") {
+                if let Some(end_bracket) = trimmed.find(']') {
+                    let issue_type = trimmed[3..end_bracket].trim().to_string();
+                    let rest = trimmed[end_bracket+1..].trim_start_matches('-').trim().to_string();
+
+                    let (location, description) = if let Some(pos) = rest.find(" - ") {
+                        (rest[..pos].trim().to_string(), rest[pos+3..].trim().to_string())
+                    } else {
+                        (String::new(), rest)
+                    };
+
+                    complexities.push(cncoder_core::agent::ComplexityIssue {
+                        issue_type,
+                        location,
+                        description,
+                    });
+                }
+            }
+
+            // 解析可节省行数
+            if trimmed.contains("可节省行数") {
+                if let Some(num_str) = trimmed.split(':').nth(1) {
+                    let num: String = num_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(n) = num.parse::<u32>() {
+                        lines_savable = n;
+                    }
+                }
+            }
+        }
+
+        // 解析简化建议
+        let mut in_suggestions = false;
+        let mut current: Option<cncoder_core::agent::SimplifySuggestion> = None;
+
+        for line in output.lines() {
+            let trimmed = line.trim();
+
+            if trimmed.starts_with("## 简化建议") {
+                in_suggestions = true;
+                continue;
+            }
+            if trimmed.starts_with("## ") && in_suggestions {
+                in_suggestions = false;
+                if let Some(s) = current.take() {
+                    suggestions.push(s);
+                }
+                continue;
+            }
+
+            if in_suggestions && trimmed.starts_with("- [") {
+                if let Some(s) = current.take() {
+                    suggestions.push(s);
+                }
+                if let Some(end_bracket) = trimmed.find(']') {
+                    let suggestion_type = trimmed[3..end_bracket].trim().to_string();
+                    let description = trimmed[end_bracket+1..].trim_start_matches('-').trim().to_string();
+                    current = Some(cncoder_core::agent::SimplifySuggestion {
+                        suggestion_type,
+                        description,
+                        original: None,
+                        simplified: None,
+                    });
+                }
+            } else if in_suggestions {
+                if let Some(ref mut s) = current {
+                    if trimmed.starts_with("原始:") || trimmed.starts_with("原始：") {
+                        let code = trimmed.trim_start_matches("原始:").trim_start_matches("原始：").trim();
+                        s.original = Some(code.trim_start_matches('`').trim_end_matches('`').to_string());
+                    } else if trimmed.starts_with("简化:") || trimmed.starts_with("简化：") {
+                        let code = trimmed.trim_start_matches("简化:").trim_start_matches("简化：").trim();
+                        s.simplified = Some(code.trim_start_matches('`').trim_end_matches('`').to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(s) = current.take() {
+            suggestions.push(s);
+        }
+
+        SimplifyResult {
+            file_path: file_path.to_string(),
+            complexities,
+            suggestions,
+            lines_savable,
+        }
+    }
+
+    /// 打印简化报告
+    fn print_simplify_report(&self, results: &[SimplifyResult]) {
+        println!("\n{}", "═".repeat(60));
+        println!("🔧 代码简化分析报告");
+        println!("{}", "═".repeat(60));
+
+        let mut total_savable: u32 = 0;
+        let mut total_suggestions: usize = 0;
+
+        for result in results {
+            total_savable += result.lines_savable;
+            total_suggestions += result.suggestions.len();
+
+            println!("\n┌─ {} ─┐", result.file_path);
+
+            if result.complexities.is_empty() {
+                println!("│ ✅ 未发现复杂性问题");
+            } else {
+                println!("│ 复杂性问题:");
+                for issue in &result.complexities {
+                    println!("│   ⚠️ [{}] {} - {}", issue.issue_type, issue.location, issue.description);
+                }
+            }
+
+            if !result.suggestions.is_empty() {
+                println!("│");
+                println!("│ 简化建议:");
+                for suggestion in &result.suggestions {
+                    println!("│   💡 [{}] {}", suggestion.suggestion_type, suggestion.description);
+                    if let Some(ref original) = suggestion.original {
+                        println!("│      原始: {}", truncate_str(original, 80));
+                    }
+                    if let Some(ref simplified) = suggestion.simplified {
+                        println!("│      简化: {}", truncate_str(simplified, 80));
+                    }
+                }
+            }
+
+            if result.lines_savable > 0 {
+                println!("│");
+                println!("│ 📊 可节省行数: {}", result.lines_savable);
+            }
+
+            println!("└{}┘", "─".repeat(40));
+        }
+
+        println!("\n📊 总计: {} 个简化建议, 可节省 {} 行代码", total_suggestions, total_savable);
+        println!("{}", "═".repeat(60));
+    }
+
     /// 显示当前状态
     fn show_status(&self) {
         let provider_count = self.router.provider_count();
         let checkpoint_count = self.checkpoint_manager.as_ref().map(|m| m.checkpoint_count()).unwrap_or(0);
+        let task_count = self.scheduler.list_tasks().len();
         println!("╔════════════════════════════════════════╗");
         println!("║          CnCoder 当前状态               ║");
         println!("╠════════════════════════════════════════╣");
         println!("║ 模型: {:<32} ║", self.current_model);
         println!("║ 已注册提供商: {:<25} ║", provider_count);
         println!("║ Plan 模式: {:<28} ║", if self.plan_mode { "启用" } else { "关闭" });
+        println!("║ 待审批计划步骤: {:<22} ║", self.planned_steps.len());
         println!("║ 扩展思考: {:<28} ║", if self.extended_thinking.enabled { "启用" } else { "关闭" });
         println!("║ 思考级别: {:<28} ║", format!("{:?}", self.extended_thinking.effort_level));
+        println!("║ 输出风格: {:<28} ║", format!("{}", self.output_style));
         println!("║ 对话消息数: {:<25} ║", self.messages.len());
         println!("║ 累计输入 Token: {:<22} ║", self.total_prompt_tokens);
         println!("║ 累计输出 Token: {:<22} ║", self.total_completion_tokens);
         println!("║ 工具数量: {:<29} ║", self.tools.len());
         println!("║ 检查点数量: {:<26} ║", checkpoint_count);
+        println!("║ 定时任务数: {:<26} ║", task_count);
         println!("╚════════════════════════════════════════╝");
+    }
+
+    /// 生成会话回顾摘要
+    ///
+    /// 参考 Claude Code 的 /recap 功能：返回会话时自动总结之前的内容。
+    /// 使用模型生成摘要，如果模型不可用则降级为简单统计。
+    async fn execute_recap(&mut self) -> anyhow::Result<()> {
+        if self.messages.is_empty() {
+            println!("这是一个新会话，没有历史消息。");
+            return Ok(());
+        }
+
+        // 构建回顾提示词
+        let conversation = self
+            .messages
+            .iter()
+            .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+            .map(|m| {
+                format!(
+                    "{:?}: {}",
+                    m.role,
+                    m.content.chars().take(500).collect::<String>()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let recap_prompt = format!(
+            "请为以下对话生成一个简洁的回顾摘要，包括：\n\
+             1. 讨论的主要话题\n\
+             2. 已完成的工作\n\
+             3. 未完成的任务\n\
+             4. 重要的决策和结论\n\n\
+             对话内容:\n{}",
+            conversation
+        );
+
+        println!("📋 正在生成会话回顾...");
+
+        // 使用路由器调用模型生成摘要
+        let model = self.current_model.clone();
+        let request = ChatRequest::new(&model, vec![ChatMessage::user(&recap_prompt)]);
+
+        match self.router.route_and_chat(&recap_prompt, request).await {
+            Ok(response) => {
+                self.total_prompt_tokens += response.usage.prompt_tokens as u64;
+                self.total_completion_tokens += response.usage.completion_tokens as u64;
+
+                if let Some(choice) = response.choices.into_iter().next() {
+                    println!("\n📋 会话回顾:");
+                    println!("{}", "─".repeat(60));
+                    println!("{}", choice.message.content);
+                    println!("{}", "─".repeat(60));
+                } else {
+                    println!("模型返回空响应。");
+                }
+            }
+            Err(_) => {
+                // 降级：使用简单统计摘要
+                let user_count = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "user")
+                    .count();
+                let assistant_count = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "assistant")
+                    .count();
+                let tool_count = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "tool")
+                    .count();
+
+                println!("\n📋 会话回顾 (简单统计):");
+                println!("{}", "─".repeat(60));
+                println!("  用户消息: {} 条", user_count);
+                println!("  助手回复: {} 条", assistant_count);
+                println!("  工具调用: {} 次", tool_count);
+                println!("  总消息数: {} 条", self.messages.len());
+
+                // 提取用户消息的前几条作为话题摘要
+                let topics: Vec<String> = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "user")
+                    .take(3)
+                    .map(|m| m.content.chars().take(80).collect::<String>())
+                    .collect();
+                if !topics.is_empty() {
+                    println!("\n  早期话题:");
+                    for (i, topic) in topics.iter().enumerate() {
+                        println!("    {}. {}...", i + 1, topic);
+                    }
+                }
+                println!("{}", "─".repeat(60));
+            }
+        }
+
+        Ok(())
     }
 
     /// 列出检查点
@@ -835,6 +1614,38 @@ fn create_router(config: &CnCoderConfig, cli_model: &str, oss: bool) -> anyhow::
                 provider_config.default_model = cli_model.to_string();
                 Arc::new(AnthropicProvider::new(provider_config)?)
             }
+            "deepseek" => {
+                let api_key = config.get_api_key("deepseek")
+                    .ok_or_else(|| anyhow::anyhow!("DeepSeek API Key 未配置。请设置 DEEPSEEK_API_KEY 环境变量或在配置文件中添加。"))?;
+                let mut provider_config = ProviderConfig::deepseek(&api_key);
+                provider_config.default_model = cli_model.to_string();
+                Arc::new(DeepSeekProvider::new(provider_config)?)
+            }
+            "qwen" => {
+                let api_key = config.get_api_key("qwen")
+                    .ok_or_else(|| anyhow::anyhow!("通义千问 API Key 未配置。请设置 DASHSCOPE_API_KEY 环境变量或在配置文件中添加。"))?;
+                let mut provider_config = ProviderConfig::qwen(&api_key);
+                provider_config.default_model = cli_model.to_string();
+                Arc::new(QwenProvider::new(provider_config)?)
+            }
+            "zhipu" => {
+                let api_key = config.get_api_key("zhipu")
+                    .ok_or_else(|| anyhow::anyhow!("智谱 API Key 未配置。请设置 ZHIPU_API_KEY 环境变量或在配置文件中添加。"))?;
+                let mut provider_config = ProviderConfig::zhipu(&api_key);
+                provider_config.default_model = cli_model.to_string();
+                Arc::new(ZhipuProvider::new(provider_config)?)
+            }
+            "wenxin" => {
+                let api_key = config.get_api_key("wenxin")
+                    .ok_or_else(|| anyhow::anyhow!("文心 API Key 未配置。请设置 WENXIN_API_KEY 环境变量或在配置文件中添加。"))?;
+                let secret_key = std::env::var("WENXIN_SECRET_KEY")
+                    .ok()
+                    .or_else(|| config.api_keys.get("wenxin_secret").cloned())
+                    .ok_or_else(|| anyhow::anyhow!("文心 Secret Key 未配置。请设置 WENXIN_SECRET_KEY 环境变量。"))?;
+                let mut provider_config = ProviderConfig::wenxin(&api_key, &secret_key);
+                provider_config.default_model = cli_model.to_string();
+                Arc::new(WenxinProvider::new(provider_config)?)
+            }
             "ollama" => {
                 let provider_config = ProviderConfig::ollama(cli_model);
                 Arc::new(OpenAiProvider::new(provider_config)?)
@@ -875,6 +1686,11 @@ fn create_provider_from_entry(
         .and_then(|env_var| std::env::var(env_var).ok())
         .or_else(|| config.get_api_key(&entry.name));
 
+    // 获取 Secret Key（文心一言需要）
+    let secret_key = entry.secret_key_env.as_ref()
+        .and_then(|env_var| std::env::var(env_var).ok())
+        .or_else(|| config.api_keys.get(&format!("{}_secret", entry.name)).cloned());
+
     let provider: Arc<dyn ModelProvider> = match entry.provider_type.as_str() {
         "openai" => {
             let key = api_key.ok_or_else(|| anyhow::anyhow!("提供商 {} 的 API Key 未配置", entry.name))?;
@@ -893,6 +1709,40 @@ fn create_provider_from_entry(
                 provider_config.base_url = base_url.clone();
             }
             Arc::new(AnthropicProvider::new(provider_config)?)
+        }
+        "deepseek" => {
+            let key = api_key.ok_or_else(|| anyhow::anyhow!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::deepseek(&key);
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(DeepSeekProvider::new(provider_config)?)
+        }
+        "qwen" => {
+            let key = api_key.ok_or_else(|| anyhow::anyhow!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::qwen(&key);
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(QwenProvider::new(provider_config)?)
+        }
+        "zhipu" => {
+            let key = api_key.ok_or_else(|| anyhow::anyhow!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::zhipu(&key);
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(ZhipuProvider::new(provider_config)?)
+        }
+        "wenxin" => {
+            let key = api_key.ok_or_else(|| anyhow::anyhow!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let sk = secret_key.ok_or_else(|| anyhow::anyhow!("提供商 {} 的 Secret Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::wenxin(&key, &sk);
+            provider_config.default_model = entry.model.clone();
+            Arc::new(WenxinProvider::new(provider_config)?)
         }
         "ollama" => {
             let mut provider_config = ProviderConfig::ollama(&entry.model);
@@ -924,6 +1774,9 @@ fn create_executor(plan_mode: bool, project_dir: &str) -> Arc<ToolExecutor> {
         plan_mode,
         skip_approval: false,
         timeout_ms: 30_000,
+        max_file_read_size: 10 * 1024 * 1024,
+        command_timeout_secs: 120,
+        os_sandbox_config: None,
     };
     Arc::new(ToolExecutor::new(registry, context))
 }
@@ -944,13 +1797,24 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             println!("  /model <name>    切换模型");
             println!("  /models          列出所有可用模型");
             println!("  /plan            切换 Plan 模式（只读）");
+            println!("  /approve         批准当前计划并执行");
+            println!("  /reject          拒绝当前计划");
+            println!("  /showplan        显示当前计划步骤");
             println!("  /compact         手动压缩上下文");
+            println!("  /recap           生成会话回顾摘要");
             println!("  /think           切换扩展思考模式");
             println!("  /think <level>   设置思考级别 (low/medium/high/xhigh)");
+            println!("  /review [files]  代码审查（安全性/性能/可维护性/风格）");
+            println!("  /simplify <files> 代码简化分析");
             println!("  /status          显示当前状态");
             println!("  /clear           清空对话历史");
             println!("  /rewind [n|last] 回滚到指定检查点（默认回滚上一个）");
             println!("  /checkpoints     列出所有检查点");
+            println!("  /save            保存当前会话");
+            println!("  /schedule <cron> <cmd>  添加定时任务（cron 表达式）");
+            println!("  /loop <interval> <cmd>  添加循环任务");
+            println!("  /tasks           列出所有定时任务");
+            println!("  /style <style>   设置输出风格 (default/explanatory/learning/自定义)");
             println!();
         }
         "/exit" | "/quit" | "/q" => {
@@ -975,8 +1839,24 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         "/plan" => {
             session.toggle_plan_mode();
         }
+        "/approve" => {
+            if let Err(e) = session.approve_plan().await {
+                println!("[错误] 批准计划失败: {}", e);
+            }
+        }
+        "/reject" => {
+            session.reject_plan();
+        }
+        "/showplan" => {
+            session.show_plan();
+        }
         "/compact" => {
             session.compact_context();
+        }
+        "/recap" => {
+            if let Err(e) = session.execute_recap().await {
+                println!("[错误] 生成会话回顾失败: {}", e);
+            }
         }
         "/think" => {
             if args.is_empty() {
@@ -1002,6 +1882,166 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         }
         "/checkpoints" => {
             session.list_checkpoints();
+        }
+        "/save" => {
+            match SessionStore::default_path() {
+                Ok(_store) => {
+                    // 使用当前消息的第一条用户消息作为标题
+                    let title = session.messages.iter()
+                        .find(|m| m.role == "user")
+                        .map(|m| truncate_str(&m.content, 50));
+                    let session_id = uuid::Uuid::new_v4().to_string();
+                    let now = chrono::Utc::now();
+                    let data = cncoder_core::session_store::SessionData {
+                        id: session_id.clone(),
+                        title,
+                        created_at: now,
+                        updated_at: now,
+                        status: cncoder_core::session::SessionStatus::WaitingForUser,
+                        config: cncoder_core::session::SessionConfig::default(),
+                        messages: session.messages.clone(),
+                        snapshots: Vec::new(),
+                        snapshot_index: 0,
+                    };
+                    match serde_json::to_string_pretty(&data) {
+                        Ok(json) => {
+                            // 直接写入文件
+                            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                            let dir = home.join(".cncoder").join("sessions");
+                            let _ = std::fs::create_dir_all(&dir);
+                            let path = dir.join(format!("{}.json", session_id));
+                            match std::fs::write(&path, json) {
+                                Ok(_) => println!("✅ 会话已保存 (ID: {})", session_id),
+                                Err(e) => println!("[错误] 保存会话失败: {}", e),
+                            }
+                        }
+                        Err(e) => println!("[错误] 序列化会话失败: {}", e),
+                    }
+                }
+                Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+            }
+        }
+        "/review" => {
+            if let Err(e) = session.execute_review(args).await {
+                println!("[错误] 代码审查失败: {}", e);
+            }
+        }
+        "/simplify" => {
+            if let Err(e) = session.execute_simplify(args).await {
+                println!("[错误] 代码简化分析失败: {}", e);
+            }
+        }
+        "/schedule" => {
+            // 格式: /schedule "0 9 * * 1-5" /review
+            let rest = args.trim();
+            if rest.is_empty() {
+                println!("用法: /schedule <cron表达式> <命令>");
+                println!("示例: /schedule \"0 9 * * 1-5\" /review");
+                println!("      /schedule \"*/5 * * * *\" /review");
+            } else {
+                // 尝试解析带引号的 cron 表达式
+                let (expression, command) = if let Some(rest) = rest.strip_prefix('"') {
+                    // 带引号的 cron 表达式
+                    if let Some(end_quote) = rest.find('"') {
+                        let expr = &rest[..end_quote];
+                        let cmd = rest[end_quote + 1..].trim();
+                        (expr.to_string(), cmd.to_string())
+                    } else {
+                        println!("[错误] cron 表达式缺少闭合引号");
+                        return true;
+                    }
+                } else {
+                    // 不带引号：第一个空格前是 cron 表达式
+                    let parts: Vec<&str> = rest.splitn(2, ' ').collect();
+                    if parts.len() < 2 {
+                        println!("用法: /schedule <cron表达式> <命令>");
+                        println!("示例: /schedule \"0 9 * * 1-5\" /review");
+                        return true;
+                    }
+                    (parts[0].to_string(), parts[1].to_string())
+                };
+
+                if command.is_empty() {
+                    println!("[错误] 必须指定要执行的命令");
+                    return true;
+                }
+
+                match session.scheduler.add_cron_task(
+                    command.clone(),
+                    &expression,
+                    command,
+                    None,
+                ) {
+                    Ok(id) => println!("已添加定时任务 (ID: {}, cron: {})", id, expression),
+                    Err(e) => println!("添加定时任务失败: {}", e),
+                }
+            }
+        }
+        "/loop" => {
+            // 格式: /loop 5m /review
+            let rest = args.trim();
+            if rest.is_empty() {
+                println!("用法: /loop <间隔> <命令>");
+                println!("示例: /loop 5m /review");
+                println!("      /loop 1h /status");
+                println!("间隔单位: s(秒) m(分) h(时) d(天)");
+            } else {
+                let parts: Vec<&str> = rest.splitn(2, ' ').collect();
+                if parts.len() < 2 {
+                    println!("用法: /loop <间隔> <命令>");
+                    println!("示例: /loop 5m /review");
+                    return true;
+                }
+                let interval = parts[0];
+                let command = parts[1].to_string();
+                match session.scheduler.add_interval_task(
+                    command.clone(),
+                    interval,
+                    command,
+                    None,
+                ) {
+                    Ok(id) => println!("已添加循环任务 (ID: {}, 间隔: {})", id, interval),
+                    Err(e) => println!("添加循环任务失败: {}", e),
+                }
+            }
+        }
+        "/tasks" => {
+            let tasks = session.scheduler.list_tasks();
+            if tasks.is_empty() {
+                println!("没有定时任务");
+            } else {
+                println!("定时任务列表 (共 {} 个):", tasks.len());
+                println!("{}", "─".repeat(80));
+                for task in tasks {
+                    let status = if task.enabled { "启用" } else { "禁用" };
+                    let schedule_desc = match &task.schedule {
+                        cncoder_core::scheduler::ScheduleMode::Cron { expression } => format!("cron: {}", expression),
+                        cncoder_core::scheduler::ScheduleMode::Interval { seconds: _, description } => format!("间隔: {}", description),
+                        cncoder_core::scheduler::ScheduleMode::Once { delay_seconds } => format!("延迟: {}s", delay_seconds),
+                    };
+                    println!("[{}] {} - {} ({})", task.id, status, task.command, schedule_desc);
+                    println!("  下次执行: {}", task.next_run.as_deref().unwrap_or("N/A"));
+                }
+                println!("{}", "─".repeat(80));
+            }
+        }
+        "/style" => {
+            let style_str = args.trim();
+            if style_str.is_empty() {
+                println!("当前输出风格: {}", session.output_style);
+                println!("用法: /style <风格>");
+                println!("可选: default, explanatory, learning, <自定义指令>");
+            } else {
+                session.output_style = match style_str {
+                    "default" => OutputStyle::Default,
+                    "explanatory" => OutputStyle::Explanatory,
+                    "learning" => OutputStyle::Learning,
+                    other => OutputStyle::Custom {
+                        instructions: other.to_string(),
+                    },
+                };
+                println!("输出风格已设置为: {}", session.output_style);
+            }
         }
         _ => {
             println!("未知命令: {}。输入 /help 查看可用命令", command);
@@ -1139,6 +2179,33 @@ async fn main() -> anyhow::Result<()> {
 
     // ── 创建 REPL 会话 ──
     let mut session = ReplSession::new(router, executor, current_model, cli.plan);
+
+    // ── 恢复会话 ──
+    if let Some(ref session_id) = cli.resume {
+        match SessionStore::default_path() {
+            Ok(store) => {
+                match store.load(session_id).await {
+                    Ok(data) => {
+                        // 恢复对话消息历史
+                        session.messages = data.messages;
+                        if let Some(title) = &data.title {
+                            println!("📂 已恢复会话: {} (ID: {})", title, session_id);
+                        } else {
+                            println!("📂 已恢复会话 (ID: {})", session_id);
+                        }
+                        println!("   消息数: {}", session.messages.len());
+                        println!("   创建时间: {}", data.created_at.format("%Y-%m-%d %H:%M:%S UTC"));
+                    }
+                    Err(e) => {
+                        println!("[警告] 恢复会话失败: {}，将创建新会话", e);
+                    }
+                }
+            }
+            Err(e) => {
+                println!("[警告] 无法初始化会话存储: {}，恢复功能不可用", e);
+            }
+        }
+    }
 
     // ── 初始化检查点管理器 ──
     let abs_project_dir = std::fs::canonicalize(&project_dir)
@@ -1377,15 +2444,70 @@ fn handle_plugin(action: PluginAction) -> anyhow::Result<()> {
 fn handle_session(action: SessionAction) -> anyhow::Result<()> {
     match action {
         SessionAction::List => {
-            println!("📋 历史会话:");
-            println!("   (暂无历史会话)");
+            match SessionStore::default_path() {
+                Ok(store) => {
+                    // 使用 block_on 来运行异步操作
+                    let rt = tokio::runtime::Runtime::new()?;
+                    match rt.block_on(store.list()) {
+                        Ok(sessions) => {
+                            if sessions.is_empty() {
+                                println!("📋 历史会话: (暂无)");
+                            } else {
+                                println!("📋 历史会话 (共 {} 个):", sessions.len());
+                                println!("{:<36} {:<20} {:<8} {:<15} 标题", "ID", "更新时间", "消息数", "状态");
+                                println!("{}", "─".repeat(100));
+                                for s in &sessions {
+                                    let time_str = s.updated_at.format("%m-%d %H:%M").to_string();
+                                    let title = s.title.as_deref().unwrap_or("未命名");
+                                    println!("{:<36} {:<20} {:<8} {:<15} {}", s.id, time_str, s.message_count, format!("{:?}", s.status), title);
+                                }
+                                println!();
+                                println!("使用 cncoder --resume <ID> 恢复会话");
+                            }
+                        }
+                        Err(e) => println!("[错误] 列出会话失败: {}", e),
+                    }
+                }
+                Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+            }
         }
         SessionAction::Delete { id } => {
-            println!("🗑️  删除会话: {}", id);
+            match SessionStore::default_path() {
+                Ok(store) => {
+                    let rt = tokio::runtime::Runtime::new()?;
+                    match rt.block_on(store.delete(&id)) {
+                        Ok(()) => println!("🗑️ 已删除会话: {}", id),
+                        Err(e) => println!("[错误] 删除会话失败: {}", e),
+                    }
+                }
+                Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+            }
         }
         SessionAction::Export { id, format } => {
             let fmt = format.unwrap_or_else(|| "json".to_string());
-            println!("📤 导出会话 {} 为 {} 格式", id, fmt);
+            match SessionStore::default_path() {
+                Ok(store) => {
+                    let rt = tokio::runtime::Runtime::new()?;
+                    match rt.block_on(store.load(&id)) {
+                        Ok(data) => {
+                            match fmt.as_str() {
+                                "markdown" | "md" => {
+                                    let md = SessionStore::export_markdown(&data);
+                                    println!("{}", md);
+                                }
+                                _ => {
+                                    match SessionStore::export_json(&data) {
+                                        Ok(json) => println!("{}", json),
+                                        Err(e) => println!("[错误] 导出失败: {}", e),
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => println!("[错误] 加载会话失败: {}", e),
+                    }
+                }
+                Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+            }
         }
     }
     Ok(())
@@ -1430,6 +2552,7 @@ fn handle_help() -> anyhow::Result<()> {
     println!("  /models          列出所有可用模型");
     println!("  /plan            切换 Plan 模式");
     println!("  /compact         压缩上下文");
+    println!("  /recap           生成会话回顾摘要");
     println!("  /status          显示状态");
     println!("  /clear           清空对话");
     println!("  /rewind [n|last] 回滚到指定检查点");

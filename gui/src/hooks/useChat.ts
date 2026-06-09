@@ -1,6 +1,6 @@
 import { useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { ChatMessage, ToolCall } from "../types";
+import type { ChatMessage } from "../types";
 
 interface UseChatOptions {
   model?: string;
