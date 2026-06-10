@@ -11,6 +11,7 @@
 pub mod error;
 pub mod executor;
 pub mod mcp;
+pub mod partition;
 pub mod patch;
 pub mod registry;
 pub mod tool_search;
@@ -24,6 +25,7 @@ pub use mcp::{
     McpClient, McpHttpClient, McpServerConfig, McpTool, McpTransportConfig, PromptArgument,
     PromptInfo, PromptMessage, PromptMessageContent, PromptResult, ResourceContent, ResourceInfo,
 };
+pub use partition::{ToolPartition, partition_tool_names};
 pub use registry::ToolRegistry;
 pub use tool_search::{SearchableTool, ToolSearchIndex};
 pub use types::*;

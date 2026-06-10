@@ -669,7 +669,19 @@ impl Stream for OpenAiSseStream {
                             this.done = true;
                             return Poll::Ready(None);
                         }
-                        if let Ok(chunk) = serde_json::from_str::<ChatStreamChunk>(data) {
+                        if let Ok(mut chunk) = serde_json::from_str::<ChatStreamChunk>(data) {
+                            // DeepSeek reasoner 模型的 reasoning_content 映射为 thinking 增量
+                            for choice in &mut chunk.choices {
+                                if let Some(ref reasoning) = choice.delta.reasoning_content {
+                                    if !reasoning.is_empty() {
+                                        // 将 reasoning_content 合并到 thinking 字段
+                                        choice.delta.thinking = Some(match choice.delta.thinking.take() {
+                                            Some(existing) => format!("{}{}", existing, reasoning),
+                                            None => reasoning.clone(),
+                                        });
+                                    }
+                                }
+                            }
                             return Poll::Ready(Some(Ok(chunk)));
                         }
                         // 解析失败，跳过此行继续
@@ -1160,6 +1172,7 @@ impl AnthropicSseStream {
                                         arguments: None,
                                     }]),
                                     thinking: None,
+                                    reasoning_content: None,
                                 },
                                 finish_reason: None,
                             }],
@@ -1185,6 +1198,7 @@ impl AnthropicSseStream {
                                     content: Some(text),
                                     tool_calls: None,
                                     thinking: None,
+                                    reasoning_content: None,
                                 },
                                 finish_reason: None,
                             }],
@@ -1206,6 +1220,7 @@ impl AnthropicSseStream {
                                         arguments: Some(partial_json),
                                     }]),
                                     thinking: None,
+                                    reasoning_content: None,
                                 },
                                 finish_reason: None,
                             }],
@@ -1222,6 +1237,7 @@ impl AnthropicSseStream {
                                     content: None,
                                     tool_calls: None,
                                     thinking: Some(thinking),
+                                    reasoning_content: None,
                                 },
                                 finish_reason: None,
                             }],
@@ -1244,6 +1260,7 @@ impl AnthropicSseStream {
                             content: None,
                             tool_calls: None,
                             thinking: None,
+                            reasoning_content: None,
                         },
                         finish_reason: Some(stop_reason),
                     }],
@@ -1346,7 +1363,24 @@ impl DeepSeekProvider {
 #[async_trait]
 impl ModelProvider for DeepSeekProvider {
     async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
-        self.inner.chat(request).await
+        let is_reasoner = request.model.contains("reasoner");
+        let mut response = self.inner.chat(request).await?;
+
+        // DeepSeek reasoner 模型的 reasoning_content 映射到 thinking
+        if is_reasoner && response.thinking.is_none() {
+            if let Some(choice) = response.choices.first_mut() {
+                if let Some(reasoning) = choice.message.reasoning_content.take() {
+                    if !reasoning.is_empty() {
+                        response.thinking = Some(ThinkingBlock {
+                            thinking: reasoning,
+                            token_count: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(response)
     }
 
     async fn chat_stream(

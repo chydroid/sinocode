@@ -108,6 +108,8 @@ pub enum ToolCategory {
     ProjectManagement,
     /// 用户交互
     UserInteraction,
+    /// 系统信息
+    System,
     /// 自定义分类
     Custom(String),
 }

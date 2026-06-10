@@ -36,6 +36,9 @@ uuid = { workspace = true }
 # 文件搜索
 glob = { workspace = true }
 
+# 正则表达式
+regex = { workspace = true }
+
 # 内部依赖
 cncoder-sandbox = { workspace = true }
 

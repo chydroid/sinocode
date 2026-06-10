@@ -18,6 +18,8 @@ use std::time::Instant;
 /// 工具执行器
 ///
 /// 接收工具调用请求，在安全沙箱中执行工具，返回执行结果。
+/// 支持 Clone，用于并发执行时跨 tokio::spawn 传递。
+#[derive(Clone)]
 pub struct ToolExecutor {
     /// 工具注册表
     registry: Arc<ToolRegistry>,
@@ -135,6 +137,58 @@ impl ToolExecutor {
             results
         }
     }
+
+    /// 并发执行多个工具调用
+    ///
+    /// 对标 Claude Code 的 StreamingToolExecutor 并发执行。
+    /// 使用 tokio::spawn 并行执行所有工具调用，等待全部完成后返回结果。
+    /// 适用于已通过分区器确认可并发执行的工具（只读、无副作用）。
+    ///
+    /// # 参数
+    /// - `calls`: 工具调用列表，每项为 (工具名称, 参数 JSON)
+    ///
+    /// # 返回
+    /// 与输入顺序对应的执行结果列表
+    pub async fn execute_concurrent(
+        &self,
+        calls: &[(String, serde_json::Value)],
+    ) -> Vec<ToolResult<ToolExecutionResult>> {
+        if calls.is_empty() {
+            return Vec::new();
+        }
+
+        // 单个调用无需 spawn，直接执行
+        if calls.len() == 1 {
+            let (tool_name, args) = &calls[0];
+            return vec![self.execute(tool_name, args).await];
+        }
+
+        // 并发执行：每个工具调用在独立的 tokio 任务中运行
+        let mut handles = Vec::with_capacity(calls.len());
+
+        for (tool_name, args) in calls {
+            let executor = self.clone();
+            let tool_name = tool_name.clone();
+            let args = args.clone();
+            let handle = tokio::spawn(async move {
+                executor.execute(&tool_name, &args).await
+            });
+            handles.push(handle);
+        }
+
+        // 等待所有任务完成，按原始顺序收集结果
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            match handle.await {
+                Ok(result) => results.push(result),
+                Err(e) => results.push(Err(ToolError::ExecutionFailed {
+                    tool: "unknown".to_string(),
+                    message: format!("工具执行异常: {}", e),
+                })),
+            }
+        }
+        results
+    }
 }
 
 // =============================================================================
@@ -162,6 +216,22 @@ async fn match_tool_and_execute(
         "web_search" => execute_web_search(args, context).await,
         "web_fetch" => execute_web_fetch(args, context).await,
         "ask_user" => execute_ask_user(args, context).await,
+        // ── 新增工具 ──
+        "list_directory" => execute_list_directory(args, context).await,
+        "create_directory" => execute_create_directory(args, context).await,
+        "move_file" => execute_move_file(args, context).await,
+        "copy_file" => execute_copy_file(args, context).await,
+        "get_file_info" => execute_get_file_info(args, context).await,
+        "read_file_lines" => execute_read_file_lines(args, context).await,
+        "git_log" => execute_git_log(args, context).await,
+        "git_show" => execute_git_show(args, context).await,
+        "git_branch" => execute_git_branch(args, context).await,
+        "grep_search" => execute_grep_search(args, context).await,
+        "symbol_search" => execute_symbol_search(args, context).await,
+        "count_lines" => execute_count_lines(args, context).await,
+        "env_info" => execute_env_info(args, context).await,
+        "list_processes" => execute_list_processes(args, context).await,
+        "disk_usage" => execute_disk_usage(args, context).await,
         _ => Err(ToolError::ExecutionFailed {
             tool: tool_name.to_string(),
             message: format!("工具 '{}' 尚未实现执行逻辑", tool_name),
@@ -960,6 +1030,1019 @@ async fn execute_ask_user(
         "ask_user",
         format!("[需要用户输入] {}", question),
     ))
+}
+
+// =============================================================================
+// 新增工具执行函数
+// =============================================================================
+
+/// 执行 list_directory：列出目录内容
+///
+/// 参数: path (必须), recursive (可选，默认 false)
+async fn execute_list_directory(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let dir_path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
+        tool: "list_directory".to_string(),
+        message: "缺少必需参数 path".to_string(),
+    })?;
+
+    let full_path = resolve_path(dir_path, context)?;
+
+    let recursive = args
+        .get("recursive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // 检查路径是否为目录
+    let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "list_directory".to_string(),
+            message: format!("无法访问路径 '{}': {}", full_path.display(), e),
+        }
+    })?;
+
+    if !metadata.is_dir() {
+        return Err(ToolError::ExecutionFailed {
+            tool: "list_directory".to_string(),
+            message: format!("'{}' 不是目录", full_path.display()),
+        });
+    }
+
+    let mut entries = Vec::new();
+    list_directory_recursive(&full_path, recursive, &mut entries).await?;
+
+    let result = if entries.is_empty() {
+        format!("目录 '{}' 为空", full_path.display())
+    } else {
+        format!(
+            "目录 '{}' 内容 ({} 项):\n{}",
+            full_path.display(),
+            entries.len(),
+            entries.join("\n")
+        )
+    };
+
+    Ok(ToolExecutionResult::success(
+        "list_directory",
+        truncate_output(&result, 50000),
+    ))
+}
+
+/// 递归列出目录内容的辅助函数
+///
+/// 使用 Box::pin 处理递归 async fn，需要 Send 以支持 tokio::spawn
+fn list_directory_recursive<'a>(
+    dir: &'a Path,
+    recursive: bool,
+    entries: &'a mut Vec<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult<()>> + Send + 'a>> {
+    Box::pin(async move {
+        let mut read_dir = tokio::fs::read_dir(dir).await.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "list_directory".to_string(),
+                message: format!("读取目录 '{}' 失败: {}", dir.display(), e),
+            }
+        })?;
+
+        while let Some(entry) = read_dir.next_entry().await.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "list_directory".to_string(),
+                message: format!("读取目录条目失败: {}", e),
+            }
+        })? {
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let file_type = entry.file_type().await.map_err(|e| {
+                ToolError::ExecutionFailed {
+                    tool: "list_directory".to_string(),
+                    message: format!("获取文件类型失败: {}", e),
+                }
+            })?;
+
+            if file_type.is_dir() {
+                entries.push(format!("[DIR]  {}", file_name));
+                if recursive {
+                    list_directory_recursive(&entry.path(), true, entries).await?;
+                }
+            } else {
+                entries.push(format!("[FILE] {}", file_name));
+            }
+        }
+
+        // 排序：目录在前，文件在后
+        entries.sort_by(|a, b| {
+            let a_is_dir = a.starts_with("[DIR]");
+            let b_is_dir = b.starts_with("[DIR]");
+            match (a_is_dir, b_is_dir) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.cmp(b),
+            }
+        });
+
+        Ok(())
+    })
+}
+
+/// 执行 create_directory：创建目录
+///
+/// 参数: path (必须)
+async fn execute_create_directory(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let dir_path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
+        tool: "create_directory".to_string(),
+        message: "缺少必需参数 path".to_string(),
+    })?;
+
+    let full_path = resolve_path(dir_path, context)?;
+
+    tokio::fs::create_dir_all(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "create_directory".to_string(),
+            message: format!("创建目录 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+
+    Ok(ToolExecutionResult::success(
+        "create_directory",
+        format!("成功创建目录: {}", full_path.display()),
+    ))
+}
+
+/// 执行 move_file：移动/重命名文件
+///
+/// 参数: source (必须), destination (必须)
+async fn execute_move_file(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let source = get_string_arg(args, "source").map_err(|_| ToolError::InvalidArguments {
+        tool: "move_file".to_string(),
+        message: "缺少必需参数 source".to_string(),
+    })?;
+    let destination = get_string_arg(args, "destination").map_err(|_| ToolError::InvalidArguments {
+        tool: "move_file".to_string(),
+        message: "缺少必需参数 destination".to_string(),
+    })?;
+
+    let src_path = resolve_path(source, context)?;
+    let dst_path = resolve_path(destination, context)?;
+
+    // 确保目标父目录存在
+    if let Some(parent) = dst_path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "move_file".to_string(),
+                message: format!("创建目标目录 '{}' 失败: {}", parent.display(), e),
+            }
+        })?;
+    }
+
+    tokio::fs::rename(&src_path, &dst_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "move_file".to_string(),
+            message: format!(
+                "移动文件 '{}' -> '{}' 失败: {}",
+                src_path.display(),
+                dst_path.display(),
+                e
+            ),
+        }
+    })?;
+
+    Ok(ToolExecutionResult::success(
+        "move_file",
+        format!(
+            "成功移动文件: {} -> {}",
+            src_path.display(),
+            dst_path.display()
+        ),
+    ))
+}
+
+/// 执行 copy_file：复制文件
+///
+/// 参数: source (必须), destination (必须)
+async fn execute_copy_file(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let source = get_string_arg(args, "source").map_err(|_| ToolError::InvalidArguments {
+        tool: "copy_file".to_string(),
+        message: "缺少必需参数 source".to_string(),
+    })?;
+    let destination = get_string_arg(args, "destination").map_err(|_| ToolError::InvalidArguments {
+        tool: "copy_file".to_string(),
+        message: "缺少必需参数 destination".to_string(),
+    })?;
+
+    let src_path = resolve_path(source, context)?;
+    let dst_path = resolve_path(destination, context)?;
+
+    // 确保目标父目录存在
+    if let Some(parent) = dst_path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "copy_file".to_string(),
+                message: format!("创建目标目录 '{}' 失败: {}", parent.display(), e),
+            }
+        })?;
+    }
+
+    tokio::fs::copy(&src_path, &dst_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "copy_file".to_string(),
+            message: format!(
+                "复制文件 '{}' -> '{}' 失败: {}",
+                src_path.display(),
+                dst_path.display(),
+                e
+            ),
+        }
+    })?;
+
+    Ok(ToolExecutionResult::success(
+        "copy_file",
+        format!(
+            "成功复制文件: {} -> {}",
+            src_path.display(),
+            dst_path.display()
+        ),
+    ))
+}
+
+/// 执行 get_file_info：获取文件元信息
+///
+/// 参数: path (必须)
+async fn execute_get_file_info(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file_path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
+        tool: "get_file_info".to_string(),
+        message: "缺少必需参数 path".to_string(),
+    })?;
+
+    let full_path = resolve_path(file_path, context)?;
+
+    let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "get_file_info".to_string(),
+            message: format!("无法获取文件信息 '{}': {}", full_path.display(), e),
+        }
+    })?;
+
+    let file_type = if metadata.is_dir() {
+        "目录"
+    } else if metadata.is_symlink() {
+        "符号链接"
+    } else {
+        "文件"
+    };
+
+    let size = metadata.len();
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let readonly = metadata.permissions().readonly();
+
+    let result = format!(
+        "路径: {}\n类型: {}\n大小: {} 字节\n修改时间 (Unix): {}\n只读: {}",
+        full_path.display(),
+        file_type,
+        size,
+        modified,
+        readonly
+    );
+
+    Ok(ToolExecutionResult::success("get_file_info", result))
+}
+
+/// 执行 read_file_lines：读取文件指定行范围
+///
+/// 参数: path (必须), start_line (必须), end_line (必须)
+/// 行号从 1 开始
+async fn execute_read_file_lines(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file_path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
+        tool: "read_file_lines".to_string(),
+        message: "缺少必需参数 path".to_string(),
+    })?;
+
+    let start_line = args
+        .get("start_line")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "read_file_lines".to_string(),
+            message: "缺少必需参数 start_line".to_string(),
+        })? as usize;
+
+    let end_line = args
+        .get("end_line")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "read_file_lines".to_string(),
+            message: "缺少必需参数 end_line".to_string(),
+        })? as usize;
+
+    if start_line == 0 || end_line == 0 {
+        return Err(ToolError::InvalidArguments {
+            tool: "read_file_lines".to_string(),
+            message: "行号必须从 1 开始".to_string(),
+        });
+    }
+
+    if start_line > end_line {
+        return Err(ToolError::InvalidArguments {
+            tool: "read_file_lines".to_string(),
+            message: "start_line 不能大于 end_line".to_string(),
+        });
+    }
+
+    let full_path = resolve_path(file_path, context)?;
+
+    let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "read_file_lines".to_string(),
+            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+
+    // 行号从 1 开始，转为 0 索引
+    let start_idx = (start_line - 1).min(total_lines);
+    let end_idx = end_line.min(total_lines);
+
+    if start_idx >= total_lines {
+        return Ok(ToolExecutionResult::success(
+            "read_file_lines",
+            format!("文件共 {} 行，起始行 {} 超出范围", total_lines, start_line),
+        ));
+    }
+
+    // 带行号输出
+    let result_lines: Vec<String> = lines[start_idx..end_idx]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{}→{}", start_idx + i + 1, line))
+        .collect();
+
+    let result = format!(
+        "文件: {} (共 {} 行，显示第 {}-{} 行)\n{}",
+        full_path.display(),
+        total_lines,
+        start_idx + 1,
+        end_idx,
+        result_lines.join("\n")
+    );
+
+    Ok(ToolExecutionResult::success(
+        "read_file_lines",
+        truncate_output(&result, 50000),
+    ))
+}
+
+/// 执行 git_log：查看 Git 提交日志
+///
+/// 参数: count (可选，默认 10), path (可选)
+async fn execute_git_log(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let count = args
+        .get("count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10);
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(["log", "--oneline"])
+        .arg(format!("-{}", count))
+        .current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    // 如果指定了路径，添加路径过滤
+    if let Some(path) = get_optional_string_arg(args, "path") {
+        cmd.arg("--").arg(path);
+    }
+
+    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "git_log".to_string(),
+        message: format!("执行 git log 失败: {}", e),
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() && !stderr.is_empty() {
+        return Ok(ToolExecutionResult::failure(
+            "git_log",
+            format!("git log 错误: {}", stderr.trim()),
+        ));
+    }
+
+    let result = if stdout.is_empty() {
+        "没有提交记录".to_string()
+    } else {
+        truncate_output(&stdout, 50000)
+    };
+
+    Ok(ToolExecutionResult::success("git_log", result))
+}
+
+/// 执行 git_show：查看 Git 提交内容
+///
+/// 参数: revision (必须)
+async fn execute_git_show(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let revision = get_string_arg(args, "revision").map_err(|_| ToolError::InvalidArguments {
+        tool: "git_show".to_string(),
+        message: "缺少必需参数 revision".to_string(),
+    })?;
+
+    let output = tokio::process::Command::new("git")
+        .args(["show", revision])
+        .current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "git_show".to_string(),
+            message: format!("执行 git show 失败: {}", e),
+        })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        return Ok(ToolExecutionResult::failure(
+            "git_show",
+            format!("git show 错误: {}", stderr.trim()),
+        ));
+    }
+
+    Ok(ToolExecutionResult::success(
+        "git_show",
+        truncate_output(&stdout, 50000),
+    ))
+}
+
+/// 执行 git_branch：列出/创建/删除分支
+///
+/// 参数: action (必须: "list"|"create"|"delete"), name (可选)
+async fn execute_git_branch(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let action = get_string_arg(args, "action").map_err(|_| ToolError::InvalidArguments {
+        tool: "git_branch".to_string(),
+        message: "缺少必需参数 action".to_string(),
+    })?;
+
+    let (cmd_args, action_desc) = match action {
+        "list" => (vec!["branch".to_string()], "列出分支"),
+        "create" => {
+            let name = get_string_arg(args, "name").map_err(|_| ToolError::InvalidArguments {
+                tool: "git_branch".to_string(),
+                message: "create 操作需要参数 name".to_string(),
+            })?;
+            (vec!["branch".to_string(), name.to_string()], "创建分支")
+        }
+        "delete" => {
+            let name = get_string_arg(args, "name").map_err(|_| ToolError::InvalidArguments {
+                tool: "git_branch".to_string(),
+                message: "delete 操作需要参数 name".to_string(),
+            })?;
+            (vec!["branch".to_string(), "-d".to_string(), name.to_string()], "删除分支")
+        }
+        _ => {
+            return Err(ToolError::InvalidArguments {
+                tool: "git_branch".to_string(),
+                message: format!("无效的 action: '{}'，支持: list/create/delete", action),
+            });
+        }
+    };
+
+    let output = tokio::process::Command::new("git")
+        .args(&cmd_args)
+        .current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "git_branch".to_string(),
+            message: format!("执行 git branch 失败: {}", e),
+        })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        return Ok(ToolExecutionResult::failure(
+            "git_branch",
+            format!("git branch {} 错误: {}", action_desc, stderr.trim()),
+        ));
+    }
+
+    let result = if stdout.is_empty() && stderr.is_empty() {
+        format!("{}成功", action_desc)
+    } else if stdout.is_empty() {
+        truncate_output(&stderr, 50000)
+    } else {
+        truncate_output(&stdout, 50000)
+    };
+
+    Ok(ToolExecutionResult::success("git_branch", result))
+}
+
+/// 执行 grep_search：正则搜索文件内容
+///
+/// 参数: pattern (必须), path (可选), file_pattern (可选), case_insensitive (可选)
+async fn execute_grep_search(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let pattern = get_string_arg(args, "pattern").map_err(|_| ToolError::InvalidArguments {
+        tool: "grep_search".to_string(),
+        message: "缺少必需参数 pattern".to_string(),
+    })?;
+
+    let case_insensitive = args
+        .get("case_insensitive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // 编译正则表达式
+    let re = regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+        .map_err(|e| ToolError::InvalidArguments {
+            tool: "grep_search".to_string(),
+            message: format!("无效的正则表达式 '{}': {}", pattern, e),
+        })?;
+
+    let search_dir = get_optional_string_arg(args, "path")
+        .map(|p| resolve_path(p, context))
+        .transpose()?
+        .unwrap_or_else(|| PathBuf::from(&context.working_dir));
+
+    let file_glob = get_optional_string_arg(args, "file_pattern").unwrap_or("**/*");
+
+    // 构建 glob 模式
+    let full_glob = if file_glob.starts_with('/') || file_glob.starts_with('\\') {
+        file_glob.to_string()
+    } else {
+        let dir_str = search_dir.to_string_lossy();
+        format!("{}{}{}", dir_str, std::path::MAIN_SEPARATOR, file_glob)
+    };
+
+    let mut results = Vec::new();
+
+    match glob::glob(&full_glob) {
+        Ok(paths) => {
+            for entry in paths {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        tracing::warn!("glob 匹配路径出错: {}", e);
+                        continue;
+                    }
+                };
+
+                // 只搜索文件
+                if !entry.is_file() {
+                    continue;
+                }
+
+                let file_content = match tokio::fs::read_to_string(&entry).await {
+                    Ok(c) => c,
+                    Err(_) => continue, // 跳过无法读取的文件
+                };
+
+                // 逐行正则匹配
+                for (line_num, line) in file_content.lines().enumerate() {
+                    if re.is_match(line) {
+                        let file_path_str = entry.to_string_lossy().to_string();
+                        results.push(format!("{}:{}: {}", file_path_str, line_num + 1, line));
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "grep_search".to_string(),
+                message: format!("无效的 glob 模式 '{}': {}", file_glob, e),
+            });
+        }
+    }
+
+    let count = results.len();
+    let result = if results.is_empty() {
+        format!("未找到匹配正则 '{}' 的内容", pattern)
+    } else {
+        format!(
+            "找到 {} 处匹配:\n{}",
+            count,
+            results.join("\n")
+        )
+    };
+
+    Ok(ToolExecutionResult::success(
+        "grep_search",
+        truncate_output(&result, 50000),
+    ))
+}
+
+/// 执行 symbol_search：搜索代码符号定义
+///
+/// 参数: symbol (必须), path (可选)
+/// 使用正则匹配 fn /struct /enum /impl /class /def /function 等定义模式
+async fn execute_symbol_search(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let symbol = get_string_arg(args, "symbol").map_err(|_| ToolError::InvalidArguments {
+        tool: "symbol_search".to_string(),
+        message: "缺少必需参数 symbol".to_string(),
+    })?;
+
+    let search_dir = get_optional_string_arg(args, "path")
+        .map(|p| resolve_path(p, context))
+        .transpose()?
+        .unwrap_or_else(|| PathBuf::from(&context.working_dir));
+
+    // 构建符号定义的正则模式
+    // 匹配 Rust: fn/struct/enum/impl/trait, Python: def/class, JS/TS: function/class, Go: func/type
+    let symbol_pattern = format!(
+        r"(?:fn |struct |enum |impl |trait |class |def |function |func |type |interface )\s*{}",
+        regex::escape(symbol)
+    );
+
+    let re = regex::Regex::new(&symbol_pattern).map_err(|e| ToolError::ExecutionFailed {
+        tool: "symbol_search".to_string(),
+        message: format!("编译符号正则失败: {}", e),
+    })?;
+
+    let full_glob = format!(
+        "{}{}**/*",
+        search_dir.to_string_lossy(),
+        std::path::MAIN_SEPARATOR
+    );
+
+    let mut results = Vec::new();
+
+    match glob::glob(&full_glob) {
+        Ok(paths) => {
+            for entry in paths {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        tracing::warn!("glob 匹配路径出错: {}", e);
+                        continue;
+                    }
+                };
+
+                if !entry.is_file() {
+                    continue;
+                }
+
+                let file_content = match tokio::fs::read_to_string(&entry).await {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+
+                for (line_num, line) in file_content.lines().enumerate() {
+                    if re.is_match(line) {
+                        let file_path_str = entry.to_string_lossy().to_string();
+                        results.push(format!("{}:{}: {}", file_path_str, line_num + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "symbol_search".to_string(),
+                message: format!("glob 搜索失败: {}", e),
+            });
+        }
+    }
+
+    let count = results.len();
+    let result = if results.is_empty() {
+        format!("未找到符号 '{}' 的定义", symbol)
+    } else {
+        format!(
+            "找到 {} 个符号定义:\n{}",
+            count,
+            results.join("\n")
+        )
+    };
+
+    Ok(ToolExecutionResult::success(
+        "symbol_search",
+        truncate_output(&result, 50000),
+    ))
+}
+
+/// 执行 count_lines：统计代码行数
+///
+/// 参数: path (必须), file_pattern (可选)
+async fn execute_count_lines(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let target_path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
+        tool: "count_lines".to_string(),
+        message: "缺少必需参数 path".to_string(),
+    })?;
+
+    let full_path = resolve_path(target_path, context)?;
+
+    let file_glob = get_optional_string_arg(args, "file_pattern").unwrap_or("**/*");
+
+    // 判断目标是文件还是目录
+    let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "count_lines".to_string(),
+            message: format!("无法访问路径 '{}': {}", full_path.display(), e),
+        }
+    })?;
+
+    if metadata.is_file() {
+        // 单个文件：直接统计行数
+        let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "count_lines".to_string(),
+                message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+            }
+        })?;
+        let line_count = content.lines().count();
+        return Ok(ToolExecutionResult::success(
+            "count_lines",
+            format!("{}: {} 行", full_path.display(), line_count),
+        ));
+    }
+
+    // 目录：遍历匹配文件并统计
+    let full_glob = if file_glob.starts_with('/') || file_glob.starts_with('\\') {
+        file_glob.to_string()
+    } else {
+        let dir_str = full_path.to_string_lossy();
+        format!("{}{}{}", dir_str, std::path::MAIN_SEPARATOR, file_glob)
+    };
+
+    let mut total_lines = 0usize;
+    let mut file_count = 0usize;
+    let mut file_details = Vec::new();
+
+    match glob::glob(&full_glob) {
+        Ok(paths) => {
+            for entry in paths {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        tracing::warn!("glob 匹配路径出错: {}", e);
+                        continue;
+                    }
+                };
+
+                if !entry.is_file() {
+                    continue;
+                }
+
+                let content = match tokio::fs::read_to_string(&entry).await {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+
+                let line_count = content.lines().count();
+                total_lines += line_count;
+                file_count += 1;
+                file_details.push(format!("{}: {} 行", entry.to_string_lossy(), line_count));
+            }
+        }
+        Err(e) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "count_lines".to_string(),
+                message: format!("无效的 glob 模式 '{}': {}", file_glob, e),
+            });
+        }
+    }
+
+    let result = if file_count == 0 {
+        format!("在 '{}' 中未找到匹配 '{}' 的文件", full_path.display(), file_glob)
+    } else {
+        format!(
+            "共 {} 个文件，{} 行:\n{}",
+            file_count,
+            total_lines,
+            file_details.join("\n")
+        )
+    };
+
+    Ok(ToolExecutionResult::success(
+        "count_lines",
+        truncate_output(&result, 50000),
+    ))
+}
+
+/// 执行 env_info：获取环境信息
+///
+/// 无参数
+async fn execute_env_info(
+    _args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let family = std::env::consts::FAMILY;
+
+    // 获取 PATH 环境变量
+    let path_var = std::env::var("PATH").unwrap_or_else(|_| "<未设置>".to_string());
+    // 获取 HOME/USERPROFILE
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| "<未设置>".to_string());
+    // 获取 SHELL 或 COMSPEC
+    let shell = std::env::var("SHELL")
+        .or_else(|_| std::env::var("COMSPEC"))
+        .unwrap_or_else(|_| "<未设置>".to_string());
+    // 当前工作目录
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "<未知>".to_string());
+
+    let result = format!(
+        "操作系统: {}\n架构: {}\n系统族: {}\nShell: {}\n主目录: {}\n工作目录: {}\nPATH: {}",
+        os, arch, family, shell, home, cwd, path_var
+    );
+
+    Ok(ToolExecutionResult::success(
+        "env_info",
+        truncate_output(&result, 50000),
+    ))
+}
+
+/// 执行 list_processes：列出运行中的进程
+///
+/// 参数: filter (可选)
+async fn execute_list_processes(
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let filter = get_optional_string_arg(args, "filter");
+
+    // 根据平台选择命令
+    let (shell, shell_arg, command) = if cfg!(target_os = "windows") {
+        ("cmd", "/C", "tasklist")
+    } else {
+        ("sh", "-c", "ps aux")
+    };
+
+    let output = tokio::process::Command::new(shell)
+        .arg(shell_arg)
+        .arg(command)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "list_processes".to_string(),
+            message: format!("获取进程列表失败: {}", e),
+        })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    // 如果有过滤条件，筛选匹配行
+    let result = if let Some(filter) = filter {
+        let filtered: Vec<&str> = stdout
+            .lines()
+            .filter(|line| line.to_lowercase().contains(&filter.to_lowercase()))
+            .collect();
+        if filtered.is_empty() {
+            format!("未找到匹配 '{}' 的进程", filter)
+        } else {
+            filtered.join("\n")
+        }
+    } else {
+        stdout.to_string()
+    };
+
+    Ok(ToolExecutionResult::success(
+        "list_processes",
+        truncate_output(&result, 50000),
+    ))
+}
+
+/// 执行 disk_usage：查看磁盘使用情况
+///
+/// 参数: path (可选)
+async fn execute_disk_usage(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let target_path = get_optional_string_arg(args, "path")
+        .map(|p| resolve_path(p, context))
+        .transpose()?
+        .unwrap_or_else(|| PathBuf::from(&context.working_dir));
+
+    // 计算目录大小
+    let total_size = compute_dir_size(&target_path).await?;
+
+    // 格式化大小
+    let formatted_size = format_size(total_size);
+
+    let result = format!(
+        "路径: {}\n总大小: {} ({} 字节)",
+        target_path.display(),
+        formatted_size,
+        total_size
+    );
+
+    Ok(ToolExecutionResult::success("disk_usage", result))
+}
+
+/// 递归计算目录大小
+///
+/// 使用 Box::pin 处理递归 async fn，需要 Send 以支持 tokio::spawn
+fn compute_dir_size(path: &Path) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult<u64>> + Send + '_>> {
+    Box::pin(async move {
+        let metadata = tokio::fs::metadata(path).await.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "disk_usage".to_string(),
+                message: format!("无法访问路径 '{}': {}", path.display(), e),
+            }
+        })?;
+
+        if metadata.is_file() {
+            return Ok(metadata.len());
+        }
+
+        let mut total_size = 0u64;
+        let mut entries = tokio::fs::read_dir(path).await.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "disk_usage".to_string(),
+                message: format!("读取目录 '{}' 失败: {}", path.display(), e),
+            }
+        })?;
+
+        while let Some(entry) = entries.next_entry().await.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "disk_usage".to_string(),
+                message: format!("读取目录条目失败: {}", e),
+            }
+        })? {
+            let file_type = entry.file_type().await.map_err(|e| {
+                ToolError::ExecutionFailed {
+                    tool: "disk_usage".to_string(),
+                    message: format!("获取文件类型失败: {}", e),
+                }
+            })?;
+
+            if file_type.is_dir() {
+                total_size += compute_dir_size(&entry.path()).await?;
+            } else {
+                total_size += entry.metadata().await.map(|m| m.len()).unwrap_or(0);
+            }
+        }
+
+        Ok(total_size)
+    })
+}
+
+/// 格式化文件大小为人类可读格式
+fn format_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    const TB: u64 = GB * 1024;
+
+    if bytes >= TB {
+        format!("{:.2} TB", bytes as f64 / TB as f64)
+    } else if bytes >= GB {
+        format!("{:.2} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.2} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.2} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{} B", bytes)
+    }
 }
 
 // =============================================================================

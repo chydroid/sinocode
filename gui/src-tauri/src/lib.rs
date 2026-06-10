@@ -489,12 +489,14 @@ async fn send_message(
                                 "duration_ms": duration_ms,
                             }),
                         },
-                        AgentStreamEvent::ApprovalRequired { tool_name, risk_level, args } => AgentEventData {
+                        AgentStreamEvent::ApprovalRequired { tools } => AgentEventData {
                             event_type: "approval_required".to_string(),
                             data: serde_json::json!({
-                                "tool_name": tool_name,
-                                "risk_level": risk_level,
-                                "args": args,
+                                "tools": tools.iter().map(|(name, risk, args)| serde_json::json!({
+                                    "tool_name": name,
+                                    "risk_level": risk,
+                                    "args": args,
+                                })).collect::<Vec<_>>(),
                             }),
                         },
                         AgentStreamEvent::CompactionPerformed { messages_before, messages_after } => AgentEventData {

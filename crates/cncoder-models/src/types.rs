@@ -113,6 +113,10 @@ pub struct ChatMessage {
     /// 消息名称（可选，用于区分同角色的多个消息）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+
+    /// DeepSeek 推理内容（reasoning_content，仅 assistant 角色）
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
 }
 
 impl ChatMessage {
@@ -124,6 +128,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }
     }
 
@@ -135,6 +140,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }
     }
 
@@ -146,6 +152,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }
     }
 
@@ -157,6 +164,7 @@ impl ChatMessage {
             tool_calls: Some(tool_calls),
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }
     }
 
@@ -168,6 +176,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             name: None,
+            reasoning_content: None,
         }
     }
 }
@@ -362,6 +371,10 @@ pub struct DeltaMessage {
     /// 增量思考内容（扩展思考模式下的思考片段）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+
+    /// DeepSeek 推理内容（reasoning_content）
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
 }
 
 /// 增量工具调用

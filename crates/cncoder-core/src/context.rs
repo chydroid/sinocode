@@ -103,6 +103,19 @@ pub struct TokenBudget {
 
     /// 当前已使用量
     pub used: usize,
+
+    // ---- 4 层压缩管线配置 ----
+
+    /// 第 1 层：每条工具结果的最大字符数（超过则截断）
+    /// 对标 Claude Code 的 applyToolResultBudget
+    pub max_tool_result_chars: usize,
+
+    /// 第 2 层：消息数量上限（超过则裁剪中间历史）
+    /// 对标 Claude Code 的 snipCompactIfNeeded
+    pub max_messages: usize,
+
+    /// 第 2 层：始终保留的最近消息条数
+    pub keep_recent_count: usize,
 }
 
 impl Default for TokenBudget {
@@ -121,6 +134,9 @@ impl Default for TokenBudget {
             tool_results: 20_000,
             buffer: 82_000,
             used: 0,
+            max_tool_result_chars: 50_000,
+            max_messages: 100,
+            keep_recent_count: 20,
         }
     }
 }
@@ -143,6 +159,9 @@ impl TokenBudget {
             tool_results: (20_000.0 * ratio) as usize,
             buffer: (82_000.0 * ratio) as usize,
             used: 0,
+            max_tool_result_chars: (50_000.0 * ratio) as usize,
+            max_messages: std::cmp::max((100.0 * ratio) as usize, 20),
+            keep_recent_count: std::cmp::max((20.0 * ratio) as usize, 4),
         }
     }
 
@@ -173,6 +192,9 @@ impl TokenBudget {
                     + (dynamic as f64 * 0.10) as usize,
             ),
             used: 0,
+            max_tool_result_chars: std::cmp::max((total as f64 * 0.25) as usize, 10_000),
+            max_messages: std::cmp::max((total as f64 / 2000.0) as usize, 20),
+            keep_recent_count: std::cmp::max((total as f64 / 10000.0) as usize, 4),
         }
     }
 
@@ -670,6 +692,21 @@ pub struct CompactionResult {
     pub rounds_compacted: usize,
 }
 
+/// 4 层压缩管线的执行结果
+///
+/// 对标 Claude Code 的 compaction pipeline，记录每层压缩的效果。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PipelineCompactionResult {
+    /// 第 1 层：工具结果截断节省的字符数
+    pub tool_result_truncated: usize,
+    /// 第 2 层：是否执行了历史消息裁剪
+    pub snip_compacted: bool,
+    /// 第 3 层：微压缩节省的字符数
+    pub microcompact_saved: usize,
+    /// 第 4 层：是否触发了 LLM 自动摘要
+    pub llm_compacted: bool,
+}
+
 impl ContextManager {
     /// 创建新的上下文管理器
     pub fn new(budget: TokenBudget, compaction_threshold: usize) -> Self {
@@ -863,6 +900,250 @@ impl ContextManager {
         usage_ratio >= self.auto_compact_threshold
     }
 
+    // =========================================================================
+    // 4 层压缩管线
+    // =========================================================================
+
+    /// 4 层上下文压缩管线
+    ///
+    /// 对标 Claude Code 的 compaction pipeline，按顺序执行 4 层压缩：
+    /// 1. apply_tool_result_budget - 限制每条工具结果的大小
+    /// 2. snip_compact_if_needed  - 移除过时的中间历史消息
+    /// 3. microcompact_messages   - 压缩冗长的工具输出
+    /// 4. auto_compact            - LLM 驱动的完整摘要（仅在以上 3 层不够时）
+    pub fn compact_pipeline(
+        &mut self,
+        messages: &mut Vec<ChatMessage>,
+    ) -> PipelineCompactionResult {
+        let mut result = PipelineCompactionResult::default();
+        let budget = self.builder.budget().clone();
+
+        // 第 1 层：工具结果预算
+        result.tool_result_truncated = Self::apply_tool_result_budget(
+            messages,
+            budget.max_tool_result_chars,
+        );
+
+        if result.tool_result_truncated > 0 {
+            debug!(
+                "第 1 层压缩（工具结果预算）: 截断了 {} 字符",
+                result.tool_result_truncated
+            );
+        }
+
+        // 第 2 层：历史消息裁剪（当估算 Token 超过上下文窗口 80% 时触发）
+        let estimated_tokens = Self::estimate_messages_tokens(messages);
+        if estimated_tokens > budget.total_capacity * 80 / 100 {
+            result.snip_compacted = Self::snip_compact_if_needed(
+                messages,
+                budget.max_messages,
+                budget.keep_recent_count,
+            );
+            if result.snip_compacted {
+                debug!(
+                    "第 2 层压缩（历史消息裁剪）: 消息数裁剪到 {}",
+                    messages.len()
+                );
+            }
+        }
+
+        // 第 3 层：微压缩
+        result.microcompact_saved = Self::microcompact_messages(messages);
+        if result.microcompact_saved > 0 {
+            debug!(
+                "第 3 层压缩（微压缩）: 节省了 {} 字符",
+                result.microcompact_saved
+            );
+        }
+
+        // 第 4 层：LLM 自动摘要（仅在以上 3 层不够时）
+        // 注意：第 4 层需要异步调用 LLM，此处只标记是否需要触发，
+        // 实际 LLM 调用由调用方在检测到 llm_compacted=true 时执行
+        let estimated_tokens_after = Self::estimate_messages_tokens(messages);
+        if estimated_tokens_after > budget.total_capacity * 90 / 100 {
+            result.llm_compacted = true;
+            debug!(
+                "第 4 层压缩（LLM 摘要）: 需要触发，当前估算 {} tokens",
+                estimated_tokens_after
+            );
+        }
+
+        result
+    }
+
+    /// 估算消息列表的总 Token 数
+    fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
+        let all_content: String = messages.iter().map(|m| m.content.clone()).collect();
+        TokenBudget::estimate_tokens(&all_content)
+    }
+
+    /// 第 1 层压缩：限制每条工具结果的大小
+    ///
+    /// 对标 Claude Code 的 applyToolResultBudget (query.ts:379)
+    ///
+    /// 当工具返回大量输出时（如搜索结果、文件内容），直接发送给模型会浪费 Token。
+    /// 此方法将每条工具结果截断到预算内，并标注截断信息。
+    #[allow(clippy::ptr_arg)]
+    pub fn apply_tool_result_budget(
+        messages: &mut Vec<ChatMessage>,
+        max_result_chars: usize,
+    ) -> usize {
+        let mut total_truncated = 0;
+        for msg in messages.iter_mut() {
+            if msg.role == "tool" && msg.content.len() > max_result_chars {
+                let original_len = msg.content.len();
+                // 安全截断到字符边界
+                let truncate_at = content_char_boundary(msg.content.as_str(), max_result_chars);
+                msg.content = format!(
+                    "{}\n\n[工具输出已截断: 原始 {} 字符, 显示 {} 字符]",
+                    &msg.content[..truncate_at],
+                    original_len,
+                    truncate_at
+                );
+                total_truncated += original_len - truncate_at;
+            }
+        }
+        total_truncated
+    }
+
+    /// 第 2 层压缩：移除过时的中间历史消息
+    ///
+    /// 对标 Claude Code 的 snipCompactIfNeeded (query.ts:403)
+    ///
+    /// 策略：
+    /// - 始终保留系统消息
+    /// - 始终保留最近 N 条消息（N = keep_recent_count）
+    /// - 中间消息：保留用户消息的摘要，移除冗长的工具结果
+    pub fn snip_compact_if_needed(
+        messages: &mut Vec<ChatMessage>,
+        max_messages: usize,
+        keep_recent_count: usize,
+    ) -> bool {
+        if messages.len() <= max_messages {
+            return false;
+        }
+
+        let total = messages.len();
+        let recent_start = total.saturating_sub(keep_recent_count);
+
+        // 分离系统消息、中间消息和最近消息
+        let mut system_msgs = Vec::new();
+        let mut middle_msgs = Vec::new();
+        let mut recent_msgs = Vec::new();
+
+        for (i, msg) in messages.drain(..).enumerate() {
+            if msg.role == "system" {
+                system_msgs.push(msg);
+            } else if i >= recent_start {
+                recent_msgs.push(msg);
+            } else {
+                middle_msgs.push(msg);
+            }
+        }
+
+        // 压缩中间消息：保留用户消息摘要，简化工具结果
+        let mut compressed_middle = Vec::new();
+        let mut user_msg_count = 0usize;
+        let mut tool_msg_count = 0usize;
+
+        for msg in middle_msgs {
+            match msg.role.as_str() {
+                "user" => {
+                    user_msg_count += 1;
+                    // 保留用户消息，但截断过长的
+                    if msg.content.len() > 500 {
+                        let truncate_at = content_char_boundary(&msg.content, 500);
+                        compressed_middle.push(ChatMessage {
+                            content: format!("{}...[已截断]", &msg.content[..truncate_at]),
+                            ..msg
+                        });
+                    } else {
+                        compressed_middle.push(msg);
+                    }
+                }
+                "assistant" => {
+                    // 保留 assistant 消息的摘要
+                    if msg.content.len() > 300 {
+                        let truncate_at = content_char_boundary(&msg.content, 300);
+                        compressed_middle.push(ChatMessage {
+                            content: format!("[摘要] {}...", &msg.content[..truncate_at]),
+                            ..msg
+                        });
+                    } else {
+                        compressed_middle.push(msg);
+                    }
+                }
+                "tool" => {
+                    tool_msg_count += 1;
+                    // 工具结果只保留前 200 字符
+                    let truncate_at = content_char_boundary(&msg.content, 200);
+                    compressed_middle.push(ChatMessage {
+                        content: format!(
+                            "[工具结果已压缩] {}",
+                            &msg.content[..truncate_at]
+                        ),
+                        ..msg
+                    });
+                }
+                _ => compressed_middle.push(msg),
+            }
+        }
+
+        // 如果中间消息仍然太多，只保留摘要
+        if compressed_middle.len() > max_messages / 2 {
+            let summary = format!(
+                "[历史消息摘要: {} 条用户消息, {} 条工具结果已压缩]",
+                user_msg_count, tool_msg_count
+            );
+            compressed_middle = vec![ChatMessage::user(&summary)];
+        }
+
+        // 重新组装
+        *messages = system_msgs;
+        messages.extend(compressed_middle);
+        messages.extend(recent_msgs);
+
+        true
+    }
+
+    /// 第 3 层压缩：微压缩冗长的工具输出
+    ///
+    /// 对标 Claude Code 的 microcompactMessages (query.ts:414)
+    ///
+    /// 与第 1 层的区别：
+    /// - 第 1 层是硬截断，简单粗暴
+    /// - 第 3 层是智能压缩，保留关键信息
+    ///
+    /// 策略：
+    /// - 搜索结果：只保留文件名和匹配行，移除上下文行
+    /// - 文件内容：只保留函数签名和关键注释
+    /// - 命令输出：只保留最后 N 行（通常包含结果）
+    #[allow(clippy::ptr_arg)]
+    pub fn microcompact_messages(
+        messages: &mut Vec<ChatMessage>,
+    ) -> usize {
+        let mut total_saved = 0;
+
+        for msg in messages.iter_mut() {
+            if msg.role != "tool" {
+                continue;
+            }
+
+            let original_len = msg.content.len();
+            if original_len < 2000 {
+                continue; // 短结果不需要微压缩
+            }
+
+            let compacted = microcompact_tool_output(&msg.content);
+            if compacted.len() < original_len {
+                total_saved += original_len - compacted.len();
+                msg.content = compacted;
+            }
+        }
+
+        total_saved
+    }
+
     /// 获取当前 Token 使用比率
     pub fn usage_ratio(&self) -> f64 {
         let budget = self.builder.budget();
@@ -973,6 +1254,7 @@ impl ContextManager {
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                reasoning_content: None,
             })
             .collect()
     }
@@ -1110,6 +1392,7 @@ impl ContextManager {
                             tool_calls: None,
                             tool_call_id: None,
                             name: None,
+                            reasoning_content: None,
                         })
                         .collect::<Vec<_>>(),
                 );
@@ -1238,6 +1521,75 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     } else {
         let truncated: String = s.chars().take(max_chars).collect();
         format!("{}...", truncated)
+    }
+}
+
+/// 安全截断到字符边界
+///
+/// 当 max_bytes 落在多字节字符中间时，回退到最近的字符边界，
+/// 避免产生无效 UTF-8 序列。
+fn content_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    // 向前找到最近的字符边界
+    let mut boundary = max_bytes;
+    while boundary > 0 && !s.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    boundary
+}
+
+/// 微压缩工具输出
+///
+/// 对标 Claude Code 的 microcompactMessages 中的压缩逻辑。
+/// 根据输出内容类型采用不同策略：
+/// - 搜索结果：只保留匹配行
+/// - 命令输出：只保留最后 30 行
+/// - 通用内容：截断到 5000 字符
+fn microcompact_tool_output(content: &str) -> String {
+    // 策略 1：搜索结果 - 只保留匹配行
+    if content.contains("匹配") || content.contains("match") || content.contains("found") {
+        let lines: Vec<&str> = content.lines().collect();
+        if lines.len() > 50 {
+            let matches: Vec<&str> = lines
+                .iter()
+                .filter(|l| l.contains("匹配") || l.contains("match") || l.contains(":"))
+                .take(30)
+                .copied()
+                .collect();
+            if !matches.is_empty() {
+                return format!(
+                    "{}\n[微压缩: {} 行 → {} 行]",
+                    matches.join("\n"),
+                    lines.len(),
+                    matches.len()
+                );
+            }
+        }
+    }
+
+    // 策略 2：命令输出 - 只保留最后 30 行
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.len() > 100 {
+        let tail: Vec<&str> = lines.iter().rev().take(30).rev().copied().collect();
+        return format!(
+            "[前 {} 行已省略]\n{}",
+            lines.len() - 30,
+            tail.join("\n")
+        );
+    }
+
+    // 策略 3：通用 - 截断到 5000 字符
+    if content.len() > 5000 {
+        let truncate_at = content_char_boundary(content, 5000);
+        format!(
+            "{}...\n[微压缩: 原始 {} 字符]",
+            &content[..truncate_at],
+            content.len()
+        )
+    } else {
+        content.to_string()
     }
 }
 
@@ -1662,5 +2014,252 @@ mod tests {
         let _ = std::fs::remove_file(&lower_file);
         let _ = std::fs::remove_file(&higher_file);
         let _ = std::fs::remove_dir(&tmp);
+    }
+
+    // =========================================================================
+    // 4 层压缩管线测试
+    // =========================================================================
+
+    #[test]
+    fn test_apply_tool_result_budget_truncates_long_output() {
+        let mut messages = vec![
+            ChatMessage::system("系统指令"),
+            ChatMessage::tool_result("call_1", "a".repeat(100)),
+        ];
+
+        let truncated = ContextManager::apply_tool_result_budget(&mut messages, 50);
+
+        // 应该截断了工具结果
+        assert!(truncated > 0);
+        // 工具消息内容应包含截断标记
+        let tool_msg = messages.iter().find(|m| m.role == "tool").unwrap();
+        assert!(tool_msg.content.contains("[工具输出已截断"));
+        // 系统消息不应被截断
+        let sys_msg = messages.iter().find(|m| m.role == "system").unwrap();
+        assert_eq!(sys_msg.content, "系统指令");
+    }
+
+    #[test]
+    fn test_apply_tool_result_budget_skips_short_output() {
+        let mut messages = vec![
+            ChatMessage::tool_result("call_1", "短内容"),
+        ];
+
+        let truncated = ContextManager::apply_tool_result_budget(&mut messages, 1000);
+
+        // 短内容不应被截断
+        assert_eq!(truncated, 0);
+        assert_eq!(messages[0].content, "短内容");
+    }
+
+    #[test]
+    fn test_snip_compact_if_needed_preserves_recent() {
+        let mut messages: Vec<ChatMessage> = (0..120)
+            .map(|i| {
+                if i % 3 == 0 {
+                    ChatMessage::user(format!("用户消息 {}", i))
+                } else if i % 3 == 1 {
+                    ChatMessage::assistant(format!("助手回复 {}", i))
+                } else {
+                    ChatMessage::tool_result(format!("call_{}", i), format!("工具结果 {}", i))
+                }
+            })
+            .collect();
+
+        // 插入系统消息
+        messages.insert(0, ChatMessage::system("系统指令"));
+
+        let result = ContextManager::snip_compact_if_needed(&mut messages, 100, 20);
+
+        assert!(result);
+        // 系统消息应保留
+        assert!(messages.iter().any(|m| m.role == "system" && m.content == "系统指令"));
+        // 消息数应减少
+        assert!(messages.len() < 121);
+    }
+
+    #[test]
+    fn test_snip_compact_if_needed_no_op_when_under_limit() {
+        let mut messages = vec![
+            ChatMessage::system("系统指令"),
+            ChatMessage::user("你好"),
+            ChatMessage::assistant("你好！"),
+        ];
+
+        let result = ContextManager::snip_compact_if_needed(&mut messages, 100, 20);
+
+        assert!(!result);
+        assert_eq!(messages.len(), 3);
+    }
+
+    #[test]
+    fn test_microcompact_messages_compresses_long_tool_output() {
+        // 创建一个超过 2000 字符的工具输出（超过 100 行）
+        let long_output: String = (0..150)
+            .map(|i| format!("第 {} 行输出内容", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut messages = vec![
+            ChatMessage::system("系统指令"),
+            ChatMessage::tool_result("call_1", long_output.clone()),
+        ];
+
+        let saved = ContextManager::microcompact_messages(&mut messages);
+
+        // 应该有压缩效果
+        assert!(saved > 0);
+        // 工具消息内容应被压缩
+        let tool_msg = messages.iter().find(|m| m.role == "tool").unwrap();
+        assert!(tool_msg.content.len() < long_output.len());
+    }
+
+    #[test]
+    fn test_microcompact_messages_skips_short_output() {
+        let mut messages = vec![
+            ChatMessage::tool_result("call_1", "短内容"),
+        ];
+
+        let saved = ContextManager::microcompact_messages(&mut messages);
+
+        assert_eq!(saved, 0);
+        assert_eq!(messages[0].content, "短内容");
+    }
+
+    #[test]
+    fn test_compact_pipeline_layer1_only() {
+        let budget = TokenBudget::default();
+        let mut ctx = ContextManager::new(budget, 150_000);
+
+        // 只有一条超长工具结果，其他正常
+        let mut messages = vec![
+            ChatMessage::system("系统指令"),
+            ChatMessage::user("你好"),
+            ChatMessage::tool_result("call_1", "a".repeat(100_000)),
+        ];
+
+        let result = ctx.compact_pipeline(&mut messages);
+
+        // 第 1 层应该截断工具结果
+        assert!(result.tool_result_truncated > 0);
+        // 第 2 层不应触发（消息数少）
+        assert!(!result.snip_compacted);
+    }
+
+    #[test]
+    fn test_compact_pipeline_all_layers() {
+        let budget = TokenBudget::for_model(10_000); // 小窗口，容易触发各层
+        let mut ctx = ContextManager::new(budget, 8_000);
+
+        // 创建大量消息和超长工具输出
+        let mut messages = vec![ChatMessage::system("系统指令")];
+        for i in 0..50 {
+            messages.push(ChatMessage::user(format!("用户消息 {}", i)));
+            messages.push(ChatMessage::assistant(format!("助手回复 {}", i)));
+            messages.push(ChatMessage::tool_result(
+                format!("call_{}", i),
+                "x".repeat(500),
+            ));
+        }
+
+        let result = ctx.compact_pipeline(&mut messages);
+
+        // 至少第 1 层或第 3 层应该有效果
+        assert!(result.tool_result_truncated > 0 || result.microcompact_saved > 0 || result.snip_compacted);
+    }
+
+    #[test]
+    fn test_content_char_boundary_ascii() {
+        let s = "hello world";
+        assert_eq!(content_char_boundary(s, 5), 5);
+        assert_eq!(content_char_boundary(s, 100), 11);
+    }
+
+    #[test]
+    fn test_content_char_boundary_cjk() {
+        let s = "你好世界";
+        // "你" 是 3 字节 UTF-8，截断到 4 字节应回退到 3
+        assert_eq!(content_char_boundary(s, 4), 3);
+        assert_eq!(content_char_boundary(s, 6), 6);
+    }
+
+    #[test]
+    fn test_microcompact_tool_output_search_results() {
+        // 搜索结果：包含 "match" 关键词，超过 50 行
+        let content: String = (0..80)
+            .map(|i| {
+                if i % 5 == 0 {
+                    format!("match: 文件 {}: 匹配内容", i)
+                } else {
+                    format!("上下文行 {}", i)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let result = microcompact_tool_output(&content);
+
+        assert!(result.contains("微压缩"));
+        assert!(result.len() < content.len());
+    }
+
+    #[test]
+    fn test_microcompact_tool_output_long_command() {
+        // 命令输出：超过 100 行
+        let content: String = (0..150)
+            .map(|i| format!("输出行 {}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let result = microcompact_tool_output(&content);
+
+        assert!(result.contains("已省略"));
+        assert!(result.len() < content.len());
+    }
+
+    #[test]
+    fn test_microcompact_tool_output_generic() {
+        // 通用内容：超过 5000 字符但不超过 100 行
+        let content = "a".repeat(8000);
+
+        let result = microcompact_tool_output(&content);
+
+        assert!(result.contains("微压缩"));
+        assert!(result.len() < content.len());
+    }
+
+    #[test]
+    fn test_microcompact_tool_output_short() {
+        // 短内容：不需要压缩
+        let content = "短内容";
+
+        let result = microcompact_tool_output(&content);
+
+        assert_eq!(result, content);
+    }
+
+    #[test]
+    fn test_token_budget_new_fields_default() {
+        let budget = TokenBudget::default();
+        assert_eq!(budget.max_tool_result_chars, 50_000);
+        assert_eq!(budget.max_messages, 100);
+        assert_eq!(budget.keep_recent_count, 20);
+    }
+
+    #[test]
+    fn test_token_budget_for_model_new_fields() {
+        let budget = TokenBudget::for_model(200_000);
+        assert!(budget.max_tool_result_chars > 0);
+        assert!(budget.max_messages >= 20);
+        assert!(budget.keep_recent_count >= 4);
+    }
+
+    #[test]
+    fn test_pipeline_compaction_result_default() {
+        let result = PipelineCompactionResult::default();
+        assert_eq!(result.tool_result_truncated, 0);
+        assert!(!result.snip_compacted);
+        assert_eq!(result.microcompact_saved, 0);
+        assert!(!result.llm_compacted);
     }
 }

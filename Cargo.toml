@@ -78,6 +78,9 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 # ── 文件搜索 ──
 glob = "0.3"
 
+# ── 正则表达式 ──
+regex = "1"
+
 # ── 测试工具 ──
 proptest = "1"
 pretty_assertions = "1"

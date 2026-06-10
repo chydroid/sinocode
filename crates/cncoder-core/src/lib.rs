@@ -23,6 +23,7 @@ pub mod outcomes;
 pub mod prompt_cache;
 pub mod scheduler;
 pub mod session;
+pub mod session_log;
 pub mod session_store;
 pub mod subagent;
 
@@ -32,7 +33,7 @@ pub use checkpoint::{
     Checkpoint, CheckpointManager, CheckpointMeta, CheckpointTrigger, FileSnapshot, RewindResult,
 };
 pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig};
-pub use context::{CompactionResult, ContextManager, PromptBuilder, TokenBudget, load_project_instructions};
+pub use context::{CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget, load_project_instructions};
 pub use dreaming::{DreamingConfig, DreamingEngine, DreamMemory, PatternType};
 pub use error::CoreError;
 pub use memory::{MemoryContent, MemoryManager};
@@ -40,6 +41,7 @@ pub use outcomes::{Criterion, CriterionScore, Outcome, OutcomeGrade};
 pub use prompt_cache::{CacheEntry, PromptCache};
 pub use scheduler::{CronSchedule, ScheduledTask, ScheduleMode, SchedulerEvent, TaskScheduler, parse_cron, parse_interval};
 pub use session::{Session, SessionConfig, SessionId, SessionSnapshot, SessionStatus};
+pub use session_log::{LogEntry, SessionConfigSnapshot, SessionLog, ToolCallSnapshot};
 pub use session_store::{SessionData, SessionMetadata, SessionStore};
 pub use subagent::{
     ModelSelectionStrategy, SubagentConfig, SubagentExecutionMode, SubagentInfo, SubagentManager, SubagentPermission,

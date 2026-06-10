@@ -479,9 +479,11 @@ impl ReplSession {
                 AgentStreamEvent::IterationProgress { current, max } => {
                     tracing::debug!("[AgentLoop] 迭代进度: {}/{}", current, max);
                 }
-                AgentStreamEvent::ApprovalRequired { tool_name, risk_level, args } => {
-                    println!("\n⚠️  需要审批: {} (风险: {})", tool_name, risk_level);
-                    println!("   参数: {}", truncate_str(&args, 200));
+                AgentStreamEvent::ApprovalRequired { tools } => {
+                    for (tool_name, risk_level, args) in &tools {
+                        println!("\n⚠️  需要审批: {} (风险: {})", tool_name, risk_level);
+                        println!("   参数: {}", truncate_str(args, 200));
+                    }
                     // TODO: 在交互模式下等待用户输入审批决定
                 }
                 AgentStreamEvent::Done { output: _ } => {

@@ -128,6 +128,15 @@ impl ToolRegistry {
         self.category_index.clear();
     }
 
+    /// 检查工具是否可并发执行
+    ///
+    /// 对标 Claude Code 的 isConcurrencySafe 标记。
+    /// 可并发的工具（如只读操作）可以与其他工具并行执行，
+    /// 不可并发的工具（如写入操作）需要串行独占执行。
+    pub fn is_parallelizable(&self, tool_name: &str) -> bool {
+        self.tools.get(tool_name).map(|t| t.parallelizable).unwrap_or(false)
+    }
+
     /// 注册内置工具集
     ///
     /// 注册 CnCoder 的核心内置工具，包括文件操作、命令执行、
@@ -141,6 +150,7 @@ impl ToolRegistry {
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
+            .with_parallelizable(true) // 只读，可并发
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -159,6 +169,7 @@ impl ToolRegistry {
                 ToolCategory::FileSystem,
                 RiskLevel::Medium,
             )
+            .with_parallelizable(false) // 写入，需串行
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -176,6 +187,7 @@ impl ToolRegistry {
                 ToolCategory::FileSystem,
                 RiskLevel::Medium,
             )
+            .with_parallelizable(false) // 写入，需串行
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -194,6 +206,7 @@ impl ToolRegistry {
                 ToolCategory::FileSystem,
                 RiskLevel::Dangerous,
             )
+            .with_parallelizable(false) // 写入，需串行
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -210,6 +223,7 @@ impl ToolRegistry {
                 ToolCategory::FileSystem,
                 RiskLevel::Medium,
             )
+            .with_parallelizable(false) // 写入，需串行
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -241,6 +255,7 @@ impl ToolRegistry {
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
+            .with_parallelizable(true) // 只读，可并发
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -258,6 +273,7 @@ impl ToolRegistry {
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
+            .with_parallelizable(true) // 只读，可并发
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -286,7 +302,7 @@ impl ToolRegistry {
                 },
                 "required": ["command"]
             }))
-            .with_parallelizable(false),
+            .with_parallelizable(false), // 可能有副作用，需串行
         )?;
 
         // ── Git 工具 ──
@@ -297,6 +313,7 @@ impl ToolRegistry {
                 ToolCategory::Git,
                 RiskLevel::Low,
             )
+            .with_parallelizable(true) // 只读，可并发
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -312,6 +329,7 @@ impl ToolRegistry {
                 ToolCategory::Git,
                 RiskLevel::Low,
             )
+            .with_parallelizable(true) // 只读，可并发
             .with_parameters(serde_json::json!({"type": "object", "properties": {}})),
         )?;
 
@@ -323,6 +341,7 @@ impl ToolRegistry {
                 ToolCategory::Network,
                 RiskLevel::Medium,
             )
+            .with_parallelizable(true) // 只读，可并发
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -340,6 +359,7 @@ impl ToolRegistry {
                 ToolCategory::Network,
                 RiskLevel::Medium,
             )
+            .with_parallelizable(true) // 只读，可并发
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -357,6 +377,7 @@ impl ToolRegistry {
                 ToolCategory::ProjectManagement,
                 RiskLevel::Low,
             )
+            .with_parallelizable(true) // 无副作用，可并发
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -375,6 +396,7 @@ impl ToolRegistry {
                 ToolCategory::UserInteraction,
                 RiskLevel::Low,
             )
+            .with_parallelizable(false) // 需要用户交互，需串行
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -402,7 +424,272 @@ impl ToolRegistry {
                 },
                 "required": ["description", "prompt"]
             }))
-            .with_parallelizable(false),
+            .with_parallelizable(false), // 子代理，需串行
+        )?;
+
+        // ── 文件系统工具（新增） ──
+        self.register(
+            Tool::new(
+                "list_directory",
+                "列出目录内容。当需要查看目录下的文件和子目录时使用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "目录路径"},
+                    "recursive": {"type": "boolean", "description": "是否递归列出子目录", "default": false}
+                },
+                "required": ["path"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "create_directory",
+                "创建目录（含父目录）。当需要创建新目录时使用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 写入，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "要创建的目录路径"}
+                },
+                "required": ["path"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "move_file",
+                "移动或重命名文件。当需要移动文件到新位置或重命名时使用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 写入，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "源文件路径"},
+                    "destination": {"type": "string", "description": "目标文件路径"}
+                },
+                "required": ["source", "destination"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "copy_file",
+                "复制文件。当需要将文件复制到新位置时使用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 写入，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "源文件路径"},
+                    "destination": {"type": "string", "description": "目标文件路径"}
+                },
+                "required": ["source", "destination"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "get_file_info",
+                "获取文件元信息（大小、修改时间、是否目录等）。当需要了解文件属性时使用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径"}
+                },
+                "required": ["path"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "read_file_lines",
+                "读取文件指定行范围。当需要精确读取文件某几行内容时使用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径"},
+                    "start_line": {"type": "integer", "description": "起始行号（从 1 开始）"},
+                    "end_line": {"type": "integer", "description": "结束行号（包含）"}
+                },
+                "required": ["path", "start_line", "end_line"]
+            })),
+        )?;
+
+        // ── Git 工具（新增） ──
+        self.register(
+            Tool::new(
+                "git_log",
+                "查看 Git 提交日志。当需要查看提交历史时使用。",
+                ToolCategory::Git,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "count": {"type": "integer", "description": "显示的提交数量", "default": 10},
+                    "path": {"type": "string", "description": "限制到指定路径的提交"}
+                }
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "git_show",
+                "查看 Git 提交内容。当需要查看某个提交的详细变更时使用。",
+                ToolCategory::Git,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "revision": {"type": "string", "description": "提交哈希或引用"}
+                },
+                "required": ["revision"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "git_branch",
+                "列出、创建或删除 Git 分支。当需要管理分支时使用。",
+                ToolCategory::Git,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 可能修改，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "create", "delete"], "description": "操作类型: list/create/delete"},
+                    "name": {"type": "string", "description": "分支名称（create/delete 时必需）"}
+                },
+                "required": ["action"]
+            })),
+        )?;
+
+        // ── 代码分析工具（新增） ──
+        self.register(
+            Tool::new(
+                "grep_search",
+                "正则搜索文件内容。当需要使用正则表达式搜索代码时使用。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "正则表达式搜索模式"},
+                    "path": {"type": "string", "description": "搜索路径（文件或目录）"},
+                    "file_pattern": {"type": "string", "description": "文件过滤 glob 模式"},
+                    "case_insensitive": {"type": "boolean", "description": "是否忽略大小写", "default": false}
+                },
+                "required": ["pattern"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "symbol_search",
+                "搜索代码符号（函数/类/结构体定义）。当需要查找代码中的定义位置时使用。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string", "description": "要搜索的符号名称"},
+                    "path": {"type": "string", "description": "搜索路径（文件或目录）"}
+                },
+                "required": ["symbol"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "count_lines",
+                "统计代码行数。当需要了解代码规模时使用。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件或目录路径"},
+                    "file_pattern": {"type": "string", "description": "文件过滤 glob 模式"}
+                },
+                "required": ["path"]
+            })),
+        )?;
+
+        // ── 系统工具（新增） ──
+        self.register(
+            Tool::new(
+                "env_info",
+                "获取环境信息（操作系统、shell、PATH 等）。当需要了解运行环境时使用。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {}
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "list_processes",
+                "列出运行中的进程。当需要查看系统进程时使用。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "filter": {"type": "string", "description": "进程名过滤关键字"}
+                }
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "disk_usage",
+                "查看磁盘使用情况。当需要了解磁盘空间时使用。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "要查看的路径"}
+                }
+            })),
         )?;
 
         tracing::info!("已注册 {} 个内置工具", self.count());
