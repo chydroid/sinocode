@@ -978,10 +978,15 @@ impl AgentLoop {
 
             if !self.tools.is_empty() {
                 request = request.with_tools(self.tools.clone());
+                // 让模型自动决定是否使用工具
+                request = request.with_tool_choice(cncoder_models::types::ToolChoice::Auto);
             }
 
             let max_tokens = self.provider.max_output_tokens();
             request = request.with_max_tokens(max_tokens);
+
+            // 编码任务使用低 temperature，确保确定性输出
+            request = request.with_temperature(0.2);
 
             // 如果启用了扩展思考，附加思考配置
             if self.extended_thinking.enabled {
@@ -2091,10 +2096,14 @@ impl AgentLoop {
             // 如果有可用工具且默认 provider 支持工具调用，则附加工具定义
             if !self.tools.is_empty() && self.provider.supports_tools() {
                 request = request.with_tools(self.tools.clone());
+                request = request.with_tool_choice(cncoder_models::types::ToolChoice::Auto);
             }
 
             // 设置最大输出 Token
             request = request.with_max_tokens(self.provider.max_output_tokens());
+
+            // 编码任务使用低 temperature，确保确定性输出
+            request = request.with_temperature(0.2);
 
             // 尝试路由流式推理
             let response_result = match self.try_route_stream_inference(&user_input_owned, request.clone()).await {
@@ -2153,10 +2162,14 @@ impl AgentLoop {
         // 如果有可用工具且模型支持工具调用，则附加工具定义
         if !self.tools.is_empty() && self.provider.supports_tools() {
             request = request.with_tools(self.tools.clone());
+            request = request.with_tool_choice(cncoder_models::types::ToolChoice::Auto);
         }
 
         // 设置最大输出 Token
         request = request.with_max_tokens(self.provider.max_output_tokens());
+
+        // 编码任务使用低 temperature，确保确定性输出
+        request = request.with_temperature(0.2);
 
         // 如果启用了扩展思考且提供商支持，附加思考配置
         if self.extended_thinking.enabled && self.provider.supports_extended_thinking() {
@@ -2655,10 +2668,46 @@ impl AgentLoop {
                     let result_content = if exec_result.success {
                         exec_result.content.unwrap_or_default()
                     } else {
-                        format!(
-                            "工具执行失败: {}",
-                            exec_result.error.unwrap_or_else(|| "未知错误".to_string())
-                        )
+                        let error_msg = exec_result.error.unwrap_or_else(|| "未知错误".to_string());
+
+                        // edit_file 失败时自动重试：读取最新文件内容，帮助模型基于最新内容重新编辑
+                        if tool_name == "edit_file" {
+                            let file_path = args.get("path")
+                                .or_else(|| args.get("file_path"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+
+                            let read_result = self.executor.execute("read_file", &serde_json::json!({
+                                "path": file_path
+                            })).await;
+
+                            match read_result {
+                                Ok(read_exec) if read_exec.success => {
+                                    let latest_content = read_exec.content.unwrap_or_default();
+                                    // 截断过长的文件内容，避免上下文爆炸
+                                    let truncated = if latest_content.len() > 8000 {
+                                        format!("{}...(已截断，共 {} 字符)", &latest_content[..8000], latest_content.len())
+                                    } else {
+                                        latest_content
+                                    };
+                                    format!(
+                                        "编辑失败: {}\n\n已自动读取最新文件内容:\n{}\n\n请基于此内容重新编辑。",
+                                        error_msg, truncated
+                                    )
+                                }
+                                _ => {
+                                    format!(
+                                        "编辑失败: {}\n提示: 请先使用 read_file 读取文件最新内容，然后重新编辑。",
+                                        error_msg
+                                    )
+                                }
+                            }
+                        } else {
+                            format!(
+                                "工具执行失败: {}",
+                                error_msg
+                            )
+                        }
                     };
                     self.messages
                         .push(ChatMessage::tool_result(&call_id, &result_content));

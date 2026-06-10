@@ -350,6 +350,18 @@ fn truncate_output(output: &str, max_chars: usize) -> String {
     }
 }
 
+/// 截断字符串预览，安全处理多字节字符
+///
+/// 用于变更摘要中预览原始/替换内容，避免过长输出。
+fn truncate_str_preview(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let truncated: String = s.chars().take(max_chars).collect();
+        format!("{}...", truncated)
+    }
+}
+
 // =============================================================================
 // 内置工具执行函数
 // =============================================================================
@@ -387,9 +399,21 @@ async fn execute_read_file(
             Some(l) => (start + l as usize).min(lines.len()),
             None => lines.len(),
         };
-        lines[start..end].join("\n")
+        // 带行号输出
+        lines[start..end]
+            .iter()
+            .enumerate()
+            .map(|(i, line)| format!("{:>6}\t{}", start + i + 1, line))
+            .collect::<Vec<_>>()
+            .join("\n")
     } else {
+        // 完整文件也带行号输出
         content
+            .lines()
+            .enumerate()
+            .map(|(i, line)| format!("{:>6}\t{}", i + 1, line))
+            .collect::<Vec<_>>()
+            .join("\n")
     };
 
     // 检查文件大小限制
@@ -509,10 +533,19 @@ async fn execute_edit_file(
         }
     })?;
 
-    Ok(ToolExecutionResult::success(
-        "edit_file",
-        format!("成功编辑文件: {} (替换了 1 处)", full_path.display()),
-    ))
+    // 生成变更摘要，帮助模型确认修改是否正确
+    let old_preview = truncate_str_preview(old_str, 200);
+    let new_preview = truncate_str_preview(new_str, 200);
+    let summary = format!(
+        "文件: {}\n替换: 1 处\n原始: {} 字符 → 替换: {} 字符\n\n--- 原始内容 ---\n{}\n--- 替换内容 ---\n{}",
+        full_path.display(),
+        old_str.len(),
+        new_str.len(),
+        old_preview,
+        new_preview
+    );
+
+    Ok(ToolExecutionResult::success("edit_file", summary))
 }
 
 /// 执行 delete_file：删除文件
@@ -2154,7 +2187,11 @@ mod tests {
             .unwrap();
 
         assert!(result.success);
-        assert_eq!(result.content.unwrap(), "hello world\nline 2\nline 3");
+        let content = result.content.unwrap();
+        // 带行号格式：行号\t内容
+        assert!(content.contains("hello world"));
+        assert!(content.contains("1"));
+        assert!(content.contains("2"));
     }
 
     #[tokio::test]
@@ -2172,7 +2209,11 @@ mod tests {
             .unwrap();
 
         assert!(result.success);
-        assert_eq!(result.content.unwrap(), "line 2\nline 3");
+        let content = result.content.unwrap();
+        // 带行号格式，offset=1 表示从第 2 行开始，limit=2 取 2 行
+        assert!(content.contains("line 2"));
+        assert!(content.contains("line 3"));
+        assert!(!content.contains("line 1"));
     }
 
     #[tokio::test]

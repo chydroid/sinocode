@@ -183,7 +183,7 @@ fn default_provider() -> String {
 }
 
 fn default_model() -> String {
-    "gpt-5".to_string()
+    "gpt-4o".to_string()
 }
 
 fn default_context_window() -> usize {
@@ -241,6 +241,13 @@ fn find_config_file() -> Option<PathBuf> {
 // =============================================================================
 
 impl CnCoderConfig {
+    /// 查找配置文件路径（公开接口）
+    ///
+    /// 查找顺序：当前目录/.cncoder/config.toml → ~/.cncoder/config.toml
+    pub fn find_config_file() -> Option<PathBuf> {
+        find_config_file()
+    }
+
     /// 从文件加载配置
     ///
     /// 按优先级查找配置文件，合并默认值，并应用环境变量覆盖。
@@ -393,7 +400,7 @@ impl CnCoderConfig {
 
     /// 初始化默认配置文件
     ///
-    /// 在用户主目录创建 .cncoder/config.toml，包含默认配置和注释说明。
+    /// 在用户主目录创建 .cncoder/config.toml，包含默认配置和中文注释说明。
     pub fn init() -> Result<PathBuf, ConfigError> {
         let path = user_config_path().ok_or_else(|| {
             ConfigError::IoError("无法确定用户主目录".to_string())
@@ -406,8 +413,98 @@ impl CnCoderConfig {
             )));
         }
 
-        let config = Self::default();
-        config.save_to_file(&path)?;
+        // 带中文注释的配置模板
+        let template = r#"# CnCoder 配置文件
+# 文档: https://github.com/cncoder-community/cncoder/blob/main/docs/config.md
+
+[general]
+# 默认模型（支持: gpt-4o, claude-sonnet-4-20250514, deepseek-chat 等）
+default_model = "gpt-4o"
+# 默认提供商
+default_provider = "openai"
+# 上下文窗口大小（Token 数）
+context_window = 200000
+
+# 模型提供商配置（可配置多个）
+[[general.providers]]
+# 提供商名称（自定义）
+name = "openai"
+# 提供商类型: openai | anthropic | deepseek | qwen | zhipu | wenxin | ollama | custom
+provider_type = "openai"
+# API 基础 URL（可选，留空使用默认）
+# base_url = "https://api.openai.com/v1"
+# 默认模型
+model = "gpt-4o"
+# API Key 环境变量名（推荐使用环境变量而非明文存储）
+api_key_env = "OPENAI_API_KEY"
+
+# [[general.providers]]
+# name = "anthropic"
+# provider_type = "anthropic"
+# model = "claude-sonnet-4-20250514"
+# api_key_env = "ANTHROPIC_API_KEY"
+
+# [[general.providers]]
+# name = "deepseek"
+# provider_type = "deepseek"
+# model = "deepseek-chat"
+# api_key_env = "DEEPSEEK_API_KEY"
+# base_url = "https://api.deepseek.com/v1"
+
+# [[general.providers]]
+# name = "qwen"
+# provider_type = "qwen"
+# model = "qwen-max"
+# api_key_env = "DASHSCOPE_API_KEY"
+
+# [[general.providers]]
+# name = "zhipu"
+# provider_type = "zhipu"
+# model = "glm-4"
+# api_key_env = "ZHIPU_API_KEY"
+
+# [[general.providers]]
+# name = "ollama"
+# provider_type = "ollama"
+# model = "codellama"
+# base_url = "http://localhost:11434/v1"
+
+[agent]
+# 最大迭代次数（工具调用循环）
+max_iterations = 100
+# 推理超时时间（秒）
+inference_timeout_secs = 120
+# 上下文压缩阈值（Token 数，超过此值触发压缩）
+compaction_threshold = 150000
+# 计划模式（true: 先规划再执行，false: 直接执行）
+plan_mode = false
+# 自动审批低风险工具
+auto_approve_low_risk = true
+
+[sandbox]
+# 是否启用网络访问
+network_enabled = true
+# 是否严格模式（所有操作需显式授权）
+strict_mode = false
+
+[api_keys]
+# API Key 配置（建议使用环境变量而非明文存储）
+# 环境变量优先级高于此处的配置
+# openai = "sk-..."
+# anthropic = "sk-ant-..."
+# deepseek = "sk-..."
+"#;
+
+        // 确保目录存在
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| ConfigError::IoError(format!("创建配置目录失败: {}", e)))?;
+        }
+
+        fs::write(&path, template)
+            .map_err(|e| ConfigError::IoError(format!("写入配置文件失败: {}", e)))?;
+
+        info!("配置文件已创建: {:?}", path);
         Ok(path)
     }
 
@@ -726,7 +823,7 @@ mod tests {
         let config = CnCoderConfig::default();
 
         assert_eq!(config.general.default_provider, "openai");
-        assert_eq!(config.general.default_model, "gpt-5");
+        assert_eq!(config.general.default_model, "gpt-4o");
         assert_eq!(config.general.context_window, 200_000);
         assert!(config.general.project_root.is_none());
         assert!(config.api_keys.is_empty());
@@ -959,7 +1056,7 @@ default_provider = "deepseek"
         // 指定的值
         assert_eq!(config.general.default_provider, "deepseek");
         // 未指定的值使用默认值
-        assert_eq!(config.general.default_model, "gpt-5");
+        assert_eq!(config.general.default_model, "gpt-4o");
         assert_eq!(config.general.context_window, 200_000);
         assert!(config.api_keys.is_empty());
         assert_eq!(config.agent.max_iterations, 100);
@@ -971,7 +1068,7 @@ default_provider = "deepseek"
     fn test_empty_toml_parse() {
         let config: CnCoderConfig = toml::from_str("").unwrap();
         assert_eq!(config.general.default_provider, "openai");
-        assert_eq!(config.general.default_model, "gpt-5");
+        assert_eq!(config.general.default_model, "gpt-4o");
         assert_eq!(config.general.context_window, 200_000);
     }
 

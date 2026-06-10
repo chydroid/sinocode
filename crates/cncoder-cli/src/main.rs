@@ -67,7 +67,7 @@ pub struct Cli {
     pub stdin: bool,
 
     /// 指定使用的模型
-    #[arg(long = "model", default_value = "gpt-5")]
+    #[arg(long = "model", default_value = "gpt-4o")]
     pub model: String,
 
     /// 使用本地模型（Ollama / LM Studio）
@@ -89,6 +89,10 @@ pub struct Cli {
     /// 详细输出
     #[arg(short = 'v', long = "verbose", default_value_t = false)]
     pub verbose: bool,
+
+    /// 调试输出（比 --verbose 更详细）
+    #[arg(long, global = true, default_value_t = false)]
+    pub debug: bool,
 
     /// 启动 TUI 界面
     #[arg(long = "tui", default_value_t = false)]
@@ -143,6 +147,15 @@ pub enum Commands {
         #[command(subcommand)]
         action: SessionAction,
     },
+
+    /// 诊断检查（检查配置、API Key、网络、Git 等）
+    Doctor,
+
+    /// 列出可用模型
+    Models,
+
+    /// 列出已注册工具
+    Tools,
 
     /// 显示版本信息
     Version,
@@ -1915,7 +1928,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             if args.is_empty() {
                 println!("当前模型: {}", session.current_model);
                 println!("用法: /model <模型名称>");
-                println!("示例: /model gpt-5, /model claude-sonnet-4-20250514, /model deepseek-v3");
+                println!("示例: /model gpt-4o, /model claude-sonnet-4-20250514, /model deepseek-v3");
                 println!("使用 /models 查看所有可用模型");
             } else {
                     if let Err(e) = session.switch_model(args) {
@@ -2200,14 +2213,69 @@ async fn main() {
 }
 
 async fn main_inner() -> anyhow::Result<()> {
+    // ── 预解析命令行参数以获取 verbose/debug 标志 ──
+    // 需要在正式 parse 之前知道日志级别，所以先做一次轻量解析
+    let pre_cli = Cli::try_parse();
+    let (verbose, debug) = match &pre_cli {
+        Ok(cli) => (cli.verbose, cli.debug),
+        Err(_) => (false, false),
+    };
+
     // ── 初始化日志系统 ──
-    tracing_subscriber::registry()
-        .with(fmt::layer().with_target(false))
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")))
-        .init();
+    // 优先级：RUST_LOG 环境变量 > --debug > --verbose > 默认 warn
+    let log_level = if debug {
+        "trace"
+    } else if verbose {
+        "debug"
+    } else {
+        "warn"
+    };
+
+    // 创建日志目录
+    let log_dir = dirs::home_dir()
+        .unwrap_or_default()
+        .join(".cncoder")
+        .join("logs");
+    std::fs::create_dir_all(&log_dir).ok();
+
+    // 创建日志文件路径（按日期命名）
+    let log_file_name = format!("cncoder-{}.log", chrono::Local::now().format("%Y-%m-%d"));
+    let log_path = log_dir.join(&log_file_name);
+
+    // 打开日志文件（追加写入）
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok();
+
+    // 同时输出到 stdout 和文件
+    let stdout_layer = fmt::layer().with_target(false);
+    let file_layer = log_file.map(|f| {
+        fmt::layer()
+            .with_target(true)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(f))
+    });
+
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(log_level));
+
+    if let Some(file_layer) = file_layer {
+        tracing_subscriber::registry()
+            .with(stdout_layer)
+            .with(file_layer)
+            .with(env_filter)
+            .init();
+    } else {
+        tracing_subscriber::registry()
+            .with(stdout_layer)
+            .with(env_filter)
+            .init();
+    }
 
     // ── 解析命令行参数 ──
-    let cli = Cli::parse();
+    let cli = pre_cli?;
 
     // ── 打印欢迎信息 ──
     println!("╔══════════════════════════════════════════════════╗");
@@ -2222,6 +2290,9 @@ async fn main_inner() -> anyhow::Result<()> {
             Commands::Config { action } => handle_config(action)?,
             Commands::Plugin { action } => handle_plugin(action)?,
             Commands::Session { action } => handle_session(action)?,
+            Commands::Doctor => handle_doctor()?,
+            Commands::Models => handle_models()?,
+            Commands::Tools => handle_tools()?,
             Commands::Version => handle_version()?,
             Commands::Help => handle_help()?,
         }
@@ -2278,7 +2349,7 @@ async fn main_inner() -> anyhow::Result<()> {
             permission_mode,
             output_format,
             working_dir: cli.project.clone(),
-            model: if cli.model != "gpt-5" {
+            model: if cli.model != "gpt-4o" {
                 Some(cli.model.clone())
             } else {
                 None
@@ -2314,10 +2385,18 @@ async fn main_inner() -> anyhow::Result<()> {
         Ok(r) => r,
         Err(e) => {
             println!("[错误] 创建模型路由器失败: {}", e);
+            println!();
             println!("提示: 请确保已设置相应的 API Key 环境变量");
             println!("  OpenAI:     设置 OPENAI_API_KEY");
             println!("  Anthropic:  设置 ANTHROPIC_API_KEY");
-            println!("  或在 ~/.cncoder/config.toml 中配置 api_keys 或 [[general.providers]]");
+            println!("  DeepSeek:   设置 DEEPSEEK_API_KEY");
+            println!("  通义千问:    设置 DASHSCOPE_API_KEY");
+            println!("  智谱:       设置 ZHIPU_API_KEY");
+            println!();
+            println!("快速设置:");
+            println!("  1. 设置环境变量: $env:OPENAI_API_KEY = \"sk-...\"");
+            println!("  2. 或创建配置: cncoder config init");
+            println!("  3. 运行诊断: cncoder doctor");
             pause_before_exit("按 Enter 键退出...");
             std::process::exit(1);
         }
@@ -2327,7 +2406,7 @@ async fn main_inner() -> anyhow::Result<()> {
     let executor = create_executor(cli.plan, &project_dir);
 
     // ── 确定当前模型名称 ──
-    let current_model = if cli.model != "gpt-5" {
+    let current_model = if cli.model != "gpt-4o" {
         cli.model.clone()
     } else {
         // 使用路由器默认提供商的默认模型
@@ -2748,7 +2827,7 @@ fn handle_help() -> anyhow::Result<()> {
     println!("  cncoder --stdin                     从标准输入读取（管道模式）");
     println!("  cncoder -e fast -p \"解释这个函数\"  快速模式");
     println!("  cncoder --plan                      Plan 模式（只读）");
-    println!("  cncoder --model gpt-5.4             指定模型");
+    println!("  cncoder --model gpt-4o              指定模型");
     println!("  cncoder --oss                       使用本地模型");
     println!("  cncoder -o json -p \"查询状态\"      JSON 输出");
     println!();
@@ -2777,6 +2856,9 @@ fn handle_help() -> anyhow::Result<()> {
     println!("  cncoder config             配置管理");
     println!("  cncoder plugin             插件管理");
     println!("  cncoder session            会话管理");
+    println!("  cncoder doctor             诊断检查");
+    println!("  cncoder models             列出可用模型");
+    println!("  cncoder tools              列出已注册工具");
     println!();
     println!("交互命令:");
     println!("  /help            显示帮助");
@@ -2797,5 +2879,185 @@ fn handle_help() -> anyhow::Result<()> {
     println!("  /checkpoints     列出所有检查点");
     println!();
     println!("更多信息: https://github.com/cncoder-community/cncoder");
+    Ok(())
+}
+
+/// 处理 doctor 诊断命令
+fn handle_doctor() -> anyhow::Result<()> {
+    println!("CnCoder 诊断检查\n");
+
+    let mut all_ok = true;
+    let config = CnCoderConfig::load();
+
+    // 检查 1: 配置文件
+    match CnCoderConfig::find_config_file() {
+        Some(path) => println!("[OK] 配置文件: {}", path.display()),
+        None => {
+            println!("[!!] 未找到配置文件，使用默认配置");
+            all_ok = false;
+        }
+    }
+
+    // 检查 2: API Key
+    if config.general.providers.is_empty() {
+        // 没有配置 providers，检查默认提供商的 API Key
+        let key_status = config.get_api_key(&config.general.default_provider);
+        match key_status {
+            Some(_) => println!("[OK] 提供商 {} API Key: 已设置", config.general.default_provider),
+            None => {
+                println!("[!!] 提供商 {} API Key: 未设置", config.general.default_provider);
+                all_ok = false;
+            }
+        }
+    } else {
+        for p in &config.general.providers {
+            let key_status = config.get_api_key(&p.name);
+            match key_status {
+                Some(_) => println!("[OK] 提供商 {} ({}) API Key: 已设置", p.name, p.provider_type),
+                None => {
+                    println!("[!!] 提供商 {} ({}) API Key: 未设置", p.name, p.provider_type);
+                    all_ok = false;
+                }
+            }
+        }
+    }
+
+    // 检查 3: 网络连通性 - 尝试创建 reqwest 客户端
+    match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    {
+        Ok(_) => println!("[OK] HTTP 客户端可用"),
+        Err(e) => {
+            println!("[!!] HTTP 客户端创建失败: {}", e);
+            all_ok = false;
+        }
+    }
+
+    // 检查 4: Git
+    // 使用同步方式检查，因为 handle_doctor 不是 async 函数
+    match std::process::Command::new("git").arg("--version").output() {
+        Ok(output) => {
+            let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            println!("[OK] Git: {}", version);
+        }
+        Err(_) => {
+            println!("[!!] Git 未安装或不在 PATH 中");
+            all_ok = false;
+        }
+    }
+
+    // 检查 5: 工作目录
+    println!(
+        "[OK] 工作目录: {}",
+        std::env::current_dir().unwrap_or_default().display()
+    );
+
+    // 检查 6: 工具注册
+    let registry = ToolRegistry::default();
+    println!("[OK] 已注册工具: {} 个", registry.all().len());
+
+    // 检查 7: 默认模型
+    println!("[OK] 默认模型: {}", config.general.default_model);
+
+    println!();
+    if all_ok {
+        println!("所有检查通过！CnCoder 已准备就绪。");
+    } else {
+        println!("部分检查未通过，请根据上述提示修复。");
+    }
+
+    Ok(())
+}
+
+/// 处理 models 命令
+fn handle_models() -> anyhow::Result<()> {
+    let config = CnCoderConfig::load();
+
+    println!("可用模型:\n");
+
+    if config.general.providers.is_empty() {
+        // 没有配置 providers，显示默认提供商信息
+        println!("  提供商: {} (默认)", config.general.default_provider);
+        println!("    默认模型: {}", config.general.default_model);
+    } else {
+        for entry in &config.general.providers {
+            println!("  提供商: {} (类型: {})", entry.name, entry.provider_type);
+            println!("    默认模型: {}", entry.model);
+            if let Some(ref base_url) = entry.base_url {
+                println!("    基础 URL: {}", base_url);
+            }
+        }
+    }
+
+    println!("\n默认模型: {}", config.general.default_model);
+    println!("默认提供商: {}", config.general.default_provider);
+    Ok(())
+}
+
+/// 处理 tools 命令
+fn handle_tools() -> anyhow::Result<()> {
+    let registry = ToolRegistry::default();
+    let all_tools = registry.all();
+
+    println!("已注册工具 ({} 个):\n", all_tools.len());
+
+    // 按分类分组
+    let categories = [
+        ("FileSystem", "文件系统"),
+        ("Command", "命令执行"),
+        ("Git", "Git 版本控制"),
+        ("Network", "网络操作"),
+        ("CodeAnalysis", "代码分析"),
+        ("System", "系统信息"),
+        ("ProjectManagement", "项目管理"),
+        ("UserInteraction", "用户交互"),
+    ];
+
+    for (cat_key, cat_name) in &categories {
+        let tools: Vec<_> = all_tools
+            .iter()
+            .filter(|t| format!("{:?}", t.category) == *cat_key)
+            .collect();
+        if !tools.is_empty() {
+            println!("[{}]", cat_name);
+            for tool in tools {
+                let risk = format!("{:?}", tool.risk_level);
+                let parallel = if tool.parallelizable {
+                    "可并发"
+                } else {
+                    "串行"
+                };
+                println!(
+                    "  {:<24} {:<10} {:<8} {}",
+                    tool.name, risk, parallel, tool.description
+                );
+            }
+            println!();
+        }
+    }
+
+    // 显示自定义分类的工具（如果有）
+    let custom_tools: Vec<_> = all_tools
+        .iter()
+        .filter(|t| matches!(t.category, cncoder_tools::types::ToolCategory::Custom(_)))
+        .collect();
+    if !custom_tools.is_empty() {
+        println!("[自定义]");
+        for tool in custom_tools {
+            let risk = format!("{:?}", tool.risk_level);
+            let parallel = if tool.parallelizable {
+                "可并发"
+            } else {
+                "串行"
+            };
+            println!(
+                "  {:<24} {:<10} {:<8} {}",
+                tool.name, risk, parallel, tool.description
+            );
+        }
+        println!();
+    }
+
     Ok(())
 }

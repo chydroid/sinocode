@@ -605,9 +605,13 @@ impl SubagentManager {
             // 附加工具定义
             if !tools.is_empty() && self.provider.supports_tools() {
                 request = request.with_tools(tools.clone());
+                request = request.with_tool_choice(cncoder_models::types::ToolChoice::Auto);
             }
 
             request = request.with_max_tokens(self.provider.max_output_tokens());
+
+            // 编码任务使用低 temperature，确保确定性输出
+            request = request.with_temperature(0.2);
 
             // 调用模型推理
             debug!("子代理 [{}] 第 {} 次推理", id, iterations + 1);
