@@ -34,7 +34,7 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 
 # 内部依赖
-cncoder-tools = { workspace = true }
+# 注意：cncoder-models 不应依赖 cncoder-tools，否则会形成循环依赖
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

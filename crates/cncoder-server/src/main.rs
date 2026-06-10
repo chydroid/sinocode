@@ -82,7 +82,11 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("会话存储目录已就绪");
 
     // ── 初始化模型路由器 ──
-    let router = ModelRouter::new();
+    let router = config.create_router("gpt-5", false)
+        .unwrap_or_else(|e| {
+            tracing::error!("创建模型路由器失败: {}，使用空路由器", e);
+            ModelRouter::new()
+        });
 
     // ── 初始化工具执行器 ──
     let registry = Arc::new(ToolRegistry::default());

@@ -9,11 +9,17 @@
 // =============================================================================
 
 use crate::agent::AgentLoopConfig;
+use cncoder_models::provider::{
+    AnthropicProvider, DeepSeekProvider, ModelProvider, OpenAiProvider, ProviderConfig,
+    QwenProvider, WenxinProvider, ZhipuProvider,
+};
+use cncoder_models::router::{ModelRouter, RouterConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 // =============================================================================
@@ -404,6 +410,222 @@ impl CnCoderConfig {
         config.save_to_file(&path)?;
         Ok(path)
     }
+
+    /// 创建模型路由器（CLI/Server/GUI 共用）
+    ///
+    /// 从配置的 providers 列表或 CLI 参数创建所有可用的 provider，
+    /// 注册到 ModelRouter 中，支持同时注册多个 provider。
+    pub fn create_router(&self, model_override: &str, oss: bool) -> Result<ModelRouter, String> {
+        let mut router = ModelRouter::new();
+
+        // 如果配置了 providers 列表，优先使用配置中的提供商
+        if !self.general.providers.is_empty() {
+            for entry in &self.general.providers {
+                match create_provider_from_entry(self, entry) {
+                    Ok(provider) => {
+                        // 根据提供商类型选择路由配置
+                        let route_config = match entry.provider_type.as_str() {
+                            "anthropic" => Some(RouterConfig::anthropic()),
+                            _ => None,
+                        };
+                        router.add_provider(&entry.name, provider, route_config);
+                        info!("已注册提供商: {} (类型: {}, 模型: {})", entry.name, entry.provider_type, entry.model);
+                    }
+                    Err(e) => {
+                        warn!("注册提供商 {} 失败: {}，跳过", entry.name, e);
+                    }
+                }
+            }
+        }
+
+        // 如果没有配置 providers 列表或列表为空，根据参数创建默认提供商
+        if router.provider_count() == 0 {
+            let provider_name = if oss {
+                "ollama".to_string()
+            } else {
+                match model_override {
+                    m if m.starts_with("claude") || m.starts_with("anthropic") => "anthropic".to_string(),
+                    m if m.starts_with("deepseek") => "deepseek".to_string(),
+                    m if m.starts_with("qwen") => "qwen".to_string(),
+                    m if m.starts_with("glm") => "zhipu".to_string(),
+                    _ => self.general.default_provider.clone(),
+                }
+            };
+
+            let provider: Arc<dyn ModelProvider> = match provider_name.to_lowercase().as_str() {
+                "anthropic" => {
+                    let api_key = self.get_api_key("anthropic")
+                        .ok_or_else(|| "Anthropic API Key 未配置。请设置 ANTHROPIC_API_KEY 环境变量或在配置文件中添加。".to_string())?;
+                    let mut provider_config = ProviderConfig::anthropic(&api_key);
+                    provider_config.default_model = model_override.to_string();
+                    Arc::new(AnthropicProvider::new(provider_config)
+                        .map_err(|e| format!("创建 Anthropic 提供商失败: {}", e))?)
+                }
+                "deepseek" => {
+                    let api_key = self.get_api_key("deepseek")
+                        .ok_or_else(|| "DeepSeek API Key 未配置。请设置 DEEPSEEK_API_KEY 环境变量或在配置文件中添加。".to_string())?;
+                    let mut provider_config = ProviderConfig::deepseek(&api_key);
+                    provider_config.default_model = model_override.to_string();
+                    Arc::new(DeepSeekProvider::new(provider_config)
+                        .map_err(|e| format!("创建 DeepSeek 提供商失败: {}", e))?)
+                }
+                "qwen" => {
+                    let api_key = self.get_api_key("qwen")
+                        .ok_or_else(|| "通义千问 API Key 未配置。请设置 DASHSCOPE_API_KEY 环境变量或在配置文件中添加。".to_string())?;
+                    let mut provider_config = ProviderConfig::qwen(&api_key);
+                    provider_config.default_model = model_override.to_string();
+                    Arc::new(QwenProvider::new(provider_config)
+                        .map_err(|e| format!("创建通义千问提供商失败: {}", e))?)
+                }
+                "zhipu" => {
+                    let api_key = self.get_api_key("zhipu")
+                        .ok_or_else(|| "智谱 API Key 未配置。请设置 ZHIPU_API_KEY 环境变量或在配置文件中添加。".to_string())?;
+                    let mut provider_config = ProviderConfig::zhipu(&api_key);
+                    provider_config.default_model = model_override.to_string();
+                    Arc::new(ZhipuProvider::new(provider_config)
+                        .map_err(|e| format!("创建智谱提供商失败: {}", e))?)
+                }
+                "wenxin" => {
+                    let api_key = self.get_api_key("wenxin")
+                        .ok_or_else(|| "文心 API Key 未配置。请设置 WENXIN_API_KEY 环境变量或在配置文件中添加。".to_string())?;
+                    let secret_key = std::env::var("WENXIN_SECRET_KEY")
+                        .ok()
+                        .or_else(|| self.api_keys.get("wenxin_secret").cloned())
+                        .ok_or_else(|| "文心 Secret Key 未配置。请设置 WENXIN_SECRET_KEY 环境变量。".to_string())?;
+                    let mut provider_config = ProviderConfig::wenxin(&api_key, &secret_key);
+                    provider_config.default_model = model_override.to_string();
+                    Arc::new(WenxinProvider::new(provider_config)
+                        .map_err(|e| format!("创建文心提供商失败: {}", e))?)
+                }
+                "ollama" => {
+                    let provider_config = ProviderConfig::ollama(model_override);
+                    Arc::new(OpenAiProvider::new(provider_config)
+                        .map_err(|e| format!("创建 Ollama 提供商失败: {}", e))?)
+                }
+                _ => {
+                    // 默认使用 OpenAI 兼容接口
+                    let api_key = self.get_api_key(&provider_name)
+                        .or_else(|| self.get_api_key("openai"))
+                        .ok_or_else(|| "API Key 未配置。请设置 OPENAI_API_KEY 环境变量或在配置文件中添加。".to_string())?;
+                    let mut provider_config = ProviderConfig::openai(&api_key);
+                    provider_config.default_model = model_override.to_string();
+                    Arc::new(OpenAiProvider::new(provider_config)
+                        .map_err(|e| format!("创建 OpenAI 提供商失败: {}", e))?)
+                }
+            };
+
+            let route_config = match provider_name.as_str() {
+                "anthropic" => Some(RouterConfig::anthropic()),
+                _ => None,
+            };
+            router.add_provider(&provider_name, provider, route_config);
+        }
+
+        // 设置默认提供商
+        if router.default_provider_name().is_none() {
+            router.set_default_provider(&self.general.default_provider);
+        }
+
+        Ok(router)
+    }
+}
+
+/// 根据 ProviderEntry 创建 ModelProvider
+fn create_provider_from_entry(
+    config: &CnCoderConfig,
+    entry: &ProviderEntry,
+) -> Result<Arc<dyn ModelProvider>, String> {
+    // 获取 API Key：优先从 api_key_env 环境变量获取，然后从配置的 api_keys 获取
+    let api_key = entry.api_key_env.as_ref()
+        .and_then(|env_var| std::env::var(env_var).ok())
+        .or_else(|| config.get_api_key(&entry.name));
+
+    // 获取 Secret Key（文心一言需要）
+    let secret_key = entry.secret_key_env.as_ref()
+        .and_then(|env_var| std::env::var(env_var).ok())
+        .or_else(|| config.api_keys.get(&format!("{}_secret", entry.name)).cloned());
+
+    let provider: Arc<dyn ModelProvider> = match entry.provider_type.as_str() {
+        "openai" => {
+            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::openai(&key);
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(OpenAiProvider::new(provider_config)
+                .map_err(|e| format!("创建 OpenAI 提供商 {} 失败: {}", entry.name, e))?)
+        }
+        "anthropic" => {
+            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::anthropic(&key);
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(AnthropicProvider::new(provider_config)
+                .map_err(|e| format!("创建 Anthropic 提供商 {} 失败: {}", entry.name, e))?)
+        }
+        "deepseek" => {
+            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::deepseek(&key);
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(DeepSeekProvider::new(provider_config)
+                .map_err(|e| format!("创建 DeepSeek 提供商 {} 失败: {}", entry.name, e))?)
+        }
+        "qwen" => {
+            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::qwen(&key);
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(QwenProvider::new(provider_config)
+                .map_err(|e| format!("创建通义千问提供商 {} 失败: {}", entry.name, e))?)
+        }
+        "zhipu" => {
+            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::zhipu(&key);
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(ZhipuProvider::new(provider_config)
+                .map_err(|e| format!("创建智谱提供商 {} 失败: {}", entry.name, e))?)
+        }
+        "wenxin" => {
+            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let sk = secret_key.ok_or_else(|| format!("提供商 {} 的 Secret Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::wenxin(&key, &sk);
+            provider_config.default_model = entry.model.clone();
+            Arc::new(WenxinProvider::new(provider_config)
+                .map_err(|e| format!("创建文心提供商 {} 失败: {}", entry.name, e))?)
+        }
+        "ollama" => {
+            let mut provider_config = ProviderConfig::ollama(&entry.model);
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(OpenAiProvider::new(provider_config)
+                .map_err(|e| format!("创建 Ollama 提供商 {} 失败: {}", entry.name, e))?)
+        }
+        _ => {
+            // 其他类型默认使用 OpenAI 兼容接口
+            let key = api_key.unwrap_or_default();
+            let mut provider_config = ProviderConfig::openai(&key);
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(OpenAiProvider::new(provider_config)
+                .map_err(|e| format!("创建提供商 {} 失败: {}", entry.name, e))?)
+        }
+    };
+
+    Ok(provider)
 }
 
 // =============================================================================

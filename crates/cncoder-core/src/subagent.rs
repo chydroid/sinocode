@@ -10,6 +10,7 @@
 // - 内置子代理类型：Explore（只读搜索）、Plan（研究后规划）、General（通用多步任务）
 // =============================================================================
 
+use crate::convert::tool_to_definition;
 use crate::error::{CoreError, CoreResult};
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::types::{ChatMessage, ChatRequest, ToolDefinition};
@@ -825,14 +826,7 @@ impl SubagentManager {
                     true
                 }
             })
-            .map(|tool| ToolDefinition {
-                tool_type: "function".to_string(),
-                function: cncoder_models::types::FunctionDefinition {
-                    name: tool.name.clone(),
-                    description: tool.description.clone(),
-                    parameters: tool.parameters.clone(),
-                },
-            })
+            .map(|t| tool_to_definition(t))
             .collect()
     }
 

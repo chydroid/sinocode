@@ -27,6 +27,9 @@ pub mod session_log;
 pub mod session_store;
 pub mod subagent;
 
+// 类型转换实现（Tool/McpTool → ToolDefinition）
+pub mod convert;
+
 // 重新导出核心类型，方便外部使用
 pub use agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentLoopState, AgentOutput, AgentState, AgentStreamEvent, ApprovalDecision, PlannedStep, ReviewDimension, ReviewIssue, ReviewResult, ComplexityIssue, SimplifySuggestion, SimplifyResult, RunSingleResult};
 pub use checkpoint::{
@@ -34,6 +37,7 @@ pub use checkpoint::{
 };
 pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig};
 pub use context::{CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget, load_project_instructions};
+pub use convert::{tool_to_definition, mcp_tool_to_definition};
 pub use dreaming::{DreamingConfig, DreamingEngine, DreamMemory, PatternType};
 pub use error::CoreError;
 pub use memory::{MemoryContent, MemoryManager};

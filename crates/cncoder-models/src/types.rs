@@ -411,6 +411,20 @@ pub struct ToolDefinition {
 
     /// 工具函数定义
     pub function: FunctionDefinition,
+
+    /// Anthropic Prompt Caching 控制
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControl>,
+}
+
+/// Anthropic 缓存控制
+///
+/// 用于 Prompt Caching，标记哪些内容应被缓存以降低延迟和成本。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheControl {
+    /// 缓存类型，目前仅支持 "ephemeral"
+    #[serde(rename = "type")]
+    pub cache_type: String,
 }
 
 /// 函数定义
@@ -533,6 +547,7 @@ mod tests {
                     "required": ["path"]
                 }),
             },
+            cache_control: None,
         };
 
         let json = serde_json::to_string(&tool).unwrap();

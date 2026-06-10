@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, RwLock};
 // 核心引擎导入
 use cncoder_core::agent::{AgentLoop, AgentStreamEvent, ApprovalDecision, AgentOutput};
 use cncoder_core::config::CnCoderConfig;
+use cncoder_core::convert::tool_to_definition;
 use cncoder_core::session_store::SessionStore;
 use cncoder_models::provider::{ModelProvider, OpenAiProvider, ProviderConfig};
 use cncoder_models::router::ModelRouter;
@@ -313,14 +314,7 @@ impl AppState {
             .registry()
             .all()
             .iter()
-            .map(|tool| ToolDefinition {
-                tool_type: "function".to_string(),
-                function: cncoder_models::types::FunctionDefinition {
-                    name: tool.name.clone(),
-                    description: tool.description.clone(),
-                    parameters: tool.parameters.clone(),
-                },
-            })
+            .map(|t| tool_to_definition(t))
             .collect()
     }
 }

@@ -232,6 +232,7 @@ async fn match_tool_and_execute(
         "env_info" => execute_env_info(args, context).await,
         "list_processes" => execute_list_processes(args, context).await,
         "disk_usage" => execute_disk_usage(args, context).await,
+        "todo_write" => execute_todo_write(args, context).await,
         _ => Err(ToolError::ExecutionFailed {
             tool: tool_name.to_string(),
             message: format!("工具 '{}' 尚未实现执行逻辑", tool_name),
@@ -976,10 +977,10 @@ async fn execute_web_search(
         tool: "web_search".to_string(),
         message: "缺少必需参数 query".to_string(),
     })?;
-    // 简化实现：返回提示信息
-    Ok(ToolExecutionResult::success(
+    // 简化实现：返回失败提示，避免 success: true 误导模型
+    Ok(ToolExecutionResult::failure(
         "web_search",
-        format!("Web 搜索功能需要配置搜索 API。查询: {}", query),
+        format!("Web 搜索功能需要配置搜索 API（如 Google/Bing）。查询: {}", query),
     ))
 }
 
@@ -2043,6 +2044,49 @@ fn format_size(bytes: u64) -> String {
     } else {
         format!("{} B", bytes)
     }
+}
+
+/// 执行 todo_write：管理任务列表
+///
+/// 参数: todos (必须，数组), merge (可选，布尔)
+async fn execute_todo_write(
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let todos = args.get("todos")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "todo_write".to_string(),
+            message: "缺少必需参数 todos（数组）".to_string(),
+        })?;
+
+    // 格式化任务列表
+    let mut output = String::from("任务列表已更新:\n");
+    for todo in todos.iter() {
+        let content = todo.get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("未命名任务");
+        let status = todo.get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending");
+        let priority = todo.get("priority")
+            .and_then(|v| v.as_str())
+            .unwrap_or("medium");
+
+        let icon = match status {
+            "completed" => "[x]",
+            "in_progress" => "[~]",
+            _ => "[ ]",
+        };
+        let prio = match priority {
+            "high" => "!",
+            "low" => "-",
+            _ => " ",
+        };
+        output.push_str(&format!("{} {}{}. {}\n", icon, prio, priority.chars().next().unwrap_or(' '), content));
+    }
+
+    Ok(ToolExecutionResult::success("todo_write", output))
 }
 
 // =============================================================================

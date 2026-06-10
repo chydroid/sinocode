@@ -745,7 +745,7 @@ impl AnthropicProvider {
                 .parse()
                 .map_err(|e| ModelError::ApiError(format!("无效的 API Key 格式: {}", e)))?,
         );
-        headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+        headers.insert("anthropic-version", "2024-10-22".parse().unwrap());
         headers.insert("Content-Type", "application/json".parse().unwrap());
 
         let client = reqwest::Client::builder()
@@ -758,15 +758,23 @@ impl AnthropicProvider {
     }
 
     /// 将 OpenAI 格式的工具定义转换为 Anthropic 格式
+    ///
+    /// 为最后一个工具添加 cache_control，支持 Prompt Caching 降低延迟和成本。
     fn convert_tools(tools: &[ToolDefinition]) -> Vec<serde_json::Value> {
         tools
             .iter()
-            .map(|t| {
-                serde_json::json!({
+            .enumerate()
+            .map(|(i, t)| {
+                let mut tool_json = serde_json::json!({
                     "name": t.function.name,
                     "description": t.function.description,
                     "input_schema": t.function.parameters,
-                })
+                });
+                // 为最后一个工具添加 cache_control
+                if i == tools.len() - 1 {
+                    tool_json["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                }
+                tool_json
             })
             .collect()
     }
@@ -891,7 +899,12 @@ impl ModelProvider for AnthropicProvider {
         });
 
         if let Some(system) = system_prompt {
-            body["system"] = serde_json::json!(system);
+            // 使用数组格式以支持 cache_control，降低延迟和成本
+            body["system"] = serde_json::json!([{
+                "type": "text",
+                "text": system,
+                "cache_control": {"type": "ephemeral"},
+            }]);
         }
 
         if let Some(ref tools) = request.tools {
@@ -1047,7 +1060,12 @@ impl ModelProvider for AnthropicProvider {
         });
 
         if !system.is_empty() {
-            body["system"] = serde_json::json!(system);
+            // 使用数组格式以支持 cache_control，降低延迟和成本
+            body["system"] = serde_json::json!([{
+                "type": "text",
+                "text": system,
+                "cache_control": {"type": "ephemeral"},
+            }]);
         }
 
         if let Some(ref tools) = request.tools {
@@ -1269,6 +1287,17 @@ impl AnthropicSseStream {
             "content_block_stop" | "message_stop" => {
                 // 这些事件不需要输出
                 None
+            }
+            "error" => {
+                // Anthropic SSE 错误事件，提取错误信息并返回
+                let error_msg = parsed.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("未知 SSE 错误");
+                tracing::error!("Anthropic SSE 错误事件: {}", error_msg);
+                Some(Err(ModelError::ApiError(format!(
+                    "Anthropic SSE 错误: {}", error_msg
+                ))))
             }
             _ => None,
         }

@@ -6,6 +6,7 @@
 // =============================================================================
 
 use cncoder_core::config::CnCoderConfig;
+use cncoder_core::convert::tool_to_definition;
 use cncoder_models::effort::EffortLevel as AgentEffortLevel;
 use cncoder_models::provider::{ModelProvider, OpenAiProvider, ProviderConfig};
 use cncoder_models::router::ModelRouter;
@@ -137,14 +138,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         .registry()
         .all()
         .iter()
-        .map(|tool| ToolDefinition {
-            tool_type: "function".to_string(),
-            function: cncoder_models::types::FunctionDefinition {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                parameters: tool.parameters.clone(),
-            },
-        })
+        .map(|t| tool_to_definition(t))
         .collect();
 
     // 7. 执行 Agent 循环

@@ -37,6 +37,7 @@
 use crate::checkpoint::{CheckpointManager, CheckpointTrigger};
 use crate::config::OutputStyle;
 use crate::context::{ContextManager, TokenBudget};
+use crate::convert::{mcp_tool_to_definition, tool_to_definition};
 use crate::error::{CoreError, CoreResult};
 use crate::memory::MemoryManager;
 use crate::session_log::{LogEntry, SessionLog, ToolCallSnapshot};
@@ -48,6 +49,7 @@ use cncoder_models::types::{
     ChatMessage, ChatRequest, ChatStreamChunk, EffortLevel, ExtendedThinkingConfig, ToolCall, ToolDefinition,
 };
 use cncoder_tools::executor::ToolExecutor;
+use cncoder_tools::mcp::McpClient;
 use cncoder_tools::partition::partition_tool_names;
 use cncoder_tools::types::{RiskLevel, ToolExecutionResult};
 use futures::StreamExt;
@@ -647,6 +649,9 @@ pub struct AgentLoop {
     /// 子代理管理器（可选，用于通过 Task 工具启动子代理）
     subagent_manager: Option<Arc<SubagentManager>>,
 
+    /// MCP 客户端列表（可选，用于调用 MCP 服务器提供的工具）
+    mcp_clients: Option<Arc<tokio::sync::Mutex<Vec<McpClient>>>>,
+
     /// 流式事件发送端
     event_tx: mpsc::Sender<AgentStreamEvent>,
 
@@ -725,14 +730,7 @@ impl AgentLoop {
             .registry()
             .all()
             .iter()
-            .map(|tool| ToolDefinition {
-                tool_type: "function".to_string(),
-                function: cncoder_models::types::FunctionDefinition {
-                    name: tool.name.clone(),
-                    description: tool.description.clone(),
-                    parameters: tool.parameters.clone(),
-                },
-            })
+            .map(|t| tool_to_definition(t))
             .collect();
 
         info!("Agent Loop 初始化完成，配置: {:?}", config);
@@ -752,6 +750,7 @@ impl AgentLoop {
             context,
             checkpoint_manager: None,
             subagent_manager: None,
+            mcp_clients: None,
             event_tx,
             event_rx: Some(event_rx),
             messages: Vec::new(),
@@ -855,6 +854,54 @@ impl AgentLoop {
     /// 获取子代理管理器引用（如果存在）
     pub fn subagent_manager(&self) -> Option<&Arc<SubagentManager>> {
         self.subagent_manager.as_ref()
+    }
+
+    /// 设置 MCP 客户端列表
+    ///
+    /// 设置后，Agent Loop 可以调用 MCP 服务器提供的工具。
+    /// 同时将 MCP 工具定义添加到可用工具列表中。
+    pub async fn set_mcp_clients(&mut self, clients: Vec<McpClient>) {
+        let client_count = clients.len();
+        self.mcp_clients = Some(Arc::new(tokio::sync::Mutex::new(clients)));
+        info!("Agent Loop 已设置 {} 个 MCP 客户端", client_count);
+
+        // 将 MCP 工具添加到工具列表
+        self.refresh_mcp_tools().await;
+    }
+
+    /// 刷新 MCP 工具到工具定义列表
+    ///
+    /// 从所有 MCP 客户端获取工具列表，并添加到 self.tools 中。
+    /// 在调用前会先移除之前添加的 MCP 工具，避免重复。
+    pub async fn refresh_mcp_tools(&mut self) {
+        // 移除之前的 MCP 工具（通过检查是否在 registry 中来区分）
+        let registry_tool_names: HashSet<String> = self.executor
+            .registry()
+            .all()
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+
+        // 只保留 registry 中的工具（移除之前添加的 MCP 工具）
+        self.tools.retain(|t| registry_tool_names.contains(&t.function.name));
+
+        // 从 MCP 客户端获取工具
+        if let Some(ref mcp_clients) = self.mcp_clients {
+            let mut clients = mcp_clients.lock().await;
+            for client in clients.iter_mut() {
+                match client.list_tools().await {
+                    Ok(mcp_tools) => {
+                        for mcp_tool in &mcp_tools {
+                            self.tools.push(mcp_tool_to_definition(mcp_tool));
+                        }
+                        debug!("从 MCP 服务器获取到 {} 个工具", mcp_tools.len());
+                    }
+                    Err(e) => {
+                        warn!("从 MCP 服务器获取工具失败: {}", e);
+                    }
+                }
+            }
+        }
     }
 
     /// 切换扩展思考的启用状态
@@ -2584,8 +2631,11 @@ impl AgentLoop {
             // 拦截 task 工具调用，委托给 SubagentManager
             let result = if tool_name == "task" {
                 self.execute_task_tool(&args).await
-            } else {
+            } else if self.executor.registry().get(&tool_name).is_some() {
                 self.executor.execute(&tool_name, &args).await
+            } else {
+                // 尝试 MCP 工具执行
+                self.execute_mcp_tool(&tool_name, &args).await
             };
 
             match result {
@@ -3038,6 +3088,35 @@ impl AgentLoop {
                 format!("子代理执行错误: {}", e),
             )),
         }
+    }
+
+    /// 执行 MCP 工具调用
+    ///
+    /// 当工具名不在内置 registry 中时，尝试通过 MCP 客户端执行。
+    /// 遍历所有 MCP 客户端，找到包含该工具的服务器并调用。
+    async fn execute_mcp_tool(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
+        if let Some(ref mcp_clients) = self.mcp_clients {
+            let mut clients = mcp_clients.lock().await;
+            for client in clients.iter_mut() {
+                match client.call_tool(tool_name, args.clone()).await {
+                    Ok(result) => return Ok(result),
+                    Err(e) => {
+                        // 当前客户端不包含该工具或调用失败，继续尝试下一个
+                        debug!("MCP 客户端调用工具 '{}' 失败: {}", tool_name, e);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        Err(cncoder_tools::error::ToolError::ToolNotFound(format!(
+            "工具 '{}' 不存在于内置工具或 MCP 服务器中",
+            tool_name
+        )))
     }
 
     // =========================================================================
