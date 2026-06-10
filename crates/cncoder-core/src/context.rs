@@ -199,18 +199,44 @@ impl TokenBudget {
     }
 
     /// 估算文本的 Token 数量
-    /// CJK 字符每个算 2 tokens，其他字符每 4 个算 1 token
+    ///
+    /// 基于 tiktoken 的经验值进行更精确的估算：
+    /// - ASCII 代码: ~3.5 字符/token
+    /// - CJK 字符: ~1.5 字符/token
+    /// - 其他 Unicode: ~2 字符/token
+    ///
+    /// 加 15% 安全余量（宁可多估不可少估）
     pub fn estimate_tokens(text: &str) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+
+        let mut ascii_count = 0usize;
         let mut cjk_count = 0usize;
         let mut other_count = 0usize;
+
         for ch in text.chars() {
-            if is_cjk_char(ch) {
+            if ch.is_ascii() {
+                ascii_count += 1;
+            } else if is_cjk_char(ch) {
                 cjk_count += 1;
             } else {
                 other_count += 1;
             }
         }
-        (cjk_count * 2 + other_count / 4).max(1)
+
+        // 基于 tiktoken 的经验值：
+        // ASCII 代码: ~3.5 字符/token
+        // CJK: ~1.5 字符/token
+        // 其他 Unicode: ~2 字符/token
+        let ascii_tokens = (ascii_count as f64 / 3.5).ceil() as usize;
+        let cjk_tokens = (cjk_count as f64 / 1.5).ceil() as usize;
+        let other_tokens = (other_count as f64 / 2.0).ceil() as usize;
+
+        let total = ascii_tokens + cjk_tokens + other_tokens;
+
+        // 加 15% 安全余量（宁可多估不可少估）
+        total + (total / 7)
     }
 }
 

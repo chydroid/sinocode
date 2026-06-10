@@ -157,6 +157,11 @@ async fn match_tool_and_execute(
         "run_command" => execute_run_command(args, context).await,
         "apply_patch" => crate::patch::execute_apply_patch(args, context).await,
         "task" => execute_task(args, context).await,
+        "git_diff" => execute_git_diff(args, context).await,
+        "git_status" => execute_git_status(args, context).await,
+        "web_search" => execute_web_search(args, context).await,
+        "web_fetch" => execute_web_fetch(args, context).await,
+        "ask_user" => execute_ask_user(args, context).await,
         _ => Err(ToolError::ExecutionFailed {
             tool: tool_name.to_string(),
             message: format!("工具 '{}' 尚未实现执行逻辑", tool_name),
@@ -259,6 +264,19 @@ fn get_optional_string_arg<'a>(args: &'a serde_json::Value, key: &str) -> Option
 /// 从 JSON 参数中获取可选整数值
 fn get_optional_u64_arg(args: &serde_json::Value, key: &str) -> Option<u64> {
     args.get(key).and_then(|v| v.as_u64())
+}
+
+/// 截断过长的输出，防止浪费 Token
+fn truncate_output(output: &str, max_chars: usize) -> String {
+    if output.len() <= max_chars {
+        output.to_string()
+    } else {
+        format!(
+            "{}...\n[输出已截断，原始长度: {} 字符]",
+            &output[..max_chars],
+            output.len()
+        )
+    }
 }
 
 // =============================================================================
@@ -770,8 +788,8 @@ async fn execute_run_command(
         message: format!("执行命令失败: {}", e),
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout = truncate_output(&String::from_utf8_lossy(&output.stdout), 50000);
+    let stderr = truncate_output(&String::from_utf8_lossy(&output.stderr), 10000);
     let exit_code = output.status.code().unwrap_or(-1);
 
     let result_content = if output.status.success() {
@@ -819,6 +837,128 @@ async fn execute_task(
             "子代理任务已接收 [type={}]: {} - {}",
             agent_type, description, prompt
         ),
+    ))
+}
+
+/// 执行 git_diff：执行 git diff 命令
+///
+/// 参数: args (可选，传递给 git diff 的额外参数)
+async fn execute_git_diff(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let diff_args = get_optional_string_arg(args, "args").unwrap_or("");
+    let output = tokio::process::Command::new("git")
+        .args(["diff"])
+        .arg(diff_args)
+        .current_dir(&context.working_dir)
+        .output()
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "git_diff".to_string(),
+            message: format!("执行 git diff 失败: {}", e),
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && !stderr.is_empty() {
+        Ok(ToolExecutionResult::failure(
+            "git_diff",
+            format!("git diff 错误: {}", stderr.trim()),
+        ))
+    } else {
+        let result = if stdout.is_empty() {
+            "没有差异".to_string()
+        } else {
+            truncate_output(&stdout, 50000)
+        };
+        Ok(ToolExecutionResult::success("git_diff", result))
+    }
+}
+
+/// 执行 git_status：执行 git status 命令
+///
+/// 无必需参数
+async fn execute_git_status(
+    _args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let output = tokio::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&context.working_dir)
+        .output()
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "git_status".to_string(),
+            message: format!("执行 git status 失败: {}", e),
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(ToolExecutionResult::success("git_status", stdout.to_string()))
+}
+
+/// 执行 web_search：Web 搜索（简化实现）
+///
+/// 参数: query (必须)
+async fn execute_web_search(
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let query = get_string_arg(args, "query").map_err(|_| ToolError::InvalidArguments {
+        tool: "web_search".to_string(),
+        message: "缺少必需参数 query".to_string(),
+    })?;
+    // 简化实现：返回提示信息
+    Ok(ToolExecutionResult::success(
+        "web_search",
+        format!("Web 搜索功能需要配置搜索 API。查询: {}", query),
+    ))
+}
+
+/// 执行 web_fetch：获取网页内容
+///
+/// 参数: url (必须)
+async fn execute_web_fetch(
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let url = get_string_arg(args, "url").map_err(|_| ToolError::InvalidArguments {
+        tool: "web_fetch".to_string(),
+        message: "缺少必需参数 url".to_string(),
+    })?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "web_fetch".to_string(),
+            message: format!("创建 HTTP 客户端失败: {}", e),
+        })?;
+    let response = client.get(url).send().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "web_fetch".to_string(),
+        message: format!("请求失败: {}", e),
+    })?;
+    let content = response.text().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "web_fetch".to_string(),
+        message: format!("读取响应失败: {}", e),
+    })?;
+    Ok(ToolExecutionResult::success(
+        "web_fetch",
+        truncate_output(&content, 50000),
+    ))
+}
+
+/// 执行 ask_user：返回需要用户输入的提示
+///
+/// 参数: question (必须)
+async fn execute_ask_user(
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let question = get_string_arg(args, "question").map_err(|_| ToolError::InvalidArguments {
+        tool: "ask_user".to_string(),
+        message: "缺少必需参数 question".to_string(),
+    })?;
+    Ok(ToolExecutionResult::success(
+        "ask_user",
+        format!("[需要用户输入] {}", question),
     ))
 }
 

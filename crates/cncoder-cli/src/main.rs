@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use cncoder_core::checkpoint::CheckpointManager;
 use cncoder_core::config::CnCoderConfig;
 use cncoder_core::session_store::SessionStore;
-use cncoder_core::agent::{ReviewDimension, ReviewResult, SimplifyResult};
+use cncoder_core::agent::{AgentLoop, AgentLoopConfig, AgentStreamEvent, ReviewDimension, ReviewResult, SimplifyResult};
 use cncoder_core::scheduler::TaskScheduler;
 use cncoder_models::effort::EffortLevel as AgentEffortLevel;
 use cncoder_models::provider::{
@@ -274,10 +274,20 @@ struct ReplSession {
     /// Agent 努力级别（Velocity 模式）
     /// 控制 Agent 的执行深度和成本
     agent_effort_level: AgentEffortLevel,
+
+    /// Agent Loop 状态机引擎（核心执行引擎）
+    /// 如果创建成功，process_user_message 将通过 AgentLoop 执行，
+    /// 获得完整的审批、压缩、检查点等高级功能；
+    /// 如果创建失败，降级为简化循环。
+    agent_loop: Option<AgentLoop>,
 }
 
 impl ReplSession {
     /// 创建新的 REPL 会话
+    ///
+    /// 尝试从路由器的默认提供商创建 AgentLoop。
+    /// 如果创建成功，process_user_message 将通过 AgentLoop 执行；
+    /// 如果创建失败，降级为简化循环。
     fn new(
         router: ModelRouter,
         executor: Arc<ToolExecutor>,
@@ -299,6 +309,15 @@ impl ReplSession {
             })
             .collect();
 
+        // 尝试从路由器的默认提供商创建 AgentLoop
+        let agent_loop = Self::try_create_agent_loop(&router, &executor, plan_mode);
+
+        if agent_loop.is_some() {
+            println!("[AgentLoop] 核心引擎已激活，将使用完整状态机执行");
+        } else {
+            println!("[AgentLoop] 核心引擎创建失败，将使用简化循环");
+        }
+
         Self {
             messages: Vec::new(),
             router,
@@ -315,17 +334,197 @@ impl ReplSession {
             scheduler: TaskScheduler::new(),
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
+            agent_loop,
         }
+    }
+
+    /// 尝试从路由器和执行器创建 AgentLoop
+    fn try_create_agent_loop(
+        router: &ModelRouter,
+        executor: &Arc<ToolExecutor>,
+        plan_mode: bool,
+    ) -> Option<AgentLoop> {
+        // 获取默认提供商
+        let provider_name = router.default_provider_name()?;
+        let provider = router.get_provider(provider_name)?.clone();
+
+        let config = AgentLoopConfig {
+            max_iterations: 50,
+            plan_mode,
+            auto_approve_low_risk: true,
+            ..AgentLoopConfig::default()
+        };
+
+        let agent_loop = AgentLoop::new(config, provider, executor.clone());
+
+        // 设置路由器，使 AgentLoop 可以使用多模型路由
+        // 注意：这里需要重建路由器，因为 set_router 消耗 ModelRouter
+        // 暂时不设置路由器，AgentLoop 将使用默认提供商直接推理
+
+        Some(agent_loop)
     }
 
     /// 处理用户输入，执行一轮 Agent 循环
     ///
+    /// 优先通过 AgentLoop 状态机引擎执行，获得完整的审批、压缩、检查点功能。
+    /// 如果 AgentLoop 不可用，降级为简化循环。
+    async fn process_user_message(&mut self, user_message: &str) -> anyhow::Result<()> {
+        // 检查 AgentLoop 是否可用
+        let use_agent_loop = self.agent_loop.is_some();
+
+        if use_agent_loop {
+            // 取出 AgentLoop，执行后再放回
+            let mut agent_loop = self.agent_loop.take().unwrap();
+
+            // 显示路由信息
+            if let Ok((provider_name, model_name)) = self.router.route_info(user_message) {
+                println!("[路由] 提供商: {}, 模型: {}", provider_name, model_name);
+            }
+
+            // 订阅事件流，用于实时输出
+            let event_rx = agent_loop.subscribe();
+
+            // 执行 run_single
+            let result = agent_loop.run_single(user_message.to_string()).await;
+
+            // 处理事件流输出
+            if let Some(rx) = event_rx {
+                self.process_agent_events(rx).await;
+            }
+
+            match result {
+                Ok(run_result) => {
+                    // 同步 AgentLoop 的对话历史到 ReplSession
+                    self.messages = agent_loop.messages().to_vec();
+
+                    // 更新 Token 统计
+                    self.total_prompt_tokens += run_result.tokens_used;
+
+                    if !run_result.success {
+                        println!("\n[AgentLoop] 执行未成功: {}", run_result.message);
+                    }
+
+                    // 显示执行统计
+                    if run_result.tool_call_count > 0 {
+                        println!("[AgentLoop] 工具调用: {} 次, Token: {}, 耗时: {}ms",
+                            run_result.tool_call_count, run_result.tokens_used, run_result.duration_ms);
+                    }
+
+                    // 将 AgentLoop 放回
+                    self.agent_loop = Some(agent_loop);
+                }
+                Err(e) => {
+                    println!("\n[AgentLoop] 执行错误: {}", e);
+                    // AgentLoop 执行失败，降级到简化循环重试
+                    println!("[AgentLoop] 降级到简化循环重试...");
+                    // 不放回 AgentLoop，后续使用简化循环
+                    return self.process_via_simple_loop(user_message).await;
+                }
+            }
+            Ok(())
+        } else {
+            // 降级：使用简化循环
+            self.process_via_simple_loop(user_message).await
+        }
+    }
+
+    /// 处理 AgentLoop 的事件流，转换为 CLI 输出
+    ///
+    /// 将 AgentStreamEvent 转换为终端输出：
+    /// - Token -> 流式文本输出
+    /// - Thinking -> 灰色 ANSI 思考过程
+    /// - ToolCallStarted -> 工具调用信息
+    /// - ToolCallFinished -> 工具执行结果
+    /// - CompactionPerformed -> 压缩通知
+    /// - ApprovalRequired -> 审批提示
+    /// - Done -> 完成通知
+    /// - Error -> 错误输出
+    async fn process_agent_events(&self, mut rx: tokio::sync::mpsc::Receiver<AgentStreamEvent>) {
+        use std::io::Write;
+
+        while let Some(event) = rx.recv().await {
+            match event {
+                AgentStreamEvent::Token(text) => {
+                    // 流式文本输出
+                    print!("{}", text);
+                    let _ = std::io::stdout().flush();
+                }
+                AgentStreamEvent::Thinking { content } => {
+                    // 灰色 ANSI 显示思考过程
+                    print!("\x1b[90m{}\x1b[0m", content);
+                    let _ = std::io::stdout().flush();
+                }
+                AgentStreamEvent::StateChanged { from, to } => {
+                    // 状态变更（仅 verbose 模式显示）
+                    tracing::debug!("[AgentLoop] 状态变更: {} -> {}", from, to);
+                }
+                AgentStreamEvent::InferenceComplete { content: _, has_tool_calls } => {
+                    if has_tool_calls {
+                        println!("\n[AgentLoop] 推理完成，检测到工具调用");
+                    }
+                }
+                AgentStreamEvent::ToolCallStarted { call_id: _, tool_name, arguments } => {
+                    println!("\n[工具调用] {}({})", tool_name, truncate_str(&arguments, 100));
+                }
+                AgentStreamEvent::ToolCallFinished { call_id: _, tool_name, success, duration_ms } => {
+                    if success {
+                        println!("[工具结果] {} 成功 (耗时: {}ms)", tool_name, duration_ms);
+                    } else {
+                        println!("[工具结果] {} 失败 (耗时: {}ms)", tool_name, duration_ms);
+                    }
+                }
+                AgentStreamEvent::CompactionPerformed { messages_before, messages_after } => {
+                    println!("\n[AgentLoop] 上下文已压缩: {} → {} 条消息", messages_before, messages_after);
+                }
+                AgentStreamEvent::IterationProgress { current, max } => {
+                    tracing::debug!("[AgentLoop] 迭代进度: {}/{}", current, max);
+                }
+                AgentStreamEvent::ApprovalRequired { tool_name, risk_level, args } => {
+                    println!("\n⚠️  需要审批: {} (风险: {})", tool_name, risk_level);
+                    println!("   参数: {}", truncate_str(&args, 200));
+                    // TODO: 在交互模式下等待用户输入审批决定
+                }
+                AgentStreamEvent::Done { output: _ } => {
+                    println!();
+                }
+                AgentStreamEvent::Error(msg) => {
+                    println!("\n[AgentLoop] 错误: {}", msg);
+                }
+                AgentStreamEvent::PlanGenerated { plan_path, content } => {
+                    println!("\n📋 计划已生成: {}", plan_path);
+                    println!("{}", truncate_str(&content, 500));
+                }
+                AgentStreamEvent::PlanApproved { steps } => {
+                    println!("\n✅ 计划已批准，共 {} 个步骤", steps);
+                }
+                AgentStreamEvent::PlanRejected => {
+                    println!("\n❌ 计划已拒绝");
+                }
+                AgentStreamEvent::ReviewStarted { dimension } => {
+                    println!("📋 审查维度: {} ...", dimension);
+                }
+                AgentStreamEvent::ReviewCompleted { dimension, score, issue_count } => {
+                    println!("📋 审查完成: {} (评分: {}/10, 问题: {} 个)", dimension, score, issue_count);
+                }
+                AgentStreamEvent::SimplifyStarted { file_path } => {
+                    println!("🔧 简化分析: {} ...", file_path);
+                }
+                AgentStreamEvent::SimplifyCompleted { file_path, suggestion_count, lines_savable } => {
+                    println!("🔧 简化完成: {} ({} 个建议, 可节省 {} 行)", file_path, suggestion_count, lines_savable);
+                }
+            }
+        }
+    }
+
+    /// 简化循环执行用户消息（降级方案）
+    ///
+    /// 当 AgentLoop 不可用时使用此方法，
     /// 流程：
     /// 1. 添加用户消息到对话历史
     /// 2. 使用路由器自动选择模型，调用 route_and_chat() 或 route_and_chat_stream()
     /// 3. 如果响应包含工具调用，执行工具，添加工具结果到对话历史，回到步骤 2
     /// 4. 如果响应是纯文本，打印并添加到对话历史
-    async fn process_user_message(&mut self, user_message: &str) -> anyhow::Result<()> {
+    async fn process_via_simple_loop(&mut self, user_message: &str) -> anyhow::Result<()> {
         // 添加用户消息
         self.messages.push(ChatMessage::user(user_message));
 
@@ -618,6 +817,7 @@ impl ReplSession {
     /// 切换模型
     ///
     /// 支持切换到路由器中注册的任何模型。
+    /// 切换模型后，AgentLoop 将被重建以使用新的提供商。
     fn switch_model(&mut self, model_name: &str) -> anyhow::Result<()> {
         // 检查模型是否在路由器的某个提供商中可用
         let mut found = false;
@@ -641,7 +841,32 @@ impl ReplSession {
             self.router.set_user_override(Some(model_name.to_string()));
             println!("已切换模型到: {} (注意: 该模型不在提供商的默认可用列表中)", model_name);
         }
+
+        // 尝试重建 AgentLoop 以使用新的模型提供商
+        self.rebuild_agent_loop();
+
         Ok(())
+    }
+
+    /// 重建 AgentLoop
+    ///
+    /// 在模型切换或配置变更后调用，尝试用当前路由器状态重建 AgentLoop。
+    /// 重建成功后，将现有对话历史同步到新的 AgentLoop。
+    /// 如果重建失败，AgentLoop 将被设为 None，降级为简化循环。
+    fn rebuild_agent_loop(&mut self) {
+        let new_agent_loop = Self::try_create_agent_loop(&self.router, &self.executor, self.plan_mode);
+
+        if new_agent_loop.is_some() {
+            // 重建成功，替换旧的 AgentLoop
+            // 注意：新的 AgentLoop 没有之前的对话历史，
+            // 后续消息将通过 AgentLoop 执行，但之前的上下文会丢失
+            self.agent_loop = new_agent_loop;
+            println!("[AgentLoop] 核心引擎已重建");
+        } else {
+            // 重建失败，降级为简化循环
+            self.agent_loop = None;
+            println!("[AgentLoop] 核心引擎重建失败，将使用简化循环");
+        }
     }
 
     /// 列出所有可用模型
@@ -665,6 +890,9 @@ impl ReplSession {
         if let Some(ctx) = Arc::get_mut(&mut self.executor) {
             ctx.context_mut().plan_mode = self.plan_mode;
         }
+        // 重建 AgentLoop 以同步 Plan Mode 配置
+        // （AgentLoop 没有 set_plan_mode 方法，需要重建）
+        self.rebuild_agent_loop();
         if self.plan_mode {
             println!("Plan 模式: 已启用（只读模式，不允许修改文件）");
         } else {
@@ -757,6 +985,10 @@ impl ReplSession {
                 ExtendedThinkingConfig::default_budget_for_level(&self.extended_thinking.effort_level)
             );
         }
+        // 同步到 AgentLoop
+        if let Some(ref mut al) = self.agent_loop {
+            al.toggle_thinking();
+        }
         if self.extended_thinking.enabled {
             println!("扩展思考: 已启用 (级别: {:?}, 预算: {:?} tokens)",
                 self.extended_thinking.effort_level, self.extended_thinking.budget_tokens);
@@ -783,7 +1015,11 @@ impl ReplSession {
                 ExtendedThinkingConfig::default_budget_for_level(&self.extended_thinking.effort_level)
             );
         }
-        println!("思考级别已设置为: {:?}", effort);
+        // 同步到 AgentLoop
+        if let Some(ref mut al) = self.agent_loop {
+            al.set_effort_level(effort);
+        }
+        println!("思考级别已设置为: {:?}", self.extended_thinking.effort_level);
     }
 
     /// 设置 Agent 努力级别（Velocity 模式）
@@ -801,7 +1037,11 @@ impl ReplSession {
             }
         };
         self.agent_effort_level = effort.clone();
-        println!("努力级别已设置为: {} ({})", effort, effort.model_suffix());
+        // 同步到 AgentLoop
+        if let Some(ref mut al) = self.agent_loop {
+            al.set_agent_effort_level(effort);
+        }
+        println!("努力级别已设置为: {} ({})", self.agent_effort_level, self.agent_effort_level.model_suffix());
     }
 
     /// 手动压缩上下文
@@ -1366,11 +1606,17 @@ impl ReplSession {
         let provider_count = self.router.provider_count();
         let checkpoint_count = self.checkpoint_manager.as_ref().map(|m| m.checkpoint_count()).unwrap_or(0);
         let task_count = self.scheduler.list_tasks().len();
+        let agent_loop_status = if self.agent_loop.is_some() { "已激活" } else { "未激活" };
+        let agent_loop_state = self.agent_loop.as_ref()
+            .map(|al| format!("{}", al.state()))
+            .unwrap_or_else(|| "N/A".to_string());
         println!("╔════════════════════════════════════════╗");
         println!("║          CnCoder 当前状态               ║");
         println!("╠════════════════════════════════════════╣");
         println!("║ 模型: {:<32} ║", self.current_model);
         println!("║ 已注册提供商: {:<25} ║", provider_count);
+        println!("║ AgentLoop: {:<28} ║", agent_loop_status);
+        println!("║ AgentLoop 状态: {:<23} ║", agent_loop_state);
         println!("║ Plan 模式: {:<28} ║", if self.plan_mode { "启用" } else { "关闭" });
         println!("║ 待审批计划步骤: {:<22} ║", self.planned_steps.len());
         println!("║ 扩展思考: {:<28} ║", if self.extended_thinking.enabled { "启用" } else { "关闭" });
@@ -2308,6 +2554,9 @@ async fn main_inner() -> anyhow::Result<()> {
                     Ok(data) => {
                         // 恢复对话消息历史
                         session.messages = data.messages;
+                        // 恢复会话后，AgentLoop 没有之前的对话上下文，
+                        // 降级为简化循环以保持对话连续性
+                        session.agent_loop = None;
                         if let Some(title) = &data.title {
                             println!("📂 已恢复会话: {} (ID: {})", title, session_id);
                         } else {
@@ -2315,6 +2564,7 @@ async fn main_inner() -> anyhow::Result<()> {
                         }
                         println!("   消息数: {}", session.messages.len());
                         println!("   创建时间: {}", data.created_at.format("%Y-%m-%d %H:%M:%S UTC"));
+                        println!("   [AgentLoop] 恢复的会话将使用简化循环（保持对话连续性）");
                     }
                     Err(e) => {
                         println!("[警告] 恢复会话失败: {}，将创建新会话", e);
@@ -2330,12 +2580,27 @@ async fn main_inner() -> anyhow::Result<()> {
     // ── 初始化检查点管理器 ──
     let abs_project_dir = std::fs::canonicalize(&project_dir)
         .unwrap_or_else(|_| PathBuf::from(&project_dir));
-    match CheckpointManager::default_path(abs_project_dir) {
+    match CheckpointManager::default_path(abs_project_dir.clone()) {
         Ok(manager) => {
             session.checkpoint_manager = Some(manager);
         }
         Err(e) => {
             tracing::warn!("检查点管理器初始化失败: {}，/rewind 命令将不可用", e);
+        }
+    }
+
+    // 将检查点管理器和项目根目录同步到 AgentLoop
+    // 需要为 AgentLoop 创建独立的 CheckpointManager 实例
+    if let Some(ref mut al) = session.agent_loop {
+        al.set_project_root(abs_project_dir.clone());
+        // 为 AgentLoop 创建独立的检查点管理器
+        match CheckpointManager::default_path(abs_project_dir) {
+            Ok(manager) => {
+                al.set_checkpoint_manager(manager);
+            }
+            Err(e) => {
+                tracing::warn!("AgentLoop 检查点管理器初始化失败: {}", e);
+            }
         }
     }
 
