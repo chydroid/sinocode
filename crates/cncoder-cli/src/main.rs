@@ -2105,12 +2105,53 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
     true
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 辅助函数：退出前暂停，防止双击 exe 时窗口闪退
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 退出前暂停等待用户按键，防止双击 exe 时控制台窗口闪退
+fn pause_before_exit(msg: &str) {
+    use std::io::{stdin, Read};
+    // 只在标准输入是终端时暂停（管道模式下不暂停）
+    #[cfg(windows)]
+    {
+        // Windows 下始终暂停，因为双击时 stdin 是终端但用户看不到
+        println!();
+        println!("{}", msg);
+        let _ = stdin().read(&mut [0u8; 1]);
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            println!();
+            println!("{}", msg);
+            let _ = stdin().read(&mut [0u8; 1]);
+        }
+    }
+}
+
 // =============================================================================
 // 主函数
 // =============================================================================
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() {
+    // ── Panic 钩子：捕获 panic 并暂停，防止双击闪退 ──
+    let default_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_panic(info);
+        pause_before_exit("程序发生严重错误，按 Enter 键退出...");
+    }));
+
+    if let Err(e) = main_inner().await {
+        eprintln!("\n[程序异常退出] {}", e);
+        pause_before_exit("按 Enter 键退出...");
+        std::process::exit(1);
+    }
+}
+
+async fn main_inner() -> anyhow::Result<()> {
     // ── 初始化日志系统 ──
     tracing_subscriber::registry()
         .with(fmt::layer().with_target(false))
@@ -2229,7 +2270,8 @@ async fn main() -> anyhow::Result<()> {
             println!("  OpenAI:     设置 OPENAI_API_KEY");
             println!("  Anthropic:  设置 ANTHROPIC_API_KEY");
             println!("  或在 ~/.cncoder/config.toml 中配置 api_keys 或 [[general.providers]]");
-            return Ok(());
+            pause_before_exit("按 Enter 键退出...");
+            std::process::exit(1);
         }
     };
 
