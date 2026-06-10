@@ -1,6 +1,7 @@
 {
   "name": "cncoder-gui",
   "version": "0.1.0-alpha",
+  "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",

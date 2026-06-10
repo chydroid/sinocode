@@ -15,6 +15,7 @@ use cncoder_core::config::CnCoderConfig;
 use cncoder_core::session_store::SessionStore;
 use cncoder_core::agent::{ReviewDimension, ReviewResult, SimplifyResult};
 use cncoder_core::scheduler::TaskScheduler;
+use cncoder_models::effort::EffortLevel as AgentEffortLevel;
 use cncoder_models::provider::{
     AnthropicProvider, DeepSeekProvider, ModelProvider, OpenAiProvider, ProviderConfig,
     QwenProvider, WenxinProvider, ZhipuProvider,
@@ -31,6 +32,7 @@ use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::Editor;
 use std::path::PathBuf;
+use std::io::Read;
 use std::sync::Arc;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
@@ -59,6 +61,14 @@ pub struct Cli {
     #[arg(short = 'm', long = "message")]
     pub message: Option<String>,
 
+    /// 非交互模式：执行提示词后退出（对标 Claude Code -p）
+    #[arg(short = 'p', long = "prompt")]
+    pub prompt: Option<String>,
+
+    /// 从标准输入读取提示词（用于管道，对标 Claude Code --stdin）
+    #[arg(long = "stdin")]
+    pub stdin: bool,
+
     /// 指定使用的模型
     #[arg(long = "model", default_value = "gpt-5")]
     pub model: String,
@@ -68,7 +78,7 @@ pub struct Cli {
     pub oss: bool,
 
     /// 项目路径
-    #[arg(short = 'p', long = "project")]
+    #[arg(short = 'P', long = "project")]
     pub project: Option<String>,
 
     /// Plan 模式：只读探索，不修改文件
@@ -95,9 +105,13 @@ pub struct Cli {
     #[arg(long = "permission-mode", default_value = "auto-edit")]
     pub permission_mode: String,
 
-    /// 输出格式（配合 Headless 使用）：text, json, quiet
-    #[arg(long = "output-format", default_value = "text")]
+    /// 输出格式：text, json, quiet
+    #[arg(short = 'o', long = "output-format", default_value = "text")]
     pub output_format: String,
+
+    /// 努力级别：fast, normal, high, ultra（对标 Claude Code /fast /xhigh）
+    #[arg(short = 'e', long = "effort")]
+    pub effort: Option<String>,
 
     /// 最大迭代次数
     #[arg(long = "max-iterations", default_value_t = 50)]
@@ -256,6 +270,10 @@ struct ReplSession {
 
     /// 输出风格
     output_style: OutputStyle,
+
+    /// Agent 努力级别（Velocity 模式）
+    /// 控制 Agent 的执行深度和成本
+    agent_effort_level: AgentEffortLevel,
 }
 
 impl ReplSession {
@@ -296,6 +314,7 @@ impl ReplSession {
             checkpoint_manager: None,
             scheduler: TaskScheduler::new(),
             output_style: OutputStyle::Default,
+            agent_effort_level: AgentEffortLevel::default(),
         }
     }
 
@@ -765,6 +784,24 @@ impl ReplSession {
             );
         }
         println!("思考级别已设置为: {:?}", effort);
+    }
+
+    /// 设置 Agent 努力级别（Velocity 模式）
+    ///
+    /// 对标 Claude Code 的 /fast、normal、/xhigh 和 Ultra Code。
+    fn set_agent_effort_level(&mut self, level: &str) {
+        let effort = match level.to_lowercase().as_str() {
+            "fast" => AgentEffortLevel::Fast,
+            "normal" | "default" => AgentEffortLevel::Normal,
+            "high" | "xhigh" | "x-high" => AgentEffortLevel::High,
+            "ultra" => AgentEffortLevel::Ultra,
+            _ => {
+                println!("未知努力级别: {}。可选: fast, normal, high, ultra", level);
+                return;
+            }
+        };
+        self.agent_effort_level = effort.clone();
+        println!("努力级别已设置为: {} ({})", effort, effort.model_suffix());
     }
 
     /// 手动压缩上下文
@@ -1338,6 +1375,7 @@ impl ReplSession {
         println!("║ 待审批计划步骤: {:<22} ║", self.planned_steps.len());
         println!("║ 扩展思考: {:<28} ║", if self.extended_thinking.enabled { "启用" } else { "关闭" });
         println!("║ 思考级别: {:<28} ║", format!("{:?}", self.extended_thinking.effort_level));
+        println!("║ 努力级别: {:<28} ║", format!("{}", self.agent_effort_level));
         println!("║ 输出风格: {:<28} ║", format!("{}", self.output_style));
         println!("║ 对话消息数: {:<25} ║", self.messages.len());
         println!("║ 累计输入 Token: {:<22} ║", self.total_prompt_tokens);
@@ -1804,6 +1842,10 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             println!("  /recap           生成会话回顾摘要");
             println!("  /think           切换扩展思考模式");
             println!("  /think <level>   设置思考级别 (low/medium/high/xhigh)");
+            println!("  /fast            快速模式（更快、更便宜）");
+            println!("  /normal          标准模式（默认）");
+            println!("  /high            高级模式（更强、更全面）");
+            println!("  /ultra           超级模式（动态工作流、并行子代理）");
             println!("  /review [files]  代码审查（安全性/性能/可维护性/风格）");
             println!("  /simplify <files> 代码简化分析");
             println!("  /status          显示当前状态");
@@ -2043,6 +2085,18 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 println!("输出风格已设置为: {}", session.output_style);
             }
         }
+        "/fast" => {
+            session.set_agent_effort_level("fast");
+        }
+        "/normal" => {
+            session.set_agent_effort_level("normal");
+        }
+        "/high" => {
+            session.set_agent_effort_level("high");
+        }
+        "/ultra" => {
+            session.set_agent_effort_level("ultra");
+        }
         _ => {
             println!("未知命令: {}。输入 /help 查看可用命令", command);
         }
@@ -2107,7 +2161,23 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── Headless 模式 ──
-    if let Some(prompt) = cli.headless {
+    // 支持 --headless <PROMPT>、-p/--prompt 和 --stdin
+    let headless_prompt = if cli.stdin {
+        // 从标准输入读取（管道模式）
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)
+            .map_err(|e| anyhow::anyhow!("从标准输入读取失败: {}", e))?;
+        if input.is_empty() {
+            anyhow::bail!("标准输入为空，请通过管道提供内容");
+        }
+        Some(input.trim().to_string())
+    } else if let Some(ref p) = cli.prompt {
+        Some(p.clone())
+    } else {
+        cli.headless.clone()
+    };
+
+    if let Some(prompt) = headless_prompt {
         let permission_mode = headless::PermissionMode::from_str(&cli.permission_mode)
             .unwrap_or(headless::PermissionMode::AutoEdit);
         let output_format = headless::OutputFormat::from_str(&cli.output_format)
@@ -2124,6 +2194,14 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 None
             },
+            effort: cli.effort.as_ref().map(|e| {
+                match e.to_lowercase().as_str() {
+                    "fast" => AgentEffortLevel::Fast,
+                    "high" | "xhigh" | "x-high" => AgentEffortLevel::High,
+                    "ultra" => AgentEffortLevel::Ultra,
+                    _ => AgentEffortLevel::Normal, // 默认
+                }
+            }).unwrap_or_default(),
         };
 
         let result = headless::run_headless(config).await?;
@@ -2219,16 +2297,37 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // ── 设置 Agent 努力级别 ──
+    if let Some(ref effort) = cli.effort {
+        session.set_agent_effort_level(effort);
+    }
+
     // ── 单次任务模式 ──
-    if let Some(message) = cli.message {
-        println!("📝 执行任务: {}", message);
+    // 支持 -m/--message, -p/--prompt, 和 --stdin
+    let prompt = if cli.stdin {
+        // 从标准输入读取（管道模式）
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)
+            .map_err(|e| anyhow::anyhow!("从标准输入读取失败: {}", e))?;
+        if input.is_empty() {
+            anyhow::bail!("标准输入为空，请通过管道提供内容");
+        }
+        Some(input.trim().to_string())
+    } else if let Some(ref p) = cli.prompt {
+        Some(p.clone())
+    } else {
+        cli.message.clone()
+    };
+
+    if let Some(prompt) = prompt {
+        println!("📝 执行任务: {}", truncate_str(&prompt, 100));
         println!("🤖 模型: {}", session.current_model);
         if session.plan_mode {
             println!("📋 Plan Mode: 已启用（只读模式）");
         }
         println!();
 
-        session.process_user_message(&message).await?;
+        session.process_user_message(&prompt).await?;
         return Ok(());
     }
 
@@ -2534,11 +2633,36 @@ fn handle_help() -> anyhow::Result<()> {
     println!("CnCoder - 使用帮助");
     println!();
     println!("基本用法:");
-    println!("  cncoder                    进入交互模式");
-    println!("  cncoder -m \"消息\"         单次任务模式");
-    println!("  cncoder --plan             Plan 模式（只读）");
-    println!("  cncoder --model gpt-5.4    指定模型");
-    println!("  cncoder --oss              使用本地模型");
+    println!("  cncoder                             交互模式");
+    println!("  cncoder -p \"修复所有 clippy 警告\"   非交互模式");
+    println!("  cncoder -m \"消息\"                  单次任务模式");
+    println!("  cncoder --stdin                     从标准输入读取（管道模式）");
+    println!("  cncoder -e fast -p \"解释这个函数\"  快速模式");
+    println!("  cncoder --plan                      Plan 模式（只读）");
+    println!("  cncoder --model gpt-5.4             指定模型");
+    println!("  cncoder --oss                       使用本地模型");
+    println!("  cncoder -o json -p \"查询状态\"      JSON 输出");
+    println!();
+    println!("选项:");
+    println!("  -m, --message <MSG>     用户消息（非交互模式）");
+    println!("  -p, --prompt <MSG>      非交互模式，执行提示词后退出");
+    println!("  --stdin                 从标准输入读取提示词（用于管道）");
+    println!("  -o, --output-format <F> 输出格式: text | json | quiet [默认: text]");
+    println!("  -e, --effort <LEVEL>    努力级别: fast | normal | high | ultra");
+    println!("  -P, --project <PATH>    项目路径");
+    println!("  --model <MODEL>         指定模型");
+    println!("  --plan                  Plan 模式（只读）");
+    println!("  --headless <PROMPT>     Headless 非交互执行");
+    println!("  --resume <SESSION>      恢复指定会话");
+    println!("  -v, --verbose           详细输出");
+    println!("  --version               版本信息");
+    println!("  -h, --help              帮助信息");
+    println!();
+    println!("示例:");
+    println!("  cncoder                             交互模式");
+    println!("  cncoder -p \"修复所有 clippy 警告\"   非交互模式");
+    println!("  git diff | cncoder --stdin          管道模式");
+    println!("  cncoder -e fast -p \"解释这个函数\"   快速模式");
     println!();
     println!("子命令:");
     println!("  cncoder config             配置管理");
@@ -2551,11 +2675,16 @@ fn handle_help() -> anyhow::Result<()> {
     println!("  /model <name>    切换模型");
     println!("  /models          列出所有可用模型");
     println!("  /plan            切换 Plan 模式");
+    println!("  /fast            快速模式（更快、更便宜）");
+    println!("  /normal          标准模式（默认）");
+    println!("  /high            高级模式（更强、更全面）");
+    println!("  /ultra           超级模式（动态工作流、并行子代理）");
     println!("  /compact         压缩上下文");
     println!("  /recap           生成会话回顾摘要");
     println!("  /status          显示状态");
     println!("  /clear           清空对话");
     println!("  /rewind [n|last] 回滚到指定检查点");
+
     println!("  /checkpoints     列出所有检查点");
     println!();
     println!("更多信息: https://github.com/cncoder-community/cncoder");

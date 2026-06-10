@@ -6,6 +6,7 @@
 // =============================================================================
 
 use cncoder_core::config::CnCoderConfig;
+use cncoder_models::effort::EffortLevel as AgentEffortLevel;
 use cncoder_models::provider::{ModelProvider, OpenAiProvider, ProviderConfig};
 use cncoder_models::router::ModelRouter;
 use cncoder_models::types::{
@@ -33,6 +34,9 @@ pub struct HeadlessConfig {
     pub working_dir: Option<String>,
     /// 指定模型
     pub model: Option<String>,
+    /// 努力级别
+    #[allow(dead_code)]
+    pub effort: AgentEffortLevel,
 }
 
 /// 权限模式
@@ -478,6 +482,7 @@ mod tests {
             output_format: OutputFormat::Json,
             working_dir: Some("/tmp/project".to_string()),
             model: Some("gpt-5".to_string()),
+            effort: AgentEffortLevel::Normal,
         };
 
         assert_eq!(config.prompt, "修复 bug");

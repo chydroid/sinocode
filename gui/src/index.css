@@ -25,13 +25,18 @@
   --text-inverse: #1e1e2e;
 
   --accent: #1470f5;
+  --accent-rgb: 20 112 245;
   --accent-hover: #0d5ae1;
   --accent-muted: rgba(20, 112, 245, 0.15);
 
   --success: #a6e3a1;
+  --success-rgb: 166 227 161;
   --warning: #f9e2af;
+  --warning-rgb: 249 226 175;
   --error: #f38ba8;
+  --error-rgb: 243 139 168;
   --info: #89b4fa;
+  --info-rgb: 137 180 250;
 
   /* 终端专用变量 */
   --terminal-bg: #1e1e1e;
@@ -72,13 +77,18 @@
   --text-inverse: #eff1f5;
 
   --accent: #1470f5;
+  --accent-rgb: 20 112 245;
   --accent-hover: #0d5ae1;
   --accent-muted: rgba(20, 112, 245, 0.1);
 
   --success: #40a02b;
+  --success-rgb: 64 160 43;
   --warning: #df8e1d;
+  --warning-rgb: 223 142 29;
   --error: #d20f39;
+  --error-rgb: 210 15 57;
   --info: #1e66f5;
+  --info-rgb: 30 102 245;
 
   /* 终端专用变量 */
   --terminal-bg: #1e1e1e;
@@ -119,13 +129,18 @@
   --text-inverse: #000000;
 
   --accent: #3b9eff;
+  --accent-rgb: 59 158 255;
   --accent-hover: #5bb0ff;
   --accent-muted: rgba(59, 158, 255, 0.2);
 
   --success: #00ff00;
+  --success-rgb: 0 255 0;
   --warning: #ffff00;
+  --warning-rgb: 255 255 0;
   --error: #ff4444;
+  --error-rgb: 255 68 68;
   --info: #4488ff;
+  --info-rgb: 68 136 255;
 
   /* 终端专用变量 */
   --terminal-bg: #000000;
@@ -249,6 +264,10 @@ body {
 
   /* 危险按钮 */
   .btn-danger {
-    @apply px-3 py-1.5 text-xs bg-error/20 hover:bg-error/30 text-error rounded-lg transition-colors;
+    @apply px-3 py-1.5 text-xs text-error rounded-lg transition-colors;
+    background: color-mix(in srgb, var(--error) 20%, transparent);
+  }
+  .btn-danger:hover {
+    background: color-mix(in srgb, var(--error) 30%, transparent);
   }
 }

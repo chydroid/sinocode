@@ -44,6 +44,10 @@ pub enum ProviderType {
     Zhipu,
     /// 文心一言 API
     Wenxin,
+    /// OpenRouter API - 聚合 200+ 模型，统一 API 接口
+    OpenRouter,
+    /// Groq API - 高性能推理，适合 Fast 模式
+    Groq,
     /// 自定义兼容 OpenAI 格式的 API
     Custom(String),
 }
@@ -257,6 +261,58 @@ impl ProviderConfig {
             ],
             max_context_window: 128_000,
             max_output_tokens: 4_096,
+            supports_tools: true,
+            supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// 创建 OpenRouter 配置
+    ///
+    /// OpenRouter 聚合了 200+ 模型，对标 OpenCode 的 75+ providers 支持
+    pub fn openrouter(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::OpenRouter,
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "anthropic/claude-sonnet-4".to_string(),
+            available_models: vec![
+                "anthropic/claude-sonnet-4".to_string(),
+                "anthropic/claude-opus-4".to_string(),
+                "openai/gpt-5".to_string(),
+                "google/gemini-2.5-pro".to_string(),
+            ],
+            max_context_window: 200_000,
+            max_output_tokens: 8_192,
+            supports_tools: true,
+            supports_images: true,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// 创建 Groq 配置
+    ///
+    /// Groq 提供高性能推理，适合 Fast 模式
+    pub fn groq(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Groq,
+            base_url: "https://api.groq.com/openai/v1".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "llama-4-maverick".to_string(),
+            available_models: vec![
+                "llama-4-maverick".to_string(),
+                "llama-4-scout".to_string(),
+                "mixtral-8x7b-32768".to_string(),
+                "gemma2-9b-it".to_string(),
+            ],
+            max_context_window: 128_000,
+            max_output_tokens: 8_192,
             supports_tools: true,
             supports_images: false,
             supports_prompt_caching: false,
@@ -1619,6 +1675,141 @@ impl ModelProvider for WenxinProvider {
 }
 
 // =============================================================================
+// OpenRouter 提供商实现
+// =============================================================================
+
+/// OpenRouter API 提供商 - 对标 OpenCode 的 75+ providers 支持
+///
+/// OpenRouter 聚合了 200+ 模型，提供统一的 OpenAI 兼容 API 接口。
+/// 通过委托给内部 OpenAiProvider 实现，只需修改 base_url 和 api_key。
+pub struct OpenRouterProvider {
+    /// 内部使用 OpenAI 兼容实现
+    inner: OpenAiProvider,
+}
+
+impl OpenRouterProvider {
+    /// 创建新的 OpenRouter 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        Ok(Self {
+            inner: OpenAiProvider::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenRouterProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.inner.chat(request).await
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        self.inner.chat_stream(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenRouter
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
+// =============================================================================
+// Groq 提供商实现
+// =============================================================================
+
+/// Groq API 提供商 - 高性能推理，适合 Fast 模式
+///
+/// Groq 使用 LPU（Language Processing Unit）提供极低延迟的推理，
+/// API 兼容 OpenAI 格式。通过委托给内部 OpenAiProvider 实现。
+pub struct GroqProvider {
+    /// 内部使用 OpenAI 兼容实现
+    inner: OpenAiProvider,
+}
+
+impl GroqProvider {
+    /// 创建新的 Groq 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        Ok(Self {
+            inner: OpenAiProvider::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for GroqProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.inner.chat(request).await
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        self.inner.chat_stream(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Groq
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
+// =============================================================================
+// Ollama 专用提供商实现
+// =============================================================================
+
+/// Ollama 本地模型提供商 - 对标 OpenCode 的 LOCAL_ENDPOINT
+///
+/// 支持本地运行的大语言模型，通过 Ollama 的 OpenAI 兼容 API 访问。
+/// 默认端点：http://localhost:11434/v1
+pub struct OllamaProvider {
+    /// 内部使用 OpenAI 兼容实现
+    inner: OpenAiProvider,
+}
+
+impl OllamaProvider {
+    /// 创建新的 Ollama 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        Ok(Self {
+            inner: OpenAiProvider::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OllamaProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.inner.chat(request).await
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        self.inner.chat_stream(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Ollama
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
+// =============================================================================
 // 创建提供商工厂函数
 // =============================================================================
 
@@ -1627,7 +1818,7 @@ impl ModelProvider for WenxinProvider {
 /// 根据 ProviderType 自动选择合适的实现类。
 pub fn create_provider(config: ProviderConfig) -> ModelResult<Arc<dyn ModelProvider>> {
     match config.provider_type {
-        ProviderType::OpenAI | ProviderType::Ollama | ProviderType::LMStudio => {
+        ProviderType::OpenAI | ProviderType::LMStudio => {
             Ok(Arc::new(OpenAiProvider::new(config)?))
         }
         ProviderType::Anthropic => {
@@ -1644,6 +1835,15 @@ pub fn create_provider(config: ProviderConfig) -> ModelResult<Arc<dyn ModelProvi
         }
         ProviderType::Wenxin => {
             Ok(Arc::new(WenxinProvider::new(config)?))
+        }
+        ProviderType::Ollama => {
+            Ok(Arc::new(OllamaProvider::new(config)?))
+        }
+        ProviderType::OpenRouter => {
+            Ok(Arc::new(OpenRouterProvider::new(config)?))
+        }
+        ProviderType::Groq => {
+            Ok(Arc::new(GroqProvider::new(config)?))
         }
         ProviderType::Custom(_) => {
             // 自定义类型默认使用 OpenAI 兼容接口

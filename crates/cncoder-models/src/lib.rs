@@ -15,6 +15,7 @@
 //   - 国产模型 (DeepSeek, 通义千问, 智谱GLM) - Phase 1+
 // =============================================================================
 
+pub mod effort;
 pub mod error;
 pub mod provider;
 pub mod router;

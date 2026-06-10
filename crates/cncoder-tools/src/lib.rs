@@ -15,6 +15,7 @@ pub mod patch;
 pub mod registry;
 pub mod tool_search;
 pub mod types;
+pub mod worktree;
 
 // 重新导出核心类型
 pub use error::ToolError;
@@ -27,3 +28,4 @@ pub use registry::ToolRegistry;
 pub use tool_search::{SearchableTool, ToolSearchIndex};
 pub use types::*;
 pub use patch::{PatchOperation, PatchResult, apply_patch_operation, parse_unified_diff, execute_apply_patch};
+pub use worktree::{Worktree, WorktreeManager};

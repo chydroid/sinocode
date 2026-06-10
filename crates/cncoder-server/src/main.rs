@@ -137,14 +137,44 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("服务器认证未启用，建议设置 CNCODER_SERVER_API_KEY 环境变量");
     }
 
+    // ── 路由配置 ──
+    let app = create_app(app_state);
+
+    // ── 启动服务 ──
+    let addr = "127.0.0.1:9876";
+    tracing::info!("服务器监听: http://{}", addr);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+
+    Ok(())
+}
+
+/// 健康检查接口
+async fn health_check() -> &'static str {
+    "CnCoder Server is running"
+}
+
+/// 版本信息接口
+async fn get_version() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "name": "cncoder-server",
+        "version": "0.1.0-alpha",
+        "status": "running"
+    }))
+}
+
+/// 创建 Axum 应用路由
+///
+/// 将路由构建逻辑提取为独立函数，便于测试。
+fn create_app(state: AppState) -> Router {
     // ── CORS 配置 ──
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
         .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::header::AUTHORIZATION]);
 
-    // ── 路由配置 ──
-    let app = Router::new()
+    Router::new()
         // 健康检查和版本
         .route("/api/health", get(health_check))
         .route("/api/version", get(get_version))
@@ -199,29 +229,128 @@ async fn main() -> anyhow::Result<()> {
             post(handlers::models::switch_model),
         )
         .layer(cors)
-        .layer(middleware::from_fn_with_state(app_state.clone(), auth_middleware))
-        .with_state(app_state);
-
-    // ── 启动服务 ──
-    let addr = "127.0.0.1:9876";
-    tracing::info!("服务器监听: http://{}", addr);
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
-
-    Ok(())
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .with_state(state)
 }
 
-/// 健康检查接口
-async fn health_check() -> &'static str {
-    "CnCoder Server is running"
-}
+// =============================================================================
+// 单元测试
+// =============================================================================
 
-/// 版本信息接口
-async fn get_version() -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({
-        "name": "cncoder-server",
-        "version": "0.1.0-alpha",
-        "status": "running"
-    }))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    /// 服务配置（用于测试）
+    #[derive(Debug, Clone)]
+    struct ServerConfig {
+        pub host: String,
+        pub port: u16,
+    }
+
+    /// 创建测试用的 AppState
+    fn make_test_state() -> AppState {
+        let config = cncoder_core::CnCoderConfig::default();
+        let session_store = cncoder_core::SessionStore::default_path().unwrap();
+        let router = cncoder_models::router::ModelRouter::new();
+        let registry = std::sync::Arc::new(cncoder_tools::registry::ToolRegistry::default());
+        let tool_context = cncoder_tools::types::ToolContext {
+            working_dir: ".".to_string(),
+            plan_mode: false,
+            skip_approval: false,
+            timeout_ms: 30_000,
+            max_file_read_size: 10 * 1024 * 1024,
+            command_timeout_secs: 120,
+            os_sandbox_config: None,
+        };
+        let executor = std::sync::Arc::new(cncoder_tools::executor::ToolExecutor::new(
+            registry,
+            tool_context,
+        ));
+        let plugin_runtime = cncoder_plugins::runtime::PluginRuntime::empty(
+            std::path::PathBuf::from("."),
+        );
+        let sandbox_config = cncoder_sandbox::config::SandboxConfig::default();
+        let sandbox_guard = cncoder_sandbox::guard::SandboxGuard::new(sandbox_config);
+
+        AppState {
+            config: std::sync::Arc::new(tokio::sync::RwLock::new(config)),
+            session_store: std::sync::Arc::new(session_store),
+            router: std::sync::Arc::new(tokio::sync::RwLock::new(router)),
+            executor,
+            plugin_runtime: std::sync::Arc::new(tokio::sync::RwLock::new(plugin_runtime)),
+            sandbox_guard: std::sync::Arc::new(tokio::sync::RwLock::new(sandbox_guard)),
+            server_api_key: None,
+        }
+    }
+
+    #[test]
+    fn test_server_config() {
+        let config = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        };
+        assert_eq!(config.host, "127.0.0.1");
+        assert_eq!(config.port, 0);
+    }
+
+    #[tokio::test]
+    async fn test_health_check_handler() {
+        let app = create_app(make_test_state());
+
+        let request = Request::builder()
+            .uri("/api/health")
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
+        assert_eq!(body_str, "CnCoder Server is running");
+    }
+
+    #[tokio::test]
+    async fn test_version_handler() {
+        let app = create_app(make_test_state());
+
+        let request = Request::builder()
+            .uri("/api/version")
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["name"], "cncoder-server");
+        assert_eq!(body["status"], "running");
+    }
+
+    #[tokio::test]
+    async fn test_app_state_default() {
+        let state = make_test_state();
+        assert!(state.server_api_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_create_app_returns_router() {
+        let app = create_app(make_test_state());
+        // 验证路由存在：向健康检查发送请求
+        let request = Request::builder()
+            .uri("/api/health")
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        // 如果路由正确配置，应该返回 200
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
 }

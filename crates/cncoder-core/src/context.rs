@@ -22,7 +22,42 @@ use crate::error::CoreResult;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use std::path::Path;
+use tracing::{debug, info, warn};
+
+// =============================================================================
+// 项目指令文件加载
+// =============================================================================
+
+/// 读取项目指令文件
+///
+/// 按优先级尝试多个文件名，对标 Claude Code 的 CLAUDE.md 和 OpenCode 的 AGENTS.md。
+/// 加载成功后会将内容嵌入到 System Prompt 中，为 Agent 提供项目级上下文。
+pub fn load_project_instructions(project_root: &Path) -> Option<String> {
+    // 按优先级尝试多个文件名
+    let candidates = [
+        "CNCODER.md",
+        ".cncoder/CNCODER.md",
+        "cncoder.md",
+        ".cncoder/instructions.md",
+    ];
+
+    for filename in &candidates {
+        let path = project_root.join(filename);
+        if path.exists() {
+            match std::fs::read_to_string(&path) {
+                Ok(content) => {
+                    info!("加载项目指令文件: {}", path.display());
+                    return Some(content.trim().to_string());
+                }
+                Err(e) => {
+                    warn!("无法读取项目指令文件 {}: {}", path.display(), e);
+                }
+            }
+        }
+    }
+    None
+}
 
 // =============================================================================
 // Token 预算管理
@@ -1540,5 +1575,66 @@ mod tests {
         assert!(budget.conversation_history > 100_000);
         assert!(budget.file_content > 200_000);
         assert!(budget.buffer > 400_000);
+    }
+
+    // =========================================================================
+    // 项目指令文件加载测试
+    // =========================================================================
+
+    #[test]
+    fn test_load_project_instructions_not_found() {
+        // 在临时目录中不应该找到 CNCODER.md
+        let tmp = std::env::temp_dir();
+        let result = load_project_instructions(&tmp);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_load_project_instructions_found() {
+        use std::io::Write;
+
+        let tmp = std::env::temp_dir().join("cncoder_test_instructions");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // 创建测试用的 CNCODER.md
+        let file_path = tmp.join("CNCODER.md");
+        let mut file = std::fs::File::create(&file_path).unwrap();
+        writeln!(file, "# 项目指令\n\n这是一个测试项目。\n").unwrap();
+
+        let result = load_project_instructions(&tmp);
+        assert!(result.is_some());
+        assert_eq!(result.unwrap(), "# 项目指令\n\n这是一个测试项目。");
+
+        // 清理
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir(&tmp);
+    }
+
+    #[test]
+    fn test_load_project_instructions_priority() {
+        use std::io::Write;
+
+        let tmp = std::env::temp_dir().join("cncoder_test_priority");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // 创建 cncoder.md（低优先级）
+        let lower_file = tmp.join("cncoder.md");
+        let mut file = std::fs::File::create(&lower_file).unwrap();
+        writeln!(file, "lower priority").unwrap();
+
+        // 创建 CNCODER.md（高优先级）
+        let higher_file = tmp.join("CNCODER.md");
+        let mut file2 = std::fs::File::create(&higher_file).unwrap();
+        writeln!(file2, "higher priority").unwrap();
+
+        // 应该返回高优先级文件的内容
+        let result = load_project_instructions(&tmp);
+        assert!(result.is_some());
+        assert_eq!(result.unwrap(), "higher priority");
+
+        // 清理
+        let _ = std::fs::remove_file(&lower_file);
+        let _ = std::fs::remove_file(&higher_file);
+        let _ = std::fs::remove_dir(&tmp);
     }
 }

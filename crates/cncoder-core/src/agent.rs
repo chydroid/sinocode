@@ -40,6 +40,7 @@ use crate::context::{ContextManager, TokenBudget};
 use crate::error::{CoreError, CoreResult};
 use crate::memory::MemoryManager;
 use crate::subagent::SubagentManager;
+use cncoder_models::effort::EffortLevel as AgentEffortLevel;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::router::ModelRouter;
 use cncoder_models::types::{
@@ -478,6 +479,35 @@ pub struct PlannedStep {
     pub risk_level: String,
 }
 
+/// 非交互式单次执行的结果
+///
+/// 对标 Claude Code 的 headless 模式和 OpenCode 的 `opencode run`。
+/// 包含执行的完整统计信息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunSingleResult {
+    /// 是否成功
+    pub success: bool,
+    /// 最终输出消息
+    pub message: String,
+    /// 工具调用次数
+    pub tool_call_count: u64,
+    /// 使用的 Token 数
+    pub tokens_used: u64,
+    /// 执行耗时（毫秒）
+    pub duration_ms: u64,
+}
+
+/// 流式推理的收集结果
+#[derive(Debug, Clone)]
+struct InferResult {
+    /// 推理文本内容
+    content: String,
+    /// 工具调用列表
+    tool_calls: Vec<ToolCall>,
+    /// Token 使用量估算
+    tokens_used: u64,
+}
+
 // =============================================================================
 // Agent Loop 执行引擎
 // =============================================================================
@@ -503,6 +533,11 @@ pub struct AgentLoopConfig {
     /// 输出风格
     #[serde(default)]
     pub output_style: OutputStyle,
+
+    /// Agent 努力级别（Velocity 模式）
+    /// 控制 Agent 的执行深度和成本，影响模型选择、验证深度等
+    #[serde(default)]
+    pub agent_effort_level: AgentEffortLevel,
 }
 
 impl Default for AgentLoopConfig {
@@ -514,6 +549,7 @@ impl Default for AgentLoopConfig {
             auto_approve_low_risk: true,
             plan_mode: false,
             output_style: OutputStyle::Default,
+            agent_effort_level: AgentEffortLevel::default(),
         }
     }
 }
@@ -831,6 +867,214 @@ impl AgentLoop {
     /// 获取扩展思考的力度级别
     pub fn effort_level(&self) -> &EffortLevel {
         &self.extended_thinking.effort_level
+    }
+
+    // =========================================================================
+    // Agent 努力级别（Velocity 模式）
+    // =========================================================================
+
+    /// 设置 Agent 的努力级别（Velocity 模式）
+    ///
+    /// 对标 Claude Code 的 /fast、normal、/xhigh 和 Ultra Code 模式。
+    /// 影响模型选择策略、验证深度、子代理并发数等。
+    pub fn set_agent_effort_level(&mut self, level: AgentEffortLevel) {
+        info!("Agent 努力级别已设置为: {}", level);
+        self.config.agent_effort_level = level;
+    }
+
+    /// 获取 Agent 的努力级别
+    pub fn agent_effort_level(&self) -> &AgentEffortLevel {
+        &self.config.agent_effort_level
+    }
+
+    // =========================================================================
+    // 非交互式单次执行（Headless / run_single）
+    // =========================================================================
+
+    /// 非交互式单次执行
+    ///
+    /// 对标 Claude Code 的 `claude -p "prompt"` 和 OpenCode 的 `opencode run`。
+    /// 执行单个提示词后返回结果，不进入交互模式。
+    pub async fn run_single(
+        &mut self,
+        prompt: String,
+    ) -> CoreResult<RunSingleResult> {
+        let start = std::time::Instant::now();
+
+        // 保存用户输入，供路由器使用
+        self.last_user_input = Some(prompt.clone());
+
+        // 将用户消息添加到对话历史
+        self.messages.push(ChatMessage::user(&prompt));
+
+        let mut total_tokens = 0u64;
+        let mut tool_call_count = 0u64;
+        let mut final_message = String::new();
+        let mut success = true;
+
+        // Agent 循环：推理 → 工具调用 → 推理 → ...
+        for i in 0..self.config.max_iterations {
+            self.state.iteration = i + 1;
+
+            // 构建推理请求
+            let model = self.provider.default_model().to_string();
+            let mut request = ChatRequest::new(&model, self.messages.clone());
+
+            if !self.tools.is_empty() {
+                request = request.with_tools(self.tools.clone());
+            }
+
+            let max_tokens = self.provider.max_output_tokens();
+            request = request.with_max_tokens(max_tokens);
+
+            // 如果启用了扩展思考，附加思考配置
+            if self.extended_thinking.enabled {
+                request = request.with_extended_thinking(self.extended_thinking.clone());
+            }
+
+            // 设置流式
+            request = request.with_stream(true);
+
+            // 执行推理
+            let (content, tool_calls) = match self.infer_stream(request).await {
+                Ok(result) => {
+                    total_tokens += result.tokens_used;
+                    (result.content, result.tool_calls)
+                }
+                Err(e) => {
+                    final_message = format!("推理失败: {}", e);
+                    success = false;
+                    break;
+                }
+            };
+
+            // 添加助手消息
+            let assistant_msg = if tool_calls.is_empty() {
+                ChatMessage::assistant(&content)
+            } else {
+                tool_call_count += tool_calls.len() as u64;
+                ChatMessage::assistant_with_tools(&content, tool_calls.clone())
+            };
+            self.messages.push(assistant_msg);
+
+            // 如果没有工具调用，输出最终结果
+            if tool_calls.is_empty() {
+                final_message = content;
+                break;
+            }
+
+            // 执行工具调用
+            for tc in &tool_calls {
+                let tool_name = &tc.function.name;
+                let args: serde_json::Value =
+                    serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
+
+                // 执行工具
+                let result = self.executor.execute(tool_name, &args).await;
+                match result {
+                    Ok(exec_result) => {
+                        let result_content = if exec_result.success {
+                            exec_result.content.unwrap_or_default()
+                        } else {
+                            format!(
+                                "工具执行失败: {}",
+                                exec_result.error.as_deref().unwrap_or("未知错误")
+                            )
+                        };
+                        self.messages.push(ChatMessage::tool_result(&tc.id, &result_content));
+                    }
+                    Err(e) => {
+                        self.messages.push(ChatMessage::tool_result(
+                            &tc.id,
+                            format!("工具执行错误: {}", e),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let duration_ms = start.elapsed().as_millis() as u64;
+
+        Ok(RunSingleResult {
+            success,
+            message: final_message,
+            tool_call_count,
+            tokens_used: total_tokens,
+            duration_ms,
+        })
+    }
+
+    /// 流式推理，收集完整内容
+    async fn infer_stream(
+        &self,
+        request: ChatRequest,
+    ) -> CoreResult<InferResult> {
+        let stream = self
+            .provider
+            .chat_stream(request)
+            .await
+            .map_err(|e| CoreError::ModelError(e.to_string()))?;
+
+        let mut content = String::new();
+        let mut tool_calls_map: std::collections::HashMap<u32, ToolCall> =
+            std::collections::HashMap::new();
+        let mut total_tokens = 0u64;
+
+        futures::pin_mut!(stream);
+        while let Some(chunk_result) = stream.next().await {
+            match chunk_result {
+                Ok(chunk) => {
+                    for choice in chunk.choices {
+                        if let Some(token) = choice.delta.content {
+                            content.push_str(&token);
+                            // 流式输出到 stdout
+                            print!("{}", token);
+                            use std::io::Write;
+                            let _ = std::io::stdout().flush();
+                        }
+                        if let Some(deltas) = choice.delta.tool_calls {
+                            for delta in deltas {
+                                let entry = tool_calls_map
+                                    .entry(delta.index)
+                                    .or_insert_with(|| ToolCall {
+                                        id: String::new(),
+                                        call_type: "function".to_string(),
+                                        function: cncoder_models::types::FunctionCall {
+                                            name: String::new(),
+                                            arguments: String::new(),
+                                        },
+                                    });
+                                if let Some(id) = delta.id {
+                                    entry.id = id;
+                                }
+                                if let Some(name) = delta.name {
+                                    entry.function.name = name;
+                                }
+                                if let Some(args) = delta.arguments {
+                                    entry.function.arguments.push_str(&args);
+                                }
+                            }
+                        }
+                    }
+                    total_tokens += content.len() as u64 / 4 + 1;
+                }
+                Err(e) => {
+                    warn!("流式响应块错误: {}", e);
+                }
+            }
+        }
+
+        // 流式结束后换行
+        println!();
+
+        let mut tool_calls: Vec<ToolCall> = tool_calls_map.into_values().collect();
+        tool_calls.sort_by_key(|tc| tc.id.clone());
+
+        Ok(InferResult {
+            content,
+            tool_calls,
+            tokens_used: total_tokens,
+        })
     }
 
     /// 设置长期记忆管理器
