@@ -13,8 +13,9 @@ use clap::{Parser, Subcommand};
 use cncoder_core::checkpoint::CheckpointManager;
 use cncoder_core::config::CnCoderConfig;
 use cncoder_core::convert::tool_to_definition;
+use cncoder_core::dreaming::{DreamingConfig, DreamingEngine};
 use cncoder_core::session_store::SessionStore;
-use cncoder_core::agent::{AgentLoop, AgentLoopConfig, AgentStreamEvent, ReviewDimension, ReviewResult, SimplifyResult};
+use cncoder_core::agent::{AgentLoop, AgentLoopConfig, AgentStreamEvent, ApprovalDecision, ReviewDimension, ReviewResult, SimplifyResult};
 use cncoder_core::scheduler::TaskScheduler;
 use cncoder_models::effort::EffortLevel as AgentEffortLevel;
 use cncoder_models::router::ModelRouter;
@@ -24,6 +25,7 @@ use cncoder_models::types::{
 use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::ToolContext;
+use cncoder_tools::mcp::{McpClient, McpServerConfig, McpTransportConfig};
 use futures::StreamExt;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
@@ -272,9 +274,6 @@ struct ReplSession {
     /// 扩展思考配置
     extended_thinking: ExtendedThinkingConfig,
 
-    /// 检查点管理器（可选，用于 /rewind 回滚）
-    checkpoint_manager: Option<CheckpointManager>,
-
     /// 定时任务调度器（用于 /schedule 和 /loop 命令）
     scheduler: TaskScheduler,
 
@@ -290,6 +289,12 @@ struct ReplSession {
     /// 获得完整的审批、压缩、检查点等高级功能；
     /// 如果创建失败，降级为简化循环。
     agent_loop: Option<AgentLoop>,
+
+    /// 审批决定的发送端（用于向 AgentLoop 发送审批结果）
+    approval_tx: Option<tokio::sync::mpsc::Sender<ApprovalDecision>>,
+
+    /// 项目根目录（用于 DreamingEngine 记忆提取等）
+    project_dir: PathBuf,
 }
 
 impl ReplSession {
@@ -303,6 +308,7 @@ impl ReplSession {
         executor: Arc<ToolExecutor>,
         current_model: String,
         plan_mode: bool,
+        project_dir: PathBuf,
     ) -> Self {
         // 从工具注册表导出工具定义
         let tools = executor
@@ -313,7 +319,10 @@ impl ReplSession {
             .collect();
 
         // 尝试从路由器的默认提供商创建 AgentLoop
-        let agent_loop = Self::try_create_agent_loop(&router, &executor, plan_mode);
+        let mut agent_loop = Self::try_create_agent_loop(&router, &executor, plan_mode);
+
+        // 从 AgentLoop 获取审批 channel 的发送端
+        let approval_tx = agent_loop.as_mut().and_then(|al| al.approval_sender());
 
         if agent_loop.is_some() {
             println!("[AgentLoop] 核心引擎已激活，将使用完整状态机执行");
@@ -321,8 +330,26 @@ impl ReplSession {
             println!("[AgentLoop] 核心引擎创建失败，将使用简化循环");
         }
 
+        // 从 DreamingEngine 加载相关记忆，注入到系统提示词
+        let mut initial_messages: Vec<ChatMessage> = Vec::new();
+        let mut dreaming = DreamingEngine::new(DreamingConfig::default(), &project_dir);
+        let memories = dreaming.get_relevant_memories("", 5);
+        if !memories.is_empty() {
+            let memory_text = memories
+                .iter()
+                .map(|m| format!("- {}", m.content))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let memory_prompt = format!(
+                "以下是之前会话中提取的重要记忆，请参考这些信息来更好地辅助用户:\n{}",
+                memory_text
+            );
+            initial_messages.push(ChatMessage::system(&memory_prompt));
+            println!("[Dreaming] 已加载 {} 条相关记忆", memories.len());
+        }
+
         Self {
-            messages: Vec::new(),
+            messages: initial_messages,
             router,
             executor,
             tools,
@@ -333,11 +360,12 @@ impl ReplSession {
             total_completion_tokens: 0,
             max_tool_iterations: 50,
             extended_thinking: ExtendedThinkingConfig::default(),
-            checkpoint_manager: None,
             scheduler: TaskScheduler::new(),
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
             agent_loop,
+            approval_tx,
+            project_dir,
         }
     }
 
@@ -367,6 +395,110 @@ impl ReplSession {
         Some(agent_loop)
     }
 
+    /// 加载 MCP 服务器配置并启动客户端
+    ///
+    /// 从项目目录下的 `.cncoder/mcp.json` 读取 MCP 服务器配置，
+    /// 为每个配置创建并启动 MCP 客户端。
+    async fn load_mcp_clients(&mut self) {
+        let config_path = self.project_dir.join(".cncoder").join("mcp.json");
+        if !config_path.exists() {
+            return;
+        }
+
+        let content = match std::fs::read_to_string(&config_path) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("读取 MCP 配置文件失败: {}", e);
+                return;
+            }
+        };
+
+        let config: serde_json::Value = match serde_json::from_str(&content) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("解析 MCP 配置文件失败: {}", e);
+                return;
+            }
+        };
+
+        let mut clients = Vec::new();
+
+        if let Some(servers) = config.get("mcpServers").and_then(|v| v.as_object()) {
+            for (name, server_config) in servers {
+                match Self::create_mcp_client(name, server_config).await {
+                    Some(client) => clients.push(client),
+                    None => {
+                        tracing::warn!("MCP 服务器 '{}' 启动失败，已跳过", name);
+                    }
+                }
+            }
+        }
+
+        if !clients.is_empty() {
+            let client_count = clients.len();
+            if let Some(ref mut al) = self.agent_loop {
+                al.set_mcp_clients(clients).await;
+                println!("[MCP] 已启动 {} 个 MCP 服务器", client_count);
+            } else {
+                tracing::warn!("AgentLoop 未创建，MCP 客户端无法设置");
+            }
+        }
+    }
+
+    /// 根据配置创建单个 MCP 客户端
+    async fn create_mcp_client(name: &str, config: &serde_json::Value) -> Option<McpClient> {
+        // 优先使用 transport 配置（支持 stdio 和 http）
+        let client = if let Some(transport) = config.get("transport") {
+            let transport_config: McpTransportConfig = serde_json::from_value(transport.clone())
+                .map_err(|e| {
+                    tracing::warn!("MCP 服务器 '{}' transport 配置解析失败: {}", name, e);
+                    e
+                })
+                .ok()?;
+            McpClient::from_transport_config(&transport_config)
+        } else {
+            // 向后兼容：使用 command/args/env 格式
+            let command = config.get("command").and_then(|v| v.as_str())?;
+            let args: Vec<String> = config.get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let env: std::collections::HashMap<String, String> = config.get("env")
+                .and_then(|v| v.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let server_config = McpServerConfig {
+                name: name.to_string(),
+                command: command.to_string(),
+                args,
+                env,
+            };
+            McpClient::new(server_config)
+        };
+
+        // 启动并初始化客户端
+        let mut client = client;
+        match client.start().await {
+            Ok(()) => {
+                tracing::info!("MCP 服务器 '{}' 已启动", name);
+                Some(client)
+            }
+            Err(e) => {
+                tracing::warn!("MCP 服务器 '{}' 启动失败: {}", name, e);
+                None
+            }
+        }
+    }
+
     /// 处理用户输入，执行一轮 Agent 循环
     ///
     /// 优先通过 AgentLoop 状态机引擎执行，获得完整的审批、压缩、检查点功能。
@@ -378,6 +510,9 @@ impl ReplSession {
         if use_agent_loop {
             // 取出 AgentLoop，执行后再放回
             let mut agent_loop = self.agent_loop.take().unwrap();
+
+            // 在取出 AgentLoop 前获取审批 channel（用于事件处理）
+            let approval_tx = agent_loop.approval_sender();
 
             // 显示路由信息
             if let Ok((provider_name, model_name)) = self.router.route_info(user_message) {
@@ -397,11 +532,14 @@ impl ReplSession {
 
             // 实时处理事件流输出（与 run_single 并发）
             if let Some(rx) = event_rx {
-                self.process_agent_events(rx).await;
+                self.process_agent_events(rx, approval_tx.as_ref()).await;
+            } else {
+                // 没有事件流，仍需等待 agent_handle 完成
+                drop(approval_tx);
             }
 
             // 等待 run_single 完成，取回 agent_loop 和结果
-            let (returned_agent_loop, inner_result) = agent_handle.await
+            let (mut returned_agent_loop, inner_result) = agent_handle.await
                 .map_err(|e| anyhow::anyhow!("Agent 执行异常: {}", e))?;
 
             let result = inner_result;
@@ -424,7 +562,8 @@ impl ReplSession {
                             run_result.tool_call_count, run_result.tokens_used, run_result.duration_ms);
                     }
 
-                    // 将 AgentLoop 放回
+                    // 将 AgentLoop 放回，并刷新审批 channel
+                    self.approval_tx = returned_agent_loop.approval_sender();
                     self.agent_loop = Some(returned_agent_loop);
                 }
                 Err(e) => {
@@ -432,6 +571,7 @@ impl ReplSession {
                     // AgentLoop 执行失败，降级到简化循环重试
                     println!("[AgentLoop] 降级到简化循环重试...");
                     // 不放回 AgentLoop，后续使用简化循环
+                    self.approval_tx = None;
                     return self.process_via_simple_loop(user_message).await;
                 }
             }
@@ -453,7 +593,7 @@ impl ReplSession {
     /// - ApprovalRequired -> 审批提示
     /// - Done -> 完成通知
     /// - Error -> 错误输出
-    async fn process_agent_events(&self, mut rx: tokio::sync::mpsc::Receiver<AgentStreamEvent>) {
+    async fn process_agent_events(&self, mut rx: tokio::sync::mpsc::Receiver<AgentStreamEvent>, approval_tx: Option<&tokio::sync::mpsc::Sender<ApprovalDecision>>) {
         use std::io::Write;
 
         while let Some(event) = rx.recv().await {
@@ -494,11 +634,33 @@ impl ReplSession {
                     tracing::debug!("[AgentLoop] 迭代进度: {}/{}", current, max);
                 }
                 AgentStreamEvent::ApprovalRequired { tools } => {
-                    for (tool_name, risk_level, args) in &tools {
-                        println!("\n⚠️  需要审批: {} (风险: {})", tool_name, risk_level);
-                        println!("   参数: {}", truncate_str(args, 200));
+                    println!("\n⚠ 需要审批以下操作:");
+                    for (name, risk, args) in &tools {
+                        let display_args = truncate_str(args, 100);
+                        println!("  [{}] {} ({})", risk, name, display_args);
                     }
-                    // TODO: 在交互模式下等待用户输入审批决定
+                    println!();
+
+                    // 交互式审批
+                    if let Some(tx) = approval_tx {
+                        print!("是否批准? (y/n/a[全部批准]): ");
+                        let _ = std::io::stdout().flush();
+
+                        let mut input = String::new();
+                        let _ = std::io::stdin().read_line(&mut input);
+                        let answer = input.trim().to_lowercase();
+
+                        let decision = match answer.as_str() {
+                            "y" | "yes" => ApprovalDecision::Approved,
+                            "a" | "all" => ApprovalDecision::ApprovedAll,
+                            _ => ApprovalDecision::Rejected { reason: "用户拒绝".to_string() },
+                        };
+
+                        let _ = tx.send(decision).await;
+                    } else {
+                        // 没有审批 channel，自动拒绝
+                        println!("[审批] 无审批通道，自动拒绝");
+                    }
                 }
                 AgentStreamEvent::Done { output: _ } => {
                     println!();
@@ -870,17 +1032,20 @@ impl ReplSession {
     /// 重建成功后，将现有对话历史同步到新的 AgentLoop。
     /// 如果重建失败，AgentLoop 将被设为 None，降级为简化循环。
     fn rebuild_agent_loop(&mut self) {
-        let new_agent_loop = Self::try_create_agent_loop(&self.router, &self.executor, self.plan_mode);
+        let mut new_agent_loop = Self::try_create_agent_loop(&self.router, &self.executor, self.plan_mode);
 
         if new_agent_loop.is_some() {
             // 重建成功，替换旧的 AgentLoop
             // 注意：新的 AgentLoop 没有之前的对话历史，
             // 后续消息将通过 AgentLoop 执行，但之前的上下文会丢失
+            // 刷新审批 channel
+            self.approval_tx = new_agent_loop.as_mut().and_then(|al| al.approval_sender());
             self.agent_loop = new_agent_loop;
             println!("[AgentLoop] 核心引擎已重建");
         } else {
             // 重建失败，降级为简化循环
             self.agent_loop = None;
+            self.approval_tx = None;
             println!("[AgentLoop] 核心引擎重建失败，将使用简化循环");
         }
     }
@@ -1620,7 +1785,10 @@ impl ReplSession {
     /// 显示当前状态
     fn show_status(&self) {
         let provider_count = self.router.provider_count();
-        let checkpoint_count = self.checkpoint_manager.as_ref().map(|m| m.checkpoint_count()).unwrap_or(0);
+        let checkpoint_count = self.agent_loop.as_ref()
+            .and_then(|al| al.checkpoint_manager())
+            .map(|m| m.checkpoint_count())
+            .unwrap_or(0);
         let task_count = self.scheduler.list_tasks().len();
         let agent_loop_status = if self.agent_loop.is_some() { "已激活" } else { "未激活" };
         let agent_loop_state = self.agent_loop.as_ref()
@@ -1751,8 +1919,8 @@ impl ReplSession {
 
     /// 列出检查点
     fn list_checkpoints(&self) {
-        match &self.checkpoint_manager {
-            Some(manager) => {
+        if let Some(ref al) = self.agent_loop {
+            if let Some(manager) = al.checkpoint_manager() {
                 let checkpoints = manager.list_checkpoints();
                 if checkpoints.is_empty() {
                     println!("暂无检查点");
@@ -1774,79 +1942,64 @@ impl ReplSession {
                     let time_str = cp.created_at.format("%m-%d %H:%M:%S").to_string();
                     println!("{:<4} {:<36} {:<20} {:<15} {}", i + 1, cp.id, time_str, trigger_str, cp.description);
                 }
+            } else {
+                println!("检查点功能未启用（AgentLoop 未初始化检查点管理器）");
             }
-            None => {
-                println!("检查点功能未启用（未设置项目目录）");
-            }
+        } else {
+            println!("简化循环模式下不支持检查点操作");
         }
     }
 
     /// 回滚到指定检查点
-    async fn rewind_checkpoint(&self, target: &str) -> anyhow::Result<()> {
-        match &self.checkpoint_manager {
-            Some(manager) => {
-                let checkpoints = manager.list_checkpoints();
-                if checkpoints.is_empty() {
-                    println!("暂无检查点可回滚");
-                    return Ok(());
-                }
-
-                // 尝试按序号或 ID 查找检查点
-                let checkpoint_id = if let Ok(idx) = target.parse::<usize>() {
-                    // 按序号查找（1-based）
-                    if idx == 0 || idx > checkpoints.len() {
-                        println!("无效的检查点序号: {} (有效范围: 1-{})", idx, checkpoints.len());
+    async fn rewind_checkpoint(&mut self, target: &str) -> anyhow::Result<()> {
+        if let Some(ref mut al) = self.agent_loop {
+            // 解析回滚步数
+            let steps = if target.is_empty() || target == "last" {
+                1
+            } else if let Ok(idx) = target.parse::<usize>() {
+                idx
+            } else {
+                // 按 ID 查找：计算步数
+                if let Some(manager) = al.checkpoint_manager() {
+                    let checkpoints = manager.list_checkpoints();
+                    if let Some(pos) = checkpoints.iter().position(|cp| cp.id == target) {
+                        checkpoints.len() - pos
+                    } else {
+                        println!("未找到检查点: {}", target);
                         return Ok(());
                     }
-                    checkpoints[idx - 1].id.clone()
-                } else if target == "last" || target.is_empty() {
-                    // 回滚到上一个
-                    checkpoints.last()
-                        .map(|c| c.id.clone())
-                        .ok_or_else(|| anyhow::anyhow!("没有可用的检查点"))?
                 } else {
-                    // 按 ID 查找
-                    target.to_string()
-                };
+                    println!("检查点功能未启用");
+                    return Ok(());
+                }
+            };
 
-                // 显示回滚目标信息
-                if let Ok(cp) = manager.get_checkpoint(&checkpoint_id).await {
-                    println!("即将回滚到检查点:");
-                    println!("  ID: {}", cp.meta.id);
-                    println!("  时间: {}", cp.meta.created_at.format("%Y-%m-%d %H:%M:%S"));
-                    println!("  描述: {}", cp.meta.description);
-                    println!("  受影响文件: {:?}", cp.meta.affected_files);
-                    println!();
-
-                    // 执行回滚
-                    match manager.rewind(&checkpoint_id).await {
-                        Ok(result) => {
-                            println!("✅ 回滚成功!");
-                            if !result.restored_files.is_empty() {
-                                println!("  恢复的文件:");
-                                for f in &result.restored_files {
-                                    println!("    - {}", f);
-                                }
-                            }
-                            if !result.deleted_files.is_empty() {
-                                println!("  删除的文件:");
-                                for f in &result.deleted_files {
-                                    println!("    - {}", f);
-                                }
-                            }
-                            println!("  对话历史恢复到 {} 条消息", result.restored_message_count);
-                        }
-                        Err(e) => {
-                            println!("❌ 回滚失败: {}", e);
+            match al.rewind_checkpoint(steps).await {
+                Ok(result) => {
+                    println!("✅ 回滚成功!");
+                    if !result.restored_files.is_empty() {
+                        println!("  恢复的文件:");
+                        for f in &result.restored_files {
+                            println!("    - {}", f);
                         }
                     }
-                } else {
-                    println!("未找到检查点: {}", checkpoint_id);
+                    if !result.deleted_files.is_empty() {
+                        println!("  删除的文件:");
+                        for f in &result.deleted_files {
+                            println!("    - {}", f);
+                        }
+                    }
+                    println!("  对话历史恢复到 {} 条消息", result.restored_message_count);
+
+                    // 同步 AgentLoop 的对话历史到 ReplSession
+                    self.messages = al.messages().to_vec();
+                }
+                Err(e) => {
+                    println!("❌ 回滚失败: {}", e);
                 }
             }
-            None => {
-                println!("检查点功能未启用（未设置项目目录）");
-            }
+        } else {
+            println!("简化循环模式下不支持回滚操作");
         }
         Ok(())
     }
@@ -2425,7 +2578,10 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── 创建 REPL 会话 ──
-    let mut session = ReplSession::new(router, executor, current_model, cli.plan);
+    let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir));
+
+    // ── 加载 MCP 服务器配置 ──
+    session.load_mcp_clients().await;
 
     // ── 恢复会话 ──
     if let Some(ref session_id) = cli.resume {
@@ -2435,17 +2591,35 @@ async fn main_inner() -> anyhow::Result<()> {
                     Ok(data) => {
                         // 恢复对话消息历史
                         session.messages = data.messages;
-                        // 恢复会话后，AgentLoop 没有之前的对话上下文，
-                        // 降级为简化循环以保持对话连续性
-                        session.agent_loop = None;
-                        if let Some(title) = &data.title {
-                            println!("📂 已恢复会话: {} (ID: {})", title, session_id);
+                        // 恢复会话后，尝试重建 AgentLoop，保留完整能力
+                        session.agent_loop = ReplSession::try_create_agent_loop(&session.router, &session.executor, session.plan_mode);
+                        if session.agent_loop.is_some() {
+                            // 将恢复的消息同步到 AgentLoop，保持对话连续性
+                            // 同时获取审批 channel
+                            if let Some(al) = &mut session.agent_loop {
+                                al.set_messages(session.messages.clone());
+                                session.approval_tx = al.approval_sender();
+                            }
+                            if let Some(title) = &data.title {
+                                println!("📂 已恢复会话: {} (ID: {})", title, session_id);
+                            } else {
+                                println!("📂 已恢复会话 (ID: {})", session_id);
+                            }
+                            println!("   消息数: {}", session.messages.len());
+                            println!("   创建时间: {}", data.created_at.format("%Y-%m-%d %H:%M:%S UTC"));
+                            println!("   [AgentLoop] 核心引擎已重建，将使用完整状态机执行");
                         } else {
-                            println!("📂 已恢复会话 (ID: {})", session_id);
+                            // AgentLoop 创建失败，降级到简化循环
+                            session.approval_tx = None;
+                            if let Some(title) = &data.title {
+                                println!("📂 已恢复会话: {} (ID: {})", title, session_id);
+                            } else {
+                                println!("📂 已恢复会话 (ID: {})", session_id);
+                            }
+                            println!("   消息数: {}", session.messages.len());
+                            println!("   创建时间: {}", data.created_at.format("%Y-%m-%d %H:%M:%S UTC"));
+                            println!("   [AgentLoop] 核心引擎重建失败，将使用简化循环");
                         }
-                        println!("   消息数: {}", session.messages.len());
-                        println!("   创建时间: {}", data.created_at.format("%Y-%m-%d %H:%M:%S UTC"));
-                        println!("   [AgentLoop] 恢复的会话将使用简化循环（保持对话连续性）");
                     }
                     Err(e) => {
                         println!("[警告] 恢复会话失败: {}，将创建新会话", e);
@@ -2458,31 +2632,23 @@ async fn main_inner() -> anyhow::Result<()> {
         }
     }
 
-    // ── 初始化检查点管理器 ──
+    // ── 初始化检查点管理器（统一使用 AgentLoop 内部的实例） ──
     let abs_project_dir = std::fs::canonicalize(&project_dir)
         .unwrap_or_else(|_| PathBuf::from(&project_dir));
-    match CheckpointManager::default_path(abs_project_dir.clone()) {
-        Ok(manager) => {
-            session.checkpoint_manager = Some(manager);
-        }
-        Err(e) => {
-            tracing::warn!("检查点管理器初始化失败: {}，/rewind 命令将不可用", e);
-        }
-    }
-
-    // 将检查点管理器和项目根目录同步到 AgentLoop
-    // 需要为 AgentLoop 创建独立的 CheckpointManager 实例
     if let Some(ref mut al) = session.agent_loop {
         al.set_project_root(abs_project_dir.clone());
-        // 为 AgentLoop 创建独立的检查点管理器
+        // 只为 AgentLoop 创建一个 CheckpointManager 实例
+        // ReplSession 不再创建独立实例，通过 AgentLoop 统一访问
         match CheckpointManager::default_path(abs_project_dir) {
             Ok(manager) => {
                 al.set_checkpoint_manager(manager);
             }
             Err(e) => {
-                tracing::warn!("AgentLoop 检查点管理器初始化失败: {}", e);
+                tracing::warn!("AgentLoop 检查点管理器初始化失败: {}，/rewind 命令将不可用", e);
             }
         }
+        // 加载信任工具列表
+        al.load_trusted_tools().await;
     }
 
     // ── 设置 Agent 努力级别 ──
@@ -2584,6 +2750,16 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
                 println!("输入错误: {:?}", err);
                 break;
             }
+        }
+    }
+
+    // 会话结束，提取记忆到 DreamingEngine
+    if !session.messages.is_empty() {
+        let mut dreaming = DreamingEngine::new(DreamingConfig::default(), &session.project_dir);
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let new_memories = dreaming.extract_from_session(&session.messages, &session_id);
+        if !new_memories.is_empty() {
+            println!("[Dreaming] 已从本次会话提取 {} 条记忆", new_memories.len());
         }
     }
 

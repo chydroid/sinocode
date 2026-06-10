@@ -228,12 +228,26 @@ async fn apply_insert(
         }
     })?;
 
-    let pos = file_content.find(after).ok_or_else(|| {
-        ToolError::ExecutionFailed {
+    let matches: Vec<usize> = file_content.match_indices(after).map(|(i, _)| i).collect();
+    if matches.is_empty() {
+        return Err(ToolError::ExecutionFailed {
             tool: "apply_patch".to_string(),
             message: "未找到插入位置标记。请检查 'after' 内容是否与文件中的内容一致。".to_string(),
-        }
-    })?;
+        });
+    }
+
+    // 检查是否有多处匹配
+    if matches.len() > 1 {
+        return Err(ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!(
+                "找到 {} 处匹配，插入位置不唯一。请提供更多上下文以唯一标识插入位置。",
+                matches.len()
+            ),
+        });
+    }
+
+    let pos = matches[0];
 
     let insert_pos = pos + after.len();
     let mut new_content = String::with_capacity(file_content.len() + content.len());
@@ -364,58 +378,74 @@ fn normalize_whitespace(s: &str) -> String {
 }
 
 /// 解析 unified diff 格式的 patch
+///
+/// 正确处理多 hunk：每个 hunk 独立解析，生成独立的 PatchOperation。
+/// 去除文件路径的 `a/` / `b/` 前缀。
 pub fn parse_unified_diff(diff: &str) -> ToolResult<Vec<PatchOperation>> {
     let mut operations = Vec::new();
     let mut current_file: Option<String> = None;
-    let mut old_lines: Vec<String> = Vec::new();
-    let mut new_lines: Vec<String> = Vec::new();
+    let mut current_hunk_old: Vec<String> = Vec::new();
+    let mut current_hunk_new: Vec<String> = Vec::new();
     let mut in_hunk = false;
 
     for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("--- ") {
-            // 旧文件名
-            current_file = Some(rest.trim().to_string());
-            old_lines.clear();
-            new_lines.clear();
+        if line.starts_with("--- ") {
+            // 新文件头开始，保存前一个 hunk
+            if in_hunk && !current_hunk_old.is_empty() {
+                operations.push(make_replace_op(&current_file, &current_hunk_old, &current_hunk_new));
+                current_hunk_old.clear();
+                current_hunk_new.clear();
+            }
+            // 提取旧文件名，去除 a/ 前缀
+            let path = line.trim_start_matches("--- ").split('\t').next().unwrap_or("");
+            let path = path.strip_prefix("a/").unwrap_or(path);
+            current_file = Some(path.to_string());
             in_hunk = false;
-        } else if let Some(rest) = line.strip_prefix("+++ ") {
-            // 新文件名
-            let new_file = rest.trim().to_string();
+        } else if line.starts_with("+++ ") {
+            // 如果 --- 没有设置文件名，从 +++ 提取
             if current_file.is_none() {
-                current_file = Some(new_file);
+                let path = line.trim_start_matches("+++ ").split('\t').next().unwrap_or("");
+                let path = path.strip_prefix("b/").unwrap_or(path);
+                current_file = Some(path.to_string());
             }
         } else if line.starts_with("@@") {
-            // Hunk 头
+            // 新 hunk 开始，保存前一个 hunk
+            if in_hunk && !current_hunk_old.is_empty() {
+                operations.push(make_replace_op(&current_file, &current_hunk_old, &current_hunk_new));
+                current_hunk_old.clear();
+                current_hunk_new.clear();
+            }
             in_hunk = true;
         } else if in_hunk {
-            if let Some(rest) = line.strip_prefix('-') {
-                old_lines.push(rest.to_string());
-            } else if let Some(rest) = line.strip_prefix('+') {
-                new_lines.push(rest.to_string());
-            } else if let Some(rest) = line.strip_prefix(' ') {
+            if let Some(stripped) = line.strip_prefix('-') {
+                current_hunk_old.push(stripped.to_string());
+            } else if let Some(stripped) = line.strip_prefix('+') {
+                current_hunk_new.push(stripped.to_string());
+            } else if let Some(stripped) = line.strip_prefix(' ') {
                 // 上下文行
-                old_lines.push(rest.to_string());
-                new_lines.push(rest.to_string());
+                current_hunk_old.push(stripped.to_string());
+                current_hunk_new.push(stripped.to_string());
+            } else if line == "\\ No newline at end of file" {
+                // 忽略
             }
         }
     }
 
-    // 如果有收集到的变更，生成 Replace 操作
-    if let Some(file_path) = current_file {
-        if !old_lines.is_empty() || !new_lines.is_empty() {
-            let old_content = old_lines.join("\n");
-            let new_content = new_lines.join("\n");
-            if old_content != new_content {
-                operations.push(PatchOperation::Replace {
-                    file_path,
-                    old_content,
-                    new_content,
-                });
-            }
-        }
+    // 保存最后一个 hunk
+    if in_hunk && !current_hunk_old.is_empty() {
+        operations.push(make_replace_op(&current_file, &current_hunk_old, &current_hunk_new));
     }
 
     Ok(operations)
+}
+
+/// 从 hunk 的旧行和新行构建 Replace 操作
+fn make_replace_op(file: &Option<String>, old: &[String], new: &[String]) -> PatchOperation {
+    PatchOperation::Replace {
+        file_path: file.clone().unwrap_or_default(),
+        old_content: old.join("\n"),
+        new_content: new.join("\n"),
+    }
 }
 
 /// 执行 apply_patch 工具
@@ -643,7 +673,35 @@ mod tests {
         let diff = "--- a/test.txt\n+++ b/test.txt\n@@ -1,3 +1,3 @@\n line1\n-old\n+new\n line3\n";
         let ops = parse_unified_diff(diff).unwrap();
         assert!(!ops.is_empty());
-        assert_eq!(ops[0].file_path(), "a/test.txt");
+        // 去除 a/ 前缀后，文件路径应为 test.txt
+        assert_eq!(ops[0].file_path(), "test.txt");
+    }
+
+    #[test]
+    fn test_parse_unified_diff_multiple_hunks() {
+        // 多 hunk 测试：每个 hunk 应生成独立的 PatchOperation
+        let diff = "\
+--- a/test.txt\n+++ b/test.txt\n@@ -1,3 +1,3 @@\n line1\n-old1\n+new1\n line3\n@@ -5,3 +5,3 @@\n line5\n-old2\n+new2\n line7\n";
+        let ops = parse_unified_diff(diff).unwrap();
+        assert_eq!(ops.len(), 2, "多 hunk 应生成 2 个 PatchOperation");
+        assert_eq!(ops[0].file_path(), "test.txt");
+        assert_eq!(ops[1].file_path(), "test.txt");
+        // 第一个 hunk
+        match &ops[0] {
+            PatchOperation::Replace { old_content, new_content, .. } => {
+                assert!(old_content.contains("old1"));
+                assert!(new_content.contains("new1"));
+            }
+            _ => panic!("期望 Replace 操作"),
+        }
+        // 第二个 hunk
+        match &ops[1] {
+            PatchOperation::Replace { old_content, new_content, .. } => {
+                assert!(old_content.contains("old2"));
+                assert!(new_content.contains("new2"));
+            }
+            _ => panic!("期望 Replace 操作"),
+        }
     }
 
     #[tokio::test]

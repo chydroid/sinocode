@@ -40,6 +40,7 @@ use crate::context::{ContextManager, TokenBudget};
 use crate::convert::{mcp_tool_to_definition, tool_to_definition};
 use crate::error::{CoreError, CoreResult};
 use crate::memory::MemoryManager;
+use crate::prompt_cache::PromptCache;
 use crate::session_log::{LogEntry, SessionLog, ToolCallSnapshot};
 use crate::subagent::SubagentManager;
 use cncoder_models::effort::EffortLevel as AgentEffortLevel;
@@ -459,6 +460,8 @@ pub enum AgentStreamEvent {
 pub enum ApprovalDecision {
     /// 批准执行
     Approved,
+    /// 批准本次及后续同类操作（不再弹出审批提示）
+    ApprovedAll,
     /// 拒绝执行
     Rejected {
         /// 拒绝原因
@@ -539,6 +542,10 @@ pub struct AgentLoopConfig {
     /// 控制 Agent 的执行深度和成本，影响模型选择、验证深度等
     #[serde(default)]
     pub agent_effort_level: AgentEffortLevel,
+
+    /// 已信任的工具名称列表（跳过审批）
+    #[serde(default)]
+    pub trusted_tools: HashSet<String>,
 }
 
 impl Default for AgentLoopConfig {
@@ -551,6 +558,7 @@ impl Default for AgentLoopConfig {
             plan_mode: false,
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
+            trusted_tools: HashSet::new(),
         }
     }
 }
@@ -652,6 +660,9 @@ pub struct AgentLoop {
     /// MCP 客户端列表（可选，用于调用 MCP 服务器提供的工具）
     mcp_clients: Option<Arc<tokio::sync::Mutex<Vec<McpClient>>>>,
 
+    /// 提示缓存（可选，用于缓存系统提示词前缀，减少重复传输）
+    prompt_cache: Option<PromptCache>,
+
     /// 流式事件发送端
     event_tx: mpsc::Sender<AgentStreamEvent>,
 
@@ -685,6 +696,9 @@ pub struct AgentLoop {
 
     /// 被拒绝的工具调用 ID 集合（审批通过后，记录被拒绝的工具 ID）
     pending_rejected_ids: HashSet<String>,
+
+    /// 连续推理超时次数（超过阈值后终止循环）
+    consecutive_timeouts: usize,
 
     /// 审批请求发送端（外部可通过此 channel 发送审批结果）
     approval_tx: Option<mpsc::Sender<ApprovalDecision>>,
@@ -751,6 +765,7 @@ impl AgentLoop {
             checkpoint_manager: None,
             subagent_manager: None,
             mcp_clients: None,
+            prompt_cache: Some(PromptCache::with_default_dir(100)),
             event_tx,
             event_rx: Some(event_rx),
             messages: Vec::new(),
@@ -762,6 +777,7 @@ impl AgentLoop {
             memory: None,
             pending_tool_calls: Vec::new(),
             pending_rejected_ids: HashSet::new(),
+            consecutive_timeouts: 0,
             approval_tx: Some(approval_tx),
             approval_rx: Some(approval_rx),
             project_root: PathBuf::from("."),
@@ -806,6 +822,14 @@ impl AgentLoop {
     /// 获取对话历史引用
     pub fn messages(&self) -> &[ChatMessage] {
         &self.messages
+    }
+
+    /// 设置初始消息列表（用于会话恢复）
+    ///
+    /// 恢复会话后，将之前保存的对话历史同步到 AgentLoop，
+    /// 使 AgentLoop 拥有完整的上下文，避免降级为简化循环。
+    pub fn set_messages(&mut self, messages: Vec<ChatMessage>) {
+        self.messages = messages;
     }
 
     /// 获取上下文管理器引用
@@ -904,6 +928,70 @@ impl AgentLoop {
         }
     }
 
+    // =========================================================================
+    // 信任工具持久化
+    // =========================================================================
+
+    /// 保存信任工具列表到磁盘
+    ///
+    /// 将当前信任的工具名称列表持久化到 `.cncoder/trusted_tools.json`，
+    /// 下次启动时可通过 `load_trusted_tools` 恢复。
+    async fn save_trusted_tools(&self) {
+        let trusted_dir = self.project_root.join(".cncoder");
+        if let Err(e) = tokio::fs::create_dir_all(&trusted_dir).await {
+            warn!("创建 .cncoder 目录失败: {}", e);
+            return;
+        }
+
+        let path = trusted_dir.join("trusted_tools.json");
+        let tools: Vec<&String> = self.config.trusted_tools.iter().collect();
+        match serde_json::to_string_pretty(&tools) {
+            Ok(data) => {
+                if let Err(e) = tokio::fs::write(&path, data).await {
+                    warn!("保存信任工具列表失败: {}", e);
+                } else {
+                    debug!("信任工具列表已保存到 {:?}", path);
+                }
+            }
+            Err(e) => {
+                warn!("序列化信任工具列表失败: {}", e);
+            }
+        }
+    }
+
+    /// 从磁盘加载信任工具列表
+    ///
+    /// 从 `.cncoder/trusted_tools.json` 读取之前保存的信任工具名称列表，
+    /// 合并到当前配置中。
+    pub async fn load_trusted_tools(&mut self) {
+        let path = self.project_root.join(".cncoder").join("trusted_tools.json");
+        if !path.exists() {
+            return;
+        }
+
+        match tokio::fs::read_to_string(&path).await {
+            Ok(data) => {
+                match serde_json::from_str::<Vec<String>>(&data) {
+                    Ok(tools) => {
+                        let count = tools.len();
+                        for name in tools {
+                            self.config.trusted_tools.insert(name);
+                        }
+                        if count > 0 {
+                            info!("已加载 {} 个信任工具", count);
+                        }
+                    }
+                    Err(e) => {
+                        warn!("解析信任工具列表失败: {}", e);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("读取信任工具列表失败: {}", e);
+            }
+        }
+    }
+
     /// 切换扩展思考的启用状态
     pub fn toggle_thinking(&mut self) {
         self.extended_thinking.enabled = !self.extended_thinking.enabled;
@@ -996,16 +1084,59 @@ impl AgentLoop {
             // 设置流式
             request = request.with_stream(true);
 
-            // 执行推理
-            let (content, tool_calls) = match self.infer_stream(request).await {
-                Ok(result) => {
+            // 执行推理（带超时保护）
+            let inference_timeout = std::time::Duration::from_secs(self.config.inference_timeout_secs.max(600));
+            let infer_result = tokio::time::timeout(
+                inference_timeout,
+                self.infer_stream(request),
+            ).await;
+
+            let (content, tool_calls) = match infer_result {
+                Ok(Ok(result)) => {
+                    // 推理成功，重置连续超时计数
+                    self.consecutive_timeouts = 0;
                     total_tokens += result.tokens_used;
                     (result.content, result.tool_calls)
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     final_message = format!("推理失败: {}", e);
                     success = false;
                     break;
+                }
+                Err(_) => {
+                    // 推理超时，递增连续超时计数
+                    self.consecutive_timeouts += 1;
+
+                    if self.consecutive_timeouts >= 3 {
+                        // 连续3次超时，终止循环
+                        final_message = "连续多次推理超时".to_string();
+                        success = false;
+                        break;
+                    }
+
+                    // 超时但未达上限，将超时信息回传模型继续循环
+                    let timeout_msg = format!(
+                        "推理超时（{}分钟），这是第 {} 次超时。请尝试简化请求或分解任务为更小的步骤。",
+                        inference_timeout.as_secs() / 60,
+                        self.consecutive_timeouts,
+                    );
+                    warn!("{}", timeout_msg);
+
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Error(timeout_msg))
+                        .await;
+
+                    // 添加超时提示消息，让模型有机会调整策略
+                    self.messages.push(ChatMessage::assistant(
+                        "推理超时，请尝试简化请求或分解任务为更小的步骤。"
+                    ));
+                    self.messages.push(ChatMessage::user(
+                        "上一次推理超时了，请继续尝试，但请简化你的方法。"
+                    ));
+
+                    // 继续循环
+                    continue;
                 }
             };
 
@@ -1741,6 +1872,41 @@ impl AgentLoop {
         self.checkpoint_manager.as_mut()
     }
 
+    /// 回滚到指定检查点
+    ///
+    /// 统一由 AgentLoop 的 CheckpointManager 执行回滚，
+    /// 同时同步对话历史，避免 ReplSession 和 AgentLoop 使用独立实例导致索引不共享。
+    pub async fn rewind_checkpoint(&mut self, steps: usize) -> Result<crate::checkpoint::RewindResult, String> {
+        if let Some(cp) = &mut self.checkpoint_manager {
+            // 查找目标检查点
+            let checkpoints = cp.list_checkpoints();
+            if checkpoints.is_empty() {
+                return Err("暂无检查点可回滚".to_string());
+            }
+
+            // steps 为 1 表示回滚到上一个检查点
+            let target_idx = if steps == 0 || steps > checkpoints.len() {
+                checkpoints.len().saturating_sub(1)
+            } else {
+                checkpoints.len().saturating_sub(steps)
+            };
+
+            let checkpoint_id = checkpoints[target_idx].id.clone();
+
+            let result = cp.rewind(&checkpoint_id).await
+                .map_err(|e| format!("回滚失败: {}", e))?;
+
+            // 同步消息：截断对话历史
+            if result.restored_message_count > 0 && result.restored_message_count < self.messages.len() {
+                self.messages.truncate(result.restored_message_count);
+            }
+
+            Ok(result)
+        } else {
+            Err("检查点管理器未初始化".to_string())
+        }
+    }
+
     /// 判断工具是否为文件修改类工具
     ///
     /// 文件修改类工具在执行前需要自动创建检查点。
@@ -1918,27 +2084,34 @@ impl AgentLoop {
                                 info!("用户批准操作，进入执行状态");
                                 self.handle_event(AgentEvent::UserApproved).await?;
                             }
+                            Some(ApprovalDecision::ApprovedAll) => {
+                                info!("用户批准本次及后续同类操作");
+                                // 启用自动审批低风险操作，后续不再弹出审批提示
+                                self.config.auto_approve_low_risk = true;
+                                // 将当前待审批的工具添加到信任列表
+                                for tc in &self.pending_tool_calls {
+                                    self.config.trusted_tools.insert(tc.function.name.clone());
+                                }
+                                // 持久化信任列表
+                                self.save_trusted_tools().await;
+                                self.handle_event(AgentEvent::UserApproved).await?;
+                            }
                             Some(ApprovalDecision::Rejected { reason }) => {
                                 info!("用户拒绝操作: {}", reason);
-                                // 所有待审批工具全部标记为拒绝
+                                // 将被拒绝的工具调用标记为拒绝，但继续循环
+                                // 让模型收到拒绝反馈后调整策略，而非直接终止
                                 self.pending_rejected_ids = self
                                     .pending_tool_calls
                                     .iter()
                                     .map(|tc| tc.id.clone())
                                     .collect();
                                 self.pending_tool_calls.clear();
+                                // 不再返回 Error 终止循环，而是继续执行步骤
+                                // step_execute 会为被拒绝的工具添加反馈消息
                                 self.handle_event(AgentEvent::UserRejected).await?;
-                                let output = AgentOutput::Error(format!("用户拒绝操作: {}", reason));
-                                let _ = self
-                                    .event_tx
-                                    .send(AgentStreamEvent::Done {
-                                        output: output.clone(),
-                                    })
-                                    .await;
-                                return Ok(output);
                             }
                             None => {
-                                // Channel 已关闭，视为拒绝
+                                // Channel 已关闭，视为拒绝，继续循环
                                 warn!("审批 channel 已关闭，自动拒绝操作");
                                 self.pending_rejected_ids = self
                                     .pending_tool_calls
@@ -1947,18 +2120,10 @@ impl AgentLoop {
                                     .collect();
                                 self.pending_tool_calls.clear();
                                 self.handle_event(AgentEvent::UserRejected).await?;
-                                let output = AgentOutput::Error("审批通道已关闭".to_string());
-                                let _ = self
-                                    .event_tx
-                                    .send(AgentStreamEvent::Done {
-                                        output: output.clone(),
-                                    })
-                                    .await;
-                                return Ok(output);
                             }
                         }
                     } else {
-                        // 没有 approval_rx，无法等待审批，拒绝操作
+                        // 没有 approval_rx，无法等待审批，拒绝操作但继续循环
                         warn!("未设置审批通道，自动拒绝操作");
                         self.pending_rejected_ids = self
                             .pending_tool_calls
@@ -1967,14 +2132,6 @@ impl AgentLoop {
                             .collect();
                         self.pending_tool_calls.clear();
                         self.handle_event(AgentEvent::UserRejected).await?;
-                        let output = AgentOutput::Error("未设置审批通道".to_string());
-                        let _ = self
-                            .event_tx
-                            .send(AgentStreamEvent::Done {
-                                output: output.clone(),
-                            })
-                            .await;
-                        return Ok(output);
                     }
                 }
             }
@@ -2068,6 +2225,17 @@ impl AgentLoop {
 
         // 用构建好的消息列表替换 self.messages，供后续推理使用
         self.messages = final_messages;
+
+        // 提示缓存：检查系统提示词前缀是否命中缓存，命中时记录日志
+        if let Some(ref mut cache) = self.prompt_cache {
+            if cache.lookup(&self.messages).is_some() {
+                debug!("提示缓存命中，系统提示词前缀已缓存，可减少重复传输");
+            } else {
+                // 缓存未命中，将当前前缀插入缓存
+                cache.insert(&self.messages);
+                debug!("提示缓存未命中，已将系统提示词前缀插入缓存");
+            }
+        }
 
         // Prompt 构建完成，推进到推理状态
         self.handle_event(AgentEvent::PromptBuilt).await?;
@@ -2189,25 +2357,65 @@ impl AgentLoop {
         let response_result = match response_result {
             Ok(result) => result,
             Err(_) => {
-                let err_msg = "推理超时（10分钟）".to_string();
-                error!("{}", err_msg);
+                // 推理超时，递增连续超时计数
+                self.consecutive_timeouts += 1;
+
+                if self.consecutive_timeouts >= 3 {
+                    // 连续3次超时，终止循环
+                    let err_msg = "连续多次推理超时".to_string();
+                    error!("{}", err_msg);
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Error(err_msg.clone()))
+                        .await;
+                    self.state = AgentLoopState {
+                        state: AgentState::Error,
+                        iteration: self.state.iteration,
+                        previous_state: Some(self.state.state),
+                        error_message: Some(err_msg.clone()),
+                        waiting_for_user: false,
+                    };
+                    return Err(CoreError::ModelError(err_msg));
+                }
+
+                // 超时但未达上限，将超时信息回传模型继续循环
+                let timeout_msg = format!(
+                    "推理超时（{}分钟），这是第 {} 次超时。请尝试简化请求或分解任务为更小的步骤。",
+                    inference_timeout.as_secs() / 60,
+                    self.consecutive_timeouts,
+                );
+                warn!("{}", timeout_msg);
+
                 let _ = self
                     .event_tx
-                    .send(AgentStreamEvent::Error(err_msg.clone()))
+                    .send(AgentStreamEvent::Error(timeout_msg.clone()))
                     .await;
+
+                // 添加超时提示消息，让模型有机会调整策略
+                self.messages.push(ChatMessage::assistant(
+                    "推理超时，请尝试简化请求或分解任务为更小的步骤。"
+                ));
+                self.messages.push(ChatMessage::user(
+                    "上一次推理超时了，请继续尝试，但请简化你的方法。"
+                ));
+
+                // 推进到 BuildingPrompt 状态继续循环
                 self.state = AgentLoopState {
-                    state: AgentState::Error,
+                    state: AgentState::BuildingPrompt,
                     iteration: self.state.iteration,
-                    previous_state: Some(self.state.state),
-                    error_message: Some(err_msg.clone()),
+                    previous_state: Some(AgentState::Inferring),
+                    error_message: None,
                     waiting_for_user: false,
                 };
-                return Err(CoreError::ModelError(err_msg));
+                return Ok(());
             }
         };
 
         match response_result {
             Ok((content, tool_calls)) => {
+                // 推理成功，重置连续超时计数
+                self.consecutive_timeouts = 0;
+
                 // 将助手响应添加到对话历史
                 let assistant_msg = if tool_calls.is_empty() {
                     ChatMessage::assistant(&content)
@@ -2312,10 +2520,15 @@ impl AgentLoop {
             }
 
             // 检查是否需要审批（高风险或危险工具）
-            // 收集所有需要审批的工具调用，而非只取第一个
+            // 收集所有需要审批的工具调用，排除已信任的工具
             let approval_tool_calls: Vec<&ToolCall> = tool_calls
                 .iter()
                 .filter(|tc| {
+                    // 已信任的工具跳过审批
+                    if self.config.trusted_tools.contains(&tc.function.name) {
+                        debug!("工具 '{}' 在信任列表中，跳过审批", tc.function.name);
+                        return false;
+                    }
                     self.executor
                         .registry()
                         .get(&tc.function.name)
@@ -2776,23 +2989,45 @@ impl AgentLoop {
     /// 步骤：压缩上下文
     ///
     /// 当上下文 Token 超限时，压缩对话历史。
+    /// 先尝试 LLM 摘要压缩（语义保留更好），失败时降级到规则压缩。
     async fn step_compact(&mut self) -> CoreResult<()> {
         debug!("步骤: 压缩上下文");
 
         let messages_before = self.messages.len();
+        let mut saved_to_memory: Vec<String> = Vec::new();
 
-        // 使用 auto_compact 方法，提取重要信息并压缩
-        let (compressed, compaction_result) = self.context.auto_compact(&self.messages);
-        self.messages = compressed;
+        // 先尝试 LLM 摘要压缩（语义保留更好）
+        let llm_compact_success = match self.context.compact_with_llm(self.provider.as_ref()).await {
+            Ok(()) => {
+                info!("LLM 压缩成功");
+                // LLM 压缩成功，从 builder 中同步压缩后的消息
+                let compacted = self.context.compacted_messages();
+                if !compacted.is_empty() {
+                    self.messages = compacted;
+                }
+                true
+            }
+            Err(e) => {
+                warn!("LLM 压缩失败，降级到规则压缩: {}", e);
+                false
+            }
+        };
+
+        if !llm_compact_success {
+            // 降级到规则压缩
+            let (compressed, compaction_result) = self.context.auto_compact(&self.messages);
+            self.messages = compressed;
+            saved_to_memory = compaction_result.saved_to_memory;
+        }
 
         let messages_after = self.messages.len();
 
         // 如果有长期记忆管理器，将提取的重要信息保存
         if let Some(ref memory) = self.memory {
-            if !compaction_result.saved_to_memory.is_empty() {
-                match memory.add_decisions(compaction_result.saved_to_memory.clone()).await {
+            if !saved_to_memory.is_empty() {
+                match memory.add_decisions(saved_to_memory.clone()).await {
                     Ok(_) => {
-                        info!("已保存 {} 条决策到长期记忆", compaction_result.saved_to_memory.len());
+                        info!("已保存 {} 条决策到长期记忆", saved_to_memory.len());
                     }
                     Err(e) => {
                         warn!("保存到长期记忆失败: {}", e);
@@ -3267,12 +3502,15 @@ impl AgentLoop {
             // ── WAITING_APPROVAL 状态转换 ──
             (AgentState::WaitingApproval, AgentEvent::UserApproved) => AgentState::Executing,
             (AgentState::WaitingApproval, AgentEvent::UserRejected) => {
-                info!("用户拒绝操作，回到空闲状态");
-                AgentState::Idle
+                info!("用户拒绝操作，进入执行步骤以添加拒绝反馈");
+                // 不再转到 Idle 终止循环，而是转到 Executing
+                // step_execute 会为被拒绝的工具添加反馈消息，然后回到 BuildingPrompt
+                AgentState::Executing
             }
             (AgentState::WaitingApproval, AgentEvent::Timeout) => {
                 info!("等待审批超时，自动拒绝");
-                AgentState::Idle
+                // 同样转到 Executing 以添加拒绝反馈
+                AgentState::Executing
             }
 
             // ── COMPACTING 状态转换 ──
