@@ -551,7 +551,7 @@ pub struct AgentLoopConfig {
 impl Default for AgentLoopConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 100,
+            max_iterations: 50,
             inference_timeout_secs: 120,
             compaction_threshold: 150_000,
             auto_approve_low_risk: true,
@@ -582,6 +582,9 @@ pub struct AgentLoopState {
 
     /// 是否正在等待用户输入
     pub waiting_for_user: bool,
+
+    /// 连续压缩次数（防止压缩循环无限循环）
+    pub consecutive_compactions: usize,
 }
 
 /// Agent Loop 执行引擎
@@ -756,6 +759,7 @@ impl AgentLoop {
                 previous_state: None,
                 error_message: None,
                 waiting_for_user: true,
+                consecutive_compactions: 0,
             },
             config,
             provider,
@@ -2182,6 +2186,9 @@ impl AgentLoop {
             return Ok(());
         }
 
+        // 成功构建 Prompt（无需压缩），重置连续压缩计数器
+        self.state.consecutive_compactions = 0;
+
         // 使用 PromptBuilder 构建分层 Prompt
         let builder = self.context.builder();
         let mut system_prompt = builder.build_system_message();
@@ -2374,6 +2381,7 @@ impl AgentLoop {
                         previous_state: Some(self.state.state),
                         error_message: Some(err_msg.clone()),
                         waiting_for_user: false,
+                        consecutive_compactions: self.state.consecutive_compactions,
                     };
                     return Err(CoreError::ModelError(err_msg));
                 }
@@ -2406,6 +2414,7 @@ impl AgentLoop {
                     previous_state: Some(AgentState::Inferring),
                     error_message: None,
                     waiting_for_user: false,
+                    consecutive_compactions: self.state.consecutive_compactions,
                 };
                 return Ok(());
             }
@@ -2992,6 +3001,42 @@ impl AgentLoop {
     /// 先尝试 LLM 摘要压缩（语义保留更好），失败时降级到规则压缩。
     async fn step_compact(&mut self) -> CoreResult<()> {
         debug!("步骤: 压缩上下文");
+
+        // 递增连续压缩计数器
+        self.state.consecutive_compactions += 1;
+
+        // 连续压缩超过 3 次，强制截断而非继续压缩循环
+        if self.state.consecutive_compactions > 3 {
+            warn!(
+                "连续压缩 {} 次仍无法满足上下文限制，强制截断",
+                self.state.consecutive_compactions
+            );
+            // 强制截断：只保留系统消息 + 最近 2 条消息
+            let system_msgs: Vec<ChatMessage> = self
+                .messages
+                .iter()
+                .filter(|m| m.role == "system")
+                .cloned()
+                .collect();
+            let recent_msgs: Vec<ChatMessage> = self
+                .messages
+                .iter()
+                .rev()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            self.messages = system_msgs;
+            self.messages.extend(recent_msgs);
+
+            self.state.consecutive_compactions = 0;
+
+            // 压缩完成，回到 BuildingPrompt
+            self.handle_event(AgentEvent::CompactionComplete).await?;
+            return Ok(());
+        }
 
         let messages_before = self.messages.len();
         let mut saved_to_memory: Vec<String> = Vec::new();
@@ -3596,6 +3641,7 @@ impl AgentLoop {
             previous_state: None,
             error_message: None,
             waiting_for_user: true,
+            consecutive_compactions: 0,
         };
     }
 }

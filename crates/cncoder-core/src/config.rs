@@ -471,7 +471,7 @@ api_key_env = "OPENAI_API_KEY"
 
 [agent]
 # 最大迭代次数（工具调用循环）
-max_iterations = 100
+max_iterations = 50
 # 推理超时时间（秒）
 inference_timeout_secs = 120
 # 上下文压缩阈值（Token 数，超过此值触发压缩）
@@ -836,7 +836,7 @@ mod tests {
     fn test_agent_default_config() {
         let config = CnCoderConfig::default();
 
-        assert_eq!(config.agent.max_iterations, 100);
+        assert_eq!(config.agent.max_iterations, 50);
         assert_eq!(config.agent.inference_timeout_secs, 120);
         assert_eq!(config.agent.compaction_threshold, 150_000);
         assert!(config.agent.auto_approve_low_risk);
@@ -1059,7 +1059,7 @@ default_provider = "deepseek"
         assert_eq!(config.general.default_model, "gpt-4o");
         assert_eq!(config.general.context_window, 200_000);
         assert!(config.api_keys.is_empty());
-        assert_eq!(config.agent.max_iterations, 100);
+        assert_eq!(config.agent.max_iterations, 50);
         assert!(config.sandbox.network_enabled);
     }
 

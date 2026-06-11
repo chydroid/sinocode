@@ -33,6 +33,7 @@ use rustyline::Editor;
 use std::path::PathBuf;
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 mod tui;
@@ -295,6 +296,9 @@ struct ReplSession {
 
     /// 项目根目录（用于 DreamingEngine 记忆提取等）
     project_dir: PathBuf,
+
+    /// Agent 是否正在运行（用于 Ctrl+C 中断判断）
+    agent_running: Arc<AtomicBool>,
 }
 
 impl ReplSession {
@@ -309,6 +313,7 @@ impl ReplSession {
         current_model: String,
         plan_mode: bool,
         project_dir: PathBuf,
+        max_iterations: usize,
     ) -> Self {
         // 从工具注册表导出工具定义
         let tools = executor
@@ -319,7 +324,7 @@ impl ReplSession {
             .collect();
 
         // 尝试从路由器的默认提供商创建 AgentLoop
-        let mut agent_loop = Self::try_create_agent_loop(&router, &executor, plan_mode);
+        let mut agent_loop = Self::try_create_agent_loop(&router, &executor, plan_mode, max_iterations);
 
         // 从 AgentLoop 获取审批 channel 的发送端
         let approval_tx = agent_loop.as_mut().and_then(|al| al.approval_sender());
@@ -358,7 +363,7 @@ impl ReplSession {
             planned_steps: Vec::new(),
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
-            max_tool_iterations: 50,
+            max_tool_iterations: max_iterations,
             extended_thinking: ExtendedThinkingConfig::default(),
             scheduler: TaskScheduler::new(),
             output_style: OutputStyle::Default,
@@ -366,6 +371,7 @@ impl ReplSession {
             agent_loop,
             approval_tx,
             project_dir,
+            agent_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -374,13 +380,14 @@ impl ReplSession {
         router: &ModelRouter,
         executor: &Arc<ToolExecutor>,
         plan_mode: bool,
+        max_iterations: usize,
     ) -> Option<AgentLoop> {
         // 获取默认提供商
         let provider_name = router.default_provider_name()?;
         let provider = router.get_provider(provider_name)?.clone();
 
         let config = AgentLoopConfig {
-            max_iterations: 50,
+            max_iterations,
             plan_mode,
             auto_approve_low_risk: true,
             ..AgentLoopConfig::default()
@@ -499,11 +506,35 @@ impl ReplSession {
         }
     }
 
+    /// 检查 Agent 是否正在运行
+    fn is_agent_running(&self) -> bool {
+        self.agent_running.load(Ordering::Relaxed)
+    }
+
+    /// 中断当前正在运行的 Agent
+    fn interrupt_agent(&self) {
+        // 设置中断标志，Agent 在下一次检查时会停止
+        self.agent_running.store(false, Ordering::Relaxed);
+    }
+
     /// 处理用户输入，执行一轮 Agent 循环
     ///
     /// 优先通过 AgentLoop 状态机引擎执行，获得完整的审批、压缩、检查点功能。
     /// 如果 AgentLoop 不可用，降级为简化循环。
     async fn process_user_message(&mut self, user_message: &str) -> anyhow::Result<()> {
+        // 标记 Agent 正在运行
+        self.agent_running.store(true, Ordering::Relaxed);
+
+        let result = self.process_user_message_inner(user_message).await;
+
+        // 标记 Agent 已停止运行
+        self.agent_running.store(false, Ordering::Relaxed);
+
+        result
+    }
+
+    /// 处理用户输入的内部实现
+    async fn process_user_message_inner(&mut self, user_message: &str) -> anyhow::Result<()> {
         // 检查 AgentLoop 是否可用
         let use_agent_loop = self.agent_loop.is_some();
 
@@ -597,6 +628,12 @@ impl ReplSession {
         use std::io::Write;
 
         while let Some(event) = rx.recv().await {
+            // 检查中断标志
+            if !self.agent_running.load(Ordering::Relaxed) {
+                println!("\n[中断] 推理已取消");
+                break;
+            }
+
             match event {
                 AgentStreamEvent::Token(text) => {
                     // 流式文本输出
@@ -1032,7 +1069,7 @@ impl ReplSession {
     /// 重建成功后，将现有对话历史同步到新的 AgentLoop。
     /// 如果重建失败，AgentLoop 将被设为 None，降级为简化循环。
     fn rebuild_agent_loop(&mut self) {
-        let mut new_agent_loop = Self::try_create_agent_loop(&self.router, &self.executor, self.plan_mode);
+        let mut new_agent_loop = Self::try_create_agent_loop(&self.router, &self.executor, self.plan_mode, self.max_tool_iterations);
 
         if new_agent_loop.is_some() {
             // 重建成功，替换旧的 AgentLoop
@@ -2578,7 +2615,7 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── 创建 REPL 会话 ──
-    let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir));
+    let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir), cli.max_iterations);
 
     // ── 加载 MCP 服务器配置 ──
     session.load_mcp_clients().await;
@@ -2592,7 +2629,7 @@ async fn main_inner() -> anyhow::Result<()> {
                         // 恢复对话消息历史
                         session.messages = data.messages;
                         // 恢复会话后，尝试重建 AgentLoop，保留完整能力
-                        session.agent_loop = ReplSession::try_create_agent_loop(&session.router, &session.executor, session.plan_mode);
+                        session.agent_loop = ReplSession::try_create_agent_loop(&session.router, &session.executor, session.plan_mode, session.max_tool_iterations);
                         if session.agent_loop.is_some() {
                             // 将恢复的消息同步到 AgentLoop，保持对话连续性
                             // 同时获取审批 channel
@@ -2737,9 +2774,15 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
                 }
             }
             Err(ReadlineError::Interrupted) => {
-                // Ctrl+C：退出
-                println!("\n再见！");
-                break;
+                // Ctrl+C：推理进行中则中断推理，否则退出
+                if session.is_agent_running() {
+                    session.interrupt_agent();
+                    println!("[中断] 正在取消当前推理...");
+                    continue;
+                } else {
+                    println!("\n再见！");
+                    break;
+                }
             }
             Err(ReadlineError::Eof) => {
                 // Ctrl+D：退出

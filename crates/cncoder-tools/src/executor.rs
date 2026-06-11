@@ -119,7 +119,7 @@ impl ToolExecutor {
         let can_parallel = calls.iter().all(|(name, _)| {
             self.registry.get(name)
                 .map(|t| t.parallelizable)
-                .unwrap_or(true)
+                .unwrap_or(false) // 未知工具默认不可并行，安全优先
         });
 
         if can_parallel && calls.len() > 1 {
@@ -337,6 +337,21 @@ fn get_optional_u64_arg(args: &serde_json::Value, key: &str) -> Option<u64> {
     args.get(key).and_then(|v| v.as_u64())
 }
 
+/// 安全截断字符串到指定字节数，保证 UTF-8 边界安全
+///
+/// 如果截断位置在多字节 UTF-8 字符中间，会回退到最近的有效边界。
+fn safe_truncate(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    // 找到不超过 max_bytes 的最大有效 UTF-8 边界
+    let mut boundary = max_bytes;
+    while boundary > 0 && !s.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    &s[..boundary]
+}
+
 /// 截断过长的输出，防止浪费 Token
 fn truncate_output(output: &str, max_chars: usize) -> String {
     if output.len() <= max_chars {
@@ -344,7 +359,7 @@ fn truncate_output(output: &str, max_chars: usize) -> String {
     } else {
         format!(
             "{}...\n[输出已截断，原始长度: {} 字符]",
-            &output[..max_chars],
+            safe_truncate(output, max_chars),
             output.len()
         )
     }
@@ -388,6 +403,16 @@ async fn execute_read_file(
         }
     })?;
 
+    // 先截断到最大大小，避免大文件格式化行号时内存爆炸
+    let (content, was_truncated) = if context.max_file_read_size > 0
+        && content.len() > context.max_file_read_size
+    {
+        let truncated = safe_truncate(&content, context.max_file_read_size);
+        (truncated.to_string(), true)
+    } else {
+        (content, false)
+    };
+
     // 支持 offset/limit 按行读取
     let offset = get_optional_u64_arg(args, "offset").unwrap_or(0) as usize;
     let limit = get_optional_u64_arg(args, "limit");
@@ -416,13 +441,9 @@ async fn execute_read_file(
             .join("\n")
     };
 
-    // 检查文件大小限制
-    let result_content = if context.max_file_read_size > 0
-        && result_content.len() > context.max_file_read_size
-    {
-        let mut truncated = result_content[..context.max_file_read_size].to_string();
-        truncated.push_str("\n\n[文件过大，已截断]");
-        truncated
+    // 如果之前截断过，追加截断提示
+    let result_content = if was_truncated {
+        format!("{}\n\n[文件过大，已截断到 {} 字节]", result_content, context.max_file_read_size)
     } else {
         result_content
     };
@@ -488,6 +509,15 @@ async fn execute_edit_file(
         tool: "edit_file".to_string(),
         message: "缺少必需参数 old_str".to_string(),
     })?;
+
+    // 检查 old_str 是否为空字符串
+    if old_str.is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: "edit_file".to_string(),
+            message: "old_str 不能为空字符串。如果要插入内容，请使用 write_file 工具或在指定位置后插入。".to_string(),
+        });
+    }
+
     let new_str = get_string_arg(args, "new_str").map_err(|_| ToolError::InvalidArguments {
         tool: "edit_file".to_string(),
         message: "缺少必需参数 new_str".to_string(),

@@ -32,6 +32,7 @@ pub async fn chat(
     let config = state.config.read().await;
     let model = req.model.unwrap_or_else(|| config.general.default_model.clone());
     let provider_name = config.general.default_provider.clone();
+    let max_iterations = config.agent.max_iterations;
     drop(config);
 
     // 构建消息列表
@@ -53,17 +54,16 @@ pub async fn chat(
     let user_message = req.message.clone();
 
     tokio::spawn(async move {
-        // 获取路由器中的提供商
-        let router_guard = router.read().await;
-
-        // 尝试获取提供商进行推理
-        let provider = router_guard.get_provider(&provider_name).cloned();
+        // 获取路由器中的提供商，clone 后立即释放读锁，避免阻塞其他推理请求
+        let provider = {
+            let router_guard = router.read().await;
+            router_guard.get_provider(&provider_name).cloned()
+        };
 
         if let Some(provider) = provider {
             // 工具调用循环
             let mut messages = messages.clone();
             let mut iterations = 0;
-            let max_iterations = 20;
             let mut final_content = String::new();
 
             loop {
