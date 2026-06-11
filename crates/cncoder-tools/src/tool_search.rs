@@ -20,7 +20,6 @@ pub struct ToolSearchIndex {
     /// IDF 值
     idf: HashMap<String, f64>,
     /// 工具数量
-    #[allow(dead_code)]
     doc_count: usize,
 }
 
@@ -98,6 +97,12 @@ impl ToolSearchIndex {
             .collect();
         results.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         results.truncate(limit);
+
+        tracing::debug!(
+            "搜索 '{}' 在 {} 个工具中找到 {} 个匹配",
+            query, self.doc_count, results.len()
+        );
+
         results
     }
 }

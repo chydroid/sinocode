@@ -85,6 +85,10 @@ pub struct CnCoderConfig {
     /// 沙箱配置
     #[serde(default)]
     pub sandbox: SandboxConfig,
+
+    /// 服务器配置
+    #[serde(default)]
+    pub server: ServerConfig,
 }
 
 /// 通用配置
@@ -174,6 +178,36 @@ impl Default for SandboxConfig {
     }
 }
 
+/// 服务器配置
+///
+/// 控制 CnCoder Server 的监听地址和端口。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    /// 监听地址
+    #[serde(default = "default_server_host")]
+    pub host: String,
+    /// 监听端口
+    #[serde(default = "default_server_port")]
+    pub port: u16,
+}
+
+fn default_server_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_server_port() -> u16 {
+    9876
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: default_server_host(),
+            port: default_server_port(),
+        }
+    }
+}
+
 // =============================================================================
 // 默认值函数
 // =============================================================================
@@ -212,6 +246,27 @@ fn project_config_path() -> Option<PathBuf> {
 /// 获取用户级配置文件路径：~/.cncoder/config.toml
 fn user_config_path() -> Option<PathBuf> {
     dirs::home_dir().map(|dir| dir.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME))
+}
+
+/// 检查配置文件权限是否过于开放（仅 Unix）
+///
+/// 如果配置文件包含 API Key 等敏感信息，权限应为 600（仅所有者可读写）。
+/// 当 group 或 other 有读写权限时发出警告。
+#[allow(unused_variables)]
+fn check_config_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            let mode = metadata.permissions().mode();
+            if mode & 0o077 != 0 {
+                warn!(
+                    "配置文件权限过于开放 ({:o})，建议设置为 600 以保护 API Key 等敏感信息",
+                    mode & 0o777
+                );
+            }
+        }
+    }
 }
 
 /// 按优先级查找配置文件
@@ -279,6 +334,9 @@ impl CnCoderConfig {
 
     /// 从指定文件路径加载配置
     pub fn load_from_file(path: &Path) -> Result<Self, ConfigError> {
+        // 检查配置文件权限（仅 Unix，保护 API Key 等敏感信息）
+        check_config_permissions(path);
+
         let content = fs::read_to_string(path)
             .map_err(|e| ConfigError::IoError(e.to_string()))?;
         let config: CnCoderConfig = toml::from_str(&content)
@@ -331,23 +389,15 @@ impl CnCoderConfig {
         Ok(())
     }
 
-    /// 获取指定提供商的 API Key
+    /// 获取指定提供商的 API Key（安全解析）
     ///
-    /// 查找顺序：
-    /// 1. 配置文件中的 api_keys 字段
-    /// 2. 环境变量（如 OPENAI_API_KEY, ANTHROPIC_API_KEY 等）
+    /// 查找优先级：
+    /// 1. 环境变量（如 OPENAI_API_KEY, ANTHROPIC_API_KEY 等）——最安全
+    /// 2. 配置文件中的 api_keys 字段——不推荐，有泄露风险
     pub fn get_api_key(&self, provider: &str) -> Option<String> {
         let provider_lower = provider.to_lowercase();
 
-        // 1. 从配置文件查找
-        if let Some(key) = self.api_keys.get(&provider_lower) {
-            if !key.is_empty() {
-                debug!("从配置文件获取 {} 的 API Key", provider);
-                return Some(key.clone());
-            }
-        }
-
-        // 2. 从环境变量查找
+        // 1. 从环境变量查找（优先，最安全）
         for (name, env_key) in PROVIDER_ENV_KEYS {
             if *name == provider_lower {
                 if let Ok(key) = env::var(env_key) {
@@ -359,12 +409,20 @@ impl CnCoderConfig {
             }
         }
 
-        // 3. 尝试通用环境变量格式：{PROVIDER}_API_KEY
+        // 尝试通用环境变量格式：{PROVIDER}_API_KEY
         let env_key = format!("{}_API_KEY", provider_lower);
         if let Ok(key) = env::var(&env_key) {
             if !key.is_empty() {
                 debug!("从环境变量 {} 获取 {} 的 API Key", env_key, provider);
                 return Some(key);
+            }
+        }
+
+        // 2. 从配置文件查找（不推荐，有泄露风险）
+        if let Some(key) = self.api_keys.get(&provider_lower) {
+            if !key.is_empty() {
+                warn!("从配置文件获取 {} 的 API Key（建议改用环境变量，更安全）", provider);
+                return Some(key.clone());
             }
         }
 
@@ -487,9 +545,16 @@ network_enabled = true
 # 是否严格模式（所有操作需显式授权）
 strict_mode = false
 
+[server]
+# 监听地址
+host = "127.0.0.1"
+# 监听端口
+port = 9876
+
 [api_keys]
-# API Key 配置（建议使用环境变量而非明文存储）
-# 环境变量优先级高于此处的配置
+# API Key 配置（优先使用环境变量，更安全）
+# 推荐方式: 设置环境变量 OPENAI_API_KEY、ANTHROPIC_API_KEY 等
+# 备用方式: 在下方直接填写（不推荐，有泄露风险）
 # openai = "sk-..."
 # anthropic = "sk-ant-..."
 # deepseek = "sk-..."
@@ -752,10 +817,10 @@ pub enum OutputStyle {
 impl std::fmt::Display for OutputStyle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OutputStyle::Default => write!(f, "default"),
-            OutputStyle::Explanatory => write!(f, "explanatory"),
-            OutputStyle::Learning => write!(f, "learning"),
-            OutputStyle::Custom { instructions } => write!(f, "custom: {}", instructions),
+            OutputStyle::Default => write!(f, "默认"),
+            OutputStyle::Explanatory => write!(f, "解释性"),
+            OutputStyle::Learning => write!(f, "学习"),
+            OutputStyle::Custom { instructions } => write!(f, "自定义({})", instructions),
         }
     }
 }

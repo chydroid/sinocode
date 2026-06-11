@@ -12,6 +12,7 @@
 use clap::{Parser, Subcommand};
 use cncoder_core::checkpoint::CheckpointManager;
 use cncoder_core::config::CnCoderConfig;
+use cncoder_core::config::OutputStyle;
 use cncoder_core::convert::tool_to_definition;
 use cncoder_core::dreaming::{DreamingConfig, DreamingEngine};
 use cncoder_core::session_store::SessionStore;
@@ -200,39 +201,6 @@ pub enum SessionAction {
     Delete { id: String },
     /// 导出会话
     Export { id: String, format: Option<String> },
-}
-
-// =============================================================================
-// 输出风格
-// =============================================================================
-
-/// 输出风格
-///
-/// 控制模型回复的呈现方式。
-#[derive(Debug, Clone, PartialEq)]
-pub enum OutputStyle {
-    /// 默认风格
-    Default,
-    /// 解释性风格（附带详细解释）
-    Explanatory,
-    /// 学习风格（附带知识点说明）
-    Learning,
-    /// 自定义风格
-    Custom {
-        /// 自定义指令
-        instructions: String,
-    },
-}
-
-impl std::fmt::Display for OutputStyle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            OutputStyle::Default => write!(f, "默认"),
-            OutputStyle::Explanatory => write!(f, "解释性"),
-            OutputStyle::Learning => write!(f, "学习"),
-            OutputStyle::Custom { instructions } => write!(f, "自定义({})", instructions),
-        }
-    }
 }
 
 // =============================================================================

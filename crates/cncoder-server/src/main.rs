@@ -126,6 +126,9 @@ async fn main() -> anyhow::Result<()> {
     // 从环境变量读取服务器 API Key（可选，设置后启用认证）
     let server_api_key = std::env::var("CNCODER_SERVER_API_KEY").ok();
 
+    // 在 config 被 move 之前提取服务器监听地址
+    let server_addr = format!("{}:{}", config.server.host, config.server.port);
+
     let app_state = AppState {
         config: Arc::new(RwLock::new(config)),
         session_store: Arc::new(session_store),
@@ -146,10 +149,9 @@ async fn main() -> anyhow::Result<()> {
     let app = create_app(app_state);
 
     // ── 启动服务 ──
-    let addr = "127.0.0.1:9876";
-    tracing::info!("服务器监听: http://{}", addr);
+    tracing::info!("服务器监听: http://{}", server_addr);
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = tokio::net::TcpListener::bind(server_addr).await?;
     axum::serve(listener, app).await?;
 
     Ok(())
@@ -222,7 +224,7 @@ fn create_app(state: AppState) -> Router {
         // 文件操作
         .route(
             "/api/files/tree",
-            get(handlers::files::get_file_tree),
+            get(handlers::files::get_file_tree).post(handlers::files::get_file_tree_post),
         )
         .route("/api/files/read", get(handlers::files::read_file))
         .route("/api/files/write", post(handlers::files::write_file))

@@ -20,7 +20,7 @@ pub async fn get_config(
 
     // 返回配置时隐藏 API Key 的值
     let mut config_value = serde_json::to_value(&*config)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(|e| ApiError::config_load_failed(e.to_string()))?;
 
     drop(config);
 

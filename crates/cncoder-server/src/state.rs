@@ -28,10 +28,8 @@ pub struct AppState {
     /// 工具执行器
     pub executor: Arc<ToolExecutor>,
     /// 插件运行时
-    #[allow(dead_code)]
     pub plugin_runtime: Arc<RwLock<PluginRuntime>>,
     /// 沙箱守卫
-    #[allow(dead_code)]
     pub sandbox_guard: Arc<RwLock<SandboxGuard>>,
     /// 服务器 API Key（可选，配置后启用 Bearer Token 认证）
     pub server_api_key: Option<String>,

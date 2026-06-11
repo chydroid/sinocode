@@ -35,7 +35,7 @@ pub use agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentLoopState, AgentOut
 pub use checkpoint::{
     Checkpoint, CheckpointManager, CheckpointMeta, CheckpointTrigger, FileSnapshot, RewindResult,
 };
-pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig};
+pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig, ServerConfig};
 pub use context::{CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget, load_project_instructions};
 pub use convert::{tool_to_definition, mcp_tool_to_definition};
 pub use dreaming::{DreamingConfig, DreamingEngine, DreamMemory, PatternType};

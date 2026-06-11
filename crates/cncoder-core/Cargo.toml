@@ -45,3 +45,10 @@ cncoder-plugins = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 pretty_assertions = { workspace = true }
 tempfile = "3"
+
+# =============================================================================
+# 集成测试配置
+# =============================================================================
+[[test]]
+name = "integration"
+path = "tests/integration/mod.rs"

@@ -198,9 +198,7 @@ struct JsonRpcNotification {
 /// JSON-RPC 2.0 响应
 #[derive(Debug, Deserialize)]
 struct JsonRpcResponse {
-    #[allow(dead_code)]
     jsonrpc: String,
-    #[allow(dead_code)]
     id: Option<u64>,
     result: Option<serde_json::Value>,
     error: Option<JsonRpcError>,
@@ -209,10 +207,8 @@ struct JsonRpcResponse {
 /// JSON-RPC 2.0 错误
 #[derive(Debug, Deserialize)]
 struct JsonRpcError {
-    #[allow(dead_code)]
     code: i64,
     message: String,
-    #[allow(dead_code)]
     data: Option<serde_json::Value>,
 }
 
@@ -495,15 +491,40 @@ impl StdioMcpClient {
                         "解析 MCP 服务器响应失败: {} (原始内容: {:?})", e, line.trim()
                     )))?;
 
+                // 验证 JSON-RPC 版本
+                if response.jsonrpc != "2.0" {
+                    tracing::warn!(
+                        "MCP 服务器返回非 2.0 版本的 JSON-RPC 响应: {}",
+                        response.jsonrpc
+                    );
+                }
+
                 break response;
             }
         };
 
         // 检查是否有错误
         if let Some(error) = response.error {
+            // 使用错误码和附加数据构造更详细的错误消息
+            let mut error_msg = format!("MCP 服务器返回错误 (code={}", error.code);
+            if let Some(ref data) = error.data {
+                error_msg.push_str(&format!(", data={}", data));
+            }
+            error_msg.push_str(&format!("): {}", error.message));
+
+            // 验证响应 ID 与请求 ID 匹配
+            if let Some(resp_id) = response.id {
+                if resp_id != id {
+                    tracing::warn!(
+                        "MCP 响应 ID 不匹配: 请求 id={}, 响应 id={}",
+                        id, resp_id
+                    );
+                }
+            }
+
             return Err(ToolError::ExecutionFailed {
                 tool: method.to_string(),
-                message: format!("MCP 服务器返回错误: {}", error.message),
+                message: error_msg,
             });
         }
 

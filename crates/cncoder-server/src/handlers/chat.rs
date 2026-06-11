@@ -49,6 +49,8 @@ pub async fn chat(
     // 在后台启动推理任务
     let router = state.router.clone();
     let executor = state.executor.clone();
+    let sandbox_guard = state.sandbox_guard.clone();
+    let plugin_runtime = state.plugin_runtime.clone();
     let session_store = state.session_store.clone();
     let session_id_clone = session_id.clone();
     let user_message = req.message.clone();
@@ -61,6 +63,27 @@ pub async fn chat(
         };
 
         if let Some(provider) = provider {
+            // 执行插件 pre-chat hook
+            {
+                let runtime = plugin_runtime.read().await;
+                let mut context = cncoder_plugins::hooks::HookContext::new(
+                    cncoder_plugins::hooks::HookEvent::UserPromptSubmit,
+                );
+                context.user_input = Some(user_message.clone());
+                let hook_results = runtime.execute_hooks(
+                    cncoder_plugins::hooks::HookEvent::UserPromptSubmit,
+                    &context,
+                ).await;
+                if !runtime.should_proceed(&hook_results) {
+                    let _ = tx
+                        .send(SseEvent::Error {
+                            message: "插件 Hook 拒绝了此次对话".to_string(),
+                        })
+                        .await;
+                    return;
+                }
+            }
+
             // 工具调用循环
             let mut messages = messages.clone();
             let mut iterations = 0;
@@ -90,7 +113,7 @@ pub async fn chat(
                     Err(e) => {
                         let _ = tx
                             .send(SseEvent::Error {
-                                message: format!("推理失败: {}", e),
+                                message: ApiError::chat_failed(e.to_string()).message,
                             })
                             .await;
                         break;
@@ -139,6 +162,31 @@ pub async fn chat(
                             arguments: tc.function.arguments.clone(),
                         })
                         .await;
+
+                    // 沙箱权限检查
+                    {
+                        let guard = sandbox_guard.read().await;
+                        let check = guard.permissions().check_command(&tc.function.name);
+                        if !check.is_allowed() {
+                            let deny_reason = match &check {
+                                cncoder_sandbox::permission::ApprovalResult::Denied { reason } => reason.clone(),
+                                _ => "操作被拒绝".to_string(),
+                            };
+                            let _ = tx
+                                .send(SseEvent::ToolResult {
+                                    call_id: tc.id.clone(),
+                                    tool_name: tc.function.name.clone(),
+                                    success: false,
+                                    content: format!("沙箱策略拒绝: {}", deny_reason),
+                                })
+                                .await;
+                            messages.push(cncoder_models::types::ChatMessage::tool_result(
+                                &tc.id,
+                                &format!("沙箱策略拒绝: {}", deny_reason),
+                            ));
+                            continue;
+                        }
+                    }
 
                     // 执行工具
                     let args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
@@ -190,7 +238,7 @@ pub async fn chat(
         } else {
             let _ = tx
                 .send(SseEvent::Error {
-                    message: format!("提供商 {} 未注册", provider_name),
+                    message: ApiError::no_provider().message,
                 })
                 .await;
         }

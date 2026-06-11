@@ -6,7 +6,7 @@
 
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::types::{EditFileRequest, FileTreeNode, ReadFileResponse, WriteFileRequest};
+use crate::types::{EditFileRequest, FileTreeRequest, FileTreeNode, ReadFileResponse, WriteFileRequest};
 use axum::extract::{Query, State};
 use axum::Json;
 use serde::Deserialize;
@@ -103,6 +103,39 @@ pub async fn get_file_tree(
 
     if !root.exists() {
         return Err(ApiError::file_not_found(&root_path));
+    }
+
+    let tree = build_file_tree(root, max_depth, 0)?;
+
+    Ok(Json(tree))
+}
+
+/// 获取文件树（POST，使用 FileTreeRequest 请求体）
+///
+/// POST /api/files/tree
+pub async fn get_file_tree_post(
+    State(state): State<AppState>,
+    Json(req): Json<FileTreeRequest>,
+) -> Result<Json<FileTreeNode>, ApiError> {
+    let config = state.config.read().await;
+    let root_path = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
+    drop(config);
+
+    let max_depth = req.depth.unwrap_or(3);
+    let root = Path::new(&req.path);
+
+    if !root.exists() {
+        return Err(ApiError::file_not_found(&req.path));
+    }
+
+    // 验证路径在项目根目录内
+    let project_root = Path::new(&root_path);
+    let normalized = normalize_path(&project_root.join(root));
+    if !normalized.starts_with(project_root) {
+        return Err(ApiError::bad_request(format!(
+            "路径逃逸出项目根目录: {}",
+            req.path
+        )));
     }
 
     let tree = build_file_tree(root, max_depth, 0)?;

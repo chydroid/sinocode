@@ -159,12 +159,29 @@ struct PluginInfo {
     enabled: bool,
 }
 
-/// 终端输出事件（PTY 模式预留）
+/// 终端输出事件（PTY 模式）
 #[derive(Serialize, Clone)]
-#[allow(dead_code)]
 struct TerminalOutput {
     data: String,
     stream: String,
+}
+
+impl TerminalOutput {
+    /// 创建标准输出事件
+    fn stdout(data: String) -> Self {
+        Self {
+            data,
+            stream: "stdout".to_string(),
+        }
+    }
+
+    /// 创建标准错误输出事件
+    fn stderr(data: String) -> Self {
+        Self {
+            data,
+            stream: "stderr".to_string(),
+        }
+    }
 }
 
 /// 仪表盘统计
@@ -308,7 +325,6 @@ impl AppState {
     }
 
     /// 获取工具定义列表（用于 AgentLoop）
-    #[allow(dead_code)]
     fn get_tool_definitions(&self) -> Vec<ToolDefinition> {
         self.executor
             .registry()
@@ -317,6 +333,26 @@ impl AppState {
             .map(|t| tool_to_definition(t))
             .collect()
     }
+}
+
+// =============================================================================
+// Tauri Commands - 工具定义
+// =============================================================================
+
+/// 获取工具定义列表
+///
+/// 返回所有可用工具的 JSON Schema 定义，供前端展示工具详情或构建自定义 AgentLoop。
+#[tauri::command]
+fn get_tool_definitions(state: tauri::State<'_, Arc<AppState>>) -> Vec<ToolInfo> {
+    let definitions = state.get_tool_definitions();
+    definitions
+        .into_iter()
+        .map(|def| ToolInfo {
+            name: def.function.name,
+            description: def.function.description,
+            parameters: def.function.parameters,
+        })
+        .collect()
 }
 
 // =============================================================================
@@ -1335,15 +1371,19 @@ async fn execute_terminal_command(
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
+    // 使用 TerminalOutput 构造结构化的输出事件
+    let term_stdout = TerminalOutput::stdout(stdout.to_string());
+    let term_stderr = TerminalOutput::stderr(stderr.to_string());
+
     let mut result = String::new();
-    if !stdout.is_empty() {
-        result.push_str(&stdout);
+    if !term_stdout.data.is_empty() {
+        result.push_str(&term_stdout.data);
     }
-    if !stderr.is_empty() {
+    if !term_stderr.data.is_empty() {
         if !result.is_empty() {
             result.push('\n');
         }
-        result.push_str(&stderr);
+        result.push_str(&format!("[{}] {}", term_stderr.stream, term_stderr.data));
     }
 
     if result.is_empty() {
@@ -1431,6 +1471,7 @@ pub fn run() {
             // 工具
             list_tools,
             execute_tool,
+            get_tool_definitions,
             // 审批
             submit_approval,
             // 扩展思考

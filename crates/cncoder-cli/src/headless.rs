@@ -36,7 +36,6 @@ pub struct HeadlessConfig {
     /// 指定模型
     pub model: Option<String>,
     /// 努力级别
-    #[allow(dead_code)]
     pub effort: AgentEffortLevel,
 }
 
@@ -148,6 +147,21 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
     let mut final_output = String::new();
     let mut success = true;
 
+    // 获取模型最大输出 Token 数
+    let max_output_tokens = router
+        .get_provider(router.default_provider_name().unwrap_or(""))
+        .map(|p| p.max_output_tokens())
+        .unwrap_or(4096);
+
+    // 根据努力级别调整推理参数
+    let effort_max_tokens = match config.effort {
+        AgentEffortLevel::Fast => max_output_tokens / 2,
+        AgentEffortLevel::Normal => max_output_tokens,
+        AgentEffortLevel::High => max_output_tokens,
+        AgentEffortLevel::Ultra => max_output_tokens,
+    };
+    let skip_review = config.effort.skip_review();
+
     for i in 0..config.max_iterations {
         iterations = i + 1;
 
@@ -156,11 +170,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         if !tools.is_empty() {
             request = request.with_tools(tools.clone());
         }
-        let max_tokens = router
-            .get_provider(router.default_provider_name().unwrap_or(""))
-            .map(|p| p.max_output_tokens())
-            .unwrap_or(4096);
-        request = request.with_max_tokens(max_tokens);
+        request = request.with_max_tokens(effort_max_tokens);
 
         // 推理
         let (content, tool_calls) = match try_stream_inference(&router, &config.prompt, request)
@@ -226,10 +236,11 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
 
                     if config.output_format != OutputFormat::Quiet {
                         eprintln!(
-                            "[工具] {} - {} ({}ms)",
+                            "[工具] {} - {} ({}ms){}",
                             tool_name,
                             if exec_result.success { "成功" } else { "失败" },
-                            exec_result.duration_ms
+                            exec_result.duration_ms,
+                            if skip_review { " [快速模式: 跳过审查]" } else { "" }
                         );
                     }
 

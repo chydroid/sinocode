@@ -55,8 +55,7 @@ enum AppEvent {
     },
     /// 流式输出结束
     StreamDone,
-    /// 流式输出错误（预留）
-    #[allow(dead_code)]
+    /// 流式输出错误
     StreamError(String),
     /// 工具调用开始
     ToolCallStart { name: String, args: String },
@@ -844,6 +843,7 @@ async fn try_stream_inference(
             }
             Err(e) => {
                 tracing::warn!("流式响应块错误: {}", e);
+                let _ = tx.send(AppEvent::StreamError(e.to_string()));
             }
         }
     }

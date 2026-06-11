@@ -106,7 +106,6 @@ const WINDOWS_DANGEROUS_COMMANDS: &[&str] = &[
 /// 权限管理器
 pub struct PermissionManager {
     config: SandboxConfig,
-    #[allow(dead_code)]
     permissions: Vec<Permission>,
 }
 
@@ -120,6 +119,15 @@ impl PermissionManager {
 
     /// 检查操作是否被允许，返回审批结果
     pub fn check_operation(&self, request: &OperationRequest) -> ApprovalResult {
+        // 先检查权限列表中是否有显式拒绝的权限
+        for perm in &self.permissions {
+            if !perm.granted && perm.name == format!("{:?}", request.operation) {
+                return ApprovalResult::Denied {
+                    reason: format!("权限 '{}' 未授予: {}", perm.name, perm.description),
+                };
+            }
+        }
+
         match request.operation {
             OperationType::FileRead => self.check_file_path(&request.target, false),
             OperationType::FileWrite => self.check_file_path(&request.target, true),

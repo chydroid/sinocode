@@ -210,7 +210,6 @@ pub struct ExecuteToolResponse {
 // =============================================================================
 
 /// 文件树请求
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileTreeRequest {
     /// 根目录路径

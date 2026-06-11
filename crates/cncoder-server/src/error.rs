@@ -41,7 +41,6 @@ impl ApiError {
     // ── 配置相关错误 ──
 
     /// 配置加载失败
-    #[allow(dead_code)]
     pub fn config_load_failed(msg: impl Into<String>) -> Self {
         Self::new("CONFIG_LOAD_FAILED", msg)
     }
@@ -59,7 +58,6 @@ impl ApiError {
     // ── 模型相关错误 ──
 
     /// 没有可用的模型提供商
-    #[allow(dead_code)]
     pub fn no_provider() -> Self {
         Self::new("NO_PROVIDER", "没有可用的模型提供商")
     }
@@ -116,7 +114,6 @@ impl ApiError {
     }
 
     /// 对话失败
-    #[allow(dead_code)]
     pub fn chat_failed(msg: impl Into<String>) -> Self {
         Self::new("CHAT_FAILED", msg)
     }
