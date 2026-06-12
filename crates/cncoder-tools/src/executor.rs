@@ -103,47 +103,75 @@ impl ToolExecutor {
     ) -> ToolResult<ToolExecutionResult> {
         let start = Instant::now();
 
-        // MCP 工具特殊处理：以 mcp__ 开头的工具名走 MCP 执行路径
-        if tool_name.starts_with("mcp__") {
-            let result = self.execute_mcp_tool(tool_name, args).await?;
-            let duration = start.elapsed().as_millis() as u64;
-            return Ok(result.with_duration(duration));
+        // 1. 查找工具（MCP 工具不在 registry 中，但 mcp__ 前缀的工具名需要特殊处理）
+        let is_mcp_tool = tool_name.starts_with("mcp__");
+
+        // 2. Plan Mode 检查：对所有工具生效（包括 MCP 工具）
+        if self.context.plan_mode {
+            // MCP 工具默认视为高风险（可能产生副作用）
+            if is_mcp_tool {
+                return Err(ToolError::PermissionDenied(format!(
+                    "Plan Mode 下不允许执行 MCP 工具 '{}'（MCP 工具默认视为高风险）",
+                    tool_name
+                )));
+            }
+            // 非 MCP 工具：检查风险等级
+            let tool = self.registry.get(tool_name);
+            if let Some(tool) = tool {
+                if tool.risk_level > RiskLevel::Low {
+                    return Err(ToolError::PermissionDenied(format!(
+                        "Plan Mode 下不允许执行 '{}'（风险等级: {:?}）",
+                        tool_name, tool.risk_level
+                    )));
+                }
+            }
         }
 
-        // 1. 查找工具
-        let tool = self
-            .registry
-            .get(tool_name)
-            .ok_or_else(|| ToolError::ToolNotFound(tool_name.to_string()))?;
+        // 3. 风险等级检查（对所有工具生效）
+        if !is_mcp_tool {
+            let tool = self
+                .registry
+                .get(tool_name)
+                .ok_or_else(|| ToolError::ToolNotFound(tool_name.to_string()))?;
 
-        // 2. Plan Mode 检查：只允许只读操作
-        if self.context.plan_mode && tool.risk_level > RiskLevel::Low {
-            return Err(ToolError::PermissionDenied(format!(
-                "Plan Mode 下不允许执行 '{}'（风险等级: {:?}）",
-                tool_name, tool.risk_level
-            )));
+            if tool.requires_approval && !self.context.skip_approval {
+                return Err(ToolError::RequiresApproval(format!(
+                    "工具 '{}' 需要审批才能执行",
+                    tool_name
+                )));
+            }
         }
 
-        // 3. 风险等级检查
-        if tool.requires_approval && !self.context.skip_approval {
-            return Err(ToolError::RequiresApproval(format!(
-                "工具 '{}' 需要审批才能执行",
-                tool_name
-            )));
-        }
-
-        tracing::debug!("执行工具: {} (参数: {})", tool_name, args);
-
-        // 4. 写操作前自动创建检查点
-        if Self::is_write_operation(tool_name) {
+        // 4. 写操作前自动创建检查点（对所有写操作生效）
+        if is_mcp_tool || Self::is_write_operation(tool_name) {
             if let Some(ref callback) = self.context.checkpoint_callback {
-                let affected_files = Self::extract_affected_files(tool_name, args);
+                let affected_files = if is_mcp_tool {
+                    // MCP 工具可能影响任何文件，无法确定具体文件
+                    Vec::new()
+                } else {
+                    Self::extract_affected_files(tool_name, args)
+                };
                 let description = format!("自动检查点: {} 执行前", tool_name);
                 callback.create_checkpoint_before_write(&description, affected_files).await;
             }
         }
 
-        // 5. 分发执行工具
+        // 5. MCP 工具走 MCP 执行路径
+        if is_mcp_tool {
+            let result = self.execute_mcp_tool(tool_name, args).await?;
+            let duration = start.elapsed().as_millis() as u64;
+            return Ok(result.with_duration(duration));
+        }
+
+        // 6. 非 MCP 工具：查找工具定义并执行
+        let _tool = self
+            .registry
+            .get(tool_name)
+            .ok_or_else(|| ToolError::ToolNotFound(tool_name.to_string()))?;
+
+        tracing::debug!("执行工具: {} (参数: {})", tool_name, args);
+
+        // 7. 分发执行工具
         let result = match_tool_and_execute(tool_name, args, &self.context).await?;
 
         let duration = start.elapsed().as_millis() as u64;
@@ -266,12 +294,24 @@ impl ToolExecutor {
                 if client.server_name() != server_name {
                     continue;
                 }
-                match client.call_tool(actual_tool_name, args.clone()).await {
-                    Ok(result) => return Ok(result),
-                    Err(e) => {
+                // MCP 工具调用加 60 秒超时，防止服务器无响应时无限阻塞
+                let call_result = tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    client.call_tool(actual_tool_name, args.clone()),
+                ).await;
+
+                match call_result {
+                    Ok(Ok(result)) => return Ok(result),
+                    Ok(Err(e)) => {
                         return Err(ToolError::ExecutionFailed {
                             tool: tool_name.to_string(),
                             message: format!("MCP 工具调用失败 (服务器: '{}', 工具: '{}'): {}", server_name, actual_tool_name, e),
+                        });
+                    }
+                    Err(_) => {
+                        return Err(ToolError::ExecutionFailed {
+                            tool: tool_name.to_string(),
+                            message: format!("MCP 工具调用超时 (60秒) (服务器: '{}', 工具: '{}')", server_name, actual_tool_name),
                         });
                     }
                 }
@@ -901,10 +941,11 @@ fn map_fuzzy_pos_to_original(
     let mut orig_idx = 0;
     let mut norm_idx = 0;
     let orig_chars: Vec<char> = original.chars().collect();
+    let norm_chars: Vec<char> = normalized.chars().collect();  // 预收集为 Vec<char>，避免 O(n^2)
 
-    while orig_idx < orig_chars.len() && norm_idx < normalized.len() {
+    while orig_idx < orig_chars.len() && norm_idx < norm_chars.len() {
         let orig_ch = orig_chars[orig_idx];
-        let norm_ch = normalized.chars().nth(norm_idx);
+        let norm_ch = norm_chars.get(norm_idx).copied();
 
         if orig_ch == '\n' {
             // 原始内容中的换行，检查规范化内容是否也是换行
@@ -1480,13 +1521,14 @@ async fn execute_run_command_streaming(
         }
     }).await;
 
-    // 等待进程退出
-    let exit_status = child.wait().await.ok();
-    let exit_code = exit_status.and_then(|s| s.code()).unwrap_or(-1);
-
+    // 超时时先 kill 进程，再等待退出（最多 3 秒）
     if read_result.is_err() {
-        // 超时，kill 进程
         let _ = child.start_kill();
+        // 等待进程退出，最多 3 秒，避免无限阻塞
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            child.wait(),
+        ).await;
 
         let stdout_truncated = truncate_output(&stdout_content, 25000);
         let stderr_truncated = truncate_output(&stderr_content, 10000);
@@ -1499,6 +1541,26 @@ async fn execute_run_command_streaming(
             ),
         ));
     }
+
+    // 正常等待进程退出，加超时防止守护进程等场景无限阻塞
+    let exit_status = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        child.wait(),
+    ).await;
+
+    let exit_code = match exit_status {
+        Ok(Ok(status)) => status.code().unwrap_or(-1),
+        Ok(Err(_)) => -1,
+        Err(_) => {
+            // 等待超时，强制 kill
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                child.wait(),
+            ).await;
+            -1
+        }
+    };
 
     // 截断输出
     let stdout_truncated = truncate_output(&stdout_content, 50000);
@@ -1532,23 +1594,21 @@ async fn execute_task(
     args: &serde_json::Value,
     _context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let description = get_string_arg(args, "description").map_err(|_| ToolError::InvalidArguments {
+    // 验证必需参数是否存在（即使占位实现也需要验证参数）
+    let _description = get_string_arg(args, "description").map_err(|_| ToolError::InvalidArguments {
         tool: "task".to_string(),
         message: "缺少必需参数 description".to_string(),
     })?;
-    let prompt = get_string_arg(args, "prompt").map_err(|_| ToolError::InvalidArguments {
+    let _prompt = get_string_arg(args, "prompt").map_err(|_| ToolError::InvalidArguments {
         tool: "task".to_string(),
         message: "缺少必需参数 prompt".to_string(),
     })?;
-    let agent_type = get_optional_string_arg(args, "agent_type").unwrap_or("general");
+    let _agent_type = get_optional_string_arg(args, "agent_type").unwrap_or("general");
 
-    // 占位实现：返回提示信息，实际执行由 cncoder-core 的 AgentLoop 拦截处理
-    Ok(ToolExecutionResult::success(
+    // 占位实现：返回失败信息，实际执行由 cncoder-core 的 AgentLoop 拦截处理
+    Ok(ToolExecutionResult::failure(
         "task",
-        format!(
-            "子代理任务已接收 [type={}]: {} - {}",
-            agent_type, description, prompt
-        ),
+        "子代理管理器未初始化，task 工具不可用。请在配置中启用子代理功能。".to_string(),
     ))
 }
 

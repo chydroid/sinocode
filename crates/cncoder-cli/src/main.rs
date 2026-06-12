@@ -737,7 +737,7 @@ impl ReplSession {
                 AgentStreamEvent::CommandOutput { stream_type, line } => {
                     // 流式命令输出：stdout 正常显示，stderr 用黄色提示
                     if stream_type == "stderr" {
-                        print!("\x1b[33m{}\x1b[0m\n", line);
+                        println!("\x1b[33m{}\x1b[0m", line);
                     } else {
                         println!("{}", line);
                     }

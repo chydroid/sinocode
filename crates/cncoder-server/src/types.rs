@@ -141,6 +141,14 @@ pub enum SseEvent {
     /// 错误
     #[serde(rename = "error")]
     Error { message: String },
+    /// 命令输出流式事件
+    #[serde(rename = "command_output")]
+    CommandOutput {
+        /// 输出类型：stdout 或 stderr
+        stream_type: String,
+        /// 输出行内容
+        line: String,
+    },
 }
 
 // =============================================================================

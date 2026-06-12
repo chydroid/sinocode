@@ -182,7 +182,7 @@ pub async fn chat(
                                 .await;
                             messages.push(cncoder_models::types::ChatMessage::tool_result(
                                 &tc.id,
-                                &format!("沙箱策略拒绝: {}", deny_reason),
+                                format!("沙箱策略拒绝: {}", deny_reason),
                             ));
                             continue;
                         }
@@ -258,6 +258,7 @@ pub async fn chat(
             SseEvent::ToolResult { .. } => "tool_result",
             SseEvent::Done { .. } => "done",
             SseEvent::Error { .. } => "error",
+            SseEvent::CommandOutput { .. } => "command_output",
         };
         Ok(Event::default().event(event_type).data(data))
     });

@@ -591,6 +591,9 @@ impl ModelProvider for OpenAiProvider {
             body["temperature"] = serde_json::json!(temperature);
         }
 
+        // 添加 stream_options 以获取 usage 信息（OpenAI 需要此参数才会在最后一个 chunk 返回 usage）
+        body["stream_options"] = serde_json::json!({"include_usage": true});
+
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(300), // 流式推理 5 分钟超时
             request_with_retry(
