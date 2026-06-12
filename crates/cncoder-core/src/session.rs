@@ -234,7 +234,7 @@ impl Session {
             agent_loop: AgentLoop::new(agent_config, provider, executor),
             context: ContextManager::new(
                 TokenBudget::new(context_window),
-                (context_window as f64 * 0.75) as usize,
+                context_window * 3 / 4,
             ),
             title: None,
             messages: Vec::new(),
@@ -460,7 +460,7 @@ impl Session {
             agent_loop: AgentLoop::new(agent_config, provider, executor),
             context: ContextManager::new(
                 TokenBudget::new(context_window),
-                (context_window as f64 * 0.75) as usize,
+                context_window * 3 / 4,
             ),
             title: data.title,
             messages: data.messages,

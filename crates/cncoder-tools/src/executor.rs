@@ -378,6 +378,74 @@ fn truncate_str_preview(s: &str, max_chars: usize) -> String {
 }
 
 // =============================================================================
+// 常见忽略目录（.gitignore 感知）
+// =============================================================================
+
+/// 常见的应忽略的目录
+///
+/// 搜索工具遍历目录时跳过这些目录，避免搜索
+/// node_modules、target 等大型依赖目录。
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "__pycache__",
+    ".vscode",
+    ".idea",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    "vendor",
+    ".cache",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".terraform",
+    "venv",
+    ".venv",
+    "env",
+    ".env",
+    "coverage",
+    ".coverage",
+];
+
+/// 判断目录名是否应被跳过
+fn should_skip_dir(name: &str) -> bool {
+    IGNORED_DIRS.contains(&name)
+}
+
+/// 判断文件路径是否位于忽略目录中
+///
+/// 检查路径的各个组件，如果任一组件在忽略列表中则返回 true。
+fn should_skip_path(path: &Path) -> bool {
+    path.components().any(|comp| {
+        if let std::path::Component::Normal(os_str) = comp {
+            os_str.to_str().map(should_skip_dir).unwrap_or(false)
+        } else {
+            false
+        }
+    })
+}
+
+// =============================================================================
+// ripgrep 检测与集成
+// =============================================================================
+
+/// 检查系统是否安装了 ripgrep
+///
+/// 优先使用系统安装的 rg 进行搜索，性能远超逐文件读取匹配。
+fn has_ripgrep() -> bool {
+    std::process::Command::new("rg")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+// =============================================================================
 // 内置工具执行函数
 // =============================================================================
 
@@ -671,7 +739,8 @@ async fn execute_search_files(
 /// 执行 search_content：搜索文件内容
 ///
 /// 参数: pattern (必须), path (可选), glob (可选)
-/// 递归搜索目录中的文件内容，支持简单字符串匹配
+/// 递归搜索目录中的文件内容，支持简单字符串匹配。
+/// 优先使用系统安装的 ripgrep (rg)，不可用时降级为逐文件匹配。
 async fn execute_search_content(
     args: &serde_json::Value,
     context: &ToolContext,
@@ -686,6 +755,69 @@ async fn execute_search_content(
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
 
+    // 优先使用 ripgrep
+    if has_ripgrep() {
+        return execute_search_content_with_ripgrep(pattern, &search_dir, args).await;
+    }
+
+    // 降级为逐文件匹配
+    execute_search_content_fallback(pattern, &search_dir, args, context).await
+}
+
+/// 使用 ripgrep 执行纯字符串搜索
+async fn execute_search_content_with_ripgrep(
+    pattern: &str,
+    search_dir: &Path,
+    args: &serde_json::Value,
+) -> ToolResult<ToolExecutionResult> {
+    let file_glob = get_optional_string_arg(args, "glob");
+
+    let mut cmd = tokio::process::Command::new("rg");
+    cmd.arg("--line-number")
+       .arg("--color=never")
+       .arg("--max-count=50")      // 每个文件最多 50 条匹配
+       .arg("--max-filesize=10M")   // 跳过大文件
+       .arg("--fixed-strings")      // 纯字符串搜索，非正则
+       .arg("-e")
+       .arg(pattern);
+
+    // 如果指定了 glob 过滤，添加文件类型过滤
+    if let Some(glob_pattern) = file_glob {
+        // rg 的 --glob 参数不支持 **/* 格式，需要转换
+        // 只在 glob 模式不是 **/* 时添加过滤
+        if glob_pattern != "**/*" && !glob_pattern.is_empty() {
+            cmd.arg("--glob").arg(glob_pattern);
+        }
+    }
+
+    cmd.arg(search_dir);
+
+    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "search_content".to_string(),
+        message: format!("执行 ripgrep 失败: {}", e),
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    let result = if stdout.is_empty() {
+        format!("未找到包含 '{}' 的内容", pattern)
+    } else {
+        // 限制输出行数
+        let lines: Vec<&str> = stdout.lines().take(100).collect();
+        let count = lines.len();
+        format!("找到匹配内容 (显示前 {} 行):\n{}", count, lines.join("\n"))
+    };
+
+    Ok(ToolExecutionResult::success("search_content", truncate_output(&result, 50000)))
+}
+
+/// 降级方案：逐文件读取匹配（无 ripgrep 时使用）
+async fn execute_search_content_fallback(
+    pattern: &str,
+    search_dir: &Path,
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
     let file_glob = get_optional_string_arg(args, "glob").unwrap_or("**/*");
 
     // 构建 glob 模式用于筛选文件
@@ -711,6 +843,11 @@ async fn execute_search_content(
 
                 // 只搜索文件，跳过目录
                 if !entry.is_file() {
+                    continue;
+                }
+
+                // 跳过忽略目录中的文件
+                if should_skip_path(&entry) {
                     continue;
                 }
 
@@ -1637,6 +1774,7 @@ async fn execute_git_branch(
 /// 执行 grep_search：正则搜索文件内容
 ///
 /// 参数: pattern (必须), path (可选), file_pattern (可选), case_insensitive (可选)
+/// 优先使用系统安装的 ripgrep (rg)，不可用时降级为逐文件正则匹配。
 async fn execute_grep_search(
     args: &serde_json::Value,
     context: &ToolContext,
@@ -1651,6 +1789,86 @@ async fn execute_grep_search(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    let search_dir = get_optional_string_arg(args, "path")
+        .map(|p| resolve_path(p, context))
+        .transpose()?
+        .unwrap_or_else(|| PathBuf::from(&context.working_dir));
+
+    // 优先使用 ripgrep
+    if has_ripgrep() {
+        return execute_grep_with_ripgrep(pattern, &search_dir, args, case_insensitive).await;
+    }
+
+    // 降级为逐文件正则匹配
+    execute_grep_fallback(pattern, &search_dir, args, case_insensitive).await
+}
+
+/// 使用 ripgrep 执行正则搜索
+async fn execute_grep_with_ripgrep(
+    pattern: &str,
+    search_dir: &Path,
+    args: &serde_json::Value,
+    case_insensitive: bool,
+) -> ToolResult<ToolExecutionResult> {
+    let file_pattern = get_optional_string_arg(args, "file_pattern");
+
+    let mut cmd = tokio::process::Command::new("rg");
+    cmd.arg("--line-number")
+       .arg("--color=never")
+       .arg("--max-count=50")      // 每个文件最多 50 条匹配
+       .arg("--max-filesize=10M")   // 跳过大文件
+       .arg("-e")
+       .arg(pattern);
+
+    if case_insensitive {
+        cmd.arg("-i");
+    }
+
+    // 如果指定了文件模式过滤
+    if let Some(glob_pattern) = file_pattern {
+        if glob_pattern != "**/*" && !glob_pattern.is_empty() {
+            cmd.arg("--glob").arg(glob_pattern);
+        }
+    }
+
+    cmd.arg(search_dir);
+
+    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "grep_search".to_string(),
+        message: format!("执行 ripgrep 失败: {}", e),
+    })?;
+
+    // rg 返回退出码 1 表示无匹配，2 表示错误
+    let exit_code = output.status.code().unwrap_or(0);
+    if exit_code == 2 {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(ToolError::ExecutionFailed {
+            tool: "grep_search".to_string(),
+            message: format!("ripgrep 执行错误: {}", stderr.trim()),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    let result = if stdout.is_empty() {
+        format!("未找到匹配正则 '{}' 的内容", pattern)
+    } else {
+        // 限制输出行数
+        let lines: Vec<&str> = stdout.lines().take(100).collect();
+        let count = lines.len();
+        format!("找到匹配内容 (显示前 {} 行):\n{}", count, lines.join("\n"))
+    };
+
+    Ok(ToolExecutionResult::success("grep_search", truncate_output(&result, 50000)))
+}
+
+/// 降级方案：逐文件正则匹配（无 ripgrep 时使用）
+async fn execute_grep_fallback(
+    pattern: &str,
+    search_dir: &Path,
+    args: &serde_json::Value,
+    case_insensitive: bool,
+) -> ToolResult<ToolExecutionResult> {
     // 编译正则表达式
     let re = regex::RegexBuilder::new(pattern)
         .case_insensitive(case_insensitive)
@@ -1659,11 +1877,6 @@ async fn execute_grep_search(
             tool: "grep_search".to_string(),
             message: format!("无效的正则表达式 '{}': {}", pattern, e),
         })?;
-
-    let search_dir = get_optional_string_arg(args, "path")
-        .map(|p| resolve_path(p, context))
-        .transpose()?
-        .unwrap_or_else(|| PathBuf::from(&context.working_dir));
 
     let file_glob = get_optional_string_arg(args, "file_pattern").unwrap_or("**/*");
 
@@ -1690,6 +1903,11 @@ async fn execute_grep_search(
 
                 // 只搜索文件
                 if !entry.is_file() {
+                    continue;
+                }
+
+                // 跳过忽略目录中的文件
+                if should_skip_path(&entry) {
                     continue;
                 }
 
@@ -1782,6 +2000,11 @@ async fn execute_symbol_search(
                 };
 
                 if !entry.is_file() {
+                    continue;
+                }
+
+                // 跳过忽略目录中的文件
+                if should_skip_path(&entry) {
                     continue;
                 }
 
@@ -1886,6 +2109,11 @@ async fn execute_count_lines(
                 };
 
                 if !entry.is_file() {
+                    continue;
+                }
+
+                // 跳过忽略目录中的文件
+                if should_skip_path(&entry) {
                     continue;
                 }
 

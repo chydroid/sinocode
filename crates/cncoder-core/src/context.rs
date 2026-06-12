@@ -22,7 +22,7 @@ use crate::error::CoreResult;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 // =============================================================================
@@ -34,12 +34,14 @@ use tracing::{debug, info, warn};
 /// 按优先级尝试多个文件名，对标 Claude Code 的 CLAUDE.md 和 OpenCode 的 AGENTS.md。
 /// 加载成功后会将内容嵌入到 System Prompt 中，为 Agent 提供项目级上下文。
 pub fn load_project_instructions(project_root: &Path) -> Option<String> {
-    // 按优先级尝试多个文件名
+    // 按优先级尝试多个文件名，CNCODER.md 优先于 CLAUDE.md
     let candidates = [
         "CNCODER.md",
         ".cncoder/CNCODER.md",
         "cncoder.md",
         ".cncoder/instructions.md",
+        "CLAUDE.md",
+        ".claude/CLAUDE.md",
     ];
 
     for filename in &candidates {
@@ -342,7 +344,30 @@ const DEFAULT_SYSTEM_PROMPT: &str = r#"你是 CnCoder，一个专业的 AI 编�
 - 代码修改：直接展示修改后的代码，用代码块包裹
 - 解释说明：简洁明了，避免冗余
 - 错误报告：包含错误原因和修复建议
-- 多选项时：列出各选项的优劣，推荐最佳方案"#;
+- 多选项时：列出各选项的优劣，推荐最佳方案
+
+## 工具选择策略
+
+1. **搜索代码时**：优先使用 `grep_search`（正则搜索）而非 `search_content`（纯文本搜索），因为前者更快更精确
+2. **定位文件时**：先 `search_files`（按文件名）缩小范围，再 `read_file` 查看内容
+3. **修改代码时**：必须先 `read_file` 确认当前内容，再 `edit_file` 精确替换
+4. **批量修改时**：优先 `apply_patch`（unified diff），其次逐个 `edit_file`
+5. **执行命令时**：先确认命令安全性，避免 `rm -rf`、`format` 等危险操作
+6. **多个只读操作**：可以同时发起多个搜索/读取请求，提高效率
+
+## 错误恢复策略
+
+1. **edit_file 匹配失败**：先用 `read_file` 重新读取文件，确认内容后再重试
+2. **命令执行超时**：尝试简化命令或分解为多个步骤
+3. **搜索无结果**：放宽搜索条件（如去掉大小写限制、缩短关键词）
+4. **工具参数错误**：检查参数格式，特别是 JSON 格式和路径格式
+
+## 任务分解策略
+
+1. **简单查询**：直接搜索并回答
+2. **代码修改**：读取 → 理解 → 修改 → 验证
+3. **复杂重构**：先制定计划 → 逐步执行 → 每步验证
+4. **Bug 修复**：复现 → 定位 → 修复 → 验证"#;
 
 // =============================================================================
 // Prompt 构建管线
@@ -428,6 +453,9 @@ pub struct PromptBuilder {
 
     /// 活跃规则列表
     active_rules: Vec<String>,
+
+    /// 项目目录（用于检测技术栈）
+    project_dir: Option<PathBuf>,
 }
 
 impl PromptBuilder {
@@ -443,7 +471,74 @@ impl PromptBuilder {
             directory_instructions: Vec::new(),
             skills_metadata: String::new(),
             active_rules: Vec::new(),
+            project_dir: None,
         }
+    }
+
+    /// 设置项目目录
+    pub fn set_project_dir(&mut self, dir: PathBuf) {
+        self.project_dir = Some(dir);
+    }
+
+    /// 检测项目技术栈
+    ///
+    /// 通过检查项目根目录中的配置文件来识别语言、框架和构建工具。
+    pub fn detect_project_context(project_dir: &Path) -> String {
+        let mut context = String::new();
+
+        // 检测语言和包管理器
+        if project_dir.join("Cargo.toml").exists() {
+            context.push_str("- 语言: Rust (Cargo)\n");
+        }
+        if project_dir.join("package.json").exists() {
+            context.push_str("- 语言: JavaScript/TypeScript (Node.js)\n");
+        }
+        if project_dir.join("pyproject.toml").exists() || project_dir.join("setup.py").exists() {
+            context.push_str("- 语言: Python\n");
+        }
+        if project_dir.join("go.mod").exists() {
+            context.push_str("- 语言: Go\n");
+        }
+        if project_dir.join("pom.xml").exists() {
+            context.push_str("- 语言: Java (Maven)\n");
+        }
+        if project_dir.join("build.gradle").exists() || project_dir.join("build.gradle.kts").exists() {
+            context.push_str("- 语言: Java/Kotlin (Gradle)\n");
+        }
+        if project_dir.join("CMakeLists.txt").exists() {
+            context.push_str("- 语言: C/C++ (CMake)\n");
+        }
+
+        // 检测框架
+        if project_dir.join("next.config.js").exists() || project_dir.join("next.config.ts").exists() {
+            context.push_str("- 框架: Next.js\n");
+        }
+        if project_dir.join("vue.config.js").exists() {
+            context.push_str("- 框架: Vue.js\n");
+        }
+        if project_dir.join("angular.json").exists() {
+            context.push_str("- 框架: Angular\n");
+        }
+        if project_dir.join("nuxt.config.js").exists() || project_dir.join("nuxt.config.ts").exists() {
+            context.push_str("- 框架: Nuxt.js\n");
+        }
+
+        // 检测构建工具
+        if project_dir.join("Makefile").exists() {
+            context.push_str("- 构建: Make\n");
+        }
+        if project_dir.join("Dockerfile").exists() {
+            context.push_str("- 容器: Docker\n");
+        }
+        if project_dir.join("docker-compose.yml").exists() || project_dir.join("docker-compose.yaml").exists() {
+            context.push_str("- 容器: Docker Compose\n");
+        }
+
+        if context.is_empty() {
+            context.push_str("- 未检测到特定技术栈\n");
+        }
+
+        context
     }
 
     /// 获取当前 Token 使用量
@@ -697,6 +792,14 @@ impl PromptBuilder {
             parts.push(rule.clone());
         }
 
+        // 项目技术栈检测
+        if let Some(ref project_dir) = self.project_dir {
+            let project_context = Self::detect_project_context(project_dir);
+            if !project_context.is_empty() {
+                parts.push(format!("--- 项目技术栈 ---\n{}", project_context.trim_end()));
+            }
+        }
+
         parts.join("\n\n")
     }
 
@@ -705,7 +808,7 @@ impl PromptBuilder {
         self.budget.needs_compaction(self.compaction_threshold)
     }
 
-    /// 重置构建器（清空所有消息，保留预算）
+    /// 重置构建器（清空所有消息，保留预算和项目目录）
     pub fn reset(&mut self) {
         self.messages.clear();
         self.budget.used = 0;
@@ -715,6 +818,7 @@ impl PromptBuilder {
         self.directory_instructions.clear();
         self.skills_metadata.clear();
         self.active_rules.clear();
+        // 保留 project_dir，重置后仍需检测技术栈
     }
 
     /// 获取当前消息数量
@@ -1095,18 +1199,29 @@ impl ContextManager {
             return false;
         }
 
-        let total = messages.len();
-        let recent_start = total.saturating_sub(keep_recent_count);
-
-        // 分离系统消息、中间消息和最近消息
+        // 先分离系统消息，再基于非系统消息的位置判断分界点
+        // 修复：drain 后用原始索引判断会导致索引偏移，系统消息被提取后
+        // 非系统消息的索引与原始索引不一致，可能错误分类
         let mut system_msgs = Vec::new();
         let mut middle_msgs = Vec::new();
         let mut recent_msgs = Vec::new();
 
-        for (i, msg) in messages.drain(..).enumerate() {
-            if msg.role == "system" {
-                system_msgs.push(msg);
-            } else if i >= recent_start {
+        // 先分离系统消息
+        let non_system: Vec<ChatMessage> = messages.drain(..)
+            .filter(|m| {
+                if m.role == "system" {
+                    system_msgs.push(m.clone());
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+
+        // 基于非系统消息的数量计算分界点
+        let recent_start = non_system.len().saturating_sub(keep_recent_count);
+        for (i, msg) in non_system.into_iter().enumerate() {
+            if i >= recent_start {
                 recent_msgs.push(msg);
             } else {
                 middle_msgs.push(msg);
@@ -1647,7 +1762,7 @@ fn microcompact_tool_output(content: &str) -> String {
         let tail: Vec<&str> = lines.iter().rev().take(30).rev().copied().collect();
         return format!(
             "[前 {} 行已省略]\n{}",
-            lines.len() - 30,
+            lines.len().saturating_sub(30),
             tail.join("\n")
         );
     }

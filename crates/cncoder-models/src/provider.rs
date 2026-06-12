@@ -510,7 +510,7 @@ impl OpenAiProvider {
                 .parse()
                 .map_err(|e| ModelError::ApiError(format!("无效的 API Key 格式: {}", e)))?,
         );
-        headers.insert("Content-Type", "application/json".parse().unwrap());
+        headers.insert("Content-Type", reqwest::header::HeaderValue::from_static("application/json"));
 
         let client = reqwest::Client::builder()
             .default_headers(headers)
@@ -745,8 +745,8 @@ impl AnthropicProvider {
                 .parse()
                 .map_err(|e| ModelError::ApiError(format!("无效的 API Key 格式: {}", e)))?,
         );
-        headers.insert("anthropic-version", "2024-10-22".parse().unwrap());
-        headers.insert("Content-Type", "application/json".parse().unwrap());
+        headers.insert("anthropic-version", reqwest::header::HeaderValue::from_static("2024-10-22"));
+        headers.insert("Content-Type", reqwest::header::HeaderValue::from_static("application/json"));
 
         let client = reqwest::Client::builder()
             .default_headers(headers)
@@ -849,8 +849,10 @@ impl AnthropicProvider {
                         if last["role"].as_str() == Some("user") && last["content"].is_array() {
                             if let Some(arr) = last["content"].as_array() {
                                 if arr.iter().any(|b| b["type"].as_str() == Some("tool_result")) {
-                                    last["content"].as_array_mut().unwrap().push(tool_result_block);
-                                    continue;
+                                    if let Some(arr_mut) = last["content"].as_array_mut() {
+                                        arr_mut.push(tool_result_block);
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -1532,10 +1534,20 @@ pub struct WenxinProvider {
     config: ProviderConfig,
     /// HTTP 客户端
     client: reqwest::Client,
+    /// 缓存的 access_token 和过期时间（合并为单锁，避免双锁死锁风险）
+    token_cache: tokio::sync::RwLock<TokenCache>,
+}
+
+/// 文心一言 Token 缓存
+///
+/// 将 access_token 和过期时间合并到一个结构体中，
+/// 用一把锁保护，避免两个独立 RwLock 的死锁风险。
+#[derive(Default)]
+struct TokenCache {
     /// 缓存的 access_token
-    access_token: tokio::sync::RwLock<Option<String>>,
+    access_token: Option<String>,
     /// access_token 过期时间
-    token_expires_at: tokio::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl WenxinProvider {
@@ -1549,8 +1561,7 @@ impl WenxinProvider {
         Ok(Self {
             config,
             client,
-            access_token: tokio::sync::RwLock::new(None),
-            token_expires_at: tokio::sync::RwLock::new(None),
+            token_cache: tokio::sync::RwLock::new(TokenCache::default()),
         })
     }
 
@@ -1559,11 +1570,10 @@ impl WenxinProvider {
     /// 文心一言使用 OAuth 2.0 获取 access_token，有效期 30 天。
     /// 缓存 token 直到过期。
     async fn get_access_token(&self) -> ModelResult<String> {
-        // 检查缓存的 token 是否有效
+        // 检查缓存的 token 是否有效（单锁读取，避免双锁死锁）
         {
-            let token = self.access_token.read().await;
-            let expires_at = self.token_expires_at.read().await;
-            if let (Some(t), Some(exp)) = (token.as_ref(), expires_at.as_ref()) {
+            let cache = self.token_cache.read().await;
+            if let (Some(ref t), Some(ref exp)) = (&cache.access_token, &cache.expires_at) {
                 if *exp > chrono::Utc::now() {
                     return Ok(t.clone());
                 }
@@ -1576,12 +1586,15 @@ impl WenxinProvider {
         let secret_key = self.config.secret_key.as_ref()
             .ok_or_else(|| ModelError::MissingApiKey("文心 Secret Key 未配置".to_string()))?;
 
-        let url = format!(
-            "https://aip.baidubce.com/oauth/2.0/token?grant_type=client_credentials&client_id={}&client_secret={}",
-            api_key, secret_key
-        );
-
-        let resp = self.client.post(&url).send().await
+        // 使用 reqwest 的 query 参数自动 URL 编码，避免特殊字符导致请求失败
+        let resp = self.client.post("https://aip.baidubce.com/oauth/2.0/token")
+            .query(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", api_key.as_str()),
+                ("client_secret", secret_key.as_str()),
+            ])
+            .send()
+            .await
             .map_err(|e| ModelError::RequestError(e.to_string()))?;
 
         if !resp.status().is_success() {
@@ -1600,11 +1613,10 @@ impl WenxinProvider {
             .ok_or_else(|| ModelError::ApiError("获取文心 access_token 失败".to_string()))?
             .to_string();
 
-        // 缓存 token，设置 29 天过期（留 1 天余量）
-        let mut cached_token = self.access_token.write().await;
-        let mut expires_at = self.token_expires_at.write().await;
-        *cached_token = Some(token.clone());
-        *expires_at = Some(chrono::Utc::now() + chrono::Duration::days(29));
+        // 缓存 token（单锁写入，避免双锁死锁），设置 29 天过期（留 1 天余量）
+        let mut cache = self.token_cache.write().await;
+        cache.access_token = Some(token.clone());
+        cache.expires_at = Some(chrono::Utc::now() + chrono::Duration::days(29));
 
         Ok(token)
     }

@@ -308,7 +308,8 @@ impl SubagentManager {
         // 计算执行时间
         let duration_ms = start_time.elapsed().as_millis() as u64;
 
-        // 更新活跃子代理状态
+        // 无论成功还是失败，都更新状态并清理已完成的子代理
+        // 修复：如果 run_agent_loop panic 或被取消，状态不会更新，列表永远增长
         {
             let mut agents = self.active_agents.write().await;
             if let Some(agent) = agents.iter_mut().find(|a| a.id == id) {
@@ -318,7 +319,7 @@ impl SubagentManager {
                     SubagentStatus::Failed
                 };
             }
-            // 移除已完成的子代理
+            // 移除已完成的子代理（Completed/Failed/Cancelled）
             agents.retain(|a| a.status == SubagentStatus::Running);
         }
 
@@ -412,6 +413,11 @@ impl SubagentManager {
                 }
                 Err(e) => {
                     error!("子代理任务 join 失败: {}", e);
+                    // 清理可能残留的活跃子代理（panic 或取消时状态未更新）
+                    {
+                        let mut agents = self.active_agents.write().await;
+                        agents.retain(|a| a.status == SubagentStatus::Running);
+                    }
                     results.push(SubagentResult {
                         id: uuid::Uuid::new_v4().to_string(),
                         name: "unknown".to_string(),
@@ -621,8 +627,8 @@ impl SubagentManager {
                 .await
                 .map_err(|e| CoreError::ModelError(format!("{}", e)))?;
 
-            // 统计 Token 使用
-            total_tokens += response.usage.total_tokens as usize;
+            // 统计 Token 使用（使用 saturating_add 防止溢出）
+            total_tokens = total_tokens.saturating_add(response.usage.total_tokens as usize);
 
             // 提取响应
             let choice = response

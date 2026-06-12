@@ -190,7 +190,11 @@ pub async fn chat(
 
                     // 执行工具
                     let args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
-                        .unwrap_or(serde_json::Value::Null);
+                        .unwrap_or_else(|_| {
+                            // JSON 解析失败时返回错误消息给模型，而非静默使用 Null
+                            tracing::warn!("工具参数 JSON 解析失败: {}", tc.function.name);
+                            serde_json::json!({"error": "参数解析失败", "raw_arguments": tc.function.arguments})
+                        });
                     let result = executor.execute(&tc.function.name, &args).await;
 
                     let (success, result_str) = match result {

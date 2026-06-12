@@ -495,11 +495,13 @@ async fn send_message(
                                 "to": format!("{:?}", to),
                             }),
                         },
-                        AgentStreamEvent::InferenceComplete { content, has_tool_calls } => AgentEventData {
+                        AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens } => AgentEventData {
                             event_type: "inference_complete".to_string(),
                             data: serde_json::json!({
                                 "content": content,
                                 "has_tool_calls": has_tool_calls,
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
                             }),
                         },
                         AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => AgentEventData {

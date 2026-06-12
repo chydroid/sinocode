@@ -37,11 +37,16 @@ pub async fn get_config(
 }
 
 /// 掩码敏感字符串，保留前4位和后4位
+///
+/// 使用字符边界安全切片，避免在多字节 UTF-8 字符中间切割。
 fn mask_secret(s: &str) -> String {
-    if s.len() <= 8 {
-        "*".repeat(s.len())
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= 8 {
+        "*".repeat(chars.len())
     } else {
-        format!("{}****{}", &s[..4], &s[s.len()-4..])
+        let prefix: String = chars[..4].iter().collect();
+        let suffix: String = chars[chars.len()-4..].iter().collect();
+        format!("{}****{}", prefix, suffix)
     }
 }
 

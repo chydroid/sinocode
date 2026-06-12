@@ -348,6 +348,10 @@ pub enum AgentStreamEvent {
         content: String,
         /// 是否包含工具调用
         has_tool_calls: bool,
+        /// 输入 Token 数（可能为空，取决于模型是否返回）
+        prompt_tokens: Option<u32>,
+        /// 输出 Token 数（可能为空，取决于模型是否返回）
+        completion_tokens: Option<u32>,
     },
 
     /// 工具调用开始
@@ -1316,8 +1320,10 @@ impl AgentLoop {
 
     /// 设置项目根目录
     ///
-    /// 用于 Plan Mode 生成计划文件时确定保存路径。
+    /// 用于 Plan Mode 生成计划文件时确定保存路径，
+    /// 同时更新 PromptBuilder 的项目目录以支持技术栈检测。
     pub fn set_project_root(&mut self, root: PathBuf) {
+        self.context.builder_mut().set_project_dir(root.clone());
         self.project_root = root;
     }
 
@@ -2008,11 +2014,13 @@ impl AgentLoop {
             .await?;
 
         // 将用户消息添加到对话历史
-        self.messages.push(ChatMessage::user(user_message));
+        let user_msg = ChatMessage::user(user_message);
+        let user_content = user_msg.content.clone();
+        self.messages.push(user_msg);
 
         // 追加用户消息日志
         self.log_entry(LogEntry::UserMessage {
-            content: self.messages.last().unwrap().content.clone(),
+            content: user_content,
             timestamp: chrono::Utc::now().to_rfc3339(),
         });
 
@@ -2489,6 +2497,8 @@ impl AgentLoop {
                 .send(AgentStreamEvent::InferenceComplete {
                     content,
                     has_tool_calls: true,
+                    prompt_tokens: None,
+                    completion_tokens: None,
                 })
                 .await;
 
@@ -2600,6 +2610,8 @@ impl AgentLoop {
                 .send(AgentStreamEvent::InferenceComplete {
                     content: content.clone(),
                     has_tool_calls: false,
+                    prompt_tokens: None,
+                    completion_tokens: None,
                 })
                 .await;
 

@@ -617,9 +617,13 @@ impl ReplSession {
                     // 状态变更（仅 verbose 模式显示）
                     tracing::debug!("[AgentLoop] 状态变更: {} -> {}", from, to);
                 }
-                AgentStreamEvent::InferenceComplete { content: _, has_tool_calls } => {
+                AgentStreamEvent::InferenceComplete { content: _, has_tool_calls, prompt_tokens, completion_tokens } => {
                     if has_tool_calls {
                         println!("\n[AgentLoop] 推理完成，检测到工具调用");
+                    }
+                    // 显示 Token 使用量（如果可用）
+                    if let (Some(p), Some(c)) = (prompt_tokens, completion_tokens) {
+                        println!("[Token 使用: {} 输入 + {} 输出 = {} 总计]", p, c, p + c);
                     }
                 }
                 AgentStreamEvent::ToolCallStarted { call_id: _, tool_name, arguments } => {
