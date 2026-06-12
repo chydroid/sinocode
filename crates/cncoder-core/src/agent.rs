@@ -34,7 +34,7 @@
 //   ERROR            - 错误处理
 // =============================================================================
 
-use crate::checkpoint::{CheckpointManager, CheckpointTrigger};
+use crate::checkpoint::CheckpointManager;
 use crate::config::OutputStyle;
 use crate::context::{ContextManager, TokenBudget};
 use crate::convert::{mcp_tool_to_definition, tool_to_definition};
@@ -455,6 +455,14 @@ pub enum AgentStreamEvent {
         /// 可节省行数
         lines_savable: u32,
     },
+
+    /// 命令输出流式事件
+    CommandOutput {
+        /// 输出类型：stdout 或 stderr
+        stream_type: String,
+        /// 输出行内容
+        line: String,
+    },
 }
 
 /// 审批决定
@@ -658,8 +666,8 @@ pub struct AgentLoop {
     /// 上下文管理器
     context: ContextManager,
 
-    /// 检查点管理器（可选，用于文件修改前自动创建检查点）
-    checkpoint_manager: Option<CheckpointManager>,
+    /// 检查点回调（可选，用于在写操作前自动创建检查点）
+    checkpoint_callback: Option<Arc<crate::checkpoint::CheckpointCallbackWrapper>>,
 
     /// 子代理管理器（可选，用于通过 Task 工具启动子代理）
     subagent_manager: Option<Arc<SubagentManager>>,
@@ -688,6 +696,9 @@ pub struct AgentLoop {
 
     /// 上一次推理的工具调用列表（供决策步骤使用）
     last_inference_tool_calls: Option<Vec<ToolCall>>,
+
+    /// 上一次推理的使用量（供决策步骤传递到事件）
+    last_inference_usage: Option<cncoder_models::types::Usage>,
 
     /// 上一次用户输入（供路由器使用）
     last_user_input: Option<String>,
@@ -735,7 +746,7 @@ impl AgentLoop {
     pub fn new(
         config: AgentLoopConfig,
         provider: Arc<dyn ModelProvider>,
-        executor: Arc<ToolExecutor>,
+        mut executor: Arc<ToolExecutor>,
     ) -> Self {
         let budget = TokenBudget::new(provider.context_window());
         let context = ContextManager::new(budget, config.compaction_threshold);
@@ -754,6 +765,25 @@ impl AgentLoop {
             .map(|t| tool_to_definition(t))
             .collect();
 
+        // 将 event_tx 包装为 output_callback 设置到 ToolExecutor 的上下文中
+        // 这样 run_command 在流式模式下可以通过回调发送 CommandOutput 事件
+        let event_tx_for_callback = event_tx.clone();
+        #[allow(clippy::type_complexity)]
+        let output_callback: Arc<dyn Fn(&str, &str) + Send + Sync> = Arc::new(move |stream_type, line| {
+            let _ = event_tx_for_callback.try_send(AgentStreamEvent::CommandOutput {
+                stream_type: stream_type.to_string(),
+                line: line.to_string(),
+            });
+        });
+
+        // 尝试将 output_callback 设置到 ToolExecutor 的上下文中
+        // 注意：Arc::get_mut 只在引用计数为 1 时可用
+        if let Some(executor_mut) = Arc::get_mut(&mut executor) {
+            executor_mut.context_mut().output_callback = Some(output_callback);
+        } else {
+            warn!("无法设置 output_callback 到 ToolExecutor（Arc 引用计数 > 1），命令流式输出不可用");
+        }
+
         info!("Agent Loop 初始化完成，配置: {:?}", config);
 
         Self {
@@ -770,7 +800,7 @@ impl AgentLoop {
             router: None,
             executor,
             context,
-            checkpoint_manager: None,
+            checkpoint_callback: None,
             subagent_manager: None,
             mcp_clients: None,
             prompt_cache: Some(PromptCache::with_default_dir(100)),
@@ -780,6 +810,7 @@ impl AgentLoop {
             tools,
             last_inference_content: None,
             last_inference_tool_calls: None,
+            last_inference_usage: None,
             last_user_input: None,
             extended_thinking: ExtendedThinkingConfig::default(),
             memory: None,
@@ -862,17 +893,58 @@ impl AgentLoop {
     /// 设置检查点管理器
     ///
     /// 设置后，Agent Loop 在执行文件修改工具前会自动创建检查点。
+    /// 同时将 CheckpointCallback 设置到 ToolExecutor 的上下文中，
+    /// 使 ToolExecutor 在写操作前也能自动创建检查点。
     pub fn set_checkpoint_manager(&mut self, manager: CheckpointManager) {
         info!(
             "Agent Loop 已设置检查点管理器，已有检查点: {}",
             manager.checkpoint_count()
         );
-        self.checkpoint_manager = Some(manager);
+
+        // 创建 CheckpointCallback 包装器并设置到 ToolExecutor 的上下文中
+        let callback = Arc::new(crate::checkpoint::CheckpointCallbackWrapper::new(manager));
+
+        // 将回调设置到 ToolExecutor 的 context 中
+        if let Some(executor) = Arc::get_mut(&mut self.executor) {
+            executor.context_mut().checkpoint_callback = Some(callback.clone());
+        } else {
+            warn!("无法设置 CheckpointCallback 到 ToolExecutor（Arc 引用计数 > 1）");
+        }
+
+        // 保存回调引用以便 rewind 等操作
+        self.checkpoint_callback = Some(callback);
     }
 
     /// 获取检查点管理器引用（如果存在）
-    pub fn checkpoint_manager(&self) -> Option<&CheckpointManager> {
-        self.checkpoint_manager.as_ref()
+    ///
+    /// 通过 CheckpointCallbackWrapper 的 lock 方法获取内部的 CheckpointManager。
+    /// 注意：这是一个异步操作，因为使用了 Mutex。
+    pub async fn checkpoint_manager(&self) -> Option<tokio::sync::MutexGuard<'_, CheckpointManager>> {
+        match &self.checkpoint_callback {
+            Some(callback) => Some(callback.lock().await),
+            None => None,
+        }
+    }
+
+    /// 获取检查点数量（同步方法）
+    pub fn checkpoint_count(&self) -> usize {
+        self.checkpoint_callback
+            .as_ref()
+            .map(|cb| cb.checkpoint_count())
+            .unwrap_or(0)
+    }
+
+    /// 获取检查点列表快照（同步方法）
+    pub fn list_checkpoints_snapshot(&self) -> Vec<crate::checkpoint::CheckpointMeta> {
+        self.checkpoint_callback
+            .as_ref()
+            .map(|cb| cb.list_checkpoints_snapshot())
+            .unwrap_or_default()
+    }
+
+    /// 获取检查点回调引用（如果存在）
+    pub fn checkpoint_callback(&self) -> Option<&Arc<crate::checkpoint::CheckpointCallbackWrapper>> {
+        self.checkpoint_callback.as_ref()
     }
 
     /// 设置子代理管理器
@@ -891,19 +963,31 @@ impl AgentLoop {
     /// 设置 MCP 客户端列表
     ///
     /// 设置后，Agent Loop 可以调用 MCP 服务器提供的工具。
-    /// 同时将 MCP 工具定义添加到可用工具列表中。
+    /// 同时将 MCP 工具定义添加到可用工具列表中，并注册到 ToolRegistry。
     pub async fn set_mcp_clients(&mut self, clients: Vec<McpClient>) {
         let client_count = clients.len();
-        self.mcp_clients = Some(Arc::new(tokio::sync::Mutex::new(clients)));
+        let mcp_clients = Arc::new(tokio::sync::Mutex::new(clients));
+        self.mcp_clients = Some(mcp_clients.clone());
         info!("Agent Loop 已设置 {} 个 MCP 客户端", client_count);
 
-        // 将 MCP 工具添加到工具列表
+        // 将 MCP 客户端设置到 ToolExecutor 中
+        {
+            let executor = Arc::get_mut(&mut self.executor);
+            if let Some(exec) = executor {
+                exec.set_mcp_clients(mcp_clients);
+            } else {
+                warn!("无法设置 MCP 客户端到 ToolExecutor（Arc 引用计数 > 1）");
+            }
+        }
+
+        // 将 MCP 工具添加到工具列表和注册表
         self.refresh_mcp_tools().await;
     }
 
-    /// 刷新 MCP 工具到工具定义列表
+    /// 刷新 MCP 工具到工具定义列表和注册表
     ///
-    /// 从所有 MCP 客户端获取工具列表，并添加到 self.tools 中。
+    /// 从所有 MCP 客户端获取工具列表，并添加到 self.tools 中，
+    /// 同时注册到 ToolRegistry 中，使 ToolExecutor 也能发现和执行 MCP 工具。
     /// 在调用前会先移除之前添加的 MCP 工具，避免重复。
     pub async fn refresh_mcp_tools(&mut self) {
         // 移除之前的 MCP 工具（通过检查是否在 registry 中来区分）
@@ -914,22 +998,41 @@ impl AgentLoop {
             .map(|t| t.name.clone())
             .collect();
 
-        // 只保留 registry 中的工具（移除之前添加的 MCP 工具）
+        // 只保留 registry 中的工具（移除之前添加的 MCP 工具定义）
         self.tools.retain(|t| registry_tool_names.contains(&t.function.name));
 
-        // 从 MCP 客户端获取工具
+        // 从 MCP 客户端获取工具，同时注册到 ToolRegistry
         if let Some(ref mcp_clients) = self.mcp_clients {
             let mut clients = mcp_clients.lock().await;
             for client in clients.iter_mut() {
+                let server_name = client.server_name().to_string();
                 match client.list_tools().await {
                     Ok(mcp_tools) => {
-                        for mcp_tool in &mcp_tools {
-                            self.tools.push(mcp_tool_to_definition(mcp_tool));
+                        // 将 MCP 工具注册到 ToolRegistry（使用 mcp__ 前缀格式）
+                        // 需要通过 Arc::get_mut 获取可变引用
+                        if let Some(registry) = Arc::get_mut(&mut self.executor) {
+                            // 先移除该服务器之前注册的 MCP 工具
+                            registry.registry_mut().unregister_mcp_tools(&server_name);
+                            // 批量注册新的 MCP 工具
+                            registry.registry_mut().register_mcp_tools(mcp_tools.clone(), &server_name);
+                        } else {
+                            warn!("无法注册 MCP 工具到 ToolRegistry（Arc 引用计数 > 1）");
                         }
-                        debug!("从 MCP 服务器获取到 {} 个工具", mcp_tools.len());
+
+                        // 将 MCP 工具添加到工具定义列表（使用 mcp__ 前缀格式）
+                        for mcp_tool in &mcp_tools {
+                            let prefixed_name = format!("mcp__{}__{}", server_name, mcp_tool.name);
+                            let prefixed_tool = cncoder_tools::mcp::McpTool {
+                                name: prefixed_name.clone(),
+                                description: mcp_tool.description.clone(),
+                                input_schema: mcp_tool.input_schema.clone(),
+                            };
+                            self.tools.push(mcp_tool_to_definition(&prefixed_tool));
+                        }
+                        debug!("从 MCP 服务器 '{}' 获取到 {} 个工具", server_name, mcp_tools.len());
                     }
                     Err(e) => {
-                        warn!("从 MCP 服务器获取工具失败: {}", e);
+                        warn!("从 MCP 服务器 '{}' 获取工具失败: {}", server_name, e);
                     }
                 }
             }
@@ -1878,8 +1981,14 @@ impl AgentLoop {
     }
 
     /// 获取检查点管理器可变引用（如果存在）
-    pub fn checkpoint_manager_mut(&mut self) -> Option<&mut CheckpointManager> {
-        self.checkpoint_manager.as_mut()
+    ///
+    /// 通过 CheckpointCallbackWrapper 的 lock 方法获取内部的 CheckpointManager。
+    /// 注意：这是一个异步操作，因为使用了 Mutex。
+    pub async fn checkpoint_manager_mut(&self) -> Option<tokio::sync::MutexGuard<'_, CheckpointManager>> {
+        match &self.checkpoint_callback {
+            Some(callback) => Some(callback.lock().await),
+            None => None,
+        }
     }
 
     /// 回滚到指定检查点
@@ -1887,7 +1996,8 @@ impl AgentLoop {
     /// 统一由 AgentLoop 的 CheckpointManager 执行回滚，
     /// 同时同步对话历史，避免 ReplSession 和 AgentLoop 使用独立实例导致索引不共享。
     pub async fn rewind_checkpoint(&mut self, steps: usize) -> Result<crate::checkpoint::RewindResult, String> {
-        if let Some(cp) = &mut self.checkpoint_manager {
+        if let Some(callback) = &self.checkpoint_callback {
+            let cp = callback.lock().await;
             // 查找目标检查点
             let checkpoints = cp.list_checkpoints();
             if checkpoints.is_empty() {
@@ -1914,70 +2024,6 @@ impl AgentLoop {
             Ok(result)
         } else {
             Err("检查点管理器未初始化".to_string())
-        }
-    }
-
-    /// 判断工具是否为文件修改类工具
-    ///
-    /// 文件修改类工具在执行前需要自动创建检查点。
-    fn is_file_modifying_tool(tool_name: &str) -> bool {
-        matches!(
-            tool_name,
-            "write_file"
-                | "edit_file"
-                | "create_file"
-                | "delete_file"
-                | "move_file"
-                | "replace_in_file"
-                | "insert_content"
-                | "remove_content"
-                | "apply_diff"
-                | "apply_patch"
-        )
-    }
-
-    /// 判断工具是否为命令执行类工具
-    fn is_command_tool(tool_name: &str) -> bool {
-        matches!(tool_name, "run_command" | "execute" | "shell" | "bash")
-    }
-
-    /// 从工具参数中提取受影响的文件路径
-    fn extract_affected_files(tool_name: &str, args: &serde_json::Value) -> Vec<String> {
-        match tool_name {
-            "write_file" | "create_file" | "edit_file" | "replace_in_file"
-            | "insert_content" | "remove_content" | "apply_diff" | "apply_patch" => {
-                // 尝试从参数中提取 file_path 或 path
-                args.get("file_path")
-                    .or_else(|| args.get("path"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| vec![s.to_string()])
-                    .unwrap_or_default()
-            }
-            "delete_file" => args
-                .get("file_path")
-                .or_else(|| args.get("path"))
-                .and_then(|v| v.as_str())
-                .map(|s| vec![s.to_string()])
-                .unwrap_or_default(),
-            "move_file" => {
-                let mut files = Vec::new();
-                if let Some(src) = args
-                    .get("source")
-                    .or_else(|| args.get("src"))
-                    .and_then(|v| v.as_str())
-                {
-                    files.push(src.to_string());
-                }
-                if let Some(dst) = args
-                    .get("destination")
-                    .or_else(|| args.get("dst"))
-                    .and_then(|v| v.as_str())
-                {
-                    files.push(dst.to_string());
-                }
-                files
-            }
-            _ => Vec::new(),
         }
     }
 
@@ -2299,7 +2345,7 @@ impl AgentLoop {
             };
 
             match response_result {
-                Ok((content, tool_calls)) => {
+                Ok((content, tool_calls, usage)) => {
                     let assistant_msg = if tool_calls.is_empty() {
                         ChatMessage::assistant(&content)
                     } else {
@@ -2320,6 +2366,7 @@ impl AgentLoop {
 
                     self.last_inference_content = Some(content);
                     self.last_inference_tool_calls = Some(tool_calls);
+                    self.last_inference_usage = usage;
 
                     self.handle_event(AgentEvent::InferenceComplete).await?;
                     Ok(())
@@ -2429,7 +2476,7 @@ impl AgentLoop {
         };
 
         match response_result {
-            Ok((content, tool_calls)) => {
+            Ok((content, tool_calls, usage)) => {
                 // 推理成功，重置连续超时计数
                 self.consecutive_timeouts = 0;
 
@@ -2455,6 +2502,7 @@ impl AgentLoop {
                 // 保存推理结果，供决策步骤使用
                 self.last_inference_content = Some(content);
                 self.last_inference_tool_calls = Some(tool_calls);
+                self.last_inference_usage = usage;
 
                 // 推理完成，推进到决策状态
                 self.handle_event(AgentEvent::InferenceComplete).await?;
@@ -2492,13 +2540,14 @@ impl AgentLoop {
         if !tool_calls.is_empty() {
             // 模型请求工具调用
             // 发送推理完成事件（含工具调用标记）
+            let usage = self.last_inference_usage.take();
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::InferenceComplete {
                     content,
                     has_tool_calls: true,
-                    prompt_tokens: None,
-                    completion_tokens: None,
+                    prompt_tokens: usage.as_ref().map(|u| u.prompt_tokens),
+                    completion_tokens: usage.as_ref().map(|u| u.completion_tokens),
                 })
                 .await;
 
@@ -2605,13 +2654,14 @@ impl AgentLoop {
             self.handle_event(AgentEvent::ToolCallRequested).await?;
         } else {
             // 模型返回最终回复
+            let usage = self.last_inference_usage.take();
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::InferenceComplete {
                     content: content.clone(),
                     has_tool_calls: false,
-                    prompt_tokens: None,
-                    completion_tokens: None,
+                    prompt_tokens: usage.as_ref().map(|u| u.prompt_tokens),
+                    completion_tokens: usage.as_ref().map(|u| u.completion_tokens),
                 })
                 .await;
 
@@ -2813,67 +2863,9 @@ impl AgentLoop {
             let args: serde_json::Value =
                 serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
 
-            // 在执行文件修改类工具前，自动创建检查点
-            if Self::is_file_modifying_tool(&tool_name) {
-                if let Some(ref mut manager) = self.checkpoint_manager {
-                    let affected_files = Self::extract_affected_files(&tool_name, &args);
-                    let description = format!("执行工具 {} (修改前自动检查点)", tool_name);
-
-                    // 将对话历史序列化为 JSON
-                    let conversation_snapshot: Vec<serde_json::Value> = self
-                        .messages
-                        .iter()
-                        .map(|m| serde_json::to_value(m).unwrap_or(serde_json::json!(null)))
-                        .collect();
-
-                    match manager
-                        .create_checkpoint(
-                            CheckpointTrigger::FileModified,
-                            description,
-                            affected_files,
-                            &conversation_snapshot,
-                        )
-                        .await
-                    {
-                        Ok(cp_id) => {
-                            debug!("文件修改前自动创建检查点: {}", cp_id);
-                        }
-                        Err(e) => {
-                            warn!("创建检查点失败: {}，继续执行工具", e);
-                        }
-                    }
-                }
-            }
-
-            // 命令执行类工具也创建检查点
-            if Self::is_command_tool(&tool_name) {
-                if let Some(ref mut manager) = self.checkpoint_manager {
-                    let description = format!("执行命令 {} (执行前自动检查点)", tool_name);
-
-                    let conversation_snapshot: Vec<serde_json::Value> = self
-                        .messages
-                        .iter()
-                        .map(|m| serde_json::to_value(m).unwrap_or(serde_json::json!(null)))
-                        .collect();
-
-                    match manager
-                        .create_checkpoint(
-                            CheckpointTrigger::CommandExecuted,
-                            description,
-                            Vec::new(),
-                            &conversation_snapshot,
-                        )
-                        .await
-                    {
-                        Ok(cp_id) => {
-                            debug!("命令执行前自动创建检查点: {}", cp_id);
-                        }
-                        Err(e) => {
-                            warn!("创建检查点失败: {}，继续执行工具", e);
-                        }
-                    }
-                }
-            }
+            // 注意：检查点创建已移至 ToolExecutor 的 CheckpointCallback 中，
+            // 在写操作前自动创建检查点。这样 SubagentManager 等使用
+            // ToolExecutor 的场景也能受益于自动检查点。
 
             // 拦截 task 工具调用，委托给 SubagentManager
             let result = if tool_name == "task" {
@@ -3123,11 +3115,11 @@ impl AgentLoop {
 
     /// 尝试流式推理，如果模型不支持则回退到非流式
     ///
-    /// 返回 (内容文本, 工具调用列表)
+    /// 返回 (内容文本, 工具调用列表, 使用量)
     async fn try_stream_inference(
         &mut self,
         request: ChatRequest,
-    ) -> CoreResult<(String, Vec<ToolCall>)> {
+    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>)> {
         // 尝试流式推理
         match self.provider.chat_stream(request.clone()).await {
             Ok(stream) => {
@@ -3151,8 +3143,9 @@ impl AgentLoop {
 
                 let content = choice.message.content;
                 let tool_calls = choice.message.tool_calls.unwrap_or_default();
+                let usage = Some(response.usage);
 
-                Ok((content, tool_calls))
+                Ok((content, tool_calls, usage))
             }
         }
     }
@@ -3164,7 +3157,7 @@ impl AgentLoop {
         &mut self,
         user_input: &str,
         request: ChatRequest,
-    ) -> CoreResult<(String, Vec<ToolCall>)> {
+    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>)> {
         let router = self.router.as_ref()
             .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
 
@@ -3191,7 +3184,7 @@ impl AgentLoop {
         &mut self,
         user_input: &str,
         request: ChatRequest,
-    ) -> CoreResult<(String, Vec<ToolCall>)> {
+    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>)> {
         let router = self.router.as_ref()
             .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
 
@@ -3208,8 +3201,9 @@ impl AgentLoop {
 
         let content = choice.message.content;
         let tool_calls = choice.message.tool_calls.unwrap_or_default();
+        let usage = Some(response.usage);
 
-        Ok((content, tool_calls))
+        Ok((content, tool_calls, usage))
     }
 
     /// 从流式响应中收集完整内容和工具调用
@@ -3220,14 +3214,20 @@ impl AgentLoop {
                 + Unpin
                 + Send,
         >,
-    ) -> CoreResult<(String, Vec<ToolCall>)> {
+    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>)> {
         let mut content = String::new();
         let mut tool_calls_map: std::collections::HashMap<u32, ToolCall> =
             std::collections::HashMap::new();
+        let mut last_usage: Option<cncoder_models::types::Usage> = None;
 
         while let Some(chunk_result) = stream.next().await {
             match chunk_result {
                 Ok(chunk) => {
+                    // 提取 usage（最后一个 chunk 可能包含）
+                    if let Some(usage) = chunk.usage {
+                        last_usage = Some(usage);
+                    }
+
                     for choice in chunk.choices {
                         // 处理思考增量（扩展思考模式）
                         if let Some(thinking_delta) = choice.delta.thinking {
@@ -3288,7 +3288,7 @@ impl AgentLoop {
         tool_calls.sort_by_key(|(idx, _)| *idx);
         let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
 
-        Ok((content, tool_calls))
+        Ok((content, tool_calls, last_usage))
     }
 
     // =========================================================================
@@ -3434,7 +3434,9 @@ impl AgentLoop {
     /// 执行 MCP 工具调用
     ///
     /// 当工具名不在内置 registry 中时，尝试通过 MCP 客户端执行。
-    /// 遍历所有 MCP 客户端，找到包含该工具的服务器并调用。
+    /// 支持两种格式：
+    /// - `mcp__{server_name}__{tool_name}` 格式（推荐，精确匹配服务器）
+    /// - 原始工具名格式（遍历所有客户端尝试调用）
     async fn execute_mcp_tool(
         &self,
         tool_name: &str,
@@ -3442,8 +3444,27 @@ impl AgentLoop {
     ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
         if let Some(ref mcp_clients) = self.mcp_clients {
             let mut clients = mcp_clients.lock().await;
+
+            // 解析 mcp__ 前缀格式
+            let (target_server, actual_tool_name) = if tool_name.starts_with("mcp__") {
+                let parts: Vec<&str> = tool_name.splitn(3, "__").collect();
+                if parts.len() == 3 {
+                    (Some(parts[1]), parts[2])
+                } else {
+                    (None, tool_name)
+                }
+            } else {
+                (None, tool_name)
+            };
+
             for client in clients.iter_mut() {
-                match client.call_tool(tool_name, args.clone()).await {
+                // 如果指定了目标服务器，只匹配该服务器
+                if let Some(server) = target_server {
+                    if client.server_name() != server {
+                        continue;
+                    }
+                }
+                match client.call_tool(actual_tool_name, args.clone()).await {
                     Ok(result) => return Ok(result),
                     Err(e) => {
                         // 当前客户端不包含该工具或调用失败，继续尝试下一个

@@ -462,6 +462,8 @@ impl ReplSession {
 
         // 启动并初始化客户端
         let mut client = client;
+        // 设置服务器名称（用于 MCP 工具名前缀）
+        client.set_server_name(name.to_string());
         match client.start().await {
             Ok(()) => {
                 tracing::info!("MCP 服务器 '{}' 已启动", name);
@@ -643,16 +645,49 @@ impl ReplSession {
                     tracing::debug!("[AgentLoop] 迭代进度: {}/{}", current, max);
                 }
                 AgentStreamEvent::ApprovalRequired { tools } => {
-                    println!("\n⚠ 需要审批以下操作:");
+                    println!("\n━━━ 操作审批 ━━━");
                     for (name, risk, args) in &tools {
-                        let display_args = truncate_str(args, 100);
-                        println!("  [{}] {} ({})", risk, name, display_args);
+                        println!("工具: {}", name);
+                        println!("风险: {}", risk);
+
+                        // 解析参数 JSON，显示操作详情
+                        let args_value: serde_json::Value = serde_json::from_str(args).unwrap_or(serde_json::Value::Null);
+                        match name.as_str() {
+                            "run_command" => {
+                                if let Some(cmd) = args_value.get("command").and_then(|v| v.as_str()) {
+                                    println!("命令: {}", cmd);
+                                }
+                            }
+                            "edit_file" | "write_file" => {
+                                if let Some(path) = args_value.get("file_path").or_else(|| args_value.get("path")).and_then(|v| v.as_str()) {
+                                    println!("文件: {}", path);
+                                }
+                                if let Some(old) = args_value.get("old_str").and_then(|v| v.as_str()) {
+                                    println!("替换前: {}", truncate_str(old, 200));
+                                }
+                                if let Some(new) = args_value.get("new_str").and_then(|v| v.as_str()) {
+                                    println!("替换后: {}", truncate_str(new, 200));
+                                }
+                            }
+                            "delete_file" => {
+                                if let Some(path) = args_value.get("file_path").or_else(|| args_value.get("path")).and_then(|v| v.as_str()) {
+                                    println!("删除: {}", path);
+                                }
+                            }
+                            _ => {
+                                // 显示所有参数
+                                if !args_value.is_null() {
+                                    println!("参数: {}", serde_json::to_string_pretty(&args_value).unwrap_or_default());
+                                }
+                            }
+                        }
+                        println!("---");
                     }
-                    println!();
+                    println!("━━━━━━━━━━━━━━━");
 
                     // 交互式审批
                     if let Some(tx) = approval_tx {
-                        print!("是否批准? (y/n/a[全部批准]): ");
+                        print!("[y] 批准 [n] 拒绝 [a] 全部批准: ");
                         let _ = std::io::stdout().flush();
 
                         let mut input = String::new();
@@ -698,6 +733,15 @@ impl ReplSession {
                 }
                 AgentStreamEvent::SimplifyCompleted { file_path, suggestion_count, lines_savable } => {
                     println!("🔧 简化完成: {} ({} 个建议, 可节省 {} 行)", file_path, suggestion_count, lines_savable);
+                }
+                AgentStreamEvent::CommandOutput { stream_type, line } => {
+                    // 流式命令输出：stdout 正常显示，stderr 用黄色提示
+                    if stream_type == "stderr" {
+                        print!("\x1b[33m{}\x1b[0m\n", line);
+                    } else {
+                        println!("{}", line);
+                    }
+                    let _ = std::io::stdout().flush();
                 }
             }
         }
@@ -928,10 +972,16 @@ impl ReplSession {
         let mut tool_calls_map: std::collections::HashMap<u32, ToolCall> =
             std::collections::HashMap::new();
         let mut in_thinking = false;
+        let mut last_usage: Option<cncoder_models::types::Usage> = None;
 
         while let Some(chunk_result) = stream.next().await {
             match chunk_result {
                 Ok(chunk) => {
+                    // 提取 usage（最后一个 chunk 可能包含）
+                    if let Some(usage) = chunk.usage {
+                        last_usage = Some(usage);
+                    }
+
                     for choice in chunk.choices {
                         // 处理思考增量（灰色缩进显示）
                         if let Some(thinking_delta) = choice.delta.thinking {
@@ -997,6 +1047,12 @@ impl ReplSession {
         // 将工具调用按索引排序
         let mut tool_calls: Vec<ToolCall> = tool_calls_map.into_values().collect();
         tool_calls.sort_by_key(|tc| tc.id.clone());
+
+        // 更新 Token 统计（流式响应）
+        if let Some(usage) = last_usage {
+            self.total_prompt_tokens += usage.prompt_tokens as u64;
+            self.total_completion_tokens += usage.completion_tokens as u64;
+        }
 
         Ok((content, tool_calls))
     }
@@ -1795,8 +1851,7 @@ impl ReplSession {
     fn show_status(&self) {
         let provider_count = self.router.provider_count();
         let checkpoint_count = self.agent_loop.as_ref()
-            .and_then(|al| al.checkpoint_manager())
-            .map(|m| m.checkpoint_count())
+            .map(|al| al.checkpoint_count())
             .unwrap_or(0);
         let task_count = self.scheduler.list_tasks().len();
         let agent_loop_status = if self.agent_loop.is_some() { "已激活" } else { "未激活" };
@@ -1929,30 +1984,30 @@ impl ReplSession {
     /// 列出检查点
     fn list_checkpoints(&self) {
         if let Some(ref al) = self.agent_loop {
-            if let Some(manager) = al.checkpoint_manager() {
-                let checkpoints = manager.list_checkpoints();
-                if checkpoints.is_empty() {
-                    println!("暂无检查点");
-                    return;
-                }
-                println!("检查点列表 (共 {} 个):", checkpoints.len());
-                println!("{:<4} {:<36} {:<20} {:<15} 描述", "#", "ID", "时间", "触发原因");
-                println!("{}", "─".repeat(100));
-                for (i, cp) in checkpoints.iter().enumerate() {
-                    let trigger_str = match &cp.trigger {
-                        cncoder_core::checkpoint::CheckpointTrigger::FileCreated => "文件创建",
-                        cncoder_core::checkpoint::CheckpointTrigger::FileModified => "文件修改",
-                        cncoder_core::checkpoint::CheckpointTrigger::FileDeleted => "文件删除",
-                        cncoder_core::checkpoint::CheckpointTrigger::CommandExecuted => "命令执行",
-                        cncoder_core::checkpoint::CheckpointTrigger::Manual => "手动创建",
-                        cncoder_core::checkpoint::CheckpointTrigger::SubagentStart => "子代理开始",
-                        cncoder_core::checkpoint::CheckpointTrigger::PreCompaction => "压缩前",
-                    };
-                    let time_str = cp.created_at.format("%m-%d %H:%M:%S").to_string();
-                    println!("{:<4} {:<36} {:<20} {:<15} {}", i + 1, cp.id, time_str, trigger_str, cp.description);
-                }
-            } else {
+            let checkpoints = al.list_checkpoints_snapshot();
+            if al.checkpoint_callback().is_none() {
                 println!("检查点功能未启用（AgentLoop 未初始化检查点管理器）");
+                return;
+            }
+            if checkpoints.is_empty() {
+                println!("暂无检查点");
+                return;
+            }
+            println!("检查点列表 (共 {} 个):", checkpoints.len());
+            println!("{:<4} {:<36} {:<20} {:<15} 描述", "#", "ID", "时间", "触发原因");
+            println!("{}", "─".repeat(100));
+            for (i, cp) in checkpoints.iter().enumerate() {
+                let trigger_str = match &cp.trigger {
+                    cncoder_core::checkpoint::CheckpointTrigger::FileCreated => "文件创建",
+                    cncoder_core::checkpoint::CheckpointTrigger::FileModified => "文件修改",
+                    cncoder_core::checkpoint::CheckpointTrigger::FileDeleted => "文件删除",
+                    cncoder_core::checkpoint::CheckpointTrigger::CommandExecuted => "命令执行",
+                    cncoder_core::checkpoint::CheckpointTrigger::Manual => "手动创建",
+                    cncoder_core::checkpoint::CheckpointTrigger::SubagentStart => "子代理开始",
+                    cncoder_core::checkpoint::CheckpointTrigger::PreCompaction => "压缩前",
+                };
+                let time_str = cp.created_at.format("%m-%d %H:%M:%S").to_string();
+                println!("{:<4} {:<36} {:<20} {:<15} {}", i + 1, cp.id, time_str, trigger_str, cp.description);
             }
         } else {
             println!("简化循环模式下不支持检查点操作");
@@ -1969,16 +2024,11 @@ impl ReplSession {
                 idx
             } else {
                 // 按 ID 查找：计算步数
-                if let Some(manager) = al.checkpoint_manager() {
-                    let checkpoints = manager.list_checkpoints();
-                    if let Some(pos) = checkpoints.iter().position(|cp| cp.id == target) {
-                        checkpoints.len() - pos
-                    } else {
-                        println!("未找到检查点: {}", target);
-                        return Ok(());
-                    }
+                let checkpoints = al.list_checkpoints_snapshot();
+                if let Some(pos) = checkpoints.iter().position(|cp| cp.id == target) {
+                    checkpoints.len() - pos
                 } else {
-                    println!("检查点功能未启用");
+                    println!("未找到检查点: {}", target);
                     return Ok(());
                 }
             };
@@ -2038,6 +2088,8 @@ fn create_executor(plan_mode: bool, project_dir: &str) -> Arc<ToolExecutor> {
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
         os_sandbox_config: None,
+        checkpoint_callback: None,
+        output_callback: None,
     };
     Arc::new(ToolExecutor::new(registry, context))
 }

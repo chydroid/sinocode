@@ -1135,6 +1135,8 @@ pub struct AnthropicSseStream {
     message_id: String,
     /// 模型名称（从 message_start 事件中提取）
     model: String,
+    /// 输入 Token 数（从 message_start 事件的 usage 中提取）
+    input_tokens: u32,
     /// 是否完成
     done: bool,
 }
@@ -1149,6 +1151,7 @@ impl AnthropicSseStream {
             buffer: String::new(),
             message_id: String::new(),
             model: String::new(),
+            input_tokens: 0,
             done: false,
         }
     }
@@ -1166,6 +1169,8 @@ impl AnthropicSseStream {
                 if let Some(msg) = parsed["message"].as_object() {
                     self.message_id = msg["id"].as_str().unwrap_or("").to_string();
                     self.model = msg["model"].as_str().unwrap_or("").to_string();
+                    // 提取 input_tokens（Anthropic 在 message_start 中提供）
+                    self.input_tokens = msg["usage"]["input_tokens"].as_u64().unwrap_or(0) as u32;
                 }
                 // message_start 不产生输出块
                 None
@@ -1196,6 +1201,7 @@ impl AnthropicSseStream {
                                 },
                                 finish_reason: None,
                             }],
+                            usage: None,
                         }))
                     }
                     // thinking 和 text 块的开始不需要输出
@@ -1222,6 +1228,7 @@ impl AnthropicSseStream {
                                 },
                                 finish_reason: None,
                             }],
+                            usage: None,
                         }))
                     }
                     "input_json_delta" => {
@@ -1244,6 +1251,7 @@ impl AnthropicSseStream {
                                 },
                                 finish_reason: None,
                             }],
+                            usage: None,
                         }))
                     }
                     "thinking_delta" => {
@@ -1261,6 +1269,7 @@ impl AnthropicSseStream {
                                 },
                                 finish_reason: None,
                             }],
+                            usage: None,
                         }))
                     }
                     _ => None,
@@ -1271,6 +1280,20 @@ impl AnthropicSseStream {
                     .as_str()
                     .unwrap_or("stop")
                     .to_string();
+
+                // 从 message_delta 中提取 usage 信息
+                let usage = if parsed["usage"].is_object() {
+                    let output_tokens = parsed["usage"]["output_tokens"].as_u64().unwrap_or(0) as u32;
+                    let input_tokens = self.input_tokens;
+                    Some(Usage {
+                        prompt_tokens: input_tokens,
+                        completion_tokens: output_tokens,
+                        total_tokens: input_tokens + output_tokens,
+                    })
+                } else {
+                    None
+                };
+
                 Some(Ok(ChatStreamChunk {
                     id: self.message_id.clone(),
                     model: self.model.clone(),
@@ -1284,6 +1307,7 @@ impl AnthropicSseStream {
                         },
                         finish_reason: Some(stop_reason),
                     }],
+                    usage,
                 }))
             }
             "content_block_stop" | "message_stop" => {

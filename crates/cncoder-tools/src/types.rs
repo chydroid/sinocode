@@ -10,6 +10,30 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+// =============================================================================
+// 检查点回调 trait
+// =============================================================================
+
+/// 检查点回调 trait
+///
+/// 定义工具执行器在写操作前创建检查点的接口。
+/// 由 cncoder-core 的 CheckpointManager 实现，
+/// 通过依赖倒置避免 cncoder-tools 对 cncoder-core 的循环依赖。
+#[async_trait::async_trait]
+pub trait CheckpointCallback: Send + Sync {
+    /// 在写操作前创建检查点
+    ///
+    /// # 参数
+    /// - `description`: 检查点描述
+    /// - `affected_files`: 受影响的文件路径列表
+    async fn create_checkpoint_before_write(
+        &self,
+        description: &str,
+        affected_files: Vec<String>,
+    );
+}
 
 // =============================================================================
 // 工具定义
@@ -110,6 +134,8 @@ pub enum ToolCategory {
     UserInteraction,
     /// 系统信息
     System,
+    /// MCP 外部工具
+    Mcp,
     /// 自定义分类
     Custom(String),
 }
@@ -202,7 +228,7 @@ impl ToolExecutionResult {
 /// 工具调用上下文
 ///
 /// 包含工具执行时的环境信息，如工作目录、沙箱配置等。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ToolContext {
     /// 工作目录
     pub working_dir: String,
@@ -224,6 +250,14 @@ pub struct ToolContext {
 
     /// OS 级沙箱配置（可选）
     pub os_sandbox_config: Option<cncoder_sandbox::OsSandboxConfig>,
+
+    /// 检查点回调（可选，用于在写操作前自动创建检查点）
+    pub checkpoint_callback: Option<Arc<dyn CheckpointCallback>>,
+
+    /// 流式输出回调（可选，用于命令执行时实时输出）
+    /// 参数: (stream_type, line)，stream_type 为 "stdout" 或 "stderr"
+    #[allow(clippy::type_complexity)]
+    pub output_callback: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
 }
 
 impl Default for ToolContext {
@@ -236,6 +270,8 @@ impl Default for ToolContext {
             max_file_read_size: 10 * 1024 * 1024, // 10MB
             command_timeout_secs: 120,
             os_sandbox_config: None,
+            checkpoint_callback: None,
+            output_callback: None,
         }
     }
 }

@@ -9,11 +9,15 @@
 // =============================================================================
 
 use crate::error::{ToolError, ToolResult};
+use crate::mcp::McpClient;
 use crate::registry::ToolRegistry;
 use crate::types::{RiskLevel, ToolContext, ToolExecutionResult};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::io::AsyncBufReadExt;
+use tokio::sync::Mutex;
+use tracing::warn;
 
 /// 工具执行器
 ///
@@ -26,12 +30,19 @@ pub struct ToolExecutor {
 
     /// 执行上下文
     context: ToolContext,
+
+    /// MCP 客户端列表（可选，用于执行 MCP 工具）
+    mcp_clients: Option<Arc<Mutex<Vec<McpClient>>>>,
 }
 
 impl ToolExecutor {
     /// 创建新的工具执行器
     pub fn new(registry: Arc<ToolRegistry>, context: ToolContext) -> Self {
-        Self { registry, context }
+        Self {
+            registry,
+            context,
+            mcp_clients: None,
+        }
     }
 
     /// 获取执行上下文
@@ -47,6 +58,27 @@ impl ToolExecutor {
     /// 获取工具注册表
     pub fn registry(&self) -> &Arc<ToolRegistry> {
         &self.registry
+    }
+
+    /// 获取工具注册表的可变引用
+    ///
+    /// 用于动态注册/注销工具（如 MCP 工具）。
+    pub fn registry_mut(&mut self) -> &mut ToolRegistry {
+        // Arc 内部获取可变引用
+        Arc::get_mut(&mut self.registry)
+            .expect("registry_mut 只在 Arc 引用计数为 1 时可用")
+    }
+
+    /// 设置 MCP 客户端列表
+    ///
+    /// 设置后，ToolExecutor 可以执行以 `mcp__` 开头的 MCP 工具。
+    pub fn set_mcp_clients(&mut self, clients: Arc<Mutex<Vec<McpClient>>>) {
+        self.mcp_clients = Some(clients);
+    }
+
+    /// 获取 MCP 客户端列表的引用
+    pub fn mcp_clients(&self) -> Option<&Arc<Mutex<Vec<McpClient>>>> {
+        self.mcp_clients.as_ref()
     }
 
     /// 执行工具
@@ -70,6 +102,13 @@ impl ToolExecutor {
         args: &serde_json::Value,
     ) -> ToolResult<ToolExecutionResult> {
         let start = Instant::now();
+
+        // MCP 工具特殊处理：以 mcp__ 开头的工具名走 MCP 执行路径
+        if tool_name.starts_with("mcp__") {
+            let result = self.execute_mcp_tool(tool_name, args).await?;
+            let duration = start.elapsed().as_millis() as u64;
+            return Ok(result.with_duration(duration));
+        }
 
         // 1. 查找工具
         let tool = self
@@ -95,7 +134,16 @@ impl ToolExecutor {
 
         tracing::debug!("执行工具: {} (参数: {})", tool_name, args);
 
-        // 4. 分发执行工具
+        // 4. 写操作前自动创建检查点
+        if Self::is_write_operation(tool_name) {
+            if let Some(ref callback) = self.context.checkpoint_callback {
+                let affected_files = Self::extract_affected_files(tool_name, args);
+                let description = format!("自动检查点: {} 执行前", tool_name);
+                callback.create_checkpoint_before_write(&description, affected_files).await;
+            }
+        }
+
+        // 5. 分发执行工具
         let result = match_tool_and_execute(tool_name, args, &self.context).await?;
 
         let duration = start.elapsed().as_millis() as u64;
@@ -188,6 +236,113 @@ impl ToolExecutor {
             }
         }
         results
+    }
+
+    /// 执行 MCP 工具
+    ///
+    /// 解析 `mcp__{server_name}__{tool_name}` 格式的工具名，
+    /// 找到对应的 MCP 客户端并调用工具。
+    async fn execute_mcp_tool(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> ToolResult<ToolExecutionResult> {
+        // 解析工具名: mcp__server_name__tool_name
+        let parts: Vec<&str> = tool_name.splitn(3, "__").collect();
+        if parts.len() != 3 {
+            return Err(ToolError::ExecutionFailed {
+                tool: tool_name.to_string(),
+                message: format!("无效的 MCP 工具名格式: '{}', 期望格式: mcp__server_name__tool_name", tool_name),
+            });
+        }
+        let server_name = parts[1];
+        let actual_tool_name = parts[2];
+
+        // 通过 mcp_clients 调用
+        if let Some(clients) = &self.mcp_clients {
+            let mut clients = clients.lock().await;
+            for client in clients.iter_mut() {
+                // 通过 server_name 精确匹配 MCP 服务器
+                if client.server_name() != server_name {
+                    continue;
+                }
+                match client.call_tool(actual_tool_name, args.clone()).await {
+                    Ok(result) => return Ok(result),
+                    Err(e) => {
+                        return Err(ToolError::ExecutionFailed {
+                            tool: tool_name.to_string(),
+                            message: format!("MCP 工具调用失败 (服务器: '{}', 工具: '{}'): {}", server_name, actual_tool_name, e),
+                        });
+                    }
+                }
+            }
+        }
+
+        Err(ToolError::ToolNotFound(format!(
+            "MCP 工具 '{}' 未找到（服务器: '{}'）",
+            actual_tool_name, server_name
+        )))
+    }
+
+    /// 判断工具是否为写操作
+    ///
+    /// 写操作在执行前需要自动创建检查点。
+    fn is_write_operation(tool_name: &str) -> bool {
+        matches!(
+            tool_name,
+            "write_file"
+                | "edit_file"
+                | "delete_file"
+                | "apply_patch"
+                | "run_command"
+                | "create_directory"
+                | "move_file"
+                | "copy_file"
+        )
+    }
+
+    /// 从工具参数中提取受影响的文件路径
+    fn extract_affected_files(tool_name: &str, args: &serde_json::Value) -> Vec<String> {
+        match tool_name {
+            "write_file" | "edit_file" | "delete_file" => {
+                args.get("file_path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| vec![s.to_string()])
+                    .unwrap_or_default()
+            }
+            "apply_patch" => {
+                // apply_patch 的 operations 数组中每个操作都有 file_path
+                args.get("operations")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|op| op.get("file_path").and_then(|v| v.as_str()).map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            "create_directory" => {
+                args.get("path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| vec![s.to_string()])
+                    .unwrap_or_default()
+            }
+            "move_file" | "copy_file" => {
+                let mut files = Vec::new();
+                if let Some(src) = args.get("source").and_then(|v| v.as_str()) {
+                    files.push(src.to_string());
+                }
+                if let Some(dst) = args.get("destination").and_then(|v| v.as_str()) {
+                    files.push(dst.to_string());
+                }
+                files
+            }
+            "run_command" => {
+                // 命令执行可能影响任何文件，无法确定具体文件
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -563,8 +718,9 @@ async fn execute_write_file(
 
 /// 执行 edit_file：编辑文件（查找替换）
 ///
-/// 参数: file_path (必须), old_str (必须), new_str (必须)
+/// 参数: file_path (必须), old_str (必须), new_str (必须), start_line (可选)
 /// old_str 必须唯一匹配，否则报错
+/// 精确匹配失败时尝试缩进无关的模糊匹配
 async fn execute_edit_file(
     args: &serde_json::Value,
     context: &ToolContext,
@@ -591,6 +747,8 @@ async fn execute_edit_file(
         message: "缺少必需参数 new_str".to_string(),
     })?;
 
+    let start_line = get_optional_u64_arg(args, "start_line");
+
     let full_path = resolve_path(file_path, context)?;
 
     // 读取文件内容
@@ -603,33 +761,100 @@ async fn execute_edit_file(
 
     // 查找 old_str 的匹配次数
     let match_count = content.matches(old_str).count();
-    if match_count == 0 {
-        return Err(ToolError::ExecutionFailed {
-            tool: "edit_file".to_string(),
-            message: format!("在文件 '{}' 中未找到要替换的内容", full_path.display()),
-        });
-    }
-    if match_count > 1 {
-        return Err(ToolError::ExecutionFailed {
-            tool: "edit_file".to_string(),
-            message: format!(
-                "在文件 '{}' 中找到 {} 处匹配，old_str 必须唯一匹配",
-                full_path.display(),
-                match_count
-            ),
-        });
-    }
 
-    // 执行替换
-    let new_content = content.replacen(old_str, new_str, 1);
+    if match_count == 1 {
+        // 精确匹配唯一，直接替换
+        let new_content = content.replacen(old_str, new_str, 1);
+        write_edit_file(&full_path, &new_content)?;
+    } else if match_count > 1 {
+        // 多处精确匹配，尝试用 start_line 缩小范围
+        if let Some(start) = start_line {
+            let start = start as usize;
+            let lines: Vec<&str> = content.lines().collect();
+            let search_start = start.saturating_sub(5);
+            let search_end = (start + 5).min(lines.len());
 
-    // 写回文件
-    tokio::fs::write(&full_path, &new_content).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "edit_file".to_string(),
-            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+            // 在指定行号范围内搜索
+            let range_content: String = lines[search_start..search_end].join("\n");
+            let range_match_count = range_content.matches(old_str).count();
+
+            if range_match_count == 1 {
+                // 在范围内找到唯一匹配，定位到原始内容中替换
+                let range_pos = range_content.find(old_str).unwrap();
+                // 计算在原始内容中的位置
+                let prefix: String = lines[..search_start].join("\n");
+                let original_pos = if search_start > 0 {
+                    prefix.len() + 1 + range_pos // +1 是 join 的 \n
+                } else {
+                    range_pos
+                };
+
+                let mut new_content = content.clone();
+                new_content.replace_range(original_pos..original_pos + old_str.len(), new_str);
+                write_edit_file(&full_path, &new_content)?;
+            } else {
+                return Err(ToolError::ExecutionFailed {
+                    tool: "edit_file".to_string(),
+                    message: format!(
+                        "在文件 '{}' 中找到 {} 处匹配，在指定行号 {} 附近找到 {} 处匹配，old_str 必须唯一匹配",
+                        full_path.display(), match_count, start, range_match_count
+                    ),
+                });
+            }
+        } else {
+            return Err(ToolError::ExecutionFailed {
+                tool: "edit_file".to_string(),
+                message: format!(
+                    "在文件 '{}' 中找到 {} 处匹配，old_str 必须唯一匹配。可以提供 start_line 参数缩小搜索范围",
+                    full_path.display(),
+                    match_count
+                ),
+            });
         }
-    })?;
+    } else {
+        // 精确匹配失败，尝试缩进无关的模糊匹配
+        let normalized_old = normalize_whitespace(old_str);
+        let normalized_content = normalize_whitespace(&content);
+        let fuzzy_count = normalized_content.matches(&normalized_old).count();
+
+        if fuzzy_count == 1 {
+            // 找到唯一模糊匹配，定位到原始内容中替换
+            let fuzzy_pos = normalized_content.find(&normalized_old).unwrap();
+            // 将模糊匹配的位置映射回原始内容
+            let (original_start, original_end) =
+                map_fuzzy_pos_to_original(&content, &normalized_content, fuzzy_pos, &normalized_old);
+
+            warn!("精确匹配失败，使用缩进无关匹配");
+            let mut new_content = content.clone();
+            new_content.replace_range(original_start..original_end, new_str);
+            write_edit_file(&full_path, &new_content)?;
+        } else if fuzzy_count > 1 {
+            return Err(ToolError::ExecutionFailed {
+                tool: "edit_file".to_string(),
+                message: format!(
+                    "缩进无关匹配找到 {} 处，请提供更多上下文或使用 start_line 参数",
+                    fuzzy_count
+                ),
+            });
+        } else {
+            // 精确和模糊匹配都失败，返回附近行内容帮助模型修正
+            let mut hint = "未找到匹配内容。文件前 10 行:\n".to_string();
+            for (i, line) in content.lines().take(10).enumerate() {
+                hint.push_str(&format!("{:>6}\t{}\n", i + 1, line));
+            }
+            if let Some(start) = start_line {
+                let start = start as usize;
+                hint.push_str(&format!("\n第 {} 行附近:\n", start));
+                for (i, line) in content.lines().skip(start.saturating_sub(3)).take(7).enumerate() {
+                    hint.push_str(&format!("{:>6}\t{}\n", start.saturating_sub(3) + i + 1, line));
+                }
+            }
+            return Err(ToolError::ExecutionFailed {
+                tool: "edit_file".to_string(),
+                message: hint,
+            });
+        }
+    }
 
     // 生成变更摘要，帮助模型确认修改是否正确
     let old_preview = truncate_str_preview(old_str, 200);
@@ -644,6 +869,81 @@ async fn execute_edit_file(
     );
 
     Ok(ToolExecutionResult::success("edit_file", summary))
+}
+
+/// 写入编辑后的文件内容
+fn write_edit_file(full_path: &Path, new_content: &str) -> ToolResult<()> {
+    std::fs::write(full_path, new_content).map_err(|e| ToolError::ExecutionFailed {
+        tool: "edit_file".to_string(),
+        message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+    })
+}
+
+/// 规范化空白：去除每行首尾空白，用单个换行连接
+fn normalize_whitespace(s: &str) -> String {
+    s.lines()
+        .map(|line| line.trim())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 将模糊匹配的位置映射回原始内容
+///
+/// 通过逐字符映射，将规范化内容中的位置转换为原始内容中的位置
+fn map_fuzzy_pos_to_original(
+    original: &str,
+    normalized: &str,
+    fuzzy_pos: usize,
+    normalized_old: &str,
+) -> (usize, usize) {
+    // 构建原始位置到规范化位置的映射
+    let mut orig_to_norm: Vec<(usize, usize)> = Vec::new();
+    let mut orig_idx = 0;
+    let mut norm_idx = 0;
+    let orig_chars: Vec<char> = original.chars().collect();
+
+    while orig_idx < orig_chars.len() && norm_idx < normalized.len() {
+        let orig_ch = orig_chars[orig_idx];
+        let norm_ch = normalized.chars().nth(norm_idx);
+
+        if orig_ch == '\n' {
+            // 原始内容中的换行，检查规范化内容是否也是换行
+            if norm_ch == Some('\n') {
+                orig_to_norm.push((orig_idx, norm_idx));
+                orig_idx += 1;
+                norm_idx += 1;
+            } else {
+                // 原始有换行但规范化没有（行首空白被 trim 了）
+                orig_idx += 1;
+            }
+        } else if orig_ch.is_whitespace() {
+            // 跳过原始内容中的行首空白
+            orig_idx += 1;
+        } else if norm_ch == Some(orig_ch) {
+            orig_to_norm.push((orig_idx, norm_idx));
+            orig_idx += 1;
+            norm_idx += 1;
+        } else {
+            // 字符不匹配，推进规范化索引
+            norm_idx += 1;
+        }
+    }
+
+    // 找到 fuzzy_pos 对应的原始位置
+    let original_start = orig_to_norm
+        .iter()
+        .find(|&&(_, ni)| ni == fuzzy_pos)
+        .map(|&(oi, _)| oi)
+        .unwrap_or(0);
+
+    let fuzzy_end = fuzzy_pos + normalized_old.len();
+    let original_end = orig_to_norm
+        .iter()
+        .find(|&&(_, ni)| ni >= fuzzy_end)
+        .map(|&(oi, _)| oi)
+        .unwrap_or_else(|| original.len());
+
+    (original_start, original_end)
 }
 
 /// 执行 delete_file：删除文件
@@ -949,10 +1249,13 @@ fn is_dangerous_command(command: &str) -> bool {
 
 /// 执行 run_command：执行 shell 命令
 ///
-/// 参数: command (必须), cwd (可选), timeout_ms (可选)
+/// 参数: command (必须), cwd (可选), timeout_ms (可选), stream (可选，默认 true)
 ///
 /// 当 OS 级沙箱启用时，使用沙箱执行命令以实现 OS 级隔离；
 /// 否则使用常规的 shell 命令执行。
+///
+/// 当 context.output_callback 可用时，使用流式输出模式（spawn + 逐行读取），
+/// 实时将 stdout/stderr 行通过回调发送；否则使用原来的 cmd.output() 等待全部输出。
 async fn execute_run_command(
     args: &serde_json::Value,
     context: &ToolContext,
@@ -976,6 +1279,12 @@ async fn execute_run_command(
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
 
     let timeout_ms = get_optional_u64_arg(args, "timeout_ms").unwrap_or(context.timeout_ms);
+
+    // 是否启用流式输出（默认 true，且需要 output_callback 可用）
+    let stream_output = args
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     // 检查是否启用 OS 级沙箱
     if let Some(ref os_sandbox_config) = context.os_sandbox_config {
@@ -1038,6 +1347,12 @@ async fn execute_run_command(
         ("sh", "-c")
     };
 
+    // 如果有流式输出回调且 stream_output 为 true，使用流式模式
+    if stream_output && context.output_callback.is_some() {
+        return execute_run_command_streaming(command, &cwd, effective_timeout, shell, shell_arg, context).await;
+    }
+
+    // 非流式模式：使用原来的 cmd.output() 等待全部输出
     let mut cmd = tokio::process::Command::new(shell);
     cmd.arg(shell_arg)
         .arg(command)
@@ -1073,6 +1388,132 @@ async fn execute_run_command(
         format!(
             "命令退出码: {}\n[stdout] {}\n[stderr] {}",
             exit_code, stdout, stderr
+        )
+    };
+
+    // 即使命令执行失败（非零退出码），也返回成功的结果，将错误信息包含在内容中
+    Ok(ToolExecutionResult::success("run_command", result_content))
+}
+
+/// 流式执行命令：使用 spawn + 逐行读取，实时通过回调发送输出
+async fn execute_run_command_streaming(
+    command: &str,
+    cwd: &Path,
+    effective_timeout: std::time::Duration,
+    shell: &str,
+    shell_arg: &str,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let mut cmd = tokio::process::Command::new(shell);
+    cmd.arg(shell_arg)
+        .arg(command)
+        .current_dir(cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    // 启动进程
+    let mut child = cmd.spawn().map_err(|e| ToolError::ExecutionFailed {
+        tool: "run_command".to_string(),
+        message: format!("启动命令失败: {}", e),
+    })?;
+
+    let stdout = child.stdout.take().ok_or_else(|| ToolError::ExecutionFailed {
+        tool: "run_command".to_string(),
+        message: "无法获取 stdout 管道".to_string(),
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| ToolError::ExecutionFailed {
+        tool: "run_command".to_string(),
+        message: "无法获取 stderr 管道".to_string(),
+    })?;
+
+    // 使用 BufReader 逐行读取
+    let stdout_reader = tokio::io::BufReader::new(stdout);
+    let stderr_reader = tokio::io::BufReader::new(stderr);
+
+    let mut stdout_lines = stdout_reader.lines();
+    let mut stderr_lines = stderr_reader.lines();
+
+    let mut stdout_content = String::new();
+    let mut stderr_content = String::new();
+
+    let callback = context.output_callback.as_ref().unwrap();
+
+    // 带超时的并发读取
+    let read_result = tokio::time::timeout(effective_timeout, async {
+        let mut stdout_done = false;
+        let mut stderr_done = false;
+        loop {
+            tokio::select! {
+                result = stdout_lines.next_line(), if !stdout_done => {
+                    match result {
+                        Ok(Some(text)) => {
+                            stdout_content.push_str(&text);
+                            stdout_content.push('\n');
+                            // 通过回调发送流式输出
+                            callback("stdout", &text);
+                        }
+                        Ok(None) | Err(_) => {
+                            // stdout 已结束
+                            stdout_done = true;
+                        }
+                    }
+                }
+                result = stderr_lines.next_line(), if !stderr_done => {
+                    match result {
+                        Ok(Some(text)) => {
+                            stderr_content.push_str(&text);
+                            stderr_content.push('\n');
+                            // 通过回调发送流式输出
+                            callback("stderr", &text);
+                        }
+                        Ok(None) | Err(_) => {
+                            // stderr 已结束
+                            stderr_done = true;
+                        }
+                    }
+                }
+            }
+            // 两个流都读完则退出循环
+            if stdout_done && stderr_done {
+                break;
+            }
+        }
+    }).await;
+
+    // 等待进程退出
+    let exit_status = child.wait().await.ok();
+    let exit_code = exit_status.and_then(|s| s.code()).unwrap_or(-1);
+
+    if read_result.is_err() {
+        // 超时，kill 进程
+        let _ = child.start_kill();
+
+        let stdout_truncated = truncate_output(&stdout_content, 25000);
+        let stderr_truncated = truncate_output(&stderr_content, 10000);
+
+        return Ok(ToolExecutionResult::failure(
+            "run_command",
+            format!(
+                "命令超时（{:?}），已终止\n\n{}\n{}",
+                effective_timeout, stdout_truncated, stderr_truncated
+            ),
+        ));
+    }
+
+    // 截断输出
+    let stdout_truncated = truncate_output(&stdout_content, 50000);
+    let stderr_truncated = truncate_output(&stderr_content, 10000);
+
+    let result_content = if exit_code == 0 {
+        if stderr_truncated.is_empty() {
+            stdout_truncated
+        } else {
+            format!("{}\n[stderr] {}", stdout_truncated, stderr_truncated)
+        }
+    } else {
+        format!(
+            "命令退出码: {}\n[stdout] {}\n[stderr] {}",
+            exit_code, stdout_truncated, stderr_truncated
         )
     };
 
@@ -2399,6 +2840,8 @@ mod tests {
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 0,
             os_sandbox_config: None,
+            checkpoint_callback: None,
+            output_callback: None,
         }
     }
 

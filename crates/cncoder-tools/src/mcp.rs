@@ -869,6 +869,8 @@ impl McpHttpClient {
 /// 统一接口，支持 stdio 和 HTTP 两种传输方式。
 /// 根据配置自动选择传输方式。
 pub struct McpClient {
+    /// 服务器名称（用于标识和工具名前缀）
+    server_name: String,
     /// 内部传输客户端
     inner: McpClientInner,
 }
@@ -884,7 +886,9 @@ enum McpClientInner {
 impl McpClient {
     /// 创建新的 stdio MCP 客户端（向后兼容）
     pub fn new(config: McpServerConfig) -> Self {
+        let name = config.name.clone();
         Self {
+            server_name: name,
             inner: McpClientInner::Stdio(Box::new(StdioMcpClient::new(config))),
         }
     }
@@ -900,11 +904,13 @@ impl McpClient {
                     env: env.clone(),
                 };
                 Self {
+                    server_name: "stdio-server".to_string(),
                     inner: McpClientInner::Stdio(Box::new(StdioMcpClient::new(server_config))),
                 }
             }
             McpTransportConfig::Http { url, headers } => {
                 Self {
+                    server_name: "http-server".to_string(),
                     inner: McpClientInner::Http(McpHttpClient::with_headers(
                         url.clone(),
                         headers.clone(),
@@ -912,6 +918,16 @@ impl McpClient {
                 }
             }
         }
+    }
+
+    /// 获取服务器名称
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
+    /// 设置服务器名称
+    pub fn set_server_name(&mut self, name: String) {
+        self.server_name = name;
     }
 
     /// 启动 MCP 客户端并初始化

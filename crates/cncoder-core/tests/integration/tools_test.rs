@@ -23,6 +23,8 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 0,
         os_sandbox_config: None,
+        checkpoint_callback: None,
+        output_callback: None,
     };
     ToolExecutor::new(registry, context)
 }

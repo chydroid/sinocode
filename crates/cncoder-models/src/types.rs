@@ -341,6 +341,10 @@ pub struct ChatStreamChunk {
 
     /// 增量内容
     pub choices: Vec<StreamChoice>,
+
+    /// 使用量（流式响应的最后一个 chunk 可能包含）
+    #[serde(default)]
+    pub usage: Option<Usage>,
 }
 
 /// 流式响应选项

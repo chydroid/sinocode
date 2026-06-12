@@ -281,6 +281,8 @@ impl AppState {
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 120,
             os_sandbox_config: None,
+            checkpoint_callback: None,
+            output_callback: None,
         };
         let executor = Arc::new(ToolExecutor::new(registry, tool_context));
 
@@ -594,6 +596,13 @@ async fn send_message(
                                 "file_path": file_path,
                                 "suggestion_count": suggestion_count,
                                 "lines_savable": lines_savable,
+                            }),
+                        },
+                        AgentStreamEvent::CommandOutput { stream_type, line } => AgentEventData {
+                            event_type: "command_output".to_string(),
+                            data: serde_json::json!({
+                                "stream_type": stream_type,
+                                "line": line,
                             }),
                         },
                     };

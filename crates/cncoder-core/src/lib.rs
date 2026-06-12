@@ -33,7 +33,7 @@ pub mod convert;
 // 重新导出核心类型，方便外部使用
 pub use agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentLoopState, AgentOutput, AgentState, AgentStreamEvent, ApprovalDecision, PlannedStep, ReviewDimension, ReviewIssue, ReviewResult, ComplexityIssue, SimplifySuggestion, SimplifyResult, RunSingleResult};
 pub use checkpoint::{
-    Checkpoint, CheckpointManager, CheckpointMeta, CheckpointTrigger, FileSnapshot, RewindResult,
+    Checkpoint, CheckpointCallbackWrapper, CheckpointManager, CheckpointMeta, CheckpointTrigger, FileSnapshot, RewindResult,
 };
 pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig, ServerConfig};
 pub use context::{CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget, load_project_instructions};

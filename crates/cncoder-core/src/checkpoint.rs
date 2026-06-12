@@ -13,6 +13,7 @@
 
 use crate::error::{CoreError, CoreResult};
 use chrono::{DateTime, Utc};
+use cncoder_tools::types::CheckpointCallback;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
@@ -535,6 +536,85 @@ impl CheckpointManager {
         let json = std::fs::read_to_string(path)?;
         let index: Vec<CheckpointMeta> = serde_json::from_str(&json)?;
         Ok(index)
+    }
+}
+
+// =============================================================================
+// CheckpointCallback 实现
+// =============================================================================
+
+/// 检查点回调包装器
+///
+/// 使用内部可变性（Mutex）包装 CheckpointManager，
+/// 使其可以在 &self 上下文中调用 create_checkpoint（需要 &mut self）。
+/// 这是为了满足 cncoder-tools 中 CheckpointCallback trait 的接口要求。
+pub struct CheckpointCallbackWrapper {
+    /// 内部可变的检查点管理器
+    inner: tokio::sync::Mutex<CheckpointManager>,
+}
+
+impl CheckpointCallbackWrapper {
+    /// 从 CheckpointManager 创建回调包装器
+    pub fn new(manager: CheckpointManager) -> Self {
+        Self {
+            inner: tokio::sync::Mutex::new(manager),
+        }
+    }
+
+    /// 获取内部管理器的可变引用（用于 rewind 等需要 &mut 的操作）
+    pub async fn lock(&self) -> tokio::sync::MutexGuard<'_, CheckpointManager> {
+        self.inner.lock().await
+    }
+
+    /// 获取检查点数量（同步方法，使用 try_lock 避免阻塞）
+    ///
+    /// 如果无法获取锁（锁被占用），返回 0。
+    pub fn checkpoint_count(&self) -> usize {
+        match self.inner.try_lock() {
+            Ok(guard) => guard.checkpoint_count(),
+            Err(_) => 0,
+        }
+    }
+
+    /// 获取检查点列表的快照（同步方法，使用 try_lock 避免阻塞）
+    ///
+    /// 如果无法获取锁（锁被占用），返回空列表。
+    pub fn list_checkpoints_snapshot(&self) -> Vec<crate::checkpoint::CheckpointMeta> {
+        match self.inner.try_lock() {
+            Ok(guard) => guard.list_checkpoints().to_vec(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CheckpointCallback for CheckpointCallbackWrapper {
+    /// 在写操作前自动创建检查点
+    ///
+    /// 通过 Mutex 获取内部可变引用，调用 CheckpointManager::create_checkpoint。
+    /// 检查点创建失败时仅记录警告，不阻断工具执行。
+    async fn create_checkpoint_before_write(
+        &self,
+        description: &str,
+        affected_files: Vec<String>,
+    ) {
+        let mut manager = self.inner.lock().await;
+        match manager
+            .create_checkpoint(
+                CheckpointTrigger::FileModified,
+                description.to_string(),
+                affected_files,
+                &[], // 自动检查点不保存对话历史
+            )
+            .await
+        {
+            Ok(cp_id) => {
+                debug!("写操作前自动创建检查点: {}", cp_id);
+            }
+            Err(e) => {
+                warn!("自动创建检查点失败: {}，继续执行工具", e);
+            }
+        }
     }
 }
 

@@ -8,6 +8,7 @@
 // =============================================================================
 
 use crate::error::{ToolError, ToolResult};
+use crate::mcp::McpTool;
 use crate::types::{RiskLevel, Tool, ToolCategory};
 use std::collections::HashMap;
 
@@ -126,6 +127,71 @@ impl ToolRegistry {
     pub fn clear(&mut self) {
         self.tools.clear();
         self.category_index.clear();
+    }
+
+    /// 注册单个 MCP 工具
+    ///
+    /// 将 MCP 服务器提供的工具注册到工具注册表中，
+    /// 工具名称格式为 `mcp__{server_name}__{tool_name}`，
+    /// 以便与内置工具区分，并在执行时路由到正确的 MCP 服务器。
+    pub fn register_mcp_tool(&mut self, tool: McpTool, server_name: String) {
+        let registered_name = format!("mcp__{}__{}", server_name, tool.name);
+        let registered = Tool::new(
+            &registered_name,
+            tool.description.clone(),
+            ToolCategory::Mcp,
+            RiskLevel::Low, // MCP 工具默认低风险
+        )
+        .with_parameters(tool.input_schema.clone())
+        .with_parallelizable(true); // MCP 工具默认可并发
+
+        // 忽略名称冲突（MCP 工具可能重复注册）
+        if self.tools.contains_key(&registered_name) {
+            tracing::debug!("MCP 工具 '{}' 已注册，跳过重复注册", registered_name);
+            return;
+        }
+
+        let name = registered.name.clone();
+        let category = registered.category.clone();
+
+        self.tools.insert(name.clone(), registered);
+        self.category_index
+            .entry(category)
+            .or_default()
+            .push(name.clone());
+
+        tracing::debug!("注册 MCP 工具: {} (来自服务器: {})", name, server_name);
+    }
+
+    /// 批量注册 MCP 工具
+    ///
+    /// 将一个 MCP 服务器提供的所有工具注册到工具注册表中。
+    pub fn register_mcp_tools(&mut self, tools: Vec<McpTool>, server_name: &str) {
+        for tool in tools {
+            self.register_mcp_tool(tool, server_name.to_string());
+        }
+    }
+
+    /// 移除指定 MCP 服务器的所有工具
+    ///
+    /// 根据 `mcp__{server_name}__` 前缀匹配并移除对应的工具。
+    pub fn unregister_mcp_tools(&mut self, server_name: &str) {
+        let prefix = format!("mcp__{}__", server_name);
+        let to_remove: Vec<String> = self
+            .tools
+            .keys()
+            .filter(|name| name.starts_with(&prefix))
+            .cloned()
+            .collect();
+
+        for name in to_remove {
+            if let Some(tool) = self.tools.remove(&name) {
+                if let Some(names) = self.category_index.get_mut(&tool.category) {
+                    names.retain(|n| n != &name);
+                }
+                tracing::debug!("注销 MCP 工具: {}", name);
+            }
+        }
     }
 
     /// 检查工具是否可并发执行

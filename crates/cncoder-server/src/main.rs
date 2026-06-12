@@ -99,6 +99,8 @@ async fn main() -> anyhow::Result<()> {
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
         os_sandbox_config: None,
+        checkpoint_callback: None,
+        output_callback: None,
     };
     let executor = Arc::new(ToolExecutor::new(registry, tool_context));
     tracing::info!("工具执行器已初始化");
@@ -271,6 +273,8 @@ mod tests {
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 120,
             os_sandbox_config: None,
+            checkpoint_callback: None,
+            output_callback: None,
         };
         let executor = std::sync::Arc::new(cncoder_tools::executor::ToolExecutor::new(
             registry,
