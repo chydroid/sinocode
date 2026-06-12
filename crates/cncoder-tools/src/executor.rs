@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::Mutex;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// 工具执行器
 ///
@@ -288,27 +288,55 @@ impl ToolExecutor {
 
         // 通过 mcp_clients 调用
         if let Some(clients) = &self.mcp_clients {
+            debug!(
+                "execute_mcp_tool: 获取 mcp_clients 锁，工具名='{}'，服务器='{}'",
+                tool_name, server_name
+            );
             let mut clients = clients.lock().await;
+            debug!(
+                "execute_mcp_tool: 已获取锁，当前共 {} 个 MCP 客户端",
+                clients.len()
+            );
             for client in clients.iter_mut() {
                 // 通过 server_name 精确匹配 MCP 服务器
                 if client.server_name() != server_name {
                     continue;
                 }
+                debug!(
+                    "execute_mcp_tool: 找到匹配服务器 '{}'，调用工具 '{}'（60秒超时）",
+                    server_name, actual_tool_name
+                );
                 // MCP 工具调用加 60 秒超时，防止服务器无响应时无限阻塞
+                let call_start = std::time::Instant::now();
                 let call_result = tokio::time::timeout(
                     std::time::Duration::from_secs(60),
                     client.call_tool(actual_tool_name, args.clone()),
                 ).await;
 
+                let call_elapsed = call_start.elapsed();
                 match call_result {
-                    Ok(Ok(result)) => return Ok(result),
+                    Ok(Ok(result)) => {
+                        debug!(
+                            "execute_mcp_tool: 工具 '{}' 调用成功，耗时 {:?}",
+                            actual_tool_name, call_elapsed
+                        );
+                        return Ok(result);
+                    }
                     Ok(Err(e)) => {
+                        warn!(
+                            "execute_mcp_tool: 工具 '{}' 调用失败（耗时 {:?}），错误: {}",
+                            actual_tool_name, call_elapsed, e
+                        );
                         return Err(ToolError::ExecutionFailed {
                             tool: tool_name.to_string(),
                             message: format!("MCP 工具调用失败 (服务器: '{}', 工具: '{}'): {}", server_name, actual_tool_name, e),
                         });
                     }
                     Err(_) => {
+                        warn!(
+                            "execute_mcp_tool: 工具 '{}' 调用超时（60秒），服务器 '{}' 可能无响应",
+                            actual_tool_name, server_name
+                        );
                         return Err(ToolError::ExecutionFailed {
                             tool: tool_name.to_string(),
                             message: format!("MCP 工具调用超时 (60秒) (服务器: '{}', 工具: '{}')", server_name, actual_tool_name),
@@ -316,6 +344,13 @@ impl ToolExecutor {
                     }
                 }
             }
+            warn!(
+                "execute_mcp_tool: 未找到匹配的 MCP 服务器 '{}'（共 {} 个客户端）",
+                server_name,
+                clients.len()
+            );
+        } else {
+            warn!("execute_mcp_tool: mcp_clients 未初始化，无法执行 MCP 工具");
         }
 
         Err(ToolError::ToolNotFound(format!(
@@ -1523,12 +1558,30 @@ async fn execute_run_command_streaming(
 
     // 超时时先 kill 进程，再等待退出（最多 3 秒）
     if read_result.is_err() {
+        warn!(
+            "run_command: 命令读取超时（{:?}），正在 kill 进程",
+            effective_timeout
+        );
         let _ = child.start_kill();
         // 等待进程退出，最多 3 秒，避免无限阻塞
-        let _ = tokio::time::timeout(
+        let kill_wait = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             child.wait(),
         ).await;
+        match &kill_wait {
+            Ok(Ok(status)) => {
+                warn!(
+                    "run_command: 超时后进程已退出，退出码: {:?}",
+                    status.code()
+                );
+            }
+            Ok(Err(e)) => {
+                warn!("run_command: 超时后等待进程退出失败: {}", e);
+            }
+            Err(_) => {
+                warn!("run_command: 超时后等待进程退出也超时（3秒），进程可能成为孤儿进程");
+            }
+        }
 
         let stdout_truncated = truncate_output(&stdout_content, 25000);
         let stderr_truncated = truncate_output(&stderr_content, 10000);
@@ -1543,21 +1596,40 @@ async fn execute_run_command_streaming(
     }
 
     // 正常等待进程退出，加超时防止守护进程等场景无限阻塞
+    debug!("run_command: 输出流读取完毕，等待进程退出（5秒超时）");
     let exit_status = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         child.wait(),
     ).await;
 
     let exit_code = match exit_status {
-        Ok(Ok(status)) => status.code().unwrap_or(-1),
-        Ok(Err(_)) => -1,
+        Ok(Ok(status)) => {
+            debug!("run_command: 进程正常退出，退出码: {:?}", status.code());
+            status.code().unwrap_or(-1)
+        }
+        Ok(Err(e)) => {
+            warn!("run_command: 等待进程退出时发生 IO 错误: {}", e);
+            -1
+        }
         Err(_) => {
             // 等待超时，强制 kill
+            warn!("run_command: 等待进程退出超时（5秒），进程可能是守护进程，正在强制 kill");
             let _ = child.start_kill();
-            let _ = tokio::time::timeout(
+            let kill_wait = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 child.wait(),
             ).await;
+            match &kill_wait {
+                Ok(Ok(status)) => {
+                    warn!("run_command: 强制 kill 后进程已退出，退出码: {:?}", status.code());
+                }
+                Ok(Err(e)) => {
+                    warn!("run_command: 强制 kill 后等待进程退出失败: {}", e);
+                }
+                Err(_) => {
+                    warn!("run_command: 强制 kill 后等待进程退出也超时（3秒），进程可能成为孤儿进程");
+                }
+            }
             -1
         }
     };

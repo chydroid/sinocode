@@ -5,5 +5,6 @@
 // =============================================================================
 
 mod agent_test;
+mod bugfix_test;
 mod config_test;
 mod tools_test;

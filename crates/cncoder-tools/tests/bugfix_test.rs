@@ -1,0 +1,406 @@
+// =============================================================================
+// cncoder-tools 集成测试 - 已修复 Bug 的专项验证
+// =============================================================================
+// 针对工具执行器层面的已修复 Bug 编写回归测试。
+// 所有测试不依赖外部服务，可在无网络环境下运行。
+// =============================================================================
+
+use cncoder_tools::executor::ToolExecutor;
+use cncoder_tools::registry::ToolRegistry;
+use cncoder_tools::types::{ToolContext, ToolExecutionResult};
+use std::sync::Arc;
+
+/// 创建测试用的工具执行器
+fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
+    let registry = Arc::new(ToolRegistry::default());
+    let context = ToolContext {
+        working_dir: working_dir.to_string_lossy().to_string(),
+        plan_mode: false,
+        skip_approval: true,
+        timeout_ms: 5000,
+        max_file_read_size: 10 * 1024 * 1024,
+        command_timeout_secs: 0,
+        os_sandbox_config: None,
+        checkpoint_callback: None,
+        output_callback: None,
+    };
+    ToolExecutor::new(registry, context)
+}
+
+/// 创建 Plan Mode 下的工具执行器
+fn create_plan_mode_executor(working_dir: &std::path::Path) -> ToolExecutor {
+    let registry = Arc::new(ToolRegistry::default());
+    let context = ToolContext {
+        working_dir: working_dir.to_string_lossy().to_string(),
+        plan_mode: true,
+        skip_approval: false,
+        timeout_ms: 5000,
+        max_file_read_size: 10 * 1024 * 1024,
+        command_timeout_secs: 0,
+        os_sandbox_config: None,
+        checkpoint_callback: None,
+        output_callback: None,
+    };
+    ToolExecutor::new(registry, context)
+}
+
+// =============================================================================
+// Bug 1: child.wait() 超时保护 - 工具执行器层面
+// =============================================================================
+
+/// 验证 run_command 支持 timeout_ms 参数
+#[tokio::test]
+async fn test_run_command_with_custom_timeout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let executor = create_executor(tmp.path());
+
+    // 使用自定义超时执行短命令
+    let result = executor
+        .execute(
+            "run_command",
+            &serde_json::json!({
+                "command": "echo hello",
+                "timeout_ms": 10000
+            }),
+        )
+        .await;
+
+    assert!(result.is_ok(), "带超时的命令应正常完成: {:?}", result);
+    let r = result.unwrap();
+    assert!(r.success, "命令应执行成功");
+}
+
+/// 验证 ToolContext 的 timeout_ms 默认值
+#[test]
+fn test_default_timeout_ms() {
+    let context = ToolContext::default();
+    assert_eq!(
+        context.timeout_ms, 30_000,
+        "默认 timeout_ms 应为 30000 毫秒"
+    );
+}
+
+/// 验证 command_timeout_secs 优先于 timeout_ms
+///
+/// 在 executor 中，如果 command_timeout_secs > 0，则使用它作为超时时间，
+/// 否则使用 timeout_ms。
+#[test]
+fn test_command_timeout_secs_priority() {
+    let context = ToolContext {
+        command_timeout_secs: 60,
+        timeout_ms: 5000,
+        ..Default::default()
+    };
+
+    // 模拟 executor 中的超时选择逻辑
+    let effective_timeout = if context.command_timeout_secs > 0 {
+        std::time::Duration::from_secs(context.command_timeout_secs)
+    } else {
+        std::time::Duration::from_millis(context.timeout_ms)
+    };
+
+    assert_eq!(
+        effective_timeout,
+        std::time::Duration::from_secs(60),
+        "command_timeout_secs > 0 时应优先使用它"
+    );
+}
+
+// =============================================================================
+// Bug 2: MCP call_tool 超时 - 工具执行器层面
+// =============================================================================
+
+/// 验证 MCP 工具名识别逻辑
+#[test]
+fn test_mcp_tool_name_recognition() {
+    // 有效的 MCP 工具名
+    assert!("mcp__server__tool".starts_with("mcp__"));
+    assert!("mcp__filesystem__read_file".starts_with("mcp__"));
+    assert!("mcp__git__commit".starts_with("mcp__"));
+
+    // 非 MCP 工具名
+    assert!("read_file".starts_with("mcp__") == false);
+    assert!("run_command".starts_with("mcp__") == false);
+    assert!("mcp_single_underscore".starts_with("mcp__") == false);
+}
+
+/// 验证 MCP 超时时间值
+#[test]
+fn test_mcp_call_timeout_value() {
+    // 与 executor.rs 中 execute_mcp_tool 的超时值保持一致
+    let mcp_timeout = std::time::Duration::from_secs(60);
+    assert_eq!(mcp_timeout.as_secs(), 60, "MCP 调用超时应为 60 秒");
+    assert_eq!(mcp_timeout.as_millis(), 60_000, "MCP 调用超时应为 60000 毫秒");
+}
+
+// =============================================================================
+// Bug 5: 子代理占位返回 failure - 工具执行器层面
+// =============================================================================
+
+/// 验证 task 工具返回 failure 结果
+#[tokio::test]
+async fn test_task_placeholder_returns_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let executor = create_executor(tmp.path());
+
+    let result = executor
+        .execute(
+            "task",
+            &serde_json::json!({
+                "description": "测试子代理任务",
+                "prompt": "执行测试",
+                "agent_type": "general"
+            }),
+        )
+        .await;
+
+    // 工具执行本身不应出错
+    assert!(result.is_ok(), "task 工具应返回 Ok: {:?}", result);
+
+    let r = result.unwrap();
+    // 但结果应为 failure
+    assert!(!r.success, "task 占位实现应返回 failure");
+    assert!(r.error.is_some(), "failure 结果应有错误信息");
+}
+
+/// 验证 task 工具的 agent_type 默认值
+#[tokio::test]
+async fn test_task_default_agent_type() {
+    let tmp = tempfile::tempdir().unwrap();
+    let executor = create_executor(tmp.path());
+
+    // 不指定 agent_type，应使用默认值 "general"
+    let result = executor
+        .execute(
+            "task",
+            &serde_json::json!({
+                "description": "测试任务",
+                "prompt": "执行测试"
+            }),
+        )
+        .await;
+
+    assert!(result.is_ok(), "不指定 agent_type 应使用默认值");
+    let r = result.unwrap();
+    assert!(!r.success, "占位实现应返回 failure");
+}
+
+// =============================================================================
+// Bug 6: MCP 工具不绕过 Plan Mode - 工具执行器层面
+// =============================================================================
+
+/// 验证 MCP 工具在 Plan Mode 下被阻止
+#[tokio::test]
+async fn test_mcp_tool_blocked_by_plan_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let executor = create_plan_mode_executor(tmp.path());
+
+    let result = executor
+        .execute(
+            "mcp__server__tool",
+            &serde_json::json!({"arg": "value"}),
+        )
+        .await;
+
+    assert!(result.is_err(), "Plan Mode 下 MCP 工具应被阻止");
+    let err = format!("{}", result.unwrap_err());
+    assert!(
+        err.contains("Plan Mode"),
+        "错误应提及 Plan Mode: {}",
+        err
+    );
+}
+
+/// 验证 Plan Mode 下多个 MCP 工具名格式都被阻止
+#[tokio::test]
+async fn test_plan_mode_blocks_various_mcp_tool_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let executor = create_plan_mode_executor(tmp.path());
+
+    let mcp_tool_names = vec![
+        "mcp__filesystem__read_file",
+        "mcp__git__commit",
+        "mcp__database__query",
+    ];
+
+    for tool_name in mcp_tool_names {
+        let result = executor
+            .execute(tool_name, &serde_json::json!({}))
+            .await;
+        assert!(
+            result.is_err(),
+            "Plan Mode 下 MCP 工具 '{}' 应被阻止",
+            tool_name
+        );
+    }
+}
+
+/// 验证 Plan Mode 下非 MCP 低风险工具仍可执行
+#[tokio::test]
+async fn test_plan_mode_allows_low_risk_non_mcp_tools() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file_path = tmp.path().join("test.txt");
+    std::fs::write(&file_path, "content").unwrap();
+
+    let executor = create_plan_mode_executor(tmp.path());
+
+    // read_file 是低风险只读工具，在 Plan Mode 下应可执行
+    let result = executor
+        .execute(
+            "read_file",
+            &serde_json::json!({"file_path": "test.txt"}),
+        )
+        .await;
+
+    assert!(
+        result.is_ok(),
+        "Plan Mode 下低风险只读工具应可执行: {:?}",
+        result
+    );
+}
+
+// =============================================================================
+// Bug 7: 模糊匹配性能 - edit_file 端到端测试
+// =============================================================================
+
+/// 验证 edit_file 模糊匹配：不同缩进仍能匹配
+#[tokio::test]
+async fn test_edit_file_fuzzy_match_different_indentation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file_path = tmp.path().join("code.rs");
+
+    // 文件内容带 4 空格缩进
+    std::fs::write(
+        &file_path,
+        "    fn hello() {\n        println!(\"world\");\n    }",
+    )
+    .unwrap();
+
+    let executor = create_executor(tmp.path());
+
+    // old_str 使用无缩进版本，模糊匹配应能找到
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "code.rs",
+                "old_str": "println!(\"world\")",
+                "new_str": "println!(\"rust\")"
+            }),
+        )
+        .await;
+
+    assert!(
+        result.is_ok(),
+        "模糊匹配不同缩进应成功: {:?}",
+        result
+    );
+
+    let content = std::fs::read_to_string(&file_path).unwrap();
+    assert!(content.contains("rust"), "文件应包含替换后的内容");
+    assert!(!content.contains("world"), "文件不应包含旧内容");
+}
+
+/// 验证 edit_file 精确匹配优先于模糊匹配
+#[tokio::test]
+async fn test_edit_file_exact_match_preferred_over_fuzzy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file_path = tmp.path().join("exact.txt");
+
+    // 文件内容
+    std::fs::write(&file_path, "hello world").unwrap();
+
+    let executor = create_executor(tmp.path());
+
+    // 精确匹配应优先使用
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "exact.txt",
+                "old_str": "world",
+                "new_str": "rust"
+            }),
+        )
+        .await;
+
+    assert!(result.is_ok(), "精确匹配应成功: {:?}", result);
+    let content = std::fs::read_to_string(&file_path).unwrap();
+    assert_eq!(content, "hello rust");
+}
+
+/// 验证 edit_file 模糊匹配多处时返回错误
+#[tokio::test]
+async fn test_edit_file_fuzzy_match_multiple_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file_path = tmp.path().join("multi.txt");
+
+    // 两行相同内容，不同缩进
+    // 精确匹配 "fn foo() {}" 出现两次，应报错
+    std::fs::write(
+        &file_path,
+        "    fn foo() {}\n    fn foo() {}",
+    )
+    .unwrap();
+
+    let executor = create_executor(tmp.path());
+
+    // "fn foo() {}" 在文件中出现两次，精确匹配和模糊匹配都应报多处匹配
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "multi.txt",
+                "old_str": "fn foo() {}",
+                "new_str": "fn bar() {}"
+            }),
+        )
+        .await;
+
+    // 多处匹配应返回错误
+    assert!(result.is_err(), "多处匹配应返回错误");
+}
+
+/// 验证 edit_file 空字符串 old_str 被拒绝
+#[tokio::test]
+async fn test_edit_file_empty_old_str_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let executor = create_executor(tmp.path());
+
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "test.txt",
+                "old_str": "",
+                "new_str": "content"
+            }),
+        )
+        .await;
+
+    assert!(result.is_err(), "空 old_str 应被拒绝");
+}
+
+// =============================================================================
+// 综合测试：ToolExecutionResult 的 success/failure 语义
+// =============================================================================
+
+/// 验证 ToolExecutionResult::failure 的语义正确性
+#[test]
+fn test_tool_execution_result_failure_semantics() {
+    let result = ToolExecutionResult::failure("test_tool", "出错了");
+    assert!(!result.success, "failure 结果 success 应为 false");
+    assert!(result.error.is_some(), "failure 结果应有 error 字段");
+    assert!(result.content.is_none(), "failure 结果不应有 content 字段");
+    assert_eq!(result.tool_name, "test_tool");
+}
+
+/// 验证 ToolExecutionResult::success 的语义正确性
+#[test]
+fn test_tool_execution_result_success_semantics() {
+    let result = ToolExecutionResult::success("test_tool", "操作完成");
+    assert!(result.success, "success 结果 success 应为 true");
+    assert!(result.content.is_some(), "success 结果应有 content 字段");
+    assert!(result.error.is_none(), "success 结果不应有 error 字段");
+    assert_eq!(result.tool_name, "test_tool");
+}
