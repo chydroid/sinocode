@@ -63,13 +63,21 @@ impl ApprovalResult {
     }
 }
 
-/// 权限定义
+/// 权限条目
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Permission {
+    /// 权限名称（如 "FileRead", "CommandExecute"）
     pub name: String,
+    /// 权限描述
     pub description: String,
+    /// 风险等级
     pub risk_level: RiskLevel,
+    /// 是否已授予
     pub granted: bool,
+    /// 授予时间
+    pub granted_at: Option<DateTime<Utc>>,
+    /// 过期时间（可选，用于临时授权）
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// 危险命令模式列表
@@ -119,7 +127,17 @@ impl PermissionManager {
 
     /// 检查操作是否被允许，返回审批结果
     pub fn check_operation(&self, request: &OperationRequest) -> ApprovalResult {
-        // 先检查权限列表中是否有显式拒绝的权限
+        // 先检查权限列表中是否有显式授予的权限
+        for perm in &self.permissions {
+            if perm.granted && perm.name == format!("{:?}", request.operation) {
+                // 检查是否过期
+                if perm.expires_at.is_none_or(|t| Utc::now() < t) {
+                    return ApprovalResult::AutoApproved;
+                }
+            }
+        }
+
+        // 检查权限列表中是否有显式拒绝的权限
         for perm in &self.permissions {
             if !perm.granted && perm.name == format!("{:?}", request.operation) {
                 return ApprovalResult::Denied {
@@ -128,6 +146,7 @@ impl PermissionManager {
             }
         }
 
+        // 没有显式权限，按默认规则检查
         match request.operation {
             OperationType::FileRead => self.check_file_path(&request.target, false),
             OperationType::FileWrite => self.check_file_path(&request.target, true),
@@ -305,6 +324,89 @@ impl PermissionManager {
 
     pub fn is_strict_mode(&self) -> bool {
         self.config.strict_mode
+    }
+
+    /// 授予权限
+    pub fn grant(&mut self, name: &str, description: &str) {
+        // 如果已存在，更新
+        if let Some(perm) = self.permissions.iter_mut().find(|p| p.name == name) {
+            perm.granted = true;
+            perm.granted_at = Some(Utc::now());
+            return;
+        }
+        // 否则新增
+        self.permissions.push(Permission {
+            name: name.to_string(),
+            description: description.to_string(),
+            risk_level: RiskLevel::Medium,
+            granted: true,
+            granted_at: Some(Utc::now()),
+            expires_at: None,
+        });
+    }
+
+    /// 撤销权限
+    pub fn revoke(&mut self, name: &str) {
+        if let Some(perm) = self.permissions.iter_mut().find(|p| p.name == name) {
+            perm.granted = false;
+            perm.granted_at = None;
+        }
+    }
+
+    /// 检查权限是否已授予
+    pub fn is_granted(&self, name: &str) -> bool {
+        self.permissions.iter()
+            .any(|p| p.name == name && p.granted && p.expires_at.is_none_or(|t| Utc::now() < t))
+    }
+
+    /// 授予临时权限（指定过期时间）
+    pub fn grant_temporary(&mut self, name: &str, description: &str, duration: std::time::Duration) {
+        self.permissions.push(Permission {
+            name: name.to_string(),
+            description: description.to_string(),
+            risk_level: RiskLevel::Medium,
+            granted: true,
+            granted_at: Some(Utc::now()),
+            expires_at: Some(Utc::now() + chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::hours(1))),
+        });
+    }
+
+    /// 从文件加载权限列表
+    pub fn load_from_file(&mut self, path: &Path) -> SandboxResult<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| SandboxError::ConfigError(format!("读取权限文件失败: {}", e)))?;
+        let loaded: Vec<Permission> = serde_json::from_str(&content)
+            .map_err(|e| SandboxError::ConfigError(format!("解析权限文件失败: {}", e)))?;
+        self.permissions = loaded;
+        Ok(())
+    }
+
+    /// 保存权限列表到文件
+    pub fn save_to_file(&self, path: &Path) -> SandboxResult<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let content = serde_json::to_string_pretty(&self.permissions)
+            .map_err(|e| SandboxError::ConfigError(format!("序列化权限失败: {}", e)))?;
+        std::fs::write(path, content)
+            .map_err(|e| SandboxError::ConfigError(format!("写入权限文件失败: {}", e)))?;
+        Ok(())
+    }
+
+    /// 列出所有权限
+    pub fn list_permissions(&self) -> &[Permission] {
+        &self.permissions
+    }
+
+    /// 清理过期权限
+    pub fn cleanup_expired(&mut self) {
+        let now = Utc::now();
+        self.permissions.retain(|p| {
+            p.expires_at.is_none_or(|t| now < t)
+        });
     }
 
     /// 保留旧接口兼容性

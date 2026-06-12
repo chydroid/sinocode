@@ -109,6 +109,11 @@ impl SandboxGuard {
         &self.permission_manager
     }
 
+    /// 获取权限管理器的可变引用（用于授予/撤销权限）
+    pub fn permissions_mut(&mut self) -> &mut PermissionManager {
+        &mut self.permission_manager
+    }
+
     /// 获取配置
     pub fn config(&self) -> &SandboxConfig {
         &self.config

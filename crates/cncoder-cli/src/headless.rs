@@ -153,16 +153,19 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         .map(|p| p.max_output_tokens())
         .unwrap_or(4096);
 
-    // 根据努力级别调整推理参数
-    let effort_max_tokens = match config.effort {
-        AgentEffortLevel::Fast => max_output_tokens / 2,
-        AgentEffortLevel::Normal => max_output_tokens,
-        AgentEffortLevel::High => max_output_tokens,
-        AgentEffortLevel::Ultra => max_output_tokens,
+    // 根据努力级别调整推理参数和行为
+    let (effort_max_tokens, effort_max_iterations, effort_truncate_output) = match config.effort {
+        AgentEffortLevel::Fast => (max_output_tokens / 2, 10.min(config.max_iterations), 5000),
+        AgentEffortLevel::Normal => (max_output_tokens, config.max_iterations, 50000),
+        AgentEffortLevel::High => (max_output_tokens, config.max_iterations, 50000),
+        AgentEffortLevel::Ultra => (max_output_tokens, 100.max(config.max_iterations), 50000),
     };
     let skip_review = config.effort.skip_review();
 
-    for i in 0..config.max_iterations {
+    // Fast 模式下跳过的非关键工具列表
+    let skip_tools_in_fast = ["count_lines", "get_file_info", "symbol_search"];
+
+    for i in 0..effort_max_iterations {
         iterations = i + 1;
 
         // 构建推理请求
@@ -221,6 +224,15 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                 continue;
             }
 
+            // Fast 模式下跳过非关键工具
+            if config.effort == AgentEffortLevel::Fast && skip_tools_in_fast.contains(&tool_name.as_str()) {
+                if config.output_format != OutputFormat::Quiet {
+                    eprintln!("[工具] {} - 快速模式下跳过", tool_name);
+                }
+                messages.push(ChatMessage::tool_result(&tc.id, "快速模式下跳过此工具"));
+                continue;
+            }
+
             // 执行工具
             let result = executor.execute(tool_name, &args).await;
             match result {
@@ -232,6 +244,15 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                             "工具执行失败: {}",
                             exec_result.error.as_deref().unwrap_or("未知错误")
                         )
+                    };
+
+                    // 根据 effort 级别截断输出
+                    let result_content = if result_content.len() > effort_truncate_output {
+                        format!("{}...[输出已截断，共 {} 字符]",
+                            &result_content[..effort_truncate_output.min(result_content.len())],
+                            result_content.len())
+                    } else {
+                        result_content
                     };
 
                     if config.output_format != OutputFormat::Quiet {
@@ -255,10 +276,17 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                 }
             }
         }
+
+        // Ultra 模式下，工具执行后添加审查提示
+        if config.effort == AgentEffortLevel::Ultra && !tool_calls.is_empty() {
+            messages.push(ChatMessage::user(
+                "请审查上一步工具调用的结果，确认是否正确，如有问题请修正。"
+            ));
+        }
     }
 
     // 如果达到最大迭代次数
-    if iterations >= config.max_iterations && final_output.is_empty() {
+    if iterations >= effort_max_iterations && final_output.is_empty() {
         final_output = "达到最大迭代次数限制".to_string();
         success = false;
     }
