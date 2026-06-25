@@ -541,7 +541,7 @@ pub struct Choice {
 }
 
 /// Token 使用统计
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Usage {
     /// 输入 Token 数
     pub prompt_tokens: u32,
@@ -551,6 +551,15 @@ pub struct Usage {
 
     /// 总 Token 数
     pub total_tokens: u32,
+
+    /// 缓存命中的输入 Token 数（Anthropic / OpenAI 的 prompt cache）
+    /// 命中部分通常按 10% 计费，是节省成本的关键指标
+    #[serde(default)]
+    pub cache_read_input_tokens: u32,
+
+    /// 创建缓存所写入的 Token 数（首次缓存写入按 125% 计费）
+    #[serde(default)]
+    pub cache_creation_input_tokens: u32,
 }
 
 // =============================================================================
@@ -829,5 +838,46 @@ mod tests {
         let json = serde_json::to_string(&block).unwrap();
         assert!(json.contains("thinking"));
         assert!(json.contains("token_count"));
+    }
+
+    #[test]
+    fn test_usage_default_cache_fields_zero() {
+        let usage = Usage::default();
+        assert_eq!(usage.prompt_tokens, 0);
+        assert_eq!(usage.completion_tokens, 0);
+        assert_eq!(usage.total_tokens, 0);
+        assert_eq!(usage.cache_read_input_tokens, 0);
+        assert_eq!(usage.cache_creation_input_tokens, 0);
+    }
+
+    #[test]
+    fn test_usage_backward_compatibility_no_cache_fields() {
+        // 模拟旧版本 JSON（无 cache 字段），应能正确反序列化
+        let old_json = r#"{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}"#;
+        let usage: Usage = serde_json::from_str(old_json).unwrap();
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.completion_tokens, 50);
+        assert_eq!(usage.total_tokens, 150);
+        // 缓存字段应默认为 0
+        assert_eq!(usage.cache_read_input_tokens, 0);
+        assert_eq!(usage.cache_creation_input_tokens, 0);
+    }
+
+    #[test]
+    fn test_usage_with_cache_fields_roundtrip() {
+        let usage = Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 500,
+            total_tokens: 1500,
+            cache_read_input_tokens: 800,
+            cache_creation_input_tokens: 200,
+        };
+        let json = serde_json::to_string(&usage).unwrap();
+        let deserialized: Usage = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.prompt_tokens, 1000);
+        assert_eq!(deserialized.completion_tokens, 500);
+        assert_eq!(deserialized.total_tokens, 1500);
+        assert_eq!(deserialized.cache_read_input_tokens, 800);
+        assert_eq!(deserialized.cache_creation_input_tokens, 200);
     }
 }

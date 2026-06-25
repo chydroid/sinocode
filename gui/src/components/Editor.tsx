@@ -305,6 +305,14 @@ export default function EditorPanel() {
   const closeTab = useCallback(
     (path: string, e: React.MouseEvent) => {
       e.stopPropagation();
+      // 检查是否有未保存的修改
+      const tab = tabsRef.current.find((t) => t.path === path);
+      if (tab && tab.content !== tab.originalContent) {
+        const fileName = tab.name;
+        if (!window.confirm(`"${fileName}" 有未保存的修改，确定要关闭吗？`)) {
+          return;
+        }
+      }
       const wasActive = activeTabRef.current === path;
       let nextPath: string | null = null;
       setTabs((prev) => {

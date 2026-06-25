@@ -1223,6 +1223,29 @@ impl ContextManager {
         self.builder.token_usage()
     }
 
+    /// 从已有消息列表重建 token 使用量
+    ///
+    /// 会话恢复时调用：遍历消息历史，估算已占用的 token 数，
+    /// 防止恢复后 ContextManager 误以为上下文为空而导致重复压缩或超限。
+    ///
+    /// 注意：此方法为粗略估算，仅计入消息文本内容，
+    /// 不含 system prompt / tools 定义等固定开销（这些会在下次构建 prompt 时重新累加）。
+    pub fn rebuild_usage_from_messages(&mut self, messages: &[cncoder_models::types::ChatMessage]) {
+        // 先重置 used，再累加每条消息的估算值
+        self.builder.budget.used = 0;
+        for msg in messages {
+            let text = msg.content.as_text();
+            let tokens = TokenBudget::estimate_tokens(&text);
+            // 每条消息额外计入角色标记和分隔符的开销（约 4 token）
+            self.builder.budget.used += tokens + 4;
+        }
+        tracing::debug!(
+            "从 {} 条消息重建 token 使用量: {} tokens",
+            messages.len(),
+            self.builder.budget.used
+        );
+    }
+
     /// 检查是否需要压缩
     pub fn needs_compaction(&self) -> bool {
         self.builder.needs_compaction()
@@ -3027,5 +3050,57 @@ mod tests {
         assert_eq!(result.microcompact_saved, 0);
         assert!(!result.llm_compacted);
         assert!(result.summary.is_none());
+    }
+
+    #[test]
+    fn test_rebuild_usage_from_messages_empty() {
+        let budget = TokenBudget::for_model(200_000);
+        let mut ctx = ContextManager::new(budget, 150_000);
+        ctx.rebuild_usage_from_messages(&[]);
+        assert_eq!(ctx.token_usage(), 0);
+    }
+
+    #[test]
+    fn test_rebuild_usage_from_messages_nonempty() {
+        let budget = TokenBudget::for_model(200_000);
+        let mut ctx = ContextManager::new(budget, 150_000);
+
+        let messages = vec![
+            ChatMessage::user("Hello, this is a test message."),
+            ChatMessage::assistant("Hi! I received your message."),
+            ChatMessage::user("请帮我创建一个 Rust 项目"),
+        ];
+
+        ctx.rebuild_usage_from_messages(&messages);
+
+        // 3 条消息，每条至少有 4 token 的角色开销 + 文本 token
+        let usage = ctx.token_usage();
+        assert!(usage > 0, "token 使用量应大于 0");
+        // 至少 3 * 4 = 12 token 的角色开销
+        assert!(usage >= 12, "角色开销至少 12 token，实际: {}", usage);
+
+        // 中文消息应被正确估算（CJK 约 1.5 字符/token）
+        let chinese_only = vec![ChatMessage::user("请帮我创建一个 Rust 项目")];
+        ctx.rebuild_usage_from_messages(&chinese_only);
+        let chinese_usage = ctx.token_usage();
+        assert!(chinese_usage > 4, "中文消息 token 估算应大于 4，实际: {}", chinese_usage);
+    }
+
+    #[test]
+    fn test_rebuild_usage_resets_previous() {
+        let budget = TokenBudget::for_model(200_000);
+        let mut ctx = ContextManager::new(budget, 150_000);
+
+        // 先设置一些消息
+        let long_messages = vec![
+            ChatMessage::user("这是一条很长的消息，包含很多内容，用于测试 token 估算的正确性。".repeat(3)),
+        ];
+        ctx.rebuild_usage_from_messages(&long_messages);
+        let long_usage = ctx.token_usage();
+        assert!(long_usage > 0);
+
+        // 再用空消息列表重建，应重置为 0
+        ctx.rebuild_usage_from_messages(&[]);
+        assert_eq!(ctx.token_usage(), 0, "重建后 token 使用量应重置为 0");
     }
 }

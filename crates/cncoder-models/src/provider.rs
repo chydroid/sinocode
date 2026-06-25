@@ -1023,6 +1023,12 @@ impl ModelProvider for AnthropicProvider {
                 total_tokens: (usage["input_tokens"].as_u64().unwrap_or(0)
                     + usage["output_tokens"].as_u64().unwrap_or(0))
                     as u32,
+                cache_read_input_tokens: usage["cache_read_input_tokens"]
+                    .as_u64()
+                    .unwrap_or(0) as u32,
+                cache_creation_input_tokens: usage["cache_creation_input_tokens"]
+                    .as_u64()
+                    .unwrap_or(0) as u32,
             },
             thinking: thinking_block,
         })
@@ -1292,6 +1298,12 @@ impl AnthropicSseStream {
                         prompt_tokens: input_tokens,
                         completion_tokens: output_tokens,
                         total_tokens: input_tokens + output_tokens,
+                        cache_read_input_tokens: parsed["usage"]["cache_read_input_tokens"]
+                            .as_u64()
+                            .unwrap_or(0) as u32,
+                        cache_creation_input_tokens: parsed["usage"]["cache_creation_input_tokens"]
+                            .as_u64()
+                            .unwrap_or(0) as u32,
                     })
                 } else {
                     None
@@ -1762,6 +1774,7 @@ impl ModelProvider for WenxinProvider {
                 prompt_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0) as u32,
                 completion_tokens: usage["completion_tokens"].as_u64().unwrap_or(0) as u32,
                 total_tokens: usage["total_tokens"].as_u64().unwrap_or(0) as u32,
+                ..Default::default()
             },
             thinking: None,
         })

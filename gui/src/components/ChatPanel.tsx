@@ -13,6 +13,7 @@ import {
   FiX,
   FiPlus,
   FiImage,
+  FiSquare,
 } from "react-icons/fi";
 import { useAgent, AgentStreamEvent } from "../hooks/useAgent";
 import type { SessionDetail, SessionMessage } from "../types";
@@ -681,13 +682,24 @@ export default function ChatPanel({ loadedSession, onSessionLoaded }: ChatPanelP
             rows={1}
             className="input flex-1 resize-none"
           />
-          <button
-            onClick={handleSend}
-            disabled={(!input.trim() && pastedImages.length === 0) || agent.isRunning}
-            className="btn-primary p-2"
-          >
-            <FiSend className="w-4 h-4" />
-          </button>
+          {agent.isRunning ? (
+            <button
+              onClick={() => agent.stopInference()}
+              className="btn-danger p-2"
+              title="停止生成"
+            >
+              <FiSquare className="w-4 h-4" />
+            </button>
+          ) : (
+            <button
+              onClick={handleSend}
+              disabled={!input.trim() && pastedImages.length === 0}
+              className="btn-primary p-2"
+              title="发送消息 (Ctrl+Enter)"
+            >
+              <FiSend className="w-4 h-4" />
+            </button>
+          )}
         </div>
         {pastedImages.length > 0 && (
           <div className="flex items-center gap-1 mt-1 text-xs text-text-tertiary">

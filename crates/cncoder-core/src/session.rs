@@ -236,7 +236,7 @@ impl Session {
             config,
             agent_loop: AgentLoop::new(agent_config, provider, executor),
             context: ContextManager::new(
-                TokenBudget::new(context_window),
+                TokenBudget::for_model(context_window),
                 context_window * 3 / 4,
             ),
             title: None,
@@ -450,7 +450,7 @@ impl Session {
             config: self.config.clone(),
             agent_loop: AgentLoop::new(agent_config, provider, executor),
             context: ContextManager::new(
-                TokenBudget::new(context_window),
+                TokenBudget::for_model(context_window),
                 context_window * 3 / 4,
             ),
             title: self.title.clone(),
@@ -507,6 +507,15 @@ impl Session {
             data.snapshot_index.min(snapshots_len - 1)
         };
 
+        // 重建上下文 token 使用量：会话恢复时 ContextManager 为空，
+        // 需要从消息历史估算已用 token，防止恢复后误判上下文余量
+        let messages_for_rebuild = data.messages.clone();
+        let mut context = ContextManager::new(
+            TokenBudget::for_model(context_window),
+            context_window * 3 / 4,
+        );
+        context.rebuild_usage_from_messages(&messages_for_rebuild);
+
         Self {
             id,
             created_at: data.created_at,
@@ -514,10 +523,7 @@ impl Session {
             status: data.status,
             config,
             agent_loop: AgentLoop::new(agent_config, provider, executor),
-            context: ContextManager::new(
-                TokenBudget::new(context_window),
-                context_window * 3 / 4,
-            ),
+            context,
             title: data.title,
             messages: data.messages,
             snapshots: data.snapshots,

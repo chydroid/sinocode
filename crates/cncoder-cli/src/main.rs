@@ -282,6 +282,9 @@ struct ReplSession {
 
     /// 自定义 Agent 配置（从 .cncoder/agents/*.md 加载）
     custom_agents: Vec<CustomAgent>,
+
+    /// 当前会话 ID（用于自动保存和恢复）
+    session_id: Option<String>,
 }
 
 /// 批量任务执行结果
@@ -381,6 +384,7 @@ impl ReplSession {
             agent_running: Arc::new(AtomicBool::new(false)),
             custom_commands,
             custom_agents,
+            session_id: None,
         }
     }
 
@@ -2602,6 +2606,71 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 Err(e) => println!("[错误] 导出失败: {}", e),
             }
         }
+        "/diff" => {
+            // 显示所有未提交的 Git 变更
+            let output = tokio::process::Command::new("git")
+                .arg("diff")
+                .arg("--stat")
+                .current_dir(&session.project_dir)
+                .output()
+                .await;
+            match output {
+                Ok(o) if o.status.success() => {
+                    let stat = String::from_utf8_lossy(&o.stdout);
+                    if stat.trim().is_empty() {
+                        println!("✅ 没有未提交的变更");
+                    } else {
+                        println!("📊 变更统计:\n{}", stat);
+                        // 显示完整 diff
+                        let full_diff = tokio::process::Command::new("git")
+                            .arg("diff")
+                            .current_dir(&session.project_dir)
+                            .output()
+                            .await;
+                        if let Ok(d) = full_diff {
+                            let diff_text = String::from_utf8_lossy(&d.stdout);
+                            if !diff_text.trim().is_empty() {
+                                println!("\n{}", diff_text);
+                            }
+                        }
+                    }
+                }
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    println!("[错误] git diff 失败: {}", err);
+                }
+                Err(e) => {
+                    println!("[错误] 无法执行 git: {}", e);
+                }
+            }
+        }
+        "/changes" => {
+            // 显示当前会话修改的文件列表
+            let output = tokio::process::Command::new("git")
+                .args(["status", "--short"])
+                .current_dir(&session.project_dir)
+                .output()
+                .await;
+            match output {
+                Ok(o) if o.status.success() => {
+                    let status = String::from_utf8_lossy(&o.stdout);
+                    if status.trim().is_empty() {
+                        println!("✅ 工作区干净，没有未提交的变更");
+                    } else {
+                        println!("📂 已变更的文件:\n{}", status);
+                        let modified_count = status.lines().filter(|l| !l.is_empty()).count();
+                        println!("\n共 {} 个文件已变更", modified_count);
+                    }
+                }
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    println!("[错误] git status 失败: {}", err);
+                }
+                Err(e) => {
+                    println!("[错误] 无法执行 git: {}", e);
+                }
+            }
+        }
         "/context" => {
             // 显示上下文使用情况
             let total_tokens = session.total_prompt_tokens + session.total_completion_tokens;
@@ -3228,13 +3297,35 @@ async fn main_inner() -> anyhow::Result<()> {
     session.load_mcp_clients().await;
 
     // ── 恢复会话 ──
-    if let Some(ref session_id) = cli.resume {
+    if let Some(ref resume_arg) = cli.resume {
+        // 支持 --resume last 恢复最近一次会话
+        let session_id = if resume_arg == "last" {
+            // 读取 last_session 文件
+            let last_file = dirs::config_dir()
+                .map(|d| d.join("cncoder").join("last_session"))
+                .unwrap_or_else(|| std::path::PathBuf::from(".cncoder/last_session"));
+            match std::fs::read_to_string(&last_file) {
+                Ok(id) if !id.trim().is_empty() => {
+                    println!("🔄 恢复最近一次会话 (ID: {})", id.trim());
+                    id.trim().to_string()
+                }
+                _ => {
+                    println!("[警告] 未找到最近会话记录，将创建新会话");
+                    String::new()
+                }
+            }
+        } else {
+            resume_arg.clone()
+        };
+
+        if !session_id.is_empty() {
         match SessionStore::default_path() {
             Ok(store) => {
-                match store.load(session_id).await {
+                match store.load(&session_id).await {
                     Ok(data) => {
                         // 恢复对话消息历史
                         session.messages = data.messages;
+                        session.session_id = Some(session_id.clone());
                         // 恢复会话后，尝试重建 AgentLoop，保留完整能力
                         session.agent_loop = ReplSession::try_create_agent_loop(&session.router, &session.executor, session.plan_mode, session.max_tool_iterations);
                         if session.agent_loop.is_some() {
@@ -3273,6 +3364,7 @@ async fn main_inner() -> anyhow::Result<()> {
             Err(e) => {
                 println!("[警告] 无法初始化会话存储: {}，恢复功能不可用", e);
             }
+        }
         }
     }
 
@@ -3351,6 +3443,19 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
     let mut rl = Editor::<(), DefaultHistory>::new()?;
     rl.set_helper(None);
 
+    // 加载历史命令（跨会话持久化）
+    let history_path = dirs::config_dir()
+        .map(|d| d.join("cncoder").join("history"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".cncoder/history"));
+    // 确保目录存在
+    if let Some(parent) = history_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if rl.load_history(&history_path).is_err() {
+        // 首次使用，历史文件不存在是正常情况
+        tracing::debug!("无历史命令文件可加载: {:?}", history_path);
+    }
+
     // REPL 主循环
     loop {
         let readline = rl.readline("cncoder> ");
@@ -3364,8 +3469,9 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
                     continue;
                 }
 
-                // 添加到历史
+                // 添加到历史并立即持久化（防止崩溃丢失）
                 let _ = rl.add_history_entry(trimmed);
+                let _ = rl.save_history(&history_path);
 
                 // 处理斜杠命令
                 if trimmed.starts_with('/') {
@@ -3399,6 +3505,46 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
             Err(err) => {
                 println!("输入错误: {:?}", err);
                 break;
+            }
+        }
+    }
+
+    // 会话结束，自动保存到持久化存储（防止数据丢失）
+    if !session.messages.is_empty() {
+        let session_id = session.session_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        match cncoder_core::session_store::SessionStore::default_path() {
+            Ok(store) => {
+                let now = chrono::Utc::now();
+                let session_data = cncoder_core::session_store::SessionData {
+                    id: session_id.clone(),
+                    title: session.messages.first()
+                        .and_then(|m| match &m.content {
+                            cncoder_models::types::MessageContent::Text(t) => Some(t.chars().take(50).collect()),
+                            _ => None,
+                        })
+                        .or_else(|| Some("未命名会话".to_string())),
+                    created_at: now,
+                    updated_at: now,
+                    status: cncoder_core::session::SessionStatus::Completed,
+                    config: cncoder_core::session::SessionConfig::default(),
+                    messages: session.messages.clone(),
+                    snapshots: Vec::new(),
+                    snapshot_index: 0,
+                    events: None,
+                    parent_session_id: None,
+                };
+                match store.save_data(&session_data).await {
+                    Ok(_) => println!("[会话已自动保存，ID: {}]", session_id),
+                    Err(e) => eprintln!("[警告] 自动保存会话失败: {}", e),
+                }
+                // 记录 session_id 供后续 --resume last 使用
+                let last_file = dirs::config_dir()
+                    .map(|d| d.join("cncoder").join("last_session"))
+                    .unwrap_or_else(|| std::path::PathBuf::from(".cncoder/last_session"));
+                let _ = std::fs::write(&last_file, &session_id);
+            }
+            Err(e) => {
+                eprintln!("[警告] 无法初始化会话存储: {}，自动保存跳过", e);
             }
         }
     }

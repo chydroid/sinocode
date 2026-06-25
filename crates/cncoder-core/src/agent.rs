@@ -1002,7 +1002,7 @@ impl AgentLoop {
         provider: Arc<dyn ModelProvider>,
         mut executor: Arc<ToolExecutor>,
     ) -> Self {
-        let budget = TokenBudget::new(provider.context_window());
+        let budget = TokenBudget::for_model(provider.context_window());
         let context = ContextManager::new(budget, config.compaction_threshold);
 
         // 创建事件 channel，缓冲区大小 256
@@ -1565,6 +1565,18 @@ impl AgentLoop {
                         final_message = "连续多次推理超时".to_string();
                         success = false;
                         break;
+                    }
+
+                    // 第 2 次超时：尝试强制压缩上下文以减小 prompt 大小
+                    if self.consecutive_timeouts == 2 {
+                        let forced_msg = "推理连续超时，正在尝试强制压缩上下文以减小请求大小...";
+                        warn!("{}", forced_msg);
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::Error(forced_msg.to_string()))
+                            .await;
+                        // 强制执行上下文压缩（无视阈值）
+                        self.force_compact_context().await;
                     }
 
                     // 超时但未达上限，将超时信息回传模型继续循环
@@ -3686,6 +3698,32 @@ impl AgentLoop {
         Ok(())
     }
 
+    /// 强制压缩上下文（不依赖状态机，用于推理超时等紧急场景）
+    ///
+    /// 仅执行规则压缩（工具结果截断 + 历史裁剪），不调用 LLM 摘要，
+    /// 因为 LLM 调用本身就可能超时。压缩后更新 token 使用量估算。
+    async fn force_compact_context(&mut self) {
+        let before_len = self.messages.len();
+        let before_tokens = self.context.token_usage();
+
+        // 执行 4 层压缩管线的前 3 层（规则压缩，无 LLM）
+        let result = self.context.compact_pipeline(&mut self.messages);
+
+        let after_len = self.messages.len();
+        let after_tokens = self.context.token_usage();
+
+        warn!(
+            "强制压缩完成: 消息 {} -> {}, token 估算 {} -> {} (工具结果截断 {}, 历史裁剪 {}, 微压缩 {})",
+            before_len,
+            after_len,
+            before_tokens,
+            after_tokens,
+            result.tool_result_truncated,
+            result.snip_compacted,
+            result.microcompact_saved,
+        );
+    }
+
     /// 步骤：压缩上下文
     ///
     /// 当上下文 Token 超限时，压缩对话历史。
@@ -4705,6 +4743,7 @@ mod tests {
                         prompt_tokens: 10,
                         completion_tokens: 20,
                         total_tokens: 30,
+                        ..Default::default()
                     },
                     thinking: None,
                 }),
@@ -4737,6 +4776,7 @@ mod tests {
                         prompt_tokens: 10,
                         completion_tokens: 20,
                         total_tokens: 30,
+                        ..Default::default()
                     },
                     thinking: None,
                 }),

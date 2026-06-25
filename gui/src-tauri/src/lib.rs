@@ -610,6 +610,28 @@ async fn send_message(
         sid.clone().unwrap()
     };
 
+    // 增量持久化：在推理开始前立即保存用户消息，防止进程崩溃导致数据丢失
+    {
+        let messages_snapshot = state.current_messages.read().await.clone();
+        let now = chrono::Utc::now();
+        let session_data = cncoder_core::session_store::SessionData {
+            id: session_id.clone(),
+            title: Some(message.chars().take(50).collect()),
+            created_at: now,
+            updated_at: now,
+            status: cncoder_core::session::SessionStatus::Running,
+            config: cncoder_core::session::SessionConfig::default(),
+            messages: messages_snapshot,
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+        };
+        if let Err(e) = state.session_store.save_data(&session_data).await {
+            tracing::warn!("增量保存会话失败（用户消息阶段）: {}", e);
+        }
+    }
+
     // 记录用户事件到会话事件流，并立即推送到前端
     let collected_events: Arc<RwLock<Vec<AgentStreamEvent>>> = Arc::new(RwLock::new(vec![
         AgentStreamEvent::User { content: message.clone() },
