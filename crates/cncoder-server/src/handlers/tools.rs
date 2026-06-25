@@ -49,15 +49,17 @@ pub async fn execute_tool(
         .get(&tool_name)
         .ok_or_else(|| ApiError::tool_not_found(&tool_name))?;
 
-    // 高风险工具需要审批，直接拒绝
-    if tool.risk_level >= RiskLevel::High {
+    // 安全：HTTP 端点仅允许低风险（只读）工具直接执行
+    // 中风险及以上工具（write_file、edit_file、web_fetch 等）需通过对话流程的沙箱检查
+    if tool.risk_level > RiskLevel::Low {
         return Err(ApiError::forbidden(format!(
-            "工具 '{}' 为{}风险操作，需要审批",
+            "工具 '{}' 为{}风险操作，HTTP 端点仅允许低风险工具，请通过对话流程调用",
             tool_name,
             match tool.risk_level {
+                RiskLevel::Medium => "中",
                 RiskLevel::High => "高",
                 RiskLevel::Dangerous => "危险",
-                _ => "中",
+                _ => "未知",
             }
         )));
     }

@@ -2349,6 +2349,18 @@ fn truncate_str(s: &str, max_len: usize) -> String {
     }
 }
 
+/// 对敏感信息进行掩码处理，防止明文泄露到终端/日志
+fn mask_secret(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= 8 {
+        "*".repeat(chars.len())
+    } else {
+        let prefix: String = chars[..4].iter().collect();
+        let suffix: String = chars[chars.len() - 4..].iter().collect();
+        format!("{}****{}", prefix, suffix)
+    }
+}
+
 /// 创建工具执行器
 fn create_executor(plan_mode: bool, project_dir: &str, custom_tools: &[CustomToolConfig]) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
@@ -3491,7 +3503,13 @@ fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
             }
 
             config.save()?;
-            println!("⚙️  设置 {} = {}", key, value);
+            // 安全：对 api_keys 等敏感值进行掩码输出，防止明文泄露到终端/日志
+            let display_value = if key.starts_with("api_keys.") || key.contains("secret") || key.contains("token") || key.contains("password") {
+                mask_secret(&value)
+            } else {
+                value.clone()
+            };
+            println!("⚙️  设置 {} = {}", key, display_value);
             println!("   配置已保存");
         }
         Some(ConfigAction::Init) => {

@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "./Toast";
+import { ConfirmDialog } from "./ConfirmDialog";
 import {
   FiFolder,
   FiFile,
@@ -68,6 +69,7 @@ export default function FileTree() {
     parentPath: string;
   } | null>(null);
   const [newItemName, setNewItemName] = useState("");
+  const [deleteConfirm, setDeleteConfirm] = useState<{ path: string; name: string } | null>(null);
 
   // 加载文件列表
   useEffect(() => {
@@ -141,7 +143,9 @@ export default function FileTree() {
   const handleConfirmNew = async () => {
     if (!newItemDialog || !newItemName.trim()) return;
     try {
-      const fullPath = `${newItemDialog.parentPath}/${newItemName.trim()}`;
+      const fullPath = newItemDialog.parentPath
+        ? `${newItemDialog.parentPath.replace(/[/\\]+$/, "")}/${newItemName.trim()}`
+        : newItemName.trim();
       if (newItemDialog.type === "file") {
         await invoke("write_file", { path: fullPath, content: "" });
       } else {
@@ -161,10 +165,20 @@ export default function FileTree() {
     setNewItemName("");
   };
 
-  // 删除文件/文件夹
-  const handleDelete = async (path: string) => {
+  // 删除文件/文件夹（显示确认对话框）
+  const handleDelete = (path: string) => {
+    const name = path.split(/[/\\]/).pop() || path;
+    setDeleteConfirm({ path, name });
+  };
+
+  // 确认删除后执行
+  const handleDeleteConfirm = async () => {
+    if (!deleteConfirm) return;
+    const { path } = deleteConfirm;
+    setDeleteConfirm(null);
     try {
       await invoke("delete_file", { path });
+      toast("success", "删除成功");
       loadFiles(rootPath);
       // 刷新所有已展开目录的缓存（删除可能影响多层目录）
       setDirChildren(prev => {
@@ -186,7 +200,7 @@ export default function FileTree() {
         }
       }
     } catch (e) {
-      console.error("删除失败:", e);
+      toast("error", `删除失败: ${e}`);
     }
   };
 
@@ -399,6 +413,18 @@ export default function FileTree() {
           </div>
         </div>
       )}
+
+      {/* 删除确认对话框 */}
+      <ConfirmDialog
+        open={deleteConfirm !== null}
+        title="删除文件"
+        message={`确定要删除「${deleteConfirm?.name}」吗？此操作不可撤销。`}
+        confirmLabel="删除"
+        cancelLabel="取消"
+        variant="danger"
+        onConfirm={handleDeleteConfirm}
+        onCancel={() => setDeleteConfirm(null)}
+      />
     </div>
   );
 }

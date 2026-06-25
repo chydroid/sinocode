@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "./Toast";
+import { ConfirmDialog } from "./ConfirmDialog";
 import {
   FiX,
   FiLoader,
@@ -158,6 +159,11 @@ export default function Settings({ onClose }: SettingsProps) {
   // Available tools for permission settings
   const [availableTools, setAvailableTools] = useState<ToolInfo[]>([]);
   const [toolsLoading, setToolsLoading] = useState(false);
+  // 删除确认对话框状态
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    type: "mcp" | "apiKey";
+    name: string;
+  } | null>(null);
 
   // Load config
   useEffect(() => {
@@ -277,8 +283,13 @@ export default function Settings({ onClose }: SettingsProps) {
     }, 500);
   }, []);
 
-  // Delete API Key
-  const deleteApiKey = useCallback(async (provider: string) => {
+  // Delete API Key（显示确认对话框）
+  const deleteApiKey = useCallback((provider: string) => {
+    setDeleteConfirm({ type: "apiKey", name: provider });
+  }, []);
+
+  // 实际执行删除 API Key
+  const doDeleteApiKey = async (provider: string) => {
     if (apiKeyTimerRef.current[provider]) {
       clearTimeout(apiKeyTimerRef.current[provider]!);
       delete apiKeyTimerRef.current[provider];
@@ -291,10 +302,11 @@ export default function Settings({ onClose }: SettingsProps) {
         delete newKeys[provider];
         return { ...prev, api_keys: newKeys };
       });
+      toast("success", `已删除 ${provider} 的 API Key`);
     } catch (err) {
-      console.error("Failed to delete API key:", err);
+      toast("error", `删除 API Key 失败: ${err}`);
     }
-  }, []);
+  };
 
   // Load MCP servers from mcp.json
   const loadMcpServers = useCallback(async () => {
@@ -383,15 +395,33 @@ export default function Settings({ onClose }: SettingsProps) {
     }
   }, [newMcpName, newMcpCommand, newMcpArgs, loadMcpServers]);
 
-  // Delete MCP server
-  const deleteMcpServer = useCallback(async (name: string) => {
+  // Delete MCP server（显示确认对话框）
+  const deleteMcpServer = useCallback((name: string) => {
+    setDeleteConfirm({ type: "mcp", name });
+  }, []);
+
+  // 实际执行删除 MCP 服务器
+  const doDeleteMcpServer = async (name: string) => {
     try {
       await invoke("uninstall_mcp_server", { name });
       loadMcpServers();
+      toast("success", `已删除 MCP 服务器: ${name}`);
     } catch (err) {
-      console.error("Failed to delete MCP server:", err);
+      toast("error", `删除 MCP 服务器失败: ${err}`);
     }
-  }, [loadMcpServers]);
+  };
+
+  // 确认删除
+  const handleDeleteConfirm = async () => {
+    if (!deleteConfirm) return;
+    const { type, name } = deleteConfirm;
+    setDeleteConfirm(null);
+    if (type === "mcp") {
+      await doDeleteMcpServer(name);
+    } else if (type === "apiKey") {
+      await doDeleteApiKey(name);
+    }
+  };
 
   // Reload MCP servers
   const reloadMcpServers = useCallback(async () => {
@@ -1089,6 +1119,22 @@ export default function Settings({ onClose }: SettingsProps) {
           </div>
         </div>
       </div>
+
+      {/* 删除确认对话框 */}
+      <ConfirmDialog
+        open={deleteConfirm !== null}
+        title={deleteConfirm?.type === "mcp" ? "删除 MCP 服务器" : "删除 API Key"}
+        message={
+          deleteConfirm?.type === "mcp"
+            ? `确定要删除 MCP 服务器「${deleteConfirm?.name}」吗？此操作不可撤销。`
+            : `确定要删除「${deleteConfirm?.name}」的 API Key 吗？此操作不可撤销。`
+        }
+        confirmLabel="删除"
+        cancelLabel="取消"
+        variant="danger"
+        onConfirm={handleDeleteConfirm}
+        onCancel={() => setDeleteConfirm(null)}
+      />
     </div>
   );
 }

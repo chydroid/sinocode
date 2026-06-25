@@ -7,6 +7,10 @@
 
 use cncoder_core::config::{CnCoderConfig, ConfigError};
 use std::path::Path;
+use std::sync::Mutex;
+
+/// 环境变量测试互斥锁：防止并行测试修改同一环境变量导致竞争
+static ENV_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
 /// 测试配置文件创建和加载的完整流程
 #[test]
@@ -66,6 +70,7 @@ fn test_config_load_nonexistent_file() {
 /// 测试 API Key 获取优先级：环境变量应优先于配置文件
 #[test]
 fn test_config_api_key_env_priority() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap();
     // 设置环境变量
     std::env::set_var("OPENAI_API_KEY", "test-key-from-env");
 
@@ -85,6 +90,7 @@ fn test_config_api_key_env_priority() {
 /// 测试 API Key 从配置文件获取（无环境变量时）
 #[test]
 fn test_config_api_key_from_config_fallback() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap();
     // 确保环境变量不存在
     std::env::remove_var("OPENAI_API_KEY");
 
@@ -100,6 +106,7 @@ fn test_config_api_key_from_config_fallback() {
 /// 测试 API Key 未配置时返回 None
 #[test]
 fn test_config_api_key_not_found() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap();
     std::env::remove_var("OPENAI_API_KEY");
 
     let config = CnCoderConfig::default();

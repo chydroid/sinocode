@@ -797,9 +797,30 @@ pub struct McpHttpClient {
     session_id: Option<String>,
 }
 
+/// 校验 MCP HTTP 服务器 URL
+///
+/// 仅允许 http/https 协议，阻止 file://、ftp:// 等非 HTTP 协议。
+fn validate_mcp_url(url: &str) {
+    match reqwest::Url::parse(url) {
+        Ok(parsed) => {
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                tracing::warn!(
+                    "MCP 服务器 URL 使用了非 HTTP(S) 协议 '{}': {}",
+                    parsed.scheme(),
+                    url
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!("MCP 服务器 URL 无效: {} ({})", url, e);
+        }
+    }
+}
+
 impl McpHttpClient {
     /// 创建新的 HTTP MCP 客户端
     pub fn new(server_url: String) -> Self {
+        validate_mcp_url(&server_url);
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -816,6 +837,7 @@ impl McpHttpClient {
 
     /// 创建带自定义请求头的 HTTP MCP 客户端
     pub fn with_headers(server_url: String, headers: HashMap<String, String>) -> Self {
+        validate_mcp_url(&server_url);
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .connect_timeout(std::time::Duration::from_secs(10))

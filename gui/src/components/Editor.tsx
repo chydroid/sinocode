@@ -3,6 +3,7 @@ import Editor, { DiffEditor, OnMount, Monaco } from "@monaco-editor/react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo } from "react-icons/fi";
+import { toast } from "./Toast";
 import { useInlineCompletion } from "../hooks/useInlineCompletion";
 import { useTheme } from "../hooks/useTheme";
 
@@ -348,8 +349,9 @@ export default function EditorPanel() {
           t.path === activeTabRef.current ? { ...t, originalContent: t.content } : t
         )
       );
+      toast("success", "文件已保存");
     } catch (err) {
-      console.error("保存文件失败:", err);
+      toast("error", `保存文件失败: ${err}`);
     }
   }, []);
 

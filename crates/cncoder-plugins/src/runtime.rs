@@ -236,13 +236,11 @@ impl PluginRuntime {
                 return false;
             }
 
-            // 输出精确匹配 "deny"（不区分大小写）的 Hook 阻止操作
+            // 输出包含 "deny" 关键词（作为单词前缀）的 Hook 阻止操作
             if let Some(ref output) = result.output {
-                let trimmed = output.trim();
-                if trimmed.eq_ignore_ascii_case("deny")
-                    || trimmed
-                        .split_whitespace()
-                        .any(|word| word.eq_ignore_ascii_case("deny"))
+                let trimmed = output.trim().to_lowercase();
+                if trimmed == "deny"
+                    || trimmed.split_whitespace().any(|word| word.starts_with("deny"))
                 {
                     warn!(
                         "Hook '{}' 返回 deny，操作被阻止",

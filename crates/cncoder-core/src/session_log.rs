@@ -280,15 +280,14 @@ impl SessionLog {
         std::fs::write(&temp_path, &content)
             .map_err(|e| format!("写入压缩日志失败: {}", e))?;
 
-        #[cfg(windows)]
-        {
-            if self.path.exists() {
-                std::fs::remove_file(&self.path).ok();
-            }
-        }
-
+        // std::fs::rename 在 Unix 上是原子操作且覆盖目标；
+        // 在 Windows 上使用 MoveFileExW + MOVEFILE_REPLACE_EXISTING，也会覆盖目标。
+        // 不需要预先删除目标文件，否则删除成功但 rename 失败时会丢失数据。
         std::fs::rename(&temp_path, &self.path)
-            .map_err(|e| format!("重命名压缩日志失败: {}", e))?;
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&temp_path);
+                format!("重命名压缩日志失败: {}", e)
+            })?;
 
         Ok(())
     }

@@ -732,12 +732,8 @@ impl ToolExecutor {
 
         let cwd = PathBuf::from(&context.working_dir);
 
-        tracing::info!(
-            "执行自定义工具: {} (命令: {} {})",
-            tool_name,
-            command,
-            final_args.join(" ")
-        );
+        tracing::info!("执行自定义工具: {}", tool_name);
+        tracing::debug!("自定义工具命令: {} {}", command, final_args.join(" "));
 
         // 执行命令
         let mut cmd = tokio::process::Command::new(command);
@@ -2146,6 +2142,10 @@ const DANGEROUS_COMMANDS: &[&str] = &[
     "rm -rf /*",
     "rm -rf ~",
     "rm -rf ~/*",
+    "rm -r -f /",
+    "rm -r -f ~",
+    "rm -rf $home",
+    "rm -rf $home/",
     "del /s /q C:\\",
     "format ",
     "shutdown",
@@ -2155,6 +2155,10 @@ const DANGEROUS_COMMANDS: &[&str] = &[
     ":(){ :|:& };:",
     "chmod -R 777 /",
     "chown -R",
+    "find / -delete",
+    "mv / /dev/null",
+    "> /dev/sda",
+    "dd of=/dev/sda",
 ];
 
 /// 检查命令是否危险
@@ -2172,20 +2176,34 @@ fn is_dangerous_command(command: &str) -> bool {
         }
     }
 
-    // 模式匹配：管道到 shell
-    if cmd_trimmed.contains("| sh") || cmd_trimmed.contains("| bash") || cmd_trimmed.contains("| zsh") {
+    // 模式匹配：管道到 shell（含变体）
+    if cmd_trimmed.contains("| sh") || cmd_trimmed.contains("| bash") || cmd_trimmed.contains("| zsh")
+        || cmd_trimmed.contains("|/bin/sh") || cmd_trimmed.contains("|/bin/bash")
+        || cmd_trimmed.contains("| sh -") || cmd_trimmed.contains("| bash -")
+        || cmd_trimmed.contains("| env bash") || cmd_trimmed.contains("| env sh")
+    {
         return true;
     }
 
     // 模式匹配：重定向到关键系统文件
-    if cmd_trimmed.contains("> /etc/") || cmd_trimmed.contains(">> /etc/") {
+    if cmd_trimmed.contains("> /etc/") || cmd_trimmed.contains(">> /etc/")
+        || cmd_trimmed.contains("> /boot/") || cmd_trimmed.contains(">> /boot/")
+        || cmd_trimmed.contains("> /proc/") || cmd_trimmed.contains(">> /proc/")
+        || cmd_trimmed.contains("> /sys/") || cmd_trimmed.contains(">> /sys/")
+    {
         return true;
     }
 
     // 模式匹配：curl/wget 管道到 shell（远程代码执行）
     if (cmd_trimmed.contains("curl") || cmd_trimmed.contains("wget"))
-        && (cmd_trimmed.contains("| sh") || cmd_trimmed.contains("| bash"))
+        && (cmd_trimmed.contains("| sh") || cmd_trimmed.contains("| bash")
+            || cmd_trimmed.contains("|/bin/sh") || cmd_trimmed.contains("|/bin/bash"))
     {
+        return true;
+    }
+
+    // 模式匹配：fork 炸弹变体
+    if cmd_trimmed.contains(":(){") || cmd_trimmed.contains(": () {") {
         return true;
     }
 
@@ -2406,7 +2424,7 @@ async fn execute_run_command_streaming(
     let mut stdout_content = String::new();
     let mut stderr_content = String::new();
 
-    let callback = context.output_callback.as_ref().unwrap();
+    let callback = context.output_callback.as_ref();
 
     // 带超时的并发读取
     let read_result = tokio::time::timeout(effective_timeout, async {
@@ -2420,7 +2438,9 @@ async fn execute_run_command_streaming(
                             stdout_content.push_str(&text);
                             stdout_content.push('\n');
                             // 通过回调发送流式输出
-                            callback("stdout", &text);
+                            if let Some(cb) = callback {
+                                cb("stdout", &text);
+                            }
                         }
                         Ok(None) | Err(_) => {
                             // stdout 已结束
@@ -2434,7 +2454,9 @@ async fn execute_run_command_streaming(
                             stderr_content.push_str(&text);
                             stderr_content.push('\n');
                             // 通过回调发送流式输出
-                            callback("stderr", &text);
+                            if let Some(cb) = callback {
+                                cb("stderr", &text);
+                            }
                         }
                         Ok(None) | Err(_) => {
                             // stderr 已结束
@@ -2662,8 +2684,34 @@ async fn execute_web_fetch(
         tool: "web_fetch".to_string(),
         message: "缺少必需参数 url".to_string(),
     })?;
+
+    // SSRF 防护：校验 URL 协议和目标地址
+    let parsed = reqwest::Url::parse(url).map_err(|e| ToolError::InvalidArguments {
+        tool: "web_fetch".to_string(),
+        message: format!("无效的 URL: {}", e),
+    })?;
+
+    // 仅允许 http/https 协议
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(ToolError::InvalidArguments {
+            tool: "web_fetch".to_string(),
+            message: format!("不允许的协议 '{}'，仅支持 http/https", parsed.scheme()),
+        });
+    }
+
+    // 阻止访问内网地址和云元数据端点
+    if let Some(host) = parsed.host_str() {
+        if is_internal_address(host) {
+            return Err(ToolError::InvalidArguments {
+                tool: "web_fetch".to_string(),
+                message: format!("出于安全考虑，不允许访问内网地址: {}", host),
+            });
+        }
+    }
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "web_fetch".to_string(),
@@ -2681,6 +2729,56 @@ async fn execute_web_fetch(
         "web_fetch",
         truncate_output_smart(&content, 50000),
     ))
+}
+
+/// 判断主机地址是否为内网/保留地址
+///
+/// 阻止 SSRF 攻击访问内部服务。
+fn is_internal_address(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+
+    // 云元数据端点
+    if host == "169.254.169.254" || host == "metadata.google.internal" {
+        return true;
+    }
+
+    // localhost
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0" {
+        return true;
+    }
+
+    // 尝试解析为 IP 地址
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                // 私有地址段
+                if v4.is_private() || v4.is_loopback() || v4.is_link_local()
+                    || v4.is_unspecified() || v4.is_broadcast()
+                {
+                    return true;
+                }
+                // 100.64.0.0/10 运营商级 NAT
+                if v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64 {
+                    return true;
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                    return true;
+                }
+                // IPv6 私有地址 fc00::/7
+                if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+                    return true;
+                }
+                // IPv6 链路本地 fe80::/10
+                if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 /// 执行 ask_user：返回需要用户输入的提示
@@ -3713,7 +3811,7 @@ async fn execute_env_info(
 
     // 获取 PATH 环境变量
     let path_var = std::env::var("PATH").unwrap_or_else(|_| "<未设置>".to_string());
-    // 获取 HOME/USERPROFILE
+    // 获取 HOME/USERPROFILE（跨平台：Unix 用 HOME，Windows 用 USERPROFILE）
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| "<未设置>".to_string());

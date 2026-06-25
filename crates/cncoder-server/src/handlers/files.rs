@@ -92,13 +92,31 @@ pub async fn get_file_tree(
     Query(query): Query<FileTreeQuery>,
 ) -> Result<Json<FileTreeNode>, ApiError> {
     let config = state.config.read().await;
-    let root_path = query
-        .path
-        .or_else(|| config.general.project_root.clone())
-        .unwrap_or_else(|| ".".to_string());
+    let project_root = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
     drop(config);
 
     let max_depth = query.depth.unwrap_or(3);
+
+    // 安全：如果指定了 path 参数，必须校验其在项目根目录内，防止目录遍历
+    let root_path = if let Some(ref p) = query.path {
+        let root = Path::new(p);
+        if !root.exists() {
+            return Err(ApiError::file_not_found(p));
+        }
+        // 验证路径在项目根目录内
+        let project_root_path = Path::new(&project_root);
+        let normalized = normalize_path(&project_root_path.join(root));
+        if !normalized.starts_with(project_root_path) {
+            return Err(ApiError::bad_request(format!(
+                "路径逃逸出项目根目录: {}",
+                p
+            )));
+        }
+        p.clone()
+    } else {
+        project_root
+    };
+
     let root = Path::new(&root_path);
 
     if !root.exists() {

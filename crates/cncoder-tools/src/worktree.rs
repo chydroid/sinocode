@@ -153,7 +153,8 @@ fn copy_project_files(src: &Path, dst: &Path) -> Result<(), String> {
         let dest = dst.join(file_name);
 
         if path.is_dir() {
-            std::fs::create_dir_all(&dest).ok();
+            std::fs::create_dir_all(&dest)
+                .map_err(|e| format!("创建目录失败 {}: {}", dest.display(), e))?;
             // 递归拷贝（限制深度 3）
             copy_dir_limited(&path, &dest, 3)?;
         } else {
@@ -192,11 +193,13 @@ fn copy_dir_limited(src: &Path, dst: &Path, max_depth: u32) -> Result<(), String
         let dest = dst.join(file_name);
 
         if path.is_dir() {
-            std::fs::create_dir_all(&dest).ok();
+            std::fs::create_dir_all(&dest)
+                .map_err(|e| format!("创建子目录失败 {}: {}", dest.display(), e))?;
             copy_dir_limited(&path, &dest, max_depth - 1)?;
         } else {
             if std::fs::hard_link(&path, &dest).is_err() {
-                std::fs::copy(&path, &dest).ok();
+                std::fs::copy(&path, &dest)
+                    .map_err(|e| format!("拷贝文件失败 {}: {}", path.display(), e))?;
             }
         }
     }

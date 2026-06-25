@@ -32,6 +32,10 @@ uuid = { workspace = true }
 # 目录路径
 dirs = { workspace = true }
 
+# Linux 平台：用于查找 bubblewrap 沙箱工具
+[target.'cfg(target_os = "linux")'.dependencies]
+which = "7"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 pretty_assertions = { workspace = true }

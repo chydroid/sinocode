@@ -26,8 +26,31 @@ use state::AppState;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use axum::http::Method;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+
+/// 常量时间字符串比较，防止时序侧信道攻击
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut result: u8 = 0;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        result |= x ^ y;
+    }
+    result == 0
+}
+
+/// 校验 Origin 是否为允许的本地源
+///
+/// 仅允许 localhost / 127.0.0.1 / tauri 应用源，防止恶意网站通过浏览器发起跨域请求。
+fn is_allowed_origin(origin: &axum::http::HeaderValue, _parts: &axum::http::request::Parts) -> bool {
+    let s = origin.to_str().unwrap_or("");
+    s.starts_with("http://localhost")
+        || s.starts_with("http://127.0.0.1")
+        || s == "tauri://localhost"
+        || s == "http://tauri.localhost"
+}
 
 /// API 认证中间件
 ///
@@ -48,7 +71,7 @@ async fn auth_middleware(
         match auth_header {
             Some(header) if header.starts_with("Bearer ") => {
                 let token = &header[7..];
-                if token != api_key {
+                if !constant_time_eq(token, api_key) {
                     return Err(StatusCode::UNAUTHORIZED);
                 }
             }
@@ -186,8 +209,9 @@ async fn get_version() -> axum::Json<serde_json::Value> {
 /// 将路由构建逻辑提取为独立函数，便于测试。
 fn create_app(state: AppState) -> Router {
     // ── CORS 配置 ──
+    // 仅允许本地源（localhost/127.0.0.1/tauri），防止恶意网站通过浏览器发起跨域请求
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(is_allowed_origin))
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
         .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::header::AUTHORIZATION]);
 

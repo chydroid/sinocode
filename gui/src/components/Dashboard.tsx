@@ -105,6 +105,7 @@ export default function Dashboard() {
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
   const fetchStats = useCallback(async () => {
     try {
@@ -116,6 +117,20 @@ export default function Dashboard() {
       setError(String(e));
     } finally {
       setLoading(false);
+    }
+  }, []);
+
+  // 刷新数据（不替换整个视图，仅显示按钮 loading 状态）
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      const data = await invoke<DashboardStats>("get_dashboard_stats");
+      setStats(data);
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setRefreshing(false);
     }
   }, []);
 
@@ -170,11 +185,12 @@ export default function Dashboard() {
       <div className="flex items-center justify-between mb-6">
         <h2 className="text-xl font-semibold text-text">项目仪表盘</h2>
         <button
-          onClick={fetchStats}
-          className="p-2 text-text-secondary hover:text-text hover:bg-surface-hover rounded-lg transition-colors"
+          onClick={handleRefresh}
+          disabled={refreshing}
+          className="p-2 text-text-secondary hover:text-text hover:bg-surface-hover rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           title="刷新数据"
         >
-          <FiRefreshCw className="w-4 h-4" />
+          <FiRefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
         </button>
       </div>
 

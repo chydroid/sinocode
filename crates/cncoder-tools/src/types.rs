@@ -529,6 +529,8 @@ pub enum PermissionDecision {
 ///
 /// # 示例
 /// ```
+/// use cncoder_tools::types::PermissionRules;
+/// let mut rules = PermissionRules::default();
 /// // 允许所有读取操作
 /// rules.allow.push("Read".to_string());
 /// // 拒绝写入 .env 文件
