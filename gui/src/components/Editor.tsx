@@ -241,11 +241,13 @@ export default function EditorPanel() {
               const pending = pendingDiffs.current.get(callId);
               if (pending) {
                 pendingDiffs.current.delete(callId);
+                if (!mounted) return;
                 try {
                   // 从磁盘读取修改后的内容
                   const newContent = await invoke<string>("read_file", {
                     path: pending.filePath,
                   });
+                  if (!mounted) return;
                   setTabs((prev) =>
                     prev.map((tab) =>
                       tab.path === pending.filePath
@@ -302,16 +304,19 @@ export default function EditorPanel() {
   const closeTab = useCallback(
     (path: string, e: React.MouseEvent) => {
       e.stopPropagation();
-      const currentTabs = tabsRef.current;
-      const idx = currentTabs.findIndex((t) => t.path === path);
-      const newTabs = currentTabs.filter((t) => t.path !== path);
-      setTabs(newTabs);
-      // 如果关闭的是当前活动标签页，切换到相邻标签
-      if (activeTabRef.current === path && newTabs.length > 0) {
-        const nextIdx = Math.min(idx, newTabs.length - 1);
-        setActiveTab(newTabs[nextIdx].path);
-      } else if (newTabs.length === 0) {
-        setActiveTab(null);
+      const wasActive = activeTabRef.current === path;
+      let nextPath: string | null = null;
+      setTabs((prev) => {
+        const idx = prev.findIndex((t) => t.path === path);
+        const newTabs = prev.filter((t) => t.path !== path);
+        if (wasActive && newTabs.length > 0) {
+          const nextIdx = Math.min(idx, newTabs.length - 1);
+          nextPath = newTabs[nextIdx].path;
+        }
+        return newTabs;
+      });
+      if (wasActive) {
+        setActiveTab(nextPath);
       }
     },
     []

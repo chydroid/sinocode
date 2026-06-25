@@ -44,7 +44,10 @@ export default function SearchPanel({
   // 防抖搜索
   useEffect(() => {
     if (!query.trim() || !projectRoot) {
+      // 递增序列号使 in-flight 请求失效，防止旧结果闪现
+      requestSeqRef.current++;
       setResults([]);
+      setIsSearching(false);
       return;
     }
 

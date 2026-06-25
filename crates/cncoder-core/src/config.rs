@@ -415,8 +415,20 @@ impl CnCoderConfig {
         let content = toml::to_string_pretty(self)
             .map_err(|e| ConfigError::SerializeError(e.to_string()))?;
 
-        fs::write(path, content)
-            .map_err(|e| ConfigError::IoError(format!("写入配置文件失败: {}", e)))?;
+        // 原子写入：先写入临时文件，再重命名，避免写入过程中崩溃导致配置损坏
+        let temp_path = path.with_extension("toml.tmp");
+        fs::write(&temp_path, &content)
+            .map_err(|e| ConfigError::IoError(format!("写入临时文件失败: {}", e)))?;
+
+        // std::fs::rename 在 Unix 上是原子操作且覆盖目标；
+        // 在 Windows 上使用 MoveFileExW + MOVEFILE_REPLACE_EXISTING，也会覆盖目标。
+        // 如果 rename 失败，保留临时文件以便恢复，不要删除原文件。
+        fs::rename(&temp_path, path)
+            .map_err(|e| {
+                // rename 失败时清理临时文件，但不影响原文件
+                let _ = fs::remove_file(&temp_path);
+                ConfigError::IoError(format!("重命名配置文件失败: {}", e))
+            })?;
 
         info!("配置已保存到: {:?}", path);
         Ok(())
@@ -442,8 +454,8 @@ impl CnCoderConfig {
             }
         }
 
-        // 尝试通用环境变量格式：{PROVIDER}_API_KEY
-        let env_key = format!("{}_API_KEY", provider_lower);
+        // 尝试通用环境变量格式：{PROVIDER}_API_KEY（全大写，符合环境变量约定）
+        let env_key = format!("{}_API_KEY", provider_lower.to_uppercase());
         if let Ok(key) = env::var(&env_key) {
             if !key.is_empty() {
                 debug!("从环境变量 {} 获取 {} 的 API Key", env_key, provider);

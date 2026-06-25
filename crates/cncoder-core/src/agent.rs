@@ -1623,7 +1623,10 @@ impl AgentLoop {
             for tc in &tool_calls {
                 let tool_name = &tc.function.name;
                 let args: serde_json::Value =
-                    serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
+                    serde_json::from_str(&tc.function.arguments).unwrap_or_else(|e| {
+                    tracing::warn!("工具参数 JSON 解析失败: {} (原始: {})", e, tc.function.arguments);
+                    serde_json::json!({})
+                });
 
                 // 执行工具
                 let result = self.executor.execute(tool_name, &args).await;
@@ -2815,8 +2818,10 @@ impl AgentLoop {
                 self.extended_thinking.budget_tokens, self.extended_thinking.effort_level);
         }
 
-        // 尝试流式推理（带 10 分钟总超时）
-        let inference_timeout = std::time::Duration::from_secs(600);
+        // 尝试流式推理（使用配置的超时时间，最少 600 秒）
+        let inference_timeout = std::time::Duration::from_secs(
+            self.config.inference_timeout_secs.max(600),
+        );
         let response_result = tokio::time::timeout(
             inference_timeout,
             self.try_stream_inference(request.clone()),
@@ -3227,7 +3232,10 @@ impl AgentLoop {
             .iter()
             .map(|tc| {
                 let args: serde_json::Value =
-                    serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
+                    serde_json::from_str(&tc.function.arguments).unwrap_or_else(|e| {
+                    tracing::warn!("工具参数 JSON 解析失败: {} (原始: {})", e, tc.function.arguments);
+                    serde_json::json!({})
+                });
                 (tc.function.name.clone(), args)
             })
             .collect();
@@ -3285,7 +3293,10 @@ impl AgentLoop {
                     for tc in &allowed_concurrent {
                         let args: serde_json::Value =
                             serde_json::from_str(&tc.function.arguments)
-                                .unwrap_or(serde_json::json!({}));
+                                .unwrap_or_else(|e| {
+                                    tracing::warn!("工具参数 JSON 解析失败: {} (原始: {})", e, tc.function.arguments);
+                                    serde_json::json!({})
+                                });
                         if self.check_pre_tool_use(&tc.function.name, &args).await {
                             filtered_concurrent.push((tc, (tc.function.name.clone(), args)));
                         } else {
@@ -3467,7 +3478,10 @@ impl AgentLoop {
 
                 // 解析工具参数
                 let args: serde_json::Value =
-                    serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
+                    serde_json::from_str(&tc.function.arguments).unwrap_or_else(|e| {
+                    tracing::warn!("工具参数 JSON 解析失败: {} (原始: {})", e, tc.function.arguments);
+                    serde_json::json!({})
+                });
 
                 // PreToolUse hook 检查
                 if !self.check_pre_tool_use(&tool_name, &args).await {

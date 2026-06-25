@@ -95,7 +95,9 @@ impl DreamingEngine {
             memory_path,
             memories: Vec::new(),
         };
-        let _ = engine.load_memories();
+        let _ = engine.load_memories().map_err(|e| {
+            tracing::warn!("加载记忆失败: {}", e);
+        });
         engine
     }
 
@@ -105,7 +107,10 @@ impl DreamingEngine {
         if file.exists() {
             let content = std::fs::read_to_string(&file)
                 .map_err(|e| format!("读取记忆文件失败: {}", e))?;
-            self.memories = serde_json::from_str(&content).unwrap_or_default();
+            self.memories = serde_json::from_str(&content).unwrap_or_else(|e| {
+                tracing::warn!("记忆文件解析失败，使用空列表: {} (文件: {:?})", e, file);
+                Vec::new()
+            });
         }
         Ok(())
     }
@@ -230,7 +235,9 @@ impl DreamingEngine {
             self.memories.truncate(self.config.max_memory_entries);
         }
 
-        let _ = self.save_memories();
+        let _ = self.save_memories().map_err(|e| {
+            tracing::warn!("保存记忆失败: {}", e);
+        });
         new_memories
     }
 
@@ -264,7 +271,9 @@ impl DreamingEngine {
             self.memories[*idx].last_referenced = Some(Utc::now());
         }
 
-        let _ = self.save_memories();
+        let _ = self.save_memories().map_err(|e| {
+            tracing::warn!("保存记忆失败: {}", e);
+        });
 
         // 然后收集结果（克隆以避免借用冲突）
         scored

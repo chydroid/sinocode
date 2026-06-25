@@ -744,7 +744,8 @@ impl ToolExecutor {
         cmd.args(&final_args)
             .current_dir(&cwd)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
 
         let timeout_duration = Duration::from_secs(tool_def.default_timeout_secs);
         let output = tokio::time::timeout(timeout_duration, cmd.output())
@@ -1173,21 +1174,22 @@ impl ToolExecutor {
     /// 终止后台进程
     pub async fn kill_background_process(&self, id: u64) -> ToolResult<String> {
         let mut processes = self.background_processes.lock().await;
-        let handle = processes
-            .get_mut(&id)
+        let mut handle = processes
+            .remove(&id)
             .ok_or_else(|| ToolError::Internal(format!("后台进程 {} 不存在", id)))?;
 
         if handle.finished {
             return Ok(format!("进程 {} 已结束（退出码: {:?}）", id, handle.exit_code));
         }
 
-        // 尝试终止进程
+        // 终止进程
         handle.child.kill().await.map_err(|e| {
             ToolError::Internal(format!("终止进程 {} 失败: {}", id, e))
         })?;
 
-        handle.finished = true;
-        handle.exit_code = Some(-1);
+        // 等待子进程退出，回收资源（防止僵尸进程）
+        let _ = handle.child.wait().await;
+
         Ok(format!("已终止后台进程 {}", id))
     }
 
@@ -1342,9 +1344,8 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
         )));
     }
 
-    // 拒绝路径遍历（.. 组件）
-    let path_str = path.to_string_lossy();
-    if path_str.contains("..") {
+    // 拒绝路径遍历（.. 作为路径组件，而非文件名中的子串）
+    if path.components().any(|c| c == std::path::Component::ParentDir) {
         return Err(ToolError::PermissionDenied(format!(
             "路径遍历不允许: {}",
             file_path
@@ -1354,6 +1355,7 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
     // Windows 上额外检查反斜杠路径遍历和绝对路径
     #[cfg(target_os = "windows")]
     {
+        let path_str = path.to_string_lossy();
         if path_str.contains("..\\") || path_str.contains("\\..") {
             return Err(ToolError::PermissionDenied(format!(
                 "路径遍历不允许: {}",
@@ -2324,7 +2326,8 @@ async fn execute_run_command(
         .arg(command)
         .current_dir(&cwd)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
     // 执行命令，带超时控制
     let output = tokio::time::timeout(
@@ -2375,7 +2378,8 @@ async fn execute_run_command_streaming(
         .arg(command)
         .current_dir(cwd)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
     // 启动进程
     let mut child = cmd.spawn().map_err(|e| ToolError::ExecutionFailed {

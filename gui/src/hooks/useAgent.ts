@@ -146,22 +146,14 @@ export function useAgent() {
           case "error":
             isRunningRef.current = false;
             setIsRunning(false);
-            // Flush accumulated tokens before error
-            if (currentTokensRef.current) {
-              const tokens = currentTokensRef.current;
-              setEvents(prevEvents => [...prevEvents, { type: "token", content: tokens }]);
-            }
+            // 清除累积的 token 引用（token 已在 case "token" 中逐个添加到 events）
             currentTokensRef.current = "";
             setEvents(prev => [...prev, streamEvent]);
             break;
           case "done":
             isRunningRef.current = false;
             setIsRunning(false);
-            // Flush accumulated tokens
-            if (currentTokensRef.current) {
-              const tokens = currentTokensRef.current;
-              setEvents(prevEvents => [...prevEvents, { type: "token", content: tokens }]);
-            }
+            // 清除累积的 token 引用（token 已在 case "token" 中逐个添加到 events）
             currentTokensRef.current = "";
             break;
         }
@@ -225,8 +217,8 @@ export function useAgent() {
     setCurrentIteration(0);
     setMaxIterations(50);
     setModelName("");
-    isRunningRef.current = false;
-    setIsRunning(false);
+    // 注意：不重置 isRunning，避免在 Agent 仍在运行时导致状态不一致。
+    // isRunning 仅由 sendMessage(true) 和 done/error 事件(false) 控制。
   }, []);
 
   const stopInference = useCallback(async () => {

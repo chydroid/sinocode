@@ -859,6 +859,7 @@ impl HookManager {
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
             .current_dir(project_root);
 
         let mut child = cmd.spawn()?;
@@ -870,21 +871,33 @@ impl HookManager {
             drop(stdin);
         }
 
-        // 等待命令完成
-        let output = child.wait_with_output().await?;
+        // 等待命令完成，设置 30 秒超时防止永久阻塞
+        let timeout_duration = std::time::Duration::from_secs(30);
+        let result = tokio::time::timeout(timeout_duration, child.wait_with_output()).await;
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        match result {
+            Ok(Ok(output)) => {
+                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
-        if !output.status.success() {
-            return Err(crate::error::PluginError::Other(format!(
-                "Hook 命令返回非零退出码 {}: {}",
-                output.status.code().unwrap_or(-1),
-                stderr.trim()
-            )));
+                if !output.status.success() {
+                    return Err(crate::error::PluginError::Other(format!(
+                        "Hook 命令返回非零退出码 {}: {}",
+                        output.status.code().unwrap_or(-1),
+                        stderr.trim()
+                    )));
+                }
+
+                Ok(stdout)
+            }
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => {
+                Err(crate::error::PluginError::Other(format!(
+                    "Hook 命令执行超时（30秒）: {}",
+                    command_str
+                )))
+            }
         }
-
-        Ok(stdout)
     }
 
     /// 工具名称匹配

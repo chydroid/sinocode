@@ -219,8 +219,8 @@ impl Session {
         provider: Arc<dyn ModelProvider>,
         executor: Arc<ToolExecutor>,
     ) -> Self {
-        let mut config = config.unwrap_or_default();
-        let agent_config = std::mem::take(&mut config.agent_config);
+        let config = config.unwrap_or_default();
+        let agent_config = config.agent_config.clone();
         let context_window = config.context_window;
 
         let now = Utc::now();
@@ -363,6 +363,10 @@ impl Session {
             messages: self.messages.clone(),
         };
 
+        // 截断 redo 历史：undo 后创建新快照时，丢弃旧的"未来"快照
+        if self.snapshot_index + 1 < self.snapshots.len() {
+            self.snapshots.truncate(self.snapshot_index + 1);
+        }
         self.snapshots.push(snapshot.clone());
         self.snapshot_index = self.snapshots.len() - 1;
         self.touch();
@@ -392,7 +396,7 @@ impl Session {
     /// - `Ok(())`: 重做成功
     /// - `Err(CoreError)`: 已经在最新，无法重做
     pub fn redo(&mut self) -> CoreResult<()> {
-        if self.snapshot_index >= self.snapshots.len() - 1 {
+        if self.snapshots.is_empty() || self.snapshot_index >= self.snapshots.len() - 1 {
             return Err(CoreError::SessionError("已经是最新的快照，无法重做".to_string()));
         }
         self.snapshot_index += 1;
@@ -495,6 +499,14 @@ impl Session {
             .map(SessionId)
             .unwrap_or_else(|_| SessionId::new());
 
+        // 校验并修正 snapshot_index，防止越界
+        let snapshots_len = data.snapshots.len();
+        let snapshot_index = if snapshots_len == 0 {
+            0
+        } else {
+            data.snapshot_index.min(snapshots_len - 1)
+        };
+
         Self {
             id,
             created_at: data.created_at,
@@ -509,7 +521,7 @@ impl Session {
             title: data.title,
             messages: data.messages,
             snapshots: data.snapshots,
-            snapshot_index: data.snapshot_index,
+            snapshot_index,
             parent_session_id: data.parent_session_id
                 .as_deref()
                 .and_then(|s| uuid::Uuid::parse_str(s).ok())

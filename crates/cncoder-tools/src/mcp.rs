@@ -654,6 +654,15 @@ impl StdioMcpClient {
                     );
                 }
 
+                // 验证响应 ID 匹配请求 ID，防止乱序响应导致错误结果
+                if response.id != Some(id) {
+                    tracing::warn!(
+                        "MCP 响应 ID 不匹配: 期望 {}, 实际 {:?}, 跳过",
+                        id, response.id
+                    );
+                    continue;
+                }
+
                 break response;
             }
         };
@@ -791,10 +800,15 @@ pub struct McpHttpClient {
 impl McpHttpClient {
     /// 创建新的 HTTP MCP 客户端
     pub fn new(server_url: String) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             server_url,
             headers: HashMap::new(),
-            client: reqwest::Client::new(),
+            client,
             next_id: 1,
             session_id: None,
         }
@@ -802,10 +816,15 @@ impl McpHttpClient {
 
     /// 创建带自定义请求头的 HTTP MCP 客户端
     pub fn with_headers(server_url: String, headers: HashMap<String, String>) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             server_url,
             headers,
-            client: reqwest::Client::new(),
+            client,
             next_id: 1,
             session_id: None,
         }
@@ -871,6 +890,17 @@ impl McpHttpClient {
         let response = builder.send().await
             .map_err(|e| ToolError::Internal(format!("HTTP 请求失败: {}", e)))?;
 
+        // 检查 HTTP 状态码，非 2xx 视为错误
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(ToolError::Internal(format!(
+                "MCP 服务器返回 HTTP 错误: {} - {}",
+                status,
+                body.chars().take(500).collect::<String>()
+            )));
+        }
+
         // 保存 session ID
         if let Some(sid) = response.headers().get("mcp-session-id") {
             self.session_id = sid.to_str().ok().map(|s| s.to_string());
@@ -918,9 +948,9 @@ impl McpHttpClient {
                 let event_text = buffer[..event_end].to_string();
                 buffer = buffer[event_end + 2..].to_string();
 
-                // 解析事件中的 data 行
+                // 解析事件中的 data 行（兼容 "data: " 和 "data:" 两种格式）
                 for line in event_text.lines() {
-                    if let Some(data) = line.strip_prefix("data: ") {
+                    if let Some(data) = line.strip_prefix("data:").map(|s| s.strip_prefix(' ').unwrap_or(s)) {
                         if let Ok(data_value) = serde_json::from_str::<serde_json::Value>(data) {
                             // 检查是否有错误
                             if let Some(error) = data_value.get("error") {

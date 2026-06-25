@@ -401,6 +401,8 @@ pub struct AppState {
     pub subagent_manager: Arc<RwLock<Option<Arc<SubagentManager>>>>,
     /// Skill 搜索缓存（query → (timestamp, results)），TTL 5 分钟
     pub(crate) skill_search_cache: SkillSearchCache,
+    /// 发送消息锁（防止并发 send_message 导致竞态条件）
+    pub send_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -528,6 +530,7 @@ impl AppState {
             mcp_clients,
             subagent_manager: Arc::new(RwLock::new(subagent_manager)),
             skill_search_cache: Arc::new(RwLock::new(HashMap::new())),
+            send_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -593,6 +596,11 @@ async fn send_message(
     images: Option<Vec<ImageInput>>,
     model: Option<String>,
 ) -> Result<String, String> {
+    // 获取发送锁，防止并发 send_message 导致竞态条件
+    // （两个请求同时进入 setup 阶段会导致两个 Agent 并发运行）
+    let _send_guard = state.send_lock.try_lock()
+        .map_err(|_| "正在处理上一个请求，请稍候".to_string())?;
+
     // 如果有正在运行的 Agent，先取消
     {
         let mut handle_guard = state.agent_handle.write().await;
@@ -1053,10 +1061,15 @@ async fn get_messages(
 async fn stop_inference(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let mut handle_guard = state.agent_handle.write().await;
-    if let Some(handle) = handle_guard.take() {
+    // 先取出句柄并释放锁，避免嵌套锁获取导致死锁
+    let handle_to_abort = {
+        let mut handle_guard = state.agent_handle.write().await;
+        handle_guard.take()
+    };
+
+    if let Some(handle) = handle_to_abort {
         handle.abort();
-        // 清理 approval_tx，避免后续 submit_approval 使用已关闭的 channel
+        // 锁 A 已释放，再获取锁 B
         *state.approval_tx.write().await = None;
         tracing::info!("用户中断 Agent 推理");
         Ok(())
@@ -2183,6 +2196,11 @@ async fn reload_plugin_runtime(state: &AppState) -> Result<(), String> {
 
 /// 查找插件目录
 async fn find_plugin_dir(project_root: &str, name: &str) -> Option<std::path::PathBuf> {
+    // 防止路径遍历攻击：拒绝包含路径分隔符或 ".." 的名称
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        tracing::warn!("拒绝查找包含路径分隔符或 '..' 的插件名: {}", name);
+        return None;
+    }
     let search_name = name.strip_prefix('/').unwrap_or(name);
     for base in [".cncoder", ".claude"] {
         let base_dir = std::path::PathBuf::from(project_root).join(base);

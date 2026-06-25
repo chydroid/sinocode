@@ -236,10 +236,13 @@ impl PluginRuntime {
                 return false;
             }
 
-            // 输出包含 "deny" 的 Hook 阻止操作
+            // 输出精确匹配 "deny"（不区分大小写）的 Hook 阻止操作
             if let Some(ref output) = result.output {
-                if output.trim().eq_ignore_ascii_case("deny")
-                    || output.trim().to_lowercase().contains("deny")
+                let trimmed = output.trim();
+                if trimmed.eq_ignore_ascii_case("deny")
+                    || trimmed
+                        .split_whitespace()
+                        .any(|word| word.eq_ignore_ascii_case("deny"))
                 {
                     warn!(
                         "Hook '{}' 返回 deny，操作被阻止",
