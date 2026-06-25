@@ -149,6 +149,9 @@ pub struct ModelRouter {
 
     /// 提供商对应的路由配置
     provider_configs: HashMap<String, RouterConfig>,
+
+    /// 模型回退链（主模型失败时按顺序尝试）
+    fallback_models: Vec<String>,
 }
 
 impl ModelRouter {
@@ -159,6 +162,7 @@ impl ModelRouter {
             default_provider: None,
             config: RouterConfig::default(),
             provider_configs: HashMap::new(),
+            fallback_models: Vec::new(),
         }
     }
 
@@ -197,6 +201,21 @@ impl ModelRouter {
     /// 用户手动指定模型（覆盖自动路由）
     pub fn set_user_override(&mut self, model: Option<String>) {
         self.config.user_override = model;
+    }
+
+    /// 获取当前的用户模型覆盖设置
+    pub fn user_override(&self) -> Option<String> {
+        self.config.user_override.clone()
+    }
+
+    /// 设置模型回退链（主模型失败时按顺序尝试）
+    pub fn set_fallback_models(&mut self, models: Vec<String>) {
+        self.fallback_models = models;
+    }
+
+    /// 获取回退模型链
+    pub fn fallback_models(&self) -> &[String] {
+        &self.fallback_models
     }
 
     /// 自动路由：根据任务复杂度选择最优模型
@@ -294,8 +313,6 @@ impl ModelRouter {
         mut request: ChatRequest,
     ) -> ModelResult<ChatResponse> {
         let (provider_name, model_name) = self.route(user_input)?;
-        let provider = self.providers.get(&provider_name)
-            .ok_or_else(|| crate::error::ModelError::ApiError(format!("提供商 {} 未注册", provider_name)))?;
 
         // 设置请求中的模型为路由选择的模型
         request.model = model_name;
@@ -306,7 +323,74 @@ impl ModelRouter {
             request.model
         );
 
-        provider.chat(request).await
+        // 使用带回退的聊天请求（主模型失败时按回退链尝试）
+        self.chat_with_fallback(request).await
+    }
+
+    /// 使用指定模型调用推理（查找支持该模型的提供商）
+    ///
+    /// 优先选择支持该模型的提供商；若没有提供商显式支持，
+    /// 回退到默认提供商。
+    async fn chat_with_model(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        let model = request.model.clone();
+
+        // 搜索支持该模型的提供商
+        for provider in self.providers.values() {
+            if provider.config().available_models.contains(&model) {
+                return provider.chat(request).await;
+            }
+        }
+
+        // 没有找到显式支持该模型的提供商，使用默认提供商
+        if let Some(name) = &self.default_provider {
+            if let Some(provider) = self.providers.get(name) {
+                return provider.chat(request).await;
+            }
+        }
+
+        Err(crate::error::ModelError::ApiError(format!(
+            "没有可用的提供商支持模型 '{}'",
+            model
+        )))
+    }
+
+    /// 带回退的聊天请求
+    ///
+    /// 先尝试主模型（request.model），失败后按 `fallback_models` 顺序依次尝试。
+    /// 所有模型均失败时返回 `ModelError::AllModelsFailed`。
+    pub async fn chat_with_fallback(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        let primary_model = request.model.clone();
+
+        // 先尝试主模型
+        match self.chat_with_model(request.clone()).await {
+            Ok(response) => return Ok(response),
+            Err(e) => {
+                tracing::warn!("主模型 '{}' 请求失败，尝试回退: {}", primary_model, e);
+            }
+        }
+
+        // 按顺序尝试回退模型
+        for fallback_model in &self.fallback_models {
+            if fallback_model == &primary_model {
+                continue;
+            }
+            tracing::info!("尝试回退模型: {}", fallback_model);
+
+            let mut fallback_request = request.clone();
+            fallback_request.model = fallback_model.clone();
+
+            match self.chat_with_model(fallback_request).await {
+                Ok(response) => {
+                    tracing::info!("回退模型 '{}' 成功", fallback_model);
+                    return Ok(response);
+                }
+                Err(e) => {
+                    tracing::warn!("回退模型 '{}' 也失败: {}", fallback_model, e);
+                }
+            }
+        }
+
+        Err(crate::error::ModelError::AllModelsFailed)
     }
 
     /// 路由并执行流式推理
@@ -551,7 +635,7 @@ mod tests {
         let response = router.route_and_chat("hi", request).await.unwrap();
 
         assert_eq!(response.choices.len(), 1);
-        assert_eq!(response.choices[0].message.content, "简单回复");
+        assert_eq!(response.choices[0].message.content.as_text(), "简单回复");
     }
 
     #[tokio::test]

@@ -50,6 +50,9 @@ chrono = { workspace = true }
 # 目录路径
 dirs = { workspace = true }
 
+# Diff 计算
+similar = { workspace = true }
+
 # 内部依赖
 cncoder-core = { workspace = true }
 cncoder-models = { workspace = true }

@@ -4,6 +4,7 @@ export interface FileEntry {
   path: string;
   is_dir: boolean;
   children?: FileEntry[];
+  size?: number;
 }
 
 // 聊天消息
@@ -30,8 +31,28 @@ export interface ToolCall {
 // 应用配置
 export interface AppConfig {
   model: string;
+  default_model: string;
+  default_provider: string;
+  api_keys: Record<string, string>;
   theme: string;
   language: string;
+  tool_permissions: Record<string, string>;
+  allowed_commands: string[];
+  trusted_tools: string[];
+  network_enabled: boolean;
+  strict_mode: boolean;
+  plan_mode: boolean;
+  auto_approve_low_risk: boolean;
+  max_iterations: number;
+  output_style: string;
+  agent_effort_level: string;
+  custom_instructions: string;
+  server_host: string;
+  server_port: number;
+  project_root: string;
+  context_window: number;
+  inference_timeout_secs: number;
+  compaction_threshold: number;
 }
 
 // 工具信息
@@ -39,6 +60,9 @@ export interface ToolInfo {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
+  risk_level: string;
+  category: string;
+  permission_policy: string;
 }
 
 // =============================================================================
@@ -145,6 +169,34 @@ export interface SessionDetail {
   updatedAt: string;
   status: string;
   messages: SessionMessage[];
+  events?: AgentStreamEvent[];
+}
+
+// Agent 流式事件（与 useAgent 保持一致）
+export interface AgentStreamEvent {
+  type: string;
+  session_id?: string;
+  content?: string;
+  tool_name?: string;
+  tool_args?: any;
+  call_id?: string;
+  success?: boolean;
+  duration_ms?: number;
+  approved?: boolean;
+  reason?: string;
+  stream_type?: string;
+  line?: string;
+  messages_before?: number;
+  messages_after?: number;
+  current?: number;
+  max?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cost_usd?: number;
+  context_usage_ratio?: number;
+  model_name?: string;
+  diff_preview?: string;
+  tools?: Array<{ tool_name: string; risk_level: string; args: string }>;
 }
 
 // 搜索会话请求
@@ -170,11 +222,11 @@ export interface SearchResult {
 export interface PluginInfo {
   name: string;
   description: string;
-  version: string;
   enabled: boolean;
-  source: "local" | "registry" | "git";
-  category: "skill" | "hook" | "command" | "subagent";
-  config: Record<string, unknown> | null;
+  version?: string;
+  source?: "local" | "registry" | "git";
+  category?: "skill" | "hook" | "command" | "subagent";
+  config?: Record<string, unknown> | null;
 }
 
 // 启用/禁用插件请求

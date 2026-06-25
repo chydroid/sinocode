@@ -6,10 +6,22 @@ export function useInlineCompletion() {
   const [isLoading, setIsLoading] = useState(false);
   const [lastCompletion, setLastCompletion] = useState<string | null>(null);
   const debounceTimer = useRef<number | null>(null);
-  const abortController = useRef<boolean>(false);
+  // 使用递增的请求 ID 替代布尔值，避免竞态条件
+  const requestIdRef = useRef(0);
+  const mountedRef = useRef(true);
 
-  // 请求补全
-  const requestCompletion = useCallback(
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (debounceTimer.current) {
+        clearTimeout(debounceTimer.current);
+      }
+    };
+  }, []);
+
+  // 请求补全（直接调用，非防抖）
+  const requestCompletionDirect = useCallback(
     async (
       filePath: string,
       content: string,
@@ -17,11 +29,7 @@ export function useInlineCompletion() {
       cursorColumn: number,
       language?: string
     ): Promise<string | null> => {
-      // 取消之前的请求
-      abortController.current = true;
-      await new Promise((r) => setTimeout(r, 50));
-      abortController.current = false;
-
+      const myId = ++requestIdRef.current;
       setIsLoading(true);
       try {
         const result = await invoke<InlineCompletionResponse>(
@@ -38,16 +46,22 @@ export function useInlineCompletion() {
           }
         );
 
-        if (!abortController.current && result.completion) {
+        // 仅处理最新请求的结果，避免竞态
+        if (myId !== requestIdRef.current || !mountedRef.current) return null;
+        if (result.completion) {
           setLastCompletion(result.completion);
           return result.completion;
         }
         return null;
       } catch (e) {
-        console.error("内联补全失败:", e);
+        if (myId === requestIdRef.current && mountedRef.current) {
+          console.error("内联补全失败:", e);
+        }
         return null;
       } finally {
-        setIsLoading(false);
+        if (myId === requestIdRef.current && mountedRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     []
@@ -66,10 +80,10 @@ export function useInlineCompletion() {
         clearTimeout(debounceTimer.current);
       }
       debounceTimer.current = window.setTimeout(() => {
-        requestCompletion(filePath, content, cursorLine, cursorColumn, language);
+        requestCompletionDirect(filePath, content, cursorLine, cursorColumn, language);
       }, 300);
     },
-    [requestCompletion]
+    [requestCompletionDirect]
   );
 
   // 接受补全
@@ -84,19 +98,11 @@ export function useInlineCompletion() {
     setLastCompletion(null);
   }, []);
 
-  // 清理
-  useEffect(() => {
-    return () => {
-      if (debounceTimer.current) {
-        clearTimeout(debounceTimer.current);
-      }
-    };
-  }, []);
-
   return {
     isLoading,
     lastCompletion,
     requestCompletion: debouncedRequest,
+    requestCompletionDirect,
     acceptCompletion,
     dismissCompletion,
   };

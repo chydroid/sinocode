@@ -19,6 +19,7 @@ interface TitleBarProps {
   onTogglePluginManager: () => void;
   onToggleDashboard: () => void;
   onToggleTerminal: () => void;
+  onOpenSettings: () => void;
   fileTreeCollapsed: boolean;
   chatPanelCollapsed: boolean;
   sessionHistoryActive: boolean;
@@ -34,6 +35,7 @@ export default function TitleBar({
   onTogglePluginManager,
   onToggleDashboard,
   onToggleTerminal,
+  onOpenSettings,
   fileTreeCollapsed,
   chatPanelCollapsed,
   sessionHistoryActive,
@@ -45,8 +47,7 @@ export default function TitleBar({
 
   // 打开设置面板
   const handleOpenSettings = () => {
-    // TODO: 打开设置面板
-    console.log("打开设置面板");
+    onOpenSettings();
   };
 
   return (

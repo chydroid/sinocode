@@ -1,0 +1,1152 @@
+import { useState, useEffect, useCallback, useRef } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { toast } from "./Toast";
+import {
+  FiX,
+  FiLoader,
+  FiAlertCircle,
+  FiCheck,
+  FiCpu,
+  FiZap,
+  FiShield,
+  FiServer,
+  FiEye,
+  FiFolder,
+  FiKey,
+  FiPlus,
+  FiTrash2,
+  FiRefreshCw,
+  FiCircle,
+} from "react-icons/fi";
+import { invoke } from "@tauri-apps/api/core";
+import type { AppConfig, ToolInfo } from "../types";
+import { useTheme } from "../hooks/useTheme";
+
+interface SettingsProps {
+  onClose: () => void;
+}
+
+type SettingKey =
+  | "default_model"
+  | "default_provider"
+  | "context_window"
+  | "inference_timeout_secs"
+  | "compaction_threshold"
+  | "plan_mode"
+  | "auto_approve_low_risk"
+  | "max_iterations"
+  | "output_style"
+  | "custom_instructions"
+  | "agent_effort_level"
+  | "trusted_tools"
+  | "tool_permissions"
+  | "allowed_commands"
+  | "network_enabled"
+  | "strict_mode"
+  | "server_host"
+  | "server_port"
+  | "theme"
+  | "language"
+  | "project_root";
+
+type TabId = "model" | "agent" | "security" | "server" | "appearance" | "project" | "mcp";
+
+interface TabDef {
+  id: TabId;
+  label: string;
+  icon: React.ReactNode;
+}
+
+const TABS: TabDef[] = [
+  { id: "model", label: "模型设置", icon: <FiCpu className="w-4 h-4" /> },
+  { id: "agent", label: "Agent 行为", icon: <FiZap className="w-4 h-4" /> },
+  { id: "security", label: "安全与沙箱", icon: <FiShield className="w-4 h-4" /> },
+  { id: "mcp", label: "MCP 服务器", icon: <FiServer className="w-4 h-4" /> },
+  { id: "server", label: "服务器", icon: <FiServer className="w-4 h-4" /> },
+  { id: "appearance", label: "外观", icon: <FiEye className="w-4 h-4" /> },
+  { id: "project", label: "项目", icon: <FiFolder className="w-4 h-4" /> },
+];
+
+const PROVIDERS = [
+  { value: "openai", label: "OpenAI" },
+  { value: "anthropic", label: "Anthropic" },
+  { value: "deepseek", label: "DeepSeek" },
+  { value: "qwen", label: "通义千问 (Qwen)" },
+  { value: "zhipu", label: "智谱 (Zhipu)" },
+  { value: "wenxin", label: "文心一言 (Wenxin)" },
+  { value: "mimo", label: "小米 MiMo" },
+  { value: "ollama", label: "Ollama (本地)" },
+  { value: "lmstudio", label: "LM Studio (本地)" },
+  { value: "custom_openai", label: "自定义 (OpenAI 格式)" },
+  { value: "custom_anthropic", label: "自定义 (Anthropic 格式)" },
+];
+
+const OUTPUT_STYLES = [
+  { value: "Default", label: "默认 (Default)" },
+  { value: "Explanatory", label: "解释性 (Explanatory)" },
+  { value: "Learning", label: "学习 (Learning)" },
+  { value: "Custom", label: "自定义 (Custom)" },
+];
+
+const EFFORT_LEVELS = [
+  { value: "fast", label: "快速 (Fast) - 便宜模型，跳过验证" },
+  { value: "normal", label: "标准 (Normal) - 默认平衡模式" },
+  { value: "high", label: "高级 (High) - 最强模型，全面验证" },
+  { value: "ultra", label: "超级 (Ultra) - 多子代理并行" },
+];
+
+const THEMES = [
+  { value: "dark", label: "深色 (Dark)" },
+  { value: "light", label: "浅色 (Light)" },
+  { value: "high-contrast", label: "高对比度 (High Contrast)" },
+];
+
+const LANGUAGES = [
+  { value: "zh-CN", label: "简体中文" },
+  { value: "en", label: "English" },
+];
+
+// Parse the backend output_style string into a dropdown value + optional custom instructions
+function parseOutputStyle(raw: string): { dropdown: string; customText: string } {
+  if (!raw) return { dropdown: "Default", customText: "" };
+  if (raw.startsWith("Default")) return { dropdown: "Default", customText: "" };
+  if (raw.startsWith("Explanatory")) return { dropdown: "Explanatory", customText: "" };
+  if (raw.startsWith("Learning")) return { dropdown: "Learning", customText: "" };
+  // Custom format: "Custom { instructions: \"...\" }"
+  const match = raw.match(/^Custom\s*\{\s*instructions\s*:\s*"(.*)"\s*\}$/s);
+  if (match) {
+    return { dropdown: "Custom", customText: match[1] };
+  }
+  // Fallback: treat entire string as custom instructions
+  return { dropdown: "Custom", customText: raw };
+}
+
+// MCP 服务器信息
+interface McpServerInfo {
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  status: "online" | "offline" | "unknown";
+  toolCount: number;
+}
+
+export default function Settings({ onClose }: SettingsProps) {
+  const { setTheme: applyTheme } = useTheme();
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [savingKey, setSavingKey] = useState<SettingKey | null>(null);
+  const [savedKey, setSavedKey] = useState<SettingKey | null>(null);
+  const [activeTab, setActiveTab] = useState<TabId>("model");
+
+  // Derived state for output_style parsing
+  const [outputStyleDropdown, setOutputStyleDropdown] = useState("Default");
+  const [customInstructionsText, setCustomInstructionsText] = useState("");
+
+  // API Key management state
+  const [newApiKeyName, setNewApiKeyName] = useState("");
+  const [showApiKey, setShowApiKey] = useState<Record<string, boolean>>({});
+
+  // MCP server management state
+  const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([]);
+  const [mcpLoading, setMcpLoading] = useState(false);
+  const [newMcpName, setNewMcpName] = useState("");
+  const [newMcpCommand, setNewMcpCommand] = useState("");
+  const [newMcpArgs, setNewMcpArgs] = useState("");
+
+  // Available tools for permission settings
+  const [availableTools, setAvailableTools] = useState<ToolInfo[]>([]);
+  const [toolsLoading, setToolsLoading] = useState(false);
+
+  // Load config
+  useEffect(() => {
+    let cancelled = false;
+    const loadConfig = async () => {
+      try {
+        const result = await invoke<AppConfig>("get_config");
+        if (!cancelled) {
+          setConfig(result);
+          setError(null);
+          // Parse output_style
+          const parsed = parseOutputStyle(result.output_style ?? "");
+          setOutputStyleDropdown(parsed.dropdown);
+          setCustomInstructionsText(parsed.customText);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(String(err));
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      }
+    };
+    loadConfig();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Save a single config key
+  const saveConfig = useCallback(async (key: SettingKey, value: string) => {
+    setSavingKey(key);
+    try {
+      await invoke("set_config", { key, value });
+      setSavedKey(key);
+      setTimeout(() => setSavedKey(null), 1500);
+    } catch (err) {
+      console.error(`Failed to save config ${key}:`, err);
+    } finally {
+      setSavingKey(null);
+    }
+  }, []);
+
+  // Update config and save
+  const updateConfig = useCallback(
+    (key: SettingKey, value: string | boolean | number | string[] | Record<string, string>) => {
+      const strValue = typeof value === "string" ? value : JSON.stringify(value);
+      setConfig(prev => prev ? { ...prev, [key]: value } : prev);
+      saveConfig(key, strValue);
+    },
+    [saveConfig]
+  );
+
+  // Special save for output_style
+  const saveOutputStyle = useCallback(
+    (dropdown: string, customText: string) => {
+      let valueToSend: string;
+      if (dropdown === "Custom") {
+        valueToSend = customText || "Custom";
+      } else {
+        valueToSend = dropdown;
+      }
+      setConfig(prev => prev ? { ...prev, output_style: valueToSend } : prev);
+      saveConfig("output_style", valueToSend);
+    },
+    [saveConfig]
+  );
+
+  // Special save for trusted_tools (string[] → comma-separated string)
+  const saveTrustedTools = useCallback(
+    (toolsString: string) => {
+      const tools = toolsString
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      setConfig(prev => prev ? { ...prev, trusted_tools: tools } : prev);
+      saveConfig("trusted_tools", tools.join(","));
+    },
+    [saveConfig]
+  );
+
+  // Open folder dialog for project root
+  const openFolderDialog = useCallback(async () => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "选择项目文件夹",
+      });
+      if (selected && typeof selected === "string") {
+        updateConfig("project_root", selected);
+      }
+    } catch (err) {
+      const message = `打开文件夹失败: ${err}`;
+      console.error(message);
+      toast("error", message, 5000);
+    }
+  }, [updateConfig]);
+
+  // Save API Key (with debounce)
+  const apiKeyTimerRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const saveApiKey = useCallback(async (provider: string, value: string) => {
+    // 立即更新本地状态
+    setConfig(prev => prev ? { ...prev, api_keys: { ...prev.api_keys, [provider]: value } } : prev);
+    // 防抖保存到后端
+    if (apiKeyTimerRef.current[provider]) {
+      clearTimeout(apiKeyTimerRef.current[provider]!);
+    }
+    apiKeyTimerRef.current[provider] = setTimeout(async () => {
+      try {
+        await invoke("set_config", { key: `api_key.${provider}`, value });
+      } catch (err) {
+        console.error("Failed to save API key:", err);
+      }
+    }, 500);
+  }, []);
+
+  // Delete API Key
+  const deleteApiKey = useCallback(async (provider: string) => {
+    if (apiKeyTimerRef.current[provider]) {
+      clearTimeout(apiKeyTimerRef.current[provider]!);
+      delete apiKeyTimerRef.current[provider];
+    }
+    try {
+      await invoke("set_config", { key: `api_key.${provider}`, value: "" });
+      setConfig(prev => {
+        if (!prev) return prev;
+        const newKeys = { ...prev.api_keys };
+        delete newKeys[provider];
+        return { ...prev, api_keys: newKeys };
+      });
+    } catch (err) {
+      console.error("Failed to delete API key:", err);
+    }
+  }, []);
+
+  // Load MCP servers from mcp.json
+  const loadMcpServers = useCallback(async () => {
+    setMcpLoading(true);
+    try {
+      const plugins = await invoke<Array<{ name: string; description: string; enabled: boolean }>>("list_plugins");
+      const mcpPlugins = plugins.filter(p => p.name.startsWith("mcp:"));
+
+      // Use invoke to read the mcp.json content - we'll parse the plugin list
+      const servers: McpServerInfo[] = mcpPlugins.map(p => {
+        const name = p.name.replace("mcp:", "");
+        // Extract command from description like "MCP 服务器 (npx)"
+        const cmdMatch = p.description.match(/\(([^)]+)\)/);
+        const command = cmdMatch ? cmdMatch[1] : "unknown";
+        return {
+          name,
+          command,
+          args: [],
+          env: {},
+          status: p.enabled ? "online" as const : "offline" as const,
+          toolCount: 0,
+        };
+      });
+      setMcpServers(servers);
+    } catch (err) {
+      console.error("Failed to load MCP servers:", err);
+      setMcpServers([]);
+    } finally {
+      setMcpLoading(false);
+    }
+  }, []);
+
+  // Load MCP servers when MCP tab is active
+  useEffect(() => {
+    if (activeTab === "mcp") {
+      loadMcpServers();
+    }
+  }, [activeTab, loadMcpServers]);
+
+  // Load available tools when security tab is active
+  const loadAvailableTools = useCallback(async () => {
+    setToolsLoading(true);
+    try {
+      const tools = await invoke<ToolInfo[]>("list_available_tools");
+      setAvailableTools(tools);
+    } catch (err) {
+      console.error("Failed to load available tools:", err);
+      setAvailableTools([]);
+    } finally {
+      setToolsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "security") {
+      loadAvailableTools();
+    }
+  }, [activeTab, loadAvailableTools]);
+
+  // 清理防抖定时器，避免卸载后 setState
+  useEffect(() => {
+    return () => {
+      Object.values(apiKeyTimerRef.current).forEach(timer => {
+        if (timer) clearTimeout(timer);
+      });
+    };
+  }, []);
+
+  // Add MCP server
+  const addMcpServer = useCallback(async () => {
+    if (!newMcpName.trim() || !newMcpCommand.trim()) return;
+    try {
+      const args = newMcpArgs.trim() ? newMcpArgs.trim().split(/\s+/) : [];
+      await invoke("install_mcp_skill", {
+        name: newMcpName.trim(),
+        command: newMcpCommand.trim(),
+        args,
+        env: {},
+      });
+      setNewMcpName("");
+      setNewMcpCommand("");
+      setNewMcpArgs("");
+      loadMcpServers();
+    } catch (err) {
+      console.error("Failed to add MCP server:", err);
+    }
+  }, [newMcpName, newMcpCommand, newMcpArgs, loadMcpServers]);
+
+  // Delete MCP server
+  const deleteMcpServer = useCallback(async (name: string) => {
+    try {
+      await invoke("uninstall_mcp_server", { name });
+      loadMcpServers();
+    } catch (err) {
+      console.error("Failed to delete MCP server:", err);
+    }
+  }, [loadMcpServers]);
+
+  // Reload MCP servers
+  const reloadMcpServers = useCallback(async () => {
+    try {
+      await invoke("reload_mcp_servers");
+      loadMcpServers();
+    } catch (err) {
+      console.error("Failed to reload MCP servers:", err);
+    }
+  }, [loadMcpServers]);
+
+  // Close on Esc
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
+  const renderTabContent = () => {
+    if (!config) return null;
+
+    switch (activeTab) {
+      case "model":
+        return (
+          <div className="space-y-5">
+            <SettingField
+              label="默认模型"
+              description="AI 代码助手的默认模型名称"
+              saving={savingKey === "default_model"}
+              saved={savedKey === "default_model"}
+            >
+              <input
+                type="text"
+                value={config.default_model ?? ""}
+                onChange={(e) => updateConfig("default_model", e.target.value)}
+                placeholder="例如: gpt-4o, claude-sonnet-4, deepseek-chat, mimo-7b"
+                className="input w-full"
+              />
+            </SettingField>
+
+            <SettingField
+              label="默认提供商"
+              description="AI 模型的提供商，本地模型选 Ollama/LM Studio，其他选自定义"
+              saving={savingKey === "default_provider"}
+              saved={savedKey === "default_provider"}
+            >
+              <select
+                value={config.default_provider ?? "openai"}
+                onChange={(e) => updateConfig("default_provider", e.target.value)}
+                className="input w-full"
+              >
+                {PROVIDERS.map((p) => (
+                  <option key={p.value} value={p.value}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </SettingField>
+
+            <SettingField
+              label="上下文窗口"
+              description="模型上下文窗口大小（token 数）"
+              saving={savingKey === "context_window"}
+              saved={savedKey === "context_window"}
+            >
+              <input
+                type="number"
+                value={config.context_window ?? 200000}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("context_window", n); }}
+                min={1024}
+                step={1024}
+                className="input w-full"
+              />
+            </SettingField>
+
+            <SettingField
+              label="推理超时"
+              description="模型推理超时时间（秒）"
+              saving={savingKey === "inference_timeout_secs"}
+              saved={savedKey === "inference_timeout_secs"}
+            >
+              <input
+                type="number"
+                value={config.inference_timeout_secs ?? 120}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("inference_timeout_secs", n); }}
+                min={10}
+                step={10}
+                className="input w-full"
+              />
+            </SettingField>
+
+            <SettingField
+              label="压缩阈值"
+              description="上下文压缩触发的 token 阈值"
+              saving={savingKey === "compaction_threshold"}
+              saved={savedKey === "compaction_threshold"}
+            >
+              <input
+                type="number"
+                value={config.compaction_threshold ?? 150000}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("compaction_threshold", n); }}
+                min={10000}
+                step={10000}
+                className="input w-full"
+              />
+            </SettingField>
+
+            {/* API 密钥管理 */}
+            <div className="pt-4 border-t border-border">
+              <div className="flex items-center gap-2 mb-3">
+                <FiKey className="w-4 h-4 text-text-secondary" />
+                <h4 className="text-sm font-medium text-text">API 密钥管理</h4>
+              </div>
+              <p className="text-xs text-text-tertiary mb-3">
+                管理各提供商的 API 密钥。密钥将安全存储在配置文件中，也可通过环境变量设置。
+              </p>
+
+              <div className="space-y-2">
+                {Object.entries(config.api_keys || {}).map(([key, value]) => (
+                  <div key={key} className="flex items-center gap-2">
+                    <label className="text-xs text-text-tertiary w-32 flex-shrink-0 truncate" title={key}>
+                      {key}
+                    </label>
+                    <div className="relative flex-1">
+                      <input
+                        type={showApiKey[key] ? "text" : "password"}
+                        value={value || ''}
+                        onChange={e => saveApiKey(key, e.target.value)}
+                        className="input w-full pr-8"
+                        placeholder={`输入 ${key} 密钥...`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowApiKey(prev => ({ ...prev, [key]: !prev[key] }))}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text transition-colors"
+                        title={showApiKey[key] ? "隐藏" : "显示"}
+                      >
+                        <FiEye className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <button
+                      onClick={() => deleteApiKey(key)}
+                      className="p-1 text-text-tertiary hover:text-error transition-colors"
+                      title="删除"
+                    >
+                      <FiTrash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {/* 添加新密钥 */}
+              <div className="flex items-center gap-2 mt-3 pt-3 border-t border-border/50">
+                <input
+                  type="text"
+                  value={newApiKeyName}
+                  onChange={e => setNewApiKeyName(e.target.value)}
+                  placeholder="提供商名称 (如 openai)"
+                  className="input flex-1"
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' && newApiKeyName.trim()) {
+                      saveApiKey(newApiKeyName.trim(), '');
+                      setNewApiKeyName('');
+                    }
+                  }}
+                />
+                <button
+                  onClick={() => {
+                    if (newApiKeyName.trim()) {
+                      saveApiKey(newApiKeyName.trim(), '');
+                      setNewApiKeyName('');
+                    }
+                  }}
+                  className="px-2 py-1.5 text-xs bg-accent/20 text-accent rounded hover:bg-accent/30 transition-colors flex items-center gap-1"
+                >
+                  <FiPlus className="w-3 h-3" />
+                  添加
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+
+      case "agent":
+        return (
+          <div className="space-y-5">
+            <SettingField
+              label="计划模式"
+              description="启用后，AI 会先制定计划再执行操作"
+              saving={savingKey === "plan_mode"}
+              saved={savedKey === "plan_mode"}
+            >
+              <ToggleSwitch
+                checked={config.plan_mode ?? false}
+                onChange={(v) => updateConfig("plan_mode", v)}
+              />
+            </SettingField>
+
+            <SettingField
+              label="自动审批低风险"
+              description="自动批准低风险的文件读写操作"
+              saving={savingKey === "auto_approve_low_risk"}
+              saved={savedKey === "auto_approve_low_risk"}
+            >
+              <ToggleSwitch
+                checked={config.auto_approve_low_risk ?? true}
+                onChange={(v) => updateConfig("auto_approve_low_risk", v)}
+              />
+            </SettingField>
+
+            <SettingField
+              label="最大迭代次数"
+              description="AI 单次任务的最大迭代轮数"
+              saving={savingKey === "max_iterations"}
+              saved={savedKey === "max_iterations"}
+            >
+              <input
+                type="number"
+                value={config.max_iterations ?? 50}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("max_iterations", n); }}
+                min={1}
+                step={1}
+                className="input w-full"
+              />
+            </SettingField>
+
+            <SettingField
+              label="输出风格"
+              description="AI 回复的输出风格"
+              saving={savingKey === "output_style"}
+              saved={savedKey === "output_style"}
+            >
+              <select
+                value={outputStyleDropdown}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setOutputStyleDropdown(val);
+                  saveOutputStyle(val, customInstructionsText);
+                }}
+                className="input w-full"
+              >
+                {OUTPUT_STYLES.map((s) => (
+                  <option key={s.value} value={s.value}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+            </SettingField>
+
+            {outputStyleDropdown === "Custom" && (
+              <SettingField
+                label="自定义指令"
+                description="自定义输出风格的具体指令内容"
+                saving={savingKey === "custom_instructions"}
+                saved={savedKey === "custom_instructions"}
+              >
+                <textarea
+                  value={customInstructionsText}
+                  onChange={(e) => {
+                    setCustomInstructionsText(e.target.value);
+                    saveOutputStyle("Custom", e.target.value);
+                  }}
+                  placeholder="输入自定义输出风格指令..."
+                  rows={4}
+                  className="input w-full resize-y"
+                />
+              </SettingField>
+            )}
+
+            <SettingField
+              label="努力级别"
+              description="AI 执行任务时的努力程度"
+              saving={savingKey === "agent_effort_level"}
+              saved={savedKey === "agent_effort_level"}
+            >
+              <select
+                value={config.agent_effort_level ?? "normal"}
+                onChange={(e) => updateConfig("agent_effort_level", e.target.value)}
+                className="input w-full"
+              >
+                {EFFORT_LEVELS.map((l) => (
+                  <option key={l.value} value={l.value}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
+            </SettingField>
+
+            <SettingField
+              label="信任工具"
+              description="自动信任的工具列表（逗号分隔，如 read_file,write_file,list_directory）"
+              saving={savingKey === "trusted_tools"}
+              saved={savedKey === "trusted_tools"}
+            >
+              <input
+                type="text"
+                value={(config.trusted_tools ?? []).join(", ")}
+                onChange={(e) => saveTrustedTools(e.target.value)}
+                placeholder="read_file, write_file, list_directory"
+                className="input w-full"
+              />
+            </SettingField>
+          </div>
+        );
+
+      case "security":
+        return (
+          <div className="space-y-5">
+            <SettingField
+              label="网络访问"
+              description="允许沙箱环境访问网络"
+              saving={savingKey === "network_enabled"}
+              saved={savedKey === "network_enabled"}
+            >
+              <ToggleSwitch
+                checked={config.network_enabled ?? true}
+                onChange={(v) => updateConfig("network_enabled", v)}
+              />
+            </SettingField>
+
+            <SettingField
+              label="严格模式"
+              description="所有操作需显式授权"
+              saving={savingKey === "strict_mode"}
+              saved={savedKey === "strict_mode"}
+            >
+              <ToggleSwitch
+                checked={config.strict_mode ?? false}
+                onChange={(v) => updateConfig("strict_mode", v)}
+              />
+            </SettingField>
+
+            {/* 工具权限策略 */}
+            <div className="space-y-2">
+              <h4 className="text-sm font-medium text-text-secondary">工具权限策略</h4>
+              {toolsLoading && (
+                <div className="flex items-center gap-2 text-text-tertiary py-2">
+                  <FiLoader className="w-4 h-4 animate-spin" />
+                  <span className="text-xs">加载工具列表...</span>
+                </div>
+              )}
+              {!toolsLoading && availableTools.length === 0 && (
+                <div className="text-xs text-text-tertiary py-1">暂无可用工具</div>
+              )}
+              {!toolsLoading && availableTools.map(tool => (
+                <div key={tool.name} className="flex items-center justify-between py-1">
+                  <div>
+                    <div className="text-sm text-text-primary">{tool.name}</div>
+                    <div className="text-xs text-text-tertiary">{tool.description}</div>
+                  </div>
+                  <select
+                    value={config.tool_permissions?.[tool.name] || 'confirm'}
+                    onChange={e => {
+                      const newPermissions = { ...(config.tool_permissions || {}), [tool.name]: e.target.value };
+                      updateConfig('tool_permissions', newPermissions);
+                    }}
+                    className="bg-bg-primary border border-border rounded px-2 py-1 text-sm text-text-primary"
+                  >
+                    <option value="auto">自动允许</option>
+                    <option value="confirm">需要确认</option>
+                    <option value="deny">禁止</option>
+                  </select>
+                </div>
+              ))}
+            </div>
+
+            {/* 命令白名单 */}
+            <div className="space-y-2">
+              <h4 className="text-sm font-medium text-text-secondary">命令白名单</h4>
+              <textarea
+                value={(config.allowed_commands || []).join('\n')}
+                onChange={e => {
+                  const commands = e.target.value.split('\n').map(s => s.trim()).filter(Boolean);
+                  updateConfig('allowed_commands', commands);
+                }}
+                className="w-full h-24 bg-bg-primary border border-border rounded px-2 py-1 text-sm text-text-primary"
+                placeholder={`每行一个命令，支持 * 通配符\n例如：cargo*\n      git`}
+              />
+            </div>
+          </div>
+        );
+
+      case "server":
+        return (
+          <div className="space-y-5">
+            <SettingField
+              label="监听地址"
+              description="服务器监听的地址"
+              saving={savingKey === "server_host"}
+              saved={savedKey === "server_host"}
+            >
+              <input
+                type="text"
+                value={config.server_host ?? "127.0.0.1"}
+                onChange={(e) => updateConfig("server_host", e.target.value)}
+                placeholder="127.0.0.1"
+                className="input w-full"
+              />
+            </SettingField>
+
+            <SettingField
+              label="监听端口"
+              description="服务器监听的端口号"
+              saving={savingKey === "server_port"}
+              saved={savedKey === "server_port"}
+            >
+              <input
+                type="number"
+                value={config.server_port ?? 9876}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("server_port", n); }}
+                min={1}
+                max={65535}
+                step={1}
+                className="input w-full"
+              />
+            </SettingField>
+          </div>
+        );
+
+      case "appearance":
+        return (
+          <div className="space-y-5">
+            <SettingField
+              label="主题"
+              description="应用界面主题"
+              saving={savingKey === "theme"}
+              saved={savedKey === "theme"}
+            >
+              <select
+                value={config.theme ?? "dark"}
+                onChange={(e) => {
+                  const themeValue = e.target.value;
+                  applyTheme(themeValue as "dark" | "light" | "high-contrast");
+                  updateConfig("theme", themeValue);
+                }}
+                className="input w-full"
+              >
+                {THEMES.map((t) => (
+                  <option key={t.value} value={t.value}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+            </SettingField>
+
+            <SettingField
+              label="语言"
+              description="应用界面语言"
+              saving={savingKey === "language"}
+              saved={savedKey === "language"}
+            >
+              <select
+                value={config.language ?? "zh-CN"}
+                onChange={(e) => updateConfig("language", e.target.value)}
+                className="input w-full"
+              >
+                {LANGUAGES.map((l) => (
+                  <option key={l.value} value={l.value}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
+            </SettingField>
+          </div>
+        );
+
+      case "mcp":
+        return (
+          <div className="space-y-5">
+            <div className="flex items-center justify-between">
+              <div>
+                <h4 className="text-sm font-medium text-text">MCP 服务器</h4>
+                <p className="text-xs text-text-tertiary mt-1">
+                  管理已配置的 MCP (Model Context Protocol) 服务器
+                </p>
+              </div>
+              <button
+                onClick={reloadMcpServers}
+                className="flex items-center gap-1 px-2 py-1.5 text-xs bg-surface-active text-text-secondary rounded hover:bg-surface-hover transition-colors"
+                title="重新加载"
+              >
+                <FiRefreshCw className="w-3 h-3" />
+                重新加载
+              </button>
+            </div>
+
+            {/* 已配置的服务器列表 */}
+            {mcpLoading && (
+              <div className="flex items-center justify-center py-8 text-text-tertiary">
+                <FiLoader className="w-5 h-5 animate-spin mr-2" />
+                <span className="text-sm">加载中...</span>
+              </div>
+            )}
+
+            {!mcpLoading && mcpServers.length === 0 && (
+              <div className="text-center py-8 text-text-tertiary">
+                <FiServer className="w-8 h-8 mx-auto mb-2" />
+                <p className="text-sm">暂无 MCP 服务器</p>
+                <p className="text-xs mt-1">在下方添加 MCP 服务器以扩展工具能力</p>
+              </div>
+            )}
+
+            {!mcpLoading && mcpServers.length > 0 && (
+              <div className="space-y-2">
+                {mcpServers.map((server) => (
+                  <div
+                    key={server.name}
+                    className="flex items-center gap-3 p-3 rounded border border-border bg-surface-secondary"
+                  >
+                    {/* 状态指示器 */}
+                    <div className="flex-shrink-0" title={server.status === "online" ? "在线" : server.status === "offline" ? "离线" : "未知"}>
+                      <FiCircle
+                        className={`w-3 h-3 ${
+                          server.status === "online"
+                            ? "text-success fill-success"
+                            : server.status === "offline"
+                            ? "text-text-tertiary"
+                            : "text-warning"
+                        }`}
+                      />
+                    </div>
+
+                    {/* 服务器信息 */}
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm text-text font-medium truncate">
+                          {server.name}
+                        </span>
+                        <span className="text-xs text-text-tertiary">
+                          {server.command}
+                        </span>
+                      </div>
+                      {server.args.length > 0 && (
+                        <div className="text-xs text-text-tertiary mt-0.5 font-mono truncate">
+                          {server.args.join(" ")}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 删除按钮 */}
+                    <button
+                      onClick={() => deleteMcpServer(server.name)}
+                      className="p-1.5 text-text-tertiary hover:text-error transition-colors flex-shrink-0"
+                      title="删除服务器"
+                    >
+                      <FiTrash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* 添加新服务器 */}
+            <div className="pt-4 border-t border-border">
+              <h4 className="text-sm font-medium text-text mb-3">添加 MCP 服务器</h4>
+              <div className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <label className="text-xs text-text-tertiary w-16 flex-shrink-0">名称</label>
+                  <input
+                    type="text"
+                    value={newMcpName}
+                    onChange={e => setNewMcpName(e.target.value)}
+                    placeholder="server-name"
+                    className="input flex-1"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="text-xs text-text-tertiary w-16 flex-shrink-0">命令</label>
+                  <input
+                    type="text"
+                    value={newMcpCommand}
+                    onChange={e => setNewMcpCommand(e.target.value)}
+                    placeholder="npx / uvx / node"
+                    className="input flex-1"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="text-xs text-text-tertiary w-16 flex-shrink-0">参数</label>
+                  <input
+                    type="text"
+                    value={newMcpArgs}
+                    onChange={e => setNewMcpArgs(e.target.value)}
+                    placeholder="-y @modelcontextprotocol/server-filesystem"
+                    className="input flex-1"
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    onClick={addMcpServer}
+                    disabled={!newMcpName.trim() || !newMcpCommand.trim()}
+                    className="px-3 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1"
+                  >
+                    <FiPlus className="w-3 h-3" />
+                    添加服务器
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+
+      case "project":
+        return (
+          <div className="space-y-5">
+            <SettingField
+              label="项目根目录"
+              description="项目的根目录路径"
+              saving={savingKey === "project_root"}
+              saved={savedKey === "project_root"}
+            >
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={config.project_root ?? ""}
+                  onChange={(e) => updateConfig("project_root", e.target.value)}
+                  placeholder="/path/to/project"
+                  className="input flex-1"
+                />
+                <button
+                  type="button"
+                  onClick={openFolderDialog}
+                  className="px-3 py-1.5 text-xs font-medium rounded bg-accent text-white hover:bg-accent-hover transition-colors whitespace-nowrap"
+                >
+                  浏览
+                </button>
+              </div>
+            </SettingField>
+          </div>
+        );
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end">
+      {/* Backdrop */}
+      <div
+        className="absolute inset-0 bg-black/50 animate-fade-in"
+        onClick={onClose}
+      />
+
+      {/* Settings panel */}
+      <div className="relative w-[520px] max-w-full h-full bg-surface border-l border-border shadow-2xl flex flex-col animate-slide-in-right">
+        {/* Header */}
+        <div className="flex items-center justify-between px-4 py-3 border-b border-border">
+          <span className="text-sm font-semibold text-text">设置</span>
+          <button
+            onClick={onClose}
+            className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
+            title="关闭"
+          >
+            <FiX className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Body: sidebar + content */}
+        <div className="flex-1 flex overflow-hidden">
+          {/* Left sidebar tabs */}
+          <nav className="w-[140px] flex-shrink-0 border-r border-border py-2 overflow-y-auto">
+            {TABS.map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                className={`w-full flex items-center gap-2 px-3 py-2 text-xs text-left transition-colors ${
+                  activeTab === tab.id
+                    ? "bg-accent/10 text-accent font-medium"
+                    : "text-text-secondary hover:bg-surface-hover hover:text-text"
+                }`}
+              >
+                {tab.icon}
+                <span>{tab.label}</span>
+              </button>
+            ))}
+          </nav>
+
+          {/* Right content area */}
+          <div className="flex-1 overflow-y-auto px-5 py-4">
+            {isLoading && (
+              <div className="flex flex-col items-center justify-center py-12 text-text-tertiary">
+                <FiLoader className="w-6 h-6 animate-spin mb-2" />
+                <span className="text-sm">加载配置中...</span>
+              </div>
+            )}
+
+            {error && !isLoading && (
+              <div className="flex flex-col items-center justify-center py-12">
+                <FiAlertCircle className="w-8 h-8 text-error mb-2" />
+                <span className="text-sm text-error mb-1">加载配置失败</span>
+                <span className="text-xs text-text-tertiary">{error}</span>
+              </div>
+            )}
+
+            {config && !isLoading && renderTabContent()}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Setting field layout component
+function SettingField({
+  label,
+  description,
+  saving,
+  saved,
+  children,
+}: {
+  label: string;
+  description: string;
+  saving: boolean;
+  saved: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <div>
+      <div className="flex items-center gap-2 mb-1">
+        <label className="text-sm font-medium text-text">{label}</label>
+        {saving && (
+          <FiLoader className="w-3 h-3 text-text-tertiary animate-spin" />
+        )}
+        {saved && !saving && (
+          <FiCheck className="w-3 h-3 text-success" />
+        )}
+      </div>
+      <p className="text-xs text-text-tertiary mb-2">{description}</p>
+      {children}
+    </div>
+  );
+}
+
+// Toggle switch component
+function ToggleSwitch({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => onChange(!checked)}
+      className={`relative w-9 h-5 rounded-full transition-colors ${
+        checked ? "bg-accent" : "bg-surface-active"
+      }`}
+    >
+      <span
+        className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition-transform ${
+          checked ? "left-[18px]" : "left-0.5"
+        }`}
+      />
+    </button>
+  );
+}

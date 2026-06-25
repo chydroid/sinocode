@@ -5,19 +5,30 @@ import { useTheme } from "../hooks/useTheme";
 type Mode = "plan" | "act";
 
 interface StatusBarProps {
+  isConnected?: boolean;
+  tokenCount?: number;
+  modelName?: string;
+  cost?: number;
+  contextUsage?: number;
+  currentIteration?: number;
+  maxIterations?: number;
   terminalOpen?: boolean;
   onToggleTerminal?: () => void;
 }
 
 export default function StatusBar({
+  isConnected = false,
+  tokenCount = 0,
+  modelName,
+  cost,
+  contextUsage,
+  currentIteration,
+  maxIterations,
   terminalOpen = false,
   onToggleTerminal,
 }: StatusBarProps) {
   const [mode, setMode] = useState<Mode>("act");
-  const [connected] = useState(true);
   const { theme, toggleTheme } = useTheme();
-  const currentModel = "DeepSeek Chat";
-  const tokenCount = 0;
 
   return (
     <div className="flex items-center justify-between px-3 py-0.5 bg-surface-secondary border-t border-border text-xs text-text-secondary select-none">
@@ -38,10 +49,12 @@ export default function StatusBar({
         </button>
 
         {/* 当前模型 */}
-        <span className="flex items-center gap-1">
-          <span className="text-text-tertiary">模型:</span>
-          <span>{currentModel}</span>
-        </span>
+        {modelName && (
+          <span className="flex items-center gap-1">
+            <span className="text-text-tertiary">模型:</span>
+            <span>{modelName}</span>
+          </span>
+        )}
       </div>
 
       {/* 右侧信息 */}
@@ -51,6 +64,36 @@ export default function StatusBar({
           <span className="text-text-tertiary">Tokens:</span>
           <span>{tokenCount.toLocaleString()}</span>
         </span>
+
+        {/* 费用估算 */}
+        {cost !== undefined && cost > 0 && (
+          <span className="flex items-center gap-1">
+            <span className="text-text-tertiary">费用:</span>
+            <span>~${cost.toFixed(4)}</span>
+          </span>
+        )}
+
+        {/* 上下文使用率 */}
+        {contextUsage !== undefined && (
+          <span
+            className={`flex items-center gap-1 ${
+              contextUsage > 0.8 ? "text-warning" : ""
+            }`}
+          >
+            <span className="text-text-tertiary">Ctx:</span>
+            <span>{Math.round(contextUsage * 100)}%</span>
+          </span>
+        )}
+
+        {/* 迭代进度 */}
+        {currentIteration !== undefined && maxIterations !== undefined && (
+          <span className="flex items-center gap-1">
+            <span className="text-text-tertiary">Iter:</span>
+            <span>
+              {currentIteration}/{maxIterations}
+            </span>
+          </span>
+        )}
 
         {/* 终端切换按钮 */}
         {onToggleTerminal && (
@@ -86,7 +129,7 @@ export default function StatusBar({
 
         {/* 连接状态 */}
         <span className="flex items-center gap-1">
-          {connected ? (
+          {isConnected ? (
             <>
               <FiWifi className="w-3 h-3 text-success" />
               <span className="text-success">已连接</span>

@@ -24,7 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 
 // =============================================================================
 // MCP 传输配置
@@ -213,6 +214,27 @@ struct JsonRpcError {
 }
 
 // =============================================================================
+// MCP 进度通知
+// =============================================================================
+
+/// MCP 进度通知
+///
+/// 当服务器发送 `notifications/progress` 时，通过通道转发给前端。
+#[derive(Debug, Clone, Serialize)]
+pub struct ProgressNotification {
+    /// 服务器名称
+    pub server_name: String,
+    /// 工具名称（可能为空，需要从 progressToken 关联）
+    pub tool_name: String,
+    /// 当前进度值
+    pub progress: f64,
+    /// 总量（可选）
+    pub total: Option<f64>,
+    /// 进度消息（可选）
+    pub message: Option<String>,
+}
+
+// =============================================================================
 // Stdio MCP 客户端
 // =============================================================================
 
@@ -232,6 +254,10 @@ struct StdioMcpClient {
     tools: Vec<McpTool>,
     /// JSON-RPC 请求 ID 计数器
     next_id: Arc<AtomicU64>,
+    /// 正在等待响应的请求的取消令牌
+    pending_requests: Arc<RwLock<HashMap<u64, CancellationToken>>>,
+    /// 进度通知发送端（可选，用于转发 notifications/progress 到前端）
+    progress_tx: Option<mpsc::UnboundedSender<ProgressNotification>>,
 }
 
 impl StdioMcpClient {
@@ -244,7 +270,16 @@ impl StdioMcpClient {
             stdout: None,
             tools: Vec::new(),
             next_id: Arc::new(AtomicU64::new(1)),
+            pending_requests: Arc::new(RwLock::new(HashMap::new())),
+            progress_tx: None,
         }
+    }
+
+    /// 设置进度通知发送端
+    ///
+    /// 设置后，服务器发送的 `notifications/progress` 将通过此通道转发给前端。
+    pub fn set_progress_sender(&mut self, tx: mpsc::UnboundedSender<ProgressNotification>) {
+        self.progress_tx = Some(tx);
     }
 
     /// 启动 MCP 服务器并初始化
@@ -286,7 +321,13 @@ impl StdioMcpClient {
         // 2. 发送 initialize 请求
         let init_params = serde_json::json!({
             "protocolVersion": "2024-11-05",
-            "capabilities": {},
+            "capabilities": {
+                "sampling": {},
+                "roots": {
+                    "listChanged": true
+                },
+                "logging": {}
+            },
             "clientInfo": {
                 "name": "cncoder",
                 "version": env!("CARGO_PKG_VERSION")
@@ -332,12 +373,23 @@ impl StdioMcpClient {
         name: &str,
         arguments: serde_json::Value,
     ) -> ToolResult<ToolExecutionResult> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let token = CancellationToken::new();
+        self.pending_requests.write().await.insert(id, token.clone());
+
         let params = serde_json::json!({
             "name": name,
             "arguments": arguments
         });
 
-        match self.send_request("tools/call", params).await {
+        let result = tokio::select! {
+            res = self.send_request_with_id(id, "tools/call", params) => res,
+            _ = token.cancelled() => Err(ToolError::Cancelled),
+        };
+
+        self.pending_requests.write().await.remove(&id);
+
+        match result {
             Ok(result) => {
                 let content = extract_tool_result_text(&result);
                 let is_error = result
@@ -352,6 +404,16 @@ impl StdioMcpClient {
                 }
             }
             Err(e) => Ok(ToolExecutionResult::failure(name, e.to_string())),
+        }
+    }
+
+    /// 取消指定请求
+    async fn cancel_request(&self, id: u64) -> ToolResult<()> {
+        if let Some(token) = self.pending_requests.read().await.get(&id) {
+            token.cancel();
+            Ok(())
+        } else {
+            Err(ToolError::RequestNotFound(id.to_string()))
         }
     }
 
@@ -410,9 +472,20 @@ impl StdioMcpClient {
             .map_err(|e| ToolError::Internal(format!("解析提示词结果失败: {}", e)))
     }
 
-    /// 发送 JSON-RPC 请求并获取响应
+    /// 发送 JSON-RPC 请求并获取响应（自动分配请求 ID）
     async fn send_request(
         &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> ToolResult<serde_json::Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send_request_with_id(id, method, params).await
+    }
+
+    /// 发送 JSON-RPC 请求并获取响应（使用指定请求 ID）
+    async fn send_request_with_id(
+        &self,
+        id: u64,
         method: &str,
         params: serde_json::Value,
     ) -> ToolResult<serde_json::Value> {
@@ -422,8 +495,6 @@ impl StdioMcpClient {
         let stdout = self.stdout.as_ref().ok_or_else(|| ToolError::Internal(
             "MCP 服务器未启动（stdout 不可用）".to_string()
         ))?;
-
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
         let request = JsonRpcRequest {
             jsonrpc: "2.0",
@@ -450,6 +521,8 @@ impl StdioMcpClient {
         }
 
         tracing::debug!("MCP 发送请求: method={}, id={}", method, id);
+
+        let pending_requests = self.pending_requests.clone();
 
         // 读取响应，跳过通知消息
         let response = {
@@ -481,6 +554,88 @@ impl StdioMcpClient {
 
                 // 检查是否为通知（没有 id 字段或有 method 字段）
                 if response.get("id").is_none() || response.get("method").is_some() {
+                    // 处理服务器通知
+                    if let Some(notif_method) = response.get("method").and_then(|m| m.as_str()) {
+                        let notif_params = response
+                            .get("params")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        match notif_method {
+                            // 服务器取消通知
+                            "notifications/cancelled" => {
+                                if let Some(request_id) = notif_params
+                                    .get("requestId")
+                                    .and_then(|v| v.as_u64())
+                                {
+                                    if let Some(token) =
+                                        pending_requests.read().await.get(&request_id)
+                                    {
+                                        token.cancel();
+                                        tracing::debug!(
+                                            "收到服务器取消通知: request_id={}",
+                                            request_id
+                                        );
+                                    }
+                                }
+                            }
+                            // 进度通知
+                            "notifications/progress" => {
+                                let progress = notif_params
+                                    .get("progress")
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.0);
+                                let total = notif_params.get("total").and_then(|v| v.as_f64());
+                                let message = notif_params
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string());
+                                tracing::debug!(
+                                    "MCP 进度通知 [{}]: {}/{}",
+                                    self.config.name,
+                                    progress,
+                                    total.unwrap_or(0.0)
+                                );
+                                if let Some(tx) = &self.progress_tx {
+                                    let _ = tx.send(ProgressNotification {
+                                        server_name: self.config.name.clone(),
+                                        tool_name: String::new(),
+                                        progress,
+                                        total,
+                                        message,
+                                    });
+                                }
+                            }
+                            // 日志通知
+                            "notifications/message" => {
+                                let level = notif_params
+                                    .get("level")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("info");
+                                let data = notif_params
+                                    .get("data")
+                                    .cloned()
+                                    .unwrap_or(serde_json::Value::Null);
+                                match level {
+                                    "debug" => {
+                                        tracing::debug!("MCP 日志 [{}]: {}", self.config.name, data)
+                                    }
+                                    "info" => {
+                                        tracing::info!("MCP 日志 [{}]: {}", self.config.name, data)
+                                    }
+                                    "warning" => {
+                                        tracing::warn!("MCP 日志 [{}]: {}", self.config.name, data)
+                                    }
+                                    "error" => {
+                                        tracing::error!("MCP 日志 [{}]: {}", self.config.name, data)
+                                    }
+                                    _ => {
+                                        tracing::info!("MCP 日志 [{}]: {}", self.config.name, data)
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     tracing::debug!("跳过 MCP 通知: {:?}", response);
                     continue;
                 }
@@ -567,6 +722,20 @@ impl StdioMcpClient {
         Ok(())
     }
 
+    /// 设置服务器日志级别
+    ///
+    /// 调用 `logging/setLogLevel` 请求，让服务器按指定级别发送 `notifications/message` 通知。
+    /// 支持的级别：debug, info, notice, warning, error, critical, alert, emergency。
+    pub async fn set_log_level(&mut self, level: &str) -> ToolResult<()> {
+        self.send_request(
+            "logging/setLogLevel",
+            serde_json::json!({ "level": level }),
+        )
+        .await?;
+        tracing::info!("MCP 服务器 '{}' 日志级别已设置为: {}", self.config.name, level);
+        Ok(())
+    }
+
     /// 从服务器获取工具列表
     async fn fetch_tools(&self) -> ToolResult<Vec<McpTool>> {
         let result = self.send_request("tools/list", serde_json::json!({})).await?;
@@ -586,6 +755,14 @@ impl Drop for StdioMcpClient {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
+            // 尝试等待子进程退出，避免僵尸进程（最多等待 100ms）
+            for _ in 0..10 {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
         }
     }
 }
@@ -638,7 +815,13 @@ impl McpHttpClient {
     pub async fn initialize(&mut self) -> ToolResult<()> {
         let result = self.send_request("initialize", serde_json::json!({
             "protocolVersion": "2024-11-05",
-            "capabilities": {},
+            "capabilities": {
+                "sampling": {},
+                "roots": {
+                    "listChanged": true
+                },
+                "logging": {}
+            },
             "clientInfo": {
                 "name": "cncoder",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -790,6 +973,19 @@ impl McpHttpClient {
             .map_err(|e| ToolError::Internal(format!("发送 HTTP 通知失败: {}", e)))?;
 
         tracing::debug!("MCP HTTP 发送通知: method={}", method);
+        Ok(())
+    }
+
+    /// 设置服务器日志级别
+    ///
+    /// 调用 `logging/setLogLevel` 请求，让服务器按指定级别发送 `notifications/message` 通知。
+    pub async fn set_log_level(&mut self, level: &str) -> ToolResult<()> {
+        self.send_request(
+            "logging/setLogLevel",
+            serde_json::json!({ "level": level }),
+        )
+        .await?;
+        tracing::info!("MCP HTTP 服务器日志级别已设置为: {}", level);
         Ok(())
     }
 
@@ -1003,6 +1199,58 @@ impl McpClient {
         match &mut self.inner {
             McpClientInner::Stdio(client) => client.get_prompt(name, arguments).await,
             McpClientInner::Http(client) => client.get_prompt(name, arguments).await,
+        }
+    }
+
+    /// 取消指定 ID 的待处理请求
+    ///
+    /// 当前仅 stdio 传输支持取消；HTTP 传输会返回 `RequestNotFound`。
+    pub async fn cancel_request(&self, id: u64) -> ToolResult<()> {
+        match &self.inner {
+            McpClientInner::Stdio(client) => client.cancel_request(id).await,
+            McpClientInner::Http(_) => {
+                Err(ToolError::RequestNotFound(id.to_string()))
+            }
+        }
+    }
+
+    /// 获取传输类型
+    ///
+    /// 返回 "stdio" 或 "http"，用于健康检查和状态展示。
+    pub fn transport_type(&self) -> &'static str {
+        match self.inner {
+            McpClientInner::Stdio(_) => "stdio",
+            McpClientInner::Http(_) => "http",
+        }
+    }
+
+    /// 设置服务器日志级别
+    ///
+    /// 调用 `logging/setLogLevel` 请求，让服务器按指定级别发送 `notifications/message` 通知。
+    pub async fn set_log_level(&mut self, level: &str) -> ToolResult<()> {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => client.set_log_level(level).await,
+            McpClientInner::Http(client) => client.set_log_level(level).await,
+        }
+    }
+
+    /// 设置进度通知发送端（仅 stdio 传输支持）
+    ///
+    /// 设置后，服务器发送的 `notifications/progress` 将通过此通道转发给前端。
+    /// HTTP 传输当前不支持进度通知转发。
+    pub fn set_progress_sender(
+        &mut self,
+        tx: mpsc::UnboundedSender<ProgressNotification>,
+    ) -> ToolResult<()> {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => {
+                client.set_progress_sender(tx);
+                Ok(())
+            }
+            McpClientInner::Http(_) => {
+                tracing::warn!("HTTP 传输不支持进度通知转发");
+                Ok(())
+            }
         }
     }
 }

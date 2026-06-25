@@ -8,6 +8,7 @@
 // 4. 会话的导出（Markdown / JSON）
 // =============================================================================
 
+use crate::agent::AgentStreamEvent;
 use crate::error::{CoreError, CoreResult};
 use crate::session::{Session, SessionConfig, SessionSnapshot, SessionStatus};
 use chrono::{DateTime, Utc};
@@ -40,6 +41,9 @@ pub struct SessionMetadata {
     pub message_count: usize,
     /// 使用的模型名称
     pub model: String,
+    /// 父会话 ID（如果是分支会话）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
 }
 
 // =============================================================================
@@ -71,6 +75,12 @@ pub struct SessionData {
     /// 当前快照索引
     #[serde(default)]
     pub snapshot_index: usize,
+    /// 保存的流式事件（用于完整恢复 UI 状态）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<AgentStreamEvent>>,
+    /// 父会话 ID（如果是分支会话，记录源会话 ID）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
 }
 
 // =============================================================================
@@ -292,6 +302,9 @@ impl SessionStore {
             status,
             message_count,
             model,
+            parent_session_id: value["parent_session_id"]
+                .as_str()
+                .map(|s| s.to_string()),
         })
     }
 
@@ -370,7 +383,7 @@ impl SessionStore {
             };
 
             md.push_str(&format!("## {} {}\n\n", icon, label));
-            md.push_str(&format!("{}\n\n", msg.content));
+            md.push_str(&format!("{}\n\n", msg.content.as_text()));
 
             // 如果有工具调用，也输出
             if let Some(tool_calls) = &msg.tool_calls {
@@ -597,6 +610,8 @@ mod tests {
             ],
             snapshots: Vec::new(),
             snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -622,6 +637,8 @@ mod tests {
             messages: vec![],
             snapshots: Vec::new(),
             snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -652,6 +669,8 @@ mod tests {
             ],
             snapshots: Vec::new(),
             snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -674,6 +693,8 @@ mod tests {
             ],
             snapshots: Vec::new(),
             snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
         };
 
         let json = SessionStore::export_json(&data).unwrap();
@@ -701,6 +722,8 @@ mod tests {
             ],
             snapshots: Vec::new(),
             snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -729,6 +752,8 @@ mod tests {
             ],
             snapshots: Vec::new(),
             snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
         };
 
         let json = serde_json::to_string(&data).unwrap();

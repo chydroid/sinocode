@@ -54,6 +54,10 @@ pub enum ModelError {
     /// JSON 序列化错误
     #[error("JSON 错误: {0}")]
     JsonError(#[from] serde_json::Error),
+
+    /// 所有模型（含回退链）均请求失败
+    #[error("所有模型均请求失败（主模型及回退链）")]
+    AllModelsFailed,
 }
 
 /// 模型层的 Result 类型别名

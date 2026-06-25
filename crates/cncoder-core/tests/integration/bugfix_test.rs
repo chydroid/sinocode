@@ -407,8 +407,13 @@ async fn test_task_tool_missing_required_args() {
     // 缺少 description 参数
     let result = executor
         .execute("task", &serde_json::json!({"prompt": "test"}))
-        .await;
-    assert!(result.is_err(), "缺少 description 应返回错误");
+        .await
+        .unwrap();
+    assert!(!result.success, "缺少 description 应返回失败结果");
+    assert!(
+        result.error.as_ref().unwrap().contains("参数验证失败"),
+        "错误信息应包含参数验证失败提示"
+    );
 
     // 缺少 prompt 参数
     let result = executor
@@ -416,8 +421,13 @@ async fn test_task_tool_missing_required_args() {
             "task",
             &serde_json::json!({"description": "test task"}),
         )
-        .await;
-    assert!(result.is_err(), "缺少 prompt 应返回错误");
+        .await
+        .unwrap();
+    assert!(!result.success, "缺少 prompt 应返回失败结果");
+    assert!(
+        result.error.as_ref().unwrap().contains("参数验证失败"),
+        "错误信息应包含参数验证失败提示"
+    );
 }
 
 // =============================================================================
@@ -512,7 +522,7 @@ fn test_plan_mode_check_precedes_mcp_execution() {
     if plan_mode && is_mcp {
         // 这就是 executor 中的逻辑路径
         // 应返回 PermissionDenied 错误
-        assert!(true, "Plan Mode 检查应在 MCP 执行之前");
+        // 此处仅验证逻辑分支可达，无需额外断言
     }
 }
 

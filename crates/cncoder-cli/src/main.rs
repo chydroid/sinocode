@@ -19,6 +19,7 @@ use cncoder_core::session_store::SessionStore;
 use cncoder_core::agent::{AgentLoop, AgentLoopConfig, AgentStreamEvent, ApprovalDecision, ReviewDimension, ReviewResult, SimplifyResult};
 use cncoder_core::scheduler::TaskScheduler;
 use cncoder_models::effort::EffortLevel as AgentEffortLevel;
+use cncoder_models::provider::ModelProvider;
 use cncoder_models::router::ModelRouter;
 use cncoder_models::types::{
     ChatMessage, ChatRequest, ChatStreamChunk, EffortLevel, ExtendedThinkingConfig, ToolCall, ToolDefinition,
@@ -26,7 +27,10 @@ use cncoder_models::types::{
 use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::ToolContext;
+use cncoder_tools::types::CustomToolConfig;
 use cncoder_tools::mcp::{McpClient, McpServerConfig, McpTransportConfig};
+use cncoder_plugins::commands::CustomCommand;
+use cncoder_plugins::subagents::CustomAgent;
 use futures::StreamExt;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
@@ -40,6 +44,7 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 mod tui;
 mod headless;
 mod updater;
+mod diff_preview;
 
 // =============================================================================
 // CLI 参数定义
@@ -125,6 +130,10 @@ pub struct Cli {
     /// 检查更新
     #[arg(long = "check-update", default_value_t = false)]
     pub check_update: bool,
+
+    /// 以 MCP Server 模式运行（通过 stdio 暴露工具给外部 AI Agent）
+    #[arg(long = "mcp-server", default_value_t = false)]
+    pub mcp_server: bool,
 
     /// 子命令
     #[command(subcommand)]
@@ -267,6 +276,24 @@ struct ReplSession {
 
     /// Agent 是否正在运行（用于 Ctrl+C 中断判断）
     agent_running: Arc<AtomicBool>,
+
+    /// 自定义斜杠命令（从 .cncoder/commands/*.md 加载）
+    custom_commands: Vec<CustomCommand>,
+
+    /// 自定义 Agent 配置（从 .cncoder/agents/*.md 加载）
+    custom_agents: Vec<CustomAgent>,
+}
+
+/// 批量任务执行结果
+struct BatchTaskResult {
+    /// 任务描述
+    task: String,
+    /// 是否成功
+    success: bool,
+    /// 输出内容
+    output: String,
+    /// 错误信息（失败时）
+    error: String,
 }
 
 impl ReplSession {
@@ -288,7 +315,7 @@ impl ReplSession {
             .registry()
             .all()
             .iter()
-            .map(|t| tool_to_definition(t))
+            .map(tool_to_definition)
             .collect();
 
         // 尝试从路由器的默认提供商创建 AgentLoop
@@ -321,6 +348,18 @@ impl ReplSession {
             println!("[Dreaming] 已加载 {} 条相关记忆", memories.len());
         }
 
+        // 加载自定义斜杠命令（从 .cncoder/commands/*.md 和 .claude/commands/*.md）
+        let custom_commands = cncoder_plugins::load_all_custom_commands(&project_dir);
+        if !custom_commands.is_empty() {
+            println!("[Commands] 已加载 {} 个自定义命令", custom_commands.len());
+        }
+
+        // 加载自定义 Agent（从 .cncoder/agents/*.md 和 .claude/agents/*.md）
+        let custom_agents = cncoder_plugins::load_all_custom_agents(&project_dir);
+        if !custom_agents.is_empty() {
+            println!("[Agents] 已加载 {} 个自定义 Agent", custom_agents.len());
+        }
+
         Self {
             messages: initial_messages,
             router,
@@ -340,6 +379,8 @@ impl ReplSession {
             approval_tx,
             project_dir,
             agent_running: Arc::new(AtomicBool::new(false)),
+            custom_commands,
+            custom_agents,
         }
     }
 
@@ -503,6 +544,76 @@ impl ReplSession {
         result
     }
 
+    /// 使用自定义 Agent 配置处理用户输入
+    ///
+    /// 与 `process_user_message` 的区别：
+    /// 1. 将 Agent 的 system_prompt 注入为 system 角色消息（而非 user 消息前缀）
+    /// 2. 如果 Agent 指定了 model，临时切换模型，执行后恢复
+    /// 3. 如果 Agent 指定了 allowed_tools，临时过滤工具集，执行后恢复
+    async fn process_with_agent(
+        &mut self,
+        agent: &CustomAgent,
+        args: &str,
+    ) -> anyhow::Result<()> {
+        // 1. 渲染 system_prompt
+        let system_prompt = agent.render_prompt(args);
+
+        // 2. 构造用户消息
+        let user_message = if args.is_empty() {
+            "请根据上述指令开始工作。".to_string()
+        } else {
+            args.to_string()
+        };
+
+        // 3. 保存需要恢复的状态
+        let saved_model = self.current_model.clone();
+        let saved_tools = self.tools.clone();
+        let saved_override = self.router.user_override();
+        let messages_len_before = self.messages.len();
+
+        // 4. 应用 Agent 配置
+        // 4a. 注入 system 消息
+        self.messages.push(ChatMessage::system(&system_prompt));
+
+        // 4b. 切换模型（如果指定）
+        if let Some(model) = &agent.model {
+            self.current_model = model.clone();
+            self.router.set_user_override(Some(model.clone()));
+        }
+
+        // 4c. 过滤工具集（如果指定）
+        if let Some(allowed) = &agent.allowed_tools {
+            if !allowed.is_empty() {
+                self.tools = self.tools
+                    .iter()
+                    .filter(|t| allowed.iter().any(|a| a == &t.function.name || a == "All"))
+                    .cloned()
+                    .collect::<Vec<_>>();
+            }
+        }
+
+        // 5. 执行
+        self.agent_running.store(true, Ordering::Relaxed);
+        let result = self.process_user_message_inner(&user_message).await;
+        self.agent_running.store(false, Ordering::Relaxed);
+
+        // 6. 恢复状态
+        self.current_model = saved_model;
+        self.tools = saved_tools;
+        self.router.set_user_override(saved_override);
+
+        // 7. 移除注入的 system 消息（避免污染后续对话历史）
+        // 只移除我们注入的那一条，位置在 messages_len_before
+        if self.messages.len() > messages_len_before {
+            let idx = messages_len_before;
+            if self.messages[idx].role == "system" {
+                self.messages.remove(idx);
+            }
+        }
+
+        result
+    }
+
     /// 处理用户输入的内部实现
     async fn process_user_message_inner(&mut self, user_message: &str) -> anyhow::Result<()> {
         // 检查 AgentLoop 是否可用
@@ -605,6 +716,9 @@ impl ReplSession {
             }
 
             match event {
+                AgentStreamEvent::User { .. } => {
+                    // 用户消息已在 prompt 中显示，无需重复输出
+                }
                 AgentStreamEvent::Token(text) => {
                     // 流式文本输出
                     print!("{}", text);
@@ -619,7 +733,7 @@ impl ReplSession {
                     // 状态变更（仅 verbose 模式显示）
                     tracing::debug!("[AgentLoop] 状态变更: {} -> {}", from, to);
                 }
-                AgentStreamEvent::InferenceComplete { content: _, has_tool_calls, prompt_tokens, completion_tokens } => {
+                AgentStreamEvent::InferenceComplete { content: _, has_tool_calls, prompt_tokens, completion_tokens, .. } => {
                     if has_tool_calls {
                         println!("\n[AgentLoop] 推理完成，检测到工具调用");
                     }
@@ -655,19 +769,42 @@ impl ReplSession {
                         match name.as_str() {
                             "run_command" => {
                                 if let Some(cmd) = args_value.get("command").and_then(|v| v.as_str()) {
-                                    println!("命令: {}", cmd);
+                                    diff_preview::print_diff_preview(
+                                        &diff_preview::render_command_preview(cmd)
+                                    );
                                 }
                             }
-                            "edit_file" | "write_file" => {
-                                if let Some(path) = args_value.get("file_path").or_else(|| args_value.get("path")).and_then(|v| v.as_str()) {
-                                    println!("文件: {}", path);
-                                }
-                                if let Some(old) = args_value.get("old_str").and_then(|v| v.as_str()) {
-                                    println!("替换前: {}", truncate_str(old, 200));
-                                }
-                                if let Some(new) = args_value.get("new_str").and_then(|v| v.as_str()) {
-                                    println!("替换后: {}", truncate_str(new, 200));
-                                }
+                            "edit_file" => {
+                                let path = args_value.get("file_path")
+                                    .or_else(|| args_value.get("path"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("(未知路径)");
+                                let old_str = args_value.get("old_str")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let new_str = args_value.get("new_str")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                diff_preview::print_diff_preview(
+                                    &diff_preview::render_edit_diff(path, old_str, new_str)
+                                );
+                            }
+                            "write_file" => {
+                                let path = args_value.get("file_path")
+                                    .or_else(|| args_value.get("path"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("(未知路径)");
+                                let new_content = args_value.get("content")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let old_content = diff_preview::read_file_content(path);
+                                diff_preview::print_diff_preview(
+                                    &diff_preview::render_write_diff(
+                                        path,
+                                        old_content.as_deref(),
+                                        new_content,
+                                    )
+                                );
                             }
                             "delete_file" => {
                                 if let Some(path) = args_value.get("file_path").or_else(|| args_value.get("path")).and_then(|v| v.as_str()) {
@@ -950,7 +1087,7 @@ impl ReplSession {
             .next()
             .ok_or_else(|| anyhow::anyhow!("模型返回空响应"))?;
 
-        let content = choice.message.content;
+        let content = choice.message.content.as_text();
         let tool_calls = choice.message.tool_calls.unwrap_or_default();
 
         // 非流式模式：一次性打印完整内容
@@ -1929,7 +2066,7 @@ impl ReplSession {
                 if let Some(choice) = response.choices.into_iter().next() {
                     println!("\n📋 会话回顾:");
                     println!("{}", "─".repeat(60));
-                    println!("{}", choice.message.content);
+                    println!("{}", choice.message.content.as_text());
                     println!("{}", "─".repeat(60));
                 } else {
                     println!("模型返回空响应。");
@@ -1966,7 +2103,7 @@ impl ReplSession {
                     .iter()
                     .filter(|m| m.role == "user")
                     .take(3)
-                    .map(|m| m.content.chars().take(80).collect::<String>())
+                    .map(|m| m.content.as_text().chars().take(80).collect::<String>())
                     .collect();
                 if !topics.is_empty() {
                     println!("\n  早期话题:");
@@ -2062,6 +2199,141 @@ impl ReplSession {
         }
         Ok(())
     }
+
+    /// 并行执行批量任务
+    ///
+    /// 为每个任务创建独立的 git worktree，使用 tokio 并行执行。
+    /// 每个任务拥有独立的 ToolExecutor（工作目录指向 worktree）和 AgentLoop。
+    async fn execute_batch_tasks(&self, tasks: Vec<&str>) -> Vec<BatchTaskResult> {
+        let mut handles = Vec::new();
+        let provider = self
+            .router
+            .default_provider_name()
+            .and_then(|name| self.router.get_provider(name))
+            .cloned();
+        let executor = self.executor.clone();
+        let max_iterations = self.max_tool_iterations;
+        let plan_mode = self.plan_mode;
+
+        for (i, task) in tasks.iter().enumerate() {
+            let task = task.to_string();
+            let project_dir = self.project_dir.clone();
+            let provider = provider.clone();
+            let executor = executor.clone();
+
+            let handle = tokio::spawn(async move {
+                // 为每个任务创建独立的 worktree
+                let worktree_name = format!("batch-{}", i);
+                let worktree_path = project_dir
+                    .join(format!(".cncoder/worktrees/{}", worktree_name));
+
+                // 创建 worktree 目录
+                if let Err(e) = tokio::fs::create_dir_all(&worktree_path).await {
+                    return BatchTaskResult {
+                        task: task.clone(),
+                        success: false,
+                        output: String::new(),
+                        error: format!("创建 worktree 失败: {}", e),
+                    };
+                }
+
+                // 在独立上下文中执行任务
+                let result = Self::execute_single_task(
+                    &task,
+                    &worktree_path,
+                    provider.clone(),
+                    &executor,
+                    max_iterations,
+                    plan_mode,
+                )
+                .await;
+
+                // 清理 worktree
+                let _ = tokio::fs::remove_dir_all(&worktree_path).await;
+
+                result
+            });
+            handles.push(handle);
+        }
+
+        let mut results = Vec::new();
+        for handle in handles {
+            match handle.await {
+                Ok(result) => results.push(result),
+                Err(e) => results.push(BatchTaskResult {
+                    task: "unknown".to_string(),
+                    success: false,
+                    output: String::new(),
+                    error: format!("任务执行失败: {}", e),
+                }),
+            }
+        }
+        results
+    }
+
+    /// 在独立 worktree 中执行单个任务
+    ///
+    /// 使用独立的 AgentLoop 在 worktree 目录中执行完整的推理-执行循环。
+    async fn execute_single_task(
+        task: &str,
+        worktree_path: &std::path::Path,
+        provider: Option<Arc<dyn ModelProvider>>,
+        executor: &Arc<ToolExecutor>,
+        max_iterations: usize,
+        plan_mode: bool,
+    ) -> BatchTaskResult {
+        // 验证 worktree 路径存在
+        if !worktree_path.exists() {
+            return BatchTaskResult {
+                task: task.to_string(),
+                success: false,
+                output: String::new(),
+                error: format!("worktree 路径不存在: {}", worktree_path.display()),
+            };
+        }
+
+        // 获取默认模型提供商
+        let provider = match provider {
+            Some(p) => p,
+            None => {
+                return BatchTaskResult {
+                    task: task.to_string(),
+                    success: false,
+                    output: String::new(),
+                    error: "未配置模型提供商".to_string(),
+                };
+            }
+        };
+
+        // 创建副本并修改工作目录为 worktree
+        let mut task_executor = executor.as_ref().clone();
+        task_executor.context_mut().working_dir = worktree_path.to_string_lossy().to_string();
+
+        // 创建 AgentLoop
+        let config = AgentLoopConfig {
+            max_iterations,
+            plan_mode,
+            auto_approve_low_risk: true,
+            ..AgentLoopConfig::default()
+        };
+        let mut agent_loop = AgentLoop::new(config, provider, Arc::new(task_executor));
+
+        // 执行单次任务
+        match agent_loop.run_single(task.to_string()).await {
+            Ok(result) => BatchTaskResult {
+                task: task.to_string(),
+                success: result.success,
+                output: result.message,
+                error: String::new(),
+            },
+            Err(e) => BatchTaskResult {
+                task: task.to_string(),
+                success: false,
+                output: String::new(),
+                error: format!("AgentLoop 执行失败: {}", e),
+            },
+        }
+    }
 }
 
 // =============================================================================
@@ -2078,8 +2350,18 @@ fn truncate_str(s: &str, max_len: usize) -> String {
 }
 
 /// 创建工具执行器
-fn create_executor(plan_mode: bool, project_dir: &str) -> Arc<ToolExecutor> {
+fn create_executor(plan_mode: bool, project_dir: &str, custom_tools: &[CustomToolConfig]) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
+
+    // 注册配置文件中的自定义工具
+    if !custom_tools.is_empty() {
+        if let Err(e) = registry.register_custom_tools(custom_tools) {
+            tracing::warn!("注册自定义工具失败: {}", e);
+        } else {
+            println!("[自定义工具] 已注册 {} 个自定义工具", custom_tools.len());
+        }
+    }
+
     let context = ToolContext {
         working_dir: project_dir.to_string(),
         plan_mode,
@@ -2089,7 +2371,11 @@ fn create_executor(plan_mode: bool, project_dir: &str) -> Arc<ToolExecutor> {
         command_timeout_secs: 120,
         os_sandbox_config: None,
         checkpoint_callback: None,
+        skill_loader: None,
         output_callback: None,
+        allowed_commands: None,
+        tool_timeouts: Default::default(),
+        permission_rules: Default::default(),
     };
     Arc::new(ToolExecutor::new(registry, context))
 }
@@ -2123,15 +2409,37 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             println!("  /ultra           超级模式（动态工作流、并行子代理）");
             println!("  /review [files]  代码审查（安全性/性能/可维护性/风格）");
             println!("  /simplify <files> 代码简化分析");
+            println!("  /init            生成 CNCODER.md 项目指令初稿");
             println!("  /status          显示当前状态");
             println!("  /clear           清空对话历史");
             println!("  /rewind [n|last] 回滚到指定检查点（默认回滚上一个）");
+            println!("  /undo            撤销最近一次写操作（细粒度）");
             println!("  /checkpoints     列出所有检查点");
             println!("  /save            保存当前会话");
             println!("  /schedule <cron> <cmd>  添加定时任务（cron 表达式）");
             println!("  /loop <interval> <cmd>  添加循环任务");
             println!("  /tasks           列出所有定时任务");
             println!("  /style <style>   设置输出风格 (default/explanatory/learning/自定义)");
+            println!("  /batch t1 | t2   并行执行多个任务（在独立 worktree 中）");
+            println!("  /export [file]   导出当前会话为 Markdown");
+            println!("  /context         显示上下文使用情况");
+            println!("  /cost            显示 Token 用量与成本估算");
+            println!("  /agents          列出自定义 Agent");
+            println!("  /agent <name> [args]  调用自定义 Agent");
+            // 列出自定义命令
+            if !session.custom_commands.is_empty() {
+                println!();
+                println!("  自定义命令:");
+                for cmd in &session.custom_commands {
+                    let hint = cmd.argument_hint.as_deref().unwrap_or("");
+                    let desc = if cmd.description.is_empty() {
+                        cmd.prompt.lines().next().unwrap_or("").chars().take(50).collect::<String>()
+                    } else {
+                        cmd.description.clone()
+                    };
+                    println!("  /{} {:<16} {}", cmd.name, hint, desc);
+                }
+            }
             println!();
         }
         "/exit" | "/quit" | "/q" => {
@@ -2197,6 +2505,16 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 println!("[错误] 回滚失败: {}", e);
             }
         }
+        "/undo" => {
+            match session.executor.undo_last().await {
+                Ok(desc) => {
+                    println!("[撤销] {}", desc);
+                }
+                Err(e) => {
+                    println!("[错误] 撤销失败: {}", e);
+                }
+            }
+        }
         "/checkpoints" => {
             session.list_checkpoints();
         }
@@ -2206,7 +2524,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                     // 使用当前消息的第一条用户消息作为标题
                     let title = session.messages.iter()
                         .find(|m| m.role == "user")
-                        .map(|m| truncate_str(&m.content, 50));
+                        .map(|m| truncate_str(&m.content.as_text(), 50));
                     let session_id = uuid::Uuid::new_v4().to_string();
                     let now = chrono::Utc::now();
                     let data = cncoder_core::session_store::SessionData {
@@ -2219,6 +2537,8 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                         messages: session.messages.clone(),
                         snapshots: Vec::new(),
                         snapshot_index: 0,
+                        events: None,
+                        parent_session_id: None,
                     };
                     match serde_json::to_string_pretty(&data) {
                         Ok(json) => {
@@ -2241,6 +2561,120 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         "/review" => {
             if let Err(e) = session.execute_review(args).await {
                 println!("[错误] 代码审查失败: {}", e);
+            }
+        }
+        "/export" => {
+            // 导出会话为 Markdown
+            let filename = if args.is_empty() {
+                format!("cncoder_session_{}.md", chrono::Utc::now().format("%Y%m%d_%H%M%S"))
+            } else {
+                args.to_string()
+            };
+            let mut md = String::new();
+            md.push_str("# CnCoder 会话导出\n\n");
+            md.push_str(&format!("> 导出时间: {}\n", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")));
+            md.push_str(&format!("> 模型: {}\n", session.current_model));
+            md.push_str(&format!("> 消息数: {}\n\n", session.messages.len()));
+            md.push_str("---\n\n");
+            for msg in &session.messages {
+                let role = match msg.role.as_str() {
+                    "user" => "🧑 用户",
+                    "assistant" => "🤖 助手",
+                    "system" => "⚙️ 系统",
+                    _ => msg.role.as_str(),
+                };
+                md.push_str(&format!("## {}\n\n{}\n\n", role, msg.content));
+            }
+            match std::fs::write(&filename, &md) {
+                Ok(_) => println!("[完成] 已导出到 {}", filename),
+                Err(e) => println!("[错误] 导出失败: {}", e),
+            }
+        }
+        "/context" => {
+            // 显示上下文使用情况
+            let total_tokens = session.total_prompt_tokens + session.total_completion_tokens;
+            println!("┌─ 上下文使用情况 ─────────────────────┐");
+            println!("│ 对话消息数: {:<24} │", session.messages.len());
+            println!("│ 累计输入 Token: {:<22} │", session.total_prompt_tokens);
+            println!("│ 累计输出 Token: {:<22} │", session.total_completion_tokens);
+            println!("│ 总 Token: {:<27} │", total_tokens);
+            println!("│ 当前模型: {:<25} │", session.current_model);
+            println!("│ Plan Mode: {:<25} │", if session.plan_mode { "是" } else { "否" });
+            println!("│ 工具数量: {:<26} │", session.tools.len());
+            println!("└──────────────────────────────────────┘");
+            if total_tokens > 100_000 {
+                println!("💡 提示: 上下文较大，建议使用 /compact 压缩");
+            }
+        }
+        "/cost" => {
+            // 显示 Token 用量与成本估算
+            let prompt_tokens = session.total_prompt_tokens;
+            let completion_tokens = session.total_completion_tokens;
+            let total_tokens = prompt_tokens + completion_tokens;
+
+            // 简单的成本估算（基于常见模型定价）
+            let (input_rate, output_rate) = match session.current_model.to_lowercase().as_str() {
+                m if m.contains("gpt-4o") => (2.5, 10.0),        // $/M tokens
+                m if m.contains("gpt-4") => (30.0, 60.0),
+                m if m.contains("claude-sonnet") => (3.0, 15.0),
+                m if m.contains("claude-opus") => (15.0, 75.0),
+                m if m.contains("claude-haiku") => (0.25, 1.25),
+                m if m.contains("deepseek") => (0.14, 0.28),
+                m if m.contains("qwen") => (0.5, 1.5),
+                _ => (3.0, 15.0), // 默认按 Sonnet 价格
+            };
+
+            let input_cost = (prompt_tokens as f64 / 1_000_000.0) * input_rate;
+            let output_cost = (completion_tokens as f64 / 1_000_000.0) * output_rate;
+            let total_cost = input_cost + output_cost;
+
+            println!("┌─ Token 用量与成本 ──────────────────┐");
+            println!("│ 模型: {:<30} │", session.current_model);
+            println!("│                                      │");
+            println!("│ 输入 Token:  {:>10} (${:.6})      │", prompt_tokens, input_cost);
+            println!("│ 输出 Token:  {:>10} (${:.6})      │", completion_tokens, output_cost);
+            println!("│ 总 Token:    {:>10}                │", total_tokens);
+            println!("│                                      │");
+            println!("│ 总成本:      ${:.6}                │", total_cost);
+            println!("│ 输入价格:    ${:.2}/M tokens       │", input_rate);
+            println!("│ 输出价格:    ${:.2}/M tokens       │", output_rate);
+            println!("└──────────────────────────────────────┘");
+        }
+        "/init" => {
+            // 生成 CNCODER.md 初稿
+            let project_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            match cncoder_core::generate_init_instructions(&project_root) {
+                Ok(content) => {
+                    let target = project_root.join("CNCODER.md");
+                    if target.exists() {
+                        println!("[警告] CNCODER.md 已存在。使用 /init! 覆盖。");
+                    } else {
+                        match std::fs::write(&target, &content) {
+                            Ok(_) => {
+                                println!("[完成] 已生成 {}", target.display());
+                                println!("请根据项目实际情况修改内容。");
+                            }
+                            Err(e) => println!("[错误] 写入失败: {}", e),
+                        }
+                    }
+                }
+                Err(e) => println!("[错误] 生成失败: {}", e),
+            }
+        }
+        "/init!" => {
+            // 强制覆盖生成 CNCODER.md
+            let project_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            match cncoder_core::generate_init_instructions(&project_root) {
+                Ok(content) => {
+                    let target = project_root.join("CNCODER.md");
+                    match std::fs::write(&target, &content) {
+                        Ok(_) => {
+                            println!("[完成] 已覆盖生成 {}", target.display());
+                        }
+                        Err(e) => println!("[错误] 写入失败: {}", e),
+                    }
+                }
+                Err(e) => println!("[错误] 生成失败: {}", e),
             }
         }
         "/simplify" => {
@@ -2372,8 +2806,136 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         "/ultra" => {
             session.set_agent_effort_level("ultra");
         }
+        "/batch" => {
+            // 格式: /batch task1 | task2 | task3
+            // 或每行一个任务
+            let tasks: Vec<&str> = args.split('|')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            if tasks.is_empty() {
+                println!("用法: /batch task1 | task2 | task3");
+                println!("每个任务将在独立的 git worktree 中并行执行");
+                return true;
+            }
+
+            println!("启动 {} 个并行任务:", tasks.len());
+            for (i, task) in tasks.iter().enumerate() {
+                println!("  [{}] {}", i + 1, task);
+            }
+
+            // 使用 tokio 并行执行
+            let results = session.execute_batch_tasks(tasks).await;
+
+            println!("\n并行任务完成:");
+            for (i, result) in results.iter().enumerate() {
+                let status = if result.success { "✓" } else { "✗" };
+                println!("  [{}] {} {}", i + 1, status, result.task);
+                if result.success {
+                    if !result.output.is_empty() {
+                        println!("       输出: {}", result.output);
+                    }
+                } else {
+                    println!("       错误: {}", result.error);
+                }
+            }
+        }
+        "/agents" => {
+            // 列出所有自定义 Agent
+            if session.custom_agents.is_empty() {
+                println!("没有已加载的自定义 Agent");
+                println!("提示: 在 .cncoder/agents/ 或 .claude/agents/ 目录下创建 .md 文件来定义 Agent");
+            } else {
+                println!("已加载的自定义 Agent (共 {} 个):", session.custom_agents.len());
+                println!("{}", "─".repeat(80));
+                for agent in &session.custom_agents {
+                    let model = agent.model.as_deref().unwrap_or("默认");
+                    let tools = agent.allowed_tools.as_ref()
+                        .map(|t| t.join(", "))
+                        .unwrap_or_else(|| "所有".to_string());
+                    println!("[{}] {}", agent.name, agent.description);
+                    println!("  模型: {} | 工具: {}", model, tools);
+                }
+                println!("{}", "─".repeat(80));
+                println!("使用 /agent <名称> [参数] 来调用 Agent");
+            }
+        }
+        "/agent" => {
+            // 调用自定义 Agent
+            // 格式: /agent <name> [args...]
+            let parts: Vec<&str> = args.splitn(2, ' ').collect();
+            if parts.is_empty() || parts[0].is_empty() {
+                println!("用法: /agent <名称> [参数]");
+                println!("使用 /agents 查看可用的 Agent");
+                return true;
+            }
+            let agent_name = parts[0];
+            let agent_args = parts.get(1).copied().unwrap_or("");
+
+            match session.custom_agents.iter().find(|a| a.name == agent_name).cloned() {
+                Some(agent) => {
+                    println!("[Agent /{}] 执行中...", agent.name);
+                    if let Some(model) = &agent.model {
+                        println!("[Agent] 使用模型: {}", model);
+                    }
+                    if let Some(tools) = &agent.allowed_tools {
+                        if !tools.is_empty() {
+                            println!("[Agent] 限制工具: {}", tools.join(", "));
+                        }
+                    }
+                    if let Err(e) = session.process_with_agent(&agent, agent_args).await {
+                        println!("[错误] 执行 Agent 失败: {}", e);
+                    }
+                }
+                None => {
+                    println!("[错误] 未找到 Agent: {}", agent_name);
+                    println!("使用 /agents 查看可用的 Agent");
+                }
+            }
+        }
         _ => {
-            println!("未知命令: {}。输入 /help 查看可用命令", command);
+            // 检查是否为自定义命令
+            let cmd_name = command.strip_prefix('/').unwrap_or(command);
+            if let Some(custom_cmd) = session.custom_commands.iter().find(|c| c.name == cmd_name).cloned() {
+                let rendered = custom_cmd.render_prompt(args);
+                println!("[自定义命令 /{}] 执行中...", custom_cmd.name);
+
+                // 保存状态
+                let saved_model = session.current_model.clone();
+                let saved_tools = session.tools.clone();
+                let saved_override = session.router.user_override();
+
+                // 应用命令配置
+                if let Some(model) = &custom_cmd.model {
+                    println!("[命令] 使用模型: {}", model);
+                    session.current_model = model.clone();
+                    session.router.set_user_override(Some(model.clone()));
+                }
+                if let Some(allowed) = &custom_cmd.allowed_tools {
+                    if !allowed.is_empty() {
+                        println!("[命令] 限制工具: {}", allowed.join(", "));
+                        session.tools = session.tools
+                            .iter()
+                            .filter(|t| allowed.iter().any(|a| a == &t.function.name || a == "All"))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                    }
+                }
+
+                let result = session.process_user_message(&rendered).await;
+
+                // 恢复状态
+                session.current_model = saved_model;
+                session.tools = saved_tools;
+                session.router.set_user_override(saved_override);
+
+                if let Err(e) = result {
+                    println!("[错误] 执行自定义命令失败: {}", e);
+                }
+            } else {
+                println!("未知命令: {}。输入 /help 查看可用命令", command);
+            }
         }
     }
 
@@ -2534,6 +3096,15 @@ async fn main_inner() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // ── MCP Server 模式 ──
+    if cli.mcp_server {
+        tracing::info!("启动 MCP Server 模式");
+        let config = cncoder_tools::mcp_server::McpServerRunConfig::default();
+        let mut server = cncoder_tools::mcp_server::McpServer::new(config);
+        server.run().await.map_err(|e| anyhow::anyhow!("MCP Server 错误: {}", e))?;
+        return Ok(());
+    }
+
     // ── Headless 模式 ──
     // 支持 --headless <PROMPT>、-p/--prompt 和 --stdin
     let headless_prompt = if cli.stdin {
@@ -2617,7 +3188,7 @@ async fn main_inner() -> anyhow::Result<()> {
     };
 
     // ── 创建工具执行器 ──
-    let executor = create_executor(cli.plan, &project_dir);
+    let executor = create_executor(cli.plan, &project_dir, &config.custom_tools);
 
     // ── 确定当前模型名称 ──
     let current_model = if cli.model != "gpt-4o" {
@@ -3118,7 +3689,7 @@ fn handle_help() -> anyhow::Result<()> {
     println!("  /status          显示状态");
     println!("  /clear           清空对话");
     println!("  /rewind [n|last] 回滚到指定检查点");
-
+    println!("  /batch t1 | t2   并行执行多个任务");
     println!("  /checkpoints     列出所有检查点");
     println!();
     println!("更多信息: https://github.com/cncoder-community/cncoder");

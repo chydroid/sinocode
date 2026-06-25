@@ -18,6 +18,7 @@ export default function Terminal({ onClose }: TerminalProps) {
     { id: "1", title: "终端 1" },
   ]);
   const [activeTabId, setActiveTabId] = useState("1");
+  const tabCounterRef = useRef(1);
 
   // 每个标签页有独立的 terminal hook 实例
   // 为简化实现，当前使用单个终端实例
@@ -95,10 +96,11 @@ export default function Terminal({ onClose }: TerminalProps) {
 
   // 新建终端标签页
   const addTab = useCallback(() => {
-    const newId = String(tabs.length + 1);
+    tabCounterRef.current += 1;
+    const newId = String(tabCounterRef.current);
     setTabs((prev) => [...prev, { id: newId, title: `终端 ${newId}` }]);
     setActiveTabId(newId);
-  }, [tabs.length]);
+  }, []);
 
   // 关闭终端标签页
   const closeTab = useCallback(

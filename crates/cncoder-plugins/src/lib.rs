@@ -16,15 +16,16 @@ pub mod runtime;
 pub mod skills;
 pub mod subagents;
 
-pub use commands::SlashCommand;
+pub use commands::{CustomCommand, SlashCommand, load_all_custom_commands, load_commands_from_dir};
 pub use compat::{ClaudeCodePlugin, ClaudeCodeSettings, PluginCompatLayer, RuleFile};
 pub use error::{PluginError, PluginResult};
 pub use hooks::{
-    AgentHookConfig, Hook, HookContext, HookEvent, HookManager, HookResult, HookType,
+    AgentHookConfig, Hook, HookContext, HookEvent, HookLlmProvider, HookManager, HookResult,
+    HookType,
 };
 pub use runtime::{
     ConversationMessage, HookExecutionResult, PluginRuntime, SkillContext,
     SkillExecutionResult,
 };
-pub use skills::{Skill, SkillMetadata};
-pub use subagents::{SubagentConfig, SubagentType};
+pub use skills::{Skill, SkillContent, SkillMetadata};
+pub use subagents::{CustomAgent, SubagentConfig, SubagentType, load_all_custom_agents, load_agents_from_dir};

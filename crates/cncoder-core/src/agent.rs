@@ -35,6 +35,7 @@
 // =============================================================================
 
 use crate::checkpoint::CheckpointManager;
+use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use crate::config::OutputStyle;
 use crate::context::{ContextManager, TokenBudget};
 use crate::convert::{mcp_tool_to_definition, tool_to_definition};
@@ -47,15 +48,17 @@ use cncoder_models::effort::EffortLevel as AgentEffortLevel;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::router::ModelRouter;
 use cncoder_models::types::{
-    ChatMessage, ChatRequest, ChatStreamChunk, EffortLevel, ExtendedThinkingConfig, ToolCall, ToolDefinition,
+    ChatMessage, ChatRequest, ChatStreamChunk, EffortLevel, ExtendedThinkingConfig, MessageContent,
+    ToolCall, ToolDefinition,
 };
 use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::mcp::McpClient;
-use cncoder_tools::partition::partition_tool_names;
-use cncoder_tools::types::{RiskLevel, ToolExecutionResult};
+use cncoder_tools::partition::infer_dependencies;
+use cncoder_tools::types::{PermissionPolicy, RiskLevel, ToolExecutionResult};
+use cncoder_plugins::hooks::{HookContext, HookEvent, HookManager};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -142,6 +145,137 @@ impl AgentState {
         matches!(
             self,
             AgentState::Inferring | AgentState::Executing | AgentState::WaitingApproval
+        )
+    }
+}
+
+// =============================================================================
+// 工具错误分类
+// =============================================================================
+
+/// 工具执行错误的精细化分类
+///
+/// 用于根据错误类型提供针对性的恢复提示和策略调整建议。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolErrorClass {
+    /// 瞬时错误（可重试）
+    Transient,
+    /// 持久错误（不可重试）
+    Persistent,
+    /// 未知错误
+    Unknown,
+    /// 文件不存在
+    FileNotFound,
+    /// 权限不足
+    PermissionDenied,
+    /// 参数无效
+    InvalidArguments,
+    /// 网络错误
+    NetworkError,
+    /// 速率限制
+    RateLimited,
+    /// 超时
+    Timeout,
+    /// 工具不存在
+    ToolNotFound,
+}
+
+impl ToolErrorClass {
+    /// 根据错误消息推断错误分类
+    pub fn from_error_message(msg: &str) -> Self {
+        let lower = msg.to_lowercase();
+
+        // 工具不存在（需在 FileNotFound 之前检查，因为 "tool not found" 包含 "not found"）
+        if lower.contains("tool not found") || lower.contains("unknown tool")
+            || lower.contains("工具不存在") || lower.contains("工具未找到") {
+            return Self::ToolNotFound;
+        }
+
+        // 文件不存在
+        if lower.contains("not found") || lower.contains("不存在")
+            || lower.contains("no such file") || lower.contains("文件不存在") {
+            return Self::FileNotFound;
+        }
+
+        // 权限不足
+        if lower.contains("permission denied") || lower.contains("权限不足")
+            || lower.contains("access denied") || lower.contains("forbidden") {
+            return Self::PermissionDenied;
+        }
+
+        // 参数无效
+        if lower.contains("invalid argument") || lower.contains("参数无效")
+            || lower.contains("missing required") || lower.contains("缺少必要参数")
+            || lower.contains("参数验证失败") {
+            return Self::InvalidArguments;
+        }
+
+        // 网络错误
+        if lower.contains("network") || lower.contains("connection")
+            || lower.contains("dns") || lower.contains("网络错误") {
+            return Self::NetworkError;
+        }
+
+        // 速率限制
+        if lower.contains("rate limit") || lower.contains("too many requests")
+            || lower.contains("429") || lower.contains("速率限制") {
+            return Self::RateLimited;
+        }
+
+        // 超时
+        if lower.contains("timeout") || lower.contains("timed out")
+            || lower.contains("超时") {
+            return Self::Timeout;
+        }
+
+        // 瞬时错误
+        if lower.contains("temporary") || lower.contains("retry")
+            || lower.contains("暂时") || lower.contains("重试") {
+            return Self::Transient;
+        }
+
+        // 持久错误
+        if lower.contains("permanent") || lower.contains("invalid")
+            || lower.contains("syntax error") || lower.contains("永久") {
+            return Self::Persistent;
+        }
+
+        Self::Unknown
+    }
+
+    /// 是否应该重试
+    pub fn should_retry(&self) -> bool {
+        matches!(
+            self,
+            Self::Transient | Self::NetworkError | Self::RateLimited | Self::Timeout
+        )
+    }
+
+    /// 获取恢复提示
+    pub fn recovery_hint(&self) -> &'static str {
+        match self {
+            Self::FileNotFound => "文件不存在，请检查路径是否正确，或使用 search_files 搜索文件",
+            Self::PermissionDenied => "权限不足，请检查文件权限或尝试使用其他路径",
+            Self::InvalidArguments => "参数无效，请检查参数格式和必填字段",
+            Self::NetworkError => "网络错误，请检查网络连接后重试",
+            Self::RateLimited => "速率限制，请稍后重试",
+            Self::Timeout => "操作超时，请尝试减少操作范围或增加超时时间",
+            Self::ToolNotFound => "工具不存在，请检查工具名称或使用 list_tools 查看可用工具",
+            Self::Transient => "瞬时错误，建议重试",
+            Self::Persistent => "持久错误，请换一种方法",
+            Self::Unknown => "未知错误，请检查错误信息",
+        }
+    }
+
+    /// 是否需要换策略
+    pub fn needs_strategy_change(&self) -> bool {
+        matches!(
+            self,
+            Self::FileNotFound
+                | Self::PermissionDenied
+                | Self::InvalidArguments
+                | Self::ToolNotFound
+                | Self::Persistent
         )
     }
 }
@@ -328,6 +462,9 @@ pub enum AgentOutput {
 /// 外部消费者（如 CLI、TUI、Server）可以据此实时展示 Agent 的执行状态。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AgentStreamEvent {
+    /// 用户消息（用于 UI 恢复）
+    User { content: String },
+
     /// 状态变更：Agent 进入新状态
     StateChanged {
         /// 旧状态
@@ -352,6 +489,15 @@ pub enum AgentStreamEvent {
         prompt_tokens: Option<u32>,
         /// 输出 Token 数（可能为空，取决于模型是否返回）
         completion_tokens: Option<u32>,
+        /// 估算费用（美元）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+        /// 上下文使用率（0.0-1.0）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_usage_ratio: Option<f64>,
+        /// 使用的模型名称
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_name: Option<String>,
     },
 
     /// 工具调用开始
@@ -465,6 +611,25 @@ pub enum AgentStreamEvent {
     },
 }
 
+/// 根据模型名称和 Token 数估算费用（美元）
+///
+/// 价格基于常见模型的公开定价，仅为粗略估算。
+fn estimate_cost(model: &str, input_tokens: u32, output_tokens: u32) -> Option<f64> {
+    let model_lower = model.to_lowercase();
+    let (input_price, output_price) = match model_lower.as_str() {
+        s if s.contains("claude-3-5-sonnet") => (0.003, 0.015),
+        s if s.contains("claude-3-opus") => (0.015, 0.075),
+        s if s.contains("gpt-4o") => (0.005, 0.015),
+        s if s.contains("gpt-4") => (0.03, 0.06),
+        s if s.contains("gpt-3.5") => (0.0005, 0.0015),
+        _ => return None,
+    };
+    Some(
+        (input_tokens as f64 / 1000.0) * input_price
+            + (output_tokens as f64 / 1000.0) * output_price,
+    )
+}
+
 /// 审批决定
 ///
 /// 外部通过此枚举向 Agent Loop 提交审批结果。
@@ -558,6 +723,14 @@ pub struct AgentLoopConfig {
     /// 已信任的工具名称列表（跳过审批）
     #[serde(default)]
     pub trusted_tools: HashSet<String>,
+
+    /// 工具级权限策略（工具名 → 策略）
+    #[serde(default)]
+    pub tool_permissions: HashMap<String, PermissionPolicy>,
+
+    /// 断路器配置（未设置时使用默认值）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker_config: Option<CircuitBreakerConfig>,
 }
 
 impl Default for AgentLoopConfig {
@@ -571,6 +744,8 @@ impl Default for AgentLoopConfig {
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
             trusted_tools: HashSet::new(),
+            tool_permissions: HashMap::new(),
+            circuit_breaker_config: None,
         }
     }
 }
@@ -597,6 +772,82 @@ pub struct AgentLoopState {
 
     /// 连续压缩次数（防止压缩循环无限循环）
     pub consecutive_compactions: usize,
+
+    /// 最近 N 次工具调用签名（用于循环检测）
+    #[serde(default)]
+    pub recent_tool_signatures: Vec<String>,
+
+    /// 循环检测阈值（连续重复次数）
+    #[serde(default)]
+    pub loop_detection_threshold: usize,
+
+    /// 已失败的方案（用于策略降级）
+    #[serde(default)]
+    pub failed_approaches: Vec<String>,
+
+    /// 循环检测计数器
+    #[serde(default)]
+    pub loop_detection_count: usize,
+
+    /// 断路器（运行时状态，不参与序列化）
+    #[serde(default, skip)]
+    pub circuit_breaker: CircuitBreaker,
+
+    /// Hook 管理器（可选，用于在 Agent 执行过程中触发 Hooks）
+    #[serde(skip)]
+    pub hook_manager: Option<Arc<tokio::sync::RwLock<HookManager>>>,
+}
+
+impl fmt::Display for AgentLoopState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "AgentLoopState {{" )?;
+        writeln!(f, "  状态: {}", self.state)?;
+        writeln!(f, "  迭代次数: {}", self.iteration)?;
+        writeln!(f, "  等待用户输入: {}", self.waiting_for_user)?;
+        writeln!(f, "  连续压缩次数: {}", self.consecutive_compactions)?;
+        writeln!(f, "  最近工具签名数: {}", self.recent_tool_signatures.len())?;
+        writeln!(f, "  循环检测阈值: {}", self.loop_detection_threshold)?;
+        writeln!(f, "  失败方案数: {}", self.failed_approaches.len())?;
+        writeln!(f, "  循环检测计数: {}", self.loop_detection_count)?;
+        writeln!(f, "  断路器状态: {:?}", self.circuit_breaker.state())?;
+        writeln!(f, "}}")
+    }
+}
+
+/// 根据已失败的方案生成策略调整提示
+fn generate_strategy_hint(failed_approaches: &[String]) -> String {
+    let mut result = String::new();
+    result.push_str("\n【策略调整提示】\n");
+    result.push_str("之前的尝试遇到了困难，请尝试不同的方法：\n");
+    for (i, approach) in failed_approaches.iter().enumerate() {
+        result.push_str(&format!("{}. {}\n", i + 1, approach));
+    }
+    result.push_str("建议：\n");
+    result.push_str("  - 如果文件操作失败，先检查文件是否存在或路径是否正确\n");
+    result.push_str("  - 如果搜索没有结果，尝试不同的关键词或更宽泛的搜索\n");
+    result.push_str("  - 如果命令执行失败，检查命令语法、权限或依赖是否安装\n");
+    result.push_str("  - 考虑使用更直接的工具替代多步骤组合\n");
+    result.push_str("  - 如果以上方法都无效，请向用户说明问题并请求更多上下文\n");
+    result
+}
+
+impl Default for AgentLoopState {
+    fn default() -> Self {
+        Self {
+            state: AgentState::Idle,
+            iteration: 0,
+            previous_state: None,
+            error_message: None,
+            waiting_for_user: true,
+            consecutive_compactions: 0,
+            recent_tool_signatures: Vec::new(),
+            loop_detection_threshold: 3,
+            failed_approaches: Vec::new(),
+            loop_detection_count: 0,
+            circuit_breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
+            hook_manager: None,
+        }
+    }
 }
 
 /// Agent Loop 执行引擎
@@ -700,6 +951,9 @@ pub struct AgentLoop {
     /// 上一次推理的使用量（供决策步骤传递到事件）
     last_inference_usage: Option<cncoder_models::types::Usage>,
 
+    /// 上一次推理使用的模型名称
+    last_inference_model: Option<String>,
+
     /// 上一次用户输入（供路由器使用）
     last_user_input: Option<String>,
 
@@ -762,7 +1016,7 @@ impl AgentLoop {
             .registry()
             .all()
             .iter()
-            .map(|t| tool_to_definition(t))
+            .map(tool_to_definition)
             .collect();
 
         // 将 event_tx 包装为 output_callback 设置到 ToolExecutor 的上下文中
@@ -794,6 +1048,14 @@ impl AgentLoop {
                 error_message: None,
                 waiting_for_user: true,
                 consecutive_compactions: 0,
+                recent_tool_signatures: Vec::new(),
+                loop_detection_threshold: 0,
+                failed_approaches: Vec::new(),
+                loop_detection_count: 0,
+                circuit_breaker: CircuitBreaker::new(
+                    config.circuit_breaker_config.clone().unwrap_or_default()
+                ),
+                hook_manager: None,
             },
             config,
             provider,
@@ -811,6 +1073,7 @@ impl AgentLoop {
             last_inference_content: None,
             last_inference_tool_calls: None,
             last_inference_usage: None,
+            last_inference_model: None,
             last_user_input: None,
             extended_thinking: ExtendedThinkingConfig::default(),
             memory: None,
@@ -890,6 +1153,16 @@ impl AgentLoop {
         self.router.as_ref()
     }
 
+    /// 获取模型提供商的 Arc 引用（用于会话分支）
+    pub fn provider(&self) -> Arc<dyn ModelProvider> {
+        self.provider.clone()
+    }
+
+    /// 获取工具执行器的 Arc 引用（用于会话分支）
+    pub fn executor(&self) -> Arc<ToolExecutor> {
+        self.executor.clone()
+    }
+
     /// 设置检查点管理器
     ///
     /// 设置后，Agent Loop 在执行文件修改工具前会自动创建检查点。
@@ -960,6 +1233,55 @@ impl AgentLoop {
         self.subagent_manager.as_ref()
     }
 
+    /// 设置 Hook 管理器
+    ///
+    /// 设置后，Agent Loop 会在关键生命周期点（用户提交、工具执行前后、压缩前）
+    /// 触发对应的 Hooks。
+    pub fn set_hook_manager(&mut self, manager: Arc<tokio::sync::RwLock<HookManager>>) {
+        info!("Agent Loop 已设置 Hook 管理器");
+        self.state.hook_manager = Some(manager);
+    }
+
+    /// 执行 PreToolUse hooks，返回是否允许继续执行该工具
+    async fn check_pre_tool_use(&self, tool_name: &str, args: &serde_json::Value) -> bool {
+        if let Some(ref hook_manager) = self.state.hook_manager {
+            let context = HookContext {
+                event: HookEvent::PreToolUse,
+                tool_name: Some(tool_name.to_string()),
+                tool_args: Some(args.clone()),
+                tool_result: None,
+                user_input: None,
+                session_id: None,
+                file_path: None,
+            };
+            let hm = hook_manager.read().await;
+            let results = hm.execute_hooks(HookEvent::PreToolUse, &context).await;
+            if !hm.should_proceed(&results) {
+                let reason = hm.denial_reason(&results).unwrap_or("Hook 拒绝");
+                warn!("PreToolUse Hook 拒绝工具 '{}': {}", tool_name, reason);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 执行 PostToolUse hooks
+    async fn run_post_tool_use(&self, tool_name: &str, args: &serde_json::Value, result_content: &str) {
+        if let Some(ref hook_manager) = self.state.hook_manager {
+            let context = HookContext {
+                event: HookEvent::PostToolUse,
+                tool_name: Some(tool_name.to_string()),
+                tool_args: Some(args.clone()),
+                tool_result: Some(serde_json::Value::String(result_content.to_string())),
+                user_input: None,
+                session_id: None,
+                file_path: None,
+            };
+            let hm = hook_manager.read().await;
+            hm.execute_hooks(HookEvent::PostToolUse, &context).await;
+        }
+    }
+
     /// 设置 MCP 客户端列表
     ///
     /// 设置后，Agent Loop 可以调用 MCP 服务器提供的工具。
@@ -975,6 +1297,30 @@ impl AgentLoop {
             let executor = Arc::get_mut(&mut self.executor);
             if let Some(exec) = executor {
                 exec.set_mcp_clients(mcp_clients);
+            } else {
+                warn!("无法设置 MCP 客户端到 ToolExecutor（Arc 引用计数 > 1）");
+            }
+        }
+
+        // 将 MCP 工具添加到工具列表和注册表
+        self.refresh_mcp_tools().await;
+    }
+
+    /// 设置共享的 MCP 客户端列表
+    ///
+    /// 与 `set_mcp_clients` 不同，此方法接受已包装在 `Arc<Mutex<>>` 中的共享客户端列表，
+    /// 允许多个所有者（如 AppState 和 AgentLoop）共享同一组 MCP 客户端。
+    /// 设置后，Agent Loop 可以调用 MCP 服务器提供的工具。
+    pub async fn set_mcp_clients_shared(&mut self, clients: Arc<tokio::sync::Mutex<Vec<McpClient>>>) {
+        let client_count = clients.lock().await.len();
+        self.mcp_clients = Some(clients.clone());
+        info!("Agent Loop 已设置 {} 个 MCP 客户端（共享）", client_count);
+
+        // 将 MCP 客户端设置到 ToolExecutor 中
+        {
+            let executor = Arc::get_mut(&mut self.executor);
+            if let Some(exec) = executor {
+                exec.set_mcp_clients(clients);
             } else {
                 warn!("无法设置 MCP 客户端到 ToolExecutor（Arc 引用计数 > 1）");
             }
@@ -1009,15 +1355,11 @@ impl AgentLoop {
                 match client.list_tools().await {
                     Ok(mcp_tools) => {
                         // 将 MCP 工具注册到 ToolRegistry（使用 mcp__ 前缀格式）
-                        // 需要通过 Arc::get_mut 获取可变引用
-                        if let Some(registry) = Arc::get_mut(&mut self.executor) {
-                            // 先移除该服务器之前注册的 MCP 工具
-                            registry.registry_mut().unregister_mcp_tools(&server_name);
-                            // 批量注册新的 MCP 工具
-                            registry.registry_mut().register_mcp_tools(mcp_tools.clone(), &server_name);
-                        } else {
-                            warn!("无法注册 MCP 工具到 ToolRegistry（Arc 引用计数 > 1）");
-                        }
+                        // ToolRegistry 使用 RwLock 实现内部可变性，无需 Arc::get_mut
+                        // 先移除该服务器之前注册的 MCP 工具
+                        self.executor.registry().unregister_mcp_tools(&server_name);
+                        // 批量注册新的 MCP 工具
+                        self.executor.registry().register_mcp_tools(mcp_tools.clone(), &server_name);
 
                         // 将 MCP 工具添加到工具定义列表（使用 mcp__ 前缀格式）
                         for mcp_tool in &mcp_tools {
@@ -1364,6 +1706,8 @@ impl AgentLoop {
                             print!("{}", token);
                             use std::io::Write;
                             let _ = std::io::stdout().flush();
+                            // 只计算增量 token，而非累积长度
+                            total_tokens += token.len() as u64 / 4 + 1;
                         }
                         if let Some(deltas) = choice.delta.tool_calls {
                             for delta in deltas {
@@ -1389,7 +1733,6 @@ impl AgentLoop {
                             }
                         }
                     }
-                    total_tokens += content.len() as u64 / 4 + 1;
                 }
                 Err(e) => {
                     warn!("流式响应块错误: {}", e);
@@ -1400,8 +1743,9 @@ impl AgentLoop {
         // 流式结束后换行
         println!();
 
-        let mut tool_calls: Vec<ToolCall> = tool_calls_map.into_values().collect();
-        tool_calls.sort_by_key(|tc| tc.id.clone());
+        let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
+        tool_calls.sort_by_key(|(idx, _)| *idx);
+        let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
 
         Ok(InferResult {
             content,
@@ -1512,6 +1856,7 @@ impl AgentLoop {
                         complex_model: Some(self.provider.default_model().to_string()),
                     },
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
+                    cancellation_token: tokio_util::sync::CancellationToken::new(),
                 };
 
                 match manager.execute(config, "请审查代码并报告发现的问题。".to_string()).await {
@@ -1698,6 +2043,7 @@ impl AgentLoop {
                         complex_model: Some(self.provider.default_model().to_string()),
                     },
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
+                    cancellation_token: tokio_util::sync::CancellationToken::new(),
                 };
 
                 match manager.execute(config, "请分析代码复杂性并提出简化建议。".to_string()).await {
@@ -1758,7 +2104,7 @@ impl AgentLoop {
                 format!(
                     "{:?}: {}",
                     m.role,
-                    m.content.chars().take(500).collect::<String>()
+                    m.content.as_text().chars().take(500).collect::<String>()
                 )
             })
             .collect::<Vec<_>>()
@@ -1783,7 +2129,7 @@ impl AgentLoop {
         match self.provider.chat(request).await {
             Ok(response) => {
                 if let Some(choice) = response.choices.into_iter().next() {
-                    Ok(choice.message.content)
+                    Ok(choice.message.content.as_text())
                 } else {
                     Ok("模型返回空响应。".to_string())
                 }
@@ -1980,6 +2326,23 @@ impl AgentLoop {
         }
     }
 
+    /// 获取工具的权限策略
+    ///
+    /// 优先使用配置中的 tool_permissions，若未配置则使用工具定义中的 permission_policy，
+    /// 若工具未找到则默认需要确认。
+    fn get_tool_permission_policy(&self, tool_name: &str) -> PermissionPolicy {
+        // 优先使用用户配置的权限策略
+        if let Some(policy) = self.config.tool_permissions.get(tool_name) {
+            return *policy;
+        }
+        // 否则使用工具定义中的默认策略
+        if let Some(tool) = self.executor.registry().get(tool_name) {
+            tool.permission_policy
+        } else {
+            PermissionPolicy::Confirm
+        }
+    }
+
     /// 获取检查点管理器可变引用（如果存在）
     ///
     /// 通过 CheckpointCallbackWrapper 的 lock 方法获取内部的 CheckpointManager。
@@ -2061,7 +2424,7 @@ impl AgentLoop {
 
         // 将用户消息添加到对话历史
         let user_msg = ChatMessage::user(user_message);
-        let user_content = user_msg.content.clone();
+        let user_content = user_msg.content.as_text();
         self.messages.push(user_msg);
 
         // 追加用户消息日志
@@ -2207,6 +2570,34 @@ impl AgentLoop {
     async fn step_build_prompt(&mut self) -> CoreResult<()> {
         debug!("步骤: 构建 Prompt");
 
+        // UserPromptSubmit hook：用户提交消息后触发，Hook 可拒绝执行
+        let mut hook_rejected = false;
+        let mut rejection_reason = String::new();
+        if let Some(ref hook_manager) = self.state.hook_manager {
+            let user_input = self.last_user_input.clone().unwrap_or_default();
+            let context = HookContext {
+                event: HookEvent::UserPromptSubmit,
+                tool_name: None,
+                tool_args: None,
+                tool_result: None,
+                user_input: Some(user_input),
+                session_id: None,
+                file_path: None,
+            };
+            let hm = hook_manager.read().await;
+            let results = hm.execute_hooks(HookEvent::UserPromptSubmit, &context).await;
+            if !hm.should_proceed(&results) {
+                rejection_reason = hm.denial_reason(&results).unwrap_or("Hook 拒绝").to_string();
+                hook_rejected = true;
+            }
+        }
+        if hook_rejected {
+            warn!("UserPromptSubmit Hook 拒绝了执行: {}", rejection_reason);
+            self.state.state = AgentState::Error;
+            self.state.error_message = Some(format!("Hook 拒绝了用户输入: {}", rejection_reason));
+            return Ok(());
+        }
+
         // 检查是否需要上下文压缩（基于 Token 阈值）
         if self.context.needs_compaction() {
             self.handle_event(AgentEvent::CompactionNeeded).await?;
@@ -2216,6 +2607,20 @@ impl AgentLoop {
         // 检查是否需要自动压缩（基于使用比率阈值，默认 92%）
         if self.context.should_auto_compact() {
             info!("上下文使用率达到 {:.1}%，触发自动压缩", self.context.usage_ratio() * 100.0);
+            self.handle_event(AgentEvent::CompactionNeeded).await?;
+            return Ok(());
+        }
+
+        // 基于动态可用预算检查是否需要压缩
+        // 动态预算 = 总预算 - 预留缓冲 - 已使用的固定部分
+        // 当总使用量超过动态可用预算时，说明动态部分已耗尽，需要压缩
+        let dynamic_available = self.context.dynamic_budget_available();
+        let current_usage = self.context.total_tokens_used();
+        if current_usage > dynamic_available {
+            info!(
+                "动态预算检查: 当前使用 {} tokens > 动态可用 {} tokens，触发压缩",
+                current_usage, dynamic_available
+            );
             self.handle_event(AgentEvent::CompactionNeeded).await?;
             return Ok(());
         }
@@ -2274,7 +2679,7 @@ impl AgentLoop {
             let summary = memory.memory_summary().await;
             if !summary.is_empty() {
                 if let Some(system_msg) = final_messages.first_mut() {
-                    system_msg.content = format!("{}\n\n--- 长期记忆 ---\n{}", system_msg.content, summary);
+                    system_msg.content = MessageContent::text(format!("{}\n\n--- 长期记忆 ---\n{}", system_msg.content.as_text(), summary));
                 } else {
                     final_messages.push(ChatMessage::system(&summary));
                 }
@@ -2320,6 +2725,7 @@ impl AgentLoop {
             let model = router.route(&user_input_owned)
                 .map(|(_, m)| m)
                 .unwrap_or_else(|_| self.provider.default_model().to_string());
+            self.last_inference_model = Some(model.clone());
             let mut request = ChatRequest::new(model, self.messages.clone());
 
             // 如果有可用工具且默认 provider 支持工具调用，则附加工具定义
@@ -2387,6 +2793,7 @@ impl AgentLoop {
     async fn step_infer_with_provider(&mut self) -> CoreResult<()> {
         // 构建推理请求
         let model = self.provider.default_model().to_string();
+        self.last_inference_model = Some(model.clone());
         let mut request = ChatRequest::new(model, self.messages.clone());
 
         // 如果有可用工具且模型支持工具调用，则附加工具定义
@@ -2437,6 +2844,12 @@ impl AgentLoop {
                         error_message: Some(err_msg.clone()),
                         waiting_for_user: false,
                         consecutive_compactions: self.state.consecutive_compactions,
+                        recent_tool_signatures: self.state.recent_tool_signatures.clone(),
+                        loop_detection_threshold: self.state.loop_detection_threshold,
+                        failed_approaches: self.state.failed_approaches.clone(),
+                        loop_detection_count: self.state.loop_detection_count,
+                        circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
+                        hook_manager: self.state.hook_manager.clone(),
                     };
                     return Err(CoreError::ModelError(err_msg));
                 }
@@ -2470,6 +2883,12 @@ impl AgentLoop {
                     error_message: None,
                     waiting_for_user: false,
                     consecutive_compactions: self.state.consecutive_compactions,
+                    recent_tool_signatures: self.state.recent_tool_signatures.clone(),
+                    loop_detection_threshold: self.state.loop_detection_threshold,
+                    failed_approaches: self.state.failed_approaches.clone(),
+                    loop_detection_count: self.state.loop_detection_count,
+                    circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
+                    hook_manager: self.state.hook_manager.clone(),
                 };
                 return Ok(());
             }
@@ -2528,6 +2947,31 @@ impl AgentLoop {
     async fn step_decide(&mut self) -> CoreResult<()> {
         debug!("步骤: 决策");
 
+        // 循环检测
+        if self.state.recent_tool_signatures.len() >= self.state.loop_detection_threshold {
+            let recent = &self.state.recent_tool_signatures;
+            if let Some(last) = recent.last() {
+                let repeat_count = recent.iter().rev().take_while(|s| s.as_str() == last.as_str()).count();
+                if repeat_count >= self.state.loop_detection_threshold {
+                    warn!("检测到工具调用循环: {} 重复 {} 次", last, repeat_count);
+                    self.state.loop_detection_count += 1;
+                    self.state.failed_approaches.push(format!("重复调用: {}", last));
+                    self.state.recent_tool_signatures.clear();
+
+                    // 注入策略调整提示
+                    let strategy_hint = generate_strategy_hint(&self.state.failed_approaches);
+                    self.messages.push(ChatMessage::system(&strategy_hint));
+
+                    if self.state.loop_detection_count >= 3 {
+                        warn!("循环次数过多，建议用户介入");
+                        self.messages.push(ChatMessage::system("检测到多次循环尝试，建议用户提供更明确的指示或检查任务是否可行。"));
+                        self.state.loop_detection_count = 0;
+                        self.state.failed_approaches.clear();
+                    }
+                }
+            }
+        }
+
         let tool_calls = self
             .last_inference_tool_calls
             .take()
@@ -2541,13 +2985,27 @@ impl AgentLoop {
             // 模型请求工具调用
             // 发送推理完成事件（含工具调用标记）
             let usage = self.last_inference_usage.take();
+            let model_name = self
+                .last_inference_model
+                .take()
+                .unwrap_or_else(|| self.provider.default_model().to_string());
+            let prompt_tokens = usage.as_ref().map(|u| u.prompt_tokens);
+            let completion_tokens = usage.as_ref().map(|u| u.completion_tokens);
+            let cost_usd = match (prompt_tokens, completion_tokens) {
+                (Some(p), Some(c)) => estimate_cost(&model_name, p, c),
+                _ => None,
+            };
+            let context_usage_ratio = Some(self.context.usage_ratio());
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::InferenceComplete {
                     content,
                     has_tool_calls: true,
-                    prompt_tokens: usage.as_ref().map(|u| u.prompt_tokens),
-                    completion_tokens: usage.as_ref().map(|u| u.completion_tokens),
+                    prompt_tokens,
+                    completion_tokens,
+                    cost_usd,
+                    context_usage_ratio,
+                    model_name: Some(model_name),
                 })
                 .await;
 
@@ -2588,22 +3046,38 @@ impl AgentLoop {
             }
 
             // 检查是否需要审批（高风险或危险工具）
-            // 收集所有需要审批的工具调用，排除已信任的工具
-            let approval_tool_calls: Vec<&ToolCall> = tool_calls
-                .iter()
-                .filter(|tc| {
-                    // 已信任的工具跳过审批
-                    if self.config.trusted_tools.contains(&tc.function.name) {
-                        debug!("工具 '{}' 在信任列表中，跳过审批", tc.function.name);
-                        return false;
+            // 根据工具权限策略分类处理：Auto 跳过审批，Deny 直接拒绝，Confirm 按原逻辑审批
+            let mut approval_tool_calls: Vec<&ToolCall> = Vec::new();
+            for tc in &tool_calls {
+                let tool_name = &tc.function.name;
+                match self.get_tool_permission_policy(tool_name) {
+                    PermissionPolicy::Auto => {
+                        debug!("工具 '{}' 权限策略为 Auto，跳过审批", tool_name);
+                        continue;
                     }
-                    self.executor
-                        .registry()
-                        .get(&tc.function.name)
-                        .map(|t| t.requires_approval)
-                        .unwrap_or(false)
-                })
-                .collect();
+                    PermissionPolicy::Deny => {
+                        debug!("工具 '{}' 已被权限策略禁止", tool_name);
+                        self.pending_rejected_ids.insert(tc.id.clone());
+                        continue;
+                    }
+                    PermissionPolicy::Confirm => {
+                        // 已信任的工具跳过审批
+                        if self.config.trusted_tools.contains(tool_name) {
+                            debug!("工具 '{}' 在信任列表中，跳过审批", tool_name);
+                            continue;
+                        }
+                        if self
+                            .executor
+                            .registry()
+                            .get(tool_name)
+                            .map(|t| t.requires_approval)
+                            .unwrap_or(false)
+                        {
+                            approval_tool_calls.push(tc);
+                        }
+                    }
+                }
+            }
 
             if !approval_tool_calls.is_empty() {
                 // 检查是否有 Dangerous 级别或中风险以上的工具需要审批
@@ -2655,13 +3129,27 @@ impl AgentLoop {
         } else {
             // 模型返回最终回复
             let usage = self.last_inference_usage.take();
+            let model_name = self
+                .last_inference_model
+                .take()
+                .unwrap_or_else(|| self.provider.default_model().to_string());
+            let prompt_tokens = usage.as_ref().map(|u| u.prompt_tokens);
+            let completion_tokens = usage.as_ref().map(|u| u.completion_tokens);
+            let cost_usd = match (prompt_tokens, completion_tokens) {
+                (Some(p), Some(c)) => estimate_cost(&model_name, p, c),
+                _ => None,
+            };
+            let context_usage_ratio = Some(self.context.usage_ratio());
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::InferenceComplete {
                     content: content.clone(),
                     has_tool_calls: false,
-                    prompt_tokens: usage.as_ref().map(|u| u.prompt_tokens),
-                    completion_tokens: usage.as_ref().map(|u| u.completion_tokens),
+                    prompt_tokens,
+                    completion_tokens,
+                    cost_usd,
+                    context_usage_ratio,
+                    model_name: Some(model_name),
                 })
                 .await;
 
@@ -2705,13 +3193,16 @@ impl AgentLoop {
             return Ok(());
         }
 
-        // 处理被用户拒绝的工具调用，添加拒绝反馈消息
+        // 处理被拒绝的工具调用，添加拒绝反馈消息
         for tc in &tool_calls {
             if self.pending_rejected_ids.contains(&tc.id) {
-                let reject_feedback = format!(
-                    "工具 '{}' 的执行被用户拒绝。",
-                    tc.function.name
-                );
+                let reject_feedback = if self.get_tool_permission_policy(&tc.function.name)
+                    == PermissionPolicy::Deny
+                {
+                    format!("工具 '{}' 已被权限策略禁止。", tc.function.name)
+                } else {
+                    format!("工具 '{}' 的执行被用户拒绝。", tc.function.name)
+                };
                 self.messages.push(ChatMessage::tool_result(&tc.id, &reject_feedback));
             }
         }
@@ -2729,257 +3220,439 @@ impl AgentLoop {
             return Ok(());
         }
 
-        // ── 分区：将工具调用分为并发安全组和串行组 ──
-        // 对标 Claude Code 的 partitionToolCalls
-        let tool_names: Vec<&str> = tool_calls.iter().map(|tc| tc.function.name.as_str()).collect();
-        let partition = partition_tool_names(&tool_names, self.executor.registry());
-
-        // 分离并发组和串行组的 ToolCall
-        let concurrent_calls: Vec<&ToolCall> = tool_calls
+        // ── DAG 分区：基于工具间数据依赖关系构建 DAG 并分层 ──
+        // 改进自 partitionToolCalls，基于数据依赖关系而非 parallelizable 标记。
+        // 同一层内的工具无数据依赖，可并发执行；层间按拓扑顺序顺序执行。
+        let tool_calls_vec: Vec<(String, serde_json::Value)> = tool_calls
             .iter()
-            .filter(|tc| partition.concurrent.contains(&tc.function.name))
-            .collect();
-        let serial_calls: Vec<&ToolCall> = tool_calls
-            .iter()
-            .filter(|tc| partition.serial.contains(&tc.function.name))
+            .map(|tc| {
+                let args: serde_json::Value =
+                    serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
+                (tc.function.name.clone(), args)
+            })
             .collect();
 
-        // ── 第一阶段：并发执行安全工具 ──
-        if !concurrent_calls.is_empty() {
-            debug!("并发执行 {} 个安全工具", concurrent_calls.len());
+        let layers = infer_dependencies(&tool_calls_vec);
 
-            // 发送工具调用开始事件
-            for tc in &concurrent_calls {
+        // 按层执行，层内并发，层间顺序执行
+        for layer in &layers {
+            // 分离当前层的工具调用为并发组和串行组：
+            // - 并发组：注册的常规工具（非 task），可通过 execute_concurrent 并发执行
+            // - 串行组：task 工具和未注册（MCP）工具，需要特殊处理
+            let mut concurrent_calls: Vec<&ToolCall> = Vec::new();
+            let mut serial_calls: Vec<&ToolCall> = Vec::new();
+            for &idx in layer {
+                let tc = &tool_calls[idx];
+                if tc.function.name == "task"
+                    || self.executor.registry().get(&tc.function.name).is_none()
+                {
+                    serial_calls.push(tc);
+                } else {
+                    concurrent_calls.push(tc);
+                }
+            }
+
+            // ── 并发执行常规工具 ──
+            if !concurrent_calls.is_empty() {
+                debug!("并发执行 {} 个工具", concurrent_calls.len());
+
+                // 根据断路器状态过滤真正允许执行的工具调用
+                let mut allowed_concurrent: Vec<&ToolCall> = Vec::new();
+                for tc in &concurrent_calls {
+                    if self.state.circuit_breaker.allow_request() {
+                        allowed_concurrent.push(tc);
+                    } else {
+                        self.reject_tool_call_circuit_open(tc).await;
+                    }
+                }
+
+                if !allowed_concurrent.is_empty() {
+                    // 发送工具调用开始事件
+                    for tc in &allowed_concurrent {
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::ToolCallStarted {
+                                call_id: tc.id.clone(),
+                                tool_name: tc.function.name.clone(),
+                                arguments: tc.function.arguments.clone(),
+                            })
+                            .await;
+                    }
+
+                    // 构建并发调用列表（同时应用 PreToolUse hook 过滤）
+                    let mut filtered_concurrent: Vec<(&ToolCall, (String, serde_json::Value))> =
+                        Vec::new();
+                    for tc in &allowed_concurrent {
+                        let args: serde_json::Value =
+                            serde_json::from_str(&tc.function.arguments)
+                                .unwrap_or(serde_json::json!({}));
+                        if self.check_pre_tool_use(&tc.function.name, &args).await {
+                            filtered_concurrent.push((tc, (tc.function.name.clone(), args)));
+                        } else {
+                            // PreToolUse hook 拒绝，添加拒绝反馈
+                            self.messages.push(ChatMessage::tool_result(
+                                &tc.id,
+                                "工具调用被 PreToolUse Hook 拒绝",
+                            ));
+                        }
+                    }
+
+                    if filtered_concurrent.is_empty() {
+                        // 所有工具都被 hook 拒绝，跳过执行
+                        continue;
+                    }
+
+                    let concurrent_args: Vec<(String, serde_json::Value)> = filtered_concurrent
+                        .iter()
+                        .map(|(_, args)| args.clone())
+                        .collect();
+
+                    // 并发执行
+                    let concurrent_results =
+                        self.executor.execute_concurrent(&concurrent_args).await;
+
+                    // 处理并发执行结果
+                    for ((tc, (_, args)), result) in filtered_concurrent
+                        .iter()
+                        .zip(concurrent_results)
+                    {
+                        let tool_name = tc.function.name.clone();
+
+                        // 记录工具签名用于循环检测
+                        let signature = format!(
+                            "{}:{}",
+                            tool_name,
+                            args.get("file_path")
+                                .or_else(|| args.get("command"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                        );
+                        self.state.recent_tool_signatures.push(signature);
+                        if self.state.recent_tool_signatures.len() > 10 {
+                            self.state.recent_tool_signatures.remove(0);
+                        }
+
+                        match result {
+                            Ok(exec_result) => {
+                                if exec_result.success {
+                                    self.state.circuit_breaker.record_success();
+                                } else {
+                                    self.state.circuit_breaker.record_failure();
+                                }
+
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentStreamEvent::ToolCallFinished {
+                                        call_id: tc.id.clone(),
+                                        tool_name: tc.function.name.clone(),
+                                        success: exec_result.success,
+                                        duration_ms: exec_result.duration_ms,
+                                    })
+                                    .await;
+
+                                // 记录失败方案（使用精细化错误分类）
+                                if !exec_result.success {
+                                    let error_msg =
+                                        exec_result.error.as_deref().unwrap_or("未知错误");
+                                    let error_class = ToolErrorClass::from_error_message(error_msg);
+                                    // 需要换策略时记录失败方案，帮助模型调整方向
+                                    if error_class.needs_strategy_change() {
+                                        self.state.failed_approaches
+                                            .push(format!("{}: {}", tool_name, error_class.recovery_hint()));
+                                        if self.state.failed_approaches.len() > 5 {
+                                            self.state.failed_approaches.remove(0);
+                                        }
+                                    }
+                                }
+
+                                let result_content = if exec_result.success {
+                                    exec_result.content.unwrap_or_default()
+                                } else {
+                                    let error_msg =
+                                        exec_result.error.as_deref().unwrap_or("未知错误");
+                                    let error_class = ToolErrorClass::from_error_message(error_msg);
+                                    format!(
+                                        "工具 {} 执行失败: {}\n建议: {}",
+                                        tool_name, error_msg, error_class.recovery_hint()
+                                    )
+                                };
+                                self.messages
+                                    .push(ChatMessage::tool_result(&tc.id, &result_content));
+
+                                // 追加工具结果日志
+                                self.log_entry(LogEntry::ToolResult {
+                                    tool_call_id: tc.id.clone(),
+                                    tool_name: tc.function.name.clone(),
+                                    content: result_content.clone(),
+                                    success: exec_result.success,
+                                    timestamp: chrono::Utc::now().to_rfc3339(),
+                                });
+
+                                // PostToolUse hook
+                                self.run_post_tool_use(&tool_name, args, &result_content).await;
+                            }
+                            Err(e) => {
+                                self.state.circuit_breaker.record_failure();
+
+                                let err_msg = format!("{}", e);
+                                warn!("工具 '{}' 执行失败: {}", tc.function.name, err_msg);
+
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentStreamEvent::ToolCallFinished {
+                                        call_id: tc.id.clone(),
+                                        tool_name: tc.function.name.clone(),
+                                        success: false,
+                                        duration_ms: 0,
+                                    })
+                                    .await;
+
+                                // 使用精细化错误分类生成恢复提示
+                                let error_class = ToolErrorClass::from_error_message(&err_msg);
+                                let error_feedback = format!(
+                                    "工具 '{}' 执行失败: {}\n建议: {}",
+                                    tc.function.name, err_msg, error_class.recovery_hint()
+                                );
+                                // 需要换策略时记录失败方案
+                                if error_class.needs_strategy_change() {
+                                    self.state.failed_approaches
+                                        .push(format!("{}: {}", tc.function.name, error_class.recovery_hint()));
+                                    if self.state.failed_approaches.len() > 5 {
+                                        self.state.failed_approaches.remove(0);
+                                    }
+                                }
+                                self.messages.push(ChatMessage::tool_result(
+                                    &tc.id,
+                                    error_feedback.clone(),
+                                ));
+
+                                // PostToolUse hook（失败也触发）
+                                self.run_post_tool_use(&tool_name, args, &error_feedback).await;
+
+                                // 追加工具结果日志（失败）
+                                self.log_entry(LogEntry::ToolResult {
+                                    tool_call_id: tc.id.clone(),
+                                    tool_name: tc.function.name.clone(),
+                                    content: error_feedback,
+                                    success: false,
+                                    timestamp: chrono::Utc::now().to_rfc3339(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── 串行执行特殊工具（task / MCP）──
+            // task 工具需要 SubagentManager，MCP 工具需要特殊执行路径
+            for tc in &serial_calls {
+                let tool_name = tc.function.name.clone();
+                let call_id = tc.id.clone();
+
+                // 断路器检查
+                if !self.state.circuit_breaker.allow_request() {
+                    self.reject_tool_call_circuit_open(tc).await;
+                    continue;
+                }
+
+                // 发送工具调用开始事件
                 let _ = self
                     .event_tx
                     .send(AgentStreamEvent::ToolCallStarted {
-                        call_id: tc.id.clone(),
-                        tool_name: tc.function.name.clone(),
+                        call_id: call_id.clone(),
+                        tool_name: tool_name.clone(),
                         arguments: tc.function.arguments.clone(),
                     })
                     .await;
-            }
 
-            // 构建并发调用列表
-            let concurrent_args: Vec<(String, serde_json::Value)> = concurrent_calls
-                .iter()
-                .map(|tc| {
-                    let args: serde_json::Value =
-                        serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
-                    (tc.function.name.clone(), args)
-                })
-                .collect();
+                // 解析工具参数
+                let args: serde_json::Value =
+                    serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
 
-            // 并发执行
-            let concurrent_results = self.executor.execute_concurrent(&concurrent_args).await;
+                // PreToolUse hook 检查
+                if !self.check_pre_tool_use(&tool_name, &args).await {
+                    self.messages.push(ChatMessage::tool_result(
+                        &call_id,
+                        "工具调用被 PreToolUse Hook 拒绝",
+                    ));
+                    continue;
+                }
 
-            // 处理并发执行结果
-            for (tc, result) in concurrent_calls.iter().zip(concurrent_results) {
+                // 拦截 task 工具调用，委托给 SubagentManager
+                let result = if tool_name == "task" {
+                    self.execute_task_tool(&args).await
+                } else if self.executor.registry().get(&tool_name).is_some() {
+                    self.executor.execute(&tool_name, &args).await
+                } else {
+                    // 尝试 MCP 工具执行
+                    self.execute_mcp_tool(&tool_name, &args).await
+                };
+
+                // 记录工具签名用于循环检测
+                let signature = format!(
+                    "{}:{}",
+                    tool_name,
+                    args.get("file_path")
+                        .or_else(|| args.get("command"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                );
+                self.state.recent_tool_signatures.push(signature);
+                if self.state.recent_tool_signatures.len() > 10 {
+                    self.state.recent_tool_signatures.remove(0);
+                }
+
                 match result {
                     Ok(exec_result) => {
+                        if exec_result.success {
+                            self.state.circuit_breaker.record_success();
+                        } else {
+                            self.state.circuit_breaker.record_failure();
+                        }
+
+                        // 发送工具调用完成事件
                         let _ = self
                             .event_tx
                             .send(AgentStreamEvent::ToolCallFinished {
-                                call_id: tc.id.clone(),
-                                tool_name: tc.function.name.clone(),
+                                call_id: call_id.clone(),
+                                tool_name: tool_name.clone(),
                                 success: exec_result.success,
                                 duration_ms: exec_result.duration_ms,
                             })
                             .await;
 
+                        // 记录失败方案（使用精细化错误分类）
+                        if !exec_result.success {
+                            let error_msg = exec_result.error.as_deref().unwrap_or("未知错误");
+                            let error_class = ToolErrorClass::from_error_message(error_msg);
+                            // 需要换策略时记录失败方案，帮助模型调整方向
+                            if error_class.needs_strategy_change() {
+                                self.state.failed_approaches
+                                    .push(format!("{}: {}", tool_name, error_class.recovery_hint()));
+                                if self.state.failed_approaches.len() > 5 {
+                                    self.state.failed_approaches.remove(0);
+                                }
+                            }
+                        }
+
+                        // 将工具结果作为 tool 角色消息添加到对话历史
                         let result_content = if exec_result.success {
                             exec_result.content.unwrap_or_default()
                         } else {
-                            format!(
-                                "工具执行失败: {}",
-                                exec_result.error.unwrap_or_else(|| "未知错误".to_string())
-                            )
+                            let error_msg =
+                                exec_result.error.unwrap_or_else(|| "未知错误".to_string());
+
+                            // edit_file 失败时自动重试：读取最新文件内容，帮助模型基于最新内容重新编辑
+                            if tool_name == "edit_file" {
+                                let file_path = args.get("path")
+                                    .or_else(|| args.get("file_path"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+
+                                let read_result = self.executor.execute(
+                                    "read_file",
+                                    &serde_json::json!({"path": file_path}),
+                                ).await;
+
+                                match read_result {
+                                    Ok(read_exec) if read_exec.success => {
+                                        let latest_content = read_exec.content.unwrap_or_default();
+                                        // 截断过长的文件内容，避免上下文爆炸
+                                        let truncated = if latest_content.len() > 8000 {
+                                            // 安全截断：找到 8000 字节附近的字符边界
+                                            let mut end = 8000;
+                                            while end > 0 && !latest_content.is_char_boundary(end) {
+                                                end -= 1;
+                                            }
+                                            format!("{}...(已截断，共 {} 字符)", &latest_content[..end], latest_content.len())
+                                        } else {
+                                            latest_content
+                                        };
+                                        format!(
+                                            "编辑失败: {}\n\n已自动读取最新文件内容:\n{}\n\n请基于此内容重新编辑。",
+                                            error_msg, truncated
+                                        )
+                                    }
+                                    _ => {
+                                        format!(
+                                            "编辑失败: {}\n提示: 请先使用 read_file 读取文件最新内容，然后重新编辑。",
+                                            error_msg
+                                        )
+                                    }
+                                }
+                            } else {
+                                // 使用精细化错误分类生成恢复提示
+                                let error_class = ToolErrorClass::from_error_message(&error_msg);
+                                format!(
+                                    "工具 {} 执行失败: {}\n建议: {}",
+                                    tool_name, error_msg, error_class.recovery_hint()
+                                )
+                            }
                         };
                         self.messages
-                            .push(ChatMessage::tool_result(&tc.id, &result_content));
+                            .push(ChatMessage::tool_result(&call_id, &result_content));
 
                         // 追加工具结果日志
                         self.log_entry(LogEntry::ToolResult {
-                            tool_call_id: tc.id.clone(),
-                            tool_name: tc.function.name.clone(),
+                            tool_call_id: call_id.clone(),
+                            tool_name: tool_name.clone(),
                             content: result_content.clone(),
                             success: exec_result.success,
                             timestamp: chrono::Utc::now().to_rfc3339(),
                         });
+
+                        // PostToolUse hook
+                        self.run_post_tool_use(&tool_name, &args, &result_content).await;
                     }
                     Err(e) => {
+                        self.state.circuit_breaker.record_failure();
+
+                        // 工具执行出错，添加结构化反馈帮助模型修正
                         let err_msg = format!("{}", e);
-                        warn!("工具 '{}' 执行失败: {}", tc.function.name, err_msg);
+                        warn!("工具 '{}' 执行失败: {}", tool_name, err_msg);
+
+                        // 使用精细化错误分类记录失败方案
+                        let error_class = ToolErrorClass::from_error_message(&err_msg);
+                        if error_class.needs_strategy_change() {
+                            self.state.failed_approaches
+                                .push(format!("{}: {}", tool_name, error_class.recovery_hint()));
+                            if self.state.failed_approaches.len() > 5 {
+                                self.state.failed_approaches.remove(0);
+                            }
+                        }
 
                         let _ = self
                             .event_tx
                             .send(AgentStreamEvent::ToolCallFinished {
-                                call_id: tc.id.clone(),
-                                tool_name: tc.function.name.clone(),
+                                call_id: call_id.clone(),
+                                tool_name: tool_name.clone(),
                                 success: false,
                                 duration_ms: 0,
                             })
                             .await;
 
+                        // 将错误结果也作为 tool 消息添加，让模型知道执行失败
                         let error_feedback = format!(
-                            "工具 '{}' 执行失败: {}\n提示: 请检查参数是否正确，或尝试使用其他工具完成目标。",
-                            tc.function.name, err_msg
+                            "工具 '{}' 执行失败: {}\n建议: {}",
+                            tool_name, err_msg, error_class.recovery_hint()
                         );
                         self.messages.push(ChatMessage::tool_result(
-                            &tc.id,
+                            &call_id,
                             error_feedback.clone(),
                         ));
 
+                        // PostToolUse hook（失败也触发）
+                        self.run_post_tool_use(&tool_name, &args, &error_feedback).await;
+
                         // 追加工具结果日志（失败）
                         self.log_entry(LogEntry::ToolResult {
-                            tool_call_id: tc.id.clone(),
-                            tool_name: tc.function.name.clone(),
+                            tool_call_id: call_id.clone(),
+                            tool_name: tool_name.clone(),
                             content: error_feedback,
                             success: false,
                             timestamp: chrono::Utc::now().to_rfc3339(),
                         });
                     }
-                }
-            }
-        }
-
-        // ── 第二阶段：串行执行非安全工具 ──
-        // 串行工具需要独占执行，保留检查点逻辑
-        for tc in &serial_calls {
-            let tool_name = tc.function.name.clone();
-            let call_id = tc.id.clone();
-
-            // 发送工具调用开始事件
-            let _ = self
-                .event_tx
-                .send(AgentStreamEvent::ToolCallStarted {
-                    call_id: call_id.clone(),
-                    tool_name: tool_name.clone(),
-                    arguments: tc.function.arguments.clone(),
-                })
-                .await;
-
-            // 解析工具参数
-            let args: serde_json::Value =
-                serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
-
-            // 注意：检查点创建已移至 ToolExecutor 的 CheckpointCallback 中，
-            // 在写操作前自动创建检查点。这样 SubagentManager 等使用
-            // ToolExecutor 的场景也能受益于自动检查点。
-
-            // 拦截 task 工具调用，委托给 SubagentManager
-            let result = if tool_name == "task" {
-                self.execute_task_tool(&args).await
-            } else if self.executor.registry().get(&tool_name).is_some() {
-                self.executor.execute(&tool_name, &args).await
-            } else {
-                // 尝试 MCP 工具执行
-                self.execute_mcp_tool(&tool_name, &args).await
-            };
-
-            match result {
-                Ok(exec_result) => {
-                    // 发送工具调用完成事件
-                    let _ = self
-                        .event_tx
-                        .send(AgentStreamEvent::ToolCallFinished {
-                            call_id: call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            success: exec_result.success,
-                            duration_ms: exec_result.duration_ms,
-                        })
-                        .await;
-
-                    // 将工具结果作为 tool 角色消息添加到对话历史
-                    let result_content = if exec_result.success {
-                        exec_result.content.unwrap_or_default()
-                    } else {
-                        let error_msg = exec_result.error.unwrap_or_else(|| "未知错误".to_string());
-
-                        // edit_file 失败时自动重试：读取最新文件内容，帮助模型基于最新内容重新编辑
-                        if tool_name == "edit_file" {
-                            let file_path = args.get("path")
-                                .or_else(|| args.get("file_path"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-
-                            let read_result = self.executor.execute("read_file", &serde_json::json!({
-                                "path": file_path
-                            })).await;
-
-                            match read_result {
-                                Ok(read_exec) if read_exec.success => {
-                                    let latest_content = read_exec.content.unwrap_or_default();
-                                    // 截断过长的文件内容，避免上下文爆炸
-                                    let truncated = if latest_content.len() > 8000 {
-                                        format!("{}...(已截断，共 {} 字符)", &latest_content[..8000], latest_content.len())
-                                    } else {
-                                        latest_content
-                                    };
-                                    format!(
-                                        "编辑失败: {}\n\n已自动读取最新文件内容:\n{}\n\n请基于此内容重新编辑。",
-                                        error_msg, truncated
-                                    )
-                                }
-                                _ => {
-                                    format!(
-                                        "编辑失败: {}\n提示: 请先使用 read_file 读取文件最新内容，然后重新编辑。",
-                                        error_msg
-                                    )
-                                }
-                            }
-                        } else {
-                            format!(
-                                "工具执行失败: {}",
-                                error_msg
-                            )
-                        }
-                    };
-                    self.messages
-                        .push(ChatMessage::tool_result(&call_id, &result_content));
-
-                    // 追加工具结果日志
-                    self.log_entry(LogEntry::ToolResult {
-                        tool_call_id: call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        content: result_content.clone(),
-                        success: exec_result.success,
-                        timestamp: chrono::Utc::now().to_rfc3339(),
-                    });
-                }
-                Err(e) => {
-                    // 工具执行出错，添加结构化反馈帮助模型修正
-                    let err_msg = format!("{}", e);
-                    warn!("工具 '{}' 执行失败: {}", tool_name, err_msg);
-
-                    let _ = self
-                        .event_tx
-                        .send(AgentStreamEvent::ToolCallFinished {
-                            call_id: call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            success: false,
-                            duration_ms: 0,
-                        })
-                        .await;
-
-                    // 将错误结果也作为 tool 消息添加，让模型知道执行失败
-                    let error_feedback = format!(
-                        "工具 '{}' 执行失败: {}\n提示: 请检查参数是否正确，或尝试使用其他工具完成目标。",
-                        tool_name, err_msg
-                    );
-                    self.messages.push(ChatMessage::tool_result(
-                        &call_id,
-                        error_feedback.clone(),
-                    ));
-
-                    // 追加工具结果日志（失败）
-                    self.log_entry(LogEntry::ToolResult {
-                        tool_call_id: call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        content: error_feedback,
-                        success: false,
-                        timestamp: chrono::Utc::now().to_rfc3339(),
-                    });
                 }
             }
         }
@@ -3005,6 +3678,21 @@ impl AgentLoop {
     /// 先尝试 LLM 摘要压缩（语义保留更好），失败时降级到规则压缩。
     async fn step_compact(&mut self) -> CoreResult<()> {
         debug!("步骤: 压缩上下文");
+
+        // PreCompact hook：在压缩开始前触发，允许插件观察或记录
+        if let Some(ref hook_manager) = self.state.hook_manager {
+            let context = HookContext {
+                event: HookEvent::PreCompact,
+                tool_name: None,
+                tool_args: None,
+                tool_result: None,
+                user_input: None,
+                session_id: None,
+                file_path: None,
+            };
+            let hm = hook_manager.read().await;
+            hm.execute_hooks(HookEvent::PreCompact, &context).await;
+        }
 
         // 递增连续压缩计数器
         self.state.consecutive_compactions += 1;
@@ -3141,7 +3829,7 @@ impl AgentLoop {
                     .next()
                     .ok_or_else(|| CoreError::ModelError("模型返回空响应".to_string()))?;
 
-                let content = choice.message.content;
+                let content = choice.message.content.as_text();
                 let tool_calls = choice.message.tool_calls.unwrap_or_default();
                 let usage = Some(response.usage);
 
@@ -3199,7 +3887,7 @@ impl AgentLoop {
             .next()
             .ok_or_else(|| CoreError::ModelError("模型返回空响应".to_string()))?;
 
-        let content = choice.message.content;
+        let content = choice.message.content.as_text();
         let tool_calls = choice.message.tool_calls.unwrap_or_default();
         let usage = Some(response.usage);
 
@@ -3314,7 +4002,7 @@ impl AgentLoop {
             .iter()
             .rev()
             .find(|m| m.role == "assistant")
-            .map(|m| m.content.clone())
+            .map(|m| m.content.as_text())
             .unwrap_or_default()
     }
 
@@ -3376,6 +4064,7 @@ impl AgentLoop {
                 ]),
                 model_selection: auto_model_selection,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
             },
             "plan" => SubagentConfig {
                 agent_type: SubagentType::Plan,
@@ -3392,6 +4081,7 @@ impl AgentLoop {
                 ]),
                 model_selection: auto_model_selection,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
             },
             _ => SubagentConfig {
                 agent_type: SubagentType::General,
@@ -3404,6 +4094,7 @@ impl AgentLoop {
                 allowed_tools: None,
                 model_selection: auto_model_selection,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
             },
         };
 
@@ -3665,9 +4356,38 @@ impl AgentLoop {
         }
     }
 
+    /// 当断路器处于 Open 状态时，拒绝单个工具调用并记录失败反馈
+    async fn reject_tool_call_circuit_open(&mut self, tc: &ToolCall) {
+        warn!("断路器处于 Open 状态，拒绝执行工具: {}", tc.function.name);
+        let error_msg = "断路器处于 Open 状态，请稍后重试".to_string();
+
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::ToolCallFinished {
+                call_id: tc.id.clone(),
+                tool_name: tc.function.name.clone(),
+                success: false,
+                duration_ms: 0,
+            })
+            .await;
+
+        let error_feedback = format!("工具执行失败: {}", error_msg);
+        self.messages.push(ChatMessage::tool_result(&tc.id, &error_feedback));
+
+        self.log_entry(LogEntry::ToolResult {
+            tool_call_id: tc.id.clone(),
+            tool_name: tc.function.name.clone(),
+            content: error_feedback,
+            success: false,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        });
+    }
+
     /// 重置 Agent 到初始状态
     fn reset(&mut self) {
         info!("重置 Agent Loop");
+        let mut circuit_breaker = std::mem::take(&mut self.state.circuit_breaker);
+        circuit_breaker.reset();
         self.state = AgentLoopState {
             state: AgentState::Idle,
             iteration: 0,
@@ -3675,6 +4395,12 @@ impl AgentLoop {
             error_message: None,
             waiting_for_user: true,
             consecutive_compactions: 0,
+            recent_tool_signatures: Vec::new(),
+            loop_detection_threshold: 3,
+            failed_approaches: Vec::new(),
+            loop_detection_count: 0,
+            circuit_breaker,
+            hook_manager: self.state.hook_manager.clone(),
         };
     }
 }
@@ -4037,6 +4763,18 @@ mod tests {
         assert_eq!(agent.state(), AgentState::Idle);
         assert_eq!(agent.iteration(), 0);
         assert!(agent.is_waiting_for_user());
+    }
+
+    /// 测试策略提示生成
+    #[test]
+    fn test_strategy_hint_generation() {
+        let failed = vec![
+            "edit_file 失败: 未找到匹配内容".to_string(),
+            "write_file 失败: 权限不足".to_string(),
+        ];
+        let hint = generate_strategy_hint(&failed);
+        assert!(hint.contains("策略调整"));
+        assert!(hint.contains("edit_file"));
     }
 
     /// 测试正常的状态转换流程：Idle → BuildingPrompt → Inferring → Deciding → Responding
@@ -4534,5 +5272,144 @@ mod tests {
         assert_eq!(result.suggestions.len(), 1);
         assert_eq!(result.suggestions[0].suggestion_type, "简化");
         assert_eq!(result.lines_savable, 15);
+    }
+
+    // ── ToolErrorClass 错误分类测试 ──
+
+    #[test]
+    fn test_error_classification_file_not_found() {
+        assert_eq!(
+            ToolErrorClass::from_error_message("File not found: test.txt"),
+            ToolErrorClass::FileNotFound
+        );
+        assert_eq!(
+            ToolErrorClass::from_error_message("文件不存在: test.txt"),
+            ToolErrorClass::FileNotFound
+        );
+        assert_eq!(
+            ToolErrorClass::from_error_message("No such file or directory"),
+            ToolErrorClass::FileNotFound
+        );
+    }
+
+    #[test]
+    fn test_error_classification_permission() {
+        assert_eq!(
+            ToolErrorClass::from_error_message("Permission denied"),
+            ToolErrorClass::PermissionDenied
+        );
+        assert_eq!(
+            ToolErrorClass::from_error_message("权限不足"),
+            ToolErrorClass::PermissionDenied
+        );
+        assert_eq!(
+            ToolErrorClass::from_error_message("Access denied"),
+            ToolErrorClass::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn test_error_classification_timeout() {
+        assert_eq!(
+            ToolErrorClass::from_error_message("Operation timed out"),
+            ToolErrorClass::Timeout
+        );
+        assert_eq!(
+            ToolErrorClass::from_error_message("超时"),
+            ToolErrorClass::Timeout
+        );
+    }
+
+    #[test]
+    fn test_error_classification_network() {
+        assert_eq!(
+            ToolErrorClass::from_error_message("Network error occurred"),
+            ToolErrorClass::NetworkError
+        );
+        assert_eq!(
+            ToolErrorClass::from_error_message("Connection refused"),
+            ToolErrorClass::NetworkError
+        );
+    }
+
+    #[test]
+    fn test_error_classification_rate_limited() {
+        assert_eq!(
+            ToolErrorClass::from_error_message("Rate limit exceeded"),
+            ToolErrorClass::RateLimited
+        );
+        assert_eq!(
+            ToolErrorClass::from_error_message("Too many requests (429)"),
+            ToolErrorClass::RateLimited
+        );
+    }
+
+    #[test]
+    fn test_error_classification_invalid_arguments() {
+        assert_eq!(
+            ToolErrorClass::from_error_message("Invalid argument: path"),
+            ToolErrorClass::InvalidArguments
+        );
+        assert_eq!(
+            ToolErrorClass::from_error_message("参数无效"),
+            ToolErrorClass::InvalidArguments
+        );
+    }
+
+    #[test]
+    fn test_error_classification_tool_not_found() {
+        assert_eq!(
+            ToolErrorClass::from_error_message("Tool not found: unknown_tool"),
+            ToolErrorClass::ToolNotFound
+        );
+        assert_eq!(
+            ToolErrorClass::from_error_message("工具不存在"),
+            ToolErrorClass::ToolNotFound
+        );
+    }
+
+    #[test]
+    fn test_error_classification_should_retry() {
+        assert!(ToolErrorClass::Timeout.should_retry());
+        assert!(ToolErrorClass::NetworkError.should_retry());
+        assert!(ToolErrorClass::RateLimited.should_retry());
+        assert!(ToolErrorClass::Transient.should_retry());
+        assert!(!ToolErrorClass::FileNotFound.should_retry());
+        assert!(!ToolErrorClass::PermissionDenied.should_retry());
+        assert!(!ToolErrorClass::InvalidArguments.should_retry());
+        assert!(!ToolErrorClass::ToolNotFound.should_retry());
+        assert!(!ToolErrorClass::Persistent.should_retry());
+        assert!(!ToolErrorClass::Unknown.should_retry());
+    }
+
+    #[test]
+    fn test_error_classification_needs_strategy_change() {
+        assert!(ToolErrorClass::FileNotFound.needs_strategy_change());
+        assert!(ToolErrorClass::PermissionDenied.needs_strategy_change());
+        assert!(ToolErrorClass::InvalidArguments.needs_strategy_change());
+        assert!(ToolErrorClass::ToolNotFound.needs_strategy_change());
+        assert!(ToolErrorClass::Persistent.needs_strategy_change());
+        assert!(!ToolErrorClass::Timeout.needs_strategy_change());
+        assert!(!ToolErrorClass::NetworkError.needs_strategy_change());
+        assert!(!ToolErrorClass::RateLimited.needs_strategy_change());
+        assert!(!ToolErrorClass::Transient.needs_strategy_change());
+        assert!(!ToolErrorClass::Unknown.needs_strategy_change());
+    }
+
+    #[test]
+    fn test_error_classification_recovery_hint() {
+        assert!(ToolErrorClass::FileNotFound.recovery_hint().contains("文件不存在"));
+        assert!(ToolErrorClass::PermissionDenied.recovery_hint().contains("权限"));
+        assert!(ToolErrorClass::Timeout.recovery_hint().contains("超时"));
+        assert!(ToolErrorClass::NetworkError.recovery_hint().contains("网络"));
+        assert!(!ToolErrorClass::Unknown.recovery_hint().is_empty());
+    }
+
+    #[test]
+    fn test_error_classification_unknown() {
+        assert_eq!(
+            ToolErrorClass::from_error_message("一些无法分类的奇怪错误"),
+            ToolErrorClass::Unknown
+        );
     }
 }

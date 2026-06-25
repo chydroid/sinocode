@@ -216,7 +216,7 @@ impl App {
             .registry()
             .all()
             .iter()
-            .map(|t| tool_to_definition(t))
+            .map(tool_to_definition)
             .collect();
 
         Self {
@@ -879,7 +879,7 @@ async fn try_non_stream_inference(
         .next()
         .ok_or_else(|| anyhow::anyhow!("模型返回空响应"))?;
 
-    Ok((choice.message.content, choice.message.tool_calls.unwrap_or_default()))
+    Ok((choice.message.content.as_text(), choice.message.tool_calls.unwrap_or_default()))
 }
 
 // =============================================================================
@@ -1007,9 +1007,9 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
                     ),
                     Span::raw(" "),
                 ]));
-                for text_line in msg.content.lines() {
+                for text_line in msg.content.as_text().lines() {
                     lines.push(Line::from(Span::styled(
-                        text_line,
+                        text_line.to_owned(),
                         Style::default().fg(Color::Green),
                     )));
                 }
@@ -1029,7 +1029,7 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
                 ]));
                 // 简单 Markdown 渲染：代码块高亮
                 let mut in_code_block = false;
-                for text_line in msg.content.lines() {
+                for text_line in msg.content.as_text().lines() {
                     if text_line.starts_with("```") {
                         in_code_block = !in_code_block;
                         if in_code_block {
@@ -1054,7 +1054,7 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
                         )));
                     } else {
                         lines.push(Line::from(Span::styled(
-                            text_line,
+                            text_line.to_owned(),
                             Style::default().fg(Color::White),
                         )));
                     }
@@ -1072,9 +1072,9 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
                     ),
                     Span::raw(" "),
                 ]));
-                for text_line in msg.content.lines() {
+                for text_line in msg.content.as_text().lines() {
                     lines.push(Line::from(Span::styled(
-                        text_line,
+                        text_line.to_owned(),
                         Style::default().fg(Color::DarkGray),
                     )));
                 }

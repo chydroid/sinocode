@@ -306,6 +306,9 @@ impl PluginCompatLayer {
     }
 
     /// 从单个 Skill 目录加载 Skill
+    ///
+    /// 按需加载模式：只解析 YAML front matter 获取元数据，
+    /// 不读取 SKILL.md 正文内容。完整内容通过 `PluginRuntime::load_skill_content` 按需加载。
     async fn load_single_skill(&self, skill_dir: &Path) -> Option<Skill> {
         let skill_md = skill_dir.join("SKILL.md");
         if !skill_md.exists() {
@@ -313,6 +316,7 @@ impl PluginCompatLayer {
             return None;
         }
 
+        // 读取 SKILL.md 内容以解析 front matter（仅用于元数据提取，不保留正文）
         let content = tokio::fs::read_to_string(&skill_md).await.ok()?;
         let skill_name = skill_dir
             .file_name()
@@ -320,8 +324,8 @@ impl PluginCompatLayer {
             .unwrap_or("unknown")
             .to_string();
 
-        // 尝试从 SKILL.md 内容解析元数据
-        let metadata = self.parse_skill_metadata(&skill_name, &content);
+        // 解析元数据，记录 SKILL.md 文件路径用于按需加载
+        let metadata = self.parse_skill_metadata(&skill_name, &content, skill_md.clone());
 
         // 收集支持文件和脚本
         let mut supporting_files = Vec::new();
@@ -363,20 +367,25 @@ impl PluginCompatLayer {
             }
         }
 
-        debug!("加载 Skill: {}", skill_name);
+        debug!("加载 Skill 元数据: {} (路径: {:?})", skill_name, metadata.file_path);
         Some(Skill {
             metadata,
-            content,
+            // 按需加载：初始加载时不读取正文内容，留空待按需加载
+            content: String::new(),
             supporting_files,
             scripts,
         })
     }
 
     /// 从 SKILL.md 内容解析元数据
-    fn parse_skill_metadata(&self, name: &str, content: &str) -> SkillMetadata {
+    ///
+    /// `file_path` 为 SKILL.md 的完整路径，记录到 metadata 中用于按需加载完整内容。
+    fn parse_skill_metadata(&self, name: &str, content: &str, file_path: PathBuf) -> SkillMetadata {
         // 尝试从 YAML front matter 解析元数据
         if let Some(front_matter) = self.extract_yaml_front_matter(content) {
-            if let Ok(meta) = serde_yaml::from_str::<SkillMetadata>(&front_matter) {
+            if let Ok(mut meta) = serde_yaml::from_str::<SkillMetadata>(&front_matter) {
+                // file_path 被 #[serde(skip)] 跳过，需要手动设置
+                meta.file_path = file_path;
                 return meta;
             }
         }
@@ -392,10 +401,8 @@ impl PluginCompatLayer {
         SkillMetadata {
             name: name.to_string(),
             description,
-            version: "1.0.0".to_string(),
-            disable_model_invocation: false,
-            tags: Vec::new(),
-            author: None,
+            file_path,
+            ..Default::default()
         }
     }
 
@@ -652,7 +659,60 @@ impl PluginCompatLayer {
         // 将 .claude/ 的内容合并到 .cncoder/ 中（.cncoder/ 优先）
         result.merge(claude_plugin);
 
+        // 加载全局 hooks（~/.cncoder/hooks/hooks.json），项目级 hooks 覆盖同名全局 hooks
+        let global_hooks = self.load_global_hooks().await?;
+        if !global_hooks.is_empty() {
+            let project_hook_names: std::collections::HashSet<&str> =
+                result.hooks.iter().map(|h| h.name.as_str()).collect();
+            let mut merged = global_hooks;
+            merged.retain(|h| !project_hook_names.contains(h.name.as_str()));
+            if !merged.is_empty() {
+                debug!("合并 {} 个全局 Hooks（项目级覆盖同名）", merged.len());
+                result.hooks.extend(merged);
+            }
+        }
+
         Ok(result)
+    }
+
+    /// 加载全局 Hooks（~/.cncoder/hooks/hooks.json）
+    ///
+    /// 全局 Hooks 对所有项目生效，项目级同名 Hooks 会覆盖全局 Hooks。
+    async fn load_global_hooks(&self) -> PluginResult<Vec<Hook>> {
+        let home_dir = match dirs::home_dir() {
+            Some(dir) => dir,
+            None => {
+                debug!("无法获取用户主目录，跳过全局 Hooks 加载");
+                return Ok(Vec::new());
+            }
+        };
+
+        let global_hooks_path = home_dir.join(".cncoder").join("hooks").join("hooks.json");
+        if !global_hooks_path.exists() {
+            debug!("全局 Hooks 文件不存在: {:?}", global_hooks_path);
+            return Ok(Vec::new());
+        }
+
+        debug!("加载全局 Hooks: {:?}", global_hooks_path);
+        let content = tokio::fs::read_to_string(&global_hooks_path).await?;
+        let hooks_file: HooksFile = serde_json::from_str(&content).map_err(|e| {
+            PluginError::HookParseFailed {
+                reason: format!("解析全局 hooks.json 失败: {}", e),
+            }
+        })?;
+
+        let mut hooks = Vec::new();
+        for entry in hooks_file.hooks {
+            match self.parse_hook_entry(entry) {
+                Ok(hook) => hooks.push(hook),
+                Err(e) => {
+                    warn!("跳过无效全局 Hook: {}", e);
+                }
+            }
+        }
+
+        debug!("加载 {} 个全局 Hooks", hooks.len());
+        Ok(hooks)
     }
 }
 

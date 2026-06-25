@@ -14,6 +14,7 @@
 
 pub mod agent;
 pub mod checkpoint;
+pub mod circuit_breaker;
 pub mod config;
 pub mod context;
 pub mod dreaming;
@@ -36,7 +37,7 @@ pub use checkpoint::{
     Checkpoint, CheckpointCallbackWrapper, CheckpointManager, CheckpointMeta, CheckpointTrigger, FileSnapshot, RewindResult,
 };
 pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig, ServerConfig};
-pub use context::{CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget, load_project_instructions};
+pub use context::{CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget, generate_init_instructions, load_project_instructions, load_project_instructions_with_cwd};
 pub use convert::{tool_to_definition, mcp_tool_to_definition};
 pub use dreaming::{DreamingConfig, DreamingEngine, DreamMemory, PatternType};
 pub use error::CoreError;

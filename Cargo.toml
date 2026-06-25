@@ -89,6 +89,9 @@ tempfile = "3"
 # ── 目录路径 ──
 dirs = "5"
 
+# ── Diff 计算 ──
+similar = { version = "2", features = ["text"] }
+
 # ── 内部 crate 依赖 ──
 cncoder-core = { path = "crates/cncoder-core" }
 cncoder-models = { path = "crates/cncoder-models" }

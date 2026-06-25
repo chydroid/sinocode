@@ -40,3 +40,15 @@ rs_*.txt
 rustc_ver*.txt
 rustup_*.txt
 test_*.txt
+
+# Build logs and temp files
+cargo_build_log.txt
+clippy_output.txt
+npm_build_log.txt
+plan_doc_text.txt
+tauri_build_log*.txt
+tauri_verbose_log.txt
+tauri_final_build.txt
+
+# Release binaries
+release/

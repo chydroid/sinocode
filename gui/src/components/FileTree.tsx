@@ -1,5 +1,7 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+import { toast } from "./Toast";
 import {
   FiFolder,
   FiFile,
@@ -50,6 +52,7 @@ interface ContextMenuItem {
 export default function FileTree() {
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
+  const [dirChildren, setDirChildren] = useState<Map<string, FileEntry[]>>(new Map());
   const [rootPath, setRootPath] = useState<string>("");
 
   // 右键菜单
@@ -83,7 +86,8 @@ export default function FileTree() {
   };
 
   // 切换目录展开/折叠
-  const toggleDir = (path: string) => {
+  const toggleDir = async (path: string) => {
+    const isExpanded = expandedDirs.has(path);
     setExpandedDirs((prev) => {
       const next = new Set(prev);
       if (next.has(path)) {
@@ -93,6 +97,19 @@ export default function FileTree() {
       }
       return next;
     });
+    // 展开时加载子目录内容
+    if (!isExpanded && !dirChildren.has(path)) {
+      try {
+        const entries = await invoke<FileEntry[]>("list_files", { path });
+        setDirChildren((prev) => {
+          const next = new Map(prev);
+          next.set(path, entries);
+          return next;
+        });
+      } catch (e) {
+        console.error("加载子目录失败:", e);
+      }
+    }
   };
 
   // 右键菜单
@@ -131,6 +148,12 @@ export default function FileTree() {
         await invoke("create_dir", { path: fullPath });
       }
       loadFiles(rootPath);
+      // 刷新父目录的子目录缓存
+      setDirChildren(prev => {
+        const next = new Map(prev);
+        next.delete(newItemDialog.parentPath);
+        return next;
+      });
     } catch (e) {
       console.error("创建失败:", e);
     }
@@ -143,6 +166,25 @@ export default function FileTree() {
     try {
       await invoke("delete_file", { path });
       loadFiles(rootPath);
+      // 刷新所有已展开目录的缓存（删除可能影响多层目录）
+      setDirChildren(prev => {
+        const next = new Map(prev);
+        next.clear();
+        return next;
+      });
+      // 重新加载已展开的目录
+      for (const dir of expandedDirs) {
+        try {
+          const entries = await invoke<FileEntry[]>("list_files", { path: dir });
+          setDirChildren(prev => {
+            const next = new Map(prev);
+            next.set(dir, entries);
+            return next;
+          });
+        } catch (e) {
+          console.error("刷新目录失败:", e);
+        }
+      }
     } catch (e) {
       console.error("删除失败:", e);
     }
@@ -151,12 +193,18 @@ export default function FileTree() {
   // 打开项目文件夹
   const handleOpenFolder = async () => {
     try {
-      const selected = await invoke<string>("open_folder_dialog");
-      if (selected) {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "选择项目文件夹",
+      });
+      if (selected && typeof selected === "string") {
         setRootPath(selected);
       }
     } catch (e) {
-      console.error("打开文件夹失败:", e);
+      const message = `打开文件夹失败: ${e}`;
+      console.error(message);
+      toast("error", message, 5000);
     }
   };
 
@@ -199,9 +247,9 @@ export default function FileTree() {
           <span className="truncate ml-1 text-text">{entry.name}</span>
         </div>
         {/* 递归渲染子目录 */}
-        {entry.is_dir && isExpanded && entry.children && (
+        {entry.is_dir && isExpanded && dirChildren.has(entry.path) && (
           <div>
-            {entry.children.map((child) => renderNode(child, depth + 1))}
+            {dirChildren.get(entry.path)!.map((child) => renderNode(child, depth + 1))}
           </div>
         )}
       </div>

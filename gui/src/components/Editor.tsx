@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import Editor, { OnMount, Monaco } from "@monaco-editor/react";
+import Editor, { DiffEditor, OnMount, Monaco } from "@monaco-editor/react";
 import { invoke } from "@tauri-apps/api/core";
-import { FiX, FiCircle, FiCode } from "react-icons/fi";
+import { listen } from "@tauri-apps/api/event";
+import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo } from "react-icons/fi";
 import { useInlineCompletion } from "../hooks/useInlineCompletion";
 import { useTheme } from "../hooks/useTheme";
 
@@ -12,6 +13,8 @@ interface Tab {
   content: string;
   originalContent: string;
   language: string;
+  diffOriginalContent?: string;  // AI 修改前的原始内容（用于 diff 预览）
+  isDiffMode?: boolean;          // 是否处于 diff 模式
 }
 
 // 根据文件扩展名推断语言
@@ -75,9 +78,22 @@ export default function EditorPanel() {
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
   const monacoRef = useRef<Monaco | null>(null);
   const providerRef = useRef<ReturnType<Monaco["languages"]["registerInlineCompletionsProvider"]> | null>(null);
-  const { requestCompletion, dismissCompletion } =
+  // 跟踪待处理的 diff 操作：call_id -> { filePath, originalContent }
+  const pendingDiffs = useRef<Map<string, { filePath: string; originalContent: string }>>(new Map());
+  // 使用 ref 持有最新 tabs，避免事件监听器频繁重建
+  const tabsRef = useRef<Tab[]>([]);
+  const activeTabRef = useRef<string | null>(null);
+  const { requestCompletionDirect, dismissCompletion } =
     useInlineCompletion();
   const { isDark, isHighContrast } = useTheme();
+
+  // 同步 tabsRef 和 activeTabRef
+  useEffect(() => {
+    tabsRef.current = tabs;
+  }, [tabs]);
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
 
   // 注册内联补全 Provider
   const registerInlineCompletionProvider = useCallback(
@@ -110,11 +126,11 @@ export default function EditorPanel() {
             }
 
             // 获取当前活动标签页信息
-            const currentTab = tabs.find((t) => t.path === activeTab);
+            const currentTab = tabsRef.current.find((t) => t.path === activeTabRef.current);
             if (!currentTab) return { items: [] };
 
-            // 请求补全
-            await requestCompletion(
+            // 直接请求补全并获取结果
+            const completion = await requestCompletionDirect(
               currentTab.path,
               model.getValue(),
               lineNumber - 1, // Monaco 行号从 1 开始，转为 0 开始
@@ -122,18 +138,26 @@ export default function EditorPanel() {
               currentTab.language
             );
 
-            if (token.isCancellationRequested) {
+            if (token.isCancellationRequested || !completion) {
               return { items: [] };
             }
 
-            // requestCompletion 是防抖函数，不直接返回结果
-            // 补全结果通过 lastCompletion 状态获取
-            return { items: [] };
+            return {
+              items: [{
+                insertText: completion,
+                range: {
+                  startLineNumber: lineNumber,
+                  endLineNumber: lineNumber,
+                  startColumn: column,
+                  endColumn: column,
+                },
+              }],
+            };
           },
           freeInlineCompletions: () => {},
         });
     },
-    [tabs, activeTab, requestCompletion]
+    [requestCompletionDirect]
   );
 
   // 监听打开文件事件
@@ -141,7 +165,7 @@ export default function EditorPanel() {
     const handleOpenFile = async (e: Event) => {
       const path = (e as CustomEvent).detail as string;
       // 检查是否已打开
-      const existing = tabs.find((t) => t.path === path);
+      const existing = tabsRef.current.find((t) => t.path === path);
       if (existing) {
         setActiveTab(path);
         return;
@@ -167,12 +191,103 @@ export default function EditorPanel() {
 
     window.addEventListener("open-file", handleOpenFile);
     return () => window.removeEventListener("open-file", handleOpenFile);
-  }, [tabs]);
+  }, []);
+
+  // 监听 Agent 工具调用事件，自动进入 diff 模式
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let mounted = true;
+
+    const setupListener = async () => {
+      unlisten = await listen<{ event_type: string; data: any }>(
+        "agent-event",
+        async (event) => {
+          const { event_type, data } = event.payload;
+
+          // 工具调用开始：记录文件路径和当前内容
+          if (event_type === "tool_call_started") {
+            const toolName = data?.tool_name;
+            if (toolName === "write_file" || toolName === "edit_file") {
+              const callId = data?.call_id;
+              const args = data?.arguments;
+              const filePath =
+                typeof args === "string"
+                  ? (() => {
+                      try {
+                        return JSON.parse(args)?.file_path || JSON.parse(args)?.path;
+                      } catch {
+                        return undefined;
+                      }
+                    })()
+                  : args?.file_path || args?.path;
+              if (callId && filePath) {
+                // 查找已打开的标签，保存当前内容作为 diff 原始内容
+                const existingTab = tabsRef.current.find((t) => t.path === filePath);
+                if (existingTab) {
+                  pendingDiffs.current.set(callId, {
+                    filePath,
+                    originalContent: existingTab.content,
+                  });
+                }
+              }
+            }
+          }
+
+          // 工具调用结束：进入 diff 模式
+          if (event_type === "tool_call_finished") {
+            const callId = data?.call_id;
+            const toolName = data?.tool_name;
+            if (callId && (toolName === "write_file" || toolName === "edit_file")) {
+              const pending = pendingDiffs.current.get(callId);
+              if (pending) {
+                pendingDiffs.current.delete(callId);
+                try {
+                  // 从磁盘读取修改后的内容
+                  const newContent = await invoke<string>("read_file", {
+                    path: pending.filePath,
+                  });
+                  setTabs((prev) =>
+                    prev.map((tab) =>
+                      tab.path === pending.filePath
+                        ? {
+                            ...tab,
+                            content: newContent,
+                            diffOriginalContent: pending.originalContent,
+                            isDiffMode: true,
+                          }
+                        : tab
+                    )
+                  );
+                  setActiveTab(pending.filePath);
+                } catch (e) {
+                  console.error("读取修改后文件失败:", e);
+                }
+              }
+            }
+          }
+        }
+      );
+    };
+
+    setupListener().then(() => {
+      if (!mounted && unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+    }).catch((err) => {
+      console.error("Failed to listen agent events in Editor:", err);
+    });
+
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, []);
 
   // 当活动标签页切换时，重新注册补全 Provider
   useEffect(() => {
     if (!monacoRef.current || !activeTab) return;
-    const currentTab = tabs.find((t) => t.path === activeTab);
+    const currentTab = tabsRef.current.find((t) => t.path === activeTab);
     if (currentTab) {
       registerInlineCompletionProvider(monacoRef.current, currentTab.language);
     }
@@ -181,30 +296,31 @@ export default function EditorPanel() {
         providerRef.current.dispose();
       }
     };
-  }, [activeTab, tabs, registerInlineCompletionProvider]);
+  }, [activeTab, registerInlineCompletionProvider]);
 
   // 关闭标签页
   const closeTab = useCallback(
     (path: string, e: React.MouseEvent) => {
       e.stopPropagation();
-      const idx = tabs.findIndex((t) => t.path === path);
-      const newTabs = tabs.filter((t) => t.path !== path);
+      const currentTabs = tabsRef.current;
+      const idx = currentTabs.findIndex((t) => t.path === path);
+      const newTabs = currentTabs.filter((t) => t.path !== path);
       setTabs(newTabs);
       // 如果关闭的是当前活动标签页，切换到相邻标签
-      if (activeTab === path && newTabs.length > 0) {
+      if (activeTabRef.current === path && newTabs.length > 0) {
         const nextIdx = Math.min(idx, newTabs.length - 1);
         setActiveTab(newTabs[nextIdx].path);
       } else if (newTabs.length === 0) {
         setActiveTab(null);
       }
     },
-    [tabs, activeTab]
+    []
   );
 
   // 编辑器内容变更
   const handleEditorChange = useCallback(
     (value: string | undefined) => {
-      if (!activeTab || !value) return;
+      if (!activeTab || value === undefined) return;
       setTabs((prev) =>
         prev.map((t) =>
           t.path === activeTab ? { ...t, content: value } : t
@@ -216,21 +332,21 @@ export default function EditorPanel() {
 
   // 保存文件
   const handleSave = useCallback(async () => {
-    if (!activeTab) return;
-    const currentTab = tabs.find((t) => t.path === activeTab);
+    if (!activeTabRef.current) return;
+    const currentTab = tabsRef.current.find((t) => t.path === activeTabRef.current);
     if (!currentTab) return;
     try {
       await invoke("write_file", { path: currentTab.path, content: currentTab.content });
       // 更新 originalContent 标记为已保存
       setTabs((prev) =>
         prev.map((t) =>
-          t.path === activeTab ? { ...t, originalContent: t.content } : t
+          t.path === activeTabRef.current ? { ...t, originalContent: t.content } : t
         )
       );
     } catch (err) {
       console.error("保存文件失败:", err);
     }
-  }, [activeTab, tabs]);
+  }, []);
 
   // Ctrl+S 保存快捷键
   useEffect(() => {
@@ -243,6 +359,76 @@ export default function EditorPanel() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [handleSave]);
+
+  // 接受 diff：保留修改后的内容，退出 diff 模式并保存
+  const acceptDiff = useCallback(
+    async (path: string) => {
+      setTabs((prev) =>
+        prev.map((tab) =>
+          tab.path === path
+            ? {
+                ...tab,
+                isDiffMode: false,
+                diffOriginalContent: undefined,
+                originalContent: tab.content,
+              }
+            : tab
+        )
+      );
+      // 保存到磁盘（使用 ref 获取最新状态）
+      const tab = tabsRef.current.find((t) => t.path === path);
+      if (tab) {
+        try {
+          await invoke("write_file", { path: tab.path, content: tab.content });
+        } catch (err) {
+          console.error("保存文件失败:", err);
+        }
+      }
+    },
+    []
+  );
+
+  // 拒绝 diff：恢复到修改前的内容，退出 diff 模式
+  const rejectDiff = useCallback(
+    async (path: string) => {
+      const tab = tabsRef.current.find((t) => t.path === path);
+      if (!tab || tab.diffOriginalContent === undefined) return;
+      try {
+        // 恢复原始内容到磁盘
+        await invoke("write_file", {
+          path: tab.path,
+          content: tab.diffOriginalContent,
+        });
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.path === path
+              ? {
+                  ...t,
+                  content: t.diffOriginalContent!,
+                  originalContent: t.diffOriginalContent!,
+                  isDiffMode: false,
+                  diffOriginalContent: undefined,
+                }
+              : t
+          )
+        );
+      } catch (err) {
+        console.error("恢复文件失败:", err);
+      }
+    },
+    []
+  );
+
+  // 关闭 diff 模式（不保存也不恢复，仅退出 diff 视图）
+  const toggleDiffMode = useCallback((path: string) => {
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.path === path
+          ? { ...tab, isDiffMode: false, diffOriginalContent: undefined }
+          : tab
+      )
+    );
+  }, []);
 
   // 编辑器挂载
   const handleEditorMount: OnMount = useCallback(
@@ -260,12 +446,12 @@ export default function EditorPanel() {
       );
 
       // 为当前语言注册补全 Provider
-      const currentTab = tabs.find((t) => t.path === activeTab);
+      const currentTab = tabsRef.current.find((t) => t.path === activeTabRef.current);
       if (currentTab) {
         registerInlineCompletionProvider(monacoInstance, currentTab.language);
       }
     },
-    [tabs, activeTab, registerInlineCompletionProvider, dismissCompletion]
+    [registerInlineCompletionProvider, dismissCompletion]
   );
 
   const currentTab = tabs.find((t) => t.path === activeTab);
@@ -291,7 +477,12 @@ export default function EditorPanel() {
               onClick={() => setActiveTab(tab.path)}
             >
               <span className="truncate max-w-[120px]">{tab.name}</span>
-              {isModified && (
+              {tab.isDiffMode && (
+                <span className="text-2xs px-1 py-0.5 bg-accent/20 text-accent rounded">
+                  diff
+                </span>
+              )}
+              {!tab.isDiffMode && isModified && (
                 <FiCircle className="w-2.5 h-2.5 text-accent flex-shrink-0 fill-current" />
               )}
               <button
@@ -305,10 +496,62 @@ export default function EditorPanel() {
         })}
       </div>
 
+      {/* Diff 操作栏 */}
+      {currentTab?.isDiffMode && (
+        <div className="flex items-center gap-2 px-3 py-1.5 bg-surface-secondary border-b border-border">
+          <span className="text-xs text-accent font-medium">Diff 模式</span>
+          <span className="text-xs text-text-tertiary">— AI 修改了此文件</span>
+          <div className="flex-1" />
+          <button
+            onClick={() => acceptDiff(currentTab.path)}
+            className="flex items-center gap-1 px-2 py-0.5 text-xs bg-success/20 text-success rounded hover:bg-success/30 transition-colors"
+          >
+            <FiCheck className="w-3 h-3" />
+            接受全部
+          </button>
+          <button
+            onClick={() => rejectDiff(currentTab.path)}
+            className="flex items-center gap-1 px-2 py-0.5 text-xs bg-error/20 text-error rounded hover:bg-error/30 transition-colors"
+          >
+            <FiXCircle className="w-3 h-3" />
+            拒绝全部
+          </button>
+          <button
+            onClick={() => toggleDiffMode(currentTab.path)}
+            className="px-2 py-0.5 text-xs bg-surface-hover text-text-secondary rounded hover:bg-surface-active transition-colors"
+          >
+            关闭 Diff
+          </button>
+        </div>
+      )}
+
       {/* 编辑器 */}
       <div className="flex-1">
         {currentTab ? (
-          <Editor
+          currentTab.isDiffMode && currentTab.diffOriginalContent !== undefined ? (
+            <DiffEditor
+              height="100%"
+              original={currentTab.diffOriginalContent}
+              modified={currentTab.content}
+              language={currentTab.language}
+              theme={monacoTheme}
+              options={{
+                readOnly: false,
+                renderSideBySide: true,
+                fontSize: 14,
+                fontFamily: '"JetBrains Mono", "Fira Code", monospace',
+                minimap: { enabled: true },
+                scrollBeyondLastLine: false,
+                wordWrap: "on",
+                automaticLayout: true,
+                padding: { top: 8 },
+                lineNumbers: "on",
+                renderLineHighlight: "line",
+                bracketPairColorization: { enabled: true },
+              }}
+            />
+          ) : (
+            <Editor
             height="100%"
             language={currentTab.language}
             value={currentTab.content}
@@ -332,12 +575,65 @@ export default function EditorPanel() {
               },
             }}
           />
+          )
         ) : (
-          <div className="flex items-center justify-center h-full text-text-tertiary">
-            <div className="text-center">
-              <FiCode className="w-12 h-12 mx-auto mb-4 text-text-tertiary" />
-              <p className="text-lg text-text">CnCoder</p>
-              <p className="text-sm mt-2">打开文件或文件夹开始编码</p>
+          <div className="flex items-center justify-center h-full text-text-tertiary overflow-auto">
+            <div className="text-center max-w-md px-6 py-8">
+              <FiCode className="w-16 h-16 mx-auto mb-6 text-primary" />
+              <h1 className="text-2xl font-bold text-text mb-2">CnCoder</h1>
+              <p className="text-sm text-text-secondary mb-8">中国人的编码神器 - AI 驱动的开发框架</p>
+
+              {/* 快捷键 */}
+              <div className="bg-surface-variant rounded-lg p-4 mb-6 text-left">
+                <h2 className="text-sm font-semibold text-text mb-3 flex items-center gap-2">
+                  <FiZap className="w-4 h-4 text-primary" />
+                  快捷键
+                </h2>
+                <ul className="space-y-2 text-xs text-text-secondary">
+                  <li className="flex justify-between">
+                    <span>文件搜索</span>
+                    <kbd className="px-2 py-0.5 bg-surface rounded text-text">Ctrl+P</kbd>
+                  </li>
+                  <li className="flex justify-between">
+                    <span>内容搜索</span>
+                    <kbd className="px-2 py-0.5 bg-surface rounded text-text">Ctrl+Shift+F</kbd>
+                  </li>
+                  <li className="flex justify-between">
+                    <span>切换文件树</span>
+                    <kbd className="px-2 py-0.5 bg-surface rounded text-text">Ctrl+B</kbd>
+                  </li>
+                  <li className="flex justify-between">
+                    <span>切换终端</span>
+                    <kbd className="px-2 py-0.5 bg-surface rounded text-text">Ctrl+`</kbd>
+                  </li>
+                </ul>
+              </div>
+
+              {/* 快速开始 */}
+              <div className="bg-surface-variant rounded-lg p-4 mb-6 text-left">
+                <h2 className="text-sm font-semibold text-text mb-3 flex items-center gap-2">
+                  <FiInfo className="w-4 h-4 text-primary" />
+                  快速开始
+                </h2>
+                <ul className="space-y-2 text-xs text-text-secondary">
+                  <li className="flex items-start gap-2">
+                    <FiFolder className="w-3.5 h-3.5 mt-0.5 flex-shrink-0 text-text-tertiary" />
+                    <span>从左侧文件树点击文件打开</span>
+                  </li>
+                  <li className="flex items-start gap-2">
+                    <FiSearch className="w-3.5 h-3.5 mt-0.5 flex-shrink-0 text-text-tertiary" />
+                    <span>使用 Ctrl+P 快速搜索并打开文件</span>
+                  </li>
+                  <li className="flex items-start gap-2">
+                    <FiTerminal className="w-3.5 h-3.5 mt-0.5 flex-shrink-0 text-text-tertiary" />
+                    <span>拖放文件到窗口直接打开</span>
+                  </li>
+                </ul>
+              </div>
+
+              <p className="text-xs text-text-tertiary">
+                打开文件或文件夹开始编码
+              </p>
             </div>
           </div>
         )}

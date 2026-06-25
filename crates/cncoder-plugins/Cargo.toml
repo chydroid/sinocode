@@ -24,6 +24,9 @@ anyhow = { workspace = true }
 # 日志
 tracing = { workspace = true }
 
+# 目录路径
+dirs = { workspace = true }
+
 # 内部依赖
 cncoder-tools = { workspace = true }
 cncoder-sandbox = { workspace = true }

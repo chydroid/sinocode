@@ -12,8 +12,9 @@ use crate::commands::SlashCommand;
 use crate::compat::{ClaudeCodePlugin, PluginCompatLayer, RuleFile};
 use crate::error::{PluginError, PluginResult};
 use crate::hooks::{HookContext, HookEvent, HookManager, HookResult};
-use crate::skills::Skill;
+use crate::skills::{Skill, SkillContent, SkillMetadata};
 use crate::subagents::SubagentConfig;
+use cncoder_tools::types::{SkillLoader, SkillLoadedContent, SkillMetadataInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -304,10 +305,117 @@ impl PluginRuntime {
         None
     }
 
+    /// 列出所有 Skill 的元数据（用于 Prompt 注入和 load_skill 工具）
+    ///
+    /// 返回轻量级的元数据列表，不包含 SKILL.md 正文内容。
+    /// 模型通过此列表了解可用 Skill，并通过 `load_skill` 工具按需加载完整内容。
+    pub fn list_skill_metadata(&self) -> Vec<&SkillMetadata> {
+        self.plugin
+            .skills
+            .iter()
+            .map(|s| &s.metadata)
+            .collect()
+    }
+
+    /// 按需加载 Skill 的完整内容
+    ///
+    /// 根据 Skill 名称，从 SKILL.md 文件读取完整内容（front matter + 正文）。
+    /// 用于实现 Progressive Disclosure：元数据常驻上下文，完整内容按需加载。
+    pub fn load_skill_content(&self, skill_name: &str) -> PluginResult<SkillContent> {
+        let skill = self
+            .plugin
+            .skills
+            .iter()
+            .find(|s| s.metadata.name == skill_name)
+            .ok_or_else(|| PluginError::Other(format!("未找到 Skill: {}", skill_name)))?;
+
+        // 如果 file_path 为空（如测试中直接构造的 Skill），返回错误
+        if skill.metadata.file_path.as_os_str().is_empty() {
+            return Err(PluginError::Other(format!(
+                "Skill '{}' 未记录 SKILL.md 文件路径，无法按需加载（可能是直接构造的 Skill）",
+                skill_name
+            )));
+        }
+
+        SkillContent::load(&skill.metadata).map_err(|e| {
+            PluginError::Other(format!(
+                "加载 Skill '{}' 内容失败: {}",
+                skill_name, e
+            ))
+        })
+    }
+
+    /// 根据用户输入匹配多个 Skill（用于 Skill 推荐）
+    ///
+    /// 返回所有可能匹配的 Skill 元数据列表，按匹配优先级排序：
+    /// 1. 名称精确匹配（最高优先级）
+    /// 2. 触发词匹配
+    /// 3. 标签匹配
+    /// 4. 描述关键词匹配
+    pub fn match_skills(&self, user_input: &str) -> Vec<&SkillMetadata> {
+        let input_lower = user_input.to_lowercase();
+        let mut matched: Vec<&SkillMetadata> = Vec::new();
+        let mut seen_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+        // 辅助宏：添加未重复的 Skill
+        macro_rules! add_skill {
+            ($meta:expr, $matched:expr, $seen:expr) => {
+                if $seen.insert($meta.name.as_str()) {
+                    $matched.push($meta);
+                }
+            };
+        }
+
+        // 1. 名称精确匹配
+        for skill in &self.plugin.skills {
+            if skill.metadata.name.to_lowercase() == input_lower {
+                add_skill!(&skill.metadata, &mut matched, &mut seen_names);
+            }
+        }
+
+        // 2. 触发词匹配（triggers 字段）
+        for skill in &self.plugin.skills {
+            if skill.metadata.triggers.iter().any(|t| {
+                let t_lower = t.to_lowercase();
+                input_lower.contains(&t_lower) || t_lower.contains(&input_lower)
+            }) {
+                add_skill!(&skill.metadata, &mut matched, &mut seen_names);
+            }
+        }
+
+        // 3. 标签匹配
+        for skill in &self.plugin.skills {
+            if skill
+                .metadata
+                .tags
+                .iter()
+                .any(|tag| tag.to_lowercase() == input_lower)
+            {
+                add_skill!(&skill.metadata, &mut matched, &mut seen_names);
+            }
+        }
+
+        // 4. 描述关键词匹配
+        for skill in &self.plugin.skills {
+            let desc_lower = skill.metadata.description.to_lowercase();
+            if input_lower
+                .split_whitespace()
+                .all(|keyword| desc_lower.contains(keyword))
+            {
+                add_skill!(&skill.metadata, &mut matched, &mut seen_names);
+            }
+        }
+
+        matched
+    }
+
     /// 执行 Skill
     ///
     /// 当 `disable_model_invocation=true` 时，执行脚本并返回结果；
     /// 否则将 SKILL.md 内容作为指令注入到 Prompt 中供模型使用。
+    ///
+    /// 按需加载：如果 `skill.content` 为空且 `file_path` 已记录，
+    /// 会自动从 SKILL.md 加载完整内容。
     pub async fn execute_skill(
         &self,
         skill_name: &str,
@@ -335,12 +443,20 @@ impl PluginRuntime {
             // 没有脚本，继续走默认逻辑（将 SKILL.md 内容注入 Prompt）
         }
 
+        // 按需加载 SKILL.md 内容：如果 content 为空且 file_path 已记录，从文件加载
+        let skill_content = if skill.content.is_empty() && !skill.metadata.file_path.as_os_str().is_empty() {
+            let loaded = self.load_skill_content(skill_name)?;
+            loaded.body
+        } else {
+            skill.content.clone()
+        };
+
         // 默认行为：将 SKILL.md 内容注入 Prompt
         // 构建 Skill 指令文本
         let mut instructions = format!(
             "# Skill: {}\n\n{}\n\n## 上下文信息\n- 项目目录: {}\n- 用户消息: {}",
             skill.metadata.name,
-            skill.content,
+            skill_content,
             context.project_root.display(),
             context.user_message,
         );
@@ -411,6 +527,9 @@ impl PluginRuntime {
     ///
     /// 生成一个简洁的 Skill 列表，描述每个 Skill 的名称和用途，
     /// 以便模型了解可用的 Skill 并决定是否使用。
+    ///
+    /// 遵循 Progressive Disclosure 模式：摘要只包含元数据，
+    /// 模型如需完整内容，应调用 `load_skill` 工具按需加载。
     pub fn skill_metadata_summary(&self) -> String {
         if self.plugin.skills.is_empty() {
             return "当前没有可用的 Skill。".to_string();
@@ -425,11 +544,17 @@ impl PluginRuntime {
             if !skill.metadata.tags.is_empty() {
                 summary.push_str(&format!(" [标签: {}]", skill.metadata.tags.join(", ")));
             }
+            if !skill.metadata.triggers.is_empty() {
+                summary.push_str(&format!(" [触发词: {}]", skill.metadata.triggers.join(", ")));
+            }
             if skill.metadata.disable_model_invocation {
                 summary.push_str(" (需手动触发)");
             }
             summary.push('\n');
         }
+        summary.push_str(
+            "\n如需查看某个 Skill 的完整内容（工作流定义、检查清单等），请使用 `load_skill` 工具按需加载。",
+        );
         summary
     }
 
@@ -557,6 +682,50 @@ impl PluginRuntime {
 }
 
 // =============================================================================
+// SkillLoader trait 实现
+// =============================================================================
+// 为 PluginRuntime 实现 cncoder-tools 定义的 SkillLoader trait，
+// 通过依赖倒置让 ToolExecutor 能够按需加载 Skill 内容，
+// 同时避免 cncoder-tools 对 cncoder-plugins 的循环依赖。
+
+impl SkillLoader for PluginRuntime {
+    fn list_skill_metadata(&self) -> Vec<SkillMetadataInfo> {
+        self.plugin
+            .skills
+            .iter()
+            .map(|s| SkillMetadataInfo {
+                name: s.metadata.name.clone(),
+                description: s.metadata.description.clone(),
+                tags: s.metadata.tags.clone(),
+                triggers: s.metadata.triggers.clone(),
+                disable_model_invocation: s.metadata.disable_model_invocation,
+            })
+            .collect()
+    }
+
+    fn load_skill_content(&self, skill_name: &str) -> Result<SkillLoadedContent, String> {
+        // 调用固有方法加载 SkillContent（plugins 层类型）
+        let content = PluginRuntime::load_skill_content(self, skill_name)
+            .map_err(|e| e.to_string())?;
+
+        // 查找对应的 Skill 以获取 supporting_files 和 scripts
+        let skill = self
+            .plugin
+            .skills
+            .iter()
+            .find(|s| s.metadata.name == skill_name)
+            .ok_or_else(|| format!("未找到 Skill: {}", skill_name))?;
+
+        Ok(SkillLoadedContent {
+            name: content.metadata.name.clone(),
+            body: content.body,
+            supporting_files: skill.supporting_files.clone(),
+            scripts: skill.scripts.clone(),
+        })
+    }
+}
+
+// =============================================================================
 // 单元测试
 // =============================================================================
 
@@ -588,6 +757,7 @@ mod tests {
                         disable_model_invocation: false,
                         tags: vec!["review".to_string(), "审查".to_string()],
                         author: None,
+                        ..Default::default()
                     },
                     content: "# Review Skill\n审查代码质量。".to_string(),
                     supporting_files: vec!["review/checklist.md".to_string()],
@@ -601,6 +771,7 @@ mod tests {
                         disable_model_invocation: true,
                         tags: vec!["deploy".to_string(), "部署".to_string()],
                         author: None,
+                        ..Default::default()
                     },
                     content: "# Deploy Skill\n部署项目到服务器。".to_string(),
                     supporting_files: vec![],
@@ -614,6 +785,7 @@ mod tests {
                         disable_model_invocation: false,
                         tags: vec!["security".to_string(), "安全".to_string(), "review".to_string()],
                         author: None,
+                        ..Default::default()
                     },
                     content: "# Security Review\n安全审查流程。".to_string(),
                     supporting_files: vec![],

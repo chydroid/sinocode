@@ -10,12 +10,14 @@ name: CI
 on:
   push:
     branches: [main, develop]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: 0
 
 jobs:
   # ── 代码格式检查 ──
@@ -38,20 +40,64 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # ── 安全审计 ──
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  # ── MSRV 检查 ──
+  msrv:
+    name: MSRV (Minimum Supported Rust Version)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 从 rust-toolchain.toml 读取 MSRV
+        id: msrv
+        run: |
+          MSRV=$(grep 'channel' rust-toolchain.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          echo "msrv=${MSRV:-stable}" >> "$GITHUB_OUTPUT"
+          echo "检测到 MSRV: ${MSRV:-stable}"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.msrv }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: msrv
+      - name: 检查编译
+        run: cargo check --workspace --lib
 
   # ── 单元测试 ──
   test:
     name: Test
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.os }}
+      - name: 运行测试
+        run: cargo test --workspace --no-fail-fast
 
   # ── 多平台构建 ──
   build:
+    name: Build (${{ matrix.os }})
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         include:
@@ -68,6 +114,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-${{ matrix.os }}
       - name: 构建 CLI
         run: cargo build --release -p cncoder-cli
       - name: 上传构建产物
@@ -78,10 +127,14 @@ jobs:
 
   # ── GUI 构建（Windows） ──
   gui-build:
+    name: GUI Build (Windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: gui-build
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -89,3 +142,5 @@ jobs:
         run: cd gui && npm install
       - name: 构建 Tauri 应用
         run: cd gui && npm run tauri build
+        env:
+          TAURI_SKIP_WINRES: true

@@ -38,6 +38,14 @@ pub enum ToolError {
     /// 内部错误
     #[error("工具内部错误: {0}")]
     Internal(String),
+
+    /// 请求已取消
+    #[error("请求已取消")]
+    Cancelled,
+
+    /// 请求未找到
+    #[error("请求未找到: {0}")]
+    RequestNotFound(String),
 }
 
 /// 工具系统的 Result 类型别名

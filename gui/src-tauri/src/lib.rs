@@ -9,15 +9,18 @@
 // =============================================================================
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::Emitter;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
 
 // 核心引擎导入
 use cncoder_core::agent::{AgentLoop, AgentStreamEvent, ApprovalDecision, AgentOutput};
+use cncoder_core::checkpoint::CheckpointManager;
 use cncoder_core::config::CnCoderConfig;
 use cncoder_core::convert::tool_to_definition;
 use cncoder_core::session_store::SessionStore;
+use cncoder_core::subagent::SubagentManager;
 use cncoder_models::provider::{ModelProvider, OpenAiProvider, ProviderConfig};
 use cncoder_models::router::ModelRouter;
 use cncoder_models::types::{
@@ -27,6 +30,7 @@ use cncoder_models::types::{
 use cncoder_sandbox::config::SandboxConfig;
 use cncoder_sandbox::guard::SandboxGuard;
 use cncoder_tools::executor::ToolExecutor;
+use cncoder_tools::mcp::{McpClient, McpServerConfig};
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::ToolContext;
 use cncoder_plugins::runtime::PluginRuntime;
@@ -40,12 +44,15 @@ use cncoder_plugins::runtime::PluginRuntime;
 pub struct AgentEventData {
     /// 事件类型
     pub event_type: String,
+    /// 所属会话 ID
+    pub session_id: String,
     /// 事件数据
     pub data: serde_json::Value,
 }
 
 /// 聊天消息数据（前端格式）
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatMessageData {
     /// 角色：user / assistant / system / tool
     pub role: String,
@@ -53,6 +60,15 @@ pub struct ChatMessageData {
     pub content: String,
     /// 工具调用列表
     pub tool_calls: Option<Vec<ToolCallData>>,
+}
+
+/// 图像输入（前端粘贴的图像，Base64 编码）
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImageInput {
+    /// MIME 类型，如 "image/png"、"image/jpeg"
+    pub media_type: String,
+    /// Base64 编码的图像数据（不含 data: 前缀）
+    pub data: String,
 }
 
 /// 工具调用数据（前端格式）
@@ -98,8 +114,47 @@ pub struct SessionInfo {
 #[derive(Serialize, Deserialize)]
 struct AppConfig {
     model: String,
+    #[serde(default)]
+    default_model: String,
+    default_provider: String,
+    #[serde(default)]
+    api_keys: HashMap<String, String>,
     theme: String,
     language: String,
+    #[serde(default)]
+    tool_permissions: HashMap<String, String>,
+    #[serde(default)]
+    allowed_commands: Vec<String>,
+    #[serde(default)]
+    trusted_tools: Vec<String>,
+    #[serde(default)]
+    network_enabled: bool,
+    #[serde(default)]
+    strict_mode: bool,
+    #[serde(default)]
+    plan_mode: bool,
+    #[serde(default)]
+    auto_approve_low_risk: bool,
+    #[serde(default)]
+    max_iterations: usize,
+    #[serde(default)]
+    output_style: String,
+    #[serde(default)]
+    agent_effort_level: String,
+    #[serde(default)]
+    custom_instructions: String,
+    #[serde(default)]
+    server_host: String,
+    #[serde(default)]
+    server_port: u16,
+    #[serde(default)]
+    project_root: String,
+    #[serde(default)]
+    context_window: usize,
+    #[serde(default)]
+    inference_timeout_secs: u64,
+    #[serde(default)]
+    compaction_threshold: usize,
 }
 
 /// 聊天请求（前端格式）
@@ -123,6 +178,9 @@ struct ToolInfo {
     name: String,
     description: String,
     parameters: serde_json::Value,
+    risk_level: String,
+    category: String,
+    permission_policy: String,
 }
 
 /// 执行工具请求
@@ -139,8 +197,29 @@ struct ExecuteToolResponse {
     success: bool,
 }
 
+/// 内联补全请求（前端格式）
+#[derive(Deserialize)]
+struct InlineCompletionRequest {
+    file_path: String,
+    content: String,
+    cursor_line: usize,
+    cursor_column: usize,
+    language: Option<String>,
+    context_lines: Option<usize>,
+}
+
+/// 内联补全响应（前端格式）
+#[derive(Serialize)]
+struct InlineCompletionResponse {
+    completion: String,
+    confidence: f64,
+    model: String,
+    latency_ms: u64,
+}
+
 /// 会话元数据（前端格式）
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SessionMetadataFront {
     id: String,
     title: Option<String>,
@@ -157,6 +236,14 @@ struct PluginInfo {
     name: String,
     description: String,
     enabled: bool,
+}
+
+/// 插件状态持久化数据
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PluginState {
+    /// 禁用的插件名称列表
+    #[serde(default)]
+    disabled: Vec<String>,
 }
 
 /// 终端输出事件（PTY 模式）
@@ -187,10 +274,93 @@ impl TerminalOutput {
 /// 仪表盘统计
 #[derive(Serialize)]
 struct DashboardStats {
-    total_sessions: usize,
-    total_messages: usize,
-    active_plugins: usize,
-    available_tools: usize,
+    token_usage: TokenUsageStats,
+    tasks: Vec<TaskInfo>,
+    cost: CostEstimate,
+    recent_activities: Vec<ActivityRecord>,
+}
+
+/// Token 使用统计
+#[derive(Serialize)]
+struct TokenUsageStats {
+    today: u64,
+    week: u64,
+    month: u64,
+    by_model: HashMap<String, u64>,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+/// 任务信息
+#[derive(Serialize)]
+struct TaskInfo {
+    id: String,
+    description: String,
+    status: String,
+    tokens_used: u64,
+    created_at: String,
+}
+
+/// 成本估算
+#[derive(Serialize)]
+struct CostEstimate {
+    today: f64,
+    week: f64,
+    month: f64,
+    budget: Option<f64>,
+    currency: String,
+}
+
+/// 活动记录
+#[derive(Serialize)]
+struct ActivityRecord {
+    id: String,
+    action: String,
+    target: String,
+    timestamp: String,
+    tokens_used: u64,
+}
+
+/// 文件内容搜索结果
+#[derive(Serialize)]
+struct GrepResult {
+    path: String,
+    line: usize,
+    preview: String,
+}
+
+/// Skill 搜索缓存类型
+pub(crate) type SkillSearchCache =
+    Arc<RwLock<HashMap<String, (std::time::Instant, Vec<SkillSearchResult>)>>>;
+
+/// Skill 搜索结果
+#[derive(Serialize, Clone, Debug)]
+pub(crate) struct SkillSearchResult {
+    /// Skill 名称
+    name: String,
+    /// Skill 描述
+    description: String,
+    /// 分类标签
+    tags: Vec<String>,
+    /// 触发条件
+    triggers: Vec<String>,
+    /// 匹配类型（name/tag/trigger/description）
+    match_type: String,
+}
+
+/// MCP 服务器状态
+#[derive(Serialize)]
+struct McpServerStatus {
+    /// 服务器名称
+    name: String,
+    /// 是否已连接
+    connected: bool,
+    /// 工具数量
+    tool_count: usize,
+    /// 传输类型 ("stdio" or "http")
+    transport: String,
+    /// 响应延迟（毫秒），仅连接成功时有值
+    latency_ms: Option<u64>,
 }
 
 // =============================================================================
@@ -225,6 +395,12 @@ pub struct AppState {
     pub approval_tx: Arc<RwLock<Option<mpsc::Sender<ApprovalDecision>>>>,
     /// 当前思考级别
     pub effort_level: Arc<RwLock<EffortLevel>>,
+    /// MCP 客户端列表（共享，与 ToolExecutor/AgentLoop 共用同一 Arc）
+    pub mcp_clients: Arc<Mutex<Vec<McpClient>>>,
+    /// 子代理管理器（用于 task 工具、Review/Simplify 等子代理功能）
+    pub subagent_manager: Arc<RwLock<Option<Arc<SubagentManager>>>>,
+    /// Skill 搜索缓存（query → (timestamp, results)），TTL 5 分钟
+    pub(crate) skill_search_cache: SkillSearchCache,
 }
 
 impl AppState {
@@ -282,9 +458,42 @@ impl AppState {
             command_timeout_secs: 120,
             os_sandbox_config: None,
             checkpoint_callback: None,
+            skill_loader: None,
             output_callback: None,
+            allowed_commands: if config.general.allowed_commands.is_empty() {
+                None
+            } else {
+                Some(config.general.allowed_commands.clone())
+            },
+            tool_timeouts: Default::default(),
+            permission_rules: Default::default(),
         };
-        let executor = Arc::new(ToolExecutor::new(registry, tool_context));
+
+        // 创建共享的 MCP 客户端列表（与 ToolExecutor/AgentLoop 共用同一 Arc）
+        let mcp_clients: Arc<Mutex<Vec<McpClient>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let mut executor = Arc::new(ToolExecutor::new(registry, tool_context));
+        // 在 executor 被 Arc 共享前设置 mcp_clients，使 ToolExecutor 能执行 MCP 工具
+        if let Some(exec) = Arc::get_mut(&mut executor) {
+            exec.set_mcp_clients(mcp_clients.clone());
+        }
+
+        // 创建子代理管理器（需要 provider 和 executor）
+        // 如果没有配置 provider，则 subagent_manager 为 None，task 工具将不可用
+        let subagent_manager: Option<Arc<SubagentManager>> = {
+            let default_provider_name = router.default_provider_name();
+            if let Some(name) = default_provider_name {
+                if let Some(provider) = router.get_provider(name) {
+                    let manager = SubagentManager::new(provider.clone(), executor.clone());
+                    tracing::info!("子代理管理器已初始化（provider: {}）", name);
+                    Some(Arc::new(manager))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
 
         // 创建会话存储
         let session_store = SessionStore::default_path()
@@ -316,6 +525,9 @@ impl AppState {
             agent_handle: Arc::new(RwLock::new(None)),
             approval_tx: Arc::new(RwLock::new(None)),
             effort_level: Arc::new(RwLock::new(EffortLevel::Medium)),
+            mcp_clients,
+            subagent_manager: Arc::new(RwLock::new(subagent_manager)),
+            skill_search_cache: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -332,7 +544,7 @@ impl AppState {
             .registry()
             .all()
             .iter()
-            .map(|t| tool_to_definition(t))
+            .map(tool_to_definition)
             .collect()
     }
 }
@@ -353,6 +565,9 @@ fn get_tool_definitions(state: tauri::State<'_, Arc<AppState>>) -> Vec<ToolInfo>
             name: def.function.name,
             description: def.function.description,
             parameters: def.function.parameters,
+            risk_level: String::new(),
+            category: String::new(),
+            permission_policy: String::new(),
         })
         .collect()
 }
@@ -360,12 +575,6 @@ fn get_tool_definitions(state: tauri::State<'_, Arc<AppState>>) -> Vec<ToolInfo>
 // =============================================================================
 // Tauri Commands - 基础
 // =============================================================================
-
-/// 测试命令
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("你好, {}! 欢迎使用 CnCoder!", name)
-}
 
 // =============================================================================
 // Tauri Commands - 对话相关
@@ -381,6 +590,8 @@ async fn send_message(
     state: tauri::State<'_, Arc<AppState>>,
     app_handle: tauri::AppHandle,
     message: String,
+    images: Option<Vec<ImageInput>>,
+    model: Option<String>,
 ) -> Result<String, String> {
     // 如果有正在运行的 Agent，先取消
     {
@@ -391,10 +602,20 @@ async fn send_message(
         }
     }
 
-    // 添加用户消息到历史
+    // 添加用户消息到历史（支持多模态：有图像时使用 user_multimodal）
     {
         let mut messages = state.current_messages.write().await;
-        messages.push(ModelChatMessage::user(&message));
+        let has_images = images.as_ref().is_some_and(|v| !v.is_empty());
+        if has_images {
+            let img_tuples: Vec<(String, String)> = images
+                .unwrap()
+                .iter()
+                .map(|i| (i.media_type.clone(), i.data.clone()))
+                .collect();
+            messages.push(ModelChatMessage::user_multimodal(&message, img_tuples));
+        } else {
+            messages.push(ModelChatMessage::user(&message));
+        }
     }
 
     // 生成或获取会话 ID
@@ -406,16 +627,41 @@ async fn send_message(
         sid.clone().unwrap()
     };
 
-    // 获取默认提供商
-    let provider = state
-        .get_default_provider()
-        .await
-        .ok_or_else(|| "未配置任何模型提供商，请在配置文件中添加 API Key".to_string())?;
+    // 记录用户事件到会话事件流，并立即推送到前端
+    let collected_events: Arc<RwLock<Vec<AgentStreamEvent>>> = Arc::new(RwLock::new(vec![
+        AgentStreamEvent::User { content: message.clone() },
+    ]));
+    let user_event_data = AgentEventData {
+        event_type: "user".to_string(),
+        session_id: session_id.clone(),
+        data: serde_json::json!({ "content": message }),
+    };
+    let _ = app_handle.emit("agent-event", &user_event_data);
+
+    // 获取提供商（支持前端指定模型/提供商）
+    let provider = if let Some(model_name) = model {
+        let router = state.router.read().await;
+        if let Some(p) = router.get_provider(&model_name) {
+            p.clone()
+        } else {
+            drop(router);
+            state.get_default_provider().await.ok_or_else(|| {
+                "未配置任何模型提供商，请在配置文件中添加 API Key".to_string()
+            })?
+        }
+    } else {
+        state.get_default_provider().await
+            .ok_or_else(|| "未配置任何模型提供商，请在配置文件中添加 API Key".to_string())?
+    };
 
     // 读取当前消息历史和 Agent 配置
-    let _messages = state.current_messages.read().await.clone();
     let config = state.config.read().await;
     let agent_config = config.agent.clone();
+    let project_root_str = config
+        .general
+        .project_root
+        .clone()
+        .unwrap_or_else(|| ".".to_string());
     drop(config);
 
     // 创建 AgentLoop
@@ -432,6 +678,12 @@ async fn send_message(
                     cloned_router.add_provider(name.to_string(), p.clone(), None);
                 }
             }
+            // 设置模型回退链（从配置中读取）
+            let config = state.config.read().await;
+            if !config.general.fallback_models.is_empty() {
+                cloned_router.set_fallback_models(config.general.fallback_models.clone());
+            }
+            drop(config);
             agent.set_router(cloned_router);
         }
     }
@@ -440,6 +692,37 @@ async fn send_message(
     {
         let level = state.effort_level.read().await;
         agent.set_effort_level(level.clone());
+    }
+
+    // 设置子代理管理器（使 task/Review/Simplify 工具可用）
+    {
+        let subagent_mgr_guard = state.subagent_manager.read().await;
+        if let Some(ref manager) = *subagent_mgr_guard {
+            agent.set_subagent_manager(manager.clone());
+        }
+    }
+
+    // 设置检查点管理器（使回滚功能可用）
+    // 使用项目根目录创建 CheckpointManager，检查点持久化到磁盘
+    {
+        let project_root = std::path::PathBuf::from(&project_root_str);
+        match CheckpointManager::default_path(project_root) {
+            Ok(cp_manager) => {
+                agent.set_checkpoint_manager(cp_manager);
+            }
+            Err(e) => {
+                tracing::warn!("检查点管理器初始化失败，回滚功能不可用: {}", e);
+            }
+        }
+    }
+
+    // 设置 MCP 客户端（共享，使 MCP 工具可用）
+    agent.set_mcp_clients_shared(state.mcp_clients.clone()).await;
+
+    // 设置 Hook 管理器（使 Agent Loop 在关键生命周期点触发 Hooks）
+    {
+        let plugin_runtime = state.plugin_runtime.read().await;
+        agent.set_hook_manager(plugin_runtime.hook_manager().clone());
     }
 
     // 订阅事件流
@@ -457,9 +740,10 @@ async fn send_message(
     let current_messages = state.current_messages.clone();
     let session_store = state.session_store.clone();
     let session_id_clone = session_id.clone();
-    let agent_handle = state.agent_handle.clone();
 
     let handle = tokio::spawn(async move {
+        let session_id = session_id_clone.clone();
+
         // 将 agent.run() 和事件消费放在两个并发 task 中，
         // 确保事件在 Agent 运行期间实时推送到前端，而非运行完成后才消费。
         //
@@ -470,43 +754,57 @@ async fn send_message(
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
 
         // Task 1: 运行 Agent
-        let agent_run_task = tokio::spawn(async move {
+        let agent_run = async move {
             let result = agent.run(message.clone()).await;
             // 无论成功失败，都发送结果（如果接收端已关闭则忽略）
             let _ = result_tx.send(result);
-        });
+        };
 
         // Task 2: 实时消费事件流并推送到前端
         let event_app_handle = app_handle_clone.clone();
-        let event_consume_task = tokio::spawn(async move {
+        let consume_events = collected_events.clone();
+        let event_consume = async move {
             if let Some(mut rx) = event_rx {
                 while let Some(event) = rx.recv().await {
                     let event_data = match &event {
+                        AgentStreamEvent::User { content } => AgentEventData {
+                            session_id: session_id.clone(),
+                            event_type: "user".to_string(),
+                            data: serde_json::json!({ "content": content }),
+                        },
                         AgentStreamEvent::Token(token) => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "token".to_string(),
-                            data: serde_json::json!({ "token": token }),
+                            data: serde_json::json!({ "content": token }),
                         },
                         AgentStreamEvent::Thinking { content } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "thinking".to_string(),
                             data: serde_json::json!({ "content": content }),
                         },
                         AgentStreamEvent::StateChanged { from, to } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "state_changed".to_string(),
                             data: serde_json::json!({
                                 "from": format!("{:?}", from),
                                 "to": format!("{:?}", to),
                             }),
                         },
-                        AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens } => AgentEventData {
+                        AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, cost_usd, context_usage_ratio, model_name } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "inference_complete".to_string(),
                             data: serde_json::json!({
                                 "content": content,
                                 "has_tool_calls": has_tool_calls,
                                 "prompt_tokens": prompt_tokens,
                                 "completion_tokens": completion_tokens,
+                                "cost_usd": cost_usd,
+                                "context_usage_ratio": context_usage_ratio,
+                                "model_name": model_name,
                             }),
                         },
                         AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "tool_call_started".to_string(),
                             data: serde_json::json!({
                                 "call_id": call_id,
@@ -515,6 +813,7 @@ async fn send_message(
                             }),
                         },
                         AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "tool_call_finished".to_string(),
                             data: serde_json::json!({
                                 "call_id": call_id,
@@ -524,6 +823,7 @@ async fn send_message(
                             }),
                         },
                         AgentStreamEvent::ApprovalRequired { tools } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "approval_required".to_string(),
                             data: serde_json::json!({
                                 "tools": tools.iter().map(|(name, risk, args)| serde_json::json!({
@@ -534,6 +834,7 @@ async fn send_message(
                             }),
                         },
                         AgentStreamEvent::CompactionPerformed { messages_before, messages_after } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "compaction".to_string(),
                             data: serde_json::json!({
                                 "messages_before": messages_before,
@@ -541,6 +842,7 @@ async fn send_message(
                             }),
                         },
                         AgentStreamEvent::IterationProgress { current, max } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "iteration_progress".to_string(),
                             data: serde_json::json!({
                                 "current": current,
@@ -548,14 +850,17 @@ async fn send_message(
                             }),
                         },
                         AgentStreamEvent::Done { output } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "done".to_string(),
                             data: serde_json::to_value(output).unwrap_or_default(),
                         },
                         AgentStreamEvent::Error(msg) => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "error".to_string(),
                             data: serde_json::json!({ "message": msg }),
                         },
                         AgentStreamEvent::PlanGenerated { plan_path, content } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "plan_generated".to_string(),
                             data: serde_json::json!({
                                 "plan_path": plan_path,
@@ -563,20 +868,24 @@ async fn send_message(
                             }),
                         },
                         AgentStreamEvent::PlanApproved { steps } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "plan_approved".to_string(),
                             data: serde_json::json!({ "steps": steps }),
                         },
                         AgentStreamEvent::PlanRejected => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "plan_rejected".to_string(),
                             data: serde_json::json!({}),
                         },
                         AgentStreamEvent::ReviewStarted { dimension } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "review_started".to_string(),
                             data: serde_json::json!({
                                 "dimension": dimension,
                             }),
                         },
                         AgentStreamEvent::ReviewCompleted { dimension, score, issue_count } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "review_completed".to_string(),
                             data: serde_json::json!({
                                 "dimension": dimension,
@@ -585,12 +894,14 @@ async fn send_message(
                             }),
                         },
                         AgentStreamEvent::SimplifyStarted { file_path } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "simplify_started".to_string(),
                             data: serde_json::json!({
                                 "file_path": file_path,
                             }),
                         },
                         AgentStreamEvent::SimplifyCompleted { file_path, suggestion_count, lines_savable } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "simplify_completed".to_string(),
                             data: serde_json::json!({
                                 "file_path": file_path,
@@ -599,6 +910,7 @@ async fn send_message(
                             }),
                         },
                         AgentStreamEvent::CommandOutput { stream_type, line } => AgentEventData {
+                            session_id: session_id.clone(),
                             event_type: "command_output".to_string(),
                             data: serde_json::json!({
                                 "stream_type": stream_type,
@@ -611,14 +923,15 @@ async fn send_message(
                     if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
                         tracing::warn!("推送 Agent 事件到前端失败: {}", e);
                     }
+
+                    // 收集事件用于会话恢复
+                    consume_events.write().await.push(event.clone());
                 }
             }
-        });
+        };
 
-        // 等待 Agent 运行完成
-        let _ = agent_run_task.await;
-        // Agent 运行完成后，事件流也会结束，等待事件消费 task 完成
-        let _ = event_consume_task.await;
+        // 并发运行 Agent 和事件消费，当外层任务被 abort 时两者同时被取消
+        tokio::join!(agent_run, event_consume);
 
         // 获取运行结果
         let result = result_rx.await.unwrap_or_else(|_| {
@@ -626,6 +939,7 @@ async fn send_message(
         });
 
         // 处理 Agent 运行结果
+        let now = chrono::Utc::now();
         match result {
             Ok(output) => {
                 // 将最终输出添加到消息历史
@@ -649,7 +963,7 @@ async fn send_message(
                 // 保存会话到持久化存储
                 // 直接构建 SessionData 保存，避免创建 Session 对象（Session 需要 provider + executor）
                 let messages_snapshot = current_messages.read().await.clone();
-                let now = chrono::Utc::now();
+                let events_snapshot = collected_events.read().await.clone();
                 let session_data = cncoder_core::session_store::SessionData {
                     id: session_id_clone,
                     title: None,
@@ -660,6 +974,8 @@ async fn send_message(
                     messages: messages_snapshot,
                     snapshots: Vec::new(),
                     snapshot_index: 0,
+                    events: if events_snapshot.is_empty() { None } else { Some(events_snapshot) },
+                    parent_session_id: None,
                 };
                 if let Err(e) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存会话失败: {}", e);
@@ -669,15 +985,34 @@ async fn send_message(
                 tracing::error!("Agent 运行失败: {}", e);
                 let event_data = AgentEventData {
                     event_type: "error".to_string(),
+                    session_id: session_id_clone.clone(),
                     data: serde_json::json!({ "message": format!("Agent 运行失败: {}", e) }),
                 };
                 let _ = app_handle_clone.emit("agent-event", &event_data);
+
+                // 失败时同样保存已收集的事件
+                let messages_snapshot = current_messages.read().await.clone();
+                let events_snapshot = collected_events.read().await.clone();
+                let session_data = cncoder_core::session_store::SessionData {
+                    id: session_id_clone.clone(),
+                    title: None,
+                    created_at: now,
+                    updated_at: now,
+                    status: cncoder_core::session::SessionStatus::Error,
+                    config: cncoder_core::session::SessionConfig::default(),
+                    messages: messages_snapshot,
+                    snapshots: Vec::new(),
+                    snapshot_index: 0,
+                    events: if events_snapshot.is_empty() { None } else { Some(events_snapshot) },
+                    parent_session_id: None,
+                };
+                if let Err(save_err) = session_store.save_data(&session_data).await {
+                    tracing::warn!("保存失败会话失败: {}", save_err);
+                }
             }
         }
 
-        // 清除 Agent 句柄
-        let mut handle_guard = agent_handle.write().await;
-        *handle_guard = None;
+        // Agent 句柄由下一次 send_message 或 stop_inference 清理
     });
 
     // 保存 Agent 句柄
@@ -699,7 +1034,7 @@ async fn get_messages(
         .iter()
         .map(|m| ChatMessageData {
             role: m.role.clone(),
-            content: m.content.clone(),
+            content: m.content.as_text(),
             tool_calls: m.tool_calls.as_ref().map(|tcs| {
                 tcs.iter()
                     .map(|tc| ToolCallData {
@@ -721,10 +1056,50 @@ async fn stop_inference(
     let mut handle_guard = state.agent_handle.write().await;
     if let Some(handle) = handle_guard.take() {
         handle.abort();
+        // 清理 approval_tx，避免后续 submit_approval 使用已关闭的 channel
+        *state.approval_tx.write().await = None;
         tracing::info!("用户中断 Agent 推理");
         Ok(())
     } else {
         Err("当前没有正在运行的推理任务".to_string())
+    }
+}
+
+/// 连接健康检查
+///
+/// 尝试使用当前默认 provider 发送一个最小请求，验证 API 连接是否可用。
+/// 注意：健康检查会消耗少量 API token。
+#[tauri::command]
+async fn health_check(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let config = state.config.read().await;
+    let provider_name = config.general.default_provider.clone();
+    drop(config);
+
+    if provider_name.is_empty() {
+        return Ok(false);
+    }
+
+    match state.get_default_provider().await {
+        Some(provider) => {
+            let request = ChatRequest::new(
+                provider.default_model(),
+                vec![ModelChatMessage::user("ping")],
+            )
+            .with_max_tokens(1);
+            match provider.chat(request).await {
+                Ok(_) => Ok(true),
+                Err(e) => {
+                    tracing::warn!("健康检查失败: {}", e);
+                    Ok(false)
+                }
+            }
+        }
+        None => {
+            tracing::warn!("健康检查无法获取默认 provider");
+            Ok(false)
+        }
     }
 }
 
@@ -759,7 +1134,7 @@ async fn chat(
             let reply = response
                 .choices
                 .first()
-                .map(|c| c.message.content.clone())
+                .map(|c| c.message.content.as_text())
                 .unwrap_or_default();
             Ok(ChatResponse {
                 reply,
@@ -779,12 +1154,31 @@ async fn chat(
 #[tauri::command]
 async fn inline_completion(
     state: tauri::State<'_, Arc<AppState>>,
-    prompt: String,
-) -> Result<String, String> {
+    request: InlineCompletionRequest,
+) -> Result<InlineCompletionResponse, String> {
     let router = state.router.read().await;
     if router.provider_count() == 0 {
         return Err("未配置模型提供商".to_string());
     }
+
+    let context_lines = request.context_lines.unwrap_or(20);
+    let language = request.language.as_deref().unwrap_or("代码");
+
+    // 根据光标位置截取上下文
+    let lines: Vec<&str> = request.content.lines().collect();
+    let cursor_line = request.cursor_line.min(lines.len().saturating_sub(1));
+    let start_line = cursor_line.saturating_sub(context_lines / 2);
+    let end_line = (cursor_line + context_lines / 2).min(lines.len());
+    let context = lines[start_line..end_line].join("\n");
+
+    let prompt = format!(
+        "你是一名 {} 编程助手。请根据以下光标位置的上下文，只给出接下来要补全的代码片段，不要解释，不要重复已有内容。\n\n文件: {}\n上下文:\n{}\n\n光标位于第 {} 行第 {} 列。请只输出补全代码:",
+        language,
+        request.file_path,
+        context,
+        request.cursor_line + 1,
+        request.cursor_column + 1
+    );
 
     let chat_request = ChatRequest::new(
         "default",
@@ -793,12 +1187,29 @@ async fn inline_completion(
     .with_max_tokens(256)
     .with_temperature(0.2);
 
+    let start = std::time::Instant::now();
     match router.route_and_chat(&prompt, chat_request).await {
-        Ok(response) => Ok(response
-            .choices
-            .first()
-            .map(|c| c.message.content.clone())
-            .unwrap_or_default()),
+        Ok(response) => {
+            let completion = response
+                .choices
+                .first()
+                .map(|c| c.message.content.as_text())
+                .unwrap_or_default();
+            // 去除可能的代码块标记
+            let completion = completion
+                .trim_start_matches("```")
+                .trim_start_matches(&format!("{}\n", language))
+                .trim_start_matches("plaintext\n")
+                .trim_end_matches("```")
+                .trim()
+                .to_string();
+            Ok(InlineCompletionResponse {
+                completion,
+                confidence: 0.85,
+                model: response.model,
+                latency_ms: start.elapsed().as_millis() as u64,
+            })
+        }
         Err(e) => Err(format!("补全失败: {}", e)),
     }
 }
@@ -900,6 +1311,144 @@ async fn write_file(path: String, content: String) -> Result<(), String> {
     write_file_content(path, content).await
 }
 
+/// 创建目录（兼容旧前端接口）
+///
+/// 前端 FileTree 组件使用此命令创建新文件夹。
+#[tauri::command]
+async fn create_dir(path: String) -> Result<(), String> {
+    tokio::fs::create_dir_all(&path)
+        .await
+        .map_err(|e| format!("创建目录失败: {}", e))
+}
+
+/// 删除文件或目录
+///
+/// 前端 FileTree 组件使用此命令删除文件或文件夹。
+#[tauri::command]
+async fn delete_file(path: String) -> Result<(), String> {
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("获取文件信息失败: {}", e))?;
+    if meta.is_dir() {
+        tokio::fs::remove_dir_all(&path)
+            .await
+            .map_err(|e| format!("删除目录失败: {}", e))
+    } else {
+        tokio::fs::remove_file(&path)
+            .await
+            .map_err(|e| format!("删除文件失败: {}", e))
+    }
+}
+
+/// 搜索文件名
+///
+/// 递归遍历目录树，返回文件名包含指定模式的文件路径列表。
+/// 跳过隐藏目录和常见忽略目录（node_modules、target 等）。
+#[tauri::command]
+async fn search_files(
+    path: String,
+    pattern: String,
+) -> Result<Vec<String>, String> {
+    let root = std::path::PathBuf::from(&path);
+    let pattern_lower = pattern.to_lowercase();
+
+    // 使用 spawn_blocking 将同步 I/O 移到专用线程池，避免阻塞 tokio 运行时
+    let results = tokio::task::spawn_blocking(move || {
+        let mut results = Vec::new();
+        fn walk_dir(dir: &std::path::Path, pattern: &str, results: &mut Vec<String>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if name.starts_with('.')
+                            || name == "node_modules"
+                            || name == "target"
+                            || name == "__pycache__"
+                            || name == "dist"
+                            || name == "build"
+                            || name == ".git"
+                        {
+                            continue;
+                        }
+                        walk_dir(&path, pattern, results);
+                    } else if path.is_file() {
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if name.to_lowercase().contains(pattern) {
+                            results.push(path.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        walk_dir(&root, &pattern_lower, &mut results);
+        results.truncate(200);
+        results
+    })
+    .await
+    .map_err(|e| format!("搜索任务失败: {}", e))?;
+
+    Ok(results)
+}
+
+/// 搜索文件内容
+///
+/// 递归遍历目录树，在文件内容中搜索包含指定模式的行。
+/// 返回匹配的文件路径、行号和预览。
+#[tauri::command]
+async fn grep_content(
+    path: String,
+    pattern: String,
+) -> Result<Vec<GrepResult>, String> {
+    let root = std::path::PathBuf::from(&path);
+
+    // 使用 spawn_blocking 将同步 I/O 移到专用线程池，避免阻塞 tokio 运行时
+    let results = tokio::task::spawn_blocking(move || {
+        let mut results = Vec::new();
+        fn walk_dir(dir: &std::path::Path, pattern: &str, results: &mut Vec<GrepResult>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if name.starts_with('.')
+                            || name == "node_modules"
+                            || name == "target"
+                            || name == "__pycache__"
+                            || name == "dist"
+                            || name == "build"
+                            || name == ".git"
+                        {
+                            continue;
+                        }
+                        walk_dir(&path, pattern, results);
+                    } else if path.is_file() {
+                        if let Ok(content) = std::fs::read_to_string(&path) {
+                            for (line_num, line) in content.lines().enumerate() {
+                                if line.contains(pattern) {
+                                    let preview: String = line.trim().chars().take(200).collect();
+                                    results.push(GrepResult {
+                                        path: path.to_string_lossy().to_string(),
+                                        line: line_num + 1,
+                                        preview,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        walk_dir(&root, &pattern, &mut results);
+        results.truncate(100);
+        results
+    })
+    .await
+    .map_err(|e| format!("搜索任务失败: {}", e))?;
+
+    Ok(results)
+}
+
 // =============================================================================
 // Tauri Commands - 配置
 // =============================================================================
@@ -910,10 +1459,36 @@ async fn get_config(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<AppConfig, String> {
     let config = state.config.read().await;
+    let tool_permissions: HashMap<String, String> = config
+        .agent
+        .tool_permissions
+        .iter()
+        .map(|(k, v)| (k.clone(), format!("{:?}", v).to_lowercase()))
+        .collect();
     Ok(AppConfig {
         model: config.general.default_model.clone(),
-        theme: "dark".to_string(),
-        language: "zh-CN".to_string(),
+        default_model: config.general.default_model.clone(),
+        default_provider: config.general.default_provider.clone(),
+        api_keys: config.api_keys.clone(),
+        theme: config.general.theme.clone(),
+        language: config.general.language.clone(),
+        tool_permissions,
+        allowed_commands: config.general.allowed_commands.clone(),
+        trusted_tools: config.agent.trusted_tools.iter().cloned().collect(),
+        network_enabled: config.sandbox.network_enabled,
+        strict_mode: config.sandbox.strict_mode,
+        plan_mode: config.agent.plan_mode,
+        auto_approve_low_risk: config.agent.auto_approve_low_risk,
+        max_iterations: config.agent.max_iterations,
+        output_style: format!("{:?}", config.agent.output_style),
+        agent_effort_level: format!("{:?}", config.agent.agent_effort_level).to_lowercase(),
+        custom_instructions: String::new(),
+        server_host: config.server.host.clone(),
+        server_port: config.server.port,
+        project_root: config.general.project_root.clone().unwrap_or_default(),
+        context_window: config.general.context_window,
+        inference_timeout_secs: config.agent.inference_timeout_secs,
+        compaction_threshold: config.agent.compaction_threshold,
     })
 }
 
@@ -924,8 +1499,9 @@ async fn set_config(
     key: String,
     value: String,
 ) -> Result<(), String> {
-    let mut config = state.config.write().await;
-    match key.as_str() {
+    let config_to_save = {
+        let mut config = state.config.write().await;
+        match key.as_str() {
         "default_model" => {
             config.general.default_model = value;
         }
@@ -936,6 +1512,16 @@ async fn set_config(
             config.general.context_window = value
                 .parse()
                 .map_err(|e| format!("无效的上下文窗口大小: {}", e))?;
+        }
+        "inference_timeout_secs" => {
+            config.agent.inference_timeout_secs = value
+                .parse()
+                .map_err(|e| format!("无效的超时时间: {}", e))?;
+        }
+        "compaction_threshold" => {
+            config.agent.compaction_threshold = value
+                .parse()
+                .map_err(|e| format!("无效的压缩阈值: {}", e))?;
         }
         "project_root" => {
             config.general.project_root = Some(value);
@@ -955,12 +1541,96 @@ async fn set_config(
                 .parse()
                 .map_err(|e| format!("无效的迭代次数: {}", e))?;
         }
+        "output_style" => {
+            config.agent.output_style = match value.to_lowercase().as_str() {
+                "default" => cncoder_core::config::OutputStyle::Default,
+                "explanatory" => cncoder_core::config::OutputStyle::Explanatory,
+                "learning" => cncoder_core::config::OutputStyle::Learning,
+                _ => cncoder_core::config::OutputStyle::Custom {
+                    instructions: value.to_string(),
+                },
+            };
+        }
+        "agent_effort_level" => {
+            config.agent.agent_effort_level = match value.to_lowercase().as_str() {
+                "fast" => cncoder_models::effort::EffortLevel::Fast,
+                "normal" => cncoder_models::effort::EffortLevel::Normal,
+                "high" => cncoder_models::effort::EffortLevel::High,
+                "ultra" => cncoder_models::effort::EffortLevel::Ultra,
+                _ => return Err(format!("无效努力级别: {}", value)),
+            };
+        }
+        "trusted_tools" => {
+            config.agent.trusted_tools = value
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        "tool_permissions" => {
+            let map: HashMap<String, String> = serde_json::from_str(&value)
+                .map_err(|e| format!("无效的工具权限策略: {}", e))?;
+            config.agent.tool_permissions = map
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let policy = match v.to_lowercase().as_str() {
+                        "auto" => cncoder_tools::types::PermissionPolicy::Auto,
+                        "confirm" => cncoder_tools::types::PermissionPolicy::Confirm,
+                        "deny" => cncoder_tools::types::PermissionPolicy::Deny,
+                        _ => return None,
+                    };
+                    Some((k, policy))
+                })
+                .collect();
+        }
+        "allowed_commands" => {
+            let commands: Vec<String> = serde_json::from_str(&value)
+                .map_err(|e| format!("无效的命令白名单: {}", e))?;
+            config.general.allowed_commands = commands;
+        }
+        "network_enabled" => {
+            config.sandbox.network_enabled = value
+                .parse()
+                .map_err(|e| format!("无效的布尔值: {}", e))?;
+        }
+        "strict_mode" => {
+            config.sandbox.strict_mode = value
+                .parse()
+                .map_err(|e| format!("无效的布尔值: {}", e))?;
+        }
+        "server_host" => {
+            config.server.host = value;
+        }
+        "server_port" => {
+            config.server.port = value
+                .parse()
+                .map_err(|e| format!("无效的端口号: {}", e))?;
+        }
+        "theme" => {
+            config.general.theme = value;
+        }
+        "language" => {
+            config.general.language = value;
+        }
+        "custom_instructions" => {
+            // 前端展示字段，后端暂不持久化
+        }
+        _ if key.starts_with("api_key.") => {
+            let provider_name = key.strip_prefix("api_key.").unwrap();
+            if value.is_empty() {
+                config.api_keys.remove(&provider_name.to_lowercase());
+            } else {
+                config.api_keys.insert(provider_name.to_lowercase(), value);
+            }
+        }
         _ => {
             return Err(format!("未知的配置项: {}", key));
         }
     }
-    // 尝试保存配置到文件
-    if let Err(e) = config.save() {
+        config.clone()
+    }; // 释放写锁
+    // 在锁外保存配置到文件，避免阻塞异步运行时
+    if let Err(e) = config_to_save.save() {
         tracing::warn!("保存配置到文件失败: {}", e);
     }
     Ok(())
@@ -1006,7 +1676,124 @@ async fn get_session(
         .load(&id)
         .await
         .map_err(|e| e.to_string())?;
-    serde_json::to_value(&data).map_err(|e| format!("序列化会话数据失败: {}", e))
+
+    // 转换为前端友好的 camelCase 格式
+    let messages: Vec<serde_json::Value> = data
+        .messages
+        .iter()
+        .map(|msg| {
+            serde_json::json!({
+                "role": msg.role,
+                "content": msg.content,
+                "toolCalls": msg.tool_calls,
+                "toolCallId": msg.tool_call_id,
+                "name": msg.name,
+            })
+        })
+        .collect();
+
+    // 转换事件为前端格式
+    let events = data.events.as_ref().map(|evs| {
+        evs.iter()
+            .map(|event| {
+                use cncoder_core::agent::AgentStreamEvent;
+                match event {
+                    AgentStreamEvent::User { content } => {
+                        serde_json::json!({ "type": "user", "content": content })
+                    }
+                    AgentStreamEvent::StateChanged { from, to } => {
+                        serde_json::json!({ "type": "state_changed", "from": format!("{:?}", from), "to": format!("{:?}", to) })
+                    }
+                    AgentStreamEvent::Token(token) => {
+                        serde_json::json!({ "type": "token", "content": token })
+                    }
+                    AgentStreamEvent::Thinking { content } => {
+                        serde_json::json!({ "type": "thinking", "content": content })
+                    }
+                    AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, cost_usd, context_usage_ratio, model_name } => {
+                        serde_json::json!({
+                            "type": "inference_complete",
+                            "content": content,
+                            "has_tool_calls": has_tool_calls,
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "cost_usd": cost_usd,
+                            "context_usage_ratio": context_usage_ratio,
+                            "model_name": model_name,
+                        })
+                    }
+                    AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => {
+                        serde_json::json!({ "type": "tool_call_started", "call_id": call_id, "tool_name": tool_name, "arguments": arguments })
+                    }
+                    AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms } => {
+                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms })
+                    }
+                    AgentStreamEvent::CompactionPerformed { messages_before, messages_after } => {
+                        serde_json::json!({ "type": "compaction", "content": format!("上下文压缩: {} -> {} 条消息", messages_before, messages_after) })
+                    }
+                    AgentStreamEvent::IterationProgress { current, max } => {
+                        serde_json::json!({ "type": "iteration_progress", "content": format!("迭代 {}/{}", current, max) })
+                    }
+                    AgentStreamEvent::Done { output } => {
+                        let content = match output {
+                            cncoder_core::agent::AgentOutput::Text(t) => t.clone(),
+                            cncoder_core::agent::AgentOutput::Error(e) => format!("[错误] {}", e),
+                            cncoder_core::agent::AgentOutput::ToolCalls(_) => "[工具调用]".to_string(),
+                            cncoder_core::agent::AgentOutput::ToolResult { tool_name, .. } => format!("[工具结果: {}]", tool_name),
+                        };
+                        serde_json::json!({ "type": "done", "content": content })
+                    }
+                    AgentStreamEvent::Error(msg) => {
+                        serde_json::json!({ "type": "error", "content": msg })
+                    }
+                    AgentStreamEvent::ApprovalRequired { tools } => {
+                        serde_json::json!({
+                            "type": "approval_required",
+                            "tools": tools.iter().map(|(name, risk, args)| serde_json::json!({
+                                "tool_name": name,
+                                "risk_level": risk,
+                                "args": args,
+                            })).collect::<Vec<_>>(),
+                        })
+                    }
+                    AgentStreamEvent::PlanGenerated { plan_path, content } => {
+                        serde_json::json!({ "type": "plan_generated", "content": content, "plan_path": plan_path })
+                    }
+                    AgentStreamEvent::PlanApproved { steps } => {
+                        serde_json::json!({ "type": "plan_approved", "content": format!("计划已批准，{} 个步骤", steps) })
+                    }
+                    AgentStreamEvent::PlanRejected => {
+                        serde_json::json!({ "type": "plan_rejected", "content": "计划已拒绝" })
+                    }
+                    AgentStreamEvent::ReviewStarted { dimension } => {
+                        serde_json::json!({ "type": "review_started", "content": format!("审查开始: {}", dimension) })
+                    }
+                    AgentStreamEvent::ReviewCompleted { dimension, score, issue_count } => {
+                        serde_json::json!({ "type": "review_completed", "content": format!("审查完成: {} (评分: {}, 问题: {})", dimension, score, issue_count) })
+                    }
+                    AgentStreamEvent::SimplifyStarted { file_path } => {
+                        serde_json::json!({ "type": "simplify_started", "content": format!("简化分析开始: {}", file_path) })
+                    }
+                    AgentStreamEvent::SimplifyCompleted { file_path, suggestion_count, lines_savable } => {
+                        serde_json::json!({ "type": "simplify_completed", "content": format!("简化分析完成: {} (建议: {}, 可节省: {} 行)", file_path, suggestion_count, lines_savable) })
+                    }
+                    AgentStreamEvent::CommandOutput { stream_type, line } => {
+                        serde_json::json!({ "type": "command_output", "content": line, "stream_type": stream_type })
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+
+    Ok(serde_json::json!({
+        "id": data.id,
+        "title": data.title,
+        "createdAt": data.created_at,
+        "updatedAt": data.updated_at,
+        "status": data.status,
+        "messages": messages,
+        "events": events,
+    }))
 }
 
 /// 删除会话
@@ -1086,6 +1873,15 @@ async fn resume_session(
     state: tauri::State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<(), String> {
+    // 取消正在运行的 Agent，防止消息历史被覆盖
+    {
+        let mut handle_guard = state.agent_handle.write().await;
+        if let Some(handle) = handle_guard.take() {
+            handle.abort();
+            tracing::info!("恢复会话前取消正在运行的 Agent");
+        }
+    }
+
     // 从存储加载会话数据
     let data = state
         .session_store
@@ -1094,17 +1890,22 @@ async fn resume_session(
         .map_err(|e| format!("加载会话失败: {}", e))?;
 
     // 恢复消息历史
-    let mut messages = state.current_messages.write().await;
-    messages.clear();
-    for msg in &data.messages {
-        messages.push(msg.clone());
-    }
+    let msg_count = {
+        let mut messages = state.current_messages.write().await;
+        messages.clear();
+        for msg in &data.messages {
+            messages.push(msg.clone());
+        }
+        messages.len()
+    };
 
     // 设置当前会话 ID
-    let mut sid = state.current_session_id.write().await;
-    *sid = Some(session_id);
+    {
+        let mut sid = state.current_session_id.write().await;
+        *sid = Some(session_id);
+    }
 
-    tracing::info!("已恢复会话，消息数: {}", messages.len());
+    tracing::info!("已恢复会话，消息数: {}", msg_count);
     Ok(())
 }
 
@@ -1113,6 +1914,15 @@ async fn resume_session(
 async fn new_session(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
+    // 取消正在运行的 Agent，防止消息历史被覆盖
+    {
+        let mut handle_guard = state.agent_handle.write().await;
+        if let Some(handle) = handle_guard.take() {
+            handle.abort();
+            tracing::info!("创建新会话前取消正在运行的 Agent");
+        }
+    }
+
     // 清空当前消息
     {
         let mut messages = state.current_messages.write().await;
@@ -1152,8 +1962,32 @@ fn list_tools(state: tauri::State<'_, Arc<AppState>>) -> Vec<ToolInfo> {
             name: tool.name.clone(),
             description: tool.description.clone(),
             parameters: tool.parameters.clone(),
+            risk_level: format!("{:?}", tool.risk_level),
+            category: format!("{:?}", tool.category),
+            permission_policy: format!("{:?}", tool.permission_policy),
         })
         .collect()
+}
+
+/// 列出可用工具（带权限策略信息）
+#[tauri::command]
+async fn list_available_tools(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<ToolInfo>, String> {
+    let registry = state.executor.registry();
+    let tools: Vec<ToolInfo> = registry
+        .all()
+        .iter()
+        .map(|t| ToolInfo {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters: t.parameters.clone(),
+            risk_level: format!("{:?}", t.risk_level),
+            category: format!("{:?}", t.category),
+            permission_policy: format!("{:?}", t.permission_policy),
+        })
+        .collect();
+    Ok(tools)
 }
 
 /// 执行工具
@@ -1190,11 +2024,16 @@ async fn submit_approval(
     state: tauri::State<'_, Arc<AppState>>,
     approved: bool,
     reason: Option<String>,
+    approve_all: Option<bool>,
 ) -> Result<(), String> {
     let mut tx_guard = state.approval_tx.write().await;
     if let Some(tx) = tx_guard.take() {
         let decision = if approved {
-            ApprovalDecision::Approved
+            if approve_all.unwrap_or(false) {
+                ApprovalDecision::ApprovedAll
+            } else {
+                ApprovalDecision::Approved
+            }
         } else {
             ApprovalDecision::Rejected {
                 reason: reason.unwrap_or_else(|| "用户拒绝操作".to_string()),
@@ -1223,7 +2062,7 @@ async fn set_effort_level(
         "low" => EffortLevel::Low,
         "medium" | "med" => EffortLevel::Medium,
         "high" => EffortLevel::High,
-        "xhigh" | "x-high" | "extreme" => EffortLevel::XHigh,
+        "xhigh" | "x-high" | "x_high" | "extreme" => EffortLevel::XHigh,
         _ => return Err(format!("未知思考级别: {}。可选: low, medium, high, xhigh", level)),
     };
 
@@ -1231,6 +2070,138 @@ async fn set_effort_level(
     *current = effort.clone();
 
     Ok(format!("{:?}", effort))
+}
+
+// =============================================================================
+// 插件管理辅助函数
+// =============================================================================
+
+/// 获取当前项目根目录
+async fn get_project_root(state: &AppState) -> String {
+    state
+        .config
+        .read()
+        .await
+        .general
+        .project_root
+        .clone()
+        .unwrap_or_else(|| ".".to_string())
+}
+
+/// 插件状态文件路径
+fn plugin_state_path(project_root: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(project_root)
+        .join(".cncoder")
+        .join("plugin_state.json")
+}
+
+/// 插件配置目录
+fn plugin_configs_dir(project_root: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(project_root)
+        .join(".cncoder")
+        .join("plugin_configs")
+}
+
+/// 插件配置文件路径
+fn plugin_config_path(project_root: &str, name: &str) -> std::path::PathBuf {
+    let safe_name = name.replace(['/', '\\'], "_");
+    plugin_configs_dir(project_root).join(format!("{safe_name}.json"))
+}
+
+/// 加载插件状态
+async fn load_plugin_state(project_root: &str) -> Result<PluginState, String> {
+    let path = plugin_state_path(project_root);
+    if !path.exists() {
+        return Ok(PluginState::default());
+    }
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| format!("读取插件状态失败: {e}"))?;
+    serde_json::from_str(&content).map_err(|e| format!("解析插件状态失败: {e}"))
+}
+
+/// 保存插件状态
+async fn save_plugin_state(project_root: &str, plugin_state: &PluginState) -> Result<(), String> {
+    let path = plugin_state_path(project_root);
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("创建插件状态目录失败: {e}"))?;
+    }
+    let content =
+        serde_json::to_string_pretty(plugin_state).map_err(|e| format!("序列化插件状态失败: {e}"))?;
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(|e| format!("写入插件状态失败: {e}"))
+}
+
+/// 递归复制目录
+async fn copy_dir_all(src: std::path::PathBuf, dst: std::path::PathBuf) -> Result<(), String> {
+    tokio::fs::create_dir_all(&dst)
+        .await
+        .map_err(|e| format!("创建目标目录失败: {e}"))?;
+
+    let mut entries = tokio::fs::read_dir(&src)
+        .await
+        .map_err(|e| format!("读取源目录失败: {e}"))?;
+
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| format!("读取目录条目失败: {e}"))?
+    {
+        let entry_path = entry.path();
+        let file_name = entry_path
+            .file_name()
+            .ok_or_else(|| "无效的文件名".to_string())?
+            .to_os_string();
+        let dest_path = dst.join(&file_name);
+
+        if entry_path.is_dir() {
+            Box::pin(copy_dir_all(entry_path, dest_path)).await?;
+        } else {
+            tokio::fs::copy(&entry_path, &dest_path)
+                .await
+                .map_err(|e| format!("复制文件失败: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// 重新加载插件运行时
+async fn reload_plugin_runtime(state: &AppState) -> Result<(), String> {
+    let project_root = std::path::PathBuf::from(get_project_root(state).await);
+    let new_runtime = PluginRuntime::new(project_root.clone())
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("插件运行时重新加载失败，使用空实例: {}", e);
+            PluginRuntime::empty(project_root)
+        });
+    *state.plugin_runtime.write().await = new_runtime;
+    Ok(())
+}
+
+/// 查找插件目录
+async fn find_plugin_dir(project_root: &str, name: &str) -> Option<std::path::PathBuf> {
+    let search_name = name.strip_prefix('/').unwrap_or(name);
+    for base in [".cncoder", ".claude"] {
+        let base_dir = std::path::PathBuf::from(project_root).join(base);
+        if !base_dir.exists() {
+            continue;
+        }
+        let plugins_dir = base_dir.join("plugins");
+        if plugins_dir.join(search_name).is_dir() {
+            return Some(plugins_dir.join(search_name));
+        }
+        // 也搜索 Skills/Commands/Subagents 目录
+        for sub in ["skills", "commands", "subagents"] {
+            let candidate = base_dir.join(sub).join(search_name);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 // =============================================================================
@@ -1242,118 +2213,277 @@ async fn set_effort_level(
 async fn list_plugins(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<PluginInfo>, String> {
+    let project_root = get_project_root(&state).await;
+    let disabled = load_plugin_state(&project_root).await?.disabled;
+    let disabled_set: std::collections::HashSet<String> =
+        disabled.into_iter().collect();
+
     let runtime = state.plugin_runtime.read().await;
     let skills_info: Vec<PluginInfo> = runtime
         .list_commands()
         .iter()
-        .map(|(name, desc)| PluginInfo {
-            name: format!("/{}", name),
-            description: desc.to_string(),
-            enabled: true,
+        .map(|(name, desc)| {
+            let plugin_name = format!("/{}", name);
+            let enabled = !disabled_set.contains(&plugin_name);
+            PluginInfo {
+                name: plugin_name,
+                description: desc.to_string(),
+                enabled,
+            }
         })
-        .chain(
-            runtime
-                .list_subagents()
-                .iter()
-                .map(|(name, desc)| PluginInfo {
-                    name: name.to_string(),
-                    description: desc.to_string(),
-                    enabled: true,
-                }),
-        )
+        .chain(runtime.list_subagents().iter().map(|(name, desc)| {
+            let enabled = !disabled_set.contains(*name);
+            PluginInfo {
+                name: name.to_string(),
+                description: desc.to_string(),
+                enabled,
+            }
+        }))
         .collect();
 
     Ok(skills_info)
 }
 
-/// 切换插件启用状态（占位实现）
+/// 搜索 Skills（带 5 分钟缓存）
+///
+/// 搜索策略：名称匹配 > 触发词匹配 > 标签匹配 > 描述关键词匹配。
+/// 结果按匹配优先级排序，缓存 5 分钟。
+#[tauri::command]
+async fn search_skills(
+    state: tauri::State<'_, Arc<AppState>>,
+    query: String,
+) -> Result<Vec<SkillSearchResult>, String> {
+    let query_lower = query.to_lowercase();
+    if query_lower.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 1. 检查缓存（TTL 5 分钟）
+    {
+        let cache = state.skill_search_cache.read().await;
+        if let Some((timestamp, results)) = cache.get(&query_lower) {
+            if timestamp.elapsed() < std::time::Duration::from_secs(300) {
+                return Ok(results.clone());
+            }
+        }
+    }
+
+    // 2. 搜索 Skills
+    let runtime = state.plugin_runtime.read().await;
+    let metadata_list = runtime.list_skill_metadata();
+
+    let mut results: Vec<SkillSearchResult> = Vec::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 名称匹配（最高优先级）
+    for meta in &metadata_list {
+        if meta.name.to_lowercase().contains(&query_lower)
+            && seen_names.insert(meta.name.clone())
+        {
+            results.push(SkillSearchResult {
+                name: meta.name.clone(),
+                description: meta.description.clone(),
+                tags: meta.tags.clone(),
+                triggers: meta.triggers.clone(),
+                match_type: "name".to_string(),
+            });
+        }
+    }
+
+    // 触发词匹配
+    for meta in &metadata_list {
+        if meta.triggers.iter().any(|t| t.to_lowercase().contains(&query_lower))
+            && seen_names.insert(meta.name.clone())
+        {
+            results.push(SkillSearchResult {
+                name: meta.name.clone(),
+                description: meta.description.clone(),
+                tags: meta.tags.clone(),
+                triggers: meta.triggers.clone(),
+                match_type: "trigger".to_string(),
+            });
+        }
+    }
+
+    // 标签匹配
+    for meta in &metadata_list {
+        if meta.tags.iter().any(|t| t.to_lowercase().contains(&query_lower))
+            && seen_names.insert(meta.name.clone())
+        {
+            results.push(SkillSearchResult {
+                name: meta.name.clone(),
+                description: meta.description.clone(),
+                tags: meta.tags.clone(),
+                triggers: meta.triggers.clone(),
+                match_type: "tag".to_string(),
+            });
+        }
+    }
+
+    // 描述关键词匹配
+    for meta in &metadata_list {
+        let desc_lower = meta.description.to_lowercase();
+        if query_lower
+            .split_whitespace()
+            .all(|kw| desc_lower.contains(kw))
+            && seen_names.insert(meta.name.clone())
+        {
+            results.push(SkillSearchResult {
+                name: meta.name.clone(),
+                description: meta.description.clone(),
+                tags: meta.tags.clone(),
+                triggers: meta.triggers.clone(),
+                match_type: "description".to_string(),
+            });
+        }
+    }
+
+    // 3. 写入缓存
+    {
+        let mut cache = state.skill_search_cache.write().await;
+        cache.insert(query_lower, (std::time::Instant::now(), results.clone()));
+    }
+
+    Ok(results)
+}
+
+/// 切换插件启用状态
+///
+/// 将插件名称加入或移出 `.cncoder/plugin_state.json` 的 disabled 列表，
+/// 并重新加载插件运行时使变更生效。
 #[tauri::command]
 async fn toggle_plugin(
-    _state: tauri::State<'_, Arc<AppState>>,
+    state: tauri::State<'_, Arc<AppState>>,
     name: String,
     enabled: bool,
 ) -> Result<(), String> {
-    tracing::warn!("插件切换功能尚未实现: {} -> {}", name, enabled);
-    Err("插件切换功能尚未实现".to_string())
+    let project_root = get_project_root(&state).await;
+    let mut plugin_state = load_plugin_state(&project_root).await?;
+
+    if enabled {
+        plugin_state.disabled.retain(|n| n != &name);
+    } else if !plugin_state.disabled.contains(&name) {
+        plugin_state.disabled.push(name.clone());
+    }
+
+    save_plugin_state(&project_root, &plugin_state).await?;
+    reload_plugin_runtime(&state).await?;
+    tracing::info!("插件 {} 已 {}", name, if enabled { "启用" } else { "禁用" });
+    Ok(())
 }
 
-/// 安装插件（占位实现）
+/// 安装插件
+///
+/// 当前支持本地目录路径。将源目录复制到 `.cncoder/plugins/<name>/`
+/// 并重新加载插件运行时。
 #[tauri::command]
 async fn install_plugin(
-    _state: tauri::State<'_, Arc<AppState>>,
+    state: tauri::State<'_, Arc<AppState>>,
     source: String,
 ) -> Result<(), String> {
-    let _ = source;
-    Err("插件安装功能尚未实现".to_string())
+    let project_root = get_project_root(&state).await;
+    let src = std::path::PathBuf::from(source.trim());
+    if !src.exists() || !src.is_dir() {
+        return Err(format!("插件源目录不存在: {}", src.display()));
+    }
+
+    let plugin_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "无法从源路径提取插件名称".to_string())?
+        .to_string();
+    let plugins_dir = std::path::PathBuf::from(&project_root)
+        .join(".cncoder")
+        .join("plugins");
+    let dest = plugins_dir.join(&plugin_name);
+
+    tokio::fs::create_dir_all(&plugins_dir)
+        .await
+        .map_err(|e| format!("创建插件目录失败: {e}"))?;
+    copy_dir_all(src, dest).await?;
+    reload_plugin_runtime(&state).await?;
+
+    tracing::info!("插件 {} 安装完成", plugin_name);
+    Ok(())
 }
 
-/// 卸载插件（占位实现）
+/// 卸载插件
+///
+/// 从 `.cncoder/` 或 `.claude/` 目录中删除匹配的插件目录，
+/// 并重新加载插件运行时。
 #[tauri::command]
 async fn uninstall_plugin(
-    _state: tauri::State<'_, Arc<AppState>>,
+    state: tauri::State<'_, Arc<AppState>>,
     name: String,
 ) -> Result<(), String> {
-    let _ = name;
-    Err("插件卸载功能尚未实现".to_string())
+    let project_root = get_project_root(&state).await;
+    let Some(plugin_dir) = find_plugin_dir(&project_root, &name).await else {
+        return Err(format!("未找到插件: {name}"));
+    };
+
+    tokio::fs::remove_dir_all(&plugin_dir)
+        .await
+        .map_err(|e| format!("删除插件目录失败: {e}"))?;
+    reload_plugin_runtime(&state).await?;
+
+    tracing::info!("插件 {} 已卸载", name);
+    Ok(())
 }
 
-/// 获取插件配置（占位实现）
+/// 获取插件配置
+///
+/// 从 `.cncoder/plugin_configs/<name>.json` 读取配置。
+/// 若文件不存在则返回默认配置。
 #[tauri::command]
 async fn get_plugin_config(
-    _state: tauri::State<'_, Arc<AppState>>,
+    state: tauri::State<'_, Arc<AppState>>,
     name: String,
 ) -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!({
-        "name": name,
-        "enabled": true,
-    }))
+    let project_root = get_project_root(&state).await;
+    let path = plugin_config_path(&project_root, &name);
+    if !path.exists() {
+        return Ok(serde_json::json!({
+            "name": name,
+            "enabled": true,
+        }));
+    }
+
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| format!("读取插件配置失败: {e}"))?;
+    serde_json::from_str(&content).map_err(|e| format!("解析插件配置失败: {e}"))
 }
 
-/// 更新插件配置（占位实现）
+/// 更新插件配置
+///
+/// 将配置写入 `.cncoder/plugin_configs/<name>.json`。
 #[tauri::command]
 async fn update_plugin_config(
-    _state: tauri::State<'_, Arc<AppState>>,
+    state: tauri::State<'_, Arc<AppState>>,
     name: String,
     config: serde_json::Value,
 ) -> Result<(), String> {
-    let _ = (name, config);
-    Err("插件配置更新功能尚未实现".to_string())
+    let project_root = get_project_root(&state).await;
+    let path = plugin_config_path(&project_root, &name);
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("创建插件配置目录失败: {e}"))?;
+    }
+
+    let content =
+        serde_json::to_string_pretty(&config).map_err(|e| format!("序列化插件配置失败: {e}"))?;
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(|e| format!("写入插件配置失败: {e}"))?;
+
+    tracing::info!("插件 {} 配置已更新", name);
+    Ok(())
 }
 
 // =============================================================================
 // Tauri Commands - 终端
 // =============================================================================
-
-/// 启动终端进程（简单模式占位）
-#[tauri::command]
-async fn terminal_spawn(
-    command: Option<String>,
-    cwd: Option<String>,
-) -> Result<String, String> {
-    let _ = (command, cwd);
-    Err("终端持久化进程尚未实现，请使用 execute_terminal_command".to_string())
-}
-
-/// 向终端发送输入（简单模式占位）
-#[tauri::command]
-async fn terminal_write(id: String, data: String) -> Result<(), String> {
-    let _ = (id, data);
-    Err("终端写入尚未实现".to_string())
-}
-
-/// 调整终端大小（简单模式占位）
-#[tauri::command]
-async fn terminal_resize(id: String, cols: u32, rows: u32) -> Result<(), String> {
-    let _ = (id, cols, rows);
-    Err("终端调整大小尚未实现".to_string())
-}
-
-/// 终止终端进程（简单模式占位）
-#[tauri::command]
-async fn terminal_kill(id: String) -> Result<(), String> {
-    let _ = id;
-    Err("终止终端尚未实现".to_string())
-}
 
 /// 执行终端命令（简单模式，非 PTY）
 #[tauri::command]
@@ -1409,6 +2539,10 @@ async fn execute_terminal_command(
 // =============================================================================
 
 /// 获取仪表盘统计
+///
+/// 返回前端 Dashboard 组件期望的数据结构，包括 Token 使用统计、任务进度、
+/// 成本估算和最近活动。当前 Token/成本数据暂未持久化，返回零值；
+/// 任务和活动从会话历史中派生。
 #[tauri::command]
 async fn get_dashboard_stats(
     state: tauri::State<'_, Arc<AppState>>,
@@ -1419,19 +2553,266 @@ async fn get_dashboard_stats(
         .await
         .map_err(|e| e.to_string())?;
 
-    let total_messages: usize = sessions.iter().map(|s| s.message_count).sum();
+    // 从会话历史派生任务列表（每个会话映射为一个任务）
+    let tasks: Vec<TaskInfo> = sessions
+        .iter()
+        .rev()
+        .take(20)
+        .map(|s| TaskInfo {
+            id: s.id.clone(),
+            description: s
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("会话 {}", &s.id[..s.id.len().min(8)])),
+            status: match format!("{:?}", s.status).as_str() {
+                "Completed" => "completed".to_string(),
+                "Error" => "failed".to_string(),
+                _ => "active".to_string(),
+            },
+            tokens_used: 0,
+            created_at: s.created_at.to_rfc3339(),
+        })
+        .collect();
 
-    let plugin_runtime = state.plugin_runtime.read().await;
-    let active_plugins = plugin_runtime.list_commands().len() + plugin_runtime.list_subagents().len();
-
-    let available_tools = state.executor.registry().count();
+    // 从会话历史派生最近活动
+    let recent_activities: Vec<ActivityRecord> = sessions
+        .iter()
+        .rev()
+        .take(20)
+        .map(|s| ActivityRecord {
+            id: s.id.clone(),
+            action: "对话".to_string(),
+            target: s
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("会话 {}", &s.id[..s.id.len().min(8)])),
+            timestamp: s.updated_at.to_rfc3339(),
+            tokens_used: 0,
+        })
+        .collect();
 
     Ok(DashboardStats {
-        total_sessions: sessions.len(),
-        total_messages,
-        active_plugins,
-        available_tools,
+        token_usage: TokenUsageStats {
+            today: 0,
+            week: 0,
+            month: 0,
+            by_model: HashMap::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+        },
+        tasks,
+        cost: CostEstimate {
+            today: 0.0,
+            week: 0.0,
+            month: 0.0,
+            budget: None,
+            currency: "CNY".to_string(),
+        },
+        recent_activities,
     })
+}
+
+// =============================================================================
+// Tauri Commands - MCP 服务器管理
+// =============================================================================
+
+/// 获取 MCP 服务器状态
+///
+/// 对所有已注册的 MCP 客户端执行健康检查，通过 `list_tools` 验证连接是否可用，
+/// 并返回每个服务器的名称、连接状态、工具数量、传输类型和响应延迟。
+#[tauri::command]
+async fn get_mcp_server_status(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<McpServerStatus>, String> {
+    let mut clients = state.mcp_clients.lock().await;
+    let mut statuses = Vec::new();
+
+    for client in clients.iter_mut() {
+        let transport = client.transport_type().to_string();
+        let name = client.server_name().to_string();
+
+        let start = std::time::Instant::now();
+        match client.list_tools().await {
+            Ok(tools) => {
+                let latency_ms = start.elapsed().as_millis() as u64;
+                statuses.push(McpServerStatus {
+                    name,
+                    connected: true,
+                    tool_count: tools.len(),
+                    transport,
+                    latency_ms: Some(latency_ms),
+                });
+            }
+            Err(e) => {
+                tracing::warn!("MCP 服务器 '{}' 健康检查失败: {}", name, e);
+                statuses.push(McpServerStatus {
+                    name,
+                    connected: false,
+                    tool_count: 0,
+                    transport,
+                    latency_ms: None,
+                });
+            }
+        }
+    }
+
+    Ok(statuses)
+}
+
+/// 安装 MCP Skill（带 dry-run 验证）
+///
+/// 启动 MCP 服务器并调用 list_tools 验证连接是否正常。
+/// 验证通过后，将工具注册到工具注册表并将客户端添加到 MCP 客户端列表。
+/// 验证失败则返回错误，不保留客户端。
+#[tauri::command]
+async fn install_mcp_skill(
+    state: tauri::State<'_, Arc<AppState>>,
+    name: String,
+    command: String,
+    args: Vec<String>,
+    env: HashMap<String, String>,
+) -> Result<serde_json::Value, String> {
+    // 1. 创建 MCP 客户端配置
+    let config = McpServerConfig {
+        name: name.clone(),
+        command,
+        args,
+        env,
+    };
+
+    // 2. 创建并启动客户端（带 30 秒超时）
+    let mut client = McpClient::new(config);
+    client.set_server_name(name.clone());
+
+    let start_timeout = std::time::Duration::from_secs(30);
+    match tokio::time::timeout(start_timeout, client.start()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let _ = client.stop().await;
+            return Err(format!("MCP 服务器 '{}' 启动失败: {}", name, e));
+        }
+        Err(_) => {
+            let _ = client.stop().await;
+            return Err(format!("MCP 服务器 '{}' 启动超时（30秒）", name));
+        }
+    }
+
+    // 3. 验证：调用 list_tools（带 15 秒超时）
+    let list_timeout = std::time::Duration::from_secs(15);
+    let tools = match tokio::time::timeout(list_timeout, client.list_tools()).await {
+        Ok(Ok(tools)) => tools,
+        Ok(Err(e)) => {
+            let _ = client.stop().await;
+            return Err(format!("MCP 服务器 '{}' list_tools 失败: {}", name, e));
+        }
+        Err(_) => {
+            let _ = client.stop().await;
+            return Err(format!("MCP 服务器 '{}' list_tools 超时（15秒）", name));
+        }
+    };
+
+    let tool_count = tools.len();
+
+    // 4. 注册工具到工具注册表
+    {
+        let registry = state.executor.registry();
+        registry.register_mcp_tools(tools, &name);
+    }
+
+    // 5. 将客户端添加到 MCP 客户端列表（共享，与 ToolExecutor/AgentLoop 共用）
+    {
+        let mut clients = state.mcp_clients.lock().await;
+        clients.push(client);
+    }
+
+    tracing::info!(
+        "MCP 服务器 '{}' 安装成功，注册了 {} 个工具",
+        name,
+        tool_count
+    );
+
+    Ok(serde_json::json!({
+        "success": true,
+        "server_name": name,
+        "tool_count": tool_count,
+        "message": format!("MCP 服务器 '{}' 安装成功，注册了 {} 个工具", name, tool_count),
+    }))
+}
+
+/// 重新加载 MCP 服务器
+///
+/// 停止当前所有 MCP 客户端，清空客户端列表，并取消注册相关工具。
+/// 当前版本仅支持动态安装的 MCP 服务器；持久化配置将在后续版本支持。
+#[tauri::command]
+async fn reload_mcp_servers(state: tauri::State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
+    let mut clients = state.mcp_clients.lock().await;
+    let count = clients.len();
+
+    // 收集所有服务器名称，用于取消注册工具
+    let server_names: Vec<String> = clients
+        .iter()
+        .map(|c| c.server_name().to_string())
+        .collect();
+
+    while let Some(mut client) = clients.pop() {
+        if let Err(e) = client.stop().await {
+            tracing::warn!("停止 MCP 客户端失败: {}", e);
+        }
+    }
+
+    // 取消注册所有 MCP 工具
+    {
+        let registry = state.executor.registry();
+        for name in server_names {
+            registry.unregister_mcp_tools(&name);
+        }
+    }
+
+    tracing::info!("已重新加载 MCP 服务器，清理了 {} 个旧客户端", count);
+
+    Ok(serde_json::json!({
+        "success": true,
+        "reloaded": count,
+        "message": format!("已重新加载 MCP 服务器（清理 {} 个旧客户端）", count),
+    }))
+}
+
+/// 卸载 MCP 服务器
+///
+/// 按名称查找并停止 MCP 客户端，从客户端列表中移除，并取消注册其工具。
+#[tauri::command]
+async fn uninstall_mcp_server(
+    state: tauri::State<'_, Arc<AppState>>,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    let mut clients = state.mcp_clients.lock().await;
+
+    let mut removed = false;
+    let mut i = 0;
+    while i < clients.len() {
+        if clients[i].server_name() == name {
+            let mut client = clients.remove(i);
+            if let Err(e) = client.stop().await {
+                tracing::warn!("停止 MCP 客户端 '{}' 失败: {}", name, e);
+            }
+            removed = true;
+            break;
+        } else {
+            i += 1;
+        }
+    }
+
+    if removed {
+        let registry = state.executor.registry();
+        registry.unregister_mcp_tools(&name);
+        tracing::info!("已卸载 MCP 服务器: {}", name);
+        Ok(serde_json::json!({
+            "success": true,
+            "message": format!("已卸载 MCP 服务器 '{}'", name),
+        }))
+    } else {
+        Err(format!("未找到 MCP 服务器 '{}'", name))
+    }
 }
 
 // =============================================================================
@@ -1450,14 +2831,14 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(app_state))
         .invoke_handler(tauri::generate_handler![
-            // 基础
-            greet,
             // 对话（Agent 集成）
             send_message,
             get_messages,
             stop_inference,
+            health_check,
             // 聊天（兼容旧接口）
             chat,
             inline_completion,
@@ -1468,6 +2849,10 @@ pub fn run() {
             read_file,
             write_file_content,
             write_file,
+            create_dir,
+            delete_file,
+            search_files,
+            grep_content,
             // 配置
             get_config,
             set_config,
@@ -1481,6 +2866,7 @@ pub fn run() {
             new_session,
             // 工具
             list_tools,
+            list_available_tools,
             execute_tool,
             get_tool_definitions,
             // 审批
@@ -1494,15 +2880,21 @@ pub fn run() {
             uninstall_plugin,
             get_plugin_config,
             update_plugin_config,
+            // Skill 搜索
+            search_skills,
             // 终端
-            terminal_spawn,
-            terminal_write,
-            terminal_resize,
-            terminal_kill,
             execute_terminal_command,
             // 仪表盘
             get_dashboard_stats,
+            // MCP 服务器管理
+            get_mcp_server_status,
+            install_mcp_skill,
+            reload_mcp_servers,
+            uninstall_mcp_server,
         ])
         .run(tauri::generate_context!())
-        .expect("启动 Tauri 应用失败");
+        .unwrap_or_else(|e| {
+            eprintln!("启动 Tauri 应用失败: {}", e);
+            std::process::exit(1);
+        });
 }

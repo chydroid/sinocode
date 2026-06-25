@@ -796,13 +796,13 @@ impl AnthropicProvider {
                 "system" => {
                     result.push(serde_json::json!({
                         "role": "system",
-                        "content": m.content,
+                        "content": serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null),
                     }));
                 }
                 "user" => {
                     result.push(serde_json::json!({
                         "role": "user",
-                        "content": m.content,
+                        "content": serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null),
                     }));
                 }
                 "assistant" => {
@@ -813,7 +813,7 @@ impl AnthropicProvider {
                         if !m.content.is_empty() {
                             content_blocks.push(serde_json::json!({
                                 "type": "text",
-                                "text": m.content,
+                                "text": m.content.as_text(),
                             }));
                         }
                         // 添加 tool_use 块
@@ -835,7 +835,7 @@ impl AnthropicProvider {
                         // 无工具调用时，使用字符串格式
                         result.push(serde_json::json!({
                             "role": "assistant",
-                            "content": m.content,
+                            "content": m.content.as_text(),
                         }));
                     }
                 }
@@ -844,7 +844,7 @@ impl AnthropicProvider {
                     let tool_result_block = serde_json::json!({
                         "type": "tool_result",
                         "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
-                        "content": m.content,
+                        "content": m.content.as_text(),
                     });
 
                     // 检查前一条消息是否也是 tool 转换的 user 消息，如果是则合并
@@ -1668,7 +1668,7 @@ impl WenxinProvider {
                 "system" => {
                     result.push(serde_json::json!({
                         "role": "user",
-                        "content": m.content,
+                        "content": m.content.as_text(),
                     }));
                     result.push(serde_json::json!({
                         "role": "assistant",
@@ -1678,20 +1678,20 @@ impl WenxinProvider {
                 "user" => {
                     result.push(serde_json::json!({
                         "role": "user",
-                        "content": m.content,
+                        "content": m.content.as_text(),
                     }));
                 }
                 "assistant" => {
                     result.push(serde_json::json!({
                         "role": "assistant",
-                        "content": m.content,
+                        "content": m.content.as_text(),
                     }));
                 }
                 "tool" => {
                     // 文心一言的 tool 消息格式不同，简化处理
                     result.push(serde_json::json!({
                         "role": "assistant",
-                        "content": format!("[工具结果] {}", m.content),
+                        "content": format!("[工具结果] {}", m.content.as_text()),
                     }));
                 }
                 _ => {}

@@ -12,6 +12,189 @@
 use serde::{Deserialize, Serialize};
 
 // =============================================================================
+// 多模态内容块
+// =============================================================================
+
+/// 消息内容块
+///
+/// 支持多模态输入：文本、图像、工具调用、工具结果。
+/// 兼容 OpenAI 和 Anthropic 的内容块格式。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ContentBlock {
+    /// 文本内容
+    #[serde(rename = "text")]
+    Text { text: String },
+    /// 图像内容
+    #[serde(rename = "image")]
+    Image {
+        /// 图像来源（Base64 或 URL）
+        source: ImageSource,
+    },
+    /// 工具调用
+    #[serde(rename = "tool_use")]
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    /// 工具结果
+    #[serde(rename = "tool_result")]
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
+/// 图像来源
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ImageSource {
+    /// Base64 编码
+    #[serde(rename = "base64")]
+    Base64 { media_type: String, data: String },
+    /// URL
+    #[serde(rename = "url")]
+    Url { url: String },
+}
+
+/// 消息内容类型
+///
+/// 兼容旧格式：纯文本消息使用 `Text` 变体（序列化为 JSON 字符串）；
+/// 多模态消息使用 `Blocks` 变体（序列化为 JSON 数组）。
+#[derive(Debug, Clone)]
+pub enum MessageContent {
+    /// 纯文本（向后兼容）
+    Text(String),
+    /// 内容块数组（多模态）
+    Blocks(Vec<ContentBlock>),
+}
+
+impl MessageContent {
+    /// 从字符串创建
+    pub fn text(s: impl Into<String>) -> Self {
+        MessageContent::Text(s.into())
+    }
+
+    /// 从内容块数组创建
+    pub fn blocks(blocks: Vec<ContentBlock>) -> Self {
+        MessageContent::Blocks(blocks)
+    }
+
+    /// 获取纯文本内容（如果是 Blocks，拼接所有 Text 块）
+    pub fn as_text(&self) -> String {
+        match self {
+            MessageContent::Text(s) => s.clone(),
+            MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    /// 是否为空
+    pub fn is_empty(&self) -> bool {
+        match self {
+            MessageContent::Text(s) => s.is_empty(),
+            MessageContent::Blocks(blocks) => blocks.is_empty(),
+        }
+    }
+
+    /// 是否包含图像
+    pub fn has_image(&self) -> bool {
+        match self {
+            MessageContent::Text(_) => false,
+            MessageContent::Blocks(blocks) => {
+                blocks.iter().any(|b| matches!(b, ContentBlock::Image { .. }))
+            }
+        }
+    }
+}
+
+impl Default for MessageContent {
+    fn default() -> Self {
+        MessageContent::Text(String::new())
+    }
+}
+
+impl From<String> for MessageContent {
+    fn from(s: String) -> Self {
+        MessageContent::Text(s)
+    }
+}
+
+impl From<&str> for MessageContent {
+    fn from(s: &str) -> Self {
+        MessageContent::Text(s.to_string())
+    }
+}
+
+impl std::fmt::Display for MessageContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_text())
+    }
+}
+
+impl std::ops::Deref for MessageContent {
+    type Target = str;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            MessageContent::Text(s) => s,
+            // Blocks 变体无法返回 &str（文本是动态计算的），
+            // 返回空字符串以避免 panic，调用方应使用 as_text() 获取完整文本
+            MessageContent::Blocks(_) => "",
+        }
+    }
+}
+
+impl From<MessageContent> for String {
+    fn from(content: MessageContent) -> String {
+        content.as_text()
+    }
+}
+
+impl From<&MessageContent> for String {
+    fn from(content: &MessageContent) -> String {
+        content.as_text()
+    }
+}
+
+impl Serialize for MessageContent {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            MessageContent::Text(s) => serializer.serialize_str(s),
+            MessageContent::Blocks(blocks) => blocks.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MessageContent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        if let Some(s) = value.as_str() {
+            Ok(MessageContent::Text(s.to_string()))
+        } else if value.is_array() {
+            let blocks: Vec<ContentBlock> =
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            Ok(MessageContent::Blocks(blocks))
+        } else {
+            Ok(MessageContent::Text(value.to_string()))
+        }
+    }
+}
+
+// =============================================================================
 // 扩展思考（Extended Thinking）
 // =============================================================================
 
@@ -94,13 +277,14 @@ pub struct ThinkingBlock {
 /// 对话消息
 ///
 /// 表示对话中的一条消息，可以是用户消息、系统指令或模型响应。
+/// `content` 字段支持纯文本（向后兼容）和多模态内容块。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     /// 消息角色：system, user, assistant, tool
     pub role: String,
 
-    /// 消息内容
-    pub content: String,
+    /// 消息内容（纯文本或多模态内容块数组）
+    pub content: MessageContent,
 
     /// 工具调用（仅 assistant 角色）
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,12 +303,25 @@ pub struct ChatMessage {
     pub reasoning_content: Option<String>,
 }
 
+impl Default for ChatMessage {
+    fn default() -> Self {
+        Self {
+            role: "user".to_string(),
+            content: MessageContent::Text(String::new()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+        }
+    }
+}
+
 impl ChatMessage {
     /// 创建用户消息
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: "user".to_string(),
-            content: content.into(),
+            content: MessageContent::Text(content.into()),
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -136,7 +333,7 @@ impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: "system".to_string(),
-            content: content.into(),
+            content: MessageContent::Text(content.into()),
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -148,7 +345,7 @@ impl ChatMessage {
     pub fn assistant(content: impl Into<String>) -> Self {
         Self {
             role: "assistant".to_string(),
-            content: content.into(),
+            content: MessageContent::Text(content.into()),
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -160,7 +357,7 @@ impl ChatMessage {
     pub fn assistant_with_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self {
             role: "assistant".to_string(),
-            content: content.into(),
+            content: MessageContent::Text(content.into()),
             tool_calls: Some(tool_calls),
             tool_call_id: None,
             name: None,
@@ -172,9 +369,39 @@ impl ChatMessage {
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             role: "tool".to_string(),
-            content: content.into(),
+            content: MessageContent::Text(content.into()),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
+            name: None,
+            reasoning_content: None,
+        }
+    }
+
+    /// 创建纯文本用户消息（显式语义）
+    pub fn user_text(text: &str) -> Self {
+        Self::user(text)
+    }
+
+    /// 创建多模态用户消息（文本 + 图像）
+    ///
+    /// `images` 为 `(media_type, base64_data)` 元组列表。
+    pub fn user_multimodal(text: &str, images: Vec<(String, String)>) -> Self {
+        let mut blocks = vec![ContentBlock::Text {
+            text: text.to_string(),
+        }];
+        for (media_type, base64_data) in images {
+            blocks.push(ContentBlock::Image {
+                source: ImageSource::Base64 {
+                    media_type,
+                    data: base64_data,
+                },
+            });
+        }
+        Self {
+            role: "user".to_string(),
+            content: MessageContent::Blocks(blocks),
+            tool_calls: None,
+            tool_call_id: None,
             name: None,
             reasoning_content: None,
         }
@@ -520,7 +747,7 @@ mod tests {
     fn test_chat_message_user() {
         let msg = ChatMessage::user("Hello");
         assert_eq!(msg.role, "user");
-        assert_eq!(msg.content, "Hello");
+        assert_eq!(msg.content.as_text(), "Hello");
     }
 
     #[test]

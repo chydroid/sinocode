@@ -1,4 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import FileTree from "./FileTree";
 import Editor from "./Editor";
 import ChatPanel from "./ChatPanel";
@@ -8,7 +10,10 @@ import SessionHistory from "./SessionHistory";
 import PluginManager from "./PluginManager";
 import Dashboard from "./Dashboard";
 import Terminal from "./Terminal";
-import type { SessionDetail } from "../types";
+import SearchPanel from "./SearchPanel";
+import Settings from "./Settings";
+import { useAgent } from "../hooks/useAgent";
+import type { SessionDetail, AppConfig } from "../types";
 
 // 面板最小宽度
 const MIN_PANEL_WIDTH = 200;
@@ -33,6 +38,57 @@ export default function Layout() {
   // 终端面板状态
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalHeight, setTerminalHeight] = useState(TERMINAL_DEFAULT_HEIGHT);
+  // 文件搜索面板状态
+  const [showSearchPanel, setShowSearchPanel] = useState(false);
+  // 设置面板状态
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  // Agent 状态（用于状态栏展示）
+  const {
+    tokenCount,
+    cost,
+    contextUsage,
+    currentIteration,
+    maxIterations,
+    modelName: agentModelName,
+  } = useAgent();
+
+  // 配置与连接状态
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [isConnected, setIsConnected] = useState(false);
+
+  // 加载应用配置
+  useEffect(() => {
+    const loadConfig = async () => {
+      try {
+        const cfg = await invoke<AppConfig>("get_config");
+        setConfig(cfg);
+      } catch (e) {
+        console.error("加载配置失败:", e);
+      }
+    };
+    loadConfig();
+  }, []);
+
+  // 定期健康检查
+  useEffect(() => {
+    if (!config?.default_provider) return;
+
+    const checkHealth = async () => {
+      try {
+        const healthy = await invoke<boolean>("health_check");
+        setIsConnected(healthy);
+      } catch {
+        setIsConnected(false);
+      }
+    };
+
+    checkHealth();
+    const interval = setInterval(checkHealth, 30000);
+    return () => clearInterval(interval);
+  }, [config?.default_provider]);
+
+  const displayModelName = agentModelName || config?.default_model || config?.model || "";
 
   // 拖拽调整宽度
   const dragging = useRef<"fileTree" | "chatPanel" | "terminal" | null>(null);
@@ -108,11 +164,12 @@ export default function Layout() {
   );
 
   // 会话恢复处理
+  const [loadedSession, setLoadedSession] = useState<SessionDetail | null>(null);
   const handleSelectSession = useCallback(
-    (_session: SessionDetail) => {
+    (session: SessionDetail) => {
       setRightPanel("chat");
       setRightPanelCollapsed(false);
-      // TODO: 将 session.messages 传递给 ChatPanel
+      setLoadedSession(session);
     },
     []
   );
@@ -122,11 +179,63 @@ export default function Layout() {
     setTerminalOpen((prev) => !prev);
   }, []);
 
+  // 全局快捷键：文件搜索 (Ctrl+P) 和内容搜索 (Ctrl+Shift+F)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Ctrl+P - 文件搜索
+      if (e.ctrlKey && e.key === "p" && !e.shiftKey) {
+        e.preventDefault();
+        setShowSearchPanel(true);
+      }
+      // Ctrl+Shift+F - 内容搜索
+      if (e.ctrlKey && e.shiftKey && (e.key === "F" || e.key === "f")) {
+        e.preventDefault();
+        setShowSearchPanel(true);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
+  // 打开文件（通过事件分发到 Editor 组件）
+  const handleOpenFile = useCallback((path: string) => {
+    window.dispatchEvent(new CustomEvent("open-file", { detail: path }));
+  }, []);
+
+  // 监听拖放文件事件（Tauri 2.x drag-drop）
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let mounted = true;
+    (async () => {
+      unlisten = await listen<{ paths: string[] }>("tauri://drag-drop", (event) => {
+        const paths = event.payload?.paths;
+        if (paths && paths.length > 0) {
+          // 打开第一个拖入的文件
+          handleOpenFile(paths[0]);
+        }
+      });
+      // 处理在 listen resolve 前组件已卸载的情况
+      if (!mounted && unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+    })();
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, [handleOpenFile]);
+
   // 渲染右侧面板内容
   const renderRightPanel = () => {
     switch (rightPanel) {
       case "chat":
-        return <ChatPanel />;
+        return (
+          <ChatPanel
+            loadedSession={loadedSession}
+            onSessionLoaded={() => setLoadedSession(null)}
+          />
+        );
       case "sessionHistory":
         return (
           <SessionHistory
@@ -151,6 +260,7 @@ export default function Layout() {
         onTogglePluginManager={() => handleToggleRightPanel("pluginManager")}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
         onToggleTerminal={handleToggleTerminal}
+        onOpenSettings={() => setSettingsOpen(true)}
         fileTreeCollapsed={fileTreeCollapsed}
         chatPanelCollapsed={rightPanelCollapsed || rightPanel !== "chat"}
         sessionHistoryActive={!rightPanelCollapsed && rightPanel === "sessionHistory"}
@@ -222,9 +332,27 @@ export default function Layout() {
 
       {/* 底部状态栏 */}
       <StatusBar
+        isConnected={isConnected}
+        tokenCount={tokenCount}
+        modelName={displayModelName}
+        cost={cost}
+        contextUsage={contextUsage}
+        currentIteration={currentIteration}
+        maxIterations={maxIterations}
         terminalOpen={terminalOpen}
         onToggleTerminal={handleToggleTerminal}
       />
+
+      {/* 文件搜索面板 */}
+      <SearchPanel
+        isOpen={showSearchPanel}
+        onClose={() => setShowSearchPanel(false)}
+        onOpenFile={handleOpenFile}
+        projectRoot={config?.project_root || ""}
+      />
+
+      {/* 设置面板 */}
+      {settingsOpen && <Settings onClose={() => setSettingsOpen(false)} />}
     </div>
   );
 }

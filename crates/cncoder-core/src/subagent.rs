@@ -15,10 +15,61 @@ use crate::error::{CoreError, CoreResult};
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::types::{ChatMessage, ChatRequest, ToolDefinition};
 use cncoder_tools::executor::ToolExecutor;
-use cncoder_tools::types::RiskLevel;
+use cncoder_tools::types::{RiskLevel, Tool, ToolCategory};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
+
+// =============================================================================
+// 子代理共享黑板
+// =============================================================================
+
+/// 子代理共享黑板，允许子代理间共享中间发现
+///
+/// 在并行执行多个子代理时，所有子代理共享同一个黑板实例。
+/// 子代理可以通过 `blackboard_write` 工具写入发现，通过 `blackboard_read` 工具
+/// 读取其他子代理写入的内容，从而实现子代理间的通信与协作。
+pub struct SharedBlackboard {
+    entries: RwLock<HashMap<String, String>>,
+}
+
+impl SharedBlackboard {
+    /// 创建空的黑板
+    pub fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// 读取指定键的值，键不存在时返回 None
+    pub async fn read(&self, key: &str) -> Option<String> {
+        self.entries.read().await.get(key).cloned()
+    }
+
+    /// 写入键值对，覆盖已有值
+    pub async fn write(&self, key: &str, value: String) {
+        self.entries.write().await.insert(key.to_string(), value);
+    }
+
+    /// 读取所有条目（克隆）
+    pub async fn read_all(&self) -> HashMap<String, String> {
+        self.entries.read().await.clone()
+    }
+
+    /// 清空黑板
+    pub async fn clear(&self) {
+        self.entries.write().await.clear();
+    }
+}
+
+impl Default for SharedBlackboard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 // =============================================================================
 // 任务复杂度级别
@@ -160,6 +211,12 @@ pub struct SubagentConfig {
     /// 执行模式
     #[serde(default)]
     pub execution_mode: SubagentExecutionMode,
+    /// 取消令牌，用于中断正在执行的子代理
+    ///
+    /// 该字段不参与序列化/反序列化。反序列化时会创建一个新的未触发令牌。
+    /// 克隆令牌会共享内部状态，因此取消任一克隆会取消所有关联的令牌。
+    #[serde(skip, default = "CancellationToken::new")]
+    pub cancellation_token: CancellationToken,
 }
 
 impl Default for SubagentConfig {
@@ -175,6 +232,7 @@ impl Default for SubagentConfig {
             allowed_tools: None,
             model_selection: ModelSelectionStrategy::default(),
             execution_mode: SubagentExecutionMode::default(),
+            cancellation_token: CancellationToken::new(),
         }
     }
 }
@@ -229,6 +287,8 @@ struct ActiveSubagent {
     name: String,
     started_at: chrono::DateTime<chrono::Utc>,
     status: SubagentStatus,
+    /// 取消令牌，与 SubagentConfig.cancellation_token 共享内部状态
+    cancellation_token: CancellationToken,
 }
 
 /// 子代理信息（用于列表显示）
@@ -265,6 +325,8 @@ pub struct SubagentManager {
     default_provider: String,
     /// 默认模型名称
     default_model: String,
+    /// 子代理共享黑板，用于子代理间通信
+    blackboard: Arc<SharedBlackboard>,
 }
 
 impl SubagentManager {
@@ -278,6 +340,7 @@ impl SubagentManager {
             active_agents: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             default_provider,
             default_model,
+            blackboard: Arc::new(SharedBlackboard::new()),
         }
     }
 
@@ -299,6 +362,7 @@ impl SubagentManager {
                 name: config.name.clone(),
                 started_at: chrono::Utc::now(),
                 status: SubagentStatus::Running,
+                cancellation_token: config.cancellation_token.clone(),
             });
         }
 
@@ -315,6 +379,11 @@ impl SubagentManager {
             if let Some(agent) = agents.iter_mut().find(|a| a.id == id) {
                 agent.status = if result.is_ok() {
                     SubagentStatus::Completed
+                } else if agent.status == SubagentStatus::Cancelled
+                    || config.cancellation_token.is_cancelled()
+                {
+                    // 保留 Cancelled 状态：可能由 cancel() 方法或取消令牌触发
+                    SubagentStatus::Cancelled
                 } else {
                     SubagentStatus::Failed
                 };
@@ -378,15 +447,18 @@ impl SubagentManager {
             let active_agents = self.active_agents.clone();
             let default_provider = self.default_provider.clone();
             let default_model = self.default_model.clone();
+            let blackboard = self.blackboard.clone();
 
             join_set.spawn(async move {
                 // 在每个 tokio task 中创建独立的 SubagentManager
+                // 所有子代理共享同一个 blackboard 实例
                 let manager = SubagentManager {
                     provider,
                     executor,
                     active_agents,
                     default_provider,
                     default_model,
+                    blackboard,
                 };
                 manager.execute(config, task).await
             });
@@ -454,13 +526,15 @@ impl SubagentManager {
 
     /// 取消子代理
     ///
-    /// 将指定 ID 的子代理状态标记为 Cancelled。
-    /// 注意：当前实现为标记取消，不中断正在运行的推理。
+    /// 将指定 ID 的子代理状态标记为 Cancelled，并触发取消令牌中断正在运行的推理。
+    /// 取消令牌会中止 `run_agent_loop_inline` 中通过 `tokio::select!` 监听的推理调用。
     pub async fn cancel(&self, id: &str) -> CoreResult<()> {
         let mut agents = self.active_agents.write().await;
         if let Some(agent) = agents.iter_mut().find(|a| a.id == id) {
             agent.status = SubagentStatus::Cancelled;
-            info!("子代理 [{}] 已取消", id);
+            // 触发取消令牌，中断正在进行的推理调用
+            agent.cancellation_token.cancel();
+            info!("子代理 [{}] 已取消（触发取消令牌）", id);
             Ok(())
         } else {
             Err(CoreError::Internal(format!("子代理 {} 不存在或已完成", id)))
@@ -486,6 +560,7 @@ impl SubagentManager {
                 ]),
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
+                cancellation_token: CancellationToken::new(),
             },
             // Plan: 规划代理
             SubagentConfig {
@@ -503,6 +578,7 @@ impl SubagentManager {
                 ]),
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
+                cancellation_token: CancellationToken::new(),
             },
             // General: 通用代理
             SubagentConfig {
@@ -516,6 +592,7 @@ impl SubagentManager {
                 allowed_tools: None,
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
+                cancellation_token: CancellationToken::new(),
             },
         ]
     }
@@ -595,6 +672,10 @@ impl SubagentManager {
             }
 
             // 检查子代理是否已被取消
+            // 优先检查取消令牌（由 cancel() 方法触发），同时保留状态检查作为后备
+            if config.cancellation_token.is_cancelled() {
+                return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
+            }
             {
                 let agents = self.active_agents.read().await;
                 if let Some(agent) = agents.iter().find(|a| a.id == id) {
@@ -619,13 +700,17 @@ impl SubagentManager {
             // 编码任务使用低 temperature，确保确定性输出
             request = request.with_temperature(0.2);
 
-            // 调用模型推理
+            // 调用模型推理，同时监听取消令牌
+            // 取消令牌触发时立即中断正在进行的 HTTP 请求
             debug!("子代理 [{}] 第 {} 次推理", id, iterations + 1);
-            let response = self
-                .provider
-                .chat(request)
-                .await
-                .map_err(|e| CoreError::ModelError(format!("{}", e)))?;
+            let response = tokio::select! {
+                r = self.provider.chat(request) => {
+                    r.map_err(|e| CoreError::ModelError(format!("{}", e)))?
+                }
+                _ = config.cancellation_token.cancelled() => {
+                    return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
+                }
+            };
 
             // 统计 Token 使用（使用 saturating_add 防止溢出）
             total_tokens = total_tokens.saturating_add(response.usage.total_tokens as usize);
@@ -651,7 +736,7 @@ impl SubagentManager {
             // 如果没有工具调用，说明模型返回了最终回复
             if tool_calls.is_empty() {
                 debug!("子代理 [{}] 返回最终回复", id);
-                return Ok((content, total_tokens, iterations + 1));
+                return Ok((content.as_text(), total_tokens, iterations + 1));
             }
 
             // 执行工具调用
@@ -662,6 +747,15 @@ impl SubagentManager {
                 // 解析工具参数
                 let args: serde_json::Value =
                     serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
+
+                // 处理黑板工具：绕过正常工具执行路径
+                // 黑板工具是子代理专有的，不经过权限检查和工具执行器
+                if tool_name == "blackboard_read" || tool_name == "blackboard_write" {
+                    let result_content = self.execute_blackboard_tool(&tool_name, &args).await;
+                    debug!("子代理 [{}] 执行黑板工具: {}", id, tool_name);
+                    messages.push(ChatMessage::tool_result(&call_id, &result_content));
+                    continue;
+                }
 
                 // 权限检查：只读代理不允许执行写操作
                 self.check_permission(config, &tool_name, &args)?;
@@ -700,7 +794,7 @@ impl SubagentManager {
             .iter()
             .rev()
             .find(|m| m.role == "assistant")
-            .map(|m| m.content.clone())
+            .map(|m| m.content.as_text())
             .unwrap_or_default();
 
         Ok((final_output, total_tokens, iterations))
@@ -823,10 +917,13 @@ impl SubagentManager {
     }
 
     /// 根据配置过滤可用工具
+    ///
+    /// 从工具注册表中筛选允许的工具，并注入子代理专用的黑板工具
+    /// （`blackboard_read` 和 `blackboard_write`），使子代理能够通过黑板共享发现。
     fn filter_tools(&self, config: &SubagentConfig) -> Vec<ToolDefinition> {
         let all_tools = self.executor.registry().all();
 
-        all_tools
+        let mut tools: Vec<ToolDefinition> = all_tools
             .iter()
             .filter(|tool| {
                 // 如果有允许列表，只保留列表中的工具
@@ -836,8 +933,58 @@ impl SubagentManager {
                     true
                 }
             })
-            .map(|t| tool_to_definition(t))
-            .collect()
+            .map(tool_to_definition)
+            .collect();
+
+        // 注入黑板工具（子代理专有，不受 allowed_tools 限制）
+        tools.push(tool_to_definition(&create_blackboard_read_tool()));
+        tools.push(tool_to_definition(&create_blackboard_write_tool()));
+
+        tools
+    }
+
+    /// 执行黑板工具（blackboard_read / blackboard_write）
+    ///
+    /// 黑板工具不经过 ToolExecutor，直接操作共享黑板。
+    async fn execute_blackboard_tool(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> String {
+        match tool_name {
+            "blackboard_read" => {
+                let key = args.get("key").and_then(|v| v.as_str());
+                if let Some(key) = key {
+                    self.blackboard
+                        .read(key)
+                        .await
+                        .unwrap_or_else(|| format!("键 '{}' 不存在", key))
+                } else {
+                    let all = self.blackboard.read_all().await;
+                    if all.is_empty() {
+                        "黑板为空".to_string()
+                    } else {
+                        all.iter()
+                            .map(|(k, v)| format!("{}: {}", k, v))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                }
+            }
+            "blackboard_write" => {
+                let key = args
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let value = args
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                self.blackboard.write(key, value.to_string()).await;
+                format!("已写入黑板: {}={}", key, value)
+            }
+            _ => format!("未知的黑板工具: {}", tool_name),
+        }
     }
 
     /// 检查工具调用是否被权限允许
@@ -942,6 +1089,54 @@ impl SubagentManager {
         }
         Ok(())
     }
+}
+
+// =============================================================================
+// 黑板工具定义
+// =============================================================================
+
+/// 创建黑板读取工具定义
+///
+/// 子代理通过此工具从共享黑板读取其他子代理写入的发现。
+/// 不传 key 时返回所有条目。
+fn create_blackboard_read_tool() -> Tool {
+    Tool::new(
+        "blackboard_read",
+        "从共享黑板读取其他子代理的发现。参数: key - 要读取的键，不填则返回所有条目。",
+        ToolCategory::System,
+        RiskLevel::Low,
+    )
+    .with_parameters(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "key": {
+                "type": "string",
+                "description": "要读取的键（可选，不填返回所有）"
+            }
+        }
+    }))
+    .with_parallelizable(true)
+}
+
+/// 创建黑板写入工具定义
+///
+/// 子代理通过此工具向共享黑板写入发现，供其他子代理使用。
+fn create_blackboard_write_tool() -> Tool {
+    Tool::new(
+        "blackboard_write",
+        "向共享黑板写入发现，供其他子代理使用。参数: key - 键, value - 值",
+        ToolCategory::System,
+        RiskLevel::Low,
+    )
+    .with_parameters(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "key": { "type": "string", "description": "键" },
+            "value": { "type": "string", "description": "值" }
+        },
+        "required": ["key", "value"]
+    }))
+    .with_parallelizable(true)
 }
 
 // =============================================================================
@@ -1059,6 +1254,7 @@ mod tests {
             allowed_tools: Some(vec!["read_file".to_string()]),
             model_selection: ModelSelectionStrategy::SameAsParent,
             execution_mode: SubagentExecutionMode::default(),
+            cancellation_token: CancellationToken::new(),
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -1409,7 +1605,7 @@ mod tests {
         assert_eq!(result.name, "test");
         assert_eq!(result.agent_type, SubagentType::General);
         assert!(result.tokens_used > 0);
-        assert!(result.duration_ms > 0 || result.duration_ms == 0); // 可能非常快
+        // duration_ms 为非负值，测试运行时间通常极短，不做强断言
     }
 
     #[tokio::test]
@@ -1633,5 +1829,176 @@ mod tests {
         let manager = create_test_manager();
         assert_eq!(manager.estimate_complexity("修复登录页面的按钮样式问题"), TaskComplexity::Medium);
         assert_eq!(manager.estimate_complexity("添加一个新的 API 端点"), TaskComplexity::Medium);
+    }
+
+    // ── SharedBlackboard 测试 ──
+
+    #[tokio::test]
+    async fn test_shared_blackboard() {
+        let bb = SharedBlackboard::new();
+        bb.write("key1", "value1".to_string()).await;
+        assert_eq!(bb.read("key1").await, Some("value1".to_string()));
+        assert_eq!(bb.read("key2").await, None);
+
+        let all = bb.read_all().await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(all.get("key1"), Some(&"value1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_shared_blackboard_overwrite() {
+        let bb = SharedBlackboard::new();
+        bb.write("key", "v1".to_string()).await;
+        assert_eq!(bb.read("key").await, Some("v1".to_string()));
+        // 覆盖写入
+        bb.write("key", "v2".to_string()).await;
+        assert_eq!(bb.read("key").await, Some("v2".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_shared_blackboard_clear() {
+        let bb = SharedBlackboard::new();
+        bb.write("a", "1".to_string()).await;
+        bb.write("b", "2".to_string()).await;
+        assert_eq!(bb.read_all().await.len(), 2);
+
+        bb.clear().await;
+        assert_eq!(bb.read_all().await.len(), 0);
+        assert_eq!(bb.read("a").await, None);
+    }
+
+    #[tokio::test]
+    async fn test_shared_blackboard_concurrent_access() {
+        // 模拟多个子代理共享同一个黑板
+        let bb = Arc::new(SharedBlackboard::new());
+        let bb1 = bb.clone();
+        let bb2 = bb.clone();
+
+        let h1 = tokio::spawn(async move {
+            bb1.write("agent1", "discovery1".to_string()).await;
+        });
+        let h2 = tokio::spawn(async move {
+            bb2.write("agent2", "discovery2".to_string()).await;
+        });
+
+        h1.await.unwrap();
+        h2.await.unwrap();
+
+        let all = bb.read_all().await;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.get("agent1"), Some(&"discovery1".to_string()));
+        assert_eq!(all.get("agent2"), Some(&"discovery2".to_string()));
+    }
+
+    // ── CancellationToken 测试 ──
+
+    #[tokio::test]
+    async fn test_cancellation_token() {
+        let token = CancellationToken::new();
+        assert!(!token.is_cancelled());
+        token.cancel();
+        assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn test_cancellation_token_clone_shares_state() {
+        // 验证克隆的令牌共享内部状态：取消任一克隆会取消所有关联令牌
+        let token = CancellationToken::new();
+        let cloned = token.clone();
+
+        assert!(!token.is_cancelled());
+        assert!(!cloned.is_cancelled());
+
+        // 取消原始令牌，克隆也应被取消
+        token.cancel();
+        assert!(token.is_cancelled());
+        assert!(cloned.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn test_cancellation_token_cancelled_future() {
+        let token = CancellationToken::new();
+        let cloned = token.clone();
+
+        // 在另一个任务中等待取消
+        let handle = tokio::spawn(async move {
+            cloned.cancelled().await;
+            true
+        });
+
+        // 短暂等待确保 spawn 的任务已开始
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // 触发取消
+        token.cancel();
+
+        // 等待任务完成，应该已经返回 true
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle,
+        )
+        .await
+        .expect("任务应在取消后立即完成");
+        assert!(result.unwrap());
+    }
+
+    // ── 黑板工具注入测试 ──
+
+    #[test]
+    fn test_filter_tools_includes_blackboard() {
+        let manager = create_test_manager();
+        let config = SubagentConfig {
+            agent_type: SubagentType::Explore,
+            allowed_tools: Some(vec!["read_file".to_string()]),
+            ..Default::default()
+        };
+        let tools = manager.filter_tools(&config);
+        let tool_names: Vec<&str> = tools.iter().map(|t| t.function.name.as_str()).collect();
+
+        // 黑板工具应该总是被注入，即使 allowed_tools 限制了其他工具
+        assert!(tool_names.contains(&"blackboard_read"));
+        assert!(tool_names.contains(&"blackboard_write"));
+        assert!(tool_names.contains(&"read_file"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_blackboard_tool_read_write() {
+        let manager = create_test_manager();
+
+        // 写入黑板
+        let write_result = manager
+            .execute_blackboard_tool(
+                "blackboard_write",
+                &serde_json::json!({"key": "test_key", "value": "test_value"}),
+            )
+            .await;
+        assert!(write_result.contains("已写入黑板"));
+        assert!(write_result.contains("test_key"));
+        assert!(write_result.contains("test_value"));
+
+        // 读取指定键
+        let read_result = manager
+            .execute_blackboard_tool(
+                "blackboard_read",
+                &serde_json::json!({"key": "test_key"}),
+            )
+            .await;
+        assert_eq!(read_result, "test_value");
+
+        // 读取不存在的键
+        let read_missing = manager
+            .execute_blackboard_tool(
+                "blackboard_read",
+                &serde_json::json!({"key": "nonexistent"}),
+            )
+            .await;
+        assert!(read_missing.contains("不存在"));
+
+        // 不传 key 时读取所有
+        let read_all = manager
+            .execute_blackboard_tool("blackboard_read", &serde_json::json!({}))
+            .await;
+        assert!(read_all.contains("test_key"));
+        assert!(read_all.contains("test_value"));
     }
 }

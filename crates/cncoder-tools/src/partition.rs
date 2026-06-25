@@ -8,6 +8,7 @@
 // =============================================================================
 
 use crate::registry::ToolRegistry;
+use std::collections::HashSet;
 
 /// 工具调用分区结果
 ///
@@ -53,6 +54,107 @@ pub fn partition_tool_names(
     ToolPartition { concurrent, serial }
 }
 
+/// 推断工具调用间的依赖关系，基于数据依赖构建 DAG 并分层
+///
+/// 依赖规则：
+/// 1. write_file/edit_file/apply_patch 依赖于之前的 read_file（同一文件）
+/// 2. edit_file 依赖于之前的 write_file（同一文件）
+/// 3. 同一目标的写操作按顺序执行
+///
+/// 返回分层结果，每层内的工具可并发执行，层间需顺序执行。
+pub fn infer_dependencies(
+    tool_calls: &[(String, serde_json::Value)],
+) -> Vec<Vec<usize>> {
+    let n = tool_calls.len();
+    let mut layers: Vec<Vec<usize>> = Vec::new();
+    let mut executed: Vec<bool> = vec![false; n];
+
+    // 构建依赖图
+    let mut deps: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+
+    for i in 0..n {
+        let (name_i, args_i) = &tool_calls[i];
+        let target_i = get_tool_target(name_i, args_i);
+
+        for (j, (name_j, args_j)) in tool_calls.iter().enumerate().take(i) {
+            let target_j = get_tool_target(name_j, args_j);
+
+            // 如果两个工具操作同一目标，且至少一个是写操作
+            if let (Some(t1), Some(t2)) = (&target_i, &target_j) {
+                if t1 == t2 {
+                    let i_is_write = is_write_tool(name_i);
+                    let j_is_write = is_write_tool(name_j);
+                    if i_is_write || j_is_write {
+                        deps[i].insert(j);
+                    }
+                }
+            }
+
+            // edit_file 依赖于同文件的 read_file
+            if name_i == "edit_file" && name_j == "read_file" {
+                if let (Some(t1), Some(t2)) = (&target_i, &target_j) {
+                    if t1 == t2 {
+                        deps[i].insert(j);
+                    }
+                }
+            }
+        }
+    }
+
+    // 拓扑排序，分层
+    while executed.iter().any(|&e| !e) {
+        let mut layer = Vec::new();
+        for (i, &executed_flag) in executed.iter().enumerate() {
+            if !executed_flag && deps[i].iter().all(|&d| executed[d]) {
+                layer.push(i);
+            }
+        }
+        if layer.is_empty() {
+            // 循环依赖，强制加入未执行的
+            for (i, &executed_flag) in executed.iter().enumerate() {
+                if !executed_flag {
+                    layer.push(i);
+                }
+            }
+        }
+        for &i in &layer {
+            executed[i] = true;
+        }
+        layers.push(layer);
+    }
+
+    layers
+}
+
+/// 从工具参数中提取操作目标（文件路径或命令）
+fn get_tool_target(name: &str, args: &serde_json::Value) -> Option<String> {
+    match name {
+        "read_file" | "write_file" | "edit_file" | "delete_file" | "apply_patch" | "file_index" => {
+            args.get("file_path").or_else(|| args.get("path"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        }
+        "run_command" => {
+            // 命令中引用的文件路径（简化处理）
+            args.get("command").and_then(|v| v.as_str()).map(|s| s.to_string())
+        }
+        "search_files" | "search_content" | "grep_search" => {
+            args.get("directory").or_else(|| args.get("path"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// 判断工具是否为写操作
+fn is_write_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "write_file" | "edit_file" | "delete_file" | "apply_patch" | "create_directory" | "move_file" | "copy_file"
+    )
+}
+
 // =============================================================================
 // 单元测试
 // =============================================================================
@@ -64,7 +166,7 @@ mod tests {
 
     #[test]
     fn test_partition_concurrent_and_serial() {
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(
             Tool::new("read_file", "读取文件", ToolCategory::FileSystem, RiskLevel::Low)
                 .with_parallelizable(true),
@@ -89,7 +191,7 @@ mod tests {
 
     #[test]
     fn test_partition_all_concurrent() {
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(
             Tool::new("read_file", "读取文件", ToolCategory::FileSystem, RiskLevel::Low)
                 .with_parallelizable(true),
@@ -102,7 +204,7 @@ mod tests {
 
     #[test]
     fn test_partition_all_serial() {
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(
             Tool::new("write_file", "写入文件", ToolCategory::FileSystem, RiskLevel::Medium)
                 .with_parallelizable(false),
@@ -129,5 +231,30 @@ mod tests {
         let partition = partition_tool_names(&[], &registry);
         assert!(partition.concurrent.is_empty());
         assert!(partition.serial.is_empty());
+    }
+
+    // ── infer_dependencies 测试 ──
+
+    #[test]
+    fn test_infer_dependencies_write_after_read() {
+        let tool_calls = vec![
+            ("read_file".to_string(), serde_json::json!({"file_path": "test.txt"})),
+            ("edit_file".to_string(), serde_json::json!({"file_path": "test.txt", "old_str": "a", "new_str": "b"})),
+        ];
+        let layers = infer_dependencies(&tool_calls);
+        assert_eq!(layers.len(), 2); // 分两层
+        assert_eq!(layers[0], vec![0]); // 第一层是 read_file
+        assert_eq!(layers[1], vec![1]); // 第二层是 edit_file
+    }
+
+    #[test]
+    fn test_infer_dependencies_independent_files() {
+        let tool_calls = vec![
+            ("read_file".to_string(), serde_json::json!({"file_path": "a.txt"})),
+            ("read_file".to_string(), serde_json::json!({"file_path": "b.txt"})),
+        ];
+        let layers = infer_dependencies(&tool_calls);
+        assert_eq!(layers.len(), 1); // 同一层
+        assert_eq!(layers[0].len(), 2);
     }
 }

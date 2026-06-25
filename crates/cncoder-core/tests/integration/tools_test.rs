@@ -24,7 +24,11 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         command_timeout_secs: 0,
         os_sandbox_config: None,
         checkpoint_callback: None,
+        skill_loader: None,
         output_callback: None,
+        allowed_commands: None,
+        tool_timeouts: Default::default(),
+        permission_rules: Default::default(),
     };
     ToolExecutor::new(registry, context)
 }

@@ -1,10 +1,11 @@
 import Layout from "./components/Layout";
-import { ThemeProvider } from "./hooks/useTheme";
+import { ToastContainer } from "./components/Toast";
 
 export default function App() {
   return (
-    <ThemeProvider>
+    <>
       <Layout />
-    </ThemeProvider>
+      <ToastContainer />
+    </>
   );
 }

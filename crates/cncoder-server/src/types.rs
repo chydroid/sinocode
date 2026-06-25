@@ -94,7 +94,7 @@ impl From<&ChatMessage> for ChatMessageInfo {
     fn from(msg: &ChatMessage) -> Self {
         Self {
             role: msg.role.clone(),
-            content: msg.content.clone(),
+            content: msg.content.as_text(),
             tool_calls: msg.tool_calls.as_ref().map(|tcs| {
                 tcs.iter()
                     .map(|tc| {

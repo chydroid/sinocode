@@ -133,7 +133,7 @@ pub async fn chat(
                     }
                 };
 
-                let content = choice.message.content.clone();
+                let content = choice.message.content.as_text();
                 let tool_calls = choice.message.tool_calls.clone().unwrap_or_default();
 
                 // 添加助手消息到历史

@@ -6,6 +6,7 @@
 // =============================================================================
 
 use cncoder_core::agent::{AgentLoopConfig, AgentLoopState, AgentState};
+use cncoder_core::circuit_breaker::CircuitBreaker;
 
 /// 测试 Agent 状态的初始值和分类
 #[test]
@@ -43,6 +44,7 @@ fn test_agent_loop_config_default() {
     assert!(config.auto_approve_low_risk);
     assert!(!config.plan_mode);
     assert!(config.trusted_tools.is_empty());
+    assert!(config.circuit_breaker_config.is_none());
 }
 
 /// 测试 AgentLoopState 的初始状态
@@ -56,6 +58,12 @@ fn test_agent_loop_state_initial() {
         error_message: None,
         waiting_for_user: true,
         consecutive_compactions: 0,
+        recent_tool_signatures: Vec::new(),
+        loop_detection_threshold: 0,
+        failed_approaches: Vec::new(),
+        loop_detection_count: 0,
+        circuit_breaker: CircuitBreaker::default(),
+        hook_manager: None,
     };
 
     assert_eq!(state.state, AgentState::Idle);
@@ -186,6 +194,12 @@ fn test_agent_loop_state_serialize_deserialize() {
         error_message: None,
         waiting_for_user: false,
         consecutive_compactions: 1,
+        recent_tool_signatures: Vec::new(),
+        loop_detection_threshold: 0,
+        failed_approaches: Vec::new(),
+        loop_detection_count: 0,
+        circuit_breaker: CircuitBreaker::default(),
+        hook_manager: None,
     };
 
     let json = serde_json::to_string(&state).unwrap();

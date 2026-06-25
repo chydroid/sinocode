@@ -10,6 +10,7 @@ repository = "https://github.com/cncoder-community/cncoder"
 [dependencies]
 # 异步运行时
 tokio = { workspace = true }
+tokio-util = "0.7"
 async-trait = { workspace = true }
 futures = { workspace = true }
 
@@ -38,6 +39,12 @@ glob = { workspace = true }
 
 # 正则表达式
 regex = { workspace = true }
+
+# JSON Schema 验证
+jsonschema = "0.18"
+
+# Base64 编码（用于图像读取工具）
+base64 = "0.22"
 
 # 内部依赖
 cncoder-sandbox = { workspace = true }

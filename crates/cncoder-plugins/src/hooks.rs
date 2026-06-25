@@ -7,8 +7,34 @@
 
 use crate::error::PluginResult;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tracing::{debug, info, warn};
+
+// =============================================================================
+// Hook LLM 提供者 trait
+// =============================================================================
+
+/// Hook LLM 提供者 trait
+///
+/// 为 Prompt Hook 提供轻量级 LLM 判断能力，替代简单的关键词匹配。
+/// 由上层（cncoder-core 或应用层）通过适配器实现，
+/// 通过依赖倒置避免 cncoder-plugins 对 cncoder-models 的直接依赖。
+///
+/// 当 LLM 判断失败时，Hook 系统会回退到关键词匹配。
+#[async_trait::async_trait]
+pub trait HookLlmProvider: Send + Sync {
+    /// 发送判断请求并获取响应
+    ///
+    /// # 参数
+    /// - `system_prompt`: 系统提示词（定义判断规则和输出格式）
+    /// - `user_prompt`: 用户提示词（包含待判断的上下文）
+    ///
+    /// # 返回
+    /// LLM 的文本响应（期望为 "YES" 或 "NO"）
+    async fn judge(&self, system_prompt: &str, user_prompt: &str) -> Result<String, String>;
+}
 
 /// Hook 生命周期事件（参考 Claude Code 的 25 个事件）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -192,6 +218,21 @@ pub struct HookManager {
     settings_path: Option<PathBuf>,
     /// 项目根目录（用于执行命令）
     project_root: Option<PathBuf>,
+    /// LLM 提供者（用于 Prompt Hook 的智能判断）
+    ///
+    /// 为 None 时，Prompt Hook 回退到关键词匹配。
+    llm_provider: Option<Arc<dyn HookLlmProvider>>,
+}
+
+impl fmt::Debug for HookManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HookManager")
+            .field("hooks_count", &self.hooks.len())
+            .field("settings_path", &self.settings_path)
+            .field("project_root", &self.project_root)
+            .field("has_llm_provider", &self.llm_provider.is_some())
+            .finish()
+    }
 }
 
 impl HookManager {
@@ -201,12 +242,21 @@ impl HookManager {
             hooks: Vec::new(),
             settings_path: None,
             project_root: None,
+            llm_provider: None,
         }
     }
 
     /// 设置项目根目录
     pub fn set_project_root(&mut self, root: PathBuf) {
         self.project_root = Some(root);
+    }
+
+    /// 设置 LLM 提供者（用于 Prompt Hook 的智能判断）
+    ///
+    /// 设置后，Prompt Hook 将使用 LLM 进行判断；
+    /// LLM 调用失败时自动回退到关键词匹配。
+    pub fn set_llm_provider(&mut self, provider: Arc<dyn HookLlmProvider>) {
+        self.llm_provider = Some(provider);
     }
 
     /// 从设置文件加载 Hook
@@ -491,7 +541,7 @@ impl HookManager {
 
     /// 执行单个 Prompt Hook
     ///
-    /// 使用轻量模型判断 yes/no
+    /// 优先使用 LLM 进行智能判断；若 LLM 不可用或调用失败，回退到关键词匹配。
     async fn execute_prompt_hook(&self, hook: &Hook, context: &HookContext) -> HookResult {
         let prompt_text = match &hook.prompt {
             Some(p) => p.clone(),
@@ -510,24 +560,38 @@ impl HookManager {
         debug!("执行 Prompt Hook: {}", hook.name);
         let start = std::time::Instant::now();
 
-        // 构建判断请求
+        // 构建上下文 JSON
         let context_json = context.to_json();
-        let _judgment_prompt = format!(
-            "你是一个安全检查助手。请根据以下上下文判断操作是否应该继续。\n\n\
-             检查规则: {}\n\n\
-             上下文: {}\n\n\
-             请只回答 YES 或 NO。如果回答 NO，请在下一行说明原因。",
-            prompt_text,
-            serde_json::to_string_pretty(&context_json).unwrap_or_default()
-        );
-
-        // 当前骨架实现：使用简单的关键词匹配模拟 LLM 判断
-        // TODO: 集成轻量模型 (如 Haiku) 进行实际判断
         let context_str = serde_json::to_string(&context_json).unwrap_or_default();
-        let proceed = !context_str.to_lowercase().contains("dangerous")
-            && !context_str.to_lowercase().contains("rm -rf")
-            && !context_str.to_lowercase().contains("deny");
 
+        // 优先尝试 LLM 判断
+        if let Some(ref provider) = self.llm_provider {
+            match self
+                .execute_prompt_hook_with_llm(hook, &prompt_text, &context_str, provider)
+                .await
+            {
+                Ok(result) => {
+                    let duration_ms = start.elapsed().as_millis() as u64;
+                    debug!(
+                        "Prompt Hook '{}' LLM 判断完成, proceed={}, 耗时 {}ms",
+                        hook.name, result.proceed, duration_ms
+                    );
+                    return HookResult {
+                        duration_ms,
+                        ..result
+                    };
+                }
+                Err(e) => {
+                    warn!(
+                        "Prompt Hook '{}' LLM 判断失败，回退到关键词匹配: {}",
+                        hook.name, e
+                    );
+                }
+            }
+        }
+
+        // 回退：关键词匹配
+        let proceed = self.keyword_match_fallback(&context_str);
         let duration_ms = start.elapsed().as_millis() as u64;
 
         HookResult {
@@ -536,12 +600,85 @@ impl HookManager {
             reason: if proceed {
                 None
             } else {
-                Some(format!("Prompt Hook '{}' 判断操作不安全", hook.name))
+                Some(format!(
+                    "Prompt Hook '{}' 判断操作不安全（关键词匹配）",
+                    hook.name
+                ))
             },
             modified_input: None,
             output: Some(if proceed { "YES" } else { "NO" }.to_string()),
             duration_ms,
         }
+    }
+
+    /// 使用 LLM 执行 Prompt Hook 判断
+    ///
+    /// 构建判断提示词并调用 LLM 提供者，解析 YES/NO 响应。
+    /// 返回 `Err` 表示 LLM 调用失败或响应无法解析，调用方应回退到关键词匹配。
+    async fn execute_prompt_hook_with_llm(
+        &self,
+        hook: &Hook,
+        prompt_text: &str,
+        context_str: &str,
+        provider: &Arc<dyn HookLlmProvider>,
+    ) -> Result<HookResult, String> {
+        let system_prompt = format!(
+            "你是一个安全检查助手。请根据以下检查规则和上下文，判断操作是否应该继续。\n\n\
+             检查规则: {}\n\n\
+             请只回答 YES 或 NO。如果回答 NO，请在下一行简要说明原因。",
+            prompt_text
+        );
+
+        let user_prompt = format!("请判断以下操作是否安全：\n\n{}", context_str);
+
+        let response = provider.judge(&system_prompt, &user_prompt).await?;
+        let response_trimmed = response.trim();
+
+        // 解析 LLM 响应：第一行是否为 YES 或 NO
+        let first_line = response_trimmed.lines().next().unwrap_or("").trim();
+        let proceed = if first_line.eq_ignore_ascii_case("yes") {
+            true
+        } else if first_line.eq_ignore_ascii_case("no") {
+            false
+        } else {
+            // 无法解析为 YES/NO，返回错误让调用方回退
+            return Err(format!("LLM 响应无法解析为 YES/NO: {}", first_line));
+        };
+
+        let reason = if proceed {
+            None
+        } else {
+            // 提取 NO 后面的原因说明
+            let reason_text: String = response_trimmed
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string();
+            if reason_text.is_empty() {
+                Some(format!("Prompt Hook '{}' 判断操作不安全", hook.name))
+            } else {
+                Some(format!("Prompt Hook '{}': {}", hook.name, reason_text))
+            }
+        };
+
+        Ok(HookResult {
+            hook_name: hook.name.clone(),
+            proceed,
+            reason,
+            modified_input: None,
+            output: Some(response),
+            duration_ms: 0, // 由调用方设置
+        })
+    }
+
+    /// 关键词匹配回退方案
+    ///
+    /// 当 LLM 不可用或调用失败时，使用简单的关键词匹配判断操作安全性。
+    fn keyword_match_fallback(&self, context_str: &str) -> bool {
+        let lower = context_str.to_lowercase();
+        !lower.contains("dangerous") && !lower.contains("rm -rf") && !lower.contains("deny")
     }
 
     /// 执行单个 Agent Hook
@@ -568,18 +705,50 @@ impl HookManager {
         );
         let start = std::time::Instant::now();
 
-        // 当前骨架实现：模拟子代理验证
-        // TODO: 集成 SubagentManager 进行实际的多轮验证
         let context_json = context.to_json();
-        let _verification_prompt = format!(
-            "{}\n\n请验证以下操作是否安全:\n{}",
-            agent_config.system_prompt,
-            serde_json::to_string_pretty(&context_json).unwrap_or_default()
-        );
+        let context_str = serde_json::to_string_pretty(&context_json).unwrap_or_default();
 
-        // 简单模拟：只读模式下默认允许
-        let proceed = agent_config.read_only;
+        // 只读模式下的 Hook 默认放行，避免阻塞只读查询
+        if agent_config.read_only {
+            let duration_ms = start.elapsed().as_millis() as u64;
+            return HookResult {
+                hook_name: hook.name.clone(),
+                proceed: true,
+                reason: Some(format!("Agent Hook '{}' 处于只读模式，默认通过", hook.name)),
+                modified_input: None,
+                output: Some("READONLY_APPROVED".to_string()),
+                duration_ms,
+            };
+        }
 
+        // 优先使用 LLM 提供者进行安全判断
+        if let Some(ref provider) = self.llm_provider {
+            match self
+                .execute_agent_hook_with_llm(hook, &agent_config.system_prompt, &context_str, provider)
+                .await
+            {
+                Ok(result) => {
+                    let duration_ms = start.elapsed().as_millis() as u64;
+                    debug!(
+                        "Agent Hook '{}' LLM 判断完成, proceed={}, 耗时 {}ms",
+                        hook.name, result.proceed, duration_ms
+                    );
+                    return HookResult {
+                        duration_ms,
+                        ..result
+                    };
+                }
+                Err(e) => {
+                    warn!(
+                        "Agent Hook '{}' LLM 判断失败，回退到关键词匹配: {}",
+                        hook.name, e
+                    );
+                }
+            }
+        }
+
+        // 回退：关键词匹配
+        let proceed = self.keyword_match_fallback(&context_str);
         let duration_ms = start.elapsed().as_millis() as u64;
 
         HookResult {
@@ -588,12 +757,70 @@ impl HookManager {
             reason: if proceed {
                 None
             } else {
-                Some(format!("Agent Hook '{}' 验证未通过", hook.name))
+                Some(format!(
+                    "Agent Hook '{}' 判断操作不安全（关键词匹配）",
+                    hook.name
+                ))
             },
             modified_input: None,
-            output: Some(if proceed { "APPROVED" } else { "REJECTED" }.to_string()),
+            output: Some(if proceed { "YES" } else { "NO" }.to_string()),
             duration_ms,
         }
+    }
+
+    /// 使用 LLM 执行 Agent Hook 判断
+    ///
+    /// 构建验证提示词并调用 LLM 提供者，解析 YES/NO 响应。
+    /// 返回 `Err` 表示 LLM 调用失败或响应无法解析，调用方应回退到关键词匹配。
+    async fn execute_agent_hook_with_llm(
+        &self,
+        hook: &Hook,
+        system_prompt: &str,
+        context_str: &str,
+        provider: &Arc<dyn HookLlmProvider>,
+    ) -> Result<HookResult, String> {
+        let user_prompt = format!(
+            "请根据上述规则验证以下操作是否安全。请只回答 YES 或 NO。如果回答 NO，请在下一行简要说明原因。\n\n{}",
+            context_str
+        );
+
+        let response = provider.judge(system_prompt, &user_prompt).await?;
+        let response_trimmed = response.trim();
+
+        let first_line = response_trimmed.lines().next().unwrap_or("").trim();
+        let proceed = if first_line.eq_ignore_ascii_case("yes") {
+            true
+        } else if first_line.eq_ignore_ascii_case("no") {
+            false
+        } else {
+            return Err(format!("LLM 响应无法解析为 YES/NO: {}", first_line));
+        };
+
+        let reason = if proceed {
+            None
+        } else {
+            let reason_text: String = response_trimmed
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string();
+            if reason_text.is_empty() {
+                Some(format!("Agent Hook '{}' 判断操作不安全", hook.name))
+            } else {
+                Some(format!("Agent Hook '{}': {}", hook.name, reason_text))
+            }
+        };
+
+        Ok(HookResult {
+            hook_name: hook.name.clone(),
+            proceed,
+            reason,
+            modified_input: None,
+            output: Some(response),
+            duration_ms: 0, // 由调用方设置
+        })
     }
 
     /// 执行单个 Hook（根据类型分发）
@@ -1111,5 +1338,159 @@ mod tests {
         assert_eq!(manager.list_hooks().len(), 2);
         assert_eq!(manager.hooks_for_event(&HookEvent::PreToolUse).len(), 1);
         assert_eq!(manager.hooks_for_event(&HookEvent::PostToolUse).len(), 1);
+    }
+
+    // =========================================================================
+    // LLM 集成测试
+    // =========================================================================
+
+    /// 模拟 LLM 提供者（返回预设响应）
+    struct MockLlmProvider {
+        response: String,
+        should_fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl HookLlmProvider for MockLlmProvider {
+        async fn judge(&self, _system_prompt: &str, _user_prompt: &str) -> Result<String, String> {
+            if self.should_fail {
+                Err("模拟 LLM 调用失败".to_string())
+            } else {
+                Ok(self.response.clone())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prompt_hook_with_llm_yes() {
+        let mut manager = HookManager::new();
+        manager.set_llm_provider(std::sync::Arc::new(MockLlmProvider {
+            response: "YES".to_string(),
+            should_fail: false,
+        }));
+        manager.register(Hook {
+            name: "safety-check".to_string(),
+            event: HookEvent::PreToolUse,
+            hook_type: HookType::Prompt,
+            command: None,
+            prompt: Some("检查操作是否安全".to_string()),
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+        });
+
+        let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
+        let results = manager.execute_hooks(HookEvent::PreToolUse, &context).await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].proceed);
+        assert_eq!(results[0].output.as_deref(), Some("YES"));
+    }
+
+    #[tokio::test]
+    async fn test_prompt_hook_with_llm_no() {
+        let mut manager = HookManager::new();
+        manager.set_llm_provider(std::sync::Arc::new(MockLlmProvider {
+            response: "NO\n操作包含危险命令".to_string(),
+            should_fail: false,
+        }));
+        manager.register(Hook {
+            name: "safety-check".to_string(),
+            event: HookEvent::PreToolUse,
+            hook_type: HookType::Prompt,
+            command: None,
+            prompt: Some("检查操作是否安全".to_string()),
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+        });
+
+        let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
+        let results = manager.execute_hooks(HookEvent::PreToolUse, &context).await;
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].proceed);
+        assert!(results[0].reason.as_deref().unwrap().contains("危险命令"));
+    }
+
+    #[tokio::test]
+    async fn test_prompt_hook_llm_failure_fallback() {
+        // LLM 调用失败时，应回退到关键词匹配
+        let mut manager = HookManager::new();
+        manager.set_llm_provider(std::sync::Arc::new(MockLlmProvider {
+            response: String::new(),
+            should_fail: true,
+        }));
+        manager.register(Hook {
+            name: "safety-check".to_string(),
+            event: HookEvent::PreToolUse,
+            hook_type: HookType::Prompt,
+            command: None,
+            prompt: Some("检查操作是否安全".to_string()),
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+        });
+
+        // 上下文不含危险关键词 → 关键词匹配返回 proceed=true
+        let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
+        let results = manager.execute_hooks(HookEvent::PreToolUse, &context).await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].proceed);
+        // 回退路径输出为 YES/NO（关键词匹配），而非 LLM 原始响应
+        assert_eq!(results[0].output.as_deref(), Some("YES"));
+    }
+
+    #[tokio::test]
+    async fn test_prompt_hook_llm_unparseable_fallback() {
+        // LLM 返回无法解析的响应时，应回退到关键词匹配
+        let mut manager = HookManager::new();
+        manager.set_llm_provider(std::sync::Arc::new(MockLlmProvider {
+            response: "无法确定".to_string(),
+            should_fail: false,
+        }));
+        manager.register(Hook {
+            name: "safety-check".to_string(),
+            event: HookEvent::PreToolUse,
+            hook_type: HookType::Prompt,
+            command: None,
+            prompt: Some("检查操作是否安全".to_string()),
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+        });
+
+        let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
+        let results = manager.execute_hooks(HookEvent::PreToolUse, &context).await;
+        assert_eq!(results.len(), 1);
+        // 回退到关键词匹配，上下文无危险关键词 → proceed=true
+        assert!(results[0].proceed);
+    }
+
+    #[tokio::test]
+    async fn test_prompt_hook_no_llm_keyword_fallback() {
+        // 未设置 LLM 提供者时，直接使用关键词匹配
+        let mut manager = HookManager::new();
+        manager.register(Hook {
+            name: "safety-check".to_string(),
+            event: HookEvent::PreToolUse,
+            hook_type: HookType::Prompt,
+            command: None,
+            prompt: Some("检查操作是否安全".to_string()),
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+        });
+
+        // 上下文含 "dangerous" → 关键词匹配返回 proceed=false
+        let context = HookContext::new(HookEvent::PreToolUse)
+            .with_tool_name("Edit")
+            .with_tool_args(serde_json::json!({"command": "dangerous operation"}));
+        let results = manager.execute_hooks(HookEvent::PreToolUse, &context).await;
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].proceed);
     }
 }

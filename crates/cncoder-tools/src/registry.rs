@@ -9,27 +9,33 @@
 
 use crate::error::{ToolError, ToolResult};
 use crate::mcp::McpTool;
-use crate::types::{RiskLevel, Tool, ToolCategory};
+use crate::types::{CustomToolConfig, RiskLevel, Tool, ToolCategory, ToolUsageStat};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::RwLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 工具注册表
 ///
 /// 维护所有可用工具的注册信息。
 /// 工具按名称索引，支持按分类和风险等级筛选。
+///
+/// 使用 `RwLock` 实现内部可变性，所有方法均接受 `&self`，
+/// 从而允许通过 `Arc<ToolRegistry>` 共享并动态注册/注销工具。
 pub struct ToolRegistry {
     /// 工具映射表（名称 → 工具定义）
-    tools: HashMap<String, Tool>,
+    tools: RwLock<HashMap<String, Tool>>,
 
     /// 分类索引（分类 → 工具名称列表）
-    category_index: HashMap<ToolCategory, Vec<String>>,
+    category_index: RwLock<HashMap<ToolCategory, Vec<String>>>,
 }
 
 impl ToolRegistry {
     /// 创建空的工具注册表
     pub fn new() -> Self {
         Self {
-            tools: HashMap::new(),
-            category_index: HashMap::new(),
+            tools: RwLock::new(HashMap::new()),
+            category_index: RwLock::new(HashMap::new()),
         }
     }
 
@@ -40,8 +46,9 @@ impl ToolRegistry {
     ///
     /// # 错误
     /// - `ToolError::NameConflict`: 工具名称已存在
-    pub fn register(&mut self, tool: Tool) -> ToolResult<()> {
-        if self.tools.contains_key(&tool.name) {
+    pub fn register(&self, tool: Tool) -> ToolResult<()> {
+        let mut tools = self.tools.write().unwrap();
+        if tools.contains_key(&tool.name) {
             return Err(ToolError::NameConflict(format!(
                 "工具 '{}' 已经注册",
                 tool.name
@@ -51,8 +58,12 @@ impl ToolRegistry {
         let name = tool.name.clone();
         let category = tool.category.clone();
 
-        self.tools.insert(name.clone(), tool);
+        tools.insert(name.clone(), tool);
+        drop(tools); // 释放写锁，避免同时持有两把写锁
+
         self.category_index
+            .write()
+            .unwrap()
             .entry(category)
             .or_default()
             .push(name.clone());
@@ -62,14 +73,16 @@ impl ToolRegistry {
     }
 
     /// 注销工具
-    pub fn unregister(&mut self, name: &str) -> ToolResult<Tool> {
-        let tool = self
-            .tools
-            .remove(name)
-            .ok_or_else(|| ToolError::ToolNotFound(name.to_string()))?;
+    pub fn unregister(&self, name: &str) -> ToolResult<Tool> {
+        let tool = {
+            let mut tools = self.tools.write().unwrap();
+            tools
+                .remove(name)
+                .ok_or_else(|| ToolError::ToolNotFound(name.to_string()))?
+        };
 
         // 从分类索引中移除
-        if let Some(names) = self.category_index.get_mut(&tool.category) {
+        if let Some(names) = self.category_index.write().unwrap().get_mut(&tool.category) {
             names.retain(|n| n != name);
         }
 
@@ -78,55 +91,88 @@ impl ToolRegistry {
     }
 
     /// 获取工具定义
-    pub fn get(&self, name: &str) -> Option<&Tool> {
-        self.tools.get(name)
+    ///
+    /// 返回工具的克隆（因为内部使用 `RwLock`，引用无法跨锁返回）。
+    pub fn get(&self, name: &str) -> Option<Tool> {
+        self.tools.read().unwrap().get(name).cloned()
     }
 
     /// 检查工具是否已注册
     pub fn contains(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
+        self.tools.read().unwrap().contains_key(name)
     }
 
     /// 获取所有工具
-    pub fn all(&self) -> Vec<&Tool> {
-        self.tools.values().collect()
+    ///
+    /// 返回所有工具的克隆列表。
+    pub fn all(&self) -> Vec<Tool> {
+        self.tools.read().unwrap().values().cloned().collect()
     }
 
     /// 按分类获取工具
-    pub fn by_category(&self, category: &ToolCategory) -> Vec<&Tool> {
+    ///
+    /// 返回匹配分类的工具克隆列表。
+    pub fn by_category(&self, category: &ToolCategory) -> Vec<Tool> {
+        let tools = self.tools.read().unwrap();
         self.category_index
+            .read()
+            .unwrap()
             .get(category)
-            .map(|names| names.iter().filter_map(|n| self.tools.get(n)).collect())
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|n| tools.get(n).cloned())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     /// 按风险等级筛选工具
-    pub fn by_risk_level(&self, max_risk: &RiskLevel) -> Vec<&Tool> {
+    ///
+    /// 返回风险等级不超过 `max_risk` 的工具克隆列表。
+    pub fn by_risk_level(&self, max_risk: &RiskLevel) -> Vec<Tool> {
         self.tools
+            .read()
+            .unwrap()
             .values()
             .filter(|t| &t.risk_level <= max_risk)
+            .cloned()
             .collect()
     }
 
     /// 获取工具数量
     pub fn count(&self) -> usize {
-        self.tools.len()
+        self.tools.read().unwrap().len()
     }
 
     /// 获取所有工具名称
-    pub fn names(&self) -> Vec<&str> {
-        self.tools.keys().map(|s| s.as_str()).collect()
+    ///
+    /// 返回所有工具名称的 owned `String` 列表。
+    pub fn names(&self) -> Vec<String> {
+        self.tools
+            .read()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// 获取所有分类
-    pub fn categories(&self) -> Vec<&ToolCategory> {
-        self.category_index.keys().collect()
+    ///
+    /// 返回所有分类的 owned 列表。
+    pub fn categories(&self) -> Vec<ToolCategory> {
+        self.category_index
+            .read()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// 清空注册表
-    pub fn clear(&mut self) {
-        self.tools.clear();
-        self.category_index.clear();
+    pub fn clear(&self) {
+        self.tools.write().unwrap().clear();
+        self.category_index.write().unwrap().clear();
     }
 
     /// 注册单个 MCP 工具
@@ -134,7 +180,7 @@ impl ToolRegistry {
     /// 将 MCP 服务器提供的工具注册到工具注册表中，
     /// 工具名称格式为 `mcp__{server_name}__{tool_name}`，
     /// 以便与内置工具区分，并在执行时路由到正确的 MCP 服务器。
-    pub fn register_mcp_tool(&mut self, tool: McpTool, server_name: String) {
+    pub fn register_mcp_tool(&self, tool: McpTool, server_name: String) {
         let registered_name = format!("mcp__{}__{}", server_name, tool.name);
         let registered = Tool::new(
             &registered_name,
@@ -145,8 +191,10 @@ impl ToolRegistry {
         .with_parameters(tool.input_schema.clone())
         .with_parallelizable(true); // MCP 工具默认可并发
 
+        let mut tools = self.tools.write().unwrap();
+
         // 忽略名称冲突（MCP 工具可能重复注册）
-        if self.tools.contains_key(&registered_name) {
+        if tools.contains_key(&registered_name) {
             tracing::debug!("MCP 工具 '{}' 已注册，跳过重复注册", registered_name);
             return;
         }
@@ -154,8 +202,12 @@ impl ToolRegistry {
         let name = registered.name.clone();
         let category = registered.category.clone();
 
-        self.tools.insert(name.clone(), registered);
+        tools.insert(name.clone(), registered);
+        drop(tools); // 释放写锁，避免同时持有两把写锁
+
         self.category_index
+            .write()
+            .unwrap()
             .entry(category)
             .or_default()
             .push(name.clone());
@@ -166,7 +218,7 @@ impl ToolRegistry {
     /// 批量注册 MCP 工具
     ///
     /// 将一个 MCP 服务器提供的所有工具注册到工具注册表中。
-    pub fn register_mcp_tools(&mut self, tools: Vec<McpTool>, server_name: &str) {
+    pub fn register_mcp_tools(&self, tools: Vec<McpTool>, server_name: &str) {
         for tool in tools {
             self.register_mcp_tool(tool, server_name.to_string());
         }
@@ -175,21 +227,31 @@ impl ToolRegistry {
     /// 移除指定 MCP 服务器的所有工具
     ///
     /// 根据 `mcp__{server_name}__` 前缀匹配并移除对应的工具。
-    pub fn unregister_mcp_tools(&mut self, server_name: &str) {
+    pub fn unregister_mcp_tools(&self, server_name: &str) {
         let prefix = format!("mcp__{}__", server_name);
-        let to_remove: Vec<String> = self
-            .tools
-            .keys()
-            .filter(|name| name.starts_with(&prefix))
-            .cloned()
-            .collect();
+        let to_remove: Vec<String> = {
+            let tools = self.tools.read().unwrap();
+            tools
+                .keys()
+                .filter(|name| name.starts_with(&prefix))
+                .cloned()
+                .collect()
+        };
 
         for name in to_remove {
-            if let Some(tool) = self.tools.remove(&name) {
-                if let Some(names) = self.category_index.get_mut(&tool.category) {
+            let category = {
+                let mut tools = self.tools.write().unwrap();
+                if let Some(tool) = tools.remove(&name) {
+                    tracing::debug!("注销 MCP 工具: {}", name);
+                    Some(tool.category)
+                } else {
+                    None
+                }
+            };
+            if let Some(category) = category {
+                if let Some(names) = self.category_index.write().unwrap().get_mut(&category) {
                     names.retain(|n| n != &name);
                 }
-                tracing::debug!("注销 MCP 工具: {}", name);
             }
         }
     }
@@ -200,14 +262,105 @@ impl ToolRegistry {
     /// 可并发的工具（如只读操作）可以与其他工具并行执行，
     /// 不可并发的工具（如写入操作）需要串行独占执行。
     pub fn is_parallelizable(&self, tool_name: &str) -> bool {
-        self.tools.get(tool_name).map(|t| t.parallelizable).unwrap_or(false)
+        self.tools
+            .read()
+            .unwrap()
+            .get(tool_name)
+            .map(|t| t.parallelizable)
+            .unwrap_or(false)
+    }
+
+    /// 记录工具使用（线程安全，无需可变引用）
+    ///
+    /// 递增工具的使用计数并更新最后使用时间。
+    pub fn record_usage(&self, tool_name: &str) {
+        if let Some(tool) = self.tools.read().unwrap().get(tool_name) {
+            tool.usage_count.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut last_used) = tool.last_used.lock() {
+                *last_used = Some(SystemTime::now());
+            }
+        }
+    }
+
+    /// 获取所有工具的使用统计
+    ///
+    /// 返回按使用次数降序排列的统计列表。
+    pub fn get_usage_stats(&self) -> Vec<ToolUsageStat> {
+        let mut stats: Vec<ToolUsageStat> = self
+            .tools
+            .read()
+            .unwrap()
+            .values()
+            .map(|tool| {
+                let usage_count = tool.usage_count.load(Ordering::Relaxed);
+                let last_used = tool
+                    .last_used
+                    .lock()
+                    .ok()
+                    .and_then(|guard| {
+                        guard
+                            .as_ref()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                    });
+                ToolUsageStat {
+                    name: tool.name.clone(),
+                    usage_count,
+                    last_used,
+                }
+            })
+            .collect();
+        stats.sort_by_key(|b| std::cmp::Reverse(b.usage_count));
+        stats
+    }
+
+    /// 从配置注册自定义工具
+    ///
+    /// 遍历自定义工具配置列表，为每个配置创建 Tool 并注册到注册表中。
+    /// 自定义工具使用 `ToolCategory::Custom` 分类，并存储命令和参数模板
+    /// 以便执行器调用。
+    pub fn register_custom_tools(&self, configs: &[CustomToolConfig]) -> ToolResult<()> {
+        for config in configs {
+            let risk_level = match config.risk_level.as_str() {
+                "low" => RiskLevel::Low,
+                "medium" => RiskLevel::Medium,
+                "high" => RiskLevel::High,
+                "dangerous" => RiskLevel::Dangerous,
+                _ => RiskLevel::Medium,
+            };
+
+            let mut tool = Tool::new(
+                &config.name,
+                &config.description,
+                ToolCategory::Custom("custom".to_string()),
+                risk_level,
+            )
+            .with_parallelizable(config.parallelizable)
+            .with_timeout(config.timeout_secs)
+            .with_custom_command(&config.command)
+            .with_custom_args(config.args.clone());
+
+            if let Some(params) = &config.parameters {
+                tool = tool.with_parameters(params.clone());
+            }
+
+            // 忽略名称冲突（自定义工具可能重复注册）
+            if self.contains(&tool.name) {
+                tracing::debug!("自定义工具 '{}' 已注册，跳过重复注册", tool.name);
+                continue;
+            }
+
+            self.register(tool)?;
+            tracing::info!("注册自定义工具: {}", config.name);
+        }
+        Ok(())
     }
 
     /// 注册内置工具集
     ///
     /// 注册 CnCoder 的核心内置工具，包括文件操作、命令执行、
     /// 代码分析、Git 操作、网络搜索等。
-    pub fn register_builtin_tools(&mut self) -> ToolResult<()> {
+    pub fn register_builtin_tools(&self) -> ToolResult<()> {
         // ── 文件系统工具 ──
         self.register(
             Tool::new(
@@ -217,6 +370,7 @@ impl ToolRegistry {
                 RiskLevel::Low,
             )
             .with_parallelizable(true) // 只读，可并发
+            .with_timeout(30)
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -355,7 +509,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "run_command",
-                "执行 shell 命令。当需要运行终端命令时使用。",
+                "执行 shell 命令。当需要运行终端命令时使用。支持后台执行。",
                 ToolCategory::Command,
                 RiskLevel::High,
             )
@@ -364,11 +518,62 @@ impl ToolRegistry {
                 "properties": {
                     "command": {"type": "string", "description": "要执行的命令"},
                     "cwd": {"type": "string", "description": "工作目录"},
-                    "timeout_ms": {"type": "integer", "description": "超时时间（毫秒）"}
+                    "timeout_ms": {"type": "integer", "description": "超时时间（毫秒）"},
+                    "run_in_background": {"type": "boolean", "description": "是否在后台运行（不阻塞，返回进程 ID）", "default": false}
                 },
                 "required": ["command"]
             }))
-            .with_parallelizable(false), // 可能有副作用，需串行
+            .with_parallelizable(false) // 可能有副作用，需串行
+            .with_timeout(300),
+        )?;
+
+        // ── 后台命令管理工具 ──
+        self.register(
+            Tool::new(
+                "check_command",
+                "检查后台命令的执行状态和输出。当需要查看后台运行的命令结果时使用。",
+                ToolCategory::Command,
+                RiskLevel::Low,
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "后台进程 ID"}
+                },
+                "required": ["id"]
+            }))
+            .with_parallelizable(true),
+        )?;
+
+        self.register(
+            Tool::new(
+                "list_background_commands",
+                "列出所有后台运行的命令及其状态。",
+                ToolCategory::Command,
+                RiskLevel::Low,
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {}
+            }))
+            .with_parallelizable(true),
+        )?;
+
+        self.register(
+            Tool::new(
+                "kill_background_command",
+                "终止指定的后台命令。",
+                ToolCategory::Command,
+                RiskLevel::Medium,
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "要终止的后台进程 ID"}
+                },
+                "required": ["id"]
+            }))
+            .with_parallelizable(false),
         )?;
 
         // ── Git 工具 ──
@@ -408,6 +613,7 @@ impl ToolRegistry {
                 RiskLevel::Medium,
             )
             .with_parallelizable(true) // 只读，可并发
+            .with_timeout(30)
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -426,6 +632,7 @@ impl ToolRegistry {
                 RiskLevel::Medium,
             )
             .with_parallelizable(true) // 只读，可并发
+            .with_timeout(60)
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -610,6 +817,7 @@ impl ToolRegistry {
                 RiskLevel::Low,
             )
             .with_parallelizable(true) // 只读，可并发
+            .with_timeout(60)
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -758,6 +966,93 @@ impl ToolRegistry {
             })),
         )?;
 
+        // ── 文件索引工具 ──
+        self.register(
+            Tool::new(
+                "file_index",
+                "获取文件索引概览：返回文件大小、行数、函数/类型定义列表。适合在读取大文件前先查看结构。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_timeout(15)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "文件路径"}
+                },
+                "required": ["file_path"]
+            })),
+        )?;
+
+        // ── 文件监听工具 ──
+        self.register(
+            Tool::new(
+                "file_watch",
+                "检查文件状态：返回文件大小、修改时间、类型等信息。当需要监控文件变化或检查文件元数据时使用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_timeout(10)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "要检查的文件或目录路径"}
+                },
+                "required": ["path"]
+            })),
+        )?;
+
+        // ── 剪贴板工具 ──
+        self.register(
+            Tool::new(
+                "clipboard_read",
+                "读取系统剪贴板内容。当需要获取用户复制到剪贴板的文本时使用。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_timeout(5),
+        )?;
+
+        self.register(
+            Tool::new(
+                "clipboard_write",
+                "写入内容到系统剪贴板。当需要将文本复制到剪贴板供用户粘贴时使用。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_timeout(5)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "要写入剪贴板的文本内容"}
+                },
+                "required": ["text"]
+            })),
+        )?;
+
+        // ── 图像读取工具（多模态支持）──
+        self.register(
+            Tool::new(
+                "read_image",
+                "读取图像文件并返回 Base64 编码数据，用于多模态分析。当需要让模型分析图像内容时使用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_timeout(30)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "图像文件路径"}
+                },
+                "required": ["file_path"]
+            })),
+        )?;
+
         tracing::info!("已注册 {} 个内置工具", self.count());
         Ok(())
     }
@@ -765,7 +1060,7 @@ impl ToolRegistry {
 
 impl Default for ToolRegistry {
     fn default() -> Self {
-        let mut registry = Self::new();
+        let registry = Self::new();
         // 注册内置工具（忽略错误，因为初始化时不会有冲突）
         let _ = registry.register_builtin_tools();
         registry
@@ -782,7 +1077,7 @@ mod tests {
 
     #[test]
     fn test_register_and_get() {
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         let tool = Tool::new(
             "test_tool",
             "测试工具",
@@ -800,7 +1095,7 @@ mod tests {
 
     #[test]
     fn test_register_duplicate() {
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         let tool = Tool::new("dup", "test", ToolCategory::FileSystem, RiskLevel::Low);
 
         registry.register(tool.clone()).unwrap();
@@ -810,7 +1105,7 @@ mod tests {
 
     #[test]
     fn test_by_category() {
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry
             .register(Tool::new(
                 "file_tool",
@@ -835,7 +1130,7 @@ mod tests {
 
     #[test]
     fn test_by_risk_level() {
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry
             .register(Tool::new("low", "l", ToolCategory::FileSystem, RiskLevel::Low))
             .unwrap();

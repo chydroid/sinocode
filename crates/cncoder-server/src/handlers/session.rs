@@ -44,6 +44,8 @@ pub async fn create_session(
         messages: Vec::new(),
         snapshots: Vec::new(),
         snapshot_index: 0,
+        events: None,
+        parent_session_id: None,
     };
 
     // 序列化并保存到文件

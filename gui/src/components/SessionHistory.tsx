@@ -35,6 +35,7 @@ export default function SessionHistory({
     searchResults,
     isSearching,
     loadSessions,
+    getSession,
     deleteSession,
     exportSession,
     setSearchQuery,
@@ -140,15 +141,11 @@ export default function SessionHistory({
   };
 
   // 恢复会话到 ChatPanel
-  const handleRestore = (session: SessionMetadata) => {
-    onSelectSession({
-      id: session.id,
-      title: session.title,
-      createdAt: session.createdAt,
-      updatedAt: session.updatedAt,
-      status: session.status,
-      messages: [],
-    });
+  const handleRestore = async (session: SessionMetadata) => {
+    const detail = await getSession(session.id);
+    if (detail) {
+      onSelectSession(detail);
+    }
   };
 
   // 删除会话（带确认）

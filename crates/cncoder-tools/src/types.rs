@@ -10,7 +10,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 // =============================================================================
 // 检查点回调 trait
@@ -33,6 +35,59 @@ pub trait CheckpointCallback: Send + Sync {
         description: &str,
         affected_files: Vec<String>,
     );
+}
+
+// =============================================================================
+// Skill 加载器 trait
+// =============================================================================
+
+/// Skill 元数据（工具层抽象，避免 cncoder-tools 对 cncoder-plugins 的循环依赖）
+///
+/// 仅包含 Prompt 注入和工具展示所需的元数据字段。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SkillMetadataInfo {
+    /// Skill 名称（唯一标识）
+    pub name: String,
+    /// Skill 描述（精简为"何时使用我"）
+    pub description: String,
+    /// 分类标签
+    pub tags: Vec<String>,
+    /// 触发条件
+    pub triggers: Vec<String>,
+    /// 是否禁止模型自动调用
+    pub disable_model_invocation: bool,
+}
+
+/// Skill 加载结果（工具层抽象）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SkillLoadedContent {
+    /// Skill 名称
+    pub name: String,
+    /// SKILL.md 正文内容（去除 front matter）
+    pub body: String,
+    /// 支持文件路径列表
+    pub supporting_files: Vec<String>,
+    /// 脚本路径列表
+    pub scripts: Vec<String>,
+}
+
+/// Skill 加载器 trait
+///
+/// 定义工具执行器按需加载 Skill 完整内容的接口。
+/// 由 cncoder-plugins 的 PluginRuntime 实现，
+/// 通过依赖倒置避免 cncoder-tools 对 cncoder-plugins 的循环依赖。
+pub trait SkillLoader: Send + Sync {
+    /// 列出所有 Skill 的元数据
+    fn list_skill_metadata(&self) -> Vec<SkillMetadataInfo>;
+
+    /// 按需加载指定 Skill 的完整内容
+    ///
+    /// # 参数
+    /// - `skill_name`: Skill 名称
+    ///
+    /// # 返回
+    /// Skill 的完整内容（正文 + 支持文件列表 + 脚本列表）
+    fn load_skill_content(&self, skill_name: &str) -> Result<SkillLoadedContent, String>;
 }
 
 // =============================================================================
@@ -68,6 +123,35 @@ pub struct Tool {
 
     /// 工具版本
     pub version: String,
+
+    /// 工具权限策略
+    #[serde(default)]
+    pub permission_policy: PermissionPolicy,
+
+    /// 工具默认超时时间（秒）
+    #[serde(default = "default_timeout_secs")]
+    pub default_timeout_secs: u64,
+
+    /// 自定义工具的执行命令（仅用于 Custom 类别工具）
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub custom_command: Option<String>,
+
+    /// 自定义工具的命令参数模板（仅用于 Custom 类别工具，支持 {{param}} 占位符）
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub custom_args: Option<Vec<String>>,
+
+    /// 工具使用次数（线程安全计数器）
+    #[serde(skip)]
+    pub usage_count: Arc<AtomicU64>,
+
+    /// 工具最后使用时间
+    #[serde(skip)]
+    pub last_used: Arc<Mutex<Option<SystemTime>>>,
+}
+
+/// 默认工具超时时间（秒）
+fn default_timeout_secs() -> u64 {
+    120
 }
 
 impl Tool {
@@ -87,6 +171,12 @@ impl Tool {
             parallelizable: true,
             requires_approval: matches!(risk_level, RiskLevel::High | RiskLevel::Dangerous),
             version: "1.0.0".to_string(),
+            permission_policy: PermissionPolicy::default(),
+            default_timeout_secs: 120,
+            custom_command: None,
+            custom_args: None,
+            usage_count: Arc::new(AtomicU64::new(0)),
+            last_used: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -105,6 +195,30 @@ impl Tool {
     /// 设置是否需要审批
     pub fn with_approval(mut self, requires_approval: bool) -> Self {
         self.requires_approval = requires_approval;
+        self
+    }
+
+    /// 设置权限策略
+    pub fn with_permission_policy(mut self, policy: PermissionPolicy) -> Self {
+        self.permission_policy = policy;
+        self
+    }
+
+    /// 设置工具默认超时时间（秒）
+    pub fn with_timeout(mut self, secs: u64) -> Self {
+        self.default_timeout_secs = secs;
+        self
+    }
+
+    /// 设置自定义工具的执行命令（仅用于 Custom 类别工具）
+    pub fn with_custom_command(mut self, command: impl Into<String>) -> Self {
+        self.custom_command = Some(command.into());
+        self
+    }
+
+    /// 设置自定义工具的命令参数模板（仅用于 Custom 类别工具）
+    pub fn with_custom_args(mut self, args: Vec<String>) -> Self {
+        self.custom_args = Some(args);
         self
     }
 }
@@ -141,6 +255,68 @@ pub enum ToolCategory {
 }
 
 // =============================================================================
+// 自定义工具配置
+// =============================================================================
+
+/// 自定义工具配置
+///
+/// 从配置文件加载的自定义工具定义，允许用户注册自定义的命令行工具。
+/// 配置示例（TOML）：
+/// ```toml
+/// [[custom_tools]]
+/// name = "lint_check"
+/// description = "运行项目 linter 检查代码风格"
+/// command = "cargo"
+/// args = ["clippy", "--", "-D", "warnings"]
+/// risk_level = "low"
+/// parallelizable = true
+/// timeout_secs = 60
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CustomToolConfig {
+    /// 工具名称（唯一标识）
+    pub name: String,
+
+    /// 工具描述（精简为"何时使用"）
+    pub description: String,
+
+    /// 执行命令（如 "cargo", "npm", "python" 等）
+    pub command: String,
+
+    /// 命令参数模板（支持 {{param}} 占位符，会从工具调用参数中替换）
+    #[serde(default)]
+    pub args: Vec<String>,
+
+    /// 参数 JSON Schema（定义工具接受的参数）
+    #[serde(default)]
+    pub parameters: Option<serde_json::Value>,
+
+    /// 风险等级（"low", "medium", "high", "dangerous"）
+    #[serde(default = "default_custom_risk_level")]
+    pub risk_level: String,
+
+    /// 是否可并发执行
+    #[serde(default = "default_custom_parallelizable")]
+    pub parallelizable: bool,
+
+    /// 超时时间（秒）
+    #[serde(default = "default_custom_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_custom_risk_level() -> String {
+    "medium".to_string()
+}
+
+fn default_custom_parallelizable() -> bool {
+    false
+}
+
+fn default_custom_timeout_secs() -> u64 {
+    120
+}
+
+// =============================================================================
 // 风险等级
 // =============================================================================
 
@@ -161,6 +337,43 @@ pub enum RiskLevel {
     High,
     /// 危险：破坏性操作（如 rm -rf、修改系统配置）
     Dangerous,
+}
+
+// =============================================================================
+// 工具权限策略
+// =============================================================================
+
+/// 工具权限策略
+///
+/// 决定工具在执行时是否需要用户确认：
+/// - Auto: 自动允许
+/// - Confirm: 需要确认
+/// - Deny: 禁止
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionPolicy {
+    /// 自动允许
+    #[default]
+    Auto,
+    /// 需要确认
+    Confirm,
+    /// 禁止
+    Deny,
+}
+
+// =============================================================================
+// 工具使用统计
+// =============================================================================
+
+/// 工具使用统计信息
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolUsageStat {
+    /// 工具名称
+    pub name: String,
+    /// 使用次数
+    pub usage_count: u64,
+    /// 最后使用时间（Unix 时间戳，秒）
+    pub last_used: Option<u64>,
 }
 
 // =============================================================================
@@ -222,13 +435,297 @@ impl ToolExecutionResult {
 }
 
 // =============================================================================
+// 撤销操作
+// =============================================================================
+
+/// 撤销操作
+///
+/// 记录写操作的反向操作，用于细粒度撤销。
+/// 与检查点（checkpoint）不同，撤销操作是工具级别的，
+/// 可以精确回退单个工具调用的影响。
+#[derive(Debug, Clone)]
+pub enum UndoAction {
+    /// 编辑文件撤销：将 new_str 替换回 old_str
+    EditFile {
+        file_path: String,
+        old_str: String,
+        new_str: String,
+    },
+    /// 写入文件撤销：恢复原始内容（None 表示文件原本不存在）
+    WriteFile {
+        file_path: String,
+        original_content: Option<String>,
+    },
+    /// 删除文件撤销：用原始内容重新创建文件
+    DeleteFile {
+        file_path: String,
+        original_content: String,
+    },
+    /// 创建目录撤销：删除空目录
+    CreateDirectory {
+        path: String,
+    },
+    /// 移动文件撤销：将文件从 destination 移回 source
+    MoveFile {
+        source: String,
+        destination: String,
+    },
+    /// 复制文件撤销：删除副本
+    CopyFile {
+        destination: String,
+    },
+}
+
+// =============================================================================
+// 后台进程状态
+// =============================================================================
+
+/// 后台进程状态
+///
+/// 用于 run_in_background 参数启动的命令的状态跟踪。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackgroundProcessInfo {
+    /// 进程 ID（内部递增 ID）
+    pub id: u64,
+    /// 执行的命令
+    pub command: String,
+    /// 工作目录
+    pub cwd: String,
+    /// 已运行时长（秒）
+    pub started_at: u64,
+    /// 是否仍在运行
+    pub running: bool,
+    /// 退出码（如果已退出）
+    pub exit_code: Option<i32>,
+    /// 已捕获的 stdout 输出
+    pub stdout: String,
+    /// 已捕获的 stderr 输出
+    pub stderr: String,
+}
+
+// =============================================================================
+// 权限规则系统
+// =============================================================================
+
+/// 权限决策
+///
+/// 工具执行前的权限检查结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionDecision {
+    /// 自动允许
+    Allow,
+    /// 自动拒绝
+    Deny,
+    /// 需要用户确认
+    Ask,
+    /// 使用默认行为（基于风险等级和工具配置）
+    Default,
+}
+
+/// 权限规则集合
+///
+/// 对标 Claude Code 的 `allow` / `deny` / `ask` 权限系统。
+/// 规则格式：`Tool` 或 `Tool(specifier)`
+///
+/// # 示例
+/// ```
+/// // 允许所有读取操作
+/// rules.allow.push("Read".to_string());
+/// // 拒绝写入 .env 文件
+/// rules.deny.push("Write(.env)".to_string());
+/// // 询问 git push 命令
+/// rules.ask.push("Bash(git push:*)".to_string());
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PermissionRules {
+    /// 允许列表（自动通过）
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// 拒绝列表（自动拒绝）
+    #[serde(default)]
+    pub deny: Vec<String>,
+    /// 询问列表（需要用户确认）
+    #[serde(default)]
+    pub ask: Vec<String>,
+}
+
+impl PermissionRules {
+    /// 创建空的权限规则
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 检查工具调用是否被允许
+    ///
+    /// 返回权限决策：
+    /// - `Deny` 优先级最高（安全第一）
+    /// - `Allow` 次之
+    /// - `Ask` 再次之
+    /// - `Default` 使用默认行为
+    pub fn check(&self, tool_name: &str, args: &serde_json::Value) -> PermissionDecision {
+        // 1. 检查 deny 列表（最高优先级）
+        for rule in &self.deny {
+            if matches_rule(rule, tool_name, args) {
+                return PermissionDecision::Deny;
+            }
+        }
+        // 2. 检查 allow 列表
+        for rule in &self.allow {
+            if matches_rule(rule, tool_name, args) {
+                return PermissionDecision::Allow;
+            }
+        }
+        // 3. 检查 ask 列表
+        for rule in &self.ask {
+            if matches_rule(rule, tool_name, args) {
+                return PermissionDecision::Ask;
+            }
+        }
+        // 4. 默认行为
+        PermissionDecision::Default
+    }
+
+    /// 从 JSON 加载权限规则
+    pub fn from_json(json: &serde_json::Value) -> Self {
+        let mut rules = Self::new();
+        if let Some(obj) = json.as_object() {
+            if let Some(allow) = obj.get("allow").and_then(|v| v.as_array()) {
+                rules.allow = allow.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            }
+            if let Some(deny) = obj.get("deny").and_then(|v| v.as_array()) {
+                rules.deny = deny.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            }
+            if let Some(ask) = obj.get("ask").and_then(|v| v.as_array()) {
+                rules.ask = ask.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            }
+        }
+        rules
+    }
+}
+
+/// 检查规则是否匹配工具调用
+fn matches_rule(rule: &str, tool_name: &str, args: &serde_json::Value) -> bool {
+    // 解析规则：Tool 或 Tool(specifier)
+    if let Some(pos) = rule.find('(') {
+        let rule_tool = &rule[..pos];
+        let specifier = rule[pos + 1..].trim_end_matches(')');
+        if !matches_tool_name(rule_tool, tool_name) {
+            return false;
+        }
+        matches_specifier(specifier, tool_name, args)
+    } else {
+        matches_tool_name(rule, tool_name)
+    }
+}
+
+/// 检查工具名是否匹配（支持别名和通配符）
+fn matches_tool_name(rule: &str, tool_name: &str) -> bool {
+    if rule == "*" {
+        return true;
+    }
+    let aliases = tool_aliases(tool_name);
+    aliases.iter().any(|a| *a == rule || a.eq_ignore_ascii_case(rule))
+}
+
+/// 获取工具名的所有可能别名
+fn tool_aliases(tool_name: &str) -> Vec<&str> {
+    let mut aliases = vec![tool_name];
+    match tool_name {
+        "read_file" => aliases.extend_from_slice(&["Read", "read"]),
+        "write_file" => aliases.extend_from_slice(&["Write", "write"]),
+        "edit_file" => aliases.extend_from_slice(&["Edit", "edit"]),
+        "delete_file" => aliases.extend_from_slice(&["Delete", "delete"]),
+        "run_command" => aliases.extend_from_slice(&["Bash", "bash", "Command", "command"]),
+        "search_files" | "search_content" => aliases.extend_from_slice(&["Grep", "grep"]),
+        "list_files" => aliases.extend_from_slice(&["Glob", "glob"]),
+        "web_fetch" => aliases.extend_from_slice(&["WebFetch", "webfetch"]),
+        "web_search" => aliases.extend_from_slice(&["WebSearch", "websearch"]),
+        "git_status" | "git_diff" | "git_commit" | "git_log" | "git_branch" | "git_checkout" => {
+            aliases.extend_from_slice(&["Git", "git"]);
+        }
+        _ => {}
+    }
+    aliases
+}
+
+/// 检查 specifier 是否匹配工具参数
+fn matches_specifier(specifier: &str, tool_name: &str, args: &serde_json::Value) -> bool {
+    // 对于命令工具，specifier 匹配命令内容
+    if matches!(tool_name, "run_command" | "Bash" | "bash" | "Command" | "command") {
+        if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+            return glob_match(specifier, cmd);
+        }
+    }
+    // 对于文件工具，specifier 匹配文件路径
+    if let Some(path) = args.get("file_path").and_then(|v| v.as_str()) {
+        return glob_match(specifier, path);
+    }
+    // 对于 move_file/copy_file，也检查 source/destination
+    for key in &["source", "destination", "path"] {
+        if let Some(p) = args.get(*key).and_then(|v| v.as_str()) {
+            if glob_match(specifier, p) {
+                return true;
+            }
+        }
+    }
+    // 对于其他工具，specifier 匹配任意字符串参数
+    if let Some(obj) = args.as_object() {
+        for value in obj.values() {
+            if let Some(s) = value.as_str() {
+                if glob_match(specifier, s) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 简单的 glob 匹配（支持 * 和 ? 以及 prefix:* 语法）
+fn glob_match(pattern: &str, text: &str) -> bool {
+    // 支持 `pattern:*` 语法（前缀匹配）
+    if let Some(prefix) = pattern.strip_suffix(":*") {
+        return text.starts_with(prefix);
+    }
+    glob_match_impl(pattern.as_bytes(), text.as_bytes())
+}
+
+fn glob_match_impl(pattern: &[u8], text: &[u8]) -> bool {
+    let mut p = 0;
+    let mut t = 0;
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0;
+
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star_p = Some(p);
+            star_t = t;
+            p += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+// =============================================================================
 // 工具调用上下文
 // =============================================================================
 
 /// 工具调用上下文
 ///
 /// 包含工具执行时的环境信息，如工作目录、沙箱配置等。
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ToolContext {
     /// 工作目录
     pub working_dir: String,
@@ -252,12 +749,33 @@ pub struct ToolContext {
     pub os_sandbox_config: Option<cncoder_sandbox::OsSandboxConfig>,
 
     /// 检查点回调（可选，用于在写操作前自动创建检查点）
+    #[serde(skip)]
     pub checkpoint_callback: Option<Arc<dyn CheckpointCallback>>,
+
+    /// Skill 加载器（可选，用于按需加载 Skill 完整内容）
+    ///
+    /// 由 cncoder-plugins 的 PluginRuntime 实现 SkillLoader trait 后注入，
+    /// 使 load_skill 工具能够按需加载 SKILL.md 完整内容。
+    #[serde(skip)]
+    pub skill_loader: Option<Arc<dyn SkillLoader>>,
 
     /// 流式输出回调（可选，用于命令执行时实时输出）
     /// 参数: (stream_type, line)，stream_type 为 "stdout" 或 "stderr"
+    #[serde(skip)]
     #[allow(clippy::type_complexity)]
     pub output_callback: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
+
+    /// 命令白名单（可选），仅允许执行列表中的命令，支持 * / ? 通配符
+    #[serde(default)]
+    pub allowed_commands: Option<Vec<String>>,
+
+    /// 工具级超时覆盖（秒），按工具名覆盖其默认超时
+    #[serde(default)]
+    pub tool_timeouts: HashMap<String, u64>,
+
+    /// 权限规则（allow/deny/ask），对标 Claude Code 权限系统
+    #[serde(default)]
+    pub permission_rules: PermissionRules,
 }
 
 impl Default for ToolContext {
@@ -271,7 +789,11 @@ impl Default for ToolContext {
             command_timeout_secs: 120,
             os_sandbox_config: None,
             checkpoint_callback: None,
+            skill_loader: None,
             output_callback: None,
+            allowed_commands: None,
+            tool_timeouts: HashMap::new(),
+            permission_rules: PermissionRules::default(),
         }
     }
 }
@@ -330,5 +852,103 @@ mod tests {
         let result = ToolExecutionResult::failure("file_read", "文件不存在");
         assert!(!result.success);
         assert!(result.error.is_some());
+    }
+
+    // ── 权限规则测试 ──
+
+    #[test]
+    fn test_permission_rules_default() {
+        let rules = PermissionRules::new();
+        let decision = rules.check("read_file", &serde_json::json!({}));
+        assert_eq!(decision, PermissionDecision::Default);
+    }
+
+    #[test]
+    fn test_permission_rules_allow() {
+        let mut rules = PermissionRules::new();
+        rules.allow.push("Read".to_string());
+        let decision = rules.check("read_file", &serde_json::json!({}));
+        assert_eq!(decision, PermissionDecision::Allow);
+    }
+
+    #[test]
+    fn test_permission_rules_deny() {
+        let mut rules = PermissionRules::new();
+        rules.deny.push("Write".to_string());
+        let decision = rules.check("write_file", &serde_json::json!({"file_path": "test.txt"}));
+        assert_eq!(decision, PermissionDecision::Deny);
+    }
+
+    #[test]
+    fn test_permission_rules_deny_overrides_allow() {
+        let mut rules = PermissionRules::new();
+        rules.allow.push("Bash".to_string());
+        rules.deny.push("Bash(rm:*)".to_string());
+        // rm 命令应该被拒绝
+        let decision = rules.check("run_command", &serde_json::json!({"command": "rm -rf /"}));
+        assert_eq!(decision, PermissionDecision::Deny);
+        // 其他命令应该被允许
+        let decision = rules.check("run_command", &serde_json::json!({"command": "ls -la"}));
+        assert_eq!(decision, PermissionDecision::Allow);
+    }
+
+    #[test]
+    fn test_permission_rules_ask() {
+        let mut rules = PermissionRules::new();
+        rules.ask.push("Bash(git push:*)".to_string());
+        let decision = rules.check("run_command", &serde_json::json!({"command": "git push origin main"}));
+        assert_eq!(decision, PermissionDecision::Ask);
+        // 其他 git 命令不匹配
+        let decision = rules.check("run_command", &serde_json::json!({"command": "git status"}));
+        assert_eq!(decision, PermissionDecision::Default);
+    }
+
+    #[test]
+    fn test_permission_rules_file_specifier() {
+        let mut rules = PermissionRules::new();
+        rules.deny.push("Write(.env)".to_string());
+        rules.deny.push("Write(.env.*)".to_string());
+
+        // .env 文件被拒绝
+        let decision = rules.check("write_file", &serde_json::json!({"file_path": ".env"}));
+        assert_eq!(decision, PermissionDecision::Deny);
+
+        // .env.local 文件被拒绝
+        let decision = rules.check("write_file", &serde_json::json!({"file_path": ".env.local"}));
+        assert_eq!(decision, PermissionDecision::Deny);
+
+        // 其他文件不受影响
+        let decision = rules.check("write_file", &serde_json::json!({"file_path": "src/main.rs"}));
+        assert_eq!(decision, PermissionDecision::Default);
+    }
+
+    #[test]
+    fn test_permission_rules_wildcard() {
+        let mut rules = PermissionRules::new();
+        rules.allow.push("*".to_string());
+        let decision = rules.check("any_tool", &serde_json::json!({}));
+        assert_eq!(decision, PermissionDecision::Allow);
+    }
+
+    #[test]
+    fn test_permission_rules_from_json() {
+        let json = serde_json::json!({
+            "allow": ["Read", "Glob"],
+            "deny": ["Write(.env)"],
+            "ask": ["Bash(git push:*)"]
+        });
+        let rules = PermissionRules::from_json(&json);
+        assert_eq!(rules.allow.len(), 2);
+        assert_eq!(rules.deny.len(), 1);
+        assert_eq!(rules.ask.len(), 1);
+    }
+
+    #[test]
+    fn test_permission_rules_tool_aliases() {
+        let mut rules = PermissionRules::new();
+        rules.allow.push("Bash".to_string());
+        // run_command 应该匹配 Bash 别名
+        let decision = rules.check("run_command", &serde_json::json!({"command": "echo hello"}));
+        assert_eq!(decision, PermissionDecision::Allow);
     }
 }

@@ -22,7 +22,11 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         command_timeout_secs: 0,
         os_sandbox_config: None,
         checkpoint_callback: None,
+        skill_loader: None,
         output_callback: None,
+        allowed_commands: None,
+        tool_timeouts: Default::default(),
+        permission_rules: Default::default(),
     };
     ToolExecutor::new(registry, context)
 }
@@ -39,7 +43,11 @@ fn create_plan_mode_executor(working_dir: &std::path::Path) -> ToolExecutor {
         command_timeout_secs: 0,
         os_sandbox_config: None,
         checkpoint_callback: None,
+        skill_loader: None,
         output_callback: None,
+        allowed_commands: None,
+        tool_timeouts: Default::default(),
+        permission_rules: Default::default(),
     };
     ToolExecutor::new(registry, context)
 }
@@ -119,9 +127,9 @@ fn test_mcp_tool_name_recognition() {
     assert!("mcp__git__commit".starts_with("mcp__"));
 
     // 非 MCP 工具名
-    assert!("read_file".starts_with("mcp__") == false);
-    assert!("run_command".starts_with("mcp__") == false);
-    assert!("mcp_single_underscore".starts_with("mcp__") == false);
+    assert!(!"read_file".starts_with("mcp__"));
+    assert!(!"run_command".starts_with("mcp__"));
+    assert!(!"mcp_single_underscore".starts_with("mcp__"));
 }
 
 /// 验证 MCP 超时时间值

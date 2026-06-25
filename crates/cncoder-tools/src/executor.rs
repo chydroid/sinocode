@@ -11,13 +11,60 @@
 use crate::error::{ToolError, ToolResult};
 use crate::mcp::McpClient;
 use crate::registry::ToolRegistry;
-use crate::types::{RiskLevel, ToolContext, ToolExecutionResult};
+use crate::types::{BackgroundProcessInfo, RiskLevel, Tool, ToolCategory, ToolContext, ToolExecutionResult, UndoAction};
+use jsonschema::JSONSchema;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncBufReadExt;
+use tokio::process::Child;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
+
+/// 后台进程输出缓冲区（跨异步任务共享）
+///
+/// 由 spawn 时的读取任务写入，由 check/list 读取。
+type OutputBuffer = Arc<Mutex<String>>;
+
+/// 后台进程句柄
+///
+/// 存储后台运行的子进程及其输出缓冲区。
+struct BackgroundProcessHandle {
+    /// 子进程
+    child: Child,
+    /// 命令字符串
+    command: String,
+    /// 工作目录
+    cwd: String,
+    /// 启动时间
+    started_at: Instant,
+    /// stdout 输出缓冲区（由后台读取任务写入）
+    stdout: OutputBuffer,
+    /// stderr 输出缓冲区（由后台读取任务写入）
+    stderr: OutputBuffer,
+    /// 是否已完成
+    finished: bool,
+    /// 退出码
+    exit_code: Option<i32>,
+}
+
+impl BackgroundProcessHandle {
+    /// 转换为可序列化的信息
+    async fn to_info(&self, id: u64) -> BackgroundProcessInfo {
+        BackgroundProcessInfo {
+            id,
+            command: self.command.clone(),
+            cwd: self.cwd.clone(),
+            started_at: self.started_at.elapsed().as_secs(),
+            running: !self.finished,
+            exit_code: self.exit_code,
+            stdout: self.stdout.lock().await.clone(),
+            stderr: self.stderr.lock().await.clone(),
+        }
+    }
+}
 
 /// 工具执行器
 ///
@@ -33,6 +80,15 @@ pub struct ToolExecutor {
 
     /// MCP 客户端列表（可选，用于执行 MCP 工具）
     mcp_clients: Option<Arc<Mutex<Vec<McpClient>>>>,
+
+    /// 撤销栈（共享，跨 Clone 实例）
+    undo_stack: Arc<Mutex<Vec<UndoAction>>>,
+
+    /// 后台进程表（共享，跨 Clone 实例）
+    background_processes: Arc<Mutex<HashMap<u64, BackgroundProcessHandle>>>,
+
+    /// 后台进程 ID 计数器（共享，跨 Clone 实例）
+    background_process_counter: Arc<AtomicU64>,
 }
 
 impl ToolExecutor {
@@ -42,6 +98,9 @@ impl ToolExecutor {
             registry,
             context,
             mcp_clients: None,
+            undo_stack: Arc::new(Mutex::new(Vec::new())),
+            background_processes: Arc::new(Mutex::new(HashMap::new())),
+            background_process_counter: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -58,15 +117,6 @@ impl ToolExecutor {
     /// 获取工具注册表
     pub fn registry(&self) -> &Arc<ToolRegistry> {
         &self.registry
-    }
-
-    /// 获取工具注册表的可变引用
-    ///
-    /// 用于动态注册/注销工具（如 MCP 工具）。
-    pub fn registry_mut(&mut self) -> &mut ToolRegistry {
-        // Arc 内部获取可变引用
-        Arc::get_mut(&mut self.registry)
-            .expect("registry_mut 只在 Arc 引用计数为 1 时可用")
     }
 
     /// 设置 MCP 客户端列表
@@ -134,13 +184,72 @@ impl ToolExecutor {
                 .get(tool_name)
                 .ok_or_else(|| ToolError::ToolNotFound(tool_name.to_string()))?;
 
-            if tool.requires_approval && !self.context.skip_approval {
-                return Err(ToolError::RequiresApproval(format!(
-                    "工具 '{}' 需要审批才能执行",
-                    tool_name
-                )));
+            // 3.1 权限规则检查（对标 Claude Code 的 allow/deny/ask 系统）
+            let decision = self.context.permission_rules.check(tool_name, args);
+            match decision {
+                crate::types::PermissionDecision::Deny => {
+                    return Err(ToolError::PermissionDenied(format!(
+                        "工具 '{}' 被权限规则拒绝",
+                        tool_name
+                    )));
+                }
+                crate::types::PermissionDecision::Ask => {
+                    return Err(ToolError::RequiresApproval(format!(
+                        "工具 '{}' 需要审批（权限规则要求确认）",
+                        tool_name
+                    )));
+                }
+                crate::types::PermissionDecision::Allow => {
+                    // 权限规则允许，跳过后续审批检查
+                }
+                crate::types::PermissionDecision::Default => {
+                    // 使用默认行为：基于风险等级和工具配置
+                    if tool.requires_approval && !self.context.skip_approval {
+                        return Err(ToolError::RequiresApproval(format!(
+                            "工具 '{}' 需要审批才能执行",
+                            tool_name
+                        )));
+                    }
+                }
             }
         }
+
+        // 3.5. 获取工具定义（用于参数验证和超时配置）
+        let tool_def = if !is_mcp_tool {
+            self.registry.get(tool_name)
+        } else {
+            None
+        };
+
+        // 3.6. JSON Schema 参数验证
+        if let Some(tool) = &tool_def {
+            let params_schema = &tool.parameters;
+            // 仅当参数 schema 是对象类型时才进行验证
+            if params_schema.as_object().is_some() {
+                if let Ok(compiled) = JSONSchema::compile(params_schema) {
+                    if let Err(errors) = compiled.validate(args) {
+                        let error_msgs: Vec<String> = errors
+                            .take(5)
+                            .map(|e| format!("{}: {}", e.instance_path, e))
+                            .collect();
+                        return Ok(ToolExecutionResult::failure(
+                            tool_name,
+                            format!("参数验证失败:\n{}", error_msgs.join("\n")),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 3.7. 计算工具超时（优先使用 ToolContext 的覆盖，其次工具默认超时，最后 120 秒）
+        let timeout_secs = self
+            .context
+            .tool_timeouts
+            .get(tool_name)
+            .copied()
+            .or_else(|| tool_def.as_ref().map(|t| t.default_timeout_secs))
+            .unwrap_or(120);
+        let tool_timeout = Duration::from_secs(timeout_secs);
 
         // 4. 写操作前自动创建检查点（对所有写操作生效）
         if is_mcp_tool || Self::is_write_operation(tool_name) {
@@ -154,28 +263,228 @@ impl ToolExecutor {
                 let description = format!("自动检查点: {} 执行前", tool_name);
                 callback.create_checkpoint_before_write(&description, affected_files).await;
             }
+
+            // 4.5. 捕获撤销操作（仅对非 MCP 的写操作生效）
+            if !is_mcp_tool {
+                self.capture_undo_action(tool_name, args).await;
+            }
         }
 
         // 5. MCP 工具走 MCP 执行路径
         if is_mcp_tool {
             let result = self.execute_mcp_tool(tool_name, args).await?;
             let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
             return Ok(result.with_duration(duration));
         }
 
         // 6. 非 MCP 工具：查找工具定义并执行
-        let _tool = self
+        let tool = self
             .registry
             .get(tool_name)
             .ok_or_else(|| ToolError::ToolNotFound(tool_name.to_string()))?;
 
         tracing::debug!("执行工具: {} (参数: {})", tool_name, args);
 
-        // 7. 分发执行工具
-        let result = match_tool_and_execute(tool_name, args, &self.context).await?;
+        // 6.5. 自定义工具走自定义命令执行路径
+        if matches!(tool.category, ToolCategory::Custom(_)) {
+            let tool_name_owned = tool_name.to_string();
+            let args_owned = args.clone();
+            let tool_def = tool.clone();
+            let context = self.context.clone();
+            let timeout_result = tokio::time::timeout(tool_timeout, async move {
+                Self::execute_custom_tool(&tool_name_owned, &args_owned, &tool_def, &context).await
+            })
+            .await;
+
+            let result = match timeout_result {
+                Ok(exec_result) => exec_result?,
+                Err(_) => {
+                    return Ok(ToolExecutionResult::failure(
+                        tool_name,
+                        format!("工具 '{}' 执行超时（{}秒）", tool_name, timeout_secs),
+                    )
+                    .with_duration(timeout_secs * 1000));
+                }
+            };
+
+            let duration = start.elapsed().as_millis() as u64;
+            let result = result.with_duration(duration);
+            self.registry.record_usage(tool_name);
+            tracing::debug!("自定义工具执行完成: {} (耗时: {}ms)", tool_name, duration);
+            return Ok(result);
+        }
+
+        // 6.5. 后台命令执行拦截：run_command 的 run_in_background 参数
+        if tool_name == "run_command" {
+            if let Some(true) = args.get("run_in_background").and_then(|v| v.as_bool()) {
+                // 后台执行模式
+                let command = match get_string_arg(args, "command") {
+                    Ok(cmd) => cmd,
+                    Err(_) => {
+                        return Ok(ToolExecutionResult::failure(
+                            "run_command",
+                            "缺少必需参数 command",
+                        ));
+                    }
+                };
+
+                // 检查危险命令
+                if is_dangerous_command(command) {
+                    return Ok(ToolExecutionResult::failure(
+                        "run_command",
+                        format!("危险命令被阻止: {}", command),
+                    ));
+                }
+
+                let cwd = match get_optional_string_arg(args, "cwd") {
+                    Some(p) => match resolve_path(p, &self.context) {
+                        Ok(path) => path,
+                        Err(e) => return Err(e),
+                    },
+                    None => PathBuf::from(&self.context.working_dir),
+                };
+
+                match self.spawn_background_process(command, &cwd).await {
+                    Ok(id) => {
+                        let duration = start.elapsed().as_millis() as u64;
+                        self.registry.record_usage(tool_name);
+                        let msg = format!(
+                            "后台命令已启动 (ID: {})\n命令: {}\n目录: {}\n使用 check_command 工具查询状态。",
+                            id, command, cwd.display()
+                        );
+                        return Ok(ToolExecutionResult::success("run_command", msg)
+                            .with_duration(duration));
+                    }
+                    Err(e) => {
+                        return Ok(ToolExecutionResult::failure(
+                            "run_command",
+                            format!("启动后台命令失败: {}", e),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 6.6. 后台命令管理工具
+        if tool_name == "check_command" {
+            let id = match args.get("id").and_then(|v| v.as_u64()) {
+                Some(id) => id,
+                None => {
+                    return Ok(ToolExecutionResult::failure(
+                        "check_command",
+                        "缺少必需参数 id",
+                    ));
+                }
+            };
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            match self.check_background_process(id).await {
+                Ok(info) => {
+                    let status = if info.running {
+                        format!("运行中（已运行 {}s）", info.started_at)
+                    } else {
+                        format!("已结束（退出码: {:?}）", info.exit_code)
+                    };
+                    let mut msg = format!(
+                        "后台命令 #{}\n命令: {}\n状态: {}\n目录: {}",
+                        info.id, info.command, status, info.cwd
+                    );
+                    if !info.stdout.is_empty() {
+                        msg.push_str(&format!("\n--- stdout ---\n{}", info.stdout));
+                    }
+                    if !info.stderr.is_empty() {
+                        msg.push_str(&format!("\n--- stderr ---\n{}", info.stderr));
+                    }
+                    return Ok(ToolExecutionResult::success("check_command", msg)
+                        .with_duration(duration));
+                }
+                Err(e) => {
+                    return Ok(ToolExecutionResult::failure(
+                        "check_command",
+                        format!("{}", e),
+                    )
+                    .with_duration(duration));
+                }
+            }
+        }
+
+        if tool_name == "list_background_commands" {
+            let processes = self.list_background_processes().await;
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            if processes.is_empty() {
+                return Ok(ToolExecutionResult::success(
+                    "list_background_commands",
+                    "没有后台进程",
+                )
+                .with_duration(duration));
+            }
+            let mut msg = format!("后台进程列表 (共 {} 个):\n", processes.len());
+            for p in &processes {
+                let status = if p.running {
+                    format!("运行中（{}s）", p.started_at)
+                } else {
+                    format!("已结束（退出码: {:?}）", p.exit_code)
+                };
+                msg.push_str(&format!("  #{}: {} [{}]\n", p.id, p.command, status));
+            }
+            return Ok(ToolExecutionResult::success("list_background_commands", msg)
+                .with_duration(duration));
+        }
+
+        if tool_name == "kill_background_command" {
+            let id = match args.get("id").and_then(|v| v.as_u64()) {
+                Some(id) => id,
+                None => {
+                    return Ok(ToolExecutionResult::failure(
+                        "kill_background_command",
+                        "缺少必需参数 id",
+                    ));
+                }
+            };
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            match self.kill_background_process(id).await {
+                Ok(msg) => {
+                    return Ok(ToolExecutionResult::success("kill_background_command", msg)
+                        .with_duration(duration));
+                }
+                Err(e) => {
+                    return Ok(ToolExecutionResult::failure(
+                        "kill_background_command",
+                        format!("{}", e),
+                    )
+                    .with_duration(duration));
+                }
+            }
+        }
+
+        // 7. 分发执行工具（使用工具级超时包装执行）
+        let tool_name_owned = tool_name.to_string();
+        let args_owned = args.clone();
+        let context = self.context.clone();
+        let timeout_result = tokio::time::timeout(tool_timeout, async move {
+            match_tool_and_execute(&tool_name_owned, &args_owned, &context).await
+        })
+        .await;
+
+        let result = match timeout_result {
+            Ok(exec_result) => exec_result?,
+            Err(_) => {
+                return Ok(ToolExecutionResult::failure(
+                    tool_name,
+                    format!("工具 '{}' 执行超时（{}秒）", tool_name, timeout_secs),
+                )
+                .with_duration(timeout_secs * 1000));
+            }
+        };
 
         let duration = start.elapsed().as_millis() as u64;
         let result = result.with_duration(duration);
+
+        // 记录工具使用统计
+        self.registry.record_usage(tool_name);
 
         tracing::debug!("工具执行完成: {} (耗时: {}ms)", tool_name, duration);
 
@@ -359,6 +668,529 @@ impl ToolExecutor {
         )))
     }
 
+    /// 执行自定义工具
+    ///
+    /// 根据工具定义中的 `custom_command` 和 `custom_args` 执行外部命令。
+    /// 参数模板中的 `{{param}}` 占位符会从工具调用参数中替换。
+    async fn execute_custom_tool(
+        tool_name: &str,
+        args: &serde_json::Value,
+        tool_def: &Tool,
+        context: &ToolContext,
+    ) -> ToolResult<ToolExecutionResult> {
+        let command = tool_def
+            .custom_command
+            .as_ref()
+            .ok_or_else(|| ToolError::ExecutionFailed {
+                tool: tool_name.to_string(),
+                message: format!("自定义工具 '{}' 未配置 command", tool_name),
+            })?;
+
+        // 构建命令参数，替换 {{param}} 占位符
+        let arg_templates = tool_def.custom_args.clone().unwrap_or_default();
+        let mut final_args: Vec<String> = Vec::with_capacity(arg_templates.len());
+
+        for template in &arg_templates {
+            let mut rendered = template.clone();
+            // 替换所有 {{key}} 占位符为对应的参数值
+            if let Some(obj) = args.as_object() {
+                for (key, value) in obj {
+                    let placeholder = format!("{{{{{}}}}}", key);
+                    let replacement = match value {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Number(n) => n.to_string(),
+                        serde_json::Value::Bool(b) => b.to_string(),
+                        serde_json::Value::Null => String::new(),
+                        other => other.to_string(),
+                    };
+                    rendered = rendered.replace(&placeholder, &replacement);
+                }
+            }
+            final_args.push(rendered);
+        }
+
+        // 安全检查：命令不能为空
+        if command.is_empty() {
+            return Ok(ToolExecutionResult::failure(
+                tool_name,
+                format!("自定义工具 '{}' 的 command 为空", tool_name),
+            ));
+        }
+
+        // 检查危险命令黑名单
+        let full_command = if final_args.is_empty() {
+            command.clone()
+        } else {
+            format!("{} {}", command, final_args.join(" "))
+        };
+        if is_dangerous_command(&full_command) {
+            return Ok(ToolExecutionResult::failure(
+                tool_name,
+                format!("危险命令被阻止: {}", full_command),
+            ));
+        }
+
+        let cwd = PathBuf::from(&context.working_dir);
+
+        tracing::info!(
+            "执行自定义工具: {} (命令: {} {})",
+            tool_name,
+            command,
+            final_args.join(" ")
+        );
+
+        // 执行命令
+        let mut cmd = tokio::process::Command::new(command);
+        cmd.args(&final_args)
+            .current_dir(&cwd)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let timeout_duration = Duration::from_secs(tool_def.default_timeout_secs);
+        let output = tokio::time::timeout(timeout_duration, cmd.output())
+            .await
+            .map_err(|_| ToolError::TimeoutError(format!(
+                "自定义工具 '{}' 执行超时 ({}秒)", tool_name, tool_def.default_timeout_secs
+            )))?
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: tool_name.to_string(),
+                message: format!("执行自定义工具命令失败: {}", e),
+            })?;
+
+        let stdout = truncate_output_smart(&String::from_utf8_lossy(&output.stdout), 50000);
+        let stderr = truncate_output_smart(&String::from_utf8_lossy(&output.stderr), 10000);
+        let exit_code = output.status.code().unwrap_or(-1);
+
+        let result_content = if output.status.success() {
+            if stderr.is_empty() {
+                stdout
+            } else {
+                format!("{}\n[stderr] {}", stdout, stderr)
+            }
+        } else {
+            format!(
+                "命令退出码: {}\n[stdout] {}\n[stderr] {}",
+                exit_code, stdout, stderr
+            )
+        };
+
+        Ok(ToolExecutionResult::success(tool_name, result_content))
+    }
+
+    // =========================================================================
+    // 细粒度撤销/重做
+    // =========================================================================
+
+    /// 捕获撤销操作（在执行写操作前调用）
+    ///
+    /// 根据工具名称和参数，构造对应的撤销操作并压入撤销栈。
+    /// 仅对可逆的写操作生效（edit_file, write_file, delete_file,
+    /// create_directory, move_file, copy_file）。
+    async fn capture_undo_action(&self, tool_name: &str, args: &serde_json::Value) {
+        let action = match tool_name {
+            "edit_file" => {
+                let file_path = args.get("file_path").and_then(|v| v.as_str());
+                let old_str = args.get("old_str").and_then(|v| v.as_str());
+                let new_str = args.get("new_str").and_then(|v| v.as_str());
+                match (file_path, old_str, new_str) {
+                    (Some(fp), Some(old), Some(new)) => Some(UndoAction::EditFile {
+                        file_path: fp.to_string(),
+                        old_str: old.to_string(),
+                        new_str: new.to_string(),
+                    }),
+                    _ => None,
+                }
+            }
+            "write_file" => {
+                let file_path = args.get("file_path").and_then(|v| v.as_str());
+                file_path.map(|fp| {
+                    let original_content = self.read_file_for_undo(fp);
+                    UndoAction::WriteFile {
+                        file_path: fp.to_string(),
+                        original_content,
+                    }
+                })
+            }
+            "delete_file" => {
+                let file_path = args.get("file_path").and_then(|v| v.as_str());
+                file_path.and_then(|fp| {
+                    self.read_file_for_undo(fp)
+                        .map(|content| UndoAction::DeleteFile {
+                            file_path: fp.to_string(),
+                            original_content: content,
+                        })
+                })
+            }
+            "create_directory" => {
+                args.get("path")
+                    .and_then(|v| v.as_str())
+                    .map(|p| UndoAction::CreateDirectory {
+                        path: p.to_string(),
+                    })
+            }
+            "move_file" => {
+                let source = args.get("source").and_then(|v| v.as_str());
+                let destination = args.get("destination").and_then(|v| v.as_str());
+                match (source, destination) {
+                    (Some(src), Some(dst)) => Some(UndoAction::MoveFile {
+                        source: src.to_string(),
+                        destination: dst.to_string(),
+                    }),
+                    _ => None,
+                }
+            }
+            "copy_file" => {
+                args.get("destination")
+                    .and_then(|v| v.as_str())
+                    .map(|dst| UndoAction::CopyFile {
+                        destination: dst.to_string(),
+                    })
+            }
+            _ => None,
+        };
+
+        if let Some(action) = action {
+            let mut stack = self.undo_stack.lock().await;
+            stack.push(action);
+        }
+    }
+
+    /// 读取文件内容用于撤销（通过 resolve_path 解析路径）
+    fn read_file_for_undo(&self, file_path: &str) -> Option<String> {
+        let full_path = resolve_path(file_path, &self.context).ok()?;
+        std::fs::read_to_string(&full_path).ok()
+    }
+
+    /// 撤销最近一次写操作
+    ///
+    /// 从撤销栈弹出最近的操作并执行反向操作。
+    /// 返回撤销操作的描述信息。
+    pub async fn undo_last(&self) -> ToolResult<String> {
+        let action = {
+            let mut stack = self.undo_stack.lock().await;
+            stack.pop()
+        };
+
+        match action {
+            None => Err(ToolError::Internal(
+                "撤销栈为空，没有可撤销的操作".to_string(),
+            )),
+            Some(action) => self.execute_undo_action(action).await,
+        }
+    }
+
+    /// 执行撤销操作
+    async fn execute_undo_action(&self, action: UndoAction) -> ToolResult<String> {
+        match action {
+            UndoAction::EditFile {
+                file_path,
+                old_str,
+                new_str,
+            } => {
+                let full_path = resolve_path(&file_path, &self.context)?;
+                let content = std::fs::read_to_string(&full_path)
+                    .map_err(|e| ToolError::Internal(format!("读取文件失败: {}", e)))?;
+                // 将 new_str 替换回 old_str
+                if !content.contains(&new_str) {
+                    return Err(ToolError::Internal(
+                        "无法撤销：文件中未找到替换文本".to_string(),
+                    ));
+                }
+                let new_content = content.replacen(&new_str, &old_str, 1);
+                std::fs::write(&full_path, &new_content)
+                    .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))?;
+                Ok(format!("已撤销 edit_file: {} (恢复旧文本)", file_path))
+            }
+            UndoAction::WriteFile {
+                file_path,
+                original_content,
+            } => {
+                let full_path = resolve_path(&file_path, &self.context)?;
+                match original_content {
+                    Some(content) => {
+                        std::fs::write(&full_path, &content)
+                            .map_err(|e| ToolError::Internal(format!("恢复文件失败: {}", e)))?;
+                        Ok(format!("已撤销 write_file: {} (恢复原始内容)", file_path))
+                    }
+                    None => {
+                        std::fs::remove_file(&full_path)
+                            .map_err(|e| ToolError::Internal(format!("删除文件失败: {}", e)))?;
+                        Ok(format!(
+                            "已撤销 write_file: {} (删除新创建的文件)",
+                            file_path
+                        ))
+                    }
+                }
+            }
+            UndoAction::DeleteFile {
+                file_path,
+                original_content,
+            } => {
+                let full_path = resolve_path(&file_path, &self.context)?;
+                // 确保父目录存在
+                if let Some(parent) = full_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| ToolError::Internal(format!("创建父目录失败: {}", e)))?;
+                }
+                std::fs::write(&full_path, &original_content)
+                    .map_err(|e| ToolError::Internal(format!("恢复文件失败: {}", e)))?;
+                Ok(format!("已撤销 delete_file: {} (重新创建文件)", file_path))
+            }
+            UndoAction::CreateDirectory { path } => {
+                let full_path = resolve_path(&path, &self.context)?;
+                std::fs::remove_dir(&full_path)
+                    .map_err(|e| ToolError::Internal(format!("删除目录失败: {}", e)))?;
+                Ok(format!("已撤销 create_directory: {} (删除空目录)", path))
+            }
+            UndoAction::MoveFile {
+                source,
+                destination,
+            } => {
+                let dest_path = resolve_path(&destination, &self.context)?;
+                let src_path = resolve_path(&source, &self.context)?;
+                std::fs::rename(&dest_path, &src_path)
+                    .map_err(|e| ToolError::Internal(format!("移回文件失败: {}", e)))?;
+                Ok(format!("已撤销 move_file: {} -> {}", destination, source))
+            }
+            UndoAction::CopyFile { destination } => {
+                let full_path = resolve_path(&destination, &self.context)?;
+                std::fs::remove_file(&full_path)
+                    .map_err(|e| ToolError::Internal(format!("删除副本失败: {}", e)))?;
+                Ok(format!("已撤销 copy_file: {} (删除副本)", destination))
+            }
+        }
+    }
+
+    /// 获取撤销栈大小
+    pub async fn undo_stack_size(&self) -> usize {
+        self.undo_stack.lock().await.len()
+    }
+
+    /// 清空撤销栈
+    pub async fn clear_undo_stack(&self) {
+        self.undo_stack.lock().await.clear();
+    }
+
+    /// 在后台启动一个命令
+    ///
+    /// 命令会异步执行，不阻塞当前调用。
+    /// 启动后会派生异步任务持续读取 stdout/stderr 管道到共享缓冲区，
+    /// 避免管道缓冲区写满导致子进程死锁。
+    /// 返回后台进程 ID，可用于后续查询状态。
+    pub async fn spawn_background_process(
+        &self,
+        command: &str,
+        cwd: &Path,
+    ) -> ToolResult<u64> {
+        let (shell, shell_arg) = if cfg!(target_os = "windows") {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        };
+
+        let mut child_cmd = tokio::process::Command::new(shell);
+        child_cmd
+            .arg(shell_arg)
+            .arg(command)
+            .current_dir(cwd)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        // Windows 下隐藏控制台窗口
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            child_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = child_cmd
+            .spawn()
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "run_command".to_string(),
+                message: format!("启动后台命令失败: {}", e),
+            })?;
+
+        // 取出管道句柄，启动后台读取任务
+        let stdout_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+
+        if let Some(stdout) = child.stdout.take() {
+            let buf = stdout_buf.clone();
+            tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) => break, // EOF
+                        Ok(_) => {
+                            let mut guard = buf.lock().await;
+                            guard.push_str(&line);
+                            // 限制缓冲区大小，防止无限增长（最多 1MB）
+                            if guard.len() > 1_048_576 {
+                                let mut truncate_at = guard.len() - 1_048_576;
+                                // 确保 truncate_at 在字符边界上，避免 panic
+                                while truncate_at < guard.len() && !guard.is_char_boundary(truncate_at) {
+                                    truncate_at += 1;
+                                }
+                                if truncate_at < guard.len() {
+                                    let _ = guard.drain(..truncate_at);
+                                    guard.insert_str(0, "[...输出已截断...]\n");
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+
+        if let Some(stderr) = child.stderr.take() {
+            let buf = stderr_buf.clone();
+            tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(stderr);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let mut guard = buf.lock().await;
+                            guard.push_str(&line);
+                            if guard.len() > 1_048_576 {
+                                let mut truncate_at = guard.len() - 1_048_576;
+                                while truncate_at < guard.len() && !guard.is_char_boundary(truncate_at) {
+                                    truncate_at += 1;
+                                }
+                                if truncate_at < guard.len() {
+                                    let _ = guard.drain(..truncate_at);
+                                    guard.insert_str(0, "[...输出已截断...]\n");
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+
+        let id = self.background_process_counter.fetch_add(1, Ordering::Relaxed);
+        let handle = BackgroundProcessHandle {
+            child,
+            command: command.to_string(),
+            cwd: cwd.to_string_lossy().to_string(),
+            started_at: Instant::now(),
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+            finished: false,
+            exit_code: None,
+        };
+
+        self.background_processes.lock().await.insert(id, handle);
+        Ok(id)
+    }
+
+    /// 检查后台进程状态
+    ///
+    /// 尝试读取输出并检查进程是否已退出。
+    /// 返回进程的当前状态信息。
+    pub async fn check_background_process(&self, id: u64) -> ToolResult<BackgroundProcessInfo> {
+        let mut processes = self.background_processes.lock().await;
+        let handle = processes
+            .get_mut(&id)
+            .ok_or_else(|| ToolError::Internal(format!("后台进程 {} 不存在", id)))?;
+
+        // 如果尚未完成，尝试检查进程状态
+        if !handle.finished {
+            // 尝试等待进程退出（非阻塞）
+            match handle.child.try_wait() {
+                Ok(Some(status)) => {
+                    handle.finished = true;
+                    handle.exit_code = status.code();
+                }
+                Ok(None) => {
+                    // 进程仍在运行
+                }
+                Err(e) => {
+                    handle.finished = true;
+                    let mut stderr = handle.stderr.lock().await;
+                    stderr.push_str(&format!("\n[检查状态失败: {}]", e));
+                }
+            }
+        }
+
+        Ok(handle.to_info(id).await)
+    }
+
+    /// 列出所有后台进程
+    ///
+    /// 已完成且超过保留期限（60 秒）的进程会自动清理，避免内存泄漏。
+    pub async fn list_background_processes(&self) -> Vec<BackgroundProcessInfo> {
+        let mut processes = self.background_processes.lock().await;
+        let mut result = Vec::new();
+
+        // 收集所有需要检查的 ID
+        let ids: Vec<u64> = processes.keys().cloned().collect();
+
+        // 收集需要清理的已完成进程 ID
+        let mut to_remove = Vec::new();
+
+        for id in ids {
+            if let Some(handle) = processes.get_mut(&id) {
+                // 检查进程状态
+                if !handle.finished {
+                    match handle.child.try_wait() {
+                        Ok(Some(status)) => {
+                            handle.finished = true;
+                            handle.exit_code = status.code();
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            handle.finished = true;
+                            let mut stderr = handle.stderr.lock().await;
+                            stderr.push_str(&format!("\n[检查状态失败: {}]", e));
+                        }
+                    }
+                }
+                // 已完成的进程，超过 60 秒后自动清理
+                if handle.finished && handle.started_at.elapsed().as_secs() > 60 {
+                    to_remove.push(id);
+                } else {
+                    result.push(handle.to_info(id).await);
+                }
+            }
+        }
+
+        // 清理过期进程
+        for id in to_remove {
+            processes.remove(&id);
+        }
+
+        result
+    }
+
+    /// 终止后台进程
+    pub async fn kill_background_process(&self, id: u64) -> ToolResult<String> {
+        let mut processes = self.background_processes.lock().await;
+        let handle = processes
+            .get_mut(&id)
+            .ok_or_else(|| ToolError::Internal(format!("后台进程 {} 不存在", id)))?;
+
+        if handle.finished {
+            return Ok(format!("进程 {} 已结束（退出码: {:?}）", id, handle.exit_code));
+        }
+
+        // 尝试终止进程
+        handle.child.kill().await.map_err(|e| {
+            ToolError::Internal(format!("终止进程 {} 失败: {}", id, e))
+        })?;
+
+        handle.finished = true;
+        handle.exit_code = Some(-1);
+        Ok(format!("已终止后台进程 {}", id))
+    }
+
     /// 判断工具是否为写操作
     ///
     /// 写操作在执行前需要自动创建检查点。
@@ -453,6 +1285,7 @@ async fn match_tool_and_execute(
         "copy_file" => execute_copy_file(args, context).await,
         "get_file_info" => execute_get_file_info(args, context).await,
         "read_file_lines" => execute_read_file_lines(args, context).await,
+        "file_index" => execute_file_index(args, context).await,
         "git_log" => execute_git_log(args, context).await,
         "git_show" => execute_git_show(args, context).await,
         "git_branch" => execute_git_branch(args, context).await,
@@ -463,6 +1296,11 @@ async fn match_tool_and_execute(
         "list_processes" => execute_list_processes(args, context).await,
         "disk_usage" => execute_disk_usage(args, context).await,
         "todo_write" => execute_todo_write(args, context).await,
+        "load_skill" => execute_load_skill(args, context).await,
+        "file_watch" => execute_file_watch(args, context).await,
+        "clipboard_read" => execute_clipboard_read(args, context).await,
+        "clipboard_write" => execute_clipboard_write(args, context).await,
+        "read_image" => execute_read_image(args, context).await,
         _ => Err(ToolError::ExecutionFailed {
             tool: tool_name.to_string(),
             message: format!("工具 '{}' 尚未实现执行逻辑", tool_name),
@@ -582,17 +1420,35 @@ fn safe_truncate(s: &str, max_bytes: usize) -> &str {
     &s[..boundary]
 }
 
-/// 截断过长的输出，防止浪费 Token
-fn truncate_output(output: &str, max_chars: usize) -> String {
-    if output.len() <= max_chars {
-        output.to_string()
-    } else {
-        format!(
-            "{}...\n[输出已截断，原始长度: {} 字符]",
-            safe_truncate(output, max_chars),
-            output.len()
-        )
+/// 智能截断：保留头部和尾部，中间用省略号标记
+///
+/// 保留 60% 头部 + 40% 尾部，确保既能看到输出开头又能看到结尾。
+/// UTF-8 边界安全。
+pub fn truncate_output_smart(content: &str, max_chars: usize) -> String {
+    if content.len() <= max_chars {
+        return content.to_string();
     }
+
+    // 保留 60% 头部 + 40% 尾部
+    let head_size = (max_chars as f64 * 0.6) as usize;
+    let tail_size = max_chars.saturating_sub(head_size);
+
+    let head = safe_truncate(content, head_size);
+
+    // 尾部：从末尾向前取 tail_size 字节，找到有效 UTF-8 边界
+    let tail_start = content.len().saturating_sub(tail_size);
+    let mut tail_boundary = tail_start;
+    while tail_boundary < content.len() && !content.is_char_boundary(tail_boundary) {
+        tail_boundary += 1;
+    }
+    let tail = &content[tail_boundary..];
+
+    format!(
+        "{}\n\n... [已截断 {} 字符] ...\n\n{}",
+        head,
+        content.len() - max_chars,
+        tail
+    )
 }
 
 /// 截断字符串预览，安全处理多字节字符
@@ -742,6 +1598,17 @@ async fn execute_read_file(
     // 如果之前截断过，追加截断提示
     let result_content = if was_truncated {
         format!("{}\n\n[文件过大，已截断到 {} 字节]", result_content, context.max_file_read_size)
+    } else {
+        result_content
+    };
+
+    // 如果文件大于 1000 行，建议先使用 file_index 工具查看结构
+    let line_count = content.lines().count();
+    let result_content = if line_count > 1000 {
+        format!(
+            "{}\n\n[提示] 文件共 {} 行，建议使用 file_index 工具查看结构后再读取具体行范围。",
+            result_content, line_count
+        )
     } else {
         result_content
     };
@@ -1184,7 +2051,7 @@ async fn execute_search_content_with_ripgrep(
         format!("找到匹配内容 (显示前 {} 行):\n{}", count, lines.join("\n"))
     };
 
-    Ok(ToolExecutionResult::success("search_content", truncate_output(&result, 50000)))
+    Ok(ToolExecutionResult::success("search_content", truncate_output_smart(&result, 50000)))
 }
 
 /// 降级方案：逐文件读取匹配（无 ripgrep 时使用）
@@ -1341,6 +2208,29 @@ async fn execute_run_command(
         message: "缺少必需参数 command".to_string(),
     })?;
 
+    // 检查命令白名单
+    if let Some(allowed) = &context.allowed_commands {
+        let cmd_first = command.split_whitespace().next().unwrap_or(command);
+        let is_allowed = allowed.iter().any(|pattern| {
+            // 支持简单通配符 * 和 ?
+            if pattern.contains('*') || pattern.contains('?') {
+                let regex_pattern = pattern.replace("*", ".*").replace("?", ".");
+                regex::Regex::new(&regex_pattern).is_ok_and(|re| re.is_match(cmd_first))
+            } else {
+                pattern == cmd_first
+            }
+        });
+        if !is_allowed {
+            return Ok(ToolExecutionResult::failure(
+                "run_command",
+                format!(
+                    "命令 '{}' 不在白名单中。允许的命令: {:?}",
+                    cmd_first, context.allowed_commands
+                ),
+            ));
+        }
+    }
+
     // 检查危险命令黑名单
     if is_dangerous_command(command) {
         return Ok(ToolExecutionResult::failure(
@@ -1450,8 +2340,8 @@ async fn execute_run_command(
         message: format!("执行命令失败: {}", e),
     })?;
 
-    let stdout = truncate_output(&String::from_utf8_lossy(&output.stdout), 50000);
-    let stderr = truncate_output(&String::from_utf8_lossy(&output.stderr), 10000);
+    let stdout = truncate_output_smart(&String::from_utf8_lossy(&output.stdout), 50000);
+    let stderr = truncate_output_smart(&String::from_utf8_lossy(&output.stderr), 10000);
     let exit_code = output.status.code().unwrap_or(-1);
 
     let result_content = if output.status.success() {
@@ -1583,8 +2473,8 @@ async fn execute_run_command_streaming(
             }
         }
 
-        let stdout_truncated = truncate_output(&stdout_content, 25000);
-        let stderr_truncated = truncate_output(&stderr_content, 10000);
+        let stdout_truncated = truncate_output_smart(&stdout_content, 25000);
+        let stderr_truncated = truncate_output_smart(&stderr_content, 10000);
 
         return Ok(ToolExecutionResult::failure(
             "run_command",
@@ -1635,8 +2525,8 @@ async fn execute_run_command_streaming(
     };
 
     // 截断输出
-    let stdout_truncated = truncate_output(&stdout_content, 50000);
-    let stderr_truncated = truncate_output(&stderr_content, 10000);
+    let stdout_truncated = truncate_output_smart(&stdout_content, 50000);
+    let stderr_truncated = truncate_output_smart(&stderr_content, 10000);
 
     let result_content = if exit_code == 0 {
         if stderr_truncated.is_empty() {
@@ -1713,7 +2603,7 @@ async fn execute_git_diff(
         let result = if stdout.is_empty() {
             "没有差异".to_string()
         } else {
-            truncate_output(&stdout, 50000)
+            truncate_output_smart(&stdout, 50000)
         };
         Ok(ToolExecutionResult::success("git_diff", result))
     }
@@ -1785,7 +2675,7 @@ async fn execute_web_fetch(
     })?;
     Ok(ToolExecutionResult::success(
         "web_fetch",
-        truncate_output(&content, 50000),
+        truncate_output_smart(&content, 50000),
     ))
 }
 
@@ -1860,7 +2750,7 @@ async fn execute_list_directory(
 
     Ok(ToolExecutionResult::success(
         "list_directory",
-        truncate_output(&result, 50000),
+        truncate_output_smart(&result, 50000),
     ))
 }
 
@@ -2183,8 +3073,88 @@ async fn execute_read_file_lines(
 
     Ok(ToolExecutionResult::success(
         "read_file_lines",
-        truncate_output(&result, 50000),
+        truncate_output_smart(&result, 50000),
     ))
+}
+
+/// 执行 file_index：获取文件索引概览
+///
+/// 参数: file_path (必须)
+/// 返回文件大小、行数、函数/类型定义列表，适合在读取大文件前先查看结构。
+async fn execute_file_index(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
+        tool: "file_index".to_string(),
+        message: "缺少必需参数 file_path".to_string(),
+    })?;
+
+    let full_path = resolve_path(file_path, context)?;
+
+    // 检查路径安全
+    if !full_path.exists() {
+        return Ok(ToolExecutionResult::failure(
+            "file_index",
+            format!("文件不存在: {}", file_path),
+        ));
+    }
+
+    let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "file_index".to_string(),
+            message: format!("无法获取文件信息 '{}': {}", full_path.display(), e),
+        }
+    })?;
+
+    let content = tokio::fs::read_to_string(&full_path).await.unwrap_or_default();
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+
+    // 提取函数/结构定义
+    let rust_re = regex::Regex::new(r"^(?:pub\s+)?(?:fn|struct|enum|trait|impl|type)\s+(\w+)").unwrap();
+    let python_re = regex::Regex::new(r"^def\s+(\w+)").unwrap();
+    let js_re = regex::Regex::new(r"^(?:export\s+)?(?:function|class)\s+(\w+)").unwrap();
+    let const_re = regex::Regex::new(r"^const\s+(\w+)\s*=").unwrap();
+
+    let mut symbols = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(caps) = rust_re.captures(trimmed) {
+            symbols.push(format!("{} (line {})", &caps[1], i + 1));
+        } else if let Some(caps) = python_re.captures(trimmed) {
+            symbols.push(format!("{} (line {})", &caps[1], i + 1));
+        } else if let Some(caps) = js_re.captures(trimmed) {
+            symbols.push(format!("{} (line {})", &caps[1], i + 1));
+        } else if let Some(caps) = const_re.captures(trimmed) {
+            symbols.push(format!("{} (line {})", &caps[1], i + 1));
+        }
+    }
+
+    let symbols_text = if symbols.is_empty() {
+        "  (未检测到函数/类型定义)".to_string()
+    } else {
+        let mut s = symbols
+            .iter()
+            .take(50)
+            .map(|sym| format!("  - {}", sym))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if symbols.len() > 50 {
+            s.push_str(&format!("\n  ... 还有 {} 个", symbols.len() - 50));
+        }
+        s
+    };
+
+    let result = format!(
+        "文件索引: {}\n大小: {} bytes\n总行数: {}\n\n主要符号:\n{}",
+        file_path,
+        metadata.len(),
+        total_lines,
+        symbols_text
+    );
+
+    Ok(ToolExecutionResult::success("file_index", result))
 }
 
 /// 执行 git_log：查看 Git 提交日志
@@ -2229,7 +3199,7 @@ async fn execute_git_log(
     let result = if stdout.is_empty() {
         "没有提交记录".to_string()
     } else {
-        truncate_output(&stdout, 50000)
+        truncate_output_smart(&stdout, 50000)
     };
 
     Ok(ToolExecutionResult::success("git_log", result))
@@ -2271,7 +3241,7 @@ async fn execute_git_show(
 
     Ok(ToolExecutionResult::success(
         "git_show",
-        truncate_output(&stdout, 50000),
+        truncate_output_smart(&stdout, 50000),
     ))
 }
 
@@ -2336,9 +3306,9 @@ async fn execute_git_branch(
     let result = if stdout.is_empty() && stderr.is_empty() {
         format!("{}成功", action_desc)
     } else if stdout.is_empty() {
-        truncate_output(&stderr, 50000)
+        truncate_output_smart(&stderr, 50000)
     } else {
-        truncate_output(&stdout, 50000)
+        truncate_output_smart(&stdout, 50000)
     };
 
     Ok(ToolExecutionResult::success("git_branch", result))
@@ -2432,7 +3402,7 @@ async fn execute_grep_with_ripgrep(
         format!("找到匹配内容 (显示前 {} 行):\n{}", count, lines.join("\n"))
     };
 
-    Ok(ToolExecutionResult::success("grep_search", truncate_output(&result, 50000)))
+    Ok(ToolExecutionResult::success("grep_search", truncate_output_smart(&result, 50000)))
 }
 
 /// 降级方案：逐文件正则匹配（无 ripgrep 时使用）
@@ -2519,7 +3489,7 @@ async fn execute_grep_fallback(
 
     Ok(ToolExecutionResult::success(
         "grep_search",
-        truncate_output(&result, 50000),
+        truncate_output_smart(&result, 50000),
     ))
 }
 
@@ -2615,7 +3585,7 @@ async fn execute_symbol_search(
 
     Ok(ToolExecutionResult::success(
         "symbol_search",
-        truncate_output(&result, 50000),
+        truncate_output_smart(&result, 50000),
     ))
 }
 
@@ -2722,7 +3692,7 @@ async fn execute_count_lines(
 
     Ok(ToolExecutionResult::success(
         "count_lines",
-        truncate_output(&result, 50000),
+        truncate_output_smart(&result, 50000),
     ))
 }
 
@@ -2759,7 +3729,7 @@ async fn execute_env_info(
 
     Ok(ToolExecutionResult::success(
         "env_info",
-        truncate_output(&result, 50000),
+        truncate_output_smart(&result, 50000),
     ))
 }
 
@@ -2810,7 +3780,7 @@ async fn execute_list_processes(
 
     Ok(ToolExecutionResult::success(
         "list_processes",
-        truncate_output(&result, 50000),
+        truncate_output_smart(&result, 50000),
     ))
 }
 
@@ -2953,6 +3923,255 @@ async fn execute_todo_write(
     Ok(ToolExecutionResult::success("todo_write", output))
 }
 
+/// 执行 load_skill：按需加载 Skill 完整内容
+///
+/// 参数: skill_name (必须)
+///
+/// 通过 ToolContext 中的 `skill_loader` 回调加载指定 Skill 的完整内容。
+/// 实现 Progressive Disclosure 模式：元数据常驻上下文，完整内容按需加载。
+async fn execute_load_skill(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let skill_name = get_string_arg(args, "skill_name").map_err(|_| ToolError::InvalidArguments {
+        tool: "load_skill".to_string(),
+        message: "缺少必需参数 skill_name".to_string(),
+    })?;
+
+    // 检查 skill_loader 是否已注入
+    let skill_loader = context.skill_loader.as_ref().ok_or_else(|| ToolError::ExecutionFailed {
+        tool: "load_skill".to_string(),
+        message: "Skill 加载器未初始化，load_skill 工具不可用。请在配置中启用插件系统。".to_string(),
+    })?;
+
+    // 调用 SkillLoader trait 加载 Skill 完整内容
+    let loaded = skill_loader.load_skill_content(skill_name).map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "load_skill".to_string(),
+            message: format!("加载 Skill '{}' 失败: {}", skill_name, e),
+        }
+    })?;
+
+    // 构建输出内容
+    let mut result = format!("# Skill: {}\n\n", loaded.name);
+    result.push_str(&loaded.body);
+
+    if !loaded.supporting_files.is_empty() {
+        result.push_str("\n\n## 支持文件\n");
+        for file in &loaded.supporting_files {
+            result.push_str(&format!("- {}\n", file));
+        }
+    }
+
+    if !loaded.scripts.is_empty() {
+        result.push_str("\n## 脚本\n");
+        for script in &loaded.scripts {
+            result.push_str(&format!("- {}\n", script));
+        }
+    }
+
+    Ok(ToolExecutionResult::success(
+        "load_skill",
+        truncate_output_smart(&result, 50000),
+    ))
+}
+
+/// 执行 file_watch：检查文件状态（单次快照）
+///
+/// 参数: file_path (必须)
+///
+/// 返回文件大小、修改时间等信息。当前为单次检查，
+/// 持续监听需要后续实现（避免引入 notify 依赖的复杂性，使用轮询方式）。
+async fn execute_file_watch(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
+        tool: "file_watch".to_string(),
+        message: "缺少必需参数 file_path".to_string(),
+    })?;
+
+    let full_path = resolve_path(file_path, context)?;
+
+    let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "file_watch".to_string(),
+            message: format!("无法获取文件信息 '{}': {}", full_path.display(), e),
+        }
+    })?;
+
+    let size = metadata.len();
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let file_type = if metadata.is_dir() {
+        "目录"
+    } else if metadata.is_symlink() {
+        "符号链接"
+    } else {
+        "文件"
+    };
+
+    let result = format!(
+        "文件: {}\n类型: {}\n大小: {} bytes\n修改时间 (Unix): {}\n（当前为单次检查，持续监听需要后续实现）",
+        file_path, file_type, size, modified
+    );
+
+    Ok(ToolExecutionResult::success("file_watch", result))
+}
+
+/// 执行 clipboard_read：读取系统剪贴板内容
+///
+/// 平台特定实现：
+/// - Windows: 使用 PowerShell 的 Get-Clipboard
+/// - 其他平台: 返回提示信息
+async fn execute_clipboard_read(
+    _args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    #[cfg(target_os = "windows")]
+    {
+        let output = tokio::process::Command::new("powershell")
+            .args(["-NoProfile", "-command", "Get-Clipboard -Raw"])
+            .output()
+            .await
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "clipboard_read".to_string(),
+                message: format!("调用 PowerShell 失败: {}", e),
+            })?;
+
+        if !output.status.success() {
+            return Ok(ToolExecutionResult::failure(
+                "clipboard_read",
+                "读取剪贴板失败".to_string(),
+            ));
+        }
+
+        let content = String::from_utf8_lossy(&output.stdout).to_string();
+        Ok(ToolExecutionResult::success(
+            "clipboard_read",
+            truncate_output_smart(&content, 50000),
+        ))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(ToolExecutionResult::success(
+            "clipboard_read",
+            "剪贴板读取功能需要平台特定实现（当前仅支持 Windows）".to_string(),
+        ))
+    }
+}
+
+/// 执行 clipboard_write：写入内容到系统剪贴板
+///
+/// 参数: text (必须)
+///
+/// 平台特定实现：
+/// - Windows: 使用 PowerShell 的 Set-Clipboard
+/// - 其他平台: 返回提示信息
+async fn execute_clipboard_write(
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let text = get_string_arg(args, "text").map_err(|_| ToolError::InvalidArguments {
+        tool: "clipboard_write".to_string(),
+        message: "缺少必需参数 text".to_string(),
+    })?;
+
+    #[cfg(target_os = "windows")]
+    {
+        // PowerShell 中单引号需要转义为两个单引号
+        let escaped = text.replace('\'', "''");
+        let ps_command = format!("Set-Clipboard -Value '{}'", escaped);
+
+        let output = tokio::process::Command::new("powershell")
+            .args(["-NoProfile", "-command", &ps_command])
+            .output()
+            .await
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "clipboard_write".to_string(),
+                message: format!("调用 PowerShell 失败: {}", e),
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Ok(ToolExecutionResult::failure(
+                "clipboard_write",
+                format!("写入剪贴板失败: {}", stderr.trim()),
+            ));
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = &text; // 避免未使用变量警告
+        return Ok(ToolExecutionResult::success(
+            "clipboard_write",
+            "剪贴板写入功能需要平台特定实现（当前仅支持 Windows）".to_string(),
+        ));
+    }
+
+    Ok(ToolExecutionResult::success(
+        "clipboard_write",
+        format!("已写入剪贴板 ({} 字符)", text.len()),
+    ))
+}
+
+/// 执行 read_image：读取图像文件并返回 Base64 编码数据
+///
+/// 参数: file_path (必须)
+///
+/// 读取图像文件，返回 Base64 编码数据和 MIME 类型，
+/// 用于多模态分析（将图像发送给支持视觉的模型）。
+async fn execute_read_image(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    use base64::Engine as _;
+
+    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
+        tool: "read_image".to_string(),
+        message: "缺少必需参数 file_path".to_string(),
+    })?;
+
+    let full_path = resolve_path(file_path, context)?;
+
+    let data = tokio::fs::read(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "read_image".to_string(),
+            message: format!("读取图像失败: {}", e),
+        }
+    })?;
+
+    // 检测 MIME 类型
+    let media_type = match full_path.extension().and_then(|e| e.to_str()) {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    };
+
+    let base64_data = base64::engine::general_purpose::STANDARD.encode(&data);
+
+    Ok(ToolExecutionResult::success(
+        "read_image",
+        format!(
+            "图像已读取: {} ({} bytes, {})\nmedia_type={}\nbase64={}",
+            file_path,
+            data.len(),
+            media_type,
+            media_type,
+            base64_data
+        ),
+    ))
+}
+
 // =============================================================================
 // 单元测试
 // =============================================================================
@@ -2961,6 +4180,7 @@ async fn execute_todo_write(
 mod tests {
     use super::*;
     use crate::registry::ToolRegistry;
+    use tempfile::TempDir;
 
     /// 创建测试用的临时目录和上下文
     fn test_context(temp_dir: &std::path::Path) -> ToolContext {
@@ -2973,7 +4193,11 @@ mod tests {
             command_timeout_secs: 0,
             os_sandbox_config: None,
             checkpoint_callback: None,
+            skill_loader: None,
             output_callback: None,
+            allowed_commands: None,
+            tool_timeouts: Default::default(),
+            permission_rules: Default::default(),
         }
     }
 
@@ -3072,9 +4296,89 @@ mod tests {
 
         let result = executor
             .execute("read_file", &serde_json::json!({}))
-            .await;
+            .await
+            .unwrap();
 
-        assert!(result.is_err());
+        // JSON Schema 验证失败返回 Ok(failure) 而非 Err
+        assert!(!result.success);
+        assert!(result.error.as_ref().unwrap().contains("参数验证失败"));
+    }
+
+    // ── JSON Schema 验证测试 ──
+
+    #[tokio::test]
+    async fn test_json_schema_validation() {
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, ToolContext::default());
+
+        // read_file 需要 file_path 参数
+        let args = serde_json::json!({}); // 缺少 file_path
+        let result = executor.execute("read_file", &args).await.unwrap();
+
+        assert!(!result.success);
+        assert!(result.error.as_ref().unwrap().contains("参数验证失败"));
+    }
+
+    // ── 工具超时配置测试 ──
+
+    #[tokio::test]
+    async fn test_tool_timeout_configurable() {
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, ToolContext::default());
+
+        // 验证工具超时配置
+        let reg = executor.registry();
+        let read_file = reg.get("read_file").unwrap();
+        assert_eq!(read_file.default_timeout_secs, 30);
+
+        let run_command = reg.get("run_command").unwrap();
+        assert_eq!(run_command.default_timeout_secs, 300);
+
+        let web_fetch = reg.get("web_fetch").unwrap();
+        assert_eq!(web_fetch.default_timeout_secs, 60);
+
+        let web_search = reg.get("web_search").unwrap();
+        assert_eq!(web_search.default_timeout_secs, 30);
+
+        let git_log = reg.get("git_log").unwrap();
+        assert_eq!(git_log.default_timeout_secs, 60);
+    }
+
+    #[tokio::test]
+    async fn test_tool_timeout_context_override() {
+        let registry = Arc::new(ToolRegistry::default());
+        let mut context = ToolContext::default();
+        // 通过 ToolContext 覆盖 read_file 的超时
+        context.tool_timeouts.insert("read_file".to_string(), 10);
+        let executor = ToolExecutor::new(registry, context);
+
+        // 验证 ToolContext 的覆盖优先于工具默认超时
+        let reg = executor.registry();
+        let read_file = reg.get("read_file").unwrap();
+        assert_eq!(read_file.default_timeout_secs, 30); // 工具默认仍是 30
+        assert_eq!(
+            executor.context().tool_timeouts.get("read_file"),
+            Some(&10)
+        ); // 但 context 覆盖为 10
+    }
+
+    #[tokio::test]
+    async fn test_file_index_basic() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("test.rs");
+        tokio::fs::write(&file_path, "fn main() {}\nfn helper() {}\n")
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+        let args = serde_json::json!({"file_path": "test.rs"});
+
+        let result = executor.execute("file_index", &args).await.unwrap();
+        assert!(result.success);
+        let content = result.content.unwrap();
+        assert!(content.contains("main"));
+        assert!(content.contains("helper"));
     }
 
     // ── write_file 测试 ──
@@ -3263,6 +4567,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_run_command_whitelist_blocks_unauthorized() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let mut context = test_context(temp_dir.path());
+        context.allowed_commands = Some(vec!["echo".to_string()]);
+        let executor = ToolExecutor::new(registry, context);
+
+        let args = serde_json::json!({"command": "rm -rf /tmp/test", "timeout": 10});
+        let result = executor.execute("run_command", &args).await.unwrap();
+
+        assert!(!result.success);
+        assert!(
+            result.error.as_ref().unwrap().contains("不在白名单中"),
+            "期望错误信息包含'不在白名单中'，实际: {:?}",
+            result.error
+        );
+    }
+
+    #[tokio::test]
     #[ignore] // 超时测试在 CI 环境下行为不稳定，手动测试时使用 --ignored 运行
     async fn test_run_command_timeout() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3281,6 +4605,98 @@ mod tests {
 
         // 超时应该返回错误
         assert!(result.is_err(), "期望超时错误，但得到: {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn test_run_command_background() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 在后台执行一个快速命令
+        let result = executor
+            .execute(
+                "run_command",
+                &serde_json::json!({
+                    "command": "echo hello_background",
+                    "run_in_background": true
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        let content = result.content.unwrap();
+        assert!(content.contains("后台命令已启动"), "期望包含'后台命令已启动'，实际: {}", content);
+
+        // 提取进程 ID
+        let id_str = content
+            .split("ID: ")
+            .nth(1)
+            .and_then(|s| s.split(')').next())
+            .unwrap_or("0");
+        let id: u64 = id_str.trim().parse().unwrap_or(0);
+        assert!(id > 0, "期望进程 ID > 0，实际: {} (content: {})", id, content);
+
+        // 等待命令完成并让后台读取任务消费管道
+        tokio::time::sleep(tokio::time::Duration::from_millis(800)).await;
+
+        // 检查进程状态
+        let check_result = executor
+            .execute("check_command", &serde_json::json!({"id": id}))
+            .await
+            .unwrap();
+        assert!(check_result.success);
+        let check_content = check_result.content.unwrap();
+        assert!(check_content.contains("已结束"), "期望'已结束'，实际: {}", check_content);
+        // 验证 stdout 被捕获（关键：修复前这里永远为空）
+        assert!(
+            check_content.contains("hello_background"),
+            "期望 stdout 包含 'hello_background'，实际: {}",
+            check_content
+        );
+
+        // 列出后台进程
+        let list_result = executor
+            .execute("list_background_commands", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(list_result.success);
+        let list_content = list_result.content.unwrap();
+        assert!(list_content.contains("后台进程列表"), "期望'后台进程列表'，实际: {}", list_content);
+    }
+
+    #[tokio::test]
+    async fn test_list_background_commands_empty() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("list_background_commands", &serde_json::json!({}))
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        assert_eq!(result.content.unwrap(), "没有后台进程");
+    }
+
+    #[tokio::test]
+    async fn test_check_command_not_found() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("check_command", &serde_json::json!({"id": 99999}))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("不存在"));
     }
 
     // ── 辅助函数测试 ──
@@ -3328,5 +4744,238 @@ mod tests {
         // 正常相对路径应成功
         assert!(resolve_path("src/main.rs", &context).is_ok());
         assert!(resolve_path("a/b/c.txt", &context).is_ok());
+    }
+
+    // ── 智能截断测试 ──
+
+    #[test]
+    fn test_truncate_output_smart_head_tail() {
+        let content = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10";
+        let result = truncate_output_smart(content, 30);
+        assert!(result.contains("line1"));
+        assert!(result.contains("line10"));
+        assert!(result.contains("已截断"));
+    }
+
+    #[test]
+    fn test_truncate_output_smart_no_truncation() {
+        let content = "short content";
+        let result = truncate_output_smart(content, 100);
+        assert_eq!(result, content);
+    }
+
+    // ── 撤销功能测试 ──
+
+    #[tokio::test]
+    async fn test_undo_empty_stack() {
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, ToolContext::default());
+
+        let result = executor.undo_last().await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_undo_write_file_new() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 写入新文件
+        executor
+            .execute(
+                "write_file",
+                &serde_json::json!({"file_path": "new.txt", "content": "new content"}),
+            )
+            .await
+            .unwrap();
+
+        let file_path = temp_dir.path().join("new.txt");
+        assert!(file_path.exists());
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "new content");
+
+        // 撤销
+        let result = executor.undo_last().await;
+        assert!(result.is_ok());
+
+        // 文件应被删除（因为原本不存在）
+        assert!(!file_path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_undo_write_file_overwrite() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("existing.txt");
+        std::fs::write(&file_path, "original content").unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 覆盖写入
+        executor
+            .execute(
+                "write_file",
+                &serde_json::json!({"file_path": "existing.txt", "content": "new content"}),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "new content");
+
+        // 撤销
+        let result = executor.undo_last().await;
+        assert!(result.is_ok());
+
+        // 文件内容应恢复为原始内容
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "original content"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_undo_edit_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("edit.txt");
+        std::fs::write(&file_path, "hello world").unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 编辑文件
+        executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "edit.txt",
+                    "old_str": "hello",
+                    "new_str": "goodbye"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "goodbye world");
+
+        // 撤销
+        let result = executor.undo_last().await;
+        assert!(result.is_ok());
+
+        // 文件内容应恢复
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "hello world");
+    }
+
+    #[tokio::test]
+    async fn test_undo_delete_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("delete_me.txt");
+        std::fs::write(&file_path, "important content").unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 删除文件
+        executor
+            .execute(
+                "delete_file",
+                &serde_json::json!({"file_path": "delete_me.txt"}),
+            )
+            .await
+            .unwrap();
+
+        assert!(!file_path.exists());
+
+        // 撤销
+        let result = executor.undo_last().await;
+        assert!(result.is_ok());
+
+        // 文件应被重新创建，内容恢复
+        assert!(file_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "important content"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_undo_stack_size() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        assert_eq!(executor.undo_stack_size().await, 0);
+
+        // 执行两次写操作
+        executor
+            .execute(
+                "write_file",
+                &serde_json::json!({"file_path": "a.txt", "content": "a"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(executor.undo_stack_size().await, 1);
+
+        executor
+            .execute(
+                "write_file",
+                &serde_json::json!({"file_path": "b.txt", "content": "b"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(executor.undo_stack_size().await, 2);
+
+        // 撤销一次
+        executor.undo_last().await.unwrap();
+        assert_eq!(executor.undo_stack_size().await, 1);
+
+        // b.txt 应被删除，a.txt 应仍存在
+        assert!(temp_dir.path().join("a.txt").exists());
+        assert!(!temp_dir.path().join("b.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn test_undo_multiple_operations() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 1. 写入文件
+        executor
+            .execute(
+                "write_file",
+                &serde_json::json!({"file_path": "multi.txt", "content": "line1\nline2\nline3"}),
+            )
+            .await
+            .unwrap();
+
+        // 2. 编辑文件
+        executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "multi.txt",
+                    "old_str": "line2",
+                    "new_str": "LINE2"
+                }),
+            )
+            .await
+            .unwrap();
+
+        let file_path = temp_dir.path().join("multi.txt");
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "line1\nLINE2\nline3"
+        );
+
+        // 撤销编辑
+        executor.undo_last().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "line1\nline2\nline3"
+        );
+
+        // 撤销写入
+        executor.undo_last().await.unwrap();
+        assert!(!file_path.exists());
     }
 }

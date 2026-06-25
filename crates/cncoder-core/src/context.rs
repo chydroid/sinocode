@@ -20,45 +20,324 @@
 
 use crate::error::CoreResult;
 use cncoder_models::provider::ModelProvider;
-use cncoder_models::types::ChatMessage;
+use cncoder_models::types::{ChatMessage, MessageContent};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 // =============================================================================
-// 项目指令文件加载
+// 项目指令文件加载（层级发现）
 // =============================================================================
 
-/// 读取项目指令文件
-///
-/// 按优先级尝试多个文件名，对标 Claude Code 的 CLAUDE.md 和 OpenCode 的 AGENTS.md。
-/// 加载成功后会将内容嵌入到 System Prompt 中，为 Agent 提供项目级上下文。
-pub fn load_project_instructions(project_root: &Path) -> Option<String> {
-    // 按优先级尝试多个文件名，CNCODER.md 优先于 CLAUDE.md
-    let candidates = [
-        "CNCODER.md",
-        ".cncoder/CNCODER.md",
-        "cncoder.md",
-        ".cncoder/instructions.md",
-        "CLAUDE.md",
-        ".claude/CLAUDE.md",
-    ];
+/// 指令文件的最大合并大小（字节）
+const MAX_INSTRUCTIONS_SIZE: usize = 64 * 1024; // 64 KiB
 
-    for filename in &candidates {
-        let path = project_root.join(filename);
-        if path.exists() {
-            match std::fs::read_to_string(&path) {
-                Ok(content) => {
-                    info!("加载项目指令文件: {}", path.display());
-                    return Some(content.trim().to_string());
-                }
-                Err(e) => {
-                    warn!("无法读取项目指令文件 {}: {}", path.display(), e);
+/// 在同一目录中查找指令文件，按优先级返回第一个找到的
+///
+/// 优先级：AGENTS.override.md > CNCODER.override.md > AGENTS.md > CNCODER.md > CLAUDE.md
+fn find_instruction_file(dir: &Path) -> Option<PathBuf> {
+    let candidates = [
+        "AGENTS.override.md",
+        "CNCODER.override.md",
+        "AGENTS.md",
+        "CNCODER.md",
+        "CLAUDE.md",
+    ];
+    for name in &candidates {
+        let path = dir.join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// 查找用户级全局指令文件
+///
+/// 位置：`~/.cncoder/CNCODER.md` 或 `~/.claude/CLAUDE.md`
+fn find_global_instructions() -> Option<PathBuf> {
+    if let Some(home) = dirs::home_dir() {
+        for dir_name in &[".cncoder", ".claude"] {
+            let dir = home.join(dir_name);
+            for file_name in &["CNCODER.md", "AGENTS.md", "CLAUDE.md"] {
+                let path = dir.join(file_name);
+                if path.is_file() {
+                    return Some(path);
                 }
             }
         }
     }
     None
+}
+
+/// 处理 `@path/to/file.md` 导入语法
+///
+/// 将内容中的 `@path` 引用替换为对应文件的内容（递归，最大深度 3 层）。
+fn process_imports(content: &str, base_dir: &Path, depth: u32) -> String {
+    if depth >= 3 {
+        return content.to_string();
+    }
+
+    let mut result = String::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('@') && !trimmed.starts_with("@@") {
+            let import_path = trimmed[1..].trim();
+            // 跳过明显不是文件路径的（如 email 地址）
+            if import_path.contains(' ') || import_path.contains('(') {
+                result.push_str(line);
+                result.push('\n');
+                continue;
+            }
+            let resolved = if Path::new(import_path).is_absolute() {
+                PathBuf::from(import_path)
+            } else {
+                base_dir.join(import_path)
+            };
+            if let Ok(imported) = std::fs::read_to_string(&resolved) {
+                let imported_dir = resolved.parent().unwrap_or(base_dir);
+                let processed = process_imports(&imported, imported_dir, depth + 1);
+                result.push_str(&processed);
+                result.push('\n');
+                continue;
+            }
+        }
+        result.push_str(line);
+        result.push('\n');
+    }
+    // 移除末尾多余换行
+    if result.ends_with('\n') && !content.ends_with('\n') {
+        result.pop();
+    }
+    result
+}
+
+/// 读取项目指令文件（层级发现）
+///
+/// 对标 Claude Code 的 5 级 CLAUDE.md 层级和 Codex 的 AGENTS.md 层级发现。
+///
+/// # 发现顺序（从低到高优先级）
+/// 1. **全局**：`~/.cncoder/CNCODER.md`（用户级，所有项目通用）
+/// 2. **项目根**：`CNCODER.md` / `AGENTS.md` / `CLAUDE.md`（团队级，提交到版本控制）
+/// 3. **子目录**：从项目根到当前工作目录，逐层收集指令文件
+/// 4. **本地覆盖**：`CNCODER.local.md` / `CNCODER.override.md`（个人覆盖，gitignored）
+///
+/// 支持 `@path/to/file.md` 导入语法，递归展开引用文件内容。
+/// 合并后总大小限制为 64 KiB。
+pub fn load_project_instructions(project_root: &Path) -> Option<String> {
+    load_project_instructions_with_cwd(project_root, project_root)
+}
+
+/// 读取项目指令文件（带工作目录的层级发现）
+///
+/// `cwd` 用于确定子目录层级发现的终点。
+pub fn load_project_instructions_with_cwd(project_root: &Path, cwd: &Path) -> Option<String> {
+    let mut parts: Vec<(String, String)> = Vec::new(); // (来源标签, 内容)
+    let mut total_size = 0usize;
+
+    // 1. 全局指令
+    if let Some(global_path) = find_global_instructions() {
+        if let Ok(content) = std::fs::read_to_string(&global_path) {
+            let processed = process_imports(&content, global_path.parent().unwrap_or(Path::new(".")), 0);
+            total_size += processed.len();
+            parts.push(("全局".to_string(), processed));
+            debug!("加载全局指令: {}", global_path.display());
+        }
+    }
+
+    // 2. 项目根指令
+    if let Some(root_path) = find_instruction_file(project_root) {
+        if let Ok(content) = std::fs::read_to_string(&root_path) {
+            let processed = process_imports(&content, project_root, 0);
+            total_size += processed.len();
+            parts.push(("项目根".to_string(), processed));
+            debug!("加载项目根指令: {}", root_path.display());
+        }
+    }
+
+    // 3. 子目录层级指令（从项目根的下一级到 cwd）
+    if let Ok(relative) = cwd.strip_prefix(project_root) {
+        let mut current = project_root.to_path_buf();
+        for component in relative.components() {
+            current = current.join(component);
+            if let Some(dir_path) = find_instruction_file(&current) {
+                if let Ok(content) = std::fs::read_to_string(&dir_path) {
+                    let processed = process_imports(&content, &current, 0);
+                    total_size += processed.len();
+                    parts.push(("子目录".to_string(), processed));
+                    debug!("加载子目录指令: {}", dir_path.display());
+                }
+            }
+        }
+    }
+
+    // 4. 本地覆盖文件（CNCODER.local.md）
+    let local_candidates = ["CNCODER.local.md", "AGENTS.local.md", "CLAUDE.local.md"];
+    for name in &local_candidates {
+        let local_path = cwd.join(name);
+        if local_path.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&local_path) {
+                let processed = process_imports(&content, cwd, 0);
+                total_size += processed.len();
+                parts.push(("本地覆盖".to_string(), processed));
+                debug!("加载本地覆盖指令: {}", local_path.display());
+            }
+            break;
+        }
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+
+    // 合并所有指令，带来源标签
+    let mut combined = String::new();
+    for (_label, content) in &parts {
+        if !combined.is_empty() {
+            combined.push_str("\n\n---\n\n");
+        }
+        combined.push_str(content);
+    }
+
+    // 大小限制
+    if total_size > MAX_INSTRUCTIONS_SIZE {
+        warn!(
+            "项目指令总大小 {} 字节超过限制 {} 字节，将截断",
+            total_size, MAX_INSTRUCTIONS_SIZE
+        );
+        combined.truncate(MAX_INSTRUCTIONS_SIZE);
+    }
+
+    info!(
+        "加载项目指令: {} 个来源，总计 {} 字节",
+        parts.len(),
+        combined.len()
+    );
+    Some(combined.trim().to_string())
+}
+
+/// 生成初始 CNCODER.md 文件内容
+///
+/// 扫描项目结构，生成适合 AI Agent 理解的项目指令初稿。
+pub fn generate_init_instructions(project_root: &Path) -> CoreResult<String> {
+    let mut content = String::new();
+    content.push_str("# CNCODER.md\n\n");
+    content.push_str("> 本文件为 AI 编码助手提供项目上下文。请根据项目实际情况修改。\n\n");
+
+    // 项目名称
+    let project_name = project_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("项目");
+    content.push_str(&format!("## 项目概述\n\n{}\n\n", project_name));
+
+    // 技术栈检测
+    content.push_str("## 技术栈\n\n");
+    let mut stack_items = Vec::new();
+
+    // Rust
+    if project_root.join("Cargo.toml").exists() {
+        stack_items.push("- **语言**: Rust");
+        if project_root.join("Cargo.lock").exists() {
+            stack_items.push("- **包管理**: Cargo (workspace)");
+        }
+    }
+    // Node.js
+    if project_root.join("package.json").exists() {
+        stack_items.push("- **语言**: TypeScript / JavaScript");
+        stack_items.push("- **包管理**: npm/yarn/pnpm");
+    }
+    // Python
+    if project_root.join("pyproject.toml").exists() || project_root.join("requirements.txt").exists() {
+        stack_items.push("- **语言**: Python");
+        stack_items.push("- **包管理**: pip/poetry");
+    }
+    // Go
+    if project_root.join("go.mod").exists() {
+        stack_items.push("- **语言**: Go");
+    }
+    // Java
+    if project_root.join("pom.xml").exists() || project_root.join("build.gradle").exists() {
+        stack_items.push("- **语言**: Java/Kotlin");
+        stack_items.push("- **构建工具**: Maven/Gradle");
+    }
+
+    if stack_items.is_empty() {
+        stack_items.push("- **语言**: （请补充）");
+    }
+    for item in &stack_items {
+        content.push_str(item);
+        content.push('\n');
+    }
+    content.push('\n');
+
+    // 项目结构
+    content.push_str("## 项目结构\n\n```\n");
+    if let Ok(entries) = std::fs::read_dir(project_root) {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "node_modules" || name == "target" {
+                continue;
+            }
+            if entry.path().is_dir() {
+                dirs.push(name);
+            } else {
+                files.push(name);
+            }
+        }
+        dirs.sort();
+        files.sort();
+        for d in &dirs {
+            content.push_str(&format!("{}/\n", d));
+        }
+        for f in &files {
+            content.push_str(&format!("{}\n", f));
+        }
+    }
+    content.push_str("```\n\n");
+
+    // 开发命令
+    content.push_str("## 开发命令\n\n");
+    if project_root.join("Cargo.toml").exists() {
+        content.push_str("```bash\n");
+        content.push_str("# 构建\n");
+        content.push_str("cargo build\n\n");
+        content.push_str("# 测试\n");
+        content.push_str("cargo test --workspace\n\n");
+        content.push_str("# 代码检查\n");
+        content.push_str("cargo clippy --all-targets -- -D warnings\n");
+        content.push_str("```\n\n");
+    }
+    if project_root.join("package.json").exists() {
+        content.push_str("```bash\n");
+        content.push_str("# 安装依赖\n");
+        content.push_str("npm install\n\n");
+        content.push_str("# 开发\n");
+        content.push_str("npm run dev\n\n");
+        content.push_str("# 测试\n");
+        content.push_str("npm test\n");
+        content.push_str("```\n\n");
+    }
+
+    // 编码规范
+    content.push_str("## 编码规范\n\n");
+    content.push_str("- 使用有意义的变量和函数命名\n");
+    content.push_str("- 添加必要的注释，解释「为什么」而非「是什么」\n");
+    content.push_str("- 遵循项目现有的代码风格\n");
+    content.push_str("- 新增功能需配套测试\n\n");
+
+    // 注意事项
+    content.push_str("## 注意事项\n\n");
+    content.push_str("<!-- 添加项目特定的注意事项，如：\n");
+    content.push_str("- 不要修改 xxx 配置文件\n");
+    content.push_str("- 数据库迁移需要先备份\n");
+    content.push_str("- 环境变量在 .env 文件中配置\n");
+    content.push_str("-->\n");
+
+    Ok(content)
 }
 
 // =============================================================================
@@ -215,6 +494,25 @@ impl TokenBudget {
         self.total_capacity
             .saturating_sub(self.fixed_overhead())
             .saturating_sub(self.used)
+    }
+
+    /// 计算当前可用的动态预算（对话历史 + 工具结果）
+    ///
+    /// 基于"固定部分实际计量 + 动态部分共享池"模式：
+    /// 总预算 - 预留缓冲 - 已使用的固定部分 = 动态可用
+    pub fn available_dynamic_with_used(&self, fixed_used: usize) -> usize {
+        let total = self.total_capacity;
+        let reserved = self.buffer;
+        if total > reserved + fixed_used {
+            total - reserved - fixed_used
+        } else {
+            0
+        }
+    }
+
+    /// 获取总预算
+    pub fn total(&self) -> usize {
+        self.total_capacity
     }
 
     /// 是否超过压缩阈值
@@ -881,6 +1179,8 @@ pub struct PipelineCompactionResult {
     pub microcompact_saved: usize,
     /// 第 4 层：是否触发了 LLM 自动摘要
     pub llm_compacted: bool,
+    /// 压缩后的文本摘要（用于质量验证）
+    pub summary: Option<String>,
 }
 
 impl ContextManager {
@@ -1014,19 +1314,19 @@ impl ContextManager {
             match msg.role.as_str() {
                 "assistant" => {
                     // 提取操作描述和关键决策
-                    let extracted = extract_assistant_info(&msg.content);
+                    let extracted = extract_assistant_info(&msg.content.as_text());
                     actions.extend(extracted.actions);
                     decisions.extend(extracted.decisions);
                 }
                 "tool" => {
                     // 提取工具名和结果摘要
                     let tool_name = msg.name.as_deref().unwrap_or("未知工具");
-                    let summary = truncate_str(&msg.content, 200);
+                    let summary = truncate_str(&msg.content.as_text(), 200);
                     tool_summaries.push(format!("{}: {}", tool_name, summary));
                 }
                 "user" => {
                     // 用户指令完整保留
-                    user_intents.push(msg.content.clone());
+                    user_intents.push(msg.content.as_text());
                 }
                 _ => {}
             }
@@ -1064,7 +1364,93 @@ impl ContextManager {
             }
         }
 
-        parts.join("\n")
+        let mut summary = parts.join("\n");
+        Self::verify_compaction_quality(messages, &mut summary);
+        summary
+    }
+
+    /// 从文本中提取关键实体（文件路径、函数名、错误信息等）
+    ///
+    /// 使用简单的字符串匹配，避免引入额外的正则依赖。
+    fn extract_key_entities(text: &str) -> HashSet<String> {
+        let mut entities = HashSet::new();
+
+        // 文件路径模式：包含 / 或 \ 且带点号的 token
+        for token in text.split_whitespace() {
+            let trimmed = token.trim_matches(|c: char| ".,;:!?()[]{}'\"<>".contains(c));
+            if trimmed.len() < 3 {
+                continue;
+            }
+            if (trimmed.contains('/') || trimmed.contains('\\')) && trimmed.contains('.') {
+                // 简单判断存在扩展名
+                if let Some(last_dot) = trimmed.rfind('.') {
+                    let ext = &trimmed[last_dot + 1..];
+                    if !ext.is_empty() && ext.chars().all(|c| c.is_alphanumeric()) && ext.len() <= 10 {
+                        entities.insert(trimmed.to_string());
+                    }
+                }
+            }
+        }
+
+        // 函数名模式：fn name( 或 def name(
+        let function_prefixes = ["fn ", "def ", "function ", "func "];
+        for line in text.lines() {
+            let trimmed = line.trim();
+            for prefix in &function_prefixes {
+                if let Some(pos) = trimmed.find(prefix) {
+                    let start = pos + prefix.len();
+                    let rest = &trimmed[start..];
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() {
+                        entities.insert(name);
+                    }
+                }
+            }
+        }
+
+        // 错误信息模式：Error: ... 或 error: ... 等
+        let error_keywords = ["error", "panic", "exception", "failed"];
+        for line in text.lines() {
+            let lower = line.to_lowercase();
+            for keyword in &error_keywords {
+                if let Some(pos) = lower.find(keyword) {
+                    let end = (pos + keyword.len() + 100).min(line.len());
+                    let snippet = &line[pos..end];
+                    entities.insert(snippet.trim().to_string());
+                }
+            }
+        }
+
+        entities
+    }
+
+    /// 验证压缩质量，补充丢失的关键实体
+    pub fn verify_compaction_quality(
+        original_messages: &[ChatMessage],
+        summary: &mut String,
+    ) {
+        let original_text = original_messages
+            .iter()
+            .map(|m| m.content.as_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let original_entities = Self::extract_key_entities(&original_text);
+        let summary_entities = Self::extract_key_entities(summary);
+
+        let missing: Vec<_> = original_entities.difference(&summary_entities).collect();
+        if !missing.is_empty() {
+            summary.push_str("\n\n【压缩补充】以下关键信息在摘要中被检测到但未充分体现：");
+            for entity in missing.iter().take(20) {
+                summary.push_str(&format!("\n- {}", entity));
+            }
+            if missing.len() > 20 {
+                summary.push_str(&format!("\n- ... 还有 {} 个未列出", missing.len() - 20));
+            }
+        }
     }
 
     /// 检查是否需要自动压缩
@@ -1093,6 +1479,9 @@ impl ContextManager {
     ) -> PipelineCompactionResult {
         let mut result = PipelineCompactionResult::default();
         let budget = self.builder.budget().clone();
+
+        // 记录原始消息，用于后续压缩质量验证
+        let original_messages = messages.clone();
 
         // 第 1 层：工具结果预算
         result.tool_result_truncated = Self::apply_tool_result_budget(
@@ -1144,12 +1533,23 @@ impl ContextManager {
             );
         }
 
+        // 对实际发生摘要的层进行质量验证
+        if result.snip_compacted || result.llm_compacted {
+            let mut summary = messages
+                .iter()
+                .map(|m| format!("{}: {}", m.role, m.content))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Self::verify_compaction_quality(&original_messages, &mut summary);
+            result.summary = Some(summary);
+        }
+
         result
     }
 
     /// 估算消息列表的总 Token 数
     fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
-        let all_content: String = messages.iter().map(|m| m.content.clone()).collect();
+        let all_content: String = messages.iter().map(|m| m.content.as_text()).collect();
         TokenBudget::estimate_tokens(&all_content)
     }
 
@@ -1166,17 +1566,20 @@ impl ContextManager {
     ) -> usize {
         let mut total_truncated = 0;
         for msg in messages.iter_mut() {
-            if msg.role == "tool" && msg.content.len() > max_result_chars {
-                let original_len = msg.content.len();
-                // 安全截断到字符边界
-                let truncate_at = content_char_boundary(msg.content.as_str(), max_result_chars);
-                msg.content = format!(
-                    "{}\n\n[工具输出已截断: 原始 {} 字符, 显示 {} 字符]",
-                    &msg.content[..truncate_at],
-                    original_len,
-                    truncate_at
-                );
-                total_truncated += original_len - truncate_at;
+            if msg.role == "tool" {
+                let text = msg.content.as_text();
+                if text.len() > max_result_chars {
+                    let original_len = text.len();
+                    // 安全截断到字符边界
+                    let truncate_at = content_char_boundary(text.as_str(), max_result_chars);
+                    msg.content = MessageContent::text(format!(
+                        "{}\n\n[工具输出已截断: 原始 {} 字符, 显示 {} 字符]",
+                        &text[..truncate_at],
+                        original_len,
+                        truncate_at
+                    ));
+                    total_truncated += original_len - truncate_at;
+                }
             }
         }
         total_truncated
@@ -1238,10 +1641,11 @@ impl ContextManager {
                 "user" => {
                     user_msg_count += 1;
                     // 保留用户消息，但截断过长的
-                    if msg.content.len() > 500 {
-                        let truncate_at = content_char_boundary(&msg.content, 500);
+                    let text = msg.content.as_text();
+                    if text.len() > 500 {
+                        let truncate_at = content_char_boundary(&text, 500);
                         compressed_middle.push(ChatMessage {
-                            content: format!("{}...[已截断]", &msg.content[..truncate_at]),
+                            content: MessageContent::text(format!("{}...[已截断]", &text[..truncate_at])),
                             ..msg
                         });
                     } else {
@@ -1250,10 +1654,11 @@ impl ContextManager {
                 }
                 "assistant" => {
                     // 保留 assistant 消息的摘要
-                    if msg.content.len() > 300 {
-                        let truncate_at = content_char_boundary(&msg.content, 300);
+                    let text = msg.content.as_text();
+                    if text.len() > 300 {
+                        let truncate_at = content_char_boundary(&text, 300);
                         compressed_middle.push(ChatMessage {
-                            content: format!("[摘要] {}...", &msg.content[..truncate_at]),
+                            content: MessageContent::text(format!("[摘要] {}...", &text[..truncate_at])),
                             ..msg
                         });
                     } else {
@@ -1263,12 +1668,13 @@ impl ContextManager {
                 "tool" => {
                     tool_msg_count += 1;
                     // 工具结果只保留前 200 字符
-                    let truncate_at = content_char_boundary(&msg.content, 200);
+                    let text = msg.content.as_text();
+                    let truncate_at = content_char_boundary(&text, 200);
                     compressed_middle.push(ChatMessage {
-                        content: format!(
+                        content: MessageContent::text(format!(
                             "[工具结果已压缩] {}",
-                            &msg.content[..truncate_at]
-                        ),
+                            &text[..truncate_at]
+                        )),
                         ..msg
                     });
                 }
@@ -1316,15 +1722,16 @@ impl ContextManager {
                 continue;
             }
 
-            let original_len = msg.content.len();
+            let text = msg.content.as_text();
+            let original_len = text.len();
             if original_len < 2000 {
                 continue; // 短结果不需要微压缩
             }
 
-            let compacted = microcompact_tool_output(&msg.content);
+            let compacted = microcompact_tool_output(&text);
             if compacted.len() < original_len {
                 total_saved += original_len - compacted.len();
-                msg.content = compacted;
+                msg.content = MessageContent::text(compacted);
             }
         }
 
@@ -1335,6 +1742,54 @@ impl ContextManager {
     pub fn usage_ratio(&self) -> f64 {
         let budget = self.builder.budget();
         budget.used as f64 / budget.total_capacity as f64
+    }
+
+    /// 计算当前已使用的固定 token 数（系统提示词 + 项目指令等固定部分）
+    ///
+    /// 固定部分包括：系统指令、沙箱配置、开发者指令、项目指令、目录指令、
+    /// Skills 元数据、活跃规则。这些部分不随对话变化。
+    pub fn fixed_tokens_used(&self) -> usize {
+        let mut total = 0;
+        for msg in &self.builder.messages {
+            match msg.source {
+                MessageSource::System
+                | MessageSource::Sandbox
+                | MessageSource::Developer
+                | MessageSource::Project
+                | MessageSource::Directory
+                | MessageSource::Skills
+                | MessageSource::Rules => {
+                    total += TokenBudget::estimate_tokens(&msg.content);
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
+    /// 获取动态可用预算（对话历史 + 工具结果可用的共享池）
+    ///
+    /// 总预算 - 预留缓冲 - 已使用的固定部分 = 动态可用
+    pub fn dynamic_budget_available(&self) -> usize {
+        let fixed_used = self.fixed_tokens_used();
+        self.builder.budget.available_dynamic_with_used(fixed_used)
+    }
+
+    /// 估算当前总 token 使用量（固定部分 + 动态部分）
+    pub fn total_tokens_used(&self) -> usize {
+        let mut total = self.fixed_tokens_used();
+        for msg in &self.builder.messages {
+            match msg.source {
+                MessageSource::Conversation
+                | MessageSource::User
+                | MessageSource::ToolResult
+                | MessageSource::Assistant => {
+                    total += TokenBudget::estimate_tokens(&msg.content);
+                }
+                _ => {}
+            }
+        }
+        total
     }
 
     /// 获取自动压缩阈值
@@ -1366,7 +1821,7 @@ impl ContextManager {
         let mut saved_to_memory = Vec::new();
         for msg in messages {
             if msg.role == "assistant" {
-                let extracted = extract_assistant_info(&msg.content);
+                let extracted = extract_assistant_info(&msg.content.as_text());
                 for decision in extracted.decisions {
                     saved_to_memory.push(decision);
                 }
@@ -1395,7 +1850,7 @@ impl ContextManager {
         // 保留最近的消息
         let recent_count = compressed.len().min(4);
         for msg in compressed.iter().rev().take(recent_count).rev() {
-            let tokens = TokenBudget::estimate_tokens(&msg.content);
+            let tokens = TokenBudget::estimate_tokens(&msg.content.as_text());
             self.builder.budget.used += tokens;
             let source = match msg.role.as_str() {
                 "system" => MessageSource::System,
@@ -1406,7 +1861,7 @@ impl ContextManager {
             };
             self.builder.messages.push(PromptMessage {
                 role: msg.role.clone(),
-                content: msg.content.clone(),
+                content: msg.content.as_text(),
                 source,
                 priority: 8,
             });
@@ -1437,7 +1892,7 @@ impl ContextManager {
             .iter()
             .map(|pm| ChatMessage {
                 role: pm.role.clone(),
-                content: pm.content.clone(),
+                content: MessageContent::text(pm.content.clone()),
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
@@ -1502,7 +1957,21 @@ impl ContextManager {
         match provider.chat(request).await {
             Ok(response) => {
                 if let Some(choice) = response.choices.into_iter().next() {
-                    let summary = choice.message.content;
+                    let mut summary = choice.message.content.as_text();
+
+                    // 验证 LLM 生成的摘要是否丢失关键实体
+                    let original_messages: Vec<ChatMessage> = conversation
+                        .iter()
+                        .map(|m| ChatMessage {
+                            role: m.role.clone(),
+                            content: MessageContent::text(m.content.clone()),
+                            tool_calls: None,
+                            tool_call_id: None,
+                            name: None,
+                            reasoning_content: None,
+                        })
+                        .collect();
+                    Self::verify_compaction_quality(&original_messages, &mut summary);
 
                     // 保存系统消息
                     let system_messages: Vec<PromptMessage> = messages
@@ -1575,7 +2044,7 @@ impl ContextManager {
                         .iter()
                         .map(|m| ChatMessage {
                             role: m.role.clone(),
-                            content: m.content.clone(),
+                            content: MessageContent::text(m.content.clone()),
                             tool_calls: None,
                             tool_call_id: None,
                             name: None,
@@ -1588,7 +2057,7 @@ impl ContextManager {
                 self.builder.messages.clear();
                 self.builder.budget.used = 0;
                 for msg in &compressed {
-                    let tokens = TokenBudget::estimate_tokens(&msg.content);
+                    let tokens = TokenBudget::estimate_tokens(&msg.content.as_text());
                     self.builder.budget.used += tokens;
                     let source = match msg.role.as_str() {
                         "system" => MessageSource::System,
@@ -1599,7 +2068,7 @@ impl ContextManager {
                     };
                     self.builder.messages.push(PromptMessage {
                         role: msg.role.clone(),
-                        content: msg.content.clone(),
+                        content: msg.content.as_text(),
                         source,
                         priority: 8,
                     });
@@ -1872,7 +2341,7 @@ mod tests {
         let result = ctx.compact(&messages);
 
         // 系统消息应该保留
-        assert!(result.iter().any(|m| m.role == "system" && m.content == "系统指令"));
+        assert!(result.iter().any(|m| m.role == "system" && m.content.as_text() == "系统指令"));
         assert_eq!(ctx.compaction_count, 1);
     }
 
@@ -1898,11 +2367,11 @@ mod tests {
         let result = ctx.compact(&messages);
 
         // 最近 4 条消息应该原样保留
-        assert!(result.iter().any(|m| m.content == "最近的用户消息"));
-        assert!(result.iter().any(|m| m.content == "最近的助手回复"));
+        assert!(result.iter().any(|m| m.content.as_text() == "最近的用户消息"));
+        assert!(result.iter().any(|m| m.content.as_text() == "最近的助手回复"));
 
         // 应该有摘要消息
-        assert!(result.iter().any(|m| m.content.contains("[上下文摘要")));
+        assert!(result.iter().any(|m| m.content.as_text().contains("[上下文摘要")));
     }
 
     #[test]
@@ -1919,7 +2388,7 @@ mod tests {
         let result = ctx.compact(&messages);
 
         // 消息少，不应生成摘要
-        assert!(!result.iter().any(|m| m.content.contains("[上下文摘要")));
+        assert!(!result.iter().any(|m| m.content.as_text().contains("[上下文摘要")));
         // 原始消息应全部保留
         assert_eq!(result.len(), 3);
     }
@@ -2182,8 +2651,8 @@ mod tests {
         let tmp = std::env::temp_dir().join("cncoder_test_priority");
         let _ = std::fs::create_dir_all(&tmp);
 
-        // 创建 cncoder.md（低优先级）
-        let lower_file = tmp.join("cncoder.md");
+        // 创建 CLAUDE.md（低优先级）
+        let lower_file = tmp.join("CLAUDE.md");
         let mut file = std::fs::File::create(&lower_file).unwrap();
         writeln!(file, "lower priority").unwrap();
 
@@ -2200,6 +2669,115 @@ mod tests {
         // 清理
         let _ = std::fs::remove_file(&lower_file);
         let _ = std::fs::remove_file(&higher_file);
+        let _ = std::fs::remove_dir(&tmp);
+    }
+
+    #[test]
+    fn test_load_project_instructions_agents_md() {
+        use std::io::Write;
+
+        let tmp = std::env::temp_dir().join("cncoder_test_agents_md");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // 创建 AGENTS.md（Codex 兼容）
+        let agents_file = tmp.join("AGENTS.md");
+        let mut file = std::fs::File::create(&agents_file).unwrap();
+        writeln!(file, "agents md content").unwrap();
+
+        let result = load_project_instructions(&tmp);
+        assert!(result.is_some());
+        assert_eq!(result.unwrap(), "agents md content");
+
+        // 清理
+        let _ = std::fs::remove_file(&agents_file);
+        let _ = std::fs::remove_dir(&tmp);
+    }
+
+    #[test]
+    fn test_load_project_instructions_override() {
+        use std::io::Write;
+
+        let tmp = std::env::temp_dir().join("cncoder_test_override");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // 创建 CNCODER.md
+        let base_file = tmp.join("CNCODER.md");
+        let mut file = std::fs::File::create(&base_file).unwrap();
+        writeln!(file, "base content").unwrap();
+
+        // 创建 AGENTS.override.md（最高优先级）
+        let override_file = tmp.join("AGENTS.override.md");
+        let mut file2 = std::fs::File::create(&override_file).unwrap();
+        writeln!(file2, "override content").unwrap();
+
+        let result = load_project_instructions(&tmp);
+        assert!(result.is_some());
+        assert_eq!(result.unwrap(), "override content");
+
+        // 清理
+        let _ = std::fs::remove_file(&base_file);
+        let _ = std::fs::remove_file(&override_file);
+        let _ = std::fs::remove_dir(&tmp);
+    }
+
+    #[test]
+    fn test_load_project_instructions_hierarchical() {
+        use std::io::Write;
+
+        let tmp = std::env::temp_dir().join("cncoder_test_hierarchical");
+        let subdir = tmp.join("src").join("module");
+        let _ = std::fs::create_dir_all(&subdir);
+
+        // 项目根指令
+        let root_file = tmp.join("CNCODER.md");
+        let mut file = std::fs::File::create(&root_file).unwrap();
+        writeln!(file, "root instruction").unwrap();
+
+        // 子目录指令
+        let sub_file = subdir.join("CNCODER.md");
+        let mut file2 = std::fs::File::create(&sub_file).unwrap();
+        writeln!(file2, "subdir instruction").unwrap();
+
+        // 从子目录加载，应该包含两个层级的内容
+        let result = load_project_instructions_with_cwd(&tmp, &subdir);
+        assert!(result.is_some());
+        let content = result.unwrap();
+        assert!(content.contains("root instruction"));
+        assert!(content.contains("subdir instruction"));
+
+        // 清理
+        let _ = std::fs::remove_file(&root_file);
+        let _ = std::fs::remove_file(&sub_file);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_load_project_instructions_imports() {
+        use std::io::Write;
+
+        let tmp = std::env::temp_dir().join("cncoder_test_imports");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // 创建被引用的文件
+        let imported_file = tmp.join("rules.md");
+        let mut file = std::fs::File::create(&imported_file).unwrap();
+        writeln!(file, "imported rules content").unwrap();
+
+        // 创建主指令文件，使用 @import 语法
+        let main_file = tmp.join("CNCODER.md");
+        let mut file2 = std::fs::File::create(&main_file).unwrap();
+        writeln!(file2, "main content\n\n@rules.md\n\nend").unwrap();
+
+        let result = load_project_instructions(&tmp);
+        assert!(result.is_some());
+        let content = result.unwrap();
+        assert!(content.contains("main content"));
+        assert!(content.contains("imported rules content"));
+        assert!(content.contains("end"));
+
+        // 清理
+        let _ = std::fs::remove_file(&imported_file);
+        let _ = std::fs::remove_file(&main_file);
         let _ = std::fs::remove_dir(&tmp);
     }
 
@@ -2223,7 +2801,7 @@ mod tests {
         assert!(tool_msg.content.contains("[工具输出已截断"));
         // 系统消息不应被截断
         let sys_msg = messages.iter().find(|m| m.role == "system").unwrap();
-        assert_eq!(sys_msg.content, "系统指令");
+        assert_eq!(sys_msg.content.as_text(), "系统指令");
     }
 
     #[test]
@@ -2236,7 +2814,7 @@ mod tests {
 
         // 短内容不应被截断
         assert_eq!(truncated, 0);
-        assert_eq!(messages[0].content, "短内容");
+        assert_eq!(messages[0].content.as_text(), "短内容");
     }
 
     #[test]
@@ -2260,7 +2838,7 @@ mod tests {
 
         assert!(result);
         // 系统消息应保留
-        assert!(messages.iter().any(|m| m.role == "system" && m.content == "系统指令"));
+        assert!(messages.iter().any(|m| m.role == "system" && m.content.as_text() == "系统指令"));
         // 消息数应减少
         assert!(messages.len() < 121);
     }
@@ -2310,7 +2888,7 @@ mod tests {
         let saved = ContextManager::microcompact_messages(&mut messages);
 
         assert_eq!(saved, 0);
-        assert_eq!(messages[0].content, "短内容");
+        assert_eq!(messages[0].content.as_text(), "短内容");
     }
 
     #[test]
@@ -2420,7 +2998,7 @@ mod tests {
         // 短内容：不需要压缩
         let content = "短内容";
 
-        let result = microcompact_tool_output(&content);
+        let result = microcompact_tool_output(content);
 
         assert_eq!(result, content);
     }
@@ -2448,5 +3026,6 @@ mod tests {
         assert!(!result.snip_compacted);
         assert_eq!(result.microcompact_saved, 0);
         assert!(!result.llm_compacted);
+        assert!(result.summary.is_none());
     }
 }

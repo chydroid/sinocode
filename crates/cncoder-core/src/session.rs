@@ -202,6 +202,9 @@ pub struct Session {
 
     /// 当前快照索引（用于 undo/redo）
     snapshot_index: usize,
+
+    /// 父会话 ID（如果是分支会话，记录源会话 ID）
+    parent_session_id: Option<SessionId>,
 }
 
 impl Session {
@@ -240,6 +243,7 @@ impl Session {
             messages: Vec::new(),
             snapshots: Vec::new(),
             snapshot_index: 0,
+            parent_session_id: None,
         }
     }
 
@@ -409,13 +413,53 @@ impl Session {
     /// 这允许你探索不同的方案而不影响原始会话。
     ///
     /// 注意：分支共享同一个 provider 和 executor 实例。
+    /// 创建会话分支
+    ///
+    /// 从当前会话创建一个分支，复制当前对话历史和配置，
+    /// 但共享同一个 provider 和 executor（通过 Arc 克隆）。
+    /// 分支会话的 `parent_session_id` 指向当前会话。
+    ///
+    /// # 返回
+    /// 新的 Session 实例，包含当前会话的消息历史副本
     pub fn branch(&self) -> CoreResult<Session> {
-        // Session 需要 provider 和 executor，但它们在 AgentLoop 中被消费了
-        // 分支功能在当前架构下需要重新设计
-        // TODO: 重构 AgentLoop 使 provider/executor 可克隆
-        Err(CoreError::SessionError(
-            "会话分支功能需要重构以支持新的 AgentLoop 架构".to_string(),
-        ))
+        let provider = self.agent_loop.provider();
+        let executor = self.agent_loop.executor();
+        let agent_config = self.agent_loop.config().clone();
+
+        let now = Utc::now();
+        let new_id = SessionId::new();
+
+        info!(
+            "创建会话分支: {} -> {} (消息数: {})",
+            self.id,
+            new_id,
+            self.messages.len()
+        );
+
+        let context_window = self.config.context_window;
+
+        Ok(Session {
+            id: new_id,
+            created_at: now,
+            updated_at: now,
+            status: SessionStatus::New,
+            config: self.config.clone(),
+            agent_loop: AgentLoop::new(agent_config, provider, executor),
+            context: ContextManager::new(
+                TokenBudget::new(context_window),
+                context_window * 3 / 4,
+            ),
+            title: self.title.clone(),
+            messages: self.messages.clone(),
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            parent_session_id: Some(self.id),
+        })
+    }
+
+    /// 获取父会话 ID（如果是分支会话）
+    pub fn parent_session_id(&self) -> Option<SessionId> {
+        self.parent_session_id
     }
 
     /// 将会话序列化为 JSON 用于持久化
@@ -466,6 +510,10 @@ impl Session {
             messages: data.messages,
             snapshots: data.snapshots,
             snapshot_index: data.snapshot_index,
+            parent_session_id: data.parent_session_id
+                .as_deref()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .map(SessionId),
         }
     }
 
@@ -483,6 +531,8 @@ impl Session {
             messages: self.messages.clone(),
             snapshots: self.snapshots.clone(),
             snapshot_index: self.snapshot_index,
+            events: None,
+            parent_session_id: self.parent_session_id.map(|id| id.to_string()),
         }
     }
 }
@@ -505,6 +555,7 @@ impl Serialize for Session {
             messages: &'a Vec<ChatMessage>,
             snapshots: &'a Vec<SessionSnapshot>,
             snapshot_index: usize,
+            parent_session_id: &'a Option<SessionId>,
         }
 
         let s = SessionSerialize {
@@ -518,6 +569,7 @@ impl Serialize for Session {
             messages: &self.messages,
             snapshots: &self.snapshots,
             snapshot_index: self.snapshot_index,
+            parent_session_id: &self.parent_session_id,
         };
         s.serialize(serializer)
     }
@@ -644,10 +696,37 @@ mod tests {
     }
 
     #[test]
-    fn test_session_branch_returns_error() {
+    fn test_session_branch() {
+        let mut session = create_test_session();
+        session.set_title("原始会话".to_string());
+        session.messages_mut().push(ChatMessage::user("你好"));
+        session.messages_mut().push(ChatMessage::assistant("你好！"));
+
+        let original_id = session.id();
+
+        // 创建分支
+        let branched = session.branch().unwrap();
+
+        // 分支应有新的 ID
+        assert_ne!(branched.id(), original_id);
+
+        // 分支应记录父会话 ID
+        assert_eq!(branched.parent_session_id(), Some(original_id));
+
+        // 分支应继承标题和消息
+        assert_eq!(branched.title(), Some("原始会话"));
+        assert_eq!(branched.messages().len(), 2);
+
+        // 原始会话不受影响
+        assert_eq!(session.id(), original_id);
+        assert_eq!(session.messages().len(), 2);
+    }
+
+    #[test]
+    fn test_session_branch_no_parent() {
         let session = create_test_session();
-        let result = session.branch();
-        assert!(result.is_err());
+        // 新会话不应有父会话
+        assert!(session.parent_session_id().is_none());
     }
 
     #[test]

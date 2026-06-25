@@ -14,6 +14,7 @@ use cncoder_models::provider::{
     QwenProvider, WenxinProvider, ZhipuProvider,
 };
 use cncoder_models::router::{ModelRouter, RouterConfig};
+use cncoder_tools::types::CustomToolConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
@@ -89,6 +90,10 @@ pub struct CnCoderConfig {
     /// 服务器配置
     #[serde(default)]
     pub server: ServerConfig,
+
+    /// 自定义工具配置列表
+    #[serde(default)]
+    pub custom_tools: Vec<CustomToolConfig>,
 }
 
 /// 通用配置
@@ -113,6 +118,22 @@ pub struct GeneralConfig {
     /// 所有配置的提供商
     #[serde(default)]
     pub providers: Vec<ProviderEntry>,
+
+    /// 命令白名单（可选），用于限制 run_command 可执行的命令
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
+
+    /// UI 主题（"dark" / "light"）
+    #[serde(default = "default_theme")]
+    pub theme: String,
+
+    /// UI 语言（"zh-CN" / "en"）
+    #[serde(default = "default_language")]
+    pub language: String,
+
+    /// 模型回退链（主模型失败时按顺序尝试）
+    #[serde(default)]
+    pub fallback_models: Vec<String>,
 }
 
 /// 提供商配置条目
@@ -151,6 +172,10 @@ impl Default for GeneralConfig {
             context_window: default_context_window(),
             project_root: None,
             providers: Vec::new(),
+            allowed_commands: Vec::new(),
+            theme: default_theme(),
+            language: default_language(),
+            fallback_models: Vec::new(),
         }
     }
 }
@@ -230,6 +255,14 @@ fn default_network_enabled() -> bool {
 
 fn default_strict_mode() -> bool {
     false
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+fn default_language() -> String {
+    "zh-CN".to_string()
 }
 
 // =============================================================================

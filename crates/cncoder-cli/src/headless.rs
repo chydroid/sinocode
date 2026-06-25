@@ -137,7 +137,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         .registry()
         .all()
         .iter()
-        .map(|t| tool_to_definition(t))
+        .map(tool_to_definition)
         .collect();
 
     // 7. 执行 Agent 循环
@@ -386,7 +386,11 @@ fn create_headless_executor(
         command_timeout_secs: 120,
         os_sandbox_config: None,
         checkpoint_callback: None,
+        skill_loader: None,
         output_callback: None,
+        allowed_commands: None,
+        tool_timeouts: Default::default(),
+        permission_rules: Default::default(),
     };
     Arc::new(ToolExecutor::new(registry, context))
 }
@@ -411,7 +415,7 @@ async fn try_stream_inference(
                 .into_iter()
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("模型返回空响应"))?;
-            Ok((choice.message.content, choice.message.tool_calls.unwrap_or_default()))
+            Ok((choice.message.content.as_text(), choice.message.tool_calls.unwrap_or_default()))
         }
     }
 }

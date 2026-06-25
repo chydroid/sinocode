@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useMemo } from 'react';
 
 export type Theme = 'dark' | 'light' | 'high-contrast';
 
@@ -77,14 +77,14 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     return () => mediaQuery.removeEventListener('change', handler);
   }, []);
 
-  const value = {
+  const value = useMemo<ThemeContextType>(() => ({
     theme,
     setTheme,
     toggleTheme,
     isDark: theme === 'dark',
     isLight: theme === 'light',
     isHighContrast: theme === 'high-contrast',
-  };
+  }), [theme, setTheme, toggleTheme]);
 
   return (
     <ThemeContext.Provider value={value}>
