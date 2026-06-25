@@ -246,31 +246,6 @@ struct PluginState {
     disabled: Vec<String>,
 }
 
-/// 终端输出事件（PTY 模式）
-#[derive(Serialize, Clone)]
-struct TerminalOutput {
-    data: String,
-    stream: String,
-}
-
-impl TerminalOutput {
-    /// 创建标准输出事件
-    fn stdout(data: String) -> Self {
-        Self {
-            data,
-            stream: "stdout".to_string(),
-        }
-    }
-
-    /// 创建标准错误输出事件
-    fn stderr(data: String) -> Self {
-        Self {
-            data,
-            stream: "stderr".to_string(),
-        }
-    }
-}
-
 /// 仪表盘统计
 #[derive(Serialize)]
 struct DashboardStats {
@@ -2504,45 +2479,40 @@ async fn update_plugin_config(
 // =============================================================================
 
 /// 执行终端命令（简单模式，非 PTY）
+///
+/// 使用宿主机原生 Shell：
+/// - Windows: 优先 PowerShell（pwsh > powershell），自动设置 UTF-8 编码
+/// - Linux/Mac: 优先用户登录 Shell（$SHELL），回退 bash → sh
 #[tauri::command]
 async fn execute_terminal_command(
     command: String,
     cwd: Option<String>,
 ) -> Result<String, String> {
-    let shell = if cfg!(windows) { "cmd" } else { "sh" };
-    let shell_arg = if cfg!(windows) { "/C" } else { "-c" };
     let work_dir = cwd.unwrap_or_else(|| ".".to_string());
 
+    // 构造命令执行
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        tokio::process::Command::new(shell)
-            .arg(shell_arg)
-            .arg(&command)
-            .current_dir(&work_dir)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output(),
+        build_terminal_command(&command, &work_dir),
     )
     .await
     .map_err(|_| "命令执行超时 (30秒)".to_string())?
     .map_err(|e| format!("执行命令失败: {}", e))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    // 使用 TerminalOutput 构造结构化的输出事件
-    let term_stdout = TerminalOutput::stdout(stdout.to_string());
-    let term_stderr = TerminalOutput::stderr(stderr.to_string());
+    // 解码输出：Windows cmd/PowerShell 可能使用非 UTF-8 编码
+    // 优先尝试 UTF-8，失败则使用系统编码解码
+    let stdout = decode_terminal_output(&output.stdout);
+    let stderr = decode_terminal_output(&output.stderr);
 
     let mut result = String::new();
-    if !term_stdout.data.is_empty() {
-        result.push_str(&term_stdout.data);
+    if !stdout.is_empty() {
+        result.push_str(&stdout);
     }
-    if !term_stderr.data.is_empty() {
+    if !stderr.is_empty() {
         if !result.is_empty() {
             result.push('\n');
         }
-        result.push_str(&format!("[{}] {}", term_stderr.stream, term_stderr.data));
+        result.push_str(&format!("[stderr] {}", stderr));
     }
 
     if result.is_empty() {
@@ -2550,6 +2520,114 @@ async fn execute_terminal_command(
     }
 
     Ok(result)
+}
+
+/// 根据平台构建终端命令
+///
+/// Windows: 使用 PowerShell，设置 UTF-8 输出编码
+/// Unix: 使用用户登录 Shell（$SHELL），回退 bash → sh
+async fn build_terminal_command(
+    command: &str,
+    work_dir: &str,
+) -> Result<std::process::Output, std::io::Error> {
+    #[cfg(windows)]
+    {
+        // Windows: 优先 pwsh (PowerShell 7+)，其次 powershell (Windows PowerShell 5.x)
+        // PowerShell 默认使用 UTF-16 输出，通过设置 OutputEncoding 为 UTF-8 解决乱码
+        let (shell, shell_arg) = if which_command("pwsh.exe").is_some() {
+            ("pwsh.exe", "-NoProfile -NonInteractive -Command")
+        } else {
+            ("powershell.exe", "-NoProfile -NonInteractive -Command")
+        };
+
+        // 包装命令：设置 UTF-8 编码后执行用户命令
+        let wrapped = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             $OutputEncoding = [System.Text.Encoding]::UTF8; \
+             chcp 65001 > $null; {}",
+            command
+        );
+
+        tokio::process::Command::new(shell)
+            .args(shell_arg.split_whitespace())
+            .arg(&wrapped)
+            .current_dir(work_dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .await
+    }
+
+    #[cfg(not(windows))]
+    {
+        // Unix: 使用用户登录 Shell，回退 bash → sh
+        let shell = std::env::var("SHELL")
+            .unwrap_or_else(|_| "bash".to_string());
+        let shell = if shell.is_empty() { "sh".to_string() } else { shell };
+
+        tokio::process::Command::new(&shell)
+            .arg("-c")
+            .arg(command)
+            .current_dir(work_dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .await
+    }
+}
+
+/// 查找系统命令是否可用（类似 which）
+fn which_command(name: &str) -> Option<std::path::PathBuf> {
+    std::env::var("PATH").ok().and_then(|paths| {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(name);
+            // Windows 下还需检查 .exe 扩展
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            #[cfg(windows)]
+            {
+                let candidate_exe = dir.join(format!("{}.exe", name));
+                if candidate_exe.is_file() {
+                    return Some(candidate_exe);
+                }
+            }
+        }
+        None
+    })
+}
+
+/// 解码终端输出
+///
+/// 优先使用 UTF-8 解码。如果 UTF-8 解码失败（含替换字符），尝试使用系统编码解码。
+fn decode_terminal_output(bytes: &[u8]) -> String {
+    // 先尝试 UTF-8
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+
+    // UTF-8 解码失败，尝试使用 encoding_rs 解码常见编码
+    #[cfg(windows)]
+    {
+        // Windows 中文系统常用 GBK (Codepage 936)
+        let (s, _, had_errors) = encoding_rs::GBK.decode(bytes);
+        if !had_errors {
+            return s.into_owned();
+        }
+        // 尝试 Shift_JIS (日文)
+        let (s, _, had_errors) = encoding_rs::SHIFT_JIS.decode(bytes);
+        if !had_errors {
+            return s.into_owned();
+        }
+        // 尝试 Big5 (繁体中文)
+        let (s, _, had_errors) = encoding_rs::BIG5.decode(bytes);
+        if !had_errors {
+            return s.into_owned();
+        }
+    }
+
+    // 最终回退：使用 lossy 解码
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 // =============================================================================

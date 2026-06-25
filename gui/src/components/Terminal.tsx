@@ -27,7 +27,7 @@ export default function Terminal({ onClose }: TerminalProps) {
 
   const [input, setInput] = useState("");
   const outputRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   // 自动滚动到底部
   useEffect(() => {
@@ -51,9 +51,9 @@ export default function Terminal({ onClose }: TerminalProps) {
 
   // 键盘事件处理
   const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLInputElement>) => {
-      // Enter: 执行命令
-      if (e.key === "Enter") {
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      // Enter: 执行命令（Shift+Enter 换行）
+      if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         handleSubmit();
         return;
@@ -75,23 +75,23 @@ export default function Terminal({ onClose }: TerminalProps) {
         return;
       }
 
-      // 上箭头：历史导航（更早的命令）
-      if (e.key === "ArrowUp") {
+      // 上箭头：历史导航（仅当光标在第一行时）
+      if (e.key === "ArrowUp" && e.currentTarget.selectionStart === 0) {
         e.preventDefault();
         const prev = navigateHistory("up");
         if (prev !== null) setInput(prev);
         return;
       }
 
-      // 下箭头：历史导航（更新的命令）
-      if (e.key === "ArrowDown") {
+      // 下箭头：历史导航（仅当光标在最后一行时）
+      if (e.key === "ArrowDown" && e.currentTarget.selectionStart === input.length) {
         e.preventDefault();
         const next = navigateHistory("down");
         if (next !== null) setInput(next);
         return;
       }
     },
-    [handleSubmit, isRunning, clearOutputs, navigateHistory]
+    [handleSubmit, isRunning, clearOutputs, navigateHistory, input.length]
   );
 
   // 新建终端标签页
@@ -202,8 +202,9 @@ export default function Terminal({ onClose }: TerminalProps) {
       >
         {outputs.length === 0 && (
           <div style={{ color: "var(--terminal-cursor)" }}>
-            CnCoder 内置终端 v0.1.0{"\n"}
-            输入命令并按 Enter 执行。{"\n"}
+            CnCoder 内置终端 v0.1.3{"\n"}
+            使用宿主机原生 Shell（Windows: PowerShell / Linux·macOS: bash/zsh）{"\n"}
+            输入命令并按 Enter 执行，Shift+Enter 换行。{"\n"}
             提示：不支持交互式命令（如 vim, top）。{"\n\n"}
           </div>
         )}
@@ -230,30 +231,33 @@ export default function Terminal({ onClose }: TerminalProps) {
         )}
       </div>
 
-      {/* 命令输入区域 */}
+      {/* 命令输入区域 - 至少三行 */}
       <div
-        className="flex items-center px-3 py-2 border-t"
+        className="px-3 py-2 border-t flex gap-2 items-start"
         style={{
           borderColor: "var(--terminal-border)",
           backgroundColor: "var(--terminal-toolbar)",
         }}
       >
         <span
-          className="mr-2 select-none"
+          className="select-none mt-1 flex-shrink-0"
           style={{ color: "var(--terminal-green)" }}
         >
           $
         </span>
-        <input
+        <textarea
           ref={inputRef}
-          type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
           disabled={isRunning}
-          className="flex-1 bg-transparent outline-none placeholder:text-text-tertiary disabled:opacity-50"
-          style={{ color: "var(--terminal-text)" }}
-          placeholder={isRunning ? "命令执行中..." : "输入命令..."}
+          rows={3}
+          className="flex-1 bg-transparent outline-none placeholder:text-text-tertiary disabled:opacity-50 resize-none leading-5"
+          style={{
+            color: "var(--terminal-text)",
+            minHeight: "4.5rem",
+          }}
+          placeholder={isRunning ? "命令执行中..." : "输入命令... (Shift+Enter 换行)"}
           spellCheck={false}
           autoComplete="off"
         />
