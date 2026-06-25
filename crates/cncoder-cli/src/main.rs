@@ -45,6 +45,7 @@ mod tui;
 mod headless;
 mod updater;
 mod diff_preview;
+mod completer;
 
 // =============================================================================
 // CLI 参数定义
@@ -417,13 +418,22 @@ impl ReplSession {
 
     /// 加载 MCP 服务器配置并启动客户端
     ///
-    /// 从项目目录下的 `.cncoder/mcp.json` 读取 MCP 服务器配置，
-    /// 为每个配置创建并启动 MCP 客户端。
+    /// 按优先级搜索以下路径：
+    /// 1. `{project_dir}/.mcp.json`（Claude Code 标准格式）
+    /// 2. `{project_dir}/.cncoder/mcp.json`（CnCoder 格式）
+    ///
+    /// 两种格式均使用 `mcpServers`（camelCase）字段名，与 Claude Code 兼容。
     async fn load_mcp_clients(&mut self) {
-        let config_path = self.project_dir.join(".cncoder").join("mcp.json");
-        if !config_path.exists() {
+        // 优先尝试 Claude Code 标准路径 .mcp.json
+        let claude_path = self.project_dir.join(".mcp.json");
+        let cncoder_path = self.project_dir.join(".cncoder").join("mcp.json");
+        let config_path = if claude_path.exists() {
+            claude_path
+        } else if cncoder_path.exists() {
+            cncoder_path
+        } else {
             return;
-        }
+        };
 
         let content = match std::fs::read_to_string(&config_path) {
             Ok(c) => c,
@@ -443,7 +453,13 @@ impl ReplSession {
 
         let mut clients = Vec::new();
 
-        if let Some(servers) = config.get("mcpServers").and_then(|v| v.as_object()) {
+        // 支持 mcpServers (camelCase, Claude Code 标准) 和 mcp_servers (snake_case, 向后兼容)
+        let servers = config
+            .get("mcpServers")
+            .or_else(|| config.get("mcp_servers"))
+            .and_then(|v| v.as_object());
+
+        if let Some(servers) = servers {
             for (name, server_config) in servers {
                 match Self::create_mcp_client(name, server_config).await {
                     Some(client) => clients.push(client),
@@ -2432,6 +2448,8 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             println!("  /undo            撤销最近一次写操作（细粒度）");
             println!("  /checkpoints     列出所有检查点");
             println!("  /save            保存当前会话");
+            println!("  /sessions        列出所有已保存的会话");
+            println!("  /preview <id>    预览指定会话（不加载完整历史）");
             println!("  /schedule <cron> <cmd>  添加定时任务（cron 表达式）");
             println!("  /loop <interval> <cmd>  添加循环任务");
             println!("  /tasks           列出所有定时任务");
@@ -2555,6 +2573,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                         snapshot_index: 0,
                         events: None,
                         parent_session_id: None,
+                        agent_loop_state: None,
                     };
                     match serde_json::to_string_pretty(&data) {
                         Ok(json) => {
@@ -2572,6 +2591,129 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                     }
                 }
                 Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+            }
+        }
+        "/sessions" => {
+            match SessionStore::default_path() {
+                Ok(store) => {
+                    match store.list().await {
+                        Ok(sessions) if sessions.is_empty() => {
+                            println!("📭 暂无已保存的会话");
+                        }
+                        Ok(sessions) => {
+                            println!("📂 已保存的会话 (共 {} 个):", sessions.len());
+                            println!("{}", "─".repeat(80));
+                            for (i, meta) in sessions.iter().enumerate() {
+                                let title = meta.title.as_deref().unwrap_or("(未命名)");
+                                let time = meta.updated_at.format("%Y-%m-%d %H:%M");
+                                let preview_id = if meta.id.len() > 8 {
+                                    &meta.id[..8]
+                                } else {
+                                    &meta.id
+                                };
+                                println!(
+                                    "  {:>3}. [{}] {} ({} 条消息, {:?}) {}",
+                                    i + 1,
+                                    preview_id,
+                                    truncate_str(title, 40),
+                                    meta.message_count,
+                                    meta.status,
+                                    time
+                                );
+                            }
+                            println!("{}", "─".repeat(80));
+                            println!("💡 使用 /preview <id> 查看会话详情");
+                        }
+                        Err(e) => println!("[错误] 列出会话失败: {}", e),
+                    }
+                }
+                Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+            }
+        }
+        "/preview" => {
+            if args.is_empty() {
+                println!("用法: /preview <会话ID>");
+                println!("提示: 使用 /sessions 查看所有会话及其 ID 前缀");
+            } else {
+                match SessionStore::default_path() {
+                    Ok(store) => {
+                        // 支持用 ID 前缀匹配
+                        let target_id = args.trim();
+                        let session_id = match store.list().await {
+                            Ok(list) => {
+                                // 先尝试精确匹配
+                                if list.iter().any(|m| m.id == target_id) {
+                                    Some(target_id.to_string())
+                                } else {
+                                    // 尝试前缀匹配
+                                    let matches: Vec<_> = list.iter()
+                                        .filter(|m| m.id.starts_with(target_id))
+                                        .collect();
+                                    match matches.len() {
+                                        0 => None,
+                                        1 => Some(matches[0].id.clone()),
+                                        _ => {
+                                            println!("⚠️ ID 前缀 '{}' 匹配到多个会话:", target_id);
+                                            for m in matches {
+                                                println!("  - {} {}", m.id, m.title.as_deref().unwrap_or("(未命名)"));
+                                            }
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => None,
+                        };
+
+                        match session_id {
+                            Some(id) => {
+                                match store.load(&id).await {
+                                    Ok(data) => {
+                                        println!("{}", "═".repeat(80));
+                                        println!("📋 会话预览");
+                                        println!("{}", "═".repeat(80));
+                                        println!("  ID:         {}", data.id);
+                                        println!("  标题:       {}", data.title.as_deref().unwrap_or("(未命名)"));
+                                        println!("  创建时间:   {}", data.created_at.format("%Y-%m-%d %H:%M:%S UTC"));
+                                        println!("  更新时间:   {}", data.updated_at.format("%Y-%m-%d %H:%M:%S UTC"));
+                                        println!("  状态:       {:?}", data.status);
+                                        println!("  消息数:     {}", data.messages.len());
+                                        if let Some(parent) = &data.parent_session_id {
+                                            println!("  父会话:     {}", parent);
+                                        }
+                                        println!("{}", "─".repeat(80));
+
+                                        // 显示前 3 条消息预览
+                                        let preview_count = data.messages.len().min(3);
+                                        if preview_count > 0 {
+                                            println!("  前 {} 条消息预览:", preview_count);
+                                            for msg in data.messages.iter().take(preview_count) {
+                                                let (icon, label) = match msg.role.as_str() {
+                                                    "system" => ("⚙️", "System"),
+                                                    "user" => ("👤", "User"),
+                                                    "assistant" => ("🤖", "Assistant"),
+                                                    "tool" => ("🔧", "Tool"),
+                                                    other => ("❓", other),
+                                                };
+                                                let content = msg.content.as_text();
+                                                let preview = truncate_str(&content, 100);
+                                                println!("    {} {}: {}", icon, label, preview);
+                                            }
+                                            if data.messages.len() > 3 {
+                                                println!("    ... 还有 {} 条消息", data.messages.len() - 3);
+                                            }
+                                        }
+                                        println!("{}", "═".repeat(80));
+                                        println!("💡 使用 /load <id> 加载完整会话（如已实现）");
+                                    }
+                                    Err(e) => println!("[错误] 加载会话失败: {}", e),
+                                }
+                            }
+                            None => println!("[错误] 未找到匹配的会话: {}", target_id),
+                        }
+                    }
+                    Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+                }
             }
         }
         "/review" => {
@@ -3439,9 +3581,15 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
     println!("   输入 /exit 或按 Ctrl+C 退出");
     println!();
 
-    // 初始化 rustyline 编辑器
-    let mut rl = Editor::<(), DefaultHistory>::new()?;
-    rl.set_helper(None);
+    // 初始化 rustyline 编辑器（带斜杠命令 Tab 补全）
+    let completer = completer::SlashCommandCompleter::new();
+    // 注入自定义命令到补全器
+    if !session.custom_commands.is_empty() {
+        let names: Vec<String> = session.custom_commands.iter().map(|c| c.name.clone()).collect();
+        completer.set_custom_commands(names);
+    }
+    let mut rl = Editor::<completer::SlashCommandCompleter, DefaultHistory>::new()?;
+    rl.set_helper(Some(completer));
 
     // 加载历史命令（跨会话持久化）
     let history_path = dirs::config_dir()
@@ -3532,6 +3680,7 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
                     snapshot_index: 0,
                     events: None,
                     parent_session_id: None,
+                    agent_loop_state: None,
                 };
                 match store.save_data(&session_data).await {
                     Ok(_) => println!("[会话已自动保存，ID: {}]", session_id),

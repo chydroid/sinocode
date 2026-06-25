@@ -26,6 +26,7 @@ pub mod scheduler;
 pub mod session;
 pub mod session_log;
 pub mod session_store;
+mod session_store_sqlite;
 pub mod subagent;
 
 // 类型转换实现（Tool/McpTool → ToolDefinition）

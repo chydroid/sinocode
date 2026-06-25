@@ -115,9 +115,13 @@ struct HookEntry {
 }
 
 /// mcp/servers.json 文件结构
+///
+/// 兼容两种字段名：
+/// - `mcpServers`（camelCase，Claude Code 标准）
+/// - `mcp_servers`（snake_case，旧版 CnCoder）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct McpServersFile {
-    #[serde(default)]
+    #[serde(default, alias = "mcpServers")]
     mcp_servers: HashMap<String, serde_json::Value>,
 }
 
@@ -625,27 +629,72 @@ impl PluginCompatLayer {
         Ok(subagents)
     }
 
-    /// 加载 MCP 服务器配置（mcp/servers.json）
+    /// 加载 MCP 服务器配置
+    ///
+    /// 按优先级搜索以下路径（先找到的优先）：
+    /// 1. `{plugin_dir}/mcp/servers.json`（CnCoder 旧格式，字段 `mcp_servers` 或 `mcpServers`）
+    /// 2. `{project_root}/.mcp.json`（Claude Code 标准格式，字段 `mcpServers`）
+    /// 3. `{project_root}/.cncoder/mcp.json`（CnCoder 格式，字段 `mcpServers`）
     pub async fn load_mcp_servers(
         &self,
         plugin_dir: &Path,
     ) -> PluginResult<HashMap<String, serde_json::Value>> {
+        // 路径 1: plugin_dir/mcp/servers.json
         let servers_path = plugin_dir.join("mcp").join("servers.json");
-        if !servers_path.exists() {
-            debug!("MCP 服务器配置文件不存在: {:?}", servers_path);
-            return Ok(HashMap::new());
+        if servers_path.exists() {
+            let content = tokio::fs::read_to_string(&servers_path).await?;
+            let servers_file: McpServersFile = serde_json::from_str(&content).map_err(|e| {
+                PluginError::InvalidConfig {
+                    message: format!("解析 mcp/servers.json 失败: {}", e),
+                    path: servers_path.clone(),
+                }
+            })?;
+            debug!(
+                "从 {:?} 加载 {} 个 MCP 服务器配置",
+                servers_path,
+                servers_file.mcp_servers.len()
+            );
+            return Ok(servers_file.mcp_servers);
         }
 
-        let content = tokio::fs::read_to_string(&servers_path).await?;
-        let servers_file: McpServersFile = serde_json::from_str(&content).map_err(|e| {
-            PluginError::InvalidConfig {
-                message: format!("解析 mcp/servers.json 失败: {}", e),
-                path: servers_path,
-            }
-        })?;
+        // 路径 2: project_root/.mcp.json（Claude Code 标准）
+        let claude_mcp_path = self.project_root.join(".mcp.json");
+        if claude_mcp_path.exists() {
+            let content = tokio::fs::read_to_string(&claude_mcp_path).await?;
+            let servers_file: McpServersFile = serde_json::from_str(&content).map_err(|e| {
+                PluginError::InvalidConfig {
+                    message: format!("解析 .mcp.json 失败: {}", e),
+                    path: claude_mcp_path.clone(),
+                }
+            })?;
+            debug!(
+                "从 {:?} (Claude Code 标准格式) 加载 {} 个 MCP 服务器配置",
+                claude_mcp_path,
+                servers_file.mcp_servers.len()
+            );
+            return Ok(servers_file.mcp_servers);
+        }
 
-        debug!("加载 {} 个 MCP 服务器配置", servers_file.mcp_servers.len());
-        Ok(servers_file.mcp_servers)
+        // 路径 3: project_root/.cncoder/mcp.json
+        let cncoder_mcp_path = self.project_root.join(".cncoder").join("mcp.json");
+        if cncoder_mcp_path.exists() {
+            let content = tokio::fs::read_to_string(&cncoder_mcp_path).await?;
+            let servers_file: McpServersFile = serde_json::from_str(&content).map_err(|e| {
+                PluginError::InvalidConfig {
+                    message: format!("解析 .cncoder/mcp.json 失败: {}", e),
+                    path: cncoder_mcp_path.clone(),
+                }
+            })?;
+            debug!(
+                "从 {:?} 加载 {} 个 MCP 服务器配置",
+                cncoder_mcp_path,
+                servers_file.mcp_servers.len()
+            );
+            return Ok(servers_file.mcp_servers);
+        }
+
+        debug!("未找到 MCP 服务器配置文件");
+        Ok(HashMap::new())
     }
 
     /// 加载所有插件（优先 .cncoder/，回退 .claude/）
@@ -658,6 +707,29 @@ impl PluginCompatLayer {
         let mut result = cncoder_plugin;
         // 将 .claude/ 的内容合并到 .cncoder/ 中（.cncoder/ 优先）
         result.merge(claude_plugin);
+
+        // 如果 MCP 服务器配置仍为空，尝试从 .mcp.json（Claude Code 标准位置）加载
+        // 这处理 .claude/ 和 .cncoder/ 目录都不存在但 .mcp.json 存在的情况
+        if result.mcp_servers.is_empty() {
+            let claude_mcp_path = self.project_root.join(".mcp.json");
+            if claude_mcp_path.exists() {
+                match self.load_mcp_servers(&self.project_root.join(".claude")).await {
+                    Ok(servers) => {
+                        if !servers.is_empty() {
+                            debug!(
+                                "从 {:?} 补充加载 {} 个 MCP 服务器配置",
+                                claude_mcp_path,
+                                servers.len()
+                            );
+                            result.mcp_servers = servers;
+                        }
+                    }
+                    Err(e) => {
+                        debug!("从 .mcp.json 加载 MCP 配置失败: {}", e);
+                    }
+                }
+            }
+        }
 
         // 加载全局 hooks（~/.cncoder/hooks/hooks.json），项目级 hooks 覆盖同名全局 hooks
         let global_hooks = self.load_global_hooks().await?;
@@ -1112,5 +1184,57 @@ mod tests {
         // MCP 合并，base 优先
         assert!(base.mcp_servers.contains_key("database"));
         assert!(base.mcp_servers.contains_key("github"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_config_camel_case_field() {
+        // 测试 mcpServers (camelCase, Claude Code 标准) 字段名兼容
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join(".claude");
+        fs::create_dir_all(claude_dir.join("mcp")).unwrap();
+        fs::write(
+            claude_dir.join("mcp").join("servers.json"),
+            r#"{"mcpServers": {"github": {"type": "stdio", "command": "github-mcp-server"}}}"#,
+        )
+        .unwrap();
+
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let plugin = layer.load_claude_plugins().await.unwrap();
+        assert_eq!(plugin.mcp_servers.len(), 1);
+        assert!(plugin.mcp_servers.contains_key("github"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_config_dot_mcp_json_at_root() {
+        // 测试 .mcp.json (Claude Code 标准位置) 被正确加载
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{"mcpServers": {"filesystem": {"type": "stdio", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem"]}}}"#,
+        )
+        .unwrap();
+
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let plugin = layer.load_all().await.unwrap();
+        assert_eq!(plugin.mcp_servers.len(), 1);
+        assert!(plugin.mcp_servers.contains_key("filesystem"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_config_snake_case_backward_compat() {
+        // 测试 mcp_servers (snake_case, 旧版 CnCoder) 仍然兼容
+        let dir = tempfile::tempdir().unwrap();
+        let cncoder_dir = dir.path().join(".cncoder");
+        fs::create_dir_all(cncoder_dir.join("mcp")).unwrap();
+        fs::write(
+            cncoder_dir.join("mcp").join("servers.json"),
+            r#"{"mcp_servers": {"database": {"type": "stdio", "command": "db-mcp-server"}}}"#,
+        )
+        .unwrap();
+
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let plugin = layer.load_cncoder_plugins().await.unwrap();
+        assert_eq!(plugin.mcp_servers.len(), 1);
+        assert!(plugin.mcp_servers.contains_key("database"));
     }
 }

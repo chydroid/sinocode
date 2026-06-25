@@ -626,6 +626,7 @@ async fn send_message(
             snapshot_index: 0,
             events: None,
             parent_session_id: None,
+            agent_loop_state: None,
         };
         if let Err(e) = state.session_store.save_data(&session_data).await {
             tracing::warn!("增量保存会话失败（用户消息阶段）: {}", e);
@@ -981,6 +982,7 @@ async fn send_message(
                     snapshot_index: 0,
                     events: if events_snapshot.is_empty() { None } else { Some(events_snapshot) },
                     parent_session_id: None,
+                    agent_loop_state: None,
                 };
                 if let Err(e) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存会话失败: {}", e);
@@ -1010,6 +1012,7 @@ async fn send_message(
                     snapshot_index: 0,
                     events: if events_snapshot.is_empty() { None } else { Some(events_snapshot) },
                     parent_session_id: None,
+                    agent_loop_state: None,
                 };
                 if let Err(save_err) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存失败会话失败: {}", save_err);

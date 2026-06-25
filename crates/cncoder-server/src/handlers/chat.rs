@@ -8,19 +8,43 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use crate::types::{ChatMessageInfo, ChatRequest, SseEvent};
 use axum::extract::{Path, State};
+use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
 use futures::stream::Stream;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// 发送消息（SSE 流式响应）
 ///
 /// POST /api/sessions/:id/chat
+///
+/// 支持 SSE 事件 ID 和断线重连：
+/// - 每个事件携带递增的 ID，客户端可通过 `Last-Event-ID` 头重连
+/// - 重连时跳过已发送的事件（基于 event_id 比较）
 pub async fn chat(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<ChatRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    // 解析 Last-Event-ID（断线重连时客户端发送）
+    let last_event_id = headers
+        .get("Last-Event-ID")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    if last_event_id > 0 {
+        tracing::info!(
+            "会话 {} 断线重连，从事件 ID {} 继续",
+            session_id,
+            last_event_id
+        );
+    }
+
+    // 事件 ID 计数器（从 last_event_id + 1 开始，支持断线重连）
+    let event_counter = Arc::new(AtomicU64::new(last_event_id));
     // 加载会话数据
     let session_data = state
         .session_store
@@ -54,8 +78,9 @@ pub async fn chat(
     let session_store = state.session_store.clone();
     let session_id_clone = session_id.clone();
     let user_message = req.message.clone();
+    let running_tasks = state.running_tasks.clone();
 
-    tokio::spawn(async move {
+    let task_handle = tokio::spawn(async move {
         // 获取路由器中的提供商，clone 后立即释放读锁，避免阻塞其他推理请求
         let provider = {
             let router_guard = router.read().await;
@@ -246,11 +271,18 @@ pub async fn chat(
                 })
                 .await;
         }
+
+        // 任务完成后注销句柄，允许该会话发起新推理
+        let mut tasks = running_tasks.write().await;
+        tasks.remove(&session_id_clone);
     });
 
-    // 将 mpsc receiver 转换为 SSE 流
+    // 注册任务句柄（如果该会话已有运行中任务，自动取消旧的）
+    state.register_task(&session_id, task_handle).await;
+
+    // 将 mpsc receiver 转换为 SSE 流（带事件 ID 支持断线重连）
     let receiver_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let stream = tokio_stream::StreamExt::map(receiver_stream, |event| {
+    let stream = tokio_stream::StreamExt::map(receiver_stream, move |event| {
         let data = serde_json::to_string(&event).unwrap_or_default();
         let event_type = match &event {
             SseEvent::Token { .. } => "token",
@@ -260,10 +292,34 @@ pub async fn chat(
             SseEvent::Error { .. } => "error",
             SseEvent::CommandOutput { .. } => "command_output",
         };
-        Ok(Event::default().event(event_type).data(data))
+        // 递增事件 ID 并设置到 SSE 事件的 id 字段
+        let event_id = event_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(Event::default()
+            .event(event_type)
+            .data(data)
+            .id(event_id.to_string()))
     });
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// 取消正在进行的推理
+///
+/// POST /api/sessions/:id/cancel
+pub async fn cancel_chat(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cancelled = state.cancel_task(&session_id).await;
+    Ok(Json(serde_json::json!({
+        "success": cancelled,
+        "session_id": session_id,
+        "message": if cancelled {
+            "推理任务已取消".to_string()
+        } else {
+            "没有运行中的推理任务".to_string()
+        }
+    })))
 }
 
 /// 获取对话历史

@@ -23,6 +23,7 @@ use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::ToolContext;
 use state::AppState;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use axum::http::Method;
@@ -170,6 +171,7 @@ async fn main() -> anyhow::Result<()> {
         plugin_runtime: Arc::new(RwLock::new(plugin_runtime)),
         sandbox_guard: Arc::new(RwLock::new(sandbox_guard)),
         server_api_key: server_api_key.clone(),
+        running_tasks: Arc::new(RwLock::new(HashMap::new())),
     };
 
     if server_api_key.is_some() {
@@ -237,6 +239,10 @@ fn create_app(state: AppState) -> Router {
         .route(
             "/api/sessions/{id}/chat",
             post(handlers::chat::chat),
+        )
+        .route(
+            "/api/sessions/{id}/cancel",
+            post(handlers::chat::cancel_chat),
         )
         .route(
             "/api/sessions/{id}/messages",
@@ -330,6 +336,7 @@ mod tests {
             plugin_runtime: std::sync::Arc::new(tokio::sync::RwLock::new(plugin_runtime)),
             sandbox_guard: std::sync::Arc::new(tokio::sync::RwLock::new(sandbox_guard)),
             server_api_key: None,
+            running_tasks: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         }
     }
 

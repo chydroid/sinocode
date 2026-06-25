@@ -789,6 +789,11 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub loop_detection_count: usize,
 
+    /// 连续推理超时次数（超过阈值后终止循环）
+    /// 持久化到会话数据中，确保会话恢复后不会丢失超时历史
+    #[serde(default)]
+    pub consecutive_timeouts: usize,
+
     /// 断路器（运行时状态，不参与序列化）
     #[serde(default, skip)]
     pub circuit_breaker: CircuitBreaker,
@@ -844,6 +849,7 @@ impl Default for AgentLoopState {
             loop_detection_threshold: 3,
             failed_approaches: Vec::new(),
             loop_detection_count: 0,
+            consecutive_timeouts: 0,
             circuit_breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
             hook_manager: None,
         }
@@ -969,9 +975,6 @@ pub struct AgentLoop {
     /// 被拒绝的工具调用 ID 集合（审批通过后，记录被拒绝的工具 ID）
     pending_rejected_ids: HashSet<String>,
 
-    /// 连续推理超时次数（超过阈值后终止循环）
-    consecutive_timeouts: usize,
-
     /// 审批请求发送端（外部可通过此 channel 发送审批结果）
     approval_tx: Option<mpsc::Sender<ApprovalDecision>>,
 
@@ -1052,6 +1055,7 @@ impl AgentLoop {
                 loop_detection_threshold: 0,
                 failed_approaches: Vec::new(),
                 loop_detection_count: 0,
+                consecutive_timeouts: 0,
                 circuit_breaker: CircuitBreaker::new(
                     config.circuit_breaker_config.clone().unwrap_or_default()
                 ),
@@ -1079,7 +1083,6 @@ impl AgentLoop {
             memory: None,
             pending_tool_calls: Vec::new(),
             pending_rejected_ids: HashSet::new(),
-            consecutive_timeouts: 0,
             approval_tx: Some(approval_tx),
             approval_rx: Some(approval_rx),
             project_root: PathBuf::from("."),
@@ -1091,6 +1094,59 @@ impl AgentLoop {
     /// 获取当前状态
     pub fn state(&self) -> AgentState {
         self.state.state
+    }
+
+    /// 获取完整的 AgentLoopState（用于持久化）
+    ///
+    /// 返回状态的克隆，包含迭代次数、连续超时计数等运行时信息。
+    /// 注意：circuit_breaker 和 hook_manager 不会被序列化（#[serde(skip)]）。
+    pub fn loop_state(&self) -> AgentLoopState {
+        AgentLoopState {
+            state: self.state.state,
+            iteration: self.state.iteration,
+            previous_state: self.state.previous_state,
+            error_message: self.state.error_message.clone(),
+            waiting_for_user: self.state.waiting_for_user,
+            consecutive_compactions: self.state.consecutive_compactions,
+            recent_tool_signatures: self.state.recent_tool_signatures.clone(),
+            loop_detection_threshold: self.state.loop_detection_threshold,
+            failed_approaches: self.state.failed_approaches.clone(),
+            loop_detection_count: self.state.loop_detection_count,
+            consecutive_timeouts: self.state.consecutive_timeouts,
+            // circuit_breaker 不参与序列化，这里用默认值（序列化时会被 skip）
+            circuit_breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
+            hook_manager: None,
+        }
+    }
+
+    /// 从持久化的 AgentLoopState 恢复运行时状态
+    ///
+    /// 用于会话恢复时还原迭代次数、连续超时计数等。
+    /// circuit_breaker 和 hook_manager 保持当前运行时值（不从持久化恢复）。
+    pub fn restore_loop_state(&mut self, saved: AgentLoopState) {
+        // 保留当前运行时的 circuit_breaker 和 hook_manager
+        let circuit_breaker = std::mem::take(&mut self.state.circuit_breaker);
+        let hook_manager = self.state.hook_manager.clone();
+
+        self.state = AgentLoopState {
+            state: saved.state,
+            iteration: saved.iteration,
+            previous_state: saved.previous_state,
+            error_message: saved.error_message,
+            waiting_for_user: saved.waiting_for_user,
+            consecutive_compactions: saved.consecutive_compactions,
+            recent_tool_signatures: saved.recent_tool_signatures,
+            loop_detection_threshold: saved.loop_detection_threshold,
+            failed_approaches: saved.failed_approaches,
+            loop_detection_count: saved.loop_detection_count,
+            consecutive_timeouts: saved.consecutive_timeouts,
+            circuit_breaker,
+            hook_manager,
+        };
+        info!(
+            "已恢复 Agent Loop 状态: 迭代={}, 连续超时={}, 状态={:?}",
+            self.state.iteration, self.state.consecutive_timeouts, self.state.state
+        );
     }
 
     /// 获取当前迭代次数
@@ -1547,7 +1603,7 @@ impl AgentLoop {
             let (content, tool_calls) = match infer_result {
                 Ok(Ok(result)) => {
                     // 推理成功，重置连续超时计数
-                    self.consecutive_timeouts = 0;
+                    self.state.consecutive_timeouts = 0;
                     total_tokens += result.tokens_used;
                     (result.content, result.tool_calls)
                 }
@@ -1558,9 +1614,9 @@ impl AgentLoop {
                 }
                 Err(_) => {
                     // 推理超时，递增连续超时计数
-                    self.consecutive_timeouts += 1;
+                    self.state.consecutive_timeouts += 1;
 
-                    if self.consecutive_timeouts >= 3 {
+                    if self.state.consecutive_timeouts >= 3 {
                         // 连续3次超时，终止循环
                         final_message = "连续多次推理超时".to_string();
                         success = false;
@@ -1568,7 +1624,7 @@ impl AgentLoop {
                     }
 
                     // 第 2 次超时：尝试强制压缩上下文以减小 prompt 大小
-                    if self.consecutive_timeouts == 2 {
+                    if self.state.consecutive_timeouts == 2 {
                         let forced_msg = "推理连续超时，正在尝试强制压缩上下文以减小请求大小...";
                         warn!("{}", forced_msg);
                         let _ = self
@@ -1583,7 +1639,7 @@ impl AgentLoop {
                     let timeout_msg = format!(
                         "推理超时（{}分钟），这是第 {} 次超时。请尝试简化请求或分解任务为更小的步骤。",
                         inference_timeout.as_secs() / 60,
-                        self.consecutive_timeouts,
+                        self.state.consecutive_timeouts,
                     );
                     warn!("{}", timeout_msg);
 
@@ -2844,9 +2900,9 @@ impl AgentLoop {
             Ok(result) => result,
             Err(_) => {
                 // 推理超时，递增连续超时计数
-                self.consecutive_timeouts += 1;
+                self.state.consecutive_timeouts += 1;
 
-                if self.consecutive_timeouts >= 3 {
+                if self.state.consecutive_timeouts >= 3 {
                     // 连续3次超时，终止循环
                     let err_msg = "连续多次推理超时".to_string();
                     error!("{}", err_msg);
@@ -2865,6 +2921,7 @@ impl AgentLoop {
                         loop_detection_threshold: self.state.loop_detection_threshold,
                         failed_approaches: self.state.failed_approaches.clone(),
                         loop_detection_count: self.state.loop_detection_count,
+                        consecutive_timeouts: self.state.consecutive_timeouts,
                         circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                         hook_manager: self.state.hook_manager.clone(),
                     };
@@ -2875,7 +2932,7 @@ impl AgentLoop {
                 let timeout_msg = format!(
                     "推理超时（{}分钟），这是第 {} 次超时。请尝试简化请求或分解任务为更小的步骤。",
                     inference_timeout.as_secs() / 60,
-                    self.consecutive_timeouts,
+                    self.state.consecutive_timeouts,
                 );
                 warn!("{}", timeout_msg);
 
@@ -2904,6 +2961,7 @@ impl AgentLoop {
                     loop_detection_threshold: self.state.loop_detection_threshold,
                     failed_approaches: self.state.failed_approaches.clone(),
                     loop_detection_count: self.state.loop_detection_count,
+                    consecutive_timeouts: self.state.consecutive_timeouts,
                     circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                     hook_manager: self.state.hook_manager.clone(),
                 };
@@ -2914,7 +2972,7 @@ impl AgentLoop {
         match response_result {
             Ok((content, tool_calls, usage)) => {
                 // 推理成功，重置连续超时计数
-                self.consecutive_timeouts = 0;
+                self.state.consecutive_timeouts = 0;
 
                 // 将助手响应添加到对话历史
                 let assistant_msg = if tool_calls.is_empty() {
@@ -3508,7 +3566,8 @@ impl AgentLoop {
                 let result = if tool_name == "task" {
                     self.execute_task_tool(&args).await
                 } else if self.executor.registry().get(&tool_name).is_some() {
-                    self.executor.execute(&tool_name, &args).await
+                    // 标准工具：带自动重试（瞬时错误自动恢复）
+                    self.execute_tool_with_retry(&tool_name, &args).await
                 } else {
                     // 尝试 MCP 工具执行
                     self.execute_mcp_tool(&tool_name, &args).await
@@ -4174,6 +4233,67 @@ impl AgentLoop {
         }
     }
 
+    /// 带重试的工具执行
+    ///
+    /// 对瞬时错误（网络错误、速率限制、超时）自动重试，最多 3 次。
+    /// 使用指数退避：500ms → 1000ms → 2000ms。
+    /// 持久错误（文件不存在、权限拒绝、参数无效）不重试，直接返回。
+    async fn execute_tool_with_retry(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
+        const MAX_RETRIES: usize = 3;
+        const BASE_DELAY_MS: u64 = 500;
+
+        let mut last_result = self.executor.execute(tool_name, args).await;
+
+        for attempt in 1..=MAX_RETRIES {
+            let should_retry = match &last_result {
+                Ok(result) if !result.success => {
+                    let err_msg = result.error.as_deref().unwrap_or("");
+                    let category = ToolErrorClass::from_error_message(err_msg);
+                    if category.should_retry() {
+                        tracing::warn!(
+                            "工具 {} 执行失败（第 {}/{} 次），分类: {:?}，{}秒后重试",
+                            tool_name, attempt, MAX_RETRIES, category,
+                            BASE_DELAY_MS * (1 << (attempt - 1)) / 1000
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(e) => {
+                    let category = ToolErrorClass::from_error_message(&e.to_string());
+                    if category.should_retry() {
+                        tracing::warn!(
+                            "工具 {} 执行错误（第 {}/{} 次），分类: {:?}，{}秒后重试",
+                            tool_name, attempt, MAX_RETRIES, category,
+                            BASE_DELAY_MS * (1 << (attempt - 1)) / 1000
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+
+            if !should_retry {
+                break;
+            }
+
+            // 指数退避等待
+            let delay_ms = BASE_DELAY_MS * (1 << (attempt - 1));
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+
+            last_result = self.executor.execute(tool_name, args).await;
+        }
+
+        last_result
+    }
+
     /// 执行 MCP 工具调用
     ///
     /// 当工具名不在内置 registry 中时，尝试通过 MCP 客户端执行。
@@ -4451,6 +4571,7 @@ impl AgentLoop {
             loop_detection_threshold: 3,
             failed_approaches: Vec::new(),
             loop_detection_count: 0,
+            consecutive_timeouts: 0,
             circuit_breaker,
             hook_manager: self.state.hook_manager.clone(),
         };
@@ -5465,5 +5586,93 @@ mod tests {
             ToolErrorClass::from_error_message("一些无法分类的奇怪错误"),
             ToolErrorClass::Unknown
         );
+    }
+
+    /// 测试 AgentLoopState 的 consecutive_timeouts 字段持久化
+    #[test]
+    fn test_agent_loop_state_consecutive_timeouts_serialization() {
+        let state = AgentLoopState {
+            consecutive_timeouts: 2,
+            iteration: 5,
+            ..Default::default()
+        };
+
+        // 序列化
+        let json = serde_json::to_string(&state).unwrap();
+        // 反序列化
+        let restored: AgentLoopState = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(restored.consecutive_timeouts, 2);
+        assert_eq!(restored.iteration, 5);
+    }
+
+    /// 测试 AgentLoopState 的 loop_state/restore_loop_state 往返
+    #[test]
+    fn test_loop_state_save_restore_roundtrip() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+
+        // 模拟运行时状态
+        agent.state.iteration = 10;
+        agent.state.consecutive_timeouts = 2;
+        agent.state.consecutive_compactions = 1;
+        agent.state.failed_approaches.push("方案A".to_string());
+
+        // 保存状态
+        let saved = agent.loop_state();
+
+        // 序列化/反序列化（模拟持久化到 JSON 再恢复）
+        let json = serde_json::to_string(&saved).unwrap();
+        let restored: AgentLoopState = serde_json::from_str(&json).unwrap();
+
+        // 恢复到新的 agent
+        let provider2 = MockProvider::new_with_text_response("测试");
+        let mut agent2 = create_test_agent(provider2);
+        agent2.restore_loop_state(restored);
+
+        // 验证关键字段已恢复
+        assert_eq!(agent2.state.iteration, 10);
+        assert_eq!(agent2.state.consecutive_timeouts, 2);
+        assert_eq!(agent2.state.consecutive_compactions, 1);
+        assert_eq!(agent2.state.failed_approaches, vec!["方案A".to_string()]);
+    }
+
+    /// 测试向后兼容：旧版 SessionData（无 agent_loop_state 字段）应能正常反序列化
+    #[test]
+    fn test_session_data_backward_compat_without_agent_loop_state() {
+        let json = r#"{
+            "id": "test-id",
+            "title": null,
+            "created_at": "2024-01-01T00:00:00Z",
+            "updated_at": "2024-01-01T00:00:00Z",
+            "status": "New",
+            "config": {
+                "agent_config": {
+                    "max_iterations": 50,
+                    "inference_timeout_secs": 120,
+                    "compaction_threshold": 150000,
+                    "auto_approve_low_risk": true,
+                    "plan_mode": false,
+                    "output_style": "default",
+                    "agent_effort_level": "normal",
+                    "trusted_tools": [],
+                    "tool_permissions": {}
+                },
+                "context_window": 200000,
+                "plan_mode": false,
+                "auto_approve_low_risk": true,
+                "root_path": null,
+                "working_dir": null,
+                "persist": true
+            },
+            "messages": [],
+            "snapshots": [],
+            "snapshot_index": 0
+        }"#;
+
+        let data: crate::session_store::SessionData = serde_json::from_str(json).unwrap();
+        assert_eq!(data.id, "test-id");
+        // agent_loop_state 应为 None（向后兼容）
+        assert!(data.agent_loop_state.is_none());
     }
 }

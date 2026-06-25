@@ -522,7 +522,14 @@ impl Session {
             updated_at: data.updated_at,
             status: data.status,
             config,
-            agent_loop: AgentLoop::new(agent_config, provider, executor),
+            agent_loop: {
+                let mut loop_ = AgentLoop::new(agent_config, provider, executor);
+                // 恢复持久化的 Agent Loop 运行时状态（迭代次数、连续超时计数等）
+                if let Some(saved_state) = data.agent_loop_state {
+                    loop_.restore_loop_state(saved_state);
+                }
+                loop_
+            },
             context,
             title: data.title,
             messages: data.messages,
@@ -551,6 +558,7 @@ impl Session {
             snapshot_index: self.snapshot_index,
             events: None,
             parent_session_id: self.parent_session_id.map(|id| id.to_string()),
+            agent_loop_state: Some(self.agent_loop.loop_state()),
         }
     }
 }

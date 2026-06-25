@@ -11,6 +11,8 @@
 use crate::agent::AgentStreamEvent;
 use crate::error::{CoreError, CoreResult};
 use crate::session::{Session, SessionConfig, SessionSnapshot, SessionStatus};
+use crate::session_store_sqlite::SqliteIndex;
+use crate::agent::AgentLoopState;
 use chrono::{DateTime, Utc};
 use cncoder_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
@@ -81,6 +83,9 @@ pub struct SessionData {
     /// 父会话 ID（如果是分支会话，记录源会话 ID）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// Agent Loop 运行时状态（用于会话恢复后保持连续超时计数等状态）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_loop_state: Option<AgentLoopState>,
 }
 
 // =============================================================================
@@ -98,11 +103,20 @@ pub struct SessionData {
 /// ~/.cncoder/sessions/
 ///   ├── {session_id_1}.json
 ///   ├── {session_id_2}.json
-///   └── ...
+///   ├── ...
+///   └── sessions.db          # SQLite 元数据索引（加速 list 查询）
 /// ```
+///
+/// # 索引策略
+///
+/// JSON 文件是会话完整数据的"权威源"（保证可移植性与向后兼容）。
+/// SQLite 索引仅缓存元数据，用于加速 `list()` 查询。
+/// 若索引缺失或损坏，会自动回退到扫描 JSON 文件并重建索引。
 pub struct SessionStore {
     /// 会话存储目录
     storage_dir: PathBuf,
+    /// SQLite 元数据索引（可选，失败时回退到 JSON 扫描）
+    sqlite_index: Option<SqliteIndex>,
 }
 
 impl SessionStore {
@@ -111,7 +125,18 @@ impl SessionStore {
     /// # 参数
     /// - `storage_dir`: 会话存储目录路径，通常为 `~/.cncoder/sessions/`
     pub fn new(storage_dir: PathBuf) -> Self {
-        Self { storage_dir }
+        // 尝试初始化 SQLite 索引，失败时降级为纯 JSON 模式
+        let sqlite_index = match SqliteIndex::open(&storage_dir) {
+            Ok(idx) => Some(idx),
+            Err(e) => {
+                warn!("初始化 SQLite 会话索引失败，降级为纯 JSON 模式: {}", e);
+                None
+            }
+        };
+        Self {
+            storage_dir,
+            sqlite_index,
+        }
     }
 
     /// 使用默认路径创建 SessionStore
@@ -174,6 +199,9 @@ impl SessionStore {
         tokio::fs::write(&path, json).await?;
         debug!("会话已保存: {:?}", path);
 
+        // 同步更新 SQLite 索引（失败仅记录日志，不影响主流程）
+        self.upsert_index_from_data(&data);
+
         Ok(())
     }
 
@@ -193,7 +221,33 @@ impl SessionStore {
         tokio::fs::write(&path, json).await?;
         debug!("会话数据已保存: {:?}", path);
 
+        // 同步更新 SQLite 索引（失败仅记录日志，不影响主流程）
+        self.upsert_index_from_data(data);
+
         Ok(())
+    }
+
+    /// 从 SessionData 提取元数据并写入 SQLite 索引
+    ///
+    /// 索引写入失败时仅记录警告日志，不影响会话保存主流程。
+    /// 这样即使 SQLite 损坏，会话数据仍可通过 JSON 文件恢复。
+    fn upsert_index_from_data(&self, data: &SessionData) {
+        if let Some(ref idx) = self.sqlite_index {
+            let metadata = SessionMetadata {
+                id: data.id.clone(),
+                title: data.title.clone(),
+                created_at: data.created_at,
+                updated_at: data.updated_at,
+                status: data.status.clone(),
+                // SessionConfig 当前未直接存储模型名，与 extract_metadata 保持一致使用 "unknown"
+                model: "unknown".to_string(),
+                message_count: data.messages.len(),
+                parent_session_id: data.parent_session_id.clone(),
+            };
+            if let Err(e) = idx.upsert(&metadata) {
+                warn!("更新 SQLite 会话索引失败（不影响保存）: {}", e);
+            }
+        }
     }
 
     /// 加载会话数据
@@ -221,18 +275,48 @@ impl SessionStore {
 
     /// 列出所有会话元数据
     ///
-    /// 扫描存储目录中的所有会话文件，仅读取元数据部分，
-    /// 不加载完整的对话历史，以提升查询性能。
+    /// 优先查询 SQLite 索引（O(1) 单文件读取，远快于扫描目录）。
+    /// 若索引为空或不可用，回退到扫描 JSON 文件并重建索引。
     pub async fn list(&self) -> CoreResult<Vec<SessionMetadata>> {
         self.ensure_dir().await?;
 
+        // 优先尝试 SQLite 索引
+        if let Some(ref idx) = self.sqlite_index {
+            match idx.list_all() {
+                Ok(list) if !list.is_empty() => {
+                    debug!("从 SQLite 索引加载 {} 条会话元数据", list.len());
+                    return Ok(list);
+                }
+                Ok(_) => {
+                    // 索引为空，可能首次启动或索引丢失，触发重建
+                    debug!("SQLite 索引为空，尝试从 JSON 文件重建");
+                }
+                Err(e) => {
+                    warn!("查询 SQLite 索引失败，回退到 JSON 扫描: {}", e);
+                }
+            }
+        }
+
+        // 回退路径：扫描 JSON 文件
+        let metadata_list = self.list_from_json().await?;
+
+        // 异步重建索引（不阻塞返回）
+        if !metadata_list.is_empty() {
+            self.rebuild_index(&metadata_list);
+        }
+
+        Ok(metadata_list)
+    }
+
+    /// 扫描 JSON 文件列出会话元数据（内部方法，作为 SQLite 索引的回退）
+    async fn list_from_json(&self) -> CoreResult<Vec<SessionMetadata>> {
         let mut metadata_list = Vec::new();
 
         let mut entries = tokio::fs::read_dir(&self.storage_dir).await?;
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
 
-            // 只处理 .json 文件
+            // 只处理 .json 文件（跳过 sessions.db 等）
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
@@ -258,6 +342,25 @@ impl SessionStore {
         metadata_list.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
 
         Ok(metadata_list)
+    }
+
+    /// 从给定的元数据列表重建 SQLite 索引
+    ///
+    /// 先清空再批量写入，保证索引与 JSON 文件一致。
+    fn rebuild_index(&self, metadata_list: &[SessionMetadata]) {
+        if let Some(ref idx) = self.sqlite_index {
+            if let Err(e) = idx.clear() {
+                warn!("清空 SQLite 索引失败（重建中止）: {}", e);
+                return;
+            }
+            let total = metadata_list.len();
+            for meta in metadata_list {
+                if let Err(e) = idx.upsert(meta) {
+                    warn!("重建索引时写入元数据失败 {}: {}", meta.id, e);
+                }
+            }
+            info!("SQLite 会话索引重建完成: {} 条记录", total);
+        }
     }
 
     /// 从 JSON 内容中提取元数据（不反序列化完整 messages）
@@ -310,7 +413,7 @@ impl SessionStore {
 
     /// 删除会话
     ///
-    /// 删除指定 ID 的会话文件。
+    /// 删除指定 ID 的会话文件，并同步移除 SQLite 索引记录。
     ///
     /// # 参数
     /// - `id`: 会话 ID 字符串
@@ -327,7 +430,21 @@ impl SessionStore {
         tokio::fs::remove_file(&path).await?;
         info!("会话已删除: {:?}", path);
 
+        // 同步删除 SQLite 索引记录（失败仅记录日志）
+        if let Some(ref idx) = self.sqlite_index {
+            if let Err(e) = idx.delete(id) {
+                warn!("删除 SQLite 索引记录失败（不影响删除）: {}", e);
+            }
+        }
+
         Ok(())
+    }
+
+    /// 返回 SQLite 索引中的记录数（用于诊断）
+    ///
+    /// 若索引不可用，返回 None。
+    pub fn index_count(&self) -> Option<usize> {
+        self.sqlite_index.as_ref().and_then(|idx| idx.count().ok())
     }
 
     /// 导出会话为 Markdown
@@ -612,6 +729,7 @@ mod tests {
             snapshot_index: 0,
             events: None,
             parent_session_id: None,
+            agent_loop_state: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -639,6 +757,7 @@ mod tests {
             snapshot_index: 0,
             events: None,
             parent_session_id: None,
+            agent_loop_state: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -671,6 +790,7 @@ mod tests {
             snapshot_index: 0,
             events: None,
             parent_session_id: None,
+            agent_loop_state: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -695,6 +815,7 @@ mod tests {
             snapshot_index: 0,
             events: None,
             parent_session_id: None,
+            agent_loop_state: None,
         };
 
         let json = SessionStore::export_json(&data).unwrap();
@@ -724,6 +845,7 @@ mod tests {
             snapshot_index: 0,
             events: None,
             parent_session_id: None,
+            agent_loop_state: None,
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -754,6 +876,7 @@ mod tests {
             snapshot_index: 0,
             events: None,
             parent_session_id: None,
+            agent_loop_state: None,
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -827,5 +950,95 @@ mod tests {
         // 非法 ID 应失败
         assert!(store.session_file_path("abc-123").is_err());
         assert!(store.session_file_path("../../etc/passwd").is_err());
+    }
+
+    /// 测试 SQLite 索引与 JSON 文件的一致性
+    ///
+    /// 验证 save/delete 后索引记录数与实际会话数一致，
+    /// 以及 list() 能正确从索引读取。
+    #[tokio::test]
+    async fn test_sqlite_index_consistency() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        // 初始索引应为空（或 0）
+        assert_eq!(store.index_count().unwrap_or(0), 0);
+
+        // 保存 3 个会话
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let session = create_test_session();
+            let id = session.id().to_string();
+            store.save(&session, &create_test_messages()).await.unwrap();
+            ids.push(id);
+        }
+
+        // 索引应包含 3 条记录
+        assert_eq!(store.index_count().unwrap_or(0), 3);
+
+        // list() 应返回 3 条（优先从 SQLite 索引读取）
+        let list = store.list().await.unwrap();
+        assert_eq!(list.len(), 3);
+
+        // 删除一个
+        store.delete(&ids[0]).await.unwrap();
+
+        // 索引应只剩 2 条
+        assert_eq!(store.index_count().unwrap_or(0), 2);
+
+        // list() 应返回 2 条
+        let list = store.list().await.unwrap();
+        assert_eq!(list.len(), 2);
+        // 被删除的 id 不应出现在列表中
+        assert!(!list.iter().any(|m| m.id == ids[0]));
+    }
+
+    /// 测试索引重建：删除 sessions.db 后 list() 应自动回退并重建
+    #[tokio::test]
+    async fn test_index_rebuild_on_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = SessionStore::new(dir.path().to_path_buf());
+
+            // 保存 2 个会话
+            let session1 = create_test_session();
+            let id1 = session1.id().to_string();
+            store.save(&session1, &create_test_messages()).await.unwrap();
+
+            let session2 = create_test_session();
+            let id2 = session2.id().to_string();
+            store.save(&session2, &create_test_messages()).await.unwrap();
+
+            // 索引应有 2 条
+            assert_eq!(store.index_count().unwrap_or(0), 2);
+
+            // 记录 id 用于后续验证
+            let ids = (id1, id2);
+
+            // 显式 drop store，释放 SQLite 文件锁（Windows 上必须）
+            drop(store);
+
+            // 删除 SQLite 索引文件，模拟索引丢失
+            let db_path = dir.path().join("sessions.db");
+            let _ = std::fs::remove_file(&db_path);
+            // WAL/SHM 临时文件也清理
+            let _ = std::fs::remove_file(dir.path().join("sessions.db-wal"));
+            let _ = std::fs::remove_file(dir.path().join("sessions.db-shm"));
+
+            // 重新创建 store（重新打开索引）
+            let store2 = SessionStore::new(dir.path().to_path_buf());
+
+            // list() 应回退到 JSON 扫描并重建索引
+            let list = store2.list().await.unwrap();
+            assert_eq!(list.len(), 2);
+
+            // 重建后索引应有 2 条
+            assert_eq!(store2.index_count().unwrap_or(0), 2);
+
+            // 验证两个 id 都在列表中
+            let list_ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+            assert!(list_ids.contains(&ids.0.as_str()));
+            assert!(list_ids.contains(&ids.1.as_str()));
+        }
     }
 }

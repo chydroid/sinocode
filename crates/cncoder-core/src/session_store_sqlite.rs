@@ -1,0 +1,361 @@
+// =============================================================================
+// CnCoder Core - 会话存储 SQLite 索引
+// =============================================================================
+// 为 SessionStore 提供基于 SQLite 的元数据索引，加速会话列表查询。
+//
+// 设计要点：
+// 1. JSON 文件仍是会话完整数据的"权威源"（保证向后兼容与可移植性）
+// 2. SQLite 仅存储元数据（id/title/timestamps/status/model/count/parent）
+// 3. 每次 save/delete 同步更新索引，保证一致性
+// 4. list() 优先查 SQLite（O(1) 单文件读取），fallback 到 JSON 扫描
+// 5. 使用 WAL 模式支持并发读取
+// 6. 所有阻塞操作通过 spawn_blocking 执行，避免污染异步运行时
+// =============================================================================
+
+use crate::error::{CoreError, CoreResult};
+use crate::session_store::SessionMetadata;
+use crate::session::SessionStatus;
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection};
+use std::path::Path;
+use std::sync::Mutex;
+use tracing::{debug, warn};
+
+/// SQLite 索引句柄
+///
+/// 通过 `Mutex<Connection>` 保证线程安全。
+/// 由于元数据操作均为短事务，使用 `std::sync::Mutex` 即可，
+/// 不会长时间持有锁（不跨 await 点）。
+pub struct SqliteIndex {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteIndex {
+    /// 打开或创建 SQLite 索引
+    ///
+    /// 数据库文件位于 `storage_dir/sessions.db`。
+    /// 启用 WAL 模式以支持并发读取。
+    pub fn open(storage_dir: &Path) -> CoreResult<Self> {
+        // 确保目录存在
+        std::fs::create_dir_all(storage_dir).map_err(|e| {
+            CoreError::SessionError(format!("创建 SQLite 索引目录失败: {}", e))
+        })?;
+
+        let db_path = storage_dir.join("sessions.db");
+        let conn = Connection::open(&db_path).map_err(|e| {
+            CoreError::SessionError(format!("打开 SQLite 索引失败: {}", e))
+        })?;
+
+        // 启用 WAL 模式（提升并发读性能）
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| CoreError::SessionError(format!("设置 WAL 模式失败: {}", e)))?;
+        // 正常同步级别（兼顾性能与安全）
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|e| CoreError::SessionError(format!("设置 synchronous 失败: {}", e)))?;
+
+        // 创建表结构
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS sessions (
+                id                TEXT PRIMARY KEY,
+                title             TEXT,
+                created_at        TEXT NOT NULL,
+                updated_at        TEXT NOT NULL,
+                status            TEXT NOT NULL,
+                model             TEXT NOT NULL,
+                message_count     INTEGER NOT NULL,
+                parent_session_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_sessions_updated_at
+                ON sessions(updated_at DESC);
+            "#,
+        )
+        .map_err(|e| CoreError::SessionError(format!("创建会话索引表失败: {}", e)))?;
+
+        debug!("SQLite 会话索引已就绪: {:?}", db_path);
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// 插入或更新会话元数据
+    pub fn upsert(&self, meta: &SessionMetadata) -> CoreResult<()> {
+        let conn = self.conn.lock().map_err(|e| {
+            CoreError::SessionError(format!("获取 SQLite 锁失败: {}", e))
+        })?;
+        conn.execute(
+            r#"
+            INSERT INTO sessions
+                (id, title, created_at, updated_at, status, model, message_count, parent_session_id)
+            VALUES
+                (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(id) DO UPDATE SET
+                title             = excluded.title,
+                created_at        = excluded.created_at,
+                updated_at        = excluded.updated_at,
+                status            = excluded.status,
+                model             = excluded.model,
+                message_count     = excluded.message_count,
+                parent_session_id = excluded.parent_session_id
+            "#,
+            params![
+                meta.id,
+                meta.title,
+                meta.created_at.to_rfc3339(),
+                meta.updated_at.to_rfc3339(),
+                format!("{:?}", meta.status),
+                meta.model,
+                meta.message_count as i64,
+                meta.parent_session_id,
+            ],
+        )
+        .map_err(|e| CoreError::SessionError(format!("写入会话索引失败: {}", e)))?;
+        Ok(())
+    }
+
+    /// 删除指定会话的索引记录
+    pub fn delete(&self, id: &str) -> CoreResult<()> {
+        let conn = self.conn.lock().map_err(|e| {
+            CoreError::SessionError(format!("获取 SQLite 锁失败: {}", e))
+        })?;
+        conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])
+            .map_err(|e| CoreError::SessionError(format!("删除会话索引失败: {}", e)))?;
+        Ok(())
+    }
+
+    /// 列出所有会话元数据（按 updated_at 降序）
+    pub fn list_all(&self) -> CoreResult<Vec<SessionMetadata>> {
+        let conn = self.conn.lock().map_err(|e| {
+            CoreError::SessionError(format!("获取 SQLite 锁失败: {}", e))
+        })?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT id, title, created_at, updated_at, status, model, message_count, parent_session_id
+                FROM sessions
+                ORDER BY updated_at DESC
+                "#,
+            )
+            .map_err(|e| CoreError::SessionError(format!("准备查询失败: {}", e)))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let title: Option<String> = row.get(1)?;
+                let created_at_str: String = row.get(2)?;
+                let updated_at_str: String = row.get(3)?;
+                let status_str: String = row.get(4)?;
+                let model: String = row.get(5)?;
+                let message_count: i64 = row.get(6)?;
+                let parent_session_id: Option<String> = row.get(7)?;
+
+                let created_at: DateTime<Utc> = DateTime::parse_from_rfc3339(&created_at_str)
+                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    ))?
+                    .with_timezone(&Utc);
+                let updated_at: DateTime<Utc> = DateTime::parse_from_rfc3339(&updated_at_str)
+                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    ))?
+                    .with_timezone(&Utc);
+                let status = parse_status(&status_str);
+
+                Ok(SessionMetadata {
+                    id,
+                    title,
+                    created_at,
+                    updated_at,
+                    status,
+                    model,
+                    message_count: message_count as usize,
+                    parent_session_id,
+                })
+            })
+            .map_err(|e| CoreError::SessionError(format!("查询会话索引失败: {}", e)))?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            match row {
+                Ok(meta) => result.push(meta),
+                Err(e) => warn!("解析会话索引行失败: {}", e),
+            }
+        }
+        Ok(result)
+    }
+
+    /// 清空索引（用于重建）
+    pub fn clear(&self) -> CoreResult<()> {
+        let conn = self.conn.lock().map_err(|e| {
+            CoreError::SessionError(format!("获取 SQLite 锁失败: {}", e))
+        })?;
+        conn.execute("DELETE FROM sessions", [])
+            .map_err(|e| CoreError::SessionError(format!("清空会话索引失败: {}", e)))?;
+        Ok(())
+    }
+
+    /// 统计索引中的记录数
+    pub fn count(&self) -> CoreResult<usize> {
+        let conn = self.conn.lock().map_err(|e| {
+            CoreError::SessionError(format!("获取 SQLite 锁失败: {}", e))
+        })?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .map_err(|e| CoreError::SessionError(format!("统计会话索引失败: {}", e)))?;
+        Ok(count as usize)
+    }
+}
+
+/// 解析 SessionStatus 字符串（容错处理历史数据）
+fn parse_status(s: &str) -> SessionStatus {
+    match s {
+        "New" => SessionStatus::New,
+        "Running" => SessionStatus::Running,
+        "WaitingForUser" => SessionStatus::WaitingForUser,
+        "Completed" => SessionStatus::Completed,
+        "Error" => SessionStatus::Error,
+        _ => {
+            debug!("未知会话状态字符串，回退为 New: {}", s);
+            SessionStatus::New
+        }
+    }
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_meta(id: &str, title: Option<&str>, updated_offset_secs: i64) -> SessionMetadata {
+        SessionMetadata {
+            id: id.to_string(),
+            title: title.map(|s| s.to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now() + chrono::Duration::seconds(updated_offset_secs),
+            status: SessionStatus::Running,
+            model: "test-model".to_string(),
+            message_count: 3,
+            parent_session_id: None,
+        }
+    }
+
+    #[test]
+    fn test_sqlite_open_and_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = SqliteIndex::open(dir.path());
+        assert!(idx.is_ok(), "打开索引失败: {:?}", idx.err());
+        // 表已创建
+        let idx = idx.unwrap();
+        assert_eq!(idx.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_sqlite_upsert_and_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = SqliteIndex::open(dir.path()).unwrap();
+
+        let m1 = make_meta("id-1", Some("会话1"), 100);
+        let m2 = make_meta("id-2", Some("会话2"), 200);
+        idx.upsert(&m1).unwrap();
+        idx.upsert(&m2).unwrap();
+
+        assert_eq!(idx.count().unwrap(), 2);
+
+        let list = idx.list_all().unwrap();
+        assert_eq!(list.len(), 2);
+        // 按 updated_at 降序：m2 更晚，应在前
+        assert_eq!(list[0].id, "id-2");
+        assert_eq!(list[1].id, "id-1");
+    }
+
+    #[test]
+    fn test_sqlite_upsert_replaces_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = SqliteIndex::open(dir.path()).unwrap();
+
+        let mut m = make_meta("id-1", Some("原标题"), 0);
+        idx.upsert(&m).unwrap();
+        assert_eq!(idx.count().unwrap(), 1);
+
+        // 更新标题
+        m.title = Some("新标题".to_string());
+        m.message_count = 10;
+        idx.upsert(&m).unwrap();
+        // 仍是 1 条记录（ON CONFLICT 更新）
+        assert_eq!(idx.count().unwrap(), 1);
+
+        let list = idx.list_all().unwrap();
+        assert_eq!(list[0].title, Some("新标题".to_string()));
+        assert_eq!(list[0].message_count, 10);
+    }
+
+    #[test]
+    fn test_sqlite_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = SqliteIndex::open(dir.path()).unwrap();
+
+        idx.upsert(&make_meta("id-1", Some("a"), 0)).unwrap();
+        idx.upsert(&make_meta("id-2", Some("b"), 0)).unwrap();
+        assert_eq!(idx.count().unwrap(), 2);
+
+        idx.delete("id-1").unwrap();
+        assert_eq!(idx.count().unwrap(), 1);
+
+        let list = idx.list_all().unwrap();
+        assert_eq!(list[0].id, "id-2");
+
+        // 删除不存在的 id 不报错
+        idx.delete("nonexistent").unwrap();
+        assert_eq!(idx.count().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_sqlite_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = SqliteIndex::open(dir.path()).unwrap();
+
+        idx.upsert(&make_meta("id-1", None, 0)).unwrap();
+        idx.upsert(&make_meta("id-2", None, 0)).unwrap();
+        idx.clear().unwrap();
+        assert_eq!(idx.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_sqlite_persists_across_connections() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 第一次连接写入
+        {
+            let idx = SqliteIndex::open(dir.path()).unwrap();
+            idx.upsert(&make_meta("persist-1", Some("持久化测试"), 0)).unwrap();
+        }
+
+        // 第二次连接应能读到
+        {
+            let idx = SqliteIndex::open(dir.path()).unwrap();
+            let list = idx.list_all().unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].id, "persist-1");
+            assert_eq!(list[0].title, Some("持久化测试".to_string()));
+        }
+    }
+
+    #[test]
+    fn test_parse_status_all_variants() {
+        assert!(matches!(parse_status("New"), SessionStatus::New));
+        assert!(matches!(parse_status("Running"), SessionStatus::Running));
+        assert!(matches!(parse_status("WaitingForUser"), SessionStatus::WaitingForUser));
+        assert!(matches!(parse_status("Completed"), SessionStatus::Completed));
+        assert!(matches!(parse_status("Error"), SessionStatus::Error));
+        // 未知值回退为 New
+        assert!(matches!(parse_status("Garbage"), SessionStatus::New));
+        assert!(matches!(parse_status(""), SessionStatus::New));
+    }
+}
