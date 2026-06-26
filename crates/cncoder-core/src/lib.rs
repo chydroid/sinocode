@@ -22,6 +22,7 @@ pub mod dreaming;
 pub mod error;
 pub mod memory;
 pub mod outcomes;
+pub mod pipeline;
 pub mod post_edit;
 pub mod prompt_cache;
 pub mod scheduler;
@@ -48,6 +49,11 @@ pub use dreaming::{DreamingConfig, DreamingEngine, DreamMemory, PatternType};
 pub use error::CoreError;
 pub use memory::{MemoryContent, MemoryManager};
 pub use outcomes::{Criterion, CriterionScore, Outcome, OutcomeGrade};
+pub use pipeline::{
+    Artifact, ArtifactType, ArtifactValidator, KeywordValidator, NonEmptyValidator, Pipeline,
+    PipelinePhase, PipelineResult, ValidationResult, ValidatorMap, bug_fix_pipeline,
+    software_development_pipeline, software_development_validators,
+};
 pub use prompt_cache::{CacheEntry, PromptCache};
 pub use scheduler::{CronSchedule, ScheduledTask, ScheduleMode, SchedulerEvent, TaskScheduler, parse_cron, parse_interval};
 pub use secrets_scan::{SecretFinding, SecretType, Severity, scan_file, scan_text, format_findings};
