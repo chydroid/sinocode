@@ -746,6 +746,47 @@ pub struct AgentLoopConfig {
     /// 断路器配置（未设置时使用默认值）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit_breaker_config: Option<CircuitBreakerConfig>,
+
+    /// 是否启用 Architect 模式（双模型：强模型规划 + 快模型执行）
+    ///
+    /// 借鉴 Aider 的 Architect/Editor 模式：
+    /// - 规划阶段使用 planner_model（强模型，如 Opus）生成实现计划
+    /// - 执行阶段切换到 executor_model（快模型，如 Sonnet/Haiku）执行代码修改
+    /// - 分离思考与实现，提升复杂任务质量同时控制成本
+    #[serde(default)]
+    pub architect_mode: bool,
+
+    /// Architect 模式：规划阶段使用的模型名称（None 则使用路由器默认复杂模型）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_model: Option<String>,
+
+    /// Architect 模式：执行阶段使用的模型名称（None 则使用路由器默认中等模型）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_model: Option<String>,
+
+    /// 是否在文件编辑后自动运行 linter（借鉴 Aider 的自动 lint 修复）
+    ///
+    /// 编辑文件后自动检测项目类型并运行对应的 linter：
+    /// - Rust: cargo fmt + cargo clippy
+    /// - Python: ruff check --fix
+    /// - JS/TS: eslint --fix
+    /// - Go: gofmt + go vet
+    ///
+    /// lint 错误会反馈给 Agent 进行自动修复
+    #[serde(default)]
+    pub auto_lint_after_edit: bool,
+
+    /// 是否在文件编辑后自动运行测试（借鉴 Aider 的自动测试修复）
+    ///
+    /// 编辑文件后自动检测项目类型并运行对应的测试命令：
+    /// - Rust: cargo test
+    /// - Python: pytest
+    /// - JS/TS: npm test
+    /// - Go: go test ./...
+    ///
+    /// 测试失败会反馈给 Agent 进行自动修复
+    #[serde(default)]
+    pub auto_test_after_edit: bool,
 }
 
 impl Default for AgentLoopConfig {
@@ -761,6 +802,11 @@ impl Default for AgentLoopConfig {
             trusted_tools: HashSet::new(),
             tool_permissions: HashMap::new(),
             circuit_breaker_config: None,
+            architect_mode: false,
+            planner_model: None,
+            executor_model: None,
+            auto_lint_after_edit: false,
+            auto_test_after_edit: false,
         }
     }
 }
@@ -3771,6 +3817,15 @@ impl AgentLoop {
                                 )
                             }
                         };
+
+                        // 编辑后钩子：自动 lint / 自动 test
+                        // 借鉴 Aider：文件修改后自动检查代码质量，形成"编辑→检查→修复"闭环
+                        let result_content = if exec_result.success && self.is_file_edit_tool(&tool_name) {
+                            self.run_post_edit_hooks(&result_content, &args).await
+                        } else {
+                            result_content
+                        };
+
                         self.messages
                             .push(ChatMessage::tool_result(&call_id, &result_content));
 
@@ -4495,6 +4550,110 @@ impl AgentLoop {
             _ if tool_name.starts_with("mcp__") => false,
             // 未知工具：保守不重试
             _ => false,
+        }
+    }
+
+    /// 判断工具是否为文件编辑工具
+    ///
+    /// 文件编辑工具执行后会触发 auto-lint / auto-test 钩子。
+    fn is_file_edit_tool(&self, tool_name: &str) -> bool {
+        matches!(
+            tool_name,
+            "write_file" | "edit_file" | "hash_edit"
+                | "apply_patch" | "create_file" | "delete_file"
+                | "move_file" | "copy_file"
+        )
+    }
+
+    /// 运行编辑后钩子（auto-lint / auto-test）
+    ///
+    /// 借鉴 Aider 的自动 lint 和自动测试修复机制：
+    /// 1. 如果启用 auto_lint_after_edit，运行 linter 检查代码质量
+    /// 2. 如果启用 auto_test_after_edit，运行测试检查功能回归
+    /// 3. 将失败结果追加到工具输出，指导 Agent 进行自动修复
+    async fn run_post_edit_hooks(
+        &self,
+        original_content: &str,
+        _args: &serde_json::Value,
+    ) -> String {
+        use crate::post_edit::{format_feedback, run_lint, run_tests};
+
+        let mut results = Vec::new();
+        let working_dir = self.project_root.clone();
+
+        // 获取被编辑的文件路径
+        let edited_file = _args
+            .get("file_path")
+            .or_else(|| _args.get("path"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        // 自动 lint
+        if self.config.auto_lint_after_edit {
+            debug!("编辑后自动运行 lint 检查: {}", edited_file);
+            let lint_result = run_lint(&working_dir, edited_file).await;
+            if !lint_result.passed {
+                warn!(
+                    "lint 检查失败: {} 个错误",
+                    lint_result.error_count
+                );
+            }
+            results.push(lint_result);
+        }
+
+        // 自动 test（仅在 lint 通过或未启用 lint 时运行，避免浪费时间）
+        if self.config.auto_test_after_edit {
+            let lint_passed = results
+                .iter()
+                .all(|r| r.check_type != "lint" || r.passed);
+            if lint_passed {
+                debug!("编辑后自动运行测试");
+                let test_result = run_tests(&working_dir).await;
+                if !test_result.passed {
+                    warn!(
+                        "测试失败: {} 个错误",
+                        test_result.error_count
+                    );
+                }
+                results.push(test_result);
+            }
+        }
+
+        // 格式化反馈消息
+        if let Some(feedback) = format_feedback(&results) {
+            format!("{}\n\n---\n{}", original_content, feedback)
+        } else {
+            original_content.to_string()
+        }
+    }
+
+    /// Architect 模式：切换到规划模型
+    ///
+    /// 在规划阶段使用强模型（如 Opus）生成高质量实现计划
+    pub fn switch_to_planner_model(&mut self) {
+        if !self.config.architect_mode {
+            return;
+        }
+        if let Some(ref mut router) = self.router {
+            if let Some(ref planner) = self.config.planner_model {
+                info!("Architect 模式：切换到规划模型 {}", planner);
+                router.set_user_override(Some(planner.clone()));
+            }
+        }
+    }
+
+    /// Architect 模式：切换到执行模型
+    ///
+    /// 在执行阶段使用快模型（如 Sonnet/Haiku）降低成本
+    pub fn switch_to_executor_model(&mut self) {
+        if !self.config.architect_mode {
+            return;
+        }
+        if let Some(ref mut router) = self.router {
+            if let Some(ref executor) = self.config.executor_model {
+                info!("Architect 模式：切换到执行模型 {}", executor);
+                router.set_user_override(Some(executor.clone()));
+            }
         }
     }
 

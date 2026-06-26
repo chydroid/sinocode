@@ -22,6 +22,7 @@ pub mod dreaming;
 pub mod error;
 pub mod memory;
 pub mod outcomes;
+pub mod post_edit;
 pub mod prompt_cache;
 pub mod scheduler;
 pub mod session;
