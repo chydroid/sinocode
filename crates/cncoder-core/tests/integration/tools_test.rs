@@ -28,8 +28,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         output_callback: None,
         allowed_commands: None,
         tool_timeouts: Default::default(),
-        permission_rules: Default::default(),
-    };
+        permission_rules: Default::default(),        protected_files: Default::default(),    };
     ToolExecutor::new(registry, context)
 }
 

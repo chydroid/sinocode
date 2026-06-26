@@ -668,9 +668,8 @@ fn insert_at_line(content: &str, line_number: usize, insert_content: &str) -> St
         let current_line = idx + 1;
         total_lines = current_line;
         if current_line == line_number {
-            let has_newline = insert_content.ends_with('\n') || line.ends_with('\n');
             result.push_str(insert_content);
-            if has_newline && !insert_content.ends_with('\n') {
+            if !insert_content.ends_with('\n') {
                 result.push('\n');
             }
             inserted = true;
@@ -791,8 +790,7 @@ mod tests {
             output_callback: None,
             allowed_commands: None,
             tool_timeouts: Default::default(),
-            permission_rules: Default::default(),
-        }
+            permission_rules: Default::default(),            protected_files: Default::default(),        }
     }
 
     #[test]

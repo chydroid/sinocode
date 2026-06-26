@@ -76,7 +76,22 @@ pub struct StreamRuleEngine {
     trigger_counts: std::collections::HashMap<String, usize>,
     /// 已编译的正则缓存
     compiled: Option<Arc<Vec<(Regex, String)>>>,
+    /// 已确认无匹配的内容位置（增量扫描游标）
+    ///
+    /// 性能优化：避免每次 `check()` 都对完整累积内容做 O(N) 正则扫描。
+    /// content[0..scan_cursor] 已确认无匹配，下次只需扫描
+    /// content[scan_cursor.saturating_sub(OVERLAP)..]。
+    scan_cursor: usize,
+    /// 规则信息缓存（避免每次 check() 重建 HashMap）
+    rule_info_cache: Option<std::collections::HashMap<String, (usize, String)>>,
 }
+
+/// 增量扫描的重叠窗口大小（字节）
+///
+/// 流式规则通常匹配短关键词（如 "TODO"、"password="），
+/// 2048 字节的窗口足以覆盖几乎所有实际模式的起始位置。
+/// 若模式匹配跨过此窗口，可能会被延迟一两次 check 才发现，但不影响正确性。
+const SCAN_OVERLAP: usize = 2048;
 
 impl StreamRuleEngine {
     /// 创建空引擎
@@ -90,6 +105,8 @@ impl StreamRuleEngine {
             rules,
             trigger_counts: std::collections::HashMap::new(),
             compiled: None,
+            scan_cursor: 0,
+            rule_info_cache: None,
         };
         engine.compile_patterns();
         engine
@@ -98,10 +115,13 @@ impl StreamRuleEngine {
     /// 编译所有正则模式
     fn compile_patterns(&mut self) {
         let mut compiled = Vec::new();
+        let mut rule_info: std::collections::HashMap<String, (usize, String)> =
+            std::collections::HashMap::new();
         for rule in &self.rules {
             match rule.compiled_pattern() {
                 Ok(re) => {
                     compiled.push((re, rule.name.clone()));
+                    rule_info.insert(rule.name.clone(), (rule.max_triggers, rule.reminder.clone()));
                 }
                 Err(e) => {
                     warn!("流式规则 '{}' 正则编译失败，已跳过: {}", rule.name, e);
@@ -109,6 +129,9 @@ impl StreamRuleEngine {
             }
         }
         self.compiled = Some(Arc::new(compiled));
+        self.rule_info_cache = Some(rule_info);
+        // 规则变更后重置扫描游标
+        self.scan_cursor = 0;
     }
 
     /// 添加规则（会重新编译正则）
@@ -128,6 +151,8 @@ impl StreamRuleEngine {
         self.rules.clear();
         self.trigger_counts.clear();
         self.compiled = None;
+        self.rule_info_cache = None;
+        self.scan_cursor = 0;
     }
 
     /// 当前规则数量
@@ -149,36 +174,39 @@ impl StreamRuleEngine {
     ///
     /// 返回第一个触发的规则结果（如果有）。
     /// 跳过已达到最大触发次数的规则。
+    ///
+    /// 性能优化：采用增量扫描。`scan_cursor` 记录已确认无匹配的内容位置，
+    /// 每次只扫描 `[scan_cursor - OVERLAP, end]` 区间，将总复杂度从 O(M·N²) 降至 O(M·N)。
     pub fn check(&mut self, accumulated_content: &str) -> Option<RuleTriggerResult> {
         let compiled = self.compiled.as_ref()?;
         if compiled.is_empty() {
             return None;
         }
+        let rule_info = self.rule_info_cache.as_ref()?;
 
-        // 构建规则名到规则的映射（用于获取 max_triggers 和 reminder）
-        let rule_map: std::collections::HashMap<&str, &StreamRule> = self
-            .rules
-            .iter()
-            .map(|r| (r.name.as_str(), r))
-            .collect();
+        let content_len = accumulated_content.len();
+        // 计算本次扫描的起始位置（带重叠窗口，防止跨边界匹配被遗漏）
+        let scan_start = self.scan_cursor.saturating_sub(SCAN_OVERLAP);
+        // 注意：scan_start 可能落在 UTF-8 字符中间，需对齐到字符边界
+        let scan_start = self.align_to_char_boundary(accumulated_content, scan_start);
+        let scan_region = &accumulated_content[scan_start..];
 
         for (regex, rule_name) in compiled.iter() {
             // 检查触发次数限制
             let count = self.trigger_counts.get(rule_name).copied().unwrap_or(0);
-            let max = rule_map
-                .get(rule_name.as_str())
-                .map(|r| r.max_triggers)
-                .unwrap_or(3);
+            let (max, reminder) = rule_info
+                .get(rule_name)
+                .map(|(m, r)| (*m, r.clone()))
+                .unwrap_or((3, String::new()));
             if count >= max {
                 continue;
             }
 
-            // 检查是否匹配
-            if let Some(m) = regex.find(accumulated_content) {
-                let reminder = rule_map
-                    .get(rule_name.as_str())
-                    .map(|r| r.reminder.clone())
-                    .unwrap_or_default();
+            // 仅在增量区域上扫描
+            if let Some(m) = regex.find(scan_region) {
+                // 将相对位置转换为绝对位置
+                let abs_start = scan_start + m.start();
+                let abs_end = scan_start + m.end();
 
                 // 增加触发计数
                 *self.trigger_counts.entry(rule_name.clone()).or_insert(0) += 1;
@@ -187,7 +215,7 @@ impl StreamRuleEngine {
                     rule_name: rule_name.clone(),
                     matched_text: m.as_str().to_string(),
                     reminder,
-                    content_length_at_trigger: accumulated_content.len(),
+                    content_length_at_trigger: content_len,
                 };
 
                 info!(
@@ -195,20 +223,41 @@ impl StreamRuleEngine {
                     rule_name,
                     count + 1,
                     max,
-                    m.start(),
-                    m.end()
+                    abs_start,
+                    abs_end
                 );
 
+                // 触发后，将游标移动到匹配结束位置，以便后续继续检测重复触发
+                self.scan_cursor = abs_end;
                 return Some(result);
             }
         }
 
+        // 本次未触发任何规则，更新游标到内容末尾
+        self.scan_cursor = content_len;
         None
+    }
+
+    /// 将位置对齐到 UTF-8 字符边界
+    ///
+    /// 由于 `scan_cursor.saturating_sub(OVERLAP)` 可能落在多字节字符中间，
+    /// 需要向前回退到最近的字符边界，否则 `&str[scan_start..]` 会 panic。
+    fn align_to_char_boundary(&self, s: &str, mut pos: usize) -> usize {
+        if pos >= s.len() {
+            return s.len();
+        }
+        // 向前回退直到落在字符边界
+        while pos > 0 && !s.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        pos
     }
 
     /// 重置所有触发计数器（用于新一轮推理时重置）
     pub fn reset_trigger_counts(&mut self) {
         self.trigger_counts.clear();
+        // 新一轮推理开始，内容会重新累积，重置扫描游标
+        self.scan_cursor = 0;
     }
 
     /// 获取指定规则的触发次数
@@ -467,5 +516,107 @@ mod tests {
     fn test_load_from_file_not_found() {
         let result = load_stream_rules_from_file(std::path::Path::new("/nonexistent/rules.json"));
         assert!(result.is_err());
+    }
+
+    /// 测试增量扫描：模拟流式生成过程中内容逐步增长
+    ///
+    /// 验证扫描游标正确跟踪已检查的位置，避免每次都全量扫描。
+    #[test]
+    fn test_incremental_scanning_growing_content() {
+        let rules = vec![StreamRule {
+            name: "no-todo".to_string(),
+            pattern: r"TODO".to_string(),
+            reminder: "请勿使用 TODO".to_string(),
+            max_triggers: 1,
+            abort_stream: true,
+        }];
+        let mut engine = StreamRuleEngine::from_rules(rules);
+
+        // 模拟流式生成：逐步追加内容
+        let mut content = String::new();
+        for ch in "hello world this is fine".chars() {
+            content.push(ch);
+            // 前面部分无匹配
+            assert!(engine.check(&content).is_none());
+        }
+
+        // 追加包含 TODO 的内容
+        content.push_str(" TODO here");
+        let result = engine.check(&content).unwrap();
+        assert_eq!(result.rule_name, "no-todo");
+        assert_eq!(result.matched_text, "TODO");
+    }
+
+    /// 测试增量扫描：大量内容时仍能正确检测
+    ///
+    /// 构造一个超过 SCAN_OVERLAP 的内容，验证游标不会漏检。
+    #[test]
+    fn test_incremental_scanning_large_content() {
+        let rules = vec![StreamRule {
+            name: "marker".to_string(),
+            pattern: r"MARKER".to_string(),
+            reminder: "found marker".to_string(),
+            max_triggers: 1,
+            abort_stream: true,
+        }];
+        let mut engine = StreamRuleEngine::from_rules(rules);
+
+        // 先填充大量无匹配内容（超过 SCAN_OVERLAP）
+        let padding = "x".repeat(SCAN_OVERLAP + 1000);
+        assert!(engine.check(&padding).is_none());
+
+        // 在末尾追加 MARKER，应能检测到
+        let content = format!("{}MARKER", padding);
+        let result = engine.check(&content).unwrap();
+        assert_eq!(result.rule_name, "marker");
+        assert_eq!(result.matched_text, "MARKER");
+    }
+
+    /// 测试 UTF-8 字符边界对齐
+    ///
+    /// 当 scan_cursor - OVERLAP 落在多字节字符中间时，应正确回退到字符边界。
+    #[test]
+    fn test_utf8_char_boundary_alignment() {
+        let rules = vec![StreamRule {
+            name: "test".to_string(),
+            pattern: r"TARGET".to_string(),
+            reminder: "found".to_string(),
+            max_triggers: 1,
+            abort_stream: true,
+        }];
+        let mut engine = StreamRuleEngine::from_rules(rules);
+
+        // 中文内容（每个字符 3 字节），先填充使游标移动
+        let chinese_padding = "你好".repeat(500); // 3000 字节，超过 SCAN_OVERLAP
+        assert!(engine.check(&chinese_padding).is_none());
+
+        // 追加 ASCII 目标
+        let content = format!("{}TARGET", chinese_padding);
+        let result = engine.check(&content).unwrap();
+        assert_eq!(result.rule_name, "test");
+    }
+
+    /// 测试重置触发计数时也重置扫描游标
+    #[test]
+    fn test_reset_clears_scan_cursor() {
+        let rules = vec![StreamRule {
+            name: "once".to_string(),
+            pattern: r"X".to_string(),
+            reminder: "found X".to_string(),
+            max_triggers: 1,
+            abort_stream: true,
+        }];
+        let mut engine = StreamRuleEngine::from_rules(rules);
+
+        // 触发一次
+        let content1 = "prefix X suffix";
+        assert!(engine.check(content1).is_some());
+
+        // 同样内容不再触发（达到 max_triggers）
+        assert!(engine.check(content1).is_none());
+
+        // 重置后应能再次触发（游标也应重置）
+        engine.reset_trigger_counts();
+        assert!(engine.check(content1).is_some());
     }
 }

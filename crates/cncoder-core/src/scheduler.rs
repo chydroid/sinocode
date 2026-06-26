@@ -124,6 +124,9 @@ fn parse_cron_field(field: &str, min: u32, max: u32) -> Result<CronField, String
         let step: u32 = parts[1]
             .parse()
             .map_err(|_| "无效的步长".to_string())?;
+        if step == 0 {
+            return Err("步长不能为 0".to_string());
+        }
         let start = if parts[0] == "*" {
             min
         } else {
@@ -233,12 +236,14 @@ pub fn parse_interval(s: &str) -> Result<Duration, String> {
 pub struct TaskScheduler {
     /// 已注册的任务
     tasks: Vec<ScheduledTask>,
+    /// 自增计数器，用于生成唯一任务 ID（不随删除回退）
+    next_task_seq: u64,
 }
 
 impl TaskScheduler {
     /// 创建新的任务调度器
     pub fn new() -> Self {
-        Self { tasks: Vec::new() }
+        Self { tasks: Vec::new(), next_task_seq: 0 }
     }
 
     /// 添加 cron 任务
@@ -250,7 +255,8 @@ impl TaskScheduler {
         args: Option<String>,
     ) -> Result<String, String> {
         let schedule = parse_cron(expression)?;
-        let id = format!("cron_{}", self.tasks.len() + 1);
+        self.next_task_seq += 1;
+        let id = format!("cron_{}", self.next_task_seq);
         let now = Utc::now();
         let next_run = schedule.next_run_after(&now);
 
@@ -281,7 +287,8 @@ impl TaskScheduler {
         args: Option<String>,
     ) -> Result<String, String> {
         let duration = parse_interval(interval)?;
-        let id = format!("interval_{}", self.tasks.len() + 1);
+        self.next_task_seq += 1;
+        let id = format!("interval_{}", self.next_task_seq);
         let now = Utc::now();
         let next_run =
             now + chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::seconds(300));

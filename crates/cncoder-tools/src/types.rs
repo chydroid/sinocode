@@ -778,6 +778,10 @@ pub struct ToolContext {
     /// 权限规则（allow/deny/ask），对标 Claude Code 权限系统
     #[serde(default)]
     pub permission_rules: PermissionRules,
+
+    /// 受保护文件列表（相对于工作目录），禁止 AI 读写
+    #[serde(default)]
+    pub protected_files: Vec<String>,
 }
 
 impl Default for ToolContext {
@@ -796,6 +800,13 @@ impl Default for ToolContext {
             allowed_commands: None,
             tool_timeouts: HashMap::new(),
             permission_rules: PermissionRules::default(),
+            protected_files: vec![
+                ".env".to_string(),
+                ".env.local".to_string(),
+                ".git/config".to_string(),
+                ".ssh/".to_string(),
+                ".aws/".to_string(),
+            ],
         }
     }
 }

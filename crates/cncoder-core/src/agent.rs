@@ -1070,7 +1070,7 @@ impl AgentLoop {
                 waiting_for_user: true,
                 consecutive_compactions: 0,
                 recent_tool_signatures: Vec::new(),
-                loop_detection_threshold: 0,
+                loop_detection_threshold: 3,
                 failed_approaches: Vec::new(),
                 loop_detection_count: 0,
                 consecutive_timeouts: 0,
@@ -1113,6 +1113,11 @@ impl AgentLoop {
     /// 获取当前状态
     pub fn state(&self) -> AgentState {
         self.state.state
+    }
+
+    /// 获取最近一次推理使用的模型名称
+    pub fn last_inference_model(&self) -> Option<&str> {
+        self.last_inference_model.as_deref()
     }
 
     /// 获取完整的 AgentLoopState（用于持久化）
@@ -1613,7 +1618,7 @@ impl AgentLoop {
             request = request.with_stream(true);
 
             // 执行推理（带超时保护）
-            let inference_timeout = std::time::Duration::from_secs(self.config.inference_timeout_secs.max(600));
+            let inference_timeout = std::time::Duration::from_secs(self.config.inference_timeout_secs);
             let infer_result = tokio::time::timeout(
                 inference_timeout,
                 self.infer_stream(request),
@@ -1826,6 +1831,8 @@ impl AgentLoop {
                 }
                 Err(e) => {
                     warn!("流式响应块错误: {}", e);
+                    // 网络错误或连接中断时中断流
+                    break;
                 }
             }
         }
@@ -2949,9 +2956,9 @@ impl AgentLoop {
                 self.extended_thinking.budget_tokens, self.extended_thinking.effort_level);
         }
 
-        // 尝试流式推理（使用配置的超时时间，最少 600 秒）
+        // 尝试流式推理（使用配置的超时时间）
         let inference_timeout = std::time::Duration::from_secs(
-            self.config.inference_timeout_secs.max(600),
+            self.config.inference_timeout_secs,
         );
         let response_result = tokio::time::timeout(
             inference_timeout,
@@ -4220,7 +4227,13 @@ impl AgentLoop {
                 }
                 Err(e) => {
                     warn!("流式响应块错误: {}", e);
-                    // 继续处理后续块，不中断
+                    // 网络错误或连接中断时中断流，避免残留的不完整 tool_call 被执行
+                    if content.is_empty() && tool_calls_map.is_empty() {
+                        return Err(CoreError::ModelError(format!(
+                            "流式响应在收到任何数据前失败: {}", e
+                        )));
+                    }
+                    break;
                 }
             }
         }
@@ -4381,6 +4394,10 @@ impl AgentLoop {
     /// 对瞬时错误（网络错误、速率限制、超时）自动重试，最多 3 次。
     /// 使用指数退避：500ms → 1000ms → 2000ms。
     /// 持久错误（文件不存在、权限拒绝、参数无效）不重试，直接返回。
+    ///
+    /// **幂等性保护**：仅对只读工具（read_file、search_files、search_content、list_* 等）
+    /// 进行重试。对有副作用的工具（write_file、edit_file、delete_file、bash、run_command
+    /// 以及所有 MCP 工具）不重试，避免超时后重复执行导致数据损坏或副作用翻倍。
     async fn execute_tool_with_retry(
         &self,
         tool_name: &str,
@@ -4388,6 +4405,14 @@ impl AgentLoop {
     ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
         const MAX_RETRIES: usize = 3;
         const BASE_DELAY_MS: u64 = 500;
+
+        // 幂等性检查：非幂等工具不重试
+        // 依据：超时或网络错误时，工具可能已部分执行（如文件已写入、命令已运行），
+        // 重试会重复副作用，可能导致数据损坏（如 edit_file 二次应用 hunk 失败）或
+        // 命令重复执行（如 git push 重复推送、apt install 重复安装）。
+        if !Self::is_tool_idempotent(tool_name) {
+            return self.executor.execute(tool_name, args).await;
+        }
 
         let mut last_result = self.executor.execute(tool_name, args).await;
 
@@ -4435,6 +4460,42 @@ impl AgentLoop {
         }
 
         last_result
+    }
+
+    /// 判断工具是否幂等（可安全重试）
+    ///
+    /// 只读工具无副作用，可安全重试。
+    /// 写入/删除/命令执行工具有副作用，超时后可能已部分执行，重试不安全。
+    /// MCP 工具（`mcp__` 前缀）副作用未知，保守起见不重试。
+    fn is_tool_idempotent(tool_name: &str) -> bool {
+        match tool_name {
+            // 只读文件工具：幂等
+            "read_file" | "view" | "view_file" => true,
+            // 只读搜索工具：幂等
+            "search_files" | "search_content" | "grep" | "find" | "glob" => true,
+            // 只读列表工具：幂等
+            "list_files" | "list_dir" | "ls" | "file_tree" => true,
+            // URI 解析（只读）：幂等
+            "resolve_uri" | "view_uri" => true,
+            // 工具搜索（只读）：幂等
+            "tool_search" | "search_tools" => true,
+            // 会话/状态查询（只读）：幂等
+            "session_list" | "session_info" | "get_session" => true,
+            // 有副作用的工具：非幂等
+            "write_file" | "create_file" | "edit_file" | "delete_file"
+            | "remove_file" | "move_file" | "rename_file" | "copy_file"
+            | "hash_edit" | "hashline_edit" | "patch" | "apply_patch" => false,
+            // 命令执行：非幂等（命令可能已部分执行）
+            "bash" | "run_command" | "shell" | "exec" => false,
+            // 子代理/任务：非幂等（可能已产生副作用）
+            "task" | "subagent" => false,
+            // 检查点/回滚：非幂等
+            "checkpoint" | "rollback" | "restore" => false,
+            // MCP 工具：副作用未知，保守不重试
+            _ if tool_name.starts_with("mcp__") => false,
+            // 未知工具：保守不重试
+            _ => false,
+        }
     }
 
     /// 执行 MCP 工具调用
@@ -5817,5 +5878,38 @@ mod tests {
         assert_eq!(data.id, "test-id");
         // agent_loop_state 应为 None（向后兼容）
         assert!(data.agent_loop_state.is_none());
+    }
+
+    /// 测试工具幂等性判断
+    ///
+    /// 验证只读工具被正确标记为幂等（可安全重试），
+    /// 有副作用的工具被标记为非幂等（不应重试）。
+    #[test]
+    fn test_is_tool_idempotent() {
+        // 只读工具：幂等
+        assert!(AgentLoop::is_tool_idempotent("read_file"));
+        assert!(AgentLoop::is_tool_idempotent("view"));
+        assert!(AgentLoop::is_tool_idempotent("search_files"));
+        assert!(AgentLoop::is_tool_idempotent("search_content"));
+        assert!(AgentLoop::is_tool_idempotent("grep"));
+        assert!(AgentLoop::is_tool_idempotent("glob"));
+        assert!(AgentLoop::is_tool_idempotent("list_files"));
+        assert!(AgentLoop::is_tool_idempotent("resolve_uri"));
+
+        // 有副作用的工具：非幂等
+        assert!(!AgentLoop::is_tool_idempotent("write_file"));
+        assert!(!AgentLoop::is_tool_idempotent("edit_file"));
+        assert!(!AgentLoop::is_tool_idempotent("delete_file"));
+        assert!(!AgentLoop::is_tool_idempotent("hash_edit"));
+        assert!(!AgentLoop::is_tool_idempotent("patch"));
+        assert!(!AgentLoop::is_tool_idempotent("bash"));
+        assert!(!AgentLoop::is_tool_idempotent("run_command"));
+        assert!(!AgentLoop::is_tool_idempotent("task"));
+
+        // MCP 工具：非幂等（副作用未知）
+        assert!(!AgentLoop::is_tool_idempotent("mcp__server__tool"));
+
+        // 未知工具：保守不重试
+        assert!(!AgentLoop::is_tool_idempotent("unknown_tool"));
     }
 }

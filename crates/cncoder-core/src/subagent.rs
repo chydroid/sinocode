@@ -471,6 +471,7 @@ impl SubagentManager {
 
         // 收集所有结果
         let mut results = Vec::with_capacity(total);
+        let mut join_error_count = 0usize;
         while let Some(join_result) = join_set.join_next().await {
             match join_result {
                 Ok(Ok(result)) => results.push(result),
@@ -489,12 +490,14 @@ impl SubagentManager {
                     });
                 }
                 Err(e) => {
+                    join_error_count += 1;
                     error!("子代理任务 join 失败: {}", e);
-                    // 清理可能残留的活跃子代理（panic 或取消时状态未更新）
-                    {
-                        let mut agents = self.active_agents.write().await;
-                        agents.retain(|a| a.status == SubagentStatus::Running);
-                    }
+                    // 注意：不在此处清理 active_agents。
+                    // 旧实现 `agents.retain(|a| a.status == SubagentStatus::Running)`
+                    // 会保留 Running 状态的僵尸代理（panic 导致 execute() 的清理逻辑未执行），
+                    // 反而移除已完成的代理——逻辑完全反了。
+                    // 正确的清理在 while 循环结束后进行（此时所有任务已结束，
+                    // 仍标记为 Running 的必然是僵尸）。
                     results.push(SubagentResult {
                         id: uuid::Uuid::new_v4().to_string(),
                         name: "unknown".to_string(),
@@ -508,6 +511,28 @@ impl SubagentManager {
                     });
                 }
             }
+        }
+
+        // 最终清理：JoinSet 已完全排空，任何仍标记为 Running 的代理都是僵尸
+        // （panic 或取消导致 execute() 内部的状态更新未执行）。
+        // 将它们标记为 Failed 并从列表中移除，防止 active_agents 列表无限增长。
+        if join_error_count > 0 {
+            let mut agents = self.active_agents.write().await;
+            let mut zombie_count = 0usize;
+            for agent in agents.iter_mut() {
+                if agent.status == SubagentStatus::Running {
+                    agent.status = SubagentStatus::Failed;
+                    zombie_count += 1;
+                }
+            }
+            if zombie_count > 0 {
+                warn!(
+                    "清理 {} 个僵尸子代理（join 错误: {} 个，僵尸: {} 个）",
+                    zombie_count, join_error_count, zombie_count
+                );
+            }
+            // 移除所有非 Running 代理（Completed/Failed/Cancelled）
+            agents.retain(|a| a.status == SubagentStatus::Running);
         }
 
         info!("并行子代理执行完成，共 {} 个结果", results.len());

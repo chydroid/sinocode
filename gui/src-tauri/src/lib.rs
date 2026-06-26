@@ -443,8 +443,7 @@ impl AppState {
                 Some(config.general.allowed_commands.clone())
             },
             tool_timeouts: Default::default(),
-            permission_rules: Default::default(),
-        };
+            permission_rules: Default::default(),            protected_files: Default::default(),        };
 
         // 创建共享的 MCP 客户端列表（与 ToolExecutor/AgentLoop 共用同一 Arc）
         let mcp_clients: Arc<Mutex<Vec<McpClient>>> = Arc::new(Mutex::new(Vec::new()));
@@ -627,6 +626,7 @@ async fn send_message(
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            model: None,
         };
         if let Err(e) = state.session_store.save_data(&session_data).await {
             tracing::warn!("增量保存会话失败（用户消息阶段）: {}", e);
@@ -993,6 +993,7 @@ async fn send_message(
                     events: if events_snapshot.is_empty() { None } else { Some(events_snapshot) },
                     parent_session_id: None,
                     agent_loop_state: None,
+                    model: None,
                 };
                 if let Err(e) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存会话失败: {}", e);
@@ -1023,6 +1024,7 @@ async fn send_message(
                     events: if events_snapshot.is_empty() { None } else { Some(events_snapshot) },
                     parent_session_id: None,
                     agent_loop_state: None,
+                    model: None,
                 };
                 if let Err(save_err) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存失败会话失败: {}", save_err);

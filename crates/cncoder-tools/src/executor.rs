@@ -1394,6 +1394,25 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
         )));
     }
 
+    // 检查受保护文件列表（防止 AI 读取 .env、.ssh 等敏感文件）
+    let relative_to_root = full_path
+        .strip_prefix(&root_normalized)
+        .unwrap_or(&full_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    for protected in &context.protected_files {
+        let protected_normalized = protected.replace('\\', "/");
+        let protected_trimmed = protected_normalized.trim_end_matches('/');
+        if relative_to_root == protected_trimmed
+            || relative_to_root.starts_with(&format!("{}/", protected_trimmed))
+        {
+            return Err(ToolError::PermissionDenied(format!(
+                "访问受保护文件被拒绝: {}",
+                file_path
+            )));
+        }
+    }
+
     Ok(full_path)
 }
 
@@ -1539,13 +1558,17 @@ fn should_skip_path(path: &Path) -> bool {
 ///
 /// 优先使用系统安装的 rg 进行搜索，性能远超逐文件读取匹配。
 fn has_ripgrep() -> bool {
-    std::process::Command::new("rg")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    use std::sync::OnceLock;
+    static RIPGREP_AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *RIPGREP_AVAILABLE.get_or_init(|| {
+        std::process::Command::new("rg")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
 }
 
 // =============================================================================
@@ -1980,13 +2003,12 @@ async fn execute_search_files(
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
 
-    // 构建完整的 glob 模式路径
-    let full_pattern = if pattern.starts_with('/') || pattern.starts_with('\\') {
-        pattern.to_string()
+    // 构建完整的 glob 模式路径（glob crate 内部使用 / 分隔，不依赖平台）
+    let full_pattern = if Path::new(&pattern).is_absolute() {
+        pattern.replace('\\', "/")
     } else {
-        let dir_str = search_dir.to_string_lossy();
-        // 处理路径分隔符，确保 Windows 兼容
-        format!("{}{}{}", dir_str, std::path::MAIN_SEPARATOR, pattern)
+        let dir_str = search_dir.to_string_lossy().replace('\\', "/");
+        format!("{}/{}", dir_str, pattern)
     };
 
     // 使用 glob crate 搜索
@@ -2111,11 +2133,11 @@ async fn execute_search_content_fallback(
     let file_glob = get_optional_string_arg(args, "glob").unwrap_or("**/*");
 
     // 构建 glob 模式用于筛选文件
-    let full_glob = if file_glob.starts_with('/') || file_glob.starts_with('\\') {
-        file_glob.to_string()
+    let full_glob = if Path::new(file_glob).is_absolute() {
+        file_glob.replace('\\', "/")
     } else {
-        let dir_str = search_dir.to_string_lossy();
-        format!("{}{}{}", dir_str, std::path::MAIN_SEPARATOR, file_glob)
+        let dir_str = search_dir.to_string_lossy().replace('\\', "/");
+        format!("{}/{}", dir_str, file_glob)
     };
 
     let mut results = Vec::new();
@@ -3262,11 +3284,16 @@ async fn execute_file_index(
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
 
-    // 提取函数/结构定义
-    let rust_re = regex::Regex::new(r"^(?:pub\s+)?(?:fn|struct|enum|trait|impl|type)\s+(\w+)").unwrap();
-    let python_re = regex::Regex::new(r"^def\s+(\w+)").unwrap();
-    let js_re = regex::Regex::new(r"^(?:export\s+)?(?:function|class)\s+(\w+)").unwrap();
-    let const_re = regex::Regex::new(r"^const\s+(\w+)\s*=").unwrap();
+    // 提取函数/结构定义（正则预编译缓存，避免每次调用重复编译）
+    use std::sync::OnceLock;
+    static RUST_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static PYTHON_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static JS_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static CONST_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let rust_re = RUST_RE.get_or_init(|| regex::Regex::new(r"^(?:pub\s+)?(?:fn|struct|enum|trait|impl|type)\s+(\w+)").unwrap());
+    let python_re = PYTHON_RE.get_or_init(|| regex::Regex::new(r"^def\s+(\w+)").unwrap());
+    let js_re = JS_RE.get_or_init(|| regex::Regex::new(r"^(?:export\s+)?(?:function|class)\s+(\w+)").unwrap());
+    let const_re = CONST_RE.get_or_init(|| regex::Regex::new(r"^const\s+(\w+)\s*=").unwrap());
 
     let mut symbols = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -3575,11 +3602,11 @@ async fn execute_grep_fallback(
     let file_glob = get_optional_string_arg(args, "file_pattern").unwrap_or("**/*");
 
     // 构建 glob 模式
-    let full_glob = if file_glob.starts_with('/') || file_glob.starts_with('\\') {
-        file_glob.to_string()
+    let full_glob = if Path::new(file_glob).is_absolute() {
+        file_glob.replace('\\', "/")
     } else {
-        let dir_str = search_dir.to_string_lossy();
-        format!("{}{}{}", dir_str, std::path::MAIN_SEPARATOR, file_glob)
+        let dir_str = search_dir.to_string_lossy().replace('\\', "/");
+        format!("{}/{}", dir_str, file_glob)
     };
 
     let mut results = Vec::new();
@@ -3675,9 +3702,8 @@ async fn execute_symbol_search(
     })?;
 
     let full_glob = format!(
-        "{}{}**/*",
-        search_dir.to_string_lossy(),
-        std::path::MAIN_SEPARATOR
+        "{}/**/*",
+        search_dir.to_string_lossy().replace('\\', "/")
     );
 
     let mut results = Vec::new();
@@ -4436,8 +4462,7 @@ mod tests {
             output_callback: None,
             allowed_commands: None,
             tool_timeouts: Default::default(),
-            permission_rules: Default::default(),
-        }
+            permission_rules: Default::default(),            protected_files: Default::default(),        }
     }
 
     #[tokio::test]

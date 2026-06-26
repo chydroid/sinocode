@@ -48,7 +48,7 @@ impl Default for McpServerRunConfig {
                     .to_string_lossy()
                     .to_string(),
                 plan_mode: false,
-                skip_approval: true, // MCP Server 模式自动批准
+                skip_approval: false, // 安全默认：不自动批准，要求用户确认
                 timeout_ms: 30_000,
                 max_file_read_size: 10 * 1024 * 1024,
                 command_timeout_secs: 120,
@@ -59,6 +59,7 @@ impl Default for McpServerRunConfig {
                 allowed_commands: None,
                 tool_timeouts: Default::default(),
                 permission_rules: Default::default(),
+                protected_files: Default::default(),
             },
         }
     }
@@ -432,7 +433,8 @@ mod tests {
         let config = McpServerRunConfig::default();
         assert_eq!(config.name, "cncoder");
         assert!(!config.version.is_empty());
-        assert!(config.tool_context.skip_approval);
+        // 安全默认：skip_approval 必须为 false，要求用户确认敏感操作
+        assert!(!config.tool_context.skip_approval);
     }
 
     #[test]

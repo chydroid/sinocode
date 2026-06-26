@@ -8,11 +8,15 @@
 //   macOS:   sandbox-exec (Seatbelt) - 策略文件隔离
 //   Windows: 降级为进程级限制（超时控制）
 //
-// 当 OS 沙箱不可用时，自动降级为直接执行。
+// 当 OS 沙箱不可用时：
+//   - strict_mode=false（默认）：自动降级为直接执行，记录 warn 日志
+//   - strict_mode=true：拒绝执行，返回错误，防止在无隔离环境下运行不可信代码
 // =============================================================================
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use tracing::warn;
 use tracing::info;
 
 // =============================================================================
@@ -43,6 +47,13 @@ pub struct OsSandboxConfig {
     pub memory_limit_mb: Option<u32>,
     /// CPU 时间限制（秒）
     pub cpu_time_limit_secs: Option<u32>,
+    /// 严格模式：沙箱不可用时拒绝执行而非静默降级
+    ///
+    /// 安全考量：当 `enabled=true` 但平台不支持沙箱（如 bwrap 缺失）时，
+    /// - `strict_mode=false`（默认）：静默降级为直接执行，记录 warn 日志
+    /// - `strict_mode=true`：返回错误，拒绝执行，防止在无隔离环境下运行不可信代码
+    #[serde(default)]
+    pub strict_mode: bool,
 }
 
 impl Default for OsSandboxConfig {
@@ -55,6 +66,7 @@ impl Default for OsSandboxConfig {
             network: NetworkPolicy::Disabled,
             memory_limit_mb: None,
             cpu_time_limit_secs: None,
+            strict_mode: false,
         }
     }
 }
@@ -169,7 +181,13 @@ async fn execute_with_bubblewrap(
 ) -> Result<SandboxOutput, OsSandboxError> {
     // 检查 bwrap 是否可用
     if which::which("bwrap").is_err() {
-        warn!("bwrap 不可用，降级为直接执行");
+        if config.strict_mode {
+            // 严格模式：沙箱不可用时拒绝执行，防止在无隔离环境下运行不可信代码
+            return Err(OsSandboxError::ConfigError(
+                "bwrap 不可用且 strict_mode=true，拒绝在无沙箱环境下执行命令".to_string(),
+            ));
+        }
+        warn!("bwrap 不可用，降级为直接执行（strict_mode=false）");
         return execute_directly(command, args, working_dir).await;
     }
 
@@ -445,6 +463,7 @@ mod tests {
             network: NetworkPolicy::AllowedHosts(vec!["api.openai.com".to_string()]),
             memory_limit_mb: Some(512),
             cpu_time_limit_secs: Some(30),
+            strict_mode: false,
         };
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("enabled"));

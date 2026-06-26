@@ -186,7 +186,11 @@ impl ToolRegistry {
             &registered_name,
             tool.description.clone(),
             ToolCategory::Mcp,
-            RiskLevel::Low, // MCP 工具默认低风险
+            // 安全：MCP 工具来自外部进程，副作用未知，
+            // 默认标记为 High 风险确保始终需要用户审批，
+            // 即使 auto_approve_low_risk=true 也不会自动执行。
+            // 用户可通过 trusted_tools 机制显式信任特定 MCP 工具。
+            RiskLevel::High,
         )
         .with_parameters(tool.input_schema.clone())
         .with_parallelizable(true); // MCP 工具默认可并发

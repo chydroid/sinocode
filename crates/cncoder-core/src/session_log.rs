@@ -12,8 +12,9 @@
 use chrono::Utc;
 use cncoder_models::types::{ChatMessage, FunctionCall, ToolCall};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tracing::warn;
 
 // =============================================================================
@@ -121,15 +122,28 @@ impl From<ToolCallSnapshot> for ToolCall {
 /// 负责日志文件的追加写入和重放恢复。
 /// 日志文件采用 JSONL 格式（每行一个 JSON 对象），
 /// 追加写入时只需在文件末尾添加一行，无需重写整个文件。
+///
+/// 性能优化：持有持久的 `BufWriter<File>` 句柄，避免每条日志
+/// 都执行 open/write/flush/close 系统调用循环。
 pub struct SessionLog {
-    /// 日志文件路径
+    /// 日志文件路径（用于 replay 和 compact_log）
     path: PathBuf,
+    /// 持久化的缓冲写入器（线程安全）
+    ///
+    /// 使用 `Mutex` 保护以支持从多个异步任务安全追加。
+    /// `BufWriter` 减少 write 系统调用次数；每次 `append` 后调用 `flush`
+    /// 以保证日志的持久性（崩溃后不丢失已写入的条目）。
+    ///
+    /// 使用 `Option` 以便 `compact_log` 能临时 `take()` 走写入器，
+    /// 在文件被重写后再重新打开——避免在 Windows 上无法重命名
+    /// 仍被打开的文件。
+    writer: Mutex<Option<BufWriter<std::fs::File>>>,
 }
 
 impl SessionLog {
     /// 创建或打开会话日志
     ///
-    /// 如果日志文件不存在，会在首次追加写入时自动创建。
+    /// 打开（或创建）日志文件并持有持久句柄，避免后续每次追加都重新打开文件。
     /// 确保日志文件的父目录存在。
     pub fn open(path: &Path) -> Result<Self, String> {
         // 确保目录存在
@@ -138,8 +152,16 @@ impl SessionLog {
                 .map_err(|e| format!("创建日志目录失败: {}", e))?;
         }
 
+        // 一次性打开文件，后续 append 复用此句柄
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| format!("打开日志文件失败: {}", e))?;
+
         Ok(Self {
             path: path.to_path_buf(),
+            writer: Mutex::new(Some(BufWriter::new(file))),
         })
     }
 
@@ -147,22 +169,25 @@ impl SessionLog {
     ///
     /// 将条目序列化为 JSON 并追加到日志文件末尾。
     /// 每次追加后立即 flush，确保数据落盘。
+    ///
+    /// 性能：复用持久 `BufWriter<File>` 句柄，避免每条日志的 open/close 开销。
     pub fn append(&self, entry: &LogEntry) -> Result<(), String> {
         let mut line = serde_json::to_string(entry)
             .map_err(|e| format!("序列化日志条目失败: {}", e))?;
         line.push('\n');
 
-        // 追加写入
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| format!("打开日志文件失败: {}", e))?;
+        // 锁定持久写入器
+        let mut guard = self.writer.lock().map_err(|e| format!("日志锁中毒: {}", e))?;
+        let writer = guard.as_mut().ok_or_else(|| {
+            "日志写入器不可用（可能在 compact_log 期间）".to_string()
+        })?;
 
-        file.write_all(line.as_bytes())
+        writer
+            .write_all(line.as_bytes())
             .map_err(|e| format!("写入日志失败: {}", e))?;
 
-        file.flush()
+        writer
+            .flush()
             .map_err(|e| format!("刷新日志失败: {}", e))?;
 
         Ok(())
@@ -249,6 +274,9 @@ impl SessionLog {
     /// 当日志条目数量超过阈值时，保留最近的条目，
     /// 将旧条目合并为一条 Compaction 摘要。
     /// 压缩后使用原子写入替换原日志文件。
+    ///
+    /// 注意：压缩会重写整个文件，因此需要先 flush 并丢弃旧的写入器，
+    /// 重写文件后再打开新的写入器，避免句柄指向被替换的旧 inode。
     pub fn compact_log(&self) -> Result<(), String> {
         let entries = self.replay()?;
         if entries.len() < 50 {
@@ -275,6 +303,16 @@ impl SessionLog {
             .map(|s| s + "\n")
             .collect();
 
+        // 锁定写入器并 take() 走，确保压缩前的数据已落盘且文件句柄被释放。
+        // 这一步是必须的：在 Windows 上，若文件仍被打开，rename 会失败。
+        {
+            let mut guard = self.writer.lock().map_err(|e| format!("日志锁中毒: {}", e))?;
+            if let Some(mut writer) = guard.take() {
+                writer.flush().map_err(|e| format!("压缩前 flush 失败: {}", e))?;
+                // writer 在此 drop，关闭文件句柄
+            }
+        }
+
         // 使用临时文件 + rename 实现原子写入
         let temp_path = self.path.with_extension("compact_tmp");
         std::fs::write(&temp_path, &content)
@@ -288,6 +326,17 @@ impl SessionLog {
                 let _ = std::fs::remove_file(&temp_path);
                 format!("重命名压缩日志失败: {}", e)
             })?;
+
+        // 重新打开文件，恢复持久写入器
+        {
+            let mut guard = self.writer.lock().map_err(|e| format!("日志锁中毒: {}", e))?;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .map_err(|e| format!("压缩后重新打开日志失败: {}", e))?;
+            *guard = Some(BufWriter::new(file));
+        }
 
         Ok(())
     }

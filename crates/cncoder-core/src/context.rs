@@ -24,6 +24,7 @@ use cncoder_models::types::{ChatMessage, MessageContent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tracing::{debug, info, warn};
 
 // =============================================================================
@@ -781,54 +782,88 @@ impl PromptBuilder {
     /// 检测项目技术栈
     ///
     /// 通过检查项目根目录中的配置文件来识别语言、框架和构建工具。
+    /// 结果按项目路径缓存，避免每次构建提示时重复执行 20+ 次 stat 系统调用。
     pub fn detect_project_context(project_dir: &Path) -> String {
+        use std::sync::OnceLock;
+        use std::collections::HashMap;
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+        // 检查缓存
+        if let Ok(cache) = cache.lock() {
+            if let Some(cached) = cache.get(project_dir) {
+                return cached.clone();
+            }
+        }
+
+        let context = Self::detect_project_context_uncached(project_dir);
+
+        // 更新缓存
+        if let Ok(mut cache) = cache.lock() {
+            cache.insert(project_dir.to_path_buf(), context.clone());
+        }
+
+        context
+    }
+
+    /// 检测项目技术栈（无缓存版本）
+    fn detect_project_context_uncached(project_dir: &Path) -> String {
+        // 一次性读取目录内容，避免多次 stat 系统调用
+        let entries: std::collections::HashSet<String> = std::fs::read_dir(project_dir)
+            .map(|dir| {
+                dir.filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().to_string_lossy().into_owned().into())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut context = String::new();
 
         // 检测语言和包管理器
-        if project_dir.join("Cargo.toml").exists() {
+        if entries.contains("Cargo.toml") {
             context.push_str("- 语言: Rust (Cargo)\n");
         }
-        if project_dir.join("package.json").exists() {
+        if entries.contains("package.json") {
             context.push_str("- 语言: JavaScript/TypeScript (Node.js)\n");
         }
-        if project_dir.join("pyproject.toml").exists() || project_dir.join("setup.py").exists() {
+        if entries.contains("pyproject.toml") || entries.contains("setup.py") {
             context.push_str("- 语言: Python\n");
         }
-        if project_dir.join("go.mod").exists() {
+        if entries.contains("go.mod") {
             context.push_str("- 语言: Go\n");
         }
-        if project_dir.join("pom.xml").exists() {
+        if entries.contains("pom.xml") {
             context.push_str("- 语言: Java (Maven)\n");
         }
-        if project_dir.join("build.gradle").exists() || project_dir.join("build.gradle.kts").exists() {
+        if entries.contains("build.gradle") || entries.contains("build.gradle.kts") {
             context.push_str("- 语言: Java/Kotlin (Gradle)\n");
         }
-        if project_dir.join("CMakeLists.txt").exists() {
+        if entries.contains("CMakeLists.txt") {
             context.push_str("- 语言: C/C++ (CMake)\n");
         }
 
         // 检测框架
-        if project_dir.join("next.config.js").exists() || project_dir.join("next.config.ts").exists() {
+        if entries.contains("next.config.js") || entries.contains("next.config.ts") {
             context.push_str("- 框架: Next.js\n");
         }
-        if project_dir.join("vue.config.js").exists() {
+        if entries.contains("vue.config.js") {
             context.push_str("- 框架: Vue.js\n");
         }
-        if project_dir.join("angular.json").exists() {
+        if entries.contains("angular.json") {
             context.push_str("- 框架: Angular\n");
         }
-        if project_dir.join("nuxt.config.js").exists() || project_dir.join("nuxt.config.ts").exists() {
+        if entries.contains("nuxt.config.js") || entries.contains("nuxt.config.ts") {
             context.push_str("- 框架: Nuxt.js\n");
         }
 
         // 检测构建工具
-        if project_dir.join("Makefile").exists() {
+        if entries.contains("Makefile") {
             context.push_str("- 构建: Make\n");
         }
-        if project_dir.join("Dockerfile").exists() {
+        if entries.contains("Dockerfile") {
             context.push_str("- 容器: Docker\n");
         }
-        if project_dir.join("docker-compose.yml").exists() || project_dir.join("docker-compose.yaml").exists() {
+        if entries.contains("docker-compose.yml") || entries.contains("docker-compose.yaml") {
             context.push_str("- 容器: Docker Compose\n");
         }
 

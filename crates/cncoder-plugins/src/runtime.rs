@@ -572,6 +572,10 @@ impl PluginRuntime {
     ///
     /// 如果命令有 handler（可执行脚本），执行它；
     /// 否则返回命令的帮助文本（handler 内容作为模板）
+    ///
+    /// 注意：函数内的 `return` 语句在 `#[cfg]` 条件编译块中是必需的，
+    /// 因为每个平台只有一个 cfg 块会被编译，`return` 用于从函数中提前退出。
+    #[allow(clippy::needless_return)]
     pub async fn execute_command(
         &self,
         name: &str,
@@ -587,44 +591,115 @@ impl PluginRuntime {
         // 如果 handler 以 shebang (#!) 开头或是一个可执行命令行，
         // 则尝试执行它
         if handler.starts_with("#!") || self.is_executable_command(handler) {
-            // 将参数拼接到命令中
-            let full_command = if args.is_empty() {
-                handler.to_string()
-            } else {
-                format!("{} {}", handler, args.join(" "))
-            };
-
-            debug!("执行斜杠命令: /{} -> {}", name, full_command);
-
-            #[cfg(target_os = "windows")]
-            let mut cmd = tokio::process::Command::new("cmd");
-            #[cfg(target_os = "windows")]
-            cmd.args(["/C", &full_command]);
+            // 安全修复：避免 shell 注入。
+            // 旧实现 `format!("{} {}", handler, args.join(" "))` 直接拼接用户参数到 shell 字符串，
+            // 攻击者可通过 `; rm -rf $HOME` 等参数执行任意命令。
+            //
+            // 新实现将 handler 作为脚本通过 `sh -c 'SCRIPT "$@"' sh arg1 arg2` 形式执行：
+            // - handler 内容作为单个脚本字符串传入（不经过 shell 二次解析）
+            // - 用户参数作为位置参数 `$@` 传入，由 shell 负责正确引用
+            // - 在 Windows 上使用 `cmd /C` 时仍需谨慎，但至少参数通过 %* 传递而非拼接
+            debug!("执行斜杠命令: /{} (参数: {} 个)", name, args.len());
 
             #[cfg(not(target_os = "windows"))]
-            let mut cmd = tokio::process::Command::new("sh");
-            #[cfg(not(target_os = "windows"))]
-            cmd.args(["-c", &full_command]);
+            {
+                // Unix: sh -c 'handler "$@"' sh arg1 arg2 ...
+                // 第一个 "sh" 作为 $0，后续参数作为 $1, $2, ... 传入
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.arg("-c").arg(handler).arg("sh");
+                for arg in args {
+                    cmd.arg(arg);
+                }
+                cmd.stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .current_dir(&self.project_root);
+                let output = cmd.output().await?;
 
-            let output = cmd
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .current_dir(&self.project_root)
-                .output()
-                .await?;
-
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                return Err(PluginError::Other(format!(
-                    "命令 /{} 执行失败: {}",
-                    name,
-                    stderr.trim()
-                )));
+                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                    return Err(PluginError::Other(format!(
+                        "命令 /{} 执行失败: {}",
+                        name,
+                        stderr.trim()
+                    )));
+                }
+                return Ok(stdout);
             }
 
-            Ok(stdout)
+            #[cfg(target_os = "windows")]
+            {
+                // Windows: 若 handler 是单个可执行程序（无空格、无特殊字符），
+                // 直接调用 Command::new(handler) 并 .args(args)，避免 cmd /C 注入。
+                // 否则降级到 cmd /C 但对参数进行 shell 转义。
+                let needs_shell = handler.contains(' ')
+                    || handler.contains('|')
+                    || handler.contains('&')
+                    || handler.contains('>')
+                    || handler.contains('<')
+                    || handler.contains('%');
+
+                if !needs_shell {
+                    // 安全路径：直接执行，参数作为独立 argv 传入
+                    let mut cmd = tokio::process::Command::new(handler);
+                    for arg in args {
+                        cmd.arg(arg);
+                    }
+                    cmd.stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .current_dir(&self.project_root);
+                    let output = cmd.output().await?;
+                    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                        return Err(PluginError::Other(format!(
+                            "命令 /{} 执行失败: {}",
+                            name,
+                            stderr.trim()
+                        )));
+                    }
+                    return Ok(stdout);
+                }
+
+                // 降级路径：handler 含 shell 元字符，必须通过 cmd /C 执行。
+                // 对每个参数进行 Windows 引号转义，防止参数被解析为命令分隔符。
+                let escape_win_arg = |a: &str| -> String {
+                    if a.is_empty() {
+                        return "\"\"".to_string();
+                    }
+                    if !a.chars().any(|c| c == ' ' || c == '\t' || c == '"'
+                        || c == '|' || c == '&' || c == ';' || c == '<' || c == '>'
+                        || c == '(' || c == ')' || c == '%' || c == '!')
+                    {
+                        return a.to_string();
+                    }
+                    // 双引号包裹，内部双引号转义为 \"
+                    let escaped = a.replace('"', "\\\"");
+                    format!("\"{}\"", escaped)
+                };
+                let escaped_args: Vec<String> = args.iter().map(|a| escape_win_arg(a)).collect();
+                let full_command = if escaped_args.is_empty() {
+                    handler.to_string()
+                } else {
+                    format!("{} {}", handler, escaped_args.join(" "))
+                };
+                let mut cmd = tokio::process::Command::new("cmd");
+                cmd.args(["/C", &full_command])
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .current_dir(&self.project_root);
+                let output = cmd.output().await?;
+                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                    return Err(PluginError::Other(format!(
+                        "命令 /{} 执行失败: {}",
+                        name,
+                        stderr.trim()
+                    )));
+                }
+                return Ok(stdout);
+            }
         } else {
             // handler 是模板/帮助文本，直接返回
             // 替换参数占位符

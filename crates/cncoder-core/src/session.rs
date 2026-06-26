@@ -559,6 +559,7 @@ impl Session {
             events: None,
             parent_session_id: self.parent_session_id.map(|id| id.to_string()),
             agent_loop_state: Some(self.agent_loop.loop_state()),
+            model: self.agent_loop.last_inference_model().map(|s| s.to_string()),
         }
     }
 }

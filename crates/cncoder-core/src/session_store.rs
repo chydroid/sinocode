@@ -86,6 +86,9 @@ pub struct SessionData {
     /// Agent Loop 运行时状态（用于会话恢复后保持连续超时计数等状态）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_loop_state: Option<AgentLoopState>,
+    /// 最近一次推理使用的模型名称
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 // =============================================================================
@@ -193,10 +196,10 @@ impl SessionStore {
         // 使用传入的 messages 覆盖（可能比 session 内部的更新）
         data.messages = messages.to_vec();
 
-        let json = serde_json::to_string_pretty(&data)?;
+        let json = serde_json::to_string(&data)?;
         let path = self.session_file_path(&session.id().to_string())?;
 
-        tokio::fs::write(&path, json).await?;
+        self.atomic_write(&path, json.as_bytes()).await?;
         debug!("会话已保存: {:?}", path);
 
         // 同步更新 SQLite 索引（失败仅记录日志，不影响主流程）
@@ -215,15 +218,25 @@ impl SessionStore {
     pub async fn save_data(&self, data: &SessionData) -> CoreResult<()> {
         self.ensure_dir().await?;
 
-        let json = serde_json::to_string_pretty(data)?;
+        let json = serde_json::to_string(data)?;
         let path = self.session_file_path(&data.id)?;
 
-        tokio::fs::write(&path, json).await?;
+        self.atomic_write(&path, json.as_bytes()).await?;
         debug!("会话数据已保存: {:?}", path);
 
         // 同步更新 SQLite 索引（失败仅记录日志，不影响主流程）
         self.upsert_index_from_data(data);
 
+        Ok(())
+    }
+
+    /// 原子写入文件：先写入同目录临时文件，再 rename 替换目标文件
+    ///
+    /// 防止进程在写入过程中崩溃导致文件损坏。rename 在同一文件系统上是原子的。
+    async fn atomic_write(&self, path: &std::path::Path, content: &[u8]) -> CoreResult<()> {
+        let tmp_path = path.with_extension("tmp");
+        tokio::fs::write(&tmp_path, content).await?;
+        tokio::fs::rename(&tmp_path, path).await?;
         Ok(())
     }
 
@@ -239,8 +252,7 @@ impl SessionStore {
                 created_at: data.created_at,
                 updated_at: data.updated_at,
                 status: data.status.clone(),
-                // SessionConfig 当前未直接存储模型名，与 extract_metadata 保持一致使用 "unknown"
-                model: "unknown".to_string(),
+                model: data.model.clone().unwrap_or_else(|| "unknown".to_string()),
                 message_count: data.messages.len(),
                 parent_session_id: data.parent_session_id.clone(),
             };
@@ -391,9 +403,10 @@ impl SessionStore {
             .map(|arr| arr.len())
             .unwrap_or(0);
 
-        // 从 config 中提取模型名称，如果没有则使用默认值
-        let model = value["config"]["agent_config"]["model"]
+        // 优先从 model 字段提取，回退到 config.agent_config.model
+        let model = value["model"]
             .as_str()
+            .or_else(|| value["config"]["agent_config"]["model"].as_str())
             .unwrap_or("unknown")
             .to_string();
 
@@ -730,6 +743,7 @@ mod tests {
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            model: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -758,6 +772,7 @@ mod tests {
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            model: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -791,6 +806,7 @@ mod tests {
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            model: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -816,6 +832,7 @@ mod tests {
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            model: None,
         };
 
         let json = SessionStore::export_json(&data).unwrap();
@@ -846,6 +863,7 @@ mod tests {
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            model: None,
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -877,6 +895,7 @@ mod tests {
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            model: None,
         };
 
         let json = serde_json::to_string(&data).unwrap();

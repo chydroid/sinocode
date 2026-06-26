@@ -487,7 +487,12 @@ impl ReplSession {
             let client_count = clients.len();
             if let Some(ref mut al) = self.agent_loop {
                 al.set_mcp_clients(clients).await;
-                println!("[MCP] 已启动 {} 个 MCP 服务器", client_count);
+                // 安全提示：MCP 服务器会作为子进程运行，可能执行任意代码。
+                // 所有 MCP 工具默认标记为 High 风险，需要用户审批才能执行。
+                println!(
+                    "[MCP] 已启动 {} 个 MCP 服务器（安全提示：MCP 工具需用户审批后执行）",
+                    client_count
+                );
             } else {
                 tracing::warn!("AgentLoop 未创建，MCP 客户端无法设置");
             }
@@ -2427,6 +2432,7 @@ fn create_executor(plan_mode: bool, project_dir: &str, custom_tools: &[CustomToo
         allowed_commands: None,
         tool_timeouts: Default::default(),
         permission_rules: Default::default(),
+        protected_files: Default::default(),
     };
     Arc::new(ToolExecutor::new(registry, context))
 }
@@ -2593,6 +2599,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                         events: None,
                         parent_session_id: None,
                         agent_loop_state: None,
+                        model: None,
                     };
                     match serde_json::to_string_pretty(&data) {
                         Ok(json) => {
@@ -3710,6 +3717,7 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
                     events: None,
                     parent_session_id: None,
                     agent_loop_state: None,
+                    model: None,
                 };
                 match store.save_data(&session_data).await {
                     Ok(_) => println!("[会话已自动保存，ID: {}]", session_id),

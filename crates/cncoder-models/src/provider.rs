@@ -349,6 +349,12 @@ const DEFAULT_MAX_RETRIES: u32 = 3;
 ///
 /// 对 429 限流和 5xx 服务器错误使用指数退避重试，
 /// 4xx 客户端错误（除 429 外）不重试。
+///
+/// 当服务器返回 `Retry-After` 头时（RFC 7231 §7.1.3），优先采用该值
+/// 而非指数退避，避免过快重试被 API 永久封禁。
+/// 支持两种格式：
+/// - 整数秒：`Retry-After: 120`
+/// - HTTP 日期：`Retry-After: Fri, 31 Dec 2023 23:59:59 GMT`
 async fn request_with_retry(
     _client: &reqwest::Client,
     request_builder: reqwest::RequestBuilder,
@@ -368,7 +374,14 @@ async fn request_with_retry(
                 }
                 // 429 限流或 5xx 服务器错误，重试
                 if status.as_u16() == 429 || status.is_server_error() {
-                    let delay = std::time::Duration::from_millis(1000 * 2u64.pow(attempt));
+                    // 优先解析 Retry-After 头
+                    let backoff_delay = parse_retry_after(response.headers())
+                        .unwrap_or_else(|| {
+                            // 降级为指数退避：1s, 2s, 4s, 8s
+                            std::time::Duration::from_millis(1000 * 2u64.pow(attempt))
+                        });
+                    // 上限 60 秒，防止服务器返回过大的值导致长时间阻塞
+                    let delay = backoff_delay.min(std::time::Duration::from_secs(60));
                     tracing::warn!(
                         "HTTP {} (重试 {}/{}, 等待 {:?})",
                         status, attempt, max_retries, delay
@@ -403,6 +416,158 @@ async fn request_with_retry(
         }
     }
     Err(last_error.unwrap_or_else(|| ModelError::RequestError("重试次数耗尽".to_string())))
+}
+
+/// 解析 `Retry-After` 响应头
+///
+/// 支持两种格式（RFC 7231 §7.1.3）：
+/// 1. 整数秒：`Retry-After: 120`
+/// 2. HTTP 日期：`Retry-After: Fri, 31 Dec 2023 23:59:59 GMT`
+///
+/// 返回 `None` 表示头部不存在或格式无效。
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?;
+    let s = value.to_str().ok()?.trim();
+
+    // 尝试解析为整数秒
+    if let Ok(secs) = s.parse::<u64>() {
+        return Some(std::time::Duration::from_secs(secs));
+    }
+
+    // 尝试解析为 HTTP 日期
+    // 格式示例：Fri, 31 Dec 2023 23:59:59 GMT
+    if let Some(http_date) = parse_http_date(s) {
+        let now = std::time::SystemTime::now();
+        if let Ok(duration) = http_date.duration_since(now) {
+            return Some(duration);
+        }
+    }
+
+    None
+}
+
+/// 简易 HTTP 日期解析器
+///
+/// 支持 RFC 1123 格式：`Fri, 31 Dec 2023 23:59:59 GMT`
+/// 不依赖外部日期库，避免引入额外依赖。
+fn parse_http_date(s: &str) -> Option<std::time::SystemTime> {
+    // 格式：Fri, 31 Dec 2023 23:59:59 GMT
+    // 拆分为：[weekday, day, month, year, time, timezone]
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+
+    let day: u32 = parts[1].parse().ok()?;
+    let month = match parts[2] {
+        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
+        "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8,
+        "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => return None,
+    };
+    let year: i32 = parts[3].parse().ok()?;
+
+    // 解析时间 HH:MM:SS
+    let time_parts: Vec<&str> = parts[4].split(':').collect();
+    if time_parts.len() != 3 {
+        return None;
+    }
+    let hour: u32 = time_parts[0].parse().ok()?;
+    let minute: u32 = time_parts[1].parse().ok()?;
+    let second: u32 = time_parts[2].parse().ok()?;
+
+    // 转换为 Unix 时间戳（假设 GMT）
+    days_from_civil(year, month, day)
+        .and_then(|days| {
+            let secs = days * 86400 + (hour as i64) * 3600 + (minute as i64) * 60 + second as i64;
+            if secs < 0 {
+                None
+            } else {
+                Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64))
+            }
+        })
+}
+
+/// 公历日期转天数（自 1970-01-01 起）
+///
+/// 使用 Howard Hinnant 的算法：http://howardhinnant.github.io/date_algorithms.html
+fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32; // [0, 399]
+    let m = month; // [1, 12]
+    let d = day; // [1, 31]
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let days = era as i64 * 146097 + doe as i64 - 719468;
+    Some(days)
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_retry_after_seconds() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("120"),
+        );
+        let delay = parse_retry_after(&headers).unwrap();
+        assert_eq!(delay, std::time::Duration::from_secs(120));
+    }
+
+    #[test]
+    fn test_parse_retry_after_missing() {
+        let headers = reqwest::header::HeaderMap::new();
+        assert!(parse_retry_after(&headers).is_none());
+    }
+
+    #[test]
+    fn test_parse_retry_after_invalid() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("not-a-number-or-date"),
+        );
+        assert!(parse_retry_after(&headers).is_none());
+    }
+
+    #[test]
+    fn test_parse_http_date_valid() {
+        // 1970-01-01 00:00:00 GMT = epoch
+        let result = parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT").unwrap();
+        assert_eq!(result, std::time::UNIX_EPOCH);
+
+        // 2024-01-01 00:00:00 GMT
+        let result = parse_http_date("Mon, 01 Jan 2024 00:00:00 GMT").unwrap();
+        let expected_secs = 1704067200u64; // 已验证的 Unix 时间戳
+        assert_eq!(
+            result,
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(expected_secs)
+        );
+    }
+
+    #[test]
+    fn test_parse_http_date_invalid() {
+        assert!(parse_http_date("invalid").is_none());
+        assert!(parse_http_date("Mon, 99 Xxx 2024 00:00:00 GMT").is_none());
+    }
+
+    #[test]
+    fn test_days_from_civil_epoch() {
+        // 1970-01-01 = day 0
+        assert_eq!(days_from_civil(1970, 1, 1), Some(0));
+        // 1970-01-02 = day 1
+        assert_eq!(days_from_civil(1970, 1, 2), Some(1));
+        // 2024-01-01
+        assert_eq!(days_from_civil(2024, 1, 1), Some(19723));
+    }
 }
 
 // =============================================================================
