@@ -10,6 +10,7 @@
 
 pub mod error;
 pub mod executor;
+pub mod hashline;
 pub mod mcp;
 pub mod mcp_server;
 pub mod partition;
@@ -17,6 +18,7 @@ pub mod patch;
 pub mod registry;
 pub mod tool_search;
 pub mod types;
+pub mod uri_resolver;
 pub mod worktree;
 
 // 重新导出核心类型

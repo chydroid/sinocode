@@ -398,8 +398,8 @@ impl SubagentManager {
                     "子代理 [{}] 完成，迭代 {} 次，耗时 {}ms",
                     id, iterations, duration_ms
                 );
-                Ok(SubagentResult {
-                    id,
+                let result = SubagentResult {
+                    id: id.clone(),
                     name: config.name,
                     agent_type: config.agent_type,
                     output,
@@ -408,7 +408,12 @@ impl SubagentManager {
                     success: true,
                     error: None,
                     duration_ms,
-                })
+                };
+                // 注册到 URI 解析器，支持 agent://<id> 读取
+                if let Ok(json_val) = serde_json::to_value(&result) {
+                    cncoder_tools::uri_resolver::register_agent_result_async(&id, json_val).await;
+                }
+                Ok(result)
             }
             Err(e) => {
                 error!("子代理 [{}] 执行失败: {}", id, e);
@@ -590,6 +595,26 @@ impl SubagentManager {
                 max_iterations: 20,
                 max_tokens: 100_000,
                 allowed_tools: None,
+                model_selection: ModelSelectionStrategy::default(),
+                execution_mode: SubagentExecutionMode::default(),
+                cancellation_token: CancellationToken::new(),
+            },
+            // Code Reviewer: 优先级代码审查代理
+            SubagentConfig {
+                agent_type: SubagentType::Custom("code_reviewer".to_string()),
+                name: "code_reviewer".to_string(),
+                description: "优先级代码审查代理，按 P0-P3 分级输出审查发现".to_string(),
+                permission: SubagentPermission::ReadOnly,
+                system_prompt_prefix: Some(crate::code_review::CODE_REVIEW_SYSTEM_PROMPT.to_string()),
+                max_iterations: 15,
+                max_tokens: 80_000,
+                allowed_tools: Some(vec![
+                    "read_file".to_string(),
+                    "search_files".to_string(),
+                    "search_content".to_string(),
+                    "git_diff".to_string(),
+                    "git_status".to_string(),
+                ]),
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
                 cancellation_token: CancellationToken::new(),
@@ -1271,7 +1296,7 @@ mod tests {
     #[test]
     fn test_builtin_configs() {
         let configs = SubagentManager::builtin_configs();
-        assert_eq!(configs.len(), 3);
+        assert_eq!(configs.len(), 4);
 
         // Explore 配置
         let explore = configs.iter().find(|c| c.agent_type == SubagentType::Explore).unwrap();

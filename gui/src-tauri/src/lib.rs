@@ -923,6 +923,16 @@ async fn send_message(
                                 "line": line,
                             }),
                         },
+                        AgentStreamEvent::RuleTriggered { rule_name, matched_text, reminder, trigger_count } => AgentEventData {
+                            session_id: session_id.clone(),
+                            event_type: "rule_triggered".to_string(),
+                            data: serde_json::json!({
+                                "rule_name": rule_name,
+                                "matched_text": matched_text,
+                                "reminder": reminder,
+                                "trigger_count": trigger_count,
+                            }),
+                        },
                     };
 
                     // 实时推送事件到前端
@@ -1792,6 +1802,9 @@ async fn get_session(
                     }
                     AgentStreamEvent::CommandOutput { stream_type, line } => {
                         serde_json::json!({ "type": "command_output", "content": line, "stream_type": stream_type })
+                    }
+                    AgentStreamEvent::RuleTriggered { rule_name, matched_text, reminder, trigger_count } => {
+                        serde_json::json!({ "type": "rule_triggered", "content": format!("规则 '{}' 触发（第{}次）: {}", rule_name, trigger_count, reminder), "rule_name": rule_name, "matched_text": matched_text })
                     }
                 }
             })

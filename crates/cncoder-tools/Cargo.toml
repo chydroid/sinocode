@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-tools"
-version = "0.1.4-alpha"
+version = "0.1.5-alpha"
 edition = "2021"
 description = "CnCoder 工具系统：工具注册、执行引擎、内置工具集、MCP 客户端"
 authors = ["CnCoder Team"]
@@ -45,6 +45,9 @@ jsonschema = "0.18"
 
 # Base64 编码（用于图像读取工具）
 base64 = "0.22"
+
+# 哈希计算（Hashline 内容哈希编辑）
+sha2 = { workspace = true }
 
 # 内部依赖
 cncoder-sandbox = { workspace = true }

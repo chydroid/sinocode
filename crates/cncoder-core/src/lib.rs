@@ -15,6 +15,7 @@
 pub mod agent;
 pub mod checkpoint;
 pub mod circuit_breaker;
+pub mod code_review;
 pub mod config;
 pub mod context;
 pub mod dreaming;
@@ -27,6 +28,7 @@ pub mod session;
 pub mod session_log;
 pub mod session_store;
 mod session_store_sqlite;
+pub mod stream_rules;
 pub mod subagent;
 
 // 类型转换实现（Tool/McpTool → ToolDefinition）

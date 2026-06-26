@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-core"
-version = "0.1.4-alpha"
+version = "0.1.5-alpha"
 edition = "2021"
 description = "CnCoder 核心引擎：Agent Loop 状态机、上下文管理、Prompt 构建、会话管理"
 authors = ["CnCoder Team"]
@@ -44,7 +44,10 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 
 # 哈希计算
-sha2 = "0.10"
+sha2 = { workspace = true }
+
+# 正则表达式（流式规则引擎）
+regex = { workspace = true }
 
 # SQLite 索引（会话元数据快速查询）
 rusqlite = { workspace = true }

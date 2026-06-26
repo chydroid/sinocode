@@ -365,7 +365,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "read_file",
-                "读取文件内容。当需要查看文件内容时使用。",
+                "读取文件内容。当需要查看文件内容时使用。设置 with_hashes=true 可获取每行的内容哈希，配合 hash_edit 工具实现低 token 精准编辑。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -376,7 +376,8 @@ impl ToolRegistry {
                 "properties": {
                     "file_path": {"type": "string", "description": "文件绝对路径"},
                     "offset": {"type": "integer", "description": "起始行号"},
-                    "limit": {"type": "integer", "description": "读取行数"}
+                    "limit": {"type": "integer", "description": "读取行数"},
+                    "with_hashes": {"type": "boolean", "description": "是否在每行添加内容哈希注释（用于 hash_edit 工具）"}
                 },
                 "required": ["file_path"]
             })),
@@ -465,6 +466,41 @@ impl ToolRegistry {
                     }
                 },
                 "required": ["operations"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "hash_edit",
+                "内容哈希编辑工具（Hashline）。通过行内容哈希精准定位行，实现低 token 编辑。先用 read_file(with_hashes=true) 读取带哈希的内容，再用本工具通过哈希引用进行编辑。支持 hash_replace/hash_delete/hash_insert_after/hash_insert_before/hash_replace_range 五种操作。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 写入，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "edits": {
+                        "type": "array",
+                        "description": "要执行的哈希编辑操作列表",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {"type": "string", "enum": ["hash_replace", "hash_delete", "hash_insert_after", "hash_insert_before", "hash_replace_range"], "description": "操作类型"},
+                                "file_path": {"type": "string", "description": "文件路径（相对于项目根目录）"},
+                                "hash": {"type": "string", "description": "目标行哈希（12 字符 hex）"},
+                                "start_hash": {"type": "string", "description": "起始行哈希（hash_replace_range 需要）"},
+                                "end_hash": {"type": "string", "description": "结束行哈希（hash_replace_range 需要）"},
+                                "new_content": {"type": "string", "description": "替换后的新内容（hash_replace/hash_replace_range 需要）"},
+                                "content": {"type": "string", "description": "要插入的内容（hash_insert_after/hash_insert_before 需要）"},
+                                "anchor_hash": {"type": "string", "description": "可选：相邻行哈希，用于哈希冲突时消歧"},
+                                "anchor_position": {"type": "string", "enum": ["before", "after"], "description": "锚点位置：before=锚点在目标行之前，after=锚点在目标行之后"}
+                            },
+                            "required": ["type", "file_path"]
+                        }
+                    }
+                },
+                "required": ["edits"]
             })),
         )?;
 
@@ -1050,6 +1086,30 @@ impl ToolRegistry {
                     "file_path": {"type": "string", "description": "图像文件路径"}
                 },
                 "required": ["file_path"]
+            })),
+        )?;
+
+        // ── 代码审查工具（优先级 P0-P3 裁决）──
+        self.register(
+            Tool::new(
+                "code_review",
+                "优先级代码审查工具。读取指定文件并返回带审查指南的内容，按 P0(严重)/P1(高)/P2(中)/P3(低) 四级分类输出发现。P0 阻断操作，P1 需确认。当需要审查代码变更质量时使用。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_timeout(60)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "要审查的文件路径列表"
+                    },
+                    "focus": {"type": "string", "description": "审查重点（如 security/performance/logic/style/all）", "default": "all"}
+                },
+                "required": ["files"]
             })),
         )?;
 

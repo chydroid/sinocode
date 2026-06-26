@@ -58,10 +58,11 @@ mod completer;
 #[derive(Parser, Debug)]
 #[command(
     name = "cncoder",
-    version = "0.1.0-alpha",
+    version = env!("CARGO_PKG_VERSION"),
     author = "CnCoder Team",
     about = "CnCoder - 中国人的编码神器",
-    long_about = "AI 开发框架，支持 GUI 和 CLI 双界面。\n完全兼容 Claude Code 插件生态，支持多模型调用。"
+    long_about = "AI 开发框架，支持 GUI 和 CLI 双界面。\n完全兼容 Claude Code 插件生态，支持多模型调用。",
+    disable_help_subcommand = true
 )]
 pub struct Cli {
     /// 用户消息（非交互模式）
@@ -176,6 +177,18 @@ pub enum Commands {
 
     /// 显示帮助
     Help,
+
+    /// 生成 Shell 补全脚本（支持 bash/zsh/fish/powershell）
+    ///
+    /// 示例：
+    ///   cncoder completions bash > /etc/bash_completion.d/cncoder
+    ///   cncoder completions zsh > "${fpath[1]}/_cncoder"
+    ///   cncoder completions fish > ~/.config/fish/completions/cncoder.fish
+    ///   cncoder completions powershell | Out-String | Invoke-Expression
+    Completions {
+        /// 目标 Shell 类型（bash/zsh/fish/powershell/elvish）
+        shell: String,
+    },
 }
 
 /// 配置子命令
@@ -899,6 +912,12 @@ impl ReplSession {
                         println!("{}", line);
                     }
                     let _ = std::io::stdout().flush();
+                }
+                AgentStreamEvent::RuleTriggered { rule_name, matched_text, reminder, trigger_count } => {
+                    println!("\x1b[33m⚠ 流式规则 '{}' 触发（第{}次）\x1b[0m", rule_name, trigger_count);
+                    println!("\x1b[33m  匹配: {}\x1b[0m", matched_text);
+                    println!("\x1b[36m  提醒: {}\x1b[0m", reminder);
+                    println!("\x1b[33m  正在注入规则并重试...\x1b[0m");
                 }
             }
         }
@@ -3276,9 +3295,18 @@ async fn main_inner() -> anyhow::Result<()> {
     // ── 解析命令行参数 ──
     let cli = pre_cli?;
 
+    // ── 处理子命令 ──
+    // Completions 子命令需要纯净的 stdout 输出（重定向到 Shell 补全脚本文件），
+    // 因此在打印欢迎横幅之前处理。
+    if let Some(Commands::Completions { ref shell }) = cli.command {
+        let shell = shell.clone();
+        handle_completions(shell)?;
+        return Ok(());
+    }
+
     // ── 打印欢迎信息 ──
     println!("╔══════════════════════════════════════════════════╗");
-    println!("║          CnCoder v0.1.0-alpha                    ║");
+    println!("║          CnCoder v{}                    ║", env!("CARGO_PKG_VERSION"));
     println!("║          中国人的编码神器                           ║");
     println!("╚══════════════════════════════════════════════════╝");
     println!();
@@ -3294,6 +3322,7 @@ async fn main_inner() -> anyhow::Result<()> {
             Commands::Tools => handle_tools()?,
             Commands::Version => handle_version()?,
             Commands::Help => handle_help()?,
+            Commands::Completions { shell } => handle_completions(shell)?,
         }
         return Ok(());
     }
@@ -3929,15 +3958,14 @@ fn handle_session(action: SessionAction) -> anyhow::Result<()> {
 
 /// 显示版本信息
 fn handle_version() -> anyhow::Result<()> {
-    println!("CnCoder v0.1.0-alpha");
-    println!("构建时间: {}", env!("CARGO_PKG_VERSION"));
+    println!("CnCoder v{}", env!("CARGO_PKG_VERSION"));
     println!("许可证: Apache License 2.0");
     println!();
-    println!("核心引擎: cncoder-core v0.1.0-alpha");
-    println!("模型层: cncoder-models v0.1.0-alpha");
-    println!("工具系统: cncoder-tools v0.1.0-alpha");
-    println!("安全沙箱: cncoder-sandbox v0.1.0-alpha");
-    println!("插件系统: cncoder-plugins v0.1.0-alpha");
+    println!("核心引擎: cncoder-core v{}", env!("CARGO_PKG_VERSION"));
+    println!("模型层: cncoder-models v{}", env!("CARGO_PKG_VERSION"));
+    println!("工具系统: cncoder-tools v{}", env!("CARGO_PKG_VERSION"));
+    println!("安全沙箱: cncoder-sandbox v{}", env!("CARGO_PKG_VERSION"));
+    println!("插件系统: cncoder-plugins v{}", env!("CARGO_PKG_VERSION"));
     println!();
     println!("CnCoder - 中国人的编码神器");
     Ok(())
@@ -3986,6 +4014,7 @@ fn handle_help() -> anyhow::Result<()> {
     println!("  cncoder doctor             诊断检查");
     println!("  cncoder models             列出可用模型");
     println!("  cncoder tools              列出已注册工具");
+    println!("  cncoder completions <SHELL> 生成 Shell 补全脚本");
     println!();
     println!("交互命令:");
     println!("  /help            显示帮助");
@@ -4006,6 +4035,65 @@ fn handle_help() -> anyhow::Result<()> {
     println!("  /checkpoints     列出所有检查点");
     println!();
     println!("更多信息: https://github.com/cncoder-community/cncoder");
+    Ok(())
+}
+
+/// 处理 completions 子命令：生成 Shell 补全脚本
+///
+/// 支持 bash、zsh、fish、powershell、elvish 五种 Shell。
+/// 生成的脚本输出到标准输出，用户可重定向到对应 Shell 的补全脚本目录。
+fn handle_completions(shell: String) -> anyhow::Result<()> {
+    use clap::CommandFactory;
+    use clap_complete::Shell;
+
+    let shell_lower = shell.to_lowercase();
+    let target_shell = match shell_lower.as_str() {
+        "bash" => Shell::Bash,
+        "zsh" => Shell::Zsh,
+        "fish" => Shell::Fish,
+        "powershell" | "pwsh" => Shell::PowerShell,
+        "elvish" => Shell::Elvish,
+        other => {
+            anyhow::bail!(
+                "不支持的 Shell 类型: {}\n支持的 Shell: bash, zsh, fish, powershell, elvish",
+                other
+            );
+        }
+    };
+
+    let mut cmd = Cli::command();
+    let bin_name = "cncoder".to_string();
+    clap_complete::generate(target_shell, &mut cmd, &bin_name, &mut std::io::stdout());
+
+    eprintln!();
+    eprintln!("# ──────────────────────────────────────────────────────────");
+    eprintln!("# Shell 补全脚本已生成（输出到 stdout）");
+    eprintln!("# 安装方式（{shell}）：", shell = shell_lower);
+    match shell_lower.as_str() {
+        "bash" => {
+            eprintln!("#   cncoder completions bash | sudo tee /etc/bash_completion.d/cncoder > /dev/null");
+            eprintln!("#   或写入 ~/.local/share/bash-completion/completions/cncoder");
+            eprintln!("#   然后执行: source ~/.bashrc  (或重新打开终端)");
+        }
+        "zsh" => {
+            eprintln!("#   cncoder completions zsh > \"${{fpath[1]}}/_cncoder\"");
+            eprintln!("#   或放入 ~/.zsh/completions/_cncoder 并确保该目录在 fpath 中");
+            eprintln!("#   然后执行: exec zsh  (重启 shell)");
+        }
+        "fish" => {
+            eprintln!("#   cncoder completions fish > ~/.config/fish/completions/cncoder.fish");
+            eprintln!("#   然后执行: exec fish  (重启 shell)");
+        }
+        "powershell" | "pwsh" => {
+            eprintln!("#   cncoder completions powershell | Out-String | Invoke-Expression");
+            eprintln!("#   永久安装: 将上述输出追加到 $PROFILE 文件中");
+        }
+        "elvish" => {
+            eprintln!("#   cncoder completions elvish >> ~/.config/elvish/rc.elv");
+        }
+        _ => {}
+    }
+    eprintln!("# ──────────────────────────────────────────────────────────");
     Ok(())
 }
 

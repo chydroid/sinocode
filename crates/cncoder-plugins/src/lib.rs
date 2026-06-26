@@ -10,6 +10,7 @@
 
 pub mod commands;
 pub mod compat;
+pub mod config_import;
 pub mod error;
 pub mod hooks;
 pub mod runtime;

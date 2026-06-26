@@ -609,6 +609,21 @@ pub enum AgentStreamEvent {
         /// 输出行内容
         line: String,
     },
+
+    /// 流式规则触发（TTSR）
+    ///
+    /// 当 LLM 流式输出匹配某条流式规则时触发，
+    /// 当前生成流将被中止，规则提醒注入系统提示后重试。
+    RuleTriggered {
+        /// 触发的规则名称
+        rule_name: String,
+        /// 匹配到的文本
+        matched_text: String,
+        /// 注入的提醒文本
+        reminder: String,
+        /// 这是该规则第几次触发
+        trigger_count: usize,
+    },
 }
 
 /// 根据模型名称和 Token 数估算费用（美元）
@@ -989,6 +1004,9 @@ pub struct AgentLoop {
 
     /// Append-only 会话日志（可选，用于增量持久化）
     session_log: Option<SessionLog>,
+
+    /// 流式规则引擎（TTSR：正则匹配流式输出，触发时中止+注入+重试）
+    stream_rules: crate::stream_rules::StreamRuleEngine,
 }
 
 impl AgentLoop {
@@ -1088,6 +1106,7 @@ impl AgentLoop {
             project_root: PathBuf::from("."),
             planned_steps: Vec::new(),
             session_log: None,
+            stream_rules: crate::stream_rules::StreamRuleEngine::new(),
         }
     }
 
@@ -1834,6 +1853,22 @@ impl AgentLoop {
     /// 获取长期记忆管理器引用
     pub fn memory(&self) -> Option<&MemoryManager> {
         self.memory.as_ref()
+    }
+
+    /// 设置流式规则引擎（TTSR）
+    pub fn set_stream_rules(&mut self, rules: crate::stream_rules::StreamRuleEngine) {
+        info!("Agent Loop 已设置流式规则引擎，共 {} 条规则", rules.len());
+        self.stream_rules = rules;
+    }
+
+    /// 获取流式规则引擎引用
+    pub fn stream_rules(&self) -> &crate::stream_rules::StreamRuleEngine {
+        &self.stream_rules
+    }
+
+    /// 获取流式规则引擎可变引用
+    pub fn stream_rules_mut(&mut self) -> &mut crate::stream_rules::StreamRuleEngine {
+        &mut self.stream_rules
     }
 
     /// 设置项目根目录
@@ -2822,7 +2857,35 @@ impl AgentLoop {
             };
 
             match response_result {
-                Ok((content, tool_calls, usage)) => {
+                Ok((content, tool_calls, usage, rule_trigger)) => {
+                    // TTSR: 如果规则触发，注入提醒并重试推理
+                    if let Some(trigger) = rule_trigger {
+                        info!(
+                            "流式规则 '{}' 触发，注入提醒后重试推理",
+                            trigger.rule_name
+                        );
+                        // 注入规则提醒到上下文（在上下文压缩后仍保留）
+                        self.context.builder_mut().add_rules(trigger.reminder.clone())
+                            .map_err(|e| CoreError::Internal(format!("注入流式规则失败: {}", e)))?;
+                        // 回到 BuildingPrompt 状态，主循环将重新推理
+                        self.state = AgentLoopState {
+                            state: AgentState::BuildingPrompt,
+                            iteration: self.state.iteration,
+                            previous_state: Some(AgentState::Inferring),
+                            error_message: None,
+                            waiting_for_user: false,
+                            consecutive_compactions: self.state.consecutive_compactions,
+                            recent_tool_signatures: self.state.recent_tool_signatures.clone(),
+                            loop_detection_threshold: self.state.loop_detection_threshold,
+                            failed_approaches: self.state.failed_approaches.clone(),
+                            loop_detection_count: self.state.loop_detection_count,
+                            consecutive_timeouts: self.state.consecutive_timeouts,
+                            circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
+                            hook_manager: self.state.hook_manager.clone(),
+                        };
+                        return Ok(());
+                    }
+
                     let assistant_msg = if tool_calls.is_empty() {
                         ChatMessage::assistant(&content)
                     } else {
@@ -2970,7 +3033,34 @@ impl AgentLoop {
         };
 
         match response_result {
-            Ok((content, tool_calls, usage)) => {
+            Ok((content, tool_calls, usage, rule_trigger)) => {
+                // TTSR: 如果规则触发，注入提醒并回到 BuildingPrompt 重试
+                if let Some(trigger) = rule_trigger {
+                    info!(
+                        "流式规则 '{}' 触发，注入提醒后重试推理",
+                        trigger.rule_name
+                    );
+                    self.context.builder_mut().add_rules(trigger.reminder.clone())
+                        .map_err(|e| CoreError::Internal(format!("注入流式规则失败: {}", e)))?;
+                    // 回到 BuildingPrompt 状态，主循环将重新推理
+                    self.state = AgentLoopState {
+                        state: AgentState::BuildingPrompt,
+                        iteration: self.state.iteration,
+                        previous_state: Some(AgentState::Inferring),
+                        error_message: None,
+                        waiting_for_user: false,
+                        consecutive_compactions: self.state.consecutive_compactions,
+                        recent_tool_signatures: self.state.recent_tool_signatures.clone(),
+                        loop_detection_threshold: self.state.loop_detection_threshold,
+                        failed_approaches: self.state.failed_approaches.clone(),
+                        loop_detection_count: self.state.loop_detection_count,
+                        consecutive_timeouts: self.state.consecutive_timeouts,
+                        circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
+                        hook_manager: self.state.hook_manager.clone(),
+                    };
+                    return Ok(());
+                }
+
                 // 推理成功，重置连续超时计数
                 self.state.consecutive_timeouts = 0;
 
@@ -3914,11 +4004,11 @@ impl AgentLoop {
 
     /// 尝试流式推理，如果模型不支持则回退到非流式
     ///
-    /// 返回 (内容文本, 工具调用列表, 使用量)
+    /// 返回 (内容文本, 工具调用列表, 使用量, 规则触发结果)
     async fn try_stream_inference(
         &mut self,
         request: ChatRequest,
-    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>)> {
+    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>)> {
         // 尝试流式推理
         match self.provider.chat_stream(request.clone()).await {
             Ok(stream) => {
@@ -3944,7 +4034,22 @@ impl AgentLoop {
                 let tool_calls = choice.message.tool_calls.unwrap_or_default();
                 let usage = Some(response.usage);
 
-                Ok((content, tool_calls, usage))
+                // 非流式也要检查规则
+                let trigger = self.stream_rules.check(&content);
+                if let Some(ref t) = trigger {
+                    let trigger_count = self.stream_rules.trigger_count(&t.rule_name);
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::RuleTriggered {
+                            rule_name: t.rule_name.clone(),
+                            matched_text: t.matched_text.clone(),
+                            reminder: t.reminder.clone(),
+                            trigger_count,
+                        })
+                        .await;
+                }
+
+                Ok((content, tool_calls, usage, trigger))
             }
         }
     }
@@ -3956,7 +4061,7 @@ impl AgentLoop {
         &mut self,
         user_input: &str,
         request: ChatRequest,
-    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>)> {
+    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>)> {
         let router = self.router.as_ref()
             .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
 
@@ -3983,7 +4088,7 @@ impl AgentLoop {
         &mut self,
         user_input: &str,
         request: ChatRequest,
-    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>)> {
+    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>)> {
         let router = self.router.as_ref()
             .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
 
@@ -4002,7 +4107,22 @@ impl AgentLoop {
         let tool_calls = choice.message.tool_calls.unwrap_or_default();
         let usage = Some(response.usage);
 
-        Ok((content, tool_calls, usage))
+        // 非流式也要检查规则
+        let trigger = self.stream_rules.check(&content);
+        if let Some(ref t) = trigger {
+            let trigger_count = self.stream_rules.trigger_count(&t.rule_name);
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::RuleTriggered {
+                    rule_name: t.rule_name.clone(),
+                    matched_text: t.matched_text.clone(),
+                    reminder: t.reminder.clone(),
+                    trigger_count,
+                })
+                .await;
+        }
+
+        Ok((content, tool_calls, usage, trigger))
     }
 
     /// 从流式响应中收集完整内容和工具调用
@@ -4013,11 +4133,12 @@ impl AgentLoop {
                 + Unpin
                 + Send,
         >,
-    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>)> {
+    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>)> {
         let mut content = String::new();
         let mut tool_calls_map: std::collections::HashMap<u32, ToolCall> =
             std::collections::HashMap::new();
         let mut last_usage: Option<cncoder_models::types::Usage> = None;
+        let mut rule_trigger: Option<crate::stream_rules::RuleTriggerResult> = None;
 
         while let Some(chunk_result) = stream.next().await {
             match chunk_result {
@@ -4046,6 +4167,23 @@ impl AgentLoop {
                                 .event_tx
                                 .send(AgentStreamEvent::Token(token))
                                 .await;
+
+                            // TTSR: 检查流式规则
+                            if let Some(trigger) = self.stream_rules.check(&content) {
+                                let trigger_count = self.stream_rules.trigger_count(&trigger.rule_name);
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentStreamEvent::RuleTriggered {
+                                        rule_name: trigger.rule_name.clone(),
+                                        matched_text: trigger.matched_text.clone(),
+                                        reminder: trigger.reminder.clone(),
+                                        trigger_count,
+                                    })
+                                    .await;
+                                rule_trigger = Some(trigger);
+                                // 中止当前生成流
+                                break;
+                            }
                         }
 
                         // 处理工具调用增量
@@ -4074,6 +4212,11 @@ impl AgentLoop {
                             }
                         }
                     }
+
+                    // 如果规则触发，中止整个流
+                    if rule_trigger.is_some() {
+                        break;
+                    }
                 }
                 Err(e) => {
                     warn!("流式响应块错误: {}", e);
@@ -4087,7 +4230,7 @@ impl AgentLoop {
         tool_calls.sort_by_key(|(idx, _)| *idx);
         let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
 
-        Ok((content, tool_calls, last_usage))
+        Ok((content, tool_calls, last_usage, rule_trigger))
     }
 
     // =========================================================================

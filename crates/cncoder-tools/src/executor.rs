@@ -1199,6 +1199,7 @@ impl ToolExecutor {
                 | "edit_file"
                 | "delete_file"
                 | "apply_patch"
+                | "hash_edit"
                 | "run_command"
                 | "create_directory"
                 | "move_file"
@@ -1218,6 +1219,17 @@ impl ToolExecutor {
             "apply_patch" => {
                 // apply_patch 的 operations 数组中每个操作都有 file_path
                 args.get("operations")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|op| op.get("file_path").and_then(|v| v.as_str()).map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            "hash_edit" => {
+                // hash_edit 的 edits 数组中每个操作都有 file_path
+                args.get("edits")
                     .and_then(|v| v.as_array())
                     .map(|arr| {
                         arr.iter()
@@ -1270,6 +1282,7 @@ async fn match_tool_and_execute(
         "search_content" => execute_search_content(args, context).await,
         "run_command" => execute_run_command(args, context).await,
         "apply_patch" => crate::patch::execute_apply_patch(args, context).await,
+        "hash_edit" => crate::hashline::execute_hash_edit(args, context).await,
         "task" => execute_task(args, context).await,
         "git_diff" => execute_git_diff(args, context).await,
         "git_status" => execute_git_status(args, context).await,
@@ -1299,6 +1312,7 @@ async fn match_tool_and_execute(
         "clipboard_read" => execute_clipboard_read(args, context).await,
         "clipboard_write" => execute_clipboard_write(args, context).await,
         "read_image" => execute_read_image(args, context).await,
+        "code_review" => execute_code_review(args, context).await,
         _ => Err(ToolError::ExecutionFailed {
             tool: tool_name.to_string(),
             message: format!("工具 '{}' 尚未实现执行逻辑", tool_name),
@@ -1401,6 +1415,11 @@ fn get_optional_string_arg<'a>(args: &'a serde_json::Value, key: &str) -> Option
 /// 从 JSON 参数中获取可选整数值
 fn get_optional_u64_arg(args: &serde_json::Value, key: &str) -> Option<u64> {
     args.get(key).and_then(|v| v.as_u64())
+}
+
+/// 从 JSON 参数中获取可选布尔值
+fn get_optional_bool_arg(args: &serde_json::Value, key: &str) -> Option<bool> {
+    args.get(key).and_then(|v| v.as_bool())
 }
 
 /// 安全截断字符串到指定字节数，保证 UTF-8 边界安全
@@ -1545,6 +1564,11 @@ async fn execute_read_file(
         message: e.to_string().replace("缺少必需的字符串参数: ", "缺少必需参数 file_path"),
     })?;
 
+    // URI 虚拟文件系统拦截：skill://、pr://、issue://、agent://、rule://
+    if let Some(uri_result) = crate::uri_resolver::try_resolve_uri(file_path, context).await {
+        return uri_result;
+    }
+
     let full_path = resolve_path(file_path, context)?;
 
     // 读取文件内容
@@ -1568,6 +1592,7 @@ async fn execute_read_file(
     // 支持 offset/limit 按行读取
     let offset = get_optional_u64_arg(args, "offset").unwrap_or(0) as usize;
     let limit = get_optional_u64_arg(args, "limit");
+    let with_hashes = get_optional_bool_arg(args, "with_hashes").unwrap_or(false);
 
     let result_content = if offset > 0 || limit.is_some() {
         let lines: Vec<&str> = content.lines().collect();
@@ -1577,20 +1602,44 @@ async fn execute_read_file(
             None => lines.len(),
         };
         // 带行号输出
-        lines[start..end]
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{:>6}\t{}", start + i + 1, line))
-            .collect::<Vec<_>>()
-            .join("\n")
+        if with_hashes {
+            lines[start..end]
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let hash = crate::hashline::hash_line(line);
+                    format!("{:>6}\t#{} | {}", start + i + 1, hash, line)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            lines[start..end]
+                .iter()
+                .enumerate()
+                .map(|(i, line)| format!("{:>6}\t{}", start + i + 1, line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
     } else {
         // 完整文件也带行号输出
-        content
-            .lines()
-            .enumerate()
-            .map(|(i, line)| format!("{:>6}\t{}", i + 1, line))
-            .collect::<Vec<_>>()
-            .join("\n")
+        if with_hashes {
+            content
+                .lines()
+                .enumerate()
+                .map(|(i, line)| {
+                    let hash = crate::hashline::hash_line(line);
+                    format!("{:>6}\t#{} | {}", i + 1, hash, line)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            content
+                .lines()
+                .enumerate()
+                .map(|(i, line)| format!("{:>6}\t{}", i + 1, line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
     };
 
     // 如果之前截断过，追加截断提示
@@ -4272,6 +4321,94 @@ async fn execute_read_image(
             base64_data
         ),
     ))
+}
+
+/// 执行 code_review：优先级代码审查
+///
+/// 参数: files (必须，数组) - 要审查的文件路径列表
+///       focus (可选) - 审查重点（如 "security", "performance"）
+async fn execute_code_review(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let files = args.get("files").and_then(|v| v.as_array()).ok_or_else(|| {
+        ToolError::InvalidArguments {
+            tool: "code_review".to_string(),
+            message: "缺少必需参数 files（文件路径数组）".to_string(),
+        }
+    })?;
+
+    if files.is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: "code_review".to_string(),
+            message: "files 不能为空".to_string(),
+        });
+    }
+
+    let focus = get_optional_string_arg(args, "focus").unwrap_or("all");
+
+    let mut file_contents = Vec::new();
+    let mut errors = Vec::new();
+
+    for file_val in files {
+        if let Some(path) = file_val.as_str() {
+            let full_path = resolve_path(path, context)?;
+            match tokio::fs::read_to_string(&full_path).await {
+                Ok(content) => {
+                    let truncated = if context.max_file_read_size > 0
+                        && content.len() > context.max_file_read_size
+                    {
+                        let t = safe_truncate(&content, context.max_file_read_size);
+                        format!("{}\n\n[文件过大，已截断到 {} 字节]", t, context.max_file_read_size)
+                    } else {
+                        content
+                    };
+                    file_contents.push((path.to_string(), truncated));
+                }
+                Err(e) => {
+                    errors.push(format!("读取 '{}' 失败: {}", path, e));
+                }
+            }
+        }
+    }
+
+    let mut output = String::new();
+    output.push_str("═══════════════════════════════════════\n");
+    output.push_str("          优先级代码审查\n");
+    output.push_str("═══════════════════════════════════════\n\n");
+    output.push_str(&format!("审查重点: {}\n", focus));
+    output.push_str(&format!("审查文件: {} 个\n", file_contents.len()));
+    if !errors.is_empty() {
+        output.push_str(&format!("读取失败: {} 个\n", errors.len()));
+        for e in &errors {
+            output.push_str(&format!("  - {}\n", e));
+        }
+    }
+    output.push('\n');
+
+    output.push_str("───────────────────────────────\n");
+    output.push_str("优先级定义:\n");
+    output.push_str("  P0-严重: 安全漏洞、数据丢失、崩溃、硬编码密钥\n");
+    output.push_str("  P1-高:   逻辑错误、缺失错误处理、资源泄漏\n");
+    output.push_str("  P2-中:   代码质量、性能问题、可维护性\n");
+    output.push_str("  P3-低:   命名、风格、微小改进\n");
+    output.push('\n');
+
+    output.push_str("───────────────────────────────\n");
+    output.push_str("请审查以下文件内容，按 JSON 格式输出发现:\n");
+    output.push_str(r#"{"findings": [{"priority": "P0", "file": "...", "line": 42, "category": "security", "message": "...", "suggestion": "..."}], "summary": "..."}"#);
+    output.push_str("\n\n");
+
+    for (path, content) in &file_contents {
+        output.push_str(&format!("━━━ {} ━━━\n", path));
+        output.push_str(content);
+        if !content.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push('\n');
+    }
+
+    Ok(ToolExecutionResult::success("code_review", output))
 }
 
 // =============================================================================
