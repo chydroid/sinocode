@@ -15,6 +15,7 @@
 pub mod agent;
 pub mod checkpoint;
 pub mod circuit_breaker;
+pub mod clarify;
 pub mod code_review;
 pub mod config;
 pub mod context;
@@ -25,6 +26,7 @@ pub mod outcomes;
 pub mod pipeline;
 pub mod post_edit;
 pub mod prompt_cache;
+pub mod scaffold;
 pub mod scheduler;
 pub mod secrets_scan;
 pub mod session;
@@ -42,6 +44,7 @@ pub use agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentLoopState, AgentOut
 pub use checkpoint::{
     Checkpoint, CheckpointCallbackWrapper, CheckpointDiff, CheckpointManager, CheckpointMeta, CheckpointTrigger, FileDiff, FileDiffType, FileSnapshot, RewindResult,
 };
+pub use clarify::{ClarityIssue, ClarityLevel, ClarityReport, IssueType, analyze_clarity};
 pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig, ServerConfig};
 pub use context::{CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget, generate_init_instructions, load_project_instructions, load_project_instructions_with_cwd};
 pub use convert::{tool_to_definition, mcp_tool_to_definition};
@@ -55,6 +58,10 @@ pub use pipeline::{
     software_development_pipeline, software_development_validators,
 };
 pub use prompt_cache::{CacheEntry, PromptCache};
+pub use scaffold::{
+    ScaffoldResult, TemplateFile, TemplateType, TemplateVars, create_scaffold, get_post_commands,
+    get_template_files, list_templates,
+};
 pub use scheduler::{CronSchedule, ScheduledTask, ScheduleMode, SchedulerEvent, TaskScheduler, parse_cron, parse_interval};
 pub use secrets_scan::{SecretFinding, SecretType, Severity, scan_file, scan_text, format_findings};
 pub use session::{Session, SessionConfig, SessionId, SessionSnapshot, SessionStatus};
