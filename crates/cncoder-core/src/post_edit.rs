@@ -291,8 +291,7 @@ fn count_test_failures(output: &str, project_type: &ProjectType) -> usize {
                         let before = &line[..failed_start];
                         if let Some(num) = before
                             .rsplit(|c: char| !c.is_ascii_digit())
-                            .filter(|s| !s.is_empty())
-                            .next()
+                            .find(|s| !s.is_empty())
                         {
                             if let Ok(n) = num.parse::<usize>() {
                                 return n;

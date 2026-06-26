@@ -67,8 +67,10 @@ impl PermissionMode {
 pub enum OutputFormat {
     /// 纯文本
     Text,
-    /// JSON 格式
+    /// JSON 格式（最终结果）
     Json,
+    /// JSON 流式格式（逐事件输出 JSONL）
+    JsonStream,
     /// 静默模式（只输出最终结果）
     Quiet,
 }
@@ -79,9 +81,58 @@ impl OutputFormat {
         match s.to_lowercase().as_str() {
             "text" => Some(Self::Text),
             "json" => Some(Self::Json),
+            "json-stream" | "jsonl" | "ndjson" => Some(Self::JsonStream),
             "quiet" | "silent" => Some(Self::Quiet),
             _ => None,
         }
+    }
+}
+
+/// Headless 流式事件（用于 JsonStream 输出格式）
+///
+/// 借鉴 Cline CLI 的 JSON mode：在执行过程中逐事件输出 JSONL，
+/// 每个 JSON 对象占一行，便于 CI/CD 管道程序化解析。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HeadlessEvent {
+    /// Agent 开始推理
+    InferenceStart {
+        iteration: usize,
+    },
+    /// Agent 推理完成
+    InferenceComplete {
+        iteration: usize,
+        content: String,
+        tool_call_count: usize,
+    },
+    /// 工具调用开始
+    ToolCallStart {
+        iteration: usize,
+        tool: String,
+        arguments: String,
+    },
+    /// 工具调用完成
+    ToolCallComplete {
+        iteration: usize,
+        tool: String,
+        success: bool,
+        duration_ms: u64,
+        output: String,
+    },
+    /// 最终结果
+    Done {
+        output: String,
+        tokens_used: usize,
+        iterations: usize,
+        success: bool,
+        duration_ms: u64,
+    },
+}
+
+impl HeadlessEvent {
+    /// 输出为 JSONL（单行 JSON）
+    pub fn to_jsonl(&self) -> anyhow::Result<String> {
+        Ok(serde_json::to_string(self)?)
     }
 }
 
@@ -121,10 +172,27 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         .unwrap_or_else(|| app_config.general.default_model.clone());
     let router = create_headless_router(&app_config, &model_name)?;
 
-    // 4. 创建工具执行器
+    // 4. 创建工具执行器（含检查点回调）
     let plan_mode = config.permission_mode == PermissionMode::Suggest;
     let skip_approval = config.permission_mode == PermissionMode::FullAuto;
-    let executor = create_headless_executor(plan_mode, skip_approval, &working_dir);
+
+    // 创建检查点管理器，使 headless 模式也支持文件回滚
+    let checkpoint_callback: Option<Arc<dyn cncoder_tools::types::CheckpointCallback>> = {
+        let project_root = std::path::PathBuf::from(&working_dir);
+        match cncoder_core::checkpoint::CheckpointManager::default_path(project_root) {
+            Ok(manager) => {
+                let wrapper = cncoder_core::checkpoint::CheckpointCallbackWrapper::new(manager);
+                Some(Arc::new(wrapper))
+            }
+            Err(e) => {
+                warn!("检查点管理器初始化失败，headless 模式将不支持回滚: {}", e);
+                None
+            }
+        }
+    };
+
+    let executor =
+        create_headless_executor(plan_mode, skip_approval, &working_dir, checkpoint_callback);
 
     // 5. 获取当前模型名
     let current_model = router
@@ -168,6 +236,8 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
     for i in 0..effort_max_iterations {
         iterations = i + 1;
 
+        emit_event(&HeadlessEvent::InferenceStart { iteration: iterations }, &config.output_format);
+
         // 构建推理请求
         let mut request = ChatRequest::new(&current_model, messages.clone());
         if !tools.is_empty() {
@@ -198,6 +268,15 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         // 粗略估算 token 使用量
         total_tokens += content.chars().count() / 4;
 
+        emit_event(
+            &HeadlessEvent::InferenceComplete {
+                iteration: iterations,
+                content: content.clone(),
+                tool_call_count: tool_calls.len(),
+            },
+            &config.output_format,
+        );
+
         // 如果没有工具调用，输出最终结果
         if tool_calls.is_empty() {
             final_output = content;
@@ -207,6 +286,15 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         // 执行工具调用
         for tc in &tool_calls {
             let tool_name = &tc.function.name;
+
+            emit_event(
+                &HeadlessEvent::ToolCallStart {
+                    iteration: iterations,
+                    tool: tool_name.clone(),
+                    arguments: tc.function.arguments.clone(),
+                },
+                &config.output_format,
+            );
             let args: serde_json::Value =
                 serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
 
@@ -252,7 +340,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                             &result_content[..effort_truncate_output.min(result_content.len())],
                             result_content.len())
                     } else {
-                        result_content
+                        result_content.clone()
                     };
 
                     if config.output_format != OutputFormat::Quiet {
@@ -265,6 +353,17 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                         );
                     }
 
+                    emit_event(
+                        &HeadlessEvent::ToolCallComplete {
+                            iteration: iterations,
+                            tool: tool_name.clone(),
+                            success: exec_result.success,
+                            duration_ms: exec_result.duration_ms,
+                            output: result_content.clone(),
+                        },
+                        &config.output_format,
+                    );
+
                     messages.push(ChatMessage::tool_result(&tc.id, &result_content));
                 }
                 Err(e) => {
@@ -272,6 +371,16 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                     if config.output_format != OutputFormat::Quiet {
                         eprintln!("[工具] {} - 错误: {}", tool_name, e);
                     }
+                    emit_event(
+                        &HeadlessEvent::ToolCallComplete {
+                            iteration: iterations,
+                            tool: tool_name.clone(),
+                            success: false,
+                            duration_ms: 0,
+                            output: err_msg.clone(),
+                        },
+                        &config.output_format,
+                    );
                     messages.push(ChatMessage::tool_result(&tc.id, &err_msg));
                 }
             }
@@ -308,6 +417,18 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         }
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        OutputFormat::JsonStream => {
+            emit_event(
+                &HeadlessEvent::Done {
+                    output: final_output,
+                    tokens_used: total_tokens,
+                    iterations,
+                    success,
+                    duration_ms,
+                },
+                &config.output_format,
+            );
         }
         OutputFormat::Quiet => {
             println!("{}", final_output);
@@ -375,6 +496,7 @@ fn create_headless_executor(
     plan_mode: bool,
     skip_approval: bool,
     working_dir: &str,
+    checkpoint_callback: Option<Arc<dyn cncoder_tools::types::CheckpointCallback>>,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
@@ -385,13 +507,24 @@ fn create_headless_executor(
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
         os_sandbox_config: None,
-        checkpoint_callback: None,
+        checkpoint_callback,
         skill_loader: None,
         output_callback: None,
         allowed_commands: None,
         tool_timeouts: Default::default(),
-        permission_rules: Default::default(),        protected_files: Default::default(),    };
+        permission_rules: Default::default(),
+        protected_files: Default::default(),
+    };
     Arc::new(ToolExecutor::new(registry, context))
+}
+
+/// 发射流式事件（用于 JsonStream 输出格式）
+fn emit_event(event: &HeadlessEvent, output_format: &OutputFormat) {
+    if output_format == &OutputFormat::JsonStream {
+        if let Ok(jsonl) = event.to_jsonl() {
+            println!("{}", jsonl);
+        }
+    }
 }
 
 /// 尝试流式推理

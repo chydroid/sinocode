@@ -3998,7 +3998,7 @@ fn handle_help() -> anyhow::Result<()> {
     println!("  -m, --message <MSG>     用户消息（非交互模式）");
     println!("  -p, --prompt <MSG>      非交互模式，执行提示词后退出");
     println!("  --stdin                 从标准输入读取提示词（用于管道）");
-    println!("  -o, --output-format <F> 输出格式: text | json | quiet [默认: text]");
+    println!("  -o, --output-format <F> 输出格式: text | json | json-stream | quiet [默认: text]");
     println!("  -e, --effort <LEVEL>    努力级别: fast | normal | high | ultra");
     println!("  -P, --project <PATH>    项目路径");
     println!("  --model <MODEL>         指定模型");

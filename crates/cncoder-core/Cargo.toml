@@ -49,6 +49,9 @@ sha2 = { workspace = true }
 # 正则表达式（流式规则引擎）
 regex = { workspace = true }
 
+# 文本差异比较（检查点 diff）
+similar = { workspace = true }
+
 # SQLite 索引（会话元数据快速查询）
 rusqlite = { workspace = true }
 

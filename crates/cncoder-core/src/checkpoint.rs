@@ -94,6 +94,48 @@ pub struct RewindResult {
     pub restored_message_count: usize,
 }
 
+/// 单个文件的 diff 结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileDiff {
+    /// 文件路径
+    pub path: String,
+    /// diff 类型
+    pub diff_type: FileDiffType,
+    /// unified diff 文本（修改时有内容）
+    pub patch: Option<String>,
+}
+
+/// 文件变更类型
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileDiffType {
+    /// 文件被添加
+    Added,
+    /// 文件被修改
+    Modified,
+    /// 文件被删除
+    Deleted,
+    /// 文件无变化
+    Unchanged,
+}
+
+/// 两个检查点之间的 diff 结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointDiff {
+    /// 起始检查点 ID
+    pub from_checkpoint_id: String,
+    /// 目标检查点 ID
+    pub to_checkpoint_id: String,
+    /// 各文件的 diff
+    pub file_diffs: Vec<FileDiff>,
+    /// 变更文件数
+    pub changed_files: usize,
+    /// 新增行数
+    pub lines_added: usize,
+    /// 删除行数
+    pub lines_removed: usize,
+}
+
 /// 默认最大检查点数量
 const DEFAULT_MAX_CHECKPOINTS: usize = 50;
 
@@ -393,6 +435,154 @@ impl CheckpointManager {
         self.index.len()
     }
 
+    /// 比较两个检查点之间的文件差异
+    ///
+    /// 借鉴 Roo Code 的检查点 diff 功能：
+    /// 加载两个检查点的文件快照，逐文件比较内容，
+    /// 生成 unified diff 格式的补丁文本。
+    pub async fn diff_checkpoints(
+        &self,
+        from_id: &str,
+        to_id: &str,
+    ) -> CoreResult<CheckpointDiff> {
+        let from = self.load_checkpoint(from_id).await?;
+        let to = self.load_checkpoint(to_id).await?;
+
+        let from_map: std::collections::HashMap<&str, &FileSnapshot> = from
+            .file_snapshots
+            .iter()
+            .map(|s| (s.path.as_str(), s))
+            .collect();
+        let to_map: std::collections::HashMap<&str, &FileSnapshot> = to
+            .file_snapshots
+            .iter()
+            .map(|s| (s.path.as_str(), s))
+            .collect();
+
+        let mut file_diffs = Vec::new();
+        let mut lines_added = 0usize;
+        let mut lines_removed = 0usize;
+
+        // 收集所有文件路径（保持稳定排序）
+        let mut all_paths: Vec<&str> = from_map.keys().copied().collect();
+        for path in to_map.keys() {
+            if !from_map.contains_key(path) {
+                all_paths.push(path);
+            }
+        }
+        all_paths.sort();
+
+        for path in all_paths {
+            let from_snap = from_map.get(path).copied();
+            let to_snap = to_map.get(path).copied();
+            let from_content = from_snap.and_then(|s| s.content.as_deref()).unwrap_or("");
+            let to_content = to_snap.and_then(|s| s.content.as_deref()).unwrap_or("");
+
+            let (diff_type, patch, added, removed) = match (from_snap, to_snap) {
+                (None, Some(_)) => {
+                    // 文件新增
+                    let added = to_content.lines().count();
+                    (FileDiffType::Added, Some(generate_unified_diff(path, "", to_content)), added, 0)
+                }
+                (Some(_), None) => {
+                    // 文件删除
+                    let removed = from_content.lines().count();
+                    (FileDiffType::Deleted, Some(generate_unified_diff(path, from_content, "")), 0, removed)
+                }
+                (Some(f), Some(t)) => {
+                    if f.hash == t.hash {
+                        (FileDiffType::Unchanged, None, 0, 0)
+                    } else {
+                        let (a, r) = count_diff_lines(from_content, to_content);
+                        (FileDiffType::Modified, Some(generate_unified_diff(path, from_content, to_content)), a, r)
+                    }
+                }
+                (None, None) => continue,
+            };
+
+            lines_added += added;
+            lines_removed += removed;
+            file_diffs.push(FileDiff {
+                path: path.to_string(),
+                diff_type,
+                patch,
+            });
+        }
+
+        let changed_files = file_diffs
+            .iter()
+            .filter(|d| d.diff_type != FileDiffType::Unchanged)
+            .count();
+
+        Ok(CheckpointDiff {
+            from_checkpoint_id: from_id.to_string(),
+            to_checkpoint_id: to_id.to_string(),
+            file_diffs,
+            changed_files,
+            lines_added,
+            lines_removed,
+        })
+    }
+
+    /// 比较指定检查点与当前磁盘文件状态的差异
+    ///
+    /// 借鉴 Roo Code 的 "compare current state with any previous checkpoint" 功能。
+    pub async fn diff_with_current(&self, checkpoint_id: &str) -> CoreResult<CheckpointDiff> {
+        let checkpoint = self.load_checkpoint(checkpoint_id).await?;
+
+        let mut file_diffs = Vec::new();
+        let mut lines_added = 0usize;
+        let mut lines_removed = 0usize;
+
+        for snapshot in &checkpoint.file_snapshots {
+            let full_path = Self::validate_path_within_root(&snapshot.path, &self.project_root)?;
+            let old_content = snapshot.content.as_deref().unwrap_or("");
+            let new_content = if full_path.exists() {
+                tokio::fs::read_to_string(&full_path).await.unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            let old_exists = snapshot.content.is_some();
+            let new_exists = full_path.exists();
+
+            let (diff_type, patch, added, removed) = if !old_exists && new_exists {
+                let a = new_content.lines().count();
+                (FileDiffType::Added, Some(generate_unified_diff(&snapshot.path, "", &new_content)), a, 0)
+            } else if old_exists && !new_exists {
+                let r = old_content.lines().count();
+                (FileDiffType::Deleted, Some(generate_unified_diff(&snapshot.path, old_content, "")), 0, r)
+            } else if old_content == new_content {
+                (FileDiffType::Unchanged, None, 0, 0)
+            } else {
+                let (a, r) = count_diff_lines(old_content, &new_content);
+                (FileDiffType::Modified, Some(generate_unified_diff(&snapshot.path, old_content, &new_content)), a, r)
+            };
+
+            lines_added += added;
+            lines_removed += removed;
+            file_diffs.push(FileDiff {
+                path: snapshot.path.clone(),
+                diff_type,
+                patch,
+            });
+        }
+
+        let changed_files = file_diffs
+            .iter()
+            .filter(|d| d.diff_type != FileDiffType::Unchanged)
+            .count();
+
+        Ok(CheckpointDiff {
+            from_checkpoint_id: checkpoint_id.to_string(),
+            to_checkpoint_id: "current".to_string(),
+            file_diffs,
+            changed_files,
+            lines_added,
+            lines_removed,
+        })
+    }
+
     // =========================================================================
     // 内部辅助方法
     // =========================================================================
@@ -537,6 +727,52 @@ impl CheckpointManager {
         let index: Vec<CheckpointMeta> = serde_json::from_str(&json)?;
         Ok(index)
     }
+}
+
+// =============================================================================
+// Diff 辅助函数
+// =============================================================================
+
+/// 生成 unified diff 格式的补丁文本
+///
+/// 使用 similar 库的 TextDiff 逐行比较，输出 unified diff 格式。
+fn generate_unified_diff(path: &str, old_content: &str, new_content: &str) -> String {
+    use similar::TextDiff;
+
+    let diff = TextDiff::from_lines(old_content, new_content);
+    let mut output = String::new();
+    output.push_str(&format!("--- a/{}\n", path));
+    output.push_str(&format!("+++ b/{}\n", path));
+
+    for hunk in diff.unified_diff().context_radius(3).iter_hunks() {
+        output.push_str(&hunk.to_string());
+    }
+
+    output
+}
+
+/// 统计 diff 的新增和删除行数
+fn count_diff_lines(old_content: &str, new_content: &str) -> (usize, usize) {
+    use similar::TextDiff;
+
+    let diff = TextDiff::from_lines(old_content, new_content);
+    let mut added = 0usize;
+    let mut removed = 0usize;
+
+    for op in diff.ops() {
+        match op.tag() {
+            similar::DiffTag::Insert => added += 1,
+            similar::DiffTag::Delete => removed += 1,
+            similar::DiffTag::Replace => {
+                // Replace 操作包含旧行（删除）和新行（新增）
+                removed += op.old_range().len();
+                added += op.new_range().len();
+            }
+            similar::DiffTag::Equal => {}
+        }
+    }
+
+    (added, removed)
 }
 
 // =============================================================================
@@ -1034,5 +1270,121 @@ mod tests {
         if let Ok(manager) = result {
             assert_eq!(manager.project_root(), Path::new("/tmp/my_project"));
         }
+    }
+
+    #[tokio::test]
+    async fn test_diff_checkpoints() {
+        use tempfile::TempDir;
+
+        let project_dir = TempDir::new().unwrap();
+        let storage_dir = project_dir.path().join(".checkpoints");
+        let mut manager = CheckpointManager::new(
+            project_dir.path().to_path_buf(),
+            storage_dir,
+            10,
+        )
+        .unwrap();
+
+        // 创建第一个检查点（包含一个文件）
+        let file1 = project_dir.path().join("main.rs");
+        tokio::fs::write(&file1, "fn main() {\n    println!(\"hello\");\n}\n")
+            .await
+            .unwrap();
+
+        let cp1 = manager
+            .create_checkpoint(
+                CheckpointTrigger::FileCreated,
+                "创建 main.rs".to_string(),
+                vec!["main.rs".to_string()],
+                &[],
+            )
+            .await
+            .unwrap();
+
+        // 修改文件后创建第二个检查点
+        tokio::fs::write(&file1, "fn main() {\n    println!(\"world\");\n}\n")
+            .await
+            .unwrap();
+
+        let cp2 = manager
+            .create_checkpoint(
+                CheckpointTrigger::FileModified,
+                "修改 main.rs".to_string(),
+                vec!["main.rs".to_string()],
+                &[],
+            )
+            .await
+            .unwrap();
+
+        // 比较两个检查点
+        let diff = manager.diff_checkpoints(&cp1, &cp2).await.unwrap();
+        assert_eq!(diff.from_checkpoint_id, cp1);
+        assert_eq!(diff.to_checkpoint_id, cp2);
+        assert_eq!(diff.changed_files, 1);
+        assert_eq!(diff.file_diffs.len(), 1);
+        assert_eq!(diff.file_diffs[0].path, "main.rs");
+        assert_eq!(diff.file_diffs[0].diff_type, FileDiffType::Modified);
+        assert!(diff.file_diffs[0].patch.is_some());
+        assert!(diff.lines_added > 0 || diff.lines_removed > 0);
+    }
+
+    #[tokio::test]
+    async fn test_diff_with_current() {
+        use tempfile::TempDir;
+
+        let project_dir = TempDir::new().unwrap();
+        let storage_dir = project_dir.path().join(".checkpoints");
+        let mut manager = CheckpointManager::new(
+            project_dir.path().to_path_buf(),
+            storage_dir,
+            10,
+        )
+        .unwrap();
+
+        // 创建文件并检查点
+        let file1 = project_dir.path().join("app.rs");
+        tokio::fs::write(&file1, "fn app() {}\n").await.unwrap();
+
+        let cp = manager
+            .create_checkpoint(
+                CheckpointTrigger::FileCreated,
+                "创建 app.rs".to_string(),
+                vec!["app.rs".to_string()],
+                &[],
+            )
+            .await
+            .unwrap();
+
+        // 修改文件（不创建新检查点）
+        tokio::fs::write(&file1, "fn app() {\n    // updated\n}\n")
+            .await
+            .unwrap();
+
+        // 比较检查点与当前状态
+        let diff = manager.diff_with_current(&cp).await.unwrap();
+        assert_eq!(diff.from_checkpoint_id, cp);
+        assert_eq!(diff.to_checkpoint_id, "current");
+        assert_eq!(diff.changed_files, 1);
+        assert_eq!(diff.file_diffs[0].diff_type, FileDiffType::Modified);
+    }
+
+    #[test]
+    fn test_generate_unified_diff() {
+        let old = "line1\nline2\nline3\n";
+        let new = "line1\nline2_modified\nline3\n";
+        let patch = generate_unified_diff("test.rs", old, new);
+        assert!(patch.contains("--- a/test.rs"));
+        assert!(patch.contains("+++ b/test.rs"));
+        assert!(patch.contains("line2"));
+        assert!(patch.contains("line2_modified"));
+    }
+
+    #[test]
+    fn test_count_diff_lines() {
+        let old = "a\nb\nc\n";
+        let new = "a\nB\nc\nd\n";
+        let (added, removed) = count_diff_lines(old, new);
+        assert!(added >= 1);
+        assert!(removed >= 1);
     }
 }
