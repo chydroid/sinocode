@@ -4570,7 +4570,8 @@ impl AgentLoop {
     /// 借鉴 Aider 的自动 lint 和自动测试修复机制：
     /// 1. 如果启用 auto_lint_after_edit，运行 linter 检查代码质量
     /// 2. 如果启用 auto_test_after_edit，运行测试检查功能回归
-    /// 3. 将失败结果追加到工具输出，指导 Agent 进行自动修复
+    /// 3. 始终运行密钥扫描（借鉴 SWE-agent），防止密钥泄露
+    /// 4. 将失败结果追加到工具输出，指导 Agent 进行自动修复
     async fn run_post_edit_hooks(
         &self,
         original_content: &str,
@@ -4587,6 +4588,23 @@ impl AgentLoop {
             .or_else(|| _args.get("path"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+
+        // 密钥扫描（始终运行，借鉴 SWE-agent 的安全优先策略）
+        if !edited_file.is_empty() {
+            let file_path = working_dir.join(edited_file);
+            let secrets = crate::secrets_scan::scan_file(&file_path).await;
+            if !secrets.is_empty() {
+                if let Some(warning) = crate::secrets_scan::format_findings(&secrets) {
+                    warn!(
+                        "检测到 {} 个潜在密钥泄露 in {}",
+                        secrets.len(),
+                        edited_file
+                    );
+                    // 将密钥警告直接追加到原始内容前面，确保 Agent 注意到
+                    return format!("{}\n\n---\n{}", warning, original_content);
+                }
+            }
+        }
 
         // 自动 lint
         if self.config.auto_lint_after_edit {
