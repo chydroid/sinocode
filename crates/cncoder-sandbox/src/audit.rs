@@ -177,7 +177,17 @@ impl AuditLogger {
         }
 
         if !lines.is_empty() {
-            tokio::fs::write(&self.log_file, lines.as_bytes())
+            // 使用追加模式写入，避免覆盖磁盘上已有的历史审计条目
+            // （recent_entries 是有上限的环形缓冲，旧条目被驱逐后若用 write 覆盖会丢失）
+            use tokio::fs::OpenOptions;
+            use tokio::io::AsyncWriteExt;
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log_file)
+                .await
+                .map_err(|e| SandboxError::AuditError(format!("打开日志文件失败: {}", e)))?;
+            file.write_all(lines.as_bytes())
                 .await
                 .map_err(|e| SandboxError::AuditError(format!("写入日志文件失败: {}", e)))?;
         }

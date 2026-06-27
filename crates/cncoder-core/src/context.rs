@@ -1035,8 +1035,15 @@ impl PromptBuilder {
         // 工具结果可能很大，需要截断
         let truncated = if TokenBudget::estimate_tokens(&content) > self.budget.tool_results {
             warn!("工具结果过大，进行截断");
-            let max_chars = self.budget.tool_results * 4;
-            format!("{}... [已截断]", &content[..content.char_indices().nth(max_chars).map(|(i, _)| i).unwrap_or(content.len())])
+            // 使用 saturating_mul 防止 tool_results * 4 溢出
+            let max_chars = self.budget.tool_results.saturating_mul(4);
+            let take_count = max_chars.min(content.chars().count());
+            let end = content
+                .char_indices()
+                .nth(take_count)
+                .map(|(i, _)| i)
+                .unwrap_or(content.len());
+            format!("{}... [已截断]", &content[..end])
         } else {
             content
         };
@@ -1475,8 +1482,11 @@ impl ContextManager {
             let lower = line.to_lowercase();
             for keyword in &error_keywords {
                 if let Some(pos) = lower.find(keyword) {
-                    let end = (pos + keyword.len() + 100).min(line.len());
-                    let snippet = &line[pos..end];
+                    // 注意：to_lowercase() 可能改变某些 Unicode 字符的字节长度
+                    // （如德语 ß -> SS），导致 pos 在 line 中不是有效字符边界。
+                    // 直接在 lower 上切片，确保字节边界对齐，避免 panic。
+                    let end = (pos + keyword.len() + 100).min(lower.len());
+                    let snippet = &lower[pos..end];
                     entities.insert(snippet.trim().to_string());
                 }
             }
@@ -1516,6 +1526,10 @@ impl ContextManager {
     /// 当上下文使用达到阈值（默认 92%）时返回 true
     pub fn should_auto_compact(&self) -> bool {
         let budget = self.builder.budget();
+        // 防止 total_capacity 为 0 时产生 NaN/Infinity 导致逻辑失效
+        if budget.total_capacity == 0 {
+            return false;
+        }
         let usage_ratio = budget.used as f64 / budget.total_capacity as f64;
         usage_ratio >= self.auto_compact_threshold
     }
@@ -1799,6 +1813,10 @@ impl ContextManager {
     /// 获取当前 Token 使用比率
     pub fn usage_ratio(&self) -> f64 {
         let budget = self.builder.budget();
+        // 防止 total_capacity 为 0 时产生 NaN 污染下游决策
+        if budget.total_capacity == 0 {
+            return 0.0;
+        }
         budget.used as f64 / budget.total_capacity as f64
     }
 

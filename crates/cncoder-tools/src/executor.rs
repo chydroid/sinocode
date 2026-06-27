@@ -1786,20 +1786,30 @@ async fn execute_edit_file(
             let search_start = start.saturating_sub(5);
             let search_end = (start + 5).min(lines.len());
 
-            // 在指定行号范围内搜索
-            let range_content: String = lines[search_start..search_end].join("\n");
+            // 计算各行起始字节偏移，避免 lines().join("\n") 剥离 \r\n 行尾导致位置偏移
+            let mut line_byte_starts: Vec<usize> = vec![0];
+            for (byte_idx, b) in content.bytes().enumerate() {
+                if b == b'\n' {
+                    line_byte_starts.push(byte_idx + 1);
+                }
+            }
+            let range_start_byte = line_byte_starts
+                .get(search_start)
+                .copied()
+                .unwrap_or(content.len());
+            let range_end_byte = line_byte_starts
+                .get(search_end)
+                .copied()
+                .unwrap_or(content.len());
+
+            // 直接在原始内容切片中搜索，保留 \r\n 行尾以正确计算字节位置
+            let range_content = &content[range_start_byte..range_end_byte];
             let range_match_count = range_content.matches(old_str).count();
 
             if range_match_count == 1 {
                 // 在范围内找到唯一匹配，定位到原始内容中替换
                 let range_pos = range_content.find(old_str).unwrap();
-                // 计算在原始内容中的位置
-                let prefix: String = lines[..search_start].join("\n");
-                let original_pos = if search_start > 0 {
-                    prefix.len() + 1 + range_pos // +1 是 join 的 \n
-                } else {
-                    range_pos
-                };
+                let original_pos = range_start_byte + range_pos;
 
                 let mut new_content = content.clone();
                 new_content.replace_range(original_pos..original_pos + old_str.len(), new_str);
@@ -1901,59 +1911,58 @@ fn normalize_whitespace(s: &str) -> String {
 
 /// 将模糊匹配的位置映射回原始内容
 ///
-/// 通过逐字符映射，将规范化内容中的位置转换为原始内容中的位置
+/// 通过逐字符映射，将规范化内容中的字节位置转换为原始内容中的字节位置。
+/// 注意：fuzzy_pos 和返回值均为字节位置（用于 str::find / replace_range），
+/// 不是字符索引，避免非 ASCII 内容下字节/字符位置混用导致越界。
 fn map_fuzzy_pos_to_original(
     original: &str,
     normalized: &str,
     fuzzy_pos: usize,
     normalized_old: &str,
 ) -> (usize, usize) {
-    // 构建原始位置到规范化位置的映射
-    let mut orig_to_norm: Vec<(usize, usize)> = Vec::new();
-    let mut orig_idx = 0;
-    let mut norm_idx = 0;
-    let orig_chars: Vec<char> = original.chars().collect();
-    let norm_chars: Vec<char> = normalized.chars().collect();  // 预收集为 Vec<char>，避免 O(n^2)
+    // 构建规范化字节位置 -> 原始字节位置 的映射
+    let mut norm_to_orig: Vec<(usize, usize)> = Vec::new();
+    let mut orig_iter = original.char_indices().peekable();
+    let mut norm_iter = normalized.char_indices().peekable();
 
-    while orig_idx < orig_chars.len() && norm_idx < norm_chars.len() {
-        let orig_ch = orig_chars[orig_idx];
-        let norm_ch = norm_chars.get(norm_idx).copied();
-
+    while let (Some(&(orig_byte, orig_ch)), Some(&(norm_byte, norm_ch))) =
+        (orig_iter.peek(), norm_iter.peek())
+    {
         if orig_ch == '\n' {
             // 原始内容中的换行，检查规范化内容是否也是换行
-            if norm_ch == Some('\n') {
-                orig_to_norm.push((orig_idx, norm_idx));
-                orig_idx += 1;
-                norm_idx += 1;
+            if norm_ch == '\n' {
+                norm_to_orig.push((norm_byte, orig_byte));
+                orig_iter.next();
+                norm_iter.next();
             } else {
                 // 原始有换行但规范化没有（行首空白被 trim 了）
-                orig_idx += 1;
+                orig_iter.next();
             }
         } else if orig_ch.is_whitespace() {
             // 跳过原始内容中的行首空白
-            orig_idx += 1;
-        } else if norm_ch == Some(orig_ch) {
-            orig_to_norm.push((orig_idx, norm_idx));
-            orig_idx += 1;
-            norm_idx += 1;
+            orig_iter.next();
+        } else if orig_ch == norm_ch {
+            norm_to_orig.push((norm_byte, orig_byte));
+            orig_iter.next();
+            norm_iter.next();
         } else {
             // 字符不匹配，推进规范化索引
-            norm_idx += 1;
+            norm_iter.next();
         }
     }
 
-    // 找到 fuzzy_pos 对应的原始位置
-    let original_start = orig_to_norm
+    // 找到 fuzzy_pos（规范化字节位置）对应的原始字节位置
+    let original_start = norm_to_orig
         .iter()
-        .find(|&&(_, ni)| ni == fuzzy_pos)
-        .map(|&(oi, _)| oi)
+        .find(|&&(ni, _)| ni == fuzzy_pos)
+        .map(|&(_, oi)| oi)
         .unwrap_or(0);
 
     let fuzzy_end = fuzzy_pos + normalized_old.len();
-    let original_end = orig_to_norm
+    let original_end = norm_to_orig
         .iter()
-        .find(|&&(_, ni)| ni >= fuzzy_end)
-        .map(|&(oi, _)| oi)
+        .find(|&&(ni, _)| ni >= fuzzy_end)
+        .map(|&(_, oi)| oi)
         .unwrap_or_else(|| original.len());
 
     (original_start, original_end)
@@ -2834,6 +2843,11 @@ fn is_internal_address(host: &str) -> bool {
                 }
             }
             std::net::IpAddr::V6(v6) => {
+                // 检测 IPv4-mapped IPv6 地址（如 ::ffff:127.0.0.1），递归检查其 IPv4 部分，
+                // 防止通过 IPv4-mapped 形式绕过 SSRF 防护访问内网/元数据端点
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return is_internal_address(&v4.to_string());
+                }
                 if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
                     return true;
                 }

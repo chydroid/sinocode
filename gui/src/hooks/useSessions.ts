@@ -14,6 +14,8 @@ export function useSessions() {
 
   // 搜索防抖定时器
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 请求序列号，防止旧搜索结果覆盖新搜索结果（竞态条件）
+  const searchSeqRef = useRef(0);
 
   // 加载会话列表
   const loadSessions = useCallback(async () => {
@@ -32,6 +34,7 @@ export function useSessions() {
   const searchSessions = useCallback(async (query: string) => {
     if (!query.trim()) {
       setSearchResults([]);
+      setIsSearching(false);
       return;
     }
 
@@ -42,18 +45,27 @@ export function useSessions() {
 
     // 300ms 防抖
     searchTimerRef.current = setTimeout(async () => {
+      // 递增序列号，resolve 后校验以丢弃过期的搜索结果
+      const seq = ++searchSeqRef.current;
       setIsSearching(true);
       try {
         // 后端 search_sessions 接受 query: String 参数
         const result = await invoke<SessionMetadata[]>("search_sessions", {
           query,
         });
-        setSearchResults(result);
+        // 仅当当前请求仍是最新请求时才更新结果，避免旧结果覆盖新结果
+        if (seq === searchSeqRef.current) {
+          setSearchResults(result);
+        }
       } catch (err) {
         console.error("搜索会话失败:", err);
-        setSearchResults([]);
+        if (seq === searchSeqRef.current) {
+          setSearchResults([]);
+        }
       } finally {
-        setIsSearching(false);
+        if (seq === searchSeqRef.current) {
+          setIsSearching(false);
+        }
       }
     }, 300);
   }, []);

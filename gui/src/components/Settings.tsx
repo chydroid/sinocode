@@ -165,6 +165,10 @@ export default function Settings({ onClose }: SettingsProps) {
     name: string;
   } | null>(null);
 
+  // 组件挂载状态与定时器引用，防止卸载后 setState 导致内存泄漏
+  const mountedRef = useRef(true);
+  const savedKeyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   // Load config
   useEffect(() => {
     let cancelled = false;
@@ -192,6 +196,10 @@ export default function Settings({ onClose }: SettingsProps) {
     loadConfig();
     return () => {
       cancelled = true;
+      mountedRef.current = false;
+      if (savedKeyTimerRef.current) {
+        clearTimeout(savedKeyTimerRef.current);
+      }
     };
   }, []);
 
@@ -200,12 +208,17 @@ export default function Settings({ onClose }: SettingsProps) {
     setSavingKey(key);
     try {
       await invoke("set_config", { key, value });
+      // 防止组件卸载后 setState（与 loadConfig 的 cancelled 模式一致）
+      if (!mountedRef.current) return;
       setSavedKey(key);
-      setTimeout(() => setSavedKey(null), 1500);
+      const timer = setTimeout(() => {
+        if (mountedRef.current) setSavedKey(null);
+      }, 1500);
+      savedKeyTimerRef.current = timer;
     } catch (err) {
       console.error(`Failed to save config ${key}:`, err);
     } finally {
-      setSavingKey(null);
+      if (mountedRef.current) setSavingKey(null);
     }
   }, []);
 

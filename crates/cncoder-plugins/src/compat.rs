@@ -549,20 +549,31 @@ impl PluginCompatLayer {
 
     /// 解析命令 .md 文件
     fn parse_command_file(&self, name: &str, content: &str) -> SlashCommand {
-        // 尝试从 YAML front matter 解析命令元数据
-        if let Some(front_matter) = self.extract_yaml_front_matter(content) {
-            if let Ok(cmd) = serde_yaml::from_str::<SlashCommand>(&front_matter) {
-                return cmd;
+        // 尝试从 YAML front matter 解析命令描述（frontmatter 字段与 SlashCommand 结构不完全匹配，
+        // 因此仅提取 description，避免因 name/args/handler 必填字段缺失导致解析始终失败）
+        let description = if let Some(front_matter) = self.extract_yaml_front_matter(content) {
+            #[derive(serde::Deserialize)]
+            struct CommandFrontMatter {
+                #[serde(default)]
+                description: Option<String>,
             }
-        }
+            serde_yaml::from_str::<CommandFrontMatter>(&front_matter)
+                .ok()
+                .and_then(|fm| fm.description)
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
 
-        // 回退：从内容推断
-        let description = content
-            .lines()
-            .find(|line| !line.trim().is_empty() && !line.trim().starts_with('#'))
-            .unwrap_or("自定义命令")
-            .trim()
-            .to_string();
+        let description = description.unwrap_or_else(|| {
+            // 回退：从内容推断
+            content
+                .lines()
+                .find(|line| !line.trim().is_empty() && !line.trim().starts_with('#'))
+                .unwrap_or("自定义命令")
+                .trim()
+                .to_string()
+        });
 
         SlashCommand {
             name: name.to_string(),

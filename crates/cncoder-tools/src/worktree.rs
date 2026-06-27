@@ -134,7 +134,9 @@ impl WorktreeManager {
 /// 拷贝项目文件到 worktree（非 git 仓库的降级方案）
 fn copy_project_files(src: &Path, dst: &Path) -> Result<(), String> {
     // 跳过 .git 和 target 目录
-    let skip_dirs = [".git", "target", "node_modules", ".cncoder/worktrees"];
+    // 注意：file_name 是目录条目的即时文件名（如 ".cncoder"），不含路径前缀，
+    // 因此 skip_dirs 中不能使用 ".cncoder/worktrees" 这种路径形式
+    let skip_dirs = [".git", "target", "node_modules", ".cncoder"];
 
     for entry in
         std::fs::read_dir(src).map_err(|e| format!("读取源目录失败: {}", e))?

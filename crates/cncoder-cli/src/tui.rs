@@ -301,16 +301,16 @@ impl App {
                 return false; // 退出
             }
             KeyCode::Up => {
-                self.scroll_offset = self.scroll_offset.saturating_add(1);
-            }
-            KeyCode::Down => {
                 self.scroll_offset = self.scroll_offset.saturating_sub(1);
             }
+            KeyCode::Down => {
+                self.scroll_offset = self.scroll_offset.saturating_add(1);
+            }
             KeyCode::PageUp => {
-                self.scroll_offset = self.scroll_offset.saturating_add(10);
+                self.scroll_offset = self.scroll_offset.saturating_sub(10);
             }
             KeyCode::PageDown => {
-                self.scroll_offset = self.scroll_offset.saturating_sub(10);
+                self.scroll_offset = self.scroll_offset.saturating_add(10);
             }
             KeyCode::Tab => {
                 self.side_panel = match self.side_panel {
@@ -391,19 +391,19 @@ impl App {
             }
             KeyCode::Up => {
                 if !self.is_generating {
-                    self.scroll_offset = self.scroll_offset.saturating_add(1);
+                    self.scroll_offset = self.scroll_offset.saturating_sub(1);
                 }
             }
             KeyCode::Down => {
                 if !self.is_generating {
-                    self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                    self.scroll_offset = self.scroll_offset.saturating_add(1);
                 }
             }
             KeyCode::PageUp => {
-                self.scroll_offset = self.scroll_offset.saturating_add(10);
+                self.scroll_offset = self.scroll_offset.saturating_sub(10);
             }
             KeyCode::PageDown => {
-                self.scroll_offset = self.scroll_offset.saturating_sub(10);
+                self.scroll_offset = self.scroll_offset.saturating_add(10);
             }
             KeyCode::Tab => {
                 self.side_panel = match self.side_panel {
@@ -603,12 +603,16 @@ impl App {
             }
             AppEvent::InferenceComplete { content, tool_calls } => {
                 // 非流式推理完成
-                let assistant_msg = if tool_calls.is_empty() {
-                    ChatMessage::assistant(&content)
-                } else {
-                    ChatMessage::assistant_with_tools(&content, tool_calls)
-                };
-                self.messages.push(assistant_msg);
+                // 流式路径（StreamDone）已组装 assistant 消息，此处会收到空的 InferenceComplete，
+                // 跳过空内容避免重复推入空气泡
+                if !content.is_empty() || !tool_calls.is_empty() {
+                    let assistant_msg = if tool_calls.is_empty() {
+                        ChatMessage::assistant(&content)
+                    } else {
+                        ChatMessage::assistant_with_tools(&content, tool_calls)
+                    };
+                    self.messages.push(assistant_msg);
+                }
                 self.current_output.clear();
                 self.is_generating = false;
                 self.status = AppStatus::Idle;
@@ -848,8 +852,11 @@ async fn try_stream_inference(
         }
     }
 
-    let mut tool_calls: Vec<ToolCall> = tool_calls_map.into_values().collect();
-    tool_calls.sort_by_key(|tc| tc.id.clone());
+    // 按流式增量解析时的 index 键排序，恢复模型返回的工具调用原始顺序
+    // （原实现按 id 字符串排序，id 可能为空或非顺序，导致参数错位）
+    let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
+    tool_calls.sort_by_key(|(idx, _)| *idx);
+    let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
 
     Ok((content, tool_calls))
 }
@@ -1243,8 +1250,9 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
         let char_index = app.input[..app.cursor_position]
             .chars()
             .count();
-        let width = input_area.width as usize;
-        let row = char_index / width.saturating_add(1);
+        // 兜底防止终端宽度为 0 时除零 panic，并统一 row/col 使用同一除数
+        let width = (input_area.width as usize).max(1);
+        let row = char_index / width;
         let col = char_index % width;
 
         f.set_cursor_position((

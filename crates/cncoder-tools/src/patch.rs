@@ -119,10 +119,11 @@ fn resolve_patch_path(file_path: &str, context: &ToolContext) -> ToolResult<std:
     }
 
     let working_dir = std::path::PathBuf::from(&context.working_dir);
+    let normalized_working_dir = normalize_path(&working_dir);
     let full_path = normalize_path(&working_dir.join(path));
 
-    // 验证解析后的路径仍在工作目录内
-    if !full_path.starts_with(&working_dir) {
+    // 验证解析后的路径仍在工作目录内（与规范化后的工作目录比较）
+    if !full_path.starts_with(&normalized_working_dir) {
         return Err(ToolError::PermissionDenied(format!(
             "路径逃逸出工作目录: {}",
             file_path
@@ -250,9 +251,12 @@ async fn apply_insert(
     let pos = matches[0];
 
     let insert_pos = pos + after.len();
-    let mut new_content = String::with_capacity(file_content.len() + content.len());
+    let mut new_content = String::with_capacity(file_content.len() + content.len() + 1);
     new_content.push_str(&file_content[..insert_pos]);
-    new_content.push('\n');
+    // 仅在 after 未以换行结尾且后续内容未以换行开头时插入换行，避免产生双换行
+    if !after.ends_with('\n') && !file_content[insert_pos..].starts_with('\n') {
+        new_content.push('\n');
+    }
     new_content.push_str(content);
     new_content.push_str(&file_content[insert_pos..]);
 

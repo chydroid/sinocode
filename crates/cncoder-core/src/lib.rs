@@ -29,6 +29,7 @@ pub mod prompt_cache;
 pub mod scaffold;
 pub mod scheduler;
 pub mod secrets_scan;
+pub mod slash_commands;
 pub mod session;
 pub mod session_log;
 pub mod session_store;
@@ -38,7 +39,7 @@ pub mod subagent;
 
 // 类型转换实现（Tool/McpTool → ToolDefinition）
 pub mod convert;
-
+pub mod dev_data;
 // 重新导出核心类型，方便外部使用
 pub use agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentLoopState, AgentOutput, AgentState, AgentStreamEvent, ApprovalDecision, PlannedStep, ReviewDimension, ReviewIssue, ReviewResult, ComplexityIssue, SimplifySuggestion, SimplifyResult, RunSingleResult};
 pub use checkpoint::{

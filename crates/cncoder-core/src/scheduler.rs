@@ -114,6 +114,13 @@ struct CronField {
 /// 解析单个 Cron 字段
 fn parse_cron_field(field: &str, min: u32, max: u32) -> Result<CronField, String> {
     let mut values = Vec::new();
+    // 校验值是否落在 [min, max] 区间内
+    let check_range = |v: u32| -> Result<(), String> {
+        if v < min || v > max {
+            return Err(format!("值 {} 超出范围 [{}, {}]", v, min, max));
+        }
+        Ok(())
+    };
 
     if field == "*" {
         for v in min..=max {
@@ -121,6 +128,9 @@ fn parse_cron_field(field: &str, min: u32, max: u32) -> Result<CronField, String
         }
     } else if field.contains('/') {
         let parts: Vec<&str> = field.split('/').collect();
+        if parts.len() != 2 {
+            return Err("无效的步长表达式".to_string());
+        }
         let step: u32 = parts[1]
             .parse()
             .map_err(|_| "无效的步长".to_string())?;
@@ -130,33 +140,48 @@ fn parse_cron_field(field: &str, min: u32, max: u32) -> Result<CronField, String
         let start = if parts[0] == "*" {
             min
         } else {
-            parts[0]
+            let s: u32 = parts[0]
                 .parse()
-                .map_err(|_| "无效的起始值".to_string())?
+                .map_err(|_| "无效的起始值".to_string())?;
+            check_range(s)?;
+            s
         };
         let mut v = start;
         while v <= max {
             values.push(v);
-            v += step;
+            v = match v.checked_add(step) {
+                Some(n) => n,
+                None => break,
+            };
         }
     } else if field.contains('-') {
         let parts: Vec<&str> = field.split('-').collect();
+        if parts.len() != 2 {
+            return Err("无效的范围表达式".to_string());
+        }
         let start: u32 = parts[0]
             .parse()
             .map_err(|_| "无效的范围起始".to_string())?;
         let end: u32 = parts[1]
             .parse()
             .map_err(|_| "无效的范围结束".to_string())?;
+        check_range(start)?;
+        check_range(end)?;
+        if start > end {
+            return Err(format!("范围起始 {} 大于结束 {}", start, end));
+        }
         for v in start..=end {
             values.push(v);
         }
     } else if field.contains(',') {
         for part in field.split(',') {
             let v: u32 = part.parse().map_err(|_| "无效的值".to_string())?;
+            check_range(v)?;
             values.push(v);
         }
     } else {
         let v: u32 = field.parse().map_err(|_| "无效的值".to_string())?;
+        check_range(v)?;
         values.push(v);
     }
 
@@ -216,13 +241,15 @@ pub fn parse_interval(s: &str) -> Result<Duration, String> {
 
     let num: u64 = num_part.parse().map_err(|_| "无效的数字".to_string())?;
 
-    Ok(match unit {
-        "s" => Duration::from_secs(num),
-        "m" => Duration::from_secs(num * 60),
-        "h" => Duration::from_secs(num * 3600),
-        "d" => Duration::from_secs(num * 86400),
+    // 使用 checked_mul 防止大数乘法溢出（release 构建下回绕会导致调度时间错误）
+    let secs = match unit {
+        "s" => num,
+        "m" => num.checked_mul(60).ok_or_else(|| "间隔过大（溢出）".to_string())?,
+        "h" => num.checked_mul(3600).ok_or_else(|| "间隔过大（溢出）".to_string())?,
+        "d" => num.checked_mul(86400).ok_or_else(|| "间隔过大（溢出）".to_string())?,
         _ => unreachable!(),
-    })
+    };
+    Ok(Duration::from_secs(secs))
 }
 
 // =============================================================================

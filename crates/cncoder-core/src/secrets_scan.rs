@@ -211,13 +211,15 @@ fn get_patterns() -> &'static Vec<SecretPattern> {
 
 /// 掩码敏感文本（显示前4后4字符，中间用 * 代替）
 fn mask_text(text: &str) -> String {
-    if text.len() <= 12 {
-        return "*".repeat(text.len());
-    }
     let chars: Vec<char> = text.chars().collect();
+    // 统一使用字符计数判断，避免字节长度与字符计数混用导致下溢
+    if chars.len() <= 12 {
+        return "*".repeat(chars.len());
+    }
     let prefix: String = chars[..4].iter().collect();
     let suffix: String = chars[chars.len() - 4..].iter().collect();
-    let mask_len = chars.len() - 8;
+    // 使用 saturating_sub 防止字符数小于 8 时下溢 panic
+    let mask_len = chars.len().saturating_sub(8);
     format!("{}{}{}", prefix, "*".repeat(mask_len), suffix)
 }
 

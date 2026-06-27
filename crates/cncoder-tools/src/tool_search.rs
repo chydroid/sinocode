@@ -43,7 +43,9 @@ impl ToolSearchIndex {
 
         for (idx, tool) in tools.iter().enumerate() {
             let tokens = tokenize(&format!("{} {}", tool.name, tool.description));
-            let unique_tokens: Vec<String> = tokens.into_iter().collect();
+            // 使用 HashSet 去重，确保同一文档内同一 token 只计一次，
+            // 避免 inverted_index 重复 push 和 doc_freq 重复计数导致 BM25 评分偏差
+            let unique_tokens: std::collections::HashSet<String> = tokens.into_iter().collect();
             for token in unique_tokens {
                 inverted_index
                     .entry(token.clone())

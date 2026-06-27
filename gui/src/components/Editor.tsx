@@ -314,16 +314,15 @@ export default function EditorPanel() {
         }
       }
       const wasActive = activeTabRef.current === path;
+      // 从 ref 同步计算 nextPath，避免 setState updater 异步执行导致 nextPath 仍为 null
+      const idx = tabsRef.current.findIndex((t) => t.path === path);
+      const newTabs = tabsRef.current.filter((t) => t.path !== path);
       let nextPath: string | null = null;
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.path === path);
-        const newTabs = prev.filter((t) => t.path !== path);
-        if (wasActive && newTabs.length > 0) {
-          const nextIdx = Math.min(idx, newTabs.length - 1);
-          nextPath = newTabs[nextIdx].path;
-        }
-        return newTabs;
-      });
+      if (wasActive && newTabs.length > 0) {
+        const nextIdx = Math.min(idx, newTabs.length - 1);
+        nextPath = newTabs[nextIdx].path;
+      }
+      setTabs(newTabs);
       if (wasActive) {
         setActiveTab(nextPath);
       }
@@ -551,7 +550,9 @@ export default function EditorPanel() {
               language={currentTab.language}
               theme={monacoTheme}
               options={{
-                readOnly: false,
+                // DiffEditor 仅用于审查变更，设为只读避免用户编辑丢失
+                // （DiffEditor 未绑定 onChange，编辑不会回写到 tab.content）
+                readOnly: true,
                 renderSideBySide: true,
                 fontSize: 14,
                 fontFamily: '"JetBrains Mono", "Fira Code", monospace',

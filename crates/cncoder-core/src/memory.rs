@@ -387,9 +387,11 @@ impl MemoryManager {
         parts.push("[项目记忆]".to_string());
 
         if let Some(ref overview) = content.project_overview {
-            // 截断过长的概述
-            let truncated = if overview.len() > 500 {
-                format!("{}...", &overview[..overview.char_indices().nth(500).map(|(i, _)| i).unwrap_or(overview.len())])
+            // 截断过长的概述（按字符计数，避免字节长度与字符计数混用导致截断失效）
+            let chars: Vec<char> = overview.chars().collect();
+            let truncated = if chars.len() > 500 {
+                let s: String = chars.iter().take(500).collect();
+                format!("{}...", s)
             } else {
                 overview.clone()
             };

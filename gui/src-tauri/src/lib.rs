@@ -613,10 +613,18 @@ async fn send_message(
     {
         let messages_snapshot = state.current_messages.read().await.clone();
         let now = chrono::Utc::now();
+        // 若会话已存在，保留原始 created_at，避免每次发消息都重置创建时间
+        let created_at = state
+            .session_store
+            .load(&session_id)
+            .await
+            .ok()
+            .map(|d| d.created_at)
+            .unwrap_or(now);
         let session_data = cncoder_core::session_store::SessionData {
             id: session_id.clone(),
             title: Some(message.chars().take(50).collect()),
-            created_at: now,
+            created_at,
             updated_at: now,
             status: cncoder_core::session::SessionStatus::Running,
             config: cncoder_core::session::SessionConfig::default(),

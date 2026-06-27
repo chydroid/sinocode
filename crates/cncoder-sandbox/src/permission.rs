@@ -274,10 +274,10 @@ impl PermissionManager {
             };
         }
 
-        // 检查域名白名单
+        // 检查域名白名单（精确匹配或合法子域名后缀匹配，避免子串匹配被绕过）
         if !self.config.allowed_domains.is_empty() {
             let in_allowed = self.config.allowed_domains.iter().any(|domain| {
-                target.contains(domain)
+                target == domain || target.ends_with(&format!(".{}", domain))
             });
             if !in_allowed && self.config.strict_mode {
                 return ApprovalResult::Denied {

@@ -155,6 +155,9 @@ export function useAgent() {
             setIsRunning(false);
             // 清除累积的 token 引用（token 已在 case "token" 中逐个添加到 events）
             currentTokensRef.current = "";
+            // 与 error 分支保持一致：推入 done 事件，确保下游 useEffect 能感知到 events 变化，
+            // 否则 ChatPanel 的事件分发 effect 会因 events.length 未变而早返回，导致 isLoading 永久为 true
+            setEvents(prev => [...prev, streamEvent]);
             break;
         }
       });

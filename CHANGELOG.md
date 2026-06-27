@@ -2,6 +2,90 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [0.1.6-alpha] - 2026-06-27
+
+### 6 轮全项目 Bug 审查与修复
+
+本轮对全部 8 个 crate 与 GUI 前端进行了 6 轮连续的静态审查与回归测试，共发现并修复 41 处 Bug（11 核心 + 9 工具 + 4 沙箱 + 1 插件 + 8 CLI + 2 服务端 + 8 GUI），另跳过 11 处需架构调整的非真实缺陷。所有修复均通过 `cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace --lib` 验证。
+
+#### cncoder-core（11 处）
+
+- **修复** `secrets_scan::mask_text` 整数下溢 panic：统一使用 `chars().collect()` 计算 `chars.len()`，`mask_len` 改用 `saturating_sub`
+- **修复** `post_edit` UTF-8 字节截断 panic：使用 `char_indices().take_while()` 在字符边界处截断输出
+- **修复** `context::extract_key_entities` 切片越界：在 `to_lowercase()` 后的 `lower` 上切片，避免字节边界不匹配
+- **修复** `context::should_auto_compact` 与 `usage_ratio` 除零：增加 `total_capacity == 0` 提前返回
+- **修复** `context::add_tool_result` 整数溢出：`saturating_mul(4)` 替代 `* 4`，`min(content.chars().count())` 保证不超长
+- **修复** `scaffold` TypeScript 模板语法错误：补全缺失的 `/*` 注释起止符
+- **修复** `dev_data` 追加模式导致数据重复：`OpenOptions` 改为 `truncate(true)` 覆盖写入
+- **修复** `dreaming` 记忆 ID 重复：引入 `id_counter` 为每次写入分配 `dream_{ts}_{n}` 唯一 ID
+- **修复** `scheduler::parse_cron_field` 字段范围未校验：新增 `check_range` 闭包校验 `[min, max]`，步进使用 `checked_add`
+- **修复** `scheduler::parse_interval` 整数溢出：`num * 60/3600/86400` 改为 `checked_mul`
+- **修复** `memory::overview` UTF-8 字节截断：先 `chars().collect()` 再 `take(500)`
+
+#### cncoder-tools（9 处）
+
+- **修复** `hashline::strip_hash_annotation` UTF-8 边界 panic：新增 `is_char_boundary(separator_start)` 校验
+- **修复** `hashline::resolve_hash_path` 工作目录前缀误判：归一化 `working_dir` 后再做 `starts_with` 检查
+- **修复** `patch::resolve_patch_path` 同上前缀误判：同样的归一化修复
+- **修复** `patch::apply_insert` 重复换行：基于 `after.ends_with('\n')` 与 `file_content[insert_pos..].starts_with('\n')` 条件插入
+- **修复** `executor::is_internal_address` SSRF 绕过：新增 IPv4-mapped IPv6 (`::ffff:a.b.c.d`) 检测并递归校验
+- **修复** `executor::map_fuzzy_pos_to_original` 字符/字节索引混用：重写为基于 `char_indices().peekable()` 的字节位置映射
+- **修复** `executor::execute_edit_file` CRLF 行偏移错位：使用 `line_byte_starts` Vec 计算字节位置
+- **修复** `tool_search` BM25 IDF 计算错误：`Vec<String>` 改为 `HashSet<String>` 对文档分词去重
+- **修复** `worktree` 误跳过自身工作目录：`.cncoder/worktrees` 改为 `.cncoder`，避免 worktree 内子目录被错误跳过
+
+#### cncoder-sandbox（4 处）
+
+- **修复** `permission::is_domain_allowed` 域名白名单绕过：`target.contains(domain)` 改为精确匹配或 `.{domain}` 后缀匹配
+- **修复** `audit::log` 覆盖写入丢失历史：`tokio::fs::write` 改为 `OpenOptions::new().append(true)`
+- **修复** `os_sandbox`（macOS）临时文件名可预测：基于 PID 的文件名改用 `Uuid::new_v4()`，避免竞态攻击
+- **修复** `os_sandbox`（macOS）seatbelt 策略可被注入：新增 `escape_seatbelt_string` 函数对目录/主机名进行转义
+
+#### cncoder-plugins（1 处）
+
+- **修复** `compat::commands` frontmatter 解析失败：定义 `CommandFrontMatter` 结构正确解析 YAML 头部
+
+#### cncoder-cli（8 处）
+
+- **修复** `tui` 滚动方向反转：交换 Up/Down 的 `saturating_add`/`saturating_sub`（2 处）
+- **修复** `tui` 除零 panic：`width = (input_area.width as usize).max(1)`
+- **修复** `tui` 重复消息渲染：增加 `!content.is_empty() || !tool_calls.is_empty()` 守卫
+- **修复** `tui` 工具调用乱序：从 `HashMap` 收集后 `sort_by_key(|(idx, _)| *idx)`
+- **修复** `headless` UTF-8 截断 panic：与 core 一致的 `char_indices` 模式
+- **修复** `headless` 工具调用乱序：同上索引排序
+- **修复** `main` 工具调用乱序：同上索引排序
+- **修复** `main::api_keys` 大小写敏感：`config.api_keys.insert(provider_name.to_lowercase(), ...)`
+
+#### cncoder-server（2 处）
+
+- **修复** `handlers::files` GET/POST 路径遍历：使用 `normalized.to_string_lossy().to_string()` 而非原始 `p.clone()`
+
+#### GUI 后端 / 前端（8 处）
+
+- **修复** `gui/src-tauri::lib` `created_at` 被覆盖：加载已存在会话保留原始 `created_at`，仅在新会话时使用 `now`
+- **修复** `Editor.tsx` `closeTab` 闭包陷阱：从 `tabsRef.current` 同步计算 `nextPath`，避免 setState updater 异步执行导致 `nextPath` 仍为 null
+- **修复** `Editor.tsx` DiffEditor 可被编辑：`readOnly: false` 改为 `readOnly: true`
+- **修复** `useAgent.ts` `done` 事件丢失：在 `case "done"` 分支补加 `setEvents(prev => [...prev, streamEvent])`，与 `error` 分支保持一致
+- **修复** `useSessions.ts` 搜索结果竞态：引入 `searchSeqRef` 递增序列号，过期结果丢弃
+- **修复** `useSessions.ts` 空查询时 `isSearching` 卡住：在空查询分支补加 `setIsSearching(false)`
+- **修复** `Settings.tsx` 卸载后 setState 内存泄漏：引入 `mountedRef` 与 `savedKeyTimerRef`，卸载时清理定时器
+- **修复** `Settings.tsx` `savedKey` 定时器泄漏：在 `saveConfig` 内通过 `savedKeyTimerRef.current` 跟踪最新定时器
+
+### 质量指标
+
+- **测试总数**：764 lib tests passed / 0 failed / 1 ignored（cncoder-core 427 + cncoder-tools 91 + cncoder-sandbox 41 + cncoder-plugins 160 等）
+- **Clippy 警告**：0（`-D warnings` 严格模式，含 `--all-targets`）
+- **TypeScript 类型检查**：通过（`tsc --noEmit` 无错误）
+- **版本一致性**：9 个 Cargo.toml + package.json + tauri.conf.json 统一为 0.1.6-alpha
+- **回归保障**：所有修复未引入新测试失败；现有测试套件全绿
+
+## [0.1.5-alpha] - 2026-06-26
+
+### 中间版本
+
+- **改进** 若干小幅度功能迭代与稳定性调整
+- **改进** 版本号统一到 0.1.5-alpha（未单独发布 CHANGELOG）
+
 ## [0.1.4-alpha] - 2026-06-25
 
 ### 与 OpenCode 对标的 5 轮深化改进（第二轮）

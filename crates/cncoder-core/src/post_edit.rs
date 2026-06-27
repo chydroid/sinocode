@@ -346,9 +346,17 @@ pub fn format_feedback(results: &[PostEditResult]) -> Option<String> {
             "【{}】{} 个错误\n```\n{}\n```\n\n",
             result.check_type,
             result.error_count,
-            // 截断过长的输出，只保留前 2000 字符
+            // 截断过长的输出，只保留前 2000 字节的安全字符边界
             if result.output.len() > 2000 {
-                format!("{}...(输出已截断)", &result.output[..2000])
+                // 使用 char_indices 找到不超过 2000 字节的最大字符边界
+                // 避免在多字节 UTF-8 字符（如中文/emoji）中间切片导致 panic
+                let end = result.output
+                    .char_indices()
+                    .take_while(|(i, _)| *i <= 2000)
+                    .last()
+                    .map(|(i, c)| i + c.len_utf8())
+                    .unwrap_or(0);
+                format!("{}...(输出已截断)", &result.output[..end])
             } else {
                 result.output.trim().to_string()
             }

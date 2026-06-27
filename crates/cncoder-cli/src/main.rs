@@ -1225,9 +1225,10 @@ impl ReplSession {
             }
         }
 
-        // 将工具调用按索引排序
-        let mut tool_calls: Vec<ToolCall> = tool_calls_map.into_values().collect();
-        tool_calls.sort_by_key(|tc| tc.id.clone());
+        // 将工具调用按索引排序（按流式解析时的 index 键，而非 id 字符串）
+        let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
+        tool_calls.sort_by_key(|(idx, _)| *idx);
+        let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
 
         // 更新 Token 统计（流式响应）
         if let Some(usage) = last_usage {
@@ -3821,7 +3822,8 @@ fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
                 }
                 k if k.starts_with("api_keys.") => {
                     let provider_name = k.strip_prefix("api_keys.").unwrap();
-                    config.api_keys.insert(provider_name.to_string(), value.clone());
+                    // 统一小写存储，与 config 加载时的规范化逻辑和 GUI 的存储方式保持一致
+                    config.api_keys.insert(provider_name.to_lowercase(), value.clone());
                 }
                 _ => {
                     println!("⚠️  未知配置项: {}", key);

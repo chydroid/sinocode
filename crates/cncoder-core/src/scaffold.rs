@@ -532,8 +532,7 @@ fn node_app_files() -> Vec<TemplateFile> {
         ),
         TemplateFile::new(
             "src/index.ts",
-            r#"{{description}}
-*/
+            r#"/* {{description}} */
 
 function greet(name: string): string {
   return `Hello, ${name}!`;

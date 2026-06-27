@@ -173,12 +173,16 @@ impl DreamingEngine {
 
         // 生成记忆条目
         let now = Utc::now();
+        // 为每条记忆生成唯一 ID（原实现所有条目共享同一时间戳导致 ID 重复）
+        let mut id_counter: u32 = 0;
+        let ts = now.timestamp_millis();
 
         for (error, count) in error_patterns {
             if count >= 2 {
                 // 出现2次以上的错误才记录
+                id_counter += 1;
                 new_memories.push(DreamMemory {
-                    id: format!("dream_{}", &now.timestamp_millis().to_string()[..10]),
+                    id: format!("dream_{}_{}", ts, id_counter),
                     pattern_type: PatternType::RecurringMistakes,
                     content: format!("反复出现的错误（{}次）: {}", count, error),
                     source_session_id: Some(session_id.to_string()),
@@ -190,8 +194,9 @@ impl DreamingEngine {
         }
 
         for workflow in workflow_patterns {
+            id_counter += 1;
             new_memories.push(DreamMemory {
-                id: format!("dream_{}", &now.timestamp_millis().to_string()[..10]),
+                id: format!("dream_{}_{}", ts, id_counter),
                 pattern_type: PatternType::SharedWorkflows,
                 content: format!("工作流模式: {}", workflow),
                 source_session_id: Some(session_id.to_string()),
@@ -202,8 +207,9 @@ impl DreamingEngine {
         }
 
         for decision in decision_patterns {
+            id_counter += 1;
             new_memories.push(DreamMemory {
-                id: format!("dream_{}", &now.timestamp_millis().to_string()[..10]),
+                id: format!("dream_{}_{}", ts, id_counter),
                 pattern_type: PatternType::ArchitecturalDecisions,
                 content: format!("架构决策: {}", decision),
                 source_session_id: Some(session_id.to_string()),

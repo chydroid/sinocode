@@ -77,7 +77,10 @@ pub fn strip_hash_annotation(line: &str) -> &str {
         let after_hash = &line[1..];
         if after_hash.len() >= HASH_LEN {
             let separator_start = HASH_LEN;
-            if after_hash[separator_start..].starts_with(HASHLINE_SEPARATOR) {
+            // 检查字节位置是否为有效字符边界，避免在多字节 UTF-8 字符中间切片导致 panic
+            if after_hash.is_char_boundary(separator_start)
+                && after_hash[separator_start..].starts_with(HASHLINE_SEPARATOR)
+            {
                 return &after_hash[separator_start + HASHLINE_SEPARATOR.len()..];
             }
         }
@@ -273,8 +276,10 @@ fn resolve_hash_path(file_path: &str, context: &ToolContext) -> ToolResult<std::
         )));
     }
     let working_dir = std::path::PathBuf::from(&context.working_dir);
+    let normalized_working_dir = normalize_path(&working_dir);
     let full_path = normalize_path(&working_dir.join(path));
-    if !full_path.starts_with(&working_dir) {
+    // 与规范化后的工作目录比较，避免 working_dir 含 "." 组件时检查失效
+    if !full_path.starts_with(&normalized_working_dir) {
         return Err(ToolError::PermissionDenied(format!(
             "路径逃逸出工作目录: {}",
             file_path

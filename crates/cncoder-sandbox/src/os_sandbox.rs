@@ -259,9 +259,10 @@ async fn execute_with_seatbelt(
     // 生成 Seatbelt 策略
     let policy = generate_seatbelt_policy(config);
 
+    // 使用 UUID 命名策略文件，避免同一进程内并发沙箱执行共享 PID 导致策略文件互相覆盖
     let policy_file = std::env::temp_dir().join(format!(
         "cncoder_sandbox_{}.sb",
-        std::process::id()
+        uuid::Uuid::new_v4()
     ));
     tokio::fs::write(&policy_file, &policy)
         .await
@@ -293,6 +294,11 @@ async fn execute_with_seatbelt(
 /// 生成 Seatbelt 策略
 #[cfg(target_os = "macos")]
 fn generate_seatbelt_policy(config: &OsSandboxConfig) -> String {
+    // 转义 Seatbelt 策略字符串中的特殊字符，防止目录/主机名注入额外策略规则
+    fn escape_seatbelt_string(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
     let mut rules = Vec::new();
 
     // 默认拒绝
@@ -303,13 +309,16 @@ fn generate_seatbelt_policy(config: &OsSandboxConfig) -> String {
     for dir in &config.writable_dirs {
         rules.push(format!(
             "(allow file-read* file-write* (subpath \"{}\"))",
-            dir
+            escape_seatbelt_string(dir)
         ));
     }
 
     // 允许只读目录
     for dir in &config.readonly_dirs {
-        rules.push(format!("(allow file-read* (subpath \"{}\"))", dir));
+        rules.push(format!(
+            "(allow file-read* (subpath \"{}\"))",
+            escape_seatbelt_string(dir)
+        ));
     }
 
     // 网络策略
@@ -320,7 +329,10 @@ fn generate_seatbelt_policy(config: &OsSandboxConfig) -> String {
         NetworkPolicy::AllowedHosts(hosts) => {
             rules.push("(deny network*)".to_string());
             for host in hosts {
-                rules.push(format!("(allow network* (host \"{}\"))", host));
+                rules.push(format!(
+                    "(allow network* (host \"{}\"))",
+                    escape_seatbelt_string(host)
+                ));
             }
         }
         NetworkPolicy::Full => {

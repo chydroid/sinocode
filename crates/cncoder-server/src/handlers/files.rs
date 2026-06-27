@@ -112,7 +112,8 @@ pub async fn get_file_tree(
                 p
             )));
         }
-        p.clone()
+        // 使用校验通过后的规范化路径，而非原始 p，避免 CWD != project_root 时读取错误目录
+        normalized.to_string_lossy().to_string()
     } else {
         project_root
     };
@@ -156,7 +157,8 @@ pub async fn get_file_tree_post(
         )));
     }
 
-    let tree = build_file_tree(root, max_depth, 0)?;
+    // 使用校验通过后的规范化路径，避免 CWD != project_root 时读取错误目录
+    let tree = build_file_tree(&normalized, max_depth, 0)?;
 
     Ok(Json(tree))
 }

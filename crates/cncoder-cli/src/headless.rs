@@ -334,10 +334,16 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                         )
                     };
 
-                    // 根据 effort 级别截断输出
+                    // 根据 effort 级别截断输出（按字节边界安全截断，避免在多字节 UTF-8 字符中间切片 panic）
                     let result_content = if result_content.len() > effort_truncate_output {
+                        let end = result_content
+                            .char_indices()
+                            .take_while(|(i, _)| *i <= effort_truncate_output)
+                            .last()
+                            .map(|(i, c)| i + c.len_utf8())
+                            .unwrap_or(0);
                         format!("{}...[输出已截断，共 {} 字符]",
-                            &result_content[..effort_truncate_output.min(result_content.len())],
+                            &result_content[..end],
                             result_content.len())
                     } else {
                         result_content.clone()
@@ -602,8 +608,10 @@ async fn collect_stream(
         }
     }
 
-    let mut tool_calls: Vec<ToolCall> = tool_calls_map.into_values().collect();
-    tool_calls.sort_by_key(|tc| tc.id.clone());
+    // 按 index 键排序，恢复模型返回的工具调用原始顺序
+    let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
+    tool_calls.sort_by_key(|(idx, _)| *idx);
+    let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
 
     Ok((content, tool_calls))
 }
