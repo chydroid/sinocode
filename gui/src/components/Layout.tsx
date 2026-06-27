@@ -12,6 +12,7 @@ import Dashboard from "./Dashboard";
 import Terminal from "./Terminal";
 import SearchPanel from "./SearchPanel";
 import Settings from "./Settings";
+import { DiffViewer } from "./DiffViewer";
 import { useAgent } from "../hooks/useAgent";
 import type { SessionDetail, AppConfig } from "../types";
 
@@ -35,6 +36,8 @@ export default function Layout() {
   const [rightPanel, setRightPanel] = useState<RightPanel>("chat");
   // 仪表盘可见状态
   const [dashboardVisible, setDashboardVisible] = useState(false);
+  // Diff 查看器可见状态（替换编辑器区域，类似仪表盘）
+  const [diffViewerVisible, setDiffViewerVisible] = useState(false);
   // 终端面板状态
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalHeight, setTerminalHeight] = useState(TERMINAL_DEFAULT_HEIGHT);
@@ -258,6 +261,7 @@ export default function Layout() {
         onToggleChatPanel={() => handleToggleRightPanel("chat")}
         onToggleSessionHistory={() => handleToggleRightPanel("sessionHistory")}
         onTogglePluginManager={() => handleToggleRightPanel("pluginManager")}
+        onToggleDiffViewer={() => setDiffViewerVisible(!diffViewerVisible)}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
         onToggleTerminal={handleToggleTerminal}
         onOpenSettings={() => setSettingsOpen(true)}
@@ -265,6 +269,7 @@ export default function Layout() {
         chatPanelCollapsed={rightPanelCollapsed || rightPanel !== "chat"}
         sessionHistoryActive={!rightPanelCollapsed && rightPanel === "sessionHistory"}
         pluginManagerActive={!rightPanelCollapsed && rightPanel === "pluginManager"}
+        diffViewerActive={diffViewerVisible}
         dashboardVisible={dashboardVisible}
         terminalOpen={terminalOpen}
       />
@@ -288,14 +293,20 @@ export default function Layout() {
           </>
         )}
 
-        {/* 中间区域：编辑器或仪表盘 + 终端 */}
+        {/* 中间区域：编辑器或仪表盘或 DiffViewer + 终端 */}
         <div className="flex-1 flex flex-col overflow-hidden">
           <div className="flex-1 overflow-hidden">
-            {dashboardVisible ? <Dashboard /> : <Editor />}
+            {dashboardVisible ? (
+              <Dashboard />
+            ) : diffViewerVisible ? (
+              <DiffViewer />
+            ) : (
+              <Editor />
+            )}
           </div>
 
           {/* 底部终端面板 */}
-          {terminalOpen && !dashboardVisible && (
+          {terminalOpen && !dashboardVisible && !diffViewerVisible && (
             <>
               {/* 终端拖拽分隔条 */}
               <div

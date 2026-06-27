@@ -8,6 +8,7 @@
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// 定时任务
@@ -369,6 +370,200 @@ impl Default for TaskScheduler {
 }
 
 // =============================================================================
+// 调度器后台运行器
+// =============================================================================
+
+/// 调度器后台运行器
+///
+/// 包装 `TaskScheduler` 在独立的后台 tokio 任务中运行，使其不依赖 CLI 会话
+/// 保持运行。
+///
+/// 借鉴 Claude Code 的独立后台任务调度器：
+///   - 后台 task 使用 `tokio::time::interval` 定时 tick
+///   - 每次 tick 检查到期任务并触发回调
+///   - 通过 `stop()` 优雅关闭
+///
+/// # 用法
+/// ```ignore
+/// let scheduler = Arc::new(Mutex::new(TaskScheduler::new()));
+/// let runner = SchedulerRunner::new(scheduler.clone());
+/// let handle = runner.start(move |event| {
+///     println!("调度事件: {:?}", event);
+/// }).await;
+/// // ... 后台运行中 ...
+/// handle.stop().await; // 优雅停止
+/// ```
+pub struct SchedulerRunner {
+    scheduler: Arc<std::sync::Mutex<TaskScheduler>>,
+}
+
+/// 调度器后台运行句柄
+///
+/// 通过 `stop()` 方法优雅停止后台调度循环。
+pub struct SchedulerHandle {
+    stop_tx: tokio::sync::oneshot::Sender<()>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SchedulerHandle {
+    /// 停止后台调度循环并等待后台任务退出
+    pub async fn stop(mut self) {
+        let _ = self.stop_tx.send(());
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// 默认 tick 间隔（秒）
+const DEFAULT_TICK_INTERVAL_SECS: u64 = 30;
+
+impl SchedulerRunner {
+    /// 创建调度器后台运行器
+    pub fn new(scheduler: Arc<std::sync::Mutex<TaskScheduler>>) -> Self {
+        Self { scheduler }
+    }
+
+    /// 启动后台调度循环
+    ///
+    /// # 参数
+    /// - `callback`: 任务触发时的回调函数，接收 `SchedulerEvent`
+    ///
+    /// # 返回
+    /// `SchedulerHandle`，可通过 `stop()` 停止
+    pub async fn start<F>(&self, callback: F) -> SchedulerHandle
+    where
+        F: Fn(SchedulerEvent) + Send + Sync + 'static,
+    {
+        self.start_with_interval(callback, DEFAULT_TICK_INTERVAL_SECS)
+            .await
+    }
+
+    /// 启动后台调度循环（自定义 tick 间隔）
+    ///
+    /// # 参数
+    /// - `callback`: 任务触发时的回调函数
+    /// - `tick_interval_secs`: tick 间隔（秒），最小 1 秒
+    pub async fn start_with_interval<F>(
+        &self,
+        callback: F,
+        tick_interval_secs: u64,
+    ) -> SchedulerHandle
+    where
+        F: Fn(SchedulerEvent) + Send + Sync + 'static,
+    {
+        let tick_secs = tick_interval_secs.max(1);
+        let scheduler = self.scheduler.clone();
+        let callback = Arc::new(callback);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let join_handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(tick_secs));
+            // 第一个 tick 立即触发，跳过（避免启动时立即检查）
+            interval.tick().await;
+
+            // pin stop_rx 使其可在 select! 循环中多次轮询
+            tokio::pin!(stop_rx);
+
+            loop {
+                // 等待下一个 tick 或停止信号
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = &mut stop_rx => {
+                        tracing::info!("调度器后台循环已停止");
+                        return;
+                    }
+                }
+
+                // 检查到期任务
+                let events = Self::check_due_tasks(&scheduler);
+                for event in events {
+                    callback(event);
+                }
+            }
+        });
+
+        SchedulerHandle {
+            stop_tx,
+            join_handle: Some(join_handle),
+        }
+    }
+
+    /// 检查到期任务并更新状态
+    ///
+    /// 锁定调度器，找出所有到期且启用的任务，更新它们的 last_run/next_run/run_count，
+    /// 返回触发的调度事件列表。
+    fn check_due_tasks(scheduler: &Arc<std::sync::Mutex<TaskScheduler>>) -> Vec<SchedulerEvent> {
+        let mut events = Vec::new();
+        let now = Utc::now();
+
+        let mut scheduler = scheduler.lock().unwrap();
+        let tasks = scheduler.list_tasks_mut();
+
+        for task in tasks.iter_mut() {
+            if !task.enabled {
+                continue;
+            }
+
+            // 检查是否到期
+            let due = task
+                .next_run
+                .as_ref()
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.with_timezone(&Utc) <= now)
+                .unwrap_or(false);
+
+            if !due {
+                continue;
+            }
+
+            // 触发事件
+            events.push(SchedulerEvent::TaskTriggered {
+                task_id: task.id.clone(),
+                command: task.command.clone(),
+            });
+
+            // 更新任务状态
+            task.last_run = Some(now.to_rfc3339());
+            task.run_count += 1;
+
+            // 计算下次执行时间
+            task.next_run = Self::compute_next_run(&task.schedule, &now);
+        }
+
+        events
+    }
+
+    /// 根据调度模式计算下次执行时间
+    fn compute_next_run(schedule: &ScheduleMode, now: &DateTime<Utc>) -> Option<String> {
+        match schedule {
+            ScheduleMode::Cron { expression } => {
+                parse_cron(expression)
+                    .ok()
+                    .map(|s| s.next_run_after(now).to_rfc3339())
+            }
+            ScheduleMode::Interval { seconds, .. } => {
+                let next = *now
+                    + chrono::Duration::from_std(std::time::Duration::from_secs(*seconds))
+                        .unwrap_or(chrono::Duration::seconds(300));
+                Some(next.to_rfc3339())
+            }
+            ScheduleMode::Once { .. } => {
+                // 一次性任务不设置下次执行时间
+                None
+            }
+        }
+    }
+}
+
+impl TaskScheduler {
+    /// 获取所有任务的可变引用（供 SchedulerRunner 使用）
+    fn list_tasks_mut(&mut self) -> &mut Vec<ScheduledTask> {
+        &mut self.tasks
+    }
+}
+
+// =============================================================================
 // 单元测试
 // =============================================================================
 
@@ -467,5 +662,198 @@ mod tests {
         assert!(next > now);
         assert_eq!(next.hour(), 9);
         assert_eq!(next.minute(), 0);
+    }
+
+    // ── SchedulerRunner 测试 ──
+
+    #[test]
+    fn test_check_due_tasks_finds_overdue_task() {
+        let mut scheduler = TaskScheduler::new();
+        scheduler
+            .add_interval_task("测试".to_string(), "5m", "/review".to_string(), None)
+            .unwrap();
+
+        // 手动将 next_run 设为过去时间，使其立即到期
+        {
+            let tasks = scheduler.list_tasks_mut();
+            let past = (Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+            tasks[0].next_run = Some(past);
+        }
+
+        let scheduler_arc = std::sync::Arc::new(std::sync::Mutex::new(scheduler));
+        let events = SchedulerRunner::check_due_tasks(&scheduler_arc);
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            SchedulerEvent::TaskTriggered { task_id, command } => {
+                assert!(task_id.starts_with("interval_"));
+                assert_eq!(command, "/review");
+            }
+            _ => panic!("期望 TaskTriggered 事件"),
+        }
+
+        // 验证任务状态已更新
+        let scheduler = scheduler_arc.lock().unwrap();
+        let task = &scheduler.list_tasks()[0];
+        assert_eq!(task.run_count, 1);
+        assert!(task.last_run.is_some());
+        // next_run 应已更新为未来时间
+        let next_run = task.next_run.as_ref().unwrap();
+        let next = DateTime::parse_from_rfc3339(next_run).unwrap().with_timezone(&Utc);
+        assert!(next > Utc::now());
+    }
+
+    #[test]
+    fn test_check_due_tasks_skips_disabled() {
+        let mut scheduler = TaskScheduler::new();
+        let id = scheduler
+            .add_interval_task("测试".to_string(), "5m", "/review".to_string(), None)
+            .unwrap();
+        scheduler.toggle_task(&id); // 禁用
+
+        // 设为过去时间
+        {
+            let tasks = scheduler.list_tasks_mut();
+            let past = (Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+            tasks[0].next_run = Some(past);
+        }
+
+        let scheduler_arc = std::sync::Arc::new(std::sync::Mutex::new(scheduler));
+        let events = SchedulerRunner::check_due_tasks(&scheduler_arc);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn test_check_due_tasks_skips_future_tasks() {
+        let mut scheduler = TaskScheduler::new();
+        scheduler
+            .add_interval_task("未来任务".to_string(), "5m", "/review".to_string(), None)
+            .unwrap();
+        // next_run 默认是未来时间，不会触发
+
+        let scheduler_arc = std::sync::Arc::new(std::sync::Mutex::new(scheduler));
+        let events = SchedulerRunner::check_due_tasks(&scheduler_arc);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn test_compute_next_run_cron() {
+        let schedule = ScheduleMode::Cron {
+            expression: "0 9 * * *".to_string(),
+        };
+        let now = Utc::now();
+        let next = SchedulerRunner::compute_next_run(&schedule, &now);
+        assert!(next.is_some());
+        let next_time = DateTime::parse_from_rfc3339(&next.unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(next_time.hour(), 9);
+        assert_eq!(next_time.minute(), 0);
+        assert!(next_time > now);
+    }
+
+    #[test]
+    fn test_compute_next_run_interval() {
+        let schedule = ScheduleMode::Interval {
+            seconds: 300,
+            description: "5m".to_string(),
+        };
+        let now = Utc::now();
+        let next = SchedulerRunner::compute_next_run(&schedule, &now);
+        assert!(next.is_some());
+        let next_time = DateTime::parse_from_rfc3339(&next.unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        // 5 分钟后
+        let diff = next_time - now;
+        assert!(diff.num_seconds() >= 299 && diff.num_seconds() <= 301);
+    }
+
+    #[test]
+    fn test_compute_next_run_once() {
+        let schedule = ScheduleMode::Once {
+            delay_seconds: 60,
+        };
+        let now = Utc::now();
+        let next = SchedulerRunner::compute_next_run(&schedule, &now);
+        assert!(next.is_none()); // 一次性任务无下次执行
+    }
+
+    #[tokio::test]
+    async fn test_scheduler_runner_start_and_stop() {
+        let mut scheduler = TaskScheduler::new();
+        scheduler
+            .add_interval_task("测试".to_string(), "1m", "/test".to_string(), None)
+            .unwrap();
+        let scheduler_arc = std::sync::Arc::new(std::sync::Mutex::new(scheduler));
+
+        let runner = SchedulerRunner::new(scheduler_arc.clone());
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter_clone = counter.clone();
+
+        // 启动后台循环（1 秒 tick）
+        let handle = runner
+            .start_with_interval(
+                move |_event| {
+                    counter_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                },
+                1,
+            )
+            .await;
+
+        // 等待 2.5 秒，应该至少触发 2 次 tick（但任务未到期，所以 counter 仍为 0）
+        tokio::time::sleep(tokio::time::Duration::from_millis(2500)).await;
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "任务未到期，不应触发回调"
+        );
+
+        // 停止后台循环
+        handle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_scheduler_runner_triggers_due_task() {
+        let mut scheduler = TaskScheduler::new();
+        scheduler
+            .add_interval_task("到期任务".to_string(), "1m", "/due".to_string(), None)
+            .unwrap();
+
+        // 设为过去时间使其立即到期
+        {
+            let tasks = scheduler.list_tasks_mut();
+            let past = (Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+            tasks[0].next_run = Some(past);
+        }
+
+        let scheduler_arc = std::sync::Arc::new(std::sync::Mutex::new(scheduler));
+        let runner = SchedulerRunner::new(scheduler_arc.clone());
+
+        let triggered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let triggered_clone = triggered.clone();
+
+        let handle = runner
+            .start_with_interval(
+                move |event| {
+                    if let SchedulerEvent::TaskTriggered { command, .. } = event {
+                        triggered_clone.lock().unwrap().push(command);
+                    }
+                },
+                1,
+            )
+            .await;
+
+        // 等待足够时间让 tick 触发（1 秒 tick + 处理时间）
+        tokio::time::sleep(tokio::time::Duration::from_millis(1800)).await;
+
+        handle.stop().await;
+
+        let triggered = triggered.lock().unwrap();
+        assert!(
+            !triggered.is_empty(),
+            "应至少触发一次到期任务"
+        );
+        assert_eq!(triggered[0], "/due");
     }
 }

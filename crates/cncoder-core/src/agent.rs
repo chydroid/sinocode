@@ -1302,7 +1302,14 @@ impl AgentLoop {
 
         // 创建 CheckpointCallback 包装器并设置到 ToolExecutor 的上下文中
         let callback = Arc::new(crate::checkpoint::CheckpointCallbackWrapper::new(manager));
+        self.set_checkpoint_callback(callback);
+    }
 
+    /// 设置共享的检查点回调（允许外部持有同一 Arc 以便 GUI 等上层访问）
+    ///
+    /// 与 `set_checkpoint_manager` 不同，此方法接受外部已创建的 `Arc<CheckpointCallbackWrapper>`，
+    /// 使得调用方（如 GUI 的 AppState）可以持有同一引用，在 Agent 运行结束后仍能访问检查点。
+    pub fn set_checkpoint_callback(&mut self, callback: Arc<crate::checkpoint::CheckpointCallbackWrapper>) {
         // 将回调设置到 ToolExecutor 的 context 中
         if let Some(executor) = Arc::get_mut(&mut self.executor) {
             executor.context_mut().checkpoint_callback = Some(callback.clone());
@@ -1312,6 +1319,14 @@ impl AgentLoop {
 
         // 保存回调引用以便 rewind 等操作
         self.checkpoint_callback = Some(callback);
+    }
+
+    /// 获取检查点回调的 Arc 引用（用于外部共享访问）
+    ///
+    /// 返回 `Option<Arc<CheckpointCallbackWrapper>>`，调用方可持有该 Arc
+    /// 在 Agent 运行结束后继续访问检查点（如列出、对比、回滚）。
+    pub fn checkpoint_callback_arc(&self) -> Option<Arc<crate::checkpoint::CheckpointCallbackWrapper>> {
+        self.checkpoint_callback.clone()
     }
 
     /// 获取检查点管理器引用（如果存在）

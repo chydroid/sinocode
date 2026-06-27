@@ -48,6 +48,9 @@ pub enum InteractionType {
 
 impl InteractionType {
     /// 从字符串解析
+    ///
+    /// 注：方法名借用 `FromStr` 语义但返回 `Option`，故未直接实现 `std::str::FromStr`。
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "code_generation" | "generation" | "generate" => Some(Self::CodeGeneration),
@@ -386,6 +389,7 @@ impl DevDataCollector {
         let mut records = self.records.lock().unwrap();
         records.push(record);
         // 超过 1000 条时自动持久化
+        #[allow(clippy::manual_is_multiple_of)]
         if records.len() % 1000 == 0 {
             drop(records);
             self.save_to_disk();
@@ -762,7 +766,7 @@ mod tests {
 
     #[test]
     fn test_outcome_variants() {
-        let outcomes = vec![
+        let outcomes = [
             InteractionOutcome::Accepted,
             InteractionOutcome::Rejected,
             InteractionOutcome::PartiallyAccepted,

@@ -124,6 +124,7 @@ async fn main() -> anyhow::Result<()> {
         command_timeout_secs: 120,
         os_sandbox_config: None,
         checkpoint_callback: None,
+        edit_transaction_callback: None,
         skill_loader: None,
         output_callback: None,
         allowed_commands: if config.general.allowed_commands.is_empty() {
@@ -313,6 +314,7 @@ mod tests {
             command_timeout_secs: 120,
             os_sandbox_config: None,
             checkpoint_callback: None,
+            edit_transaction_callback: None,
             skill_loader: None,
             output_callback: None,
             allowed_commands: None,

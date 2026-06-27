@@ -1288,6 +1288,7 @@ async fn match_tool_and_execute(
         "git_status" => execute_git_status(args, context).await,
         "web_search" => execute_web_search(args, context).await,
         "web_fetch" => execute_web_fetch(args, context).await,
+        "list_ollama_models" => execute_list_ollama_models(args, context).await,
         "ask_user" => execute_ask_user(args, context).await,
         // ── 新增工具 ──
         "list_directory" => execute_list_directory(args, context).await,
@@ -1303,6 +1304,11 @@ async fn match_tool_and_execute(
         "grep_search" => execute_grep_search(args, context).await,
         "symbol_search" => execute_symbol_search(args, context).await,
         "count_lines" => execute_count_lines(args, context).await,
+        "repo_map" => execute_repo_map(args, context).await,
+        "begin_edit_transaction" => execute_begin_edit_transaction(args, context).await,
+        "commit_edit_transaction" => execute_commit_edit_transaction(args, context).await,
+        "rollback_edit_transaction" => execute_rollback_edit_transaction(args, context).await,
+        "list_edit_transactions" => execute_list_edit_transactions(args, context).await,
         "env_info" => execute_env_info(args, context).await,
         "list_processes" => execute_list_processes(args, context).await,
         "disk_usage" => execute_disk_usage(args, context).await,
@@ -2753,9 +2759,12 @@ async fn execute_web_search(
     ))
 }
 
-/// 执行 web_fetch：获取网页内容
+/// 执行 web_fetch：获取网页内容并按指定格式输出
 ///
-/// 参数: url (必须)
+/// 参数:
+///   - url (必须): 网页 URL
+///   - format (可选, 默认 markdown): 输出格式 markdown/text/raw
+///   - max_length (可选, 默认 50000): 最大字符数
 async fn execute_web_fetch(
     args: &serde_json::Value,
     _context: &ToolContext,
@@ -2764,6 +2773,16 @@ async fn execute_web_fetch(
         tool: "web_fetch".to_string(),
         message: "缺少必需参数 url".to_string(),
     })?;
+
+    let format = args
+        .get("format")
+        .and_then(|v| v.as_str())
+        .unwrap_or("markdown");
+    let max_length = args
+        .get("max_length")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(50_000);
 
     // SSRF 防护：校验 URL 协议和目标地址
     let parsed = reqwest::Url::parse(url).map_err(|e| ToolError::InvalidArguments {
@@ -2801,14 +2820,322 @@ async fn execute_web_fetch(
         tool: "web_fetch".to_string(),
         message: format!("请求失败: {}", e),
     })?;
+
+    // 检查重定向（3xx）：返回提示而非跟随，保持安全策略
+    let status = response.status();
+    if status.is_redirection() {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        return Ok(ToolExecutionResult::success(
+            "web_fetch",
+            format!(
+                "重定向 {} → {}（出于安全策略不自动跟随，请显式提供新 URL）",
+                status.as_u16(),
+                location
+            ),
+        ));
+    }
+
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
     let content = response.text().await.map_err(|e| ToolError::ExecutionFailed {
         tool: "web_fetch".to_string(),
         message: format!("读取响应失败: {}", e),
     })?;
+
+    // 按格式处理内容
+    let processed = match format {
+        "raw" => content,
+        "text" => html_to_text(&content),
+        "markdown" | _ => {
+            // 仅当响应声明为 HTML 时才做 Markdown 转换；否则退化为 text
+            if content_type.contains("html") {
+                html_to_markdown(&content)
+            } else {
+                html_to_text(&content)
+            }
+        }
+    };
+
     Ok(ToolExecutionResult::success(
         "web_fetch",
-        truncate_output_smart(&content, 50000),
+        truncate_output_smart(&processed, max_length),
     ))
+}
+
+/// 执行 list_ollama_models：探测本地 Ollama 服务并列出已安装模型
+///
+/// 参数:
+///   - base_url (可选, 默认 http://localhost:11434): Ollama 根地址
+async fn execute_list_ollama_models(
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let base_url = args
+        .get("base_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("http://localhost:11434");
+
+    // SSRF 防护：仅允许 localhost 或 127.0.0.1 主机
+    if let Ok(parsed) = reqwest::Url::parse(base_url) {
+        if let Some(host) = parsed.host_str() {
+            if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+                return Err(ToolError::InvalidArguments {
+                    tool: "list_ollama_models".to_string(),
+                    message: format!(
+                        "出于安全考虑，仅允许访问 localhost，当前主机: {}",
+                        host
+                    ),
+                });
+            }
+        }
+    }
+
+    let caps = cncoder_models::provider::detect_ollama_capabilities(base_url).await;
+
+    if !caps.available {
+        return Ok(ToolExecutionResult::success(
+            "list_ollama_models",
+            format!(
+                "Ollama 服务在 {} 不可达。请确认 Ollama 已安装并运行（ollama serve）。",
+                base_url
+            ),
+        ));
+    }
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Ollama 服务可达（版本: {}）",
+        caps.version.as_deref().unwrap_or("未知")
+    ));
+    lines.push(format!("已安装模型数: {}", caps.models.len()));
+    lines.push(format!("检测到视觉模型: {}", caps.has_vision_model));
+    lines.push(String::new());
+    lines.push("模型列表:".to_string());
+
+    if caps.models.is_empty() {
+        lines.push("  (无)".to_string());
+    } else {
+        for m in &caps.models {
+            let size_mb = m.size / (1024 * 1024);
+            lines.push(format!(
+                "  - {} ({} MB, 参数量: {}, 量化: {})",
+                m.name,
+                size_mb,
+                m.parameter_size.as_deref().unwrap_or("?"),
+                m.quantization_level.as_deref().unwrap_or("?"),
+            ));
+        }
+    }
+
+    Ok(ToolExecutionResult::success(
+        "list_ollama_models",
+        lines.join("\n"),
+    ))
+}
+
+// =============================================================================
+// HTML 转换辅助函数（轻量级实现，不引入额外依赖）
+// =============================================================================
+
+/// 将 HTML 转为纯文本：去标签、解码实体、压缩空白
+fn html_to_text(html: &str) -> String {
+    // 1. 去除 script/style/noscript 块
+    let without_scripts = strip_html_blocks(html, &["script", "style", "noscript", "head"]);
+
+    // 2. 去除所有 HTML 标签
+    let tag_re = regex::Regex::new(r"<[^>]+>").unwrap();
+    let no_tags = tag_re.replace_all(&without_scripts, "");
+
+    // 3. 解码 HTML 实体
+    let decoded = decode_html_entities(&no_tags);
+
+    // 4. 压缩连续空白为单个空格，保留换行
+    let mut out = String::with_capacity(decoded.len());
+    let mut prev_ws = false;
+    for ch in decoded.chars() {
+        if ch == '\n' || ch == '\r' {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            prev_ws = false;
+        } else if ch.is_whitespace() {
+            prev_ws = true;
+        } else {
+            if prev_ws && !out.is_empty() && !out.ends_with('\n') {
+                out.push(' ');
+            }
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// 将 HTML 转为简易 Markdown：保留标题、列表、链接、代码块、段落结构
+fn html_to_markdown(html: &str) -> String {
+    // 1. 去除 script/style/head
+    let without_scripts = strip_html_blocks(html, &["script", "style", "noscript", "head"]);
+
+    // 2. 提取 <title> 用于首行（若有）
+    let title = extract_first_match(html, &["title"])
+        .map(|t| format!("# {}\n\n", t.trim()));
+
+    // 3. 逐标签替换为 Markdown 等价物
+    //    注意：顺序很重要，先处理块级元素
+    let mut s = without_scripts;
+
+    // 代码块 <pre><code>...</code></pre>
+    let pre_code_re = regex::Regex::new(r"(?is)<pre[^>]*>[\s\S]*?<code[^>]*>([\s\S]*?)</code>[\s\S]*?</pre>").unwrap();
+    s = pre_code_re.replace_all(&s, |c: &regex::Captures| {
+        format!("\n```\n{}\n```\n", decode_html_entities(&c[1]))
+    }).to_string();
+    // 独立 <pre>
+    let pre_re = regex::Regex::new(r"(?is)<pre[^>]*>([\s\S]*?)</pre>").unwrap();
+    s = pre_re.replace_all(&s, |c: &regex::Captures| {
+        format!("\n```\n{}\n```\n", decode_html_entities(&c[1]))
+    }).to_string();
+    // 行内 <code>
+    let code_re = regex::Regex::new(r"(?is)<code[^>]*>([\s\S]*?)</code>").unwrap();
+    s = code_re.replace_all(&s, |c: &regex::Captures| {
+        format!("`{}`", decode_html_entities(&c[1]))
+    }).to_string();
+
+    // 标题 h1-h6
+    for (tag, prefix) in [
+        ("h1", "# "), ("h2", "## "), ("h3", "### "),
+        ("h4", "#### "), ("h5", "##### "), ("h6", "###### "),
+    ] {
+        let re = regex::Regex::new(&format!(r"(?is)<{}[^>]*>([\s\S]*?)</{}>", tag, tag)).unwrap();
+        s = re.replace_all(&s, |c: &regex::Captures| {
+            format!("\n{}{}\n", prefix, html_to_text(&c[1]))
+        }).to_string();
+    }
+
+    // 链接 <a href="...">text</a>
+    let a_re = regex::Regex::new(r#"(?is)<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)</a>"#).unwrap();
+    s = a_re.replace_all(&s, |c: &regex::Captures| {
+        let href = &c[1];
+        let text = html_to_text(&c[2]);
+        if text.is_empty() {
+            format!("[{}]({})", href, href)
+        } else {
+            format!("[{}]({})", text, href)
+        }
+    }).to_string();
+
+    // 图片 <img src="..." alt="...">
+    let img_re = regex::Regex::new(r#"(?is)<img\s+[^>]*src=["']([^"']+)["'][^>]*alt=["']([^"']*)["'][^>]*/??>"#).unwrap();
+    s = img_re.replace_all(&s, |c: &regex::Captures| {
+        format!("![{}]({})", &c[2], &c[1])
+    }).to_string();
+    let img_re2 = regex::Regex::new(r#"(?is)<img\s+[^>]*src=["']([^"']+)["'][^>]*/??>"#).unwrap();
+    s = img_re2.replace_all(&s, |c: &regex::Captures| {
+        format!("![]({})", &c[1])
+    }).to_string();
+
+    // 列表 <ul>/<ol> + <li>
+    let li_re = regex::Regex::new(r"(?is)<li[^>]*>([\s\S]*?)</li>").unwrap();
+    s = li_re.replace_all(&s, |c: &regex::Captures| {
+        format!("\n- {}", html_to_text(&c[1]).replace('\n', " "))
+    }).to_string();
+    let ul_re = regex::Regex::new(r"(?is)</?[uo]l[^>]*>").unwrap();
+    s = ul_re.replace_all(&s, "\n").to_string();
+
+    // 引用 <blockquote>
+    let bq_re = regex::Regex::new(r"(?is)<blockquote[^>]*>([\s\S]*?)</blockquote>").unwrap();
+    s = bq_re.replace_all(&s, |c: &regex::Captures| {
+        let inner = html_to_text(&c[1]);
+        let quoted: Vec<String> = inner.lines().map(|l| format!("> {}", l)).collect();
+        format!("\n{}\n", quoted.join("\n"))
+    }).to_string();
+
+    // 段落 <p> 和 <br>
+    let p_re = regex::Regex::new(r"(?is)</p>").unwrap();
+    s = p_re.replace_all(&s, "\n\n").to_string();
+    let p_open_re = regex::Regex::new(r"(?is)<p[^>]*>").unwrap();
+    s = p_open_re.replace_all(&s, "").to_string();
+    let br_re = regex::Regex::new(r"(?is)<br\s*/?>").unwrap();
+    s = br_re.replace_all(&s, "\n").to_string();
+
+    // 强调 <strong>/<b> → **, <em>/<i> → *
+    let strong_re = regex::Regex::new(r"(?is)</?(?:strong|b)[^>]*>").unwrap();
+    s = strong_re.replace_all(&s, "**").to_string();
+    let em_re = regex::Regex::new(r"(?is)</?(?:em|i)[^>]*>").unwrap();
+    s = em_re.replace_all(&s, "*").to_string();
+
+    // 去除剩余所有 HTML 标签
+    let tag_re = regex::Regex::new(r"<[^>]+>").unwrap();
+    s = tag_re.replace_all(&s, "").to_string();
+
+    // 解码 HTML 实体
+    s = decode_html_entities(&s);
+
+    // 压缩 3+ 连续换行为 2 个
+    let blank_re = regex::Regex::new(r"\n{3,}").unwrap();
+    s = blank_re.replace_all(&s, "\n\n").to_string();
+
+    let body = s.trim().to_string();
+    if let Some(t) = title {
+        format!("{}\n{}", t, body)
+    } else {
+        body
+    }
+}
+
+/// 移除指定的 HTML 块标签（含内容）
+fn strip_html_blocks(html: &str, tags: &[&str]) -> String {
+    let mut result = html.to_string();
+    for tag in tags {
+        let pattern = format!(r"(?is)<{}[^>]*>[\s\S]*?</{}>", tag, tag);
+        if let Ok(re) = regex::Regex::new(&pattern) {
+            result = re.replace_all(&result, "").to_string();
+        }
+        // 处理自闭合或未闭合的 script/style
+        let pattern_self = format!(r"(?is)<{}[^>]*/?>", tag);
+        if let Ok(re) = regex::Regex::new(&pattern_self) {
+            result = re.replace_all(&result, "").to_string();
+        }
+    }
+    result
+}
+
+/// 提取指定标签的首次匹配内容（去标签）
+fn extract_first_match(html: &str, tags: &[&str]) -> Option<String> {
+    for tag in tags {
+        let pattern = format!(r"(?is)<{}[^>]*>([\s\S]*?)</{}>", tag, tag);
+        if let Ok(re) = regex::Regex::new(&pattern) {
+            if let Some(caps) = re.captures(html) {
+                return Some(html_to_text(&caps[1]));
+            }
+        }
+    }
+    None
+}
+
+/// 解码常见 HTML 实体
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&copy;", "©")
+        .replace("&reg;", "®")
+        .replace("&trade;", "™")
+        .replace("&hellip;", "…")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
 }
 
 /// 判断主机地址是否为内网/保留地址
@@ -3887,6 +4214,272 @@ async fn execute_count_lines(
     ))
 }
 
+/// 执行 repo_map：生成项目仓库符号地图
+///
+/// 参数: path (可选, 默认工作目录), max_tokens (可选, 默认 2000)
+async fn execute_repo_map(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let target_path = get_optional_string_arg(args, "path")
+        .map(|p| resolve_path(p, context))
+        .transpose()?
+        .unwrap_or_else(|| PathBuf::from(&context.working_dir));
+
+    let max_tokens = get_optional_string_arg(args, "max_tokens")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(2000);
+
+    // 1 token ≈ 4 字符，限制在 [500, 8000] 区间
+    let max_chars = (max_tokens.saturating_mul(4)).clamp(2000, 32000);
+
+    let root = if target_path.is_dir() {
+        target_path.clone()
+    } else {
+        return Err(ToolError::ExecutionFailed {
+            tool: "repo_map".to_string(),
+            message: format!("路径不是目录: {}", target_path.display()),
+        });
+    };
+
+    // 在 spawn_blocking 中执行同步文件扫描，避免阻塞异步运行时
+    let root_clone = root.clone();
+    let (rendered, stats) = tokio::task::spawn_blocking(move || {
+        let repo_map = crate::repo_map::RepoMap::build(&root_clone);
+        let stats = repo_map.stats();
+        let rendered = repo_map.render(max_chars);
+        (rendered, stats)
+    })
+    .await
+    .map_err(|e| ToolError::ExecutionFailed {
+        tool: "repo_map".to_string(),
+        message: format!("扫描任务失败: {}", e),
+    })?;
+
+    let header = format!(
+        "# Repo Map: {} | {} files, {} symbols, {} refs, {} unique\n\n",
+        target_path.display(),
+        stats.file_count,
+        stats.symbol_count,
+        stats.reference_count,
+        stats.unique_symbols
+    );
+
+    let full_output = format!("{}{}", header, rendered);
+
+    Ok(ToolExecutionResult::success(
+        "repo_map",
+        truncate_output_smart(&full_output, 40000),
+    ))
+}
+
+// =============================================================================
+// 多文件原子编辑事务
+// =============================================================================
+
+/// 执行 begin_edit_transaction：开始一个多文件原子编辑事务
+///
+/// 参数: description (必需), affected_files (必需, 字符串数组)
+async fn execute_begin_edit_transaction(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let callback = context
+        .edit_transaction_callback
+        .as_ref()
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            tool: "begin_edit_transaction".to_string(),
+            message: "编辑事务回调未配置（edit_transaction_callback 为 None）".to_string(),
+        })?;
+
+    let description = get_string_arg(args, "description")?;
+
+    let affected_files: Vec<String> = args
+        .get("affected_files")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "begin_edit_transaction".to_string(),
+            message: "缺少必需的数组参数: affected_files".to_string(),
+        })?
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .collect();
+
+    if affected_files.is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: "begin_edit_transaction".to_string(),
+            message: "affected_files 不能为空".to_string(),
+        });
+    }
+
+    let tx_id = callback
+        .begin_transaction(description, affected_files.clone())
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "begin_edit_transaction".to_string(),
+            message: format!("开始事务失败: {}", e),
+        })?;
+
+    let output = format!(
+        "✓ 事务已开始\n  ID: {}\n  描述: {}\n  受影响文件 ({}):\n{}\n\n现在可以执行多个 edit_file/write_file 操作。全部成功后调用 commit_edit_transaction 提交；任一失败调用 rollback_edit_transaction 回滚。",
+        tx_id,
+        callback
+            .get_transaction(&tx_id)
+            .await
+            .map(|t| t.description)
+            .unwrap_or_default(),
+        affected_files.len(),
+        affected_files
+            .iter()
+            .map(|f| format!("    - {}", f))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    Ok(ToolExecutionResult::success(
+        "begin_edit_transaction",
+        output,
+    ))
+}
+
+/// 执行 commit_edit_transaction：提交编辑事务
+///
+/// 参数: transaction_id (必需)
+async fn execute_commit_edit_transaction(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let callback = context
+        .edit_transaction_callback
+        .as_ref()
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            tool: "commit_edit_transaction".to_string(),
+            message: "编辑事务回调未配置".to_string(),
+        })?;
+
+    let tx_id = get_string_arg(args, "transaction_id")?;
+
+    let tx = callback
+        .commit_transaction(tx_id)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "commit_edit_transaction".to_string(),
+            message: format!("提交事务失败: {}", e),
+        })?;
+
+    let output = format_transaction_info("✓ 事务已提交", &tx);
+    Ok(ToolExecutionResult::success(
+        "commit_edit_transaction",
+        output,
+    ))
+}
+
+/// 执行 rollback_edit_transaction：回滚编辑事务
+///
+/// 参数: transaction_id (必需)
+async fn execute_rollback_edit_transaction(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let callback = context
+        .edit_transaction_callback
+        .as_ref()
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            tool: "rollback_edit_transaction".to_string(),
+            message: "编辑事务回调未配置".to_string(),
+        })?;
+
+    let tx_id = get_string_arg(args, "transaction_id")?;
+
+    let tx = callback
+        .rollback_transaction(tx_id)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "rollback_edit_transaction".to_string(),
+            message: format!("回滚事务失败: {}", e),
+        })?;
+
+    let output = format_transaction_info("✓ 事务已回滚（所有文件已恢复到事务开始前状态）", &tx);
+    Ok(ToolExecutionResult::success(
+        "rollback_edit_transaction",
+        output,
+    ))
+}
+
+/// 执行 list_edit_transactions：列出编辑事务
+///
+/// 参数: active_only (可选, 默认 false)
+async fn execute_list_edit_transactions(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let callback = context
+        .edit_transaction_callback
+        .as_ref()
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            tool: "list_edit_transactions".to_string(),
+            message: "编辑事务回调未配置".to_string(),
+        })?;
+
+    let active_only = get_optional_bool_arg(args, "active_only").unwrap_or(false);
+
+    let transactions = if active_only {
+        callback.list_active_transactions().await
+    } else {
+        callback.list_all_transactions().await
+    };
+
+    if transactions.is_empty() {
+        let label = if active_only { "活跃事务" } else { "事务" };
+        return Ok(ToolExecutionResult::success(
+            "list_edit_transactions",
+            format!("（无{}）", label),
+        ));
+    }
+
+    let mut output = if active_only {
+        format!("活跃事务 ({}):\n", transactions.len())
+    } else {
+        format!("所有事务 ({}):\n", transactions.len())
+    };
+
+    for tx in &transactions {
+        output.push_str(&format!(
+            "\n  • [{}] {} ({})\n    文件: {}\n    操作数: {}\n",
+            tx.id.chars().take(8).collect::<String>(),
+            tx.description,
+            tx.state,
+            tx.affected_files.join(", "),
+            tx.operations
+        ));
+        if let Some(reason) = &tx.failure_reason {
+            output.push_str(&format!("    失败原因: {}\n", reason));
+        }
+    }
+
+    Ok(ToolExecutionResult::success(
+        "list_edit_transactions",
+        output,
+    ))
+}
+
+/// 格式化事务信息为可读文本
+fn format_transaction_info(header: &str, tx: &crate::types::TransactionInfo) -> String {
+    let mut output = format!("{}\n  ID: {}\n  描述: {}\n  状态: {}\n  操作数: {}\n",
+        header, tx.id, tx.description, tx.state, tx.operations);
+    output.push_str(&format!("  受影响文件 ({}):\n", tx.affected_files.len()));
+    for f in &tx.affected_files {
+        output.push_str(&format!("    - {}\n", f));
+    }
+    if let Some(cp) = &tx.checkpoint_id {
+        output.push_str(&format!("  检查点: {}...\n", cp.chars().take(8).collect::<String>()));
+    }
+    if let Some(reason) = &tx.failure_reason {
+        output.push_str(&format!("  失败原因: {}\n", reason));
+    }
+    output
+}
+
 /// 执行 env_info：获取环境信息
 ///
 /// 无参数
@@ -4472,6 +5065,7 @@ mod tests {
             command_timeout_secs: 0,
             os_sandbox_config: None,
             checkpoint_callback: None,
+            edit_transaction_callback: None,
             skill_loader: None,
             output_callback: None,
             allowed_commands: None,
@@ -5255,5 +5849,252 @@ mod tests {
         // 撤销写入
         executor.undo_last().await.unwrap();
         assert!(!file_path.exists());
+    }
+
+    // ── HTML 转换辅助函数测试 ──
+
+    #[test]
+    fn test_html_to_text_basic() {
+        let html = r#"<html><head><title>Test</title></head><body><p>Hello <b>World</b></p><script>evil();</script></body></html>"#;
+        let text = html_to_text(html);
+        assert!(text.contains("Hello World"));
+        assert!(!text.contains("evil"));
+        assert!(!text.contains("<"));
+    }
+
+    #[test]
+    fn test_html_to_text_decodes_entities() {
+        let html = "<p>a &amp; b &lt; c &gt; d &quot;e&quot; &#39;f&#39;</p>";
+        let text = html_to_text(html);
+        assert_eq!(text, "a & b < c > d \"e\" 'f'");
+    }
+
+    #[test]
+    fn test_html_to_text_compresses_whitespace() {
+        let html = "<p>line1\n\n\n   line2   \n   line3</p>";
+        let text = html_to_text(html);
+        assert!(text.contains("line1"));
+        assert!(text.contains("line2"));
+        assert!(text.contains("line3"));
+        // 不应有 3+ 连续空格
+        assert!(!text.contains("   "));
+    }
+
+    #[test]
+    fn test_html_to_markdown_headings() {
+        let html = r#"<h1>Title</h1><h2>Section</h2><p>Body</p>"#;
+        let md = html_to_markdown(html);
+        assert!(md.contains("# Title"));
+        assert!(md.contains("## Section"));
+        assert!(md.contains("Body"));
+    }
+
+    #[test]
+    fn test_html_to_markdown_code_block() {
+        let html = r#"<pre><code>fn main() {
+    println!("hi");
+}</code></pre>"#;
+        let md = html_to_markdown(html);
+        assert!(md.contains("```"));
+        assert!(md.contains("fn main()"));
+        assert!(md.contains("println!"));
+    }
+
+    #[test]
+    fn test_html_to_markdown_inline_code() {
+        let html = "<p>Use <code>cargo build</code> to compile.</p>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("`cargo build`"));
+    }
+
+    #[test]
+    fn test_html_to_markdown_links() {
+        let html = r#"<p><a href="https://example.com">Example</a> site</p>"#;
+        let md = html_to_markdown(html);
+        assert!(md.contains("[Example](https://example.com)"));
+    }
+
+    #[test]
+    fn test_html_to_markdown_images() {
+        let html = r#"<img src="/img/logo.png" alt="Logo">"#;
+        let md = html_to_markdown(html);
+        assert!(md.contains("![Logo](/img/logo.png)"));
+    }
+
+    #[test]
+    fn test_html_to_markdown_lists() {
+        let html = "<ul><li>Apple</li><li>Banana</li></ul>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("- Apple"));
+        assert!(md.contains("- Banana"));
+    }
+
+    #[test]
+    fn test_html_to_markdown_blockquote() {
+        let html = "<blockquote>To be or not to be</blockquote>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("> To be or not to be"));
+    }
+
+    #[test]
+    fn test_html_to_markdown_emphasis() {
+        let html = "<p><strong>bold</strong> and <em>italic</em></p>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("**bold**"));
+        assert!(md.contains("*italic*"));
+    }
+
+    #[test]
+    fn test_html_to_markdown_strips_scripts() {
+        let html = r#"<script>alert("xss")</script><p>safe</p>"#;
+        let md = html_to_markdown(html);
+        assert!(md.contains("safe"));
+        assert!(!md.contains("alert"));
+        assert!(!md.contains("xss"));
+    }
+
+    #[test]
+    fn test_decode_html_entities_all() {
+        assert_eq!(decode_html_entities("&amp;"), "&");
+        assert_eq!(decode_html_entities("&lt;"), "<");
+        assert_eq!(decode_html_entities("&gt;"), ">");
+        assert_eq!(decode_html_entities("&quot;"), "\"");
+        assert_eq!(decode_html_entities("&#39;&apos;"), "''");
+        assert_eq!(decode_html_entities("&nbsp;"), " ");
+        assert_eq!(decode_html_entities("&copy;&reg;&trade;"), "©®™");
+        assert_eq!(decode_html_entities("&hellip;&mdash;&ndash;"), "…—–");
+    }
+
+    #[test]
+    fn test_strip_html_blocks() {
+        let html = "<div>before</div><script>evil()</script><style>.x{}</style>after";
+        let result = strip_html_blocks(html, &["script", "style"]);
+        assert!(result.contains("before"));
+        assert!(result.contains("after"));
+        assert!(!result.contains("evil"));
+        assert!(!result.contains(".x{}"));
+    }
+
+    #[test]
+    fn test_extract_first_match() {
+        let html = "<head><title>My Page Title</title></head><body>x</body>";
+        let title = extract_first_match(html, &["title"]);
+        assert_eq!(title, Some("My Page Title".to_string()));
+    }
+
+    #[test]
+    fn test_html_to_markdown_complex_doc() {
+        let html = r#"<!DOCTYPE html>
+<html><head><title>Test Page</title><style>body{color:red}</style></head>
+<body>
+<h1>Welcome</h1>
+<p>This is a <a href="https://example.com">link</a> in a paragraph.</p>
+<h2>Code Example</h2>
+<pre><code>let x = 42;</code></pre>
+<ul><li>First</li><li>Second</li></ul>
+<script>console.log("hidden");</script>
+</body></html>"#;
+        let md = html_to_markdown(html);
+        // title 作为首行 H1
+        assert!(md.contains("# Test Page"));
+        // body 中的 h1 仍转换为 # Welcome
+        assert!(md.contains("# Welcome"));
+        assert!(md.contains("## Code Example"));
+        assert!(md.contains("[link](https://example.com)"));
+        assert!(md.contains("let x = 42"));
+        assert!(md.contains("- First"));
+        assert!(md.contains("- Second"));
+        // script 和 style 应被剥离
+        assert!(!md.contains("console.log"));
+        assert!(!md.contains("color:red"));
+    }
+
+    #[test]
+    fn test_html_to_text_empty() {
+        assert_eq!(html_to_text(""), "");
+        assert_eq!(html_to_text("<html></html>"), "");
+        assert_eq!(html_to_text("   "), "");
+    }
+
+    #[test]
+    fn test_html_to_markdown_preserves_text_content() {
+        let html = "<p>你好世界 Hello World 123</p>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("你好世界"));
+        assert!(md.contains("Hello World"));
+        assert!(md.contains("123"));
+    }
+
+    // ── web_fetch 工具注册和参数校验测试 ──
+
+    #[tokio::test]
+    async fn test_web_fetch_registered_with_format_param() {
+        let registry = ToolRegistry::default();
+        let tool = registry.get("web_fetch").unwrap();
+        let params = &tool.parameters;
+        // 验证 format 参数存在且为 enum
+        let format_prop = params.get("properties")
+            .and_then(|p| p.get("format"))
+            .unwrap();
+        assert_eq!(format_prop.get("type").and_then(|t| t.as_str()), Some("string"));
+        let enum_vals: Vec<&str> = format_prop.get("enum")
+            .and_then(|e| e.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(enum_vals.contains(&"markdown"));
+        assert!(enum_vals.contains(&"text"));
+        assert!(enum_vals.contains(&"raw"));
+    }
+
+    #[tokio::test]
+    async fn test_web_fetch_rejects_invalid_protocol() {
+        let args = serde_json::json!({"url": "ftp://example.com"});
+        let result = execute_web_fetch(&args, &ToolContext::default()).await;
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("协议"));
+    }
+
+    #[tokio::test]
+    async fn test_web_fetch_rejects_internal_address() {
+        let args = serde_json::json!({"url": "http://127.0.0.1:8080"});
+        let result = execute_web_fetch(&args, &ToolContext::default()).await;
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("内网") || err.contains("localhost") || err.contains("127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn test_web_fetch_rejects_metadata_endpoint() {
+        let args = serde_json::json!({"url": "http://169.254.169.254/latest/meta-data/"});
+        let result = execute_web_fetch(&args, &ToolContext::default()).await;
+        assert!(result.is_err());
+    }
+
+    // ── list_ollama_models 工具测试 ──
+
+    #[tokio::test]
+    async fn test_list_ollama_models_registered() {
+        let registry = ToolRegistry::default();
+        assert!(registry.get("list_ollama_models").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_list_ollama_models_rejects_non_localhost() {
+        let args = serde_json::json!({"base_url": "http://example.com:11434"});
+        let result = execute_list_ollama_models(&args, &ToolContext::default()).await;
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("localhost"));
+    }
+
+    #[tokio::test]
+    async fn test_list_ollama_models_accepts_localhost() {
+        // 不应因参数校验失败（实际 Ollama 服务可能未运行，会返回 success 但提示不可达）
+        let args = serde_json::json!({"base_url": "http://localhost:11434"});
+        let result = execute_list_ollama_models(&args, &ToolContext::default()).await;
+        assert!(result.is_ok(), "应通过参数校验: {:?}", result);
     }
 }

@@ -755,6 +755,9 @@ pub struct PromptBuilder {
 
     /// 项目目录（用于检测技术栈）
     project_dir: Option<PathBuf>,
+
+    /// 仓库符号地图摘要（可选，由 Agent Loop 在会话开始时生成）
+    repo_map_summary: String,
 }
 
 impl PromptBuilder {
@@ -771,12 +774,18 @@ impl PromptBuilder {
             skills_metadata: String::new(),
             active_rules: Vec::new(),
             project_dir: None,
+            repo_map_summary: String::new(),
         }
     }
 
     /// 设置项目目录
     pub fn set_project_dir(&mut self, dir: PathBuf) {
         self.project_dir = Some(dir);
+    }
+
+    /// 设置仓库符号地图摘要（注入系统提示词，帮助 Agent 理解项目结构）
+    pub fn set_repo_map_summary(&mut self, summary: String) {
+        self.repo_map_summary = summary;
     }
 
     /// 检测项目技术栈
@@ -1140,6 +1149,11 @@ impl PromptBuilder {
             }
         }
 
+        // 仓库符号地图（帮助 Agent 快速理解项目结构）
+        if !self.repo_map_summary.is_empty() {
+            parts.push(format!("--- 仓库符号地图 ---\n{}", self.repo_map_summary));
+        }
+
         parts.join("\n\n")
     }
 
@@ -1158,6 +1172,7 @@ impl PromptBuilder {
         self.directory_instructions.clear();
         self.skills_metadata.clear();
         self.active_rules.clear();
+        self.repo_map_summary.clear();
         // 保留 project_dir，重置后仍需检测技术栈
     }
 

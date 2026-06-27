@@ -20,6 +20,7 @@ pub mod code_review;
 pub mod config;
 pub mod context;
 pub mod dreaming;
+pub mod edit_transaction;
 pub mod error;
 pub mod memory;
 pub mod outcomes;
@@ -50,6 +51,7 @@ pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, Provide
 pub use context::{CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget, generate_init_instructions, load_project_instructions, load_project_instructions_with_cwd};
 pub use convert::{tool_to_definition, mcp_tool_to_definition};
 pub use dreaming::{DreamingConfig, DreamingEngine, DreamMemory, PatternType};
+pub use edit_transaction::{EditTransaction, EditTransactionCallbackWrapper, EditTransactionManager, TransactionState};
 pub use error::CoreError;
 pub use memory::{MemoryContent, MemoryManager};
 pub use outcomes::{Criterion, CriterionScore, Outcome, OutcomeGrade};
@@ -63,7 +65,7 @@ pub use scaffold::{
     ScaffoldResult, TemplateFile, TemplateType, TemplateVars, create_scaffold, get_post_commands,
     get_template_files, list_templates,
 };
-pub use scheduler::{CronSchedule, ScheduledTask, ScheduleMode, SchedulerEvent, TaskScheduler, parse_cron, parse_interval};
+pub use scheduler::{CronSchedule, ScheduledTask, ScheduleMode, SchedulerEvent, SchedulerHandle, SchedulerRunner, TaskScheduler, parse_cron, parse_interval};
 pub use secrets_scan::{SecretFinding, SecretType, Severity, scan_file, scan_text, format_findings};
 pub use session::{Session, SessionConfig, SessionId, SessionSnapshot, SessionStatus};
 pub use session_log::{LogEntry, SessionConfigSnapshot, SessionLog, ToolCallSnapshot};

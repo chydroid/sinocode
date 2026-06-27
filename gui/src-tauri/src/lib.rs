@@ -378,6 +378,10 @@ pub struct AppState {
     pub(crate) skill_search_cache: SkillSearchCache,
     /// 发送消息锁（防止并发 send_message 导致竞态条件）
     pub send_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 检查点回调（跨会话共享，用于 DiffViewer 和回滚）
+    pub checkpoint_callback: Arc<RwLock<Option<Arc<cncoder_core::checkpoint::CheckpointCallbackWrapper>>>>,
+    /// 项目根目录（用于检查点管理器初始化）
+    pub project_root: Arc<RwLock<String>>,
 }
 
 impl AppState {
@@ -435,6 +439,7 @@ impl AppState {
             command_timeout_secs: 120,
             os_sandbox_config: None,
             checkpoint_callback: None,
+            edit_transaction_callback: None,
             skill_loader: None,
             output_callback: None,
             allowed_commands: if config.general.allowed_commands.is_empty() {
@@ -505,6 +510,8 @@ impl AppState {
             subagent_manager: Arc::new(RwLock::new(subagent_manager)),
             skill_search_cache: Arc::new(RwLock::new(HashMap::new())),
             send_lock: Arc::new(tokio::sync::Mutex::new(())),
+            checkpoint_callback: Arc::new(RwLock::new(None)),
+            project_root: Arc::new(RwLock::new(".".to_string())),
         })
     }
 
@@ -718,11 +725,24 @@ async fn send_message(
 
     // 设置检查点管理器（使回滚功能可用）
     // 使用项目根目录创建 CheckpointManager，检查点持久化到磁盘
+    // 共享 Arc<CheckpointCallbackWrapper> 到 AppState，使 GUI 能访问检查点列表和 diff
     {
+        // 更新 AppState 中的项目根目录
+        {
+            let mut root = state.project_root.write().await;
+            *root = project_root_str.clone();
+        }
+
         let project_root = std::path::PathBuf::from(&project_root_str);
         match CheckpointManager::default_path(project_root) {
             Ok(cp_manager) => {
-                agent.set_checkpoint_manager(cp_manager);
+                let callback = Arc::new(cncoder_core::checkpoint::CheckpointCallbackWrapper::new(cp_manager));
+                // 存入 AppState 供 DiffViewer 等功能访问
+                {
+                    let mut cp = state.checkpoint_callback.write().await;
+                    *cp = Some(callback.clone());
+                }
+                agent.set_checkpoint_callback(callback);
             }
             Err(e) => {
                 tracing::warn!("检查点管理器初始化失败，回滚功能不可用: {}", e);
@@ -2960,6 +2980,204 @@ async fn uninstall_mcp_server(
 }
 
 // =============================================================================
+// 检查点 / Diff / 回滚 Tauri Commands
+// =============================================================================
+// 以下命令暴露 cncoder-core 的 CheckpointManager 功能给前端，
+// 使 GUI 的 DiffViewer 组件可以列出检查点、查看 diff、触发回滚。
+// 借鉴 VS Code 的 Source Control 视图和 Cursor 的 Checkpoint 面板。
+
+/// 检查点元信息（前端格式）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointMetaDto {
+    pub id: String,
+    pub description: String,
+    pub trigger: String,
+    pub affected_files: Vec<String>,
+    pub created_at: String,
+    pub file_count: usize,
+}
+
+/// 文件 diff（前端格式）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiffDto {
+    pub path: String,
+    pub diff_type: String,
+    pub patch: String,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+}
+
+/// 检查点 diff 结果（前端格式）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointDiffDto {
+    pub changed_files: Vec<FileDiffDto>,
+    pub total_lines_added: usize,
+    pub total_lines_removed: usize,
+}
+
+/// 回滚结果（前端格式）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindResultDto {
+    pub success: bool,
+    pub checkpoint_id: String,
+    pub restored_files: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub message: String,
+}
+
+/// 列出所有检查点
+#[tauri::command]
+async fn list_checkpoints(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<CheckpointMetaDto>, String> {
+    let cp_callback = state.checkpoint_callback.read().await;
+    let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
+    let manager = callback.lock().await;
+    let checkpoints = manager.list_checkpoints();
+    let result: Vec<CheckpointMetaDto> = checkpoints
+        .iter()
+        .map(|cp| CheckpointMetaDto {
+            id: cp.id.clone(),
+            description: cp.description.clone(),
+            trigger: format!("{:?}", cp.trigger),
+            affected_files: cp.affected_files.clone(),
+            created_at: cp.created_at.to_rfc3339(),
+            file_count: cp.affected_files.len(),
+        })
+        .collect();
+    Ok(result)
+}
+
+/// 获取检查点与当前磁盘状态的 diff
+#[tauri::command]
+async fn diff_with_current(
+    state: tauri::State<'_, Arc<AppState>>,
+    checkpoint_id: String,
+) -> Result<CheckpointDiffDto, String> {
+    let cp_callback = state.checkpoint_callback.read().await;
+    let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
+    let manager = callback.lock().await;
+    let diff = manager
+        .diff_with_current(&checkpoint_id)
+        .await
+        .map_err(|e| format!("获取 diff 失败: {}", e))?;
+
+    Ok(convert_checkpoint_diff(&diff))
+}
+
+/// 获取两个检查点之间的 diff
+#[tauri::command]
+async fn diff_checkpoints(
+    state: tauri::State<'_, Arc<AppState>>,
+    from_id: String,
+    to_id: String,
+) -> Result<CheckpointDiffDto, String> {
+    let cp_callback = state.checkpoint_callback.read().await;
+    let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
+    let manager = callback.lock().await;
+    let diff = manager
+        .diff_checkpoints(&from_id, &to_id)
+        .await
+        .map_err(|e| format!("获取 diff 失败: {}", e))?;
+
+    Ok(convert_checkpoint_diff(&diff))
+}
+
+/// 将 core 层的 CheckpointDiff 转换为前端 DTO
+fn convert_checkpoint_diff(diff: &cncoder_core::checkpoint::CheckpointDiff) -> CheckpointDiffDto {
+    let changed_files: Vec<FileDiffDto> = diff
+        .file_diffs
+        .iter()
+        .map(|f| {
+            let patch = f.patch.clone().unwrap_or_default();
+            FileDiffDto {
+                path: f.path.clone(),
+                diff_type: format!("{:?}", f.diff_type),
+                lines_added: count_diff_lines(&patch, '+'),
+                lines_removed: count_diff_lines(&patch, '-'),
+                patch,
+            }
+        })
+        .collect();
+
+    let total_lines_added = changed_files.iter().map(|f| f.lines_added).sum();
+    let total_lines_removed = changed_files.iter().map(|f| f.lines_removed).sum();
+
+    CheckpointDiffDto {
+        changed_files,
+        total_lines_added,
+        total_lines_removed,
+    }
+}
+
+/// 回滚到指定检查点
+#[tauri::command]
+async fn rewind_checkpoint(
+    state: tauri::State<'_, Arc<AppState>>,
+    checkpoint_id: String,
+) -> Result<RewindResultDto, String> {
+    let cp_callback = state.checkpoint_callback.read().await;
+    let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
+    let mut manager = callback.lock().await;
+    let result = manager
+        .rewind(&checkpoint_id)
+        .await
+        .map_err(|e| format!("回滚失败: {}", e))?;
+
+    Ok(RewindResultDto {
+        success: true,
+        checkpoint_id: result.checkpoint_id.clone(),
+        restored_files: result.restored_files.clone(),
+        deleted_files: result.deleted_files.clone(),
+        message: format!(
+            "已回滚到检查点 {}：恢复 {} 个文件，删除 {} 个文件",
+            result.checkpoint_id,
+            result.restored_files.len(),
+            result.deleted_files.len()
+        ),
+    })
+}
+
+/// 回滚到上一个检查点
+#[tauri::command]
+async fn rewind_last_checkpoint(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<RewindResultDto, String> {
+    let cp_callback = state.checkpoint_callback.read().await;
+    let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
+    let mut manager = callback.lock().await;
+    let result = manager
+        .rewind_last()
+        .await
+        .map_err(|e| format!("回滚失败: {}", e))?;
+
+    Ok(RewindResultDto {
+        success: true,
+        checkpoint_id: result.checkpoint_id.clone(),
+        restored_files: result.restored_files.clone(),
+        deleted_files: result.deleted_files.clone(),
+        message: format!(
+            "已回滚到上一个检查点 {}：恢复 {} 个文件，删除 {} 个文件",
+            result.checkpoint_id,
+            result.restored_files.len(),
+            result.deleted_files.len()
+        ),
+    })
+}
+
+/// 统计 unified diff 中 +/- 行数
+fn count_diff_lines(patch: &str, prefix: char) -> usize {
+    patch
+        .lines()
+        .filter(|line| line.starts_with(prefix) && !line.starts_with(&format!("{}{}", prefix, prefix)))
+        .count()
+}
+
+// =============================================================================
 // Tauri 应用入口
 // =============================================================================
 
@@ -3035,6 +3253,12 @@ pub fn run() {
             install_mcp_skill,
             reload_mcp_servers,
             uninstall_mcp_server,
+            // 检查点 / Diff / 回滚
+            list_checkpoints,
+            diff_with_current,
+            diff_checkpoints,
+            rewind_checkpoint,
+            rewind_last_checkpoint,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|e| {

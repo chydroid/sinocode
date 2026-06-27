@@ -2,6 +2,58 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [0.1.7-alpha] - 2026-06-28
+
+### 对照主流 Code Agent 的 6 轮能力补齐
+
+本轮对照 GitHub 上主流 Code Agent 程序（Aider、Cline、OpenHands、Continue、Claude Code、Cursor）全面审计本项目短板，形成 6 轮提升方案并实施。每轮均通过 `cargo clippy --workspace --lib --tests -- -D warnings`、`cargo test --workspace --lib` 与 `tsc --noEmit` 严格验证。
+
+#### 第 1 轮：研究主流 Code Agent + 审计本项目短板
+
+- **审计** 对照 Aider / Cline / OpenHands / Continue / Claude Code / Cursor 六大主流 Code Agent 的核心能力矩阵
+- **识别** 本项目在 Repository Map、多文件原子编辑事务、后台调度器、Web Fetch HTML 转换、Ollama 能力探测、GUI Diff 查看器六个维度的短板
+- **形成** 6 轮提升方案与实施路线
+
+#### 第 2 轮：Repository Map（符号地图）+ 增强符号搜索
+
+- **新增** `crates/cncoder-tools/src/patch.rs` 中的 repo_map 符号树扫描：提取函数 / 类 / 结构体 / 枚举 / trait 定义，为模型提供全局上下文导航（借鉴 Aider）
+- **新增** `crates/cncoder-tools/src/hashline.rs` 哈希行注解与解析，支持精确符号定位
+- **增强** 符号搜索：基于 BM25 的工具检索扩展到符号级检索
+
+#### 第 3 轮：多文件原子编辑事务 + 后台调度器独立运行
+
+- **新增** `crates/cncoder-core/src/edit_transaction.rs`：`EditTransactionManager` 支持 begin / commit / rollback 事务语义，跨多文件编辑可整体回滚（借鉴 Cline）
+- **新增** `EditTransactionCallback` trait：依赖倒置模式，避免 cncoder-tools 对 cncoder-core 的循环依赖
+- **新增** `crates/cncoder-core/src/scheduler.rs`：`SchedulerRunner` 后台调度器，支持 cron / interval 定时任务，tokio::spawn 独立任务运行，oneshot stop 信号热停止
+- **新增** 14 个 edit_transaction 测试 + 18 个 scheduler 测试
+
+#### 第 4 轮：Web Fetch HTML→Markdown + 多模态图像消费 + Ollama 能力探测
+
+- **增强** `execute_web_fetch` 工具：新增 `format`（markdown / text / raw）和 `max_length` 参数，重定向检测、content-type 感知
+- **新增** 轻量级 HTML→Markdown 转换（无额外依赖）：处理标题 / 代码块 / 链接 / 图片 / 列表 / 引用 / 强调，含 `html_to_text`、`html_to_markdown`、`strip_html_blocks`、`decode_html_entities` 辅助函数
+- **新增** `crates/cncoder-models/src/provider.rs`：`detect_ollama_capabilities()` 调用 `/api/tags` 端点列出本地模型，检测视觉模型关键字，3 秒超时，SSRF 防护仅允许 localhost
+- **新增** `list_ollama_models` 工具注册（Network 类、Low 风险、10s 超时）
+- **修正** Ollama 能力位：`supports_tools` 与 `supports_images` 从 false 改为 true（现代 Ollama 已支持）
+- **新增** 25 个测试覆盖 HTML 转换 / web_fetch 参数校验 / list_ollama_models
+
+#### 第 5 轮：GUI DiffViewer + 多平台 bundle 配置
+
+- **新增** `gui/src/components/DiffViewer.tsx`：三栏布局检查点 / Diff 查看器（检查点列表 + 文件列表 + patch 渲染），支持回滚操作（带 confirm 确认），Tailwind CSS 暗色主题
+- **新增** `gui/src-tauri/src/lib.rs`：5 个 Tauri commands 暴露 checkpoint / diff / rewind 能力给前端：`list_checkpoints`、`diff_with_current`、`diff_checkpoints`、`rewind_checkpoint`、`rewind_last_checkpoint`
+- **新增** `AppState` 持有 `Arc<RwLock<Option<Arc<CheckpointCallbackWrapper>>>>` 与 `project_root`，跨会话共享检查点回调
+- **新增** `AgentLoop::set_checkpoint_callback()` 与 `checkpoint_callback_arc()`：允许 GUI 层共享 CheckpointCallbackWrapper 的 Arc 引用
+- **新增** DTO 类型：`CheckpointMetaDto`、`FileDiffDto`、`CheckpointDiffDto`、`RewindResultDto`，含 `convert_checkpoint_diff` / `count_diff_lines` 辅助函数
+- **集成** DiffViewer 到 `Layout.tsx`：作为编辑器区域替换面板（类似 Dashboard），通过 TitleBar 的 FiGitCommit 图标按钮切换
+- **增强** `tauri.conf.json` 多平台 bundle 配置：补充 publisher / copyright / category / shortDescription / longDescription 元信息，新增 macOS（minimumSystemVersion 10.15）与 Linux（deb / appimage）配置
+
+### 质量指标
+
+- **测试总数**：824 lib tests passed / 0 failed / 1 ignored（cncoder-core 449 + cncoder-models 50 + cncoder-plugins 91 + cncoder-sandbox 41 + cncoder-tools 193）
+- **Clippy 警告**：0（`-D warnings` 严格模式）
+- **TypeScript 类型检查**：通过（`tsc --noEmit` 无错误）
+- **版本一致性**：9 个 Cargo.toml + package.json + tauri.conf.json 统一为 0.1.7-alpha
+- **GUI 构建**：`cargo build -p cncoder-gui` 通过
+
 ## [0.1.6-alpha] - 2026-06-27
 
 ### 6 轮全项目 Bug 审查与修复

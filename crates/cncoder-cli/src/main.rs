@@ -2428,6 +2428,7 @@ fn create_executor(plan_mode: bool, project_dir: &str, custom_tools: &[CustomToo
         command_timeout_secs: 120,
         os_sandbox_config: None,
         checkpoint_callback: None,
+        edit_transaction_callback: None,
         skill_loader: None,
         output_callback: None,
         allowed_commands: None,

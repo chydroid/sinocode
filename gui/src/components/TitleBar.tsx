@@ -9,6 +9,7 @@ import {
   FiSun,
   FiMoon,
   FiTerminal,
+  FiGitCommit,
 } from "react-icons/fi";
 import { useTheme } from "../hooks/useTheme";
 
@@ -17,6 +18,7 @@ interface TitleBarProps {
   onToggleChatPanel: () => void;
   onToggleSessionHistory: () => void;
   onTogglePluginManager: () => void;
+  onToggleDiffViewer: () => void;
   onToggleDashboard: () => void;
   onToggleTerminal: () => void;
   onOpenSettings: () => void;
@@ -24,6 +26,7 @@ interface TitleBarProps {
   chatPanelCollapsed: boolean;
   sessionHistoryActive: boolean;
   pluginManagerActive: boolean;
+  diffViewerActive: boolean;
   dashboardVisible: boolean;
   terminalOpen: boolean;
 }
@@ -33,6 +36,7 @@ export default function TitleBar({
   onToggleChatPanel,
   onToggleSessionHistory,
   onTogglePluginManager,
+  onToggleDiffViewer,
   onToggleDashboard,
   onToggleTerminal,
   onOpenSettings,
@@ -40,6 +44,7 @@ export default function TitleBar({
   chatPanelCollapsed,
   sessionHistoryActive,
   pluginManagerActive,
+  diffViewerActive,
   dashboardVisible,
   terminalOpen,
 }: TitleBarProps) {
@@ -116,6 +121,17 @@ export default function TitleBar({
           title="插件管理"
         >
           <FiPackage className="w-4 h-4" />
+        </button>
+        <button
+          onClick={onToggleDiffViewer}
+          className={`p-1.5 rounded transition-colors ${
+            diffViewerActive
+              ? "bg-surface-active text-text"
+              : "text-text-secondary hover:bg-surface-hover hover:text-text"
+          }`}
+          title="检查点 & Diff 查看器"
+        >
+          <FiGitCommit className="w-4 h-4" />
         </button>
         <button
           onClick={onToggleTerminal}

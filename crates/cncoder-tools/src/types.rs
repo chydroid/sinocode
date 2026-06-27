@@ -38,6 +38,69 @@ pub trait CheckpointCallback: Send + Sync {
 }
 
 // =============================================================================
+// 编辑事务回调 trait
+// =============================================================================
+
+/// 编辑事务操作结果（工具层抽象，避免 cncoder-tools 对 cncoder-core 的循环依赖）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransactionInfo {
+    /// 事务 ID
+    pub id: String,
+    /// 事务描述
+    pub description: String,
+    /// 事务状态（"active" / "committed" / "rolled_back" / "abandoned"）
+    pub state: String,
+    /// 受影响文件列表
+    pub affected_files: Vec<String>,
+    /// 已执行操作数
+    pub operations: usize,
+    /// 失败原因（如有）
+    pub failure_reason: Option<String>,
+    /// 关联检查点 ID
+    pub checkpoint_id: Option<String>,
+}
+
+/// 编辑事务回调 trait
+///
+/// 定义工具执行器操作多文件原子编辑事务的接口。
+/// 由 cncoder-core 的 EditTransactionManager 实现，
+/// 通过依赖倒置避免 cncoder-tools 对 cncoder-core 的循环依赖。
+#[async_trait::async_trait]
+pub trait EditTransactionCallback: Send + Sync {
+    /// 开始一个新的事务
+    ///
+    /// # 参数
+    /// - `description`: 事务描述
+    /// - `affected_files`: 受影响的文件路径列表
+    ///
+    /// # 返回
+    /// 新创建的事务 ID
+    async fn begin_transaction(
+        &self,
+        description: &str,
+        affected_files: Vec<String>,
+    ) -> Result<String, String>;
+
+    /// 记录事务内的一个编辑操作
+    async fn record_operation(&self, tx_id: &str) -> Result<(), String>;
+
+    /// 提交事务
+    async fn commit_transaction(&self, tx_id: &str) -> Result<TransactionInfo, String>;
+
+    /// 回滚事务
+    async fn rollback_transaction(&self, tx_id: &str) -> Result<TransactionInfo, String>;
+
+    /// 获取事务详情
+    async fn get_transaction(&self, tx_id: &str) -> Option<TransactionInfo>;
+
+    /// 列出所有活跃事务
+    async fn list_active_transactions(&self) -> Vec<TransactionInfo>;
+
+    /// 列出所有事务
+    async fn list_all_transactions(&self) -> Vec<TransactionInfo>;
+}
+
+// =============================================================================
 // Skill 加载器 trait
 // =============================================================================
 
@@ -642,6 +705,7 @@ fn tool_aliases(tool_name: &str) -> Vec<&str> {
         "list_files" => aliases.extend_from_slice(&["Glob", "glob"]),
         "web_fetch" => aliases.extend_from_slice(&["WebFetch", "webfetch"]),
         "web_search" => aliases.extend_from_slice(&["WebSearch", "websearch"]),
+        "list_ollama_models" => aliases.extend_from_slice(&["ListOllamaModels", "ollama_models"]),
         "git_status" | "git_diff" | "git_commit" | "git_log" | "git_branch" | "git_checkout" => {
             aliases.extend_from_slice(&["Git", "git"]);
         }
@@ -754,6 +818,13 @@ pub struct ToolContext {
     #[serde(skip)]
     pub checkpoint_callback: Option<Arc<dyn CheckpointCallback>>,
 
+    /// 编辑事务回调（可选，用于多文件原子编辑事务）
+    ///
+    /// 由 cncoder-core 的 EditTransactionManager 实现后注入，
+    /// 使 begin/commit/rollback_edit_transaction 工具能够操作事务。
+    #[serde(skip)]
+    pub edit_transaction_callback: Option<Arc<dyn EditTransactionCallback>>,
+
     /// Skill 加载器（可选，用于按需加载 Skill 完整内容）
     ///
     /// 由 cncoder-plugins 的 PluginRuntime 实现 SkillLoader trait 后注入，
@@ -795,6 +866,7 @@ impl Default for ToolContext {
             command_timeout_secs: 120,
             os_sandbox_config: None,
             checkpoint_callback: None,
+            edit_transaction_callback: None,
             skill_loader: None,
             output_callback: None,
             allowed_commands: None,

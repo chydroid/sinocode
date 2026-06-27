@@ -667,7 +667,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "web_fetch",
-                "获取网页内容。当需要读取特定 URL 的内容时使用。",
+                "获取网页内容并转为 Markdown/纯文本。当需要读取特定 URL 的内容时使用。",
                 ToolCategory::Network,
                 RiskLevel::Medium,
             )
@@ -676,9 +676,43 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "网页 URL"}
+                    "url": {"type": "string", "description": "网页 URL"},
+                    "format": {
+                        "type": "string",
+                        "enum": ["markdown", "text", "raw"],
+                        "description": "输出格式：markdown=转 Markdown（默认，适合 LLM 消费）；text=去标签纯文本；raw=原始响应体",
+                        "default": "markdown"
+                    },
+                    "max_length": {
+                        "type": "integer",
+                        "description": "返回内容最大字符数（默认 50000）",
+                        "default": 50000
+                    }
                 },
                 "required": ["url"]
+            })),
+        )?;
+
+        // ── 本地模型探测工具 ──
+        self.register(
+            Tool::new(
+                "list_ollama_models",
+                "列出本地 Ollama 服务已安装的模型及能力（视觉/工具调用支持）。仅访问 localhost。",
+                ToolCategory::Network,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_timeout(10)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "base_url": {
+                        "type": "string",
+                        "description": "Ollama 根地址（默认 http://localhost:11434，不含 /v1）",
+                        "default": "http://localhost:11434"
+                    }
+                },
+                "required": []
             })),
         )?;
 
@@ -956,6 +990,96 @@ impl ToolRegistry {
                     "file_pattern": {"type": "string", "description": "文件过滤 glob 模式"}
                 },
                 "required": ["path"]
+            })),
+        )?;
+
+        // ── 仓库符号地图（借鉴 Aider repo map） ──
+        self.register(
+            Tool::new(
+                "repo_map",
+                "生成项目仓库的符号地图概览。扫描源文件提取函数/结构体/类等符号定义，构建引用关系图，按引用频次排序输出紧凑的符号树。用于快速了解项目结构和定位关键模块。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "项目根目录路径（默认为当前工作目录）"},
+                    "max_tokens": {"type": "integer", "description": "输出最大 token 预算（约 4 字符 ≈ 1 token），默认 2000", "default": 2000}
+                }
+            })),
+        )?;
+
+        // ── 多文件原子编辑事务（借鉴 Aider/Cursor 多文件原子编辑） ──
+        // 当需要同时修改多个相互依赖的文件时，使用事务确保原子性：
+        // 任一文件编辑失败 → rollback 恢复所有文件到事务开始前的状态。
+        self.register(
+            Tool::new(
+                "begin_edit_transaction",
+                "开始一个多文件原子编辑事务。在事务期间执行的所有 edit_file/write_file 操作都可被原子回滚。当需要同时修改多个相互依赖的文件（如重命名被多处引用的函数）时使用。返回事务 ID。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium, // 创建检查点（写检查点存储），中等风险
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "事务描述（如 '重构 UserService 并更新调用方'）"},
+                    "affected_files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "事务覆盖的文件路径列表（相对于工作目录），用于创建检查点"
+                    }
+                },
+                "required": ["description", "affected_files"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "commit_edit_transaction",
+                "提交编辑事务，标记所有编辑成功完成。提交后检查点保留，仍可通过 /rewind 回滚。返回事务详情。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low, // 仅更新事务状态，无文件写入
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "transaction_id": {"type": "string", "description": "要提交的事务 ID"}
+                },
+                "required": ["transaction_id"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "rollback_edit_transaction",
+                "回滚编辑事务，恢复所有受影响文件到事务开始前的状态。当事务内任一编辑操作失败时调用，确保不留半成品状态。返回事务详情。",
+                ToolCategory::FileSystem,
+                RiskLevel::High, // 会覆盖当前文件内容，高风险
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "transaction_id": {"type": "string", "description": "要回滚的事务 ID"}
+                },
+                "required": ["transaction_id"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "list_edit_transactions",
+                "列出编辑事务。可列出所有事务或仅活跃事务。用于查看当前有哪些事务在进行中。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "active_only": {"type": "boolean", "description": "仅返回活跃事务（默认 false）", "default": false}
+                }
             })),
         )?;
 

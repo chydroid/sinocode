@@ -24,8 +24,10 @@ pub mod types;
 // 重新导出核心类型
 pub use error::ModelError;
 pub use provider::{
-    create_provider, AnthropicProvider, DeepSeekProvider, ModelProvider, OpenAiProvider,
-    ProviderConfig, ProviderType, QwenProvider, WenxinProvider, ZhipuProvider,
+    create_provider, detect_ollama_capabilities, AnthropicProvider, DeepSeekProvider,
+    GroqProvider, ModelProvider, OllamaCapabilities, OllamaModelInfo, OllamaProvider,
+    OpenAiProvider, OpenRouterProvider, ProviderConfig, ProviderType, QwenProvider,
+    WenxinProvider, ZhipuProvider,
 };
 pub use router::ModelRouter;
 pub use types::*;
