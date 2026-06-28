@@ -2707,28 +2707,51 @@ async fn install_skill_from_marketplace(
     let project_path = std::path::Path::new(&project_root);
     let client = cncoder_plugins::MarketplaceClient::new();
     let config = cncoder_plugins::MarketplaceConfig::load().await;
-    let source = config
-        .find(&market_name)
-        .cloned()
-        .ok_or_else(|| format!("未找到市场源: {}", market_name))?;
-    let manifest = client
-        .fetch_manifest(&source)
-        .await
-        .map_err(|e| format!("拉取市场清单失败: {}", e))?;
-    let entry = manifest
-        .skills
-        .iter()
-        .find(|s| s.name == skill_name)
-        .ok_or_else(|| format!("市场中未找到技能: {}", skill_name))?
-        .clone();
+
+    // 市场名为空时（"全部市场"），在所有市场中搜索匹配条目
+    let (source, entry) = if market_name.is_empty() {
+        let mut found: Option<(cncoder_plugins::MarketplaceSource, cncoder_plugins::MarketplaceSkillEntry)> = None;
+        for src in &config.marketplaces {
+            if let Ok(manifest) = client.fetch_manifest(src).await {
+                if let Some(e) = manifest.skills.iter().find(|s| s.name == skill_name) {
+                    found = Some((src.clone(), e.clone()));
+                    break;
+                }
+            }
+        }
+        found.ok_or_else(|| format!("未在任何市场找到技能: {}", skill_name))?
+    } else {
+        let source = config
+            .find(&market_name)
+            .cloned()
+            .ok_or_else(|| format!("未找到市场源: {}", market_name))?;
+        let manifest = client
+            .fetch_manifest(&source)
+            .await
+            .map_err(|e| format!("拉取市场清单失败: {}", e))?;
+        let entry = manifest
+            .skills
+            .iter()
+            .find(|s| s.name == skill_name)
+            .ok_or_else(|| format!("市场中未找到技能: {}", skill_name))?
+            .clone();
+        (source, entry)
+    };
+
     let installed = client
         .install_skill(&source, &entry, &scope, Some(project_path))
         .await
         .map_err(|e| format!("{}", e))?;
     reload_plugin_runtime(&state).await?;
-    tracing::info!("{} {} 从市场 {} 安装完成", 
-        match installed.kind { cncoder_plugins::InstalledKind::Plugin => "插件包", _ => "技能" },
-        installed.name, market_name);
+    tracing::info!(
+        "{} {} 从市场 {} 安装完成",
+        match installed.kind {
+            cncoder_plugins::InstalledKind::Plugin => "插件包",
+            _ => "技能",
+        },
+        installed.name,
+        source.name
+    );
     Ok(())
 }
 
