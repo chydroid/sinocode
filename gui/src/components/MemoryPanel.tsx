@@ -120,7 +120,7 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
 
   // 删除条目
   const handleDelete = useCallback(
-    async (id: number) => {
+    async (id: string) => {
       if (!confirm("确定删除这条记忆吗？")) return;
       setLoading(true);
       try {

@@ -310,6 +310,16 @@ impl TaskTree {
         None
     }
 
+    /// 查找任务（可变引用）
+    pub fn find_mut(&mut self, id: &str) -> Option<&mut TaskNode> {
+        for root in &mut self.roots {
+            if let Some(found) = root.find_mut(id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     /// 总任务数
     pub fn total_count(&self) -> usize {
         self.roots.iter().map(|r| r.total_count()).sum()

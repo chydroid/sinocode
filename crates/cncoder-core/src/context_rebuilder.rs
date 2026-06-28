@@ -87,6 +87,12 @@ pub struct CheckpointDecision {
     pub context_usage: f64,
     /// 建议的检查点标题
     pub suggested_title: String,
+    /// 是否为增量更新（借鉴 MiMo-Code：非首次触发即为增量）
+    ///
+    /// 在 20%/45%/70% 三档中，首次触发为全量保存，后续为增量更新。
+    /// 增量模式下只更新易变区段（当前工作/错误修复/运行时状态），
+    /// 保留稳定区段（设计决策/跨任务知识等）。
+    pub is_incremental: bool,
 }
 
 /// 上下文重建器
@@ -238,17 +244,54 @@ impl<'a> ContextRebuilder<'a> {
             0.0
         };
 
-        // 触发条件 1：上下文使用率超过 70%
-        if usage > 0.70 {
+        // ── 多档位增量检查点触发（借鉴 MiMo-Code）──
+        // MiMo-Code 的核心洞察："延迟提取是错误的"——在上下文 95% 满时才压缩，
+        // 模型能力已经退化（lost-in-the-middle）。改用早提取策略：
+        // 在 20%/45%/70% 三个固定位置触发，每次是增量更新前一个检查点。
+        //
+        // 档位 1：20% — 首次提取（全量保存）
+        if (0.20..0.45).contains(&usage) {
             return CheckpointDecision {
                 should_save: true,
-                reason: format!("上下文使用率 {:.0}% 超过 70% 阈值", usage * 100.0),
+                reason: format!(
+                    "上下文使用率 {:.0}% 达到 20% 早提取档位（首次全量保存）",
+                    usage * 100.0
+                ),
                 context_usage: usage,
                 suggested_title: Self::make_title(last_query),
+                is_incremental: false,
             };
         }
 
-        // 触发条件 2：消息数超过 20 条
+        // 档位 2：45% — 增量更新
+        if (0.45..0.70).contains(&usage) {
+            return CheckpointDecision {
+                should_save: true,
+                reason: format!(
+                    "上下文使用率 {:.0}% 达到 45% 增量档位（增量更新易变区段）",
+                    usage * 100.0
+                ),
+                context_usage: usage,
+                suggested_title: Self::make_title(last_query),
+                is_incremental: true,
+            };
+        }
+
+        // 档位 3：70% — 最终增量更新（接近上限，为重建做准备）
+        if usage >= 0.70 {
+            return CheckpointDecision {
+                should_save: true,
+                reason: format!(
+                    "上下文使用率 {:.0}% 达到 70% 最终档位（增量更新，准备重建）",
+                    usage * 100.0
+                ),
+                context_usage: usage,
+                suggested_title: Self::make_title(last_query),
+                is_incremental: true,
+            };
+        }
+
+        // 兜底条件：消息数超过 20 条（避免长对话无触发）
         if messages_since_last_checkpoint >= 20 {
             return CheckpointDecision {
                 should_save: true,
@@ -258,20 +301,7 @@ impl<'a> ContextRebuilder<'a> {
                 ),
                 context_usage: usage,
                 suggested_title: Self::make_title(last_query),
-            };
-        }
-
-        // 触发条件 3：上下文使用率超过 50% 且消息数超过 10
-        if usage > 0.50 && messages_since_last_checkpoint >= 10 {
-            return CheckpointDecision {
-                should_save: true,
-                reason: format!(
-                    "上下文使用率 {:.0}% 且 {} 条消息（双条件触发）",
-                    usage * 100.0,
-                    messages_since_last_checkpoint
-                ),
-                context_usage: usage,
-                suggested_title: Self::make_title(last_query),
+                is_incremental: true,
             };
         }
 
@@ -284,6 +314,7 @@ impl<'a> ContextRebuilder<'a> {
             ),
             context_usage: usage,
             suggested_title: String::new(),
+            is_incremental: false,
         }
     }
 
@@ -431,10 +462,12 @@ mod tests {
         let (_tmp, store) = create_test_store();
         let rebuilder = ContextRebuilder::new(&store);
 
+        // 75% 使用率触发 70% 最终档位（增量）
         let decision = rebuilder.decide_checkpoint(150_000, 200_000, 5, "实现登录功能");
         assert!(decision.should_save);
         assert!(decision.reason.contains("70%"));
         assert!(decision.context_usage > 0.70);
+        assert!(decision.is_incremental);
         assert_eq!(decision.suggested_title, "实现登录功能");
     }
 
@@ -443,9 +476,11 @@ mod tests {
         let (_tmp, store) = create_test_store();
         let rebuilder = ContextRebuilder::new(&store);
 
+        // 25% 使用率触发 20% 早提取档位（首次全量保存）
         let decision = rebuilder.decide_checkpoint(50_000, 200_000, 25, "测试");
         assert!(decision.should_save);
-        assert!(decision.reason.contains("20"));
+        assert!(decision.reason.contains("20%"));
+        assert!(!decision.is_incremental);
     }
 
     #[test]
@@ -453,9 +488,11 @@ mod tests {
         let (_tmp, store) = create_test_store();
         let rebuilder = ContextRebuilder::new(&store);
 
+        // 55% 使用率触发 45% 增量档位
         let decision = rebuilder.decide_checkpoint(110_000, 200_000, 12, "开发");
         assert!(decision.should_save);
-        assert!(decision.reason.contains("双条件"));
+        assert!(decision.reason.contains("45%"));
+        assert!(decision.is_incremental);
     }
 
     #[test]
@@ -463,9 +500,10 @@ mod tests {
         let (_tmp, store) = create_test_store();
         let rebuilder = ContextRebuilder::new(&store);
 
-        let decision = rebuilder.decide_checkpoint(50_000, 200_000, 5, "简单查询");
+        // 15% 使用率低于 20% 早提取档位，不应触发
+        let decision = rebuilder.decide_checkpoint(30_000, 200_000, 5, "简单查询");
         assert!(!decision.should_save);
-        assert!(decision.context_usage < 0.50);
+        assert!(decision.context_usage < 0.20);
     }
 
     #[test]

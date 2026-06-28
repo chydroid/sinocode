@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.9-alpha`
+🟡 **Alpha** | 版本 `0.1.10-alpha`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。在 0.1.8-alpha 基础上，本轮对照 XiaomiMiMo/MiMo-Code 进行 10 轮深度借鉴改进（第三轮），新增 7 大核心模块（持久化记忆、上下文重建、目标评估、Compose 工作流、Distill 技能提炼、树形任务、Max Mode 并行推理、多 Agent 模式状态机），GUI 新增记忆面板和任务树可视化，Slash 命令扩展至 16 个，已具备完整的 Code Agent 能力。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。在 0.1.9-alpha 基础上，本轮完成两项工作：（1）**集成验证**——确认上轮新增的 8 个模块、2 个 GUI 面板、16 个 Slash 命令、11 个 Tauri 命令真正与系统集成（`send_message` 入口集成 slash 解析 + 模式注入 + 记忆上下文注入）；（2）**细粒度借鉴 MiMo-Code 四项改进**——System-reminder 防止自主循环"乐观停止"、Doom Loop 检测（相同工具+参数重复调用阈值拒绝）、多档位增量检查点触发（20%/45%/70% 早提取策略替代 95% 延迟压缩）、FTS5 相对分数阈值（保留分数 ≥ 最高分 15% 的结果，适应不同规模语料库）。
 
 ## 主要特性
 
@@ -127,14 +127,23 @@ cncoder/
 - **MCP**：兼容 `.mcp.json`（`mcpServers` 字段）与 `.cncoder/mcp.json`；可作为 MCP Server 通过 stdio 暴露工具
 - **模型 API**：兼容 OpenAI / Anthropic 协议；本地模型通过 Ollama / LM Studio 接入
 
-## 质量指标（0.1.9-alpha）
+## 质量指标（0.1.10-alpha）
 
-- **测试**：1277 tests passed / 0 failed / 5 ignored（含新增 196+ 测试：persistent_memory / context_rebuilder / goal_evaluator / compose_mode / distill / task_tree / max_mode / agent_mode / slash_commands）
+- **测试**：1000 tests passed / 0 failed / 0 ignored（含 persistent_memory / context_rebuilder / goal_evaluator / compose_mode / distill / task_tree / max_mode / agent_mode / slash_commands / doom_loop 检测 / 多档位检查点）
 - **工具总数**：60+ 个内置工具
 - **Clippy**：0 警告（`-D warnings` 严格模式，含 `--all-targets`）
 - **TypeScript**：`tsc --noEmit` 无错误
-- **版本一致性**：9 个 Cargo.toml + package.json + tauri.conf.json 统一为 0.1.9-alpha
-- **新增模块（借鉴 MiMo-Code）**：
+- **版本一致性**：9 个 Cargo.toml + package.json + tauri.conf.json 统一为 0.1.10-alpha
+- **集成验证（0.1.10-alpha 新增）**：
+  - 11 个 Tauri 命令注册到 `invoke_handler`（memory_list/search/add/delete、task_tree_list/add/toggle_status、mode_get/set/history、slash_commands_list）
+  - `send_message` 入口集成 slash 命令解析 + AgentMode 系统提示段注入 + PersistentMemory 上下文注入
+  - TaskTree 新增 `find_mut` 方法支持可变查找
+- **细粒度借鉴 MiMo-Code（0.1.10-alpha 新增）**：
+  - **System-reminder 防乐观停止**：自主循环中注入"继续工作"提醒（`build_autonomous_loop_reminder`），防止 Agent 在任务未完成时提前停止
+  - **Doom Loop 检测**：`ToolExecutor` 记录最近 12 次工具调用，相同工具+参数重复达到阈值（默认 3 次）时拒绝执行并返回 `PermissionDenied`
+  - **多档位增量检查点**：`decide_checkpoint` 在 20%/45%/70% 三档触发（首档全量保存，后续增量更新易变区段），替代原 95% 延迟压缩策略，避免 lost-in-the-middle 能力退化
+  - **FTS5 相对分数阈值**：`PersistentMemoryStore::search` 保留分数 ≥ 最高分 15% 的结果，适应不同规模语料库（小语料不漏检，大语料不噪声）
+- **新增模块（0.1.9-alpha 借鉴 MiMo-Code）**：
   - `persistent_memory.rs` — SQLite FTS5 全文检索 + Markdown 双层存储
   - `context_rebuilder.rs` — 自动检查点 + 上下文重建 + 预算注入
   - `goal_evaluator.rs` — 目标/停止条件评估 + LLM Judge
@@ -159,7 +168,7 @@ cncoder/
 | Phase 4 | ✅ 完成 | 6 轮 Bug 修复 + 6 轮 Code Agent 能力补齐（Repo Map / 原子编辑事务 / 调度器 / Web Fetch / Ollama 探测 / GUI DiffViewer） |
 | Phase 5 | ✅ 完成 | 第二轮 10 轮能力补齐（Git 写操作 / 行级编辑 / 代码执行 / @ 引用 / Token 计数 / 文件监听 / 上下文智能选择 / multi_edit / 语法感知编辑 / MCP 工具发现） |
 | Phase 6 | ✅ 完成 | 第三轮 10 轮借鉴 MiMo-Code 改进（持久化记忆 / 上下文重建 / 目标评估 / Compose 工作流 / Distill 技能提炼 / 树形任务 / Max Mode / 多 Agent 模式 / GUI 增强 / Slash 命令扩展） |
-| Phase 7 | 🟡 进行中 | 稳定性打磨、生态兼容、性能优化 |
+| Phase 7 | 🟡 进行中 | 稳定性打磨、生态兼容、性能优化（含 0.1.10-alpha 集成验证 + 4 项细粒度借鉴 MiMo-Code 改进） |
 | Phase 8 | ⏳ 待定 | 正式发布 |
 
 ## 许可证

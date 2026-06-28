@@ -261,7 +261,7 @@ export type MemoryCategory =
 
 // 记忆条目
 export interface MemoryEntry {
-  id: number;
+  id: string;
   category: MemoryCategory;
   title: string;
   content: string;
@@ -275,8 +275,7 @@ export interface MemoryEntry {
 // 记忆搜索结果
 export interface MemorySearchResult {
   entry: MemoryEntry;
-  snippet: string;
-  relevance: number;
+  rank: number;
 }
 
 // 任务状态

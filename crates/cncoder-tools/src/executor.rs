@@ -14,7 +14,7 @@ use crate::registry::ToolRegistry;
 use crate::types::{BackgroundProcessInfo, RiskLevel, Tool, ToolCategory, ToolContext, ToolExecutionResult, UndoAction};
 use jsonschema::JSONSchema;
 use notify::{EventKind, RecursiveMode, Watcher};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,6 +102,24 @@ pub struct ToolExecutor {
 
     /// 后台进程 ID 计数器（共享，跨 Clone 实例）
     background_process_counter: Arc<AtomicU64>,
+
+    /// Doom Loop 检测：最近工具调用记录（tool_name, args_hash）
+    ///
+    /// 借鉴 MiMo-Code/OpenCode：当相同工具以相同参数重复调用达到阈值时，
+    /// 判定为 Doom Loop 并拒绝执行，防止 Agent 陷入死循环浪费 token。
+    /// 默认保留最近 12 次调用，阈值为 3 次。
+    recent_calls: Arc<Mutex<VecDeque<(String, u64)>>>,
+
+    /// Doom Loop 检测阈值（相同调用达到此次数时触发）
+    doom_loop_threshold: usize,
+}
+
+/// 计算参数的简单哈希（用于 Doom Loop 检测的快速比较）
+fn args_hash(args: &serde_json::Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    args.to_string().hash(&mut hasher);
+    hasher.finish()
 }
 
 impl ToolExecutor {
@@ -114,7 +132,45 @@ impl ToolExecutor {
             undo_stack: Arc::new(Mutex::new(Vec::new())),
             background_processes: Arc::new(Mutex::new(HashMap::new())),
             background_process_counter: Arc::new(AtomicU64::new(1)),
+            recent_calls: Arc::new(Mutex::new(VecDeque::with_capacity(12))),
+            doom_loop_threshold: 3,
         }
+    }
+
+    /// 检测 Doom Loop（相同工具+参数重复调用）
+    ///
+    /// 返回 `Some(重复次数)` 表示检测到 Doom Loop，应拒绝执行。
+    async fn check_doom_loop(&self, tool_name: &str, args: &serde_json::Value) -> Option<usize> {
+        let hash = args_hash(args);
+        let mut calls = self.recent_calls.lock().await;
+        // 统计最近调用中相同 (tool_name, args_hash) 的出现次数
+        let count = calls
+            .iter()
+            .filter(|(name, h)| name == tool_name && *h == hash)
+            .count();
+        // 记录本次调用（保留最近 12 条）
+        calls.push_back((tool_name.to_string(), hash));
+        if calls.len() > 12 {
+            calls.pop_front();
+        }
+        // 如果已有 threshold-1 次相同记录（加上本次即为 threshold 次），触发
+        if count + 1 >= self.doom_loop_threshold {
+            Some(count + 1)
+        } else {
+            None
+        }
+    }
+
+    /// 清空 Doom Loop 检测的历史记录
+    ///
+    /// 在 Agent 完成一轮推理后调用，避免跨轮次的误判。
+    pub async fn clear_doom_loop_history(&self) {
+        self.recent_calls.lock().await.clear();
+    }
+
+    /// 设置 Doom Loop 检测阈值
+    pub fn set_doom_loop_threshold(&mut self, threshold: usize) {
+        self.doom_loop_threshold = threshold.max(2);
     }
 
     /// 获取执行上下文
@@ -165,6 +221,20 @@ impl ToolExecutor {
         args: &serde_json::Value,
     ) -> ToolResult<ToolExecutionResult> {
         let start = Instant::now();
+
+        // 0. Doom Loop 检测（借鉴 MiMo-Code/OpenCode）
+        // 当相同工具以相同参数重复调用达到阈值时，拒绝执行，防止死循环
+        if let Some(count) = self.check_doom_loop(tool_name, args).await {
+            warn!(
+                "Doom Loop 检测触发：工具 '{}' 以相同参数重复调用 {} 次，拒绝执行",
+                tool_name, count
+            );
+            return Err(ToolError::PermissionDenied(format!(
+                "检测到 Doom Loop：工具 '{}' 以相同参数重复调用 {} 次。\
+                 请尝试不同的方法或检查上次工具返回的结果，避免重复相同操作。",
+                tool_name, count
+            )));
+        }
 
         // 1. 查找工具（MCP 工具不在 registry 中，但 mcp__ 前缀的工具名需要特殊处理）
         let is_mcp_tool = tool_name.starts_with("mcp__");

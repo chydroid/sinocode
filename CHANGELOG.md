@@ -2,6 +2,82 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [0.1.10-alpha] - 2026-06-28
+
+### 集成验证 + 细粒度借鉴 MiMo-Code 四项改进
+
+在 0.1.9-alpha 基础上，本轮完成两项工作：（1）对上轮新增功能进行集成验证，确保与系统真正集成；（2）从更细的角度对照 MiMo-Code，实施 4 项细粒度改进。
+
+#### 一、集成验证（确保上轮新增功能可用且完整）
+
+##### 1. Tauri 后端命令注册（`gui/src-tauri/src/lib.rs`）
+- **修复**：11 个新 Tauri 命令实现并注册到 `invoke_handler`
+  - 持久化记忆：`memory_list` / `memory_search` / `memory_add` / `memory_delete`
+  - 任务树：`task_tree_list` / `task_tree_add` / `task_tree_toggle_status`
+  - Agent 模式：`mode_get` / `mode_set` / `mode_history`
+  - 斜杠命令：`slash_commands_list`
+- **修复**：AppState 新增 3 个字段（`memory_store` / `task_tree` / `mode_state`），均在 `AppState::new()` 中初始化（含降级方案）
+
+##### 2. `send_message` 入口集成（`gui/src-tauri/src/lib.rs`）
+- **修复**：Slash 命令解析——`/mode` 命令切换模式状态机，其他命令通过 `build_slash_prompt` 生成提示词
+- **修复**：AgentMode 系统提示段注入——非 Build 模式时将 `system_prompt_segment()` 注入到用户消息前
+- **修复**：PersistentMemory 上下文注入——通过 `inject_context()` 检索相关记忆并注入到提示词
+
+##### 3. TaskTree 可变查找（`crates/cncoder-core/src/task_tree.rs`）
+- **修复**：新增 `TaskTree::find_mut()` 和 `TaskNode::find_mut()` 方法，支持可变引用查找（`task_tree_add` 命令需要）
+
+#### 二、细粒度借鉴 MiMo-Code 四项改进
+
+##### 改进 1：System-reminder 防止乐观停止（`crates/cncoder-core/src/agent.rs`）
+- **新增** `build_autonomous_loop_reminder()` 函数：生成"继续工作"系统提醒
+- **集成**：在 `step_build_prompt()` 中，当 `iteration > 0` 且 `max_iterations > 1` 时注入提醒
+- **原理**：借鉴 MiMo-Code，防止 Agent 在自主循环中"乐观停止"（任务未完成就提前结束）
+- **新增** `build_stop_reminder()` 函数（预留，标记 `#[allow(dead_code)]`，待 GoalEvaluator 集成后使用）
+
+##### 改进 2：Doom Loop 检测（`crates/cncoder-tools/src/executor.rs`）
+- **新增** `ToolExecutor` 两个字段：`recent_calls: Arc<Mutex<VecDeque<(String, u64)>>>` 和 `doom_loop_threshold: usize`
+- **新增** `args_hash()` 辅助函数：对工具参数进行稳定哈希
+- **新增** `check_doom_loop()` 方法：记录最近 12 次调用，检测相同工具+参数重复
+- **新增** `clear_doom_loop_history()` 和 `set_doom_loop_threshold()` 方法
+- **集成**：在 `execute()` 方法开头检测，达到阈值（默认 3 次）时返回 `PermissionDenied` 错误
+- **原理**：借鉴 MiMo-Code/OpenCode，防止 Agent 陷入死循环（如反复读取不存在的文件）
+
+##### 改进 3：多档位增量检查点触发（`crates/cncoder-core/src/context_rebuilder.rs`）
+- **重构** `CheckpointDecision` 结构体：新增 `is_incremental: bool` 字段
+- **重写** `decide_checkpoint()` 方法：三档触发逻辑
+  - 档位 1（20%）：首次提取，全量保存（`is_incremental: false`）
+  - 档位 2（45%）：增量更新（`is_incremental: true`）
+  - 档位 3（70%）：最终增量更新，准备重建（`is_incremental: true`）
+  - 兜底：消息数 ≥ 20 条时触发增量保存
+- **原理**：借鉴 MiMo-Code 的"早提取策略"——在 95% 满时才压缩会导致 lost-in-the-middle 能力退化，改用 20%/45%/70% 三档早提取
+- **更新** 4 个测试用例以匹配新阈值
+
+##### 改进 4：FTS5 相对分数阈值（`crates/cncoder-core/src/persistent_memory.rs`）
+- **修改** `search()` 方法：在截断前添加相对分数阈值过滤
+- **逻辑**：保留分数绝对值 ≥ 最高分绝对值 × 15% 的结果
+- **原理**：借鉴 MiMo-Code/OpenCode，绝对阈值在不同规模语料库上表现不一致；相对阈值能自适应——小语料不漏检，大语料不噪声
+
+#### 三、质量验证
+
+- **Clippy**：`cargo clippy --workspace --all-targets -- -D warnings` → 0 警告
+- **测试**：`cargo test --workspace` → 1000 tests passed / 0 failed / 0 ignored
+- **TypeScript**：`npx tsc --noEmit` → 0 错误
+- **版本一致性**：11 个文件统一为 0.1.10-alpha（9 个 Cargo.toml + package.json + tauri.conf.json）
+
+#### 四、版本号更新（11 个文件）
+
+- `Cargo.toml`（根）
+- `crates/cncoder-core/Cargo.toml`
+- `crates/cncoder-models/Cargo.toml`
+- `crates/cncoder-tools/Cargo.toml`
+- `crates/cncoder-server/Cargo.toml`
+- `crates/cncoder-sandbox/Cargo.toml`
+- `crates/cncoder-plugins/Cargo.toml`
+- `crates/cncoder-cli/Cargo.toml`
+- `gui/src-tauri/Cargo.toml`
+- `gui/package.json`（0.1.10-alpha）
+- `gui/src-tauri/tauri.conf.json`（0.1.10，Tauri 不支持 pre-release 后缀）
+
 ## [0.1.9-alpha] - 2026-06-28
 
 ### 借鉴 MiMo-Code 的 10 轮深度改进（第三轮）

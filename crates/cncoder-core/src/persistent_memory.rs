@@ -479,6 +479,17 @@ impl PersistentMemoryStore {
             }
         }
 
+        // 3. 相对分数阈值过滤（借鉴 MiMo-Code/OpenCode）
+        // BM25 分数大小与语料库规模相关，使用绝对阈值会误杀小语料下的真实命中。
+        // 改用相对阈值：保留分数 >= 最高分 15% 的结果。
+        // FTS5 rank 为负值（越负越相关），取绝对值比较。
+        if !results.is_empty() {
+            let best_abs = results.iter().map(|r| r.rank.abs()).fold(0.0f64, f64::max);
+            let floor_ratio = 0.15; // 保留分数 >= 最高分 15% 的结果
+            let threshold = best_abs * floor_ratio;
+            results.retain(|r| r.rank.abs() >= threshold);
+        }
+
         // 截断到 limit
         results.truncate(limit);
         Ok(results)

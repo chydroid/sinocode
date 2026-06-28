@@ -16,11 +16,15 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 
 // 核心引擎导入
 use cncoder_core::agent::{AgentLoop, AgentStreamEvent, ApprovalDecision, AgentOutput};
+use cncoder_core::agent_mode::{AgentMode, ModeStateMachine, ModeTransition};
 use cncoder_core::checkpoint::CheckpointManager;
 use cncoder_core::config::CnCoderConfig;
 use cncoder_core::convert::tool_to_definition;
+use cncoder_core::persistent_memory::{MemoryCategory, MemoryEntry, PersistentMemoryStore};
 use cncoder_core::session_store::SessionStore;
+use cncoder_core::slash_commands::{build_prompt as build_slash_prompt, SlashCommand};
 use cncoder_core::subagent::SubagentManager;
+use cncoder_core::task_tree::{TaskNode, TaskPriority, TaskStatus, TaskTree};
 use cncoder_models::provider::{ModelProvider, OpenAiProvider, ProviderConfig};
 use cncoder_models::router::ModelRouter;
 use cncoder_models::types::{
@@ -382,6 +386,13 @@ pub struct AppState {
     pub checkpoint_callback: Arc<RwLock<Option<Arc<cncoder_core::checkpoint::CheckpointCallbackWrapper>>>>,
     /// 项目根目录（用于检查点管理器初始化）
     pub project_root: Arc<RwLock<String>>,
+    // ── 借鉴 MiMo-Code 的新增模块 ──
+    /// 持久化记忆存储（SQLite FTS5 + Markdown 双层存储）
+    pub memory_store: Arc<RwLock<PersistentMemoryStore>>,
+    /// 树形任务跟踪
+    pub task_tree: Arc<RwLock<TaskTree>>,
+    /// Agent 模式状态机（Build/Plan/Compose/Review/Debug）
+    pub mode_state: Arc<RwLock<ModeStateMachine>>,
 }
 
 impl AppState {
@@ -493,6 +504,29 @@ impl AppState {
                 PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
             });
 
+        // 初始化持久化记忆存储（SQLite FTS5 + Markdown 双层存储）
+        // 存储路径：<project_root>/.cncoder/memory/
+        let memory_store = {
+            let memory_dir = std::path::PathBuf::from(&working_dir)
+                .join(".cncoder")
+                .join("memory");
+            PersistentMemoryStore::open(&memory_dir).unwrap_or_else(|e| {
+                tracing::warn!(
+                    "持久化记忆存储初始化失败，使用降级方案（临时目录）: {}",
+                    e
+                );
+                let fallback_dir = std::env::temp_dir().join("cncoder_memory");
+                PersistentMemoryStore::open(&fallback_dir)
+                    .expect("降级记忆存储初始化也失败，无法启动")
+            })
+        };
+
+        // 初始化树形任务跟踪
+        let task_tree = TaskTree::new();
+
+        // 初始化 Agent 模式状态机（默认 Build 模式）
+        let mode_state = ModeStateMachine::new();
+
         Ok(Self {
             config: Arc::new(RwLock::new(config)),
             session_store: Arc::new(session_store),
@@ -512,6 +546,10 @@ impl AppState {
             send_lock: Arc::new(tokio::sync::Mutex::new(())),
             checkpoint_callback: Arc::new(RwLock::new(None)),
             project_root: Arc::new(RwLock::new(".".to_string())),
+            // 借鉴 MiMo-Code 的新增模块
+            memory_store: Arc::new(RwLock::new(memory_store)),
+            task_tree: Arc::new(RwLock::new(task_tree)),
+            mode_state: Arc::new(RwLock::new(mode_state)),
         })
     }
 
@@ -775,6 +813,66 @@ async fn send_message(
     let session_store = state.session_store.clone();
     let session_id_clone = session_id.clone();
 
+    // ── Slash 命令解析 & 模式/记忆集成（借鉴 MiMo-Code）──
+    // 1. 如果用户输入以 / 开头，解析为 slash command 并构建增强提示词
+    // 2. /mode <target> 特殊处理：先切换 ModeStateMachine 状态
+    // 3. 非 Build 模式下，在消息前注入模式系统提示段
+    // 4. 基于消息内容检索持久化记忆，注入相关上下文
+    let effective_message = {
+        let mut prompt = message.clone();
+
+        // Slash 命令解析
+        if let Some((cmd, args)) = SlashCommand::parse(&message) {
+            // /mode 特殊处理：先切换模式状态
+            if matches!(cmd, SlashCommand::Mode) && !args.is_empty() {
+                if let Some(target_mode) = AgentMode::parse_str(args.trim()) {
+                    let mut ms = state.mode_state.write().await;
+                    if let Err(e) = ms.transition(target_mode) {
+                        tracing::warn!("模式切换失败: {}", e);
+                    } else {
+                        tracing::info!("通过 /mode 命令切换到 {} 模式", target_mode.display_name());
+                    }
+                }
+            }
+            // 构建增强提示词
+            let result = build_slash_prompt(&cmd, &args, None);
+            prompt = result.prompt;
+            tracing::info!(
+                "Slash 命令 /{} 已展开为提示词（{} 字符）",
+                cmd.name(),
+                prompt.len()
+            );
+        }
+
+        // 模式系统提示段注入（非 Build 模式）
+        {
+            let ms = state.mode_state.read().await;
+            if ms.current != AgentMode::Build {
+                let segment = ms.current.system_prompt_segment();
+                if !segment.is_empty() {
+                    prompt = format!("{}\n\n{}", segment, prompt);
+                }
+            }
+        }
+
+        // 持久化记忆上下文注入（基于消息内容检索相关记忆）
+        {
+            let store = state.memory_store.read().await;
+            match store.inject_context(&message, 3) {
+                Ok(memory_ctx) if !memory_ctx.is_empty() => {
+                    prompt = format!("{}\n\n---\n用户请求：{}", memory_ctx, prompt);
+                    tracing::info!("已注入 {} 字符的持久化记忆上下文", memory_ctx.len());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!("记忆上下文注入失败: {}", e);
+                }
+            }
+        }
+
+        prompt
+    };
+
     let handle = tokio::spawn(async move {
         let session_id = session_id_clone.clone();
 
@@ -787,9 +885,9 @@ async fn send_message(
 
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
 
-        // Task 1: 运行 Agent
+        // Task 1: 运行 Agent（使用经 slash 命令展开、模式/记忆增强后的 effective_message）
         let agent_run = async move {
-            let result = agent.run(message.clone()).await;
+            let result = agent.run(effective_message.clone()).await;
             // 无论成功失败，都发送结果（如果接收端已关闭则忽略）
             let _ = result_tx.send(result);
         };
@@ -3169,6 +3267,219 @@ async fn rewind_last_checkpoint(
     })
 }
 
+// =============================================================================
+// Tauri Commands - 持久化记忆 & 任务树 & 模式状态（借鉴 MiMo-Code）
+// =============================================================================
+// 这些命令连接前端 GUI 面板（MemoryPanel、TaskTreeView）与核心引擎模块，
+// 使新增的 8 个核心模块真正融入产品工作流。
+
+/// 列出持久化记忆条目
+///
+/// `category` 为 None 时列出所有类别，否则仅列出指定类别。
+#[tauri::command]
+async fn memory_list(
+    state: tauri::State<'_, Arc<AppState>>,
+    category: Option<String>,
+) -> Result<Vec<MemoryEntry>, String> {
+    let store = state.memory_store.read().await;
+    let entries = if let Some(cat_str) = category {
+        let cat = MemoryCategory::parse_str(&cat_str)
+            .ok_or_else(|| format!("无效的记忆类别: {}", cat_str))?;
+        store.list_by_category(cat, 500)
+    } else {
+        // 列出所有类别（合并）
+        let mut all = Vec::new();
+        for cat in MemoryCategory::all() {
+            if let Ok(entries) = store.list_by_category(*cat, 500) {
+                all.extend(entries);
+            }
+        }
+        Ok(all)
+    }
+    .map_err(|e| format!("列出记忆失败: {}", e))?;
+    Ok(entries)
+}
+
+/// 全文检索持久化记忆（FTS5 + CJK 兜底）
+#[tauri::command]
+async fn memory_search(
+    state: tauri::State<'_, Arc<AppState>>,
+    query: String,
+) -> Result<Vec<MemoryEntry>, String> {
+    let store = state.memory_store.read().await;
+    let results = store
+        .search(&query, 50)
+        .map_err(|e| format!("搜索记忆失败: {}", e))?;
+    Ok(results.into_iter().map(|r| r.entry).collect())
+}
+
+/// 添加新的记忆条目
+#[tauri::command]
+async fn memory_add(
+    state: tauri::State<'_, Arc<AppState>>,
+    category: String,
+    title: String,
+    content: String,
+    tags: Vec<String>,
+) -> Result<MemoryEntry, String> {
+    let store = state.memory_store.read().await;
+    let cat = MemoryCategory::parse_str(&category)
+        .ok_or_else(|| format!("无效的记忆类别: {}", category))?;
+    let entry = MemoryEntry {
+        id: String::new(),
+        category: cat,
+        title,
+        content,
+        task_id: None,
+        tags,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        reference_count: 0,
+    };
+    store.add(entry).map_err(|e| format!("添加记忆失败: {}", e))
+}
+
+/// 删除记忆条目
+#[tauri::command]
+async fn memory_delete(
+    state: tauri::State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<bool, String> {
+    let store = state.memory_store.read().await;
+    store.delete(&id).map_err(|e| format!("删除记忆失败: {}", e))
+}
+
+/// 列出任务树（根任务列表，包含递归子任务）
+#[tauri::command]
+async fn task_tree_list(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<TaskNode>, String> {
+    let tree = state.task_tree.read().await;
+    Ok(tree.roots.clone())
+}
+
+/// 添加任务（根任务或子任务）
+///
+/// `parent_id` 为 None 时添加根任务，否则添加为指定父任务的子任务。
+/// ID 自动生成：根任务为 T1/T2/...，子任务为 T1.1/T1.2/...
+#[tauri::command]
+async fn task_tree_add(
+    state: tauri::State<'_, Arc<AppState>>,
+    parent_id: Option<String>,
+    title: String,
+    description: String,
+    priority: String,
+) -> Result<TaskNode, String> {
+    let mut tree = state.task_tree.write().await;
+    let prio = match priority.as_str() {
+        "low" => TaskPriority::Low,
+        "high" => TaskPriority::High,
+        "critical" => TaskPriority::Critical,
+        _ => TaskPriority::Medium,
+    };
+
+    let new_node = if let Some(pid) = parent_id {
+        // 添加子任务：先查父任务生成 ID，再插入
+        let child_id = tree
+            .find(&pid)
+            .ok_or_else(|| format!("父任务不存在: {}", pid))?
+            .next_child_id();
+        let node = TaskNode::new(child_id, title)
+            .with_description(description)
+            .with_priority(prio);
+        let node_clone = node.clone();
+        let parent = tree
+            .find_mut(&pid)
+            .expect("刚刚 find 成功，find_mut 必然成功");
+        parent.add_child(node);
+        node_clone
+    } else {
+        // 添加根任务
+        let id = format!("T{}", tree.roots.len() + 1);
+        let node = TaskNode::new(id, title)
+            .with_description(description)
+            .with_priority(prio);
+        let node_clone = node.clone();
+        tree.add_root(node);
+        node_clone
+    };
+    Ok(new_node)
+}
+
+/// 切换任务状态（pending ↔ in_progress ↔ completed）
+///
+/// 自动传播完成状态：子任务全部完成时父任务自动标记为完成。
+#[tauri::command]
+async fn task_tree_toggle_status(
+    state: tauri::State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<bool, String> {
+    let mut tree = state.task_tree.write().await;
+    let current = tree
+        .find(&id)
+        .ok_or_else(|| format!("任务不存在: {}", id))?
+        .status;
+    let new_status = match current {
+        TaskStatus::Pending => TaskStatus::InProgress,
+        TaskStatus::InProgress => TaskStatus::Completed,
+        TaskStatus::Completed => TaskStatus::Pending,
+        TaskStatus::Cancelled => TaskStatus::Pending,
+    };
+    let success = tree.set_status(&id, new_status);
+    if success {
+        // 自动传播完成状态（子任务全完成时父任务自动完成）
+        tree.propagate_completion();
+    }
+    Ok(success)
+}
+
+/// 获取当前 Agent 模式（Build/Plan/Compose/Review/Debug）
+#[tauri::command]
+async fn mode_get(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<AgentMode, String> {
+    let ms = state.mode_state.read().await;
+    Ok(ms.current)
+}
+
+/// 切换 Agent 模式
+///
+/// 遵循模式状态机的转换规则（如 Build 可转到任意模式，Plan 只能转回 Build 等）。
+#[tauri::command]
+async fn mode_set(
+    state: tauri::State<'_, Arc<AppState>>,
+    target: String,
+) -> Result<ModeTransition, String> {
+    let target_mode = AgentMode::parse_str(&target)
+        .ok_or_else(|| format!("无效的 Agent 模式: {}", target))?;
+    let mut ms = state.mode_state.write().await;
+    ms.transition(target_mode)?;
+    // 返回最后一条切换记录（transition 在同模式时可能不记录，构造一个返回）
+    Ok(ms
+        .last_transition()
+        .cloned()
+        .unwrap_or_else(|| ModeTransition::new(target_mode, target_mode)))
+}
+
+/// 获取模式切换历史
+#[tauri::command]
+async fn mode_history(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<ModeTransition>, String> {
+    let ms = state.mode_state.read().await;
+    Ok(ms.history.clone())
+}
+
+/// 列出所有可用的斜杠命令（供前端自动补全）
+#[tauri::command]
+async fn slash_commands_list() -> Result<Vec<(String, String)>, String> {
+    let commands = cncoder_core::slash_commands::list_commands();
+    Ok(commands
+        .into_iter()
+        .map(|(cmd, desc)| (cmd.name().to_string(), desc.to_string()))
+        .collect())
+}
+
 /// 统计 unified diff 中 +/- 行数
 fn count_diff_lines(patch: &str, prefix: char) -> usize {
     patch
@@ -3259,6 +3570,21 @@ pub fn run() {
             diff_checkpoints,
             rewind_checkpoint,
             rewind_last_checkpoint,
+            // 持久化记忆（借鉴 MiMo-Code）
+            memory_list,
+            memory_search,
+            memory_add,
+            memory_delete,
+            // 任务树（借鉴 MiMo-Code）
+            task_tree_list,
+            task_tree_add,
+            task_tree_toggle_status,
+            // Agent 模式状态机
+            mode_get,
+            mode_set,
+            mode_history,
+            // 斜杠命令
+            slash_commands_list,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|e| {

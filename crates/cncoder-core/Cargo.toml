@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-core"
-version = "0.1.9-alpha"
+version = "0.1.10-alpha"
 edition = "2021"
 description = "CnCoder 核心引擎：Agent Loop 状态机、上下文管理、Prompt 构建、会话管理"
 authors = ["CnCoder Team"]

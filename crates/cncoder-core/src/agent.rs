@@ -897,6 +897,48 @@ fn generate_strategy_hint(failed_approaches: &[String]) -> String {
     result
 }
 
+// =============================================================================
+// System-reminder 注入（借鉴 MiMo-Code：防止自主循环中的"乐观停止"）
+// =============================================================================
+
+/// 构建自主循环提醒
+///
+/// 在自主循环模式（多轮迭代）中每轮注入，告诉 Agent"你还在循环中，继续干活别停"。
+/// 借鉴 MiMo-Code 的 autonomousLoopReminder()。
+fn build_autonomous_loop_reminder(iteration: usize, max_iterations: usize) -> String {
+    format!(
+        "<system-reminder>\n\
+         你正处于自主任务循环的第 {current}/{max} 轮迭代。请继续你的工作循环：\n\
+         响应下方的工具结果并推进到下一步。如果任务尚未完成，不要停止——\n\
+         继续执行下一个具体步骤，直到任务规格被真正满足。\n\
+         </system-reminder>",
+        current = iteration + 1,
+        max = max_iterations
+    )
+}
+
+/// 构建停止前提醒
+///
+/// 当 Agent 尝试停止但任务可能未完成时注入，强制它检查任务进度。
+/// 借鉴 MiMo-Code 的 stopReminder()。
+#[allow(dead_code)]
+fn build_stop_reminder(focus_task_id: Option<&str>) -> String {
+    let task_hint = if let Some(id) = focus_task_id {
+        format!("请查阅任务 {} 的进度记录（progress.md）。", id)
+    } else {
+        "请查阅最近活跃任务的进度记录。".to_string()
+    };
+    format!(
+        "<system-reminder>\n\
+         上一个助手回合以停止结束。在再次停止之前，{task_hint}\n\
+         对比任务规格与最新的进度记录。如果任务尚未完成，\n\
+         请继续执行下一个具体步骤。只有当任务规格被真正满足，\n\
+         或你需要无法推断的用户输入时，才应该停止。\n\
+         </system-reminder>",
+        task_hint = task_hint
+    )
+}
+
 impl Default for AgentLoopState {
     fn default() -> Self {
         Self {
@@ -2877,6 +2919,21 @@ impl AgentLoop {
 
         // 3. 对话历史
         final_messages.extend(self.messages.clone());
+
+        // 4. System-reminder 注入（借鉴 MiMo-Code：防止自主循环中的"乐观停止"）
+        // 在自主循环模式（第 2 轮及以后）下注入"继续工作"提醒
+        if self.state.iteration > 0 && self.config.max_iterations > 1 {
+            let reminder = build_autonomous_loop_reminder(
+                self.state.iteration,
+                self.config.max_iterations,
+            );
+            final_messages.push(ChatMessage::system(&reminder));
+            debug!(
+                "已注入自主循环提醒（第 {}/{} 轮）",
+                self.state.iteration + 1,
+                self.config.max_iterations
+            );
+        }
 
         // 用构建好的消息列表替换 self.messages，供后续推理使用
         self.messages = final_messages;
