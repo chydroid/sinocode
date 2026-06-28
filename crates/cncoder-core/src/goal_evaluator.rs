@@ -1,0 +1,942 @@
+// =============================================================================
+// CnCoder Core - Goal/Stop Condition（目标停止条件评估）
+// =============================================================================
+// 借鉴 MiMo-Code 的 Goal/Stop Condition 设计：
+// 1. 用户或 Agent 设置一个明确的停止目标（如"实现登录功能并通过测试"）
+// 2. 每次 Agent 迭代后，评估当前状态是否满足停止条件
+// 3. 评估方式：
+//    a) 规则评估：检查预定义的条件（测试通过、文件存在、无错误等）
+//    b) LLM Judge 评估：构建 judge prompt，由独立模型调用评估
+// 4. 评估结果决定 Agent Loop 是否继续迭代
+// =============================================================================
+
+use crate::error::CoreResult;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use tracing::{debug, info};
+
+/// 目标类型
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalType {
+    /// 任务完成型：完成特定开发任务
+    TaskCompletion,
+    /// 测试通过型：所有测试通过
+    TestPass,
+    /// 文件存在型：特定文件存在
+    FileExistence,
+    /// 自定义条件型：用户自定义的停止条件
+    Custom,
+}
+
+/// 停止条件评估结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalEvaluationResult {
+    /// 是否满足停止条件
+    pub satisfied: bool,
+    /// 满足的条件数
+    pub criteria_met: usize,
+    /// 总条件数
+    pub criteria_total: usize,
+    /// 各条件的评估详情
+    pub details: Vec<CriterionEvaluation>,
+    /// 评估摘要（供日志和调试）
+    pub summary: String,
+    /// 置信度（0.0 - 1.0）
+    pub confidence: f64,
+}
+
+/// 单个条件的评估
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CriterionEvaluation {
+    /// 条件描述
+    pub description: String,
+    /// 是否满足
+    pub met: bool,
+    /// 评估证据（为什么满足/不满足）
+    pub evidence: String,
+}
+
+/// 目标停止条件定义
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalCondition {
+    /// 目标 ID
+    pub id: String,
+    /// 目标类型
+    pub goal_type: GoalType,
+    /// 目标描述（自然语言）
+    pub description: String,
+    /// 成功条件列表（每个条件需要满足）
+    pub success_criteria: Vec<String>,
+    /// 最大迭代次数（超过则强制停止）
+    pub max_iterations: usize,
+    /// 已评估次数
+    pub evaluation_count: usize,
+    /// 是否已完成
+    pub completed: bool,
+}
+
+impl GoalCondition {
+    /// 创建一个新的任务完成型目标
+    pub fn task_completion(description: impl Into<String>, criteria: Vec<String>) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            goal_type: GoalType::TaskCompletion,
+            description: description.into(),
+            success_criteria: criteria,
+            max_iterations: 50,
+            evaluation_count: 0,
+            completed: false,
+        }
+    }
+
+    /// 创建一个测试通过型目标
+    pub fn test_pass(description: impl Into<String>) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            goal_type: GoalType::TestPass,
+            description: description.into(),
+            success_criteria: vec![
+                "所有单元测试通过".to_string(),
+                "没有编译错误".to_string(),
+                "代码覆盖率不低于基线".to_string(),
+            ],
+            max_iterations: 30,
+            evaluation_count: 0,
+            completed: false,
+        }
+    }
+
+    /// 创建一个文件存在型目标
+    pub fn file_existence(description: impl Into<String>, files: Vec<String>) -> Self {
+        let criteria: Vec<String> = files
+            .iter()
+            .map(|f| format!("文件 {} 存在", f))
+            .collect();
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            goal_type: GoalType::FileExistence,
+            description: description.into(),
+            success_criteria: criteria,
+            max_iterations: 20,
+            evaluation_count: 0,
+            completed: false,
+        }
+    }
+
+    /// 创建一个自定义目标
+    pub fn custom(description: impl Into<String>, criteria: Vec<String>) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            goal_type: GoalType::Custom,
+            description: description.into(),
+            success_criteria: criteria,
+            max_iterations: 50,
+            evaluation_count: 0,
+            completed: false,
+        }
+    }
+
+    /// 设置最大迭代次数
+    pub fn with_max_iterations(mut self, max: usize) -> Self {
+        self.max_iterations = max;
+        self
+    }
+}
+
+/// 评估证据（提供给评估器的上下文信息）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EvaluationEvidence {
+    /// 最近一次工具调用的结果摘要
+    pub last_tool_result: Option<String>,
+    /// 最近迭代的输出摘要
+    pub last_iteration_output: Option<String>,
+    /// 已修改的文件列表
+    pub modified_files: Vec<String>,
+    /// 测试结果（如果有）
+    pub test_result: Option<TestResultSummary>,
+    /// 编译状态
+    pub compilation_status: Option<CompilationStatus>,
+    /// 自定义证据键值对
+    pub custom_evidence: HashMap<String, String>,
+}
+
+/// 测试结果摘要
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestResultSummary {
+    pub passed: usize,
+    pub failed: usize,
+    pub ignored: usize,
+    pub total: usize,
+}
+
+impl TestResultSummary {
+    /// 是否全部通过
+    pub fn all_passed(&self) -> bool {
+        self.failed == 0 && self.passed > 0
+    }
+
+    /// 通过率
+    pub fn pass_rate(&self) -> f64 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        self.passed as f64 / self.total as f64
+    }
+}
+
+/// 编译状态
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompilationStatus {
+    pub success: bool,
+    pub error_count: usize,
+    pub warning_count: usize,
+}
+
+/// 目标评估器
+///
+/// 基于规则评估停止条件是否满足。
+/// 对于需要 LLM 判断的复杂条件，提供 `build_judge_prompt` 方法生成 judge prompt。
+pub struct GoalEvaluator {
+    /// 当前目标（可为空，表示无目标）
+    goal: Option<GoalCondition>,
+}
+
+impl GoalEvaluator {
+    /// 创建一个没有目标的评估器
+    pub fn new() -> Self {
+        Self { goal: None }
+    }
+
+    /// 设置目标
+    pub fn set_goal(&mut self, goal: GoalCondition) {
+        info!("设置停止目标: {} (类型: {:?})", goal.description, goal.goal_type);
+        self.goal = Some(goal);
+    }
+
+    /// 清除目标
+    pub fn clear_goal(&mut self) {
+        self.goal = None;
+    }
+
+    /// 获取当前目标
+    pub fn goal(&self) -> Option<&GoalCondition> {
+        self.goal.as_ref()
+    }
+
+    /// 是否有目标
+    pub fn has_goal(&self) -> bool {
+        self.goal.is_some()
+    }
+
+    /// 评估当前状态是否满足停止条件
+    ///
+    /// 基于提供的证据评估每个成功条件。
+    /// 对于规则可以判断的条件直接判断；对于需要 LLM 的条件标记为"需要 LLM 评估"。
+    pub fn evaluate(&mut self, evidence: &EvaluationEvidence, current_iteration: usize) -> CoreResult<GoalEvaluationResult> {
+        let Some(goal) = self.goal.as_mut() else {
+            return Ok(GoalEvaluationResult {
+                satisfied: false,
+                criteria_met: 0,
+                criteria_total: 0,
+                details: vec![],
+                summary: "未设置停止目标".to_string(),
+                confidence: 0.0,
+            });
+        };
+
+        goal.evaluation_count += 1;
+
+        // 检查是否超过最大迭代次数
+        if current_iteration >= goal.max_iterations {
+            goal.completed = true;
+            return Ok(GoalEvaluationResult {
+                satisfied: true,
+                criteria_met: 0,
+                criteria_total: goal.success_criteria.len(),
+                details: vec![],
+                summary: format!(
+                    "已达最大迭代次数 {}，强制停止",
+                    goal.max_iterations
+                ),
+                confidence: 1.0,
+            });
+        }
+
+        // 评估每个条件
+        let mut details = Vec::new();
+        let mut met_count = 0;
+
+        for criterion in &goal.success_criteria {
+            let evaluation = Self::evaluate_criterion(criterion, evidence);
+            if evaluation.met {
+                met_count += 1;
+            }
+            details.push(evaluation);
+        }
+
+        let total = goal.success_criteria.len();
+        let satisfied = met_count == total && total > 0;
+        let confidence = if total > 0 {
+            met_count as f64 / total as f64
+        } else {
+            0.0
+        };
+
+        if satisfied {
+            goal.completed = true;
+        }
+
+        let summary = format!(
+            "目标「{}」: {}/{} 条件满足{}",
+            goal.description,
+            met_count,
+            total,
+            if satisfied { "（已达成）" } else { "" }
+        );
+
+        debug!("目标评估: {}", summary);
+
+        Ok(GoalEvaluationResult {
+            satisfied,
+            criteria_met: met_count,
+            criteria_total: total,
+            details,
+            summary,
+            confidence,
+        })
+    }
+
+    /// 评估单个条件
+    fn evaluate_criterion(criterion: &str, evidence: &EvaluationEvidence) -> CriterionEvaluation {
+        let lower = criterion.to_lowercase();
+
+        // 规则 1：测试通过
+        if lower.contains("测试") && lower.contains("通过") {
+            if let Some(ref test) = evidence.test_result {
+                let met = test.all_passed();
+                return CriterionEvaluation {
+                    description: criterion.to_string(),
+                    met,
+                    evidence: format!(
+                        "测试结果: {} 通过, {} 失败, {} 忽略",
+                        test.passed, test.failed, test.ignored
+                    ),
+                };
+            }
+            return CriterionEvaluation {
+                description: criterion.to_string(),
+                met: false,
+                evidence: "未提供测试结果".to_string(),
+            };
+        }
+
+        // 规则 2：编译成功/无错误
+        if lower.contains("编译") || lower.contains("无错误") || lower.contains("没有错误") {
+            if let Some(ref comp) = evidence.compilation_status {
+                return CriterionEvaluation {
+                    description: criterion.to_string(),
+                    met: comp.success,
+                    evidence: format!(
+                        "编译状态: {} ({} 错误, {} 警告)",
+                        if comp.success { "成功" } else { "失败" },
+                        comp.error_count,
+                        comp.warning_count
+                    ),
+                };
+            }
+            return CriterionEvaluation {
+                description: criterion.to_string(),
+                met: false,
+                evidence: "未提供编译状态".to_string(),
+            };
+        }
+
+        // 规则 3：文件存在
+        if lower.contains("文件") && lower.contains("存在") {
+            // 提取文件名（简单实现：查找引号或路径模式）
+            for file in &evidence.modified_files {
+                if criterion.contains(file) {
+                    return CriterionEvaluation {
+                        description: criterion.to_string(),
+                        met: true,
+                        evidence: format!("文件 {} 已在修改列表中", file),
+                    };
+                }
+            }
+            return CriterionEvaluation {
+                description: criterion.to_string(),
+                met: false,
+                evidence: format!(
+                    "修改的文件: {}",
+                    if evidence.modified_files.is_empty() {
+                        "无".to_string()
+                    } else {
+                        evidence.modified_files.join(", ")
+                    }
+                ),
+            };
+        }
+
+        // 规则 4：代码覆盖率
+        if lower.contains("覆盖率") {
+            // 覆盖率需要外部工具提供，标记为需要 LLM 评估
+            return CriterionEvaluation {
+                description: criterion.to_string(),
+                met: false,
+                evidence: "覆盖率条件需要 LLM Judge 评估或外部工具数据".to_string(),
+            };
+        }
+
+        // 默认：需要 LLM 评估
+        CriterionEvaluation {
+            description: criterion.to_string(),
+            met: false,
+            evidence: "此条件需要 LLM Judge 评估".to_string(),
+        }
+    }
+
+    /// 构建 LLM Judge 评估 prompt
+    ///
+    /// 对于规则无法判断的条件，构建一个 prompt 供独立 LLM 调用评估。
+    pub fn build_judge_prompt(&self, evidence: &EvaluationEvidence, last_result: &GoalEvaluationResult) -> Option<String> {
+        let goal = self.goal.as_ref()?;
+
+        let mut prompt = format!(
+            "你是一个目标评估 Judge。请评估以下目标是否已经达成。\n\n\
+             ## 目标\n\
+             {}\n\n\
+             ## 成功条件\n",
+            goal.description
+        );
+
+        for (i, criterion) in goal.success_criteria.iter().enumerate() {
+            let detail = last_result.details.get(i);
+            let status = if let Some(d) = detail {
+                if d.met { "✓ 已满足" } else { "✗ 未满足" }
+            } else {
+                "? 未评估"
+            };
+            prompt.push_str(&format!("{}. [{}] {}\n", i + 1, status, criterion));
+            if let Some(d) = detail {
+                prompt.push_str(&format!("   证据: {}\n", d.evidence));
+            }
+        }
+
+        prompt.push_str("\n## 当前证据\n");
+        if let Some(ref tool_result) = evidence.last_tool_result {
+            prompt.push_str(&format!("最近工具结果: {}\n", Self::truncate(tool_result, 500)));
+        }
+        if let Some(ref output) = evidence.last_iteration_output {
+            prompt.push_str(&format!("最近迭代输出: {}\n", Self::truncate(output, 500)));
+        }
+        if !evidence.modified_files.is_empty() {
+            prompt.push_str(&format!("修改的文件: {}\n", evidence.modified_files.join(", ")));
+        }
+        if let Some(ref test) = evidence.test_result {
+            prompt.push_str(&format!(
+                "测试结果: {} 通过 / {} 失败 / {} 忽略\n",
+                test.passed, test.failed, test.ignored
+            ));
+        }
+        if let Some(ref comp) = evidence.compilation_status {
+            prompt.push_str(&format!(
+                "编译状态: {} ({} 错误, {} 警告)\n",
+                if comp.success { "成功" } else { "失败" },
+                comp.error_count,
+                comp.warning_count
+            ));
+        }
+
+        prompt.push_str(
+            "\n## 评估要求\n\
+             请评估每个成功条件是否满足，并给出最终结论。\n\
+             输出 JSON 格式：\n\
+             ```json\n\
+             {\n\
+               \"criteria_evaluations\": [\n\
+                 {\"index\": 1, \"met\": true/false, \"reason\": \"...\"}\n\
+               ],\n\
+               \"all_satisfied\": true/false,\n\
+               \"confidence\": 0.0-1.0,\n\
+               \"summary\": \"...\"\n\
+             }\n\
+             ```"
+        );
+
+        Some(prompt)
+    }
+
+    /// 解析 LLM Judge 的响应
+    pub fn parse_judge_response(response: &str) -> Option<JudgeResponse> {
+        // 提取 JSON 块
+        let json_str = if let Some(start) = response.find("```json") {
+            let after = &response[start + 7..];
+            if let Some(end) = after.find("```") {
+                &after[..end]
+            } else {
+                response
+            }
+        } else if let Some(start) = response.find('{') {
+            if let Some(end) = response.rfind('}') {
+                &response[start..=end]
+            } else {
+                response
+            }
+        } else {
+            response
+        };
+
+        serde_json::from_str(json_str).ok()
+    }
+
+    /// 截断字符串
+    fn truncate(s: &str, max_chars: usize) -> String {
+        let chars: Vec<char> = s.chars().collect();
+        if chars.len() <= max_chars {
+            return s.to_string();
+        }
+        let truncated: String = chars.iter().take(max_chars).collect();
+        format!("{}...", truncated)
+    }
+}
+
+impl Default for GoalEvaluator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// LLM Judge 的响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JudgeResponse {
+    pub criteria_evaluations: Vec<JudgeCriterionEval>,
+    pub all_satisfied: bool,
+    pub confidence: f64,
+    pub summary: String,
+}
+
+/// Judge 对单个条件的评估
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JudgeCriterionEval {
+    pub index: usize,
+    pub met: bool,
+    pub reason: String,
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_goal_task_completion() {
+        let goal = GoalCondition::task_completion(
+            "实现用户登录功能",
+            vec![
+                "登录页面存在".to_string(),
+                "所有测试通过".to_string(),
+                "编译无错误".to_string(),
+            ],
+        );
+        assert_eq!(goal.goal_type, GoalType::TaskCompletion);
+        assert_eq!(goal.success_criteria.len(), 3);
+        assert!(!goal.completed);
+    }
+
+    #[test]
+    fn test_goal_test_pass() {
+        let goal = GoalCondition::test_pass("确保所有测试通过");
+        assert_eq!(goal.goal_type, GoalType::TestPass);
+        assert!(!goal.success_criteria.is_empty());
+    }
+
+    #[test]
+    fn test_goal_file_existence() {
+        let goal = GoalCondition::file_existence(
+            "创建必要文件",
+            vec!["src/main.rs".to_string(), "src/lib.rs".to_string()],
+        );
+        assert_eq!(goal.goal_type, GoalType::FileExistence);
+        assert!(goal.success_criteria[0].contains("src/main.rs"));
+        assert!(goal.success_criteria[1].contains("src/lib.rs"));
+    }
+
+    #[test]
+    fn test_goal_custom() {
+        let goal = GoalCondition::custom(
+            "自定义目标",
+            vec!["条件A".to_string(), "条件B".to_string()],
+        );
+        assert_eq!(goal.goal_type, GoalType::Custom);
+    }
+
+    #[test]
+    fn test_with_max_iterations() {
+        let goal = GoalCondition::task_completion("test", vec!["条件".to_string()])
+            .with_max_iterations(10);
+        assert_eq!(goal.max_iterations, 10);
+    }
+
+    #[test]
+    fn test_evaluator_no_goal() {
+        let mut evaluator = GoalEvaluator::new();
+        assert!(!evaluator.has_goal());
+
+        let evidence = EvaluationEvidence::default();
+        let result = evaluator.evaluate(&evidence, 1).unwrap();
+        assert!(!result.satisfied);
+        assert_eq!(result.criteria_total, 0);
+    }
+
+    #[test]
+    fn test_evaluator_set_and_clear_goal() {
+        let mut evaluator = GoalEvaluator::new();
+        let goal = GoalCondition::test_pass("测试通过");
+        evaluator.set_goal(goal);
+        assert!(evaluator.has_goal());
+
+        evaluator.clear_goal();
+        assert!(!evaluator.has_goal());
+    }
+
+    #[test]
+    fn test_evaluate_all_criteria_met() {
+        let mut evaluator = GoalEvaluator::new();
+        let goal = GoalCondition::task_completion(
+            "完成任务",
+            vec![
+                "所有测试通过".to_string(),
+                "编译无错误".to_string(),
+            ],
+        );
+        evaluator.set_goal(goal);
+
+        let evidence = EvaluationEvidence {
+            test_result: Some(TestResultSummary {
+                passed: 10,
+                failed: 0,
+                ignored: 1,
+                total: 11,
+            }),
+            compilation_status: Some(CompilationStatus {
+                success: true,
+                error_count: 0,
+                warning_count: 2,
+            }),
+            ..Default::default()
+        };
+
+        let result = evaluator.evaluate(&evidence, 1).unwrap();
+        assert!(result.satisfied);
+        assert_eq!(result.criteria_met, 2);
+        assert_eq!(result.criteria_total, 2);
+        assert!(result.confidence > 0.99);
+    }
+
+    #[test]
+    fn test_evaluate_partial_criteria() {
+        let mut evaluator = GoalEvaluator::new();
+        let goal = GoalCondition::task_completion(
+            "完成任务",
+            vec![
+                "所有测试通过".to_string(),
+                "编译无错误".to_string(),
+            ],
+        );
+        evaluator.set_goal(goal);
+
+        let evidence = EvaluationEvidence {
+            test_result: Some(TestResultSummary {
+                passed: 8,
+                failed: 2,
+                ignored: 0,
+                total: 10,
+            }),
+            compilation_status: Some(CompilationStatus {
+                success: true,
+                error_count: 0,
+                warning_count: 0,
+            }),
+            ..Default::default()
+        };
+
+        let result = evaluator.evaluate(&evidence, 1).unwrap();
+        assert!(!result.satisfied);
+        assert_eq!(result.criteria_met, 1);
+        assert_eq!(result.criteria_total, 2);
+        assert!((result.confidence - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_evaluate_max_iterations() {
+        let mut evaluator = GoalEvaluator::new();
+        let goal = GoalCondition::task_completion("test", vec!["条件".to_string()])
+            .with_max_iterations(5);
+        evaluator.set_goal(goal);
+
+        let evidence = EvaluationEvidence::default();
+        let result = evaluator.evaluate(&evidence, 5).unwrap();
+        assert!(result.satisfied);
+        assert!(result.summary.contains("最大迭代次数"));
+        assert_eq!(result.confidence, 1.0);
+    }
+
+    #[test]
+    fn test_evaluate_file_existence() {
+        let mut evaluator = GoalEvaluator::new();
+        let goal = GoalCondition::file_existence(
+            "创建文件",
+            vec!["src/main.rs".to_string()],
+        );
+        evaluator.set_goal(goal);
+
+        // 文件未修改
+        let evidence = EvaluationEvidence {
+            modified_files: vec![],
+            ..Default::default()
+        };
+        let result = evaluator.evaluate(&evidence, 1).unwrap();
+        assert!(!result.satisfied);
+
+        // 文件已修改
+        let evidence = EvaluationEvidence {
+            modified_files: vec!["src/main.rs".to_string()],
+            ..Default::default()
+        };
+        let result = evaluator.evaluate(&evidence, 2).unwrap();
+        assert!(result.satisfied);
+    }
+
+    #[test]
+    fn test_evaluate_no_evidence() {
+        let mut evaluator = GoalEvaluator::new();
+        let goal = GoalCondition::task_completion(
+            "test",
+            vec!["所有测试通过".to_string(), "编译无错误".to_string()],
+        );
+        evaluator.set_goal(goal);
+
+        let evidence = EvaluationEvidence::default();
+        let result = evaluator.evaluate(&evidence, 1).unwrap();
+        assert!(!result.satisfied);
+        assert_eq!(result.criteria_met, 0);
+    }
+
+    #[test]
+    fn test_evaluate_marks_completed() {
+        let mut evaluator = GoalEvaluator::new();
+        let goal = GoalCondition::task_completion(
+            "test",
+            vec!["所有测试通过".to_string()],
+        );
+        evaluator.set_goal(goal);
+
+        let evidence = EvaluationEvidence {
+            test_result: Some(TestResultSummary {
+                passed: 5,
+                failed: 0,
+                ignored: 0,
+                total: 5,
+            }),
+            ..Default::default()
+        };
+
+        let _ = evaluator.evaluate(&evidence, 1).unwrap();
+        assert!(evaluator.goal().unwrap().completed);
+    }
+
+    #[test]
+    fn test_test_result_all_passed() {
+        let result = TestResultSummary {
+            passed: 10,
+            failed: 0,
+            ignored: 1,
+            total: 11,
+        };
+        assert!(result.all_passed());
+
+        let result = TestResultSummary {
+            passed: 9,
+            failed: 1,
+            ignored: 0,
+            total: 10,
+        };
+        assert!(!result.all_passed());
+    }
+
+    #[test]
+    fn test_test_result_pass_rate() {
+        let result = TestResultSummary {
+            passed: 8,
+            failed: 2,
+            ignored: 0,
+            total: 10,
+        };
+        assert!((result.pass_rate() - 0.8).abs() < 0.01);
+
+        let result = TestResultSummary {
+            passed: 0,
+            failed: 0,
+            ignored: 0,
+            total: 0,
+        };
+        assert_eq!(result.pass_rate(), 0.0);
+    }
+
+    #[test]
+    fn test_build_judge_prompt() {
+        let mut evaluator = GoalEvaluator::new();
+        let goal = GoalCondition::task_completion(
+            "实现功能X",
+            vec![
+                "所有测试通过".to_string(),
+                "代码覆盖率不低于 80%".to_string(),
+            ],
+        );
+        evaluator.set_goal(goal);
+
+        let evidence = EvaluationEvidence {
+            test_result: Some(TestResultSummary {
+                passed: 10,
+                failed: 0,
+                ignored: 0,
+                total: 10,
+            }),
+            modified_files: vec!["src/feature.rs".to_string()],
+            ..Default::default()
+        };
+
+        let first_result = evaluator.evaluate(&evidence, 1).unwrap();
+        let prompt = evaluator.build_judge_prompt(&evidence, &first_result);
+
+        assert!(prompt.is_some());
+        let prompt = prompt.unwrap();
+        assert!(prompt.contains("实现功能X"));
+        assert!(prompt.contains("所有测试通过"));
+        assert!(prompt.contains("覆盖率"));
+        assert!(prompt.contains("JSON"));
+    }
+
+    #[test]
+    fn test_build_judge_prompt_no_goal() {
+        let evaluator = GoalEvaluator::new();
+        let evidence = EvaluationEvidence::default();
+        let fake_result = GoalEvaluationResult {
+            satisfied: false,
+            criteria_met: 0,
+            criteria_total: 0,
+            details: vec![],
+            summary: "test".to_string(),
+            confidence: 0.0,
+        };
+        let prompt = evaluator.build_judge_prompt(&evidence, &fake_result);
+        assert!(prompt.is_none());
+    }
+
+    #[test]
+    fn test_parse_judge_response_json_block() {
+        let response = r#"评估结果如下：
+```json
+{
+  "criteria_evaluations": [
+    {"index": 1, "met": true, "reason": "测试通过"},
+    {"index": 2, "met": false, "reason": "覆盖率不足"}
+  ],
+  "all_satisfied": false,
+  "confidence": 0.7,
+  "summary": "1/2 条件满足"
+}
+```
+"#;
+        let parsed = GoalEvaluator::parse_judge_response(response);
+        assert!(parsed.is_some());
+        let parsed = parsed.unwrap();
+        assert!(!parsed.all_satisfied);
+        assert_eq!(parsed.criteria_evaluations.len(), 2);
+        assert!(parsed.criteria_evaluations[0].met);
+        assert!(!parsed.criteria_evaluations[1].met);
+        assert!((parsed.confidence - 0.7).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_parse_judge_response_raw_json() {
+        let response = r#"{"criteria_evaluations": [{"index": 1, "met": true, "reason": "ok"}], "all_satisfied": true, "confidence": 0.95, "summary": "全部满足"}"#;
+        let parsed = GoalEvaluator::parse_judge_response(response);
+        assert!(parsed.is_some());
+        let parsed = parsed.unwrap();
+        assert!(parsed.all_satisfied);
+        assert_eq!(parsed.criteria_evaluations.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_judge_response_invalid() {
+        let parsed = GoalEvaluator::parse_judge_response("not json at all");
+        assert!(parsed.is_none());
+    }
+
+    #[test]
+    fn test_evaluate_custom_criteria() {
+        let mut evaluator = GoalEvaluator::new();
+        let goal = GoalCondition::custom(
+            "自定义",
+            vec![
+                "所有测试通过".to_string(),
+                "自定义条件需要评估".to_string(),
+            ],
+        );
+        evaluator.set_goal(goal);
+
+        let evidence = EvaluationEvidence {
+            test_result: Some(TestResultSummary {
+                passed: 5,
+                failed: 0,
+                ignored: 0,
+                total: 5,
+            }),
+            ..Default::default()
+        };
+
+        let result = evaluator.evaluate(&evidence, 1).unwrap();
+        // 测试通过条件满足，但自定义条件需要 LLM 评估（标记为未满足）
+        assert!(!result.satisfied);
+        assert_eq!(result.criteria_met, 1);
+        assert_eq!(result.criteria_total, 2);
+        assert!(result.details[1].evidence.contains("LLM"));
+    }
+
+    #[test]
+    fn test_evaluate_increments_count() {
+        let mut evaluator = GoalEvaluator::new();
+        let goal = GoalCondition::task_completion("test", vec!["所有测试通过".to_string()]);
+        evaluator.set_goal(goal);
+
+        let evidence = EvaluationEvidence {
+            test_result: Some(TestResultSummary {
+                passed: 0,
+                failed: 1,
+                ignored: 0,
+                total: 1,
+            }),
+            ..Default::default()
+        };
+
+        let _ = evaluator.evaluate(&evidence, 1).unwrap();
+        assert_eq!(evaluator.goal().unwrap().evaluation_count, 1);
+
+        let _ = evaluator.evaluate(&evidence, 2).unwrap();
+        assert_eq!(evaluator.goal().unwrap().evaluation_count, 2);
+    }
+
+    #[test]
+    fn test_truncate() {
+        assert_eq!(GoalEvaluator::truncate("short", 10), "short");
+        let long = "a".repeat(100);
+        let truncated = GoalEvaluator::truncate(&long, 10);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.len() < long.len());
+    }
+}

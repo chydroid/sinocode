@@ -10,6 +10,8 @@ import {
   FiMoon,
   FiTerminal,
   FiGitCommit,
+  FiDatabase,
+  FiList,
 } from "react-icons/fi";
 import { useTheme } from "../hooks/useTheme";
 
@@ -22,6 +24,8 @@ interface TitleBarProps {
   onToggleDashboard: () => void;
   onToggleTerminal: () => void;
   onOpenSettings: () => void;
+  onToggleMemoryPanel: () => void;
+  onToggleTaskTree: () => void;
   fileTreeCollapsed: boolean;
   chatPanelCollapsed: boolean;
   sessionHistoryActive: boolean;
@@ -29,6 +33,8 @@ interface TitleBarProps {
   diffViewerActive: boolean;
   dashboardVisible: boolean;
   terminalOpen: boolean;
+  memoryPanelActive: boolean;
+  taskTreeActive: boolean;
 }
 
 export default function TitleBar({
@@ -40,6 +46,8 @@ export default function TitleBar({
   onToggleDashboard,
   onToggleTerminal,
   onOpenSettings,
+  onToggleMemoryPanel,
+  onToggleTaskTree,
   fileTreeCollapsed,
   chatPanelCollapsed,
   sessionHistoryActive,
@@ -47,6 +55,8 @@ export default function TitleBar({
   diffViewerActive,
   dashboardVisible,
   terminalOpen,
+  memoryPanelActive,
+  taskTreeActive,
 }: TitleBarProps) {
   const { theme, toggleTheme } = useTheme();
 
@@ -121,6 +131,28 @@ export default function TitleBar({
           title="插件管理"
         >
           <FiPackage className="w-4 h-4" />
+        </button>
+        <button
+          onClick={onToggleMemoryPanel}
+          className={`p-1.5 rounded transition-colors ${
+            memoryPanelActive
+              ? "bg-surface-active text-text"
+              : "text-text-secondary hover:bg-surface-hover hover:text-text"
+          }`}
+          title="持久化记忆"
+        >
+          <FiDatabase className="w-4 h-4" />
+        </button>
+        <button
+          onClick={onToggleTaskTree}
+          className={`p-1.5 rounded transition-colors ${
+            taskTreeActive
+              ? "bg-surface-active text-text"
+              : "text-text-secondary hover:bg-surface-hover hover:text-text"
+          }`}
+          title="任务树"
+        >
+          <FiList className="w-4 h-4" />
         </button>
         <button
           onClick={onToggleDiffViewer}

@@ -41,6 +41,20 @@ pub enum SlashCommand {
     Commit,
     /// 安全检查
     Security,
+    /// 持久化记忆管理（/memory search|add|list）
+    Memory,
+    /// 任务树管理（/tasks add|done|list）
+    Tasks,
+    /// 切换 Agent 模式（/mode build|plan|compose|review|debug）
+    Mode,
+    /// 运行 Max Mode（/max <问题>）
+    Max,
+    /// 运行 Distill（/distill [session_id]）
+    Distill,
+    /// Compose 工作流（/compose spec|plan|execute|review|verify|merge）
+    Compose,
+    /// 目标评估（/goal set|clear|status）
+    Goal,
     /// 自定义命令
     Custom(String),
 }
@@ -71,6 +85,13 @@ impl SlashCommand {
             "optimize" | "optimise" | "perf" | "performance" => Self::Optimize,
             "commit" | "commit-msg" | "commitmsg" => Self::Commit,
             "security" | "sec" | "vuln" => Self::Security,
+            "memory" | "mem" => Self::Memory,
+            "tasks" | "task" | "todo" => Self::Tasks,
+            "mode" => Self::Mode,
+            "max" => Self::Max,
+            "distill" => Self::Distill,
+            "compose" => Self::Compose,
+            "goal" => Self::Goal,
             other => Self::Custom(other.to_string()),
         };
 
@@ -89,6 +110,13 @@ impl SlashCommand {
             Self::Optimize => "optimize",
             Self::Commit => "commit",
             Self::Security => "security",
+            Self::Memory => "memory",
+            Self::Tasks => "tasks",
+            Self::Mode => "mode",
+            Self::Max => "max",
+            Self::Distill => "distill",
+            Self::Compose => "compose",
+            Self::Goal => "goal",
             Self::Custom(name) => name,
         }
     }
@@ -105,6 +133,13 @@ impl SlashCommand {
             Self::Optimize => "分析性能瓶颈并提供优化建议",
             Self::Commit => "根据代码变更生成提交信息",
             Self::Security => "检查代码中的安全漏洞",
+            Self::Memory => "持久化记忆管理（search/add/list）",
+            Self::Tasks => "任务树管理（add/done/list）",
+            Self::Mode => "切换 Agent 模式（build/plan/compose/review/debug）",
+            Self::Max => "运行 Max Mode 并行 best-of-N 推理",
+            Self::Distill => "运行 Distill 工作流提炼",
+            Self::Compose => "Compose specs-driven 工作流操作",
+            Self::Goal => "目标评估管理（set/clear/status）",
             Self::Custom(_) => "自定义命令",
         }
     }
@@ -121,6 +156,13 @@ impl SlashCommand {
             Self::Optimize,
             Self::Commit,
             Self::Security,
+            Self::Memory,
+            Self::Tasks,
+            Self::Mode,
+            Self::Max,
+            Self::Distill,
+            Self::Compose,
+            Self::Goal,
         ]
     }
 }
@@ -163,6 +205,13 @@ pub fn build_prompt(command: &SlashCommand, args: &str, code_context: Option<&st
         SlashCommand::Optimize => build_optimize_prompt(args, code_context),
         SlashCommand::Commit => build_commit_prompt(args, code_context),
         SlashCommand::Security => build_security_prompt(args, code_context),
+        SlashCommand::Memory => build_memory_prompt(args),
+        SlashCommand::Tasks => build_tasks_prompt(args),
+        SlashCommand::Mode => build_mode_prompt(args),
+        SlashCommand::Max => build_max_prompt(args),
+        SlashCommand::Distill => build_distill_prompt(args),
+        SlashCommand::Compose => build_compose_prompt(args),
+        SlashCommand::Goal => build_goal_prompt(args),
         SlashCommand::Custom(name) => (
             format!("执行自定义命令 /{}：\n{}\n{}", name, args, code_context.unwrap_or("")),
             vec![],
@@ -389,6 +438,137 @@ fn build_security_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>
     (prompt, vec![])
 }
 
+// =============================================================================
+// 新增模块的命令提示构建（借鉴 MiMo-Code）
+// =============================================================================
+
+fn build_memory_prompt(args: &str) -> (String, Vec<String>) {
+    let prompt = if args.is_empty() {
+        "列出所有持久化记忆条目，按更新时间倒序排列。".to_string()
+    } else {
+        let parts: Vec<&str> = args.splitn(2, char::is_whitespace).collect();
+        match parts[0] {
+            "search" => {
+                let query = parts.get(1).copied().unwrap_or("");
+                format!("在持久化记忆中搜索：{}", query)
+            }
+            "add" => {
+                let body = parts.get(1).copied().unwrap_or("");
+                format!("添加新的持久化记忆条目：{}", body)
+            }
+            "list" => "列出所有持久化记忆条目".to_string(),
+            "delete" => {
+                let id = parts.get(1).copied().unwrap_or("");
+                format!("删除持久化记忆条目：{}", id)
+            }
+            _ => format!("持久化记忆操作：{}", args),
+        }
+    };
+    (prompt, vec![])
+}
+
+fn build_tasks_prompt(args: &str) -> (String, Vec<String>) {
+    let prompt = if args.is_empty() {
+        "显示当前任务树（树形结构）".to_string()
+    } else {
+        let parts: Vec<&str> = args.splitn(2, char::is_whitespace).collect();
+        match parts[0] {
+            "add" => {
+                let body = parts.get(1).copied().unwrap_or("");
+                format!("向任务树添加新任务：{}", body)
+            }
+            "done" => {
+                let id = parts.get(1).copied().unwrap_or("");
+                format!("将任务标记为完成：{}", id)
+            }
+            "list" => "列出所有任务（扁平形式）".to_string(),
+            "tree" => "以树形结构显示任务".to_string(),
+            _ => format!("任务树操作：{}", args),
+        }
+    };
+    (prompt, vec![])
+}
+
+fn build_mode_prompt(args: &str) -> (String, Vec<String>) {
+    let prompt = if args.is_empty() {
+        "显示当前 Agent 模式及所有可用模式：build/plan/compose/review/debug".to_string()
+    } else {
+        match args.trim() {
+            "build" => "切换到 **构建模式**（默认：可读写文件、执行命令）".to_string(),
+            "plan" => "切换到 **计划模式**（只读分析：不修改文件、不执行有副作用命令）".to_string(),
+            "compose" => "切换到 **组合模式**（specs-driven 工作流：Spec→Plan→Execute→Review→Verify→Merge）".to_string(),
+            "review" => "切换到 **审查模式**（代码审查：只读 + 生成评审报告）".to_string(),
+            "debug" => "切换到 **调试模式**（系统性诊断：复现→定位→假设→验证→修复）".to_string(),
+            other => format!("未知模式 '{}'，可选：build/plan/compose/review/debug", other),
+        }
+    };
+    (prompt, vec![])
+}
+
+fn build_max_prompt(args: &str) -> (String, Vec<String>) {
+    let prompt = if args.is_empty() {
+        "请提供要使用 Max Mode 解决的问题。例如：/max 如何优化这个函数的性能？".to_string()
+    } else {
+        format!(
+            "使用 **Max Mode**（并行 best-of-N 推理 + Judge 评选）解决以下问题：\n\n{}\n\n\
+             生成 N=3 条独立推理路径，由 Judge 模型按以下维度评分：\n\
+             - 正确性（35%）\n\
+             - 完整性（20%）\n\
+             - 代码质量（15%）\n\
+             - 性能（10%）\n\
+             - 可读性（10%）\n\
+             - 安全性（10%）\n\
+             综合得分最高者为最终方案。",
+            args
+        )
+    };
+    (prompt, vec![])
+}
+
+fn build_distill_prompt(args: &str) -> (String, Vec<String>) {
+    let prompt = if args.is_empty() {
+        "分析当前会话的工具调用序列，发现重复工作流模式并提炼为可复用技能。".to_string()
+    } else {
+        format!("分析会话 {} 的工具调用序列，发现重复工作流并提炼为技能。", args)
+    };
+    (prompt, vec![])
+}
+
+fn build_compose_prompt(args: &str) -> (String, Vec<String>) {
+    let prompt = if args.is_empty() {
+        "显示当前 Compose 工作流状态和当前阶段。".to_string()
+    } else {
+        match args.trim() {
+            "spec" => "Compose 阶段：定义规格（title, description, acceptance_criteria, constraints）".to_string(),
+            "plan" => "Compose 阶段：基于规格制定计划（拆分任务列表）".to_string(),
+            "execute" => "Compose 阶段：按计划逐个执行任务".to_string(),
+            "review" => "Compose 阶段：审查执行结果".to_string(),
+            "verify" => "Compose 阶段：验证是否满足验收标准".to_string(),
+            "merge" => "Compose 阶段：合并到主线".to_string(),
+            other => format!("未知 Compose 阶段 '{}'，可选：spec/plan/execute/review/verify/merge", other),
+        }
+    };
+    (prompt, vec![])
+}
+
+fn build_goal_prompt(args: &str) -> (String, Vec<String>) {
+    let prompt = if args.is_empty() {
+        "显示当前目标评估状态。".to_string()
+    } else {
+        let parts: Vec<&str> = args.splitn(2, char::is_whitespace).collect();
+        match parts[0] {
+            "set" => {
+                let body = parts.get(1).copied().unwrap_or("");
+                format!("设置目标条件：{}", body)
+            }
+            "clear" => "清除当前目标条件".to_string(),
+            "status" => "显示目标评估状态和评估次数".to_string(),
+            _ => format!("目标评估操作：{}", args),
+        }
+    };
+    (prompt, vec![])
+}
+
 /// 列出所有可用斜杠命令
 pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
     SlashCommand::builtin_commands()
@@ -404,6 +584,13 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Optimize => "性能优化",
                 SlashCommand::Commit => "生成提交信息",
                 SlashCommand::Security => "安全检查",
+                SlashCommand::Memory => "持久化记忆管理",
+                SlashCommand::Tasks => "任务树管理",
+                SlashCommand::Mode => "切换 Agent 模式",
+                SlashCommand::Max => "Max Mode 并行推理",
+                SlashCommand::Distill => "工作流提炼",
+                SlashCommand::Compose => "Compose 工作流",
+                SlashCommand::Goal => "目标评估",
                 SlashCommand::Custom(_) => "",
             };
             (cmd, desc)
@@ -540,7 +727,7 @@ mod tests {
     #[test]
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
-        assert_eq!(cmds.len(), 9);
+        assert_eq!(cmds.len(), 16);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -605,7 +792,7 @@ mod tests {
     #[test]
     fn test_list_commands() {
         let cmds = list_commands();
-        assert_eq!(cmds.len(), 9);
+        assert_eq!(cmds.len(), 16);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
     }
 
@@ -621,5 +808,149 @@ mod tests {
         let result = build_prompt(&cmd, "arg1", Some("code"));
         assert!(result.prompt.contains("mycmd"));
         assert!(result.prompt.contains("arg1"));
+    }
+
+    #[test]
+    fn test_parse_memory_command() {
+        let (cmd, args) = SlashCommand::parse("/memory search 架构").unwrap();
+        assert_eq!(cmd, SlashCommand::Memory);
+        assert_eq!(args, "search 架构");
+    }
+
+    #[test]
+    fn test_parse_memory_alias_mem() {
+        let (cmd, _) = SlashCommand::parse("/mem list").unwrap();
+        assert_eq!(cmd, SlashCommand::Memory);
+    }
+
+    #[test]
+    fn test_parse_tasks_command() {
+        let (cmd, args) = SlashCommand::parse("/tasks add 新任务").unwrap();
+        assert_eq!(cmd, SlashCommand::Tasks);
+        assert_eq!(args, "add 新任务");
+    }
+
+    #[test]
+    fn test_parse_tasks_alias_todo() {
+        let (cmd, _) = SlashCommand::parse("/todo list").unwrap();
+        assert_eq!(cmd, SlashCommand::Tasks);
+    }
+
+    #[test]
+    fn test_parse_mode_command() {
+        let (cmd, args) = SlashCommand::parse("/mode plan").unwrap();
+        assert_eq!(cmd, SlashCommand::Mode);
+        assert_eq!(args, "plan");
+    }
+
+    #[test]
+    fn test_parse_max_command() {
+        let (cmd, args) = SlashCommand::parse("/max 如何优化性能").unwrap();
+        assert_eq!(cmd, SlashCommand::Max);
+        assert_eq!(args, "如何优化性能");
+    }
+
+    #[test]
+    fn test_parse_distill_command() {
+        let (cmd, _) = SlashCommand::parse("/distill").unwrap();
+        assert_eq!(cmd, SlashCommand::Distill);
+    }
+
+    #[test]
+    fn test_parse_compose_command() {
+        let (cmd, args) = SlashCommand::parse("/compose spec").unwrap();
+        assert_eq!(cmd, SlashCommand::Compose);
+        assert_eq!(args, "spec");
+    }
+
+    #[test]
+    fn test_parse_goal_command() {
+        let (cmd, args) = SlashCommand::parse("/goal set 测试通过").unwrap();
+        assert_eq!(cmd, SlashCommand::Goal);
+        assert_eq!(args, "set 测试通过");
+    }
+
+    #[test]
+    fn test_builtin_commands_includes_new() {
+        let cmds = SlashCommand::builtin_commands();
+        assert!(cmds.contains(&SlashCommand::Memory));
+        assert!(cmds.contains(&SlashCommand::Tasks));
+        assert!(cmds.contains(&SlashCommand::Mode));
+        assert!(cmds.contains(&SlashCommand::Max));
+        assert!(cmds.contains(&SlashCommand::Distill));
+        assert!(cmds.contains(&SlashCommand::Compose));
+        assert!(cmds.contains(&SlashCommand::Goal));
+        assert_eq!(cmds.len(), 16);
+    }
+
+    #[test]
+    fn test_list_commands_includes_new() {
+        let cmds = list_commands();
+        let names: Vec<&str> = cmds.iter().map(|(c, _)| c.name()).collect();
+        assert!(names.contains(&"memory"));
+        assert!(names.contains(&"tasks"));
+        assert!(names.contains(&"mode"));
+        assert!(names.contains(&"max"));
+        assert!(names.contains(&"distill"));
+        assert!(names.contains(&"compose"));
+        assert!(names.contains(&"goal"));
+    }
+
+    #[test]
+    fn test_build_memory_prompt_search() {
+        let (prompt, _) = build_memory_prompt("search 架构决策");
+        assert!(prompt.contains("架构决策"));
+    }
+
+    #[test]
+    fn test_build_memory_prompt_list() {
+        let (prompt, _) = build_memory_prompt("list");
+        assert!(prompt.contains("列出"));
+    }
+
+    #[test]
+    fn test_build_tasks_prompt_add() {
+        let (prompt, _) = build_tasks_prompt("add 实现登录功能");
+        assert!(prompt.contains("实现登录功能"));
+    }
+
+    #[test]
+    fn test_build_mode_prompt_build() {
+        let (prompt, _) = build_mode_prompt("build");
+        assert!(prompt.contains("构建模式"));
+    }
+
+    #[test]
+    fn test_build_mode_prompt_unknown() {
+        let (prompt, _) = build_mode_prompt("unknown");
+        assert!(prompt.contains("未知模式"));
+    }
+
+    #[test]
+    fn test_build_max_prompt_with_question() {
+        let (prompt, _) = build_max_prompt("如何修复这个 bug");
+        assert!(prompt.contains("如何修复这个 bug"));
+        assert!(prompt.contains("Max Mode"));
+        assert!(prompt.contains("正确性"));
+    }
+
+    #[test]
+    fn test_build_max_prompt_empty() {
+        let (prompt, _) = build_max_prompt("");
+        assert!(prompt.contains("请提供"));
+    }
+
+    #[test]
+    fn test_build_compose_prompt_phases() {
+        let (prompt, _) = build_compose_prompt("spec");
+        assert!(prompt.contains("规格"));
+        let (prompt, _) = build_compose_prompt("verify");
+        assert!(prompt.contains("验证"));
+    }
+
+    #[test]
+    fn test_build_goal_prompt_set() {
+        let (prompt, _) = build_goal_prompt("set 所有测试通过");
+        assert!(prompt.contains("所有测试通过"));
     }
 }

@@ -246,3 +246,72 @@ export interface UpdatePluginConfigRequest {
   name: string;
   config: Record<string, unknown>;
 }
+
+// =============================================================================
+// 持久化记忆 & 任务树（借鉴 MiMo-Code）
+// =============================================================================
+
+// 记忆分类
+export type MemoryCategory =
+  | "project"
+  | "checkpoint"
+  | "note"
+  | "task_progress"
+  | "decision";
+
+// 记忆条目
+export interface MemoryEntry {
+  id: number;
+  category: MemoryCategory;
+  title: string;
+  content: string;
+  task_id: string | null;
+  tags: string[];
+  created_at: string;
+  updated_at: string;
+  reference_count: number;
+}
+
+// 记忆搜索结果
+export interface MemorySearchResult {
+  entry: MemoryEntry;
+  snippet: string;
+  relevance: number;
+}
+
+// 任务状态
+export type TaskStatus = "pending" | "in_progress" | "completed" | "cancelled";
+
+// 任务优先级
+export type TaskPriority = "low" | "medium" | "high" | "critical";
+
+// 树形任务节点
+export interface TaskNode {
+  id: string;
+  title: string;
+  description: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  children: TaskNode[];
+  created_at: string;
+}
+
+// Agent 工作模式
+export type AgentMode = "build" | "plan" | "compose" | "review" | "debug";
+
+// 模式切换记录
+export interface ModeTransition {
+  from: AgentMode;
+  to: AgentMode;
+  at: string;
+  reason: string | null;
+}
+
+// Max Mode 评分维度
+export type ScoreDimension =
+  | "correctness"
+  | "completeness"
+  | "code_quality"
+  | "performance"
+  | "readability"
+  | "security";

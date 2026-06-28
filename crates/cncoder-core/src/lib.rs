@@ -13,19 +13,26 @@
 // =============================================================================
 
 pub mod agent;
+pub mod agent_mode;
 pub mod checkpoint;
 pub mod circuit_breaker;
 pub mod clarify;
 pub mod code_review;
+pub mod compose_mode;
 pub mod config;
 pub mod context;
 pub mod context_reference;
+pub mod context_rebuilder;
 pub mod context_selector;
 pub mod dreaming;
+pub mod distill;
 pub mod edit_transaction;
 pub mod error;
+pub mod goal_evaluator;
+pub mod max_mode;
 pub mod memory;
 pub mod outcomes;
+pub mod persistent_memory;
 pub mod pipeline;
 pub mod post_edit;
 pub mod prompt_cache;
@@ -39,6 +46,7 @@ pub mod session_store;
 mod session_store_sqlite;
 pub mod stream_rules;
 pub mod subagent;
+pub mod task_tree;
 pub mod token_counter;
 
 // 类型转换实现（Tool/McpTool → ToolDefinition）
@@ -46,20 +54,27 @@ pub mod convert;
 pub mod dev_data;
 // 重新导出核心类型，方便外部使用
 pub use agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentLoopState, AgentOutput, AgentState, AgentStreamEvent, ApprovalDecision, PlannedStep, ReviewDimension, ReviewIssue, ReviewResult, ComplexityIssue, SimplifySuggestion, SimplifyResult, RunSingleResult};
+pub use agent_mode::{AgentMode, ModeStateMachine, ModeTransition, enter_compose_mode, enter_debug_mode, enter_plan_mode, enter_review_mode, return_to_build};
 pub use checkpoint::{
     Checkpoint, CheckpointCallbackWrapper, CheckpointDiff, CheckpointManager, CheckpointMeta, CheckpointTrigger, FileDiff, FileDiffType, FileSnapshot, RewindResult,
 };
 pub use clarify::{ClarityIssue, ClarityLevel, ClarityReport, IssueType, analyze_clarity};
+pub use compose_mode::{ComposePhase, ComposeTask, ComposeWorkflow, PhaseArtifact, Spec};
 pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig, ServerConfig};
 pub use context::{CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget, generate_init_instructions, load_project_instructions, load_project_instructions_with_cwd};
 pub use context_reference::{ContextReference, ExpandedReference, ReferenceType, expand_reference, expand_references_in_text, parse_references};
+pub use context_rebuilder::{BudgetAllocation, CheckpointDecision, ContextRebuildBudget, ContextRebuilder, RebuiltContext};
 pub use context_selector::{CandidateType, ContextCandidate, ContextSelector};
 pub use convert::{tool_to_definition, mcp_tool_to_definition};
 pub use dreaming::{DreamingConfig, DreamingEngine, DreamMemory, PatternType};
+pub use distill::{DistillConfig, DistillEngine, DistilledSkill, SessionToolSequence, ToolCallRecord, WorkflowPattern};
 pub use edit_transaction::{EditTransaction, EditTransactionCallbackWrapper, EditTransactionManager, TransactionState};
 pub use error::CoreError;
+pub use goal_evaluator::{CompilationStatus, CriterionEvaluation, GoalCondition, GoalEvaluationResult, GoalEvaluator, GoalType, JudgeCriterionEval, JudgeResponse, TestResultSummary, EvaluationEvidence};
+pub use max_mode::{JudgeRequest, JudgeVerdict, MaxModeConfig, MaxModeResult, MaxModeRunner, ReasoningAttempt, ScoreDimension, parse_judge_response};
 pub use memory::{MemoryContent, MemoryManager};
 pub use outcomes::{Criterion, CriterionScore, Outcome, OutcomeGrade};
+pub use persistent_memory::{MemoryCategory, MemoryEntry, MemorySearchResult, PersistentMemoryStore};
 pub use pipeline::{
     Artifact, ArtifactType, ArtifactValidator, KeywordValidator, NonEmptyValidator, Pipeline,
     PipelinePhase, PipelineResult, ValidationResult, ValidatorMap, bug_fix_pipeline,
@@ -79,4 +94,5 @@ pub use subagent::{
     ModelSelectionStrategy, SubagentConfig, SubagentExecutionMode, SubagentInfo, SubagentManager, SubagentPermission,
     SubagentResult, SubagentStatus, SubagentType, TaskComplexity,
 };
+pub use task_tree::{TaskNode, TaskPriority, TaskStatus, TaskTree};
 pub use token_counter::TokenCounter;

@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.8-alpha`
+🟡 **Alpha** | 版本 `0.1.9-alpha`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮在前 6 轮基础上，再次对照 Aider / Cline / OpenHands / Continue / Claude Code / Cursor 进行 10 轮深度能力补齐（第二轮），新增 14 个工具、3 个核心模块，工具总数从 46 个提升到 60+ 个，已具备完整的 Code Agent 能力。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。在 0.1.8-alpha 基础上，本轮对照 XiaomiMiMo/MiMo-Code 进行 10 轮深度借鉴改进（第三轮），新增 7 大核心模块（持久化记忆、上下文重建、目标评估、Compose 工作流、Distill 技能提炼、树形任务、Max Mode 并行推理、多 Agent 模式状态机），GUI 新增记忆面板和任务树可视化，Slash 命令扩展至 16 个，已具备完整的 Code Agent 能力。
 
 ## 主要特性
 
@@ -127,14 +127,24 @@ cncoder/
 - **MCP**：兼容 `.mcp.json`（`mcpServers` 字段）与 `.cncoder/mcp.json`；可作为 MCP Server 通过 stdio 暴露工具
 - **模型 API**：兼容 OpenAI / Anthropic 协议；本地模型通过 Ollama / LM Studio 接入
 
-## 质量指标（0.1.8-alpha）
+## 质量指标（0.1.9-alpha）
 
-- **测试**：939 lib tests passed / 0 failed / 1 ignored（cncoder-core 498 + cncoder-models 50 + cncoder-plugins 50 + cncoder-sandbox 91 + cncoder-server 41 + cncoder-tools 259）
-- **工具总数**：60+ 个内置工具（新增 14 个：git_add/git_commit/git_blame/insert_at_line/replace_lines/undo_edit/watch_files/run_python/run_javascript/multi_edit/syntax_aware_edit/list_available_tools/list_mcp_servers）
+- **测试**：1277 tests passed / 0 failed / 5 ignored（含新增 196+ 测试：persistent_memory / context_rebuilder / goal_evaluator / compose_mode / distill / task_tree / max_mode / agent_mode / slash_commands）
+- **工具总数**：60+ 个内置工具
 - **Clippy**：0 警告（`-D warnings` 严格模式，含 `--all-targets`）
 - **TypeScript**：`tsc --noEmit` 无错误
-- **版本一致性**：9 个 Cargo.toml + package.json + tauri.conf.json 统一为 0.1.8-alpha
-- **新增模块**：token_counter.rs / context_reference.rs / context_selector.rs
+- **版本一致性**：9 个 Cargo.toml + package.json + tauri.conf.json 统一为 0.1.9-alpha
+- **新增模块（借鉴 MiMo-Code）**：
+  - `persistent_memory.rs` — SQLite FTS5 全文检索 + Markdown 双层存储
+  - `context_rebuilder.rs` — 自动检查点 + 上下文重建 + 预算注入
+  - `goal_evaluator.rs` — 目标/停止条件评估 + LLM Judge
+  - `compose_mode.rs` — specs-driven 6 阶段开发工作流（Spec → Plan → Execute → Review → Verify → Merge）
+  - `distill.rs` — n-gram 工作流发现 + 技能提炼引擎
+  - `task_tree.rs` — 树形任务跟踪（层级 ID + 完成传播）
+  - `max_mode.rs` — 并行 best-of-N 推理 + Judge 多维评分
+  - `agent_mode.rs` — 多 Agent 模式状态机（Build/Plan/Compose/Review/Debug）
+- **GUI 新增**：MemoryPanel（持久化记忆管理）+ TaskTreeView（树形任务可视化）
+- **Slash 命令**：扩展至 16 个（新增 /memory /tasks /mode /max /distill /compose /goal）
 
 详见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -148,8 +158,9 @@ cncoder/
 | Phase 3 | ✅ 完成 | GUI MVP（Tauri 桌面应用） |
 | Phase 4 | ✅ 完成 | 6 轮 Bug 修复 + 6 轮 Code Agent 能力补齐（Repo Map / 原子编辑事务 / 调度器 / Web Fetch / Ollama 探测 / GUI DiffViewer） |
 | Phase 5 | ✅ 完成 | 第二轮 10 轮能力补齐（Git 写操作 / 行级编辑 / 代码执行 / @ 引用 / Token 计数 / 文件监听 / 上下文智能选择 / multi_edit / 语法感知编辑 / MCP 工具发现） |
-| Phase 6 | 🟡 进行中 | 稳定性打磨、生态兼容、性能优化 |
-| Phase 7 | ⏳ 待定 | 正式发布 |
+| Phase 6 | ✅ 完成 | 第三轮 10 轮借鉴 MiMo-Code 改进（持久化记忆 / 上下文重建 / 目标评估 / Compose 工作流 / Distill 技能提炼 / 树形任务 / Max Mode / 多 Agent 模式 / GUI 增强 / Slash 命令扩展） |
+| Phase 7 | 🟡 进行中 | 稳定性打磨、生态兼容、性能优化 |
+| Phase 8 | ⏳ 待定 | 正式发布 |
 
 ## 许可证
 

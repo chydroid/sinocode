@@ -1,0 +1,428 @@
+import { useState, useEffect, useCallback } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  FiDatabase,
+  FiSearch,
+  FiPlus,
+  FiTrash2,
+  FiTag,
+  FiRefreshCw,
+  FiAlertCircle,
+} from "react-icons/fi";
+import type { MemoryEntry, MemoryCategory } from "../types";
+
+interface MemoryPanelProps {
+  onClose: () => void;
+}
+
+// 分类标签颜色
+const categoryColors: Record<MemoryCategory, string> = {
+  project: "bg-blue-500/15 text-blue-400 border-blue-500/30",
+  checkpoint: "bg-purple-500/15 text-purple-400 border-purple-500/30",
+  note: "bg-green-500/15 text-green-400 border-green-500/30",
+  task_progress: "bg-orange-500/15 text-orange-400 border-orange-500/30",
+  decision: "bg-red-500/15 text-red-400 border-red-500/30",
+};
+
+// 分类显示名
+const categoryNames: Record<MemoryCategory, string> = {
+  project: "项目",
+  checkpoint: "检查点",
+  note: "笔记",
+  task_progress: "任务进度",
+  decision: "决策",
+};
+
+export default function MemoryPanel({ onClose }: MemoryPanelProps) {
+  const [entries, setEntries] = useState<MemoryEntry[]>([]);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [filterCategory, setFilterCategory] = useState<MemoryCategory | "all">("all");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [selectedEntry, setSelectedEntry] = useState<MemoryEntry | null>(null);
+  const [showAddForm, setShowAddForm] = useState(false);
+  // 新条目表单
+  const [newTitle, setNewTitle] = useState("");
+  const [newContent, setNewContent] = useState("");
+  const [newCategory, setNewCategory] = useState<MemoryCategory>("note");
+  const [newTags, setNewTags] = useState("");
+
+  // 加载所有记忆
+  const loadEntries = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await invoke<MemoryEntry[]>("memory_list", { category: null });
+      setEntries(result || []);
+    } catch (e) {
+      // 后端可能尚未实现 memory_list 命令，使用空列表作为降级
+      console.warn("加载记忆失败:", e);
+      setEntries([]);
+      setError(`加载记忆失败：${String(e)}`);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadEntries();
+  }, [loadEntries]);
+
+  // 搜索记忆
+  const handleSearch = useCallback(async () => {
+    if (!searchQuery.trim()) {
+      loadEntries();
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await invoke<MemoryEntry[]>("memory_search", { query: searchQuery });
+      setEntries(result || []);
+    } catch (e) {
+      console.warn("搜索记忆失败:", e);
+      setError(`搜索失败：${String(e)}`);
+      setEntries([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [searchQuery, loadEntries]);
+
+  // 添加新条目
+  const handleAdd = useCallback(async () => {
+    if (!newTitle.trim() || !newContent.trim()) {
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const tags = newTags
+        .split(",")
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0);
+      await invoke("memory_add", {
+        category: newCategory,
+        title: newTitle,
+        content: newContent,
+        tags,
+      });
+      setNewTitle("");
+      setNewContent("");
+      setNewTags("");
+      setShowAddForm(false);
+      await loadEntries();
+    } catch (e) {
+      setError(`添加失败：${String(e)}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [newTitle, newContent, newCategory, newTags, loadEntries]);
+
+  // 删除条目
+  const handleDelete = useCallback(
+    async (id: number) => {
+      if (!confirm("确定删除这条记忆吗？")) return;
+      setLoading(true);
+      try {
+        await invoke("memory_delete", { id });
+        if (selectedEntry?.id === id) {
+          setSelectedEntry(null);
+        }
+        await loadEntries();
+      } catch (e) {
+        setError(`删除失败：${String(e)}`);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [loadEntries, selectedEntry]
+  );
+
+  // 过滤显示的条目
+  const filteredEntries =
+    filterCategory === "all"
+      ? entries
+      : entries.filter((e) => e.category === filterCategory);
+
+  // 格式化日期
+  const formatDate = (iso: string): string => {
+    try {
+      const d = new Date(iso);
+      return d.toLocaleString("zh-CN", {
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    } catch {
+      return iso;
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-full bg-surface-secondary">
+      {/* 顶部标题栏 */}
+      <div className="flex items-center justify-between px-3 py-2 border-b border-border">
+        <div className="flex items-center gap-2">
+          <FiDatabase className="w-4 h-4 text-accent" />
+          <span className="text-sm font-medium text-text">持久化记忆</span>
+          <span className="text-xs text-text-tertiary">({filteredEntries.length})</span>
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={loadEntries}
+            disabled={loading}
+            className="p-1 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors disabled:opacity-50"
+            title="刷新"
+          >
+            <FiRefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+          </button>
+          <button
+            onClick={() => setShowAddForm(!showAddForm)}
+            className="p-1 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
+            title="添加记忆"
+          >
+            <FiPlus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={onClose}
+            className="p-1 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
+            title="关闭"
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+
+      {/* 搜索栏 */}
+      <div className="px-3 py-2 border-b border-border">
+        <div className="flex gap-1">
+          <div className="flex-1 flex items-center gap-2 px-2 py-1 bg-surface rounded border border-border focus-within:border-accent">
+            <FiSearch className="w-3.5 h-3.5 text-text-tertiary" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleSearch()}
+              placeholder="搜索记忆..."
+              className="flex-1 bg-transparent text-sm text-text outline-none placeholder:text-text-tertiary"
+            />
+          </div>
+          <button
+            onClick={handleSearch}
+            className="px-2 py-1 text-xs rounded bg-accent text-white hover:bg-accent-hover transition-colors"
+          >
+            搜索
+          </button>
+        </div>
+        {/* 分类筛选 */}
+        <div className="flex gap-1 mt-2 flex-wrap">
+          <button
+            onClick={() => setFilterCategory("all")}
+            className={`px-2 py-0.5 text-xs rounded border transition-colors ${
+              filterCategory === "all"
+                ? "bg-accent text-white border-accent"
+                : "border-border text-text-secondary hover:bg-surface-hover"
+            }`}
+          >
+            全部
+          </button>
+          {(Object.keys(categoryNames) as MemoryCategory[]).map((cat) => (
+            <button
+              key={cat}
+              onClick={() => setFilterCategory(cat)}
+              className={`px-2 py-0.5 text-xs rounded border transition-colors ${
+                filterCategory === cat
+                  ? categoryColors[cat]
+                  : "border-border text-text-secondary hover:bg-surface-hover"
+              }`}
+            >
+              {categoryNames[cat]}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* 添加表单 */}
+      {showAddForm && (
+        <div className="px-3 py-2 border-b border-border bg-surface">
+          <input
+            type="text"
+            value={newTitle}
+            onChange={(e) => setNewTitle(e.target.value)}
+            placeholder="标题"
+            className="w-full px-2 py-1 mb-1 text-sm bg-surface-secondary text-text rounded border border-border focus:border-accent outline-none"
+          />
+          <textarea
+            value={newContent}
+            onChange={(e) => setNewContent(e.target.value)}
+            placeholder="内容..."
+            rows={3}
+            className="w-full px-2 py-1 mb-1 text-sm bg-surface-secondary text-text rounded border border-border focus:border-accent outline-none resize-none"
+          />
+          <div className="flex gap-1 mb-1">
+            <select
+              value={newCategory}
+              onChange={(e) => setNewCategory(e.target.value as MemoryCategory)}
+              className="px-2 py-1 text-xs bg-surface-secondary text-text rounded border border-border outline-none"
+            >
+              {(Object.keys(categoryNames) as MemoryCategory[]).map((cat) => (
+                <option key={cat} value={cat}>
+                  {categoryNames[cat]}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              value={newTags}
+              onChange={(e) => setNewTags(e.target.value)}
+              placeholder="标签(逗号分隔)"
+              className="flex-1 px-2 py-1 text-xs bg-surface-secondary text-text rounded border border-border outline-none"
+            />
+          </div>
+          <div className="flex gap-1 justify-end">
+            <button
+              onClick={() => setShowAddForm(false)}
+              className="px-2 py-0.5 text-xs rounded text-text-secondary hover:bg-surface-hover"
+            >
+              取消
+            </button>
+            <button
+              onClick={handleAdd}
+              disabled={!newTitle.trim() || !newContent.trim() || loading}
+              className="px-2 py-0.5 text-xs rounded bg-accent text-white hover:bg-accent-hover disabled:opacity-50"
+            >
+              添加
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 错误提示 */}
+      {error && (
+        <div className="px-3 py-2 border-b border-border bg-error/10 text-error text-xs flex items-center gap-2">
+          <FiAlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
+          <span className="flex-1 truncate">{error}</span>
+          <button onClick={() => setError(null)} className="text-error hover:underline">
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* 条目列表 */}
+      <div className="flex-1 overflow-auto">
+        {filteredEntries.length === 0 && !loading ? (
+          <div className="flex flex-col items-center justify-center h-full text-text-tertiary">
+            <FiDatabase className="w-8 h-8 mb-2 opacity-50" />
+            <span className="text-xs">
+              {searchQuery ? "无搜索结果" : "暂无记忆条目"}
+            </span>
+          </div>
+        ) : (
+          <ul className="divide-y divide-border">
+            {filteredEntries.map((entry) => (
+              <li
+                key={entry.id}
+                onClick={() => setSelectedEntry(entry)}
+                className={`px-3 py-2 cursor-pointer transition-colors ${
+                  selectedEntry?.id === entry.id
+                    ? "bg-surface-active"
+                    : "hover:bg-surface-hover"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-1.5 mb-0.5">
+                      <span
+                        className={`px-1.5 py-0.5 text-[10px] rounded border ${categoryColors[entry.category]}`}
+                      >
+                        {categoryNames[entry.category]}
+                      </span>
+                      <span className="text-sm font-medium text-text truncate">
+                        {entry.title}
+                      </span>
+                    </div>
+                    <p className="text-xs text-text-secondary line-clamp-2">
+                      {entry.content}
+                    </p>
+                    <div className="flex items-center gap-2 mt-1">
+                      <span className="text-[10px] text-text-tertiary">
+                        {formatDate(entry.created_at)}
+                      </span>
+                      {entry.tags.length > 0 && (
+                        <div className="flex items-center gap-0.5">
+                          <FiTag className="w-2.5 h-2.5 text-text-tertiary" />
+                          {entry.tags.slice(0, 3).map((tag) => (
+                            <span
+                              key={tag}
+                              className="text-[10px] text-text-tertiary"
+                            >
+                              #{tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {entry.reference_count > 0 && (
+                        <span className="text-[10px] text-accent">
+                          引用 {entry.reference_count} 次
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleDelete(entry.id);
+                    }}
+                    className="p-1 text-text-tertiary hover:text-error transition-colors"
+                    title="删除"
+                  >
+                    <FiTrash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {/* 详情查看（底部展开） */}
+      {selectedEntry && (
+        <div className="border-t border-border bg-surface p-3 max-h-60 overflow-auto">
+          <div className="flex items-center justify-between mb-1">
+            <span className="text-sm font-medium text-text">
+              {selectedEntry.title}
+            </span>
+            <button
+              onClick={() => setSelectedEntry(null)}
+              className="text-text-tertiary hover:text-text"
+            >
+              ✕
+            </button>
+          </div>
+          <div className="text-xs text-text-tertiary mb-2">
+            {categoryNames[selectedEntry.category]} · {formatDate(selectedEntry.created_at)}
+            {selectedEntry.updated_at !== selectedEntry.created_at &&
+              ` · 更新于 ${formatDate(selectedEntry.updated_at)}`}
+          </div>
+          <pre className="text-xs text-text whitespace-pre-wrap break-words">
+            {selectedEntry.content}
+          </pre>
+          {selectedEntry.tags.length > 0 && (
+            <div className="flex gap-1 mt-2 flex-wrap">
+              {selectedEntry.tags.map((tag) => (
+                <span
+                  key={tag}
+                  className="px-1.5 py-0.5 text-[10px] rounded bg-surface-hover text-text-secondary"
+                >
+                  #{tag}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -13,6 +13,8 @@ import Terminal from "./Terminal";
 import SearchPanel from "./SearchPanel";
 import Settings from "./Settings";
 import { DiffViewer } from "./DiffViewer";
+import MemoryPanel from "./MemoryPanel";
+import TaskTreeView from "./TaskTreeView";
 import { useAgent } from "../hooks/useAgent";
 import type { SessionDetail, AppConfig } from "../types";
 
@@ -23,7 +25,7 @@ const CHAT_PANEL_DEFAULT_WIDTH = 360;
 const TERMINAL_DEFAULT_HEIGHT = 200;
 
 // 右侧面板类型
-type RightPanel = "chat" | "sessionHistory" | "pluginManager";
+type RightPanel = "chat" | "sessionHistory" | "pluginManager" | "memory" | "taskTree";
 
 export default function Layout() {
   // 面板宽度状态
@@ -250,6 +252,14 @@ export default function Layout() {
         return (
           <PluginManager onClose={() => setRightPanelCollapsed(true)} />
         );
+      case "memory":
+        return (
+          <MemoryPanel onClose={() => setRightPanelCollapsed(true)} />
+        );
+      case "taskTree":
+        return (
+          <TaskTreeView onClose={() => setRightPanelCollapsed(true)} />
+        );
     }
   };
 
@@ -261,6 +271,8 @@ export default function Layout() {
         onToggleChatPanel={() => handleToggleRightPanel("chat")}
         onToggleSessionHistory={() => handleToggleRightPanel("sessionHistory")}
         onTogglePluginManager={() => handleToggleRightPanel("pluginManager")}
+        onToggleMemoryPanel={() => handleToggleRightPanel("memory")}
+        onToggleTaskTree={() => handleToggleRightPanel("taskTree")}
         onToggleDiffViewer={() => setDiffViewerVisible(!diffViewerVisible)}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
         onToggleTerminal={handleToggleTerminal}
@@ -269,6 +281,8 @@ export default function Layout() {
         chatPanelCollapsed={rightPanelCollapsed || rightPanel !== "chat"}
         sessionHistoryActive={!rightPanelCollapsed && rightPanel === "sessionHistory"}
         pluginManagerActive={!rightPanelCollapsed && rightPanel === "pluginManager"}
+        memoryPanelActive={!rightPanelCollapsed && rightPanel === "memory"}
+        taskTreeActive={!rightPanelCollapsed && rightPanel === "taskTree"}
         diffViewerActive={diffViewerVisible}
         dashboardVisible={dashboardVisible}
         terminalOpen={terminalOpen}

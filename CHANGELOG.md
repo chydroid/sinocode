@@ -2,6 +2,108 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [0.1.9-alpha] - 2026-06-28
+
+### 借鉴 MiMo-Code 的 10 轮深度改进（第三轮）
+
+本轮认真研究 `https://github.com/XiaomiMiMo/MiMo-Code/`，找到 MiMo-Code 相比本项目的优点，并进行借鉴参考，形成改进方案后连续实施 10 轮改进。新增 8 个核心模块、2 个 GUI 面板、7 个 Slash 命令，新增 196+ 测试。
+
+#### 第 1 轮：Persistent Memory（持久化记忆系统）
+- **新增** `persistent_memory.rs` 模块：SQLite FTS5 全文检索 + Markdown 双层存储
+- **特性**：跨会话记忆检索（project/checkpoint/note/task_progress/decision 5 类别）
+- **特性**：FTS5 全文索引 + LIKE 兜底（CJK 字符检索）
+- **特性**：WAL 模式 + 触发器自动同步 FTS 索引
+- **特性**：Markdown 双向同步（SQLite ↔ Markdown 文件）
+- **新增** 23 个测试
+
+#### 第 2 轮：Context Rebuilder（上下文重建）
+- **新增** `context_rebuilder.rs` 模块：自动检查点 + 上下文重建 + 预算注入
+- **特性**：`CheckpointDecision` 智能决策（基于 token 阈值）
+- **特性**：`ContextRebuildBudget` 预算分配（系统/记忆/历史/当前任务）
+- **特性**：`RebuiltContext` 重建结果（含摘要 + 记忆注入 + 预算使用）
+- **新增** 18 个测试
+
+#### 第 3 轮：Goal Evaluator（目标评估）
+- **新增** `goal_evaluator.rs` 模块：目标/停止条件评估 + LLM Judge
+- **特性**：`GoalCondition` 多种目标类型（测试通过/编译成功/文件存在/正则匹配/自定义 Judge）
+- **特性**：`JudgeCriterionEval` 6 维度评估（正确性/完整性/代码质量/性能/可读性/安全性）
+- **特性**：`CompilationStatus` / `TestResultSummary` 证据收集
+- **特性**：`GoalEvaluationResult` 综合评估结果（含所有证据）
+- **新增** 25 个测试
+
+#### 第 4 轮：Compose Mode（specs-driven 开发工作流）
+- **新增** `compose_mode.rs` 模块：specs-driven 6 阶段开发工作流
+- **特性**：6 阶段管线（Spec → Plan → Execute → Review → Verify → Merge）
+- **特性**：`Spec` 规格文件（Markdown 序列化/反序列化 + 验收条件 + 约束条件）
+- **特性**：`ComposeTask` 任务拆解 + `PhaseArtifact` 阶段产物
+- **特性**：`ComposeWorkflow` 工作流状态机（阶段转换 + 产物管理 + 进度跟踪）
+- **新增** 21 个测试
+
+#### 第 5 轮：Distill Engine（工作流提炼）
+- **新增** `distill.rs` 模块：n-gram 工作流发现 + 技能提炼引擎
+- **特性**：`ToolCallRecord` 工具调用记录 + `SessionToolSequence` 会话序列
+- **特性**：`WorkflowPattern` n-gram 模式发现（可配置 n-gram 大小和最小出现次数）
+- **特性**：`DistilledSkill` 技能提炼（从重复模式生成可复用技能）
+- **特性**：`DistillEngine` 引擎（扫描会话 → 发现模式 → 提炼技能）
+- **新增** 21 个测试
+
+#### 第 6 轮：Tree-shaped Task Tracking（树形任务跟踪）
+- **新增** `task_tree.rs` 模块：树形任务跟踪（借鉴 MiMo-Code 的 T1/T1.1/T1.2 层级 ID）
+- **特性**：`TaskNode` 树形节点（层级 ID + 子任务 + 状态 + 优先级）
+- **特性**：`TaskTree` 树形结构（add_root/add_subtask/set_status/propagate_completion）
+- **特性**：完成传播（子任务全部完成时父任务自动标记为可完成）
+- **特性**：Markdown 序列化/反序列化（缩进表示层级）
+- **特性**：`flatten()` 扁平化 + `progress_summary()` 进度统计
+- **新增** 29 个测试
+
+#### 第 7 轮：Max Mode（并行 best-of-N 推理）
+- **新增** `max_mode.rs` 模块：并行 best-of-N 推理 + Judge 多维评分
+- **特性**：`ScoreDimension` 6 维度评分（正确性/完整性/代码质量/性能/可读性/安全性）
+- **特性**：`MaxModeConfig` 配置（并行数/维度权重/质量阈值/fast/deep 预设）
+- **特性**：`ReasoningAttempt` 推理尝试（含得分 + 综合分 + 元数据）
+- **特性**：`MaxModeResult` 评估结果（最佳 + 备选 + 统计）
+- **特性**：`MaxModeRunner` 运行器（Judge 提示词构建 + 评估 + 规则评估）
+- **新增** 28 个测试
+
+#### 第 8 轮：多 Agent 模式状态机
+- **新增** `agent_mode.rs` 模块：多 Agent 模式状态机（Build/Plan/Compose/Review/Debug）
+- **特性**：`AgentMode` 5 种模式 + 权限方法（allows_file_write/allows_command_exec/allows_test_exec/is_read_only）
+- **特性**：`tool_whitelist()` 模式工具白名单（Plan/Review/Compose 限制工具集）
+- **特性**：`allowed_transitions()` 模式转换图
+- **特性**：`ModeStateMachine` 状态机（current/history/locked + transition/lock/unlock/reset）
+- **特性**：`ModeTransition` 转换记录（from/to/at/reason）
+- **特性**：快捷函数（return_to_build/enter_plan_mode/enter_compose_mode/enter_review_mode/enter_debug_mode）
+- **新增** 40 个测试
+
+#### 第 9 轮：GUI 增强（记忆面板 + 任务树可视化）
+- **新增** `MemoryPanel.tsx` 组件：持久化记忆管理面板（搜索/添加/删除/分类筛选）
+- **新增** `TaskTreeView.tsx` 组件：树形任务可视化（递归渲染 + 进度条 + 展开/折叠）
+- **更新** `types/index.ts`：新增 MemoryCategory/MemoryEntry/TaskStatus/TaskPriority/TaskNode/AgentMode/ModeTransition/ScoreDimension 类型
+- **更新** `Layout.tsx`：RightPanel 扩展为 5 种面板（chat/sessionHistory/pluginManager/memory/taskTree）
+- **更新** `TitleBar.tsx`：新增记忆面板和任务树工具栏按钮
+- **新增** Tauri 后端命令：memory_list/memory_search/memory_add/memory_delete + task_tree_list/task_tree_add/task_tree_toggle_status
+
+#### 第 10 轮：综合稳定性打磨 + Slash 命令扩展
+- **更新** `slash_commands.rs`：Slash 命令从 9 个扩展至 16 个
+  - 新增 `/memory`（`/mem`）：持久化记忆管理
+  - 新增 `/tasks`（`/task`/`/todo`）：树形任务管理
+  - 新增 `/mode`：Agent 模式切换
+  - 新增 `/max`：Max Mode 并行推理
+  - 新增 `/distill`：工作流技能提炼
+  - 新增 `/compose`：Compose 工作流
+  - 新增 `/goal`：目标评估
+- **新增** 7 个 prompt 构建函数（build_memory_prompt/build_tasks_prompt/build_mode_prompt/build_max_prompt/build_distill_prompt/build_compose_prompt/build_goal_prompt）
+- **新增** 28 个测试
+- **更新** `lib.rs`：添加所有新模块声明和导出
+
+### 质量验证
+- **Clippy**：0 警告（`-D warnings` 严格模式，含 `--all-targets`）
+- **测试**：1277 tests passed / 0 failed / 5 ignored
+- **TypeScript**：`tsc --noEmit` 无错误
+- **版本一致性**：9 个 Cargo.toml + package.json + tauri.conf.json 统一为 0.1.9-alpha
+
+---
+
 ## [0.1.8-alpha] - 2026-06-28
 
 ### 对照主流 Code Agent 的 10 轮能力补齐（第二轮）
