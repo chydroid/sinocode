@@ -191,8 +191,18 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         }
     };
 
+    // 创建插件运行时（注入 skill_loader 使 load_skill 工具可用）
+    let plugin_runtime = cncoder_plugins::PluginRuntime::new(std::path::PathBuf::from(&working_dir))
+        .await
+        .unwrap_or_else(|e| {
+            warn!("插件运行时初始化失败，使用空实例: {}", e);
+            cncoder_plugins::PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
+        });
+    let plugin_runtime: Arc<tokio::sync::RwLock<cncoder_plugins::PluginRuntime>> =
+        Arc::new(tokio::sync::RwLock::new(plugin_runtime));
+
     let executor =
-        create_headless_executor(plan_mode, skip_approval, &working_dir, checkpoint_callback);
+        create_headless_executor(plan_mode, skip_approval, &working_dir, checkpoint_callback, plugin_runtime);
 
     // 5. 获取当前模型名
     let current_model = router
@@ -503,6 +513,7 @@ fn create_headless_executor(
     skip_approval: bool,
     working_dir: &str,
     checkpoint_callback: Option<Arc<dyn cncoder_tools::types::CheckpointCallback>>,
+    plugin_runtime: Arc<tokio::sync::RwLock<cncoder_plugins::PluginRuntime>>,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
@@ -515,7 +526,7 @@ fn create_headless_executor(
         os_sandbox_config: None,
         checkpoint_callback,
         edit_transaction_callback: None,
-        skill_loader: None,
+        skill_loader: Some(Arc::new(cncoder_plugins::PluginRuntimeSkillLoader::new(plugin_runtime))),
         output_callback: None,
         allowed_commands: None,
         tool_timeouts: Default::default(),

@@ -1,19 +1,63 @@
 import { useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-// 后端返回的插件信息格式（简化版：name, description, enabled）
+// 后端返回的插件信息格式
 interface BackendPluginInfo {
   name: string;
   description: string;
   enabled: boolean;
+  category: string;
+  source: string;
+  version: string;
 }
 
 // 前端扩展的插件信息
 export interface FrontendPluginInfo extends BackendPluginInfo {
-  version: string;
-  source: "local" | "registry" | "git";
   category: "skill" | "hook" | "command" | "subagent";
+  source: "local" | "registry" | "git";
   config: Record<string, unknown> | null;
+}
+
+// 市场技能条目
+export interface MarketplaceSkillEntry {
+  name: string;
+  description: string;
+  version: string;
+  path: string;
+  author: string | null;
+  tags: string[];
+  triggers: string[];
+  entry_type: string;
+}
+
+// 市场源
+export interface MarketplaceSource {
+  name: string;
+  source_type: string;
+  source: string;
+  url: string;
+  branch: string;
+  added_at: string;
+  last_updated: string;
+}
+
+// 规范化分类
+function normalizeCategory(cat: string): FrontendPluginInfo["category"] {
+  if (cat === "skill" || cat === "hook" || cat === "command" || cat === "subagent") {
+    return cat;
+  }
+  // 兜底：从名称推断
+  const name = cat.toLowerCase();
+  if (name.startsWith("/")) return "command";
+  if (name.includes("agent") || name.includes("sub")) return "subagent";
+  if (name.includes("hook")) return "hook";
+  return "skill";
+}
+
+// 规范化来源
+function normalizeSource(src: string): FrontendPluginInfo["source"] {
+  if (src === "local" || src === "registry" || src === "git") return src;
+  return "local";
 }
 
 export function usePlugins() {
@@ -30,32 +74,12 @@ export function usePlugins() {
     setIsLoading(true);
     try {
       const result = await invoke<BackendPluginInfo[]>("list_plugins");
-      // 将后端简化格式转换为前端扩展格式
-      const extended: FrontendPluginInfo[] = result.map((p) => {
-        // 从名称推断分类
-        const name = p.name;
-        let category: FrontendPluginInfo["category"] = "command";
-        if (name.startsWith("/")) {
-          category = "command";
-        } else if (
-          name.toLowerCase().includes("agent") ||
-          name.toLowerCase().includes("sub")
-        ) {
-          category = "subagent";
-        } else if (name.toLowerCase().includes("hook")) {
-          category = "hook";
-        } else if (name.toLowerCase().includes("skill")) {
-          category = "skill";
-        }
-
-        return {
-          ...p,
-          version: "1.0.0",
-          source: "local" as const,
-          category,
-          config: null,
-        };
-      });
+      const extended: FrontendPluginInfo[] = result.map((p) => ({
+        ...p,
+        category: normalizeCategory(p.category || p.name),
+        source: normalizeSource(p.source || "local"),
+        config: null,
+      }));
       setPlugins(extended);
     } catch (err) {
       console.error("加载插件列表失败:", err);
@@ -67,9 +91,7 @@ export function usePlugins() {
   // 切换插件启用/禁用
   const togglePlugin = useCallback(async (name: string, enabled: boolean) => {
     try {
-      // 后端 toggle_plugin 接受 name: String, enabled: bool
       await invoke("toggle_plugin", { name, enabled });
-      // 更新本地状态
       setPlugins((prev) =>
         prev.map((p) => (p.name === name ? { ...p, enabled } : p))
       );
@@ -80,14 +102,12 @@ export function usePlugins() {
     }
   }, []);
 
-  // 安装插件
-  const installPlugin = useCallback(async (source: string) => {
+  // 安装插件（支持本地路径、git URL、市场引用）
+  const installPlugin = useCallback(async (source: string, scope: string = "user") => {
     if (!source.trim()) return false;
     setIsInstalling(true);
     try {
-      // 后端 install_plugin 接受 source: String
-      await invoke("install_plugin", { source: source.trim() });
-      // 重新加载插件列表
+      await invoke("install_plugin", { source: source.trim(), scope });
       await loadPlugins();
       setInstallingSource("");
       return true;
@@ -102,7 +122,6 @@ export function usePlugins() {
   // 卸载插件
   const uninstallPlugin = useCallback(async (name: string) => {
     try {
-      // 后端 uninstall_plugin 接受 name: String
       await invoke("uninstall_plugin", { name });
       setPlugins((prev) => prev.filter((p) => p.name !== name));
       return true;
@@ -115,7 +134,6 @@ export function usePlugins() {
   // 获取插件配置
   const loadPluginConfig = useCallback(async (name: string) => {
     try {
-      // 后端 get_plugin_config 接受 name: String
       const config = await invoke<Record<string, unknown>>("get_plugin_config", {
         name,
       });
@@ -133,9 +151,7 @@ export function usePlugins() {
     async (name: string, configJson: string) => {
       try {
         const config = JSON.parse(configJson);
-        // 后端 update_plugin_config 接受 name: String, config: serde_json::Value
         await invoke("update_plugin_config", { name, config });
-        // 更新本地状态
         setPlugins((prev) =>
           prev.map((p) =>
             p.name === name ? { ...p, config } : p
@@ -151,6 +167,103 @@ export function usePlugins() {
     []
   );
 
+  // ── 市场系统方法 ──
+
+  // 列出已配置的市场源
+  const listMarketplaces = useCallback(async (): Promise<MarketplaceSource[]> => {
+    try {
+      return await invoke<MarketplaceSource[]>("marketplace_list");
+    } catch (err) {
+      console.error("列出市场源失败:", err);
+      return [];
+    }
+  }, []);
+
+  // 添加市场源
+  const addMarketplace = useCallback(async (name: string, source: string): Promise<boolean> => {
+    try {
+      await invoke("marketplace_add", { name, source });
+      return true;
+    } catch (err) {
+      console.error("添加市场源失败:", err);
+      return false;
+    }
+  }, []);
+
+  // 移除市场源
+  const removeMarketplace = useCallback(async (name: string): Promise<boolean> => {
+    try {
+      await invoke("marketplace_remove", { name });
+      return true;
+    } catch (err) {
+      console.error("移除市场源失败:", err);
+      return false;
+    }
+  }, []);
+
+  // 更新市场清单缓存
+  const updateMarketplace = useCallback(async (name?: string): Promise<boolean> => {
+    try {
+      await invoke("marketplace_update", { name: name ?? null });
+      return true;
+    } catch (err) {
+      console.error("更新市场清单失败:", err);
+      return false;
+    }
+  }, []);
+
+  // 搜索市场中的技能
+  const searchMarketplace = useCallback(
+    async (query: string, marketName?: string): Promise<MarketplaceSkillEntry[]> => {
+      try {
+        return await invoke<MarketplaceSkillEntry[]>("marketplace_search", {
+          query,
+          marketName: marketName ?? null,
+        });
+      } catch (err) {
+        console.error("搜索市场技能失败:", err);
+        return [];
+      }
+    },
+    []
+  );
+
+  // 从市场安装技能
+  const installFromMarketplace = useCallback(
+    async (marketName: string, skillName: string, scope: string = "user"): Promise<boolean> => {
+      setIsInstalling(true);
+      try {
+        await invoke("install_skill_from_marketplace", { marketName, skillName, scope });
+        await loadPlugins();
+        return true;
+      } catch (err) {
+        console.error("从市场安装技能失败:", err);
+        return false;
+      } finally {
+        setIsInstalling(false);
+      }
+    },
+    [loadPlugins]
+  );
+
+  // 从 Git URL 安装技能
+  const installFromGit = useCallback(
+    async (gitUrl: string, scope: string = "user"): Promise<boolean> => {
+      setIsInstalling(true);
+      try {
+        await invoke("install_skill_from_git", { gitUrl, scope });
+        await loadPlugins();
+        return true;
+      } catch (err) {
+        console.error("从 Git 安装技能失败:", err);
+        return false;
+      } finally {
+        setIsInstalling(false);
+      }
+    },
+    [loadPlugins]
+  );
+
   // 按分类筛选
   const filteredPlugins =
     filter === "all"
@@ -161,9 +274,9 @@ export function usePlugins() {
     plugins: filteredPlugins,
     allPlugins: plugins,
     isLoading,
+    isInstalling,
     filter,
     installingSource,
-    isInstalling,
     editingPlugin,
     editConfig,
     loadPlugins,
@@ -172,6 +285,15 @@ export function usePlugins() {
     uninstallPlugin,
     loadPluginConfig,
     savePluginConfig,
+    // 市场系统
+    listMarketplaces,
+    addMarketplace,
+    removeMarketplace,
+    updateMarketplace,
+    searchMarketplace,
+    installFromMarketplace,
+    installFromGit,
+    // setters
     setFilter,
     setInstallingSource,
     setEditConfig,

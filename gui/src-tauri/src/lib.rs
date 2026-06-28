@@ -37,7 +37,7 @@ use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::mcp::{McpClient, McpServerConfig};
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::ToolContext;
-use cncoder_plugins::runtime::PluginRuntime;
+use cncoder_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
 
 // =============================================================================
 // 前端数据结构
@@ -240,6 +240,12 @@ struct PluginInfo {
     name: String,
     description: String,
     enabled: bool,
+    /// 分类：command / subagent / skill / hook
+    category: String,
+    /// 来源：local / registry / git
+    source: String,
+    /// 版本
+    version: String,
 }
 
 /// 插件状态持久化数据
@@ -439,7 +445,17 @@ impl AppState {
             tracing::warn!("未配置任何模型提供商，AI 聊天功能将不可用");
         }
 
-        // 创建工具执行器
+        // 创建插件运行时（需在 ToolContext 之前创建，以便注入 skill_loader）
+        let project_root = std::path::PathBuf::from(&working_dir);
+        let plugin_runtime = PluginRuntime::new(project_root)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
+                PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
+            });
+        let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
+
+        // 创建工具执行器（注入 skill_loader 使 load_skill 工具和 skill:// URI 可用）
         let registry = Arc::new(ToolRegistry::default());
         let tool_context = ToolContext {
             working_dir: working_dir.clone(),
@@ -451,7 +467,7 @@ impl AppState {
             os_sandbox_config: None,
             checkpoint_callback: None,
             edit_transaction_callback: None,
-            skill_loader: None,
+            skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime.clone()))),
             output_callback: None,
             allowed_commands: if config.general.allowed_commands.is_empty() {
                 None
@@ -495,15 +511,6 @@ impl AppState {
         let sandbox_config = SandboxConfig::default();
         let sandbox_guard = SandboxGuard::new(sandbox_config);
 
-        // 创建插件运行时
-        let project_root = std::path::PathBuf::from(&working_dir);
-        let plugin_runtime = PluginRuntime::new(project_root)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
-                PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
-            });
-
         // 初始化持久化记忆存储（SQLite FTS5 + Markdown 双层存储）
         // 存储路径：<project_root>/.cncoder/memory/
         let memory_store = {
@@ -533,7 +540,7 @@ impl AppState {
             router: Arc::new(RwLock::new(router)),
             executor,
             sandbox_guard: Arc::new(RwLock::new(sandbox_guard)),
-            plugin_runtime: Arc::new(RwLock::new(plugin_runtime)),
+            plugin_runtime,
             // Agent 集成字段
             current_messages: Arc::new(RwLock::new(Vec::new())),
             current_session_id: Arc::new(RwLock::new(None)),
@@ -795,6 +802,17 @@ async fn send_message(
     {
         let plugin_runtime = state.plugin_runtime.read().await;
         agent.set_hook_manager(plugin_runtime.hook_manager().clone());
+
+        // 注入 Skills 元数据到系统提示（让模型知道有哪些可用 Skill）
+        let metadata_list = plugin_runtime.list_skill_metadata();
+        if !metadata_list.is_empty() {
+            let metadata_str = metadata_list
+                .iter()
+                .map(|s| format!("- **{}**: {}", s.name, s.description))
+                .collect::<Vec<_>>()
+                .join("\n");
+            agent.set_skills_metadata(metadata_str);
+        }
     }
 
     // 订阅事件流
@@ -2289,39 +2307,6 @@ async fn save_plugin_state(project_root: &str, plugin_state: &PluginState) -> Re
         .map_err(|e| format!("写入插件状态失败: {e}"))
 }
 
-/// 递归复制目录
-async fn copy_dir_all(src: std::path::PathBuf, dst: std::path::PathBuf) -> Result<(), String> {
-    tokio::fs::create_dir_all(&dst)
-        .await
-        .map_err(|e| format!("创建目标目录失败: {e}"))?;
-
-    let mut entries = tokio::fs::read_dir(&src)
-        .await
-        .map_err(|e| format!("读取源目录失败: {e}"))?;
-
-    while let Some(entry) = entries
-        .next_entry()
-        .await
-        .map_err(|e| format!("读取目录条目失败: {e}"))?
-    {
-        let entry_path = entry.path();
-        let file_name = entry_path
-            .file_name()
-            .ok_or_else(|| "无效的文件名".to_string())?
-            .to_os_string();
-        let dest_path = dst.join(&file_name);
-
-        if entry_path.is_dir() {
-            Box::pin(copy_dir_all(entry_path, dest_path)).await?;
-        } else {
-            tokio::fs::copy(&entry_path, &dest_path)
-                .await
-                .map_err(|e| format!("复制文件失败: {e}"))?;
-        }
-    }
-    Ok(())
-}
-
 /// 重新加载插件运行时
 async fn reload_plugin_runtime(state: &AppState) -> Result<(), String> {
     let project_root = std::path::PathBuf::from(get_project_root(state).await);
@@ -2343,6 +2328,8 @@ async fn find_plugin_dir(project_root: &str, name: &str) -> Option<std::path::Pa
         return None;
     }
     let search_name = name.strip_prefix('/').unwrap_or(name);
+
+    // 先搜索项目级目录
     for base in [".cncoder", ".claude"] {
         let base_dir = std::path::PathBuf::from(project_root).join(base);
         if !base_dir.exists() {
@@ -2360,6 +2347,19 @@ async fn find_plugin_dir(project_root: &str, name: &str) -> Option<std::path::Pa
             }
         }
     }
+
+    // 再搜索用户级目录（~/.cncoder/{plugins,skills}/ 和 ~/.claude/{plugins,skills}/）
+    if let Some(home) = dirs::home_dir() {
+        for base in [".cncoder", ".claude"] {
+            for sub in ["plugins", "skills"] {
+                let candidate = home.join(base).join(sub).join(search_name);
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
     None
 }
 
@@ -2378,7 +2378,7 @@ async fn list_plugins(
         disabled.into_iter().collect();
 
     let runtime = state.plugin_runtime.read().await;
-    let skills_info: Vec<PluginInfo> = runtime
+    let plugins_info: Vec<PluginInfo> = runtime
         .list_commands()
         .iter()
         .map(|(name, desc)| {
@@ -2388,6 +2388,9 @@ async fn list_plugins(
                 name: plugin_name,
                 description: desc.to_string(),
                 enabled,
+                category: "command".to_string(),
+                source: "local".to_string(),
+                version: "1.0.0".to_string(),
             }
         })
         .chain(runtime.list_subagents().iter().map(|(name, desc)| {
@@ -2396,11 +2399,26 @@ async fn list_plugins(
                 name: name.to_string(),
                 description: desc.to_string(),
                 enabled,
+                category: "subagent".to_string(),
+                source: "local".to_string(),
+                version: "1.0.0".to_string(),
+            }
+        }))
+        .chain(runtime.list_skill_metadata().into_iter().map(|skill| {
+            let plugin_name = skill.name.clone();
+            let enabled = !disabled_set.contains(&plugin_name);
+            PluginInfo {
+                name: plugin_name,
+                description: skill.description.clone(),
+                enabled,
+                category: "skill".to_string(),
+                source: "local".to_string(),
+                version: "1.0.0".to_string(),
             }
         }))
         .collect();
 
-    Ok(skills_info)
+    Ok(plugins_info)
 }
 
 /// 搜索 Skills（带 5 分钟缓存）
@@ -2531,39 +2549,253 @@ async fn toggle_plugin(
     Ok(())
 }
 
-/// 安装插件
+/// 安装插件/技能
 ///
-/// 当前支持本地目录路径。将源目录复制到 `.cncoder/plugins/<name>/`
-/// 并重新加载插件运行时。
+/// 支持三种安装方式：
+/// 1. 本地目录路径：直接复制到 `.cncoder/skills/<name>/`
+/// 2. Git URL（https:// 或 git@）：git clone 后复制 SKILL.md 所在目录
+/// 3. 市场引用（<skill>@<marketplace>）：从市场拉取并安装
 #[tauri::command]
 async fn install_plugin(
     state: tauri::State<'_, Arc<AppState>>,
     source: String,
-) -> Result<(), String> {
+    scope: Option<String>,
+) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
-    let src = std::path::PathBuf::from(source.trim());
-    if !src.exists() || !src.is_dir() {
-        return Err(format!("插件源目录不存在: {}", src.display()));
+    let scope = scope.unwrap_or_else(|| "user".to_string());
+    let source_trimmed = source.trim();
+    let project_path = std::path::Path::new(&project_root);
+
+    let entry = if source_trimmed.starts_with("https://") || source_trimmed.starts_with("git@") {
+        // Git URL 安装
+        let client = cncoder_plugins::MarketplaceClient::new();
+        if !cncoder_plugins::MarketplaceClient::check_git_available() {
+            return Err("系统未安装 git，无法从 Git URL 安装".to_string());
+        }
+        client
+            .install_from_git(source_trimmed, &scope, Some(project_path))
+            .await
+            .map_err(|e| format!("{}", e))?
+    } else if source_trimmed.contains('@') && !source_trimmed.contains(std::path::MAIN_SEPARATOR) {
+        // 市场安装：<skill>@<marketplace>
+        let client = cncoder_plugins::MarketplaceClient::new();
+        let (skill_name, marketplace_name) = parse_market_ref(source_trimmed);
+        let config = cncoder_plugins::MarketplaceConfig::load().await;
+        let source = config
+            .find(&marketplace_name)
+            .cloned()
+            .ok_or_else(|| format!("未找到市场源: {}", marketplace_name))?;
+        let manifest = client
+            .fetch_manifest(&source)
+            .await
+            .map_err(|e| format!("拉取市场清单失败: {}", e))?;
+        let skill_entry = manifest
+            .skills
+            .iter()
+            .find(|s| s.name == skill_name)
+            .ok_or_else(|| format!("市场中未找到技能: {}", skill_name))?
+            .clone();
+        client
+            .install_skill(&source, &skill_entry, &scope, Some(project_path))
+            .await
+            .map_err(|e| format!("{}", e))?
+    } else {
+        // 本地路径安装
+        let src = std::path::PathBuf::from(source_trimmed);
+        if !src.exists() || !src.is_dir() {
+            return Err(format!("插件源目录不存在: {}", src.display()));
+        }
+        let client = cncoder_plugins::MarketplaceClient::new();
+        client
+            .install_from_path(&src, &scope, Some(project_path))
+            .await
+            .map_err(|e| format!("{}", e))?
+    };
+
+    reload_plugin_runtime(&state).await?;
+    match entry.kind {
+        cncoder_plugins::InstalledKind::Plugin => {
+            tracing::info!("插件包 {} 安装完成 → {}", entry.name, entry.path.display());
+        }
+        cncoder_plugins::InstalledKind::Skill => {
+            tracing::info!("技能 {} 安装完成 → {}", entry.name, entry.path.display());
+        }
+    }
+    Ok(entry.name)
+}
+
+/// 解析 <skill>@<marketplace> 格式的引用
+fn parse_market_ref(input: &str) -> (String, String) {
+    if let Some(idx) = input.find('@') {
+        let skill = input[..idx].to_string();
+        let marketplace = input[idx + 1..].to_string();
+        (skill, marketplace)
+    } else {
+        (input.to_string(), "cncoder_official".to_string())
+    }
+}
+
+// =============================================================================
+// Tauri Commands - 市场系统
+// =============================================================================
+
+/// 列出已配置的市场源
+#[tauri::command]
+async fn marketplace_list() -> Result<Vec<cncoder_plugins::MarketplaceSource>, String> {
+    let config = cncoder_plugins::MarketplaceConfig::load().await;
+    Ok(config.marketplaces)
+}
+
+/// 添加市场源
+#[tauri::command]
+async fn marketplace_add(name: String, source: String) -> Result<(), String> {
+    let parsed = cncoder_plugins::MarketplaceClient::parse_source(&name, &source)
+        .map_err(|e| format!("解析市场源失败: {}", e))?;
+    let mut config = cncoder_plugins::MarketplaceConfig::load().await;
+    config.add(parsed);
+    config.save().await.map_err(|e| format!("保存配置失败: {}", e))?;
+    tracing::info!("市场源已添加: {}", name);
+    Ok(())
+}
+
+/// 移除市场源
+#[tauri::command]
+async fn marketplace_remove(name: String) -> Result<(), String> {
+    let mut config = cncoder_plugins::MarketplaceConfig::load().await;
+    if !config.remove(&name) {
+        return Err(format!("未找到市场源: {}", name));
+    }
+    config.save().await.map_err(|e| format!("保存配置失败: {}", e))?;
+    tracing::info!("市场源已移除: {}", name);
+    Ok(())
+}
+
+/// 更新市场清单缓存
+#[tauri::command]
+async fn marketplace_update(name: Option<String>) -> Result<(), String> {
+    let client = cncoder_plugins::MarketplaceClient::new();
+    let mut config = cncoder_plugins::MarketplaceConfig::load().await;
+    let sources_to_update: Vec<_> = match &name {
+        Some(n) => config.find(n).into_iter().cloned().collect(),
+        None => config.marketplaces.clone(),
+    };
+
+    for source in &sources_to_update {
+        match client.fetch_manifest(source).await {
+            Ok(manifest) => {
+                config.touch(&source.name);
+                tracing::info!("市场 {} 更新成功: {} 个技能", source.name, manifest.skills.len());
+            }
+            Err(e) => {
+                tracing::warn!("市场 {} 更新失败: {}", source.name, e);
+            }
+        }
+    }
+    config.save().await.map_err(|e| format!("保存配置失败: {}", e))?;
+    Ok(())
+}
+
+/// 搜索市场中的技能
+#[tauri::command]
+async fn marketplace_search(
+    query: String,
+    market_name: Option<String>,
+) -> Result<Vec<cncoder_plugins::MarketplaceSkillEntry>, String> {
+    let client = cncoder_plugins::MarketplaceClient::new();
+    let config = cncoder_plugins::MarketplaceConfig::load().await;
+
+    let sources_to_search: Vec<_> = match &market_name {
+        Some(n) => config.find(n).into_iter().cloned().collect(),
+        None => config.marketplaces.clone(),
+    };
+
+    if sources_to_search.is_empty() {
+        return Err("未配置任何市场源".to_string());
     }
 
-    let plugin_name = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "无法从源路径提取插件名称".to_string())?
-        .to_string();
-    let plugins_dir = std::path::PathBuf::from(&project_root)
-        .join(".cncoder")
-        .join("plugins");
-    let dest = plugins_dir.join(&plugin_name);
+    let query_lower = query.to_lowercase();
+    let mut results = Vec::new();
 
-    tokio::fs::create_dir_all(&plugins_dir)
+    for source in &sources_to_search {
+        match client.fetch_manifest(source).await {
+            Ok(manifest) => {
+                for skill in manifest.skills {
+                    if skill.name.to_lowercase().contains(&query_lower)
+                        || skill.description.to_lowercase().contains(&query_lower)
+                        || skill.tags.iter().any(|t| t.to_lowercase().contains(&query_lower))
+                    {
+                        results.push(skill);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("从市场 {} 拉取清单失败: {}", source.name, e);
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+/// 从市场安装技能
+#[tauri::command]
+async fn install_skill_from_marketplace(
+    state: tauri::State<'_, Arc<AppState>>,
+    market_name: String,
+    skill_name: String,
+    scope: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let project_path = std::path::Path::new(&project_root);
+    let client = cncoder_plugins::MarketplaceClient::new();
+    let config = cncoder_plugins::MarketplaceConfig::load().await;
+    let source = config
+        .find(&market_name)
+        .cloned()
+        .ok_or_else(|| format!("未找到市场源: {}", market_name))?;
+    let manifest = client
+        .fetch_manifest(&source)
         .await
-        .map_err(|e| format!("创建插件目录失败: {e}"))?;
-    copy_dir_all(src, dest).await?;
+        .map_err(|e| format!("拉取市场清单失败: {}", e))?;
+    let entry = manifest
+        .skills
+        .iter()
+        .find(|s| s.name == skill_name)
+        .ok_or_else(|| format!("市场中未找到技能: {}", skill_name))?
+        .clone();
+    let installed = client
+        .install_skill(&source, &entry, &scope, Some(project_path))
+        .await
+        .map_err(|e| format!("{}", e))?;
     reload_plugin_runtime(&state).await?;
-
-    tracing::info!("插件 {} 安装完成", plugin_name);
+    tracing::info!("{} {} 从市场 {} 安装完成", 
+        match installed.kind { cncoder_plugins::InstalledKind::Plugin => "插件包", _ => "技能" },
+        installed.name, market_name);
     Ok(())
+}
+
+/// 从 Git URL 安装技能
+#[tauri::command]
+async fn install_skill_from_git(
+    state: tauri::State<'_, Arc<AppState>>,
+    git_url: String,
+    scope: String,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+    let project_path = std::path::Path::new(&project_root);
+    let client = cncoder_plugins::MarketplaceClient::new();
+    if !cncoder_plugins::MarketplaceClient::check_git_available() {
+        return Err("系统未安装 git".to_string());
+    }
+    let installed = client
+        .install_from_git(&git_url, &scope, Some(project_path))
+        .await
+        .map_err(|e| format!("{}", e))?;
+    reload_plugin_runtime(&state).await?;
+    tracing::info!("{} {} 从 Git 安装完成",
+        match installed.kind { cncoder_plugins::InstalledKind::Plugin => "插件包", _ => "技能" },
+        installed.name);
+    Ok(installed.name)
 }
 
 /// 卸载插件
@@ -3555,6 +3787,14 @@ pub fn run() {
             update_plugin_config,
             // Skill 搜索
             search_skills,
+            // 市场系统
+            marketplace_list,
+            marketplace_add,
+            marketplace_remove,
+            marketplace_update,
+            marketplace_search,
+            install_skill_from_marketplace,
+            install_skill_from_git,
             // 终端
             execute_terminal_command,
             // 仪表盘

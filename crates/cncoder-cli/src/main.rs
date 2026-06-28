@@ -31,6 +31,8 @@ use cncoder_tools::types::CustomToolConfig;
 use cncoder_tools::mcp::{McpClient, McpServerConfig, McpTransportConfig};
 use cncoder_plugins::commands::CustomCommand;
 use cncoder_plugins::subagents::CustomAgent;
+use cncoder_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
+use cncoder_plugins::marketplace::{MarketplaceClient, MarketplaceConfig};
 use futures::StreamExt;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
@@ -39,6 +41,7 @@ use std::path::PathBuf;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::RwLock;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 mod tui;
@@ -205,14 +208,63 @@ pub enum ConfigAction {
 /// 插件子命令
 #[derive(Subcommand, Debug)]
 pub enum PluginAction {
-    /// 安装插件
-    Install { name: String },
-    /// 卸载插件
-    Uninstall { name: String },
+    /// 安装插件/技能（支持本地路径、git URL、市场名）
+    Install {
+        /// 要安装的名称（可以是本地路径、git URL，或 <skill>@<marketplace>）
+        name: String,
+        /// 从 git URL 安装
+        #[arg(long)]
+        git: bool,
+        /// 从本地路径安装
+        #[arg(long)]
+        path: bool,
+        /// 安装作用域：user 或 project
+        #[arg(long, default_value = "user")]
+        scope: String,
+    },
+    /// 卸载插件/技能
+    Uninstall {
+        name: String,
+        /// 卸载作用域：user 或 project
+        #[arg(long, default_value = "user")]
+        scope: String,
+    },
     /// 列出已安装插件
     List,
-    /// 搜索插件
-    Search { query: String },
+    /// 搜索市场中的技能
+    Search {
+        query: String,
+    },
+    /// 市场管理
+    Marketplace {
+        #[command(subcommand)]
+        action: MarketplaceAction,
+    },
+    /// 更新已安装的插件/技能
+    Update {
+        name: Option<String>,
+    },
+    /// 启用插件/技能
+    Enable {
+        name: String,
+    },
+    /// 禁用插件/技能
+    Disable {
+        name: String,
+    },
+}
+
+/// 市场管理子命令
+#[derive(Subcommand, Debug)]
+pub enum MarketplaceAction {
+    /// 添加市场源
+    Add { name: String, source: String },
+    /// 列出已配置的市场源
+    List,
+    /// 移除市场源
+    Remove { name: String },
+    /// 更新市场清单缓存
+    Update { name: Option<String> },
 }
 
 /// 会话子命令
@@ -297,6 +349,9 @@ struct ReplSession {
     /// 自定义 Agent 配置（从 .cncoder/agents/*.md 加载）
     custom_agents: Vec<CustomAgent>,
 
+    /// 插件运行时（用于 Skills 元数据注入和 Skill 加载）
+    plugin_runtime: Arc<RwLock<PluginRuntime>>,
+
     /// 当前会话 ID（用于自动保存和恢复）
     session_id: Option<String>,
 }
@@ -326,6 +381,7 @@ impl ReplSession {
         plan_mode: bool,
         project_dir: PathBuf,
         max_iterations: usize,
+        plugin_runtime: Arc<RwLock<PluginRuntime>>,
     ) -> Self {
         // 从工具注册表导出工具定义
         let tools = executor
@@ -337,6 +393,21 @@ impl ReplSession {
 
         // 尝试从路由器的默认提供商创建 AgentLoop
         let mut agent_loop = Self::try_create_agent_loop(&router, &executor, plan_mode, max_iterations);
+
+        // 注入 Skills 元数据到系统提示（让模型知道有哪些可用 Skill）
+        if let Some(ref mut agent) = agent_loop {
+            if let Ok(runtime) = plugin_runtime.try_read() {
+                let metadata_list = runtime.list_skill_metadata();
+                if !metadata_list.is_empty() {
+                    let metadata_str = metadata_list
+                        .iter()
+                        .map(|s| format!("- **{}**: {}", s.name, s.description))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    agent.set_skills_metadata(metadata_str);
+                }
+            }
+        }
 
         // 从 AgentLoop 获取审批 channel 的发送端
         let approval_tx = agent_loop.as_mut().and_then(|al| al.approval_sender());
@@ -398,6 +469,7 @@ impl ReplSession {
             agent_running: Arc::new(AtomicBool::new(false)),
             custom_commands,
             custom_agents,
+            plugin_runtime,
             session_id: None,
         }
     }
@@ -2407,7 +2479,12 @@ fn mask_secret(s: &str) -> String {
 }
 
 /// 创建工具执行器
-fn create_executor(plan_mode: bool, project_dir: &str, custom_tools: &[CustomToolConfig]) -> Arc<ToolExecutor> {
+fn create_executor(
+    plan_mode: bool,
+    project_dir: &str,
+    custom_tools: &[CustomToolConfig],
+    plugin_runtime: Arc<RwLock<PluginRuntime>>,
+) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
 
     // 注册配置文件中的自定义工具
@@ -2429,7 +2506,7 @@ fn create_executor(plan_mode: bool, project_dir: &str, custom_tools: &[CustomToo
         os_sandbox_config: None,
         checkpoint_callback: None,
         edit_transaction_callback: None,
-        skill_loader: None,
+        skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime))),
         output_callback: None,
         allowed_commands: None,
         tool_timeouts: Default::default(),
@@ -2439,6 +2516,256 @@ fn create_executor(plan_mode: bool, project_dir: &str, custom_tools: &[CustomToo
     Arc::new(ToolExecutor::new(registry, context))
 }
 
+/// 重新加载 PluginRuntime 并刷新 AgentLoop 的 Skills 元数据
+///
+/// 在 REPL 内安装/卸载/启用/禁用插件后调用，使变更立即生效而无需重启。
+async fn reload_plugin_runtime(session: &mut ReplSession) -> anyhow::Result<()> {
+    let project_root = session.project_dir.clone();
+    let new_runtime = PluginRuntime::new(project_root)
+        .await
+        .map_err(|e| anyhow::anyhow!("重新加载插件运行时失败: {}", e))?;
+    {
+        let mut guard = session.plugin_runtime.write().await;
+        *guard = new_runtime;
+    }
+    // 重新注入 Skills 元数据到 AgentLoop
+    if let Some(ref mut agent) = session.agent_loop {
+        if let Ok(runtime) = session.plugin_runtime.try_read() {
+            let metadata_list = runtime.list_skill_metadata();
+            if !metadata_list.is_empty() {
+                let metadata_str = metadata_list
+                    .iter()
+                    .map(|s| format!("- **{}**: {}", s.name, s.description))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                agent.set_skills_metadata(metadata_str);
+            } else {
+                agent.set_skills_metadata(String::new());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 处理 REPL 内 `/plugin` 斜杠命令
+///
+/// 支持的子命令（对标 Claude Code REPL `/plugin` 语法）：
+/// - `/plugin` 或 `/plugin list` — 列出已安装插件/技能
+/// - `/plugin install <name> [--git|--path] [--scope user|project]`
+/// - `/plugin uninstall <name>`
+/// - `/plugin search <query>`
+/// - `/plugin marketplace add <name> <source>` / `list` / `remove <name>` / `update [name]`
+/// - `/plugin enable <name>` / `/plugin disable <name>`
+/// - `/plugin update [name]`
+async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
+    let client = MarketplaceClient::new();
+    let project_root = session.project_dir.clone();
+    let project_root_str = project_root.to_string_lossy().to_string();
+
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.is_empty() {
+        // 无参数：列出已安装
+        let _ = handle_plugin_list(&project_root);
+        println!("\n提示: 使用 /plugin install <name> 安装，/plugin search <q> 搜索市场");
+        return;
+    }
+
+    let sub = tokens[0];
+    let rest: Vec<&str> = tokens[1..].to_vec();
+
+    match sub {
+        "list" | "ls" => {
+            let _ = handle_plugin_list(&project_root);
+        }
+        "install" | "add" => {
+            if rest.is_empty() {
+                println!("用法: /plugin install <name> [--git|--path] [--scope user|project]");
+                println!("示例: /plugin install my-skill@cncoder-official");
+                println!("      /plugin install https://github.com/owner/repo --git");
+                println!("      /plugin install ./local/skill --path");
+                return;
+            }
+            let mut git = false;
+            let mut path = false;
+            let mut scope = "user".to_string();
+            let mut name_parts: Vec<&str> = Vec::new();
+            let mut iter = rest.into_iter();
+            while let Some(t) = iter.next() {
+                match t {
+                    "--git" => git = true,
+                    "--path" => path = true,
+                    "--scope" => {
+                        if let Some(s) = iter.next() {
+                            scope = s.to_string();
+                        }
+                    }
+                    _ => name_parts.push(t),
+                }
+            }
+            if name_parts.is_empty() {
+                println!("[错误] 缺少插件名称");
+                return;
+            }
+            let name = name_parts.join(" ");
+            match handle_plugin_install(&client, &name, git, path, &scope, &project_root).await {
+                Ok(entry) => {
+                    println!("✓ 已安装: {} → {}", entry.name, entry.path.display());
+                    // 热加载
+                    if let Err(e) = reload_plugin_runtime(session).await {
+                        println!("⚠ 热加载失败（需重启生效）: {}", e);
+                    } else {
+                        println!("✓ 已热加载，新插件立即可用");
+                    }
+                }
+                Err(e) => println!("[错误] 安装失败: {}", e),
+            }
+        }
+        "uninstall" | "remove" | "rm" => {
+            if rest.is_empty() {
+                println!("用法: /plugin uninstall <name>");
+                return;
+            }
+            let name = rest[0];
+            // 默认 user 作用域，失败再尝试 project
+            if let Err(e) = handle_plugin_uninstall(name, "user", &project_root) {
+                if let Err(e2) = handle_plugin_uninstall(name, "project", &project_root) {
+                    println!("[错误] 卸载失败: user 作用域 {}；project 作用域 {}", e, e2);
+                    return;
+                }
+            }
+            if let Err(e) = reload_plugin_runtime(session).await {
+                println!("⚠ 热加载失败（需重启生效）: {}", e);
+            } else {
+                println!("✓ 已热加载");
+            }
+        }
+        "search" => {
+            if rest.is_empty() {
+                println!("用法: /plugin search <query>");
+                return;
+            }
+            let query = rest.join(" ");
+            if let Err(e) = handle_plugin_search(&client, &query).await {
+                println!("[错误] 搜索失败: {}", e);
+            }
+        }
+        "marketplace" => {
+            if rest.is_empty() {
+                println!("用法: /plugin marketplace <add|list|remove|update> [args]");
+                return;
+            }
+            let mkt_sub = rest[0];
+            let mkt_action = match mkt_sub {
+                "add" => {
+                    if rest.len() < 3 {
+                        println!("用法: /plugin marketplace add <name> <source>");
+                        return;
+                    }
+                    MarketplaceAction::Add {
+                        name: rest[1].to_string(),
+                        source: rest[2].to_string(),
+                    }
+                }
+                "list" | "ls" => MarketplaceAction::List,
+                "remove" | "rm" => {
+                    if rest.len() < 2 {
+                        println!("用法: /plugin marketplace remove <name>");
+                        return;
+                    }
+                    MarketplaceAction::Remove {
+                        name: rest[1].to_string(),
+                    }
+                }
+                "update" => {
+                    let name = rest.get(1).map(|s| s.to_string());
+                    MarketplaceAction::Update { name }
+                }
+                _ => {
+                    println!("未知 marketplace 子命令: {}（支持 add/list/remove/update）", mkt_sub);
+                    return;
+                }
+            };
+            if let Err(e) = handle_plugin_marketplace(&client, mkt_action).await {
+                println!("[错误] 市场操作失败: {}", e);
+            }
+        }
+        "enable" | "disable" => {
+            if rest.is_empty() {
+                println!("用法: /plugin {} <name>", sub);
+                return;
+            }
+            let name = rest[0].to_string();
+            let enable = sub == "enable";
+            match handle_plugin_toggle(&name, enable).await {
+                Ok(msg) => {
+                    println!("{}", msg);
+                    if let Err(e) = reload_plugin_runtime(session).await {
+                        println!("⚠ 热加载失败（需重启生效）: {}", e);
+                    }
+                }
+                Err(e) => println!("[错误] {}", e),
+            }
+        }
+        "update" => {
+            let name = rest.first().map(|s| s.to_string());
+            if let Err(e) = handle_plugin_update(&client, name, &project_root).await {
+                println!("[错误] 更新失败: {}", e);
+            }
+        }
+        "info" => {
+            if rest.is_empty() {
+                println!("用法: /plugin info <name>");
+                return;
+            }
+            let name = rest[0];
+            // 尝试在已安装目录中查找并显示信息
+            println!("插件 {} 的信息:", name);
+            for scope in &["user", "project"] {
+                for kind_dir in &["skills", "plugins"] {
+                    let base = if *scope == "user" {
+                        dirs::home_dir().map(|h| h.join(".cncoder"))
+                    } else {
+                        Some(project_root.join(".cncoder"))
+                    };
+                    if let Some(base) = base {
+                        let dir = base.join(kind_dir).join(name);
+                        if dir.exists() {
+                            println!("  作用域: {}，类型: {}，路径: {}", scope, kind_dir, dir.display());
+                            if kind_dir == &"plugins" {
+                                if let Some(manifest) =
+                                    cncoder_plugins::PluginManifest::load_from_dir(&dir)
+                                {
+                                    println!("  名称: {} v{}", manifest.name, manifest.version);
+                                    println!("  描述: {}", manifest.description);
+                                    if let Some(a) = manifest.author {
+                                        println!("  作者: {}", a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "help" => {
+            println!("/plugin 子命令:");
+            println!("  list                    列出已安装插件/技能");
+            println!("  install <name> [--git|--path] [--scope X]  安装");
+            println!("  uninstall <name>        卸载");
+            println!("  search <query>          搜索市场");
+            println!("  marketplace add/list/remove/update  市场管理");
+            println!("  enable <name>           启用插件");
+            println!("  disable <name>          禁用插件");
+            println!("  update [name]           更新插件");
+            println!("  info <name>             显示插件信息");
+        }
+        _ => {
+            println!("未知 /plugin 子命令: {}（使用 /plugin help 查看可用命令）", sub);
+        }
+    }
+    let _ = project_root_str; // 保留以备未来扩展
+}
+
 /// 处理斜杠命令，返回 true 表示继续 REPL，false 表示退出
 async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
     let parts: Vec<&str> = cmd.splitn(2, ' ').collect();
@@ -2446,6 +2773,9 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
     let args = parts.get(1).copied().unwrap_or("");
 
     match command {
+        "/plugin" => {
+            handle_plugin_slash(args, session).await;
+        }
         "/help" | "/h" | "/?" => {
             println!();
             println!("CnCoder 交互命令:");
@@ -2487,6 +2817,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             println!("  /cost            显示 Token 用量与成本估算");
             println!("  /agents          列出自定义 Agent");
             println!("  /agent <name> [args]  调用自定义 Agent");
+            println!("  /plugin [list|install|uninstall|search|marketplace|enable|disable]  插件/技能管理");
             // 列出自定义命令
             if !session.custom_commands.is_empty() {
                 println!();
@@ -3304,6 +3635,15 @@ async fn main_inner() -> anyhow::Result<()> {
     // ── 解析命令行参数 ──
     let cli = pre_cli?;
 
+    // ── 加载配置（供子命令和主流程使用） ──
+    let config = CnCoderConfig::load();
+
+    // ── 确定项目目录（供子命令和主流程使用） ──
+    let project_dir = cli.project
+        .clone()
+        .or(config.general.project_root.clone())
+        .unwrap_or_else(|| ".".to_string());
+
     // ── 处理子命令 ──
     // Completions 子命令需要纯净的 stdout 输出（重定向到 Shell 补全脚本文件），
     // 因此在打印欢迎横幅之前处理。
@@ -3324,7 +3664,7 @@ async fn main_inner() -> anyhow::Result<()> {
     if let Some(command) = cli.command {
         match command {
             Commands::Config { action } => handle_config(action)?,
-            Commands::Plugin { action } => handle_plugin(action)?,
+            Commands::Plugin { action } => handle_plugin(action, &project_dir).await?,
             Commands::Session { action } => handle_session(action)?,
             Commands::Doctor => handle_doctor()?,
             Commands::Models => handle_models()?,
@@ -3417,15 +3757,6 @@ async fn main_inner() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // ── 加载配置 ──
-    let config = CnCoderConfig::load();
-
-    // ── 确定项目目录 ──
-    let project_dir = cli.project
-        .clone()
-        .or(config.general.project_root.clone())
-        .unwrap_or_else(|| ".".to_string());
-
     // ── 创建模型路由器 ──
     let router = match config.create_router(&cli.model, cli.oss) {
         Ok(r) => r,
@@ -3448,8 +3779,17 @@ async fn main_inner() -> anyhow::Result<()> {
         }
     };
 
+    // ── 创建插件运行时（需在 ToolContext 之前创建，以便注入 skill_loader） ──
+    let plugin_runtime = PluginRuntime::new(std::path::PathBuf::from(&project_dir))
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
+            PluginRuntime::empty(std::path::PathBuf::from(&project_dir))
+        });
+    let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
+
     // ── 创建工具执行器 ──
-    let executor = create_executor(cli.plan, &project_dir, &config.custom_tools);
+    let executor = create_executor(cli.plan, &project_dir, &config.custom_tools, plugin_runtime.clone());
 
     // ── 确定当前模型名称 ──
     let current_model = if cli.model != "gpt-4o" {
@@ -3471,7 +3811,7 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── 创建 REPL 会话 ──
-    let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir), cli.max_iterations);
+    let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir), cli.max_iterations, plugin_runtime.clone());
 
     // ── 加载 MCP 服务器配置 ──
     session.load_mcp_clients().await;
@@ -3873,25 +4213,358 @@ fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
 }
 
 /// 处理插件子命令
-fn handle_plugin(action: PluginAction) -> anyhow::Result<()> {
+async fn handle_plugin(action: PluginAction, project_dir: &str) -> anyhow::Result<()> {
+    let client = MarketplaceClient::new();
+    let project_root = std::path::PathBuf::from(project_dir);
+
     match action {
-        PluginAction::Install { name } => {
-            println!("📦 安装插件: {}", name);
-            println!("   (插件市场将在后续版本上线)");
+        PluginAction::Install { name, git, path, scope } => {
+            handle_plugin_install(&client, &name, git, path, &scope, &project_root).await?;
         }
-        PluginAction::Uninstall { name } => {
-            println!("🗑️  卸载插件: {}", name);
+        PluginAction::Uninstall { name, scope } => {
+            handle_plugin_uninstall(&name, &scope, &project_root)?;
         }
         PluginAction::List => {
-            println!("📋 已安装插件:");
-            println!("   (暂无已安装插件)");
+            handle_plugin_list(&project_root)?;
         }
         PluginAction::Search { query } => {
-            println!("🔍 搜索插件: {}", query);
-            println!("   (插件搜索将在后续版本上线)");
+            handle_plugin_search(&client, &query).await?;
+        }
+        PluginAction::Marketplace { action } => {
+            handle_plugin_marketplace(&client, action).await?;
+        }
+        PluginAction::Update { name } => {
+            handle_plugin_update(&client, name, &project_root).await?;
+        }
+        PluginAction::Enable { name } => {
+            let msg = handle_plugin_toggle(&name, true).await?;
+            println!("{}", msg);
+        }
+        PluginAction::Disable { name } => {
+            let msg = handle_plugin_toggle(&name, false).await?;
+            println!("{}", msg);
         }
     }
     Ok(())
+}
+
+/// 启用/禁用插件或技能
+///
+/// 状态持久化到 `~/.cncoder/disabled_plugins.json`（格式 `{"disabled": [...]}`）。
+/// 启用：从 disabled 列表移除；禁用：加入 disabled 列表（去重）。
+/// 仅修改持久化状态，运行时热加载由调用方（REPL 通过 `reload_plugin_runtime`）负责。
+async fn handle_plugin_toggle(name: &str, enable: bool) -> anyhow::Result<String> {
+    let mut disabled = cncoder_plugins::compat::load_disabled_plugins().await;
+    let msg = if enable {
+        let before = disabled.len();
+        disabled.retain(|n| n != name);
+        if disabled.len() == before {
+            format!("✓ {} 已是启用状态", name)
+        } else {
+            format!("✓ 已启用: {}", name)
+        }
+    } else {
+        if disabled.iter().any(|n| n == name) {
+            format!("✓ {} 已是禁用状态", name)
+        } else {
+            disabled.push(name.to_string());
+            format!("✓ 已禁用: {}", name)
+        }
+    };
+    cncoder_plugins::compat::save_disabled_plugins(&disabled)
+        .await
+        .map_err(|e| anyhow::anyhow!("保存禁用状态失败: {}", e))?;
+    Ok(msg)
+}
+
+/// 安装插件/技能
+async fn handle_plugin_install(
+    client: &MarketplaceClient,
+    name: &str,
+    git: bool,
+    path: bool,
+    scope: &str,
+    project_root: &std::path::Path,
+) -> anyhow::Result<cncoder_plugins::InstalledEntry> {
+    println!("📦 安装: {} (作用域: {})", name, scope);
+
+    let entry = if git {
+        if !MarketplaceClient::check_git_available() {
+            anyhow::bail!("系统未安装 git，无法从 Git URL 安装");
+        }
+        println!("  → 从 Git 克隆: {}", name);
+        client
+            .install_from_git(name, scope, Some(project_root))
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?
+    } else if path {
+        let src = std::path::Path::new(name);
+        println!("  → 从本地路径复制: {}", name);
+        client
+            .install_from_path(src, scope, Some(project_root))
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?
+    } else {
+        // 市场安装：解析 name@marketplace
+        let (skill_name, marketplace_name) = parse_market_ref(name);
+        let config = MarketplaceConfig::load().await;
+        let source = config
+            .find(&marketplace_name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("未找到市场源: {}（请先使用 `cncoder plugin marketplace add` 添加）", marketplace_name))?;
+
+        println!("  → 从市场 '{}' 拉取清单...", marketplace_name);
+        let manifest = client
+            .fetch_manifest(&source)
+            .await
+            .map_err(|e| anyhow::anyhow!("拉取市场清单失败: {}", e))?;
+
+        let entry = manifest
+            .skills
+            .iter()
+            .find(|s| s.name == skill_name)
+            .ok_or_else(|| anyhow::anyhow!("市场中未找到技能: {}", skill_name))?
+            .clone();
+
+        println!("  → 安装: {} v{}", entry.name, entry.version);
+        client
+            .install_skill(&source, &entry, scope, Some(project_root))
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?
+    };
+
+    match entry.kind {
+        cncoder_plugins::InstalledKind::Plugin => {
+            println!("✓ 插件包已安装: {} → {}", entry.name, entry.path.display());
+        }
+        cncoder_plugins::InstalledKind::Skill => {
+            println!("✓ 技能已安装: {} → {}", entry.name, entry.path.display());
+        }
+    }
+
+    Ok(entry)
+}
+
+/// 卸载插件/技能
+fn handle_plugin_uninstall(
+    name: &str,
+    scope: &str,
+    project_root: &std::path::Path,
+) -> anyhow::Result<()> {
+    println!("🗑️  卸载: {} (作用域: {})", name, scope);
+    let install_dir = cncoder_plugins::marketplace::get_install_dir(scope, name, Some(project_root))
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+    if !install_dir.exists() {
+        anyhow::bail!("技能目录不存在: {}", install_dir.display());
+    }
+
+    std::fs::remove_dir_all(&install_dir)
+        .map_err(|e| anyhow::anyhow!("删除目录失败: {}", e))?;
+    println!("✓ 卸载成功: {}", install_dir.display());
+    Ok(())
+}
+
+/// 列出已安装插件/技能
+fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Result<()> {
+    println!("📋 已安装插件/技能:\n");
+
+    let mut found = false;
+
+    // 列出用户级 Skills
+    if let Some(home) = dirs::home_dir() {
+        let user_skills_dir = home.join(".cncoder").join("skills");
+        if user_skills_dir.exists() {
+            println!("【用户级 ~/.cncoder/skills/】");
+            if let Ok(entries) = std::fs::read_dir(&user_skills_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() && path.join("SKILL.md").exists() {
+                        found = true;
+                        println!("  • {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("?"));
+                    }
+                }
+            }
+            println!();
+        }
+    }
+
+    // 列出项目级 Skills
+    let project_skills_dir = project_root.join(".cncoder").join("skills");
+    if project_skills_dir.exists() {
+        println!("【项目级 .cncoder/skills/】");
+        if let Ok(entries) = std::fs::read_dir(&project_skills_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && path.join("SKILL.md").exists() {
+                    found = true;
+                    println!("  • {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("?"));
+                }
+            }
+        }
+        println!();
+    }
+
+    if !found {
+        println!("  （暂无已安装技能）");
+    }
+
+    Ok(())
+}
+
+/// 搜索市场中的技能
+async fn handle_plugin_search(client: &MarketplaceClient, query: &str) -> anyhow::Result<()> {
+    println!("🔍 搜索: {}\n", query);
+
+    let config = MarketplaceConfig::load().await;
+    if config.marketplaces.is_empty() {
+        anyhow::bail!("未配置任何市场源，请先使用 `cncoder plugin marketplace add` 添加");
+    }
+
+    let mut total_found = 0;
+    for source in &config.marketplaces {
+        println!("【市场: {}】", source.name);
+        match client.fetch_manifest(source).await {
+            Ok(manifest) => {
+                let query_lower = query.to_lowercase();
+                let matches: Vec<_> = manifest
+                    .skills
+                    .iter()
+                    .filter(|s| {
+                        s.name.to_lowercase().contains(&query_lower)
+                            || s.description.to_lowercase().contains(&query_lower)
+                            || s.tags.iter().any(|t| t.to_lowercase().contains(&query_lower))
+                    })
+                    .collect();
+
+                if matches.is_empty() {
+                    println!("  （无匹配结果）\n");
+                } else {
+                    for entry in matches {
+                        total_found += 1;
+                        println!("  • {} v{}", entry.name, entry.version);
+                        if !entry.description.is_empty() {
+                            println!("    {}", entry.description);
+                        }
+                        if !entry.tags.is_empty() {
+                            println!("    标签: {}", entry.tags.join(", "));
+                        }
+                        println!("    安装: cncoder plugin install {}@{}\n", entry.name, source.name);
+                    }
+                }
+            }
+            Err(e) => {
+                println!("  ⚠ 拉取清单失败: {}\n", e);
+            }
+        }
+    }
+
+    println!("共找到 {} 个匹配结果", total_found);
+    Ok(())
+}
+
+/// 市场管理
+async fn handle_plugin_marketplace(client: &MarketplaceClient, action: MarketplaceAction) -> anyhow::Result<()> {
+    match action {
+        MarketplaceAction::Add { name, source } => {
+            println!("➕ 添加市场源: {} → {}", name, source);
+            let parsed = MarketplaceClient::parse_source(&name, &source)
+                .map_err(|e| anyhow::anyhow!("解析市场源失败: {}", e))?;
+            let mut config = MarketplaceConfig::load().await;
+            config.add(parsed);
+            config.save().await.map_err(|e| anyhow::anyhow!("保存配置失败: {}", e))?;
+            println!("✓ 市场源已添加: {}", name);
+        }
+        MarketplaceAction::List => {
+            println!("📋 已配置的市场源:\n");
+            let config = MarketplaceConfig::load().await;
+            if config.marketplaces.is_empty() {
+                println!("  （暂无市场源，使用 `cncoder plugin marketplace add` 添加）");
+            } else {
+                for source in &config.marketplaces {
+                    println!("  • {} ({})", source.name, source.source_type);
+                    println!("    源: {}", source.source);
+                    println!("    URL: {}", source.url);
+                    if !source.branch.is_empty() {
+                        println!("    分支: {}", source.branch);
+                    }
+                    println!();
+                }
+            }
+        }
+        MarketplaceAction::Remove { name } => {
+            println!("➖ 移除市场源: {}", name);
+            let mut config = MarketplaceConfig::load().await;
+            if config.remove(&name) {
+                config.save().await.map_err(|e| anyhow::anyhow!("保存配置失败: {}", e))?;
+                println!("✓ 市场源已移除: {}", name);
+            } else {
+                anyhow::bail!("未找到市场源: {}", name);
+            }
+        }
+        MarketplaceAction::Update { name } => {
+            println!("🔄 更新市场清单缓存");
+            let mut config = MarketplaceConfig::load().await;
+            let sources_to_update: Vec<_> = match &name {
+                Some(n) => config.find(n).into_iter().cloned().collect(),
+                None => config.marketplaces.clone(),
+            };
+
+            if sources_to_update.is_empty() {
+                println!("  （无市场源需要更新）");
+            } else {
+                for source in &sources_to_update {
+                    match client.fetch_manifest(source).await {
+                        Ok(manifest) => {
+                            config.touch(&source.name);
+                            println!("✓ {}: {} 个技能", source.name, manifest.skills.len());
+                        }
+                        Err(e) => {
+                            println!("⚠ {}: {}", source.name, e);
+                        }
+                    }
+                }
+                config.save().await.map_err(|e| anyhow::anyhow!("保存配置失败: {}", e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 更新已安装的插件/技能
+async fn handle_plugin_update(
+    _client: &MarketplaceClient,
+    name: Option<String>,
+    _project_root: &std::path::Path,
+) -> anyhow::Result<()> {
+    match name {
+        Some(n) => {
+            println!("🔄 更新技能: {}", n);
+            println!("  （更新功能需要先卸载再重新安装）");
+            println!("  建议执行:");
+            println!("    cncoder plugin uninstall {}", n);
+            println!("    cncoder plugin install {}@<marketplace>", n);
+        }
+        None => {
+            println!("🔄 更新所有技能");
+            println!("  （批量更新功能将在后续版本支持）");
+        }
+    }
+    Ok(())
+}
+
+/// 解析 <skill>@<marketplace> 格式的引用
+///
+/// 返回 (skill_name, marketplace_name)
+/// 如果没有 @，则默认使用 "cncoder_official" 市场
+fn parse_market_ref(input: &str) -> (String, String) {
+    if let Some(idx) = input.find('@') {
+        let skill = input[..idx].to_string();
+        let marketplace = input[idx + 1..].to_string();
+        (skill, marketplace)
+    } else {
+        (input.to_string(), "cncoder_official".to_string())
+    }
 }
 
 /// 处理会话子命令

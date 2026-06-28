@@ -1504,6 +1504,27 @@ impl ToolRegistry {
             })),
         )?;
 
+        // ── Skill 加载工具 ──
+        self.register(
+            Tool::new(
+                "load_skill",
+                "按需加载 Skill 的完整内容（SKILL.md 正文、支持文件列表、脚本列表）。当需要查看某个 Skill 的详细工作流定义时使用。先查看系统提示中的「已启用 Skills」列表了解可用 Skill 名称。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "skill_name": {
+                        "type": "string",
+                        "description": "要加载的 Skill 名称（参见系统提示中的已启用 Skills 列表）"
+                    }
+                },
+                "required": ["skill_name"]
+            })),
+        )?;
+
         tracing::info!("已注册 {} 个内置工具", self.count());
         Ok(())
     }

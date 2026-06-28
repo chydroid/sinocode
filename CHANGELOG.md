@@ -2,6 +2,59 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [0.1.11-alpha] - 2026-06-28
+
+### 技能/插件安装功能对齐 Claude Code（6 项差距闭环）
+
+回头再次检查本项目的技能安装功能，保持与 Claude Code 的技能安装方法基本一致（命令行安装 + 可视化安装 + 搜索方便 + 完全兼容）。本轮对照 Claude Code 官方文档（`/plugin install <name>@<marketplace>`、`plugin.json` 包格式、`~/.claude/plugins/` 目录），识别并闭环 6 项关键差距。
+
+#### 差距 #1：CLI REPL `/plugin` 斜杠命令 + 热加载（`crates/cncoder-cli/src/main.rs`）
+- **新增** `handle_plugin_slash()`：REPL 内支持 `/plugin [list|install|uninstall|search|marketplace|enable|disable|update|info|help]`，无需退出会话
+- **新增** `reload_plugin_runtime()`：安装/卸载后重新创建 `PluginRuntime` 并刷新 `AgentLoop` 的 skills 元数据，实现热加载
+- **新增** `/help` 输出中追加 `/plugin` 帮助行
+- **修复** clippy 警告：`iter_cloned_collect`（`tokens[1..].to_vec()`）、`get_first`（`rest.first()`）
+
+#### 差距 #2：完整 Plugin 包支持（`crates/cncoder-plugins/src/marketplace.rs`）
+- **新增** `PluginManifest` 结构：解析 `.claude-plugin/plugin.json`（name/description/version/author/repository/homepage/license/keywords/dependencies）
+- **新增** `is_plugin_package()` 检测函数：判断目录是否含 `.claude-plugin/plugin.json`
+- **新增** `get_plugin_install_dir()`：user → `~/.cncoder/plugins/<name>/`，project → `<project>/.cncoder/plugins/<name>/`
+- **新增** `InstalledKind`（Plugin/Skill）+ `InstalledEntry` 类型：安装函数返回类型标识
+- **重构** `install_from_git` / `install_from_path` / `install_skill` 签名：接收 `scope + project_root`，根据 plugin.json 检测自动选择安装位置（plugins/ vs skills/）
+- **新增** `install_local_dir()` 统一安装逻辑，删除冗余的 `finalize_install()`
+- **新增** 9 项单元测试
+
+#### 差距 #3：compat.rs 扫描 plugins/ 目录（`crates/cncoder-plugins/src/compat.rs`）
+- **新增** `ClaudeCodePlugin::component_count()` 方法
+- **新增** `load_installed_plugins()`：扫描 `~/.cncoder/plugins/` 和 `~/.claude/plugins/`，对每个子目录调用 `load_plugins_from_dir`，项目级优先于用户级（同名跳过）
+- **集成** 到 `load_all()` 中合并已安装插件包
+
+#### 差距 #4：CLI enable/disable 子命令（`crates/cncoder-cli/src/main.rs`）
+- **新增** `PluginAction::Enable` / `PluginAction::Disable` 枚举变体
+- **新增** `handle_plugin_toggle()` 函数：维护 `~/.cncoder/disabled_plugins.json`（格式 `{"disabled": [...]}`），启用从列表移除、禁用加入列表（去重）
+- **新增** `load_disabled_plugins()` / `save_disabled_plugins()`（compat.rs）：disabled 状态持久化
+- **集成** `load_installed_plugins()` 跳过 disabled 列表中的插件
+
+#### 差距 #5：GUI 市场浏览体验优化（`gui/src/components/PluginManager.tsx`）
+- **改进** 切换到市场标签自动加载全部技能（`useEffect` + 空查询返回全部）
+- **改进** 市场源选择变化时自动刷新搜索结果
+- **改进** 搜索结果按 `name` 字母序排序（`localeCompare` 中文区域）
+- **改进** 搜索结果顶部显示"共 N 个结果"计数
+- **改进** 市场下拉框显示 `source_type` 标识
+- **改进** 搜索按钮允许空查询（留空显示全部），占位符提示更新
+
+#### 其他修复
+- **修复** `gui/src-tauri/Cargo.toml` 缺少 `dirs` 依赖（`find_plugin_dir` 用户级扫描需要）
+- **修复** `gui/src-tauri/src/lib.rs` 两处 `iter().cloned()` 类型不匹配（改为 `into_iter().cloned()`）
+- **修复** `cncoder-cli/src/main.rs` `handle_plugin_update` 中 `iter().cloned()` 类型不匹配
+- **修复** `cncoder-cli/src/main.rs` 移除未使用的 `MarketplaceSource` 导入
+- **修复** `gui/src-tauri/src/lib.rs` 删除 4 个死代码函数（`default_category`/`default_source`/`default_version`/`copy_dir_all`）及对应 serde 属性
+- **修复** `gui/src/components/PluginManager.tsx` 移除未使用的 `installFromGit` 解构
+
+### 验证
+- `cargo clippy --workspace --all-targets -- -D warnings`：0 警告
+- `cargo test --workspace`：1303 项通过，0 失败
+- `npx tsc --noEmit`：0 错误
+
 ## [0.1.10-alpha] - 2026-06-28
 
 ### 集成验证 + 细粒度借鉴 MiMo-Code 四项改进

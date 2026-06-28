@@ -1,0 +1,1204 @@
+// =============================================================================
+// CnCoder Plugins - 市场系统（Marketplace）
+// =============================================================================
+// 借鉴 Claude Code 的插件市场机制：
+// 1. 市场清单：兼容 .claude-plugin/marketplace.json 格式
+// 2. 市场源管理：添加/移除/更新 GitHub 仓库作为市场源
+// 3. 技能安装：从市场源 git clone 并安装到本地目录
+// 4. 配置持久化：~/.cncoder/marketplaces.json
+//
+// 支持的源格式：
+// - "owner/repo" → GitHub 仓库
+// - "https://github.com/owner/repo" → GitHub URL
+// - "/path/to/dir" → 本地路径
+//
+// 安装作用域：
+// - user：~/.cncoder/skills/{name}/
+// - project：.cncoder/skills/{name}/
+// =============================================================================
+
+use crate::error::{PluginError, PluginResult};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use tracing::{info, warn};
+
+// =============================================================================
+// 数据结构
+// =============================================================================
+
+/// 市场清单中的单个技能/插件条目
+///
+/// 兼容 Claude Code 的 .claude-plugin/marketplace.json 中的条目格式。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketplaceSkillEntry {
+    /// 技能/插件名称（唯一标识）
+    pub name: String,
+    /// 简短描述
+    #[serde(default)]
+    pub description: String,
+    /// 版本号
+    #[serde(default = "default_version")]
+    pub version: String,
+    /// 在仓库中的相对路径（如 "skills/my-skill" 或 "plugins/my-plugin"）
+    #[serde(default)]
+    pub path: String,
+    /// 作者
+    #[serde(default)]
+    pub author: Option<String>,
+    /// 分类标签
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// 触发词
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    /// 条目类型（skill / plugin / agent / command）
+    #[serde(default = "default_entry_type")]
+    pub entry_type: String,
+}
+
+fn default_version() -> String {
+    "1.0.0".to_string()
+}
+
+fn default_entry_type() -> String {
+    "skill".to_string()
+}
+
+/// 市场清单（对应 .claude-plugin/marketplace.json）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketplaceManifest {
+    /// 市场名称
+    pub name: String,
+    /// 市场描述
+    #[serde(default)]
+    pub description: String,
+    /// 市场中的技能/插件列表
+    #[serde(default)]
+    pub skills: Vec<MarketplaceSkillEntry>,
+}
+
+/// 插件包清单（对应 .claude-plugin/plugin.json）
+///
+/// 兼容 Claude Code 的插件包元数据格式。一个完整插件包至少包含
+/// `.claude-plugin/plugin.json`，并可携带 commands/agents/skills/hooks/.mcp.json
+/// 等多种组件目录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginManifest {
+    /// 插件唯一标识（小写、允许连字符）
+    pub name: String,
+    /// 简短描述
+    pub description: String,
+    /// 语义化版本号
+    #[serde(default = "default_version")]
+    pub version: String,
+    /// 作者或组织
+    #[serde(default)]
+    pub author: Option<String>,
+    /// 源码仓库 URL
+    #[serde(default)]
+    pub repository: Option<String>,
+    /// 主页 URL
+    #[serde(default)]
+    pub homepage: Option<String>,
+    /// 许可证标识
+    #[serde(default)]
+    pub license: Option<String>,
+    /// 搜索标签
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// 插件依赖（插件名 → 版本约束）
+    #[serde(default)]
+    pub dependencies: std::collections::HashMap<String, String>,
+}
+
+impl PluginManifest {
+    /// 从指定目录的 .claude-plugin/plugin.json 加载清单
+    ///
+    /// 若文件不存在或解析失败，返回 None。
+    pub fn load_from_dir(dir: &Path) -> Option<Self> {
+        let path = dir.join(".claude-plugin").join("plugin.json");
+        if !path.exists() {
+            return None;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(content) => serde_json::from_str(&content).ok(),
+            Err(e) => {
+                warn!("读取 plugin.json 失败 {:?}: {}", path, e);
+                None
+            }
+        }
+    }
+}
+
+/// 已注册的市场源
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketplaceSource {
+    /// 市场名称（用户自定义或默认）
+    pub name: String,
+    /// 源类型：github / git / local
+    pub source_type: String,
+    /// 原始源字符串（如 "owner/repo" 或 URL 或本地路径）
+    pub source: String,
+    /// 克隆/拉取 URL
+    pub url: String,
+    /// 默认分支
+    #[serde(default = "default_branch")]
+    pub branch: String,
+    /// 添加时间（ISO 8601）
+    pub added_at: String,
+    /// 最后更新时间
+    pub last_updated: String,
+}
+
+fn default_branch() -> String {
+    "main".to_string()
+}
+
+impl MarketplaceSource {
+    /// 创建 Claude Code 官方市场源
+    pub fn claude_official() -> Self {
+        let now = Utc::now().to_rfc3339();
+        Self {
+            name: "claude-official".to_string(),
+            source_type: "github".to_string(),
+            source: "anthropics/claude-plugins-official".to_string(),
+            url: "https://github.com/anthropics/claude-plugins-official".to_string(),
+            branch: "main".to_string(),
+            added_at: now.clone(),
+            last_updated: now,
+        }
+    }
+
+    /// 创建 CnCoder 自建市场源
+    pub fn cncoder_official() -> Self {
+        let now = Utc::now().to_rfc3339();
+        Self {
+            name: "cncoder-official".to_string(),
+            source_type: "github".to_string(),
+            source: "cncoder-community/cncoder-skills-official".to_string(),
+            url: "https://github.com/cncoder-community/cncoder-skills-official".to_string(),
+            branch: "main".to_string(),
+            added_at: now.clone(),
+            last_updated: now,
+        }
+    }
+}
+
+/// 市场配置文件（~/.cncoder/marketplaces.json）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MarketplaceConfig {
+    /// 已注册的市场源列表
+    #[serde(default)]
+    pub marketplaces: Vec<MarketplaceSource>,
+}
+
+impl MarketplaceConfig {
+    /// 默认配置路径: ~/.cncoder/marketplaces.json
+    pub fn default_path() -> PluginResult<PathBuf> {
+        let home = dirs::home_dir()
+            .ok_or_else(|| PluginError::Other("无法获取用户主目录".to_string()))?;
+        Ok(home.join(".cncoder").join("marketplaces.json"))
+    }
+
+    /// 加载配置，如果不存在则用默认市场初始化
+    pub async fn load() -> Self {
+        let path = match Self::default_path() {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("获取市场配置路径失败: {}", e);
+                return Self::with_defaults();
+            }
+        };
+
+        match tokio::fs::read_to_string(&path).await {
+            Ok(content) => {
+                serde_json::from_str(&content).unwrap_or_else(|e| {
+                    warn!("解析市场配置失败，使用默认配置: {}", e);
+                    Self::with_defaults()
+                })
+            }
+            Err(_) => {
+                // 文件不存在，用默认配置初始化
+                let config = Self::with_defaults();
+                if let Err(e) = config.save().await {
+                    warn!("保存默认市场配置失败: {}", e);
+                }
+                config
+            }
+        }
+    }
+
+    /// 保存配置到默认路径
+    pub async fn save(&self) -> PluginResult<()> {
+        let path = Self::default_path()?;
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let content = serde_json::to_string_pretty(self)?;
+        tokio::fs::write(&path, content).await?;
+        Ok(())
+    }
+
+    /// 使用默认市场源创建配置
+    pub fn with_defaults() -> Self {
+        Self {
+            marketplaces: vec![
+                MarketplaceSource::claude_official(),
+                MarketplaceSource::cncoder_official(),
+            ],
+        }
+    }
+
+    /// 添加市场源
+    pub fn add(&mut self, source: MarketplaceSource) {
+        // 如果同名市场已存在，更新它
+        if let Some(existing) = self
+            .marketplaces
+            .iter_mut()
+            .find(|m| m.name == source.name)
+        {
+            *existing = source;
+        } else {
+            self.marketplaces.push(source);
+        }
+    }
+
+    /// 移除市场源
+    pub fn remove(&mut self, name: &str) -> bool {
+        let initial_len = self.marketplaces.len();
+        self.marketplaces.retain(|m| m.name != name);
+        self.marketplaces.len() < initial_len
+    }
+
+    /// 查找市场源
+    pub fn find(&self, name: &str) -> Option<&MarketplaceSource> {
+        self.marketplaces.iter().find(|m| m.name == name)
+    }
+
+    /// 更新市场源的最后更新时间
+    pub fn touch(&mut self, name: &str) {
+        if let Some(source) = self.marketplaces.iter_mut().find(|m| m.name == name) {
+            source.last_updated = Utc::now().to_rfc3339();
+        }
+    }
+}
+
+// =============================================================================
+// 安装结果类型
+// =============================================================================
+
+/// 已安装条目类型
+///
+/// 区分完整插件包与独立技能，便于调用方给出准确提示和后续加载。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstalledKind {
+    /// 完整 Claude Code 插件包（含 .claude-plugin/plugin.json）
+    Plugin,
+    /// 独立技能（仅含 SKILL.md）
+    Skill,
+}
+
+/// 安装结果
+#[derive(Debug, Clone)]
+pub struct InstalledEntry {
+    /// 安装的名称（优先取 plugin.json 的 name，回退目录名）
+    pub name: String,
+    /// 安装类型
+    pub kind: InstalledKind,
+    /// 实际安装目录
+    pub path: PathBuf,
+}
+
+// =============================================================================
+// 市场客户端
+// =============================================================================
+
+/// 市场客户端
+///
+/// 提供市场清单拉取和技能安装功能。
+pub struct MarketplaceClient {
+    http: reqwest::Client,
+}
+
+impl Default for MarketplaceClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MarketplaceClient {
+    /// 创建市场客户端
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .user_agent("cncoder-marketplace/0.1.10")
+            .build()
+            .unwrap_or_default();
+        Self { http }
+    }
+
+    /// 解析源字符串为 MarketplaceSource
+    ///
+    /// 支持格式：
+    /// - "owner/repo" → GitHub 源
+    /// - "https://github.com/owner/repo" → GitHub 源
+    /// - "https://gitlab.com/owner/repo" → Git 源
+    /// - "/path/to/dir" → 本地源
+    pub fn parse_source(name: &str, source: &str) -> PluginResult<MarketplaceSource> {
+        let now = Utc::now().to_rfc3339();
+        let trimmed = source.trim();
+
+        // 本地路径
+        if trimmed.starts_with('/') || trimmed.starts_with('.') || Path::new(trimmed).is_absolute()
+        {
+            return Ok(MarketplaceSource {
+                name: name.to_string(),
+                source_type: "local".to_string(),
+                source: trimmed.to_string(),
+                url: trimmed.to_string(),
+                branch: String::new(),
+                added_at: now.clone(),
+                last_updated: now,
+            });
+        }
+
+        // GitHub URL
+        if trimmed.starts_with("https://github.com/") {
+            let url = trimmed.trim_end_matches(".git").to_string();
+            let source_str = url
+                .strip_prefix("https://github.com/")
+                .unwrap_or(trimmed)
+                .to_string();
+            return Ok(MarketplaceSource {
+                name: name.to_string(),
+                source_type: "github".to_string(),
+                source: source_str,
+                url,
+                branch: "main".to_string(),
+                added_at: now.clone(),
+                last_updated: now,
+            });
+        }
+
+        // 其他 Git URL
+        if trimmed.starts_with("https://") || trimmed.starts_with("git@") {
+            return Ok(MarketplaceSource {
+                name: name.to_string(),
+                source_type: "git".to_string(),
+                source: trimmed.to_string(),
+                url: trimmed.to_string(),
+                branch: "main".to_string(),
+                added_at: now.clone(),
+                last_updated: now,
+            });
+        }
+
+        // owner/repo 格式（GitHub 简写）
+        if trimmed.matches('/').count() == 1 && !trimmed.contains(' ') {
+            return Ok(MarketplaceSource {
+                name: name.to_string(),
+                source_type: "github".to_string(),
+                source: trimmed.to_string(),
+                url: format!("https://github.com/{}", trimmed),
+                branch: "main".to_string(),
+                added_at: now.clone(),
+                last_updated: now,
+            });
+        }
+
+        Err(PluginError::Other(format!(
+            "无法解析市场源: {}（支持 owner/repo、GitHub URL、本地路径）",
+            source
+        )))
+    }
+
+    /// 从市场源拉取清单
+    ///
+    /// 对于 GitHub 源：从 raw.githubusercontent.com 拉取 .claude-plugin/marketplace.json
+    /// 对于 Git 源：git clone 后读取文件
+    /// 对于本地源：直接读取文件
+    pub async fn fetch_manifest(
+        &self,
+        source: &MarketplaceSource,
+    ) -> PluginResult<MarketplaceManifest> {
+        match source.source_type.as_str() {
+            "github" => self.fetch_manifest_github(source).await,
+            "git" => self.fetch_manifest_git(source).await,
+            "local" => self.fetch_manifest_local(source).await,
+            other => Err(PluginError::Other(format!(
+                "不支持的市场源类型: {}",
+                other
+            ))),
+        }
+    }
+
+    /// 从 GitHub 拉取清单
+    async fn fetch_manifest_github(
+        &self,
+        source: &MarketplaceSource,
+    ) -> PluginResult<MarketplaceManifest> {
+        let url = format!(
+            "https://raw.githubusercontent.com/{}/{}/.claude-plugin/marketplace.json",
+            source.source, source.branch
+        );
+
+        info!("从 GitHub 拉取市场清单: {}", url);
+
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| PluginError::Other(format!("获取市场清单失败: {}", e)))?;
+
+        if !resp.status().is_success() {
+            // 尝试备用路径：marketplace.json（不带 .claude-plugin 前缀）
+            let alt_url = format!(
+                "https://raw.githubusercontent.com/{}/{}/marketplace.json",
+                source.source, source.branch
+            );
+            let alt_resp = self.http.get(&alt_url).send().await.map_err(|e| {
+                PluginError::Other(format!("获取市场清单失败: {}", e))
+            })?;
+
+            if !alt_resp.status().is_success() {
+                return Err(PluginError::Other(format!(
+                    "市场清单不存在（HTTP {}）：{}",
+                    resp.status(),
+                    source.name
+                )));
+            }
+
+            return alt_resp
+                .json::<MarketplaceManifest>()
+                .await
+                .map_err(|e| PluginError::Other(format!("解析市场清单失败: {}", e)));
+        }
+
+        resp.json::<MarketplaceManifest>()
+            .await
+            .map_err(|e| PluginError::Other(format!("解析市场清单失败: {}", e)))
+    }
+
+    /// 从 Git 仓库拉取清单
+    async fn fetch_manifest_git(
+        &self,
+        source: &MarketplaceSource,
+    ) -> PluginResult<MarketplaceManifest> {
+        let tmp = tempfile::tempdir()?;
+        let output = tokio::process::Command::new("git")
+            .args([
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                &source.branch,
+                &source.url,
+            ])
+            .arg(tmp.path())
+            .output()
+            .await
+            .map_err(|e| PluginError::Other(format!("git clone 失败: {}", e)))?;
+
+        if !output.status.success() {
+            return Err(PluginError::Other(format!(
+                "git clone 失败: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+
+        // 优先读取 .claude-plugin/marketplace.json
+        let manifest_path = tmp.path().join(".claude-plugin").join("marketplace.json");
+        let path = if manifest_path.exists() {
+            manifest_path
+        } else {
+            let alt_path = tmp.path().join("marketplace.json");
+            if alt_path.exists() {
+                alt_path
+            } else {
+                return Err(PluginError::Other(format!(
+                    "市场清单不存在: {}",
+                    source.name
+                )));
+            }
+        };
+
+        let content = tokio::fs::read_to_string(&path).await?;
+        serde_json::from_str(&content)
+            .map_err(|e| PluginError::Other(format!("解析市场清单失败: {}", e)))
+    }
+
+    /// 从本地路径读取清单
+    async fn fetch_manifest_local(
+        &self,
+        source: &MarketplaceSource,
+    ) -> PluginResult<MarketplaceManifest> {
+        let manifest_path = Path::new(&source.source).join(".claude-plugin").join("marketplace.json");
+        let path = if manifest_path.exists() {
+            manifest_path
+        } else {
+            let alt_path = Path::new(&source.source).join("marketplace.json");
+            if alt_path.exists() {
+                alt_path
+            } else {
+                return Err(PluginError::Other(format!(
+                    "本地市场清单不存在: {}",
+                    source.source
+                )));
+            }
+        };
+
+        let content = tokio::fs::read_to_string(&path).await?;
+        serde_json::from_str(&content)
+            .map_err(|e| PluginError::Other(format!("解析市场清单失败: {}", e)))
+    }
+
+    /// 从市场安装技能/插件
+    ///
+    /// 策略：根据 source 类型拉取源 → 定位 entry.path 子目录 →
+    /// 检测 `.claude-plugin/plugin.json` 决定安装类型与目标目录：
+    /// - 完整插件包 → 复制到 `plugins/<name>/`
+    /// - 独立技能 → 复制到 `skills/<name>/`
+    ///
+    /// 作用域由 `scope` 决定（user / project），项目级时需提供 project_root。
+    pub async fn install_skill(
+        &self,
+        source: &MarketplaceSource,
+        entry: &MarketplaceSkillEntry,
+        scope: &str,
+        project_root: Option<&Path>,
+    ) -> PluginResult<InstalledEntry> {
+        info!("安装: {} (来自市场 {})", entry.name, source.name);
+
+        match source.source_type.as_str() {
+            "local" => {
+                let src_dir = if entry.path.is_empty() {
+                    Path::new(&source.source).to_path_buf()
+                } else {
+                    Path::new(&source.source).join(&entry.path)
+                };
+                if !src_dir.exists() {
+                    return Err(PluginError::Other(format!(
+                        "源目录不存在: {}",
+                        src_dir.display()
+                    )));
+                }
+                self.install_local_dir(&src_dir, &entry.name, scope, project_root)
+                    .await
+            }
+            _ => {
+                let tmp = tempfile::tempdir()?;
+                let output = tokio::process::Command::new("git")
+                    .args([
+                        "clone",
+                        "--depth",
+                        "1",
+                        "--branch",
+                        &source.branch,
+                        &source.url,
+                    ])
+                    .arg(tmp.path())
+                    .output()
+                    .await
+                    .map_err(|e| PluginError::Other(format!("git clone 失败: {}", e)))?;
+                if !output.status.success() {
+                    return Err(PluginError::Other(format!(
+                        "git clone 失败: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )));
+                }
+
+                let src_dir = if entry.path.is_empty() {
+                    let fallback = tmp.path().join("skills").join(&entry.name);
+                    if fallback.exists() {
+                        fallback
+                    } else {
+                        tmp.path().to_path_buf()
+                    }
+                } else {
+                    tmp.path().join(&entry.path)
+                };
+                if !src_dir.exists() {
+                    return Err(PluginError::Other(format!(
+                        "技能/插件目录在仓库中不存在: {}",
+                        entry.path
+                    )));
+                }
+                self.install_local_dir(&src_dir, &entry.name, scope, project_root)
+                    .await
+            }
+        }
+    }
+
+    /// 从 Git URL 直接安装技能/插件
+    ///
+    /// git clone → 检测根目录是否为完整插件包 →
+    /// - 是：复制根目录到 `plugins/<name>/`
+    /// - 否：查找 SKILL.md 所在目录复制到 `skills/<name>/`
+    pub async fn install_from_git(
+        &self,
+        git_url: &str,
+        scope: &str,
+        project_root: Option<&Path>,
+    ) -> PluginResult<InstalledEntry> {
+        info!("从 Git URL 安装: {}", git_url);
+
+        let tmp = tempfile::tempdir()?;
+        let output = tokio::process::Command::new("git")
+            .args(["clone", "--depth", "1", git_url])
+            .arg(tmp.path())
+            .output()
+            .await
+            .map_err(|e| PluginError::Other(format!("git clone 失败: {}", e)))?;
+        if !output.status.success() {
+            return Err(PluginError::Other(format!(
+                "git clone 失败: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+
+        // 优先检测：根目录是否为完整插件包
+        if is_plugin_package(tmp.path()) {
+            let manifest = PluginManifest::load_from_dir(tmp.path());
+            let name = manifest
+                .as_ref()
+                .map(|m| m.name.clone())
+                .or_else(|| {
+                    git_url
+                        .trim_end_matches('/')
+                        .trim_end_matches(".git")
+                        .rsplit('/')
+                        .next()
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+            let dest = get_plugin_install_dir(scope, &name, project_root)?;
+            if dest.exists() {
+                return Err(PluginError::Other(format!(
+                    "目标目录已存在: {}（请先卸载）",
+                    dest.display()
+                )));
+            }
+            copy_dir_recursive(tmp.path(), &dest).await?;
+            info!("Git 插件包安装成功: {} → {}", name, dest.display());
+            return Ok(InstalledEntry {
+                name,
+                kind: InstalledKind::Plugin,
+                path: dest,
+            });
+        }
+
+        // 回退：查找 SKILL.md
+        let skill_dir = find_skill_dir(tmp.path())?;
+        let skill_name = skill_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let dest = get_install_dir(scope, &skill_name, project_root)?;
+        if dest.exists() {
+            return Err(PluginError::Other(format!(
+                "目标目录已存在: {}（请先卸载）",
+                dest.display()
+            )));
+        }
+        copy_dir_recursive(&skill_dir, &dest).await?;
+        info!("Git 技能安装成功: {} → {}", skill_name, dest.display());
+        Ok(InstalledEntry {
+            name: skill_name,
+            kind: InstalledKind::Skill,
+            path: dest,
+        })
+    }
+
+    /// 从本地路径安装技能/插件
+    ///
+    /// 检测源目录是否含 `.claude-plugin/plugin.json` 决定安装类型，
+    /// 自动选择 `plugins/<name>/` 或 `skills/<name>/` 作为目标。
+    pub async fn install_from_path(
+        &self,
+        src_path: &Path,
+        scope: &str,
+        project_root: Option<&Path>,
+    ) -> PluginResult<InstalledEntry> {
+        if !src_path.exists() || !src_path.is_dir() {
+            return Err(PluginError::Other(format!(
+                "源目录不存在或不是目录: {}",
+                src_path.display()
+            )));
+        }
+        let fallback_name = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        self.install_local_dir(src_path, &fallback_name, scope, project_root)
+            .await
+    }
+
+    /// 统一的本地目录安装逻辑
+    ///
+    /// 检测 src_dir 是否为完整插件包，决定目标目录并复制。
+    async fn install_local_dir(
+        &self,
+        src_dir: &Path,
+        fallback_name: &str,
+        scope: &str,
+        project_root: Option<&Path>,
+    ) -> PluginResult<InstalledEntry> {
+        let (dest, kind, name) = if is_plugin_package(src_dir) {
+            let manifest = PluginManifest::load_from_dir(src_dir);
+            let name = manifest
+                .as_ref()
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| fallback_name.to_string());
+            let dest = get_plugin_install_dir(scope, &name, project_root)?;
+            (dest, InstalledKind::Plugin, name)
+        } else {
+            let dest = get_install_dir(scope, fallback_name, project_root)?;
+            (dest, InstalledKind::Skill, fallback_name.to_string())
+        };
+
+        if dest.exists() {
+            return Err(PluginError::Other(format!(
+                "目标目录已存在: {}（请先卸载）",
+                dest.display()
+            )));
+        }
+        copy_dir_recursive(src_dir, &dest).await?;
+        match kind {
+            InstalledKind::Plugin => {
+                info!("插件包安装成功: {} → {}", name, dest.display());
+            }
+            InstalledKind::Skill => {
+                info!("技能安装成功: {} → {}", name, dest.display());
+            }
+        }
+        Ok(InstalledEntry {
+            name,
+            kind,
+            path: dest,
+        })
+    }
+
+    /// 检查系统是否安装了 git
+    pub fn check_git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+}
+
+// =============================================================================
+// 辅助函数
+// =============================================================================
+
+/// 递归复制目录
+async fn copy_dir_recursive(src: &Path, dest: &Path) -> PluginResult<()> {
+    tokio::fs::create_dir_all(dest).await?;
+
+    let mut entries = tokio::fs::read_dir(src).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let src_path = entry.path();
+        let dest_path = dest.join(entry.file_name());
+
+        let file_type = entry.file_type().await?;
+        if file_type.is_dir() {
+            // 跳过 .git 目录
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            Box::pin(copy_dir_recursive(&src_path, &dest_path)).await?;
+        } else if file_type.is_file() {
+            tokio::fs::copy(&src_path, &dest_path).await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// 在目录树中查找包含 SKILL.md 的目录
+fn find_skill_dir(root: &Path) -> PluginResult<PathBuf> {
+    // 优先查找根目录
+    let root_skill = root.join("SKILL.md");
+    if root_skill.exists() {
+        return Ok(root.to_path_buf());
+    }
+
+    // 查找 skills/ 子目录
+    let skills_dir = root.join("skills");
+    if skills_dir.exists() && skills_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&skills_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && path.join("SKILL.md").exists() {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+
+    // 递归查找（最多 3 层）
+    find_skill_dir_recursive(root, 0)
+}
+
+fn find_skill_dir_recursive(dir: &Path, depth: usize) -> PluginResult<PathBuf> {
+    if depth > 3 {
+        return Err(PluginError::Other(
+            "递归查找 SKILL.md 超过最大深度".to_string(),
+        ));
+    }
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                // 跳过 .git 目录
+                if entry.file_name() == ".git" {
+                    continue;
+                }
+                if path.join("SKILL.md").exists() {
+                    return Ok(path);
+                }
+                if let Ok(found) = find_skill_dir_recursive(&path, depth + 1) {
+                    return Ok(found);
+                }
+            }
+        }
+    }
+
+    Err(PluginError::Other(format!(
+        "未找到 SKILL.md: {}",
+        dir.display()
+    )))
+}
+
+/// 根据作用域获取技能安装目录
+///
+/// - "user" → ~/.cncoder/skills/{name}/
+/// - "project" → {project_root}/.cncoder/skills/{name}/
+pub fn get_install_dir(scope: &str, skill_name: &str, project_root: Option<&Path>) -> PluginResult<PathBuf> {
+    match scope {
+        "user" => {
+            let home = dirs::home_dir()
+                .ok_or_else(|| PluginError::Other("无法获取用户主目录".to_string()))?;
+            Ok(home.join(".cncoder").join("skills").join(skill_name))
+        }
+        "project" => {
+            let root = project_root
+                .ok_or_else(|| PluginError::Other("项目根目录未指定".to_string()))?;
+            Ok(root.join(".cncoder").join("skills").join(skill_name))
+        }
+        other => Err(PluginError::Other(format!(
+            "无效的作用域: {}（支持 user / project）",
+            other
+        ))),
+    }
+}
+
+/// 根据作用域获取插件包安装目录
+///
+/// 完整插件包（含 .claude-plugin/plugin.json）安装到此目录，
+/// 与 skills/ 平级，便于 compat 层扫描加载其中的 commands/agents/skills/hooks。
+///
+/// - "user" → ~/.cncoder/plugins/{name}/
+/// - "project" → {project_root}/.cncoder/plugins/{name}/
+pub fn get_plugin_install_dir(
+    scope: &str,
+    plugin_name: &str,
+    project_root: Option<&Path>,
+) -> PluginResult<PathBuf> {
+    match scope {
+        "user" => {
+            let home = dirs::home_dir()
+                .ok_or_else(|| PluginError::Other("无法获取用户主目录".to_string()))?;
+            Ok(home.join(".cncoder").join("plugins").join(plugin_name))
+        }
+        "project" => {
+            let root = project_root
+                .ok_or_else(|| PluginError::Other("项目根目录未指定".to_string()))?;
+            Ok(root.join(".cncoder").join("plugins").join(plugin_name))
+        }
+        other => Err(PluginError::Other(format!(
+            "无效的作用域: {}（支持 user / project）",
+            other
+        ))),
+    }
+}
+
+/// 判断目录是否为完整 Claude Code 插件包
+///
+/// 判据：目录下存在 `.claude-plugin/plugin.json` 文件。
+/// 纯 SKILL.md 目录（独立技能）返回 false。
+pub fn is_plugin_package(dir: &Path) -> bool {
+    dir.join(".claude-plugin").join("plugin.json").exists()
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_source_github_shorthand() {
+        let source = MarketplaceClient::parse_source("test", "owner/repo").unwrap();
+        assert_eq!(source.source_type, "github");
+        assert_eq!(source.source, "owner/repo");
+        assert_eq!(source.url, "https://github.com/owner/repo");
+        assert_eq!(source.branch, "main");
+    }
+
+    #[test]
+    fn test_parse_source_github_url() {
+        let source =
+            MarketplaceClient::parse_source("test", "https://github.com/owner/repo").unwrap();
+        assert_eq!(source.source_type, "github");
+        assert_eq!(source.source, "owner/repo");
+        assert_eq!(source.url, "https://github.com/owner/repo");
+    }
+
+    #[test]
+    fn test_parse_source_github_url_with_git_suffix() {
+        let source =
+            MarketplaceClient::parse_source("test", "https://github.com/owner/repo.git").unwrap();
+        assert_eq!(source.url, "https://github.com/owner/repo");
+    }
+
+    #[test]
+    fn test_parse_source_other_git_url() {
+        let source =
+            MarketplaceClient::parse_source("test", "https://gitlab.com/owner/repo").unwrap();
+        assert_eq!(source.source_type, "git");
+        assert_eq!(source.url, "https://gitlab.com/owner/repo");
+    }
+
+    #[test]
+    fn test_parse_source_local_path() {
+        let source = MarketplaceClient::parse_source("test", "/path/to/dir").unwrap();
+        assert_eq!(source.source_type, "local");
+        assert_eq!(source.source, "/path/to/dir");
+    }
+
+    #[test]
+    fn test_parse_source_local_relative() {
+        let source = MarketplaceClient::parse_source("test", "./skills/my-skill").unwrap();
+        assert_eq!(source.source_type, "local");
+    }
+
+    #[test]
+    fn test_parse_source_invalid() {
+        let result = MarketplaceClient::parse_source("test", "not a valid source");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_default_marketplace_sources() {
+        let claude = MarketplaceSource::claude_official();
+        assert_eq!(claude.name, "claude-official");
+        assert_eq!(claude.source, "anthropics/claude-plugins-official");
+
+        let cncoder = MarketplaceSource::cncoder_official();
+        assert_eq!(cncoder.name, "cncoder-official");
+        assert_eq!(cncoder.source, "cncoder-community/cncoder-skills-official");
+    }
+
+    #[test]
+    fn test_marketplace_config_with_defaults() {
+        let config = MarketplaceConfig::with_defaults();
+        assert_eq!(config.marketplaces.len(), 2);
+        assert_eq!(config.marketplaces[0].name, "claude-official");
+        assert_eq!(config.marketplaces[1].name, "cncoder-official");
+    }
+
+    #[test]
+    fn test_marketplace_config_add_remove() {
+        let mut config = MarketplaceConfig::default();
+        let source = MarketplaceSource::claude_official();
+        config.add(source);
+        assert_eq!(config.marketplaces.len(), 1);
+
+        // 添加同名市场应更新
+        let mut updated = MarketplaceSource::claude_official();
+        updated.branch = "dev".to_string();
+        config.add(updated);
+        assert_eq!(config.marketplaces.len(), 1);
+        assert_eq!(config.marketplaces[0].branch, "dev");
+
+        // 移除
+        assert!(config.remove("claude-official"));
+        assert_eq!(config.marketplaces.len(), 0);
+        assert!(!config.remove("nonexistent"));
+    }
+
+    #[test]
+    fn test_marketplace_config_find() {
+        let config = MarketplaceConfig::with_defaults();
+        assert!(config.find("claude-official").is_some());
+        assert!(config.find("cncoder-official").is_some());
+        assert!(config.find("nonexistent").is_none());
+    }
+
+    #[test]
+    fn test_get_install_dir_user() {
+        let dir = get_install_dir("user", "my-skill", None).unwrap();
+        assert!(dir.to_string_lossy().contains(".cncoder"));
+        assert!(dir.to_string_lossy().contains("skills"));
+        assert!(dir.to_string_lossy().contains("my-skill"));
+    }
+
+    #[test]
+    fn test_get_install_dir_project() {
+        let project_root = Path::new("/tmp/project");
+        let dir = get_install_dir("project", "my-skill", Some(project_root)).unwrap();
+        assert_eq!(dir, Path::new("/tmp/project/.cncoder/skills/my-skill"));
+    }
+
+    #[test]
+    fn test_get_install_dir_invalid_scope() {
+        let result = get_install_dir("invalid", "my-skill", None);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_marketplace_manifest_deserialize() {
+        let json = r#"{
+            "name": "test-market",
+            "description": "Test marketplace",
+            "skills": [
+                {
+                    "name": "my-skill",
+                    "description": "A test skill",
+                    "version": "2.0.0",
+                    "path": "skills/my-skill",
+                    "tags": ["test"],
+                    "triggers": ["test"]
+                }
+            ]
+        }"#;
+
+        let manifest: MarketplaceManifest = serde_json::from_str(json).unwrap();
+        assert_eq!(manifest.name, "test-market");
+        assert_eq!(manifest.skills.len(), 1);
+        assert_eq!(manifest.skills[0].name, "my-skill");
+        assert_eq!(manifest.skills[0].version, "2.0.0");
+        assert_eq!(manifest.skills[0].entry_type, "skill");
+    }
+
+    #[test]
+    fn test_marketplace_manifest_minimal() {
+        let json = r#"{"name": "minimal"}"#;
+        let manifest: MarketplaceManifest = serde_json::from_str(json).unwrap();
+        assert_eq!(manifest.name, "minimal");
+        assert_eq!(manifest.skills.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_marketplace_config_save_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("marketplaces.json");
+        let config = MarketplaceConfig::with_defaults();
+        let content = serde_json::to_string_pretty(&config).unwrap();
+        tokio::fs::write(&config_path, &content).await.unwrap();
+
+        let loaded: MarketplaceConfig =
+            serde_json::from_str(&tokio::fs::read_to_string(&config_path).await.unwrap())
+                .unwrap();
+        assert_eq!(loaded.marketplaces.len(), 2);
+    }
+
+    #[test]
+    fn test_plugin_manifest_deserialize_full() {
+        let json = r#"{
+            "name": "my-plugin",
+            "description": "A test plugin",
+            "version": "2.1.0",
+            "author": "tester",
+            "repository": "https://github.com/tester/my-plugin",
+            "keywords": ["test", "demo"],
+            "dependencies": { "other-plugin": "^1.0.0" }
+        }"#;
+        let manifest: PluginManifest = serde_json::from_str(json).unwrap();
+        assert_eq!(manifest.name, "my-plugin");
+        assert_eq!(manifest.version, "2.1.0");
+        assert_eq!(manifest.author.as_deref(), Some("tester"));
+        assert_eq!(manifest.keywords.len(), 2);
+        assert_eq!(manifest.dependencies.len(), 1);
+    }
+
+    #[test]
+    fn test_plugin_manifest_minimal() {
+        let json = r#"{"name": "minimal", "description": "just a name"}"#;
+        let manifest: PluginManifest = serde_json::from_str(json).unwrap();
+        assert_eq!(manifest.name, "minimal");
+        assert_eq!(manifest.version, "1.0.0");
+        assert!(manifest.author.is_none());
+        assert!(manifest.keywords.is_empty());
+    }
+
+    #[test]
+    fn test_plugin_manifest_load_from_dir_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin_dir = tmp.path();
+        let claude_plugin_dir = plugin_dir.join(".claude-plugin");
+        std::fs::create_dir_all(&claude_plugin_dir).unwrap();
+        let json = r#"{"name": "dir-plugin", "description": "from dir", "version": "0.2.0"}"#;
+        std::fs::write(claude_plugin_dir.join("plugin.json"), json).unwrap();
+
+        let manifest = PluginManifest::load_from_dir(plugin_dir).unwrap();
+        assert_eq!(manifest.name, "dir-plugin");
+        assert_eq!(manifest.version, "0.2.0");
+    }
+
+    #[test]
+    fn test_plugin_manifest_load_from_dir_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(PluginManifest::load_from_dir(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn test_is_plugin_package_true() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_plugin_dir = tmp.path().join(".claude-plugin");
+        std::fs::create_dir_all(&claude_plugin_dir).unwrap();
+        std::fs::write(claude_plugin_dir.join("plugin.json"), "{}").unwrap();
+        assert!(is_plugin_package(tmp.path()));
+    }
+
+    #[test]
+    fn test_is_plugin_package_false_skill_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("SKILL.md"), "# skill").unwrap();
+        assert!(!is_plugin_package(tmp.path()));
+    }
+
+    #[test]
+    fn test_get_plugin_install_dir_user() {
+        let dir = get_plugin_install_dir("user", "my-plugin", None).unwrap();
+        let s = dir.to_string_lossy();
+        assert!(s.contains(".cncoder"));
+        assert!(s.contains("plugins"));
+        assert!(s.contains("my-plugin"));
+    }
+
+    #[test]
+    fn test_get_plugin_install_dir_project() {
+        let project_root = Path::new("/tmp/project");
+        let dir = get_plugin_install_dir("project", "my-plugin", Some(project_root)).unwrap();
+        assert_eq!(
+            dir,
+            Path::new("/tmp/project/.cncoder/plugins/my-plugin")
+        );
+    }
+
+    #[test]
+    fn test_get_plugin_install_dir_invalid_scope() {
+        let result = get_plugin_install_dir("invalid", "my-plugin", None);
+        assert!(result.is_err());
+    }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-plugins"
-version = "0.1.10-alpha"
+version = "0.1.11-alpha"
 edition = "2021"
 description = "CnCoder 插件系统：Skills、Hooks、Subagents、Slash Commands 管理"
 authors = ["CnCoder Team"]
@@ -27,6 +27,15 @@ tracing = { workspace = true }
 # 目录路径
 dirs = { workspace = true }
 
+# HTTP 客户端（市场系统）
+reqwest = { workspace = true }
+
+# 时间（市场配置时间戳）
+chrono = { workspace = true }
+
+# 临时目录（市场安装）
+tempfile = { workspace = true }
+
 # 内部依赖
 cncoder-tools = { workspace = true }
 cncoder-sandbox = { workspace = true }
@@ -34,4 +43,3 @@ cncoder-sandbox = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 pretty_assertions = { workspace = true }
-tempfile = { workspace = true }

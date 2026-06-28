@@ -16,7 +16,7 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use cncoder_core::{CnCoderConfig, SessionStore};
 use cncoder_models::router::ModelRouter;
-use cncoder_plugins::runtime::PluginRuntime;
+use cncoder_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
 use cncoder_sandbox::config::SandboxConfig;
 use cncoder_sandbox::guard::SandboxGuard;
 use cncoder_tools::executor::ToolExecutor;
@@ -113,7 +113,18 @@ async fn main() -> anyhow::Result<()> {
             ModelRouter::new()
         });
 
-    // ── 初始化工具执行器 ──
+    // ── 初始化插件运行时（需在 ToolContext 之前创建，以便注入 skill_loader） ──
+    let plugin_runtime = match PluginRuntime::new(std::path::PathBuf::from(&project_root)).await {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            tracing::warn!("插件运行时初始化失败: {}，使用空插件", e);
+            PluginRuntime::empty(std::path::PathBuf::from(&project_root))
+        }
+    };
+    let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
+    tracing::info!("插件运行时已初始化");
+
+    // ── 初始化工具执行器（注入 skill_loader 使 load_skill 工具和 skill:// URI 可用） ──
     let registry = Arc::new(ToolRegistry::default());
     let tool_context = ToolContext {
         working_dir: project_root.clone(),
@@ -125,7 +136,7 @@ async fn main() -> anyhow::Result<()> {
         os_sandbox_config: None,
         checkpoint_callback: None,
         edit_transaction_callback: None,
-        skill_loader: None,
+        skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime.clone()))),
         output_callback: None,
         allowed_commands: if config.general.allowed_commands.is_empty() {
             None
@@ -138,16 +149,6 @@ async fn main() -> anyhow::Result<()> {
     };
     let executor = Arc::new(ToolExecutor::new(registry, tool_context));
     tracing::info!("工具执行器已初始化");
-
-    // ── 初始化插件运行时 ──
-    let plugin_runtime = match PluginRuntime::new(std::path::PathBuf::from(&project_root)).await {
-        Ok(runtime) => runtime,
-        Err(e) => {
-            tracing::warn!("插件运行时初始化失败: {}，使用空插件", e);
-            PluginRuntime::empty(std::path::PathBuf::from(&project_root))
-        }
-    };
-    tracing::info!("插件运行时已初始化");
 
     // ── 初始化沙箱守卫 ──
     let sandbox_config = SandboxConfig {
@@ -170,7 +171,7 @@ async fn main() -> anyhow::Result<()> {
         session_store: Arc::new(session_store),
         router: Arc::new(RwLock::new(router)),
         executor,
-        plugin_runtime: Arc::new(RwLock::new(plugin_runtime)),
+        plugin_runtime,
         sandbox_guard: Arc::new(RwLock::new(sandbox_guard)),
         server_api_key: server_api_key.clone(),
         running_tasks: Arc::new(RwLock::new(HashMap::new())),

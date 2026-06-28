@@ -801,6 +801,41 @@ impl SkillLoader for PluginRuntime {
     }
 }
 
+/// PluginRuntime 的 SkillLoader 包装器
+///
+/// 包装 `Arc<RwLock<PluginRuntime>>`，使其可作为 `Arc<dyn SkillLoader>` 注入 ToolContext。
+/// 使用 `try_read()` 避免在 tokio 异步上下文中阻塞；如果运行时正在重载（写锁），
+/// 返回空列表或错误。
+pub struct PluginRuntimeSkillLoader {
+    runtime: Arc<RwLock<PluginRuntime>>,
+}
+
+impl PluginRuntimeSkillLoader {
+    /// 创建包装器
+    pub fn new(runtime: Arc<RwLock<PluginRuntime>>) -> Self {
+        Self { runtime }
+    }
+}
+
+impl SkillLoader for PluginRuntimeSkillLoader {
+    fn list_skill_metadata(&self) -> Vec<SkillMetadataInfo> {
+        match self.runtime.try_read() {
+            Ok(guard) => SkillLoader::list_skill_metadata(&*guard),
+            Err(_) => {
+                warn!("PluginRuntime 正在重载，返回空 Skills 列表");
+                Vec::new()
+            }
+        }
+    }
+
+    fn load_skill_content(&self, skill_name: &str) -> Result<SkillLoadedContent, String> {
+        match self.runtime.try_read() {
+            Ok(guard) => SkillLoader::load_skill_content(&*guard, skill_name),
+            Err(_) => Err("插件运行时正在重新加载，请稍后重试".to_string()),
+        }
+    }
+}
+
 // =============================================================================
 // 单元测试
 // =============================================================================

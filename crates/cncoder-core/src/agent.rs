@@ -1990,6 +1990,18 @@ impl AgentLoop {
         self.project_root = root;
     }
 
+    /// 注入 Skills 元数据到系统提示
+    ///
+    /// 由外部调用方（GUI/CLI/Server）在创建 AgentLoop 后调用，
+    /// 将已加载 Skills 的元数据摘要注入到 PromptBuilder。
+    /// 这是因为 cncoder-core 不依赖 cncoder-plugins（依赖方向相反），
+    /// 需要通过 setter 注入。
+    pub fn set_skills_metadata(&mut self, metadata: String) {
+        if let Err(e) = self.context.builder_mut().add_skills_metadata(metadata) {
+            warn!("注入 Skills 元数据失败: {}", e);
+        }
+    }
+
     /// 获取项目根目录
     pub fn project_root(&self) -> &PathBuf {
         &self.project_root

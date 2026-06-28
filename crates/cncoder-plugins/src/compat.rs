@@ -72,6 +72,16 @@ impl ClaudeCodePlugin {
             self.mcp_servers.entry(key).or_insert(value);
         }
     }
+
+    /// 统计插件包包含的组件总数
+    pub fn component_count(&self) -> usize {
+        self.rules.len()
+            + self.skills.len()
+            + self.hooks.len()
+            + self.commands.len()
+            + self.subagents.len()
+            + self.mcp_servers.len()
+    }
 }
 
 /// Claude Code 设置文件
@@ -755,7 +765,154 @@ impl PluginCompatLayer {
             }
         }
 
+        // 加载全局 Skills（~/.cncoder/skills/ 和 ~/.claude/skills/），项目级同名 Skill 覆盖全局
+        let global_skills = self.load_global_skills().await?;
+        if !global_skills.is_empty() {
+            let project_skill_names: std::collections::HashSet<&str> =
+                result.skills.iter().map(|s| s.metadata.name.as_str()).collect();
+            let mut merged = global_skills;
+            merged.retain(|s| !project_skill_names.contains(s.metadata.name.as_str()));
+            if !merged.is_empty() {
+                debug!("合并 {} 个全局 Skills（项目级覆盖同名）", merged.len());
+                result.skills.extend(merged);
+            }
+        }
+
+        // 加载已安装的完整插件包（~/.cncoder/plugins/、~/.claude/plugins/、
+        // <project>/.cncoder/plugins/、<project>/.claude/plugins/）
+        // 每个插件包子目录视为独立插件，其中的 commands/agents/skills/hooks 被加载。
+        let installed_plugins = self.load_installed_plugins().await?;
+        for plugin in installed_plugins {
+            debug!("合并已安装插件包: {} 个组件", plugin.component_count());
+            result.merge(plugin);
+        }
+
         Ok(result)
+    }
+
+    /// 加载已安装的完整插件包
+    ///
+    /// 扫描以下目录中的每个子目录（每个子目录是一个完整插件包，含
+    /// `.claude-plugin/plugin.json` 及 commands/agents/skills/hooks 等组件）：
+    /// - 用户级：`~/.cncoder/plugins/`、`~/.claude/plugins/`
+    /// - 项目级：`<project>/.cncoder/plugins/`、`<project>/.claude/plugins/`
+    ///
+    /// 项目级同名插件包覆盖用户级。被 disabled 的插件包会被跳过
+    /// （disabled 列表来自 `~/.cncoder/disabled_plugins.json`）。
+    async fn load_installed_plugins(&self) -> PluginResult<Vec<ClaudeCodePlugin>> {
+        let disabled = load_disabled_plugins().await;
+        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut plugins = Vec::new();
+
+        // 项目级优先加载（后续同名覆盖）
+        let project_bases = [
+            self.project_root.join(".cncoder").join("plugins"),
+            self.project_root.join(".claude").join("plugins"),
+        ];
+        let user_bases = if let Some(home) = dirs::home_dir() {
+            vec![
+                home.join(".cncoder").join("plugins"),
+                home.join(".claude").join("plugins"),
+            ]
+        } else {
+            Vec::new()
+        };
+
+        // 项目级优先加载，用户级同名插件包跳过
+        for base in project_bases.iter().chain(user_bases.iter()) {
+            if !base.exists() {
+                continue;
+            }
+            let mut entries = match tokio::fs::read_dir(base).await {
+                Ok(e) => e,
+                Err(e) => {
+                    warn!("读取插件包目录失败 {:?}: {}", base, e);
+                    continue;
+                }
+            };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = match path.file_name().and_then(|n| n.to_str()) {
+                    Some(n) => n.to_string(),
+                    None => continue,
+                };
+                if disabled.contains(&name) {
+                    debug!("跳过已禁用的插件包: {}", name);
+                    continue;
+                }
+                if !seen_names.insert(name.clone()) {
+                    debug!("跳过同名插件包（项目级优先）: {}", name);
+                    continue;
+                }
+                // 仅加载含 .claude-plugin/plugin.json 的目录
+                if !crate::marketplace::is_plugin_package(&path) {
+                    continue;
+                }
+                match self.load_plugins_from_dir(&path).await {
+                    Ok(plugin) => plugins.push(plugin),
+                    Err(e) => {
+                        warn!("加载插件包 {:?} 失败: {}", path, e);
+                    }
+                }
+            }
+        }
+
+        if !plugins.is_empty() {
+            debug!("已加载 {} 个完整插件包", plugins.len());
+        }
+        Ok(plugins)
+    }
+
+    /// 加载全局 Skills（~/.cncoder/skills/ 和 ~/.claude/skills/）
+    ///
+    /// 全局 Skills 对所有项目生效，项目级同名 Skills 会覆盖全局 Skills。
+    async fn load_global_skills(&self) -> PluginResult<Vec<Skill>> {
+        let home_dir = match dirs::home_dir() {
+            Some(dir) => dir,
+            None => {
+                debug!("无法获取用户主目录，跳过全局 Skills 加载");
+                return Ok(Vec::new());
+            }
+        };
+
+        let mut all_skills = Vec::new();
+        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        // 先加载 ~/.cncoder/skills/，再加载 ~/.claude/skills/（前者优先）
+        for dir_name in &[".cncoder", ".claude"] {
+            let global_skills_dir = home_dir.join(dir_name).join("skills");
+            if !global_skills_dir.exists() {
+                continue;
+            }
+
+            let mut entries = match tokio::fs::read_dir(&global_skills_dir).await {
+                Ok(entries) => entries,
+                Err(e) => {
+                    warn!("读取全局 Skills 目录失败 {:?}: {}", global_skills_dir, e);
+                    continue;
+                }
+            };
+
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(skill) = self.load_single_skill(&path).await {
+                        if seen_names.insert(skill.metadata.name.clone()) {
+                            all_skills.push(skill);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !all_skills.is_empty() {
+            debug!("已加载 {} 个全局 Skills", all_skills.len());
+        }
+
+        Ok(all_skills)
     }
 
     /// 加载全局 Hooks（~/.cncoder/hooks/hooks.json）
@@ -797,6 +954,55 @@ impl PluginCompatLayer {
         debug!("加载 {} 个全局 Hooks", hooks.len());
         Ok(hooks)
     }
+}
+
+// =============================================================================
+// 插件启用/禁用状态持久化
+// =============================================================================
+
+/// disabled_plugins.json 的默认路径：~/.cncoder/disabled_plugins.json
+fn disabled_plugins_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".cncoder").join("disabled_plugins.json"))
+}
+
+/// 加载被禁用的插件名列表
+///
+/// 文件格式：`{"disabled": ["plugin-a", "plugin-b"]}`
+/// 文件不存在时返回空 Vec（视为全部启用）。
+pub async fn load_disabled_plugins() -> Vec<String> {
+    let path = match disabled_plugins_path() {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+    match tokio::fs::read_to_string(&path).await {
+        Ok(content) => {
+            #[derive(serde::Deserialize)]
+            struct DisabledFile {
+                #[serde(default)]
+                disabled: Vec<String>,
+            }
+            serde_json::from_str::<DisabledFile>(&content)
+                .map(|f| f.disabled)
+                .unwrap_or_else(|e| {
+                    warn!("解析 disabled_plugins.json 失败: {}", e);
+                    Vec::new()
+                })
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 保存被禁用的插件名列表
+pub async fn save_disabled_plugins(disabled: &[String]) -> PluginResult<()> {
+    let path = disabled_plugins_path()
+        .ok_or_else(|| PluginError::Other("无法获取用户主目录".to_string()))?;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let json = serde_json::json!({ "disabled": disabled });
+    let content = serde_json::to_string_pretty(&json)?;
+    tokio::fs::write(&path, content).await?;
+    Ok(())
 }
 
 #[cfg(test)]
