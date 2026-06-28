@@ -248,14 +248,6 @@ struct PluginInfo {
     version: String,
 }
 
-/// 插件状态持久化数据
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PluginState {
-    /// 禁用的插件名称列表
-    #[serde(default)]
-    disabled: Vec<String>,
-}
-
 /// 仪表盘统计
 #[derive(Serialize)]
 struct DashboardStats {
@@ -2260,13 +2252,6 @@ async fn get_project_root(state: &AppState) -> String {
         .unwrap_or_else(|| ".".to_string())
 }
 
-/// 插件状态文件路径
-fn plugin_state_path(project_root: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(project_root)
-        .join(".cncoder")
-        .join("plugin_state.json")
-}
-
 /// 插件配置目录
 fn plugin_configs_dir(project_root: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(project_root)
@@ -2278,33 +2263,6 @@ fn plugin_configs_dir(project_root: &str) -> std::path::PathBuf {
 fn plugin_config_path(project_root: &str, name: &str) -> std::path::PathBuf {
     let safe_name = name.replace(['/', '\\'], "_");
     plugin_configs_dir(project_root).join(format!("{safe_name}.json"))
-}
-
-/// 加载插件状态
-async fn load_plugin_state(project_root: &str) -> Result<PluginState, String> {
-    let path = plugin_state_path(project_root);
-    if !path.exists() {
-        return Ok(PluginState::default());
-    }
-    let content = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(|e| format!("读取插件状态失败: {e}"))?;
-    serde_json::from_str(&content).map_err(|e| format!("解析插件状态失败: {e}"))
-}
-
-/// 保存插件状态
-async fn save_plugin_state(project_root: &str, plugin_state: &PluginState) -> Result<(), String> {
-    let path = plugin_state_path(project_root);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("创建插件状态目录失败: {e}"))?;
-    }
-    let content =
-        serde_json::to_string_pretty(plugin_state).map_err(|e| format!("序列化插件状态失败: {e}"))?;
-    tokio::fs::write(&path, content)
-        .await
-        .map_err(|e| format!("写入插件状态失败: {e}"))
 }
 
 /// 重新加载插件运行时
@@ -2372,8 +2330,7 @@ async fn find_plugin_dir(project_root: &str, name: &str) -> Option<std::path::Pa
 async fn list_plugins(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<PluginInfo>, String> {
-    let project_root = get_project_root(&state).await;
-    let disabled = load_plugin_state(&project_root).await?.disabled;
+    let disabled = cncoder_plugins::compat::load_disabled_plugins().await;
     let disabled_set: std::collections::HashSet<String> =
         disabled.into_iter().collect();
 
@@ -2526,24 +2483,25 @@ async fn search_skills(
 
 /// 切换插件启用状态
 ///
-/// 将插件名称加入或移出 `.cncoder/plugin_state.json` 的 disabled 列表，
-/// 并重新加载插件运行时使变更生效。
+/// 将插件名称加入或移出 `~/.cncoder/disabled_plugins.json` 的 disabled 列表，
+/// 并重新加载插件运行时使变更生效。与 CLI 的 enable/disable 共享同一持久化。
 #[tauri::command]
 async fn toggle_plugin(
     state: tauri::State<'_, Arc<AppState>>,
     name: String,
     enabled: bool,
 ) -> Result<(), String> {
-    let project_root = get_project_root(&state).await;
-    let mut plugin_state = load_plugin_state(&project_root).await?;
+    let mut disabled = cncoder_plugins::compat::load_disabled_plugins().await;
 
     if enabled {
-        plugin_state.disabled.retain(|n| n != &name);
-    } else if !plugin_state.disabled.contains(&name) {
-        plugin_state.disabled.push(name.clone());
+        disabled.retain(|n| n != &name);
+    } else if !disabled.contains(&name) {
+        disabled.push(name.clone());
     }
 
-    save_plugin_state(&project_root, &plugin_state).await?;
+    cncoder_plugins::compat::save_disabled_plugins(&disabled)
+        .await
+        .map_err(|e| format!("保存禁用状态失败: {e}"))?;
     reload_plugin_runtime(&state).await?;
     tracing::info!("插件 {} 已 {}", name, if enabled { "启用" } else { "禁用" });
     Ok(())

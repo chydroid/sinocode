@@ -4352,16 +4352,28 @@ fn handle_plugin_uninstall(
     project_root: &std::path::Path,
 ) -> anyhow::Result<()> {
     println!("🗑️  卸载: {} (作用域: {})", name, scope);
-    let install_dir = cncoder_plugins::marketplace::get_install_dir(scope, name, Some(project_root))
+
+    // 优先检查 plugins/ 目录（完整插件包），再检查 skills/ 目录（独立技能）
+    let plugin_dir = cncoder_plugins::marketplace::get_plugin_install_dir(scope, name, Some(project_root))
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let skill_dir = cncoder_plugins::marketplace::get_install_dir(scope, name, Some(project_root))
         .map_err(|e| anyhow::anyhow!("{}", e))?;
 
-    if !install_dir.exists() {
-        anyhow::bail!("技能目录不存在: {}", install_dir.display());
-    }
+    let (install_dir, kind_label) = if plugin_dir.exists() {
+        (plugin_dir, "插件包")
+    } else if skill_dir.exists() {
+        (skill_dir, "技能")
+    } else {
+        anyhow::bail!(
+            "未找到 {} 在 {} 作用域的安装目录（已检查 plugins/ 和 skills/）",
+            name,
+            scope
+        );
+    };
 
     std::fs::remove_dir_all(&install_dir)
         .map_err(|e| anyhow::anyhow!("删除目录失败: {}", e))?;
-    println!("✓ 卸载成功: {}", install_dir.display());
+    println!("✓ {}卸载成功: {}", kind_label, install_dir.display());
     Ok(())
 }
 
@@ -4370,6 +4382,60 @@ fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Result<()> {
     println!("📋 已安装插件/技能:\n");
 
     let mut found = false;
+
+    // 列出用户级插件包（~/.cncoder/plugins/）
+    if let Some(home) = dirs::home_dir() {
+        let user_plugins_dir = home.join(".cncoder").join("plugins");
+        if user_plugins_dir.exists() {
+            let mut plugin_count = 0;
+            if let Ok(entries) = std::fs::read_dir(&user_plugins_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() && cncoder_plugins::is_plugin_package(&path) {
+                        if !found {
+                            println!("【用户级 ~/.cncoder/plugins/】");
+                        }
+                        found = true;
+                        plugin_count += 1;
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                        let version = cncoder_plugins::PluginManifest::load_from_dir(&path)
+                            .map(|m| format!(" v{}", m.version))
+                            .unwrap_or_default();
+                        println!("  • [插件包] {}{}", name, version);
+                    }
+                }
+            }
+            if plugin_count > 0 {
+                println!();
+            }
+        }
+    }
+
+    // 列出项目级插件包（.cncoder/plugins/）
+    let project_plugins_dir = project_root.join(".cncoder").join("plugins");
+    if project_plugins_dir.exists() {
+        let mut plugin_count = 0;
+        if let Ok(entries) = std::fs::read_dir(&project_plugins_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && cncoder_plugins::is_plugin_package(&path) {
+                    if plugin_count == 0 {
+                        println!("【项目级 .cncoder/plugins/】");
+                    }
+                    found = true;
+                    plugin_count += 1;
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                    let version = cncoder_plugins::PluginManifest::load_from_dir(&path)
+                        .map(|m| format!(" v{}", m.version))
+                        .unwrap_or_default();
+                    println!("  • [插件包] {}{}", name, version);
+                }
+            }
+        }
+        if plugin_count > 0 {
+            println!();
+        }
+    }
 
     // 列出用户级 Skills
     if let Some(home) = dirs::home_dir() {
@@ -4381,7 +4447,7 @@ fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Result<()> {
                     let path = entry.path();
                     if path.is_dir() && path.join("SKILL.md").exists() {
                         found = true;
-                        println!("  • {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("?"));
+                        println!("  • [技能] {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("?"));
                     }
                 }
             }
@@ -4398,7 +4464,7 @@ fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Result<()> {
                 let path = entry.path();
                 if path.is_dir() && path.join("SKILL.md").exists() {
                     found = true;
-                    println!("  • {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("?"));
+                    println!("  • [技能] {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("?"));
                 }
             }
         }
@@ -4406,7 +4472,7 @@ fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Result<()> {
     }
 
     if !found {
-        println!("  （暂无已安装技能）");
+        println!("  （暂无已安装插件/技能）");
     }
 
     Ok(())
@@ -4532,38 +4598,129 @@ async fn handle_plugin_marketplace(client: &MarketplaceClient, action: Marketpla
 }
 
 /// 更新已安装的插件/技能
+///
+/// 在所有已配置的市场源中搜索同名条目，找到后卸载旧版本并重新安装最新版本。
+/// 若无法在任何市场找到，提示用户手动指定来源。
 async fn handle_plugin_update(
-    _client: &MarketplaceClient,
+    client: &MarketplaceClient,
     name: Option<String>,
-    _project_root: &std::path::Path,
+    project_root: &std::path::Path,
 ) -> anyhow::Result<()> {
-    match name {
-        Some(n) => {
-            println!("🔄 更新技能: {}", n);
-            println!("  （更新功能需要先卸载再重新安装）");
-            println!("  建议执行:");
-            println!("    cncoder plugin uninstall {}", n);
-            println!("    cncoder plugin install {}@<marketplace>", n);
-        }
+    let config = MarketplaceConfig::load().await;
+    if config.marketplaces.is_empty() {
+        anyhow::bail!("未配置任何市场源，无法更新");
+    }
+
+    let names_to_update: Vec<String> = match &name {
+        Some(n) => vec![n.clone()],
         None => {
-            println!("🔄 更新所有技能");
-            println!("  （批量更新功能将在后续版本支持）");
+            // 收集所有已安装的插件包和技能名
+            let mut names = Vec::new();
+            for scope in &["user", "project"] {
+                for kind_dir in &["plugins", "skills"] {
+                    let base = if *scope == "user" {
+                        dirs::home_dir().map(|h| h.join(".cncoder"))
+                    } else {
+                        Some(project_root.join(".cncoder"))
+                    };
+                    if let Some(base) = base {
+                        let dir = base.join(kind_dir);
+                        if dir.exists() {
+                            if let Ok(entries) = std::fs::read_dir(&dir) {
+                                for entry in entries.flatten() {
+                                    if entry.path().is_dir() {
+                                        if let Some(n) = entry.file_name().to_str() {
+                                            names.push(n.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if names.is_empty() {
+                println!("  （暂无已安装的插件/技能可更新）");
+                return Ok(());
+            }
+            names
+        }
+    };
+
+    for target_name in &names_to_update {
+        println!("🔄 更新: {}", target_name);
+
+        // 在所有市场源中搜索同名条目
+        let mut found_entry: Option<(cncoder_plugins::MarketplaceSource, cncoder_plugins::MarketplaceSkillEntry)> = None;
+        for source in &config.marketplaces {
+            match client.fetch_manifest(source).await {
+                Ok(manifest) => {
+                    if let Some(entry) = manifest.skills.iter().find(|s| s.name == *target_name) {
+                        found_entry = Some((source.clone(), entry.clone()));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    println!("  ⚠ 无法从市场 {} 拉取清单: {}", source.name, e);
+                }
+            }
+        }
+
+        let (source, entry) = match found_entry {
+            Some(found) => found,
+            None => {
+                println!("  ⚠ 未在任何市场源中找到 {}，无法自动更新", target_name);
+                println!("    请手动卸载后用 /plugin install <name>@<marketplace> 重新安装");
+                continue;
+            }
+        };
+
+        // 卸载旧版本（尝试 user 和 project 作用域）
+        let uninstalled = handle_plugin_uninstall(target_name, "user", project_root).is_ok()
+            || handle_plugin_uninstall(target_name, "project", project_root).is_ok();
+
+        if !uninstalled {
+            println!("  ⚠ 旧版本卸载失败，跳过更新");
+            continue;
+        }
+
+        // 重新安装最新版本
+        match client
+            .install_skill(&source, &entry, "user", Some(project_root))
+            .await
+        {
+            Ok(installed) => {
+                let kind_label = match installed.kind {
+                    cncoder_plugins::InstalledKind::Plugin => "插件包",
+                    cncoder_plugins::InstalledKind::Skill => "技能",
+                };
+                println!(
+                    "  ✓ {}已更新: {} → {}",
+                    kind_label,
+                    installed.name,
+                    installed.path.display()
+                );
+            }
+            Err(e) => {
+                println!("  ⚠ 重新安装失败: {}", e);
+            }
         }
     }
+
     Ok(())
 }
 
 /// 解析 <skill>@<marketplace> 格式的引用
 ///
 /// 返回 (skill_name, marketplace_name)
-/// 如果没有 @，则默认使用 "cncoder_official" 市场
+/// 如果没有 @，则默认使用 "cncoder-official" 市场
 fn parse_market_ref(input: &str) -> (String, String) {
     if let Some(idx) = input.find('@') {
         let skill = input[..idx].to_string();
         let marketplace = input[idx + 1..].to_string();
         (skill, marketplace)
     } else {
-        (input.to_string(), "cncoder_official".to_string())
+        (input.to_string(), "cncoder-official".to_string())
     }
 }
 
