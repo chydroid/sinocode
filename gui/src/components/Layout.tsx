@@ -352,6 +352,7 @@ export default function Layout() {
         maxIterations={maxIterations}
         terminalOpen={terminalOpen}
         onToggleTerminal={handleToggleTerminal}
+        planMode={config?.plan_mode ?? false}
       />
 
       {/* 文件搜索面板 */}

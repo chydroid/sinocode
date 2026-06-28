@@ -19,6 +19,7 @@
 // =============================================================================
 
 use crate::error::CoreResult;
+use crate::token_counter::TokenCounter;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::types::{ChatMessage, MessageContent};
 use serde::{Deserialize, Serialize};
@@ -523,61 +524,13 @@ impl TokenBudget {
 
     /// 估算文本的 Token 数量
     ///
-    /// 基于 tiktoken 的经验值进行更精确的估算：
-    /// - ASCII 代码: ~3.5 字符/token
-    /// - CJK 字符: ~1.5 字符/token
-    /// - 其他 Unicode: ~2 字符/token
+    /// 已弃用，请使用 [`crate::token_counter::TokenCounter::count_tokens`] 代替。
     ///
-    /// 加 15% 安全余量（宁可多估不可少估）
+    /// 内部委托给 `TokenCounter::count_tokens`，保持向后兼容。
+    #[deprecated(note = "使用 token_counter::TokenCounter::count_tokens 代替")]
     pub fn estimate_tokens(text: &str) -> usize {
-        if text.is_empty() {
-            return 0;
-        }
-
-        let mut ascii_count = 0usize;
-        let mut cjk_count = 0usize;
-        let mut other_count = 0usize;
-
-        for ch in text.chars() {
-            if ch.is_ascii() {
-                ascii_count += 1;
-            } else if is_cjk_char(ch) {
-                cjk_count += 1;
-            } else {
-                other_count += 1;
-            }
-        }
-
-        // 基于 tiktoken 的经验值：
-        // ASCII 代码: ~3.5 字符/token
-        // CJK: ~1.5 字符/token
-        // 其他 Unicode: ~2 字符/token
-        let ascii_tokens = (ascii_count as f64 / 3.5).ceil() as usize;
-        let cjk_tokens = (cjk_count as f64 / 1.5).ceil() as usize;
-        let other_tokens = (other_count as f64 / 2.0).ceil() as usize;
-
-        let total = ascii_tokens + cjk_tokens + other_tokens;
-
-        // 加 15% 安全余量（宁可多估不可少估）
-        total + (total / 7)
+        TokenCounter::count_tokens(text)
     }
-}
-
-/// 判断字符是否为 CJK（中日韩）字符
-fn is_cjk_char(ch: char) -> bool {
-    matches!(ch,
-        '\u{4E00}'..='\u{9FFF}' |   // CJK Unified Ideographs
-        '\u{3400}'..='\u{4DBF}' |   // CJK Unified Ideographs Extension A
-        '\u{20000}'..='\u{2A6DF}' | // CJK Unified Ideographs Extension B
-        '\u{2A700}'..='\u{2B73F}' | // CJK Unified Ideographs Extension C
-        '\u{2B740}'..='\u{2B81F}' | // CJK Unified Ideographs Extension D
-        '\u{F900}'..='\u{FAFF}' |   // CJK Compatibility Ideographs
-        '\u{2F800}'..='\u{2FA1F}' | // CJK Compatibility Ideographs Supplement
-        '\u{3000}'..='\u{303F}' |   // CJK Symbols and Punctuation
-        '\u{3040}'..='\u{309F}' |   // Hiragana
-        '\u{30A0}'..='\u{30FF}' |   // Katakana
-        '\u{AC00}'..='\u{D7AF}'     // Hangul Syllables
-    )
 }
 
 // =============================================================================
@@ -898,7 +851,7 @@ impl PromptBuilder {
     /// 系统 Prompt 定义 Agent 的角色、能力边界、安全约束。
     /// 这是最高优先级的消息，始终位于 Prompt 最前端。
     pub fn add_system_prompt(&mut self, content: String) -> CoreResult<()> {
-        let tokens = TokenBudget::estimate_tokens(&content);
+        let tokens = TokenCounter::count_tokens(&content);
         if tokens > self.budget.system_prompt {
             warn!(
                 "系统 Prompt 超出预算: {} > {} tokens",
@@ -918,7 +871,7 @@ impl PromptBuilder {
 
     /// 添加沙箱配置
     pub fn add_sandbox_config(&mut self, content: String) -> CoreResult<()> {
-        let tokens = TokenBudget::estimate_tokens(&content);
+        let tokens = TokenCounter::count_tokens(&content);
         self.budget.used += tokens;
         self.sandbox_config = content;
         self.messages.push(PromptMessage {
@@ -932,7 +885,7 @@ impl PromptBuilder {
 
     /// 添加开发者指令
     pub fn add_developer_instructions(&mut self, content: String) -> CoreResult<()> {
-        let tokens = TokenBudget::estimate_tokens(&content);
+        let tokens = TokenCounter::count_tokens(&content);
         self.budget.used += tokens;
         self.developer_instructions = content;
         self.messages.push(PromptMessage {
@@ -946,7 +899,7 @@ impl PromptBuilder {
 
     /// 添加项目指令（CNCODER.md / CLAUDE.md）
     pub fn add_project_instructions(&mut self, content: String) -> CoreResult<()> {
-        let tokens = TokenBudget::estimate_tokens(&content);
+        let tokens = TokenCounter::count_tokens(&content);
         if tokens > self.budget.project_instructions {
             warn!(
                 "项目指令建议控制在 {} tokens 以内，当前: {} tokens",
@@ -969,7 +922,7 @@ impl PromptBuilder {
     /// 目录级指令按路径从 Git 根目录到 cwd 逐层覆盖，
     /// 越接近 cwd 的指令优先级越高。
     pub fn add_directory_instructions(&mut self, content: String, _depth: usize) -> CoreResult<()> {
-        let tokens = TokenBudget::estimate_tokens(&content);
+        let tokens = TokenCounter::count_tokens(&content);
         self.budget.used += tokens;
         // 使用占位目录名，实际调用时可扩展
         self.directory_instructions.push((".".to_string(), content.clone()));
@@ -987,7 +940,7 @@ impl PromptBuilder {
     /// 仅注入 Skills 的描述符和索引，不包含完整内容。
     /// 完整内容由模型按需加载（渐进式披露）。
     pub fn add_skills_metadata(&mut self, content: String) -> CoreResult<()> {
-        let tokens = TokenBudget::estimate_tokens(&content);
+        let tokens = TokenCounter::count_tokens(&content);
         self.budget.used += tokens;
         self.skills_metadata = content;
         self.messages.push(PromptMessage {
@@ -1001,7 +954,7 @@ impl PromptBuilder {
 
     /// 添加活跃规则
     pub fn add_rules(&mut self, content: String) -> CoreResult<()> {
-        let tokens = TokenBudget::estimate_tokens(&content);
+        let tokens = TokenCounter::count_tokens(&content);
         self.budget.used += tokens;
         self.active_rules.push(content.clone());
         self.messages.push(PromptMessage {
@@ -1015,7 +968,7 @@ impl PromptBuilder {
 
     /// 添加对话历史
     pub fn add_conversation(&mut self, content: String) -> CoreResult<()> {
-        let tokens = TokenBudget::estimate_tokens(&content);
+        let tokens = TokenCounter::count_tokens(&content);
         self.budget.used += tokens;
         self.messages.push(PromptMessage {
             role: "user".to_string(),
@@ -1028,7 +981,7 @@ impl PromptBuilder {
 
     /// 添加用户消息
     pub fn add_user_message(&mut self, content: String) -> CoreResult<()> {
-        let tokens = TokenBudget::estimate_tokens(&content);
+        let tokens = TokenCounter::count_tokens(&content);
         self.budget.used += tokens;
         self.messages.push(PromptMessage {
             role: "user".to_string(),
@@ -1042,7 +995,7 @@ impl PromptBuilder {
     /// 添加工具结果
     pub fn add_tool_result(&mut self, content: String) -> CoreResult<()> {
         // 工具结果可能很大，需要截断
-        let truncated = if TokenBudget::estimate_tokens(&content) > self.budget.tool_results {
+        let truncated = if TokenCounter::count_tokens(&content) > self.budget.tool_results {
             warn!("工具结果过大，进行截断");
             // 使用 saturating_mul 防止 tool_results * 4 溢出
             let max_chars = self.budget.tool_results.saturating_mul(4);
@@ -1056,7 +1009,7 @@ impl PromptBuilder {
         } else {
             content
         };
-        let tokens = TokenBudget::estimate_tokens(&truncated);
+        let tokens = TokenCounter::count_tokens(&truncated);
         self.budget.used += tokens;
         self.messages.push(PromptMessage {
             role: "user".to_string(),
@@ -1069,7 +1022,7 @@ impl PromptBuilder {
 
     /// 添加模型响应
     pub fn add_assistant_message(&mut self, content: String) -> CoreResult<()> {
-        let tokens = TokenBudget::estimate_tokens(&content);
+        let tokens = TokenCounter::count_tokens(&content);
         self.budget.used += tokens;
         self.messages.push(PromptMessage {
             role: "assistant".to_string(),
@@ -1292,7 +1245,7 @@ impl ContextManager {
         self.builder.budget.used = 0;
         for msg in messages {
             let text = msg.content.as_text();
-            let tokens = TokenBudget::estimate_tokens(&text);
+            let tokens = TokenCounter::count_tokens(&text);
             // 每条消息额外计入角色标记和分隔符的开销（约 4 token）
             self.builder.budget.used += tokens + 4;
         }
@@ -1637,7 +1590,7 @@ impl ContextManager {
     /// 估算消息列表的总 Token 数
     fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
         let all_content: String = messages.iter().map(|m| m.content.as_text()).collect();
-        TokenBudget::estimate_tokens(&all_content)
+        TokenCounter::count_tokens(&all_content)
     }
 
     /// 第 1 层压缩：限制每条工具结果的大小
@@ -1850,7 +1803,7 @@ impl ContextManager {
                 | MessageSource::Directory
                 | MessageSource::Skills
                 | MessageSource::Rules => {
-                    total += TokenBudget::estimate_tokens(&msg.content);
+                    total += TokenCounter::count_tokens(&msg.content);
                 }
                 _ => {}
             }
@@ -1875,7 +1828,7 @@ impl ContextManager {
                 | MessageSource::User
                 | MessageSource::ToolResult
                 | MessageSource::Assistant => {
-                    total += TokenBudget::estimate_tokens(&msg.content);
+                    total += TokenCounter::count_tokens(&msg.content);
                 }
                 _ => {}
             }
@@ -1928,7 +1881,7 @@ impl ContextManager {
 
         // 添加压缩后的摘要作为系统消息
         if let Some(ref summary) = self.compacted_summary {
-            let summary_tokens = TokenBudget::estimate_tokens(summary);
+            let summary_tokens = TokenCounter::count_tokens(summary);
             self.builder.budget.used += summary_tokens;
             self.builder.messages.push(PromptMessage {
                 role: "system".to_string(),
@@ -1941,7 +1894,7 @@ impl ContextManager {
         // 保留最近的消息
         let recent_count = compressed.len().min(4);
         for msg in compressed.iter().rev().take(recent_count).rev() {
-            let tokens = TokenBudget::estimate_tokens(&msg.content.as_text());
+            let tokens = TokenCounter::count_tokens(&msg.content.as_text());
             self.builder.budget.used += tokens;
             let source = match msg.role.as_str() {
                 "system" => MessageSource::System,
@@ -2092,13 +2045,13 @@ impl ContextManager {
 
                     // 恢复系统消息
                     for msg in &system_messages {
-                        let tokens = TokenBudget::estimate_tokens(&msg.content);
+                        let tokens = TokenCounter::count_tokens(&msg.content);
                         self.builder.budget.used += tokens;
                         self.builder.messages.push(msg.clone());
                     }
 
                     // 插入摘要
-                    let summary_tokens = TokenBudget::estimate_tokens(&summary);
+                    let summary_tokens = TokenCounter::count_tokens(&summary);
                     self.builder.budget.used += summary_tokens;
                     self.builder.messages.push(PromptMessage {
                         role: "system".to_string(),
@@ -2109,7 +2062,7 @@ impl ContextManager {
 
                     // 追加最近消息
                     for msg in &recent {
-                        let tokens = TokenBudget::estimate_tokens(&msg.content);
+                        let tokens = TokenCounter::count_tokens(&msg.content);
                         self.builder.budget.used += tokens;
                         self.builder.messages.push(msg.clone());
                     }
@@ -2148,7 +2101,7 @@ impl ContextManager {
                 self.builder.messages.clear();
                 self.builder.budget.used = 0;
                 for msg in &compressed {
-                    let tokens = TokenBudget::estimate_tokens(&msg.content.as_text());
+                    let tokens = TokenCounter::count_tokens(&msg.content.as_text());
                     self.builder.budget.used += tokens;
                     let source = match msg.role.as_str() {
                         "system" => MessageSource::System,
@@ -2360,7 +2313,7 @@ mod tests {
     #[test]
     fn test_token_estimation() {
         let text = "Hello, 你好！这是一个测试。";
-        let tokens = TokenBudget::estimate_tokens(text);
+        let tokens = TokenCounter::count_tokens(text);
         // 粗略估算：字符数 / 4
         assert!(tokens > 0);
     }
@@ -3014,7 +2967,7 @@ mod tests {
             messages.push(ChatMessage::assistant(format!("助手回复 {}", i)));
             messages.push(ChatMessage::tool_result(
                 format!("call_{}", i),
-                "x".repeat(500),
+                "x".repeat(1000),
             ));
         }
 

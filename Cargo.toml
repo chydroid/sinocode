@@ -2,7 +2,7 @@
 # CnCoder - 中国人的编码神器
 # AI 开发框架 - Rust Workspace 根配置
 # =============================================================================
-# 版本: 0.1.7-alpha
+# 版本: 0.1.8-alpha
 # 许可证: Apache License 2.0
 # =============================================================================
 
@@ -94,6 +94,9 @@ similar = { version = "2", features = ["text"] }
 
 # ── 哈希计算（Hashline 内容哈希编辑）──
 sha2 = "0.10"
+
+# ── 文件系统监听 ──
+notify = { version = "6", features = ["serde"] }
 
 # ── 内部 crate 依赖 ──
 cncoder-core = { path = "crates/cncoder-core" }

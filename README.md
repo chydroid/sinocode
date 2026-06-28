@@ -6,15 +6,23 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.7-alpha`
+🟡 **Alpha** | 版本 `0.1.8-alpha`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮对照 Aider / Cline / OpenHands / Continue / Claude Code / Cursor 等主流 Code Agent 进行 6 轮能力补齐，已具备完整的 Code Agent 能力。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮在前 6 轮基础上，再次对照 Aider / Cline / OpenHands / Continue / Claude Code / Cursor 进行 10 轮深度能力补齐（第二轮），新增 14 个工具、3 个核心模块，工具总数从 46 个提升到 60+ 个，已具备完整的 Code Agent 能力。
 
 ## 主要特性
 
 - **多模型适配**：OpenAI / Anthropic / DeepSeek / 通义千问 / 智谱 / 文心 / MiMo / Ollama / LM Studio / 自定义 OpenAI & Anthropic 端点；自动探测 Ollama 本地模型与视觉能力
 - **Agent Loop 状态机**：4 层上下文压缩管线、检查点/回退、连续超时熔断、自动重试与指数退避
-- **工具系统**：内置工具（read/write/edit/grep/glob/bash 等）+ MCP 客户端 + BM25 工具检索
+- **工具系统**：60+ 内置工具（read/write/edit/grep/glob/bash/git_add/git_commit/git_blame/insert_at_line/replace_lines/undo_edit/multi_edit/syntax_aware_edit/watch_files/run_python/run_javascript/list_available_tools/list_mcp_servers 等）+ MCP 客户端 + BM25 工具检索
+- **Git 写操作工具**：`git_add` 暂存文件、`git_commit` 提交暂存更改、`git_blame` 查看文件 blame 信息（路径验证防穿越，解析 --line-porcelain 输出为结构化数据）
+- **行级编辑工具**：`insert_at_line` 按行号插入（自动检测行尾风格）、`replace_lines` 替换行范围、`undo_edit` LLM 可直接调用撤销栈
+- **批量与语法感知编辑**：`multi_edit` 单文件多次查找替换（原子性：全部成功或全部失败）、`syntax_aware_edit` 支持 rename_symbol 词边界检测 / add_import 智能插入 / remove_unused 启发式清理
+- **代码执行工具**：`run_python` / `run_javascript` 直接执行代码（自动检测解释器、临时文件执行、超时控制、输出截断）
+- **@ 引用上下文系统**：支持 `@file:path` / `@symbol:name` / `@docs:keyword` / `@url:url` 引用语法，用户消息进入上下文前自动展开（跳过代码块中的 @，防邮箱误匹配）
+- **精确 Token 计数**：`token_counter.rs` 词级别 BPE 模拟计数器，ASCII 按词分组、CJK 每字符 1.5 token、标点/符号每个 1 token，所有调用点统一委托
+- **上下文智能选择**：`context_selector.rs` 基于关键词重叠度 + TF-IDF 简化版 + 位置权重的贪心选择算法，中英文混合关键词提取（英文分词 + 中文 bigram + 停用词过滤）
+- **文件监听工具**：`watch_files` 使用 notify 实时监听文件系统变更，事件去重（1 秒窗口）与分类（created/modified/removed/renamed）
 - **Repository Map（符号地图）**：借鉴 Aider，自动扫描项目符号树（函数/类/结构体），为模型提供全局上下文导航
 - **多文件原子编辑事务**：借鉴 Cline，`EditTransactionManager` 支持 begin/commit/rollback 事务语义，跨多文件编辑可整体回滚
 - **后台调度器**：`SchedulerRunner` 支持 cron / interval 定时任务，独立 tokio 任务运行，可热停止
@@ -119,12 +127,14 @@ cncoder/
 - **MCP**：兼容 `.mcp.json`（`mcpServers` 字段）与 `.cncoder/mcp.json`；可作为 MCP Server 通过 stdio 暴露工具
 - **模型 API**：兼容 OpenAI / Anthropic 协议；本地模型通过 Ollama / LM Studio 接入
 
-## 质量指标（0.1.7-alpha）
+## 质量指标（0.1.8-alpha）
 
-- **测试**：824 lib tests passed / 0 failed / 1 ignored（cncoder-core 449 + cncoder-models 50 + cncoder-plugins 91 + cncoder-sandbox 41 + cncoder-tools 193）
+- **测试**：939 lib tests passed / 0 failed / 1 ignored（cncoder-core 498 + cncoder-models 50 + cncoder-plugins 50 + cncoder-sandbox 91 + cncoder-server 41 + cncoder-tools 259）
+- **工具总数**：60+ 个内置工具（新增 14 个：git_add/git_commit/git_blame/insert_at_line/replace_lines/undo_edit/watch_files/run_python/run_javascript/multi_edit/syntax_aware_edit/list_available_tools/list_mcp_servers）
 - **Clippy**：0 警告（`-D warnings` 严格模式，含 `--all-targets`）
 - **TypeScript**：`tsc --noEmit` 无错误
-- **版本一致性**：9 个 Cargo.toml + package.json + tauri.conf.json 统一为 0.1.7-alpha
+- **版本一致性**：9 个 Cargo.toml + package.json + tauri.conf.json 统一为 0.1.8-alpha
+- **新增模块**：token_counter.rs / context_reference.rs / context_selector.rs
 
 详见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -137,8 +147,9 @@ cncoder/
 | Phase 2 | ✅ 完成 | CLI 增强（TUI、补全、Headless） |
 | Phase 3 | ✅ 完成 | GUI MVP（Tauri 桌面应用） |
 | Phase 4 | ✅ 完成 | 6 轮 Bug 修复 + 6 轮 Code Agent 能力补齐（Repo Map / 原子编辑事务 / 调度器 / Web Fetch / Ollama 探测 / GUI DiffViewer） |
-| Phase 5 | 🟡 进行中 | 稳定性打磨、生态兼容、性能优化 |
-| Phase 6 | ⏳ 待定 | 正式发布 |
+| Phase 5 | ✅ 完成 | 第二轮 10 轮能力补齐（Git 写操作 / 行级编辑 / 代码执行 / @ 引用 / Token 计数 / 文件监听 / 上下文智能选择 / multi_edit / 语法感知编辑 / MCP 工具发现） |
+| Phase 6 | 🟡 进行中 | 稳定性打磨、生态兼容、性能优化 |
+| Phase 7 | ⏳ 待定 | 正式发布 |
 
 ## 许可证
 

@@ -12,7 +12,7 @@ import {
   FiTool,
   FiRefreshCw,
 } from "react-icons/fi";
-import type { DashboardStats } from "../types";
+import type { DashboardStats, SessionMetadata } from "../types";
 
 // 格式化 Token 数量
 function formatTokens(n: number): string {
@@ -103,6 +103,7 @@ function ProgressBar({ percent, color }: { percent: number; color: string }) {
 
 export default function Dashboard() {
   const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -110,8 +111,13 @@ export default function Dashboard() {
   const fetchStats = useCallback(async () => {
     try {
       setLoading(true);
-      const data = await invoke<DashboardStats>("get_dashboard_stats");
+      // 并行加载仪表盘统计和会话列表
+      const [data, sessionList] = await Promise.all([
+        invoke<DashboardStats>("get_dashboard_stats"),
+        invoke<SessionMetadata[]>("list_sessions"),
+      ]);
       setStats(data);
+      setSessions(sessionList);
       setError(null);
     } catch (e) {
       setError(String(e));
@@ -124,8 +130,12 @@ export default function Dashboard() {
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const data = await invoke<DashboardStats>("get_dashboard_stats");
+      const [data, sessionList] = await Promise.all([
+        invoke<DashboardStats>("get_dashboard_stats"),
+        invoke<SessionMetadata[]>("list_sessions"),
+      ]);
       setStats(data);
+      setSessions(sessionList);
       setError(null);
     } catch (e) {
       setError(String(e));
@@ -179,6 +189,52 @@ export default function Dashboard() {
   // 预算使用百分比
   const budgetPercent =
     cost.budget && cost.budget > 0 ? (cost.month / cost.budget) * 100 : 0;
+
+  // 会话概览统计
+  const totalSessions = sessions.length;
+  const now = new Date();
+  const todaySessions = sessions.filter((s) => {
+    const created = new Date(s.createdAt);
+    return (
+      created.getFullYear() === now.getFullYear() &&
+      created.getMonth() === now.getMonth() &&
+      created.getDate() === now.getDate()
+    );
+  }).length;
+  const avgSessionLength =
+    totalSessions > 0
+      ? sessions.reduce((sum, s) => sum + s.messageCount, 0) / totalSessions
+      : 0;
+
+  // 工具使用 Top 5（从 recent_activities 中提取工具调用记录）
+  const toolUsageMap = new Map<string, number>();
+  recent_activities.forEach((a) => {
+    if (a.action === "工具调用" && a.target) {
+      toolUsageMap.set(a.target, (toolUsageMap.get(a.target) || 0) + 1);
+    }
+  });
+  const topTools = Array.from(toolUsageMap.entries())
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 5);
+  const maxToolCount = topTools.length > 0 ? topTools[0].count : 1;
+
+  // 效率指标
+  const completedTasks = tasks.filter((t) => t.status === "completed").length;
+  const failedTasks = tasks.filter((t) => t.status === "failed").length;
+  const totalFinishedTasks = completedTasks + failedTasks;
+  const toolSuccessRate =
+    totalFinishedTasks > 0 ? (completedTasks / totalFinishedTasks) * 100 : 0;
+  // 平均响应时间：会话平均持续时间（毫秒转分钟）
+  const avgResponseMs =
+    totalSessions > 0
+      ? sessions.reduce((sum, s) => {
+          const created = new Date(s.createdAt).getTime();
+          const updated = new Date(s.updatedAt).getTime();
+          return sum + Math.max(0, updated - created);
+        }, 0) / totalSessions
+      : 0;
+  const avgResponseMin = avgResponseMs / 60000;
 
   return (
     <div className="h-full overflow-auto p-6 bg-surface">
@@ -415,6 +471,82 @@ export default function Dashboard() {
               ))}
             </div>
           )}
+        </div>
+
+        {/* 会话概览 */}
+        <div className="bg-surface-secondary rounded-lg border border-border p-4">
+          <div className="flex items-center gap-2 mb-4">
+            <FiMessageSquare className="w-5 h-5 text-info" />
+            <h3 className="text-base font-medium text-text">会话概览</h3>
+          </div>
+          <div className="grid grid-cols-3 gap-3">
+            <div className="bg-surface-active rounded p-3 text-center">
+              <p className="text-xs text-text-secondary mb-1">总会话</p>
+              <p className="text-lg font-semibold text-text">{totalSessions}</p>
+            </div>
+            <div className="bg-surface-active rounded p-3 text-center">
+              <p className="text-xs text-text-secondary mb-1">今日</p>
+              <p className="text-lg font-semibold text-text">{todaySessions}</p>
+            </div>
+            <div className="bg-surface-active rounded p-3 text-center">
+              <p className="text-xs text-text-secondary mb-1">平均消息</p>
+              <p className="text-lg font-semibold text-text">
+                {avgSessionLength.toFixed(1)}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* 工具使用统计 */}
+        <div className="bg-surface-secondary rounded-lg border border-border p-4">
+          <div className="flex items-center gap-2 mb-4">
+            <FiTool className="w-5 h-5 text-accent" />
+            <h3 className="text-base font-medium text-text">工具使用 Top 5</h3>
+          </div>
+          {topTools.length === 0 ? (
+            <p className="text-sm text-text-tertiary">暂无工具使用记录</p>
+          ) : (
+            <div className="space-y-2">
+              {topTools.map((tool) => {
+                const percent = (tool.count / maxToolCount) * 100;
+                return (
+                  <div key={tool.name}>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span className="text-text-secondary truncate">
+                        {tool.name}
+                      </span>
+                      <span className="text-text-secondary">{tool.count} 次</span>
+                    </div>
+                    <ProgressBar percent={percent} color="bg-accent" />
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* 效率指标 */}
+        <div className="bg-surface-secondary rounded-lg border border-border p-4">
+          <div className="flex items-center gap-2 mb-4">
+            <FiTrendingUp className="w-5 h-5 text-success" />
+            <h3 className="text-base font-medium text-text">效率指标</h3>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="bg-surface-active rounded p-3 text-center">
+              <p className="text-xs text-text-secondary mb-1">平均响应时间</p>
+              <p className="text-lg font-semibold text-text">
+                {avgResponseMin > 0 ? `${avgResponseMin.toFixed(1)} 分钟` : "—"}
+              </p>
+            </div>
+            <div className="bg-surface-active rounded p-3 text-center">
+              <p className="text-xs text-text-secondary mb-1">工具调用成功率</p>
+              <p className="text-lg font-semibold text-text">
+                {totalFinishedTasks > 0
+                  ? `${toolSuccessRate.toFixed(1)}%`
+                  : "—"}
+              </p>
+            </div>
+          </div>
         </div>
       </div>
     </div>

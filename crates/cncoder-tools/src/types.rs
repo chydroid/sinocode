@@ -700,13 +700,24 @@ fn tool_aliases(tool_name: &str) -> Vec<&str> {
         "write_file" => aliases.extend_from_slice(&["Write", "write"]),
         "edit_file" => aliases.extend_from_slice(&["Edit", "edit"]),
         "delete_file" => aliases.extend_from_slice(&["Delete", "delete"]),
+        "insert_at_line" => aliases.extend_from_slice(&["InsertAtLine", "insertAtLine"]),
+        "replace_lines" => aliases.extend_from_slice(&["ReplaceLines", "replaceLines"]),
+        "multi_edit" => aliases.extend_from_slice(&["MultiEdit", "multiEdit", "multi_replace"]),
+        "syntax_aware_edit" => aliases.extend_from_slice(&["SyntaxAwareEdit", "syntaxEdit", "refactor"]),
+        "undo_edit" => aliases.extend_from_slice(&["UndoEdit", "undo"]),
         "run_command" => aliases.extend_from_slice(&["Bash", "bash", "Command", "command"]),
+        "run_python" => aliases.extend_from_slice(&["RunPython", "runPython", "python"]),
+        "run_javascript" => aliases.extend_from_slice(&["RunJavascript", "runJavascript", "js", "node"]),
         "search_files" | "search_content" => aliases.extend_from_slice(&["Grep", "grep"]),
         "list_files" => aliases.extend_from_slice(&["Glob", "glob"]),
         "web_fetch" => aliases.extend_from_slice(&["WebFetch", "webfetch"]),
         "web_search" => aliases.extend_from_slice(&["WebSearch", "websearch"]),
+        "file_watch" => aliases.extend_from_slice(&["FileWatch", "filewatch"]),
+        "watch_files" => aliases.extend_from_slice(&["WatchFiles", "watchfiles", "Watch", "watch"]),
         "list_ollama_models" => aliases.extend_from_slice(&["ListOllamaModels", "ollama_models"]),
-        "git_status" | "git_diff" | "git_commit" | "git_log" | "git_branch" | "git_checkout" => {
+        "list_available_tools" => aliases.extend_from_slice(&["ListAvailableTools", "listTools", "list_tools"]),
+        "list_mcp_servers" => aliases.extend_from_slice(&["ListMcpServers", "listMcp", "mcp_servers"]),
+        "git_status" | "git_diff" | "git_add" | "git_commit" | "git_blame" | "git_log" | "git_branch" | "git_show" | "git_checkout" => {
             aliases.extend_from_slice(&["Git", "git"]);
         }
         _ => {}

@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useState, useCallback } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { FiZap, FiWifi, FiWifiOff, FiTerminal, FiSun, FiMoon } from "react-icons/fi";
 import { useTheme } from "../hooks/useTheme";
 
@@ -14,6 +15,8 @@ interface StatusBarProps {
   maxIterations?: number;
   terminalOpen?: boolean;
   onToggleTerminal?: () => void;
+  /** 初始 plan_mode 状态（来自后端配置） */
+  planMode?: boolean;
 }
 
 export default function StatusBar({
@@ -26,9 +29,22 @@ export default function StatusBar({
   maxIterations,
   terminalOpen = false,
   onToggleTerminal,
+  planMode = false,
 }: StatusBarProps) {
-  const [mode, setMode] = useState<Mode>("act");
+  const [mode, setMode] = useState<Mode>(planMode ? "plan" : "act");
   const { theme, toggleTheme } = useTheme();
+
+  // 切换 Plan/Act 模式并同步到后端配置（下一条消息生效）
+  const handleToggleMode = useCallback(() => {
+    const newMode: Mode = mode === "plan" ? "act" : "plan";
+    setMode(newMode);
+    invoke("set_config", {
+      key: "plan_mode",
+      value: String(newMode === "plan"),
+    }).catch((e) => {
+      console.error("同步 plan_mode 到后端失败:", e);
+    });
+  }, [mode]);
 
   return (
     <div className="flex items-center justify-between px-3 py-0.5 bg-surface-secondary border-t border-border text-xs text-text-secondary select-none">
@@ -36,13 +52,13 @@ export default function StatusBar({
       <div className="flex items-center gap-4">
         {/* 模式切换 */}
         <button
-          onClick={() => setMode(mode === "plan" ? "act" : "plan")}
+          onClick={handleToggleMode}
           className={`flex items-center gap-1 px-2 py-0.5 rounded transition-colors ${
             mode === "plan"
               ? "bg-warning/15 text-warning"
               : "bg-success/15 text-success"
           }`}
-          title={mode === "plan" ? "Plan 模式：仅规划不执行" : "Act 模式：规划并执行"}
+          title={mode === "plan" ? "Plan 模式：仅规划不执行（点击切换）" : "Act 模式：规划并执行（点击切换）"}
         >
           <FiZap className="w-3 h-3" />
           <span className="uppercase font-semibold">{mode}</span>

@@ -3122,7 +3122,7 @@ async fn rewind_checkpoint(
 ) -> Result<RewindResultDto, String> {
     let cp_callback = state.checkpoint_callback.read().await;
     let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
-    let mut manager = callback.lock().await;
+    let manager = callback.lock().await;
     let result = manager
         .rewind(&checkpoint_id)
         .await
@@ -3149,7 +3149,7 @@ async fn rewind_last_checkpoint(
 ) -> Result<RewindResultDto, String> {
     let cp_callback = state.checkpoint_callback.read().await;
     let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
-    let mut manager = callback.lock().await;
+    let manager = callback.lock().await;
     let result = manager
         .rewind_last()
         .await

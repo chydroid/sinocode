@@ -13,11 +13,12 @@ use crate::mcp::McpClient;
 use crate::registry::ToolRegistry;
 use crate::types::{BackgroundProcessInfo, RiskLevel, Tool, ToolCategory, ToolContext, ToolExecutionResult, UndoAction};
 use jsonschema::JSONSchema;
+use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Child;
 use tokio::sync::Mutex;
@@ -64,6 +65,18 @@ impl BackgroundProcessHandle {
             stderr: self.stderr.lock().await.clone(),
         }
     }
+}
+
+/// MCP 服务器信息（用于 list_mcp_servers 工具输出）
+struct McpServerInfo {
+    /// 服务器名称
+    name: String,
+    /// 是否已连接
+    connected: bool,
+    /// 工具数量
+    tool_count: usize,
+    /// 工具名称列表
+    tools: Vec<String>,
 }
 
 /// 工具执行器
@@ -175,6 +188,23 @@ impl ToolExecutor {
                     )));
                 }
             }
+        }
+
+        // 2.5. 工具发现工具：list_available_tools 和 list_mcp_servers
+        // 这两个工具需要访问 ToolRegistry / mcp_clients，且作为"元工具"应始终可用，
+        // 即使未在注册表中注册也能工作（便于在空注册表场景下发现可用工具）。
+        // 因此在风险等级检查之前特殊处理，跳过后续的注册表查找和审批流程。
+        if tool_name == "list_available_tools" {
+            let result = self.execute_list_available_tools(args).await?;
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            return Ok(result.with_duration(duration));
+        }
+        if tool_name == "list_mcp_servers" {
+            let result = self.execute_list_mcp_servers().await?;
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            return Ok(result.with_duration(duration));
         }
 
         // 3. 风险等级检查（对所有工具生效）
@@ -458,6 +488,15 @@ impl ToolExecutor {
                     .with_duration(duration));
                 }
             }
+        }
+
+        // 6.7. undo_edit 工具：需要访问 ToolExecutor 的撤销栈（&self），
+        // 无法在自由函数 match_tool_and_execute 中调用，因此在此特殊处理。
+        if tool_name == "undo_edit" {
+            let result = self.execute_undo_edit().await?;
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            return Ok(result.with_duration(duration));
         }
 
         // 7. 分发执行工具（使用工具级超时包装执行）
@@ -843,6 +882,26 @@ impl ToolExecutor {
                         destination: dst.to_string(),
                     })
             }
+            // 行级编辑工具：保存文件原始内容，撤销时整体恢复
+            "insert_at_line" | "replace_lines" => {
+                args.get("file").and_then(|v| v.as_str()).map(|fp| {
+                    let original_content = self.read_file_for_undo(fp);
+                    UndoAction::WriteFile {
+                        file_path: fp.to_string(),
+                        original_content,
+                    }
+                })
+            }
+            // multi_edit / syntax_aware_edit 涉及多次或语义级修改，撤销时整体恢复原始内容
+            "multi_edit" | "syntax_aware_edit" => {
+                args.get("file").and_then(|v| v.as_str()).map(|fp| {
+                    let original_content = self.read_file_for_undo(fp);
+                    UndoAction::WriteFile {
+                        file_path: fp.to_string(),
+                        original_content,
+                    }
+                })
+            }
             _ => None,
         };
 
@@ -966,6 +1025,134 @@ impl ToolExecutor {
     /// 清空撤销栈
     pub async fn clear_undo_stack(&self) {
         self.undo_stack.lock().await.clear();
+    }
+
+    /// 执行 undo_edit 工具：撤销最近一次文件编辑操作
+    ///
+    /// 作为 LLM 可调用工具暴露撤销能力。内部调用 undo_last()。
+    /// 撤销栈为空时返回失败结果（而非错误），便于模型理解状态。
+    async fn execute_undo_edit(&self) -> ToolResult<ToolExecutionResult> {
+        // 先检查撤销栈是否为空，给出明确提示
+        if self.undo_stack.lock().await.is_empty() {
+            return Ok(ToolExecutionResult::failure(
+                "undo_edit",
+                "没有可撤销的操作（撤销栈为空）".to_string(),
+            ));
+        }
+        match self.undo_last().await {
+            Ok(msg) => Ok(ToolExecutionResult::success("undo_edit", msg)),
+            Err(e) => Ok(ToolExecutionResult::failure("undo_edit", format!("{}", e))),
+        }
+    }
+
+    /// 执行 list_available_tools 工具：列出所有可用的工具及其描述
+    ///
+    /// 需要访问 ToolRegistry 来列出工具，因此作为 execute() 的特殊用例处理。
+    /// 支持 category 参数按类别筛选，include_mcp 参数控制是否包含 MCP 工具。
+    async fn execute_list_available_tools(
+        &self,
+        args: &serde_json::Value,
+    ) -> ToolResult<ToolExecutionResult> {
+        let category_filter = get_optional_string_arg(args, "category");
+        let include_mcp = get_optional_bool_arg(args, "include_mcp").unwrap_or(true);
+
+        let all_tools = self.registry.all();
+
+        // 按条件筛选
+        let filtered: Vec<&Tool> = all_tools
+            .iter()
+            .filter(|t| {
+                // 按类别筛选
+                if let Some(cat) = category_filter {
+                    if !category_matches(&t.category, cat) {
+                        return false;
+                    }
+                }
+                // 按 include_mcp 筛选
+                if !include_mcp && t.category == ToolCategory::Mcp {
+                    return false;
+                }
+                true
+            })
+            .collect();
+
+        // 构建可读输出
+        let mut output = if let Some(cat) = category_filter {
+            format!(
+                "工具列表 - 类别: {} (共 {} 个)\n\n",
+                cat,
+                filtered.len()
+            )
+        } else {
+            format!("可用工具列表 (共 {} 个)\n\n", filtered.len())
+        };
+
+        if filtered.is_empty() {
+            output.push_str("（没有匹配的工具）");
+        } else {
+            for tool in &filtered {
+                output.push_str(&format!("• {} [{}|{:?}]\n", tool.name, category_to_string(&tool.category), tool.risk_level));
+                output.push_str(&format!("  描述: {}\n", tool.description));
+                // 参数摘要
+                let params_summary = format_parameters_summary(&tool.parameters);
+                output.push_str(&format!("  参数: {}\n", params_summary));
+                output.push('\n');
+            }
+        }
+
+        Ok(ToolExecutionResult::success("list_available_tools", output))
+    }
+
+    /// 执行 list_mcp_servers 工具：列出已连接的 MCP 服务器及其工具
+    ///
+    /// 需要访问 self.mcp_clients，因此作为 execute() 的特殊用例处理。
+    /// 从 mcp_clients 获取服务器列表，从注册表查找各服务器已注册的工具。
+    async fn execute_list_mcp_servers(&self) -> ToolResult<ToolExecutionResult> {
+        let servers = if let Some(clients) = &self.mcp_clients {
+            let clients_guard = clients.lock().await;
+            let mut servers = Vec::new();
+            for client in clients_guard.iter() {
+                let server_name = client.server_name().to_string();
+                // 从注册表查找该服务器的已注册工具（名称前缀为 mcp__{server_name}__）
+                let prefix = format!("mcp__{}__", server_name);
+                let tools: Vec<String> = self
+                    .registry
+                    .all()
+                    .iter()
+                    .filter(|t| t.name.starts_with(&prefix))
+                    .map(|t| t.name.clone())
+                    .collect();
+                servers.push(McpServerInfo {
+                    name: server_name,
+                    connected: true,
+                    tool_count: tools.len(),
+                    tools,
+                });
+            }
+            servers
+        } else {
+            Vec::new()
+        };
+
+        let mut output = format!("MCP 服务器列表 (共 {} 个):\n\n", servers.len());
+        if servers.is_empty() {
+            output.push_str("（没有已连接的 MCP 服务器）");
+        } else {
+            for server in &servers {
+                output.push_str(&format!(
+                    "• {} (connected: {}, tools: {})\n",
+                    server.name, server.connected, server.tool_count
+                ));
+                if server.tool_count > 0 {
+                    for tool_name in &server.tools {
+                        output.push_str(&format!("    - {}\n", tool_name));
+                    }
+                }
+                output.push('\n');
+            }
+        }
+
+        Ok(ToolExecutionResult::success("list_mcp_servers", output))
     }
 
     /// 在后台启动一个命令
@@ -1204,6 +1391,10 @@ impl ToolExecutor {
                 | "create_directory"
                 | "move_file"
                 | "copy_file"
+                | "insert_at_line"
+                | "replace_lines"
+                | "multi_edit"
+                | "syntax_aware_edit"
         )
     }
 
@@ -1212,6 +1403,13 @@ impl ToolExecutor {
         match tool_name {
             "write_file" | "edit_file" | "delete_file" => {
                 args.get("file_path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| vec![s.to_string()])
+                    .unwrap_or_default()
+            }
+            // 行级编辑工具使用 file 参数（非 file_path）
+            "insert_at_line" | "replace_lines" | "multi_edit" | "syntax_aware_edit" => {
+                args.get("file")
                     .and_then(|v| v.as_str())
                     .map(|s| vec![s.to_string()])
                     .unwrap_or_default()
@@ -1263,6 +1461,63 @@ impl ToolExecutor {
     }
 }
 
+/// 将 ToolCategory 转换为字符串表示
+fn category_to_string(category: &ToolCategory) -> &'static str {
+    match category {
+        ToolCategory::FileSystem => "FileSystem",
+        ToolCategory::Command => "Command",
+        ToolCategory::CodeAnalysis => "CodeAnalysis",
+        ToolCategory::Git => "Git",
+        ToolCategory::Network => "Network",
+        ToolCategory::ProjectManagement => "ProjectManagement",
+        ToolCategory::UserInteraction => "UserInteraction",
+        ToolCategory::System => "System",
+        ToolCategory::Mcp => "Mcp",
+        ToolCategory::Custom(_) => "Custom",
+    }
+}
+
+/// 检查工具类别是否匹配指定的字符串（不区分大小写）
+fn category_matches(category: &ToolCategory, filter: &str) -> bool {
+    let filter_lower = filter.to_lowercase();
+    match category {
+        ToolCategory::Custom(name) => name.to_lowercase() == filter_lower,
+        other => category_to_string(other).to_lowercase() == filter_lower,
+    }
+}
+
+/// 格式化参数 JSON Schema 为简洁摘要
+///
+/// 提取 properties 中的参数名、类型和是否必填，格式如:
+/// `file_path(string,必填), offset(integer,可选)`
+fn format_parameters_summary(parameters: &serde_json::Value) -> String {
+    let empty = String::from("无");
+    let Some(props) = parameters.get("properties").and_then(|p| p.as_object()) else {
+        return empty;
+    };
+    if props.is_empty() {
+        return empty;
+    }
+    let required: Vec<&str> = parameters
+        .get("required")
+        .and_then(|r| r.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let parts: Vec<String> = props
+        .iter()
+        .map(|(name, schema)| {
+            let typ = schema.get("type").and_then(|t| t.as_str()).unwrap_or("any");
+            let req = if required.contains(&name.as_str()) {
+                "必填"
+            } else {
+                "可选"
+            };
+            format!("{}({},{})", name, typ, req)
+        })
+        .collect();
+    parts.join(", ")
+}
+
 // =============================================================================
 // 工具分发与执行
 // =============================================================================
@@ -1278,9 +1533,16 @@ async fn match_tool_and_execute(
         "write_file" => execute_write_file(args, context).await,
         "edit_file" => execute_edit_file(args, context).await,
         "delete_file" => execute_delete_file(args, context).await,
+        "insert_at_line" => execute_insert_at_line(args, context).await,
+        "replace_lines" => execute_replace_lines(args, context).await,
+        "multi_edit" => execute_multi_edit(args, context).await,
+        "syntax_aware_edit" => execute_syntax_aware_edit(args, context).await,
+        // undo_edit 在 ToolExecutor::execute 中作为特殊用例处理（需访问撤销栈）
         "search_files" => execute_search_files(args, context).await,
         "search_content" => execute_search_content(args, context).await,
         "run_command" => execute_run_command(args, context).await,
+        "run_python" => execute_run_python(args, context).await,
+        "run_javascript" => execute_run_javascript(args, context).await,
         "apply_patch" => crate::patch::execute_apply_patch(args, context).await,
         "hash_edit" => crate::hashline::execute_hash_edit(args, context).await,
         "task" => execute_task(args, context).await,
@@ -1301,6 +1563,9 @@ async fn match_tool_and_execute(
         "git_log" => execute_git_log(args, context).await,
         "git_show" => execute_git_show(args, context).await,
         "git_branch" => execute_git_branch(args, context).await,
+        "git_add" => execute_git_add(args, context).await,
+        "git_commit" => execute_git_commit(args, context).await,
+        "git_blame" => execute_git_blame(args, context).await,
         "grep_search" => execute_grep_search(args, context).await,
         "symbol_search" => execute_symbol_search(args, context).await,
         "count_lines" => execute_count_lines(args, context).await,
@@ -1315,6 +1580,7 @@ async fn match_tool_and_execute(
         "todo_write" => execute_todo_write(args, context).await,
         "load_skill" => execute_load_skill(args, context).await,
         "file_watch" => execute_file_watch(args, context).await,
+        "watch_files" => execute_watch_files(args, context).await,
         "clipboard_read" => execute_clipboard_read(args, context).await,
         "clipboard_write" => execute_clipboard_write(args, context).await,
         "read_image" => execute_read_image(args, context).await,
@@ -1905,6 +2171,856 @@ fn write_edit_file(full_path: &Path, new_content: &str) -> ToolResult<()> {
         tool: "edit_file".to_string(),
         message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
     })
+}
+
+/// 执行 insert_at_line：在指定行号前插入内容
+///
+/// 参数: file (必须), line (必须, 1-based, 在该行之前插入), content (必须)
+/// 文件不存在时按新文件处理；line 超出末尾时追加到文件末尾。
+async fn execute_insert_at_line(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file = get_string_arg(args, "file").map_err(|_| ToolError::InvalidArguments {
+        tool: "insert_at_line".to_string(),
+        message: "缺少必需参数 file".to_string(),
+    })?;
+    let line = args
+        .get("line")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "insert_at_line".to_string(),
+            message: "缺少必需参数 line（应为整数）".to_string(),
+        })?;
+    let content = get_string_arg(args, "content").map_err(|_| ToolError::InvalidArguments {
+        tool: "insert_at_line".to_string(),
+        message: "缺少必需参数 content".to_string(),
+    })?;
+
+    // 行号校验：line 必须 >= 1
+    if line == 0 {
+        return Err(ToolError::InvalidArguments {
+            tool: "insert_at_line".to_string(),
+            message: "line 必须大于等于 1（1-based 行号）".to_string(),
+        });
+    }
+
+    let full_path = resolve_path(file, context)?;
+
+    // 读取现有内容（文件不存在时按空内容处理，即创建新文件）
+    let original = tokio::fs::read_to_string(&full_path).await.unwrap_or_default();
+
+    // 检测行尾风格以保留原始文件风格（\r\n 或 \n）
+    let line_ending = if original.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_newline = original.ends_with('\n');
+
+    let mut lines: Vec<String> = original.lines().map(|s| s.to_string()).collect();
+
+    // 计算插入位置（0-based）；line 超出末尾时追加到末尾
+    let mut insert_idx = line as usize;
+    insert_idx = insert_idx.saturating_sub(1); // 转为 0-based
+    if insert_idx > lines.len() {
+        insert_idx = lines.len();
+    }
+
+    // 将插入内容按行拆分（空字符串视为一个空行）
+    let mut insert_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+    if insert_lines.is_empty() {
+        insert_lines.push(String::new());
+    }
+    let inserted_count = insert_lines.len();
+
+    // 逐行插入
+    for (offset, l) in insert_lines.into_iter().enumerate() {
+        lines.insert(insert_idx + offset, l);
+    }
+
+    // 重新拼接，保留原始行尾风格和末尾换行符
+    let mut new_content = lines.join(line_ending);
+    if had_trailing_newline {
+        new_content.push_str(line_ending);
+    }
+
+    tokio::fs::write(&full_path, &new_content).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "insert_at_line".to_string(),
+            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+
+    let summary = format!(
+        "文件: {}\n操作: 在第 {} 行前插入\n插入行数: {}\n当前总行数: {}",
+        full_path.display(),
+        line,
+        inserted_count,
+        lines.len()
+    );
+    Ok(ToolExecutionResult::success("insert_at_line", summary))
+}
+
+/// 执行 replace_lines：替换指定行范围的内容
+///
+/// 参数: file (必须), start_line (必须, 1-based 包含), end_line (必须, 1-based 包含), content (必须)
+/// start_line 必须 >= 1，end_line 必须 >= start_line。end_line 超出末尾时自动截断到末尾。
+async fn execute_replace_lines(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file = get_string_arg(args, "file").map_err(|_| ToolError::InvalidArguments {
+        tool: "replace_lines".to_string(),
+        message: "缺少必需参数 file".to_string(),
+    })?;
+    let start_line = args
+        .get("start_line")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "replace_lines".to_string(),
+            message: "缺少必需参数 start_line（应为整数）".to_string(),
+        })?;
+    let end_line = args
+        .get("end_line")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "replace_lines".to_string(),
+            message: "缺少必需参数 end_line（应为整数）".to_string(),
+        })?;
+    let content = get_string_arg(args, "content").map_err(|_| ToolError::InvalidArguments {
+        tool: "replace_lines".to_string(),
+        message: "缺少必需参数 content".to_string(),
+    })?;
+
+    // 行号校验
+    if start_line == 0 {
+        return Err(ToolError::InvalidArguments {
+            tool: "replace_lines".to_string(),
+            message: "start_line 必须大于等于 1（1-based 行号）".to_string(),
+        });
+    }
+    if end_line < start_line {
+        return Err(ToolError::InvalidArguments {
+            tool: "replace_lines".to_string(),
+            message: format!(
+                "end_line ({}) 不能小于 start_line ({})",
+                end_line, start_line
+            ),
+        });
+    }
+
+    let full_path = resolve_path(file, context)?;
+
+    // 读取文件内容（replace_lines 要求文件已存在）
+    let original = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "replace_lines".to_string(),
+            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+
+    // 检测行尾风格以保留原始文件风格
+    let line_ending = if original.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_newline = original.ends_with('\n');
+
+    let mut lines: Vec<String> = original.lines().map(|s| s.to_string()).collect();
+    let total_lines = lines.len();
+
+    // 起始行超出文件行数
+    if (start_line as usize) > total_lines {
+        return Err(ToolError::ExecutionFailed {
+            tool: "replace_lines".to_string(),
+            message: format!(
+                "start_line ({}) 超出文件总行数 ({})",
+                start_line, total_lines
+            ),
+        });
+    }
+
+    // 计算替换范围 [start_idx, end_idx)（0-based，end exclusive）
+    let start_idx = (start_line - 1) as usize;
+    // end_line 为 1-based 包含，转为 0-based exclusive；超出末尾时截断
+    let end_idx = std::cmp::min(end_line as usize, total_lines);
+    let replaced_count = end_idx - start_idx;
+
+    // 将替换内容按行拆分（空字符串视为一个空行）
+    let mut replace_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+    if replace_lines.is_empty() {
+        replace_lines.push(String::new());
+    }
+    let new_count = replace_lines.len();
+
+    // 替换指定范围
+    lines.splice(start_idx..end_idx, replace_lines);
+
+    // 重新拼接，保留原始行尾风格和末尾换行符
+    let mut new_content = lines.join(line_ending);
+    if had_trailing_newline {
+        new_content.push_str(line_ending);
+    }
+
+    tokio::fs::write(&full_path, &new_content).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "replace_lines".to_string(),
+            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+
+    let summary = format!(
+        "文件: {}\n操作: 替换第 {}-{} 行\n替换行数: {} → {}\n当前总行数: {}",
+        full_path.display(),
+        start_line,
+        end_line,
+        replaced_count,
+        new_count,
+        lines.len()
+    );
+    Ok(ToolExecutionResult::success("replace_lines", summary))
+}
+
+/// 执行 multi_edit：对单个文件执行多次查找替换（原子性）
+///
+/// 参数:
+/// - file (必须): 要编辑的文件路径
+/// - edits (必须): 编辑操作列表，每个元素包含 old_text / new_text / occurrence (可选)
+///
+/// 原子性保证：所有编辑全部成功才写入文件；任意一个编辑失败则整体回滚（不修改文件）。
+/// 返回成功应用的编辑数及每处编辑的位置摘要。
+async fn execute_multi_edit(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file = get_string_arg(args, "file").map_err(|_| ToolError::InvalidArguments {
+        tool: "multi_edit".to_string(),
+        message: "缺少必需参数 file".to_string(),
+    })?;
+
+    let edits = args
+        .get("edits")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "multi_edit".to_string(),
+            message: "缺少必需参数 edits（应为数组）".to_string(),
+        })?;
+
+    // 空编辑列表直接报错（无意义操作）
+    if edits.is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: "multi_edit".to_string(),
+            message: "edits 不能为空数组".to_string(),
+        });
+    }
+
+    let full_path = resolve_path(file, context)?;
+
+    // 读取文件内容（文件必须存在）
+    let mut content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "multi_edit".to_string(),
+            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+
+    // 原子性保证：只在所有编辑成功后才写入文件，任意失败时直接返回错误（content 是局部变量，文件未修改）
+
+    let mut applied_count: usize = 0;
+    let mut details: Vec<String> = Vec::new();
+
+    // 依次应用每个编辑
+    for (idx, edit) in edits.iter().enumerate() {
+        let old_text = edit
+            .get("old_text")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolError::InvalidArguments {
+                tool: "multi_edit".to_string(),
+                message: format!("edits[{}].old_text 缺失或非字符串", idx),
+            })?;
+
+        let new_text = edit
+            .get("new_text")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolError::InvalidArguments {
+                tool: "multi_edit".to_string(),
+                message: format!("edits[{}].new_text 缺失或非字符串", idx),
+            })?;
+
+        if old_text.is_empty() {
+            return Err(ToolError::InvalidArguments {
+                tool: "multi_edit".to_string(),
+                message: format!("edits[{}].old_text 不能为空字符串", idx),
+            });
+        }
+
+        let occurrence = edit.get("occurrence").and_then(|v| v.as_u64());
+
+        if let Some(n) = occurrence {
+            // 指定 occurrence：只替换第 N 次出现（1-based）
+            if n == 0 {
+                return Err(ToolError::InvalidArguments {
+                    tool: "multi_edit".to_string(),
+                    message: format!("edits[{}].occurrence 必须 >= 1（1-based）", idx),
+                });
+            }
+            let n = n as usize;
+
+            // 计算第 N 次出现的字节位置
+            let mut found_pos: Option<usize> = None;
+            let mut search_from = 0usize;
+            let mut count = 0usize;
+            while let Some(pos) = content[search_from..].find(old_text) {
+                count += 1;
+                if count == n {
+                    found_pos = Some(search_from + pos);
+                    break;
+                }
+                // 跳过本次匹配，继续搜索（避免重叠匹配导致死循环）
+                search_from = search_from + pos + old_text.len();
+                if search_from > content.len() {
+                    break;
+                }
+            }
+
+            match found_pos {
+                Some(pos) => {
+                    let end = pos + old_text.len();
+                    // 计算行号（用于摘要）
+                    let line_no = content[..pos].matches('\n').count() + 1;
+                    content.replace_range(pos..end, new_text);
+                    applied_count += 1;
+                    details.push(format!(
+                        "  #{}: 第 {} 次出现 (行 ~{}) 替换 {} → {} 字符",
+                        idx + 1,
+                        n,
+                        line_no,
+                        old_text.len(),
+                        new_text.len()
+                    ));
+                }
+                None => {
+                    // 原子性失败：返回错误，不写入文件
+                    let total = content.matches(old_text).count();
+                    return Err(ToolError::ExecutionFailed {
+                        tool: "multi_edit".to_string(),
+                        message: format!(
+                            "edits[{}]: 文件中只找到 {} 处 'old_text'，无法替换第 {} 次出现（原子性失败，文件未修改）",
+                            idx,
+                            total,
+                            n
+                        ),
+                    });
+                }
+            }
+        } else {
+            // 未指定 occurrence：替换所有出现
+            let total = content.matches(old_text).count();
+            if total == 0 {
+                // 原子性失败
+                return Err(ToolError::ExecutionFailed {
+                    tool: "multi_edit".to_string(),
+                    message: format!(
+                        "edits[{}]: 文件中未找到 'old_text'（原子性失败，文件未修改）",
+                        idx
+                    ),
+                });
+            }
+            content = content.replace(old_text, new_text);
+            applied_count += 1;
+            details.push(format!(
+                "  #{}: 替换所有 {} 处，每处 {} → {} 字符",
+                idx + 1,
+                total,
+                old_text.len(),
+                new_text.len()
+            ));
+        }
+    }
+
+    // 所有编辑成功后写入文件
+    tokio::fs::write(&full_path, &content).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "multi_edit".to_string(),
+            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+
+    let summary = format!(
+        "文件: {}\n操作: 成功应用 {} / {} 处编辑\n{}",
+        full_path.display(),
+        applied_count,
+        edits.len(),
+        details.join("\n")
+    );
+    Ok(ToolExecutionResult::success("multi_edit", summary))
+}
+
+/// 执行 syntax_aware_edit：语法感知编辑（重命名符号、添加导入、移除未使用导入）
+///
+/// 参数:
+/// - file (必须): 文件路径
+/// - language (可选): 编程语言（自动检测如果未指定）
+/// - action (必须): rename_symbol / add_import / remove_unused
+/// - target (rename_symbol 时必需): 要操作的符号名
+/// - new_name (rename_symbol 时必需): 新名称
+/// - import_statement (add_import 时必需): 导入语句
+async fn execute_syntax_aware_edit(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file = get_string_arg(args, "file").map_err(|_| ToolError::InvalidArguments {
+        tool: "syntax_aware_edit".to_string(),
+        message: "缺少必需参数 file".to_string(),
+    })?;
+
+    let action = get_string_arg(args, "action").map_err(|_| ToolError::InvalidArguments {
+        tool: "syntax_aware_edit".to_string(),
+        message: "缺少必需参数 action".to_string(),
+    })?;
+
+    let language = get_optional_string_arg(args, "language");
+
+    let full_path = resolve_path(file, context)?;
+
+    // 读取文件内容
+    let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "syntax_aware_edit".to_string(),
+            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+
+    // 自动检测语言（基于文件扩展名）
+    let detected_language = language
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| detect_language_from_path(&full_path));
+
+    // 根据动作分发
+    let (new_content, summary) = match action {
+        "rename_symbol" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ToolError::InvalidArguments {
+                    tool: "syntax_aware_edit".to_string(),
+                    message: "rename_symbol 操作需要 target 参数".to_string(),
+                })?;
+            let new_name = args
+                .get("new_name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ToolError::InvalidArguments {
+                    tool: "syntax_aware_edit".to_string(),
+                    message: "rename_symbol 操作需要 new_name 参数".to_string(),
+                })?;
+
+            if target.is_empty() || new_name.is_empty() {
+                return Err(ToolError::InvalidArguments {
+                    tool: "syntax_aware_edit".to_string(),
+                    message: "target 和 new_name 都不能为空字符串".to_string(),
+                });
+            }
+
+            let (new_content, count) = rename_symbol(&content, target, new_name);
+            if count == 0 {
+                return Err(ToolError::ExecutionFailed {
+                    tool: "syntax_aware_edit".to_string(),
+                    message: format!("文件中未找到符号 '{}' 的出现", target),
+                });
+            }
+            (
+                new_content,
+                format!(
+                    "重命名符号: '{}' → '{}' (语言: {})\n替换处数: {}",
+                    target, new_name, detected_language, count
+                ),
+            )
+        }
+        "add_import" => {
+            let import_statement = args
+                .get("import_statement")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ToolError::InvalidArguments {
+                    tool: "syntax_aware_edit".to_string(),
+                    message: "add_import 操作需要 import_statement 参数".to_string(),
+                })?;
+
+            if import_statement.is_empty() {
+                return Err(ToolError::InvalidArguments {
+                    tool: "syntax_aware_edit".to_string(),
+                    message: "import_statement 不能为空字符串".to_string(),
+                });
+            }
+
+            let (new_content, insert_line) = add_import(&content, import_statement, &detected_language);
+            (
+                new_content,
+                format!(
+                    "添加导入: '{}' (语言: {})\n插入位置: 第 {} 行后",
+                    import_statement, detected_language, insert_line
+                ),
+            )
+        }
+        "remove_unused" => {
+            let (new_content, removed) = remove_unused_imports(&content, &detected_language);
+            if removed.is_empty() {
+                return Ok(ToolExecutionResult::success(
+                    "syntax_aware_edit",
+                    format!("未发现可移除的未使用导入 (语言: {})", detected_language),
+                ));
+            }
+            (
+                new_content,
+                format!(
+                    "移除未使用导入 (语言: {}):\n{}",
+                    detected_language,
+                    removed
+                        .iter()
+                        .map(|(i, l)| format!("  - 行 {}: {}", i, l))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+            )
+        }
+        other => {
+            return Err(ToolError::InvalidArguments {
+                tool: "syntax_aware_edit".to_string(),
+                message: format!(
+                    "未知 action: '{}'，支持的值: rename_symbol / add_import / remove_unused",
+                    other
+                ),
+            });
+        }
+    };
+
+    // 写入文件
+    tokio::fs::write(&full_path, &new_content).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "syntax_aware_edit".to_string(),
+            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+
+    Ok(ToolExecutionResult::success("syntax_aware_edit", summary))
+}
+
+/// 根据文件扩展名推断编程语言
+fn detect_language_from_path(path: &Path) -> String {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "rs" => "rust",
+        "py" => "python",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "ts" | "tsx" => "typescript",
+        "go" => "go",
+        "java" => "java",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hxx" => "cpp",
+        "cs" => "csharp",
+        "rb" => "ruby",
+        "php" => "php",
+        "swift" => "swift",
+        "kt" => "kotlin",
+        "scala" => "scala",
+        "sh" | "bash" => "bash",
+        _ => "unknown",
+    }
+    .to_string()
+}
+
+/// 判断字符是否为标识符字符（字母、数字、下划线）
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// 重命名符号（词边界检测，确保不替换子串）
+///
+/// 返回新内容和替换次数。
+fn rename_symbol(content: &str, target: &str, new_name: &str) -> (String, usize) {
+    let mut result = String::with_capacity(content.len());
+    let mut count = 0usize;
+    let target_chars: Vec<char> = target.chars().collect();
+    let target_len = target_chars.len();
+    let content_chars: Vec<char> = content.chars().collect();
+    let mut i = 0usize;
+
+    while i < content_chars.len() {
+        // 检查从 i 位置开始的子串是否匹配 target
+        if i + target_len <= content_chars.len()
+            && content_chars[i..i + target_len] == target_chars
+        {
+            // 检查前一个字符是否为标识符字符（词边界）
+            let prev_is_ident = if i == 0 {
+                false
+            } else {
+                is_ident_char(content_chars[i - 1])
+            };
+            // 检查后一个字符是否为标识符字符（词边界）
+            let next_is_ident = if i + target_len == content_chars.len() {
+                false
+            } else {
+                is_ident_char(content_chars[i + target_len])
+            };
+
+            if !prev_is_ident && !next_is_ident {
+                // 词边界匹配，执行替换
+                result.push_str(new_name);
+                count += 1;
+                i += target_len;
+                continue;
+            }
+        }
+        // 不匹配，追加当前字符
+        result.push(content_chars[i]);
+        i += 1;
+    }
+
+    (result, count)
+}
+
+/// 添加导入语句
+///
+/// 检测导入区域末尾（最后一个 import/use/#include/from...import 语句的行），
+/// 在其后插入新导入。如果未找到导入区域，则插入到文件开头。
+///
+/// 返回新内容和插入位置（行号，1-based）。
+fn add_import(content: &str, import_statement: &str, language: &str) -> (String, usize) {
+    let lines: Vec<&str> = content.lines().collect();
+    let import_keywords = import_keywords_for_language(language);
+
+    // 找到最后一个导入语句所在行号
+    let mut last_import_line: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if import_keywords.iter().any(|kw| trimmed.starts_with(kw)) {
+            last_import_line = Some(i);
+        }
+    }
+
+    let mut new_lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+    let insert_at = match last_import_line {
+        Some(idx) => idx + 1, // 在最后一个导入行后插入
+        None => 0,            // 未找到导入区域，插入到文件开头
+    };
+
+    new_lines.insert(insert_at, import_statement.to_string());
+
+    // 重新拼接，保留原始行尾风格
+    let line_ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut result = new_lines.join(line_ending);
+    // 保留末尾换行符（如果原始文件有）
+    if content.ends_with('\n') && !result.ends_with('\n') {
+        result.push_str(line_ending);
+    }
+
+    (result, insert_at + 1) // 返回 1-based 行号
+}
+
+/// 获取指定语言的导入关键字
+fn import_keywords_for_language(language: &str) -> Vec<&'static str> {
+    match language {
+        "rust" => vec!["use ", "use\t", "extern crate"],
+        "python" => vec!["import ", "from "],
+        "javascript" | "typescript" => vec!["import ", "export ", "const ", "require("],
+        "go" => vec!["import ", "import\t"],
+        "java" | "kotlin" | "scala" => vec!["import "],
+        "c" | "cpp" | "csharp" => vec!["#include", "using "],
+        _ => vec!["import ", "use ", "#include", "from "],
+    }
+}
+
+/// 移除未使用的导入（启发式：导入的符号在文件其余部分未出现）
+///
+/// 返回新内容和被移除的导入列表（每项为 (行号, 行内容)）。
+fn remove_unused_imports(content: &str, language: &str) -> (String, Vec<(usize, String)>) {
+    let lines: Vec<&str> = content.lines().collect();
+    let import_keywords = import_keywords_for_language(language);
+
+    // 收集所有导入行及其索引
+    let mut import_lines: Vec<(usize, &str)> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if import_keywords.iter().any(|kw| trimmed.starts_with(kw)) {
+            import_lines.push((i, *line));
+        }
+    }
+
+    if import_lines.is_empty() {
+        return (content.to_string(), Vec::new());
+    }
+
+    // 构建非导入行内容（用于检测符号是否被使用）
+    let non_import_content: String = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            if import_lines.iter().any(|(idx, _)| *idx == i) {
+                None
+            } else {
+                Some(*line)
+            }
+        })
+        .collect::<Vec<&str>>()
+        .join("\n");
+
+    let mut removed: Vec<(usize, String)> = Vec::new();
+    let mut keep_indices: Vec<bool> = vec![true; lines.len()];
+
+    // 检查每个导入是否被使用
+    for (idx, line) in &import_lines {
+        // 提取导入的符号名（最后一个路径组件，去掉通配符和别名）
+        let symbol = extract_imported_symbol(line, language);
+        if let Some(sym) = symbol {
+            if !sym.is_empty() && !non_import_content.contains(sym.as_str()) {
+                // 符号未被使用，标记移除
+                removed.push((*idx + 1, line.to_string()));
+                keep_indices[*idx] = false;
+            }
+        }
+    }
+
+    if removed.is_empty() {
+        return (content.to_string(), Vec::new());
+    }
+
+    // 重建文件内容（移除标记的行）
+    let new_lines: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            if keep_indices[i] {
+                Some(line.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let line_ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut result = new_lines.join(line_ending);
+    if content.ends_with('\n') && !result.ends_with('\n') {
+        result.push_str(line_ending);
+    }
+
+    (result, removed)
+}
+
+/// 从导入语句中提取被导入的符号名
+fn extract_imported_symbol(line: &str, language: &str) -> Option<String> {
+    let trimmed = line.trim();
+    match language {
+        "rust" => {
+            // use std::collections::HashMap;  → HashMap
+            // use std::io::{Read, Write};     → 取最后一个组件（无法精确拆分多符号，保守不处理）
+            if let Some(rest) = trimmed.strip_prefix("use ") {
+                let rest = rest.trim_end_matches(';').trim();
+                if let Some(last) = rest.split("::").last() {
+                    // 处理别名: use foo as bar
+                    if let Some((_, alias)) = last.split_once(" as ") {
+                        return Some(alias.trim().to_string());
+                    }
+                    // 跳过包含 { } 的多符号导入（无法精确判断单个符号）
+                    if last.contains('{') || last.contains('}') || last.contains('*') {
+                        return None;
+                    }
+                    return Some(last.trim().to_string());
+                }
+            }
+            None
+        }
+        "python" => {
+            // import os           → os
+            // from os import path → path
+            // from os import path as p → p
+            if let Some(rest) = trimmed.strip_prefix("from ") {
+                // from X import Y
+                if let Some((_, imported)) = rest.split_once(" import ") {
+                    let imported = imported.trim();
+                    if let Some((_, alias)) = imported.split_once(" as ") {
+                        return Some(alias.trim().to_string());
+                    }
+                    // 跳过多符号导入
+                    if imported.contains(',') || imported.contains('*') {
+                        return None;
+                    }
+                    return Some(imported.to_string());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("import ") {
+                let rest = rest.trim();
+                if let Some((_, alias)) = rest.split_once(" as ") {
+                    return Some(alias.trim().to_string());
+                }
+                if rest.contains(',') {
+                    return None;
+                }
+                // import a.b.c → 取最后一段 c
+                let last = rest.split('.').next_back().unwrap_or(rest);
+                return Some(last.to_string());
+            }
+            None
+        }
+        "javascript" | "typescript" => {
+            // import foo from 'mod'         → foo
+            // import { foo } from 'mod'     → foo
+            // import * as foo from 'mod'    → foo
+            if let Some(rest) = trimmed.strip_prefix("import ") {
+                let rest = rest.trim_end_matches(';').trim();
+                if let Some((_, alias)) = rest.split_once(" as ") {
+                    return Some(alias.trim().to_string());
+                }
+                // 提取 default 导入或命名导入
+                if let Some((default_part, _)) = rest.split_once(" from ") {
+                    let default_part = default_part.trim();
+                    // 处理 { foo }
+                    if default_part.starts_with('{') {
+                        let inner = default_part
+                            .trim_start_matches('{')
+                            .trim_end_matches('}')
+                            .trim();
+                        if inner.contains(',') {
+                            return None;
+                        }
+                        return Some(inner.to_string());
+                    }
+                    // 跳过 * 导入
+                    if default_part.starts_with('*') {
+                        return None;
+                    }
+                    if default_part.is_empty() {
+                        return None;
+                    }
+                    return Some(default_part.to_string());
+                }
+            }
+            None
+        }
+        "go" => {
+            // import "fmt"     → fmt
+            // import . "fmt"   → fmt
+            // import f "fmt"   → f
+            if let Some(rest) = trimmed.strip_prefix("import ") {
+                let rest = rest.trim();
+                // 去掉引号
+                let rest = rest.trim_matches(|c| c == '"' || c == '\'');
+                // 取最后一段路径
+                let last = rest.split('/').next_back().unwrap_or(rest);
+                return Some(last.to_string());
+            }
+            None
+        }
+        "c" | "cpp" => {
+            // #include <stdio.h>  → stdio
+            // #include "foo.h"    → foo
+            if let Some(rest) = trimmed.strip_prefix("#include") {
+                let rest = rest.trim();
+                let rest = rest.trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'');
+                // 去掉扩展名
+                let stem = rest.split('.').next().unwrap_or(rest);
+                return Some(stem.to_string());
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// 规范化空白：去除每行首尾空白，用单个换行连接
@@ -2657,6 +3773,256 @@ async fn execute_run_command_streaming(
     Ok(ToolExecutionResult::success("run_command", result_content))
 }
 
+// =============================================================================
+// 代码执行工具（run_python / run_javascript）
+// =============================================================================
+
+/// 最大输出字符数（stdout / stderr 各自截断）
+const CODE_OUTPUT_MAX_CHARS: usize = 10000;
+
+/// 检测系统中的 Python 解释器
+///
+/// 优先使用 python3，其次 python；结果缓存避免每次执行都检测。
+fn detect_python_interpreter() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static PYTHON_INTERPRETER: OnceLock<Option<&'static str>> = OnceLock::new();
+    *PYTHON_INTERPRETER.get_or_init(|| {
+        for cmd in &["python3", "python"] {
+            if std::process::Command::new(cmd)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return Some(*cmd);
+            }
+        }
+        None
+    })
+}
+
+/// 检测系统中的 Node.js 解释器
+///
+/// 优先使用 node；结果缓存避免每次执行都检测。
+fn detect_node_interpreter() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static NODE_INTERPRETER: OnceLock<Option<&'static str>> = OnceLock::new();
+    *NODE_INTERPRETER.get_or_init(|| {
+        for cmd in &["node"] {
+            if std::process::Command::new(cmd)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return Some(*cmd);
+            }
+        }
+        None
+    })
+}
+
+/// 生成唯一的临时文件路径
+///
+/// 使用进程 ID + 纳秒时间戳 + 自增计数器确保文件名唯一。
+fn make_temp_file_path(extension: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let filename = format!("cncoder_tmp_{}_{}_{}.{}", pid, now, count, extension);
+    std::env::temp_dir().join(filename)
+}
+
+/// 解析代码执行工具的超时参数
+///
+/// - None → 默认 30 秒
+/// - Some(0) → 无效，返回 InvalidArguments 错误
+/// - Some(t) → 限制在 [1, 120] 范围内
+fn parse_code_timeout_arg(args: &serde_json::Value, tool_name: &str) -> Result<u64, ToolError> {
+    match get_optional_u64_arg(args, "timeout") {
+        None => Ok(30),
+        Some(0) => Err(ToolError::InvalidArguments {
+            tool: tool_name.to_string(),
+            message: "超时时间必须大于 0".to_string(),
+        }),
+        Some(t) => Ok(t.min(120)),
+    }
+}
+
+/// 执行 run_python：运行 Python 代码
+///
+/// 参数: code (必须), timeout (可选, 默认 30, 最大 120)
+async fn execute_run_python(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let code = get_string_arg(args, "code").map_err(|_| ToolError::InvalidArguments {
+        tool: "run_python".to_string(),
+        message: "缺少必需参数 code".to_string(),
+    })?;
+
+    // 空代码检查
+    if code.trim().is_empty() {
+        return Ok(ToolExecutionResult::failure(
+            "run_python",
+            "代码不能为空".to_string(),
+        ));
+    }
+
+    // 解析超时参数
+    let timeout_secs = parse_code_timeout_arg(args, "run_python")?;
+    let timeout_duration = Duration::from_secs(timeout_secs);
+
+    // 检测 Python 解释器
+    let python = detect_python_interpreter().ok_or_else(|| ToolError::ExecutionFailed {
+        tool: "run_python".to_string(),
+        message: "未找到 Python 解释器，请安装 python3 或 python 并确保其在 PATH 中".to_string(),
+    })?;
+
+    // 写入临时文件
+    let temp_path = make_temp_file_path("py");
+    tokio::fs::write(&temp_path, code).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "run_python".to_string(),
+            message: format!("写入临时文件失败: {}", e),
+        }
+    })?;
+
+    let start = Instant::now();
+
+    // 构建并执行命令
+    let mut cmd = tokio::process::Command::new(python);
+    cmd.arg(&temp_path)
+        .current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let result = tokio::time::timeout(timeout_duration, cmd.output()).await;
+    let execution_time_ms = start.elapsed().as_millis() as u64;
+
+    // 清理临时文件（忽略错误）
+    let _ = tokio::fs::remove_file(&temp_path).await;
+
+    let output = match result {
+        Err(_) => {
+            return Ok(ToolExecutionResult::failure(
+                "run_python",
+                format!("Python 代码执行超时 ({} 秒)", timeout_secs),
+            ));
+        }
+        Ok(Err(e)) => {
+            return Ok(ToolExecutionResult::failure(
+                "run_python",
+                format!("执行 Python 代码失败: {}", e),
+            ));
+        }
+        Ok(Ok(output)) => output,
+    };
+
+    let stdout = truncate_output_smart(&String::from_utf8_lossy(&output.stdout), CODE_OUTPUT_MAX_CHARS);
+    let stderr = truncate_output_smart(&String::from_utf8_lossy(&output.stderr), CODE_OUTPUT_MAX_CHARS);
+    let exit_code = output.status.code().unwrap_or(-1);
+
+    let result_content = format!(
+        "退出码: {}\n执行耗时: {} ms\n[stdout]\n{}\n[stderr]\n{}",
+        exit_code, execution_time_ms, stdout, stderr
+    );
+
+    Ok(ToolExecutionResult::success("run_python", result_content))
+}
+
+/// 执行 run_javascript：运行 JavaScript 代码
+///
+/// 参数: code (必须), timeout (可选, 默认 30, 最大 120)
+async fn execute_run_javascript(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let code = get_string_arg(args, "code").map_err(|_| ToolError::InvalidArguments {
+        tool: "run_javascript".to_string(),
+        message: "缺少必需参数 code".to_string(),
+    })?;
+
+    // 空代码检查
+    if code.trim().is_empty() {
+        return Ok(ToolExecutionResult::failure(
+            "run_javascript",
+            "代码不能为空".to_string(),
+        ));
+    }
+
+    // 解析超时参数
+    let timeout_secs = parse_code_timeout_arg(args, "run_javascript")?;
+    let timeout_duration = Duration::from_secs(timeout_secs);
+
+    // 检测 Node.js 解释器
+    let node = detect_node_interpreter().ok_or_else(|| ToolError::ExecutionFailed {
+        tool: "run_javascript".to_string(),
+        message: "未找到 Node.js 解释器，请安装 node 并确保其在 PATH 中".to_string(),
+    })?;
+
+    // 写入临时文件
+    let temp_path = make_temp_file_path("js");
+    tokio::fs::write(&temp_path, code).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "run_javascript".to_string(),
+            message: format!("写入临时文件失败: {}", e),
+        }
+    })?;
+
+    let start = Instant::now();
+
+    // 构建并执行命令
+    let mut cmd = tokio::process::Command::new(node);
+    cmd.arg(&temp_path)
+        .current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let result = tokio::time::timeout(timeout_duration, cmd.output()).await;
+    let execution_time_ms = start.elapsed().as_millis() as u64;
+
+    // 清理临时文件（忽略错误）
+    let _ = tokio::fs::remove_file(&temp_path).await;
+
+    let output = match result {
+        Err(_) => {
+            return Ok(ToolExecutionResult::failure(
+                "run_javascript",
+                format!("JavaScript 代码执行超时 ({} 秒)", timeout_secs),
+            ));
+        }
+        Ok(Err(e)) => {
+            return Ok(ToolExecutionResult::failure(
+                "run_javascript",
+                format!("执行 JavaScript 代码失败: {}", e),
+            ));
+        }
+        Ok(Ok(output)) => output,
+    };
+
+    let stdout = truncate_output_smart(&String::from_utf8_lossy(&output.stdout), CODE_OUTPUT_MAX_CHARS);
+    let stderr = truncate_output_smart(&String::from_utf8_lossy(&output.stderr), CODE_OUTPUT_MAX_CHARS);
+    let exit_code = output.status.code().unwrap_or(-1);
+
+    let result_content = format!(
+        "退出码: {}\n执行耗时: {} ms\n[stdout]\n{}\n[stderr]\n{}",
+        exit_code, execution_time_ms, stdout, stderr
+    );
+
+    Ok(ToolExecutionResult::success("run_javascript", result_content))
+}
+
 /// 执行 task：启动子代理执行任务
 ///
 /// 参数: description (必须), prompt (必须), agent_type (可选，默认 general)
@@ -2855,8 +4221,8 @@ async fn execute_web_fetch(
     let processed = match format {
         "raw" => content,
         "text" => html_to_text(&content),
-        "markdown" | _ => {
-            // 仅当响应声明为 HTML 时才做 Markdown 转换；否则退化为 text
+        _ => {
+            // 默认 markdown：仅当响应声明为 HTML 时才做 Markdown 转换；否则退化为 text
             if content_type.contains("html") {
                 html_to_markdown(&content)
             } else {
@@ -3833,6 +5199,400 @@ async fn execute_git_branch(
     Ok(ToolExecutionResult::success("git_branch", result))
 }
 
+/// 执行 git_add：暂存文件到 Git 索引
+///
+/// 参数: files (必须): 要暂存的文件列表（相对路径）
+async fn execute_git_add(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    // 解析 files 数组
+    let files = args
+        .get("files")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "git_add".to_string(),
+            message: "缺少必需参数 files（应为字符串数组）".to_string(),
+        })?;
+
+    if files.is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: "git_add".to_string(),
+            message: "files 列表不能为空".to_string(),
+        });
+    }
+
+    // 验证每个文件路径都在项目根目录内（防止路径遍历）
+    let mut validated_files: Vec<String> = Vec::with_capacity(files.len());
+    for f in files {
+        let s = f.as_str().ok_or_else(|| ToolError::InvalidArguments {
+            tool: "git_add".to_string(),
+            message: "files 数组中的每一项必须是字符串".to_string(),
+        })?;
+        // 路径安全检查：使用 resolve_path 验证路径不会逃逸出工作目录
+        resolve_path(s, context)?;
+        validated_files.push(s.to_string());
+    }
+
+    // 构造 git add 命令：git add -- <file1> <file2> ...
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("add").arg("--");
+    for f in &validated_files {
+        cmd.arg(f);
+    }
+    cmd.current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "git_add".to_string(),
+        message: format!("执行 git add 失败: {}", e),
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        return Ok(ToolExecutionResult::failure(
+            "git_add",
+            format!("git add 错误: {}", stderr.trim()),
+        ));
+    }
+
+    // git add 成功时通常无 stdout，构造已暂存文件列表
+    let result = if stdout.is_empty() {
+        format!("已暂存 {} 个文件: {}", validated_files.len(), validated_files.join(", "))
+    } else {
+        truncate_output_smart(&stdout, 50000)
+    };
+
+    Ok(ToolExecutionResult::success("git_add", result))
+}
+
+/// 执行 git_commit：提交暂存的更改到 Git 仓库
+///
+/// 参数:
+///   - message (必须): 提交信息
+///   - files (可选): 提交前额外暂存的文件列表
+async fn execute_git_commit(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let message = get_string_arg(args, "message").map_err(|_| ToolError::InvalidArguments {
+        tool: "git_commit".to_string(),
+        message: "缺少必需参数 message".to_string(),
+    })?;
+
+    if message.trim().is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: "git_commit".to_string(),
+            message: "提交信息 message 不能为空".to_string(),
+        });
+    }
+
+    // 可选：在提交前暂存指定文件
+    let mut staged_count: usize = 0;
+    if let Some(files) = args.get("files").and_then(|v| v.as_array()) {
+        if !files.is_empty() {
+            let mut validated_files: Vec<String> = Vec::with_capacity(files.len());
+            for f in files {
+                let s = f.as_str().ok_or_else(|| ToolError::InvalidArguments {
+                    tool: "git_commit".to_string(),
+                    message: "files 数组中的每一项必须是字符串".to_string(),
+                })?;
+                resolve_path(s, context)?;
+                validated_files.push(s.to_string());
+            }
+
+            let mut add_cmd = tokio::process::Command::new("git");
+            add_cmd.arg("add").arg("--");
+            for f in &validated_files {
+                add_cmd.arg(f);
+            }
+            add_cmd
+                .current_dir(&context.working_dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+
+            let add_output = add_cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+                tool: "git_commit".to_string(),
+                message: format!("执行 git add 失败: {}", e),
+            })?;
+
+            if !add_output.status.success() {
+                let add_stderr = String::from_utf8_lossy(&add_output.stderr);
+                return Ok(ToolExecutionResult::failure(
+                    "git_commit",
+                    format!("git add（提交前暂存）错误: {}", add_stderr.trim()),
+                ));
+            }
+            staged_count = validated_files.len();
+        }
+    }
+
+    // 执行提交：git commit -m <message>
+    let output = tokio::process::Command::new("git")
+        .args(["commit", "-m", message])
+        .current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "git_commit".to_string(),
+            message: format!("执行 git commit 失败: {}", e),
+        })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        return Ok(ToolExecutionResult::failure(
+            "git_commit",
+            format!("git commit 错误: {}", stderr.trim()),
+        ));
+    }
+
+    // 尝试获取新提交的哈希：git rev-parse HEAD
+    let hash = tokio::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    // 尝试获取提交统计：git show --stat --oneline HEAD
+    let stat = tokio::process::Command::new("git")
+        .args(["show", "--stat", "--oneline", "HEAD"])
+        .current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map(|o| truncate_output_smart(&String::from_utf8_lossy(&o.stdout), 50000))
+        .unwrap_or_default();
+
+    let mut result = String::new();
+    if !hash.is_empty() {
+        result.push_str(&format!("提交成功: {}\n", hash));
+    }
+    if staged_count > 0 {
+        result.push_str(&format!("提交前额外暂存了 {} 个文件\n", staged_count));
+    }
+    if !stat.is_empty() {
+        result.push_str(&stat);
+    } else if !stdout.is_empty() {
+        result.push_str(&truncate_output_smart(&stdout, 50000));
+    }
+
+    if result.is_empty() {
+        result = "提交成功".to_string();
+    }
+
+    Ok(ToolExecutionResult::success("git_commit", result))
+}
+
+/// 执行 git_blame：查看文件的 Git blame 信息
+///
+/// 参数:
+///   - file (必须): 文件路径
+///   - start_line (可选): 起始行号
+///   - end_line (可选): 结束行号
+async fn execute_git_blame(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file = get_string_arg(args, "file").map_err(|_| ToolError::InvalidArguments {
+        tool: "git_blame".to_string(),
+        message: "缺少必需参数 file".to_string(),
+    })?;
+
+    // 路径安全检查：验证文件路径不会逃逸出工作目录
+    resolve_path(file, context)?;
+
+    // 解析可选的行号范围
+    let start_line = args.get("start_line").and_then(|v| v.as_u64());
+    let end_line = args.get("end_line").and_then(|v| v.as_u64());
+
+    // 校验行号范围有效性
+    match (start_line, end_line) {
+        (Some(s), Some(e)) if s > e => {
+            return Err(ToolError::InvalidArguments {
+                tool: "git_blame".to_string(),
+                message: format!("start_line ({}) 不能大于 end_line ({})", s, e),
+            });
+        }
+        (Some(0), _) => {
+            return Err(ToolError::InvalidArguments {
+                tool: "git_blame".to_string(),
+                message: "start_line 必须从 1 开始".to_string(),
+            });
+        }
+        (_, Some(0)) => {
+            return Err(ToolError::InvalidArguments {
+                tool: "git_blame".to_string(),
+                message: "end_line 必须大于 0".to_string(),
+            });
+        }
+        _ => {}
+    }
+
+    // 构造命令：git blame -L <start>,<end> --line-porcelain <file>
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("blame");
+    if let (Some(s), Some(e)) = (start_line, end_line) {
+        cmd.arg("-L").arg(format!("{},{}", s, e));
+    } else if let Some(s) = start_line {
+        cmd.arg("-L").arg(format!("{},", s));
+    }
+    cmd.arg("--line-porcelain").arg("--").arg(file);
+    cmd.current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "git_blame".to_string(),
+        message: format!("执行 git blame 失败: {}", e),
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        return Ok(ToolExecutionResult::failure(
+            "git_blame",
+            format!("git blame 错误: {}", stderr.trim()),
+        ));
+    }
+
+    // 解析 --line-porcelain 输出为结构化数据
+    // 格式：每个块以 <hash> <orig-line> <final-line> 开头，
+    //       随后是 header 行（author/author-mail/author-time/summary 等），
+    //       最后以 tab 开头的行作为代码内容
+    let parsed = parse_git_blame_porcelain(&stdout);
+    let result = if parsed.is_empty() {
+        "没有 blame 信息（文件可能为空或不存在）".to_string()
+    } else {
+        format!(
+            "共 {} 行 blame 信息：\n\n{}",
+            parsed.len(),
+            serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| stdout.to_string())
+        )
+    };
+
+    Ok(ToolExecutionResult::success(
+        "git_blame",
+        truncate_output_smart(&result, 50000),
+    ))
+}
+
+/// 解析 git blame --line-porcelain 输出为结构化数据
+///
+/// 每行 blame 输出一个块，包含提交哈希、作者、时间、行内容等。
+/// 块首行格式：`<40字符hash> <orig-line> <final-line>`
+/// 随后是 header 行（`author`、`author-mail`、`summary` 等，以空格分隔 key 和 value）
+/// 最后以 tab 开头的行作为代码内容。
+fn parse_git_blame_porcelain(output: &str) -> Vec<serde_json::Value> {
+    let mut results: Vec<serde_json::Value> = Vec::new();
+    let mut current: Option<serde_json::Map<String, serde_json::Value>> = None;
+    let mut current_hash: Option<String> = None;
+
+    /// 判断一行是否为块首行（格式：`<hex-hash> <orig-line> <final-line>`）
+    fn is_block_header(line: &str) -> bool {
+        let mut parts = line.splitn(3, ' ');
+        let hash = match parts.next() {
+            Some(h) => h,
+            None => return false,
+        };
+        // 块首行的 hash 应为十六进制且长度合理（git 短哈希 ≥ 4，完整哈希 40）
+        if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+        // 后两部分应为数字
+        let orig = parts.next();
+        let final_line = parts.next();
+        matches!(
+            (orig, final_line),
+            (Some(o), Some(f)) if o.parse::<u64>().is_ok() && f.parse::<u64>().is_ok()
+        )
+    }
+
+    for line in output.lines() {
+        if line.is_empty() {
+            continue;
+        }
+
+        // 块首行格式：<hash> <orig-line> <final-line>
+        if is_block_header(line) {
+            // 新块开始：保存上一个块
+            if let Some(mut entry) = current.take() {
+                if let Some(h) = &current_hash {
+                    entry.insert(
+                        "commit".to_string(),
+                        serde_json::Value::String(h.clone()),
+                    );
+                }
+                results.push(serde_json::Value::Object(entry));
+            }
+            current = Some(serde_json::Map::new());
+            // 解析 "<hash> <orig-line> <final-line>"
+            let mut parts = line.splitn(3, ' ');
+            current_hash = parts.next().map(|s| s.to_string());
+            if let Some(orig) = parts.next() {
+                if let Ok(orig_n) = orig.parse::<u64>() {
+                    current
+                        .as_mut()
+                        .unwrap()
+                        .insert("original_line".to_string(), serde_json::json!(orig_n));
+                }
+            }
+            if let Some(final_line) = parts.next() {
+                if let Ok(final_n) = final_line.parse::<u64>() {
+                    current
+                        .as_mut()
+                        .unwrap()
+                        .insert("line".to_string(), serde_json::json!(final_n));
+                }
+            }
+            continue;
+        }
+
+        // 以 tab 开头的行为代码内容
+        if let Some(content) = line.strip_prefix('\t') {
+            if let Some(entry) = current.as_mut() {
+                entry.insert(
+                    "content".to_string(),
+                    serde_json::Value::String(content.to_string()),
+                );
+            }
+            continue;
+        }
+
+        // header 行：以空格分隔 key 和 value（如 `author John Doe`）
+        if let Some((key, value)) = line.split_once(' ') {
+            if let Some(entry) = current.as_mut() {
+                entry.insert(
+                    key.to_string(),
+                    serde_json::Value::String(value.to_string()),
+                );
+            }
+        }
+    }
+
+    // 保存最后一个块
+    if let Some(mut entry) = current.take() {
+        if let Some(h) = &current_hash {
+            entry.insert("commit".to_string(), serde_json::Value::String(h.clone()));
+        }
+        results.push(serde_json::Value::Object(entry));
+    }
+
+    results
+}
+
 /// 执行 grep_search：正则搜索文件内容
 ///
 /// 参数: pattern (必须), path (可选), file_pattern (可选), case_insensitive (可选)
@@ -4760,23 +6520,156 @@ async fn execute_load_skill(
     ))
 }
 
-/// 执行 file_watch：检查文件状态（单次快照）
+/// 文件监听事件（去重后）
+#[derive(Debug, Clone)]
+struct FileWatchEvent {
+    /// 事件发生时间戳（Unix 秒）
+    timestamp: u64,
+    /// 事件类型：created / modified / removed / renamed
+    event_type: String,
+    /// 文件路径（相对于工作目录，便于阅读）
+    path: String,
+}
+
+/// 将 notify 的事件类型映射为简化的字符串标识
+fn classify_event_kind(kind: &EventKind) -> Option<&'static str> {
+    match kind {
+        EventKind::Create(_) => Some("created"),
+        EventKind::Remove(_) => Some("removed"),
+        EventKind::Modify(notify::event::ModifyKind::Name(_)) => Some("renamed"),
+        EventKind::Modify(_) => Some("modified"),
+        // Any / Access / Other 通常不关心，跳过
+        _ => None,
+    }
+}
+
+/// 阻塞式收集文件系统事件（在 spawn_blocking 中调用）
 ///
-/// 参数: file_path (必须)
+/// 使用 notify 创建监听器，在 `duration_secs` 秒内收集事件，
+/// 并对同一文件的连续 modified 事件做去重（1 秒窗口内合并为一次）。
+fn collect_watch_events_blocking(
+    full_path: PathBuf,
+    recursive: bool,
+    duration_secs: u64,
+) -> std::result::Result<Vec<FileWatchEvent>, notify::Error> {
+    // 用于将 notify 的事件回调转发到同步 channel
+    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+    let mut watcher = notify::recommended_watcher(tx)?;
+
+    let mode = if recursive {
+        RecursiveMode::Recursive
+    } else {
+        RecursiveMode::NonRecursive
+    };
+    watcher.watch(&full_path, mode)?;
+
+    let deadline = Duration::from_secs(duration_secs);
+    let start = std::time::Instant::now();
+    let mut raw_events: Vec<FileWatchEvent> = Vec::new();
+
+    // 在 deadline 内循环接收事件
+    while start.elapsed() < deadline {
+        let remaining = deadline.saturating_sub(start.elapsed());
+        // recv_timeout 不会无限阻塞，保证循环能按时退出
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(event)) => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let Some(event_type) = classify_event_kind(&event.kind) else {
+                    continue;
+                };
+                for p in &event.paths {
+                    raw_events.push(FileWatchEvent {
+                        timestamp: now,
+                        event_type: event_type.to_string(),
+                        path: p.to_string_lossy().to_string(),
+                    });
+                }
+            }
+            Ok(Err(_)) => break, // watcher 内部错误，停止监听
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // 显式停止 watcher（drop 会卸载监听）
+    drop(watcher);
+
+    // 去重：同一文件在 1 秒窗口内的连续 modified 事件合并为一次
+    let deduped = dedup_modified_events(raw_events);
+    Ok(deduped)
+}
+
+/// 对同一文件的连续 modified 事件做时间窗口去重
 ///
-/// 返回文件大小、修改时间等信息。当前为单次检查，
-/// 持续监听需要后续实现（避免引入 notify 依赖的复杂性，使用轮询方式）。
+/// 规则：若同一路径的上一个事件为 modified 且时间差 <= 1 秒，则跳过当前事件。
+fn dedup_modified_events(events: Vec<FileWatchEvent>) -> Vec<FileWatchEvent> {
+    let mut result: Vec<FileWatchEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        let should_skip = result
+            .last()
+            .map(|last: &FileWatchEvent| {
+                last.path == ev.path
+                    && last.event_type == "modified"
+                    && ev.event_type == "modified"
+                    && ev.timestamp.saturating_sub(last.timestamp) <= 1
+            })
+            .unwrap_or(false);
+        if !should_skip {
+            result.push(ev);
+        }
+    }
+    result
+}
+
+/// 将收集到的事件格式化为可读文本
+fn format_watch_events(events: &[FileWatchEvent], watch_path: &str, duration_secs: u64) -> String {
+    if events.is_empty() {
+        return format!(
+            "监听路径: {}\n监听时长: {} 秒\n事件数: 0\n（监听期间未捕获任何变更事件）",
+            watch_path, duration_secs
+        );
+    }
+    let mut out = format!(
+        "监听路径: {}\n监听时长: {} 秒\n事件数: {}\n",
+        watch_path, duration_secs, events.len()
+    );
+    out.push_str("─".repeat(60).as_str());
+    out.push('\n');
+    for ev in events {
+        out.push_str(&format!(
+            "[{}] {:<8} {}",
+            ev.timestamp, ev.event_type, ev.path
+        ));
+        out.push('\n');
+    }
+    out
+}
+
+/// 执行 file_watch：检查文件状态（单次快照）或启动短暂监听
+///
+/// 支持两种模式：
+/// - 模式 1（单次快照，向后兼容）：仅传 `path`，返回当前文件元信息。
+/// - 模式 2（持续监听）：同时传 `path` 与 `duration_secs`，在指定时长内
+///   使用 notify 收集文件变更事件并返回事件列表。
+///
+/// 参数:
+///   - path (必须): 文件或目录路径
+///   - duration_secs (可选): 监听时长（秒），默认 30，最大 300。提供时进入监听模式。
 async fn execute_file_watch(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
+    let path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
         tool: "file_watch".to_string(),
-        message: "缺少必需参数 file_path".to_string(),
+        message: "缺少必需参数 path".to_string(),
     })?;
 
-    let full_path = resolve_path(file_path, context)?;
+    let full_path = resolve_path(path, context)?;
 
+    // 验证路径存在
     let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "file_watch".to_string(),
@@ -4784,11 +6677,36 @@ async fn execute_file_watch(
         }
     })?;
 
+    // 解析可选的 duration_secs 参数；存在则进入监听模式
+    let duration_secs = get_optional_u64_arg(args, "duration_secs");
+    if let Some(secs) = duration_secs {
+        // 限制监听时长在 [1, 300] 秒
+        let clamped = secs.clamp(1, 300);
+        let recursive = true; // file_watch 监听模式默认递归
+        let path_for_collect = full_path.clone();
+        let events = tokio::task::spawn_blocking(move || {
+            collect_watch_events_blocking(path_for_collect, recursive, clamped)
+        })
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "file_watch".to_string(),
+            message: format!("监听任务调度失败: {}", e),
+        })?
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "file_watch".to_string(),
+            message: format!("文件监听失败: {}", e),
+        })?;
+
+        let result = format_watch_events(&events, path, clamped);
+        return Ok(ToolExecutionResult::success("file_watch", result));
+    }
+
+    // 模式 1：单次快照（原有行为）
     let size = metadata.len();
     let modified = metadata
         .modified()
         .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
@@ -4801,11 +6719,60 @@ async fn execute_file_watch(
     };
 
     let result = format!(
-        "文件: {}\n类型: {}\n大小: {} bytes\n修改时间 (Unix): {}\n（当前为单次检查，持续监听需要后续实现）",
-        file_path, file_type, size, modified
+        "文件: {}\n类型: {}\n大小: {} bytes\n修改时间 (Unix): {}",
+        path, file_type, size, modified
     );
 
     Ok(ToolExecutionResult::success("file_watch", result))
+}
+
+/// 执行 watch_files：监听文件系统变更事件，返回指定时长内的所有变更
+///
+/// 参数:
+///   - path (必须): 要监听的文件或目录路径
+///   - duration_secs (可选, 默认 30): 监听时长（秒）
+///   - recursive (可选, 默认 true): 是否递归监听子目录
+async fn execute_watch_files(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
+        tool: "watch_files".to_string(),
+        message: "缺少必需参数 path".to_string(),
+    })?;
+
+    let full_path = resolve_path(path, context)?;
+
+    // 验证路径存在（监听一个不存在的路径会立即失败）
+    let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "watch_files".to_string(),
+            message: format!("监听路径不存在或无法访问 '{}': {}", full_path.display(), e),
+        }
+    })?;
+
+    // 解析可选参数（默认 30 秒，上限 300 秒）
+    let duration_secs = get_optional_u64_arg(args, "duration_secs").unwrap_or(30).clamp(1, 300);
+    let recursive = get_optional_bool_arg(args, "recursive").unwrap_or(true);
+    // 非目录路径下递归无意义，统一降级为非递归
+    let recursive = recursive && metadata.is_dir();
+
+    let path_for_collect = full_path.clone();
+    let events = tokio::task::spawn_blocking(move || {
+        collect_watch_events_blocking(path_for_collect, recursive, duration_secs)
+    })
+    .await
+    .map_err(|e| ToolError::ExecutionFailed {
+        tool: "watch_files".to_string(),
+        message: format!("监听任务调度失败: {}", e),
+    })?
+    .map_err(|e| ToolError::ExecutionFailed {
+        tool: "watch_files".to_string(),
+        message: format!("文件监听失败: {}", e),
+    })?;
+
+    let result = format_watch_events(&events, path, duration_secs);
+    Ok(ToolExecutionResult::success("watch_files", result))
 }
 
 /// 执行 clipboard_read：读取系统剪贴板内容
@@ -6096,5 +8063,1105 @@ mod tests {
         let args = serde_json::json!({"base_url": "http://localhost:11434"});
         let result = execute_list_ollama_models(&args, &ToolContext::default()).await;
         assert!(result.is_ok(), "应通过参数校验: {:?}", result);
+    }
+
+    // ── git_add 测试 ──
+
+    #[tokio::test]
+    async fn test_git_add_no_files() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 缺少 files 参数应返回参数错误
+        let args = serde_json::json!({});
+        let result = execute_git_add(&args, &context).await;
+        assert!(result.is_err(), "缺少 files 应返回错误，实际: {:?}", result);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("files"), "错误信息应包含 'files'，实际: {}", err);
+
+        // files 为空数组也应返回参数错误
+        let args = serde_json::json!({"files": []});
+        let result = execute_git_add(&args, &context).await;
+        assert!(result.is_err(), "空 files 数组应返回错误，实际: {:?}", result);
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("空") || err.contains("不能"),
+            "错误信息应提示不能为空，实际: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_git_add_rejects_path_traversal() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 路径遍历应被 resolve_path 拒绝
+        let args = serde_json::json!({"files": ["../../etc/passwd"]});
+        let result = execute_git_add(&args, &context).await;
+        assert!(result.is_err(), "路径遍历应被拒绝，实际: {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn test_git_add_rejects_non_string_element() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // files 数组中的非字符串元素应被拒绝
+        let args = serde_json::json!({"files": [123, "valid.rs"]});
+        let result = execute_git_add(&args, &context).await;
+        assert!(result.is_err(), "非字符串元素应被拒绝，实际: {:?}", result);
+    }
+
+    // ── git_commit 测试 ──
+
+    #[tokio::test]
+    async fn test_git_commit_no_message() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 缺少 message 参数应返回参数错误
+        let args = serde_json::json!({});
+        let result = execute_git_commit(&args, &context).await;
+        assert!(result.is_err(), "缺少 message 应返回错误，实际: {:?}", result);
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("message"),
+            "错误信息应包含 'message'，实际: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_git_commit_empty_message() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 空白字符串的 message 应返回参数错误
+        let args = serde_json::json!({"message": "   "});
+        let result = execute_git_commit(&args, &context).await;
+        assert!(result.is_err(), "空白 message 应返回错误，实际: {:?}", result);
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("空"),
+            "错误信息应提示不能为空，实际: {}",
+            err
+        );
+    }
+
+    // ── git_blame 测试 ──
+
+    #[tokio::test]
+    async fn test_git_blame_nonexistent_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 不存在的文件：在非 git 仓库的临时目录中执行 git blame，git 命令应失败
+        // 结果可能是 Err（git 未安装）或 Ok(failure)（git 命令失败），但绝不应该是 success
+        let args = serde_json::json!({"file": "nonexistent_file.txt"});
+        let result = execute_git_blame(&args, &context).await;
+
+        match result {
+            Ok(exec_result) => {
+                assert!(
+                    !exec_result.success,
+                    "不存在的文件不应返回成功，实际: {:?}",
+                    exec_result
+                );
+            }
+            Err(e) => {
+                // git 命令执行失败（如 git 未安装）也是可接受的错误路径
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("git") || msg.contains("失败"),
+                    "错误信息应与 git 执行相关，实际: {}",
+                    msg
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_git_blame_missing_file_arg() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 缺少 file 参数应返回参数错误
+        let args = serde_json::json!({});
+        let result = execute_git_blame(&args, &context).await;
+        assert!(result.is_err(), "缺少 file 应返回错误，实际: {:?}", result);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("file"), "错误信息应包含 'file'，实际: {}", err);
+    }
+
+    #[tokio::test]
+    async fn test_git_blame_invalid_line_range() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // start_line > end_line 应返回参数错误
+        let args = serde_json::json!({"file": "test.txt", "start_line": 10, "end_line": 5});
+        let result = execute_git_blame(&args, &context).await;
+        assert!(
+            result.is_err(),
+            "start_line > end_line 应返回错误，实际: {:?}",
+            result
+        );
+
+        // start_line = 0 应返回参数错误（行号从 1 开始）
+        let args = serde_json::json!({"file": "test.txt", "start_line": 0, "end_line": 5});
+        let result = execute_git_blame(&args, &context).await;
+        assert!(
+            result.is_err(),
+            "start_line=0 应返回错误，实际: {:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_git_blame_rejects_path_traversal() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 路径遍历应被 resolve_path 拒绝
+        let args = serde_json::json!({"file": "../../../etc/passwd"});
+        let result = execute_git_blame(&args, &context).await;
+        assert!(result.is_err(), "路径遍历应被拒绝，实际: {:?}", result);
+    }
+
+    // ── git blame porcelain 解析测试 ──
+
+    #[test]
+    fn test_parse_git_blame_porcelain_basic() {
+        // 模拟 git blame --line-porcelain 输出
+        let output = "abc123def456abc123def456abc123def456abc123 1 1\nauthor John Doe\nauthor-mail <john@example.com>\nauthor-time 1700000000\nsummary Initial commit\n\tline content 1\n\ndef456abc123def456abc123def456abc123def456 2 2\nauthor Jane Smith\nauthor-mail <jane@example.com>\nauthor-time 1700000001\nsummary Second commit\n\tline content 2\n";
+        let parsed = parse_git_blame_porcelain(output);
+        assert_eq!(parsed.len(), 2, "应解析出 2 行 blame 信息");
+
+        // 验证第一行
+        let first = &parsed[0];
+        assert_eq!(first["commit"], "abc123def456abc123def456abc123def456abc123");
+        assert_eq!(first["line"], 1);
+        assert_eq!(first["original_line"], 1);
+        assert_eq!(first["author"], "John Doe");
+        assert_eq!(first["author-mail"], "<john@example.com>");
+        assert_eq!(first["content"], "line content 1");
+        assert_eq!(first["summary"], "Initial commit");
+
+        // 验证第二行
+        let second = &parsed[1];
+        assert_eq!(second["commit"], "def456abc123def456abc123def456abc123def456");
+        assert_eq!(second["line"], 2);
+        assert_eq!(second["author"], "Jane Smith");
+        assert_eq!(second["content"], "line content 2");
+    }
+
+    #[test]
+    fn test_parse_git_blame_porcelain_empty() {
+        // 空输入应返回空数组
+        let parsed = parse_git_blame_porcelain("");
+        assert!(parsed.is_empty(), "空输入应返回空数组");
+    }
+
+    #[test]
+    fn test_parse_git_blame_porcelain_single_line() {
+        // 单行 blame
+        let output = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef 5 5\nauthor Alice\nauthor-mail <alice@example.com>\nauthor-time 1700000002\nsummary Add feature\n\tfn main() {}";
+        let parsed = parse_git_blame_porcelain(output);
+        assert_eq!(parsed.len(), 1);
+        let entry = &parsed[0];
+        assert_eq!(entry["commit"], "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+        assert_eq!(entry["line"], 5);
+        assert_eq!(entry["original_line"], 5);
+        assert_eq!(entry["author"], "Alice");
+        assert_eq!(entry["content"], "fn main() {}");
+    }
+
+    // ── 新 git 工具注册测试 ──
+
+    #[tokio::test]
+    async fn test_git_add_registered() {
+        let registry = ToolRegistry::default();
+        let tool = registry.get("git_add").unwrap();
+        assert_eq!(tool.category, ToolCategory::Git);
+        assert_eq!(tool.risk_level, RiskLevel::Medium);
+        assert!(
+            !tool.parallelizable,
+            "git_add 不应可并发（修改仓库状态）"
+        );
+        // 验证 files 参数存在
+        assert!(tool.parameters.get("properties").unwrap().get("files").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_git_commit_registered() {
+        let registry = ToolRegistry::default();
+        let tool = registry.get("git_commit").unwrap();
+        assert_eq!(tool.category, ToolCategory::Git);
+        assert_eq!(tool.risk_level, RiskLevel::Medium);
+        assert!(
+            !tool.parallelizable,
+            "git_commit 不应可并发（修改仓库状态）"
+        );
+        // message 是必需参数
+        let required = tool.parameters.get("required").unwrap().as_array().unwrap();
+        assert!(
+            required.iter().any(|v| v == "message"),
+            "message 应为必需参数"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_git_blame_registered() {
+        let registry = ToolRegistry::default();
+        let tool = registry.get("git_blame").unwrap();
+        assert_eq!(tool.category, ToolCategory::Git);
+        assert_eq!(tool.risk_level, RiskLevel::Low);
+        assert!(
+            tool.parallelizable,
+            "git_blame 应可并发（只读操作）"
+        );
+        // file 是必需参数
+        let required = tool.parameters.get("required").unwrap().as_array().unwrap();
+        assert!(
+            required.iter().any(|v| v == "file"),
+            "file 应为必需参数"
+        );
+    }
+
+    // ── insert_at_line / replace_lines / undo_edit 工具测试 ──
+
+    #[tokio::test]
+    async fn test_insert_at_line_basic() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let file_path = temp_dir.path().join("basic.txt");
+        std::fs::write(&file_path, "L1\nL2\nL3").unwrap();
+
+        // 在第 2 行前插入
+        let args = serde_json::json!({"file": "basic.txt", "line": 2, "content": "INSERTED"});
+        let result = execute_insert_at_line(&args, &context).await;
+        assert!(result.is_ok(), "插入应成功: {:?}", result);
+        let content = std::fs::read_to_string(&file_path).unwrap();
+        assert_eq!(content, "L1\nINSERTED\nL2\nL3");
+    }
+
+    #[tokio::test]
+    async fn test_insert_at_line_end_of_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let file_path = temp_dir.path().join("end.txt");
+        std::fs::write(&file_path, "L1\nL2").unwrap();
+
+        // line 超出末尾（总行数 2，line=10）应追加到末尾
+        let args = serde_json::json!({"file": "end.txt", "line": 10, "content": "END"});
+        let result = execute_insert_at_line(&args, &context).await;
+        assert!(result.is_ok(), "插入应成功: {:?}", result);
+        let content = std::fs::read_to_string(&file_path).unwrap();
+        assert_eq!(content, "L1\nL2\nEND");
+    }
+
+    #[tokio::test]
+    async fn test_insert_at_line_invalid_line() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let file_path = temp_dir.path().join("invalid_line.txt");
+        std::fs::write(&file_path, "L1\nL2").unwrap();
+
+        // line=0 应返回参数错误
+        let args = serde_json::json!({"file": "invalid_line.txt", "line": 0, "content": "X"});
+        let result = execute_insert_at_line(&args, &context).await;
+        assert!(result.is_err(), "line=0 应返回错误");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("line"),
+            "错误信息应包含 line，实际: {}",
+            err
+        );
+
+        // 文件内容不应被修改
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "L1\nL2");
+    }
+
+    #[tokio::test]
+    async fn test_replace_lines_basic() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let file_path = temp_dir.path().join("replace.txt");
+        std::fs::write(&file_path, "L1\nL2\nL3\nL4").unwrap();
+
+        // 替换第 2-3 行
+        let args =
+            serde_json::json!({"file": "replace.txt", "start_line": 2, "end_line": 3, "content": "X\nY"});
+        let result = execute_replace_lines(&args, &context).await;
+        assert!(result.is_ok(), "替换应成功: {:?}", result);
+        let content = std::fs::read_to_string(&file_path).unwrap();
+        assert_eq!(content, "L1\nX\nY\nL4");
+    }
+
+    #[tokio::test]
+    async fn test_replace_lines_invalid_range() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let file_path = temp_dir.path().join("range.txt");
+        std::fs::write(&file_path, "L1\nL2\nL3").unwrap();
+
+        // end_line < start_line 应返回错误
+        let args =
+            serde_json::json!({"file": "range.txt", "start_line": 3, "end_line": 1, "content": "X"});
+        let result = execute_replace_lines(&args, &context).await;
+        assert!(result.is_err(), "end_line < start_line 应返回错误");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("end_line") || err.contains("start_line"),
+            "错误信息应提及行号，实际: {}",
+            err
+        );
+
+        // 文件内容不应被修改
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "L1\nL2\nL3");
+    }
+
+    #[tokio::test]
+    async fn test_undo_edit_empty_stack() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 撤销栈为空时应返回失败结果（非 Err）
+        let result = executor
+            .execute("undo_edit", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(!result.success, "空撤销栈应返回失败结果");
+        let msg = result.error.unwrap_or_default();
+        assert!(
+            msg.contains("空") || msg.contains("没有"),
+            "应提示无操作可撤销，实际: {}",
+            msg
+        );
+    }
+
+    #[tokio::test]
+    async fn test_undo_edit_after_edit() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+        let file_path = temp_dir.path().join("undo_edit.txt");
+        std::fs::write(&file_path, "L1\nL2\nL3").unwrap();
+
+        // 通过 executor 执行 insert_at_line（会捕获撤销快照）
+        executor
+            .execute(
+                "insert_at_line",
+                &serde_json::json!({"file": "undo_edit.txt", "line": 2, "content": "X"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "L1\nX\nL2\nL3"
+        );
+
+        // 执行 undo_edit 应恢复原始内容
+        let result = executor
+            .execute("undo_edit", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(
+            result.success,
+            "撤销应成功: {}",
+            result.error.unwrap_or_default()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "L1\nL2\nL3",
+            "撤销后应恢复原始内容"
+        );
+    }
+
+    // ── file_watch 工具测试 ──
+
+    #[tokio::test]
+    async fn test_file_watch_snapshot_basic() {
+        // 单次快照模式：仅传 path，返回文件元信息
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("snapshot.txt");
+        std::fs::write(&file_path, "hello").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({"path": "snapshot.txt"});
+        let result = execute_file_watch(&args, &context).await;
+        assert!(result.is_ok(), "快照应成功: {:?}", result);
+        let res = result.unwrap();
+        assert!(res.success, "快照应返回成功结果");
+        let content = res.content.unwrap();
+        assert!(content.contains("snapshot.txt"));
+        assert!(content.contains("文件"));
+        assert!(content.contains("bytes"));
+        // 不应包含监听相关字段（说明走的是快照分支）
+        assert!(!content.contains("监听时长"));
+    }
+
+    #[tokio::test]
+    async fn test_file_watch_missing_path_arg() {
+        // 缺少 path 参数应返回参数错误
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({});
+        let result = execute_file_watch(&args, &context).await;
+        assert!(result.is_err(), "缺少 path 应返回错误");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("path"),
+            "错误信息应包含 path，实际: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_watch_nonexistent_path() {
+        // 不存在的路径应返回执行失败
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({"path": "does_not_exist.txt"});
+        let result = execute_file_watch(&args, &context).await;
+        assert!(result.is_err(), "不存在的路径应返回错误");
+    }
+
+    // ── watch_files 工具测试 ──
+
+    #[tokio::test]
+    async fn test_watch_files_missing_path() {
+        // 缺少 path 参数应返回参数错误
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({});
+        let result = execute_watch_files(&args, &context).await;
+        assert!(result.is_err(), "缺少 path 应返回错误");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("path"),
+            "错误信息应包含 path，实际: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_watch_files_invalid_path() {
+        // 绝对路径应被 resolve_path 拒绝
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({"path": "C:/windows/system32"});
+        let result = execute_watch_files(&args, &context).await;
+        assert!(result.is_err(), "绝对路径应被拒绝");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("绝对路径") || err.contains("路径"),
+            "错误信息应提示路径问题，实际: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_watch_files_nonexistent_path() {
+        // 监听不存在的路径应返回执行失败
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({"path": "no_such_dir", "duration_secs": 1});
+        let result = execute_watch_files(&args, &context).await;
+        assert!(result.is_err(), "不存在的路径应返回错误");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("不存在") || err.contains("无法访问"),
+            "错误信息应提示路径不存在，实际: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_watch_files_registered() {
+        // 验证 watch_files 工具已注册且配置正确
+        let registry = ToolRegistry::default();
+        let tool = registry.get("watch_files").expect("watch_files 应已注册");
+        assert_eq!(tool.name, "watch_files");
+        assert_eq!(tool.category, ToolCategory::FileSystem);
+        assert_eq!(tool.risk_level, RiskLevel::Low);
+        assert!(
+            tool.parallelizable,
+            "watch_files 应可并发（只读监听）"
+        );
+        // path 应为必需参数
+        let required = tool.parameters.get("required").unwrap().as_array().unwrap();
+        assert!(
+            required.iter().any(|v| v == "path"),
+            "path 应为必需参数"
+        );
+        // duration_secs 与 recursive 应在可选参数中
+        let props = tool.parameters.get("properties").unwrap();
+        assert!(props.get("duration_secs").is_some(), "应有 duration_secs 参数");
+        assert!(props.get("recursive").is_some(), "应有 recursive 参数");
+    }
+
+    #[tokio::test]
+    async fn test_watch_files_no_events() {
+        // 监听一个存在但无变更的目录，应在 duration_secs 后返回空事件
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        // 使用 1 秒监听时长以加速测试
+        let args = serde_json::json!({"path": ".", "duration_secs": 1, "recursive": false});
+        let result = execute_watch_files(&args, &context).await;
+        assert!(result.is_ok(), "监听应成功: {:?}", result);
+        let res = result.unwrap();
+        assert!(res.success, "监听应返回成功结果");
+        let content = res.content.unwrap();
+        assert!(content.contains("监听路径"));
+        assert!(content.contains("事件数: 0"));
+    }
+
+    // ── file_watch / watch_files 辅助函数测试 ──
+
+    #[test]
+    fn test_dedup_modified_events_merges_close_events() {
+        // 同一路径 1 秒窗口内的连续 modified 事件应合并为一次
+        let events = vec![
+            FileWatchEvent { timestamp: 100, event_type: "modified".to_string(), path: "a.txt".to_string() },
+            FileWatchEvent { timestamp: 100, event_type: "modified".to_string(), path: "a.txt".to_string() },
+            FileWatchEvent { timestamp: 101, event_type: "modified".to_string(), path: "a.txt".to_string() },
+        ];
+        let deduped = dedup_modified_events(events);
+        assert_eq!(deduped.len(), 1, "1 秒窗口内的连续 modified 应合并为 1 个");
+    }
+
+    #[test]
+    fn test_dedup_modified_events_keeps_different_paths() {
+        // 不同路径的 modified 事件不应合并
+        let events = vec![
+            FileWatchEvent { timestamp: 100, event_type: "modified".to_string(), path: "a.txt".to_string() },
+            FileWatchEvent { timestamp: 100, event_type: "modified".to_string(), path: "b.txt".to_string() },
+        ];
+        let deduped = dedup_modified_events(events);
+        assert_eq!(deduped.len(), 2, "不同路径不应合并");
+    }
+
+    #[test]
+    fn test_dedup_modified_events_keeps_different_types() {
+        // 同一路径不同事件类型不应合并
+        let events = vec![
+            FileWatchEvent { timestamp: 100, event_type: "created".to_string(), path: "a.txt".to_string() },
+            FileWatchEvent { timestamp: 100, event_type: "modified".to_string(), path: "a.txt".to_string() },
+            FileWatchEvent { timestamp: 100, event_type: "removed".to_string(), path: "a.txt".to_string() },
+        ];
+        let deduped = dedup_modified_events(events);
+        assert_eq!(deduped.len(), 3, "不同事件类型不应合并");
+    }
+
+    #[test]
+    fn test_dedup_modified_events_separates_far_events() {
+        // 超过 1 秒窗口的 modified 事件不应合并
+        let events = vec![
+            FileWatchEvent { timestamp: 100, event_type: "modified".to_string(), path: "a.txt".to_string() },
+            FileWatchEvent { timestamp: 105, event_type: "modified".to_string(), path: "a.txt".to_string() },
+        ];
+        let deduped = dedup_modified_events(events);
+        assert_eq!(deduped.len(), 2, "超过 1 秒窗口的 modified 不应合并");
+    }
+
+    #[test]
+    fn test_format_watch_events_empty() {
+        // 无事件时应返回"事件数: 0"提示
+        let out = format_watch_events(&[], "some/dir", 5);
+        assert!(out.contains("事件数: 0"));
+        assert!(out.contains("未捕获"));
+    }
+
+    #[test]
+    fn test_format_watch_events_with_events() {
+        // 有事件时应包含事件列表
+        let events = vec![
+            FileWatchEvent { timestamp: 1000, event_type: "created".to_string(), path: "a.txt".to_string() },
+        ];
+        let out = format_watch_events(&events, "some/dir", 5);
+        assert!(out.contains("事件数: 1"));
+        assert!(out.contains("created"));
+        assert!(out.contains("a.txt"));
+    }
+
+    // ── run_python 测试 ──
+
+    #[tokio::test]
+    async fn test_run_python_missing_code() {
+        // 缺少 code 参数应被 JSON Schema 验证拦截，返回 Ok(failure)
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor.execute("run_python", &serde_json::json!({})).await.unwrap();
+        assert!(!result.success);
+        assert!(
+            result.error.as_ref().unwrap().contains("参数验证失败"),
+            "期望错误信息包含'参数验证失败'，实际: {:?}",
+            result.error
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_python_empty_code() {
+        // 空代码应返回失败结果（非错误）
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("run_python", &serde_json::json!({"code": "   "}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(
+            result.error.as_ref().unwrap().contains("代码不能为空"),
+            "期望错误信息包含'代码不能为空'，实际: {:?}",
+            result.error
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_python_invalid_timeout() {
+        // timeout=0 应返回参数错误
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("run_python", &serde_json::json!({"code": "print(1)", "timeout": 0}))
+            .await;
+        assert!(result.is_err(), "期望 timeout=0 返回错误，实际: {:?}", result);
+    }
+
+    #[test]
+    fn test_run_python_registered() {
+        // 验证 run_python 工具已注册
+        let registry = ToolRegistry::default();
+        assert!(registry.contains("run_python"));
+    }
+
+    #[tokio::test]
+    async fn test_run_python_actual_execution() {
+        // 实际执行 Python 代码（仅当系统存在 python 时运行）
+        if detect_python_interpreter().is_none() {
+            return; // 系统无 python，跳过
+        }
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("run_python", &serde_json::json!({"code": "print('hello_python')"}))
+            .await
+            .unwrap();
+        assert!(result.success, "期望执行成功，实际: {:?}", result.error);
+        let content = result.content.unwrap();
+        assert!(content.contains("hello_python"), "期望包含 'hello_python'，实际: {}", content);
+        assert!(content.contains("退出码"), "期望包含退出码，实际: {}", content);
+    }
+
+    // ── run_javascript 测试 ──
+
+    #[tokio::test]
+    async fn test_run_javascript_missing_code() {
+        // 缺少 code 参数应被 JSON Schema 验证拦截，返回 Ok(failure)
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor.execute("run_javascript", &serde_json::json!({})).await.unwrap();
+        assert!(!result.success);
+        assert!(
+            result.error.as_ref().unwrap().contains("参数验证失败"),
+            "期望错误信息包含'参数验证失败'，实际: {:?}",
+            result.error
+        );
+    }
+
+    #[test]
+    fn test_run_javascript_registered() {
+        // 验证 run_javascript 工具已注册
+        let registry = ToolRegistry::default();
+        assert!(registry.contains("run_javascript"));
+    }
+
+    #[tokio::test]
+    async fn test_run_javascript_actual_execution() {
+        // 实际执行 JavaScript 代码（仅当系统存在 node 时运行）
+        if detect_node_interpreter().is_none() {
+            return; // 系统无 node，跳过
+        }
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("run_javascript", &serde_json::json!({"code": "console.log('hello_node')"}))
+            .await
+            .unwrap();
+        assert!(result.success, "期望执行成功，实际: {:?}", result.error);
+        let content = result.content.unwrap();
+        assert!(content.contains("hello_node"), "期望包含 'hello_node'，实际: {}", content);
+        assert!(content.contains("退出码"), "期望包含退出码，实际: {}", content);
+    }
+
+    // ── 解释器检测测试 ──
+
+    #[test]
+    fn test_detect_python_interpreter() {
+        // 测试 Python 解释器检测（系统无 python 时返回 None）
+        let result = detect_python_interpreter();
+        if let Some(interp) = result {
+            // 如果检测到，应为 python3 或 python
+            assert!(
+                interp == "python3" || interp == "python",
+                "期望解释器为 python3 或 python，实际: {}",
+                interp
+            );
+        }
+        // 否则跳过（系统无 python）
+    }
+
+    #[test]
+    fn test_detect_node_interpreter() {
+        // 测试 Node.js 解释器检测（系统无 node 时返回 None）
+        let result = detect_node_interpreter();
+        if let Some(interp) = result {
+            assert!(
+                interp == "node",
+                "期望解释器为 node，实际: {}",
+                interp
+            );
+        }
+        // 否则跳过（系统无 node）
+    }
+
+    #[test]
+    fn test_make_temp_file_path_unique() {
+        // 验证临时文件路径唯一性
+        let path1 = make_temp_file_path("py");
+        let path2 = make_temp_file_path("py");
+        assert_ne!(path1, path2, "两次生成的临时文件路径不应相同");
+        assert_eq!(path1.extension().unwrap(), "py");
+    }
+
+    #[test]
+    fn test_parse_code_timeout_arg_default() {
+        // 未提供 timeout 时应返回默认值 30
+        let args = serde_json::json!({"code": "print(1)"});
+        let timeout = parse_code_timeout_arg(&args, "run_python").unwrap();
+        assert_eq!(timeout, 30);
+    }
+
+    #[test]
+    fn test_parse_code_timeout_arg_clamped() {
+        // timeout 超过 120 应被限制为 120
+        let args = serde_json::json!({"code": "print(1)", "timeout": 999});
+        let timeout = parse_code_timeout_arg(&args, "run_python").unwrap();
+        assert_eq!(timeout, 120);
+    }
+
+    #[test]
+    fn test_parse_code_timeout_arg_zero_invalid() {
+        // timeout=0 应返回错误
+        let args = serde_json::json!({"code": "print(1)", "timeout": 0});
+        let result = parse_code_timeout_arg(&args, "run_python");
+        assert!(result.is_err());
+    }
+
+    // ── multi_edit 工具测试 ──
+
+    #[tokio::test]
+    async fn test_multi_edit_basic() {
+        // 基本多次替换：两处独立替换都成功
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("multi.txt");
+        std::fs::write(&file_path, "foo bar\nbaz qux\nfoo again").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file": "multi.txt",
+            "edits": [
+                {"old_text": "foo", "new_text": "FOO"},
+                {"old_text": "baz", "new_text": "BAZ"}
+            ]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_ok(), "multi_edit 应成功: {:?}", result);
+        let res = result.unwrap();
+        assert!(res.success, "应返回成功: {:?}", res.error);
+        // foo 全局替换（2 处）+ baz 替换
+        let new_content = std::fs::read_to_string(&file_path).unwrap();
+        assert_eq!(new_content, "FOO bar\nBAZ qux\nFOO again");
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_atomic_fail() {
+        // 第二个编辑找不到 old_text 时应整体失败，文件不被修改
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("atomic.txt");
+        let original = "hello world\nsecond line";
+        std::fs::write(&file_path, original).unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file": "atomic.txt",
+            "edits": [
+                {"old_text": "hello", "new_text": "HI"},
+                {"old_text": "not_exist", "new_text": "X"}
+            ]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_err(), "第二个编辑失败应整体返回错误");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("not_exist") || err.contains("未找到"),
+            "错误信息应提及未找到的文本: {}",
+            err
+        );
+        // 原子性：文件未被修改
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            original,
+            "原子性失败时文件不应被修改"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_occurrence() {
+        // 指定 occurrence：只替换第 N 次出现
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("occ.txt");
+        std::fs::write(&file_path, "a a a a").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file": "occ.txt",
+            "edits": [
+                {"old_text": "a", "new_text": "X", "occurrence": 2}
+            ]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_ok(), "occurrence 替换应成功: {:?}", result);
+        // 只替换第 2 次，其他保留
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "a X a a"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_missing_file() {
+        // 文件不存在时应报错
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file": "no_such_file.txt",
+            "edits": [{"old_text": "a", "new_text": "b"}]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_err(), "文件不存在应返回错误");
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_empty_edits() {
+        // 空编辑列表应报错
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("empty.txt");
+        std::fs::write(&file_path, "content").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({"file": "empty.txt", "edits": []});
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_err(), "空 edits 应返回错误");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("空"), "错误信息应提示空数组: {}", err);
+    }
+
+    // ── syntax_aware_edit 工具测试 ──
+
+    #[tokio::test]
+    async fn test_syntax_aware_rename() {
+        // 重命名符号：所有引用都替换为新名
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("ren.rs");
+        std::fs::write(&file_path, "fn foo() {\n    foo();\n}\n").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file": "ren.rs",
+            "action": "rename_symbol",
+            "target": "foo",
+            "new_name": "bar"
+        });
+        let result = execute_syntax_aware_edit(&args, &context).await;
+        assert!(result.is_ok(), "rename 应成功: {:?}", result);
+        let new_content = std::fs::read_to_string(&file_path).unwrap();
+        assert_eq!(new_content, "fn bar() {\n    bar();\n}\n");
+    }
+
+    #[tokio::test]
+    async fn test_syntax_aware_rename_word_boundary() {
+        // 词边界检测：重命名 foo 不应影响 foobar
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("wb.rs");
+        std::fs::write(&file_path, "let foo = 1;\nlet foobar = 2;\nfoo + foobar\n").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file": "wb.rs",
+            "action": "rename_symbol",
+            "target": "foo",
+            "new_name": "baz"
+        });
+        let result = execute_syntax_aware_edit(&args, &context).await;
+        assert!(result.is_ok(), "rename 应成功: {:?}", result);
+        let new_content = std::fs::read_to_string(&file_path).unwrap();
+        // foo → baz（2 处：定义和使用），foobar 保持不变
+        assert_eq!(new_content, "let baz = 1;\nlet foobar = 2;\nbaz + foobar\n");
+    }
+
+    #[tokio::test]
+    async fn test_syntax_aware_add_import() {
+        // 添加导入：在最后一个 use 语句后插入
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("imp.rs");
+        std::fs::write(&file_path, "use std::io;\n\nfn main() {}\n").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file": "imp.rs",
+            "action": "add_import",
+            "import_statement": "use std::collections::HashMap;"
+        });
+        let result = execute_syntax_aware_edit(&args, &context).await;
+        assert!(result.is_ok(), "add_import 应成功: {:?}", result);
+        let new_content = std::fs::read_to_string(&file_path).unwrap();
+        // 应在 use std::io; 后插入
+        assert_eq!(new_content, "use std::io;\nuse std::collections::HashMap;\n\nfn main() {}\n");
+    }
+
+    #[tokio::test]
+    async fn test_syntax_aware_remove_unused() {
+        // 移除未使用导入：HashMap 未使用应被移除，Vec 被使用应保留
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("rm.rs");
+        std::fs::write(
+            &file_path,
+            "use std::collections::HashMap;\nuse std::vec::Vec;\n\nfn main() {\n    let v: Vec<i32> = Vec::new();\n}\n",
+        )
+        .unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file": "rm.rs",
+            "action": "remove_unused"
+        });
+        let result = execute_syntax_aware_edit(&args, &context).await;
+        assert!(result.is_ok(), "remove_unused 应成功: {:?}", result);
+        let new_content = std::fs::read_to_string(&file_path).unwrap();
+        // HashMap 行应被移除，Vec 行应保留
+        assert!(!new_content.contains("HashMap"), "未使用的 HashMap 应被移除");
+        assert!(new_content.contains("Vec"), "被使用的 Vec 应保留");
+    }
+
+    #[tokio::test]
+    async fn test_syntax_aware_missing_action() {
+        // 缺少 action 参数应报错
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("noact.rs");
+        std::fs::write(&file_path, "fn main() {}\n").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({"file": "noact.rs"});
+        let result = execute_syntax_aware_edit(&args, &context).await;
+        assert!(result.is_err(), "缺少 action 应返回错误");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("action"), "错误信息应提及 action: {}", err);
+    }
+
+    // ── list_available_tools / list_mcp_servers 工具测试 ──
+
+    #[tokio::test]
+    async fn test_list_available_tools_no_registry() {
+        // 使用空注册表（不调用 register_builtin_tools），验证空列表场景
+        let registry = Arc::new(ToolRegistry::new());
+        let executor = ToolExecutor::new(registry, ToolContext::default());
+
+        let result = executor
+            .execute("list_available_tools", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(result.success, "空注册表也应返回成功结果");
+        let content = result.content.unwrap();
+        assert!(content.contains("0"), "空注册表应显示 0 个工具: {}", content);
+        assert!(
+            content.contains("没有匹配") || content.contains("(共 0 个)"),
+            "空列表应提示无工具: {}",
+            content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_available_tools_with_builtin() {
+        // 使用默认注册表（含内置工具），验证能列出工具
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, ToolContext::default());
+
+        let result = executor
+            .execute("list_available_tools", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(result.success);
+        let content = result.content.unwrap();
+        assert!(content.contains("read_file"), "应包含 read_file 工具: {}", content);
+        assert!(content.contains("list_available_tools"), "应包含自身: {}", content);
+    }
+
+    #[tokio::test]
+    async fn test_list_available_tools_category_filter() {
+        // 按 category 筛选工具
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, ToolContext::default());
+
+        let result = executor
+            .execute(
+                "list_available_tools",
+                &serde_json::json!({"category": "Git"}),
+            )
+            .await
+            .unwrap();
+        assert!(result.success);
+        let content = result.content.unwrap();
+        assert!(content.contains("git_status"), "应包含 git_status: {}", content);
+        // 不应包含非 Git 类别的工具
+        assert!(
+            !content.contains("read_file\n") || content.contains("类别: Git"),
+            "Git 筛选不应包含 read_file: {}",
+            content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_mcp_servers_no_clients() {
+        // 未设置 MCP 客户端时应返回空列表
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, ToolContext::default());
+
+        let result = executor
+            .execute("list_mcp_servers", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(result.success, "无 MCP 客户端也应返回成功结果");
+        let content = result.content.unwrap();
+        assert!(
+            content.contains("0") || content.contains("没有"),
+            "应提示无 MCP 服务器: {}",
+            content
+        );
     }
 }

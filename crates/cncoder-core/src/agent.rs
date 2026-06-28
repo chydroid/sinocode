@@ -2596,8 +2596,23 @@ impl AgentLoop {
         self.handle_event(AgentEvent::UserMessage(user_message.clone()))
             .await?;
 
-        // 将用户消息添加到对话历史
-        let user_msg = ChatMessage::user(user_message);
+        // @ 引用上下文展开：将消息中的 @file: @symbol: @docs: @url: 引用
+        // 展开为实际内容并注入到用户消息中（消息进入上下文前预处理）
+        let working_dir = self.project_root.to_string_lossy().to_string();
+        let (expanded_message, expansions) =
+            crate::context_reference::expand_references_in_text(&user_message, &working_dir)
+                .await;
+        if !expansions.is_empty() {
+            let success_count = expansions.iter().filter(|e| e.success).count();
+            info!(
+                "@ 引用展开: 共 {} 个引用, 成功 {} 个",
+                expansions.len(),
+                success_count
+            );
+        }
+
+        // 将展开后的用户消息添加到对话历史
+        let user_msg = ChatMessage::user(expanded_message);
         let user_content = user_msg.content.as_text();
         self.messages.push(user_msg);
 

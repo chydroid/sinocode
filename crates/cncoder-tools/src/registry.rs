@@ -510,6 +510,107 @@ impl ToolRegistry {
 
         self.register(
             Tool::new(
+                "insert_at_line",
+                "在指定行号前插入内容",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 写入，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "description": "文件路径"},
+                    "line": {"type": "integer", "description": "插入位置行号（1-based，在该行之前插入）"},
+                    "content": {"type": "string", "description": "要插入的内容"}
+                },
+                "required": ["file", "line", "content"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "replace_lines",
+                "替换指定行范围的内容",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 写入，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "description": "文件路径"},
+                    "start_line": {"type": "integer", "description": "起始行号（1-based，包含）"},
+                    "end_line": {"type": "integer", "description": "结束行号（1-based，包含）"},
+                    "content": {"type": "string", "description": "替换内容"}
+                },
+                "required": ["file", "start_line", "end_line", "content"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "undo_edit",
+                "撤销最近一次文件编辑操作（从撤销栈恢复）",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false), // 撤销涉及写操作，需串行
+        )?;
+
+        self.register(
+            Tool::new(
+                "multi_edit",
+                "对单个文件执行多次查找替换操作（原子性：全部成功或全部失败）。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 写入，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "description": "要编辑的文件路径"},
+                    "edits": {
+                        "type": "array",
+                        "description": "编辑操作列表，按顺序依次应用",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_text": {"type": "string", "description": "要查找的文本"},
+                                "new_text": {"type": "string", "description": "替换为的文本"},
+                                "occurrence": {"type": "integer", "description": "替换第几次出现（1-based），不指定则替换所有"}
+                            },
+                            "required": ["old_text", "new_text"]
+                        }
+                    }
+                },
+                "required": ["file", "edits"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "syntax_aware_edit",
+                "语法感知编辑（重命名符号、添加导入等）",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 写入，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "description": "文件路径"},
+                    "language": {"type": "string", "description": "编程语言（自动检测如果未指定）"},
+                    "action": {"type": "string", "enum": ["rename_symbol", "add_import", "remove_unused"], "description": "操作类型"},
+                    "target": {"type": "string", "description": "要操作的符号名（rename_symbol 时必需）"},
+                    "new_name": {"type": "string", "description": "新名称（rename_symbol 时必需）"},
+                    "import_statement": {"type": "string", "description": "导入语句（add_import 时必需）"}
+                },
+                "required": ["file", "action"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
                 "search_files",
                 "按 glob 模式搜索文件。当需要查找匹配特定模式的文件时使用。",
                 ToolCategory::FileSystem,
@@ -565,6 +666,45 @@ impl ToolRegistry {
             }))
             .with_parallelizable(false) // 可能有副作用，需串行
             .with_timeout(300),
+        )?;
+
+        // ── 代码执行工具（Python / JavaScript）──
+        self.register(
+            Tool::new(
+                "run_python",
+                "执行 Python 代码并返回输出。当需要运行 Python 代码片段时使用。",
+                ToolCategory::Command,
+                RiskLevel::High,
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "要执行的 Python 代码"},
+                    "timeout": {"type": "integer", "description": "超时秒数（默认 30，最大 120）", "default": 30}
+                },
+                "required": ["code"]
+            }))
+            .with_parallelizable(false) // 可能有副作用，需串行
+            .with_timeout(60),
+        )?;
+
+        self.register(
+            Tool::new(
+                "run_javascript",
+                "执行 JavaScript 代码并返回输出。当需要运行 JavaScript 代码片段时使用。",
+                ToolCategory::Command,
+                RiskLevel::High,
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "要执行的 JavaScript 代码"},
+                    "timeout": {"type": "integer", "description": "超时秒数（默认 30，最大 120）", "default": 30}
+                },
+                "required": ["code"]
+            }))
+            .with_parallelizable(false) // 可能有副作用，需串行
+            .with_timeout(60),
         )?;
 
         // ── 后台命令管理工具 ──
@@ -936,6 +1076,68 @@ impl ToolRegistry {
             })),
         )?;
 
+        self.register(
+            Tool::new(
+                "git_add",
+                "暂存文件到 Git 索引。当需要将文件变更加入暂存区时使用。",
+                ToolCategory::Git,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 修改仓库状态，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "要暂存的文件列表（相对路径）"
+                    }
+                },
+                "required": ["files"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "git_commit",
+                "提交暂存的更改到 Git 仓库。当需要创建新提交时使用。",
+                ToolCategory::Git,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 修改仓库状态，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "message": {"type": "string", "description": "提交信息"},
+                    "files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：在提交前额外暂存的文件列表（为空则仅提交已暂存的内容）"
+                    }
+                },
+                "required": ["message"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "git_blame",
+                "查看文件的 Git blame 信息。当需要查看每行代码的最后修改者和提交时使用。",
+                ToolCategory::Git,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "description": "文件路径（相对路径）"},
+                    "start_line": {"type": "integer", "description": "起始行号（可选，从 1 开始）"},
+                    "end_line": {"type": "integer", "description": "结束行号（可选）"}
+                },
+                "required": ["file"]
+            })),
+        )?;
+
         // ── 代码分析工具（新增） ──
         self.register(
             Tool::new(
@@ -1153,7 +1355,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "file_watch",
-                "检查文件状态：返回文件大小、修改时间、类型等信息。当需要监控文件变化或检查文件元数据时使用。",
+                "检查文件状态或启动短暂监听。仅传 path 时返回文件大小、修改时间、类型等单次快照；同时传 duration_secs 时在指定时长内收集文件变更事件并返回事件列表。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -1162,7 +1364,29 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "要检查的文件或目录路径"}
+                    "path": {"type": "string", "description": "要检查或监听的文件/目录路径"},
+                    "duration_secs": {"type": "integer", "description": "监听时长（秒），提供时进入持续监听模式，默认 30，最大 300", "default": 30, "minimum": 1, "maximum": 300}
+                },
+                "required": ["path"]
+            })),
+        )?;
+
+        // ── 文件监听工具（专用持续监听） ──
+        self.register(
+            Tool::new(
+                "watch_files",
+                "监听文件系统变更事件，返回指定时长内的所有变更。当需要在一段时间内捕获文件创建/修改/删除/重命名事件时使用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_timeout(35)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "要监听的文件或目录路径"},
+                    "duration_secs": {"type": "integer", "description": "监听时长（秒），默认 30，最大 300", "default": 30, "minimum": 1, "maximum": 300},
+                    "recursive": {"type": "boolean", "description": "是否递归监听子目录，默认 true", "default": true}
                 },
                 "required": ["path"]
             })),
@@ -1238,6 +1462,45 @@ impl ToolRegistry {
                     "focus": {"type": "string", "description": "审查重点（如 security/performance/logic/style/all）", "default": "all"}
                 },
                 "required": ["files"]
+            })),
+        )?;
+
+        // ── 工具发现工具 ──
+        self.register(
+            Tool::new(
+                "list_available_tools",
+                "列出所有可用的工具及其描述。当需要了解当前有哪些工具可调用、或查找特定类别的工具时使用。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "按类别筛选工具（可选值: FileSystem/Command/CodeAnalysis/Git/Network/ProjectManagement/UserInteraction/System/Mcp）"
+                    },
+                    "include_mcp": {
+                        "type": "boolean",
+                        "description": "是否包含 MCP 工具（默认 true）",
+                        "default": true
+                    }
+                }
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "list_mcp_servers",
+                "列出已连接的 MCP 服务器及其工具。当需要查看当前有哪些 MCP 服务器在线、各提供了哪些工具时使用。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {}
             })),
         )?;
 
@@ -1348,5 +1611,39 @@ mod tests {
         assert!(registry.contains("read_file"));
         assert!(registry.contains("run_command"));
         assert!(registry.contains("web_search"));
+    }
+
+    #[test]
+    fn test_list_available_tools_registered() {
+        let registry = ToolRegistry::default();
+        assert!(
+            registry.contains("list_available_tools"),
+            "list_available_tools 工具应已注册"
+        );
+        let tool = registry.get("list_available_tools").unwrap();
+        assert_eq!(tool.category, ToolCategory::System);
+        assert_eq!(tool.risk_level, RiskLevel::Low);
+        assert!(tool.parallelizable, "list_available_tools 应可并行执行");
+        // 验证参数 schema 包含 category 和 include_mcp
+        let props = tool
+            .parameters
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .expect("参数 schema 应有 properties");
+        assert!(props.contains_key("category"), "应包含 category 参数");
+        assert!(props.contains_key("include_mcp"), "应包含 include_mcp 参数");
+    }
+
+    #[test]
+    fn test_list_mcp_servers_registered() {
+        let registry = ToolRegistry::default();
+        assert!(
+            registry.contains("list_mcp_servers"),
+            "list_mcp_servers 工具应已注册"
+        );
+        let tool = registry.get("list_mcp_servers").unwrap();
+        assert_eq!(tool.category, ToolCategory::System);
+        assert_eq!(tool.risk_level, RiskLevel::Low);
+        assert!(tool.parallelizable, "list_mcp_servers 应可并行执行");
     }
 }

@@ -2,6 +2,83 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [0.1.8-alpha] - 2026-06-28
+
+### 对照主流 Code Agent 的 10 轮能力补齐（第二轮）
+
+本轮在前 6 轮基础上，再次对照 Aider / Cline / OpenHands / Continue / Claude Code / Cursor 进行 10 轮深度能力补齐，新增 14 个工具、3 个核心模块，工具总数从 46 个提升到 60+ 个。
+
+#### 第 1 轮：Git 写操作工具
+- **新增** `git_add` 工具：暂存文件到 Git 索引（Medium 风险，路径验证防穿越）
+- **新增** `git_commit` 工具：提交暂存更改，返回提交哈希和统计（Medium 风险，可选自动 add）
+- **新增** `git_blame` 工具：查看文件 blame 信息，解析 --line-porcelain 输出为结构化数据（Low 风险，支持行号范围）
+- **新增** 15 个测试
+
+#### 第 2 轮：行级编辑工具 + undo_edit 工具化
+- **新增** `insert_at_line` 工具：在指定行号前插入内容（自动检测行尾风格）
+- **新增** `replace_lines` 工具：替换指定行范围的内容
+- **新增** `undo_edit` 工具：LLM 可直接调用撤销栈（原仅 /undo 斜杠命令可用）
+- **新增** 7 个测试
+
+#### 第 3 轮：精确 Token 计数
+- **新增** `crates/cncoder-core/src/token_counter.rs` 模块：词级别 BPE 模拟计数器
+- **算法** ASCII 按词分组（≤4字符→1token, 5-8→2, 9+→每4字符+1），CJK 每字符 1.5 token，标点/符号每个 1 token，连续空白合并 0.5 token
+- **新增** `count_message_tokens` / `count_messages_tokens` / `count_code_tokens` 方法
+- **集成** context.rs 中 estimate_tokens 委托新模块，所有 20+ 调用点升级
+- **新增** 12 个测试
+
+#### 第 4 轮：@ 引用上下文系统
+- **新增** `crates/cncoder-core/src/context_reference.rs` 模块
+- **支持** `@file:path` / `@symbol:name` / `@docs:keyword` / `@url:url` 引用语法
+- **智能** 跳过代码块中的 @，防止邮箱地址误匹配
+- **集成** agent.rs 中用户消息进入上下文前自动展开引用
+- **新增** 24 个测试
+
+#### 第 5 轮：文件监听工具
+- **新增** notify crate 依赖（workspace 级）
+- **新增** `watch_files` 工具：使用 notify 实时监听文件系统变更，返回指定时长内的事件列表
+- **增强** `file_watch` 工具：修复参数 bug，支持 duration_secs 持续监听模式
+- **特性** 事件去重（1 秒窗口内同文件 modified 合并）、事件分类（created/modified/removed/renamed）
+- **新增** 14 个测试
+
+#### 第 6 轮：代码执行工具
+- **新增** `run_python` 工具：直接执行 Python 代码（自动检测 python3/python，临时文件执行，超时控制）
+- **新增** `run_javascript` 工具：直接执行 JavaScript 代码（检测 node，临时文件执行）
+- **特性** OnceLock 缓存解释器检测、输出截断 10000 字符、临时文件安全清理
+- **新增** 14 个测试（含实际执行测试）
+
+#### 第 7 轮：multi_edit 批量编辑 + 语法感知编辑
+- **新增** `multi_edit` 工具：单文件多次查找替换（原子性：全部成功或全部失败，支持 occurrence 参数）
+- **新增** `syntax_aware_edit` 工具：语法感知编辑（rename_symbol 词边界检测、add_import 智能插入、remove_unused 启发式清理）
+- **新增** 10 个测试
+
+#### 第 8 轮：上下文智能选择
+- **新增** `crates/cncoder-core/src/context_selector.rs` 模块
+- **算法** 关键词重叠度 + TF-IDF 简化版 + 位置权重（文件名匹配 ×2.0）+ 归一化平滑
+- **特性** 贪心选择算法（按 score/token 性价比排序，保留 20% 预算给对话历史）
+- **支持** 中英文混合关键词提取（英文分词 + 中文 bigram + 停用词过滤）
+- **新增** 13 个测试
+
+#### 第 9 轮：GUI 会话预览完善 + Dashboard 增强
+- **完善** SessionHistory.tsx 会话预览：加载会话详情、显示最近 5 条消息摘要、模型信息、时间信息、缓存避免重复加载
+- **增强** Dashboard.tsx：新增会话概览卡片（总会话数/今日会话/平均长度）、工具使用 Top 5 卡片、效率指标卡片（平均响应时间/工具调用成功率）
+
+#### 第 10 轮：MCP 工具发现增强 + 综合稳定性打磨
+- **新增** `list_available_tools` 工具：列出所有可用工具及描述（支持类别筛选、MCP 工具包含控制）
+- **新增** `list_mcp_servers` 工具：列出已连接的 MCP 服务器及工具
+- **修复** 6 处 clippy manual_range_contains 警告（token_counter.rs）
+- **修复** 2 处 unused_mut 警告（lib.rs）
+- **新增** 6 个测试
+
+### 质量指标
+
+- **工具总数**：从 46 个提升到 60+ 个（新增 14 个工具：git_add/git_commit/git_blame/insert_at_line/replace_lines/undo_edit/watch_files/run_python/run_javascript/multi_edit/syntax_aware_edit/list_available_tools/list_mcp_servers + file_watch 增强）
+- **测试总数**：939 lib tests passed / 0 failed / 1 ignored（cncoder-core 498 + cncoder-models 50 + cncoder-plugins 50 + cncoder-sandbox 91 + cncoder-server 41 + cncoder-tools 259）
+- **Clippy 警告**：0（`-D warnings` 严格模式）
+- **TypeScript 类型检查**：通过（`tsc --noEmit` 无错误）
+- **版本一致性**：9 个 Cargo.toml + package.json + tauri.conf.json 统一为 0.1.8-alpha
+- **新增模块**：token_counter.rs / context_reference.rs / context_selector.rs
+
 ## [0.1.7-alpha] - 2026-06-28
 
 ### 对照主流 Code Agent 的 6 轮能力补齐

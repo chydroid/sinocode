@@ -24,6 +24,150 @@ interface SessionHistoryProps {
 // 日期范围筛选选项
 type DateRange = "all" | "today" | "week" | "month" | "older";
 
+// 格式化日期
+function formatDate(dateStr: string): string {
+  try {
+    const date = new Date(dateStr);
+    return date.toLocaleDateString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return dateStr;
+  }
+}
+
+// 从会话事件中提取使用的模型名称（取最近一次推理完成的模型）
+function extractUsedModel(detail: SessionDetail, fallback: string): string {
+  if (detail.events && detail.events.length > 0) {
+    for (let i = detail.events.length - 1; i >= 0; i--) {
+      const ev = detail.events[i];
+      if (ev.type === "inference_complete" && ev.model_name) {
+        return ev.model_name;
+      }
+    }
+  }
+  return fallback;
+}
+
+// 会话预览组件：展示会话消息摘要、消息总数、时间和模型
+function SessionPreview({
+  detail,
+  fallbackModel,
+  loading,
+  error,
+}: {
+  detail: SessionDetail | null;
+  fallbackModel: string;
+  loading: boolean;
+  error: string | null;
+}) {
+  // 加载中状态
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center py-3 text-text-tertiary text-xs">
+        <div className="animate-spin w-3 h-3 border-2 border-accent border-t-transparent rounded-full mr-2" />
+        加载中...
+      </div>
+    );
+  }
+
+  // 加载失败状态
+  if (error) {
+    return (
+      <div className="py-3 text-xs text-error text-center">
+        加载失败: {error}
+      </div>
+    );
+  }
+
+  // 无数据
+  if (!detail) {
+    return (
+      <div className="py-3 text-xs text-text-tertiary text-center">
+        暂无预览数据
+      </div>
+    );
+  }
+
+  // 最近 5 条消息
+  const recentMessages = detail.messages.slice(-5);
+  // 使用的模型（优先从事件获取，回退到元数据）
+  const usedModel = extractUsedModel(detail, fallbackModel);
+
+  return (
+    <div className="space-y-2">
+      {/* 概览信息 */}
+      <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+        <div className="bg-surface-active/50 rounded px-2 py-1 flex items-center gap-1">
+          <FiMessageSquare className="w-2.5 h-2.5 text-text-tertiary flex-shrink-0" />
+          <span className="text-text-tertiary">消息:</span>
+          <span className="text-text-secondary">{detail.messages.length}</span>
+        </div>
+        <div className="bg-surface-active/50 rounded px-2 py-1 flex items-center gap-1 min-w-0">
+          <FiCpu className="w-2.5 h-2.5 text-text-tertiary flex-shrink-0" />
+          <span className="text-text-tertiary">模型:</span>
+          <span className="text-text-secondary truncate">{usedModel}</span>
+        </div>
+        <div className="bg-surface-active/50 rounded px-2 py-1 flex items-center gap-1">
+          <FiCalendar className="w-2.5 h-2.5 text-text-tertiary flex-shrink-0" />
+          <span className="text-text-tertiary">创建:</span>
+          <span className="text-text-secondary">{formatDate(detail.createdAt)}</span>
+        </div>
+        <div className="bg-surface-active/50 rounded px-2 py-1 flex items-center gap-1">
+          <FiCalendar className="w-2.5 h-2.5 text-text-tertiary flex-shrink-0" />
+          <span className="text-text-tertiary">更新:</span>
+          <span className="text-text-secondary">{formatDate(detail.updatedAt)}</span>
+        </div>
+      </div>
+
+      {/* 最近消息预览 */}
+      {recentMessages.length > 0 && (
+        <div className="space-y-1">
+          <p className="text-[10px] text-text-tertiary uppercase tracking-wider">
+            最近消息
+          </p>
+          {recentMessages.map((msg, i) => {
+            // 每条消息内容截断至 100 字符
+            const truncated =
+              msg.content.length > 100
+                ? msg.content.slice(0, 100) + "..."
+                : msg.content;
+            return (
+              <div
+                key={i}
+                className="bg-surface-active/30 rounded px-2 py-1 text-[11px]"
+              >
+                <span
+                  className={`font-medium ${
+                    msg.role === "user"
+                      ? "text-info"
+                      : msg.role === "assistant"
+                      ? "text-success"
+                      : "text-text-tertiary"
+                  }`}
+                >
+                  {msg.role === "user"
+                    ? "用户"
+                    : msg.role === "assistant"
+                    ? "助手"
+                    : msg.role}
+                  :
+                </span>
+                <span className="text-text-secondary ml-1 break-all">
+                  {truncated}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function SessionHistory({
   onSelectSession,
   onClose,
@@ -50,6 +194,11 @@ export default function SessionHistory({
   // 展开的会话预览
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
+  // 会话预览缓存与加载状态（避免重复加载）
+  const [previewCache, setPreviewCache] = useState<Record<string, SessionDetail>>({});
+  const [previewLoading, setPreviewLoading] = useState<Set<string>>(new Set());
+  const [previewErrors, setPreviewErrors] = useState<Record<string, string>>({});
+
   // 右键菜单
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -75,6 +224,50 @@ export default function SessionHistory({
     document.addEventListener("click", handleClick);
     return () => document.removeEventListener("click", handleClick);
   }, []);
+
+  // 会话展开时加载预览（带缓存，避免重复加载）
+  useEffect(() => {
+    if (!expandedId) return;
+    // 已缓存或正在加载则跳过
+    if (previewCache[expandedId] || previewLoading.has(expandedId)) return;
+
+    let cancelled = false;
+    const loadPreview = async () => {
+      setPreviewLoading((prev) => new Set(prev).add(expandedId));
+      setPreviewErrors((prev) => {
+        const next = { ...prev };
+        delete next[expandedId];
+        return next;
+      });
+      try {
+        const detail = await getSession(expandedId);
+        if (cancelled) return;
+        if (detail) {
+          setPreviewCache((prev) => ({ ...prev, [expandedId]: detail }));
+        } else {
+          setPreviewErrors((prev) => ({
+            ...prev,
+            [expandedId]: "无法加载会话详情",
+          }));
+        }
+      } catch (e) {
+        if (cancelled) return;
+        setPreviewErrors((prev) => ({ ...prev, [expandedId]: String(e) }));
+      } finally {
+        if (!cancelled) {
+          setPreviewLoading((prev) => {
+            const next = new Set(prev);
+            next.delete(expandedId);
+            return next;
+          });
+        }
+      }
+    };
+    loadPreview();
+    return () => {
+      cancelled = true;
+    };
+  }, [expandedId, previewCache, previewLoading, getSession]);
 
   // 判断是否在搜索模式
   const isSearchMode = searchQuery.trim().length > 0;
@@ -158,6 +351,17 @@ export default function SessionHistory({
     if (expandedId === deleteConfirm.sessionId) {
       setExpandedId(null);
     }
+    // 清理已删除会话的预览缓存
+    setPreviewCache((prev) => {
+      const next = { ...prev };
+      delete next[deleteConfirm.sessionId];
+      return next;
+    });
+    setPreviewErrors((prev) => {
+      const next = { ...prev };
+      delete next[deleteConfirm.sessionId];
+      return next;
+    });
     setDeleteConfirm({ open: false, sessionId: "", sessionTitle: "" });
   };
 
@@ -196,21 +400,6 @@ export default function SessionHistory({
       });
     } catch {
       return text;
-    }
-  };
-
-  // 格式化日期
-  const formatDate = (dateStr: string) => {
-    try {
-      const date = new Date(dateStr);
-      return date.toLocaleDateString("zh-CN", {
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-    } catch {
-      return dateStr;
     }
   };
 
@@ -263,9 +452,12 @@ export default function SessionHistory({
       {/* 展开预览 */}
       {expandedId === session.id && (
         <div className="px-3 py-2 bg-surface-active/30 border-b border-border/50">
-          <div className="text-xs text-text-tertiary text-center py-1">
-            预览暂不可用
-          </div>
+          <SessionPreview
+            detail={previewCache[session.id] || null}
+            fallbackModel={session.model}
+            loading={previewLoading.has(session.id)}
+            error={previewErrors[session.id] || null}
+          />
           <div className="flex items-center gap-2 mt-2">
             <button
               onClick={(e) => {
