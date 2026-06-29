@@ -174,6 +174,18 @@ async fn resolve_skill(name: &str, context: &ToolContext) -> Result<ToolExecutio
 
 /// 解析 rule://<name>
 async fn resolve_rule(name: &str, context: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+    // 安全校验：拒绝路径穿越字符
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.starts_with('.')
+    {
+        return Err(ToolError::ExecutionFailed {
+            tool: "read_file".to_string(),
+            message: format!("无效的规则名称: {}", name),
+        });
+    }
     // 规则文件搜索路径: working_dir/.cncoder/rules/<name>.md
     // 或 working_dir/.claude/rules/<name>.md
     let working_dir = std::path::Path::new(&context.working_dir);

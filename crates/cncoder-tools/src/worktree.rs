@@ -122,11 +122,13 @@ impl WorktreeManager {
     /// 获取 worktree 的硬拒绝规则
     /// 对标 Claude Code 的 permissions.deny 规则
     pub fn get_deny_rules(&self, _worktree_id: &str) -> Vec<String> {
+        let root = self.project_root.display().to_string();
+        let sep = std::path::MAIN_SEPARATOR;
         vec![
             // 不允许写入项目根目录
-            format!("{}/", self.project_root.display()),
+            format!("{}{}", root, sep),
             // 不允许删除 .git 目录
-            format!("{}/.git/", self.project_root.display()),
+            format!("{}{}.git{}{}", root, sep, sep, sep),
         ]
     }
 }
@@ -199,10 +201,8 @@ fn copy_dir_limited(src: &Path, dst: &Path, max_depth: u32) -> Result<(), String
                 .map_err(|e| format!("创建子目录失败 {}: {}", dest.display(), e))?;
             copy_dir_limited(&path, &dest, max_depth - 1)?;
         } else {
-            if std::fs::hard_link(&path, &dest).is_err() {
-                std::fs::copy(&path, &dest)
-                    .map_err(|e| format!("拷贝文件失败 {}: {}", path.display(), e))?;
-            }
+            std::fs::copy(&path, &dest)
+                .map_err(|e| format!("拷贝文件失败 {}: {}", path.display(), e))?;
         }
     }
 

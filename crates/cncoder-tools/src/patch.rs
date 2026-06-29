@@ -309,8 +309,11 @@ async fn apply_delete(
     }
 
     let new_content = file_content.replacen(content, "", 1);
-    // 清理多余空行
-    let new_content = new_content.replace("\n\n\n", "\n\n");
+    // 清理多余空行（循环处理 4+ 个连续换行）
+    let mut new_content = new_content;
+    while new_content.contains("\n\n\n") {
+        new_content = new_content.replace("\n\n\n", "\n\n");
+    }
 
     tokio::fs::write(&full_path, &new_content)
         .await
@@ -394,8 +397,8 @@ pub fn parse_unified_diff(diff: &str) -> ToolResult<Vec<PatchOperation>> {
 
     for line in diff.lines() {
         if line.starts_with("--- ") {
-            // 新文件头开始，保存前一个 hunk
-            if in_hunk && !current_hunk_old.is_empty() {
+            // 新文件头开始，保存前一个 hunk（纯新增 hunk 的 old 为空但 new 非空）
+            if in_hunk && (!current_hunk_old.is_empty() || !current_hunk_new.is_empty()) {
                 operations.push(make_replace_op(&current_file, &current_hunk_old, &current_hunk_new));
                 current_hunk_old.clear();
                 current_hunk_new.clear();
@@ -414,7 +417,7 @@ pub fn parse_unified_diff(diff: &str) -> ToolResult<Vec<PatchOperation>> {
             }
         } else if line.starts_with("@@") {
             // 新 hunk 开始，保存前一个 hunk
-            if in_hunk && !current_hunk_old.is_empty() {
+            if in_hunk && (!current_hunk_old.is_empty() || !current_hunk_new.is_empty()) {
                 operations.push(make_replace_op(&current_file, &current_hunk_old, &current_hunk_new));
                 current_hunk_old.clear();
                 current_hunk_new.clear();
@@ -436,7 +439,7 @@ pub fn parse_unified_diff(diff: &str) -> ToolResult<Vec<PatchOperation>> {
     }
 
     // 保存最后一个 hunk
-    if in_hunk && !current_hunk_old.is_empty() {
+    if in_hunk && (!current_hunk_old.is_empty() || !current_hunk_new.is_empty()) {
         operations.push(make_replace_op(&current_file, &current_hunk_old, &current_hunk_new));
     }
 
