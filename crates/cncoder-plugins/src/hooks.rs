@@ -56,6 +56,7 @@ pub enum HookEvent {
     /// 会话开始/恢复/压缩后
     SessionStart,
     /// 会话停止
+    #[serde(alias = "SessionEnd")]
     SessionStop,
     /// 通知发生时
     Notification,

@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-sandbox"
-version = "0.1.11-alpha"
+version = "0.1.12-alpha"
 edition = "2021"
 description = "CnCoder 安全沙箱：权限控制、文件系统隔离、网络限制、审计日志"
 authors = ["CnCoder Team"]

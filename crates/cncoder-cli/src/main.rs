@@ -28,6 +28,7 @@ use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::ToolContext;
 use cncoder_tools::types::CustomToolConfig;
+use cncoder_tools::types::PermissionRules;
 use cncoder_tools::mcp::{McpClient, McpServerConfig, McpTransportConfig};
 use cncoder_plugins::commands::CustomCommand;
 use cncoder_plugins::subagents::CustomAgent;
@@ -37,11 +38,12 @@ use futures::StreamExt;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::Editor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::RwLock;
+use std::sync::RwLock as StdRwLock;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 mod tui;
@@ -354,6 +356,9 @@ struct ReplSession {
 
     /// 当前会话 ID（用于自动保存和恢复）
     session_id: Option<String>,
+
+    /// 权限规则共享句柄（与 ToolExecutor 共享，支持运行时热更新）
+    permission_rules: Arc<StdRwLock<PermissionRules>>,
 }
 
 /// 批量任务执行结果
@@ -384,12 +389,34 @@ impl ReplSession {
         plugin_runtime: Arc<RwLock<PluginRuntime>>,
     ) -> Self {
         // 从工具注册表导出工具定义
-        let tools = executor
+        let mut tools = executor
             .registry()
             .all()
             .iter()
             .map(tool_to_definition)
-            .collect();
+            .collect::<Vec<_>>();
+
+        // 获取权限规则共享句柄（与 executor 共享，/permissions 命令可运行时修改）
+        let permission_rules = executor.permission_rules_handle();
+
+        // Claude Code 兼容环境变量
+        // CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC：禁用网络类工具
+        if std::env::var("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").is_ok() {
+            tools.retain(|t| {
+                !matches!(
+                    t.function.name.as_str(),
+                    "web_search" | "web_fetch" | "list_ollama_models"
+                )
+            });
+        }
+        // MAX_THINKING_TOKENS：设置扩展思考预算上限
+        let mut extended_thinking = ExtendedThinkingConfig::default();
+        if let Ok(val) = std::env::var("MAX_THINKING_TOKENS") {
+            if let Ok(tokens) = val.parse::<u32>() {
+                extended_thinking.budget_tokens = Some(tokens);
+                extended_thinking.enabled = true;
+            }
+        }
 
         // 尝试从路由器的默认提供商创建 AgentLoop
         let mut agent_loop = Self::try_create_agent_loop(&router, &executor, plan_mode, max_iterations);
@@ -459,7 +486,7 @@ impl ReplSession {
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             max_tool_iterations: max_iterations,
-            extended_thinking: ExtendedThinkingConfig::default(),
+            extended_thinking,
             scheduler: TaskScheduler::new(),
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
@@ -471,6 +498,7 @@ impl ReplSession {
             custom_agents,
             plugin_runtime,
             session_id: None,
+            permission_rules,
         }
     }
 
@@ -2112,11 +2140,18 @@ impl ReplSession {
         let agent_loop_state = self.agent_loop.as_ref()
             .map(|al| format!("{}", al.state()))
             .unwrap_or_else(|| "N/A".to_string());
+        // CLAUDE_CODE_HIDE_ACCOUNT_INFO 兼容：隐藏账户/模型/提供商信息
+        let hide_account = std::env::var("CLAUDE_CODE_HIDE_ACCOUNT_INFO").is_ok();
         println!("╔════════════════════════════════════════╗");
         println!("║          CnCoder 当前状态               ║");
         println!("╠════════════════════════════════════════╣");
-        println!("║ 模型: {:<32} ║", self.current_model);
-        println!("║ 已注册提供商: {:<25} ║", provider_count);
+        if hide_account {
+            println!("║ 模型: {:<32} ║", "（已隐藏）");
+            println!("║ 已注册提供商: {:<25} ║", "（已隐藏）");
+        } else {
+            println!("║ 模型: {:<32} ║", self.current_model);
+            println!("║ 已注册提供商: {:<25} ║", provider_count);
+        }
         println!("║ AgentLoop: {:<28} ║", agent_loop_status);
         println!("║ AgentLoop 状态: {:<23} ║", agent_loop_state);
         println!("║ Plan 模式: {:<28} ║", if self.plan_mode { "启用" } else { "关闭" });
@@ -2510,10 +2545,635 @@ fn create_executor(
         output_callback: None,
         allowed_commands: None,
         tool_timeouts: Default::default(),
-        permission_rules: Default::default(),
+        permission_rules: load_permission_rules_with_settings(Path::new(project_dir)),
         protected_files: Default::default(),
     };
     Arc::new(ToolExecutor::new(registry, context))
+}
+
+// =============================================================================
+// 权限规则持久化（对标 Claude Code 的 /permissions 命令）
+// =============================================================================
+
+/// permissions.json 的默认路径：~/.cncoder/permissions.json
+fn permissions_file_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".cncoder").join("permissions.json"))
+}
+
+/// 加载权限规则
+///
+/// 文件格式：`{"allow": [...], "deny": [...], "ask": [...]}`
+/// 文件不存在时返回空规则集（全部使用默认行为）。
+fn load_permission_rules() -> PermissionRules {
+    let path = match permissions_file_path() {
+        Some(p) => p,
+        None => return PermissionRules::default(),
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(content) => {
+            let value: serde_json::Value = serde_json::from_str(&content).unwrap_or(serde_json::Value::Null);
+            PermissionRules::from_json(&value)
+        }
+        Err(_) => PermissionRules::default(),
+    }
+}
+
+/// 加载权限规则并合并 .claude/settings.json / .cncoder/settings.json 的 permissions 字段
+///
+/// 优先级：~/.cncoder/permissions.json（用户级，/permissions 命令管理）
+///       > .cncoder/settings.json（项目级）
+///       > .claude/settings.json（Claude Code 兼容）
+///
+/// settings.json 的 permissions 格式：
+/// `{"permissions": {"allow": [...], "deny": [...], "ask": [...]}}`
+fn load_permission_rules_with_settings(project_dir: &Path) -> PermissionRules {
+    let mut rules = load_permission_rules();
+
+    // 合并 .claude/settings.json 和 .cncoder/settings.json 的 permissions 字段
+    let settings_candidates = [
+        project_dir.join(".claude").join("settings.json"),
+        project_dir.join(".cncoder").join("settings.json"),
+    ];
+    for path in &settings_candidates {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Some(permissions) = value.get("permissions") {
+                    let settings_rules = PermissionRules::from_json(permissions);
+                    // 合并：settings.json 的规则追加到现有列表（去重）
+                    for r in &settings_rules.allow {
+                        if !rules.allow.contains(r) {
+                            rules.allow.push(r.clone());
+                        }
+                    }
+                    for r in &settings_rules.deny {
+                        if !rules.deny.contains(r) {
+                            rules.deny.push(r.clone());
+                        }
+                    }
+                    for r in &settings_rules.ask {
+                        if !rules.ask.contains(r) {
+                            rules.ask.push(r.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    rules
+}
+
+/// 保存权限规则到 ~/.cncoder/permissions.json
+fn save_permission_rules(rules: &PermissionRules) -> anyhow::Result<()> {
+    let path = permissions_file_path()
+        .ok_or_else(|| anyhow::anyhow!("无法获取用户主目录"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::json!({
+        "allow": rules.allow,
+        "deny": rules.deny,
+        "ask": rules.ask,
+    });
+    let content = serde_json::to_string_pretty(&json)?;
+    std::fs::write(&path, content)?;
+    Ok(())
+}
+
+/// /permissions 斜杠命令处理
+///
+/// 用法：
+/// - `/permissions` 或 `/permissions list`：显示所有规则
+/// - `/permissions add allow <rule>`：添加允许规则
+/// - `/permissions add deny <rule>`：添加拒绝规则
+/// - `/permissions add ask <rule>`：添加询问规则
+/// - `/permissions remove allow <rule>`：移除匹配的允许规则
+/// - `/permissions clear allow`：清空允许列表
+async fn handle_permissions_slash(args: &str, session: &mut ReplSession) {
+    let parts: Vec<&str> = args.splitn(3, ' ').collect();
+    let sub = parts.first().copied().unwrap_or("list");
+
+    match sub {
+        "list" | "" => {
+            let rules = session.permission_rules.read().unwrap().clone();
+            println!("📋 权限规则（持久化于 ~/.cncoder/permissions.json）");
+            println!();
+            print_permission_list("✅ Allow（自动通过）", &rules.allow);
+            print_permission_list("⛔ Deny（自动拒绝）", &rules.deny);
+            print_permission_list("❓ Ask（需要确认）", &rules.ask);
+            if rules.allow.is_empty() && rules.deny.is_empty() && rules.ask.is_empty() {
+                println!("  （无规则，全部使用默认行为）");
+            }
+        }
+        "add" => {
+            let list_name = match parts.get(1).copied() {
+                Some(n) if n == "allow" || n == "deny" || n == "ask" => n,
+                _ => {
+                    println!("[错误] 用法: /permissions add <allow|deny|ask> <rule>");
+                    println!("示例: /permissions add allow Bash(git push:*)");
+                    return;
+                }
+            };
+            let rule = parts.get(2).copied().unwrap_or("").trim();
+            if rule.is_empty() {
+                println!("[错误] 规则不能为空");
+                println!("示例: /permissions add {} Bash(git status)", list_name);
+                return;
+            }
+            {
+                let mut rules = session.permission_rules.write().unwrap();
+                let target = match list_name {
+                    "allow" => &mut rules.allow,
+                    "deny" => &mut rules.deny,
+                    _ => &mut rules.ask,
+                };
+                if target.iter().any(|r| r == rule) {
+                    println!("ℹ️  规则已存在于 {} 列表: {}", list_name, rule);
+                    return;
+                }
+                target.push(rule.to_string());
+            }
+            let rules = session.permission_rules.read().unwrap().clone();
+            if let Err(e) = save_permission_rules(&rules) {
+                println!("[错误] 保存权限规则失败: {}", e);
+            } else {
+                println!("✓ 已添加 {} 规则: {}", list_name, rule);
+                println!("  （立即生效）");
+            }
+        }
+        "remove" => {
+            let list_name = match parts.get(1).copied() {
+                Some(n) if n == "allow" || n == "deny" || n == "ask" => n,
+                _ => {
+                    println!("[错误] 用法: /permissions remove <allow|deny|ask> <rule>");
+                    return;
+                }
+            };
+            let rule = parts.get(2).copied().unwrap_or("").trim();
+            if rule.is_empty() {
+                println!("[错误] 规则不能为空");
+                return;
+            }
+            let removed = {
+                let mut rules = session.permission_rules.write().unwrap();
+                let target = match list_name {
+                    "allow" => &mut rules.allow,
+                    "deny" => &mut rules.deny,
+                    _ => &mut rules.ask,
+                };
+                let before = target.len();
+                target.retain(|r| r != rule);
+                before - target.len()
+            };
+            if removed > 0 {
+                let rules = session.permission_rules.read().unwrap().clone();
+                if let Err(e) = save_permission_rules(&rules) {
+                    println!("[错误] 保存权限规则失败: {}", e);
+                } else {
+                    println!("✓ 已从 {} 列表移除 {} 条规则: {}", list_name, removed, rule);
+                }
+            } else {
+                println!("ℹ️  未在 {} 列表中找到规则: {}", list_name, rule);
+            }
+        }
+        "clear" => {
+            let list_name = match parts.get(1).copied() {
+                Some(n) if n == "allow" || n == "deny" || n == "ask" => n,
+                None => {
+                    // 清空全部
+                    let mut rules = session.permission_rules.write().unwrap();
+                    rules.allow.clear();
+                    rules.deny.clear();
+                    rules.ask.clear();
+                    drop(rules);
+                    let rules = session.permission_rules.read().unwrap().clone();
+                    if let Err(e) = save_permission_rules(&rules) {
+                        println!("[错误] 保存权限规则失败: {}", e);
+                    } else {
+                        println!("✓ 已清空所有权限规则");
+                    }
+                    return;
+                }
+                _ => {
+                    println!("[错误] 用法: /permissions clear <allow|deny|ask>");
+                    return;
+                }
+            };
+            {
+                let mut rules = session.permission_rules.write().unwrap();
+                let target = match list_name {
+                    "allow" => &mut rules.allow,
+                    "deny" => &mut rules.deny,
+                    _ => &mut rules.ask,
+                };
+                target.clear();
+            }
+            let rules = session.permission_rules.read().unwrap().clone();
+            if let Err(e) = save_permission_rules(&rules) {
+                println!("[错误] 保存权限规则失败: {}", e);
+            } else {
+                println!("✓ 已清空 {} 列表", list_name);
+            }
+        }
+        _ => {
+            println!("[错误] 未知子命令: {}", sub);
+            println!("可用子命令: list, add, remove, clear");
+        }
+    }
+}
+
+/// 打印权限规则列表
+fn print_permission_list(title: &str, rules: &[String]) {
+    println!("{}", title);
+    if rules.is_empty() {
+        println!("  （空）");
+    } else {
+        for (i, r) in rules.iter().enumerate() {
+            println!("  {}. {}", i + 1, r);
+        }
+    }
+}
+
+/// /memory 斜杠命令处理
+///
+/// 用法：
+/// - `/memory` 或 `/memory show`：显示已加载的记忆文件路径及大小
+/// - `/memory open`：用 $EDITOR（回退 notepad/vi）打开项目根记忆文件
+/// - `/memory path`：仅打印记忆文件路径
+async fn handle_memory_slash(args: &str, session: &mut ReplSession) {
+    let sub = args.trim();
+    match sub {
+        "" | "show" => {
+            println!("📝 记忆文件（CnCoder 兼容 CLAUDE.md / CNCODER.md / AGENTS.md）");
+            println!();
+            // 全局记忆文件
+            let global_candidates: Vec<(String, PathBuf)> = match dirs::home_dir() {
+                Some(h) => vec![
+                    ("~/.cncoder/CNCODER.md".to_string(), h.join(".cncoder").join("CNCODER.md")),
+                    ("~/.claude/CLAUDE.md".to_string(), h.join(".claude").join("CLAUDE.md")),
+                ],
+                None => vec![],
+            };
+            println!("🌐 全局级（所有项目共享）:");
+            for (label, path) in &global_candidates {
+                print_memory_entry(label, path);
+            }
+            // 项目级记忆文件
+            println!();
+            println!("📂 项目级（团队共享，提交到 Git）:");
+            let project_candidates = [
+                "CNCODER.md", "AGENTS.md", "CLAUDE.md",
+            ];
+            for name in &project_candidates {
+                let path = session.project_dir.join(name);
+                let label = format!("./{}", name);
+                print_memory_entry(&label, &path);
+            }
+            // 本地级
+            println!();
+            println!("🔒 本地级（个人覆盖，不提交 Git）:");
+            let local_candidates = ["CNCODER.local.md", "AGENTS.local.md", "CLAUDE.local.md"];
+            for name in &local_candidates {
+                let path = session.project_dir.join(name);
+                let label = format!("./{}", name);
+                print_memory_entry(&label, &path);
+            }
+        }
+        "path" => {
+            let project_memory = session.project_dir.join("CNCODER.md");
+            let global_memory = dirs::home_dir()
+                .map(|h| h.join(".cncoder").join("CNCODER.md"))
+                .unwrap_or_else(|| PathBuf::from("~/.cncoder/CNCODER.md"));
+            println!("全局: {}", global_memory.display());
+            println!("项目: {}", project_memory.display());
+        }
+        "open" => {
+            // 优先打开项目级 CNCODER.md，不存在则打开全局
+            let project_memory = session.project_dir.join("CNCODER.md");
+            let target = if project_memory.exists() {
+                project_memory
+            } else if let Some(h) = dirs::home_dir() {
+                let g = h.join(".cncoder").join("CNCODER.md");
+                if g.exists() {
+                    g
+                } else {
+                    // 都不存在，创建项目级空文件
+                    if let Err(e) = std::fs::write(&project_memory, "# CnCoder 项目记忆\n\n") {
+                        println!("[错误] 创建记忆文件失败: {}", e);
+                        return;
+                    }
+                    project_memory
+                }
+            } else {
+                println!("[错误] 无法确定记忆文件路径");
+                return;
+            };
+            println!("打开: {}", target.display());
+            let editor = std::env::var("EDITOR")
+                .or_else(|_| std::env::var("VISUAL"))
+                .unwrap_or_else(|_| {
+                    if cfg!(windows) { "notepad".to_string() } else { "vi".to_string() }
+                });
+            match std::process::Command::new(&editor).arg(&target).status() {
+                Ok(status) if status.success() => {
+                    println!("✓ 编辑器已关闭，记忆文件已更新");
+                }
+                Ok(status) => {
+                    println!("[警告] 编辑器退出码: {:?}", status.code());
+                }
+                Err(e) => {
+                    println!("[错误] 启动编辑器 '{}' 失败: {}", editor, e);
+                    println!("  手动编辑: {}", target.display());
+                }
+            }
+        }
+        _ => {
+            println!("[错误] 未知子命令: {}", sub);
+            println!("可用子命令: show, open, path");
+        }
+    }
+}
+
+/// 打印记忆文件条目（路径 + 大小/状态）
+fn print_memory_entry(label: &str, path: &Path) {
+    if path.exists() {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let size_kb = meta.len() as f64 / 1024.0;
+                println!("  ✓ {:<30} {:>8.1} KB  ({})", label, size_kb, path.display());
+            }
+            Err(_) => {
+                println!("  ✓ {:<30}          {}", label, path.display());
+            }
+        }
+    } else {
+        println!("  ✗ {:<30}          （未创建）", label);
+    }
+}
+
+/// /hooks 斜杠命令处理
+///
+/// 用法：
+/// - `/hooks` 或 `/hooks list`：按事件分组显示所有已配置 hooks
+/// - `/hooks event <EventName>`：只显示指定事件的 hooks
+async fn handle_hooks_slash(args: &str, session: &mut ReplSession) {
+    let parts: Vec<&str> = args.splitn(2, ' ').collect();
+    let sub = parts.first().copied().unwrap_or("list");
+
+    // 从项目根加载 hooks 配置（.cncoder/settings.json 和 .claude/settings.json）
+    let mut hook_manager = cncoder_plugins::hooks::HookManager::new();
+    hook_manager.set_project_root(session.project_dir.clone());
+    let settings_candidates = [
+        session.project_dir.join(".cncoder").join("settings.json"),
+        session.project_dir.join(".claude").join("settings.json"),
+    ];
+    for path in &settings_candidates {
+        if path.exists() {
+            let _ = hook_manager.load_from_settings(path).await;
+        }
+    }
+    let all_hooks = hook_manager.list_hooks().to_vec();
+
+    match sub {
+        "list" | "" => {
+            println!("🪝 Hooks 配置（从 .cncoder/settings.json 和 .claude/settings.json 加载）");
+            println!();
+            if all_hooks.is_empty() {
+                println!("  （无已配置 hooks）");
+                println!();
+                println!("配置示例（.cncoder/settings.json）:");
+                println!(r#"  {{"hooks": {{"PreToolUse": [{{"type": "command", "command": "echo hook triggered"}}]}}}}"#);
+                return;
+            }
+            // 按事件分组
+            use cncoder_plugins::hooks::HookEvent;
+            let events = [
+                HookEvent::PreToolUse, HookEvent::PostToolUse, HookEvent::UserPromptSubmit,
+                HookEvent::Stop, HookEvent::SessionStart, HookEvent::SessionStop,
+                HookEvent::Notification, HookEvent::SubagentStart, HookEvent::SubagentStop,
+                HookEvent::TaskCompleted, HookEvent::PreCompact, HookEvent::PreCheckpoint,
+                HookEvent::PostRewind,
+            ];
+            for event in &events {
+                let event_hooks: Vec<&cncoder_plugins::hooks::Hook> =
+                    all_hooks.iter().filter(|h| &h.event == event).collect();
+                if event_hooks.is_empty() {
+                    continue;
+                }
+                println!("📌 {:?}（{} 个）:", event, event_hooks.len());
+                for (i, hook) in event_hooks.iter().enumerate() {
+                    let type_label = match &hook.hook_type {
+                        cncoder_plugins::hooks::HookType::Command => "Command",
+                        cncoder_plugins::hooks::HookType::Prompt => "Prompt",
+                        cncoder_plugins::hooks::HookType::Agent => "Agent",
+                    };
+                    let detail = match &hook.hook_type {
+                        cncoder_plugins::hooks::HookType::Command => {
+                            hook.command.as_deref().unwrap_or("(no command)")
+                        }
+                        _ => hook.prompt.as_deref().unwrap_or("(no prompt)"),
+                    };
+                    let matcher = hook.matcher.as_deref().unwrap_or("*");
+                    println!("  {}. [{}] matcher={} | {}", i + 1, type_label, matcher, detail);
+                }
+                println!();
+            }
+            println!("共 {} 个 hooks", all_hooks.len());
+        }
+        "event" => {
+            let event_name = parts.get(1).copied().unwrap_or("");
+            if event_name.is_empty() {
+                println!("[错误] 用法: /hooks event <EventName>");
+                println!("支持的事件: PreToolUse, PostToolUse, UserPromptSubmit, Stop,");
+                println!("  SessionStart, SessionStop, Notification, SubagentStart,");
+                println!("  SubagentStop, TaskCompleted, PreCompact, PreCheckpoint, PostRewind");
+                return;
+            }
+            // 用 serde 反序列化事件名
+            let event_value = serde_json::Value::String(event_name.to_string());
+            let event_key: cncoder_plugins::hooks::HookEvent = match serde_json::from_value(event_value) {
+                Ok(e) => e,
+                Err(_) => {
+                    println!("[错误] 未知事件: {}", event_name);
+                    return;
+                }
+            };
+            let event_hooks: Vec<&cncoder_plugins::hooks::Hook> =
+                all_hooks.iter().filter(|h| h.event == event_key).collect();
+            if event_hooks.is_empty() {
+                println!("ℹ️  事件 {} 无已配置 hooks", event_name);
+            } else {
+                println!("🪝 事件 {} 的 hooks（{} 个）:", event_name, event_hooks.len());
+                for (i, hook) in event_hooks.iter().enumerate() {
+                    let type_label = match &hook.hook_type {
+                        cncoder_plugins::hooks::HookType::Command => "Command",
+                        cncoder_plugins::hooks::HookType::Prompt => "Prompt",
+                        cncoder_plugins::hooks::HookType::Agent => "Agent",
+                    };
+                    let detail = match &hook.hook_type {
+                        cncoder_plugins::hooks::HookType::Command => {
+                            hook.command.as_deref().unwrap_or("(no command)")
+                        }
+                        _ => hook.prompt.as_deref().unwrap_or("(no prompt)"),
+                    };
+                    let matcher = hook.matcher.as_deref().unwrap_or("*");
+                    println!("  {}. [{}] matcher={} | {}", i + 1, type_label, matcher, detail);
+                }
+            }
+        }
+        _ => {
+            println!("[错误] 未知子命令: {}", sub);
+            println!("可用子命令: list, event");
+        }
+    }
+}
+
+/// /mcp 斜杠命令处理
+///
+/// 用法：
+/// - `/mcp` 或 `/mcp list`：列出已加载 MCP 服务器及状态
+/// - `/mcp add <name> <command> [args...]`：添加 MCP 服务器到 .mcp.json
+/// - `/mcp remove <name>`：从 .mcp.json 移除 MCP 服务器
+async fn handle_mcp_slash(args: &str, session: &mut ReplSession) {
+    let parts: Vec<&str> = args.splitn(2, ' ').collect();
+    let sub = parts.first().copied().unwrap_or("list");
+
+    match sub {
+        "list" | "" => {
+            let mcp_clients = session.executor.mcp_clients();
+            println!("🔌 MCP 服务器（配置文件：.mcp.json / .cncoder/mcp.json）");
+            println!();
+            match mcp_clients {
+                Some(clients) => {
+                    let mut guard = clients.lock().await;
+                    if guard.is_empty() {
+                        println!("  （无已加载 MCP 服务器）");
+                        println!();
+                        println!("添加: /mcp add <name> <command> [args...]");
+                        return;
+                    }
+                    for (i, client) in guard.iter_mut().enumerate() {
+                        let name = client.server_name().to_string();
+                        let transport = client.transport_type();
+                        let (status, tool_count) = match client.list_tools().await {
+                            Ok(tools) => ("✓ 已连接".to_string(), tools.len()),
+                            Err(e) => (format!("✗ 错误: {}", e), 0),
+                        };
+                        println!("  {}. {} [{}] {} ({} 个工具)",
+                            i + 1, name, transport, status, tool_count);
+                    }
+                    println!();
+                    println!("共 {} 个 MCP 服务器", guard.len());
+                }
+                None => {
+                    println!("  （MCP 未初始化）");
+                }
+            }
+        }
+        "add" => {
+            let rest = parts.get(1).copied().unwrap_or("");
+            let add_parts: Vec<&str> = rest.splitn(3, ' ').collect();
+            let name = match add_parts.first().copied() {
+                Some(n) if !n.is_empty() => n,
+                _ => {
+                    println!("[错误] 用法: /mcp add <name> <command> [args...]");
+                    println!("示例: /mcp add github npx -- -y @modelcontextprotocol/server-github");
+                    return;
+                }
+            };
+            let command = match add_parts.get(1).copied() {
+                Some(c) if !c.is_empty() => c,
+                _ => {
+                    println!("[错误] 必须指定启动命令");
+                    println!("示例: /mcp add {} npx -- -y @modelcontextprotocol/server-github", name);
+                    return;
+                }
+            };
+            let extra_args = add_parts.get(2).copied().unwrap_or("");
+            // 解析完整参数列表（command + extra_args 按空格分割）
+            let mut full_args: Vec<String> = vec![command.to_string()];
+            if !extra_args.is_empty() {
+                // 支持 "--" 分隔符后的参数原样传递
+                let cleaned = extra_args.strip_prefix("-- ").unwrap_or(extra_args);
+                full_args.extend(cleaned.split_whitespace().map(String::from));
+            }
+
+            // 写入 .mcp.json
+            let mcp_path = session.project_dir.join(".mcp.json");
+            let mut config: serde_json::Value = match std::fs::read_to_string(&mcp_path) {
+                Ok(content) => serde_json::from_str(&content).unwrap_or(serde_json::json!({})),
+                Err(_) => serde_json::json!({}),
+            };
+            let servers = config
+                .as_object_mut()
+                .map(|o| {
+                    o.entry("mcpServers").or_insert_with(|| serde_json::json!({}));
+                    o.get_mut("mcpServers").unwrap()
+                })
+                .and_then(|v| v.as_object_mut());
+            match servers {
+                Some(servers) => {
+                    servers.insert(name.to_string(), serde_json::json!({
+                        "command": full_args[0],
+                        "args": full_args.get(1..).map(|s| s.to_vec()).unwrap_or_default(),
+                    }));
+                    let content = serde_json::to_string_pretty(&config).unwrap_or_else(|_| "{}".to_string());
+                    if let Err(e) = std::fs::write(&mcp_path, content) {
+                        println!("[错误] 写入 .mcp.json 失败: {}", e);
+                        return;
+                    }
+                    println!("✓ 已添加 MCP 服务器: {} → {}", name, mcp_path.display());
+                    println!("  配置: command={}, args={:?}", full_args[0], full_args.get(1..).unwrap_or(&[]));
+                    println!();
+                    println!("⚠️  新 MCP 服务器将在下次启动 CnCoder 时加载");
+                }
+                None => {
+                    println!("[错误] .mcp.json 格式异常，无法写入");
+                }
+            }
+        }
+        "remove" => {
+            let name = parts.get(1).copied().unwrap_or("").trim();
+            if name.is_empty() {
+                println!("[错误] 用法: /mcp remove <name>");
+                return;
+            }
+            let mcp_path = session.project_dir.join(".mcp.json");
+            let config: serde_json::Value = match std::fs::read_to_string(&mcp_path) {
+                Ok(content) => serde_json::from_str(&content).unwrap_or(serde_json::json!({})),
+                Err(_) => {
+                    println!("ℹ️  .mcp.json 不存在，无可移除的 MCP 服务器");
+                    return;
+                }
+            };
+            let mut config = config;
+            let removed = {
+                let servers = config
+                    .as_object_mut()
+                    .and_then(|o| o.get_mut("mcpServers"))
+                    .and_then(|v| v.as_object_mut());
+                match servers {
+                    Some(servers) => servers.remove(name).is_some(),
+                    None => false,
+                }
+            };
+            if removed {
+                let content = serde_json::to_string_pretty(&config).unwrap_or_else(|_| "{}".to_string());
+                if let Err(e) = std::fs::write(&mcp_path, content) {
+                    println!("[错误] 写入 .mcp.json 失败: {}", e);
+                    return;
+                }
+                println!("✓ 已从 .mcp.json 移除 MCP 服务器: {}", name);
+                println!("⚠️  变更将在下次启动 CnCoder 时生效");
+            } else {
+                println!("ℹ️  未在 .mcp.json 中找到 MCP 服务器: {}", name);
+            }
+        }
+        _ => {
+            println!("[错误] 未知子命令: {}", sub);
+            println!("可用子命令: list, add, remove");
+        }
+    }
 }
 
 /// 重新加载 PluginRuntime 并刷新 AgentLoop 的 Skills 元数据
@@ -2776,6 +3436,18 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         "/plugin" => {
             handle_plugin_slash(args, session).await;
         }
+        "/permissions" => {
+            handle_permissions_slash(args, session).await;
+        }
+        "/memory" => {
+            handle_memory_slash(args, session).await;
+        }
+        "/hooks" => {
+            handle_hooks_slash(args, session).await;
+        }
+        "/mcp" => {
+            handle_mcp_slash(args, session).await;
+        }
         "/help" | "/h" | "/?" => {
             println!();
             println!("CnCoder 交互命令:");
@@ -2818,6 +3490,10 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             println!("  /agents          列出自定义 Agent");
             println!("  /agent <name> [args]  调用自定义 Agent");
             println!("  /plugin [list|install|uninstall|search|marketplace|enable|disable]  插件/技能管理");
+            println!("  /permissions [list|add|remove|clear] [allow|deny|ask] <rule>  权限规则管理");
+            println!("  /memory [show|open|path]  记忆文件管理");
+            println!("  /hooks [list|event <EventName>]  Hooks 配置查看");
+            println!("  /mcp [list|add|remove]  MCP 服务器管理");
             // 列出自定义命令
             if !session.custom_commands.is_empty() {
                 println!();

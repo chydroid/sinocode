@@ -2,6 +2,54 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [0.1.12-alpha] - 2026-06-29
+
+### 对标 Claude Code 二轮差距闭环（8 项细节差距）
+
+在 0.1.11-alpha 完成 Skills/Plugins 安装对齐的基础上，对照 Claude Code 10 大核心维度（斜杠命令、工具系统、MCP、子代理、Hooks、权限模型、上下文管理、配置系统、Skills、会话管理）进行二轮深挖，识别并闭环 8 项细节差距。计划文档：`.trae/documents/claude-code-gap-closure-v2.md`。
+
+#### 差距 #1：4 个交互式斜杠命令（`crates/cncoder-cli/src/main.rs`）
+- **新增** `/permissions [list|add|remove|clear] [allow|deny|ask] <rule>`：权限规则运行时管理，通过 `Arc<RwLock<PermissionRules>>` 共享句柄热更新，无需重建 executor；持久化到 `~/.cncoder/permissions.json`
+- **新增** `/memory [show|open|path]`：三级记忆文件管理（全局 `~/.cncoder/CNCODER.md`、项目 `./CNCODER.md`、本地 `./CNCODER.local.md`），`open` 子命令调用 `$EDITOR`（回退 notepad/vi）
+- **新增** `/hooks [list|event <EventName>]`：Hooks 配置查看，加载 `.cncoder/settings.json` 和 `.claude/settings.json`，按事件分组展示
+- **新增** `/mcp [list|add|remove]`：MCP 服务器管理，`list` 通过 `list_tools().await` 探测连接状态，`add/remove` 读写 `.mcp.json` 的 `mcpServers` 字段
+- **新增** `/help` 输出中追加 4 行帮助
+
+#### 差距 #2：.gitignore 自动解析（`crates/cncoder-tools/src/gitignore.rs` 新建）
+- **新增** `GitignoreRule` 结构：解析单行 .gitignore 规则（支持 `!` 取反、`/` 目录限定、`**` 递归、`*`/`?` 通配符）
+- **新增** `GitignoreMatcher`：`load_from_project(root)` 从项目根加载，`is_ignored(path, is_dir)` 检查路径
+- **新增** 7 项单元测试（注释/空行、简单模式、取反、目录限定、锚定、基本匹配、空匹配器）
+- **集成** 4 处搜索工具自动跳过 .gitignore 忽略路径：`execute_search_content_fallback`、`execute_grep_fallback`、`execute_symbol_search`、`count_lines`
+
+#### 差距 #3：PermissionRules 共享句柄热更新（`crates/cncoder-tools/src/executor.rs`）
+- **新增** `ToolExecutor.permission_rules: Arc<RwLock<PermissionRules>>` 字段：权限检查时读取共享句柄
+- **新增** `permission_rules_handle()` 方法：返回句柄供 `/permissions` 命令运行时修改
+- **效果** `/permissions add/remove/clear` 修改规则后立即生效，无需重建 ToolExecutor
+
+#### 差距 #4：SessionEnd 事件别名兼容（`crates/cncoder-plugins/src/hooks.rs`）
+- **新增** `#[serde(alias = "SessionEnd")]` on `SessionStop`：兼容 Claude Code 用户使用 "SessionEnd" 字符串的配置
+
+#### 差距 #5：Claude Code 兼容环境变量（`crates/cncoder-cli/src/main.rs`）
+- **新增** `CLAUDE_CODE_HIDE_ACCOUNT_INFO`：状态栏隐藏模型和已注册提供商信息
+- **新增** `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`：禁用网络类工具（web_search、web_fetch、list_ollama_models）
+- **新增** `MAX_THINKING_TOKENS`：设置扩展思考预算上限（自动启用 extended_thinking）
+
+#### 差距 #6：.claude/settings.json permissions 字段合并（`crates/cncoder-cli/src/main.rs`）
+- **新增** `load_permission_rules_with_settings(project_dir)`：合并 `~/.cncoder/permissions.json` + `.claude/settings.json` + `.cncoder/settings.json` 的 `permissions.{allow,deny,ask}` 字段
+- **效果** 项目级权限规则自动加载，与 Claude Code 配置完全兼容
+
+#### 差距 #7-8：编译错误与 clippy 修复
+- **修复** `ToolDefinition` 字段访问：`t.name` → `t.function.name`
+- **修复** `Path` 类型转换：`load_permission_rules_with_settings(project_dir)` → `load_permission_rules_with_settings(Path::new(project_dir))`
+- **修复** clippy `manual_strip`：手动前缀剥离改用 `strip_prefix()`
+- **修复** clippy `needless_bool`：if-else 返回 bool 字面量简化为直接表达式
+
+### 验证
+- `cargo check --workspace`：0 错误
+- `cargo clippy --workspace --all-targets -- -D warnings`：0 警告
+- `cargo test --workspace`：1311 项通过，0 失败，5 忽略
+- `npx tsc --noEmit`：0 错误
+
 ## [0.1.11-alpha] - 2026-06-28
 
 ### 技能/插件安装功能对齐 Claude Code（6 项差距闭环）

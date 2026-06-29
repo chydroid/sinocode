@@ -11,12 +11,13 @@
 use crate::error::{ToolError, ToolResult};
 use crate::mcp::McpClient;
 use crate::registry::ToolRegistry;
-use crate::types::{BackgroundProcessInfo, RiskLevel, Tool, ToolCategory, ToolContext, ToolExecutionResult, UndoAction};
+use crate::types::{BackgroundProcessInfo, PermissionRules, RiskLevel, Tool, ToolCategory, ToolContext, ToolExecutionResult, UndoAction};
 use jsonschema::JSONSchema;
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncBufReadExt;
@@ -112,6 +113,12 @@ pub struct ToolExecutor {
 
     /// Doom Loop 检测阈值（相同调用达到此次数时触发）
     doom_loop_threshold: usize,
+
+    /// 权限规则（allow/deny/ask），共享句柄，支持运行时热更新
+    ///
+    /// 从 `ToolContext.permission_rules` 初始化，但以 `Arc<RwLock>` 形式持有，
+    /// 使得 `/permissions` 斜杠命令可以在运行时修改规则而无需重建 executor。
+    permission_rules: Arc<RwLock<PermissionRules>>,
 }
 
 /// 计算参数的简单哈希（用于 Doom Loop 检测的快速比较）
@@ -125,6 +132,7 @@ fn args_hash(args: &serde_json::Value) -> u64 {
 impl ToolExecutor {
     /// 创建新的工具执行器
     pub fn new(registry: Arc<ToolRegistry>, context: ToolContext) -> Self {
+        let permission_rules = Arc::new(RwLock::new(context.permission_rules.clone()));
         Self {
             registry,
             context,
@@ -134,6 +142,7 @@ impl ToolExecutor {
             background_process_counter: Arc::new(AtomicU64::new(1)),
             recent_calls: Arc::new(Mutex::new(VecDeque::with_capacity(12))),
             doom_loop_threshold: 3,
+            permission_rules,
         }
     }
 
@@ -181,6 +190,14 @@ impl ToolExecutor {
     /// 获取执行上下文的可变引用
     pub fn context_mut(&mut self) -> &mut ToolContext {
         &mut self.context
+    }
+
+    /// 获取权限规则的共享句柄
+    ///
+    /// 返回 `Arc<RwLock<PermissionRules>>`，调用方可以通过 `write()` 运行时修改权限规则，
+    /// 修改立即对所有使用此 executor 的工具调用生效。
+    pub fn permission_rules_handle(&self) -> Arc<RwLock<PermissionRules>> {
+        Arc::clone(&self.permission_rules)
     }
 
     /// 获取工具注册表
@@ -285,7 +302,11 @@ impl ToolExecutor {
                 .ok_or_else(|| ToolError::ToolNotFound(tool_name.to_string()))?;
 
             // 3.1 权限规则检查（对标 Claude Code 的 allow/deny/ask 系统）
-            let decision = self.context.permission_rules.check(tool_name, args);
+            let decision = self
+                .permission_rules
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .check(tool_name, args);
             match decision {
                 crate::types::PermissionDecision::Deny => {
                     return Err(ToolError::PermissionDenied(format!(
@@ -3342,6 +3363,7 @@ async fn execute_search_content_fallback(
     };
 
     let mut results = Vec::new();
+    let gitignore = crate::gitignore::GitignoreMatcher::load_from_project(search_dir);
 
     match glob::glob(&full_glob) {
         Ok(paths) => {
@@ -3359,8 +3381,8 @@ async fn execute_search_content_fallback(
                     continue;
                 }
 
-                // 跳过忽略目录中的文件
-                if should_skip_path(&entry) {
+                // 跳过忽略目录和 .gitignore 中的文件
+                if should_skip_path(&entry) || gitignore.is_ignored(&entry, false) {
                     continue;
                 }
 
@@ -5780,6 +5802,8 @@ async fn execute_grep_fallback(
         format!("{}/{}", dir_str, file_glob)
     };
 
+    let gitignore = crate::gitignore::GitignoreMatcher::load_from_project(search_dir);
+
     let mut results = Vec::new();
 
     match glob::glob(&full_glob) {
@@ -5799,7 +5823,7 @@ async fn execute_grep_fallback(
                 }
 
                 // 跳过忽略目录中的文件
-                if should_skip_path(&entry) {
+                if should_skip_path(&entry) || gitignore.is_ignored(&entry, false) {
                     continue;
                 }
 
@@ -5877,6 +5901,7 @@ async fn execute_symbol_search(
         search_dir.to_string_lossy().replace('\\', "/")
     );
 
+    let gitignore = crate::gitignore::GitignoreMatcher::load_from_project(&search_dir);
     let mut results = Vec::new();
 
     match glob::glob(&full_glob) {
@@ -5895,7 +5920,7 @@ async fn execute_symbol_search(
                 }
 
                 // 跳过忽略目录中的文件
-                if should_skip_path(&entry) {
+                if should_skip_path(&entry) || gitignore.is_ignored(&entry, false) {
                     continue;
                 }
 
@@ -5984,6 +6009,7 @@ async fn execute_count_lines(
         format!("{}{}{}", dir_str, std::path::MAIN_SEPARATOR, file_glob)
     };
 
+    let gitignore = crate::gitignore::GitignoreMatcher::load_from_project(&full_path);
     let mut total_lines = 0usize;
     let mut file_count = 0usize;
     let mut file_details = Vec::new();
@@ -6004,7 +6030,7 @@ async fn execute_count_lines(
                 }
 
                 // 跳过忽略目录中的文件
-                if should_skip_path(&entry) {
+                if should_skip_path(&entry) || gitignore.is_ignored(&entry, false) {
                     continue;
                 }
 

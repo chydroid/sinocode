@@ -10,6 +10,7 @@
 
 pub mod error;
 pub mod executor;
+pub mod gitignore;
 pub mod hashline;
 pub mod mcp;
 pub mod mcp_server;
