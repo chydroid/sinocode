@@ -347,7 +347,11 @@ export default function SessionHistory({
   };
 
   const handleDeleteConfirm = async () => {
-    await deleteSession(deleteConfirm.sessionId);
+    const success = await deleteSession(deleteConfirm.sessionId);
+    if (!success) {
+      setDeleteConfirm({ open: false, sessionId: "", sessionTitle: "" });
+      return;
+    }
     if (expandedId === deleteConfirm.sessionId) {
       setExpandedId(null);
     }

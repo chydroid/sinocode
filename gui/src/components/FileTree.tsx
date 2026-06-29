@@ -144,6 +144,11 @@ export default function FileTree() {
   // 确认新建
   const handleConfirmNew = async () => {
     if (!newItemDialog || !newItemName.trim()) return;
+    const trimmedName = newItemName.trim();
+    if (/[\\/:*?"<>|]/.test(trimmedName)) {
+      alert("文件名不能包含以下字符: \\ / : * ? \" < > |");
+      return;
+    }
     try {
       const fullPath = newItemDialog.parentPath
         ? `${newItemDialog.parentPath.replace(/[/\\]+$/, "")}/${newItemName.trim()}`

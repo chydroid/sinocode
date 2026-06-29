@@ -447,10 +447,15 @@ export default function Settings({ onClose }: SettingsProps) {
     }
   }, [loadMcpServers]);
 
-  // Close on Esc
+  // Close on Esc (但在输入框中不关闭，避免编辑时意外丢失)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape") return;
+      const target = e.target as HTMLElement;
+      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable) {
+        return;
+      }
+      onClose();
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);

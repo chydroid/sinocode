@@ -100,6 +100,12 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     pluginName: string;
   }>({ open: false, pluginName: "" });
 
+  // 移除市场源确认对话框
+  const [removeMarketConfirm, setRemoveMarketConfirm] = useState<{
+    open: boolean;
+    marketName: string;
+  }>({ open: false, marketName: "" });
+
   // ── 市场浏览状态 ──
   const [marketplaces, setMarketplaces] = useState<MarketplaceSource[]>([]);
   const [selectedMarket, setSelectedMarket] = useState<string>("");
@@ -267,8 +273,13 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     }
   };
 
-  // 移除市场源
-  const handleRemoveMarketplace = async (name: string) => {
+  // 移除市场源（带确认）
+  const handleRemoveMarketplace = (name: string) => {
+    setRemoveMarketConfirm({ open: true, marketName: name });
+  };
+
+  const handleRemoveMarketConfirm = async () => {
+    const name = removeMarketConfirm.marketName;
     const success = await removeMarketplace(name);
     if (success) {
       showFeedback("success", `已移除市场源: ${name}`);
@@ -279,6 +290,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     } else {
       showFeedback("error", "移除市场源失败");
     }
+    setRemoveMarketConfirm({ open: false, marketName: "" });
   };
 
   // 更新市场清单
@@ -780,6 +792,18 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
         variant="danger"
         onConfirm={handleUninstallConfirm}
         onCancel={() => setUninstallConfirm({ open: false, pluginName: "" })}
+      />
+
+      {/* 移除市场源确认对话框 */}
+      <ConfirmDialog
+        open={removeMarketConfirm.open}
+        title="移除市场源"
+        message={`确定要移除市场源「${removeMarketConfirm.marketName}」吗？已安装的插件不会被删除，但将无法再从该市场搜索和安装新插件。`}
+        confirmLabel="移除"
+        cancelLabel="取消"
+        variant="danger"
+        onConfirm={handleRemoveMarketConfirm}
+        onCancel={() => setRemoveMarketConfirm({ open: false, marketName: "" })}
       />
     </div>
   );
