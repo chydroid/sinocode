@@ -282,6 +282,7 @@ export default function Settings({ onClose }: SettingsProps) {
   // Save API Key (with debounce)
   const apiKeyTimerRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const customInstructionsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingApiKeysRef = useRef<Record<string, string>>({});
   const saveApiKey = useCallback(async (provider: string, value: string) => {
     // 立即更新本地状态
     setConfig(prev => prev ? { ...prev, api_keys: { ...prev.api_keys, [provider]: value } } : prev);
@@ -289,9 +290,11 @@ export default function Settings({ onClose }: SettingsProps) {
     if (apiKeyTimerRef.current[provider]) {
       clearTimeout(apiKeyTimerRef.current[provider]!);
     }
+    pendingApiKeysRef.current[provider] = value;
     apiKeyTimerRef.current[provider] = setTimeout(async () => {
       try {
         await invoke("set_config", { key: `api_key.${provider}`, value });
+        delete pendingApiKeysRef.current[provider];
       } catch (err) {
         console.error("Failed to save API key:", err);
       }
@@ -381,7 +384,7 @@ export default function Settings({ onClose }: SettingsProps) {
     }
   }, [activeTab, loadAvailableTools]);
 
-  // 清理防抖定时器，避免卸载后 setState
+  // 清理防抖定时器，避免卸载后 setState；同步 flush 挂起的保存避免丢失
   useEffect(() => {
     return () => {
       Object.values(apiKeyTimerRef.current).forEach(timer => {
@@ -390,6 +393,9 @@ export default function Settings({ onClose }: SettingsProps) {
       if (customInstructionsTimerRef.current) {
         clearTimeout(customInstructionsTimerRef.current);
       }
+      Object.entries(pendingApiKeysRef.current).forEach(([provider, value]) => {
+        invoke("set_config", { key: `api_key.${provider}`, value }).catch(() => {});
+      });
     };
   }, []);
 
