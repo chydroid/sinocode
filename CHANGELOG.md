@@ -2,6 +2,52 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [0.1.13-alpha] - 2026-06-29
+
+### 全面代码审查与 Bug 修复（5 批共 24 项）
+
+通过 3 个并行审查 Agent（Rust 后端、前端组件、前端 hooks）+ 手动审查，发现并修复 24 项确凿 bug。
+
+#### 严重 Bug（8 项）
+
+**前端（5 项）：**
+- **useAgent Error 事件字段名不匹配**：后端 Error 事件 payload 为 `{ "message": msg }`，前端只读 `data.content`/`data.text`，导致所有 Agent 内部错误（API 限流、模型错误）的真实信息丢失，用户始终看到"未知错误"
+- **ChatPanel 新建/关闭会话在 Agent 运行时导致事件串台**：`handleNewSession`/`handleCloseSession` 未检查 `isRunning`，运行中新建/关闭会话会导致旧 Agent 事件污染新会话
+- **FileTree 快速切换根目录竞态**：两个 `loadFiles` 异步请求并发，后到达的旧响应覆盖新目录内容
+- **Editor open-file 事件竞态导致重复标签页**：`tabsRef.current` 异步更新，快速双击同一文件产生重复标签
+
+**Rust 后端（3 项）：**
+- **worktree 硬链接破坏工作树隔离**：`copy_project_files` 使用 `hard_link` 而非 `copy`，在 worktree 中修改文件会同步修改原始项目，完全破坏隔离语义
+- **patch 纯新增 hunk 被静默丢弃**：`parse_unified_diff` 检查 `!current_hunk_old.is_empty()`，纯新增 hunk（只有 `+` 行）的 old 为空被跳过
+- **uri_resolver rule:// 路径穿越漏洞**：`resolve_rule` 直接拼入 `name` 未校验，`rule://../../etc/passwd` 可读取任意 `.md` 文件
+
+#### 中等 Bug（11 项）
+
+- SearchPanel 键盘导航未处理 IME 输入法组合状态
+- useTerminal outputs/history 数组无上限增长导致内存泄漏
+- ChatPanel tool_call_finished 回退匹配可能命中错误项（同名工具并行调用）
+- useInlineCompletion acceptCompletion 闭包陷阱（连续调用返回过期值）
+- Settings Esc 键与 ConfirmDialog 嵌套冲突（确认对话框打开时 Esc 关闭整个面板）
+- Settings 自定义指令每次按键触发后端保存（加 500ms 防抖）
+- Settings saveApiKey 防抖卸载时丢失未保存的更改（cleanup 中 flush 挂起保存）
+- Editor pendingDiffs Map 内存泄漏（done/error 事件清理）
+- PluginManager 移除市场源无确认对话框
+- worktree Windows 下 deny 规则路径分隔符不一致
+- Layout Dashboard 模式下切换按钮静默修改状态
+
+#### 轻微 Bug（5 项）
+
+- FileTree 新建文件名非法字符校验（`\/:*?"<>|`）
+- SessionHistory deleteSession 检查返回值，失败时不清理缓存
+- SessionHistory previewCache 无上限增长（限制 20 条）
+- patch apply_delete 多余空行清理不完整（4+ 连续换行）
+- Settings Esc 键在输入框中不关闭面板
+
+### 质量验证
+- `cargo clippy --workspace --all-targets -- -D warnings`：0 警告
+- `cargo test --workspace`：全部通过
+- `npx tsc --noEmit`：0 错误
+
 ## [0.1.12-alpha] - 2026-06-29
 
 ### 对标 Claude Code 二轮差距闭环（8 项细节差距）
