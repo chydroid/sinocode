@@ -269,13 +269,13 @@ export default function Layout() {
     <div className="flex flex-col h-screen bg-surface text-text">
       {/* 标题栏 */}
       <TitleBar
-        onToggleFileTree={() => setFileTreeCollapsed(!fileTreeCollapsed)}
-        onToggleChatPanel={() => handleToggleRightPanel("chat")}
-        onToggleSessionHistory={() => handleToggleRightPanel("sessionHistory")}
-        onTogglePluginManager={() => handleToggleRightPanel("pluginManager")}
-        onToggleMemoryPanel={() => handleToggleRightPanel("memory")}
-        onToggleTaskTree={() => handleToggleRightPanel("taskTree")}
-        onToggleDiffViewer={() => setDiffViewerVisible(!diffViewerVisible)}
+        onToggleFileTree={() => !dashboardVisible && setFileTreeCollapsed(!fileTreeCollapsed)}
+        onToggleChatPanel={() => !dashboardVisible && handleToggleRightPanel("chat")}
+        onToggleSessionHistory={() => !dashboardVisible && handleToggleRightPanel("sessionHistory")}
+        onTogglePluginManager={() => !dashboardVisible && handleToggleRightPanel("pluginManager")}
+        onToggleMemoryPanel={() => !dashboardVisible && handleToggleRightPanel("memory")}
+        onToggleTaskTree={() => !dashboardVisible && handleToggleRightPanel("taskTree")}
+        onToggleDiffViewer={() => !dashboardVisible && setDiffViewerVisible(!diffViewerVisible)}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
         onToggleTerminal={handleToggleTerminal}
         onOpenSettings={() => setSettingsOpen(true)}

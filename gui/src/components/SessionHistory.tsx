@@ -243,7 +243,14 @@ export default function SessionHistory({
         const detail = await getSession(expandedId);
         if (cancelled) return;
         if (detail) {
-          setPreviewCache((prev) => ({ ...prev, [expandedId]: detail }));
+          setPreviewCache((prev) => {
+            const next = { ...prev, [expandedId]: detail };
+            const keys = Object.keys(next);
+            if (keys.length > 20) {
+              delete next[keys[0]];
+            }
+            return next;
+          });
         } else {
           setPreviewErrors((prev) => ({
             ...prev,
