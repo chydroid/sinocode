@@ -16,6 +16,7 @@ import {
   FiSquare,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
+import { toast } from "./Toast";
 import type { SessionDetail, SessionMessage } from "../types";
 
 interface ChatPanelProps {
@@ -109,7 +110,7 @@ function rebuildDisplayItemsFromEvents(events: AgentStreamEvent[]): ChatDisplayI
         const lastToolCall = [...items]
           .reverse()
           .find((i): i is ToolCallDisplayItem =>
-            i.type === "tool_call" && (callId ? i.call_id === callId : i.tool_name === event.tool_name)
+            i.type === "tool_call" && (callId ? i.call_id === callId : i.tool_name === event.tool_name && i.status === "running")
           );
         if (lastToolCall) {
           lastToolCall.status = event.success ? "success" : "error";
@@ -368,6 +369,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
 
   // 新建会话
   const handleNewSession = () => {
+    if (agent.isRunning) {
+      toast("error", "Agent 运行中，请等待完成或停止后再新建会话");
+      return;
+    }
     const newSession: ChatSession = {
       id: Date.now().toString(),
       title: "新对话",
@@ -385,13 +390,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   // 关闭会话
   const handleCloseSession = (sessionId: string) => {
     if (sessions.length <= 1) return;
+    if (runningSessionIdRef.current === sessionId) {
+      toast("error", "Agent 运行中，无法关闭此会话");
+      return;
+    }
     const remaining = sessions.filter((s) => s.id !== sessionId);
     setSessions(remaining);
     if (activeSessionId === sessionId && remaining.length > 0) {
       setActiveSessionId(remaining[0].id);
-    }
-    if (runningSessionIdRef.current === sessionId) {
-      runningSessionIdRef.current = null;
     }
   };
 

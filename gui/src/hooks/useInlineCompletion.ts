@@ -9,6 +9,7 @@ export function useInlineCompletion() {
   // 使用递增的请求 ID 替代布尔值，避免竞态条件
   const requestIdRef = useRef(0);
   const mountedRef = useRef(true);
+  const lastCompletionRef = useRef<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -19,6 +20,10 @@ export function useInlineCompletion() {
       }
     };
   }, []);
+
+  useEffect(() => {
+    lastCompletionRef.current = lastCompletion;
+  }, [lastCompletion]);
 
   // 请求补全（直接调用，非防抖）
   const requestCompletionDirect = useCallback(
@@ -88,10 +93,11 @@ export function useInlineCompletion() {
 
   // 接受补全
   const acceptCompletion = useCallback(() => {
-    const completion = lastCompletion;
+    const completion = lastCompletionRef.current;
+    lastCompletionRef.current = null;
     setLastCompletion(null);
     return completion;
-  }, [lastCompletion]);
+  }, []);
 
   // 拒绝补全
   const dismissCompletion = useCallback(() => {

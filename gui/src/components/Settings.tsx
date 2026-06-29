@@ -281,6 +281,7 @@ export default function Settings({ onClose }: SettingsProps) {
 
   // Save API Key (with debounce)
   const apiKeyTimerRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const customInstructionsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveApiKey = useCallback(async (provider: string, value: string) => {
     // 立即更新本地状态
     setConfig(prev => prev ? { ...prev, api_keys: { ...prev.api_keys, [provider]: value } } : prev);
@@ -386,6 +387,9 @@ export default function Settings({ onClose }: SettingsProps) {
       Object.values(apiKeyTimerRef.current).forEach(timer => {
         if (timer) clearTimeout(timer);
       });
+      if (customInstructionsTimerRef.current) {
+        clearTimeout(customInstructionsTimerRef.current);
+      }
     };
   }, []);
 
@@ -447,10 +451,14 @@ export default function Settings({ onClose }: SettingsProps) {
     }
   }, [loadMcpServers]);
 
-  // Close on Esc (但在输入框中不关闭，避免编辑时意外丢失)
+  // Close on Esc (但在输入框中不关闭，避免编辑时意外丢失；确认对话框打开时优先关闭对话框)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (deleteConfirm) {
+        setDeleteConfirm(null);
+        return;
+      }
       const target = e.target as HTMLElement;
       if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable) {
         return;
@@ -459,7 +467,7 @@ export default function Settings({ onClose }: SettingsProps) {
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+  }, [onClose, deleteConfirm]);
 
   const renderTabContent = () => {
     if (!config) return null;
@@ -703,7 +711,12 @@ export default function Settings({ onClose }: SettingsProps) {
                   value={customInstructionsText}
                   onChange={(e) => {
                     setCustomInstructionsText(e.target.value);
-                    saveOutputStyle("Custom", e.target.value);
+                    if (customInstructionsTimerRef.current) {
+                      clearTimeout(customInstructionsTimerRef.current);
+                    }
+                    customInstructionsTimerRef.current = setTimeout(() => {
+                      saveOutputStyle("Custom", e.target.value);
+                    }, 500);
                   }}
                   placeholder="输入自定义输出风格指令..."
                   rows={4}

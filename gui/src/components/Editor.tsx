@@ -183,7 +183,10 @@ export default function EditorPanel() {
           originalContent: content,
           language,
         };
-        setTabs((prev) => [...prev, newTab]);
+        setTabs((prev) => {
+          if (prev.find((t) => t.path === path)) return prev;
+          return [...prev, newTab];
+        });
         setActiveTab(path);
       } catch (err) {
         console.error("打开文件失败:", err);
@@ -267,6 +270,11 @@ export default function EditorPanel() {
                 }
               }
             }
+          }
+
+          // Agent 结束或出错时清理未完成的 pendingDiffs，避免内存泄漏
+          if (event_type === "done" || event_type === "error") {
+            pendingDiffs.current.clear();
           }
         }
       );

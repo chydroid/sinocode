@@ -18,16 +18,16 @@ export function useTerminal() {
     async (command: string) => {
       if (!command.trim() || isRunning) return;
 
-      // 添加到历史
-      setHistory((prev) => [...prev, command]);
+      // 添加到历史（保留最近 500 条）
+      setHistory((prev) => [...prev, command].slice(-500));
       historyIndex.current = -1;
 
       setIsRunning(true);
-      // 显示输入的命令
+      // 显示输入的命令（保留最近 1000 条输出）
       setOutputs((prev) => [
         ...prev,
         { data: `$ ${command}\n`, stream: "stdout" as const },
-      ]);
+      ].slice(-1000));
 
       try {
         const result = await invoke<string>("execute_terminal_command", {
@@ -37,12 +37,12 @@ export function useTerminal() {
         setOutputs((prev) => [
           ...prev,
           { data: result + "\n", stream: "stdout" as const },
-        ]);
+        ].slice(-1000));
       } catch (e) {
         setOutputs((prev) => [
           ...prev,
           { data: `${e}\n`, stream: "stderr" as const },
-        ]);
+        ].slice(-1000));
       } finally {
         setIsRunning(false);
       }

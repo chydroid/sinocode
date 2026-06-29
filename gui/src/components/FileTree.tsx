@@ -73,11 +73,19 @@ export default function FileTree() {
 
   // 加载文件列表
   useEffect(() => {
-    if (rootPath) {
-      setExpandedDirs(new Set());
-      setDirChildren(new Map());
-      loadFiles(rootPath);
-    }
+    if (!rootPath) return;
+    let cancelled = false;
+    setExpandedDirs(new Set());
+    setDirChildren(new Map());
+    (async () => {
+      try {
+        const entries = await invoke<FileEntry[]>("list_files", { path: rootPath });
+        if (!cancelled) setFiles(entries);
+      } catch (e) {
+        if (!cancelled) console.error("加载文件列表失败:", e);
+      }
+    })();
+    return () => { cancelled = true; };
   }, [rootPath]);
 
   const loadFiles = async (path: string) => {

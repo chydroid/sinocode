@@ -96,6 +96,7 @@ export default function SearchPanel({
   }, [query, mode, projectRoot]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === "ArrowDown" && results.length > 0) {
       e.preventDefault();
       setSelectedIndex((i) => Math.min(i + 1, results.length - 1));

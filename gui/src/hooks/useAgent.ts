@@ -61,7 +61,7 @@ export function useAgent() {
         const streamEvent: AgentStreamEvent = {
           type: agentEvent.event_type as AgentStreamEvent["type"],
           session_id: agentEvent.session_id,
-          content: agentEvent.data?.content || agentEvent.data?.text,
+          content: agentEvent.data?.content || agentEvent.data?.text || agentEvent.data?.message,
           tool_name: agentEvent.data?.tool_name,
           tool_args: agentEvent.data?.arguments || agentEvent.data?.tool_args,
           call_id: agentEvent.data?.call_id,
