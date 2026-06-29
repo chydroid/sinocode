@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { FiZap, FiWifi, FiWifiOff, FiTerminal, FiSun, FiMoon } from "react-icons/fi";
 import { useTheme } from "../hooks/useTheme";
@@ -34,6 +34,11 @@ export default function StatusBar({
   const [mode, setMode] = useState<Mode>(planMode ? "plan" : "act");
   const { theme, toggleTheme } = useTheme();
 
+  // 同步外部 planMode prop 变化（如 Settings 中切换配置）
+  useEffect(() => {
+    setMode(planMode ? "plan" : "act");
+  }, [planMode]);
+
   // 切换 Plan/Act 模式并同步到后端配置（下一条消息生效）
   const handleToggleMode = useCallback(() => {
     const newMode: Mode = mode === "plan" ? "act" : "plan";
@@ -43,6 +48,7 @@ export default function StatusBar({
       value: String(newMode === "plan"),
     }).catch((e) => {
       console.error("同步 plan_mode 到后端失败:", e);
+      setMode(mode);
     });
   }, [mode]);
 

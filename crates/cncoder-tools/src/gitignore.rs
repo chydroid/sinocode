@@ -124,7 +124,11 @@ impl GitignoreRule {
 
     /// 获取原始 pattern 字符串（用于 basename 匹配）
     fn pattern_str(&self) -> String {
-        self.pattern.as_str().replace("**/", "")
+        self.pattern
+            .as_str()
+            .strip_prefix("**/")
+            .unwrap_or(self.pattern.as_str())
+            .to_string()
     }
 }
 

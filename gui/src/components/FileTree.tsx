@@ -74,6 +74,8 @@ export default function FileTree() {
   // 加载文件列表
   useEffect(() => {
     if (rootPath) {
+      setExpandedDirs(new Set());
+      setDirChildren(new Map());
       loadFiles(rootPath);
     }
   }, [rootPath]);

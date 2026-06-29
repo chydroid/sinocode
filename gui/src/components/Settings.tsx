@@ -171,6 +171,7 @@ export default function Settings({ onClose }: SettingsProps) {
 
   // Load config
   useEffect(() => {
+    mountedRef.current = true;
     let cancelled = false;
     const loadConfig = async () => {
       try {

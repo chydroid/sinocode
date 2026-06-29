@@ -35,6 +35,8 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "done";
 }
 
+export type AgentApi = ReturnType<typeof useAgent>;
+
 export function useAgent() {
   const [isRunning, setIsRunning] = useState(false);
   const isRunningRef = useRef(false);
@@ -46,7 +48,6 @@ export function useAgent() {
   const [maxIterations, setMaxIterations] = useState(50);
   const [modelName, setModelName] = useState<string>("");
   const unlistenRef = useRef<UnlistenFn | null>(null);
-  const currentTokensRef = useRef<string>("");
 
   // Subscribe to agent events
   useEffect(() => {
@@ -83,7 +84,6 @@ export function useAgent() {
 
         switch (agentEvent.event_type) {
           case "token":
-            currentTokensRef.current += streamEvent.content || "";
             setEvents(prev => [...prev, streamEvent]);
             break;
           case "thinking":
@@ -146,15 +146,11 @@ export function useAgent() {
           case "error":
             isRunningRef.current = false;
             setIsRunning(false);
-            // 清除累积的 token 引用（token 已在 case "token" 中逐个添加到 events）
-            currentTokensRef.current = "";
             setEvents(prev => [...prev, streamEvent]);
             break;
           case "done":
             isRunningRef.current = false;
             setIsRunning(false);
-            // 清除累积的 token 引用（token 已在 case "token" 中逐个添加到 events）
-            currentTokensRef.current = "";
             // 与 error 分支保持一致：推入 done 事件，确保下游 useEffect 能感知到 events 变化，
             // 否则 ChatPanel 的事件分发 effect 会因 events.length 未变而早返回，导致 isLoading 永久为 true
             setEvents(prev => [...prev, streamEvent]);
@@ -190,7 +186,6 @@ export function useAgent() {
     isRunningRef.current = true;
 
     setIsRunning(true);
-    currentTokensRef.current = "";
     setTokenCount(0);
     setCost(0);
     setContextUsage(0);
@@ -213,7 +208,6 @@ export function useAgent() {
 
   const clearEvents = useCallback(() => {
     setEvents([]);
-    currentTokensRef.current = "";
     setTokenCount(0);
     setCost(0);
     setContextUsage(0);
@@ -227,6 +221,8 @@ export function useAgent() {
   const stopInference = useCallback(async () => {
     try {
       await invoke("stop_inference");
+      isRunningRef.current = false;
+      setIsRunning(false);
     } catch (e) {
       console.error("停止推理失败:", e);
     }

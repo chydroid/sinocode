@@ -48,7 +48,8 @@ export default function Layout() {
   // 设置面板状态
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  // Agent 状态（用于状态栏展示）
+  // Agent 状态（单一实例，与 ChatPanel 共享，避免双实例状态不同步）
+  const agent = useAgent();
   const {
     tokenCount,
     cost,
@@ -56,7 +57,7 @@ export default function Layout() {
     currentIteration,
     maxIterations,
     modelName: agentModelName,
-  } = useAgent();
+  } = agent;
 
   // 配置与连接状态
   const [config, setConfig] = useState<AppConfig | null>(null);
@@ -239,6 +240,7 @@ export default function Layout() {
           <ChatPanel
             loadedSession={loadedSession}
             onSessionLoaded={() => setLoadedSession(null)}
+            agent={agent}
           />
         );
       case "sessionHistory":

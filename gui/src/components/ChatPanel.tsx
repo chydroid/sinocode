@@ -15,12 +15,13 @@ import {
   FiImage,
   FiSquare,
 } from "react-icons/fi";
-import { useAgent, AgentStreamEvent } from "../hooks/useAgent";
+import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import type { SessionDetail, SessionMessage } from "../types";
 
 interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
   onSessionLoaded?: () => void;
+  agent: AgentApi;
 }
 
 /// 粘贴的图像（Base64 编码）
@@ -158,8 +159,7 @@ function rebuildDisplayItemsFromEvents(events: AgentStreamEvent[]): ChatDisplayI
   return items;
 }
 
-export default function ChatPanel({ loadedSession, onSessionLoaded }: ChatPanelProps) {
-  const agent = useAgent();
+export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: ChatPanelProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([
     {
       id: "default",
@@ -268,7 +268,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded }: ChatPanelP
   // 发送消息
   const handleSend = async () => {
     const trimmed = input.trim();
-    if (!trimmed || agent.isRunning) return;
+    if ((!trimmed && pastedImages.length === 0) || agent.isRunning) return;
 
     const imagesToSend = pastedImages.map(({ media_type, data }) => ({ media_type, data }));
 
@@ -302,6 +302,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded }: ChatPanelP
 
   // 键盘事件处理
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       handleSend();
@@ -333,6 +334,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded }: ChatPanelP
               { media_type, data, preview_url: dataUrl },
             ]);
           }
+        };
+        reader.onerror = () => {
+          console.error("读取剪贴板图片失败");
         };
         reader.readAsDataURL(file);
       }
