@@ -467,6 +467,11 @@ impl HookManager {
         &self.hooks
     }
 
+    /// 清空所有 Hook
+    pub fn clear(&mut self) {
+        self.hooks.clear();
+    }
+
     /// 按 event 过滤 Hook
     pub fn hooks_for_event(&self, event: &HookEvent) -> Vec<&Hook> {
         self.hooks.iter().filter(|h| &h.event == event).collect()

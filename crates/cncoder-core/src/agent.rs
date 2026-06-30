@@ -1033,7 +1033,7 @@ pub struct AgentLoop {
     subagent_manager: Option<Arc<SubagentManager>>,
 
     /// MCP 客户端列表（可选，用于调用 MCP 服务器提供的工具）
-    mcp_clients: Option<Arc<tokio::sync::Mutex<Vec<McpClient>>>>,
+    mcp_clients: Option<cncoder_tools::mcp::SharedMcpClients>,
 
     /// 提示缓存（可选，用于缓存系统提示词前缀，减少重复传输）
     prompt_cache: Option<PromptCache>,
@@ -1471,7 +1471,12 @@ impl AgentLoop {
     /// 同时将 MCP 工具定义添加到可用工具列表中，并注册到 ToolRegistry。
     pub async fn set_mcp_clients(&mut self, clients: Vec<McpClient>) {
         let client_count = clients.len();
-        let mcp_clients = Arc::new(tokio::sync::Mutex::new(clients));
+        // 将每个 McpClient 包装为 Arc<Mutex<McpClient>>，支持细粒度并发
+        let wrapped: Vec<cncoder_tools::mcp::SharedMcpClient> = clients
+            .into_iter()
+            .map(|c| Arc::new(tokio::sync::Mutex::new(c)))
+            .collect();
+        let mcp_clients: cncoder_tools::mcp::SharedMcpClients = Arc::new(tokio::sync::Mutex::new(wrapped));
         self.mcp_clients = Some(mcp_clients.clone());
         info!("Agent Loop 已设置 {} 个 MCP 客户端", client_count);
 
@@ -1494,7 +1499,7 @@ impl AgentLoop {
     /// 与 `set_mcp_clients` 不同，此方法接受已包装在 `Arc<Mutex<>>` 中的共享客户端列表，
     /// 允许多个所有者（如 AppState 和 AgentLoop）共享同一组 MCP 客户端。
     /// 设置后，Agent Loop 可以调用 MCP 服务器提供的工具。
-    pub async fn set_mcp_clients_shared(&mut self, clients: Arc<tokio::sync::Mutex<Vec<McpClient>>>) {
+    pub async fn set_mcp_clients_shared(&mut self, clients: cncoder_tools::mcp::SharedMcpClients) {
         let client_count = clients.lock().await.len();
         self.mcp_clients = Some(clients.clone());
         info!("Agent Loop 已设置 {} 个 MCP 客户端（共享）", client_count);
@@ -1532,9 +1537,18 @@ impl AgentLoop {
 
         // 从 MCP 客户端获取工具，同时注册到 ToolRegistry
         if let Some(ref mcp_clients) = self.mcp_clients {
-            let mut clients = mcp_clients.lock().await;
-            for client in clients.iter_mut() {
-                let server_name = client.server_name().to_string();
+            // 短暂持锁：clone 所有 client 的 Arc 副本后立即释放全局锁
+            let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
+                let clients = mcp_clients.lock().await;
+                clients.iter().cloned().collect()
+            };
+            // 全局锁已释放，逐个 lock 调用 list_tools（不阻塞其他 MCP 操作）
+            for client_arc in client_arcs {
+                let server_name = {
+                    let guard = client_arc.lock().await;
+                    guard.server_name().to_string()
+                };
+                let mut client = client_arc.lock().await;
                 match client.list_tools().await {
                     Ok(mcp_tools) => {
                         // 将 MCP 工具注册到 ToolRegistry（使用 mcp__ 前缀格式）
@@ -1694,6 +1708,52 @@ impl AgentLoop {
 
         // Agent 循环：推理 → 工具调用 → 推理 → ...
         for i in 0..self.config.max_iterations {
+            // Token 预算硬上限检查：超限时触发强制压缩，压缩失败则终止循环
+            let current_tokens = self.context.token_usage();
+            let total_capacity = self.context.budget().total_capacity;
+            if current_tokens > total_capacity {
+                warn!(
+                    "Token 使用量 {} 超过硬上限 {}，尝试强制压缩",
+                    current_tokens, total_capacity
+                );
+                let forced_msg = format!(
+                    "Token 使用量 {} 超过硬上限 {}，正在强制压缩上下文...",
+                    current_tokens, total_capacity
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(forced_msg))
+                    .await;
+                if let Err(e) = self.force_compact_context().await {
+                    warn!("force_compact_context 失败: {}，终止循环", e);
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Error(format!(
+                            "强制压缩失败，终止推理: {}",
+                            e
+                        )))
+                        .await;
+                    success = false;
+                    break;
+                }
+                let after_tokens = self.context.token_usage();
+                if after_tokens > total_capacity {
+                    warn!(
+                        "压缩后仍超限 {} > {}，终止循环",
+                        after_tokens, total_capacity
+                    );
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Error(format!(
+                            "压缩后 token {} 仍超过硬上限 {}，终止推理",
+                            after_tokens, total_capacity
+                        )))
+                        .await;
+                    success = false;
+                    break;
+                }
+            }
+
             self.state.iteration = i + 1;
 
             // 构建推理请求
@@ -1759,7 +1819,17 @@ impl AgentLoop {
                             .send(AgentStreamEvent::Error(forced_msg.to_string()))
                             .await;
                         // 强制执行上下文压缩（无视阈值）
-                        self.force_compact_context().await;
+                        if let Err(e) = self.force_compact_context().await {
+                            warn!("force_compact_context 失败: {}，终止推理循环", e);
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Error(format!(
+                                    "强制压缩失败，终止推理: {}",
+                                    e
+                                )))
+                                .await;
+                            break;
+                        }
                     }
 
                     // 超时但未达上限，将超时信息回传模型继续循环
@@ -4012,7 +4082,7 @@ impl AgentLoop {
     ///
     /// 仅执行规则压缩（工具结果截断 + 历史裁剪），不调用 LLM 摘要，
     /// 因为 LLM 调用本身就可能超时。压缩后更新 token 使用量估算。
-    async fn force_compact_context(&mut self) {
+    async fn force_compact_context(&mut self) -> CoreResult<()> {
         let before_len = self.messages.len();
         let before_tokens = self.context.token_usage();
 
@@ -4032,6 +4102,29 @@ impl AgentLoop {
             result.snip_compacted,
             result.microcompact_saved,
         );
+
+        // 压缩后仍超限 → 硬截断保留最近 20 条
+        let total_capacity = self.context.builder().budget().total_capacity;
+        if after_tokens > total_capacity {
+            warn!(
+                "压缩后 token {} 仍超硬上限 {}，执行硬截断保留最近 20 条",
+                after_tokens, total_capacity
+            );
+            let cutoff = self.messages.len().saturating_sub(20);
+            if cutoff > 0 {
+                self.messages.drain(0..cutoff);
+                self.context.rebuild_usage_from_messages(&self.messages);
+            }
+            let final_tokens = self.context.token_usage();
+            if final_tokens > total_capacity {
+                return Err(CoreError::ContextError(format!(
+                    "强制压缩后 token {} 仍超过硬上限 {}，无法继续",
+                    final_tokens, total_capacity
+                )));
+            }
+        }
+
+        Ok(())
     }
 
     /// 步骤：压缩上下文
@@ -4786,7 +4879,12 @@ impl AgentLoop {
         args: &serde_json::Value,
     ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
         if let Some(ref mcp_clients) = self.mcp_clients {
-            let mut clients = mcp_clients.lock().await;
+            // 短暂持锁：clone 所有 client 的 Arc 副本后立即释放全局锁
+            let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
+                let clients = mcp_clients.lock().await;
+                clients.iter().cloned().collect()
+            };
+            // 全局锁已释放，逐个 lock 调用 call_tool（不阻塞其他 MCP 操作）
 
             // 解析 mcp__ 前缀格式
             let (target_server, actual_tool_name) = if tool_name.starts_with("mcp__") {
@@ -4800,13 +4898,18 @@ impl AgentLoop {
                 (None, tool_name)
             };
 
-            for client in clients.iter_mut() {
+            for client_arc in client_arcs {
                 // 如果指定了目标服务器，只匹配该服务器
                 if let Some(server) = target_server {
-                    if client.server_name() != server {
+                    let name_match = {
+                        let guard = client_arc.lock().await;
+                        guard.server_name() == server
+                    };
+                    if !name_match {
                         continue;
                     }
                 }
+                let mut client = client_arc.lock().await;
                 match client.call_tool(actual_tool_name, args.clone()).await {
                     Ok(result) => return Ok(result),
                     Err(e) => {

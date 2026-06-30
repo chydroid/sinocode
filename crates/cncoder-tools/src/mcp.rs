@@ -1123,6 +1123,12 @@ pub struct McpClient {
     inner: McpClientInner,
 }
 
+/// 共享的单个 MCP 客户端（Arc<Mutex<>> 包装，支持细粒度并发）
+pub type SharedMcpClient = std::sync::Arc<tokio::sync::Mutex<McpClient>>;
+
+/// 共享的 MCP 客户端列表（全局 Vec 的 Arc<Mutex<>> 包装）
+pub type SharedMcpClients = std::sync::Arc<tokio::sync::Mutex<Vec<SharedMcpClient>>>;
+
 /// MCP 客户端内部传输
 enum McpClientInner {
     /// stdio 传输

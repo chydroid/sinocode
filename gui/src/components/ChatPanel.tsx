@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, memo, useCallback } from "react";
 import ReactMarkdown from "react-markdown";
 // @ts-expect-error react-syntax-highlighter 没有类型声明
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
@@ -18,6 +18,7 @@ import {
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
 import type { SessionDetail, SessionMessage } from "../types";
+import { invoke } from "@tauri-apps/api/core";
 
 interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
@@ -55,7 +56,7 @@ interface ChatSession {
   id: string;
   title: string;
   displayItems: ChatDisplayItem[];
-  events: AgentStreamEvent[];
+  streamingAssistant: { content: string } | null;
   isLoading: boolean;
 }
 
@@ -107,13 +108,15 @@ function rebuildDisplayItemsFromEvents(events: AgentStreamEvent[]): ChatDisplayI
           currentAssistantMessage = null;
         }
         const callId = event.call_id || "";
-        const lastToolCall = [...items]
+        const lastToolCallIdx = [...items.keys()]
           .reverse()
-          .find((i): i is ToolCallDisplayItem =>
-            i.type === "tool_call" && (callId ? i.call_id === callId : i.tool_name === event.tool_name && i.status === "running")
-          );
-        if (lastToolCall) {
-          lastToolCall.status = event.success ? "success" : "error";
+          .find((i) => {
+            const it = items[i];
+            return it.type === "tool_call" && (callId ? it.call_id === callId : it.tool_name === event.tool_name && it.status === "running");
+          });
+        if (lastToolCallIdx !== undefined) {
+          const oldItem = items[lastToolCallIdx] as ToolCallDisplayItem;
+          items[lastToolCallIdx] = { ...oldItem, status: event.success ? "success" : "error" };
         }
         break;
       }
@@ -160,44 +163,315 @@ function rebuildDisplayItemsFromEvents(events: AgentStreamEvent[]): ChatDisplayI
   return items;
 }
 
+/// 增量追加事件到 displayItems（避免全量 rebuild 的 O(n²)）
+function appendEvents(
+  items: ChatDisplayItem[],
+  streaming: { content: string } | null,
+  toolIdx: Map<string, number>,
+  newEvents: AgentStreamEvent[]
+): { items: ChatDisplayItem[]; streaming: { content: string } | null } {
+  const newItems = items.slice();
+  let currentStreaming = streaming ? { content: streaming.content } : null;
+
+  const flushStreaming = () => {
+    if (currentStreaming) {
+      newItems.push({ type: "assistant", content: currentStreaming.content });
+      currentStreaming = null;
+    }
+  };
+
+  for (const event of newEvents) {
+    switch (event.type) {
+      case "user":
+        flushStreaming();
+        newItems.push({ type: "user", content: event.content || "" });
+        break;
+      case "token":
+      case "thinking":
+        if (!currentStreaming) currentStreaming = { content: "" };
+        currentStreaming.content += event.content || "";
+        break;
+      case "tool_call_started": {
+        flushStreaming();
+        const callId = event.call_id || "";
+        toolIdx.set(callId, newItems.length);
+        newItems.push({
+          type: "tool_call",
+          call_id: callId,
+          tool_name: event.tool_name || "",
+          tool_args: event.tool_args,
+          status: "running",
+        });
+        break;
+      }
+      case "tool_call_finished": {
+        flushStreaming();
+        const finishedCallId = event.call_id || "";
+        const idx = toolIdx.get(finishedCallId);
+        if (idx !== undefined && newItems[idx]?.type === "tool_call") {
+          newItems[idx] = { ...newItems[idx], status: event.success ? "success" : "error" } as ToolCallDisplayItem;
+        } else {
+          for (let i = newItems.length - 1; i >= 0; i--) {
+            const item = newItems[i];
+            if (item.type === "tool_call" && item.tool_name === event.tool_name && item.status === "running") {
+              newItems[i] = { ...item, status: event.success ? "success" : "error" };
+              break;
+            }
+          }
+        }
+        break;
+      }
+      case "approval_required":
+        flushStreaming();
+        newItems.push({ type: "approval", tools: event.tools || [] });
+        break;
+      case "error":
+        flushStreaming();
+        newItems.push({ type: "error", content: event.content || "未知错误" });
+        break;
+      case "done":
+        flushStreaming();
+        break;
+      case "system":
+      case "command_output":
+      case "compaction":
+      case "iteration_progress":
+      case "state_changed":
+      case "inference_complete":
+      case "plan_generated":
+      case "plan_approved":
+      case "plan_rejected":
+      case "review_started":
+      case "review_completed":
+      case "simplify_started":
+      case "simplify_completed":
+        flushStreaming();
+        newItems.push({ type: "system", content: event.content || event.line || "" });
+        break;
+    }
+  }
+
+  return { items: newItems, streaming: currentStreaming };
+}
+
+const MarkdownContent = memo(({ content }: { content: string }) => (
+  <div className="prose prose-invert prose-sm max-w-none">
+    <ReactMarkdown
+      components={{
+        code({ className, children, ...props }) {
+          const match = /language-(\w+)/.exec(className || "");
+          return match ? (
+            <SyntaxHighlighter
+              style={oneDark}
+              language={match[1]}
+              PreTag="div"
+              {...props}
+            >
+              {String(children).replace(/\n$/, "")}
+            </SyntaxHighlighter>
+          ) : (
+            <code className={className} {...props}>
+              {children}
+            </code>
+          );
+        },
+      }}
+    >
+      {content}
+    </ReactMarkdown>
+  </div>
+));
+
+interface MessageItemProps {
+  item: ChatDisplayItem;
+  index: number;
+  isStreaming: boolean;
+  isExpanded: boolean;
+  onToggleExpand: (id: string) => void;
+  onApproval: (approved: boolean) => void;
+  isRunning: boolean;
+}
+
+const MessageItem = memo(
+  ({ item, index, isStreaming, isExpanded, onToggleExpand, onApproval, isRunning }: MessageItemProps) => {
+    switch (item.type) {
+      case "user":
+        return (
+          <div className="flex flex-col items-end">
+            <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-accent text-white">
+              <p className="whitespace-pre-wrap">{item.content}</p>
+            </div>
+          </div>
+        );
+      case "assistant":
+        return (
+          <div className="flex flex-col items-start">
+            <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-surface-hover text-text">
+              {isStreaming ? (
+                <p className="whitespace-pre-wrap">{item.content}</p>
+              ) : (
+                <MarkdownContent content={item.content} />
+              )}
+            </div>
+          </div>
+        );
+      case "tool_call": {
+        const toggleId = item.call_id || String(index);
+        return (
+          <div className="flex flex-col items-start">
+            <div className="my-1 border border-border rounded bg-surface-active/50">
+              <div
+                className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-xs"
+                onClick={() => onToggleExpand(toggleId)}
+              >
+                {isExpanded ? <FiChevronDown className="w-3 h-3" /> : <FiChevronRight className="w-3 h-3" />}
+                <FiCpu className="w-3 h-3 text-warning" />
+                <span className="font-mono text-warning">{item.tool_name}</span>
+                {item.status === "running" && <span className="text-warning animate-pulse">运行中...</span>}
+                {item.status === "success" && <span className="text-success">完成</span>}
+                {item.status === "error" && <span className="text-error">失败</span>}
+              </div>
+              {isExpanded && (
+                <div className="px-3 pb-2 text-xs font-mono text-text-secondary border-t border-border">
+                  <div className="mt-1">
+                    <span className="text-text-tertiary">输入:</span>
+                    <pre className="mt-0.5 whitespace-pre-wrap">
+                      {typeof item.tool_args === "string"
+                        ? item.tool_args
+                        : JSON.stringify(item.tool_args, null, 2)}
+                    </pre>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      }
+      case "approval":
+        return (
+          <div className="flex flex-col items-start">
+            <div className="my-2 border border-warning/30 rounded bg-warning/10 p-2">
+              <div className="text-xs text-text-secondary mb-2">需要审批的操作：</div>
+              {item.tools.map((tool, i) => (
+                <div key={i} className="mb-1 text-xs">
+                  <span className="font-mono text-warning">{tool.tool_name}</span>
+                  <span className="text-text-tertiary ml-2">({tool.risk_level})</span>
+                  <pre className="mt-0.5 whitespace-pre-wrap text-text-secondary">{tool.args}</pre>
+                </div>
+              ))}
+              <div className="flex gap-2 mt-2">
+                <button
+                  onClick={() => onApproval(true)}
+                  disabled={!isRunning}
+                  className="px-2 py-1 text-xs bg-success/20 text-success rounded hover:bg-success/30 disabled:opacity-50"
+                >
+                  批准
+                </button>
+                <button
+                  onClick={() => onApproval(false)}
+                  disabled={!isRunning}
+                  className="px-2 py-1 text-xs bg-error/20 text-error rounded hover:bg-error/30 disabled:opacity-50"
+                >
+                  拒绝
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      case "system":
+        return (
+          <div className="flex flex-col items-start">
+            <div className="max-w-[90%] rounded-lg px-3 py-1.5 text-xs bg-surface-active text-text-tertiary">
+              <p className="whitespace-pre-wrap">{item.content}</p>
+            </div>
+          </div>
+        );
+      case "error":
+        return (
+          <div className="flex flex-col items-start">
+            <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-error/15 text-error border border-error/30">
+              <p className="whitespace-pre-wrap">{item.content}</p>
+            </div>
+          </div>
+        );
+      default:
+        return null;
+    }
+  },
+  (prevProps, nextProps) =>
+    prevProps.item === nextProps.item &&
+    prevProps.isStreaming === nextProps.isStreaming &&
+    prevProps.isExpanded === nextProps.isExpanded &&
+    prevProps.isRunning === nextProps.isRunning
+);
+
 export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: ChatPanelProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([
     {
       id: "default",
       title: "新对话",
       displayItems: [],
-      events: [],
+      streamingAssistant: null,
       isLoading: false,
     },
   ]);
   const [activeSessionId, setActiveSessionId] = useState("default");
   const [input, setInput] = useState("");
+  const [slashSuggestions, setSlashSuggestions] = useState<{ name: string; desc: string }[]>([]);
+  const [slashOpen, setSlashOpen] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
   const [selectedModel, setSelectedModel] = useState("deepseek-chat");
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
   const [pastedImages, setPastedImages] = useState<PastedImage[]>([]);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const runningSessionIdRef = useRef<string | null>(null);
   const processedEventCountRef = useRef(0);
+  const toolCallIndexRef = useRef<Map<string, number>>(new Map());
+  const isNearBottomRef = useRef(true);
+  const slashCommandsRef = useRef<{ name: string; desc: string }[] | null>(null);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0] || {
     id: "empty",
     title: "新会话",
-    events: [],
     displayItems: [],
+    streamingAssistant: null,
     isLoading: false,
   };
 
-  // 自动滚动到底部
+  // 自动滚动到底部（仅当用户在底部附近时）
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [activeSession.displayItems]);
+    if (isNearBottomRef.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [activeSession.displayItems, activeSession.streamingAssistant?.content]);
+
+  // 挂载时加载可用模型列表与默认模型
+  useEffect(() => {
+    (async () => {
+      try {
+        const [models, cfg] = await Promise.all([
+          invoke<string[]>("list_available_models"),
+          invoke<{ default_model?: string }>("get_config"),
+        ]);
+        if (models.length > 0) {
+          setAvailableModels(models);
+        }
+        if (cfg.default_model) {
+          setSelectedModel(cfg.default_model);
+        }
+      } catch (e) {
+        console.error("加载模型列表失败:", e);
+      }
+    })();
+  }, []);
 
   // 将从历史恢复的会话加载到当前 ChatPanel
   useEffect(() => {
     if (!loadedSession) return;
 
-    const loadSession = (session: SessionDetail) => {
+    const loadSession = async (session: SessionDetail) => {
       const events = (session.events || []) as AgentStreamEvent[];
       let displayItems: ChatDisplayItem[];
       if (events.length > 0) {
@@ -211,7 +485,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
         if (existing) {
           return prev.map((s) =>
             s.id === session.id
-              ? { ...s, displayItems, events, title: session.title || s.title }
+              ? { ...s, displayItems, streamingAssistant: null, title: session.title || s.title }
               : s
           );
         }
@@ -221,7 +495,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
             id: session.id,
             title: session.title || "恢复会话",
             displayItems,
-            events,
+            streamingAssistant: null,
             isLoading: false,
           },
         ];
@@ -230,6 +504,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       agent.clearEvents();
       processedEventCountRef.current = 0;
       runningSessionIdRef.current = null;
+      toolCallIndexRef.current = new Map();
+
+      // 通知后端恢复会话
+      try {
+        await invoke("resume_session", { sessionId: session.id });
+      } catch (e) {
+        console.error("恢复会话失败:", e);
+      }
     };
 
     loadSession(loadedSession);
@@ -250,11 +532,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
     setSessions((prev) =>
       prev.map((session) => {
         if (session.id !== targetSessionId) return session;
-        const updatedEvents = [...session.events, ...newEvents];
+        const result = appendEvents(
+          session.displayItems,
+          session.streamingAssistant,
+          toolCallIndexRef.current,
+          newEvents
+        );
         return {
           ...session,
-          events: updatedEvents,
-          displayItems: rebuildDisplayItemsFromEvents(updatedEvents),
+          displayItems: result.items,
+          streamingAssistant: result.streaming,
           isLoading: agent.isRunning,
         };
       })
@@ -276,6 +563,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
     agent.clearEvents();
     runningSessionIdRef.current = activeSessionId;
     processedEventCountRef.current = 0;
+    toolCallIndexRef.current = new Map();
 
     setInput("");
     setPastedImages([]);
@@ -284,7 +572,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
     }
 
     setSessions((prev) =>
-      prev.map((s) => (s.id === activeSessionId ? { ...s, isLoading: true } : s))
+      prev.map((s) => (s.id === activeSessionId ? { ...s, isLoading: true, streamingAssistant: null } : s))
     );
 
     try {
@@ -304,6 +592,33 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   // 键盘事件处理
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.nativeEvent.isComposing) return;
+    // 斜杠补全导航
+    if (slashOpen && slashSuggestions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashIndex((prev) => (prev + 1) % slashSuggestions.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashIndex((prev) => (prev - 1 + slashSuggestions.length) % slashSuggestions.length);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.ctrlKey && !e.metaKey)) {
+        e.preventDefault();
+        const selected = slashSuggestions[slashIndex];
+        if (selected) {
+          setInput(`/${selected.name} `);
+          setSlashOpen(false);
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashOpen(false);
+        return;
+      }
+    }
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       handleSend();
@@ -351,33 +666,67 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
 
   // 输入框自动调整高度
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    setInput(e.target.value);
+    const value = e.target.value;
+    setInput(value);
     const textarea = e.target;
     textarea.style.height = "auto";
     textarea.style.height = Math.min(textarea.scrollHeight, 150) + "px";
+
+    // 斜杠命令补全
+    if (value.startsWith("/")) {
+      const query = value.slice(1).split(/\s/)[0].toLowerCase();
+      const applyFilter = (cmds: { name: string; desc: string }[]) => {
+        const filtered = cmds.filter((c) => c.name.toLowerCase().includes(query));
+        setSlashSuggestions(filtered);
+        setSlashOpen(filtered.length > 0);
+        setSlashIndex(0);
+      };
+      if (slashCommandsRef.current === null) {
+        invoke<[string, string][]>("slash_commands_list")
+          .then((cmds) => {
+            slashCommandsRef.current = cmds.map(([name, desc]) => ({ name, desc }));
+            applyFilter(slashCommandsRef.current);
+          })
+          .catch(() => {
+            slashCommandsRef.current = [];
+            setSlashOpen(false);
+          });
+      } else {
+        applyFilter(slashCommandsRef.current);
+      }
+    } else {
+      setSlashOpen(false);
+    }
   };
 
   // 切换工具调用展开/折叠
-  const toggleToolExpand = (id: string) => {
+  const toggleToolExpand = useCallback((id: string) => {
     setExpandedTools((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
 
   // 新建会话
-  const handleNewSession = () => {
+  const handleNewSession = async () => {
     if (agent.isRunning) {
       toast("error", "Agent 运行中，请等待完成或停止后再新建会话");
       return;
     }
+    let backendId: string;
+    try {
+      backendId = await invoke<string>("new_session");
+    } catch (e) {
+      toast("error", `创建新会话失败: ${e}`);
+      return;
+    }
     const newSession: ChatSession = {
-      id: Date.now().toString(),
+      id: backendId,
       title: "新对话",
       displayItems: [],
-      events: [],
+      streamingAssistant: null,
       isLoading: false,
     };
     setSessions((prev) => [...prev, newSession]);
@@ -385,6 +734,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
     agent.clearEvents();
     processedEventCountRef.current = 0;
     runningSessionIdRef.current = null;
+    toolCallIndexRef.current = new Map();
   };
 
   // 关闭会话
@@ -402,174 +752,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   };
 
   // 提交审批
-  const handleApproval = async (approved: boolean) => {
+  const handleApproval = useCallback(async (approved: boolean) => {
     try {
       await agent.submitApproval(approved);
     } catch (e) {
       console.error("提交审批失败:", e);
     }
-  };
-
-  // 渲染工具调用
-  const renderToolCall = (toolCall: ToolCallDisplayItem, index: number) => {
-    const isExpanded = expandedTools.has(toolCall.call_id || String(index));
-    return (
-      <div
-        key={`${toolCall.call_id}-${index}`}
-        className="my-1 border border-border rounded bg-surface-active/50"
-      >
-        <div
-          className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-xs"
-          onClick={() => toggleToolExpand(toolCall.call_id || String(index))}
-        >
-          {isExpanded ? (
-            <FiChevronDown className="w-3 h-3" />
-          ) : (
-            <FiChevronRight className="w-3 h-3" />
-          )}
-          <FiCpu className="w-3 h-3 text-warning" />
-          <span className="font-mono text-warning">{toolCall.tool_name}</span>
-          {toolCall.status === "running" && (
-            <span className="text-warning animate-pulse">运行中...</span>
-          )}
-          {toolCall.status === "success" && (
-            <span className="text-success">完成</span>
-          )}
-          {toolCall.status === "error" && (
-            <span className="text-error">失败</span>
-          )}
-        </div>
-        {isExpanded && (
-          <div className="px-3 pb-2 text-xs font-mono text-text-secondary border-t border-border">
-            <div className="mt-1">
-              <span className="text-text-tertiary">输入:</span>
-              <pre className="mt-0.5 whitespace-pre-wrap">
-                {typeof toolCall.tool_args === "string"
-                  ? toolCall.tool_args
-                  : JSON.stringify(toolCall.tool_args, null, 2)}
-              </pre>
-            </div>
-          </div>
-        )}
-      </div>
-    );
-  };
-
-  // 渲染审批项
-  const renderApproval = (
-    approval: { type: "approval"; tools: Array<{ tool_name: string; risk_level: string; args: string }> },
-    index: number
-  ) => {
-    return (
-      <div
-        key={`approval-${index}`}
-        className="my-2 border border-warning/30 rounded bg-warning/10 p-2"
-      >
-        <div className="text-xs text-text-secondary mb-2">需要审批的操作：</div>
-        {approval.tools.map((tool, i) => (
-          <div key={i} className="mb-1 text-xs">
-            <span className="font-mono text-warning">{tool.tool_name}</span>
-            <span className="text-text-tertiary ml-2">({tool.risk_level})</span>
-            <pre className="mt-0.5 whitespace-pre-wrap text-text-secondary">
-              {tool.args}
-            </pre>
-          </div>
-        ))}
-        <div className="flex gap-2 mt-2">
-          <button
-            onClick={() => handleApproval(true)}
-            disabled={!agent.isRunning}
-            className="px-2 py-1 text-xs bg-success/20 text-success rounded hover:bg-success/30 disabled:opacity-50"
-          >
-            批准
-          </button>
-          <button
-            onClick={() => handleApproval(false)}
-            disabled={!agent.isRunning}
-            className="px-2 py-1 text-xs bg-error/20 text-error rounded hover:bg-error/30 disabled:opacity-50"
-          >
-            拒绝
-          </button>
-        </div>
-      </div>
-    );
-  };
-
-  // 渲染单条展示项
-  const renderDisplayItem = (item: ChatDisplayItem, index: number) => {
-    switch (item.type) {
-      case "user":
-        return (
-          <div key={`user-${index}`} className="flex flex-col items-end">
-            <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-accent text-white">
-              <p className="whitespace-pre-wrap">{item.content}</p>
-            </div>
-          </div>
-        );
-      case "assistant":
-        return (
-          <div key={`assistant-${index}`} className="flex flex-col items-start">
-            <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-surface-hover text-text">
-              <div className="prose prose-invert prose-sm max-w-none">
-                <ReactMarkdown
-                  components={{
-                    code({ className, children, ...props }) {
-                      const match = /language-(\w+)/.exec(className || "");
-                      return match ? (
-                        <SyntaxHighlighter
-                          style={oneDark}
-                          language={match[1]}
-                          PreTag="div"
-                          {...props}
-                        >
-                          {String(children).replace(/\n$/, "")}
-                        </SyntaxHighlighter>
-                      ) : (
-                        <code className={className} {...props}>
-                          {children}
-                        </code>
-                      );
-                    },
-                  }}
-                >
-                  {item.content}
-                </ReactMarkdown>
-              </div>
-            </div>
-          </div>
-        );
-      case "tool_call":
-        return (
-          <div key={`tool-${index}`} className="flex flex-col items-start">
-            {renderToolCall(item, index)}
-          </div>
-        );
-      case "approval":
-        return (
-          <div key={`approval-${index}`} className="flex flex-col items-start">
-            {renderApproval(item, index)}
-          </div>
-        );
-      case "system":
-        return (
-          <div key={`system-${index}`} className="flex flex-col items-start">
-            <div className="max-w-[90%] rounded-lg px-3 py-1.5 text-xs bg-surface-active text-text-tertiary">
-              <p className="whitespace-pre-wrap">{item.content}</p>
-            </div>
-          </div>
-        );
-      case "error":
-        return (
-          <div key={`error-${index}`} className="flex flex-col items-start">
-            <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-error/15 text-error border border-error/30">
-              <p className="whitespace-pre-wrap">{item.content}</p>
-            </div>
-          </div>
-        );
-      default:
-        return null;
-    }
-  };
+  }, [agent]);
 
   return (
     <div className="flex flex-col h-full">
@@ -583,10 +772,18 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
           onChange={(e) => setSelectedModel(e.target.value)}
           className="bg-surface-active text-xs text-text-secondary border border-border rounded px-2 py-1 outline-none focus:border-accent"
         >
-          <option value="deepseek-chat">DeepSeek Chat</option>
-          <option value="deepseek-reasoner">DeepSeek Reasoner</option>
-          <option value="gpt-4o">GPT-4o</option>
-          <option value="claude-3.5-sonnet">Claude 3.5 Sonnet</option>
+          {availableModels.length > 0
+            ? availableModels.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))
+            : (
+              <>
+                <option value="deepseek-chat">DeepSeek Chat</option>
+                <option value="deepseek-reasoner">DeepSeek Reasoner</option>
+              </>
+            )}
         </select>
       </div>
 
@@ -606,6 +803,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
                 agent.clearEvents();
                 processedEventCountRef.current = 0;
                 runningSessionIdRef.current = null;
+                toolCallIndexRef.current = new Map();
               }
             }}
           >
@@ -633,8 +831,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       </div>
 
       {/* 消息列表 */}
-      <div className="flex-1 overflow-auto px-3 py-2 space-y-3">
-        {activeSession.displayItems.length === 0 && (
+      <div
+        className="flex-1 overflow-auto px-3 py-2 space-y-3"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
+        }}
+      >
+        {activeSession.displayItems.length === 0 && !activeSession.streamingAssistant?.content && (
           <div className="flex items-center justify-center h-full text-text-tertiary text-sm">
             <div className="text-center">
               <FiMessageSquare className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
@@ -644,10 +848,31 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
           </div>
         )}
 
-        {activeSession.displayItems.map((item, index) => renderDisplayItem(item, index))}
+        {(() => {
+          const renderItems: ChatDisplayItem[] = activeSession.streamingAssistant?.content
+            ? [...activeSession.displayItems, { type: "assistant" as const, content: activeSession.streamingAssistant.content }]
+            : activeSession.displayItems;
+          const streamingIdx = activeSession.streamingAssistant?.content
+            ? renderItems.length - 1
+            : -1;
+          return renderItems.map((item, index) => (
+            <MessageItem
+              key={`${item.type}-${index}`}
+              item={item}
+              index={index}
+              isStreaming={index === streamingIdx}
+              isExpanded={expandedTools.has(
+                item.type === "tool_call" ? (item.call_id || String(index)) : ""
+              )}
+              onToggleExpand={toggleToolExpand}
+              onApproval={handleApproval}
+              isRunning={agent.isRunning}
+            />
+          ));
+        })()}
 
-        {/* 加载指示器 */}
-        {activeSession.isLoading && (
+        {/* 加载指示器：仅在加载中且无流式内容时显示 */}
+        {activeSession.isLoading && !activeSession.streamingAssistant?.content && (
           <div className="flex items-start">
             <div className="bg-surface-hover rounded-lg px-3 py-2 text-sm text-text-secondary">
               <span className="animate-pulse">思考中...</span>
@@ -682,16 +907,39 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
           </div>
         )}
         <div className="flex items-end gap-2">
-          <textarea
-            ref={textareaRef}
-            value={input}
-            onChange={handleInputChange}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-            placeholder="输入消息... (Ctrl+Enter 发送，粘贴图像以附加)"
-            rows={1}
-            className="input flex-1 resize-none"
-          />
+          <div className="relative flex-1">
+            {slashOpen && slashSuggestions.length > 0 && (
+              <div className="absolute bottom-full left-0 right-0 mb-1 max-h-48 overflow-auto bg-surface border border-border rounded shadow-lg z-50">
+                {slashSuggestions.map((s, i) => (
+                  <div
+                    key={s.name}
+                    className={`flex items-baseline gap-2 px-3 py-1.5 cursor-pointer text-xs ${
+                      i === slashIndex ? "bg-accent text-white" : "text-text hover:bg-surface-hover"
+                    }`}
+                    onMouseEnter={() => setSlashIndex(i)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      setInput(`/${s.name} `);
+                      setSlashOpen(false);
+                    }}
+                  >
+                    <span className="font-mono">/{s.name}</span>
+                    <span className="text-text-tertiary truncate">{s.desc}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <textarea
+              ref={textareaRef}
+              value={input}
+              onChange={handleInputChange}
+              onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+              placeholder="输入消息... (Ctrl+Enter 发送，粘贴图像以附加)"
+              rows={1}
+              className="input w-full resize-none"
+            />
+          </div>
           {agent.isRunning ? (
             <button
               onClick={() => agent.stopInference()}

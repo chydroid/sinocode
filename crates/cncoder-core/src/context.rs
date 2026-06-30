@@ -1233,6 +1233,11 @@ impl ContextManager {
         self.builder.token_usage()
     }
 
+    /// 获取 Token 预算引用
+    pub fn budget(&self) -> &TokenBudget {
+        self.builder.budget()
+    }
+
     /// 从已有消息列表重建 token 使用量
     ///
     /// 会话恢复时调用：遍历消息历史，估算已占用的 token 数，

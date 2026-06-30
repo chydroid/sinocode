@@ -10,6 +10,7 @@ import {
   FiMoon,
   FiTerminal,
   FiGitCommit,
+  FiGitBranch,
   FiDatabase,
   FiList,
 } from "react-icons/fi";
@@ -26,6 +27,7 @@ interface TitleBarProps {
   onOpenSettings: () => void;
   onToggleMemoryPanel: () => void;
   onToggleTaskTree: () => void;
+  onToggleGitPanel: () => void;
   fileTreeCollapsed: boolean;
   chatPanelCollapsed: boolean;
   sessionHistoryActive: boolean;
@@ -35,6 +37,7 @@ interface TitleBarProps {
   terminalOpen: boolean;
   memoryPanelActive: boolean;
   taskTreeActive: boolean;
+  gitPanelActive: boolean;
 }
 
 export default function TitleBar({
@@ -48,6 +51,7 @@ export default function TitleBar({
   onOpenSettings,
   onToggleMemoryPanel,
   onToggleTaskTree,
+  onToggleGitPanel,
   fileTreeCollapsed,
   chatPanelCollapsed,
   sessionHistoryActive,
@@ -57,6 +61,7 @@ export default function TitleBar({
   terminalOpen,
   memoryPanelActive,
   taskTreeActive,
+  gitPanelActive,
 }: TitleBarProps) {
   const { theme, toggleTheme } = useTheme();
 
@@ -153,6 +158,17 @@ export default function TitleBar({
           title="任务树"
         >
           <FiList className="w-4 h-4" />
+        </button>
+        <button
+          onClick={onToggleGitPanel}
+          className={`p-1.5 rounded transition-colors ${
+            gitPanelActive
+              ? "bg-surface-active text-text"
+              : "text-text-secondary hover:bg-surface-hover hover:text-text"
+          }`}
+          title="Git 面板"
+        >
+          <FiGitBranch className="w-4 h-4" />
         </button>
         <button
           onClick={onToggleDiffViewer}

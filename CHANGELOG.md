@@ -2,6 +2,33 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [0.1.14-alpha] - 2026-06-30
+
+### 安全加固
+- `resolve_path` 新增 canonicalize 符号链接二次校验，防止工作目录内指向外部的符号链接绕过
+- CLI `permission_rules` 的 9 处 RwLock 改用 `unwrap_or_else(|e| e.into_inner())` 容错中毒锁
+- `install_skill_from_marketplace` 的 `scope` 参数新增路径遍历/绝对路径/空字节校验
+
+### UX 改进
+- 新增 React ErrorBoundary 包裹 Layout，防止未捕获错误白屏
+- ChatPanel 会话状态同步：`handleNewSession` 改用后端 `new_session` 返回的 id，`loadSession` 调用 `resume_session`
+- 斜杠命令自动补全：输入 `/` 触发下拉列表，支持 ↑↓/Tab/Enter/Esc 键盘导航
+- 智能自动滚动：用户上滑查看历史时不再被强行拉回底部
+- Editor 语言检测修复：`tsx` → `typescriptreact`，`jsx` → `javascriptreact`
+- Settings 与 useAgent 错误反馈补充 toast 通知
+
+### 功能补齐
+- 新增 Git 面板（`git_status`/`git_diff`/`git_commit`/`git_branch` 4 个 Tauri 命令 + GitPanel.tsx 组件）
+- 新增 Hooks 管理 UI（`list_hooks`/`save_hooks` 命令 + Settings Hooks 标签页，支持 13 个 HookEvent）
+- MCP 服务器状态显示改用 `get_mcp_server_status` 真实数据（tool_count/connected/latency_ms）
+- ChatPanel 模型选择改为动态加载（`list_available_models` 命令）
+
+### 后端健壮性
+- `force_compact_context` 签名改为 `CoreResult<()>`，压缩后仍超限时硬截断保留最近 20 条，硬截断后仍超限返回 Err
+- Agent 主循环开头新增 Token 预算硬上限检查，超限时触发强制压缩，压缩失败则终止循环
+- `ContextManager` 新增 `budget()` 委派访问器
+- MCP 客户端类型改为 `Vec<Arc<Mutex<McpClient>>>`（`SharedMcpClient`/`SharedMcpClients` 类型别名），`get_mcp_server_status` 不再持锁调用 `list_tools`，消除并发阻塞
+
 ## [0.1.13-alpha] - 2026-06-29
 
 ### 全面代码审查与 Bug 修复（5 批共 24 项）

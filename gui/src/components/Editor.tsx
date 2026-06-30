@@ -24,9 +24,9 @@ function detectLanguage(filename: string): string {
   const langMap: Record<string, string> = {
     rs: "rust",
     ts: "typescript",
-    tsx: "typescript",
+    tsx: "typescriptreact",
     js: "javascript",
-    jsx: "javascript",
+    jsx: "javascriptreact",
     py: "python",
     go: "go",
     java: "java",

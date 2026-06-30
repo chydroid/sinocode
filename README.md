@@ -6,7 +6,7 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.13-alpha`
+🟡 **Alpha** | 版本 `0.1.14-alpha`
 
 核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。在 0.1.10-alpha 基础上，本轮**回头检查技能/插件安装功能，对齐 Claude Code 官方安装方式**，闭环 6 项关键差距：（1）CLI REPL 新增 `/plugin` 斜杠命令（list/install/uninstall/search/marketplace/enable/disable），安装后热加载无需重启；（2）支持完整 Plugin 包（`.claude-plugin/plugin.json`），自动区分插件包 vs 独立技能并安装到 `plugins/` 或 `skills/` 目录；（3）compat.rs 扫描 `~/.cncoder/plugins/` 和 `~/.claude/plugins/` 加载已安装插件包；（4）CLI `enable/disable` 子命令 + `disabled_plugins.json` 持久化；（5）GUI 市场浏览体验优化（打开即加载全部、结果排序计数、市场源标识）；（6）CLI REPL 安装/卸载后通过 `reload_plugin_runtime` 热加载。
 
@@ -127,13 +127,13 @@ cncoder/
 - **MCP**：兼容 `.mcp.json`（`mcpServers` 字段）与 `.cncoder/mcp.json`；可作为 MCP Server 通过 stdio 暴露工具
 - **模型 API**：兼容 OpenAI / Anthropic 协议；本地模型通过 Ollama / LM Studio 接入
 
-## 质量指标（0.1.13-alpha）
+## 质量指标（0.1.14-alpha）
 
-- **测试**：1311 tests passed / 0 failed / 5 ignored（含 persistent_memory / context_rebuilder / goal_evaluator / compose_mode / distill / task_tree / max_mode / agent_mode / slash_commands / doom_loop 检测 / 多档位检查点 / PluginManifest / is_plugin_package / get_plugin_install_dir / gitignore 解析）
+- **测试**：1318 tests passed / 0 failed / 5 ignored（含 persistent_memory / context_rebuilder / goal_evaluator / compose_mode / distill / task_tree / max_mode / agent_mode / slash_commands / doom_loop 检测 / 多档位检查点 / PluginManifest / is_plugin_package / get_plugin_install_dir / gitignore 解析）
 - **工具总数**：60+ 个内置工具
 - **Clippy**：0 警告（`-D warnings` 严格模式，含 `--all-targets`）
 - **TypeScript**：`tsc --noEmit` 无错误
-- **版本一致性**：9 个 Cargo.toml + package.json + tauri.conf.json 统一为 0.1.13-alpha
+- **版本一致性**：9 个 Cargo.toml + package.json + tauri.conf.json 统一为 0.1.14-alpha
 - **对标 Claude Code 二轮差距闭环（0.1.12-alpha 新增）**：
   - **4 个交互式斜杠命令**：`/permissions`（权限规则运行时热更新，`Arc<RwLock<PermissionRules>>` 共享句柄）、`/memory`（三级记忆文件管理）、`/hooks`（Hooks 配置查看）、`/mcp`（MCP 服务器管理，`list_tools().await` 探测连接）
   - **.gitignore 自动解析**：`GitignoreMatcher` 解析项目 .gitignore（支持 `!` 取反、`/` 目录、`**` 递归、`*`/`?` 通配符），4 处搜索工具自动跳过忽略路径

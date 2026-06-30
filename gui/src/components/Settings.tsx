@@ -18,6 +18,7 @@ import {
   FiTrash2,
   FiRefreshCw,
   FiCircle,
+  FiCommand,
 } from "react-icons/fi";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
@@ -50,7 +51,7 @@ type SettingKey =
   | "language"
   | "project_root";
 
-type TabId = "model" | "agent" | "security" | "server" | "appearance" | "project" | "mcp";
+type TabId = "model" | "agent" | "security" | "server" | "appearance" | "project" | "mcp" | "hooks";
 
 interface TabDef {
   id: TabId;
@@ -63,6 +64,7 @@ const TABS: TabDef[] = [
   { id: "agent", label: "Agent 行为", icon: <FiZap className="w-4 h-4" /> },
   { id: "security", label: "安全与沙箱", icon: <FiShield className="w-4 h-4" /> },
   { id: "mcp", label: "MCP 服务器", icon: <FiServer className="w-4 h-4" /> },
+  { id: "hooks", label: "Hooks", icon: <FiCommand className="w-4 h-4" /> },
   { id: "server", label: "服务器", icon: <FiServer className="w-4 h-4" /> },
   { id: "appearance", label: "外观", icon: <FiEye className="w-4 h-4" /> },
   { id: "project", label: "项目", icon: <FiFolder className="w-4 h-4" /> },
@@ -132,6 +134,34 @@ interface McpServerInfo {
   toolCount: number;
 }
 
+// Hook 条目（与后端 cncoder_plugins::Hook 对应）
+interface HookEntry {
+  name: string;
+  event: string;
+  hook_type: string;
+  command: string | null;
+  prompt: string | null;
+  matcher: string | null;
+  enabled: boolean;
+  status_message: string | null;
+}
+
+const HOOK_EVENTS = [
+  "PreToolUse",
+  "PostToolUse",
+  "UserPromptSubmit",
+  "Stop",
+  "SessionStart",
+  "SessionStop",
+  "Notification",
+  "SubagentStart",
+  "SubagentStop",
+  "TaskCompleted",
+  "PreCompact",
+  "PreCheckpoint",
+  "PostRewind",
+];
+
 export default function Settings({ onClose }: SettingsProps) {
   const { setTheme: applyTheme } = useTheme();
   const [config, setConfig] = useState<AppConfig | null>(null);
@@ -155,6 +185,12 @@ export default function Settings({ onClose }: SettingsProps) {
   const [newMcpName, setNewMcpName] = useState("");
   const [newMcpCommand, setNewMcpCommand] = useState("");
   const [newMcpArgs, setNewMcpArgs] = useState("");
+
+  // Hooks management state
+  const [hooksList, setHooksList] = useState<HookEntry[]>([]);
+  const [hooksLoading, setHooksLoading] = useState(false);
+  const [newHookEvent, setNewHookEvent] = useState("PreToolUse");
+  const [newHookCommand, setNewHookCommand] = useState("");
 
   // Available tools for permission settings
   const [availableTools, setAvailableTools] = useState<ToolInfo[]>([]);
@@ -333,24 +369,39 @@ export default function Settings({ onClose }: SettingsProps) {
       const plugins = await invoke<Array<{ name: string; description: string; enabled: boolean }>>("list_plugins");
       const mcpPlugins = plugins.filter(p => p.name.startsWith("mcp:"));
 
-      // Use invoke to read the mcp.json content - we'll parse the plugin list
+      // 并行拉取真实连接状态（含 tool_count / latency）
+      let statusMap: Map<string, { connected: boolean; tool_count: number; latency_ms: number | null }> = new Map();
+      try {
+        const statuses = await invoke<Array<{
+          name: string;
+          connected: boolean;
+          tool_count: number;
+          transport: string;
+          latency_ms: number | null;
+        }>>("get_mcp_server_status");
+        statusMap = new Map(statuses.map(s => [s.name, { connected: s.connected, tool_count: s.tool_count, latency_ms: s.latency_ms }]));
+      } catch (err) {
+        console.error("Failed to get MCP server status:", err);
+      }
+
       const servers: McpServerInfo[] = mcpPlugins.map(p => {
         const name = p.name.replace("mcp:", "");
-        // Extract command from description like "MCP 服务器 (npx)"
         const cmdMatch = p.description.match(/\(([^)]+)\)/);
         const command = cmdMatch ? cmdMatch[1] : "unknown";
+        const realStatus = statusMap.get(name);
         return {
           name,
           command,
           args: [],
           env: {},
-          status: p.enabled ? "online" as const : "offline" as const,
-          toolCount: 0,
+          status: realStatus ? (realStatus.connected ? "online" as const : "offline" as const) : (p.enabled ? "unknown" as const : "offline" as const),
+          toolCount: realStatus?.tool_count ?? 0,
         };
       });
       setMcpServers(servers);
     } catch (err) {
       console.error("Failed to load MCP servers:", err);
+      toast("error", `加载 MCP 服务器列表失败: ${err}`);
       setMcpServers([]);
     } finally {
       setMcpLoading(false);
@@ -363,6 +414,76 @@ export default function Settings({ onClose }: SettingsProps) {
       loadMcpServers();
     }
   }, [activeTab, loadMcpServers]);
+
+  // Hooks 管理
+  const loadHooks = useCallback(async () => {
+    setHooksLoading(true);
+    try {
+      const hooks = await invoke<HookEntry[]>("list_hooks");
+      setHooksList(hooks);
+    } catch (err) {
+      console.error("Failed to load hooks:", err);
+      toast("error", `加载 Hooks 失败: ${err}`);
+      setHooksList([]);
+    } finally {
+      setHooksLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "hooks") {
+      loadHooks();
+    }
+  }, [activeTab, loadHooks]);
+
+  const addHook = useCallback(async () => {
+    if (!newHookCommand.trim()) {
+      toast("error", "Hook 命令不能为空");
+      return;
+    }
+    const hook: HookEntry = {
+      name: `${newHookEvent}-${Date.now()}`,
+      event: newHookEvent,
+      hook_type: "command",
+      command: newHookCommand.trim(),
+      prompt: null,
+      matcher: null,
+      enabled: true,
+      status_message: null,
+    };
+    const updated = [...hooksList, hook];
+    setHooksList(updated);
+    setNewHookCommand("");
+    try {
+      await invoke("save_hooks", { hooks: updated });
+      toast("success", "Hook 已添加");
+    } catch (err) {
+      toast("error", `保存 Hook 失败: ${err}`);
+    }
+  }, [newHookEvent, newHookCommand, hooksList]);
+
+  const deleteHook = useCallback(async (index: number) => {
+    const updated = hooksList.filter((_, i) => i !== index);
+    setHooksList(updated);
+    try {
+      await invoke("save_hooks", { hooks: updated });
+      toast("success", "Hook 已删除");
+    } catch (err) {
+      toast("error", `保存 Hook 失败: ${err}`);
+    }
+  }, [hooksList]);
+
+  const toggleHook = useCallback(async (index: number) => {
+    const updated = hooksList.map((h, i) =>
+      i === index ? { ...h, enabled: !h.enabled } : h
+    );
+    setHooksList(updated);
+    try {
+      await invoke("save_hooks", { hooks: updated });
+    } catch (err) {
+      toast("error", `保存 Hook 失败: ${err}`);
+    }
+  }, [hooksList]);
 
   // Load available tools when security tab is active
   const loadAvailableTools = useCallback(async () => {
@@ -454,6 +575,7 @@ export default function Settings({ onClose }: SettingsProps) {
       loadMcpServers();
     } catch (err) {
       console.error("Failed to reload MCP servers:", err);
+      toast("error", `重新加载 MCP 服务器失败: ${err}`);
     }
   }, [loadMcpServers]);
 
@@ -1063,6 +1185,87 @@ export default function Settings({ onClose }: SettingsProps) {
           </div>
         );
 
+      case "hooks":
+        return (
+          <div className="space-y-5">
+            <SettingField
+              label="Hooks 管理"
+              description="在 Agent 生命周期事件触发时执行自定义命令。命令通过 stdin 接收 JSON 上下文，stdout 返回结果。"
+            />
+            {/* 添加 Hook */}
+            <div className="space-y-2 p-3 bg-surface-active/50 rounded border border-border">
+              <div className="text-xs font-semibold text-text-secondary">添加新 Hook</div>
+              <div className="flex items-center gap-2">
+                <select
+                  value={newHookEvent}
+                  onChange={(e) => setNewHookEvent(e.target.value)}
+                  className="bg-surface-active text-xs text-text border border-border rounded px-2 py-1.5 outline-none focus:border-accent"
+                >
+                  {HOOK_EVENTS.map((ev) => (
+                    <option key={ev} value={ev}>{ev}</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={newHookCommand}
+                  onChange={(e) => setNewHookCommand(e.target.value)}
+                  placeholder="命令，如：echo 'hook triggered' >> /tmp/hooks.log"
+                  className="input flex-1 text-xs"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") addHook();
+                  }}
+                />
+                <button
+                  onClick={addHook}
+                  className="flex items-center gap-1 px-3 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent-hover"
+                >
+                  <FiPlus className="w-3 h-3" />
+                  添加
+                </button>
+              </div>
+            </div>
+            {/* Hook 列表 */}
+            {hooksLoading ? (
+              <div className="flex items-center gap-2 text-xs text-text-secondary">
+                <FiRefreshCw className="w-3 h-3 animate-spin" />
+                加载中...
+              </div>
+            ) : hooksList.length === 0 ? (
+              <div className="text-xs text-text-tertiary text-center py-4">
+                暂无 Hooks，在上方添加第一个
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {hooksList.map((hook, index) => (
+                  <div
+                    key={index}
+                    className="flex items-center gap-2 p-2 bg-surface-active/50 rounded border border-border"
+                  >
+                    <button
+                      onClick={() => toggleHook(index)}
+                      className={`w-2 h-2 rounded-full ${hook.enabled ? "bg-success" : "bg-text-tertiary"}`}
+                      title={hook.enabled ? "已启用" : "已禁用"}
+                    />
+                    <span className="text-xs font-mono text-warning min-w-[120px]">
+                      {hook.event}
+                    </span>
+                    <span className={`text-xs font-mono flex-1 truncate ${hook.enabled ? "text-text" : "text-text-tertiary"}`}>
+                      {hook.command || "(无命令)"}
+                    </span>
+                    <button
+                      onClick={() => deleteHook(index)}
+                      className="text-text-tertiary hover:text-error"
+                      title="删除"
+                    >
+                      <FiTrash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+
       case "project":
         return (
           <div className="space-y-5">
@@ -1187,9 +1390,9 @@ function SettingField({
 }: {
   label: string;
   description: string;
-  saving: boolean;
-  saved: boolean;
-  children: React.ReactNode;
+  saving?: boolean;
+  saved?: boolean;
+  children?: React.ReactNode;
 }) {
   return (
     <div>

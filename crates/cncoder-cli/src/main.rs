@@ -2655,7 +2655,7 @@ async fn handle_permissions_slash(args: &str, session: &mut ReplSession) {
 
     match sub {
         "list" | "" => {
-            let rules = session.permission_rules.read().unwrap().clone();
+            let rules = session.permission_rules.read().unwrap_or_else(|e| e.into_inner()).clone();
             println!("📋 权限规则（持久化于 ~/.cncoder/permissions.json）");
             println!();
             print_permission_list("✅ Allow（自动通过）", &rules.allow);
@@ -2681,7 +2681,7 @@ async fn handle_permissions_slash(args: &str, session: &mut ReplSession) {
                 return;
             }
             {
-                let mut rules = session.permission_rules.write().unwrap();
+                let mut rules = session.permission_rules.write().unwrap_or_else(|e| e.into_inner());
                 let target = match list_name {
                     "allow" => &mut rules.allow,
                     "deny" => &mut rules.deny,
@@ -2693,7 +2693,7 @@ async fn handle_permissions_slash(args: &str, session: &mut ReplSession) {
                 }
                 target.push(rule.to_string());
             }
-            let rules = session.permission_rules.read().unwrap().clone();
+            let rules = session.permission_rules.read().unwrap_or_else(|e| e.into_inner()).clone();
             if let Err(e) = save_permission_rules(&rules) {
                 println!("[错误] 保存权限规则失败: {}", e);
             } else {
@@ -2715,7 +2715,7 @@ async fn handle_permissions_slash(args: &str, session: &mut ReplSession) {
                 return;
             }
             let removed = {
-                let mut rules = session.permission_rules.write().unwrap();
+                let mut rules = session.permission_rules.write().unwrap_or_else(|e| e.into_inner());
                 let target = match list_name {
                     "allow" => &mut rules.allow,
                     "deny" => &mut rules.deny,
@@ -2726,7 +2726,7 @@ async fn handle_permissions_slash(args: &str, session: &mut ReplSession) {
                 before - target.len()
             };
             if removed > 0 {
-                let rules = session.permission_rules.read().unwrap().clone();
+                let rules = session.permission_rules.read().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Err(e) = save_permission_rules(&rules) {
                     println!("[错误] 保存权限规则失败: {}", e);
                 } else {
@@ -2741,12 +2741,12 @@ async fn handle_permissions_slash(args: &str, session: &mut ReplSession) {
                 Some(n) if n == "allow" || n == "deny" || n == "ask" => n,
                 None => {
                     // 清空全部
-                    let mut rules = session.permission_rules.write().unwrap();
+                    let mut rules = session.permission_rules.write().unwrap_or_else(|e| e.into_inner());
                     rules.allow.clear();
                     rules.deny.clear();
                     rules.ask.clear();
                     drop(rules);
-                    let rules = session.permission_rules.read().unwrap().clone();
+                    let rules = session.permission_rules.read().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Err(e) = save_permission_rules(&rules) {
                         println!("[错误] 保存权限规则失败: {}", e);
                     } else {
@@ -2760,7 +2760,7 @@ async fn handle_permissions_slash(args: &str, session: &mut ReplSession) {
                 }
             };
             {
-                let mut rules = session.permission_rules.write().unwrap();
+                let mut rules = session.permission_rules.write().unwrap_or_else(|e| e.into_inner());
                 let target = match list_name {
                     "allow" => &mut rules.allow,
                     "deny" => &mut rules.deny,
@@ -2768,7 +2768,7 @@ async fn handle_permissions_slash(args: &str, session: &mut ReplSession) {
                 };
                 target.clear();
             }
-            let rules = session.permission_rules.read().unwrap().clone();
+            let rules = session.permission_rules.read().unwrap_or_else(|e| e.into_inner()).clone();
             if let Err(e) = save_permission_rules(&rules) {
                 println!("[错误] 保存权限规则失败: {}", e);
             } else {
@@ -3045,14 +3045,20 @@ async fn handle_mcp_slash(args: &str, session: &mut ReplSession) {
             println!();
             match mcp_clients {
                 Some(clients) => {
-                    let mut guard = clients.lock().await;
-                    if guard.is_empty() {
-                        println!("  （无已加载 MCP 服务器）");
-                        println!();
-                        println!("添加: /mcp add <name> <command> [args...]");
-                        return;
-                    }
-                    for (i, client) in guard.iter_mut().enumerate() {
+                    // 短暂持锁：clone 所有 client 的 Arc 副本后立即释放全局锁
+                    let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
+                        let guard = clients.lock().await;
+                        if guard.is_empty() {
+                            println!("  （无已加载 MCP 服务器）");
+                            println!();
+                            println!("添加: /mcp add <name> <command> [args...]");
+                            return;
+                        }
+                        guard.iter().cloned().collect::<Vec<_>>()
+                    };
+                    let total = client_arcs.len();
+                    for (i, client_arc) in client_arcs.iter().enumerate() {
+                        let mut client = client_arc.lock().await;
                         let name = client.server_name().to_string();
                         let transport = client.transport_type();
                         let (status, tool_count) = match client.list_tools().await {
@@ -3063,7 +3069,7 @@ async fn handle_mcp_slash(args: &str, session: &mut ReplSession) {
                             i + 1, name, transport, status, tool_count);
                     }
                     println!();
-                    println!("共 {} 个 MCP 服务器", guard.len());
+                    println!("共 {} 个 MCP 服务器", total);
                 }
                 None => {
                     println!("  （MCP 未初始化）");

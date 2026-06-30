@@ -15,6 +15,7 @@ import Settings from "./Settings";
 import { DiffViewer } from "./DiffViewer";
 import MemoryPanel from "./MemoryPanel";
 import TaskTreeView from "./TaskTreeView";
+import GitPanel from "./GitPanel";
 import { useAgent } from "../hooks/useAgent";
 import type { SessionDetail, AppConfig } from "../types";
 
@@ -25,7 +26,7 @@ const CHAT_PANEL_DEFAULT_WIDTH = 360;
 const TERMINAL_DEFAULT_HEIGHT = 200;
 
 // 右侧面板类型
-type RightPanel = "chat" | "sessionHistory" | "pluginManager" | "memory" | "taskTree";
+type RightPanel = "chat" | "sessionHistory" | "pluginManager" | "memory" | "taskTree" | "git";
 
 export default function Layout() {
   // 面板宽度状态
@@ -262,6 +263,10 @@ export default function Layout() {
         return (
           <TaskTreeView onClose={() => setRightPanelCollapsed(true)} />
         );
+      case "git":
+        return (
+          <GitPanel onClose={() => setRightPanelCollapsed(true)} />
+        );
     }
   };
 
@@ -275,6 +280,7 @@ export default function Layout() {
         onTogglePluginManager={() => !dashboardVisible && handleToggleRightPanel("pluginManager")}
         onToggleMemoryPanel={() => !dashboardVisible && handleToggleRightPanel("memory")}
         onToggleTaskTree={() => !dashboardVisible && handleToggleRightPanel("taskTree")}
+        onToggleGitPanel={() => !dashboardVisible && handleToggleRightPanel("git")}
         onToggleDiffViewer={() => !dashboardVisible && setDiffViewerVisible(!diffViewerVisible)}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
         onToggleTerminal={handleToggleTerminal}
@@ -285,6 +291,7 @@ export default function Layout() {
         pluginManagerActive={!rightPanelCollapsed && rightPanel === "pluginManager"}
         memoryPanelActive={!rightPanelCollapsed && rightPanel === "memory"}
         taskTreeActive={!rightPanelCollapsed && rightPanel === "taskTree"}
+        gitPanelActive={!rightPanelCollapsed && rightPanel === "git"}
         diffViewerActive={diffViewerVisible}
         dashboardVisible={dashboardVisible}
         terminalOpen={terminalOpen}

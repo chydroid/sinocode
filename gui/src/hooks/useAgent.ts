@@ -2,6 +2,7 @@ import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import type { AgentStreamEvent as BaseAgentStreamEvent } from "../types";
+import { toast } from "../components/Toast";
 
 // Agent event types matching backend AgentStreamEvent
 export interface AgentEvent {
@@ -48,6 +49,30 @@ export function useAgent() {
   const [maxIterations, setMaxIterations] = useState(50);
   const [modelName, setModelName] = useState<string>("");
   const unlistenRef = useRef<UnlistenFn | null>(null);
+  const pendingRef = useRef<AgentStreamEvent[]>([]);
+  const rafRef = useRef<number | null>(null);
+
+  // rAF 批量 flush：token/thinking 延迟到下一帧，gating 事件立即 flush 保证顺序
+  const flush = useCallback(() => {
+    rafRef.current = null;
+    if (pendingRef.current.length === 0) return;
+    const batch = pendingRef.current;
+    pendingRef.current = [];
+    setEvents(prev => prev.concat(batch));
+  }, []);
+
+  const push = useCallback((ev: AgentStreamEvent, immediate = false) => {
+    pendingRef.current.push(ev);
+    if (immediate) {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      flush();
+    } else if (rafRef.current === null) {
+      rafRef.current = requestAnimationFrame(flush);
+    }
+  }, [flush]);
 
   // Subscribe to agent events
   useEffect(() => {
@@ -84,25 +109,25 @@ export function useAgent() {
 
         switch (agentEvent.event_type) {
           case "token":
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent);
             break;
           case "thinking":
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent);
             break;
           case "tool_call_started":
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent, true);
             break;
           case "tool_call_finished":
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent, true);
             break;
           case "compaction":
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent, true);
             break;
           case "state_changed":
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent, true);
             break;
           case "inference_complete":
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent, true);
             if (typeof streamEvent.input_tokens === "number") {
               setTokenCount(prev => prev + streamEvent.input_tokens!);
             }
@@ -120,7 +145,7 @@ export function useAgent() {
             }
             break;
           case "iteration_progress":
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent, true);
             if (typeof streamEvent.current === "number") {
               setCurrentIteration(streamEvent.current!);
             }
@@ -129,10 +154,10 @@ export function useAgent() {
             }
             break;
           case "command_output":
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent, true);
             break;
           case "approval_required":
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent, true);
             break;
           case "plan_generated":
           case "plan_approved":
@@ -141,19 +166,17 @@ export function useAgent() {
           case "review_completed":
           case "simplify_started":
           case "simplify_completed":
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent, true);
             break;
           case "error":
             isRunningRef.current = false;
             setIsRunning(false);
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent, true);
             break;
           case "done":
             isRunningRef.current = false;
             setIsRunning(false);
-            // 与 error 分支保持一致：推入 done 事件，确保下游 useEffect 能感知到 events 变化，
-            // 否则 ChatPanel 的事件分发 effect 会因 events.length 未变而早返回，导致 isLoading 永久为 true
-            setEvents(prev => [...prev, streamEvent]);
+            push(streamEvent, true);
             break;
         }
       });
@@ -171,10 +194,15 @@ export function useAgent() {
 
     return () => {
       mounted = false;
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      pendingRef.current = [];
       unlistenRef.current?.();
       unlistenRef.current = null;
     };
-  }, []);
+  }, [flush, push]);
 
   const sendMessage = useCallback(async (
     message: string,
@@ -200,13 +228,18 @@ export function useAgent() {
         images: images || null,
       });
     } catch (e) {
-      setEvents(prev => [...prev, { type: "error", content: String(e) }]);
+      push({ type: "error", content: String(e), session_id: "" } as AgentStreamEvent, true);
       isRunningRef.current = false;
       setIsRunning(false);
     }
   }, []);
 
   const clearEvents = useCallback(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    pendingRef.current = [];
     setEvents([]);
     setTokenCount(0);
     setCost(0);
@@ -233,6 +266,7 @@ export function useAgent() {
       await invoke("submit_approval", { approved, reason: reason || null, approveAll: approveAll || null });
     } catch (e) {
       console.error("提交审批失败:", e);
+      toast("error", `提交审批失败: ${e}`);
     }
   }, []);
 

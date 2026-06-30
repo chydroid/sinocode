@@ -373,7 +373,8 @@ pub struct AppState {
     /// 当前思考级别
     pub effort_level: Arc<RwLock<EffortLevel>>,
     /// MCP 客户端列表（共享，与 ToolExecutor/AgentLoop 共用同一 Arc）
-    pub mcp_clients: Arc<Mutex<Vec<McpClient>>>,
+    /// 每个 McpClient 独立包装在 Arc<Mutex<>> 中，支持细粒度并发
+    pub mcp_clients: cncoder_tools::mcp::SharedMcpClients,
     /// 子代理管理器（用于 task 工具、Review/Simplify 等子代理功能）
     pub subagent_manager: Arc<RwLock<Option<Arc<SubagentManager>>>>,
     /// Skill 搜索缓存（query → (timestamp, results)），TTL 5 分钟
@@ -470,7 +471,7 @@ impl AppState {
             permission_rules: Default::default(),            protected_files: Default::default(),        };
 
         // 创建共享的 MCP 客户端列表（与 ToolExecutor/AgentLoop 共用同一 Arc）
-        let mcp_clients: Arc<Mutex<Vec<McpClient>>> = Arc::new(Mutex::new(Vec::new()));
+        let mcp_clients: cncoder_tools::mcp::SharedMcpClients = Arc::new(Mutex::new(Vec::new()));
 
         let mut executor = Arc::new(ToolExecutor::new(registry, tool_context));
         // 在 executor 被 Arc 共享前设置 mcp_clients，使 ToolExecutor 能执行 MCP 工具
@@ -1653,6 +1654,189 @@ async fn get_config(
     })
 }
 
+/// 获取当前 provider 支持的模型列表
+#[tauri::command]
+async fn list_available_models(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, String> {
+    let config = state.config.read().await;
+    let provider = config.general.default_provider.clone();
+    drop(config);
+    let router = state.router.read().await;
+    Ok(router
+        .list_models(&provider)
+        .map(|m| m.to_vec())
+        .unwrap_or_default())
+}
+
+/// 列出所有已注册的 Hooks
+#[tauri::command]
+async fn list_hooks(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<cncoder_plugins::Hook>, String> {
+    let runtime = state.plugin_runtime.read().await;
+    let manager = runtime.hook_manager().read().await;
+    Ok(manager.list_hooks().to_vec())
+}
+
+/// 保存 Hooks 到 ~/.cncoder/hooks/hooks.json 并更新内存
+#[tauri::command]
+async fn save_hooks(
+    state: tauri::State<'_, Arc<AppState>>,
+    hooks: Vec<cncoder_plugins::Hook>,
+) -> Result<(), String> {
+    // 1. 写入 hooks.json（HookEntry 格式，兼容 compat 层加载）
+    let home_dir = dirs::home_dir()
+        .ok_or_else(|| "无法获取用户主目录".to_string())?;
+    let hooks_dir = home_dir.join(".cncoder").join("hooks");
+    tokio::fs::create_dir_all(&hooks_dir)
+        .await
+        .map_err(|e| format!("创建 hooks 目录失败: {}", e))?;
+    let entries: Vec<serde_json::Value> = hooks
+        .iter()
+        .map(|h| {
+            serde_json::json!({
+                "event": format!("{:?}", h.event),
+                "command": h.command,
+                "matcher": h.matcher,
+                "status_message": h.status_message,
+            })
+        })
+        .collect();
+    let json = serde_json::json!({ "hooks": entries });
+    let json_str = serde_json::to_string_pretty(&json)
+        .map_err(|e| format!("序列化 hooks 失败: {}", e))?;
+    let hooks_path = hooks_dir.join("hooks.json");
+    tokio::fs::write(&hooks_path, json_str)
+        .await
+        .map_err(|e| format!("写入 hooks.json 失败: {}", e))?;
+    tracing::info!("已保存 {} 个 Hooks 到 {:?}", hooks.len(), hooks_path);
+
+    // 2. 更新内存中的 hook_manager（清空后重新注册）
+    let runtime = state.plugin_runtime.read().await;
+    let mut manager = runtime.hook_manager().write().await;
+    manager.clear();
+    for hook in hooks {
+        manager.register(hook);
+    }
+
+    Ok(())
+}
+
+/// Git 操作结果
+#[derive(Debug, serde::Serialize)]
+struct GitStatusEntry {
+    status: String,
+    file: String,
+}
+
+/// 获取 Git 状态（git status --porcelain=v1）
+#[tauri::command]
+async fn git_status(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<GitStatusEntry>, String> {
+    let project_root = get_project_root(&state).await;
+    let output = tokio::process::Command::new("git")
+        .args(["status", "--porcelain=v1"])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git status 失败: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git status 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let entries = text
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let status = l.chars().take(2).collect::<String>();
+            let file = l[3..].trim().to_string();
+            GitStatusEntry { status, file }
+        })
+        .collect();
+    Ok(entries)
+}
+
+/// 获取文件 diff（git diff --no-color <file>）
+#[tauri::command]
+async fn git_diff(
+    state: tauri::State<'_, Arc<AppState>>,
+    file: String,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+    let output = tokio::process::Command::new("git")
+        .args(["diff", "--no-color", &file])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git diff 失败: {}", e))?;
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// 提交文件（git add + git commit）
+#[tauri::command]
+async fn git_commit(
+    state: tauri::State<'_, Arc<AppState>>,
+    files: Vec<String>,
+    message: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+
+    // git add
+    let mut add_cmd = tokio::process::Command::new("git");
+    add_cmd.arg("add").args(&files).current_dir(&project_root);
+    let add_output = add_cmd
+        .output()
+        .await
+        .map_err(|e| format!("执行 git add 失败: {}", e))?;
+    if !add_output.status.success() {
+        return Err(format!(
+            "git add 失败: {}",
+            String::from_utf8_lossy(&add_output.stderr)
+        ));
+    }
+
+    // git commit
+    let commit_output = tokio::process::Command::new("git")
+        .args(["commit", "-m", &message])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git commit 失败: {}", e))?;
+    if !commit_output.status.success() {
+        return Err(format!(
+            "git commit 失败: {}",
+            String::from_utf8_lossy(&commit_output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// 获取当前分支名（git branch --show-current）
+#[tauri::command]
+async fn git_branch(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+    let output = tokio::process::Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git branch 失败: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git branch 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 /// 设置配置项
 #[tauri::command]
 async fn set_config(
@@ -2703,6 +2887,34 @@ async fn install_skill_from_marketplace(
     skill_name: String,
     scope: String,
 ) -> Result<(), String> {
+    // 校验 scope：禁止路径遍历、绝对路径、空字节
+    if scope.contains('\0') {
+        return Err("scope 包含非法空字节".to_string());
+    }
+    let scope_path = std::path::Path::new(&scope);
+    if scope_path.is_absolute() {
+        return Err(format!("scope 不允许使用绝对路径: {}", scope));
+    }
+    if scope_path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(format!("scope 不允许路径遍历 (..): {}", scope));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let bytes = scope.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            return Err(format!(
+                "scope 不允许 Windows 盘符绝对路径: {}",
+                scope
+            ));
+        }
+        if scope.contains("..\\") || scope.contains("\\..") {
+            return Err(format!("scope 不允许路径遍历 (..): {}", scope));
+        }
+    }
+
     let project_root = get_project_root(&state).await;
     let project_path = std::path::Path::new(&project_root);
     let client = cncoder_plugins::MarketplaceClient::new();
@@ -3099,10 +3311,16 @@ async fn get_dashboard_stats(
 async fn get_mcp_server_status(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<McpServerStatus>, String> {
-    let mut clients = state.mcp_clients.lock().await;
-    let mut statuses = Vec::new();
+    // 短暂持锁：clone 所有 client 的 Arc 副本后立即释放全局锁
+    let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
+        let clients = state.mcp_clients.lock().await;
+        clients.iter().cloned().collect()
+    };
+    // 全局锁已释放，逐个 lock 调用 list_tools（不阻塞其他 MCP 操作）
 
-    for client in clients.iter_mut() {
+    let mut statuses = Vec::new();
+    for client_arc in client_arcs {
+        let mut client = client_arc.lock().await;
         let transport = client.transport_type().to_string();
         let name = client.server_name().to_string();
 
@@ -3147,6 +3365,20 @@ async fn install_mcp_skill(
     args: Vec<String>,
     env: HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
+    // 0. 安全校验：command 必须是纯可执行文件路径，不含 shell 元字符
+    if !command
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == '/')
+    {
+        return Err(format!(
+            "MCP 命令 '{}' 包含非法字符（仅允许字母、数字、._-/），参数应通过 args 数组传递",
+            command
+        ));
+    }
+    if cncoder_tools::executor::is_dangerous_command(&command) {
+        return Err(format!("MCP 命令 '{}' 被识别为危险命令", command));
+    }
+
     // 1. 创建 MCP 客户端配置
     let config = McpServerConfig {
         name: name.clone(),
@@ -3197,7 +3429,7 @@ async fn install_mcp_skill(
     // 5. 将客户端添加到 MCP 客户端列表（共享，与 ToolExecutor/AgentLoop 共用）
     {
         let mut clients = state.mcp_clients.lock().await;
-        clients.push(client);
+        clients.push(Arc::new(Mutex::new(client)));
     }
 
     tracing::info!(
@@ -3220,16 +3452,23 @@ async fn install_mcp_skill(
 /// 当前版本仅支持动态安装的 MCP 服务器；持久化配置将在后续版本支持。
 #[tauri::command]
 async fn reload_mcp_servers(state: tauri::State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
-    let mut clients = state.mcp_clients.lock().await;
-    let count = clients.len();
+    // 短暂持锁：收集名称 + drain 所有 client 的 Arc 副本后立即释放全局锁
+    let (count, server_names, client_arcs) = {
+        let mut clients = state.mcp_clients.lock().await;
+        let count = clients.len();
+        // 收集所有服务器名称，用于取消注册工具（用 try_lock 读取，失败则跳过）
+        let server_names: Vec<String> = clients
+            .iter()
+            .filter_map(|c| c.try_lock().ok().map(|g| g.server_name().to_string()))
+            .collect();
+        // drain 所有 Arc 副本（清空 Vec）
+        let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = clients.drain(..).collect();
+        (count, server_names, client_arcs)
+    };
+    // 全局锁已释放，逐个 lock 调用 stop（不阻塞其他 MCP 操作）
 
-    // 收集所有服务器名称，用于取消注册工具
-    let server_names: Vec<String> = clients
-        .iter()
-        .map(|c| c.server_name().to_string())
-        .collect();
-
-    while let Some(mut client) = clients.pop() {
+    for client_arc in client_arcs {
+        let mut client = client_arc.lock().await;
         if let Err(e) = client.stop().await {
             tracing::warn!("停止 MCP 客户端失败: {}", e);
         }
@@ -3260,24 +3499,33 @@ async fn uninstall_mcp_server(
     state: tauri::State<'_, Arc<AppState>>,
     name: String,
 ) -> Result<serde_json::Value, String> {
-    let mut clients = state.mcp_clients.lock().await;
-
-    let mut removed = false;
-    let mut i = 0;
-    while i < clients.len() {
-        if clients[i].server_name() == name {
-            let mut client = clients.remove(i);
-            if let Err(e) = client.stop().await {
-                tracing::warn!("停止 MCP 客户端 '{}' 失败: {}", name, e);
+    // 短暂持锁：找到目标 client 的索引并 remove 后立即释放全局锁
+    let removed_arc = {
+        let mut clients = state.mcp_clients.lock().await;
+        let mut found: Option<cncoder_tools::mcp::SharedMcpClient> = None;
+        let mut i = 0;
+        while i < clients.len() {
+            // 用 try_lock 读取 server_name（不阻塞）
+            let name_match = match clients[i].try_lock() {
+                Ok(guard) => guard.server_name() == name,
+                Err(_) => false,
+            };
+            if name_match {
+                found = Some(clients.remove(i));
+                break;
+            } else {
+                i += 1;
             }
-            removed = true;
-            break;
-        } else {
-            i += 1;
         }
-    }
+        found
+    };
+    // 全局锁已释放，单独 lock 调用 stop（不阻塞其他 MCP 操作）
 
-    if removed {
+    if let Some(client_arc) = removed_arc {
+        let mut client = client_arc.lock().await;
+        if let Err(e) = client.stop().await {
+            tracing::warn!("停止 MCP 客户端 '{}' 失败: {}", name, e);
+        }
         let registry = state.executor.registry();
         registry.unregister_mcp_tools(&name);
         tracing::info!("已卸载 MCP 服务器: {}", name);
@@ -3742,6 +3990,15 @@ pub fn run() {
             // 配置
             get_config,
             set_config,
+            list_available_models,
+            // Hooks
+            list_hooks,
+            save_hooks,
+            // Git
+            git_status,
+            git_diff,
+            git_commit,
+            git_branch,
             // 会话
             list_sessions,
             get_session,
