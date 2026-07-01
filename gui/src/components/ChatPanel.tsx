@@ -40,7 +40,7 @@ type ToolCallDisplayItem = {
   type: "tool_call";
   call_id: string;
   tool_name: string;
-  tool_args: any;
+  tool_args?: Record<string, unknown>;
   status: "running" | "success" | "error";
 };
 
@@ -152,6 +152,8 @@ function rebuildDisplayItemsFromEvents(events: AgentStreamEvent[]): ChatDisplayI
           currentAssistantMessage = null;
         }
         items.push({ type: "system", content: event.content || event.line || "" });
+        break;
+      default:
         break;
     }
   }
@@ -363,6 +365,7 @@ const MessageItem = memo(
                 <button
                   onClick={() => onApproval(true)}
                   disabled={!isRunning}
+                  title={!isRunning ? "Agent 未运行，无法审批" : undefined}
                   className="px-2 py-1 text-xs bg-success/20 text-success rounded hover:bg-success/30 disabled:opacity-50"
                 >
                   批准
@@ -370,6 +373,7 @@ const MessageItem = memo(
                 <button
                   onClick={() => onApproval(false)}
                   disabled={!isRunning}
+                  title={!isRunning ? "Agent 未运行，无法拒绝" : undefined}
                   className="px-2 py-1 text-xs bg-error/20 text-error rounded hover:bg-error/30 disabled:opacity-50"
                 >
                   拒绝
@@ -417,7 +421,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   ]);
   const [activeSessionId, setActiveSessionId] = useState("default");
   const [input, setInput] = useState("");
-  const [slashSuggestions, setSlashSuggestions] = useState<{ name: string; desc: string }[]>([]);
+  const [slashSuggestions, setSlashSuggestions] = useState<{ name: string; desc: string; category: string }[]>([]);
   const [slashOpen, setSlashOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [selectedModel, setSelectedModel] = useState("deepseek-chat");
@@ -430,7 +434,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   const processedEventCountRef = useRef(0);
   const toolCallIndexRef = useRef<Map<string, number>>(new Map());
   const isNearBottomRef = useRef(true);
-  const slashCommandsRef = useRef<{ name: string; desc: string }[] | null>(null);
+  const slashCommandsRef = useRef<{ name: string; desc: string; category: string }[] | null>(null);
+  const isMountedRef = useRef(true);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0] || {
     id: "empty",
@@ -439,6 +444,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
     streamingAssistant: null,
     isLoading: false,
   };
+
+  // 组件卸载时标记，防止异步回调 setState
+  useEffect(() => {
+    return () => { isMountedRef.current = false; };
+  }, []);
 
   // 自动滚动到底部（仅当用户在底部附近时）
   useEffect(() => {
@@ -639,6 +649,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
         // 同步读取文件为 Base64
         const reader = new FileReader();
         reader.onload = () => {
+          if (!isMountedRef.current) return;
           const dataUrl = reader.result as string;
           // dataUrl 格式: "data:image/png;base64,xxxx"
           const match = dataUrl.match(/^data:(image\/[\w+]+);base64,(.+)$/);
@@ -675,16 +686,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
     // 斜杠命令补全
     if (value.startsWith("/")) {
       const query = value.slice(1).split(/\s/)[0].toLowerCase();
-      const applyFilter = (cmds: { name: string; desc: string }[]) => {
+      const applyFilter = (cmds: { name: string; desc: string; category: string }[]) => {
         const filtered = cmds.filter((c) => c.name.toLowerCase().includes(query));
         setSlashSuggestions(filtered);
         setSlashOpen(filtered.length > 0);
         setSlashIndex(0);
       };
       if (slashCommandsRef.current === null) {
-        invoke<[string, string][]>("slash_commands_list")
+        invoke<{ name: string; description: string; category: string }[]>("slash_commands_list")
           .then((cmds) => {
-            slashCommandsRef.current = cmds.map(([name, desc]) => ({ name, desc }));
+            slashCommandsRef.current = cmds.map((c) => ({ name: c.name, desc: c.description, category: c.category }));
             applyFilter(slashCommandsRef.current);
           })
           .catch(() => {
@@ -873,9 +884,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
 
         {/* 加载指示器：仅在加载中且无流式内容时显示 */}
         {activeSession.isLoading && !activeSession.streamingAssistant?.content && (
-          <div className="flex items-start">
-            <div className="bg-surface-hover rounded-lg px-3 py-2 text-sm text-text-secondary">
-              <span className="animate-pulse">思考中...</span>
+          <div className="flex items-start" role="status" aria-live="polite" aria-label="Agent 正在思考">
+            <div className="bg-surface-hover rounded-lg px-3 py-2 text-sm text-text-secondary flex items-center gap-2">
+              <span className="w-4 h-4 border-2 border-text-tertiary/30 border-t-text-secondary rounded-full animate-spin" />
+              <span>思考中...</span>
             </div>
           </div>
         )}
@@ -899,6 +911,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
                   onClick={() => handleRemoveImage(index)}
                   className="absolute -top-1 -right-1 w-5 h-5 flex items-center justify-center bg-error text-white rounded-full opacity-0 group-hover:opacity-100 transition-opacity"
                   title="移除图像"
+                  aria-label={`移除图像 ${index + 1}`}
                 >
                   <FiX className="w-3 h-3" />
                 </button>
@@ -913,7 +926,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
                 {slashSuggestions.map((s, i) => (
                   <div
                     key={s.name}
-                    className={`flex items-baseline gap-2 px-3 py-1.5 cursor-pointer text-xs ${
+                    className={`flex items-center gap-2 px-3 py-1.5 cursor-pointer text-xs ${
                       i === slashIndex ? "bg-accent text-white" : "text-text hover:bg-surface-hover"
                     }`}
                     onMouseEnter={() => setSlashIndex(i)}
@@ -924,6 +937,25 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
                     }}
                   >
                     <span className="font-mono">/{s.name}</span>
+                    <span
+                      className={`px-1 rounded text-[10px] ${
+                        s.category === "prompt"
+                          ? i === slashIndex ? "bg-white/20" : "bg-info/20 text-info"
+                          : s.category === "workflow"
+                          ? i === slashIndex ? "bg-white/20" : "bg-success/20 text-success"
+                          : s.category === "mode"
+                          ? i === slashIndex ? "bg-white/20" : "bg-warning/20 text-warning"
+                          : i === slashIndex ? "bg-white/20" : "bg-surface-hover text-text-secondary"
+                      }`}
+                    >
+                      {s.category === "prompt"
+                        ? "提示"
+                        : s.category === "workflow"
+                        ? "工作流"
+                        : s.category === "mode"
+                        ? "模式"
+                        : "实用"}
+                    </span>
                     <span className="text-text-tertiary truncate">{s.desc}</span>
                   </div>
                 ))}
@@ -945,6 +977,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
               onClick={() => agent.stopInference()}
               className="btn-danger p-2"
               title="停止生成"
+              aria-label="停止生成"
             >
               <FiSquare className="w-4 h-4" />
             </button>
@@ -953,7 +986,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
               onClick={handleSend}
               disabled={!input.trim() && pastedImages.length === 0}
               className="btn-primary p-2"
-              title="发送消息 (Ctrl+Enter)"
+              title={!input.trim() && pastedImages.length === 0 ? "请输入消息内容" : "发送消息 (Ctrl+Enter)"}
+              aria-label={!input.trim() && pastedImages.length === 0 ? "请输入消息内容" : "发送消息"}
             >
               <FiSend className="w-4 h-4" />
             </button>

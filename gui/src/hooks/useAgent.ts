@@ -8,7 +8,7 @@ import { toast } from "../components/Toast";
 export interface AgentEvent {
   event_type: string;
   session_id: string;
-  data: any;
+  data: Record<string, any> | null;
 }
 
 export interface AgentStreamEvent extends BaseAgentStreamEvent {
@@ -177,6 +177,9 @@ export function useAgent() {
             isRunningRef.current = false;
             setIsRunning(false);
             push(streamEvent, true);
+            break;
+          default:
+            console.warn("未知 agent 事件类型:", agentEvent.event_type);
             break;
         }
       });

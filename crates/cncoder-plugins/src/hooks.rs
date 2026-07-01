@@ -498,7 +498,20 @@ impl HookManager {
 
         // 构建上下文 JSON
         let context_json = context.to_json();
-        let context_str = serde_json::to_string(&context_json).unwrap_or_default();
+        let context_str = match serde_json::to_string(&context_json) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Command Hook '{}' 上下文序列化失败，跳过: {}", hook.name, e);
+                return HookResult {
+                    hook_name: hook.name.clone(),
+                    proceed: true,
+                    reason: Some(format!("上下文序列化失败: {}", e)),
+                    modified_input: None,
+                    output: None,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                };
+            }
+        };
 
         // 执行命令
         let result = self.run_hook_command(&command_str, &context_str).await;
@@ -568,7 +581,20 @@ impl HookManager {
 
         // 构建上下文 JSON
         let context_json = context.to_json();
-        let context_str = serde_json::to_string(&context_json).unwrap_or_default();
+        let context_str = match serde_json::to_string(&context_json) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Prompt Hook '{}' 上下文序列化失败，跳过: {}", hook.name, e);
+                return HookResult {
+                    hook_name: hook.name.clone(),
+                    proceed: true,
+                    reason: Some(format!("上下文序列化失败: {}", e)),
+                    modified_input: None,
+                    output: None,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                };
+            }
+        };
 
         // 优先尝试 LLM 判断
         if let Some(ref provider) = self.llm_provider {
@@ -712,7 +738,20 @@ impl HookManager {
         let start = std::time::Instant::now();
 
         let context_json = context.to_json();
-        let context_str = serde_json::to_string_pretty(&context_json).unwrap_or_default();
+        let context_str = match serde_json::to_string_pretty(&context_json) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Agent Hook '{}' 上下文序列化失败，跳过: {}", hook.name, e);
+                return HookResult {
+                    hook_name: hook.name.clone(),
+                    proceed: true,
+                    reason: Some(format!("上下文序列化失败: {}", e)),
+                    modified_input: None,
+                    output: None,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                };
+            }
+        };
 
         // 只读模式下的 Hook 默认放行，避免阻塞只读查询
         if agent_config.read_only {

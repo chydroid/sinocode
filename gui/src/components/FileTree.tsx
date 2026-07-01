@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, memo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "./Toast";
@@ -50,6 +50,80 @@ interface ContextMenuItem {
   danger?: boolean;
 }
 
+// 文件树节点组件（递归渲染，使用 memo 避免不必要的重渲染）
+interface FileTreeNodeProps {
+  entry: FileEntry;
+  depth: number;
+  expandedDirs: Set<string>;
+  dirChildren: Map<string, FileEntry[]>;
+  onToggleDir: (path: string) => void;
+  onContextMenu: (e: React.MouseEvent, entry: FileEntry) => void;
+}
+
+const FileTreeNode = memo(function FileTreeNode({
+  entry,
+  depth,
+  expandedDirs,
+  dirChildren,
+  onToggleDir,
+  onContextMenu,
+}: FileTreeNodeProps) {
+  const isExpanded = expandedDirs.has(entry.path);
+
+  return (
+    <div key={entry.path}>
+      <div
+        className="flex items-center gap-1 px-2 py-0.5 cursor-pointer hover:bg-surface-hover text-sm select-none"
+        style={{ paddingLeft: `${depth * 16 + 8}px` }}
+        onClick={() => {
+          if (entry.is_dir) {
+            onToggleDir(entry.path);
+          } else {
+            // 点击文件在编辑器中打开
+            window.dispatchEvent(
+              new CustomEvent("open-file", { detail: entry.path })
+            );
+          }
+        }}
+        onContextMenu={(e) => onContextMenu(e, entry)}
+      >
+        {entry.is_dir ? (
+          <>
+            {isExpanded ? (
+              <FiChevronDown className="w-4 h-4 text-text-secondary flex-shrink-0" />
+            ) : (
+              <FiChevronRight className="w-4 h-4 text-text-secondary flex-shrink-0" />
+            )}
+            <FiFolder className="w-4 h-4 text-warning flex-shrink-0" />
+          </>
+        ) : (
+          <>
+            <span className="w-4 flex-shrink-0" />
+            {getFileIcon(entry.name)}
+          </>
+        )}
+        <span className="truncate ml-1 text-text">{entry.name}</span>
+      </div>
+      {/* 递归渲染子目录 */}
+      {entry.is_dir && isExpanded && dirChildren.has(entry.path) && (
+        <div>
+          {dirChildren.get(entry.path)!.map((child) => (
+            <FileTreeNode
+              key={child.path}
+              entry={child}
+              depth={depth + 1}
+              expandedDirs={expandedDirs}
+              dirChildren={dirChildren}
+              onToggleDir={onToggleDir}
+              onContextMenu={onContextMenu}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
 export default function FileTree() {
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
@@ -98,37 +172,43 @@ export default function FileTree() {
   };
 
   // 切换目录展开/折叠
-  const toggleDir = async (path: string) => {
-    const isExpanded = expandedDirs.has(path);
-    setExpandedDirs((prev) => {
-      const next = new Set(prev);
-      if (next.has(path)) {
-        next.delete(path);
-      } else {
-        next.add(path);
+  const toggleDir = useCallback(
+    async (path: string) => {
+      const isExpanded = expandedDirs.has(path);
+      setExpandedDirs((prev) => {
+        const next = new Set(prev);
+        if (next.has(path)) {
+          next.delete(path);
+        } else {
+          next.add(path);
+        }
+        return next;
+      });
+      // 展开时加载子目录内容
+      if (!isExpanded && !dirChildren.has(path)) {
+        try {
+          const entries = await invoke<FileEntry[]>("list_files", { path });
+          setDirChildren((prev) => {
+            const next = new Map(prev);
+            next.set(path, entries);
+            return next;
+          });
+        } catch (e) {
+          console.error("加载子目录失败:", e);
+        }
       }
-      return next;
-    });
-    // 展开时加载子目录内容
-    if (!isExpanded && !dirChildren.has(path)) {
-      try {
-        const entries = await invoke<FileEntry[]>("list_files", { path });
-        setDirChildren((prev) => {
-          const next = new Map(prev);
-          next.set(path, entries);
-          return next;
-        });
-      } catch (e) {
-        console.error("加载子目录失败:", e);
-      }
-    }
-  };
+    },
+    [expandedDirs, dirChildren]
+  );
 
   // 右键菜单
-  const handleContextMenu = (e: React.MouseEvent, entry: FileEntry) => {
-    e.preventDefault();
-    setContextMenu({ x: e.clientX, y: e.clientY, entry });
-  };
+  const handleContextMenu = useCallback(
+    (e: React.MouseEvent, entry: FileEntry) => {
+      e.preventDefault();
+      setContextMenu({ x: e.clientX, y: e.clientY, entry });
+    },
+    []
+  );
 
   // 点击其他区域关闭右键菜单
   useEffect(() => {
@@ -237,54 +317,6 @@ export default function FileTree() {
     }
   };
 
-  // 递归渲染文件树节点
-  const renderNode = (entry: FileEntry, depth: number = 0) => {
-    const isExpanded = expandedDirs.has(entry.path);
-
-    return (
-      <div key={entry.path}>
-        <div
-          className="flex items-center gap-1 px-2 py-0.5 cursor-pointer hover:bg-surface-hover text-sm select-none"
-          style={{ paddingLeft: `${depth * 16 + 8}px` }}
-          onClick={() => {
-            if (entry.is_dir) {
-              toggleDir(entry.path);
-            } else {
-              // 点击文件在编辑器中打开
-              window.dispatchEvent(
-                new CustomEvent("open-file", { detail: entry.path })
-              );
-            }
-          }}
-          onContextMenu={(e) => handleContextMenu(e, entry)}
-        >
-          {entry.is_dir ? (
-            <>
-              {isExpanded ? (
-                <FiChevronDown className="w-4 h-4 text-text-secondary flex-shrink-0" />
-              ) : (
-                <FiChevronRight className="w-4 h-4 text-text-secondary flex-shrink-0" />
-              )}
-              <FiFolder className="w-4 h-4 text-warning flex-shrink-0" />
-            </>
-          ) : (
-            <>
-              <span className="w-4 flex-shrink-0" />
-              {getFileIcon(entry.name)}
-            </>
-          )}
-          <span className="truncate ml-1 text-text">{entry.name}</span>
-        </div>
-        {/* 递归渲染子目录 */}
-        {entry.is_dir && isExpanded && dirChildren.has(entry.path) && (
-          <div>
-            {dirChildren.get(entry.path)!.map((child) => renderNode(child, depth + 1))}
-          </div>
-        )}
-      </div>
-    );
-  };
-
   // 右键菜单项
   const getContextMenuItems = (): ContextMenuItem[] => {
     if (!contextMenu) return [];
@@ -359,7 +391,17 @@ export default function FileTree() {
             )}
           </div>
         ) : (
-          files.map((entry) => renderNode(entry))
+          files.map((entry) => (
+            <FileTreeNode
+              key={entry.path}
+              entry={entry}
+              depth={0}
+              expandedDirs={expandedDirs}
+              dirChildren={dirChildren}
+              onToggleDir={toggleDir}
+              onContextMenu={handleContextMenu}
+            />
+          ))
         )}
       </div>
 

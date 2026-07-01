@@ -320,6 +320,25 @@ impl SessionStore {
         Ok(metadata_list)
     }
 
+    /// 按关键词搜索会话（匹配标题、ID、模型名）
+    ///
+    /// 大小写不敏感，返回匹配的会话元数据列表（按更新时间降序）。
+    pub async fn search(&self, query: &str) -> CoreResult<Vec<SessionMetadata>> {
+        let all = self.list().await?;
+        let query_lower = query.to_lowercase();
+        Ok(all
+            .into_iter()
+            .filter(|m| {
+                m.title
+                    .as_deref()
+                    .map(|t| t.to_lowercase().contains(&query_lower))
+                    .unwrap_or(false)
+                    || m.id.to_lowercase().contains(&query_lower)
+                    || m.model.to_lowercase().contains(&query_lower)
+            })
+            .collect())
+    }
+
     /// 扫描 JSON 文件列出会话元数据（内部方法，作为 SQLite 索引的回退）
     async fn list_from_json(&self) -> CoreResult<Vec<SessionMetadata>> {
         let mut metadata_list = Vec::new();

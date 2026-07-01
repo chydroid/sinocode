@@ -1697,6 +1697,10 @@ async fn match_tool_and_execute(
         "clipboard_write" => execute_clipboard_write(args, context).await,
         "read_image" => execute_read_image(args, context).await,
         "code_review" => execute_code_review(args, context).await,
+        "note" => execute_note(args, context).await,
+        "output_style" => execute_output_style(args, context).await,
+        "release_notes" => execute_release_notes(args, context).await,
+        "version" => execute_version(args, context).await,
         _ => Err(ToolError::ExecutionFailed {
             tool: tool_name.to_string(),
             message: format!("工具 '{}' 尚未实现执行逻辑", tool_name),
@@ -2352,7 +2356,14 @@ async fn execute_insert_at_line(
     let full_path = resolve_path(file, context)?;
 
     // 读取现有内容（文件不存在时按空内容处理，即创建新文件）
-    let original = tokio::fs::read_to_string(&full_path).await.unwrap_or_default();
+    let original = match tokio::fs::read_to_string(&full_path).await {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(ToolError::ExecutionFailed {
+            tool: "insert_at_line".to_string(),
+            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+        }),
+    };
 
     // 检测行尾风格以保留原始文件风格（\r\n 或 \n）
     let line_ending = if original.contains("\r\n") { "\r\n" } else { "\n" };
@@ -5141,7 +5152,16 @@ async fn execute_file_index(
         }
     })?;
 
-    let content = tokio::fs::read_to_string(&full_path).await.unwrap_or_default();
+    let content = match tokio::fs::read_to_string(&full_path).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("file_index 跳过无法读取的文件 '{}': {}", full_path.display(), e);
+            return Ok(ToolExecutionResult::failure(
+                "file_index",
+                format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+            ));
+        }
+    };
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
 
@@ -7019,9 +7039,9 @@ async fn execute_clipboard_write(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = &text; // 避免未使用变量警告
-        return Ok(ToolExecutionResult::success(
+        return Ok(ToolExecutionResult::failure(
             "clipboard_write",
-            "剪贴板写入功能需要平台特定实现（当前仅支持 Windows）".to_string(),
+            "当前平台不支持 clipboard_write（仅支持 Windows）".to_string(),
         ));
     }
 
@@ -7167,6 +7187,198 @@ async fn execute_code_review(
     }
 
     Ok(ToolExecutionResult::success("code_review", output))
+}
+
+// =============================================================================
+// 辅助工具执行函数（note / output_style / release_notes / version）
+// =============================================================================
+
+/// 执行 note：记录笔记到项目目录 .cncoder/notes.md
+async fn execute_note(args: &serde_json::Value, context: &ToolContext) -> ToolResult<ToolExecutionResult> {
+    let content = get_string_arg(args, "content")?;
+    let category = get_optional_string_arg(args, "category").unwrap_or("general");
+
+    let working_dir = std::path::Path::new(&context.working_dir);
+    let notes_dir = working_dir.join(".cncoder");
+    let notes_path = notes_dir.join("notes.md");
+
+    // 确保 .cncoder 目录存在
+    if let Err(e) = tokio::fs::create_dir_all(&notes_dir).await {
+        return Ok(ToolExecutionResult::failure(
+            "note",
+            format!("创建笔记目录失败: {}", e),
+        ));
+    }
+
+    let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
+    let entry = format!(
+        "\n## [{category}] {timestamp}\n\n{content}\n"
+    );
+
+    // 追加写入（文件不存在时创建）
+    use tokio::io::AsyncWriteExt;
+    let mut file = match tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&notes_path)
+        .await
+    {
+        Ok(f) => f,
+        Err(e) => {
+            return Ok(ToolExecutionResult::failure(
+                "note",
+                format!("打开笔记文件失败: {}", e),
+            ));
+        }
+    };
+
+    if let Err(e) = file.write_all(entry.as_bytes()).await {
+        return Ok(ToolExecutionResult::failure(
+            "note",
+            format!("写入笔记失败: {}", e),
+        ));
+    }
+
+    Ok(ToolExecutionResult::success(
+        "note",
+        format!("笔记已记录到 {}\n分类: {}\n内容: {}", notes_path.display(), category, content),
+    ))
+}
+
+/// 执行 output_style：读取或设置输出风格
+async fn execute_output_style(args: &serde_json::Value, context: &ToolContext) -> ToolResult<ToolExecutionResult> {
+    let action = get_string_arg(args, "action")?;
+
+    let working_dir = std::path::Path::new(&context.working_dir);
+    let cfg_dir = working_dir.join(".cncoder");
+    let style_path = cfg_dir.join("output_style.txt");
+
+    match action {
+        "get" => {
+            let style = match tokio::fs::read_to_string(&style_path).await {
+                Ok(s) => s.trim().to_string(),
+                Err(_) => "default".to_string(),
+            };
+            Ok(ToolExecutionResult::success(
+                "output_style",
+                format!("当前输出风格: {}\n可选: default / explanatory / learning / concise", style),
+            ))
+        }
+        "set" => {
+            let style = get_string_arg(args, "style")?;
+            let valid_styles = ["default", "explanatory", "learning", "concise"];
+            if !valid_styles.contains(&style) {
+                return Ok(ToolExecutionResult::failure(
+                    "output_style",
+                    format!("无效的风格 '{}'，可选: {}", style, valid_styles.join(" / ")),
+                ));
+            }
+            if let Err(e) = tokio::fs::create_dir_all(&cfg_dir).await {
+                return Ok(ToolExecutionResult::failure(
+                    "output_style",
+                    format!("创建配置目录失败: {}", e),
+                ));
+            }
+            if let Err(e) = tokio::fs::write(&style_path, style).await {
+                return Ok(ToolExecutionResult::failure(
+                    "output_style",
+                    format!("写入风格配置失败: {}", e),
+                ));
+            }
+            Ok(ToolExecutionResult::success(
+                "output_style",
+                format!("输出风格已设置为: {}", style),
+            ))
+        }
+        other => Ok(ToolExecutionResult::failure(
+            "output_style",
+            format!("未知操作 '{}'，支持: get / set", other),
+        )),
+    }
+}
+
+/// 执行 release_notes：查看 CHANGELOG.md 中的发布说明
+async fn execute_release_notes(args: &serde_json::Value, context: &ToolContext) -> ToolResult<ToolExecutionResult> {
+    let version = get_optional_string_arg(args, "version");
+    let working_dir = std::path::Path::new(&context.working_dir);
+    let changelog_path = working_dir.join("CHANGELOG.md");
+
+    let content = match tokio::fs::read_to_string(&changelog_path).await {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(ToolExecutionResult::failure(
+                "release_notes",
+                format!("读取 CHANGELOG.md 失败: {}（路径: {}）", e, changelog_path.display()),
+            ));
+        }
+    };
+
+    // 解析 CHANGELOG：查找 ## [version] 或 ## version 标题
+    let target_version = version.map(|v| v.to_string());
+    let mut result = String::new();
+    let mut in_target_section = false;
+
+    for line in content.lines() {
+        // 检测版本标题行：## [0.1.14] 或 ## 0.1.14-alpha 等
+        let is_version_header = line.starts_with("## ") && (line.contains('[') || line.starts_with("## 0") || line.starts_with("## v"));
+
+        if is_version_header {
+            if let Some(ref target) = target_version {
+                // 指定了版本号，检查是否匹配
+                if line.contains(target.as_str()) {
+                    in_target_section = true;
+                    result.push_str(line);
+                    result.push('\n');
+                    continue;
+                } else if in_target_section {
+                    // 已离开目标版本段落
+                    break;
+                }
+            } else {
+                // 未指定版本号，取第一个版本段落
+                if in_target_section {
+                    // 已在第一个版本段落中，遇到下一个版本标题则停止
+                    break;
+                }
+                in_target_section = true;
+                result.push_str(line);
+                result.push('\n');
+                continue;
+            }
+        } else if in_target_section {
+            result.push_str(line);
+            result.push('\n');
+        }
+    }
+
+    if result.is_empty() {
+        if let Some(ref target) = target_version {
+            Ok(ToolExecutionResult::failure(
+                "release_notes",
+                format!("未找到版本 {} 的发布说明", target),
+            ))
+        } else {
+            Ok(ToolExecutionResult::failure(
+                "release_notes",
+                "CHANGELOG.md 中未找到任何版本条目",
+            ))
+        }
+    } else {
+        Ok(ToolExecutionResult::success(
+            "release_notes",
+            truncate_output_smart(&result, 10000),
+        ))
+    }
+}
+
+/// 执行 version：返回当前 CnCoder 版本号
+async fn execute_version(_args: &serde_json::Value, _context: &ToolContext) -> ToolResult<ToolExecutionResult> {
+    let version = env!("CARGO_PKG_VERSION");
+    let name = env!("CARGO_PKG_NAME");
+    Ok(ToolExecutionResult::success(
+        "version",
+        format!("{} {}", name, version),
+    ))
 }
 
 // =============================================================================

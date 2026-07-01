@@ -1,5 +1,6 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { toast } from "./Toast";
 import {
   FiList,
   FiPlus,
@@ -147,6 +148,7 @@ export default function TaskTreeView({ onClose }: TaskTreeViewProps) {
     } catch (e) {
       // 后端可能尚未实现，使用空列表作为降级
       console.warn("加载任务树失败:", e);
+      toast("warning", `加载任务树失败：${String(e)}`);
       setRoots([]);
       setError(`加载任务树失败：${String(e)}`);
     } finally {
@@ -199,7 +201,7 @@ export default function TaskTreeView({ onClose }: TaskTreeViewProps) {
   );
 
   // 统计信息
-  const stats = (() => {
+  const stats = useMemo(() => {
     let total = 0;
     let completed = 0;
     let inProgress = 0;
@@ -212,10 +214,10 @@ export default function TaskTreeView({ onClose }: TaskTreeViewProps) {
     roots.forEach(countNode);
     const rate = total > 0 ? Math.round((completed / total) * 100) : 0;
     return { total, completed, inProgress, rate };
-  })();
+  }, [roots]);
 
   // 收集所有任务 ID（用于父任务选择器）
-  const allTaskIds = (() => {
+  const allTaskIds = useMemo(() => {
     const ids: { id: string; title: string; depth: number }[] = [];
     const collect = (node: TaskNode, depth: number) => {
       ids.push({ id: node.id, title: node.title, depth });
@@ -223,7 +225,7 @@ export default function TaskTreeView({ onClose }: TaskTreeViewProps) {
     };
     roots.forEach((r) => collect(r, 0));
     return ids;
-  })();
+  }, [roots]);
 
   return (
     <div className="flex flex-col h-full bg-surface-secondary">
@@ -242,6 +244,7 @@ export default function TaskTreeView({ onClose }: TaskTreeViewProps) {
             disabled={loading}
             className="p-1 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors disabled:opacity-50"
             title="刷新"
+            aria-label="刷新任务树"
           >
             <FiRefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
           </button>
@@ -249,6 +252,7 @@ export default function TaskTreeView({ onClose }: TaskTreeViewProps) {
             onClick={() => setShowAddForm(!showAddForm)}
             className="p-1 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
             title="添加任务"
+            aria-label="添加任务"
           >
             <FiPlus className="w-3.5 h-3.5" />
           </button>
@@ -256,6 +260,7 @@ export default function TaskTreeView({ onClose }: TaskTreeViewProps) {
             onClick={onClose}
             className="p-1 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
             title="关闭"
+            aria-label="关闭任务树面板"
           >
             ✕
           </button>

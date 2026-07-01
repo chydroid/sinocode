@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo } from "react-icons/fi";
 import { toast } from "./Toast";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { useInlineCompletion } from "../hooks/useInlineCompletion";
 import { useTheme } from "../hooks/useTheme";
 
@@ -76,6 +77,8 @@ function shouldTriggerCompletion(
 export default function EditorPanel() {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTab, setActiveTab] = useState<string | null>(null);
+  // 待关闭确认的标签页路径（用于弹窗确认未保存修改后再关闭）
+  const [pendingClosePath, setPendingClosePath] = useState<string | null>(null);
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
   const monacoRef = useRef<Monaco | null>(null);
   const providerRef = useRef<ReturnType<Monaco["languages"]["registerInlineCompletionsProvider"]> | null>(null);
@@ -203,7 +206,7 @@ export default function EditorPanel() {
     let mounted = true;
 
     const setupListener = async () => {
-      unlisten = await listen<{ event_type: string; data: any }>(
+      unlisten = await listen<{ event_type: string; data: Record<string, any> }>(
         "agent-event",
         async (event) => {
           const { event_type, data } = event.payload;
@@ -309,18 +312,9 @@ export default function EditorPanel() {
     };
   }, [activeTab, registerInlineCompletionProvider]);
 
-  // 关闭标签页
-  const closeTab = useCallback(
-    (path: string, e: React.MouseEvent) => {
-      e.stopPropagation();
-      // 检查是否有未保存的修改
-      const tab = tabsRef.current.find((t) => t.path === path);
-      if (tab && tab.content !== tab.originalContent) {
-        const fileName = tab.name;
-        if (!window.confirm(`"${fileName}" 有未保存的修改，确定要关闭吗？`)) {
-          return;
-        }
-      }
+  // 实际执行关闭标签页的逻辑（已通过未保存确认或无需确认）
+  const confirmCloseTab = useCallback(
+    (path: string) => {
       const wasActive = activeTabRef.current === path;
       // 从 ref 同步计算 nextPath，避免 setState updater 异步执行导致 nextPath 仍为 null
       const idx = tabsRef.current.findIndex((t) => t.path === path);
@@ -336,6 +330,21 @@ export default function EditorPanel() {
       }
     },
     []
+  );
+
+  // 关闭标签页（检测未保存修改时弹出确认对话框）
+  const closeTab = useCallback(
+    (path: string, e: React.MouseEvent) => {
+      e.stopPropagation();
+      // 检查是否有未保存的修改
+      const tab = tabsRef.current.find((t) => t.path === path);
+      if (tab && tab.content !== tab.originalContent) {
+        setPendingClosePath(path);
+        return;
+      }
+      confirmCloseTab(path);
+    },
+    [confirmCloseTab]
   );
 
   // 编辑器内容变更
@@ -510,6 +519,8 @@ export default function EditorPanel() {
               <button
                 className="p-0.5 hover:bg-surface-active rounded ml-1"
                 onClick={(e) => closeTab(tab.path, e)}
+                aria-label={`关闭标签页 ${tab.name}`}
+                title="关闭标签页"
               >
                 <FiX className="w-3 h-3" />
               </button>
@@ -527,6 +538,7 @@ export default function EditorPanel() {
           <button
             onClick={() => acceptDiff(currentTab.path)}
             className="flex items-center gap-1 px-2 py-0.5 text-xs bg-success/20 text-success rounded hover:bg-success/30 transition-colors"
+            aria-label="接受全部 AI 修改"
           >
             <FiCheck className="w-3 h-3" />
             接受全部
@@ -534,6 +546,7 @@ export default function EditorPanel() {
           <button
             onClick={() => rejectDiff(currentTab.path)}
             className="flex items-center gap-1 px-2 py-0.5 text-xs bg-error/20 text-error rounded hover:bg-error/30 transition-colors"
+            aria-label="拒绝全部 AI 修改"
           >
             <FiXCircle className="w-3 h-3" />
             拒绝全部
@@ -541,6 +554,7 @@ export default function EditorPanel() {
           <button
             onClick={() => toggleDiffMode(currentTab.path)}
             className="px-2 py-0.5 text-xs bg-surface-hover text-text-secondary rounded hover:bg-surface-active transition-colors"
+            aria-label="关闭 Diff 视图"
           >
             关闭 Diff
           </button>
@@ -662,6 +676,21 @@ export default function EditorPanel() {
           </div>
         )}
       </div>
+
+      {/* 关闭未保存标签页的确认对话框 */}
+      <ConfirmDialog
+        open={pendingClosePath !== null}
+        title="确认关闭"
+        message={`"${
+          tabsRef.current.find((t) => t.path === pendingClosePath)?.name ?? ""
+        }" 有未保存的修改，确定要关闭吗？`}
+        onConfirm={() => {
+          const p = pendingClosePath;
+          setPendingClosePath(null);
+          if (p) confirmCloseTab(p);
+        }}
+        onCancel={() => setPendingClosePath(null)}
+      />
     </div>
   );
 }

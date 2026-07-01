@@ -115,6 +115,14 @@ pub async fn chat(
             let mut final_content = String::new();
 
             loop {
+                // 客户端断连检查：SSE receiver drop 时 tx.closed() 返回 true
+                if tx.is_closed() {
+                    tracing::info!(
+                        "SSE 客户端断连，取消推理任务 (session: {})",
+                        session_id_clone
+                    );
+                    break;
+                }
                 if iterations >= max_iterations {
                     let _ = tx
                         .send(SseEvent::Error {

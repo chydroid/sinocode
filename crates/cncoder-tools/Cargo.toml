@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-tools"
-version = "0.1.14-alpha"
+version = "0.1.16"
 edition = "2021"
 description = "CnCoder 工具系统：工具注册、执行引擎、内置工具集、MCP 客户端"
 authors = ["CnCoder Team"]
@@ -51,6 +51,9 @@ sha2 = { workspace = true }
 
 # 文件系统监听（file_watch / watch_files 工具）
 notify = { workspace = true }
+
+# 时间处理（note 工具的时间戳）
+chrono = { workspace = true }
 
 # 内部依赖
 cncoder-sandbox = { workspace = true }

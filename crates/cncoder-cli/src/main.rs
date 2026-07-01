@@ -18,6 +18,7 @@ use cncoder_core::dreaming::{DreamingConfig, DreamingEngine};
 use cncoder_core::session_store::SessionStore;
 use cncoder_core::agent::{AgentLoop, AgentLoopConfig, AgentStreamEvent, ApprovalDecision, ReviewDimension, ReviewResult, SimplifyResult};
 use cncoder_core::scheduler::TaskScheduler;
+use cncoder_core::slash_commands::SlashCommand;
 use cncoder_models::effort::EffortLevel as AgentEffortLevel;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::router::ModelRouter;
@@ -3432,11 +3433,150 @@ async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
     let _ = project_root_str; // 保留以备未来扩展
 }
 
+/// 保存当前会话到 JSON 文件
+async fn handle_save_session(session: &ReplSession) {
+    match SessionStore::default_path() {
+        Ok(_store) => {
+            // 使用当前消息的第一条用户消息作为标题
+            let title = session
+                .messages
+                .iter()
+                .find(|m| m.role == "user")
+                .map(|m| truncate_str(&m.content.as_text(), 50));
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let now = chrono::Utc::now();
+            let data = cncoder_core::session_store::SessionData {
+                id: session_id.clone(),
+                title,
+                created_at: now,
+                updated_at: now,
+                status: cncoder_core::session::SessionStatus::WaitingForUser,
+                config: cncoder_core::session::SessionConfig::default(),
+                messages: session.messages.clone(),
+                snapshots: Vec::new(),
+                snapshot_index: 0,
+                events: None,
+                parent_session_id: None,
+                agent_loop_state: None,
+                model: None,
+            };
+            match serde_json::to_string_pretty(&data) {
+                Ok(json) => {
+                    // 直接写入文件
+                    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                    let dir = home.join(".cncoder").join("sessions");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = dir.join(format!("{}.json", session_id));
+                    match std::fs::write(&path, json) {
+                        Ok(_) => println!("✅ 会话已保存 (ID: {})", session_id),
+                        Err(e) => println!("[错误] 保存会话失败: {}", e),
+                    }
+                }
+                Err(e) => println!("[错误] 序列化会话失败: {}", e),
+            }
+        }
+        Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+    }
+}
+
+/// 导出当前会话为 Markdown 或 JSON
+async fn handle_export_session(session: &ReplSession, args: &str) {
+    // 支持 /export --json [file] 和 /export [file]（默认 Markdown）
+    let (use_json, filename) = if let Some(rest) = args.strip_prefix("--json") {
+        let rest = rest.trim();
+        let fname = if rest.is_empty() {
+            format!(
+                "cncoder_session_{}.json",
+                chrono::Utc::now().format("%Y%m%d_%H%M%S")
+            )
+        } else {
+            rest.to_string()
+        };
+        (true, fname)
+    } else {
+        let fname = if args.is_empty() {
+            format!(
+                "cncoder_session_{}.md",
+                chrono::Utc::now().format("%Y%m%d_%H%M%S")
+            )
+        } else {
+            args.to_string()
+        };
+        (false, fname)
+    };
+
+    // 构造 SessionData 以复用 SessionStore 的导出方法
+    let session_id = session
+        .session_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let now = chrono::Utc::now();
+    let data = cncoder_core::session_store::SessionData {
+        id: session_id,
+        title: session
+            .messages
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| truncate_str(&m.content.as_text(), 50)),
+        created_at: now,
+        updated_at: now,
+        status: cncoder_core::session::SessionStatus::WaitingForUser,
+        config: cncoder_core::session::SessionConfig::default(),
+        messages: session.messages.clone(),
+        snapshots: Vec::new(),
+        snapshot_index: 0,
+        events: None,
+        parent_session_id: None,
+        agent_loop_state: None,
+        model: Some(session.current_model.clone()),
+    };
+
+    if use_json {
+        match SessionStore::export_json(&data) {
+            Ok(json) => {
+                match std::fs::write(&filename, &json) {
+                    Ok(_) => println!("[完成] 已导出 JSON 到 {}", filename),
+                    Err(e) => println!("[错误] 写入文件失败: {}", e),
+                }
+            }
+            Err(e) => println!("[错误] JSON 导出失败: {}", e),
+        }
+    } else {
+        let md = SessionStore::export_markdown(&data);
+        match std::fs::write(&filename, &md) {
+            Ok(_) => println!("[完成] 已导出 Markdown 到 {}", filename),
+            Err(e) => println!("[错误] 导出失败: {}", e),
+        }
+    }
+}
+
 /// 处理斜杠命令，返回 true 表示继续 REPL，false 表示退出
 async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
     let parts: Vec<&str> = cmd.splitn(2, ' ').collect();
     let command = parts[0];
     let args = parts.get(1).copied().unwrap_or("");
+
+    // 统一复用核心 SlashCommand 解析，确保 CLI 与 GUI 命令源一致
+    if let Some((slash_cmd, slash_args)) = SlashCommand::parse(cmd) {
+        match slash_cmd {
+            SlashCommand::Clear => {
+                session.messages.clear();
+                session.total_prompt_tokens = 0;
+                session.total_completion_tokens = 0;
+                println!("对话历史已清空");
+                return true;
+            }
+            SlashCommand::Save => {
+                handle_save_session(session).await;
+                return true;
+            }
+            SlashCommand::Export => {
+                handle_export_session(session, &slash_args).await;
+                return true;
+            }
+            _ => {}
+        }
+    }
 
     match command {
         "/plugin" => {
@@ -3478,11 +3618,9 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             println!("  /simplify <files> 代码简化分析");
             println!("  /init            生成 CNCODER.md 项目指令初稿");
             println!("  /status          显示当前状态");
-            println!("  /clear           清空对话历史");
             println!("  /rewind [n|last] 回滚到指定检查点（默认回滚上一个）");
             println!("  /undo            撤销最近一次写操作（细粒度）");
             println!("  /checkpoints     列出所有检查点");
-            println!("  /save            保存当前会话");
             println!("  /sessions        列出所有已保存的会话");
             println!("  /preview <id>    预览指定会话（不加载完整历史）");
             println!("  /schedule <cron> <cmd>  添加定时任务（cron 表达式）");
@@ -3490,7 +3628,6 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             println!("  /tasks           列出所有定时任务");
             println!("  /style <style>   设置输出风格 (default/explanatory/learning/自定义)");
             println!("  /batch t1 | t2   并行执行多个任务（在独立 worktree 中）");
-            println!("  /export [file]   导出当前会话为 Markdown");
             println!("  /context         显示上下文使用情况");
             println!("  /cost            显示 Token 用量与成本估算");
             println!("  /agents          列出自定义 Agent");
@@ -3500,6 +3637,11 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             println!("  /memory [show|open|path]  记忆文件管理");
             println!("  /hooks [list|event <EventName>]  Hooks 配置查看");
             println!("  /mcp [list|add|remove]  MCP 服务器管理");
+            println!();
+            println!("  内置斜杠命令（来自 slash_commands.rs，与 GUI 自动补全一致）:");
+            for (cmd, desc) in cncoder_core::slash_commands::list_commands() {
+                println!("  /{:<16} {}", cmd.name(), desc);
+            }
             // 列出自定义命令
             if !session.custom_commands.is_empty() {
                 println!();
@@ -3567,12 +3709,6 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         "/status" => {
             session.show_status();
         }
-        "/clear" => {
-            session.messages.clear();
-            session.total_prompt_tokens = 0;
-            session.total_completion_tokens = 0;
-            println!("对话历史已清空");
-        }
         "/rewind" => {
             let target = if args.is_empty() { "last" } else { args };
             if let Err(e) = session.rewind_checkpoint(target).await {
@@ -3592,80 +3728,79 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         "/checkpoints" => {
             session.list_checkpoints();
         }
-        "/save" => {
-            match SessionStore::default_path() {
-                Ok(_store) => {
-                    // 使用当前消息的第一条用户消息作为标题
-                    let title = session.messages.iter()
-                        .find(|m| m.role == "user")
-                        .map(|m| truncate_str(&m.content.as_text(), 50));
-                    let session_id = uuid::Uuid::new_v4().to_string();
-                    let now = chrono::Utc::now();
-                    let data = cncoder_core::session_store::SessionData {
-                        id: session_id.clone(),
-                        title,
-                        created_at: now,
-                        updated_at: now,
-                        status: cncoder_core::session::SessionStatus::WaitingForUser,
-                        config: cncoder_core::session::SessionConfig::default(),
-                        messages: session.messages.clone(),
-                        snapshots: Vec::new(),
-                        snapshot_index: 0,
-                        events: None,
-                        parent_session_id: None,
-                        agent_loop_state: None,
-                        model: None,
-                    };
-                    match serde_json::to_string_pretty(&data) {
-                        Ok(json) => {
-                            // 直接写入文件
-                            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-                            let dir = home.join(".cncoder").join("sessions");
-                            let _ = std::fs::create_dir_all(&dir);
-                            let path = dir.join(format!("{}.json", session_id));
-                            match std::fs::write(&path, json) {
-                                Ok(_) => println!("✅ 会话已保存 (ID: {})", session_id),
-                                Err(e) => println!("[错误] 保存会话失败: {}", e),
-                            }
-                        }
-                        Err(e) => println!("[错误] 序列化会话失败: {}", e),
-                    }
-                }
-                Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
-            }
-        }
         "/sessions" => {
             match SessionStore::default_path() {
                 Ok(store) => {
-                    match store.list().await {
-                        Ok(sessions) if sessions.is_empty() => {
-                            println!("📭 暂无已保存的会话");
+                    // 支持 /sessions search <keyword> 子命令
+                    if let Some(query) = args.strip_prefix("search ") {
+                        let query = query.trim();
+                        if query.is_empty() {
+                            println!("用法: /sessions search <关键词>");
+                            println!("搜索范围: 会话标题、ID、模型名（大小写不敏感）");
+                            return true;
                         }
-                        Ok(sessions) => {
-                            println!("📂 已保存的会话 (共 {} 个):", sessions.len());
-                            println!("{}", "─".repeat(80));
-                            for (i, meta) in sessions.iter().enumerate() {
-                                let title = meta.title.as_deref().unwrap_or("(未命名)");
-                                let time = meta.updated_at.format("%Y-%m-%d %H:%M");
-                                let preview_id = if meta.id.len() > 8 {
-                                    &meta.id[..8]
-                                } else {
-                                    &meta.id
-                                };
-                                println!(
-                                    "  {:>3}. [{}] {} ({} 条消息, {:?}) {}",
-                                    i + 1,
-                                    preview_id,
-                                    truncate_str(title, 40),
-                                    meta.message_count,
-                                    meta.status,
-                                    time
-                                );
+                        match store.search(query).await {
+                            Ok(sessions) if sessions.is_empty() => {
+                                println!("🔍 未找到匹配 '{}' 的会话", query);
                             }
-                            println!("{}", "─".repeat(80));
-                            println!("💡 使用 /preview <id> 查看会话详情");
+                            Ok(sessions) => {
+                                println!("🔍 搜索 '{}' 匹配 {} 个会话:", query, sessions.len());
+                                println!("{}", "─".repeat(80));
+                                for (i, meta) in sessions.iter().enumerate() {
+                                    let title = meta.title.as_deref().unwrap_or("(未命名)");
+                                    let time = meta.updated_at.format("%Y-%m-%d %H:%M");
+                                    let preview_id = if meta.id.len() > 8 {
+                                        &meta.id[..8]
+                                    } else {
+                                        &meta.id
+                                    };
+                                    println!(
+                                        "  {:>3}. [{}] {} ({} 条消息, {:?}) {}",
+                                        i + 1,
+                                        preview_id,
+                                        truncate_str(title, 40),
+                                        meta.message_count,
+                                        meta.status,
+                                        time
+                                    );
+                                }
+                                println!("{}", "─".repeat(80));
+                                println!("💡 使用 /preview <id> 查看会话详情");
+                            }
+                            Err(e) => println!("[错误] 搜索会话失败: {}", e),
                         }
-                        Err(e) => println!("[错误] 列出会话失败: {}", e),
+                    } else {
+                        match store.list().await {
+                            Ok(sessions) if sessions.is_empty() => {
+                                println!("📭 暂无已保存的会话");
+                            }
+                            Ok(sessions) => {
+                                println!("📂 已保存的会话 (共 {} 个):", sessions.len());
+                                println!("{}", "─".repeat(80));
+                                for (i, meta) in sessions.iter().enumerate() {
+                                    let title = meta.title.as_deref().unwrap_or("(未命名)");
+                                    let time = meta.updated_at.format("%Y-%m-%d %H:%M");
+                                    let preview_id = if meta.id.len() > 8 {
+                                        &meta.id[..8]
+                                    } else {
+                                        &meta.id
+                                    };
+                                    println!(
+                                        "  {:>3}. [{}] {} ({} 条消息, {:?}) {}",
+                                        i + 1,
+                                        preview_id,
+                                        truncate_str(title, 40),
+                                        meta.message_count,
+                                        meta.status,
+                                        time
+                                    );
+                                }
+                                println!("{}", "─".repeat(80));
+                                println!("💡 使用 /preview <id> 查看会话详情");
+                                println!("💡 使用 /sessions search <关键词> 搜索会话");
+                            }
+                            Err(e) => println!("[错误] 列出会话失败: {}", e),
+                        }
                     }
                 }
                 Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
@@ -3760,33 +3895,6 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         "/review" => {
             if let Err(e) = session.execute_review(args).await {
                 println!("[错误] 代码审查失败: {}", e);
-            }
-        }
-        "/export" => {
-            // 导出会话为 Markdown
-            let filename = if args.is_empty() {
-                format!("cncoder_session_{}.md", chrono::Utc::now().format("%Y%m%d_%H%M%S"))
-            } else {
-                args.to_string()
-            };
-            let mut md = String::new();
-            md.push_str("# CnCoder 会话导出\n\n");
-            md.push_str(&format!("> 导出时间: {}\n", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")));
-            md.push_str(&format!("> 模型: {}\n", session.current_model));
-            md.push_str(&format!("> 消息数: {}\n\n", session.messages.len()));
-            md.push_str("---\n\n");
-            for msg in &session.messages {
-                let role = match msg.role.as_str() {
-                    "user" => "🧑 用户",
-                    "assistant" => "🤖 助手",
-                    "system" => "⚙️ 系统",
-                    _ => msg.role.as_str(),
-                };
-                md.push_str(&format!("## {}\n\n{}\n\n", role, msg.content));
-            }
-            match std::fs::write(&filename, &md) {
-                Ok(_) => println!("[完成] 已导出到 {}", filename),
-                Err(e) => println!("[错误] 导出失败: {}", e),
             }
         }
         "/diff" => {

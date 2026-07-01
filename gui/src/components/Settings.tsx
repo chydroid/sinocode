@@ -31,6 +31,7 @@ interface SettingsProps {
 type SettingKey =
   | "default_model"
   | "default_provider"
+  | "base_url"
   | "context_window"
   | "inference_timeout_secs"
   | "compaction_threshold"
@@ -636,6 +637,35 @@ export default function Settings({ onClose }: SettingsProps) {
                   </option>
                 ))}
               </select>
+            </SettingField>
+
+            <SettingField
+              label="API 端点 (Base URL)"
+              description={
+                config.default_provider === "custom_openai" || config.default_provider === "custom_anthropic"
+                  ? "自定义提供商的 API 端点 URL（必填，修改后需重启应用生效）"
+                  : "自定义 API 端点，留空使用提供商默认值（修改后需重启应用生效）"
+              }
+              saving={savingKey === "base_url"}
+              saved={savedKey === "base_url"}
+            >
+              <input
+                type="text"
+                value={config.base_url ?? ""}
+                onChange={(e) => updateConfig("base_url", e.target.value)}
+                placeholder={
+                  config.default_provider === "ollama"
+                    ? "http://localhost:11434/v1"
+                    : config.default_provider === "lmstudio"
+                    ? "http://localhost:1234/v1"
+                    : config.default_provider === "custom_openai"
+                    ? "https://your-endpoint.com/v1"
+                    : config.default_provider === "custom_anthropic"
+                    ? "https://your-endpoint.com"
+                    : "留空使用提供商默认端点"
+                }
+                className="input w-full"
+              />
             </SettingField>
 
             <SettingField

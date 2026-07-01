@@ -497,7 +497,7 @@ impl SchedulerRunner {
         let mut events = Vec::new();
         let now = Utc::now();
 
-        let mut scheduler = scheduler.lock().unwrap();
+        let mut scheduler = scheduler.lock().unwrap_or_else(|e| e.into_inner());
         let tasks = scheduler.list_tasks_mut();
 
         for task in tasks.iter_mut() {
@@ -693,7 +693,7 @@ mod tests {
         }
 
         // 验证任务状态已更新
-        let scheduler = scheduler_arc.lock().unwrap();
+        let scheduler = scheduler_arc.lock().unwrap_or_else(|e| e.into_inner());
         let task = &scheduler.list_tasks()[0];
         assert_eq!(task.run_count, 1);
         assert!(task.last_run.is_some());
@@ -837,7 +837,7 @@ mod tests {
             .start_with_interval(
                 move |event| {
                     if let SchedulerEvent::TaskTriggered { command, .. } = event {
-                        triggered_clone.lock().unwrap().push(command);
+                        triggered_clone.lock().unwrap_or_else(|e| e.into_inner()).push(command);
                     }
                 },
                 1,
@@ -849,7 +849,7 @@ mod tests {
 
         handle.stop().await;
 
-        let triggered = triggered.lock().unwrap();
+        let triggered = triggered.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             !triggered.is_empty(),
             "应至少触发一次到期任务"

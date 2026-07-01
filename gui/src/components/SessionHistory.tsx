@@ -1,4 +1,5 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo, memo } from "react";
+import { Virtuoso } from "react-virtuoso";
 import {
   FiSearch,
   FiX,
@@ -53,7 +54,7 @@ function extractUsedModel(detail: SessionDetail, fallback: string): string {
 }
 
 // 会话预览组件：展示会话消息摘要、消息总数、时间和模型
-function SessionPreview({
+const SessionPreview = memo(function SessionPreview({
   detail,
   fallbackModel,
   loading,
@@ -166,7 +167,7 @@ function SessionPreview({
       )}
     </div>
   );
-}
+});
 
 export default function SessionHistory({
   onSelectSession,
@@ -280,46 +281,55 @@ export default function SessionHistory({
   const isSearchMode = searchQuery.trim().length > 0;
 
   // 获取所有不重复的模型列表
-  const modelOptions = Array.from(new Set(sessions.map((s) => s.model)));
-
-  // 按筛选条件过滤会话
-  const filterSessions = (list: SessionMetadata[]) =>
-    list.filter((s) => {
-      // 日期筛选
-      if (dateRange !== "all") {
-        const updated = new Date(s.updatedAt);
-        const now = new Date();
-        const dayMs = 86400000;
-        switch (dateRange) {
-          case "today":
-            if (now.getTime() - updated.getTime() > dayMs) return false;
-            break;
-          case "week":
-            if (now.getTime() - updated.getTime() > 7 * dayMs) return false;
-            break;
-          case "month":
-            if (now.getTime() - updated.getTime() > 30 * dayMs) return false;
-            break;
-          case "older":
-            if (now.getTime() - updated.getTime() <= 30 * dayMs) return false;
-            break;
-        }
-      }
-      // 模型筛选
-      if (modelFilter !== "all" && s.model !== modelFilter) return false;
-      // 状态筛选
-      if (statusFilter !== "all" && s.status !== statusFilter) return false;
-      return true;
-    });
+  const modelOptions = useMemo(
+    () => Array.from(new Set(sessions.map((s) => s.model))),
+    [sessions]
+  );
 
   // 搜索结果或普通列表
   const displayList = isSearchMode ? searchResults : sessions;
-  const filteredSessions = filterSessions(displayList);
+
+  // 按筛选条件过滤会话
+  const filteredSessions = useMemo(
+    () =>
+      displayList.filter((s) => {
+        // 日期筛选
+        if (dateRange !== "all") {
+          const updated = new Date(s.updatedAt);
+          const now = new Date();
+          const dayMs = 86400000;
+          switch (dateRange) {
+            case "today":
+              if (now.getTime() - updated.getTime() > dayMs) return false;
+              break;
+            case "week":
+              if (now.getTime() - updated.getTime() > 7 * dayMs) return false;
+              break;
+            case "month":
+              if (now.getTime() - updated.getTime() > 30 * dayMs) return false;
+              break;
+            case "older":
+              if (now.getTime() - updated.getTime() <= 30 * dayMs) return false;
+              break;
+          }
+        }
+        // 模型筛选
+        if (modelFilter !== "all" && s.model !== modelFilter) return false;
+        // 状态筛选
+        if (statusFilter !== "all" && s.status !== statusFilter) return false;
+        return true;
+      }),
+    [displayList, dateRange, modelFilter, statusFilter]
+  );
 
   // 按更新时间排序
-  const sortedSessions = [...filteredSessions].sort(
-    (a, b) =>
-      new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+  const sortedSessions = useMemo(
+    () =>
+      [...filteredSessions].sort(
+        (a, b) =>
+          new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      ),
+    [filteredSessions]
   );
 
   // 处理会话点击展开预览
@@ -390,28 +400,37 @@ export default function SessionHistory({
     }
   };
 
-  // 高亮搜索匹配文本（修复正则 bug：每次创建新 RegExp）
-  const highlightText = (text: string, query: string) => {
-    if (!query.trim()) return text;
+  // 预编译搜索高亮正则（避免在每次 map 内重复创建 RegExp）
+  const highlightRegexes = useMemo(() => {
+    const query = searchQuery.trim();
+    if (!query) return null;
     try {
       const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const parts = text.split(new RegExp(`(${escaped})`, "gi"));
-      return parts.map((part, i) => {
-        const testRegex = new RegExp(`^${escaped}$`, "i");
-        return testRegex.test(part) ? (
-          <mark
-            key={i}
-            className="bg-warning/30 text-warning rounded px-0.5"
-          >
-            {part}
-          </mark>
-        ) : (
-          part
-        );
-      });
+      return {
+        splitRegex: new RegExp(`(${escaped})`, "gi"),
+        testRegex: new RegExp(`^${escaped}$`, "i"),
+      };
     } catch {
-      return text;
+      return null;
     }
+  }, [searchQuery]);
+
+  // 高亮搜索匹配文本
+  const highlightText = (text: string) => {
+    if (!highlightRegexes) return text;
+    const parts = text.split(highlightRegexes.splitRegex);
+    return parts.map((part, i) =>
+      highlightRegexes.testRegex.test(part) ? (
+        <mark
+          key={i}
+          className="bg-warning/30 text-warning rounded px-0.5"
+        >
+          {part}
+        </mark>
+      ) : (
+        part
+      )
+    );
   };
 
   // 渲染单个会话条目
@@ -427,7 +446,7 @@ export default function SessionHistory({
           <div className="flex-1 min-w-0">
             <div className="text-sm text-text truncate">
               {isSearchMode
-                ? highlightText(session.title || "未命名会话", searchQuery)
+                ? highlightText(session.title || "未命名会话")
                 : session.title || "未命名会话"}
             </div>
             <div className="flex items-center gap-3 mt-1 text-[10px] text-text-tertiary">
@@ -601,7 +620,7 @@ export default function SessionHistory({
       </div>
 
       {/* 会话列表 */}
-      <div className="flex-1 overflow-auto">
+      <div className="flex-1 flex flex-col overflow-hidden min-h-0">
         {isLoading && (
           <div className="flex items-center justify-center py-8 text-text-tertiary text-sm">
             加载中...
@@ -621,7 +640,15 @@ export default function SessionHistory({
           </div>
         )}
 
-        {sortedSessions.map(renderSessionItem)}
+        {sortedSessions.length > 0 && (
+          <div className="flex-1 min-h-0">
+            <Virtuoso
+              data={sortedSessions}
+              itemContent={(_, session) => renderSessionItem(session)}
+              style={{ height: "100%" }}
+            />
+          </div>
+        )}
 
         {/* 右键菜单（使用 position: fixed） */}
         {contextMenu && (

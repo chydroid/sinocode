@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { FiSearch, FiFile, FiAlignLeft } from "react-icons/fi";
+import { toast } from "./Toast";
 
 interface SearchPanelProps {
   isOpen: boolean;
@@ -27,6 +28,7 @@ export default function SearchPanel({
   const [results, setResults] = useState<SearchResult[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [isSearching, setIsSearching] = useState(false);
+  const [searchError, setSearchError] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   // 请求序号，防止旧请求结果覆盖新请求结果
   const requestSeqRef = useRef(0);
@@ -47,6 +49,7 @@ export default function SearchPanel({
       // 递增序列号使 in-flight 请求失效，防止旧结果闪现
       requestSeqRef.current++;
       setResults([]);
+      setSearchError(false);
       setIsSearching(false);
       return;
     }
@@ -54,6 +57,7 @@ export default function SearchPanel({
     const debounce = setTimeout(async () => {
       const seq = ++requestSeqRef.current;
       setIsSearching(true);
+      setSearchError(false);
       try {
         if (mode === "files") {
           const files = await invoke<string[]>("search_files", {
@@ -84,8 +88,10 @@ export default function SearchPanel({
         setSelectedIndex(0);
       } catch (e) {
         console.error("搜索失败:", e);
+        toast("error", `搜索失败: ${String(e)}`);
         if (seq !== requestSeqRef.current) return;
         setResults([]);
+        setSearchError(true);
       }
       if (seq === requestSeqRef.current) {
         setIsSearching(false);
@@ -146,6 +152,8 @@ export default function SearchPanel({
                   ? "bg-accent/20 text-accent"
                   : "text-text-secondary hover:bg-surface-hover"
               }`}
+              aria-label="按文件名搜索"
+              aria-pressed={mode === "files"}
             >
               <FiFile className="w-3 h-3" />
               文件
@@ -157,6 +165,8 @@ export default function SearchPanel({
                   ? "bg-accent/20 text-accent"
                   : "text-text-secondary hover:bg-surface-hover"
               }`}
+              aria-label="按文件内容搜索"
+              aria-pressed={mode === "content"}
             >
               <FiAlignLeft className="w-3 h-3" />
               内容
@@ -184,8 +194,8 @@ export default function SearchPanel({
             </div>
           )}
           {!isSearching && results.length === 0 && query.trim() && (
-            <div className="text-center text-text-tertiary text-sm py-4">
-              无结果
+            <div className={`text-center text-sm py-4 ${searchError ? "text-error" : "text-text-tertiary"}`}>
+              {searchError ? "搜索失败，请重试" : "无结果"}
             </div>
           )}
           {!isSearching && results.length === 0 && !query.trim() && (

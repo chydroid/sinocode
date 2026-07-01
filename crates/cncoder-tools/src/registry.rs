@@ -1525,6 +1525,89 @@ impl ToolRegistry {
             })),
         )?;
 
+        // ── 辅助工具 ──
+
+        self.register(
+            Tool::new(
+                "note",
+                "快速记录笔记到项目目录的 .cncoder/notes.md 文件。当需要记录开发笔记、TODO、灵感或临时信息时使用。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "笔记内容"
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "笔记分类（可选，如 TODO/IDEA/BUG 等）"
+                    }
+                },
+                "required": ["content"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "output_style",
+                "读取或设置 Agent 的输出风格。设置后影响后续回复的格式和详细程度。支持的风格：default（默认）、explanatory（详细解释）、learning（教学引导）、concise（简洁）。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "set"],
+                        "description": "操作类型：get 读取当前风格，set 设置新风格"
+                    },
+                    "style": {
+                        "type": "string",
+                        "description": "设置操作时的风格名称（action=set 时必填）"
+                    }
+                },
+                "required": ["action"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "release_notes",
+                "查看项目 CHANGELOG.md 中的发布说明。无参数时返回最新版本的变更条目，指定 version 参数时返回对应版本的条目。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "version": {
+                        "type": "string",
+                        "description": "要查看的版本号（可选，如 0.1.14-alpha）。不指定时返回最新版本。"
+                    }
+                }
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "version",
+                "查看当前 CnCoder 的版本号。无需参数。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {}
+            })),
+        )?;
+
         tracing::info!("已注册 {} 个内置工具", self.count());
         Ok(())
     }
@@ -1533,8 +1616,10 @@ impl ToolRegistry {
 impl Default for ToolRegistry {
     fn default() -> Self {
         let registry = Self::new();
-        // 注册内置工具（忽略错误，因为初始化时不会有冲突）
-        let _ = registry.register_builtin_tools();
+        // 注册内置工具（初始化时不应有冲突，但记录错误以防万一）
+        if let Err(e) = registry.register_builtin_tools() {
+            tracing::warn!("内置工具注册失败: {}", e);
+        }
         registry
     }
 }

@@ -651,7 +651,17 @@ impl PersistentMemoryStore {
     /// 同步单条记忆到对应的 Markdown 文件
     fn sync_entry_to_markdown(&self, entry: &MemoryEntry) -> CoreResult<()> {
         let md_path = self.markdown_path_for(entry)?;
-        let mut existing = Self::read_markdown_sections(&md_path).unwrap_or_default();
+        let mut existing = match Self::read_markdown_sections(&md_path) {
+            Ok(sections) => sections,
+            Err(e) => {
+                tracing::warn!(
+                    "读取 Markdown 记忆文件 {} 失败，跳过同步以避免数据丢失: {}",
+                    md_path.display(),
+                    e
+                );
+                return Ok(());
+            }
+        };
 
         // 用 id 作为唯一标识，更新或新增
         let header = format!(

@@ -53,6 +53,7 @@ export interface AppConfig {
   context_window: number;
   inference_timeout_secs: number;
   compaction_threshold: number;
+  base_url?: string;
 }
 
 // 工具信息
@@ -178,7 +179,7 @@ export interface AgentStreamEvent {
   session_id?: string;
   content?: string;
   tool_name?: string;
-  tool_args?: any;
+  tool_args?: Record<string, unknown>;
   call_id?: string;
   success?: boolean;
   duration_ms?: number;

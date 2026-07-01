@@ -538,7 +538,9 @@ impl CheckpointManager {
             let full_path = Self::validate_path_within_root(&snapshot.path, &self.project_root)?;
             let old_content = snapshot.content.as_deref().unwrap_or("");
             let new_content = if full_path.exists() {
-                tokio::fs::read_to_string(&full_path).await.unwrap_or_default()
+                tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+                    CoreError::Internal(format!("读取文件 {} 失败: {}", full_path.display(), e))
+                })?
             } else {
                 String::new()
             };

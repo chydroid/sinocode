@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   FiDatabase,
@@ -10,6 +10,8 @@ import {
   FiAlertCircle,
 } from "react-icons/fi";
 import type { MemoryEntry, MemoryCategory } from "../types";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { toast } from "./Toast";
 
 interface MemoryPanelProps {
   onClose: () => void;
@@ -46,6 +48,10 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
   const [newContent, setNewContent] = useState("");
   const [newCategory, setNewCategory] = useState<MemoryCategory>("note");
   const [newTags, setNewTags] = useState("");
+  const [confirmAction, setConfirmAction] = useState<
+    | { type: "delete"; id: string; title: string }
+    | null
+  >(null);
 
   // 加载所有记忆
   const loadEntries = useCallback(async () => {
@@ -57,6 +63,7 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
     } catch (e) {
       // 后端可能尚未实现 memory_list 命令，使用空列表作为降级
       console.warn("加载记忆失败:", e);
+      toast("warning", `加载记忆失败：${String(e)}`);
       setEntries([]);
       setError(`加载记忆失败：${String(e)}`);
     } finally {
@@ -120,29 +127,38 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
 
   // 删除条目
   const handleDelete = useCallback(
-    async (id: string) => {
-      if (!confirm("确定删除这条记忆吗？")) return;
-      setLoading(true);
-      try {
-        await invoke("memory_delete", { id });
-        if (selectedEntry?.id === id) {
-          setSelectedEntry(null);
-        }
-        await loadEntries();
-      } catch (e) {
-        setError(`删除失败：${String(e)}`);
-      } finally {
-        setLoading(false);
-      }
+    (id: string, title: string) => {
+      setConfirmAction({ type: "delete", id, title });
     },
-    [loadEntries, selectedEntry]
+    []
   );
 
+  const executeDelete = useCallback(async () => {
+    if (!confirmAction) return;
+    const { id } = confirmAction;
+    setConfirmAction(null);
+    setLoading(true);
+    try {
+      await invoke("memory_delete", { id });
+      if (selectedEntry?.id === id) {
+        setSelectedEntry(null);
+      }
+      await loadEntries();
+    } catch (e) {
+      setError(`删除失败：${String(e)}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [confirmAction, loadEntries, selectedEntry]);
+
   // 过滤显示的条目
-  const filteredEntries =
-    filterCategory === "all"
-      ? entries
-      : entries.filter((e) => e.category === filterCategory);
+  const filteredEntries = useMemo(
+    () =>
+      filterCategory === "all"
+        ? entries
+        : entries.filter((e) => e.category === filterCategory),
+    [entries, filterCategory]
+  );
 
   // 格式化日期
   const formatDate = (iso: string): string => {
@@ -175,6 +191,7 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
             disabled={loading}
             className="p-1 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors disabled:opacity-50"
             title="刷新"
+            aria-label="刷新记忆列表"
           >
             <FiRefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
           </button>
@@ -182,6 +199,7 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
             onClick={() => setShowAddForm(!showAddForm)}
             className="p-1 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
             title="添加记忆"
+            aria-label="添加记忆"
           >
             <FiPlus className="w-3.5 h-3.5" />
           </button>
@@ -189,6 +207,7 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
             onClick={onClose}
             className="p-1 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
             title="关闭"
+            aria-label="关闭记忆面板"
           >
             ✕
           </button>
@@ -373,10 +392,11 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleDelete(entry.id);
+                      handleDelete(entry.id, entry.title);
                     }}
                     className="p-1 text-text-tertiary hover:text-error transition-colors"
                     title="删除"
+                    aria-label={`删除记忆：${entry.title}`}
                   >
                     <FiTrash2 className="w-3 h-3" />
                   </button>
@@ -423,6 +443,21 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={!!confirmAction}
+        title="确认删除记忆"
+        message={
+          confirmAction
+            ? `确定删除记忆 "${confirmAction.title}" 吗？此操作不可恢复。`
+            : ""
+        }
+        confirmLabel="删除"
+        cancelLabel="取消"
+        variant="danger"
+        onConfirm={executeDelete}
+        onCancel={() => setConfirmAction(null)}
+      />
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from './Toast';
+import { ConfirmDialog } from './ConfirmDialog';
 
 // =============================================================================
 // 类型定义（与后端 DTO 对应）
@@ -48,6 +49,11 @@ export const DiffViewer: React.FC = () => {
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [rewinding, setRewinding] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<
+    | { type: 'rewind'; checkpointId: string }
+    | { type: 'rewindLast' }
+    | null
+  >(null);
 
   // 加载检查点列表
   const loadCheckpoints = useCallback(async () => {
@@ -89,38 +95,16 @@ export const DiffViewer: React.FC = () => {
     })();
   }, [selectedCheckpoint]);
 
-  // 回滚到指定检查点
-  const handleRewind = useCallback(
-    async (checkpointId: string) => {
-      if (!confirm(`确定要回滚到此检查点吗？此操作会恢复文件到检查点时的状态。`)) {
-        return;
-      }
-      setRewinding(true);
-      try {
-        const result = await invoke<RewindResultDto>('rewind_checkpoint', {
-          checkpointId,
-        });
-        toast('success', result.message);
-        // 重新加载检查点列表
-        await loadCheckpoints();
-        setSelectedCheckpoint(null);
-      } catch (e) {
-        toast('error', `回滚失败: ${e}`);
-      } finally {
-        setRewinding(false);
-      }
-    },
-    [loadCheckpoints],
-  );
-
-  // 回滚到上一个检查点
-  const handleRewindLast = useCallback(async () => {
-    if (!confirm('确定要回滚到上一个检查点吗？')) {
-      return;
-    }
+  // 执行确认后的回滚动作
+  const executeConfirmedAction = useCallback(async () => {
+    if (!confirmAction) return;
+    setConfirmAction(null);
     setRewinding(true);
     try {
-      const result = await invoke<RewindResultDto>('rewind_last_checkpoint');
+      const result = await invoke<RewindResultDto>(
+        confirmAction.type === 'rewind' ? 'rewind_checkpoint' : 'rewind_last_checkpoint',
+        confirmAction.type === 'rewind' ? { checkpointId: confirmAction.checkpointId } : {},
+      );
       toast('success', result.message);
       await loadCheckpoints();
       setSelectedCheckpoint(null);
@@ -129,9 +113,30 @@ export const DiffViewer: React.FC = () => {
     } finally {
       setRewinding(false);
     }
-  }, [loadCheckpoints]);
+  }, [confirmAction, loadCheckpoints]);
+
+  // 回滚到指定检查点
+  const handleRewind = useCallback((checkpointId: string) => {
+    setConfirmAction({ type: 'rewind', checkpointId });
+  }, []);
+
+  // 回滚到上一个检查点
+  const handleRewindLast = useCallback(() => {
+    setConfirmAction({ type: 'rewindLast' });
+  }, []);
 
   const selectedFileDiff = diff?.changedFiles.find((f) => f.path === selectedFile);
+
+  const confirmMessage = (() => {
+    switch (confirmAction?.type) {
+      case 'rewind':
+        return '确定要回滚到此检查点吗？此操作会恢复文件到检查点时的状态。';
+      case 'rewindLast':
+        return '确定要回滚到上一个检查点吗？';
+      default:
+        return '';
+    }
+  })();
 
   return (
     <div className="flex flex-col h-full bg-[#1e1e1e] text-gray-200">
@@ -255,6 +260,17 @@ export const DiffViewer: React.FC = () => {
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={!!confirmAction}
+        title="确认回滚"
+        message={confirmMessage}
+        confirmLabel="回滚"
+        cancelLabel="取消"
+        variant="danger"
+        onConfirm={executeConfirmedAction}
+        onCancel={() => setConfirmAction(null)}
+      />
     </div>
   );
 };
@@ -263,7 +279,7 @@ export const DiffViewer: React.FC = () => {
 // Diff Patch 渲染子组件
 // =============================================================================
 
-const DiffPatchView: React.FC<{ patch: string }> = ({ patch }) => {
+const DiffPatchView = React.memo(function DiffPatchView({ patch }: { patch: string }) {
   if (!patch) {
     return <div className="p-4 text-xs text-gray-500">（无 diff 内容）</div>;
   }
@@ -294,7 +310,7 @@ const DiffPatchView: React.FC<{ patch: string }> = ({ patch }) => {
       })}
     </pre>
   );
-};
+});
 
 // =============================================================================
 // 辅助函数

@@ -386,8 +386,12 @@ impl DevDataCollector {
 
     /// 记录一次交互
     pub fn record(&self, record: InteractionRecord) {
-        let mut records = self.records.lock().unwrap();
+        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         records.push(record);
+        // 内存上限保护：超过 10000 条时裁剪保留最近 5000 条
+        if records.len() > 10000 {
+            records.drain(0..5000);
+        }
         // 超过 1000 条时自动持久化
         #[allow(clippy::manual_is_multiple_of)]
         if records.len() % 1000 == 0 {
@@ -398,23 +402,23 @@ impl DevDataCollector {
 
     /// 获取所有记录
     pub fn get_records(&self) -> Vec<InteractionRecord> {
-        self.records.lock().unwrap().clone()
+        self.records.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// 获取记录数量
     pub fn record_count(&self) -> usize {
-        self.records.lock().unwrap().len()
+        self.records.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// 计算统计
     pub fn stats(&self, range: TimeRange) -> DevDataStats {
-        let records = self.records.lock().unwrap();
+        let records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         DevDataStats::from_records(&records, range)
     }
 
     /// 清空记录
     pub fn clear(&self) {
-        self.records.lock().unwrap().clear();
+        self.records.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// 持久化到磁盘
@@ -424,7 +428,7 @@ impl DevDataCollector {
             None => return,
         };
 
-        let records = self.records.lock().unwrap();
+        let records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         if records.is_empty() {
             return;
         }
@@ -467,7 +471,7 @@ impl DevDataCollector {
             return;
         }
 
-        let mut records = self.records.lock().unwrap();
+        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
 
         // 读取所有 .jsonl 文件
         if let Ok(entries) = std::fs::read_dir(&storage_dir) {
@@ -488,7 +492,7 @@ impl DevDataCollector {
 
     /// 导出为 JSON
     pub fn export_json(&self) -> Result<String, serde_json::Error> {
-        let records = self.records.lock().unwrap();
+        let records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         serde_json::to_string_pretty(&*records)
     }
 

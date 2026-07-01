@@ -180,6 +180,7 @@ export default function Layout() {
     },
     []
   );
+  const handleSessionLoaded = useCallback(() => setLoadedSession(null), []);
 
   // 切换终端
   const handleToggleTerminal = useCallback(() => {
@@ -240,7 +241,7 @@ export default function Layout() {
         return (
           <ChatPanel
             loadedSession={loadedSession}
-            onSessionLoaded={() => setLoadedSession(null)}
+            onSessionLoaded={handleSessionLoaded}
             agent={agent}
           />
         );

@@ -55,6 +55,12 @@ pub enum SlashCommand {
     Compose,
     /// 目标评估（/goal set|clear|status）
     Goal,
+    /// 清空当前会话上下文
+    Clear,
+    /// 立即保存当前会话
+    Save,
+    /// 导出当前会话（默认 Markdown，--json 导出 JSON）
+    Export,
     /// 自定义命令
     Custom(String),
 }
@@ -92,6 +98,9 @@ impl SlashCommand {
             "distill" => Self::Distill,
             "compose" => Self::Compose,
             "goal" => Self::Goal,
+            "clear" | "cls" | "reset" => Self::Clear,
+            "save" | "persist" => Self::Save,
+            "export" | "dump" => Self::Export,
             other => Self::Custom(other.to_string()),
         };
 
@@ -117,6 +126,9 @@ impl SlashCommand {
             Self::Distill => "distill",
             Self::Compose => "compose",
             Self::Goal => "goal",
+            Self::Clear => "clear",
+            Self::Save => "save",
+            Self::Export => "export",
             Self::Custom(name) => name,
         }
     }
@@ -140,6 +152,9 @@ impl SlashCommand {
             Self::Distill => "运行 Distill 工作流提炼",
             Self::Compose => "Compose specs-driven 工作流操作",
             Self::Goal => "目标评估管理（set/clear/status）",
+            Self::Clear => "清空当前会话上下文",
+            Self::Save => "立即保存当前会话",
+            Self::Export => "导出当前会话（Markdown 或 JSON）",
             Self::Custom(_) => "自定义命令",
         }
     }
@@ -163,6 +178,9 @@ impl SlashCommand {
             Self::Distill,
             Self::Compose,
             Self::Goal,
+            Self::Clear,
+            Self::Save,
+            Self::Export,
         ]
     }
 }
@@ -212,6 +230,18 @@ pub fn build_prompt(command: &SlashCommand, args: &str, code_context: Option<&st
         SlashCommand::Distill => build_distill_prompt(args),
         SlashCommand::Compose => build_compose_prompt(args),
         SlashCommand::Goal => build_goal_prompt(args),
+        SlashCommand::Clear => (
+            "当前会话上下文已清空，可继续输入新问题。".to_string(),
+            vec![],
+        ),
+        SlashCommand::Save => (
+            "请立即保存当前会话状态到持久化存储。".to_string(),
+            vec![],
+        ),
+        SlashCommand::Export => (
+            "请将当前会话导出为 Markdown 或 JSON 格式。".to_string(),
+            vec![],
+        ),
         SlashCommand::Custom(name) => (
             format!("执行自定义命令 /{}：\n{}\n{}", name, args, code_context.unwrap_or("")),
             vec![],
@@ -591,9 +621,62 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Distill => "工作流提炼",
                 SlashCommand::Compose => "Compose 工作流",
                 SlashCommand::Goal => "目标评估",
+                SlashCommand::Clear => "清空会话",
+                SlashCommand::Save => "保存会话",
+                SlashCommand::Export => "导出会话",
                 SlashCommand::Custom(_) => "",
             };
             (cmd, desc)
+        })
+        .collect()
+}
+
+/// 带分类的命令信息（供前端自动补全展示）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandInfo {
+    pub name: String,
+    pub description: String,
+    pub category: String,
+}
+
+/// 列出所有可用斜杠命令（含分类）
+///
+/// 分类：
+/// - `prompt`: 代码相关提示命令（Tests/Docs/Fix/Explain/Review/Refactor/Optimize/Commit/Security）
+/// - `workflow`: 工作流管理命令（Memory/Tasks/Distill/Compose/Goal）
+/// - `mode`: 模式切换命令（Mode/Max）
+/// - `utility`: 实用操作命令（Clear/Save/Export）
+pub fn list_commands_with_category() -> Vec<CommandInfo> {
+    list_commands()
+        .into_iter()
+        .filter_map(|(cmd, desc)| {
+            if desc.is_empty() {
+                return None;
+            }
+            let category = match &cmd {
+                SlashCommand::Tests
+                | SlashCommand::Docs
+                | SlashCommand::Fix
+                | SlashCommand::Explain
+                | SlashCommand::Review
+                | SlashCommand::Refactor
+                | SlashCommand::Optimize
+                | SlashCommand::Commit
+                | SlashCommand::Security => "prompt",
+                SlashCommand::Memory
+                | SlashCommand::Tasks
+                | SlashCommand::Distill
+                | SlashCommand::Compose
+                | SlashCommand::Goal => "workflow",
+                SlashCommand::Mode | SlashCommand::Max => "mode",
+                SlashCommand::Clear | SlashCommand::Save | SlashCommand::Export => "utility",
+                SlashCommand::Custom(_) => return None,
+            };
+            Some(CommandInfo {
+                name: cmd.name().to_string(),
+                description: desc.to_string(),
+                category: category.to_string(),
+            })
         })
         .collect()
 }
@@ -727,7 +810,7 @@ mod tests {
     #[test]
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
-        assert_eq!(cmds.len(), 16);
+        assert_eq!(cmds.len(), 19);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -735,6 +818,9 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Review));
         assert!(cmds.contains(&SlashCommand::Commit));
         assert!(cmds.contains(&SlashCommand::Security));
+        assert!(cmds.contains(&SlashCommand::Clear));
+        assert!(cmds.contains(&SlashCommand::Save));
+        assert!(cmds.contains(&SlashCommand::Export));
     }
 
     #[test]
@@ -792,8 +878,11 @@ mod tests {
     #[test]
     fn test_list_commands() {
         let cmds = list_commands();
-        assert_eq!(cmds.len(), 16);
+        assert_eq!(cmds.len(), 19);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
+        assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Clear));
+        assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Save));
+        assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Export));
     }
 
     #[test]
@@ -880,7 +969,10 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Distill));
         assert!(cmds.contains(&SlashCommand::Compose));
         assert!(cmds.contains(&SlashCommand::Goal));
-        assert_eq!(cmds.len(), 16);
+        assert!(cmds.contains(&SlashCommand::Clear));
+        assert!(cmds.contains(&SlashCommand::Save));
+        assert!(cmds.contains(&SlashCommand::Export));
+        assert_eq!(cmds.len(), 19);
     }
 
     #[test]

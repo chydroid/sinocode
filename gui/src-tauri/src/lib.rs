@@ -159,6 +159,8 @@ struct AppConfig {
     inference_timeout_secs: u64,
     #[serde(default)]
     compaction_threshold: usize,
+    #[serde(default)]
+    base_url: String,
 }
 
 /// 聊天请求（前端格式）
@@ -1651,6 +1653,13 @@ async fn get_config(
         context_window: config.general.context_window,
         inference_timeout_secs: config.agent.inference_timeout_secs,
         compaction_threshold: config.agent.compaction_threshold,
+        base_url: config
+            .general
+            .providers
+            .iter()
+            .find(|p| p.name == config.general.default_provider)
+            .and_then(|p| p.base_url.clone())
+            .unwrap_or_default(),
     })
 }
 
@@ -1837,6 +1846,186 @@ async fn git_branch(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// 列出所有本地分支
+#[tauri::command]
+async fn git_branch_list(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, String> {
+    let project_root = get_project_root(&state).await;
+    let output = tokio::process::Command::new("git")
+        .args(["branch", "--format=%(refname:short)"])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git branch 失败: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git branch 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let branches = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.trim().to_string())
+        .collect();
+    Ok(branches)
+}
+
+/// Git push（推送到远程仓库）
+#[tauri::command]
+async fn git_push(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+    let output = tokio::process::Command::new("git")
+        .args(["push"])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git push 失败: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git push 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    Ok(if stdout.is_empty() { stderr } else { stdout })
+}
+
+/// Git pull（从远程仓库拉取）
+#[tauri::command]
+async fn git_pull(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+    let output = tokio::process::Command::new("git")
+        .args(["pull"])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git pull 失败: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git pull 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    Ok(if stdout.is_empty() { stderr } else { stdout })
+}
+
+/// Git checkout（切换分支）
+#[tauri::command]
+async fn git_checkout(
+    state: tauri::State<'_, Arc<AppState>>,
+    branch: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let output = tokio::process::Command::new("git")
+        .args(["checkout", &branch])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git checkout 失败: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git checkout 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Git stash 操作
+#[tauri::command]
+async fn git_stash(
+    state: tauri::State<'_, Arc<AppState>>,
+    action: String,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+    let args: Vec<&str> = match action.as_str() {
+        "list" => vec!["stash", "list"],
+        "push" => vec!["stash", "push", "-m", "auto-stash"],
+        "pop" => vec!["stash", "pop"],
+        "drop" => vec!["stash", "drop"],
+        other => return Err(format!("未知 stash 操作 '{}'，支持: list / push / pop / drop", other)),
+    };
+    let output = tokio::process::Command::new("git")
+        .args(&args)
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git stash {} 失败: {}", action, e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git stash {} 失败: {}",
+            action,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    Ok(if stdout.is_empty() {
+        if stderr.is_empty() { "完成".to_string() } else { stderr }
+    } else {
+        stdout
+    })
+}
+
+/// Git 提交历史条目
+#[derive(Debug, serde::Serialize)]
+struct GitLogEntry {
+    hash: String,
+    author: String,
+    date: String,
+    message: String,
+}
+
+/// Git log（提交历史）
+#[tauri::command]
+async fn git_log(
+    state: tauri::State<'_, Arc<AppState>>,
+    max_count: Option<usize>,
+) -> Result<Vec<GitLogEntry>, String> {
+    let project_root = get_project_root(&state).await;
+    let count = max_count.unwrap_or(50).to_string();
+    let output = tokio::process::Command::new("git")
+        .args(["log", &format!("-{}", count), "--pretty=format:%H|%an|%ad|%s", "--date=short"])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git log 失败: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git log 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let entries = text
+        .lines()
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| {
+            let parts: Vec<&str> = l.splitn(4, '|').collect();
+            if parts.len() == 4 {
+                Some(GitLogEntry {
+                    hash: parts[0].to_string(),
+                    author: parts[1].to_string(),
+                    date: parts[2].to_string(),
+                    message: parts[3].to_string(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    Ok(entries)
+}
+
 /// 设置配置项
 #[tauri::command]
 async fn set_config(
@@ -1959,6 +2148,35 @@ async fn set_config(
         }
         "custom_instructions" => {
             // 前端展示字段，后端暂不持久化
+        }
+        "base_url" => {
+            // 查找或创建 default_provider 对应的 ProviderEntry，写入 base_url
+            // 这样 create_router 会走 providers 列表路径，正确应用自定义端点
+            let provider_name = config.general.default_provider.clone();
+            let provider_type = match provider_name.as_str() {
+                "custom_openai" => "openai".to_string(),
+                "custom_anthropic" => "anthropic".to_string(),
+                "lmstudio" => "ollama".to_string(),
+                other => other.to_string(),
+            };
+            let entry = config
+                .general
+                .providers
+                .iter_mut()
+                .find(|p| p.name == provider_name);
+            if let Some(entry) = entry {
+                entry.base_url = if value.is_empty() { None } else { Some(value) };
+            } else {
+                let model = config.general.default_model.clone();
+                config.general.providers.push(cncoder_core::config::ProviderEntry {
+                    name: provider_name,
+                    provider_type,
+                    model,
+                    api_key_env: None,
+                    base_url: if value.is_empty() { None } else { Some(value) },
+                    secret_key_env: None,
+                });
+            }
         }
         _ if key.starts_with("api_key.") => {
             let provider_name = key.strip_prefix("api_key.").unwrap();
@@ -3225,11 +3443,19 @@ fn decode_terminal_output(bytes: &[u8]) -> String {
 // Tauri Commands - 仪表盘
 // =============================================================================
 
+/// 估算调用成本（固定近似单价，CNY）
+///
+/// 输入 0.015 CNY / 1K tokens，输出 0.06 CNY / 1K tokens。
+/// 后续版本可从配置读取各模型实际单价。
+fn estimate_dashboard_cost(input_tokens: u64, output_tokens: u64) -> f64 {
+    (input_tokens as f64) * 0.000015 + (output_tokens as f64) * 0.00006
+}
+
 /// 获取仪表盘统计
 ///
 /// 返回前端 Dashboard 组件期望的数据结构，包括 Token 使用统计、任务进度、
-/// 成本估算和最近活动。当前 Token/成本数据暂未持久化，返回零值；
-/// 任务和活动从会话历史中派生。
+/// 成本估算和最近活动。Token/成本从会话持久化的事件流中累计，按 today/week/month
+/// 与模型维度分组。
 #[tauri::command]
 async fn get_dashboard_stats(
     state: tauri::State<'_, Arc<AppState>>,
@@ -3240,24 +3466,95 @@ async fn get_dashboard_stats(
         .await
         .map_err(|e| e.to_string())?;
 
+    let now = chrono::Utc::now();
+    let today_start = now.date_naive();
+    let week_start = today_start - chrono::Duration::days(6);
+    let month_start = today_start - chrono::Duration::days(29);
+
+    let mut total_input: u64 = 0;
+    let mut total_output: u64 = 0;
+    let mut today_input: u64 = 0;
+    let mut today_output: u64 = 0;
+    let mut week_input: u64 = 0;
+    let mut week_output: u64 = 0;
+    let mut month_input: u64 = 0;
+    let mut month_output: u64 = 0;
+    let mut by_model: HashMap<String, u64> = HashMap::new();
+    let mut session_token_map: HashMap<String, (u64, u64)> = HashMap::new();
+
+    for meta in &sessions {
+        let session_tokens: (u64, u64) = match state.session_store.load(&meta.id).await {
+            Ok(data) => {
+                let mut input: u64 = 0;
+                let mut output: u64 = 0;
+                if let Some(events) = &data.events {
+                    for event in events {
+                        if let AgentStreamEvent::InferenceComplete {
+                            prompt_tokens,
+                            completion_tokens,
+                            model_name,
+                            ..
+                        } = event
+                        {
+                            let p = (*prompt_tokens).unwrap_or(0) as u64;
+                            let c = (*completion_tokens).unwrap_or(0) as u64;
+                            input += p;
+                            output += c;
+                            if let Some(model) = model_name {
+                                *by_model.entry(model.clone()).or_insert(0) += p + c;
+                            }
+                        }
+                    }
+                }
+                (input, output)
+            }
+            Err(e) => {
+                tracing::warn!("加载会话 {} 失败，Dashboard 跳过该会话: {}", meta.id, e);
+                (0, 0)
+            }
+        };
+
+        total_input += session_tokens.0;
+        total_output += session_tokens.1;
+
+        let created_date = meta.created_at.date_naive();
+        if created_date >= today_start {
+            today_input += session_tokens.0;
+            today_output += session_tokens.1;
+        }
+        if created_date >= week_start {
+            week_input += session_tokens.0;
+            week_output += session_tokens.1;
+        }
+        if created_date >= month_start {
+            month_input += session_tokens.0;
+            month_output += session_tokens.1;
+        }
+
+        session_token_map.insert(meta.id.clone(), session_tokens);
+    }
+
     // 从会话历史派生任务列表（每个会话映射为一个任务）
     let tasks: Vec<TaskInfo> = sessions
         .iter()
         .rev()
         .take(20)
-        .map(|s| TaskInfo {
-            id: s.id.clone(),
-            description: s
-                .title
-                .clone()
-                .unwrap_or_else(|| format!("会话 {}", &s.id[..s.id.len().min(8)])),
-            status: match format!("{:?}", s.status).as_str() {
-                "Completed" => "completed".to_string(),
-                "Error" => "failed".to_string(),
-                _ => "active".to_string(),
-            },
-            tokens_used: 0,
-            created_at: s.created_at.to_rfc3339(),
+        .map(|s| {
+            let (input, output) = session_token_map.get(&s.id).copied().unwrap_or((0, 0));
+            TaskInfo {
+                id: s.id.clone(),
+                description: s
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("会话 {}", &s.id[..s.id.len().min(8)])),
+                status: match format!("{:?}", s.status).as_str() {
+                    "Completed" => "completed".to_string(),
+                    "Error" => "failed".to_string(),
+                    _ => "active".to_string(),
+                },
+                tokens_used: input + output,
+                created_at: s.created_at.to_rfc3339(),
+            }
         })
         .collect();
 
@@ -3266,32 +3563,35 @@ async fn get_dashboard_stats(
         .iter()
         .rev()
         .take(20)
-        .map(|s| ActivityRecord {
-            id: s.id.clone(),
-            action: "对话".to_string(),
-            target: s
-                .title
-                .clone()
-                .unwrap_or_else(|| format!("会话 {}", &s.id[..s.id.len().min(8)])),
-            timestamp: s.updated_at.to_rfc3339(),
-            tokens_used: 0,
+        .map(|s| {
+            let (input, output) = session_token_map.get(&s.id).copied().unwrap_or((0, 0));
+            ActivityRecord {
+                id: s.id.clone(),
+                action: "对话".to_string(),
+                target: s
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("会话 {}", &s.id[..s.id.len().min(8)])),
+                timestamp: s.updated_at.to_rfc3339(),
+                tokens_used: input + output,
+            }
         })
         .collect();
 
     Ok(DashboardStats {
         token_usage: TokenUsageStats {
-            today: 0,
-            week: 0,
-            month: 0,
-            by_model: HashMap::new(),
-            input_tokens: 0,
-            output_tokens: 0,
+            today: today_input + today_output,
+            week: week_input + week_output,
+            month: month_input + month_output,
+            by_model,
+            input_tokens: total_input,
+            output_tokens: total_output,
         },
         tasks,
         cost: CostEstimate {
-            today: 0.0,
-            week: 0.0,
-            month: 0.0,
+            today: estimate_dashboard_cost(today_input, today_output),
+            week: estimate_dashboard_cost(week_input, week_output),
+            month: estimate_dashboard_cost(month_input, month_output),
             budget: None,
             currency: "CNY".to_string(),
         },
@@ -3931,14 +4231,10 @@ async fn mode_history(
     Ok(ms.history.clone())
 }
 
-/// 列出所有可用的斜杠命令（供前端自动补全）
+/// 列出所有可用的斜杠命令（供前端自动补全，含分类）
 #[tauri::command]
-async fn slash_commands_list() -> Result<Vec<(String, String)>, String> {
-    let commands = cncoder_core::slash_commands::list_commands();
-    Ok(commands
-        .into_iter()
-        .map(|(cmd, desc)| (cmd.name().to_string(), desc.to_string()))
-        .collect())
+async fn slash_commands_list() -> Result<Vec<cncoder_core::slash_commands::CommandInfo>, String> {
+    Ok(cncoder_core::slash_commands::list_commands_with_category())
 }
 
 /// 统计 unified diff 中 +/- 行数
@@ -3999,6 +4295,12 @@ pub fn run() {
             git_diff,
             git_commit,
             git_branch,
+            git_branch_list,
+            git_push,
+            git_pull,
+            git_checkout,
+            git_stash,
+            git_log,
             // 会话
             list_sessions,
             get_session,
