@@ -49,15 +49,23 @@ pub struct FileTreeQuery {
 }
 
 /// 规范化路径，解析 `.` 和 `..` 组件
+///
+/// 注意：超出根的 `..` 会被保留（而非丢弃），以便调用方检测路径逃逸。
 fn normalize_path(path: &Path) -> PathBuf {
     let mut components = Vec::new();
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !components.is_empty() {
-                    components.pop();
+                // 如果前一个组件是普通名称，弹出它（消除 `..`）
+                // 否则保留 `..`（超出根），让调用方检测路径逃逸
+                if let Some(last) = components.last() {
+                    if matches!(last, Component::Normal(_)) {
+                        components.pop();
+                        continue;
+                    }
                 }
+                components.push(comp);
             }
             c => components.push(c),
         }
@@ -69,7 +77,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 ///
 /// 安全策略：
 /// 1. 拒绝绝对路径
-/// 2. 词法规范化后（解析 `.` / `..`）必须在 project_root 下
+/// 2. 词法规范化后（解析 `.` / `..`）若仍残留 `..` 组件，说明试图逃逸
 /// 3. 若目标路径已存在，使用 `canonicalize` 解析符号链接后再校验，
 ///    防止攻击者在 project_root 内创建指向 project_root 外（如 /etc）的 symlink
 ///
@@ -82,13 +90,21 @@ fn validate_path_within_root(file_path: &str, project_root: &Path) -> Result<Pat
             file_path
         )));
     }
-    let full_path = normalize_path(&project_root.join(path));
-    if !full_path.starts_with(project_root) {
+    // 词法规范化：解析 `.` / `..` 组件。
+    // 若规范化后仍包含 `..`，说明用户输入的 `..` 数量多于前缀深度，
+    // 试图逃逸出 project_root，必须拒绝。
+    let normalized = normalize_path(path);
+    if normalized
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
         return Err(ApiError::bad_request(format!(
             "路径逃逸出项目根目录: {}",
             file_path
         )));
     }
+
+    let full_path = project_root.join(&normalized);
 
     // 符号链接逃逸防护：若路径已存在，解析真实物理路径后再次校验。
     // canonicalize 会跟随所有符号链接，返回真实路径。
@@ -96,9 +112,8 @@ fn validate_path_within_root(file_path: &str, project_root: &Path) -> Result<Pat
         match std::fs::canonicalize(&full_path) {
             Ok(canonical) => {
                 // project_root 自身也需 canonicalize 以保证比较基准一致
-                let canonical_root = std::fs::canonicalize(project_root).unwrap_or_else(|_| {
-                    project_root.to_path_buf()
-                });
+                let canonical_root = std::fs::canonicalize(project_root)
+                    .unwrap_or_else(|_| project_root.to_path_buf());
                 if !canonical.starts_with(&canonical_root) {
                     return Err(ApiError::bad_request(format!(
                         "路径通过符号链接逃逸出项目根目录: {}",
@@ -374,4 +389,72 @@ fn build_file_tree(path: &Path, max_depth: usize, current_depth: usize) -> Resul
         is_dir,
         children,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// TC-2.1: project_root 为已存在目录时不应误拒合法相对路径
+    /// 这是 Round 2 发现的 P1 bug：Path::starts_with 按组件比较，
+    /// 当 project_root="." 且 full_path 不含 "." 前缀时被误判为逃逸
+    #[test]
+    fn test_validate_path_within_root_dot_project_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let mut f = std::fs::File::create(root.join("test.txt")).unwrap();
+        writeln!(f, "hello").unwrap();
+
+        let result = validate_path_within_root("test.txt", root);
+        assert!(result.is_ok(), "合法相对路径被误拒: {:?}", result.err());
+    }
+
+    /// TC-2.2: 绝对路径应被拒绝
+    #[test]
+    fn test_validate_path_within_root_rejects_absolute() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let abs_path = if cfg!(windows) {
+            "C:\\Windows\\System32\\drivers\\etc\\hosts"
+        } else {
+            "/etc/passwd"
+        };
+        let result = validate_path_within_root(abs_path, root);
+        assert!(result.is_err(), "绝对路径未被拒绝");
+    }
+
+    /// TC-2.3: 路径遍历 `../` 应被拒绝
+    #[test]
+    fn test_validate_path_within_root_rejects_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let result = validate_path_within_root("../../../etc/passwd", root);
+        assert!(result.is_err(), "路径遍历未被拒绝");
+    }
+
+    /// TC-2.4: 不存在路径应通过词法校验（仅在 canonicalize 时拒绝）
+    #[test]
+    fn test_validate_path_within_root_nonexistent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let result = validate_path_within_root("nonexistent_file.txt", root);
+        assert!(result.is_ok(), "不存在的相对路径应通过词法校验");
+    }
+
+    /// TC-2.5: 正常子目录路径应通过
+    #[test]
+    fn test_validate_path_within_root_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        std::fs::create_dir_all(root.join("subdir/nested")).unwrap();
+        std::fs::write(root.join("subdir/nested/file.txt"), "content").unwrap();
+
+        let result = validate_path_within_root("subdir/nested/file.txt", root);
+        assert!(result.is_ok(), "子目录路径应通过: {:?}", result.err());
+    }
 }

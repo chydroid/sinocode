@@ -49,3 +49,6 @@ cncoder-models = { workspace = true }
 cncoder-tools = { workspace = true }
 cncoder-sandbox = { workspace = true }
 cncoder-plugins = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

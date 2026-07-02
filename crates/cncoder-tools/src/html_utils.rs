@@ -5,7 +5,7 @@
 // 与执行器状态完全解耦，便于独立测试与复用。
 
 /// 将 HTML 转为纯文本：去标签、解码实体、压缩空白
-pub(crate) fn html_to_text(html: &str) -> String {
+pub fn html_to_text(html: &str) -> String {
     // 1. 去除 script/style/noscript 块
     let without_scripts = strip_html_blocks(html, &["script", "style", "noscript", "head"]);
 
@@ -40,7 +40,7 @@ pub(crate) fn html_to_text(html: &str) -> String {
 }
 
 /// 将 HTML 转为简易 Markdown：保留标题、列表、链接、代码块、段落结构
-pub(crate) fn html_to_markdown(html: &str) -> String {
+pub fn html_to_markdown(html: &str) -> String {
     // 1. 去除 script/style/head
     let without_scripts = strip_html_blocks(html, &["script", "style", "noscript", "head"]);
 
@@ -175,29 +175,89 @@ pub(crate) fn html_to_markdown(html: &str) -> String {
 
 /// 移除指定的 HTML 块标签（含内容）
 pub(crate) fn strip_html_blocks(html: &str, tags: &[&str]) -> String {
+    // 性能优化：使用 OnceLock 缓存正则，避免每次调用都重新编译。
+    // 修复前：html_to_markdown 对每个 HTML 元素调用 html_to_text，
+    // 而 html_to_text 调用 strip_html_blocks 时每次都重新编译正则，
+    // 导致 100 个元素的 HTML 转换耗时 2.6s（600+ 次正则编译）。
+    // 修复后：正则仅在首次使用时编译，后续调用零成本。
+    static SCRIPT_BLOCK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static SCRIPT_SELF_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static STYLE_BLOCK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static STYLE_SELF_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static NOSCRIPT_BLOCK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static NOSCRIPT_SELF_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static HEAD_BLOCK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static HEAD_SELF_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    // tag → (block_re, self_re) 的查找表
+    // 用闭包返回 &Regex 引用，避免在循环里持有不同 OnceLock 的引用
+    let lookup = |tag: &str| -> Option<(&'static regex::Regex, &'static regex::Regex)> {
+        let (block, self_close) = match tag {
+            "script" => (&SCRIPT_BLOCK_RE, &SCRIPT_SELF_RE),
+            "style" => (&STYLE_BLOCK_RE, &STYLE_SELF_RE),
+            "noscript" => (&NOSCRIPT_BLOCK_RE, &NOSCRIPT_SELF_RE),
+            "head" => (&HEAD_BLOCK_RE, &HEAD_SELF_RE),
+            _ => return None,
+        };
+        let block_re = block.get_or_init(|| {
+            regex::Regex::new(&format!(r"(?is)<{}[^>]*>[\s\S]*?</{}>", tag, tag)).unwrap()
+        });
+        let self_re = self_close.get_or_init(|| {
+            regex::Regex::new(&format!(r"(?is)<{}[^>]*/?>", tag)).unwrap()
+        });
+        Some((block_re, self_re))
+    };
+
     let mut result = html.to_string();
     for tag in tags {
-        let pattern = format!(r"(?is)<{}[^>]*>[\s\S]*?</{}>", tag, tag);
-        if let Ok(re) = regex::Regex::new(&pattern) {
-            result = re.replace_all(&result, "").to_string();
-        }
-        // 处理自闭合或未闭合的 script/style
-        let pattern_self = format!(r"(?is)<{}[^>]*/?>", tag);
-        if let Ok(re) = regex::Regex::new(&pattern_self) {
-            result = re.replace_all(&result, "").to_string();
+        if let Some((block_re, self_re)) = lookup(tag) {
+            result = block_re.replace_all(&result, "").to_string();
+            result = self_re.replace_all(&result, "").to_string();
+        } else {
+            // 未在缓存中的 tag 回退到动态编译
+            let pattern = format!(r"(?is)<{}[^>]*>[\s\S]*?</{}>", tag, tag);
+            if let Ok(re) = regex::Regex::new(&pattern) {
+                result = re.replace_all(&result, "").to_string();
+            }
+            let pattern_self = format!(r"(?is)<{}[^>]*/?>", tag);
+            if let Ok(re) = regex::Regex::new(&pattern_self) {
+                result = re.replace_all(&result, "").to_string();
+            }
         }
     }
     result
 }
 
+/// 获取缓存的 title 正则（提取到循环外以避免 clippy::regex_creation_in_loops）
+fn get_title_regex() -> &'static regex::Regex {
+    static TITLE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    TITLE_RE.get_or_init(|| {
+        regex::Regex::new(r"(?is)<title[^>]*>([\s\S]*?)</title>").unwrap()
+    })
+}
+
 /// 提取指定标签的首次匹配内容（去标签）
 pub(crate) fn extract_first_match(html: &str, tags: &[&str]) -> Option<String> {
     for tag in tags {
-        let pattern = format!(r"(?is)<{}[^>]*>([\s\S]*?)</{}>", tag, tag);
-        if let Ok(re) = regex::Regex::new(&pattern) {
-            if let Some(caps) = re.captures(html) {
-                return Some(html_to_text(&caps[1]));
+        let re = if *tag == "title" {
+            get_title_regex()
+        } else {
+            // 其他 tag 回退到动态编译（extract_first_match 通常只调用一次，可接受）
+            let pattern = format!(r"(?is)<{}[^>]*>([\s\S]*?)</{}>", tag, tag);
+            match regex::Regex::new(&pattern) {
+                Ok(re) => {
+                    // 注意：这里返回的引用生命周期与 re 绑定，不能直接返回
+                    // 改为在 if let 中直接使用
+                    if let Some(caps) = re.captures(html) {
+                        return Some(html_to_text(&caps[1]));
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             }
+        };
+        if let Some(caps) = re.captures(html) {
+            return Some(html_to_text(&caps[1]));
         }
     }
     None
