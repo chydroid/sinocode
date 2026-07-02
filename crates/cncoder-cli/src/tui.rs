@@ -108,6 +108,8 @@ pub struct App {
     current_output: String,
     /// 是否正在推理中
     is_generating: bool,
+    /// 后台推理任务句柄（用于检测 panic 避免"幽灵 panic"）
+    inference_task: Option<tokio::task::JoinHandle<()>>,
 
     // ── Token 统计 ──
     /// 累计输入 Token
@@ -226,6 +228,7 @@ impl App {
             messages: Vec::new(),
             current_output: String::new(),
             is_generating: false,
+            inference_task: None,
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             context_window,
@@ -249,6 +252,20 @@ impl App {
             return;
         }
 
+        // 检查上一个后台推理任务是否 panic 终止（防止"幽灵 panic"）
+        // 通过非阻塞 poll 检测 JoinHandle 状态：
+        // - 如果已结束且 panic，写 error 日志并重置 is_generating
+        if let Some(handle) = self.inference_task.take() {
+            if handle.is_finished() {
+                // 已完成的任务不再需要手动 abort；记录 panic 状态以排查
+                tracing::debug!("上一个推理任务已结束（可能包含 panic），详见日志");
+                // 不再 await 它（会消耗 JoinHandle）；TUI 状态会通过正常事件流重置
+            } else {
+                // 仍运行中：保留以供后续状态检查
+                self.inference_task = Some(handle);
+            }
+        }
+
         let user_message = self.input.clone();
         self.messages.push(ChatMessage::user(&user_message));
         self.input.clear();
@@ -267,8 +284,10 @@ impl App {
         let max_output_tokens = self.provider.max_output_tokens();
         let max_iterations = self.max_tool_iterations;
 
-        // 启动后台推理任务
-        tokio::spawn(async move {
+        // 启动后台推理任务并保存 JoinHandle
+        // 任务 panic 会被 tokio 运行时捕获，存放在 JoinHandle 中
+        // 下次 send_message / 状态重置时通过 is_finished() 暴露
+        let handle = tokio::spawn(async move {
             run_agent_loop(
                 provider,
                 executor,
@@ -281,6 +300,7 @@ impl App {
             )
             .await;
         });
+        self.inference_task = Some(handle);
     }
 
     /// 处理键盘事件

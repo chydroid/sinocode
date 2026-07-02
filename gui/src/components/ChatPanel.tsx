@@ -1,8 +1,7 @@
-import { useState, useRef, useEffect, memo, useCallback } from "react";
+import { useState, useRef, useEffect, memo, useCallback, useMemo } from "react";
 import ReactMarkdown from "react-markdown";
-// @ts-expect-error react-syntax-highlighter 没有类型声明
+import { Virtuoso } from "react-virtuoso";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
-// @ts-expect-error react-syntax-highlighter 没有类型声明
 import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
 import {
   FiSend,
@@ -19,6 +18,7 @@ import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
 import type { SessionDetail, SessionMessage } from "../types";
 import { invoke } from "@tauri-apps/api/core";
+import { accessibleClick } from "../utils/a11y";
 
 interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
@@ -58,6 +58,15 @@ interface ChatSession {
   displayItems: ChatDisplayItem[];
   streamingAssistant: { content: string } | null;
   isLoading: boolean;
+}
+
+/// 为 ChatDisplayItem 生成稳定 ID（用于 React key 和 Virtuoso）
+function getItemId(item: ChatDisplayItem, index: number): string {
+  if (item.type === "tool_call") {
+    return `tc-${item.call_id || index}`;
+  }
+  // 使用 index + type 作为后备，保证跨流式追加时的稳定性
+  return `${item.type}-${index}`;
 }
 
 function displayItemsFromMessages(messages: SessionMessage[]): ChatDisplayItem[] {
@@ -324,7 +333,8 @@ const MessageItem = memo(
             <div className="my-1 border border-border rounded bg-surface-active/50">
               <div
                 className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-xs"
-                onClick={() => onToggleExpand(toggleId)}
+                aria-expanded={isExpanded}
+                {...accessibleClick(() => onToggleExpand(toggleId))}
               >
                 {isExpanded ? <FiChevronDown className="w-3 h-3" /> : <FiChevronRight className="w-3 h-3" />}
                 <FiCpu className="w-3 h-3 text-warning" />
@@ -428,7 +438,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
   const [pastedImages, setPastedImages] = useState<PastedImage[]>([]);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const runningSessionIdRef = useRef<string | null>(null);
   const processedEventCountRef = useRef(0);
@@ -436,6 +445,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   const isNearBottomRef = useRef(true);
   const slashCommandsRef = useRef<{ name: string; desc: string; category: string }[] | null>(null);
   const isMountedRef = useRef(true);
+  const virtuosoRef = useRef<React.ComponentRef<typeof Virtuoso> | null>(null);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0] || {
     id: "empty",
@@ -450,12 +460,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
     return () => { isMountedRef.current = false; };
   }, []);
 
-  // 自动滚动到底部（仅当用户在底部附近时）
-  useEffect(() => {
-    if (isNearBottomRef.current) {
-      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
+  // 自动滚动由 Virtuoso 的 followOutput 管理，无需手动 scrollIntoView
+  // isNearBottomRef 由 Virtuoso atBottomStateChange 回调更新
+
+  // 虚拟化渲染项：流式输出时追加临时 assistant 项
+  const renderItems = useMemo<ChatDisplayItem[]>(() => {
+    return activeSession.streamingAssistant?.content
+      ? [...activeSession.displayItems, { type: "assistant" as const, content: activeSession.streamingAssistant.content }]
+      : activeSession.displayItems;
   }, [activeSession.displayItems, activeSession.streamingAssistant?.content]);
+
+  const streamingIdx = activeSession.streamingAssistant?.content
+    ? renderItems.length - 1
+    : -1;
 
   // 挂载时加载可用模型列表与默认模型
   useEffect(() => {
@@ -521,6 +538,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
         await invoke("resume_session", { sessionId: session.id });
       } catch (e) {
         console.error("恢复会话失败:", e);
+        toast("error", `恢复会话失败: ${e}`);
       }
     };
 
@@ -589,6 +607,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       await agent.sendMessage(trimmed, selectedModel, imagesToSend);
     } catch (err) {
       console.error("发送消息失败:", err);
+      toast("error", `发送消息失败: ${err}`);
       setSessions((prev) =>
         prev.map((s) => (s.id === activeSessionId ? { ...s, isLoading: false } : s))
       );
@@ -768,6 +787,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       await agent.submitApproval(approved);
     } catch (e) {
       console.error("提交审批失败:", e);
+      toast("error", `提交审批失败: ${e}`);
     }
   }, [agent]);
 
@@ -808,7 +828,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
                 ? "bg-bg-primary text-text-primary"
                 : "text-text-secondary hover:bg-bg-hover"
             }`}
-            onClick={() => {
+            aria-selected={session.id === activeSessionId}
+            {...accessibleClick(() => {
               setActiveSessionId(session.id);
               if (!agent.isRunning) {
                 agent.clearEvents();
@@ -816,7 +837,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
                 runningSessionIdRef.current = null;
                 toolCallIndexRef.current = new Map();
               }
-            }}
+            })}
           >
             <span>{session.title}</span>
             {sessions.length > 1 && (
@@ -841,15 +862,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
         </button>
       </div>
 
-      {/* 消息列表 */}
-      <div
-        className="flex-1 overflow-auto px-3 py-2 space-y-3"
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
-        }}
-      >
-        {activeSession.displayItems.length === 0 && !activeSession.streamingAssistant?.content && (
+      {/* 消息列表（Virtuoso 虚拟化，支持长对话性能） */}
+      <div className="flex-1">
+        {activeSession.displayItems.length === 0 && !activeSession.streamingAssistant?.content ? (
           <div className="flex items-center justify-center h-full text-text-tertiary text-sm">
             <div className="text-center">
               <FiMessageSquare className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
@@ -857,42 +872,49 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
               <p className="text-xs mt-1 text-text-tertiary">Ctrl+Enter 发送消息</p>
             </div>
           </div>
+        ) : (
+          <Virtuoso
+            ref={virtuosoRef}
+            className="h-full"
+            followOutput={(isAtBottom) => {
+              isNearBottomRef.current = isAtBottom;
+              return isAtBottom ? "smooth" : false;
+            }}
+            atBottomStateChange={(atBottom) => {
+              isNearBottomRef.current = atBottom;
+            }}
+            data={renderItems}
+            computeItemKey={(index, item) => getItemId(item as ChatDisplayItem, index)}
+            itemContent={(index, item) => {
+              const typedItem = item as ChatDisplayItem;
+              return (
+                <div className="px-3 py-1.5">
+                  <MessageItem
+                    item={typedItem}
+                    index={index}
+                    isStreaming={index === streamingIdx}
+                    isExpanded={expandedTools.has(
+                      typedItem.type === "tool_call" ? (typedItem.call_id || String(index)) : ""
+                    )}
+                    onToggleExpand={toggleToolExpand}
+                    onApproval={handleApproval}
+                    isRunning={agent.isRunning}
+                  />
+                </div>
+              );
+            }}
+            components={{
+              Footer: () => activeSession.isLoading && !activeSession.streamingAssistant?.content ? (
+                <div className="px-3 py-2 flex items-start" role="status" aria-live="polite" aria-label="Agent 正在思考">
+                  <div className="bg-surface-hover rounded-lg px-3 py-2 text-sm text-text-secondary flex items-center gap-2">
+                    <span className="w-4 h-4 border-2 border-text-tertiary/30 border-t-text-secondary rounded-full animate-spin" />
+                    <span>思考中...</span>
+                  </div>
+                </div>
+              ) : null,
+            }}
+          />
         )}
-
-        {(() => {
-          const renderItems: ChatDisplayItem[] = activeSession.streamingAssistant?.content
-            ? [...activeSession.displayItems, { type: "assistant" as const, content: activeSession.streamingAssistant.content }]
-            : activeSession.displayItems;
-          const streamingIdx = activeSession.streamingAssistant?.content
-            ? renderItems.length - 1
-            : -1;
-          return renderItems.map((item, index) => (
-            <MessageItem
-              key={`${item.type}-${index}`}
-              item={item}
-              index={index}
-              isStreaming={index === streamingIdx}
-              isExpanded={expandedTools.has(
-                item.type === "tool_call" ? (item.call_id || String(index)) : ""
-              )}
-              onToggleExpand={toggleToolExpand}
-              onApproval={handleApproval}
-              isRunning={agent.isRunning}
-            />
-          ));
-        })()}
-
-        {/* 加载指示器：仅在加载中且无流式内容时显示 */}
-        {activeSession.isLoading && !activeSession.streamingAssistant?.content && (
-          <div className="flex items-start" role="status" aria-live="polite" aria-label="Agent 正在思考">
-            <div className="bg-surface-hover rounded-lg px-3 py-2 text-sm text-text-secondary flex items-center gap-2">
-              <span className="w-4 h-4 border-2 border-text-tertiary/30 border-t-text-secondary rounded-full animate-spin" />
-              <span>思考中...</span>
-            </div>
-          </div>
-        )}
-
-        <div ref={messagesEndRef} />
       </div>
 
       {/* 输入区域 */}

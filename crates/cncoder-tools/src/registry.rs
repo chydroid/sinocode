@@ -47,7 +47,7 @@ impl ToolRegistry {
     /// # 错误
     /// - `ToolError::NameConflict`: 工具名称已存在
     pub fn register(&self, tool: Tool) -> ToolResult<()> {
-        let mut tools = self.tools.write().unwrap();
+        let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
         if tools.contains_key(&tool.name) {
             return Err(ToolError::NameConflict(format!(
                 "工具 '{}' 已经注册",
@@ -63,7 +63,7 @@ impl ToolRegistry {
 
         self.category_index
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(category)
             .or_default()
             .push(name.clone());
@@ -75,14 +75,19 @@ impl ToolRegistry {
     /// 注销工具
     pub fn unregister(&self, name: &str) -> ToolResult<Tool> {
         let tool = {
-            let mut tools = self.tools.write().unwrap();
+            let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
             tools
                 .remove(name)
                 .ok_or_else(|| ToolError::ToolNotFound(name.to_string()))?
         };
 
         // 从分类索引中移除
-        if let Some(names) = self.category_index.write().unwrap().get_mut(&tool.category) {
+        if let Some(names) = self
+            .category_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&tool.category)
+        {
             names.retain(|n| n != name);
         }
 
@@ -94,29 +99,41 @@ impl ToolRegistry {
     ///
     /// 返回工具的克隆（因为内部使用 `RwLock`，引用无法跨锁返回）。
     pub fn get(&self, name: &str) -> Option<Tool> {
-        self.tools.read().unwrap().get(name).cloned()
+        self.tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
     }
 
     /// 检查工具是否已注册
     pub fn contains(&self, name: &str) -> bool {
-        self.tools.read().unwrap().contains_key(name)
+        self.tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(name)
     }
 
     /// 获取所有工具
     ///
     /// 返回所有工具的克隆列表。
     pub fn all(&self) -> Vec<Tool> {
-        self.tools.read().unwrap().values().cloned().collect()
+        self.tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// 按分类获取工具
     ///
     /// 返回匹配分类的工具克隆列表。
     pub fn by_category(&self, category: &ToolCategory) -> Vec<Tool> {
-        let tools = self.tools.read().unwrap();
+        let tools = self.tools.read().unwrap_or_else(|e| e.into_inner());
         self.category_index
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(category)
             .map(|names| {
                 names
@@ -133,7 +150,7 @@ impl ToolRegistry {
     pub fn by_risk_level(&self, max_risk: &RiskLevel) -> Vec<Tool> {
         self.tools
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|t| &t.risk_level <= max_risk)
             .cloned()
@@ -142,7 +159,7 @@ impl ToolRegistry {
 
     /// 获取工具数量
     pub fn count(&self) -> usize {
-        self.tools.read().unwrap().len()
+        self.tools.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// 获取所有工具名称
@@ -151,7 +168,7 @@ impl ToolRegistry {
     pub fn names(&self) -> Vec<String> {
         self.tools
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .keys()
             .cloned()
             .collect()
@@ -163,7 +180,7 @@ impl ToolRegistry {
     pub fn categories(&self) -> Vec<ToolCategory> {
         self.category_index
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .keys()
             .cloned()
             .collect()
@@ -171,8 +188,11 @@ impl ToolRegistry {
 
     /// 清空注册表
     pub fn clear(&self) {
-        self.tools.write().unwrap().clear();
-        self.category_index.write().unwrap().clear();
+        self.tools.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.category_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// 注册单个 MCP 工具
@@ -195,7 +215,7 @@ impl ToolRegistry {
         .with_parameters(tool.input_schema.clone())
         .with_parallelizable(true); // MCP 工具默认可并发
 
-        let mut tools = self.tools.write().unwrap();
+        let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
 
         // 忽略名称冲突（MCP 工具可能重复注册）
         if tools.contains_key(&registered_name) {
@@ -211,7 +231,7 @@ impl ToolRegistry {
 
         self.category_index
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(category)
             .or_default()
             .push(name.clone());
@@ -234,7 +254,7 @@ impl ToolRegistry {
     pub fn unregister_mcp_tools(&self, server_name: &str) {
         let prefix = format!("mcp__{}__", server_name);
         let to_remove: Vec<String> = {
-            let tools = self.tools.read().unwrap();
+            let tools = self.tools.read().unwrap_or_else(|e| e.into_inner());
             tools
                 .keys()
                 .filter(|name| name.starts_with(&prefix))
@@ -244,7 +264,7 @@ impl ToolRegistry {
 
         for name in to_remove {
             let category = {
-                let mut tools = self.tools.write().unwrap();
+                let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(tool) = tools.remove(&name) {
                     tracing::debug!("注销 MCP 工具: {}", name);
                     Some(tool.category)
@@ -253,7 +273,12 @@ impl ToolRegistry {
                 }
             };
             if let Some(category) = category {
-                if let Some(names) = self.category_index.write().unwrap().get_mut(&category) {
+                if let Some(names) = self
+                    .category_index
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&category)
+                {
                     names.retain(|n| n != &name);
                 }
             }
@@ -268,7 +293,7 @@ impl ToolRegistry {
     pub fn is_parallelizable(&self, tool_name: &str) -> bool {
         self.tools
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(tool_name)
             .map(|t| t.parallelizable)
             .unwrap_or(false)
@@ -278,7 +303,12 @@ impl ToolRegistry {
     ///
     /// 递增工具的使用计数并更新最后使用时间。
     pub fn record_usage(&self, tool_name: &str) {
-        if let Some(tool) = self.tools.read().unwrap().get(tool_name) {
+        if let Some(tool) = self
+            .tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tool_name)
+        {
             tool.usage_count.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut last_used) = tool.last_used.lock() {
                 *last_used = Some(SystemTime::now());
@@ -293,7 +323,7 @@ impl ToolRegistry {
         let mut stats: Vec<ToolUsageStat> = self
             .tools
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|tool| {
                 let usage_count = tool.usage_count.load(Ordering::Relaxed);

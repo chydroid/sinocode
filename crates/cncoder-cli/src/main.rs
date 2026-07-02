@@ -420,7 +420,15 @@ impl ReplSession {
         }
 
         // 尝试从路由器的默认提供商创建 AgentLoop
-        let mut agent_loop = Self::try_create_agent_loop(&router, &executor, plan_mode, max_iterations);
+        let mut agent_loop = match Self::try_create_agent_loop_with_reason(&router, &executor, plan_mode, max_iterations) {
+            Ok(al) => Some(al),
+            Err(reason) => {
+                println!("[AgentLoop] 核心引擎创建失败，将使用简化循环");
+                println!("[AgentLoop] 原因: {}", reason);
+                println!("[AgentLoop] 提示: 请通过 /config 配置模型提供商和 API 密钥以启用完整功能");
+                None
+            }
+        };
 
         // 注入 Skills 元数据到系统提示（让模型知道有哪些可用 Skill）
         if let Some(ref mut agent) = agent_loop {
@@ -442,8 +450,6 @@ impl ReplSession {
 
         if agent_loop.is_some() {
             println!("[AgentLoop] 核心引擎已激活，将使用完整状态机执行");
-        } else {
-            println!("[AgentLoop] 核心引擎创建失败，将使用简化循环");
         }
 
         // 从 DreamingEngine 加载相关记忆，注入到系统提示词
@@ -503,16 +509,20 @@ impl ReplSession {
         }
     }
 
-    /// 尝试从路由器和执行器创建 AgentLoop
-    fn try_create_agent_loop(
+    /// 尝试创建 AgentLoop 并返回失败原因（用于诊断降级根因）
+    fn try_create_agent_loop_with_reason(
         router: &ModelRouter,
         executor: &Arc<ToolExecutor>,
         plan_mode: bool,
         max_iterations: usize,
-    ) -> Option<AgentLoop> {
-        // 获取默认提供商
-        let provider_name = router.default_provider_name()?;
-        let provider = router.get_provider(provider_name)?.clone();
+    ) -> Result<AgentLoop, String> {
+        let provider_name = router
+            .default_provider_name()
+            .ok_or_else(|| "未配置默认模型提供商".to_string())?;
+        let provider = router
+            .get_provider(provider_name)
+            .ok_or_else(|| format!("提供商 '{}' 的 API 密钥未配置或无效", provider_name))?
+            .clone();
 
         let config = AgentLoopConfig {
             max_iterations,
@@ -521,13 +531,7 @@ impl ReplSession {
             ..AgentLoopConfig::default()
         };
 
-        let agent_loop = AgentLoop::new(config, provider, executor.clone());
-
-        // 设置路由器，使 AgentLoop 可以使用多模型路由
-        // 注意：这里需要重建路由器，因为 set_router 消耗 ModelRouter
-        // 暂时不设置路由器，AgentLoop 将使用默认提供商直接推理
-
-        Some(agent_loop)
+        Ok(AgentLoop::new(config, provider, executor.clone()))
     }
 
     /// 加载 MCP 服务器配置并启动客户端
@@ -760,7 +764,13 @@ impl ReplSession {
 
         if use_agent_loop {
             // 取出 AgentLoop，执行后再放回
-            let mut agent_loop = self.agent_loop.take().unwrap();
+            // 使用 if let 而非 unwrap，避免因状态不一致导致 panic
+            let mut agent_loop = match self.agent_loop.take() {
+                Some(al) => al,
+                None => {
+                    anyhow::bail!("AgentLoop 状态异常：is_some() 为 true 但 take() 返回 None");
+                }
+            };
 
             // 在取出 AgentLoop 前获取审批 channel（用于事件处理）
             let approval_tx = agent_loop.approval_sender();
@@ -1380,21 +1390,18 @@ impl ReplSession {
     /// 重建成功后，将现有对话历史同步到新的 AgentLoop。
     /// 如果重建失败，AgentLoop 将被设为 None，降级为简化循环。
     fn rebuild_agent_loop(&mut self) {
-        let mut new_agent_loop = Self::try_create_agent_loop(&self.router, &self.executor, self.plan_mode, self.max_tool_iterations);
-
-        if new_agent_loop.is_some() {
-            // 重建成功，替换旧的 AgentLoop
-            // 注意：新的 AgentLoop 没有之前的对话历史，
-            // 后续消息将通过 AgentLoop 执行，但之前的上下文会丢失
-            // 刷新审批 channel
-            self.approval_tx = new_agent_loop.as_mut().and_then(|al| al.approval_sender());
-            self.agent_loop = new_agent_loop;
-            println!("[AgentLoop] 核心引擎已重建");
-        } else {
-            // 重建失败，降级为简化循环
-            self.agent_loop = None;
-            self.approval_tx = None;
-            println!("[AgentLoop] 核心引擎重建失败，将使用简化循环");
+        match Self::try_create_agent_loop_with_reason(&self.router, &self.executor, self.plan_mode, self.max_tool_iterations) {
+            Ok(mut new_agent_loop) => {
+                self.approval_tx = new_agent_loop.approval_sender();
+                self.agent_loop = Some(new_agent_loop);
+                println!("[AgentLoop] 核心引擎已重建");
+            }
+            Err(reason) => {
+                self.agent_loop = None;
+                self.approval_tx = None;
+                println!("[AgentLoop] 核心引擎重建失败，将使用简化循环");
+                println!("[AgentLoop] 原因: {}", reason);
+            }
         }
     }
 
@@ -4637,34 +4644,34 @@ async fn main_inner() -> anyhow::Result<()> {
                         session.messages = data.messages;
                         session.session_id = Some(session_id.clone());
                         // 恢复会话后，尝试重建 AgentLoop，保留完整能力
-                        session.agent_loop = ReplSession::try_create_agent_loop(&session.router, &session.executor, session.plan_mode, session.max_tool_iterations);
-                        if session.agent_loop.is_some() {
-                            // 将恢复的消息同步到 AgentLoop，保持对话连续性
-                            // 同时获取审批 channel
-                            if let Some(al) = &mut session.agent_loop {
+                        session.agent_loop = match ReplSession::try_create_agent_loop_with_reason(&session.router, &session.executor, session.plan_mode, session.max_tool_iterations) {
+                            Ok(mut al) => {
                                 al.set_messages(session.messages.clone());
                                 session.approval_tx = al.approval_sender();
+                                if let Some(title) = &data.title {
+                                    println!("📂 已恢复会话: {} (ID: {})", title, session_id);
+                                } else {
+                                    println!("📂 已恢复会话 (ID: {})", session_id);
+                                }
+                                println!("   消息数: {}", session.messages.len());
+                                println!("   创建时间: {}", data.created_at.format("%Y-%m-%d %H:%M:%S UTC"));
+                                println!("   [AgentLoop] 核心引擎已重建，将使用完整状态机执行");
+                                Some(al)
                             }
-                            if let Some(title) = &data.title {
-                                println!("📂 已恢复会话: {} (ID: {})", title, session_id);
-                            } else {
-                                println!("📂 已恢复会话 (ID: {})", session_id);
+                            Err(reason) => {
+                                session.approval_tx = None;
+                                if let Some(title) = &data.title {
+                                    println!("📂 已恢复会话: {} (ID: {})", title, session_id);
+                                } else {
+                                    println!("📂 已恢复会话 (ID: {})", session_id);
+                                }
+                                println!("   消息数: {}", session.messages.len());
+                                println!("   创建时间: {}", data.created_at.format("%Y-%m-%d %H:%M:%S UTC"));
+                                println!("   [AgentLoop] 核心引擎重建失败，将使用简化循环");
+                                println!("   [AgentLoop] 原因: {}", reason);
+                                None
                             }
-                            println!("   消息数: {}", session.messages.len());
-                            println!("   创建时间: {}", data.created_at.format("%Y-%m-%d %H:%M:%S UTC"));
-                            println!("   [AgentLoop] 核心引擎已重建，将使用完整状态机执行");
-                        } else {
-                            // AgentLoop 创建失败，降级到简化循环
-                            session.approval_tx = None;
-                            if let Some(title) = &data.title {
-                                println!("📂 已恢复会话: {} (ID: {})", title, session_id);
-                            } else {
-                                println!("📂 已恢复会话 (ID: {})", session_id);
-                            }
-                            println!("   消息数: {}", session.messages.len());
-                            println!("   创建时间: {}", data.created_at.format("%Y-%m-%d %H:%M:%S UTC"));
-                            println!("   [AgentLoop] 核心引擎重建失败，将使用简化循环");
-                        }
+                        };
                     }
                     Err(e) => {
                         println!("[警告] 恢复会话失败: {}，将创建新会话", e);

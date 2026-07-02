@@ -21,6 +21,28 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+/// 将 u64 安全转换为 u32：超 u32::MAX 时饱和到 u32::MAX，避免 wrap-around。
+///
+/// 模型用量统计通常远低于 u32::MAX，但服务端偶尔会返回非整型/异常大整数
+/// （如某些 OpenAI 兼容代理的 `cached_tokens` 累加），用 saturating cast
+/// 比 `as u32` 静默截断更安全。
+#[inline]
+fn saturating_u32(v: u64) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+/// 从 serde Value 提取 u64 后做饱和 u32 转换。
+/// 用于统一处理 provider 响应的 token 计数，避免重复的 `as_u64().unwrap_or(0) as u32` 模式。
+#[inline]
+fn token_u32(value: Option<&serde_json::Value>, key: &str) -> u32 {
+    saturating_u32(
+        value
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+    )
+}
+
 // =============================================================================
 // 模型提供商类型
 // =============================================================================
@@ -1187,17 +1209,17 @@ impl ModelProvider for AnthropicProvider {
                     .to_string(),
             }],
             usage: Usage {
-                prompt_tokens: usage["input_tokens"].as_u64().unwrap_or(0) as u32,
-                completion_tokens: usage["output_tokens"].as_u64().unwrap_or(0) as u32,
-                total_tokens: (usage["input_tokens"].as_u64().unwrap_or(0)
-                    + usage["output_tokens"].as_u64().unwrap_or(0))
-                    as u32,
-                cache_read_input_tokens: usage["cache_read_input_tokens"]
-                    .as_u64()
-                    .unwrap_or(0) as u32,
-                cache_creation_input_tokens: usage["cache_creation_input_tokens"]
-                    .as_u64()
-                    .unwrap_or(0) as u32,
+                prompt_tokens: token_u32(Some(&usage), "input_tokens"),
+                completion_tokens: token_u32(Some(&usage), "output_tokens"),
+                total_tokens: saturating_u32(
+                    usage["input_tokens"].as_u64().unwrap_or(0)
+                        + usage["output_tokens"].as_u64().unwrap_or(0),
+                ),
+                cache_read_input_tokens: token_u32(Some(&usage), "cache_read_input_tokens"),
+                cache_creation_input_tokens: token_u32(
+                    Some(&usage),
+                    "cache_creation_input_tokens",
+                ),
             },
             thinking: thinking_block,
         })
@@ -1348,13 +1370,14 @@ impl AnthropicSseStream {
                     self.message_id = msg["id"].as_str().unwrap_or("").to_string();
                     self.model = msg["model"].as_str().unwrap_or("").to_string();
                     // 提取 input_tokens（Anthropic 在 message_start 中提供）
-                    self.input_tokens = msg["usage"]["input_tokens"].as_u64().unwrap_or(0) as u32;
+                    self.input_tokens =
+                        token_u32(Some(&msg["usage"]), "input_tokens");
                 }
                 // message_start 不产生输出块
                 None
             }
             "content_block_start" => {
-                let index = parsed["index"].as_u64().unwrap_or(0) as u32;
+                let index = saturating_u32(parsed["index"].as_u64().unwrap_or(0));
                 let block_type = parsed["content_block"]["type"].as_str().unwrap_or("");
 
                 match block_type {
@@ -1387,7 +1410,7 @@ impl AnthropicSseStream {
                 }
             }
             "content_block_delta" => {
-                let index = parsed["index"].as_u64().unwrap_or(0) as u32;
+                let index = saturating_u32(parsed["index"].as_u64().unwrap_or(0));
                 let delta_type = parsed["delta"]["type"].as_str().unwrap_or("");
 
                 match delta_type {
@@ -1461,18 +1484,21 @@ impl AnthropicSseStream {
 
                 // 从 message_delta 中提取 usage 信息
                 let usage = if parsed["usage"].is_object() {
-                    let output_tokens = parsed["usage"]["output_tokens"].as_u64().unwrap_or(0) as u32;
+                    let output_tokens =
+                        token_u32(Some(&parsed["usage"]), "output_tokens");
                     let input_tokens = self.input_tokens;
                     Some(Usage {
                         prompt_tokens: input_tokens,
                         completion_tokens: output_tokens,
-                        total_tokens: input_tokens + output_tokens,
-                        cache_read_input_tokens: parsed["usage"]["cache_read_input_tokens"]
-                            .as_u64()
-                            .unwrap_or(0) as u32,
-                        cache_creation_input_tokens: parsed["usage"]["cache_creation_input_tokens"]
-                            .as_u64()
-                            .unwrap_or(0) as u32,
+                        total_tokens: input_tokens.saturating_add(output_tokens),
+                        cache_read_input_tokens: token_u32(
+                            Some(&parsed["usage"]),
+                            "cache_read_input_tokens",
+                        ),
+                        cache_creation_input_tokens: token_u32(
+                            Some(&parsed["usage"]),
+                            "cache_creation_input_tokens",
+                        ),
                     })
                 } else {
                     None
@@ -1940,9 +1966,9 @@ impl ModelProvider for WenxinProvider {
                     .to_string(),
             }],
             usage: Usage {
-                prompt_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0) as u32,
-                completion_tokens: usage["completion_tokens"].as_u64().unwrap_or(0) as u32,
-                total_tokens: usage["total_tokens"].as_u64().unwrap_or(0) as u32,
+                prompt_tokens: token_u32(Some(&usage), "prompt_tokens"),
+                completion_tokens: token_u32(Some(&usage), "completion_tokens"),
+                total_tokens: token_u32(Some(&usage), "total_tokens"),
                 ..Default::default()
             },
             thinking: None,

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "./Toast";
+import { accessibleClick } from "../utils/a11y";
 import {
   FiList,
   FiPlus,
@@ -68,7 +69,7 @@ function TaskNodeItem({
       <div
         className="flex items-center gap-1.5 px-2 py-1 hover:bg-surface-hover cursor-pointer rounded"
         style={{ paddingLeft: `${depth * 16 + 8}px` }}
-        onClick={() => onToggleStatus(node.id)}
+        {...accessibleClick(() => onToggleStatus(node.id))}
       >
         {/* 展开/折叠按钮 */}
         {hasChildren ? (

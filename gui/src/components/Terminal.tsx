@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { FiX, FiPlus, FiTrash2, FiChevronDown } from "react-icons/fi";
 import { useTerminal } from "../hooks/useTerminal";
+import { accessibleClick } from "../utils/a11y";
 
 // 终端标签页
 interface TerminalTab {
@@ -135,7 +136,7 @@ export default function Terminal({ onClose }: TerminalProps) {
         }}
       >
         {/* 标签页 */}
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1" role="tablist" aria-label="终端标签页">
           {tabs.map((tab) => (
             <div
               key={tab.id}
@@ -151,7 +152,8 @@ export default function Terminal({ onClose }: TerminalProps) {
                     : "var(--terminal-toolbar)",
                 color: tab.id === activeTabId ? "var(--terminal-text)" : "var(--terminal-cursor)",
               }}
-              onClick={() => setActiveTabId(tab.id)}
+              aria-selected={tab.id === activeTabId}
+              {...accessibleClick(() => setActiveTabId(tab.id), "tab")}
             >
               <span>{tab.title}</span>
               <button

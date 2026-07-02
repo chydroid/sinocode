@@ -19,6 +19,7 @@ import {
 import { usePlugins } from "../hooks/usePlugins";
 import { ConfirmDialog } from "./ConfirmDialog";
 import type { FrontendPluginInfo, MarketplaceSkillEntry, MarketplaceSource } from "../hooks/usePlugins";
+import { accessibleClick } from "../utils/a11y";
 
 interface PluginManagerProps {
   onClose: () => void;
@@ -445,11 +446,12 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                 {/* 插件条目 */}
                 <div
                   className="px-3 py-2 hover:bg-surface-hover/50 cursor-pointer transition-colors"
-                  onClick={() =>
+                  aria-expanded={expandedPlugin === plugin.name}
+                  {...accessibleClick(() =>
                     setExpandedPlugin(
                       expandedPlugin === plugin.name ? null : plugin.name
                     )
-                  }
+                  )}
                 >
                   <div className="flex items-center gap-2">
                     {/* 展开/折叠图标 */}

@@ -11,6 +11,7 @@
 pub mod error;
 pub mod executor;
 pub mod gitignore;
+mod html_utils;
 pub mod hashline;
 pub mod mcp;
 pub mod mcp_server;

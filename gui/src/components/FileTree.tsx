@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { accessibleClick } from "../utils/a11y";
 import {
   FiFolder,
   FiFile,
@@ -75,16 +76,16 @@ const FileTreeNode = memo(function FileTreeNode({
       <div
         className="flex items-center gap-1 px-2 py-0.5 cursor-pointer hover:bg-surface-hover text-sm select-none"
         style={{ paddingLeft: `${depth * 16 + 8}px` }}
-        onClick={() => {
+        aria-expanded={entry.is_dir ? isExpanded : undefined}
+        {...accessibleClick(() => {
           if (entry.is_dir) {
             onToggleDir(entry.path);
           } else {
-            // 点击文件在编辑器中打开
             window.dispatchEvent(
               new CustomEvent("open-file", { detail: entry.path })
             );
           }
-        }}
+        })}
         onContextMenu={(e) => onContextMenu(e, entry)}
       >
         {entry.is_dir ? (
@@ -156,7 +157,10 @@ export default function FileTree() {
         const entries = await invoke<FileEntry[]>("list_files", { path: rootPath });
         if (!cancelled) setFiles(entries);
       } catch (e) {
-        if (!cancelled) console.error("加载文件列表失败:", e);
+        if (!cancelled) {
+          console.error("加载文件列表失败:", e);
+          toast("error", `加载文件列表失败: ${e}`);
+        }
       }
     })();
     return () => { cancelled = true; };
@@ -168,6 +172,7 @@ export default function FileTree() {
       setFiles(entries);
     } catch (e) {
       console.error("加载文件列表失败:", e);
+      toast("error", `加载文件列表失败: ${e}`);
     }
   };
 

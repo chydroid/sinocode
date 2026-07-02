@@ -350,8 +350,19 @@ fn generate_seatbelt_policy(config: &OsSandboxConfig) -> String {
 }
 
 // =============================================================================
-// Windows: 进程级限制（降级方案）
+// Windows: Job Object 进程隔离
 // =============================================================================
+
+/// Windows HANDLE 的 Send 包装器。
+///
+/// Windows 句柄是进程级资源（非线程亲和），在同一进程内可安全跨线程使用。
+/// 但 `HANDLE` 内部包含裸指针导致默认 `!Send`，这里显式声明 Send 以便其跨越
+/// await 边界（tokio::spawn 要求 Future: Send）。
+#[cfg(target_os = "windows")]
+struct SendHandle(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for SendHandle {}
 
 #[cfg(target_os = "windows")]
 async fn execute_with_process_limits(
@@ -360,24 +371,84 @@ async fn execute_with_process_limits(
     args: &[&str],
     working_dir: &Path,
 ) -> Result<SandboxOutput, OsSandboxError> {
-    // Windows 没有 bubblewrap/sandbox-exec 等工具
-    // 降级为：超时限制
-    // 注意：这不是真正的 OS 级隔离，只是进程级限制
-    info!("Windows 平台使用进程级限制（降级方案）");
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_JOB_TIME,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
 
+    info!("Windows 平台使用 Job Object 进程隔离");
+
+    // 创建 Job Object，将子进程纳入管理。
+    // KILL_ON_JOB_CLOSE 确保：CnCoder 进程崩溃/退出时，所有子进程一并被终止，
+    // 避免出现孤儿进程持续占用资源或继续运行不可信代码。
+    // 使用 SendHandle 包装以使其可跨越 await 边界（见 SendHandle 文档）。
+    let job = SendHandle(
+        unsafe { CreateJobObjectW(None, None) }
+            .map_err(|e| OsSandboxError::ExecutionError(format!("CreateJobObjectW 失败: {}", e)))?,
+    );
+
+    // 配置 Job 限制
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+    if let Some(mem_mb) = config.memory_limit_mb {
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        limits.JobMemoryLimit = (mem_mb as usize) * 1024 * 1024;
+    }
+    if let Some(cpu_secs) = config.cpu_time_limit_secs {
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_TIME;
+        // CPU 时间以 100ns 为单位
+        limits.BasicLimitInformation.PerJobUserTimeLimit =
+            (cpu_secs as i64) * 10_000_000;
+    }
+
+    unsafe {
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    }
+    .map_err(|e| OsSandboxError::ExecutionError(format!("SetInformationJobObject 失败: {}", e)))?;
+
+    // 壁钟超时（区别于 Job 的 CPU 时间限制）
     let timeout = config
         .cpu_time_limit_secs
         .map(|s| std::time::Duration::from_secs(s as u64))
         .unwrap_or(std::time::Duration::from_secs(120));
 
-    let result = tokio::time::timeout(timeout, async {
-        tokio::process::Command::new(command)
-            .args(args)
-            .current_dir(working_dir)
-            .output()
-            .await
-    })
-    .await;
+    // 同步创建子进程并将其加入 Job Object。
+    let child = tokio::process::Command::new(command)
+        .args(args)
+        .current_dir(working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| OsSandboxError::ExecutionError(format!("执行失败: {}", e)))?;
+
+    // 将子进程加入 Job Object。即使此处失败（例如权限不足），
+    // 也不影响命令执行，只是失去 Job 限制保护。
+    if let Some(pid) = child.id() {
+        let handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) };
+        if let Ok(handle) = handle {
+            let _ = unsafe { AssignProcessToJobObject(job.0, handle) };
+            let _ = unsafe { CloseHandle(handle) };
+        }
+    }
+
+    // 仅对子进程的等待使用 timeout；job 句柄不进入该 Future，
+    // 保证 Future 满足 Send 约束。
+    let result = tokio::time::timeout(timeout, child.wait_with_output()).await;
+
+    // 关闭 Job Object 句柄：会杀掉所有仍在 job 中的进程（KILL_ON_JOB_CLOSE）
+    let _ = unsafe { CloseHandle(job.0) };
 
     match result {
         Ok(Ok(output)) => Ok(SandboxOutput {
@@ -386,7 +457,7 @@ async fn execute_with_process_limits(
             exit_code: output.status.code(),
             timed_out: false,
         }),
-        Ok(Err(e)) => Err(OsSandboxError::ExecutionError(format!("执行失败: {}", e))),
+        Ok(Err(e)) => Err(OsSandboxError::ExecutionError(format!("等待失败: {}", e))),
         Err(_) => Ok(SandboxOutput {
             stdout: String::new(),
             stderr: "命令超时".to_string(),
@@ -540,5 +611,29 @@ mod tests {
         )
         .await;
         assert!(result.is_ok());
+    }
+
+    /// Windows Job Object 路径：启用沙箱后命令仍能正常执行并捕获输出。
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn test_execute_with_job_object_windows() {
+        let config = OsSandboxConfig {
+            enabled: true,
+            cpu_time_limit_secs: Some(30),
+            memory_limit_mb: Some(256),
+            ..Default::default()
+        };
+        let result = execute_in_sandbox(
+            &config,
+            "cmd",
+            &["/C", "echo", "jobtest"],
+            Path::new("."),
+        )
+        .await;
+        assert!(result.is_ok(), "Job Object 执行失败: {:?}", result.err());
+        let out = result.unwrap();
+        assert!(out.stdout.contains("jobtest") || out.stderr.contains("jobtest"));
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, Some(0));
     }
 }

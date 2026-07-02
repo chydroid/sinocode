@@ -36,6 +36,15 @@ dirs = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 which = "7"
 
+# Windows 平台：用于 Job Object 进程隔离
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 pretty_assertions = { workspace = true }

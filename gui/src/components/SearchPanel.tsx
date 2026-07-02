@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { FiSearch, FiFile, FiAlignLeft } from "react-icons/fi";
 import { toast } from "./Toast";
+import { accessibleClick } from "../utils/a11y";
 
 interface SearchPanelProps {
   isOpen: boolean;
@@ -213,10 +214,11 @@ export default function SearchPanel({
                   ? "bg-accent/20 text-accent"
                   : "text-text-secondary hover:bg-surface-hover"
               }`}
-              onClick={() => {
+              aria-selected={i === selectedIndex}
+              {...accessibleClick(() => {
                 onOpenFile(result.path);
                 onClose();
-              }}
+              })}
               onMouseEnter={() => setSelectedIndex(i)}
             >
               {result.type === "file" ? (

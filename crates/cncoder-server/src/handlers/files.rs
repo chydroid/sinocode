@@ -65,7 +65,15 @@ fn normalize_path(path: &Path) -> PathBuf {
     components.iter().collect()
 }
 
-/// 验证路径是否在项目根目录内，防止路径遍历攻击
+/// 验证路径是否在项目根目录内，防止路径遍历攻击与符号链接逃逸
+///
+/// 安全策略：
+/// 1. 拒绝绝对路径
+/// 2. 词法规范化后（解析 `.` / `..`）必须在 project_root 下
+/// 3. 若目标路径已存在，使用 `canonicalize` 解析符号链接后再校验，
+///    防止攻击者在 project_root 内创建指向 project_root 外（如 /etc）的 symlink
+///
+/// 注意：canonicalize 在路径不存在时会返回 Err，此时仅保留词法校验结果。
 fn validate_path_within_root(file_path: &str, project_root: &Path) -> Result<PathBuf, ApiError> {
     let path = Path::new(file_path);
     if path.is_absolute() {
@@ -81,6 +89,34 @@ fn validate_path_within_root(file_path: &str, project_root: &Path) -> Result<Pat
             file_path
         )));
     }
+
+    // 符号链接逃逸防护：若路径已存在，解析真实物理路径后再次校验。
+    // canonicalize 会跟随所有符号链接，返回真实路径。
+    if full_path.exists() {
+        match std::fs::canonicalize(&full_path) {
+            Ok(canonical) => {
+                // project_root 自身也需 canonicalize 以保证比较基准一致
+                let canonical_root = std::fs::canonicalize(project_root).unwrap_or_else(|_| {
+                    project_root.to_path_buf()
+                });
+                if !canonical.starts_with(&canonical_root) {
+                    return Err(ApiError::bad_request(format!(
+                        "路径通过符号链接逃逸出项目根目录: {}",
+                        file_path
+                    )));
+                }
+                return Ok(canonical);
+            }
+            Err(e) => {
+                // canonicalize 失败（如权限不足），按安全策略拒绝
+                return Err(ApiError::bad_request(format!(
+                    "无法解析路径（可能是无效的符号链接）: {} ({})",
+                    file_path, e
+                )));
+            }
+        }
+    }
+
     Ok(full_path)
 }
 

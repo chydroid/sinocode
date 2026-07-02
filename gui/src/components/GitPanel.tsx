@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { accessibleClick } from "../utils/a11y";
 import {
   FiX,
   FiGitBranch,
@@ -308,13 +309,14 @@ export default function GitPanel({ onClose }: GitPanelProps) {
               className={`flex items-center gap-2 px-3 py-1 cursor-pointer text-xs hover:bg-surface-hover ${
                 b === branch ? "text-accent font-medium" : "text-text-secondary"
               }`}
-              onClick={() => {
+              aria-selected={b === branch}
+              {...accessibleClick(() => {
                 if (b !== branch) {
                   setConfirmAction({ type: "checkout", branch: b });
                 } else {
                   setShowBranchList(false);
                 }
-              }}
+              })}
             >
               <FiGitBranch className="w-3 h-3" />
               {b}

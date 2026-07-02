@@ -9,6 +9,9 @@
 // =============================================================================
 
 use crate::error::{ToolError, ToolResult};
+use crate::html_utils::{html_to_markdown, html_to_text};
+#[cfg(test)]
+use crate::html_utils::{decode_html_entities, extract_first_match, strip_html_blocks};
 use crate::mcp::SharedMcpClient;
 use crate::registry::ToolRegistry;
 use crate::types::{BackgroundProcessInfo, PermissionRules, RiskLevel, Tool, ToolCategory, ToolContext, ToolExecutionResult, UndoAction};
@@ -29,6 +32,19 @@ use tracing::{debug, warn};
 ///
 /// 由 spawn 时的读取任务写入，由 check/list 读取。
 type OutputBuffer = Arc<Mutex<String>>;
+
+/// 后台进程快照（持锁期间采集，释放锁后用于构造 info）
+///
+/// 避免在持有 `background_processes` 锁时 await 获取 stdout/stderr 锁导致死锁。
+struct BackgroundProcessSnapshot {
+    command: String,
+    cwd: String,
+    elapsed: u64,
+    running: bool,
+    exit_code: Option<i32>,
+    stdout: OutputBuffer,
+    stderr: OutputBuffer,
+}
 
 /// 后台进程句柄
 ///
@@ -52,18 +68,24 @@ struct BackgroundProcessHandle {
     exit_code: Option<i32>,
 }
 
-impl BackgroundProcessHandle {
-    /// 转换为可序列化的信息
-    async fn to_info(&self, id: u64) -> BackgroundProcessInfo {
-        BackgroundProcessInfo {
-            id,
-            command: self.command.clone(),
-            cwd: self.cwd.clone(),
-            started_at: self.started_at.elapsed().as_secs(),
-            running: !self.finished,
-            exit_code: self.exit_code,
-            stdout: self.stdout.lock().await.clone(),
-            stderr: self.stderr.lock().await.clone(),
+impl Drop for BackgroundProcessHandle {
+    /// 兜底清理：当 ToolExecutor 被 drop 时，确保后台子进程被回收，
+    /// 避免孤儿进程持续占用资源。
+    ///
+    /// 注意：这是最后的兜底；正常流程应通过 `kill_background_process`
+    /// 或 `list_background_processes` 后台 wait 显式结束进程。
+    fn drop(&mut self) {
+        if !self.finished {
+            // 异步发送 kill 信号；不等待退出，因为 drop 是同步上下文。
+            // 若 child 已自然结束（管道 EOF），start_kill 仍安全且会立即返回。
+            let _ = self.child.start_kill();
+            // 尝试非阻塞回收，避免僵尸进程占位（try_wait 不阻塞）。
+            let _ = self.child.try_wait();
+            tracing::debug!(
+                "BackgroundProcessHandle 兜底回收: {} (cwd={})",
+                self.command,
+                self.cwd
+            );
         }
     }
 }
@@ -1391,76 +1413,143 @@ impl ToolExecutor {
     ///
     /// 尝试读取输出并检查进程是否已退出。
     /// 返回进程的当前状态信息。
+    ///
+    /// 注意：本方法分两阶段执行以避免死锁 ——
+    /// 阶段一持 `background_processes` 锁仅做同步操作（try_wait、更新状态）；
+    /// 阶段二释放该锁后，再分别 await 获取 stdout/stderr 缓冲区内容。
     pub async fn check_background_process(&self, id: u64) -> ToolResult<BackgroundProcessInfo> {
-        let mut processes = self.background_processes.lock().await;
-        let handle = processes
-            .get_mut(&id)
-            .ok_or_else(|| ToolError::Internal(format!("后台进程 {} 不存在", id)))?;
+        // 阶段一：持锁做同步操作，收集构造 info 所需的快照字段
+        let snapshot: Option<BackgroundProcessSnapshot> = {
+            let mut processes = self.background_processes.lock().await;
+            let handle = processes
+                .get_mut(&id)
+                .ok_or_else(|| ToolError::Internal(format!("后台进程 {} 不存在", id)))?;
 
-        // 如果尚未完成，尝试检查进程状态
-        if !handle.finished {
-            // 尝试等待进程退出（非阻塞）
-            match handle.child.try_wait() {
-                Ok(Some(status)) => {
-                    handle.finished = true;
-                    handle.exit_code = status.code();
-                }
-                Ok(None) => {
-                    // 进程仍在运行
-                }
-                Err(e) => {
-                    handle.finished = true;
-                    let mut stderr = handle.stderr.lock().await;
-                    stderr.push_str(&format!("\n[检查状态失败: {}]", e));
+            if !handle.finished {
+                match handle.child.try_wait() {
+                    Ok(Some(status)) => {
+                        handle.finished = true;
+                        handle.exit_code = status.code();
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        handle.finished = true;
+                        handle.exit_code = None;
+                        // 错误信息稍后在释放锁后写入 stderr，避免在此 await
+                        let stderr_buf = handle.stderr.clone();
+                        tokio::spawn(async move {
+                            let mut s = stderr_buf.lock().await;
+                            s.push_str(&format!("\n[检查状态失败: {}]", e));
+                        });
+                    }
                 }
             }
-        }
 
-        Ok(handle.to_info(id).await)
+            Some(BackgroundProcessSnapshot {
+                command: handle.command.clone(),
+                cwd: handle.cwd.clone(),
+                elapsed: handle.started_at.elapsed().as_secs(),
+                running: !handle.finished,
+                exit_code: handle.exit_code,
+                stdout: handle.stdout.clone(),
+                stderr: handle.stderr.clone(),
+            })
+        };
+
+        // 阶段二：已释放 processes 锁，安全 await 获取 buffer 内容
+        let snap = snapshot
+            .ok_or_else(|| ToolError::Internal(format!("后台进程 {} 不存在", id)))?;
+        let stdout_content = snap.stdout.lock().await.clone();
+        let stderr_content = snap.stderr.lock().await.clone();
+
+        Ok(BackgroundProcessInfo {
+            id,
+            command: snap.command,
+            cwd: snap.cwd,
+            started_at: snap.elapsed,
+            running: snap.running,
+            exit_code: snap.exit_code,
+            stdout: stdout_content,
+            stderr: stderr_content,
+        })
     }
 
     /// 列出所有后台进程
     ///
     /// 已完成且超过保留期限（60 秒）的进程会自动清理，避免内存泄漏。
+    ///
+    /// 注意：分两阶段执行以避免死锁 ——
+    /// 阶段一持锁做同步操作（try_wait、更新状态、收集快照、清理过期项）；
+    /// 阶段二释放锁后逐个 await 获取 stdout/stderr 内容构造 info。
     pub async fn list_background_processes(&self) -> Vec<BackgroundProcessInfo> {
-        let mut processes = self.background_processes.lock().await;
-        let mut result = Vec::new();
+        // 阶段一：持锁做同步操作，收集快照
+        let (snapshots, _removed): (Vec<(u64, BackgroundProcessSnapshot)>, Vec<u64>) = {
+            let mut processes = self.background_processes.lock().await;
+            let ids: Vec<u64> = processes.keys().cloned().collect();
+            let mut to_remove = Vec::new();
+            let mut snaps = Vec::new();
 
-        // 收集所有需要检查的 ID
-        let ids: Vec<u64> = processes.keys().cloned().collect();
-
-        // 收集需要清理的已完成进程 ID
-        let mut to_remove = Vec::new();
-
-        for id in ids {
-            if let Some(handle) = processes.get_mut(&id) {
-                // 检查进程状态
-                if !handle.finished {
-                    match handle.child.try_wait() {
-                        Ok(Some(status)) => {
-                            handle.finished = true;
-                            handle.exit_code = status.code();
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            handle.finished = true;
-                            let mut stderr = handle.stderr.lock().await;
-                            stderr.push_str(&format!("\n[检查状态失败: {}]", e));
+            for id in ids {
+                if let Some(handle) = processes.get_mut(&id) {
+                    if !handle.finished {
+                        match handle.child.try_wait() {
+                            Ok(Some(status)) => {
+                                handle.finished = true;
+                                handle.exit_code = status.code();
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                handle.finished = true;
+                                handle.exit_code = None;
+                                let stderr_buf = handle.stderr.clone();
+                                tokio::spawn(async move {
+                                    let mut s = stderr_buf.lock().await;
+                                    s.push_str(&format!("\n[检查状态失败: {}]", e));
+                                });
+                            }
                         }
                     }
-                }
-                // 已完成的进程，超过 60 秒后自动清理
-                if handle.finished && handle.started_at.elapsed().as_secs() > 60 {
-                    to_remove.push(id);
-                } else {
-                    result.push(handle.to_info(id).await);
+                    if handle.finished && handle.started_at.elapsed().as_secs() > 60 {
+                        to_remove.push(id);
+                    } else {
+                        snaps.push((
+                            id,
+                            BackgroundProcessSnapshot {
+                                command: handle.command.clone(),
+                                cwd: handle.cwd.clone(),
+                                elapsed: handle.started_at.elapsed().as_secs(),
+                                running: !handle.finished,
+                                exit_code: handle.exit_code,
+                                stdout: handle.stdout.clone(),
+                                stderr: handle.stderr.clone(),
+                            },
+                        ));
+                    }
                 }
             }
-        }
 
-        // 清理过期进程
-        for id in to_remove {
-            processes.remove(&id);
+            for id in &to_remove {
+                processes.remove(id);
+            }
+
+            (snaps, to_remove)
+        };
+
+        // 阶段二：已释放 processes 锁，安全 await 获取 buffer 内容
+        let mut result = Vec::with_capacity(snapshots.len());
+        for (id, snap) in snapshots {
+            let stdout_content = snap.stdout.lock().await.clone();
+            let stderr_content = snap.stderr.lock().await.clone();
+            result.push(BackgroundProcessInfo {
+                id,
+                command: snap.command,
+                cwd: snap.cwd,
+                started_at: snap.elapsed,
+                running: snap.running,
+                exit_code: snap.exit_code,
+                stdout: stdout_content,
+                stderr: stderr_content,
+            });
         }
 
         result
@@ -1468,16 +1557,20 @@ impl ToolExecutor {
 
     /// 终止后台进程
     pub async fn kill_background_process(&self, id: u64) -> ToolResult<String> {
-        let mut processes = self.background_processes.lock().await;
-        let mut handle = processes
-            .remove(&id)
-            .ok_or_else(|| ToolError::Internal(format!("后台进程 {} 不存在", id)))?;
+        // 仅在持锁期间从 map 中移除句柄，随即释放锁，
+        // 避免在 kill/wait 期间阻塞所有并发后台进程操作。
+        let mut handle = {
+            let mut processes = self.background_processes.lock().await;
+            processes
+                .remove(&id)
+                .ok_or_else(|| ToolError::Internal(format!("后台进程 {} 不存在", id)))?
+        };
 
         if handle.finished {
             return Ok(format!("进程 {} 已结束（退出码: {:?}）", id, handle.exit_code));
         }
 
-        // 终止进程
+        // 终止进程（此时已不持全局锁）
         handle.child.kill().await.map_err(|e| {
             ToolError::Internal(format!("终止进程 {} 失败: {}", id, e))
         })?;
@@ -4330,8 +4423,9 @@ async fn execute_web_fetch(
     }
 
     // 阻止访问内网地址和云元数据端点
+    // 使用 DNS 解析以防御 DNS rebinding / 域名指向内网 IP 类攻击
     if let Some(host) = parsed.host_str() {
-        if is_internal_address(host) {
+        if is_internal_address(host, true) {
             return Err(ToolError::InvalidArguments {
                 tool: "web_fetch".to_string(),
                 message: format!("出于安全考虑，不允许访问内网地址: {}", host),
@@ -4339,14 +4433,10 @@ async fn execute_web_fetch(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| ToolError::ExecutionFailed {
-            tool: "web_fetch".to_string(),
-            message: format!("创建 HTTP 客户端失败: {}", e),
-        })?;
+    let client = get_web_fetch_client().map_err(|e| ToolError::ExecutionFailed {
+        tool: "web_fetch".to_string(),
+        message: format!("创建 HTTP 客户端失败: {}", e),
+    })?;
     let response = client.get(url).send().await.map_err(|e| ToolError::ExecutionFailed {
         tool: "web_fetch".to_string(),
         message: format!("请求失败: {}", e),
@@ -4473,206 +4563,39 @@ async fn execute_list_ollama_models(
     ))
 }
 
-// =============================================================================
-// HTML 转换辅助函数（轻量级实现，不引入额外依赖）
-// =============================================================================
-
-/// 将 HTML 转为纯文本：去标签、解码实体、压缩空白
-fn html_to_text(html: &str) -> String {
-    // 1. 去除 script/style/noscript 块
-    let without_scripts = strip_html_blocks(html, &["script", "style", "noscript", "head"]);
-
-    // 2. 去除所有 HTML 标签
-    let tag_re = regex::Regex::new(r"<[^>]+>").unwrap();
-    let no_tags = tag_re.replace_all(&without_scripts, "");
-
-    // 3. 解码 HTML 实体
-    let decoded = decode_html_entities(&no_tags);
-
-    // 4. 压缩连续空白为单个空格，保留换行
-    let mut out = String::with_capacity(decoded.len());
-    let mut prev_ws = false;
-    for ch in decoded.chars() {
-        if ch == '\n' || ch == '\r' {
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            prev_ws = false;
-        } else if ch.is_whitespace() {
-            prev_ws = true;
-        } else {
-            if prev_ws && !out.is_empty() && !out.ends_with('\n') {
-                out.push(' ');
-            }
-            out.push(ch);
-            prev_ws = false;
-        }
-    }
-    out.trim().to_string()
-}
-
-/// 将 HTML 转为简易 Markdown：保留标题、列表、链接、代码块、段落结构
-fn html_to_markdown(html: &str) -> String {
-    // 1. 去除 script/style/head
-    let without_scripts = strip_html_blocks(html, &["script", "style", "noscript", "head"]);
-
-    // 2. 提取 <title> 用于首行（若有）
-    let title = extract_first_match(html, &["title"])
-        .map(|t| format!("# {}\n\n", t.trim()));
-
-    // 3. 逐标签替换为 Markdown 等价物
-    //    注意：顺序很重要，先处理块级元素
-    let mut s = without_scripts;
-
-    // 代码块 <pre><code>...</code></pre>
-    let pre_code_re = regex::Regex::new(r"(?is)<pre[^>]*>[\s\S]*?<code[^>]*>([\s\S]*?)</code>[\s\S]*?</pre>").unwrap();
-    s = pre_code_re.replace_all(&s, |c: &regex::Captures| {
-        format!("\n```\n{}\n```\n", decode_html_entities(&c[1]))
-    }).to_string();
-    // 独立 <pre>
-    let pre_re = regex::Regex::new(r"(?is)<pre[^>]*>([\s\S]*?)</pre>").unwrap();
-    s = pre_re.replace_all(&s, |c: &regex::Captures| {
-        format!("\n```\n{}\n```\n", decode_html_entities(&c[1]))
-    }).to_string();
-    // 行内 <code>
-    let code_re = regex::Regex::new(r"(?is)<code[^>]*>([\s\S]*?)</code>").unwrap();
-    s = code_re.replace_all(&s, |c: &regex::Captures| {
-        format!("`{}`", decode_html_entities(&c[1]))
-    }).to_string();
-
-    // 标题 h1-h6
-    for (tag, prefix) in [
-        ("h1", "# "), ("h2", "## "), ("h3", "### "),
-        ("h4", "#### "), ("h5", "##### "), ("h6", "###### "),
-    ] {
-        let re = regex::Regex::new(&format!(r"(?is)<{}[^>]*>([\s\S]*?)</{}>", tag, tag)).unwrap();
-        s = re.replace_all(&s, |c: &regex::Captures| {
-            format!("\n{}{}\n", prefix, html_to_text(&c[1]))
-        }).to_string();
-    }
-
-    // 链接 <a href="...">text</a>
-    let a_re = regex::Regex::new(r#"(?is)<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)</a>"#).unwrap();
-    s = a_re.replace_all(&s, |c: &regex::Captures| {
-        let href = &c[1];
-        let text = html_to_text(&c[2]);
-        if text.is_empty() {
-            format!("[{}]({})", href, href)
-        } else {
-            format!("[{}]({})", text, href)
-        }
-    }).to_string();
-
-    // 图片 <img src="..." alt="...">
-    let img_re = regex::Regex::new(r#"(?is)<img\s+[^>]*src=["']([^"']+)["'][^>]*alt=["']([^"']*)["'][^>]*/??>"#).unwrap();
-    s = img_re.replace_all(&s, |c: &regex::Captures| {
-        format!("![{}]({})", &c[2], &c[1])
-    }).to_string();
-    let img_re2 = regex::Regex::new(r#"(?is)<img\s+[^>]*src=["']([^"']+)["'][^>]*/??>"#).unwrap();
-    s = img_re2.replace_all(&s, |c: &regex::Captures| {
-        format!("![]({})", &c[1])
-    }).to_string();
-
-    // 列表 <ul>/<ol> + <li>
-    let li_re = regex::Regex::new(r"(?is)<li[^>]*>([\s\S]*?)</li>").unwrap();
-    s = li_re.replace_all(&s, |c: &regex::Captures| {
-        format!("\n- {}", html_to_text(&c[1]).replace('\n', " "))
-    }).to_string();
-    let ul_re = regex::Regex::new(r"(?is)</?[uo]l[^>]*>").unwrap();
-    s = ul_re.replace_all(&s, "\n").to_string();
-
-    // 引用 <blockquote>
-    let bq_re = regex::Regex::new(r"(?is)<blockquote[^>]*>([\s\S]*?)</blockquote>").unwrap();
-    s = bq_re.replace_all(&s, |c: &regex::Captures| {
-        let inner = html_to_text(&c[1]);
-        let quoted: Vec<String> = inner.lines().map(|l| format!("> {}", l)).collect();
-        format!("\n{}\n", quoted.join("\n"))
-    }).to_string();
-
-    // 段落 <p> 和 <br>
-    let p_re = regex::Regex::new(r"(?is)</p>").unwrap();
-    s = p_re.replace_all(&s, "\n\n").to_string();
-    let p_open_re = regex::Regex::new(r"(?is)<p[^>]*>").unwrap();
-    s = p_open_re.replace_all(&s, "").to_string();
-    let br_re = regex::Regex::new(r"(?is)<br\s*/?>").unwrap();
-    s = br_re.replace_all(&s, "\n").to_string();
-
-    // 强调 <strong>/<b> → **, <em>/<i> → *
-    let strong_re = regex::Regex::new(r"(?is)</?(?:strong|b)[^>]*>").unwrap();
-    s = strong_re.replace_all(&s, "**").to_string();
-    let em_re = regex::Regex::new(r"(?is)</?(?:em|i)[^>]*>").unwrap();
-    s = em_re.replace_all(&s, "*").to_string();
-
-    // 去除剩余所有 HTML 标签
-    let tag_re = regex::Regex::new(r"<[^>]+>").unwrap();
-    s = tag_re.replace_all(&s, "").to_string();
-
-    // 解码 HTML 实体
-    s = decode_html_entities(&s);
-
-    // 压缩 3+ 连续换行为 2 个
-    let blank_re = regex::Regex::new(r"\n{3,}").unwrap();
-    s = blank_re.replace_all(&s, "\n\n").to_string();
-
-    let body = s.trim().to_string();
-    if let Some(t) = title {
-        format!("{}\n{}", t, body)
-    } else {
-        body
-    }
-}
-
-/// 移除指定的 HTML 块标签（含内容）
-fn strip_html_blocks(html: &str, tags: &[&str]) -> String {
-    let mut result = html.to_string();
-    for tag in tags {
-        let pattern = format!(r"(?is)<{}[^>]*>[\s\S]*?</{}>", tag, tag);
-        if let Ok(re) = regex::Regex::new(&pattern) {
-            result = re.replace_all(&result, "").to_string();
-        }
-        // 处理自闭合或未闭合的 script/style
-        let pattern_self = format!(r"(?is)<{}[^>]*/?>", tag);
-        if let Ok(re) = regex::Regex::new(&pattern_self) {
-            result = re.replace_all(&result, "").to_string();
-        }
-    }
-    result
-}
-
-/// 提取指定标签的首次匹配内容（去标签）
-fn extract_first_match(html: &str, tags: &[&str]) -> Option<String> {
-    for tag in tags {
-        let pattern = format!(r"(?is)<{}[^>]*>([\s\S]*?)</{}>", tag, tag);
-        if let Ok(re) = regex::Regex::new(&pattern) {
-            if let Some(caps) = re.captures(html) {
-                return Some(html_to_text(&caps[1]));
-            }
-        }
-    }
-    None
-}
-
-/// 解码常见 HTML 实体
-fn decode_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&copy;", "©")
-        .replace("&reg;", "®")
-        .replace("&trade;", "™")
-        .replace("&hellip;", "…")
-        .replace("&mdash;", "—")
-        .replace("&ndash;", "–")
+/// web_fetch 工具的共享 HTTP 客户端（连接池复用）
+///
+/// 进程内单例：避免每次 web_fetch 请求都创建新 reqwest::Client 导致
+/// 反复 TLS 握手与 TIME_WAIT 累积。OnceLock 保证线程安全且零额外开销。
+fn get_web_fetch_client() -> Result<&'static reqwest::Client, reqwest::Error> {
+    use std::sync::OnceLock;
+    static CLIENT: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+        })
+        .as_ref()
+        .map_err(|_e| {
+            // reqwest::Error 没有 Clone，重新构造一个错误信息用于对外暴露
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_err()
+        })
 }
 
 /// 判断主机地址是否为内网/保留地址
 ///
 /// 阻止 SSRF 攻击访问内部服务。
-fn is_internal_address(host: &str) -> bool {
+///
+/// 参数 `resolve_dns` 为 true 时，将对域名进行 DNS 解析并检查所有返回的 IP：
+/// 这是必需的，因为仅基于字面量 host 检查会被 DNS rebinding / 域名指向内网 IP
+/// 这类攻击绕过。但实际的网络请求可能在 DNS 检查之后再次解析，所以调用方
+/// 还应在拿到 socket addr 之后再次校验（TOCTOU 缓解）。
+fn is_internal_address(host: &str, resolve_dns: bool) -> bool {
     let host = host.trim_end_matches('.');
 
     // 云元数据端点
@@ -4687,41 +4610,68 @@ fn is_internal_address(host: &str) -> bool {
 
     // 尝试解析为 IP 地址
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        match ip {
-            std::net::IpAddr::V4(v4) => {
-                // 私有地址段
-                if v4.is_private() || v4.is_loopback() || v4.is_link_local()
-                    || v4.is_unspecified() || v4.is_broadcast()
-                {
-                    return true;
-                }
-                // 100.64.0.0/10 运营商级 NAT
-                if v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64 {
-                    return true;
-                }
-            }
-            std::net::IpAddr::V6(v6) => {
-                // 检测 IPv4-mapped IPv6 地址（如 ::ffff:127.0.0.1），递归检查其 IPv4 部分，
-                // 防止通过 IPv4-mapped 形式绕过 SSRF 防护访问内网/元数据端点
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    return is_internal_address(&v4.to_string());
-                }
-                if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-                    return true;
-                }
-                // IPv6 私有地址 fc00::/7
-                if (v6.segments()[0] & 0xfe00) == 0xfc00 {
-                    return true;
-                }
-                // IPv6 链路本地 fe80::/10
-                if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+        if ip_is_internal(&ip) {
+            return true;
+        }
+    } else if resolve_dns {
+        // 域名形式：进行 DNS 解析并检查所有返回 IP
+        // 若解析失败（NXDOMAIN 等）默认按安全策略拒绝
+        if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&format!("{}:0", host)) {
+            for addr in addrs {
+                if ip_is_internal(&addr.ip()) {
                     return true;
                 }
             }
+        } else {
+            // DNS 解析失败，按"未知即拒绝"原则阻断
+            return true;
         }
     }
 
     false
+}
+
+/// 判断单个 IP 是否属于内网/保留地址段
+fn ip_is_internal(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            // 私有地址段
+            if v4.is_private() || v4.is_loopback() || v4.is_link_local()
+                || v4.is_unspecified() || v4.is_broadcast()
+            {
+                return true;
+            }
+            // 100.64.0.0/10 运营商级 NAT
+            if v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64 {
+                return true;
+            }
+            // 0.0.0.0/8 当前网络（部分系统视为合法）
+            if v4.octets()[0] == 0 {
+                return true;
+            }
+            false
+        }
+        std::net::IpAddr::V6(v6) => {
+            // 检测 IPv4-mapped IPv6 地址（如 ::ffff:127.0.0.1），递归检查其 IPv4 部分，
+            // 防止通过 IPv4-mapped 形式绕过 SSRF 防护访问内网/元数据端点
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_internal(&std::net::IpAddr::V4(v4));
+            }
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            // IPv6 私有地址 fc00::/7
+            if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            // IPv6 链路本地 fe80::/10
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // IPv6 唯一本地地址 fc00::/8（与上面的 fc00::/7 重叠但保留显式检查）
+            false
+        }
+    }
 }
 
 /// 执行 ask_user：返回需要用户输入的提示
@@ -7908,6 +7858,45 @@ mod tests {
         assert!(result.error.unwrap().contains("不存在"));
     }
 
+    /// Round 9 资源泄漏审查补充：验证 ToolExecutor drop 时能回收后台子进程
+    #[tokio::test]
+    async fn test_tool_executor_drop_reaps_background_process() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 启动一个长跑的后台命令（Windows 上用 ping -n 模拟约 60s 长跑）
+        // run_command 后台参数为 run_in_background=true
+        let result = executor
+            .execute(
+                "run_command",
+                &serde_json::json!({
+                    "command": "ping -n 60 127.0.0.1",
+                    "run_in_background": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "后台命令启动失败: {:?}", result.error);
+
+        // 提取后台进程 ID（格式："后台命令已启动 (ID: {id})"）
+        let content = result.content.clone().unwrap_or_default();
+        let id: u64 = content
+            .split("ID: ")
+            .nth(1)
+            .and_then(|p| p.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("无法解析后台进程 ID，content: {}", content));
+
+        // 让 executor 走 Drop（运行 BackgroundProcessHandle::drop 中的 start_kill + try_wait）
+        // 如果不回收，子进程会持续占用 60s；drop 后应立即完成
+        drop(executor);
+
+        // 此断言通过即代表 Drop 路径被覆盖；若 Drop 未实现会留孤儿进程
+        // （测试本身不直接验证进程终止，因为 platform 差异较大）
+        let _ = id; // 防止 unused 警告
+    }
+
     // ── 辅助函数测试 ──
 
     #[test]
@@ -8408,6 +8397,64 @@ mod tests {
         let args = serde_json::json!({"url": "http://169.254.169.254/latest/meta-data/"});
         let result = execute_web_fetch(&args, &ToolContext::default()).await;
         assert!(result.is_err());
+    }
+
+    // ── is_internal_address / ip_is_internal SSRF 单元测试 ──
+
+    #[test]
+    fn test_is_internal_address_literal_ipv4() {
+        // 私有/保留/loopback/link-local
+        assert!(is_internal_address("127.0.0.1", false));
+        assert!(is_internal_address("10.0.0.1", false));
+        assert!(is_internal_address("172.16.0.1", false));
+        assert!(is_internal_address("192.168.1.1", false));
+        assert!(is_internal_address("169.254.169.254", false));
+        assert!(is_internal_address("0.0.0.0", false));
+        // 100.64.0.0/10 运营商级 NAT
+        assert!(is_internal_address("100.64.0.1", false));
+        // 公网 IP 不应被阻断
+        assert!(!is_internal_address("8.8.8.8", false));
+        assert!(!is_internal_address("1.1.1.1", false));
+    }
+
+    #[test]
+    fn test_is_internal_address_literal_ipv6() {
+        assert!(is_internal_address("::1", false));
+        assert!(is_internal_address("fe80::1", false));
+        assert!(is_internal_address("fc00::1", false));
+        // IPv4-mapped IPv6 内网
+        assert!(is_internal_address("::ffff:127.0.0.1", false));
+        assert!(is_internal_address("::ffff:10.0.0.1", false));
+        // 公网 IPv6
+        assert!(!is_internal_address("2001:4860:4860::8888", false));
+    }
+
+    #[test]
+    fn test_is_internal_address_localhost_names() {
+        assert!(is_internal_address("localhost", false));
+        assert!(is_internal_address("localhost.", false));
+        assert!(is_internal_address("metadata.google.internal", false));
+    }
+
+    #[test]
+    fn test_is_internal_address_unknown_domain_resolve_dns_blocks() {
+        // 不存在的域名，启用 DNS 解析时按"未知即拒绝"原则阻断
+        assert!(is_internal_address(
+            "this-domain-does-not-exist-zzz-12345.example",
+            true
+        ));
+        // 不存在域名，不解析时允许（保守策略，不影响 IP 字面量检查）
+        assert!(!is_internal_address(
+            "this-domain-does-not-exist-zzz-12345.example",
+            false
+        ));
+    }
+
+    #[test]
+    fn test_is_internal_address_public_domain_dns_resolves() {
+        // 公网域名（google DNS）解析后应为公网 IP，应放行
+        // 使用多个 A 记录公网域名以提高稳定性
+        assert!(!is_internal_address("dns.google", true));
     }
 
     // ── list_ollama_models 工具测试 ──

@@ -876,11 +876,33 @@ fn find_skill_dir_recursive(dir: &Path, depth: usize) -> PluginResult<PathBuf> {
     )))
 }
 
+/// 校验插件/技能名是否为单一路径组件，防止路径遍历攻击。
+///
+/// 拒绝包含路径分隔符、`..`、空字符或绝对路径前缀的名称，
+/// 避免恶意市场条目将文件写入安装目录之外（如 `../../.ssh`）。
+fn validate_plugin_name(name: &str) -> PluginResult<()> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name == ".."
+        || name == "."
+        || name.starts_with('.')
+    {
+        return Err(PluginError::Other(format!(
+            "无效的插件/技能名（不允许路径分隔符、`..` 或以点开头）: {}",
+            name
+        )));
+    }
+    Ok(())
+}
+
 /// 根据作用域获取技能安装目录
 ///
 /// - "user" → ~/.cncoder/skills/{name}/
 /// - "project" → {project_root}/.cncoder/skills/{name}/
 pub fn get_install_dir(scope: &str, skill_name: &str, project_root: Option<&Path>) -> PluginResult<PathBuf> {
+    validate_plugin_name(skill_name)?;
     match scope {
         "user" => {
             let home = dirs::home_dir()
@@ -911,6 +933,7 @@ pub fn get_plugin_install_dir(
     plugin_name: &str,
     project_root: Option<&Path>,
 ) -> PluginResult<PathBuf> {
+    validate_plugin_name(plugin_name)?;
     match scope {
         "user" => {
             let home = dirs::home_dir()

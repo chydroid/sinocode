@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import Editor, { DiffEditor, OnMount, Monaco } from "@monaco-editor/react";
+import type { editor } from "monaco-editor";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo } from "react-icons/fi";
@@ -7,6 +8,7 @@ import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { useInlineCompletion } from "../hooks/useInlineCompletion";
 import { useTheme } from "../hooks/useTheme";
+import { accessibleClick } from "../utils/a11y";
 
 // 打开的标签页
 interface Tab {
@@ -110,8 +112,7 @@ export default function EditorPanel() {
       providerRef.current =
         monacoInstance.languages.registerInlineCompletionsProvider(language, {
           provideInlineCompletions: async (
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            model: any,
+            model: editor.ITextModel,
             position: { lineNumber: number; column: number },
             context: { triggerKind: number },
             token: { isCancellationRequested: boolean }
@@ -193,6 +194,7 @@ export default function EditorPanel() {
         setActiveTab(path);
       } catch (err) {
         console.error("打开文件失败:", err);
+        toast("error", `打开文件失败: ${err}`);
       }
     };
 
@@ -270,6 +272,7 @@ export default function EditorPanel() {
                   setActiveTab(pending.filePath);
                 } catch (e) {
                   console.error("读取修改后文件失败:", e);
+                  toast("error", `读取修改后文件失败: ${e}`);
                 }
               }
             }
@@ -413,6 +416,7 @@ export default function EditorPanel() {
           await invoke("write_file", { path: tab.path, content: tab.content });
         } catch (err) {
           console.error("保存文件失败:", err);
+          toast("error", `保存文件失败: ${err}`);
         }
       }
     },
@@ -445,6 +449,7 @@ export default function EditorPanel() {
         );
       } catch (err) {
         console.error("恢复文件失败:", err);
+        toast("error", `恢复文件失败: ${err}`);
       }
     },
     []
@@ -493,7 +498,11 @@ export default function EditorPanel() {
   return (
     <div className="flex flex-col h-full">
       {/* 标签栏 */}
-      <div className="flex items-center bg-surface-secondary border-b border-border overflow-x-auto">
+      <div
+        className="flex items-center bg-surface-secondary border-b border-border overflow-x-auto"
+        role="tablist"
+        aria-label="打开的文件标签页"
+      >
         {tabs.map((tab) => {
           const isActive = tab.path === activeTab;
           const isModified = tab.content !== tab.originalContent;
@@ -505,7 +514,8 @@ export default function EditorPanel() {
                   ? "bg-surface text-text border-t-2 border-t-accent"
                   : "bg-surface-secondary text-text-tertiary hover:bg-surface-hover"
               }`}
-              onClick={() => setActiveTab(tab.path)}
+              aria-selected={isActive}
+              {...accessibleClick(() => setActiveTab(tab.path), "tab")}
             >
               <span className="truncate max-w-[120px]">{tab.name}</span>
               {tab.isDiffMode && (
