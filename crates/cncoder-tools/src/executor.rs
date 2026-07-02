@@ -13,6 +13,7 @@ use crate::html_utils::{html_to_markdown, html_to_text};
 #[cfg(test)]
 use crate::html_utils::{decode_html_entities, extract_first_match, strip_html_blocks};
 use crate::mcp::SharedMcpClient;
+use crate::process_tree::spawn_with_process_tree;
 use crate::registry::ToolRegistry;
 use crate::types::{BackgroundProcessInfo, PermissionRules, RiskLevel, Tool, ToolCategory, ToolContext, ToolExecutionResult, UndoAction};
 use jsonschema::JSONSchema;
@@ -3724,7 +3725,18 @@ async fn execute_run_command(
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
 
-    let timeout_ms = get_optional_u64_arg(args, "timeout_ms").unwrap_or(context.timeout_ms);
+    // 命令执行超时：
+    // 1. 优先使用本次调用传入的 timeout_ms（毫秒）
+    // 2. 其次使用上下文中的 command_timeout_secs（秒）
+    // 3. 最后回退到上下文默认 timeout_ms（毫秒）
+    let explicit_timeout_ms = get_optional_u64_arg(args, "timeout_ms");
+    let effective_timeout = match explicit_timeout_ms {
+        Some(ms) => std::time::Duration::from_millis(ms),
+        None if context.command_timeout_secs > 0 => {
+            std::time::Duration::from_secs(context.command_timeout_secs)
+        }
+        None => std::time::Duration::from_millis(context.timeout_ms),
+    };
 
     // 是否启用流式输出（默认 true，且需要 output_callback 可用）
     let stream_output = args
@@ -3779,12 +3791,8 @@ async fn execute_run_command(
     }
 
     // 常规执行（无 OS 沙箱）
-    // 优先使用沙箱配置的命令超时
-    let effective_timeout = if context.command_timeout_secs > 0 {
-        std::time::Duration::from_secs(context.command_timeout_secs)
-    } else {
-        std::time::Duration::from_millis(timeout_ms)
-    };
+    // 使用进程树隔离执行命令，Windows 通过 Job Object 保证超时后
+    // 整个进程树（包括 cmd /C 派生的孙子进程）被可靠回收。
 
     // 根据操作系统选择 shell
     let (shell, shell_arg) = if cfg!(target_os = "windows") {
@@ -3798,28 +3806,24 @@ async fn execute_run_command(
         return execute_run_command_streaming(command, &cwd, effective_timeout, shell, shell_arg, context).await;
     }
 
-    // 非流式模式：使用原来的 cmd.output() 等待全部输出
-    let mut cmd = tokio::process::Command::new(shell);
-    cmd.arg(shell_arg)
-        .arg(command)
-        .current_dir(&cwd)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-
-    // 执行命令，带超时控制
-    let output = tokio::time::timeout(
-        effective_timeout,
-        cmd.output(),
-    )
-    .await
-    .map_err(|_| ToolError::TimeoutError(format!(
-        "命令执行超时 ({:?}): {}", effective_timeout, command
-    )))?
-    .map_err(|e| ToolError::ExecutionFailed {
-        tool: "run_command".to_string(),
-        message: format!("执行命令失败: {}", e),
-    })?;
+    // 非流式模式：使用进程树隔离执行命令，Windows 通过 Job Object 保证超时后
+    // 整个进程树（包括 cmd /C 派生的孙子进程）被可靠回收。
+    let output =
+        crate::process_tree::run_command_with_process_tree(shell, &[shell_arg, command], &cwd, effective_timeout)
+            .await
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    ToolError::TimeoutError(format!(
+                        "命令执行超时 ({:?}): {}",
+                        effective_timeout, command
+                    ))
+                } else {
+                    ToolError::ExecutionFailed {
+                        tool: "run_command".to_string(),
+                        message: format!("执行命令失败: {}", e),
+                    }
+                }
+            })?;
 
     let stdout = truncate_output_smart(&String::from_utf8_lossy(&output.stdout), 50000);
     let stderr = truncate_output_smart(&String::from_utf8_lossy(&output.stderr), 10000);
@@ -3855,21 +3859,19 @@ async fn execute_run_command_streaming(
     cmd.arg(shell_arg)
         .arg(command)
         .current_dir(cwd)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    // 启动进程
-    let mut child = cmd.spawn().map_err(|e| ToolError::ExecutionFailed {
+    // 启动进程并纳入进程树隔离
+    let mut child = spawn_with_process_tree(&mut cmd).map_err(|e| ToolError::ExecutionFailed {
         tool: "run_command".to_string(),
         message: format!("启动命令失败: {}", e),
     })?;
 
-    let stdout = child.stdout.take().ok_or_else(|| ToolError::ExecutionFailed {
+    let stdout = child.stdout().ok_or_else(|| ToolError::ExecutionFailed {
         tool: "run_command".to_string(),
         message: "无法获取 stdout 管道".to_string(),
     })?;
-    let stderr = child.stderr.take().ok_or_else(|| ToolError::ExecutionFailed {
+    let stderr = child.stderr().ok_or_else(|| ToolError::ExecutionFailed {
         tool: "run_command".to_string(),
         message: "无法获取 stderr 管道".to_string(),
     })?;

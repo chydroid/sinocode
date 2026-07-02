@@ -88,29 +88,57 @@ fn test_default_timeout_ms() {
     );
 }
 
-/// 验证 command_timeout_secs 优先于 timeout_ms
+/// 验证无显式 per-call 超时时，command_timeout_secs 优先于 timeout_ms
 ///
-/// 在 executor 中，如果 command_timeout_secs > 0，则使用它作为超时时间，
-/// 否则使用 timeout_ms。
+/// 当本次调用没有传入 timeout_ms 参数时，若 context.command_timeout_secs > 0，
+/// 则使用它作为超时时间；否则回退到 context.timeout_ms。
 #[test]
-fn test_command_timeout_secs_priority() {
+fn test_command_timeout_secs_priority_when_no_explicit_timeout_ms() {
     let context = ToolContext {
         command_timeout_secs: 60,
         timeout_ms: 5000,
         ..Default::default()
     };
 
-    // 模拟 executor 中的超时选择逻辑
-    let effective_timeout = if context.command_timeout_secs > 0 {
-        std::time::Duration::from_secs(context.command_timeout_secs)
-    } else {
-        std::time::Duration::from_millis(context.timeout_ms)
+    // 模拟 executor 中的超时选择逻辑：无显式 timeout_ms 时使用 command_timeout_secs
+    let explicit_timeout_ms: Option<u64> = None;
+    let effective_timeout = match explicit_timeout_ms {
+        Some(ms) => std::time::Duration::from_millis(ms),
+        None if context.command_timeout_secs > 0 => {
+            std::time::Duration::from_secs(context.command_timeout_secs)
+        }
+        None => std::time::Duration::from_millis(context.timeout_ms),
     };
 
     assert_eq!(
         effective_timeout,
         std::time::Duration::from_secs(60),
-        "command_timeout_secs > 0 时应优先使用它"
+        "无显式 timeout_ms 时，command_timeout_secs > 0 应优先使用它"
+    );
+}
+
+/// 验证显式传入的 timeout_ms 优先于 command_timeout_secs
+#[test]
+fn test_explicit_timeout_ms_priority_over_command_timeout_secs() {
+    let context = ToolContext {
+        command_timeout_secs: 120,
+        timeout_ms: 30_000,
+        ..Default::default()
+    };
+
+    let explicit_timeout_ms: Option<u64> = Some(200);
+    let effective_timeout = match explicit_timeout_ms {
+        Some(ms) => std::time::Duration::from_millis(ms),
+        None if context.command_timeout_secs > 0 => {
+            std::time::Duration::from_secs(context.command_timeout_secs)
+        }
+        None => std::time::Duration::from_millis(context.timeout_ms),
+    };
+
+    assert_eq!(
+        effective_timeout,
+        std::time::Duration::from_millis(200),
+        "显式传入的 timeout_ms 应优先于 command_timeout_secs"
     );
 }
 

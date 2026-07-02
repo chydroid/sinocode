@@ -59,6 +59,14 @@ chrono = { workspace = true }
 cncoder-sandbox = { workspace = true }
 cncoder-models = { workspace = true }
 
+# Windows 平台：Job Object 进程树隔离，确保超时可靠终止所有子进程
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 pretty_assertions = { workspace = true }

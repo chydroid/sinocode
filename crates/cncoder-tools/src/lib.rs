@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod mcp_server;
 pub mod partition;
 pub mod patch;
+pub mod process_tree;
 pub mod registry;
 pub mod repo_map;
 pub mod tool_search;

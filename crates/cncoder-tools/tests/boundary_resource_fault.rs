@@ -22,12 +22,9 @@ fn ctx_in(dir: &std::path::Path) -> ToolContext {
 
 /// TC-9.1: run_command 超时应被优雅截断，不 panic
 ///
-/// 注：在 Windows 上，cmd /C 会派生孙子进程（如 powershell/sleep），
-/// 当前实现仅依赖 `kill_on_drop` 终止 cmd.exe，无法保证整个进程树被回收，
-/// 因此该测试在 Windows 上可能不稳定。与 executor.rs 中的 test_run_command_timeout
-/// 保持一致，标记为 ignore，留待未来通过 Job Object 进程树隔离统一修复。
-#[tokio::test]
-#[ignore = "Windows 进程树超时回收不稳定，需 Job Object 统一修复"]
+/// Windows 上通过 Job Object 进程树隔离确保 cmd /C 派生的孙子进程（如 powershell）
+/// 在超时时一并被回收，不会变成孤儿进程持续运行。
+#[tokio::test(flavor = "multi_thread")]
 async fn boundary_run_command_timeout() {
     let tmp = tempdir().unwrap();
     let executor = ToolExecutor::new(
