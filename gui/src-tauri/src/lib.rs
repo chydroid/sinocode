@@ -21,7 +21,7 @@ use cncoder_core::checkpoint::CheckpointManager;
 use cncoder_core::config::CnCoderConfig;
 use cncoder_core::convert::tool_to_definition;
 use cncoder_core::persistent_memory::{MemoryCategory, MemoryEntry, PersistentMemoryStore};
-use cncoder_core::session_store::SessionStore;
+use cncoder_core::session_store::{SessionData, SessionStore};
 use cncoder_core::slash_commands::{build_prompt as build_slash_prompt, SlashCommand};
 use cncoder_core::subagent::SubagentManager;
 use cncoder_core::task_tree::{TaskNode, TaskPriority, TaskStatus, TaskTree};
@@ -2228,6 +2228,33 @@ async fn list_sessions(
         .collect())
 }
 
+/// 将 SessionData 的 messages 映射为前端 SessionMessage JSON 数组。
+///
+/// 补齐前端 `SessionMessage` 类型声明的 timestamp/model/tokensUsed 字段。
+/// ChatMessage 无原生 timestamp/model/tokens_used，故从 SessionData 派生：
+/// - timestamp: 使用 data.updated_at（会话最后更新时间，所有消息共享）
+/// - model: 使用 data.model（会话最近一次推理使用的模型）
+/// - tokensUsed: null（无 per-message token 统计，前端按需后续计算）
+fn map_session_messages(data: &SessionData) -> Vec<serde_json::Value> {
+    let timestamp = data.updated_at.to_rfc3339();
+    let model = data.model.clone();
+    data.messages
+        .iter()
+        .map(|msg| {
+            serde_json::json!({
+                "role": msg.role,
+                "content": msg.content,
+                "toolCalls": msg.tool_calls,
+                "toolCallId": msg.tool_call_id,
+                "name": msg.name,
+                "timestamp": timestamp,
+                "model": model,
+                "tokensUsed": serde_json::Value::Null,
+            })
+        })
+        .collect()
+}
+
 /// 获取会话详情
 #[tauri::command]
 async fn get_session(
@@ -2240,20 +2267,8 @@ async fn get_session(
         .await
         .map_err(|e| e.to_string())?;
 
-    // 转换为前端友好的 camelCase 格式
-    let messages: Vec<serde_json::Value> = data
-        .messages
-        .iter()
-        .map(|msg| {
-            serde_json::json!({
-                "role": msg.role,
-                "content": msg.content,
-                "toolCalls": msg.tool_calls,
-                "toolCallId": msg.tool_call_id,
-                "name": msg.name,
-            })
-        })
-        .collect();
+    // 转换为前端友好的 camelCase 格式（含 timestamp/model/tokensUsed 补齐）
+    let messages = map_session_messages(&data);
 
     // 转换事件为前端格式
     let events = data.events.as_ref().map(|evs| {
@@ -4371,4 +4386,156 @@ pub fn run() {
             eprintln!("启动 Tauri 应用失败: {}", e);
             std::process::exit(1);
         });
+}
+
+#[cfg(test)]
+mod session_field_tests {
+    use super::*;
+    use cncoder_core::session::{SessionConfig, SessionStatus};
+    use cncoder_models::types::{ChatMessage, MessageContent};
+    use chrono::Utc;
+
+    /// 构造最小可用的 SessionData 用于测试 map_session_messages
+    fn make_test_data(messages: Vec<ChatMessage>, model: Option<String>) -> SessionData {
+        let now = Utc::now();
+        SessionData {
+            id: "test-session-id".to_string(),
+            title: Some("测试会话".to_string()),
+            created_at: now,
+            updated_at: now,
+            status: SessionStatus::Completed,
+            config: SessionConfig::default(),
+            messages,
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model,
+        }
+    }
+
+    fn make_user_message(content: &str) -> ChatMessage {
+        ChatMessage {
+            role: "user".to_string(),
+            content: MessageContent::Text(content.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+        }
+    }
+
+    #[test]
+    fn test_map_session_messages_includes_timestamp() {
+        let data = make_test_data(vec![make_user_message("hello")], None);
+        let messages = map_session_messages(&data);
+        assert_eq!(messages.len(), 1);
+        let ts = messages[0].get("timestamp").and_then(|v| v.as_str());
+        assert!(ts.is_some(), "timestamp 字段应存在");
+        let ts_str = ts.unwrap();
+        assert!(
+            !ts_str.is_empty(),
+            "timestamp 不应为空字符串: {}",
+            ts_str
+        );
+        // 验证为合法 RFC3339 时间戳
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(ts_str).is_ok(),
+            "timestamp 应为合法 RFC3339 格式: {}",
+            ts_str
+        );
+    }
+
+    #[test]
+    fn test_map_session_messages_includes_model() {
+        // 有模型名：应出现在映射结果中
+        let data_with_model = make_test_data(
+            vec![make_user_message("hi")],
+            Some("gpt-5".to_string()),
+        );
+        let messages_with = map_session_messages(&data_with_model);
+        let model_val = messages_with[0].get("model").and_then(|v| v.as_str());
+        assert_eq!(model_val, Some("gpt-5"), "model 字段应为 gpt-5");
+
+        // 无模型名：model 字段应为 null
+        let data_no_model = make_test_data(vec![make_user_message("hi")], None);
+        let messages_without = map_session_messages(&data_no_model);
+        let model_null = messages_without[0].get("model");
+        assert!(
+            model_null.is_some() && model_null.unwrap().is_null(),
+            "无 model 时字段应为 null"
+        );
+    }
+
+    #[test]
+    fn test_map_session_messages_tokens_used_null() {
+        let data = make_test_data(vec![make_user_message("hello")], None);
+        let messages = map_session_messages(&data);
+        let tokens = messages[0].get("tokensUsed");
+        assert!(
+            tokens.is_some() && tokens.unwrap().is_null(),
+            "tokensUsed 应为 null（无 per-message token 统计）"
+        );
+    }
+
+    #[test]
+    fn test_map_session_messages_preserves_legacy_fields() {
+        // 验证原有字段仍然存在（向后兼容）
+        let data = make_test_data(vec![make_user_message("hello")], None);
+        let messages = map_session_messages(&data);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].get("role").and_then(|v| v.as_str()),
+            Some("user")
+        );
+        // content 是 MessageContent::Text，序列化后应为字符串
+        assert!(
+            messages[0].get("content").is_some(),
+            "content 字段应存在"
+        );
+        // toolCalls 和 toolCallId 应存在（即使为 null）
+        assert!(messages[0].get("toolCalls").is_some(), "toolCalls 字段应存在");
+        assert!(
+            messages[0].get("toolCallId").is_some(),
+            "toolCallId 字段应存在"
+        );
+    }
+
+    #[test]
+    fn test_map_session_messages_shared_timestamp_across_messages() {
+        // 多条消息共享同一 timestamp（会话级 updated_at）
+        let data = make_test_data(
+            vec![
+                make_user_message("first"),
+                make_user_message("second"),
+                make_user_message("third"),
+            ],
+            Some("claude-sonnet-4".to_string()),
+        );
+        let messages = map_session_messages(&data);
+        assert_eq!(messages.len(), 3);
+        let ts1 = messages[0].get("timestamp").and_then(|v| v.as_str());
+        let ts2 = messages[1].get("timestamp").and_then(|v| v.as_str());
+        let ts3 = messages[2].get("timestamp").and_then(|v| v.as_str());
+        assert_eq!(ts1, ts2, "第 1、2 条消息 timestamp 应相同");
+        assert_eq!(ts2, ts3, "第 2、3 条消息 timestamp 应相同");
+        // 所有消息共享同一 model
+        assert_eq!(
+            messages[0].get("model").and_then(|v| v.as_str()),
+            Some("claude-sonnet-4")
+        );
+        assert_eq!(
+            messages[2].get("model").and_then(|v| v.as_str()),
+            Some("claude-sonnet-4")
+        );
+    }
+
+    #[test]
+    fn test_map_session_messages_empty_messages() {
+        // 空消息列表应返回空数组
+        let data = make_test_data(vec![], None);
+        let messages = map_session_messages(&data);
+        assert!(messages.is_empty(), "空消息列表应返回空数组");
+    }
 }

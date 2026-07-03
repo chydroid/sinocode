@@ -25,8 +25,8 @@ interface SessionHistoryProps {
 // 日期范围筛选选项
 type DateRange = "all" | "today" | "week" | "month" | "older";
 
-// 格式化日期
-function formatDate(dateStr: string): string {
+// 格式化日期（已导出便于测试）
+export function formatDate(dateStr: string): string {
   try {
     const date = new Date(dateStr);
     return date.toLocaleDateString("zh-CN", {
@@ -41,7 +41,7 @@ function formatDate(dateStr: string): string {
 }
 
 // 从会话事件中提取使用的模型名称（取最近一次推理完成的模型）
-function extractUsedModel(detail: SessionDetail, fallback: string): string {
+export function extractUsedModel(detail: SessionDetail, fallback: string): string {
   if (detail.events && detail.events.length > 0) {
     for (let i = detail.events.length - 1; i >= 0; i--) {
       const ev = detail.events[i];
@@ -54,7 +54,8 @@ function extractUsedModel(detail: SessionDetail, fallback: string): string {
 }
 
 // 会话预览组件：展示会话消息摘要、消息总数、时间和模型
-const SessionPreview = memo(function SessionPreview({
+// 已导出便于单元测试各状态分支
+export const SessionPreview = memo(function SessionPreview({
   detail,
   fallbackModel,
   loading,

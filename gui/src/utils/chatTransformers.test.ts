@@ -1,0 +1,314 @@
+import { describe, it, expect } from "vitest";
+import {
+  type ChatDisplayItem,
+  getItemId,
+  displayItemsFromMessages,
+  rebuildDisplayItemsFromEvents,
+  appendEvents,
+} from "./chatTransformers";
+import type { AgentStreamEvent } from "../hooks/useAgent";
+import type { SessionMessage } from "../types";
+
+// ============================================================================
+// 辅助构造函数
+// ============================================================================
+
+const makeUserMsg = (content: string): SessionMessage => ({
+  role: "user",
+  content,
+  timestamp: "2026-07-02T10:00:00Z",
+  model: null,
+  tokensUsed: null,
+  toolCalls: null,
+});
+
+const makeAssistantMsg = (content: string): SessionMessage => ({
+  role: "assistant",
+  content,
+  timestamp: "2026-07-02T10:00:05Z",
+  model: "gpt-5",
+  tokensUsed: 100,
+  toolCalls: null,
+});
+
+const makeEvent = (partial: Partial<AgentStreamEvent> & { type: string }): AgentStreamEvent =>
+  ({
+    type: partial.type,
+    content: partial.content,
+    tool_name: partial.tool_name,
+    tool_args: partial.tool_args,
+    call_id: partial.call_id,
+    success: partial.success,
+    tools: partial.tools,
+    line: partial.line,
+    model_name: partial.model_name,
+  }) as AgentStreamEvent;
+
+// ============================================================================
+// getItemId
+// ============================================================================
+
+describe("getItemId", () => {
+  it("tool_call item 使用 call_id 作为 ID", () => {
+    const item: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "call-abc-123",
+      tool_name: "read_file",
+      status: "running",
+    };
+    expect(getItemId(item, 0)).toBe("tc-call-abc-123");
+  });
+
+  it("tool_call 无 call_id 时回退到 index", () => {
+    const item: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "",
+      tool_name: "read_file",
+      status: "running",
+    };
+    expect(getItemId(item, 5)).toBe("tc-5");
+  });
+
+  it("非 tool_call item 使用 type-index 格式", () => {
+    const userItem: ChatDisplayItem = { type: "user", content: "hi" };
+    const assistantItem: ChatDisplayItem = { type: "assistant", content: "hello" };
+    expect(getItemId(userItem, 0)).toBe("user-0");
+    expect(getItemId(assistantItem, 2)).toBe("assistant-2");
+  });
+
+  it("相同 item + 相同 index 返回相同 ID（稳定性）", () => {
+    const item: ChatDisplayItem = { type: "user", content: "stable" };
+    expect(getItemId(item, 3)).toBe(getItemId(item, 3));
+  });
+});
+
+// ============================================================================
+// displayItemsFromMessages
+// ============================================================================
+
+describe("displayItemsFromMessages", () => {
+  it("空消息列表返回空数组", () => {
+    expect(displayItemsFromMessages([])).toEqual([]);
+  });
+
+  it("单条 user 消息转换为 user item", () => {
+    const items = displayItemsFromMessages([makeUserMsg("hello")]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toEqual({ type: "user", content: "hello" });
+  });
+
+  it("单条 assistant 消息转换为 assistant item", () => {
+    const items = displayItemsFromMessages([makeAssistantMsg("world")]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toEqual({ type: "assistant", content: "world" });
+  });
+
+  it("未知角色消息转换为 system item", () => {
+    const items = displayItemsFromMessages([
+      { ...makeUserMsg("system msg"), role: "tool" },
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0].type).toBe("system");
+  });
+
+  it("多消息保持顺序", () => {
+    const items = displayItemsFromMessages([
+      makeUserMsg("first"),
+      makeAssistantMsg("second"),
+      makeUserMsg("third"),
+    ]);
+    expect(items).toHaveLength(3);
+    expect(items[0].type).toBe("user");
+    expect(items[1].type).toBe("assistant");
+    expect(items[2].type).toBe("user");
+  });
+});
+
+// ============================================================================
+// rebuildDisplayItemsFromEvents
+// ============================================================================
+
+describe("rebuildDisplayItemsFromEvents", () => {
+  it("空事件列表返回空数组", () => {
+    expect(rebuildDisplayItemsFromEvents([])).toEqual([]);
+  });
+
+  it("user 事件转换为 user item", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "user", content: "hello" }),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toEqual({ type: "user", content: "hello" });
+  });
+
+  it("token 事件累积为 assistant item", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "token", content: "Hello" }),
+      makeEvent({ type: "token", content: " world" }),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toEqual({ type: "assistant", content: "Hello world" });
+  });
+
+  it("tool_call_started 转换为 running tool_call item", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({
+        type: "tool_call_started",
+        call_id: "call-1",
+        tool_name: "read_file",
+        tool_args: { path: "/tmp" },
+      }),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      type: "tool_call",
+      call_id: "call-1",
+      tool_name: "read_file",
+      status: "running",
+    });
+  });
+
+  it("tool_call_finished 配对更新 tool_call 状态为 success", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({
+        type: "tool_call_started",
+        call_id: "call-1",
+        tool_name: "read_file",
+      }),
+      makeEvent({
+        type: "tool_call_finished",
+        call_id: "call-1",
+        tool_name: "read_file",
+        success: true,
+      }),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ type: "tool_call", status: "success" });
+  });
+
+  it("error 事件转换为 error item", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "error", content: "boom" }),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toEqual({ type: "error", content: "boom" });
+  });
+
+  it("approval_required 事件转换为 approval item", () => {
+    const tools = [
+      { tool_name: "write_file", risk_level: "high", args: "{}" },
+    ];
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "approval_required", tools }),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ type: "approval", tools });
+  });
+
+  it("assistant 流式内容在 tool_call 前被 flush", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "token", content: "thinking..." }),
+      makeEvent({
+        type: "tool_call_started",
+        call_id: "c1",
+        tool_name: "search",
+      }),
+    ]);
+    expect(items).toHaveLength(2);
+    expect(items[0]).toEqual({ type: "assistant", content: "thinking..." });
+    expect(items[1].type).toBe("tool_call");
+  });
+});
+
+// ============================================================================
+// appendEvents
+// ============================================================================
+
+describe("appendEvents", () => {
+  it("初始空 items + user 事件 → 1 个 user item", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "hi" }),
+    ]);
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toEqual({ type: "user", content: "hi" });
+    expect(result.streaming).toBeNull();
+  });
+
+  it("token 事件累积到 streaming 不立即生成 item", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "token", content: "Hello" }),
+      makeEvent({ type: "token", content: " world" }),
+    ]);
+    expect(result.items).toHaveLength(0);
+    expect(result.streaming).toEqual({ content: "Hello world" });
+  });
+
+  it("done 事件 flush streaming 为 assistant item", () => {
+    const result = appendEvents(
+      [],
+      { content: "streaming content" },
+      new Map(),
+      [makeEvent({ type: "done" })]
+    );
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toEqual({ type: "assistant", content: "streaming content" });
+    expect(result.streaming).toBeNull();
+  });
+
+  it("tool_call_finished 通过 toolIdx 精确匹配更新状态", () => {
+    const toolIdx = new Map<string, number>();
+    const initial: ChatDisplayItem[] = [
+      {
+        type: "tool_call",
+        call_id: "call-xyz",
+        tool_name: "read_file",
+        status: "running",
+      },
+    ];
+    toolIdx.set("call-xyz", 0);
+    const result = appendEvents(initial, null, toolIdx, [
+      makeEvent({
+        type: "tool_call_finished",
+        call_id: "call-xyz",
+        tool_name: "read_file",
+        success: true,
+      }),
+    ]);
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({ status: "success" });
+  });
+
+  it("toolIdx 未命中时按 tool_name + running 回退匹配", () => {
+    const initial: ChatDisplayItem[] = [
+      {
+        type: "tool_call",
+        call_id: "",
+        tool_name: "search_files",
+        status: "running",
+      },
+    ];
+    const result = appendEvents(initial, null, new Map(), [
+      makeEvent({
+        type: "tool_call_finished",
+        call_id: "different-id",
+        tool_name: "search_files",
+        success: false,
+      }),
+    ]);
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({ status: "error" });
+  });
+
+  it("不修改原 items 数组（不可变性）", () => {
+    const original: ChatDisplayItem[] = [
+      { type: "user", content: "original" },
+    ];
+    const result = appendEvents(original, null, new Map(), [
+      makeEvent({ type: "user", content: "new" }),
+    ]);
+    expect(original).toHaveLength(1); // 原数组不变
+    expect(result.items).toHaveLength(2);
+    expect(result.items[0]).toEqual({ type: "user", content: "original" });
+    expect(result.items[1]).toEqual({ type: "user", content: "new" });
+  });
+});

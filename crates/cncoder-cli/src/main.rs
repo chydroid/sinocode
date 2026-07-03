@@ -52,6 +52,8 @@ mod headless;
 mod updater;
 mod diff_preview;
 mod completer;
+mod provider_factory;
+mod subagent_worker;
 
 // =============================================================================
 // CLI 参数定义
@@ -194,6 +196,17 @@ pub enum Commands {
     Completions {
         /// 目标 Shell 类型（bash/zsh/fish/powershell/elvish）
         shell: String,
+    },
+
+    /// 子代理 worker（内部命令，由 Fork 模式父进程派生）
+    ///
+    /// 不在帮助中显示，仅供 SubagentManager 调用。
+    #[command(hide = true)]
+    SubagentWorker {
+        /// SubagentConfig JSON 文件路径
+        config: String,
+        /// 任务文本
+        task: String,
     },
 }
 
@@ -4450,6 +4463,19 @@ async fn main_inner() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // SubagentWorker 是内部命令，需要纯净 stdout 输出 SubagentResult JSON，
+    // 不打印欢迎横幅。
+    if let Some(Commands::SubagentWorker { ref config, ref task }) = cli.command {
+        let code = match subagent_worker::run_worker(PathBuf::from(config), task.clone()).await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[subagent-worker] 致命错误: {}", e);
+                2
+            }
+        };
+        std::process::exit(code as i32);
+    }
+
     // ── 打印欢迎信息 ──
     println!("╔══════════════════════════════════════════════════╗");
     println!("║          CnCoder v{}                    ║", env!("CARGO_PKG_VERSION"));
@@ -4469,6 +4495,10 @@ async fn main_inner() -> anyhow::Result<()> {
             Commands::Version => handle_version()?,
             Commands::Help => handle_help()?,
             Commands::Completions { shell } => handle_completions(shell)?,
+            Commands::SubagentWorker { .. } => {
+                // 已在前面处理，此处 unreachable
+                unreachable!("SubagentWorker 应在欢迎横幅前处理")
+            }
         }
         return Ok(());
     }

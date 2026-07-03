@@ -36,6 +36,10 @@ impl ProcessTreeChild {
         self.child.stderr.take()
     }
 
+    pub fn stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
     pub async fn wait_with_output(self) -> std::io::Result<std::process::Output> {
         self.child.wait_with_output().await
     }
@@ -50,6 +54,18 @@ impl ProcessTreeChild {
 
     pub fn id(&self) -> Option<u32> {
         self.child.id()
+    }
+
+    /// 终止整个进程树。
+    ///
+    /// Windows 上先调用 Job Object 终止整树（包括孙子进程），再 start_kill 兜底；
+    /// Unix 上仅 kill 直接子进程（kill_on_drop 会处理）。
+    pub fn terminate_tree(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self._job.terminate(1);
+        }
+        let _ = self.child.start_kill();
     }
 }
 

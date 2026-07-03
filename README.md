@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.16`
+🟡 **Alpha** | 版本 `0.1.17`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。在 0.1.10-alpha 基础上，本轮**回头检查技能/插件安装功能，对齐 Claude Code 官方安装方式**，闭环 6 项关键差距：（1）CLI REPL 新增 `/plugin` 斜杠命令（list/install/uninstall/search/marketplace/enable/disable），安装后热加载无需重启；（2）支持完整 Plugin 包（`.claude-plugin/plugin.json`），自动区分插件包 vs 独立技能并安装到 `plugins/` 或 `skills/` 目录；（3）compat.rs 扫描 `~/.cncoder/plugins/` 和 `~/.claude/plugins/` 加载已安装插件包；（4）CLI `enable/disable` 子命令 + `disabled_plugins.json` 持久化；（5）GUI 市场浏览体验优化（打开即加载全部、结果排序计数、市场源标识）；（6）CLI REPL 安装/卸载后通过 `reload_plugin_runtime` 热加载。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。在 0.1.16 基础上，本轮完成三项关键提升：（1）**Subagent Fork 模式真实进程隔离**——新增 `cncoder subagent-worker` 隐藏子命令，父进程通过 Job Object（Windows）/ kill_on_drop（Unix）回收整个进程树，超时与取消令牌经由进程级终止传播，此前静默降级为 Inline 的问题彻底修复；（2）**前端测试覆盖提升 8 → 58 用例**——抽取 ChatPanel/Settings/SessionHistory 纯函数到 `utils/chatTransformers.ts` 与 `utils/settingsParsers.ts`，强化 `setup.ts` mock 基建（`@tauri-apps/api/core` invoke + `event` listen/emit），新增 4 个测试文件覆盖纯函数与组件 4 状态；（3）**SessionHistory 字段映射补齐**——`get_session` 现返回 `timestamp`/`model`/`tokensUsed` 三字段，与前端 `SessionMessage` 类型声明完全一致，消除"preview unavailable"功能缺口。
 
 ## 主要特性
 

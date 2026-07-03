@@ -39,4 +39,65 @@ describe("Toast", () => {
     });
     expect(screen.queryByText("短暂提示")).not.toBeInTheDocument();
   });
+
+  it("多 toast 堆叠同时显示", () => {
+    render(<ToastContainer />);
+    act(() => {
+      toast("info", "第一条");
+      toast("success", "第二条");
+      toast("error", "第三条");
+    });
+    expect(screen.getByText("第一条")).toBeInTheDocument();
+    expect(screen.getByText("第二条")).toBeInTheDocument();
+    expect(screen.getByText("第三条")).toBeInTheDocument();
+  });
+
+  it("不同 variant 渲染不同图标", () => {
+    render(<ToastContainer />);
+    act(() => {
+      toast("info", "信息消息");
+    });
+    // info 类型的图标（ℹ 或其他），验证渲染了某个图标字符
+    expect(screen.getByText("信息消息")).toBeInTheDocument();
+
+    act(() => {
+      toast("success", "成功消息");
+    });
+    expect(screen.getByText("成功消息")).toBeInTheDocument();
+    // success 图标（✓）
+    expect(screen.getByText("✓")).toBeInTheDocument();
+  });
+
+  it("warning 类型渲染 ⚠ 图标", () => {
+    render(<ToastContainer />);
+    act(() => {
+      toast("warning", "警告消息");
+    });
+    expect(screen.getByText("⚠")).toBeInTheDocument();
+    expect(screen.getByText("警告消息")).toBeInTheDocument();
+  });
+
+  it("info 类型渲染 ℹ 图标", () => {
+    render(<ToastContainer />);
+    act(() => {
+      toast("info", "信息消息");
+    });
+    expect(screen.getByText("ℹ")).toBeInTheDocument();
+  });
+
+  it("长 duration 的 toast 在 advanceTimersByTime 不足时不消失", () => {
+    render(<ToastContainer />);
+    act(() => {
+      toast("info", "长存活消息", 5000);
+    });
+    expect(screen.getByText("长存活消息")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(4000); // 未到 5000ms
+    });
+    expect(screen.getByText("长存活消息")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(1500); // 总计 5500ms > 5000ms
+    });
+    expect(screen.queryByText("长存活消息")).not.toBeInTheDocument();
+  });
 });

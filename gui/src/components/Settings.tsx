@@ -23,6 +23,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
 import { useTheme } from "../hooks/useTheme";
+import { parseOutputStyle } from "../utils/settingsParsers";
 
 interface SettingsProps {
   onClose: () => void;
@@ -110,20 +111,7 @@ const LANGUAGES = [
   { value: "en", label: "English" },
 ];
 
-// Parse the backend output_style string into a dropdown value + optional custom instructions
-function parseOutputStyle(raw: string): { dropdown: string; customText: string } {
-  if (!raw) return { dropdown: "Default", customText: "" };
-  if (raw.startsWith("Default")) return { dropdown: "Default", customText: "" };
-  if (raw.startsWith("Explanatory")) return { dropdown: "Explanatory", customText: "" };
-  if (raw.startsWith("Learning")) return { dropdown: "Learning", customText: "" };
-  // Custom format: "Custom { instructions: \"...\" }"
-  const match = raw.match(/^Custom\s*\{\s*instructions\s*:\s*"(.*)"\s*\}$/s);
-  if (match) {
-    return { dropdown: "Custom", customText: match[1] };
-  }
-  // Fallback: treat entire string as custom instructions
-  return { dropdown: "Custom", customText: raw };
-}
+// parseOutputStyle 已抽取到 utils/settingsParsers.ts
 
 // MCP 服务器信息
 interface McpServerInfo {

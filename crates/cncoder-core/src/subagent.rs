@@ -327,6 +327,8 @@ pub struct SubagentManager {
     default_model: String,
     /// 子代理共享黑板，用于子代理间通信
     blackboard: Arc<SharedBlackboard>,
+    /// Fork 模式 worker 可执行文件路径（None 时使用当前进程 exe）
+    worker_command: Option<std::path::PathBuf>,
 }
 
 impl SubagentManager {
@@ -341,7 +343,16 @@ impl SubagentManager {
             default_provider,
             default_model,
             blackboard: Arc::new(SharedBlackboard::new()),
+            worker_command: None,
         }
+    }
+
+    /// 设置 Fork 模式使用的 worker 可执行文件路径。
+    ///
+    /// 未设置时，父进程会使用 `std::env::current_exe()` 推导当前 cncoder 可执行文件路径。
+    pub fn with_worker_command(mut self, path: std::path::PathBuf) -> Self {
+        self.worker_command = Some(path);
+        self
     }
 
     /// 执行单个子代理
@@ -464,6 +475,7 @@ impl SubagentManager {
                     default_provider,
                     default_model,
                     blackboard,
+                    worker_command: None,
                 };
                 manager.execute(config, task).await
             });
@@ -656,7 +668,7 @@ impl SubagentManager {
     /// 独立于主对话，拥有自己的对话历史和工具集。
     /// 根据 execution_mode 选择不同的执行路径：
     /// - Inline: 同进程执行（默认）
-    /// - Fork: 独立上下文，共享文件系统（框架实现）
+    /// - Fork: 派生独立子进程执行，结果通过 stdout JSON 返回
     async fn run_agent_loop(
         &self,
         id: &str,
@@ -666,20 +678,148 @@ impl SubagentManager {
         match &config.execution_mode {
             SubagentExecutionMode::Fork => {
                 info!("子代理 [{}] 使用 Fork 模式执行", id);
-                // Fork 模式：创建独立的 AgentLoop 实例
-                // 共享文件系统（同一个 project_root）
-                // 独立上下文（新的空消息列表）
-                // 独立模型（根据 model_selection 选择）
-                // 结果通过文件系统或事件通道返回
-                //
-                // 当前为框架实现，实际执行逻辑与 Inline 相同
-                // 真正的进程隔离需要后续完善
-                self.run_agent_loop_inline(id, config, task).await
+                self.run_agent_loop_fork(id, config, task).await
             }
             SubagentExecutionMode::Inline => {
                 self.run_agent_loop_inline(id, config, task).await
             }
         }
+    }
+
+    /// Fork 模式执行：派生独立子进程运行子代理。
+    ///
+    /// 通过 `cncoder subagent-worker <config.json> <task>` 派生子进程，
+    /// 子进程在独立地址空间内执行 Agent Loop，结果通过 stdout 末行 JSON 返回。
+    /// 父进程使用 Job Object（Windows）/ kill_on_drop（Unix）保证超时或取消时
+    /// 整个进程树被回收。
+    async fn run_agent_loop_fork(
+        &self,
+        id: &str,
+        config: &SubagentConfig,
+        task: &str,
+    ) -> CoreResult<(String, usize, usize)> {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        // ── 1. 序列化 SubagentConfig 到临时文件 ──
+        let temp_dir = std::env::temp_dir();
+        let config_path = temp_dir.join(format!("cncoder-subagent-{}-{}.json", id, uuid::Uuid::new_v4()));
+        {
+            let config_json = serde_json::to_vec(config)
+                .map_err(|e| CoreError::Internal(format!("序列化 SubagentConfig 失败: {}", e)))?;
+            let mut f = std::fs::File::create(&config_path)
+                .map_err(|e| CoreError::Internal(format!("创建临时配置文件失败: {}", e)))?;
+            f.write_all(&config_json)
+                .map_err(|e| CoreError::Internal(format!("写入临时配置文件失败: {}", e)))?;
+        }
+
+        // ── 2. 确定 worker 可执行文件路径 ──
+        let worker_path = self.worker_command.clone().unwrap_or_else(|| {
+            std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("cncoder"))
+        });
+
+        // ── 3. 构造子进程命令 ──
+        let mut cmd = tokio::process::Command::new(&worker_path);
+        cmd.arg("subagent-worker")
+            .arg(&config_path)
+            .arg(task)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // ── 4. 启动子进程（纳入进程树隔离） ──
+        let mut child = cncoder_tools::process_tree::spawn_with_process_tree(&mut cmd)
+            .map_err(|e| CoreError::Internal(format!("启动 subagent-worker 失败: {}", e)))?;
+
+        // 先取出 stdout/stderr 管道，便于后续异步读取且不消费 child
+        let mut stdout_reader = child.stdout().ok_or_else(|| {
+            CoreError::Internal("无法获取 subagent-worker stdout 管道".to_string())
+        })?;
+        let mut stderr_reader = child.stderr().ok_or_else(|| {
+            CoreError::Internal("无法获取 subagent-worker stderr 管道".to_string())
+        })?;
+
+        let cancel_token = config.cancellation_token.clone();
+        let timeout_secs = config.max_iterations.max(1) as u64;
+        let effective_timeout = std::time::Duration::from_secs(timeout_secs.max(30));
+
+        // ── 5. 等待子进程完成、超时或取消 ──
+        let exit_status = tokio::select! {
+            r = child.wait() => r.map_err(|e| CoreError::Internal(format!("等待 subagent-worker 失败: {}", e)))?,
+            _ = cancel_token.cancelled() => {
+                child.terminate_tree();
+                let _ = std::fs::remove_file(&config_path);
+                return Err(CoreError::Internal(format!("子代理 [{}] 被取消", id)));
+            }
+            _ = tokio::time::sleep(effective_timeout) => {
+                child.terminate_tree();
+                let _ = std::fs::remove_file(&config_path);
+                return Err(CoreError::Internal(format!(
+                    "子代理 [{}] 执行超时（{:?}）",
+                    id, effective_timeout
+                )));
+            }
+        };
+
+        // ── 6. 读取 stdout/stderr 全部内容 ──
+        use tokio::io::AsyncReadExt;
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let _ = stdout_reader.read_to_end(&mut stdout_buf).await;
+        let _ = stderr_reader.read_to_end(&mut stderr_buf).await;
+
+        // ── 7. 清理临时配置文件 ──
+        let _ = std::fs::remove_file(&config_path);
+
+        let output = std::process::Output {
+            status: exit_status,
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+        };
+
+        // ── 8. 解析 stdout 末行为 SubagentResult ──
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if !output.status.success() {
+            warn!(
+                "子代理 [{}] worker 非零退出: {}，stderr: {}",
+                id,
+                output.status,
+                stderr.chars().take(500).collect::<String>()
+            );
+        }
+
+        let last_line = stdout.lines().filter(|l| !l.trim().is_empty()).last().ok_or_else(|| {
+            CoreError::Internal(format!(
+                "子代理 [{}] worker stdout 为空，stderr: {}",
+                id,
+                stderr.chars().take(500).collect::<String>()
+            ))
+        })?;
+
+        let subagent_result: SubagentResult = serde_json::from_str(last_line).map_err(|e| {
+            CoreError::Internal(format!(
+                "子代理 [{}] 解析 SubagentResult JSON 失败: {}，原始: {}",
+                id,
+                e,
+                last_line.chars().take(500).collect::<String>()
+            ))
+        })?;
+
+        if !subagent_result.success {
+            return Err(CoreError::Internal(format!(
+                "子代理 [{}] 执行失败: {}",
+                id,
+                subagent_result.error.unwrap_or_else(|| "未知错误".to_string())
+            )));
+        }
+
+        Ok((
+            subagent_result.output,
+            subagent_result.tokens_used,
+            subagent_result.iterations,
+        ))
     }
 
     /// 内联执行子代理的 Agent Loop

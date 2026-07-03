@@ -1,0 +1,107 @@
+// =============================================================================
+// CnCoder CLI - Provider/Executor 工厂
+// =============================================================================
+// 封装模型提供商与工具执行器的构建逻辑，供主入口和 subagent-worker 共用。
+// =============================================================================
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::Result;
+use tokio::sync::RwLock;
+
+use cncoder_core::config::CnCoderConfig;
+use cncoder_models::provider::ModelProvider;
+use cncoder_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
+use cncoder_tools::executor::ToolExecutor;
+use cncoder_tools::registry::ToolRegistry;
+use cncoder_tools::types::{CustomToolConfig, ToolContext};
+
+use crate::load_permission_rules_with_settings;
+
+/// 构建结果：包含默认提供商和工具执行器。
+pub struct BuiltRuntime {
+    pub provider: Arc<dyn ModelProvider>,
+    pub executor: Arc<ToolExecutor>,
+}
+
+/// 从配置构建默认 provider + executor。
+///
+/// 复用主入口的初始化逻辑，确保 subagent-worker 与主程序行为一致。
+pub async fn build_provider_and_executor(
+    config: &CnCoderConfig,
+    project_dir: &str,
+    plan_mode: bool,
+    default_model_hint: &str,
+    oss: bool,
+) -> Result<BuiltRuntime> {
+    let router = config
+        .create_router(default_model_hint, oss)
+        .map_err(|e| anyhow::anyhow!("创建模型路由器失败: {}", e))?;
+
+    let default_provider_name = router
+        .default_provider_name()
+        .ok_or_else(|| anyhow::anyhow!("没有可用的模型提供商"))?;
+
+    let provider = router
+        .get_provider(default_provider_name)
+        .ok_or_else(|| anyhow::anyhow!("默认提供商 '{}' 不可用", default_provider_name))?
+        .clone();
+
+    let plugin_runtime = PluginRuntime::new(std::path::PathBuf::from(project_dir))
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
+            PluginRuntime::empty(std::path::PathBuf::from(project_dir))
+        });
+    let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
+
+    let executor = create_executor(
+        plan_mode,
+        project_dir,
+        &config.custom_tools,
+        plugin_runtime.clone(),
+    );
+
+    Ok(BuiltRuntime { provider, executor })
+}
+
+/// 创建工具执行器（与主入口逻辑一致，便于复用）。
+fn create_executor(
+    plan_mode: bool,
+    project_dir: &str,
+    custom_tools: &[CustomToolConfig],
+    plugin_runtime: Arc<RwLock<PluginRuntime>>,
+) -> Arc<ToolExecutor> {
+    let registry = Arc::new(ToolRegistry::default());
+
+    if !custom_tools.is_empty() {
+        if let Err(e) = registry.register_custom_tools(custom_tools) {
+            tracing::warn!("注册自定义工具失败: {}", e);
+        }
+    }
+
+    let context = ToolContext {
+        working_dir: project_dir.to_string(),
+        plan_mode,
+        skip_approval: true,
+        timeout_ms: 30_000,
+        max_file_read_size: 10 * 1024 * 1024,
+        command_timeout_secs: 120,
+        os_sandbox_config: None,
+        checkpoint_callback: None,
+        edit_transaction_callback: None,
+        skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime))),
+        output_callback: None,
+        allowed_commands: None,
+        tool_timeouts: Default::default(),
+        permission_rules: load_permission_rules_with_settings(Path::new(project_dir)),
+        protected_files: Default::default(),
+    };
+    Arc::new(ToolExecutor::new(registry, context))
+}
+
+/// 从 `~/.cncoder/config.toml` 加载配置的便捷方法。
+pub fn load_config() -> CnCoderConfig {
+    CnCoderConfig::load()
+}

@@ -4,6 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.17] - 2026-07-02
+
+### Added — Fork 进程隔离 + 前端测试覆盖 + SessionHistory 字段补齐
+
+- **Subagent Fork 模式真实进程隔离**：新增 `cncoder subagent-worker <config.json> <task>` 隐藏 CLI 子命令；父进程 `run_agent_loop_fork` 序列化 `SubagentConfig` 到临时文件后 `spawn_with_process_tree` 派生子进程，通过 Job Object（Windows）/ kill_on_drop（Unix）保证超时或取消时整个进程树被回收；IPC 协议为 config 文件 + 命令行 task / stdout 末行 JSON `SubagentResult`；新增 5 个集成测试覆盖 serde round-trip、worker 不存在、Inline 回归、取消传播
+- **前端测试基建强化**：`gui/src/test/setup.ts` 从 1 行扩展为完整 mock 基建——`vi.mock("@tauri-apps/api/core")` 默认 invoke 返回 undefined、`vi.mock("@tauri-apps/api/event")` listen 返回 unlisten 函数；导出 `mockInvoke` 辅助函数支持测试内重置实现
+- **4 个新前端测试文件**：`chatTransformers.test.ts`（23 用例）、`settingsParsers.test.ts`（8 用例）、`SessionHistory.test.tsx`（13 用例）、扩展 `Toast.test.tsx`（5 新增共 8 用例）；前端测试总数 8 → 58
+- **SessionHistory 字段补齐**：`get_session` 返回的 messages 新增 `timestamp`（来自 `SessionData.updated_at.to_rfc3339()`）、`model`（来自 `SessionData.model`）、`tokensUsed`（null，无 per-message 统计）三字段；6 个 Rust 单元测试验证字段存在性、类型正确性、多消息共享时间戳
+
+### Changed
+
+- 抽取 ChatPanel.tsx 的 `ChatDisplayItem` 类型 + `getItemId`/`displayItemsFromMessages`/`rebuildDisplayItemsFromEvents`/`appendEvents` 4 个纯函数到 `gui/src/utils/chatTransformers.ts`
+- 抽取 Settings.tsx 的 `parseOutputStyle` 到 `gui/src/utils/settingsParsers.ts`
+- 抽取 `get_session` 内联 messages 映射为独立函数 `map_session_messages(data: &SessionData) -> Vec<serde_json::Value>`，位于 `gui/src-tauri/src/lib.rs`
+- `SessionHistory.tsx` 的 `formatDate`/`extractUsedModel`/`SessionPreview` 加 `export` 便于测试
+- 版本号 0.1.16 → 0.1.17（11 个文件）
+
+### Fixed
+
+- **Fork 模式静默降级**：`SubagentExecutionMode::Fork` 此前仅打日志后调 `run_agent_loop_inline`，无真实进程隔离（自首次实现起即为已知缺陷）；本次完成真实子进程派生与进程树回收
+
 ## [0.1.16] - 2026-07-01
 
 ### Added — 阶段五 Dashboard 真实数据 + UX 无障碍 + 统一斜杠命令
