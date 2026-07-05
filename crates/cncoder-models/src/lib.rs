@@ -1,19 +1,17 @@
-// =============================================================================
-// CnCoder Models - 模型抽象层
-// =============================================================================
-// 本模块提供统一的模型接口，支持多种 AI 模型提供商。
-//
-// 设计理念：
-//   借鉴 Codex CLI 的多端点支持和 Claude Code 的模型抽象，CnCoder 的模型层
-//   通过 trait 定义统一接口，每个模型提供商（OpenAI、Anthropic、本地模型等）
-//   实现该接口，使上层业务逻辑与具体模型实现解耦。
-//
-// 支持的模型提供商：
-//   - OpenAI (GPT-5, GPT-5.4, o4, o4-mini)
-//   - Anthropic (Claude 4 Opus/Sonnet/Haiku)
-//   - 本地模型 (Ollama, LM Studio)
-//   - 国产模型 (DeepSeek, 通义千问, 智谱GLM) - Phase 1+
-// =============================================================================
+//! # CnCoder Models - 模型抽象层
+//!
+//! 本模块提供统一的模型接口，支持多种 AI 模型提供商。
+//!
+//! 设计理念：
+//!   借鉴 Codex CLI 的多端点支持和 Claude Code 的模型抽象，CnCoder 的模型层
+//!   通过 trait 定义统一接口，每个模型提供商（OpenAI、Anthropic、本地模型等）
+//!   实现该接口，使上层业务逻辑与具体模型实现解耦。
+//!
+//! 支持的模型提供商：
+//!   - OpenAI (GPT-5, GPT-5.4, o4, o4-mini)
+//!   - Anthropic (Claude 4 Opus/Sonnet/Haiku)
+//!   - 本地模型 (Ollama, LM Studio)
+//!   - 国产模型 (DeepSeek, 通义千问, 智谱GLM) - Phase 1+
 
 pub mod effort;
 pub mod error;

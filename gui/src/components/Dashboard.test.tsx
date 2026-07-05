@@ -1,0 +1,108 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import Dashboard, { formatTokens, formatCost } from "./Dashboard";
+import { mockInvoke } from "../test/setup";
+import type { DashboardStats } from "../types";
+
+const mockStats: DashboardStats = {
+  token_usage: {
+    today: 1500,
+    week: 10500,
+    month: 45000,
+    by_model: { "deepseek-chat": 30000, "claude-sonnet-4": 15000 },
+    input_tokens: 30000,
+    output_tokens: 15000,
+  },
+  tasks: [
+    {
+      id: "task-1",
+      description: "修复 Bug",
+      status: "active",
+      tokens_used: 500,
+      created_at: "2026-07-02T10:00:00Z",
+    },
+  ],
+  cost: {
+    today: 0.15,
+    week: 1.05,
+    month: 4.50,
+    budget: null,
+    currency: "CNY",
+  },
+  recent_activities: [
+    {
+      id: "act-1",
+      action: "文件修改",
+      target: "src/main.rs",
+      timestamp: "2026-07-02T10:00:00Z",
+      tokens_used: 100,
+    },
+  ],
+};
+
+describe("formatTokens", () => {
+  it("小于 1000 返回原数字字符串", () => {
+    expect(formatTokens(999)).toBe("999");
+    expect(formatTokens(0)).toBe("0");
+  });
+
+  it("1000-999999 返回 K 格式", () => {
+    expect(formatTokens(1500)).toBe("1.5K");
+    expect(formatTokens(10500)).toBe("10.5K");
+  });
+
+  it(">= 1000000 返回 M 格式", () => {
+    expect(formatTokens(1_500_000)).toBe("1.5M");
+    expect(formatTokens(2_000_000)).toBe("2.0M");
+  });
+});
+
+describe("formatCost", () => {
+  it("保留两位小数并带货币符号", () => {
+    expect(formatCost(3.1415, "CNY")).toBe("CNY $3.14");
+    expect(formatCost(0, "USD")).toBe("USD $0.00");
+  });
+});
+
+describe("Dashboard 组件", () => {
+  beforeEach(() => {
+    mockInvoke((cmd: string) => {
+      if (cmd === "get_dashboard_stats") return Promise.resolve(mockStats);
+      if (cmd === "list_sessions") return Promise.resolve([]);
+      return Promise.resolve(undefined);
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("加载中显示 spinner", async () => {
+    mockInvoke(() => new Promise(() => {})); // 永不 resolve
+    render(<Dashboard />);
+    expect(screen.getByText("加载仪表盘数据...")).toBeInTheDocument();
+  });
+
+  it("数据加载后显示 token 统计", async () => {
+    render(<Dashboard />);
+    await waitFor(() => {
+      const elements = screen.getAllByText("1.5K");
+      expect(elements.length).toBeGreaterThan(0);
+    });
+  });
+
+  it("数据加载后显示成本信息", async () => {
+    render(<Dashboard />);
+    await waitFor(() => {
+      expect(screen.getByText(/0\.15/)).toBeInTheDocument();
+    });
+  });
+
+  it("invoke 失败时显示错误信息", async () => {
+    mockInvoke(() => Promise.reject(new Error("加载失败")));
+    render(<Dashboard />);
+    await waitFor(() => {
+      expect(screen.getByText(/加载失败/)).toBeInTheDocument();
+    });
+  });
+});

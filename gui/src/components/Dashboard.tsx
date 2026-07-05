@@ -15,14 +15,14 @@ import {
 import type { DashboardStats, SessionMetadata } from "../types";
 
 // 格式化 Token 数量
-function formatTokens(n: number): string {
+export function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return n.toString();
 }
 
 // 格式化成本
-function formatCost(n: number, currency: string): string {
+export function formatCost(n: number, currency: string): string {
   return `${currency} $${n.toFixed(2)}`;
 }
 

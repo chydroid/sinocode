@@ -790,7 +790,7 @@ impl SubagentManager {
             );
         }
 
-        let last_line = stdout.lines().filter(|l| !l.trim().is_empty()).last().ok_or_else(|| {
+        let last_line = stdout.lines().rfind(|l| !l.trim().is_empty()).ok_or_else(|| {
             CoreError::Internal(format!(
                 "子代理 [{}] worker stdout 为空，stderr: {}",
                 id,

@@ -4,6 +4,33 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.18] - 2026-07-06
+
+### Added — Bundle 优化 + 测试覆盖 + E2E 基建 + 文档
+
+- **Bundle 体积优化 85.6%**：`gui/vite.config.ts` 新增 `build.rollupOptions.output.manualChunks` 函数式分块（monaco/syntax/markdown/icons/virtuoso/react-vendor），主包从 1,165.90 KB 降至 167.33 KB，`chunkSizeWarningLimit: 700`
+- **前端测试覆盖 58 → 94 用例**：新增 6 个测试文件
+  - `gui/src/components/ConfirmDialog.test.tsx`（7 用例：open 状态/确认取消/背景点击/danger 变体/自定义标签）
+  - `gui/src/components/ErrorBoundary.test.tsx`（3 用例：正常透传/错误 fallback/重新加载）
+  - `gui/src/components/StatusBar.test.tsx`（6 用例：模型名/token/连接状态/plan 模式）
+  - `gui/src/components/Dashboard.test.tsx`（8 用例：formatTokens/formatCost 纯函数 + loading/data/error 状态）
+  - `gui/src/hooks/useTheme.test.tsx`（6 用例：系统主题/toggle 循环/localStorage 持久化/Provider 缺失报错）
+  - `gui/src/hooks/useSessions.test.ts`（6 用例：加载/删除/搜索防抖/空查询）
+- **E2E 测试基建**：Playwright + Vite dev server + Tauri API mock 方案
+  - 新增 `@playwright/test` 依赖与 `test:e2e`/`test:e2e:ui` 脚本
+  - `gui/playwright.config.ts`：Chromium only，webServer 自动启动 Vite dev server
+  - `gui/e2e/mock-tauri.ts`：通过 `page.addInitScript` 注入 `window.__TAURI_INTERNALS__.invoke` mock
+  - `gui/e2e/smoke.spec.ts`（4 用例：应用启动/工具栏/Dashboard/Settings 面板切换）
+- **文档与开发者体验**：
+  - 5 个 crate `lib.rs` 的 `//` 注释转为 `//!` 模块级 rustdoc（cncoder-core/models/tools/sandbox/plugins）
+  - 新建 `ARCHITECTURE.md`：crates 依赖关系图、各 crate 职责表、GUI 前端组件树、状态流、5 项关键设计决策（Fork 进程隔离/上下文压缩管线/插件兼容层/Job Object 回收/Tauri build 重试）
+- 版本号 0.1.17 → 0.1.18（11 个文件）
+
+### Fixed
+
+- `Dashboard.test.tsx` 的 `getByText("1.5K")` 因 4 个匹配报错，改为 `getAllByText` + `length > 0` 断言
+- `gui/src/test/setup.ts` 的 `mockInvoke` 用顶层 `import` 替换 `require()`，修复 vitest ESM 兼容
+
 ## [0.1.17] - 2026-07-02
 
 ### Added — Fork 进程隔离 + 前端测试覆盖 + SessionHistory 字段补齐

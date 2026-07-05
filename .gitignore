@@ -6,6 +6,7 @@
 gui/node_modules/
 gui/dist/
 gui/.vite/
+gui/test-results/
 
 # Tauri
 gui/src-tauri/target/

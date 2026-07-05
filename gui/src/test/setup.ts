@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { vi } from "vitest";
 import { render } from "@testing-library/react";
-import type { MockInstance } from "vitest";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 
 // Mock @tauri-apps/api/core 的 invoke，默认返回 undefined
 vi.mock("@tauri-apps/api/core", () => ({
@@ -14,15 +14,14 @@ vi.mock("@tauri-apps/api/event", () => ({
   emit: vi.fn().mockResolvedValue(undefined),
 }));
 
+const mockedInvoke = tauriInvoke as unknown as ReturnType<typeof vi.fn>;
+
 /// 在测试中重置 invoke mock 并指定实现。
 /// handler 接收 (cmd, args?) 返回任意值。
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const mockInvoke = (
   handler: (cmd: string, args?: unknown) => unknown
 ): void => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const core = require("@tauri-apps/api/core") as { invoke: MockInstance };
-  core.invoke.mockImplementation(handler as unknown as (...args: unknown[]) => unknown);
+  mockedInvoke.mockImplementation(handler as unknown as (...args: unknown[]) => unknown);
 };
 
 /// 渲染包装器：注入最小 Provider 值（若被测组件依赖 Context，可在此扩展）
