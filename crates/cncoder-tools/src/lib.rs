@@ -18,6 +18,7 @@ pub mod patch;
 pub mod process_tree;
 pub mod registry;
 pub mod repo_map;
+pub mod codegraph_tools;
 pub mod tool_search;
 pub mod types;
 pub mod uri_resolver;

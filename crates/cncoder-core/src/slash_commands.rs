@@ -61,6 +61,10 @@ pub enum SlashCommand {
     Save,
     /// 导出当前会话（默认 Markdown，--json 导出 JSON）
     Export,
+    /// 质量验证（/verify [clippy|test|tsc|doc|all]）
+    Verify,
+    /// 进度仪表盘（/progress）
+    Progress,
     /// 自定义命令
     Custom(String),
 }
@@ -101,6 +105,8 @@ impl SlashCommand {
             "clear" | "cls" | "reset" => Self::Clear,
             "save" | "persist" => Self::Save,
             "export" | "dump" => Self::Export,
+            "verify" | "check" => Self::Verify,
+            "progress" | "status" => Self::Progress,
             other => Self::Custom(other.to_string()),
         };
 
@@ -129,6 +135,8 @@ impl SlashCommand {
             Self::Clear => "clear",
             Self::Save => "save",
             Self::Export => "export",
+            Self::Verify => "verify",
+            Self::Progress => "progress",
             Self::Custom(name) => name,
         }
     }
@@ -155,6 +163,8 @@ impl SlashCommand {
             Self::Clear => "清空当前会话上下文",
             Self::Save => "立即保存当前会话",
             Self::Export => "导出当前会话（Markdown 或 JSON）",
+            Self::Verify => "运行质量验证（clippy/test/tsc/doc）",
+            Self::Progress => "显示项目进度仪表盘",
             Self::Custom(_) => "自定义命令",
         }
     }
@@ -181,6 +191,8 @@ impl SlashCommand {
             Self::Clear,
             Self::Save,
             Self::Export,
+            Self::Verify,
+            Self::Progress,
         ]
     }
 }
@@ -242,6 +254,8 @@ pub fn build_prompt(command: &SlashCommand, args: &str, code_context: Option<&st
             "请将当前会话导出为 Markdown 或 JSON 格式。".to_string(),
             vec![],
         ),
+        SlashCommand::Verify => build_verify_prompt(args),
+        SlashCommand::Progress => build_progress_prompt(args),
         SlashCommand::Custom(name) => (
             format!("执行自定义命令 /{}：\n{}\n{}", name, args, code_context.unwrap_or("")),
             vec![],
@@ -599,6 +613,49 @@ fn build_goal_prompt(args: &str) -> (String, Vec<String>) {
     (prompt, vec![])
 }
 
+fn build_verify_prompt(args: &str) -> (String, Vec<String>) {
+    let scope = if args.trim().is_empty() {
+        "all"
+    } else {
+        args.trim()
+    };
+    let prompt = format!(
+        "请执行项目质量验证，范围：{}\n\n\
+        按以下顺序运行验证命令，逐个报告结果：\n\
+        1. **clippy**: `cargo clippy --workspace --all-targets -- -D warnings`\n\
+        2. **test**: `cargo test --workspace --lib`\n\
+        3. **tsc**: 如果 gui/ 或 frontend/ 目录存在，运行 `npx tsc --noEmit`\n\
+        4. **doc**: `cargo doc --workspace --no-deps`（可选，--doc 时运行）\n\n\
+        输出格式（Markdown 表格）：\n\
+        | 检查项 | 状态 | 警告数 | 错误数 | 耗时 |\n\
+        |--------|------|--------|--------|------|\n\n\
+        如果有错误，列出具体错误位置和修复建议。\
+        如果全部通过，明确输出「✓ 所有质量检查通过」。",
+        scope
+    );
+    (prompt, vec![])
+}
+
+fn build_progress_prompt(_args: &str) -> (String, Vec<String>) {
+    let prompt = "请生成项目进度仪表盘，汇总以下信息：\n\n\
+        ## 1. 任务完成情况\n\
+        读取 `.cncoder/task_tree.md`（如存在），显示：\n\
+        - 总任务数 / 已完成数 / 完成率\n\
+        - 当前进行中的任务（InProgress）\n\
+        - 下一个待处理的任务（Pending，按优先级排序）\n\n\
+        ## 2. 最近决策与笔记\n\
+        查询持久化记忆中最近 5 条 decision/note 类别条目\n\n\
+        ## 3. 最近检查点\n\
+        列出最近 3 个检查点的时间、触发原因、涉及文件数\n\n\
+        ## 4. Git 状态\n\
+        运行 `git status --short` 和 `git log --oneline -5`\n\
+        显示未提交的修改文件数和最近提交\n\n\
+        ## 5. 下一步建议\n\
+        基于以上信息，建议接下来应做的 1-3 个任务"
+        .to_string();
+    (prompt, vec![".cncoder/task_tree.md".to_string()])
+}
+
 /// 列出所有可用斜杠命令
 pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
     SlashCommand::builtin_commands()
@@ -624,6 +681,8 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Clear => "清空会话",
                 SlashCommand::Save => "保存会话",
                 SlashCommand::Export => "导出会话",
+                SlashCommand::Verify => "质量验证",
+                SlashCommand::Progress => "进度仪表盘",
                 SlashCommand::Custom(_) => "",
             };
             (cmd, desc)
@@ -670,6 +729,7 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
                 | SlashCommand::Goal => "workflow",
                 SlashCommand::Mode | SlashCommand::Max => "mode",
                 SlashCommand::Clear | SlashCommand::Save | SlashCommand::Export => "utility",
+                SlashCommand::Verify | SlashCommand::Progress => "workflow",
                 SlashCommand::Custom(_) => return None,
             };
             Some(CommandInfo {
@@ -810,7 +870,7 @@ mod tests {
     #[test]
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
-        assert_eq!(cmds.len(), 19);
+        assert_eq!(cmds.len(), 21);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -878,7 +938,7 @@ mod tests {
     #[test]
     fn test_list_commands() {
         let cmds = list_commands();
-        assert_eq!(cmds.len(), 19);
+        assert_eq!(cmds.len(), 21);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Clear));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Save));
@@ -972,7 +1032,7 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Clear));
         assert!(cmds.contains(&SlashCommand::Save));
         assert!(cmds.contains(&SlashCommand::Export));
-        assert_eq!(cmds.len(), 19);
+        assert_eq!(cmds.len(), 21);
     }
 
     #[test]
@@ -1044,5 +1104,53 @@ mod tests {
     fn test_build_goal_prompt_set() {
         let (prompt, _) = build_goal_prompt("set 所有测试通过");
         assert!(prompt.contains("所有测试通过"));
+    }
+
+    #[test]
+    fn test_parse_verify_command() {
+        let (cmd, args) = SlashCommand::parse("/verify").unwrap();
+        assert_eq!(cmd, SlashCommand::Verify);
+        assert_eq!(args, "");
+
+        let (cmd, args) = SlashCommand::parse("/check clippy").unwrap();
+        assert_eq!(cmd, SlashCommand::Verify);
+        assert_eq!(args, "clippy");
+    }
+
+    #[test]
+    fn test_parse_progress_command() {
+        let (cmd, args) = SlashCommand::parse("/progress").unwrap();
+        assert_eq!(cmd, SlashCommand::Progress);
+        assert_eq!(args, "");
+
+        let (cmd, _) = SlashCommand::parse("/status").unwrap();
+        assert_eq!(cmd, SlashCommand::Progress);
+    }
+
+    #[test]
+    fn test_build_verify_prompt() {
+        let (prompt, files) = build_verify_prompt("");
+        assert!(prompt.contains("clippy"));
+        assert!(prompt.contains("test"));
+        assert!(prompt.contains("tsc"));
+        assert!(prompt.contains("doc"));
+        assert!(prompt.contains("质量验证"));
+        assert!(files.is_empty());
+
+        // 带参数
+        let (prompt, _) = build_verify_prompt("clippy");
+        assert!(prompt.contains("clippy"));
+    }
+
+    #[test]
+    fn test_build_progress_prompt() {
+        let (prompt, files) = build_progress_prompt("");
+        assert!(prompt.contains("任务完成情况"));
+        assert!(prompt.contains("Git 状态"));
+        assert!(prompt.contains("下一步建议"));
+        assert!(prompt.contains("决策与笔记"));
+        assert!(prompt.contains("检查点"));
+        assert!(!files.is_empty());
+        assert!(files.contains(&".cncoder/task_tree.md".to_string()));
     }
 }

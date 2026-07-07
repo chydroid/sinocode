@@ -787,6 +787,16 @@ pub struct AgentLoopConfig {
     /// 测试失败会反馈给 Agent 进行自动修复
     #[serde(default)]
     pub auto_test_after_edit: bool,
+
+    /// 是否在任务完成后自动提交 Git 变更（借鉴 Aider 的自动提交）
+    ///
+    /// 当 Agent 完成一轮对话（进入 Responding 状态）时，自动执行：
+    /// 1. `git add -A` 暂存所有变更
+    /// 2. `git commit -m "<message>"` 提交
+    ///
+    /// 提交信息从用户原始消息生成，默认关闭以避免意外提交。
+    #[serde(default)]
+    pub auto_commit_after_task: bool,
 }
 
 impl Default for AgentLoopConfig {
@@ -807,6 +817,7 @@ impl Default for AgentLoopConfig {
             executor_model: None,
             auto_lint_after_edit: false,
             auto_test_after_edit: false,
+            auto_commit_after_task: false,
         }
     }
 }
@@ -1095,6 +1106,9 @@ pub struct AgentLoop {
 
     /// 流式规则引擎（TTSR：正则匹配流式输出，触发时中止+注入+重试）
     stream_rules: crate::stream_rules::StreamRuleEngine,
+
+    /// 树形任务跟踪（持久化到 .cncoder/task_tree.md）
+    task_tree: crate::task_tree::TaskTree,
 }
 
 impl AgentLoop {
@@ -1195,6 +1209,7 @@ impl AgentLoop {
             planned_steps: Vec::new(),
             session_log: None,
             stream_rules: crate::stream_rules::StreamRuleEngine::new(),
+            task_tree: crate::task_tree::TaskTree::new(),
         }
     }
 
@@ -2055,8 +2070,22 @@ impl AgentLoop {
     ///
     /// 用于 Plan Mode 生成计划文件时确定保存路径，
     /// 同时更新 PromptBuilder 的项目目录以支持技术栈检测。
+    /// 同时尝试从 `.cncoder/task_tree.md` 加载持久化的任务树。
     pub fn set_project_root(&mut self, root: PathBuf) {
         self.context.builder_mut().set_project_dir(root.clone());
+        // 尝试加载持久化的任务树
+        match crate::task_tree::TaskTree::load_from_disk_sync(&root) {
+            Ok(loaded) if loaded.total_count() > 0 => {
+                info!("已加载持久化任务树: {}", loaded.progress_summary());
+                self.task_tree = loaded;
+            }
+            Ok(_) => {
+                // 空树，无任务可恢复
+            }
+            Err(e) => {
+                warn!("加载任务树失败: {}", e);
+            }
+        }
         self.project_root = root;
     }
 
@@ -2075,6 +2104,26 @@ impl AgentLoop {
     /// 获取项目根目录
     pub fn project_root(&self) -> &PathBuf {
         &self.project_root
+    }
+
+    /// 获取任务树（只读）
+    pub fn task_tree(&self) -> &crate::task_tree::TaskTree {
+        &self.task_tree
+    }
+
+    /// 获取任务树（可变）
+    pub fn task_tree_mut(&mut self) -> &mut crate::task_tree::TaskTree {
+        &mut self.task_tree
+    }
+
+    /// 保存任务树到磁盘（异步）
+    ///
+    /// 将当前任务树保存到 `.cncoder/task_tree.md`。
+    /// 建议在任务状态变更后调用以实现跨会话持久化。
+    pub async fn save_task_tree(&self) {
+        if let Err(e) = self.task_tree.save_to_disk(&self.project_root).await {
+            warn!("保存任务树失败: {}", e);
+        }
     }
 
     /// 设置 Append-only 会话日志
@@ -2780,6 +2829,14 @@ impl AgentLoop {
                     self.handle_event(AgentEvent::FinalResponse).await?;
                     // 最终回复已在 step_decide 中提取
                     let final_text = self.extract_final_response();
+
+                    // 自动提交钩子（借鉴 Aider 的自动提交机制）
+                    if self.config.auto_commit_after_task {
+                        if let Err(e) = self.auto_commit().await {
+                            warn!("自动提交失败: {}", e);
+                        }
+                    }
+
                     let output = AgentOutput::Text(final_text);
                     let _ = self
                         .event_tx
@@ -4757,6 +4814,110 @@ impl AgentLoop {
         )
     }
 
+    /// 自动提交 Git 变更（借鉴 Aider 的自动提交机制）
+    ///
+    /// 在 Agent 完成一轮对话后自动执行：
+    /// 1. `git add -A` 暂存所有变更
+    /// 2. 检查是否有暂存变更（`git diff --cached --quiet`）
+    /// 3. 如有变更，生成提交信息并提交
+    ///
+    /// 提交信息从用户原始消息生成，截断到 72 字符。
+    async fn auto_commit(&self) -> CoreResult<()> {
+        use tokio::process::Command;
+
+        let working_dir = &self.project_root;
+
+        // Windows 下隐藏控制台窗口的辅助闭包
+        #[cfg(target_os = "windows")]
+        fn setup_no_window(cmd: &mut Command) {
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(not(target_os = "windows"))]
+        fn setup_no_window(_cmd: &mut Command) {}
+
+        // 步骤 1：git add -A
+        let mut add_cmd = Command::new("git");
+        add_cmd
+            .args(["add", "-A"])
+            .current_dir(working_dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        setup_no_window(&mut add_cmd);
+        let add_result = add_cmd
+            .output()
+            .await
+            .map_err(|e| CoreError::Internal(format!("git add 失败: {}", e)))?;
+
+        if !add_result.status.success() {
+            let stderr = String::from_utf8_lossy(&add_result.stderr);
+            return Err(CoreError::Internal(format!(
+                "git add 失败: {}",
+                stderr.trim()
+            )));
+        }
+
+        // 步骤 2：检查是否有暂存变更
+        let mut diff_cmd = Command::new("git");
+        diff_cmd
+            .args(["diff", "--cached", "--quiet"])
+            .current_dir(working_dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        setup_no_window(&mut diff_cmd);
+        let diff_result = diff_cmd
+            .output()
+            .await
+            .map_err(|e| CoreError::Internal(format!("git diff 失败: {}", e)))?;
+
+        // git diff --cached --quiet 退出码 0 = 无变更，1 = 有变更
+        if diff_result.status.code() == Some(0) {
+            debug!("自动提交：无暂存变更，跳过提交");
+            return Ok(());
+        }
+
+        // 步骤 3：生成提交信息并提交
+        let user_msg = self
+            .last_user_input
+            .as_deref()
+            .unwrap_or("auto-commit")
+            .trim();
+        // 截断到 72 字符（Git 推荐的提交标题长度）
+        let subject: String = user_msg.chars().take(72).collect();
+        let commit_message = if subject.is_empty() {
+            "chore: auto-commit".to_string()
+        } else {
+            format!("feat: {}", subject)
+        };
+
+        let mut commit_cmd = Command::new("git");
+        commit_cmd
+            .args(["commit", "-m", &commit_message])
+            .current_dir(working_dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        setup_no_window(&mut commit_cmd);
+        let commit_result = commit_cmd
+            .output()
+            .await
+            .map_err(|e| CoreError::Internal(format!("git commit 失败: {}", e)))?;
+
+        if !commit_result.status.success() {
+            let stderr = String::from_utf8_lossy(&commit_result.stderr);
+            return Err(CoreError::Internal(format!(
+                "git commit 失败: {}",
+                stderr.trim()
+            )));
+        }
+
+        let stdout = String::from_utf8_lossy(&commit_result.stdout);
+        info!("自动提交成功: {}", stdout.trim());
+        Ok(())
+    }
+
     /// 运行编辑后钩子（auto-lint / auto-test）
     ///
     /// 借鉴 Aider 的自动 lint 和自动测试修复机制：
@@ -5521,6 +5682,16 @@ mod tests {
         assert_eq!(agent.state(), AgentState::Idle);
         assert_eq!(agent.iteration(), 0);
         assert!(agent.is_waiting_for_user());
+    }
+
+    /// 测试 auto_commit_after_task 配置默认为 false
+    #[test]
+    fn test_auto_commit_config_default_false() {
+        let config = AgentLoopConfig::default();
+        assert!(
+            !config.auto_commit_after_task,
+            "auto_commit_after_task 应默认为 false 以避免意外提交"
+        );
     }
 
     /// 测试策略提示生成

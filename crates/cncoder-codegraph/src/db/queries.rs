@@ -1,0 +1,1145 @@
+//! SQL 查询构建器
+//!
+//! 对应 codegraph 的 src/db/QueryBuilder.ts
+//! 封装所有节点/边/文件的 CRUD 操作与全文搜索。
+
+use std::collections::HashMap;
+use rusqlite::Connection;
+use crate::error::CodeGraphResult;
+use crate::types::*;
+use super::models::{row_to_node, row_to_edge, row_to_file_entry, row_to_unresolved_reference};
+
+/// 查询构建器：封装所有数据库 CRUD 操作
+///
+/// 持有 `&Connection` 引用，生命周期与 `DatabaseConnection` 绑定。
+pub struct QueryBuilder<'a> {
+    conn: &'a Connection,
+}
+
+impl<'a> QueryBuilder<'a> {
+    /// 创建新的查询构建器
+    pub fn new(conn: &'a Connection) -> Self {
+        Self { conn }
+    }
+
+    /// 获取底层连接引用
+    pub fn connection(&self) -> &Connection {
+        self.conn
+    }
+
+    // ── Node 操作 ──
+
+    /// 插入或替换节点（基于 ID 主键）
+    ///
+    /// 使用 `INSERT OR REPLACE` 语义，重索引时自动覆盖旧记录。
+    /// FTS5 触发器会同步更新全文搜索索引。
+    pub fn insert_node(&self, node: &Node) -> CodeGraphResult<()> {
+        let decorators = serde_json::to_string(&node.decorators)?;
+        let type_parameters = serde_json::to_string(&node.type_parameters)?;
+        let visibility: Option<&str> = node.visibility.map(|v| v.as_str());
+
+        self.conn.execute(
+            "INSERT OR REPLACE INTO nodes (
+                id, kind, name, qualified_name, file_path, language,
+                start_line, end_line, start_column, end_column,
+                docstring, signature, visibility,
+                is_exported, is_async, is_static, is_abstract,
+                decorators, type_parameters, return_type, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rusqlite::params![
+                node.id,
+                node.kind.as_str(),
+                node.name,
+                node.qualified_name,
+                node.file_path,
+                node.language.as_str(),
+                node.start_line,
+                node.end_line,
+                node.start_column,
+                node.end_column,
+                node.docstring,
+                node.signature,
+                visibility,
+                node.is_exported as i32,
+                node.is_async as i32,
+                node.is_static as i32,
+                node.is_abstract as i32,
+                decorators,
+                type_parameters,
+                node.return_type,
+                node.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 批量插入节点（单事务）
+    pub fn insert_nodes_batch(&self, nodes: &[Node]) -> CodeGraphResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO nodes (
+                    id, kind, name, qualified_name, file_path, language,
+                    start_line, end_line, start_column, end_column,
+                    docstring, signature, visibility,
+                    is_exported, is_async, is_static, is_abstract,
+                    decorators, type_parameters, return_type, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )?;
+            for node in nodes {
+                let decorators = serde_json::to_string(&node.decorators)?;
+                let type_parameters = serde_json::to_string(&node.type_parameters)?;
+                let visibility: Option<&str> = node.visibility.map(|v| v.as_str());
+                stmt.execute(rusqlite::params![
+                    node.id,
+                    node.kind.as_str(),
+                    node.name,
+                    node.qualified_name,
+                    node.file_path,
+                    node.language.as_str(),
+                    node.start_line,
+                    node.end_line,
+                    node.start_column,
+                    node.end_column,
+                    node.docstring,
+                    node.signature,
+                    visibility,
+                    node.is_exported as i32,
+                    node.is_async as i32,
+                    node.is_static as i32,
+                    node.is_abstract as i32,
+                    decorators,
+                    type_parameters,
+                    node.return_type,
+                    node.updated_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 按 ID 查询单个节点
+    pub fn get_node_by_id(&self, id: &str) -> CodeGraphResult<Option<Node>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM nodes WHERE id = ?"
+        )?;
+        let mut rows = stmt.query_map([id], row_to_node)?;
+        match rows.next() {
+            Some(node) => Ok(Some(node?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 按 ID 批量查询节点，返回 ID → Node 的映射
+    pub fn get_nodes_by_ids(&self, ids: &[String]) -> CodeGraphResult<HashMap<String, Node>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let placeholders: Vec<&str> = ids.iter().map(|_| "?").collect();
+        let sql = format!(
+            "SELECT * FROM nodes WHERE id IN ({})",
+            placeholders.join(", ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(params.as_slice(), row_to_node)?;
+        let mut result = HashMap::new();
+        for row in rows {
+            let node = row?;
+            result.insert(node.id.clone(), node);
+        }
+        Ok(result)
+    }
+
+    /// 按文件路径查询所有节点（按起始行排序）
+    pub fn get_nodes_by_file(&self, file_path: &str) -> CodeGraphResult<Vec<Node>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM nodes WHERE file_path = ? ORDER BY start_line"
+        )?;
+        let rows = stmt.query_map([file_path], row_to_node)?;
+        let mut nodes = Vec::new();
+        for row in rows {
+            nodes.push(row?);
+        }
+        Ok(nodes)
+    }
+
+    /// 删除单个节点（级联删除关联边与未解析引用）
+    pub fn delete_node(&self, id: &str) -> CodeGraphResult<()> {
+        self.conn.execute("DELETE FROM nodes WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    /// 删除指定文件的所有节点（级联删除关联边与未解析引用）
+    pub fn delete_nodes_by_file(&self, file_path: &str) -> CodeGraphResult<()> {
+        self.conn.execute(
+            "DELETE FROM nodes WHERE file_path = ?",
+            [file_path],
+        )?;
+        Ok(())
+    }
+
+    /// 按名称查询节点（精确匹配）
+    pub fn get_nodes_by_name(&self, name: &str) -> CodeGraphResult<Vec<Node>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM nodes WHERE name = ? ORDER BY file_path, start_line"
+        )?;
+        let rows = stmt.query_map([name], row_to_node)?;
+        let mut nodes = Vec::new();
+        for row in rows {
+            nodes.push(row?);
+        }
+        Ok(nodes)
+    }
+
+    /// 按限定名查询节点（精确匹配）
+    pub fn get_node_by_qualified_name(&self, qualified_name: &str) -> CodeGraphResult<Option<Node>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM nodes WHERE qualified_name = ? LIMIT 1"
+        )?;
+        let mut rows = stmt.query_map([qualified_name], row_to_node)?;
+        match rows.next() {
+            Some(node) => Ok(Some(node?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 按 NodeKind 查询所有节点
+    pub fn get_nodes_by_kind(&self, kind: NodeKind) -> CodeGraphResult<Vec<Node>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM nodes WHERE kind = ? ORDER BY file_path, start_line"
+        )?;
+        let rows = stmt.query_map([kind.as_str()], row_to_node)?;
+        let mut nodes = Vec::new();
+        for row in rows {
+            nodes.push(row?);
+        }
+        Ok(nodes)
+    }
+
+    /// 查询依赖了指定文件的所有文件路径（跨文件边，排除 contains）
+    pub fn get_dependency_file_paths(&self, file_path: &str) -> CodeGraphResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT tgt.file_path AS fp
+             FROM edges e
+             JOIN nodes src ON src.id = e.source
+             JOIN nodes tgt ON tgt.id = e.target
+             WHERE src.file_path = ?
+               AND e.kind != 'contains'
+               AND tgt.file_path != ?"
+        )?;
+        let rows = stmt.query_map([file_path, file_path], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut paths = Vec::new();
+        for row in rows {
+            paths.push(row?);
+        }
+        Ok(paths)
+    }
+
+    /// 查询被指定文件依赖的所有文件路径（跨文件边，排除 contains）
+    pub fn get_dependent_file_paths(&self, file_path: &str) -> CodeGraphResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT src.file_path AS fp
+             FROM edges e
+             JOIN nodes tgt ON tgt.id = e.target
+             JOIN nodes src ON src.id = e.source
+             WHERE tgt.file_path = ?
+               AND e.kind != 'contains'
+               AND src.file_path != ?"
+        )?;
+        let rows = stmt.query_map([file_path, file_path], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut paths = Vec::new();
+        for row in rows {
+            paths.push(row?);
+        }
+        Ok(paths)
+    }
+
+    // ── Edge 操作 ──
+
+    /// 插入边（重复边自动忽略，基于唯一索引 `idx_edges_identity`）
+    pub fn insert_edge(&self, edge: &Edge) -> CodeGraphResult<()> {
+        let metadata: Option<String> = edge
+            .metadata
+            .as_ref()
+            .map(|v| serde_json::to_string(v).unwrap_or_default());
+        let line: Option<i64> = edge.line.map(|l| l as i64);
+        let col: Option<i64> = edge.column.map(|c| c as i64);
+        let provenance: Option<&str> = edge.provenance.map(|p| p.as_str());
+
+        self.conn.execute(
+            "INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rusqlite::params![
+                edge.source,
+                edge.target,
+                edge.kind.as_str(),
+                metadata,
+                line,
+                col,
+                provenance,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 批量插入边（单事务）
+    pub fn insert_edges_batch(&self, edges: &[Edge]) -> CodeGraphResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )?;
+            for edge in edges {
+                let metadata: Option<String> = edge
+                    .metadata
+                    .as_ref()
+                    .map(|v| serde_json::to_string(v).unwrap_or_default());
+                let line: Option<i64> = edge.line.map(|l| l as i64);
+                let col: Option<i64> = edge.column.map(|c| c as i64);
+                let provenance: Option<&str> = edge.provenance.map(|p| p.as_str());
+                stmt.execute(rusqlite::params![
+                    edge.source,
+                    edge.target,
+                    edge.kind.as_str(),
+                    metadata,
+                    line,
+                    col,
+                    provenance,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 查询节点的出边
+    ///
+    /// `kinds` 为 None 时查询所有类型的出边；为 Some 时仅查询指定类型。
+    pub fn get_outgoing_edges(
+        &self,
+        node_id: &str,
+        kinds: Option<&[EdgeKind]>,
+    ) -> CodeGraphResult<Vec<Edge>> {
+        self.query_edges("source", node_id, kinds)
+    }
+
+    /// 查询节点的入边
+    pub fn get_incoming_edges(
+        &self,
+        node_id: &str,
+        kinds: Option<&[EdgeKind]>,
+    ) -> CodeGraphResult<Vec<Edge>> {
+        self.query_edges("target", node_id, kinds)
+    }
+
+    /// 查询两个节点之间的所有边
+    pub fn get_edges_between(&self, source: &str, target: &str) -> CodeGraphResult<Vec<Edge>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM edges WHERE source = ? AND target = ?"
+        )?;
+        let rows = stmt.query_map([source, target], row_to_edge)?;
+        let mut edges = Vec::new();
+        for row in rows {
+            edges.push(row?);
+        }
+        Ok(edges)
+    }
+
+    /// 删除两个节点之间指定类型的边
+    pub fn delete_edges(&self, source: &str, target: &str, kind: Option<&EdgeKind>) -> CodeGraphResult<()> {
+        match kind {
+            Some(k) => {
+                self.conn.execute(
+                    "DELETE FROM edges WHERE source = ? AND target = ? AND kind = ?",
+                    rusqlite::params![source, target, k.as_str()],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM edges WHERE source = ? AND target = ?",
+                    [source, target],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 内部辅助：按 direction 列查询节点关联的边
+    fn query_edges(
+        &self,
+        direction_col: &str,
+        node_id: &str,
+        kinds: Option<&[EdgeKind]>,
+    ) -> CodeGraphResult<Vec<Edge>> {
+        let kind_slice = kinds.unwrap_or(&[]);
+        let sql = if kind_slice.is_empty() {
+            format!("SELECT * FROM edges WHERE {} = ? ORDER BY line", direction_col)
+        } else {
+            let placeholders: Vec<&str> = kind_slice.iter().map(|_| "?").collect();
+            format!(
+                "SELECT * FROM edges WHERE {} = ? AND kind IN ({}) ORDER BY line",
+                direction_col,
+                placeholders.join(", ")
+            )
+        };
+
+        let kind_strs: Vec<String> = kind_slice.iter().map(|k| k.as_str().to_string()).collect();
+        let mut param_values: Vec<&dyn rusqlite::ToSql> = vec![&node_id];
+        for s in &kind_strs {
+            param_values.push(s);
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(param_values.as_slice(), row_to_edge)?;
+        let mut edges = Vec::new();
+        for row in rows {
+            edges.push(row?);
+        }
+        Ok(edges)
+    }
+
+    // ── 全文搜索 ──
+
+    /// 全文搜索节点
+    ///
+    /// 使用 FTS5 的 bm25 评分函数排序。查询词按空白拆分，每个词作为前缀匹配。
+    /// `options.kinds` 和 `options.languages` 可选用于过滤结果。
+    pub fn search_nodes(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+    ) -> CodeGraphResult<Vec<SearchResult>> {
+        let fts_query = build_fts_query(query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut sql = String::from(
+            "SELECT n.*, bm25(nodes_fts) as score \
+             FROM nodes_fts \
+             JOIN nodes n ON n.id = nodes_fts.id \
+             WHERE nodes_fts MATCH ?",
+        );
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(fts_query)];
+
+        if !options.kinds.is_empty() {
+            let placeholders: Vec<&str> = options.kinds.iter().map(|_| "?").collect();
+            sql.push_str(&format!(" AND n.kind IN ({})", placeholders.join(", ")));
+            for kind in &options.kinds {
+                params.push(Box::new(kind.as_str().to_string()));
+            }
+        }
+
+        if !options.languages.is_empty() {
+            let placeholders: Vec<&str> = options.languages.iter().map(|_| "?").collect();
+            sql.push_str(&format!(" AND n.language IN ({})", placeholders.join(", ")));
+            for lang in &options.languages {
+                params.push(Box::new(lang.as_str().to_string()));
+            }
+        }
+
+        sql.push_str(" ORDER BY bm25(nodes_fts) LIMIT ?");
+        params.push(Box::new(options.limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let rows = stmt.query_map(param_refs.as_slice(), |row| {
+            let node = row_to_node(row)?;
+            let score: f64 = row.get("score")?;
+            Ok(SearchResult {
+                node,
+                score: -score, // bm25 返回负值（越小越好），取反使越大越好
+                highlights: Vec::new(),
+            })
+        })?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+        Ok(results)
+    }
+
+    // ── File 操作 ──
+
+    /// 插入或更新文件记录
+    pub fn upsert_file(&self, file: &FileEntry) -> CodeGraphResult<()> {
+        let errors = serde_json::to_string(&file.errors)?;
+
+        self.conn.execute(
+            "INSERT OR REPLACE INTO files (
+                path, content_hash, language, size, modified_at, indexed_at, node_count, errors
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rusqlite::params![
+                file.path,
+                file.content_hash,
+                file.language.as_str(),
+                file.size,
+                file.modified_at,
+                file.indexed_at,
+                file.node_count,
+                errors,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 按路径查询单个文件记录
+    pub fn get_file(&self, path: &str) -> CodeGraphResult<Option<FileEntry>> {
+        let mut stmt = self.conn.prepare("SELECT * FROM files WHERE path = ?")?;
+        let mut rows = stmt.query_map([path], row_to_file_entry)?;
+        match rows.next() {
+            Some(file) => Ok(Some(file?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 查询所有已追踪的文件记录
+    pub fn get_all_files(&self) -> CodeGraphResult<Vec<FileEntry>> {
+        let mut stmt = self.conn.prepare("SELECT * FROM files ORDER BY path")?;
+        let rows = stmt.query_map([], row_to_file_entry)?;
+        let mut files = Vec::new();
+        for row in rows {
+            files.push(row?);
+        }
+        Ok(files)
+    }
+
+    /// 删除文件记录及其所有节点（级联删除关联边与未解析引用）
+    pub fn delete_file(&self, path: &str) -> CodeGraphResult<()> {
+        // 先删节点（触发 FK 级联删除 edges 和 unresolved_refs）
+        self.delete_nodes_by_file(path)?;
+        // 再删文件记录
+        self.conn.execute("DELETE FROM files WHERE path = ?", [path])?;
+        Ok(())
+    }
+
+    /// 按内容哈希查询文件（用于增量同步判断文件是否变更）
+    pub fn get_files_by_hash(&self, content_hash: &str) -> CodeGraphResult<Vec<FileEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM files WHERE content_hash = ?"
+        )?;
+        let rows = stmt.query_map([content_hash], row_to_file_entry)?;
+        let mut files = Vec::new();
+        for row in rows {
+            files.push(row?);
+        }
+        Ok(files)
+    }
+
+    // ── 未解析引用操作 ──
+
+    /// 批量插入未解析引用
+    ///
+    /// 使用 `INSERT OR REPLACE` 语义，重索引时自动覆盖旧记录。
+    /// `from_node_id` 外键级联：删除节点时自动删除关联的未解析引用。
+    pub fn insert_unresolved_references_batch(
+        &self,
+        refs: &[UnresolvedReference],
+    ) -> CodeGraphResult<()> {
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO unresolved_refs
+                    (from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )?;
+            for r in refs {
+                let candidates = serde_json::to_string(&r.candidates).unwrap_or_else(|_| "[]".into());
+                stmt.execute(rusqlite::params![
+                    r.from_node_id,
+                    r.reference_name,
+                    r.reference_kind,
+                    r.line,
+                    r.column,
+                    candidates,
+                    r.file_path,
+                    r.language.as_str(),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 获取所有未解析引用
+    pub fn get_all_unresolved_references(&self) -> CodeGraphResult<Vec<UnresolvedReference>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language
+             FROM unresolved_refs ORDER BY file_path, line",
+        )?;
+        let rows = stmt.query_map([], row_to_unresolved_reference)?;
+        let mut refs = Vec::new();
+        for row in rows {
+            refs.push(row?);
+        }
+        Ok(refs)
+    }
+
+    /// 获取指定文件的未解析引用数量
+    pub fn get_unresolved_references_count(&self) -> CodeGraphResult<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM unresolved_refs",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
+    /// 删除指定文件的所有未解析引用
+    pub fn delete_unresolved_references_by_file(&self, file_path: &str) -> CodeGraphResult<()> {
+        self.conn.execute(
+            "DELETE FROM unresolved_refs WHERE file_path = ?",
+            [file_path],
+        )?;
+        Ok(())
+    }
+
+    /// 删除指定的已解析引用（按 from_node_id + reference_name + reference_kind 三元组）
+    ///
+    /// 用于解析成功后清理 `unresolved_refs` 表，使后续统计准确。
+    pub fn delete_resolved_references(
+        &self,
+        resolved: &[(String, String, String)],
+    ) -> CodeGraphResult<()> {
+        if resolved.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM unresolved_refs
+                 WHERE from_node_id = ? AND reference_name = ? AND reference_kind = ?",
+            )?;
+            for (node_id, name, kind) in resolved {
+                stmt.execute(rusqlite::params![node_id, name, kind])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 按限定名查询所有节点（精确匹配，返回全部候选）
+    ///
+    /// 用于引用解析：当 `reference_name` 形如 `Type::method` 时，
+    /// 直接与 `qualified_name` 精确匹配以定位目标节点。
+    pub fn get_nodes_by_qualified_name_exact(
+        &self,
+        qualified_name: &str,
+    ) -> CodeGraphResult<Vec<Node>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM nodes WHERE qualified_name = ? ORDER BY file_path, start_line",
+        )?;
+        let rows = stmt.query_map([qualified_name], row_to_node)?;
+        let mut nodes = Vec::new();
+        for row in rows {
+            nodes.push(row?);
+        }
+        Ok(nodes)
+    }
+
+    /// 获取所有节点的名称集合（用于快速预过滤）
+    pub fn get_all_node_names(&self) -> CodeGraphResult<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT DISTINCT name FROM nodes")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut names = Vec::new();
+        for row in rows {
+            names.push(row?);
+        }
+        Ok(names)
+    }
+
+    // ── 统计 ──
+
+    /// 获取图谱统计信息
+    pub fn get_stats(&self) -> CodeGraphResult<GraphStats> {
+        let node_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))?;
+        let edge_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM edges", [], |row| row.get(0))?;
+        let file_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))?;
+
+        let nodes_by_kind = self.count_grouped("SELECT kind, COUNT(*) FROM nodes GROUP BY kind")?;
+        let edges_by_kind = self.count_grouped("SELECT kind, COUNT(*) FROM edges GROUP BY kind")?;
+        let files_by_language =
+            self.count_grouped("SELECT language, COUNT(*) FROM files GROUP BY language")?;
+
+        let db_size_bytes = self
+            .conn
+            .path()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let last_updated: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(updated_at), 0) FROM nodes", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(0);
+
+        Ok(GraphStats {
+            node_count: node_count as usize,
+            edge_count: edge_count as usize,
+            file_count: file_count as usize,
+            nodes_by_kind,
+            edges_by_kind,
+            files_by_language,
+            db_size_bytes,
+            last_updated,
+        })
+    }
+
+    /// 内部辅助：执行 `SELECT key, COUNT(*) ... GROUP BY key` 并返回 HashMap
+    fn count_grouped(&self, sql: &str) -> CodeGraphResult<HashMap<String, usize>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (key, count) = row?;
+            map.insert(key, count);
+        }
+        Ok(map)
+    }
+}
+
+/// 构建 FTS5 查询字符串
+///
+/// 将用户输入按空白拆分，每个词包裹在双引号中（转义内部引号）并追加 `*`
+/// 实现前缀匹配。各词之间用空格连接（FTS5 默认为 AND 语义）。
+///
+/// 示例：`"calculate total"` → `"calculate"* "total"*`
+fn build_fts_query(query: &str) -> String {
+    query
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            let escaped = t.replace('"', "\"\"");
+            format!("\"{}\"*", escaped)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::DatabaseConnection;
+    use tempfile::TempDir;
+
+    fn setup_db() -> (TempDir, DatabaseConnection) {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("test.db");
+        let db = DatabaseConnection::initialize(&db_path).unwrap();
+        (tmp, db)
+    }
+
+    #[test]
+    fn test_build_fts_query() {
+        assert_eq!(build_fts_query("calculate"), r#""calculate"*"#);
+        assert_eq!(build_fts_query("calculate total"), r#""calculate"* "total"*"#);
+        assert_eq!(build_fts_query(""), "");
+        assert_eq!(build_fts_query("   "), "");
+        // 特殊字符转义
+        assert_eq!(build_fts_query(r#"a"b"#), r#""a""b"*"#);
+    }
+
+    #[test]
+    fn test_batch_insert_nodes() {
+        let (_tmp, db) = setup_db();
+        let qb = QueryBuilder::new(db.connection());
+
+        let nodes = vec![
+            Node {
+                id: "batch_1".to_string(),
+                kind: NodeKind::Function,
+                name: "f1".to_string(),
+                qualified_name: "src/a.rs::f1".to_string(),
+                file_path: "src/a.rs".to_string(),
+                language: Language::Rust,
+                updated_at: 100,
+                ..Default::default()
+            },
+            Node {
+                id: "batch_2".to_string(),
+                kind: NodeKind::Struct,
+                name: "S1".to_string(),
+                qualified_name: "src/a.rs::S1".to_string(),
+                file_path: "src/a.rs".to_string(),
+                language: Language::Rust,
+                updated_at: 100,
+                ..Default::default()
+            },
+        ];
+        qb.insert_nodes_batch(&nodes).unwrap();
+
+        assert!(qb.get_node_by_id("batch_1").unwrap().is_some());
+        assert!(qb.get_node_by_id("batch_2").unwrap().is_some());
+
+        let file_nodes = qb.get_nodes_by_file("src/a.rs").unwrap();
+        assert_eq!(file_nodes.len(), 2);
+    }
+
+    #[test]
+    fn test_batch_insert_edges() {
+        let (_tmp, db) = setup_db();
+        let qb = QueryBuilder::new(db.connection());
+
+        qb.insert_node(&Node {
+            id: "a".to_string(),
+            kind: NodeKind::Function,
+            name: "a".to_string(),
+            qualified_name: "a".to_string(),
+            file_path: "f.rs".to_string(),
+            language: Language::Rust,
+            updated_at: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        qb.insert_node(&Node {
+            id: "b".to_string(),
+            kind: NodeKind::Function,
+            name: "b".to_string(),
+            qualified_name: "b".to_string(),
+            file_path: "f.rs".to_string(),
+            language: Language::Rust,
+            updated_at: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let edges = vec![
+            Edge {
+                source: "a".to_string(),
+                target: "b".to_string(),
+                kind: EdgeKind::Calls,
+                ..Default::default()
+            },
+            Edge {
+                source: "a".to_string(),
+                target: "b".to_string(),
+                kind: EdgeKind::References,
+                ..Default::default()
+            },
+        ];
+        qb.insert_edges_batch(&edges).unwrap();
+
+        let outgoing = qb.get_outgoing_edges("a", None).unwrap();
+        assert_eq!(outgoing.len(), 2);
+    }
+
+    #[test]
+    fn test_edge_uniqueness() {
+        let (_tmp, db) = setup_db();
+        let qb = QueryBuilder::new(db.connection());
+
+        qb.insert_node(&Node {
+            id: "x".to_string(),
+            kind: NodeKind::Function,
+            name: "x".to_string(),
+            qualified_name: "x".to_string(),
+            file_path: "f.rs".to_string(),
+            language: Language::Rust,
+            updated_at: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        qb.insert_node(&Node {
+            id: "y".to_string(),
+            kind: NodeKind::Function,
+            name: "y".to_string(),
+            qualified_name: "y".to_string(),
+            file_path: "f.rs".to_string(),
+            language: Language::Rust,
+            updated_at: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let edge = Edge {
+            source: "x".to_string(),
+            target: "y".to_string(),
+            kind: EdgeKind::Calls,
+            line: Some(10),
+            ..Default::default()
+        };
+        qb.insert_edge(&edge).unwrap();
+        // 重复插入应被忽略
+        qb.insert_edge(&edge).unwrap();
+
+        let outgoing = qb.get_outgoing_edges("x", None).unwrap();
+        assert_eq!(outgoing.len(), 1);
+    }
+
+    #[test]
+    fn test_filtered_edge_query() {
+        let (_tmp, db) = setup_db();
+        let qb = QueryBuilder::new(db.connection());
+
+        qb.insert_node(&Node {
+            id: "s".to_string(),
+            kind: NodeKind::Function,
+            name: "s".to_string(),
+            qualified_name: "s".to_string(),
+            file_path: "f.rs".to_string(),
+            language: Language::Rust,
+            updated_at: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        qb.insert_node(&Node {
+            id: "t".to_string(),
+            kind: NodeKind::Function,
+            name: "t".to_string(),
+            qualified_name: "t".to_string(),
+            file_path: "f.rs".to_string(),
+            language: Language::Rust,
+            updated_at: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+        qb.insert_edge(&Edge {
+            source: "s".to_string(),
+            target: "t".to_string(),
+            kind: EdgeKind::Calls,
+            ..Default::default()
+        })
+        .unwrap();
+        qb.insert_edge(&Edge {
+            source: "s".to_string(),
+            target: "t".to_string(),
+            kind: EdgeKind::References,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 过滤 Calls
+        let calls = qb
+            .get_outgoing_edges("s", Some(&[EdgeKind::Calls]))
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].kind, EdgeKind::Calls);
+
+        // 过滤多个类型
+        let both = qb
+            .get_outgoing_edges(
+                "s",
+                Some(&[EdgeKind::Calls, EdgeKind::References]),
+            )
+            .unwrap();
+        assert_eq!(both.len(), 2);
+    }
+
+    #[test]
+    fn test_search_with_filters() {
+        let (_tmp, db) = setup_db();
+        let qb = QueryBuilder::new(db.connection());
+
+        qb.insert_node(&Node {
+            id: "rust_func".to_string(),
+            kind: NodeKind::Function,
+            name: "calculate".to_string(),
+            qualified_name: "src/main.rs::calculate".to_string(),
+            file_path: "src/main.rs".to_string(),
+            language: Language::Rust,
+            updated_at: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        qb.insert_node(&Node {
+            id: "py_func".to_string(),
+            kind: NodeKind::Function,
+            name: "calculate".to_string(),
+            qualified_name: "src/main.py::calculate".to_string(),
+            file_path: "src/main.py".to_string(),
+            language: Language::Python,
+            updated_at: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 无过滤
+        let all = qb
+            .search_nodes("calculate", &SearchOptions::default())
+            .unwrap();
+        assert_eq!(all.len(), 2);
+
+        // 过滤 Rust
+        let rust_only = qb
+            .search_nodes(
+                "calculate",
+                &SearchOptions {
+                    languages: vec![Language::Rust],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rust_only.len(), 1);
+        assert_eq!(rust_only[0].node.language, Language::Rust);
+
+        // 过滤类型
+        let funcs = qb
+            .search_nodes(
+                "calculate",
+                &SearchOptions {
+                    kinds: vec![NodeKind::Function],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(funcs.len(), 2);
+    }
+
+    #[test]
+    fn test_get_stats() {
+        let (_tmp, db) = setup_db();
+        let qb = QueryBuilder::new(db.connection());
+
+        qb.insert_node(&Node {
+            id: "n1".to_string(),
+            kind: NodeKind::Function,
+            name: "f".to_string(),
+            qualified_name: "f".to_string(),
+            file_path: "a.rs".to_string(),
+            language: Language::Rust,
+            updated_at: 100,
+            ..Default::default()
+        })
+        .unwrap();
+        qb.upsert_file(&FileEntry {
+            path: "a.rs".to_string(),
+            content_hash: "h1".to_string(),
+            language: Language::Rust,
+            size: 100,
+            modified_at: 1,
+            indexed_at: 2,
+            node_count: 1,
+            errors: Vec::new(),
+        })
+        .unwrap();
+
+        let stats = qb.get_stats().unwrap();
+        assert_eq!(stats.node_count, 1);
+        assert_eq!(stats.file_count, 1);
+        assert_eq!(stats.nodes_by_kind.get("function"), Some(&1));
+        assert_eq!(stats.files_by_language.get("rust"), Some(&1));
+    }
+
+    #[test]
+    fn test_delete_node_cascades_edges() {
+        let (_tmp, db) = setup_db();
+        let qb = QueryBuilder::new(db.connection());
+
+        qb.insert_node(&Node {
+            id: "p".to_string(),
+            kind: NodeKind::Function,
+            name: "p".to_string(),
+            qualified_name: "p".to_string(),
+            file_path: "f.rs".to_string(),
+            language: Language::Rust,
+            updated_at: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        qb.insert_node(&Node {
+            id: "q".to_string(),
+            kind: NodeKind::Function,
+            name: "q".to_string(),
+            qualified_name: "q".to_string(),
+            file_path: "f.rs".to_string(),
+            language: Language::Rust,
+            updated_at: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        qb.insert_edge(&Edge {
+            source: "p".to_string(),
+            target: "q".to_string(),
+            kind: EdgeKind::Calls,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 删除 p，应级联删除其出边
+        qb.delete_node("p").unwrap();
+        assert!(qb.get_node_by_id("p").unwrap().is_none());
+        let remaining_edges = qb.get_outgoing_edges("p", None).unwrap();
+        assert_eq!(remaining_edges.len(), 0);
+        // q 的入边也应被删除
+        let incoming = qb.get_incoming_edges("q", None).unwrap();
+        assert_eq!(incoming.len(), 0);
+    }
+
+    #[test]
+    fn test_get_nodes_by_ids() {
+        let (_tmp, db) = setup_db();
+        let qb = QueryBuilder::new(db.connection());
+
+        for i in 0..5 {
+            qb.insert_node(&Node {
+                id: format!("id_{}", i),
+                kind: NodeKind::Variable,
+                name: format!("v{}", i),
+                qualified_name: format!("v{}", i),
+                file_path: "f.rs".to_string(),
+                language: Language::Rust,
+                updated_at: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let ids = vec!["id_1".to_string(), "id_3".to_string(), "id_5".to_string()];
+        let result = qb.get_nodes_by_ids(&ids).unwrap();
+        assert_eq!(result.len(), 2); // id_5 不存在
+        assert!(result.contains_key("id_1"));
+        assert!(result.contains_key("id_3"));
+
+        // 空列表
+        let empty = qb.get_nodes_by_ids(&[]).unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn test_get_node_by_qualified_name() {
+        let (_tmp, db) = setup_db();
+        let qb = QueryBuilder::new(db.connection());
+
+        qb.insert_node(&Node {
+            id: "qn_test".to_string(),
+            kind: NodeKind::Struct,
+            name: "MyStruct".to_string(),
+            qualified_name: "src/lib.rs::MyStruct".to_string(),
+            file_path: "src/lib.rs".to_string(),
+            language: Language::Rust,
+            updated_at: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let found = qb.get_node_by_qualified_name("src/lib.rs::MyStruct").unwrap();
+        assert!(found.is_some());
+        assert_eq!(found.unwrap().kind, NodeKind::Struct);
+
+        let not_found = qb.get_node_by_qualified_name("nonexistent").unwrap();
+        assert!(not_found.is_none());
+    }
+}

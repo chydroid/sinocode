@@ -1795,6 +1795,30 @@ async fn match_tool_and_execute(
         "output_style" => execute_output_style(args, context).await,
         "release_notes" => execute_release_notes(args, context).await,
         "version" => execute_version(args, context).await,
+        // ── 质量检查工具 ──
+        "lint" => execute_lint(args, context).await,
+        "format" => execute_format(args, context).await,
+        "check_dependencies" => execute_check_dependencies(args, context).await,
+        // ── CodeGraph 工具 ──
+        "codegraph_init" => crate::codegraph_tools::execute_codegraph_init(args, context).await,
+        "codegraph_sync" => crate::codegraph_tools::execute_codegraph_sync(args, context).await,
+        "codegraph_search" => crate::codegraph_tools::execute_codegraph_search(args, context).await,
+        "codegraph_callers" => crate::codegraph_tools::execute_codegraph_callers(args, context).await,
+        "codegraph_callees" => crate::codegraph_tools::execute_codegraph_callees(args, context).await,
+        "codegraph_impact" => crate::codegraph_tools::execute_codegraph_impact(args, context).await,
+        "codegraph_node" => crate::codegraph_tools::execute_codegraph_node(args, context).await,
+        "codegraph_explore" => crate::codegraph_tools::execute_codegraph_explore(args, context).await,
+        "codegraph_status" => crate::codegraph_tools::execute_codegraph_status(args, context).await,
+        "codegraph_files" => crate::codegraph_tools::execute_codegraph_files(args, context).await,
+        "codegraph_references" => crate::codegraph_tools::execute_codegraph_references(args, context).await,
+        "codegraph_hierarchy" => crate::codegraph_tools::execute_codegraph_hierarchy(args, context).await,
+        "codegraph_dead_code" => crate::codegraph_tools::execute_codegraph_dead_code(args, context).await,
+        "codegraph_circular" => crate::codegraph_tools::execute_codegraph_circular(args, context).await,
+        // ── 工作流工具 ──
+        "test_affected" => crate::codegraph_tools::execute_test_affected(args, context).await,
+        // ── 重构工具 ──
+        "rename_symbol" => crate::codegraph_tools::execute_rename_symbol(args, context).await,
+        "extract_function" => crate::codegraph_tools::execute_extract_function(args, context).await,
         _ => Err(ToolError::ExecutionFailed {
             tool: tool_name.to_string(),
             message: format!("工具 '{}' 尚未实现执行逻辑", tool_name),
@@ -7334,6 +7358,264 @@ async fn execute_version(_args: &serde_json::Value, _context: &ToolContext) -> T
 }
 
 // =============================================================================
+// 质量检查工具（lint / format / check_dependencies）
+// =============================================================================
+// 注意：cncoder-tools 不能依赖 cncoder-core（cncoder-core 已依赖 cncoder-tools），
+// 因此这里实现轻量版的项目类型检测，逻辑与 cncoder-core::post_edit 一致。
+
+/// 检测项目类型（返回 "rust" / "javascript" / "python" / "go" / "unknown"）
+pub(crate) fn detect_project_type_tool(working_dir: &Path) -> &'static str {
+    if working_dir.join("Cargo.toml").exists() {
+        "rust"
+    } else if working_dir.join("package.json").exists() {
+        "javascript"
+    } else if working_dir.join("pyproject.toml").exists()
+        || working_dir.join("setup.py").exists()
+        || working_dir.join("requirements.txt").exists()
+    {
+        "python"
+    } else if working_dir.join("go.mod").exists() {
+        "go"
+    } else {
+        "unknown"
+    }
+}
+
+/// 运行命令并捕获输出（Windows 隐藏控制台窗口）
+pub(crate) async fn run_tool_command(
+    program: &str,
+    args: &[&str],
+    working_dir: &Path,
+    timeout_secs: u64,
+) -> Result<(i32, String, String), String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .current_dir(working_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = cmd.spawn().map_err(|e| format!("启动命令失败: {}", e))?;
+    let result = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await;
+    match result {
+        Ok(Ok(output)) => {
+            let exit_code = output.status.code().unwrap_or(-1);
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            Ok((exit_code, stdout, stderr))
+        }
+        Ok(Err(e)) => Err(format!("等待命令失败: {}", e)),
+        Err(_) => Err("命令执行超时".to_string()),
+    }
+}
+
+/// lint: 对项目运行 linter
+async fn execute_lint(_args: &serde_json::Value, context: &ToolContext) -> ToolResult<ToolExecutionResult> {
+    let working_dir = PathBuf::from(&context.working_dir);
+    let project_type = detect_project_type_tool(&working_dir);
+
+    let (program, args): (&str, Vec<&str>) = match project_type {
+        "rust" => ("cargo", vec!["clippy", "--all-targets", "--", "-D", "warnings"]),
+        "python" => ("ruff", vec!["check", "."]),
+        "javascript" => ("npx", vec!["eslint", "."]),
+        "go" => ("go", vec!["vet", "./..."]),
+        _ => {
+            return Ok(ToolExecutionResult::failure(
+                "lint",
+                "无法识别项目类型（未找到 Cargo.toml/package.json/pyproject.toml/go.mod）",
+            ))
+        }
+    };
+
+    let result = run_tool_command(program, &args, &working_dir, 120).await;
+    match result {
+        Ok((exit_code, stdout, stderr)) => {
+            if exit_code == 0 {
+                Ok(ToolExecutionResult::success(
+                    "lint",
+                    format!("✓ Lint 检查通过（项目类型: {}）", project_type),
+                ))
+            } else {
+                let combined = if stderr.is_empty() {
+                    stdout
+                } else {
+                    format!("{}\n{}", stdout, stderr)
+                };
+                let error_count = combined
+                    .lines()
+                    .filter(|l| {
+                        l.contains("error") || l.contains("ERROR") || l.contains("Error[")
+                    })
+                    .count();
+                let output = format!(
+                    "✗ Lint 检查失败（项目类型: {}，约 {} 个错误）\n\n{}",
+                    project_type,
+                    error_count,
+                    truncate_output_smart(&combined, 30000)
+                );
+                Ok(ToolExecutionResult::success("lint", output))
+            }
+        }
+        Err(e) => {
+            // linter 不可用（如 ruff/eslint 未安装）不算失败，返回提示
+            Ok(ToolExecutionResult::success(
+                "lint",
+                format!("⚠ Lint 工具不可用（项目类型: {}）：{}", project_type, e),
+            ))
+        }
+    }
+}
+
+/// format: 对项目运行格式化工具
+async fn execute_format(_args: &serde_json::Value, context: &ToolContext) -> ToolResult<ToolExecutionResult> {
+    let working_dir = PathBuf::from(&context.working_dir);
+    let project_type = detect_project_type_tool(&working_dir);
+
+    let (program, args): (&str, Vec<&str>) = match project_type {
+        "rust" => ("cargo", vec!["fmt"]),
+        "python" => ("ruff", vec!["format", "."]),
+        "javascript" => ("npx", vec!["prettier", "--write", "."]),
+        "go" => ("gofmt", vec!["-w", "."]),
+        _ => {
+            return Ok(ToolExecutionResult::failure(
+                "format",
+                "无法识别项目类型（未找到 Cargo.toml/package.json/pyproject.toml/go.mod）",
+            ))
+        }
+    };
+
+    let result = run_tool_command(program, &args, &working_dir, 60).await;
+    match result {
+        Ok((exit_code, stdout, stderr)) => {
+            if exit_code == 0 {
+                Ok(ToolExecutionResult::success(
+                    "format",
+                    format!("✓ 格式化完成（项目类型: {}）", project_type),
+                ))
+            } else {
+                let combined = if stderr.is_empty() {
+                    stdout
+                } else {
+                    format!("{}\n{}", stdout, stderr)
+                };
+                let output = format!(
+                    "✗ 格式化失败（项目类型: {}）\n\n{}",
+                    project_type,
+                    truncate_output_smart(&combined, 30000)
+                );
+                Ok(ToolExecutionResult::success("format", output))
+            }
+        }
+        Err(e) => Ok(ToolExecutionResult::success(
+            "format",
+            format!("⚠ 格式化工具不可用（项目类型: {}）：{}", project_type, e),
+        )),
+    }
+}
+
+/// check_dependencies: 检查依赖过期和漏洞
+async fn execute_check_dependencies(
+    _args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let working_dir = PathBuf::from(&context.working_dir);
+    let project_type = detect_project_type_tool(&working_dir);
+
+    // 选择 outdated 和 audit 命令
+    let (outdated_program, outdated_args): (&str, Vec<&str>) = match project_type {
+        "rust" => ("cargo", vec!["outdated"]),
+        "javascript" => ("npm", vec!["outdated"]),
+        "python" => ("pip", vec!["list", "--outdated"]),
+        "go" => ("go", vec!["list", "-m", "-u", "all"]),
+        _ => {
+            return Ok(ToolExecutionResult::failure(
+                "check_dependencies",
+                "无法识别项目类型（未找到 Cargo.toml/package.json/pyproject.toml/go.mod）",
+            ))
+        }
+    };
+    let (audit_program, audit_args): (&str, Vec<&str>) = match project_type {
+        "rust" => ("cargo", vec!["audit"]),
+        "javascript" => ("npm", vec!["audit"]),
+        "python" => ("pip-audit", vec![]),
+        "go" => ("govulncheck", vec!["./..."]),
+        _ => {
+            return Ok(ToolExecutionResult::failure(
+                "check_dependencies",
+                "无法识别项目类型（未找到 Cargo.toml/package.json/pyproject.toml/go.mod）",
+            ))
+        }
+    };
+
+    let mut report = format!("# 依赖检查报告（项目类型: {}）\n\n", project_type);
+
+    // 运行 outdated 命令
+    report.push_str("## 过期依赖\n\n");
+    match run_tool_command(outdated_program, &outdated_args, &working_dir, 60).await {
+        Ok((exit_code, stdout, stderr)) => {
+            let combined = if stdout.is_empty() { stderr } else { stdout };
+            if exit_code == 0 && combined.trim().is_empty() {
+                report.push_str("✓ 所有依赖均为最新版本\n");
+            } else if exit_code == 0 {
+                report.push_str(&truncate_output_smart(&combined, 15000));
+                report.push('\n');
+            } else {
+                report.push_str(&format!(
+                    "⚠ 检查过期依赖返回非零退出码（{}），可能工具未安装：\n{}\n",
+                    exit_code,
+                    truncate_output_smart(&combined, 5000)
+                ));
+            }
+        }
+        Err(e) => {
+            report.push_str(&format!(
+                "⚠ 无法运行 {}（可能未安装）：{}\n",
+                outdated_program, e
+            ));
+        }
+    }
+
+    // 运行 audit 命令
+    report.push_str("\n## 已知漏洞\n\n");
+    match run_tool_command(audit_program, &audit_args, &working_dir, 60).await {
+        Ok((exit_code, stdout, stderr)) => {
+            let combined = if stdout.is_empty() { stderr } else { stdout };
+            if exit_code == 0 && combined.trim().is_empty() {
+                report.push_str("✓ 未发现已知漏洞\n");
+            } else if exit_code == 0 {
+                report.push_str(&truncate_output_smart(&combined, 15000));
+                report.push('\n');
+            } else {
+                report.push_str(&format!(
+                    "⚠ 漏洞扫描返回非零退出码（{}）：\n{}\n",
+                    exit_code,
+                    truncate_output_smart(&combined, 5000)
+                ));
+            }
+        }
+        Err(e) => {
+            report.push_str(&format!(
+                "⚠ 无法运行 {}（建议安装以启用漏洞扫描）：{}\n",
+                audit_program, e
+            ));
+        }
+    }
+
+    Ok(ToolExecutionResult::success(
+        "check_dependencies",
+        report,
+    ))
+}
+
+// =============================================================================
 // 单元测试
 // =============================================================================
 
@@ -9640,5 +9922,46 @@ mod tests {
     fn test_is_dangerous_fork_bomb() {
         assert!(is_dangerous_command(":(){ :|:& };:"));
         assert!(is_dangerous_command(": () { : | : & }; :"));
+    }
+
+    // ── 质量检查工具注册测试 ──
+
+    #[test]
+    fn test_lint_format_check_dependencies_registered() {
+        let registry = ToolRegistry::default();
+        assert!(registry.contains("lint"), "lint 工具未注册");
+        assert!(registry.contains("format"), "format 工具未注册");
+        assert!(
+            registry.contains("check_dependencies"),
+            "check_dependencies 工具未注册"
+        );
+    }
+
+    #[test]
+    fn test_detect_project_type_tool() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+
+        // 空目录 → unknown
+        assert_eq!(detect_project_type_tool(dir), "unknown");
+
+        // Rust 项目
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"test\"\n").unwrap();
+        assert_eq!(detect_project_type_tool(dir), "rust");
+        std::fs::remove_file(dir.join("Cargo.toml")).unwrap();
+
+        // JavaScript 项目
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        assert_eq!(detect_project_type_tool(dir), "javascript");
+        std::fs::remove_file(dir.join("package.json")).unwrap();
+
+        // Python 项目
+        std::fs::write(dir.join("pyproject.toml"), "[project]\n").unwrap();
+        assert_eq!(detect_project_type_tool(dir), "python");
+        std::fs::remove_file(dir.join("pyproject.toml")).unwrap();
+
+        // Go 项目
+        std::fs::write(dir.join("go.mod"), "module test\n").unwrap();
+        assert_eq!(detect_project_type_tool(dir), "go");
     }
 }

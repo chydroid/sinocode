@@ -38,6 +38,8 @@ pub enum CandidateType {
     ConversationMessage,
     /// 工具调用结果
     ToolResult,
+    /// CodeGraph 图谱符号（来自 codegraph_explore / codegraph_search）
+    CodeGraphSymbol,
 }
 
 /// 上下文选择器

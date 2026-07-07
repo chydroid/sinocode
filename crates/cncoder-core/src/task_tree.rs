@@ -10,6 +10,8 @@
 // 与平面 TodoWrite 互补：本模块提供结构化的树形任务管理
 // =============================================================================
 
+use std::path::Path;
+
 use crate::error::CoreResult;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -529,6 +531,52 @@ impl TaskTree {
         }
         result
     }
+
+    /// 保存任务树到磁盘（`.cncoder/task_tree.md`）
+    ///
+    /// 异步版本，使用 `tokio::fs`。复用 `to_markdown()` 序列化。
+    /// 目录不存在时自动创建。
+    pub async fn save_to_disk(&self, project_root: &Path) -> CoreResult<()> {
+        let dir = project_root.join(".cncoder");
+        tokio::fs::create_dir_all(&dir).await?;
+        let path = dir.join("task_tree.md");
+        let md = self.to_markdown();
+        tokio::fs::write(&path, md).await?;
+        info!("任务树已保存到 {:?}", path);
+        Ok(())
+    }
+
+    /// 从磁盘加载任务树（`.cncoder/task_tree.md`）
+    ///
+    /// 异步版本。文件不存在时返回空树（不视为错误）。
+    pub async fn load_from_disk(project_root: &Path) -> CoreResult<Self> {
+        let path = project_root.join(".cncoder").join("task_tree.md");
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let md = tokio::fs::read_to_string(&path).await?;
+        Self::from_markdown(&md)
+    }
+
+    /// 保存任务树到磁盘（同步版本，用于测试）
+    pub fn save_to_disk_sync(&self, project_root: &Path) -> CoreResult<()> {
+        let dir = project_root.join(".cncoder");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("task_tree.md");
+        let md = self.to_markdown();
+        std::fs::write(&path, md)?;
+        Ok(())
+    }
+
+    /// 从磁盘加载任务树（同步版本，用于测试）
+    pub fn load_from_disk_sync(project_root: &Path) -> CoreResult<Self> {
+        let path = project_root.join(".cncoder").join("task_tree.md");
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let md = std::fs::read_to_string(&path)?;
+        Self::from_markdown(&md)
+    }
 }
 
 // =============================================================================
@@ -887,5 +935,63 @@ mod tests {
         assert!(TaskPriority::Critical > TaskPriority::High);
         assert!(TaskPriority::High > TaskPriority::Medium);
         assert!(TaskPriority::Medium > TaskPriority::Low);
+    }
+
+    #[test]
+    fn test_save_load_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let mut tree = TaskTree::new();
+        tree.add_root_task("实现功能 A");
+        tree.add_subtask("T1", "编写代码");
+        tree.add_subtask("T1", "编写测试");
+        tree.add_subtask("T1.1", "解析输入");
+        tree.set_status("T1.1", TaskStatus::Completed);
+        tree.set_status("T1.1.1", TaskStatus::Completed);
+
+        tree.save_to_disk_sync(root).unwrap();
+        let loaded = TaskTree::load_from_disk_sync(root).unwrap();
+
+        assert_eq!(loaded.total_count(), tree.total_count());
+        assert_eq!(loaded.completed_count(), tree.completed_count());
+        assert_eq!(loaded.completion_rate(), tree.completion_rate());
+        assert!(loaded.find("T1").is_some());
+        assert!(loaded.find("T1.1").is_some());
+        assert!(loaded.find("T1.1.1").is_some());
+        assert_eq!(loaded.find("T1.1").unwrap().status, TaskStatus::Completed);
+    }
+
+    #[test]
+    fn test_load_missing_file_returns_empty_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let loaded = TaskTree::load_from_disk_sync(root).unwrap();
+        assert_eq!(loaded.total_count(), 0);
+        assert_eq!(loaded.roots.len(), 0);
+    }
+
+    #[test]
+    fn test_save_creates_cncoder_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // 确保 .cncoder 目录不存在
+        assert!(!root.join(".cncoder").exists());
+
+        let mut tree = TaskTree::new();
+        tree.add_root_task("测试任务");
+        tree.save_to_disk_sync(root).unwrap();
+
+        // 验证目录和文件都已创建
+        assert!(root.join(".cncoder").exists());
+        assert!(root.join(".cncoder").join("task_tree.md").exists());
+
+        // 验证内容
+        let content = std::fs::read_to_string(root.join(".cncoder").join("task_tree.md")).unwrap();
+        assert!(content.contains("# 任务树"));
+        assert!(content.contains("T1"));
+        assert!(content.contains("测试任务"));
     }
 }

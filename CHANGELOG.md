@@ -4,6 +4,46 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.19-alpha] - 2026-07-07
+
+### Added — 对照主流 Code Agent 多轮提升（Round 1-3，共 10 个新工具）
+
+对照 Claude Code、Cursor、Aider、Cline 等主流 code agent，分 3 轮补全工具面与工作流自动化缺口。
+
+#### Round 1: 工具面扩展（7 个新工具）
+
+- **4 个 CodeGraph 高级分析工具**（`codegraph_tools.rs`）：
+  - `codegraph_references`：查找符号所有引用位置（find-all-references），复用 `CodeGraph::find_usages()`
+  - `codegraph_hierarchy`：类型层次结构（继承/实现链），复用 `CodeGraph::get_type_hierarchy()`
+  - `codegraph_dead_code`：死代码检测（未被调用的函数/方法/类），复用 `CodeGraph::find_dead_code()`
+  - `codegraph_circular`：循环依赖检测，复用 `CodeGraph::find_circular_dependencies()`
+- **3 个独立质量检查工具**（`registry.rs` + `executor.rs`）：
+  - `lint`：自动检测项目类型并运行对应 linter（clippy/eslint/ruff/go vet）
+  - `format`：自动检测项目类型并运行 formatter（rustfmt/prettier/black/gofmt）
+  - `check_dependencies`：检查过期依赖和漏洞（cargo outdated/audit、npm outdated/audit、pip list）
+  - 因循环依赖约束，在 `executor.rs` 内实现轻量版 `detect_project_type_tool()` 和 `run_tool_command()`
+
+#### Round 2: 工作流自动化（2 项）
+
+- **自动提交（`auto_commit_after_task`）**：`AgentLoopConfig` 新增配置字段（默认 false），任务完成后自动 `git add` → `git diff --cached --quiet` → `git commit`，借鉴 Aider 的自动提交机制；Windows `CREATE_NO_WINDOW` 支持
+- **增量测试运行器（`test_affected` 工具）**：基于 CodeGraph 分析编辑文件的影响范围，沿调用链反向追溯找到调用该文件中函数的测试函数，按项目类型运行受影响的测试（cargo test/pytest/vitest/go test），避免全量测试；`is_test_function()` 启发式判定支持 Rust/Go/JS/TS 测试命名风格
+
+#### Round 3: 高级重构工具（2 个新工具）
+
+- **跨文件重命名（`rename_symbol`）**：基于 CodeGraph `find_usages()` 查找符号定义与所有引用位置，按文件分组后用正则全词匹配（`\b`）批量替换为新名称；`is_valid_identifier()` 标识符验证；返回修改文件列表和替换数量
+- **提取函数（`extract_function`）**：将选中代码行范围提取为独立函数，自动分析变量作用域——`analyze_variable_scope()` 使用正则提取标识符，输入=范围前定义+范围内使用（→参数），输出=范围内定义+范围后使用（→返回值）；`generate_function()` 生成 Rust 风格函数定义（含 TODO 返回类型占位）；`is_keyword()` 多语言关键字过滤（Rust/Python/JS/Go）
+
+### Tests
+
+- 新增 25 个单元测试（Round 1: 3 个、Round 2: 6 个、Round 3: 16 个）
+- 全工作区 1370 测试通过（1369 passed + 1 ignored）
+- `cargo clippy --workspace --all-targets -- -D warnings` 零警告
+
+### Changed
+
+- `detect_project_type_tool` 和 `run_tool_command` 改为 `pub(crate)` 以供 `codegraph_tools` 模块复用
+- 版本号 0.1.18 → 0.1.19-alpha（13 个文件）
+
 ## [0.1.18] - 2026-07-06
 
 ### Added — Bundle 优化 + 测试覆盖 + E2E 基建 + 文档

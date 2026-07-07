@@ -1638,6 +1638,58 @@ impl ToolRegistry {
             })),
         )?;
 
+        // ── 质量检查工具 ──
+
+        self.register(
+            Tool::new(
+                "lint",
+                "对项目运行 linter 检查代码质量和风格问题。自动检测项目类型：Rust(cargo clippy -D warnings)、Python(ruff check)、JS/TS(eslint)、Go(go vet)。返回检查结果和错误详情。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(false)
+            .with_timeout(120)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "可选：仅检查指定文件（目前按项目整体检查）"}
+                }
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "format",
+                "对项目运行代码格式化工具。自动检测项目类型：Rust(cargo fmt)、Python(ruff format)、JS/TS(prettier --write)、Go(gofmt -w)。直接修改文件，谨慎使用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_timeout(60)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {}
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "check_dependencies",
+                "检查项目依赖的过期和漏洞情况。自动检测项目类型：Rust(cargo outdated + cargo audit)、Node(npm outdated + npm audit)、Python(pip list --outdated + pip-audit)。返回过期依赖列表和已知漏洞。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(false)
+            .with_timeout(120)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {}
+            })),
+        )?;
+
+        // ── CodeGraph 工具 ──
+        crate::codegraph_tools::register_codegraph_tools(self)?;
+
         tracing::info!("已注册 {} 个内置工具", self.count());
         Ok(())
     }
