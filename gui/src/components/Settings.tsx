@@ -24,6 +24,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
 import { useTheme } from "../hooks/useTheme";
 import { parseOutputStyle } from "../utils/settingsParsers";
+import { useI18n, type Language, type TranslationKey } from "../i18n";
 
 interface SettingsProps {
   onClose: () => void;
@@ -51,25 +52,27 @@ type SettingKey =
   | "server_port"
   | "theme"
   | "language"
-  | "project_root";
+  | "project_root"
+  | "extended_thinking_enabled"
+  | "thinking_effort_level";
 
 type TabId = "model" | "agent" | "security" | "server" | "appearance" | "project" | "mcp" | "hooks";
 
 interface TabDef {
   id: TabId;
-  label: string;
+  labelKey: TranslationKey;
   icon: React.ReactNode;
 }
 
 const TABS: TabDef[] = [
-  { id: "model", label: "模型设置", icon: <FiCpu className="w-4 h-4" /> },
-  { id: "agent", label: "Agent 行为", icon: <FiZap className="w-4 h-4" /> },
-  { id: "security", label: "安全与沙箱", icon: <FiShield className="w-4 h-4" /> },
-  { id: "mcp", label: "MCP 服务器", icon: <FiServer className="w-4 h-4" /> },
-  { id: "hooks", label: "Hooks", icon: <FiCommand className="w-4 h-4" /> },
-  { id: "server", label: "服务器", icon: <FiServer className="w-4 h-4" /> },
-  { id: "appearance", label: "外观", icon: <FiEye className="w-4 h-4" /> },
-  { id: "project", label: "项目", icon: <FiFolder className="w-4 h-4" /> },
+  { id: "model", labelKey: "settings.tab.model", icon: <FiCpu className="w-4 h-4" /> },
+  { id: "agent", labelKey: "settings.tab.agent", icon: <FiZap className="w-4 h-4" /> },
+  { id: "security", labelKey: "settings.tab.security", icon: <FiShield className="w-4 h-4" /> },
+  { id: "mcp", labelKey: "settings.tab.mcp", icon: <FiServer className="w-4 h-4" /> },
+  { id: "hooks", labelKey: "settings.tab.hooks", icon: <FiCommand className="w-4 h-4" /> },
+  { id: "server", labelKey: "settings.tab.server", icon: <FiServer className="w-4 h-4" /> },
+  { id: "appearance", labelKey: "settings.tab.appearance", icon: <FiEye className="w-4 h-4" /> },
+  { id: "project", labelKey: "settings.tab.project", icon: <FiFolder className="w-4 h-4" /> },
 ];
 
 const PROVIDERS = [
@@ -153,6 +156,7 @@ const HOOK_EVENTS = [
 
 export default function Settings({ onClose }: SettingsProps) {
   const { setTheme: applyTheme } = useTheme();
+  const { t, language, setLanguage } = useI18n();
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -891,6 +895,38 @@ export default function Settings({ onClose }: SettingsProps) {
             </SettingField>
 
             <SettingField
+              label="扩展思考"
+              description="启用模型的深度思考能力（需模型支持，如 Claude 3.5 Sonnet/Opus、DeepSeek-R1）"
+              saving={savingKey === "extended_thinking_enabled"}
+              saved={savedKey === "extended_thinking_enabled"}
+            >
+              <ToggleSwitch
+                checked={config.extended_thinking_enabled ?? false}
+                onChange={(v) => updateConfig("extended_thinking_enabled", v)}
+              />
+            </SettingField>
+
+            {(config.extended_thinking_enabled ?? false) && (
+              <SettingField
+                label="思考深度"
+                description="思考预算级别：低（4K tokens）/ 中（10K）/ 高（32K）/ 极高（64K，Opus 专用）"
+                saving={savingKey === "thinking_effort_level"}
+                saved={savedKey === "thinking_effort_level"}
+              >
+                <select
+                  value={config.thinking_effort_level ?? "medium"}
+                  onChange={(e) => updateConfig("thinking_effort_level", e.target.value)}
+                  className="input w-full"
+                >
+                  <option value="low">低 - 快速响应（4K tokens）</option>
+                  <option value="medium">中 - 平衡（10K tokens）</option>
+                  <option value="high">高 - 深度（32K tokens）</option>
+                  <option value="xhigh">极高 - 最深度（64K tokens，Opus 专用）</option>
+                </select>
+              </SettingField>
+            )}
+
+            <SettingField
               label="信任工具"
               description="自动信任的工具列表（逗号分隔，如 read_file,write_file,list_directory）"
               saving={savingKey === "trusted_tools"}
@@ -1025,8 +1061,8 @@ export default function Settings({ onClose }: SettingsProps) {
         return (
           <div className="space-y-5">
             <SettingField
-              label="主题"
-              description="应用界面主题"
+              label={t("settings.appearance.theme")}
+              description={t("settings.appearance.theme_desc")}
               saving={savingKey === "theme"}
               saved={savedKey === "theme"}
             >
@@ -1039,28 +1075,32 @@ export default function Settings({ onClose }: SettingsProps) {
                 }}
                 className="input w-full"
               >
-                {THEMES.map((t) => (
-                  <option key={t.value} value={t.value}>
-                    {t.label}
+                {THEMES.map((th) => (
+                  <option key={th.value} value={th.value}>
+                    {th.value === "dark"
+                      ? t("theme.dark")
+                      : th.value === "light"
+                      ? t("theme.light")
+                      : t("theme.high_contrast")}
                   </option>
                 ))}
               </select>
             </SettingField>
 
             <SettingField
-              label="语言"
-              description="应用界面语言"
+              label={t("settings.appearance.language")}
+              description={t("settings.appearance.language_desc")}
               saving={savingKey === "language"}
               saved={savedKey === "language"}
             >
               <select
-                value={config.language ?? "zh-CN"}
-                onChange={(e) => updateConfig("language", e.target.value)}
+                value={language}
+                onChange={(e) => setLanguage(e.target.value as Language)}
                 className="input w-full"
               >
                 {LANGUAGES.map((l) => (
                   <option key={l.value} value={l.value}>
-                    {l.label}
+                    {l.value === "zh-CN" ? t("language.zh-CN") : t("language.en")}
                   </option>
                 ))}
               </select>
@@ -1352,7 +1392,7 @@ export default function Settings({ onClose }: SettingsProps) {
                 }`}
               >
                 {tab.icon}
-                <span>{tab.label}</span>
+                <span>{t(tab.labelKey)}</span>
               </button>
             ))}
           </nav>

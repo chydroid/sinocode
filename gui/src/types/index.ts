@@ -54,6 +54,8 @@ export interface AppConfig {
   inference_timeout_secs: number;
   compaction_threshold: number;
   base_url?: string;
+  extended_thinking_enabled?: boolean;
+  thinking_effort_level?: string;
 }
 
 // 工具信息

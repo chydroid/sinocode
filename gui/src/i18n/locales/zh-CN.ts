@@ -1,0 +1,147 @@
+// 简体中文翻译
+const zhCN = {
+  // ChatPanel
+  "chat.title": "AI 助手",
+  "chat.placeholder": "向 AI 助手提问",
+  "chat.send.hint": "Ctrl+Enter 发送消息",
+  "chat.thinking": "思考中...",
+  "chat.new_session": "新对话",
+  "chat.new_session_short": "新建会话",
+  "chat.restored_session": "恢复会话",
+  "chat.empty_session": "新会话",
+
+  // 回放
+  "chat.replay": "回放",
+  "chat.replay.tooltip": "回放历史事件流",
+  "chat.replay.progress": "回放中",
+  "chat.replay.stop": "停止",
+  "chat.replay.stop_tooltip": "停止回放",
+  "chat.replay.no_events": "无可回放的事件",
+  "chat.replay.agent_running": "Agent 运行中，无法开始回放",
+  "chat.replay.in_progress": "回放进行中，请先停止回放",
+  "chat.replay.speed": "回放速度",
+
+  // Accept/Reject
+  "chat.accept": "接受",
+  "chat.reject": "拒绝并回滚",
+  "chat.accepted": "已接受",
+  "chat.rejected": "已回滚",
+  "chat.accept.tooltip": "接受此次文件修改",
+  "chat.reject.tooltip": "拒绝并回滚此次文件修改",
+
+  // 重试
+  "chat.retry": "重试",
+  "chat.retry.tooltip": "重试上次消息",
+  "chat.retry.no_message": "无法找到要重试的消息",
+  "chat.retry.failed": "重试失败",
+
+  // 工具调用
+  "chat.tool.running": "运行中...",
+  "chat.tool.success": "完成",
+  "chat.tool.error": "失败",
+  "chat.tool.input": "输入:",
+
+  // 输入区
+  "chat.send": "发送消息",
+  "chat.send.tooltip": "发送消息 (Ctrl+Enter)",
+  "chat.stop_generation": "停止生成",
+  "chat.enter_message": "请输入消息内容",
+  "chat.input.placeholder": "输入消息... (Ctrl+Enter 发送，粘贴图像以附加，@ 触发引用补全)",
+  "chat.images_attached": "张图像已附加",
+  "chat.remove_image": "移除图像",
+  "chat.paste_image": "粘贴图像",
+
+  // 审批
+  "chat.approval.title": "需要审批的操作：",
+  "chat.approval.approve": "批准",
+  "chat.approval.reject": "拒绝",
+  "chat.approval.not_running": "Agent 未运行，无法审批",
+  "chat.approval.not_running_reject": "Agent 未运行，无法拒绝",
+
+  // 会话管理
+  "chat.session.close_running": "Agent 运行中，无法关闭此会话",
+  "chat.session.resume_failed": "恢复会话失败",
+  "chat.session.create_running": "Agent 运行中，请等待完成或停止后再新建会话",
+  "chat.session.create_failed": "创建新会话失败",
+
+  // 回滚
+  "chat.rollback.agent_running": "Agent 运行中，无法回滚",
+  "chat.rollback.failed": "回滚失败",
+
+  // 模型加载
+  "chat.model.load_failed": "加载模型列表失败",
+
+  // 发送
+  "chat.send.failed": "发送消息失败",
+  "chat.approval.failed": "提交审批失败",
+
+  // Settings - 通用
+  "settings.title": "设置",
+  "settings.close": "关闭",
+  "settings.save": "保存",
+  "settings.saved": "已保存",
+  "settings.saving": "保存中...",
+  "settings.load_failed": "加载设置失败",
+  "settings.delete_confirm": "确认删除",
+  "settings.cancel": "取消",
+  "settings.delete": "删除",
+  "settings.confirm": "确认",
+
+  // Settings - 标签页
+  "settings.tab.model": "模型设置",
+  "settings.tab.agent": "Agent 行为",
+  "settings.tab.security": "安全与沙箱",
+  "settings.tab.mcp": "MCP 服务器",
+  "settings.tab.hooks": "Hooks",
+  "settings.tab.server": "服务器",
+  "settings.tab.appearance": "外观",
+  "settings.tab.project": "项目",
+
+  // Settings - 外观
+  "settings.appearance.theme": "主题",
+  "settings.appearance.theme_desc": "应用界面主题",
+  "settings.appearance.language": "语言",
+  "settings.appearance.language_desc": "应用界面语言",
+
+  // 主题选项
+  "theme.dark": "深色",
+  "theme.light": "浅色",
+  "theme.high_contrast": "高对比度",
+
+  // 语言选项
+  "language.zh-CN": "简体中文",
+  "language.en": "English",
+
+  // Sidebar
+  "sidebar.chat": "对话",
+  "sidebar.files": "文件",
+  "sidebar.search": "搜索",
+  "sidebar.git": "Git",
+  "sidebar.settings": "设置",
+  "sidebar.sessions": "会话历史",
+  "sidebar.checkpoints": "检查点",
+  "sidebar.plugins": "插件",
+
+  // 通用
+  "common.yes": "是",
+  "common.no": "否",
+  "common.ok": "确定",
+  "common.cancel": "取消",
+  "common.save": "保存",
+  "common.delete": "删除",
+  "common.retry": "重试",
+  "common.loading": "加载中...",
+  "common.error": "错误",
+  "common.success": "成功",
+  "common.warning": "警告",
+  "common.none": "无",
+
+  // 斜杠命令分类
+  "slash.category.prompt": "提示",
+  "slash.category.workflow": "工作流",
+  "slash.category.mode": "模式",
+  "slash.category.utility": "实用",
+};
+
+export default zhCN;
+export type TranslationDict = { [K in keyof typeof zhCN]: string };

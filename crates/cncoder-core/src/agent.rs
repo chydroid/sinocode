@@ -797,6 +797,10 @@ pub struct AgentLoopConfig {
     /// 提交信息从用户原始消息生成，默认关闭以避免意外提交。
     #[serde(default)]
     pub auto_commit_after_task: bool,
+
+    /// 扩展思考配置（控制模型的深度思考能力）
+    #[serde(default)]
+    pub extended_thinking: ExtendedThinkingConfig,
 }
 
 impl Default for AgentLoopConfig {
@@ -818,6 +822,7 @@ impl Default for AgentLoopConfig {
             auto_lint_after_edit: false,
             auto_test_after_edit: false,
             auto_commit_after_task: false,
+            extended_thinking: ExtendedThinkingConfig::default(),
         }
     }
 }
@@ -1163,6 +1168,8 @@ impl AgentLoop {
 
         info!("Agent Loop 初始化完成，配置: {:?}", config);
 
+        let extended_thinking = config.extended_thinking.clone();
+
         Self {
             state: AgentLoopState {
                 state: AgentState::Idle,
@@ -1199,7 +1206,7 @@ impl AgentLoop {
             last_inference_usage: None,
             last_inference_model: None,
             last_user_input: None,
-            extended_thinking: ExtendedThinkingConfig::default(),
+            extended_thinking,
             memory: None,
             pending_tool_calls: Vec::new(),
             pending_rejected_ids: HashSet::new(),

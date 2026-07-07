@@ -1,0 +1,130 @@
+// 轻量级 i18n 实现：Context + Provider + Hook + 持久化
+//
+// 设计目标：
+// - 不引入额外依赖（react-i18next 等）
+// - 类型安全：翻译键由 zh-CN 字典推导，未注册的键会在编译期报错
+// - 持久化：语言切换通过后端 `set_config` 持久化，初始语言从 `get_config` 读取
+// - 可扩展：新增翻译只需在 locales/zh-CN.ts 和 locales/en.ts 中添加键值
+
+import {
+  createContext,
+  useContext,
+  useState,
+  useCallback,
+  useEffect,
+  type ReactNode,
+} from "react";
+import { invoke } from "@tauri-apps/api/core";
+import zhCN, { type TranslationDict } from "./locales/zh-CN";
+import en from "./locales/en";
+
+export type Language = "zh-CN" | "en";
+
+export type TranslationKey = keyof TranslationDict;
+
+const DICTIONARIES: Record<Language, TranslationDict> = {
+  "zh-CN": zhCN,
+  en: en,
+};
+
+interface I18nContextValue {
+  /// 当前语言
+  language: Language;
+  /// 翻译函数：t("chat.title") → "AI 助手" / "AI Assistant"
+  t: (key: TranslationKey) => string;
+  /// 切换语言（同时持久化到后端配置）
+  setLanguage: (lang: Language) => void;
+  /// 是否已初始化（已从后端读取语言配置）
+  ready: boolean;
+}
+
+const I18nContext = createContext<I18nContextValue | null>(null);
+
+const STORAGE_KEY = "cncoder.language";
+
+/// 从 localStorage 读取语言（同步，用于初始值）
+function readLocalLanguage(): Language {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY);
+    if (stored === "en" || stored === "zh-CN") return stored;
+  } catch {
+    // localStorage 不可用时忽略
+  }
+  return "zh-CN";
+}
+
+function writeLocalLanguage(lang: Language) {
+  try {
+    localStorage.setItem(STORAGE_KEY, lang);
+  } catch {
+    // 忽略写入失败
+  }
+}
+
+export function I18nProvider({ children }: { children: ReactNode }) {
+  const [language, setLanguageState] = useState<Language>(readLocalLanguage);
+  const [ready, setReady] = useState(false);
+
+  // 初始化：从后端读取语言配置
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const config = await invoke<{ language?: string }>("get_config");
+        if (cancelled) return;
+        const lang = config.language;
+        if (lang === "en" || lang === "zh-CN") {
+          setLanguageState(lang);
+          writeLocalLanguage(lang);
+        }
+      } catch {
+        // 后端不可用时回退到 localStorage
+      } finally {
+        if (!cancelled) setReady(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const setLanguage = useCallback((lang: Language) => {
+    setLanguageState(lang);
+    writeLocalLanguage(lang);
+    // 异步持久化到后端（失败不影响 UI）
+    invoke("set_config", { key: "language", value: lang }).catch((e) => {
+      console.error("Failed to persist language:", e);
+    });
+  }, []);
+
+  const t = useCallback(
+    (key: TranslationKey): string => {
+      const dict = DICTIONARIES[language];
+      const value = dict[key];
+      if (value === undefined) {
+        // 回退到中文字典
+        return zhCN[key] ?? String(key);
+      }
+      return value;
+    },
+    [language]
+  );
+
+  const value: I18nContextValue = { language, t, setLanguage, ready };
+
+  return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
+}
+
+export function useI18n(): I18nContextValue {
+  const ctx = useContext(I18nContext);
+  if (!ctx) {
+    throw new Error("useI18n must be used within I18nProvider");
+  }
+  return ctx;
+}
+
+/// 非组件环境下的翻译工具（用于无法使用 Hook 的场景，如工具函数）
+/// 注意：此函数仅返回中文，无法响应语言切换
+export function translateStatic(key: TranslationKey): string {
+  return zhCN[key] ?? String(key);
+}

@@ -13,6 +13,9 @@ import {
   FiPlus,
   FiImage,
   FiSquare,
+  FiRotateCcw,
+  FiCheck,
+  FiPlay,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -27,6 +30,7 @@ import {
   appendEvents,
 } from "../utils/chatTransformers";
 import { detectAtReference, getTypeCandidates } from "../utils/refAutocomplete";
+import { useI18n } from "../i18n";
 
 interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
@@ -42,6 +46,32 @@ type PastedImage = {
   data: string;
   /// 用于预览的 data URL
   preview_url: string;
+};
+
+/// 会修改文件的工具集合（用于显示 Accept/Reject 按钮）
+const FILE_EDITING_TOOLS = new Set<string>([
+  "write_file",
+  "edit_file",
+  "multi_edit",
+  "syntax_aware_edit",
+  "insert_at_line",
+  "replace_lines",
+  "delete_file",
+]);
+
+/// 回放状态：用于历史会话事件回放
+type ReplayState = {
+  sessionId: string;
+  current: number;
+  total: number;
+  speed: 1 | 2 | 4;
+};
+
+/// 不同回放速度对应的延迟（毫秒）
+const REPLAY_SPEED_MS: Record<1 | 2 | 4, number> = {
+  1: 500,
+  2: 200,
+  4: 80,
 };
 
 interface ChatSession {
@@ -88,10 +118,15 @@ interface MessageItemProps {
   onToggleExpand: (id: string) => void;
   onApproval: (approved: boolean) => void;
   isRunning: boolean;
+  onRetry?: () => void;
+  onAccept?: () => void;
+  onReject?: () => void;
+  acceptRejectState?: "none" | "accepted" | "rejected";
 }
 
 const MessageItem = memo(
-  ({ item, index, isStreaming, isExpanded, onToggleExpand, onApproval, isRunning }: MessageItemProps) => {
+  ({ item, index, isStreaming, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none" }: MessageItemProps) => {
+    const { t } = useI18n();
     switch (item.type) {
       case "user":
         return (
@@ -115,6 +150,14 @@ const MessageItem = memo(
         );
       case "tool_call": {
         const toggleId = item.call_id || String(index);
+        const isFileEditing = FILE_EDITING_TOOLS.has(item.tool_name);
+        const showAcceptReject =
+          isFileEditing &&
+          item.status === "success" &&
+          !isRunning &&
+          acceptRejectState === "none" &&
+          !!onAccept &&
+          !!onReject;
         return (
           <div className="flex flex-col items-start">
             <div className="my-1 border border-border rounded bg-surface-active/50">
@@ -126,20 +169,50 @@ const MessageItem = memo(
                 {isExpanded ? <FiChevronDown className="w-3 h-3" /> : <FiChevronRight className="w-3 h-3" />}
                 <FiCpu className="w-3 h-3 text-warning" />
                 <span className="font-mono text-warning">{item.tool_name}</span>
-                {item.status === "running" && <span className="text-warning animate-pulse">运行中...</span>}
-                {item.status === "success" && <span className="text-success">完成</span>}
-                {item.status === "error" && <span className="text-error">失败</span>}
+                {item.status === "running" && <span className="text-warning animate-pulse">{t("chat.tool.running")}</span>}
+                {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
+                {item.status === "error" && <span className="text-error">{t("chat.tool.error")}</span>}
+                {acceptRejectState === "accepted" && (
+                  <span className="text-success flex items-center gap-0.5">
+                    <FiCheck className="w-3 h-3" /> {t("chat.accepted")}
+                  </span>
+                )}
+                {acceptRejectState === "rejected" && (
+                  <span className="text-text-tertiary flex items-center gap-0.5">
+                    <FiRotateCcw className="w-3 h-3" /> {t("chat.rejected")}
+                  </span>
+                )}
               </div>
               {isExpanded && (
                 <div className="px-3 pb-2 text-xs font-mono text-text-secondary border-t border-border">
                   <div className="mt-1">
-                    <span className="text-text-tertiary">输入:</span>
+                    <span className="text-text-tertiary">{t("chat.tool.input")}</span>
                     <pre className="mt-0.5 whitespace-pre-wrap">
                       {typeof item.tool_args === "string"
                         ? item.tool_args
                         : JSON.stringify(item.tool_args, null, 2)}
                     </pre>
                   </div>
+                </div>
+              )}
+              {showAcceptReject && (
+                <div className="flex gap-2 px-3 py-1.5 border-t border-border text-xs">
+                  <button
+                    onClick={onAccept}
+                    className="flex items-center gap-1 px-2 py-1 rounded bg-success/20 text-success hover:bg-success/30 transition-colors"
+                    aria-label={t("chat.accept.tooltip")}
+                  >
+                    <FiCheck className="w-3 h-3" />
+                    {t("chat.accept")}
+                  </button>
+                  <button
+                    onClick={onReject}
+                    className="flex items-center gap-1 px-2 py-1 rounded bg-error/20 text-error hover:bg-error/30 transition-colors"
+                    aria-label={t("chat.reject.tooltip")}
+                  >
+                    <FiRotateCcw className="w-3 h-3" />
+                    {t("chat.reject")}
+                  </button>
                 </div>
               )}
             </div>
@@ -150,7 +223,7 @@ const MessageItem = memo(
         return (
           <div className="flex flex-col items-start">
             <div className="my-2 border border-warning/30 rounded bg-warning/10 p-2">
-              <div className="text-xs text-text-secondary mb-2">需要审批的操作：</div>
+              <div className="text-xs text-text-secondary mb-2">{t("chat.approval.title")}</div>
               {item.tools.map((tool, i) => (
                 <div key={i} className="mb-1 text-xs">
                   <span className="font-mono text-warning">{tool.tool_name}</span>
@@ -162,18 +235,18 @@ const MessageItem = memo(
                 <button
                   onClick={() => onApproval(true)}
                   disabled={!isRunning}
-                  title={!isRunning ? "Agent 未运行，无法审批" : undefined}
+                  title={!isRunning ? t("chat.approval.not_running") : undefined}
                   className="px-2 py-1 text-xs bg-success/20 text-success rounded hover:bg-success/30 disabled:opacity-50"
                 >
-                  批准
+                  {t("chat.approval.approve")}
                 </button>
                 <button
                   onClick={() => onApproval(false)}
                   disabled={!isRunning}
-                  title={!isRunning ? "Agent 未运行，无法拒绝" : undefined}
+                  title={!isRunning ? t("chat.approval.not_running_reject") : undefined}
                   className="px-2 py-1 text-xs bg-error/20 text-error rounded hover:bg-error/30 disabled:opacity-50"
                 >
-                  拒绝
+                  {t("chat.approval.reject")}
                 </button>
               </div>
             </div>
@@ -189,10 +262,20 @@ const MessageItem = memo(
         );
       case "error":
         return (
-          <div className="flex flex-col items-start">
+          <div className="flex flex-col items-start gap-1">
             <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-error/15 text-error border border-error/30">
               <p className="whitespace-pre-wrap">{item.content}</p>
             </div>
+            {onRetry && !isRunning && (
+              <button
+                onClick={onRetry}
+                className="flex items-center gap-1 text-xs px-2 py-1 rounded bg-error/20 text-error hover:bg-error/30 transition-colors"
+                aria-label={t("chat.retry.tooltip")}
+              >
+                <FiRotateCcw className="w-3 h-3" />
+                {t("chat.retry")}
+              </button>
+            )}
           </div>
         );
       default:
@@ -203,14 +286,16 @@ const MessageItem = memo(
     prevProps.item === nextProps.item &&
     prevProps.isStreaming === nextProps.isStreaming &&
     prevProps.isExpanded === nextProps.isExpanded &&
-    prevProps.isRunning === nextProps.isRunning
+    prevProps.isRunning === nextProps.isRunning &&
+    prevProps.acceptRejectState === nextProps.acceptRejectState
 );
 
 export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: ChatPanelProps) {
+  const { t } = useI18n();
   const [sessions, setSessions] = useState<ChatSession[]>([
     {
       id: "default",
-      title: "新对话",
+      title: t("chat.new_session"),
       displayItems: [],
       streamingAssistant: null,
       isLoading: false,
@@ -229,6 +314,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   const [selectedModel, setSelectedModel] = useState("deepseek-chat");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
+  // 文件编辑工具调用的 Accept/Reject 状态（按 call_id 索引）
+  const [toolCallDecisions, setToolCallDecisions] = useState<Map<string, "accepted" | "rejected">>(new Map());
+  // 历史会话事件回放状态
+  const [replay, setReplay] = useState<ReplayState | null>(null);
+  // 每个会话存储的原始事件流（用于回放）
+  const sessionEventsRef = useRef<Map<string, AgentStreamEvent[]>>(new Map());
+  // 回放定时器引用
+  const replayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [pastedImages, setPastedImages] = useState<PastedImage[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const runningSessionIdRef = useRef<string | null>(null);
@@ -241,7 +334,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0] || {
     id: "empty",
-    title: "新会话",
+    title: t("chat.empty_session"),
     displayItems: [],
     streamingAssistant: null,
     isLoading: false,
@@ -292,6 +385,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
 
     const loadSession = async (session: SessionDetail) => {
       const events = (session.events || []) as AgentStreamEvent[];
+      // 保存原始事件流用于后续回放
+      if (events.length > 0) {
+        sessionEventsRef.current.set(session.id, events);
+      } else {
+        sessionEventsRef.current.delete(session.id);
+      }
       let displayItems: ChatDisplayItem[];
       if (events.length > 0) {
         displayItems = rebuildDisplayItemsFromEvents(events);
@@ -312,7 +411,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
           ...prev,
           {
             id: session.id,
-            title: session.title || "恢复会话",
+            title: session.title || t("chat.restored_session"),
             displayItems,
             streamingAssistant: null,
             isLoading: false,
@@ -324,13 +423,20 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       processedEventCountRef.current = 0;
       runningSessionIdRef.current = null;
       toolCallIndexRef.current = new Map();
+      setToolCallDecisions(new Map());
+      // 停止任何正在进行的回放
+      if (replayTimerRef.current) {
+        clearTimeout(replayTimerRef.current);
+        replayTimerRef.current = null;
+      }
+      setReplay(null);
 
       // 通知后端恢复会话
       try {
         await invoke("resume_session", { sessionId: session.id });
       } catch (e) {
         console.error("恢复会话失败:", e);
-        toast("error", `恢复会话失败: ${e}`);
+        toast("error", `${t("chat.session.resume_failed")}: ${e}`);
       }
     };
 
@@ -377,6 +483,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   const handleSend = async () => {
     const trimmed = input.trim();
     if ((!trimmed && pastedImages.length === 0) || agent.isRunning) return;
+    // 回放进行中禁止发送
+    if (replay) {
+      toast("warning", t("chat.replay.in_progress"));
+      return;
+    }
 
     const imagesToSend = pastedImages.map(({ media_type, data }) => ({ media_type, data }));
 
@@ -384,6 +495,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
     runningSessionIdRef.current = activeSessionId;
     processedEventCountRef.current = 0;
     toolCallIndexRef.current = new Map();
+    // 清除上一轮的工具调用决策状态
+    setToolCallDecisions(new Map());
 
     setInput("");
     setPastedImages([]);
@@ -399,7 +512,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       await agent.sendMessage(trimmed, selectedModel, imagesToSend);
     } catch (err) {
       console.error("发送消息失败:", err);
-      toast("error", `发送消息失败: ${err}`);
+      toast("error", `${t("chat.send.failed")}: ${err}`);
       setSessions((prev) =>
         prev.map((s) => (s.id === activeSessionId ? { ...s, isLoading: false } : s))
       );
@@ -641,19 +754,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   // 新建会话
   const handleNewSession = async () => {
     if (agent.isRunning) {
-      toast("error", "Agent 运行中，请等待完成或停止后再新建会话");
+      toast("error", t("chat.session.create_running"));
       return;
     }
     let backendId: string;
     try {
       backendId = await invoke<string>("new_session");
     } catch (e) {
-      toast("error", `创建新会话失败: ${e}`);
+      toast("error", `${t("chat.session.create_failed")}: ${e}`);
       return;
     }
     const newSession: ChatSession = {
       id: backendId,
-      title: "新对话",
+      title: t("chat.new_session"),
       displayItems: [],
       streamingAssistant: null,
       isLoading: false,
@@ -670,7 +783,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   const handleCloseSession = (sessionId: string) => {
     if (sessions.length <= 1) return;
     if (runningSessionIdRef.current === sessionId) {
-      toast("error", "Agent 运行中，无法关闭此会话");
+      toast("error", t("chat.session.close_running"));
       return;
     }
     const remaining = sessions.filter((s) => s.id !== sessionId);
@@ -686,36 +799,262 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       await agent.submitApproval(approved);
     } catch (e) {
       console.error("提交审批失败:", e);
-      toast("error", `提交审批失败: ${e}`);
+      toast("error", `${t("chat.approval.failed")}: ${e}`);
     }
   }, [agent]);
+
+  // 重试：找到错误之前的最后一条用户消息，重新发送
+  const handleRetry = useCallback(async (errorIndex: number) => {
+    if (agent.isRunning) return;
+    const items = activeSession.displayItems;
+    // 从错误位置向前搜索最后一条用户消息
+    let lastUserMsg: string | null = null;
+    for (let i = errorIndex - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it.type === "user") {
+        lastUserMsg = it.content;
+        break;
+      }
+    }
+    if (!lastUserMsg) {
+      toast("error", t("chat.retry.no_message"));
+      return;
+    }
+    // 直接发送，不经过 input 状态
+    agent.clearEvents();
+    runningSessionIdRef.current = activeSessionId;
+    processedEventCountRef.current = 0;
+    toolCallIndexRef.current = new Map();
+    setToolCallDecisions(new Map());
+    setSessions((prev) =>
+      prev.map((s) => (s.id === activeSessionId ? { ...s, isLoading: true, streamingAssistant: null } : s))
+    );
+    try {
+      await agent.sendMessage(lastUserMsg, selectedModel, []);
+    } catch (err) {
+      console.error("重试发送失败:", err);
+      toast("error", `${t("chat.retry.failed")}: ${err}`);
+      setSessions((prev) =>
+        prev.map((s) => (s.id === activeSessionId ? { ...s, isLoading: false } : s))
+      );
+      runningSessionIdRef.current = null;
+    }
+  }, [agent, activeSession.displayItems, activeSessionId, selectedModel]);
+
+  // 接受文件修改：仅记录状态（修改已应用到磁盘）
+  const handleAcceptToolCall = useCallback((callId: string) => {
+    setToolCallDecisions((prev) => {
+      const next = new Map(prev);
+      next.set(callId, "accepted");
+      return next;
+    });
+  }, []);
+
+  // 拒绝文件修改：回滚到上一个检查点（即该工具调用之前的状态），并记录状态
+  const handleRejectToolCall = useCallback(async (callId: string) => {
+    if (agent.isRunning) {
+      toast("error", t("chat.rollback.agent_running"));
+      return;
+    }
+    try {
+      const result = await invoke<{
+        success: boolean;
+        checkpointId: string;
+        restoredFiles: string[];
+        deletedFiles: string[];
+        message: string;
+      }>("rewind_last_checkpoint");
+      if (result.success) {
+        setToolCallDecisions((prev) => {
+          const next = new Map(prev);
+          next.set(callId, "rejected");
+          return next;
+        });
+        toast("success", result.message);
+      } else {
+        toast("error", result.message || t("chat.rollback.failed"));
+      }
+    } catch (err) {
+      console.error("回滚失败:", err);
+      toast("error", `${t("chat.rollback.failed")}: ${err}`);
+    }
+  }, [agent.isRunning, t]);
+
+  // 开始回放当前会话的事件流
+  const startReplay = useCallback((sessionId: string) => {
+    const events = sessionEventsRef.current.get(sessionId);
+    if (!events || events.length === 0) {
+      toast("error", t("chat.replay.no_events"));
+      return;
+    }
+    if (agent.isRunning) {
+      toast("error", t("chat.replay.agent_running"));
+      return;
+    }
+    // 重置目标会话的显示状态以便从头回放
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === sessionId
+          ? { ...s, displayItems: [], streamingAssistant: null, isLoading: false }
+          : s
+      )
+    );
+    toolCallIndexRef.current = new Map();
+    processedEventCountRef.current = 0;
+    agent.clearEvents();
+    setReplay({ sessionId, current: 0, total: events.length, speed: 1 });
+  }, [agent, t]);
+
+  // 停止回放
+  const stopReplay = useCallback(() => {
+    if (replayTimerRef.current) {
+      clearTimeout(replayTimerRef.current);
+      replayTimerRef.current = null;
+    }
+    setReplay(null);
+  }, []);
+
+  // 调整回放速度
+  const setReplaySpeed = useCallback((speed: 1 | 2 | 4) => {
+    setReplay((prev) => (prev ? { ...prev, speed } : prev));
+  }, []);
+
+  // 回放事件流驱动器：当 replay.current 变化时，调度下一次事件追加
+  useEffect(() => {
+    if (!replay) return;
+    const events = sessionEventsRef.current.get(replay.sessionId);
+    if (!events) {
+      setReplay(null);
+      return;
+    }
+    if (replay.current >= replay.total) {
+      // 回放完成
+      setReplay(null);
+      return;
+    }
+    const delay = REPLAY_SPEED_MS[replay.speed];
+    const nextEvent = events[replay.current];
+    replayTimerRef.current = setTimeout(() => {
+      setSessions((prev) =>
+        prev.map((session) => {
+          if (session.id !== replay.sessionId) return session;
+          const result = appendEvents(
+            session.displayItems,
+            session.streamingAssistant,
+            toolCallIndexRef.current,
+            [nextEvent]
+          );
+          return {
+            ...session,
+            displayItems: result.items,
+            streamingAssistant: result.streaming,
+          };
+        })
+      );
+      setReplay((prev) => (prev ? { ...prev, current: prev.current + 1 } : prev));
+    }, delay);
+    return () => {
+      if (replayTimerRef.current) {
+        clearTimeout(replayTimerRef.current);
+        replayTimerRef.current = null;
+      }
+    };
+  }, [replay]);
+
+  // 组件卸载时清理回放定时器
+  useEffect(() => {
+    return () => {
+      if (replayTimerRef.current) {
+        clearTimeout(replayTimerRef.current);
+        replayTimerRef.current = null;
+      }
+    };
+  }, []);
 
   return (
     <div className="flex flex-col h-full">
       {/* 标题栏 */}
       <div className="flex items-center justify-between px-3 py-2 border-b border-border">
         <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider">
-          AI 助手
+          {t("chat.title")}
         </span>
-        <select
-          value={selectedModel}
-          onChange={(e) => setSelectedModel(e.target.value)}
-          className="bg-surface-active text-xs text-text-secondary border border-border rounded px-2 py-1 outline-none focus:border-accent"
-        >
-          {availableModels.length > 0
-            ? availableModels.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))
-            : (
-              <>
-                <option value="deepseek-chat">DeepSeek Chat</option>
-                <option value="deepseek-reasoner">DeepSeek Reasoner</option>
-              </>
+        <div className="flex items-center gap-2">
+          {/* 回放按钮：仅当当前会话有可回放事件、Agent 未运行、未在回放中时显示 */}
+          {sessionEventsRef.current.has(activeSessionId) &&
+            !agent.isRunning &&
+            !replay && (
+              <button
+                onClick={() => startReplay(activeSessionId)}
+                className="flex items-center gap-1 text-xs px-2 py-1 rounded bg-surface-hover text-text-secondary hover:bg-surface-active hover:text-text-primary transition-colors"
+                title={t("chat.replay.tooltip")}
+                aria-label={t("chat.replay.tooltip")}
+              >
+                <FiPlay className="w-3 h-3" />
+                {t("chat.replay")}
+              </button>
             )}
-        </select>
+          <select
+            value={selectedModel}
+            onChange={(e) => setSelectedModel(e.target.value)}
+            className="bg-surface-active text-xs text-text-secondary border border-border rounded px-2 py-1 outline-none focus:border-accent"
+          >
+            {availableModels.length > 0
+              ? availableModels.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))
+              : (
+                <>
+                  <option value="deepseek-chat">DeepSeek Chat</option>
+                  <option value="deepseek-reasoner">DeepSeek Reasoner</option>
+                </>
+              )}
+          </select>
+        </div>
       </div>
+
+      {/* 回放进度条：仅当回放激活且作用于当前会话时显示 */}
+      {replay && replay.sessionId === activeSessionId && (
+        <div className="flex items-center gap-3 px-3 py-1.5 border-b border-border bg-surface-active/50 text-xs">
+          <span className="text-text-secondary whitespace-nowrap">
+            {t("chat.replay.progress")} {replay.current}/{replay.total}
+          </span>
+          <div className="flex-1 h-1.5 bg-border rounded overflow-hidden">
+            <div
+              className="h-full bg-accent transition-all"
+              style={{
+                width: `${replay.total > 0 ? (replay.current / replay.total) * 100 : 0}%`,
+              }}
+            />
+          </div>
+          <div className="flex items-center gap-1">
+            {([1, 2, 4] as const).map((s) => (
+              <button
+                key={s}
+                onClick={() => setReplaySpeed(s)}
+                className={`px-1.5 py-0.5 rounded ${
+                  replay.speed === s
+                    ? "bg-accent text-white"
+                    : "bg-surface-hover text-text-secondary hover:bg-surface-active"
+                }`}
+                aria-label={`${t("chat.replay.speed")} ${s}x`}
+                aria-pressed={replay.speed === s}
+              >
+                {s}x
+              </button>
+            ))}
+          </div>
+          <button
+            onClick={stopReplay}
+            className="flex items-center gap-1 px-2 py-0.5 rounded bg-error/20 text-error hover:bg-error/30 transition-colors"
+            aria-label={t("chat.replay.stop_tooltip")}
+          >
+            <FiSquare className="w-3 h-3" />
+            {t("chat.replay.stop")}
+          </button>
+        </div>
+      )}
 
       {/* 会话标签栏 */}
       <div className="flex items-center border-b border-border overflow-x-auto">
@@ -755,7 +1094,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
         <button
           onClick={handleNewSession}
           className="px-3 py-2 text-text-tertiary hover:text-text-primary"
-          title="新建会话"
+          title={t("chat.new_session_short")}
         >
           <FiPlus className="w-4 h-4" />
         </button>
@@ -767,8 +1106,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
           <div className="flex items-center justify-center h-full text-text-tertiary text-sm">
             <div className="text-center">
               <FiMessageSquare className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
-              <p>向 AI 助手提问</p>
-              <p className="text-xs mt-1 text-text-tertiary">Ctrl+Enter 发送消息</p>
+              <p>{t("chat.placeholder")}</p>
+              <p className="text-xs mt-1 text-text-tertiary">{t("chat.send.hint")}</p>
             </div>
           </div>
         ) : (
@@ -786,6 +1125,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
             computeItemKey={(index, item) => getItemId(item as ChatDisplayItem, index)}
             itemContent={(index, item) => {
               const typedItem = item as ChatDisplayItem;
+              const callId = typedItem.type === "tool_call" ? (typedItem.call_id || String(index)) : "";
+              const decision = callId ? toolCallDecisions.get(callId) : undefined;
               return (
                 <div className="px-3 py-1.5">
                   <MessageItem
@@ -793,21 +1134,33 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
                     index={index}
                     isStreaming={index === streamingIdx}
                     isExpanded={expandedTools.has(
-                      typedItem.type === "tool_call" ? (typedItem.call_id || String(index)) : ""
+                      typedItem.type === "tool_call" ? callId : ""
                     )}
                     onToggleExpand={toggleToolExpand}
                     onApproval={handleApproval}
                     isRunning={agent.isRunning}
+                    onRetry={typedItem.type === "error" ? () => handleRetry(index) : undefined}
+                    onAccept={
+                      typedItem.type === "tool_call" && FILE_EDITING_TOOLS.has(typedItem.tool_name)
+                        ? () => handleAcceptToolCall(callId)
+                        : undefined
+                    }
+                    onReject={
+                      typedItem.type === "tool_call" && FILE_EDITING_TOOLS.has(typedItem.tool_name)
+                        ? () => handleRejectToolCall(callId)
+                        : undefined
+                    }
+                    acceptRejectState={decision ?? "none"}
                   />
                 </div>
               );
             }}
             components={{
               Footer: () => activeSession.isLoading && !activeSession.streamingAssistant?.content ? (
-                <div className="px-3 py-2 flex items-start" role="status" aria-live="polite" aria-label="Agent 正在思考">
+                <div className="px-3 py-2 flex items-start" role="status" aria-live="polite" aria-label={t("chat.thinking")}>
                   <div className="bg-surface-hover rounded-lg px-3 py-2 text-sm text-text-secondary flex items-center gap-2">
                     <span className="w-4 h-4 border-2 border-text-tertiary/30 border-t-text-secondary rounded-full animate-spin" />
-                    <span>思考中...</span>
+                    <span>{t("chat.thinking")}</span>
                   </div>
                 </div>
               ) : null,
@@ -825,14 +1178,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
               <div key={index} className="relative group">
                 <img
                   src={img.preview_url}
-                  alt={`粘贴图像 ${index + 1}`}
+                  alt={`${t("chat.paste_image")} ${index + 1}`}
                   className="w-20 h-20 object-cover rounded border border-border"
                 />
                 <button
                   onClick={() => handleRemoveImage(index)}
                   className="absolute -top-1 -right-1 w-5 h-5 flex items-center justify-center bg-error text-white rounded-full opacity-0 group-hover:opacity-100 transition-opacity"
-                  title="移除图像"
-                  aria-label={`移除图像 ${index + 1}`}
+                  title={t("chat.remove_image")}
+                  aria-label={`${t("chat.remove_image")} ${index + 1}`}
                 >
                   <FiX className="w-3 h-3" />
                 </button>
@@ -870,12 +1223,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
                       }`}
                     >
                       {s.category === "prompt"
-                        ? "提示"
+                        ? t("slash.category.prompt")
                         : s.category === "workflow"
-                        ? "工作流"
+                        ? t("slash.category.workflow")
                         : s.category === "mode"
-                        ? "模式"
-                        : "实用"}
+                        ? t("slash.category.mode")
+                        : t("slash.category.utility")}
                     </span>
                     <span className="text-text-tertiary truncate">{s.desc}</span>
                   </div>
@@ -916,7 +1269,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
               onChange={handleInputChange}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
-              placeholder="输入消息... (Ctrl+Enter 发送，粘贴图像以附加，@ 触发引用补全)"
+              placeholder={t("chat.input.placeholder")}
               rows={1}
               className="input w-full resize-none"
             />
@@ -925,8 +1278,17 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
             <button
               onClick={() => agent.stopInference()}
               className="btn-danger p-2"
-              title="停止生成"
-              aria-label="停止生成"
+              title={t("chat.stop_generation")}
+              aria-label={t("chat.stop_generation")}
+            >
+              <FiSquare className="w-4 h-4" />
+            </button>
+          ) : replay ? (
+            <button
+              onClick={stopReplay}
+              className="btn-danger p-2"
+              title={t("chat.replay.stop_tooltip")}
+              aria-label={t("chat.replay.stop_tooltip")}
             >
               <FiSquare className="w-4 h-4" />
             </button>
@@ -935,8 +1297,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
               onClick={handleSend}
               disabled={!input.trim() && pastedImages.length === 0}
               className="btn-primary p-2"
-              title={!input.trim() && pastedImages.length === 0 ? "请输入消息内容" : "发送消息 (Ctrl+Enter)"}
-              aria-label={!input.trim() && pastedImages.length === 0 ? "请输入消息内容" : "发送消息"}
+              title={!input.trim() && pastedImages.length === 0 ? t("chat.enter_message") : t("chat.send.tooltip")}
+              aria-label={!input.trim() && pastedImages.length === 0 ? t("chat.enter_message") : t("chat.send")}
             >
               <FiSend className="w-4 h-4" />
             </button>
@@ -945,7 +1307,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
         {pastedImages.length > 0 && (
           <div className="flex items-center gap-1 mt-1 text-xs text-text-tertiary">
             <FiImage className="w-3 h-3" />
-            <span>{pastedImages.length} 张图像已附加</span>
+            <span>{pastedImages.length} {t("chat.images_attached")}</span>
           </div>
         )}
       </div>
