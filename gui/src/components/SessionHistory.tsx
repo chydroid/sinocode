@@ -12,6 +12,7 @@ import {
   FiFilter,
   FiChevronDown,
   FiChevronRight,
+  FiGitBranch,
 } from "react-icons/fi";
 import { useSessions } from "../hooks/useSessions";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -184,6 +185,7 @@ export default function SessionHistory({
     getSession,
     deleteSession,
     exportSession,
+    branchSession,
     setSearchQuery,
   } = useSessions();
 
@@ -192,6 +194,14 @@ export default function SessionHistory({
   const [modelFilter, setModelFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [showFilters, setShowFilters] = useState(false);
+
+  // 分支错误提示（3 秒后自动清除）
+  const [branchError, setBranchError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!branchError) return;
+    const timer = setTimeout(() => setBranchError(null), 3000);
+    return () => clearTimeout(timer);
+  }, [branchError]);
 
   // 展开的会话预览
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -401,6 +411,22 @@ export default function SessionHistory({
     }
   };
 
+  // 从现有会话创建分支
+  const handleBranch = async (session: SessionMetadata) => {
+    if (session.status === "active" || session.status === "running") {
+      setBranchError("运行中的会话无法分支，请先停止 Agent");
+      return;
+    }
+    const newId = await branchSession(session.id);
+    if (newId) {
+      // 自动加载新分支详情
+      const detail = await getSession(newId);
+      if (detail) onSelectSession(detail);
+    } else {
+      setBranchError("创建分支失败，请重试");
+    }
+  };
+
   // 预编译搜索高亮正则（避免在每次 map 内重复创建 RegExp）
   const highlightRegexes = useMemo(() => {
     const query = searchQuery.trim();
@@ -445,10 +471,17 @@ export default function SessionHistory({
         <div className="flex items-start gap-2">
           <FiMessageSquare className="w-3.5 h-3.5 text-accent flex-shrink-0 mt-0.5" />
           <div className="flex-1 min-w-0">
-            <div className="text-sm text-text truncate">
+            <div className="text-sm text-text truncate flex items-center gap-1">
               {isSearchMode
                 ? highlightText(session.title || "未命名会话")
                 : session.title || "未命名会话"}
+              {session.parentSessionId && (
+                <FiGitBranch
+                  className="w-3 h-3 text-accent flex-shrink-0"
+                  title={`分支自 ${session.parentSessionId.slice(0, 8)}`}
+                  aria-label="分支会话"
+                />
+              )}
             </div>
             <div className="flex items-center gap-3 mt-1 text-[10px] text-text-tertiary">
               <span className="flex items-center gap-1">
@@ -509,6 +542,18 @@ export default function SessionHistory({
             >
               <FiDownload className="w-3 h-3" />
               导出
+            </button>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                handleBranch(session);
+              }}
+              className="flex items-center gap-1 text-xs text-text-secondary hover:text-text transition-colors"
+              title="从此会话创建分支"
+              aria-label={`分支会话 ${session.title || "未命名会话"}`}
+            >
+              <FiGitBranch className="w-3 h-3" />
+              分支
             </button>
             <button
               onClick={(e) => {
@@ -677,6 +722,16 @@ export default function SessionHistory({
               <FiDownload className="w-3 h-3" />
               导出会话
             </button>
+            <button
+              onClick={() => {
+                handleBranch(contextMenu.session);
+                setContextMenu(null);
+              }}
+              className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-text hover:bg-surface-hover transition-colors"
+            >
+              <FiGitBranch className="w-3 h-3" />
+              从此点分支
+            </button>
             <div className="border-t border-border my-1" />
             <button
               onClick={() => {
@@ -703,6 +758,17 @@ export default function SessionHistory({
         onConfirm={handleDeleteConfirm}
         onCancel={() => setDeleteConfirm({ open: false, sessionId: "", sessionTitle: "" })}
       />
+
+      {/* 分支错误提示 */}
+      {branchError && (
+        <div
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 bg-error text-white text-xs px-3 py-2 rounded shadow-lg z-50"
+          role="alert"
+          aria-live="assertive"
+        >
+          {branchError}
+        </div>
+      )}
     </div>
   );
 }

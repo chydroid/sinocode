@@ -150,6 +150,7 @@ export interface SessionMetadata {
   status: string;
   messageCount: number;
   model: string;
+  parentSessionId?: string;
 }
 
 // 会话消息（历史记录中的消息格式）
@@ -213,6 +214,26 @@ export interface SearchResult {
   matchingMessageIndex: number;
   matchingContent: string;
   relevance: number;
+}
+
+// =============================================================================
+// @ 引用补全相关类型
+// =============================================================================
+
+/** 符号信息（用于 @symbol 引用补全） */
+export interface SymbolInfo {
+  name: string;
+  qualifiedName: string;
+  filePath: string;
+  kind: string;
+  startLine: number;
+}
+
+/** @ 引用补全候选项 */
+export interface RefCandidate {
+  label: string;
+  detail: string;
+  insertText: string;
 }
 
 // =============================================================================

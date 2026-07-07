@@ -120,6 +120,19 @@ export function useSessions() {
     }
   }, []);
 
+  // 从现有会话创建分支
+  const branchSession = useCallback(async (id: string) => {
+    try {
+      const newId = await invoke<string>("branch_session", { sessionId: id });
+      // 刷新会话列表以包含新分支
+      await loadSessions();
+      return newId;
+    } catch (err) {
+      console.error("分支会话失败:", err);
+      return null;
+    }
+  }, [loadSessions]);
+
   return {
     sessions,
     isLoading,
@@ -131,6 +144,7 @@ export function useSessions() {
     getSession,
     deleteSession,
     exportSession,
+    branchSession,
     setSearchQuery,
   };
 }

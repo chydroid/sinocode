@@ -16,7 +16,7 @@ import {
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
-import type { SessionDetail } from "../types";
+import type { SessionDetail, SymbolInfo, RefCandidate } from "../types";
 import { invoke } from "@tauri-apps/api/core";
 import { accessibleClick } from "../utils/a11y";
 import {
@@ -26,6 +26,7 @@ import {
   rebuildDisplayItemsFromEvents,
   appendEvents,
 } from "../utils/chatTransformers";
+import { detectAtReference, getTypeCandidates } from "../utils/refAutocomplete";
 
 interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
@@ -220,6 +221,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   const [slashSuggestions, setSlashSuggestions] = useState<{ name: string; desc: string; category: string }[]>([]);
   const [slashOpen, setSlashOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
+  // @ 引用补全状态
+  const [refOpen, setRefOpen] = useState(false);
+  const [refIndex, setRefIndex] = useState(0);
+  const [refCandidates, setRefCandidates] = useState<RefCandidate[]>([]);
+  const projectFilesRef = useRef<RefCandidate[] | null>(null);
   const [selectedModel, setSelectedModel] = useState("deepseek-chat");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
@@ -404,9 +410,54 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
     // runningSessionIdRef 在 done/error 事件处理中通过 agent.isRunning=false 间接清理。
   };
 
+  // 插入 @ 引用候选项到 textarea
+  const insertRefCandidate = (candidate: RefCandidate) => {
+    const cursorPos = textareaRef.current?.selectionStart ?? input.length;
+    const detection = detectAtReference(input, cursorPos);
+    if (!detection) return;
+    const before = input.slice(0, detection.atPos);
+    const after = input.slice(cursorPos);
+    const next = before + candidate.insertText + after;
+    setInput(next);
+    setRefOpen(false);
+    // 光标移到插入文本之后
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        const pos = before.length + candidate.insertText.length;
+        textareaRef.current.selectionStart = pos;
+        textareaRef.current.selectionEnd = pos;
+        textareaRef.current.focus();
+      }
+    });
+  };
+
   // 键盘事件处理
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.nativeEvent.isComposing) return;
+    // @ 引用补全导航（优先级高于斜杠命令，两者互斥）
+    if (refOpen && refCandidates.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setRefIndex((prev) => (prev + 1) % refCandidates.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setRefIndex((prev) => (prev - 1 + refCandidates.length) % refCandidates.length);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.ctrlKey && !e.metaKey)) {
+        e.preventDefault();
+        const selected = refCandidates[refIndex];
+        if (selected) insertRefCandidate(selected);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setRefOpen(false);
+        return;
+      }
+    }
     // 斜杠补全导航
     if (slashOpen && slashSuggestions.length > 0) {
       if (e.key === "ArrowDown") {
@@ -490,6 +541,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
 
     // 斜杠命令补全
     if (value.startsWith("/")) {
+      setRefOpen(false); // 互斥：斜杠命令打开时关闭 @ 引用
       const query = value.slice(1).split(/\s/)[0].toLowerCase();
       const applyFilter = (cmds: { name: string; desc: string; category: string }[]) => {
         const filtered = cmds.filter((c) => c.name.toLowerCase().includes(query));
@@ -512,6 +564,67 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       }
     } else {
       setSlashOpen(false);
+      // @ 引用补全检测
+      const cursorPos = e.target.selectionStart ?? value.length;
+      const detection = detectAtReference(value, cursorPos);
+      if (!detection) {
+        setRefOpen(false);
+      } else if (detection.mode === "type") {
+        // 类型选择模式：本地候选项
+        const candidates = getTypeCandidates(detection.query).map((t) => ({
+          label: t.label,
+          detail: t.detail,
+          insertText: `@${t.prefix}:`,
+        }));
+        setRefCandidates(candidates);
+        setRefIndex(0);
+        setRefOpen(candidates.length > 0);
+      } else if (detection.mode === "file") {
+        // 文件模式：调用 list_project_files（首次加载缓存）
+        const loadFiles = async () => {
+          if (projectFilesRef.current === null) {
+            try {
+              const files = await invoke<{ path: string; name: string }[]>("list_project_files");
+              projectFilesRef.current = files.map((f) => ({
+                label: f.name,
+                detail: f.path,
+                insertText: `@file:${f.path} `,
+              }));
+            } catch {
+              projectFilesRef.current = [];
+            }
+          }
+          const q = detection.query.toLowerCase();
+          const filtered = (projectFilesRef.current || [])
+            .filter((c) => c.detail.toLowerCase().includes(q))
+            .slice(0, 50);
+          setRefCandidates(filtered);
+          setRefIndex(0);
+          setRefOpen(filtered.length > 0);
+        };
+        loadFiles();
+      } else if (detection.mode === "symbol") {
+        // 符号模式：调用 search_symbols（依赖 CodeGraph）
+        const q = detection.query;
+        if (q.length === 0) {
+          setRefOpen(false);
+          return;
+        }
+        invoke<SymbolInfo[]>("search_symbols", { query: q })
+          .then((symbols) => {
+            const candidates: RefCandidate[] = symbols.map((s) => ({
+              label: s.name,
+              detail: `${s.kind} · ${s.filePath}:${s.startLine}`,
+              insertText: `@symbol:${s.qualifiedName} `,
+            }));
+            setRefCandidates(candidates);
+            setRefIndex(0);
+            setRefOpen(candidates.length > 0);
+          })
+          .catch(() => {
+            setRefOpen(false);
+          });
+      }
     }
   };
 
@@ -769,13 +882,41 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
                 ))}
               </div>
             )}
+            {refOpen && refCandidates.length > 0 && (
+              <div
+                className="absolute bottom-full left-0 right-0 mb-1 max-h-48 overflow-auto bg-surface border border-border rounded shadow-lg z-50"
+                role="listbox"
+                aria-label="@ 引用候选"
+              >
+                {refCandidates.map((c, i) => (
+                  <div
+                    key={`${c.label}-${i}`}
+                    role="option"
+                    aria-selected={i === refIndex}
+                    className={`flex items-center gap-2 px-3 py-1.5 cursor-pointer text-xs ${
+                      i === refIndex ? "bg-accent text-white" : "text-text hover:bg-surface-hover"
+                    }`}
+                    onMouseEnter={() => setRefIndex(i)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      insertRefCandidate(c);
+                    }}
+                  >
+                    <span className="font-semibold truncate">{c.label}</span>
+                    <span className={i === refIndex ? "text-white/70 truncate" : "text-text-tertiary truncate"}>
+                      {c.detail}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
             <textarea
               ref={textareaRef}
               value={input}
               onChange={handleInputChange}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
-              placeholder="输入消息... (Ctrl+Enter 发送，粘贴图像以附加)"
+              placeholder="输入消息... (Ctrl+Enter 发送，粘贴图像以附加，@ 触发引用补全)"
               rows={1}
               className="input w-full resize-none"
             />

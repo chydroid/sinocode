@@ -234,6 +234,33 @@ struct SessionMetadataFront {
     status: String,
     message_count: usize,
     model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_session_id: Option<String>,
+}
+
+/// 项目文件信息（用于 @file 引用补全）
+#[derive(Serialize)]
+struct ProjectFile {
+    /// 相对路径（使用 / 分隔符）
+    path: String,
+    /// 文件名
+    name: String,
+}
+
+/// 符号信息（用于 @symbol 引用补全）
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SymbolInfo {
+    /// 符号名
+    name: String,
+    /// 完全限定名
+    qualified_name: String,
+    /// 所在文件路径
+    file_path: String,
+    /// 符号类型（function/class/struct/...）
+    kind: String,
+    /// 起始行号
+    start_line: u32,
 }
 
 /// 插件信息（前端格式）
@@ -1437,6 +1464,112 @@ async fn list_files(path: String) -> Result<Vec<FileEntry>, String> {
     list_directory(path).await
 }
 
+/// 列出项目所有文件（相对路径），用于 @file 引用补全
+///
+/// 递归扫描项目根目录，跳过构建产物和依赖目录，
+/// 返回相对路径列表（使用 / 分隔符），最多 1000 个文件。
+#[tauri::command]
+async fn list_project_files(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<ProjectFile>, String> {
+    let root_str = get_project_root(&state).await;
+    let root = std::path::PathBuf::from(&root_str);
+
+    let files = tokio::task::spawn_blocking(move || -> Vec<ProjectFile> {
+        let mut results = Vec::new();
+        walk_project_files(&root, &root, &mut results, 1000);
+        results
+    })
+    .await
+    .map_err(|e| format!("列出项目文件失败: {}", e))?;
+
+    Ok(files)
+}
+
+/// 递归收集项目文件，跳过忽略目录
+fn walk_project_files(
+    base: &std::path::Path,
+    dir: &std::path::Path,
+    results: &mut Vec<ProjectFile>,
+    max: usize,
+) {
+    if results.len() >= max {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let ignored = [
+        "target", "node_modules", ".git", "dist", "build", "__pycache__",
+        ".venv", "venv", "env", ".tox", ".cache", "coverage", ".next",
+        ".nuxt", "out", "vendor", ".idea", ".vscode", ".cncoder",
+    ];
+    for entry in entries.flatten() {
+        if results.len() >= max {
+            return;
+        }
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') || ignored.contains(&name) {
+            continue;
+        }
+        if path.is_dir() {
+            walk_project_files(base, &path, results, max);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(base) {
+                results.push(ProjectFile {
+                    path: rel.to_string_lossy().replace('\\', "/"),
+                    name: name.to_string(),
+                });
+            }
+        }
+    }
+}
+
+/// 搜索代码符号，用于 @symbol 引用补全
+///
+/// 通过 CodeGraph 知识图谱搜索符号。需要先调用 codegraph_init 工具初始化索引。
+/// 若索引未初始化，返回空列表。
+#[tauri::command]
+async fn search_symbols(
+    state: tauri::State<'_, Arc<AppState>>,
+    query: String,
+) -> Result<Vec<SymbolInfo>, String> {
+    let working_dir = get_project_root(&state).await;
+    let root = std::path::PathBuf::from(&working_dir);
+
+    // CodeGraph 未初始化时返回空列表
+    if !cncoder_codegraph::is_initialized(&root) {
+        return Ok(Vec::new());
+    }
+
+    let result = tokio::task::spawn_blocking(move || -> Result<Vec<SymbolInfo>, String> {
+        let cg = cncoder_codegraph::CodeGraph::open(&root)
+            .map_err(|e| format!("打开 CodeGraph 失败: {}", e))?;
+        let options = cncoder_codegraph::SearchOptions {
+            limit: 20,
+            ..Default::default()
+        };
+        let results = cg
+            .search(&query, &options)
+            .map_err(|e| format!("搜索符号失败: {}", e))?;
+        Ok(results
+            .into_iter()
+            .map(|r| SymbolInfo {
+                name: r.node.name,
+                qualified_name: r.node.qualified_name,
+                file_path: r.node.file_path,
+                kind: r.node.kind.as_str().to_string(),
+                start_line: r.node.start_line,
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("搜索任务失败: {}", e))?;
+
+    result
+}
+
 /// 读取文件内容
 #[tauri::command]
 async fn read_file_content(
@@ -2224,6 +2357,7 @@ async fn list_sessions(
             status: format!("{:?}", m.status),
             message_count: m.message_count,
             model: m.model.clone(),
+            parent_session_id: m.parent_session_id.clone(),
         })
         .collect())
 }
@@ -2420,6 +2554,7 @@ async fn search_sessions(
             status: format!("{:?}", m.status),
             message_count: m.message_count,
             model: m.model.clone(),
+            parent_session_id: m.parent_session_id.clone(),
         })
         .collect();
 
@@ -2525,6 +2660,73 @@ async fn new_session(
 
     tracing::info!("创建新会话: {}", session_id);
     Ok(session_id)
+}
+
+/// 从源会话数据生成分支数据（纯数据变换，便于单元测试）
+///
+/// 创建一个新的 SessionData，保留源会话的标题/配置/消息历史，
+/// 但重置 ID、时间戳、状态、快照、事件，并设置 parent_session_id 指向源会话。
+pub(crate) fn branch_session_data(
+    source: &cncoder_core::session_store::SessionData,
+    source_id: &str,
+) -> cncoder_core::session_store::SessionData {
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now();
+    cncoder_core::session_store::SessionData {
+        id: new_id,
+        title: source.title.clone(),
+        created_at: now,
+        updated_at: now,
+        status: cncoder_core::session::SessionStatus::New,
+        config: source.config.clone(),
+        messages: source.messages.clone(),
+        snapshots: Vec::new(),
+        snapshot_index: 0,
+        events: None,
+        parent_session_id: Some(source_id.to_string()),
+        agent_loop_state: None,
+        model: source.model.clone(),
+    }
+}
+
+/// 从现有会话创建分支
+///
+/// 加载源会话数据，创建一个新的会话副本（新 ID + parent_session_id 指向源会话），
+/// 保留完整的消息历史但重置状态为 New。原会话不受影响。
+#[tauri::command]
+async fn branch_session(
+    state: tauri::State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<String, String> {
+    // 取消正在运行的 Agent，防止消息历史被覆盖
+    {
+        let mut handle_guard = state.agent_handle.write().await;
+        if let Some(handle) = handle_guard.take() {
+            handle.abort();
+            tracing::info!("分支会话前取消正在运行的 Agent");
+        }
+    }
+
+    // 加载源会话数据
+    let source_data = state
+        .session_store
+        .load(&session_id)
+        .await
+        .map_err(|e| format!("加载源会话失败: {}", e))?;
+
+    // 创建分支会话数据
+    let branched_data = branch_session_data(&source_data, &session_id);
+    let new_id = branched_data.id.clone();
+
+    // 保存分支会话
+    state
+        .session_store
+        .save_data(&branched_data)
+        .await
+        .map_err(|e| format!("保存分支会话失败: {}", e))?;
+
+    tracing::info!("创建会话分支: {} -> {}", session_id, new_id);
+    Ok(new_id)
 }
 
 // =============================================================================
@@ -4298,6 +4500,8 @@ pub fn run() {
             delete_file,
             search_files,
             grep_content,
+            list_project_files,
+            search_symbols,
             // 配置
             get_config,
             set_config,
@@ -4324,6 +4528,7 @@ pub fn run() {
             export_session,
             resume_session,
             new_session,
+            branch_session,
             // 工具
             list_tools,
             list_available_tools,
@@ -4537,5 +4742,53 @@ mod session_field_tests {
         let data = make_test_data(vec![], None);
         let messages = map_session_messages(&data);
         assert!(messages.is_empty(), "空消息列表应返回空数组");
+    }
+
+    #[test]
+    fn test_branch_session_data_preserves_messages() {
+        // 构造源会话：3 条消息，无父会话
+        let source = make_test_data(
+            vec![
+                make_user_message("第一条"),
+                make_user_message("第二条"),
+                make_user_message("第三条"),
+            ],
+            Some("deepseek-chat".to_string()),
+        );
+        let source_id = source.id.clone();
+
+        // 生成分支
+        let branched = branch_session_data(&source, &source_id);
+
+        // 断言：新 ID 与源 ID 不同
+        assert_ne!(branched.id, source_id, "分支会话 ID 必须与源会话不同");
+        // 断言：parent_session_id 指向源会话
+        assert_eq!(
+            branched.parent_session_id,
+            Some(source_id.clone()),
+            "parent_session_id 应指向源会话"
+        );
+        // 断言：消息历史完整保留
+        assert_eq!(
+            branched.messages.len(),
+            3,
+            "分支会话应保留全部 3 条消息"
+        );
+        // 断言：状态重置为 New
+        assert_eq!(
+            branched.status,
+            SessionStatus::New,
+            "分支会话状态应为 New"
+        );
+        // 断言：标题与模型保留
+        assert_eq!(branched.title, source.title, "标题应保留");
+        assert_eq!(branched.model, source.model, "模型应保留");
+        // 断言：快照与事件重置
+        assert!(branched.snapshots.is_empty(), "快照应清空");
+        assert!(branched.events.is_none(), "事件应清空");
+        assert!(branched.agent_loop_state.is_none(), "agent_loop_state 应清空");
+        // 断言：源会话未被修改
+        assert!(source.parent_session_id.is_none(), "源会话不应被修改");
+        assert_eq!(source.messages.len(), 3, "源会话消息不应被修改");
     }
 }

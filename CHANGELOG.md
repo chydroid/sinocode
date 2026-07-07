@@ -4,6 +4,54 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.20] - 2026-07-07
+
+### Added — GUI 最后一公里集成（Round 4：@ 引用补全 + 会话分支 UI）
+
+对照 Claude Code、Cursor、Aider、Cline 等主流 code agent，将已实现的后端能力暴露到 GUI，补齐用户体验最后一公里。
+
+#### @ 引用补全（ChatPanel textarea）
+
+- **`@file:` / `@symbol:` / `@docs:` / `@url:` 四种引用类型的 GUI 补全弹窗**
+  - 输入 `@` 触发类型选择；输入 `@file:` 触发文件候选；输入 `@symbol:` 触发符号候选
+  - 键盘导航（ArrowUp/Down/Tab/Enter/Escape），与斜杠命令互斥
+  - 文件候选项调用新 Tauri 命令 `list_project_files`（首次加载后缓存到 `projectFilesRef`），按路径过滤前 50 项
+  - 符号候选项调用新 Tauri 命令 `search_symbols`（依赖 CodeGraph，未初始化时静默降级返回空数组）
+  - ARIA 无障碍属性：`role="listbox"` / `role="option"` / `aria-selected`
+- **`refAutocomplete.ts` 工具模块**：`detectAtReference()` 检测光标处引用上下文（含邮箱 @ 排除、行中 @ 前必须空白等边界规则），`getTypeCandidates()` 返回类型前缀过滤候选
+- 后端 `expand_references_in_text` 自动展开 `@file:`/`@symbol:` 等（`agent.rs:2775`），前端仅需插入文本
+
+#### 会话分支 UI（SessionHistory）
+
+- **从现有会话创建分支**：按钮行新增"分支"按钮 + 右键菜单"从此点分支"
+  - 调用 `branchSession(id)` → Tauri 命令 `branch_session` → 复用源会话消息历史，重置状态为 New，设置 `parent_session_id`
+  - 运行中的会话无法分支（`branchError` 提示，3 秒自动清除）
+  - 分支创建后自动加载新分支详情
+- **分支会话视觉标识**：列表项标题旁显示 `FiGitBranch` 图标 + `title="分支自 {parentSessionId前8位}"`
+- **`branch_session_data` 纯函数**：从 `branch_session` 命令提取可测试的数据变换函数，便于单元测试
+
+#### Tauri 命令
+
+- `list_project_files`：递归扫描项目根目录（跳过 target/node_modules/.git/dist 等），返回 `{path, name}[]`，上限 1000 项
+- `search_symbols`：调用 `cncoder_codegraph::CodeGraph::open` + `search`，返回 `SymbolInfo[]`（name/qualifiedName/filePath/kind/startLine）
+- `branch_session`：加载源会话 → `branch_session_data` 生成新数据 → `save_data` 持久化
+
+### Tests
+
+- 新增 16 个测试用例：
+  - `refAutocomplete.test.ts`：15 个 vitest 用例（detectAtReference 11 个 + getTypeCandidates 4 个）
+  - `useSessions.test.ts`：新增 `branchSession` 成功 + 失败 2 个用例
+  - `lib.rs session_field_tests`：新增 `test_branch_session_data_preserves_messages` Rust 测试
+- TypeScript `tsc --noEmit` 零错误
+- `cargo clippy --workspace --all-targets -- -D warnings` 零警告
+
+### Changed
+
+- 版本号统一升级 0.1.19 → 0.1.20（12 个文件：11 个 Cargo.toml + package.json + tauri.conf.json）
+- `refAutocomplete.ts` `getTypeCandidates` 返回类型修正：`insertText` → `prefix`（与实际返回对象一致）
+- ChatPanel textarea placeholder 增加"@ 触发引用补全"提示
+- `SessionMetadata` 前端类型新增 `parentSessionId?: string` 字段
+
 ## [0.1.19] - 2026-07-07
 
 ### Added — 对照主流 Code Agent 多轮提升（Round 1-3，共 10 个新工具）

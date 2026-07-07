@@ -27,12 +27,17 @@ const mockSessions: SessionMetadata[] = [
 
 describe("useSessions", () => {
   beforeEach(() => {
-    mockInvoke((cmd: string) => {
+    mockInvoke((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "list_sessions") return Promise.resolve(mockSessions);
       if (cmd === "delete_session") return Promise.resolve(undefined);
       if (cmd === "search_sessions") return Promise.resolve([mockSessions[0]]);
-      if (cmd === "get_session") return Promise.resolve({ id: "session-1", messages: [] });
+      if (cmd === "get_session") {
+        // branchSession 内部会先调用 branch_session 再调用 get_session 与 loadSessions
+        const id = (args?.id as string) || "session-1";
+        return Promise.resolve({ id, messages: [] });
+      }
       if (cmd === "export_session") return Promise.resolve("exported content");
+      if (cmd === "branch_session") return Promise.resolve("new-branch-id");
       return Promise.resolve(undefined);
     });
   });
@@ -113,5 +118,41 @@ describe("useSessions", () => {
     await waitFor(() => {
       expect(result.current.searchResults).toHaveLength(0);
     });
+  });
+
+  it("branchSession 调用 invoke(branch_session) 并返回新 ID", async () => {
+    const { result } = renderHook(() => useSessions());
+    await act(async () => {
+      await result.current.loadSessions();
+    });
+    expect(result.current.sessions).toHaveLength(2);
+
+    let newId: string | null = null;
+    await act(async () => {
+      newId = await result.current.branchSession("session-1");
+    });
+    expect(newId).toBe("new-branch-id");
+    // branchSession 内部会调用 loadSessions 刷新列表
+    await waitFor(() => {
+      expect(result.current.sessions).toHaveLength(2);
+    });
+  });
+
+  it("branchSession 失败时返回 null", async () => {
+    mockInvoke((cmd: string) => {
+      if (cmd === "list_sessions") return Promise.resolve(mockSessions);
+      if (cmd === "branch_session") return Promise.reject(new Error("分支失败"));
+      return Promise.resolve(undefined);
+    });
+    const { result } = renderHook(() => useSessions());
+    await act(async () => {
+      await result.current.loadSessions();
+    });
+
+    let newId: string | null = "placeholder";
+    await act(async () => {
+      newId = await result.current.branchSession("session-1");
+    });
+    expect(newId).toBeNull();
   });
 });
