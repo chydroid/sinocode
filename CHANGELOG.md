@@ -4,7 +4,7 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [0.1.19-alpha] - 2026-07-07
+## [0.1.19] - 2026-07-07
 
 ### Added — 对照主流 Code Agent 多轮提升（Round 1-3，共 10 个新工具）
 
@@ -42,7 +42,7 @@
 ### Changed
 
 - `detect_project_type_tool` 和 `run_tool_command` 改为 `pub(crate)` 以供 `codegraph_tools` 模块复用
-- 版本号 0.1.18 → 0.1.19-alpha（13 个文件）
+- 版本号 0.1.18 → 0.1.19（13 个文件）
 
 ## [0.1.18] - 2026-07-06
 
