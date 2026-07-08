@@ -153,6 +153,41 @@ const en: TranslationDict = {
   "slash.category.workflow": "Workflow",
   "slash.category.mode": "Mode",
   "slash.category.utility": "Utility",
+
+  // Command Palette
+  "cmd.palette.title": "Command Palette",
+  "cmd.palette.placeholder": "Type a command name to search...",
+  "cmd.palette.empty": "No matching commands",
+  "cmd.palette.group.file": "File",
+  "cmd.palette.group.view": "View",
+  "cmd.palette.group.session": "Session",
+  "cmd.palette.group.tool": "Tools",
+  "cmd.palette.group.git": "Git",
+  "cmd.palette.open_file": "Open File",
+  "cmd.palette.search_content": "Search Content",
+  "cmd.palette.toggle_file_tree": "Toggle File Tree",
+  "cmd.palette.toggle_terminal": "Toggle Terminal",
+  "cmd.palette.toggle_chat": "Toggle Chat Panel",
+  "cmd.palette.toggle_git_panel": "Toggle Git Panel",
+  "cmd.palette.toggle_dashboard": "Toggle Dashboard",
+  "cmd.palette.toggle_diff_viewer": "Toggle Diff Viewer",
+  "cmd.palette.toggle_session_history": "Session History",
+  "cmd.palette.toggle_plugin_manager": "Plugin Manager",
+  "cmd.palette.toggle_memory_panel": "Memory Panel",
+  "cmd.palette.toggle_task_tree": "Task Tree",
+  "cmd.palette.open_settings": "Open Settings",
+  "cmd.palette.command_palette": "Command Palette",
+
+  // Diff Viewer modes
+  "diff.mode.checkpoints": "Checkpoints",
+  "diff.mode.git": "Git Diff",
+  "diff.mode.compare": "Compare Files",
+  "diff.git.no_changes": "No working tree changes",
+  "diff.git.refresh": "Refresh",
+  "diff.compare.file_a": "File A",
+  "diff.compare.file_b": "File B",
+  "diff.compare.button": "Compare",
+  "diff.compare.select_files": "Select two files to compare",
 };
 
 export default en;

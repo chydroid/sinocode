@@ -1756,6 +1756,8 @@ async fn match_tool_and_execute(
         "git_status" => execute_git_status(args, context).await,
         "web_search" => execute_web_search(args, context).await,
         "web_fetch" => execute_web_fetch(args, context).await,
+        "http_request" => execute_http_request(args, context).await,
+        "notebook_edit" => execute_notebook_edit(args, context).await,
         "list_ollama_models" => execute_list_ollama_models(args, context).await,
         "ask_user" => execute_ask_user(args, context).await,
         // ── 新增工具 ──
@@ -4526,6 +4528,364 @@ async fn execute_web_fetch(
     ))
 }
 
+/// 执行 http_request：通用 HTTP 请求工具，支持 GET/POST/PUT/DELETE/PATCH/HEAD
+///
+/// 与 web_fetch 的区别：web_fetch 仅 GET 且专为网页内容抓取设计；
+/// http_request 面向 API 测试场景，支持自定义 method/headers/body/超时/重定向策略。
+///
+/// 参数:
+///   - url (必填): 请求 URL
+///   - method (可选, 默认 GET): HTTP 方法
+///   - headers (可选): 请求头对象
+///   - body (可选): 请求体字符串
+///   - timeout_secs (可选, 默认 30): 超时秒数
+///   - follow_redirects (可选, 默认 true): 是否跟随重定向
+async fn execute_http_request(
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let url = get_string_arg(args, "url").map_err(|_| ToolError::InvalidArguments {
+        tool: "http_request".to_string(),
+        message: "缺少必需参数 url".to_string(),
+    })?;
+
+    let method_str = args
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("GET")
+        .to_uppercase();
+    let method = match method_str.as_str() {
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        "DELETE" => reqwest::Method::DELETE,
+        "PATCH" => reqwest::Method::PATCH,
+        "HEAD" => reqwest::Method::HEAD,
+        other => {
+            return Err(ToolError::InvalidArguments {
+                tool: "http_request".to_string(),
+                message: format!(
+                    "不支持的 HTTP 方法 '{}'，仅支持 GET/POST/PUT/DELETE/PATCH/HEAD",
+                    other
+                ),
+            });
+        }
+    };
+
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(30);
+    let follow_redirects = args
+        .get("follow_redirects")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    // SSRF 防护：校验 URL 协议和目标地址（与 web_fetch 一致的安全策略）
+    let parsed = reqwest::Url::parse(url).map_err(|e| ToolError::InvalidArguments {
+        tool: "http_request".to_string(),
+        message: format!("无效的 URL: {}", e),
+    })?;
+
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(ToolError::InvalidArguments {
+            tool: "http_request".to_string(),
+            message: format!("不允许的协议 '{}'，仅支持 http/https", parsed.scheme()),
+        });
+    }
+
+    if let Some(host) = parsed.host_str() {
+        if is_internal_address(host, true) {
+            return Err(ToolError::InvalidArguments {
+                tool: "http_request".to_string(),
+                message: format!("出于安全考虑，不允许访问内网地址: {}", host),
+            });
+        }
+    }
+
+    let client = get_http_request_client(follow_redirects).map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "http_request".to_string(),
+            message: format!("创建 HTTP 客户端失败: {}", e),
+        }
+    })?;
+
+    let mut request_builder = client
+        .request(method, url)
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+
+    // 添加自定义请求头
+    if let Some(headers) = args.get("headers").and_then(|v| v.as_object()) {
+        for (key, value) in headers {
+            let header_value = value
+                .as_str()
+                .ok_or_else(|| ToolError::InvalidArguments {
+                    tool: "http_request".to_string(),
+                    message: format!("请求头 '{}' 的值必须是字符串", key),
+                })?;
+            request_builder = request_builder.header(key, header_value);
+        }
+    }
+
+    // 添加请求体
+    if let Some(body) = args.get("body").and_then(|v| v.as_str()) {
+        request_builder = request_builder.body(body.to_string());
+    }
+
+    let response = request_builder.send().await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "http_request".to_string(),
+            message: format!("请求失败: {}", e),
+        }
+    })?;
+
+    let status = response.status();
+    let status_code = status.as_u16();
+
+    // 收集响应头
+    let response_headers: Vec<String> = response
+        .headers()
+        .iter()
+        .map(|(k, v)| format!("{}: {}", k, v.to_str().unwrap_or("<binary>")))
+        .collect();
+
+    let body = response.text().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "http_request".to_string(),
+        message: format!("读取响应体失败: {}", e),
+    })?;
+
+    // 截断响应体避免 token 爆炸
+    let truncated_body = truncate_output_smart(&body, 50_000);
+
+    let mut result = String::new();
+    result.push_str(&format!("HTTP {}\n", status_code));
+    result.push_str(&format!("Status: {}\n", status.canonical_reason().unwrap_or("")));
+    result.push_str("\nResponse Headers:\n");
+    for h in &response_headers {
+        result.push_str(h);
+        result.push('\n');
+    }
+    result.push_str("\nResponse Body:\n");
+    result.push_str(&truncated_body);
+
+    Ok(ToolExecutionResult::success("http_request", result))
+}
+
+/// 执行 notebook_edit：编辑 Jupyter Notebook (.ipynb) 文件
+///
+/// 支持 replace/insert_after/insert_before 三种编辑模式。
+/// 直接操作 .ipynb JSON 结构，无需外部 Jupyter 依赖。
+///
+/// 参数:
+///   - notebook_path (必填): .ipynb 文件路径
+///   - cell_index (必填): 目标单元格索引（0-based）
+///   - cell_type (可选): code/markdown/raw
+///   - source (必填): 单元格新内容
+///   - edit_mode (可选, 默认 replace): replace/insert_after/insert_before
+async fn execute_notebook_edit(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let notebook_path = get_string_arg(args, "notebook_path").map_err(|_| {
+        ToolError::InvalidArguments {
+            tool: "notebook_edit".to_string(),
+            message: "缺少必需参数 notebook_path".to_string(),
+        }
+    })?;
+    let source = get_string_arg(args, "source").map_err(|_| ToolError::InvalidArguments {
+        tool: "notebook_edit".to_string(),
+        message: "缺少必需参数 source".to_string(),
+    })?;
+    let cell_index = args
+        .get("cell_index")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "notebook_edit".to_string(),
+            message: "缺少必需参数 cell_index".to_string(),
+        })?;
+    let cell_type = args
+        .get("cell_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("code");
+    let edit_mode = args
+        .get("edit_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("replace");
+
+    // 验证 cell_type
+    if !["code", "markdown", "raw"].contains(&cell_type) {
+        return Err(ToolError::InvalidArguments {
+            tool: "notebook_edit".to_string(),
+            message: format!(
+                "无效的 cell_type '{}'，仅支持 code/markdown/raw",
+                cell_type
+            ),
+        });
+    }
+
+    // 验证 edit_mode
+    if !["replace", "insert_after", "insert_before"].contains(&edit_mode) {
+        return Err(ToolError::InvalidArguments {
+            tool: "notebook_edit".to_string(),
+            message: format!(
+                "无效的 edit_mode '{}'，仅支持 replace/insert_after/insert_before",
+                edit_mode
+            ),
+        });
+    }
+
+    // 解析路径（相对路径基于工作目录）
+    let path = if std::path::Path::new(notebook_path).is_absolute() {
+        std::path::PathBuf::from(notebook_path)
+    } else {
+        std::path::Path::new(&context.working_dir).join(notebook_path)
+    };
+
+    // 读取并解析 .ipynb 文件
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "notebook_edit".to_string(),
+            message: format!("读取 notebook 文件失败: {}", e),
+        })?;
+
+    let mut notebook: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "notebook_edit".to_string(),
+            message: format!("解析 notebook JSON 失败: {}", e),
+        }
+    })?;
+
+    let cells = notebook
+        .get_mut("cells")
+        .and_then(|c| c.as_array_mut())
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            tool: "notebook_edit".to_string(),
+            message: "notebook 文件缺少 cells 数组".to_string(),
+        })?;
+
+    let idx = cell_index as usize;
+
+    // 构建新单元格
+    // Jupyter .ipynb 格式：source 字段是字符串数组（每行一个元素，保留行尾换行符）
+    let source_lines: Vec<String> = source
+        .split('\n')
+        .enumerate()
+        .map(|(i, line)| {
+            if i < source.split('\n').count() - 1 {
+                format!("{}\n", line)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+
+    let new_cell = serde_json::json!({
+        "cell_type": cell_type,
+        "metadata": {},
+        "source": source_lines,
+        // code 类型需要 outputs 和 execution_count
+        "outputs": if cell_type == "code" { serde_json::json!([]) } else { serde_json::Value::Null },
+        "execution_count": if cell_type == "code" { serde_json::json!(null) } else { serde_json::Value::Null },
+    });
+
+    // 移除 outputs/execution_count 字段当非 code 类型（保持 nbformat 规范）
+    let new_cell = if cell_type == "code" {
+        new_cell
+    } else {
+        let mut c = new_cell;
+        c.as_object_mut()
+            .unwrap()
+            .remove("outputs");
+        c.as_object_mut()
+            .unwrap()
+            .remove("execution_count");
+        c
+    };
+
+    match edit_mode {
+        "replace" => {
+            if idx >= cells.len() {
+                return Err(ToolError::InvalidArguments {
+                    tool: "notebook_edit".to_string(),
+                    message: format!(
+                        "cell_index {} 超出范围（共有 {} 个单元格）",
+                        idx,
+                        cells.len()
+                    ),
+                });
+            }
+            cells[idx] = new_cell;
+        }
+        "insert_after" => {
+            if idx >= cells.len() {
+                return Err(ToolError::InvalidArguments {
+                    tool: "notebook_edit".to_string(),
+                    message: format!(
+                        "cell_index {} 超出范围（共有 {} 个单元格）",
+                        idx,
+                        cells.len()
+                    ),
+                });
+            }
+            cells.insert(idx + 1, new_cell);
+        }
+        "insert_before" => {
+            if idx > cells.len() {
+                return Err(ToolError::InvalidArguments {
+                    tool: "notebook_edit".to_string(),
+                    message: format!(
+                        "cell_index {} 超出范围（共有 {} 个单元格）",
+                        idx,
+                        cells.len()
+                    ),
+                });
+            }
+            cells.insert(idx, new_cell);
+        }
+        _ => unreachable!(),
+    }
+
+    let total_cells = cells.len();
+
+    // 写回文件（pretty-print，2 空格缩进）
+    let output = serde_json::to_string_pretty(&notebook).map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "notebook_edit".to_string(),
+            message: format!("序列化 notebook JSON 失败: {}", e),
+        }
+    })?;
+
+    tokio::fs::write(&path, output)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "notebook_edit".to_string(),
+            message: format!("写入 notebook 文件失败: {}", e),
+        })?;
+
+    Ok(ToolExecutionResult::success(
+        "notebook_edit",
+        format!(
+            "已{}单元格（{}模式，cell_index={}，cell_type={}）。当前共 {} 个单元格。",
+            edit_mode_to_verb(edit_mode),
+            edit_mode,
+            idx,
+            cell_type,
+            total_cells
+        ),
+    ))
+}
+
+/// 将 edit_mode 转换为中文动词
+fn edit_mode_to_verb(edit_mode: &str) -> &'static str {
+    match edit_mode {
+        "replace" => "替换",
+        "insert_after" => "在后方插入",
+        "insert_before" => "在前方插入",
+        _ => "编辑",
+    }
+}
+
 /// 执行 list_ollama_models：探测本地 Ollama 服务并列出已安装模型
 ///
 /// 参数:
@@ -4619,6 +4979,41 @@ fn get_web_fetch_client() -> Result<&'static reqwest::Client, reqwest::Error> {
                 .build()
                 .unwrap_err()
         })
+}
+
+/// http_request 工具的共享 HTTP 客户端（连接池复用）
+///
+/// 与 web_fetch 不同，http_request 需要可配置的重定向策略。
+/// 使用两个单例客户端：一个跟随重定向，一个不跟随，避免每次请求创建新客户端。
+fn get_http_request_client(
+    follow_redirects: bool,
+) -> Result<&'static reqwest::Client, reqwest::Error> {
+    use std::sync::OnceLock;
+    static CLIENT_FOLLOW: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
+    static CLIENT_NO_FOLLOW: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
+
+    let cell = if follow_redirects {
+        &CLIENT_FOLLOW
+    } else {
+        &CLIENT_NO_FOLLOW
+    };
+
+    cell.get_or_init(|| {
+        let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60));
+        builder = builder.redirect(if follow_redirects {
+            reqwest::redirect::Policy::limited(10)
+        } else {
+            reqwest::redirect::Policy::none()
+        });
+        builder.build()
+    })
+    .as_ref()
+    .map_err(|_e| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap_err()
+    })
 }
 
 /// 判断主机地址是否为内网/保留地址
@@ -10777,5 +11172,189 @@ mod tests {
         let args = serde_json::json!({"fix": "yes"});
         let result = execute_check_code(&args, &context).await;
         assert!(result.is_ok(), "非布尔 fix 参数不应导致崩溃，实际: {:?}", result);
+    }
+
+    // ── http_request 测试 ──
+
+    #[tokio::test]
+    async fn test_http_request_ssrf_localhost_blocked() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // localhost 应被 SSRF 防护拦截
+        let args = serde_json::json!({"url": "http://localhost:8080/api"});
+        let result = execute_http_request(&args, &context).await;
+        assert!(result.is_err(), "localhost 应被 SSRF 拦截");
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("内网") || err_msg.contains("安全"),
+            "错误信息应提示安全拦截，实际: {}",
+            err_msg
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_request_ssrf_internal_ip_blocked() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 192.168.x.x 内网地址应被拦截
+        let args = serde_json::json!({"url": "http://192.168.1.1/admin"});
+        let result = execute_http_request(&args, &context).await;
+        assert!(result.is_err(), "192.168.1.1 应被 SSRF 拦截");
+    }
+
+    #[tokio::test]
+    async fn test_http_request_invalid_method() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 不支持的 HTTP 方法应返回参数错误
+        let args = serde_json::json!({"url": "https://httpbin.org/get", "method": "CONNECT"});
+        let result = execute_http_request(&args, &context).await;
+        assert!(result.is_err(), "不支持的 method 应返回错误");
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("不支持") || err_msg.contains("CONNECT"),
+            "错误信息应提示方法不支持，实际: {}",
+            err_msg
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_request_missing_url() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 缺少 url 参数应返回参数错误
+        let args = serde_json::json!({"method": "GET"});
+        let result = execute_http_request(&args, &context).await;
+        assert!(result.is_err(), "缺少 url 应返回错误");
+    }
+
+    #[tokio::test]
+    async fn test_http_request_invalid_protocol() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // file:// 协议应被拒绝
+        let args = serde_json::json!({"url": "file:///etc/passwd"});
+        let result = execute_http_request(&args, &context).await;
+        assert!(result.is_err(), "file 协议应被拒绝");
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("协议") || err_msg.contains("http"),
+            "错误信息应提示协议不允许，实际: {}",
+            err_msg
+        );
+    }
+
+    // ── notebook_edit 测试 ──
+
+    /// 创建测试用的最小 .ipynb 文件
+    fn create_test_notebook(path: &std::path::Path) {
+        let notebook = serde_json::json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "metadata": {},
+                    "source": ["print('hello')\n"],
+                    "outputs": [],
+                    "execution_count": null
+                },
+                {
+                    "cell_type": "markdown",
+                    "metadata": {},
+                    "source": ["# Title\n"]
+                }
+            ]
+        });
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&notebook).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_notebook_edit_replace() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let nb_path = temp_dir.path().join("test.ipynb");
+        create_test_notebook(&nb_path);
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "notebook_path": nb_path.to_string_lossy(),
+            "cell_index": 0,
+            "cell_type": "code",
+            "source": "print('updated')",
+            "edit_mode": "replace"
+        });
+
+        let result = execute_notebook_edit(&args, &context).await;
+        assert!(result.is_ok(), "replace 应成功，实际: {:?}", result);
+        let exec_result = result.unwrap();
+        assert!(exec_result.success, "replace 应返回 success");
+
+        // 验证文件内容已更新
+        let content = tokio::fs::read_to_string(&nb_path).await.unwrap();
+        let nb: serde_json::Value = serde_json::from_str(&content).unwrap();
+        let cells = nb["cells"].as_array().unwrap();
+        assert_eq!(cells.len(), 2, "replace 不应改变单元格数量");
+        assert_eq!(
+            cells[0]["source"][0].as_str().unwrap(),
+            "print('updated')"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_notebook_edit_insert_after() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let nb_path = temp_dir.path().join("test.ipynb");
+        create_test_notebook(&nb_path);
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "notebook_path": nb_path.to_string_lossy(),
+            "cell_index": 0,
+            "cell_type": "markdown",
+            "source": "## New Section",
+            "edit_mode": "insert_after"
+        });
+
+        let result = execute_notebook_edit(&args, &context).await;
+        assert!(result.is_ok(), "insert_after 应成功，实际: {:?}", result);
+        let exec_result = result.unwrap();
+        assert!(exec_result.success, "insert_after 应返回 success");
+
+        // 验证单元格数量增加
+        let content = tokio::fs::read_to_string(&nb_path).await.unwrap();
+        let nb: serde_json::Value = serde_json::from_str(&content).unwrap();
+        let cells = nb["cells"].as_array().unwrap();
+        assert_eq!(cells.len(), 3, "insert_after 后应有 3 个单元格");
+        assert_eq!(
+            cells[1]["cell_type"].as_str().unwrap(),
+            "markdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_notebook_edit_index_out_of_range() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let nb_path = temp_dir.path().join("test.ipynb");
+        create_test_notebook(&nb_path);
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "notebook_path": nb_path.to_string_lossy(),
+            "cell_index": 99,
+            "source": "content"
+        });
+
+        let result = execute_notebook_edit(&args, &context).await;
+        assert!(result.is_err(), "超出范围的 index 应返回错误");
     }
 }

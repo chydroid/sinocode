@@ -2,6 +2,7 @@ import React, { useEffect, useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from './Toast';
 import { ConfirmDialog } from './ConfirmDialog';
+import { useI18n } from '../i18n';
 
 // =============================================================================
 // 类型定义（与后端 DTO 对应）
@@ -38,11 +39,53 @@ interface RewindResultDto {
   message: string;
 }
 
+interface FileChangeInfo {
+  path: string;
+  status: string;
+}
+
+type DiffMode = 'checkpoints' | 'git' | 'compare';
+
 // =============================================================================
 // DiffViewer 组件
 // =============================================================================
 
 export const DiffViewer: React.FC = () => {
+  const { t } = useI18n();
+  const [mode, setMode] = useState<DiffMode>('checkpoints');
+
+  return (
+    <div className="flex flex-col h-full bg-[#1e1e1e] text-gray-200">
+      {/* 顶部模式切换 Tab */}
+      <div className="flex items-center px-3 py-1.5 border-b border-gray-700 bg-[#252526]">
+        {(['checkpoints', 'git', 'compare'] as DiffMode[]).map((m) => (
+          <button
+            key={m}
+            onClick={() => setMode(m)}
+            className={`px-3 py-1 text-xs rounded-t mr-1 transition-colors ${
+              mode === m
+                ? 'bg-[#1e1e1e] text-white border-t border-l border-r border-gray-700'
+                : 'text-gray-400 hover:text-gray-200 hover:bg-gray-700/50'
+            }`}
+          >
+            {t(`diff.mode.${m}`)}
+          </button>
+        ))}
+      </div>
+
+      {/* 模式内容 */}
+      {mode === 'checkpoints' && <CheckpointMode />}
+      {mode === 'git' && <GitDiffMode />}
+      {mode === 'compare' && <CompareFilesMode />}
+    </div>
+  );
+};
+
+// =============================================================================
+// 模式 1：检查点模式（原有功能）
+// =============================================================================
+
+const CheckpointMode: React.FC = () => {
   const [checkpoints, setCheckpoints] = useState<CheckpointMetaDto[]>([]);
   const [selectedCheckpoint, setSelectedCheckpoint] = useState<string | null>(null);
   const [diff, setDiff] = useState<CheckpointDiffDto | null>(null);
@@ -55,7 +98,6 @@ export const DiffViewer: React.FC = () => {
     | null
   >(null);
 
-  // 加载检查点列表
   const loadCheckpoints = useCallback(async () => {
     setLoading(true);
     try {
@@ -72,7 +114,6 @@ export const DiffViewer: React.FC = () => {
     loadCheckpoints();
   }, [loadCheckpoints]);
 
-  // 选中检查点时加载 diff
   useEffect(() => {
     if (!selectedCheckpoint) {
       setDiff(null);
@@ -95,7 +136,6 @@ export const DiffViewer: React.FC = () => {
     })();
   }, [selectedCheckpoint]);
 
-  // 执行确认后的回滚动作
   const executeConfirmedAction = useCallback(async () => {
     if (!confirmAction) return;
     setConfirmAction(null);
@@ -115,12 +155,10 @@ export const DiffViewer: React.FC = () => {
     }
   }, [confirmAction, loadCheckpoints]);
 
-  // 回滚到指定检查点
   const handleRewind = useCallback((checkpointId: string) => {
     setConfirmAction({ type: 'rewind', checkpointId });
   }, []);
 
-  // 回滚到上一个检查点
   const handleRewindLast = useCallback(() => {
     setConfirmAction({ type: 'rewindLast' });
   }, []);
@@ -139,10 +177,9 @@ export const DiffViewer: React.FC = () => {
   })();
 
   return (
-    <div className="flex flex-col h-full bg-[#1e1e1e] text-gray-200">
-      {/* 顶部工具栏 */}
+    <>
+      {/* 工具栏 */}
       <div className="flex items-center justify-between px-3 py-2 border-b border-gray-700 bg-[#252526]">
-        <h2 className="text-sm font-semibold">检查点 & Diff</h2>
         <div className="flex gap-2">
           <button
             onClick={loadCheckpoints}
@@ -199,7 +236,6 @@ export const DiffViewer: React.FC = () => {
         <div className="flex-1 flex flex-col overflow-hidden">
           {diff ? (
             <>
-              {/* diff 摘要栏 */}
               <div className="flex items-center gap-4 px-3 py-1.5 text-xs border-b border-gray-700 bg-[#2d2d2d]">
                 <span className="text-green-400">+{diff.totalLinesAdded}</span>
                 <span className="text-red-400">-{diff.totalLinesRemoved}</span>
@@ -214,7 +250,6 @@ export const DiffViewer: React.FC = () => {
               </div>
 
               <div className="flex flex-1 overflow-hidden">
-                {/* 文件列表 */}
                 <div className="w-56 border-r border-gray-700 overflow-y-auto bg-[#252526]">
                   <ul className="py-1">
                     {diff.changedFiles.map((f) => (
@@ -243,7 +278,6 @@ export const DiffViewer: React.FC = () => {
                   </ul>
                 </div>
 
-                {/* patch 内容 */}
                 <div className="flex-1 overflow-auto">
                   {selectedFileDiff ? (
                     <DiffPatchView patch={selectedFileDiff.patch} />
@@ -271,6 +305,189 @@ export const DiffViewer: React.FC = () => {
         onConfirm={executeConfirmedAction}
         onCancel={() => setConfirmAction(null)}
       />
+    </>
+  );
+};
+
+// =============================================================================
+// 模式 2：Git Diff 模式
+// =============================================================================
+
+const GitDiffMode: React.FC = () => {
+  const { t } = useI18n();
+  const [files, setFiles] = useState<FileChangeInfo[]>([]);
+  const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const [patch, setPatch] = useState<string>('');
+  const [loading, setLoading] = useState(false);
+
+  const loadFiles = useCallback(async () => {
+    setLoading(true);
+    try {
+      const result = await invoke<FileChangeInfo[]>('git_diff_files');
+      setFiles(result);
+      // 自动选中第一个文件
+      if (result.length > 0 && !selectedFile) {
+        setSelectedFile(result[0].path);
+      }
+    } catch (e) {
+      toast('error', `加载变更文件失败: ${e}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [selectedFile]);
+
+  useEffect(() => {
+    loadFiles();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 加载选中文件的 diff
+  useEffect(() => {
+    if (!selectedFile) {
+      setPatch('');
+      return;
+    }
+    (async () => {
+      setLoading(true);
+      try {
+        const result = await invoke<string>('git_diff', { file: selectedFile });
+        setPatch(result);
+      } catch (e) {
+        toast('error', `获取 diff 失败: ${e}`);
+        setPatch('');
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, [selectedFile]);
+
+  return (
+    <div className="flex flex-1 overflow-hidden">
+      {/* 左侧：变更文件列表 */}
+      <div className="w-64 border-r border-gray-700 overflow-y-auto bg-[#252526]">
+        <div className="flex items-center justify-between px-3 py-2 border-b border-gray-700">
+          <span className="text-xs text-gray-400">
+            {files.length > 0 ? `${files.length} 个文件变更` : t('diff.git.no_changes')}
+          </span>
+          <button
+            onClick={loadFiles}
+            disabled={loading}
+            className="px-2 py-0.5 text-xs bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded text-white"
+          >
+            {t('diff.git.refresh')}
+          </button>
+        </div>
+        {files.length === 0 ? (
+          <div className="p-3 text-xs text-gray-500 text-center">
+            {loading ? '加载中...' : t('diff.git.no_changes')}
+          </div>
+        ) : (
+          <ul className="py-1">
+            {files.map((f) => (
+              <li
+                key={f.path}
+                onClick={() => setSelectedFile(f.path)}
+                className={`px-3 py-1.5 cursor-pointer text-xs flex items-center gap-2 ${
+                  selectedFile === f.path
+                    ? 'bg-blue-600/20'
+                    : 'hover:bg-gray-700/50'
+                }`}
+              >
+                <span className="text-xs font-mono w-6 shrink-0 text-gray-400">
+                  {getGitStatusIcon(f.status)}
+                </span>
+                <span className="truncate" title={f.path}>
+                  {f.path}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {/* 右侧：patch 内容 */}
+      <div className="flex-1 overflow-auto">
+        {patch ? (
+          <DiffPatchView patch={patch} />
+        ) : (
+          <div className="p-4 text-xs text-gray-500">
+            {loading ? '加载中...' : '← 选择一个文件查看 diff'}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+// =============================================================================
+// 模式 3：文件对比模式
+// =============================================================================
+
+const CompareFilesMode: React.FC = () => {
+  const { t } = useI18n();
+  const [fileA, setFileA] = useState('');
+  const [fileB, setFileB] = useState('');
+  const [patch, setPatch] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const handleCompare = useCallback(async () => {
+    if (!fileA.trim() || !fileB.trim()) {
+      toast('warning', t('diff.compare.select_files'));
+      return;
+    }
+    setLoading(true);
+    setPatch('');
+    try {
+      const result = await invoke<string>('compare_files', {
+        fileA: fileA.trim(),
+        fileB: fileB.trim(),
+      });
+      setPatch(result);
+    } catch (e) {
+      toast('error', `对比失败: ${e}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [fileA, fileB, t]);
+
+  return (
+    <div className="flex flex-1 flex-col overflow-hidden">
+      {/* 输入区 */}
+      <div className="flex items-center gap-2 px-3 py-2 border-b border-gray-700 bg-[#252526]">
+        <input
+          type="text"
+          value={fileA}
+          onChange={(e) => setFileA(e.target.value)}
+          placeholder={t('diff.compare.file_a')}
+          className="flex-1 px-2 py-1 text-xs bg-[#1e1e1e] text-gray-200 border border-gray-600 rounded outline-none focus:border-blue-500"
+        />
+        <span className="text-gray-500 text-xs">vs</span>
+        <input
+          type="text"
+          value={fileB}
+          onChange={(e) => setFileB(e.target.value)}
+          placeholder={t('diff.compare.file_b')}
+          className="flex-1 px-2 py-1 text-xs bg-[#1e1e1e] text-gray-200 border border-gray-600 rounded outline-none focus:border-blue-500"
+        />
+        <button
+          onClick={handleCompare}
+          disabled={loading}
+          className="px-3 py-1 text-xs bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded text-white"
+        >
+          {loading ? '⏳' : t('diff.compare.button')}
+        </button>
+      </div>
+
+      {/* patch 内容 */}
+      <div className="flex-1 overflow-auto">
+        {patch ? (
+          <DiffPatchView patch={patch} />
+        ) : (
+          <div className="p-4 text-xs text-gray-500">
+            {t('diff.compare.select_files')}
+          </div>
+        )}
+      </div>
     </div>
   );
 };
@@ -326,5 +543,22 @@ function getDiffTypeIcon(diffType: string): string {
       return '🔴';
     default:
       return '⚪';
+  }
+}
+
+function getGitStatusIcon(status: string): string {
+  switch (status[0]) {
+    case 'A':
+      return 'A';
+    case 'M':
+      return 'M';
+    case 'D':
+      return 'D';
+    case 'R':
+      return 'R';
+    case 'C':
+      return 'C';
+    default:
+      return '?';
   }
 }

@@ -1839,6 +1839,53 @@ impl ToolRegistry {
             })),
         )?;
 
+        // ── 网络工具：通用 HTTP 请求 ──
+        self.register(
+            Tool::new(
+                "http_request",
+                "发送通用 HTTP 请求，用于 API 测试和集成。支持 GET/POST/PUT/DELETE/PATCH/HEAD 方法、自定义请求头、请求体、超时和重定向策略。内置 SSRF 防护（阻止访问内网地址）。",
+                ToolCategory::Network,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(true)
+            .with_timeout(60)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "请求 URL（仅支持 http/https）"},
+                    "method": {"type": "string", "enum": ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"], "description": "HTTP 方法，默认 GET"},
+                    "headers": {"type": "object", "description": "请求头键值对，值必须为字符串"},
+                    "body": {"type": "string", "description": "请求体内容"},
+                    "timeout_secs": {"type": "integer", "description": "超时秒数，默认 30"},
+                    "follow_redirects": {"type": "boolean", "description": "是否跟随重定向，默认 true"}
+                },
+                "required": ["url"]
+            })),
+        )?;
+
+        // ── 文件系统工具：Jupyter Notebook 编辑 ──
+        self.register(
+            Tool::new(
+                "notebook_edit",
+                "编辑 Jupyter Notebook (.ipynb) 文件。支持替换单元格内容、在指定位置前后插入新单元格。自动维护 nbformat JSON 结构。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_timeout(10)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "notebook_path": {"type": "string", "description": ".ipynb 文件绝对路径"},
+                    "cell_index": {"type": "integer", "description": "目标单元格索引（0-based）"},
+                    "cell_type": {"type": "string", "enum": ["code", "markdown", "raw"], "description": "单元格类型"},
+                    "source": {"type": "string", "description": "单元格新内容"},
+                    "edit_mode": {"type": "string", "enum": ["replace", "insert_after", "insert_before"], "description": "编辑模式，默认 replace"}
+                },
+                "required": ["notebook_path", "cell_index", "source"]
+            })),
+        )?;
+
         // ── CodeGraph 工具 ──
         crate::codegraph_tools::register_codegraph_tools(self)?;
 

@@ -151,6 +151,41 @@ const zhCN = {
   "slash.category.workflow": "工作流",
   "slash.category.mode": "模式",
   "slash.category.utility": "实用",
+
+  // 命令面板
+  "cmd.palette.title": "命令面板",
+  "cmd.palette.placeholder": "输入命令名称搜索...",
+  "cmd.palette.empty": "无匹配命令",
+  "cmd.palette.group.file": "文件",
+  "cmd.palette.group.view": "视图",
+  "cmd.palette.group.session": "会话",
+  "cmd.palette.group.tool": "工具",
+  "cmd.palette.group.git": "Git",
+  "cmd.palette.open_file": "打开文件",
+  "cmd.palette.search_content": "搜索内容",
+  "cmd.palette.toggle_file_tree": "切换文件树",
+  "cmd.palette.toggle_terminal": "切换终端",
+  "cmd.palette.toggle_chat": "切换聊天面板",
+  "cmd.palette.toggle_git_panel": "切换 Git 面板",
+  "cmd.palette.toggle_dashboard": "切换仪表盘",
+  "cmd.palette.toggle_diff_viewer": "切换 Diff 查看器",
+  "cmd.palette.toggle_session_history": "会话历史",
+  "cmd.palette.toggle_plugin_manager": "插件管理",
+  "cmd.palette.toggle_memory_panel": "记忆面板",
+  "cmd.palette.toggle_task_tree": "任务树",
+  "cmd.palette.open_settings": "打开设置",
+  "cmd.palette.command_palette": "命令面板",
+
+  // Diff 查看器模式
+  "diff.mode.checkpoints": "检查点",
+  "diff.mode.git": "Git Diff",
+  "diff.mode.compare": "文件对比",
+  "diff.git.no_changes": "工作区无变更",
+  "diff.git.refresh": "刷新",
+  "diff.compare.file_a": "文件 A",
+  "diff.compare.file_b": "文件 B",
+  "diff.compare.button": "对比",
+  "diff.compare.select_files": "选择两个文件进行对比",
 };
 
 export default zhCN;

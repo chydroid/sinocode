@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import FileTree from "./FileTree";
@@ -16,7 +16,9 @@ import { DiffViewer } from "./DiffViewer";
 import MemoryPanel from "./MemoryPanel";
 import TaskTreeView from "./TaskTreeView";
 import GitPanel from "./GitPanel";
+import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { useAgent } from "../hooks/useAgent";
+import { useI18n } from "../i18n";
 import type { SessionDetail, AppConfig } from "../types";
 
 // 面板最小宽度
@@ -48,9 +50,12 @@ export default function Layout() {
   const [showSearchPanel, setShowSearchPanel] = useState(false);
   // 设置面板状态
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // 命令面板状态
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
   // Agent 状态（单一实例，与 ChatPanel 共享，避免双实例状态不同步）
   const agent = useAgent();
+  const { t } = useI18n();
   const {
     tokenCount,
     cost,
@@ -187,9 +192,30 @@ export default function Layout() {
     setTerminalOpen((prev) => !prev);
   }, []);
 
-  // 全局快捷键：文件搜索 (Ctrl+P) 和内容搜索 (Ctrl+Shift+F)
+  // 全局快捷键
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Ctrl+Shift+P - 命令面板（始终触发，即使焦点在编辑器内）
+      if (e.ctrlKey && e.shiftKey && (e.key === "p" || e.key === "P")) {
+        e.preventDefault();
+        setCommandPaletteOpen(true);
+        return;
+      }
+      // Ctrl+, - 打开设置（始终触发）
+      if (e.ctrlKey && e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen(true);
+        return;
+      }
+
+      // 以下快捷键在输入框/文本域内不触发，避免与编辑器冲突
+      const target = e.target as HTMLElement;
+      const isInInput =
+        target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.isContentEditable;
+      if (isInInput) return;
+
       // Ctrl+P - 文件搜索
       if (e.ctrlKey && e.key === "p" && !e.shiftKey) {
         e.preventDefault();
@@ -200,10 +226,35 @@ export default function Layout() {
         e.preventDefault();
         setShowSearchPanel(true);
       }
+      // Ctrl+B - 切换文件树
+      if (e.ctrlKey && e.key === "b" && !e.shiftKey) {
+        e.preventDefault();
+        setFileTreeCollapsed((prev) => !prev);
+      }
+      // Ctrl+` - 切换终端
+      if (e.ctrlKey && e.key === "`") {
+        e.preventDefault();
+        setTerminalOpen((prev) => !prev);
+      }
+      // Ctrl+Shift+G - 切换 Git 面板
+      if (e.ctrlKey && e.shiftKey && (e.key === "g" || e.key === "G")) {
+        e.preventDefault();
+        handleToggleRightPanel("git");
+      }
+      // Ctrl+Shift+D - 切换仪表盘
+      if (e.ctrlKey && e.shiftKey && (e.key === "d" || e.key === "D")) {
+        e.preventDefault();
+        setDashboardVisible((prev) => !prev);
+      }
+      // Ctrl+Shift+E - 切换会话历史
+      if (e.ctrlKey && e.shiftKey && (e.key === "e" || e.key === "E")) {
+        e.preventDefault();
+        handleToggleRightPanel("sessionHistory");
+      }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+  }, [handleToggleRightPanel]);
 
   // 打开文件（通过事件分发到 Editor 组件）
   const handleOpenFile = useCallback((path: string) => {
@@ -233,6 +284,103 @@ export default function Layout() {
       unlisten?.();
     };
   }, [handleOpenFile]);
+
+  // 命令面板命令列表
+  const paletteCommands: PaletteCommand[] = useMemo(
+    () => [
+      // 文件
+      {
+        id: "open-file",
+        label: t("cmd.palette.open_file"),
+        shortcut: "Ctrl+P",
+        group: t("cmd.palette.group.file"),
+        action: () => setShowSearchPanel(true),
+      },
+      {
+        id: "search-content",
+        label: t("cmd.palette.search_content"),
+        shortcut: "Ctrl+Shift+F",
+        group: t("cmd.palette.group.file"),
+        action: () => setShowSearchPanel(true),
+      },
+      // 视图
+      {
+        id: "toggle-file-tree",
+        label: t("cmd.palette.toggle_file_tree"),
+        shortcut: "Ctrl+B",
+        group: t("cmd.palette.group.view"),
+        action: () => setFileTreeCollapsed((prev) => !prev),
+      },
+      {
+        id: "toggle-terminal",
+        label: t("cmd.palette.toggle_terminal"),
+        shortcut: "Ctrl+`",
+        group: t("cmd.palette.group.view"),
+        action: () => setTerminalOpen((prev) => !prev),
+      },
+      {
+        id: "toggle-chat",
+        label: t("cmd.palette.toggle_chat"),
+        group: t("cmd.palette.group.view"),
+        action: () => handleToggleRightPanel("chat"),
+      },
+      {
+        id: "toggle-git-panel",
+        label: t("cmd.palette.toggle_git_panel"),
+        shortcut: "Ctrl+Shift+G",
+        group: t("cmd.palette.group.view"),
+        action: () => handleToggleRightPanel("git"),
+      },
+      {
+        id: "toggle-dashboard",
+        label: t("cmd.palette.toggle_dashboard"),
+        shortcut: "Ctrl+Shift+D",
+        group: t("cmd.palette.group.view"),
+        action: () => setDashboardVisible((prev) => !prev),
+      },
+      {
+        id: "toggle-diff-viewer",
+        label: t("cmd.palette.toggle_diff_viewer"),
+        group: t("cmd.palette.group.view"),
+        action: () => setDiffViewerVisible((prev) => !prev),
+      },
+      // 会话
+      {
+        id: "session-history",
+        label: t("cmd.palette.toggle_session_history"),
+        shortcut: "Ctrl+Shift+E",
+        group: t("cmd.palette.group.session"),
+        action: () => handleToggleRightPanel("sessionHistory"),
+      },
+      // 工具
+      {
+        id: "plugin-manager",
+        label: t("cmd.palette.toggle_plugin_manager"),
+        group: t("cmd.palette.group.tool"),
+        action: () => handleToggleRightPanel("pluginManager"),
+      },
+      {
+        id: "memory-panel",
+        label: t("cmd.palette.toggle_memory_panel"),
+        group: t("cmd.palette.group.tool"),
+        action: () => handleToggleRightPanel("memory"),
+      },
+      {
+        id: "task-tree",
+        label: t("cmd.palette.toggle_task_tree"),
+        group: t("cmd.palette.group.tool"),
+        action: () => handleToggleRightPanel("taskTree"),
+      },
+      {
+        id: "open-settings",
+        label: t("cmd.palette.open_settings"),
+        shortcut: "Ctrl+,",
+        group: t("cmd.palette.group.tool"),
+        action: () => setSettingsOpen(true),
+      },
+    ],
+    [t, handleToggleRightPanel]
+  );
 
   // 渲染右侧面板内容
   const renderRightPanel = () => {
@@ -389,6 +537,13 @@ export default function Layout() {
 
       {/* 设置面板 */}
       {settingsOpen && <Settings onClose={() => setSettingsOpen(false)} />}
+
+      {/* 命令面板 */}
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        commands={paletteCommands}
+      />
     </div>
   );
 }

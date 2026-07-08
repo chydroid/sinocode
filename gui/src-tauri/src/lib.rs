@@ -1937,6 +1937,113 @@ async fn git_diff(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// 获取工作区所有变更的 diff（git diff --no-color，不含参数）
+#[tauri::command]
+async fn git_diff_all(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+    let output = tokio::process::Command::new("git")
+        .args(["diff", "--no-color"])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git diff 失败: {}", e))?;
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// 变更文件信息（用于 DiffViewer Git 模式文件列表）
+#[derive(serde::Serialize)]
+struct FileChangeInfo {
+    path: String,
+    status: String,
+}
+
+/// 获取工作区变更文件列表（git diff --name-status）
+#[tauri::command]
+async fn git_diff_files(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<FileChangeInfo>, String> {
+    let project_root = get_project_root(&state).await;
+    let output = tokio::process::Command::new("git")
+        .args(["diff", "--name-status"])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git diff --name-status 失败: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let files: Vec<FileChangeInfo> = stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.splitn(2, '\t').collect();
+            if parts.len() == 2 {
+                Some(FileChangeInfo {
+                    status: parts[0].to_string(),
+                    path: parts[1].to_string(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    Ok(files)
+}
+
+/// 对比两个文件（使用 git diff --no-index，无需文件在 git 仓库内）
+#[tauri::command]
+async fn compare_files(
+    state: tauri::State<'_, Arc<AppState>>,
+    file_a: String,
+    file_b: String,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+
+    // 解析为绝对路径（相对路径基于项目根目录）
+    let path_a = std::path::Path::new(&file_a);
+    let abs_a = if path_a.is_absolute() {
+        path_a.to_path_buf()
+    } else {
+        std::path::Path::new(&project_root).join(&file_a)
+    };
+    let path_b = std::path::Path::new(&file_b);
+    let abs_b = if path_b.is_absolute() {
+        path_b.to_path_buf()
+    } else {
+        std::path::Path::new(&project_root).join(&file_b)
+    };
+
+    // 验证文件存在
+    if !abs_a.exists() {
+        return Err(format!("文件 A 不存在: {}", abs_a.display()));
+    }
+    if !abs_b.exists() {
+        return Err(format!("文件 B 不存在: {}", abs_b.display()));
+    }
+
+    // git diff --no-index 返回码：0=相同，1=有差异，>1=错误
+    let output = tokio::process::Command::new("git")
+        .args([
+            "diff",
+            "--no-index",
+            "--no-color",
+            &abs_a.to_string_lossy(),
+            &abs_b.to_string_lossy(),
+        ])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git diff --no-index 失败: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    if stdout.is_empty() {
+        Ok("（两个文件内容相同）".to_string())
+    } else {
+        Ok(stdout)
+    }
+}
+
 /// 提交文件（git add + git commit）
 #[tauri::command]
 async fn git_commit(
@@ -4578,6 +4685,9 @@ pub fn run() {
             // Git
             git_status,
             git_diff,
+            git_diff_all,
+            git_diff_files,
+            compare_files,
             git_commit,
             git_branch,
             git_branch_list,
