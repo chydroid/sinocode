@@ -165,6 +165,14 @@ struct AppConfig {
     extended_thinking_enabled: bool,
     #[serde(default)]
     thinking_effort_level: String,
+    #[serde(default)]
+    auto_lint_after_edit: bool,
+    #[serde(default)]
+    auto_test_after_edit: bool,
+    #[serde(default)]
+    auto_commit_after_task: bool,
+    #[serde(default)]
+    auto_fix_after_edit: bool,
 }
 
 /// 聊天请求（前端格式）
@@ -1799,6 +1807,10 @@ async fn get_config(
             .unwrap_or_default(),
         extended_thinking_enabled: config.agent.extended_thinking.enabled,
         thinking_effort_level: format!("{:?}", config.agent.extended_thinking.effort_level).to_lowercase(),
+        auto_lint_after_edit: config.agent.auto_lint_after_edit,
+        auto_test_after_edit: config.agent.auto_test_after_edit,
+        auto_commit_after_task: config.agent.auto_commit_after_task,
+        auto_fix_after_edit: config.agent.auto_fix_after_edit,
     })
 }
 
@@ -2315,6 +2327,26 @@ async fn set_config(
                     &config.agent.extended_thinking.effort_level,
                 ),
             );
+        }
+        "auto_lint_after_edit" => {
+            config.agent.auto_lint_after_edit = value
+                .parse()
+                .map_err(|e| format!("无效的布尔值: {}", e))?;
+        }
+        "auto_test_after_edit" => {
+            config.agent.auto_test_after_edit = value
+                .parse()
+                .map_err(|e| format!("无效的布尔值: {}", e))?;
+        }
+        "auto_commit_after_task" => {
+            config.agent.auto_commit_after_task = value
+                .parse()
+                .map_err(|e| format!("无效的布尔值: {}", e))?;
+        }
+        "auto_fix_after_edit" => {
+            config.agent.auto_fix_after_edit = value
+                .parse()
+                .map_err(|e| format!("无效的布尔值: {}", e))?;
         }
         "base_url" => {
             // 查找或创建 default_provider 对应的 ProviderEntry，写入 base_url

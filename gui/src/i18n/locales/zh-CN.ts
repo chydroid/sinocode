@@ -97,6 +97,16 @@ const zhCN = {
   "settings.tab.appearance": "外观",
   "settings.tab.project": "项目",
 
+  // Settings - Agent 行为
+  "settings.agent.auto_lint": "自动 Lint",
+  "settings.agent.auto_lint_desc": "文件编辑后自动运行 lint 检查",
+  "settings.agent.auto_test": "自动测试",
+  "settings.agent.auto_test_desc": "文件编辑后自动运行测试",
+  "settings.agent.auto_commit": "自动提交",
+  "settings.agent.auto_commit_desc": "任务完成后自动 git commit",
+  "settings.agent.auto_fix": "自动修复",
+  "settings.agent.auto_fix_desc": "编辑后自动格式化+lint+修复循环",
+
   // Settings - 外观
   "settings.appearance.theme": "主题",
   "settings.appearance.theme_desc": "应用界面主题",

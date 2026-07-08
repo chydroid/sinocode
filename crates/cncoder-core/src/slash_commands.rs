@@ -65,6 +65,10 @@ pub enum SlashCommand {
     Verify,
     /// 进度仪表盘（/progress）
     Progress,
+    /// 代码诊断（/diagnostics，触发 check_code 工具）
+    Diagnostics,
+    /// 手动上下文压缩（/compact）
+    Compact,
     /// 自定义命令
     Custom(String),
 }
@@ -107,6 +111,8 @@ impl SlashCommand {
             "export" | "dump" => Self::Export,
             "verify" | "check" => Self::Verify,
             "progress" | "status" => Self::Progress,
+            "diagnostics" | "diag" | "check_code" => Self::Diagnostics,
+            "compact" | "compress" | "distill_context" => Self::Compact,
             other => Self::Custom(other.to_string()),
         };
 
@@ -137,6 +143,8 @@ impl SlashCommand {
             Self::Export => "export",
             Self::Verify => "verify",
             Self::Progress => "progress",
+            Self::Diagnostics => "diagnostics",
+            Self::Compact => "compact",
             Self::Custom(name) => name,
         }
     }
@@ -165,6 +173,8 @@ impl SlashCommand {
             Self::Export => "导出当前会话（Markdown 或 JSON）",
             Self::Verify => "运行质量验证（clippy/test/tsc/doc）",
             Self::Progress => "显示项目进度仪表盘",
+            Self::Diagnostics => "运行代码诊断检查（check_code 工具）",
+            Self::Compact => "手动压缩当前会话上下文",
             Self::Custom(_) => "自定义命令",
         }
     }
@@ -193,6 +203,8 @@ impl SlashCommand {
             Self::Export,
             Self::Verify,
             Self::Progress,
+            Self::Diagnostics,
+            Self::Compact,
         ]
     }
 }
@@ -256,6 +268,8 @@ pub fn build_prompt(command: &SlashCommand, args: &str, code_context: Option<&st
         ),
         SlashCommand::Verify => build_verify_prompt(args),
         SlashCommand::Progress => build_progress_prompt(args),
+        SlashCommand::Diagnostics => build_diagnostics_prompt(args),
+        SlashCommand::Compact => build_compact_prompt(args),
         SlashCommand::Custom(name) => (
             format!("执行自定义命令 /{}：\n{}\n{}", name, args, code_context.unwrap_or("")),
             vec![],
@@ -656,6 +670,35 @@ fn build_progress_prompt(_args: &str) -> (String, Vec<String>) {
     (prompt, vec![".cncoder/task_tree.md".to_string()])
 }
 
+fn build_diagnostics_prompt(args: &str) -> (String, Vec<String>) {
+    let target = if args.is_empty() {
+        "整个项目".to_string()
+    } else {
+        args.to_string()
+    };
+    let prompt = format!(
+        "请使用 check_code 工具对 {} 运行代码诊断检查。\n\n\
+        要求：\n\
+        1. 自动检测项目类型（Rust/Python/JS/Go）\n\
+        2. 报告所有错误和警告\n\
+        3. 如有可修复的问题，使用 check_code 的 fix=true 参数自动修复\n\
+        4. 总结诊断结果，列出关键问题",
+        target
+    );
+    (prompt, vec![])
+}
+
+fn build_compact_prompt(_args: &str) -> (String, Vec<String>) {
+    let prompt = "请立即压缩当前会话上下文：\n\n\
+        1. 保留最近的用户请求和关键决策\n\
+        2. 概括已完成的工作和工具调用结果\n\
+        3. 丢弃冗余的中间输出和大段代码内容\n\
+        4. 保持压缩后的上下文仍可继续当前任务\n\n\
+        压缩后请简要说明保留的关键信息。"
+        .to_string();
+    (prompt, vec![])
+}
+
 /// 列出所有可用斜杠命令
 pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
     SlashCommand::builtin_commands()
@@ -683,6 +726,8 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Export => "导出会话",
                 SlashCommand::Verify => "质量验证",
                 SlashCommand::Progress => "进度仪表盘",
+                SlashCommand::Diagnostics => "代码诊断",
+                SlashCommand::Compact => "上下文压缩",
                 SlashCommand::Custom(_) => "",
             };
             (cmd, desc)
@@ -729,7 +774,8 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
                 | SlashCommand::Goal => "workflow",
                 SlashCommand::Mode | SlashCommand::Max => "mode",
                 SlashCommand::Clear | SlashCommand::Save | SlashCommand::Export => "utility",
-                SlashCommand::Verify | SlashCommand::Progress => "workflow",
+                SlashCommand::Verify | SlashCommand::Progress | SlashCommand::Diagnostics => "workflow",
+                SlashCommand::Compact => "utility",
                 SlashCommand::Custom(_) => return None,
             };
             Some(CommandInfo {
@@ -870,7 +916,7 @@ mod tests {
     #[test]
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
-        assert_eq!(cmds.len(), 21);
+        assert_eq!(cmds.len(), 23);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -881,6 +927,8 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Clear));
         assert!(cmds.contains(&SlashCommand::Save));
         assert!(cmds.contains(&SlashCommand::Export));
+        assert!(cmds.contains(&SlashCommand::Diagnostics));
+        assert!(cmds.contains(&SlashCommand::Compact));
     }
 
     #[test]
@@ -938,11 +986,13 @@ mod tests {
     #[test]
     fn test_list_commands() {
         let cmds = list_commands();
-        assert_eq!(cmds.len(), 21);
+        assert_eq!(cmds.len(), 23);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Clear));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Save));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Export));
+        assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Diagnostics));
+        assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Compact));
     }
 
     #[test]
@@ -1032,7 +1082,9 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Clear));
         assert!(cmds.contains(&SlashCommand::Save));
         assert!(cmds.contains(&SlashCommand::Export));
-        assert_eq!(cmds.len(), 21);
+        assert!(cmds.contains(&SlashCommand::Diagnostics));
+        assert!(cmds.contains(&SlashCommand::Compact));
+        assert_eq!(cmds.len(), 23);
     }
 
     #[test]

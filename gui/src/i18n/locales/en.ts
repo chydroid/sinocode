@@ -99,6 +99,16 @@ const en: TranslationDict = {
   "settings.tab.appearance": "Appearance",
   "settings.tab.project": "Project",
 
+  // Settings - Agent behavior
+  "settings.agent.auto_lint": "Auto Lint",
+  "settings.agent.auto_lint_desc": "Automatically run lint after file edits",
+  "settings.agent.auto_test": "Auto Test",
+  "settings.agent.auto_test_desc": "Automatically run tests after file edits",
+  "settings.agent.auto_commit": "Auto Commit",
+  "settings.agent.auto_commit_desc": "Automatically git commit after task completion",
+  "settings.agent.auto_fix": "Auto Fix",
+  "settings.agent.auto_fix_desc": "Auto format + lint + fix loop after edits",
+
   // Settings - Appearance
   "settings.appearance.theme": "Theme",
   "settings.appearance.theme_desc": "Application UI theme",

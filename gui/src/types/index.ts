@@ -56,6 +56,10 @@ export interface AppConfig {
   base_url?: string;
   extended_thinking_enabled?: boolean;
   thinking_effort_level?: string;
+  auto_lint_after_edit?: boolean;
+  auto_test_after_edit?: boolean;
+  auto_commit_after_task?: boolean;
+  auto_fix_after_edit?: boolean;
 }
 
 // 工具信息

@@ -6069,6 +6069,8 @@ async fn execute_check_code(
     let fix = args.get("fix").and_then(|v| v.as_bool()).unwrap_or(false);
     let file = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
 
+    // JS fix 模式下，若无 eslint 配置则回退到 tsc 并记录标记
+    let mut js_eslint_fallback = false;
     let (program, args_vec): (&str, Vec<&str>) = match project_type {
         "rust" => {
             // Rust: cargo check（比 clippy 快，仅类型检查）
@@ -6090,8 +6092,23 @@ async fn execute_check_code(
         "javascript" => {
             // JS/TS: tsc --noEmit 做类型检查；fix 模式用 eslint --fix
             if fix {
-                let target = if file.is_empty() { "." } else { file };
-                ("npx", vec!["eslint", "--fix", target])
+                // 检测 eslint 配置是否存在（支持旧版 .eslintrc.* 和新版 eslint.config.*）
+                let has_eslint_config = working_dir.join(".eslintrc.js").exists()
+                    || working_dir.join(".eslintrc.cjs").exists()
+                    || working_dir.join(".eslintrc.json").exists()
+                    || working_dir.join(".eslintrc.yml").exists()
+                    || working_dir.join(".eslintrc.yaml").exists()
+                    || working_dir.join("eslint.config.js").exists()
+                    || working_dir.join("eslint.config.mjs").exists()
+                    || working_dir.join("eslint.config.cjs").exists();
+                if has_eslint_config {
+                    let target = if file.is_empty() { "." } else { file };
+                    ("npx", vec!["eslint", "--fix", target])
+                } else {
+                    // 无 eslint 配置，回退到 tsc --noEmit 仅做类型检查
+                    js_eslint_fallback = true;
+                    ("npx", vec!["tsc", "--noEmit"])
+                }
             } else {
                 // tsc 不支持单文件检查项目外的文件，统一用 --noEmit
                 ("npx", vec!["tsc", "--noEmit"])
@@ -6110,13 +6127,18 @@ async fn execute_check_code(
     };
 
     let result = run_tool_command(program, &args_vec, &working_dir, 120).await;
+    let fallback_hint = if js_eslint_fallback {
+        "\n\n💡 提示：未检测到 ESLint 配置文件，已回退到 TypeScript 类型检查。如需自动修复风格问题，请先安装 ESLint 并添加配置文件（.eslintrc.* 或 eslint.config.*）。"
+    } else {
+        ""
+    };
     match result {
         Ok((exit_code, stdout, stderr)) => {
             if exit_code == 0 {
-                let msg = if fix {
-                    format!("✓ 代码检查通过并已自动修复（项目类型: {}）", project_type)
+                let msg = if fix && !js_eslint_fallback {
+                    format!("✓ 代码检查通过并已自动修复（项目类型: {}）{}", project_type, fallback_hint)
                 } else {
-                    format!("✓ 代码检查通过（项目类型: {}）", project_type)
+                    format!("✓ 代码检查通过（项目类型: {}）{}", project_type, fallback_hint)
                 };
                 Ok(ToolExecutionResult::success("check_code", msg))
             } else {
@@ -6133,10 +6155,11 @@ async fn execute_check_code(
                     })
                     .count();
                 let output = format!(
-                    "✗ 代码检查失败（项目类型: {}，约 {} 个错误）\n\n{}",
+                    "✗ 代码检查失败（项目类型: {}，约 {} 个错误）\n\n{}{}",
                     project_type,
                     error_count,
-                    truncate_output_smart(&combined, 30000)
+                    truncate_output_smart(&combined, 30000),
+                    fallback_hint
                 );
                 Ok(ToolExecutionResult::success("check_code", output))
             }
@@ -6205,7 +6228,14 @@ async fn execute_docker_run(
     }
 
     // 构建容器名标签（用于日志识别）
-    let container_label = format!("cncoder-{}", std::process::id());
+    // 使用 PID + 时间戳 + 进程内计数器，确保并发调用容器名唯一
+    static CONTAINER_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = CONTAINER_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let timestamp_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let container_label = format!("cncoder-{}-{}-{}", std::process::id(), timestamp_ms, counter);
 
     let mut cmd = tokio::process::Command::new("docker");
     cmd.arg("run");
@@ -10637,5 +10667,115 @@ mod tests {
         // Go 项目
         std::fs::write(dir.join("go.mod"), "module test\n").unwrap();
         assert_eq!(detect_project_type_tool(dir), "go");
+    }
+
+    // ── validate_git_ref 安全函数单元测试 ──
+
+    #[test]
+    fn test_validate_git_ref_empty() {
+        assert!(validate_git_ref("").is_err(), "空字符串应被拒绝");
+    }
+
+    #[test]
+    fn test_validate_git_ref_path_traversal() {
+        assert!(validate_git_ref("..").is_err(), "'..' 应被拒绝");
+        assert!(validate_git_ref("../etc/passwd").is_err(), "路径遍历应被拒绝");
+        assert!(validate_git_ref("foo/../bar").is_err(), "中间包含 '..' 应被拒绝");
+    }
+
+    #[test]
+    fn test_validate_git_ref_absolute_path() {
+        assert!(validate_git_ref("/etc/passwd").is_err(), "绝对路径应被拒绝");
+        assert!(validate_git_ref("/main").is_err(), "以 / 开头应被拒绝");
+    }
+
+    #[test]
+    fn test_validate_git_ref_leading_dash() {
+        assert!(validate_git_ref("-main").is_err(), "以 - 开头应被拒绝（防止被误认为命令参数）");
+        assert!(validate_git_ref("--global").is_err(), "以 -- 开头应被拒绝");
+    }
+
+    #[test]
+    fn test_validate_git_ref_shell_chars() {
+        assert!(validate_git_ref("main;rm -rf").is_err(), "包含 ';' 应被拒绝");
+        assert!(validate_git_ref("main|cat").is_err(), "包含 '|' 应被拒绝");
+        assert!(validate_git_ref("main&bg").is_err(), "包含 '&' 应被拒绝");
+        assert!(validate_git_ref("main`whoami`").is_err(), "包含反引号应被拒绝");
+        assert!(validate_git_ref("main$HOME").is_err(), "包含 '$' 应被拒绝");
+        assert!(validate_git_ref("main branch").is_err(), "包含空格应被拒绝");
+    }
+
+    #[test]
+    fn test_validate_git_ref_valid() {
+        assert!(validate_git_ref("main").is_ok(), "正常分支名 'main' 应通过");
+        assert!(validate_git_ref("feature/add-login").is_ok(), "含斜杠的分支名应通过");
+        assert!(validate_git_ref("v1.0.0").is_ok(), "版本标签应通过");
+        assert!(validate_git_ref("release-2024-01").is_ok(), "含连字符的分支名应通过");
+        assert!(validate_git_ref("bugfix_123").is_ok(), "含下划线的分支名应通过");
+    }
+
+    // ── git_push / docker_run / check_code 参数解析测试 ──
+
+    #[tokio::test]
+    async fn test_git_push_param_parsing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 缺少可选参数时应使用默认值，不因参数校验失败
+        // （实际推送会因非 git 仓库失败，但参数解析应通过）
+        let args = serde_json::json!({});
+        let result = execute_git_push(&args, &context).await;
+        // 非 git 仓库会返回 failure，但不是参数错误
+        assert!(result.is_ok(), "参数解析应通过，实际: {:?}", result);
+        if let Ok(exec_result) = result {
+            assert!(!exec_result.success, "非 git 仓库应返回 failure");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_git_push_rejects_invalid_branch_ref() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 恶意分支名应被 validate_git_ref 拒绝
+        let args = serde_json::json!({"branch": "../etc/passwd"});
+        let result = execute_git_push(&args, &context).await;
+        assert!(result.is_err(), "恶意分支名应返回参数错误");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("Git 引用") || err.contains("无效"), "错误信息应提示无效 Git 引用，实际: {}", err);
+    }
+
+    #[tokio::test]
+    async fn test_docker_run_param_parsing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 缺少 image 参数应返回参数错误
+        let args = serde_json::json!({});
+        let result = execute_docker_run(&args, &context).await;
+        assert!(result.is_err(), "缺少 image 应返回参数错误");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("image"), "错误信息应包含 'image'，实际: {}", err);
+    }
+
+    #[tokio::test]
+    async fn test_check_code_param_parsing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 空目录（unknown 项目类型）应返回 failure 提示
+        let args = serde_json::json!({});
+        let result = execute_check_code(&args, &context).await;
+        assert!(result.is_ok(), "参数解析应通过，实际: {:?}", result);
+        if let Ok(exec_result) = result {
+            assert!(!exec_result.success, "未知项目类型应返回 failure");
+            let err = exec_result.error.unwrap_or_default();
+            assert!(err.contains("项目类型") || err.contains("Cargo.toml"), "错误信息应提示项目类型识别失败，实际: {}", err);
+        }
+
+        // fix 参数为非布尔值时应使用默认 false（不应崩溃）
+        let args = serde_json::json!({"fix": "yes"});
+        let result = execute_check_code(&args, &context).await;
+        assert!(result.is_ok(), "非布尔 fix 参数不应导致崩溃，实际: {:?}", result);
     }
 }

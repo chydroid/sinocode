@@ -54,7 +54,11 @@ type SettingKey =
   | "language"
   | "project_root"
   | "extended_thinking_enabled"
-  | "thinking_effort_level";
+  | "thinking_effort_level"
+  | "auto_lint_after_edit"
+  | "auto_test_after_edit"
+  | "auto_commit_after_task"
+  | "auto_fix_after_edit";
 
 type TabId = "model" | "agent" | "security" | "server" | "appearance" | "project" | "mcp" | "hooks";
 
@@ -925,6 +929,54 @@ export default function Settings({ onClose }: SettingsProps) {
                 </select>
               </SettingField>
             )}
+
+            <SettingField
+              label={t("settings.agent.auto_lint")}
+              description={t("settings.agent.auto_lint_desc")}
+              saving={savingKey === "auto_lint_after_edit"}
+              saved={savedKey === "auto_lint_after_edit"}
+            >
+              <ToggleSwitch
+                checked={config.auto_lint_after_edit ?? false}
+                onChange={(v) => updateConfig("auto_lint_after_edit", v)}
+              />
+            </SettingField>
+
+            <SettingField
+              label={t("settings.agent.auto_test")}
+              description={t("settings.agent.auto_test_desc")}
+              saving={savingKey === "auto_test_after_edit"}
+              saved={savedKey === "auto_test_after_edit"}
+            >
+              <ToggleSwitch
+                checked={config.auto_test_after_edit ?? false}
+                onChange={(v) => updateConfig("auto_test_after_edit", v)}
+              />
+            </SettingField>
+
+            <SettingField
+              label={t("settings.agent.auto_commit")}
+              description={t("settings.agent.auto_commit_desc")}
+              saving={savingKey === "auto_commit_after_task"}
+              saved={savedKey === "auto_commit_after_task"}
+            >
+              <ToggleSwitch
+                checked={config.auto_commit_after_task ?? false}
+                onChange={(v) => updateConfig("auto_commit_after_task", v)}
+              />
+            </SettingField>
+
+            <SettingField
+              label={t("settings.agent.auto_fix")}
+              description={t("settings.agent.auto_fix_desc")}
+              saving={savingKey === "auto_fix_after_edit"}
+              saved={savedKey === "auto_fix_after_edit"}
+            >
+              <ToggleSwitch
+                checked={config.auto_fix_after_edit ?? false}
+                onChange={(v) => updateConfig("auto_fix_after_edit", v)}
+              />
+            </SettingField>
 
             <SettingField
               label="信任工具"
