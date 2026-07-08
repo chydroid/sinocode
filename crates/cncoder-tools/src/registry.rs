@@ -1168,6 +1168,158 @@ impl ToolRegistry {
             })),
         )?;
 
+        self.register(
+            Tool::new(
+                "git_push",
+                "推送本地分支到远程仓库。当需要发布本地提交到远程时使用。强制推送（force=true）会覆盖远程历史，请谨慎使用。",
+                ToolCategory::Git,
+                RiskLevel::High,
+            )
+            .with_parallelizable(false) // 写入远程，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "remote": {"type": "string", "description": "远程名称，默认 origin", "default": "origin"},
+                    "branch": {"type": "string", "description": "要推送的分支名（默认当前分支）"},
+                    "force": {"type": "boolean", "description": "是否强制推送，默认 false", "default": false}
+                }
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "create_pull_request",
+                "使用 GitHub CLI (gh) 创建 Pull Request。当需要发起代码评审时使用。需先安装 gh CLI 并完成认证。",
+                ToolCategory::Git,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "PR 标题（必填）"},
+                    "body": {"type": "string", "description": "PR 描述"},
+                    "base": {"type": "string", "description": "目标分支（默认仓库默认分支）"},
+                    "head": {"type": "string", "description": "源分支（默认当前分支）"},
+                    "draft": {"type": "boolean", "description": "是否创建草稿 PR，默认 false", "default": false}
+                },
+                "required": ["title"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "git_stash",
+                "暂存或恢复工作区更改。支持 list/push/pop/apply/drop 操作。当需要临时保存工作区进度时使用。",
+                ToolCategory::Git,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 改动工作区，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "push", "pop", "apply", "drop"], "description": "stash 操作，默认 list", "default": "list"},
+                    "message": {"type": "string", "description": "stash push 时的描述信息"}
+                }
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "git_checkout",
+                "切换分支或创建新分支。当需要切换工作分支时使用。",
+                ToolCategory::Git,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 改动工作区，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "branch": {"type": "string", "description": "目标分支名称（必填）"},
+                    "create": {"type": "boolean", "description": "是否创建新分支（-b），默认 false", "default": false}
+                },
+                "required": ["branch"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "git_merge",
+                "合并指定分支到当前分支。当需要整合其他分支的更改时使用。合并冲突时返回失败并附冲突信息。",
+                ToolCategory::Git,
+                RiskLevel::High,
+            )
+            .with_parallelizable(false) // 改动工作区/历史，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "branch": {"type": "string", "description": "要合并的分支名称（必填）"},
+                    "no_ff": {"type": "boolean", "description": "是否禁用 fast-forward（--no-ff），默认 false", "default": false}
+                },
+                "required": ["branch"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "git_rebase",
+                "将当前分支变基到指定分支。当需要线性化提交历史时使用。冲突时返回失败，可用 abort 中止或解决冲突后用 continue_ 继续。",
+                ToolCategory::Git,
+                RiskLevel::High,
+            )
+            .with_parallelizable(false) // 改动工作区/历史，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "branch": {"type": "string", "description": "目标基底分支名称（abort/continue_ 模式可省略）"},
+                    "abort": {"type": "boolean", "description": "中止正在进行的 rebase，默认 false", "default": false},
+                    "continue_": {"type": "boolean", "description": "继续冲突解决后的 rebase，默认 false", "default": false}
+                }
+            })),
+        )?;
+
+        // ── 代码诊断工具（对标 OpenCode LSP diagnostics） ──
+        self.register(
+            Tool::new(
+                "check_code",
+                "轻量级代码诊断：运行项目原生 checker（cargo check / tsc --noEmit / ruff check / go vet）做类型检查和静态分析。比 lint 工具快，适合编辑后即时反馈。fix=true 时尝试自动修复（仅 ruff/eslint 支持）。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读诊断，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "description": "指定单文件检查（仅 JS/TS/Python 支持）"},
+                    "fix": {"type": "boolean", "description": "是否自动修复（仅 ruff/eslint 支持），默认 false", "default": false}
+                }
+            })),
+        )?;
+
+        // ── Docker 容器执行（对标 Codex CLI 沙箱执行） ──
+        self.register(
+            Tool::new(
+                "docker_run",
+                "在 Docker 容器中执行命令（隔离环境）。将当前工作目录挂载到 /workspace，在指定镜像中运行命令。适合在干净环境测试、运行特定语言工具链、或隔离执行不可信代码。",
+                ToolCategory::System,
+                RiskLevel::High,
+            )
+            .with_parallelizable(false) // 容器执行，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "image": {"type": "string", "description": "Docker 镜像名（如 python:3.12、node:20、rust:latest）"},
+                    "command": {"type": "string", "description": "容器内执行的 shell 命令"},
+                    "working_dir": {"type": "string", "description": "容器工作目录，默认 /workspace", "default": "/workspace"},
+                    "mount": {"type": "boolean", "description": "是否挂载当前工作目录到 /workspace，默认 true", "default": true},
+                    "remove": {"type": "boolean", "description": "执行后是否删除容器，默认 true", "default": true},
+                    "env": {"type": "object", "description": "环境变量键值对"},
+                    "timeout": {"type": "integer", "description": "超时秒数，默认 120", "default": 120}
+                },
+                "required": ["image", "command"]
+            })),
+        )?;
+
         // ── 代码分析工具（新增） ──
         self.register(
             Tool::new(

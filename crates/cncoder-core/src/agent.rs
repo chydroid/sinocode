@@ -798,6 +798,19 @@ pub struct AgentLoopConfig {
     #[serde(default)]
     pub auto_commit_after_task: bool,
 
+    /// 是否在文件编辑后自动运行 format→lint→re-lint 修复循环
+    ///
+    /// 借鉴 Aider 的自动修复机制：
+    /// 1. 编辑后先运行 formatter（cargo fmt / ruff format / prettier / gofmt）
+    /// 2. 再运行 linter 检查剩余问题
+    /// 3. 若 lint 失败，再次格式化并重新检查
+    /// 4. 最多重试 2 次，避免无限循环
+    ///
+    /// 与 auto_lint_after_edit 互补：auto_fix 主动修复格式问题，auto_lint 仅报告。
+    /// 启用 auto_fix_after_edit 时，会在 auto_lint 之前运行修复循环。
+    #[serde(default)]
+    pub auto_fix_after_edit: bool,
+
     /// 扩展思考配置（控制模型的深度思考能力）
     #[serde(default)]
     pub extended_thinking: ExtendedThinkingConfig,
@@ -822,6 +835,7 @@ impl Default for AgentLoopConfig {
             auto_lint_after_edit: false,
             auto_test_after_edit: false,
             auto_commit_after_task: false,
+            auto_fix_after_edit: false,
             extended_thinking: ExtendedThinkingConfig::default(),
         }
     }
@@ -3691,14 +3705,14 @@ impl AgentLoop {
         // 按层执行，层内并发，层间顺序执行
         for layer in &layers {
             // 分离当前层的工具调用为并发组和串行组：
-            // - 并发组：注册的常规工具（非 task），可通过 execute_concurrent 并发执行
-            // - 串行组：task 工具和未注册（MCP）工具，需要特殊处理
+            // - 并发组：注册的可并行工具（非 task），可通过 execute_concurrent 并发执行
+            // - 串行组：task 工具、未注册（MCP）工具、以及非并行工具（写入/git 等需串行）
             let mut concurrent_calls: Vec<&ToolCall> = Vec::new();
             let mut serial_calls: Vec<&ToolCall> = Vec::new();
             for &idx in layer {
                 let tc = &tool_calls[idx];
                 if tc.function.name == "task"
-                    || self.executor.registry().get(&tc.function.name).is_none()
+                    || !self.executor.registry().is_parallelizable(&tc.function.name)
                 {
                     serial_calls.push(tc);
                 } else {
@@ -4937,7 +4951,7 @@ impl AgentLoop {
         original_content: &str,
         _args: &serde_json::Value,
     ) -> String {
-        use crate::post_edit::{format_feedback, run_lint, run_tests};
+        use crate::post_edit::{format_code, format_feedback, run_lint, run_tests};
 
         let mut results = Vec::new();
         let working_dir = self.project_root.clone();
@@ -4966,8 +4980,36 @@ impl AgentLoop {
             }
         }
 
-        // 自动 lint
-        if self.config.auto_lint_after_edit {
+        // 自动修复循环（format→lint→re-lint，最多 2 轮）
+        // 借鉴 Aider 的自动修复：先格式化减少格式类 lint 错误，再检查
+        if self.config.auto_fix_after_edit {
+            debug!("编辑后自动运行修复循环: {}", edited_file);
+            for round in 1..=2u8 {
+                debug!("修复循环第 {} 轮: 运行格式化", round);
+                let format_result = format_code(&working_dir).await;
+                if !format_result.passed {
+                    warn!("第 {} 轮格式化失败", round);
+                }
+
+                debug!("修复循环第 {} 轮: 运行 lint 检查", round);
+                let lint_result = run_lint(&working_dir, edited_file).await;
+                if lint_result.passed {
+                    debug!("第 {} 轮 lint 通过，修复循环完成", round);
+                    results.push(lint_result);
+                    break;
+                }
+                warn!(
+                    "第 {} 轮 lint 失败: {} 个错误",
+                    round,
+                    lint_result.error_count
+                );
+                if round == 2 {
+                    // 最后一轮仍失败，push 结果供反馈
+                    results.push(lint_result);
+                }
+            }
+        } else if self.config.auto_lint_after_edit {
+            // 原有逻辑：仅 lint 不修复（向后兼容）
             debug!("编辑后自动运行 lint 检查: {}", edited_file);
             let lint_result = run_lint(&working_dir, edited_file).await;
             if !lint_result.passed {

@@ -1772,6 +1772,14 @@ async fn match_tool_and_execute(
         "git_add" => execute_git_add(args, context).await,
         "git_commit" => execute_git_commit(args, context).await,
         "git_blame" => execute_git_blame(args, context).await,
+        "git_push" => execute_git_push(args, context).await,
+        "create_pull_request" => execute_create_pull_request(args, context).await,
+        "git_stash" => execute_git_stash(args, context).await,
+        "git_checkout" => execute_git_checkout(args, context).await,
+        "git_merge" => execute_git_merge(args, context).await,
+        "git_rebase" => execute_git_rebase(args, context).await,
+        "check_code" => execute_check_code(args, context).await,
+        "docker_run" => execute_docker_run(args, context).await,
         "grep_search" => execute_grep_search(args, context).await,
         "symbol_search" => execute_symbol_search(args, context).await,
         "count_lines" => execute_count_lines(args, context).await,
@@ -5637,6 +5645,672 @@ async fn execute_git_blame(
         "git_blame",
         truncate_output_smart(&result, 50000),
     ))
+}
+
+/// 验证 Git 引用名称（分支名/标签名），防止路径遍历和命令注入
+fn validate_git_ref(name: &str) -> ToolResult<()> {
+    if name.is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: String::new(),
+            message: "Git 引用名称不能为空".to_string(),
+        });
+    }
+    // 拒绝路径遍历、绝对路径、以 - 开头（防止被误认为命令参数）
+    if name.contains("..") || name.starts_with('/') || name.starts_with('-') {
+        return Err(ToolError::InvalidArguments {
+            tool: String::new(),
+            message: format!("无效的 Git 引用名称: '{}'（禁止路径遍历、绝对路径或以 - 开头）", name),
+        });
+    }
+    // 拒绝包含空格或特殊 Shell 字符
+    if name.chars().any(|c| c.is_whitespace() || c == ';' || c == '|' || c == '&' || c == '`' || c == '$') {
+        return Err(ToolError::InvalidArguments {
+            tool: String::new(),
+            message: format!("无效的 Git 引用名称: '{}'（包含非法字符）", name),
+        });
+    }
+    Ok(())
+}
+
+/// 执行 git_push：推送本地分支到远程仓库
+///
+/// 参数:
+///   - remote (可选): 远程名称，默认 "origin"
+///   - branch (可选): 分支名称，默认当前分支
+///   - force (可选): 是否强制推送，默认 false
+async fn execute_git_push(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let remote = args.get("remote").and_then(|v| v.as_str()).unwrap_or("origin");
+    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("push");
+    if force {
+        cmd.arg("--force");
+    }
+    cmd.arg("-u").arg(remote);
+
+    // 如果指定了分支，验证并使用；否则推送当前分支
+    if let Some(branch) = args.get("branch").and_then(|v| v.as_str()) {
+        validate_git_ref(branch)?;
+        cmd.arg(branch);
+    }
+
+    cmd.current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "git_push".to_string(),
+        message: format!("执行 git push 失败: {}", e),
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        return Ok(ToolExecutionResult::failure(
+            "git_push",
+            format!("git push 错误: {}", stderr.trim()),
+        ));
+    }
+
+    let result = if stdout.is_empty() && stderr.is_empty() {
+        format!("已推送到 {}", remote)
+    } else {
+        // git push 的信息通常在 stderr 中
+        let info = if stdout.is_empty() { &stderr } else { &stdout };
+        truncate_output_smart(info, 50000)
+    };
+
+    Ok(ToolExecutionResult::success("git_push", result))
+}
+
+/// 执行 create_pull_request：使用 GitHub CLI (gh) 创建 Pull Request
+///
+/// 参数:
+///   - title (必须): PR 标题
+///   - body (可选): PR 描述
+///   - base (可选): 目标分支，默认仓库默认分支
+///   - head (可选): 源分支，默认当前分支
+///   - draft (可选): 是否创建草稿 PR，默认 false
+async fn execute_create_pull_request(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let title = get_string_arg(args, "title").map_err(|_| ToolError::InvalidArguments {
+        tool: "create_pull_request".to_string(),
+        message: "缺少必需参数 title".to_string(),
+    })?;
+
+    let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+    let draft = args.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // 验证可选分支参数
+    if let Some(base) = args.get("base").and_then(|v| v.as_str()) {
+        validate_git_ref(base)?;
+    }
+    if let Some(head) = args.get("head").and_then(|v| v.as_str()) {
+        validate_git_ref(head)?;
+    }
+
+    // 检测 gh CLI 是否可用
+    let gh_check = tokio::process::Command::new("gh")
+        .arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await;
+
+    if gh_check.is_err() || !gh_check.as_ref().map(|o| o.status.success()).unwrap_or(false) {
+        return Ok(ToolExecutionResult::failure(
+            "create_pull_request",
+            "GitHub CLI (gh) 未安装或不可用。请先安装 gh: https://cli.github.com/".to_string(),
+        ));
+    }
+
+    let mut cmd = tokio::process::Command::new("gh");
+    cmd.arg("pr").arg("create").arg("--title").arg(title);
+
+    // 使用 --body- 从 stdin 读取 body，避免命令行长度限制和转义问题
+    if !body.is_empty() {
+        cmd.arg("--body").arg(body);
+    }
+
+    if let Some(base) = args.get("base").and_then(|v| v.as_str()) {
+        cmd.arg("--base").arg(base);
+    }
+    if let Some(head) = args.get("head").and_then(|v| v.as_str()) {
+        cmd.arg("--head").arg(head);
+    }
+    if draft {
+        cmd.arg("--draft");
+    }
+
+    cmd.current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "create_pull_request".to_string(),
+        message: format!("执行 gh pr create 失败: {}", e),
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        return Ok(ToolExecutionResult::failure(
+            "create_pull_request",
+            format!("gh pr create 错误: {}", stderr.trim()),
+        ));
+    }
+
+    // gh pr create 成功时输出 PR URL 到 stdout
+    let result = format!("Pull Request 已创建: {}", stdout.trim());
+    Ok(ToolExecutionResult::success("create_pull_request", result))
+}
+
+/// 执行 git_stash：暂存或恢复工作区更改
+///
+/// 参数:
+///   - action: push/pop/apply/drop/list（默认 list）
+///   - message (可选): stash push 时的描述信息
+async fn execute_git_stash(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("stash");
+
+    match action {
+        "list" => {
+            cmd.arg("list");
+        }
+        "push" => {
+            cmd.arg("push");
+            if let Some(message) = args.get("message").and_then(|v| v.as_str()) {
+                cmd.arg("-m").arg(message);
+            }
+        }
+        "pop" => {
+            cmd.arg("pop");
+        }
+        "apply" => {
+            cmd.arg("apply");
+        }
+        "drop" => {
+            cmd.arg("drop");
+        }
+        _ => {
+            return Err(ToolError::InvalidArguments {
+                tool: "git_stash".to_string(),
+                message: format!("无效的 action: '{}'，支持: list/push/pop/apply/drop", action),
+            });
+        }
+    }
+
+    cmd.current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "git_stash".to_string(),
+        message: format!("执行 git stash 失败: {}", e),
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        return Ok(ToolExecutionResult::failure(
+            "git_stash",
+            format!("git stash {} 错误: {}", action, stderr.trim()),
+        ));
+    }
+
+    let result = if stdout.is_empty() && stderr.is_empty() {
+        format!("git stash {} 完成", action)
+    } else {
+        let info = if stdout.is_empty() { &stderr } else { &stdout };
+        truncate_output_smart(info, 50000)
+    };
+
+    Ok(ToolExecutionResult::success("git_stash", result))
+}
+
+/// 执行 git_checkout：切换分支或创建新分支
+///
+/// 参数:
+///   - branch: 目标分支名称
+///   - create (可选): 是否创建新分支，默认 false
+async fn execute_git_checkout(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let branch = get_string_arg(args, "branch").map_err(|_| ToolError::InvalidArguments {
+        tool: "git_checkout".to_string(),
+        message: "缺少必需参数 branch".to_string(),
+    })?;
+
+    validate_git_ref(branch)?;
+    let create = args.get("create").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("checkout");
+    if create {
+        cmd.arg("-b");
+    }
+    cmd.arg(branch);
+
+    cmd.current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "git_checkout".to_string(),
+        message: format!("执行 git checkout 失败: {}", e),
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        return Ok(ToolExecutionResult::failure(
+            "git_checkout",
+            format!("git checkout 错误: {}", stderr.trim()),
+        ));
+    }
+
+    let result = if stdout.is_empty() {
+        format!("已切换到分支: {}", branch)
+    } else {
+        truncate_output_smart(&stdout, 50000)
+    };
+
+    Ok(ToolExecutionResult::success("git_checkout", result))
+}
+
+/// 执行 git_merge：合并指定分支到当前分支
+///
+/// 参数:
+///   - branch: 要合并的分支名称
+///   - no_ff (可选): 是否禁用 fast-forward，默认 false
+async fn execute_git_merge(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let branch = get_string_arg(args, "branch").map_err(|_| ToolError::InvalidArguments {
+        tool: "git_merge".to_string(),
+        message: "缺少必需参数 branch".to_string(),
+    })?;
+
+    validate_git_ref(branch)?;
+    let no_ff = args.get("no_ff").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("merge");
+    if no_ff {
+        cmd.arg("--no-ff");
+    }
+    cmd.arg(branch);
+
+    cmd.current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "git_merge".to_string(),
+        message: format!("执行 git merge 失败: {}", e),
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        // 合并冲突时 git merge 返回非零退出码，stderr 包含冲突信息
+        let conflict_info = format!("git merge 错误（可能有冲突）:\n{}\n{}", stdout.trim(), stderr.trim());
+        return Ok(ToolExecutionResult::failure(
+            "git_merge",
+            truncate_output_smart(&conflict_info, 50000),
+        ));
+    }
+
+    let result = if stdout.is_empty() && stderr.is_empty() {
+        format!("已合并分支: {}", branch)
+    } else {
+        let info = if stdout.is_empty() { &stderr } else { &stdout };
+        truncate_output_smart(info, 50000)
+    };
+
+    Ok(ToolExecutionResult::success("git_merge", result))
+}
+
+/// 执行 git_rebase：将当前分支变基到指定分支
+///
+/// 参数:
+///   - branch: 目标基底分支名称
+///   - abort (可选): 是否中止正在进行的 rebase，默认 false
+///   - continue_ (可选): 是否继续冲突解决后的 rebase，默认 false
+async fn execute_git_rebase(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let abort = args.get("abort").and_then(|v| v.as_bool()).unwrap_or(false);
+    let continue_rebase = args.get("continue_").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("rebase");
+
+    if abort {
+        cmd.arg("--abort");
+    } else if continue_rebase {
+        cmd.arg("--continue");
+    } else {
+        let branch = get_string_arg(args, "branch").map_err(|_| ToolError::InvalidArguments {
+            tool: "git_rebase".to_string(),
+            message: "缺少必需参数 branch（或使用 abort/continue_ 选项）".to_string(),
+        })?;
+        validate_git_ref(branch)?;
+        cmd.arg(branch);
+    }
+
+    cmd.current_dir(&context.working_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "git_rebase".to_string(),
+        message: format!("执行 git rebase 失败: {}", e),
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        // rebase 冲突时返回非零退出码，输出包含冲突信息
+        let conflict_info = format!("git rebase 错误（可能有冲突）:\n{}\n{}\n使用 git_rebase abort 可中止，解决冲突后使用 continue_ 继续", stdout.trim(), stderr.trim());
+        return Ok(ToolExecutionResult::failure(
+            "git_rebase",
+            truncate_output_smart(&conflict_info, 50000),
+        ));
+    }
+
+    let result = if stdout.is_empty() && stderr.is_empty() {
+        "git rebase 完成".to_string()
+    } else {
+        let info = if stdout.is_empty() { &stderr } else { &stdout };
+        truncate_output_smart(info, 50000)
+    };
+
+    Ok(ToolExecutionResult::success("git_rebase", result))
+}
+
+/// 执行 check_code：轻量级代码诊断（类型检查 + 静态分析）
+///
+/// 对标 OpenCode 的 LSP diagnostics，但不依赖 LSP 服务器，
+/// 直接调用项目原生 checker。与 lint 工具互补：
+/// - check_code: 快速类型检查（cargo check / tsc / ruff check），用于编辑后即时反馈
+/// - lint: 完整 lint（cargo clippy / eslint），用于深度代码审查
+///
+/// 参数:
+///   - file (可选): 指定单文件检查（仅 JS/TS/Python 支持）
+///   - fix (可选): 是否自动修复（仅 ruff/eslint 支持），默认 false
+async fn execute_check_code(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let working_dir = PathBuf::from(&context.working_dir);
+    let project_type = detect_project_type_tool(&working_dir);
+    let fix = args.get("fix").and_then(|v| v.as_bool()).unwrap_or(false);
+    let file = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
+
+    let (program, args_vec): (&str, Vec<&str>) = match project_type {
+        "rust" => {
+            // Rust: cargo check（比 clippy 快，仅类型检查）
+            // Rust 不支持单文件检查，忽略 file 参数
+            ("cargo", vec!["check", "--message-format=short"])
+        }
+        "python" => {
+            let mut v = vec!["check", "--output-format=concise"];
+            if fix {
+                v.push("--fix");
+            }
+            if !file.is_empty() {
+                v.push(file);
+            } else {
+                v.push(".");
+            }
+            ("ruff", v)
+        }
+        "javascript" => {
+            // JS/TS: tsc --noEmit 做类型检查；fix 模式用 eslint --fix
+            if fix {
+                let target = if file.is_empty() { "." } else { file };
+                ("npx", vec!["eslint", "--fix", target])
+            } else {
+                // tsc 不支持单文件检查项目外的文件，统一用 --noEmit
+                ("npx", vec!["tsc", "--noEmit"])
+            }
+        }
+        "go" => {
+            // Go: go vet（静态分析）
+            ("go", vec!["vet", "./..."])
+        }
+        _ => {
+            return Ok(ToolExecutionResult::failure(
+                "check_code",
+                "无法识别项目类型（未找到 Cargo.toml/package.json/pyproject.toml/go.mod）",
+            ))
+        }
+    };
+
+    let result = run_tool_command(program, &args_vec, &working_dir, 120).await;
+    match result {
+        Ok((exit_code, stdout, stderr)) => {
+            if exit_code == 0 {
+                let msg = if fix {
+                    format!("✓ 代码检查通过并已自动修复（项目类型: {}）", project_type)
+                } else {
+                    format!("✓ 代码检查通过（项目类型: {}）", project_type)
+                };
+                Ok(ToolExecutionResult::success("check_code", msg))
+            } else {
+                let combined = if stderr.is_empty() {
+                    stdout
+                } else {
+                    format!("{}\n{}", stdout, stderr)
+                };
+                let error_count = combined
+                    .lines()
+                    .filter(|l| {
+                        l.contains("error") || l.contains("ERROR") || l.contains("Error[")
+                            || l.contains("error TS")
+                    })
+                    .count();
+                let output = format!(
+                    "✗ 代码检查失败（项目类型: {}，约 {} 个错误）\n\n{}",
+                    project_type,
+                    error_count,
+                    truncate_output_smart(&combined, 30000)
+                );
+                Ok(ToolExecutionResult::success("check_code", output))
+            }
+        }
+        Err(e) => {
+            // checker 不可用（如 ruff/tsc 未安装）返回提示
+            Ok(ToolExecutionResult::success(
+                "check_code",
+                format!("⚠ 代码检查工具不可用（项目类型: {}）：{}", project_type, e),
+            ))
+        }
+    }
+}
+
+/// 执行 docker_run：在 Docker 容器中执行命令
+///
+/// 对标 Codex CLI 的沙箱执行和 OpenCode 的容器化。
+/// 将当前工作目录挂载到容器 /workspace，在隔离环境中执行命令。
+///
+/// 参数:
+///   - image (必须): Docker 镜像名（如 "python:3.12"、"node:20"）
+///   - command (必须): 容器内执行的命令
+///   - working_dir (可选): 容器工作目录，默认 /workspace
+///   - mount (可选): 是否挂载当前工作目录到 /workspace，默认 true
+///   - remove (可选): 执行后是否删除容器，默认 true
+///   - env (可选): 环境变量（键值对）
+///   - timeout (可选): 超时秒数，默认 120
+async fn execute_docker_run(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let image = get_string_arg(args, "image").map_err(|_| ToolError::InvalidArguments {
+        tool: "docker_run".to_string(),
+        message: "缺少必需参数 image".to_string(),
+    })?;
+    let command = get_string_arg(args, "command").map_err(|_| ToolError::InvalidArguments {
+        tool: "docker_run".to_string(),
+        message: "缺少必需参数 command".to_string(),
+    })?;
+
+    let container_workdir = args
+        .get("working_dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("/workspace");
+    let mount = args.get("mount").and_then(|v| v.as_bool()).unwrap_or(true);
+    let remove = args.get("remove").and_then(|v| v.as_bool()).unwrap_or(true);
+    let timeout_secs = args
+        .get("timeout")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(120);
+
+    // 检测 docker 是否可用
+    let docker_check = tokio::process::Command::new("docker")
+        .arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await;
+
+    if docker_check.is_err() || !docker_check.as_ref().map(|o| o.status.success()).unwrap_or(false)
+    {
+        return Ok(ToolExecutionResult::failure(
+            "docker_run",
+            "Docker 未安装或不可用。请先安装 Docker: https://docs.docker.com/get-docker/".to_string(),
+        ));
+    }
+
+    // 构建容器名标签（用于日志识别）
+    let container_label = format!("cncoder-{}", std::process::id());
+
+    let mut cmd = tokio::process::Command::new("docker");
+    cmd.arg("run");
+
+    if remove {
+        cmd.arg("--rm");
+    }
+
+    // 挂载工作目录
+    if mount {
+        let host_dir = &context.working_dir;
+        cmd.arg("-v").arg(format!("{}:{}", host_dir, "/workspace"));
+    }
+
+    // 设置工作目录
+    cmd.arg("-w").arg(container_workdir);
+
+    // 设置环境变量
+    if let Some(env_obj) = args.get("env").and_then(|v| v.as_object()) {
+        for (key, val) in env_obj {
+            if let Some(val_str) = val.as_str() {
+                cmd.arg("-e").arg(format!("{}={}", key, val_str));
+            }
+        }
+    }
+
+    // 容器名标签（便于追踪）
+    cmd.arg("--name").arg(&container_label);
+
+    cmd.arg(image);
+
+    // 使用 shell 执行 command，支持管道等 shell 特性
+    cmd.arg("sh").arg("-c").arg(command);
+
+    cmd.current_dir(&context.working_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    // Windows 隐藏控制台窗口
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = cmd.spawn().map_err(|e| ToolError::ExecutionFailed {
+        tool: "docker_run".to_string(),
+        message: format!("启动 docker 容器失败: {}", e),
+    })?;
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        child.wait_with_output(),
+    )
+    .await;
+
+    match result {
+        Ok(Ok(output)) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let exit_code = output.status.code().unwrap_or(-1);
+
+            if exit_code == 0 {
+                let combined = if stderr.is_empty() {
+                    stdout.into_owned()
+                } else {
+                    format!("{}\n[stderr]\n{}", stdout, stderr)
+                };
+                Ok(ToolExecutionResult::success(
+                    "docker_run",
+                    truncate_output_smart(&combined, 50000),
+                ))
+            } else {
+                let combined = format!(
+                    "容器退出码: {}\n[stdout]\n{}\n[stderr]\n{}",
+                    exit_code,
+                    stdout,
+                    stderr
+                );
+                Ok(ToolExecutionResult::failure(
+                    "docker_run",
+                    truncate_output_smart(&combined, 50000),
+                ))
+            }
+        }
+        Ok(Err(e)) => Ok(ToolExecutionResult::failure(
+            "docker_run",
+            format!("等待容器执行失败: {}", e),
+        )),
+        Err(_) => {
+            // 超时：尝试清理容器
+            let _ = tokio::process::Command::new("docker")
+                .arg("rm").arg("-f").arg(&container_label)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .await;
+            Ok(ToolExecutionResult::failure(
+                "docker_run",
+                format!("容器执行超时（{} 秒），已强制清理容器 {}", timeout_secs, container_label),
+            ))
+        }
+    }
 }
 
 /// 解析 git blame --line-porcelain 输出为结构化数据
