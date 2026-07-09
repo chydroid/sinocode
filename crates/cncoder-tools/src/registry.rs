@@ -1886,6 +1886,71 @@ impl ToolRegistry {
             })),
         )?;
 
+        // ── 文件系统工具：压缩包创建/解压 ──
+        self.register(
+            Tool::new(
+                "archive",
+                "创建或解压压缩包。支持 zip / tar / tar_gz 格式。create 模式递归压缩目录或文件，extract 模式解压到目标目录。路径安全校验防止目录穿越。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_timeout(120)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "extract"], "description": "操作类型：create=创建压缩包，extract=解压"},
+                    "path": {"type": "string", "description": "create 时为输出压缩包路径，extract 时为输入压缩包路径"},
+                    "format": {"type": "string", "enum": ["zip", "tar", "tar_gz"], "description": "压缩格式"},
+                    "source": {"type": "string", "description": "create 时被压缩的目录或文件路径（相对工作目录）"},
+                    "dest": {"type": "string", "description": "extract 时解压目标目录路径（相对工作目录）"}
+                },
+                "required": ["action", "path", "format"]
+            })),
+        )?;
+
+        // ── 文件系统工具：符号链接创建 ──
+        self.register(
+            Tool::new(
+                "symlink",
+                "创建符号链接（软链接）。跨平台支持：Unix 使用 symlink，Windows 使用 symlink_file/symlink_dir（需开发者模式或管理员权限）。支持 overwrite 选项覆盖已存在的链接。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_timeout(10)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "link_path": {"type": "string", "description": "符号链接路径（相对工作目录）"},
+                    "target_path": {"type": "string", "description": "链接指向的真实路径"},
+                    "overwrite": {"type": "boolean", "description": "是否覆盖已存在的链接，默认 false"}
+                },
+                "required": ["link_path", "target_path"]
+            })),
+        )?;
+
+        // ── 文件系统工具：文件权限查询/修改（chmod） ──
+        self.register(
+            Tool::new(
+                "file_permissions",
+                "查询或修改文件权限（chmod）。get 返回当前权限（Unix 返回八进制模式与符号表示，Windows 返回只读属性）；set 设置权限（Unix 使用八进制模式如 755，Windows 仅支持切换只读属性）。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_timeout(10)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["get", "set"], "description": "操作类型：get=查询权限，set=设置权限"},
+                    "path": {"type": "string", "description": "文件路径（相对工作目录）"},
+                    "mode": {"type": "string", "description": "set 时必填，Unix 八进制权限字符串如 755、644"}
+                },
+                "required": ["action", "path"]
+            })),
+        )?;
+
         // ── CodeGraph 工具 ──
         crate::codegraph_tools::register_codegraph_tools(self)?;
 

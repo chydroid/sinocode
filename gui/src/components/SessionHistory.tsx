@@ -13,6 +13,7 @@ import {
   FiChevronDown,
   FiChevronRight,
   FiGitBranch,
+  FiFileText,
 } from "react-icons/fi";
 import { useSessions } from "../hooks/useSessions";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -398,18 +399,23 @@ export default function SessionHistory({
   };
 
   // 导出会话
-  const handleExport = async (id: string) => {
-    const content = await exportSession(id, "json");
+  const handleExport = async (id: string, format: "json" | "markdown" = "json") => {
+    const content = await exportSession(id, format);
     if (content) {
-      const blob = new Blob([content], { type: "application/json" });
+      const mimeType = format === "markdown" ? "text/markdown" : "application/json";
+      const ext = format === "markdown" ? "md" : "json";
+      const blob = new Blob([content], { type: mimeType });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `session-${id}.json`;
+      a.download = `session-${id}.${ext}`;
       a.click();
       URL.revokeObjectURL(url);
     }
   };
+
+  // 导出格式下拉菜单状态
+  const [exportDropdownId, setExportDropdownId] = useState<string | null>(null);
 
   // 从现有会话创建分支
   const handleBranch = async (session: SessionMetadata) => {
@@ -533,16 +539,47 @@ export default function SessionHistory({
               <FiRotateCcw className="w-3 h-3" />
               恢复
             </button>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                handleExport(session.id);
-              }}
-              className="flex items-center gap-1 text-xs text-text-secondary hover:text-text transition-colors"
-            >
-              <FiDownload className="w-3 h-3" />
-              导出
-            </button>
+            <div className="relative">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExportDropdownId(exportDropdownId === session.id ? null : session.id);
+                }}
+                className="flex items-center gap-1 text-xs text-text-secondary hover:text-text transition-colors"
+              >
+                <FiDownload className="w-3 h-3" />
+                导出
+              </button>
+              {exportDropdownId === session.id && (
+                <>
+                <div className="fixed inset-0 z-[5]" onClick={(e) => { e.stopPropagation(); setExportDropdownId(null); }} />
+                <div className="absolute top-full left-0 mt-1 bg-surface border border-border rounded shadow-lg z-10 min-w-[120px]">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleExport(session.id, "json");
+                      setExportDropdownId(null);
+                    }}
+                    className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-text hover:bg-surface-hover transition-colors"
+                  >
+                    <FiFileText className="w-3 h-3" />
+                    JSON
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleExport(session.id, "markdown");
+                      setExportDropdownId(null);
+                    }}
+                    className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-text hover:bg-surface-hover transition-colors"
+                  >
+                    <FiFileText className="w-3 h-3" />
+                    Markdown
+                  </button>
+                </div>
+                </>
+              )}
+            </div>
             <button
               onClick={(e) => {
                 e.stopPropagation();
@@ -714,13 +751,23 @@ export default function SessionHistory({
             </button>
             <button
               onClick={() => {
-                handleExport(contextMenu.session.id);
+                handleExport(contextMenu.session.id, "json");
                 setContextMenu(null);
               }}
               className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-text hover:bg-surface-hover transition-colors"
             >
               <FiDownload className="w-3 h-3" />
-              导出会话
+              导出为 JSON
+            </button>
+            <button
+              onClick={() => {
+                handleExport(contextMenu.session.id, "markdown");
+                setContextMenu(null);
+              }}
+              className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-text hover:bg-surface-hover transition-colors"
+            >
+              <FiFileText className="w-3 h-3" />
+              导出为 Markdown
             </button>
             <button
               onClick={() => {

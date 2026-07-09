@@ -1758,6 +1758,9 @@ async fn match_tool_and_execute(
         "web_fetch" => execute_web_fetch(args, context).await,
         "http_request" => execute_http_request(args, context).await,
         "notebook_edit" => execute_notebook_edit(args, context).await,
+        "archive" => execute_archive(args, context).await,
+        "symlink" => execute_symlink(args, context).await,
+        "file_permissions" => execute_file_permissions(args, context).await,
         "list_ollama_models" => execute_list_ollama_models(args, context).await,
         "ask_user" => execute_ask_user(args, context).await,
         // ── 新增工具 ──
@@ -4884,6 +4887,699 @@ fn edit_mode_to_verb(edit_mode: &str) -> &'static str {
         "insert_before" => "在前方插入",
         _ => "编辑",
     }
+}
+
+/// 解析相对/绝对路径，并校验结果在 working_dir 内（防目录穿越）
+fn resolve_path_within_workdir(
+    raw: &str,
+    working_dir: &str,
+    tool: &str,
+) -> ToolResult<std::path::PathBuf> {
+    let p = if std::path::Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else {
+        std::path::Path::new(working_dir).join(raw)
+    };
+    let canonical = p.canonicalize().map_err(|e| ToolError::ExecutionFailed {
+        tool: tool.to_string(),
+        message: format!("路径不存在或无法解析 '{}': {}", raw, e),
+    })?;
+    let workdir_canonical = std::path::Path::new(working_dir)
+        .canonicalize()
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: tool.to_string(),
+            message: format!("工作目录无法解析 '{}': {}", working_dir, e),
+        })?;
+    if !canonical.starts_with(&workdir_canonical) {
+        return Err(ToolError::InvalidArguments {
+            tool: tool.to_string(),
+            message: format!("路径 '{}' 超出工作目录范围，拒绝访问", raw),
+        });
+    }
+    Ok(canonical)
+}
+
+/// 解析目标路径（不必已存在），并校验其父目录在 working_dir 内
+fn resolve_target_path_within_workdir(
+    raw: &str,
+    working_dir: &str,
+    tool: &str,
+) -> ToolResult<std::path::PathBuf> {
+    let p = if std::path::Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else {
+        std::path::Path::new(working_dir).join(raw)
+    };
+    let parent = p.parent().unwrap_or(std::path::Path::new("."));
+    let parent_canonical = parent.canonicalize().map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: tool.to_string(),
+            message: format!("目标父目录不存在 '{}': {}", parent.display(), e),
+        }
+    })?;
+    let workdir_canonical = std::path::Path::new(working_dir)
+        .canonicalize()
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: tool.to_string(),
+            message: format!("工作目录无法解析 '{}': {}", working_dir, e),
+        })?;
+    if !parent_canonical.starts_with(&workdir_canonical) {
+        return Err(ToolError::InvalidArguments {
+            tool: tool.to_string(),
+            message: format!("目标路径 '{}' 超出工作目录范围，拒绝访问", raw),
+        });
+    }
+    let file_name = p
+        .file_name()
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: tool.to_string(),
+            message: format!("目标路径 '{}' 无效", raw),
+        })?;
+    Ok(parent_canonical.join(file_name))
+}
+
+/// 执行 archive：创建或解压压缩包
+async fn execute_archive(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let action = args.get("action").and_then(|v| v.as_str()).ok_or_else(|| {
+        ToolError::InvalidArguments {
+            tool: "archive".to_string(),
+            message: "缺少必需参数 action".to_string(),
+        }
+    })?;
+    let format = args.get("format").and_then(|v| v.as_str()).ok_or_else(|| {
+        ToolError::InvalidArguments {
+            tool: "archive".to_string(),
+            message: "缺少必需参数 format".to_string(),
+        }
+    })?;
+    if !["zip", "tar", "tar_gz"].contains(&format) {
+        return Err(ToolError::InvalidArguments {
+            tool: "archive".to_string(),
+            message: format!("无效的 format '{}'，仅支持 zip/tar/tar_gz", format),
+        });
+    }
+    let path_raw = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
+        tool: "archive".to_string(),
+        message: "缺少必需参数 path".to_string(),
+    })?;
+
+    match action {
+        "create" => {
+            let source_raw = get_string_arg(args, "source").map_err(|_| {
+                ToolError::InvalidArguments {
+                    tool: "archive".to_string(),
+                    message: "create 模式需要 source 参数".to_string(),
+                }
+            })?;
+            let source =
+                resolve_path_within_workdir(source_raw, &context.working_dir, "archive")?;
+            let archive_path = resolve_target_path_within_workdir(
+                path_raw,
+                &context.working_dir,
+                "archive",
+            )?;
+            if let Some(parent) = archive_path.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                    ToolError::ExecutionFailed {
+                        tool: "archive".to_string(),
+                        message: format!("创建输出目录失败: {}", e),
+                    }
+                })?;
+            }
+
+            let count = tokio::task::spawn_blocking({
+                let source = source.clone();
+                let archive_path = archive_path.clone();
+                let format = format.to_string();
+                move || -> std::result::Result<usize, String> {
+                    match format.as_str() {
+                        "zip" => create_zip(&source, &archive_path).map_err(|e| e.to_string()),
+                        "tar" => create_tar(&source, &archive_path, false)
+                            .map_err(|e| e.to_string()),
+                        "tar_gz" => create_tar(&source, &archive_path, true)
+                            .map_err(|e| e.to_string()),
+                        _ => unreachable!(),
+                    }
+                }
+            })
+            .await
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "archive".to_string(),
+                message: format!("后台任务失败: {}", e),
+            })?
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "archive".to_string(),
+                message: e,
+            })?;
+
+            Ok(ToolExecutionResult::success(
+                "archive",
+                format!(
+                    "已创建 {} 压缩包：{}（包含 {} 个条目）",
+                    format,
+                    archive_path.display(),
+                    count
+                ),
+            ))
+        }
+        "extract" => {
+            let dest_raw = get_string_arg(args, "dest").map_err(|_| ToolError::InvalidArguments {
+                tool: "archive".to_string(),
+                message: "extract 模式需要 dest 参数".to_string(),
+            })?;
+            let archive_path =
+                resolve_path_within_workdir(path_raw, &context.working_dir, "archive")?;
+            let dest = resolve_target_path_within_workdir(dest_raw, &context.working_dir, "archive")?;
+            tokio::fs::create_dir_all(&dest).await.map_err(|e| {
+                ToolError::ExecutionFailed {
+                    tool: "archive".to_string(),
+                    message: format!("创建解压目录失败: {}", e),
+                }
+            })?;
+
+            let count = tokio::task::spawn_blocking({
+                let archive_path = archive_path.clone();
+                let dest = dest.clone();
+                let format = format.to_string();
+                move || -> std::result::Result<usize, String> {
+                    match format.as_str() {
+                        "zip" => extract_zip(&archive_path, &dest).map_err(|e| e.to_string()),
+                        "tar" => extract_tar(&archive_path, &dest, false).map_err(|e| e.to_string()),
+                        "tar_gz" => {
+                            extract_tar(&archive_path, &dest, true).map_err(|e| e.to_string())
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            })
+            .await
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "archive".to_string(),
+                message: format!("后台任务失败: {}", e),
+            })?
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "archive".to_string(),
+                message: e,
+            })?;
+
+            Ok(ToolExecutionResult::success(
+                "archive",
+                format!(
+                    "已解压 {} 压缩包：{} → {}（{} 个条目）",
+                    format,
+                    archive_path.display(),
+                    dest.display(),
+                    count
+                ),
+            ))
+        }
+        other => Err(ToolError::InvalidArguments {
+            tool: "archive".to_string(),
+            message: format!("无效的 action '{}'，仅支持 create/extract", other),
+        }),
+    }
+}
+
+/// 递归收集 source 下所有条目的相对路径
+fn collect_entries(source: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut entries = Vec::new();
+    if source.is_file() {
+        entries.push(std::path::PathBuf::new());
+        return Ok(entries);
+    }
+    fn walk(
+        base: &std::path::Path,
+        current: &std::path::Path,
+        entries: &mut Vec<std::path::PathBuf>,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(current)? {
+            let entry = entry?;
+            let path = entry.path();
+            let rel = path.strip_prefix(base).unwrap().to_path_buf();
+            if path.is_dir() {
+                entries.push(rel);
+                walk(base, &path, entries)?;
+            } else {
+                entries.push(rel);
+            }
+        }
+        Ok(())
+    }
+    walk(source, source, &mut entries)?;
+    Ok(entries)
+}
+
+/// 创建 zip 压缩包
+fn create_zip(source: &std::path::Path, output: &std::path::Path) -> std::io::Result<usize> {
+    let file = std::fs::File::create(output)?;
+    let mut writer = zip::ZipWriter::new(file);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    let entries = collect_entries(source)?;
+    let mut count = 0;
+    let base_name = source
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "root".to_string());
+
+    for rel in &entries {
+        let full_path = if rel.as_os_str().is_empty() {
+            source.to_path_buf()
+        } else {
+            source.join(rel)
+        };
+        let archive_name = if rel.as_os_str().is_empty() {
+            base_name.clone()
+        } else {
+            format!("{}/{}", base_name, rel.to_string_lossy())
+        };
+
+        if full_path.is_dir() {
+            writer.add_directory(&archive_name, options)?;
+        } else {
+            writer.start_file(&archive_name, options)?;
+            let mut f = std::fs::File::open(&full_path)?;
+            std::io::copy(&mut f, &mut writer)?;
+        }
+        count += 1;
+    }
+    writer.finish()?;
+    Ok(count)
+}
+
+/// 解压 zip 压缩包
+fn extract_zip(archive_path: &std::path::Path, dest: &std::path::Path) -> std::io::Result<usize> {
+    let file = std::fs::File::open(archive_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let mut count = 0;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        let entry_name = entry.name().to_string();
+        let out_path = dest.join(&entry_name);
+        let canonical_dest = dest.canonicalize()?;
+        let out_parent = out_path.parent().unwrap_or(dest);
+        if !out_parent.starts_with(&canonical_dest) && out_parent != dest {
+            continue;
+        }
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out_file = std::fs::File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out_file)?;
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// 创建 tar 或 tar_gz 压缩包
+fn create_tar(
+    source: &std::path::Path,
+    output: &std::path::Path,
+    gzip: bool,
+) -> std::io::Result<usize> {
+    let file = std::fs::File::create(output)?;
+    let entries = collect_entries(source)?;
+    let base_name = source
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "root".to_string());
+
+    let count = entries.len();
+    if gzip {
+        let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        builder.mode(tar::HeaderMode::Deterministic);
+        for rel in &entries {
+            let full_path = if rel.as_os_str().is_empty() {
+                source.to_path_buf()
+            } else {
+                source.join(rel)
+            };
+            let archive_name = if rel.as_os_str().is_empty() {
+                base_name.clone()
+            } else {
+                format!("{}/{}", base_name, rel.to_string_lossy())
+            };
+            if full_path.is_dir() {
+                builder.append_dir(&archive_name, &full_path)?;
+            } else {
+                builder.append_file(&archive_name, &mut std::fs::File::open(&full_path)?)?;
+            }
+        }
+        builder.finish()?;
+    } else {
+        let mut builder = tar::Builder::new(file);
+        builder.mode(tar::HeaderMode::Deterministic);
+        for rel in &entries {
+            let full_path = if rel.as_os_str().is_empty() {
+                source.to_path_buf()
+            } else {
+                source.join(rel)
+            };
+            let archive_name = if rel.as_os_str().is_empty() {
+                base_name.clone()
+            } else {
+                format!("{}/{}", base_name, rel.to_string_lossy())
+            };
+            if full_path.is_dir() {
+                builder.append_dir(&archive_name, &full_path)?;
+            } else {
+                builder.append_file(&archive_name, &mut std::fs::File::open(&full_path)?)?;
+            }
+        }
+        builder.finish()?;
+    }
+    Ok(count)
+}
+
+/// 解压 tar 或 tar_gz 压缩包
+fn extract_tar(
+    archive_path: &std::path::Path,
+    dest: &std::path::Path,
+    gzip: bool,
+) -> std::io::Result<usize> {
+    let file = std::fs::File::open(archive_path)?;
+    let mut count = 0;
+    let canonical_dest = dest.canonicalize()?;
+    if gzip {
+        let gz = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(gz);
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let entry_path = entry.path()?.into_owned();
+            let out_path = dest.join(&entry_path);
+            let out_parent = out_path.parent().unwrap_or(dest);
+            if !out_parent.starts_with(&canonical_dest) && out_parent != dest {
+                continue;
+            }
+            if entry.header().entry_type().is_dir() {
+                std::fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                entry.unpack(&out_path)?;
+            }
+            count += 1;
+        }
+    } else {
+        let mut archive = tar::Archive::new(file);
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let entry_path = entry.path()?.into_owned();
+            let out_path = dest.join(&entry_path);
+            let out_parent = out_path.parent().unwrap_or(dest);
+            if !out_parent.starts_with(&canonical_dest) && out_parent != dest {
+                continue;
+            }
+            if entry.header().entry_type().is_dir() {
+                std::fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                entry.unpack(&out_path)?;
+            }
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// 执行 symlink：创建符号链接
+async fn execute_symlink(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let link_raw = get_string_arg(args, "link_path").map_err(|_| ToolError::InvalidArguments {
+        tool: "symlink".to_string(),
+        message: "缺少必需参数 link_path".to_string(),
+    })?;
+    let target_raw =
+        get_string_arg(args, "target_path").map_err(|_| ToolError::InvalidArguments {
+            tool: "symlink".to_string(),
+            message: "缺少必需参数 target_path".to_string(),
+        })?;
+    let overwrite = args
+        .get("overwrite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let link_path =
+        resolve_target_path_within_workdir(link_raw, &context.working_dir, "symlink")?;
+    let target_path = if std::path::Path::new(target_raw).is_absolute() {
+        std::path::PathBuf::from(target_raw)
+    } else {
+        std::path::Path::new(&context.working_dir).join(target_raw)
+    };
+
+    if link_path.exists()
+        || std::fs::symlink_metadata(&link_path)
+            .map(|_| true)
+            .unwrap_or(false)
+    {
+        if overwrite {
+            let meta = std::fs::symlink_metadata(&link_path).map_err(|e| {
+                ToolError::ExecutionFailed {
+                    tool: "symlink".to_string(),
+                    message: format!("读取链接路径元数据失败: {}", e),
+                }
+            })?;
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                std::fs::remove_dir_all(&link_path).map_err(|e| {
+                    ToolError::ExecutionFailed {
+                        tool: "symlink".to_string(),
+                        message: format!("删除目录失败: {}", e),
+                    }
+                })?;
+            } else {
+                std::fs::remove_file(&link_path).map_err(|e| {
+                    ToolError::ExecutionFailed {
+                        tool: "symlink".to_string(),
+                        message: format!("删除文件失败: {}", e),
+                    }
+                })?;
+            }
+        } else {
+            return Err(ToolError::ExecutionFailed {
+                tool: "symlink".to_string(),
+                message: format!("链接路径已存在: {}（设置 overwrite=true 覆盖）", link_path.display()),
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target_path, &link_path).map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "symlink".to_string(),
+                message: format!("创建符号链接失败: {}", e),
+            }
+        })?;
+    }
+    #[cfg(windows)]
+    {
+        let target_meta = std::fs::metadata(&target_path).map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "symlink".to_string(),
+                message: format!("无法读取目标路径元数据（目标必须存在）: {}", e),
+            }
+        })?;
+        let result = if target_meta.is_dir() {
+            std::os::windows::fs::symlink_dir(&target_path, &link_path)
+        } else {
+            std::os::windows::fs::symlink_file(&target_path, &link_path)
+        };
+        result.map_err(|e| ToolError::ExecutionFailed {
+            tool: "symlink".to_string(),
+            message: format!(
+                "创建符号链接失败: {}（Windows 需要管理员权限或启用开发者模式）",
+                e
+            ),
+        })?;
+    }
+
+    Ok(ToolExecutionResult::success(
+        "symlink",
+        format!(
+            "已创建符号链接：{} → {}",
+            link_path.display(),
+            target_path.display()
+        ),
+    ))
+}
+
+/// 执行 file_permissions：查询或修改文件权限
+async fn execute_file_permissions(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let action = args.get("action").and_then(|v| v.as_str()).ok_or_else(|| {
+        ToolError::InvalidArguments {
+            tool: "file_permissions".to_string(),
+            message: "缺少必需参数 action".to_string(),
+        }
+    })?;
+    let path_raw = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
+        tool: "file_permissions".to_string(),
+        message: "缺少必需参数 path".to_string(),
+    })?;
+    let path =
+        resolve_path_within_workdir(path_raw, &context.working_dir, "file_permissions")?;
+
+    match action {
+        "get" => {
+            let meta = tokio::fs::metadata(&path).await.map_err(|e| {
+                ToolError::ExecutionFailed {
+                    tool: "file_permissions".to_string(),
+                    message: format!("读取文件元数据失败: {}", e),
+                }
+            })?;
+            let readonly = meta.permissions().readonly();
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode();
+                let octal = format!("{:04o}", mode & 0o7777);
+                let symbolic = mode_to_symbolic(mode);
+                Ok(ToolExecutionResult::success(
+                    "file_permissions",
+                    format!(
+                        "文件: {}\n权限: {} ({})\n只读: {}",
+                        path.display(),
+                        octal,
+                        symbolic,
+                        readonly
+                    ),
+                ))
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(ToolExecutionResult::success(
+                    "file_permissions",
+                    format!(
+                        "文件: {}\n只读: {}\n（Windows 不支持 Unix 权限位，仅显示只读属性）",
+                        path.display(),
+                        readonly
+                    ),
+                ))
+            }
+        }
+        "set" => {
+            let mode_str = args.get("mode").and_then(|v| v.as_str()).ok_or_else(|| {
+                ToolError::InvalidArguments {
+                    tool: "file_permissions".to_string(),
+                    message: "set 模式需要 mode 参数".to_string(),
+                }
+            })?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = u32::from_str_radix(mode_str, 8).map_err(|_| {
+                    ToolError::InvalidArguments {
+                        tool: "file_permissions".to_string(),
+                        message: format!("无效的八进制权限 '{}'", mode_str),
+                    }
+                })?;
+                let old_mode = tokio::fs::metadata(&path)
+                    .await
+                    .map_err(|e| ToolError::ExecutionFailed {
+                        tool: "file_permissions".to_string(),
+                        message: format!("读取旧权限失败: {}", e),
+                    })?
+                    .permissions()
+                    .mode();
+                tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                    .await
+                    .map_err(|e| ToolError::ExecutionFailed {
+                        tool: "file_permissions".to_string(),
+                        message: format!("设置权限失败: {}", e),
+                    })?;
+                Ok(ToolExecutionResult::success(
+                    "file_permissions",
+                    format!(
+                        "已修改权限: {} {} → {:04o}",
+                        path.display(),
+                        format!("{:04o}", old_mode & 0o7777),
+                        mode & 0o7777
+                    ),
+                ))
+            }
+            #[cfg(not(unix))]
+            {
+                let mode_val = u32::from_str_radix(mode_str, 8).map_err(|_| {
+                    ToolError::InvalidArguments {
+                        tool: "file_permissions".to_string(),
+                        message: format!("无效的八进制权限 '{}'", mode_str),
+                    }
+                })?;
+                let has_write = (mode_val & 0o200) != 0;
+                let meta = tokio::fs::metadata(&path).await.map_err(|e| {
+                    ToolError::ExecutionFailed {
+                        tool: "file_permissions".to_string(),
+                        message: format!("读取文件元数据失败: {}", e),
+                    }
+                })?;
+                let old_readonly = meta.permissions().readonly();
+                let mut perms = meta.permissions();
+                perms.set_readonly(!has_write);
+                tokio::fs::set_permissions(&path, perms)
+                    .await
+                    .map_err(|e| ToolError::ExecutionFailed {
+                        tool: "file_permissions".to_string(),
+                        message: format!("设置权限失败: {}", e),
+                    })?;
+                Ok(ToolExecutionResult::success(
+                    "file_permissions",
+                    format!(
+                        "已修改权限（Windows 仅映射只读属性）: {} 只读 {} → {}（mode={:04o}）",
+                        path.display(),
+                        old_readonly,
+                        !has_write,
+                        mode_val & 0o7777
+                    ),
+                ))
+            }
+        }
+        other => Err(ToolError::InvalidArguments {
+            tool: "file_permissions".to_string(),
+            message: format!("无效的 action '{}'，仅支持 get/set", other),
+        }),
+    }
+}
+
+/// Unix 权限位转换为符号表示（如 rwxr-xr-x）
+#[cfg(unix)]
+fn mode_to_symbolic(mode: u32) -> String {
+    let mut s = String::with_capacity(9);
+    let bits = [
+        (0o400, 'r'),
+        (0o200, 'w'),
+        (0o100, 'x'),
+        (0o040, 'r'),
+        (0o020, 'w'),
+        (0o010, 'x'),
+        (0o004, 'r'),
+        (0o002, 'w'),
+        (0o001, 'x'),
+    ];
+    for (bit, ch) in bits.iter() {
+        s.push(if (mode & bit) != 0 { *ch } else { '-' });
+    }
+    s
 }
 
 /// 执行 list_ollama_models：探测本地 Ollama 服务并列出已安装模型
@@ -11356,5 +12052,274 @@ mod tests {
 
         let result = execute_notebook_edit(&args, &context).await;
         assert!(result.is_err(), "超出范围的 index 应返回错误");
+    }
+
+    // ── archive 工具测试 ──
+
+    #[tokio::test]
+    async fn test_archive_create_and_extract_zip() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src = temp_dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "hello").unwrap();
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("sub").join("b.txt"), "world").unwrap();
+
+        let zip_path = temp_dir.path().join("out.zip");
+        let context = test_context(temp_dir.path());
+
+        let args = serde_json::json!({
+            "action": "create",
+            "path": "out.zip",
+            "format": "zip",
+            "source": "src"
+        });
+        let result = execute_archive(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("已创建"), "创建 zip 应成功: {}", content);
+        assert!(zip_path.exists(), "zip 文件应存在");
+
+        let dest = temp_dir.path().join("extracted");
+        let args = serde_json::json!({
+            "action": "extract",
+            "path": "out.zip",
+            "format": "zip",
+            "dest": "extracted"
+        });
+        let result = execute_archive(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("已解压"), "解压 zip 应成功: {}", content);
+        assert!(dest.exists(), "解压目录应存在");
+    }
+
+    #[tokio::test]
+    async fn test_archive_create_tar_gz() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src = temp_dir.path().join("data");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("file.txt"), "content").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "action": "create",
+            "path": "out.tar.gz",
+            "format": "tar_gz",
+            "source": "data"
+        });
+        let result = execute_archive(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("已创建"), "创建 tar.gz 应成功: {}", content);
+        assert!(temp_dir.path().join("out.tar.gz").exists(), "tar.gz 文件应存在");
+    }
+
+    #[tokio::test]
+    async fn test_archive_invalid_format() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "action": "create",
+            "path": "out.rar",
+            "format": "rar",
+            "source": "."
+        });
+        let result = execute_archive(&args, &context).await;
+        assert!(result.is_err(), "不支持的格式应返回错误");
+    }
+
+    #[tokio::test]
+    async fn test_archive_missing_source() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "action": "create",
+            "path": "out.zip",
+            "format": "zip"
+        });
+        let result = execute_archive(&args, &context).await;
+        assert!(result.is_err(), "create 模式缺少 source 应返回错误");
+    }
+
+    #[tokio::test]
+    async fn test_archive_path_traversal_blocked() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "action": "extract",
+            "path": "nonexistent.zip",
+            "format": "zip",
+            "dest": "../escape"
+        });
+        let result = execute_archive(&args, &context).await;
+        assert!(result.is_err(), "路径穿越应被阻止");
+    }
+
+    // ── file_permissions 工具测试 ──
+
+    #[tokio::test]
+    async fn test_file_permissions_get() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("test.txt");
+        std::fs::write(&file_path, "content").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "action": "get",
+            "path": "test.txt"
+        });
+        let result = execute_file_permissions(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(
+            content.contains("只读"),
+            "get 应返回权限信息: {}",
+            content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_permissions_get_nonexistent() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "action": "get",
+            "path": "nonexistent.txt"
+        });
+        let result = execute_file_permissions(&args, &context).await;
+        assert!(result.is_err(), "查询不存在的文件应返回错误");
+    }
+
+    #[tokio::test]
+    async fn test_file_permissions_set_missing_mode() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("test.txt");
+        std::fs::write(&file_path, "content").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "action": "set",
+            "path": "test.txt"
+        });
+        let result = execute_file_permissions(&args, &context).await;
+        assert!(result.is_err(), "set 缺少 mode 应返回错误");
+    }
+
+    #[tokio::test]
+    async fn test_file_permissions_set_invalid_mode() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("test.txt");
+        std::fs::write(&file_path, "content").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "action": "set",
+            "path": "test.txt",
+            "mode": "not_octal"
+        });
+        let result = execute_file_permissions(&args, &context).await;
+        assert!(result.is_err(), "无效的八进制 mode 应返回错误");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_file_permissions_set_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("perm.txt");
+        std::fs::write(&file_path, "content").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "action": "set",
+            "path": "perm.txt",
+            "mode": "600"
+        });
+        let result = execute_file_permissions(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("600"), "set 应成功: {}", content);
+
+        let mode = std::fs::metadata(&file_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "权限应为 600");
+    }
+
+    // ── symlink 工具测试 ──
+
+    #[tokio::test]
+    async fn test_symlink_missing_link_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "target_path": "target.txt"
+        });
+        let result = execute_symlink(&args, &context).await;
+        assert!(result.is_err(), "缺少 link_path 应返回错误");
+    }
+
+    #[tokio::test]
+    async fn test_symlink_missing_target_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "link_path": "link.txt"
+        });
+        let result = execute_symlink(&args, &context).await;
+        assert!(result.is_err(), "缺少 target_path 应返回错误");
+    }
+
+    #[tokio::test]
+    async fn test_symlink_already_exists_no_overwrite() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let link_path = temp_dir.path().join("link.txt");
+        std::fs::write(&link_path, "existing").unwrap();
+        let target_path = temp_dir.path().join("target.txt");
+        std::fs::write(&target_path, "target").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "link_path": "link.txt",
+            "target_path": "target.txt",
+            "overwrite": false
+        });
+        let result = execute_symlink(&args, &context).await;
+        assert!(result.is_err(), "已存在且无 overwrite 应返回错误");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_symlink_create_unix() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target_path = temp_dir.path().join("target.txt");
+        std::fs::write(&target_path, "content").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "link_path": "link.txt",
+            "target_path": "target.txt"
+        });
+        let result = execute_symlink(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("已创建符号链接"), "创建符号链接应成功: {}", content);
+        assert!(std::fs::symlink_metadata(temp_dir.path().join("link.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_symlink_overwrite_unix() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target_path = temp_dir.path().join("target.txt");
+        std::fs::write(&target_path, "content").unwrap();
+        let link_path = temp_dir.path().join("link.txt");
+        std::fs::write(&link_path, "old").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "link_path": "link.txt",
+            "target_path": "target.txt",
+            "overwrite": true
+        });
+        let result = execute_symlink(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("已创建符号链接"), "overwrite 创建应成功: {}", content);
     }
 }

@@ -3,7 +3,7 @@ import Editor, { DiffEditor, OnMount, Monaco } from "@monaco-editor/react";
 import type { editor } from "monaco-editor";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo } from "react-icons/fi";
+import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo, FiChevronRight } from "react-icons/fi";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { useInlineCompletion } from "../hooks/useInlineCompletion";
@@ -92,6 +92,30 @@ export default function EditorPanel() {
   const { requestCompletionDirect, dismissCompletion } =
     useInlineCompletion();
   const { isDark, isHighContrast } = useTheme();
+  // 编辑器字号状态（支持 Ctrl+= / Ctrl+- / Ctrl+0 缩放）
+  const [fontSize, setFontSize] = useState(14);
+  // 光标位置（用于面包屑栏显示）
+  const [cursorPosition, setCursorPosition] = useState<{ line: number; column: number }>({ line: 1, column: 1 });
+
+  // 字号缩放快捷键
+  const handleZoomKeyDown = useCallback((e: KeyboardEvent) => {
+    if (!e.ctrlKey) return;
+    if (e.key === "=" || e.key === "+") {
+      e.preventDefault();
+      setFontSize((s) => Math.min(32, s + 1));
+    } else if (e.key === "-") {
+      e.preventDefault();
+      setFontSize((s) => Math.max(8, s - 1));
+    } else if (e.key === "0") {
+      e.preventDefault();
+      setFontSize(14);
+    }
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener("keydown", handleZoomKeyDown);
+    return () => window.removeEventListener("keydown", handleZoomKeyDown);
+  }, [handleZoomKeyDown]);
 
   // 同步 tabsRef 和 activeTabRef
   useEffect(() => {
@@ -481,6 +505,14 @@ export default function EditorPanel() {
         "!suggestWidgetVisible"
       );
 
+      // 跟踪光标位置（用于面包屑栏显示）
+      editor.onDidChangeCursorPosition((e) => {
+        setCursorPosition({
+          line: e.position.lineNumber,
+          column: e.position.column,
+        });
+      });
+
       // 为当前语言注册补全 Provider
       const currentTab = tabsRef.current.find((t) => t.path === activeTabRef.current);
       if (currentTab) {
@@ -571,6 +603,60 @@ export default function EditorPanel() {
         </div>
       )}
 
+      {/* 面包屑导航栏 + 字号控制 */}
+      {currentTab && (
+        <div className="flex items-center px-3 py-1 bg-surface-secondary border-b border-border text-xs text-text-secondary overflow-x-auto">
+          <div className="flex items-center gap-0.5 flex-1 min-w-0 overflow-hidden">
+            {currentTab.path.split(/[/\\]/).map((segment, idx, arr) => (
+              <span key={idx} className="flex items-center gap-0.5 whitespace-nowrap">
+                {idx > 0 && <FiChevronRight className="w-3 h-3 text-text-tertiary flex-shrink-0" />}
+                <span
+                  className={idx === arr.length - 1 ? "text-text font-medium" : "text-text-tertiary hover:text-text cursor-pointer"}
+                  onClick={() => {
+                    if (idx < arr.length - 1) {
+                      const folderPath = arr.slice(0, idx + 1).join("/");
+                      window.dispatchEvent(new CustomEvent("open-folder", { detail: folderPath }));
+                    }
+                  }}
+                >
+                  {segment}
+                </span>
+              </span>
+            ))}
+            <span className="ml-2 text-text-tertiary whitespace-nowrap">
+              : {cursorPosition.line} : {cursorPosition.column}
+            </span>
+          </div>
+          {/* 字号控制 */}
+          <div className="flex items-center gap-1 ml-2 flex-shrink-0">
+            <button
+              onClick={() => setFontSize((s) => Math.max(8, s - 1))}
+              className="px-1.5 py-0.5 text-text-tertiary hover:text-text hover:bg-surface-hover rounded"
+              title="缩小字体 (Ctrl+-)"
+              aria-label="缩小字体"
+            >
+              <span className="text-sm font-bold">A−</span>
+            </button>
+            <button
+              onClick={() => setFontSize(14)}
+              className="px-1.5 py-0.5 text-text-tertiary hover:text-text hover:bg-surface-hover rounded min-w-[32px] text-center"
+              title="重置字体 (Ctrl+0)"
+              aria-label="重置字体"
+            >
+              {fontSize}px
+            </button>
+            <button
+              onClick={() => setFontSize((s) => Math.min(32, s + 1))}
+              className="px-1.5 py-0.5 text-text-tertiary hover:text-text hover:bg-surface-hover rounded"
+              title="放大字体 (Ctrl+=)"
+              aria-label="放大字体"
+            >
+              <span className="text-sm font-bold">A+</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 编辑器 */}
       <div className="flex-1">
         {currentTab ? (
@@ -586,7 +672,7 @@ export default function EditorPanel() {
                 // （DiffEditor 未绑定 onChange，编辑不会回写到 tab.content）
                 readOnly: true,
                 renderSideBySide: true,
-                fontSize: 14,
+                fontSize,
                 fontFamily: '"JetBrains Mono", "Fira Code", monospace',
                 minimap: { enabled: true },
                 scrollBeyondLastLine: false,
@@ -607,7 +693,7 @@ export default function EditorPanel() {
             onMount={handleEditorMount}
             theme={monacoTheme}
             options={{
-              fontSize: 14,
+              fontSize,
               fontFamily: '"JetBrains Mono", "Fira Code", monospace',
               minimap: { enabled: true },
               scrollBeyondLastLine: false,
