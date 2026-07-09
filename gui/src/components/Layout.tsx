@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { FiTerminal, FiAlertCircle } from "react-icons/fi";
 import FileTree from "./FileTree";
 import Editor from "./Editor";
 import ChatPanel from "./ChatPanel";
@@ -16,6 +17,8 @@ import { DiffViewer } from "./DiffViewer";
 import MemoryPanel from "./MemoryPanel";
 import TaskTreeView from "./TaskTreeView";
 import GitPanel from "./GitPanel";
+import ProblemsPanel, { type DiagnosticItem } from "./ProblemsPanel";
+import SymbolSearch from "./SymbolSearch";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { useAgent } from "../hooks/useAgent";
 import { useI18n } from "../i18n";
@@ -43,11 +46,17 @@ export default function Layout() {
   const [dashboardVisible, setDashboardVisible] = useState(false);
   // Diff 查看器可见状态（替换编辑器区域，类似仪表盘）
   const [diffViewerVisible, setDiffViewerVisible] = useState(false);
-  // 终端面板状态
-  const [terminalOpen, setTerminalOpen] = useState(false);
+  // 底部面板状态（终端 / 问题）
+  const [bottomPanel, setBottomPanel] = useState<"terminal" | "problems" | null>(null);
   const [terminalHeight, setTerminalHeight] = useState(TERMINAL_DEFAULT_HEIGHT);
   // 文件搜索面板状态
   const [showSearchPanel, setShowSearchPanel] = useState(false);
+  // 搜索面板初始模式
+  const [searchInitialMode, setSearchInitialMode] = useState<"files" | "content" | "replace">("files");
+  // 符号搜索（Ctrl+T）
+  const [showSymbolSearch, setShowSymbolSearch] = useState(false);
+  // 诊断列表（从 Editor 通过事件接收）
+  const [diagnostics, setDiagnostics] = useState<DiagnosticItem[]>([]);
   // 设置面板状态
   const [settingsOpen, setSettingsOpen] = useState(false);
   // 命令面板状态
@@ -101,6 +110,16 @@ export default function Layout() {
   }, [config?.default_provider]);
 
   const displayModelName = agentModelName || config?.default_model || config?.model || "";
+
+  // 监听诊断更新事件（从 Editor 组件发出）
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const diags = (e as CustomEvent).detail as DiagnosticItem[];
+      setDiagnostics(diags);
+    };
+    window.addEventListener("diagnostics-updated", handler);
+    return () => window.removeEventListener("diagnostics-updated", handler);
+  }, []);
 
   // 拖拽调整宽度
   const dragging = useRef<"fileTree" | "chatPanel" | "terminal" | null>(null);
@@ -189,7 +208,7 @@ export default function Layout() {
 
   // 切换终端
   const handleToggleTerminal = useCallback(() => {
-    setTerminalOpen((prev) => !prev);
+    setBottomPanel((prev) => (prev === "terminal" ? null : "terminal"));
   }, []);
 
   // 全局快捷键
@@ -219,11 +238,24 @@ export default function Layout() {
       // Ctrl+P - 文件搜索
       if (e.ctrlKey && e.key === "p" && !e.shiftKey) {
         e.preventDefault();
+        setSearchInitialMode("files");
         setShowSearchPanel(true);
       }
       // Ctrl+Shift+F - 内容搜索
       if (e.ctrlKey && e.shiftKey && (e.key === "F" || e.key === "f")) {
         e.preventDefault();
+        setSearchInitialMode("content");
+        setShowSearchPanel(true);
+      }
+      // Ctrl+T - 工作区符号搜索
+      if (e.ctrlKey && e.key === "t" && !e.shiftKey) {
+        e.preventDefault();
+        setShowSymbolSearch(true);
+      }
+      // Ctrl+H - 在文件中替换
+      if (e.ctrlKey && e.key === "h" && !e.shiftKey) {
+        e.preventDefault();
+        setSearchInitialMode("replace");
         setShowSearchPanel(true);
       }
       // Ctrl+B - 切换文件树
@@ -234,7 +266,7 @@ export default function Layout() {
       // Ctrl+` - 切换终端
       if (e.ctrlKey && e.key === "`") {
         e.preventDefault();
-        setTerminalOpen((prev) => !prev);
+        setBottomPanel((prev) => (prev === "terminal" ? null : "terminal"));
       }
       // Ctrl+Shift+G - 切换 Git 面板
       if (e.ctrlKey && e.shiftKey && (e.key === "g" || e.key === "G")) {
@@ -259,6 +291,12 @@ export default function Layout() {
   // 打开文件（通过事件分发到 Editor 组件）
   const handleOpenFile = useCallback((path: string) => {
     window.dispatchEvent(new CustomEvent("open-file", { detail: path }));
+  }, []);
+
+  // 跳转到文件:行:列（从 ProblemsPanel 点击诊断条目）
+  const handleJumpTo = useCallback((filePath: string, line: number, _column: number) => {
+    window.dispatchEvent(new CustomEvent("open-file", { detail: filePath }));
+    setTimeout(() => window.dispatchEvent(new CustomEvent("goto-line", { detail: { path: filePath, line } })), 200);
   }, []);
 
   // 监听拖放文件事件（Tauri 2.x drag-drop）
@@ -294,14 +332,28 @@ export default function Layout() {
         label: t("cmd.palette.open_file"),
         shortcut: "Ctrl+P",
         group: t("cmd.palette.group.file"),
-        action: () => setShowSearchPanel(true),
+        action: () => { setSearchInitialMode("files"); setShowSearchPanel(true); },
       },
       {
         id: "search-content",
         label: t("cmd.palette.search_content"),
         shortcut: "Ctrl+Shift+F",
         group: t("cmd.palette.group.file"),
-        action: () => setShowSearchPanel(true),
+        action: () => { setSearchInitialMode("content"); setShowSearchPanel(true); },
+      },
+      {
+        id: "symbol-search",
+        label: "转到符号...",
+        shortcut: "Ctrl+T",
+        group: t("cmd.palette.group.file"),
+        action: () => setShowSymbolSearch(true),
+      },
+      {
+        id: "replace-in-files",
+        label: "在文件中替换...",
+        shortcut: "Ctrl+H",
+        group: t("cmd.palette.group.file"),
+        action: () => { setSearchInitialMode("replace"); setShowSearchPanel(true); },
       },
       // 视图
       {
@@ -316,7 +368,13 @@ export default function Layout() {
         label: t("cmd.palette.toggle_terminal"),
         shortcut: "Ctrl+`",
         group: t("cmd.palette.group.view"),
-        action: () => setTerminalOpen((prev) => !prev),
+        action: () => setBottomPanel((prev) => (prev === "terminal" ? null : "terminal")),
+      },
+      {
+        id: "toggle-problems",
+        label: "切换问题面板",
+        group: t("cmd.palette.group.view"),
+        action: () => setBottomPanel((prev) => (prev === "problems" ? null : "problems")),
       },
       {
         id: "toggle-chat",
@@ -443,7 +501,7 @@ export default function Layout() {
         gitPanelActive={!rightPanelCollapsed && rightPanel === "git"}
         diffViewerActive={diffViewerVisible}
         dashboardVisible={dashboardVisible}
-        terminalOpen={terminalOpen}
+        terminalOpen={bottomPanel === "terminal"}
       />
 
       {/* 主体区域 */}
@@ -477,19 +535,60 @@ export default function Layout() {
             )}
           </div>
 
-          {/* 底部终端面板 */}
-          {terminalOpen && !dashboardVisible && !diffViewerVisible && (
+          {/* 底部面板（终端 / 问题） */}
+          {bottomPanel !== null && !dashboardVisible && !diffViewerVisible && (
             <>
-              {/* 终端拖拽分隔条 */}
+              {/* 拖拽分隔条 */}
               <div
                 className="h-1.5 cursor-row-resize bg-transparent hover:bg-accent/30 transition-colors flex-shrink-0"
                 onMouseDown={(e) => handleMouseDown("terminal", e)}
               />
               <div
                 style={{ height: terminalHeight }}
-                className="flex-shrink-0 overflow-hidden transition-all duration-200"
+                className="flex-shrink-0 overflow-hidden flex flex-col transition-all duration-200"
               >
-                <Terminal onClose={() => setTerminalOpen(false)} />
+                {/* 标签切换 */}
+                <div className="flex items-center border-b border-border bg-surface-secondary flex-shrink-0">
+                  <button
+                    onClick={() => setBottomPanel("terminal")}
+                    className={`flex items-center gap-1 px-3 py-1 text-xs transition-colors ${
+                      bottomPanel === "terminal"
+                        ? "bg-surface text-accent border-b-2 border-b-accent"
+                        : "text-text-secondary hover:bg-surface-hover"
+                    }`}
+                  >
+                    <FiTerminal className="w-3 h-3" />
+                    终端
+                  </button>
+                  <button
+                    onClick={() => setBottomPanel("problems")}
+                    className={`flex items-center gap-1 px-3 py-1 text-xs transition-colors ${
+                      bottomPanel === "problems"
+                        ? "bg-surface text-accent border-b-2 border-b-accent"
+                        : "text-text-secondary hover:bg-surface-hover"
+                    }`}
+                  >
+                    <FiAlertCircle className="w-3 h-3" />
+                    问题
+                    {diagnostics.length > 0 && (
+                      <span className="ml-1 px-1 py-0.5 text-[10px] bg-error/20 text-error rounded">
+                        {diagnostics.length}
+                      </span>
+                    )}
+                  </button>
+                </div>
+                {/* 面板内容 */}
+                <div className="flex-1 overflow-hidden">
+                  {bottomPanel === "terminal" ? (
+                    <Terminal onClose={() => setBottomPanel(null)} />
+                  ) : (
+                    <ProblemsPanel
+                      diagnostics={diagnostics}
+                      onJumpTo={handleJumpTo}
+                      onClose={() => setBottomPanel(null)}
+                    />
+                  )}
+                </div>
               </div>
             </>
           )}
@@ -522,7 +621,7 @@ export default function Layout() {
         contextUsage={contextUsage}
         currentIteration={currentIteration}
         maxIterations={maxIterations}
-        terminalOpen={terminalOpen}
+        terminalOpen={bottomPanel === "terminal"}
         onToggleTerminal={handleToggleTerminal}
         planMode={config?.plan_mode ?? false}
       />
@@ -530,9 +629,21 @@ export default function Layout() {
       {/* 文件搜索面板 */}
       <SearchPanel
         isOpen={showSearchPanel}
+        initialMode={searchInitialMode}
         onClose={() => setShowSearchPanel(false)}
         onOpenFile={handleOpenFile}
         projectRoot={config?.project_root || ""}
+      />
+
+      {/* 工作区符号搜索 (Ctrl+T) */}
+      <SymbolSearch
+        isOpen={showSymbolSearch}
+        onClose={() => setShowSymbolSearch(false)}
+        onOpenFile={(path, line) => {
+          handleOpenFile(path);
+          setTimeout(() => window.dispatchEvent(new CustomEvent("goto-line", { detail: { path, line } })), 200);
+        }}
+        workingDir={config?.project_root || ""}
       />
 
       {/* 设置面板 */}

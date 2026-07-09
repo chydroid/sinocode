@@ -168,6 +168,11 @@ export default function Settings({ onClose }: SettingsProps) {
   const [savedKey, setSavedKey] = useState<SettingKey | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("model");
 
+  // 编辑器：保存时自动格式化（纯前端 localStorage，不走后端 config）
+  const [autoFormat, setAutoFormat] = useState(
+    () => typeof localStorage !== "undefined" && localStorage.getItem("cncoder:autoFormat") === "true"
+  );
+
   // Derived state for output_style parsing
   const [outputStyleDropdown, setOutputStyleDropdown] = useState("Default");
   const [customInstructionsText, setCustomInstructionsText] = useState("");
@@ -1156,6 +1161,19 @@ export default function Settings({ onClose }: SettingsProps) {
                   </option>
                 ))}
               </select>
+            </SettingField>
+
+            <SettingField
+              label="保存时自动格式化"
+              description="Ctrl+S 保存文件时自动运行对应 formatter（rustfmt/prettier/black/gofmt）"
+            >
+              <ToggleSwitch
+                checked={autoFormat}
+                onChange={(v) => {
+                  setAutoFormat(v);
+                  localStorage.setItem("cncoder:autoFormat", String(v));
+                }}
+              />
             </SettingField>
           </div>
         );

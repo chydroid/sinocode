@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-cli"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "chrono",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-codegraph"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-core"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-gui"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "chrono",
  "cncoder-codegraph",
@@ -713,6 +713,8 @@ dependencies = [
  "dirs 5.0.1",
  "encoding_rs",
  "futures",
+ "glob",
+ "regex",
  "serde",
  "serde_json",
  "tauri",
@@ -726,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-models"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -744,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-plugins"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -765,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-sandbox"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -785,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-server"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "axum",
@@ -811,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-tools"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "async-trait",

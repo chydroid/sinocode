@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import Editor, { DiffEditor, OnMount, Monaco } from "@monaco-editor/react";
-import type { editor } from "monaco-editor";
+import type { editor, IRange } from "monaco-editor";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo, FiChevronRight } from "react-icons/fi";
@@ -9,6 +9,9 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { useInlineCompletion } from "../hooks/useInlineCompletion";
 import { useTheme } from "../hooks/useTheme";
 import { accessibleClick } from "../utils/a11y";
+import { InlineEditInput, InlineEditDiff } from "./InlineEditInput";
+import ReferencesWidget, { type ReferenceItem } from "./ReferencesWidget";
+import type { DiagnosticItem } from "./ProblemsPanel";
 
 // 打开的标签页
 interface Tab {
@@ -96,6 +99,23 @@ export default function EditorPanel() {
   const [fontSize, setFontSize] = useState(14);
   // 光标位置（用于面包屑栏显示）
   const [cursorPosition, setCursorPosition] = useState<{ line: number; column: number }>({ line: 1, column: 1 });
+  // Ctrl+K 内联编辑状态
+  const [inlineEdit, setInlineEdit] = useState<{
+    mode: "idle" | "input" | "diff";
+    position: { top: number; left: number };
+    loading: boolean;
+    originalText: string;
+    modifiedText: string;
+    range: IRange | null;
+  }>({ mode: "idle", position: { top: 0, left: 0 }, loading: false, originalText: "", modifiedText: "", range: null });
+  // Shift+F12 引用列表状态
+  const [refsWidget, setRefsWidget] = useState<{
+    open: boolean;
+    position: { top: number; left: number };
+    references: ReferenceItem[];
+  }>({ open: false, position: { top: 0, left: 0 }, references: [] });
+  // 诊断列表（保存后更新，同时通过事件发送给 Layout 的 ProblemsPanel）
+  const [, setDiagnostics] = useState<DiagnosticItem[]>([]);
 
   // 字号缩放快捷键
   const handleZoomKeyDown = useCallback((e: KeyboardEvent) => {
@@ -387,23 +407,100 @@ export default function EditorPanel() {
     [activeTab]
   );
 
-  // 保存文件
+  // 保存文件（含可选自动格式化 + 诊断）
   const handleSave = useCallback(async () => {
     if (!activeTabRef.current) return;
     const currentTab = tabsRef.current.find((t) => t.path === activeTabRef.current);
     if (!currentTab) return;
     try {
       await invoke("write_file", { path: currentTab.path, content: currentTab.content });
-      // 更新 originalContent 标记为已保存
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.path === activeTabRef.current ? { ...t, originalContent: t.content } : t
-        )
-      );
-      toast("success", "文件已保存");
+
+      // 自动格式化（如果启用）
+      const autoFormat = localStorage.getItem("cncoder:autoFormat") === "true";
+      if (autoFormat) {
+        try {
+          const formatted = await invoke<string | null>("format_file", { path: currentTab.path });
+          if (formatted && formatted !== currentTab.content) {
+            const fmtPath = currentTab.path;
+            setTabs(prev => prev.map(t => t.path === fmtPath ? { ...t, content: formatted, originalContent: formatted } : t));
+            await invoke("write_file", { path: fmtPath, content: formatted });
+            toast("success", "已保存并格式化");
+          } else {
+            setTabs(prev => prev.map(t => t.path === activeTabRef.current ? { ...t, originalContent: t.content } : t));
+            toast("success", "文件已保存");
+          }
+        } catch (fmtErr) {
+          setTabs(prev => prev.map(t => t.path === activeTabRef.current ? { ...t, originalContent: t.content } : t));
+          toast("warning", `格式化失败: ${fmtErr}（文件已保存）`);
+        }
+      } else {
+        setTabs(prev => prev.map(t => t.path === activeTabRef.current ? { ...t, originalContent: t.content } : t));
+        toast("success", "文件已保存");
+      }
+
+      // 运行诊断
+      try {
+        const diags = await invoke<DiagnosticItem[]>("lint_file", { path: currentTab.path });
+        const diagsWithPath = diags.map(d => ({ ...d, filePath: currentTab.path }));
+        setDiagnostics(diagsWithPath);
+        const model = editorRef.current?.getModel();
+        const monacoInst = monacoRef.current;
+        if (model && monacoInst) {
+          monacoInst.editor.setModelMarkers(model, "cncoder", diags.map(d => ({
+            severity: d.severity === "error" ? monacoInst.MarkerSeverity.Error : d.severity === "warning" ? monacoInst.MarkerSeverity.Warning : monacoInst.MarkerSeverity.Info,
+            message: d.message + (d.code ? ` [${d.code}]` : ""),
+            startLineNumber: d.line,
+            startColumn: d.column,
+            endLineNumber: d.endLine,
+            endColumn: d.endColumn,
+          })));
+        }
+        window.dispatchEvent(new CustomEvent("diagnostics-updated", { detail: diagsWithPath }));
+      } catch {
+        // 诊断失败静默处理
+      }
     } catch (err) {
       toast("error", `保存文件失败: ${err}`);
     }
+  }, []);
+
+  // Ctrl+K 内联编辑提交
+  const handleInlineEditSubmit = useCallback(async (instruction: string) => {
+    const currentTab = tabsRef.current.find((t) => t.path === activeTabRef.current);
+    if (!currentTab || !inlineEdit.range) return;
+    setInlineEdit(prev => ({ ...prev, loading: true }));
+    try {
+      const result = await invoke<string>("inline_edit", {
+        request: {
+          file_path: currentTab.path,
+          selected_text: inlineEdit.originalText,
+          instruction,
+          language: currentTab.language,
+        }
+      });
+      setInlineEdit(prev => ({ ...prev, mode: "diff", loading: false, modifiedText: result }));
+    } catch (e) {
+      toast("error", `内联编辑失败: ${e}`);
+      setInlineEdit(prev => ({ ...prev, loading: false }));
+    }
+  }, [inlineEdit.range, inlineEdit.originalText]);
+
+  // Ctrl+K 接受修改
+  const handleInlineEditAccept = useCallback(() => {
+    const ed = editorRef.current;
+    if (ed && inlineEdit.range) {
+      ed.executeEdits("inline-edit", [{
+        range: inlineEdit.range,
+        text: inlineEdit.modifiedText,
+        forceMoveMarkers: true,
+      }]);
+    }
+    setInlineEdit({ mode: "idle", position: { top: 0, left: 0 }, loading: false, originalText: "", modifiedText: "", range: null });
+  }, [inlineEdit.range, inlineEdit.modifiedText]);
+
+  // Ctrl+K 拒绝修改
+  const handleInlineEditReject = useCallback(() => {
+    setInlineEdit({ mode: "idle", position: { top: 0, left: 0 }, loading: false, originalText: "", modifiedText: "", range: null });
   }, []);
 
   // Ctrl+S 保存快捷键
@@ -505,6 +602,63 @@ export default function EditorPanel() {
         "!suggestWidgetVisible"
       );
 
+      // Ctrl+K — 内联 AI 编辑
+      editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.KeyK, () => {
+        const selection = editor.getSelection();
+        if (!selection || selection.isEmpty()) {
+          toast("warning", "请先选中要编辑的代码");
+          return;
+        }
+        const model = editor.getModel();
+        if (!model) return;
+        const selectedText = model.getValueInRange(selection);
+        const top = editor.getTopForLineNumber(selection.startLineNumber) + 60;
+        const left = editor.getLayoutInfo().contentLeft + 20;
+        setInlineEdit({ mode: "input", position: { top, left }, loading: false, originalText: selectedText, modifiedText: "", range: selection });
+      });
+
+      // F12 — 跳转定义（CodeGraph）
+      editor.addCommand(monacoInstance.KeyCode.F12, async () => {
+        const position = editor.getPosition();
+        const model = editor.getModel();
+        if (!position || !model) return;
+        const word = model.getWordAtPosition(position);
+        if (!word?.word) { toast("warning", "未找到符号"); return; }
+        try {
+          const result = await invoke<{ name: string; filePath: string; line: number; column: number; kind: string } | null>(
+            "codegraph_find_definition", { symbol: word.word }
+          );
+          if (result) {
+            window.dispatchEvent(new CustomEvent("open-file", { detail: result.filePath }));
+            setTimeout(() => {
+              const ed = editorRef.current;
+              if (ed) ed.revealLineInCenter(result.line);
+            }, 200);
+          } else {
+            toast("info", "未找到定义");
+          }
+        } catch (e) {
+          toast("error", String(e));
+        }
+      });
+
+      // Shift+F12 — 查找引用（CodeGraph）
+      editor.addCommand(monacoInstance.KeyMod.Shift | monacoInstance.KeyCode.F12, async () => {
+        const position = editor.getPosition();
+        const model = editor.getModel();
+        if (!position || !model) return;
+        const word = model.getWordAtPosition(position);
+        if (!word?.word) { toast("warning", "未找到符号"); return; }
+        try {
+          const refs = await invoke<ReferenceItem[]>("codegraph_find_references", { symbol: word.word });
+          const top = editor.getTopForLineNumber(position.lineNumber) + 40;
+          const left = editor.getLayoutInfo().contentLeft + 40;
+          setRefsWidget({ open: true, position: { top, left }, references: refs });
+        } catch (e) {
+          toast("error", String(e));
+        }
+      });
+
       // 跟踪光标位置（用于面包屑栏显示）
       editor.onDidChangeCursorPosition((e) => {
         setCursorPosition({
@@ -521,6 +675,21 @@ export default function EditorPanel() {
     },
     [registerInlineCompletionProvider, dismissCompletion]
   );
+
+  // 监听 goto-line 事件（从 SymbolSearch / ReferencesWidget 跳转）
+  useEffect(() => {
+    const handleGotoLine = (e: Event) => {
+      const { path, line } = (e as CustomEvent).detail as { path: string; line: number };
+      // 如果文件已打开，直接跳转
+      const tab = tabsRef.current.find((t) => t.path === path);
+      if (tab) {
+        setActiveTab(path);
+        setTimeout(() => editorRef.current?.revealLineInCenter(line), 100);
+      }
+    };
+    window.addEventListener("goto-line", handleGotoLine);
+    return () => window.removeEventListener("goto-line", handleGotoLine);
+  }, []);
 
   const currentTab = tabs.find((t) => t.path === activeTab);
 
@@ -772,6 +941,38 @@ export default function EditorPanel() {
           </div>
         )}
       </div>
+
+      {/* Ctrl+K 内联编辑输入框 */}
+      {inlineEdit.mode === "input" && (
+        <InlineEditInput
+          position={inlineEdit.position}
+          onSubmit={handleInlineEditSubmit}
+          onCancel={handleInlineEditReject}
+          loading={inlineEdit.loading}
+        />
+      )}
+      {/* Ctrl+K 内联编辑 Diff 预览 */}
+      {inlineEdit.mode === "diff" && (
+        <InlineEditDiff
+          position={inlineEdit.position}
+          originalText={inlineEdit.originalText}
+          modifiedText={inlineEdit.modifiedText}
+          onAccept={handleInlineEditAccept}
+          onReject={handleInlineEditReject}
+        />
+      )}
+      {/* Shift+F12 引用列表 */}
+      {refsWidget.open && (
+        <ReferencesWidget
+          position={refsWidget.position}
+          references={refsWidget.references}
+          onJumpTo={(filePath, line) => {
+            window.dispatchEvent(new CustomEvent("open-file", { detail: filePath }));
+            setTimeout(() => editorRef.current?.revealLineInCenter(line), 200);
+          }}
+          onClose={() => setRefsWidget(prev => ({ ...prev, open: false }))}
+        />
+      )}
 
       {/* 关闭未保存标签页的确认对话框 */}
       <ConfirmDialog
