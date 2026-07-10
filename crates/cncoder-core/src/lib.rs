@@ -51,7 +51,7 @@ pub mod token_counter;
 pub mod convert;
 pub mod dev_data;
 // 重新导出核心类型，方便外部使用
-pub use agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentLoopState, AgentOutput, AgentState, AgentStreamEvent, ApprovalDecision, PlannedStep, ReviewDimension, ReviewIssue, ReviewResult, ComplexityIssue, SimplifySuggestion, SimplifyResult, RunSingleResult};
+pub use agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentLoopState, AgentOutput, AgentState, AgentStreamEvent, ApprovalDecision, PlannedStep, ReviewDimension, ReviewIssue, ReviewResult, ComplexityIssue, SimplifySuggestion, SimplifyResult, RunSingleResult, SessionStats};
 pub use agent_mode::{AgentMode, ModeStateMachine, ModeTransition, enter_compose_mode, enter_debug_mode, enter_plan_mode, enter_review_mode, return_to_build};
 pub use checkpoint::{
     Checkpoint, CheckpointCallbackWrapper, CheckpointDiff, CheckpointManager, CheckpointMeta, CheckpointTrigger, FileDiff, FileDiffType, FileSnapshot, RewindResult,

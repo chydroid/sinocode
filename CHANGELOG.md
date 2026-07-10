@@ -4,6 +4,66 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.27] - 2026-07-10
+
+### Added — 对照主流 Code Agent 三轮提升（Round 12-14）
+
+对照 Claude Code、Codex、Cursor、Windsurf、Aider、OpenCode 等主流 code agent，分 3 轮补齐项目指令注入、Web 搜索、代码审查工作流、会话统计仪表盘等高价值缺口。
+
+#### Round 12: /init + Agent View + 持久记忆自动注入
+
+- **`/init` 斜杠命令**（`slash_commands.rs`）：分析项目结构并生成 `AGENTS.md` 项目指令文件（对标 OpenCode `/init`），支持项目类型检测、依赖分析、构建命令提取
+- **AgentViewPanel GUI 面板**：可视化管理并行子智能体（fork 模式），2 秒自动刷新，支持取消（对标 Claude Code Agent View）
+  - `list_subagents` / `cancel_subagent` Tauri 命令
+  - TitleBar 新增子智能体视图按钮 + 命令面板入口
+- **持久记忆自动注入**（`agent.rs`）：agent loop 启动时从 `memory/` 目录搜索与当前任务相关的记忆条目，注入上下文（对标 Codex 记忆功能）
+
+#### Round 13: web_search + /review diff + CodeGraph 自动索引
+
+- **`web_search` 工具**（`executor.rs`）：DuckDuckGo HTML 搜索实现，替代原有 stub
+  - `https://html.duckduckgo.com/html/?q={query}` 端点，正则解析结果（OnceLock 缓存 Regex）
+  - `uddg=` 重定向 URL 解码，HTML 标签剥离
+  - 使用 `get_http_request_client(true)` 跟随重定向（vs `get_web_fetch_client()` 的 `redirect::Policy::none()`）
+  - 新增 `urlencoding` 依赖；5 个单元测试覆盖辅助函数
+- **`/review diff` 支持**（`slash_commands.rs`）：`/review diff` 审查 Git 变更，`/review diff --staged` 审查暂存区变更
+  - 使用 `strip_prefix` 模式（clippy `manual_strip` lint）
+  - 4 个新测试覆盖 diff 模式提示构建
+- **CodeGraph 自动索引**：agent loop 首次工具调用时检测 `.codegraph/` 是否存在，未初始化时自动 `CodeGraph::init` + `index_all`
+
+#### Round 14: AGENTS.md 自动注入 + Token/成本仪表盘
+
+- **AGENTS.md 自动注入**（`agent.rs`）：`set_project_root()` 调用 `load_project_instructions()` 读取 `AGENTS.md` / `CNCODER.md` / `CLAUDE.md`，通过 `ContextManager.builder_mut().add_project_instructions()` 注入上下文
+  - GUI `lib.rs` 新增 `agent.set_project_root()` 调用（此前缺失）
+  - 对标 Claude Code 的 CLAUDE.md 自动加载机制
+- **会话统计仪表盘**（Token/cost dashboard）：
+  - `AgentLoopState` 新增 4 个累积字段：`total_input_tokens` / `total_output_tokens` / `total_cost_usd` / `tool_call_count`
+  - `SessionStats` 结构体 + `AgentStreamEvent::SessionStats` 事件（在 `Done` 之前发射）
+  - `estimate_cost()` 更新 20+ 现代模型定价（Claude 4/3.5/3、GPT-4o/4o-mini/o1、Gemini 2/1.5、DeepSeek V3/R1、Qwen Max/Plus/Turbo、GLM-4/3）
+  - CLI `main.rs` 输出会话统计摘要
+  - GUI `useAgent.ts` 消费 `session_stats` 事件，用后端累积值覆盖前端估算
+  - `StatusBar.tsx` 新增工具调用次数显示
+  - `types/index.ts` 新增 SessionStats 事件字段
+- **Hooks 系统**：确认已完整实现（`cncoder-plugins/src/hooks.rs`，25 个生命周期事件），已接入 agent loop（PreToolUse/PostToolUse/UserPromptSubmit/PreCompact）、GUI、CLI
+
+### Tests
+
+- 新增 12 个测试用例：
+  - `executor.rs`：5 个 web_search 辅助函数测试（strip_html_tags / decode_ddg_redirect / parse_ddg_results）
+  - `slash_commands.rs`：4 个 /review diff 模式测试
+  - `agent.rs`：3 个测试（estimate_cost 已知/未知模型 / SessionStats 累积追踪）
+  - `AgentViewPanel.test.tsx`：10 个 GUI 测试（Round 12）
+- 全工作区 744 个 Rust 测试通过
+- `npx tsc --noEmit` 零错误
+- `npx vitest run` 144/144 通过
+- `cargo clippy --workspace -- -D warnings` 零警告
+
+### Changed
+
+- 版本号统一升级 0.1.26 → 0.1.27（12 个文件：10 个 Cargo.toml + package.json + tauri.conf.json）
+- `crates/cncoder-tools/Cargo.toml` 新增 `urlencoding = "2"` 依赖
+- `get_web_fetch_client()` → `get_http_request_client(true)`：web_search 需要跟随重定向
+- `AgentLoopState` 新增 4 个字段，所有构造点（5+ 处）和集成测试同步更新
+
 ## [0.1.20] - 2026-07-07
 
 ### Added — GUI 最后一公里集成（Round 4：@ 引用补全 + 会话分支 UI）

@@ -810,6 +810,9 @@ async fn send_message(
     // 创建 AgentLoop
     let mut agent = AgentLoop::new(agent_config, provider, state.executor.clone());
 
+    // 设置项目根目录（加载 AGENTS.md 项目指令 + 任务树 + 技术栈检测）
+    agent.set_project_root(std::path::PathBuf::from(&project_root_str));
+
     // 设置路由器
     {
         let router = state.router.read().await;
@@ -859,6 +862,7 @@ async fn send_message(
         }
 
         let project_root = std::path::PathBuf::from(&project_root_str);
+        let project_root_for_cg = project_root.clone();
         match CheckpointManager::default_path(project_root) {
             Ok(cp_manager) => {
                 let callback = Arc::new(cncoder_core::checkpoint::CheckpointCallbackWrapper::new(cp_manager));
@@ -872,6 +876,44 @@ async fn send_message(
             Err(e) => {
                 tracing::warn!("检查点管理器初始化失败，回滚功能不可用: {}", e);
             }
+        }
+
+        // CodeGraph 自动索引：首次打开项目时后台索引，使符号搜索/定义跳转开箱即用
+        let codegraph_dir = project_root_for_cg.join(".codegraph");
+        if !codegraph_dir.join("codegraph.db").exists() {
+            let root_for_index = project_root_for_cg.clone();
+            let app_handle_for_index = app_handle.clone();
+            tokio::task::spawn_blocking(move || {
+                tracing::info!("CodeGraph 自动索引开始: {}", root_for_index.display());
+                match cncoder_codegraph::CodeGraph::init_or_open(&root_for_index) {
+                    Ok(cg) => {
+                        match cg.index_all::<fn(&cncoder_codegraph::IndexProgress)>(None) {
+                            Ok(result) => {
+                                tracing::info!(
+                                    "CodeGraph 自动索引完成: {} 节点, {} 边, {} 文件",
+                                    result.nodes_created,
+                                    result.edges_created,
+                                    result.files_indexed
+                                );
+                                let _ = app_handle_for_index.emit(
+                                    "codegraph_indexed",
+                                    serde_json::json!({
+                                        "nodes": result.nodes_created,
+                                        "edges": result.edges_created,
+                                        "files": result.files_indexed,
+                                    }),
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!("CodeGraph 索引失败: {}", e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("CodeGraph 初始化失败: {}", e);
+                    }
+                }
+            });
         }
     }
 
@@ -1155,6 +1197,17 @@ async fn send_message(
                                 "matched_text": matched_text,
                                 "reminder": reminder,
                                 "trigger_count": trigger_count,
+                            }),
+                        },
+                        AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count } => AgentEventData {
+                            session_id: session_id.clone(),
+                            event_type: "session_stats".to_string(),
+                            data: serde_json::json!({
+                                "total_input_tokens": total_input_tokens,
+                                "total_output_tokens": total_output_tokens,
+                                "total_cost_usd": total_cost_usd,
+                                "tool_call_count": tool_call_count,
+                                "iteration_count": iteration_count,
                             }),
                         },
                     };
@@ -3312,6 +3365,9 @@ async fn get_session(
                     }
                     AgentStreamEvent::RuleTriggered { rule_name, matched_text, reminder, trigger_count } => {
                         serde_json::json!({ "type": "rule_triggered", "content": format!("规则 '{}' 触发（第{}次）: {}", rule_name, trigger_count, reminder), "rule_name": rule_name, "matched_text": matched_text })
+                    }
+                    AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count } => {
+                        serde_json::json!({ "type": "session_stats", "content": format!("📊 {}入/{}出 tokens, ${:.4}, {} 工具, {} 轮", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count) })
                     }
                 }
             })

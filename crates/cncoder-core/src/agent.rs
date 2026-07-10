@@ -624,6 +624,37 @@ pub enum AgentStreamEvent {
         /// 这是该规则第几次触发
         trigger_count: usize,
     },
+
+    /// 会话统计（在 Done 之前发送，包含累计 Token 和费用）
+    SessionStats {
+        /// 累计输入 Token 数
+        total_input_tokens: u64,
+        /// 累计输出 Token 数
+        total_output_tokens: u64,
+        /// 累计估算费用（美元）
+        total_cost_usd: f64,
+        /// 工具调用总次数
+        tool_call_count: u64,
+        /// 迭代总次数
+        iteration_count: usize,
+    },
+}
+
+/// 会话统计快照
+///
+/// 通过 `AgentLoop::session_stats()` 获取，或在 `AgentStreamEvent::SessionStats` 中接收。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionStats {
+    /// 累计输入 Token 数
+    pub total_input_tokens: u64,
+    /// 累计输出 Token 数
+    pub total_output_tokens: u64,
+    /// 累计估算费用（美元）
+    pub total_cost_usd: f64,
+    /// 工具调用总次数
+    pub tool_call_count: u64,
+    /// 迭代总次数
+    pub iteration_count: usize,
 }
 
 /// 根据模型名称和 Token 数估算费用（美元）
@@ -632,11 +663,35 @@ pub enum AgentStreamEvent {
 fn estimate_cost(model: &str, input_tokens: u32, output_tokens: u32) -> Option<f64> {
     let model_lower = model.to_lowercase();
     let (input_price, output_price) = match model_lower.as_str() {
+        // Anthropic Claude 系列
+        s if s.contains("claude-4-opus") => (0.015, 0.075),
+        s if s.contains("claude-4-sonnet") || s.contains("claude-3-7-sonnet") => (0.003, 0.015),
         s if s.contains("claude-3-5-sonnet") => (0.003, 0.015),
+        s if s.contains("claude-3-5-haiku") => (0.0008, 0.004),
         s if s.contains("claude-3-opus") => (0.015, 0.075),
-        s if s.contains("gpt-4o") => (0.005, 0.015),
+        s if s.contains("claude-3-haiku") => (0.00025, 0.00125),
+        // OpenAI GPT 系列
+        s if s.contains("gpt-4o-mini") => (0.00015, 0.0006),
+        s if s.contains("gpt-4o") => (0.0025, 0.01),
+        s if s.contains("gpt-4-turbo") => (0.01, 0.03),
         s if s.contains("gpt-4") => (0.03, 0.06),
         s if s.contains("gpt-3.5") => (0.0005, 0.0015),
+        s if s.contains("o1-mini") => (0.003, 0.012),
+        s if s.contains("o1") => (0.015, 0.06),
+        // Google Gemini 系列
+        s if s.contains("gemini-2") => (0.00125, 0.005),
+        s if s.contains("gemini-1.5-pro") => (0.00125, 0.005),
+        s if s.contains("gemini-1.5-flash") => (0.000075, 0.0003),
+        // DeepSeek 系列
+        s if s.contains("deepseek-v3") || s.contains("deepseek-chat") => (0.00027, 0.0011),
+        s if s.contains("deepseek-r1") => (0.00055, 0.00219),
+        // Qwen 系列
+        s if s.contains("qwen-max") => (0.0024, 0.0096),
+        s if s.contains("qwen-plus") => (0.0004, 0.0012),
+        s if s.contains("qwen-turbo") => (0.00005, 0.0002),
+        // GLM 系列
+        s if s.contains("glm-4") => (0.0007, 0.0007),
+        s if s.contains("glm-3") => (0.0003, 0.0003),
         _ => return None,
     };
     Some(
@@ -892,6 +947,22 @@ pub struct AgentLoopState {
     /// Hook 管理器（可选，用于在 Agent 执行过程中触发 Hooks）
     #[serde(skip)]
     pub hook_manager: Option<Arc<tokio::sync::RwLock<HookManager>>>,
+
+    /// 累计输入 Token 数（整个 run() 期间）
+    #[serde(default)]
+    pub total_input_tokens: u64,
+
+    /// 累计输出 Token 数（整个 run() 期间）
+    #[serde(default)]
+    pub total_output_tokens: u64,
+
+    /// 累计估算费用（美元）
+    #[serde(default)]
+    pub total_cost_usd: f64,
+
+    /// 累计工具调用次数
+    #[serde(default)]
+    pub tool_call_count: u64,
 }
 
 impl fmt::Display for AgentLoopState {
@@ -984,6 +1055,10 @@ impl Default for AgentLoopState {
             consecutive_timeouts: 0,
             circuit_breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
             hook_manager: None,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cost_usd: 0.0,
+            tool_call_count: 0,
         }
     }
 }
@@ -1206,6 +1281,10 @@ impl AgentLoop {
                     config.circuit_breaker_config.clone().unwrap_or_default()
                 ),
                 hook_manager: None,
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                total_cost_usd: 0.0,
+                tool_call_count: 0,
             },
             config,
             provider,
@@ -1271,6 +1350,10 @@ impl AgentLoop {
             // circuit_breaker 不参与序列化，这里用默认值（序列化时会被 skip）
             circuit_breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
             hook_manager: None,
+            total_input_tokens: self.state.total_input_tokens,
+            total_output_tokens: self.state.total_output_tokens,
+            total_cost_usd: self.state.total_cost_usd,
+            tool_call_count: self.state.tool_call_count,
         }
     }
 
@@ -1297,6 +1380,10 @@ impl AgentLoop {
             consecutive_timeouts: saved.consecutive_timeouts,
             circuit_breaker,
             hook_manager,
+            total_input_tokens: saved.total_input_tokens,
+            total_output_tokens: saved.total_output_tokens,
+            total_cost_usd: saved.total_cost_usd,
+            tool_call_count: saved.tool_call_count,
         };
         info!(
             "已恢复 Agent Loop 状态: 迭代={}, 连续超时={}, 状态={:?}",
@@ -2131,6 +2218,17 @@ impl AgentLoop {
                 warn!("加载任务树失败: {}", e);
             }
         }
+
+        // 加载项目指令文件（AGENTS.md / CNCODER.md / CLAUDE.md）并注入上下文
+        // 对标 Claude Code 和 Codex 的 AGENTS.md 自动注入机制
+        if let Some(instructions) = crate::context::load_project_instructions(&root) {
+            if let Err(e) = self.context.builder_mut().add_project_instructions(instructions.clone()) {
+                warn!("项目指令注入失败（超出预算）: {}", e);
+            } else {
+                info!("已加载项目指令: {} 字符", instructions.len());
+            }
+        }
+
         self.project_root = root;
     }
 
@@ -2149,6 +2247,17 @@ impl AgentLoop {
     /// 获取项目根目录
     pub fn project_root(&self) -> &PathBuf {
         &self.project_root
+    }
+
+    /// 获取会话统计（累计 Token、费用、工具调用次数）
+    pub fn session_stats(&self) -> SessionStats {
+        SessionStats {
+            total_input_tokens: self.state.total_input_tokens,
+            total_output_tokens: self.state.total_output_tokens,
+            total_cost_usd: self.state.total_cost_usd,
+            tool_call_count: self.state.tool_call_count,
+            iteration_count: self.state.iteration,
+        }
     }
 
     /// 获取任务树（只读）
@@ -2903,6 +3012,19 @@ impl AgentLoop {
                     }
 
                     let output = AgentOutput::Text(final_text);
+
+                    // 发送会话统计（在 Done 之前）
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::SessionStats {
+                            total_input_tokens: self.state.total_input_tokens,
+                            total_output_tokens: self.state.total_output_tokens,
+                            total_cost_usd: self.state.total_cost_usd,
+                            tool_call_count: self.state.tool_call_count,
+                            iteration_count: self.state.iteration,
+                        })
+                        .await;
+
                     let _ = self
                         .event_tx
                         .send(AgentStreamEvent::Done {
@@ -2918,6 +3040,19 @@ impl AgentLoop {
                         .error_message
                         .clone()
                         .unwrap_or_else(|| "未知错误".to_string());
+
+                    // 发送会话统计（即使在错误退出时也发送）
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::SessionStats {
+                            total_input_tokens: self.state.total_input_tokens,
+                            total_output_tokens: self.state.total_output_tokens,
+                            total_cost_usd: self.state.total_cost_usd,
+                            tool_call_count: self.state.tool_call_count,
+                            iteration_count: self.state.iteration,
+                        })
+                        .await;
+
                     let _ = self
                         .event_tx
                         .send(AgentStreamEvent::Error(err_msg.clone()))
@@ -3226,6 +3361,10 @@ impl AgentLoop {
                             consecutive_timeouts: self.state.consecutive_timeouts,
                             circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                             hook_manager: self.state.hook_manager.clone(),
+total_input_tokens: self.state.total_input_tokens,
+total_output_tokens: self.state.total_output_tokens,
+total_cost_usd: self.state.total_cost_usd,
+tool_call_count: self.state.tool_call_count,
                         };
                         return Ok(());
                     }
@@ -3331,6 +3470,10 @@ impl AgentLoop {
                         consecutive_timeouts: self.state.consecutive_timeouts,
                         circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                         hook_manager: self.state.hook_manager.clone(),
+total_input_tokens: self.state.total_input_tokens,
+total_output_tokens: self.state.total_output_tokens,
+total_cost_usd: self.state.total_cost_usd,
+tool_call_count: self.state.tool_call_count,
                     };
                     return Err(CoreError::ModelError(err_msg));
                 }
@@ -3371,6 +3514,10 @@ impl AgentLoop {
                     consecutive_timeouts: self.state.consecutive_timeouts,
                     circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                     hook_manager: self.state.hook_manager.clone(),
+total_input_tokens: self.state.total_input_tokens,
+total_output_tokens: self.state.total_output_tokens,
+total_cost_usd: self.state.total_cost_usd,
+tool_call_count: self.state.tool_call_count,
                 };
                 return Ok(());
             }
@@ -3401,6 +3548,10 @@ impl AgentLoop {
                         consecutive_timeouts: self.state.consecutive_timeouts,
                         circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                         hook_manager: self.state.hook_manager.clone(),
+total_input_tokens: self.state.total_input_tokens,
+total_output_tokens: self.state.total_output_tokens,
+total_cost_usd: self.state.total_cost_usd,
+tool_call_count: self.state.tool_call_count,
                     };
                     return Ok(());
                 }
@@ -3504,6 +3655,16 @@ impl AgentLoop {
                 (Some(p), Some(c)) => estimate_cost(&model_name, p, c),
                 _ => None,
             };
+            // 累计 Token 和费用
+            if let Some(pt) = prompt_tokens {
+                self.state.total_input_tokens += pt as u64;
+            }
+            if let Some(ct) = completion_tokens {
+                self.state.total_output_tokens += ct as u64;
+            }
+            if let Some(cost) = cost_usd {
+                self.state.total_cost_usd += cost;
+            }
             let context_usage_ratio = Some(self.context.usage_ratio());
             let _ = self
                 .event_tx
@@ -3648,6 +3809,16 @@ impl AgentLoop {
                 (Some(p), Some(c)) => estimate_cost(&model_name, p, c),
                 _ => None,
             };
+            // 累计 Token 和费用
+            if let Some(pt) = prompt_tokens {
+                self.state.total_input_tokens += pt as u64;
+            }
+            if let Some(ct) = completion_tokens {
+                self.state.total_output_tokens += ct as u64;
+            }
+            if let Some(cost) = cost_usd {
+                self.state.total_cost_usd += cost;
+            }
             let context_usage_ratio = Some(self.context.usage_ratio());
             let _ = self
                 .event_tx
@@ -3745,6 +3916,9 @@ impl AgentLoop {
             .collect();
 
         let layers = infer_dependencies(&tool_calls_vec);
+
+        // 累计工具调用次数
+        self.state.tool_call_count += tool_calls_vec.len() as u64;
 
         // 按层执行，层内并发，层间顺序执行
         for layer in &layers {
@@ -5411,6 +5585,10 @@ impl AgentLoop {
             consecutive_timeouts: 0,
             circuit_breaker,
             hook_manager: self.state.hook_manager.clone(),
+total_input_tokens: self.state.total_input_tokens,
+total_output_tokens: self.state.total_output_tokens,
+total_cost_usd: self.state.total_cost_usd,
+tool_call_count: self.state.tool_call_count,
         };
     }
 }
@@ -6482,6 +6660,75 @@ mod tests {
         assert_eq!(agent2.state.consecutive_timeouts, 2);
         assert_eq!(agent2.state.consecutive_compactions, 1);
         assert_eq!(agent2.state.failed_approaches, vec!["方案A".to_string()]);
+    }
+
+    #[test]
+    fn test_estimate_cost_known_models() {
+        // Claude 3.5 Sonnet: $3/M input, $15/M output
+        let cost = estimate_cost("claude-3-5-sonnet", 1000, 500).unwrap();
+        assert!((cost - (3.0 + 7.5)) < 0.001);
+
+        // GPT-4o: $2.5/M input, $10/M output
+        let cost = estimate_cost("gpt-4o", 1000, 500).unwrap();
+        assert!((cost - (2.5 + 5.0)) < 0.001);
+
+        // GPT-4o-mini: $0.15/M input, $0.6/M output
+        let cost = estimate_cost("gpt-4o-mini", 1000, 500).unwrap();
+        assert!((cost - (0.15 + 0.3)) < 0.001);
+
+        // DeepSeek V3
+        let cost = estimate_cost("deepseek-v3", 1000, 500).unwrap();
+        assert!(cost > 0.0);
+
+        // Qwen Max
+        let cost = estimate_cost("qwen-max", 1000, 500).unwrap();
+        assert!(cost > 0.0);
+
+        // GLM-4
+        let cost = estimate_cost("glm-4", 1000, 500).unwrap();
+        assert!(cost > 0.0);
+    }
+
+    #[test]
+    fn test_estimate_cost_unknown_model() {
+        assert!(estimate_cost("unknown-model-xyz", 1000, 500).is_none());
+    }
+
+    #[test]
+    fn test_session_stats_tracking() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+
+        // 初始值为 0
+        assert_eq!(agent.state.total_input_tokens, 0);
+        assert_eq!(agent.state.total_output_tokens, 0);
+        assert_eq!(agent.state.total_cost_usd, 0.0);
+        assert_eq!(agent.state.tool_call_count, 0);
+
+        // 模拟累计
+        agent.state.total_input_tokens = 1500;
+        agent.state.total_output_tokens = 800;
+        agent.state.total_cost_usd = 0.025;
+        agent.state.tool_call_count = 5;
+
+        let stats = agent.session_stats();
+        assert_eq!(stats.total_input_tokens, 1500);
+        assert_eq!(stats.total_output_tokens, 800);
+        assert!((stats.total_cost_usd - 0.025) < 0.001);
+        assert_eq!(stats.tool_call_count, 5);
+
+        // 验证 loop_state 持久化包含新字段
+        let saved = agent.loop_state();
+        assert_eq!(saved.total_input_tokens, 1500);
+        assert_eq!(saved.tool_call_count, 5);
+
+        // 验证序列化/反序列化
+        let json = serde_json::to_string(&saved).unwrap();
+        let restored: AgentLoopState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.total_input_tokens, 1500);
+        assert_eq!(restored.total_output_tokens, 800);
+        assert!((restored.total_cost_usd - 0.025) < 0.001);
+        assert_eq!(restored.tool_call_count, 5);
     }
 
     /// 测试向后兼容：旧版 SessionData（无 agent_loop_state 字段）应能正常反序列化

@@ -4404,9 +4404,9 @@ async fn execute_git_status(
     Ok(ToolExecutionResult::success("git_status", stdout.to_string()))
 }
 
-/// 执行 web_search：Web 搜索（简化实现）
+/// 执行 web_search：通过 DuckDuckGo HTML 接口搜索互联网
 ///
-/// 参数: query (必须)
+/// 参数: query (必须), num (可选, 默认 5)
 async fn execute_web_search(
     args: &serde_json::Value,
     _context: &ToolContext,
@@ -4415,11 +4415,150 @@ async fn execute_web_search(
         tool: "web_search".to_string(),
         message: "缺少必需参数 query".to_string(),
     })?;
-    // 简化实现：返回失败提示，避免 success: true 误导模型
-    Ok(ToolExecutionResult::failure(
-        "web_search",
-        format!("Web 搜索功能需要配置搜索 API（如 Google/Bing）。查询: {}", query),
-    ))
+    let num = args
+        .get("num")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(5)
+        .min(10);
+
+    let encoded_query = urlencoding::encode(query);
+    let search_url = format!("https://html.duckduckgo.com/html/?q={}", encoded_query);
+
+    let client = get_http_request_client(true).map_err(|e| ToolError::ExecutionFailed {
+        tool: "web_search".to_string(),
+        message: format!("创建 HTTP 客户端失败: {}", e),
+    })?;
+
+    let response = client
+        .get(&search_url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .header("Accept-Language", "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7")
+        .send()
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "web_search".to_string(),
+            message: format!("搜索请求失败: {}", e),
+        })?;
+
+    let html = response.text().await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "web_search".to_string(),
+        message: format!("读取响应失败: {}", e),
+    })?;
+
+    let results = parse_ddg_results(&html, num);
+
+    if results.is_empty() {
+        return Ok(ToolExecutionResult::failure(
+            "web_search",
+            format!("未找到搜索结果。查询: {}", query),
+        ));
+    }
+
+    let mut output = format!("搜索 \"{}\" 的结果（共 {} 条）:\n\n", query, results.len());
+    for (i, result) in results.iter().enumerate() {
+        output.push_str(&format!(
+            "{}. {}\n   URL: {}\n   {}\n\n",
+            i + 1,
+            result.title,
+            result.url,
+            result.snippet
+        ));
+    }
+
+    Ok(ToolExecutionResult::success("web_search", output))
+}
+
+/// DuckDuckGo 搜索结果条目
+struct DdgResult {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+/// 解析 DuckDuckGo HTML 搜索结果
+fn parse_ddg_results(html: &str, max: usize) -> Vec<DdgResult> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static RE_RESULT: OnceLock<Regex> = OnceLock::new();
+    static RE_TITLE: OnceLock<Regex> = OnceLock::new();
+    static RE_SNIPPET: OnceLock<Regex> = OnceLock::new();
+    static RE_URL: OnceLock<Regex> = OnceLock::new();
+
+    let re_result = RE_RESULT.get_or_init(|| {
+        Regex::new(r#"(?s)<div class="result results_links results_links_deep web-result">.*?</div>\s*</div>"#).unwrap()
+    });
+    let re_title = RE_TITLE.get_or_init(|| {
+        Regex::new(r#"<a[^>]*class="result__a"[^>]*>(.*?)</a>"#).unwrap()
+    });
+    let re_snippet = RE_SNIPPET.get_or_init(|| {
+        Regex::new(r#"<a[^>]*class="result__snippet"[^>]*>(.*?)</a>"#).unwrap()
+    });
+    let re_url = RE_URL.get_or_init(|| {
+        Regex::new(r#"<a[^>]*class="result__a"[^>]*href="([^"]*)""#).unwrap()
+    });
+
+    let mut results = Vec::new();
+
+    for result_block in re_result.find_iter(html) {
+        if results.len() >= max {
+            break;
+        }
+        let block = result_block.as_str();
+
+        let title = re_title
+            .captures(block)
+            .and_then(|c| c.get(1))
+            .map(|m| strip_html_tags(m.as_str()).trim().to_string())
+            .unwrap_or_default();
+
+        let raw_url = re_url
+            .captures(block)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+
+        let url = decode_ddg_redirect(raw_url);
+
+        let snippet = re_snippet
+            .captures(block)
+            .and_then(|c| c.get(1))
+            .map(|m| strip_html_tags(m.as_str()).trim().to_string())
+            .unwrap_or_default();
+
+        if !title.is_empty() && !url.is_empty() {
+            results.push(DdgResult { title, url, snippet });
+        }
+    }
+
+    results
+}
+
+/// 从 DuckDuckGo 重定向 URL 中提取实际 URL
+fn decode_ddg_redirect(raw: &str) -> String {
+    // DuckDuckGo 使用 //duckduckgo.com/l/?uddg=ENCODED_URL 格式
+    if let Some(pos) = raw.find("uddg=") {
+        let encoded = &raw[pos + 5..];
+        let encoded = encoded.split('&').next().unwrap_or(encoded);
+        if let Ok(decoded) = urlencoding::decode(encoded) {
+            return decoded.to_string();
+        }
+    }
+    if raw.starts_with("http") {
+        raw.to_string()
+    } else {
+        format!("https:{}", raw)
+    }
+}
+
+/// 移除 HTML 标签
+fn strip_html_tags(s: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE_TAG: OnceLock<Regex> = OnceLock::new();
+    let re = RE_TAG.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+    re.replace_all(s, "").to_string()
 }
 
 /// 执行 web_fetch：获取网页内容并按指定格式输出
@@ -12321,5 +12460,71 @@ mod tests {
         let result = execute_symlink(&args, &context).await.unwrap();
         let content = result.content.unwrap();
         assert!(content.contains("已创建符号链接"), "overwrite 创建应成功: {}", content);
+    }
+
+    // ── web_search 辅助函数测试 ──
+
+    #[test]
+    fn test_strip_html_tags() {
+        assert_eq!(strip_html_tags("<b>hello</b>"), "hello");
+        assert_eq!(strip_html_tags("<a href='x'>link</a>"), "link");
+        assert_eq!(strip_html_tags("no tags"), "no tags");
+        assert_eq!(strip_html_tags(""), "");
+        assert_eq!(
+            strip_html_tags("<span class='x'>text</span> more"),
+            "text more"
+        );
+    }
+
+    #[test]
+    fn test_decode_ddg_redirect() {
+        // 标准 DuckDuckGo 重定向 URL
+        let url = "//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpage&rut=abc";
+        assert_eq!(decode_ddg_redirect(url), "https://example.com/page");
+
+        // 无 uddg 参数，以 http 开头
+        assert_eq!(decode_ddg_redirect("https://example.com"), "https://example.com");
+
+        // 无 uddg 参数，不以 http 开头（协议相对 URL）
+        assert_eq!(decode_ddg_redirect("//example.com"), "https://example.com");
+
+        // 空字符串
+        assert_eq!(decode_ddg_redirect(""), "https:");
+    }
+
+    #[test]
+    fn test_parse_ddg_results_empty() {
+        let results = parse_ddg_results("", 5);
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_parse_ddg_results_basic() {
+        let html = r#"<div class="result results_links results_links_deep web-result">
+            <div>
+                <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com">Example Title</a>
+                <a class="result__snippet">This is a <b>snippet</b></a>
+            </div>
+        </div>"#;
+        let results = parse_ddg_results(html, 5);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Example Title");
+        assert_eq!(results[0].url, "https://example.com");
+        assert_eq!(results[0].snippet, "This is a snippet");
+    }
+
+    #[test]
+    fn test_parse_ddg_results_max_limit() {
+        let html = r#"<div class="result results_links results_links_deep web-result">
+            <div><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com">Title 1</a>
+            <a class="result__snippet">Snippet 1</a></div>
+        </div>
+        <div class="result results_links results_links_deep web-result">
+            <div><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org">Title 2</a>
+            <a class="result__snippet">Snippet 2</a></div>
+        </div>"#;
+        let results = parse_ddg_results(html, 1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Title 1");
     }
 }

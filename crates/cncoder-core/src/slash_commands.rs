@@ -160,7 +160,7 @@ impl SlashCommand {
             Self::Docs => "生成文档注释或 API 文档",
             Self::Fix => "修复代码中的错误或问题",
             Self::Explain => "解释代码的逻辑和功能",
-            Self::Review => "对代码进行审查，指出问题和改进建议",
+            Self::Review => "代码审查（支持 diff 参数审查 Git 变更）",
             Self::Refactor => "提供重构建议，改善代码结构",
             Self::Optimize => "分析性能瓶颈并提供优化建议",
             Self::Commit => "根据代码变更生成提交信息",
@@ -380,6 +380,40 @@ fn build_explain_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>)
 }
 
 fn build_review_prompt(args: &str, code: Option<&str>) -> (String, Vec<String>) {
+    // 检测 diff 模式
+    let trimmed = args.trim();
+    if let Some(rest) = trimmed.strip_prefix("diff") {
+        let diff_target = rest.trim();
+        let git_cmd = if diff_target.is_empty() {
+            "git diff".to_string()
+        } else if diff_target == "--staged" || diff_target == "--cached" {
+            "git diff --cached".to_string()
+        } else {
+            format!("git diff {}", diff_target)
+        };
+
+        let prompt = format!(
+            "请对当前 Git 变更进行严格代码审查。\n\n\
+            ## 步骤\n\
+            1. 用 run_command 执行 `{}` 获取变更内容\n\
+            2. 如果 diff 为空，告知用户没有变更可审查\n\
+            3. 对 diff 中每个变更文件进行审查\n\n\
+            ## 审查维度\n\
+            1. **正确性** - 新增/修改逻辑是否有 bug，边界条件是否处理\n\
+            2. **安全性** - 是否引入注入、XSS、敏感信息泄露等风险\n\
+            3. **性能** - 是否有性能回退或不必要的开销\n\
+            4. **可读性** - 命名是否清晰，结构是否合理\n\
+            5. **可维护性** - 是否易于修改和扩展\n\
+            6. **最佳实践** - 是否遵循语言和框架的最佳实践\n\n\
+            ## 输出格式\n\
+            - 按严重级别分类（P0 严重 / P1 重要 / P2 建议 / P3 优化）\n\
+            - 每个问题包含：文件名、行号范围、描述、建议修复方案\n\
+            - 末尾给出整体评价和建议的下一步行动\n",
+            git_cmd
+        );
+        return (prompt, vec![]);
+    }
+
     let focus = if args.is_empty() {
         "全面审查".to_string()
     } else {
@@ -753,7 +787,7 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Docs => "生成文档",
                 SlashCommand::Fix => "修复代码",
                 SlashCommand::Explain => "解释代码",
-                SlashCommand::Review => "代码审查",
+                SlashCommand::Review => "代码审查（/review diff 审查 Git 变更）",
                 SlashCommand::Refactor => "重构建议",
                 SlashCommand::Optimize => "性能优化",
                 SlashCommand::Commit => "生成提交信息",
@@ -1005,6 +1039,33 @@ mod tests {
         assert!(result.prompt.contains("正确性"));
         assert!(result.prompt.contains("安全性"));
         assert!(result.prompt.contains("P0 严重"));
+    }
+
+    #[test]
+    fn test_build_review_prompt_diff() {
+        let result = build_prompt(&SlashCommand::Review, "diff", None);
+        assert!(result.prompt.contains("git diff"));
+        assert!(result.prompt.contains("Git 变更"));
+        assert!(!result.prompt.contains("请指定要审查的代码"));
+    }
+
+    #[test]
+    fn test_build_review_prompt_diff_staged() {
+        let result = build_prompt(&SlashCommand::Review, "diff --staged", None);
+        assert!(result.prompt.contains("git diff --cached"));
+    }
+
+    #[test]
+    fn test_build_review_prompt_diff_commit() {
+        let result = build_prompt(&SlashCommand::Review, "diff HEAD~1", None);
+        assert!(result.prompt.contains("git diff HEAD~1"));
+    }
+
+    #[test]
+    fn test_build_review_prompt_non_diff_focus() {
+        let result = build_prompt(&SlashCommand::Review, "security", None);
+        assert!(result.prompt.contains("重点关注：security"));
+        assert!(!result.prompt.contains("git diff"));
     }
 
     #[test]

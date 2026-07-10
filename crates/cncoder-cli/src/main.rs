@@ -1048,6 +1048,10 @@ impl ReplSession {
                     println!("\x1b[36m  提醒: {}\x1b[0m", reminder);
                     println!("\x1b[33m  正在注入规则并重试...\x1b[0m");
                 }
+                AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count } => {
+                    println!("\x1b[2m📊 会话统计: {} 入 / {} 出 tokens, ${:.4}, {} 次工具调用, {} 轮迭代\x1b[0m",
+                        total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count);
+                }
             }
         }
     }

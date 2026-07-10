@@ -32,6 +32,7 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "simplify_completed"
     | "command_output"
     | "system"
+    | "session_stats"
     | "error"
     | "done";
 }
@@ -48,6 +49,7 @@ export function useAgent() {
   const [currentIteration, setCurrentIteration] = useState(0);
   const [maxIterations, setMaxIterations] = useState(50);
   const [modelName, setModelName] = useState<string>("");
+  const [toolCallCount, setToolCallCount] = useState(0);
   const unlistenRef = useRef<UnlistenFn | null>(null);
   const pendingRef = useRef<AgentStreamEvent[]>([]);
   const rafRef = useRef<number | null>(null);
@@ -105,6 +107,11 @@ export function useAgent() {
           model_name: agentEvent.data?.model_name,
           diff_preview: agentEvent.data?.diff_preview,
           tools: agentEvent.data?.tools,
+          total_input_tokens: agentEvent.data?.total_input_tokens,
+          total_output_tokens: agentEvent.data?.total_output_tokens,
+          total_cost_usd: agentEvent.data?.total_cost_usd,
+          tool_call_count: agentEvent.data?.tool_call_count,
+          iteration_count: agentEvent.data?.iteration_count,
         };
 
         switch (agentEvent.event_type) {
@@ -168,6 +175,22 @@ export function useAgent() {
           case "simplify_completed":
             push(streamEvent, true);
             break;
+          case "session_stats":
+            // 用后端累计值覆盖前端估算（后端数据更准确）
+            if (typeof streamEvent.total_input_tokens === "number") {
+              setTokenCount(streamEvent.total_input_tokens + (streamEvent.total_output_tokens ?? 0));
+            }
+            if (typeof streamEvent.total_cost_usd === "number") {
+              setCost(streamEvent.total_cost_usd);
+            }
+            if (typeof streamEvent.tool_call_count === "number") {
+              setToolCallCount(streamEvent.tool_call_count);
+            }
+            if (typeof streamEvent.iteration_count === "number") {
+              setCurrentIteration(streamEvent.iteration_count);
+            }
+            push(streamEvent, true);
+            break;
           case "error":
             isRunningRef.current = false;
             setIsRunning(false);
@@ -223,6 +246,7 @@ export function useAgent() {
     setCurrentIteration(0);
     setMaxIterations(50);
     setModelName("");
+    setToolCallCount(0);
 
     try {
       await invoke<string>("send_message", {
@@ -282,6 +306,7 @@ export function useAgent() {
     currentIteration,
     maxIterations,
     modelName,
+    toolCallCount,
     sendMessage,
     clearEvents,
     stopInference,

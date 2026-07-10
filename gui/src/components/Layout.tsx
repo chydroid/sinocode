@@ -73,6 +73,7 @@ export default function Layout() {
     currentIteration,
     maxIterations,
     modelName: agentModelName,
+    toolCallCount,
   } = agent;
 
   // 配置与连接状态
@@ -634,6 +635,7 @@ export default function Layout() {
         contextUsage={contextUsage}
         currentIteration={currentIteration}
         maxIterations={maxIterations}
+        toolCallCount={toolCallCount}
         terminalOpen={bottomPanel === "terminal"}
         onToggleTerminal={handleToggleTerminal}
         planMode={config?.plan_mode ?? false}

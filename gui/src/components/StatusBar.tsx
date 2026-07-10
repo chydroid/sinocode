@@ -13,6 +13,7 @@ interface StatusBarProps {
   contextUsage?: number;
   currentIteration?: number;
   maxIterations?: number;
+  toolCallCount?: number;
   terminalOpen?: boolean;
   onToggleTerminal?: () => void;
   /** 初始 plan_mode 状态（来自后端配置） */
@@ -27,6 +28,7 @@ export default function StatusBar({
   contextUsage,
   currentIteration,
   maxIterations,
+  toolCallCount,
   terminalOpen = false,
   onToggleTerminal,
   planMode = false,
@@ -92,6 +94,14 @@ export default function StatusBar({
           <span className="flex items-center gap-1">
             <span className="text-text-tertiary">费用:</span>
             <span>~${cost.toFixed(4)}</span>
+          </span>
+        )}
+
+        {/* 工具调用次数 */}
+        {toolCallCount !== undefined && toolCallCount > 0 && (
+          <span className="flex items-center gap-1">
+            <span className="text-text-tertiary">工具:</span>
+            <span>{toolCallCount}</span>
           </span>
         )}
 

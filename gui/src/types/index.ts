@@ -205,6 +205,12 @@ export interface AgentStreamEvent {
   model_name?: string;
   diff_preview?: string;
   tools?: Array<{ tool_name: string; risk_level: string; args: string }>;
+  // SessionStats 事件字段
+  total_input_tokens?: number;
+  total_output_tokens?: number;
+  total_cost_usd?: number;
+  tool_call_count?: number;
+  iteration_count?: number;
 }
 
 // 搜索会话请求

@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-tools"
-version = "0.1.26"
+version = "0.1.27"
 edition = "2021"
 description = "CnCoder 工具系统：工具注册、执行引擎、内置工具集、MCP 客户端"
 authors = ["CnCoder Team"]
@@ -39,6 +39,9 @@ glob = { workspace = true }
 
 # 正则表达式
 regex = { workspace = true }
+
+# URL 编码（web_search 工具的查询编码）
+urlencoding = "2"
 
 # JSON Schema 验证
 jsonschema = "0.18"

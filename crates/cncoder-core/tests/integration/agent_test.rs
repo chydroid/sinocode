@@ -65,6 +65,10 @@ fn test_agent_loop_state_initial() {
         circuit_breaker: CircuitBreaker::default(),
         hook_manager: None,
         consecutive_timeouts: 0,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        total_cost_usd: 0.0,
+        tool_call_count: 0,
     };
 
     assert_eq!(state.state, AgentState::Idle);
@@ -202,6 +206,10 @@ fn test_agent_loop_state_serialize_deserialize() {
         circuit_breaker: CircuitBreaker::default(),
         hook_manager: None,
         consecutive_timeouts: 0,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        total_cost_usd: 0.0,
+        tool_call_count: 0,
     };
 
     let json = serde_json::to_string(&state).unwrap();
