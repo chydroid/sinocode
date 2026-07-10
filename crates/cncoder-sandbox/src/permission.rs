@@ -94,8 +94,8 @@ const DANGEROUS_PATTERNS: &[&str] = &[
     "fork bomb",
 ];
 
-/// 管道/重定向符号
-const PIPE_REDIRECT_CHARS: &[char] = &['|', '>', '<'];
+/// 管道/重定向/命令分隔符
+const SHELL_METACHAR_CHARS: &[char] = &['|', '>', '<', ';', '&', '`', '$', '(', ')'];
 
 /// Windows 危险命令
 const WINDOWS_DANGEROUS_COMMANDS: &[&str] = &[
@@ -189,8 +189,8 @@ impl PermissionManager {
             }
         }
 
-        // 4. 检查管道/重定向符号（提升风险但不拒绝）
-        let has_pipe_or_redirect = command_trimmed.chars().any(|c| PIPE_REDIRECT_CHARS.contains(&c));
+        // 4. 检查 shell 元字符（管道/重定向/命令分隔/命令替换）
+        let has_shell_metachar = command_trimmed.chars().any(|c| SHELL_METACHAR_CHARS.contains(&c));
 
         // 5. 提取命令基础名称
         let base_cmd = Self::extract_base_command(command_trimmed);
@@ -201,9 +201,15 @@ impl PermissionManager {
         });
 
         if in_whitelist {
-            if has_pipe_or_redirect {
-                // 白名单命令但包含管道/重定向，仍然允许但风险已提升
-                return ApprovalResult::Approved;
+            if has_shell_metachar {
+                // 白名单命令但包含 shell 元字符：拒绝以防止命令注入
+                // （如 "ls; rm -rf /" 中 ls 在白名单但分号后跟危险命令）
+                return ApprovalResult::Denied {
+                    reason: format!(
+                        "命令包含 shell 元字符（管道/重定向/分隔符），为防止命令注入已拒绝: {}",
+                        command_trimmed
+                    ),
+                };
             }
             return ApprovalResult::Approved;
         }
@@ -221,6 +227,16 @@ impl PermissionManager {
 
     /// 检查文件路径是否被允许访问
     pub fn check_file_path(&self, path: &str, write: bool) -> ApprovalResult {
+        // 0. 拒绝包含 .. 组件的路径，防止路径遍历攻击
+        let path_buf = Path::new(path);
+        for component in path_buf.components() {
+            if let std::path::Component::ParentDir = component {
+                return ApprovalResult::Denied {
+                    reason: format!("路径包含 '..' 组件，疑似路径遍历攻击: {}", path),
+                };
+            }
+        }
+
         // 1. 检查受保护文件
         for protected in &self.config.protected_files {
             if path.contains(protected) {
@@ -231,7 +247,6 @@ impl PermissionManager {
         }
 
         // 2. 检查路径是否在允许的目录范围内
-        let path_buf = Path::new(path);
         let in_allowed = self.config.allowed_paths.iter().any(|allowed| {
             path_buf.starts_with(allowed) || path == "."
         });
@@ -498,11 +513,13 @@ mod tests {
     }
 
     #[test]
-    fn test_check_command_with_pipe() {
+    fn test_check_command_with_shell_metachar_denied() {
         let pm = PermissionManager::new(test_config());
-        // 包含管道的命令，如果基础命令在白名单中，仍然允许
-        assert!(pm.check_command("ls | grep test").is_allowed());
-        assert!(pm.check_command("cat file.txt > output.txt").is_allowed());
+        // 包含 shell 元字符的命令应被拒绝（防止命令注入）
+        assert!(!pm.check_command("ls | grep test").is_allowed());
+        assert!(!pm.check_command("cat file.txt > output.txt").is_allowed());
+        assert!(!pm.check_command("ls; rm -rf /").is_allowed());
+        assert!(!pm.check_command("git status && whoami").is_allowed());
     }
 
     #[test]
@@ -545,6 +562,15 @@ mod tests {
         // 正常路径应该被允许
         assert!(pm.check_file_path("src/main.rs", false).is_allowed());
         assert!(pm.check_file_path("./README.md", true).is_allowed());
+    }
+
+    #[test]
+    fn test_check_file_path_traversal_blocked() {
+        let pm = PermissionManager::new(test_config());
+        // 包含 .. 的路径应被拒绝（路径遍历攻击）
+        assert!(!pm.check_file_path("../../etc/passwd", false).is_allowed());
+        assert!(!pm.check_file_path("src/../../../etc/shadow", false).is_allowed());
+        assert!(!pm.check_file_path("./../.env", true).is_allowed());
     }
 
     #[test]

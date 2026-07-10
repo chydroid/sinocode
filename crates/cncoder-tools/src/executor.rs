@@ -2393,9 +2393,19 @@ async fn execute_edit_file(
         if fuzzy_count == 1 {
             // 找到唯一模糊匹配，定位到原始内容中替换
             let fuzzy_pos = normalized_content.find(&normalized_old).unwrap();
-            // 将模糊匹配的位置映射回原始内容
+            // 将模糊匹配的位置映射回原始内容。映射失败时拒绝编辑，避免回退到位置 0 损坏文件。
             let (original_start, original_end) =
-                map_fuzzy_pos_to_original(&content, &normalized_content, fuzzy_pos, &normalized_old);
+                map_fuzzy_pos_to_original(&content, &normalized_content, fuzzy_pos, &normalized_old)
+                    .ok_or_else(|| ToolError::ExecutionFailed {
+                        tool: "edit_file".to_string(),
+                        message: "缩进无关匹配位置无法映射回原始内容，请提供精确的 old_str".to_string(),
+                    })?;
+            if original_start > original_end {
+                return Err(ToolError::ExecutionFailed {
+                    tool: "edit_file".to_string(),
+                    message: "缩进无关匹配映射得到无效的范围，请提供精确的 old_str".to_string(),
+                });
+            }
 
             warn!("精确匹配失败，使用缩进无关匹配");
             let mut new_content = content.clone();
@@ -3327,7 +3337,7 @@ fn map_fuzzy_pos_to_original(
     normalized: &str,
     fuzzy_pos: usize,
     normalized_old: &str,
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
     // 构建规范化字节位置 -> 原始字节位置 的映射
     let mut norm_to_orig: Vec<(usize, usize)> = Vec::new();
     let mut orig_iter = original.char_indices().peekable();
@@ -3359,12 +3369,20 @@ fn map_fuzzy_pos_to_original(
         }
     }
 
-    // 找到 fuzzy_pos（规范化字节位置）对应的原始字节位置
+    // 找到 fuzzy_pos（规范化字节位置）对应的原始字节位置。
+    // 优先精确匹配；失败时回退到 floor 查找（最大的 ni <= fuzzy_pos），
+    // 避免 fallback 到 0 导致文件开头被错误替换。
     let original_start = norm_to_orig
         .iter()
         .find(|&&(ni, _)| ni == fuzzy_pos)
         .map(|&(_, oi)| oi)
-        .unwrap_or(0);
+        .or_else(|| {
+            norm_to_orig
+                .iter()
+                .rev()
+                .find(|&&(ni, _)| ni < fuzzy_pos)
+                .map(|&(_, oi)| oi)
+        })?;
 
     let fuzzy_end = fuzzy_pos + normalized_old.len();
     let original_end = norm_to_orig
@@ -3373,7 +3391,7 @@ fn map_fuzzy_pos_to_original(
         .map(|&(_, oi)| oi)
         .unwrap_or_else(|| original.len());
 
-    (original_start, original_end)
+    Some((original_start, original_end))
 }
 
 /// 执行 delete_file：删除文件
@@ -3708,6 +3726,21 @@ pub fn is_dangerous_command(command: &str) -> bool {
     false
 }
 
+/// 将复合命令按链式操作符（&&、||、;、|）拆分为子命令列表。
+/// 用于白名单校验时对每个子命令分别检查，防止 `ls && rm -rf /` 类绕过。
+/// 注意：这是启发式拆分，不处理引号内的操作符；但白名单场景下足够安全，
+/// 因为引号内包含操作符的子命令通常不应出现在受限白名单环境中。
+fn split_command_chain(command: &str) -> Vec<String> {
+    command
+        .replace("&&", "\x00")
+        .replace("||", "\x00")
+        .replace([';', '|'], "\x00")
+        .split('\x00')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// 执行 run_command：执行 shell 命令
 ///
 /// 参数: command (必须), cwd (可选), timeout_ms (可选), stream (可选，默认 true)
@@ -3726,26 +3759,30 @@ async fn execute_run_command(
         message: "缺少必需参数 command".to_string(),
     })?;
 
-    // 检查命令白名单
+    // 检查命令白名单：对复合命令（含 &&、||、;、|）拆分后逐个校验，
+    // 防止 `ls && rm -rf /` 类命令利用首词通过白名单后执行未授权命令。
     if let Some(allowed) = &context.allowed_commands {
-        let cmd_first = command.split_whitespace().next().unwrap_or(command);
-        let is_allowed = allowed.iter().any(|pattern| {
-            // 支持简单通配符 * 和 ?
-            if pattern.contains('*') || pattern.contains('?') {
-                let regex_pattern = pattern.replace("*", ".*").replace("?", ".");
-                regex::Regex::new(&regex_pattern).is_ok_and(|re| re.is_match(cmd_first))
-            } else {
-                pattern == cmd_first
+        let sub_commands = split_command_chain(command);
+        for sub in &sub_commands {
+            let cmd_first = sub.split_whitespace().next().unwrap_or(sub.as_str());
+            let is_allowed = allowed.iter().any(|pattern| {
+                // 支持简单通配符 * 和 ?
+                if pattern.contains('*') || pattern.contains('?') {
+                    let regex_pattern = pattern.replace('*', ".*").replace('?', ".");
+                    regex::Regex::new(&regex_pattern).is_ok_and(|re| re.is_match(cmd_first))
+                } else {
+                    pattern == cmd_first
+                }
+            });
+            if !is_allowed {
+                return Ok(ToolExecutionResult::failure(
+                    "run_command",
+                    format!(
+                        "命令 '{}' 不在白名单中（复合命令中的子命令 '{}' 不被允许）。允许的命令: {:?}",
+                        command, cmd_first, context.allowed_commands
+                    ),
+                ));
             }
-        });
-        if !is_allowed {
-            return Ok(ToolExecutionResult::failure(
-                "run_command",
-                format!(
-                    "命令 '{}' 不在白名单中。允许的命令: {:?}",
-                    cmd_first, context.allowed_commands
-                ),
-            ));
         }
     }
 
@@ -4876,12 +4913,8 @@ async fn execute_notebook_edit(
         });
     }
 
-    // 解析路径（相对路径基于工作目录）
-    let path = if std::path::Path::new(notebook_path).is_absolute() {
-        std::path::PathBuf::from(notebook_path)
-    } else {
-        std::path::Path::new(&context.working_dir).join(notebook_path)
-    };
+    // 解析路径（相对路径基于工作目录），并校验未逃逸工作目录，防止路径遍历。
+    let path = resolve_path_within_workdir(notebook_path, &context.working_dir, "notebook_edit")?;
 
     // 读取并解析 .ipynb 文件
     let content = tokio::fs::read_to_string(&path)
@@ -5315,23 +5348,30 @@ fn extract_zip(archive_path: &std::path::Path, dest: &std::path::Path) -> std::i
     let file = std::fs::File::open(archive_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let canonical_dest = dest.canonicalize()?;
     let mut count = 0;
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         let entry_name = entry.name().to_string();
-        let out_path = dest.join(&entry_name);
-        let canonical_dest = dest.canonicalize()?;
-        let out_parent = out_path.parent().unwrap_or(dest);
-        if !out_parent.starts_with(&canonical_dest) && out_parent != dest {
+        // 拒绝包含 .. 的条目，防止 Zip Slip 路径遍历
+        if std::path::Path::new(&entry_name).components().any(|c| c == std::path::Component::ParentDir) {
+            tracing::warn!("跳过包含路径遍历的 zip 条目: {}", entry_name);
             continue;
         }
+        let out_path = dest.join(&entry_name);
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path)?;
         } else {
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
+            }
+            // canonicalize 后验证最终路径仍在 dest 内
+            let canonical_out = out_path.canonicalize().unwrap_or_else(|_| out_path.clone());
+            if !canonical_out.starts_with(&canonical_dest) {
+                tracing::warn!("跳过逃逸目标目录的 zip 条目: {}", entry_name);
+                continue;
             }
             let mut out_file = std::fs::File::create(&out_path)?;
             std::io::copy(&mut entry, &mut out_file)?;
@@ -5402,6 +5442,47 @@ fn create_tar(
     Ok(count)
 }
 
+/// 安全提取单个 tar 条目：拒绝包含 `..` 的路径，并在落盘后验证规范化路径未逃逸目标目录。
+/// 修复 Zip Slip / Tar Slip 漏洞（原实现仅用未规范化的 out_parent 做 starts_with 检查，可被 `../` 绕过）。
+fn safe_unpack_tar_entry<R: std::io::Read>(
+    entry: &mut tar::Entry<'_, R>,
+    dest: &std::path::Path,
+    canonical_dest: &std::path::Path,
+) -> std::io::Result<bool> {
+    let entry_path = entry.path()?.into_owned();
+    // 拒绝任何包含 `..` 组件的条目路径，阻断 `../` 逃逸。
+    if entry_path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        tracing::warn!("跳过包含路径遍历的 tar 条目: {}", entry_path.display());
+        return Ok(false);
+    }
+    let out_path = dest.join(&entry_path);
+    if entry.header().entry_type().is_dir() {
+        std::fs::create_dir_all(&out_path)?;
+    } else {
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        entry.unpack(&out_path)?;
+    }
+    // 落盘后再次规范化校验，防止符号链接/绝对路径等绕过手段。
+    let canonical_out = out_path.canonicalize().unwrap_or_else(|_| out_path.clone());
+    if !canonical_out.starts_with(canonical_dest) {
+        tracing::warn!(
+            "跳过逃逸目标目录的 tar 条目: {} (解析为 {})",
+            entry_path.display(),
+            canonical_out.display()
+        );
+        // 回滚已写入的文件/目录，避免留下逃逸产物。
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_dir_all(&out_path);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// 解压 tar 或 tar_gz 压缩包
 fn extract_tar(
     archive_path: &std::path::Path,
@@ -5409,48 +5490,24 @@ fn extract_tar(
     gzip: bool,
 ) -> std::io::Result<usize> {
     let file = std::fs::File::open(archive_path)?;
-    let mut count = 0;
     let canonical_dest = dest.canonicalize()?;
+    let mut count = 0;
     if gzip {
         let gz = flate2::read::GzDecoder::new(file);
         let mut archive = tar::Archive::new(gz);
         for entry in archive.entries()? {
             let mut entry = entry?;
-            let entry_path = entry.path()?.into_owned();
-            let out_path = dest.join(&entry_path);
-            let out_parent = out_path.parent().unwrap_or(dest);
-            if !out_parent.starts_with(&canonical_dest) && out_parent != dest {
-                continue;
+            if safe_unpack_tar_entry(&mut entry, dest, &canonical_dest)? {
+                count += 1;
             }
-            if entry.header().entry_type().is_dir() {
-                std::fs::create_dir_all(&out_path)?;
-            } else {
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                entry.unpack(&out_path)?;
-            }
-            count += 1;
         }
     } else {
         let mut archive = tar::Archive::new(file);
         for entry in archive.entries()? {
             let mut entry = entry?;
-            let entry_path = entry.path()?.into_owned();
-            let out_path = dest.join(&entry_path);
-            let out_parent = out_path.parent().unwrap_or(dest);
-            if !out_parent.starts_with(&canonical_dest) && out_parent != dest {
-                continue;
+            if safe_unpack_tar_entry(&mut entry, dest, &canonical_dest)? {
+                count += 1;
             }
-            if entry.header().entry_type().is_dir() {
-                std::fs::create_dir_all(&out_path)?;
-            } else {
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                entry.unpack(&out_path)?;
-            }
-            count += 1;
         }
     }
     Ok(count)

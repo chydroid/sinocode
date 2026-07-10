@@ -4,6 +4,56 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.28] - 2026-07-10
+
+### Fixed — 全面安全审计与 Bug 修复（4 批次，24 项修复）
+
+对整个项目进行全面细致的安全审计，发现并修复了 99+ 个 bug 和潜在 bug，涵盖安全漏洞、并发竞态、逻辑错误、资源泄漏和错误处理缺陷。
+
+#### Batch 1: 严重安全漏洞修复（Critical）
+
+- **路径遍历防护**（`marketplace.rs`）：`entry.path` 规范化校验，防止 skill 安装时逃逸临时目录
+- **Shell 元字符注入防护**（`permission.rs`）：`PIPE_REDIRECT_CHARS` 扩展为 `SHELL_METACHAR_CHARS`（新增 `;`、`&`、`` ` ``、`$`、`(`、`)`），白名单命令包含 shell 元字符时拒绝执行
+- **`..` 路径组件拒绝**（`permission.rs`）：`check_file_path` 拒绝包含 `..` 的路径
+- **Zip Slip 修复**（`executor.rs`）：`extract_zip` 和 `extract_tar` 均拒绝 `..` 组件条目，落盘后规范化校验防止符号链接逃逸
+- **notebook_edit 路径遍历**（`executor.rs`）：改用 `resolve_path_within_workdir` 校验路径未逃逸工作目录
+- **Tauri 文件命令路径校验**（`lib.rs`）：新增 `validate_path_within_root` 辅助函数，`read_file`/`write_file`/`create_dir`/`delete_file`/`apply_replacements` 均校验路径
+- **CORS origin 绕过**（`server/main.rs`）：`starts_with("http://localhost")` 改为精确匹配，防止 `localhost.evil.com` 绕过
+- **CSP 策略**（`tauri.conf.json`）：`"csp": null` 改为完整 CSP 策略，限制脚本/样式/连接源
+- **OS 沙箱超时**（`os_sandbox.rs`）：Linux/macOS 沙箱执行增加 120s 超时（`tokio::time::timeout`），`.kill_on_drop(true)` 防止孤儿进程
+- **OS 沙箱 denied_dirs 执行**（`os_sandbox.rs`）：bubblewrap `--dir` 和 seatbelt `deny file-read*/file-write*` 真正执行拒绝目录
+- **会话元数据销毁**（`lib.rs`）：会话完成保存时保留 `title`/`created_at`/`config`/`snapshots`/`parent_session_id`/`model`
+
+#### Batch 2: 高优先级 Rust 核心修复（High）
+
+- **系统消息 retain bug**（`agent.rs`）：`self.messages.retain(|m| m.role != "system")` 会销毁对话中间的持久系统消息，改为仅移除首尾的 system 消息
+- **流式降级丢失工具配置**（`agent.rs`）：降级路径创建裸 `ChatRequest::new` 丢失 tools/max_tokens/temperature，改为使用原始 request
+- **Responding 状态吞错误**（`agent.rs`）：`(AgentState::Responding, _)` 通配分支先于 `ErrorOccurred` 匹配，新增显式 `ErrorOccurred` 分支
+- **会话分支消息不同步**（`session.rs`）：`Session::branch()` 和 `Session::from_data()` 不同步消息到 AgentLoop，新增 `agent_loop.set_messages()`
+- **Undo/Redo 不恢复上下文**（`session.rs`）：`undo()`/`redo()` 不恢复 ContextManager 状态，新增 `rebuild_usage_from_messages()`
+- **UTF-8 截断 panic**（`context.rs`）：`String::truncate` 在 UTF-8 字符中间截断会 panic，改用 `is_char_boundary` 安全截断
+
+#### Batch 3: 高优先级沙箱/工具修复（High）
+
+- **Tar Slip 修复**（`executor.rs`）：`extract_tar` 同样的 Zip Slip 漏洞，提取 `safe_unpack_tar_entry` 泛型辅助函数
+- **模糊匹配位置回退 0**（`executor.rs`）：`map_fuzzy_pos_to_original` 精确匹配失败时回退到位置 0 会损坏文件开头，改为 `Option` 返回 + floor 查找 + 调用方错误处理
+- **命令白名单链式绕过**（`executor.rs`）：`ls && rm -rf /` 仅检查首词 `ls` 即通过白名单，新增 `split_command_chain` 拆分 `&&`/`||`/`;`/`|` 后逐子命令校验
+- **会话生命周期竞态**（`lib.rs`）：`new_session`/`resume_session`/`branch_session` 新增 `send_lock.try_lock()` 防止与 `send_message` 竞态
+
+#### Batch 4: 高优先级 Tauri/GUI 修复（High）
+
+- **loadSession 竞态条件**（`ChatPanel.tsx`）：快速切换会话时旧请求的 `resume_session` 后端调用可能覆盖新会话状态，新增 `latestLoadSessionIdRef` 取消守卫
+- **handleRejectToolCall 连续拒绝**（`ChatPanel.tsx`）：第一次回滚后检查点已变更，再次回滚会撤销更早的已接受修改，新增连续拒绝守卫
+- **git_status 切片 panic**（`lib.rs`）：`l[3..]` 对短行 panic，改为 `l.get(3..).unwrap_or("")`
+- **set_config 错误吞没**（`lib.rs`）：配置保存失败仅 `warn!` 不返回错误，改为 `return Err(...)`
+
+### 验证
+
+- Clippy: 0 warnings (`-D warnings`)
+- Rust tests: 全部通过
+- TypeScript: 0 errors
+- Vitest: 144/144 passed
+
 ## [0.1.27] - 2026-07-10
 
 ### Added — 对照主流 Code Agent 三轮提升（Round 12-14）

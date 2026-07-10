@@ -208,7 +208,12 @@ pub fn load_project_instructions_with_cwd(project_root: &Path, cwd: &Path) -> Op
             "项目指令总大小 {} 字节超过限制 {} 字节，将截断",
             total_size, MAX_INSTRUCTIONS_SIZE
         );
-        combined.truncate(MAX_INSTRUCTIONS_SIZE);
+        // 使用 char_boundary 安全截断，防止在 UTF-8 字符中间截断导致 panic
+        let mut end = MAX_INSTRUCTIONS_SIZE;
+        while end > 0 && !combined.is_char_boundary(end) {
+            end -= 1;
+        }
+        combined.truncate(end);
     }
 
     info!(

@@ -331,6 +331,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   const slashCommandsRef = useRef<{ name: string; desc: string; category: string }[] | null>(null);
   const isMountedRef = useRef(true);
   const virtuosoRef = useRef<React.ComponentRef<typeof Virtuoso> | null>(null);
+  // 跟踪最新的 loadSession 请求，防止快速切换会话时旧请求的 resume_session 后端调用
+  // 覆盖新请求的结果（竞态条件：A 先发起、后完成，但 B 已是当前会话）。
+  const latestLoadSessionIdRef = useRef<string | null>(null);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0] || {
     id: "empty",
@@ -383,6 +386,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   useEffect(() => {
     if (!loadedSession) return;
 
+    const sessionId = loadedSession.id;
+    latestLoadSessionIdRef.current = sessionId;
+
     const loadSession = async (session: SessionDetail) => {
       const events = (session.events || []) as AgentStreamEvent[];
       // 保存原始事件流用于后续回放
@@ -431,10 +437,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       }
       setReplay(null);
 
-      // 通知后端恢复会话
+      // 通知后端恢复会话。若在此期间用户已切换到另一个会话，跳过此后端调用，
+      // 避免旧请求的 resume_session 覆盖新会话的后端状态。
       try {
         await invoke("resume_session", { sessionId: session.id });
+        if (latestLoadSessionIdRef.current !== sessionId) return;
       } catch (e) {
+        if (latestLoadSessionIdRef.current !== sessionId) return;
         console.error("恢复会话失败:", e);
         toast("error", `${t("chat.session.resume_failed")}: ${e}`);
       }
@@ -856,6 +865,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       toast("error", t("chat.rollback.agent_running"));
       return;
     }
+    // 防止连续多次拒绝：第一次回滚后检查点已变更，再次回滚会撤销更早的编辑，
+    // 可能误伤已接受的修改。要求用户重新加载会话后再操作。
+    const hasRejected = Array.from(toolCallDecisions.values()).some((v) => v === "rejected");
+    if (hasRejected) {
+      toast("warning", "已有一次回滚操作，请重新加载会话后再拒绝其他修改，以免撤销过多内容");
+      return;
+    }
     try {
       const result = await invoke<{
         success: boolean;
@@ -878,7 +894,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       console.error("回滚失败:", err);
       toast("error", `${t("chat.rollback.failed")}: ${err}`);
     }
-  }, [agent.isRunning, t]);
+  }, [agent.isRunning, t, toolCallDecisions]);
 
   // 开始回放当前会话的事件流
   const startReplay = useCallback((sessionId: string) => {

@@ -3233,8 +3233,14 @@ impl AgentLoop {
             system_prompt.push_str(&style_instruction);
         }
 
-        // 移除已有的系统消息，防止重复注入
-        self.messages.retain(|m| m.role != "system");
+        // 移除上一轮注入的系统消息（系统提示词和自主循环提醒），防止重复注入
+        // 仅移除开头和结尾的系统消息，保留对话中间的持久系统消息（如记忆注入、策略提示）
+        while self.messages.first().is_some_and(|m| m.role == "system") {
+            self.messages.remove(0);
+        }
+        while self.messages.last().is_some_and(|m| m.role == "system") {
+            self.messages.pop();
+        }
 
         // 构建最终消息列表
         let mut final_messages = Vec::new();
@@ -4615,18 +4621,15 @@ tool_call_count: self.state.tool_call_count,
         let router = self.router.as_ref()
             .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
 
-        match router.route_and_chat_stream(user_input, request).await {
+        match router.route_and_chat_stream(user_input, request.clone()).await {
             Ok(stream) => {
                 debug!("使用路由流式推理");
                 self.collect_stream(stream).await
             }
             Err(_) => {
-                // 路由流式不可用，回退到路由非流式
+                // 路由流式不可用，回退到路由非流式（保留原始 request 的工具/温度/思考配置）
                 debug!("路由流式推理不可用，回退到路由非流式");
-                self.try_route_non_stream_inference(user_input, ChatRequest::new(
-                    self.provider.default_model(),
-                    self.messages.clone(),
-                )).await
+                self.try_route_non_stream_inference(user_input, request).await
             }
         }
     }
@@ -5445,6 +5448,10 @@ tool_call_count: self.state.tool_call_count,
             (AgentState::Responding, AgentEvent::FinalResponse) => {
                 self.state.waiting_for_user = true;
                 AgentState::Idle
+            }
+            (AgentState::Responding, AgentEvent::ErrorOccurred(msg)) => {
+                self.state.error_message = Some(msg.clone());
+                AgentState::Error
             }
             (AgentState::Responding, _) => {
                 self.state.waiting_for_user = true;

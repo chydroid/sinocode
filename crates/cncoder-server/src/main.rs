@@ -47,8 +47,11 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 /// 仅允许 localhost / 127.0.0.1 / tauri 应用源，防止恶意网站通过浏览器发起跨域请求。
 fn is_allowed_origin(origin: &axum::http::HeaderValue, _parts: &axum::http::request::Parts) -> bool {
     let s = origin.to_str().unwrap_or("");
-    s.starts_with("http://localhost")
-        || s.starts_with("http://127.0.0.1")
+    // 精确匹配 host，防止 "localhost.evil.com" 等绕过
+    s == "http://localhost"
+        || s.starts_with("http://localhost:")
+        || s == "http://127.0.0.1"
+        || s.starts_with("http://127.0.0.1:")
         || s == "tauri://localhost"
         || s == "http://tauri.localhost"
 }

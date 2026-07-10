@@ -1254,23 +1254,24 @@ async fn send_message(
                 drop(msgs); // 释放写锁后再保存会话
 
                 // 保存会话到持久化存储
-                // 直接构建 SessionData 保存，避免创建 Session 对象（Session 需要 provider + executor）
+                // 加载已有会话数据以保留 title/created_at/config 等字段
                 let messages_snapshot = current_messages.read().await.clone();
                 let events_snapshot = collected_events.read().await.clone();
+                let existing = session_store.load(&session_id_clone).await.ok();
                 let session_data = cncoder_core::session_store::SessionData {
                     id: session_id_clone,
-                    title: None,
-                    created_at: now,
+                    title: existing.as_ref().and_then(|d| d.title.clone()),
+                    created_at: existing.as_ref().map(|d| d.created_at).unwrap_or(now),
                     updated_at: now,
                     status: cncoder_core::session::SessionStatus::Completed,
-                    config: cncoder_core::session::SessionConfig::default(),
+                    config: existing.as_ref().map(|d| d.config.clone()).unwrap_or_default(),
                     messages: messages_snapshot,
-                    snapshots: Vec::new(),
-                    snapshot_index: 0,
+                    snapshots: existing.as_ref().map(|d| d.snapshots.clone()).unwrap_or_default(),
+                    snapshot_index: existing.as_ref().map(|d| d.snapshot_index).unwrap_or(0),
                     events: if events_snapshot.is_empty() { None } else { Some(events_snapshot) },
-                    parent_session_id: None,
+                    parent_session_id: existing.as_ref().and_then(|d| d.parent_session_id.clone()),
                     agent_loop_state: None,
-                    model: None,
+                    model: existing.as_ref().and_then(|d| d.model.clone()),
                 };
                 if let Err(e) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存会话失败: {}", e);
@@ -1288,20 +1289,21 @@ async fn send_message(
                 // 失败时同样保存已收集的事件
                 let messages_snapshot = current_messages.read().await.clone();
                 let events_snapshot = collected_events.read().await.clone();
+                let existing = session_store.load(&session_id_clone).await.ok();
                 let session_data = cncoder_core::session_store::SessionData {
                     id: session_id_clone.clone(),
-                    title: None,
-                    created_at: now,
+                    title: existing.as_ref().and_then(|d| d.title.clone()),
+                    created_at: existing.as_ref().map(|d| d.created_at).unwrap_or(now),
                     updated_at: now,
                     status: cncoder_core::session::SessionStatus::Error,
-                    config: cncoder_core::session::SessionConfig::default(),
+                    config: existing.as_ref().map(|d| d.config.clone()).unwrap_or_default(),
                     messages: messages_snapshot,
-                    snapshots: Vec::new(),
-                    snapshot_index: 0,
+                    snapshots: existing.as_ref().map(|d| d.snapshots.clone()).unwrap_or_default(),
+                    snapshot_index: existing.as_ref().map(|d| d.snapshot_index).unwrap_or(0),
                     events: if events_snapshot.is_empty() { None } else { Some(events_snapshot) },
-                    parent_session_id: None,
+                    parent_session_id: existing.as_ref().and_then(|d| d.parent_session_id.clone()),
                     agent_loop_state: None,
-                    model: None,
+                    model: existing.as_ref().and_then(|d| d.model.clone()),
                 };
                 if let Err(save_err) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存失败会话失败: {}", save_err);
@@ -2003,8 +2005,12 @@ async fn replace_in_files(
 
 /// 项目级查找替换 - 应用
 #[tauri::command]
-async fn apply_replacements(replacements: Vec<ReplacePreview>) -> Result<u32, String> {
+async fn apply_replacements(
+    state: tauri::State<'_, Arc<AppState>>,
+    replacements: Vec<ReplacePreview>,
+) -> Result<u32, String> {
     use std::collections::HashMap;
+    let project_root = get_project_root(&state).await;
     let mut by_file: HashMap<String, Vec<ReplacePreview>> = HashMap::new();
     for r in replacements {
         by_file.entry(r.file_path.clone()).or_default().push(r);
@@ -2012,7 +2018,8 @@ async fn apply_replacements(replacements: Vec<ReplacePreview>) -> Result<u32, St
 
     let mut count = 0u32;
     for (file_path, items) in by_file {
-        let content = tokio::fs::read_to_string(&file_path)
+        let validated = validate_path_within_root(&file_path, &project_root, true).await?;
+        let content = tokio::fs::read_to_string(&validated)
             .await
             .map_err(|e| format!("读取文件失败 {}: {}", file_path, e))?;
         let mut new_content = content.clone();
@@ -2020,7 +2027,7 @@ async fn apply_replacements(replacements: Vec<ReplacePreview>) -> Result<u32, St
             new_content = new_content.replace(&item.old_text, &item.new_text);
         }
         if new_content != content {
-            tokio::fs::write(&file_path, &new_content)
+            tokio::fs::write(&validated, &new_content)
                 .await
                 .map_err(|e| format!("写入文件失败 {}: {}", file_path, e))?;
             count += 1;
@@ -2283,47 +2290,65 @@ async fn search_symbols(
 /// 读取文件内容
 #[tauri::command]
 async fn read_file_content(
+    state: tauri::State<'_, Arc<AppState>>,
     path: String,
 ) -> Result<String, String> {
-    tokio::fs::read_to_string(&path)
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+    tokio::fs::read_to_string(&validated)
         .await
         .map_err(|e| format!("读取文件失败: {}", e))
 }
 
 /// 读取文件（兼容旧前端接口）
 #[tauri::command]
-async fn read_file(path: String) -> Result<String, String> {
-    read_file_content(path).await
+async fn read_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<String, String> {
+    read_file_content(state, path).await
 }
 
 /// 写入文件
 #[tauri::command]
 async fn write_file_content(
+    state: tauri::State<'_, Arc<AppState>>,
     path: String,
     content: String,
 ) -> Result<(), String> {
-    if let Some(parent) = std::path::Path::new(&path).parent() {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, false).await?;
+    if let Some(parent) = validated.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| format!("创建目录失败: {}", e))?;
     }
-    tokio::fs::write(&path, &content)
+    tokio::fs::write(&validated, &content)
         .await
         .map_err(|e| format!("写入文件失败: {}", e))
 }
 
 /// 写入文件（兼容旧前端接口）
 #[tauri::command]
-async fn write_file(path: String, content: String) -> Result<(), String> {
-    write_file_content(path, content).await
+async fn write_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    write_file_content(state, path, content).await
 }
 
 /// 创建目录（兼容旧前端接口）
 ///
 /// 前端 FileTree 组件使用此命令创建新文件夹。
 #[tauri::command]
-async fn create_dir(path: String) -> Result<(), String> {
-    tokio::fs::create_dir_all(&path)
+async fn create_dir(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, false).await?;
+    tokio::fs::create_dir_all(&validated)
         .await
         .map_err(|e| format!("创建目录失败: {}", e))
 }
@@ -2332,16 +2357,21 @@ async fn create_dir(path: String) -> Result<(), String> {
 ///
 /// 前端 FileTree 组件使用此命令删除文件或文件夹。
 #[tauri::command]
-async fn delete_file(path: String) -> Result<(), String> {
-    let meta = tokio::fs::metadata(&path)
+async fn delete_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+    let meta = tokio::fs::metadata(&validated)
         .await
         .map_err(|e| format!("获取文件信息失败: {}", e))?;
     if meta.is_dir() {
-        tokio::fs::remove_dir_all(&path)
+        tokio::fs::remove_dir_all(&validated)
             .await
             .map_err(|e| format!("删除目录失败: {}", e))
     } else {
-        tokio::fs::remove_file(&path)
+        tokio::fs::remove_file(&validated)
             .await
             .map_err(|e| format!("删除文件失败: {}", e))
     }
@@ -2612,7 +2642,7 @@ async fn git_status(
         .filter(|l| !l.is_empty())
         .map(|l| {
             let status = l.chars().take(2).collect::<String>();
-            let file = l[3..].trim().to_string();
+            let file = l.get(3..).unwrap_or("").trim().to_string();
             GitStatusEntry { status, file }
         })
         .collect();
@@ -3198,7 +3228,7 @@ async fn set_config(
     }; // 释放写锁
     // 在锁外保存配置到文件，避免阻塞异步运行时
     if let Err(e) = config_to_save.save() {
-        tracing::warn!("保存配置到文件失败: {}", e);
+        return Err(format!("保存配置到文件失败: {}", e));
     }
     Ok(())
 }
@@ -3463,6 +3493,10 @@ async fn resume_session(
     state: tauri::State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<(), String> {
+    // 获取发送锁，防止与 send_message 并发导致竞态
+    let _send_guard = state.send_lock.try_lock()
+        .map_err(|_| "正在处理请求，请稍候".to_string())?;
+
     // 取消正在运行的 Agent，防止消息历史被覆盖
     {
         let mut handle_guard = state.agent_handle.write().await;
@@ -3504,6 +3538,10 @@ async fn resume_session(
 async fn new_session(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
+    // 获取发送锁，防止与 send_message 并发导致竞态
+    let _send_guard = state.send_lock.try_lock()
+        .map_err(|_| "正在处理请求，请稍候".to_string())?;
+
     // 取消正在运行的 Agent，防止消息历史被覆盖
     {
         let mut handle_guard = state.agent_handle.write().await;
@@ -3572,6 +3610,10 @@ async fn branch_session(
     state: tauri::State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<String, String> {
+    // 获取发送锁，防止与 send_message 并发导致竞态
+    let _send_guard = state.send_lock.try_lock()
+        .map_err(|_| "正在处理请求，请稍候".to_string())?;
+
     // 取消正在运行的 Agent，防止消息历史被覆盖
     {
         let mut handle_guard = state.agent_handle.write().await;
@@ -3743,6 +3785,57 @@ async fn get_project_root(state: &AppState) -> String {
         .project_root
         .clone()
         .unwrap_or_else(|| ".".to_string())
+}
+
+/// 校验路径在项目根目录内，防止路径遍历和符号链接逃逸
+///
+/// 返回 canonicalized 后的绝对路径。若路径不在项目根目录内则返回 Err。
+/// `must_exist`: true=路径必须存在（读/删除），false=允许不存在（写入/创建）
+async fn validate_path_within_root(
+    path: &str,
+    project_root: &str,
+    must_exist: bool,
+) -> Result<std::path::PathBuf, String> {
+    let root_canonical = tokio::fs::canonicalize(project_root)
+        .await
+        .map_err(|e| format!("无法解析项目根目录: {}", e))?;
+
+    let target = std::path::Path::new(path);
+
+    // 拒绝包含 .. 组件的路径
+    for component in target.components() {
+        if let std::path::Component::ParentDir = component {
+            return Err(format!("路径包含 '..' 组件，疑似路径遍历: {}", path));
+        }
+    }
+
+    let target_abs = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        root_canonical.join(target)
+    };
+
+    if must_exist {
+        let target_canonical = tokio::fs::canonicalize(&target_abs)
+            .await
+            .map_err(|e| format!("路径不存在或无法访问: {}", e))?;
+        if !target_canonical.starts_with(&root_canonical) {
+            return Err(format!("路径 '{}' 逃逸了项目根目录（安全限制）", path));
+        }
+        Ok(target_canonical)
+    } else {
+        // 对于写入操作，canonicalize 父目录
+        let parent = target_abs.parent().unwrap_or(&root_canonical);
+        let parent_canonical = tokio::fs::canonicalize(parent)
+            .await
+            .map_err(|e| format!("父目录不存在或无法访问: {}", e))?;
+        if !parent_canonical.starts_with(&root_canonical) {
+            return Err(format!("路径 '{}' 的父目录逃逸了项目根目录（安全限制）", path));
+        }
+        Ok(parent_canonical.join(target_abs.file_name().ok_or_else(|| {
+            format!("无效的文件名: {}", path)
+        })?))
+    }
 }
 
 /// 插件配置目录

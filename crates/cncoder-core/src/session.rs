@@ -386,6 +386,10 @@ impl Session {
         self.snapshot_index -= 1;
         let snapshot = &self.snapshots[self.snapshot_index];
         self.messages = snapshot.messages.clone();
+        // 同步消息到 AgentLoop
+        self.agent_loop.set_messages(self.messages.clone());
+        // 恢复 ContextManager 的 token 使用量估算
+        self.context.rebuild_usage_from_messages(&self.messages);
         self.touch();
         Ok(())
     }
@@ -402,6 +406,10 @@ impl Session {
         self.snapshot_index += 1;
         let snapshot = &self.snapshots[self.snapshot_index];
         self.messages = snapshot.messages.clone();
+        // 同步消息到 AgentLoop
+        self.agent_loop.set_messages(self.messages.clone());
+        // 恢复 ContextManager 的 token 使用量估算
+        self.context.rebuild_usage_from_messages(&self.messages);
         self.touch();
         Ok(())
     }
@@ -442,13 +450,17 @@ impl Session {
 
         let context_window = self.config.context_window;
 
+        let mut agent_loop = AgentLoop::new(agent_config, provider, executor);
+        // 同步消息到 AgentLoop，否则新分支的 AgentLoop 消息为空
+        agent_loop.set_messages(self.messages.clone());
+
         Ok(Session {
             id: new_id,
             created_at: now,
             updated_at: now,
             status: SessionStatus::New,
             config: self.config.clone(),
-            agent_loop: AgentLoop::new(agent_config, provider, executor),
+            agent_loop,
             context: ContextManager::new(
                 TokenBudget::for_model(context_window),
                 context_window * 3 / 4,
@@ -524,6 +536,8 @@ impl Session {
             config,
             agent_loop: {
                 let mut loop_ = AgentLoop::new(agent_config, provider, executor);
+                // 同步消息到 AgentLoop，否则恢复的 AgentLoop 消息为空
+                loop_.set_messages(data.messages.clone());
                 // 恢复持久化的 Agent Loop 运行时状态（迭代次数、连续超时计数等）
                 if let Some(saved_state) = data.agent_loop_state {
                     loop_.restore_loop_state(saved_state);

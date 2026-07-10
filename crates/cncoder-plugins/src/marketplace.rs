@@ -617,7 +617,16 @@ impl MarketplaceClient {
                         tmp.path().to_path_buf()
                     }
                 } else {
-                    tmp.path().join(&entry.path)
+                    let candidate = tmp.path().join(&entry.path);
+                    let tmp_canonical = tmp.path().canonicalize().unwrap_or_else(|_| tmp.path().to_path_buf());
+                    let candidate_canonical = candidate.canonicalize().unwrap_or_else(|_| candidate.clone());
+                    if !candidate_canonical.starts_with(&tmp_canonical) {
+                        return Err(PluginError::Other(format!(
+                            "安全的路径遍历检测: entry.path '{}' 逃逸了临时目录",
+                            entry.path
+                        )));
+                    }
+                    candidate
                 };
                 if !src_dir.exists() {
                     return Err(PluginError::Other(format!(

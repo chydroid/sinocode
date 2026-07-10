@@ -16,7 +16,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 #[cfg(target_os = "linux")]
-use tracing::warn;
+use tracing::{debug, warn};
 use tracing::info;
 
 // =============================================================================
@@ -221,6 +221,12 @@ async fn execute_with_bubblewrap(
     bwrap_args.push("--dev".to_string());
     bwrap_args.push("/dev".to_string());
 
+    // 禁止访问的目录：用 --dir 创建空目录覆盖，屏蔽实际内容
+    for dir in &config.denied_dirs {
+        bwrap_args.push("--dir".to_string());
+        bwrap_args.push(dir.clone());
+    }
+
     // 执行命令
     bwrap_args.push("--".to_string());
     bwrap_args.push(command.to_string());
@@ -230,24 +236,45 @@ async fn execute_with_bubblewrap(
 
     debug!("bwrap 参数: {:?}", bwrap_args);
 
-    let output = tokio::process::Command::new("bwrap")
-        .args(&bwrap_args)
-        .current_dir(working_dir)
-        .output()
-        .await
-        .map_err(|e| OsSandboxError::ExecutionError(format!("bwrap 执行失败: {}", e)))?;
+    // 壁钟超时（区别于 CPU 时间限制）
+    let timeout_duration = config
+        .cpu_time_limit_secs
+        .map(|s| std::time::Duration::from_secs(s as u64))
+        .unwrap_or(std::time::Duration::from_secs(120));
 
-    Ok(SandboxOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        exit_code: output.status.code(),
-        timed_out: false,
-    })
+    let result = tokio::time::timeout(
+        timeout_duration,
+        tokio::process::Command::new("bwrap")
+            .args(&bwrap_args)
+            .current_dir(working_dir)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+
+    match result {
+        Ok(Ok(output)) => Ok(SandboxOutput {
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            exit_code: output.status.code(),
+            timed_out: false,
+        }),
+        Ok(Err(e)) => Err(OsSandboxError::ExecutionError(format!("bwrap 执行失败: {}", e))),
+        Err(_) => Ok(SandboxOutput {
+            stdout: String::new(),
+            stderr: "命令超时".to_string(),
+            exit_code: None,
+            timed_out: true,
+        }),
+    }
 }
 
 // =============================================================================
 // macOS: sandbox-exec (Seatbelt) 执行
 // =============================================================================
+
+#[cfg(target_os = "macos")]
+use tracing::debug;
 
 #[cfg(target_os = "macos")]
 async fn execute_with_seatbelt(
@@ -270,25 +297,43 @@ async fn execute_with_seatbelt(
 
     debug!("Seatbelt 策略文件: {:?}", policy_file);
 
-    let output = tokio::process::Command::new("sandbox-exec")
-        .arg("-p")
-        .arg(&policy_file)
-        .arg(command)
-        .args(args)
-        .current_dir(working_dir)
-        .output()
-        .await
-        .map_err(|e| OsSandboxError::ExecutionError(format!("sandbox-exec 执行失败: {}", e)))?;
+    // 壁钟超时
+    let timeout_duration = config
+        .cpu_time_limit_secs
+        .map(|s| std::time::Duration::from_secs(s as u64))
+        .unwrap_or(std::time::Duration::from_secs(120));
+
+    let result = tokio::time::timeout(
+        timeout_duration,
+        tokio::process::Command::new("sandbox-exec")
+            .arg("-p")
+            .arg(&policy_file)
+            .arg(command)
+            .args(args)
+            .current_dir(working_dir)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
 
     // 清理策略文件
     let _ = tokio::fs::remove_file(&policy_file).await;
 
-    Ok(SandboxOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        exit_code: output.status.code(),
-        timed_out: false,
-    })
+    match result {
+        Ok(Ok(output)) => Ok(SandboxOutput {
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            exit_code: output.status.code(),
+            timed_out: false,
+        }),
+        Ok(Err(e)) => Err(OsSandboxError::ExecutionError(format!("sandbox-exec 执行失败: {}", e))),
+        Err(_) => Ok(SandboxOutput {
+            stdout: String::new(),
+            stderr: "命令超时".to_string(),
+            exit_code: None,
+            timed_out: true,
+        }),
+    }
 }
 
 /// 生成 Seatbelt 策略
@@ -317,6 +362,14 @@ fn generate_seatbelt_policy(config: &OsSandboxConfig) -> String {
     for dir in &config.readonly_dirs {
         rules.push(format!(
             "(allow file-read* (subpath \"{}\"))",
+            escape_seatbelt_string(dir)
+        ));
+    }
+
+    // 禁止访问的目录
+    for dir in &config.denied_dirs {
+        rules.push(format!(
+            "(deny file-read* file-write* (subpath \"{}\"))",
             escape_seatbelt_string(dir)
         ));
     }
@@ -430,6 +483,7 @@ async fn execute_with_process_limits(
         .current_dir(working_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| OsSandboxError::ExecutionError(format!("执行失败: {}", e)))?;
 
