@@ -73,8 +73,6 @@ impl Default for McpServerRunConfig {
 /// JSON-RPC 请求（有 id）
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
-    #[allow(dead_code)]
-    jsonrpc: String,
     id: Option<serde_json::Value>,
     method: String,
     #[serde(default)]
@@ -514,7 +512,6 @@ mod tests {
         let mut server = McpServer::new(McpServerRunConfig::default());
 
         let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
             id: Some(serde_json::json!(1)),
             method: "initialize".to_string(),
             params: serde_json::json!({
@@ -541,7 +538,6 @@ mod tests {
         let mut server = McpServer::new(McpServerRunConfig::default());
 
         let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
             id: Some(serde_json::json!(2)),
             method: "tools/list".to_string(),
             params: serde_json::json!({}),
@@ -567,7 +563,6 @@ mod tests {
         let mut server = McpServer::new(McpServerRunConfig::default());
 
         let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
             id: Some(serde_json::json!(3)),
             method: "unknown/method".to_string(),
             params: serde_json::json!({}),
@@ -585,7 +580,6 @@ mod tests {
         let mut server = McpServer::new(McpServerRunConfig::default());
 
         let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
             id: Some(serde_json::json!(4)),
             method: "ping".to_string(),
             params: serde_json::json!({}),
@@ -602,7 +596,6 @@ mod tests {
         assert!(!server.initialized);
 
         let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
             id: None,
             method: "notifications/initialized".to_string(),
             params: serde_json::json!({}),
@@ -617,7 +610,6 @@ mod tests {
         let mut server = McpServer::new(McpServerRunConfig::default());
 
         let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
             id: Some(serde_json::json!(5)),
             method: "resources/list".to_string(),
             params: serde_json::json!({}),

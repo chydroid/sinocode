@@ -608,6 +608,7 @@ impl<'de> Deserialize<'de> for Session {
         D: serde::Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        // 字段仅用于验证 JSON 可反序列化，不读取值——这是故意的
         #[allow(dead_code)]
         struct SessionDeserialize {
             id: SessionId,

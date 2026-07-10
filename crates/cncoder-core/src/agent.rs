@@ -951,7 +951,6 @@ fn build_autonomous_loop_reminder(iteration: usize, max_iterations: usize) -> St
 ///
 /// 当 Agent 尝试停止但任务可能未完成时注入，强制它检查任务进度。
 /// 借鉴 MiMo-Code 的 stopReminder()。
-#[allow(dead_code)]
 fn build_stop_reminder(focus_task_id: Option<&str>) -> String {
     let task_hint = if let Some(id) = focus_task_id {
         format!("请查阅任务 {} 的进度记录（progress.md）。", id)
@@ -1128,6 +1127,9 @@ pub struct AgentLoop {
 
     /// 树形任务跟踪（持久化到 .cncoder/task_tree.md）
     task_tree: crate::task_tree::TaskTree,
+
+    /// 停止提醒是否已注入（防止无限循环）
+    stop_reminder_injected: bool,
 }
 
 impl AgentLoop {
@@ -1231,6 +1233,7 @@ impl AgentLoop {
             session_log: None,
             stream_rules: crate::stream_rules::StreamRuleEngine::new(),
             task_tree: crate::task_tree::TaskTree::new(),
+            stop_reminder_injected: false,
         }
     }
 
@@ -1914,8 +1917,17 @@ impl AgentLoop {
                 timestamp: chrono::Utc::now().to_rfc3339(),
             });
 
-            // 如果没有工具调用，输出最终结果
+            // 如果没有工具调用，检查是否需要注入停止提醒
             if tool_calls.is_empty() {
+                // 如果有未完成任务且未注入过提醒，注入停止提醒继续执行
+                let has_incomplete = self.task_tree.total_count() > self.task_tree.completed_count();
+                if has_incomplete && !self.stop_reminder_injected {
+                    let focus_id = self.task_tree.roots.first().map(|r| r.id.as_str());
+                    let reminder = build_stop_reminder(focus_id);
+                    self.messages.push(ChatMessage::user(&reminder));
+                    self.stop_reminder_injected = true;
+                    continue;
+                }
                 final_message = content;
                 break;
             }
@@ -2782,6 +2794,9 @@ impl AgentLoop {
     /// Agent 的最终输出
     pub async fn run(mut self, user_message: String) -> CoreResult<AgentOutput> {
         info!("Agent Loop 开始运行，用户消息: {:?}", user_message);
+
+        // 重置停止提醒标志（每次新对话轮次允许再次注入）
+        self.stop_reminder_injected = false;
 
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(user_message.clone());
