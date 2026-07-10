@@ -19,6 +19,7 @@ import TaskTreeView from "./TaskTreeView";
 import GitPanel from "./GitPanel";
 import ProblemsPanel, { type DiagnosticItem } from "./ProblemsPanel";
 import SymbolSearch from "./SymbolSearch";
+import AgentViewPanel from "./AgentViewPanel";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { useAgent } from "../hooks/useAgent";
 import { useI18n } from "../i18n";
@@ -31,7 +32,7 @@ const CHAT_PANEL_DEFAULT_WIDTH = 360;
 const TERMINAL_DEFAULT_HEIGHT = 200;
 
 // 右侧面板类型
-type RightPanel = "chat" | "sessionHistory" | "pluginManager" | "memory" | "taskTree" | "git";
+type RightPanel = "chat" | "sessionHistory" | "pluginManager" | "memory" | "taskTree" | "git" | "agents";
 
 export default function Layout() {
   // 面板宽度状态
@@ -430,6 +431,12 @@ export default function Layout() {
         action: () => handleToggleRightPanel("taskTree"),
       },
       {
+        id: "agent-view",
+        label: "切换子智能体视图",
+        group: t("cmd.palette.group.tool"),
+        action: () => handleToggleRightPanel("agents"),
+      },
+      {
         id: "open-settings",
         label: t("cmd.palette.open_settings"),
         shortcut: "Ctrl+,",
@@ -474,6 +481,10 @@ export default function Layout() {
         return (
           <GitPanel onClose={() => setRightPanelCollapsed(true)} />
         );
+      case "agents":
+        return (
+          <AgentViewPanel onClose={() => setRightPanelCollapsed(true)} />
+        );
     }
   };
 
@@ -488,6 +499,7 @@ export default function Layout() {
         onToggleMemoryPanel={() => !dashboardVisible && handleToggleRightPanel("memory")}
         onToggleTaskTree={() => !dashboardVisible && handleToggleRightPanel("taskTree")}
         onToggleGitPanel={() => !dashboardVisible && handleToggleRightPanel("git")}
+        onToggleAgentView={() => !dashboardVisible && handleToggleRightPanel("agents")}
         onToggleDiffViewer={() => !dashboardVisible && setDiffViewerVisible(!diffViewerVisible)}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
         onToggleTerminal={handleToggleTerminal}
@@ -499,6 +511,7 @@ export default function Layout() {
         memoryPanelActive={!rightPanelCollapsed && rightPanel === "memory"}
         taskTreeActive={!rightPanelCollapsed && rightPanel === "taskTree"}
         gitPanelActive={!rightPanelCollapsed && rightPanel === "git"}
+        agentViewActive={!rightPanelCollapsed && rightPanel === "agents"}
         diffViewerActive={diffViewerVisible}
         dashboardVisible={dashboardVisible}
         terminalOpen={bottomPanel === "terminal"}

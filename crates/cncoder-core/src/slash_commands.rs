@@ -69,6 +69,8 @@ pub enum SlashCommand {
     Diagnostics,
     /// 手动上下文压缩（/compact）
     Compact,
+    /// 初始化项目（/init 分析项目结构并生成 AGENTS.md）
+    Init,
     /// 自定义命令
     Custom(String),
 }
@@ -113,6 +115,7 @@ impl SlashCommand {
             "progress" | "status" => Self::Progress,
             "diagnostics" | "diag" | "check_code" => Self::Diagnostics,
             "compact" | "compress" | "distill_context" => Self::Compact,
+            "init" | "initialize" => Self::Init,
             other => Self::Custom(other.to_string()),
         };
 
@@ -145,6 +148,7 @@ impl SlashCommand {
             Self::Progress => "progress",
             Self::Diagnostics => "diagnostics",
             Self::Compact => "compact",
+            Self::Init => "init",
             Self::Custom(name) => name,
         }
     }
@@ -175,6 +179,7 @@ impl SlashCommand {
             Self::Progress => "显示项目进度仪表盘",
             Self::Diagnostics => "运行代码诊断检查（check_code 工具）",
             Self::Compact => "手动压缩当前会话上下文",
+            Self::Init => "分析项目结构并生成 AGENTS.md 项目指令文件",
             Self::Custom(_) => "自定义命令",
         }
     }
@@ -205,6 +210,7 @@ impl SlashCommand {
             Self::Progress,
             Self::Diagnostics,
             Self::Compact,
+            Self::Init,
         ]
     }
 }
@@ -270,6 +276,7 @@ pub fn build_prompt(command: &SlashCommand, args: &str, code_context: Option<&st
         SlashCommand::Progress => build_progress_prompt(args),
         SlashCommand::Diagnostics => build_diagnostics_prompt(args),
         SlashCommand::Compact => build_compact_prompt(args),
+        SlashCommand::Init => build_init_prompt(args),
         SlashCommand::Custom(name) => (
             format!("执行自定义命令 /{}：\n{}\n{}", name, args, code_context.unwrap_or("")),
             vec![],
@@ -699,6 +706,43 @@ fn build_compact_prompt(_args: &str) -> (String, Vec<String>) {
     (prompt, vec![])
 }
 
+fn build_init_prompt(_args: &str) -> (String, Vec<String>) {
+    let prompt = "请分析当前项目并生成 AGENTS.md 项目指令文件。步骤如下：\n\n\
+        ## 1. 项目结构分析\n\
+        - 读取项目根目录的构建配置文件（Cargo.toml / package.json / pyproject.toml / go.mod 等）\n\
+        - 用 list_dir 工具扫描顶层目录结构（跳过 node_modules / target / .git / dist / build）\n\
+        - 识别项目类型（语言/框架/构建系统）\n\
+        - 识别测试框架和测试目录位置\n\
+        - 识别 lint/format 配置（.eslintrc / clippy / ruff / prettier 等）\n\
+        - 识别 CI 配置（.github/workflows / .gitlab-ci.yml 等）\n\n\
+        ## 2. 生成 AGENTS.md\n\
+        在项目根目录创建 AGENTS.md，包含以下章节：\n\n\
+        ```markdown\n\
+        # 项目指令\n\n\
+        ## 项目概述\n\
+        <!-- 一句话描述项目用途和核心技术栈 -->\n\n\
+        ## 构建与开发\n\
+        <!-- 构建命令、开发服务器启动方式、依赖安装 -->\n\n\
+        ## 测试\n\
+        <!-- 测试命令、测试框架、测试目录结构 -->\n\n\
+        ## 代码质量\n\
+        <!-- lint 命令、format 命令、类型检查命令 -->\n\n\
+        ## 项目架构\n\
+        <!-- 关键目录说明、模块依赖关系、核心入口点 -->\n\n\
+        ## 编码规范\n\
+        <!-- 命名约定、代码风格、提交信息格式 -->\n\n\
+        ## 注意事项\n\
+        <!-- 已知陷阱、平台特定问题、性能敏感区域 -->\n\
+        ```\n\n\
+        ## 3. 要求\n\
+        - 所有命令必须可直接复制执行\n\
+        - 架构说明基于实际目录结构，不要臆测\n\
+        - 如果项目是多语言/多模块，分别说明各部分\n\
+        - 生成后简要总结项目特点\n"
+        .to_string();
+    (prompt, vec![])
+}
+
 /// 列出所有可用斜杠命令
 pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
     SlashCommand::builtin_commands()
@@ -728,6 +772,7 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Progress => "进度仪表盘",
                 SlashCommand::Diagnostics => "代码诊断",
                 SlashCommand::Compact => "上下文压缩",
+                SlashCommand::Init => "初始化项目指令",
                 SlashCommand::Custom(_) => "",
             };
             (cmd, desc)
@@ -776,6 +821,7 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
                 SlashCommand::Clear | SlashCommand::Save | SlashCommand::Export => "utility",
                 SlashCommand::Verify | SlashCommand::Progress | SlashCommand::Diagnostics => "workflow",
                 SlashCommand::Compact => "utility",
+                SlashCommand::Init => "utility",
                 SlashCommand::Custom(_) => return None,
             };
             Some(CommandInfo {
@@ -916,7 +962,7 @@ mod tests {
     #[test]
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
-        assert_eq!(cmds.len(), 23);
+        assert_eq!(cmds.len(), 24);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -986,7 +1032,7 @@ mod tests {
     #[test]
     fn test_list_commands() {
         let cmds = list_commands();
-        assert_eq!(cmds.len(), 23);
+        assert_eq!(cmds.len(), 24);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Clear));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Save));
@@ -1056,6 +1102,29 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_init_command() {
+        let (cmd, args) = SlashCommand::parse("/init").unwrap();
+        assert_eq!(cmd, SlashCommand::Init);
+        assert_eq!(args, "");
+    }
+
+    #[test]
+    fn test_parse_init_alias() {
+        let (cmd, _) = SlashCommand::parse("/initialize").unwrap();
+        assert_eq!(cmd, SlashCommand::Init);
+    }
+
+    #[test]
+    fn test_build_init_prompt() {
+        let (prompt, files) = build_init_prompt("");
+        assert!(prompt.contains("AGENTS.md"));
+        assert!(prompt.contains("项目结构分析"));
+        assert!(prompt.contains("构建与开发"));
+        assert!(prompt.contains("测试"));
+        assert!(files.is_empty());
+    }
+
+    #[test]
     fn test_parse_compose_command() {
         let (cmd, args) = SlashCommand::parse("/compose spec").unwrap();
         assert_eq!(cmd, SlashCommand::Compose);
@@ -1084,7 +1153,7 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Export));
         assert!(cmds.contains(&SlashCommand::Diagnostics));
         assert!(cmds.contains(&SlashCommand::Compact));
-        assert_eq!(cmds.len(), 23);
+        assert_eq!(cmds.len(), 24);
     }
 
     #[test]

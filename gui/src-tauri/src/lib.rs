@@ -845,6 +845,9 @@ async fn send_message(
         }
     }
 
+    // 设置持久化记忆存储（使 agent 自动注入相关记忆到上下文）
+    agent.set_persistent_memory(state.memory_store.clone());
+
     // 设置检查点管理器（使回滚功能可用）
     // 使用项目根目录创建 CheckpointManager，检查点持久化到磁盘
     // 共享 Arc<CheckpointCallbackWrapper> 到 AppState，使 GUI 能访问检查点列表和 diff
@@ -1310,6 +1313,58 @@ async fn stop_inference(
         Err("当前没有正在运行的推理任务".to_string())
     }
 }
+
+/// 子代理信息（前端展示用）
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubagentInfoDto {
+    id: String,
+    name: String,
+    agent_type: String,
+    status: String,
+    started_at: String,
+    elapsed_secs: u64,
+}
+
+/// 列出当前活跃的子代理
+#[tauri::command]
+async fn list_subagents(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<SubagentInfoDto>, String> {
+    let mgr_guard = state.subagent_manager.read().await;
+    if let Some(mgr) = mgr_guard.as_ref() {
+        let infos = mgr.list_active().await;
+        let now = chrono::Utc::now();
+        Ok(infos
+            .into_iter()
+            .map(|info| SubagentInfoDto {
+                id: info.id,
+                name: info.name,
+                agent_type: format!("{:?}", info.agent_type).to_lowercase(),
+                status: format!("{:?}", info.status).to_lowercase(),
+                started_at: info.started_at.to_rfc3339(),
+                elapsed_secs: (now - info.started_at).num_seconds().max(0) as u64,
+            })
+            .collect())
+    } else {
+        Ok(vec![])
+    }
+}
+
+/// 取消指定子代理
+#[tauri::command]
+async fn cancel_subagent(
+    id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let mgr_guard = state.subagent_manager.read().await;
+    if let Some(mgr) = mgr_guard.as_ref() {
+        mgr.cancel(&id).await.map_err(|e| e.to_string())
+    } else {
+        Err("子代理管理器未初始化".to_string())
+    }
+}
+
 
 /// 连接健康检查
 ///
@@ -5362,6 +5417,9 @@ pub fn run() {
             mode_history,
             // 斜杠命令
             slash_commands_list,
+            // 子代理管理（对标 Claude Code Agent View）
+            list_subagents,
+            cancel_subagent,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|e| {

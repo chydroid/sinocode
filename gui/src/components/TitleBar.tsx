@@ -13,6 +13,7 @@ import {
   FiGitBranch,
   FiDatabase,
   FiList,
+  FiCpu,
 } from "react-icons/fi";
 import { useTheme } from "../hooks/useTheme";
 
@@ -28,6 +29,7 @@ interface TitleBarProps {
   onToggleMemoryPanel: () => void;
   onToggleTaskTree: () => void;
   onToggleGitPanel: () => void;
+  onToggleAgentView: () => void;
   fileTreeCollapsed: boolean;
   chatPanelCollapsed: boolean;
   sessionHistoryActive: boolean;
@@ -38,6 +40,7 @@ interface TitleBarProps {
   memoryPanelActive: boolean;
   taskTreeActive: boolean;
   gitPanelActive: boolean;
+  agentViewActive: boolean;
 }
 
 export default function TitleBar({
@@ -52,6 +55,7 @@ export default function TitleBar({
   onToggleMemoryPanel,
   onToggleTaskTree,
   onToggleGitPanel,
+  onToggleAgentView,
   fileTreeCollapsed,
   chatPanelCollapsed,
   sessionHistoryActive,
@@ -62,6 +66,7 @@ export default function TitleBar({
   memoryPanelActive,
   taskTreeActive,
   gitPanelActive,
+  agentViewActive,
 }: TitleBarProps) {
   const { theme, toggleTheme } = useTheme();
 
@@ -169,6 +174,18 @@ export default function TitleBar({
           title="Git 面板"
         >
           <FiGitBranch className="w-4 h-4" />
+        </button>
+        <button
+          onClick={onToggleAgentView}
+          className={`p-1.5 rounded transition-colors ${
+            agentViewActive
+              ? "bg-surface-active text-text"
+              : "text-text-secondary hover:bg-surface-hover hover:text-text"
+          }`}
+          title="子智能体视图"
+          aria-label="切换子智能体视图"
+        >
+          <FiCpu className="w-4 h-4" />
         </button>
         <button
           onClick={onToggleDiffViewer}

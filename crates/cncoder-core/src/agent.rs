@@ -1130,6 +1130,9 @@ pub struct AgentLoop {
 
     /// 停止提醒是否已注入（防止无限循环）
     stop_reminder_injected: bool,
+
+    /// 持久化记忆存储（可选，用于自动注入相关记忆到上下文）
+    persistent_memory: Option<Arc<tokio::sync::RwLock<crate::persistent_memory::PersistentMemoryStore>>>,
 }
 
 impl AgentLoop {
@@ -1234,6 +1237,7 @@ impl AgentLoop {
             stream_rules: crate::stream_rules::StreamRuleEngine::new(),
             task_tree: crate::task_tree::TaskTree::new(),
             stop_reminder_injected: false,
+            persistent_memory: None,
         }
     }
 
@@ -2078,6 +2082,14 @@ impl AgentLoop {
         self.memory = Some(memory);
     }
 
+    /// 设置持久化记忆存储（用于自动注入相关记忆到上下文）
+    pub fn set_persistent_memory(
+        &mut self,
+        store: Arc<tokio::sync::RwLock<crate::persistent_memory::PersistentMemoryStore>>,
+    ) {
+        self.persistent_memory = Some(store);
+    }
+
     /// 获取长期记忆管理器引用
     pub fn memory(&self) -> Option<&MemoryManager> {
         self.memory.as_ref()
@@ -2823,6 +2835,23 @@ impl AgentLoop {
         // 将展开后的用户消息添加到对话历史
         let user_msg = ChatMessage::user(expanded_message);
         let user_content = user_msg.content.as_text();
+
+        // 持久记忆自动注入：搜索与用户查询相关的记忆，作为系统上下文
+        if let Some(store) = &self.persistent_memory {
+            let store_guard = store.write().await;
+            match store_guard.inject_context(&user_message, 5) {
+                Ok(memory_context) if !memory_context.is_empty() => {
+                    info!("持久记忆自动注入: {}", memory_context.lines().next().unwrap_or(""));
+                    let memory_msg = ChatMessage::system(&memory_context);
+                    self.messages.push(memory_msg);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!("持久记忆注入失败: {}", e);
+                }
+            }
+        }
+
         self.messages.push(user_msg);
 
         // 追加用户消息日志
