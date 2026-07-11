@@ -15,6 +15,7 @@
 // =============================================================================
 
 use crate::error::{ToolError, ToolResult};
+use crate::process_tree::ProcessTreeChild;
 use crate::types::ToolExecutionResult;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -244,8 +245,8 @@ pub struct ProgressNotification {
 struct StdioMcpClient {
     /// 服务器配置
     config: McpServerConfig,
-    /// 子进程
-    child: Option<Child>,
+    /// 子进程（纳入进程树隔离，确保超时/停止时回收整棵树）
+    child: Option<ProcessTreeChild>,
     /// 子进程的 stdin 写入端
     stdin: Option<Arc<Mutex<tokio::process::ChildStdin>>>,
     /// 子进程的 stdout 读取端
@@ -258,6 +259,33 @@ struct StdioMcpClient {
     pending_requests: Arc<RwLock<HashMap<u64, CancellationToken>>>,
     /// 进度通知发送端（可选，用于转发 notifications/progress 到前端）
     progress_tx: Option<mpsc::UnboundedSender<ProgressNotification>>,
+}
+
+/// 校验 MCP stdio 启动命令与参数，防止恶意配置启动任意进程。
+fn validate_mcp_stdio_command(command: &str, args: &[String]) -> ToolResult<()> {
+    if command.is_empty() {
+        return Err(ToolError::Internal("MCP 启动命令不能为空".to_string()));
+    }
+    if command.starts_with('-') {
+        return Err(ToolError::Internal(format!(
+            "MCP 启动命令不能以 '-' 开头: {}",
+            command
+        )));
+    }
+    // 阻止路径遍历
+    if command.contains("..") {
+        return Err(ToolError::Internal(format!(
+            "MCP 启动命令包含路径遍历: {}",
+            command
+        )));
+    }
+    // 阻止空参数
+    for arg in args {
+        if arg.is_empty() {
+            return Err(ToolError::Internal("MCP 启动参数不能为空".to_string()));
+        }
+    }
+    Ok(())
 }
 
 impl StdioMcpClient {
@@ -288,31 +316,46 @@ impl StdioMcpClient {
             return Err(ToolError::Internal("MCP 服务器已在运行".to_string()));
         }
 
-        // 1. spawn 子进程
+        // 校验启动命令与参数，防止恶意配置启动任意进程
+        validate_mcp_stdio_command(&self.config.command, &self.config.args)?;
+
+        // 1. spawn 子进程（纳入进程树隔离，超时/停止时终止整棵进程树）
         let mut cmd = Command::new(&self.config.command);
         cmd.args(&self.config.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        // 设置环境变量
+        // 设置环境变量，过滤动态链接器相关等危险变量
         for (key, value) in &self.config.env {
+            if key.starts_with("LD_") || key.starts_with("DYLD_") {
+                tracing::warn!(
+                    "跳过危险的环境变量 '{}'（MCP 服务器 '{}'）",
+                    key,
+                    self.config.name
+                );
+                continue;
+            }
             cmd.env(key, value);
         }
 
-        let mut child = cmd.spawn().map_err(|e| ToolError::Internal(format!(
-            "启动 MCP 服务器 '{}' 失败: {}", self.config.name, e
-        )))?;
+        let mut process_tree_child =
+            crate::process_tree::spawn_with_process_tree(&mut cmd).map_err(|e| {
+                ToolError::Internal(format!(
+                    "启动 MCP 服务器 '{}' 失败: {}",
+                    self.config.name, e
+                ))
+            })?;
 
         // 获取 stdin/stdout 句柄
-        let stdin = child.stdin.take().ok_or_else(|| ToolError::Internal(
-            "无法获取 MCP 服务器 stdin".to_string()
-        ))?;
-        let stdout = child.stdout.take().ok_or_else(|| ToolError::Internal(
-            "无法获取 MCP 服务器 stdout".to_string()
-        ))?;
+        let stdin = process_tree_child.stdin().ok_or_else(|| {
+            ToolError::Internal("无法获取 MCP 服务器 stdin".to_string())
+        })?;
+        let stdout = process_tree_child.stdout().ok_or_else(|| {
+            ToolError::Internal("无法获取 MCP 服务器 stdout".to_string())
+        })?;
 
-        self.child = Some(child);
+        self.child = Some(process_tree_child);
         self.stdin = Some(Arc::new(Mutex::new(stdin)));
         self.stdout = Some(Arc::new(Mutex::new(BufReader::new(stdout))));
 
@@ -351,8 +394,14 @@ impl StdioMcpClient {
     /// 停止 MCP 服务器
     async fn stop(&mut self) -> ToolResult<()> {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            // 终止整棵进程树（包括孙子进程），避免仅杀掉直接子进程留下孤儿
+            child.terminate_tree();
+            // 最多等待 3 秒让进程退出，避免无限阻塞
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                child.wait(),
+            )
+            .await;
             tracing::info!("MCP 服务器 '{}' 已停止", self.config.name);
         }
         self.stdin = None;
@@ -763,7 +812,8 @@ impl StdioMcpClient {
 impl Drop for StdioMcpClient {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
+            // 终止整棵进程树，防止只 kill 直接子进程而留下孙子进程
+            child.terminate_tree();
             // 尝试等待子进程退出，避免僵尸进程（最多等待 100ms）
             for _ in 0..10 {
                 match child.try_wait() {
@@ -799,57 +849,66 @@ pub struct McpHttpClient {
 
 /// 校验 MCP HTTP 服务器 URL
 ///
-/// 仅允许 http/https 协议，阻止 file://、ftp:// 等非 HTTP 协议。
-fn validate_mcp_url(url: &str) {
-    match reqwest::Url::parse(url) {
-        Ok(parsed) => {
-            if parsed.scheme() != "http" && parsed.scheme() != "https" {
-                tracing::warn!(
-                    "MCP 服务器 URL 使用了非 HTTP(S) 协议 '{}': {}",
-                    parsed.scheme(),
-                    url
-                );
-            }
-        }
-        Err(e) => {
-            tracing::warn!("MCP 服务器 URL 无效: {} ({})", url, e);
-        }
+/// 仅允许 http/https 协议，阻止 file://、ftp:// 等非 HTTP 协议；
+/// 并通过 SSRF 校验拒绝指向内网、本地回环及云元数据端点的地址。
+fn validate_mcp_url(url: &str) -> ToolResult<()> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| {
+        ToolError::Internal(format!("MCP 服务器 URL 无效: {} ({})", url, e))
+    })?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(ToolError::Internal(format!(
+            "MCP 服务器 URL 必须使用 HTTP(S) 协议: {}",
+            url
+        )));
     }
+    let host = parsed.host_str().ok_or_else(|| {
+        ToolError::Internal(format!("MCP 服务器 URL 缺少主机: {}", url))
+    })?;
+    if crate::executor::is_internal_address(host, true) {
+        return Err(ToolError::Internal(format!(
+            "MCP 服务器 URL 指向内网或元数据地址，存在 SSRF 风险: {}",
+            url
+        )));
+    }
+    Ok(())
 }
 
 impl McpHttpClient {
     /// 创建新的 HTTP MCP 客户端
-    pub fn new(server_url: String) -> Self {
-        validate_mcp_url(&server_url);
+    pub fn new(server_url: String) -> ToolResult<Self> {
+        validate_mcp_url(&server_url)?;
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+        Ok(Self {
             server_url,
             headers: HashMap::new(),
             client,
             next_id: 1,
             session_id: None,
-        }
+        })
     }
 
     /// 创建带自定义请求头的 HTTP MCP 客户端
-    pub fn with_headers(server_url: String, headers: HashMap<String, String>) -> Self {
-        validate_mcp_url(&server_url);
+    pub fn with_headers(
+        server_url: String,
+        headers: HashMap<String, String>,
+    ) -> ToolResult<Self> {
+        validate_mcp_url(&server_url)?;
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+        Ok(Self {
             server_url,
             headers,
             client,
             next_id: 1,
             session_id: None,
-        }
+        })
     }
 
     /// 初始化连接
@@ -1148,7 +1207,7 @@ impl McpClient {
     }
 
     /// 根据传输配置创建 MCP 客户端
-    pub fn from_transport_config(config: &McpTransportConfig) -> Self {
+    pub fn from_transport_config(config: &McpTransportConfig) -> ToolResult<Self> {
         match config {
             McpTransportConfig::Stdio { command, args, env } => {
                 let server_config = McpServerConfig {
@@ -1157,19 +1216,19 @@ impl McpClient {
                     args: args.clone(),
                     env: env.clone(),
                 };
-                Self {
+                Ok(Self {
                     server_name: "stdio-server".to_string(),
                     inner: McpClientInner::Stdio(Box::new(StdioMcpClient::new(server_config))),
-                }
+                })
             }
             McpTransportConfig::Http { url, headers } => {
-                Self {
+                Ok(Self {
                     server_name: "http-server".to_string(),
                     inner: McpClientInner::Http(McpHttpClient::with_headers(
                         url.clone(),
                         headers.clone(),
-                    )),
-                }
+                    )?),
+                })
             }
         }
     }
@@ -1512,11 +1571,11 @@ mod tests {
     #[test]
     fn test_mcp_client_from_http_config() {
         let config = McpTransportConfig::Http {
-            url: "http://localhost:3000/mcp".to_string(),
+            url: "http://example.com/mcp".to_string(),
             headers: HashMap::new(),
         };
 
-        let client = McpClient::from_transport_config(&config);
+        let client = McpClient::from_transport_config(&config).unwrap();
         match client.inner {
             McpClientInner::Http(_) => {} // 预期
             McpClientInner::Stdio(_) => panic!("期望 Http 传输"),
@@ -1595,8 +1654,8 @@ mod tests {
 
     #[test]
     fn test_mcp_http_client_new() {
-        let client = McpHttpClient::new("http://localhost:3000/mcp".to_string());
-        assert_eq!(client.server_url, "http://localhost:3000/mcp");
+        let client = McpHttpClient::new("http://example.com/mcp".to_string()).unwrap();
+        assert_eq!(client.server_url, "http://example.com/mcp");
         assert!(client.session_id.is_none());
         assert_eq!(client.next_id, 1);
     }
@@ -1606,10 +1665,18 @@ mod tests {
         let mut headers = HashMap::new();
         headers.insert("Authorization".to_string(), "Bearer token".to_string());
         let client = McpHttpClient::with_headers(
-            "http://localhost:3000/mcp".to_string(),
+            "http://example.com/mcp".to_string(),
             headers,
-        );
+        )
+        .unwrap();
         assert_eq!(client.headers.len(), 1);
         assert_eq!(client.headers.get("Authorization").unwrap(), "Bearer token");
+    }
+
+    #[test]
+    fn test_validate_mcp_url_rejects_internal() {
+        assert!(validate_mcp_url("http://localhost:3000/mcp").is_err());
+        assert!(validate_mcp_url("http://169.254.169.254/").is_err());
+        assert!(validate_mcp_url("http://example.com/mcp").is_ok());
     }
 }

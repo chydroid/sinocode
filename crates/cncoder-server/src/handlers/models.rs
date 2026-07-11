@@ -44,6 +44,55 @@ pub async fn switch_model(
     State(state): State<AppState>,
     Json(req): Json<SwitchModelRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // 校验模型名：必须非空且仅包含允许字符
+    if req.model.trim().is_empty() {
+        return Err(ApiError::invalid_model("模型名称不能为空"));
+    }
+    if !is_valid_model_name(&req.model) {
+        return Err(ApiError::invalid_model("模型名称包含非法字符"));
+    }
+
+    // 校验模型是否在某个已注册提供商的可用列表中
+    let router = state.router.read().await;
+    let mut model_exists = false;
+    let mut provider_exists = false;
+    for name in router.list_providers() {
+        if let Some(provider) = router.get_provider(name) {
+            if provider.config().available_models.iter().any(|m| m == &req.model) {
+                model_exists = true;
+            }
+        }
+        if let Some(ref requested_provider) = req.provider {
+            if name == requested_provider {
+                provider_exists = true;
+            }
+        }
+    }
+    if !model_exists {
+        return Err(ApiError::invalid_model(format!(
+            "模型 '{}' 不在任何已注册提供商的可用模型列表中",
+            req.model
+        )));
+    }
+    // 如果请求指定了提供商，校验该提供商是否存在且支持该模型
+    if let Some(ref requested_provider) = req.provider {
+        if !provider_exists {
+            return Err(ApiError::invalid_provider(format!(
+                "提供商 '{}' 未注册",
+                requested_provider
+            )));
+        }
+        if let Some(models) = router.list_models(requested_provider) {
+            if !models.iter().any(|m| m == &req.model) {
+                return Err(ApiError::invalid_model(format!(
+                    "提供商 '{}' 不支持模型 '{}'",
+                    requested_provider, req.model
+                )));
+            }
+        }
+    }
+    drop(router);
+
     // 更新配置中的默认模型
     let mut config = state.config.write().await;
 
@@ -67,4 +116,33 @@ pub async fn switch_model(
         "success": true,
         "message": format!("模型已切换为: {}", req.model)
     })))
+}
+
+/// 校验模型名是否只包含安全字符
+///
+/// 允许字母、数字、下划线、连字符、点号、冒号和斜杠，
+/// 防止通过模型名注入路径或命令。
+pub(crate) fn is_valid_model_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' || c == ':' || c == '/')
+}
+
+/// 校验指定模型是否被任意已注册提供商支持
+pub(crate) fn validate_model_exists(
+    router: &cncoder_models::router::ModelRouter,
+    model: &str,
+) -> Result<(), ApiError> {
+    for name in router.list_providers() {
+        if let Some(provider) = router.get_provider(name) {
+            if provider.config().available_models.iter().any(|m| m == model) {
+                return Ok(());
+            }
+        }
+    }
+    Err(ApiError::invalid_model(format!(
+        "模型 '{}' 不在任何已注册提供商的可用模型列表中",
+        model
+    )))
 }

@@ -23,6 +23,31 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
+/// Windows 创建进程时隐藏控制台窗口的标志。
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+/// 创建 tokio 外部命令，Windows 平台自动附加 `CREATE_NO_WINDOW` 标志。
+fn tokio_command_no_window(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// 创建同步外部命令，Windows 平台自动附加 `CREATE_NO_WINDOW` 标志。
+fn std_command_no_window(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 // =============================================================================
 // 数据结构
 // =============================================================================
@@ -153,6 +178,52 @@ pub struct MarketplaceSource {
 
 fn default_branch() -> String {
     "main".to_string()
+}
+
+/// 校验 Git 分支名，防止选项注入与路径遍历。
+fn validate_branch(branch: &str) -> PluginResult<()> {
+    if branch.is_empty() {
+        return Err(PluginError::Other("分支名不能为空".to_string()));
+    }
+    if branch.starts_with('-') {
+        return Err(PluginError::Other(format!(
+            "分支名不能以 '-' 开头: {}",
+            branch
+        )));
+    }
+    if branch.contains("..") || branch.contains('\\') || branch.contains('/') {
+        return Err(PluginError::Other(format!(
+            "分支名包含非法字符: {}",
+            branch
+        )));
+    }
+    Ok(())
+}
+
+/// 校验 Git URL，防止选项注入、路径遍历及 file:// 协议。
+fn validate_git_url(url: &str) -> PluginResult<()> {
+    if url.is_empty() {
+        return Err(PluginError::Other("Git URL 不能为空".to_string()));
+    }
+    if url.starts_with('-') {
+        return Err(PluginError::Other(format!(
+            "Git URL 不能以 '-' 开头: {}",
+            url
+        )));
+    }
+    if url.contains("..") {
+        return Err(PluginError::Other(format!(
+            "Git URL 包含路径遍历: {}",
+            url
+        )));
+    }
+    let lower = url.to_lowercase();
+    if lower.starts_with("file://") {
+        return Err(PluginError::Other(
+            "不允许使用 file:// 协议克隆 Git 仓库".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 impl MarketplaceSource {
@@ -486,8 +557,10 @@ impl MarketplaceClient {
         &self,
         source: &MarketplaceSource,
     ) -> PluginResult<MarketplaceManifest> {
+        validate_branch(&source.branch)?;
+        validate_git_url(&source.url)?;
         let tmp = tempfile::tempdir()?;
-        let output = tokio::process::Command::new("git")
+        let output = tokio_command_no_window("git")
             .args([
                 "clone",
                 "--depth",
@@ -589,7 +662,7 @@ impl MarketplaceClient {
             }
             _ => {
                 let tmp = tempfile::tempdir()?;
-                let output = tokio::process::Command::new("git")
+                let output = tokio_command_no_window("git")
                     .args([
                         "clone",
                         "--depth",
@@ -652,9 +725,10 @@ impl MarketplaceClient {
         project_root: Option<&Path>,
     ) -> PluginResult<InstalledEntry> {
         info!("从 Git URL 安装: {}", git_url);
+        validate_git_url(git_url)?;
 
         let tmp = tempfile::tempdir()?;
-        let output = tokio::process::Command::new("git")
+        let output = tokio_command_no_window("git")
             .args(["clone", "--depth", "1", git_url])
             .arg(tmp.path())
             .output()
@@ -793,7 +867,7 @@ impl MarketplaceClient {
 
     /// 检查系统是否安装了 git
     pub fn check_git_available() -> bool {
-        std::process::Command::new("git")
+        std_command_no_window("git")
             .arg("--version")
             .output()
             .map(|o| o.status.success())

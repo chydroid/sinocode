@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   FiDatabase,
@@ -53,21 +53,34 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
     | null
   >(null);
 
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // 加载所有记忆
   const loadEntries = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const result = await invoke<MemoryEntry[]>("memory_list", { category: null });
+      if (!isMountedRef.current) return;
       setEntries(result || []);
     } catch (e) {
       // 后端可能尚未实现 memory_list 命令，使用空列表作为降级
       console.warn("加载记忆失败:", e);
       toast("warning", `加载记忆失败：${String(e)}`);
+      if (!isMountedRef.current) return;
       setEntries([]);
       setError(`加载记忆失败：${String(e)}`);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 

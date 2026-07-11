@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -61,6 +61,15 @@ export default function GitPanel({ onClose }: GitPanelProps) {
   const [showLog, setShowLog] = useState(false);
   const [loadingLog, setLoadingLog] = useState(false);
 
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
@@ -69,13 +78,16 @@ export default function GitPanel({ onClose }: GitPanelProps) {
         invoke<GitStatusEntry[]>("git_status"),
         invoke<string[]>("git_branch_list"),
       ]);
+      if (!isMountedRef.current) return;
       setBranch(branchName);
       setStatusEntries(entries);
       setBranches(branchList);
     } catch (err) {
       toast("error", `Git 状态加载失败: ${err}`);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 

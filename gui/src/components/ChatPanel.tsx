@@ -335,6 +335,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   // 跟踪最新的 loadSession 请求，防止快速切换会话时旧请求的 resume_session 后端调用
   // 覆盖新请求的结果（竞态条件：A 先发起、后完成，但 B 已是当前会话）。
   const latestLoadSessionIdRef = useRef<string | null>(null);
+  // 跟踪最新的 @/斜杠补全请求，防止旧请求结果覆盖当前输入。
+  const autocompleteRequestIdRef = useRef(0);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0] || {
     id: "empty",
@@ -371,6 +373,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
           invoke<string[]>("list_available_models"),
           invoke<{ default_model?: string }>("get_config"),
         ]);
+        if (!isMountedRef.current) return;
         if (models.length > 0) {
           setAvailableModels(models);
         }
@@ -443,8 +446,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       try {
         await invoke("resume_session", { sessionId: session.id });
         if (latestLoadSessionIdRef.current !== sessionId) return;
+        if (!isMountedRef.current) return;
       } catch (e) {
         if (latestLoadSessionIdRef.current !== sessionId) return;
+        if (!isMountedRef.current) return;
         console.error("恢复会话失败:", e);
         toast("error", `${t("chat.session.resume_failed")}: ${e}`);
       }
@@ -499,10 +504,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       return;
     }
 
+    // 捕获目标会话 ID，防止异步窗口内切换会话导致状态写入错误会话
+    const targetSessionId = activeSessionId;
     const imagesToSend = pastedImages.map(({ media_type, data }) => ({ media_type, data }));
 
     agent.clearEvents();
-    runningSessionIdRef.current = activeSessionId;
+    runningSessionIdRef.current = targetSessionId;
     processedEventCountRef.current = 0;
     toolCallIndexRef.current = new Map();
     // 清除上一轮的工具调用决策状态
@@ -515,7 +522,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
     }
 
     setSessions((prev) =>
-      prev.map((s) => (s.id === activeSessionId ? { ...s, isLoading: true, streamingAssistant: null } : s))
+      prev.map((s) => (s.id === targetSessionId ? { ...s, isLoading: true, streamingAssistant: null } : s))
     );
 
     try {
@@ -524,7 +531,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       console.error("发送消息失败:", err);
       toast("error", `${t("chat.send.failed")}: ${err}`);
       setSessions((prev) =>
-        prev.map((s) => (s.id === activeSessionId ? { ...s, isLoading: false } : s))
+        prev.map((s) => (s.id === targetSessionId ? { ...s, isLoading: false } : s))
       );
       runningSessionIdRef.current = null;
     }
@@ -674,12 +681,15 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
         setSlashIndex(0);
       };
       if (slashCommandsRef.current === null) {
+        const requestId = ++autocompleteRequestIdRef.current;
         invoke<{ name: string; description: string; category: string }[]>("slash_commands_list")
           .then((cmds) => {
+            if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
             slashCommandsRef.current = cmds.map((c) => ({ name: c.name, desc: c.description, category: c.category }));
             applyFilter(slashCommandsRef.current);
           })
           .catch(() => {
+            if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
             slashCommandsRef.current = [];
             setSlashOpen(false);
           });
@@ -705,6 +715,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
         setRefOpen(candidates.length > 0);
       } else if (detection.mode === "file") {
         // 文件模式：调用 list_project_files（首次加载缓存）
+        const requestId = ++autocompleteRequestIdRef.current;
         const loadFiles = async () => {
           if (projectFilesRef.current === null) {
             try {
@@ -718,6 +729,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
               projectFilesRef.current = [];
             }
           }
+          if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
           const q = detection.query.toLowerCase();
           const filtered = (projectFilesRef.current || [])
             .filter((c) => c.detail.toLowerCase().includes(q))
@@ -734,8 +746,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
           setRefOpen(false);
           return;
         }
+        const requestId = ++autocompleteRequestIdRef.current;
         invoke<SymbolInfo[]>("search_symbols", { query: q })
           .then((symbols) => {
+            if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
             const candidates: RefCandidate[] = symbols.map((s) => ({
               label: s.name,
               detail: `${s.kind} · ${s.filePath}:${s.startLine}`,
@@ -746,6 +760,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
             setRefOpen(candidates.length > 0);
           })
           .catch(() => {
+            if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
             setRefOpen(false);
           });
       }
@@ -831,14 +846,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       toast("error", t("chat.retry.no_message"));
       return;
     }
+    // 捕获目标会话 ID，防止异步窗口内切换会话导致状态写入错误会话
+    const targetSessionId = activeSessionId;
     // 直接发送，不经过 input 状态
     agent.clearEvents();
-    runningSessionIdRef.current = activeSessionId;
+    runningSessionIdRef.current = targetSessionId;
     processedEventCountRef.current = 0;
     toolCallIndexRef.current = new Map();
     setToolCallDecisions(new Map());
     setSessions((prev) =>
-      prev.map((s) => (s.id === activeSessionId ? { ...s, isLoading: true, streamingAssistant: null } : s))
+      prev.map((s) => (s.id === targetSessionId ? { ...s, isLoading: true, streamingAssistant: null } : s))
     );
     try {
       await agent.sendMessage(lastUserMsg, selectedModel, []);
@@ -846,7 +863,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       console.error("重试发送失败:", err);
       toast("error", `${t("chat.retry.failed")}: ${err}`);
       setSessions((prev) =>
-        prev.map((s) => (s.id === activeSessionId ? { ...s, isLoading: false } : s))
+        prev.map((s) => (s.id === targetSessionId ? { ...s, isLoading: false } : s))
       );
       runningSessionIdRef.current = null;
     }

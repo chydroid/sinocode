@@ -92,6 +92,7 @@ export default function EditorPanel() {
   // 使用 ref 持有最新 tabs，避免事件监听器频繁重建
   const tabsRef = useRef<Tab[]>([]);
   const activeTabRef = useRef<string | null>(null);
+  const isSavingRef = useRef(false);
   const { requestCompletionDirect, dismissCompletion } =
     useInlineCompletion();
   const { isDark, isHighContrast } = useTheme();
@@ -409,9 +410,12 @@ export default function EditorPanel() {
 
   // 保存文件（含可选自动格式化 + 诊断）
   const handleSave = useCallback(async () => {
-    if (!activeTabRef.current) return;
-    const currentTab = tabsRef.current.find((t) => t.path === activeTabRef.current);
+    if (isSavingRef.current) return;
+    const targetPath = activeTabRef.current;
+    if (!targetPath) return;
+    const currentTab = tabsRef.current.find((t) => t.path === targetPath);
     if (!currentTab) return;
+    isSavingRef.current = true;
     try {
       await invoke("write_file", { path: currentTab.path, content: currentTab.content });
 
@@ -426,15 +430,15 @@ export default function EditorPanel() {
             await invoke("write_file", { path: fmtPath, content: formatted });
             toast("success", "已保存并格式化");
           } else {
-            setTabs(prev => prev.map(t => t.path === activeTabRef.current ? { ...t, originalContent: t.content } : t));
+            setTabs(prev => prev.map(t => t.path === targetPath ? { ...t, originalContent: t.content } : t));
             toast("success", "文件已保存");
           }
         } catch (fmtErr) {
-          setTabs(prev => prev.map(t => t.path === activeTabRef.current ? { ...t, originalContent: t.content } : t));
+          setTabs(prev => prev.map(t => t.path === targetPath ? { ...t, originalContent: t.content } : t));
           toast("warning", `格式化失败: ${fmtErr}（文件已保存）`);
         }
       } else {
-        setTabs(prev => prev.map(t => t.path === activeTabRef.current ? { ...t, originalContent: t.content } : t));
+        setTabs(prev => prev.map(t => t.path === targetPath ? { ...t, originalContent: t.content } : t));
         toast("success", "文件已保存");
       }
 
@@ -461,6 +465,8 @@ export default function EditorPanel() {
       }
     } catch (err) {
       toast("error", `保存文件失败: ${err}`);
+    } finally {
+      isSavingRef.current = false;
     }
   }, []);
 

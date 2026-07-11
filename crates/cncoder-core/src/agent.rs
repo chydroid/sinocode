@@ -1503,13 +1503,9 @@ impl AgentLoop {
 
     /// 获取检查点管理器引用（如果存在）
     ///
-    /// 通过 CheckpointCallbackWrapper 的 lock 方法获取内部的 CheckpointManager。
-    /// 注意：这是一个异步操作，因为使用了 Mutex。
-    pub async fn checkpoint_manager(&self) -> Option<tokio::sync::MutexGuard<'_, CheckpointManager>> {
-        match &self.checkpoint_callback {
-            Some(callback) => Some(callback.lock().await),
-            None => None,
-        }
+    /// CheckpointManager 内部已使用 Mutex 保护可变状态，返回 Arc 后可直接调用其方法。
+    pub fn checkpoint_manager(&self) -> Option<Arc<CheckpointManager>> {
+        self.checkpoint_callback.as_ref().map(|callback| callback.manager())
     }
 
     /// 获取检查点数量（同步方法）
@@ -2846,13 +2842,9 @@ impl AgentLoop {
 
     /// 获取检查点管理器可变引用（如果存在）
     ///
-    /// 通过 CheckpointCallbackWrapper 的 lock 方法获取内部的 CheckpointManager。
-    /// 注意：这是一个异步操作，因为使用了 Mutex。
-    pub async fn checkpoint_manager_mut(&self) -> Option<tokio::sync::MutexGuard<'_, CheckpointManager>> {
-        match &self.checkpoint_callback {
-            Some(callback) => Some(callback.lock().await),
-            None => None,
-        }
+    /// 与 `checkpoint_manager` 相同；CheckpointManager 内部已使用 Mutex 保护可变状态。
+    pub fn checkpoint_manager_mut(&self) -> Option<Arc<CheckpointManager>> {
+        self.checkpoint_manager()
     }
 
     /// 回滚到指定检查点
@@ -2861,9 +2853,9 @@ impl AgentLoop {
     /// 同时同步对话历史，避免 ReplSession 和 AgentLoop 使用独立实例导致索引不共享。
     pub async fn rewind_checkpoint(&mut self, steps: usize) -> Result<crate::checkpoint::RewindResult, String> {
         if let Some(callback) = &self.checkpoint_callback {
-            let cp = callback.lock().await;
-            // 查找目标检查点
-            let checkpoints = cp.list_checkpoints();
+            let manager = callback.manager();
+            // 查找目标检查点（同步操作，不持锁跨 await）
+            let checkpoints = manager.list_checkpoints();
             if checkpoints.is_empty() {
                 return Err("暂无检查点可回滚".to_string());
             }
@@ -2877,7 +2869,7 @@ impl AgentLoop {
 
             let checkpoint_id = checkpoints[target_idx].id.clone();
 
-            let result = cp.rewind(&checkpoint_id).await
+            let result = manager.rewind(&checkpoint_id).await
                 .map_err(|e| format!("回滚失败: {}", e))?;
 
             // 同步消息：截断对话历史
@@ -2947,8 +2939,12 @@ impl AgentLoop {
 
         // 持久记忆自动注入：搜索与用户查询相关的记忆，作为系统上下文
         if let Some(store) = &self.persistent_memory {
-            let store_guard = store.write().await;
-            match store_guard.inject_context(&user_message, 5) {
+            // 仅使用读锁，并在同步查询完成后立即释放，避免长时间持有写锁阻塞其他任务
+            let memory_context = {
+                let guard = store.read().await;
+                guard.inject_context(&user_message, 5)
+            };
+            match memory_context {
                 Ok(memory_context) if !memory_context.is_empty() => {
                     info!("持久记忆自动注入: {}", memory_context.lines().next().unwrap_or(""));
                     let memory_msg = ChatMessage::system(&memory_context);

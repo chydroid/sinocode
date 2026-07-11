@@ -226,6 +226,11 @@ export default function SessionHistory({
     sessionTitle: string;
   }>({ open: false, sessionId: "", sessionTitle: "" });
 
+  // 操作加载状态（防止重复触发）
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [branchingId, setBranchingId] = useState<string | null>(null);
+
   // 初始化加载
   useEffect(() => {
     loadSessions();
@@ -364,9 +369,17 @@ export default function SessionHistory({
 
   // 恢复会话到 ChatPanel
   const handleRestore = async (session: SessionMetadata) => {
-    const detail = await getSession(session.id);
-    if (detail) {
-      onSelectSession(detail);
+    if (restoringId) return;
+    setRestoringId(session.id);
+    try {
+      const detail = await getSession(session.id);
+      if (detail) {
+        onSelectSession(detail);
+      }
+    } catch (e) {
+      console.error("恢复会话失败:", e);
+    } finally {
+      setRestoringId(null);
     }
   };
 
@@ -376,7 +389,10 @@ export default function SessionHistory({
   };
 
   const handleDeleteConfirm = async () => {
+    if (deletingId) return;
+    setDeletingId(deleteConfirm.sessionId);
     const success = await deleteSession(deleteConfirm.sessionId);
+    setDeletingId(null);
     if (!success) {
       setDeleteConfirm({ open: false, sessionId: "", sessionTitle: "" });
       return;
@@ -419,17 +435,26 @@ export default function SessionHistory({
 
   // 从现有会话创建分支
   const handleBranch = async (session: SessionMetadata) => {
+    if (branchingId) return;
     if (session.status === "active" || session.status === "running") {
       setBranchError("运行中的会话无法分支，请先停止 Agent");
       return;
     }
-    const newId = await branchSession(session.id);
-    if (newId) {
-      // 自动加载新分支详情
-      const detail = await getSession(newId);
-      if (detail) onSelectSession(detail);
-    } else {
+    setBranchingId(session.id);
+    try {
+      const newId = await branchSession(session.id);
+      if (newId) {
+        // 自动加载新分支详情
+        const detail = await getSession(newId);
+        if (detail) onSelectSession(detail);
+      } else {
+        setBranchError("创建分支失败，请重试");
+      }
+    } catch (e) {
+      console.error("创建分支失败:", e);
       setBranchError("创建分支失败，请重试");
+    } finally {
+      setBranchingId(null);
     }
   };
 
@@ -534,10 +559,11 @@ export default function SessionHistory({
                 e.stopPropagation();
                 handleRestore(session);
               }}
-              className="flex items-center gap-1 text-xs text-accent hover:text-accent-hover transition-colors"
+              disabled={restoringId === session.id}
+              className="flex items-center gap-1 text-xs text-accent hover:text-accent-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              <FiRotateCcw className="w-3 h-3" />
-              恢复
+              <FiRotateCcw className={`w-3 h-3 ${restoringId === session.id ? "animate-spin" : ""}`} />
+              {restoringId === session.id ? "恢复中..." : "恢复"}
             </button>
             <div className="relative">
               <button
@@ -585,12 +611,13 @@ export default function SessionHistory({
                 e.stopPropagation();
                 handleBranch(session);
               }}
-              className="flex items-center gap-1 text-xs text-text-secondary hover:text-text transition-colors"
+              disabled={branchingId === session.id}
+              className="flex items-center gap-1 text-xs text-text-secondary hover:text-text transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               title="从此会话创建分支"
               aria-label={`分支会话 ${session.title || "未命名会话"}`}
             >
-              <FiGitBranch className="w-3 h-3" />
-              分支
+              <FiGitBranch className={`w-3 h-3 ${branchingId === session.id ? "animate-spin" : ""}`} />
+              {branchingId === session.id ? "分支中..." : "分支"}
             </button>
             <button
               onClick={(e) => {
@@ -799,9 +826,10 @@ export default function SessionHistory({
         open={deleteConfirm.open}
         title="删除会话"
         message={`确定要删除会话「${deleteConfirm.sessionTitle}」吗？此操作不可撤销。`}
-        confirmLabel="删除"
+        confirmLabel={deletingId ? "删除中..." : "删除"}
         cancelLabel="取消"
         variant="danger"
+        confirmDisabled={!!deletingId}
         onConfirm={handleDeleteConfirm}
         onCancel={() => setDeleteConfirm({ open: false, sessionId: "", sessionTitle: "" })}
       />

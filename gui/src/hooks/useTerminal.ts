@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 
 // 终端输出条目
 export interface TerminalOutput {
@@ -12,6 +12,15 @@ export function useTerminal() {
   const [isRunning, setIsRunning] = useState(false);
   const [history, setHistory] = useState<string[]>([]);
   const historyIndex = useRef(-1);
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // 执行终端命令
   const executeCommand = useCallback(
@@ -34,17 +43,21 @@ export function useTerminal() {
           command,
           cwd: null,
         });
+        if (!isMountedRef.current) return;
         setOutputs((prev) => [
           ...prev,
           { data: result + "\n", stream: "stdout" as const },
         ].slice(-1000));
       } catch (e) {
+        if (!isMountedRef.current) return;
         setOutputs((prev) => [
           ...prev,
           { data: `${e}\n`, stream: "stderr" as const },
         ].slice(-1000));
       } finally {
-        setIsRunning(false);
+        if (isMountedRef.current) {
+          setIsRunning(false);
+        }
       }
     },
     [isRunning]

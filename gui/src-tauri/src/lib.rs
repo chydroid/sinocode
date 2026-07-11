@@ -2105,7 +2105,7 @@ async fn replace_in_files(
     };
 
     // 先用 grep_content 逻辑找到所有匹配
-    let matches = grep_content(project_root, pattern.clone()).await?;
+    let matches = grep_content(state, project_root, pattern.clone()).await?;
 
     let regex_pattern = if use_regex {
         Some(regex::Regex::new(&pattern).map_err(|e| format!("无效正则: {}", e))?)
@@ -2182,25 +2182,31 @@ async fn apply_replacements(
 
 /// 格式化文件
 #[tauri::command]
-async fn format_file(path: String) -> Result<Option<String>, String> {
-    let ext = std::path::Path::new(&path)
+async fn format_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<Option<String>, String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+    let ext = validated
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_string();
 
+    let validated_str = validated.to_string_lossy().to_string();
     let (formatter, args): (String, Vec<String>) = match ext.as_str() {
-        "rs" => ("rustfmt".to_string(), vec!["--emit".to_string(), "stdout".to_string(), path.clone()]),
+        "rs" => ("rustfmt".to_string(), vec!["--emit".to_string(), "stdout".to_string(), validated_str.clone()]),
         "ts" | "tsx" | "js" | "jsx" => (
             "npx".to_string(),
-            vec!["prettier".to_string(), "--parser".to_string(), ext_to_prettier_parser(&ext), path.clone()],
+            vec!["prettier".to_string(), "--parser".to_string(), ext_to_prettier_parser(&ext), validated_str.clone()],
         ),
         "py" => ("python".to_string(), vec!["-m".to_string(), "black".to_string(), "-".to_string()]),
-        "go" => ("gofmt".to_string(), vec![path.clone()]),
+        "go" => ("gofmt".to_string(), vec![validated_str.clone()]),
         _ => return Ok(None),
     };
 
-    let content = tokio::fs::read_to_string(&path)
+    let content = tokio::fs::read_to_string(&validated)
         .await
         .map_err(|e| format!("读取文件失败: {}", e))?;
 
@@ -2273,14 +2279,17 @@ fn ext_to_prettier_parser(ext: &str) -> String {
 /// 列出目录内容
 #[tauri::command]
 async fn list_directory(
+    state: tauri::State<'_, Arc<AppState>>,
     path: String,
 ) -> Result<Vec<FileEntry>, String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
     let mut entries = Vec::new();
     let ignore_dirs = [
         ".git", "node_modules", "target", "__pycache__", ".vs", "dist", "build",
     ];
 
-    let mut read_dir = tokio::fs::read_dir(&path)
+    let mut read_dir = tokio::fs::read_dir(&validated)
         .await
         .map_err(|e| format!("读取目录失败: {}", e))?;
 
@@ -2320,9 +2329,12 @@ async fn list_directory(
 
 /// 列出文件（兼容旧前端接口）
 #[tauri::command]
-async fn list_files(path: String) -> Result<Vec<FileEntry>, String> {
+async fn list_files(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<Vec<FileEntry>, String> {
     // 复用 list_directory 实现
-    list_directory(path).await
+    list_directory(state, path).await
 }
 
 /// 列出项目所有文件（相对路径），用于 @file 引用补全
@@ -2527,10 +2539,13 @@ async fn delete_file(
 /// 跳过隐藏目录和常见忽略目录（node_modules、target 等）。
 #[tauri::command]
 async fn search_files(
+    state: tauri::State<'_, Arc<AppState>>,
     path: String,
     pattern: String,
 ) -> Result<Vec<String>, String> {
-    let root = std::path::PathBuf::from(&path);
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+    let root = validated;
     let pattern_lower = pattern.to_lowercase();
 
     // 使用 spawn_blocking 将同步 I/O 移到专用线程池，避免阻塞 tokio 运行时
@@ -2578,10 +2593,13 @@ async fn search_files(
 /// 返回匹配的文件路径、行号和预览。
 #[tauri::command]
 async fn grep_content(
+    state: tauri::State<'_, Arc<AppState>>,
     path: String,
     pattern: String,
 ) -> Result<Vec<GrepResult>, String> {
-    let root = std::path::PathBuf::from(&path);
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+    let root = validated;
 
     // 使用 spawn_blocking 将同步 I/O 移到专用线程池，避免阻塞 tokio 运行时
     let results = tokio::task::spawn_blocking(move || {
@@ -2634,6 +2652,11 @@ async fn grep_content(
 // Tauri Commands - 配置
 // =============================================================================
 
+/// 掩码敏感字符串，统一返回固定掩码，避免泄露长度、前缀或后缀。
+fn mask_secret(_s: &str) -> String {
+    "***".to_string()
+}
+
 /// 获取配置
 #[tauri::command]
 async fn get_config(
@@ -2646,11 +2669,17 @@ async fn get_config(
         .iter()
         .map(|(k, v)| (k.clone(), format!("{:?}", v).to_lowercase()))
         .collect();
+    // 向前端返回掩码后的 API Key，避免敏感信息泄露
+    let api_keys: HashMap<String, String> = config
+        .api_keys
+        .iter()
+        .map(|(k, v)| (k.clone(), mask_secret(v)))
+        .collect();
     Ok(AppConfig {
         model: config.general.default_model.clone(),
         default_model: config.general.default_model.clone(),
         default_provider: config.general.default_provider.clone(),
-        api_keys: config.api_keys.clone(),
+        api_keys,
         theme: config.general.theme.clone(),
         language: config.general.language.clone(),
         tool_permissions,
@@ -2776,6 +2805,17 @@ fn git_command() -> tokio::process::Command {
     cmd
 }
 
+/// 校验 Git 用户参数不以 `-` 开头，防止选项注入（如 `--exec`、`-c`）
+fn validate_git_arg(arg: &str, kind: &str) -> Result<(), String> {
+    if arg.starts_with('-') {
+        return Err(format!("{} 不能以 '-' 开头: {}", kind, arg));
+    }
+    if arg.is_empty() {
+        return Err(format!("{} 不能为空", kind));
+    }
+    Ok(())
+}
+
 /// 获取 Git 状态（git status --porcelain=v1）
 #[tauri::command]
 async fn git_status(
@@ -2813,9 +2853,10 @@ async fn git_diff(
     state: tauri::State<'_, Arc<AppState>>,
     file: String,
 ) -> Result<String, String> {
+    validate_git_arg(&file, "diff 文件路径")?;
     let project_root = get_project_root(&state).await;
     let output = git_command()
-        .args(["diff", "--no-color", &file])
+        .args(["diff", "--no-color", "--", &file])
         .current_dir(&project_root)
         .output()
         .await
@@ -2886,19 +2927,16 @@ async fn compare_files(
 ) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
 
-    // 解析为绝对路径（相对路径基于项目根目录）
-    let path_a = std::path::Path::new(&file_a);
-    let abs_a = if path_a.is_absolute() {
-        path_a.to_path_buf()
-    } else {
-        std::path::Path::new(&project_root).join(&file_a)
-    };
-    let path_b = std::path::Path::new(&file_b);
-    let abs_b = if path_b.is_absolute() {
-        path_b.to_path_buf()
-    } else {
-        std::path::Path::new(&project_root).join(&file_b)
-    };
+    // 拒绝绝对路径，强制基于项目根目录
+    if std::path::Path::new(&file_a).is_absolute() {
+        return Err("文件 A 不能使用绝对路径".to_string());
+    }
+    if std::path::Path::new(&file_b).is_absolute() {
+        return Err("文件 B 不能使用绝对路径".to_string());
+    }
+
+    let abs_a = validate_path_within_root(&file_a, &project_root, true).await?;
+    let abs_b = validate_path_within_root(&file_b, &project_root, true).await?;
 
     // 验证文件存在
     if !abs_a.exists() {
@@ -2937,11 +2975,18 @@ async fn git_commit(
     files: Vec<String>,
     message: String,
 ) -> Result<(), String> {
+    if message.trim().is_empty() {
+        return Err("提交信息不能为空".to_string());
+    }
+    for f in &files {
+        validate_git_arg(f, "提交文件路径")?;
+    }
+
     let project_root = get_project_root(&state).await;
 
     // git add
     let mut add_cmd = git_command();
-    add_cmd.arg("add").args(&files).current_dir(&project_root);
+    add_cmd.arg("add").arg("--").args(&files).current_dir(&project_root);
     let add_output = add_cmd
         .output()
         .await
@@ -3068,6 +3113,7 @@ async fn git_checkout(
     state: tauri::State<'_, Arc<AppState>>,
     branch: String,
 ) -> Result<(), String> {
+    validate_git_arg(&branch, "分支名")?;
     let project_root = get_project_root(&state).await;
     let output = git_command()
         .args(["checkout", &branch])
@@ -3202,7 +3248,17 @@ async fn set_config(
                 .map_err(|e| format!("无效的压缩阈值: {}", e))?;
         }
         "project_root" => {
-            config.general.project_root = Some(value);
+            let root_path = std::path::Path::new(&value);
+            if !root_path.is_absolute() {
+                return Err("project_root 必须为绝对路径".to_string());
+            }
+            let canonical = tokio::fs::canonicalize(root_path)
+                .await
+                .map_err(|e| format!("project_root 无法解析: {}", e))?;
+            if !canonical.is_dir() {
+                return Err("project_root 必须是目录".to_string());
+            }
+            config.general.project_root = Some(canonical.to_string_lossy().to_string());
         }
         "plan_mode" => {
             config.agent.plan_mode = value
@@ -3970,6 +4026,11 @@ async fn validate_path_within_root(
 
     let target = std::path::Path::new(path);
 
+    // 拒绝绝对路径输入，强制所有路径基于 project_root 解析
+    if target.is_absolute() {
+        return Err(format!("路径 '{}' 为绝对路径，已拒绝（安全限制）", path));
+    }
+
     // 拒绝包含 .. 组件的路径
     for component in target.components() {
         if let std::path::Component::ParentDir = component {
@@ -3977,11 +4038,7 @@ async fn validate_path_within_root(
         }
     }
 
-    let target_abs = if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        root_canonical.join(target)
-    };
+    let target_abs = root_canonical.join(target);
 
     if must_exist {
         let target_canonical = tokio::fs::canonicalize(&target_abs)
@@ -4646,15 +4703,21 @@ async fn update_plugin_config(
 /// - Linux/Mac: 优先用户登录 Shell（$SHELL），回退 bash → sh
 #[tauri::command]
 async fn execute_terminal_command(
+    state: tauri::State<'_, Arc<AppState>>,
     command: String,
     cwd: Option<String>,
 ) -> Result<String, String> {
-    let work_dir = cwd.unwrap_or_else(|| ".".to_string());
+    let project_root = get_project_root(&state).await;
+    let work_dir = match cwd {
+        Some(dir) => validate_path_within_root(&dir, &project_root, true).await?,
+        None => std::path::PathBuf::from(&project_root),
+    };
+    let work_dir_str = work_dir.to_string_lossy().to_string();
 
     // 构造命令执行
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        build_terminal_command(&command, &work_dir),
+        build_terminal_command(&command, &work_dir_str),
     )
     .await
     .map_err(|_| "命令执行超时 (30秒)".to_string())?
@@ -4709,14 +4772,17 @@ async fn build_terminal_command(
             command
         );
 
-        tokio::process::Command::new(shell)
-            .args(shell_arg.split_whitespace())
+        let mut cmd = tokio::process::Command::new(shell);
+        cmd.args(shell_arg.split_whitespace())
             .arg(&wrapped)
             .current_dir(work_dir)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .await
+            .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        cmd.output().await
     }
 
     #[cfg(not(windows))]
@@ -5247,7 +5313,7 @@ async fn list_checkpoints(
 ) -> Result<Vec<CheckpointMetaDto>, String> {
     let cp_callback = state.checkpoint_callback.read().await;
     let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
-    let manager = callback.lock().await;
+    let manager = callback.manager();
     let checkpoints = manager.list_checkpoints();
     let result: Vec<CheckpointMetaDto> = checkpoints
         .iter()
@@ -5271,7 +5337,7 @@ async fn diff_with_current(
 ) -> Result<CheckpointDiffDto, String> {
     let cp_callback = state.checkpoint_callback.read().await;
     let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
-    let manager = callback.lock().await;
+    let manager = callback.manager();
     let diff = manager
         .diff_with_current(&checkpoint_id)
         .await
@@ -5289,7 +5355,7 @@ async fn diff_checkpoints(
 ) -> Result<CheckpointDiffDto, String> {
     let cp_callback = state.checkpoint_callback.read().await;
     let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
-    let manager = callback.lock().await;
+    let manager = callback.manager();
     let diff = manager
         .diff_checkpoints(&from_id, &to_id)
         .await
@@ -5333,7 +5399,7 @@ async fn rewind_checkpoint(
 ) -> Result<RewindResultDto, String> {
     let cp_callback = state.checkpoint_callback.read().await;
     let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
-    let manager = callback.lock().await;
+    let manager = callback.manager();
     let result = manager
         .rewind(&checkpoint_id)
         .await
@@ -5360,7 +5426,7 @@ async fn rewind_last_checkpoint(
 ) -> Result<RewindResultDto, String> {
     let cp_callback = state.checkpoint_callback.read().await;
     let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
-    let manager = callback.lock().await;
+    let manager = callback.manager();
     let result = manager
         .rewind_last()
         .await

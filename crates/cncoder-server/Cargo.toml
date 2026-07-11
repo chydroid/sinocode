@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-server"
-version = "0.1.31"
+version = "0.1.32"
 edition = "2021"
 description = "CnCoder 本地 HTTP 服务：供 GUI 调用的后端 API"
 authors = ["CnCoder Team"]
@@ -42,6 +42,9 @@ chrono = { workspace = true }
 
 # 目录路径
 dirs = { workspace = true }
+
+# 常量时间比较（认证侧信道防护）
+subtle = { workspace = true }
 
 # 内部依赖
 cncoder-core = { workspace = true }

@@ -46,14 +46,20 @@ export default function SymbolSearch({ isOpen, onClose, onOpenFile, workingDir }
   const [isSearching, setIsSearching] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const requestSeqRef = useRef(0);
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
+    isMountedRef.current = true;
     if (isOpen) {
       setQuery("");
       setResults([]);
       setSelectedIndex(0);
       setTimeout(() => inputRef.current?.focus(), 50);
     }
+    return () => {
+      isMountedRef.current = false;
+    };
   }, [isOpen]);
 
   useEffect(() => {
@@ -71,15 +77,15 @@ export default function SymbolSearch({ isOpen, onClose, onOpenFile, workingDir }
         const symbols = await invoke<SymbolSearchResult[]>("search_symbols", {
           query,
         });
-        if (seq !== requestSeqRef.current) return;
+        if (seq !== requestSeqRef.current || !isMountedRef.current) return;
         setResults(symbols || []);
         setSelectedIndex(0);
       } catch (e) {
-        if (seq !== requestSeqRef.current) return;
+        if (seq !== requestSeqRef.current || !isMountedRef.current) return;
         toast("warning", `搜索符号失败: ${String(e)}`);
         setResults([]);
       }
-      if (seq === requestSeqRef.current) {
+      if (seq === requestSeqRef.current && isMountedRef.current) {
         setIsSearching(false);
       }
     }, 300);

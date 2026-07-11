@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   FiCpu,
@@ -62,24 +62,53 @@ export default function AgentViewPanel({ onClose }: AgentViewPanelProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+  // 防止轮询并发堆积
+  const isRefreshingRef = useRef(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const refresh = useCallback(async () => {
+    if (isRefreshingRef.current) return;
+    isRefreshingRef.current = true;
     setLoading(true);
     setError(null);
     try {
       const result = await invoke<SubagentInfo[]>("list_subagents");
+      if (!isMountedRef.current) return;
       setSubagents(result || []);
     } catch (e) {
+      if (!isMountedRef.current) return;
       setError(String(e));
       setSubagents([]);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
+      isRefreshingRef.current = false;
     }
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     refresh();
-    const timer = setInterval(refresh, 2000);
-    return () => clearInterval(timer);
+
+    const scheduleNext = () => {
+      if (!isMountedRef.current) return;
+      timerRef.current = setTimeout(async () => {
+        if (!isMountedRef.current) return;
+        await refresh();
+        scheduleNext();
+      }, 2000);
+    };
+    scheduleNext();
+
+    return () => {
+      isMountedRef.current = false;
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+      }
+    };
   }, [refresh]);
 
   const handleCancel = useCallback(async (id: string) => {

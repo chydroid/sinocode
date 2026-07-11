@@ -4,6 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.32] - 2026-07-11
+
+### Fixed — Rust 核心锁/IO、前端稳定性、Server 安全校验
+
+- **修复 Rust 核心锁跨 await 与同步 IO 阻塞**（`cncoder-core`）：
+  - `CheckpointManager` 改为内部可变性（`Mutex<Vec<CheckpointMeta>>`），所有方法从 `&mut self` 改为 `&self`
+  - `EditTransactionManager` 移除外部 `tokio::sync::Mutex`，直接持有 `Arc<CheckpointManager>`
+  - 文件/索引保存改为 `tokio::fs` 异步操作，避免异步运行时阻塞
+  - `agent.rs` 持久记忆注入改为读锁调用，适配新的检查点接口
+- **修复前端组件卸载后 setState 与异步竞态**（`gui/src`）：为 `AgentViewPanel`、`Dashboard`、`DiffViewer`、`GitPanel`、`Layout`、`MemoryPanel`、`PluginManager`、`SearchPanel`、`SymbolSearch`、`SessionHistory`、`Settings`、`TaskTreeView`、`ChatPanel`、`useTerminal`、`useSessions` 等组件/Hooks 增加 `isMountedRef` 挂载守卫与请求序列号
+- **修复 Server 认证侧信道**（`cncoder-server/src/main.rs`）：使用 `subtle` crate 的 `ConstantTimeEq` 进行常量时间字符串比较，消除时序攻击风险
+- **修复模型名校验**（`cncoder-server/src/handlers/models.rs`、`chat.rs`）：在模型切换与对话接口增加非空检查、安全字符校验（字母/数字/`_` `-` `.` `:` `/`）以及已注册提供商可用列表存在性校验，防止注入与无效模型调用
+- **新增错误码**（`cncoder-server/src/error.rs`）：`INVALID_MODEL`、`INVALID_PROVIDER` 返回 `400 Bad Request`
+
+### 验证
+
+- Clippy: 0 warnings (`-D warnings`，需 `CARGO_INCREMENTAL=0` 绕过 rustc 1.96 增量编译 ICE)
+- Rust tests: 全部通过
+- TypeScript: 0 errors
+- Vitest: 144/144 passed
+
 ## [0.1.31] - 2026-07-11
 
 ### Fixed — 交互输入框、Git 面板、自定义模型配置、项目根目录持久化

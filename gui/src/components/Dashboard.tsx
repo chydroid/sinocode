@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   FiActivity,
@@ -108,6 +108,15 @@ export default function Dashboard() {
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   const fetchStats = useCallback(async () => {
     try {
       setLoading(true);
@@ -116,13 +125,17 @@ export default function Dashboard() {
         invoke<DashboardStats>("get_dashboard_stats"),
         invoke<SessionMetadata[]>("list_sessions"),
       ]);
+      if (!isMountedRef.current) return;
       setStats(data);
       setSessions(sessionList);
       setError(null);
     } catch (e) {
+      if (!isMountedRef.current) return;
       setError(String(e));
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -134,13 +147,17 @@ export default function Dashboard() {
         invoke<DashboardStats>("get_dashboard_stats"),
         invoke<SessionMetadata[]>("list_sessions"),
       ]);
+      if (!isMountedRef.current) return;
       setStats(data);
       setSessions(sessionList);
       setError(null);
     } catch (e) {
+      if (!isMountedRef.current) return;
       setError(String(e));
     } finally {
-      setRefreshing(false);
+      if (isMountedRef.current) {
+        setRefreshing(false);
+      }
     }
   }, []);
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from './Toast';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -98,15 +98,27 @@ const CheckpointMode: React.FC = () => {
     | null
   >(null);
 
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   const loadCheckpoints = useCallback(async () => {
     setLoading(true);
     try {
       const result = await invoke<CheckpointMetaDto[]>('list_checkpoints');
+      if (!isMountedRef.current) return;
       setCheckpoints(result);
     } catch (e) {
       toast('error', `加载检查点失败: ${e}`);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -125,13 +137,17 @@ const CheckpointMode: React.FC = () => {
         const result = await invoke<CheckpointDiffDto>('diff_with_current', {
           checkpointId: selectedCheckpoint,
         });
+        if (!isMountedRef.current) return;
         setDiff(result);
         setSelectedFile(result.changedFiles[0]?.path ?? null);
       } catch (e) {
         toast('error', `获取 diff 失败: ${e}`);
+        if (!isMountedRef.current) return;
         setDiff(null);
       } finally {
-        setLoading(false);
+        if (isMountedRef.current) {
+          setLoading(false);
+        }
       }
     })();
   }, [selectedCheckpoint]);
@@ -320,10 +336,20 @@ const GitDiffMode: React.FC = () => {
   const [patch, setPatch] = useState<string>('');
   const [loading, setLoading] = useState(false);
 
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   const loadFiles = useCallback(async () => {
     setLoading(true);
     try {
       const result = await invoke<FileChangeInfo[]>('git_diff_files');
+      if (!isMountedRef.current) return;
       setFiles(result);
       // 自动选中第一个文件
       if (result.length > 0 && !selectedFile) {
@@ -332,7 +358,9 @@ const GitDiffMode: React.FC = () => {
     } catch (e) {
       toast('error', `加载变更文件失败: ${e}`);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   }, [selectedFile]);
 
@@ -351,12 +379,16 @@ const GitDiffMode: React.FC = () => {
       setLoading(true);
       try {
         const result = await invoke<string>('git_diff', { file: selectedFile });
+        if (!isMountedRef.current) return;
         setPatch(result);
       } catch (e) {
         toast('error', `获取 diff 失败: ${e}`);
+        if (!isMountedRef.current) return;
         setPatch('');
       } finally {
-        setLoading(false);
+        if (isMountedRef.current) {
+          setLoading(false);
+        }
       }
     })();
   }, [selectedFile]);

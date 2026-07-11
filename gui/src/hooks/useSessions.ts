@@ -16,17 +16,32 @@ export function useSessions() {
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 请求序列号，防止旧搜索结果覆盖新搜索结果（竞态条件）
   const searchSeqRef = useRef(0);
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (searchTimerRef.current) {
+        clearTimeout(searchTimerRef.current);
+      }
+    };
+  }, []);
 
   // 加载会话列表
   const loadSessions = useCallback(async () => {
     setIsLoading(true);
     try {
       const result = await invoke<SessionMetadata[]>("list_sessions");
+      if (!isMountedRef.current) return;
       setSessions(result);
     } catch (err) {
       console.error("加载会话列表失败:", err);
     } finally {
-      setIsLoading(false);
+      if (isMountedRef.current) {
+        setIsLoading(false);
+      }
     }
   }, []);
 

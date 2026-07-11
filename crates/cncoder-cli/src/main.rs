@@ -627,7 +627,7 @@ impl ReplSession {
                     e
                 })
                 .ok()?;
-            McpClient::from_transport_config(&transport_config)
+            McpClient::from_transport_config(&transport_config).ok()?
         } else {
             // 向后兼容：使用 command/args/env 格式
             let command = config.get("command").and_then(|v| v.as_str())?;

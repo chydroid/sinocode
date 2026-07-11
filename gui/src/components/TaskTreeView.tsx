@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "./Toast";
 import { accessibleClick } from "../utils/a11y";
@@ -139,21 +139,34 @@ export default function TaskTreeView({ onClose }: TaskTreeViewProps) {
   const [newTaskParent, setNewTaskParent] = useState<string>("");
   const [newTaskPriority, setNewTaskPriority] = useState<TaskPriority>("medium");
 
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // 加载任务树
   const loadTasks = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const result = await invoke<TaskNode[]>("task_tree_list");
+      if (!isMountedRef.current) return;
       setRoots(result || []);
     } catch (e) {
       // 后端可能尚未实现，使用空列表作为降级
       console.warn("加载任务树失败:", e);
       toast("warning", `加载任务树失败：${String(e)}`);
+      if (!isMountedRef.current) return;
       setRoots([]);
       setError(`加载任务树失败：${String(e)}`);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 

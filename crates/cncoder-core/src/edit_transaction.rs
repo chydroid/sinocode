@@ -91,15 +91,15 @@ pub struct EditTransaction {
 /// manager.rollback(&tx_id).await?;
 /// ```
 pub struct EditTransactionManager {
-    /// 关联的检查点管理器（共享，因为 CheckpointManager 本身需要 &mut self）
-    checkpoint: Arc<Mutex<CheckpointManager>>,
+    /// 关联的检查点管理器（CheckpointManager 内部已使用 Mutex，无需再包一层 async Mutex）
+    checkpoint: Arc<CheckpointManager>,
     /// 事务表（事务 ID → 事务元数据）
     transactions: Arc<Mutex<HashMap<String, EditTransaction>>>,
 }
 
 impl EditTransactionManager {
     /// 创建事务管理器
-    pub fn new(checkpoint: Arc<Mutex<CheckpointManager>>) -> Self {
+    pub fn new(checkpoint: Arc<CheckpointManager>) -> Self {
         Self {
             checkpoint,
             transactions: Arc::new(Mutex::new(HashMap::new())),
@@ -128,16 +128,16 @@ impl EditTransactionManager {
         let now = Utc::now();
 
         // 创建检查点（保存事务开始前的文件状态）
-        let cp_id = {
-            let mut mgr = self.checkpoint.lock().await;
-            mgr.create_checkpoint(
+        // CheckpointManager 内部已做同步保护，此处直接调用异步方法，不持外部锁跨 await
+        let cp_id = self
+            .checkpoint
+            .create_checkpoint(
                 CheckpointTrigger::Manual,
                 format!("事务开始: {}", description),
                 affected_files.clone(),
                 &[],
             )
-            .await?
-        };
+            .await?;
 
         let tx = EditTransaction {
             id: id.clone(),
@@ -217,10 +217,9 @@ impl EditTransactionManager {
             (tx.checkpoint_id.clone(), tx.clone())
         };
 
-        // 执行回滚（释放事务锁后再获取检查点锁，避免死锁）
+        // 执行回滚（CheckpointManager 内部已做同步保护，无需外部锁）
         if let Some(cp_id) = checkpoint_id {
-            let mgr = self.checkpoint.lock().await;
-            mgr.rewind(&cp_id).await?;
+            self.checkpoint.rewind(&cp_id).await?;
         }
 
         let txs = self.transactions.lock().await;
@@ -415,7 +414,7 @@ mod tests {
             50,
         )
         .unwrap();
-        let tx_manager = EditTransactionManager::new(Arc::new(Mutex::new(manager)));
+        let tx_manager = EditTransactionManager::new(Arc::new(manager));
         (project_dir, storage_dir, tx_manager)
     }
 

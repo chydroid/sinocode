@@ -36,18 +36,11 @@ pub async fn get_config(
     Ok(Json(config_value))
 }
 
-/// 掩码敏感字符串，保留前4位和后4位
+/// 掩码敏感字符串
 ///
-/// 使用字符边界安全切片，避免在多字节 UTF-8 字符中间切割。
-fn mask_secret(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= 8 {
-        "*".repeat(chars.len())
-    } else {
-        let prefix: String = chars[..4].iter().collect();
-        let suffix: String = chars[chars.len()-4..].iter().collect();
-        format!("{}****{}", prefix, suffix)
-    }
+/// 统一返回固定掩码，避免泄露长度、前缀或后缀信息。
+fn mask_secret(_s: &str) -> String {
+    "***".to_string()
 }
 
 /// 更新配置
@@ -70,7 +63,18 @@ pub async fn update_config(
         config.general.context_window = window;
     }
     if let Some(root) = req.project_root {
-        config.general.project_root = Some(root);
+        // 校验 project_root 必须为已存在的目录，防止通过配置切换读写任意目录
+        let root_path = std::path::Path::new(&root);
+        if !root_path.is_absolute() {
+            return Err(ApiError::bad_request("project_root 必须为绝对路径"));
+        }
+        let canonical = tokio::fs::canonicalize(root_path)
+            .await
+            .map_err(|e| ApiError::bad_request(format!("project_root 无法解析: {}", e)))?;
+        if !canonical.is_dir() {
+            return Err(ApiError::bad_request("project_root 必须是目录"));
+        }
+        config.general.project_root = Some(canonical.to_string_lossy().to_string());
     }
     if let Some(enabled) = req.network_enabled {
         config.sandbox.network_enabled = enabled;

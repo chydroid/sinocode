@@ -432,6 +432,8 @@ export default function Settings({ onClose }: SettingsProps) {
         console.error("Failed to get MCP server status:", err);
       }
 
+      if (!mountedRef.current) return;
+
       const servers: McpServerInfo[] = mcpPlugins.map(p => {
         const name = p.name.replace("mcp:", "");
         const cmdMatch = p.description.match(/\(([^)]+)\)/);
@@ -450,9 +452,12 @@ export default function Settings({ onClose }: SettingsProps) {
     } catch (err) {
       console.error("Failed to load MCP servers:", err);
       toast("error", `加载 MCP 服务器列表失败: ${err}`);
+      if (!mountedRef.current) return;
       setMcpServers([]);
     } finally {
-      setMcpLoading(false);
+      if (mountedRef.current) {
+        setMcpLoading(false);
+      }
     }
   }, []);
 
@@ -468,13 +473,17 @@ export default function Settings({ onClose }: SettingsProps) {
     setHooksLoading(true);
     try {
       const hooks = await invoke<HookEntry[]>("list_hooks");
+      if (!mountedRef.current) return;
       setHooksList(hooks);
     } catch (err) {
       console.error("Failed to load hooks:", err);
       toast("error", `加载 Hooks 失败: ${err}`);
+      if (!mountedRef.current) return;
       setHooksList([]);
     } finally {
-      setHooksLoading(false);
+      if (mountedRef.current) {
+        setHooksLoading(false);
+      }
     }
   }, []);
 
@@ -538,12 +547,16 @@ export default function Settings({ onClose }: SettingsProps) {
     setToolsLoading(true);
     try {
       const tools = await invoke<ToolInfo[]>("list_available_tools");
+      if (!mountedRef.current) return;
       setAvailableTools(tools);
     } catch (err) {
       console.error("Failed to load available tools:", err);
+      if (!mountedRef.current) return;
       setAvailableTools([]);
     } finally {
-      setToolsLoading(false);
+      if (mountedRef.current) {
+        setToolsLoading(false);
+      }
     }
   }, []);
 

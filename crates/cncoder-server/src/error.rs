@@ -67,6 +67,16 @@ impl ApiError {
         Self::new("MODEL_SWITCH_FAILED", msg)
     }
 
+    /// 模型名称无效
+    pub fn invalid_model(msg: impl Into<String>) -> Self {
+        Self::new("INVALID_MODEL", msg)
+    }
+
+    /// 提供商无效或未注册
+    pub fn invalid_provider(msg: impl Into<String>) -> Self {
+        Self::new("INVALID_PROVIDER", msg)
+    }
+
     // ── 工具相关错误 ──
 
     /// 工具不存在
@@ -131,6 +141,7 @@ impl IntoResponse for ApiError {
             | "FILE_WRITE_FAILED" | "MODEL_SWITCH_FAILED" | "NO_PROVIDER" => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
+            "INVALID_MODEL" | "INVALID_PROVIDER" => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
 

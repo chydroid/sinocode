@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   FiX,
   FiPlus,
@@ -118,6 +118,18 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
   const [newMarketName, setNewMarketName] = useState("");
   const [newMarketSource, setNewMarketSource] = useState("");
 
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+  // 市场搜索请求序列号，防止旧结果覆盖新结果
+  const marketSearchSeqRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // 初始化加载
   useEffect(() => {
     loadPlugins();
@@ -154,6 +166,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
   // 加载市场源列表
   const loadMarketplaces = async () => {
     const sources = await listMarketplaces();
+    if (!isMountedRef.current) return;
     setMarketplaces(sources);
     if (sources.length > 0 && !selectedMarket) {
       setSelectedMarket(sources[0].name);
@@ -225,21 +238,26 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
 
   // 搜索市场技能（空查询返回全部）
   const handleMarketSearch = async () => {
+    const seq = ++marketSearchSeqRef.current;
     setIsSearching(true);
     try {
       const results = await searchMarketplace(
         searchQuery.trim(),
         selectedMarket || undefined
       );
+      if (seq !== marketSearchSeqRef.current || !isMountedRef.current) return;
       const sorted = [...results].sort((a, b) =>
         a.name.localeCompare(b.name, "zh-Hans")
       );
       setSearchResults(sorted);
     } catch (err) {
       console.error("搜索失败:", err);
+      if (seq !== marketSearchSeqRef.current || !isMountedRef.current) return;
       showFeedback("error", "搜索失败");
     } finally {
-      setIsSearching(false);
+      if (seq === marketSearchSeqRef.current && isMountedRef.current) {
+        setIsSearching(false);
+      }
     }
   };
 

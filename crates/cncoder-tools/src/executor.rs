@@ -29,6 +29,21 @@ use tokio::process::Child;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
+/// Windows 创建进程时隐藏控制台窗口的标志。
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+/// 创建外部命令，Windows 平台自动附加 `CREATE_NO_WINDOW` 标志，
+/// 避免每次调用都弹出控制台窗口。
+fn command_no_window(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// 后台进程输出缓冲区（跨异步任务共享）
 ///
 /// 由 spawn 时的读取任务写入，由 check/list 读取。
@@ -813,9 +828,11 @@ impl ToolExecutor {
                     }
                     Err(_) => {
                         warn!(
-                            "execute_mcp_tool: 工具 '{}' 调用超时（60秒），服务器 '{}' 可能无响应",
+                            "execute_mcp_tool: 工具 '{}' 调用超时（60秒），服务器 '{}' 可能无响应，正在终止进程树",
                             actual_tool_name, server_name
                         );
+                        // 超时后强制停止 MCP 客户端，终止整个进程树，防止僵尸进程残留
+                        let _ = client.stop().await;
                         return Err(ToolError::ExecutionFailed {
                             tool: tool_name.to_string(),
                             message: format!("MCP 工具调用超时 (60秒) (服务器: '{}', 工具: '{}')", server_name, actual_tool_name),
@@ -906,7 +923,7 @@ impl ToolExecutor {
         tracing::debug!("自定义工具命令: {} {}", command, final_args.join(" "));
 
         // 执行命令
-        let mut cmd = tokio::process::Command::new(command);
+        let mut cmd = command_no_window(command);
         cmd.args(&final_args)
             .current_dir(&cwd)
             .stdout(std::process::Stdio::piped())
@@ -1307,7 +1324,7 @@ impl ToolExecutor {
             ("sh", "-c")
         };
 
-        let mut child_cmd = tokio::process::Command::new(shell);
+        let mut child_cmd = command_no_window(shell);
         child_cmd
             .arg(shell_arg)
             .arg(command)
@@ -3519,7 +3536,7 @@ async fn execute_search_content_with_ripgrep(
 ) -> ToolResult<ToolExecutionResult> {
     let file_glob = get_optional_string_arg(args, "glob");
 
-    let mut cmd = tokio::process::Command::new("rg");
+    let mut cmd = command_no_window("rg");
     cmd.arg("--line-number")
        .arg("--color=never")
        .arg("--max-count=50")      // 每个文件最多 50 条匹配
@@ -3933,7 +3950,7 @@ async fn execute_run_command_streaming(
     shell_arg: &str,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let mut cmd = tokio::process::Command::new(shell);
+    let mut cmd = command_no_window(shell);
     cmd.arg(shell_arg)
         .arg(command)
         .current_dir(cwd)
@@ -4012,13 +4029,13 @@ async fn execute_run_command_streaming(
         }
     }).await;
 
-    // 超时时先 kill 进程，再等待退出（最多 3 秒）
+    // 超时时先终止整棵进程树，再等待退出（最多 3 秒）
     if read_result.is_err() {
         warn!(
-            "run_command: 命令读取超时（{:?}），正在 kill 进程",
+            "run_command: 命令读取超时（{:?}），正在终止进程树",
             effective_timeout
         );
-        let _ = child.start_kill();
+        child.terminate_tree();
         // 等待进程退出，最多 3 秒，避免无限阻塞
         let kill_wait = tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -4068,22 +4085,22 @@ async fn execute_run_command_streaming(
             -1
         }
         Err(_) => {
-            // 等待超时，强制 kill
-            warn!("run_command: 等待进程退出超时（5秒），进程可能是守护进程，正在强制 kill");
-            let _ = child.start_kill();
+            // 等待超时，强制终止整棵进程树
+            warn!("run_command: 等待进程退出超时（5秒），进程可能是守护进程，正在强制终止进程树");
+            child.terminate_tree();
             let kill_wait = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 child.wait(),
             ).await;
             match &kill_wait {
                 Ok(Ok(status)) => {
-                    warn!("run_command: 强制 kill 后进程已退出，退出码: {:?}", status.code());
+                    warn!("run_command: 强制终止进程树后进程已退出，退出码: {:?}", status.code());
                 }
                 Ok(Err(e)) => {
-                    warn!("run_command: 强制 kill 后等待进程退出失败: {}", e);
+                    warn!("run_command: 强制终止进程树后等待进程退出失败: {}", e);
                 }
                 Err(_) => {
-                    warn!("run_command: 强制 kill 后等待进程退出也超时（3秒），进程可能成为孤儿进程");
+                    warn!("run_command: 强制终止进程树后等待进程退出也超时（3秒），进程可能成为孤儿进程");
                 }
             }
             -1
@@ -4237,7 +4254,7 @@ async fn execute_run_python(
     let start = Instant::now();
 
     // 构建并执行命令
-    let mut cmd = tokio::process::Command::new(python);
+    let mut cmd = command_no_window(python);
     cmd.arg(&temp_path)
         .current_dir(&context.working_dir)
         .stdout(std::process::Stdio::piped())
@@ -4320,7 +4337,7 @@ async fn execute_run_javascript(
     let start = Instant::now();
 
     // 构建并执行命令
-    let mut cmd = tokio::process::Command::new(node);
+    let mut cmd = command_no_window(node);
     cmd.arg(&temp_path)
         .current_dir(&context.working_dir)
         .stdout(std::process::Stdio::piped())
@@ -4398,7 +4415,7 @@ async fn execute_git_diff(
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
     let diff_args = get_optional_string_arg(args, "args").unwrap_or("");
-    let output = tokio::process::Command::new("git")
+    let output = command_no_window("git")
         .args(["diff"])
         .arg(diff_args)
         .current_dir(&context.working_dir)
@@ -4432,7 +4449,7 @@ async fn execute_git_status(
     _args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let output = tokio::process::Command::new("git")
+    let output = command_no_window("git")
         .args(["status", "--porcelain"])
         .current_dir(&context.working_dir)
         .output()
@@ -5359,8 +5376,14 @@ fn extract_zip(archive_path: &std::path::Path, dest: &std::path::Path) -> std::i
             .by_index(i)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         let entry_name = entry.name().to_string();
+        let entry_path = std::path::Path::new(&entry_name);
+        // 拒绝绝对路径条目，防止覆盖系统任意文件
+        if entry_path.is_absolute() {
+            tracing::warn!("跳过绝对路径的 zip 条目: {}", entry_name);
+            continue;
+        }
         // 拒绝包含 .. 的条目，防止 Zip Slip 路径遍历
-        if std::path::Path::new(&entry_name).components().any(|c| c == std::path::Component::ParentDir) {
+        if entry_path.components().any(|c| c == std::path::Component::ParentDir) {
             tracing::warn!("跳过包含路径遍历的 zip 条目: {}", entry_name);
             continue;
         }
@@ -5454,6 +5477,11 @@ fn safe_unpack_tar_entry<R: std::io::Read>(
     canonical_dest: &std::path::Path,
 ) -> std::io::Result<bool> {
     let entry_path = entry.path()?.into_owned();
+    // 拒绝绝对路径条目，防止覆盖系统任意文件
+    if entry_path.is_absolute() {
+        tracing::warn!("跳过绝对路径的 tar 条目: {}", entry_path.display());
+        return Ok(false);
+    }
     // 拒绝任何包含 `..` 组件的条目路径，阻断 `../` 逃逸。
     if entry_path
         .components()
@@ -5920,7 +5948,7 @@ fn get_http_request_client(
 /// 这是必需的，因为仅基于字面量 host 检查会被 DNS rebinding / 域名指向内网 IP
 /// 这类攻击绕过。但实际的网络请求可能在 DNS 检查之后再次解析，所以调用方
 /// 还应在拿到 socket addr 之后再次校验（TOCTOU 缓解）。
-fn is_internal_address(host: &str, resolve_dns: bool) -> bool {
+pub(crate) fn is_internal_address(host: &str, resolve_dns: bool) -> bool {
     let host = host.trim_end_matches('.');
 
     // 云元数据端点
@@ -6503,7 +6531,7 @@ async fn execute_git_log(
         .and_then(|v| v.as_u64())
         .unwrap_or(10);
 
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = command_no_window("git");
     cmd.args(["log", "--oneline"])
         .arg(format!("-{}", count))
         .current_dir(&context.working_dir)
@@ -6551,7 +6579,7 @@ async fn execute_git_show(
         message: "缺少必需参数 revision".to_string(),
     })?;
 
-    let output = tokio::process::Command::new("git")
+    let output = command_no_window("git")
         .args(["show", revision])
         .current_dir(&context.working_dir)
         .stdout(std::process::Stdio::piped())
@@ -6615,7 +6643,7 @@ async fn execute_git_branch(
         }
     };
 
-    let output = tokio::process::Command::new("git")
+    let output = command_no_window("git")
         .args(&cmd_args)
         .current_dir(&context.working_dir)
         .stdout(std::process::Stdio::piped())
@@ -6684,7 +6712,7 @@ async fn execute_git_add(
     }
 
     // 构造 git add 命令：git add -- <file1> <file2> ...
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = command_no_window("git");
     cmd.arg("add").arg("--");
     for f in &validated_files {
         cmd.arg(f);
@@ -6753,7 +6781,7 @@ async fn execute_git_commit(
                 validated_files.push(s.to_string());
             }
 
-            let mut add_cmd = tokio::process::Command::new("git");
+            let mut add_cmd = command_no_window("git");
             add_cmd.arg("add").arg("--");
             for f in &validated_files {
                 add_cmd.arg(f);
@@ -6780,7 +6808,7 @@ async fn execute_git_commit(
     }
 
     // 执行提交：git commit -m <message>
-    let output = tokio::process::Command::new("git")
+    let output = command_no_window("git")
         .args(["commit", "-m", message])
         .current_dir(&context.working_dir)
         .stdout(std::process::Stdio::piped())
@@ -6803,7 +6831,7 @@ async fn execute_git_commit(
     }
 
     // 尝试获取新提交的哈希：git rev-parse HEAD
-    let hash = tokio::process::Command::new("git")
+    let hash = command_no_window("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(&context.working_dir)
         .stdout(std::process::Stdio::piped())
@@ -6814,7 +6842,7 @@ async fn execute_git_commit(
         .unwrap_or_default();
 
     // 尝试获取提交统计：git show --stat --oneline HEAD
-    let stat = tokio::process::Command::new("git")
+    let stat = command_no_window("git")
         .args(["show", "--stat", "--oneline", "HEAD"])
         .current_dir(&context.working_dir)
         .stdout(std::process::Stdio::piped())
@@ -6890,7 +6918,7 @@ async fn execute_git_blame(
     }
 
     // 构造命令：git blame -L <start>,<end> --line-porcelain <file>
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = command_no_window("git");
     cmd.arg("blame");
     if let (Some(s), Some(e)) = (start_line, end_line) {
         cmd.arg("-L").arg(format!("{},{}", s, e));
@@ -6976,7 +7004,7 @@ async fn execute_git_push(
     let remote = args.get("remote").and_then(|v| v.as_str()).unwrap_or("origin");
     let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = command_no_window("git");
     cmd.arg("push");
     if force {
         cmd.arg("--force");
@@ -7048,7 +7076,7 @@ async fn execute_create_pull_request(
     }
 
     // 检测 gh CLI 是否可用
-    let gh_check = tokio::process::Command::new("gh")
+    let gh_check = command_no_window("gh")
         .arg("--version")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -7062,7 +7090,7 @@ async fn execute_create_pull_request(
         ));
     }
 
-    let mut cmd = tokio::process::Command::new("gh");
+    let mut cmd = command_no_window("gh");
     cmd.arg("pr").arg("create").arg("--title").arg(title);
 
     // 使用 --body- 从 stdin 读取 body，避免命令行长度限制和转义问题
@@ -7115,7 +7143,7 @@ async fn execute_git_stash(
 ) -> ToolResult<ToolExecutionResult> {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
 
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = command_no_window("git");
     cmd.arg("stash");
 
     match action {
@@ -7191,7 +7219,7 @@ async fn execute_git_checkout(
     validate_git_ref(branch)?;
     let create = args.get("create").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = command_no_window("git");
     cmd.arg("checkout");
     if create {
         cmd.arg("-b");
@@ -7243,7 +7271,7 @@ async fn execute_git_merge(
     validate_git_ref(branch)?;
     let no_ff = args.get("no_ff").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = command_no_window("git");
     cmd.arg("merge");
     if no_ff {
         cmd.arg("--no-ff");
@@ -7294,7 +7322,7 @@ async fn execute_git_rebase(
     let abort = args.get("abort").and_then(|v| v.as_bool()).unwrap_or(false);
     let continue_rebase = args.get("continue_").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = command_no_window("git");
     cmd.arg("rebase");
 
     if abort {
@@ -7503,7 +7531,7 @@ async fn execute_docker_run(
         .unwrap_or(120);
 
     // 检测 docker 是否可用
-    let docker_check = tokio::process::Command::new("docker")
+    let docker_check = command_no_window("docker")
         .arg("--version")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -7528,7 +7556,7 @@ async fn execute_docker_run(
         .as_millis();
     let container_label = format!("cncoder-{}-{}-{}", std::process::id(), timestamp_ms, counter);
 
-    let mut cmd = tokio::process::Command::new("docker");
+    let mut cmd = command_no_window("docker");
     cmd.arg("run");
 
     if remove {
@@ -7620,7 +7648,7 @@ async fn execute_docker_run(
         )),
         Err(_) => {
             // 超时：尝试清理容器
-            let _ = tokio::process::Command::new("docker")
+            let _ = command_no_window("docker")
                 .arg("rm").arg("-f").arg(&container_label)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -7779,7 +7807,7 @@ async fn execute_grep_with_ripgrep(
 ) -> ToolResult<ToolExecutionResult> {
     let file_pattern = get_optional_string_arg(args, "file_pattern");
 
-    let mut cmd = tokio::process::Command::new("rg");
+    let mut cmd = command_no_window("rg");
     cmd.arg("--line-number")
        .arg("--color=never")
        .arg("--max-count=50")      // 每个文件最多 50 条匹配
@@ -8442,7 +8470,7 @@ async fn execute_list_processes(
         ("sh", "-c", "ps aux")
     };
 
-    let output = tokio::process::Command::new(shell)
+    let output = command_no_window(shell)
         .arg(shell_arg)
         .arg(command)
         .stdout(std::process::Stdio::piped())
@@ -8935,7 +8963,7 @@ async fn execute_clipboard_read(
 ) -> ToolResult<ToolExecutionResult> {
     #[cfg(target_os = "windows")]
     {
-        let output = tokio::process::Command::new("powershell")
+        let output = command_no_window("powershell")
             .args(["-NoProfile", "-command", "Get-Clipboard -Raw"])
             .output()
             .await
@@ -8989,7 +9017,7 @@ async fn execute_clipboard_write(
         let escaped = text.replace('\'', "''");
         let ps_command = format!("Set-Clipboard -Value '{}'", escaped);
 
-        let output = tokio::process::Command::new("powershell")
+        let output = command_no_window("powershell")
             .args(["-NoProfile", "-command", &ps_command])
             .output()
             .await
@@ -9383,7 +9411,7 @@ pub(crate) async fn run_tool_command(
     working_dir: &Path,
     timeout_secs: u64,
 ) -> Result<(i32, String, String), String> {
-    let mut cmd = tokio::process::Command::new(program);
+    let mut cmd = command_no_window(program);
     cmd.args(args)
         .current_dir(working_dir)
         .stdin(std::process::Stdio::null())

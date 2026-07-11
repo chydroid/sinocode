@@ -80,11 +80,21 @@ export default function Layout() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [isConnected, setIsConnected] = useState(false);
 
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // 加载应用配置
   useEffect(() => {
     const loadConfig = async () => {
       try {
         const cfg = await invoke<AppConfig>("get_config");
+        if (!isMountedRef.current) return;
         setConfig(cfg);
       } catch (e) {
         console.error("加载配置失败:", e);
@@ -93,22 +103,36 @@ export default function Layout() {
     loadConfig();
   }, []);
 
-  // 定期健康检查
+  // 定期健康检查（使用 setTimeout 链式调度，避免并发请求堆积）
   useEffect(() => {
     if (!config?.default_provider) return;
 
     const checkHealth = async () => {
       try {
         const healthy = await invoke<boolean>("health_check");
+        if (!isMountedRef.current) return;
         setIsConnected(healthy);
       } catch {
+        if (!isMountedRef.current) return;
         setIsConnected(false);
       }
     };
 
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNext = () => {
+      if (!isMountedRef.current) return;
+      timer = setTimeout(async () => {
+        if (!isMountedRef.current) return;
+        await checkHealth();
+        scheduleNext();
+      }, 30000);
+    };
+
     checkHealth();
-    const interval = setInterval(checkHealth, 30000);
-    return () => clearInterval(interval);
+    scheduleNext();
+    return () => {
+      if (timer) clearTimeout(timer);
+    };
   }, [config?.default_provider]);
 
   const displayModelName = agentModelName || config?.default_model || config?.model || "";

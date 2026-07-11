@@ -5,6 +5,7 @@
 // =============================================================================
 
 use crate::error::ApiError;
+use crate::handlers::models::{is_valid_model_name, validate_model_exists};
 use crate::state::AppState;
 use crate::types::{ChatMessageInfo, ChatRequest, SseEvent};
 use axum::extract::{Path, State};
@@ -52,9 +53,19 @@ pub async fn chat(
         .await
         .map_err(|_| ApiError::session_not_found(&session_id))?;
 
-    // 获取当前配置
+    // 获取当前配置并校验模型名
     let config = state.config.read().await;
     let model = req.model.unwrap_or_else(|| config.general.default_model.clone());
+    if model.trim().is_empty() {
+        return Err(ApiError::invalid_model("模型名称不能为空"));
+    }
+    if !is_valid_model_name(&model) {
+        return Err(ApiError::invalid_model("模型名称包含非法字符"));
+    }
+    {
+        let router = state.router.read().await;
+        validate_model_exists(&router, &model)?;
+    }
     let provider_name = config.general.default_provider.clone();
     let max_iterations = config.agent.max_iterations;
     drop(config);

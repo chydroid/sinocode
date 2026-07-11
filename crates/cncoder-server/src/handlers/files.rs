@@ -82,7 +82,10 @@ fn normalize_path(path: &Path) -> PathBuf {
 ///    防止攻击者在 project_root 内创建指向 project_root 外（如 /etc）的 symlink
 ///
 /// 注意：canonicalize 在路径不存在时会返回 Err，此时仅保留词法校验结果。
-fn validate_path_within_root(file_path: &str, project_root: &Path) -> Result<PathBuf, ApiError> {
+async fn validate_path_within_root(
+    file_path: &str,
+    project_root: &Path,
+) -> Result<PathBuf, ApiError> {
     let path = Path::new(file_path);
     if path.is_absolute() {
         return Err(ApiError::bad_request(format!(
@@ -108,11 +111,12 @@ fn validate_path_within_root(file_path: &str, project_root: &Path) -> Result<Pat
 
     // 符号链接逃逸防护：若路径已存在，解析真实物理路径后再次校验。
     // canonicalize 会跟随所有符号链接，返回真实路径。
-    if full_path.exists() {
-        match std::fs::canonicalize(&full_path) {
+    if tokio::fs::try_exists(&full_path).await.unwrap_or(false) {
+        match tokio::fs::canonicalize(&full_path).await {
             Ok(canonical) => {
                 // project_root 自身也需 canonicalize 以保证比较基准一致
-                let canonical_root = std::fs::canonicalize(project_root)
+                let canonical_root = tokio::fs::canonicalize(project_root)
+                    .await
                     .unwrap_or_else(|_| project_root.to_path_buf());
                 if !canonical.starts_with(&canonical_root) {
                     return Err(ApiError::bad_request(format!(
@@ -225,7 +229,7 @@ pub async fn read_file(
     let project_root = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
     drop(config);
 
-    let path = validate_path_within_root(&query.path, Path::new(&project_root))?;
+    let path = validate_path_within_root(&query.path, Path::new(&project_root)).await?;
 
     if !path.exists() {
         return Err(ApiError::file_not_found(&query.path));
@@ -272,7 +276,7 @@ pub async fn write_file(
     let project_root = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
     drop(config);
 
-    let path = validate_path_within_root(&req.path, Path::new(&project_root))?;
+    let path = validate_path_within_root(&req.path, Path::new(&project_root)).await?;
 
     // 写入内容大小限制：防止超大写入导致 OOM 或磁盘耗尽
     const MAX_WRITE_SIZE: usize = 10 * 1024 * 1024; // 10 MiB
@@ -314,7 +318,7 @@ pub async fn edit_file(
     let project_root = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
     drop(config);
 
-    let path = validate_path_within_root(&req.path, Path::new(&project_root))?;
+    let path = validate_path_within_root(&req.path, Path::new(&project_root)).await?;
 
     if !path.exists() {
         return Err(ApiError::file_not_found(&req.path));
@@ -422,21 +426,21 @@ mod tests {
     /// TC-2.1: project_root 为已存在目录时不应误拒合法相对路径
     /// 这是 Round 2 发现的 P1 bug：Path::starts_with 按组件比较，
     /// 当 project_root="." 且 full_path 不含 "." 前缀时被误判为逃逸
-    #[test]
-    fn test_validate_path_within_root_dot_project_root() {
+    #[tokio::test]
+    async fn test_validate_path_within_root_dot_project_root() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
         let mut f = std::fs::File::create(root.join("test.txt")).unwrap();
         writeln!(f, "hello").unwrap();
 
-        let result = validate_path_within_root("test.txt", root);
+        let result = validate_path_within_root("test.txt", root).await;
         assert!(result.is_ok(), "合法相对路径被误拒: {:?}", result.err());
     }
 
     /// TC-2.2: 绝对路径应被拒绝
-    #[test]
-    fn test_validate_path_within_root_rejects_absolute() {
+    #[tokio::test]
+    async fn test_validate_path_within_root_rejects_absolute() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let abs_path = if cfg!(windows) {
@@ -444,40 +448,40 @@ mod tests {
         } else {
             "/etc/passwd"
         };
-        let result = validate_path_within_root(abs_path, root);
+        let result = validate_path_within_root(abs_path, root).await;
         assert!(result.is_err(), "绝对路径未被拒绝");
     }
 
     /// TC-2.3: 路径遍历 `../` 应被拒绝
-    #[test]
-    fn test_validate_path_within_root_rejects_traversal() {
+    #[tokio::test]
+    async fn test_validate_path_within_root_rejects_traversal() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
-        let result = validate_path_within_root("../../../etc/passwd", root);
+        let result = validate_path_within_root("../../../etc/passwd", root).await;
         assert!(result.is_err(), "路径遍历未被拒绝");
     }
 
     /// TC-2.4: 不存在路径应通过词法校验（仅在 canonicalize 时拒绝）
-    #[test]
-    fn test_validate_path_within_root_nonexistent() {
+    #[tokio::test]
+    async fn test_validate_path_within_root_nonexistent() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
-        let result = validate_path_within_root("nonexistent_file.txt", root);
+        let result = validate_path_within_root("nonexistent_file.txt", root).await;
         assert!(result.is_ok(), "不存在的相对路径应通过词法校验");
     }
 
     /// TC-2.5: 正常子目录路径应通过
-    #[test]
-    fn test_validate_path_within_root_subdir() {
+    #[tokio::test]
+    async fn test_validate_path_within_root_subdir() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
         std::fs::create_dir_all(root.join("subdir/nested")).unwrap();
         std::fs::write(root.join("subdir/nested/file.txt"), "content").unwrap();
 
-        let result = validate_path_within_root("subdir/nested/file.txt", root);
+        let result = validate_path_within_root("subdir/nested/file.txt", root).await;
         assert!(result.is_ok(), "子目录路径应通过: {:?}", result.err());
     }
 }

@@ -42,6 +42,8 @@ export default function SearchPanel({
   const inputRef = useRef<HTMLInputElement>(null);
   // 请求序号，防止旧请求结果覆盖新请求结果
   const requestSeqRef = useRef(0);
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
 
   // 替换模式状态
   const [replaceText, setReplaceText] = useState("");
@@ -52,6 +54,7 @@ export default function SearchPanel({
 
   // 打开时重置并聚焦
   useEffect(() => {
+    isMountedRef.current = true;
     if (isOpen) {
       setQuery("");
       setResults([]);
@@ -60,6 +63,9 @@ export default function SearchPanel({
       if (initialMode) setMode(initialMode);
       setTimeout(() => inputRef.current?.focus(), 50);
     }
+    return () => {
+      isMountedRef.current = false;
+    };
   }, [isOpen, initialMode]);
 
   // 防抖搜索（替换模式不自动搜索，需点击预览按钮）
@@ -90,8 +96,8 @@ export default function SearchPanel({
             path: projectRoot,
             pattern: query,
           });
-          // 丢弃过期请求结果
-          if (seq !== requestSeqRef.current) return;
+          // 丢弃过期请求结果，或组件已卸载
+          if (seq !== requestSeqRef.current || !isMountedRef.current) return;
           setResults(files.map((f) => ({ path: f, type: "file" as const })));
         } else {
           const matches = await invoke<
@@ -100,8 +106,8 @@ export default function SearchPanel({
             path: projectRoot,
             pattern: query,
           });
-          // 丢弃过期请求结果
-          if (seq !== requestSeqRef.current) return;
+          // 丢弃过期请求结果，或组件已卸载
+          if (seq !== requestSeqRef.current || !isMountedRef.current) return;
           setResults(
             matches.map((m) => ({
               path: m.path,
@@ -111,15 +117,16 @@ export default function SearchPanel({
             }))
           );
         }
+        if (!isMountedRef.current) return;
         setSelectedIndex(0);
       } catch (e) {
         console.error("搜索失败:", e);
         toast("error", `搜索失败: ${String(e)}`);
-        if (seq !== requestSeqRef.current) return;
+        if (seq !== requestSeqRef.current || !isMountedRef.current) return;
         setResults([]);
         setSearchError(true);
       }
-      if (seq === requestSeqRef.current) {
+      if (seq === requestSeqRef.current && isMountedRef.current) {
         setIsSearching(false);
       }
     }, 300);

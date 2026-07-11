@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 // 后端返回的插件信息格式
@@ -69,11 +69,21 @@ export function usePlugins() {
   const [editingPlugin, setEditingPlugin] = useState<string | null>(null);
   const [editConfig, setEditConfig] = useState<string>("");
 
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // 加载插件列表
   const loadPlugins = useCallback(async () => {
     setIsLoading(true);
     try {
       const result = await invoke<BackendPluginInfo[]>("list_plugins");
+      if (!isMountedRef.current) return;
       const extended: FrontendPluginInfo[] = result.map((p) => ({
         ...p,
         category: normalizeCategory(p.category || p.name),
@@ -84,7 +94,9 @@ export function usePlugins() {
     } catch (err) {
       console.error("加载插件列表失败:", err);
     } finally {
-      setIsLoading(false);
+      if (isMountedRef.current) {
+        setIsLoading(false);
+      }
     }
   }, []);
 
@@ -92,6 +104,7 @@ export function usePlugins() {
   const togglePlugin = useCallback(async (name: string, enabled: boolean) => {
     try {
       await invoke("toggle_plugin", { name, enabled });
+      if (!isMountedRef.current) return true;
       setPlugins((prev) =>
         prev.map((p) => (p.name === name ? { ...p, enabled } : p))
       );
@@ -109,13 +122,16 @@ export function usePlugins() {
     try {
       await invoke("install_plugin", { source: source.trim(), scope });
       await loadPlugins();
+      if (!isMountedRef.current) return true;
       setInstallingSource("");
       return true;
     } catch (err) {
       console.error("安装插件失败:", err);
       return false;
     } finally {
-      setIsInstalling(false);
+      if (isMountedRef.current) {
+        setIsInstalling(false);
+      }
     }
   }, [loadPlugins]);
 
@@ -123,6 +139,7 @@ export function usePlugins() {
   const uninstallPlugin = useCallback(async (name: string) => {
     try {
       await invoke("uninstall_plugin", { name });
+      if (!isMountedRef.current) return true;
       setPlugins((prev) => prev.filter((p) => p.name !== name));
       return true;
     } catch (err) {
@@ -137,6 +154,7 @@ export function usePlugins() {
       const config = await invoke<Record<string, unknown>>("get_plugin_config", {
         name,
       });
+      if (!isMountedRef.current) return config;
       setEditConfig(JSON.stringify(config, null, 2));
       setEditingPlugin(name);
       return config;
@@ -152,6 +170,7 @@ export function usePlugins() {
       try {
         const config = JSON.parse(configJson);
         await invoke("update_plugin_config", { name, config });
+        if (!isMountedRef.current) return true;
         setPlugins((prev) =>
           prev.map((p) =>
             p.name === name ? { ...p, config } : p

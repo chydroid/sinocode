@@ -52,6 +52,10 @@ impl ProcessTreeChild {
         self.child.start_kill()
     }
 
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
     pub fn id(&self) -> Option<u32> {
         self.child.id()
     }
@@ -166,9 +170,12 @@ mod windows_impl {
     /// 裸指针导致默认 `!Send`，这里显式声明 `Send` 以便其跨越 await 边界。
     pub struct SendHandle(pub HANDLE);
 
-    unsafe impl Send for SendHandle {}
+unsafe impl Send for SendHandle {}
+// HANDLE 仅用于 TerminateJobObject/CloseHandle，且 Drop 与 terminate 调用有明确的时序关系，
+// 跨线程共享句柄不会导致数据竞争。
+unsafe impl Sync for SendHandle {}
 
-    impl Drop for SendHandle {
+impl Drop for SendHandle {
         fn drop(&mut self) {
             let _ = unsafe { CloseHandle(self.0) };
         }

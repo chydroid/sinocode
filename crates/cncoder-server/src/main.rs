@@ -31,27 +31,47 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 /// 常量时间字符串比较，防止时序侧信道攻击
+///
+/// 使用 `subtle` crate 的 `ConstantTimeEq` trait，避免在长度不匹配时提前返回，
+/// 从而不泄露密钥长度或逐字节差异的时序信息。
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut result: u8 = 0;
-    for (x, y) in a.bytes().zip(b.bytes()) {
-        result |= x ^ y;
-    }
-    result == 0
+    use subtle::ConstantTimeEq;
+    a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
 /// 校验 Origin 是否为允许的本地源
 ///
 /// 仅允许 localhost / 127.0.0.1 / tauri 应用源，防止恶意网站通过浏览器发起跨域请求。
+/// 使用精确的主机:端口匹配，避免 `localhost.evil.com` 或 `localhost:1420.evil.com` 等前缀绕过。
 fn is_allowed_origin(origin: &axum::http::HeaderValue, _parts: &axum::http::request::Parts) -> bool {
     let s = origin.to_str().unwrap_or("");
-    // 精确匹配 host，防止 "localhost.evil.com" 等绕过
-    s == "http://localhost"
-        || s.starts_with("http://localhost:")
-        || s == "http://127.0.0.1"
-        || s.starts_with("http://127.0.0.1:")
+
+    fn is_localhost_http(origin: &str) -> bool {
+        let rest = match origin.strip_prefix("http://") {
+            Some(r) => r,
+            None => return false,
+        };
+        let host = match rest.find('/') {
+            Some(idx) => {
+                // Origin 不应包含路径部分
+                if idx != rest.len() - 1 {
+                    return false;
+                }
+                &rest[..idx]
+            }
+            None => rest,
+        };
+        // 允许 localhost 或 127.0.0.1，可选端口（仅数字）
+        let (name, port) = match host.rfind(':') {
+            Some(idx) => (&host[..idx], &host[idx + 1..]),
+            None => (host, ""),
+        };
+        let valid_host = name == "localhost" || name == "127.0.0.1";
+        let valid_port = port.is_empty() || port.parse::<u16>().is_ok();
+        valid_host && valid_port
+    }
+
+    is_localhost_http(s)
         || s == "tauri://localhost"
         || s == "http://tauri.localhost"
 }
