@@ -4,6 +4,20 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.30] - 2026-07-11
+
+### Changed — UI 优化：深色主题中间区域黑色背景 + 设置面板可拖拽 + 模型设置重排
+
+- **深色主题中间区域背景色改为黑色**（`index.css` + `Layout.tsx` + `Editor.tsx`）：新增 `--surface-middle` CSS 变量（深色=`#000000`、浅色=`#eff1f5`、高对比度=`#000000`），中间区域容器使用 `bg-surface-middle`；Monaco 编辑器定义 `vs-dark-black` 自定义主题，编辑器背景+行号槽+行高亮均改为黑色
+- **设置面板宽度可拖拽调节**（`Settings.tsx`）：左侧边缘新增拖拽分隔条，宽度从固定 520px 改为动态可调，最小值 520px（当前默认宽度），向左拖增大、向右拖缩小
+- **模型设置字段重排**（`Settings.tsx`）：默认提供商上移到第一项，默认模型下移到第三项（新顺序：默认提供商 → API 端点 → 默认模型）
+
+### 验证
+
+- TypeScript: 0 errors
+- Vitest: 144/144 passed
+- 浏览器渲染: 中间区域黑色背景 ✓、设置面板拖拽分隔条可见 ✓
+
 ## [0.1.29] - 2026-07-11
 
 ### Fixed — 三轮全面审计与 Bug 修复（6 项修复）

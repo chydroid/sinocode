@@ -538,7 +538,7 @@ export default function Layout() {
         )}
 
         {/* 中间区域：编辑器或仪表盘或 DiffViewer + 终端 */}
-        <div className="flex-1 flex flex-col overflow-hidden">
+        <div className="flex-1 flex flex-col overflow-hidden bg-surface-middle">
           <div className="flex-1 overflow-hidden">
             {dashboardVisible ? (
               <Dashboard />

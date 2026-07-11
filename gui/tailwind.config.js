@@ -40,6 +40,7 @@ export default {
           tertiary: 'var(--surface-tertiary)',
           hover: 'var(--surface-hover)',
           active: 'var(--surface-active)',
+          middle: 'var(--surface-middle)',
           // 向后兼容旧类名
           dark: 'var(--surface-secondary)',
           light: 'var(--surface-hover)',

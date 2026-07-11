@@ -168,6 +168,44 @@ export default function Settings({ onClose }: SettingsProps) {
   const [savedKey, setSavedKey] = useState<SettingKey | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("model");
 
+  // 设置面板宽度可拖拽调节（最小 520px = 默认宽度）
+  const MIN_SETTINGS_WIDTH = 520;
+  const [settingsWidth, setSettingsWidth] = useState(MIN_SETTINGS_WIDTH);
+  const settingsDragRef = useRef(false);
+  const settingsStartXRef = useRef(0);
+  const settingsStartWidthRef = useRef(MIN_SETTINGS_WIDTH);
+
+  const handleSettingsResizeStart = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    settingsDragRef.current = true;
+    settingsStartXRef.current = e.clientX;
+    settingsStartWidthRef.current = settingsWidth;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+  }, [settingsWidth]);
+
+  useEffect(() => {
+    const handleMouseMove = (e: MouseEvent) => {
+      if (!settingsDragRef.current) return;
+      // 面板在右侧，向左拖增大宽度
+      const delta = settingsStartXRef.current - e.clientX;
+      const newWidth = Math.max(MIN_SETTINGS_WIDTH, settingsStartWidthRef.current + delta);
+      setSettingsWidth(newWidth);
+    };
+    const handleMouseUp = () => {
+      if (!settingsDragRef.current) return;
+      settingsDragRef.current = false;
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+    document.addEventListener("mousemove", handleMouseMove);
+    document.addEventListener("mouseup", handleMouseUp);
+    return () => {
+      document.removeEventListener("mousemove", handleMouseMove);
+      document.removeEventListener("mouseup", handleMouseUp);
+    };
+  }, []);
+
   // 编辑器：保存时自动格式化（纯前端 localStorage，不走后端 config）
   const [autoFormat, setAutoFormat] = useState(
     () => typeof localStorage !== "undefined" && localStorage.getItem("cncoder:autoFormat") === "true"
@@ -607,21 +645,6 @@ export default function Settings({ onClose }: SettingsProps) {
         return (
           <div className="space-y-5">
             <SettingField
-              label="默认模型"
-              description="AI 代码助手的默认模型名称"
-              saving={savingKey === "default_model"}
-              saved={savedKey === "default_model"}
-            >
-              <input
-                type="text"
-                value={config.default_model ?? ""}
-                onChange={(e) => updateConfig("default_model", e.target.value)}
-                placeholder="例如: gpt-4o, claude-sonnet-4, deepseek-chat, mimo-7b"
-                className="input w-full"
-              />
-            </SettingField>
-
-            <SettingField
               label="默认提供商"
               description="AI 模型的提供商，本地模型选 Ollama/LM Studio，其他选自定义"
               saving={savingKey === "default_provider"}
@@ -665,6 +688,21 @@ export default function Settings({ onClose }: SettingsProps) {
                     ? "https://your-endpoint.com"
                     : "留空使用提供商默认端点"
                 }
+                className="input w-full"
+              />
+            </SettingField>
+
+            <SettingField
+              label="默认模型"
+              description="AI 代码助手的默认模型名称"
+              saving={savingKey === "default_model"}
+              saved={savedKey === "default_model"}
+            >
+              <input
+                type="text"
+                value={config.default_model ?? ""}
+                onChange={(e) => updateConfig("default_model", e.target.value)}
+                placeholder="例如: gpt-4o, claude-sonnet-4, deepseek-chat, mimo-7b"
                 className="input w-full"
               />
             </SettingField>
@@ -1434,7 +1472,15 @@ export default function Settings({ onClose }: SettingsProps) {
       />
 
       {/* Settings panel */}
-      <div className="relative w-[520px] max-w-full h-full bg-surface border-l border-border shadow-2xl flex flex-col animate-slide-in-right">
+      <div
+        className="relative h-full bg-surface border-l border-border shadow-2xl flex flex-col animate-slide-in-right"
+        style={{ width: settingsWidth, maxWidth: "100%" }}
+      >
+        {/* 拖拽分隔条（左边缘，可调节面板宽度） */}
+        <div
+          className="absolute left-0 top-0 bottom-0 w-1.5 cursor-col-resize bg-transparent hover:bg-accent/30 transition-colors z-10"
+          onMouseDown={handleSettingsResizeStart}
+        />
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-border">
           <span className="text-sm font-semibold text-text">设置</span>

@@ -593,6 +593,19 @@ export default function EditorPanel() {
       editorRef.current = editor;
       monacoRef.current = monacoInstance;
 
+      // 定义黑色背景的自定义深色主题
+      monacoInstance.editor.defineTheme("vs-dark-black", {
+        base: "vs-dark",
+        inherit: true,
+        rules: [],
+        colors: {
+          "editor.background": "#000000",
+          "editorGutter.background": "#000000",
+          "editor.lineHighlightBackground": "#1a1a1a",
+          "editor.lineHighlightBorder": "#000000",
+        },
+      });
+
       // Esc 拒绝补全
       editor.addCommand(
         monacoInstance.KeyCode.Escape,
@@ -693,8 +706,8 @@ export default function EditorPanel() {
 
   const currentTab = tabs.find((t) => t.path === activeTab);
 
-  // Monaco 主题跟随应用主题
-  const monacoTheme = isDark || isHighContrast ? "vs-dark" : "vs";
+  // Monaco 主题跟随应用主题（深色主题使用黑色背景的自定义主题）
+  const monacoTheme = isDark || isHighContrast ? "vs-dark-black" : "vs";
 
   return (
     <div className="flex flex-col h-full">
