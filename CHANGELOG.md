@@ -4,6 +4,34 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.29] - 2026-07-11
+
+### Fixed — 三轮全面审计与 Bug 修复（6 项修复）
+
+对整个项目执行 3 轮「审计 → 计划 → 实施」循环，每轮启动 4 个并行审查 agent 覆盖 Rust 核心、工具/沙箱、GUI 前端、Tauri/CLI/Server 四大领域。对 agent 报告逐条人工复核，剔除误报（测试代码 `.unwrap()`、`Command::new().args()` 误判为 shell 注入、已加守卫的代码误判为竞态等），仅修复经源码验证的真实 bug。
+
+#### Round 1: 服务端 OOM 防护 + 子代理 panic 安全
+
+- **HTTP 文件上传无大小限制**（`server/handlers/files.rs`）：`upload_file` 缺少文件大小检查，恶意请求可导致内存耗尽。新增 100MB 上限校验，超限返回 413 Payload Too Large
+- **HTTP 请求体无全局限制**（`server/main.rs`）：未配置 `DefaultBodyLimit` 层，所有 POST 端点均可被超大 body 攻击。新增 `DefaultBodyLimit::max(100MB)` 全局限制
+- **子代理 panic 导致僵尸进程**（`core/subagent.rs`）：`JoinSet` 中的子代理 future panic 会传播到父任务，且 `active_agents` 未清理。使用 `catch_unwind` 包裹 future，panic 转为 `CoreError::Internal`；`JoinSet` 完成后无条件扫描清理 `active_agents`
+
+#### Round 2: 调试日志泄漏 + Windows 保留设备名
+
+- **生产代码 eprintln! 污染 stderr**（`tools/process_tree.rs`）：`run_command_windows` 中遗留 7 处 `eprintln!("[run_cmd_win]...")` 调试输出，绕过日志级别过滤并污染 stderr。全部替换为 `debug!()`（tracing 宏），遵循项目日志规范
+- **插件名缺少 Windows 保留设备名校验**（`plugins/marketplace.rs`）：`validate_plugin_name` 仅检查路径遍历，未拦截 `CON`/`PRN`/`AUX`/`NUL`/`COM1-9`/`LPT1-9` 等 Windows 保留设备名，在 Windows 上安装此类名称的插件会失败。新增保留名检测 + 3 个单元测试
+
+#### Round 3: PowerShell 危险命令检测
+
+- **PowerShell 混淆绕过危险命令检测**（`tools/executor.rs`）：`is_dangerous_command` 的正则缺少 PowerShell 特有混淆模式，攻击者可用 `powershell -enc`（Base64 编码执行）、`Invoke-Expression`（eval 等价物）、`iwr | iex`（下载并执行）绕过。新增 4 个正则模式 + 2 个单元测试
+
+### 验证
+
+- Clippy: 0 warnings (`-D warnings`)
+- Rust tests: 全部通过（含新增 5 个测试）
+- TypeScript: 0 errors
+- Vitest: 144/144 passed
+
 ## [0.1.28] - 2026-07-10
 
 ### Fixed — 全面安全审计与 Bug 修复（4 批次，24 项修复）

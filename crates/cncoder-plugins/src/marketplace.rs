@@ -903,6 +903,30 @@ fn validate_plugin_name(name: &str) -> PluginResult<()> {
             name
         )));
     }
+
+    // Windows 保留设备名检查（CON, PRN, AUX, NUL, COM1-9, LPT1-9）
+    // 这些名称在 Windows 上无法作为文件/目录名，会导致安装失败
+    let upper = name.to_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+    ) || upper.starts_with("COM")
+        && upper.len() == 4
+        && upper.as_bytes()[3].is_ascii_digit()
+        && upper.as_bytes()[3] >= b'1'
+        && upper.as_bytes()[3] <= b'9'
+        || upper.starts_with("LPT")
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] >= b'1'
+            && upper.as_bytes()[3] <= b'9';
+    if is_reserved {
+        return Err(PluginError::Other(format!(
+            "无效的插件/技能名（Windows 保留设备名）: {}",
+            name
+        )));
+    }
+
     Ok(())
 }
 
@@ -1232,5 +1256,43 @@ mod tests {
     fn test_get_plugin_install_dir_invalid_scope() {
         let result = get_plugin_install_dir("invalid", "my-plugin", None);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_validate_plugin_name_valid() {
+        assert!(validate_plugin_name("my-skill").is_ok());
+        assert!(validate_plugin_name("my_skill_123").is_ok());
+        assert!(validate_plugin_name("a").is_ok());
+    }
+
+    #[test]
+    fn test_validate_plugin_name_traversal() {
+        assert!(validate_plugin_name("").is_err());
+        assert!(validate_plugin_name("../etc").is_err());
+        assert!(validate_plugin_name("a/b").is_err());
+        assert!(validate_plugin_name("a\\b").is_err());
+        assert!(validate_plugin_name("..").is_err());
+        assert!(validate_plugin_name(".").is_err());
+        assert!(validate_plugin_name(".hidden").is_err());
+        assert!(validate_plugin_name("a\0b").is_err());
+    }
+
+    #[test]
+    fn test_validate_plugin_name_windows_reserved() {
+        // Windows 保留设备名（不区分大小写）
+        assert!(validate_plugin_name("CON").is_err());
+        assert!(validate_plugin_name("con").is_err());
+        assert!(validate_plugin_name("Con").is_err());
+        assert!(validate_plugin_name("PRN").is_err());
+        assert!(validate_plugin_name("AUX").is_err());
+        assert!(validate_plugin_name("NUL").is_err());
+        assert!(validate_plugin_name("COM1").is_err());
+        assert!(validate_plugin_name("com9").is_err());
+        assert!(validate_plugin_name("LPT1").is_err());
+        assert!(validate_plugin_name("lpt9").is_err());
+        // 非保留名应通过
+        assert!(validate_plugin_name("COM10").is_ok());
+        assert!(validate_plugin_name("LPT0").is_ok());
+        assert!(validate_plugin_name("COMA").is_ok());
     }
 }

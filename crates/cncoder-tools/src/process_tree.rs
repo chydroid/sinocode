@@ -239,7 +239,7 @@ mod windows_impl {
 
         tokio::task::spawn_blocking(move || {
             let t0 = std::time::Instant::now();
-            eprintln!("[run_cmd_win] start");
+            debug!("[run_cmd_win] start");
             let mut cmd = std::process::Command::new(&program);
             cmd.args(&args)
                 .current_dir(&cwd)
@@ -252,7 +252,7 @@ mod windows_impl {
             // 启动子进程
             let mut child = cmd.spawn()?;
             let pid = child.id();
-            eprintln!("[run_cmd_win] spawned pid={} elapsed={:?}", pid, t0.elapsed());
+            debug!("[run_cmd_win] spawned pid={} elapsed={:?}", pid, t0.elapsed());
 
             // 将子进程加入 Job Object
             if let Err(e) = job.assign_pid(pid) {
@@ -271,9 +271,9 @@ mod windows_impl {
 
             // 等待进程退出或超时
             let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-            eprintln!("[run_cmd_win] waiting timeout_ms={}", timeout_ms);
+            debug!("[run_cmd_win] waiting timeout_ms={}", timeout_ms);
             let wait_result = unsafe { WaitForSingleObject(sync_handle, timeout_ms) };
-            eprintln!("[run_cmd_win] wait_result={:?} elapsed={:?}", wait_result.0, t0.elapsed());
+            debug!("[run_cmd_win] wait_result={:?} elapsed={:?}", wait_result.0, t0.elapsed());
 
             if wait_result == WAIT_TIMEOUT {
                 // 超时：终止整个 Job（包括孙子进程）
@@ -282,7 +282,7 @@ mod windows_impl {
                 // 给进程短暂时间退出，避免后续 wait 阻塞过久
                 let _ = unsafe { WaitForSingleObject(sync_handle, 3000) };
                 let _ = unsafe { CloseHandle(sync_handle) };
-                eprintln!("[run_cmd_win] timeout return elapsed={:?}", t0.elapsed());
+                debug!("[run_cmd_win] timeout return elapsed={:?}", t0.elapsed());
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "命令执行超时",
@@ -310,7 +310,7 @@ mod windows_impl {
             }
 
             let status = child.wait()?;
-            eprintln!("[run_cmd_win] success elapsed={:?}", t0.elapsed());
+            debug!("[run_cmd_win] success elapsed={:?}", t0.elapsed());
             Ok(std::process::Output {
                 status,
                 stdout,

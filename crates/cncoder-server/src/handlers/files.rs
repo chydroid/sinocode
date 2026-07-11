@@ -238,6 +238,19 @@ pub async fn read_file(
         )));
     }
 
+    // 文件大小限制：防止读取超大文件导致 OOM
+    const MAX_READ_SIZE: u64 = 10 * 1024 * 1024; // 10 MiB
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| ApiError::file_read_failed(e.to_string()))?;
+    if metadata.len() > MAX_READ_SIZE {
+        return Err(ApiError::bad_request(format!(
+            "文件过大（{} 字节），最大允许 {} 字节",
+            metadata.len(),
+            MAX_READ_SIZE
+        )));
+    }
+
     let content = tokio::fs::read_to_string(&path)
         .await
         .map_err(|e| ApiError::file_read_failed(e.to_string()))?;
@@ -260,6 +273,16 @@ pub async fn write_file(
     drop(config);
 
     let path = validate_path_within_root(&req.path, Path::new(&project_root))?;
+
+    // 写入内容大小限制：防止超大写入导致 OOM 或磁盘耗尽
+    const MAX_WRITE_SIZE: usize = 10 * 1024 * 1024; // 10 MiB
+    if req.content.len() > MAX_WRITE_SIZE {
+        return Err(ApiError::bad_request(format!(
+            "写入内容过大（{} 字节），最大允许 {} 字节",
+            req.content.len(),
+            MAX_WRITE_SIZE
+        )));
+    }
 
     // 自动创建父目录
     if let Some(parent) = path.parent() {

@@ -283,6 +283,7 @@ fn create_app(state: AppState) -> Router {
         )
         .layer(cors)
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
         .with_state(state)
 }
 

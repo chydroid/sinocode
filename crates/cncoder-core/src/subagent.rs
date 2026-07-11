@@ -18,7 +18,9 @@ use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::types::{RiskLevel, Tool, ToolCategory};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use futures::FutureExt;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -377,8 +379,21 @@ impl SubagentManager {
             });
         }
 
-        // 执行子代理循环
-        let result = self.run_agent_loop(&id, &config, &task).await;
+        // 执行子代理循环。
+        // 使用 catch_unwind 防止 run_agent_loop panic 时清理代码被跳过，
+        // 导致活跃子代理列表中永久残留 "Running" 状态的僵尸条目。
+        let result = AssertUnwindSafe(self.run_agent_loop(&id, &config, &task))
+            .catch_unwind()
+            .await
+            .map_err(|payload| {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "未知 panic".to_string());
+                CoreError::Internal(format!("子代理 [{}] panic: {}", id, msg))
+            })
+            .and_then(|r| r);
 
         // 计算执行时间
         let duration_ms = start_time.elapsed().as_millis() as u64;
@@ -528,7 +543,9 @@ impl SubagentManager {
         // 最终清理：JoinSet 已完全排空，任何仍标记为 Running 的代理都是僵尸
         // （panic 或取消导致 execute() 内部的状态更新未执行）。
         // 将它们标记为 Failed 并从列表中移除，防止 active_agents 列表无限增长。
-        if join_error_count > 0 {
+        // 无条件执行此清理——即使 catch_unwind 已在 execute() 中捕获 panic，
+        // 也作为安全网确保不会有残留。
+        {
             let mut agents = self.active_agents.write().await;
             let mut zombie_count = 0usize;
             for agent in agents.iter_mut() {
