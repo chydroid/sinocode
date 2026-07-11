@@ -25,8 +25,8 @@ use cncoder_core::session_store::{SessionData, SessionStore};
 use cncoder_core::slash_commands::{build_prompt as build_slash_prompt, SlashCommand};
 use cncoder_core::subagent::SubagentManager;
 use cncoder_core::task_tree::{TaskNode, TaskPriority, TaskStatus, TaskTree};
-use cncoder_models::provider::{ModelProvider, OpenAiProvider, ProviderConfig};
-use cncoder_models::router::ModelRouter;
+use cncoder_models::provider::{create_provider, ModelProvider, OpenAiProvider, ProviderConfig};
+use cncoder_models::router::{ModelRouter, RouterConfig};
 use cncoder_models::types::{
     ChatMessage as ModelChatMessage, ChatRequest, EffortLevel,
     ToolDefinition,
@@ -642,6 +642,150 @@ impl AppState {
         let router = self.router.read().await;
         let provider_name = router.default_provider_name()?;
         router.get_provider(provider_name).cloned()
+    }
+
+    /// 根据名称推断提供商类型
+    ///
+    /// 将 UI 中的下拉值（如 custom_openai / lmstudio）映射到内部 provider_type。
+    fn provider_type_for_name(name: &str) -> String {
+        match name.to_lowercase().as_str() {
+            "openai"
+            | "anthropic"
+            | "deepseek"
+            | "qwen"
+            | "zhipu"
+            | "wenxin"
+            | "ollama"
+            | "openrouter"
+            | "groq" => name.to_lowercase(),
+            "lmstudio" | "custom_openai" | "custom" => "openai".to_string(),
+            "custom_anthropic" => "anthropic".to_string(),
+            other => other.to_lowercase(),
+        }
+    }
+
+    /// 根据提供商类型与模型创建 ProviderConfig
+    ///
+    /// 返回 None 表示暂不支持的类型。api_key / secret_key 缺失时使用空字符串兜底，
+    /// 由具体提供商在请求时返回认证错误，避免配置阶段直接失败。
+    fn build_provider_config(
+        provider_type: &str,
+        model: &str,
+        api_key: Option<String>,
+        secret_key: Option<String>,
+    ) -> Option<ProviderConfig> {
+        let api_key = api_key.unwrap_or_default();
+        let secret_key = secret_key.unwrap_or_default();
+        let mut config = match provider_type.to_lowercase().as_str() {
+            "openai" => ProviderConfig::openai(api_key),
+            "anthropic" => ProviderConfig::anthropic(api_key),
+            "deepseek" => ProviderConfig::deepseek(api_key),
+            "qwen" => ProviderConfig::qwen(api_key),
+            "zhipu" => ProviderConfig::zhipu(api_key),
+            "wenxin" => ProviderConfig::wenxin(api_key, secret_key),
+            "ollama" => ProviderConfig::ollama(model),
+            "openrouter" => ProviderConfig::openrouter(api_key),
+            "groq" => ProviderConfig::groq(api_key),
+            _ => return None,
+        };
+        config.default_model = model.to_string();
+        Some(config)
+    }
+
+    /// 根据当前配置重建模型路由器和子代理管理器
+    ///
+    /// 在 default_provider / api_key / base_url 等模型相关配置变更后调用，
+    /// 使新配置无需重启应用即可生效。
+    async fn rebuild_router(&self) {
+        let config = self.config.read().await;
+        let mut router = ModelRouter::new();
+
+        // 收集所有需要注册的提供商条目（来自 providers 列表 + default_provider 兜底）
+        let mut entries: Vec<(String, String, String, Option<String>)> = config
+            .general
+            .providers
+            .iter()
+            .map(|e| (e.name.clone(), e.provider_type.clone(), e.model.clone(), e.base_url.clone()))
+            .collect();
+        let default_provider = config.general.default_provider.clone();
+        if !default_provider.is_empty()
+            && !entries
+                .iter()
+                .any(|(name, _, _, _)| name.to_lowercase() == default_provider.to_lowercase())
+        {
+            entries.push((
+                default_provider.clone(),
+                Self::provider_type_for_name(&default_provider),
+                config.general.default_model.clone(),
+                None,
+            ));
+        }
+
+        for (name, provider_type, model, base_url) in entries {
+            let api_key = config.get_api_key(&name);
+            let secret_key = config.api_keys.get(&format!("{}_secret", name)).cloned();
+            let Some(mut provider_config) =
+                Self::build_provider_config(&provider_type, &model, api_key, secret_key)
+            else {
+                continue;
+            };
+            if let Some(url) = base_url {
+                provider_config.base_url = url;
+            }
+
+            match create_provider(provider_config) {
+                Ok(provider) => {
+                    let route_config = match provider_type.as_str() {
+                        "anthropic" => Some(RouterConfig::anthropic()),
+                        _ => None,
+                    };
+                    router.add_provider(&name, provider, route_config);
+                    tracing::info!("已注册提供商: {} (类型: {}, 模型: {})", name, provider_type, model);
+                }
+                Err(e) => {
+                    tracing::warn!("重建路由器时注册提供商 {} 失败: {}", name, e);
+                }
+            }
+        }
+
+        if router.provider_count() == 0 {
+            tracing::warn!("重建路由器后未配置任何模型提供商，AI 聊天功能将不可用");
+        }
+        // 设置默认提供商为当前配置项
+        if !config.general.default_provider.is_empty() {
+            router.set_default_provider(config.general.default_provider.clone());
+        }
+        if !config.general.fallback_models.is_empty() {
+            router.set_fallback_models(config.general.fallback_models.clone());
+        }
+        drop(config);
+
+        // 更新路由器
+        {
+            let mut router_guard = self.router.write().await;
+            *router_guard = router;
+        }
+
+        // 重建子代理管理器（依赖默认 provider）
+        let new_manager: Option<Arc<SubagentManager>> = {
+            let router = self.router.read().await;
+            let default_provider_name = router.default_provider_name();
+            if let Some(name) = default_provider_name {
+                if let Some(provider) = router.get_provider(name) {
+                    let manager = SubagentManager::new(provider.clone(), self.executor.clone());
+                    tracing::info!("子代理管理器已重建（provider: {}）", name);
+                    Some(Arc::new(manager))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        {
+            let mut mgr_guard = self.subagent_manager.write().await;
+            *mgr_guard = new_manager;
+        }
     }
 
     /// 获取工具定义列表（用于 AgentLoop）
@@ -2618,13 +2762,27 @@ struct GitStatusEntry {
     file: String,
 }
 
+/// Windows 创建进程标志：不创建控制台窗口
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+/// 创建 Git 子进程，Windows 下附加 CREATE_NO_WINDOW 标志，避免弹窗
+fn git_command() -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// 获取 Git 状态（git status --porcelain=v1）
 #[tauri::command]
 async fn git_status(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<GitStatusEntry>, String> {
     let project_root = get_project_root(&state).await;
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args(["status", "--porcelain=v1"])
         .current_dir(&project_root)
         .output()
@@ -2656,7 +2814,7 @@ async fn git_diff(
     file: String,
 ) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args(["diff", "--no-color", &file])
         .current_dir(&project_root)
         .output()
@@ -2671,7 +2829,7 @@ async fn git_diff_all(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args(["diff", "--no-color"])
         .current_dir(&project_root)
         .output()
@@ -2693,7 +2851,7 @@ async fn git_diff_files(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<FileChangeInfo>, String> {
     let project_root = get_project_root(&state).await;
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args(["diff", "--name-status"])
         .current_dir(&project_root)
         .output()
@@ -2751,7 +2909,7 @@ async fn compare_files(
     }
 
     // git diff --no-index 返回码：0=相同，1=有差异，>1=错误
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args([
             "diff",
             "--no-index",
@@ -2782,7 +2940,7 @@ async fn git_commit(
     let project_root = get_project_root(&state).await;
 
     // git add
-    let mut add_cmd = tokio::process::Command::new("git");
+    let mut add_cmd = git_command();
     add_cmd.arg("add").args(&files).current_dir(&project_root);
     let add_output = add_cmd
         .output()
@@ -2796,7 +2954,7 @@ async fn git_commit(
     }
 
     // git commit
-    let commit_output = tokio::process::Command::new("git")
+    let commit_output = git_command()
         .args(["commit", "-m", &message])
         .current_dir(&project_root)
         .output()
@@ -2817,7 +2975,7 @@ async fn git_branch(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args(["branch", "--show-current"])
         .current_dir(&project_root)
         .output()
@@ -2838,7 +2996,7 @@ async fn git_branch_list(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<String>, String> {
     let project_root = get_project_root(&state).await;
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args(["branch", "--format=%(refname:short)"])
         .current_dir(&project_root)
         .output()
@@ -2864,7 +3022,7 @@ async fn git_push(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args(["push"])
         .current_dir(&project_root)
         .output()
@@ -2887,7 +3045,7 @@ async fn git_pull(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args(["pull"])
         .current_dir(&project_root)
         .output()
@@ -2911,7 +3069,7 @@ async fn git_checkout(
     branch: String,
 ) -> Result<(), String> {
     let project_root = get_project_root(&state).await;
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args(["checkout", &branch])
         .current_dir(&project_root)
         .output()
@@ -2940,7 +3098,7 @@ async fn git_stash(
         "drop" => vec!["stash", "drop"],
         other => return Err(format!("未知 stash 操作 '{}'，支持: list / push / pop / drop", other)),
     };
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args(&args)
         .current_dir(&project_root)
         .output()
@@ -2979,7 +3137,7 @@ async fn git_log(
 ) -> Result<Vec<GitLogEntry>, String> {
     let project_root = get_project_root(&state).await;
     let count = max_count.unwrap_or(50).to_string();
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args(["log", &format!("-{}", count), "--pretty=format:%H|%an|%ad|%s", "--date=short"])
         .current_dir(&project_root)
         .output()
@@ -3230,6 +3388,16 @@ async fn set_config(
     if let Err(e) = config_to_save.save() {
         return Err(format!("保存配置到文件失败: {}", e));
     }
+
+    // 模型相关配置变更后，无需重启即可重建路由器使新配置生效
+    let needs_router_rebuild = matches!(
+        key.as_str(),
+        "default_model" | "default_provider" | "base_url" | "context_window" | "inference_timeout_secs"
+    ) || key.starts_with("api_key.");
+    if needs_router_rebuild {
+        state.rebuild_router().await;
+    }
+
     Ok(())
 }
 

@@ -17,7 +17,7 @@ import {
   FiTrash2,
   FiFolderPlus,
 } from "react-icons/fi";
-import type { FileEntry } from "../types";
+import type { FileEntry, AppConfig } from "../types";
 
 // 根据文件扩展名获取图标
 function getFileIcon(filename: string) {
@@ -130,6 +130,22 @@ export default function FileTree() {
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
   const [dirChildren, setDirChildren] = useState<Map<string, FileEntry[]>>(new Map());
   const [rootPath, setRootPath] = useState<string>("");
+
+  // 启动时从配置恢复项目根目录
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const cfg = await invoke<AppConfig>("get_config");
+        if (!cancelled && cfg.project_root) {
+          setRootPath(cfg.project_root);
+        }
+      } catch (e) {
+        console.error("加载项目根目录失败:", e);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   // 右键菜单
   const [contextMenu, setContextMenu] = useState<{
@@ -314,6 +330,10 @@ export default function FileTree() {
       });
       if (selected && typeof selected === "string") {
         setRootPath(selected);
+        // 持久化到配置，重启后自动恢复
+        invoke("set_config", { key: "project_root", value: selected }).catch((e) => {
+          console.error("保存项目根目录失败:", e);
+        });
       }
     } catch (e) {
       const message = `打开文件夹失败: ${e}`;

@@ -16,6 +16,7 @@ import {
   FiRotateCcw,
   FiCheck,
   FiPlay,
+  FiAtSign,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -659,7 +660,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
     setInput(value);
     const textarea = e.target;
     textarea.style.height = "auto";
-    textarea.style.height = Math.min(textarea.scrollHeight, 150) + "px";
+    const minHeight = 88;
+    textarea.style.height = Math.min(Math.max(textarea.scrollHeight, minHeight), 150) + "px";
 
     // 斜杠命令补全
     if (value.startsWith("/")) {
@@ -1209,116 +1211,161 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
             ))}
           </div>
         )}
-        <div className="flex items-end gap-2">
-          <div className="relative flex-1">
-            {slashOpen && slashSuggestions.length > 0 && (
-              <div className="absolute bottom-full left-0 right-0 mb-1 max-h-48 overflow-auto bg-surface border border-border rounded shadow-lg z-50">
-                {slashSuggestions.map((s, i) => (
-                  <div
-                    key={s.name}
-                    className={`flex items-center gap-2 px-3 py-1.5 cursor-pointer text-xs ${
-                      i === slashIndex ? "bg-accent text-white" : "text-text hover:bg-surface-hover"
-                    }`}
-                    onMouseEnter={() => setSlashIndex(i)}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      setInput(`/${s.name} `);
-                      setSlashOpen(false);
-                    }}
-                  >
-                    <span className="font-mono">/{s.name}</span>
-                    <span
-                      className={`px-1 rounded text-[10px] ${
-                        s.category === "prompt"
-                          ? i === slashIndex ? "bg-white/20" : "bg-info/20 text-info"
-                          : s.category === "workflow"
-                          ? i === slashIndex ? "bg-white/20" : "bg-success/20 text-success"
-                          : s.category === "mode"
-                          ? i === slashIndex ? "bg-white/20" : "bg-warning/20 text-warning"
-                          : i === slashIndex ? "bg-white/20" : "bg-surface-hover text-text-secondary"
-                      }`}
-                    >
-                      {s.category === "prompt"
-                        ? t("slash.category.prompt")
+        <div className="relative flex-1">
+          {slashOpen && slashSuggestions.length > 0 && (
+            <div className="absolute bottom-full left-0 right-0 mb-1 max-h-48 overflow-auto bg-surface border border-border rounded shadow-lg z-50">
+              {slashSuggestions.map((s, i) => (
+                <div
+                  key={s.name}
+                  className={`flex items-center gap-2 px-3 py-1.5 cursor-pointer text-xs ${
+                    i === slashIndex ? "bg-accent text-white" : "text-text hover:bg-surface-hover"
+                  }`}
+                  onMouseEnter={() => setSlashIndex(i)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setInput(`/${s.name} `);
+                    setSlashOpen(false);
+                  }}
+                >
+                  <span className="font-mono">/{s.name}</span>
+                  <span
+                    className={`px-1 rounded text-[10px] ${
+                      s.category === "prompt"
+                        ? i === slashIndex ? "bg-white/20" : "bg-info/20 text-info"
                         : s.category === "workflow"
-                        ? t("slash.category.workflow")
+                        ? i === slashIndex ? "bg-white/20" : "bg-success/20 text-success"
                         : s.category === "mode"
-                        ? t("slash.category.mode")
-                        : t("slash.category.utility")}
-                    </span>
-                    <span className="text-text-tertiary truncate">{s.desc}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-            {refOpen && refCandidates.length > 0 && (
-              <div
-                className="absolute bottom-full left-0 right-0 mb-1 max-h-48 overflow-auto bg-surface border border-border rounded shadow-lg z-50"
-                role="listbox"
-                aria-label="@ 引用候选"
-              >
-                {refCandidates.map((c, i) => (
-                  <div
-                    key={`${c.label}-${i}`}
-                    role="option"
-                    aria-selected={i === refIndex}
-                    className={`flex items-center gap-2 px-3 py-1.5 cursor-pointer text-xs ${
-                      i === refIndex ? "bg-accent text-white" : "text-text hover:bg-surface-hover"
+                        ? i === slashIndex ? "bg-white/20" : "bg-warning/20 text-warning"
+                        : i === slashIndex ? "bg-white/20" : "bg-surface-hover text-text-secondary"
                     }`}
-                    onMouseEnter={() => setRefIndex(i)}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      insertRefCandidate(c);
-                    }}
                   >
-                    <span className="font-semibold truncate">{c.label}</span>
-                    <span className={i === refIndex ? "text-white/70 truncate" : "text-text-tertiary truncate"}>
-                      {c.detail}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-            <textarea
-              ref={textareaRef}
-              value={input}
-              onChange={handleInputChange}
-              onKeyDown={handleKeyDown}
-              onPaste={handlePaste}
-              placeholder={t("chat.input.placeholder")}
-              rows={1}
-              className="input w-full resize-none"
-            />
-          </div>
-          {agent.isRunning ? (
-            <button
-              onClick={() => agent.stopInference()}
-              className="btn-danger p-2"
-              title={t("chat.stop_generation")}
-              aria-label={t("chat.stop_generation")}
-            >
-              <FiSquare className="w-4 h-4" />
-            </button>
-          ) : replay ? (
-            <button
-              onClick={stopReplay}
-              className="btn-danger p-2"
-              title={t("chat.replay.stop_tooltip")}
-              aria-label={t("chat.replay.stop_tooltip")}
-            >
-              <FiSquare className="w-4 h-4" />
-            </button>
-          ) : (
-            <button
-              onClick={handleSend}
-              disabled={!input.trim() && pastedImages.length === 0}
-              className="btn-primary p-2"
-              title={!input.trim() && pastedImages.length === 0 ? t("chat.enter_message") : t("chat.send.tooltip")}
-              aria-label={!input.trim() && pastedImages.length === 0 ? t("chat.enter_message") : t("chat.send")}
-            >
-              <FiSend className="w-4 h-4" />
-            </button>
+                    {s.category === "prompt"
+                      ? t("slash.category.prompt")
+                      : s.category === "workflow"
+                      ? t("slash.category.workflow")
+                      : s.category === "mode"
+                      ? t("slash.category.mode")
+                      : t("slash.category.utility")}
+                  </span>
+                  <span className="text-text-tertiary truncate">{s.desc}</span>
+                </div>
+              ))}
+            </div>
           )}
+          {refOpen && refCandidates.length > 0 && (
+            <div
+              className="absolute bottom-full left-0 right-0 mb-1 max-h-48 overflow-auto bg-surface border border-border rounded shadow-lg z-50"
+              role="listbox"
+              aria-label="@ 引用候选"
+            >
+              {refCandidates.map((c, i) => (
+                <div
+                  key={`${c.label}-${i}`}
+                  role="option"
+                  aria-selected={i === refIndex}
+                  className={`flex items-center gap-2 px-3 py-1.5 cursor-pointer text-xs ${
+                    i === refIndex ? "bg-accent text-white" : "text-text hover:bg-surface-hover"
+                  }`}
+                  onMouseEnter={() => setRefIndex(i)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    insertRefCandidate(c);
+                  }}
+                >
+                  <span className="font-semibold truncate">{c.label}</span>
+                  <span className={i === refIndex ? "text-white/70 truncate" : "text-text-tertiary truncate"}>
+                    {c.detail}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          <textarea
+            ref={textareaRef}
+            value={input}
+            onChange={handleInputChange}
+            onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
+            placeholder={t("chat.input.placeholder")}
+            rows={4}
+            className="input w-full resize-none pb-9 min-h-[88px]"
+          />
+          {/* 底部工具栏：引用 / @ / 图片 / 发送 */}
+          <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const pos = textareaRef.current?.selectionStart ?? input.length;
+                  const before = input.slice(0, pos);
+                  const after = input.slice(pos);
+                  const newValue = `${before}@`;
+                  setInput(newValue + after);
+                  setTimeout(() => {
+                    if (textareaRef.current) {
+                      const newPos = pos + 1;
+                      textareaRef.current.selectionStart = newPos;
+                      textareaRef.current.selectionEnd = newPos;
+                      textareaRef.current.focus();
+                      const detection = detectAtReference(newValue + after, newPos);
+                      if (detection?.mode === "type") {
+                        setRefCandidates(getTypeCandidates(detection.query).map((t) => ({
+                          label: t.label,
+                          detail: t.detail,
+                          insertText: `@${t.prefix}:`,
+                        })));
+                        setRefIndex(0);
+                        setRefOpen(true);
+                      }
+                    }
+                  }, 0);
+                }}
+                className="p-1.5 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
+                title="@ 引用"
+                aria-label="@ 引用"
+              >
+                <FiAtSign className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => textareaRef.current?.focus()}
+                className="p-1.5 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
+                title="粘贴图片 (Ctrl+V)"
+                aria-label="粘贴图片"
+              >
+                <FiImage className="w-4 h-4" />
+              </button>
+            </div>
+            {agent.isRunning ? (
+              <button
+                onClick={() => agent.stopInference()}
+                className="btn-danger p-1.5"
+                title={t("chat.stop_generation")}
+                aria-label={t("chat.stop_generation")}
+              >
+                <FiSquare className="w-4 h-4" />
+              </button>
+            ) : replay ? (
+              <button
+                onClick={stopReplay}
+                className="btn-danger p-1.5"
+                title={t("chat.replay.stop_tooltip")}
+                aria-label={t("chat.replay.stop_tooltip")}
+              >
+                <FiSquare className="w-4 h-4" />
+              </button>
+            ) : (
+              <button
+                onClick={handleSend}
+                disabled={!input.trim() && pastedImages.length === 0}
+                className="btn-primary p-1.5"
+                title={!input.trim() && pastedImages.length === 0 ? t("chat.enter_message") : t("chat.send.tooltip")}
+                aria-label={!input.trim() && pastedImages.length === 0 ? t("chat.enter_message") : t("chat.send")}
+              >
+                <FiSend className="w-4 h-4" />
+              </button>
+            )}
+          </div>
         </div>
         {pastedImages.length > 0 && (
           <div className="flex items-center gap-1 mt-1 text-xs text-text-tertiary">

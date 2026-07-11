@@ -218,6 +218,7 @@ export default function Settings({ onClose }: SettingsProps) {
   // API Key management state
   const [newApiKeyName, setNewApiKeyName] = useState("");
   const [showApiKey, setShowApiKey] = useState<Record<string, boolean>>({});
+  const [savedApiKeyProvider, setSavedApiKeyProvider] = useState<string | null>(null);
 
   // MCP server management state
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([]);
@@ -371,6 +372,13 @@ export default function Settings({ onClose }: SettingsProps) {
       try {
         await invoke("set_config", { key: `api_key.${provider}`, value });
         delete pendingApiKeysRef.current[provider];
+        if (mountedRef.current) {
+          setSavedApiKeyProvider(provider);
+          const timer = setTimeout(() => {
+            if (mountedRef.current) setSavedApiKeyProvider(null);
+          }, 1500);
+          savedKeyTimerRef.current = timer;
+        }
       } catch (err) {
         console.error("Failed to save API key:", err);
       }
@@ -663,12 +671,47 @@ export default function Settings({ onClose }: SettingsProps) {
               </select>
             </SettingField>
 
+            {/* 当前选中提供商的 API Key（自定义提供商必填） */}
+            <SettingField
+              label={`${PROVIDERS.find((p) => p.value === config.default_provider)?.label || config.default_provider} API 密钥`}
+              description={
+                config.default_provider === "ollama" || config.default_provider === "lmstudio"
+                  ? "本地模型通常无需 API Key，留空即可"
+                  : `用于访问 ${PROVIDERS.find((p) => p.value === config.default_provider)?.label || config.default_provider} 服务的 API Key，保存后立即生效`
+              }
+            >
+              <div className="relative">
+                <input
+                  type={showApiKey[config.default_provider] ? "text" : "password"}
+                  value={config.api_keys[config.default_provider] ?? ""}
+                  onChange={(e) => saveApiKey(config.default_provider, e.target.value)}
+                  className="input w-full pr-16"
+                  placeholder={
+                    config.default_provider === "ollama" || config.default_provider === "lmstudio"
+                      ? "本地模型无需 API Key"
+                      : `输入 ${config.default_provider} API Key...`
+                  }
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowApiKey(prev => ({ ...prev, [config.default_provider]: !prev[config.default_provider] }))}
+                  className="absolute right-8 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text transition-colors"
+                  title={showApiKey[config.default_provider] ? "隐藏" : "显示"}
+                >
+                  <FiEye className="w-3.5 h-3.5" />
+                </button>
+                {savedApiKeyProvider === config.default_provider && (
+                  <FiCheck className="absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-success" />
+                )}
+              </div>
+            </SettingField>
+
             <SettingField
               label="API 端点 (Base URL)"
               description={
                 config.default_provider === "custom_openai" || config.default_provider === "custom_anthropic"
-                  ? "自定义提供商的 API 端点 URL（必填，修改后需重启应用生效）"
-                  : "自定义 API 端点，留空使用提供商默认值（修改后需重启应用生效）"
+                  ? "自定义提供商的 API 端点 URL（必填，修改后立即生效）"
+                  : "自定义 API 端点，留空使用提供商默认值（修改后立即生效）"
               }
               saving={savingKey === "base_url"}
               saved={savedKey === "base_url"}

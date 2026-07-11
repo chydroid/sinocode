@@ -4,6 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.31] - 2026-07-11
+
+### Fixed — 交互输入框、Git 面板、自定义模型配置、项目根目录持久化
+
+- **修复 Rust 后端编译错误**（`gui/src-tauri/src/lib.rs`）：补齐 `OpenAiProvider` 导入，新增 `provider_type_for_name` 与 `build_provider_config` 关联函数，解决自定义/本地模型提供商配置变更后路由器重建失败的编译错误
+- **修复 Git 面板加载失败**（`gui/src-tauri/src/lib.rs`）：新增 `git_command()` 辅助函数，为所有 Git Tauri 命令统一附加 Windows `CREATE_NO_WINDOW` (0x08000000) 标志，避免 Windows 上弹窗/命令执行失败
+- **持久化项目根目录**（`gui/src/components/FileTree.tsx`）：打开文件夹时调用 `set_config("project_root", path)` 保存路径；组件挂载时从 `get_config` 读取并恢复，重启后无需重新打开文件夹
+- **自定义提供商 API Key 输入生效**（`gui/src/components/Settings.tsx` + `gui/src-tauri/src/lib.rs`）：模型设置页为当前选中的 `default_provider` 提供专属 API Key 输入框；保存时触发 `rebuild_router`，新 Key 无需重启即可生效
+- **交互输入框布局优化**（`gui/src/components/ChatPanel.tsx`）：输入框默认 4 行高度（`rows={4}` + `min-h-[88px]`），宽度占满右侧区域；发送、@ 引用、图片粘贴按钮统一放置在输入框底部工具栏
+
+### 验证
+
+- Clippy: 0 warnings (`-D warnings`)
+- Rust tests: 全部通过
+- TypeScript: 0 errors
+- Vitest: 144/144 passed
+
 ## [0.1.30] - 2026-07-11
 
 ### Changed — UI 优化：深色主题中间区域黑色背景 + 设置面板可拖拽 + 模型设置重排
