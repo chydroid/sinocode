@@ -1155,13 +1155,21 @@ impl ModelProvider for AnthropicProvider {
         let content = anthropic_response["content"]
             .as_array()
             .and_then(|arr| {
-                arr.iter().find_map(|block| {
-                    if block["type"] == "text" {
-                        block["text"].as_str().map(|s| s.to_string())
-                    } else {
-                        None
-                    }
-                })
+                let texts: Vec<String> = arr
+                    .iter()
+                    .filter_map(|block| {
+                        if block["type"] == "text" {
+                            block["text"].as_str().map(|s| s.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if texts.is_empty() {
+                    None
+                } else {
+                    Some(texts.join("\n\n"))
+                }
             })
             .unwrap_or_default();
 

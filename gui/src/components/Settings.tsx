@@ -19,6 +19,8 @@ import {
   FiRefreshCw,
   FiCircle,
   FiCommand,
+  FiSave,
+  FiWifi,
 } from "react-icons/fi";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
@@ -218,7 +220,19 @@ export default function Settings({ onClose }: SettingsProps) {
   // API Key management state
   const [newApiKeyName, setNewApiKeyName] = useState("");
   const [showApiKey, setShowApiKey] = useState<Record<string, boolean>>({});
-  const [savedApiKeyProvider, setSavedApiKeyProvider] = useState<string | null>(null);
+
+  // 模型配置 draft 状态（显式保存按钮，保存时测试连接）
+  const [modelDraft, setModelDraft] = useState({
+    default_provider: "",
+    api_key: "",
+    base_url: "",
+    default_model: "",
+    context_window: 200000,
+    inference_timeout_secs: 120,
+    compaction_threshold: 150000,
+  });
+  const [testingConnection, setTestingConnection] = useState(false);
+  const [modelDirty, setModelDirty] = useState(false);
 
   // MCP server management state
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([]);
@@ -260,6 +274,18 @@ export default function Settings({ onClose }: SettingsProps) {
           const parsed = parseOutputStyle(result.output_style ?? "");
           setOutputStyleDropdown(parsed.dropdown);
           setCustomInstructionsText(parsed.customText);
+          // 初始化模型配置 draft
+          const providerKey = result.default_provider ?? "openai";
+          setModelDraft({
+            default_provider: providerKey,
+            api_key: result.api_keys?.[providerKey] ?? "",
+            base_url: result.base_url ?? "",
+            default_model: result.default_model ?? "",
+            context_window: result.context_window ?? 200000,
+            inference_timeout_secs: result.inference_timeout_secs ?? 120,
+            compaction_threshold: result.compaction_threshold ?? 150000,
+          });
+          setModelDirty(false);
         }
       } catch (err) {
         if (!cancelled) {
@@ -286,7 +312,6 @@ export default function Settings({ onClose }: SettingsProps) {
     setSavingKey(key);
     try {
       await invoke("set_config", { key, value });
-      // 防止组件卸载后 setState（与 loadConfig 的 cancelled 模式一致）
       if (!mountedRef.current) return;
       setSavedKey(key);
       const timer = setTimeout(() => {
@@ -294,7 +319,9 @@ export default function Settings({ onClose }: SettingsProps) {
       }, 1500);
       savedKeyTimerRef.current = timer;
     } catch (err) {
-      console.error(`Failed to save config ${key}:`, err);
+      if (mountedRef.current) {
+        toast("error", `保存配置 ${key} 失败: ${err}`, 4000);
+      }
     } finally {
       if (mountedRef.current) setSavingKey(null);
     }
@@ -373,14 +400,12 @@ export default function Settings({ onClose }: SettingsProps) {
         await invoke("set_config", { key: `api_key.${provider}`, value });
         delete pendingApiKeysRef.current[provider];
         if (mountedRef.current) {
-          setSavedApiKeyProvider(provider);
-          const timer = setTimeout(() => {
-            if (mountedRef.current) setSavedApiKeyProvider(null);
-          }, 1500);
-          savedKeyTimerRef.current = timer;
+          toast("success", `${provider} API 密钥已保存`, 2000);
         }
       } catch (err) {
-        console.error("Failed to save API key:", err);
+        if (mountedRef.current) {
+          toast("error", `保存 ${provider} API 密钥失败: ${err}`, 4000);
+        }
       }
     }, 500);
   }, []);
@@ -389,6 +414,96 @@ export default function Settings({ onClose }: SettingsProps) {
   const deleteApiKey = useCallback((provider: string) => {
     setDeleteConfirm({ type: "apiKey", name: provider });
   }, []);
+
+  // 保存模型配置（先测试连接，成功才保存）
+  const saveModelConfig = useCallback(async () => {
+    if (!config) return;
+    setTestingConnection(true);
+    toast("info", "正在测试连接...", 2000);
+    try {
+      // 调用后端 test_connection 测试连接
+      const testResult = await invoke<string>("test_connection", {
+        providerType: modelDraft.default_provider,
+        apiKey: modelDraft.api_key,
+        baseUrl: modelDraft.base_url,
+        model: modelDraft.default_model,
+        secretKey: null,
+      });
+      // 连接测试成功
+      toast("success", `连接测试成功：${testResult}`, 4000);
+
+      // 保存所有模型配置
+      const providerKey = modelDraft.default_provider;
+      await invoke("set_config", { key: "default_provider", value: providerKey });
+      await invoke("set_config", { key: `api_key.${providerKey}`, value: modelDraft.api_key });
+      await invoke("set_config", { key: "base_url", value: modelDraft.base_url });
+      await invoke("set_config", { key: "default_model", value: modelDraft.default_model });
+      await invoke("set_config", { key: "context_window", value: String(modelDraft.context_window) });
+      await invoke("set_config", { key: "inference_timeout_secs", value: String(modelDraft.inference_timeout_secs) });
+      await invoke("set_config", { key: "compaction_threshold", value: String(modelDraft.compaction_threshold) });
+
+      // 更新本地 config state
+      setConfig(prev => prev ? {
+        ...prev,
+        default_provider: modelDraft.default_provider,
+        api_keys: { ...prev.api_keys, [providerKey]: modelDraft.api_key },
+        base_url: modelDraft.base_url,
+        default_model: modelDraft.default_model,
+        context_window: modelDraft.context_window,
+        inference_timeout_secs: modelDraft.inference_timeout_secs,
+        compaction_threshold: modelDraft.compaction_threshold,
+      } : prev);
+      setModelDirty(false);
+      toast("success", "模型配置已保存", 3000);
+    } catch (err) {
+      const errMsg = String(err);
+      toast("error", `保存失败：${errMsg}`, 6000);
+    } finally {
+      if (mountedRef.current) setTestingConnection(false);
+    }
+  }, [config, modelDraft]);
+
+  // 仅测试连接（不保存）
+  const testConnectionOnly = useCallback(async () => {
+    setTestingConnection(true);
+    toast("info", "正在测试连接...", 2000);
+    try {
+      const testResult = await invoke<string>("test_connection", {
+        providerType: modelDraft.default_provider,
+        apiKey: modelDraft.api_key,
+        baseUrl: modelDraft.base_url,
+        model: modelDraft.default_model,
+        secretKey: null,
+      });
+      toast("success", `连接测试成功：${testResult}`, 4000);
+    } catch (err) {
+      toast("error", `连接测试失败：${String(err)}`, 6000);
+    } finally {
+      if (mountedRef.current) setTestingConnection(false);
+    }
+  }, [modelDraft]);
+
+  // 更新 model draft 字段
+  const updateModelDraft = useCallback(<K extends keyof typeof modelDraft>(
+    key: K,
+    value: typeof modelDraft[K]
+  ) => {
+    setModelDraft(prev => ({ ...prev, [key]: value }));
+    setModelDirty(true);
+  }, []);
+
+  // 切换 provider 时同步 api_key 和 base_url
+  const switchProvider = useCallback((provider: string) => {
+    setModelDraft(prev => ({
+      ...prev,
+      default_provider: provider,
+      api_key: config?.api_keys?.[provider] ?? "",
+      base_url: provider === "ollama" ? "http://localhost:11434/v1"
+        : provider === "lmstudio" ? "http://localhost:1234/v1"
+        : "",
+    }));
+    setModelDirty(true);
+  }, [config]);
 
   // 实际执行删除 API Key
   const doDeleteApiKey = async (provider: string) => {
@@ -665,15 +780,21 @@ export default function Settings({ onClose }: SettingsProps) {
       case "model":
         return (
           <div className="space-y-5">
+            {/* 提示信息 */}
+            <div className="flex items-start gap-2 p-3 bg-accent/10 border border-accent/20 rounded-lg">
+              <FiAlertCircle className="w-4 h-4 text-accent flex-shrink-0 mt-0.5" />
+              <p className="text-xs text-text-secondary">
+                修改配置后点击底部「保存」按钮，系统会先测试连接，连接成功才会保存配置。
+              </p>
+            </div>
+
             <SettingField
               label="默认提供商"
               description="AI 模型的提供商，本地模型选 Ollama/LM Studio，其他选自定义"
-              saving={savingKey === "default_provider"}
-              saved={savedKey === "default_provider"}
             >
               <select
-                value={config.default_provider ?? "openai"}
-                onChange={(e) => updateConfig("default_provider", e.target.value)}
+                value={modelDraft.default_provider}
+                onChange={(e) => switchProvider(e.target.value)}
                 className="input w-full"
               >
                 {PROVIDERS.map((p) => (
@@ -684,63 +805,58 @@ export default function Settings({ onClose }: SettingsProps) {
               </select>
             </SettingField>
 
-            {/* 当前选中提供商的 API Key（自定义提供商必填） */}
+            {/* 当前选中提供商的 API Key */}
             <SettingField
-              label={`${PROVIDERS.find((p) => p.value === config.default_provider)?.label || config.default_provider} API 密钥`}
+              label={`${PROVIDERS.find((p) => p.value === modelDraft.default_provider)?.label || modelDraft.default_provider} API 密钥`}
               description={
-                config.default_provider === "ollama" || config.default_provider === "lmstudio"
+                modelDraft.default_provider === "ollama" || modelDraft.default_provider === "lmstudio"
                   ? "本地模型通常无需 API Key，留空即可"
-                  : `用于访问 ${PROVIDERS.find((p) => p.value === config.default_provider)?.label || config.default_provider} 服务的 API Key，保存后立即生效`
+                  : `用于访问 ${PROVIDERS.find((p) => p.value === modelDraft.default_provider)?.label || modelDraft.default_provider} 服务的 API Key`
               }
             >
               <div className="relative">
                 <input
-                  type={showApiKey[config.default_provider] ? "text" : "password"}
-                  value={config.api_keys[config.default_provider] ?? ""}
-                  onChange={(e) => saveApiKey(config.default_provider, e.target.value)}
-                  className="input w-full pr-16"
+                  type={showApiKey[modelDraft.default_provider] ? "text" : "password"}
+                  value={modelDraft.api_key}
+                  onChange={(e) => updateModelDraft("api_key", e.target.value)}
+                  className="input w-full pr-8"
                   placeholder={
-                    config.default_provider === "ollama" || config.default_provider === "lmstudio"
+                    modelDraft.default_provider === "ollama" || modelDraft.default_provider === "lmstudio"
                       ? "本地模型无需 API Key"
-                      : `输入 ${config.default_provider} API Key...`
+                      : `输入 ${modelDraft.default_provider} API Key...`
                   }
                 />
                 <button
                   type="button"
-                  onClick={() => setShowApiKey(prev => ({ ...prev, [config.default_provider]: !prev[config.default_provider] }))}
-                  className="absolute right-8 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text transition-colors"
-                  title={showApiKey[config.default_provider] ? "隐藏" : "显示"}
+                  onClick={() => setShowApiKey(prev => ({ ...prev, [modelDraft.default_provider]: !prev[modelDraft.default_provider] }))}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text transition-colors"
+                  title={showApiKey[modelDraft.default_provider] ? "隐藏" : "显示"}
                 >
                   <FiEye className="w-3.5 h-3.5" />
                 </button>
-                {savedApiKeyProvider === config.default_provider && (
-                  <FiCheck className="absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-success" />
-                )}
               </div>
             </SettingField>
 
             <SettingField
               label="API 端点 (Base URL)"
               description={
-                config.default_provider === "custom_openai" || config.default_provider === "custom_anthropic"
-                  ? "自定义提供商的 API 端点 URL（必填，修改后立即生效）"
-                  : "自定义 API 端点，留空使用提供商默认值（修改后立即生效）"
+                modelDraft.default_provider === "custom_openai" || modelDraft.default_provider === "custom_anthropic"
+                  ? "自定义提供商的 API 端点 URL（必填）"
+                  : "自定义 API 端点，留空使用提供商默认值"
               }
-              saving={savingKey === "base_url"}
-              saved={savedKey === "base_url"}
             >
               <input
                 type="text"
-                value={config.base_url ?? ""}
-                onChange={(e) => updateConfig("base_url", e.target.value)}
+                value={modelDraft.base_url}
+                onChange={(e) => updateModelDraft("base_url", e.target.value)}
                 placeholder={
-                  config.default_provider === "ollama"
+                  modelDraft.default_provider === "ollama"
                     ? "http://localhost:11434/v1"
-                    : config.default_provider === "lmstudio"
+                    : modelDraft.default_provider === "lmstudio"
                     ? "http://localhost:1234/v1"
-                    : config.default_provider === "custom_openai"
+                    : modelDraft.default_provider === "custom_openai"
                     ? "https://your-endpoint.com/v1"
-                    : config.default_provider === "custom_anthropic"
+                    : modelDraft.default_provider === "custom_anthropic"
                     ? "https://your-endpoint.com"
                     : "留空使用提供商默认端点"
                 }
@@ -751,14 +867,12 @@ export default function Settings({ onClose }: SettingsProps) {
             <SettingField
               label="默认模型"
               description="AI 代码助手的默认模型名称"
-              saving={savingKey === "default_model"}
-              saved={savedKey === "default_model"}
             >
               <input
                 type="text"
-                value={config.default_model ?? ""}
-                onChange={(e) => updateConfig("default_model", e.target.value)}
-                placeholder="例如: gpt-4o, claude-sonnet-4, deepseek-chat, mimo-7b"
+                value={modelDraft.default_model}
+                onChange={(e) => updateModelDraft("default_model", e.target.value)}
+                placeholder="例如: gpt-5, claude-sonnet-4, deepseek-chat, mimo-7b"
                 className="input w-full"
               />
             </SettingField>
@@ -766,13 +880,11 @@ export default function Settings({ onClose }: SettingsProps) {
             <SettingField
               label="上下文窗口"
               description="模型上下文窗口大小（token 数）"
-              saving={savingKey === "context_window"}
-              saved={savedKey === "context_window"}
             >
               <input
                 type="number"
-                value={config.context_window ?? 200000}
-                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("context_window", n); }}
+                value={modelDraft.context_window}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("context_window", n); }}
                 min={1024}
                 step={1024}
                 className="input w-full"
@@ -782,13 +894,11 @@ export default function Settings({ onClose }: SettingsProps) {
             <SettingField
               label="推理超时"
               description="模型推理超时时间（秒）"
-              saving={savingKey === "inference_timeout_secs"}
-              saved={savedKey === "inference_timeout_secs"}
             >
               <input
                 type="number"
-                value={config.inference_timeout_secs ?? 120}
-                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("inference_timeout_secs", n); }}
+                value={modelDraft.inference_timeout_secs}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("inference_timeout_secs", n); }}
                 min={10}
                 step={10}
                 className="input w-full"
@@ -798,18 +908,39 @@ export default function Settings({ onClose }: SettingsProps) {
             <SettingField
               label="压缩阈值"
               description="上下文压缩触发的 token 阈值"
-              saving={savingKey === "compaction_threshold"}
-              saved={savedKey === "compaction_threshold"}
             >
               <input
                 type="number"
-                value={config.compaction_threshold ?? 150000}
-                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("compaction_threshold", n); }}
+                value={modelDraft.compaction_threshold}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("compaction_threshold", n); }}
                 min={10000}
                 step={10000}
                 className="input w-full"
               />
             </SettingField>
+
+            {/* 保存与测试按钮 */}
+            <div className="flex items-center gap-2 pt-4 border-t border-border">
+              <button
+                onClick={testConnectionOnly}
+                disabled={testingConnection}
+                className="px-4 py-2 text-sm bg-accent/20 text-accent rounded-lg hover:bg-accent/30 transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                title="仅测试连接，不保存配置"
+              >
+                {testingConnection ? <FiLoader className="w-4 h-4 animate-spin" /> : <FiWifi className="w-4 h-4" />}
+                测试连接
+              </button>
+              <button
+                onClick={saveModelConfig}
+                disabled={testingConnection || !modelDirty}
+                className="px-4 py-2 text-sm bg-green-600/90 text-white rounded-lg hover:bg-green-600 transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                title={modelDirty ? "测试连接并保存配置" : "无未保存的更改"}
+              >
+                {testingConnection ? <FiLoader className="w-4 h-4 animate-spin" /> : <FiSave className="w-4 h-4" />}
+                保存配置
+                {modelDirty && <span className="w-2 h-2 bg-yellow-400 rounded-full" />}
+              </button>
+            </div>
 
             {/* API 密钥管理 */}
             <div className="pt-4 border-t border-border">

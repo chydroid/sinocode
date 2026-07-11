@@ -488,6 +488,31 @@ impl ToolExecutor {
                     }
                 };
 
+                // 检查命令白名单（与前台命令执行路径保持一致，防止后台命令绕过白名单）
+                if let Some(allowed) = &self.context.allowed_commands {
+                    let sub_commands = split_command_chain(command);
+                    for sub in &sub_commands {
+                        let cmd_first = sub.split_whitespace().next().unwrap_or(sub.as_str());
+                        let is_allowed = allowed.iter().any(|pattern| {
+                            if pattern.contains('*') || pattern.contains('?') {
+                                let regex_pattern = pattern.replace('*', ".*").replace('?', ".");
+                                regex::Regex::new(&regex_pattern).is_ok_and(|re| re.is_match(cmd_first))
+                            } else {
+                                pattern == cmd_first
+                            }
+                        });
+                        if !is_allowed {
+                            return Ok(ToolExecutionResult::failure(
+                                "run_command",
+                                format!(
+                                    "后台命令 '{}' 不在白名单中（子命令 '{}' 不被允许）。允许的命令: {:?}",
+                                    command, cmd_first, allowed
+                                ),
+                            ));
+                        }
+                    }
+                }
+
                 // 检查危险命令
                 if is_dangerous_command(command) {
                     return Ok(ToolExecutionResult::failure(

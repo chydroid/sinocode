@@ -6,7 +6,7 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.32`
+🟡 **Alpha** | 版本 `0.1.33`
 
 核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。在 0.1.17 基础上，本轮完成四向提升：（1）**Bundle 体积优化 85.6%**——`vite.config.ts` 新增 `manualChunks` 函数式分块（monaco/syntax/markdown/icons/virtuoso/react-vendor），主包从 1,165.90 KB 降至 167.33 KB；（2）**前端测试覆盖 58 → 94 用例**——新增 6 个测试文件覆盖 Dashboard/StatusBar/ConfirmDialog/ErrorBoundary/useTheme/useSessions，`setup.ts` 的 `mockInvoke` 改用顶层 `import` 修复 ESM 兼容；（3）**E2E 测试基建**——新增 Playwright + Tauri API mock 方案，4 个烟雾测试覆盖应用启动/工具栏/Dashboard/Settings 面板切换；（4）**文档与开发者体验**——5 个 crate `lib.rs` 补 `//!` 模块级 rustdoc，新建 `ARCHITECTURE.md` 含 crates 依赖图、GUI 组件树、5 项关键设计决策。
 

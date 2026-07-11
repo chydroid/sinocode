@@ -4,6 +4,30 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.33] - 2026-07-12
+
+### 新增
+- LLM 配置显式保存按钮：保存时自动测试连接，连接成功才保存，失败则提示
+- 统一 Toast 消息通知系统（success/error/info/warning 四种类型，不同图标）
+- 集成 9 个 awesome-codex-skills 技能（create-plan/codebase-migrate/changelog-generator/gh-address-comments/gh-fix-ci/webapp-testing/mcp-builder/sentry-triage/skill-creator）
+- 新增 test_connection Tauri 命令：支持 LLM 配置连接测试
+
+### 修复
+- 清理 75GB 临时文件（target/debug/ 及 22 个日志文件），磁盘占用降至正常
+- 修复文件列表加载失败：validate_path_within_root 现在支持项目根目录内的绝对路径
+- 放宽开发测试期权限：审批阈值提升至 Dangerous 级别，沙箱白名单扩展（pnpm/yarn/npx/pip/rustc/rustfmt/clippy/tsc/eslint/prettier/vitest/jest/pytest/go/docker 等）
+- 修复 "dd" 子串匹配误杀 cargo add / git add（forbidden_commands 改为 "dd if="）
+- 修复后台命令 run_in_background 绕过白名单检查
+- 修复 save_chat_history 非原子写入（改用 SessionStore.save_data 原子写入）
+- 修复 CORS 预检请求被 auth_middleware 拦截（OPTIONS 放行 + CORS 添加 OPTIONS 方法）
+- 修复 Anthropic 非流式响应仅提取首个 text 块（改为提取全部 text 块并拼接）
+
+### 质量门禁
+- Clippy: 0 warnings (-D warnings)
+- Rust tests: 505 passed, 0 failed
+- TypeScript (tsc): 0 errors
+- Vitest: 144/144 passed
+
 ## [0.1.32] - 2026-07-11
 
 ### Fixed — Rust 核心锁/IO、前端稳定性、Server 安全校验

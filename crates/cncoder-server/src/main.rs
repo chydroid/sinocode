@@ -85,6 +85,12 @@ async fn auth_middleware(
     request: Request,
     next: Next,
 ) -> Result<axum::response::Response, StatusCode> {
+    // CORS 预检请求（OPTIONS）不携带 Authorization 头，必须放行，
+    // 否则浏览器预检失败导致跨域请求无法发出。
+    if request.method() == Method::OPTIONS {
+        return Ok(next.run(request).await);
+    }
+
     // 如果配置了 API Key，则检查认证
     if let Some(ref api_key) = state.server_api_key {
         let auth_header = request
@@ -240,7 +246,7 @@ fn create_app(state: AppState) -> Router {
     // 仅允许本地源（localhost/127.0.0.1/tauri），防止恶意网站通过浏览器发起跨域请求
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(is_allowed_origin))
-        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
         .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::header::AUTHORIZATION]);
 
     Router::new()

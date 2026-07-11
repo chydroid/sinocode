@@ -2730,6 +2730,82 @@ async fn list_available_models(
         .unwrap_or_default())
 }
 
+/// 测试 LLM 提供商连接
+///
+/// 使用提供的配置创建临时 provider，发送一个最小化测试请求。
+/// 成功返回 Ok(模型回复文本)，失败返回 Err(错误信息)。
+#[tauri::command]
+async fn test_connection(
+    provider_type: String,
+    api_key: String,
+    base_url: String,
+    model: String,
+    secret_key: Option<String>,
+) -> Result<String, String> {
+    // 构建 ProviderConfig
+    let provider_type_str = AppState::provider_type_for_name(&provider_type);
+    let mut config = AppState::build_provider_config(
+        &provider_type_str,
+        &model,
+        if api_key.is_empty() { None } else { Some(api_key) },
+        secret_key,
+    )
+    .ok_or_else(|| format!("不支持的提供商类型: {}", provider_type))?;
+
+    // 覆盖 base_url（如果用户提供了自定义值）
+    if !base_url.is_empty() {
+        config.base_url = base_url;
+    }
+
+    // 确保有模型名称
+    if config.default_model.is_empty() {
+        return Err("未指定模型名称".to_string());
+    }
+
+    // 创建临时 provider
+    let provider = create_provider(config)
+        .map_err(|e| format!("创建提供商失败: {}", e))?;
+
+    // 构建最小化测试请求
+    let request = ChatRequest {
+        model: provider.default_model().to_string(),
+        messages: vec![ModelChatMessage::user("Say 'OK' if you can hear me. Respond with only the word OK.")],
+        tools: None,
+        tool_choice: None,
+        max_tokens: Some(16),
+        temperature: Some(0.0),
+        stream: Some(false),
+        stop: None,
+        extended_thinking: None,
+    };
+
+    // 使用 tokio::time::timeout 限制测试请求时间（15 秒）
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        provider.chat(request),
+    )
+    .await;
+
+    match result {
+        Ok(Ok(response)) => {
+            let reply = response
+                .choices
+                .first()
+                .map(|c| c.message.content.as_text())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if reply.is_empty() {
+                Ok("连接成功（空响应）".to_string())
+            } else {
+                Ok(format!("连接成功: {}", reply))
+            }
+        }
+        Ok(Err(e)) => Err(format!("连接测试失败: {}", e)),
+        Err(_) => Err("连接测试超时（15秒），请检查网络或 API 端点".to_string()),
+    }
+}
+
 /// 列出所有已注册的 Hooks
 #[tauri::command]
 async fn list_hooks(
@@ -4026,40 +4102,60 @@ async fn validate_path_within_root(
 
     let target = std::path::Path::new(path);
 
-    // 拒绝绝对路径输入，强制所有路径基于 project_root 解析
-    if target.is_absolute() {
-        return Err(format!("路径 '{}' 为绝对路径，已拒绝（安全限制）", path));
-    }
-
-    // 拒绝包含 .. 组件的路径
+    // 拒绝包含 .. 组件的路径（防路径遍历）
     for component in target.components() {
         if let std::path::Component::ParentDir = component {
             return Err(format!("路径包含 '..' 组件，疑似路径遍历: {}", path));
         }
     }
 
-    let target_abs = root_canonical.join(target);
-
-    if must_exist {
-        let target_canonical = tokio::fs::canonicalize(&target_abs)
-            .await
-            .map_err(|e| format!("路径不存在或无法访问: {}", e))?;
-        if !target_canonical.starts_with(&root_canonical) {
-            return Err(format!("路径 '{}' 逃逸了项目根目录（安全限制）", path));
+    // 绝对路径：canonicalize 后检查是否在项目根目录内
+    if target.is_absolute() {
+        if must_exist {
+            let target_canonical = tokio::fs::canonicalize(target)
+                .await
+                .map_err(|e| format!("路径不存在或无法访问: {}", e))?;
+            if !target_canonical.starts_with(&root_canonical) {
+                return Err(format!("路径 '{}' 逃逸了项目根目录（安全限制）", path));
+            }
+            Ok(target_canonical)
+        } else {
+            // 写入操作：canonicalize 父目录
+            let parent = target.parent().unwrap_or(&root_canonical);
+            let parent_canonical = tokio::fs::canonicalize(parent)
+                .await
+                .map_err(|e| format!("父目录不存在或无法访问: {}", e))?;
+            if !parent_canonical.starts_with(&root_canonical) {
+                return Err(format!("路径 '{}' 的父目录逃逸了项目根目录（安全限制）", path));
+            }
+            Ok(parent_canonical.join(target.file_name().ok_or_else(|| {
+                format!("无效的文件名: {}", path)
+            })?))
         }
-        Ok(target_canonical)
     } else {
-        // 对于写入操作，canonicalize 父目录
-        let parent = target_abs.parent().unwrap_or(&root_canonical);
-        let parent_canonical = tokio::fs::canonicalize(parent)
-            .await
-            .map_err(|e| format!("父目录不存在或无法访问: {}", e))?;
-        if !parent_canonical.starts_with(&root_canonical) {
-            return Err(format!("路径 '{}' 的父目录逃逸了项目根目录（安全限制）", path));
+        // 相对路径：基于 project_root 解析
+        let target_abs = root_canonical.join(target);
+
+        if must_exist {
+            let target_canonical = tokio::fs::canonicalize(&target_abs)
+                .await
+                .map_err(|e| format!("路径不存在或无法访问: {}", e))?;
+            if !target_canonical.starts_with(&root_canonical) {
+                return Err(format!("路径 '{}' 逃逸了项目根目录（安全限制）", path));
+            }
+            Ok(target_canonical)
+        } else {
+            let parent = target_abs.parent().unwrap_or(&root_canonical);
+            let parent_canonical = tokio::fs::canonicalize(parent)
+                .await
+                .map_err(|e| format!("父目录不存在或无法访问: {}", e))?;
+            if !parent_canonical.starts_with(&root_canonical) {
+                return Err(format!("路径 '{}' 的父目录逃逸了项目根目录（安全限制）", path));
+            }
+            Ok(parent_canonical.join(target_abs.file_name().ok_or_else(|| {
+                format!("无效的文件名: {}", path)
+            })?))
         }
-        Ok(parent_canonical.join(target_abs.file_name().ok_or_else(|| {
-            format!("无效的文件名: {}", path)
-        })?))
     }
 }
 
@@ -5718,6 +5814,7 @@ pub fn run() {
             get_config,
             set_config,
             list_available_models,
+            test_connection,
             // Hooks
             list_hooks,
             save_hooks,

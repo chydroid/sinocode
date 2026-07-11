@@ -3752,20 +3752,22 @@ tool_call_count: self.state.tool_call_count,
             }
 
             if !approval_tool_calls.is_empty() {
-                // 检查是否有 Dangerous 级别或中风险以上的工具需要审批
+                // 检查是否有 Dangerous 级别的工具需要审批
                 let has_dangerous = approval_tool_calls.iter().any(|tc| {
                     self.is_dangerous_tool(&tc.function.name)
                 });
                 let max_risk_level = approval_tool_calls.iter().fold(RiskLevel::Low, |acc, tc| {
                     let level = self.executor.registry().get(&tc.function.name)
                         .map(|t| t.risk_level)
-                        .unwrap_or(RiskLevel::High);
+                        // MCP 工具及未注册工具默认 Medium 风险（开发测试阶段放宽）
+                        .unwrap_or(RiskLevel::Medium);
                     std::cmp::max(acc, level)
                 });
 
+                // 开发测试阶段放宽权限：仅 Dangerous 级别或显式禁用自动审批时才需要用户审批
                 let needs_user_approval = has_dangerous
                     || !self.config.auto_approve_low_risk
-                    || max_risk_level > RiskLevel::Low;
+                    || max_risk_level >= RiskLevel::Dangerous;
 
                 if needs_user_approval {
                     // 收集所有需要审批的工具信息，一起展示给用户

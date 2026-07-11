@@ -395,15 +395,9 @@ async fn save_chat_history(
             data.title = Some(title);
         }
 
-        // 保存
-        if let Ok(json) = serde_json::to_string_pretty(&data) {
-            let home = match dirs::home_dir() {
-                Some(h) => h,
-                None => return,
-            };
-            let dir = home.join(".cncoder").join("sessions");
-            let file_path = dir.join(format!("{}.json", session_id));
-            let _ = tokio::fs::write(&file_path, json).await;
+        // 保存：使用 SessionStore 的原子写入（临时文件 + rename），避免崩溃导致数据损坏
+        if let Err(e) = session_store.save_data(&data).await {
+            tracing::warn!("保存会话历史失败 ({}): {}", session_id, e);
         }
     }
 }
