@@ -13,13 +13,27 @@ use cncoder_tools::types::Tool;
 ///
 /// 统一 Tool → ToolDefinition 的转换逻辑，
 /// 消除各处重复的内联映射代码。
+///
+/// 注意：部分严格校验的 API（如 DeepSeek）要求 parameters 必须是
+/// `type: "object"` 的 JSON Schema。当工具未定义参数（空对象 `{}`）时，
+/// 此处自动补全为标准的空 object schema，避免 HTTP 400 错误。
 pub fn tool_to_definition(tool: &Tool) -> ToolDefinition {
+    // 如果 parameters 为空对象（{}），补全为标准 object schema
+    let parameters = if tool.parameters.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+        serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        })
+    } else {
+        tool.parameters.clone()
+    };
     ToolDefinition {
         tool_type: "function".to_string(),
         function: FunctionDefinition {
             name: tool.name.clone(),
             description: tool.description.clone(),
-            parameters: tool.parameters.clone(),
+            parameters,
         },
         cache_control: None,
     }

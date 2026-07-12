@@ -584,7 +584,12 @@ impl ToolRegistry {
                 ToolCategory::FileSystem,
                 RiskLevel::Medium,
             )
-            .with_parallelizable(false), // 撤销涉及写操作，需串行
+            .with_parallelizable(false) // 撤销涉及写操作，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            })),
         )?;
 
         self.register(
