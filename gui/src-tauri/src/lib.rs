@@ -664,11 +664,15 @@ impl AppState {
     ///
     /// 返回 None 表示暂不支持的类型。api_key / secret_key 缺失时使用空字符串兜底，
     /// 由具体提供商在请求时返回认证错误，避免配置阶段直接失败。
+    ///
+    /// `custom_models` 为用户自定义的模型列表（非空时覆盖提供商默认模型列表），
+    /// 用于自定义 OpenAI 格式提供商场景。
     fn build_provider_config(
         provider_type: &str,
         model: &str,
         api_key: Option<String>,
         secret_key: Option<String>,
+        custom_models: &[String],
     ) -> Option<ProviderConfig> {
         let api_key = api_key.unwrap_or_default();
         let secret_key = secret_key.unwrap_or_default();
@@ -693,6 +697,11 @@ impl AppState {
             "vllm" => ProviderConfig::vllm(model),
             _ => return None,
         };
+        // 用户自定义模型列表非空时覆盖默认模型列表
+        // （自定义 OpenAI 格式提供商不应显示 GPT/o4 等预置模型）
+        if !custom_models.is_empty() {
+            config.available_models = custom_models.to_vec();
+        }
         config.default_model = model.to_string();
         Some(config)
     }
@@ -706,31 +715,46 @@ impl AppState {
         let mut router = ModelRouter::new();
 
         // 收集所有需要注册的提供商条目（来自 providers 列表 + default_provider 兜底）
-        let mut entries: Vec<(String, String, String, Option<String>)> = config
+        struct ProviderEntryInfo {
+            name: String,
+            provider_type: String,
+            model: String,
+            base_url: Option<String>,
+            available_models: Vec<String>,
+        }
+        let mut entries: Vec<ProviderEntryInfo> = config
             .general
             .providers
             .iter()
-            .map(|e| (e.name.clone(), e.provider_type.clone(), e.model.clone(), e.base_url.clone()))
+            .map(|e| ProviderEntryInfo {
+                name: e.name.clone(),
+                provider_type: e.provider_type.clone(),
+                model: e.model.clone(),
+                base_url: e.base_url.clone(),
+                available_models: e.available_models.clone(),
+            })
             .collect();
         let default_provider = config.general.default_provider.clone();
         if !default_provider.is_empty()
             && !entries
                 .iter()
-                .any(|(name, _, _, _)| name.to_lowercase() == default_provider.to_lowercase())
+                .any(|e| e.name.to_lowercase() == default_provider.to_lowercase())
         {
-            entries.push((
-                default_provider.clone(),
-                Self::provider_type_for_name(&default_provider),
-                config.general.default_model.clone(),
-                None,
-            ));
+            entries.push(ProviderEntryInfo {
+                name: default_provider.clone(),
+                provider_type: Self::provider_type_for_name(&default_provider),
+                model: config.general.default_model.clone(),
+                base_url: None,
+                available_models: Vec::new(),
+            });
         }
 
-        for (name, provider_type, model, base_url) in entries {
+        for entry in entries {
+            let ProviderEntryInfo { name, provider_type, model, base_url, available_models } = entry;
             let api_key = config.get_api_key(&name);
             let secret_key = config.api_keys.get(&format!("{}_secret", name)).cloned();
             let Some(mut provider_config) =
-                Self::build_provider_config(&provider_type, &model, api_key, secret_key)
+                Self::build_provider_config(&provider_type, &model, api_key, secret_key, &available_models)
             else {
                 continue;
             };
@@ -3024,6 +3048,7 @@ async fn add_custom_provider(
         name: name.clone(),
         provider_type: "openai".to_string(),
         model: default_model,
+        available_models: models,
         api_key_env: None,
         base_url: Some(base_url),
         secret_key_env: None,
@@ -3101,6 +3126,7 @@ async fn test_connection(
         &model,
         if api_key.is_empty() { None } else { Some(api_key) },
         secret_key,
+        &[],
     )
     .ok_or_else(|| format!("不支持的提供商类型: {}", provider_type))?;
 
@@ -3177,6 +3203,7 @@ async fn fetch_provider_models(
             "",
             if api_key.is_empty() { None } else { Some(api_key.clone()) },
             None,
+            &[],
         );
         config.map(|c| c.available_models).unwrap_or_default()
     };
@@ -3189,6 +3216,7 @@ async fn fetch_provider_models(
             "",
             if api_key.is_empty() { None } else { Some(api_key.clone()) },
             None,
+            &[],
         );
         match config {
             Some(c) if !c.base_url.is_empty() => c.base_url,
@@ -3967,6 +3995,7 @@ async fn set_config(
                     name: provider_name,
                     provider_type,
                     model,
+                    available_models: Vec::new(),
                     api_key_env: None,
                     base_url: if value.is_empty() { None } else { Some(value) },
                     secret_key_env: None,
@@ -6236,6 +6265,18 @@ fn count_diff_lines(patch: &str, prefix: char) -> usize {
 
 /// Tauri 应用入口
 pub fn run() {
+    // 修正代理环境变量：系统代理环境变量可能存在格式错误（如 http://http://127.0.0.1:port），
+    // reqwest 会读取这些变量并失败，需要在应用启动时修正
+    for key in &["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        if let Ok(val) = std::env::var(key) {
+            let fixed = val.replace("http://http://", "http://").replace("https://https://", "https://");
+            if fixed != val {
+                std::env::set_var(key, &fixed);
+                tracing::warn!("修正代理环境变量 {}: {} -> {}", key, val, fixed);
+            }
+        }
+    }
+
     // 初始化日志系统：输出到文件（用户目录下 cncoder/logs/app.log）+ 控制台
     // 这对诊断"发送任务无响应"等问题至关重要——没有日志，所有 tracing 调用都会被静默丢弃
     {

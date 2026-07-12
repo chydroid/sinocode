@@ -24,6 +24,19 @@ use tracing_subscriber::prelude::*;
 
 #[tokio::main]
 async fn main() {
+    // ── 0. 修正代理环境变量 ──
+    // 系统代理环境变量可能存在格式错误（如 http://http://127.0.0.1:port），
+    // reqwest 会读取这些变量并失败，需要在应用启动时修正
+    for key in &["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        if let Ok(val) = std::env::var(key) {
+            let fixed = val.replace("http://http://", "http://").replace("https://https://", "https://");
+            if fixed != val {
+                std::env::set_var(key, &fixed);
+                eprintln!("[E2E] 修正代理环境变量 {}: {} -> {}", key, val, fixed);
+            }
+        }
+    }
+
     // ── 1. 初始化日志 ──
     tracing_subscriber::registry()
         .with(
@@ -39,19 +52,47 @@ async fn main() {
 
     // ── 2. 加载配置 ──
     println!("[1/5] 加载配置...");
-    let config = CnCoderConfig::load();
+    let mut config = CnCoderConfig::load();
+
+    // E2E 测试专用：强制使用 ECloud 提供商进行测试
+    // 提供商: Ecloud, BaseUrl: https://zhenze-huhehaote.cmecloud.cn/api/coding/v1
+    // 模型: cm-code-latest
+    // 不管配置文件中是否已有 ECloud，都重新配置为正确的设置
+    {
+        println!("  [E2E] 强制配置 ECloud 提供商进行测试...");
+        use cncoder_core::config::ProviderEntry;
+        // 移除已有的 ECloud 提供商（如果有）
+        config.general.providers.retain(|p| p.name.to_lowercase() != "ecloud");
+        // 添加正确的 ECloud 配置
+        config.general.providers.push(ProviderEntry {
+            name: "ECloud".to_string(),
+            provider_type: "openai".to_string(),
+            model: "cm-code-latest".to_string(),
+            available_models: vec!["cm-code-latest".to_string()],
+            api_key_env: None,
+            base_url: Some("https://zhenze-huhehaote.cmecloud.cn/api/coding/v1".to_string()),
+            secret_key_env: None,
+        });
+        config.api_keys.insert("ecloud".to_string(), "sac_0vJZM2EcR7V8qEsBGqnxd2Vc6ppiVnbdznklXHk".to_string());
+        config.general.default_provider = "ECloud".to_string();
+        config.general.default_model = "cm-code-latest".to_string();
+        // 清空 fallback_models 避免干扰测试
+        config.general.fallback_models = vec![];
+    }
+
     println!("  默认提供商: {:?}", config.general.default_provider);
     println!("  默认模型: {:?}", config.general.default_model);
     println!("  已配置提供商数量: {}", config.general.providers.len());
     for p in &config.general.providers {
         let has_key = config.get_api_key(&p.name).is_some();
         println!(
-            "    - {} (type={}, model={}, base_url={:?}, api_key={})",
+            "    - {} (type={}, model={}, base_url={:?}, api_key={}, available_models={:?})",
             p.name,
             p.provider_type,
             p.model,
             p.base_url,
-            if has_key { "已设置" } else { "未设置" }
+            if has_key { "已设置" } else { "未设置" },
+            p.available_models
         );
     }
 
@@ -66,17 +107,24 @@ async fn main() {
     let mut provider_count = 0;
 
     // 收集所有需要注册的提供商条目
-    let mut entries: Vec<(String, String, String, Option<String>)> = config
+    // 结构体替代元组避免 clippy type_complexity
+    struct EntryInfo {
+        name: String,
+        provider_type: String,
+        model: String,
+        base_url: Option<String>,
+        available_models: Vec<String>,
+    }
+    let mut entries: Vec<EntryInfo> = config
         .general
         .providers
         .iter()
-        .map(|e| {
-            (
-                e.name.clone(),
-                e.provider_type.clone(),
-                e.model.clone(),
-                e.base_url.clone(),
-            )
+        .map(|e| EntryInfo {
+            name: e.name.clone(),
+            provider_type: e.provider_type.clone(),
+            model: e.model.clone(),
+            base_url: e.base_url.clone(),
+            available_models: e.available_models.clone(),
         })
         .collect();
 
@@ -85,7 +133,7 @@ async fn main() {
     if !default_provider.is_empty()
         && !entries
             .iter()
-            .any(|(name, _, _, _)| name.to_lowercase() == default_provider.to_lowercase())
+            .any(|e| e.name.to_lowercase() == default_provider.to_lowercase())
     {
         let ptype = match default_provider.to_lowercase().as_str() {
             "openai" | "anthropic" | "deepseek" | "qwen" | "zhipu" | "wenxin" | "ollama"
@@ -97,15 +145,17 @@ async fn main() {
             "custom_anthropic" => "anthropic".to_string(),
             other => other.to_lowercase(),
         };
-        entries.push((
-            default_provider.clone(),
-            ptype,
-            config.general.default_model.clone(),
-            None,
-        ));
+        entries.push(EntryInfo {
+            name: default_provider.clone(),
+            provider_type: ptype,
+            model: config.general.default_model.clone(),
+            base_url: None,
+            available_models: Vec::new(),
+        });
     }
 
-    for (name, provider_type, model, base_url) in &entries {
+    for entry in &entries {
+        let EntryInfo { name, provider_type, model, base_url, available_models } = entry;
         let api_key = config.get_api_key(name);
         let secret_key = config.api_keys.get(&format!("{}_secret", name)).cloned();
 
@@ -136,6 +186,10 @@ async fn main() {
         };
 
         if let Some(mut pc) = provider_config {
+            // 用户自定义模型列表非空时覆盖默认模型列表
+            if !available_models.is_empty() {
+                pc.available_models = available_models.clone();
+            }
             pc.default_model = model.clone();
             if let Some(url) = base_url {
                 pc.base_url = url.clone();
@@ -397,16 +451,37 @@ async fn main() {
 
     if let Ok(Ok(output)) = &result {
         println!("  Agent 返回: {:?}", output);
-        println!("\n[成功] 任务响应正常！");
-        if !full_content.is_empty() {
-            println!("\n--- 响应内容预览 ---");
-            let preview: String = full_content.chars().take(500).collect();
-            println!("{}", preview);
-            if full_content.len() > 500 {
-                println!("... (共 {} 字符)", full_content.len());
+        // 检查是否是 AgentOutput::Error 变体（agent.run 返回 Ok 但内部是错误输出）
+        match output {
+            cncoder_core::agent::AgentOutput::Error(msg) => {
+                println!("\n[失败] Agent 返回了错误输出: {}", msg);
+                std::process::exit(1);
+            }
+            cncoder_core::agent::AgentOutput::Text(text) => {
+                println!("\n[成功] 任务响应正常！");
+                if !text.is_empty() {
+                    println!("\n--- 响应内容预览 ---");
+                    let preview: String = text.chars().take(500).collect();
+                    println!("{}", preview);
+                    if text.len() > 500 {
+                        println!("... (共 {} 字符)", text.len());
+                    }
+                }
+                std::process::exit(0);
+            }
+            _ => {
+                println!("\n[成功] 任务完成（非文本输出）");
+                if !full_content.is_empty() {
+                    println!("\n--- 响应内容预览 ---");
+                    let preview: String = full_content.chars().take(500).collect();
+                    println!("{}", preview);
+                    if full_content.len() > 500 {
+                        println!("... (共 {} 字符)", full_content.len());
+                    }
+                }
+                std::process::exit(0);
             }
         }
-        std::process::exit(0);
     } else if let Ok(Err(e)) = &result {
         println!("  Agent 返回错误: {}", e);
         println!("\n[失败] Agent 运行返回错误");

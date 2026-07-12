@@ -1030,29 +1030,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
 
   return (
     <div className="flex flex-col h-full">
-      {/* 标题栏 */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-border">
-        <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider">
-          {t("chat.title")}
-        </span>
-        <div className="flex items-center gap-2">
-          {/* 回放按钮：仅当当前会话有可回放事件、Agent 未运行、未在回放中时显示 */}
-          {sessionEventsRef.current.has(activeSessionId) &&
-            !agent.isRunning &&
-            !replay && (
-              <button
-                onClick={() => startReplay(activeSessionId)}
-                className="flex items-center gap-1 text-xs px-2 py-1 rounded bg-surface-hover text-text-secondary hover:bg-surface-active hover:text-text-primary transition-colors"
-                title={t("chat.replay.tooltip")}
-                aria-label={t("chat.replay.tooltip")}
-              >
-                <FiPlay className="w-3 h-3" />
-                {t("chat.replay")}
-              </button>
-            )}
-        </div>
-      </div>
-
       {/* 回放进度条：仅当回放激活且作用于当前会话时显示 */}
       {replay && replay.sessionId === activeSessionId && (
         <div className="flex items-center gap-3 px-3 py-1.5 border-b border-border bg-surface-active/50 text-xs">
@@ -1137,6 +1114,20 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
         >
           <FiPlus className="w-4 h-4" />
         </button>
+        {/* 回放按钮：仅当当前会话有可回放事件、Agent 未运行、未在回放中时显示 */}
+        {sessionEventsRef.current.has(activeSessionId) &&
+          !agent.isRunning &&
+          !replay && (
+            <button
+              onClick={() => startReplay(activeSessionId)}
+              className="flex items-center gap-1 text-xs px-2 py-1 ml-auto rounded bg-surface-hover text-text-secondary hover:bg-surface-active hover:text-text-primary transition-colors"
+              title={t("chat.replay.tooltip")}
+              aria-label={t("chat.replay.tooltip")}
+            >
+              <FiPlay className="w-3 h-3" />
+              {t("chat.replay")}
+            </button>
+          )}
       </div>
 
       {/* 消息列表（Virtuoso 虚拟化，支持长对话性能） */}

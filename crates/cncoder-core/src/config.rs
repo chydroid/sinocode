@@ -151,6 +151,13 @@ pub struct ProviderEntry {
     /// 默认模型名称
     pub model: String,
 
+    /// 该提供商支持的可用模型列表
+    ///
+    /// 对于自定义 OpenAI 格式提供商，由用户在 Settings 中输入并保存。
+    /// 为空时表示使用提供商类型的默认模型列表（如 OpenAI 的 GPT 系列）。
+    #[serde(default)]
+    pub available_models: Vec<String>,
+
     /// API Key 环境变量名（如 "OPENAI_API_KEY"）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
@@ -238,11 +245,11 @@ impl Default for ServerConfig {
 // =============================================================================
 
 fn default_provider() -> String {
-    "openai".to_string()
+    "custom".to_string()
 }
 
 fn default_model() -> String {
-    "gpt-4o".to_string()
+    "custom-model-name".to_string()
 }
 
 fn default_context_window() -> usize {
@@ -521,23 +528,23 @@ impl CnCoderConfig {
 # 文档: https://github.com/cncoder-community/cncoder/blob/main/docs/config.md
 
 [general]
-# 默认模型（支持: gpt-4o, claude-sonnet-4-20250514, deepseek-chat 等）
-default_model = "gpt-4o"
+# 默认模型（用户自定义模型名，如 cm-code-latest、deepseek-chat 等）
+default_model = "custom-model-name"
 # 默认提供商
-default_provider = "openai"
+default_provider = "custom"
 # 上下文窗口大小（Token 数）
 context_window = 200000
 
 # 模型提供商配置（可配置多个）
 [[general.providers]]
 # 提供商名称（自定义）
-name = "openai"
+name = "custom"
 # 提供商类型: openai | anthropic | deepseek | qwen | zhipu | wenxin | ollama | custom
 provider_type = "openai"
 # API 基础 URL（可选，留空使用默认）
 # base_url = "https://api.openai.com/v1"
 # 默认模型
-model = "gpt-4o"
+model = "custom-model-name"
 # API Key 环境变量名（推荐使用环境变量而非明文存储）
 api_key_env = "OPENAI_API_KEY"
 
@@ -963,8 +970,8 @@ mod tests {
     fn test_default_config() {
         let config = CnCoderConfig::default();
 
-        assert_eq!(config.general.default_provider, "openai");
-        assert_eq!(config.general.default_model, "gpt-4o");
+        assert_eq!(config.general.default_provider, "custom");
+        assert_eq!(config.general.default_model, "custom-model-name");
         assert_eq!(config.general.context_window, 200_000);
         assert!(config.general.project_root.is_none());
         assert!(config.api_keys.is_empty());
@@ -1208,8 +1215,8 @@ default_provider = "deepseek"
     #[test]
     fn test_empty_toml_parse() {
         let config: CnCoderConfig = toml::from_str("").unwrap();
-        assert_eq!(config.general.default_provider, "openai");
-        assert_eq!(config.general.default_model, "gpt-4o");
+        assert_eq!(config.general.default_provider, "custom");
+        assert_eq!(config.general.default_model, "custom-model-name");
         assert_eq!(config.general.context_window, 200_000);
     }
 
@@ -1247,6 +1254,7 @@ default_provider = "deepseek"
             name: "openai".to_string(),
             provider_type: "openai".to_string(),
             model: "gpt-5".to_string(),
+            available_models: Vec::new(),
             api_key_env: Some("OPENAI_API_KEY".to_string()),
             base_url: None,
             secret_key_env: None,
