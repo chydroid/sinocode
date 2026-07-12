@@ -18,14 +18,14 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use cncoder_core::agent::{AgentLoop, AgentStreamEvent, ApprovalDecision, AgentOutput};
 use cncoder_core::agent_mode::{AgentMode, ModeStateMachine, ModeTransition};
 use cncoder_core::checkpoint::CheckpointManager;
-use cncoder_core::config::CnCoderConfig;
+use cncoder_core::config::{CnCoderConfig, ProviderEntry};
 use cncoder_core::convert::tool_to_definition;
 use cncoder_core::persistent_memory::{MemoryCategory, MemoryEntry, PersistentMemoryStore};
 use cncoder_core::session_store::{SessionData, SessionStore};
 use cncoder_core::slash_commands::{build_prompt as build_slash_prompt, SlashCommand};
 use cncoder_core::subagent::SubagentManager;
 use cncoder_core::task_tree::{TaskNode, TaskPriority, TaskStatus, TaskTree};
-use cncoder_models::provider::{create_provider, ModelProvider, OpenAiProvider, ProviderConfig};
+use cncoder_models::provider::{create_provider, ModelProvider, ProviderConfig};
 use cncoder_models::router::{ModelRouter, RouterConfig};
 use cncoder_models::types::{
     ChatMessage as ModelChatMessage, ChatRequest, EffortLevel,
@@ -494,35 +494,9 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| ".".to_string());
 
-        // 创建模型路由器
-        let mut router = ModelRouter::new();
-        for provider_entry in &config.general.providers {
-            match provider_entry.provider_type.as_str() {
-                "openai" | "custom" => {
-                    let api_key = config.get_api_key(&provider_entry.name);
-                    if let Some(key) = api_key {
-                        let mut provider_config = ProviderConfig::openai(&key);
-                        provider_config.default_model = provider_entry.model.clone();
-                        if let Some(ref base_url) = provider_entry.base_url {
-                            provider_config.base_url = base_url.clone();
-                        }
-                        if let Ok(provider) = OpenAiProvider::new(provider_config) {
-                            router.add_provider(
-                                provider_entry.name.clone(),
-                                Arc::new(provider) as Arc<dyn ModelProvider>,
-                                None,
-                            );
-                        }
-                    }
-                }
-                _ => {
-                    // 其他提供商类型暂不支持，后续扩展
-                }
-            }
-        }
-        if router.provider_count() == 0 {
-            tracing::warn!("未配置任何模型提供商，AI 聊天功能将不可用");
-        }
+        // 创建模型路由器（空，后续通过 rebuild_router 填充）
+        // 遗留代码仅注册 openai/custom 类型，已移除；rebuild_router 支持全量提供商类型
+        let router = ModelRouter::new();
 
         // 创建插件运行时（需在 ToolContext 之前创建，以便注入 skill_loader）
         let project_root = std::path::PathBuf::from(&working_dir);
@@ -613,7 +587,7 @@ impl AppState {
         // 初始化 Agent 模式状态机（默认 Build 模式）
         let mode_state = ModeStateMachine::new();
 
-        Ok(Self {
+        let app_state = Self {
             config: Arc::new(RwLock::new(config)),
             session_store: Arc::new(session_store),
             router: Arc::new(RwLock::new(router)),
@@ -636,7 +610,13 @@ impl AppState {
             memory_store: Arc::new(RwLock::new(memory_store)),
             task_tree: Arc::new(RwLock::new(task_tree)),
             mode_state: Arc::new(RwLock::new(mode_state)),
-        })
+        };
+
+        // 启动时重建路由器，注册所有已配置的提供商（支持全量提供商类型）
+        // 此前遗留代码仅注册 openai/custom，导致重启后 deepseek/anthropic 等提供商丢失
+        app_state.rebuild_router().await;
+
+        Ok(app_state)
     }
 
     /// 从路由器获取默认提供商
@@ -2736,19 +2716,150 @@ async fn get_config(
     })
 }
 
-/// 获取当前 provider 支持的模型列表
+/// 获取所有已注册（已配置且成功创建）提供商支持的模型列表
+///
+/// 遍历路由器中所有已注册的提供商，收集它们的 available_models。
+/// 只有在 rebuild_router 中成功创建的提供商才会出现在路由器中，
+/// 因此返回的模型列表均为已验证可用的模型。
 #[tauri::command]
 async fn list_available_models(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<String>, String> {
-    let config = state.config.read().await;
-    let provider = config.general.default_provider.clone();
-    drop(config);
     let router = state.router.read().await;
-    Ok(router
-        .list_models(&provider)
-        .map(|m| m.to_vec())
-        .unwrap_or_default())
+    let mut all_models: Vec<String> = Vec::new();
+    for provider_name in router.list_providers() {
+        if let Some(models) = router.list_models(provider_name) {
+            for model in models {
+                if !all_models.contains(model) {
+                    all_models.push(model.clone());
+                }
+            }
+        }
+    }
+    Ok(all_models)
+}
+
+/// 已配置的提供商信息（用于 Settings 页面显示已验证提供商列表）
+#[derive(Debug, Clone, serde::Serialize)]
+struct ConfiguredProviderInfo {
+    /// 提供商名称
+    name: String,
+    /// 提供商类型
+    provider_type: String,
+    /// 默认模型
+    model: String,
+    /// 该提供商支持的模型列表
+    available_models: Vec<String>,
+    /// 是否已成功注册到路由器（即验证可用）
+    is_active: bool,
+}
+
+/// 列出所有已配置的提供商及其模型
+///
+/// 返回配置文件中的所有提供商条目，以及每个提供商是否已成功注册到路由器。
+/// 已成功注册（is_active=true）的提供商表示在 rebuild_router 中成功创建了 provider 实例。
+#[tauri::command]
+async fn list_configured_providers(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<ConfiguredProviderInfo>, String> {
+    let config = state.config.read().await;
+    let router = state.router.read().await;
+    let active_providers: Vec<&str> = router.list_providers();
+
+    let mut result: Vec<ConfiguredProviderInfo> = Vec::new();
+
+    // 从配置的 providers 列表中收集
+    for entry in &config.general.providers {
+        let is_active = active_providers.iter().any(|p| *p == entry.name);
+        let available_models = router
+            .list_models(&entry.name)
+            .map(|m| m.to_vec())
+            .unwrap_or_default();
+        result.push(ConfiguredProviderInfo {
+            name: entry.name.clone(),
+            provider_type: entry.provider_type.clone(),
+            model: entry.model.clone(),
+            available_models,
+            is_active,
+        });
+    }
+
+    // 兜底：如果 default_provider 不在 providers 列表中，也添加
+    let default_provider = config.general.default_provider.clone();
+    if !default_provider.is_empty()
+        && !result.iter().any(|p| p.name == default_provider)
+    {
+        let is_active = active_providers.iter().any(|p| *p == default_provider);
+        let available_models = router
+            .list_models(&default_provider)
+            .map(|m| m.to_vec())
+            .unwrap_or_default();
+        result.push(ConfiguredProviderInfo {
+            name: default_provider.clone(),
+            provider_type: AppState::provider_type_for_name(&default_provider),
+            model: config.general.default_model.clone(),
+            available_models,
+            is_active,
+        });
+    }
+
+    drop(config);
+    drop(router);
+    Ok(result)
+}
+
+/// 调整提供商顺序（排在前面的优先使用）
+///
+/// 将配置文件中的 providers 列表重新排序，并设置 default_provider 为第一个。
+#[tauri::command]
+async fn reorder_providers(
+    state: tauri::State<'_, Arc<AppState>>,
+    ordered_names: Vec<String>,
+) -> Result<(), String> {
+    let mut config = state.config.write().await;
+
+    // 按 ordered_names 的顺序重排 providers 列表
+    let mut new_providers: Vec<ProviderEntry> = Vec::new();
+    for name in &ordered_names {
+        if let Some(pos) = config.general.providers.iter().position(|p| &p.name == name) {
+            new_providers.push(config.general.providers[pos].clone());
+        }
+    }
+    // 追加未在 ordered_names 中的条目
+    for entry in &config.general.providers {
+        if !ordered_names.contains(&entry.name) {
+            new_providers.push(entry.clone());
+        }
+    }
+    config.general.providers = new_providers;
+
+    // 第一个提供商设为 default_provider
+    if let Some(first) = ordered_names.first() {
+        config.general.default_provider = first.clone();
+    }
+
+    // 设置 fallback_models 为后续提供商的模型
+    let fallback: Vec<String> = ordered_names
+        .iter()
+        .skip(1)
+        .filter_map(|name| {
+            config
+                .general
+                .providers
+                .iter()
+                .find(|p| &p.name == name)
+                .map(|p| p.model.clone())
+        })
+        .collect();
+    config.general.fallback_models = fallback;
+
+    // 保存配置
+    config.save().map_err(|e| format!("保存配置失败: {}", e))?;
+    drop(config);
+
+    // 重建路由器使新顺序生效
+    state.rebuild_router().await;
+    Ok(())
 }
 
 /// 测试 LLM 提供商连接
@@ -3621,7 +3732,7 @@ async fn set_config(
                 entry.base_url = if value.is_empty() { None } else { Some(value) };
             } else {
                 let model = config.general.default_model.clone();
-                config.general.providers.push(cncoder_core::config::ProviderEntry {
+                config.general.providers.push(ProviderEntry {
                     name: provider_name,
                     provider_type,
                     model,
@@ -5943,6 +6054,8 @@ pub fn run() {
             get_config,
             set_config,
             list_available_models,
+            list_configured_providers,
+            reorder_providers,
             test_connection,
             fetch_provider_models,
             // Hooks

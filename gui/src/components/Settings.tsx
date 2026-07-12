@@ -21,6 +21,8 @@ import {
   FiCommand,
   FiSave,
   FiWifi,
+  FiChevronUp,
+  FiChevronDown,
 } from "react-icons/fi";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
@@ -351,6 +353,15 @@ export default function Settings({ onClose }: SettingsProps) {
   const [modelDirty, setModelDirty] = useState(false);
   const [providerModels, setProviderModels] = useState<string[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
+  // 已配置的提供商列表（含是否验证可用状态）
+  const [configuredProviders, setConfiguredProviders] = useState<Array<{
+    name: string;
+    provider_type: string;
+    model: string;
+    available_models: string[];
+    is_active: boolean;
+  }>>([]);
+  const [reordering, setReordering] = useState(false);
 
   // MCP server management state
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([]);
@@ -586,6 +597,10 @@ export default function Settings({ onClose }: SettingsProps) {
         compaction_threshold: modelDraft.compaction_threshold,
       } : prev);
       setModelDirty(false);
+      // 通知其他组件（如 ChatPanel）重新加载模型列表
+      window.dispatchEvent(new CustomEvent("config-changed"));
+      // 刷新已配置提供商列表
+      loadConfiguredProviders();
       toast("success", "模型配置已保存", 3000);
     } catch (err) {
       const errMsg = String(err);
@@ -743,6 +758,63 @@ export default function Settings({ onClose }: SettingsProps) {
       loadMcpServers();
     }
   }, [activeTab, loadMcpServers]);
+
+  // 加载已配置的提供商列表
+  const loadConfiguredProviders = useCallback(async () => {
+    try {
+      const providers = await invoke<Array<{
+        name: string;
+        provider_type: string;
+        model: string;
+        available_models: string[];
+        is_active: boolean;
+      }>>("list_configured_providers");
+      if (!mountedRef.current) return;
+      setConfiguredProviders(providers);
+    } catch (e) {
+      console.error("加载已配置提供商失败:", e);
+    }
+  }, []);
+
+  // 调整提供商顺序
+  const handleReorderProviders = useCallback(async (orderedNames: string[]) => {
+    setReordering(true);
+    try {
+      await invoke("reorder_providers", { orderedNames });
+      if (!mountedRef.current) return;
+      await loadConfiguredProviders();
+      // 通知其他组件配置已变更
+      window.dispatchEvent(new CustomEvent("config-changed"));
+      toast("success", "提供商顺序已更新", 2000);
+    } catch (e) {
+      toast("error", `排序失败：${String(e)}`, 4000);
+    } finally {
+      if (mountedRef.current) setReordering(false);
+    }
+  }, [loadConfiguredProviders]);
+
+  // 将提供商上移
+  const moveProviderUp = useCallback((index: number) => {
+    if (index === 0) return;
+    const names = configuredProviders.map(p => p.name);
+    [names[index - 1], names[index]] = [names[index], names[index - 1]];
+    handleReorderProviders(names);
+  }, [configuredProviders, handleReorderProviders]);
+
+  // 将提供商下移
+  const moveProviderDown = useCallback((index: number) => {
+    if (index === configuredProviders.length - 1) return;
+    const names = configuredProviders.map(p => p.name);
+    [names[index], names[index + 1]] = [names[index + 1], names[index]];
+    handleReorderProviders(names);
+  }, [configuredProviders, handleReorderProviders]);
+
+  // 组件挂载或模型tab激活时加载已配置提供商
+  useEffect(() => {
+    if (activeTab === "model") {
+      loadConfiguredProviders();
+    }
+  }, [activeTab, loadConfiguredProviders]);
 
   // Hooks 管理
   const loadHooks = useCallback(async () => {
@@ -948,6 +1020,93 @@ export default function Settings({ onClose }: SettingsProps) {
                 修改配置后点击底部「保存」按钮，系统会先测试连接，连接成功才会保存配置。
               </p>
             </div>
+
+            {/* 已验证的提供商列表（可排序，排在最上面的为默认使用的模型） */}
+            {configuredProviders.length > 0 && (
+              <div className="border border-border rounded-lg overflow-hidden">
+                <div className="flex items-center justify-between px-4 py-2.5 bg-surface-hover border-b border-border">
+                  <div className="flex items-center gap-2">
+                    <FiCpu className="w-4 h-4 text-accent" />
+                    <span className="text-sm font-medium">已配置提供商</span>
+                    <span className="text-xs text-text-tertiary">
+                      （排在前面的优先使用，第一个为默认模型，后续为回退模型）
+                    </span>
+                  </div>
+                  {reordering && <span className="text-xs text-accent">排序中...</span>}
+                </div>
+                <div className="divide-y divide-border">
+                  {configuredProviders.map((p, idx) => (
+                    <div
+                      key={p.name}
+                      className={`flex items-center gap-3 px-4 py-2.5 ${
+                        idx === 0 ? "bg-accent/5" : ""
+                      } ${!p.is_active ? "opacity-50" : ""}`}
+                    >
+                      {/* 排序按钮 */}
+                      <div className="flex flex-col gap-0.5">
+                        <button
+                          type="button"
+                          onClick={() => moveProviderUp(idx)}
+                          disabled={idx === 0 || reordering}
+                          className="p-0.5 rounded text-text-tertiary hover:text-text hover:bg-surface-hover disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                          title="上移"
+                          aria-label="上移"
+                        >
+                          <FiChevronUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => moveProviderDown(idx)}
+                          disabled={idx === configuredProviders.length - 1 || reordering}
+                          className="p-0.5 rounded text-text-tertiary hover:text-text hover:bg-surface-hover disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                          title="下移"
+                          aria-label="下移"
+                        >
+                          <FiChevronDown className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      {/* 序号 */}
+                      <span className="text-xs text-text-tertiary w-6 text-center">
+                        {idx === 0 ? "★" : idx + 1}
+                      </span>
+                      {/* 提供商信息 */}
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-medium truncate">{p.name}</span>
+                          {idx === 0 && (
+                            <span className="text-xs px-1.5 py-0.5 rounded bg-accent/20 text-accent">默认</span>
+                          )}
+                          {idx > 0 && (
+                            <span className="text-xs px-1.5 py-0.5 rounded bg-surface-hover text-text-tertiary">回退{idx}</span>
+                          )}
+                          {p.is_active ? (
+                            <span className="text-xs px-1.5 py-0.5 rounded bg-green-500/20 text-green-500">已验证</span>
+                          ) : (
+                            <span className="text-xs px-1.5 py-0.5 rounded bg-red-500/20 text-red-500">未验证</span>
+                          )}
+                        </div>
+                        <div className="text-xs text-text-tertiary truncate">
+                          {p.model} · {p.provider_type}
+                        </div>
+                      </div>
+                      {/* 可用模型数量 */}
+                      {p.available_models.length > 0 && (
+                        <span className="text-xs text-text-tertiary whitespace-nowrap">
+                          {p.available_models.length} 个模型
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                {configuredProviders.length > 1 && (
+                  <div className="px-4 py-2 bg-surface-hover border-t border-border">
+                    <p className="text-xs text-text-tertiary">
+                      提示：第一个（★）为默认使用的模型，后续为回退模型。如果默认模型出错，将自动尝试后续模型。
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
 
             <SettingField
               label="默认提供商"

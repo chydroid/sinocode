@@ -369,7 +369,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
 
   // 挂载时加载可用模型列表与默认模型
   useEffect(() => {
-    (async () => {
+    const loadModels = async () => {
       try {
         const [models, cfg] = await Promise.all([
           invoke<string[]>("list_available_models"),
@@ -385,7 +385,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       } catch (e) {
         console.error("加载模型列表失败:", e);
       }
-    })();
+    };
+    loadModels();
+
+    // 监听配置变更事件，重新加载模型列表（Settings保存后触发）
+    const handler = () => loadModels();
+    window.addEventListener("config-changed", handler);
+    return () => window.removeEventListener("config-changed", handler);
   }, []);
 
   // 将从历史恢复的会话加载到当前 ChatPanel
