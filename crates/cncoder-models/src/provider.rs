@@ -148,11 +148,13 @@ impl ProviderConfig {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "gpt-5".to_string(),
+            default_model: "gpt-5.4".to_string(),
             available_models: vec![
+                "gpt-5.4".to_string(),
+                "gpt-5.3-instant".to_string(),
+                "gpt-5.3-codex".to_string(),
                 "gpt-5".to_string(),
                 "gpt-5-mini".to_string(),
-                "gpt-5.4".to_string(),
                 "o4".to_string(),
                 "o4-mini".to_string(),
             ],
@@ -222,13 +224,16 @@ impl ProviderConfig {
             base_url: "https://api.deepseek.com/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "deepseek-chat".to_string(),
+            default_model: "deepseek-v4-pro".to_string(),
             available_models: vec![
+                "deepseek-v4-pro".to_string(),
+                "deepseek-v4-flash".to_string(),
+                "deepseek-v3.2-exp".to_string(),
                 "deepseek-chat".to_string(),
                 "deepseek-reasoner".to_string(),
             ],
-            max_context_window: 128_000,
-            max_output_tokens: 8_192,
+            max_context_window: 1_000_000,
+            max_output_tokens: 384_000,
             supports_tools: true,
             supports_images: false,
             supports_prompt_caching: false,
@@ -246,11 +251,13 @@ impl ProviderConfig {
             base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "qwen-plus".to_string(),
+            default_model: "qwen3.7-max".to_string(),
             available_models: vec![
-                "qwen-turbo".to_string(),
+                "qwen3.7-max".to_string(),
+                "qwen3-max-thinking".to_string(),
+                "qwen3-max-preview".to_string(),
                 "qwen-plus".to_string(),
-                "qwen-max".to_string(),
+                "qwen-turbo".to_string(),
                 "qwen-coder-plus".to_string(),
             ],
             max_context_window: 128_000,
@@ -272,8 +279,11 @@ impl ProviderConfig {
             base_url: "https://open.bigmodel.cn/api/paas/v4".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "glm-4-plus".to_string(),
+            default_model: "glm-5.2".to_string(),
             available_models: vec![
+                "glm-5.2".to_string(),
+                "glm-5.1".to_string(),
+                "glm-5".to_string(),
                 "glm-4-plus".to_string(),
                 "glm-4-flash".to_string(),
                 "codegeex-4".to_string(),
@@ -326,8 +336,11 @@ impl ProviderConfig {
             available_models: vec![
                 "anthropic/claude-sonnet-4".to_string(),
                 "anthropic/claude-opus-4".to_string(),
+                "openai/gpt-5.4".to_string(),
                 "openai/gpt-5".to_string(),
+                "deepseek/deepseek-v4-pro".to_string(),
                 "google/gemini-2.5-pro".to_string(),
+                "qwen/qwen3.7-max".to_string(),
             ],
             max_context_window: 200_000,
             max_output_tokens: 8_192,
@@ -466,12 +479,13 @@ impl ProviderConfig {
             base_url: "https://api.moonshot.cn/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "moonshot-v1-128k".to_string(),
+            default_model: "kimi-k2.5".to_string(),
             available_models: vec![
-                "moonshot-v1-8k".to_string(),
-                "moonshot-v1-32k".to_string(),
-                "moonshot-v1-128k".to_string(),
+                "kimi-k2.5".to_string(),
                 "kimi-k2-0905-preview".to_string(),
+                "moonshot-v1-128k".to_string(),
+                "moonshot-v1-32k".to_string(),
+                "moonshot-v1-8k".to_string(),
             ],
             max_context_window: 128_000,
             max_output_tokens: 4_096,
@@ -2580,7 +2594,7 @@ mod tests {
     fn test_provider_config_openai() {
         let config = ProviderConfig::openai("test-key");
         assert_eq!(config.provider_type, ProviderType::OpenAI);
-        assert_eq!(config.default_model, "gpt-5");
+        assert_eq!(config.default_model, "gpt-5.4");
         assert!(config.supports_tools);
     }
 

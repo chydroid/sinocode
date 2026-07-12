@@ -102,15 +102,15 @@ const PROVIDER_GROUPS: ProviderGroup[] = [
     providers: [
       {
         value: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", needsApiKey: true,
-        models: ["gpt-5", "gpt-5-mini", "gpt-4.1", "o4-mini", "o3"],
+        models: ["gpt-5.4", "gpt-5.3-instant", "gpt-5.3-codex", "gpt-5", "gpt-5-mini", "o4", "o4-mini"],
       },
       {
         value: "anthropic", label: "Anthropic", baseUrl: "https://api.anthropic.com/v1", needsApiKey: true,
-        models: ["claude-sonnet-4-20250514", "claude-opus-4-20250514", "claude-3.7-sonnet-20250219"],
+        models: ["claude-opus-4-20250514", "claude-sonnet-4-20250514", "claude-haiku-4-20250514"],
       },
       {
         value: "openrouter", label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", needsApiKey: true,
-        models: ["anthropic/claude-sonnet-4", "openai/gpt-4o", "google/gemini-2.5-pro"],
+        models: ["anthropic/claude-sonnet-4", "anthropic/claude-opus-4", "openai/gpt-5.4", "deepseek/deepseek-v4-pro", "google/gemini-2.5-pro", "qwen/qwen3.7-max"],
       },
       {
         value: "groq", label: "Groq", baseUrl: "https://api.groq.com/openai/v1", needsApiKey: true,
@@ -129,7 +129,7 @@ const PROVIDER_GROUPS: ProviderGroup[] = [
         models: ["accounts/fireworks/models/llama4-scout-instruct-basic", "accounts/fireworks/models/qwen2p5-72b-instruct"],
       },
       {
-        value: "cohere", label: "Cohere", baseUrl: "https://api.cohere.ai/v1", needsApiKey: true,
+        value: "cohere", label: "Cohere", baseUrl: "https://api.cohere.ai/compatibility/v1", needsApiKey: true,
         models: ["command-r-plus", "command-r", "command-r7b-12-2024"],
       },
     ],
@@ -139,15 +139,15 @@ const PROVIDER_GROUPS: ProviderGroup[] = [
     providers: [
       {
         value: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", needsApiKey: true,
-        models: ["deepseek-chat", "deepseek-reasoner", "deepseek-coder"],
+        models: ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v3.2-exp", "deepseek-chat", "deepseek-reasoner"],
       },
       {
         value: "qwen", label: "通义千问 (Qwen)", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", needsApiKey: true,
-        models: ["qwen-plus", "qwen-max", "qwen-turbo", "qwen3-coder-plus"],
+        models: ["qwen3.7-max", "qwen3-max-thinking", "qwen3-max-preview", "qwen-plus", "qwen-turbo", "qwen-coder-plus"],
       },
       {
         value: "zhipu", label: "智谱 (Zhipu)", baseUrl: "https://open.bigmodel.cn/api/paas/v4", needsApiKey: true,
-        models: ["glm-4-plus", "glm-4-air", "glm-4-flash", "glm-4v"],
+        models: ["glm-5.2", "glm-5.1", "glm-5", "glm-4-plus", "glm-4-flash", "codegeex-4"],
       },
       {
         value: "wenxin", label: "文心一言 (Wenxin)", baseUrl: "https://aip.baidubce.com", needsApiKey: true,
@@ -155,7 +155,7 @@ const PROVIDER_GROUPS: ProviderGroup[] = [
       },
       {
         value: "moonshot", label: "月之暗面 (Kimi)", baseUrl: "https://api.moonshot.cn/v1", needsApiKey: true,
-        models: ["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k", "kimi-k2-0905-preview"],
+        models: ["kimi-k2.5", "kimi-k2-0905-preview", "moonshot-v1-128k", "moonshot-v1-32k", "moonshot-v1-8k"],
       },
       {
         value: "minimax", label: "MiniMax", baseUrl: "https://api.minimax.chat/v1", needsApiKey: true,

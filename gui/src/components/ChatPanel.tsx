@@ -314,6 +314,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   const projectFilesRef = useRef<RefCandidate[] | null>(null);
   const [selectedModel, setSelectedModel] = useState("deepseek-chat");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
+  // 底部模型选择下拉框
+  const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
   // 文件编辑工具调用的 Accept/Reject 状态（按 call_id 索引）
   const [toolCallDecisions, setToolCallDecisions] = useState<Map<string, "accepted" | "rejected">>(new Map());
@@ -1307,7 +1309,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
             rows={4}
             className="input w-full resize-none pb-9 min-h-[88px]"
           />
-          {/* 底部工具栏：引用 / @ / 图片 / 发送 */}
+          {/* 底部工具栏：引用 / @ / 图片 / 模型选择 / 发送 */}
           <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between">
             <div className="flex items-center gap-1">
               <button
@@ -1352,6 +1354,52 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
               >
                 <FiImage className="w-4 h-4" />
               </button>
+            </div>
+            <div className="flex items-center" style={{ marginRight: "30px" }}>
+              {/* 模型选择下拉框：向上弹出 */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setModelDropdownOpen((v) => !v)}
+                  className="flex items-center gap-1 px-2 py-1 rounded text-xs text-text-secondary hover:text-text hover:bg-surface-hover transition-colors max-w-[180px] truncate"
+                  title={selectedModel}
+                  aria-label="选择模型"
+                >
+                  <FiCpu className="w-3.5 h-3.5 flex-shrink-0" />
+                  <span className="truncate">{selectedModel}</span>
+                  <FiChevronDown className="w-3 h-3 flex-shrink-0" />
+                </button>
+                {modelDropdownOpen && availableModels.length > 0 && (
+                  <>
+                    {/* 点击外部关闭 */}
+                    <div
+                      className="fixed inset-0 z-40"
+                      onClick={() => setModelDropdownOpen(false)}
+                    />
+                    {/* 向上弹出的模型列表 */}
+                    <div className="absolute bottom-full left-0 mb-1 z-50 min-w-[200px] max-h-[240px] overflow-y-auto rounded-lg border border-border bg-surface shadow-lg">
+                      {availableModels.map((model) => (
+                        <button
+                          key={model}
+                          type="button"
+                          onClick={() => {
+                            setSelectedModel(model);
+                            setModelDropdownOpen(false);
+                          }}
+                          className={`flex items-center gap-2 w-full px-3 py-1.5 text-left text-xs hover:bg-surface-hover transition-colors ${
+                            model === selectedModel
+                              ? "text-accent font-medium"
+                              : "text-text-secondary"
+                          }`}
+                        >
+                          {model === selectedModel && <FiCheck className="w-3 h-3 flex-shrink-0" />}
+                          <span className="truncate">{model}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
             {agent.isRunning ? (
               <button
