@@ -573,7 +573,8 @@ export default function Settings({ onClose }: SettingsProps) {
       await invoke("set_config", { key: "inference_timeout_secs", value: String(modelDraft.inference_timeout_secs) });
       await invoke("set_config", { key: "compaction_threshold", value: String(modelDraft.compaction_threshold) });
 
-      // 更新本地 config state
+      // 更新本地 config state（检查组件是否仍挂载）
+      if (!mountedRef.current) return;
       setConfig(prev => prev ? {
         ...prev,
         default_provider: modelDraft.default_provider,
@@ -1456,19 +1457,12 @@ export default function Settings({ onClose }: SettingsProps) {
                       checked={(config.permission_mode ?? "recommended") === mode.value}
                       onChange={(e) => {
                         const mode = e.target.value;
-                        // 根据权限模式同步 auto_approve_low_risk 和 strict_mode
+                        // 权限模式只同步 auto_approve_low_risk（Agent 审批用）
+                        // strict_mode 是沙箱严格模式（Linux bwrap 不可用时拒绝执行），独立于权限模式
                         if (mode === "strict") {
                           updateConfig("auto_approve_low_risk", false);
-                          updateConfig("strict_mode", true);
-                        } else if (mode === "recommended") {
+                        } else {
                           updateConfig("auto_approve_low_risk", true);
-                          updateConfig("strict_mode", false);
-                        } else if (mode === "relaxed") {
-                          updateConfig("auto_approve_low_risk", true);
-                          updateConfig("strict_mode", false);
-                        } else if (mode === "full") {
-                          updateConfig("auto_approve_low_risk", true);
-                          updateConfig("strict_mode", false);
                         }
                         updateConfig("permission_mode", mode);
                       }}
@@ -1496,8 +1490,8 @@ export default function Settings({ onClose }: SettingsProps) {
             </SettingField>
 
             <SettingField
-              label="严格模式"
-              description="所有操作需显式授权（由权限模式自动同步）"
+              label="沙箱严格模式"
+              description="Linux 下沙箱不可用时拒绝执行（独立于权限模式）"
               saving={savingKey === "strict_mode"}
               saved={savedKey === "strict_mode"}
             >

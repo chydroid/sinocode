@@ -270,8 +270,8 @@ export default function Layout() {
         setSettingsOpen(true);
         return;
       }
-      // Ctrl+Shift+Z - 切换纯交互模式（始终触发，即使焦点在输入框内）
-      if (e.ctrlKey && e.shiftKey && (e.key === "z" || e.key === "Z")) {
+      // Ctrl+Shift+M - 切换纯交互模式（始终触发，即使焦点在输入框内）
+      if (e.ctrlKey && e.shiftKey && (e.key === "m" || e.key === "M")) {
         e.preventDefault();
         handleToggleFocusMode();
         return;
@@ -435,7 +435,7 @@ export default function Layout() {
       {
         id: "toggle-focus-mode",
         label: t("cmd.palette.toggle_focus_mode"),
-        shortcut: "Ctrl+Shift+Z",
+        shortcut: "Ctrl+Shift+M",
         group: t("cmd.palette.group.view"),
         action: () => handleToggleFocusMode(),
       },

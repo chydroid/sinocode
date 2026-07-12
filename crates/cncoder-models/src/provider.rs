@@ -440,7 +440,7 @@ impl ProviderConfig {
     pub fn cohere(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Cohere,
-            base_url: "https://api.cohere.ai/v1".to_string(),
+            base_url: "https://api.cohere.ai/compatibility/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
             default_model: "command-r-plus".to_string(),
@@ -566,6 +566,29 @@ impl ProviderConfig {
             max_output_tokens: 4_096,
             supports_tools: true,
             supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// 创建 LM Studio 本地配置
+    ///
+    /// LM Studio 使用 OpenAI 兼容 API，默认端口 1234，无需 API Key。
+    /// 模型列表通过 GET /models 端点动态获取。
+    pub fn lmstudio(model: impl Into<String>) -> Self {
+        let model = model.into();
+        Self {
+            provider_type: ProviderType::LMStudio,
+            base_url: "http://localhost:1234/v1".to_string(),
+            api_key: None,
+            secret_key: None,
+            default_model: model.clone(),
+            available_models: vec![model],
+            max_context_window: 128_000,
+            max_output_tokens: 4_096,
+            supports_tools: true,
+            supports_images: true,
             supports_prompt_caching: false,
             supports_extended_thinking: false,
             extra: HashMap::new(),

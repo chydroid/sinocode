@@ -2825,6 +2825,7 @@ impl AgentLoop {
     /// 判断工具是否为危险级别
     ///
     /// Dangerous 级别工具强制进入审批流程，且不可自动批准。
+    #[allow(dead_code)]
     fn is_dangerous_tool(&self, tool_name: &str) -> bool {
         if let Some(tool) = self.executor.registry().get(tool_name) {
             tool.risk_level == RiskLevel::Dangerous
@@ -3762,10 +3763,6 @@ tool_call_count: self.state.tool_call_count,
             }
 
             if !approval_tool_calls.is_empty() {
-                // 检查是否有 Dangerous 级别的工具需要审批
-                let has_dangerous = approval_tool_calls.iter().any(|tc| {
-                    self.is_dangerous_tool(&tc.function.name)
-                });
                 let max_risk_level = approval_tool_calls.iter().fold(RiskLevel::Low, |acc, tc| {
                     let level = self.executor.registry().get(&tc.function.name)
                         .map(|t| t.risk_level)
@@ -3775,31 +3772,27 @@ tool_call_count: self.state.tool_call_count,
                 });
 
                 // 根据权限模式决定审批阈值
-                // - strict: High 及以上风险均需审批（大多数操作需要授权）
-                // - recommended: Dangerous 需审批（敏感操作需要授权）
-                // - relaxed: 仅 Dangerous 且 has_dangerous 时需审批
+                // - strict: Medium 及以上风险需审批（大多数操作需要授权）
+                // - recommended: High 及以上风险需审批（敏感操作需要授权）
+                // - relaxed: 仅 Dangerous 需审批（只有危险操作才需授权）
                 // - full: 全部自动通过（除删除项目目录和修改沙箱外文件）
                 let mode = self.config.permission_mode.as_str();
                 let needs_user_approval = match mode {
                     "strict" => {
-                        // 严格模式：High 及以上风险需要审批
-                        has_dangerous
-                            || !self.config.auto_approve_low_risk
-                            || max_risk_level >= RiskLevel::High
+                        // 严格模式：Medium 及以上风险需要审批
+                        max_risk_level >= RiskLevel::Medium
                     }
                     "relaxed" => {
                         // 宽松模式：仅 Dangerous 需要审批
-                        has_dangerous && max_risk_level >= RiskLevel::Dangerous
+                        max_risk_level >= RiskLevel::Dangerous
                     }
                     "full" => {
                         // 全权模式：全部自动通过
                         false
                     }
                     _ => {
-                        // recommended（默认）：Dangerous 需要审批
-                        has_dangerous
-                            || !self.config.auto_approve_low_risk
-                            || max_risk_level >= RiskLevel::Dangerous
+                        // recommended（默认）：High 及以上风险需要审批
+                        max_risk_level >= RiskLevel::High
                     }
                 };
 
