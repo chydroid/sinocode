@@ -1060,6 +1060,12 @@ async fn send_message(
     // 创建 AgentLoop
     let mut agent = AgentLoop::new(agent_config, provider, state.executor.clone());
 
+    // 设置模型覆盖：前端传入的模型名优先于 provider.default_model
+    // 这样用户在输入框切换模型后立即生效
+    if let Some(ref model_name) = model {
+        agent.set_override_model(Some(model_name.clone()));
+    }
+
     // 设置项目根目录（加载 AGENTS.md 项目指令 + 任务树 + 技术栈检测）
     agent.set_project_root(std::path::PathBuf::from(&project_root_str));
 
@@ -1858,9 +1864,29 @@ async fn health_check(
 
     match state.get_default_provider().await {
         Some(provider) => {
-            let model = provider.default_model().to_string();
+            let cfg = provider.config();
+            let default_model = cfg.default_model.clone();
+            let available_models = cfg.available_models.clone();
+
+            // 健康检查使用的模型：优先 default_model，但如果它不在 available_models 中
+            // （且 available_models 非空），则使用 available_models 的第一个模型
+            // 这避免配置中 default_model 过期或不匹配导致健康检查持续失败
+            let model = if !available_models.is_empty()
+                && !available_models.contains(&default_model)
+            {
+                tracing::warn!(
+                    "健康检查: default_model '{}' 不在 available_models {:?} 中，改用 '{}'",
+                    default_model,
+                    available_models,
+                    available_models[0]
+                );
+                available_models[0].clone()
+            } else {
+                default_model
+            };
+
             let request = ChatRequest::new(
-                provider.default_model(),
+                &model,
                 vec![ModelChatMessage::user("ping")],
             )
             .with_max_tokens(1);

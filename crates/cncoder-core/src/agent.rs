@@ -1236,6 +1236,12 @@ pub struct AgentLoop {
     /// 确保系统提示词在会话期间保持不变，提高 prompt cache 命中率。
     session_created_at: chrono::DateTime<chrono::Utc>,
 
+    /// 模型覆盖（可选，由前端模型选择器传入，优先于 provider.default_model）
+    ///
+    /// 用户在输入框选择模型后，此字段被设置为该模型名，
+    /// 所有推理调用优先使用此模型而非 provider 的默认模型。
+    override_model: Option<String>,
+
     /// 持久化记忆存储（可选，用于自动注入相关记忆到上下文）
     persistent_memory: Option<Arc<tokio::sync::RwLock<crate::persistent_memory::PersistentMemoryStore>>>,
 
@@ -1354,6 +1360,7 @@ impl AgentLoop {
             task_tree: crate::task_tree::TaskTree::new(),
             stop_reminder_injected: false,
             session_created_at: chrono::Utc::now(),
+            override_model: None,
             persistent_memory: None,
             memory_checkpoint: None,
         }
@@ -1922,7 +1929,7 @@ impl AgentLoop {
             self.state.iteration = i + 1;
 
             // 构建推理请求
-            let model = self.provider.default_model().to_string();
+            let model = self.model_name().to_string();
             let mut request = ChatRequest::new(&model, self.messages.clone());
 
             if !self.tools.is_empty() {
@@ -2282,6 +2289,26 @@ impl AgentLoop {
         self.memory_checkpoint = Some(manager);
     }
 
+    /// 设置模型覆盖（由前端模型选择器传入）
+    ///
+    /// 设置后，所有推理调用优先使用此模型名而非 provider 的 default_model。
+    /// 传入 None 可清除覆盖，恢复使用 provider 默认模型。
+    pub fn set_override_model(&mut self, model: Option<String>) {
+        if let Some(ref m) = model {
+            info!("Agent Loop 模型覆盖已设置为: {}", m);
+        } else {
+            info!("Agent Loop 模型覆盖已清除，恢复使用 provider 默认模型");
+        }
+        self.override_model = model;
+    }
+
+    /// 获取当前使用的模型名（优先 override_model，其次 provider.default_model）
+    pub fn model_name(&self) -> &str {
+        self.override_model
+            .as_deref()
+            .unwrap_or_else(|| self.provider.default_model())
+    }
+
     /// 注入 Skills 元数据到系统提示
     ///
     /// 由外部调用方（GUI/CLI/Server）在创建 AgentLoop 后调用，
@@ -2403,8 +2430,8 @@ impl AgentLoop {
                     ]),
                     model_selection: crate::subagent::ModelSelectionStrategy::Auto {
                         simple_model: Some("deepseek-chat".to_string()),
-                        medium_model: Some(self.provider.default_model().to_string()),
-                        complex_model: Some(self.provider.default_model().to_string()),
+                        medium_model: Some(self.model_name().to_string()),
+                        complex_model: Some(self.model_name().to_string()),
                     },
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
                     cancellation_token: tokio_util::sync::CancellationToken::new(),
@@ -2590,8 +2617,8 @@ impl AgentLoop {
                     ]),
                     model_selection: crate::subagent::ModelSelectionStrategy::Auto {
                         simple_model: Some("deepseek-chat".to_string()),
-                        medium_model: Some(self.provider.default_model().to_string()),
-                        complex_model: Some(self.provider.default_model().to_string()),
+                        medium_model: Some(self.model_name().to_string()),
+                        complex_model: Some(self.model_name().to_string()),
                     },
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
                     cancellation_token: tokio_util::sync::CancellationToken::new(),
@@ -2673,7 +2700,7 @@ impl AgentLoop {
 
         // 使用模型生成摘要
         let request = ChatRequest::new(
-            self.provider.default_model(),
+            self.model_name(),
             vec![ChatMessage::user(recap_prompt)],
         );
 
@@ -3436,7 +3463,7 @@ impl AgentLoop {
             // 构建推理请求
             let model = router.route(&user_input_owned)
                 .map(|(_, m)| m)
-                .unwrap_or_else(|_| self.provider.default_model().to_string());
+                .unwrap_or_else(|_| self.model_name().to_string());
             self.last_inference_model = Some(model.clone());
             let mut request = ChatRequest::new(model, self.messages.clone());
 
@@ -3546,7 +3573,7 @@ tool_call_count: self.state.tool_call_count,
     /// 使用默认 provider 进行推理
     async fn step_infer_with_provider(&mut self) -> CoreResult<()> {
         // 构建推理请求
-        let model = self.provider.default_model().to_string();
+        let model = self.model_name().to_string();
         self.last_inference_model = Some(model.clone());
         let mut request = ChatRequest::new(model, self.messages.clone());
 
@@ -3795,7 +3822,7 @@ tool_call_count: self.state.tool_call_count,
             let model_name = self
                 .last_inference_model
                 .take()
-                .unwrap_or_else(|| self.provider.default_model().to_string());
+                .unwrap_or_else(|| self.model_name().to_string());
             let prompt_tokens = usage.as_ref().map(|u| u.prompt_tokens);
             let completion_tokens = usage.as_ref().map(|u| u.completion_tokens);
             let cost_usd = match (prompt_tokens, completion_tokens) {
@@ -3967,7 +3994,7 @@ tool_call_count: self.state.tool_call_count,
             let model_name = self
                 .last_inference_model
                 .take()
-                .unwrap_or_else(|| self.provider.default_model().to_string());
+                .unwrap_or_else(|| self.model_name().to_string());
             let prompt_tokens = usage.as_ref().map(|u| u.prompt_tokens);
             let completion_tokens = usage.as_ref().map(|u| u.completion_tokens);
             let cost_usd = match (prompt_tokens, completion_tokens) {
@@ -5104,7 +5131,7 @@ tool_call_count: self.state.tool_call_count,
             self.messages.push(ChatMessage::user("请继续输出，从你中断的地方开始，不要重复已输出的内容。"));
 
             // 构建续写请求
-            let model = self.provider.default_model().to_string();
+            let model = self.model_name().to_string();
             let mut request = ChatRequest::new(model, self.messages.clone());
             if !self.tools.is_empty() && self.provider.supports_tools() {
                 request = request.with_tools(self.tools.clone());
@@ -5207,7 +5234,7 @@ tool_call_count: self.state.tool_call_count,
         // 使用 Auto 模型选择策略，根据任务复杂度自动选模型
         let auto_model_selection = ModelSelectionStrategy::Auto {
             simple_model: Some("deepseek-chat".to_string()),
-            medium_model: Some(self.provider.default_model().to_string()),
+            medium_model: Some(self.model_name().to_string()),
             complex_model: Some("claude-sonnet-4-20250514".to_string()),
         };
 

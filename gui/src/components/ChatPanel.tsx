@@ -37,6 +37,8 @@ interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
   onSessionLoaded?: () => void;
   agent: AgentApi;
+  /** 模型选择变化时通知父组件（用于同步左下角状态栏显示） */
+  onModelChange?: (model: string) => void;
 }
 
 /// 粘贴的图像（Base64 编码）
@@ -291,7 +293,7 @@ const MessageItem = memo(
     prevProps.acceptRejectState === nextProps.acceptRejectState
 );
 
-export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: ChatPanelProps) {
+export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onModelChange }: ChatPanelProps) {
   const { t } = useI18n();
   const [sessions, setSessions] = useState<ChatSession[]>([
     {
@@ -378,14 +380,15 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
         if (!isMountedRef.current) return;
         setAvailableModels(models);
         // 仅当默认模型存在于可用列表中时才选中，否则清空
+        let initialModel = "";
         if (cfg.default_model && models.includes(cfg.default_model)) {
-          setSelectedModel(cfg.default_model);
+          initialModel = cfg.default_model;
         } else if (models.length > 0) {
           // 默认选择第一个可用模型
-          setSelectedModel(models[0]);
-        } else {
-          setSelectedModel("");
+          initialModel = models[0];
         }
+        setSelectedModel(initialModel);
+        onModelChange?.(initialModel);
       } catch (e) {
         console.error("加载模型列表失败:", e);
       }
@@ -1416,6 +1419,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
                           onClick={() => {
                             setSelectedModel(model);
                             setModelDropdownOpen(false);
+                            onModelChange?.(model);
                           }}
                           className={`flex items-center gap-2 w-full px-3 py-1.5 text-left text-xs hover:bg-surface-hover transition-colors ${
                             model === selectedModel

@@ -145,7 +145,12 @@ export default function Layout() {
     };
   }, [config?.default_provider]);
 
-  const displayModelName = agentModelName || config?.default_model || config?.model || "";
+  // 当前选中的模型（由 ChatPanel 模型选择器同步，用于左下角状态栏显示）
+  const [currentModel, setCurrentModel] = useState("");
+  const handleModelChange = useCallback((model: string) => {
+    setCurrentModel(model);
+  }, []);
+  const displayModelName = currentModel || agentModelName || config?.default_model || config?.model || "";
 
   // 监听诊断更新事件（从 Editor 组件发出）
   useEffect(() => {
@@ -522,6 +527,7 @@ export default function Layout() {
             loadedSession={loadedSession}
             onSessionLoaded={handleSessionLoaded}
             agent={agent}
+            onModelChange={handleModelChange}
           />
         );
       case "sessionHistory":
