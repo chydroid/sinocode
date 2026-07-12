@@ -224,6 +224,39 @@ body {
 }
 
 /* =============================================================================
+   自定义 Tooltip（替代原生 title，显示延迟 < 200ms）
+   用法：将 title="xxx" 改为 data-tooltip="xxx"
+   ============================================================================= */
+
+[data-tooltip] {
+  position: relative;
+}
+
+[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(0, 0, 0, 0.85);
+  color: #fff;
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 9999;
+  transition: opacity 0.15s ease;
+  transition-delay: 0.15s; /* 150ms 延迟，远低于原生 title 的 ~500ms-1s */
+}
+
+[data-tooltip]:hover::after {
+  opacity: 1;
+}
+
+/* =============================================================================
    Markdown 渲染样式
    ============================================================================= */
 

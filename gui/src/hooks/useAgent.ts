@@ -230,14 +230,31 @@ export function useAgent() {
     };
   }, [flush, push]);
 
+  // 记录上次发送时间，用于超时重置检测
+  const lastSendTimeRef = useRef<number>(0);
+  // isRunning 超时阈值（毫秒）：超过此时间未收到 done/error 事件，自动重置状态
+  const RUNNING_TIMEOUT_MS = 120_000; // 120 秒
+
   const sendMessage = useCallback(async (
     message: string,
     model?: string,
     images?: { media_type: string; data: string }[]
   ) => {
-    // 使用 ref 进行同步检查，防止快速双击发送
-    if (isRunningRef.current) return;
+    // 超时重置检测：如果 isRunning 为 true 但已超过阈值，说明之前的请求异常中断
+    // （done/error 事件未到达），自动重置状态允许重新发送
+    if (isRunningRef.current) {
+      const elapsed = Date.now() - lastSendTimeRef.current;
+      if (elapsed > RUNNING_TIMEOUT_MS) {
+        console.warn(`isRunning 超时 (${elapsed}ms > ${RUNNING_TIMEOUT_MS}ms)，自动重置状态`);
+        isRunningRef.current = false;
+        setIsRunning(false);
+      } else {
+        // 不静默 return，而是 throw 错误让调用方能在对话窗口显示
+        throw new Error("正在处理上一个请求，请稍候或点击停止按钮");
+      }
+    }
     isRunningRef.current = true;
+    lastSendTimeRef.current = Date.now();
 
     setIsRunning(true);
     setTokenCount(0);
@@ -259,6 +276,12 @@ export function useAgent() {
       isRunningRef.current = false;
       setIsRunning(false);
     }
+  }, []);
+
+  // 手动重置运行状态（供前端"停止"按钮或异常恢复使用）
+  const resetRunning = useCallback(() => {
+    isRunningRef.current = false;
+    setIsRunning(false);
   }, []);
 
   const clearEvents = useCallback(() => {
@@ -311,5 +334,6 @@ export function useAgent() {
     clearEvents,
     stopInference,
     submitApproval,
+    resetRunning,
   };
 }

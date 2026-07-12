@@ -1048,6 +1048,8 @@ async fn send_message(
     // 读取当前消息历史和 Agent 配置
     let config = state.config.read().await;
     let agent_config = config.agent.clone();
+    // 保存超时值（agent_config 稍后会被 move 到 AgentLoop::new）
+    let inference_timeout_secs = agent_config.inference_timeout_secs;
     let project_root_str = config
         .general
         .project_root
@@ -1294,17 +1296,24 @@ async fn send_message(
 
         // Task 1: 运行 Agent（使用经 slash 命令展开、模式/记忆增强后的 effective_message）
         // 使用 catch_unwind 捕获 panic，防止 Agent 静默崩溃导致前端无响应
+        // 添加超时检测：如果 Agent 运行超过 inference_timeout_secs + 60 秒仍未完成，
+        // 主动发送 error 事件，防止前端无限等待
+        let agent_timeout_secs = inference_timeout_secs as u64 + 60;
         let agent_run = async move {
-            tracing::info!("Agent 任务开始执行，消息长度: {} 字符", effective_message.len());
-            let result = AssertUnwindSafe(agent.run(effective_message.clone()))
-                .catch_unwind()
-                .await;
+            tracing::info!("Agent 任务开始执行，消息长度: {} 字符，超时: {}s", effective_message.len(), agent_timeout_secs);
+            let timeout = tokio::time::Duration::from_secs(agent_timeout_secs);
+            let result = tokio::time::timeout(
+                timeout,
+                AssertUnwindSafe(agent.run(effective_message.clone()))
+                    .catch_unwind(),
+            )
+            .await;
             match result {
-                Ok(r) => {
+                Ok(Ok(r)) => {
                     tracing::info!("Agent 运行完成，结果: {}", if r.is_ok() { "成功" } else { "失败" });
                     let _ = result_tx.send(r);
                 }
-                Err(panic) => {
+                Ok(Err(panic)) => {
                     let msg = if let Some(s) = panic.downcast_ref::<&str>() {
                         s.to_string()
                     } else if let Some(s) = panic.downcast_ref::<String>() {
@@ -1315,6 +1324,12 @@ async fn send_message(
                     tracing::error!("Agent 运行 panic: {}", msg);
                     let _ = result_tx.send(Err(cncoder_core::error::CoreError::Internal(
                         format!("Agent 运行时发生 panic: {}", msg),
+                    )));
+                }
+                Err(_) => {
+                    tracing::error!("Agent 运行超时 ({}s)", agent_timeout_secs);
+                    let _ = result_tx.send(Err(cncoder_core::error::CoreError::Internal(
+                        format!("Agent 运行超时 ({}秒)，请检查网络连接或模型配置", agent_timeout_secs),
                     )));
                 }
             }
@@ -2801,6 +2816,15 @@ fn mask_secret(_s: &str) -> String {
     "***".to_string()
 }
 
+/// 获取应用版本号
+///
+/// 返回 Cargo.toml 中定义的版本号（与 tauri.conf.json 保持一致）。
+/// 前端通过此命令动态获取版本号，避免硬编码。
+#[tauri::command]
+fn get_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
 /// 获取配置
 #[tauri::command]
 async fn get_config(
@@ -3789,12 +3813,17 @@ async fn set_config(
         match key.as_str() {
         "default_model" => {
             config.general.default_model = value.clone();
-            // 同步更新 providers 列表中对应提供商的 model 字段
+            // 同步更新 providers 列表中对应提供商的 model 字段和 available_models
             // 避免 ProviderEntry.model 与 default_model 不一致导致 rebuild_router 使用过期模型
+            // 同时确保新模型出现在 available_models 中，否则 list_available_models 不会返回它
             let provider_name = config.general.default_provider.clone();
             if !provider_name.is_empty() {
                 if let Some(entry) = config.general.providers.iter_mut().find(|p| p.name == provider_name) {
-                    entry.model = value;
+                    entry.model = value.clone();
+                    // 如果新模型不在 available_models 中，添加它
+                    if !entry.available_models.contains(&value) {
+                        entry.available_models.push(value);
+                    }
                 }
             }
         }
@@ -6333,6 +6362,30 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            // 拦截窗口关闭事件，弹出确认对话框
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let win = window.clone();
+                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+                // .dialog().message() 返回 MessageDialogBuilder，其 .show() 是回调式（非 async）
+                window.dialog()
+                    .message("确定要关闭 CnCoder 吗？未保存的对话进度可能会丢失。")
+                    .title("确认关闭")
+                    .buttons(MessageDialogButtons::OkCancelCustom(
+                        "关闭".to_string(),
+                        "取消".to_string(),
+                    ))
+                    .kind(MessageDialogKind::Warning)
+                    .show(move |confirmed| {
+                        if confirmed {
+                            win.destroy().unwrap_or_else(|e| {
+                                tracing::warn!("关闭窗口失败: {}", e);
+                            });
+                        }
+                    });
+            }
+        })
         .manage(Arc::new(app_state))
         .invoke_handler(tauri::generate_handler![
             // 对话（Agent 集成）
@@ -6369,6 +6422,7 @@ pub fn run() {
             search_symbols,
             // 配置
             get_config,
+            get_version,
             set_config,
             list_available_models,
             list_configured_providers,

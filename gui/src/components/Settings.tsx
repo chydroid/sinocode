@@ -278,9 +278,20 @@ export default function Settings({ onClose }: SettingsProps) {
   const [savedKey, setSavedKey] = useState<SettingKey | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("model");
 
-  // 设置面板宽度可拖拽调节（最小 520px = 默认宽度）
+  // 设置面板宽度可拖拽调节（最小 520px，默认 702px = 增加35%）
+  // 宽度持久化：从 localStorage 恢复用户上次调节的宽度
   const MIN_SETTINGS_WIDTH = 520;
-  const [settingsWidth, setSettingsWidth] = useState(MIN_SETTINGS_WIDTH);
+  const SETTINGS_WIDTH_KEY = "cncoder:settingsWidth";
+  const [settingsWidth, setSettingsWidth] = useState(() => {
+    try {
+      const saved = localStorage.getItem(SETTINGS_WIDTH_KEY);
+      if (saved) {
+        const w = parseInt(saved, 10);
+        if (!isNaN(w) && w >= MIN_SETTINGS_WIDTH) return w;
+      }
+    } catch { /* localStorage 不可用时回退默认值 */ }
+    return 702;
+  });
   const settingsDragRef = useRef(false);
   const settingsStartXRef = useRef(0);
   const settingsStartWidthRef = useRef(MIN_SETTINGS_WIDTH);
@@ -307,6 +318,11 @@ export default function Settings({ onClose }: SettingsProps) {
       settingsDragRef.current = false;
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      // 拖拽结束时保存宽度到 localStorage
+      setSettingsWidth((w) => {
+        try { localStorage.setItem(SETTINGS_WIDTH_KEY, String(w)); } catch { /* ignore */ }
+        return w;
+      });
     };
     document.addEventListener("mousemove", handleMouseMove);
     document.addEventListener("mouseup", handleMouseUp);
@@ -1275,7 +1291,7 @@ export default function Settings({ onClose }: SettingsProps) {
                       type="text"
                       value={newCustomName}
                       onChange={(e) => setNewCustomName(e.target.value)}
-                      placeholder="例如: my-openai-proxy"
+                      placeholder="例如: ecloud"
                       className="input w-full"
                     />
                   </div>
@@ -1296,7 +1312,7 @@ export default function Settings({ onClose }: SettingsProps) {
                     <textarea
                       value={newCustomModels}
                       onChange={(e) => setNewCustomModels(e.target.value)}
-                      placeholder={"例如:\ngpt-4o\nclaude-3-sonnet\nmy-custom-model"}
+                      placeholder={"例如:\ncm-code-latest\ndeepseek-chat\nqwen-plus"}
                       rows={4}
                       className="input w-full font-mono text-xs"
                     />
@@ -1586,7 +1602,7 @@ export default function Settings({ onClose }: SettingsProps) {
                   type="text"
                   value={newApiKeyName}
                   onChange={e => setNewApiKeyName(e.target.value)}
-                  placeholder="提供商名称 (如 openai)"
+                  placeholder="提供商名称 (如 ecloud)"
                   className="input flex-1"
                   onKeyDown={e => {
                     if (e.key === 'Enter' && newApiKeyName.trim()) {

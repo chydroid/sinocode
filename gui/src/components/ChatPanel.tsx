@@ -509,15 +509,35 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   // 发送消息
   const handleSend = async () => {
     const trimmed = input.trim();
-    if ((!trimmed && pastedImages.length === 0) || agent.isRunning) return;
+    if (!trimmed && pastedImages.length === 0) return;
+
+    // 辅助函数：在对话窗口中显示错误消息（不仅仅是 toast）
+    const showErrorInChat = (msg: string) => {
+      const sid = activeSessionId;
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sid
+            ? { ...s, displayItems: [...s.displayItems, { type: "error" as const, content: msg }] }
+            : s
+        )
+      );
+    };
+
+    // 正在运行时禁止发送，并在对话窗口显示提示
+    if (agent.isRunning) {
+      showErrorInChat("正在处理上一个请求，请稍候或点击停止按钮后再发送。");
+      return;
+    }
     // 回放进行中禁止发送
     if (replay) {
       toast("warning", t("chat.replay.in_progress"));
       return;
     }
-    // 无可用模型时禁止发送
+    // 无可用模型时禁止发送，在对话窗口显示明确错误
     if (!selectedModel || availableModels.length === 0) {
-      toast("warning", "无配置好的大模型提供商，请先在设置中配置并测试通过一个提供商");
+      showErrorInChat(
+        "无配置好的大模型提供商。请先在设置中配置一个提供商并点击「测试连接」成功后再发送消息。"
+      );
       return;
     }
 
@@ -546,10 +566,20 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       await agent.sendMessage(trimmed, selectedModel, imagesToSend);
     } catch (err) {
       console.error("发送消息失败:", err);
-      toast("error", `${t("chat.send.failed")}: ${err}`);
+      const errMsg = String(err);
+      // 在对话窗口显示错误（不仅仅依赖 toast）
       setSessions((prev) =>
-        prev.map((s) => (s.id === targetSessionId ? { ...s, isLoading: false } : s))
+        prev.map((s) =>
+          s.id === targetSessionId
+            ? {
+                ...s,
+                isLoading: false,
+                displayItems: [...s.displayItems, { type: "error" as const, content: `${t("chat.send.failed")}: ${errMsg}` }],
+              }
+            : s
+        )
       );
+      toast("error", `${t("chat.send.failed")}: ${errMsg}`);
       runningSessionIdRef.current = null;
     }
     // 注意：不在 finally 中清理 runningSessionIdRef，

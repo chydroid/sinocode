@@ -16,6 +16,8 @@ import {
   FiCpu,
   FiMaximize,
 } from "react-icons/fi";
+import { useState, useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { useTheme } from "../hooks/useTheme";
 
 interface TitleBarProps {
@@ -74,6 +76,14 @@ export default function TitleBar({
   focusMode,
 }: TitleBarProps) {
   const { theme, toggleTheme } = useTheme();
+  const [appVersion, setAppVersion] = useState("...");
+
+  // 从后端获取真实版本号
+  useEffect(() => {
+    invoke<string>("get_version")
+      .then((v) => setAppVersion(v))
+      .catch(() => setAppVersion("unknown"));
+  }, []);
 
   // 打开设置面板
   const handleOpenSettings = () => {
@@ -87,7 +97,7 @@ export default function TitleBar({
         {/* 项目图标和名称 */}
         <FiFolder className="w-4 h-4 text-accent" />
         <span className="text-sm font-medium text-text">CnCoder</span>
-        <span className="text-xs text-text-tertiary">v0.1.0-alpha</span>
+        <span className="text-xs text-text-tertiary">v{appVersion}</span>
       </div>
 
       {/* 右侧：工具栏按钮 */}
@@ -99,7 +109,7 @@ export default function TitleBar({
               ? "bg-surface-active text-text"
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
-          title={dashboardVisible ? "返回编辑器" : "打开仪表盘"}
+          data-tooltip={dashboardVisible ? "返回编辑器" : "打开仪表盘"}
         >
           <FiGrid className="w-4 h-4" />
         </button>
@@ -110,7 +120,7 @@ export default function TitleBar({
               ? "bg-surface-active text-text"
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
-          title={fileTreeCollapsed ? "显示文件树" : "隐藏文件树"}
+          data-tooltip={fileTreeCollapsed ? "显示文件树" : "隐藏文件树"}
         >
           <FiSidebar className="w-4 h-4" />
         </button>
@@ -121,7 +131,7 @@ export default function TitleBar({
               ? "bg-surface-active text-text"
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
-          title={chatPanelCollapsed ? "显示 AI 面板" : "隐藏 AI 面板"}
+          data-tooltip={chatPanelCollapsed ? "显示 AI 面板" : "隐藏 AI 面板"}
         >
           <FiMessageSquare className="w-4 h-4" />
         </button>
@@ -132,7 +142,7 @@ export default function TitleBar({
               ? "bg-accent/30 text-accent"
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
-          title={focusMode ? "退出纯交互模式 (Ctrl+Shift+I)" : "纯交互模式 (Ctrl+Shift+I)"}
+          data-tooltip={focusMode ? "退出纯交互模式 (Ctrl+Shift+M)" : "纯交互模式 (Ctrl+Shift+M)"}
           aria-label="切换纯交互模式"
         >
           <FiMaximize className="w-4 h-4" />
@@ -144,7 +154,7 @@ export default function TitleBar({
               ? "bg-surface-active text-text"
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
-          title="会话历史"
+          data-tooltip="会话历史"
         >
           <FiClock className="w-4 h-4" />
         </button>
@@ -155,7 +165,7 @@ export default function TitleBar({
               ? "bg-surface-active text-text"
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
-          title="插件管理"
+          data-tooltip="插件管理"
         >
           <FiPackage className="w-4 h-4" />
         </button>
@@ -166,7 +176,7 @@ export default function TitleBar({
               ? "bg-surface-active text-text"
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
-          title="持久化记忆"
+          data-tooltip="持久化记忆"
         >
           <FiDatabase className="w-4 h-4" />
         </button>
@@ -177,7 +187,7 @@ export default function TitleBar({
               ? "bg-surface-active text-text"
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
-          title="任务树"
+          data-tooltip="任务树"
         >
           <FiList className="w-4 h-4" />
         </button>
@@ -188,7 +198,7 @@ export default function TitleBar({
               ? "bg-surface-active text-text"
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
-          title="Git 面板"
+          data-tooltip="Git 面板"
         >
           <FiGitBranch className="w-4 h-4" />
         </button>
@@ -199,7 +209,7 @@ export default function TitleBar({
               ? "bg-surface-active text-text"
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
-          title="子智能体视图"
+          data-tooltip="子智能体视图"
           aria-label="切换子智能体视图"
         >
           <FiCpu className="w-4 h-4" />
@@ -211,7 +221,7 @@ export default function TitleBar({
               ? "bg-surface-active text-text"
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
-          title="检查点 & Diff 查看器"
+          data-tooltip="检查点 & Diff 查看器"
         >
           <FiGitCommit className="w-4 h-4" />
         </button>
@@ -222,7 +232,7 @@ export default function TitleBar({
               ? "bg-surface-active text-text"
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
-          title="切换终端 (Ctrl+`)"
+          data-tooltip="切换终端 (Ctrl+`)"
         >
           <FiTerminal className="w-4 h-4" />
         </button>
@@ -234,7 +244,7 @@ export default function TitleBar({
         <button
           onClick={toggleTheme}
           className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
-          title={`切换主题（当前: ${theme === "dark" ? "深色" : theme === "light" ? "浅色" : "高对比度"}）`}
+          data-tooltip={`切换主题（当前: ${theme === "dark" ? "深色" : theme === "light" ? "浅色" : "高对比度"}）`}
         >
           {theme === "light" ? (
             <FiSun className="w-4 h-4" />
@@ -247,7 +257,7 @@ export default function TitleBar({
         <button
           onClick={handleOpenSettings}
           className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
-          title="设置"
+          data-tooltip="设置"
         >
           <FiSettings className="w-4 h-4" />
         </button>

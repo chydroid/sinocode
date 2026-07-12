@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { FiX, FiPlus, FiTrash2, FiChevronDown } from "react-icons/fi";
+import { invoke } from "@tauri-apps/api/core";
 import { useTerminal } from "../hooks/useTerminal";
 import { accessibleClick } from "../utils/a11y";
 
@@ -20,6 +21,14 @@ export default function Terminal({ onClose }: TerminalProps) {
   ]);
   const [activeTabId, setActiveTabId] = useState("1");
   const tabCounterRef = useRef(1);
+  const [appVersion, setAppVersion] = useState("...");
+
+  // 获取应用版本号
+  useEffect(() => {
+    invoke<string>("get_version")
+      .then((v) => setAppVersion(v))
+      .catch(() => setAppVersion("unknown"));
+  }, []);
 
   // 每个标签页有独立的 terminal hook 实例
   // 为简化实现，当前使用单个终端实例
@@ -204,7 +213,7 @@ export default function Terminal({ onClose }: TerminalProps) {
       >
         {outputs.length === 0 && (
           <div style={{ color: "var(--terminal-cursor)" }}>
-            CnCoder 内置终端 v0.1.3{"\n"}
+            CnCoder 内置终端 v{appVersion}{"\n"}
             使用宿主机原生 Shell（Windows: PowerShell / Linux·macOS: bash/zsh）{"\n"}
             输入命令并按 Enter 执行，Shift+Enter 换行。{"\n"}
             提示：不支持交互式命令（如 vim, top）。{"\n\n"}

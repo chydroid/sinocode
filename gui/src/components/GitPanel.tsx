@@ -83,7 +83,15 @@ export default function GitPanel({ onClose }: GitPanelProps) {
       setStatusEntries(entries);
       setBranches(branchList);
     } catch (err) {
-      toast("error", `Git 状态加载失败: ${err}`);
+      const errMsg = String(err);
+      // 根据错误类型提供更友好的提示
+      if (errMsg.includes("not a git repository") || errMsg.includes("不是 git 仓库")) {
+        toast("warning", "当前项目目录不是 Git 仓库，请先在设置中配置项目根目录或执行 git init");
+      } else if (errMsg.includes("No such file or directory") || errMsg.includes("系统找不到指定的文件")) {
+        toast("error", "未找到 Git 可执行文件，请确保已安装 Git 并添加到系统 PATH");
+      } else {
+        toast("error", `Git 状态加载失败: ${errMsg}`);
+      }
     } finally {
       if (isMountedRef.current) {
         setLoading(false);

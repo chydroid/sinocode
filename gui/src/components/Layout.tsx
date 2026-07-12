@@ -42,7 +42,12 @@ export default function Layout() {
   const [fileTreeCollapsed, setFileTreeCollapsed] = useState(false);
   const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
   // 纯交互模式：隐藏左侧文件树和中间编辑器，仅显示右侧交互面板（全宽）
-  const [focusMode, setFocusMode] = useState(false);
+  // 从 localStorage 恢复上次的模式状态
+  const [focusMode, setFocusMode] = useState(() => {
+    try {
+      return localStorage.getItem("cncoder:focusMode") === "true";
+    } catch { return false; }
+  });
   // 右侧面板类型
   const [rightPanel, setRightPanel] = useState<RightPanel>("chat");
   // 仪表盘可见状态
@@ -234,6 +239,8 @@ export default function Layout() {
         setRightPanelCollapsed(false);
         setDashboardVisible(false);
       }
+      // 持久化模式状态
+      try { localStorage.setItem("cncoder:focusMode", String(next)); } catch { /* ignore */ }
       return next;
     });
   }, []);
