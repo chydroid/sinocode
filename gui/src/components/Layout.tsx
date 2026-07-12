@@ -568,7 +568,6 @@ export default function Layout() {
         onToggleAgentView={() => !dashboardVisible && !focusMode && handleToggleRightPanel("agents")}
         onToggleDiffViewer={() => !dashboardVisible && !focusMode && setDiffViewerVisible(!diffViewerVisible)}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
-        onToggleTerminal={handleToggleTerminal}
         onToggleFocusMode={handleToggleFocusMode}
         onOpenSettings={() => setSettingsOpen(true)}
         fileTreeCollapsed={fileTreeCollapsed || focusMode}
@@ -581,7 +580,6 @@ export default function Layout() {
         agentViewActive={!rightPanelCollapsed && rightPanel === "agents"}
         diffViewerActive={diffViewerVisible}
         dashboardVisible={dashboardVisible}
-        terminalOpen={bottomPanel === "terminal"}
         focusMode={focusMode}
       />
 

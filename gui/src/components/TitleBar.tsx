@@ -6,9 +6,6 @@ import {
   FiClock,
   FiPackage,
   FiGrid,
-  FiSun,
-  FiMoon,
-  FiTerminal,
   FiGitCommit,
   FiGitBranch,
   FiDatabase,
@@ -18,7 +15,6 @@ import {
 } from "react-icons/fi";
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { useTheme } from "../hooks/useTheme";
 
 interface TitleBarProps {
   onToggleFileTree: () => void;
@@ -27,7 +23,6 @@ interface TitleBarProps {
   onTogglePluginManager: () => void;
   onToggleDiffViewer: () => void;
   onToggleDashboard: () => void;
-  onToggleTerminal: () => void;
   onOpenSettings: () => void;
   onToggleMemoryPanel: () => void;
   onToggleTaskTree: () => void;
@@ -40,7 +35,6 @@ interface TitleBarProps {
   pluginManagerActive: boolean;
   diffViewerActive: boolean;
   dashboardVisible: boolean;
-  terminalOpen: boolean;
   memoryPanelActive: boolean;
   taskTreeActive: boolean;
   gitPanelActive: boolean;
@@ -55,7 +49,6 @@ export default function TitleBar({
   onTogglePluginManager,
   onToggleDiffViewer,
   onToggleDashboard,
-  onToggleTerminal,
   onOpenSettings,
   onToggleMemoryPanel,
   onToggleTaskTree,
@@ -68,14 +61,12 @@ export default function TitleBar({
   pluginManagerActive,
   diffViewerActive,
   dashboardVisible,
-  terminalOpen,
   memoryPanelActive,
   taskTreeActive,
   gitPanelActive,
   agentViewActive,
   focusMode,
 }: TitleBarProps) {
-  const { theme, toggleTheme } = useTheme();
   const [appVersion, setAppVersion] = useState("...");
 
   // 从后端获取真实版本号
@@ -224,33 +215,6 @@ export default function TitleBar({
           data-tooltip="检查点 & Diff 查看器"
         >
           <FiGitCommit className="w-4 h-4" />
-        </button>
-        <button
-          onClick={onToggleTerminal}
-          className={`p-1.5 rounded transition-colors ${
-            terminalOpen
-              ? "bg-surface-active text-text"
-              : "text-text-secondary hover:bg-surface-hover hover:text-text"
-          }`}
-          data-tooltip="切换终端 (Ctrl+`)"
-        >
-          <FiTerminal className="w-4 h-4" />
-        </button>
-
-        {/* 分隔线 */}
-        <div className="w-px h-4 bg-border mx-1" />
-
-        {/* 主题切换 */}
-        <button
-          onClick={toggleTheme}
-          className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
-          data-tooltip={`切换主题（当前: ${theme === "dark" ? "深色" : theme === "light" ? "浅色" : "高对比度"}）`}
-        >
-          {theme === "light" ? (
-            <FiSun className="w-4 h-4" />
-          ) : (
-            <FiMoon className="w-4 h-4" />
-          )}
         </button>
 
         {/* 设置按钮 */}
