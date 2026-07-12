@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-gui"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "chrono",
  "cncoder-codegraph",
@@ -724,6 +724,7 @@ dependencies = [
  "tauri-plugin-shell",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

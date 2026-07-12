@@ -226,6 +226,11 @@ impl ModelRouter {
         }
     }
 
+    /// 获取路由配置的引用（用于在 send_message 中复制到 cloned_router）
+    pub fn router_config(&self) -> &RouterConfig {
+        &self.config
+    }
+
     /// 获取回退模型链
     pub fn fallback_models(&self) -> &[String] {
         &self.fallback_models

@@ -1050,24 +1050,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
                 {t("chat.replay")}
               </button>
             )}
-          <select
-            value={selectedModel}
-            onChange={(e) => setSelectedModel(e.target.value)}
-            className="bg-surface-active text-xs text-text-secondary border border-border rounded px-2 py-1 outline-none focus:border-accent"
-          >
-            {availableModels.length > 0
-              ? availableModels.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))
-              : (
-                <>
-                  <option value="deepseek-chat">DeepSeek Chat</option>
-                  <option value="deepseek-reasoner">DeepSeek Reasoner</option>
-                </>
-              )}
-          </select>
         </div>
       </div>
 

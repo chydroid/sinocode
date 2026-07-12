@@ -1926,7 +1926,7 @@ export default function Settings({ onClose }: SettingsProps) {
               {!toolsLoading && availableTools.map(tool => (
                 <div key={tool.name} className="flex items-center justify-between py-1">
                   <div>
-                    <div className="text-sm text-text-primary">{tool.name}</div>
+                    <div className="text-sm text-text">{tool.name}</div>
                     <div className="text-xs text-text-tertiary">{tool.description}</div>
                   </div>
                   <select
@@ -1935,7 +1935,7 @@ export default function Settings({ onClose }: SettingsProps) {
                       const newPermissions = { ...(config.tool_permissions || {}), [tool.name]: e.target.value };
                       updateConfig('tool_permissions', newPermissions);
                     }}
-                    className="bg-bg-primary border border-border rounded px-2 py-1 text-sm text-text-primary"
+                    className="bg-surface-secondary border border-border rounded px-2 py-1 text-sm text-text focus:border-accent outline-none"
                   >
                     <option value="auto">自动允许</option>
                     <option value="confirm">需要确认</option>
@@ -1954,7 +1954,7 @@ export default function Settings({ onClose }: SettingsProps) {
                   const commands = e.target.value.split('\n').map(s => s.trim()).filter(Boolean);
                   updateConfig('allowed_commands', commands);
                 }}
-                className="w-full h-24 bg-bg-primary border border-border rounded px-2 py-1 text-sm text-text-primary"
+                className="w-full h-24 bg-surface-secondary border border-border rounded px-2 py-1 text-sm text-text focus:border-accent outline-none"
                 placeholder={`每行一个命令，支持 * 通配符\n例如：cargo*\n      git`}
               />
             </div>

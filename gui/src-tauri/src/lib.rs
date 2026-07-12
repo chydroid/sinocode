@@ -10,9 +10,12 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tauri::Emitter;
 use tokio::sync::{mpsc, Mutex, RwLock};
+use futures::FutureExt;
+use tracing_subscriber::prelude::*;
 
 // 核心引擎导入
 use cncoder_core::agent::{AgentLoop, AgentStreamEvent, ApprovalDecision, AgentOutput};
@@ -1005,6 +1008,19 @@ async fn send_message(
         None => return Err("未配置任何模型提供商，请在设置中配置并测试通过一个提供商".to_string()),
     };
 
+    // 诊断日志：验证 provider 和 API key 状态
+    {
+        let cfg = provider.config();
+        tracing::info!(
+            "send_message 诊断: provider_type={:?}, model={:?}, base_url={:?}, api_key_set={}, available_models={:?}",
+            cfg.provider_type,
+            cfg.default_model,
+            cfg.base_url,
+            cfg.api_key.as_ref().map(|k| !k.is_empty()).unwrap_or(false),
+            cfg.available_models
+        );
+    }
+
     // 读取当前消息历史和 Agent 配置
     let config = state.config.read().await;
     let agent_config = config.agent.clone();
@@ -1024,6 +1040,12 @@ async fn send_message(
     // 设置路由器
     {
         let router = state.router.read().await;
+        tracing::info!(
+            "路由器状态: provider_count={}, providers={:?}, default={:?}",
+            router.provider_count(),
+            router.list_providers(),
+            router.default_provider_name()
+        );
         if router.provider_count() > 0 {
             // 克隆路由器供 AgentLoop 使用
             let mut cloned_router = ModelRouter::new();
@@ -1036,6 +1058,10 @@ async fn send_message(
             if let Some(default_name) = router.default_provider_name() {
                 cloned_router.set_default_provider(default_name.to_string());
             }
+            // 复制 state router 的 RouterConfig（避免使用默认的 GPT 模型名，
+            // 否则当 user_override 未设置时自动路由会因找不到 gpt-5-mini 等模型而失败）
+            let state_config = router.router_config().clone();
+            cloned_router.set_router_config(state_config);
             // 设置模型回退链（从配置中读取）
             let config = state.config.read().await;
             if !config.general.fallback_models.is_empty() {
@@ -1243,10 +1269,31 @@ async fn send_message(
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
 
         // Task 1: 运行 Agent（使用经 slash 命令展开、模式/记忆增强后的 effective_message）
+        // 使用 catch_unwind 捕获 panic，防止 Agent 静默崩溃导致前端无响应
         let agent_run = async move {
-            let result = agent.run(effective_message.clone()).await;
-            // 无论成功失败，都发送结果（如果接收端已关闭则忽略）
-            let _ = result_tx.send(result);
+            tracing::info!("Agent 任务开始执行，消息长度: {} 字符", effective_message.len());
+            let result = AssertUnwindSafe(agent.run(effective_message.clone()))
+                .catch_unwind()
+                .await;
+            match result {
+                Ok(r) => {
+                    tracing::info!("Agent 运行完成，结果: {}", if r.is_ok() { "成功" } else { "失败" });
+                    let _ = result_tx.send(r);
+                }
+                Err(panic) => {
+                    let msg = if let Some(s) = panic.downcast_ref::<&str>() {
+                        s.to_string()
+                    } else if let Some(s) = panic.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "未知 panic 类型".to_string()
+                    };
+                    tracing::error!("Agent 运行 panic: {}", msg);
+                    let _ = result_tx.send(Err(cncoder_core::error::CoreError::Internal(
+                        format!("Agent 运行时发生 panic: {}", msg),
+                    )));
+                }
+            }
         };
 
         // Task 2: 实时消费事件流并推送到前端
@@ -3713,7 +3760,15 @@ async fn set_config(
         let mut config = state.config.write().await;
         match key.as_str() {
         "default_model" => {
-            config.general.default_model = value;
+            config.general.default_model = value.clone();
+            // 同步更新 providers 列表中对应提供商的 model 字段
+            // 避免 ProviderEntry.model 与 default_model 不一致导致 rebuild_router 使用过期模型
+            let provider_name = config.general.default_provider.clone();
+            if !provider_name.is_empty() {
+                if let Some(entry) = config.general.providers.iter_mut().find(|p| p.name == provider_name) {
+                    entry.model = value;
+                }
+            }
         }
         "default_provider" => {
             config.general.default_provider = value;
@@ -6181,6 +6236,51 @@ fn count_diff_lines(patch: &str, prefix: char) -> usize {
 
 /// Tauri 应用入口
 pub fn run() {
+    // 初始化日志系统：输出到文件（用户目录下 cncoder/logs/app.log）+ 控制台
+    // 这对诊断"发送任务无响应"等问题至关重要——没有日志，所有 tracing 调用都会被静默丢弃
+    {
+        let log_dir = dirs::data_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("cncoder")
+            .join("logs");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let file_appender = tracing_subscriber::fmt::layer()
+            .with_writer({
+                let path = log_dir.join("app.log");
+                match std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                {
+                    Ok(file) => file,
+                    Err(_) => {
+                        // 回退到 stderr（开发模式）
+                        return tracing_subscriber::fmt()
+                            .with_env_filter(
+                                tracing_subscriber::EnvFilter::try_from_default_env()
+                                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,cncoder_core=debug,cncoder_models=debug,cncoder_gui_lib=debug")),
+                            )
+                            .with_writer(std::io::stderr)
+                            .init();
+                    }
+                }
+            })
+            .with_ansi(false)
+            .with_target(true);
+
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| {
+                        tracing_subscriber::EnvFilter::new("info,cncoder_core=debug,cncoder_models=debug,cncoder_gui_lib=debug")
+                    }),
+            )
+            .with(file_appender)
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_target(false))
+            .init();
+        tracing::info!("日志系统已初始化，日志文件: {:?}", log_dir.join("app.log"));
+    }
+
     // 在阻塞上下文中初始化 AppState
     let app_state = tauri::async_runtime::block_on(async {
         AppState::new().await.unwrap_or_else(|e| {

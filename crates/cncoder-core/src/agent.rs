@@ -2986,33 +2986,69 @@ impl AgentLoop {
             match self.state.state {
                 AgentState::BuildingPrompt => {
                     self.emit_state_change(AgentState::BuildingPrompt);
-                    self.step_build_prompt().await?;
+                    if let Err(e) = self.step_build_prompt().await {
+                        let msg = format!("{}", e);
+                        error!("BuildingPrompt 步骤失败: {}", msg);
+                        self.state.error_message = Some(msg);
+                        self.state.state = AgentState::Error;
+                        continue;
+                    }
                 }
 
                 AgentState::Inferring => {
                     self.emit_state_change(AgentState::Inferring);
-                    self.step_infer().await?;
+                    if let Err(e) = self.step_infer().await {
+                        let msg = format!("{}", e);
+                        error!("Inferring 步骤失败: {}", msg);
+                        self.state.error_message = Some(msg);
+                        self.state.state = AgentState::Error;
+                        continue;
+                    }
                 }
 
                 AgentState::Deciding => {
                     self.emit_state_change(AgentState::Deciding);
-                    self.step_decide().await?;
+                    if let Err(e) = self.step_decide().await {
+                        let msg = format!("{}", e);
+                        error!("Deciding 步骤失败: {}", msg);
+                        self.state.error_message = Some(msg);
+                        self.state.state = AgentState::Error;
+                        continue;
+                    }
                 }
 
                 AgentState::Executing => {
                     self.emit_state_change(AgentState::Executing);
-                    self.step_execute().await?;
+                    if let Err(e) = self.step_execute().await {
+                        let msg = format!("{}", e);
+                        error!("Executing 步骤失败: {}", msg);
+                        self.state.error_message = Some(msg);
+                        self.state.state = AgentState::Error;
+                        continue;
+                    }
                 }
 
                 AgentState::Compacting => {
                     self.emit_state_change(AgentState::Compacting);
-                    self.step_compact().await?;
+                    if let Err(e) = self.step_compact().await {
+                        let msg = format!("{}", e);
+                        error!("Compacting 步骤失败: {}", msg);
+                        self.state.error_message = Some(msg);
+                        self.state.state = AgentState::Error;
+                        continue;
+                    }
                 }
 
                 AgentState::Responding => {
                     self.emit_state_change(AgentState::Responding);
                     // Responding 状态下自动转换到 Idle
-                    self.handle_event(AgentEvent::FinalResponse).await?;
+                    if let Err(e) = self.handle_event(AgentEvent::FinalResponse).await {
+                        let msg = format!("{}", e);
+                        error!("Responding 状态转换失败: {}", msg);
+                        self.state.error_message = Some(msg);
+                        self.state.state = AgentState::Error;
+                        continue;
+                    }
                     // 最终回复已在 step_decide 中提取
                     let final_text = self.extract_final_response();
 
