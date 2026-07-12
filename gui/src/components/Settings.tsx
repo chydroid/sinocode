@@ -63,7 +63,8 @@ type SettingKey =
   | "auto_test_after_edit"
   | "auto_commit_after_task"
   | "auto_fix_after_edit"
-  | "permission_mode";
+  | "permission_mode"
+  | "show_international_models";
 
 type TabId = "model" | "agent" | "security" | "server" | "appearance" | "project" | "mcp" | "hooks";
 
@@ -190,19 +191,8 @@ const PROVIDER_GROUPS: ProviderGroup[] = [
       },
     ],
   },
-  {
-    label: "自定义",
-    providers: [
-      {
-        value: "custom_openai", label: "自定义 (OpenAI 格式)", baseUrl: "", needsApiKey: true,
-        models: [],
-      },
-      {
-        value: "custom_anthropic", label: "自定义 (Anthropic 格式)", baseUrl: "", needsApiKey: true,
-        models: [],
-      },
-    ],
-  },
+  // 注：自定义 OpenAI 提供商通过下方「自定义 OpenAI 提供商管理」面板添加，
+  // 添加后会出现在提供商下拉框的「已添加的自定义提供商」分组中。
 ];
 
 // 扁平化提供商列表（用于查找）
@@ -353,6 +343,10 @@ export default function Settings({ onClose }: SettingsProps) {
   const [modelDirty, setModelDirty] = useState(false);
   const [providerModels, setProviderModels] = useState<string[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
+  // 国际模型开关：默认隐藏国外提供商（国内无法直接访问）
+  const [showInternationalModels, setShowInternationalModels] = useState(false);
+  // 自定义 OpenAI 提供商列表（用户可添加多个）
+  const [customProviders, setCustomProviders] = useState<Array<{ name: string; baseUrl: string; models: string[] }>>([]);
   // 已配置的提供商列表（含是否验证可用状态）
   const [configuredProviders, setConfiguredProviders] = useState<Array<{
     name: string;
@@ -360,8 +354,16 @@ export default function Settings({ onClose }: SettingsProps) {
     model: string;
     available_models: string[];
     is_active: boolean;
+    base_url?: string;
   }>>([]);
   const [reordering, setReordering] = useState(false);
+  // 新建自定义提供商表单
+  const [showCustomForm, setShowCustomForm] = useState(false);
+  const [newCustomName, setNewCustomName] = useState("");
+  const [newCustomBaseUrl, setNewCustomBaseUrl] = useState("");
+  const [newCustomModels, setNewCustomModels] = useState("");
+  const [newCustomApiKey, setNewCustomApiKey] = useState("");
+  const [addingCustom, setAddingCustom] = useState(false);
 
   // MCP server management state
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([]);
@@ -399,6 +401,8 @@ export default function Settings({ onClose }: SettingsProps) {
         if (!cancelled) {
           setConfig(result);
           setError(null);
+          // 加载国际模型开关状态
+          setShowInternationalModels((result as AppConfig & { show_international_models?: boolean }).show_international_models ?? false);
           // Parse output_style
           const parsed = parseOutputStyle(result.output_style ?? "");
           setOutputStyleDropdown(parsed.dropdown);
@@ -563,9 +567,12 @@ export default function Settings({ onClose }: SettingsProps) {
     setTestingConnection(true);
     toast("info", "正在测试连接...", 2000);
     try {
+      // 自定义提供商使用 "openai" 类型
+      const isCustom = customProviders.some(p => p.name === modelDraft.default_provider);
+      const providerType = isCustom ? "openai" : modelDraft.default_provider;
       // 调用后端 test_connection 测试连接
       const testResult = await invoke<string>("test_connection", {
-        providerType: modelDraft.default_provider,
+        providerType,
         apiKey: modelDraft.api_key,
         baseUrl: modelDraft.base_url,
         model: modelDraft.default_model,
@@ -608,15 +615,18 @@ export default function Settings({ onClose }: SettingsProps) {
     } finally {
       if (mountedRef.current) setTestingConnection(false);
     }
-  }, [config, modelDraft]);
+  }, [config, modelDraft, customProviders]);
 
   // 仅测试连接（不保存）
   const testConnectionOnly = useCallback(async () => {
     setTestingConnection(true);
     toast("info", "正在测试连接...", 2000);
     try {
+      // 自定义提供商使用 "openai" 类型
+      const isCustom = customProviders.some(p => p.name === modelDraft.default_provider);
+      const providerType = isCustom ? "openai" : modelDraft.default_provider;
       const testResult = await invoke<string>("test_connection", {
-        providerType: modelDraft.default_provider,
+        providerType,
         apiKey: modelDraft.api_key,
         baseUrl: modelDraft.base_url,
         model: modelDraft.default_model,
@@ -628,7 +638,7 @@ export default function Settings({ onClose }: SettingsProps) {
     } finally {
       if (mountedRef.current) setTestingConnection(false);
     }
-  }, [modelDraft]);
+  }, [modelDraft, customProviders]);
 
   // 更新 model draft 字段
   const updateModelDraft = useCallback(<K extends keyof typeof modelDraft>(
@@ -642,9 +652,11 @@ export default function Settings({ onClose }: SettingsProps) {
   // 切换 provider 时同步 api_key 和 base_url，并拉取模型列表
   const switchProvider = useCallback((provider: string) => {
     const info = findProvider(provider);
-    const baseUrl = info?.baseUrl ?? "";
-    // 切换到空模型列表的提供商时清空 default_model，避免保留旧值
-    const defaultModel = info?.models?.[0] ?? "";
+    // 检查是否为用户添加的自定义提供商
+    const customInfo = customProviders.find(p => p.name === provider);
+    const baseUrl = customInfo?.baseUrl || info?.baseUrl || "";
+    // 自定义提供商不预置模型，切换时清空 default_model
+    const defaultModel = customInfo ? "" : (info?.models?.[0] ?? "");
     setModelDraft(prev => ({
       ...prev,
       default_provider: provider,
@@ -652,10 +664,14 @@ export default function Settings({ onClose }: SettingsProps) {
       base_url: baseUrl,
       default_model: defaultModel,
     }));
-    setProviderModels(info?.models ?? []);
+    // 自定义提供商使用其用户输入的模型列表
+    setProviderModels(customInfo?.models ?? info?.models ?? []);
     setModelDirty(true);
 
-    // 拉取提供商的实时模型列表
+    // 拉取提供商的实时模型列表（仅对内置提供商）
+    if (customInfo) {
+      return;
+    }
     const fetchModels = async () => {
       if (!mountedRef.current) return;
       setFetchingModels(true);
@@ -679,7 +695,7 @@ export default function Settings({ onClose }: SettingsProps) {
       }
     };
     fetchModels();
-  }, [config]);
+  }, [config, customProviders]);
 
   // 实际执行删除 API Key
   const doDeleteApiKey = async (provider: string) => {
@@ -768,9 +784,20 @@ export default function Settings({ onClose }: SettingsProps) {
         model: string;
         available_models: string[];
         is_active: boolean;
+        base_url?: string;
       }>>("list_configured_providers");
       if (!mountedRef.current) return;
       setConfiguredProviders(providers);
+      // 从已配置提供商中提取自定义提供商（非内置名称且 provider_type 为 openai）
+      const builtinNames = new Set(PROVIDERS.map(p => p.value));
+      const custom = providers
+        .filter(p => !builtinNames.has(p.name))
+        .map(p => ({
+          name: p.name,
+          baseUrl: p.base_url || "",
+          models: p.available_models,
+        }));
+      setCustomProviders(custom);
     } catch (e) {
       console.error("加载已配置提供商失败:", e);
     }
@@ -808,6 +835,66 @@ export default function Settings({ onClose }: SettingsProps) {
     [names[index], names[index + 1]] = [names[index + 1], names[index]];
     handleReorderProviders(names);
   }, [configuredProviders, handleReorderProviders]);
+
+  // 添加自定义 OpenAI 提供商
+  const handleAddCustomProvider = useCallback(async () => {
+    const name = newCustomName.trim();
+    const baseUrl = newCustomBaseUrl.trim();
+    const models = newCustomModels
+      .split(/[\n,，]/)
+      .map(m => m.trim())
+      .filter(m => m.length > 0);
+    if (!name) {
+      toast("error", "提供商名称不能为空");
+      return;
+    }
+    if (!baseUrl) {
+      toast("error", "API 端点不能为空");
+      return;
+    }
+    if (models.length === 0) {
+      toast("error", "请至少输入一个模型名称");
+      return;
+    }
+    setAddingCustom(true);
+    try {
+      await invoke("add_custom_provider", {
+        name,
+        baseUrl,
+        models,
+        apiKey: newCustomApiKey.trim() || null,
+      });
+      if (!mountedRef.current) return;
+      toast("success", `自定义提供商「${name}」已添加`);
+      // 清空表单
+      setNewCustomName("");
+      setNewCustomBaseUrl("");
+      setNewCustomModels("");
+      setNewCustomApiKey("");
+      setShowCustomForm(false);
+      // 刷新列表
+      await loadConfiguredProviders();
+      // 通知其他组件配置已变更
+      window.dispatchEvent(new CustomEvent("config-changed"));
+    } catch (e) {
+      toast("error", `添加失败：${String(e)}`, 4000);
+    } finally {
+      if (mountedRef.current) setAddingCustom(false);
+    }
+  }, [newCustomName, newCustomBaseUrl, newCustomModels, newCustomApiKey, loadConfiguredProviders]);
+
+  // 删除自定义提供商
+  const handleRemoveCustomProvider = useCallback(async (name: string) => {
+    try {
+      await invoke("remove_custom_provider", { name });
+      if (!mountedRef.current) return;
+      toast("success", `已删除提供商「${name}」`);
+      await loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent("config-changed"));
+    } catch (e) {
+      toast("error", `删除失败：${String(e)}`, 4000);
+    }
+  }, [loadConfiguredProviders]);
 
   // 组件挂载或模型tab激活时加载已配置提供商
   useEffect(() => {
@@ -1108,16 +1195,170 @@ export default function Settings({ onClose }: SettingsProps) {
               </div>
             )}
 
+            {/* 国际模型开关 */}
+            <SettingField
+              label="显示国际模型提供商"
+              description="国外提供商（OpenAI/Anthropic/Groq等）在国内默认隐藏，需要时打开此开关"
+              saving={savingKey === "show_international_models"}
+              saved={savedKey === "show_international_models"}
+            >
+              <ToggleSwitch
+                checked={showInternationalModels}
+                onChange={(v) => {
+                  setShowInternationalModels(v);
+                  saveConfig("show_international_models", String(v));
+                }}
+              />
+            </SettingField>
+
+            {/* 自定义 OpenAI 提供商管理 */}
+            <div className="border border-border rounded-lg overflow-hidden">
+              <div className="flex items-center justify-between px-4 py-2.5 bg-surface-hover border-b border-border">
+                <div className="flex items-center gap-2">
+                  <FiServer className="w-4 h-4 text-accent" />
+                  <span className="text-sm font-medium">自定义 OpenAI 提供商</span>
+                  <span className="text-xs text-text-tertiary">
+                    （可添加多个 OpenAI 兼容的提供商，模型完全由用户输入）
+                  </span>
+                </div>
+                {!showCustomForm && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCustomForm(true)}
+                    className="flex items-center gap-1 px-2 py-1 text-xs rounded bg-accent/20 text-accent hover:bg-accent/30 transition-colors"
+                  >
+                    <FiPlus className="w-3 h-3" />
+                    添加
+                  </button>
+                )}
+              </div>
+
+              {/* 已添加的自定义提供商列表 */}
+              {customProviders.length > 0 && (
+                <div className="divide-y divide-border">
+                  {customProviders.map((p) => (
+                    <div key={p.name} className="flex items-center gap-3 px-4 py-2.5">
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-medium truncate">{p.name}</span>
+                          <span className="text-xs px-1.5 py-0.5 rounded bg-surface-hover text-text-tertiary">
+                            OpenAI 格式
+                          </span>
+                        </div>
+                        <div className="text-xs text-text-tertiary truncate">
+                          {p.baseUrl || "未设置端点"}
+                        </div>
+                        <div className="text-xs text-text-tertiary truncate">
+                          {p.models.length > 0 ? `${p.models.length} 个模型: ${p.models.join(", ")}` : "无模型"}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveCustomProvider(p.name)}
+                        className="p-1 rounded text-error hover:bg-error/10 transition-colors"
+                        title="删除"
+                        aria-label={`删除 ${p.name}`}
+                      >
+                        <FiTrash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* 新建自定义提供商表单 */}
+              {showCustomForm && (
+                <div className="p-4 space-y-3 bg-surface-active/30">
+                  <div>
+                    <label className="block text-xs text-text-secondary mb-1">提供商名称 *</label>
+                    <input
+                      type="text"
+                      value={newCustomName}
+                      onChange={(e) => setNewCustomName(e.target.value)}
+                      placeholder="例如: my-openai-proxy"
+                      className="input w-full"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-text-secondary mb-1">API 端点 (Base URL) *</label>
+                    <input
+                      type="text"
+                      value={newCustomBaseUrl}
+                      onChange={(e) => setNewCustomBaseUrl(e.target.value)}
+                      placeholder="https://your-endpoint.com/v1"
+                      className="input w-full"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-text-secondary mb-1">
+                      模型列表 *（每行一个或用逗号分隔，不预置任何模型）
+                    </label>
+                    <textarea
+                      value={newCustomModels}
+                      onChange={(e) => setNewCustomModels(e.target.value)}
+                      placeholder={"例如:\ngpt-4o\nclaude-3-sonnet\nmy-custom-model"}
+                      rows={4}
+                      className="input w-full font-mono text-xs"
+                    />
+                    <p className="mt-1 text-xs text-text-tertiary">
+                      模型名称需与提供商实际支持的模型完全一致
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-text-secondary mb-1">API Key（可选）</label>
+                    <input
+                      type="password"
+                      value={newCustomApiKey}
+                      onChange={(e) => setNewCustomApiKey(e.target.value)}
+                      placeholder="留空表示无需 API Key"
+                      className="input w-full"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={handleAddCustomProvider}
+                      disabled={addingCustom}
+                      className="flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-green-600/90 text-white hover:bg-green-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {addingCustom ? <FiLoader className="w-3 h-3 animate-spin" /> : <FiPlus className="w-3 h-3" />}
+                      保存提供商
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCustomForm(false);
+                        setNewCustomName("");
+                        setNewCustomBaseUrl("");
+                        setNewCustomModels("");
+                        setNewCustomApiKey("");
+                      }}
+                      disabled={addingCustom}
+                      className="px-3 py-1.5 text-xs rounded bg-surface-hover text-text-secondary hover:bg-surface-active transition-colors"
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {customProviders.length === 0 && !showCustomForm && (
+                <div className="px-4 py-3 text-xs text-text-tertiary text-center">
+                  暂无自定义提供商，点击上方「添加」按钮创建
+                </div>
+              )}
+            </div>
+
             <SettingField
               label="默认提供商"
-              description="选择 AI 模型提供商（国内/国际/本地/自定义）"
+              description="选择 AI 模型提供商（国内/本地/自定义）"
             >
               <select
                 value={modelDraft.default_provider}
                 onChange={(e) => switchProvider(e.target.value)}
                 className="input w-full"
               >
-                {PROVIDER_GROUPS.map((group) => (
+                {PROVIDER_GROUPS.filter(g => g.label !== "国际" || showInternationalModels).map((group) => (
                   <optgroup key={group.label} label={group.label}>
                     {group.providers.map((p) => (
                       <option key={p.value} value={p.value}>
@@ -1126,6 +1367,16 @@ export default function Settings({ onClose }: SettingsProps) {
                     ))}
                   </optgroup>
                 ))}
+                {/* 用户添加的自定义 OpenAI 提供商 */}
+                {customProviders.length > 0 && (
+                  <optgroup key="自定义提供商" label="已添加的自定义提供商">
+                    {customProviders.map((p) => (
+                      <option key={p.name} value={p.name}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
             </SettingField>
 
@@ -1164,8 +1415,8 @@ export default function Settings({ onClose }: SettingsProps) {
             <SettingField
               label="API 端点 (Base URL)"
               description={
-                modelDraft.default_provider === "custom_openai" || modelDraft.default_provider === "custom_anthropic"
-                  ? "自定义提供商的 API 端点 URL（必填）"
+                customProviders.some(p => p.name === modelDraft.default_provider)
+                  ? "自定义提供商的 API 端点 URL（在添加时已设置）"
                   : "已自动填入提供商默认端点，可手动修改"
               }
             >

@@ -61,6 +61,7 @@ export interface AppConfig {
   auto_commit_after_task?: boolean;
   auto_fix_after_edit?: boolean;
   permission_mode?: string;
+  show_international_models?: boolean;
 }
 
 // 工具信息

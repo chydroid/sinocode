@@ -142,6 +142,8 @@ struct AppConfig {
     #[serde(default)]
     permission_mode: String,
     #[serde(default)]
+    show_international_models: bool,
+    #[serde(default)]
     max_iterations: usize,
     #[serde(default)]
     output_style: String,
@@ -748,6 +750,47 @@ impl AppState {
             }
         }
 
+        // 根据已注册提供商的实际模型设置 RouterConfig
+        // 避免使用 RouterConfig::default() 中硬编码的 gpt-5-mini 等模型
+        // （这些模型在 deepseek/qwen 等国内提供商中不存在，会导致自动路由失败）
+        {
+            let default_name = router.default_provider_name().map(|s| s.to_string());
+            if let Some(ref name) = default_name {
+                if let Some(p) = router.get_provider(name) {
+                    let models = &p.config().available_models;
+                    if !models.is_empty() {
+                        let primary = models[0].clone();
+                        // 优先选择带有 "flash" / "mini" / "turbo" / "haiku" 的轻量模型作为 simple_model
+                        let simple = models.iter()
+                            .find(|m| {
+                                let ml = m.to_lowercase();
+                                ml.contains("flash") || ml.contains("mini")
+                                    || ml.contains("turbo") || ml.contains("haiku")
+                                    || ml.contains("speed") || ml.contains("air")
+                            })
+                            .or_else(|| models.iter().find(|m| m.as_str() != primary.as_str()))
+                            .cloned()
+                            .unwrap_or_else(|| primary.clone());
+                        // 复杂任务用第一个（通常是旗舰模型）
+                        let complex = primary.clone();
+                        let exploration = simple.clone();
+                        let route_cfg = RouterConfig {
+                            simple_model: simple,
+                            medium_model: primary.clone(),
+                            complex_model: complex,
+                            exploration_model: exploration,
+                            user_override: None,
+                        };
+                        tracing::info!(
+                            "已为路由器设置 RouterConfig: simple={}, medium={}, complex={}",
+                            route_cfg.simple_model, route_cfg.medium_model, route_cfg.complex_model
+                        );
+                        router.set_router_config(route_cfg);
+                    }
+                }
+            }
+        }
+
         if router.provider_count() == 0 {
             tracing::warn!("重建路由器后未配置任何模型提供商，AI 聊天功能将不可用");
         }
@@ -926,19 +969,40 @@ async fn send_message(
     let _ = app_handle.emit("agent-event", &user_event_data);
 
     // 获取提供商（支持前端指定模型/提供商）
-    let provider = if let Some(model_name) = model {
+    // 前端传入的 model 参数是模型名（如 "deepseek-chat"），不是提供商名
+    // 需要在所有已注册提供商中查找支持该模型的提供商
+    let provider = if let Some(model_name) = &model {
         let router = state.router.read().await;
-        if let Some(p) = router.get_provider(&model_name) {
-            p.clone()
-        } else {
-            drop(router);
-            state.get_default_provider().await.ok_or_else(|| {
-                "未配置任何模型提供商，请在配置文件中添加 API Key".to_string()
-            })?
+        // 遍历所有已注册提供商，找到支持该模型的提供商
+        let mut found_provider: Option<Arc<dyn ModelProvider>> = None;
+        for name in router.list_providers() {
+            if let Some(p) = router.get_provider(name) {
+                if p.config().available_models.iter().any(|m| m == model_name) {
+                    found_provider = Some(p.clone());
+                    tracing::info!("前端指定模型 '{}' 匹配到提供商 '{}'", model_name, name);
+                    break;
+                }
+            }
         }
+        // 如果没找到支持该模型的提供商，使用默认提供商
+        if found_provider.is_none() {
+            tracing::warn!(
+                "前端指定的模型 '{}' 未匹配到任何提供商的可用模型列表，使用默认提供商",
+                model_name
+            );
+        }
+        found_provider.or_else(|| {
+            router
+                .default_provider_name()
+                .and_then(|n| router.get_provider(n).cloned())
+        })
     } else {
         state.get_default_provider().await
-            .ok_or_else(|| "未配置任何模型提供商，请在配置文件中添加 API Key".to_string())?
+    };
+
+    let provider = match provider {
+        Some(p) => p,
+        None => return Err("未配置任何模型提供商，请在设置中配置并测试通过一个提供商".to_string()),
     };
 
     // 读取当前消息历史和 Agent 配置
@@ -968,12 +1032,21 @@ async fn send_message(
                     cloned_router.add_provider(name.to_string(), p.clone(), None);
                 }
             }
+            // 设置默认提供商
+            if let Some(default_name) = router.default_provider_name() {
+                cloned_router.set_default_provider(default_name.to_string());
+            }
             // 设置模型回退链（从配置中读取）
             let config = state.config.read().await;
             if !config.general.fallback_models.is_empty() {
                 cloned_router.set_fallback_models(config.general.fallback_models.clone());
             }
             drop(config);
+            // 如果前端指定了模型，设置 user_override 让路由器优先使用该模型
+            if let Some(ref model_name) = model {
+                cloned_router.set_user_override(Some(model_name.clone()));
+                tracing::info!("已设置路由器 user_override 为用户选择的模型: {}", model_name);
+            }
             agent.set_router(cloned_router);
         }
     }
@@ -2690,6 +2763,7 @@ async fn get_config(
         plan_mode: config.agent.plan_mode,
         auto_approve_low_risk: config.agent.auto_approve_low_risk,
         permission_mode: config.agent.permission_mode.clone(),
+        show_international_models: config.agent.show_international_models,
         max_iterations: config.agent.max_iterations,
         output_style: format!("{:?}", config.agent.output_style),
         agent_effort_level: format!("{:?}", config.agent.agent_effort_level).to_lowercase(),
@@ -2752,6 +2826,9 @@ struct ConfiguredProviderInfo {
     available_models: Vec<String>,
     /// 是否已成功注册到路由器（即验证可用）
     is_active: bool,
+    /// API 端点 URL
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_url: Option<String>,
 }
 
 /// 列出所有已配置的提供商及其模型
@@ -2781,6 +2858,7 @@ async fn list_configured_providers(
             model: entry.model.clone(),
             available_models,
             is_active,
+            base_url: entry.base_url.clone(),
         });
     }
 
@@ -2800,6 +2878,7 @@ async fn list_configured_providers(
             model: config.general.default_model.clone(),
             available_models,
             is_active,
+            base_url: None,
         });
     }
 
@@ -2858,6 +2937,100 @@ async fn reorder_providers(
     drop(config);
 
     // 重建路由器使新顺序生效
+    state.rebuild_router().await;
+    Ok(())
+}
+
+/// 添加自定义 OpenAI 格式提供商
+///
+/// 用户可添加多个自定义 OpenAI 兼容的提供商，每个提供商有自己的名称、baseUrl 和模型列表。
+/// 模型列表由用户自行输入，不预置任何模型。
+#[tauri::command]
+async fn add_custom_provider(
+    state: tauri::State<'_, Arc<AppState>>,
+    name: String,
+    base_url: String,
+    models: Vec<String>,
+    api_key: Option<String>,
+) -> Result<(), String> {
+    // 验证名称非空且不含特殊字符
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("提供商名称不能为空".to_string());
+    }
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err("提供商名称包含非法字符".to_string());
+    }
+
+    let mut config = state.config.write().await;
+
+    // 检查是否已存在同名提供商
+    if config.general.providers.iter().any(|p| p.name == name) {
+        return Err(format!("提供商 '{}' 已存在", name));
+    }
+
+    // 确定默认模型（第一个模型或空字符串）
+    let default_model = models.first().cloned().unwrap_or_default();
+
+    // 添加到 providers 列表
+    config.general.providers.push(ProviderEntry {
+        name: name.clone(),
+        provider_type: "openai".to_string(),
+        model: default_model,
+        api_key_env: None,
+        base_url: Some(base_url),
+        secret_key_env: None,
+    });
+
+    // 保存 API Key（如果提供）
+    if let Some(key) = api_key {
+        if !key.is_empty() {
+            config.api_keys.insert(name.clone(), key);
+        }
+    }
+
+    // 保存配置
+    config.save().map_err(|e| format!("保存配置失败: {}", e))?;
+    drop(config);
+
+    // 重建路由器使新提供商生效
+    state.rebuild_router().await;
+    Ok(())
+}
+
+/// 删除自定义提供商
+#[tauri::command]
+async fn remove_custom_provider(
+    state: tauri::State<'_, Arc<AppState>>,
+    name: String,
+) -> Result<(), String> {
+    let mut config = state.config.write().await;
+
+    // 从 providers 列表中移除
+    let before = config.general.providers.len();
+    config.general.providers.retain(|p| p.name != name);
+    if config.general.providers.len() == before {
+        return Err(format!("提供商 '{}' 不存在", name));
+    }
+
+    // 从 api_keys 中移除
+    config.api_keys.remove(&name);
+
+    // 如果删除的是 default_provider，则重置为第一个
+    if config.general.default_provider == name {
+        config.general.default_provider = config
+            .general
+            .providers
+            .first()
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+    }
+
+    // 保存配置
+    config.save().map_err(|e| format!("保存配置失败: {}", e))?;
+    drop(config);
+
+    // 重建路由器
     state.rebuild_router().await;
     Ok(())
 }
@@ -3585,6 +3758,9 @@ async fn set_config(
         }
         "permission_mode" => {
             config.agent.permission_mode = value;
+        }
+        "show_international_models" => {
+            config.agent.show_international_models = value == "true";
         }
         "max_iterations" => {
             config.agent.max_iterations = value
@@ -6056,6 +6232,8 @@ pub fn run() {
             list_available_models,
             list_configured_providers,
             reorder_providers,
+            add_custom_provider,
+            remove_custom_provider,
             test_connection,
             fetch_provider_models,
             // Hooks

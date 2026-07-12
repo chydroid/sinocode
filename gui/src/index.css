@@ -6,58 +6,60 @@
    主题 CSS 变量定义
    ============================================================================= */
 
-/* 深色主题（默认） */
+/* 深色主题（默认）— 中性灰背景 + 深青色强调 */
 :root,
 [data-theme="dark"] {
-  --surface: #1e1e2e;
-  --surface-secondary: #181825;
-  --surface-tertiary: #11111b;
-  --surface-hover: #313244;
-  --surface-active: #45475a;
+  /* 背景色：纯中性灰/黑色系，无紫蓝色调 */
+  --surface: #1a1a1a;
+  --surface-secondary: #141414;
+  --surface-tertiary: #0d0d0d;
+  --surface-hover: #262626;
+  --surface-active: #333333;
   --surface-middle: #000000;
 
-  --border: #313244;
-  --border-hover: #45475a;
-  --border-active: #585b70;
+  --border: #333333;
+  --border-hover: #4a4a4a;
+  --border-active: #5c5c5c;
 
-  --text: #cdd6f4;
-  --text-secondary: #a6adc8;
-  --text-tertiary: #6c7086;
-  --text-inverse: #1e1e2e;
+  --text: #e0e0e0;
+  --text-secondary: #a8a8a8;
+  --text-tertiary: #6a6a6a;
+  --text-inverse: #1a1a1a;
 
-  --accent: #1470f5;
-  --accent-rgb: 20 112 245;
-  --accent-hover: #0d5ae1;
-  --accent-muted: rgba(20, 112, 245, 0.15);
+  /* 强调色：深青色 (Teal) */
+  --accent: #0d9488;
+  --accent-rgb: 13 148 136;
+  --accent-hover: #0f766e;
+  --accent-muted: rgba(13, 148, 136, 0.15);
 
-  --success: #a6e3a1;
-  --success-rgb: 166 227 161;
-  --warning: #f9e2af;
-  --warning-rgb: 249 226 175;
-  --error: #f38ba8;
-  --error-rgb: 243 139 168;
-  --info: #89b4fa;
-  --info-rgb: 137 180 250;
+  --success: #4ade80;
+  --success-rgb: 74 222 128;
+  --warning: #facc15;
+  --warning-rgb: 250 204 21;
+  --error: #f87171;
+  --error-rgb: 248 113 113;
+  --info: #38bdf8;
+  --info-rgb: 56 189 248;
 
   /* 终端专用变量 */
-  --terminal-bg: #1e1e1e;
-  --terminal-toolbar: #252526;
-  --terminal-border: #3c3c3c;
+  --terminal-bg: #0d0d0d;
+  --terminal-toolbar: #1a1a1a;
+  --terminal-border: #333333;
   --terminal-cursor: #aeafad;
-  --terminal-green: #a6e3a1;
-  --terminal-red: #f38ba8;
-  --terminal-yellow: #f9e2af;
-  --terminal-text: #cdd6f4;
+  --terminal-green: #4ade80;
+  --terminal-red: #f87171;
+  --terminal-yellow: #facc15;
+  --terminal-text: #e0e0e0;
 
   /* Markdown 代码块 */
-  --code-bg: #181825;
-  --code-inline-bg: #2a2a3e;
-  --code-inline-color: #f38ba8;
-  --code-border: #313244;
+  --code-bg: #141414;
+  --code-inline-bg: #262626;
+  --code-inline-color: #5eead4;
+  --code-border: #333333;
 
   /* 滚动条 */
-  --scrollbar-thumb: #45475a;
-  --scrollbar-thumb-hover: #585b70;
+  --scrollbar-thumb: #333333;
+  --scrollbar-thumb-hover: #4a4a4a;
 }
 
 /* 浅色主题 */

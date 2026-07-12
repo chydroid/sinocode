@@ -599,16 +599,16 @@ export default function EditorPanel() {
       editorRef.current = editor;
       monacoRef.current = monacoInstance;
 
-      // 定义黑色背景的自定义深色主题
+      // 定义深色主题（中性灰背景，与全局主题一致）
       monacoInstance.editor.defineTheme("vs-dark-black", {
         base: "vs-dark",
         inherit: true,
         rules: [],
         colors: {
-          "editor.background": "#000000",
-          "editorGutter.background": "#000000",
-          "editor.lineHighlightBackground": "#1a1a1a",
-          "editor.lineHighlightBorder": "#000000",
+          "editor.background": "#1a1a1a",
+          "editorGutter.background": "#141414",
+          "editor.lineHighlightBackground": "#262626",
+          "editor.lineHighlightBorder": "#1a1a1a",
         },
       });
 

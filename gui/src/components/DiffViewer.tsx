@@ -55,17 +55,17 @@ export const DiffViewer: React.FC = () => {
   const [mode, setMode] = useState<DiffMode>('checkpoints');
 
   return (
-    <div className="flex flex-col h-full bg-[#1e1e1e] text-gray-200">
+    <div className="flex flex-col h-full bg-surface text-text">
       {/* 顶部模式切换 Tab */}
-      <div className="flex items-center px-3 py-1.5 border-b border-gray-700 bg-[#252526]">
+      <div className="flex items-center px-3 py-1.5 border-b border-border bg-surface-hover">
         {(['checkpoints', 'git', 'compare'] as DiffMode[]).map((m) => (
           <button
             key={m}
             onClick={() => setMode(m)}
             className={`px-3 py-1 text-xs rounded-t mr-1 transition-colors ${
               mode === m
-                ? 'bg-[#1e1e1e] text-white border-t border-l border-r border-gray-700'
-                : 'text-gray-400 hover:text-gray-200 hover:bg-gray-700/50'
+                ? 'bg-surface text-white border-t border-l border-r border-border'
+                : 'text-text-tertiary hover:text-text hover:bg-surface-active/50'
             }`}
           >
             {t(`diff.mode.${m}`)}
@@ -195,12 +195,12 @@ const CheckpointMode: React.FC = () => {
   return (
     <>
       {/* 工具栏 */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-gray-700 bg-[#252526]">
+      <div className="flex items-center justify-between px-3 py-2 border-b border-border bg-surface-hover">
         <div className="flex gap-2">
           <button
             onClick={loadCheckpoints}
             disabled={loading}
-            className="px-2 py-1 text-xs bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded text-white"
+            className="px-2 py-1 text-xs bg-accent hover:bg-accent-hover disabled:opacity-50 rounded text-white"
           >
             {loading ? '⟳' : '↻ 刷新'}
           </button>
@@ -216,7 +216,7 @@ const CheckpointMode: React.FC = () => {
 
       <div className="flex flex-1 overflow-hidden">
         {/* 左侧：检查点列表 */}
-        <div className="w-64 border-r border-gray-700 overflow-y-auto bg-[#252526]">
+        <div className="w-64 border-r border-border overflow-y-auto bg-surface-hover">
           {checkpoints.length === 0 ? (
             <div className="p-3 text-xs text-gray-500 text-center">
               {loading ? '加载中...' : '暂无检查点'}
@@ -232,7 +232,7 @@ const CheckpointMode: React.FC = () => {
                   onClick={() => setSelectedCheckpoint(cp.id)}
                   className={`px-3 py-2 cursor-pointer text-xs border-l-2 ${
                     selectedCheckpoint === cp.id
-                      ? 'bg-blue-600/20 border-blue-500'
+                      ? 'bg-accent/20 border-accent'
                       : 'border-transparent hover:bg-gray-700/50'
                   }`}
                 >
@@ -252,7 +252,7 @@ const CheckpointMode: React.FC = () => {
         <div className="flex-1 flex flex-col overflow-hidden">
           {diff ? (
             <>
-              <div className="flex items-center gap-4 px-3 py-1.5 text-xs border-b border-gray-700 bg-[#2d2d2d]">
+              <div className="flex items-center gap-4 px-3 py-1.5 text-xs border-b border-border bg-surface-active">
                 <span className="text-green-400">+{diff.totalLinesAdded}</span>
                 <span className="text-red-400">-{diff.totalLinesRemoved}</span>
                 <span className="text-gray-500">{diff.changedFiles.length} 个文件变更</span>
@@ -266,7 +266,7 @@ const CheckpointMode: React.FC = () => {
               </div>
 
               <div className="flex flex-1 overflow-hidden">
-                <div className="w-56 border-r border-gray-700 overflow-y-auto bg-[#252526]">
+                <div className="w-56 border-r border-border overflow-y-auto bg-surface-hover">
                   <ul className="py-1">
                     {diff.changedFiles.map((f) => (
                       <li
@@ -274,7 +274,7 @@ const CheckpointMode: React.FC = () => {
                         onClick={() => setSelectedFile(f.path)}
                         className={`px-3 py-1.5 cursor-pointer text-xs flex items-center justify-between ${
                           selectedFile === f.path
-                            ? 'bg-blue-600/20'
+                            ? 'bg-accent/20'
                             : 'hover:bg-gray-700/50'
                         }`}
                       >
@@ -396,15 +396,15 @@ const GitDiffMode: React.FC = () => {
   return (
     <div className="flex flex-1 overflow-hidden">
       {/* 左侧：变更文件列表 */}
-      <div className="w-64 border-r border-gray-700 overflow-y-auto bg-[#252526]">
-        <div className="flex items-center justify-between px-3 py-2 border-b border-gray-700">
-          <span className="text-xs text-gray-400">
+      <div className="w-64 border-r border-border overflow-y-auto bg-surface-hover">
+        <div className="flex items-center justify-between px-3 py-2 border-b border-border">
+          <span className="text-xs text-text-tertiary">
             {files.length > 0 ? `${files.length} 个文件变更` : t('diff.git.no_changes')}
           </span>
           <button
             onClick={loadFiles}
             disabled={loading}
-            className="px-2 py-0.5 text-xs bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded text-white"
+            className="px-2 py-0.5 text-xs bg-accent hover:bg-accent-hover disabled:opacity-50 rounded text-white"
           >
             {t('diff.git.refresh')}
           </button>
@@ -421,11 +421,11 @@ const GitDiffMode: React.FC = () => {
                 onClick={() => setSelectedFile(f.path)}
                 className={`px-3 py-1.5 cursor-pointer text-xs flex items-center gap-2 ${
                   selectedFile === f.path
-                    ? 'bg-blue-600/20'
+                    ? 'bg-accent/20'
                     : 'hover:bg-gray-700/50'
                 }`}
               >
-                <span className="text-xs font-mono w-6 shrink-0 text-gray-400">
+                <span className="text-xs font-mono w-6 shrink-0 text-text-tertiary">
                   {getGitStatusIcon(f.status)}
                 </span>
                 <span className="truncate" title={f.path}>
@@ -485,13 +485,13 @@ const CompareFilesMode: React.FC = () => {
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
       {/* 输入区 */}
-      <div className="flex items-center gap-2 px-3 py-2 border-b border-gray-700 bg-[#252526]">
+      <div className="flex items-center gap-2 px-3 py-2 border-b border-border bg-surface-hover">
         <input
           type="text"
           value={fileA}
           onChange={(e) => setFileA(e.target.value)}
           placeholder={t('diff.compare.file_a')}
-          className="flex-1 px-2 py-1 text-xs bg-[#1e1e1e] text-gray-200 border border-gray-600 rounded outline-none focus:border-blue-500"
+          className="flex-1 px-2 py-1 text-xs bg-surface text-text border border-border rounded outline-none focus:border-accent"
         />
         <span className="text-gray-500 text-xs">vs</span>
         <input
@@ -499,12 +499,12 @@ const CompareFilesMode: React.FC = () => {
           value={fileB}
           onChange={(e) => setFileB(e.target.value)}
           placeholder={t('diff.compare.file_b')}
-          className="flex-1 px-2 py-1 text-xs bg-[#1e1e1e] text-gray-200 border border-gray-600 rounded outline-none focus:border-blue-500"
+          className="flex-1 px-2 py-1 text-xs bg-surface text-text border border-border rounded outline-none focus:border-accent"
         />
         <button
           onClick={handleCompare}
           disabled={loading}
-          className="px-3 py-1 text-xs bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded text-white"
+          className="px-3 py-1 text-xs bg-accent hover:bg-accent-hover disabled:opacity-50 rounded text-white"
         >
           {loading ? '⏳' : t('diff.compare.button')}
         </button>

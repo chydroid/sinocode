@@ -312,7 +312,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   const [refIndex, setRefIndex] = useState(0);
   const [refCandidates, setRefCandidates] = useState<RefCandidate[]>([]);
   const projectFilesRef = useRef<RefCandidate[] | null>(null);
-  const [selectedModel, setSelectedModel] = useState("deepseek-chat");
+  const [selectedModel, setSelectedModel] = useState("");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   // 底部模型选择下拉框
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
@@ -376,11 +376,15 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
           invoke<{ default_model?: string }>("get_config"),
         ]);
         if (!isMountedRef.current) return;
-        if (models.length > 0) {
-          setAvailableModels(models);
-        }
-        if (cfg.default_model) {
+        setAvailableModels(models);
+        // 仅当默认模型存在于可用列表中时才选中，否则清空
+        if (cfg.default_model && models.includes(cfg.default_model)) {
           setSelectedModel(cfg.default_model);
+        } else if (models.length > 0) {
+          // 默认选择第一个可用模型
+          setSelectedModel(models[0]);
+        } else {
+          setSelectedModel("");
         }
       } catch (e) {
         console.error("加载模型列表失败:", e);
@@ -509,6 +513,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
     // 回放进行中禁止发送
     if (replay) {
       toast("warning", t("chat.replay.in_progress"));
+      return;
+    }
+    // 无可用模型时禁止发送
+    if (!selectedModel || availableModels.length === 0) {
+      toast("warning", "无配置好的大模型提供商，请先在设置中配置并测试通过一个提供商");
       return;
     }
 
@@ -840,6 +849,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
   // 重试：找到错误之前的最后一条用户消息，重新发送
   const handleRetry = useCallback(async (errorIndex: number) => {
     if (agent.isRunning) return;
+    // 无可用模型时禁止重试
+    if (!selectedModel || availableModels.length === 0) {
+      toast("warning", "无配置好的大模型提供商，请先在设置中配置并测试通过一个提供商");
+      return;
+    }
     const items = activeSession.displayItems;
     // 从错误位置向前搜索最后一条用户消息
     let lastUserMsg: string | null = null;
@@ -875,7 +889,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
       );
       runningSessionIdRef.current = null;
     }
-  }, [agent, activeSession.displayItems, activeSessionId, selectedModel]);
+  }, [agent, activeSession.displayItems, activeSessionId, selectedModel, availableModels]);
 
   // 接受文件修改：仅记录状态（修改已应用到磁盘）
   const handleAcceptToolCall = useCallback((callId: string) => {
@@ -1366,15 +1380,23 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent }: Cha
               <div className="relative">
                 <button
                   type="button"
-                  onClick={() => setModelDropdownOpen((v) => !v)}
-                  className="flex items-center gap-1 px-2 py-1 rounded text-xs text-text-secondary hover:text-text hover:bg-surface-hover transition-colors max-w-[180px] truncate"
-                  title={selectedModel}
+                  onClick={() => availableModels.length > 0 && setModelDropdownOpen((v) => !v)}
+                  disabled={availableModels.length === 0}
+                  className="flex items-center gap-1 px-2 py-1 rounded text-xs text-text-secondary hover:text-text hover:bg-surface-hover transition-colors max-w-[180px] truncate disabled:opacity-60 disabled:cursor-not-allowed"
+                  title={availableModels.length === 0 ? "无配置好的大模型提供商" : selectedModel}
                   aria-label="选择模型"
                 >
                   <FiCpu className="w-3.5 h-3.5 flex-shrink-0" />
-                  <span className="truncate">{selectedModel}</span>
-                  <FiChevronDown className="w-3 h-3 flex-shrink-0" />
+                  <span className="truncate">
+                    {availableModels.length === 0 ? "无可用模型" : selectedModel}
+                  </span>
+                  {availableModels.length > 0 && <FiChevronDown className="w-3 h-3 flex-shrink-0" />}
                 </button>
+                {availableModels.length === 0 && (
+                  <span className="ml-2 text-xs text-warning whitespace-nowrap">
+                    无配置好的大模型提供商
+                  </span>
+                )}
                 {modelDropdownOpen && availableModels.length > 0 && (
                   <>
                     {/* 点击外部关闭 */}

@@ -213,6 +213,19 @@ impl ModelRouter {
         self.fallback_models = models;
     }
 
+    /// 设置路由配置（覆盖默认的 RouterConfig）
+    ///
+    /// 用于根据已注册提供商的实际可用模型设置路由策略，
+    /// 避免使用 RouterConfig::default() 中硬编码的模型名。
+    pub fn set_router_config(&mut self, config: RouterConfig) {
+        // 保留现有的 user_override（如果已设置）
+        let existing_override = self.config.user_override.take();
+        self.config = config;
+        if existing_override.is_some() {
+            self.config.user_override = existing_override;
+        }
+    }
+
     /// 获取回退模型链
     pub fn fallback_models(&self) -> &[String] {
         &self.fallback_models
@@ -507,6 +520,29 @@ mod tests {
                 },
             }
         }
+
+        /// 使用指定的 ProviderConfig 创建 MockProvider
+        fn with_config(config: ProviderConfig, model: &str, response_text: &str) -> Self {
+            Self {
+                config,
+                response: ChatResponse {
+                    id: "mock-id".to_string(),
+                    model: model.to_string(),
+                    choices: vec![Choice {
+                        index: 0,
+                        message: ChatMessage::assistant(response_text),
+                        finish_reason: "stop".to_string(),
+                    }],
+                    usage: Usage {
+                        prompt_tokens: 10,
+                        completion_tokens: 20,
+                        total_tokens: 30,
+                        ..Default::default()
+                    },
+                    thinking: None,
+                },
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -680,5 +716,95 @@ mod tests {
 
         // 未知模型使用默认值
         assert_eq!(router.get_context_window("unknown-model"), 200_000);
+    }
+
+    /// 模拟用户发送编码任务的完整路由流程：
+    /// 1. 注册 deepseek 提供商（available_models 包含 deepseek-chat 等）
+    /// 2. 设置 RouterConfig 使用实际可用的模型（非硬编码 GPT 模型）
+    /// 3. 设置 user_override 为用户选择的模型
+    /// 4. 路由应返回正确的提供商和模型
+    #[test]
+    fn test_route_with_custom_config_and_override() {
+        let mut router = ModelRouter::new();
+        // 模拟 deepseek 提供商
+        let mut config = ProviderConfig::deepseek("test-key");
+        config.available_models = vec![
+            "deepseek-v4-pro".to_string(),
+            "deepseek-v4-flash".to_string(),
+            "deepseek-chat".to_string(),
+            "deepseek-reasoner".to_string(),
+        ];
+        let provider = MockProvider::with_config(config, "deepseek-chat", "编码任务完成");
+        router.add_provider("deepseek", Arc::new(provider), None);
+
+        // 设置 RouterConfig 使用实际可用的模型（模拟 rebuild_router 的行为）
+        router.set_router_config(RouterConfig {
+            simple_model: "deepseek-v4-flash".to_string(),
+            medium_model: "deepseek-v4-pro".to_string(),
+            complex_model: "deepseek-v4-pro".to_string(),
+            exploration_model: "deepseek-v4-flash".to_string(),
+            user_override: None,
+        });
+
+        // 用户在前端选择了 "deepseek-chat" 模型
+        router.set_user_override(Some("deepseek-chat".to_string()));
+
+        // 路由应返回 deepseek 提供商和 deepseek-chat 模型
+        let (provider_name, model) = router.route("帮我创建一个 hello world 程序").unwrap();
+        assert_eq!(provider_name, "deepseek");
+        assert_eq!(model, "deepseek-chat"); // user_override 优先
+    }
+
+    /// 测试：不设置 user_override 时，使用 RouterConfig 自动路由
+    #[test]
+    fn test_route_with_custom_config_no_override() {
+        let mut router = ModelRouter::new();
+        let mut config = ProviderConfig::deepseek("test-key");
+        config.available_models = vec![
+            "deepseek-v4-pro".to_string(),
+            "deepseek-v4-flash".to_string(),
+        ];
+        let provider = MockProvider::with_config(config, "deepseek-v4-pro", "回复");
+        router.add_provider("deepseek", Arc::new(provider), None);
+
+        // 设置 RouterConfig 使用实际可用的模型
+        router.set_router_config(RouterConfig {
+            simple_model: "deepseek-v4-flash".to_string(),
+            medium_model: "deepseek-v4-pro".to_string(),
+            complex_model: "deepseek-v4-pro".to_string(),
+            exploration_model: "deepseek-v4-flash".to_string(),
+            user_override: None,
+        });
+
+        // 简单任务应使用 simple_model
+        let (_, model) = router.route("hi").unwrap();
+        assert_eq!(model, "deepseek-v4-flash");
+
+        // 复杂任务应使用 complex_model
+        let (_, model) = router.route("帮我重构整个系统架构").unwrap();
+        assert_eq!(model, "deepseek-v4-pro");
+    }
+
+    /// 测试：set_router_config 保留已设置的 user_override
+    #[test]
+    fn test_set_router_config_preserves_user_override() {
+        let mut router = ModelRouter::new();
+        router.add_provider("deepseek", Arc::new(MockProvider::new("deepseek-chat", "回复")), None);
+
+        // 先设置 user_override
+        router.set_user_override(Some("deepseek-chat".to_string()));
+        assert!(router.user_override().is_some());
+
+        // 设置 RouterConfig 应保留 user_override
+        router.set_router_config(RouterConfig {
+            simple_model: "deepseek-chat".to_string(),
+            medium_model: "deepseek-chat".to_string(),
+            complex_model: "deepseek-chat".to_string(),
+            exploration_model: "deepseek-chat".to_string(),
+            user_override: None,
+        });
+
+        // user_override 应仍然存在
+        assert_eq!(router.user_override(), Some("deepseek-chat".to_string()));
     }
 }

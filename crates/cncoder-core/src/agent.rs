@@ -787,6 +787,10 @@ pub struct AgentLoopConfig {
     #[serde(default)]
     pub permission_mode: String,
 
+    /// 是否显示国际模型提供商（默认隐藏，国内无法直接访问）
+    #[serde(default)]
+    pub show_international_models: bool,
+
     /// 是否启用 Plan Mode（只读探索，不修改文件）
     pub plan_mode: bool,
 
@@ -902,6 +906,7 @@ impl Default for AgentLoopConfig {
             auto_commit_after_task: false,
             auto_fix_after_edit: false,
             extended_thinking: ExtendedThinkingConfig::default(),
+            show_international_models: false,
         }
     }
 }

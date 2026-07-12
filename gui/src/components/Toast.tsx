@@ -8,10 +8,10 @@ export interface ToastItem {
 }
 
 const TOAST_STYLES = {
-  success: 'bg-green-600/90 text-white',
-  error: 'bg-red-600/90 text-white',
-  info: 'bg-blue-600/90 text-white',
-  warning: 'bg-yellow-600/90 text-black',
+  success: 'bg-success/90 text-white',
+  error: 'bg-error/90 text-white',
+  info: 'bg-accent/90 text-white',
+  warning: 'bg-warning/90 text-black',
 };
 
 const TOAST_ICONS = {
