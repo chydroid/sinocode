@@ -86,6 +86,7 @@ export default function Layout() {
   // 配置与连接状态
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [isConnected, setIsConnected] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
 
   // 组件挂载状态，防止卸载后 setState
   const isMountedRef = useRef(true);
@@ -116,12 +117,14 @@ export default function Layout() {
 
     const checkHealth = async () => {
       try {
-        const healthy = await invoke<boolean>("health_check");
+        const result = await invoke<{ connected: boolean; error: string | null; provider: string | null; model: string | null }>("health_check");
         if (!isMountedRef.current) return;
-        setIsConnected(healthy);
+        setIsConnected(result.connected);
+        setConnectionError(result.error);
       } catch {
         if (!isMountedRef.current) return;
         setIsConnected(false);
+        setConnectionError("健康检查请求失败");
       }
     };
 
@@ -701,6 +704,7 @@ export default function Layout() {
       {/* 底部状态栏 */}
       <StatusBar
         isConnected={isConnected}
+        connectionError={connectionError}
         tokenCount={tokenCount}
         modelName={displayModelName}
         cost={cost}

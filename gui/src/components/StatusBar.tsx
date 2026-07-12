@@ -7,6 +7,8 @@ type Mode = "plan" | "act";
 
 interface StatusBarProps {
   isConnected?: boolean;
+  /** 连接失败时的错误信息（连接成功时为 null） */
+  connectionError?: string | null;
   tokenCount?: number;
   modelName?: string;
   cost?: number;
@@ -22,6 +24,7 @@ interface StatusBarProps {
 
 export default function StatusBar({
   isConnected = false,
+  connectionError = null,
   tokenCount = 0,
   modelName,
   cost,
@@ -160,7 +163,11 @@ export default function StatusBar({
         </button>
 
         {/* 连接状态 */}
-        <span className="flex items-center gap-1">
+        <span
+          className="flex items-center gap-1"
+          data-tooltip={isConnected ? "已连接到模型 API" : (connectionError || "未连接")}
+          data-tooltip-long={isConnected || !connectionError || connectionError.length <= 30 ? undefined : ""}
+        >
           {isConnected ? (
             <>
               <FiWifi className="w-3 h-3 text-success" />

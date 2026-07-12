@@ -64,26 +64,27 @@
 
 /* 浅色主题 */
 [data-theme="light"] {
-  --surface: #eff1f5;
-  --surface-secondary: #e6e9ef;
-  --surface-tertiary: #dce0e8;
-  --surface-hover: #ccd0da;
-  --surface-active: #bcc0cc;
-  --surface-middle: #eff1f5;
+  --surface: #f5f6f8;
+  --surface-secondary: #ebeef3;
+  --surface-tertiary: #e0e4ea;
+  --surface-hover: #f0f2f6;
+  --surface-active: #dde2e9;
+  --surface-middle: #f5f6f8;
 
-  --border: #bcc0cc;
-  --border-hover: #9ca0ac;
-  --border-active: #7c7f93;
+  --border: #c4c9d2;
+  --border-hover: #a8aeb8;
+  --border-active: #8a909c;
 
-  --text: #4c4f69;
-  --text-secondary: #5c5f77;
-  --text-tertiary: #8c8fa1;
-  --text-inverse: #eff1f5;
+  --text: #2a2d3a;
+  --text-secondary: #3d4050;
+  --text-tertiary: #6a6e7a;
+  --text-inverse: #f5f6f8;
 
-  --accent: #1470f5;
-  --accent-rgb: 20 112 245;
-  --accent-hover: #0d5ae1;
-  --accent-muted: rgba(20, 112, 245, 0.1);
+  /* 强调色：深青色（与深色主题一致） */
+  --accent: #0d9488;
+  --accent-rgb: 13 148 136;
+  --accent-hover: #0f766e;
+  --accent-muted: rgba(13, 148, 136, 0.12);
 
   --success: #40a02b;
   --success-rgb: 64 160 43;
@@ -245,11 +246,19 @@ body {
   font-size: 11px;
   line-height: 1.4;
   white-space: nowrap;
+  max-width: 320px;
   opacity: 0;
   pointer-events: none;
   z-index: 9999;
   transition: opacity 0.15s ease;
   transition-delay: 0.15s; /* 150ms 延迟，远低于原生 title 的 ~500ms-1s */
+}
+
+/* 长文本 tooltip 支持换行 */
+[data-tooltip-long]::after {
+  white-space: normal;
+  width: max-content;
+  max-width: 320px;
 }
 
 [data-tooltip]:hover::after {
