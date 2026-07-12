@@ -140,6 +140,9 @@ export function rebuildDisplayItemsFromEvents(
         }
         items.push({ type: "system", content: event.content || event.line || "" });
         break;
+      case "inference_start":
+        // 推理开始事件：仅用于状态指示，不产生显示项
+        break;
       default:
         break;
     }

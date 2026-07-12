@@ -16,6 +16,7 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "user"
     | "token"
     | "thinking"
+    | "inference_start"
     | "tool_call_started"
     | "tool_call_finished"
     | "compaction"

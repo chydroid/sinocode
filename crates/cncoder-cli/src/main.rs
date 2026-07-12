@@ -1052,6 +1052,13 @@ impl ReplSession {
                     println!("\x1b[2m📊 会话统计: {} 入 / {} 出 tokens, ${:.4}, {} 次工具调用, {} 轮迭代\x1b[0m",
                         total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count);
                 }
+                AgentStreamEvent::InferenceStart { model_name, iteration } => {
+                    if let Some(m) = model_name {
+                        println!("\x1b[2m🤖 推理开始: {} (第 {} 轮)\x1b[0m", m, iteration + 1);
+                    } else {
+                        println!("\x1b[2m🤖 推理开始 (第 {} 轮)\x1b[0m", iteration + 1);
+                    }
+                }
             }
         }
     }
@@ -4726,7 +4733,7 @@ async fn main_inner() -> anyhow::Result<()> {
         al.set_project_root(abs_project_dir.clone());
         // 只为 AgentLoop 创建一个 CheckpointManager 实例
         // ReplSession 不再创建独立实例，通过 AgentLoop 统一访问
-        match CheckpointManager::default_path(abs_project_dir) {
+        match CheckpointManager::default_path(abs_project_dir.clone()) {
             Ok(manager) => {
                 al.set_checkpoint_manager(manager);
             }
@@ -4734,6 +4741,9 @@ async fn main_inner() -> anyhow::Result<()> {
                 tracing::warn!("AgentLoop 检查点管理器初始化失败: {}，/rewind 命令将不可用", e);
             }
         }
+        // 设置上下文记忆 Checkpoint 管理器（对标 MiMo-Code 的 checkpoint 记忆系统）
+        let memory_cp = cncoder_core::context::CheckpointManager::new(&abs_project_dir);
+        al.set_memory_checkpoint(memory_cp);
         // 加载信任工具列表
         al.load_trusted_tools().await;
     }

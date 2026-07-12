@@ -476,6 +476,15 @@ pub enum AgentStreamEvent {
     /// 流式 Token：模型推理时实时输出的文本片段
     Token(String),
 
+    /// 推理开始：模型开始推理（对标 MiMo-Code 的事件边界，便于前端区分推理阶段）
+    InferenceStart {
+        /// 使用的模型名称
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_name: Option<String>,
+        /// 当前迭代轮次
+        iteration: usize,
+    },
+
     /// 扩展思考内容：模型在思考过程中产生的内容片段
     Thinking { content: String },
 
@@ -1221,8 +1230,21 @@ pub struct AgentLoop {
     /// 停止提醒是否已注入（防止无限循环）
     stop_reminder_injected: bool,
 
+    /// 会话创建时间（用于在系统提示词中注入稳定的日期信息）
+    ///
+    /// 对标 MiMo-Code 的 prompt cache 优化：使用会话创建时间而非每次推理的当前时间，
+    /// 确保系统提示词在会话期间保持不变，提高 prompt cache 命中率。
+    session_created_at: chrono::DateTime<chrono::Utc>,
+
     /// 持久化记忆存储（可选，用于自动注入相关记忆到上下文）
     persistent_memory: Option<Arc<tokio::sync::RwLock<crate::persistent_memory::PersistentMemoryStore>>>,
+
+    /// 上下文记忆 Checkpoint 管理器（可选，用于上下文压缩时保存/恢复关键信息）
+    ///
+    /// 与 `checkpoint_callback`（文件系统检查点，用于 rewind）不同，
+    /// 此管理器负责 `.cncoder/checkpoint.md` 和 `.cncoder/MEMORY.md`，
+    /// 在上下文压缩时生成摘要，在上下文重建时注入。
+    memory_checkpoint: Option<crate::context::CheckpointManager>,
 }
 
 impl AgentLoop {
@@ -1331,7 +1353,9 @@ impl AgentLoop {
             stream_rules: crate::stream_rules::StreamRuleEngine::new(),
             task_tree: crate::task_tree::TaskTree::new(),
             stop_reminder_injected: false,
+            session_created_at: chrono::Utc::now(),
             persistent_memory: None,
+            memory_checkpoint: None,
         }
     }
 
@@ -2241,6 +2265,21 @@ impl AgentLoop {
         }
 
         self.project_root = root;
+    }
+
+    /// 设置上下文记忆 Checkpoint 管理器
+    ///
+    /// 设置后，Agent Loop 在上下文压缩时会自动生成 checkpoint 摘要并保存到
+    /// `.cncoder/checkpoint.md`，在上下文重建时注入到系统提示。
+    ///
+    /// 与 `set_checkpoint_manager`（文件系统检查点，用于 rewind）不同，
+    /// 此管理器负责跨压缩周期的信息保留。
+    pub fn set_memory_checkpoint(&mut self, manager: crate::context::CheckpointManager) {
+        info!(
+            "Agent Loop 已设置上下文记忆 Checkpoint 管理器: {}",
+            manager.cncoder_dir().display()
+        );
+        self.memory_checkpoint = Some(manager);
     }
 
     /// 注入 Skills 元数据到系统提示
@@ -3281,6 +3320,14 @@ impl AgentLoop {
             system_prompt.push_str(&style_instruction);
         }
 
+        // 注入会话级日期信息（对标 MiMo-Code 的 prompt cache 优化）
+        // 使用会话创建时间而非每次推理的当前时间，确保系统提示词在会话期间保持不变，
+        // 提高 prompt cache 命中率。日期粒度到天，避免时间变化影响缓存。
+        system_prompt.push_str(&format!(
+            "\n\n--- 环境信息 ---\n当前日期: {} (会话开始时间，不会随推理更新)",
+            self.session_created_at.format("%Y-%m-%d")
+        ));
+
         // 移除上一轮注入的系统消息（系统提示词和自主循环提醒），防止重复注入
         // 仅移除开头和结尾的系统消息，保留对话中间的持久系统消息（如记忆注入、策略提示）
         while self.messages.first().is_some_and(|m| m.role == "system") {
@@ -3307,6 +3354,23 @@ impl AgentLoop {
                 } else {
                     final_messages.push(ChatMessage::system(&summary));
                 }
+            }
+        }
+
+        // 2.5 上下文记忆 Checkpoint 注入（对标 MiMo-Code 的 renderRebuildContext）
+        // 在上下文压缩后，将 checkpoint.md + MEMORY.md 注入系统提示，恢复关键信息
+        if let Some(ref cp_manager) = self.memory_checkpoint {
+            if let Some(rebuild_context) = cp_manager.build_rebuild_context() {
+                if let Some(system_msg) = final_messages.first_mut() {
+                    system_msg.content = MessageContent::text(format!(
+                        "{}\n\n{}",
+                        system_msg.content.as_text(),
+                        rebuild_context
+                    ));
+                } else {
+                    final_messages.push(ChatMessage::system(&rebuild_context));
+                }
+                debug!("已注入上下文记忆 checkpoint");
             }
         }
 
@@ -3354,6 +3418,15 @@ impl AgentLoop {
     async fn step_infer(&mut self) -> CoreResult<()> {
         debug!("步骤: 模型推理");
 
+        // 发送推理开始事件（对标 MiMo-Code 的事件边界）
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::InferenceStart {
+                model_name: self.last_inference_model.clone(),
+                iteration: self.state.iteration,
+            })
+            .await;
+
         // 判断是否使用路由器
         if let Some(ref router) = self.router {
             // 使用路由器推理
@@ -3390,7 +3463,7 @@ impl AgentLoop {
             };
 
             match response_result {
-                Ok((content, tool_calls, usage, rule_trigger)) => {
+                Ok((content, tool_calls, usage, rule_trigger, finish_reason)) => {
                     // TTSR: 如果规则触发，注入提醒并重试推理
                     if let Some(trigger) = rule_trigger {
                         info!(
@@ -3422,6 +3495,16 @@ tool_call_count: self.state.tool_call_count,
                         };
                         return Ok(());
                     }
+
+                    // finish_reason="length" 自动续写：输出被截断时追加续写请求
+                    let content = if finish_reason.as_deref() == Some("length")
+                        && tool_calls.is_empty()
+                        && self.state.consecutive_timeouts < 3
+                    {
+                        self.auto_continue_output(content).await?
+                    } else {
+                        content
+                    };
 
                     let assistant_msg = if tool_calls.is_empty() {
                         ChatMessage::assistant(&content)
@@ -3578,7 +3661,7 @@ tool_call_count: self.state.tool_call_count,
         };
 
         match response_result {
-            Ok((content, tool_calls, usage, rule_trigger)) => {
+            Ok((content, tool_calls, usage, rule_trigger, finish_reason)) => {
                 // TTSR: 如果规则触发，注入提醒并回到 BuildingPrompt 重试
                 if let Some(trigger) = rule_trigger {
                     info!(
@@ -3612,6 +3695,16 @@ tool_call_count: self.state.tool_call_count,
 
                 // 推理成功，重置连续超时计数
                 self.state.consecutive_timeouts = 0;
+
+                // finish_reason="length" 自动续写：输出被截断时追加续写请求
+                let content = if finish_reason.as_deref() == Some("length")
+                    && tool_calls.is_empty()
+                    && self.state.consecutive_timeouts < 3
+                {
+                    self.auto_continue_output(content).await?
+                } else {
+                    content
+                };
 
                 // 将助手响应添加到对话历史
                 let assistant_msg = if tool_calls.is_empty() {
@@ -3912,10 +4005,117 @@ tool_call_count: self.state.tool_call_count,
                 }
             }
 
+            // Goal/Task 完成信号检测（对标 MiMo-Code 的 stop conditions）
+            // 当模型输出明确表示任务已完成时，记录日志
+            if self.state.iteration > 0
+                && self.config.max_iterations > 1
+                && Self::detect_task_completion(&content)
+            {
+                info!(
+                    "检测到任务完成信号，自主循环在第 {}/{} 轮提前停止",
+                    self.state.iteration + 1,
+                    self.config.max_iterations
+                );
+            }
+
+            // ngram 重复检测（对标 MiMo-Code 的文本重复检测）
+            // 当模型输出包含异常重复时，记录警告
+            if Self::detect_ngram_repetition(&content) {
+                warn!(
+                    "检测到模型输出中存在异常重复（ngram 重复），可能模型陷入循环。输出长度: {} 字符",
+                    content.len()
+                );
+            }
+
             self.handle_event(AgentEvent::FinalResponse).await?;
         }
 
         Ok(())
+    }
+
+    /// 检测模型输出是否包含任务完成信号
+    ///
+    /// 对标 MiMo-Code 的 stop conditions：当模型输出明确表示任务已完成时返回 true。
+    /// 检测中英文完成信号，避免误判（如"完成了一个步骤"不触发，"全部完成"才触发）。
+    fn detect_task_completion(content: &str) -> bool {
+        // 只检测最后 500 个字符，避免长输出中的误判
+        let tail = if content.len() > 500 {
+            let start = content.len() - 500;
+            let start = content[start..].char_indices().next().map(|(i, _)| i).unwrap_or(0);
+            &content[start..]
+        } else {
+            content
+        };
+
+        // 强完成信号：明确表示所有任务已完成
+        let strong_signals = [
+            "任务完成",
+            "任务已完成",
+            "所有任务已完成",
+            "全部完成",
+            "工作已完成",
+            "已完成所有",
+            "all done",
+            "all tasks completed",
+            "task completed",
+            "mission accomplished",
+            "nothing more to do",
+        ];
+        for signal in &strong_signals {
+            if tail.to_lowercase().contains(signal) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// 检测文本中的 ngram 重复模式
+    ///
+    /// 对标 MiMo-Code 的文本重复检测：当模型输出包含大量重复的 ngram 时，
+    /// 可能陷入了重复循环。返回 true 表示检测到异常重复。
+    ///
+    /// 检测策略：将文本按词分割，计算 3-gram，如果任何 3-gram 重复出现超过阈值，
+    /// 则判定为重复循环。
+    fn detect_ngram_repetition(content: &str) -> bool {
+        // 短文本不检测
+        if content.len() < 200 {
+            return false;
+        }
+
+        // 按空白字符分割为词（支持中英文混合）
+        let words: Vec<&str> = content.split_whitespace().collect();
+        if words.len() < 20 {
+            return false;
+        }
+
+        // 计算 3-gram 出现次数
+        use std::collections::HashMap;
+        let mut ngram_counts: HashMap<(String, String, String), usize> = HashMap::new();
+        let max_ngrams = 500.min(words.len().saturating_sub(2));
+
+        for i in 0..max_ngrams {
+            if i + 2 >= words.len() {
+                break;
+            }
+            let key = (
+                words[i].to_lowercase(),
+                words[i + 1].to_lowercase(),
+                words[i + 2].to_lowercase(),
+            );
+            *ngram_counts.entry(key).or_insert(0) += 1;
+        }
+
+        // 检查是否有任何 3-gram 重复超过阈值
+        // 阈值：max(5, 总词数 / 20)，即至少重复 5 次或占总词数的 5%
+        let threshold = (5).max(words.len() / 20);
+        for count in ngram_counts.values() {
+            if *count >= threshold {
+                return true;
+            }
+        }
+
+        false
     }
 
     /// 步骤：执行工具调用
@@ -4565,6 +4765,24 @@ tool_call_count: self.state.tool_call_count,
                 if !compacted.is_empty() {
                     self.messages = compacted;
                 }
+
+                // 上下文记忆 Checkpoint：将 LLM 压缩摘要保存到 .cncoder/checkpoint.md
+                // 对标 MiMo-Code 的 fireCheckpoints 机制，在压缩时持久化关键信息
+                if let Some(ref cp_manager) = self.memory_checkpoint {
+                    if let Some(summary) = self.context.compacted_summary.as_ref() {
+                        let checkpoint_content = format!(
+                            "# 会话检查点\n\n> 生成时间: {}\n\n{}\n",
+                            chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+                            summary
+                        );
+                        if let Err(e) = cp_manager.save_checkpoint(&checkpoint_content) {
+                            warn!("保存上下文记忆 checkpoint 失败: {}", e);
+                        } else {
+                            info!("已保存上下文记忆 checkpoint ({} 字符)", checkpoint_content.len());
+                        }
+                    }
+                }
+
                 true
             }
             Err(e) => {
@@ -4630,7 +4848,7 @@ tool_call_count: self.state.tool_call_count,
     async fn try_stream_inference(
         &mut self,
         request: ChatRequest,
-    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>)> {
+    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>, Option<String>)> {
         // 尝试流式推理
         match self.provider.chat_stream(request.clone()).await {
             Ok(stream) => {
@@ -4655,6 +4873,7 @@ tool_call_count: self.state.tool_call_count,
                 let content = choice.message.content.as_text();
                 let tool_calls = choice.message.tool_calls.unwrap_or_default();
                 let usage = Some(response.usage);
+                let finish_reason = Some(choice.finish_reason);
 
                 // 非流式也要检查规则
                 let trigger = self.stream_rules.check(&content);
@@ -4671,7 +4890,7 @@ tool_call_count: self.state.tool_call_count,
                         .await;
                 }
 
-                Ok((content, tool_calls, usage, trigger))
+                Ok((content, tool_calls, usage, trigger, finish_reason))
             }
         }
     }
@@ -4683,7 +4902,7 @@ tool_call_count: self.state.tool_call_count,
         &mut self,
         user_input: &str,
         request: ChatRequest,
-    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>)> {
+    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>, Option<String>)> {
         let router = self.router.as_ref()
             .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
 
@@ -4707,7 +4926,7 @@ tool_call_count: self.state.tool_call_count,
         &mut self,
         user_input: &str,
         request: ChatRequest,
-    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>)> {
+    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>, Option<String>)> {
         let router = self.router.as_ref()
             .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
 
@@ -4725,6 +4944,7 @@ tool_call_count: self.state.tool_call_count,
         let content = choice.message.content.as_text();
         let tool_calls = choice.message.tool_calls.unwrap_or_default();
         let usage = Some(response.usage);
+        let finish_reason = Some(choice.finish_reason);
 
         // 非流式也要检查规则
         let trigger = self.stream_rules.check(&content);
@@ -4741,7 +4961,7 @@ tool_call_count: self.state.tool_call_count,
                 .await;
         }
 
-        Ok((content, tool_calls, usage, trigger))
+        Ok((content, tool_calls, usage, trigger, finish_reason))
     }
 
     /// 从流式响应中收集完整内容和工具调用
@@ -4752,12 +4972,13 @@ tool_call_count: self.state.tool_call_count,
                 + Unpin
                 + Send,
         >,
-    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>)> {
+    ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>, Option<String>)> {
         let mut content = String::new();
         let mut tool_calls_map: std::collections::HashMap<u32, ToolCall> =
             std::collections::HashMap::new();
         let mut last_usage: Option<cncoder_models::types::Usage> = None;
         let mut rule_trigger: Option<crate::stream_rules::RuleTriggerResult> = None;
+        let mut finish_reason: Option<String> = None;
 
         while let Some(chunk_result) = stream.next().await {
             match chunk_result {
@@ -4768,6 +4989,11 @@ tool_call_count: self.state.tool_call_count,
                     }
 
                     for choice in chunk.choices {
+                        // 捕获 finish_reason（最后一个 chunk 会携带）
+                        if let Some(fr) = choice.finish_reason {
+                            finish_reason = Some(fr);
+                        }
+
                         // 处理思考增量（扩展思考模式）
                         if let Some(thinking_delta) = choice.delta.thinking {
                             let _ = self
@@ -4855,12 +5081,70 @@ tool_call_count: self.state.tool_call_count,
         tool_calls.sort_by_key(|(idx, _)| *idx);
         let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
 
-        Ok((content, tool_calls, last_usage, rule_trigger))
+        Ok((content, tool_calls, last_usage, rule_trigger, finish_reason))
     }
 
     // =========================================================================
     // 辅助方法
     // =========================================================================
+
+    /// 自动续写被截断的输出（finish_reason="length"）
+    ///
+    /// 当模型输出因 max_tokens 被截断时，追加一条 "继续" 消息让模型补全剩余内容。
+    /// 最多续写 2 次，避免无限循环。
+    async fn auto_continue_output(&mut self, initial_content: String) -> CoreResult<String> {
+        let mut content = initial_content;
+        let max_continues = 2;
+
+        for _ in 0..max_continues {
+            info!("输出被截断（finish_reason=length），自动续写...");
+
+            // 追加 assistant 消息（当前已截断的内容）+ user 续写请求
+            self.messages.push(ChatMessage::assistant(&content));
+            self.messages.push(ChatMessage::user("请继续输出，从你中断的地方开始，不要重复已输出的内容。"));
+
+            // 构建续写请求
+            let model = self.provider.default_model().to_string();
+            let mut request = ChatRequest::new(model, self.messages.clone());
+            if !self.tools.is_empty() && self.provider.supports_tools() {
+                request = request.with_tools(self.tools.clone());
+                request = request.with_tool_choice(cncoder_models::types::ToolChoice::Auto);
+            }
+            request = request.with_max_tokens(self.provider.max_output_tokens());
+            request = request.with_temperature(0.2);
+
+            // 推理（带超时）
+            let inference_timeout = std::time::Duration::from_secs(self.config.inference_timeout_secs);
+            let result = tokio::time::timeout(
+                inference_timeout,
+                self.try_stream_inference(request),
+            )
+            .await;
+
+            match result {
+                Ok(Ok((continuation, _tool_calls, _usage, _trigger, finish_reason))) => {
+                    content.push_str(&continuation);
+                    // 如果续写后仍然 length，继续循环；否则退出
+                    if finish_reason.as_deref() != Some("length") {
+                        break;
+                    }
+                    // 移除最后两条消息（assistant + user continue），避免污染历史
+                    // 下一次循环会重新 push
+                    self.messages.pop(); // user continue
+                    self.messages.pop(); // assistant
+                }
+                _ => {
+                    // 续写失败，移除追加的消息，返回已有内容
+                    self.messages.pop(); // user continue
+                    self.messages.pop(); // assistant
+                    warn!("自动续写失败，返回已截断的内容");
+                    break;
+                }
+            }
+        }
+
+        Ok(content)
+    }
 
     /// 发送状态变更事件
     fn emit_state_change(&self, new_state: AgentState) {

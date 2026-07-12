@@ -1147,6 +1147,12 @@ async fn send_message(
             }
         }
 
+        // 设置上下文记忆 Checkpoint 管理器（对标 MiMo-Code 的 checkpoint 记忆系统）
+        // 在上下文压缩时将 LLM 摘要保存到 .cncoder/checkpoint.md，
+        // 在上下文重建时注入到系统提示，实现跨压缩周期的信息保留
+        let memory_cp = cncoder_core::context::CheckpointManager::new(std::path::Path::new(&project_root_str));
+        agent.set_memory_checkpoint(memory_cp);
+
         // CodeGraph 自动索引：首次打开项目时后台索引，使符号搜索/定义跳转开箱即用
         let codegraph_dir = project_root_for_cg.join(".codegraph");
         if !codegraph_dir.join("codegraph.db").exists() {
@@ -1526,6 +1532,14 @@ async fn send_message(
                                                 "iteration_count": iteration_count,
                                             }),
                                         },
+                                        AgentStreamEvent::InferenceStart { model_name, iteration } => AgentEventData {
+                                            session_id: session_id.clone(),
+                                            event_type: "inference_start".to_string(),
+                                            data: serde_json::json!({
+                                                "model_name": model_name,
+                                                "iteration": iteration,
+                                            }),
+                                        },
                                     };
 
                                     // 实时推送事件到前端
@@ -1575,6 +1589,7 @@ async fn send_message(
                                                 let event_type = match &event {
                                                     AgentStreamEvent::Token(_) => "token",
                                                     AgentStreamEvent::Thinking { .. } => "thinking",
+                                                    AgentStreamEvent::InferenceStart { .. } => "inference_start",
                                                     AgentStreamEvent::ToolCallStarted { .. } => "tool_call_started",
                                                     AgentStreamEvent::ToolCallFinished { .. } => "tool_call_finished",
                                                     AgentStreamEvent::StateChanged { .. } => "state_changed",
@@ -4345,6 +4360,9 @@ async fn get_session(
                     }
                     AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count } => {
                         serde_json::json!({ "type": "session_stats", "content": format!("📊 {}入/{}出 tokens, ${:.4}, {} 工具, {} 轮", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count) })
+                    }
+                    AgentStreamEvent::InferenceStart { model_name, iteration } => {
+                        serde_json::json!({ "type": "inference_start", "model_name": model_name, "iteration": iteration })
                     }
                 }
             })
