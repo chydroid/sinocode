@@ -168,6 +168,7 @@ const en: TranslationDict = {
   "cmd.palette.toggle_file_tree": "Toggle File Tree",
   "cmd.palette.toggle_terminal": "Toggle Terminal",
   "cmd.palette.toggle_chat": "Toggle Chat Panel",
+  "cmd.palette.toggle_focus_mode": "Toggle Focus Mode",
   "cmd.palette.toggle_git_panel": "Toggle Git Panel",
   "cmd.palette.toggle_dashboard": "Toggle Dashboard",
   "cmd.palette.toggle_diff_viewer": "Toggle Diff Viewer",

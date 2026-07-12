@@ -32,6 +32,7 @@ dirs = { workspace = true }
 encoding_rs = "0.8"
 regex = { workspace = true }
 glob = { workspace = true }
+reqwest = { workspace = true }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -60,6 +60,7 @@ export interface AppConfig {
   auto_test_after_edit?: boolean;
   auto_commit_after_task?: boolean;
   auto_fix_after_edit?: boolean;
+  permission_mode?: string;
 }
 
 // 工具信息

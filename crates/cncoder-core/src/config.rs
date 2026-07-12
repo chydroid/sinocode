@@ -819,6 +819,29 @@ fn create_provider_from_entry(
             Arc::new(OpenAiProvider::new(provider_config)
                 .map_err(|e| format!("创建 Ollama 提供商 {} 失败: {}", entry.name, e))?)
         }
+        "mistral" | "together" | "fireworks" | "cohere" | "moonshot"
+        | "minimax" | "baichuan" | "stepfun" | "vllm" => {
+            // 新增提供商：使用对应构造函数 + OpenAI 兼容接口
+            let key = api_key.unwrap_or_default();
+            let mut provider_config = match entry.provider_type.as_str() {
+                "mistral" => ProviderConfig::mistral(&key),
+                "together" => ProviderConfig::together(&key),
+                "fireworks" => ProviderConfig::fireworks(&key),
+                "cohere" => ProviderConfig::cohere(&key),
+                "moonshot" => ProviderConfig::moonshot(&key),
+                "minimax" => ProviderConfig::minimax(&key),
+                "baichuan" => ProviderConfig::baichuan(&key),
+                "stepfun" => ProviderConfig::stepfun(&key),
+                "vllm" => ProviderConfig::vllm(&entry.model),
+                _ => unreachable!(),
+            };
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(OpenAiProvider::new(provider_config)
+                .map_err(|e| format!("创建提供商 {} 失败: {}", entry.name, e))?)
+        }
         _ => {
             // 其他类型默认使用 OpenAI 兼容接口
             let key = api_key.unwrap_or_default();

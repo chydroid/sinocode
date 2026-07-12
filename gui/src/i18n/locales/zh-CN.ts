@@ -166,6 +166,7 @@ const zhCN = {
   "cmd.palette.toggle_file_tree": "切换文件树",
   "cmd.palette.toggle_terminal": "切换终端",
   "cmd.palette.toggle_chat": "切换聊天面板",
+  "cmd.palette.toggle_focus_mode": "切换纯交互模式",
   "cmd.palette.toggle_git_panel": "切换 Git 面板",
   "cmd.palette.toggle_dashboard": "切换仪表盘",
   "cmd.palette.toggle_diff_viewer": "切换 Diff 查看器",

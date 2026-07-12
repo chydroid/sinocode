@@ -14,6 +14,7 @@ import {
   FiDatabase,
   FiList,
   FiCpu,
+  FiMaximize,
 } from "react-icons/fi";
 import { useTheme } from "../hooks/useTheme";
 
@@ -30,6 +31,7 @@ interface TitleBarProps {
   onToggleTaskTree: () => void;
   onToggleGitPanel: () => void;
   onToggleAgentView: () => void;
+  onToggleFocusMode: () => void;
   fileTreeCollapsed: boolean;
   chatPanelCollapsed: boolean;
   sessionHistoryActive: boolean;
@@ -41,6 +43,7 @@ interface TitleBarProps {
   taskTreeActive: boolean;
   gitPanelActive: boolean;
   agentViewActive: boolean;
+  focusMode: boolean;
 }
 
 export default function TitleBar({
@@ -56,6 +59,7 @@ export default function TitleBar({
   onToggleTaskTree,
   onToggleGitPanel,
   onToggleAgentView,
+  onToggleFocusMode,
   fileTreeCollapsed,
   chatPanelCollapsed,
   sessionHistoryActive,
@@ -67,6 +71,7 @@ export default function TitleBar({
   taskTreeActive,
   gitPanelActive,
   agentViewActive,
+  focusMode,
 }: TitleBarProps) {
   const { theme, toggleTheme } = useTheme();
 
@@ -119,6 +124,18 @@ export default function TitleBar({
           title={chatPanelCollapsed ? "显示 AI 面板" : "隐藏 AI 面板"}
         >
           <FiMessageSquare className="w-4 h-4" />
+        </button>
+        <button
+          onClick={onToggleFocusMode}
+          className={`p-1.5 rounded transition-colors ${
+            focusMode
+              ? "bg-accent/30 text-accent"
+              : "text-text-secondary hover:bg-surface-hover hover:text-text"
+          }`}
+          title={focusMode ? "退出纯交互模式 (Ctrl+Shift+I)" : "纯交互模式 (Ctrl+Shift+I)"}
+          aria-label="切换纯交互模式"
+        >
+          <FiMaximize className="w-4 h-4" />
         </button>
         <button
           onClick={onToggleSessionHistory}

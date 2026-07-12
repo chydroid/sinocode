@@ -140,6 +140,8 @@ struct AppConfig {
     #[serde(default)]
     auto_approve_low_risk: bool,
     #[serde(default)]
+    permission_mode: String,
+    #[serde(default)]
     max_iterations: usize,
     #[serde(default)]
     output_style: String,
@@ -657,7 +659,16 @@ impl AppState {
             | "wenxin"
             | "ollama"
             | "openrouter"
-            | "groq" => name.to_lowercase(),
+            | "groq"
+            | "mistral"
+            | "together"
+            | "fireworks"
+            | "cohere"
+            | "moonshot"
+            | "minimax"
+            | "baichuan"
+            | "stepfun"
+            | "vllm" => name.to_lowercase(),
             "lmstudio" | "custom_openai" | "custom" => "openai".to_string(),
             "custom_anthropic" => "anthropic".to_string(),
             other => other.to_lowercase(),
@@ -686,6 +697,15 @@ impl AppState {
             "ollama" => ProviderConfig::ollama(model),
             "openrouter" => ProviderConfig::openrouter(api_key),
             "groq" => ProviderConfig::groq(api_key),
+            "mistral" => ProviderConfig::mistral(api_key),
+            "together" => ProviderConfig::together(api_key),
+            "fireworks" => ProviderConfig::fireworks(api_key),
+            "cohere" => ProviderConfig::cohere(api_key),
+            "moonshot" => ProviderConfig::moonshot(api_key),
+            "minimax" => ProviderConfig::minimax(api_key),
+            "baichuan" => ProviderConfig::baichuan(api_key),
+            "stepfun" => ProviderConfig::stepfun(api_key),
+            "vllm" => ProviderConfig::vllm(model),
             _ => return None,
         };
         config.default_model = model.to_string();
@@ -2689,6 +2709,7 @@ async fn get_config(
         strict_mode: config.sandbox.strict_mode,
         plan_mode: config.agent.plan_mode,
         auto_approve_low_risk: config.agent.auto_approve_low_risk,
+        permission_mode: config.agent.permission_mode.clone(),
         max_iterations: config.agent.max_iterations,
         output_style: format!("{:?}", config.agent.output_style),
         agent_effort_level: format!("{:?}", config.agent.agent_effort_level).to_lowercase(),
@@ -2803,6 +2824,111 @@ async fn test_connection(
         }
         Ok(Err(e)) => Err(format!("连接测试失败: {}", e)),
         Err(_) => Err("连接测试超时（15秒），请检查网络或 API 端点".to_string()),
+    }
+}
+
+/// 获取提供商的可用模型列表
+///
+/// 通过 HTTP GET 请求提供商的 /models 端点获取实时模型列表。
+/// 对于不支持 /models 端点的提供商，返回内置的默认模型列表。
+#[tauri::command]
+async fn fetch_provider_models(
+    provider_type: String,
+    api_key: String,
+    base_url: String,
+) -> Result<Vec<String>, String> {
+    let provider_type_lower = provider_type.to_lowercase();
+
+    // 获取内置默认模型列表
+    let builtin_models = || -> Vec<String> {
+        let config = AppState::build_provider_config(
+            &AppState::provider_type_for_name(&provider_type_lower),
+            "",
+            if api_key.is_empty() { None } else { Some(api_key.clone()) },
+            None,
+        );
+        config.map(|c| c.available_models).unwrap_or_default()
+    };
+
+    // 确定请求 URL
+    let url = if base_url.is_empty() {
+        // 从 build_provider_config 获取默认 base_url
+        let config = AppState::build_provider_config(
+            &AppState::provider_type_for_name(&provider_type_lower),
+            "",
+            if api_key.is_empty() { None } else { Some(api_key.clone()) },
+            None,
+        );
+        match config {
+            Some(c) if !c.base_url.is_empty() => c.base_url,
+            _ => return Ok(builtin_models()),
+        }
+    } else {
+        base_url
+    };
+
+    // 构建请求 URL：{base_url}/models
+    let models_url = if url.ends_with('/') {
+        format!("{}models", url)
+    } else {
+        format!("{}/models", url)
+    };
+
+    // 构建 HTTP 请求
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
+
+    let mut req = client.get(&models_url);
+    if !api_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", api_key));
+    }
+
+    // 发送请求（10 秒超时）
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        req.send(),
+    )
+    .await;
+
+    match result {
+        Ok(Ok(response)) => {
+            if !response.status().is_success() {
+                // 请求失败，返回内置模型列表
+                return Ok(builtin_models());
+            }
+            let body: serde_json::Value = response
+                .json()
+                .await
+                .map_err(|e| format!("解析模型列表失败: {}", e))?;
+
+            // OpenAI 兼容格式：{ "data": [{ "id": "model-name" }, ...] }
+            let models: Vec<String> = body["data"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if models.is_empty() {
+                Ok(builtin_models())
+            } else {
+                Ok(models)
+            }
+        }
+        Ok(Err(e)) => {
+            // 网络错误，返回内置模型列表作为兜底
+            tracing::warn!("获取模型列表失败 ({}): {}", provider_type, e);
+            Ok(builtin_models())
+        }
+        Err(_) => {
+            // 超时，返回内置模型列表
+            tracing::warn!("获取模型列表超时 ({})", provider_type);
+            Ok(builtin_models())
+        }
     }
 }
 
@@ -3346,6 +3472,9 @@ async fn set_config(
                 .parse()
                 .map_err(|e| format!("无效的布尔值: {}", e))?;
         }
+        "permission_mode" => {
+            config.agent.permission_mode = value;
+        }
         "max_iterations" => {
             config.agent.max_iterations = value
                 .parse()
@@ -3480,7 +3609,7 @@ async fn set_config(
             let provider_type = match provider_name.as_str() {
                 "custom_openai" => "openai".to_string(),
                 "custom_anthropic" => "anthropic".to_string(),
-                "lmstudio" => "ollama".to_string(),
+                "lmstudio" => "openai".to_string(),
                 other => other.to_string(),
             };
             let entry = config
@@ -5815,6 +5944,7 @@ pub fn run() {
             set_config,
             list_available_models,
             test_connection,
+            fetch_provider_models,
             // Hooks
             list_hooks,
             save_hooks,

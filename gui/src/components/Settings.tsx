@@ -60,7 +60,8 @@ type SettingKey =
   | "auto_lint_after_edit"
   | "auto_test_after_edit"
   | "auto_commit_after_task"
-  | "auto_fix_after_edit";
+  | "auto_fix_after_edit"
+  | "permission_mode";
 
 type TabId = "model" | "agent" | "security" | "server" | "appearance" | "project" | "mcp" | "hooks";
 
@@ -81,19 +82,134 @@ const TABS: TabDef[] = [
   { id: "project", labelKey: "settings.tab.project", icon: <FiFolder className="w-4 h-4" /> },
 ];
 
-const PROVIDERS = [
-  { value: "openai", label: "OpenAI" },
-  { value: "anthropic", label: "Anthropic" },
-  { value: "deepseek", label: "DeepSeek" },
-  { value: "qwen", label: "通义千问 (Qwen)" },
-  { value: "zhipu", label: "智谱 (Zhipu)" },
-  { value: "wenxin", label: "文心一言 (Wenxin)" },
-  { value: "mimo", label: "小米 MiMo" },
-  { value: "ollama", label: "Ollama (本地)" },
-  { value: "lmstudio", label: "LM Studio (本地)" },
-  { value: "custom_openai", label: "自定义 (OpenAI 格式)" },
-  { value: "custom_anthropic", label: "自定义 (Anthropic 格式)" },
+// 提供商分组结构（国内/国际/本地/自定义）
+interface ProviderInfo {
+  value: string;
+  label: string;
+  baseUrl: string;
+  models: string[];
+  needsApiKey: boolean;
+}
+
+interface ProviderGroup {
+  label: string;
+  providers: ProviderInfo[];
+}
+
+const PROVIDER_GROUPS: ProviderGroup[] = [
+  {
+    label: "国际",
+    providers: [
+      {
+        value: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", needsApiKey: true,
+        models: ["gpt-5", "gpt-5-mini", "gpt-4.1", "o4-mini", "o3"],
+      },
+      {
+        value: "anthropic", label: "Anthropic", baseUrl: "https://api.anthropic.com/v1", needsApiKey: true,
+        models: ["claude-sonnet-4-20250514", "claude-opus-4-20250514", "claude-3.7-sonnet-20250219"],
+      },
+      {
+        value: "openrouter", label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", needsApiKey: true,
+        models: ["anthropic/claude-sonnet-4", "openai/gpt-4o", "google/gemini-2.5-pro"],
+      },
+      {
+        value: "groq", label: "Groq", baseUrl: "https://api.groq.com/openai/v1", needsApiKey: true,
+        models: ["llama-4-maverick", "llama-4-scout", "mixtral-8x7b-32768"],
+      },
+      {
+        value: "mistral", label: "Mistral AI", baseUrl: "https://api.mistral.ai/v1", needsApiKey: true,
+        models: ["mistral-large-latest", "mistral-medium-latest", "codestral-latest", "open-mistral-nemo"],
+      },
+      {
+        value: "together", label: "Together AI", baseUrl: "https://api.together.xyz/v1", needsApiKey: true,
+        models: ["meta-llama/Llama-4-70B-Chat", "Qwen/Qwen2.5-72B-Instruct"],
+      },
+      {
+        value: "fireworks", label: "Fireworks AI", baseUrl: "https://api.fireworks.ai/inference/v1", needsApiKey: true,
+        models: ["accounts/fireworks/models/llama4-scout-instruct-basic", "accounts/fireworks/models/qwen2p5-72b-instruct"],
+      },
+      {
+        value: "cohere", label: "Cohere", baseUrl: "https://api.cohere.ai/v1", needsApiKey: true,
+        models: ["command-r-plus", "command-r", "command-r7b-12-2024"],
+      },
+    ],
+  },
+  {
+    label: "国内",
+    providers: [
+      {
+        value: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", needsApiKey: true,
+        models: ["deepseek-chat", "deepseek-reasoner", "deepseek-coder"],
+      },
+      {
+        value: "qwen", label: "通义千问 (Qwen)", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", needsApiKey: true,
+        models: ["qwen-plus", "qwen-max", "qwen-turbo", "qwen3-coder-plus"],
+      },
+      {
+        value: "zhipu", label: "智谱 (Zhipu)", baseUrl: "https://open.bigmodel.cn/api/paas/v4", needsApiKey: true,
+        models: ["glm-4-plus", "glm-4-air", "glm-4-flash", "glm-4v"],
+      },
+      {
+        value: "wenxin", label: "文心一言 (Wenxin)", baseUrl: "https://aip.baidubce.com", needsApiKey: true,
+        models: ["ernie-4.0-8k", "ernie-4.0-turbo-8k", "ernie-speed-128k"],
+      },
+      {
+        value: "moonshot", label: "月之暗面 (Kimi)", baseUrl: "https://api.moonshot.cn/v1", needsApiKey: true,
+        models: ["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k", "kimi-k2-0905-preview"],
+      },
+      {
+        value: "minimax", label: "MiniMax", baseUrl: "https://api.minimax.chat/v1", needsApiKey: true,
+        models: ["MiniMax-Text-01", "abab6.5s-chat", "abab6.5-chat"],
+      },
+      {
+        value: "baichuan", label: "百川 (Baichuan)", baseUrl: "https://api.baichuan-ai.com/v1", needsApiKey: true,
+        models: ["Baichuan4-Turbo", "Baichuan4-Air", "Baichuan3-Turbo"],
+      },
+      {
+        value: "stepfun", label: "阶跃 (StepFun)", baseUrl: "https://api.stepfun.com/v1", needsApiKey: true,
+        models: ["step-2-16k", "step-1-8k", "step-1v-8k", "step-2-mini"],
+      },
+    ],
+  },
+  {
+    label: "本地",
+    providers: [
+      {
+        value: "ollama", label: "Ollama", baseUrl: "http://localhost:11434/v1", needsApiKey: false,
+        models: ["llama3.2", "qwen2.5", "deepseek-r1"],
+      },
+      {
+        value: "lmstudio", label: "LM Studio", baseUrl: "http://localhost:1234/v1", needsApiKey: false,
+        models: [],
+      },
+      {
+        value: "vllm", label: "vLLM", baseUrl: "http://localhost:8000/v1", needsApiKey: false,
+        models: [],
+      },
+    ],
+  },
+  {
+    label: "自定义",
+    providers: [
+      {
+        value: "custom_openai", label: "自定义 (OpenAI 格式)", baseUrl: "", needsApiKey: true,
+        models: [],
+      },
+      {
+        value: "custom_anthropic", label: "自定义 (Anthropic 格式)", baseUrl: "", needsApiKey: true,
+        models: [],
+      },
+    ],
+  },
 ];
+
+// 扁平化提供商列表（用于查找）
+const PROVIDERS: ProviderInfo[] = PROVIDER_GROUPS.flatMap(g => g.providers);
+
+// 根据提供商 value 查找信息
+function findProvider(value: string): ProviderInfo | undefined {
+  return PROVIDERS.find(p => p.value === value);
+}
 
 const OUTPUT_STYLES = [
   { value: "Default", label: "默认 (Default)" },
@@ -233,6 +349,8 @@ export default function Settings({ onClose }: SettingsProps) {
   });
   const [testingConnection, setTestingConnection] = useState(false);
   const [modelDirty, setModelDirty] = useState(false);
+  const [providerModels, setProviderModels] = useState<string[]>([]);
+  const [fetchingModels, setFetchingModels] = useState(false);
 
   // MCP server management state
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([]);
@@ -276,16 +394,29 @@ export default function Settings({ onClose }: SettingsProps) {
           setCustomInstructionsText(parsed.customText);
           // 初始化模型配置 draft
           const providerKey = result.default_provider ?? "openai";
+          const providerInfo = findProvider(providerKey);
           setModelDraft({
             default_provider: providerKey,
             api_key: result.api_keys?.[providerKey] ?? "",
-            base_url: result.base_url ?? "",
-            default_model: result.default_model ?? "",
+            base_url: result.base_url ?? providerInfo?.baseUrl ?? "",
+            default_model: result.default_model ?? providerInfo?.models?.[0] ?? "",
             context_window: result.context_window ?? 200000,
             inference_timeout_secs: result.inference_timeout_secs ?? 120,
             compaction_threshold: result.compaction_threshold ?? 150000,
           });
+          setProviderModels(providerInfo?.models ?? []);
           setModelDirty(false);
+          // 异步拉取当前提供商的实时模型列表
+          try {
+            const models = await invoke<string[]>("fetch_provider_models", {
+              providerType: providerKey,
+              apiKey: result.api_keys?.[providerKey] ?? "",
+              baseUrl: result.base_url ?? providerInfo?.baseUrl ?? "",
+            });
+            if (!cancelled && models.length > 0) setProviderModels(models);
+          } catch {
+            // 使用内置列表
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -492,17 +623,46 @@ export default function Settings({ onClose }: SettingsProps) {
     setModelDirty(true);
   }, []);
 
-  // 切换 provider 时同步 api_key 和 base_url
+  // 切换 provider 时同步 api_key 和 base_url，并拉取模型列表
   const switchProvider = useCallback((provider: string) => {
+    const info = findProvider(provider);
+    const baseUrl = info?.baseUrl ?? "";
+    // 切换到空模型列表的提供商时清空 default_model，避免保留旧值
+    const defaultModel = info?.models?.[0] ?? "";
     setModelDraft(prev => ({
       ...prev,
       default_provider: provider,
       api_key: config?.api_keys?.[provider] ?? "",
-      base_url: provider === "ollama" ? "http://localhost:11434/v1"
-        : provider === "lmstudio" ? "http://localhost:1234/v1"
-        : "",
+      base_url: baseUrl,
+      default_model: defaultModel,
     }));
+    setProviderModels(info?.models ?? []);
     setModelDirty(true);
+
+    // 拉取提供商的实时模型列表
+    const fetchModels = async () => {
+      if (!mountedRef.current) return;
+      setFetchingModels(true);
+      try {
+        const models = await invoke<string[]>("fetch_provider_models", {
+          providerType: provider,
+          apiKey: config?.api_keys?.[provider] ?? "",
+          baseUrl: baseUrl,
+        });
+        if (!mountedRef.current) return;
+        if (models.length > 0) {
+          setProviderModels(models);
+        } else {
+          setProviderModels(info?.models ?? []);
+        }
+      } catch {
+        if (!mountedRef.current) return;
+        setProviderModels(info?.models ?? []);
+      } finally {
+        if (mountedRef.current) setFetchingModels(false);
+      }
+    };
+    fetchModels();
   }, [config]);
 
   // 实际执行删除 API Key
@@ -790,28 +950,32 @@ export default function Settings({ onClose }: SettingsProps) {
 
             <SettingField
               label="默认提供商"
-              description="AI 模型的提供商，本地模型选 Ollama/LM Studio，其他选自定义"
+              description="选择 AI 模型提供商（国内/国际/本地/自定义）"
             >
               <select
                 value={modelDraft.default_provider}
                 onChange={(e) => switchProvider(e.target.value)}
                 className="input w-full"
               >
-                {PROVIDERS.map((p) => (
-                  <option key={p.value} value={p.value}>
-                    {p.label}
-                  </option>
+                {PROVIDER_GROUPS.map((group) => (
+                  <optgroup key={group.label} label={group.label}>
+                    {group.providers.map((p) => (
+                      <option key={p.value} value={p.value}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </select>
             </SettingField>
 
             {/* 当前选中提供商的 API Key */}
             <SettingField
-              label={`${PROVIDERS.find((p) => p.value === modelDraft.default_provider)?.label || modelDraft.default_provider} API 密钥`}
+              label={`${findProvider(modelDraft.default_provider)?.label || modelDraft.default_provider} API 密钥`}
               description={
-                modelDraft.default_provider === "ollama" || modelDraft.default_provider === "lmstudio"
+                findProvider(modelDraft.default_provider)?.needsApiKey === false
                   ? "本地模型通常无需 API Key，留空即可"
-                  : `用于访问 ${PROVIDERS.find((p) => p.value === modelDraft.default_provider)?.label || modelDraft.default_provider} 服务的 API Key`
+                  : `用于访问 ${findProvider(modelDraft.default_provider)?.label || modelDraft.default_provider} 服务的 API Key`
               }
             >
               <div className="relative">
@@ -821,7 +985,7 @@ export default function Settings({ onClose }: SettingsProps) {
                   onChange={(e) => updateModelDraft("api_key", e.target.value)}
                   className="input w-full pr-8"
                   placeholder={
-                    modelDraft.default_provider === "ollama" || modelDraft.default_provider === "lmstudio"
+                    findProvider(modelDraft.default_provider)?.needsApiKey === false
                       ? "本地模型无需 API Key"
                       : `输入 ${modelDraft.default_provider} API Key...`
                   }
@@ -842,39 +1006,58 @@ export default function Settings({ onClose }: SettingsProps) {
               description={
                 modelDraft.default_provider === "custom_openai" || modelDraft.default_provider === "custom_anthropic"
                   ? "自定义提供商的 API 端点 URL（必填）"
-                  : "自定义 API 端点，留空使用提供商默认值"
+                  : "已自动填入提供商默认端点，可手动修改"
               }
             >
               <input
                 type="text"
                 value={modelDraft.base_url}
                 onChange={(e) => updateModelDraft("base_url", e.target.value)}
-                placeholder={
-                  modelDraft.default_provider === "ollama"
-                    ? "http://localhost:11434/v1"
-                    : modelDraft.default_provider === "lmstudio"
-                    ? "http://localhost:1234/v1"
-                    : modelDraft.default_provider === "custom_openai"
-                    ? "https://your-endpoint.com/v1"
-                    : modelDraft.default_provider === "custom_anthropic"
-                    ? "https://your-endpoint.com"
-                    : "留空使用提供商默认端点"
-                }
+                placeholder="https://your-endpoint.com/v1"
                 className="input w-full"
               />
             </SettingField>
 
             <SettingField
               label="默认模型"
-              description="AI 代码助手的默认模型名称"
+              description="选择或输入模型名称（切换提供商时自动拉取可用模型列表）"
             >
-              <input
-                type="text"
-                value={modelDraft.default_model}
-                onChange={(e) => updateModelDraft("default_model", e.target.value)}
-                placeholder="例如: gpt-5, claude-sonnet-4, deepseek-chat, mimo-7b"
-                className="input w-full"
-              />
+              <div className="relative">
+                <input
+                  type="text"
+                  value={modelDraft.default_model}
+                  onChange={(e) => updateModelDraft("default_model", e.target.value)}
+                  placeholder="选择或输入模型名称"
+                  className="input w-full pr-8"
+                  list="provider-models-list"
+                />
+                {fetchingModels && (
+                  <FiLoader className="absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 animate-spin text-text-tertiary" />
+                )}
+                <datalist id="provider-models-list">
+                  {providerModels.map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              </div>
+              {providerModels.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap gap-1">
+                  {providerModels.slice(0, 8).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => updateModelDraft("default_model", m)}
+                      className={`px-2 py-0.5 text-xs rounded transition-colors ${
+                        modelDraft.default_model === m
+                          ? "bg-accent/30 text-accent"
+                          : "bg-surface-hover text-text-secondary hover:bg-surface-active"
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              )}
             </SettingField>
 
             <SettingField
@@ -1228,6 +1411,78 @@ export default function Settings({ onClose }: SettingsProps) {
       case "security":
         return (
           <div className="space-y-5">
+            {/* 权限模式选择器 */}
+            <SettingField
+              label="权限模式"
+              description="控制 Agent 工具调用的审批严格程度"
+              saving={savingKey === "permission_mode"}
+              saved={savedKey === "permission_mode"}
+            >
+              <div className="space-y-2">
+                {[
+                  {
+                    value: "strict",
+                    label: "严格",
+                    desc: "大多数操作均需要授权（High 及以上风险均需审批）",
+                  },
+                  {
+                    value: "recommended",
+                    label: "推荐",
+                    desc: "敏感操作需要授权（仅 Dangerous 需审批，平衡安全与效率）",
+                  },
+                  {
+                    value: "relaxed",
+                    label: "宽松",
+                    desc: "只有危险操作才需要授权（仅 Dangerous 级别审批）",
+                  },
+                  {
+                    value: "full",
+                    label: "全权",
+                    desc: "除删除项目目录和修改沙箱外文件外，其它均无须授权",
+                  },
+                ].map((mode) => (
+                  <label
+                    key={mode.value}
+                    className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                      (config.permission_mode ?? "recommended") === mode.value
+                        ? "border-accent bg-accent/10"
+                        : "border-border hover:bg-surface-hover"
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="permission_mode"
+                      value={mode.value}
+                      checked={(config.permission_mode ?? "recommended") === mode.value}
+                      onChange={(e) => {
+                        const mode = e.target.value;
+                        // 根据权限模式同步 auto_approve_low_risk 和 strict_mode
+                        if (mode === "strict") {
+                          updateConfig("auto_approve_low_risk", false);
+                          updateConfig("strict_mode", true);
+                        } else if (mode === "recommended") {
+                          updateConfig("auto_approve_low_risk", true);
+                          updateConfig("strict_mode", false);
+                        } else if (mode === "relaxed") {
+                          updateConfig("auto_approve_low_risk", true);
+                          updateConfig("strict_mode", false);
+                        } else if (mode === "full") {
+                          updateConfig("auto_approve_low_risk", true);
+                          updateConfig("strict_mode", false);
+                        }
+                        updateConfig("permission_mode", mode);
+                      }}
+                      className="mt-0.5"
+                    />
+                    <div className="flex-1">
+                      <div className="text-sm font-medium">{mode.label}</div>
+                      <div className="text-xs text-text-secondary mt-0.5">{mode.desc}</div>
+                    </div>
+                  </label>
+                ))}
+              </div>
+            </SettingField>
+
             <SettingField
               label="网络访问"
               description="允许沙箱环境访问网络"
@@ -1242,7 +1497,7 @@ export default function Settings({ onClose }: SettingsProps) {
 
             <SettingField
               label="严格模式"
-              description="所有操作需显式授权"
+              description="所有操作需显式授权（由权限模式自动同步）"
               saving={savingKey === "strict_mode"}
               saved={savedKey === "strict_mode"}
             >

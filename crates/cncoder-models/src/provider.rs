@@ -70,6 +70,24 @@ pub enum ProviderType {
     OpenRouter,
     /// Groq API - 高性能推理，适合 Fast 模式
     Groq,
+    /// Mistral API
+    Mistral,
+    /// Together AI API
+    Together,
+    /// Fireworks AI API
+    Fireworks,
+    /// Cohere API
+    Cohere,
+    /// 月之暗面 Moonshot/Kimi API
+    Moonshot,
+    /// MiniMax API
+    MiniMax,
+    /// 百川 Baichuan API
+    Baichuan,
+    /// 阶跃 StepFun API
+    StepFun,
+    /// 本地 vLLM
+    Vllm,
     /// 自定义兼容 OpenAI 格式的 API
     Custom(String),
 }
@@ -339,6 +357,213 @@ impl ProviderConfig {
             ],
             max_context_window: 128_000,
             max_output_tokens: 8_192,
+            supports_tools: true,
+            supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Mistral API
+    pub fn mistral(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Mistral,
+            base_url: "https://api.mistral.ai/v1".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "mistral-large-latest".to_string(),
+            available_models: vec![
+                "mistral-large-latest".to_string(),
+                "mistral-medium-latest".to_string(),
+                "mistral-small-latest".to_string(),
+                "codestral-latest".to_string(),
+                "open-mistral-nemo".to_string(),
+            ],
+            max_context_window: 128_000,
+            max_output_tokens: 8_192,
+            supports_tools: true,
+            supports_images: true,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Together AI API
+    pub fn together(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Together,
+            base_url: "https://api.together.xyz/v1".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "meta-llama/Llama-4-70B-Chat".to_string(),
+            available_models: vec![
+                "meta-llama/Llama-4-70B-Chat".to_string(),
+                "meta-llama/Llama-4-8B-Chat".to_string(),
+                "Qwen/Qwen2.5-72B-Instruct".to_string(),
+            ],
+            max_context_window: 128_000,
+            max_output_tokens: 4_096,
+            supports_tools: true,
+            supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Fireworks AI API
+    pub fn fireworks(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Fireworks,
+            base_url: "https://api.fireworks.ai/inference/v1".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "accounts/fireworks/models/llama4-scout-instruct-basic".to_string(),
+            available_models: vec![
+                "accounts/fireworks/models/llama4-scout-instruct-basic".to_string(),
+                "accounts/fireworks/models/llama4-maverick-instruct-basic".to_string(),
+                "accounts/fireworks/models/qwen2p5-72b-instruct".to_string(),
+            ],
+            max_context_window: 128_000,
+            max_output_tokens: 8_192,
+            supports_tools: true,
+            supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Cohere API
+    pub fn cohere(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Cohere,
+            base_url: "https://api.cohere.ai/v1".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "command-r-plus".to_string(),
+            available_models: vec![
+                "command-r-plus".to_string(),
+                "command-r".to_string(),
+                "command-r7b-12-2024".to_string(),
+            ],
+            max_context_window: 128_000,
+            max_output_tokens: 4_096,
+            supports_tools: true,
+            supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// 月之暗面 Moonshot/Kimi API
+    pub fn moonshot(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Moonshot,
+            base_url: "https://api.moonshot.cn/v1".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "moonshot-v1-128k".to_string(),
+            available_models: vec![
+                "moonshot-v1-8k".to_string(),
+                "moonshot-v1-32k".to_string(),
+                "moonshot-v1-128k".to_string(),
+                "kimi-k2-0905-preview".to_string(),
+            ],
+            max_context_window: 128_000,
+            max_output_tokens: 4_096,
+            supports_tools: true,
+            supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// MiniMax API
+    pub fn minimax(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::MiniMax,
+            base_url: "https://api.minimax.chat/v1".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "MiniMax-Text-01".to_string(),
+            available_models: vec![
+                "MiniMax-Text-01".to_string(),
+                "abab6.5s-chat".to_string(),
+                "abab6.5-chat".to_string(),
+            ],
+            max_context_window: 1_000_000,
+            max_output_tokens: 4_096,
+            supports_tools: true,
+            supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// 百川 Baichuan API
+    pub fn baichuan(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Baichuan,
+            base_url: "https://api.baichuan-ai.com/v1".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "Baichuan4-Turbo".to_string(),
+            available_models: vec![
+                "Baichuan4-Turbo".to_string(),
+                "Baichuan4-Air".to_string(),
+                "Baichuan3-Turbo".to_string(),
+            ],
+            max_context_window: 128_000,
+            max_output_tokens: 4_096,
+            supports_tools: true,
+            supports_images: false,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// 阶跃 StepFun API
+    pub fn stepfun(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::StepFun,
+            base_url: "https://api.stepfun.com/v1".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "step-2-16k".to_string(),
+            available_models: vec![
+                "step-2-16k".to_string(),
+                "step-1-8k".to_string(),
+                "step-1v-8k".to_string(),
+                "step-2-mini".to_string(),
+            ],
+            max_context_window: 128_000,
+            max_output_tokens: 4_096,
+            supports_tools: true,
+            supports_images: true,
+            supports_prompt_caching: false,
+            supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// 本地 vLLM
+    pub fn vllm(model: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Vllm,
+            base_url: "http://localhost:8000/v1".to_string(),
+            api_key: None,
+            secret_key: None,
+            default_model: model.into(),
+            available_models: vec![],
+            max_context_window: 128_000,
+            max_output_tokens: 4_096,
             supports_tools: true,
             supports_images: false,
             supports_prompt_caching: false,
@@ -688,19 +913,21 @@ pub struct OpenAiProvider {
 
 impl OpenAiProvider {
     /// 创建新的 OpenAI 提供商实例
+    ///
+    /// 对于 Ollama/vLLM/LM Studio 等本地提供商，api_key 可为 None，此时跳过 Authorization header。
     pub fn new(config: ProviderConfig) -> ModelResult<Self> {
-        let api_key = config
-            .api_key
-            .as_ref()
-            .ok_or_else(|| ModelError::MissingApiKey("OpenAI API Key 未配置".to_string()))?;
-
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            "Authorization",
-            format!("Bearer {}", api_key)
-                .parse()
-                .map_err(|e| ModelError::ApiError(format!("无效的 API Key 格式: {}", e)))?,
-        );
+        // 仅当 api_key 存在且非空时设置 Authorization header（本地提供商无需认证）
+        if let Some(ref api_key) = config.api_key {
+            if !api_key.is_empty() {
+                headers.insert(
+                    "Authorization",
+                    format!("Bearer {}", api_key)
+                        .parse()
+                        .map_err(|e| ModelError::ApiError(format!("无效的 API Key 格式: {}", e)))?,
+                );
+            }
+        }
         headers.insert("Content-Type", reqwest::header::HeaderValue::from_static("application/json"));
 
         let client = reqwest::Client::builder()
@@ -804,7 +1031,7 @@ impl ModelProvider for OpenAiProvider {
     }
 
     fn provider_type(&self) -> ProviderType {
-        ProviderType::OpenAI
+        self.config.provider_type.clone()
     }
 
     fn config(&self) -> &ProviderConfig {
@@ -2162,6 +2389,18 @@ pub fn create_provider(config: ProviderConfig) -> ModelResult<Arc<dyn ModelProvi
         }
         ProviderType::Groq => {
             Ok(Arc::new(GroqProvider::new(config)?))
+        }
+        // 新增提供商均兼容 OpenAI 格式，复用 OpenAiProvider
+        ProviderType::Mistral
+        | ProviderType::Together
+        | ProviderType::Fireworks
+        | ProviderType::Cohere
+        | ProviderType::Moonshot
+        | ProviderType::MiniMax
+        | ProviderType::Baichuan
+        | ProviderType::StepFun
+        | ProviderType::Vllm => {
+            Ok(Arc::new(OpenAiProvider::new(config)?))
         }
         ProviderType::Custom(_) => {
             // 自定义类型默认使用 OpenAI 兼容接口

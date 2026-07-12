@@ -41,6 +41,8 @@ export default function Layout() {
   // 面板折叠状态
   const [fileTreeCollapsed, setFileTreeCollapsed] = useState(false);
   const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
+  // 纯交互模式：隐藏左侧文件树和中间编辑器，仅显示右侧交互面板（全宽）
+  const [focusMode, setFocusMode] = useState(false);
   // 右侧面板类型
   const [rightPanel, setRightPanel] = useState<RightPanel>("chat");
   // 仪表盘可见状态
@@ -212,13 +214,29 @@ export default function Layout() {
         setRightPanelCollapsed(false);
         setRightPanel(panel);
       } else if (rightPanel === panel) {
-        setRightPanelCollapsed(true);
+        // focusMode 下禁止折叠右侧面板（避免白屏），仅切换面板类型
+        if (!focusMode) {
+          setRightPanelCollapsed(true);
+        }
       } else {
         setRightPanel(panel);
       }
     },
-    [rightPanel, rightPanelCollapsed]
+    [rightPanel, rightPanelCollapsed, focusMode]
   );
+
+  // 切换纯交互模式：隐藏左侧文件树和中间编辑器，右侧面板全宽显示
+  const handleToggleFocusMode = useCallback(() => {
+    setFocusMode((prev) => {
+      const next = !prev;
+      if (next) {
+        // 进入纯交互模式：确保右侧面板可见，关闭 dashboard 避免白屏
+        setRightPanelCollapsed(false);
+        setDashboardVisible(false);
+      }
+      return next;
+    });
+  }, []);
 
   // 会话恢复处理
   const [loadedSession, setLoadedSession] = useState<SessionDetail | null>(null);
@@ -250,6 +268,12 @@ export default function Layout() {
       if (e.ctrlKey && e.key === ",") {
         e.preventDefault();
         setSettingsOpen(true);
+        return;
+      }
+      // Ctrl+Shift+Z - 切换纯交互模式（始终触发，即使焦点在输入框内）
+      if (e.ctrlKey && e.shiftKey && (e.key === "z" || e.key === "Z")) {
+        e.preventDefault();
+        handleToggleFocusMode();
         return;
       }
 
@@ -312,7 +336,7 @@ export default function Layout() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [handleToggleRightPanel]);
+  }, [handleToggleRightPanel, handleToggleFocusMode]);
 
   // 打开文件（通过事件分发到 Editor 组件）
   const handleOpenFile = useCallback((path: string) => {
@@ -409,6 +433,13 @@ export default function Layout() {
         action: () => handleToggleRightPanel("chat"),
       },
       {
+        id: "toggle-focus-mode",
+        label: t("cmd.palette.toggle_focus_mode"),
+        shortcut: "Ctrl+Shift+Z",
+        group: t("cmd.palette.group.view"),
+        action: () => handleToggleFocusMode(),
+      },
+      {
         id: "toggle-git-panel",
         label: t("cmd.palette.toggle_git_panel"),
         shortcut: "Ctrl+Shift+G",
@@ -469,7 +500,7 @@ export default function Layout() {
         action: () => setSettingsOpen(true),
       },
     ],
-    [t, handleToggleRightPanel]
+    [t, handleToggleRightPanel, handleToggleFocusMode]
   );
 
   // 渲染右侧面板内容
@@ -517,19 +548,20 @@ export default function Layout() {
     <div className="flex flex-col h-screen bg-surface text-text">
       {/* 标题栏 */}
       <TitleBar
-        onToggleFileTree={() => !dashboardVisible && setFileTreeCollapsed(!fileTreeCollapsed)}
-        onToggleChatPanel={() => !dashboardVisible && handleToggleRightPanel("chat")}
-        onToggleSessionHistory={() => !dashboardVisible && handleToggleRightPanel("sessionHistory")}
-        onTogglePluginManager={() => !dashboardVisible && handleToggleRightPanel("pluginManager")}
-        onToggleMemoryPanel={() => !dashboardVisible && handleToggleRightPanel("memory")}
-        onToggleTaskTree={() => !dashboardVisible && handleToggleRightPanel("taskTree")}
-        onToggleGitPanel={() => !dashboardVisible && handleToggleRightPanel("git")}
-        onToggleAgentView={() => !dashboardVisible && handleToggleRightPanel("agents")}
-        onToggleDiffViewer={() => !dashboardVisible && setDiffViewerVisible(!diffViewerVisible)}
+        onToggleFileTree={() => !dashboardVisible && !focusMode && setFileTreeCollapsed(!fileTreeCollapsed)}
+        onToggleChatPanel={() => !dashboardVisible && !focusMode && handleToggleRightPanel("chat")}
+        onToggleSessionHistory={() => !dashboardVisible && !focusMode && handleToggleRightPanel("sessionHistory")}
+        onTogglePluginManager={() => !dashboardVisible && !focusMode && handleToggleRightPanel("pluginManager")}
+        onToggleMemoryPanel={() => !dashboardVisible && !focusMode && handleToggleRightPanel("memory")}
+        onToggleTaskTree={() => !dashboardVisible && !focusMode && handleToggleRightPanel("taskTree")}
+        onToggleGitPanel={() => !dashboardVisible && !focusMode && handleToggleRightPanel("git")}
+        onToggleAgentView={() => !dashboardVisible && !focusMode && handleToggleRightPanel("agents")}
+        onToggleDiffViewer={() => !dashboardVisible && !focusMode && setDiffViewerVisible(!diffViewerVisible)}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
         onToggleTerminal={handleToggleTerminal}
+        onToggleFocusMode={handleToggleFocusMode}
         onOpenSettings={() => setSettingsOpen(true)}
-        fileTreeCollapsed={fileTreeCollapsed}
+        fileTreeCollapsed={fileTreeCollapsed || focusMode}
         chatPanelCollapsed={rightPanelCollapsed || rightPanel !== "chat"}
         sessionHistoryActive={!rightPanelCollapsed && rightPanel === "sessionHistory"}
         pluginManagerActive={!rightPanelCollapsed && rightPanel === "pluginManager"}
@@ -540,12 +572,13 @@ export default function Layout() {
         diffViewerActive={diffViewerVisible}
         dashboardVisible={dashboardVisible}
         terminalOpen={bottomPanel === "terminal"}
+        focusMode={focusMode}
       />
 
       {/* 主体区域 */}
       <div className="flex flex-1 overflow-hidden">
-        {/* 左侧文件树（仪表盘模式下隐藏） */}
-        {!dashboardVisible && !fileTreeCollapsed && (
+        {/* 左侧文件树（仪表盘模式和纯交互模式下隐藏） */}
+        {!dashboardVisible && !focusMode && !fileTreeCollapsed && (
           <>
             <div
               style={{ width: fileTreeWidth }}
@@ -561,88 +594,96 @@ export default function Layout() {
           </>
         )}
 
-        {/* 中间区域：编辑器或仪表盘或 DiffViewer + 终端 */}
-        <div className="flex-1 flex flex-col overflow-hidden bg-surface-middle">
-          <div className="flex-1 overflow-hidden">
-            {dashboardVisible ? (
-              <Dashboard />
-            ) : diffViewerVisible ? (
-              <DiffViewer />
-            ) : (
-              <Editor />
+        {/* 中间区域：编辑器或仪表盘或 DiffViewer + 终端（纯交互模式下隐藏） */}
+        {!focusMode && (
+          <div className="flex-1 flex flex-col overflow-hidden bg-surface-middle">
+            <div className="flex-1 overflow-hidden">
+              {dashboardVisible ? (
+                <Dashboard />
+              ) : diffViewerVisible ? (
+                <DiffViewer />
+              ) : (
+                <Editor />
+              )}
+            </div>
+
+            {/* 底部面板（终端 / 问题） */}
+            {bottomPanel !== null && !dashboardVisible && !diffViewerVisible && (
+              <>
+                {/* 拖拽分隔条 */}
+                <div
+                  className="h-1.5 cursor-row-resize bg-transparent hover:bg-accent/30 transition-colors flex-shrink-0"
+                  onMouseDown={(e) => handleMouseDown("terminal", e)}
+                />
+                <div
+                  style={{ height: terminalHeight }}
+                  className="flex-shrink-0 overflow-hidden flex flex-col transition-all duration-200"
+                >
+                  {/* 标签切换 */}
+                  <div className="flex items-center border-b border-border bg-surface-secondary flex-shrink-0">
+                    <button
+                      onClick={() => setBottomPanel("terminal")}
+                      className={`flex items-center gap-1 px-3 py-1 text-xs transition-colors ${
+                        bottomPanel === "terminal"
+                          ? "bg-surface text-accent border-b-2 border-b-accent"
+                          : "text-text-secondary hover:bg-surface-hover"
+                      }`}
+                    >
+                      <FiTerminal className="w-3 h-3" />
+                      终端
+                    </button>
+                    <button
+                      onClick={() => setBottomPanel("problems")}
+                      className={`flex items-center gap-1 px-3 py-1 text-xs transition-colors ${
+                        bottomPanel === "problems"
+                          ? "bg-surface text-accent border-b-2 border-b-accent"
+                          : "text-text-secondary hover:bg-surface-hover"
+                      }`}
+                    >
+                      <FiAlertCircle className="w-3 h-3" />
+                      问题
+                      {diagnostics.length > 0 && (
+                        <span className="ml-1 px-1 py-0.5 text-[10px] bg-error/20 text-error rounded">
+                          {diagnostics.length}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                  {/* 面板内容 */}
+                  <div className="flex-1 overflow-hidden">
+                    {bottomPanel === "terminal" ? (
+                      <Terminal onClose={() => setBottomPanel(null)} />
+                    ) : (
+                      <ProblemsPanel
+                        diagnostics={diagnostics}
+                        onJumpTo={handleJumpTo}
+                        onClose={() => setBottomPanel(null)}
+                      />
+                    )}
+                  </div>
+                </div>
+              </>
             )}
           </div>
-
-          {/* 底部面板（终端 / 问题） */}
-          {bottomPanel !== null && !dashboardVisible && !diffViewerVisible && (
-            <>
-              {/* 拖拽分隔条 */}
-              <div
-                className="h-1.5 cursor-row-resize bg-transparent hover:bg-accent/30 transition-colors flex-shrink-0"
-                onMouseDown={(e) => handleMouseDown("terminal", e)}
-              />
-              <div
-                style={{ height: terminalHeight }}
-                className="flex-shrink-0 overflow-hidden flex flex-col transition-all duration-200"
-              >
-                {/* 标签切换 */}
-                <div className="flex items-center border-b border-border bg-surface-secondary flex-shrink-0">
-                  <button
-                    onClick={() => setBottomPanel("terminal")}
-                    className={`flex items-center gap-1 px-3 py-1 text-xs transition-colors ${
-                      bottomPanel === "terminal"
-                        ? "bg-surface text-accent border-b-2 border-b-accent"
-                        : "text-text-secondary hover:bg-surface-hover"
-                    }`}
-                  >
-                    <FiTerminal className="w-3 h-3" />
-                    终端
-                  </button>
-                  <button
-                    onClick={() => setBottomPanel("problems")}
-                    className={`flex items-center gap-1 px-3 py-1 text-xs transition-colors ${
-                      bottomPanel === "problems"
-                        ? "bg-surface text-accent border-b-2 border-b-accent"
-                        : "text-text-secondary hover:bg-surface-hover"
-                    }`}
-                  >
-                    <FiAlertCircle className="w-3 h-3" />
-                    问题
-                    {diagnostics.length > 0 && (
-                      <span className="ml-1 px-1 py-0.5 text-[10px] bg-error/20 text-error rounded">
-                        {diagnostics.length}
-                      </span>
-                    )}
-                  </button>
-                </div>
-                {/* 面板内容 */}
-                <div className="flex-1 overflow-hidden">
-                  {bottomPanel === "terminal" ? (
-                    <Terminal onClose={() => setBottomPanel(null)} />
-                  ) : (
-                    <ProblemsPanel
-                      diagnostics={diagnostics}
-                      onJumpTo={handleJumpTo}
-                      onClose={() => setBottomPanel(null)}
-                    />
-                  )}
-                </div>
-              </div>
-            </>
-          )}
-        </div>
+        )}
 
         {/* 右侧面板（仪表盘模式下隐藏） */}
         {!dashboardVisible && !rightPanelCollapsed && (
           <>
-            {/* 拖拽分隔条 */}
+            {/* 拖拽分隔条（纯交互模式下隐藏，右侧面板全宽） */}
+            {!focusMode && (
+              <div
+                className="w-1.5 cursor-col-resize bg-transparent hover:bg-accent/30 transition-colors flex-shrink-0"
+                onMouseDown={(e) => handleMouseDown("chatPanel", e)}
+              />
+            )}
             <div
-              className="w-1.5 cursor-col-resize bg-transparent hover:bg-accent/30 transition-colors flex-shrink-0"
-              onMouseDown={(e) => handleMouseDown("chatPanel", e)}
-            />
-            <div
-              style={{ width: chatPanelWidth }}
-              className="flex-shrink-0 border-l border-border bg-surface-secondary overflow-hidden flex flex-col transition-all duration-200"
+              style={focusMode ? undefined : { width: chatPanelWidth }}
+              className={`${
+                focusMode
+                  ? "flex-1 overflow-hidden flex flex-col"
+                  : "flex-shrink-0 border-l border-border bg-surface-secondary overflow-hidden flex flex-col transition-all duration-200"
+              }`}
             >
               {renderRightPanel()}
             </div>

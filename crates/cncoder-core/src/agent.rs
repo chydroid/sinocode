@@ -778,6 +778,15 @@ pub struct AgentLoopConfig {
     /// 是否启用自动审批（低风险操作）
     pub auto_approve_low_risk: bool,
 
+    /// 权限模式：strict(严格) / recommended(推荐) / relaxed(宽松) / full(全权)
+    ///
+    /// - strict: 大多数操作需要授权（High 及以上风险均需审批）
+    /// - recommended: 敏感操作需要授权（Dangerous 需审批，等同 auto_approve_low_risk=true）
+    /// - relaxed: 只有危险操作才需要授权（仅 Dangerous 需审批）
+    /// - full: 除删除项目目录和修改沙箱外文件，其它均无须授权
+    #[serde(default)]
+    pub permission_mode: String,
+
     /// 是否启用 Plan Mode（只读探索，不修改文件）
     pub plan_mode: bool,
 
@@ -878,6 +887,7 @@ impl Default for AgentLoopConfig {
             inference_timeout_secs: 120,
             compaction_threshold: 150_000,
             auto_approve_low_risk: true,
+            permission_mode: "recommended".to_string(),
             plan_mode: false,
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
@@ -3759,15 +3769,39 @@ tool_call_count: self.state.tool_call_count,
                 let max_risk_level = approval_tool_calls.iter().fold(RiskLevel::Low, |acc, tc| {
                     let level = self.executor.registry().get(&tc.function.name)
                         .map(|t| t.risk_level)
-                        // MCP 工具及未注册工具默认 Medium 风险（开发测试阶段放宽）
+                        // MCP 工具及未注册工具默认 Medium 风险
                         .unwrap_or(RiskLevel::Medium);
                     std::cmp::max(acc, level)
                 });
 
-                // 开发测试阶段放宽权限：仅 Dangerous 级别或显式禁用自动审批时才需要用户审批
-                let needs_user_approval = has_dangerous
-                    || !self.config.auto_approve_low_risk
-                    || max_risk_level >= RiskLevel::Dangerous;
+                // 根据权限模式决定审批阈值
+                // - strict: High 及以上风险均需审批（大多数操作需要授权）
+                // - recommended: Dangerous 需审批（敏感操作需要授权）
+                // - relaxed: 仅 Dangerous 且 has_dangerous 时需审批
+                // - full: 全部自动通过（除删除项目目录和修改沙箱外文件）
+                let mode = self.config.permission_mode.as_str();
+                let needs_user_approval = match mode {
+                    "strict" => {
+                        // 严格模式：High 及以上风险需要审批
+                        has_dangerous
+                            || !self.config.auto_approve_low_risk
+                            || max_risk_level >= RiskLevel::High
+                    }
+                    "relaxed" => {
+                        // 宽松模式：仅 Dangerous 需要审批
+                        has_dangerous && max_risk_level >= RiskLevel::Dangerous
+                    }
+                    "full" => {
+                        // 全权模式：全部自动通过
+                        false
+                    }
+                    _ => {
+                        // recommended（默认）：Dangerous 需要审批
+                        has_dangerous
+                            || !self.config.auto_approve_low_risk
+                            || max_risk_level >= RiskLevel::Dangerous
+                    }
+                };
 
                 if needs_user_approval {
                     // 收集所有需要审批的工具信息，一起展示给用户
