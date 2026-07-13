@@ -1014,6 +1014,20 @@ impl ReplSession {
                 AgentStreamEvent::Warning(msg) => {
                     println!("\n[AgentLoop] 警告: {}", msg);
                 }
+                AgentStreamEvent::PermissionRequired { tools } => {
+                    println!("\n━━━ 权限请求 ━━━");
+                    for (name, reason, args) in &tools {
+                        println!("工具: {}", name);
+                        println!("原因: {}", reason);
+                        let args_value: serde_json::Value = serde_json::from_str(args).unwrap_or(serde_json::Value::Null);
+                        if let Some(cmd) = args_value.get("command").and_then(|v| v.as_str()) {
+                            diff_preview::print_diff_preview(
+                                &diff_preview::render_command_preview(cmd)
+                            );
+                        }
+                    }
+                    println!("━━━━━━━━━━━━━━━");
+                }
                 AgentStreamEvent::PlanGenerated { plan_path, content } => {
                     println!("\n📋 计划已生成: {}", plan_path);
                     println!("{}", truncate_str(&content, 500));
@@ -2582,6 +2596,8 @@ fn create_executor(
         tool_timeouts: Default::default(),
         permission_rules: load_permission_rules_with_settings(Path::new(project_dir)),
         protected_files: Default::default(),
+        runtime_overrides: Default::default(),
+        current_tool_name: Default::default(),
     };
     Arc::new(ToolExecutor::new(registry, context))
 }

@@ -534,7 +534,10 @@ impl AppState {
                 Some(config.general.allowed_commands.clone())
             },
             tool_timeouts: Default::default(),
-            permission_rules: Default::default(),            protected_files: Default::default(),        };
+            permission_rules: Default::default(),            protected_files: Default::default(),
+            runtime_overrides: Default::default(),
+            current_tool_name: Default::default(),
+        };
 
         // 创建共享的 MCP 客户端列表（与 ToolExecutor/AgentLoop 共用同一 Arc）
         let mcp_clients: cncoder_tools::mcp::SharedMcpClients = Arc::new(Mutex::new(Vec::new()));
@@ -1219,6 +1222,24 @@ async fn send_message(
         }
     }
 
+    // 加载已有对话历史到 Agent（解决"上下文没有记忆"问题）
+    // 每次 send_message 创建新 AgentLoop，必须将 current_messages 传入
+    // 排除最后一条用户消息（run() 会推入展开后的用户消息，含 @ 引用和模式提示）
+    {
+        let msgs = state.current_messages.read().await;
+        let history: Vec<ModelChatMessage> = if msgs.is_empty() {
+            Vec::new()
+        } else if msgs.last().is_some_and(|m| m.role == "user") {
+            msgs[..msgs.len() - 1].to_vec()
+        } else {
+            msgs.clone()
+        };
+        if !history.is_empty() {
+            tracing::info!("加载 {} 条历史消息到 Agent", history.len());
+            agent.set_messages(history);
+        }
+    }
+
     // 订阅事件流
     let event_rx = agent.subscribe();
 
@@ -1430,6 +1451,17 @@ async fn send_message(
                                                 "tools": tools.iter().map(|(name, risk, args)| serde_json::json!({
                                                     "tool_name": name,
                                                     "risk_level": risk,
+                                                    "args": args,
+                                                })).collect::<Vec<_>>(),
+                                            }),
+                                        },
+                                        AgentStreamEvent::PermissionRequired { tools } => AgentEventData {
+                                            session_id: session_id.clone(),
+                                            event_type: "permission_required".to_string(),
+                                            data: serde_json::json!({
+                                                "tools": tools.iter().map(|(name, reason, args)| serde_json::json!({
+                                                    "tool_name": name,
+                                                    "reason": reason,
                                                     "args": args,
                                                 })).collect::<Vec<_>>(),
                                             }),
@@ -1648,24 +1680,25 @@ async fn send_message(
         // 处理 Agent 运行结果
         let now = chrono::Utc::now();
         match result {
-            Ok(output) => {
-                // 将最终输出添加到消息历史
-                let mut msgs = current_messages.write().await;
-                match output {
-                    AgentOutput::Text(text) => {
-                        msgs.push(ModelChatMessage::assistant(&text));
+            Ok((output, agent_messages)) => {
+                // 用 Agent 返回的完整消息历史替换 current_messages
+                // 这解决了"上下文没有记忆"问题：agent_messages 包含完整的对话历史
+                // （之前的历史 + 本次用户消息 + 工具调用 + 工具结果 + 最终回复）
+                // 过滤 system 角色消息（系统提示词每次由 step_build_prompt 重新生成，
+                // 避免加载会话时显示系统提示词）
+                {
+                    let mut msgs = current_messages.write().await;
+                    msgs.clear();
+                    for m in agent_messages {
+                        if m.role != "system" {
+                            msgs.push(m);
+                        }
                     }
-                    AgentOutput::Error(err) => {
+                    // Error 输出时 agent 未将错误消息推入 self.messages，需手动追加
+                    if let AgentOutput::Error(err) = &output {
                         msgs.push(ModelChatMessage::assistant(format!("[错误] {}", err)));
                     }
-                    AgentOutput::ToolCalls(_) => {
-                        // 工具调用结果已在 AgentLoop 内部处理
-                    }
-                    AgentOutput::ToolResult { .. } => {
-                        // 工具结果已在 AgentLoop 内部处理
-                    }
                 }
-                drop(msgs); // 释放写锁后再保存会话
 
                 // 保存会话到持久化存储
                 // 加载已有会话数据以保留 title/created_at/config 等字段
@@ -4362,6 +4395,16 @@ async fn get_session(
                             "tools": tools.iter().map(|(name, risk, args)| serde_json::json!({
                                 "tool_name": name,
                                 "risk_level": risk,
+                                "args": args,
+                            })).collect::<Vec<_>>(),
+                        })
+                    }
+                    AgentStreamEvent::PermissionRequired { tools } => {
+                        serde_json::json!({
+                            "type": "permission_required",
+                            "tools": tools.iter().map(|(name, reason, args)| serde_json::json!({
+                                "tool_name": name,
+                                "reason": reason,
                                 "args": args,
                             })).collect::<Vec<_>>(),
                         })

@@ -255,6 +255,140 @@ impl ToolExecutor {
         self.mcp_clients.as_ref()
     }
 
+    /// 预检查工具是否会因权限被拒绝（不实际执行工具）
+    ///
+    /// 在 `step_decide` 阶段调用，用于在实际执行前检测权限问题，
+    /// 从而可以弹出权限对话框让用户选择（拒绝/加入白名单/允许），
+    /// 而不是直接将权限错误反馈给模型导致任务失败。
+    ///
+    /// # 返回
+    /// - `None`: 工具可以执行（权限检查通过）
+    /// - `Some(reason)`: 工具会被拒绝，`reason` 是拒绝原因
+    pub fn check_permission(&self, tool_name: &str, args: &serde_json::Value) -> Option<String> {
+        // 用户已运行时授权的工具跳过所有检查
+        let is_user_approved = self
+            .context
+            .runtime_overrides
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(tool_name);
+        if is_user_approved {
+            return None;
+        }
+
+        let is_mcp_tool = tool_name.starts_with("mcp__");
+
+        // 1. Plan Mode 检查
+        if self.context.plan_mode {
+            if is_mcp_tool {
+                return Some(format!(
+                    "Plan Mode 下不允许执行 MCP 工具 '{}'（MCP 工具默认视为高风险）",
+                    tool_name
+                ));
+            }
+            if let Some(tool) = self.registry.get(tool_name) {
+                if tool.risk_level > RiskLevel::Low {
+                    return Some(format!(
+                        "Plan Mode 下不允许执行 '{}'（风险等级: {:?}）",
+                        tool_name, tool.risk_level
+                    ));
+                }
+            }
+        }
+
+        // 2. 权限规则检查（非 MCP 工具）
+        if !is_mcp_tool {
+            let decision = self
+                .permission_rules
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .check(tool_name, args);
+            match decision {
+                crate::types::PermissionDecision::Deny => {
+                    return Some(format!("工具 '{}' 被权限规则拒绝", tool_name));
+                }
+                crate::types::PermissionDecision::Ask => {
+                    return Some(format!(
+                        "工具 '{}' 需要审批（权限规则要求确认）",
+                        tool_name
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        // 3. 路径安全检查（对带 file_path 参数的文件操作工具）
+        // 预检查路径是否在工作目录内、是否为受保护文件
+        if let Some(file_path) = args
+            .get("file_path")
+            .or_else(|| args.get("path"))
+            .and_then(|v| v.as_str())
+        {
+            if let Some(reason) = self.check_path_permission(file_path) {
+                return Some(reason);
+            }
+        }
+
+        None
+    }
+
+    /// 检查文件路径是否会触发权限拒绝
+    ///
+    /// 模拟 `resolve_path` 的核心检查逻辑，但不实际解析路径。
+    fn check_path_permission(&self, file_path: &str) -> Option<String> {
+        let path = Path::new(file_path);
+        let working_dir = PathBuf::from(&self.context.working_dir);
+
+        // 绝对路径检查：必须在工作目录内
+        if path.is_absolute() {
+            let normalized_working = normalize_path(&working_dir);
+            let normalized_path = normalize_path(path);
+            if !normalized_path.starts_with(&normalized_working) {
+                return Some(format!(
+                    "绝对路径不在项目根目录内: {}（项目根目录: {}）",
+                    file_path,
+                    working_dir.display()
+                ));
+            }
+        }
+
+        // 路径遍历检查
+        if path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Some(format!("路径遍历不允许: {}", file_path));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let path_str = path.to_string_lossy();
+            if path_str.contains("..\\") || path_str.contains("\\..") {
+                return Some(format!("路径遍历不允许: {}", file_path));
+            }
+        }
+
+        // 受保护文件检查
+        let full_path = normalize_path(&working_dir.join(path));
+        let root_normalized = normalize_path(&working_dir);
+        let relative_to_root = full_path
+            .strip_prefix(&root_normalized)
+            .unwrap_or(&full_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for protected in &self.context.protected_files {
+            let protected_normalized = protected.replace('\\', "/");
+            let protected_trimmed = protected_normalized.trim_end_matches('/');
+            if relative_to_root == protected_trimmed
+                || relative_to_root.starts_with(&format!("{}/", protected_trimmed))
+            {
+                return Some(format!("访问受保护文件被拒绝: {}", file_path));
+            }
+        }
+
+        None
+    }
+
     /// 执行工具
     ///
     /// # 参数
@@ -277,6 +411,16 @@ impl ToolExecutor {
     ) -> ToolResult<ToolExecutionResult> {
         let start = Instant::now();
 
+        // 设置当前正在执行的工具名（供 resolve_path 等内部函数检查授权）
+        {
+            let mut ct = self
+                .context
+                .current_tool_name
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *ct = Some(tool_name.to_string());
+        }
+
         // 0. Doom Loop 检测（借鉴 MiMo-Code/OpenCode）
         // 当相同工具以相同参数重复调用达到阈值时，拒绝执行，防止死循环
         if let Some(count) = self.check_doom_loop(tool_name, args).await {
@@ -291,11 +435,21 @@ impl ToolExecutor {
             )));
         }
 
+        // 0.5. 运行时用户授权检查：用户在权限对话框中选择"允许"或"加入白名单"后，
+        // 该工具名被加入 runtime_overrides 集合，跳过 Plan Mode、权限规则等检查
+        let is_user_approved = self
+            .context
+            .runtime_overrides
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(tool_name);
+
         // 1. 查找工具（MCP 工具不在 registry 中，但 mcp__ 前缀的工具名需要特殊处理）
         let is_mcp_tool = tool_name.starts_with("mcp__");
 
         // 2. Plan Mode 检查：对所有工具生效（包括 MCP 工具）
-        if self.context.plan_mode {
+        // 用户已运行时授权的工具跳过此检查
+        if !is_user_approved && self.context.plan_mode {
             // MCP 工具默认视为高风险（可能产生副作用）
             if is_mcp_tool {
                 return Err(ToolError::PermissionDenied(format!(
@@ -340,11 +494,16 @@ impl ToolExecutor {
                 .ok_or_else(|| ToolError::ToolNotFound(tool_name.to_string()))?;
 
             // 3.1 权限规则检查（对标 Claude Code 的 allow/deny/ask 系统）
-            let decision = self
-                .permission_rules
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .check(tool_name, args);
+            // 用户已运行时授权的工具跳过此检查
+            let decision = if is_user_approved {
+                crate::types::PermissionDecision::Allow
+            } else {
+                self
+                    .permission_rules
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .check(tool_name, args)
+            };
             match decision {
                 crate::types::PermissionDecision::Deny => {
                     return Err(ToolError::PermissionDenied(format!(
@@ -1904,15 +2063,58 @@ fn normalize_path(path: &Path) -> PathBuf {
 
 /// 解析文件路径，将相对路径解析为基于工作目录的绝对路径，
 /// 并验证路径不会逃逸出工作目录（防止路径遍历攻击）
+///
+/// 对于绝对路径：如果路径在 working_dir 内，自动转为相对路径处理；
+/// 如果在 working_dir 外，拒绝访问。
 fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
-    let path = Path::new(file_path);
+    // 运行时用户授权覆盖：仅当"当前正在执行的工具"被用户明确授权时，
+    // 才跳过路径安全检查。避免集合非空时全局绕过的安全隐患。
+    let current_tool = context
+        .current_tool_name
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let is_current_tool_approved = current_tool
+        .as_ref()
+        .map(|name| {
+            context
+                .runtime_overrides
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(name)
+        })
+        .unwrap_or(false);
+    if is_current_tool_approved {
+        let path = Path::new(file_path);
+        let working_dir = PathBuf::from(&context.working_dir);
+        if path.is_absolute() {
+            return Ok(normalize_path(path));
+        }
+        return Ok(normalize_path(&working_dir.join(path)));
+    }
 
-    // 拒绝绝对路径
+    let path = Path::new(file_path);
+    let working_dir = PathBuf::from(&context.working_dir);
+
+    // 处理绝对路径：如果在 working_dir 内，转为相对路径；否则拒绝
     if path.is_absolute() {
-        return Err(ToolError::PermissionDenied(format!(
-            "不允许使用绝对路径: {}",
-            file_path
-        )));
+        let normalized_working = normalize_path(&working_dir);
+        let normalized_path = normalize_path(path);
+        if normalized_path.starts_with(&normalized_working) {
+            // 绝对路径在项目根目录内，转为相对路径继续处理
+            let relative = normalized_path
+                .strip_prefix(&normalized_working)
+                .map_err(|e| ToolError::PermissionDenied(format!("路径转换失败: {}", e)))?;
+            // 用相对路径继续后续校验
+            let relative_str = relative.to_string_lossy().to_string();
+            return resolve_path(&relative_str, context);
+        } else {
+            return Err(ToolError::PermissionDenied(format!(
+                "绝对路径不在项目根目录内: {}（项目根目录: {}）",
+                file_path,
+                working_dir.display()
+            )));
+        }
     }
 
     // 拒绝路径遍历（.. 作为路径组件，而非文件名中的子串）
@@ -1933,17 +2135,9 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
                 file_path
             )));
         }
-        // 检查 Windows 绝对路径（C:\, D:\ 等）
-        let bytes = path_str.as_bytes();
-        if bytes.len() >= 2 && bytes[1] == b':' {
-            return Err(ToolError::PermissionDenied(format!(
-                "绝对路径不允许: {}",
-                file_path
-            )));
-        }
+        // 注：绝对路径已在上方处理，这里不再需要检查 C:\ D:\ 等
     }
 
-    let working_dir = PathBuf::from(&context.working_dir);
     let full_path = normalize_path(&working_dir.join(path));
     let root_normalized = normalize_path(&working_dir);
 
@@ -8380,7 +8574,7 @@ async fn execute_list_edit_transactions(
         .as_ref()
         .ok_or_else(|| ToolError::ExecutionFailed {
             tool: "list_edit_transactions".to_string(),
-            message: "编辑事务回调未配置".to_string(),
+            message: "编辑事务功能在当前环境中不可用。请使用 list_files 查看项目文件，或使用 git_status 查看变更状态。".to_string(),
         })?;
 
     let active_only = get_optional_bool_arg(args, "active_only").unwrap_or(false);
@@ -9689,7 +9883,10 @@ mod tests {
             output_callback: None,
             allowed_commands: None,
             tool_timeouts: Default::default(),
-            permission_rules: Default::default(),            protected_files: Default::default(),        }
+            permission_rules: Default::default(),            protected_files: Default::default(),
+            runtime_overrides: Default::default(),
+            current_tool_name: Default::default(),
+        }
     }
 
     #[tokio::test]

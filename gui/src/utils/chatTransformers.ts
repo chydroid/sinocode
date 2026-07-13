@@ -22,6 +22,10 @@ export type ChatDisplayItem =
       type: "approval";
       tools: Array<{ tool_name: string; risk_level: string; args: string }>;
     }
+  | {
+      type: "permission";
+      tools: Array<{ tool_name: string; reason: string; args: string }>;
+    }
   | { type: "system"; content: string }
   | { type: "error"; content: string }
   | { type: "warning"; content: string };
@@ -114,6 +118,16 @@ export function rebuildDisplayItemsFromEvents(
           currentAssistantMessage = null;
         }
         items.push({ type: "approval", tools: event.tools || [] });
+        break;
+      case "permission_required":
+        if (currentAssistantMessage) {
+          items.push(currentAssistantMessage);
+          currentAssistantMessage = null;
+        }
+        items.push({
+          type: "permission",
+          tools: (event.tools as unknown as Array<{ tool_name: string; reason: string; args: string }>) || [],
+        });
         break;
       case "error":
         if (currentAssistantMessage) {

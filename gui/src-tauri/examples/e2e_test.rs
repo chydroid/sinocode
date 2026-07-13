@@ -318,6 +318,8 @@ async fn main() {
         tool_timeouts: Default::default(),
         permission_rules: Default::default(),
         protected_files: Default::default(),
+        runtime_overrides: Default::default(),
+        current_tool_name: Default::default(),
     };
     let executor = Arc::new(ToolExecutor::new(registry, tool_context));
 
@@ -449,9 +451,10 @@ async fn main() {
     println!("  有错误: {}", has_error);
     println!("  有 Done 事件: {}", has_done);
 
-    if let Ok(Ok(output)) = &result {
+    if let Ok(Ok((output, _messages))) = &result {
         println!("  Agent 返回: {:?}", output);
         // 检查是否是 AgentOutput::Error 变体（agent.run 返回 Ok 但内部是错误输出）
+        // run() 返回 (AgentOutput, Vec<ChatMessage>)，这里只检查 output
         match output {
             cncoder_core::agent::AgentOutput::Error(msg) => {
                 println!("\n[失败] Agent 返回了错误输出: {}", msg);

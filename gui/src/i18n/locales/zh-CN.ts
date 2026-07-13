@@ -53,10 +53,13 @@ const zhCN = {
 
   // 审批
   "chat.approval.title": "需要审批的操作：",
-  "chat.approval.approve": "批准",
+  "chat.approval.approve": "允许",
+  "chat.approval.whitelist": "加入白名单",
   "chat.approval.reject": "拒绝",
   "chat.approval.not_running": "Agent 未运行，无法审批",
   "chat.approval.not_running_reject": "Agent 未运行，无法拒绝",
+  "chat.permission.title": "权限请求：",
+  "chat.permission.reason": "拒绝原因",
 
   // 会话管理
   "chat.session.close_running": "Agent 运行中，无法关闭此会话",

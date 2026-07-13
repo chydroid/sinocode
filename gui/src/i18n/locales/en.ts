@@ -55,10 +55,13 @@ const en: TranslationDict = {
 
   // Approval
   "chat.approval.title": "Operations requiring approval:",
-  "chat.approval.approve": "Approve",
+  "chat.approval.approve": "Allow",
+  "chat.approval.whitelist": "Whitelist",
   "chat.approval.reject": "Reject",
   "chat.approval.not_running": "Agent not running, cannot approve",
   "chat.approval.not_running_reject": "Agent not running, cannot reject",
+  "chat.permission.title": "Permission Request:",
+  "chat.permission.reason": "Denial Reason",
 
   // Session management
   "chat.session.close_running": "Agent is running, cannot close this session",

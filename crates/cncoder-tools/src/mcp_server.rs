@@ -61,6 +61,8 @@ impl Default for McpServerRunConfig {
                 tool_timeouts: Default::default(),
                 permission_rules: Default::default(),
                 protected_files: Default::default(),
+                runtime_overrides: Default::default(),
+                current_tool_name: Default::default(),
             },
         }
     }

@@ -583,7 +583,7 @@ api_key_env = "OPENAI_API_KEY"
 # 最大迭代次数（工具调用循环）
 max_iterations = 50
 # 推理超时时间（秒）
-inference_timeout_secs = 120
+inference_timeout_secs = 300
 # 上下文压缩阈值（Token 数，超过此值触发压缩）
 compaction_threshold = 150000
 # 计划模式（true: 先规划再执行，false: 直接执行）
@@ -985,7 +985,7 @@ mod tests {
         let config = CnCoderConfig::default();
 
         assert_eq!(config.agent.max_iterations, 50);
-        assert_eq!(config.agent.inference_timeout_secs, 120);
+        assert_eq!(config.agent.inference_timeout_secs, 300);
         assert_eq!(config.agent.compaction_threshold, 150_000);
         assert!(config.agent.auto_approve_low_risk);
         assert!(!config.agent.plan_mode);

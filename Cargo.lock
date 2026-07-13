@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-gui"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "chrono",
  "cncoder-codegraph",

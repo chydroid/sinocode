@@ -55,6 +55,7 @@ use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::mcp::McpClient;
 use cncoder_tools::partition::infer_dependencies;
 use cncoder_tools::types::{PermissionPolicy, RiskLevel, ToolExecutionResult};
+use cncoder_tools::error::ToolError;
 use cncoder_plugins::hooks::{HookContext, HookEvent, HookManager};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -565,6 +566,15 @@ pub enum AgentStreamEvent {
         tools: Vec<(String, String, String)>,
     },
 
+    /// 权限请求（执行器层面的权限拒绝，需要用户选择：拒绝/加入白名单/允许）
+    ///
+    /// 当工具因权限规则、路径安全、受保护文件等原因被拒绝时触发，
+    /// 用户可在对话框中选择允许（本次）、加入白名单（永久）或拒绝。
+    PermissionRequired {
+        /// 需要权限审批的工具列表（工具名, 拒绝原因, 参数）
+        tools: Vec<(String, String, String)>,
+    },
+
     /// 计划已生成（Plan Mode）
     PlanGenerated {
         /// 计划文件路径
@@ -972,6 +982,11 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub max_iterations_nudge_injected: bool,
 
+    /// 任务意图续写次数计数器（限制 autoContinueInvalidOutput 的重试次数）
+    /// 借鉴 MiMo-Code 的 INVALID_OUTPUT_CONTINUATION_LIMIT
+    #[serde(default)]
+    pub invalid_output_continuation_count: usize,
+
     /// 断路器（运行时状态，不参与序列化）
     #[serde(default, skip)]
     pub circuit_breaker: CircuitBreaker,
@@ -1086,6 +1101,7 @@ impl Default for AgentLoopState {
             loop_detection_count: 0,
             consecutive_timeouts: 0,
             max_iterations_nudge_injected: false,
+            invalid_output_continuation_count: 0,
             circuit_breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
             hook_manager: None,
             total_input_tokens: 0,
@@ -1215,6 +1231,13 @@ pub struct AgentLoop {
     /// 被拒绝的工具调用 ID 集合（审批通过后，记录被拒绝的工具 ID）
     pending_rejected_ids: HashSet<String>,
 
+    /// 执行器层面权限被拒的工具调用及原因（step_execute 中捕获的 PermissionDenied）
+    ///
+    /// 当工具在执行阶段返回 PermissionDenied 错误时，不直接反馈给模型，
+    /// 而是保存到这里并触发 PermissionRequired 事件，让用户选择
+    /// （拒绝/加入白名单/允许），用户选择后继续执行。
+    pending_permission_denied: Vec<(ToolCall, String)>,
+
     /// 审批请求发送端（外部可通过此 channel 发送审批结果）
     approval_tx: Option<mpsc::Sender<ApprovalDecision>>,
 
@@ -1330,6 +1353,7 @@ impl AgentLoop {
                 loop_detection_count: 0,
                 consecutive_timeouts: 0,
                 max_iterations_nudge_injected: false,
+            invalid_output_continuation_count: 0,
                 circuit_breaker: CircuitBreaker::new(
                     config.circuit_breaker_config.clone().unwrap_or_default()
                 ),
@@ -1361,6 +1385,7 @@ impl AgentLoop {
             memory: None,
             pending_tool_calls: Vec::new(),
             pending_rejected_ids: HashSet::new(),
+            pending_permission_denied: Vec::new(),
             approval_tx: Some(approval_tx),
             approval_rx: Some(approval_rx),
             project_root: PathBuf::from("."),
@@ -1404,6 +1429,7 @@ impl AgentLoop {
             loop_detection_count: self.state.loop_detection_count,
             consecutive_timeouts: self.state.consecutive_timeouts,
             max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
+            invalid_output_continuation_count: self.state.invalid_output_continuation_count,
             // circuit_breaker 不参与序列化，这里用默认值（序列化时会被 skip）
             circuit_breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
             hook_manager: None,
@@ -1436,6 +1462,7 @@ impl AgentLoop {
             loop_detection_count: saved.loop_detection_count,
             consecutive_timeouts: saved.consecutive_timeouts,
             max_iterations_nudge_injected: saved.max_iterations_nudge_injected,
+            invalid_output_continuation_count: saved.invalid_output_continuation_count,
             circuit_breaker,
             hook_manager,
             total_input_tokens: saved.total_input_tokens,
@@ -2999,7 +3026,7 @@ impl AgentLoop {
     ///
     /// # 返回
     /// Agent 的最终输出
-    pub async fn run(mut self, user_message: String) -> CoreResult<AgentOutput> {
+    pub async fn run(mut self, user_message: String) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
         info!("Agent Loop 开始运行，用户消息: {:?}", user_message);
 
         // 重置停止提醒标志（每次新对话轮次允许再次注入）
@@ -3157,7 +3184,7 @@ impl AgentLoop {
                             output: output.clone(),
                         })
                         .await;
-                    return Ok(output);
+                    return Ok((output, self.messages));
                 }
 
                 AgentState::Error => {
@@ -3183,7 +3210,7 @@ impl AgentLoop {
                         .event_tx
                         .send(AgentStreamEvent::Error(err_msg.clone()))
                         .await;
-                    return Ok(AgentOutput::Error(err_msg));
+                    return Ok((AgentOutput::Error(err_msg), self.messages));
                 }
 
                 AgentState::Idle => {
@@ -3195,22 +3222,44 @@ impl AgentLoop {
 
                 AgentState::WaitingApproval => {
                     // 等待审批状态：阻塞等待外部审批信号
+                    // 同时处理风险等级审批和执行器权限拒绝两种场景
                     if let Some(ref mut approval_rx) = self.approval_rx {
                         match approval_rx.recv().await {
                             Some(ApprovalDecision::Approved) => {
                                 info!("用户批准操作，进入执行状态");
+                                // 将待审批的工具添加到 runtime_overrides，
+                                // 使执行器跳过权限规则、路径校验等检查
+                                let overrides = self.executor.context().runtime_overrides.clone();
+                                {
+                                    let mut overrides_write = overrides
+                                        .write()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    for tc in &self.pending_tool_calls {
+                                        overrides_write.insert(tc.function.name.clone());
+                                    }
+                                }
+                                self.pending_permission_denied.clear();
                                 self.handle_event(AgentEvent::UserApproved).await?;
                             }
                             Some(ApprovalDecision::ApprovedAll) => {
-                                info!("用户批准本次及后续同类操作");
+                                info!("用户批准本次及后续同类操作（加入白名单）");
                                 // 启用自动审批低风险操作，后续不再弹出审批提示
                                 self.config.auto_approve_low_risk = true;
-                                // 将当前待审批的工具添加到信任列表
-                                for tc in &self.pending_tool_calls {
-                                    self.config.trusted_tools.insert(tc.function.name.clone());
+                                // 将当前待审批的工具添加到信任列表（持久化白名单）
+                                let overrides = self.executor.context().runtime_overrides.clone();
+                                {
+                                    let mut overrides_write = overrides
+                                        .write()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    for tc in &self.pending_tool_calls {
+                                        let tool_name = tc.function.name.clone();
+                                        self.config.trusted_tools.insert(tool_name.clone());
+                                        overrides_write.insert(tool_name);
+                                    }
                                 }
                                 // 持久化信任列表
                                 self.save_trusted_tools().await;
+                                self.pending_permission_denied.clear();
                                 self.handle_event(AgentEvent::UserApproved).await?;
                             }
                             Some(ApprovalDecision::Rejected { reason }) => {
@@ -3223,6 +3272,7 @@ impl AgentLoop {
                                     .map(|tc| tc.id.clone())
                                     .collect();
                                 self.pending_tool_calls.clear();
+                                self.pending_permission_denied.clear();
                                 // 不再返回 Error 终止循环，而是继续执行步骤
                                 // step_execute 会为被拒绝的工具添加反馈消息
                                 self.handle_event(AgentEvent::UserRejected).await?;
@@ -3236,6 +3286,7 @@ impl AgentLoop {
                                     .map(|tc| tc.id.clone())
                                     .collect();
                                 self.pending_tool_calls.clear();
+                                self.pending_permission_denied.clear();
                                 self.handle_event(AgentEvent::UserRejected).await?;
                             }
                         }
@@ -3248,6 +3299,7 @@ impl AgentLoop {
                             .map(|tc| tc.id.clone())
                             .collect();
                         self.pending_tool_calls.clear();
+                        self.pending_permission_denied.clear();
                         self.handle_event(AgentEvent::UserRejected).await?;
                     }
                 }
@@ -3660,6 +3712,7 @@ impl AgentLoop {
                             loop_detection_count: self.state.loop_detection_count,
                             consecutive_timeouts: self.state.consecutive_timeouts,
                             max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
+            invalid_output_continuation_count: self.state.invalid_output_continuation_count,
                             circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                             hook_manager: self.state.hook_manager.clone(),
 total_input_tokens: self.state.total_input_tokens,
@@ -3780,6 +3833,7 @@ tool_call_count: self.state.tool_call_count,
                         loop_detection_count: self.state.loop_detection_count,
                         consecutive_timeouts: self.state.consecutive_timeouts,
                         max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
+            invalid_output_continuation_count: self.state.invalid_output_continuation_count,
                         circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                         hook_manager: self.state.hook_manager.clone(),
 total_input_tokens: self.state.total_input_tokens,
@@ -3825,6 +3879,7 @@ tool_call_count: self.state.tool_call_count,
                     loop_detection_count: self.state.loop_detection_count,
                     consecutive_timeouts: self.state.consecutive_timeouts,
                     max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
+            invalid_output_continuation_count: self.state.invalid_output_continuation_count,
                     circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                     hook_manager: self.state.hook_manager.clone(),
 total_input_tokens: self.state.total_input_tokens,
@@ -3860,6 +3915,7 @@ tool_call_count: self.state.tool_call_count,
                         loop_detection_count: self.state.loop_detection_count,
                         consecutive_timeouts: self.state.consecutive_timeouts,
                         max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
+            invalid_output_continuation_count: self.state.invalid_output_continuation_count,
                         circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                         hook_manager: self.state.hook_manager.clone(),
 total_input_tokens: self.state.total_input_tokens,
@@ -4136,6 +4192,50 @@ tool_call_count: self.state.tool_call_count,
                 // 低风险且启用自动批准，直接进入执行
             }
 
+            // ── 执行器层面权限预检查 ──
+            // 对所有即将执行的工具调用运行 executor.check_permission()，
+            // 检测权限规则、Plan Mode、路径安全、受保护文件等拒绝条件。
+            // 如果检测到拒绝，弹出权限对话框（拒绝/加入白名单/允许），
+            // 而不是直接执行后把权限错误反馈给模型导致任务失败。
+            let mut permission_denied_tools: Vec<(ToolCall, String)> = Vec::new();
+            for tc in &tool_calls {
+                // 跳过已被权限策略 Deny 标记的工具（已在上方处理）
+                if self.pending_rejected_ids.contains(&tc.id) {
+                    continue;
+                }
+                let args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("工具参数 JSON 解析失败: {} (原始: {})", e, tc.function.arguments);
+                        serde_json::json!({})
+                    });
+                if let Some(reason) = self.executor.check_permission(&tc.function.name, &args) {
+                    permission_denied_tools.push((tc.clone(), reason));
+                }
+            }
+
+            if !permission_denied_tools.is_empty() {
+                let permission_infos: Vec<(String, String, String)> = permission_denied_tools
+                    .iter()
+                    .map(|(tc, reason)| {
+                        (tc.function.name.clone(), reason.clone(), tc.function.arguments.clone())
+                    })
+                    .collect();
+
+                // 保存需要权限审批的工具调用（WaitingApproval 处理时使用）
+                self.pending_tool_calls = permission_denied_tools.iter().map(|(tc, _)| tc.clone()).collect();
+                self.pending_permission_denied = permission_denied_tools;
+
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::PermissionRequired {
+                        tools: permission_infos,
+                    })
+                    .await;
+
+                self.transition_to(AgentState::WaitingApproval, None);
+                return Ok(());
+            }
+
             // 不需要审批或已自动批准，进入执行
             self.handle_event(AgentEvent::ToolCallRequested).await?;
         } else {
@@ -4204,32 +4304,40 @@ tool_call_count: self.state.tool_call_count,
                 );
             }
 
-            // 首轮纯文本检测（借鉴 MiMo-Code 的 autoContinueInvalidOutput）
+            // 任务意图检测（借鉴 MiMo-Code 的 autoContinueInvalidOutput）
             //
-            // 当 iteration=0 且模型返回纯文本但内容看起来像要执行任务
+            // 当模型返回纯文本但内容看起来像要执行任务
             // （包含"让我"、"我需要"、"我将"等意图词但没有实际工具调用），
             // 注入提示让模型使用工具完成任务。
             //
+            // 限制重试次数为 3 次，避免无限循环。
             // 这防止了"模型说要做但没做"导致的任务卡住。
-            if self.state.iteration == 0
-                && self.config.max_iterations > 1
+            const INVALID_OUTPUT_CONTINUATION_LIMIT: usize = 3;
+            if self.config.max_iterations > 1
                 && Self::looks_like_task_intent(&content)
+                && self.state.invalid_output_continuation_count < INVALID_OUTPUT_CONTINUATION_LIMIT
                 && self.state.consecutive_timeouts < 3
             {
+                self.state.invalid_output_continuation_count += 1;
                 warn!(
-                    "首轮检测到任务意图但无工具调用，注入提示让模型使用工具（autoContinueInvalidOutput）"
+                    "检测到任务意图但无工具调用（第 {}/{} 次），注入提示让模型使用工具",
+                    self.state.invalid_output_continuation_count,
+                    INVALID_OUTPUT_CONTINUATION_LIMIT
                 );
                 let _ = self
                     .event_tx
-                    .send(AgentStreamEvent::Warning(
-                        "[自动续写] 检测到模型想执行任务但未调用工具，注入提示".to_string(),
-                    ))
+                    .send(AgentStreamEvent::Warning(format!(
+                        "[自动续写] 检测到模型想执行任务但未调用工具，注入提示（第 {}/{} 次）",
+                        self.state.invalid_output_continuation_count,
+                        INVALID_OUTPUT_CONTINUATION_LIMIT
+                    )))
                     .await;
                 // 注入 user 消息提示模型使用工具
                 let nudge = "你提到了要执行的操作，但没有实际调用工具。\
                              请直接使用可用的工具来完成任务，而不是只描述你要做什么。\
                              例如，如果要查看目录结构，请调用 list_files 工具；\
-                             如果要创建文件，请调用 write_file 工具。";
+                             如果要创建文件，请调用 write_file 工具。\
+                             注意：write_file 工具请使用相对路径（相对于项目根目录），不要使用绝对路径。";
                 self.messages.push(ChatMessage::user(nudge));
                 // 回到 BuildingPrompt 继续循环，而不是进入 Responding
                 self.transition_to(AgentState::BuildingPrompt, None);
@@ -4395,6 +4503,27 @@ tool_call_count: self.state.tool_call_count,
             .find(|m| m.role == "assistant")
             .and_then(|m| m.tool_calls.clone())
             .unwrap_or_default();
+
+        // 过滤掉已有 tool_result 的工具调用（权限审批恢复时避免重复执行）
+        //
+        // 当 step_execute 因 PermissionDenied 暂停并进入 WaitingApproval 后，
+        // 用户批准权限 → 状态回到 Executing → step_execute 再次被调用。
+        // 此时最后一条 assistant 消息中仍包含所有原始 tool_calls，
+        // 但已执行成功的工具已有对应 tool_result 消息，不应重复执行。
+        let existing_tool_result_ids: HashSet<String> = self
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| m.tool_call_id.clone())
+            .collect();
+        let tool_calls: Vec<ToolCall> = if existing_tool_result_ids.is_empty() {
+            tool_calls
+        } else {
+            tool_calls
+                .into_iter()
+                .filter(|tc| !existing_tool_result_ids.contains(&tc.id))
+                .collect()
+        };
 
         if tool_calls.is_empty() {
             // 没有工具调用，直接完成
@@ -4649,6 +4778,24 @@ tool_call_count: self.state.tool_call_count,
                                 self.run_post_tool_use(&tool_name, args, &result_content).await;
                             }
                             Err(e) => {
+                                // 检查是否为权限拒绝错误
+                                // 如果是，保存到 pending_permission_denied 并稍后弹出权限对话框
+                                let is_permission_denied = matches!(
+                                    &e,
+                                    ToolError::PermissionDenied(_) | ToolError::RequiresApproval(_)
+                                );
+                                if is_permission_denied {
+                                    let reason = format!("{}", e);
+                                    warn!(
+                                        "工具 '{}' 权限被拒，将弹出权限对话框: {}",
+                                        tc.function.name, reason
+                                    );
+                                    self.pending_permission_denied
+                                        .push(((*tc).clone(), reason));
+                                    // 不推送 tool_result，等待用户决定后重新执行
+                                    continue;
+                                }
+
                                 self.state.circuit_breaker.record_failure();
 
                                 let err_msg = format!("{}", e);
@@ -4875,6 +5022,24 @@ tool_call_count: self.state.tool_call_count,
                         self.run_post_tool_use(&tool_name, &args, &result_content).await;
                     }
                     Err(e) => {
+                        // 检查是否为权限拒绝错误
+                        // 如果是，保存到 pending_permission_denied 并稍后弹出权限对话框
+                        let is_permission_denied = matches!(
+                            &e,
+                            ToolError::PermissionDenied(_) | ToolError::RequiresApproval(_)
+                        );
+                        if is_permission_denied {
+                            let reason = format!("{}", e);
+                            warn!(
+                                "工具 '{}' 权限被拒，将弹出权限对话框: {}",
+                                tool_name, reason
+                            );
+                            self.pending_permission_denied
+                                .push(((*tc).clone(), reason));
+                            // 不推送 tool_result，等待用户决定后重新执行
+                            continue;
+                        }
+
                         self.state.circuit_breaker.record_failure();
 
                         // 工具执行出错，添加结构化反馈帮助模型修正
@@ -4935,6 +5100,36 @@ tool_call_count: self.state.tool_call_count,
                 max: self.config.max_iterations,
             })
             .await;
+
+        // ── 权限拒绝检查 ──
+        // 如果在执行过程中有工具因权限被拒（未被 step_decide 预检查捕获的），
+        // 弹出权限对话框让用户选择（拒绝/加入白名单/允许），而非直接反馈错误给模型。
+        if !self.pending_permission_denied.is_empty() {
+            let permission_infos: Vec<(String, String, String)> = self
+                .pending_permission_denied
+                .iter()
+                .map(|(tc, reason)| {
+                    (tc.function.name.clone(), reason.clone(), tc.function.arguments.clone())
+                })
+                .collect();
+
+            // 保存需要权限审批的工具调用
+            self.pending_tool_calls = self
+                .pending_permission_denied
+                .iter()
+                .map(|(tc, _)| tc.clone())
+                .collect();
+
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::PermissionRequired {
+                    tools: permission_infos,
+                })
+                .await;
+
+            self.transition_to(AgentState::WaitingApproval, None);
+            return Ok(());
+        }
 
         // 工具执行完成，清理拒绝记录并回到 BuildingPrompt 继续循环
         self.pending_rejected_ids.clear();
@@ -6327,6 +6522,7 @@ tool_call_count: self.state.tool_call_count,
             loop_detection_count: 0,
             consecutive_timeouts: 0,
             max_iterations_nudge_injected: false,
+            invalid_output_continuation_count: 0,
             circuit_breaker,
             hook_manager: self.state.hook_manager.clone(),
 total_input_tokens: self.state.total_input_tokens,
@@ -6931,12 +7127,12 @@ mod tests {
         let result = handle.await.unwrap().unwrap();
         assert!(done);
 
-        // 验证输出
-        match result {
+        // 验证输出（run() 返回 (AgentOutput, Vec<ChatMessage>)）
+        match result.0 {
             AgentOutput::Text(text) => {
                 assert!(text.contains("CnCoder"));
             }
-            _ => panic!("期望 Text 输出，实际: {:?}", result),
+            _ => panic!("期望 Text 输出，实际: {:?}", result.0),
         }
     }
 

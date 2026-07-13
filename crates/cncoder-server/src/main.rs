@@ -175,6 +175,8 @@ async fn main() -> anyhow::Result<()> {
         tool_timeouts: Default::default(),
         permission_rules: Default::default(),
         protected_files: Default::default(),
+        runtime_overrides: Default::default(),
+        current_tool_name: Default::default(),
     };
     let executor = Arc::new(ToolExecutor::new(registry, tool_context));
     tracing::info!("工具执行器已初始化");
@@ -352,6 +354,8 @@ mod tests {
             tool_timeouts: Default::default(),
             permission_rules: Default::default(),
             protected_files: Default::default(),
+            runtime_overrides: Default::default(),
+            current_tool_name: Default::default(),
         };
         let executor = std::sync::Arc::new(cncoder_tools::executor::ToolExecutor::new(
             registry,

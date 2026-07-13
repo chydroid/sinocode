@@ -119,7 +119,7 @@ interface MessageItemProps {
   isStreaming: boolean;
   isExpanded: boolean;
   onToggleExpand: (id: string) => void;
-  onApproval: (approved: boolean) => void;
+  onApproval: (approved: boolean, approveAll?: boolean) => void;
   isRunning: boolean;
   onRetry?: () => void;
   onAccept?: () => void;
@@ -242,6 +242,55 @@ const MessageItem = memo(
                   className="px-2 py-1 text-xs bg-success/20 text-success rounded hover:bg-success/30 disabled:opacity-50"
                 >
                   {t("chat.approval.approve")}
+                </button>
+                <button
+                  onClick={() => onApproval(true, true)}
+                  disabled={!isRunning}
+                  title={!isRunning ? t("chat.approval.not_running") : undefined}
+                  className="px-2 py-1 text-xs bg-primary/20 text-primary rounded hover:bg-primary/30 disabled:opacity-50"
+                >
+                  {t("chat.approval.whitelist")}
+                </button>
+                <button
+                  onClick={() => onApproval(false)}
+                  disabled={!isRunning}
+                  title={!isRunning ? t("chat.approval.not_running_reject") : undefined}
+                  className="px-2 py-1 text-xs bg-error/20 text-error rounded hover:bg-error/30 disabled:opacity-50"
+                >
+                  {t("chat.approval.reject")}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      case "permission":
+        return (
+          <div className="flex flex-col items-start">
+            <div className="my-2 border border-error/30 rounded bg-error/10 p-2">
+              <div className="text-xs text-text-secondary mb-2">{t("chat.permission.title")}</div>
+              {item.tools.map((tool, i) => (
+                <div key={i} className="mb-1 text-xs">
+                  <span className="font-mono text-error">{tool.tool_name}</span>
+                  <div className="text-text-tertiary ml-2 mt-0.5">{t("chat.permission.reason")}: {tool.reason}</div>
+                  <pre className="mt-0.5 whitespace-pre-wrap text-text-secondary">{tool.args}</pre>
+                </div>
+              ))}
+              <div className="flex gap-2 mt-2">
+                <button
+                  onClick={() => onApproval(true)}
+                  disabled={!isRunning}
+                  title={!isRunning ? t("chat.approval.not_running") : undefined}
+                  className="px-2 py-1 text-xs bg-success/20 text-success rounded hover:bg-success/30 disabled:opacity-50"
+                >
+                  {t("chat.approval.approve")}
+                </button>
+                <button
+                  onClick={() => onApproval(true, true)}
+                  disabled={!isRunning}
+                  title={!isRunning ? t("chat.approval.not_running") : undefined}
+                  className="px-2 py-1 text-xs bg-primary/20 text-primary rounded hover:bg-primary/30 disabled:opacity-50"
+                >
+                  {t("chat.approval.whitelist")}
                 </button>
                 <button
                   onClick={() => onApproval(false)}
@@ -878,9 +927,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   };
 
   // 提交审批
-  const handleApproval = useCallback(async (approved: boolean) => {
+  const handleApproval = useCallback(async (approved: boolean, approveAll?: boolean) => {
     try {
-      await agent.submitApproval(approved);
+      await agent.submitApproval(approved, undefined, approveAll);
     } catch (e) {
       console.error("提交审批失败:", e);
       toast("error", `${t("chat.approval.failed")}: ${e}`);

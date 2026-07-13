@@ -9,9 +9,9 @@
 // =============================================================================
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
 // =============================================================================
@@ -864,6 +864,16 @@ pub struct ToolContext {
     /// 受保护文件列表（相对于工作目录），禁止 AI 读写
     #[serde(default)]
     pub protected_files: Vec<String>,
+
+    /// 运行时用户授权的工具名集合（用户在权限对话框中选择"允许"或"加入白名单"后加入）
+    /// 执行器在路径校验、受保护文件检查等环节会跳过此集合中的工具
+    #[serde(skip)]
+    pub runtime_overrides: Arc<RwLock<HashSet<String>>>,
+
+    /// 当前正在执行的工具名（在 execute() 入口设置，供 resolve_path 等
+    /// 内部函数检查"当前工具是否被用户授权"，避免非空集合全局绕过的安全隐患）
+    #[serde(skip)]
+    pub current_tool_name: Arc<RwLock<Option<String>>>,
 }
 
 impl Default for ToolContext {
@@ -890,6 +900,8 @@ impl Default for ToolContext {
                 ".ssh/".to_string(),
                 ".aws/".to_string(),
             ],
+            runtime_overrides: Arc::new(RwLock::new(HashSet::new())),
+            current_tool_name: Arc::new(RwLock::new(None)),
         }
     }
 }

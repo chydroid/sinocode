@@ -97,6 +97,8 @@ fn create_executor(
         tool_timeouts: Default::default(),
         permission_rules: load_permission_rules_with_settings(Path::new(project_dir)),
         protected_files: Default::default(),
+        runtime_overrides: Default::default(),
+        current_tool_name: Default::default(),
     };
     Arc::new(ToolExecutor::new(registry, context))
 }

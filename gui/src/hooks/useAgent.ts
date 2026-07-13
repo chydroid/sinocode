@@ -24,6 +24,7 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "state_changed"
     | "inference_complete"
     | "approval_required"
+    | "permission_required"
     | "plan_generated"
     | "plan_approved"
     | "plan_rejected"
@@ -187,6 +188,7 @@ export function useAgent() {
             push(streamEvent, true);
             break;
           case "approval_required":
+          case "permission_required":
             push(streamEvent, true);
             break;
           case "plan_generated":
