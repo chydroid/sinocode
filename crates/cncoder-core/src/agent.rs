@@ -3438,12 +3438,67 @@ impl AgentLoop {
         Ok(())
     }
 
+    /// 修复消息历史中不配对的 tool_calls
+    ///
+    /// 遍历消息历史，检查每条包含 tool_calls 的 assistant 消息，
+    /// 如果后续缺少对应的 tool_result（按 tool_call_id 匹配），
+    /// 则补上占位 tool_result，避免 API 400 错误。
+    ///
+    /// 常见触发场景：
+    /// - 模型返回空工具名/空参数的 tool_calls，执行异常导致 tool_result 未添加
+    /// - 上下文压缩丢失了部分 tool_result 消息
+    /// - 会话恢复时消息历史不完整
+    async fn repair_unpaired_tool_calls(&mut self) {
+        // 收集所有 assistant 消息中 tool_calls 的 id，以及后续是否有对应 tool_result
+        let mut unpaired_ids: Vec<String> = Vec::new();
+
+        for (i, msg) in self.messages.iter().enumerate() {
+            if msg.role == "assistant" {
+                if let Some(ref tool_calls) = msg.tool_calls {
+                    if tool_calls.is_empty() {
+                        continue;
+                    }
+                    // 收集这条 assistant 消息中所有 tool_call_id
+                    let tc_ids: Vec<&str> = tool_calls.iter().map(|tc| tc.id.as_str()).collect();
+                    // 在后续消息中查找对应的 tool_result
+                    for tc_id in &tc_ids {
+                        let has_result = self.messages[i + 1..]
+                            .iter()
+                            .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(*tc_id));
+                        if !has_result {
+                            unpaired_ids.push(tc_id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        if !unpaired_ids.is_empty() {
+            warn!(
+                "检测到 {} 个不配对的 tool_calls，补上占位 tool_result: {:?}",
+                unpaired_ids.len(),
+                unpaired_ids
+            );
+            for id in &unpaired_ids {
+                self.messages.push(ChatMessage::tool_result(
+                    id,
+                    "[工具调用未完成：未收到有效的工具执行结果]",
+                ));
+            }
+        }
+    }
+
     /// 步骤：调用模型推理
     ///
     /// 如果设置了路由器，使用路由器选择模型并推理；
     /// 否则使用默认的 provider 进行推理。
     async fn step_infer(&mut self) -> CoreResult<()> {
         debug!("步骤: 模型推理");
+
+        // 修复消息历史中不配对的 tool_calls：
+        // 如果最后一条 assistant 消息包含 tool_calls 但后续缺少对应的 tool_result，
+        // 补上占位 tool_result，避免 API 400 "insufficient tool messages" 错误
+        self.repair_unpaired_tool_calls().await;
 
         // 发送推理开始事件（对标 MiMo-Code 的事件边界）
         let _ = self

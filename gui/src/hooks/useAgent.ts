@@ -134,6 +134,9 @@ export function useAgent() {
         };
 
         switch (agentEvent.event_type) {
+          case "user":
+            push(streamEvent, true);
+            break;
           case "token":
             push(streamEvent);
             break;
