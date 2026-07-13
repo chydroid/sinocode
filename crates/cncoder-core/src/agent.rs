@@ -44,6 +44,7 @@ use crate::memory::MemoryManager;
 use crate::prompt_cache::PromptCache;
 use crate::session_log::{LogEntry, SessionLog, ToolCallSnapshot};
 use crate::subagent::SubagentManager;
+use crate::task_tree::TaskNode;
 use cncoder_models::effort::EffortLevel as AgentEffortLevel;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::router::ModelRouter;
@@ -162,6 +163,13 @@ const MAX_TASK_GATE_REACT: u32 = 3;
 /// 当步骤级重试耗尽或推理失败时，允许整个任务重试的次数。
 /// 超过此限制后，真正终止任务并进入 Error 状态。
 const MAX_TASK_RETRY: u32 = 3;
+
+/// Text Loop / N-gram 最大恢复次数（对标 MiMo-Code 的 TEXT_LOOP_MAX_RECOVERY=2 和 TEXT_NGRAM_MAX_RECOVERY=2）
+///
+/// 当检测到文本循环或 N-gram 异常重复时，首次注入温和提示（MILD/REMIND），
+/// 第二次注入强烈提示（STRONG/REPLAN），超过此限制后终止任务。
+/// cncoder 将 Text Loop 和 N-gram 检测合并为统一的恢复流程。
+const TEXT_NGRAM_MAX_RECOVERY: u32 = 2;
 
 impl fmt::Display for AgentState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1158,6 +1166,20 @@ pub struct AgentLoopState {
     /// 超过 MAX_TASK_GATE_REACT 后允许停止，避免无限循环。
     #[serde(default)]
     pub task_gate_react_count: u32,
+
+    /// Text Loop 恢复次数（对标 MiMo-Code 的 TEXT_LOOP_MAX_RECOVERY=2）
+    ///
+    /// 当检测到模型输出文本循环时，注入 MILD/STRONG 两级提示。
+    /// 超过 TEXT_LOOP_MAX_RECOVERY 后终止任务。
+    #[serde(default)]
+    pub text_loop_recovery_count: u32,
+
+    /// Text N-gram 恢复次数（对标 MiMo-Code 的 TEXT_NGRAM_MAX_RECOVERY=2）
+    ///
+    /// 当检测到模型输出 N-gram 异常重复时，注入 REMIND/REPLAN 两级提示。
+    /// 超过 TEXT_NGRAM_MAX_RECOVERY 后终止任务。
+    #[serde(default)]
+    pub text_ngram_recovery_count: u32,
 }
 
 impl fmt::Display for AgentLoopState {
@@ -1263,6 +1285,8 @@ impl Default for AgentLoopState {
             goal_gate_react_count: 0,
             task_retry_count: 0,
             task_gate_react_count: 0,
+            text_loop_recovery_count: 0,
+            text_ngram_recovery_count: 0,
         }
     }
 }
@@ -1546,6 +1570,8 @@ impl AgentLoop {
                 goal_gate_react_count: 0,
                 task_retry_count: 0,
             task_gate_react_count: 0,
+            text_loop_recovery_count: 0,
+            text_ngram_recovery_count: 0,
             },
             config,
             provider,
@@ -1625,12 +1651,14 @@ impl AgentLoop {
             total_cost_usd: self.state.total_cost_usd,
             tool_call_count: self.state.tool_call_count,
             think_only_retries: self.state.think_only_retries,
-            invalid_retries: self.state.invalid_retries,
-            text_tool_call_retries: self.state.text_tool_call_retries,
-            failed_retries: self.state.failed_retries,
-            goal_gate_react_count: self.state.goal_gate_react_count,
-            task_retry_count: self.state.task_retry_count,
-            task_gate_react_count: self.state.task_gate_react_count,
+invalid_retries: self.state.invalid_retries,
+text_tool_call_retries: self.state.text_tool_call_retries,
+failed_retries: self.state.failed_retries,
+goal_gate_react_count: self.state.goal_gate_react_count,
+task_retry_count: self.state.task_retry_count,
+task_gate_react_count: self.state.task_gate_react_count,
+text_loop_recovery_count: self.state.text_loop_recovery_count,
+text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
     }
 
@@ -1670,6 +1698,8 @@ impl AgentLoop {
             goal_gate_react_count: saved.goal_gate_react_count,
             task_retry_count: saved.task_retry_count,
                 task_gate_react_count: saved.task_gate_react_count,
+                text_loop_recovery_count: saved.text_loop_recovery_count,
+                text_ngram_recovery_count: saved.text_ngram_recovery_count,
         };
         info!(
             "已恢复 Agent Loop 状态: 迭代={}, 连续超时={}, 状态={:?}",
@@ -3272,6 +3302,9 @@ impl AgentLoop {
         self.state.task_retry_count = 0;
         // 重置 Task Gate 反应计数器（新对话轮次开始）
         self.state.task_gate_react_count = 0;
+        // 重置 Text Loop / N-gram 恢复计数器（新对话轮次开始）
+        self.state.text_loop_recovery_count = 0;
+        self.state.text_ngram_recovery_count = 0;
 
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(user_message.clone());
@@ -4122,6 +4155,8 @@ failed_retries: self.state.failed_retries,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
+text_loop_recovery_count: self.state.text_loop_recovery_count,
+text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         };
                         return Ok(());
                     }
@@ -4251,6 +4286,8 @@ failed_retries: self.state.failed_retries,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
+text_loop_recovery_count: self.state.text_loop_recovery_count,
+text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     };
                     return Err(CoreError::ModelError(err_msg));
                 }
@@ -4304,6 +4341,8 @@ failed_retries: self.state.failed_retries,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
+text_loop_recovery_count: self.state.text_loop_recovery_count,
+text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 };
                 return Ok(());
             }
@@ -4347,6 +4386,8 @@ failed_retries: self.state.failed_retries,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
+text_loop_recovery_count: self.state.text_loop_recovery_count,
+text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     };
                     return Ok(());
                 }
@@ -5036,13 +5077,25 @@ task_gate_react_count: self.state.task_gate_react_count,
                 );
             }
 
-            // ngram 重复检测（对标 MiMo-Code 的文本重复检测）
-            // 当模型输出包含异常重复时，记录警告
+            // ── Text Loop / N-gram 主动恢复（对标 MiMo-Code text-loop-recovery + text-ngram-detection）──
+            // 当模型输出包含异常重复时，注入 MILD/STRONG 或 REMIND/REPLAN 提示，
+            // 超过 MAX_RECOVERY 后终止任务。借鉴 MiMo-Code 的两级恢复策略。
             if Self::detect_ngram_repetition(&content) {
-                warn!(
-                    "检测到模型输出中存在异常重复（ngram 重复），可能模型陷入循环。输出长度: {} 字符",
-                    content.len()
-                );
+                if self.handle_text_ngram_recovery().await? {
+                    self.transition_to(AgentState::BuildingPrompt, None);
+                    return Ok(());
+                }
+                // 恢复次数超限 → 终止任务
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(
+                        "检测到模型输出异常重复且恢复次数超限，任务终止".to_string(),
+                    ))
+                    .await;
+                self.transition_to(AgentState::Error, Some(
+                    "模型输出异常重复（N-gram），恢复次数超限".to_string(),
+                ));
+                return Ok(());
             }
 
             // 任务意图检测已由上方的分类系统（StepClassification::TextToolCall）处理，
@@ -5234,6 +5287,63 @@ task_gate_react_count: self.state.task_gate_react_count,
         }
 
         false
+    }
+
+    /// Text N-gram 主动恢复（对标 MiMo-Code text-ngram-detection + text-loop-recovery）
+    ///
+    /// 当检测到模型输出异常重复时，注入两级恢复提示：
+    /// - 首次（recovery_count == 0）：REMIND 提示（温和提醒换方法）
+    /// - 第二次（recovery_count == 1）：REPLAN 提示（强烈要求重新规划）
+    /// - 超过 TEXT_NGRAM_MAX_RECOVERY（2 次）：返回 false，由调用方终止任务
+    ///
+    /// 同时复用此方法处理 Text Loop 检测（文本循环的恢复策略与 N-gram 相同）。
+    /// 返回 true 表示已注入提示应继续循环，false 表示恢复次数超限需终止。
+    async fn handle_text_ngram_recovery(&mut self) -> CoreResult<bool> {
+        if self.state.text_ngram_recovery_count >= TEXT_NGRAM_MAX_RECOVERY {
+            warn!(
+                "Text N-gram 恢复次数超限（{}/{}），终止任务",
+                self.state.text_ngram_recovery_count, TEXT_NGRAM_MAX_RECOVERY
+            );
+            return Ok(false);
+        }
+
+        self.state.text_ngram_recovery_count += 1;
+        let attempt = self.state.text_ngram_recovery_count;
+
+        let prompt = if attempt == 1 {
+            // 首次：REMIND 提示（温和）
+            "<system-reminder>\n\
+             检测到你的输出存在异常重复，可能陷入了循环。\n\
+             请检查你的输出内容，避免重复相同的文本片段。\n\
+             如果当前方法无效，请尝试换一种思路或使用不同的工具。\n\
+             </system-reminder>".to_string()
+        } else {
+            // 第二次：REPLAN 提示（强烈）
+            "<system-reminder>\n\
+             ⚠️ 警告：你的输出仍然存在异常重复，这是第二次检测到循环。\n\
+             请立即停止当前方法，重新规划任务执行策略：\n\
+             1. 总结目前已完成的工作\n\
+             2. 识别导致循环的根本原因\n\
+             3. 采用完全不同的方法继续\n\
+             如果无法继续，请明确说明遇到的困难。\n\
+             </system-reminder>".to_string()
+        };
+
+        warn!(
+            "注入 Text N-gram 恢复提示（第 {}/{} 次）",
+            attempt, TEXT_NGRAM_MAX_RECOVERY
+        );
+
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::Warning(format!(
+                "[Text Loop Recovery] 检测到输出异常重复，注入第 {} 级恢复提示",
+                attempt
+            )))
+            .await;
+
+        self.messages.push(ChatMessage::user(&prompt));
+        Ok(true)
     }
 
     /// Task Gate 检查（对标 MiMo-Code 的 task/gate.ts）
@@ -6238,19 +6348,28 @@ task_gate_react_count: self.state.task_gate_react_count,
     /// 在 `force_compact_context` 硬截断前调用，生成包含任务上下文的摘要，
     /// 截断后作为 system message 注入，避免模型"忘记"任务目标。
     ///
-    /// 摘要内容包括：
-    /// 1. 任务目标：首个 user message 的内容（截断到 500 字符）
-    /// 2. 已完成的工作：扫描 assistant 消息中的完成信号
-    /// 3. 关键文件：从 tool_calls 中提取文件路径
-    /// 4. 迭代进度：当前迭代数 / 最大迭代数
+    /// 摘要内容包括（对标 MiMo-Code 的 renderRebuildContext 11 sections）：
+    /// 1. 元信息：迭代进度、工具调用次数、Token 使用量
+    /// 2. 任务目标：首个 user message 的内容（截断到 500 字符）
+    /// 3. 任务树状态：总任务数、完成率、未完成任务列表（对标 tasks ledger）
+    /// 4. 关键文件：从 tool_calls 中提取文件路径
+    /// 5. 已完成的工作：扫描 assistant 消息中的完成信号
+    /// 6. 失败的方案：failed_approaches 记录
+    /// 7. 错误恢复历史：重试计数器、断路器状态（对标 §8 Errors section）
+    /// 8. 续行提示：引导模型基于摘要继续执行
     fn generate_progress_summary(&self) -> String {
         let mut summary = String::new();
         summary.push_str("# 任务进度摘要（Checkpoint Rebuild）\n\n");
         summary.push_str(&format!(
             "> 此摘要由系统在上下文压缩时自动生成，用于保留任务上下文。\n\
-             > 迭代进度: {}/{}\n\n",
+             > 迭代进度: {}/{}\n\
+             > 工具调用次数: {}\n\
+             > Token 使用: input={}, output={}\n\n",
             self.state.iteration,
-            self.config.max_iterations
+            self.config.max_iterations,
+            self.state.tool_call_count,
+            self.state.total_input_tokens,
+            self.state.total_output_tokens
         ));
 
         // 1. 任务目标：首个 user message
@@ -6276,7 +6395,31 @@ task_gate_react_count: self.state.task_gate_react_count,
             summary.push_str("## 任务目标\n（未能从历史中提取）\n\n");
         }
 
-        // 2. 关键文件：从 tool_calls 中提取文件路径
+        // 2. 任务树状态（对标 MiMo-Code 的 tasks ledger）
+        let total_tasks = self.task_tree.total_count();
+        if total_tasks > 0 {
+            let completed_tasks = self.task_tree.completed_count();
+            let rate = self.task_tree.completion_rate() * 100.0;
+            summary.push_str("## 任务树状态\n");
+            summary.push_str(&format!(
+                "- 总任务数: {}\n- 已完成: {}\n- 完成率: {:.1}%\n\n",
+                total_tasks, completed_tasks, rate
+            ));
+            // 列出未完成任务（最多 10 个）
+            let mut incomplete: Vec<&TaskNode> = Vec::new();
+            for root in &self.task_tree.roots {
+                Self::collect_incomplete_tasks(root, &mut incomplete);
+            }
+            if !incomplete.is_empty() {
+                summary.push_str("### 未完成任务\n");
+                for t in incomplete.iter().take(10) {
+                    summary.push_str(&format!("- **{}** {} [{}]\n", t.id, t.title, t.status.as_str()));
+                }
+                summary.push('\n');
+            }
+        }
+
+        // 3. 关键文件：从 tool_calls 中提取文件路径
         let mut key_files: Vec<String> = Vec::new();
         let file_tool_names = [
             "write_file",
@@ -6329,7 +6472,7 @@ task_gate_react_count: self.state.task_gate_react_count,
             summary.push('\n');
         }
 
-        // 3. 已完成的工作：扫描最近的 assistant 消息中的完成信号
+        // 4. 已完成的工作：扫描最近的 assistant 消息中的完成信号
         let mut completed_work: Vec<String> = Vec::new();
         let completion_signals = [
             "已完成", "已经完成", "已创建", "已修改", "已删除", "已实现",
@@ -6372,7 +6515,7 @@ task_gate_react_count: self.state.task_gate_react_count,
             summary.push('\n');
         }
 
-        // 4. 失败的方案（如果有）
+        // 5. 失败的方案（如果有）
         if !self.state.failed_approaches.is_empty() {
             summary.push_str("## 已尝试但失败的方法\n");
             let limit = self.state.failed_approaches.len().min(5);
@@ -6382,7 +6525,27 @@ task_gate_react_count: self.state.task_gate_react_count,
             summary.push('\n');
         }
 
-        // 5. 续行提示
+        // 6. 错误恢复历史（对标 MiMo-Code 的 §8 Errors section）
+        let total_retries = self.state.task_retry_count
+            + self.state.text_ngram_recovery_count
+            + self.state.goal_gate_react_count
+            + self.state.task_gate_react_count;
+        if total_retries > 0 {
+            summary.push_str("## 错误恢复历史\n");
+            summary.push_str(&format!(
+                "- 任务级重试: {} 次\n- Text Loop/N-gram 恢复: {} 次\n\
+                 - Goal Gate 反应: {} 次\n- Task Gate 反应: {} 次\n\
+                 - 连续超时: {} 次\n- 断路器状态: {:?}\n\n",
+                self.state.task_retry_count,
+                self.state.text_ngram_recovery_count,
+                self.state.goal_gate_react_count,
+                self.state.task_gate_react_count,
+                self.state.consecutive_timeouts,
+                self.state.circuit_breaker.state()
+            ));
+        }
+
+        // 7. 续行提示（对标 MiMo-Code 的 rebuild 提示）
         summary.push_str("## 续行提示\n");
         summary.push_str(
             "上下文已被压缩，以上是任务进度的摘要。\
@@ -6391,6 +6554,16 @@ task_gate_react_count: self.state.task_gate_react_count,
         );
 
         summary
+    }
+
+    /// 递归收集未完成的任务节点（辅助 generate_progress_summary）
+    fn collect_incomplete_tasks<'a>(node: &'a TaskNode, out: &mut Vec<&'a TaskNode>) {
+        if !node.status.is_done() {
+            out.push(node);
+        }
+        for child in &node.children {
+            Self::collect_incomplete_tasks(child, out);
+        }
     }
 
     /// 尝试任务级重试（双层重试 Layer 2）
@@ -6467,6 +6640,8 @@ task_gate_react_count: self.state.task_gate_react_count,
         self.state.failed_retries = 0;
         self.state.goal_gate_react_count = 0;
         self.state.task_gate_react_count = 0;
+        self.state.text_loop_recovery_count = 0;
+        self.state.text_ngram_recovery_count = 0;
 
         // 重置连续超时计数器
         self.state.consecutive_timeouts = 0;
@@ -7858,6 +8033,8 @@ failed_retries: self.state.failed_retries,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
+text_loop_recovery_count: self.state.text_loop_recovery_count,
+text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         };
     }
 }
@@ -9691,5 +9868,100 @@ mod tests {
 
         assert_eq!(restored.task_retry_count, 2);
         assert_eq!(restored.iteration, 5);
+    }
+
+    // ===================================================================
+    // Text Loop / N-gram 主动恢复测试（对标 MiMo-Code text-loop-recovery + text-ngram-detection）
+    // ===================================================================
+
+    /// 测试 AgentLoopState 的 text_ngram_recovery_count 字段持久化
+    #[test]
+    fn test_agent_loop_state_text_ngram_recovery_count_serialization() {
+        let state = AgentLoopState {
+            text_ngram_recovery_count: 2,
+            text_loop_recovery_count: 1,
+            iteration: 3,
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: AgentLoopState = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(restored.text_ngram_recovery_count, 2);
+        assert_eq!(restored.text_loop_recovery_count, 1);
+        assert_eq!(restored.iteration, 3);
+    }
+
+    /// 测试 detect_ngram_repetition 检测异常重复
+    #[test]
+    fn test_detect_ngram_repetition_detects_loop() {
+        // 正常文本不触发
+        let normal = "这是一个正常的文本，包含足够多的词汇来通过最小词数检查，但不会有异常重复。这只是一段测试文本用于验证检测逻辑的正确性。";
+        assert!(!AgentLoop::detect_ngram_repetition(normal));
+
+        // 异常重复文本触发（同一短语重复多次）
+        let mut repetitive = String::new();
+        for _ in 0..20 {
+            repetitive.push_str("让我检查一下文件内容 让我检查一下文件内容 ");
+        }
+        assert!(AgentLoop::detect_ngram_repetition(&repetitive));
+    }
+
+    /// 测试 detect_ngram_repetition 对短文本不检测
+    #[test]
+    fn test_detect_ngram_repetition_short_text() {
+        assert!(!AgentLoop::detect_ngram_repetition("短文本"));
+        assert!(!AgentLoop::detect_ngram_repetition("this is a short text"));
+    }
+
+    /// 测试 Checkpoint Rebuild 增强版的 generate_progress_summary 包含任务树状态
+    #[test]
+    fn test_generate_progress_summary_includes_task_tree() {
+        let provider = MockProvider::new_with_text_response("test");
+        let mut agent = create_test_agent(provider);
+        agent.task_tree.add_root_task("根任务");
+        agent.task_tree.add_subtask("T1", "子任务1");
+        // set_status("T1", Completed) 会自动完成子任务 T1.1，所以总任务 2 个都完成
+        agent.task_tree.set_status("T1", crate::task_tree::TaskStatus::Completed);
+
+        let summary = agent.generate_progress_summary();
+
+        assert!(summary.contains("## 任务树状态"));
+        assert!(summary.contains("总任务数: 2"));
+        assert!(summary.contains("已完成: 2"));
+    }
+
+    /// 测试 Checkpoint Rebuild 增强版的 generate_progress_summary 包含错误恢复历史
+    #[test]
+    fn test_generate_progress_summary_includes_recovery_history() {
+        let provider = MockProvider::new_with_text_response("test");
+        let mut agent = create_test_agent(provider);
+        agent.state.task_retry_count = 1;
+        agent.state.text_ngram_recovery_count = 1;
+        agent.state.goal_gate_react_count = 2;
+
+        let summary = agent.generate_progress_summary();
+
+        assert!(summary.contains("## 错误恢复历史"));
+        assert!(summary.contains("任务级重试: 1 次"));
+        assert!(summary.contains("Text Loop/N-gram 恢复: 1 次"));
+        assert!(summary.contains("Goal Gate 反应: 2 次"));
+    }
+
+    /// 测试 Checkpoint Rebuild 增强版的 generate_progress_summary 包含元信息
+    #[test]
+    fn test_generate_progress_summary_includes_metadata() {
+        let provider = MockProvider::new_with_text_response("test");
+        let mut agent = create_test_agent(provider);
+        agent.state.iteration = 5;
+        agent.state.tool_call_count = 10;
+        agent.state.total_input_tokens = 1000;
+        agent.state.total_output_tokens = 500;
+
+        let summary = agent.generate_progress_summary();
+
+        assert!(summary.contains("迭代进度: 5/"));
+        assert!(summary.contains("工具调用次数: 10"));
+        assert!(summary.contains("Token 使用: input=1000, output=500"));
     }
 }
