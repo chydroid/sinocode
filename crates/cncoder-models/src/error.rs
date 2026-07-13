@@ -60,5 +60,79 @@ pub enum ModelError {
     AllModelsFailed,
 }
 
+impl ModelError {
+    /// 判断该错误是否为可重试的瞬时错误（对标 MiMo-Code `isRetryableTransientError`）
+    ///
+    /// 可重试：网络错误、超时、速率限制、5xx 服务器错误、流中断
+    /// 不可重试：认证失败、API Key 缺失、功能不支持、上下文溢出、解析错误
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            ModelError::TimeoutError(_) => true,
+            ModelError::RateLimitError(_) => true,
+            ModelError::RequestError(_) => true,
+            ModelError::HttpError(_) => true,
+            ModelError::StreamError(_) => true,
+            // API 错误需要检查状态码
+            ModelError::ApiError(msg) => {
+                // 检查是否包含可重试的 HTTP 状态码 (429/500/502/503/504/529)
+                let lower = msg.to_lowercase();
+                lower.contains("429")
+                    || lower.contains("500")
+                    || lower.contains("502")
+                    || lower.contains("503")
+                    || lower.contains("504")
+                    || lower.contains("529")
+                    || lower.contains("rate limit")
+                    || lower.contains("overloaded")
+                    || lower.contains("too many requests")
+                    || lower.contains("service unavailable")
+                    || lower.contains("bad gateway")
+                    || lower.contains("internal server error")
+                    || lower.contains("gateway timeout")
+            }
+            // 不可重试的错误
+            ModelError::MissingApiKey(_) => false,
+            ModelError::AuthenticationError(_) => false,
+            ModelError::UnsupportedFeature(_) => false,
+            ModelError::ContextOverflow(_) => false,
+            ModelError::ParseError(_) => false,
+            ModelError::JsonError(_) => false,
+            ModelError::AllModelsFailed => false,
+        }
+    }
+}
+
 /// 模型层的 Result 类型别名
 pub type ModelResult<T> = Result<T, ModelError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_retryable_errors() {
+        // 可重试的瞬时错误
+        assert!(ModelError::TimeoutError("请求超时".into()).is_retryable());
+        assert!(ModelError::RateLimitError("速率限制".into()).is_retryable());
+        assert!(ModelError::RequestError("connection reset".into()).is_retryable());
+        assert!(ModelError::StreamError("stream interrupted".into()).is_retryable());
+        assert!(ModelError::ApiError("HTTP 429: Too Many Requests".into()).is_retryable());
+        assert!(ModelError::ApiError("HTTP 503: Service Unavailable".into()).is_retryable());
+        assert!(ModelError::ApiError("rate limit exceeded".into()).is_retryable());
+        assert!(ModelError::ApiError("Provider is overloaded".into()).is_retryable());
+    }
+
+    #[test]
+    fn test_non_retryable_errors() {
+        // 不可重试的永久错误
+        assert!(!ModelError::MissingApiKey("openai".into()).is_retryable());
+        assert!(!ModelError::AuthenticationError("无效的 API Key".into()).is_retryable());
+        assert!(!ModelError::UnsupportedFeature("不支持的功能".into()).is_retryable());
+        assert!(!ModelError::ContextOverflow("上下文过长".into()).is_retryable());
+        assert!(!ModelError::ParseError("JSON 解析失败".into()).is_retryable());
+        assert!(!ModelError::AllModelsFailed.is_retryable());
+        // 400 客户端错误不含可重试状态码
+        assert!(!ModelError::ApiError("HTTP 400: Bad Request".into()).is_retryable());
+        assert!(!ModelError::ApiError("HTTP 404: Not Found".into()).is_retryable());
+    }
+}

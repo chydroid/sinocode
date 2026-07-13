@@ -151,6 +151,12 @@ enum GoalGateVerdict {
 /// 超过此限制后允许停止，避免 Goal Gate 导致无限循环。
 const MAX_GOAL_REACT: u32 = 12;
 
+/// Task Gate 最大反应次数（对标 MiMo-Code 的 MAX_TASK_GATE_MAIN_REACT=3）
+///
+/// Task Gate 基于 task_tree 状态（无判官模型），无法区分"模型仍在工作"
+/// 和"模型在拖延"，因此保守设为 3。超过此限制后允许停止。
+const MAX_TASK_GATE_REACT: u32 = 3;
+
 /// 任务级重试最大次数（对标 MiMo-Code 的三层 Retry 机制 Layer 2）
 ///
 /// 当步骤级重试耗尽或推理失败时，允许整个任务重试的次数。
@@ -881,6 +887,14 @@ pub struct AgentLoopConfig {
     /// 每次推理的超时时间（秒）
     pub inference_timeout_secs: u64,
 
+    /// 整个 Agent 运行的总超时时间（秒）
+    ///
+    /// 与 `inference_timeout_secs` 解耦：后者保护单次 LLM 调用，
+    /// 本字段保护整个 agent.run()，防止无限循环同时允许复杂多步骤任务完成。
+    /// 默认 1800（30 分钟），可按需调整。
+    #[serde(default = "default_agent_timeout_secs")]
+    pub agent_timeout_secs: u64,
+
     /// 触发上下文压缩的 Token 阈值
     pub compaction_threshold: usize,
 
@@ -993,11 +1007,17 @@ pub struct AgentLoopConfig {
     pub extended_thinking: ExtendedThinkingConfig,
 }
 
+/// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
+fn default_agent_timeout_secs() -> u64 {
+    1800
+}
+
 impl Default for AgentLoopConfig {
     fn default() -> Self {
         Self {
             max_iterations: 50,
             inference_timeout_secs: 120,
+            agent_timeout_secs: default_agent_timeout_secs(),
             compaction_threshold: 150_000,
             auto_approve_low_risk: true,
             permission_mode: "recommended".to_string(),
@@ -1131,6 +1151,13 @@ pub struct AgentLoopState {
     /// - 注入"任务重试"提示，回到 BuildingPrompt
     #[serde(default)]
     pub task_retry_count: u32,
+
+    /// Task Gate 反应次数（对标 MiMo-Code 的 MAX_TASK_GATE_MAIN_REACT=3）
+    ///
+    /// 当模型声称完成但 task_tree 中仍有未完成任务时，注入 nudge 提示。
+    /// 超过 MAX_TASK_GATE_REACT 后允许停止，避免无限循环。
+    #[serde(default)]
+    pub task_gate_react_count: u32,
 }
 
 impl fmt::Display for AgentLoopState {
@@ -1235,6 +1262,7 @@ impl Default for AgentLoopState {
             failed_retries: 0,
             goal_gate_react_count: 0,
             task_retry_count: 0,
+            task_gate_react_count: 0,
         }
     }
 }
@@ -1517,6 +1545,7 @@ impl AgentLoop {
                 failed_retries: 0,
                 goal_gate_react_count: 0,
                 task_retry_count: 0,
+            task_gate_react_count: 0,
             },
             config,
             provider,
@@ -1601,6 +1630,7 @@ impl AgentLoop {
             failed_retries: self.state.failed_retries,
             goal_gate_react_count: self.state.goal_gate_react_count,
             task_retry_count: self.state.task_retry_count,
+            task_gate_react_count: self.state.task_gate_react_count,
         }
     }
 
@@ -1639,6 +1669,7 @@ impl AgentLoop {
             failed_retries: saved.failed_retries,
             goal_gate_react_count: saved.goal_gate_react_count,
             task_retry_count: saved.task_retry_count,
+                task_gate_react_count: saved.task_gate_react_count,
         };
         info!(
             "已恢复 Agent Loop 状态: 迭代={}, 连续超时={}, 状态={:?}",
@@ -2359,6 +2390,8 @@ impl AgentLoop {
         let mut tool_calls_map: std::collections::HashMap<u32, ToolCall> =
             std::collections::HashMap::new();
         let mut total_tokens = 0u64;
+        // 追踪流式过程中是否发生错误（对标 MiMo-Code：流中断应传播到 Layer 2/3 重试）
+        let mut stream_error: Option<String> = None;
 
         futures::pin_mut!(stream);
         while let Some(chunk_result) = stream.next().await {
@@ -2401,7 +2434,9 @@ impl AgentLoop {
                 }
                 Err(e) => {
                     warn!("流式响应块错误: {}", e);
-                    // 网络错误或连接中断时中断流
+                    // 记录错误，不再静默吞掉
+                    // 对标 MiMo-Code：流中断应传播为 ModelError，触发 Layer 2/3 重试
+                    stream_error = Some(format!("{}", e));
                     break;
                 }
             }
@@ -2409,6 +2444,23 @@ impl AgentLoop {
 
         // 流式结束后换行
         println!();
+
+        // 如果流式过程中发生错误且内容不完整，传播错误以触发重试
+        // 仅当几乎没有收到有效内容时才视为错误（避免因流末尾的小错误丢弃大量有效输出）
+        if let Some(err) = stream_error {
+            if content.is_empty() && tool_calls_map.is_empty() {
+                return Err(CoreError::ModelError(format!(
+                    "流式响应中断，未收到任何有效内容: {}",
+                    err
+                )));
+            }
+            // 有部分内容但流中断 — 记录警告但保留部分结果
+            warn!(
+                "流式响应中断但有部分内容 ({}字符)，保留部分结果。错误: {}",
+                content.len(),
+                err
+            );
+        }
 
         let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
         tool_calls.sort_by_key(|(idx, _)| *idx);
@@ -3218,6 +3270,8 @@ impl AgentLoop {
         self.state.goal_gate_react_count = 0;
         // 重置任务级重试计数器（新对话轮次开始）
         self.state.task_retry_count = 0;
+        // 重置 Task Gate 反应计数器（新对话轮次开始）
+        self.state.task_gate_react_count = 0;
 
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(user_message.clone());
@@ -4067,6 +4121,7 @@ text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
+task_gate_react_count: self.state.task_gate_react_count,
                         };
                         return Ok(());
                     }
@@ -4195,6 +4250,7 @@ text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
+task_gate_react_count: self.state.task_gate_react_count,
                     };
                     return Err(CoreError::ModelError(err_msg));
                 }
@@ -4247,6 +4303,7 @@ text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
+task_gate_react_count: self.state.task_gate_react_count,
                 };
                 return Ok(());
             }
@@ -4289,6 +4346,7 @@ text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
+task_gate_react_count: self.state.task_gate_react_count,
                     };
                     return Ok(());
                 }
@@ -4990,6 +5048,16 @@ task_retry_count: self.state.task_retry_count,
             // 任务意图检测已由上方的分类系统（StepClassification::TextToolCall）处理，
             // 此处不再重复检测。
 
+            // ── Task Gate 检查（对标 MiMo-Code taskGate）──
+            // 在 Goal Gate 之前执行：检查 task_tree 是否有未完成任务。
+            // 先清理任务板，避免未完成任务污染 Goal Gate 的判定。
+            // 借鉴 MiMo-Code 的 taskGate() 机制（packages/opencode/src/task/gate.ts），
+            // 基于 task_tree 状态（无判官模型），保守上限 3 次。
+            if self.task_gate_check().await {
+                self.transition_to(AgentState::BuildingPrompt, None);
+                return Ok(());
+            }
+
             // ── Goal Gate 检查（对标 MiMo-Code goalGate）──
             // 在模型声称完成（StepClassification::Final）时，用启发式规则
             // 检查任务是否真正完成。未完成时注入合成 user message 继续循环。
@@ -5166,6 +5234,82 @@ task_retry_count: self.state.task_retry_count,
         }
 
         false
+    }
+
+    /// Task Gate 检查（对标 MiMo-Code 的 task/gate.ts）
+    ///
+    /// 在 Goal Gate 之前执行，检查 task_tree 中是否有未完成任务。
+    /// 如果有未完成任务且未达反应上限，注入 nudge 提示让模型继续收尾。
+    ///
+    /// 设计理念（借鉴 MiMo-Code）：
+    /// - Task Gate 基于 task_tree 状态（无判官模型），"便宜"且快速
+    /// - 先清理任务板，避免未完成任务污染 Goal Gate 的判定
+    /// - 保守上限（3 次），因为无法区分"模型仍在工作"和"模型在拖延"
+    ///
+    /// 返回 true 表示需要继续循环（已注入 nudge），false 表示允许停止。
+    async fn task_gate_check(&mut self) -> bool {
+        // 1. 反应次数超限 → 允许停止
+        if self.state.task_gate_react_count >= MAX_TASK_GATE_REACT {
+            warn!(
+                "Task Gate 反应次数已达上限 ({}/{})，允许停止",
+                self.state.task_gate_react_count, MAX_TASK_GATE_REACT
+            );
+            return false;
+        }
+
+        // 2. 单轮对话或首轮迭代 → 不检查
+        if self.config.max_iterations <= 1 || self.state.iteration == 0 {
+            return false;
+        }
+
+        // 3. 检查 task_tree 是否有未完成任务
+        let total = self.task_tree.total_count();
+        let completed = self.task_tree.completed_count();
+        if total <= completed {
+            // 没有未完成任务，允许停止
+            return false;
+        }
+
+        // 4. 有未完成任务，注入 nudge 提示
+        self.state.task_gate_react_count += 1;
+        let incomplete_count = total - completed;
+        let nudge = format!(
+            "\n\
+             【Task Gate】检测到 {} 个未完成任务（已完成 {}/{}）。\n\
+             请使用 `task_done` 或 `task_abandon` 标记任务状态，\n\
+             或继续执行未完成的任务。如果任务确实无法完成，请明确说明原因。\n\
+             <system-reminder>\n\
+             你即将结束，但仍有 {} 个任务未完成。请先收尾这些任务：\n\
+             - 使用 task_done <id> <summary> 标记已完成的任务\n\
+             - 使用 task_abandon <id> <reason> 放弃不需要的任务\n\
+             然后继续或回复。\n\
+             </system-reminder>",
+            incomplete_count,
+            completed,
+            total,
+            incomplete_count,
+        );
+
+        warn!(
+            "Task Gate 注入 nudge（第 {}/{} 次反应），未完成任务: {}/{}",
+            self.state.task_gate_react_count,
+            MAX_TASK_GATE_REACT,
+            incomplete_count,
+            total
+        );
+
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::Warning(format!(
+                "[Task Gate] 检测到 {} 个未完成任务，注入续写提示（第 {}/{} 次）",
+                incomplete_count,
+                self.state.task_gate_react_count,
+                MAX_TASK_GATE_REACT
+            )))
+            .await;
+
+        self.messages.push(ChatMessage::user(&nudge));
+        true
     }
 
     /// Goal Gate 检查（轻量级启发式版本）
@@ -6276,11 +6420,45 @@ task_retry_count: self.state.task_retry_count,
             return false;
         }
 
+        // Layer 2 错误分类：不可重试的错误直接失败，不浪费重试次数
+        // 对标 MiMo-Code retryable() 函数
+        let is_retryable = CoreError::Internal(error_msg.to_string()).is_retryable()
+            || error_msg.contains("超时")
+            || error_msg.contains("timeout")
+            || error_msg.contains("429")
+            || error_msg.contains("rate limit")
+            || error_msg.contains("速率限制")
+            || error_msg.contains("overloaded")
+            || error_msg.contains("connection")
+            || error_msg.contains("stream")
+            || error_msg.contains("网络");
+        if !is_retryable {
+            warn!(
+                "错误不可重试（非瞬时错误），跳过任务级重试: {}",
+                error_msg
+            );
+            return false;
+        }
+
         self.state.task_retry_count += 1;
         info!(
             "任务级重试 {}/{}: 重置步骤级计数器并重试任务",
             self.state.task_retry_count, MAX_TASK_RETRY
         );
+
+        // Layer 2 指数退避（对标 MiMo-Code persistentRetrySchedule）
+        // 退避序列: 1s, 2s, 4s（基于 task_retry_count-1，基数 1s）
+        let backoff_secs = 2u64.pow(self.state.task_retry_count.saturating_sub(1));
+        if backoff_secs > 0 {
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::Warning(format!(
+                    "[任务重试] 第 {}/{} 次，等待 {}s 后重试...",
+                    self.state.task_retry_count, MAX_TASK_RETRY, backoff_secs
+                )))
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+        }
 
         // 重置步骤级重试计数器
         self.state.think_only_retries = 0;
@@ -6288,6 +6466,7 @@ task_retry_count: self.state.task_retry_count,
         self.state.text_tool_call_retries = 0;
         self.state.failed_retries = 0;
         self.state.goal_gate_react_count = 0;
+        self.state.task_gate_react_count = 0;
 
         // 重置连续超时计数器
         self.state.consecutive_timeouts = 0;
@@ -7678,6 +7857,7 @@ text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
+task_gate_react_count: self.state.task_gate_react_count,
         };
     }
 }
@@ -9229,6 +9409,106 @@ mod tests {
     }
 
     // ===================================================================
+    // Task Gate 测试（对标 MiMo-Code task/gate.ts）
+    // ===================================================================
+
+    /// 测试 Task Gate：无未完成任务时允许停止
+    #[tokio::test]
+    async fn test_task_gate_no_incomplete_tasks() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.state.iteration = 2; // 非首轮
+
+        // task_tree 为空（total=0, completed=0）
+        let result = agent.task_gate_check().await;
+        assert!(!result, "无未完成任务时应允许停止");
+        assert_eq!(agent.state.task_gate_react_count, 0);
+    }
+
+    /// 测试 Task Gate：有未完成任务时注入 nudge
+    #[tokio::test]
+    async fn test_task_gate_with_incomplete_tasks() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.state.iteration = 2;
+
+        // 手动添加未完成任务到 task_tree
+        agent.task_tree.add_root(crate::task_tree::TaskNode::new(
+            "task-1",
+            "测试任务",
+        ));
+
+        let result = agent.task_gate_check().await;
+        assert!(result, "有未完成任务时应注入 nudge");
+        assert_eq!(agent.state.task_gate_react_count, 1);
+        // 验证消息中注入了 nudge
+        assert!(!agent.messages.is_empty());
+    }
+
+    /// 测试 Task Gate：反应次数超限时允许停止
+    #[tokio::test]
+    async fn test_task_gate_cap_exceeded() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.state.iteration = 2;
+        agent.state.task_gate_react_count = MAX_TASK_GATE_REACT;
+
+        // 即使有未完成任务，超限后也允许停止
+        agent.task_tree.add_root(crate::task_tree::TaskNode::new(
+            "task-1",
+            "测试任务",
+        ));
+
+        let result = agent.task_gate_check().await;
+        assert!(!result, "超限后应允许停止");
+        assert_eq!(agent.state.task_gate_react_count, MAX_TASK_GATE_REACT);
+    }
+
+    /// 测试 Task Gate：首轮迭代不检查
+    #[tokio::test]
+    async fn test_task_gate_skips_first_iteration() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.state.iteration = 0; // 首轮
+
+        agent.task_tree.add_root(crate::task_tree::TaskNode::new(
+            "task-1",
+            "测试任务",
+        ));
+
+        let result = agent.task_gate_check().await;
+        assert!(!result, "首轮迭代不应检查 Task Gate");
+    }
+
+    /// 测试 Task Gate：任务级重试时重置计数器
+    #[tokio::test]
+    async fn test_task_retry_resets_task_gate_counter() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.state.task_gate_react_count = 2;
+
+        let result = agent.attempt_task_retry("推理超时 timeout").await;
+
+        assert!(result);
+        assert_eq!(agent.state.task_gate_react_count, 0);
+    }
+
+    /// 测试 AgentLoopState 的 task_gate_react_count 字段持久化
+    #[test]
+    fn test_agent_loop_state_task_gate_react_count_serialization() {
+        let state = AgentLoopState {
+            task_gate_react_count: 3,
+            iteration: 5,
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: AgentLoopState = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(restored.task_gate_react_count, 3);
+    }
+
+    // ===================================================================
     // 双层重试测试（对标 MiMo-Code 三层 Retry 机制）
     // ===================================================================
 
@@ -9298,7 +9578,7 @@ mod tests {
         let mut agent = create_test_agent(provider);
         agent.state.goal_gate_react_count = 5;
 
-        let result = agent.attempt_task_retry("测试错误").await;
+        let result = agent.attempt_task_retry("推理超时").await;
 
         assert!(result);
         assert_eq!(agent.state.goal_gate_react_count, 0);
@@ -9317,7 +9597,7 @@ mod tests {
             agent.state.circuit_breaker.record_failure();
         }
 
-        let result = agent.attempt_task_retry("测试错误").await;
+        let result = agent.attempt_task_retry("网络连接超时").await;
 
         assert!(result);
         // 断路器应已重置为 Closed
@@ -9348,7 +9628,7 @@ mod tests {
             .push("read_file:{}".to_string());
         agent.state.loop_detection_count = 2;
 
-        let result = agent.attempt_task_retry("测试错误").await;
+        let result = agent.attempt_task_retry("stream connection error").await;
 
         assert!(result);
         assert!(agent.state.recent_tool_signatures.is_empty());
@@ -9363,21 +9643,37 @@ mod tests {
         let provider = MockProvider::new_with_text_response("测试");
         let mut agent = create_test_agent(provider);
 
-        // 第一次重试
-        assert!(agent.attempt_task_retry("错误1").await);
+        // 第一次重试（使用可重试的错误消息）
+        assert!(agent.attempt_task_retry("推理超时 timeout").await);
         assert_eq!(agent.state.task_retry_count, 1);
 
         // 第二次重试
-        assert!(agent.attempt_task_retry("错误2").await);
+        assert!(agent.attempt_task_retry("网络连接超时").await);
         assert_eq!(agent.state.task_retry_count, 2);
 
         // 第三次重试
-        assert!(agent.attempt_task_retry("错误3").await);
+        assert!(agent.attempt_task_retry("429 rate limit").await);
         assert_eq!(agent.state.task_retry_count, 3);
 
-        // 第四次应被拒绝
-        assert!(!agent.attempt_task_retry("错误4").await);
+        // 第四次应被拒绝（已达上限）
+        assert!(!agent.attempt_task_retry("timeout 再次超时").await);
         assert_eq!(agent.state.task_retry_count, MAX_TASK_RETRY);
+    }
+
+    /// 测试任务级重试：不可重试的错误不触发重试
+    ///
+    /// 对标 MiMo-Code retryable() 错误分类：
+    /// 认证失败、配置错误等永久错误不应浪费重试次数。
+    #[tokio::test]
+    async fn test_task_retry_skips_non_retryable_error() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+
+        // 不可重试的错误（认证失败）
+        let result = agent.attempt_task_retry("认证失败: API Key 无效").await;
+
+        assert!(!result, "不可重试的错误应跳过任务级重试");
+        assert_eq!(agent.state.task_retry_count, 0, "不应增加重试计数器");
     }
 
     /// 测试 AgentLoopState 的 task_retry_count 字段持久化
@@ -9385,6 +9681,7 @@ mod tests {
     fn test_agent_loop_state_task_retry_count_serialization() {
         let state = AgentLoopState {
             task_retry_count: 2,
+            task_gate_react_count: 0,
             iteration: 5,
             ..Default::default()
         };

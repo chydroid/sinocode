@@ -61,5 +61,79 @@ pub enum CoreError {
     Internal(String),
 }
 
+impl CoreError {
+    /// 判断该错误是否为可重试的瞬时错误（对标 MiMo-Code `isRetryableTransientError`）
+    ///
+    /// 用于 Layer 2 持久重试机制：只有瞬时错误（网络/超时/限流/5xx）才重试，
+    /// 永久错误（认证/配置/不支持）直接失败。
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            CoreError::TimeoutError(_) => true,
+            CoreError::ModelError(msg) => {
+                let lower = msg.to_lowercase();
+                lower.contains("timeout")
+                    || lower.contains("超时")
+                    || lower.contains("429")
+                    || lower.contains("rate limit")
+                    || lower.contains("速率限制")
+                    || lower.contains("too many requests")
+                    || lower.contains("overloaded")
+                    || lower.contains("500")
+                    || lower.contains("502")
+                    || lower.contains("503")
+                    || lower.contains("504")
+                    || lower.contains("529")
+                    || lower.contains("internal server error")
+                    || lower.contains("bad gateway")
+                    || lower.contains("service unavailable")
+                    || lower.contains("gateway timeout")
+                    || lower.contains("connection")
+                    || lower.contains("eof")
+                    || lower.contains("reset")
+                    || lower.contains("broken pipe")
+                    || lower.contains("stream")
+                    || lower.contains("network")
+            }
+            // IO 错误中只有部分可重试（连接重置等）
+            CoreError::IoError(e) => {
+                let msg = e.to_string().to_lowercase();
+                msg.contains("connection reset")
+                    || msg.contains("broken pipe")
+                    || msg.contains("timed out")
+                    || msg.contains("temporarily unavailable")
+            }
+            // 不可重试的错误
+            _ => false,
+        }
+    }
+}
+
 /// 核心引擎的 Result 类型别名
 pub type CoreResult<T> = Result<T, CoreError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_core_error_retryable() {
+        // 可重试
+        assert!(CoreError::TimeoutError("推理超时".into()).is_retryable());
+        assert!(CoreError::ModelError("429 Too Many Requests".into()).is_retryable());
+        assert!(CoreError::ModelError("503 Service Unavailable".into()).is_retryable());
+        assert!(CoreError::ModelError("connection reset by peer".into()).is_retryable());
+        assert!(CoreError::ModelError("stream interrupted".into()).is_retryable());
+        assert!(CoreError::ModelError("网络连接超时".into()).is_retryable());
+    }
+
+    #[test]
+    fn test_core_error_non_retryable() {
+        // 不可重试
+        assert!(!CoreError::ModelError("401 Unauthorized".into()).is_retryable());
+        assert!(!CoreError::ModelError("404 Not Found".into()).is_retryable());
+        assert!(!CoreError::ToolError("工具不存在".into()).is_retryable());
+        assert!(!CoreError::ContextError("上下文过长".into()).is_retryable());
+        assert!(!CoreError::SessionError("会话不存在".into()).is_retryable());
+        assert!(!CoreError::Internal("内部错误".into()).is_retryable());
+    }
+}

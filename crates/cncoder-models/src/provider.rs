@@ -2201,22 +2201,25 @@ impl ModelProvider for WenxinProvider {
 
         tracing::debug!("文心一言 API 请求: {} ({} 条消息)", request.model, request.messages.len());
 
-        let response = self.client.post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(ModelError::HttpError)?;
+        // 使用 request_with_retry 进行重试（对标其他 Provider，修复无重试盲区）
+        let response = request_with_retry(
+            &self.client,
+            self.client.post(&url).json(&body),
+            DEFAULT_MAX_RETRIES,
+        )
+        .await?;
 
         if !response.status().is_success() {
             let status = response.status();
             let error_text = response.text().await.unwrap_or_default();
             return Err(ModelError::ApiError(format!(
-                "文心一言 API 返回错误 ({}): {}", status, error_text
+                "文心一言 API 返回错误 ({}): {}",
+                status, error_text
             )));
         }
 
-        let wenxin_response: serde_json::Value = response.json().await
-            .map_err(ModelError::HttpError)?;
+        let wenxin_response: serde_json::Value =
+            response.json().await.map_err(ModelError::HttpError)?;
 
         // 解析文心一言响应
         let content = wenxin_response["result"]

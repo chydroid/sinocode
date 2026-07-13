@@ -353,6 +353,7 @@ export default function Settings({ onClose }: SettingsProps) {
     default_model: "",
     context_window: 200000,
     inference_timeout_secs: 120,
+    agent_timeout_secs: 1800,
     compaction_threshold: 150000,
   });
   const [testingConnection, setTestingConnection] = useState(false);
@@ -433,6 +434,7 @@ export default function Settings({ onClose }: SettingsProps) {
             default_model: result.default_model ?? providerInfo?.models?.[0] ?? "",
             context_window: result.context_window ?? 200000,
             inference_timeout_secs: result.inference_timeout_secs ?? 120,
+            agent_timeout_secs: result.agent_timeout_secs ?? 1800,
             compaction_threshold: result.compaction_threshold ?? 150000,
           });
           setProviderModels(providerInfo?.models ?? []);
@@ -605,6 +607,7 @@ export default function Settings({ onClose }: SettingsProps) {
       await invoke("set_config", { key: "default_model", value: modelDraft.default_model });
       await invoke("set_config", { key: "context_window", value: String(modelDraft.context_window) });
       await invoke("set_config", { key: "inference_timeout_secs", value: String(modelDraft.inference_timeout_secs) });
+      await invoke("set_config", { key: "agent_timeout_secs", value: String(modelDraft.agent_timeout_secs) });
       await invoke("set_config", { key: "compaction_threshold", value: String(modelDraft.compaction_threshold) });
 
       // 更新本地 config state（检查组件是否仍挂载）
@@ -617,6 +620,7 @@ export default function Settings({ onClose }: SettingsProps) {
         default_model: modelDraft.default_model,
         context_window: modelDraft.context_window,
         inference_timeout_secs: modelDraft.inference_timeout_secs,
+        agent_timeout_secs: modelDraft.agent_timeout_secs,
         compaction_threshold: modelDraft.compaction_threshold,
       } : prev);
       setModelDirty(false);
@@ -1503,7 +1507,7 @@ export default function Settings({ onClose }: SettingsProps) {
 
             <SettingField
               label="推理超时"
-              description="模型推理超时时间（秒）"
+              description="单次模型推理超时时间（秒），默认 120"
             >
               <input
                 type="number"
@@ -1511,6 +1515,20 @@ export default function Settings({ onClose }: SettingsProps) {
                 onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("inference_timeout_secs", n); }}
                 min={10}
                 step={10}
+                className="input w-full"
+              />
+            </SettingField>
+
+            <SettingField
+              label="Agent 总超时"
+              description="整个 Agent 运行（多轮推理+工具调用）的总超时时间（秒），默认 1800（30 分钟）"
+            >
+              <input
+                type="number"
+                value={modelDraft.agent_timeout_secs}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("agent_timeout_secs", n); }}
+                min={60}
+                step={60}
                 className="input w-full"
               />
             </SettingField>

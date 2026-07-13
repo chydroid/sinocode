@@ -166,6 +166,8 @@ struct AppConfig {
     #[serde(default)]
     inference_timeout_secs: u64,
     #[serde(default)]
+    agent_timeout_secs: u64,
+    #[serde(default)]
     compaction_threshold: usize,
     #[serde(default)]
     base_url: String,
@@ -1052,8 +1054,8 @@ async fn send_message(
     // 读取当前消息历史和 Agent 配置
     let config = state.config.read().await;
     let agent_config = config.agent.clone();
-    // 保存超时值（agent_config 稍后会被 move 到 AgentLoop::new）
-    let inference_timeout_secs = agent_config.inference_timeout_secs;
+    // 整个 agent.run() 的总超时（与单次推理超时解耦，默认 1800s = 30 分钟）
+    let agent_timeout_secs = agent_config.agent_timeout_secs;
     let project_root_str = config
         .general
         .project_root
@@ -1332,9 +1334,10 @@ async fn send_message(
 
         // Task 1: 运行 Agent（使用经 slash 命令展开、模式/记忆增强后的 effective_message）
         // 使用 catch_unwind 捕获 panic，防止 Agent 静默崩溃导致前端无响应
-        // 添加超时检测：如果 Agent 运行超过 inference_timeout_secs + 60 秒仍未完成，
-        // 主动发送 error 事件，防止前端无限等待
-        let agent_timeout_secs = inference_timeout_secs as u64 + 60;
+        // 添加超时检测：如果 Agent 运行超过 agent_timeout_secs 秒仍未完成，
+        // 主动发送 error 事件，防止前端无限等待。
+        // 注意：agent_timeout_secs 与 inference_timeout_secs 解耦——
+        // 后者保护单次 LLM 调用（默认 120s），前者保护整个 agent.run()（默认 1800s）。
         let agent_run = async move {
             tracing::info!("Agent 任务开始执行，消息长度: {} 字符，超时: {}s", effective_message.len(), agent_timeout_secs);
             let timeout = tokio::time::Duration::from_secs(agent_timeout_secs);
@@ -3066,6 +3069,7 @@ async fn get_config(
         project_root: config.general.project_root.clone().unwrap_or_default(),
         context_window: config.general.context_window,
         inference_timeout_secs: config.agent.inference_timeout_secs,
+        agent_timeout_secs: config.agent.agent_timeout_secs,
         compaction_threshold: config.agent.compaction_threshold,
         base_url: config
             .general
@@ -4037,6 +4041,11 @@ async fn set_config(
             config.agent.inference_timeout_secs = value
                 .parse()
                 .map_err(|e| format!("无效的超时时间: {}", e))?;
+        }
+        "agent_timeout_secs" => {
+            config.agent.agent_timeout_secs = value
+                .parse()
+                .map_err(|e| format!("无效的 Agent 总超时时间: {}", e))?;
         }
         "compaction_threshold" => {
             config.agent.compaction_threshold = value

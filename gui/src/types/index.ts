@@ -52,6 +52,7 @@ export interface AppConfig {
   project_root: string;
   context_window: number;
   inference_timeout_secs: number;
+  agent_timeout_secs: number;
   compaction_threshold: number;
   base_url?: string;
   extended_thinking_enabled?: boolean;

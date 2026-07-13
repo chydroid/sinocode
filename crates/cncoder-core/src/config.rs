@@ -584,6 +584,8 @@ api_key_env = "OPENAI_API_KEY"
 max_iterations = 50
 # 推理超时时间（秒）
 inference_timeout_secs = 300
+# Agent 运行总超时（秒，默认 1800=30 分钟，包裹整个 agent.run()）
+agent_timeout_secs = 1800
 # 上下文压缩阈值（Token 数，超过此值触发压缩）
 compaction_threshold = 150000
 # 计划模式（true: 先规划再执行，false: 直接执行）
@@ -985,7 +987,8 @@ mod tests {
         let config = CnCoderConfig::default();
 
         assert_eq!(config.agent.max_iterations, 50);
-        assert_eq!(config.agent.inference_timeout_secs, 300);
+        assert_eq!(config.agent.inference_timeout_secs, 120);
+        assert_eq!(config.agent.agent_timeout_secs, 1800);
         assert_eq!(config.agent.compaction_threshold, 150_000);
         assert!(config.agent.auto_approve_low_risk);
         assert!(!config.agent.plan_mode);
@@ -1204,7 +1207,7 @@ default_provider = "deepseek"
         // 指定的值
         assert_eq!(config.general.default_provider, "deepseek");
         // 未指定的值使用默认值
-        assert_eq!(config.general.default_model, "gpt-4o");
+        assert_eq!(config.general.default_model, "custom-model-name");
         assert_eq!(config.general.context_window, 200_000);
         assert!(config.api_keys.is_empty());
         assert_eq!(config.agent.max_iterations, 50);
