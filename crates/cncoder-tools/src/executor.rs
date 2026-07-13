@@ -421,20 +421,6 @@ impl ToolExecutor {
             *ct = Some(tool_name.to_string());
         }
 
-        // 0. Doom Loop 检测（借鉴 MiMo-Code/OpenCode）
-        // 当相同工具以相同参数重复调用达到阈值时，拒绝执行，防止死循环
-        if let Some(count) = self.check_doom_loop(tool_name, args).await {
-            warn!(
-                "Doom Loop 检测触发：工具 '{}' 以相同参数重复调用 {} 次，拒绝执行",
-                tool_name, count
-            );
-            return Err(ToolError::PermissionDenied(format!(
-                "检测到 Doom Loop：工具 '{}' 以相同参数重复调用 {} 次。\
-                 请尝试不同的方法或检查上次工具返回的结果，避免重复相同操作。",
-                tool_name, count
-            )));
-        }
-
         // 0.5. 运行时用户授权检查：用户在权限对话框中选择"允许"或"加入白名单"后，
         // 该工具名被加入 runtime_overrides 集合，跳过 Plan Mode、权限规则等检查
         let is_user_approved = self
@@ -443,6 +429,24 @@ impl ToolExecutor {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains(tool_name);
+
+        // 0. Doom Loop 检测（借鉴 MiMo-Code/OpenCode）
+        // 当相同工具以相同参数重复调用达到阈值时，拒绝执行，防止死循环
+        // 注意：此检查在 runtime_overrides 之后，用户已批准的工具跳过 doom_loop 检查
+        // （避免 Agent 层 doom_loop 批准后 Executor 层再次拒绝导致无限权限对话框循环）
+        if !is_user_approved {
+            if let Some(count) = self.check_doom_loop(tool_name, args).await {
+                warn!(
+                    "Doom Loop 检测触发：工具 '{}' 以相同参数重复调用 {} 次，拒绝执行",
+                    tool_name, count
+                );
+                return Err(ToolError::PermissionDenied(format!(
+                    "检测到 Doom Loop：工具 '{}' 以相同参数重复调用 {} 次。\
+                     请尝试不同的方法或检查上次工具返回的结果，避免重复相同操作。",
+                    tool_name, count
+                )));
+            }
+        }
 
         // 1. 查找工具（MCP 工具不在 registry 中，但 mcp__ 前缀的工具名需要特殊处理）
         let is_mcp_tool = tool_name.starts_with("mcp__");

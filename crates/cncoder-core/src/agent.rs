@@ -109,7 +109,6 @@ pub enum AgentState {
 ///
 /// 根据 finish_reason、内容、工具调用状态判断下一步行为。
 /// 解决 cncoder 的核心问题：think-only/empty/filtered 响应被误判为最终回复。
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StepClassification {
     /// 正常完成：有文本内容，finish_reason=stop
@@ -206,13 +205,31 @@ pub enum ToolErrorClass {
 
 impl ToolErrorClass {
     /// 根据错误消息推断错误分类
+    ///
+    /// 注意：此方法基于错误消息字符串匹配，必须与 `ToolError` 的 Display 实现
+    /// （`cncoder-tools/src/error.rs`）保持同步。关键 Display 格式：
+    /// - `ToolNotFound` → "工具未注册: {0}"
+    /// - `InvalidArguments` → "工具参数错误 [{tool}]: {message}"
+    /// - `TimeoutError` → "工具执行超时: {0}"
+    /// - `PermissionDenied` → "工具权限不足: {0}"
+    /// - `ExecutionFailed` → "工具执行失败 [{tool}]: {message}"
     pub fn from_error_message(msg: &str) -> Self {
         let lower = msg.to_lowercase();
 
         // 工具不存在（需在 FileNotFound 之前检查，因为 "tool not found" 包含 "not found"）
+        // 匹配 ToolError::ToolNotFound 的 Display "工具未注册: {0}"
         if lower.contains("tool not found") || lower.contains("unknown tool")
-            || lower.contains("工具不存在") || lower.contains("工具未找到") {
+            || lower.contains("工具不存在") || lower.contains("工具未找到")
+            || lower.contains("工具未注册") {
             return Self::ToolNotFound;
+        }
+
+        // 参数无效
+        // 匹配 ToolError::InvalidArguments 的 Display "工具参数错误 [{tool}]: {message}"
+        if lower.contains("invalid argument") || lower.contains("参数无效")
+            || lower.contains("missing required") || lower.contains("缺少必要参数")
+            || lower.contains("参数验证失败") || lower.contains("工具参数错误") {
+            return Self::InvalidArguments;
         }
 
         // 文件不存在
@@ -222,16 +239,10 @@ impl ToolErrorClass {
         }
 
         // 权限不足
+        // 匹配 ToolError::PermissionDenied 的 Display "工具权限不足: {0}"
         if lower.contains("permission denied") || lower.contains("权限不足")
             || lower.contains("access denied") || lower.contains("forbidden") {
             return Self::PermissionDenied;
-        }
-
-        // 参数无效
-        if lower.contains("invalid argument") || lower.contains("参数无效")
-            || lower.contains("missing required") || lower.contains("缺少必要参数")
-            || lower.contains("参数验证失败") {
-            return Self::InvalidArguments;
         }
 
         // 网络错误
@@ -247,6 +258,7 @@ impl ToolErrorClass {
         }
 
         // 超时
+        // 匹配 ToolError::TimeoutError 的 Display "工具执行超时: {0}"
         if lower.contains("timeout") || lower.contains("timed out")
             || lower.contains("超时") {
             return Self::Timeout;
@@ -292,11 +304,13 @@ impl ToolErrorClass {
     }
 
     /// 是否需要换策略
+    ///
+    /// 注意：`FileNotFound` 已从 needs_strategy_change 中移除，因为它被标记为
+    /// `is_recoverable()`，模型可以通过换路径自我纠正，不需要策略层面的干预。
     pub fn needs_strategy_change(&self) -> bool {
         matches!(
             self,
-            Self::FileNotFound
-                | Self::PermissionDenied
+            Self::PermissionDenied
                 | Self::InvalidArguments
                 | Self::ToolNotFound
                 | Self::Persistent
@@ -1285,6 +1299,14 @@ pub struct AgentLoop {
     /// 判断是继续循环还是终止，避免 think-only/empty 响应被误判为最终回复
     last_finish_reason: Option<String>,
 
+    /// 上一次推理是否产生了思考内容（thinking delta）
+    ///
+    /// 扩展思考模式下，模型可能只返回思考内容而无文本内容（think-only）。
+    /// 此标志用于 `classify_assistant_step` 区分 ThinkOnly 和 Invalid：
+    /// - 有思考内容 + 无文本内容 → ThinkOnly（注入续写提示）
+    /// - 无思考内容 + 无文本内容 → Invalid（注入重试提示）
+    last_inference_had_thinking: bool,
+
     /// 上一次用户输入（供路由器使用）
     last_user_input: Option<String>,
 
@@ -1463,6 +1485,7 @@ impl AgentLoop {
             last_inference_usage: None,
             last_inference_model: None,
             last_finish_reason: None,
+            last_inference_had_thinking: false,
             last_user_input: None,
             extended_thinking,
             memory: None,
@@ -3344,17 +3367,51 @@ impl AgentLoop {
                         match decision {
                             Some(ApprovalDecision::Approved) | Some(ApprovalDecision::ApprovedAll) => {
                                 info!("用户批准 doom_loop 继续，清空循环状态");
-                                // 清空循环检测状态，让工具正常执行
+                                // 清空 Agent 层循环检测状态
                                 self.state.recent_tool_signatures.clear();
                                 self.state.loop_detection_count = 0;
                                 self.state.failed_approaches.clear();
                                 self.pending_permission_denied.clear();
-                                // 不添加到 runtime_overrides（doom_loop 不涉及路径/权限绕过）
+
+                                // 清空 Executor 层 doom_loop 历史
+                                // （避免 Executor 的 check_doom_loop 再次拒绝已批准的工具）
+                                self.executor.clear_doom_loop_history().await;
+
+                                // 将工具添加到 runtime_overrides，使 Executor 跳过 doom_loop 检查
+                                // （Executor 的 check_doom_loop 在 runtime_overrides 检查之后）
+                                let overrides = self.executor.context().runtime_overrides.clone();
+                                {
+                                    let mut overrides_write = overrides
+                                        .write()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    for tc in &self.pending_tool_calls {
+                                        overrides_write.insert(tc.function.name.clone());
+                                    }
+                                }
+
+                                // ApprovedAll：将工具加入持久化信任列表
+                                if matches!(decision, Some(ApprovalDecision::ApprovedAll)) {
+                                    for tc in &self.pending_tool_calls {
+                                        self.config.trusted_tools.insert(tc.function.name.clone());
+                                    }
+                                    self.save_trusted_tools().await;
+                                }
+
                                 // pending_tool_calls 保留，fire UserApproved → Executing
                                 self.handle_event(AgentEvent::UserApproved).await?;
                             }
                             Some(ApprovalDecision::Rejected { reason }) => {
                                 info!("用户拒绝 doom_loop: {}，注入策略调整提示", reason);
+                                // 为 pending_tool_calls 添加 tool_result 反馈
+                                // （避免孤儿 tool_calls 导致 API 400 错误）
+                                for tc in &self.pending_tool_calls {
+                                    let feedback = format!(
+                                        "工具 '{}' 的执行被用户拒绝（doom_loop 检测）。\
+                                         请尝试不同的方法或检查上次工具返回的结果，避免重复相同操作。",
+                                        tc.function.name
+                                    );
+                                    self.messages.push(ChatMessage::tool_result(&tc.id, &feedback));
+                                }
                                 // 记录循环状态
                                 self.state.loop_detection_count += 1;
                                 let loop_desc = self
@@ -3390,6 +3447,14 @@ impl AgentLoop {
                             }
                             None => {
                                 info!("doom_loop 审批通道关闭，自动拒绝");
+                                // 为 pending_tool_calls 添加 tool_result 反馈
+                                for tc in &self.pending_tool_calls {
+                                    let feedback = format!(
+                                        "工具 '{}' 的执行被拒绝（doom_loop 检测，审批通道关闭）。",
+                                        tc.function.name
+                                    );
+                                    self.messages.push(ChatMessage::tool_result(&tc.id, &feedback));
+                                }
                                 // 同 Rejected 处理
                                 self.state.loop_detection_count += 1;
                                 let loop_desc = self
@@ -4229,13 +4294,13 @@ failed_retries: self.state.failed_retries,
             return StepClassification::Filtered;
         }
 
-        // 4. 无文本内容 → 检查是否为 think-only 或 invalid
+        // 4. 无文本内容 → 区分 ThinkOnly 和 Invalid
         let content_trimmed = content.trim();
         if content_trimmed.is_empty() {
-            // 检查是否有思考内容（通过事件历史判断）
-            // 如果 finish_reason 是 stop 但内容为空，可能是 think-only
-            if finish_reason.as_deref() == Some("stop") {
-                return StepClassification::Invalid;
+            // 如果有思考内容但无文本内容 → ThinkOnly
+            // （扩展思考模式下，模型可能只返回思考内容而无文本输出）
+            if self.last_inference_had_thinking {
+                return StepClassification::ThinkOnly;
             }
             return StepClassification::Invalid;
         }
@@ -4887,44 +4952,44 @@ failed_retries: self.state.failed_retries,
     ///
     /// 这防止了"模型说要做但没做"导致的任务卡住。
     fn looks_like_task_intent(content: &str) -> bool {
-        let content_lower = content.to_lowercase();
-        // 中文任务意图词
-        let cn_intents = [
-            "让我",
-            "我需要",
-            "我将",
-            "我来",
-            "我先",
-            "我准备",
-            "接下来",
-            "首先",
-            "让我先",
-            "我需要先",
-            "查看当前",
-            "检查目录",
-            "创建文件",
-            "了解当前",
-        ];
-        // 英文任务意图词
-        let en_intents = [
-            "let me",
-            "i need to",
-            "i will",
-            "i'll",
-            "let's",
-            "first, let",
-            "i should",
-            "i'm going to",
-            "let me check",
-            "let me look",
-            "let me create",
-            "let me see",
-        ];
+        // 改进策略：只在内容**开头**匹配意图短语，且内容较短（像计划而非最终总结）
+        //
+        // 误判问题：旧实现用 `contains()` 在任意位置匹配，导致正常最终回复
+        // （如"让我总结一下完成的工作"）被误判为 TextToolCall。
+        //
+        // 新策略：
+        // 1. 内容必须以意图短语开头（trim 后）
+        // 2. 内容长度不超过 500 字符（长内容通常是最终回复）
+        // 3. 排除含总结性关键词的内容（如"完成"、"总结"、"已创建"等过去时表达）
 
-        let has_cn_intent = cn_intents.iter().any(|s| content_lower.contains(s));
-        let has_en_intent = en_intents.iter().any(|s| content_lower.contains(s));
+        let trimmed = content.trim();
+        if trimmed.is_empty() || trimmed.len() > 500 {
+            return false;
+        }
 
-        has_cn_intent || has_en_intent
+        // 排除总结性内容（过去时/完成时表达）
+        let content_lower = trimmed.to_lowercase();
+        let completion_keywords = [
+            "已完成", "已经完成", "任务完成", "总结", "总结一下",
+            "以上就是", "已经创建", "已经修改", "已经删除",
+            "i have", "i've", "completed", "finished", "done",
+            "successfully", "created the", "modified the",
+        ];
+        if completion_keywords.iter().any(|k| content_lower.contains(k)) {
+            return false;
+        }
+
+        // 检查是否以意图短语开头（仅开头匹配）
+        let starts_with_intent = [
+            "让我", "我需要", "我将", "我来", "我先", "我准备",
+            "接下来我", "首先我", "让我先", "我需要先",
+            "let me", "i need to", "i will ", "i'll ", "i'm going to",
+            "first, let me", "i should",
+        ]
+        .iter()
+        .any(|s| content_lower.starts_with(s));
+
+        starts_with_intent
     }
 
     /// 检测文本中的 ngram 重复模式
@@ -5995,6 +6060,8 @@ failed_retries: self.state.failed_retries,
         let mut last_usage: Option<cncoder_models::types::Usage> = None;
         let mut rule_trigger: Option<crate::stream_rules::RuleTriggerResult> = None;
         let mut finish_reason: Option<String> = None;
+        // 重置思考标志（在本次推理中如果收到 thinking delta 会被设为 true）
+        self.last_inference_had_thinking = false;
 
         while let Some(chunk_result) = stream.next().await {
             match chunk_result {
@@ -6012,6 +6079,7 @@ failed_retries: self.state.failed_retries,
 
                         // 处理思考增量（扩展思考模式）
                         if let Some(thinking_delta) = choice.delta.thinking {
+                            self.last_inference_had_thinking = true;
                             let _ = self
                                 .event_tx
                                 .send(AgentStreamEvent::Thinking {
@@ -7585,7 +7653,17 @@ mod tests {
             // ToolExecutionComplete 后状态回到 BuildingPrompt，iteration +1
         }
 
-        // 3 次循环后 iteration=3，下一次 PromptBuilt 检查应触发迭代限制
+        // 3 次循环后 iteration=3，maxSteps 机制：第一次触发注入收尾提示
+        // （不直接报错，给模型最后一次收尾机会）
+        let state = agent.handle_event(AgentEvent::PromptBuilt).await.unwrap();
+        assert_eq!(state, AgentState::BuildingPrompt);
+        assert!(agent.state.max_iterations_nudge_injected);
+
+        // 第二次触发（已注入过收尾提示）→ Error
+        // 需要先走一轮推理让 iteration 再次 >= max_iterations
+        // 由于 nudge 已注入，step_infer 会使用 ToolChoice::None
+        // 这里直接验证第二次 PromptBuilt 触发 Error
+        // （iteration 仍 >= max_iterations 且 nudge_injected == true）
         let state = agent.handle_event(AgentEvent::PromptBuilt).await.unwrap();
         assert_eq!(state, AgentState::Error);
     }
@@ -8053,7 +8131,8 @@ mod tests {
 
     #[test]
     fn test_error_classification_needs_strategy_change() {
-        assert!(ToolErrorClass::FileNotFound.needs_strategy_change());
+        // FileNotFound 已从 needs_strategy_change 中移除（标记为 is_recoverable）
+        assert!(!ToolErrorClass::FileNotFound.needs_strategy_change());
         assert!(ToolErrorClass::PermissionDenied.needs_strategy_change());
         assert!(ToolErrorClass::InvalidArguments.needs_strategy_change());
         assert!(ToolErrorClass::ToolNotFound.needs_strategy_change());
