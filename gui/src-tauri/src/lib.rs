@@ -1814,6 +1814,14 @@ async fn stop_inference(
     };
 
     if let Some(handle) = handle_to_abort {
+        // 读取当前 session_id，用于发送 done 事件
+        let session_id = state
+            .current_session_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default();
+
         // 先 abort tokio task，取消整个 agent_run + event_consume
         // abort 会在下一个 await 点取消 task，包括 approval_rx.recv().await
         handle.abort();
@@ -1829,7 +1837,7 @@ async fn stop_inference(
         // done 事件在 useAgent 中会 setIsRunning(false)，在 appendEvents 中仅 flushStreaming 不生成显示项。
         let event_data = AgentEventData {
             event_type: "done".to_string(),
-            session_id: String::new(),
+            session_id,
             data: serde_json::json!({ "message": "任务已取消" }),
         };
         if let Err(e) = app_handle.emit("agent-event", &event_data) {
@@ -4497,6 +4505,20 @@ async fn delete_session(
     state: tauri::State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<(), String> {
+    // 检查是否为当前活跃会话且 Agent 正在运行
+    {
+        let current_sid = state.current_session_id.read().await.clone();
+        if current_sid.as_deref() == Some(&id) {
+            let handle_guard = state.agent_handle.read().await;
+            if handle_guard.is_some() {
+                return Err("无法删除正在运行推理的会话，请先停止任务".to_string());
+            }
+            // 清除当前会话 ID
+            drop(handle_guard);
+            *state.current_session_id.write().await = None;
+        }
+    }
+
     state
         .session_store
         .delete(&id)
@@ -4581,6 +4603,9 @@ async fn resume_session(
             tracing::info!("恢复会话前取消正在运行的 Agent");
         }
     }
+
+    // 清除审批通道（与 stop_inference/new_session 保持一致）
+    *state.approval_tx.write().await = None;
 
     // 从存储加载会话数据
     let data = state

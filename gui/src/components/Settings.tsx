@@ -478,6 +478,7 @@ export default function Settings({ onClose }: SettingsProps) {
       await invoke("set_config", { key, value });
       if (!mountedRef.current) return;
       setSavedKey(key);
+      if (savedKeyTimerRef.current) clearTimeout(savedKeyTimerRef.current);
       const timer = setTimeout(() => {
         if (mountedRef.current) setSavedKey(null);
       }, 1500);
@@ -631,7 +632,16 @@ export default function Settings({ onClose }: SettingsProps) {
       toast("success", "模型配置已保存", 3000);
     } catch (err) {
       const errMsg = String(err);
-      toast("error", `保存失败：${errMsg}`, 6000);
+      // 部分配置可能已保存（set_config 是逐个执行的），重新加载配置以同步本地状态
+      toast("error", `保存失败：${errMsg}（部分配置可能已保存，正在重新加载）`, 6000);
+      try {
+        const freshConfig = await invoke<Record<string, unknown>>("get_config");
+        if (mountedRef.current && freshConfig) {
+          setConfig(freshConfig as any);
+        }
+      } catch {
+        // 重新加载也失败，用户需手动检查
+      }
     } finally {
       if (mountedRef.current) setTestingConnection(false);
     }
@@ -963,6 +973,7 @@ export default function Settings({ onClose }: SettingsProps) {
       enabled: true,
       status_message: null,
     };
+    const prev = hooksList;
     const updated = [...hooksList, hook];
     setHooksList(updated);
     setNewHookCommand("");
@@ -970,22 +981,26 @@ export default function Settings({ onClose }: SettingsProps) {
       await invoke("save_hooks", { hooks: updated });
       toast("success", "Hook 已添加");
     } catch (err) {
+      setHooksList(prev); // 回滚乐观更新
       toast("error", `保存 Hook 失败: ${err}`);
     }
   }, [newHookEvent, newHookCommand, hooksList]);
 
   const deleteHook = useCallback(async (index: number) => {
+    const prev = hooksList;
     const updated = hooksList.filter((_, i) => i !== index);
     setHooksList(updated);
     try {
       await invoke("save_hooks", { hooks: updated });
       toast("success", "Hook 已删除");
     } catch (err) {
+      setHooksList(prev); // 回滚乐观更新
       toast("error", `保存 Hook 失败: ${err}`);
     }
   }, [hooksList]);
 
   const toggleHook = useCallback(async (index: number) => {
+    const prev = hooksList;
     const updated = hooksList.map((h, i) =>
       i === index ? { ...h, enabled: !h.enabled } : h
     );
@@ -993,6 +1008,7 @@ export default function Settings({ onClose }: SettingsProps) {
     try {
       await invoke("save_hooks", { hooks: updated });
     } catch (err) {
+      setHooksList(prev); // 回滚乐观更新
       toast("error", `保存 Hook 失败: ${err}`);
     }
   }, [hooksList]);

@@ -5172,9 +5172,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 检测中英文完成信号，避免误判（如"完成了一个步骤"不触发，"全部完成"才触发）。
     fn detect_task_completion(content: &str) -> bool {
         // 只检测最后 500 个字符，避免长输出中的误判
+        // 注意：必须从字符边界开始切片，否则 UTF-8 多字节字符（如中文）会 panic
         let tail = if content.len() > 500 {
-            let start = content.len() - 500;
-            let start = content[start..].char_indices().next().map(|(i, _)| i).unwrap_or(0);
+            let mut start = content.len() - 500;
+            while start < content.len() && !content.is_char_boundary(start) {
+                start += 1;
+            }
             &content[start..]
         } else {
             content
@@ -7192,6 +7195,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     content.push_str(&continuation);
                     // 如果续写后仍然 length，继续循环；否则退出
                     if finish_reason.as_deref() != Some("length") {
+                        // 续写完成，移除临时消息（assistant + user continue），避免污染历史
+                        self.messages.pop(); // user continue
+                        self.messages.pop(); // assistant
                         break;
                     }
                     // 移除最后两条消息（assistant + user continue），避免污染历史

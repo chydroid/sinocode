@@ -317,15 +317,16 @@ impl ToolExecutor {
             }
         }
 
-        // 3. 路径安全检查（对带 file_path 参数的文件操作工具）
+        // 3. 路径安全检查（对带路径参数的文件操作工具）
         // 预检查路径是否在工作目录内、是否为受保护文件
-        if let Some(file_path) = args
-            .get("file_path")
-            .or_else(|| args.get("path"))
-            .and_then(|v| v.as_str())
-        {
-            if let Some(reason) = self.check_path_permission(file_path) {
-                return Some(reason);
+        // 覆盖所有路径参数名：file_path/path（write_file/edit_file）、
+        // file（insert_at_line/replace_lines/multi_edit/syntax_aware_edit）、
+        // source/destination（move_file/copy_file）
+        for key in &["file_path", "path", "file", "source", "destination"] {
+            if let Some(file_path) = args.get(*key).and_then(|v| v.as_str()) {
+                if let Some(reason) = self.check_path_permission(file_path) {
+                    return Some(reason);
+                }
             }
         }
 
@@ -2089,12 +2090,45 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
         })
         .unwrap_or(false);
     if is_current_tool_approved {
+        // 已授权工具仍保留路径遍历和受保护文件检查，防止安全绕过
         let path = Path::new(file_path);
         let working_dir = PathBuf::from(&context.working_dir);
-        if path.is_absolute() {
-            return Ok(normalize_path(path));
+
+        // 保留路径遍历检查（即使已授权，也不允许 .. 组件）
+        if path.components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(ToolError::PermissionDenied(format!(
+                "路径遍历不允许: {}",
+                file_path
+            )));
         }
-        return Ok(normalize_path(&working_dir.join(path)));
+
+        let full_path = if path.is_absolute() {
+            normalize_path(path)
+        } else {
+            normalize_path(&working_dir.join(path))
+        };
+
+        // 保留受保护文件检查（防止授权工具读取 .env、.ssh 等敏感文件）
+        let root_normalized = normalize_path(&working_dir);
+        let relative_to_root = full_path
+            .strip_prefix(&root_normalized)
+            .unwrap_or(&full_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for protected in &context.protected_files {
+            let protected_normalized = protected.replace('\\', "/");
+            let protected_trimmed = protected_normalized.trim_end_matches('/');
+            if relative_to_root == protected_trimmed
+                || relative_to_root.starts_with(&format!("{}/", protected_trimmed))
+            {
+                return Err(ToolError::PermissionDenied(format!(
+                    "访问受保护文件被拒绝: {}",
+                    file_path
+                )));
+            }
+        }
+
+        return Ok(full_path);
     }
 
     let path = Path::new(file_path);
@@ -2122,24 +2156,12 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
     }
 
     // 拒绝路径遍历（.. 作为路径组件，而非文件名中的子串）
+    // 跨平台：Path::components() 在 Windows 上也正确识别 .. 组件（含反斜杠路径）
     if path.components().any(|c| c == std::path::Component::ParentDir) {
         return Err(ToolError::PermissionDenied(format!(
             "路径遍历不允许: {}",
             file_path
         )));
-    }
-
-    // Windows 上额外检查反斜杠路径遍历和绝对路径
-    #[cfg(target_os = "windows")]
-    {
-        let path_str = path.to_string_lossy();
-        if path_str.contains("..\\") || path_str.contains("\\..") {
-            return Err(ToolError::PermissionDenied(format!(
-                "路径遍历不允许: {}",
-                file_path
-            )));
-        }
-        // 注：绝对路径已在上方处理，这里不再需要检查 C:\ D:\ 等
     }
 
     let full_path = normalize_path(&working_dir.join(path));
@@ -3880,18 +3902,14 @@ async fn execute_search_content_fallback(
 // 危险命令黑名单
 // =============================================================================
 
-/// 危险命令黑名单
+/// 危险命令黑名单（子串匹配）
 ///
 /// 包含可能对系统造成严重破坏的命令模式。
-/// 注意：`format` 只匹配独立命令，不匹配 `rustfmt` 等安全命令。
+/// 注意：路径类危险命令（rm -rf / 等）在 EXACT_DANGEROUS 中精确匹配，
+/// 避免子串匹配误报（如 `rm -rf /tmp` 不应匹配 `rm -rf /`）。
 const DANGEROUS_COMMANDS: &[&str] = &[
-    "rm -rf /",
     "rm -rf /*",
-    "rm -rf ~",
     "rm -rf ~/*",
-    "rm -r -f /",
-    "rm -r -f ~",
-    "rm -rf $home",
     "rm -rf $home/",
     "del /s /q C:\\",
     "format ",
@@ -3908,6 +3926,18 @@ const DANGEROUS_COMMANDS: &[&str] = &[
     "dd of=/dev/sda",
 ];
 
+/// 路径根目录类危险命令（精确匹配）
+///
+/// 这些命令删除整个根目录或 home 目录，必须精确匹配，
+/// 不能用子串匹配，否则 `rm -rf /tmp/foo` 会被误拦。
+const EXACT_DANGEROUS: &[&str] = &[
+    "rm -rf /",
+    "rm -r -f /",
+    "rm -rf ~",
+    "rm -r -f ~",
+    "rm -rf $home",
+];
+
 /// 检查命令是否危险
 ///
 /// 通过黑名单匹配、模式匹配和正则检测危险命令。
@@ -3917,7 +3947,14 @@ pub fn is_dangerous_command(command: &str) -> bool {
     // 归一化空白：将连续空白压缩为单空格，堵住 `|  sh`/`|sh` 等绕过
     let cmd_normalized: String = cmd_lower.split_whitespace().collect::<Vec<_>>().join(" ");
 
-    // 精确匹配黑名单
+    // 精确匹配路径类危险命令（避免 rm -rf /tmp 误报）
+    for dangerous in EXACT_DANGEROUS {
+        if &cmd_normalized == dangerous {
+            return true;
+        }
+    }
+
+    // 子串匹配其他危险命令
     for dangerous in DANGEROUS_COMMANDS {
         if cmd_normalized.contains(&dangerous.to_lowercase()) {
             return true;

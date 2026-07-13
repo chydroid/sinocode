@@ -63,7 +63,15 @@ export function useAgent() {
     if (pendingRef.current.length === 0) return;
     const batch = pendingRef.current;
     pendingRef.current = [];
-    setEvents(prev => prev.concat(batch));
+    // 限制 events 数组大小，防止长会话内存泄漏
+    // 保留最近 2000 条事件，旧事件已由 ChatPanel 的 processedEventCountRef 处理
+    setEvents(prev => {
+      const next = prev.concat(batch);
+      if (next.length > 2000) {
+        return next.slice(-2000);
+      }
+      return next;
+    });
   }, []);
 
   const push = useCallback((ev: AgentStreamEvent, immediate = false) => {
@@ -342,6 +350,11 @@ export function useAgent() {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
+    if (noEventTimerRef.current) {
+      clearTimeout(noEventTimerRef.current);
+      noEventTimerRef.current = null;
+    }
+    firstEventReceivedRef.current = false;
     pendingRef.current = [];
     setEvents([]);
     setTokenCount(0);
