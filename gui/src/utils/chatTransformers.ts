@@ -249,6 +249,12 @@ export function appendEvents(
         flushStreaming();
         newItems.push({ type: "approval", tools: event.tools || [] });
         break;
+      case "permission_required": {
+        flushStreaming();
+        const permTools = (event.tools as unknown as Array<{ tool_name: string; reason: string; args: string }>) || [];
+        newItems.push({ type: "permission", tools: permTools });
+        break;
+      }
       case "error":
         flushStreaming();
         newItems.push({ type: "error", content: event.content || "未知错误" });

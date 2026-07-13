@@ -2066,11 +2066,21 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 match serde_json::from_str::<Vec<String>>(&data) {
                     Ok(tools) => {
                         let count = tools.len();
-                        for name in tools {
-                            self.config.trusted_tools.insert(name);
+                        // 同步到 runtime_overrides，使执行器 check_permission 跳过已信任工具
+                        // 否则即使 trusted_tools 中有该工具，check_permission（仅查 runtime_overrides）
+                        // 仍会返回 Some(reason) 触发权限对话框
+                        let overrides = self.executor.context().runtime_overrides.clone();
+                        {
+                            let mut overrides_write = overrides
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner());
+                            for name in &tools {
+                                self.config.trusted_tools.insert(name.clone());
+                                overrides_write.insert(name.clone());
+                            }
                         }
                         if count > 0 {
-                            info!("已加载 {} 个信任工具", count);
+                            info!("已加载 {} 个信任工具（已同步到 runtime_overrides）", count);
                         }
                     }
                     Err(e) => {

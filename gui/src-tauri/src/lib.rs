@@ -1075,6 +1075,10 @@ async fn send_message(
     // 设置项目根目录（加载 AGENTS.md 项目指令 + 任务树 + 技术栈检测）
     agent.set_project_root(std::path::PathBuf::from(&project_root_str));
 
+    // 加载信任工具白名单（从 .cncoder/trusted_tools.json）
+    // 使执行器 check_permission 跳过已信任工具，避免每次会话都弹出权限对话框
+    agent.load_trusted_tools().await;
+
     // 设置路由器
     {
         let router = state.router.read().await;
@@ -1801,6 +1805,7 @@ async fn get_messages(
 #[tauri::command]
 async fn stop_inference(
     state: tauri::State<'_, Arc<AppState>>,
+    app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     // 先取出句柄并释放锁，避免嵌套锁获取导致死锁
     let handle_to_abort = {
@@ -1809,10 +1814,27 @@ async fn stop_inference(
     };
 
     if let Some(handle) = handle_to_abort {
+        // 先 abort tokio task，取消整个 agent_run + event_consume
+        // abort 会在下一个 await 点取消 task，包括 approval_rx.recv().await
         handle.abort();
-        // 锁 A 已释放，再获取锁 B
+
+        // 清除审批通道（避免泄漏；此时 Agent task 已被取消，不会再使用）
         *state.approval_tx.write().await = None;
-        tracing::info!("用户中断 Agent 推理");
+
+        // 向前端发送 error 事件，让 UI 停止转圈
+        // 关键：abort 后 tokio::join! 之后的代码（result_rx.await、会话保存、done/error 事件）
+        // 全部不会执行，event_consume 也不会发送残余事件。
+        // 因此必须显式发送 error 事件到前端，否则前端永远收不到 done/error 事件。
+        let event_data = AgentEventData {
+            event_type: "error".to_string(),
+            session_id: String::new(), // 前端会忽略空的 session_id
+            data: serde_json::json!({ "message": "任务已取消" }),
+        };
+        if let Err(e) = app_handle.emit("agent-event", &event_data) {
+            tracing::warn!("发送取消事件到前端失败: {}", e);
+        }
+
+        tracing::info!("用户中断 Agent 推理，已发送取消事件到前端");
         Ok(())
     } else {
         Err("当前没有正在运行的推理任务".to_string())
