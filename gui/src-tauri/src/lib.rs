@@ -1821,20 +1821,22 @@ async fn stop_inference(
         // 清除审批通道（避免泄漏；此时 Agent task 已被取消，不会再使用）
         *state.approval_tx.write().await = None;
 
-        // 向前端发送 error 事件，让 UI 停止转圈
+        // 向前端发送 done 事件，让 UI 停止转圈
         // 关键：abort 后 tokio::join! 之后的代码（result_rx.await、会话保存、done/error 事件）
         // 全部不会执行，event_consume 也不会发送残余事件。
-        // 因此必须显式发送 error 事件到前端，否则前端永远收不到 done/error 事件。
+        // 因此必须显式发送 done 事件到前端，否则前端永远收不到 done/error 事件。
+        // 使用 done 而非 error：取消是用户主动行为，不应显示为错误消息。
+        // done 事件在 useAgent 中会 setIsRunning(false)，在 appendEvents 中仅 flushStreaming 不生成显示项。
         let event_data = AgentEventData {
-            event_type: "error".to_string(),
-            session_id: String::new(), // 前端会忽略空的 session_id
+            event_type: "done".to_string(),
+            session_id: String::new(),
             data: serde_json::json!({ "message": "任务已取消" }),
         };
         if let Err(e) = app_handle.emit("agent-event", &event_data) {
             tracing::warn!("发送取消事件到前端失败: {}", e);
         }
 
-        tracing::info!("用户中断 Agent 推理，已发送取消事件到前端");
+        tracing::info!("用户中断 Agent 推理，已发送 done 事件到前端");
         Ok(())
     } else {
         Err("当前没有正在运行的推理任务".to_string())
@@ -4799,8 +4801,13 @@ async fn submit_approval(
     reason: Option<String>,
     approve_all: Option<bool>,
 ) -> Result<(), String> {
-    let mut tx_guard = state.approval_tx.write().await;
-    if let Some(tx) = tx_guard.take() {
+    // 用读锁 clone Sender，立即释放锁，避免持锁跨 await 阻塞 stop_inference/send_message
+    // clone 而非 take：保留 Sender 在 state 中，使同一会话内的后续审批仍可使用
+    let tx = {
+        let tx_guard = state.approval_tx.read().await;
+        tx_guard.as_ref().cloned()
+    };
+    if let Some(tx) = tx {
         let decision = if approved {
             if approve_all.unwrap_or(false) {
                 ApprovalDecision::ApprovedAll

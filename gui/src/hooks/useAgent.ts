@@ -139,6 +139,9 @@ export function useAgent() {
           case "user":
             push(streamEvent, true);
             break;
+          case "inference_start":
+            // 推理开始事件：仅用于状态指示，不产生显示项，无需 push
+            break;
           case "token":
             push(streamEvent);
             break;
@@ -252,6 +255,10 @@ export function useAgent() {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
+      if (noEventTimerRef.current) {
+        clearTimeout(noEventTimerRef.current);
+        noEventTimerRef.current = null;
+      }
       pendingRef.current = [];
       unlistenRef.current?.();
       unlistenRef.current = null;
@@ -358,6 +365,13 @@ export function useAgent() {
       }
     } catch (e) {
       console.error("停止推理失败:", e);
+      // 即使 invoke 失败也必须重置 isRunning，否则 spinner 永久旋转
+      isRunningRef.current = false;
+      setIsRunning(false);
+      if (noEventTimerRef.current) {
+        clearTimeout(noEventTimerRef.current);
+        noEventTimerRef.current = null;
+      }
     }
   }, []);
 

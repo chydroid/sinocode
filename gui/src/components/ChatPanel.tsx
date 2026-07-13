@@ -566,6 +566,23 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
   }, [agent.events, agent.isRunning, activeSessionId]);
 
+  // 独立处理 isRunning 变为 false 时的状态清理
+  // 当 stopInference 被调用但后端未发出新事件时（如 abort 后无残余事件），
+  // 上面的 useEffect 会因 events 无增长而早返回，导致 isLoading 永远为 true、spinner 永久旋转。
+  // 此 effect 确保无论是否有新事件，isRunning=false 时都会清理 loading 状态。
+  useEffect(() => {
+    if (!agent.isRunning) {
+      setSessions((prev) =>
+        prev.map((session) =>
+          session.isLoading
+            ? { ...session, isLoading: false, streamingAssistant: null }
+            : session
+        )
+      );
+      runningSessionIdRef.current = null;
+    }
+  }, [agent.isRunning]);
+
   // 发送消息
   const handleSend = async () => {
     const trimmed = input.trim();
