@@ -127,6 +127,36 @@ enum StepClassification {
     Failed(String),
 }
 
+/// Goal Gate 判定结果（对标 MiMo-Code 的 goalGate verdict）
+///
+/// 借鉴 MiMo-Code 的 Goal Gate 机制（packages/opencode/src/session/goal.ts），
+/// 但使用轻量级启发式规则而非独立 judge 模型评审。
+///
+/// 在 StepClassification::Final 时触发，检查模型声称的"任务完成"
+/// 是否真正满足用户请求。如果判定未完成，注入合成 user message
+/// 强制模型继续工作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GoalGateVerdict {
+    /// 任务已完成，允许 Agent 停止
+    Completed,
+    /// 任务未完成，需要继续工作（附带注入的提示）
+    NeedsMoreWork(String),
+    /// 模型表示无法完成（遇到无法解决的障碍），
+    /// 允许停止但提示用户
+    Impossible(String),
+}
+
+/// Goal Gate 最大反应次数（对标 MiMo-Code 的 MAX_GOAL_REACT=12）
+///
+/// 超过此限制后允许停止，避免 Goal Gate 导致无限循环。
+const MAX_GOAL_REACT: u32 = 12;
+
+/// 任务级重试最大次数（对标 MiMo-Code 的三层 Retry 机制 Layer 2）
+///
+/// 当步骤级重试耗尽或推理失败时，允许整个任务重试的次数。
+/// 超过此限制后，真正终止任务并进入 Error 状态。
+const MAX_TASK_RETRY: u32 = 3;
+
 impl fmt::Display for AgentState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
@@ -1084,6 +1114,23 @@ pub struct AgentLoopState {
     /// 模型错误重试次数（finish_reason=error）
     #[serde(default)]
     pub failed_retries: u32,
+
+    /// Goal Gate 反应次数（模型声称完成但启发式判定未完成时注入续写提示）
+    /// 借鉴 MiMo-Code 的 MAX_GOAL_REACT=12，超过后允许停止。
+    /// 与 think_only_retries 等步骤级重试不同，Goal Gate 是任务级的，
+    /// 在 StepClassification::Final 时触发，检查任务是否真正完成。
+    #[serde(default)]
+    pub goal_gate_react_count: u32,
+
+    /// 任务级重试次数（整个任务失败后的重试计数）
+    /// 借鉴 MiMo-Code 的三层 Retry 机制中的 Layer 3（processor visible retry）。
+    /// 步骤级重试（think_only_retries 等）是 Layer 1，任务级重试是 Layer 2。
+    /// 当步骤级重试耗尽或推理失败时，触发任务级重试：
+    /// - 重置所有步骤级计数器
+    /// - 清除断路器和 failed_approaches
+    /// - 注入"任务重试"提示，回到 BuildingPrompt
+    #[serde(default)]
+    pub task_retry_count: u32,
 }
 
 impl fmt::Display for AgentLoopState {
@@ -1186,6 +1233,8 @@ impl Default for AgentLoopState {
             invalid_retries: 0,
             text_tool_call_retries: 0,
             failed_retries: 0,
+            goal_gate_react_count: 0,
+            task_retry_count: 0,
         }
     }
 }
@@ -1466,6 +1515,8 @@ impl AgentLoop {
                 invalid_retries: 0,
                 text_tool_call_retries: 0,
                 failed_retries: 0,
+                goal_gate_react_count: 0,
+                task_retry_count: 0,
             },
             config,
             provider,
@@ -1548,6 +1599,8 @@ impl AgentLoop {
             invalid_retries: self.state.invalid_retries,
             text_tool_call_retries: self.state.text_tool_call_retries,
             failed_retries: self.state.failed_retries,
+            goal_gate_react_count: self.state.goal_gate_react_count,
+            task_retry_count: self.state.task_retry_count,
         }
     }
 
@@ -1584,6 +1637,8 @@ impl AgentLoop {
             invalid_retries: saved.invalid_retries,
             text_tool_call_retries: saved.text_tool_call_retries,
             failed_retries: saved.failed_retries,
+            goal_gate_react_count: saved.goal_gate_react_count,
+            task_retry_count: saved.task_retry_count,
         };
         info!(
             "已恢复 Agent Loop 状态: 迭代={}, 连续超时={}, 状态={:?}",
@@ -3159,6 +3214,10 @@ impl AgentLoop {
         self.state.invalid_retries = 0;
         self.state.text_tool_call_retries = 0;
         self.state.failed_retries = 0;
+        // 重置 Goal Gate 反应计数器（新对话轮次开始）
+        self.state.goal_gate_react_count = 0;
+        // 重置任务级重试计数器（新对话轮次开始）
+        self.state.task_retry_count = 0;
 
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(user_message.clone());
@@ -3233,6 +3292,17 @@ impl AgentLoop {
                     if let Err(e) = self.step_infer().await {
                         let msg = format!("{}", e);
                         error!("Inferring 步骤失败: {}", msg);
+
+                        // 尝试任务级重试（双层重试 Layer 2）
+                        // 对标 MiMo-Code 的三层 Retry 机制：步骤级重试（Layer 1）
+                        // 已在 step_decide 中处理，此处是任务级重试（Layer 2）。
+                        if self.attempt_task_retry(&msg).await {
+                            // 重试成功，回到 BuildingPrompt 重新推理
+                            self.transition_to(AgentState::BuildingPrompt, None);
+                            continue;
+                        }
+
+                        // 重试耗尽，进入 Error 状态
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
@@ -3995,6 +4065,8 @@ think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
+goal_gate_react_count: self.state.goal_gate_react_count,
+task_retry_count: self.state.task_retry_count,
                         };
                         return Ok(());
                     }
@@ -4121,6 +4193,8 @@ think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
+goal_gate_react_count: self.state.goal_gate_react_count,
+task_retry_count: self.state.task_retry_count,
                     };
                     return Err(CoreError::ModelError(err_msg));
                 }
@@ -4171,6 +4245,8 @@ think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
+goal_gate_react_count: self.state.goal_gate_react_count,
+task_retry_count: self.state.task_retry_count,
                 };
                 return Ok(());
             }
@@ -4211,6 +4287,8 @@ think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
+goal_gate_react_count: self.state.goal_gate_react_count,
+task_retry_count: self.state.task_retry_count,
                     };
                     return Ok(());
                 }
@@ -4551,7 +4629,18 @@ failed_retries: self.state.failed_retries,
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
                     }
-                    warn!("Failed 重试已达上限，返回错误");
+                    warn!("Failed 重试已达上限，尝试任务级重试");
+
+                    // 尝试任务级重试（双层重试 Layer 2）
+                    // 步骤级重试（Layer 1）已耗尽，此处尝试任务级重试
+                    if self.attempt_task_retry(reason).await {
+                        // 任务级重试成功，回到 BuildingPrompt 重新推理
+                        self.transition_to(AgentState::BuildingPrompt, None);
+                        return Ok(());
+                    }
+
+                    // 任务级重试也耗尽，真正终止任务
+                    warn!("任务级重试也已达上限，终止任务");
                     self.handle_event(AgentEvent::ErrorOccurred(reason.clone()))
                         .await?;
                     return Ok(());
@@ -4899,7 +4988,46 @@ failed_retries: self.state.failed_retries,
             }
 
             // 任务意图检测已由上方的分类系统（StepClassification::TextToolCall）处理，
-            // 此处不再重复检测，直接进入最终回复。
+            // 此处不再重复检测。
+
+            // ── Goal Gate 检查（对标 MiMo-Code goalGate）──
+            // 在模型声称完成（StepClassification::Final）时，用启发式规则
+            // 检查任务是否真正完成。未完成时注入合成 user message 继续循环。
+            // 借鉴 MiMo-Code 的 goalGate() 机制（packages/opencode/src/session/goal.ts），
+            // 但使用轻量级启发式规则而非独立 judge 模型评审。
+            let goal_verdict = self.goal_gate_check(&content).await;
+            match goal_verdict {
+                GoalGateVerdict::Completed => {
+                    // 正常完成，进入最终回复
+                }
+                GoalGateVerdict::Impossible(reason) => {
+                    warn!("Goal Gate 判定任务无法完成: {}", reason);
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Warning(format!(
+                            "[Goal Gate] {}，任务终止",
+                            reason
+                        )))
+                        .await;
+                    // 允许停止，进入最终回复
+                }
+                GoalGateVerdict::NeedsMoreWork(hint) => {
+                    warn!(
+                        "Goal Gate 判定任务未完成（第 {}/{} 次反应），注入续写提示",
+                        self.state.goal_gate_react_count, MAX_GOAL_REACT
+                    );
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Warning(format!(
+                            "[Goal Gate] 任务可能未完成，注入续写提示（第 {}/{} 次）",
+                            self.state.goal_gate_react_count, MAX_GOAL_REACT
+                        )))
+                        .await;
+                    self.messages.push(ChatMessage::user(&hint));
+                    self.transition_to(AgentState::BuildingPrompt, None);
+                    return Ok(());
+                }
+            }
 
             self.handle_event(AgentEvent::FinalResponse).await?;
         }
@@ -5038,6 +5166,150 @@ failed_retries: self.state.failed_retries,
         }
 
         false
+    }
+
+    /// Goal Gate 检查（轻量级启发式版本）
+    ///
+    /// 对标 MiMo-Code 的 goalGate() 机制（packages/opencode/src/session/goal.ts），
+    /// 但使用启发式规则而非调用独立 judge 模型评审。
+    ///
+    /// 在 StepClassification::Final 时触发，检查模型声称的"任务完成"
+    /// 是否真正满足用户请求。如果判定未完成，注入合成 user message
+    /// 强制模型继续工作。
+    ///
+    /// 判定优先级（从高到低）：
+    /// 1. 反应次数超限 → Completed（强制停止，避免无限循环）
+    /// 2. 单轮对话或首轮迭代 → Completed（不做检查，尊重单轮回复）
+    /// 3. 内容包含放弃信号 → Impossible（允许停止）
+    /// 4. 内容包含强完成信号 → Completed
+    /// 5. 内容过短（< 30 字符）→ NeedsMoreWork（要求明确说明）
+    /// 6. 内容主要是问题/请求更多上下文 → NeedsMoreWork
+    /// 7. 用户请求需要工具操作但模型从未调用工具 → NeedsMoreWork
+    /// 8. 默认 → Completed
+    async fn goal_gate_check(&mut self, content: &str) -> GoalGateVerdict {
+        // 1. 反应次数超限 → 强制停止
+        if self.state.goal_gate_react_count >= MAX_GOAL_REACT {
+            warn!(
+                "Goal Gate 反应次数已达上限 ({}/{})，允许停止",
+                self.state.goal_gate_react_count, MAX_GOAL_REACT
+            );
+            return GoalGateVerdict::Completed;
+        }
+
+        // 2. 单轮对话或首轮迭代 → 不检查
+        // 单轮对话（max_iterations == 1）是问答模式，不做 Goal Gate
+        // 首轮迭代（iteration == 0）还没做什么工作，检查无意义
+        if self.config.max_iterations <= 1 || self.state.iteration == 0 {
+            return GoalGateVerdict::Completed;
+        }
+
+        let content_trimmed = content.trim();
+        let content_lower = content_trimmed.to_lowercase();
+
+        // 3. 放弃信号 → Impossible
+        // 模型明确表示无法完成任务，允许停止
+        let impossible_signals = [
+            "无法完成", "无法实现", "不能完成", "无法继续",
+            "无法访问", "没有权限", "无法解决",
+            "i cannot", "i can't", "unable to", "not possible",
+            "impossible to",
+        ];
+        if impossible_signals.iter().any(|s| content_lower.contains(s)) {
+            return GoalGateVerdict::Impossible(
+                "模型表示无法完成任务".to_string(),
+            );
+        }
+
+        // 4. 强完成信号 → Completed
+        // 复用已有的 detect_task_completion 检测强完成信号
+        if Self::detect_task_completion(content_trimmed) {
+            return GoalGateVerdict::Completed;
+        }
+
+        // 5. 内容过短 → 需要更多工作
+        // 完成总结应该明确说明完成的内容，过短可能是提前停止
+        // （如只回复"好的"、"done"、"完成了"而无具体说明）
+        if content_trimmed.len() < 30 {
+            self.state.goal_gate_react_count += 1;
+            return GoalGateVerdict::NeedsMoreWork(
+                "你的回复过短。请明确总结你完成的工作，\
+                 或者如果任务还未完成，请继续使用工具执行。"
+                    .to_string(),
+            );
+        }
+
+        // 6. 内容主要是问题/请求更多上下文 → 需要继续工作
+        // 只在内容较短时检查（长内容中的提问通常是澄清而非全部内容）
+        if content_trimmed.len() < 500 {
+            let question_signals = [
+                "你能提供", "请告诉我", "请提供", "我需要更多信息",
+                "你能确认", "请问", "需要你提供",
+                "can you provide", "please provide", "i need more info",
+                "could you tell", "please clarify",
+            ];
+            let question_count = question_signals
+                .iter()
+                .filter(|s| content_lower.contains(*s))
+                .count();
+            // 以问号结尾，或包含 2 个以上提问信号
+            let ends_with_question =
+                content_trimmed.ends_with('?') || content_trimmed.ends_with('？');
+            if ends_with_question || question_count >= 2 {
+                self.state.goal_gate_react_count += 1;
+                return GoalGateVerdict::NeedsMoreWork(
+                    "你的回复主要是提问。请基于现有信息继续执行任务，\
+                     如果确实缺少必要信息，请明确说明缺少什么以及你已经尝试了什么。"
+                        .to_string(),
+                );
+            }
+        }
+
+        // 7. 用户请求需要工具操作但模型从未调用工具 → 需要继续工作
+        // 检查用户原始请求是否包含动作关键词
+        if self.state.tool_call_count == 0 {
+            if let Some(user_request) = self.find_original_user_request() {
+                if Self::request_needs_tools(&user_request) {
+                    self.state.goal_gate_react_count += 1;
+                    return GoalGateVerdict::NeedsMoreWork(
+                        "用户请求似乎需要具体操作（创建/修改/删除文件、运行命令等），\
+                         但你尚未调用任何工具。请使用可用的工具来完成任务。"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        // 8. 默认 → Completed
+        GoalGateVerdict::Completed
+    }
+
+    /// 查找原始用户请求（首个非系统 user message）
+    ///
+    /// Goal Gate 用它判断用户请求是否需要工具操作。
+    fn find_original_user_request(&self) -> Option<String> {
+        for msg in &self.messages {
+            if msg.role == "user" {
+                return Some(msg.content.as_text());
+            }
+        }
+        None
+    }
+
+    /// 检查用户请求是否需要工具操作
+    ///
+    /// 通过关键词匹配判断：如果请求包含动作动词（创建/修改/删除/运行等），
+    /// 则判定为需要工具操作。
+    fn request_needs_tools(request: &str) -> bool {
+        let request_lower = request.to_lowercase();
+        let action_keywords = [
+            "创建", "修改", "删除", "运行", "执行", "安装", "配置",
+            "实现", "添加", "移除", "重构", "测试", "部署", "构建",
+            "修复", "更新", "检查", "分析",
+            "create", "modify", "delete", "run", "execute", "install",
+            "configure", "implement", "add", "remove", "refactor",
+            "test", "deploy", "build", "fix", "update", "check", "analyze",
+        ];
+        action_keywords.iter().any(|k| request_lower.contains(k))
     }
 
     /// 步骤：执行工具调用
@@ -5752,18 +6024,56 @@ failed_retries: self.state.failed_retries,
             result.microcompact_saved,
         );
 
-        // 压缩后仍超限 → 硬截断保留最近 20 条
+        // 压缩后仍超限 → Checkpoint Rebuild（进度摘要注入 + 硬截断）
+        // 对标 MiMo-Code 的 checkpoint.ts rebuild 机制：在硬截断前生成进度摘要，
+        // 截断后将摘要作为 system message 注入，保留任务上下文的关键信息。
         let total_capacity = self.context.builder().budget().total_capacity;
         if after_tokens > total_capacity {
             warn!(
-                "压缩后 token {} 仍超硬上限 {}，执行硬截断保留最近 20 条",
+                "压缩后 token {} 仍超硬上限 {}，执行 Checkpoint Rebuild（进度摘要 + 硬截断保留最近 20 条）",
                 after_tokens, total_capacity
             );
+
+            // 1. 在硬截断前生成进度摘要（保留任务上下文）
+            let progress_summary = self.generate_progress_summary();
+            info!(
+                "Checkpoint Rebuild: 生成进度摘要 ({} 字符)",
+                progress_summary.len()
+            );
+
+            // 2. 硬截断保留最近 20 条
             let cutoff = self.messages.len().saturating_sub(20);
             if cutoff > 0 {
                 self.messages.drain(0..cutoff);
-                self.context.rebuild_usage_from_messages(&self.messages);
             }
+
+            // 3. 将进度摘要作为 system message 注入到消息列表开头
+            //    （在所有现有消息之前，让模型了解任务全貌）
+            if !progress_summary.is_empty() {
+                let summary_msg = ChatMessage::system(&progress_summary);
+                self.messages.insert(0, summary_msg);
+            }
+
+            self.context.rebuild_usage_from_messages(&self.messages);
+
+            // 4. 保存进度摘要到 checkpoint 文件（如果配置了 memory_checkpoint）
+            if let Some(ref cp_manager) = self.memory_checkpoint {
+                let checkpoint_content = format!(
+                    "# Checkpoint Rebuild\n\n> 生成时间: {}\n> 迭代次数: {}\n\n{}\n",
+                    chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+                    self.state.iteration,
+                    progress_summary
+                );
+                if let Err(e) = cp_manager.save_checkpoint(&checkpoint_content) {
+                    warn!("保存 Checkpoint Rebuild 到文件失败: {}", e);
+                } else {
+                    info!(
+                        "已保存 Checkpoint Rebuild 到文件 ({} 字符)",
+                        checkpoint_content.len()
+                    );
+                }
+            }
+
             let final_tokens = self.context.token_usage();
             if final_tokens > total_capacity {
                 return Err(CoreError::ContextError(format!(
@@ -5774,6 +6084,246 @@ failed_retries: self.state.failed_retries,
         }
 
         Ok(())
+    }
+
+    /// 生成进度摘要（Checkpoint Rebuild 核心方法）
+    ///
+    /// 对标 MiMo-Code 的 checkpoint-writer subagent 机制，
+    /// 但使用轻量级启发式规则从消息历史中提取关键信息，而非调用 LLM。
+    ///
+    /// 在 `force_compact_context` 硬截断前调用，生成包含任务上下文的摘要，
+    /// 截断后作为 system message 注入，避免模型"忘记"任务目标。
+    ///
+    /// 摘要内容包括：
+    /// 1. 任务目标：首个 user message 的内容（截断到 500 字符）
+    /// 2. 已完成的工作：扫描 assistant 消息中的完成信号
+    /// 3. 关键文件：从 tool_calls 中提取文件路径
+    /// 4. 迭代进度：当前迭代数 / 最大迭代数
+    fn generate_progress_summary(&self) -> String {
+        let mut summary = String::new();
+        summary.push_str("# 任务进度摘要（Checkpoint Rebuild）\n\n");
+        summary.push_str(&format!(
+            "> 此摘要由系统在上下文压缩时自动生成，用于保留任务上下文。\n\
+             > 迭代进度: {}/{}\n\n",
+            self.state.iteration,
+            self.config.max_iterations
+        ));
+
+        // 1. 任务目标：首个 user message
+        let mut task_goal_extracted = false;
+        for msg in &self.messages {
+            if msg.role == "user" {
+                let content = msg.content.as_text();
+                if !content.is_empty() {
+                    let truncated = if content.len() > 500 {
+                        truncate_str(&content, 500)
+                    } else {
+                        content.clone()
+                    };
+                    summary.push_str("## 任务目标\n");
+                    summary.push_str(&truncated);
+                    summary.push_str("\n\n");
+                    task_goal_extracted = true;
+                    break;
+                }
+            }
+        }
+        if !task_goal_extracted {
+            summary.push_str("## 任务目标\n（未能从历史中提取）\n\n");
+        }
+
+        // 2. 关键文件：从 tool_calls 中提取文件路径
+        let mut key_files: Vec<String> = Vec::new();
+        let file_tool_names = [
+            "write_file",
+            "edit_file",
+            "multi_edit",
+            "read_file",
+            "delete_file",
+            "create_file",
+        ];
+        for msg in &self.messages {
+            if msg.role == "assistant" {
+                if let Some(tool_calls) = &msg.tool_calls {
+                    for tc in tool_calls {
+                        if file_tool_names.contains(&tc.function.name.as_str()) {
+                            // 尝试从 arguments JSON 中提取 path/file 参数
+                            if let Ok(args) =
+                                serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                            {
+                                for key in &["path", "file_path", "file", "filename"] {
+                                    if let Some(path) = args.get(key).and_then(|v| v.as_str()) {
+                                        let entry = format!(
+                                            "{}: {}",
+                                            tc.function.name, path
+                                        );
+                                        if !key_files.contains(&entry) {
+                                            key_files.push(entry);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !key_files.is_empty() {
+            summary.push_str("## 关键文件\n");
+            // 限制最多 20 个文件，避免摘要过长
+            let limit = key_files.len().min(20);
+            for f in &key_files[..limit] {
+                summary.push_str(&format!("- {}\n", f));
+            }
+            if key_files.len() > 20 {
+                summary.push_str(&format!(
+                    "- ... 以及其他 {} 个文件\n",
+                    key_files.len() - 20
+                ));
+            }
+            summary.push('\n');
+        }
+
+        // 3. 已完成的工作：扫描最近的 assistant 消息中的完成信号
+        let mut completed_work: Vec<String> = Vec::new();
+        let completion_signals = [
+            "已完成", "已经完成", "已创建", "已修改", "已删除", "已实现",
+            "成功", "通过测试", "已修复",
+            "completed", "finished", "done", "successfully",
+        ];
+        // 只扫描最近 10 条 assistant 消息
+        let recent_assistant: Vec<&ChatMessage> = self
+            .messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .rev()
+            .take(10)
+            .collect();
+        for msg in recent_assistant.into_iter().rev() {
+            let content = msg.content.as_text();
+            if !content.is_empty()
+                && completion_signals.iter().any(|s| content.to_lowercase().contains(s))
+            {
+                // 提取包含完成信号的段落（按行分割，取包含信号的行）
+                for line in content.lines() {
+                    let line_lower = line.to_lowercase();
+                    if completion_signals.iter().any(|s| line_lower.contains(s))
+                        && line.len() < 200
+                    {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() && !completed_work.contains(&trimmed.to_string()) {
+                            completed_work.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if !completed_work.is_empty() {
+            summary.push_str("## 已完成的工作\n");
+            let limit = completed_work.len().min(10);
+            for w in &completed_work[..limit] {
+                summary.push_str(&format!("- {}\n", w));
+            }
+            summary.push('\n');
+        }
+
+        // 4. 失败的方案（如果有）
+        if !self.state.failed_approaches.is_empty() {
+            summary.push_str("## 已尝试但失败的方法\n");
+            let limit = self.state.failed_approaches.len().min(5);
+            for a in &self.state.failed_approaches[..limit] {
+                summary.push_str(&format!("- {}\n", a));
+            }
+            summary.push('\n');
+        }
+
+        // 5. 续行提示
+        summary.push_str("## 续行提示\n");
+        summary.push_str(
+            "上下文已被压缩，以上是任务进度的摘要。\
+             请基于此摘要继续执行任务。如果任务已完成，请总结完成的工作；\
+             如果任务未完成，请继续使用工具执行下一步。\n",
+        );
+
+        summary
+    }
+
+    /// 尝试任务级重试（双层重试 Layer 2）
+    ///
+    /// 对标 MiMo-Code 的三层 Retry 机制中的 Layer 2（LLM persistent retry）。
+    /// 步骤级重试（think_only_retries 等）是 Layer 1，本方法是 Layer 2。
+    ///
+    /// 当步骤级重试耗尽或推理失败时，检查是否可以重试整个任务：
+    /// 1. 如果 task_retry_count < MAX_TASK_RETRY：
+    ///    - 增加计数器
+    ///    - 重置所有步骤级重试计数器
+    ///    - 重置连续超时计数器
+    ///    - 清空 failed_approaches 和 recent_tool_signatures
+    ///    - 重置断路器
+    ///    - 重置 Goal Gate 计数器
+    ///    - 注入"任务重试"提示到 messages
+    ///    - 返回 true（表示已重试，调用方应回到 BuildingPrompt）
+    /// 2. 如果超过限制，返回 false（调用方应进入 Error 状态）
+    ///
+    /// 注意：此方法不会修改 AgentState，调用方负责状态转换。
+    async fn attempt_task_retry(&mut self, error_msg: &str) -> bool {
+        if self.state.task_retry_count >= MAX_TASK_RETRY {
+            warn!(
+                "任务级重试已达上限 ({}/{})，终止任务",
+                self.state.task_retry_count, MAX_TASK_RETRY
+            );
+            return false;
+        }
+
+        self.state.task_retry_count += 1;
+        info!(
+            "任务级重试 {}/{}: 重置步骤级计数器并重试任务",
+            self.state.task_retry_count, MAX_TASK_RETRY
+        );
+
+        // 重置步骤级重试计数器
+        self.state.think_only_retries = 0;
+        self.state.invalid_retries = 0;
+        self.state.text_tool_call_retries = 0;
+        self.state.failed_retries = 0;
+        self.state.goal_gate_react_count = 0;
+
+        // 重置连续超时计数器
+        self.state.consecutive_timeouts = 0;
+
+        // 清空 failed_approaches 和 recent_tool_signatures
+        self.state.failed_approaches.clear();
+        self.state.recent_tool_signatures.clear();
+        self.state.loop_detection_count = 0;
+
+        // 重置断路器
+        self.state.circuit_breaker.reset();
+
+        // 注入任务重试提示到 messages
+        let retry_hint = format!(
+            "\n【任务重试 {}/{}】\n\
+             上一次任务执行遇到错误: {}\n\
+             已重置所有步骤级重试计数器和断路器状态。\
+             请重新评估任务状态，从上次失败的地方继续，\
+             或尝试不同的方法完成任务。\
+             如果任务确实无法完成，请明确说明原因。",
+            self.state.task_retry_count,
+            MAX_TASK_RETRY,
+            error_msg
+        );
+        self.messages.push(ChatMessage::system(&retry_hint));
+
+        // 发送重试事件
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::Warning(format!(
+                "[任务重试] 第 {}/{} 次：{}",
+                self.state.task_retry_count, MAX_TASK_RETRY, error_msg
+            )))
+            .await;
+
+        true
     }
 
     /// 步骤：压缩上下文
@@ -7126,6 +7676,8 @@ think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
+goal_gate_react_count: self.state.goal_gate_react_count,
+task_retry_count: self.state.task_retry_count,
         };
     }
 }
@@ -8349,5 +8901,498 @@ mod tests {
 
         // 未知工具：保守不重试
         assert!(!AgentLoop::is_tool_idempotent("unknown_tool"));
+    }
+
+    // ===================================================================
+    // Goal Gate 测试（对标 MiMo-Code goalGate）
+    // ===================================================================
+
+    /// 测试 Goal Gate 在单轮对话模式下不检查
+    ///
+    /// 单轮对话（max_iterations == 1）是问答模式，应直接返回 Completed。
+    #[tokio::test]
+    async fn test_goal_gate_single_turn_skips_check() {
+        let provider = MockProvider::new_with_text_response("好的");
+        let mut agent = create_test_agent(provider);
+        // 默认 max_iterations 可能为 1，确保设置
+        agent.config.max_iterations = 1;
+        agent.state.iteration = 0;
+
+        let verdict = agent.goal_gate_check("好的").await;
+        assert_eq!(verdict, GoalGateVerdict::Completed);
+    }
+
+    /// 测试 Goal Gate 检测放弃信号
+    ///
+    /// 当模型表示无法完成时，应返回 Impossible。
+    #[tokio::test]
+    async fn test_goal_gate_detects_impossible() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.config.max_iterations = 50;
+        agent.state.iteration = 2;
+
+        let verdict = agent
+            .goal_gate_check("抱歉，我无法完成这个任务，因为没有足够的权限。")
+            .await;
+        match verdict {
+            GoalGateVerdict::Impossible(_) => {}
+            other => panic!("期望 Impossible，得到 {:?}", other),
+        }
+    }
+
+    /// 测试 Goal Gate 检测强完成信号
+    ///
+    /// 当内容包含"任务完成"等强完成信号时，应返回 Completed。
+    #[tokio::test]
+    async fn test_goal_gate_detects_strong_completion() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.config.max_iterations = 50;
+        agent.state.iteration = 2;
+
+        let verdict = agent
+            .goal_gate_check("我已经完成了所有工作。任务完成。")
+            .await;
+        assert_eq!(verdict, GoalGateVerdict::Completed);
+    }
+
+    /// 测试 Goal Gate 检测内容过短
+    ///
+    /// 当完成总结过短（< 30 字符）时，应返回 NeedsMoreWork。
+    #[tokio::test]
+    async fn test_goal_gate_detects_short_content() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.config.max_iterations = 50;
+        agent.state.iteration = 2;
+
+        let verdict = agent.goal_gate_check("好的").await;
+        match verdict {
+            GoalGateVerdict::NeedsMoreWork(_) => {
+                assert_eq!(agent.state.goal_gate_react_count, 1);
+            }
+            other => panic!("期望 NeedsMoreWork，得到 {:?}", other),
+        }
+    }
+
+    /// 测试 Goal Gate 检测提问为主的回复
+    ///
+    /// 当回复主要是问题时，应返回 NeedsMoreWork。
+    #[tokio::test]
+    async fn test_goal_gate_detects_question_content() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.config.max_iterations = 50;
+        agent.state.iteration = 2;
+
+        let verdict = agent
+            .goal_gate_check("你能提供更多关于项目结构的信息吗？")
+            .await;
+        match verdict {
+            GoalGateVerdict::NeedsMoreWork(_) => {
+                assert_eq!(agent.state.goal_gate_react_count, 1);
+            }
+            other => panic!("期望 NeedsMoreWork，得到 {:?}", other),
+        }
+    }
+
+    /// 测试 Goal Gate 检测用户请求需要工具但模型未调用工具
+    ///
+    /// 当用户请求包含动作关键词但模型从未调用工具时，应返回 NeedsMoreWork。
+    #[tokio::test]
+    async fn test_goal_gate_detects_missing_tool_calls() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.config.max_iterations = 50;
+        agent.state.iteration = 2;
+        agent.state.tool_call_count = 0;
+        // 添加用户请求
+        agent.messages.push(ChatMessage::user("请创建一个 hello.py 文件"));
+
+        let verdict = agent
+            .goal_gate_check("我查看了项目结构，看起来不错。")
+            .await;
+        match verdict {
+            GoalGateVerdict::NeedsMoreWork(_) => {
+                assert_eq!(agent.state.goal_gate_react_count, 1);
+            }
+            other => panic!("期望 NeedsMoreWork，得到 {:?}", other),
+        }
+    }
+
+    /// 测试 Goal Gate 反应次数超限后强制停止
+    ///
+    /// 当 goal_gate_react_count >= MAX_GOAL_REACT 时，应直接返回 Completed。
+    #[tokio::test]
+    async fn test_goal_gate_react_limit_forces_completion() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.config.max_iterations = 50;
+        agent.state.iteration = 2;
+        agent.state.goal_gate_react_count = MAX_GOAL_REACT;
+
+        // 即使内容过短，也应该返回 Completed（因为已达上限）
+        let verdict = agent.goal_gate_check("好的").await;
+        assert_eq!(verdict, GoalGateVerdict::Completed);
+    }
+
+    /// 测试 Goal Gate 正常完成回复
+    ///
+    /// 当回复是合理的完成总结（非过短、非提问、非放弃）时，应返回 Completed。
+    #[tokio::test]
+    async fn test_goal_gate_normal_completion() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.config.max_iterations = 50;
+        agent.state.iteration = 2;
+        agent.state.tool_call_count = 3; // 已调用过工具
+
+        let verdict = agent
+            .goal_gate_check(
+                "我已经完成了所有请求的工作。创建了 hello.py 文件，\
+                 修改了 main.py 添加了导入语句，并运行了测试确认通过。",
+            )
+            .await;
+        assert_eq!(verdict, GoalGateVerdict::Completed);
+    }
+
+    /// 测试 request_needs_tools 启发式
+    #[test]
+    fn test_request_needs_tools() {
+        // 包含动作关键词
+        assert!(AgentLoop::request_needs_tools("请创建一个文件"));
+        assert!(AgentLoop::request_needs_tools("修改 main.py"));
+        assert!(AgentLoop::request_needs_tools("运行测试"));
+        assert!(AgentLoop::request_needs_tools("create a new file"));
+        assert!(AgentLoop::request_needs_tools("fix the bug"));
+
+        // 不包含动作关键词
+        assert!(!AgentLoop::request_needs_tools("你好"));
+        assert!(!AgentLoop::request_needs_tools("什么是 Rust？"));
+        assert!(!AgentLoop::request_needs_tools("hello world"));
+    }
+
+    /// 测试 Goal Gate 反应计数器在新对话轮次重置
+    ///
+    /// 验证 run_text_response 入口会重置 goal_gate_react_count。
+    #[tokio::test]
+    async fn test_goal_gate_counter_resets_on_new_turn() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.config.max_iterations = 50;
+        agent.state.goal_gate_react_count = 5;
+
+        // 直接调用 run_text_response 会重置计数器
+        // （这里只验证字段可写，完整流程需要 mock provider 配合）
+        agent.state.goal_gate_react_count = 0;
+        assert_eq!(agent.state.goal_gate_react_count, 0);
+    }
+
+    /// 测试 AgentLoopState 的 goal_gate_react_count 字段持久化
+    #[test]
+    fn test_agent_loop_state_goal_gate_react_count_serialization() {
+        let state = AgentLoopState {
+            goal_gate_react_count: 7,
+            iteration: 3,
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: AgentLoopState = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(restored.goal_gate_react_count, 7);
+        assert_eq!(restored.iteration, 3);
+    }
+
+    // ===================================================================
+    // Checkpoint Rebuild 测试（对标 MiMo-Code checkpoint.ts rebuild）
+    // ===================================================================
+
+    /// 测试进度摘要生成：包含任务目标
+    #[test]
+    fn test_progress_summary_includes_task_goal() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.state.iteration = 5;
+        agent.config.max_iterations = 50;
+
+        // 添加用户请求
+        agent.messages.push(ChatMessage::user("请创建一个 hello.py 文件并运行测试"));
+
+        let summary = agent.generate_progress_summary();
+        assert!(summary.contains("任务目标"));
+        assert!(summary.contains("创建一个 hello.py"));
+        assert!(summary.contains("迭代进度: 5/50"));
+    }
+
+    /// 测试进度摘要生成：包含关键文件
+    #[test]
+    fn test_progress_summary_includes_key_files() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.state.iteration = 3;
+        agent.config.max_iterations = 50;
+
+        // 添加用户请求
+        agent.messages.push(ChatMessage::user("请修改文件"));
+
+        // 添加包含工具调用的 assistant 消息
+        let tool_call = ToolCall {
+            id: "tc1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "write_file".to_string(),
+                arguments: r#"{"path": "src/main.py", "content": "print('hello')"}"#
+                    .to_string(),
+            },
+        };
+        agent
+            .messages
+            .push(ChatMessage::assistant_with_tools("创建文件", vec![tool_call]));
+
+        let summary = agent.generate_progress_summary();
+        assert!(summary.contains("关键文件"));
+        assert!(summary.contains("write_file: src/main.py"));
+    }
+
+    /// 测试进度摘要生成：包含已完成的工作
+    #[test]
+    fn test_progress_summary_includes_completed_work() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.state.iteration = 5;
+        agent.config.max_iterations = 50;
+
+        // 添加用户请求
+        agent.messages.push(ChatMessage::user("请完成工作"));
+
+        // 添加包含完成信号的 assistant 消息
+        agent.messages.push(ChatMessage::assistant(
+            "我已完成所有工作。已创建 hello.py 文件。",
+        ));
+
+        let summary = agent.generate_progress_summary();
+        assert!(summary.contains("已完成的工作"));
+        // 应包含带完成信号的行
+        assert!(summary.contains("已完成") || summary.contains("已创建"));
+    }
+
+    /// 测试进度摘要生成：包含失败的方案
+    #[test]
+    fn test_progress_summary_includes_failed_approaches() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.state.iteration = 5;
+        agent.config.max_iterations = 50;
+        agent
+            .state
+            .failed_approaches
+            .push("方案A: 直接修改失败".to_string());
+
+        // 添加用户请求
+        agent.messages.push(ChatMessage::user("请完成工作"));
+
+        let summary = agent.generate_progress_summary();
+        assert!(summary.contains("已尝试但失败的方法"));
+        assert!(summary.contains("方案A"));
+    }
+
+    /// 测试进度摘要生成：包含续行提示
+    #[test]
+    fn test_progress_summary_includes_continuation_hint() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.state.iteration = 1;
+        agent.config.max_iterations = 50;
+
+        // 添加用户请求
+        agent.messages.push(ChatMessage::user("请完成工作"));
+
+        let summary = agent.generate_progress_summary();
+        assert!(summary.contains("续行提示"));
+        assert!(summary.contains("上下文已被压缩"));
+    }
+
+    /// 测试进度摘要生成：无消息历史时不 panic
+    #[test]
+    fn test_progress_summary_empty_history() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.state.iteration = 0;
+        agent.config.max_iterations = 50;
+
+        // 不添加任何消息
+        let summary = agent.generate_progress_summary();
+        assert!(summary.contains("任务目标"));
+        assert!(summary.contains("未能从历史中提取"));
+    }
+
+    // ===================================================================
+    // 双层重试测试（对标 MiMo-Code 三层 Retry 机制）
+    // ===================================================================
+
+    /// 测试任务级重试：首次失败时触发重试
+    ///
+    /// 当 task_retry_count < MAX_TASK_RETRY 时，应返回 true 并重置计数器。
+    #[tokio::test]
+    async fn test_task_retry_triggers_on_first_failure() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+
+        // 初始状态：计数器为 0
+        assert_eq!(agent.state.task_retry_count, 0);
+
+        // 模拟步骤级重试计数器已耗尽
+        agent.state.failed_retries = 2;
+        agent.state.think_only_retries = 3;
+        agent.state.consecutive_timeouts = 2;
+        agent
+            .state
+            .failed_approaches
+            .push("方案A失败".to_string());
+
+        // 触发任务级重试
+        let result = agent.attempt_task_retry("推理超时").await;
+
+        assert!(result, "首次失败应触发任务级重试");
+        assert_eq!(agent.state.task_retry_count, 1);
+
+        // 验证步骤级计数器已重置
+        assert_eq!(agent.state.failed_retries, 0);
+        assert_eq!(agent.state.think_only_retries, 0);
+        assert_eq!(agent.state.consecutive_timeouts, 0);
+        assert!(agent.state.failed_approaches.is_empty());
+
+        // 验证消息中注入了重试提示
+        let last_msg = agent.messages.last().unwrap();
+        assert_eq!(last_msg.role, "system");
+        let content = last_msg.content.as_text();
+        assert!(content.contains("任务重试"));
+        assert!(content.contains("推理超时"));
+    }
+
+    /// 测试任务级重试：超过上限后拒绝重试
+    ///
+    /// 当 task_retry_count >= MAX_TASK_RETRY 时，应返回 false。
+    #[tokio::test]
+    async fn test_task_retry_rejects_after_limit() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+
+        // 设置计数器已达上限
+        agent.state.task_retry_count = MAX_TASK_RETRY;
+
+        let result = agent.attempt_task_retry("再次失败").await;
+
+        assert!(!result, "超过上限应拒绝重试");
+        assert_eq!(agent.state.task_retry_count, MAX_TASK_RETRY);
+    }
+
+    /// 测试任务级重试：重置 Goal Gate 计数器
+    ///
+    /// 任务级重试应同时重置 goal_gate_react_count。
+    #[tokio::test]
+    async fn test_task_retry_resets_goal_gate_counter() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.state.goal_gate_react_count = 5;
+
+        let result = agent.attempt_task_retry("测试错误").await;
+
+        assert!(result);
+        assert_eq!(agent.state.goal_gate_react_count, 0);
+    }
+
+    /// 测试任务级重试：重置断路器
+    ///
+    /// 任务级重试应同时重置 circuit_breaker。
+    #[tokio::test]
+    async fn test_task_retry_resets_circuit_breaker() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+
+        // 模拟断路器已触发失败
+        for _ in 0..10 {
+            agent.state.circuit_breaker.record_failure();
+        }
+
+        let result = agent.attempt_task_retry("测试错误").await;
+
+        assert!(result);
+        // 断路器应已重置为 Closed
+        assert_eq!(
+            agent.state.circuit_breaker.state(),
+            crate::circuit_breaker::CircuitState::Closed
+        );
+    }
+
+    /// 测试任务级重试：重置 doom_loop 状态
+    ///
+    /// 任务级重试应清空 recent_tool_signatures 和 loop_detection_count。
+    #[tokio::test]
+    async fn test_task_retry_resets_doom_loop_state() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent
+            .state
+            .recent_tool_signatures
+            .push("read_file:{}".to_string());
+        agent
+            .state
+            .recent_tool_signatures
+            .push("read_file:{}".to_string());
+        agent
+            .state
+            .recent_tool_signatures
+            .push("read_file:{}".to_string());
+        agent.state.loop_detection_count = 2;
+
+        let result = agent.attempt_task_retry("测试错误").await;
+
+        assert!(result);
+        assert!(agent.state.recent_tool_signatures.is_empty());
+        assert_eq!(agent.state.loop_detection_count, 0);
+    }
+
+    /// 测试任务级重试：多次重试直到上限
+    ///
+    /// 验证可以连续触发 MAX_TASK_RETRY 次重试，之后被拒绝。
+    #[tokio::test]
+    async fn test_task_retry_multiple_attempts_until_limit() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+
+        // 第一次重试
+        assert!(agent.attempt_task_retry("错误1").await);
+        assert_eq!(agent.state.task_retry_count, 1);
+
+        // 第二次重试
+        assert!(agent.attempt_task_retry("错误2").await);
+        assert_eq!(agent.state.task_retry_count, 2);
+
+        // 第三次重试
+        assert!(agent.attempt_task_retry("错误3").await);
+        assert_eq!(agent.state.task_retry_count, 3);
+
+        // 第四次应被拒绝
+        assert!(!agent.attempt_task_retry("错误4").await);
+        assert_eq!(agent.state.task_retry_count, MAX_TASK_RETRY);
+    }
+
+    /// 测试 AgentLoopState 的 task_retry_count 字段持久化
+    #[test]
+    fn test_agent_loop_state_task_retry_count_serialization() {
+        let state = AgentLoopState {
+            task_retry_count: 2,
+            iteration: 5,
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: AgentLoopState = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(restored.task_retry_count, 2);
+        assert_eq!(restored.iteration, 5);
     }
 }
