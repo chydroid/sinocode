@@ -105,6 +105,29 @@ pub enum AgentState {
     Error,
 }
 
+/// 步骤分类结果（对标 MiMo-Code 的 StepClassification）
+///
+/// 根据 finish_reason、内容、工具调用状态判断下一步行为。
+/// 解决 cncoder 的核心问题：think-only/empty/filtered 响应被误判为最终回复。
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StepClassification {
+    /// 正常完成：有文本内容，finish_reason=stop
+    Final,
+    /// 继续循环：有工具调用需要执行
+    Continue,
+    /// 文本工具调用：模型用文字描述工具而非使用 API
+    TextToolCall,
+    /// 仅思考：只有推理内容，无文本/工具
+    ThinkOnly,
+    /// 无效/空响应：无任何内容
+    Invalid,
+    /// 内容被过滤：finish_reason=content_filter
+    Filtered,
+    /// 模型错误：finish_reason=error
+    Failed(String),
+}
+
 impl fmt::Display for AgentState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
@@ -1010,6 +1033,23 @@ pub struct AgentLoopState {
     /// 累计工具调用次数
     #[serde(default)]
     pub tool_call_count: u64,
+
+    /// Think-only 重试次数（模型只返回思考内容，无文本/工具）
+    /// 借鉴 MiMo-Code 的 autoContinueInvalidOutput
+    #[serde(default)]
+    pub think_only_retries: u32,
+
+    /// 空响应重试次数（模型返回空内容）
+    #[serde(default)]
+    pub invalid_retries: u32,
+
+    /// 文本工具调用重试次数（模型用文字描述工具而非使用 API）
+    #[serde(default)]
+    pub text_tool_call_retries: u32,
+
+    /// 模型错误重试次数（finish_reason=error）
+    #[serde(default)]
+    pub failed_retries: u32,
 }
 
 impl fmt::Display for AgentLoopState {
@@ -1108,6 +1148,10 @@ impl Default for AgentLoopState {
             total_output_tokens: 0,
             total_cost_usd: 0.0,
             tool_call_count: 0,
+            think_only_retries: 0,
+            invalid_retries: 0,
+            text_tool_call_retries: 0,
+            failed_retries: 0,
         }
     }
 }
@@ -1215,6 +1259,11 @@ pub struct AgentLoop {
 
     /// 上一次推理使用的模型名称
     last_inference_model: Option<String>,
+
+    /// 上一次推理的 finish_reason（供决策步骤分类使用）
+    /// 借鉴 MiMo-Code 的 classifyAssistantStep：根据 finish_reason 和内容
+    /// 判断是继续循环还是终止，避免 think-only/empty 响应被误判为最终回复
+    last_finish_reason: Option<String>,
 
     /// 上一次用户输入（供路由器使用）
     last_user_input: Option<String>,
@@ -1362,6 +1411,10 @@ impl AgentLoop {
                 total_output_tokens: 0,
                 total_cost_usd: 0.0,
                 tool_call_count: 0,
+                think_only_retries: 0,
+                invalid_retries: 0,
+                text_tool_call_retries: 0,
+                failed_retries: 0,
             },
             config,
             provider,
@@ -1380,6 +1433,7 @@ impl AgentLoop {
             last_inference_tool_calls: None,
             last_inference_usage: None,
             last_inference_model: None,
+            last_finish_reason: None,
             last_user_input: None,
             extended_thinking,
             memory: None,
@@ -1437,6 +1491,10 @@ impl AgentLoop {
             total_output_tokens: self.state.total_output_tokens,
             total_cost_usd: self.state.total_cost_usd,
             tool_call_count: self.state.tool_call_count,
+            think_only_retries: self.state.think_only_retries,
+            invalid_retries: self.state.invalid_retries,
+            text_tool_call_retries: self.state.text_tool_call_retries,
+            failed_retries: self.state.failed_retries,
         }
     }
 
@@ -1469,6 +1527,10 @@ impl AgentLoop {
             total_output_tokens: saved.total_output_tokens,
             total_cost_usd: saved.total_cost_usd,
             tool_call_count: saved.tool_call_count,
+            think_only_retries: saved.think_only_retries,
+            invalid_retries: saved.invalid_retries,
+            text_tool_call_retries: saved.text_tool_call_retries,
+            failed_retries: saved.failed_retries,
         };
         info!(
             "已恢复 Agent Loop 状态: 迭代={}, 连续超时={}, 状态={:?}",
@@ -3032,6 +3094,12 @@ impl AgentLoop {
         // 重置停止提醒标志（每次新对话轮次允许再次注入）
         self.stop_reminder_injected = false;
 
+        // 重置分类系统的重试计数器（新对话轮次开始）
+        self.state.think_only_retries = 0;
+        self.state.invalid_retries = 0;
+        self.state.text_tool_call_retries = 0;
+        self.state.failed_retries = 0;
+
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(user_message.clone());
 
@@ -3719,6 +3787,10 @@ total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
+think_only_retries: self.state.think_only_retries,
+invalid_retries: self.state.invalid_retries,
+text_tool_call_retries: self.state.text_tool_call_retries,
+failed_retries: self.state.failed_retries,
                         };
                         return Ok(());
                     }
@@ -3754,6 +3826,7 @@ tool_call_count: self.state.tool_call_count,
                     self.last_inference_content = Some(content);
                     self.last_inference_tool_calls = Some(tool_calls);
                     self.last_inference_usage = usage;
+                    self.last_finish_reason = finish_reason;
 
                     self.handle_event(AgentEvent::InferenceComplete).await?;
                     Ok(())
@@ -3840,6 +3913,10 @@ total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
+think_only_retries: self.state.think_only_retries,
+invalid_retries: self.state.invalid_retries,
+text_tool_call_retries: self.state.text_tool_call_retries,
+failed_retries: self.state.failed_retries,
                     };
                     return Err(CoreError::ModelError(err_msg));
                 }
@@ -3886,6 +3963,10 @@ total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
+think_only_retries: self.state.think_only_retries,
+invalid_retries: self.state.invalid_retries,
+text_tool_call_retries: self.state.text_tool_call_retries,
+failed_retries: self.state.failed_retries,
                 };
                 return Ok(());
             }
@@ -3922,6 +4003,10 @@ total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
+think_only_retries: self.state.think_only_retries,
+invalid_retries: self.state.invalid_retries,
+text_tool_call_retries: self.state.text_tool_call_retries,
+failed_retries: self.state.failed_retries,
                     };
                     return Ok(());
                 }
@@ -3962,6 +4047,7 @@ tool_call_count: self.state.tool_call_count,
                 self.last_inference_content = Some(content);
                 self.last_inference_tool_calls = Some(tool_calls);
                 self.last_inference_usage = usage;
+                self.last_finish_reason = finish_reason;
 
                 // 推理完成，推进到决策状态
                 self.handle_event(AgentEvent::InferenceComplete).await?;
@@ -3979,6 +4065,51 @@ tool_call_count: self.state.tool_call_count,
 
     /// 步骤：决策
     ///
+    /// 步骤分类（对标 MiMo-Code 的 classifyAssistantStep）
+    ///
+    /// 根据 finish_reason、内容、工具调用状态判断下一步行为。
+    /// 优先级：Continue > Failed > Filtered > Invalid > ThinkOnly > TextToolCall > Final
+    fn classify_assistant_step(
+        &self,
+        tool_calls: &[ToolCall],
+        content: &str,
+        finish_reason: &Option<String>,
+    ) -> StepClassification {
+        // 1. 有工具调用 → 继续
+        if !tool_calls.is_empty() {
+            return StepClassification::Continue;
+        }
+
+        // 2. finish_reason = error → 失败
+        if finish_reason.as_deref() == Some("error") {
+            return StepClassification::Failed("模型返回错误".to_string());
+        }
+
+        // 3. finish_reason = content_filter → 被过滤
+        if finish_reason.as_deref() == Some("content_filter") {
+            return StepClassification::Filtered;
+        }
+
+        // 4. 无文本内容 → 检查是否为 think-only 或 invalid
+        let content_trimmed = content.trim();
+        if content_trimmed.is_empty() {
+            // 检查是否有思考内容（通过事件历史判断）
+            // 如果 finish_reason 是 stop 但内容为空，可能是 think-only
+            if finish_reason.as_deref() == Some("stop") {
+                return StepClassification::Invalid;
+            }
+            return StepClassification::Invalid;
+        }
+
+        // 5. 有文本内容但看起来像工具调用描述 → TextToolCall
+        if Self::looks_like_task_intent(content) {
+            return StepClassification::TextToolCall;
+        }
+
+        // 6. 正常完成
+        StepClassification::Final
+    }
+
     /// 解析模型输出，判断是工具调用还是最终回复。
     /// 如果工具需要审批，根据风险等级和配置决定是否进入 WaitingApproval 状态。
     ///
@@ -4020,8 +4151,136 @@ tool_call_count: self.state.tool_call_count,
             .last_inference_content
             .take()
             .unwrap_or_default();
+        let finish_reason = self.last_finish_reason.take();
 
-        if !tool_calls.is_empty() {
+        // ── 步骤分类（对标 MiMo-Code classifyAssistantStep）──
+        // 根据 finish_reason 和内容判断下一步行为，避免 think-only/empty
+        // 响应被误判为最终回复导致任务过早终止。
+        let classification = self.classify_assistant_step(&tool_calls, &content, &finish_reason);
+
+        // 只在自主循环模式下做 auto-continuation（单轮对话直接返回）
+        if self.config.max_iterations > 1 {
+            match &classification {
+                StepClassification::ThinkOnly => {
+                    const THINK_ONLY_LIMIT: u32 = 3;
+                    if self.state.think_only_retries < THINK_ONLY_LIMIT {
+                        self.state.think_only_retries += 1;
+                        warn!(
+                            "模型返回仅思考内容（第 {}/{} 次），注入续写提示",
+                            self.state.think_only_retries, THINK_ONLY_LIMIT
+                        );
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::Warning(format!(
+                                "[自动续写] 模型仅返回思考内容，注入续写提示（第 {}/{} 次）",
+                                self.state.think_only_retries, THINK_ONLY_LIMIT
+                            )))
+                            .await;
+                        self.messages.push(ChatMessage::user(
+                            "请基于你的思考继续执行任务，使用可用的工具完成具体操作。\
+                             不要只描述想法，请直接调用工具。",
+                        ));
+                        self.transition_to(AgentState::BuildingPrompt, None);
+                        return Ok(());
+                    }
+                    // 超过重试次数，当作最终回复处理
+                    warn!("Think-only 重试已达上限，接受当前回复");
+                }
+                StepClassification::Invalid => {
+                    const INVALID_LIMIT: u32 = 3;
+                    if self.state.invalid_retries < INVALID_LIMIT {
+                        self.state.invalid_retries += 1;
+                        warn!(
+                            "模型返回空响应（第 {}/{} 次），注入重试提示",
+                            self.state.invalid_retries, INVALID_LIMIT
+                        );
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::Warning(format!(
+                                "[自动续写] 模型返回空响应，注入重试提示（第 {}/{} 次）",
+                                self.state.invalid_retries, INVALID_LIMIT
+                            )))
+                            .await;
+                        self.messages.push(ChatMessage::user(
+                            "请继续执行任务。如果你已经完成了任务，请简要总结完成的内容；\
+                             如果任务还未完成，请使用工具继续工作。",
+                        ));
+                        self.transition_to(AgentState::BuildingPrompt, None);
+                        return Ok(());
+                    }
+                    warn!("Invalid 重试已达上限，接受当前回复");
+                }
+                StepClassification::TextToolCall => {
+                    const TEXT_TOOL_CALL_LIMIT: u32 = 3;
+                    if self.state.text_tool_call_retries < TEXT_TOOL_CALL_LIMIT {
+                        self.state.text_tool_call_retries += 1;
+                        warn!(
+                            "检测到文本工具调用（第 {}/{} 次），注入提示使用工具 API",
+                            self.state.text_tool_call_retries, TEXT_TOOL_CALL_LIMIT
+                        );
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::Warning(format!(
+                                "[自动续写] 模型用文字描述操作而非调用工具，注入提示（第 {}/{} 次）",
+                                self.state.text_tool_call_retries, TEXT_TOOL_CALL_LIMIT
+                            )))
+                            .await;
+                        let nudge = "你提到了要执行的操作，但没有实际调用工具。\
+                                     请直接使用可用的工具来完成任务，而不是只描述你要做什么。\
+                                     例如，如果要查看目录结构，请调用 list_files 工具；\
+                                     如果要创建文件，请调用 write_file 工具。\
+                                     注意：write_file 工具请使用相对路径（相对于项目根目录），不要使用绝对路径。";
+                        self.messages.push(ChatMessage::user(nudge));
+                        self.transition_to(AgentState::BuildingPrompt, None);
+                        return Ok(());
+                    }
+                    warn!("Text-tool-call 重试已达上限，接受当前回复");
+                }
+                StepClassification::Filtered => {
+                    warn!("模型输出被内容过滤，终止任务");
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Warning(
+                            "模型输出被内容过滤器阻止，任务无法继续".to_string(),
+                        ))
+                        .await;
+                    // 直接触发最终回复（内容为过滤提示）
+                    self.handle_event(AgentEvent::FinalResponse).await?;
+                    return Ok(());
+                }
+                StepClassification::Failed(reason) => {
+                    const FAILED_LIMIT: u32 = 2;
+                    if self.state.failed_retries < FAILED_LIMIT {
+                        self.state.failed_retries += 1;
+                        warn!(
+                            "模型返回错误（{}）（第 {}/{} 次），注入重试提示",
+                            reason, self.state.failed_retries, FAILED_LIMIT
+                        );
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::Warning(format!(
+                                "[自动重试] 模型返回错误: {}（第 {}/{} 次）",
+                                reason, self.state.failed_retries, FAILED_LIMIT
+                            )))
+                            .await;
+                        self.messages.push(ChatMessage::user(
+                            "上一次推理遇到了错误，请重新尝试执行任务。",
+                        ));
+                        self.transition_to(AgentState::BuildingPrompt, None);
+                        return Ok(());
+                    }
+                    warn!("Failed 重试已达上限，返回错误");
+                    self.handle_event(AgentEvent::ErrorOccurred(reason.clone()))
+                        .await?;
+                    return Ok(());
+                }
+                StepClassification::Continue | StepClassification::Final => {
+                    // 正常流程，继续到下方的工具执行或最终回复处理
+                }
+            }
+        }
+
+        if classification == StepClassification::Continue {
             // 模型请求工具调用
             // 发送推理完成事件（含工具调用标记）
             let usage = self.last_inference_usage.take();
@@ -4304,45 +4563,8 @@ tool_call_count: self.state.tool_call_count,
                 );
             }
 
-            // 任务意图检测（借鉴 MiMo-Code 的 autoContinueInvalidOutput）
-            //
-            // 当模型返回纯文本但内容看起来像要执行任务
-            // （包含"让我"、"我需要"、"我将"等意图词但没有实际工具调用），
-            // 注入提示让模型使用工具完成任务。
-            //
-            // 限制重试次数为 3 次，避免无限循环。
-            // 这防止了"模型说要做但没做"导致的任务卡住。
-            const INVALID_OUTPUT_CONTINUATION_LIMIT: usize = 3;
-            if self.config.max_iterations > 1
-                && Self::looks_like_task_intent(&content)
-                && self.state.invalid_output_continuation_count < INVALID_OUTPUT_CONTINUATION_LIMIT
-                && self.state.consecutive_timeouts < 3
-            {
-                self.state.invalid_output_continuation_count += 1;
-                warn!(
-                    "检测到任务意图但无工具调用（第 {}/{} 次），注入提示让模型使用工具",
-                    self.state.invalid_output_continuation_count,
-                    INVALID_OUTPUT_CONTINUATION_LIMIT
-                );
-                let _ = self
-                    .event_tx
-                    .send(AgentStreamEvent::Warning(format!(
-                        "[自动续写] 检测到模型想执行任务但未调用工具，注入提示（第 {}/{} 次）",
-                        self.state.invalid_output_continuation_count,
-                        INVALID_OUTPUT_CONTINUATION_LIMIT
-                    )))
-                    .await;
-                // 注入 user 消息提示模型使用工具
-                let nudge = "你提到了要执行的操作，但没有实际调用工具。\
-                             请直接使用可用的工具来完成任务，而不是只描述你要做什么。\
-                             例如，如果要查看目录结构，请调用 list_files 工具；\
-                             如果要创建文件，请调用 write_file 工具。\
-                             注意：write_file 工具请使用相对路径（相对于项目根目录），不要使用绝对路径。";
-                self.messages.push(ChatMessage::user(nudge));
-                // 回到 BuildingPrompt 继续循环，而不是进入 Responding
-                self.transition_to(AgentState::BuildingPrompt, None);
-                return Ok(());
-            }
+            // 任务意图检测已由上方的分类系统（StepClassification::TextToolCall）处理，
+            // 此处不再重复检测，直接进入最终回复。
 
             self.handle_event(AgentEvent::FinalResponse).await?;
         }
@@ -6529,6 +6751,10 @@ total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
+think_only_retries: self.state.think_only_retries,
+invalid_retries: self.state.invalid_retries,
+text_tool_call_retries: self.state.text_tool_call_retries,
+failed_retries: self.state.failed_retries,
         };
     }
 }
