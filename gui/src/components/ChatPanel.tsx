@@ -281,6 +281,14 @@ const MessageItem = memo(
             )}
           </div>
         );
+      case "warning":
+        return (
+          <div className="flex justify-start">
+            <div className="max-w-[90%] rounded-lg px-3 py-2 text-xs bg-warning/15 text-warning border border-warning/30 whitespace-pre-wrap">
+              {item.content}
+            </div>
+          </div>
+        );
       default:
         return null;
     }

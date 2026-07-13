@@ -35,6 +35,7 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "system"
     | "session_stats"
     | "error"
+    | "warning"
     | "done";
 }
 
@@ -216,6 +217,9 @@ export function useAgent() {
           case "error":
             isRunningRef.current = false;
             setIsRunning(false);
+            push(streamEvent, true);
+            break;
+          case "warning":
             push(streamEvent, true);
             break;
           case "done":

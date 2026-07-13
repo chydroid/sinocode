@@ -618,7 +618,14 @@ pub struct DeltaMessage {
 }
 
 /// 增量工具调用
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// 兼容两种流式响应格式：
+/// - OpenAI 标准：`{"index":0,"id":"...","function":{"name":"...","arguments":"..."}}`
+/// - 扁平格式：`{"index":0,"id":"...","name":"...","arguments":"..."}`
+///
+/// 自定义反序列化会将 `function.name`/`function.arguments` 提升到顶层字段，
+/// 确保 `name`/`arguments` 在两种格式下都能正确解析。
+#[derive(Debug, Clone, Serialize)]
 pub struct ToolCallDelta {
     /// 工具调用索引
     pub index: u32,
@@ -634,6 +641,48 @@ pub struct ToolCallDelta {
     /// 工具参数（JSON 字符串片段）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ToolCallDelta {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Helper {
+            index: u32,
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            arguments: Option<String>,
+            #[serde(default)]
+            function: Option<FunctionHelper>,
+        }
+
+        #[derive(Deserialize)]
+        struct FunctionHelper {
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            arguments: Option<String>,
+        }
+
+        let h = Helper::deserialize(deserializer)?;
+        // 顶层字段优先；若为 None 则从 function 对象提升（OpenAI 标准格式）
+        let name = h.name.or_else(|| h.function.as_ref().and_then(|f| f.name.clone()));
+        let arguments = h
+            .arguments
+            .or_else(|| h.function.as_ref().and_then(|f| f.arguments.clone()));
+
+        Ok(ToolCallDelta {
+            index: h.index,
+            id: h.id,
+            name,
+            arguments,
+        })
+    }
 }
 
 // =============================================================================

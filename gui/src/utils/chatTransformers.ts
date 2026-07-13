@@ -23,7 +23,8 @@ export type ChatDisplayItem =
       tools: Array<{ tool_name: string; risk_level: string; args: string }>;
     }
   | { type: "system"; content: string }
-  | { type: "error"; content: string };
+  | { type: "error"; content: string }
+  | { type: "warning"; content: string };
 
 /// 为 ChatDisplayItem 生成稳定 ID（用于 React key 和 Virtuoso）
 export function getItemId(item: ChatDisplayItem, index: number): string {
@@ -120,6 +121,13 @@ export function rebuildDisplayItemsFromEvents(
           currentAssistantMessage = null;
         }
         items.push({ type: "error", content: event.content || "未知错误" });
+        break;
+      case "warning":
+        if (currentAssistantMessage) {
+          items.push(currentAssistantMessage);
+          currentAssistantMessage = null;
+        }
+        items.push({ type: "warning", content: event.content || "" });
         break;
       case "system":
       case "command_output":
@@ -230,6 +238,10 @@ export function appendEvents(
       case "error":
         flushStreaming();
         newItems.push({ type: "error", content: event.content || "未知错误" });
+        break;
+      case "warning":
+        flushStreaming();
+        newItems.push({ type: "warning", content: event.content || "" });
         break;
       case "done":
         flushStreaming();

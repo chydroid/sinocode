@@ -556,6 +556,9 @@ pub enum AgentStreamEvent {
     /// 错误
     Error(String),
 
+    /// 警告（调试阶段在前端精简显示的重要日志）
+    Warning(String),
+
     /// 需要用户审批（支持批量工具）
     ApprovalRequired {
         /// 需要审批的工具列表（工具名, 风险等级, 参数）
@@ -3550,11 +3553,19 @@ impl AgentLoop {
         }
 
         if changed {
-            warn!(
+            let msg = format!(
                 "消息历史修复完成: {} → {} 条消息",
                 original_len,
                 self.messages.len()
             );
+            warn!("{}", msg);
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::Warning(format!(
+                    "[消息历史修复] {}",
+                    msg
+                )))
+                .await;
         }
     }
 
@@ -5270,43 +5281,69 @@ tool_call_count: self.state.tool_call_count,
             .map(|(_, tc)| tc)
             .collect();
 
-        // 过滤掉不完整的工具调用（空工具名或空 ID）
+        // 修复不完整的工具调用（空工具名或空 ID）
         //
-        // 根因：流式增量聚合机制中，ToolCall 初始 entry 用空字符串创建，
-        // 仅当 delta 字段为 Some 时才更新。若流中断或 TTSR 规则中止时
-        // tool_call delta 未完整（只有 index 无 name/id），会保留不完整的 tool_call。
-        //
-        // 空名 tool_call 会导致：
-        // 1. step_execute 中执行必然失败（工具未注册）
-        // 2. tool_result 的 tool_call_id 为空，无法与 tool_calls 配对
-        // 3. API 报错 "insufficient tool messages following tool_calls"
-        //
-        // 借鉴 MiMo-Code 的 experimental_repairToolCall + InvalidTool 机制，
-        // 此处直接过滤掉不完整的 tool_call，让模型在下一轮重新发起调用。
+        // 策略（借鉴 MiMo-Code 的 experimental_repairToolCall 机制）：
+        // - 不丢弃不完整的 tool_call（会导致模型任务意图丢失，任务直接结束）
+        // - name 为空但 id 不为空：保留，让 step_execute 补占位 tool_result 反馈给模型
+        // - id 为空但 name 不为空：生成临时 id，确保后续配对正常
+        // - 两者都为空：丢弃（无意义的 tool_call）
         let before_count = tool_calls.len();
+        let mut warnings_collected: Vec<String> = Vec::new();
         let tool_calls: Vec<ToolCall> = tool_calls
             .into_iter()
-            .filter(|tc| {
-                let name_valid = !tc.function.name.is_empty();
-                let id_valid = !tc.id.is_empty();
-                if !name_valid || !id_valid {
-                    warn!(
-                        "过滤不完整的 tool_call: name='{}', id='{}'（流中断或增量未完整）",
-                        tc.function.name, tc.id
-                    );
-                    false
-                } else {
-                    true
+            .filter_map(|mut tc| {
+                let name_empty = tc.function.name.is_empty();
+                let id_empty = tc.id.is_empty();
+
+                if name_empty && id_empty {
+                    let msg = "丢弃完全无效的 tool_call（name 和 id 均为空）".to_string();
+                    warn!("{}", msg);
+                    warnings_collected.push(msg);
+                    return None;
                 }
+
+                if id_empty && !name_empty {
+                    let temp_id = format!("_auto_{}", tc.function.name);
+                    let msg = format!("tool_call 缺少 id，生成临时 id: '{}'", temp_id);
+                    warn!("{}", msg);
+                    warnings_collected.push(msg);
+                    tc.id = temp_id;
+                }
+
+                if name_empty && !id_empty {
+                    let msg = format!(
+                        "保留空名 tool_call（id='{}'），将由 step_execute 反馈给模型重新发起",
+                        tc.id
+                    );
+                    warn!("{}", msg);
+                    warnings_collected.push(msg);
+                }
+
+                Some(tc)
             })
             .collect();
         if tool_calls.len() < before_count {
-            warn!(
-                "过滤了 {} 个不完整的 tool_call（{} → {}）",
+            let msg = format!(
+                "处理了 {} 个不完整的 tool_call（{} → {}）",
                 before_count,
                 before_count,
                 tool_calls.len()
             );
+            warn!("{}", msg);
+            warnings_collected.push(msg);
+        }
+
+        // 将关键警告发送到前端（精简显示）
+        if !warnings_collected.is_empty() {
+            let summary = warnings_collected.join("; ");
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::Warning(format!(
+                    "[工具调用修复] {}",
+                    summary
+                )))
+                .await;
         }
 
         Ok((content, tool_calls, last_usage, rule_trigger, finish_reason))

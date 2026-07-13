@@ -1460,6 +1460,11 @@ async fn send_message(
                                             event_type: "error".to_string(),
                                             data: serde_json::json!({ "message": msg }),
                                         },
+                                        AgentStreamEvent::Warning(msg) => AgentEventData {
+                                            session_id: session_id.clone(),
+                                            event_type: "warning".to_string(),
+                                            data: serde_json::json!({ "message": msg }),
+                                        },
                                         AgentStreamEvent::PlanGenerated { plan_path, content } => AgentEventData {
                                             session_id: session_id.clone(),
                                             event_type: "plan_generated".to_string(),
@@ -4347,6 +4352,9 @@ async fn get_session(
                     }
                     AgentStreamEvent::Error(msg) => {
                         serde_json::json!({ "type": "error", "content": msg })
+                    }
+                    AgentStreamEvent::Warning(msg) => {
+                        serde_json::json!({ "type": "warning", "content": msg })
                     }
                     AgentStreamEvent::ApprovalRequired { tools } => {
                         serde_json::json!({

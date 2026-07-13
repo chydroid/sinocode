@@ -1011,6 +1011,9 @@ impl ReplSession {
                 AgentStreamEvent::Error(msg) => {
                     println!("\n[AgentLoop] 错误: {}", msg);
                 }
+                AgentStreamEvent::Warning(msg) => {
+                    println!("\n[AgentLoop] 警告: {}", msg);
+                }
                 AgentStreamEvent::PlanGenerated { plan_path, content } => {
                     println!("\n📋 计划已生成: {}", plan_path);
                     println!("{}", truncate_str(&content, 500));
