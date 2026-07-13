@@ -50,6 +50,7 @@ jsonrpsee = { version = "0.24", features = ["client"] }
 # ── 日志与追踪 ──
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-appender = "0.2"
 
 # ── 错误处理 ──
 thiserror = "2"

@@ -16,6 +16,7 @@ use tauri::Emitter;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use futures::FutureExt;
 use tracing_subscriber::prelude::*;
+use chrono::Datelike;
 
 // 核心引擎导入
 use cncoder_core::agent::{AgentLoop, AgentStreamEvent, ApprovalDecision, AgentOutput};
@@ -6454,6 +6455,74 @@ fn count_diff_lines(patch: &str, prefix: char) -> usize {
 // Tauri 应用入口
 // =============================================================================
 
+/// 格式化当前 ISO 周为 "YYYY-Www" 字符串（如 "2026-W28"）
+fn format_current_week() -> String {
+    let now = chrono::Utc::now();
+    let iso_week = now.iso_week();
+    format!("{}-W{:02}", iso_week.year(), iso_week.week())
+}
+
+/// 清理超过指定周数的旧日志文件
+///
+/// 扫描日志目录，解析文件名中的 ISO 周份信息（app_YYYY-Www.log），
+/// 删除超过 `max_weeks` 周的日志文件。
+/// 同时也清理旧的 app.log 文件（无周份信息的旧格式日志）。
+fn clean_old_logs(log_dir: &std::path::Path, max_weeks: u32) {
+    let now = chrono::Utc::now();
+    let current_iso = now.iso_week();
+    let current_year = current_iso.year();
+    let current_week = current_iso.week() as i32;
+
+    let mut cleaned = 0;
+    if let Ok(entries) = std::fs::read_dir(log_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            // 匹配 app_YYYY-Www.log 格式
+            if let Some(week_part) = name
+                .strip_prefix("app_")
+                .and_then(|s| s.strip_suffix(".log"))
+            {
+                // 解析 YYYY-Www
+                let parts: Vec<&str> = week_part.split('-').collect();
+                if parts.len() == 2 {
+                    if let (Ok(year), Ok(week)) = (
+                        parts[0].parse::<i32>(),
+                        parts[1].trim_start_matches('W').parse::<i32>(),
+                    ) {
+                        // 计算与当前周的差值
+                        let week_diff =
+                            (current_year - year) * 52 + (current_week - week);
+                        if week_diff > max_weeks as i32 {
+                            if let Err(e) = std::fs::remove_file(entry.path()) {
+                                eprintln!("清理旧日志失败 {:?}: {}", entry.path(), e);
+                            } else {
+                                cleaned += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            // 清理旧格式日志文件（app.log，无周份前缀）
+            else if name == "app.log" {
+                // 检查文件修改时间，超过 max_weeks 周的删除
+                if let Ok(metadata) = entry.metadata() {
+                    if let Ok(modified) = metadata.modified() {
+                        let modified_chrono: chrono::DateTime<chrono::Utc> = modified.into();
+                        let age = now.signed_duration_since(modified_chrono);
+                        if age.num_seconds() > (max_weeks as i64) * 7 * 24 * 3600 {
+                            let _ = std::fs::remove_file(entry.path());
+                            cleaned += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cleaned > 0 {
+        eprintln!("已清理 {} 个超过 {} 周的旧日志文件", cleaned, max_weeks);
+    }
+}
+
 /// Tauri 应用入口
 pub fn run() {
     // 修正代理环境变量：系统代理环境变量可能存在格式错误（如 http://http://127.0.0.1:port），
@@ -6468,25 +6537,33 @@ pub fn run() {
         }
     }
 
-    // 初始化日志系统：输出到文件（用户目录下 cncoder/logs/app.log）+ 控制台
-    // 这对诊断"发送任务无响应"等问题至关重要——没有日志，所有 tracing 调用都会被静默丢弃
+    // 初始化日志系统：按周轮转日志文件，保留最近 30 周
+    // 日志文件命名：app_YYYY-Www.log（如 app_2026-W28.log）
+    // 启动时自动清理超过 30 周的旧日志文件
     {
         let log_dir = dirs::data_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join("cncoder")
             .join("logs");
         let _ = std::fs::create_dir_all(&log_dir);
+
+        // 清理超过 30 周的旧日志文件
+        clean_old_logs(&log_dir, 30);
+
+        // 当前周的日志文件名
+        let week_str = format_current_week();
+        let log_path = log_dir.join(format!("app_{}.log", week_str));
+
         let file_appender = tracing_subscriber::fmt::layer()
             .with_writer({
-                let path = log_dir.join("app.log");
                 match std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(&path)
+                    .open(&log_path)
                 {
                     Ok(file) => file,
-                    Err(_) => {
-                        // 回退到 stderr（开发模式）
+                    Err(e) => {
+                        eprintln!("无法打开日志文件 {:?}: {}，回退到 stderr", log_path, e);
                         return tracing_subscriber::fmt()
                             .with_env_filter(
                                 tracing_subscriber::EnvFilter::try_from_default_env()
@@ -6510,7 +6587,7 @@ pub fn run() {
             .with(file_appender)
             .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_target(false))
             .init();
-        tracing::info!("日志系统已初始化，日志文件: {:?}", log_dir.join("app.log"));
+        tracing::info!("日志系统已初始化，当前日志文件: {:?}", log_path);
     }
 
     // 在阻塞上下文中初始化 AppState

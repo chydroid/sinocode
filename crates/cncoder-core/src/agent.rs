@@ -4227,6 +4227,40 @@ tool_call_count: self.state.tool_call_count,
             return Ok(());
         }
 
+        // 防御性过滤：移除空工具名/空 ID 的 tool_call 并补占位 tool_result
+        //
+        // 虽然 collect_stream 已过滤不完整的 tool_call，但消息历史中可能
+        // 存在历史遗留的空名 tool_call（如会话恢复、旧版本数据）。
+        // 此处作为最后防线，避免空名工具被执行导致连锁错误。
+        let valid_tool_calls: Vec<ToolCall> = tool_calls
+            .iter()
+            .filter(|tc| {
+                if tc.function.name.is_empty() || tc.id.is_empty() {
+                    warn!(
+                        "step_execute 过滤空工具名/空ID的 tool_call: name='{}', id='{}'",
+                        tc.function.name, tc.id
+                    );
+                    // 为空名 tool_call 补占位 tool_result，避免消息历史不配对
+                    self.messages.push(ChatMessage::tool_result(
+                        &tc.id,
+                        "[错误：工具名为空，无法执行。请重新发起工具调用。]",
+                    ));
+                    false
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+
+        if valid_tool_calls.is_empty() {
+            // 所有工具调用都无效，已完成处理
+            self.handle_event(AgentEvent::ToolExecutionComplete).await?;
+            return Ok(());
+        }
+
+        let tool_calls = valid_tool_calls;
+
         // 处理被拒绝的工具调用，添加拒绝反馈消息
         for tc in &tool_calls {
             if self.pending_rejected_ids.contains(&tc.id) {
@@ -5161,7 +5195,49 @@ tool_call_count: self.state.tool_call_count,
         // 将工具调用按索引排序
         let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
         tool_calls.sort_by_key(|(idx, _)| *idx);
-        let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
+        let tool_calls: Vec<ToolCall> = tool_calls
+            .into_iter()
+            .map(|(_, tc)| tc)
+            .collect();
+
+        // 过滤掉不完整的工具调用（空工具名或空 ID）
+        //
+        // 根因：流式增量聚合机制中，ToolCall 初始 entry 用空字符串创建，
+        // 仅当 delta 字段为 Some 时才更新。若流中断或 TTSR 规则中止时
+        // tool_call delta 未完整（只有 index 无 name/id），会保留不完整的 tool_call。
+        //
+        // 空名 tool_call 会导致：
+        // 1. step_execute 中执行必然失败（工具未注册）
+        // 2. tool_result 的 tool_call_id 为空，无法与 tool_calls 配对
+        // 3. API 报错 "insufficient tool messages following tool_calls"
+        //
+        // 借鉴 MiMo-Code 的 experimental_repairToolCall + InvalidTool 机制，
+        // 此处直接过滤掉不完整的 tool_call，让模型在下一轮重新发起调用。
+        let before_count = tool_calls.len();
+        let tool_calls: Vec<ToolCall> = tool_calls
+            .into_iter()
+            .filter(|tc| {
+                let name_valid = !tc.function.name.is_empty();
+                let id_valid = !tc.id.is_empty();
+                if !name_valid || !id_valid {
+                    warn!(
+                        "过滤不完整的 tool_call: name='{}', id='{}'（流中断或增量未完整）",
+                        tc.function.name, tc.id
+                    );
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if tool_calls.len() < before_count {
+            warn!(
+                "过滤了 {} 个不完整的 tool_call（{} → {}）",
+                before_count,
+                before_count,
+                tool_calls.len()
+            );
+        }
 
         Ok((content, tool_calls, last_usage, rule_trigger, finish_reason))
     }
