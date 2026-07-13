@@ -967,6 +967,11 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub consecutive_timeouts: usize,
 
+    /// 是否已注入过 max_iterations 收尾提示
+    /// 借鉴 MiMo-Code 的 maxSteps 机制：达到上限时给模型一次收尾机会
+    #[serde(default)]
+    pub max_iterations_nudge_injected: bool,
+
     /// 断路器（运行时状态，不参与序列化）
     #[serde(default, skip)]
     pub circuit_breaker: CircuitBreaker,
@@ -1080,6 +1085,7 @@ impl Default for AgentLoopState {
             failed_approaches: Vec::new(),
             loop_detection_count: 0,
             consecutive_timeouts: 0,
+            max_iterations_nudge_injected: false,
             circuit_breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
             hook_manager: None,
             total_input_tokens: 0,
@@ -1323,6 +1329,7 @@ impl AgentLoop {
                 failed_approaches: Vec::new(),
                 loop_detection_count: 0,
                 consecutive_timeouts: 0,
+                max_iterations_nudge_injected: false,
                 circuit_breaker: CircuitBreaker::new(
                     config.circuit_breaker_config.clone().unwrap_or_default()
                 ),
@@ -1396,6 +1403,7 @@ impl AgentLoop {
             failed_approaches: self.state.failed_approaches.clone(),
             loop_detection_count: self.state.loop_detection_count,
             consecutive_timeouts: self.state.consecutive_timeouts,
+            max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             // circuit_breaker 不参与序列化，这里用默认值（序列化时会被 skip）
             circuit_breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
             hook_manager: None,
@@ -1427,6 +1435,7 @@ impl AgentLoop {
             failed_approaches: saved.failed_approaches,
             loop_detection_count: saved.loop_detection_count,
             consecutive_timeouts: saved.consecutive_timeouts,
+            max_iterations_nudge_injected: saved.max_iterations_nudge_injected,
             circuit_breaker,
             hook_manager,
             total_input_tokens: saved.total_input_tokens,
@@ -3408,8 +3417,9 @@ impl AgentLoop {
         final_messages.extend(self.messages.clone());
 
         // 4. System-reminder 注入（借鉴 MiMo-Code：防止自主循环中的"乐观停止"）
-        // 在自主循环模式（第 2 轮及以后）下注入"继续工作"提醒
-        if self.state.iteration > 0 && self.config.max_iterations > 1 {
+        // 在自主循环模式（max_iterations > 1）下每轮注入"继续工作"提醒
+        // 包括 iteration=0，确保模型从第一轮就知道应该使用工具完成任务
+        if self.config.max_iterations > 1 {
             let reminder = build_autonomous_loop_reminder(
                 self.state.iteration,
                 self.config.max_iterations,
@@ -3649,6 +3659,7 @@ impl AgentLoop {
                             failed_approaches: self.state.failed_approaches.clone(),
                             loop_detection_count: self.state.loop_detection_count,
                             consecutive_timeouts: self.state.consecutive_timeouts,
+                            max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
                             circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                             hook_manager: self.state.hook_manager.clone(),
 total_input_tokens: self.state.total_input_tokens,
@@ -3768,6 +3779,7 @@ tool_call_count: self.state.tool_call_count,
                         failed_approaches: self.state.failed_approaches.clone(),
                         loop_detection_count: self.state.loop_detection_count,
                         consecutive_timeouts: self.state.consecutive_timeouts,
+                        max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
                         circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                         hook_manager: self.state.hook_manager.clone(),
 total_input_tokens: self.state.total_input_tokens,
@@ -3812,6 +3824,7 @@ tool_call_count: self.state.tool_call_count,
                     failed_approaches: self.state.failed_approaches.clone(),
                     loop_detection_count: self.state.loop_detection_count,
                     consecutive_timeouts: self.state.consecutive_timeouts,
+                    max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
                     circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                     hook_manager: self.state.hook_manager.clone(),
 total_input_tokens: self.state.total_input_tokens,
@@ -3846,6 +3859,7 @@ tool_call_count: self.state.tool_call_count,
                         failed_approaches: self.state.failed_approaches.clone(),
                         loop_detection_count: self.state.loop_detection_count,
                         consecutive_timeouts: self.state.consecutive_timeouts,
+                        max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
                         circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                         hook_manager: self.state.hook_manager.clone(),
 total_input_tokens: self.state.total_input_tokens,
@@ -4190,6 +4204,38 @@ tool_call_count: self.state.tool_call_count,
                 );
             }
 
+            // 首轮纯文本检测（借鉴 MiMo-Code 的 autoContinueInvalidOutput）
+            //
+            // 当 iteration=0 且模型返回纯文本但内容看起来像要执行任务
+            // （包含"让我"、"我需要"、"我将"等意图词但没有实际工具调用），
+            // 注入提示让模型使用工具完成任务。
+            //
+            // 这防止了"模型说要做但没做"导致的任务卡住。
+            if self.state.iteration == 0
+                && self.config.max_iterations > 1
+                && Self::looks_like_task_intent(&content)
+                && self.state.consecutive_timeouts < 3
+            {
+                warn!(
+                    "首轮检测到任务意图但无工具调用，注入提示让模型使用工具（autoContinueInvalidOutput）"
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(
+                        "[自动续写] 检测到模型想执行任务但未调用工具，注入提示".to_string(),
+                    ))
+                    .await;
+                // 注入 user 消息提示模型使用工具
+                let nudge = "你提到了要执行的操作，但没有实际调用工具。\
+                             请直接使用可用的工具来完成任务，而不是只描述你要做什么。\
+                             例如，如果要查看目录结构，请调用 list_files 工具；\
+                             如果要创建文件，请调用 write_file 工具。";
+                self.messages.push(ChatMessage::user(nudge));
+                // 回到 BuildingPrompt 继续循环，而不是进入 Responding
+                self.transition_to(AgentState::BuildingPrompt, None);
+                return Ok(());
+            }
+
             self.handle_event(AgentEvent::FinalResponse).await?;
         }
 
@@ -4231,6 +4277,54 @@ tool_call_count: self.state.tool_call_count,
         }
 
         false
+    }
+
+    /// 检测模型输出是否看起来像要执行任务但没有实际工具调用
+    ///
+    /// 借鉴 MiMo-Code 的 autoContinueInvalidOutput 机制：
+    /// 当模型输出包含任务意图词（"让我"、"我需要"、"我将"等）
+    /// 但没有实际工具调用时，返回 true，触发自动续写。
+    ///
+    /// 这防止了"模型说要做但没做"导致的任务卡住。
+    fn looks_like_task_intent(content: &str) -> bool {
+        let content_lower = content.to_lowercase();
+        // 中文任务意图词
+        let cn_intents = [
+            "让我",
+            "我需要",
+            "我将",
+            "我来",
+            "我先",
+            "我准备",
+            "接下来",
+            "首先",
+            "让我先",
+            "我需要先",
+            "查看当前",
+            "检查目录",
+            "创建文件",
+            "了解当前",
+        ];
+        // 英文任务意图词
+        let en_intents = [
+            "let me",
+            "i need to",
+            "i will",
+            "i'll",
+            "let's",
+            "first, let",
+            "i should",
+            "i'm going to",
+            "let me check",
+            "let me look",
+            "let me create",
+            "let me see",
+        ];
+
+        let has_cn_intent = cn_intents.iter().any(|s| content_lower.contains(s));
+        let has_en_intent = en_intents.iter().any(|s| content_lower.contains(s));
+
+        has_cn_intent || has_en_intent
     }
 
     /// 检测文本中的 ngram 重复模式
@@ -4310,9 +4404,8 @@ tool_call_count: self.state.tool_call_count,
 
         // 防御性过滤：移除空工具名/空 ID 的 tool_call 并补占位 tool_result
         //
-        // 虽然 collect_stream 已过滤不完整的 tool_call，但消息历史中可能
-        // 存在历史遗留的空名 tool_call（如会话恢复、旧版本数据）。
-        // 此处作为最后防线，避免空名工具被执行导致连锁错误。
+        // 借鉴 MiMo-Code 的 InvalidTool 机制：当工具调用无效时，将错误信息
+        // 作为 tool_result 反馈给模型，让模型在下一轮自我纠正。
         let valid_tool_calls: Vec<ToolCall> = tool_calls
             .iter()
             .filter(|tc| {
@@ -4321,11 +4414,17 @@ tool_call_count: self.state.tool_call_count,
                         "step_execute 过滤空工具名/空ID的 tool_call: name='{}', id='{}'",
                         tc.function.name, tc.id
                     );
-                    // 为空名 tool_call 补占位 tool_result，避免消息历史不配对
-                    self.messages.push(ChatMessage::tool_result(
-                        &tc.id,
-                        "[错误：工具名为空，无法执行。请重新发起工具调用。]",
-                    ));
+                    // 增强反馈消息：明确告诉模型发生了什么以及如何修复
+                    let feedback = if tc.function.name.is_empty() {
+                        "[工具调用错误] 工具名为空，无法执行。\
+                         这可能是因为流式响应中断或工具调用格式不正确。\
+                         请检查可用的工具列表，然后重新发起正确的工具调用。\
+                         确保使用正确的工具名和参数格式。"
+                    } else {
+                        "[工具调用错误] 工具调用 ID 为空，无法执行。\
+                         请重新发起工具调用。"
+                    };
+                    self.messages.push(ChatMessage::tool_result(&tc.id, feedback));
                     false
                 } else {
                     true
@@ -5995,12 +6094,34 @@ tool_call_count: self.state.tool_call_count,
         );
 
         // 检查迭代次数限制
+        //
+        // 借鉴 MiMo-Code 的 maxSteps 机制：达到最大迭代次数时不直接报错，
+        // 而是给模型最后一次收尾机会（仅第一次触发时）。
         if self.state.iteration >= self.config.max_iterations
             && !self.state.state.is_terminal()
         {
-            warn!("达到最大迭代次数限制: {}", self.config.max_iterations);
-            self.transition_to(AgentState::Error, Some("达到最大迭代次数".to_string()));
-            return Ok(AgentState::Error);
+            if !self.state.max_iterations_nudge_injected {
+                warn!(
+                    "达到最大迭代次数限制: {}，注入收尾提示让模型总结",
+                    self.config.max_iterations
+                );
+                self.state.max_iterations_nudge_injected = true;
+                // 注入收尾提示
+                let nudge = format!(
+                    "你已达到最大迭代次数（{}轮）。请立即总结你的工作进度，\
+                     如果任务已完成请给出最终结果；如果未完成，请说明已完成的部分\
+                    和剩余的工作。不要再调用工具。",
+                    self.config.max_iterations
+                );
+                self.messages.push(ChatMessage::user(&nudge));
+                // 回到 BuildingPrompt 让模型生成最终回复
+                self.transition_to(AgentState::BuildingPrompt, None);
+                return Ok(AgentState::BuildingPrompt);
+            } else {
+                warn!("达到最大迭代次数限制且已注入过收尾提示: {}", self.config.max_iterations);
+                self.transition_to(AgentState::Error, Some("达到最大迭代次数".to_string()));
+                return Ok(AgentState::Error);
+            }
         }
 
         let new_state = match (self.state.state, &event) {
@@ -6205,6 +6326,7 @@ tool_call_count: self.state.tool_call_count,
             failed_approaches: Vec::new(),
             loop_detection_count: 0,
             consecutive_timeouts: 0,
+            max_iterations_nudge_injected: false,
             circuit_breaker,
             hook_manager: self.state.hook_manager.clone(),
 total_input_tokens: self.state.total_input_tokens,
