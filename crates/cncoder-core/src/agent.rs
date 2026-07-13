@@ -302,6 +302,26 @@ impl ToolErrorClass {
                 | Self::Persistent
         )
     }
+
+    /// 是否为可恢复错误（对标 MiMo-Code RecoverableError）
+    ///
+    /// 可恢复错误（参数无效、文件不存在、工具不存在等）可以由模型
+    /// 在下一轮自我纠正，因此：
+    /// - 静默反馈给模型（作为 tool_result）
+    /// - 不记录断路器失败（避免误触发断路）
+    /// - 不记录 failed_approaches（避免策略误导）
+    ///
+    /// 不可恢复错误（持久错误、未知错误、网络错误、超时）需要：
+    /// - 反馈给模型
+    /// - 记录断路器失败
+    /// - 记录 failed_approaches
+    /// - 发送用户可见的失败事件
+    pub fn is_recoverable(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidArguments | Self::FileNotFound | Self::ToolNotFound | Self::Transient
+        )
+    }
 }
 
 // =============================================================================
@@ -1287,6 +1307,15 @@ pub struct AgentLoop {
     /// （拒绝/加入白名单/允许），用户选择后继续执行。
     pending_permission_denied: Vec<(ToolCall, String)>,
 
+    /// doom_loop 权限询问标记
+    ///
+    /// 当检测到连续相同工具调用达到阈值时（对标 MiMo-Code DOOM_LOOP_THRESHOLD），
+    /// 设置此标记并弹出权限对话框，让用户决定是否继续。
+    /// WaitingApproval 处理器根据此标记走不同的分支：
+    /// - 批准：清空循环状态，继续执行工具
+    /// - 拒绝：注入策略调整提示，回到 BuildingPrompt 重新决策
+    pending_doom_loop: bool,
+
     /// 审批请求发送端（外部可通过此 channel 发送审批结果）
     approval_tx: Option<mpsc::Sender<ApprovalDecision>>,
 
@@ -1440,6 +1469,7 @@ impl AgentLoop {
             pending_tool_calls: Vec::new(),
             pending_rejected_ids: HashSet::new(),
             pending_permission_denied: Vec::new(),
+            pending_doom_loop: false,
             approval_tx: Some(approval_tx),
             approval_rx: Some(approval_rx),
             project_root: PathBuf::from("."),
@@ -2035,8 +2065,15 @@ impl AgentLoop {
 
             if !self.tools.is_empty() {
                 request = request.with_tools(self.tools.clone());
-                // 让模型自动决定是否使用工具
-                request = request.with_tool_choice(cncoder_models::types::ToolChoice::Auto);
+                // 达到 max_iterations 时禁止工具调用（对标 MiMo-Code toolChoice: "none"）
+                if self.state.max_iterations_nudge_injected {
+                    request = request
+                        .with_tool_choice(cncoder_models::types::ToolChoice::None);
+                } else {
+                    // 让模型自动决定是否使用工具
+                    request = request
+                        .with_tool_choice(cncoder_models::types::ToolChoice::Auto);
+                }
             }
 
             let max_tokens = self.provider.max_output_tokens();
@@ -3290,85 +3327,180 @@ impl AgentLoop {
 
                 AgentState::WaitingApproval => {
                     // 等待审批状态：阻塞等待外部审批信号
-                    // 同时处理风险等级审批和执行器权限拒绝两种场景
-                    if let Some(ref mut approval_rx) = self.approval_rx {
-                        match approval_rx.recv().await {
-                            Some(ApprovalDecision::Approved) => {
-                                info!("用户批准操作，进入执行状态");
-                                // 将待审批的工具添加到 runtime_overrides，
-                                // 使执行器跳过权限规则、路径校验等检查
-                                let overrides = self.executor.context().runtime_overrides.clone();
-                                {
-                                    let mut overrides_write = overrides
-                                        .write()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    for tc in &self.pending_tool_calls {
-                                        overrides_write.insert(tc.function.name.clone());
-                                    }
-                                }
+                    // 同时处理风险等级审批、执行器权限拒绝、doom_loop 三种场景
+
+                    // ── doom_loop 专用处理分支 ──
+                    // 对标 MiMo-Code permission.ask({permission: "doom_loop"})
+                    if self.pending_doom_loop {
+                        let decision = if let Some(ref mut approval_rx) = self.approval_rx {
+                            approval_rx.recv().await
+                        } else {
+                            warn!("未设置审批通道，doom_loop 自动拒绝");
+                            None
+                        };
+
+                        self.pending_doom_loop = false;
+
+                        match decision {
+                            Some(ApprovalDecision::Approved) | Some(ApprovalDecision::ApprovedAll) => {
+                                info!("用户批准 doom_loop 继续，清空循环状态");
+                                // 清空循环检测状态，让工具正常执行
+                                self.state.recent_tool_signatures.clear();
+                                self.state.loop_detection_count = 0;
+                                self.state.failed_approaches.clear();
                                 self.pending_permission_denied.clear();
-                                self.handle_event(AgentEvent::UserApproved).await?;
-                            }
-                            Some(ApprovalDecision::ApprovedAll) => {
-                                info!("用户批准本次及后续同类操作（加入白名单）");
-                                // 启用自动审批低风险操作，后续不再弹出审批提示
-                                self.config.auto_approve_low_risk = true;
-                                // 将当前待审批的工具添加到信任列表（持久化白名单）
-                                let overrides = self.executor.context().runtime_overrides.clone();
-                                {
-                                    let mut overrides_write = overrides
-                                        .write()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    for tc in &self.pending_tool_calls {
-                                        let tool_name = tc.function.name.clone();
-                                        self.config.trusted_tools.insert(tool_name.clone());
-                                        overrides_write.insert(tool_name);
-                                    }
-                                }
-                                // 持久化信任列表
-                                self.save_trusted_tools().await;
-                                self.pending_permission_denied.clear();
+                                // 不添加到 runtime_overrides（doom_loop 不涉及路径/权限绕过）
+                                // pending_tool_calls 保留，fire UserApproved → Executing
                                 self.handle_event(AgentEvent::UserApproved).await?;
                             }
                             Some(ApprovalDecision::Rejected { reason }) => {
-                                info!("用户拒绝操作: {}", reason);
-                                // 将被拒绝的工具调用标记为拒绝，但继续循环
-                                // 让模型收到拒绝反馈后调整策略，而非直接终止
-                                self.pending_rejected_ids = self
+                                info!("用户拒绝 doom_loop: {}，注入策略调整提示", reason);
+                                // 记录循环状态
+                                self.state.loop_detection_count += 1;
+                                let loop_desc = self
                                     .pending_tool_calls
                                     .iter()
-                                    .map(|tc| tc.id.clone())
-                                    .collect();
+                                    .map(|tc| tc.function.name.clone())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                self.state
+                                    .failed_approaches
+                                    .push(format!("重复调用: {}", loop_desc));
+                                self.state.recent_tool_signatures.clear();
+
+                                // 注入策略调整提示
+                                let strategy_hint = generate_strategy_hint(&self.state.failed_approaches);
+                                self.messages.push(ChatMessage::system(&strategy_hint));
+
+                                // 多次循环拒绝，建议用户介入
+                                if self.state.loop_detection_count >= 3 {
+                                    warn!("doom_loop 循环次数过多，建议用户介入");
+                                    self.messages.push(ChatMessage::system(
+                                        "检测到多次循环尝试，建议用户提供更明确的指示或检查任务是否可行。"
+                                    ));
+                                    self.state.loop_detection_count = 0;
+                                    self.state.failed_approaches.clear();
+                                }
+
+                                // 清空待执行工具，不标记为拒绝（不走 Executing）
                                 self.pending_tool_calls.clear();
                                 self.pending_permission_denied.clear();
-                                // 不再返回 Error 终止循环，而是继续执行步骤
-                                // step_execute 会为被拒绝的工具添加反馈消息
-                                self.handle_event(AgentEvent::UserRejected).await?;
+                                // 直接回到 BuildingPrompt 重新推理
+                                self.transition_to(AgentState::BuildingPrompt, None);
                             }
                             None => {
-                                // Channel 已关闭，视为拒绝，继续循环
-                                warn!("审批 channel 已关闭，自动拒绝操作");
-                                self.pending_rejected_ids = self
+                                info!("doom_loop 审批通道关闭，自动拒绝");
+                                // 同 Rejected 处理
+                                self.state.loop_detection_count += 1;
+                                let loop_desc = self
                                     .pending_tool_calls
                                     .iter()
-                                    .map(|tc| tc.id.clone())
-                                    .collect();
+                                    .map(|tc| tc.function.name.clone())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                self.state
+                                    .failed_approaches
+                                    .push(format!("重复调用: {}", loop_desc));
+                                self.state.recent_tool_signatures.clear();
+
+                                let strategy_hint = generate_strategy_hint(&self.state.failed_approaches);
+                                self.messages.push(ChatMessage::system(&strategy_hint));
+
+                                if self.state.loop_detection_count >= 3 {
+                                    warn!("doom_loop 循环次数过多，建议用户介入");
+                                    self.messages.push(ChatMessage::system(
+                                        "检测到多次循环尝试，建议用户提供更明确的指示或检查任务是否可行。"
+                                    ));
+                                    self.state.loop_detection_count = 0;
+                                    self.state.failed_approaches.clear();
+                                }
+
                                 self.pending_tool_calls.clear();
                                 self.pending_permission_denied.clear();
-                                self.handle_event(AgentEvent::UserRejected).await?;
+                                self.transition_to(AgentState::BuildingPrompt, None);
                             }
                         }
                     } else {
-                        // 没有 approval_rx，无法等待审批，拒绝操作但继续循环
-                        warn!("未设置审批通道，自动拒绝操作");
-                        self.pending_rejected_ids = self
-                            .pending_tool_calls
-                            .iter()
-                            .map(|tc| tc.id.clone())
-                            .collect();
-                        self.pending_tool_calls.clear();
-                        self.pending_permission_denied.clear();
-                        self.handle_event(AgentEvent::UserRejected).await?;
+                        // ── 常规审批处理（风险等级审批 / 执行器权限拒绝）──
+                        if let Some(ref mut approval_rx) = self.approval_rx {
+                            match approval_rx.recv().await {
+                                Some(ApprovalDecision::Approved) => {
+                                    info!("用户批准操作，进入执行状态");
+                                    // 将待审批的工具添加到 runtime_overrides，
+                                    // 使执行器跳过权限规则、路径校验等检查
+                                    let overrides = self.executor.context().runtime_overrides.clone();
+                                    {
+                                        let mut overrides_write = overrides
+                                            .write()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        for tc in &self.pending_tool_calls {
+                                            overrides_write.insert(tc.function.name.clone());
+                                        }
+                                    }
+                                    self.pending_permission_denied.clear();
+                                    self.handle_event(AgentEvent::UserApproved).await?;
+                                }
+                                Some(ApprovalDecision::ApprovedAll) => {
+                                    info!("用户批准本次及后续同类操作（加入白名单）");
+                                    // 启用自动审批低风险操作，后续不再弹出审批提示
+                                    self.config.auto_approve_low_risk = true;
+                                    // 将当前待审批的工具添加到信任列表（持久化白名单）
+                                    let overrides = self.executor.context().runtime_overrides.clone();
+                                    {
+                                        let mut overrides_write = overrides
+                                            .write()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        for tc in &self.pending_tool_calls {
+                                            let tool_name = tc.function.name.clone();
+                                            self.config.trusted_tools.insert(tool_name.clone());
+                                            overrides_write.insert(tool_name);
+                                        }
+                                    }
+                                    // 持久化信任列表
+                                    self.save_trusted_tools().await;
+                                    self.pending_permission_denied.clear();
+                                    self.handle_event(AgentEvent::UserApproved).await?;
+                                }
+                                Some(ApprovalDecision::Rejected { reason }) => {
+                                    info!("用户拒绝操作: {}", reason);
+                                    // 将被拒绝的工具调用标记为拒绝，但继续循环
+                                    // 让模型收到拒绝反馈后调整策略，而非直接终止
+                                    self.pending_rejected_ids = self
+                                        .pending_tool_calls
+                                        .iter()
+                                        .map(|tc| tc.id.clone())
+                                        .collect();
+                                    self.pending_tool_calls.clear();
+                                    self.pending_permission_denied.clear();
+                                    // 不再返回 Error 终止循环，而是继续执行步骤
+                                    // step_execute 会为被拒绝的工具添加反馈消息
+                                    self.handle_event(AgentEvent::UserRejected).await?;
+                                }
+                                None => {
+                                    // Channel 已关闭，视为拒绝，继续循环
+                                    warn!("审批 channel 已关闭，自动拒绝操作");
+                                    self.pending_rejected_ids = self
+                                        .pending_tool_calls
+                                        .iter()
+                                        .map(|tc| tc.id.clone())
+                                        .collect();
+                                    self.pending_tool_calls.clear();
+                                    self.pending_permission_denied.clear();
+                                    self.handle_event(AgentEvent::UserRejected).await?;
+                                }
+                            }
+                        } else {
+                            // 没有 approval_rx，无法等待审批，拒绝操作但继续循环
+                            warn!("未设置审批通道，自动拒绝操作");
+                            self.pending_rejected_ids = self
+                                .pending_tool_calls
+                                .iter()
+                                .map(|tc| tc.id.clone())
+                                .collect();
+                            self.pending_tool_calls.clear();
+                            self.pending_permission_denied.clear();
+                            self.handle_event(AgentEvent::UserRejected).await?;
+                        }
                     }
                 }
             }
@@ -3736,7 +3868,14 @@ impl AgentLoop {
             // 如果有可用工具且默认 provider 支持工具调用，则附加工具定义
             if !self.tools.is_empty() && self.provider.supports_tools() {
                 request = request.with_tools(self.tools.clone());
-                request = request.with_tool_choice(cncoder_models::types::ToolChoice::Auto);
+                // 达到 max_iterations 时禁止工具调用（对标 MiMo-Code toolChoice: "none"）
+                if self.state.max_iterations_nudge_injected {
+                    request = request
+                        .with_tool_choice(cncoder_models::types::ToolChoice::None);
+                } else {
+                    request = request
+                        .with_tool_choice(cncoder_models::types::ToolChoice::Auto);
+                }
             }
 
             // 设置最大输出 Token
@@ -4110,6 +4249,53 @@ failed_retries: self.state.failed_retries,
         StepClassification::Final
     }
 
+    /// 工具名规范化（对标 MiMo-Code 的 ToolCompat.resolveName）
+    ///
+    /// 模型有时会返回大小写或分隔符不同的工具名（如 `WriteFile` vs `write_file`，
+    /// `list-files` vs `list_files`）。此方法尝试匹配已注册的工具名。
+    /// 三级匹配：精确 → 大小写不敏感 → canonical（忽略分隔符和大小写）
+    fn resolve_tool_name(&self, requested: &str) -> String {
+        let registered: Vec<String> = self.executor.registry().names();
+
+        // 1. 精确匹配
+        if registered.iter().any(|n| n == requested) {
+            return requested.to_string();
+        }
+
+        // 2. 大小写不敏感匹配
+        let requested_lower = requested.to_lowercase();
+        for n in &registered {
+            if n.to_lowercase() == requested_lower {
+                debug!("工具名规范化: {} → {}（大小写不敏感）", requested, n);
+                return n.clone();
+            }
+        }
+
+        // 3. canonical 匹配（忽略 -, _, 空格，转小写）
+        let canonical = |s: &str| -> String {
+            s.to_lowercase()
+                .chars()
+                .filter(|c| *c != '-' && *c != '_' && *c != ' ')
+                .collect()
+        };
+        let requested_canonical = canonical(requested);
+        for n in &registered {
+            if canonical(n) == requested_canonical {
+                debug!("工具名规范化: {} → {}（canonical 匹配）", requested, n);
+                return n.clone();
+            }
+        }
+
+        // 未找到匹配，返回原名（将触发 ToolNotFound → InvalidTool 兜底）
+        requested.to_string()
+    }
+
+    /// 检查工具名是否已注册（内置工具）
+    /// MCP 工具的检查在 execute_mcp_tool 中处理
+    fn is_tool_registered(&self, tool_name: &str) -> bool {
+        self.executor.registry().get(tool_name).is_some()
+    }
+
     /// 解析模型输出，判断是工具调用还是最终回复。
     /// 如果工具需要审批，根据风险等级和配置决定是否进入 WaitingApproval 状态。
     ///
@@ -4118,26 +4304,57 @@ failed_retries: self.state.failed_retries,
     async fn step_decide(&mut self) -> CoreResult<()> {
         debug!("步骤: 决策");
 
-        // 循环检测
+        // ── doom_loop 检测（对标 MiMo-Code DOOM_LOOP_THRESHOLD）──
+        // 检测到连续相同工具调用达到阈值时，弹出权限对话框让用户决定是否继续，
+        // 而非仅注入策略提示。用户批准则继续执行，拒绝则注入策略调整提示。
         if self.state.recent_tool_signatures.len() >= self.state.loop_detection_threshold {
             let recent = &self.state.recent_tool_signatures;
             if let Some(last) = recent.last() {
                 let repeat_count = recent.iter().rev().take_while(|s| s.as_str() == last.as_str()).count();
                 if repeat_count >= self.state.loop_detection_threshold {
-                    warn!("检测到工具调用循环: {} 重复 {} 次", last, repeat_count);
-                    self.state.loop_detection_count += 1;
-                    self.state.failed_approaches.push(format!("重复调用: {}", last));
-                    self.state.recent_tool_signatures.clear();
+                    warn!("检测到工具调用循环 (doom_loop): {} 重复 {} 次", last, repeat_count);
 
-                    // 注入策略调整提示
-                    let strategy_hint = generate_strategy_hint(&self.state.failed_approaches);
-                    self.messages.push(ChatMessage::system(&strategy_hint));
+                    // 取出当前工具调用，准备弹出权限对话框
+                    let loop_tool_calls = self
+                        .last_inference_tool_calls
+                        .take()
+                        .unwrap_or_default();
 
-                    if self.state.loop_detection_count >= 3 {
-                        warn!("循环次数过多，建议用户介入");
-                        self.messages.push(ChatMessage::system("检测到多次循环尝试，建议用户提供更明确的指示或检查任务是否可行。"));
-                        self.state.loop_detection_count = 0;
-                        self.state.failed_approaches.clear();
+                    if !loop_tool_calls.is_empty() {
+                        // 设置 doom_loop 标记，WaitingApproval 处理器据此走特殊分支
+                        self.pending_doom_loop = true;
+                        self.pending_tool_calls = loop_tool_calls.clone();
+
+                        let permission_infos: Vec<(String, String, String)> = loop_tool_calls
+                            .iter()
+                            .map(|tc| {
+                                (
+                                    tc.function.name.clone(),
+                                    format!(
+                                        "doom_loop: 工具 '{}' 已连续重复调用 {} 次，是否允许继续？",
+                                        tc.function.name, repeat_count
+                                    ),
+                                    tc.function.arguments.clone(),
+                                )
+                            })
+                            .collect();
+
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::PermissionRequired {
+                                tools: permission_infos,
+                            })
+                            .await;
+
+                        self.transition_to(AgentState::WaitingApproval, None);
+                        return Ok(());
+                    } else {
+                        // 没有工具调用（可能是纯文本循环），回退到策略提示
+                        self.state.loop_detection_count += 1;
+                        self.state.failed_approaches.push(format!("重复调用: {}", last));
+                        self.state.recent_tool_signatures.clear();
+                        let strategy_hint = generate_strategy_hint(&self.state.failed_approaches);
+                        self.messages.push(ChatMessage::system(&strategy_hint));
                     }
                 }
             }
@@ -4317,6 +4534,59 @@ failed_retries: self.state.failed_retries,
                     model_name: Some(model_name),
                 })
                 .await;
+
+            // ── 工具名规范化（对标 MiMo-Code ToolCompat.resolveName）──
+            // 模型有时返回大小写或分隔符不同的工具名，尝试匹配已注册工具
+            let mut tool_calls = tool_calls;
+            for tc in &mut tool_calls {
+                let resolved = self.resolve_tool_name(&tc.function.name);
+                if resolved != tc.function.name {
+                    info!(
+                        "工具名规范化: {} → {}",
+                        tc.function.name, resolved
+                    );
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Warning(format!(
+                            "[工具名规范化] {} → {}",
+                            tc.function.name, resolved
+                        )))
+                        .await;
+                    tc.function.name = resolved;
+                }
+            }
+
+            // ── InvalidTool 兜底（对标 MiMo-Code InvalidTool）──
+            // 未注册的工具调用直接生成错误反馈，不进入执行流程
+            let mut valid_tool_calls = Vec::new();
+            for tc in tool_calls {
+                if tc.function.name == "task" || self.is_tool_registered(&tc.function.name) {
+                    valid_tool_calls.push(tc);
+                } else {
+                    // 工具不存在，生成 InvalidTool 风格的反馈
+                    warn!(
+                        "工具 '{}' 不存在，生成 InvalidTool 反馈",
+                        tc.function.name
+                    );
+                    let feedback = format!(
+                        "工具 '{}' 不存在。请使用 list_tools 查看可用工具列表，\
+                         或检查工具名拼写。可用工具包括: {}",
+                        tc.function.name,
+                        self.executor.registry().names().join(", ")
+                    );
+                    self.messages
+                        .push(ChatMessage::tool_result(&tc.id, &feedback));
+                }
+            }
+
+            if valid_tool_calls.is_empty() {
+                // 所有工具调用都无效，回到 BuildingPrompt 让模型重新决策
+                warn!("所有工具调用都无效，回到 BuildingPrompt");
+                self.transition_to(AgentState::BuildingPrompt, None);
+                return Ok(());
+            }
+
+            let tool_calls = valid_tool_calls;
 
             // Plan Mode：不执行工具，记录为计划步骤
             if self.config.plan_mode {
@@ -4945,7 +5215,14 @@ failed_retries: self.state.failed_retries,
                                 if exec_result.success {
                                     self.state.circuit_breaker.record_success();
                                 } else {
-                                    self.state.circuit_breaker.record_failure();
+                                    // RecoverableError：可恢复错误不记录断路器失败
+                                    // （对标 MiMo-Code：参数错误/文件不存在等可由模型自我纠正）
+                                    let error_msg =
+                                        exec_result.error.as_deref().unwrap_or("未知错误");
+                                    let error_class = ToolErrorClass::from_error_message(error_msg);
+                                    if !error_class.is_recoverable() {
+                                        self.state.circuit_breaker.record_failure();
+                                    }
                                 }
 
                                 let _ = self
@@ -4958,13 +5235,15 @@ failed_retries: self.state.failed_retries,
                                     })
                                     .await;
 
-                                // 记录失败方案（使用精细化错误分类）
+                                // 记录失败方案（仅不可恢复错误才记录，避免策略误导）
                                 if !exec_result.success {
                                     let error_msg =
                                         exec_result.error.as_deref().unwrap_or("未知错误");
                                     let error_class = ToolErrorClass::from_error_message(error_msg);
-                                    // 需要换策略时记录失败方案，帮助模型调整方向
-                                    if error_class.needs_strategy_change() {
+                                    // 可恢复错误不记录 failed_approaches（模型可自我纠正）
+                                    if !error_class.is_recoverable()
+                                        && error_class.needs_strategy_change()
+                                    {
                                         self.state.failed_approaches
                                             .push(format!("{}: {}", tool_name, error_class.recovery_hint()));
                                         if self.state.failed_approaches.len() > 5 {
@@ -5018,10 +5297,21 @@ failed_retries: self.state.failed_retries,
                                     continue;
                                 }
 
-                                self.state.circuit_breaker.record_failure();
-
+                                // RecoverableError：判断是否为可恢复错误
                                 let err_msg = format!("{}", e);
-                                warn!("工具 '{}' 执行失败: {}", tc.function.name, err_msg);
+                                let error_class = ToolErrorClass::from_error_message(&err_msg);
+                                let recoverable = error_class.is_recoverable();
+
+                                // 可恢复错误不记录断路器失败（模型可自我纠正）
+                                if !recoverable {
+                                    self.state.circuit_breaker.record_failure();
+                                }
+
+                                if recoverable {
+                                    debug!("工具 '{}' 可恢复错误（静默反馈）: {}", tc.function.name, err_msg);
+                                } else {
+                                    warn!("工具 '{}' 执行失败: {}", tc.function.name, err_msg);
+                                }
 
                                 let _ = self
                                     .event_tx
@@ -5033,14 +5323,12 @@ failed_retries: self.state.failed_retries,
                                     })
                                     .await;
 
-                                // 使用精细化错误分类生成恢复提示
-                                let error_class = ToolErrorClass::from_error_message(&err_msg);
                                 let error_feedback = format!(
                                     "工具 '{}' 执行失败: {}\n建议: {}",
                                     tc.function.name, err_msg, error_class.recovery_hint()
                                 );
-                                // 需要换策略时记录失败方案
-                                if error_class.needs_strategy_change() {
+                                // 仅不可恢复错误才记录 failed_approaches（避免策略误导）
+                                if !recoverable && error_class.needs_strategy_change() {
                                     self.state.failed_approaches
                                         .push(format!("{}: {}", tc.function.name, error_class.recovery_hint()));
                                     if self.state.failed_approaches.len() > 5 {
@@ -5137,7 +5425,12 @@ failed_retries: self.state.failed_retries,
                         if exec_result.success {
                             self.state.circuit_breaker.record_success();
                         } else {
-                            self.state.circuit_breaker.record_failure();
+                            // RecoverableError：可恢复错误不记录断路器失败
+                            let error_msg = exec_result.error.as_deref().unwrap_or("未知错误");
+                            let error_class = ToolErrorClass::from_error_message(error_msg);
+                            if !error_class.is_recoverable() {
+                                self.state.circuit_breaker.record_failure();
+                            }
                         }
 
                         // 发送工具调用完成事件
@@ -5151,12 +5444,13 @@ failed_retries: self.state.failed_retries,
                             })
                             .await;
 
-                        // 记录失败方案（使用精细化错误分类）
+                        // 记录失败方案（仅不可恢复错误才记录，避免策略误导）
                         if !exec_result.success {
                             let error_msg = exec_result.error.as_deref().unwrap_or("未知错误");
                             let error_class = ToolErrorClass::from_error_message(error_msg);
-                            // 需要换策略时记录失败方案，帮助模型调整方向
-                            if error_class.needs_strategy_change() {
+                            if !error_class.is_recoverable()
+                                && error_class.needs_strategy_change()
+                            {
                                 self.state.failed_approaches
                                     .push(format!("{}: {}", tool_name, error_class.recovery_hint()));
                                 if self.state.failed_approaches.len() > 5 {
@@ -5262,15 +5556,24 @@ failed_retries: self.state.failed_retries,
                             continue;
                         }
 
-                        self.state.circuit_breaker.record_failure();
-
-                        // 工具执行出错，添加结构化反馈帮助模型修正
+                        // RecoverableError：判断是否为可恢复错误
                         let err_msg = format!("{}", e);
-                        warn!("工具 '{}' 执行失败: {}", tool_name, err_msg);
-
-                        // 使用精细化错误分类记录失败方案
                         let error_class = ToolErrorClass::from_error_message(&err_msg);
-                        if error_class.needs_strategy_change() {
+                        let recoverable = error_class.is_recoverable();
+
+                        // 可恢复错误不记录断路器失败（模型可自我纠正）
+                        if !recoverable {
+                            self.state.circuit_breaker.record_failure();
+                        }
+
+                        if recoverable {
+                            debug!("工具 '{}' 可恢复错误（静默反馈）: {}", tool_name, err_msg);
+                        } else {
+                            warn!("工具 '{}' 执行失败: {}", tool_name, err_msg);
+                        }
+
+                        // 仅不可恢复错误才记录 failed_approaches（避免策略误导）
+                        if !recoverable && error_class.needs_strategy_change() {
                             self.state.failed_approaches
                                 .push(format!("{}: {}", tool_name, error_class.recovery_hint()));
                             if self.state.failed_approaches.len() > 5 {
