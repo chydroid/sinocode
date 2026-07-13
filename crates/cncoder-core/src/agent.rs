@@ -3440,33 +3440,94 @@ impl AgentLoop {
 
     /// 修复消息历史中不配对的 tool_calls
     ///
-    /// 遍历消息历史，检查每条包含 tool_calls 的 assistant 消息，
-    /// 如果后续缺少对应的 tool_result（按 tool_call_id 匹配），
-    /// 则补上占位 tool_result，避免 API 400 错误。
+    /// 借鉴 MiMo-Code 的 toModelMessagesEffect（errored assistant 跳过）机制，
+    /// 在每次推理前对消息历史进行彻底清洗：
+    ///
+    /// 1. 清理 assistant 消息中空 id/空 name 的 tool_calls
+    ///    - 若过滤后 tool_calls 为空，将消息降级为纯文本 assistant 消息
+    /// 2. 移除孤立的 tool_result（没有对应 tool_calls 的 tool 消息）
+    /// 3. 为有效但不配对的 tool_calls 补占位 tool_result
     ///
     /// 常见触发场景：
-    /// - 模型返回空工具名/空参数的 tool_calls，执行异常导致 tool_result 未添加
+    /// - 模型返回空工具名/空参数的 tool_calls（流中断或增量未完整）
     /// - 上下文压缩丢失了部分 tool_result 消息
-    /// - 会话恢复时消息历史不完整
+    /// - 会话恢复时消息历史不完整（旧版本数据）
     async fn repair_unpaired_tool_calls(&mut self) {
-        // 收集所有 assistant 消息中 tool_calls 的 id，以及后续是否有对应 tool_result
-        let mut unpaired_ids: Vec<String> = Vec::new();
+        let original_len = self.messages.len();
+        let mut changed = false;
 
+        // 第 1 步：清理 assistant 消息中无效的 tool_calls
+        // 收集所有有效的 tool_call_id（用于后续判断孤立 tool_result）
+        let mut valid_tc_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for msg in self.messages.iter_mut() {
+            if msg.role == "assistant" {
+                if let Some(ref tool_calls) = msg.tool_calls {
+                    if !tool_calls.is_empty() {
+                        // 过滤掉空 id 或空 name 的 tool_call
+                        let valid: Vec<_> = tool_calls
+                            .iter()
+                            .filter(|tc| !tc.id.is_empty() && !tc.function.name.is_empty())
+                            .cloned()
+                            .collect();
+
+                        if valid.len() != tool_calls.len() {
+                            let removed = tool_calls.len() - valid.len();
+                            warn!(
+                                "清理 assistant 消息中 {} 个无效 tool_calls（空 id/name）",
+                                removed
+                            );
+                            changed = true;
+                        }
+
+                        // 收集有效 tool_call_id
+                        for tc in &valid {
+                            valid_tc_ids.insert(tc.id.clone());
+                        }
+
+                        // 如果全部无效，降级为纯文本消息
+                        if valid.is_empty() {
+                            msg.tool_calls = None;
+                            changed = true;
+                            warn!("assistant 消息的所有 tool_calls 均无效，降级为纯文本消息");
+                        } else {
+                            msg.tool_calls = Some(valid);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 第 2 步：移除孤立的 tool_result（没有对应 tool_calls 的 tool 消息）
+        // 倒序遍历以便安全删除
+        let mut i = 0;
+        while i < self.messages.len() {
+            if self.messages[i].role == "tool" {
+                let tc_id = self.messages[i].tool_call_id.as_deref().unwrap_or("");
+                if !valid_tc_ids.contains(tc_id) {
+                    warn!(
+                        "移除孤立的 tool_result（tool_call_id='{}' 无对应 tool_calls）",
+                        tc_id
+                    );
+                    self.messages.remove(i);
+                    changed = true;
+                    continue; // 不递增 i，因为后面元素前移
+                }
+            }
+            i += 1;
+        }
+
+        // 第 3 步：为有效但不配对的 tool_calls 补占位 tool_result
+        let mut unpaired_ids: Vec<String> = Vec::new();
         for (i, msg) in self.messages.iter().enumerate() {
             if msg.role == "assistant" {
                 if let Some(ref tool_calls) = msg.tool_calls {
-                    if tool_calls.is_empty() {
-                        continue;
-                    }
-                    // 收集这条 assistant 消息中所有 tool_call_id
-                    let tc_ids: Vec<&str> = tool_calls.iter().map(|tc| tc.id.as_str()).collect();
-                    // 在后续消息中查找对应的 tool_result
-                    for tc_id in &tc_ids {
+                    for tc in tool_calls {
                         let has_result = self.messages[i + 1..]
                             .iter()
-                            .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(*tc_id));
+                            .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(&tc.id));
                         if !has_result {
-                            unpaired_ids.push(tc_id.to_string());
+                            unpaired_ids.push(tc.id.clone());
                         }
                     }
                 }
@@ -3485,6 +3546,15 @@ impl AgentLoop {
                     "[工具调用未完成：未收到有效的工具执行结果]",
                 ));
             }
+            changed = true;
+        }
+
+        if changed {
+            warn!(
+                "消息历史修复完成: {} → {} 条消息",
+                original_len,
+                self.messages.len()
+            );
         }
     }
 
