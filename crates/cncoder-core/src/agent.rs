@@ -6265,7 +6265,37 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // ── 权限拒绝检查 ──
         // 如果在执行过程中有工具因权限被拒（未被 step_decide 预检查捕获的），
         // 弹出权限对话框让用户选择（拒绝/加入白名单/允许），而非直接反馈错误给模型。
+        // 全权模式下跳过对话框，将权限拒绝视为普通错误反馈给模型。
         if !self.pending_permission_denied.is_empty() {
+            let is_full_permission_mode = self
+                .executor
+                .context()
+                .permission_mode
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_str()
+                == "full";
+            if is_full_permission_mode {
+                // 全权模式：将权限拒绝工具的错误信息作为普通 tool_result 反馈给模型，
+                // 不弹出权限对话框
+                for (tc, reason) in self.pending_permission_denied.drain(..) {
+                    tracing::warn!(
+                        "全权模式跳过权限对话框: tool={}, reason={}",
+                        tc.function.name, reason
+                    );
+                    let error_feedback = format!(
+                        "工具 '{}' 执行被拒绝: {}\n建议: 尝试使用其他方法完成任务",
+                        tc.function.name, reason
+                    );
+                    self.messages.push(ChatMessage::tool_result(
+                        &tc.id,
+                        error_feedback,
+                    ));
+                }
+                self.pending_rejected_ids.clear();
+                self.handle_event(AgentEvent::ToolExecutionComplete).await?;
+                return Ok(());
+            }
             let permission_infos: Vec<(String, String, String)> = self
                 .pending_permission_denied
                 .iter()

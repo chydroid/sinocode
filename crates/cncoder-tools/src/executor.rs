@@ -350,9 +350,11 @@ impl ToolExecutor {
         let working_dir = PathBuf::from(&self.context.working_dir);
 
         // 绝对路径检查：必须在工作目录内
+        // 使用 strip_verbatim_prefix 去除 Windows UNC 前缀（\\?\），
+        // 解决 canonicalize 返回的 verbatim 路径与模型提供的普通绝对路径不匹配的问题
         if path.is_absolute() {
-            let normalized_working = normalize_path(&working_dir);
-            let normalized_path = normalize_path(path);
+            let normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
+            let normalized_path = strip_verbatim_prefix(&normalize_path(path));
             if !normalized_path.starts_with(&normalized_working) {
                 return Some(format!(
                     "绝对路径不在项目根目录内: {}（项目根目录: {}）",
@@ -2083,6 +2085,20 @@ fn normalize_path(path: &Path) -> PathBuf {
     components.iter().collect()
 }
 
+/// 去除 Windows verbatim 路径前缀（\\?\），使路径比较正常工作。
+///
+/// 当配置文件中的 project_root 经过 tokio::fs::canonicalize 后变为 UNC/verbatim 路径时，
+/// 模型提供的工具参数（如 read_file("E:\\develop\\...")）可能不含此前缀，
+/// 导致 `starts_with` 比较失败，所有文件操作都返回 PermissionDenied。
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// 解析文件路径，将相对路径解析为基于工作目录的绝对路径，
 /// 并验证路径不会逃逸出工作目录（防止路径遍历攻击）
 ///
@@ -2126,8 +2142,9 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
         };
 
         // 保留受保护文件检查（防止授权工具读取 .env、.ssh 等敏感文件）
-        let root_normalized = normalize_path(&working_dir);
-        let relative_to_root = full_path
+        let root_normalized = strip_verbatim_prefix(&normalize_path(&working_dir));
+        let full_path_normalized = strip_verbatim_prefix(&full_path);
+        let relative_to_root = full_path_normalized
             .strip_prefix(&root_normalized)
             .unwrap_or(&full_path)
             .to_string_lossy()
@@ -2152,9 +2169,11 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
     let working_dir = PathBuf::from(&context.working_dir);
 
     // 处理绝对路径：如果在 working_dir 内，转为相对路径；否则拒绝
+    // 使用 strip_verbatim_prefix 去除 Windows UNC 前缀（\\?\），
+    // 解决 canonicalize 返回的 verbatim 路径与模型提供的普通绝对路径不匹配的问题
     if path.is_absolute() {
-        let normalized_working = normalize_path(&working_dir);
-        let normalized_path = normalize_path(path);
+        let normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
+        let normalized_path = strip_verbatim_prefix(&normalize_path(path));
         if normalized_path.starts_with(&normalized_working) {
             // 绝对路径在项目根目录内，转为相对路径继续处理
             let relative = normalized_path

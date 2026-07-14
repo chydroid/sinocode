@@ -4096,7 +4096,14 @@ async fn set_config(
             if !canonical.is_dir() {
                 return Err("project_root 必须是目录".to_string());
             }
-            config.general.project_root = Some(canonical.to_string_lossy().to_string());
+            // 去除 Windows canonicalize 产生的 \\?\ 前缀，避免路径比较时与
+            // 模型提供的普通绝对路径不匹配，导致所有文件操作都返回 PermissionDenied
+            let canonical_str = canonical.to_string_lossy().to_string();
+            let canonical_str = canonical_str
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&canonical_str)
+                .to_string();
+            config.general.project_root = Some(canonical_str);
         }
         "plan_mode" => {
             config.agent.plan_mode = value
