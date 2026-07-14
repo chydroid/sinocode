@@ -1,6 +1,11 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import Editor, { DiffEditor, OnMount, Monaco } from "@monaco-editor/react";
+import Editor, { DiffEditor, OnMount, Monaco, loader } from "@monaco-editor/react";
 import type { editor, IRange } from "monaco-editor";
+import * as monaco from "monaco-editor";
+
+// 配置 Monaco Loader 使用本地打包的 monaco-editor 实例，
+// 避免尝试从 CDN 加载（CDN 请求被 Tauri CSP script-src 'self' 阻止，导致编辑器一直显示 Loading...）
+loader.config({ monaco });
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo, FiChevronRight } from "react-icons/fi";

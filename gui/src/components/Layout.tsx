@@ -271,6 +271,33 @@ export default function Layout() {
   );
   const handleSessionLoaded = useCallback(() => setLoadedSession(null), []);
 
+  // 启动时自动加载最近一次会话，方便连续工作
+  useEffect(() => {
+    const loadLastSession = async () => {
+      try {
+        const sessions = await invoke<
+          Array<{ id: string; updated_at: string; message_count: number }>
+        >("list_sessions");
+        if (!isMountedRef.current || sessions.length === 0) return;
+
+        // 按更新时间降序排列，取最近的有消息的会话
+        const sorted = sessions
+          .filter((s) => s.message_count > 0)
+          .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+        if (sorted.length === 0) return;
+
+        const lastSession = await invoke<SessionDetail>("get_session", {
+          id: sorted[0].id,
+        });
+        if (!isMountedRef.current) return;
+        setLoadedSession(lastSession);
+      } catch (e) {
+        console.error("启动时加载最近会话失败:", e);
+      }
+    };
+    loadLastSession();
+  }, []);
+
   // 切换终端
   const handleToggleTerminal = useCallback(() => {
     setBottomPanel((prev) => (prev === "terminal" ? null : "terminal"));
