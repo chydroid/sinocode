@@ -4,6 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.50] - 2026-07-14
+
+### Fixed — GUI 交互体验与权限策略一致性
+
+- **文件树自动刷新**（`gui/src/components/FileTree.tsx`）：监听 `agent-event` 事件，当 `write_file` / `edit_file` / `create_dir` / `delete_file` / `move_file` / `copy_file` 工具调用完成后自动刷新左侧文件树；新增标题栏刷新按钮与右键菜单「刷新」项；300ms 防抖避免连续文件操作触发多次刷新。
+- **修复聊天记录被清空**（`gui/src/components/ChatPanel.tsx`）：加载历史会话时检查 `activeSessionId`，若目标会话已经是当前激活会话则直接通知父组件完成，避免重复调用 `agent.clearEvents()` 和重置 `processedEventCountRef`，防止文件树刷新、面板重渲染等无关操作清空右侧聊天记录。
+- **修复 HTML 文件持续 loading**（`gui/src/components/Editor.tsx`）：为 Monaco `Editor` 和 `DiffEditor` 组件添加 `path` 属性，使其能根据文件路径正确推断语言服务，解决 HTML 文件中间区域一直显示 loading 的问题。
+- **全权模式权限策略生效**（`crates/cncoder-core/src/agent.rs`）：`step_decide` 阶段根据 `config.permission_mode == "full"` 判断，全权模式下自动跳过项目内文件操作的 `PermissionRequired` 弹窗，仅保留 Plan Mode 只读保护；同时 `load_trusted_tools` 将信任工具同步到 `runtime_overrides`，避免跨会话白名单失效。
+- **完整对话历史保存**（`crates/cncoder-server/src/handlers/chat.rs`）：`save_chat_history` 改为整体替换消息列表并记录本轮使用模型，避免丢失工具调用循环中的中间上下文。
+
+### 验证
+
+- Clippy: 0 warnings (`-D warnings`)
+- Rust tests: 全部通过
+- TypeScript: 0 errors
+- Vitest: 全部通过
+
 ## [0.1.33] - 2026-07-12
 
 ### 新增

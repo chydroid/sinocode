@@ -874,28 +874,29 @@ export default function EditorPanel() {
             />
           ) : (
             <Editor
-            height="100%"
-            language={currentTab.language}
-            value={currentTab.content}
-            onChange={handleEditorChange}
-            onMount={handleEditorMount}
-            theme={monacoTheme}
-            options={{
-              fontSize,
-              fontFamily: '"JetBrains Mono", "Fira Code", monospace',
-              minimap: { enabled: true },
-              scrollBeyondLastLine: false,
-              wordWrap: "on",
-              automaticLayout: true,
-              padding: { top: 8 },
-              lineNumbers: "on",
-              renderLineHighlight: "line",
-              bracketPairColorization: { enabled: true },
-              // 内联补全建议设置
-              suggest: {
-                showInlineDetails: true,
-              },
-            }}
+              height="100%"
+              path={currentTab.path}
+              language={currentTab.language}
+              value={currentTab.content}
+              onChange={handleEditorChange}
+              onMount={handleEditorMount}
+              theme={monacoTheme}
+              options={{
+                fontSize,
+                fontFamily: '"JetBrains Mono", "Fira Code", monospace',
+                minimap: { enabled: true },
+                scrollBeyondLastLine: false,
+                wordWrap: "on",
+                automaticLayout: true,
+                padding: { top: 8 },
+                lineNumbers: "on",
+                renderLineHighlight: "line",
+                bracketPairColorization: { enabled: true },
+                // 内联补全建议设置
+                suggest: {
+                  showInlineDetails: true,
+                },
+              }}
           />
           )
         ) : (

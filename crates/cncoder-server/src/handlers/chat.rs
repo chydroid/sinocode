@@ -89,6 +89,7 @@ pub async fn chat(
     let session_store = state.session_store.clone();
     let session_id_clone = session_id.clone();
     let user_message = req.message.clone();
+    let model_clone = model.clone();
     let running_tasks = state.running_tasks.clone();
 
     let task_handle = tokio::spawn(async move {
@@ -275,12 +276,13 @@ pub async fn chat(
                 })
                 .await;
 
-            // 保存对话历史
+            // 保存完整对话历史（包含工具调用循环中的助手消息、工具结果等）
             save_chat_history(
                 &session_store,
                 &session_id_clone,
+                &messages,
                 &user_message,
-                &final_content,
+                &model_clone,
             )
             .await;
         } else {
@@ -363,27 +365,28 @@ pub async fn get_messages(
     Ok(Json(messages))
 }
 
-/// 保存对话历史到会话存储
+/// 保存完整对话历史到会话存储
+///
+/// 传入的 `messages` 应包含原始历史 + 本轮新增的所有消息（用户消息、
+/// 助手消息、工具结果等），函数会整体替换会话中的消息列表，避免丢失
+/// 工具调用循环中的中间上下文。
 async fn save_chat_history(
     session_store: &cncoder_core::SessionStore,
     session_id: &str,
+    messages: &[cncoder_models::types::ChatMessage],
     user_message: &str,
-    assistant_message: &str,
+    model: &str,
 ) {
     // 重新加载会话数据
     if let Ok(mut data) = session_store.load(session_id).await {
-        // 添加用户消息
-        data.messages.push(
-            cncoder_models::types::ChatMessage::user(user_message),
-        );
-
-        // 添加助手回复
-        data.messages.push(
-            cncoder_models::types::ChatMessage::assistant(assistant_message),
-        );
+        // 整体替换消息列表，保留完整的工具调用上下文
+        data.messages = messages.to_vec();
 
         // 更新时间
         data.updated_at = chrono::Utc::now();
+
+        // 记录本次使用的模型
+        data.model = Some(model.to_string());
 
         // 如果没有标题，用第一条用户消息设置标题
         if data.title.is_none() {

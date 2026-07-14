@@ -682,10 +682,18 @@ async fn request_with_retry(
                     continue;
                 }
                 // 4xx 客户端错误，不重试
+                // 限制错误响应体大小，防止恶意/异常响应导致 OOM
+                const MAX_ERROR_BODY_LEN: usize = 2048;
+                let body_text = response
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .chars()
+                    .take(MAX_ERROR_BODY_LEN)
+                    .collect::<String>();
                 return Err(ModelError::ApiError(format!(
                     "HTTP {}: {}",
-                    status,
-                    response.text().await.unwrap_or_default()
+                    status, body_text
                 )));
             }
             Err(e) => {

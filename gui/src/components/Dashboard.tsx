@@ -186,11 +186,11 @@ export default function Dashboard() {
 
   const { token_usage, tasks, cost, recent_activities } = stats;
 
-  // Token 使用柱状图数据
+  // Token 使用柱状图数据（显示原始累计值，与标签一致）
   const tokenChartData = [
     { label: "今日", value: token_usage.today },
-    { label: "本周", value: token_usage.week / 7 },
-    { label: "本月", value: token_usage.month / 30 },
+    { label: "本周", value: token_usage.week },
+    { label: "本月", value: token_usage.month },
   ];
   const tokenChartMax = Math.max(...tokenChartData.map((d) => d.value), 1);
 

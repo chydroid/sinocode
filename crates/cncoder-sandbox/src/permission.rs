@@ -6,7 +6,7 @@ use crate::config::SandboxConfig;
 use crate::error::{SandboxError, SandboxResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 操作风险等级
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -110,6 +110,25 @@ const WINDOWS_DANGEROUS_COMMANDS: &[&str] = &[
     "takeown /f",
     "icacls /grant",
 ];
+
+/// 规范化路径：去除 `.` 组件并折叠 `..` 组件（假设调用方已拒绝恶意 `..`）。
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut components = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(components.last(), Some(std::path::Component::Normal(_))) {
+                    components.pop();
+                } else {
+                    components.push(comp);
+                }
+            }
+            c => components.push(c),
+        }
+    }
+    components.iter().collect()
+}
 
 /// 权限管理器
 pub struct PermissionManager {
@@ -247,8 +266,13 @@ impl PermissionManager {
         }
 
         // 2. 检查路径是否在允许的目录范围内
+        // 先对路径进行规范化（去除 `.`），否则 `allowed_paths` 中的 `"."` 无法匹配子路径。
+        let normalized_path = normalize_path(path_buf);
         let in_allowed = self.config.allowed_paths.iter().any(|allowed| {
-            path_buf.starts_with(allowed) || path == "."
+            let normalized_allowed = normalize_path(allowed);
+            // 空路径表示允许范围是项目根目录本身（即原路径为 "."）
+            normalized_allowed.as_os_str().is_empty()
+                || normalized_path.starts_with(&normalized_allowed)
         });
 
         if !in_allowed && !self.config.allowed_paths.is_empty() {

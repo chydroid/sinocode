@@ -879,27 +879,54 @@ impl HookManager {
 
     /// 运行 Hook 命令
     ///
-    /// 通过 stdin 传入上下文 JSON，从 stdout 读取结果
+    /// 通过 stdin 传入上下文 JSON，从 stdout 读取结果。
+    /// 注意：Command Hook 会调用 shell 执行配置中的命令，因此只应加载来自可信来源的 Hook。
     async fn run_hook_command(
         &self,
         command_str: &str,
         stdin_data: &str,
     ) -> PluginResult<String> {
+        let trimmed = command_str.trim();
+        if trimmed.is_empty() {
+            return Err(crate::error::PluginError::Other(
+                "Hook 命令不能为空".to_string(),
+            ));
+        }
+        // 基本校验：拒绝 NUL 字节与过长的命令（防止配置被篡改后的异常输入）
+        if trimmed.contains('\0') {
+            return Err(crate::error::PluginError::Other(
+                "Hook 命令包含非法字符 NUL".to_string(),
+            ));
+        }
+        const MAX_COMMAND_LEN: usize = 4096;
+        if trimmed.len() > MAX_COMMAND_LEN {
+            return Err(crate::error::PluginError::Other(format!(
+                "Hook 命令过长（{} 字符），最大允许 {} 字符",
+                trimmed.len(),
+                MAX_COMMAND_LEN
+            )));
+        }
+
         let project_root = self
             .project_root
             .as_deref()
             .unwrap_or_else(|| std::path::Path::new("."));
 
+        warn!(
+            "执行 Command Hook 命令: {} (工作目录: {:?})",
+            trimmed, project_root
+        );
+
         // 在 Windows 上使用 cmd /C，其他平台使用 sh -c
         #[cfg(target_os = "windows")]
         let mut cmd = tokio::process::Command::new("cmd");
         #[cfg(target_os = "windows")]
-        cmd.args(["/C", command_str]);
+        cmd.args(["/C", trimmed]);
 
         #[cfg(not(target_os = "windows"))]
         let mut cmd = tokio::process::Command::new("sh");
         #[cfg(not(target_os = "windows"))]
-        cmd.args(["-c", command_str]);
+        cmd.args(["-c", trimmed]);
 
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

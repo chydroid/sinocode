@@ -4989,6 +4989,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 检测权限规则、Plan Mode、路径安全、受保护文件等拒绝条件。
             // 如果检测到拒绝，弹出权限对话框（拒绝/加入白名单/允许），
             // 而不是直接执行后把权限错误反馈给模型导致任务失败。
+            // 全权模式下跳过对话框：用户对项目内操作已明确授予全权，
+            // 不再弹出 PermissionRequired 提示。Plan Mode 仍然生效（只读模式）。
+            let is_full_permission_mode = self.config.permission_mode == "full";
             let mut permission_denied_tools: Vec<(ToolCall, String)> = Vec::new();
             for tc in &tool_calls {
                 // 跳过已被权限策略 Deny 标记的工具（已在上方处理）
@@ -5006,26 +5009,37 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
 
             if !permission_denied_tools.is_empty() {
-                let permission_infos: Vec<(String, String, String)> = permission_denied_tools
-                    .iter()
-                    .map(|(tc, reason)| {
-                        (tc.function.name.clone(), reason.clone(), tc.function.arguments.clone())
-                    })
-                    .collect();
+                if is_full_permission_mode {
+                    // 全权模式：将权限预检查中的问题自动记录为警告并继续执行，
+                    // 由具体工具执行时再根据其内部路径/安全校验决定是否真正拒绝。
+                    for (tc, reason) in &permission_denied_tools {
+                        tracing::warn!(
+                            "全权模式跳过权限对话框: tool={}, reason={}",
+                            tc.function.name, reason
+                        );
+                    }
+                } else {
+                    let permission_infos: Vec<(String, String, String)> = permission_denied_tools
+                        .iter()
+                        .map(|(tc, reason)| {
+                            (tc.function.name.clone(), reason.clone(), tc.function.arguments.clone())
+                        })
+                        .collect();
 
-                // 保存需要权限审批的工具调用（WaitingApproval 处理时使用）
-                self.pending_tool_calls = permission_denied_tools.iter().map(|(tc, _)| tc.clone()).collect();
-                self.pending_permission_denied = permission_denied_tools;
+                    // 保存需要权限审批的工具调用（WaitingApproval 处理时使用）
+                    self.pending_tool_calls = permission_denied_tools.iter().map(|(tc, _)| tc.clone()).collect();
+                    self.pending_permission_denied = permission_denied_tools;
 
-                let _ = self
-                    .event_tx
-                    .send(AgentStreamEvent::PermissionRequired {
-                        tools: permission_infos,
-                    })
-                    .await;
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::PermissionRequired {
+                            tools: permission_infos,
+                        })
+                        .await;
 
-                self.transition_to(AgentState::WaitingApproval, None);
-                return Ok(());
+                    self.transition_to(AgentState::WaitingApproval, None);
+                    return Ok(());
+                }
             }
 
             // 不需要审批或已自动批准，进入执行

@@ -152,34 +152,27 @@ pub async fn get_file_tree(
 
     let max_depth = query.depth.unwrap_or(3);
 
-    // 安全：如果指定了 path 参数，必须校验其在项目根目录内，防止目录遍历
+    // 安全：如果指定了 path 参数，必须校验其在项目根目录内，防止目录遍历与符号链接逃逸
     let root_path = if let Some(ref p) = query.path {
-        let root = Path::new(p);
-        if !root.exists() {
-            return Err(ApiError::file_not_found(p));
-        }
-        // 验证路径在项目根目录内
-        let project_root_path = Path::new(&project_root);
-        let normalized = normalize_path(&project_root_path.join(root));
-        if !normalized.starts_with(project_root_path) {
-            return Err(ApiError::bad_request(format!(
-                "路径逃逸出项目根目录: {}",
-                p
-            )));
-        }
-        // 使用校验通过后的规范化路径，而非原始 p，避免 CWD != project_root 时读取错误目录
-        normalized.to_string_lossy().to_string()
+        validate_path_within_root(p, Path::new(&project_root)).await?
     } else {
-        project_root
+        PathBuf::from(&project_root)
     };
 
-    let root = Path::new(&root_path);
-
-    if !root.exists() {
-        return Err(ApiError::file_not_found(&root_path));
+    if !root_path.exists() {
+        return Err(ApiError::file_not_found(
+            root_path.to_string_lossy().as_ref(),
+        ));
     }
 
-    let tree = build_file_tree(root, max_depth, 0)?;
+    if !root_path.is_dir() {
+        return Err(ApiError::bad_request(format!(
+            "路径不是目录: {}",
+            root_path.to_string_lossy()
+        )));
+    }
+
+    let tree = build_file_tree(&root_path, max_depth, 0)?;
 
     Ok(Json(tree))
 }
@@ -196,24 +189,22 @@ pub async fn get_file_tree_post(
     drop(config);
 
     let max_depth = req.depth.unwrap_or(3);
-    let root = Path::new(&req.path);
 
-    if !root.exists() {
+    // 统一使用 validate_path_within_root 校验路径，防止绝对路径、目录遍历和符号链接逃逸
+    let root_path = validate_path_within_root(&req.path, Path::new(&root_path)).await?;
+
+    if !root_path.exists() {
         return Err(ApiError::file_not_found(&req.path));
     }
 
-    // 验证路径在项目根目录内
-    let project_root = Path::new(&root_path);
-    let normalized = normalize_path(&project_root.join(root));
-    if !normalized.starts_with(project_root) {
+    if !root_path.is_dir() {
         return Err(ApiError::bad_request(format!(
-            "路径逃逸出项目根目录: {}",
+            "路径不是目录: {}",
             req.path
         )));
     }
 
-    // 使用校验通过后的规范化路径，避免 CWD != project_root 时读取错误目录
-    let tree = build_file_tree(&normalized, max_depth, 0)?;
+    let tree = build_file_tree(&root_path, max_depth, 0)?;
 
     Ok(Json(tree))
 }

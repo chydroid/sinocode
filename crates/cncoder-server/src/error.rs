@@ -142,6 +142,8 @@ impl IntoResponse for ApiError {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
             "INVALID_MODEL" | "INVALID_PROVIDER" => StatusCode::BAD_REQUEST,
+            "TIMEOUT" => StatusCode::REQUEST_TIMEOUT,
+            "SESSION_ERROR" => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
 
@@ -150,9 +152,36 @@ impl IntoResponse for ApiError {
 }
 
 /// 从核心错误转换为 API 错误
+///
+/// 尽量保留语义：沙箱错误映射为 FORBIDDEN，会话不存在映射为 SESSION_NOT_FOUND，
+/// 工具不存在映射为 TOOL_NOT_FOUND，上下文/序列化错误映射为 BAD_REQUEST。
 impl From<cncoder_core::CoreError> for ApiError {
     fn from(err: cncoder_core::CoreError) -> Self {
-        ApiError::internal(err.to_string())
+        use cncoder_core::CoreError;
+        let msg = err.to_string();
+        match err {
+            CoreError::SandboxError(_) => ApiError::forbidden(msg),
+            CoreError::SessionError(_) => {
+                if msg.contains("不存在") {
+                    ApiError::new("SESSION_NOT_FOUND", msg)
+                } else {
+                    ApiError::new("SESSION_ERROR", msg)
+                }
+            }
+            CoreError::ToolError(_) => {
+                if msg.contains("不存在") {
+                    ApiError::tool_not_found(&msg)
+                } else {
+                    ApiError::tool_execution_failed(msg)
+                }
+            }
+            CoreError::ContextError(_) | CoreError::SerializationError(_) => {
+                ApiError::bad_request(msg)
+            }
+            CoreError::ModelError(_) => ApiError::chat_failed(msg),
+            CoreError::TimeoutError(_) => ApiError::new("TIMEOUT", msg),
+            _ => ApiError::internal(msg),
+        }
     }
 }
 

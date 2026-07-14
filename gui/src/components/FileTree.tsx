@@ -1,5 +1,6 @@
-import { useState, useEffect, useCallback, memo } from "react";
+import { useState, useEffect, useCallback, memo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -16,6 +17,7 @@ import {
   FiPlus,
   FiTrash2,
   FiFolderPlus,
+  FiRefreshCw,
 } from "react-icons/fi";
 import type { FileEntry, AppConfig } from "../types";
 
@@ -128,8 +130,18 @@ const FileTreeNode = memo(function FileTreeNode({
 export default function FileTree() {
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
+  const expandedDirsRef = useRef(expandedDirs);
   const [dirChildren, setDirChildren] = useState<Map<string, FileEntry[]>>(new Map());
   const [rootPath, setRootPath] = useState<string>("");
+  const rootPathRef = useRef(rootPath);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshingRef = useRef(refreshing);
+  const autoRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 保持 ref 与 state 同步，供稳定回调使用
+  useEffect(() => { rootPathRef.current = rootPath; }, [rootPath]);
+  useEffect(() => { expandedDirsRef.current = expandedDirs; }, [expandedDirs]);
+  useEffect(() => { refreshingRef.current = refreshing; }, [refreshing]);
 
   // 启动时从配置恢复项目根目录
   useEffect(() => {
@@ -162,7 +174,45 @@ export default function FileTree() {
   const [newItemName, setNewItemName] = useState("");
   const [deleteConfirm, setDeleteConfirm] = useState<{ path: string; name: string } | null>(null);
 
-  // 加载文件列表
+  // 加载根目录文件列表
+  const loadRootFiles = useCallback(async (path: string) => {
+    const entries = await invoke<FileEntry[]>("list_files", { path });
+    setFiles(entries);
+  }, []);
+
+  // 刷新整棵树：根目录 + 所有已展开目录
+  const refreshTree = useCallback(async () => {
+    const currentRoot = rootPathRef.current;
+    if (!currentRoot || refreshingRef.current) return;
+    setRefreshing(true);
+    try {
+      await loadRootFiles(currentRoot);
+      // 复制当前展开集合，避免在异步过程中状态变化导致问题
+      const dirs = Array.from(expandedDirsRef.current);
+      const results = await Promise.allSettled(
+        dirs.map(async (dir) => {
+          const entries = await invoke<FileEntry[]>("list_files", { path: dir });
+          return { dir, entries } as { dir: string; entries: FileEntry[] };
+        })
+      );
+      setDirChildren((prev) => {
+        const next = new Map(prev);
+        for (const result of results) {
+          if (result.status === "fulfilled") {
+            next.set(result.value.dir, result.value.entries);
+          }
+        }
+        return next;
+      });
+    } catch (e) {
+      console.error("刷新文件树失败:", e);
+      toast("error", `刷新文件树失败: ${e}`);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [loadRootFiles]);
+
+  // 初始加载：rootPath 变化时重置并加载根目录
   useEffect(() => {
     if (!rootPath) return;
     let cancelled = false;
@@ -182,15 +232,46 @@ export default function FileTree() {
     return () => { cancelled = true; };
   }, [rootPath]);
 
-  const loadFiles = async (path: string) => {
-    try {
-      const entries = await invoke<FileEntry[]>("list_files", { path });
-      setFiles(entries);
-    } catch (e) {
-      console.error("加载文件列表失败:", e);
-      toast("error", `加载文件列表失败: ${e}`);
-    }
-  };
+  // 监听 Agent 文件操作事件，自动刷新文件树
+  useEffect(() => {
+    let mounted = true;
+    let unlisten: UnlistenFn | null = null;
+
+    const setup = async () => {
+      unlisten = await listen<{ event_type: string; data: Record<string, unknown> | null }>(
+        "agent-event",
+        (event) => {
+          if (!mounted) return;
+          const { event_type, data } = event.payload;
+          const toolName = typeof data?.tool_name === "string" ? data.tool_name : "";
+          const isFileOp =
+            event_type === "tool_call_finished" &&
+            ["write_file", "edit_file", "create_dir", "delete_file", "move_file", "copy_file"].includes(toolName);
+          if (isFileOp) {
+            // 防抖：多个文件操作连续发生时只刷新一次
+            if (autoRefreshTimerRef.current) {
+              clearTimeout(autoRefreshTimerRef.current);
+            }
+            autoRefreshTimerRef.current = setTimeout(() => {
+              autoRefreshTimerRef.current = null;
+              refreshTree();
+            }, 300);
+          }
+        }
+      );
+    };
+
+    setup().catch((e) => console.error("监听 Agent 事件失败:", e));
+
+    return () => {
+      mounted = false;
+      if (autoRefreshTimerRef.current) {
+        clearTimeout(autoRefreshTimerRef.current);
+        autoRefreshTimerRef.current = null;
+      }
+      unlisten?.();
+    };
+  }, [refreshTree]);
 
   // 切换目录展开/折叠
   const toggleDir = useCallback(
@@ -267,7 +348,7 @@ export default function FileTree() {
       } else {
         await invoke("create_dir", { path: fullPath });
       }
-      loadFiles(rootPath);
+      refreshTree();
       // 刷新父目录的子目录缓存
       setDirChildren(prev => {
         const next = new Map(prev);
@@ -295,7 +376,7 @@ export default function FileTree() {
     try {
       await invoke("delete_file", { path });
       toast("success", "删除成功");
-      loadFiles(rootPath);
+      refreshTree();
       // 刷新所有已展开目录的缓存（删除可能影响多层目录）
       setDirChildren(prev => {
         const next = new Map(prev);
@@ -359,6 +440,23 @@ export default function FileTree() {
         icon: <FiFolderPlus className="w-3 h-3" />,
         onClick: () => handleNewFolder(entry.path),
       });
+      items.push({
+        label: "刷新",
+        icon: <FiRefreshCw className="w-3 h-3" />,
+        onClick: () => {
+          // 确保该目录被展开并刷新其内容
+          if (!expandedDirs.has(entry.path)) {
+            toggleDir(entry.path);
+          } else {
+            setDirChildren((prev) => {
+              const next = new Map(prev);
+              next.delete(entry.path);
+              return next;
+            });
+            toggleDir(entry.path);
+          }
+        },
+      });
     }
     items.push({
       label: "删除",
@@ -388,6 +486,14 @@ export default function FileTree() {
             onClick={() => handleNewFolder()}
           >
             <FiFolderPlus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            className={`p-1 hover:bg-surface-active rounded ${refreshing ? "opacity-50 cursor-not-allowed" : ""}`}
+            title="刷新文件树"
+            onClick={refreshTree}
+            disabled={refreshing}
+          >
+            <FiRefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
           </button>
           <button
             className="p-1 hover:bg-surface-active rounded"

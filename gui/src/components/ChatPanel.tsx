@@ -465,6 +465,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     const sessionId = loadedSession.id;
     latestLoadSessionIdRef.current = sessionId;
 
+    // 如果当前已经是该会话且已存在于本地状态，避免重复清空事件和重置状态。
+    // 这能防止文件树刷新、面板重渲染等无关操作意外清除当前聊天记录。
+    if (activeSessionId === sessionId) {
+      onSessionLoaded?.();
+      return;
+    }
+
     const loadSession = async (session: SessionDetail) => {
       const events = (session.events || []) as AgentStreamEvent[];
       // 保存原始事件流用于后续回放
@@ -529,8 +536,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
     loadSession(loadedSession);
     onSessionLoaded?.();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadedSession, onSessionLoaded]);
+  }, [loadedSession, onSessionLoaded, activeSessionId]);
 
   // 将 useAgent 的事件流分发到当前正在运行的会话
   useEffect(() => {

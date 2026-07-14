@@ -122,7 +122,7 @@ pub async fn get_session(
         updated_at: data.updated_at.to_rfc3339(),
         status: data.status,
         message_count: data.messages.len(),
-        model: "unknown".to_string(),
+        model: data.model.clone().unwrap_or_else(|| "unknown".to_string()),
         plan_mode: data.config.plan_mode,
         root_path: data.config.root_path,
     }))

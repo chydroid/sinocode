@@ -86,7 +86,7 @@ pub struct Cli {
     pub stdin: bool,
 
     /// 指定使用的模型
-    #[arg(long = "model", default_value = "gpt-4o")]
+    #[arg(long = "model", default_value = "gpt-5.4")]
     pub model: String,
 
     /// 使用本地模型（Ollama / LM Studio）

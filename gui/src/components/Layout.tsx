@@ -90,10 +90,16 @@ export default function Layout() {
 
   // 组件挂载状态，防止卸载后 setState
   const isMountedRef = useRef(true);
+  // 保存待清理的定时器，防止组件卸载后派发事件
+  const jumpTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      if (jumpTimeoutRef.current) {
+        clearTimeout(jumpTimeoutRef.current);
+        jumpTimeoutRef.current = null;
+      }
     };
   }, []);
 
@@ -361,7 +367,11 @@ export default function Layout() {
   // 跳转到文件:行:列（从 ProblemsPanel 点击诊断条目）
   const handleJumpTo = useCallback((filePath: string, line: number, _column: number) => {
     window.dispatchEvent(new CustomEvent("open-file", { detail: filePath }));
-    setTimeout(() => window.dispatchEvent(new CustomEvent("goto-line", { detail: { path: filePath, line } })), 200);
+    if (jumpTimeoutRef.current) clearTimeout(jumpTimeoutRef.current);
+    jumpTimeoutRef.current = setTimeout(() => {
+      jumpTimeoutRef.current = null;
+      window.dispatchEvent(new CustomEvent("goto-line", { detail: { path: filePath, line } }));
+    }, 200);
   }, []);
 
   // 监听拖放文件事件（Tauri 2.x drag-drop）
