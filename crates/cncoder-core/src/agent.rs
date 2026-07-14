@@ -3954,14 +3954,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let mut changed = false;
 
         // 第 1 步：清理 assistant 消息中无效的 tool_calls
-        // 收集所有有效的 tool_call_id（用于后续判断孤立 tool_result）
-        let mut valid_tc_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-
         for msg in self.messages.iter_mut() {
             if msg.role == "assistant" {
                 if let Some(ref tool_calls) = msg.tool_calls {
                     if !tool_calls.is_empty() {
-                        // 过滤掉空 id 或空 name 的 tool_call
                         let valid: Vec<_> = tool_calls
                             .iter()
                             .filter(|tc| !tc.id.is_empty() && !tc.function.name.is_empty())
@@ -3977,12 +3973,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             changed = true;
                         }
 
-                        // 收集有效 tool_call_id
-                        for tc in &valid {
-                            valid_tc_ids.insert(tc.id.clone());
-                        }
-
-                        // 如果全部无效，降级为纯文本消息
                         if valid.is_empty() {
                             msg.tool_calls = None;
                             changed = true;
@@ -3995,55 +3985,105 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
         }
 
-        // 第 2 步：移除孤立的 tool_result（没有对应 tool_calls 的 tool 消息）
-        // 倒序遍历以便安全删除
-        let mut i = 0;
-        while i < self.messages.len() {
-            if self.messages[i].role == "tool" {
-                let tc_id = self.messages[i].tool_call_id.as_deref().unwrap_or("");
-                if !valid_tc_ids.contains(tc_id) {
-                    warn!(
-                        "移除孤立的 tool_result（tool_call_id='{}' 无对应 tool_calls）",
-                        tc_id
-                    );
-                    self.messages.remove(i);
-                    changed = true;
-                    continue; // 不递增 i，因为后面元素前移
+        // 第 2 步：移除孤立的 tool_result
+        // 严格顺序检查：tool_result 必须紧跟在 assistant(tool_calls) 或另一个合法的 tool_result 后面。
+        // 使用"当前活跃的 tool_call_ids"集合，而非全局累积集合——
+        // 一旦出现非 tool 消息（user/assistant 无 tool_calls 等），活跃集合即清空，
+        // 后续的 tool 消息即使 tool_call_id 与之前的 assistant 匹配也会被判定为孤立。
+        // 这修复了 API 400 "Message has tool role, but there was no previous assistant
+        // message with a tool call!" 的残留场景。
+        let mut active_tool_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut indices_to_remove: Vec<usize> = Vec::new();
+
+        for (i, msg) in self.messages.iter().enumerate() {
+            match msg.role.as_str() {
+                "assistant" => {
+                    if let Some(ref tool_calls) = msg.tool_calls {
+                        if !tool_calls.is_empty() {
+                            // 新的 assistant(tool_calls) 开启新的活跃集合
+                            active_tool_call_ids.clear();
+                            for tc in tool_calls {
+                                active_tool_call_ids.insert(tc.id.clone());
+                            }
+                        } else {
+                            // assistant 有 tool_calls 字段但为空，视为无 tool_calls
+                            active_tool_call_ids.clear();
+                        }
+                    } else {
+                        // assistant 无 tool_calls，清空活跃集合
+                        active_tool_call_ids.clear();
+                    }
+                }
+                "tool" => {
+                    let tc_id = msg.tool_call_id.as_deref().unwrap_or("");
+                    if !active_tool_call_ids.contains(tc_id) {
+                        warn!(
+                            "移除孤立的 tool_result（位置 {}，tool_call_id='{}' 前面无对应 assistant tool_calls 或已被其他消息隔断）",
+                            i, tc_id
+                        );
+                        indices_to_remove.push(i);
+                        changed = true;
+                    } else {
+                        // 已响应的 tool_call_id 从活跃集合中移除，防止重复 tool_result
+                        active_tool_call_ids.remove(tc_id);
+                    }
+                }
+                _ => {
+                    // user/system 等消息，清空活跃集合
+                    active_tool_call_ids.clear();
                 }
             }
-            i += 1;
+        }
+
+        // 倒序删除以避免索引偏移
+        for &i in indices_to_remove.iter().rev() {
+            self.messages.remove(i);
         }
 
         // 第 3 步：为有效但不配对的 tool_calls 补占位 tool_result
-        let mut unpaired_ids: Vec<String> = Vec::new();
+        // 必须插入到对应 assistant 消息之后
+        let mut inserts: Vec<(usize, Vec<ChatMessage>)> = Vec::new();
         for (i, msg) in self.messages.iter().enumerate() {
             if msg.role == "assistant" {
                 if let Some(ref tool_calls) = msg.tool_calls {
+                    let mut unpaired: Vec<String> = Vec::new();
                     for tc in tool_calls {
                         let has_result = self.messages[i + 1..]
                             .iter()
                             .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(&tc.id));
                         if !has_result {
-                            unpaired_ids.push(tc.id.clone());
+                            unpaired.push(tc.id.clone());
                         }
+                    }
+                    if !unpaired.is_empty() {
+                        warn!(
+                            "检测到 {} 个不配对的 tool_calls（assistant 消息位置 {}），补上占位 tool_result: {:?}",
+                            unpaired.len(),
+                            i,
+                            unpaired
+                        );
+                        let placeholders: Vec<ChatMessage> = unpaired
+                            .iter()
+                            .map(|id| {
+                                ChatMessage::tool_result(
+                                    id,
+                                    "[工具调用未完成：未收到有效的工具执行结果]",
+                                )
+                            })
+                            .collect();
+                        inserts.push((i + 1, placeholders));
+                        changed = true;
                     }
                 }
             }
         }
 
-        if !unpaired_ids.is_empty() {
-            warn!(
-                "检测到 {} 个不配对的 tool_calls，补上占位 tool_result: {:?}",
-                unpaired_ids.len(),
-                unpaired_ids
-            );
-            for id in &unpaired_ids {
-                self.messages.push(ChatMessage::tool_result(
-                    id,
-                    "[工具调用未完成：未收到有效的工具执行结果]",
-                ));
+        // 倒序插入，避免索引偏移
+        for (pos, placeholders) in inserts.into_iter().rev() {
+            let pos = pos.min(self.messages.len());
+            for (offset, msg) in placeholders.into_iter().enumerate() {
+                self.messages.insert(pos + offset, msg);
             }
-            changed = true;
         }
 
         if changed {
@@ -4573,7 +4613,40 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         .unwrap_or_default();
 
                     if !loop_tool_calls.is_empty() {
-                        // 设置 doom_loop 标记，WaitingApproval 处理器据此走特殊分支
+                        let is_full_permission_mode = {
+                            let permission_mode = self
+                                .executor
+                                .context()
+                                .permission_mode
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner());
+                            permission_mode.as_str() == "full"
+                        };
+
+                        if is_full_permission_mode {
+                            info!("全权模式下自动批准 doom_loop 继续");
+                            self.state.recent_tool_signatures.clear();
+                            self.state.loop_detection_count = 0;
+                            self.state.failed_approaches.clear();
+                            self.executor.clear_doom_loop_history().await;
+
+                            let overrides = self.executor.context().runtime_overrides.clone();
+                            {
+                                let mut overrides_write = overrides
+                                    .write()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                for tc in &loop_tool_calls {
+                                    overrides_write.insert(tc.function.name.clone());
+                                }
+                            }
+
+                            self.pending_tool_calls = loop_tool_calls;
+                            // 直接转入 Executing 状态（不能调用 handle_event(UserApproved)，
+                            // 因为当前状态是 Deciding 而非 WaitingApproval）
+                            self.transition_to(AgentState::Executing, None);
+                            return Ok(());
+                        }
+
                         self.pending_doom_loop = true;
                         self.pending_tool_calls = loop_tool_calls.clone();
 
@@ -4883,7 +4956,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     self.messages.push(ChatMessage::tool_result(&tc.id, &plan_feedback));
                 }
 
-                self.handle_event(AgentEvent::ToolExecutionComplete).await?;
+                // 直接回到 BuildingPrompt（不能调用 handle_event(ToolExecutionComplete)，
+                // 因为当前状态是 Deciding 而非 Executing）
+                self.state.iteration += 1;
+                self.transition_to(AgentState::BuildingPrompt, None);
                 return Ok(());
             }
 
@@ -6806,6 +6882,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             self.messages = system_msgs;
             self.messages.extend(recent_msgs);
 
+            // 强制截断后处理孤立的 tool 消息：
+            // 最近 2 条可能包含 tool_result 但对应的 assistant(tool_calls) 已被截断，
+            // 导致 API 400 "Message has tool role, but there was no previous
+            // assistant message with a tool call"。将孤立的 tool 消息降级为 user 消息。
+            for msg in self.messages.iter_mut() {
+                if msg.role == "tool" {
+                    let content = msg.content.as_text();
+                    msg.role = "user".to_string();
+                    msg.content = MessageContent::text(format!("[工具结果] {}", content));
+                    msg.tool_call_id = None;
+                    warn!("强制截断后将孤立 tool 消息降级为 user 消息");
+                }
+            }
+
             self.state.consecutive_compactions = 0;
 
             // 压缩完成，回到 BuildingPrompt
@@ -8008,12 +8098,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 AgentState::Idle
             }
 
-            // ── 非法状态转换 ──
-            (from, _event) => {
-                return Err(CoreError::InvalidStateTransition {
-                    from,
-                    to: self.state.state,
-                });
+            // ── 容错处理：未预期的状态/事件组合 ──
+            // 不再返回错误终止 Agent 循环，而是记录警告并保持当前状态继续运行。
+            // 这样可以避免因单个意外事件导致整个任务执行中断。
+            (from, event) => {
+                warn!("未预期的状态转换: {:?} + {:?}，保持当前状态继续运行", from, event);
+                self.state.state
             }
         };
 
@@ -8599,8 +8689,11 @@ mod tests {
         let mut agent = create_test_agent(provider);
 
         // 在 Idle 状态下直接发送 PromptBuilt（非法）
+        // 修改后：不再返回错误，而是记录警告并保持当前状态
         let result = agent.handle_event(AgentEvent::PromptBuilt).await;
-        assert!(result.is_err());
+        assert!(result.is_ok());
+        // 状态应保持 Idle 不变
+        assert_eq!(agent.state(), AgentState::Idle);
     }
 
     /// 测试最大迭代次数限制

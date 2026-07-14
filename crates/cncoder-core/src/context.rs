@@ -1675,7 +1675,45 @@ impl ContextManager {
             .collect();
 
         // 基于非系统消息的数量计算分界点
-        let recent_start = non_system.len().saturating_sub(keep_recent_count);
+        let mut recent_start = non_system.len().saturating_sub(keep_recent_count);
+
+        // 向后调整分界点，确保不在 assistant(tool_calls) 和 tool_result 之间切开
+        // 否则会导致 API 400 错误：tool_calls 后缺少 tool messages
+        while recent_start < non_system.len() {
+            let msg = &non_system[recent_start];
+            // 如果当前消息是 tool_result，向前查找是否有对应的 assistant(tool_calls)
+            if msg.role == "tool" {
+                // 向前看是否有 assistant 消息包含 tool_calls
+                let mut found_assistant = false;
+                for j in (0..recent_start).rev() {
+                    let prev = &non_system[j];
+                    if prev.role == "assistant" {
+                        if let Some(ref tcs) = prev.tool_calls {
+                            if tcs.iter().any(|tc| {
+                                msg.tool_call_id.as_deref() == Some(&tc.id)
+                            }) {
+                                // 找到了对应的 assistant，将分界点移到 assistant 之前
+                                recent_start = j;
+                                found_assistant = true;
+                                break;
+                            }
+                        }
+                        // 遇到不相关的 assistant，停止查找
+                        break;
+                    }
+                    // 跳过连续的 tool_result（它们属于同一个 assistant）
+                    if msg.role != "tool" {
+                        break;
+                    }
+                }
+                if !found_assistant {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
         for (i, msg) in non_system.into_iter().enumerate() {
             if i >= recent_start {
                 recent_msgs.push(msg);
@@ -1748,6 +1786,68 @@ impl ContextManager {
         *messages = system_msgs;
         messages.extend(compressed_middle);
         messages.extend(recent_msgs);
+
+        // 后置清理：移除压缩后产生的孤立 tool_result
+        // 压缩可能删除了 assistant(tool_calls) 但保留了对应的 tool_result，
+        // 导致 API 400 "tool role without previous assistant tool call"
+        // 使用严格顺序检查（活跃集合），而非全局累积集合：
+        // 遇到 assistant(tool_calls) 时重置集合并填入新 ID，遇到非 tool 消息时清空集合，
+        // tool 消息响应后从集合中移除 ID。这能正确处理"被其他消息隔断的 tool 消息"。
+        let mut active_tc_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut remove_indices: Vec<usize> = Vec::new();
+        for (i, msg) in messages.iter().enumerate() {
+            match msg.role.as_str() {
+                "assistant" => {
+                    if let Some(ref tcs) = msg.tool_calls {
+                        if !tcs.is_empty() {
+                            active_tc_ids.clear();
+                            for tc in tcs {
+                                active_tc_ids.insert(tc.id.clone());
+                            }
+                        } else {
+                            active_tc_ids.clear();
+                        }
+                    } else {
+                        active_tc_ids.clear();
+                    }
+                }
+                "tool" => {
+                    let tc_id = msg.tool_call_id.as_deref().unwrap_or("");
+                    if !active_tc_ids.contains(tc_id) {
+                        remove_indices.push(i);
+                    } else {
+                        active_tc_ids.remove(tc_id);
+                    }
+                }
+                _ => {
+                    active_tc_ids.clear();
+                }
+            }
+        }
+        for &i in remove_indices.iter().rev() {
+            messages.remove(i);
+        }
+
+        // 后置清理2：为有 tool_calls 但缺少 tool_result 的 assistant 消息补占位
+        let mut insert_pairs: Vec<(usize, String)> = Vec::new();
+        for (i, msg) in messages.iter().enumerate() {
+            if msg.role == "assistant" {
+                if let Some(ref tcs) = msg.tool_calls {
+                    for tc in tcs {
+                        let has_result = messages[i + 1..]
+                            .iter()
+                            .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(&tc.id));
+                        if !has_result {
+                            insert_pairs.push((i + 1, tc.id.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        for (pos, tc_id) in insert_pairs.into_iter().rev() {
+            let pos = pos.min(messages.len());
+            messages.insert(pos, ChatMessage::tool_result(&tc_id, "[工具调用未完成]"));
+        }
 
         true
     }
@@ -1943,17 +2043,36 @@ impl ContextManager {
     }
 
     /// 获取压缩后的消息列表（从 builder 中获取）
+    ///
+    /// 注意：PromptMessage 不包含 tool_calls/tool_call_id 字段，因此转换后的
+    /// ChatMessage 会丢失工具调用配对信息。为避免产生孤立的 tool 消息
+    /// （导致 API 400 "Message has tool role, but there was no previous
+    /// assistant message with a tool call"），将 role="tool" 的消息转换为
+    /// role="user" 消息并加 "[工具结果]" 前缀，保留内容的同时避免配对错误。
     pub fn compacted_messages(&self) -> Vec<ChatMessage> {
         self.builder
             .messages
             .iter()
-            .map(|pm| ChatMessage {
-                role: pm.role.clone(),
-                content: MessageContent::text(pm.content.clone()),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
+            .map(|pm| {
+                if pm.role == "tool" {
+                    ChatMessage {
+                        role: "user".to_string(),
+                        content: MessageContent::text(format!("[工具结果] {}", pm.content)),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                        reasoning_content: None,
+                    }
+                } else {
+                    ChatMessage {
+                        role: pm.role.clone(),
+                        content: MessageContent::text(pm.content.clone()),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                        reasoning_content: None,
+                    }
+                }
             })
             .collect()
     }
