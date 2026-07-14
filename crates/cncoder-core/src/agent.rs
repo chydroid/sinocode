@@ -4935,8 +4935,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 // - recommended: High 及以上风险需审批（敏感操作需要授权）
                 // - relaxed: 仅 Dangerous 需审批（只有危险操作才需授权）
                 // - full: 全部自动通过（除删除项目目录和修改沙箱外文件）
-                let mode = self.config.permission_mode.as_str();
-                let needs_user_approval = match mode {
+                // 必须从 executor 的实时上下文中读取权限模式，而非创建时的静态 config 快照，
+                // 否则设置面板修改权限模式后，运行中的 AgentLoop 仍使用旧值触发权限请求。
+                let mode = {
+                    let permission_mode = self
+                        .executor
+                        .context()
+                        .permission_mode
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    permission_mode.clone()
+                };
+                let needs_user_approval = match mode.as_str() {
                     "strict" => {
                         // 严格模式：Medium 及以上风险需要审批
                         max_risk_level >= RiskLevel::Medium
@@ -4991,7 +5001,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 而不是直接执行后把权限错误反馈给模型导致任务失败。
             // 全权模式下跳过对话框：用户对项目内操作已明确授予全权，
             // 不再弹出 PermissionRequired 提示。Plan Mode 仍然生效（只读模式）。
-            let is_full_permission_mode = self.config.permission_mode == "full";
+            // 同样从 executor 实时上下文读取权限模式，确保设置变更后立即生效。
+            let is_full_permission_mode = self
+                .executor
+                .context()
+                .permission_mode
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_str()
+                == "full";
             let mut permission_denied_tools: Vec<(ToolCall, String)> = Vec::new();
             for tc in &tool_calls {
                 // 跳过已被权限策略 Deny 标记的工具（已在上方处理）

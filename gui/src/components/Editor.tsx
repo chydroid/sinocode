@@ -80,17 +80,19 @@ function detectLanguage(filename: string): string {
   return langMap[ext] || "plaintext";
 }
 
-// 将本地文件路径转换为 Monaco 可用的 model URI，避免 Windows 绝对路径被解析为 scheme
+// 将本地文件路径转换为 Monaco 可用的 model URI
 function toModelUri(path: string): string {
-  const normalized = path.replace(/\\/g, "/");
-  if (normalized.startsWith("file:///")) {
-    return normalized;
+  let normalized = path.replace(/\\/g, "/");
+  // 去除 Windows canonicalize 产生的 UNC/verbatim 前缀（如 \\?\E:\develop\... -> //?/E:/develop/...）
+  if (normalized.startsWith("//?/")) {
+    normalized = normalized.slice(4);
   }
-  if (normalized.includes(":")) {
-    // Windows 风格绝对路径，如 E:/develop/cncoder/foo.html
-    return `file:///${normalized}`;
-  }
-  return `file:///workspace/${normalized.replace(/^\/+/, "")}`;
+  // 去除前导斜杠，避免 URI 中出现多余斜杠
+  normalized = normalized.replace(/^\/+/, "");
+  // 使用 inmemory:// scheme，避免 Monaco 把路径当作 file:// 资源去加载。
+  // 在 Tauri WebView 中，file:// URI 可能触发安全限制或导致 model 无法 attach，
+  // 从而编辑器一直显示 loading...。inmemory URI 仅作为 model 的唯一标识。
+  return `inmemory://cncoder/${encodeURI(normalized)}`;
 }
 
 // 判断当前光标位置是否应该触发补全
