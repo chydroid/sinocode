@@ -813,6 +813,12 @@ pub struct ToolContext {
     /// 是否跳过审批
     pub skip_approval: bool,
 
+    /// 权限模式：strict / recommended / relaxed / full
+    /// 使用 Arc<RwLock<String>> 支持运行时在设置面板切换后热更新，
+    /// 所有持有该上下文的 ToolExecutor 实例都会同步感知。
+    #[serde(skip)]
+    pub permission_mode: Arc<RwLock<String>>,
+
     /// 超时时间（毫秒）
     pub timeout_ms: u64,
 
@@ -882,6 +888,7 @@ impl Default for ToolContext {
             working_dir: ".".to_string(),
             plan_mode: false,
             skip_approval: false,
+            permission_mode: Arc::new(RwLock::new("recommended".to_string())),
             timeout_ms: 30_000,
             max_file_read_size: 10 * 1024 * 1024, // 10MB
             command_timeout_secs: 120,

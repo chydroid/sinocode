@@ -8,7 +8,7 @@
 use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::{RiskLevel, ToolCategory, ToolContext};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// 创建测试用的工具执行器
 ///
@@ -19,6 +19,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         working_dir: working_dir.to_string_lossy().to_string(),
         plan_mode: false,
         skip_approval: true,
+        permission_mode: Arc::new(RwLock::new("recommended".to_string())),
         timeout_ms: 5000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 0,

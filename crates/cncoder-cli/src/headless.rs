@@ -17,7 +17,7 @@ use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::ToolContext;
 use futures::StreamExt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tracing::warn;
 
 /// Headless 运行配置
@@ -520,6 +520,7 @@ fn create_headless_executor(
         working_dir: working_dir.to_string(),
         plan_mode,
         skip_approval,
+        permission_mode: Arc::new(RwLock::new("recommended".to_string())),
         timeout_ms: 60_000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,

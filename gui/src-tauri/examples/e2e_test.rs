@@ -18,7 +18,7 @@ use cncoder_models::provider::{create_provider, ProviderConfig};
 use cncoder_models::router::ModelRouter;
 use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::types::ToolContext;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tracing_subscriber::prelude::*;
 
@@ -306,6 +306,7 @@ async fn main() {
             .unwrap_or_else(|_| ".".to_string()),
         plan_mode: false,
         skip_approval: true, // E2E 测试中跳过审批
+        permission_mode: Arc::new(RwLock::new("full".to_string())), // E2E 测试使用全权模式
         timeout_ms: 30_000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,

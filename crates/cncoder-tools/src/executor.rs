@@ -297,6 +297,15 @@ impl ToolExecutor {
         }
 
         // 2. 权限规则检查（非 MCP 工具）
+        // 全权模式下将 Ask 视为 Allow，仅保留 Deny 作为绝对禁止；
+        // 这样与 AgentLoop 层的权限预检查保持一致，避免跳过对话框后执行器再次拒绝。
+        let is_full_permission_mode = self
+            .context
+            .permission_mode
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_str()
+            == "full";
         if !is_mcp_tool {
             let decision = self
                 .permission_rules
@@ -307,7 +316,7 @@ impl ToolExecutor {
                 crate::types::PermissionDecision::Deny => {
                     return Some(format!("工具 '{}' 被权限规则拒绝", tool_name));
                 }
-                crate::types::PermissionDecision::Ask => {
+                crate::types::PermissionDecision::Ask if !is_full_permission_mode => {
                     return Some(format!(
                         "工具 '{}' 需要审批（权限规则要求确认）",
                         tool_name
@@ -499,8 +508,16 @@ impl ToolExecutor {
                 .ok_or_else(|| ToolError::ToolNotFound(tool_name.to_string()))?;
 
             // 3.1 权限规则检查（对标 Claude Code 的 allow/deny/ask 系统）
-            // 用户已运行时授权的工具跳过此检查
-            let decision = if is_user_approved {
+            // 用户已运行时授权的工具跳过此检查；全权模式下将 Ask 视为 Allow，
+            // 与 AgentLoop 层权限预检查保持一致，避免用户已选择全权后仍被要求审批。
+            let is_full_permission_mode = self
+                .context
+                .permission_mode
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_str()
+                == "full";
+            let decision = if is_user_approved || is_full_permission_mode {
                 crate::types::PermissionDecision::Allow
             } else {
                 self
@@ -9914,6 +9931,7 @@ mod tests {
             working_dir: temp_dir.to_string_lossy().to_string(),
             plan_mode: false,
             skip_approval: true,
+            permission_mode: Arc::new(RwLock::new("recommended".to_string())),
             timeout_ms: 5000,
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 0,

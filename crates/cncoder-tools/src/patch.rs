@@ -9,6 +9,8 @@ use crate::error::{ToolError, ToolResult};
 use crate::types::{ToolContext, ToolExecutionResult};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+#[cfg(test)]
+use std::sync::{Arc, RwLock};
 
 /// Patch 操作类型
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -529,6 +531,7 @@ mod tests {
             working_dir: temp_dir.to_string_lossy().to_string(),
             plan_mode: false,
             skip_approval: true,
+            permission_mode: Arc::new(RwLock::new("recommended".to_string())),
             timeout_ms: 5000,
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 0,

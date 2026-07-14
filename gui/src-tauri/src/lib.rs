@@ -522,6 +522,7 @@ impl AppState {
             working_dir: working_dir.clone(),
             plan_mode: false,
             skip_approval: false,
+            permission_mode: Arc::new(std::sync::RwLock::new(config.agent.permission_mode.clone())),
             timeout_ms: 30_000,
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 120,
@@ -4108,7 +4109,12 @@ async fn set_config(
                 .map_err(|e| format!("无效的布尔值: {}", e))?;
         }
         "permission_mode" => {
-            config.agent.permission_mode = value;
+            config.agent.permission_mode = value.clone();
+            // 同步更新执行器上下文中的权限模式，使正在运行/后续的工具调用立即感知
+            {
+                let mut mode_guard = state.executor.context().permission_mode.write().unwrap_or_else(|e| e.into_inner());
+                *mode_guard = value;
+            }
         }
         "show_international_models" => {
             config.agent.show_international_models = value == "true";

@@ -24,6 +24,8 @@ use crate::types::{ToolContext, ToolExecutionResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+#[cfg(test)]
+use std::sync::{Arc, RwLock};
 
 /// 哈希长度（hex 字符数）。12 字符 = 48 bit，1000 行冲突概率 < 10^-6
 const HASH_LEN: usize = 12;
@@ -786,6 +788,7 @@ mod tests {
             working_dir: temp_dir.to_string_lossy().to_string(),
             plan_mode: false,
             skip_approval: true,
+            permission_mode: Arc::new(RwLock::new("recommended".to_string())),
             timeout_ms: 5000,
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 0,

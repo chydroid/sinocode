@@ -2584,6 +2584,7 @@ fn create_executor(
         working_dir: project_dir.to_string(),
         plan_mode,
         skip_approval: false,
+        permission_mode: Arc::new(StdRwLock::new("recommended".to_string())),
         timeout_ms: 30_000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,

@@ -5,7 +5,7 @@
 // =============================================================================
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 
 use anyhow::Result;
 use tokio::sync::RwLock;
@@ -85,6 +85,7 @@ fn create_executor(
         working_dir: project_dir.to_string(),
         plan_mode,
         skip_approval: true,
+        permission_mode: Arc::new(StdRwLock::new("recommended".to_string())),
         timeout_ms: 30_000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,

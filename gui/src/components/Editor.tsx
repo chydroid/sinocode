@@ -24,9 +24,31 @@ interface Tab {
   isDiffMode?: boolean;          // 是否处于 diff 模式
 }
 
-// 根据文件扩展名推断语言
+// 根据文件名推断 Monaco 语言（支持扩展名和常见点文件）
 function detectLanguage(filename: string): string {
+  const lower = filename.toLowerCase();
   const ext = filename.split(".").pop()?.toLowerCase() || "";
+
+  // 常见点文件（如 .gitignore、.dockerignore）使用 ini 高亮，可识别 # 注释
+  const dotfileLangMap: Record<string, string> = {
+    ".gitignore": "ini",
+    ".gitattributes": "ini",
+    ".dockerignore": "ini",
+    ".npmignore": "ini",
+    ".eslintignore": "ini",
+    ".prettierignore": "ini",
+    ".env": "ini",
+    ".env.local": "ini",
+    ".env.example": "ini",
+    ".env.development": "ini",
+    ".env.production": "ini",
+    ".editorconfig": "ini",
+    ".gitmodules": "ini",
+  };
+  if (dotfileLangMap[lower]) {
+    return dotfileLangMap[lower];
+  }
+
   const langMap: Record<string, string> = {
     rs: "rust",
     ts: "typescript",
@@ -42,13 +64,33 @@ function detectLanguage(filename: string): string {
     toml: "ini",
     md: "markdown",
     html: "html",
+    htm: "html",
     css: "css",
     scss: "scss",
     sql: "sql",
     sh: "shell",
     bash: "shell",
+    zsh: "shell",
+    ps1: "powershell",
+    vue: "html",
+    svelte: "html",
+    svg: "xml",
+    xml: "xml",
   };
   return langMap[ext] || "plaintext";
+}
+
+// 将本地文件路径转换为 Monaco 可用的 model URI，避免 Windows 绝对路径被解析为 scheme
+function toModelUri(path: string): string {
+  const normalized = path.replace(/\\/g, "/");
+  if (normalized.startsWith("file:///")) {
+    return normalized;
+  }
+  if (normalized.includes(":")) {
+    // Windows 风格绝对路径，如 E:/develop/cncoder/foo.html
+    return `file:///${normalized}`;
+  }
+  return `file:///workspace/${normalized.replace(/^\/+/, "")}`;
 }
 
 // 判断当前光标位置是否应该触发补全
@@ -875,7 +917,7 @@ export default function EditorPanel() {
           ) : (
             <Editor
               height="100%"
-              path={currentTab.path}
+              path={toModelUri(currentTab.path)}
               language={currentTab.language}
               value={currentTab.content}
               onChange={handleEditorChange}

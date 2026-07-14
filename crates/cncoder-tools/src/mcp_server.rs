@@ -20,7 +20,7 @@ use crate::registry::ToolRegistry;
 use crate::types::ToolContext;
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tracing::{debug, error, info, warn};
 
 /// MCP 协议版本
@@ -49,6 +49,7 @@ impl Default for McpServerRunConfig {
                     .to_string(),
                 plan_mode: false,
                 skip_approval: false, // 安全默认：不自动批准，要求用户确认
+                permission_mode: Arc::new(RwLock::new("recommended".to_string())),
                 timeout_ms: 30_000,
                 max_file_read_size: 10 * 1024 * 1024,
                 command_timeout_secs: 120,

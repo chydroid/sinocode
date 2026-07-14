@@ -128,8 +128,8 @@ fn test_default_config_values() {
     let config = CnCoderConfig::default();
 
     // 通用配置
-    assert_eq!(config.general.default_provider, "openai");
-    assert_eq!(config.general.default_model, "gpt-4o");
+    assert_eq!(config.general.default_provider, "custom");
+    assert_eq!(config.general.default_model, "custom-model-name");
     assert_eq!(config.general.context_window, 200_000);
     assert!(config.general.project_root.is_none());
 
@@ -177,7 +177,7 @@ default_provider = "deepseek"
     // 指定的值
     assert_eq!(config.general.default_provider, "deepseek");
     // 未指定的值使用默认值
-    assert_eq!(config.general.default_model, "gpt-4o");
+    assert_eq!(config.general.default_model, "custom-model-name");
     assert_eq!(config.general.context_window, 200_000);
 }
 
