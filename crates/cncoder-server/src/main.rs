@@ -236,7 +236,7 @@ async fn health_check() -> &'static str {
 async fn get_version() -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({
         "name": "cncoder-server",
-        "version": "0.1.0-alpha",
+        "version": env!("CARGO_PKG_VERSION"),
         "status": "running"
     }))
 }

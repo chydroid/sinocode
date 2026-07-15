@@ -213,6 +213,12 @@ pub struct SubagentConfig {
     /// 执行模式
     #[serde(default)]
     pub execution_mode: SubagentExecutionMode,
+    /// Fork 模式下子代理的最大执行时长（秒）
+    ///
+    /// 与 `max_iterations` 解耦：`max_iterations` 控制推理循环次数，
+    /// `timeout_secs` 控制总执行时间。0 表示使用默认值（600 秒）。
+    #[serde(default)]
+    pub timeout_secs: u64,
     /// 取消令牌，用于中断正在执行的子代理
     ///
     /// 该字段不参与序列化/反序列化。反序列化时会创建一个新的未触发令牌。
@@ -234,6 +240,7 @@ impl Default for SubagentConfig {
             allowed_tools: None,
             model_selection: ModelSelectionStrategy::default(),
             execution_mode: SubagentExecutionMode::default(),
+            timeout_secs: 0,
             cancellation_token: CancellationToken::new(),
         }
     }
@@ -479,6 +486,9 @@ impl SubagentManager {
             let default_provider = self.default_provider.clone();
             let default_model = self.default_model.clone();
             let blackboard = self.blackboard.clone();
+            // 修复：传递原 manager 的 worker_command，避免并行执行时
+            // 回退到 current_exe() 推导路径导致 Fork 模式启动失败
+            let worker_command = self.worker_command.clone();
 
             join_set.spawn(async move {
                 // 在每个 tokio task 中创建独立的 SubagentManager
@@ -490,7 +500,7 @@ impl SubagentManager {
                     default_provider,
                     default_model,
                     blackboard,
-                    worker_command: None,
+                    worker_command,
                 };
                 manager.execute(config, task).await
             });
@@ -619,6 +629,7 @@ impl SubagentManager {
                 ]),
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
+                timeout_secs: 0,
                 cancellation_token: CancellationToken::new(),
             },
             // Plan: 规划代理
@@ -637,6 +648,7 @@ impl SubagentManager {
                 ]),
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
+                timeout_secs: 0,
                 cancellation_token: CancellationToken::new(),
             },
             // General: 通用代理
@@ -651,6 +663,7 @@ impl SubagentManager {
                 allowed_tools: None,
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
+                timeout_secs: 0,
                 cancellation_token: CancellationToken::new(),
             },
             // Code Reviewer: 优先级代码审查代理
@@ -671,6 +684,7 @@ impl SubagentManager {
                 ]),
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
+                timeout_secs: 0,
                 cancellation_token: CancellationToken::new(),
             },
         ]
@@ -757,8 +771,14 @@ impl SubagentManager {
         })?;
 
         let cancel_token = config.cancellation_token.clone();
-        let timeout_secs = config.max_iterations.max(1) as u64;
-        let effective_timeout = std::time::Duration::from_secs(timeout_secs.max(30));
+        // Fork 模式超时：优先使用 config.timeout_secs，为 0 时使用默认 600 秒。
+        // 修复：此前误将 max_iterations（迭代次数）当作秒数使用，导致复杂任务过早超时。
+        let timeout_secs = if config.timeout_secs > 0 {
+            config.timeout_secs
+        } else {
+            600
+        };
+        let effective_timeout = std::time::Duration::from_secs(timeout_secs);
 
         // ── 5. 等待子进程完成、超时或取消 ──
         let exit_status = tokio::select! {
@@ -1215,8 +1235,20 @@ impl SubagentManager {
                 if Self::is_file_modifying_tool(tool_name) {
                     if let Some(path) = Self::extract_path_from_args(args) {
                         let path_str = path.to_string_lossy();
+                        // 安全修复：移除字符串前缀匹配（path_str.starts_with），
+                        // 仅使用 PathBuf::starts_with 进行路径组件比较。
+                        // 字符串前缀匹配会将 "/src-secret" 误判为在 "/src" 目录内。
+                        // 另外对路径进行 canonicalize 以防止符号链接绕过。
+                        let canonical_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                         let in_allowed_dir = allowed_dirs.iter().any(|dir| {
-                            path_str.starts_with(dir) || path.starts_with(dir)
+                            let dir_path = std::path::PathBuf::from(dir);
+                            let canonical_dir = std::fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone());
+                            // 优先使用 canonical 后的路径组件比较
+                            if canonical_path.starts_with(&canonical_dir) {
+                                return true;
+                            }
+                            // 回退到原始路径组件比较（文件可能尚未创建）
+                            path.starts_with(&dir_path)
                         });
                         if !in_allowed_dir {
                             return Err(CoreError::ToolError(format!(
@@ -1462,6 +1494,7 @@ mod tests {
             allowed_tools: Some(vec!["read_file".to_string()]),
             model_selection: ModelSelectionStrategy::SameAsParent,
             execution_mode: SubagentExecutionMode::default(),
+            timeout_secs: 0,
             cancellation_token: CancellationToken::new(),
         };
 

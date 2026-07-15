@@ -75,6 +75,14 @@ export function useAgent() {
   }, []);
 
   const push = useCallback((ev: AgentStreamEvent, immediate = false) => {
+    const contentTypes: AgentStreamEvent["type"][] = [
+      "user", "token", "thinking", "system", "command_output", 
+      "compaction", "iteration_progress", "state_changed", 
+      "inference_complete", "error", "warning"
+    ];
+    if (contentTypes.includes(ev.type) && !(ev.content || "").trim()) {
+      return;
+    }
     pendingRef.current.push(ev);
     if (immediate) {
       if (rafRef.current !== null) {

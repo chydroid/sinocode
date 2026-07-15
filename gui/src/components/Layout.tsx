@@ -276,14 +276,14 @@ export default function Layout() {
     const loadLastSession = async () => {
       try {
         const sessions = await invoke<
-          Array<{ id: string; updated_at: string; message_count: number }>
+          Array<{ id: string; updatedAt: string; messageCount: number }>
         >("list_sessions");
         if (!isMountedRef.current || sessions.length === 0) return;
 
         // 按更新时间降序排列，取最近的有消息的会话
         const sorted = sessions
-          .filter((s) => s.message_count > 0)
-          .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+          .filter((s) => s.messageCount > 0)
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
         if (sorted.length === 0) return;
 
         const lastSession = await invoke<SessionDetail>("get_session", {

@@ -42,11 +42,13 @@ export function getItemId(item: ChatDisplayItem, index: number): string {
 export function displayItemsFromMessages(
   messages: SessionMessage[]
 ): ChatDisplayItem[] {
-  return messages.map((m) => {
-    if (m.role === "user") return { type: "user", content: m.content };
-    if (m.role === "assistant") return { type: "assistant", content: m.content };
-    return { type: "system", content: m.content };
-  });
+  return messages
+    .filter((m) => m.content.trim().length > 0)
+    .map((m) => {
+      if (m.role === "user") return { type: "user", content: m.content };
+      if (m.role === "assistant") return { type: "assistant", content: m.content };
+      return { type: "system", content: m.content };
+    });
 }
 
 export function rebuildDisplayItemsFromEvents(
@@ -77,13 +79,19 @@ export function rebuildDisplayItemsFromEvents(
           items.push(currentAssistantMessage);
           currentAssistantMessage = null;
         }
-        items.push({
-          type: "tool_call",
-          call_id: event.call_id || "",
-          tool_name: event.tool_name || "",
-          tool_args: event.tool_args,
-          status: "running",
-        });
+        const toolName = event.tool_name || "";
+        const hasRunningSameTool = items.some(
+          (it) => it.type === "tool_call" && it.tool_name === toolName && it.status === "running"
+        );
+        if (!hasRunningSameTool) {
+          items.push({
+            type: "tool_call",
+            call_id: event.call_id || "",
+            tool_name: toolName,
+            tool_args: event.tool_args,
+            status: "running",
+          });
+        }
         break;
       }
       case "tool_call_finished": {
@@ -174,7 +182,12 @@ export function rebuildDisplayItemsFromEvents(
     items.push(currentAssistantMessage);
   }
 
-  return items;
+  return items.filter((item) => {
+    if (item.type === "user" || item.type === "assistant" || item.type === "system" || item.type === "error" || item.type === "warning") {
+      return item.content.trim().length >= 2;
+    }
+    return true;
+  });
 }
 
 /// 增量追加事件到 displayItems（避免全量 rebuild 的 O(n²)）
@@ -188,8 +201,10 @@ export function appendEvents(
   let currentStreaming = streaming ? { content: streaming.content } : null;
 
   const flushStreaming = () => {
-    if (currentStreaming) {
+    if (currentStreaming && currentStreaming.content.trim().length >= 2) {
       newItems.push({ type: "assistant", content: currentStreaming.content });
+      currentStreaming = null;
+    } else if (currentStreaming) {
       currentStreaming = null;
     }
   };
@@ -198,7 +213,9 @@ export function appendEvents(
     switch (event.type) {
       case "user":
         flushStreaming();
-        newItems.push({ type: "user", content: event.content || "" });
+        if ((event.content || "").trim().length >= 2) {
+          newItems.push({ type: "user", content: event.content || "" });
+        }
         break;
       case "token":
       case "thinking":
@@ -207,15 +224,21 @@ export function appendEvents(
         break;
       case "tool_call_started": {
         flushStreaming();
-        const callId = event.call_id || "";
-        toolIdx.set(callId, newItems.length);
-        newItems.push({
-          type: "tool_call",
-          call_id: callId,
-          tool_name: event.tool_name || "",
-          tool_args: event.tool_args,
-          status: "running",
-        });
+        const toolName = event.tool_name || "";
+        const hasRunningSameTool = newItems.some(
+          (it) => it.type === "tool_call" && it.tool_name === toolName && it.status === "running"
+        );
+        if (!hasRunningSameTool) {
+          const callId = event.call_id || "";
+          toolIdx.set(callId, newItems.length);
+          newItems.push({
+            type: "tool_call",
+            call_id: callId,
+            tool_name: toolName,
+            tool_args: event.tool_args,
+            status: "running",
+          });
+        }
         break;
       }
       case "tool_call_finished": {
@@ -257,11 +280,17 @@ export function appendEvents(
       }
       case "error":
         flushStreaming();
-        newItems.push({ type: "error", content: event.content || "未知错误" });
+        const errorContent = event.content || "未知错误";
+        if (errorContent.trim().length >= 2) {
+          newItems.push({ type: "error", content: errorContent });
+        }
         break;
       case "warning":
         flushStreaming();
-        newItems.push({ type: "warning", content: event.content || "" });
+        const warningContent = event.content || "";
+        if (warningContent.trim().length >= 2) {
+          newItems.push({ type: "warning", content: warningContent });
+        }
         break;
       case "done":
         flushStreaming();
@@ -280,7 +309,10 @@ export function appendEvents(
       case "simplify_started":
       case "simplify_completed":
         flushStreaming();
-        newItems.push({ type: "system", content: event.content || event.line || "" });
+        const systemContent = event.content || event.line || "";
+        if (systemContent.trim().length >= 2) {
+          newItems.push({ type: "system", content: systemContent });
+        }
         break;
     }
   }

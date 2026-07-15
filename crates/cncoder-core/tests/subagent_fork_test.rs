@@ -47,6 +47,7 @@ fn test_subagent_config_serde_roundtrip() {
         allowed_tools: Some(vec!["read_file".to_string()]),
         model_selection: Default::default(),
         execution_mode: SubagentExecutionMode::Fork,
+        timeout_secs: 0,
         cancellation_token: CancellationToken::new(),
     };
 
@@ -95,6 +96,7 @@ async fn test_fork_worker_not_found() {
         allowed_tools: None,
         model_selection: Default::default(),
         execution_mode: SubagentExecutionMode::Fork,
+        timeout_secs: 0,
         cancellation_token: CancellationToken::new(),
     };
 
@@ -132,6 +134,7 @@ async fn test_inline_mode_unaffected_by_worker_command() {
         allowed_tools: None,
         model_selection: Default::default(),
         execution_mode: SubagentExecutionMode::Inline,
+        timeout_secs: 0,
         cancellation_token: cancel.clone(),
     };
 
@@ -174,6 +177,7 @@ async fn test_fork_cancellation_propagates() {
         allowed_tools: None,
         model_selection: Default::default(),
         execution_mode: SubagentExecutionMode::Fork,
+        timeout_secs: 0,
         cancellation_token: cancel_token.clone(),
     };
 

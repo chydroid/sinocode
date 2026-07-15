@@ -2005,20 +2005,30 @@ impl ContextManager {
         }
 
         // 保留最近的消息
+        // 修复：将 tool 消息降级为 user 消息（加 [工具结果] 前缀），
+        // 因为 PromptMessage 不存储 tool_call_id，转换后会产生孤立 tool 消息
         let recent_count = compressed.len().min(4);
         for msg in compressed.iter().rev().take(recent_count).rev() {
             let tokens = TokenCounter::count_tokens(&msg.content.as_text());
             self.builder.budget.used += tokens;
-            let source = match msg.role.as_str() {
-                "system" => MessageSource::System,
-                "user" => MessageSource::User,
-                "assistant" => MessageSource::Assistant,
-                "tool" => MessageSource::ToolResult,
-                _ => MessageSource::Conversation,
+            let (role, content, source) = if msg.role == "tool" {
+                (
+                    "user".to_string(),
+                    format!("[工具结果] {}", msg.content.as_text()),
+                    MessageSource::User,
+                )
+            } else {
+                let source = match msg.role.as_str() {
+                    "system" => MessageSource::System,
+                    "user" => MessageSource::User,
+                    "assistant" => MessageSource::Assistant,
+                    _ => MessageSource::Conversation,
+                };
+                (msg.role.clone(), msg.content.as_text(), source)
             };
             self.builder.messages.push(PromptMessage {
-                role: msg.role.clone(),
-                content: msg.content.as_text(),
+                role,
+                content,
                 source,
                 priority: 8,
             });
@@ -2157,8 +2167,15 @@ impl ContextManager {
                         .collect();
 
                     // 保留最近几条消息
+                    // 修复：如果最近 4 条以 assistant(有 tool_calls 的 PromptMessage
+                    // 不会有 tool_calls 字段，但 source=Assistant 且后续缺少 ToolResult)
+                    // 结尾，将 tool_result 降级为 user 消息避免孤立。
+                    // 注意：PromptMessage 不存储 tool_calls/tool_call_id 字段，
+                    // 但 source=ToolResult 的消息转换后 role="tool"，
+                    // 此时若无对应 assistant 则产生孤立 tool 消息。
+                    // 解决：将 source=ToolResult 的消息在保留时转换为 user 消息。
                     let recent_count = 4usize;
-                    let recent: Vec<PromptMessage> = messages
+                    let mut recent: Vec<PromptMessage> = messages
                         .iter()
                         .rev()
                         .filter(|m| m.source != MessageSource::System)
@@ -2168,6 +2185,19 @@ impl ContextManager {
                         .into_iter()
                         .rev()
                         .collect();
+
+                    // 将 recent 中孤立的 ToolResult 降级为 user 消息
+                    // （因为 PromptMessage 不含 tool_call_id，无法配对）
+                    for msg in recent.iter_mut() {
+                        if msg.source == MessageSource::ToolResult {
+                            // ToolResult 消息在压缩后必然变成孤立 tool 消息
+                            // （因 PromptMessage 不存储 tool_call_id）
+                            // 降级为 user 消息，保留内容并加前缀
+                            msg.role = "user".to_string();
+                            msg.content = format!("[工具结果] {}", msg.content);
+                            msg.source = MessageSource::User;
+                        }
+                    }
 
                     let messages_len_before = messages.len();
 
@@ -2536,12 +2566,19 @@ impl CheckpointManager {
         content.push_str(entry);
         // 超限时截断，保留最新的内容
         if content.len() > MEMORY_MAX_CHARS {
-            let start = content.len() - MEMORY_MAX_CHARS;
-            let start = content[start..]
-                .char_indices()
-                .next()
-                .map(|(i, _)| i)
-                .unwrap_or(0);
+            // 修复：直接切片 content[start..] 会因 start 不在 UTF-8 字符边界上而 panic。
+            // 先用 floor_char_boundary 向前找到最近的字符边界，再切片。
+            let mut start = content.len() - MEMORY_MAX_CHARS;
+            // 向前扫描到字符边界（content[start..] 需要合法 UTF-8）
+            while start < content.len() && !content.is_char_boundary(start) {
+                start += 1;
+            }
+            // 进一步跳过可能的前半个换行符或残缺字符
+            while start < content.len()
+                && content.as_bytes().get(start) == Some(&b'\n')
+            {
+                start += 1;
+            }
             content = format!("...[早期记忆已截断]...\n{}", &content[start..]);
         }
         std::fs::write(self.memory_path(), &content)?;

@@ -532,11 +532,37 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         console.error("恢复会话失败:", e);
         toast("error", `${t("chat.session.resume_failed")}: ${e}`);
       }
+
+      // 必须在异步操作完成后才通知 Layout 清空 loadedSession，
+      // 否则会导致 loadedSession 在会话真正加载前被清空，会话历史不显示。
+      onSessionLoaded?.();
     };
 
     loadSession(loadedSession);
-    onSessionLoaded?.();
   }, [loadedSession, onSessionLoaded, activeSessionId]);
+
+  // 会话切换/加载时自动滚动到底部
+  // 使用 ref 标记 + 多次延迟尝试，确保 Virtuoso 完成渲染后再滚动
+  const needsScrollToBottomRef = useRef(false);
+  useEffect(() => {
+    if (activeSession.displayItems.length > 0) {
+      needsScrollToBottomRef.current = true;
+    }
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    if (!needsScrollToBottomRef.current || activeSession.displayItems.length === 0) return;
+    needsScrollToBottomRef.current = false;
+    const idx = activeSession.displayItems.length - 1;
+    // 多次尝试：Virtuoso 虚拟化渲染可能需要多帧才能完成
+    const scroll = (delay: number) => {
+      setTimeout(() => {
+        virtuosoRef.current?.scrollToIndex({ index: idx, behavior: "auto" });
+      }, delay);
+    };
+    scroll(50);
+    scroll(200);
+  }, [activeSession.displayItems.length, activeSessionId]);
 
   // 将 useAgent 的事件流分发到当前正在运行的会话
   useEffect(() => {

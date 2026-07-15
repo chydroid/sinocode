@@ -4359,7 +4359,7 @@ fn map_session_messages(data: &SessionData) -> Vec<serde_json::Value> {
         .map(|msg| {
             serde_json::json!({
                 "role": msg.role,
-                "content": msg.content,
+                "content": msg.content.as_text(),
                 "toolCalls": msg.tool_calls,
                 "toolCallId": msg.tool_call_id,
                 "name": msg.name,
