@@ -452,7 +452,8 @@ async fn execute_with_process_limits(
 
     if let Some(mem_mb) = config.memory_limit_mb {
         limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
-        limits.JobMemoryLimit = (mem_mb as usize) * 1024 * 1024;
+        // 使用 saturating_mul 防止 32 位平台上大内存值溢出（溢出时钳制为 usize::MAX）
+        limits.JobMemoryLimit = (mem_mb as usize).saturating_mul(1024).saturating_mul(1024);
     }
     if let Some(cpu_secs) = config.cpu_time_limit_secs {
         limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_TIME;

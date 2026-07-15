@@ -12,7 +12,7 @@ use cncoder_tools::executor::ToolExecutor;
 use crate::types::SseEvent;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
 /// 应用共享状态
@@ -42,12 +42,16 @@ pub struct AppState {
     /// 各会话的 SSE 事件 sender（session_id -> Sender<SseEvent>）
     /// 用于在 cancel_task 时发送 Error 事件，让客户端得知任务被取消而非正常结束
     pub session_event_txs: Arc<RwLock<HashMap<String, mpsc::Sender<SseEvent>>>>,
+    /// 各会话的保存互斥锁（session_id -> Mutex）
+    /// 串行化同一会话的 save_chat_history 操作，防止并发 load-save 覆盖
+    pub session_save_locks: Arc<RwLock<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl AppState {
     /// 注册推理任务句柄和 SSE sender
     ///
-    /// 如果该 session 已有运行中的任务，先 abort 旧的（防止资源泄漏）
+    /// 如果该 session 已有运行中的任务，先 abort 旧的（防止资源泄漏），
+    /// 并修复旧任务可能遗留的孤立 tool_calls 消息
     pub async fn register_task(
         &self,
         session_id: &str,
@@ -59,8 +63,66 @@ impl AppState {
         if let Some(old) = tasks.insert(session_id.to_string(), handle) {
             old.abort();
             tracing::warn!("会话 {} 已有运行中的任务，已取消旧任务", session_id);
+            // 修复旧任务可能遗留的孤立 tool_calls
+            self.repair_session_messages(session_id).await;
         }
         txs.insert(session_id.to_string(), event_tx);
+    }
+
+    /// 修复会话消息中的孤立 tool_calls
+    ///
+    /// 加载会话消息，为缺少 tool_result 的 assistant(tool_calls) 补占位消息，
+    /// 然后保存。防止 abort/中断导致的 API 400 错误。
+    async fn repair_session_messages(&self, session_id: &str) {
+        if let Ok(mut data) = self.session_store.load(session_id).await {
+            let mut messages = data.messages.clone();
+            let mut changed = false;
+
+            // 收集已有 tool_result 对应的 tool_call_id
+            let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for msg in &messages {
+                if msg.role == "tool" {
+                    if let Some(ref id) = msg.tool_call_id {
+                        answered.insert(id.clone());
+                    }
+                }
+            }
+
+            // 为缺少 tool_result 的 tool_call 补占位消息
+            let mut patches: Vec<(usize, cncoder_models::types::ChatMessage)> = Vec::new();
+            for (i, msg) in messages.iter().enumerate() {
+                if msg.role == "assistant" {
+                    if let Some(ref tool_calls) = msg.tool_calls {
+                        for tc in tool_calls {
+                            if !answered.contains(&tc.id) {
+                                patches.push((
+                                    i + 1,
+                                    cncoder_models::types::ChatMessage::tool_result(
+                                        &tc.id,
+                                        "{\"error\": \"推理被中断，工具未执行\"}",
+                                    ),
+                                ));
+                                answered.insert(tc.id.clone());
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if changed {
+                for (pos, patch) in patches.into_iter().rev() {
+                    messages.insert(pos, patch);
+                }
+                data.messages = messages;
+                data.updated_at = chrono::Utc::now();
+                if let Err(e) = self.session_store.save_data(&data).await {
+                    tracing::warn!("修复会话 {} 消息失败: {}", session_id, e);
+                } else {
+                    tracing::info!("已修复会话 {} 的孤立 tool_calls", session_id);
+                }
+            }
+        }
     }
 
     /// 注销推理任务句柄和 SSE sender（任务正常完成后调用）
@@ -69,6 +131,26 @@ impl AppState {
         let mut txs = self.session_event_txs.write().await;
         tasks.remove(session_id);
         txs.remove(session_id);
+    }
+
+    /// 获取或创建指定会话的保存互斥锁
+    ///
+    /// 返回 Arc<Mutex> 的 clone，调用方在 await 期间持有锁，
+    /// 串行化同一会话的 load-save 操作，防止并发覆盖。
+    pub async fn get_save_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        // 先尝试读锁快速路径
+        {
+            let locks = self.session_save_locks.read().await;
+            if let Some(lock) = locks.get(session_id) {
+                return lock.clone();
+            }
+        }
+        // 写锁创建新条目（可能有并发竞争，用 entry API 确保唯一）
+        let mut locks = self.session_save_locks.write().await;
+        locks
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// 取消指定会话的推理任务

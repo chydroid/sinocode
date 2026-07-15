@@ -781,8 +781,9 @@ impl SubagentManager {
         let effective_timeout = std::time::Duration::from_secs(timeout_secs);
 
         // ── 5. 等待子进程完成、超时或取消 ──
+        // biased 确保取消信号优先于 child.wait 和 timeout 被轮询
         let exit_status = tokio::select! {
-            r = child.wait() => r.map_err(|e| CoreError::Internal(format!("等待 subagent-worker 失败: {}", e)))?,
+            biased;
             _ = cancel_token.cancelled() => {
                 child.terminate_tree();
                 let _ = std::fs::remove_file(&config_path);
@@ -796,6 +797,7 @@ impl SubagentManager {
                     id, effective_timeout
                 )));
             }
+            r = child.wait() => r.map_err(|e| CoreError::Internal(format!("等待 subagent-worker 失败: {}", e)))?,
         };
 
         // ── 6. 读取 stdout/stderr 全部内容 ──

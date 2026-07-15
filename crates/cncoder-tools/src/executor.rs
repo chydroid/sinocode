@@ -8157,7 +8157,9 @@ async fn execute_grep_with_ripgrep(
     })?;
 
     // rg 返回退出码 1 表示无匹配，2 表示错误
-    let exit_code = output.status.code().unwrap_or(0);
+    // 进程被信号终止时 code() 返回 None，不能默认为 0（会误判为成功），
+    // 用 -1 表示异常终止，落入 else 分支按无匹配或错误处理
+    let exit_code = output.status.code().unwrap_or(-1);
     if exit_code == 2 {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(ToolError::ExecutionFailed {

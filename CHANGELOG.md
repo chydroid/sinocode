@@ -4,6 +4,37 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.59] - 2026-07-15
+
+### Fixed — 数据完整性与资源安全修复（11 项）
+
+#### 高优先级（H1-H4）
+
+- **H1: GUI checkpoint 读锁跨 await 持有**（`gui/src-tauri/src/lib.rs`）：4 处 checkpoint 操作（diff_with_current/diff_checkpoints/rewind_checkpoint/rewind_last_checkpoint）改为先 clone callback 再 drop 读锁，避免 `checkpoint_callback` 读锁跨 `manager.rewind().await` 持有阻塞写者。
+- **H2: save_chat_history 并发覆盖**（`crates/cncoder-server/src/state.rs`、`crates/cncoder-server/src/handlers/chat.rs`、`crates/cncoder-server/src/main.rs`）：`AppState` 新增 `session_save_locks`（per-session `Mutex`）和 `get_save_lock` 方法；`save_chat_history` 调用前获取 per-session 锁串行化同一会话的 load-save 操作，防止并发推理任务交替保存导致消息丢失。
+- **H3: SSE 断连后孤立 tool_calls**（`crates/cncoder-server/src/handlers/chat.rs`）：break 前调用 `repair_orphan_tool_calls` 为缺少 tool_result 的 assistant(tool_calls) 补占位 failure 消息，避免下次请求 API 400 错误。
+- **H4: register_task abort 后修复配对**（`crates/cncoder-server/src/state.rs`）：`register_task` 中 abort 旧任务后调用 `repair_session_messages` 加载会话消息并修复配对，防止中断的推理留下不完整消息序列。
+
+#### 中优先级（M1-M12）
+
+- **M1: list_subagents/cancel_subagent 读锁跨 await**（`gui/src-tauri/src/lib.rs`）：clone `Arc<SubagentManager>` 后释放外层读锁再 await。
+- **M2: subagent.rs Fork select! 缺 biased**（`crates/cncoder-core/src/subagent.rs`）：Fork 模式 `tokio::select!` 添加 `biased`，取消信号前置。
+- **M3: Tauri 窗口关闭不 abort 推理任务**（`gui/src-tauri/src/lib.rs`）：窗口关闭确认回调中先 abort `agent_handle` 再 destroy 窗口，避免任务在窗口销毁后继续运行导致半写入文件。
+- **M4: cncoder-server 缺 graceful shutdown**（`crates/cncoder-server/src/main.rs`）：添加 `with_graceful_shutdown`，Ctrl+C 信号触发时 abort 所有运行中推理任务并发送 SSE Error 事件。
+- **M5: dev_data.rs 除零 NaN**（`crates/cncoder-core/src/dev_data.rs`）：`avg_duration` 计算增加 `total > 0` 检查，避免除零产生 NaN。
+- **M6: grep_search exit_code.unwrap_or(0) 掩盖信号终止**（`crates/cncoder-tools/src/executor.rs`）：`unwrap_or(0)` 改为 `unwrap_or(-1)`，进程被信号终止时不误判为成功。
+- **M7: force_compact_context 硬截断后孤立 tool 消息**（`crates/cncoder-core/src/agent.rs`）：Checkpoint Rebuild 硬截断后调用 `repair_unpaired_tool_calls` 修复配对，避免截断掉 assistant(tool_calls) 后留下孤立 tool 消息。
+- **M8: atomic_write 临时文件残留**（`crates/cncoder-core/src/session_store.rs`）：rename 失败时 `remove_file` 清理临时文件，避免残留。
+- **M10: .mcp.json 解析失败静默重置**（`crates/cncoder-cli/src/main.rs`）：解析失败时备份原文件至 `.json.bak` 并警告用户，而非静默重置为空配置覆盖原文件。
+- **M11: os_sandbox.rs 32 位溢出**（`crates/cncoder-sandbox/src/os_sandbox.rs`）：`(mem_mb as usize) * 1024 * 1024` 改用 `saturating_mul` 防止 32 位平台大内存值溢出。
+- **M12: GUI Arc::get_mut 脆弱**（`gui/src-tauri/src/lib.rs`）：移除 `Arc::get_mut`，直接调用 `executor.set_mcp_clients()`。
+
+### 验证
+
+- cargo check --workspace: 通过
+- Clippy: 0 warnings (`-D warnings`)
+- Rust tests: 全部通过
+
 ## [0.1.58] - 2026-07-15
 
 ### Fixed — 并发安全与资源泄漏修复（9 项）

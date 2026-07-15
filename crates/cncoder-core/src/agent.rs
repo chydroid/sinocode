@@ -6494,6 +6494,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 self.messages.drain(0..cutoff);
             }
 
+            // 2.1 硬截断可能在消息列表开头留下孤立的 tool 消息
+            //      （其对应的 assistant(tool_calls) 已被截断掉），
+            //      调用 repair_unpaired_tool_calls 修复配对，避免 API 400 错误
+            self.repair_unpaired_tool_calls().await;
+
             // 3. 将进度摘要作为 system message 注入到消息列表开头
             //    （在所有现有消息之前，让模型了解任务全貌）
             if !progress_summary.is_empty() {

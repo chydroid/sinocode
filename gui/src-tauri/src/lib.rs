@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use futures::FutureExt;
 use tracing_subscriber::prelude::*;
@@ -549,11 +549,9 @@ impl AppState {
         // 创建共享的 MCP 客户端列表（与 ToolExecutor/AgentLoop 共用同一 Arc）
         let mcp_clients: cncoder_tools::mcp::SharedMcpClients = Arc::new(Mutex::new(Vec::new()));
 
-        let mut executor = Arc::new(ToolExecutor::new(registry, tool_context));
-        // 在 executor 被 Arc 共享前设置 mcp_clients，使 ToolExecutor 能执行 MCP 工具
-        if let Some(exec) = Arc::get_mut(&mut executor) {
-            exec.set_mcp_clients(mcp_clients.clone());
-        }
+        let executor = Arc::new(ToolExecutor::new(registry, tool_context));
+        // set_mcp_clients 使用 &self（内部可变性），无需 Arc::get_mut
+        executor.set_mcp_clients(mcp_clients.clone());
 
         // 创建子代理管理器（需要 provider 和 executor）
         // 如果没有配置 provider，则 subagent_manager 为 None，task 工具将不可用
@@ -1886,8 +1884,12 @@ struct SubagentInfoDto {
 async fn list_subagents(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<SubagentInfoDto>, String> {
-    let mgr_guard = state.subagent_manager.read().await;
-    if let Some(mgr) = mgr_guard.as_ref() {
+    // 先 clone Arc 释放读锁，避免跨 list_active().await 持有外层锁
+    let mgr = {
+        let mgr_guard = state.subagent_manager.read().await;
+        mgr_guard.as_ref().map(|m| m.clone())
+    };
+    if let Some(mgr) = mgr {
         let infos = mgr.list_active().await;
         let now = chrono::Utc::now();
         Ok(infos
@@ -1912,12 +1914,15 @@ async fn cancel_subagent(
     id: String,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let mgr_guard = state.subagent_manager.read().await;
-    if let Some(mgr) = mgr_guard.as_ref() {
-        mgr.cancel(&id).await.map_err(|e| e.to_string())
-    } else {
-        Err("子代理管理器未初始化".to_string())
-    }
+    // 先 clone Arc 释放读锁，避免跨 cancel().await 持有外层锁（cancel 内部获取 active_agents 写锁）
+    let mgr = {
+        let mgr_guard = state.subagent_manager.read().await;
+        mgr_guard
+            .as_ref()
+            .map(|m| m.clone())
+            .ok_or_else(|| "子代理管理器未初始化".to_string())?
+    };
+    mgr.cancel(&id).await.map_err(|e| e.to_string())
 }
 
 
@@ -6267,8 +6272,14 @@ async fn diff_with_current(
     state: tauri::State<'_, Arc<AppState>>,
     checkpoint_id: String,
 ) -> Result<CheckpointDiffDto, String> {
-    let cp_callback = state.checkpoint_callback.read().await;
-    let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
+    // 先 clone Arc 释放读锁，避免跨 diff I/O await 持有锁阻塞写者
+    let callback = {
+        let cp_callback = state.checkpoint_callback.read().await;
+        cp_callback
+            .as_ref()
+            .ok_or_else(|| "检查点管理器未初始化".to_string())?
+            .clone()
+    };
     let manager = callback.manager();
     let diff = manager
         .diff_with_current(&checkpoint_id)
@@ -6285,8 +6296,14 @@ async fn diff_checkpoints(
     from_id: String,
     to_id: String,
 ) -> Result<CheckpointDiffDto, String> {
-    let cp_callback = state.checkpoint_callback.read().await;
-    let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
+    // 先 clone Arc 释放读锁，避免跨 diff I/O await 持有锁阻塞写者
+    let callback = {
+        let cp_callback = state.checkpoint_callback.read().await;
+        cp_callback
+            .as_ref()
+            .ok_or_else(|| "检查点管理器未初始化".to_string())?
+            .clone()
+    };
     let manager = callback.manager();
     let diff = manager
         .diff_checkpoints(&from_id, &to_id)
@@ -6329,8 +6346,14 @@ async fn rewind_checkpoint(
     state: tauri::State<'_, Arc<AppState>>,
     checkpoint_id: String,
 ) -> Result<RewindResultDto, String> {
-    let cp_callback = state.checkpoint_callback.read().await;
-    let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
+    // 先 clone Arc 释放读锁，避免跨 rewind 文件 I/O await 持有锁阻塞写者
+    let callback = {
+        let cp_callback = state.checkpoint_callback.read().await;
+        cp_callback
+            .as_ref()
+            .ok_or_else(|| "检查点管理器未初始化".to_string())?
+            .clone()
+    };
     let manager = callback.manager();
     let result = manager
         .rewind(&checkpoint_id)
@@ -6356,8 +6379,14 @@ async fn rewind_checkpoint(
 async fn rewind_last_checkpoint(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<RewindResultDto, String> {
-    let cp_callback = state.checkpoint_callback.read().await;
-    let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
+    // 先 clone Arc 释放读锁，避免跨 rewind 文件 I/O await 持有锁阻塞写者
+    let callback = {
+        let cp_callback = state.checkpoint_callback.read().await;
+        cp_callback
+            .as_ref()
+            .ok_or_else(|| "检查点管理器未初始化".to_string())?
+            .clone()
+    };
     let manager = callback.manager();
     let result = manager
         .rewind_last()
@@ -6762,6 +6791,15 @@ pub fn run() {
                     .kind(MessageDialogKind::Warning)
                     .show(move |confirmed| {
                         if confirmed {
+                            // 先 abort 推理任务，避免任务在窗口销毁后继续运行
+                            // 可能导致半写入文件或未完成的 git 操作
+                            let app_state = win.state::<Arc<AppState>>();
+                            if let Ok(mut guard) = app_state.agent_handle.try_write() {
+                                if let Some(handle) = guard.take() {
+                                    handle.abort();
+                                    tracing::info!("窗口关闭时已中止推理任务");
+                                }
+                            }
                             win.destroy().unwrap_or_else(|e| {
                                 tracing::warn!("关闭窗口失败: {}", e);
                             });

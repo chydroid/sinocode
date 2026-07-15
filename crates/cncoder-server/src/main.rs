@@ -208,6 +208,7 @@ async fn main() -> anyhow::Result<()> {
         server_api_key: server_api_key.clone(),
         running_tasks: Arc::new(RwLock::new(HashMap::new())),
         session_event_txs: Arc::new(RwLock::new(HashMap::new())),
+        session_save_locks: Arc::new(RwLock::new(HashMap::new())),
     };
 
     if server_api_key.is_some() {
@@ -217,13 +218,34 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── 路由配置 ──
+    let app_state_for_shutdown = app_state.clone();
     let app = create_app(app_state);
 
-    // ── 启动服务 ──
+    // ── 启动服务（带优雅关闭） ──
     tracing::info!("服务器监听: http://{}", server_addr);
 
     let listener = tokio::net::TcpListener::bind(server_addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            // 等待 Ctrl+C 或 SIGTERM 信号
+            tokio::signal::ctrl_c().await.ok();
+            tracing::info!("收到关闭信号，正在清理运行中的推理任务...");
+
+            // abort 所有运行中的推理任务
+            let mut tasks = app_state_for_shutdown.running_tasks.write().await;
+            let mut txs = app_state_for_shutdown.session_event_txs.write().await;
+            for (sid, handle) in tasks.drain() {
+                if let Some(tx) = txs.get(&sid) {
+                    let _ = tx.try_send(crate::types::SseEvent::Error {
+                        message: "服务器正在关闭".to_string(),
+                    });
+                }
+                handle.abort();
+                tracing::info!("已中止会话 {} 的推理任务", sid);
+            }
+            txs.clear();
+        })
+        .await?;
 
     Ok(())
 }
@@ -380,6 +402,7 @@ mod tests {
             server_api_key: None,
             running_tasks: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             session_event_txs: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            session_save_locks: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         }
     }
 

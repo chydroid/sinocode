@@ -275,7 +275,11 @@ impl DevDataStats {
 
         let total_input: usize = filtered.iter().map(|r| r.input_tokens).sum();
         let total_output: usize = filtered.iter().map(|r| r.output_tokens).sum();
-        let avg_duration = filtered.iter().map(|r| r.duration_ms as f64).sum::<f64>() / total as f64;
+        let avg_duration = if total > 0 {
+            filtered.iter().map(|r| r.duration_ms as f64).sum::<f64>() / total as f64
+        } else {
+            0.0
+        };
 
         let mut by_type = HashMap::new();
         let mut by_model = HashMap::new();

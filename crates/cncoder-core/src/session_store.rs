@@ -236,7 +236,11 @@ impl SessionStore {
     async fn atomic_write(&self, path: &std::path::Path, content: &[u8]) -> CoreResult<()> {
         let tmp_path = path.with_extension("tmp");
         tokio::fs::write(&tmp_path, content).await?;
-        tokio::fs::rename(&tmp_path, path).await?;
+        // rename 失败时清理临时文件，避免残留
+        if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e.into());
+        }
         Ok(())
     }
 

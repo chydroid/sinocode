@@ -138,6 +138,8 @@ pub async fn chat(
                         "SSE 客户端断连，取消推理任务 (session: {})",
                         session_id_clone
                     );
+                    // 修复可能存在的孤立 tool_calls：为缺少 tool_result 的 assistant(tool_calls) 补占位消息
+                    repair_orphan_tool_calls(&mut messages);
                     break;
                 }
                 if iterations >= max_iterations {
@@ -146,6 +148,7 @@ pub async fn chat(
                             message: format!("工具调用循环超过最大迭代次数 ({})", max_iterations),
                         })
                         .await;
+                    repair_orphan_tool_calls(&mut messages);
                     break;
                 }
                 iterations += 1;
@@ -283,6 +286,9 @@ pub async fn chat(
                 .await;
 
             // 保存完整对话历史（包含工具调用循环中的助手消息、工具结果等）
+            // 使用 per-session 互斥锁串行化保存，防止并发 load-save 覆盖
+            let save_lock = state_clone.get_save_lock(&session_id_clone).await;
+            let _save_guard = save_lock.lock().await;
             save_chat_history(
                 &session_store,
                 &session_id_clone,
@@ -368,6 +374,52 @@ pub async fn get_messages(
         .collect();
 
     Ok(Json(messages))
+}
+
+/// 修复孤立的 tool_calls 消息
+///
+/// 当推理被中断（客户端断连或超迭代上限）时，最后一条 assistant 消息可能包含
+/// tool_calls 但尚未补上对应的 tool_result。这会导致下次推理时 API 400 错误。
+/// 本函数遍历消息列表，为缺少 tool_result 的 tool_call 补上占位 failure 消息。
+fn repair_orphan_tool_calls(messages: &mut Vec<cncoder_models::types::ChatMessage>) {
+    use std::collections::HashSet;
+
+    // 收集所有已有 tool_result 对应的 tool_call_id
+    let mut answered_ids: HashSet<String> = HashSet::new();
+    for msg in messages.iter() {
+        if msg.role == "tool" {
+            if let Some(ref id) = msg.tool_call_id {
+                answered_ids.insert(id.clone());
+            }
+        }
+    }
+
+    // 为缺少 tool_result 的 tool_call 补占位消息
+    let mut patches: Vec<(usize, cncoder_models::types::ChatMessage)> = Vec::new();
+    for (i, msg) in messages.iter().enumerate() {
+        if msg.role == "assistant" {
+            if let Some(ref tool_calls) = msg.tool_calls {
+                for tc in tool_calls {
+                    if !answered_ids.contains(&tc.id) {
+                        // 在此 assistant 消息后插入占位 tool_result
+                        patches.push((
+                            i + 1,
+                            cncoder_models::types::ChatMessage::tool_result(
+                                &tc.id,
+                                "{\"error\": \"推理被中断，工具未执行\"}",
+                            ),
+                        ));
+                        answered_ids.insert(tc.id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // 逆序插入，保持索引正确
+    for (pos, patch) in patches.into_iter().rev() {
+        messages.insert(pos, patch);
+    }
 }
 
 /// 保存完整对话历史到会话存储

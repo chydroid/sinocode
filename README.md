@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.58`
+🟡 **Alpha** | 版本 `0.1.59`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮重点修复并发安全与资源泄漏（9 项）：（1）**plan_mode Arc::get_mut 静默失败**——`ToolContext.plan_mode` 改为 `Arc<RwLock<bool>>`，避免引用计数 > 1 时切换 Plan 模式无法同步到执行器；（2）**select! biased**——4 处 `tokio::select!` 添加 `biased` 并前置取消信号，确保取消即时响应；（3）**compact() split point 配对检查**——分割点调整避免 `recent` 段以孤立 `tool` 消息开头导致 API 400 错误；（4）**Server cancel_task 发送终止事件**——cancel 时先发送 `SseEvent::Error` 再 abort，让客户端得知任务被取消；（5）**TUI 退出时 abort 推理任务**——避免后台任务在终端恢复后继续运行；（6）**strip_prefix unwrap panic**——改为 `unwrap_or` 兜底防符号链接场景。详见 [CHANGELOG.md](CHANGELOG.md)。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮重点修复数据完整性与资源安全（11 项）：（1）**GUI checkpoint 读锁跨 await**——4 处操作改为先 clone 再 drop 读锁；（2）**save_chat_history 并发覆盖**——per-session Mutex 串行化保存；（3）**SSE 断连孤立 tool_calls**——break 前补占位 failure 消息；（4）**force_compact 硬截断孤立 tool**——截断后调用 repair 修复配对；（5）**graceful shutdown**——Ctrl+C 时 abort 所有任务并发送 SSE Error；（6）**Tauri 窗口关闭 abort 推理**——避免半写入文件；（7）**.mcp.json 解析失败静默重置**——备份原文件并警告用户；（8）**os_sandbox 32 位溢出**——saturating_mul 防溢出；（9）**grep exit_code 掩盖信号终止**——unwrap_or(-1) 不误判为成功；（10）**dev_data 除零 NaN**——增加 total > 0 检查；（11）**atomic_write 临时文件残留**——rename 失败时清理。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 主要特性
 

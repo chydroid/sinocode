@@ -3157,7 +3157,20 @@ async fn handle_mcp_slash(args: &str, session: &mut ReplSession) {
             // 写入 .mcp.json
             let mcp_path = session.project_dir.join(".mcp.json");
             let mut config: serde_json::Value = match std::fs::read_to_string(&mcp_path) {
-                Ok(content) => serde_json::from_str(&content).unwrap_or(serde_json::json!({})),
+                Ok(content) => {
+                    match serde_json::from_str(&content) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            // 解析失败不静默重置：备份损坏的文件并警告用户
+                            let backup_path = mcp_path.with_extension("json.bak");
+                            let _ = std::fs::write(&backup_path, &content);
+                            println!("[警告] .mcp.json 解析失败: {}", e);
+                            println!("  已将原文件备份至: {}", backup_path.display());
+                            println!("  将以空配置重新开始，原有 MCP 配置已保留在备份文件中");
+                            serde_json::json!({})
+                        }
+                    }
+                }
                 Err(_) => serde_json::json!({}),
             };
             let servers = config
