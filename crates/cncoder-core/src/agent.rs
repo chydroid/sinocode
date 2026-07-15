@@ -1546,6 +1546,15 @@ pub struct AgentLoop {
     mcp_watchdog_handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
+impl Drop for AgentLoop {
+    fn drop(&mut self) {
+        // 取消所有 MCP 健康 watchdog 后台任务，避免任务泄漏和 Arc 引用滞留
+        for handle in self.mcp_watchdog_handles.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
 impl AgentLoop {
     /// 创建新的 Agent Loop 实例
     ///
@@ -1993,6 +2002,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         /// 检查路径是否匹配受保护模式
         fn is_protected(path: &str) -> bool {
+            if path.is_empty() {
+                return false;
+            }
             let normalized = path.replace('\\', "/");
             let lower = normalized.to_lowercase();
             PROTECTED_PATTERNS
@@ -2000,27 +2012,76 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 .any(|p| lower.ends_with(&p.to_lowercase()))
         }
 
+        /// 构建拦截消息
+        fn deny(file: &str) -> String {
+            format!(
+                "配置文件保护：禁止 AI 直接修改受保护的配置文件 '{}'。\
+                 如需修改，请手动编辑或通过 /mcp 等专用命令操作。",
+                file
+            )
+        }
+
         match tool_name {
-            "write" | "edit" | "multi_edit" => {
-                // 提取 file_path 参数
+            // 工具使用 file_path 参数
+            "write_file" | "edit_file" | "delete_file" => {
                 let file_path = args
                     .get("file_path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-
                 if is_protected(file_path) {
-                    return Some(format!(
-                        "配置文件保护：禁止 AI 直接修改受保护的配置文件 '{}'。\
-                         如需修改，请手动编辑或通过 /mcp 等专用命令操作。",
-                        file_path
-                    ));
+                    return Some(deny(file_path));
                 }
-
-                // multi_edit 的 edits 数组中每个条目也有 file_path（同上，已检查）
                 None
             }
-            "bash" => {
-                // 检查 bash 命令是否涉及受保护文件（重定向、sed、echo 等）
+            // 工具使用 file 参数
+            "multi_edit" | "insert_at_line" | "replace_lines" | "syntax_aware_edit" => {
+                let file = args
+                    .get("file")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if is_protected(file) {
+                    return Some(deny(file));
+                }
+                None
+            }
+            // apply_patch: operations[].file_path
+            "apply_patch" => {
+                if let Some(ops) = args.get("operations").and_then(|v| v.as_array()) {
+                    for op in ops {
+                        let fp = op.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+                        if is_protected(fp) {
+                            return Some(deny(fp));
+                        }
+                    }
+                }
+                None
+            }
+            // hash_edit: edits[].file_path
+            "hash_edit" => {
+                if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+                    for op in edits {
+                        let fp = op.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+                        if is_protected(fp) {
+                            return Some(deny(fp));
+                        }
+                    }
+                }
+                None
+            }
+            // move_file / copy_file: source 和 destination 都检查
+            "move_file" | "copy_file" => {
+                let source = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
+                let dest = args.get("destination").and_then(|v| v.as_str()).unwrap_or("");
+                if is_protected(source) {
+                    return Some(deny(source));
+                }
+                if is_protected(dest) {
+                    return Some(deny(dest));
+                }
+                None
+            }
+            // run_command / bash: 检查命令是否修改受保护文件
+            "run_command" | "bash" | "shell" | "exec" => {
                 let command = args
                     .get("command")
                     .and_then(|v| v.as_str())
@@ -2030,26 +2091,50 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     return None;
                 }
 
-                // 检查命令中是否引用了受保护文件
+                let cmd_lower = command.to_lowercase();
                 for pattern in PROTECTED_PATTERNS {
-                    if command.to_lowercase().contains(&pattern.to_lowercase()) {
-                        // 排除只读操作（cat、ls、type、head、tail 等纯查看命令）
-                        let cmd_trimmed = command.trim().to_lowercase();
-                        let is_read_only = cmd_trimmed.starts_with("cat ")
-                            || cmd_trimmed.starts_with("ls ")
-                            || cmd_trimmed.starts_with("type ")
-                            || cmd_trimmed.starts_with("head ")
-                            || cmd_trimmed.starts_with("tail ")
-                            || cmd_trimmed.starts_with("get-content ")
-                            || cmd_trimmed.starts_with("show-content ");
+                    if !cmd_lower.contains(&pattern.to_lowercase()) {
+                        continue;
+                    }
+                    // 命令引用了受保护文件，检查是否为只读操作
+                    // 存在重定向或命令链操作符时，不视为只读
+                    let has_write_operator = cmd_lower.contains(">")
+                        || cmd_lower.contains(">>")
+                        || cmd_lower.contains("tee ")
+                        || cmd_lower.contains("sed -i")
+                        || cmd_lower.contains("set-content")
+                        || cmd_lower.contains("out-file")
+                        || cmd_lower.contains("add-content")
+                        || cmd_lower.contains("cp ")
+                        || cmd_lower.contains("copy ")
+                        || cmd_lower.contains("mv ")
+                        || cmd_lower.contains("move ")
+                        || cmd_lower.contains("rm ")
+                        || cmd_lower.contains("del ")
+                        || cmd_lower.contains("remove-item");
 
-                        if !is_read_only {
-                            return Some(format!(
-                                "配置文件保护：禁止 AI 通过 bash 修改受保护的配置文件 '{}'。\
-                                 如需修改，请手动编辑或通过专用命令操作。",
-                                pattern
-                            ));
-                        }
+                    // 存在命令链操作符时，不能简单以 starts_with 判定只读
+                    let has_chain_operator = cmd_lower.contains(";")
+                        || cmd_lower.contains("&&")
+                        || cmd_lower.contains("||")
+                        || cmd_lower.contains("|");
+
+                    if has_write_operator || has_chain_operator {
+                        return Some(deny(pattern));
+                    }
+
+                    // 无写入操作符和命令链时，检查是否为纯只读命令
+                    let cmd_trimmed = command.trim().to_lowercase();
+                    let is_read_only = cmd_trimmed.starts_with("cat ")
+                        || cmd_trimmed.starts_with("ls ")
+                        || cmd_trimmed.starts_with("type ")
+                        || cmd_trimmed.starts_with("head ")
+                        || cmd_trimmed.starts_with("tail ")
+                        || cmd_trimmed.starts_with("get-content ")
+                        || cmd_trimmed.starts_with("show-content ");
+
+                    if !is_read_only {
+                        return Some(deny(pattern));
                     }
                 }
                 None
@@ -2669,6 +2754,22 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     }
                 };
 
+                // PreToolUse hook 检查
+                if !self.check_pre_tool_use(tool_name, &args).await {
+                    self.messages.push(ChatMessage::tool_result(
+                        &tc.id,
+                        "工具调用被 PreToolUse Hook 拒绝",
+                    ));
+                    continue;
+                }
+
+                // 内置配置文件保护检查
+                if let Some(reason) = self.check_config_protection(tool_name, &args) {
+                    warn!("{}", reason);
+                    self.messages.push(ChatMessage::tool_result(&tc.id, &reason));
+                    continue;
+                }
+
                 // 执行工具
                 let result = self.executor.execute(tool_name, &args).await;
                 match result {
@@ -2698,6 +2799,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             &tc.id,
                             err_content.clone(),
                         ));
+
+                        // 触发 PostToolUseFailure hooks（自愈逻辑）
+                        self.run_post_tool_use_failure(tool_name, &args, &err_content).await;
 
                         // 追加工具结果日志（错误）
                         self.log_entry(LogEntry::ToolResult {
@@ -3696,7 +3800,31 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         });
 
         // ── 主循环 ──
+        let run_start = std::time::Instant::now();
         loop {
+            // agent_timeout_secs 总超时检查（保护整个 run 循环）
+            let elapsed_secs = run_start.elapsed().as_secs();
+            if elapsed_secs >= self.config.agent_timeout_secs {
+                warn!(
+                    "Agent run 运行时间 {}s 超过总超时 {}s，终止推理循环",
+                    elapsed_secs, self.config.agent_timeout_secs
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(format!(
+                        "运行超时（{}s / {}s），推理已停止",
+                        elapsed_secs, self.config.agent_timeout_secs
+                    )))
+                    .await;
+                return Ok((
+                    AgentOutput::Error(format!(
+                        "Agent 运行超时（{}s / {}s），已停止。",
+                        elapsed_secs, self.config.agent_timeout_secs
+                    )),
+                    std::mem::take(&mut self.messages),
+                ));
+            }
+
             match self.state.state {
                 AgentState::BuildingPrompt => {
                     self.emit_state_change(AgentState::BuildingPrompt);
@@ -3804,7 +3932,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             output: output.clone(),
                         })
                         .await;
-                    return Ok((output, self.messages));
+                    return Ok((output, std::mem::take(&mut self.messages)));
                 }
 
                 AgentState::Error => {
@@ -3830,7 +3958,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         .event_tx
                         .send(AgentStreamEvent::Error(err_msg.clone()))
                         .await;
-                    return Ok((AgentOutput::Error(err_msg), self.messages));
+                    return Ok((AgentOutput::Error(err_msg), std::mem::take(&mut self.messages)));
                 }
 
                 AgentState::Idle => {

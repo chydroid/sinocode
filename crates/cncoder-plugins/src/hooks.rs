@@ -321,6 +321,7 @@ impl HookManager {
         match name {
             "PreToolUse" => Some(HookEvent::PreToolUse),
             "PostToolUse" => Some(HookEvent::PostToolUse),
+            "PostToolUseFailure" => Some(HookEvent::PostToolUseFailure),
             "UserPromptSubmit" => Some(HookEvent::UserPromptSubmit),
             "Stop" => Some(HookEvent::Stop),
             "SessionStart" => Some(HookEvent::SessionStart),

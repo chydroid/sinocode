@@ -4,6 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.65] - 2026-07-15
+
+### Fixed — 全面 Bug 检查与修复（8 项：1 严重 + 3 高 + 3 中 + 1 低）
+
+- **BUG-10（严重）: 配置文件保护工具名/参数名完全不匹配**（`crates/cncoder-core/src/agent.rs`）：`check_config_protection` 使用 `"write"`/`"edit"`/`"bash"` 等错误工具名，与实际工具名 `"write_file"`/`"edit_file"`/`"run_command"` 不匹配；`multi_edit` 参数名 `"file_path"` 与实际 `"file"` 不匹配，导致保护机制完全失效。重写为覆盖所有文件修改工具（write_file/edit_file/delete_file/multi_edit/insert_at_line/replace_lines/syntax_aware_edit/apply_patch/hash_edit/move_file/copy_file/run_command），使用正确的工具名和参数名，并新增命令链写入操作符检测（`>`/`>>`/`tee`/`Set-Content`/`Out-File`）。
+- **BUG-11（高）: PostToolUseFailure 事件未注册**（`crates/cncoder-plugins/src/hooks.rs`）：`parse_event_name` 缺少 `"PostToolUseFailure"` 映射，导致配置文件中的 PostToolUseFailure hooks 被静默忽略。修复为在 match 中添加映射。
+- **BUG-12（高）: AgentLoop 无 Drop 实现，watchdog 任务泄漏**（`crates/cncoder-core/src/agent.rs`）：`mcp_watchdog_handles` 在 AgentLoop drop 时不会 abort，watchdog 任务永久运行导致任务泄漏和 Arc 引用滞留。修复为添加 `impl Drop for AgentLoop`，在析构时 abort 所有 watchdog 任务。
+- **BUG-13（高）: watchdog 持锁执行 health_check 含 sleep，阻塞 executor 10+ 秒**（`crates/cncoder-tools/src/mcp.rs`）：watchdog 在持锁状态下执行 `health_check()`（含 stop/start/sleep），阻塞 executor。修复为两阶段锁策略：先短暂持锁做 `is_alive()` 轻量检查，仅需要重连时才长时间持锁执行 `health_check()`。
+- **BUG-14（中）: run_single 工具执行路径缺少 hook 检查**（`crates/cncoder-core/src/agent.rs`）：`run_single` 缺少 `check_pre_tool_use`、`check_config_protection`、`run_post_tool_use_failure` 检查，与 `step_execute` 行为不一致。修复为在工具执行前添加这三个检查。
+- **BUG-15（中）: run 方法主循环缺少 agent_timeout_secs 墙钟超时**（`crates/cncoder-core/src/agent.rs`）：`run` 主循环无整体超时保护，可能无限运行。修复为在循环顶部添加 `run_start.elapsed()` 检查，超时返回 `AgentOutput::Error`。
+- **BUG-16（中）: GUI list_tools 无超时，MCP 服务器无响应时无限阻塞**（`gui/src-tauri/src/lib.rs`）：`get_mcp_server_status` 中 `list_tools().await` 无超时保护。修复为添加 `tokio::time::timeout(Duration::from_secs(15), ...)` 包装，超时后 `mark_unhealthy()`。
+- **BUG-17（低）: HTTP 客户端 mark_unhealthy 状态被 watchdog 误导日志覆盖**（`crates/cncoder-tools/src/mcp.rs`）：watchdog 在 `!needs_reconnect` 分支打"服务器已恢复"日志但 `healthy` 字段未更新，对 HTTP 客户端（is_alive 总是返回 true）有误导。新增 `try_recover_health()` 方法区分客户端类型：stdio 客户端进程存活即可恢复 healthy=true，HTTP 客户端保持原状避免覆盖外部 mark_unhealthy 结果。
+
+### Fixed — 编译错误
+
+- **E0509: cannot move out of type with Drop trait**（`crates/cncoder-core/src/agent.rs`）：添加 `impl Drop for AgentLoop` 后，3 处 `return Ok((..., self.messages))` 不能 move out `self.messages`。修复为改用 `std::mem::take(&mut self.messages)`，避免无谓 clone 同时满足 Drop 语义。
+
 ## [0.1.64] - 2026-07-15
 
 ### Added — MiMo-Code 第二轮差距提升（4 项：2 高 + 2 中）

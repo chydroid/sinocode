@@ -1306,7 +1306,7 @@ impl McpClient {
     /// 健康检查：检查服务器存活状态，对已死亡的 stdio 服务器尝试指数退避重连
     ///
     /// 返回 true 表示服务器可用（存活或重启成功），false 表示不可用。
-    /// 重连采用指数退避策略：最多 3 次重试，延迟分别为 1s、2s、4s。
+    /// 重连采用指数退避策略：最多 3 次重试，延迟分别为 0s（首次立即重试）、1s、2s。
     /// 成功后 `self.healthy` 置为 true，失败后置为 false。
     pub async fn health_check(&mut self) -> bool {
         if self.is_alive() {
@@ -1325,7 +1325,7 @@ impl McpClient {
             tracing::warn!("清理旧 MCP 会话失败（可忽略）: {}", e);
         }
 
-        // 指数退避重连：3 次重试，延迟 1s → 2s → 4s
+        // 指数退避重连：3 次重试，延迟 0s（首次）→ 1s → 2s
         let max_retries = 3u32;
         for attempt in 1..=max_retries {
             if attempt > 1 {
@@ -1391,6 +1391,23 @@ impl McpClient {
     /// 供外部组件（如调用超时、协议错误时）主动标记，避免反复尝试已知不可用的服务器。
     pub fn mark_unhealthy(&mut self) {
         self.healthy = false;
+    }
+
+    /// 尝试基于进程存活状态恢复健康标志
+    ///
+    /// 仅供 watchdog 在 `is_alive()` 已返回 true 的路径上调用：
+    /// - stdio 客户端：进程存活即可信，设置 `healthy = true` 并返回 true。
+    /// - HTTP 客户端：`is_alive()` 总是返回 true，但无法据此判定实际可用性，
+    ///   因此不修改 `healthy` 字段，返回 false（保持外部 mark_unhealthy 的结果，
+    ///   等待实际工具调用验证后再由调用方设置）。
+    pub fn try_recover_health(&mut self) -> bool {
+        match &self.inner {
+            McpClientInner::Stdio(_) => {
+                self.healthy = true;
+                true
+            }
+            McpClientInner::Http(_) => false,
+        }
     }
 
     /// 列出可用工具
@@ -1536,8 +1553,8 @@ pub fn spawn_mcp_health_watchdog(
                     break;
                 }
                 _ = ticker.tick() => {
-                    // 锁定客户端执行健康检查，检查完成后立即释放锁
-                    let healthy = {
+                    // 第一步：短暂持锁，仅做轻量 is_alive 检查
+                    let needs_reconnect = {
                         let mut guard = match client.try_lock() {
                             Ok(g) => g,
                             Err(_) => {
@@ -1547,12 +1564,63 @@ pub fn spawn_mcp_health_watchdog(
                                 continue;
                             }
                         };
+                        !guard.is_alive()
+                    };
+
+                    if !needs_reconnect {
+                        // 进程存活。对 stdio 客户端，is_alive() 是真实进程检查，
+                        // 可信任 → 恢复 healthy=true。
+                        // 对 HTTP 客户端，is_alive() 总是返回 true（无状态连接），
+                        // 不能据此判定实际可用性 → 不修改 healthy 字段，
+                        // 避免覆盖外部组件（如 GUI 超时检查）主动 mark_unhealthy 的结果。
+                        let mut guard = match client.try_lock() {
+                            Ok(g) => g,
+                            Err(_) => continue,
+                        };
+                        // 仅当进程存活但被标记为不健康时，对 stdio 客户端恢复 healthy。
+                        // 通过尝试 trigger_recover_health 区分：stdio 客户端可恢复，
+                        // HTTP 客户端保持原状（healthy 字段不变）。
+                        if !guard.is_healthy() {
+                            if guard.try_recover_health() {
+                                tracing::info!(
+                                    "MCP 健康 watchdog：stdio 服务器进程存活，恢复 healthy=true"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    "MCP 健康 watchdog：HTTP 服务器仍标记为不健康（等待实际调用验证）"
+                                );
+                            }
+                        }
+                        drop(guard);
+                        continue;
+                    }
+
+                    // 第二步：需要重连，执行完整的 health_check（含指数退避）
+                    // 此时锁会被 health_check 内部的 stop/start 占用较长时间，
+                    // 但这是必要的：重连期间必须独占客户端
+                    tracing::warn!(
+                        "MCP 健康 watchdog：检测到服务器已死，开始重连"
+                    );
+                    let healthy = {
+                        let mut guard = match client.try_lock() {
+                            Ok(g) => g,
+                            Err(_) => {
+                                tracing::trace!(
+                                    "MCP 客户端正忙，重连推迟到下次检查"
+                                );
+                                continue;
+                            }
+                        };
                         guard.health_check().await
                     };
 
                     if !healthy {
                         tracing::warn!(
-                            "MCP 健康 watchdog：服务器标记为不健康，下次检查将尝试重连"
+                            "MCP 健康 watchdog：重连失败，服务器标记为不健康"
+                        );
+                    } else {
+                        tracing::info!(
+                            "MCP 健康 watchdog：重连成功"
                         );
                     }
                 }

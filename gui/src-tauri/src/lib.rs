@@ -6031,8 +6031,14 @@ async fn get_mcp_server_status(
         }
 
         let start = std::time::Instant::now();
-        match client.list_tools().await {
-            Ok(tools) => {
+        // 添加 15 秒超时，避免 MCP 服务器无响应时无限阻塞
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client.list_tools(),
+        )
+        .await
+        {
+            Ok(Ok(tools)) => {
                 let latency_ms = start.elapsed().as_millis() as u64;
                 statuses.push(McpServerStatus {
                     name,
@@ -6043,8 +6049,20 @@ async fn get_mcp_server_status(
                     healthy: true,
                 });
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!("MCP 服务器 '{}' 健康检查失败: {}", name, e);
+                client.mark_unhealthy();
+                statuses.push(McpServerStatus {
+                    name,
+                    connected: false,
+                    tool_count: 0,
+                    transport,
+                    latency_ms: None,
+                    healthy: false,
+                });
+            }
+            Err(_) => {
+                tracing::warn!("MCP 服务器 '{}' list_tools 超时（15s）", name);
                 client.mark_unhealthy();
                 statuses.push(McpServerStatus {
                     name,
