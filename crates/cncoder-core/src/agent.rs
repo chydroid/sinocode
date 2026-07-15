@@ -40,6 +40,7 @@ use crate::config::OutputStyle;
 use crate::context::{ContextManager, TokenBudget};
 use crate::convert::{mcp_tool_to_definition, tool_to_definition};
 use crate::error::{CoreError, CoreResult};
+use crate::goal_evaluator::{EvaluationEvidence, GoalEvaluator};
 use crate::memory::MemoryManager;
 use crate::prompt_cache::PromptCache;
 use crate::session_log::{LogEntry, SessionLog, ToolCallSnapshot};
@@ -1013,6 +1014,14 @@ pub struct AgentLoopConfig {
     /// 扩展思考配置（控制模型的深度思考能力）
     #[serde(default)]
     pub extended_thinking: ExtendedThinkingConfig,
+
+    /// Goal Gate 的 LLM Judge 模型名称（可选）
+    ///
+    /// 配置后，当 `goal_gate_check` 的启发式规则无法明确判定（返回 NeedsMoreWork）
+    /// 时，会调用此模型做独立 judge 评估。None 时仅使用启发式规则。
+    /// 借鉴 MiMo-Code 的 goalGate() 独立 judge 模型评审机制。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_judge_model: Option<String>,
 }
 
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
@@ -1044,6 +1053,7 @@ impl Default for AgentLoopConfig {
             auto_fix_after_edit: false,
             extended_thinking: ExtendedThinkingConfig::default(),
             show_international_models: false,
+            goal_judge_model: None,
         }
     }
 }
@@ -1227,6 +1237,7 @@ fn build_autonomous_loop_reminder(iteration: usize, max_iterations: usize) -> St
     format!(
         "<system-reminder>\n\
          你正处于自主任务循环的第 {current}/{max} 轮迭代。请继续你的工作循环：\n\
+         上方的工具结果是自主循环中的真实历史记录，请处理它们并继续到下一次迭代。\n\
          响应下方的工具结果并推进到下一步。如果任务尚未完成，不要停止——\n\
          继续执行下一个具体步骤，直到任务规格被真正满足。\n\
          </system-reminder>",
@@ -1491,6 +1502,12 @@ pub struct AgentLoop {
     /// 避免在 `approval_rx.recv().await` 上无限阻塞导致无法响应取消请求。
     /// CancellationToken 内部使用 Arc，clone 共享同一取消状态。
     cancellation_token: tokio_util::sync::CancellationToken,
+
+    /// Goal Gate 的 LLM Judge 评估器（可选）
+    ///
+    /// 当 `AgentLoopConfig.goal_judge_model` 配置时创建。在 `goal_gate_check`
+    /// 中，启发式规则返回 NeedsMoreWork 时，调用此评估器做独立 judge 评估。
+    goal_evaluator: Option<GoalEvaluator>,
 }
 
 impl AgentLoop {
@@ -1548,6 +1565,14 @@ impl AgentLoop {
         info!("Agent Loop 初始化完成，配置: {:?}", config);
 
         let extended_thinking = config.extended_thinking.clone();
+
+        // 若配置了 goal_judge_model，创建 Goal Gate 的 LLM Judge 评估器
+        let goal_evaluator = if let Some(ref judge_model) = config.goal_judge_model {
+            info!("已启用 Goal Gate LLM Judge（模型: {}）", judge_model);
+            Some(GoalEvaluator::new())
+        } else {
+            None
+        };
 
         Self {
             state: AgentLoopState {
@@ -1621,6 +1646,7 @@ impl AgentLoop {
             persistent_memory: None,
             memory_checkpoint: None,
             cancellation_token: tokio_util::sync::CancellationToken::new(),
+            goal_evaluator,
         }
     }
 
@@ -5585,10 +5611,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         true
     }
 
-    /// Goal Gate 检查（轻量级启发式版本）
+    /// Goal Gate 检查（启发式 + LLM Judge 二级评估）
     ///
-    /// 对标 MiMo-Code 的 goalGate() 机制（packages/opencode/src/session/goal.ts），
-    /// 但使用启发式规则而非调用独立 judge 模型评审。
+    /// 对标 MiMo-Code 的 goalGate() 机制（packages/opencode/src/session/goal.ts）。
+    ///
+    /// 先用轻量级启发式规则判定：
+    /// - 强完成信号 / 放弃信号 / 反应次数超限 → 直接返回（明确判定）
+    /// - 启发式无法明确判定（返回 NeedsMoreWork）时，若配置了 `goal_judge_model`，
+    ///   则调用 `GoalEvaluator` 做独立 LLM judge 评估：
+    ///     - judge 返回 `all_satisfied=true` → 允许停止（Completed）
+    ///     - judge 返回 `all_satisfied=false` → 注入 judge 的 `summary` 作为续写提示
+    ///
+    ///   LLM 调用失败或响应解析失败时降级为启发式结果。
+    async fn goal_gate_check(&mut self, content: &str) -> GoalGateVerdict {
+        let verdict = self.goal_gate_heuristic_check(content).await;
+        match verdict {
+            GoalGateVerdict::NeedsMoreWork(ref hint) if self.goal_evaluator.is_some() => {
+                self.goal_gate_judge(content, hint).await
+            }
+            _ => verdict,
+        }
+    }
+
+    /// Goal Gate 启发式检查（轻量级规则版本）
     ///
     /// 在 StepClassification::Final 时触发，检查模型声称的"任务完成"
     /// 是否真正满足用户请求。如果判定未完成，注入合成 user message
@@ -5603,7 +5648,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 6. 内容主要是问题/请求更多上下文 → NeedsMoreWork
     /// 7. 用户请求需要工具操作但模型从未调用工具 → NeedsMoreWork
     /// 8. 默认 → Completed
-    async fn goal_gate_check(&mut self, content: &str) -> GoalGateVerdict {
+    async fn goal_gate_heuristic_check(&mut self, content: &str) -> GoalGateVerdict {
         // 1. 反应次数超限 → 强制停止
         if self.state.goal_gate_react_count >= MAX_GOAL_REACT {
             warn!(
@@ -5698,6 +5743,99 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 8. 默认 → Completed
         GoalGateVerdict::Completed
+    }
+
+    /// Goal Gate LLM Judge 评估
+    ///
+    /// 当启发式规则返回 NeedsMoreWork 时，调用独立 LLM judge 评估任务是否真正完成。
+    /// - judge 返回 `all_satisfied=true` → Completed（允许停止）
+    /// - judge 返回 `all_satisfied=false` → NeedsMoreWork（注入 judge summary 作为续写提示）
+    ///
+    /// LLM 调用或响应解析失败时降级为启发式结果（NeedsMoreWork + 原始 hint），
+    /// 保证不会因 judge 故障而阻塞 Agent Loop。
+    async fn goal_gate_judge(
+        &mut self,
+        content: &str,
+        heuristic_hint: &str,
+    ) -> GoalGateVerdict {
+        let user_request = self.find_original_user_request().unwrap_or_default();
+        let evidence = self.build_goal_evidence(content);
+
+        let prompt = self
+            .goal_evaluator
+            .as_ref()
+            .expect("goal_evaluator 在调用前已检查为 Some")
+            .build_gate_judge_prompt(&user_request, content, &evidence);
+
+        let model = self
+            .config
+            .goal_judge_model
+            .as_deref()
+            .unwrap_or_else(|| self.provider.default_model());
+        let request = ChatRequest::new(model, vec![ChatMessage::user(prompt)]);
+
+        debug!("Goal Gate Judge 调用模型: {}", model);
+        match self.provider.chat(request).await {
+            Ok(response) => {
+                let judge_text = response
+                    .choices
+                    .into_iter()
+                    .next()
+                    .map(|c| c.message.content.as_text())
+                    .unwrap_or_default();
+
+                match GoalEvaluator::parse_judge_response(&judge_text) {
+                    Some(judged) => {
+                        if judged.all_satisfied {
+                            info!(
+                                "Goal Gate Judge 判定任务已完成 (confidence={:.2}): {}",
+                                judged.confidence, judged.summary
+                            );
+                            GoalGateVerdict::Completed
+                        } else {
+                            let reason = if judged.summary.trim().is_empty() {
+                                heuristic_hint.to_string()
+                            } else {
+                                format!("Goal Judge: {}", judged.summary)
+                            };
+                            info!(
+                                "Goal Gate Judge 判定任务未完成 (confidence={:.2}): {}",
+                                judged.confidence, reason
+                            );
+                            GoalGateVerdict::NeedsMoreWork(reason)
+                        }
+                    }
+                    None => {
+                        warn!("Goal Gate Judge 响应解析失败，降级为启发式结果");
+                        GoalGateVerdict::NeedsMoreWork(heuristic_hint.to_string())
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Goal Gate Judge LLM 调用失败: {}，降级为启发式结果", e);
+                GoalGateVerdict::NeedsMoreWork(heuristic_hint.to_string())
+            }
+        }
+    }
+
+    /// 从当前 Agent 状态构建 Goal 评估证据
+    ///
+    /// 收集最近工具结果、迭代输出等信息，供 LLM Judge 评估使用。
+    fn build_goal_evidence(&self, assistant_response: &str) -> EvaluationEvidence {
+        let mut evidence = EvaluationEvidence {
+            last_iteration_output: Some(assistant_response.to_string()),
+            ..Default::default()
+        };
+
+        // 提取最近的工具结果
+        for msg in self.messages.iter().rev() {
+            if msg.role == "tool" {
+                evidence.last_tool_result = Some(msg.content.as_text());
+                break;
+            }
+        }
+
+        evidence
     }
 
     /// 查找原始用户请求（首个非系统 user message）

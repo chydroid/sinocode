@@ -6107,20 +6107,20 @@ async fn install_mcp_skill(
 /// 当前版本仅支持动态安装的 MCP 服务器；持久化配置将在后续版本支持。
 #[tauri::command]
 async fn reload_mcp_servers(state: tauri::State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
-    // 短暂持锁：收集名称 + drain 所有 client 的 Arc 副本后立即释放全局锁
-    let (count, server_names, client_arcs) = {
+    // 短暂持锁：drain 所有 client 的 Arc 副本后立即释放全局锁
+    let (count, client_arcs) = {
         let mut clients = state.mcp_clients.lock().await;
         let count = clients.len();
-        // 收集所有服务器名称，用于取消注册工具（用 try_lock 读取，失败则跳过）
-        let server_names: Vec<String> = clients
-            .iter()
-            .filter_map(|c| c.try_lock().ok().map(|g| g.server_name().to_string()))
-            .collect();
-        // drain 所有 Arc 副本（清空 Vec）
         let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = clients.drain(..).collect();
-        (count, server_names, client_arcs)
+        (count, client_arcs)
     };
-    // 全局锁已释放，逐个 lock 调用 stop（不阻塞其他 MCP 操作）
+    // 全局锁已释放，逐个 lock 获取名称并调用 stop（不阻塞其他 MCP 操作）
+
+    let mut server_names: Vec<String> = Vec::with_capacity(count);
+    for client_arc in &client_arcs {
+        let client = client_arc.lock().await;
+        server_names.push(client.server_name().to_string());
+    }
 
     for client_arc in client_arcs {
         let mut client = client_arc.lock().await;
@@ -6160,10 +6160,10 @@ async fn uninstall_mcp_server(
         let mut found: Option<cncoder_tools::mcp::SharedMcpClient> = None;
         let mut i = 0;
         while i < clients.len() {
-            // 用 try_lock 读取 server_name（不阻塞）
-            let name_match = match clients[i].try_lock() {
-                Ok(guard) => guard.server_name() == name,
-                Err(_) => false,
+            // 用 .lock().await 读取 server_name（阻塞式，确保不跳过忙碌的服务器）
+            let name_match = {
+                let guard = clients[i].lock().await;
+                guard.server_name() == name
             };
             if name_match {
                 found = Some(clients.remove(i));

@@ -384,35 +384,71 @@ pub async fn get_messages(
 fn repair_orphan_tool_calls(messages: &mut Vec<cncoder_models::types::ChatMessage>) {
     use std::collections::HashSet;
 
-    // 收集所有已有 tool_result 对应的 tool_call_id
-    let mut answered_ids: HashSet<String> = HashSet::new();
-    for msg in messages.iter() {
-        if msg.role == "tool" {
-            if let Some(ref id) = msg.tool_call_id {
-                answered_ids.insert(id.clone());
+    // 使用"活跃集合"模式（与 agent.rs repair_unpaired_tool_calls 一致）：
+    // 只有紧跟在 assistant(tool_calls) 之后、且中间未被其他消息隔断的 tool_result
+    // 才被视为有效配对。遇到非 tool 消息时清空活跃集合，防止 tool_call_id
+    // 复用时累积 HashSet 错误地认为已配对。
+    let mut active_tool_call_ids: HashSet<String> = HashSet::new();
+    let mut patches: Vec<(usize, cncoder_models::types::ChatMessage)> = Vec::new();
+
+    for (i, msg) in messages.iter().enumerate() {
+        match msg.role.as_str() {
+            "assistant" => {
+                // 在新的 assistant(tool_calls) 开启前，如果活跃集合非空，
+                // 说明上一组 tool_calls 有部分未响应，补占位消息
+                if !active_tool_call_ids.is_empty() {
+                    for id in active_tool_call_ids.drain() {
+                        patches.push((
+                            i,
+                            cncoder_models::types::ChatMessage::tool_result(
+                                &id,
+                                "{\"error\": \"推理被中断，工具未执行\"}",
+                            ),
+                        ));
+                    }
+                }
+                if let Some(ref tool_calls) = msg.tool_calls {
+                    if !tool_calls.is_empty() {
+                        active_tool_call_ids.clear();
+                        for tc in tool_calls {
+                            active_tool_call_ids.insert(tc.id.clone());
+                        }
+                    }
+                }
+            }
+            "tool" => {
+                let tc_id = msg.tool_call_id.as_deref().unwrap_or("");
+                active_tool_call_ids.remove(tc_id);
+            }
+            _ => {
+                // user/system 等消息：如果活跃集合非空，补占位消息
+                if !active_tool_call_ids.is_empty() {
+                    for id in active_tool_call_ids.drain() {
+                        patches.push((
+                            i,
+                            cncoder_models::types::ChatMessage::tool_result(
+                                &id,
+                                "{\"error\": \"推理被中断，工具未执行\"}",
+                            ),
+                        ));
+                    }
+                }
+                active_tool_call_ids.clear();
             }
         }
     }
 
-    // 为缺少 tool_result 的 tool_call 补占位消息
-    let mut patches: Vec<(usize, cncoder_models::types::ChatMessage)> = Vec::new();
-    for (i, msg) in messages.iter().enumerate() {
-        if msg.role == "assistant" {
-            if let Some(ref tool_calls) = msg.tool_calls {
-                for tc in tool_calls {
-                    if !answered_ids.contains(&tc.id) {
-                        // 在此 assistant 消息后插入占位 tool_result
-                        patches.push((
-                            i + 1,
-                            cncoder_models::types::ChatMessage::tool_result(
-                                &tc.id,
-                                "{\"error\": \"推理被中断，工具未执行\"}",
-                            ),
-                        ));
-                        answered_ids.insert(tc.id.clone());
-                    }
-                }
-            }
+    // 循环结束后，如果活跃集合仍非空（末尾的 tool_calls 未响应），补占位
+    if !active_tool_call_ids.is_empty() {
+        let pos = messages.len();
+        for id in active_tool_call_ids.drain() {
+            patches.push((
+                pos,
+                cncoder_models::types::ChatMessage::tool_result(
+                    &id,
+                    "{\"error\": \"推理被中断，工具未执行\"}",
+                ),
+            ));
         }
     }
 

@@ -2449,6 +2449,73 @@ fn has_ripgrep() -> bool {
 // 内置工具执行函数
 // =============================================================================
 
+/// Section-aware 预算读取（借鉴 MiMo-Code 的 budgeted-read.ts）
+///
+/// 对于 Markdown 文件，按章节（## header）逐步填充 token 预算：
+/// 1. 先提取所有 section header 形成结构骨架
+/// 2. 如果骨架本身已超预算，只返回骨架
+/// 3. 否则从第一个 section 开始逐个填充，直到预算耗尽
+/// 4. 追加 hint 告知 agent 使用 offset 读取剩余内容
+fn read_budgeted_section_aware(content: &str, budget_bytes: usize) -> String {
+    // 解析 markdown sections（以 # 开头的行视为 header）
+    let lines: Vec<&str> = content.lines().collect();
+    let mut sections: Vec<(usize, &str)> = Vec::new(); // (start_line, header_text)
+    for (i, line) in lines.iter().enumerate() {
+        if line.starts_with('#') {
+            sections.push((i, line));
+        }
+    }
+
+    // 构建结构骨架
+    let skeleton: String = sections
+        .iter()
+        .map(|(_, header)| *header)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // 如果骨架本身已超预算的 60%，只返回骨架 + hint
+    if skeleton.len() > budget_bytes * 6 / 10 {
+        return format!(
+            "{}\n\n[文件结构骨架（共 {} 个 section），文件过大仅显示 header。\
+             使用 read_file 的 offset 参数按行读取具体章节内容]",
+            skeleton,
+            sections.len()
+        );
+    }
+
+    // 从第一个 section 开始填充，直到预算耗尽
+    let mut result = String::with_capacity(budget_bytes);
+    result.push_str("# 文件结构\n");
+    result.push_str(&skeleton);
+    result.push_str("\n\n# 文件内容（按预算截断）\n");
+
+    let header_positions: Vec<usize> = sections.iter().map(|(i, _)| *i).collect();
+    for (idx, &(start, _)) in sections.iter().enumerate() {
+        let end = if idx + 1 < sections.len() {
+            header_positions[idx + 1]
+        } else {
+            lines.len()
+        };
+
+        for line in &lines[start..end] {
+            if result.len() + line.len() + 1 > budget_bytes {
+                // 预算耗尽，追加 hint
+                result.push_str(&format!(
+                    "\n\n[预算已用完，剩余 {} 个 section 未显示。\
+                     使用 read_file 的 offset={} 参数读取后续内容]",
+                    sections.len() - idx,
+                    end
+                ));
+                return result;
+            }
+            result.push_str(line);
+            result.push('\n');
+        }
+    }
+
+    result
+}
+
 /// 执行 read_file：读取文件内容
 ///
 /// 参数: file_path (必须), offset (可选), limit (可选)
@@ -2477,11 +2544,22 @@ async fn execute_read_file(
     })?;
 
     // 先截断到最大大小，避免大文件格式化行号时内存爆炸
+    // 对于 Markdown 文件，使用 section-aware 截断（保留结构骨架 + 按章节填充预算）
     let (content, was_truncated) = if context.max_file_read_size > 0
         && content.len() > context.max_file_read_size
     {
-        let truncated = safe_truncate(&content, context.max_file_read_size);
-        (truncated.to_string(), true)
+        // Markdown 文件使用 section-aware 读取
+        let is_markdown = full_path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+            .unwrap_or(false);
+        if is_markdown {
+            let truncated = read_budgeted_section_aware(&content, context.max_file_read_size);
+            (truncated, true)
+        } else {
+            let truncated = safe_truncate(&content, context.max_file_read_size);
+            (truncated.to_string(), true)
+        }
     } else {
         (content, false)
     };
@@ -2539,9 +2617,12 @@ async fn execute_read_file(
         }
     };
 
-    // 如果之前截断过，追加截断提示
+    // 如果之前截断过，追加截断提示和 offset 读取提示
     let result_content = if was_truncated {
-        format!("{}\n\n[文件过大，已截断到 {} 字节]", result_content, context.max_file_read_size)
+        format!(
+            "{}\n\n[文件过大，已截断到 ~{} 字节。使用 read_file 的 offset 参数可读取剩余内容]",
+            result_content, context.max_file_read_size
+        )
     } else {
         result_content
     };
@@ -4110,8 +4191,12 @@ async fn execute_run_command(
             let is_allowed = allowed.iter().any(|pattern| {
                 // 支持简单通配符 * 和 ?
                 if pattern.contains('*') || pattern.contains('?') {
-                    let regex_pattern = pattern.replace('*', ".*").replace('?', ".");
-                    regex::Regex::new(&regex_pattern).is_ok_and(|re| re.is_match(cmd_first))
+                    // 先转义所有正则元字符，再将 \* 和 \? 替换为正则通配符，
+                    // 最后用 ^...$ 锚定确保全串匹配，防止白名单绕过
+                    let escaped = regex::escape(pattern);
+                    let regex_pattern = escaped.replace("\\*", ".*").replace("\\?", ".");
+                    let anchored = format!("^{}$", regex_pattern);
+                    regex::Regex::new(&anchored).is_ok_and(|re| re.is_match(cmd_first))
                 } else {
                     pattern == cmd_first
                 }

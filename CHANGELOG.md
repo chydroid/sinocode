@@ -4,6 +4,28 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.60] - 2026-07-15
+
+### Added — MiMo-Code 差距提升（3 项）
+
+- **Goal Gate LLM Judge 集成**（`crates/cncoder-core/src/agent.rs`、`crates/cncoder-core/src/goal_evaluator.rs`）：将已有但未集成的 `GoalEvaluator` 接入 `goal_gate_check`。当启发式规则返回 `NeedsMoreWork` 且配置了 `goal_judge_model` 时，调用独立 LLM judge 评估任务完成度。judge 返回 `ok=true` 才允许停止，`ok=false` 时注入 `reason` 作为续写提示。LLM 调用失败时优雅降级为启发式结果。`AgentLoopConfig` 新增 `goal_judge_model: Option<String>` 字段，默认 `None`（向后兼容）。
+- **Budgeted Read section-aware 读取**（`crates/cncoder-tools/src/executor.rs`）：新增 `read_budgeted_section_aware()` 函数，对 Markdown 大文件按章节（`#` header）逐步填充 token 预算。先展示结构骨架（所有 header），再逐节填充内容直到预算耗尽，追加 offset hint 告知 agent 读取剩余内容。替代原先的粗暴截断，保留文件结构信息。
+- **Loop Reminders 增强**（`crates/cncoder-core/src/agent.rs`）：自主循环提醒增加"上方的工具结果是自主循环中的真实历史记录"提示，帮助模型区分真实工具结果与示例，对标 MiMo-Code 的 `toolResultContinueReminder`。
+
+### Fixed — Bug 修复（5 项）
+
+- **Bug1: repair_orphan_tool_calls 累积 HashSet**（`crates/cncoder-server/src/handlers/chat.rs`）：`repair_orphan_tool_calls` 从累积 HashSet 改为活跃集合模式，与 agent.rs 的 `repair_unpaired_tool_calls` 保持一致。防止 `tool_call_id` 复用时遗漏补占位消息导致 API 400 错误。
+- **Bug2: repair_session_messages 累积 HashSet**（`crates/cncoder-server/src/state.rs`）：同 Bug1，`repair_session_messages` 也从累积 HashSet 改为活跃集合模式。
+- **Bug3: uninstall_mcp_server try_lock 跳过忙碌服务器**（`gui/src-tauri/src/lib.rs`）：`try_lock()` 改为 `.lock().await`，确保正忙的 MCP 服务器不会被误判为不存在而跳过卸载。
+- **Bug4: reload_mcp_servers try_lock 工具注销不完整**（`gui/src-tauri/src/lib.rs`）：先 drain 所有 Arc 副本释放全局锁，再逐个 `.lock().await` 收集服务器名称，确保所有工具被正确注销。
+- **Bug5: glob-to-regex 白名单绕过**（`crates/cncoder-tools/src/executor.rs`）：命令白名单的 glob 转 regex 时先 `regex::escape()` 转义元字符，再用 `^...$` 锚定全串匹配，防止 `ls?` 匹配 `false` 等白名单绕过。
+
+### 验证
+
+- cargo check --workspace: 通过
+- Clippy: 0 warnings (`-D warnings`)
+- Rust tests: 全部通过
+
 ## [0.1.59] - 2026-07-15
 
 ### Fixed — 数据完整性与资源安全修复（11 项）

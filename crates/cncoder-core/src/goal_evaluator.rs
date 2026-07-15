@@ -467,6 +467,61 @@ impl GoalEvaluator {
         Some(prompt)
     }
 
+    /// 构建 Goal Gate 用的 LLM Judge prompt（无需显式 GoalCondition）
+    ///
+    /// 与 `build_judge_prompt` 不同，此方法不依赖预先设置的 GoalCondition，
+    /// 而是基于"用户原始请求"和"模型最终回复"直接构建评估 prompt。
+    /// 适用于 `goal_gate_check` 场景：启发式规则无法明确判定时，
+    /// 让独立 LLM 评估模型回复是否真正满足了用户请求。
+    pub fn build_gate_judge_prompt(
+        &self,
+        user_request: &str,
+        assistant_response: &str,
+        evidence: &EvaluationEvidence,
+    ) -> String {
+        let mut prompt = String::new();
+        prompt.push_str(
+            "你是一个任务完成度评估 Judge。请评估助手的回复是否真正完成了用户的请求。\n\n",
+        );
+        prompt.push_str("## 用户请求\n");
+        prompt.push_str(user_request);
+        prompt.push_str("\n\n## 助手最终回复\n");
+        prompt.push_str(&Self::truncate(assistant_response, 2000));
+
+        if !evidence.modified_files.is_empty() {
+            prompt.push_str(&format!(
+                "\n\n## 已修改文件\n{}\n",
+                evidence.modified_files.join(", ")
+            ));
+        }
+        if let Some(ref tool_result) = evidence.last_tool_result {
+            prompt.push_str(&format!(
+                "\n## 最近工具结果\n{}\n",
+                Self::truncate(tool_result, 500)
+            ));
+        }
+
+        prompt.push_str(
+            "\n## 评估要求\n\
+             请评估助手的回复是否真正完成了用户请求。考虑：\n\
+             1. 用户请求的核心目标是否已达成\n\
+             2. 助手是否只是提问或给出过短的回复而没有实际工作\n\
+             3. 如果需要工具操作，助手是否已执行相关操作\n\n\
+             输出 JSON 格式：\n\
+             ```json\n\
+             {\n\
+               \"criteria_evaluations\": [\n\
+                 {\"index\": 1, \"met\": true/false, \"reason\": \"...\"}\n\
+               ],\n\
+               \"all_satisfied\": true/false,\n\
+               \"confidence\": 0.0-1.0,\n\
+               \"summary\": \"简要说明评估结论\"\n\
+             }\n\
+             ```",
+        );
+        prompt
+    }
+
     /// 解析 LLM Judge 的响应
     pub fn parse_judge_response(response: &str) -> Option<JudgeResponse> {
         // 提取 JSON 块

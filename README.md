@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.59`
+🟡 **Alpha** | 版本 `0.1.60`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮重点修复数据完整性与资源安全（11 项）：（1）**GUI checkpoint 读锁跨 await**——4 处操作改为先 clone 再 drop 读锁；（2）**save_chat_history 并发覆盖**——per-session Mutex 串行化保存；（3）**SSE 断连孤立 tool_calls**——break 前补占位 failure 消息；（4）**force_compact 硬截断孤立 tool**——截断后调用 repair 修复配对；（5）**graceful shutdown**——Ctrl+C 时 abort 所有任务并发送 SSE Error；（6）**Tauri 窗口关闭 abort 推理**——避免半写入文件；（7）**.mcp.json 解析失败静默重置**——备份原文件并警告用户；（8）**os_sandbox 32 位溢出**——saturating_mul 防溢出；（9）**grep exit_code 掩盖信号终止**——unwrap_or(-1) 不误判为成功；（10）**dev_data 除零 NaN**——增加 total > 0 检查；（11）**atomic_write 临时文件残留**——rename 失败时清理。详见 [CHANGELOG.md](CHANGELOG.md)。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮对照 MiMo-Code 深入分析并实施 3 项提升 + 5 项 bug 修复：（1）**Goal Gate LLM Judge 集成**——将已有但未集成的 `goal_evaluator.rs` 接入 `goal_gate_check`，启发式无法判定时调用独立 LLM judge 评估任务完成度；（2）**Budgeted Read section-aware 读取**——Markdown 大文件按章节结构骨架+逐节填充预算，替代粗暴截断；（3）**Loop Reminders 增强**——自主循环提醒增加"工具结果是真实历史"提示；（4）**repair_orphan_tool_calls 活跃集合**——chat.rs/state.rs 从累积 HashSet 改为活跃集合模式；（5）**MCP try_lock 跳过忙碌服务器**——reload/uninstall 改用阻塞锁；（6）**glob-to-regex 白名单绕过**——转义元字符+锚定全串匹配。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 主要特性
 

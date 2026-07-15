@@ -78,35 +78,70 @@ impl AppState {
             let mut messages = data.messages.clone();
             let mut changed = false;
 
-            // 收集已有 tool_result 对应的 tool_call_id
-            let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for msg in &messages {
-                if msg.role == "tool" {
-                    if let Some(ref id) = msg.tool_call_id {
-                        answered.insert(id.clone());
+            // 使用"活跃集合"模式（与 agent.rs/chat.rs 一致），避免累积 HashSet
+            // 在 tool_call_id 复用时遗漏补占位消息
+            let mut active: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut patches: Vec<(usize, cncoder_models::types::ChatMessage)> = Vec::new();
+
+            for (i, msg) in messages.iter().enumerate() {
+                match msg.role.as_str() {
+                    "assistant" => {
+                        // 新 assistant 前如有未响应 tool_calls，补占位
+                        if !active.is_empty() {
+                            for id in active.drain() {
+                                patches.push((
+                                    i,
+                                    cncoder_models::types::ChatMessage::tool_result(
+                                        &id,
+                                        "{\"error\": \"推理被中断，工具未执行\"}",
+                                    ),
+                                ));
+                                changed = true;
+                            }
+                        }
+                        if let Some(ref tool_calls) = msg.tool_calls {
+                            if !tool_calls.is_empty() {
+                                active.clear();
+                                for tc in tool_calls {
+                                    active.insert(tc.id.clone());
+                                }
+                            }
+                        }
+                    }
+                    "tool" => {
+                        let tc_id = msg.tool_call_id.as_deref().unwrap_or("");
+                        active.remove(tc_id);
+                    }
+                    _ => {
+                        if !active.is_empty() {
+                            for id in active.drain() {
+                                patches.push((
+                                    i,
+                                    cncoder_models::types::ChatMessage::tool_result(
+                                        &id,
+                                        "{\"error\": \"推理被中断，工具未执行\"}",
+                                    ),
+                                ));
+                                changed = true;
+                            }
+                        }
+                        active.clear();
                     }
                 }
             }
 
-            // 为缺少 tool_result 的 tool_call 补占位消息
-            let mut patches: Vec<(usize, cncoder_models::types::ChatMessage)> = Vec::new();
-            for (i, msg) in messages.iter().enumerate() {
-                if msg.role == "assistant" {
-                    if let Some(ref tool_calls) = msg.tool_calls {
-                        for tc in tool_calls {
-                            if !answered.contains(&tc.id) {
-                                patches.push((
-                                    i + 1,
-                                    cncoder_models::types::ChatMessage::tool_result(
-                                        &tc.id,
-                                        "{\"error\": \"推理被中断，工具未执行\"}",
-                                    ),
-                                ));
-                                answered.insert(tc.id.clone());
-                                changed = true;
-                            }
-                        }
-                    }
+            // 末尾未响应的 tool_calls
+            if !active.is_empty() {
+                let pos = messages.len();
+                for id in active.drain() {
+                    patches.push((
+                        pos,
+                        cncoder_models::types::ChatMessage::tool_result(
+                            &id,
+                            "{\"error\": \"推理被中断，工具未执行\"}",
+                        ),
+                    ));
+                    changed = true;
                 }
             }
 
