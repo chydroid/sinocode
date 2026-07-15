@@ -1484,6 +1484,13 @@ pub struct AgentLoop {
     /// 此管理器负责 `.cncoder/checkpoint.md` 和 `.cncoder/MEMORY.md`，
     /// 在上下文压缩时生成摘要，在上下文重建时注入。
     memory_checkpoint: Option<crate::context::CheckpointManager>,
+
+    /// 取消令牌：外部可调用 `cancel()` 触发优雅取消
+    ///
+    /// WaitingApproval 状态通过 `tokio::select!` 同时监听审批 channel 和此令牌，
+    /// 避免在 `approval_rx.recv().await` 上无限阻塞导致无法响应取消请求。
+    /// CancellationToken 内部使用 Arc，clone 共享同一取消状态。
+    cancellation_token: tokio_util::sync::CancellationToken,
 }
 
 impl AgentLoop {
@@ -1498,7 +1505,7 @@ impl AgentLoop {
     pub fn new(
         config: AgentLoopConfig,
         provider: Arc<dyn ModelProvider>,
-        mut executor: Arc<ToolExecutor>,
+        executor: Arc<ToolExecutor>,
     ) -> Self {
         let budget = TokenBudget::for_model(provider.context_window());
         let context = ContextManager::new(budget, config.compaction_threshold);
@@ -1528,12 +1535,14 @@ impl AgentLoop {
             });
         });
 
-        // 尝试将 output_callback 设置到 ToolExecutor 的上下文中
-        // 注意：Arc::get_mut 只在引用计数为 1 时可用
-        if let Some(executor_mut) = Arc::get_mut(&mut executor) {
-            executor_mut.context_mut().output_callback = Some(output_callback);
-        } else {
-            warn!("无法设置 output_callback 到 ToolExecutor（Arc 引用计数 > 1），命令流式输出不可用");
+        // 修复：将 output_callback 设置到 ToolExecutor 的上下文中
+        // 此前使用 Arc::get_mut，当 Arc 引用计数 > 1（如 SubagentManager 持有同一 Arc）时
+        // 静默失败，导致命令流式输出不可用。改为使用 Arc<RwLock> 内部可变性，
+        // 通过 write() 设置回调，无论引用计数多少都能成功。
+        {
+            let executor_ref = executor.as_ref();
+            let mut cb_guard = executor_ref.context().output_callback.write().unwrap_or_else(|e| e.into_inner());
+            *cb_guard = Some(output_callback);
         }
 
         info!("Agent Loop 初始化完成，配置: {:?}", config);
@@ -1611,7 +1620,17 @@ impl AgentLoop {
             override_model: None,
             persistent_memory: None,
             memory_checkpoint: None,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
         }
+    }
+
+    /// 获取取消令牌的引用（可 clone 以在外部触发取消）
+    ///
+    /// 外部调用方可在 spawn agent task 之前 clone 此令牌，
+    /// 在需要取消时调用 `token.cancel()`，WaitingApproval 会通过
+    /// `tokio::select!` 响应取消信号，优雅退出而非依赖 task abort。
+    pub fn cancellation_token(&self) -> &tokio_util::sync::CancellationToken {
+        &self.cancellation_token
     }
 
     /// 获取当前状态
@@ -1798,11 +1817,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 与 `set_checkpoint_manager` 不同，此方法接受外部已创建的 `Arc<CheckpointCallbackWrapper>`，
     /// 使得调用方（如 GUI 的 AppState）可以持有同一引用，在 Agent 运行结束后仍能访问检查点。
     pub fn set_checkpoint_callback(&mut self, callback: Arc<crate::checkpoint::CheckpointCallbackWrapper>) {
-        // 将回调设置到 ToolExecutor 的 context 中
-        if let Some(executor) = Arc::get_mut(&mut self.executor) {
-            executor.context_mut().checkpoint_callback = Some(callback.clone());
-        } else {
-            warn!("无法设置 CheckpointCallback 到 ToolExecutor（Arc 引用计数 > 1）");
+        // 修复：使用 Arc<RwLock> 内部可变性设置回调，避免 Arc::get_mut 静默失败。
+        // 此前当 ToolExecutor 的 Arc 引用计数 > 1 时，checkpoint_callback 无法设置，
+        // 导致文件编辑检查点功能静默失效。
+        {
+            let executor_ref = self.executor.as_ref();
+            let mut cb_guard = executor_ref.context().checkpoint_callback.write().unwrap_or_else(|e| e.into_inner());
+            *cb_guard = Some(callback.clone());
         }
 
         // 保存回调引用以便 rewind 等操作
@@ -1923,14 +1944,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         info!("Agent Loop 已设置 {} 个 MCP 客户端", client_count);
 
         // 将 MCP 客户端设置到 ToolExecutor 中
-        {
-            let executor = Arc::get_mut(&mut self.executor);
-            if let Some(exec) = executor {
-                exec.set_mcp_clients(mcp_clients);
-            } else {
-                warn!("无法设置 MCP 客户端到 ToolExecutor（Arc 引用计数 > 1）");
-            }
-        }
+        // set_mcp_clients 使用 Arc<RwLock<Option<...>>> 内部可变性，无需 Arc::get_mut
+        self.executor.as_ref().set_mcp_clients(mcp_clients);
 
         // 将 MCP 工具添加到工具列表和注册表
         self.refresh_mcp_tools().await;
@@ -1947,14 +1962,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         info!("Agent Loop 已设置 {} 个 MCP 客户端（共享）", client_count);
 
         // 将 MCP 客户端设置到 ToolExecutor 中
-        {
-            let executor = Arc::get_mut(&mut self.executor);
-            if let Some(exec) = executor {
-                exec.set_mcp_clients(clients);
-            } else {
-                warn!("无法设置 MCP 客户端到 ToolExecutor（Arc 引用计数 > 1）");
-            }
-        }
+        // set_mcp_clients 使用 Arc<RwLock<Option<...>>> 内部可变性，无需 Arc::get_mut
+        self.executor.as_ref().set_mcp_clients(clients);
 
         // 将 MCP 工具添加到工具列表和注册表
         self.refresh_mcp_tools().await;
@@ -1990,9 +1999,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     let guard = client_arc.lock().await;
                     guard.server_name().to_string()
                 };
+                // 修复：使用 timeout 包装 list_tools 调用，避免 MCP 服务器无响应时
+                // 长时间持有客户端锁阻塞同一服务器的所有其他操作。
                 let mut client = client_arc.lock().await;
-                match client.list_tools().await {
-                    Ok(mcp_tools) => {
+                let list_result = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    client.list_tools(),
+                ).await;
+                // 锁在此处释放（client 离开作用域）
+                match list_result {
+                    Ok(Ok(mcp_tools)) => {
                         // 将 MCP 工具注册到 ToolRegistry（使用 mcp__ 前缀格式）
                         // ToolRegistry 使用 RwLock 实现内部可变性，无需 Arc::get_mut
                         // 先移除该服务器之前注册的 MCP 工具
@@ -2012,8 +2028,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         }
                         debug!("从 MCP 服务器 '{}' 获取到 {} 个工具", server_name, mcp_tools.len());
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         warn!("从 MCP 服务器 '{}' 获取工具失败: {}", server_name, e);
+                    }
+                    Err(_) => {
+                        warn!("从 MCP 服务器 '{}' 获取工具超时（30秒），跳过", server_name);
                     }
                 }
             }
@@ -3525,7 +3544,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     // 对标 MiMo-Code permission.ask({permission: "doom_loop"})
                     if self.pending_doom_loop {
                         let decision = if let Some(ref mut approval_rx) = self.approval_rx {
-                            approval_rx.recv().await
+                            // 使用 select! 同时监听审批信号和取消令牌，
+                            // 避免在 approval_rx.recv().await 上无限阻塞
+                            tokio::select! {
+                                d = approval_rx.recv() => d,
+                                _ = self.cancellation_token.cancelled() => {
+                                    info!("doom_loop 审批等待被取消（cancellation_token）");
+                                    None
+                                }
+                            }
                         } else {
                             warn!("未设置审批通道，doom_loop 自动拒绝");
                             None
@@ -3657,7 +3684,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     } else {
                         // ── 常规审批处理（风险等级审批 / 执行器权限拒绝）──
                         if let Some(ref mut approval_rx) = self.approval_rx {
-                            match approval_rx.recv().await {
+                            // 使用 select! 同时监听审批信号和取消令牌，
+                            // 避免在 approval_rx.recv().await 上无限阻塞
+                            let decision = tokio::select! {
+                                d = approval_rx.recv() => d,
+                                _ = self.cancellation_token.cancelled() => {
+                                    info!("常规审批等待被取消（cancellation_token）");
+                                    None
+                                }
+                            };
+                            match decision {
                                 Some(ApprovalDecision::Approved) => {
                                     info!("用户批准操作，进入执行状态");
                                     // 将待审批的工具添加到 runtime_overrides，
@@ -7919,12 +7955,26 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         continue;
                     }
                 }
+                // 修复：使用 timeout 包装 call_tool 调用，避免 MCP 服务器无响应时
+                // 永久持有客户端锁导致同一服务器的所有其他操作被阻塞。
+                // 60 秒超时与 executor.rs 中的 execute_mcp_tool 保持一致。
                 let mut client = client_arc.lock().await;
-                match client.call_tool(actual_tool_name, args.clone()).await {
-                    Ok(result) => return Ok(result),
-                    Err(e) => {
+                let call_result = tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    client.call_tool(actual_tool_name, args.clone()),
+                ).await;
+                // 锁在此处释放（client 离开作用域）
+                match call_result {
+                    Ok(Ok(result)) => return Ok(result),
+                    Ok(Err(e)) => {
                         // 当前客户端不包含该工具或调用失败，继续尝试下一个
                         debug!("MCP 客户端调用工具 '{}' 失败: {}", tool_name, e);
+                        continue;
+                    }
+                    Err(_) => {
+                        // 超时：尝试停止客户端并继续下一个
+                        warn!("MCP 客户端调用工具 '{}' 超时（60秒），跳过", tool_name);
+                        let _ = client.stop().await;
                         continue;
                     }
                 }

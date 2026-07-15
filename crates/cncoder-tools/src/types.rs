@@ -832,8 +832,11 @@ pub struct ToolContext {
     pub os_sandbox_config: Option<cncoder_sandbox::OsSandboxConfig>,
 
     /// 检查点回调（可选，用于在写操作前自动创建检查点）
+    ///
+    /// 使用 `Arc<RwLock<>>` 包装以支持运行时设置：即使 ToolExecutor 被 `Arc` 包装
+    /// 且引用计数 > 1，也能通过 `write()` 更新回调，避免 `Arc::get_mut` 静默失败。
     #[serde(skip)]
-    pub checkpoint_callback: Option<Arc<dyn CheckpointCallback>>,
+    pub checkpoint_callback: Arc<RwLock<Option<Arc<dyn CheckpointCallback>>>>,
 
     /// 编辑事务回调（可选，用于多文件原子编辑事务）
     ///
@@ -851,9 +854,12 @@ pub struct ToolContext {
 
     /// 流式输出回调（可选，用于命令执行时实时输出）
     /// 参数: (stream_type, line)，stream_type 为 "stdout" 或 "stderr"
+    ///
+    /// 使用 `Arc<RwLock<>>` 包装以支持运行时设置：即使 ToolExecutor 被 `Arc` 包装
+    /// 且引用计数 > 1，也能通过 `write()` 更新回调，避免 `Arc::get_mut` 静默失败。
     #[serde(skip)]
     #[allow(clippy::type_complexity)]
-    pub output_callback: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
+    pub output_callback: Arc<RwLock<Option<Arc<dyn Fn(&str, &str) + Send + Sync>>>>,
 
     /// 命令白名单（可选），仅允许执行列表中的命令，支持 * / ? 通配符
     #[serde(default)]
@@ -893,10 +899,10 @@ impl Default for ToolContext {
             max_file_read_size: 10 * 1024 * 1024, // 10MB
             command_timeout_secs: 120,
             os_sandbox_config: None,
-            checkpoint_callback: None,
+            checkpoint_callback: Arc::new(RwLock::new(None)),
             edit_transaction_callback: None,
             skill_loader: None,
-            output_callback: None,
+            output_callback: Arc::new(RwLock::new(None)),
             allowed_commands: None,
             tool_timeouts: HashMap::new(),
             permission_rules: PermissionRules::default(),

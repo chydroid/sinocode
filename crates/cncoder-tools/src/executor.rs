@@ -131,7 +131,10 @@ pub struct ToolExecutor {
     context: ToolContext,
 
     /// MCP 客户端列表（可选，用于执行 MCP 工具）
-    mcp_clients: Option<crate::mcp::SharedMcpClients>,
+    ///
+    /// 使用 `Arc<RwLock<>>` 包装以支持运行时设置：即使 ToolExecutor 被 `Arc` 包装
+    /// 且引用计数 > 1，也能通过 `write()` 更新，避免 `Arc::get_mut` 静默失败。
+    mcp_clients: Arc<RwLock<Option<crate::mcp::SharedMcpClients>>>,
 
     /// 撤销栈（共享，跨 Clone 实例）
     undo_stack: Arc<Mutex<Vec<UndoAction>>>,
@@ -174,7 +177,7 @@ impl ToolExecutor {
         Self {
             registry,
             context,
-            mcp_clients: None,
+            mcp_clients: Arc::new(RwLock::new(None)),
             undo_stack: Arc::new(Mutex::new(Vec::new())),
             background_processes: Arc::new(Mutex::new(HashMap::new())),
             background_process_counter: Arc::new(AtomicU64::new(1)),
@@ -246,13 +249,16 @@ impl ToolExecutor {
     /// 设置 MCP 客户端列表
     ///
     /// 设置后，ToolExecutor 可以执行以 `mcp__` 开头的 MCP 工具。
-    pub fn set_mcp_clients(&mut self, clients: crate::mcp::SharedMcpClients) {
-        self.mcp_clients = Some(clients);
+    pub fn set_mcp_clients(&self, clients: crate::mcp::SharedMcpClients) {
+        *self.mcp_clients.write().unwrap_or_else(|e| e.into_inner()) = Some(clients);
     }
 
-    /// 获取 MCP 客户端列表的引用
-    pub fn mcp_clients(&self) -> Option<&crate::mcp::SharedMcpClients> {
-        self.mcp_clients.as_ref()
+    /// 获取 MCP 客户端列表的共享句柄
+    ///
+    /// 返回 `Arc<RwLock<Option<...>>>`，调用方可以通过 `read()` 获取客户端列表，
+    /// 无论 ToolExecutor 的 Arc 引用计数多少都能正常工作。
+    pub fn mcp_clients_handle(&self) -> Arc<RwLock<Option<crate::mcp::SharedMcpClients>>> {
+        Arc::clone(&self.mcp_clients)
     }
 
     /// 预检查工具是否会因权限被拒绝（不实际执行工具）
@@ -595,7 +601,12 @@ impl ToolExecutor {
 
         // 4. 写操作前自动创建检查点（对所有写操作生效）
         if is_mcp_tool || Self::is_write_operation(tool_name) {
-            if let Some(ref callback) = self.context.checkpoint_callback {
+            // clone Arc 后立即释放 RwLockReadGuard，避免 guard 跨 await 持有（非 Send）
+            let callback = {
+                let guard = self.context.checkpoint_callback.read().unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            };
+            if let Some(ref callback) = callback {
                 let affected_files = if is_mcp_tool {
                     // MCP 工具可能影响任何文件，无法确定具体文件
                     Vec::new()
@@ -972,7 +983,12 @@ impl ToolExecutor {
         let actual_tool_name = parts[2];
 
         // 通过 mcp_clients 调用
-        if let Some(clients_arc) = &self.mcp_clients {
+        // clone Arc 后立即释放 RwLockReadGuard，避免 guard 跨 await 持有（非 Send）
+        let mcp_clients = {
+            let guard = self.mcp_clients.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        if let Some(ref clients_arc) = mcp_clients {
             debug!(
                 "execute_mcp_tool: 获取 mcp_clients 锁，工具名='{}'，服务器='{}'",
                 tool_name, server_name
@@ -1039,8 +1055,12 @@ impl ToolExecutor {
                             "execute_mcp_tool: 工具 '{}' 调用超时（60秒），服务器 '{}' 可能无响应，正在终止进程树",
                             actual_tool_name, server_name
                         );
-                        // 超时后强制停止 MCP 客户端，终止整个进程树，防止僵尸进程残留
-                        let _ = client.stop().await;
+                        // 修复：超时后 stop 操作也加 5 秒超时，避免 stop 本身无限阻塞
+                        // 导致客户端锁被长时间持有。stop 超时时记录警告并放弃 stop。
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            client.stop(),
+                        ).await;
                         return Err(ToolError::ExecutionFailed {
                             tool: tool_name.to_string(),
                             message: format!("MCP 工具调用超时 (60秒) (服务器: '{}', 工具: '{}')", server_name, actual_tool_name),
@@ -1464,7 +1484,12 @@ impl ToolExecutor {
     /// 需要访问 self.mcp_clients，因此作为 execute() 的特殊用例处理。
     /// 从 mcp_clients 获取服务器列表，从注册表查找各服务器已注册的工具。
     async fn execute_list_mcp_servers(&self) -> ToolResult<ToolExecutionResult> {
-        let servers = if let Some(clients) = &self.mcp_clients {
+        // clone Arc 后立即释放 RwLockReadGuard，避免 guard 跨 await 持有（非 Send）
+        let mcp_clients = {
+            let guard = self.mcp_clients.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let servers = if let Some(clients) = mcp_clients {
             let clients_guard = clients.lock().await;
             let mut servers = Vec::new();
             for client_arc in clients_guard.iter() {
@@ -4193,7 +4218,8 @@ async fn execute_run_command(
     };
 
     // 如果有流式输出回调且 stream_output 为 true，使用流式模式
-    if stream_output && context.output_callback.is_some() {
+    let has_output_callback = context.output_callback.read().unwrap_or_else(|e| e.into_inner()).is_some();
+    if stream_output && has_output_callback {
         return execute_run_command_streaming(command, &cwd, effective_timeout, shell, shell_arg, context).await;
     }
 
@@ -4277,7 +4303,7 @@ async fn execute_run_command_streaming(
     let mut stdout_content = String::new();
     let mut stderr_content = String::new();
 
-    let callback = context.output_callback.as_ref();
+    let callback = context.output_callback.read().unwrap_or_else(|e| e.into_inner()).clone();
 
     // 带超时的并发读取
     let read_result = tokio::time::timeout(effective_timeout, async {
@@ -4291,7 +4317,7 @@ async fn execute_run_command_streaming(
                             stdout_content.push_str(&text);
                             stdout_content.push('\n');
                             // 通过回调发送流式输出
-                            if let Some(cb) = callback {
+                            if let Some(ref cb) = callback {
                                 cb("stdout", &text);
                             }
                         }
@@ -4307,7 +4333,7 @@ async fn execute_run_command_streaming(
                             stderr_content.push_str(&text);
                             stderr_content.push('\n');
                             // 通过回调发送流式输出
-                            if let Some(cb) = callback {
+                            if let Some(ref cb) = callback {
                                 cb("stderr", &text);
                             }
                         }
@@ -9955,10 +9981,10 @@ mod tests {
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 0,
             os_sandbox_config: None,
-            checkpoint_callback: None,
+            checkpoint_callback: Arc::new(RwLock::new(None)),
             edit_transaction_callback: None,
             skill_loader: None,
-            output_callback: None,
+            output_callback: Arc::new(RwLock::new(None)),
             allowed_commands: None,
             tool_timeouts: Default::default(),
             permission_rules: Default::default(),            protected_files: Default::default(),

@@ -164,10 +164,10 @@ async fn main() -> anyhow::Result<()> {
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
         os_sandbox_config: None,
-        checkpoint_callback: None,
+        checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
         edit_transaction_callback: None,
         skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime.clone()))),
-        output_callback: None,
+        output_callback: Arc::new(std::sync::RwLock::new(None)),
         allowed_commands: if config.general.allowed_commands.is_empty() {
             None
         } else {
@@ -348,10 +348,10 @@ mod tests {
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 120,
             os_sandbox_config: None,
-            checkpoint_callback: None,
+            checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
             edit_transaction_callback: None,
             skill_loader: None,
-            output_callback: None,
+            output_callback: Arc::new(std::sync::RwLock::new(None)),
             allowed_commands: None,
             tool_timeouts: Default::default(),
             permission_rules: Default::default(),

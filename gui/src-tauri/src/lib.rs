@@ -464,6 +464,10 @@ pub struct AppState {
     pub agent_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
     /// 审批决定发送端
     pub approval_tx: Arc<RwLock<Option<mpsc::Sender<ApprovalDecision>>>>,
+    /// Agent 取消令牌（与 AgentLoop.cancellation_token 共享同一状态）
+    /// 在 send_message 中创建 agent 后 clone 存入此处，
+    /// cancel_chat 调用 token.cancel() 触发 WaitingApproval 优雅退出
+    pub cancel_token: Arc<RwLock<Option<tokio_util::sync::CancellationToken>>>,
     /// 当前思考级别
     pub effort_level: Arc<RwLock<EffortLevel>>,
     /// MCP 客户端列表（共享，与 ToolExecutor/AgentLoop 共用同一 Arc）
@@ -527,10 +531,10 @@ impl AppState {
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 120,
             os_sandbox_config: None,
-            checkpoint_callback: None,
+            checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
             edit_transaction_callback: None,
             skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime.clone()))),
-            output_callback: None,
+            output_callback: Arc::new(std::sync::RwLock::new(None)),
             allowed_commands: if config.general.allowed_commands.is_empty() {
                 None
             } else {
@@ -611,6 +615,7 @@ impl AppState {
             current_session_id: Arc::new(RwLock::new(None)),
             agent_handle: Arc::new(RwLock::new(None)),
             approval_tx: Arc::new(RwLock::new(None)),
+            cancel_token: Arc::new(RwLock::new(None)),
             effort_level: Arc::new(RwLock::new(EffortLevel::Medium)),
             mcp_clients,
             subagent_manager: Arc::new(RwLock::new(subagent_manager)),
@@ -1066,6 +1071,9 @@ async fn send_message(
 
     // 创建 AgentLoop
     let mut agent = AgentLoop::new(agent_config, provider, state.executor.clone());
+
+    // 保存取消令牌到 AppState，供 cancel_chat 优雅取消 WaitingApproval
+    *state.cancel_token.write().await = Some(agent.cancellation_token().clone());
 
     // 设置模型覆盖：前端传入的模型名优先于 provider.default_model
     // 这样用户在输入框切换模型后立即生效
@@ -1823,8 +1831,17 @@ async fn stop_inference(
             .clone()
             .unwrap_or_default();
 
-        // 先 abort tokio task，取消整个 agent_run + event_consume
-        // abort 会在下一个 await 点取消 task，包括 approval_rx.recv().await
+        // 先触发取消令牌：让 WaitingApproval 的 tokio::select! 优雅退出
+        // 若 agent 正阻塞在 approval_rx.recv().await，token.cancel() 会立即唤醒
+        let cancel_token = {
+            state.cancel_token.write().await.take()
+        };
+        if let Some(token) = &cancel_token {
+            token.cancel();
+        }
+
+        // 再 abort tokio task，取消整个 agent_run + event_consume
+        // abort 作为兜底：若 agent 不在 WaitingApproval（如推理中），仍需 abort 强制取消
         handle.abort();
 
         // 清除审批通道（避免泄漏；此时 Agent task 已被取消，不会再使用）

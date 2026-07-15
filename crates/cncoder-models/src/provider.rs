@@ -772,10 +772,16 @@ fn parse_http_date(s: &str) -> Option<std::time::SystemTime> {
     let minute: u32 = time_parts[1].parse().ok()?;
     let second: u32 = time_parts[2].parse().ok()?;
 
-    // 转换为 Unix 时间戳（假设 GMT）
+    // 转换为 Unix 时间戳（假设 GMT），使用 checked 算术防止极端日期溢出
     days_from_civil(year, month, day)
         .and_then(|days| {
-            let secs = days * 86400 + (hour as i64) * 3600 + (minute as i64) * 60 + second as i64;
+            let h_secs = (hour as i64).checked_mul(3600)?;
+            let m_secs = (minute as i64).checked_mul(60)?;
+            let secs = days
+                .checked_mul(86400)?
+                .checked_add(h_secs)?
+                .checked_add(m_secs)?
+                .checked_add(second as i64)?;
             if secs < 0 {
                 None
             } else {
@@ -787,15 +793,26 @@ fn parse_http_date(s: &str) -> Option<std::time::SystemTime> {
 /// 公历日期转天数（自 1970-01-01 起）
 ///
 /// 使用 Howard Hinnant 的算法：http://howardhinnant.github.io/date_algorithms.html
+///
+/// 使用 i64 中间计算和 checked 算术，防止极端年份（如 i32::MIN）导致
+/// `year - 1`、`y - 399`、`era * 400` 在 i32 范围内溢出。
 fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
-    let y = if month <= 2 { year - 1 } else { year };
+    // 转为 i64 计算，避免 i32 范围的 year-1 / y-399 溢出
+    let y = if month <= 2 {
+        (year as i64).checked_sub(1)?
+    } else {
+        year as i64
+    };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u32; // [0, 399]
     let m = month; // [1, 12]
     let d = day; // [1, 31]
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    let days = era as i64 * 146097 + doe as i64 - 719468;
+    let days = era
+        .checked_mul(146097)?
+        .checked_add(doe as i64)?
+        .checked_sub(719468)?;
     Some(days)
 }
 
