@@ -303,6 +303,19 @@ impl App {
         self.inference_task = Some(handle);
     }
 
+    /// 中止未完成的后台推理任务
+    ///
+    /// 在 TUI 退出时调用，避免推理任务在终端恢复后继续运行。
+    /// abort 会让任务在下次 await 点返回 Cancelled，不会立即终止正在执行的工具命令。
+    pub fn abort_inference_task(&mut self) {
+        if let Some(handle) = self.inference_task.take() {
+            if !handle.is_finished() {
+                handle.abort();
+                tracing::info!("已中止未完成的后台推理任务");
+            }
+        }
+    }
+
     /// 处理键盘事件
     fn handle_key_event(&mut self, key: KeyEvent, tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
         match self.input_mode {
@@ -484,9 +497,8 @@ impl App {
     /// 切换 Plan 模式
     fn toggle_plan_mode(&mut self) {
         self.plan_mode = !self.plan_mode;
-        if let Some(ctx) = Arc::get_mut(&mut self.executor) {
-            ctx.context_mut().plan_mode = self.plan_mode;
-        }
+        // 直接通过 Arc<RwLock<bool>> 写入，避免 Arc::get_mut 在引用计数 > 1 时静默失败
+        *self.executor.context().plan_mode.write().unwrap_or_else(|e| e.into_inner()) = self.plan_mode;
     }
 
     /// 清屏
@@ -1554,6 +1566,10 @@ pub async fn run_tui(
             app.handle_app_event(app_event);
         }
     }
+
+    // 退出时中止未完成的后台推理任务，避免任务在 TUI 结束后继续运行
+    // （任务可能正在 await 模型响应或工具执行，abort 会让其下次 await 时返回 Cancelled）
+    app.abort_inference_task();
 
     // TerminalGuard 的 Drop 会自动恢复终端
     Ok(())

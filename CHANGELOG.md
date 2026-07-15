@@ -4,6 +4,47 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.58] - 2026-07-15
+
+### Fixed — 并发安全与资源泄漏修复（9 项）
+
+- **P1: plan_mode Arc::get_mut 静默失败**（`crates/cncoder-tools/src/types.rs`）：`ToolContext.plan_mode` 从 `bool` 改为 `Arc<RwLock<bool>>`，TUI/REPL 切换 Plan 模式时直接通过 `write()` 更新，避免 `Arc::get_mut` 在引用计数 > 1 时静默失败导致 plan_mode 无法同步到执行器。所有初始化站点和读写站点同步更新（含 20+ 个文件）。
+- **P2: select! 缺少 biased 导致取消信号延迟**（`crates/cncoder-core/src/agent.rs`、`crates/cncoder-tools/src/mcp.rs`、`crates/cncoder-core/src/subagent.rs`）：4 处 `tokio::select!` 添加 `biased` 关键字并将 `cancellation_token.cancelled()` 分支前置，确保取消信号在并发等待时被优先轮询，避免审批等待或 MCP 调用阻塞取消。
+- **P3: snip_compact_if_needed 死代码 bug**（`crates/cncoder-core/src/context.rs`）：`msg.role != "tool"` 条件中 `msg` 已知是 `"tool"` 角色（永远为 false），改为 `prev.role != "tool"` 正确检查前一条消息角色，在遇到非 tool 非 assistant 消息时停止回溯。
+- **P4: compact() split point 不检查 tool_calls/tool_result 配对**（`crates/cncoder-core/src/context.rs`）：`compact()` 分割点新增配对检查逻辑，若 `recent` 段以 `tool` 消息开头则向前查找对应的 `assistant(tool_calls)` 并将分界点移到 assistant 之前，避免 API 400 错误（tool message without preceding assistant tool_calls）。
+- **P6: sandbox_guard 读锁跨 await 持有**（`crates/cncoder-server/src/handlers/chat.rs`）：沙箱权限检查改为先取出 `check_command` 结果再 drop 读锁，避免 `sandbox_guard` 读锁跨 `tx.send().await` 持有阻塞写者。
+- **P7: Server cancel_task 不发送终止事件**（`crates/cncoder-server/src/state.rs`、`crates/cncoder-server/src/handlers/chat.rs`、`crates/cncoder-server/src/main.rs`）：`AppState` 新增 `session_event_txs` 字段存储各会话的 SSE sender；`cancel_task` 在 abort 前先发送 `SseEvent::Error` 事件让客户端得知任务被取消；`register_task` 签名新增 `event_tx` 参数；新增 `unregister_task` 方法在任务正常完成后清理。
+- **P8: TUI inference_task 退出时未 abort**（`crates/cncoder-cli/src/tui.rs`）：新增 `abort_inference_task()` 方法，在 TUI 退出时调用，中止未完成的后台推理任务，避免任务在终端恢复后继续运行。
+- **P9: executor.rs strip_prefix unwrap panic**（`crates/cncoder-tools/src/executor.rs`）：`strip_prefix(base).unwrap()` 改为 `unwrap_or(&path)` 兜底，防止符号链接等场景下 `strip_prefix` 失败导致 panic。
+- **P5: plugin_runtime 读锁跨 await（已知限制）**（`crates/cncoder-server/src/handlers/chat.rs`）：因 `PluginRuntime` 未实现 `Clone`，无法通过 clone 释放读锁，添加注释说明影响可接受（plugin_runtime 写操作极少，仅热重载配置时）。
+
+### 验证
+
+- cargo check --workspace: 通过
+- Clippy: 0 warnings (`-D warnings`)
+- Rust tests: 全部通过（含集成测试）
+
+## [0.1.57] - 2026-07-15
+
+### Fixed — 6 项遗留并发与算术安全修复
+
+- MCP 客户端锁跨 await 持有：clone Arc 后立即释放 RwLockReadGuard（executor.rs）
+- Arc::get_mut 静默失败：ToolContext 的 checkpoint_callback/mcp_clients/output_callback 改为 `Arc<RwLock<Option<...>>>`，set_mcp_clients 改用 `&self`
+- WaitingApproval 状态未检查 cancellation_token：AgentLoop 新增 cancellation_token 字段，审批等待使用 `tokio::select! { biased; }`
+- days_from_civil 溢出：使用 i64 中间计算和 checked_mul/checked_add/checked_sub（provider.rs）
+- TUI stop_inference 先 cancel 再 abort
+
+## [0.1.56] - 2026-07-15
+
+### Fixed — 6 项消息序列与进程安全修复
+
+- UTF-8 字符边界截断：上下文压缩时按字符边界安全截断
+- Fork 模式超时：Job Object terminate_tree 回收整个进程树
+- 路径检查：canonicalize 防止符号链接逃逸
+- worker_command 命令注入防护
+- 版本号统一（Cargo.toml/package.json/tauri.conf.json）
+- 孤立 tool_calls 清理：repair_unpaired_tool_calls 使用活跃集合跟踪 tool_call_id
+
 ## [0.1.50] - 2026-07-14
 
 ### Fixed — GUI 交互体验与权限策略一致性

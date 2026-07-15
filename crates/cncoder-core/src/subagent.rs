@@ -931,11 +931,12 @@ impl SubagentManager {
             // 取消令牌触发时立即中断正在进行的 HTTP 请求
             debug!("子代理 [{}] 第 {} 次推理", id, iterations + 1);
             let response = tokio::select! {
-                r = self.provider.chat(request) => {
-                    r.map_err(|e| CoreError::ModelError(format!("{}", e)))?
-                }
+                biased;
                 _ = config.cancellation_token.cancelled() => {
                     return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
+                }
+                r = self.provider.chat(request) => {
+                    r.map_err(|e| CoreError::ModelError(format!("{}", e)))?
                 }
             };
 

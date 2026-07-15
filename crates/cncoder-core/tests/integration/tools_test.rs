@@ -17,7 +17,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
         working_dir: working_dir.to_string_lossy().to_string(),
-        plan_mode: false,
+        plan_mode: Arc::new(RwLock::new(false)),
         skip_approval: true,
         permission_mode: Arc::new(RwLock::new("recommended".to_string())),
         timeout_ms: 5000,
@@ -217,7 +217,7 @@ async fn test_plan_mode_blocks_write() {
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
         working_dir: tmp.path().to_string_lossy().to_string(),
-        plan_mode: true, // 启用 Plan Mode
+        plan_mode: Arc::new(RwLock::new(true)), // 启用 Plan Mode
         skip_approval: false,
         ..Default::default()
     };

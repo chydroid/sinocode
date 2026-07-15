@@ -304,7 +304,7 @@ async fn main() {
         working_dir: std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| ".".to_string()),
-        plan_mode: false,
+        plan_mode: Arc::new(RwLock::new(false)),
         skip_approval: true, // E2E 测试中跳过审批
         permission_mode: Arc::new(RwLock::new("full".to_string())), // E2E 测试使用全权模式
         timeout_ms: 30_000,

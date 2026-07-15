@@ -83,7 +83,7 @@ fn create_executor(
 
     let context = ToolContext {
         working_dir: project_dir.to_string(),
-        plan_mode,
+        plan_mode: Arc::new(StdRwLock::new(plan_mode)),
         skip_approval: true,
         permission_mode: Arc::new(StdRwLock::new("recommended".to_string())),
         timeout_ms: 30_000,

@@ -47,7 +47,7 @@ impl Default for McpServerRunConfig {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string(),
-                plan_mode: false,
+                plan_mode: Arc::new(RwLock::new(false)),
                 skip_approval: false, // 安全默认：不自动批准，要求用户确认
                 permission_mode: Arc::new(RwLock::new("recommended".to_string())),
                 timeout_ms: 30_000,

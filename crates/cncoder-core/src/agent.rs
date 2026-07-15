@@ -3546,12 +3546,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         let decision = if let Some(ref mut approval_rx) = self.approval_rx {
                             // 使用 select! 同时监听审批信号和取消令牌，
                             // 避免在 approval_rx.recv().await 上无限阻塞
+                            // biased 确保取消信号优先于审批消息，保证取消即时性
                             tokio::select! {
-                                d = approval_rx.recv() => d,
+                                biased;
                                 _ = self.cancellation_token.cancelled() => {
                                     info!("doom_loop 审批等待被取消（cancellation_token）");
                                     None
                                 }
+                                d = approval_rx.recv() => d,
                             }
                         } else {
                             warn!("未设置审批通道，doom_loop 自动拒绝");
@@ -3686,12 +3688,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         if let Some(ref mut approval_rx) = self.approval_rx {
                             // 使用 select! 同时监听审批信号和取消令牌，
                             // 避免在 approval_rx.recv().await 上无限阻塞
+                            // biased 确保取消信号优先于审批消息，保证取消即时性
                             let decision = tokio::select! {
-                                d = approval_rx.recv() => d,
+                                biased;
                                 _ = self.cancellation_token.cancelled() => {
                                     info!("常规审批等待被取消（cancellation_token）");
                                     None
                                 }
+                                d = approval_rx.recv() => d,
                             };
                             match decision {
                                 Some(ApprovalDecision::Approved) => {

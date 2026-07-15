@@ -518,7 +518,7 @@ fn create_headless_executor(
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
         working_dir: working_dir.to_string(),
-        plan_mode,
+        plan_mode: Arc::new(RwLock::new(plan_mode)),
         skip_approval,
         permission_mode: Arc::new(RwLock::new("recommended".to_string())),
         timeout_ms: 60_000,

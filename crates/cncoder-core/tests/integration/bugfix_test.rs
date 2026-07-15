@@ -9,7 +9,7 @@ use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::ToolContext;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 // =============================================================================
 // Bug 4 辅助：SseEvent 定义（与 cncoder-server::types::SseEvent 保持同步）
@@ -110,7 +110,7 @@ async fn test_run_command_completes_within_timeout() {
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
         working_dir: tmp.path().to_string_lossy().to_string(),
-        plan_mode: false,
+        plan_mode: Arc::new(RwLock::new(false)),
         skip_approval: true,
         timeout_ms: 5000,
         command_timeout_secs: 0, // 使用 timeout_ms
@@ -355,7 +355,7 @@ async fn test_task_tool_returns_failure() {
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
         working_dir: tmp.path().to_string_lossy().to_string(),
-        plan_mode: false,
+        plan_mode: Arc::new(RwLock::new(false)),
         skip_approval: true,
         ..Default::default()
     };
@@ -398,7 +398,7 @@ async fn test_task_tool_missing_required_args() {
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
         working_dir: tmp.path().to_string_lossy().to_string(),
-        plan_mode: false,
+        plan_mode: Arc::new(RwLock::new(false)),
         skip_approval: true,
         ..Default::default()
     };
@@ -444,7 +444,7 @@ async fn test_mcp_tool_blocked_in_plan_mode() {
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
         working_dir: tmp.path().to_string_lossy().to_string(),
-        plan_mode: true, // 启用 Plan Mode
+        plan_mode: Arc::new(RwLock::new(true)), // 启用 Plan Mode
         skip_approval: false,
         ..Default::default()
     };
@@ -479,7 +479,7 @@ async fn test_low_risk_tool_allowed_in_plan_mode() {
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
         working_dir: tmp.path().to_string_lossy().to_string(),
-        plan_mode: true,
+        plan_mode: Arc::new(RwLock::new(true)),
         skip_approval: false,
         ..Default::default()
     };
@@ -718,7 +718,7 @@ async fn test_edit_file_fuzzy_match_end_to_end() {
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
         working_dir: tmp.path().to_string_lossy().to_string(),
-        plan_mode: false,
+        plan_mode: Arc::new(RwLock::new(false)),
         skip_approval: true,
         ..Default::default()
     };

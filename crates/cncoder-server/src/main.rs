@@ -157,7 +157,7 @@ async fn main() -> anyhow::Result<()> {
     let registry = Arc::new(ToolRegistry::default());
     let tool_context = ToolContext {
         working_dir: project_root.clone(),
-        plan_mode: config.agent.plan_mode,
+        plan_mode: Arc::new(std::sync::RwLock::new(config.agent.plan_mode)),
         skip_approval: config.agent.auto_approve_low_risk,
         permission_mode: Arc::new(std::sync::RwLock::new(config.agent.permission_mode.clone())),
         timeout_ms: 30_000,
@@ -207,6 +207,7 @@ async fn main() -> anyhow::Result<()> {
         sandbox_guard: Arc::new(RwLock::new(sandbox_guard)),
         server_api_key: server_api_key.clone(),
         running_tasks: Arc::new(RwLock::new(HashMap::new())),
+        session_event_txs: Arc::new(RwLock::new(HashMap::new())),
     };
 
     if server_api_key.is_some() {
@@ -341,7 +342,7 @@ mod tests {
         let registry = std::sync::Arc::new(cncoder_tools::registry::ToolRegistry::default());
         let tool_context = cncoder_tools::types::ToolContext {
             working_dir: ".".to_string(),
-            plan_mode: false,
+            plan_mode: std::sync::Arc::new(std::sync::RwLock::new(false)),
             skip_approval: false,
             permission_mode: std::sync::Arc::new(std::sync::RwLock::new("recommended".to_string())),
             timeout_ms: 30_000,
@@ -378,6 +379,7 @@ mod tests {
             sandbox_guard: std::sync::Arc::new(tokio::sync::RwLock::new(sandbox_guard)),
             server_api_key: None,
             running_tasks: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            session_event_txs: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         }
     }
 

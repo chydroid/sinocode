@@ -524,7 +524,7 @@ impl AppState {
         let registry = Arc::new(ToolRegistry::default());
         let tool_context = ToolContext {
             working_dir: working_dir.clone(),
-            plan_mode: false,
+            plan_mode: Arc::new(std::sync::RwLock::new(false)),
             skip_approval: false,
             permission_mode: Arc::new(std::sync::RwLock::new(config.agent.permission_mode.clone())),
             timeout_ms: 30_000,

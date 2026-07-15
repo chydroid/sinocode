@@ -432,8 +432,9 @@ impl StdioMcpClient {
         });
 
         let result = tokio::select! {
-            res = self.send_request_with_id(id, "tools/call", params) => res,
+            biased;
             _ = token.cancelled() => Err(ToolError::Cancelled),
+            res = self.send_request_with_id(id, "tools/call", params) => res,
         };
 
         self.pending_requests.write().await.remove(&id);

@@ -81,6 +81,9 @@ pub async fn chat(
     // 创建流式事件 channel
     let (tx, rx) = tokio::sync::mpsc::channel::<SseEvent>(64);
 
+    // 在 spawn 前 clone tx，供 register_task 使用（tx 会被 move 到 spawn 闭包内）
+    let tx_for_register = tx.clone();
+
     // 在后台启动推理任务
     let router = state.router.clone();
     let executor = state.executor.clone();
@@ -90,7 +93,7 @@ pub async fn chat(
     let session_id_clone = session_id.clone();
     let user_message = req.message.clone();
     let model_clone = model.clone();
-    let running_tasks = state.running_tasks.clone();
+    let state_clone = state.clone();
 
     let task_handle = tokio::spawn(async move {
         // 获取路由器中的提供商，clone 后立即释放读锁，避免阻塞其他推理请求
@@ -101,6 +104,8 @@ pub async fn chat(
 
         if let Some(provider) = provider {
             // 执行插件 pre-chat hook
+            // 注意：plugin_runtime 读锁在 execute_hooks().await 期间持有，
+            // 但 plugin_runtime 写操作极少（仅热重载配置时），影响可接受
             {
                 let runtime = plugin_runtime.read().await;
                 let mut context = cncoder_plugins::hooks::HookContext::new(
@@ -209,28 +214,29 @@ pub async fn chat(
                         .await;
 
                     // 沙箱权限检查
-                    {
+                    // 先取出 check 结果并 drop 读锁，避免 guard 跨 tx.send().await 持有
+                    let sandbox_check = {
                         let guard = sandbox_guard.read().await;
-                        let check = guard.permissions().check_command(&tc.function.name);
-                        if !check.is_allowed() {
-                            let deny_reason = match &check {
-                                cncoder_sandbox::permission::ApprovalResult::Denied { reason } => reason.clone(),
-                                _ => "操作被拒绝".to_string(),
-                            };
-                            let _ = tx
-                                .send(SseEvent::ToolResult {
-                                    call_id: tc.id.clone(),
-                                    tool_name: tc.function.name.clone(),
-                                    success: false,
-                                    content: format!("沙箱策略拒绝: {}", deny_reason),
-                                })
-                                .await;
-                            messages.push(cncoder_models::types::ChatMessage::tool_result(
-                                &tc.id,
-                                format!("沙箱策略拒绝: {}", deny_reason),
-                            ));
-                            continue;
-                        }
+                        guard.permissions().check_command(&tc.function.name)
+                    };
+                    if !sandbox_check.is_allowed() {
+                        let deny_reason = match &sandbox_check {
+                            cncoder_sandbox::permission::ApprovalResult::Denied { reason } => reason.clone(),
+                            _ => "操作被拒绝".to_string(),
+                        };
+                        let _ = tx
+                            .send(SseEvent::ToolResult {
+                                call_id: tc.id.clone(),
+                                tool_name: tc.function.name.clone(),
+                                success: false,
+                                content: format!("沙箱策略拒绝: {}", deny_reason),
+                            })
+                            .await;
+                        messages.push(cncoder_models::types::ChatMessage::tool_result(
+                            &tc.id,
+                            format!("沙箱策略拒绝: {}", deny_reason),
+                        ));
+                        continue;
                     }
 
                     // 执行工具
@@ -293,13 +299,12 @@ pub async fn chat(
                 .await;
         }
 
-        // 任务完成后注销句柄，允许该会话发起新推理
-        let mut tasks = running_tasks.write().await;
-        tasks.remove(&session_id_clone);
+        // 任务完成后注销句柄和 SSE sender，允许该会话发起新推理
+        state_clone.unregister_task(&session_id_clone).await;
     });
 
-    // 注册任务句柄（如果该会话已有运行中任务，自动取消旧的）
-    state.register_task(&session_id, task_handle).await;
+    // 注册任务句柄和 SSE sender（如果该会话已有运行中任务，自动取消旧的）
+    state.register_task(&session_id, task_handle, tx_for_register).await;
 
     // 将 mpsc receiver 转换为 SSE 流（带事件 ID 支持断线重连）
     let receiver_stream = tokio_stream::wrappers::ReceiverStream::new(rx);

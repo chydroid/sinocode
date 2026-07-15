@@ -529,7 +529,7 @@ mod tests {
     fn test_context(temp_dir: &std::path::Path) -> ToolContext {
         ToolContext {
             working_dir: temp_dir.to_string_lossy().to_string(),
-            plan_mode: false,
+            plan_mode: Arc::new(RwLock::new(false)),
             skip_approval: true,
             permission_mode: Arc::new(RwLock::new("recommended".to_string())),
             timeout_ms: 5000,

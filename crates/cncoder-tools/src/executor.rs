@@ -285,7 +285,7 @@ impl ToolExecutor {
         let is_mcp_tool = tool_name.starts_with("mcp__");
 
         // 1. Plan Mode 检查
-        if self.context.plan_mode {
+        if *self.context.plan_mode.read().unwrap_or_else(|e| e.into_inner()) {
             if is_mcp_tool {
                 return Some(format!(
                     "Plan Mode 下不允许执行 MCP 工具 '{}'（MCP 工具默认视为高风险）",
@@ -471,7 +471,7 @@ impl ToolExecutor {
 
         // 2. Plan Mode 检查：对所有工具生效（包括 MCP 工具）
         // 用户已运行时授权的工具跳过此检查
-        if !is_user_approved && self.context.plan_mode {
+        if !is_user_approved && *self.context.plan_mode.read().unwrap_or_else(|e| e.into_inner()) {
             // MCP 工具默认视为高风险（可能产生副作用）
             if is_mcp_tool {
                 return Err(ToolError::PermissionDenied(format!(
@@ -5633,7 +5633,8 @@ fn collect_entries(source: &std::path::Path) -> std::io::Result<Vec<std::path::P
         for entry in std::fs::read_dir(current)? {
             let entry = entry?;
             let path = entry.path();
-            let rel = path.strip_prefix(base).unwrap().to_path_buf();
+            // 使用 unwrap_or 兜底，防止符号链接等场景下 strip_prefix 失败导致 panic
+            let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
             if path.is_dir() {
                 entries.push(rel);
                 walk(base, &path, entries)?;
@@ -9974,7 +9975,7 @@ mod tests {
     fn test_context(temp_dir: &std::path::Path) -> ToolContext {
         ToolContext {
             working_dir: temp_dir.to_string_lossy().to_string(),
-            plan_mode: false,
+            plan_mode: Arc::new(RwLock::new(false)),
             skip_approval: true,
             permission_mode: Arc::new(RwLock::new("recommended".to_string())),
             timeout_ms: 5000,
@@ -10006,7 +10007,7 @@ mod tests {
     async fn test_plan_mode_blocks_write() {
         let registry = Arc::new(ToolRegistry::default());
         let context = ToolContext {
-            plan_mode: true,
+            plan_mode: Arc::new(RwLock::new(true)),
             ..Default::default()
         };
         let executor = ToolExecutor::new(registry, context);

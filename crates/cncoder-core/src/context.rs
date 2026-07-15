@@ -1318,7 +1318,42 @@ impl ContextManager {
         }
 
         // 2. 分割：保留最近 N 条，中间部分压缩
-        let split_point = conversation_messages.len().saturating_sub(keep_recent);
+        let mut split_point = conversation_messages.len().saturating_sub(keep_recent);
+
+        // 向后调整分界点，确保不在 assistant(tool_calls) 和 tool_result 之间切开
+        // 否则会导致 API 400 错误：recent 段以 tool_result 开头但缺少对应的 assistant(tool_calls)
+        while split_point < conversation_messages.len() {
+            let msg = &conversation_messages[split_point];
+            if msg.role == "tool" {
+                // 向前查找是否有对应的 assistant(tool_calls)，将分界点移到 assistant 之前
+                let mut found_assistant = false;
+                for j in (0..split_point).rev() {
+                    let prev = &conversation_messages[j];
+                    if prev.role == "assistant" {
+                        if let Some(ref tcs) = prev.tool_calls {
+                            if tcs.iter().any(|tc| {
+                                msg.tool_call_id.as_deref() == Some(&tc.id)
+                            }) {
+                                split_point = j;
+                                found_assistant = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    // 遇到非 tool、非 assistant 的消息时停止回溯
+                    if prev.role != "tool" {
+                        break;
+                    }
+                }
+                if !found_assistant {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
         let to_compress = &conversation_messages[..split_point];
         let recent = &conversation_messages[split_point..];
 
@@ -1702,7 +1737,8 @@ impl ContextManager {
                         break;
                     }
                     // 跳过连续的 tool_result（它们属于同一个 assistant）
-                    if msg.role != "tool" {
+                    // 遇到非 tool、非 assistant 的消息（如 user）时停止回溯
+                    if prev.role != "tool" {
                         break;
                     }
                 }

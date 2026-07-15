@@ -1463,10 +1463,8 @@ impl ReplSession {
     /// 切换 Plan 模式
     fn toggle_plan_mode(&mut self) {
         self.plan_mode = !self.plan_mode;
-        // 同步更新工具执行上下文
-        if let Some(ctx) = Arc::get_mut(&mut self.executor) {
-            ctx.context_mut().plan_mode = self.plan_mode;
-        }
+        // 直接通过 Arc<RwLock<bool>> 写入，避免 Arc::get_mut 在引用计数 > 1 时静默失败
+        *self.executor.context().plan_mode.write().unwrap_or_else(|e| e.into_inner()) = self.plan_mode;
         // 重建 AgentLoop 以同步 Plan Mode 配置
         // （AgentLoop 没有 set_plan_mode 方法，需要重建）
         self.rebuild_agent_loop();
@@ -1489,9 +1487,7 @@ impl ReplSession {
 
         // 临时退出 plan mode 执行计划
         self.plan_mode = false;
-        if let Some(ctx) = Arc::get_mut(&mut self.executor) {
-            ctx.context_mut().plan_mode = false;
-        }
+        *self.executor.context().plan_mode.write().unwrap_or_else(|e| e.into_inner()) = false;
 
         for (i, step) in self.planned_steps.drain(..).enumerate() {
             println!("\n[{}/{}] 执行: {} (风险: {})", i + 1, steps_count, step.tool_name, step.risk_level);
@@ -1517,9 +1513,7 @@ impl ReplSession {
 
         // 恢复 plan mode
         self.plan_mode = true;
-        if let Some(ctx) = Arc::get_mut(&mut self.executor) {
-            ctx.context_mut().plan_mode = true;
-        }
+        *self.executor.context().plan_mode.write().unwrap_or_else(|e| e.into_inner()) = true;
 
         println!("\n计划执行完毕");
         Ok(())
@@ -2582,7 +2576,7 @@ fn create_executor(
 
     let context = ToolContext {
         working_dir: project_dir.to_string(),
-        plan_mode,
+        plan_mode: Arc::new(StdRwLock::new(plan_mode)),
         skip_approval: false,
         permission_mode: Arc::new(StdRwLock::new("recommended".to_string())),
         timeout_ms: 30_000,

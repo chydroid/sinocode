@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.50`
+🟡 **Alpha** | 版本 `0.1.58`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮重点修复 GUI 交互体验与权限策略一致性：（1）**文件树自动刷新**——监听 Agent 文件操作事件，write_file/edit_file/create_dir/delete_file/move_file/copy_file 完成后自动刷新左侧文件树，并新增显式刷新按钮与右键菜单刷新项；（2）**聊天记录保护**——修复手动刷新文件树等无关操作导致右侧聊天记录被清空的问题，加载历史会话时避免对当前已激活会话重复清空事件；（3）**HTML 文件编辑与高亮**——为 Monaco Editor/DiffEditor 添加 `path` 属性，确保 HTML 等文件能正确识别语言并停止持续 loading；（4）**全权模式权限策略**——`agent.rs` 根据设置中的 `permission_mode` 判断，全权模式下跳过项目内文件操作的 PermissionRequired 弹窗，仅保留 Plan Mode 只读保护。详见 [CHANGELOG.md](CHANGELOG.md)。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮重点修复并发安全与资源泄漏（9 项）：（1）**plan_mode Arc::get_mut 静默失败**——`ToolContext.plan_mode` 改为 `Arc<RwLock<bool>>`，避免引用计数 > 1 时切换 Plan 模式无法同步到执行器；（2）**select! biased**——4 处 `tokio::select!` 添加 `biased` 并前置取消信号，确保取消即时响应；（3）**compact() split point 配对检查**——分割点调整避免 `recent` 段以孤立 `tool` 消息开头导致 API 400 错误；（4）**Server cancel_task 发送终止事件**——cancel 时先发送 `SseEvent::Error` 再 abort，让客户端得知任务被取消；（5）**TUI 退出时 abort 推理任务**——避免后台任务在终端恢复后继续运行；（6）**strip_prefix unwrap panic**——改为 `unwrap_or` 兜底防符号链接场景。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 主要特性
 

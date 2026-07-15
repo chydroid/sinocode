@@ -808,7 +808,11 @@ pub struct ToolContext {
     pub working_dir: String,
 
     /// 是否为 Plan Mode（只读）
-    pub plan_mode: bool,
+    ///
+    /// 使用 `Arc<RwLock<bool>>` 支持运行时切换（如 TUI Ctrl+P、REPL toggle），
+    /// 避免 `Arc::get_mut` 在引用计数 > 1 时静默失败导致 plan_mode 无法同步。
+    #[serde(skip)]
+    pub plan_mode: Arc<RwLock<bool>>,
 
     /// 是否跳过审批
     pub skip_approval: bool,
@@ -892,7 +896,7 @@ impl Default for ToolContext {
     fn default() -> Self {
         Self {
             working_dir: ".".to_string(),
-            plan_mode: false,
+            plan_mode: Arc::new(RwLock::new(false)),
             skip_approval: false,
             permission_mode: Arc::new(RwLock::new("recommended".to_string())),
             timeout_ms: 30_000,
