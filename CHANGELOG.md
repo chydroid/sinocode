@@ -4,6 +4,71 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.64] - 2026-07-15
+
+### Added — MiMo-Code 第二轮差距提升（4 项：2 高 + 2 中）
+
+- **H1: Hook 系统增强**（`crates/cncoder-plugins/src/hooks.rs`、`crates/cncoder-core/src/agent.rs`）：
+  - 新增 `PostToolUseFailure` 独立事件，工具执行失败时触发自愈逻辑（如 MCP 重连、错误记录）
+  - Hook 支持可配置 `timeout`（秒，默认 30）和 `async_run`（fire-and-forget 模式，不阻塞主流程）
+  - `match_tool_name` 支持 `|` 管道符分隔的多个匹配器（兼容 Claude Code 语法）
+  - `run_post_tool_use_failure` 方法在 agent.rs 中处理失败路径
+- **H2: MCP 后台健康监控 + 指数退避重连**（`crates/cncoder-tools/src/mcp.rs`、`crates/cncoder-core/src/agent.rs`、`gui/src-tauri/src/lib.rs`）：
+  - `McpClient` 新增 `healthy: bool` 字段，`is_healthy()` / `mark_unhealthy()` 方法
+  - `health_check()` 改用指数退避重连：3 次重试，延迟 1s → 2s → 4s
+  - 新增 `spawn_mcp_health_watchdog()` 函数，定期（60s）执行健康检查
+  - `AgentLoop::start_mcp_health_watchdogs()` 在 `set_mcp_clients` 时自动启动 watchdog
+  - `refresh_mcp_tools()` 跳过不健康服务器，避免 30s 超时等待
+  - GUI `get_mcp_server_status` 返回 `healthy` 字段，不健康服务器跳过 `list_tools` 调用
+- **M1: 无人值守自主模式**（`crates/cncoder-core/src/agent.rs`）：
+  - `AgentLoopConfig` 新增 `autonomous_mode: bool` 配置项
+  - Goal Gate 判定任务完成（Completed/Impossible）后，自主模式直接退出循环
+  - `run_single` 循环添加 `agent_timeout_secs` 总超时检查（与单次推理超时解耦）
+- **M2: 费用报告命令 + 跨会话聚合**（`crates/cncoder-core/src/session_store.rs`、`crates/cncoder-cli/src/main.rs`）：
+  - 新增 `CostAggregate` 结构体和 `SessionStore::aggregate_costs()` 方法
+  - `/cost --all` 命令支持跨会话聚合显示历史总用量（累计费用、Token、会话数）
+  - `/cost`（无参数）显示当前会话用量并提示 `--all` 选项
+
+### Fixed
+
+- 修复 clippy `manual_pattern_char_comparison`：`matcher.split(|c| c == ',' || c == '|')` 改为 `matcher.split([',', '|'])`
+
+### Security
+
+- **H3: 内置配置文件保护**（`crates/cncoder-core/src/agent.rs`）：
+  - 新增 `check_config_protection()` 方法，拦截 write/edit/multi_edit/bash 工具对受保护配置文件的修改
+  - 受保护文件：`.mcp.json`、`.cncoder/settings.json`、`.claude/settings.json`、`.cncoder/hooks.json`、`.claude/hooks.json`、`tauri.conf.json`
+  - bash 工具排除只读操作（cat/ls/type/head/tail/get-content/show-content）
+  - 集成到串行和并发两个工具执行路径
+
+## [0.1.63] - 2026-07-15
+
+### Added — MiMo-Code 差距提升（6 项：2 高 + 3 中 + 1 低）
+
+- **G1: Few-shot 工具调用示例**（`crates/cncoder-core/src/context.rs`）：在 `DEFAULT_SYSTEM_PROMPT` 末尾嵌入工具调用 JSON 示例章节，包含 4 个典型场景（读取编辑、搜索定位、运行命令、任务列表）和注意事项，提升模型工具选择准确率。
+- **G2: Patch 归一化模糊匹配**（`crates/cncoder-tools/src/patch.rs`）：`apply_replace` 精确匹配失败后，通过 `normalize_whitespace` 归一化匹配（忽略空白/换行差异），`locate_original_segment` 将归一化偏移映射回原始文件字节区间。解决 CRLF vs LF、tab vs space 差异导致的编辑失败。
+- **M3: 审批决策跨会话持久化**（`crates/cncoder-sandbox/src/permission.rs`）：新增 `PersistentApprovalRule` 结构体，保存到 `~/.cncoder/approval_rules.json`，按项目路径隔离。`check_command` 在危险模式检查后、白名单检查前匹配持久化规则。支持 `load/add/clear` 管理方法。
+- **M4: MCP 健康检查与自动重连**（`crates/cncoder-tools/src/mcp.rs`、`crates/cncoder-tools/src/executor.rs`）：`StdioMcpClient` 新增 `is_process_alive()` 方法检查子进程存活；`McpClient` 新增 `is_alive()` 和 `health_check()` 方法（进程死亡时先 stop 再 start 重启）。`execute_mcp_tool` 在 `call_tool` 前添加健康检查，死亡时自动重启。
+- **M5: 审计日志轮转与导出**（`crates/cncoder-sandbox/src/audit.rs`）：`AuditLogger` 新增 `max_file_bytes`（默认 10MB）字段，`flush` 时检查文件大小超阈值自动轮转（`.jsonl` → `.jsonl.1` → `.jsonl.2` → `.jsonl.3`，最多保留 3 个轮转文件）。新增 `export_json()` 和 `export_csv()` 方法支持结构化导出，`csv_escape` 处理含逗号/引号/换行符的字段。
+- **L3: 工具结果缓存智能失效（mtime 校验）**（`crates/cncoder-tools/src/executor.rs`）：新增 `compute_cache_key()` 方法，对涉及文件路径的只读工具（read_file/file_info/list_directory 等）将文件/目录 mtime 纳入缓存键，文件在外部被修改后缓存自动失效。无文件路径参数的工具（grep/glob/codegraph_*）使用原有缓存键。
+
+### Fixed — Bug 修复（8 项：3 高 + 4 中 + 1 低）
+
+- **BUG-01（高）: 窗口关闭时 MCP 子进程泄漏**（`gui/src-tauri/src/lib.rs`）：窗口关闭确认回调未清理 MCP 子进程，导致僵尸进程。修复为在 `show` 回调中用 `tokio::spawn` 创建异步清理任务，遍历所有 MCP 客户端并 `stop()`。
+- **BUG-02（高）: 临时文件写入失败时泄漏 + symlink 攻击**（`crates/cncoder-tools/src/executor.rs`）：`run_python`/`run_javascript` 写入临时文件失败时不清理已创建的文件。修复为写入失败时主动 `remove_file` 清理。`make_temp_file_path` 改用 `tempfile::Builder` 的 `O_EXCL` 安全创建。
+- **BUG-03（高）: make_temp_file_path panic 风险**（`crates/cncoder-tools/src/executor.rs`）：`make_temp_file_path` 使用 `.expect()` 直接 panic。改为返回 `ToolResult<PathBuf>`，调用方用 `?` 处理错误。
+- **BUG-04（中）: 流中断时保留参数被截断的 tool_call**（`crates/cncoder-core/src/agent.rs`）：流式响应中断时，tool_call 的 arguments 可能被截断为非法 JSON，仍尝试执行导致参数解析失败。修复为流中断时验证 arguments 是否为合法 JSON，丢弃参数不完整的工具调用。
+- **BUG-05（中）: 工具参数 JSON 解析失败静默用空参数**（`crates/cncoder-core/src/agent.rs`）：4 处 `serde_json::from_str(...).unwrap_or_else(|e| { json!({}) })` 在解析失败时静默用空参数执行工具。改为 `match` 模式，解析失败时跳过执行并返回错误信息给模型。
+- **BUG-06（中）: split_command_chain 误拆引号内操作符**（`crates/cncoder-tools/src/executor.rs`）：`split_command_chain` 未跳过单引号和双引号内的操作符，导致 `echo "a && b"` 被误拆。重写为引号感知拆分，跟踪 `quote_char: Option<char>` 状态。
+- **BUG-07（低）: session_store_sqlite message_count 负值**（`crates/cncoder-core/src/session_store_sqlite.rs`）：`message_count as usize` 在 `message_count < 0` 时会发生无符号溢出。改为 `message_count.max(0) as usize`。
+- **BUG-08（中）: execute_concurrent 手动 JoinHandle 泄漏**（`crates/cncoder-tools/src/executor.rs`）：`execute_concurrent` 用手动 `Vec<JoinHandle>` 管理并发任务，任务 panic 时句柄泄漏。改用 `tokio::task::JoinSet`，drop 时自动 abort 所有未完成任务，保留原始顺序。
+
+### 验证
+
+- cargo check --workspace: 通过
+- Clippy: 0 warnings (`-D warnings`)
+- Rust tests: 全部通过
+
 ## [0.1.62] - 2026-07-15
 
 ### Added — MiMo-Code 差距提升（4 项中优先级）

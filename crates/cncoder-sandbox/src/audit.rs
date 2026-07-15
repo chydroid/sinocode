@@ -45,10 +45,16 @@ pub struct AuditLogger {
     recent_entries: VecDeque<AuditEntry>,
     /// 最大内存条目数
     max_entries: usize,
+    /// 日志文件最大字节数（超过则轮转）
+    max_file_bytes: u64,
 }
 
 /// 默认最大内存条目数
 const DEFAULT_MAX_ENTRIES: usize = 1000;
+/// 默认日志文件最大大小（10 MB）
+const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// 保留的轮转文件数量
+const MAX_ROTATED_FILES: usize = 3;
 
 impl AuditLogger {
     pub fn new(log_dir: PathBuf) -> Self {
@@ -58,6 +64,7 @@ impl AuditLogger {
             log_file,
             recent_entries: VecDeque::with_capacity(DEFAULT_MAX_ENTRIES),
             max_entries: DEFAULT_MAX_ENTRIES,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
         }
     }
 
@@ -68,6 +75,7 @@ impl AuditLogger {
             log_file,
             recent_entries: VecDeque::with_capacity(max_entries),
             max_entries,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
         }
     }
 
@@ -159,12 +167,22 @@ impl AuditLogger {
     }
 
     /// 持久化日志到磁盘（JSONL 格式：每行一个 JSON 对象）
+    ///
+    /// 写入前检查文件大小，超过 `max_file_bytes` 时自动轮转：
+    /// `sandbox_audit.jsonl` → `sandbox_audit.jsonl.1` → `sandbox_audit.jsonl.2` → ...（最多保留 3 个轮转文件）
     pub async fn flush(&self) -> SandboxResult<()> {
         // 确保目录存在
         if let Some(parent) = self.log_file.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| SandboxError::AuditError(format!("创建日志目录失败: {}", e)))?;
+        }
+
+        // 检查文件大小，超过阈值时轮转
+        if let Ok(metadata) = tokio::fs::metadata(&self.log_file).await {
+            if metadata.len() >= self.max_file_bytes {
+                self.rotate_logs().await;
+            }
         }
 
         // 将内存中的条目追加写入文件
@@ -193,6 +211,61 @@ impl AuditLogger {
         }
 
         Ok(())
+    }
+
+    /// 轮转日志文件：将现有文件重命名为 .1，.1 重命名为 .2，依此类推
+    ///
+    /// 最多保留 `MAX_ROTATED_FILES` 个轮转文件，超出数量的旧文件被删除。
+    async fn rotate_logs(&self) {
+        // 从最高编号开始删除超出数量的轮转文件
+        for i in (MAX_ROTATED_FILES..MAX_ROTATED_FILES + 2).rev() {
+            let old_path = format!("{}.{}", self.log_file.display(), i);
+            let _ = tokio::fs::remove_file(&old_path).await;
+        }
+
+        // 从高到低依次重命名
+        for i in (1..=MAX_ROTATED_FILES).rev() {
+            let src = if i == 1 {
+                self.log_file.clone()
+            } else {
+                PathBuf::from(format!("{}.{}", self.log_file.display(), i - 1))
+            };
+            let dst = PathBuf::from(format!("{}.{}", self.log_file.display(), i));
+            let _ = tokio::fs::rename(&src, &dst).await;
+        }
+        tracing::info!("审计日志已轮转（超过 {} 字节）", self.max_file_bytes);
+    }
+
+    /// 导出审计日志为 JSON 格式
+    ///
+    /// 将内存中的所有审计条目导出为 JSON 数组，便于外部工具分析或合规审计。
+    pub fn export_json(&self) -> SandboxResult<String> {
+        serde_json::to_string_pretty(&self.recent_entries.iter().collect::<Vec<_>>())
+            .map_err(|e| SandboxError::AuditError(format!("导出 JSON 失败: {}", e)))
+    }
+
+    /// 导出审计日志为 CSV 格式
+    ///
+    /// 每行一条记录，字段：id,timestamp,operation,target,risk_level,result,details
+    pub fn export_csv(&self) -> SandboxResult<String> {
+        let mut csv = String::from("id,timestamp,operation,target,risk_level,result,details\n");
+        for entry in &self.recent_entries {
+            let details = entry.details.as_deref().unwrap_or("");
+            // CSV 转义：双引号包裹含逗号/引号/换行的字段
+            let target = csv_escape(&entry.target);
+            let details = csv_escape(details);
+            csv.push_str(&format!(
+                "{},{},{:?},{},{:?},{:?},{}\n",
+                entry.id,
+                entry.timestamp,
+                entry.operation,
+                target,
+                entry.risk_level,
+                entry.result,
+                details
+            ));
+        }
+        Ok(csv)
     }
 
     /// 加载历史日志
@@ -240,6 +313,15 @@ impl AuditLogger {
     /// 获取日志文件路径
     pub fn log_file_path(&self) -> &PathBuf {
         &self.log_file
+    }
+}
+
+/// CSV 字段转义：如果字段包含逗号、引号或换行符，用双引号包裹并将内部引号双写
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
     }
 }
 

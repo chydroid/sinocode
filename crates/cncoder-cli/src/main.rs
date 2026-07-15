@@ -3691,7 +3691,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             println!("  /style <style>   设置输出风格 (default/explanatory/learning/自定义)");
             println!("  /batch t1 | t2   并行执行多个任务（在独立 worktree 中）");
             println!("  /context         显示上下文使用情况");
-            println!("  /cost            显示 Token 用量与成本估算");
+            println!("  /cost [--all]    显示 Token 用量与成本（--all 跨会话汇总）");
             println!("  /agents          列出自定义 Agent");
             println!("  /agent <name> [args]  调用自定义 Agent");
             println!("  /plugin [list|install|uninstall|search|marketplace|enable|disable]  插件/技能管理");
@@ -4041,38 +4041,63 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             }
         }
         "/cost" => {
-            // 显示 Token 用量与成本估算
-            let prompt_tokens = session.total_prompt_tokens;
-            let completion_tokens = session.total_completion_tokens;
-            let total_tokens = prompt_tokens + completion_tokens;
+            // /cost          显示当前会话用量
+            // /cost --all    跨会话聚合显示历史总用量
+            if args.trim() == "--all" {
+                // 跨会话聚合
+                match cncoder_core::session_store::SessionStore::default_path() {
+                    Ok(store) => match store.aggregate_costs().await {
+                        Ok(agg) => {
+                            println!("┌─ 跨会话费用汇总（{} 个会话）────────┐", agg.session_count);
+                            println!("│                                      │");
+                            println!("│ 累计输入 Token:  {:>10}            │", agg.total_input_tokens);
+                            println!("│ 累计输出 Token:  {:>10}            │", agg.total_output_tokens);
+                            println!("│ 累计总 Token:    {:>10}            │", agg.total_input_tokens + agg.total_output_tokens);
+                            println!("│                                      │");
+                            println!("│ 累计成本:        ${:.6}            │", agg.total_cost_usd);
+                            println!("│ 平均每会话:      ${:.6}            │", agg.total_cost_usd / agg.session_count.max(1) as f64);
+                            println!("└──────────────────────────────────────┘");
+                        }
+                        Err(e) => println!("[错误] 聚合费用失败: {}", e),
+                    },
+                    Err(e) => println!("[错误] 无法定位会话存储目录: {}", e),
+                }
+            } else {
+                // 显示当前会话 Token 用量与成本估算
+                let prompt_tokens = session.total_prompt_tokens;
+                let completion_tokens = session.total_completion_tokens;
+                let total_tokens = prompt_tokens + completion_tokens;
 
-            // 简单的成本估算（基于常见模型定价）
-            let (input_rate, output_rate) = match session.current_model.to_lowercase().as_str() {
-                m if m.contains("gpt-4o") => (2.5, 10.0),        // $/M tokens
-                m if m.contains("gpt-4") => (30.0, 60.0),
-                m if m.contains("claude-sonnet") => (3.0, 15.0),
-                m if m.contains("claude-opus") => (15.0, 75.0),
-                m if m.contains("claude-haiku") => (0.25, 1.25),
-                m if m.contains("deepseek") => (0.14, 0.28),
-                m if m.contains("qwen") => (0.5, 1.5),
-                _ => (3.0, 15.0), // 默认按 Sonnet 价格
-            };
+                // 简单的成本估算（基于常见模型定价）
+                let (input_rate, output_rate) = match session.current_model.to_lowercase().as_str() {
+                    m if m.contains("gpt-4o") => (2.5, 10.0),        // $/M tokens
+                    m if m.contains("gpt-4") => (30.0, 60.0),
+                    m if m.contains("claude-sonnet") => (3.0, 15.0),
+                    m if m.contains("claude-opus") => (15.0, 75.0),
+                    m if m.contains("claude-haiku") => (0.25, 1.25),
+                    m if m.contains("deepseek") => (0.14, 0.28),
+                    m if m.contains("qwen") => (0.5, 1.5),
+                    _ => (3.0, 15.0), // 默认按 Sonnet 价格
+                };
 
-            let input_cost = (prompt_tokens as f64 / 1_000_000.0) * input_rate;
-            let output_cost = (completion_tokens as f64 / 1_000_000.0) * output_rate;
-            let total_cost = input_cost + output_cost;
+                let input_cost = (prompt_tokens as f64 / 1_000_000.0) * input_rate;
+                let output_cost = (completion_tokens as f64 / 1_000_000.0) * output_rate;
+                let total_cost = input_cost + output_cost;
 
-            println!("┌─ Token 用量与成本 ──────────────────┐");
-            println!("│ 模型: {:<30} │", session.current_model);
-            println!("│                                      │");
-            println!("│ 输入 Token:  {:>10} (${:.6})      │", prompt_tokens, input_cost);
-            println!("│ 输出 Token:  {:>10} (${:.6})      │", completion_tokens, output_cost);
-            println!("│ 总 Token:    {:>10}                │", total_tokens);
-            println!("│                                      │");
-            println!("│ 总成本:      ${:.6}                │", total_cost);
-            println!("│ 输入价格:    ${:.2}/M tokens       │", input_rate);
-            println!("│ 输出价格:    ${:.2}/M tokens       │", output_rate);
-            println!("└──────────────────────────────────────┘");
+                println!("┌─ Token 用量与成本（当前会话）──────┐");
+                println!("│ 模型: {:<30} │", session.current_model);
+                println!("│                                      │");
+                println!("│ 输入 Token:  {:>10} (${:.6})      │", prompt_tokens, input_cost);
+                println!("│ 输出 Token:  {:>10} (${:.6})      │", completion_tokens, output_cost);
+                println!("│ 总 Token:    {:>10}                │", total_tokens);
+                println!("│                                      │");
+                println!("│ 总成本:      ${:.6}                │", total_cost);
+                println!("│ 输入价格:    ${:.2}/M tokens       │", input_rate);
+                println!("│ 输出价格:    ${:.2}/M tokens       │", output_rate);
+                println!("│                                      │");
+                println!("│ 提示: /cost --all 查看跨会话汇总    │");
+                println!("└──────────────────────────────────────┘");
+            }
         }
         "/init" => {
             // 生成 CNCODER.md 初稿

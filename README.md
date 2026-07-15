@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.62`
+🟡 **Alpha** | 版本 `0.1.64`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮实施 4 项 MiMo 差距提升 + 7 项 bug 修复：（1）**LLM 摘要质量优化**——compact prompt 显式保留工具调用关键信息；（2）**子代理费用上限**——`SubagentConfig` 新增 `cost_cap` 字段防止失控消耗；（3）**退避 jitter + cap**——指数退避加上限和随机抖动防止重试风暴；（4）**会话持久化与恢复**——启动时自动恢复上次活跃会话；（5）**后台命令白名单绕过**——修复 background 路径 glob-to-regex 未锚定；（6）**sandbox_check 逻辑错误**——修复将工具名当命令检查；（7）**临时文件 symlink 风险**——改用 `tempfile::Builder` 安全创建。详见 [CHANGELOG.md](CHANGELOG.md)。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮实施 6 项 MiMo 差距提升 + 8 项 bug 修复：（1）**Few-shot 工具调用示例**——system prompt 嵌入 JSON 示例提升准确率；（2）**Patch 归一化模糊匹配**——忽略空白/换行差异精确映射回原文；（3）**审批决策跨会话持久化**——`~/.cncoder/approval_rules.json` 按项目隔离；（4）**MCP 健康检查与自动重连**——进程死亡自动重启；（5）**审计日志轮转与导出**——10MB 自动轮转 + JSON/CSV 导出；（6）**工具结果缓存 mtime 智能失效**——文件外部修改后缓存自动过期。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 主要特性
 

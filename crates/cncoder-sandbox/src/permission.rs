@@ -130,10 +130,28 @@ fn normalize_path(path: &Path) -> PathBuf {
     components.iter().collect()
 }
 
+/// 持久化的审批规则（跨会话生效）
+///
+/// 用户在审批 UI 中选择"始终允许"时，规则会保存到 `~/.cncoder/approval_rules.json`，
+/// 后续会话自动应用，避免重复确认同类操作。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PersistentApprovalRule {
+    /// 规则匹配模式（命令前缀或精确匹配）
+    pub pattern: String,
+    /// 操作类型
+    pub operation: String,
+    /// 项目路径（按项目隔离规则）
+    pub project_path: String,
+    /// 创建时间
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// 权限管理器
 pub struct PermissionManager {
     config: SandboxConfig,
     permissions: Vec<Permission>,
+    /// 持久化审批规则（跨会话生效）
+    persistent_rules: Vec<PersistentApprovalRule>,
 }
 
 impl PermissionManager {
@@ -141,7 +159,112 @@ impl PermissionManager {
         Self {
             config,
             permissions: Vec::new(),
+            persistent_rules: Vec::new(),
         }
+    }
+
+    /// 获取持久化规则文件的路径
+    fn rules_file_path() -> std::path::PathBuf {
+        dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(".cncoder")
+            .join("approval_rules.json")
+    }
+
+    /// 加载持久化审批规则
+    pub fn load_persistent_rules(&mut self, project_path: &str) {
+        let path = Self::rules_file_path();
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                match serde_json::from_str::<Vec<PersistentApprovalRule>>(&content) {
+                    Ok(rules) => {
+                        // 仅加载当前项目的规则
+                        self.persistent_rules = rules
+                            .into_iter()
+                            .filter(|r| r.project_path == project_path)
+                            .collect();
+                        tracing::info!(
+                            "已加载 {} 条持久化审批规则（项目: {}）",
+                            self.persistent_rules.len(),
+                            project_path
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!("解析 approval_rules.json 失败: {}", e);
+                    }
+                }
+            }
+            Err(_) => {
+                // 文件不存在是正常情况，无需警告
+                tracing::debug!("approval_rules.json 不存在，使用空规则列表");
+            }
+        }
+    }
+
+    /// 添加持久化审批规则并保存
+    pub fn add_persistent_rule(&mut self, pattern: String, operation: String, project_path: String) {
+        let rule = PersistentApprovalRule {
+            pattern: pattern.clone(),
+            operation: operation.clone(),
+            project_path: project_path.clone(),
+            created_at: chrono::Utc::now(),
+        };
+        self.persistent_rules.push(rule);
+
+        // 保存到文件（合并全局规则）
+        self.save_persistent_rules();
+    }
+
+    /// 保存所有项目的持久化规则到文件
+    fn save_persistent_rules(&self) {
+        let path = Self::rules_file_path();
+
+        // 先加载文件中已有的其他项目规则
+        let mut all_rules: Vec<PersistentApprovalRule> = Vec::new();
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(existing) = serde_json::from_str::<Vec<PersistentApprovalRule>>(&content) {
+                all_rules = existing;
+            }
+        }
+
+        // 用当前内存中的规则替换同项目的规则
+        let current_project = self
+            .persistent_rules
+            .first()
+            .map(|r| r.project_path.clone())
+            .unwrap_or_default();
+        all_rules.retain(|r| r.project_path != current_project);
+        all_rules.extend(self.persistent_rules.iter().cloned());
+
+        // 确保目录存在
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        match serde_json::to_string_pretty(&all_rules) {
+            Ok(json) => {
+                if let Err(e) = std::fs::write(&path, json) {
+                    tracing::warn!("保存 approval_rules.json 失败: {}", e);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("序列化 approval_rules 失败: {}", e);
+            }
+        }
+    }
+
+    /// 检查命令是否匹配持久化的"始终允许"规则
+    fn matches_persistent_rule(&self, command: &str, operation: &str) -> bool {
+        self.persistent_rules.iter().any(|rule| {
+            rule.operation == operation
+                && (command.starts_with(&rule.pattern) || command == rule.pattern)
+        })
+    }
+
+    /// 清除当前项目的所有持久化规则
+    pub fn clear_persistent_rules(&mut self) {
+        self.persistent_rules.clear();
+        self.save_persistent_rules();
     }
 
     /// 检查操作是否被允许，返回审批结果
@@ -188,6 +311,12 @@ impl PermissionManager {
                     reason: format!("命令包含危险模式: {}", pattern),
                 };
             }
+        }
+
+        // 1.5. 检查持久化审批规则（用户之前选过"始终允许"的命令）
+        // 注意：危险模式检查优先，即使有持久化规则也不允许危险命令
+        if self.matches_persistent_rule(command_trimmed, "CommandExecute") {
+            return ApprovalResult::AutoApproved;
         }
 
         // 2. 检查 Windows 危险命令

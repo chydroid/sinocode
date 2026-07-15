@@ -310,6 +310,24 @@ impl StdioMcpClient {
         self.progress_tx = Some(tx);
     }
 
+    /// 检查子进程是否仍在运行
+    ///
+    /// 用于健康检查：child 为 None 说明未启动或已停止；
+    /// child 为 Some 但 try_wait 返回 Ok(Some(_)) 说明进程已退出。
+    pub fn is_process_alive(&mut self) -> bool {
+        match &mut self.child {
+            None => false,
+            Some(child) => {
+                // try_wait 返回 Ok(None) 表示进程仍在运行
+                match child.try_wait() {
+                    Ok(None) => true,
+                    Ok(Some(_)) => false, // 进程已退出
+                    Err(_) => false,      // 无法获取状态，视为不可用
+                }
+            }
+        }
+    }
+
     /// 启动 MCP 服务器并初始化
     async fn start(&mut self) -> ToolResult<()> {
         if self.child.is_some() {
@@ -1181,6 +1199,8 @@ pub struct McpClient {
     server_name: String,
     /// 内部传输客户端
     inner: McpClientInner,
+    /// 健康状态标志（health_check 失败后标记为 false，成功后标记为 true）
+    healthy: bool,
 }
 
 /// 共享的单个 MCP 客户端（Arc<Mutex<>> 包装，支持细粒度并发）
@@ -1204,6 +1224,7 @@ impl McpClient {
         Self {
             server_name: name,
             inner: McpClientInner::Stdio(Box::new(StdioMcpClient::new(config))),
+            healthy: true,
         }
     }
 
@@ -1220,6 +1241,7 @@ impl McpClient {
                 Ok(Self {
                     server_name: "stdio-server".to_string(),
                     inner: McpClientInner::Stdio(Box::new(StdioMcpClient::new(server_config))),
+                    healthy: true,
                 })
             }
             McpTransportConfig::Http { url, headers } => {
@@ -1229,6 +1251,7 @@ impl McpClient {
                         url.clone(),
                         headers.clone(),
                     )?),
+                    healthy: true,
                 })
             }
         }
@@ -1262,6 +1285,112 @@ impl McpClient {
                 Ok(())
             }
         }
+    }
+
+    /// 检查 MCP 服务器是否存活
+    ///
+    /// 对于 stdio 客户端，检查子进程是否仍在运行；
+    /// 对于 HTTP 客户端，总是返回 true（HTTP 是无状态连接，实际可用性在调用时体现）。
+    pub fn is_alive(&mut self) -> bool {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => {
+                // 通过访问 child 字段检查进程状态
+                // child 是 Option<Child>，如果为 None 说明已停止
+                // 如果 Some，用 try_wait 检查是否已退出
+                client.is_process_alive()
+            }
+            McpClientInner::Http(_) => true,
+        }
+    }
+
+    /// 健康检查：检查服务器存活状态，对已死亡的 stdio 服务器尝试指数退避重连
+    ///
+    /// 返回 true 表示服务器可用（存活或重启成功），false 表示不可用。
+    /// 重连采用指数退避策略：最多 3 次重试，延迟分别为 1s、2s、4s。
+    /// 成功后 `self.healthy` 置为 true，失败后置为 false。
+    pub async fn health_check(&mut self) -> bool {
+        if self.is_alive() {
+            self.healthy = true;
+            return true;
+        }
+
+        // 进程已死，尝试指数退避重连
+        tracing::warn!(
+            "MCP 服务器 [{}] 进程已退出，尝试指数退避重连",
+            self.server_name
+        );
+
+        // 先清理旧状态
+        if let Err(e) = self.stop().await {
+            tracing::warn!("清理旧 MCP 会话失败（可忽略）: {}", e);
+        }
+
+        // 指数退避重连：3 次重试，延迟 1s → 2s → 4s
+        let max_retries = 3u32;
+        for attempt in 1..=max_retries {
+            if attempt > 1 {
+                let delay = std::time::Duration::from_secs(1u64 << (attempt - 2));
+                tracing::debug!(
+                    "MCP 服务器 [{}] 第 {} 次重试前等待 {:?}",
+                    self.server_name,
+                    attempt,
+                    delay
+                );
+                tokio::time::sleep(delay).await;
+            }
+
+            match self.start().await {
+                Ok(()) => {
+                    self.healthy = true;
+                    tracing::info!(
+                        "MCP 服务器 [{}] 第 {}/{} 次重连成功",
+                        self.server_name,
+                        attempt,
+                        max_retries
+                    );
+                    return true;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "MCP 服务器 [{}] 第 {}/{} 次重连失败: {}",
+                        self.server_name,
+                        attempt,
+                        max_retries,
+                        e
+                    );
+                    // 清理失败状态，为下次重试做准备
+                    if let Err(stop_err) = self.stop().await {
+                        tracing::debug!(
+                            "MCP 服务器 [{}] 重试间清理失败（可忽略）: {}",
+                            self.server_name,
+                            stop_err
+                        );
+                    }
+                }
+            }
+        }
+
+        self.healthy = false;
+        tracing::error!(
+            "MCP 服务器 [{}] 指数退避重连全部失败（{} 次），标记为不健康",
+            self.server_name,
+            max_retries
+        );
+        false
+    }
+
+    /// 获取健康状态标志（不触发实际检查）
+    ///
+    /// 返回最近一次 `health_check` 的结果。初始为 true，检查失败后置为 false。
+    pub fn is_healthy(&self) -> bool {
+        self.healthy
+    }
+
+    /// 标记客户端为不健康状态
+    ///
+    /// 供外部组件（如调用超时、协议错误时）主动标记，避免反复尝试已知不可用的服务器。
+    pub fn mark_unhealthy(&mut self) {
+        self.healthy = false;
     }
 
     /// 列出可用工具
@@ -1371,6 +1500,65 @@ impl McpClient {
             }
         }
     }
+}
+
+// =============================================================================
+// 后台健康监控 watchdog
+// =============================================================================
+
+/// 启动 MCP 客户端后台健康监控 watchdog
+///
+/// 定期对 MCP 客户端执行 `health_check()`，自动重连已死亡的 stdio 服务器。
+/// 健康检查失败后客户端被标记为不健康，executor 可通过 `is_healthy()` 跳过不可用服务器。
+///
+/// # 参数
+/// - `client`: 共享的 MCP 客户端（Arc<Mutex<McpClient>>）
+/// - `interval`: 检查间隔（推荐 60s，过短会增加系统负担）
+/// - `cancellation_token`: 取消令牌，用于优雅停止 watchdog
+///
+/// # 返回
+/// watchdog 任务的 JoinHandle，可用于等待任务结束
+pub fn spawn_mcp_health_watchdog(
+    client: SharedMcpClient,
+    interval: std::time::Duration,
+    cancellation_token: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        // 跳过第一次立即触发（启动时刚 initialize 过，无需立即检查）
+        ticker.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => {
+                    tracing::debug!("MCP 健康 watchdog 已停止");
+                    break;
+                }
+                _ = ticker.tick() => {
+                    // 锁定客户端执行健康检查，检查完成后立即释放锁
+                    let healthy = {
+                        let mut guard = match client.try_lock() {
+                            Ok(g) => g,
+                            Err(_) => {
+                                tracing::trace!(
+                                    "MCP 客户端正忙，跳过本次健康检查"
+                                );
+                                continue;
+                            }
+                        };
+                        guard.health_check().await
+                    };
+
+                    if !healthy {
+                        tracing::warn!(
+                            "MCP 健康 watchdog：服务器标记为不健康，下次检查将尝试重连"
+                        );
+                    }
+                }
+            }
+        }
+    })
 }
 
 // =============================================================================

@@ -512,6 +512,8 @@ impl PluginCompatLayer {
             matcher: entry.matcher,
             enabled: true,
             status_message: entry.status_message,
+            timeout: None,
+            async_run: false,
         })
     }
 

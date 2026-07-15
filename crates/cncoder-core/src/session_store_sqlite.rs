@@ -172,7 +172,7 @@ impl SqliteIndex {
                     updated_at,
                     status,
                     model,
-                    message_count: message_count as usize,
+                    message_count: message_count.max(0) as usize,
                     parent_session_id,
                 })
             })

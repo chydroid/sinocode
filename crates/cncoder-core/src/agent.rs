@@ -1039,6 +1039,16 @@ pub struct AgentLoopConfig {
     /// 本字段是整个会话的累计 token 配额。None 表示不限制。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_cap: Option<u64>,
+
+    /// 无人值守自主模式：任务完成后自动退出循环，不等待用户输入
+    ///
+    /// 借鉴 Claude Code headless 模式和 MiMo-Code 的 unattended 模式。
+    /// 启用后，当 Goal Gate 判定任务完成（Completed/Impossible）时，
+    /// Agent 不再进入 Idle 等待，而是直接退出 run() 循环。
+    /// 适用于 CI/CD、定时任务、批处理等无人值守场景。
+    /// 安全限制（max_iterations / agent_timeout_secs / cost_cap / token_cap）仍然生效。
+    #[serde(default)]
+    pub autonomous_mode: bool,
 }
 
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
@@ -1073,6 +1083,7 @@ impl Default for AgentLoopConfig {
             goal_judge_model: None,
             cost_cap: None,
             token_cap: None,
+            autonomous_mode: false,
         }
     }
 }
@@ -1527,6 +1538,12 @@ pub struct AgentLoop {
     /// 当 `AgentLoopConfig.goal_judge_model` 配置时创建。在 `goal_gate_check`
     /// 中，启发式规则返回 NeedsMoreWork 时，调用此评估器做独立 judge 评估。
     goal_evaluator: Option<GoalEvaluator>,
+
+    /// MCP 后台健康监控 watchdog 任务句柄
+    ///
+    /// 每次 `set_mcp_clients` / `set_mcp_clients_shared` 时重建。
+    /// 旧句柄先 abort 再替换，避免重复 watchdog。
+    mcp_watchdog_handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl AgentLoop {
@@ -1666,6 +1683,7 @@ impl AgentLoop {
             memory_checkpoint: None,
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             goal_evaluator,
+            mcp_watchdog_handles: Vec::new(),
         }
     }
 
@@ -1956,6 +1974,90 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         true
     }
 
+    /// 内置配置文件保护检查
+    ///
+    /// 防止 AI agent 修改自身配置文件（安全风险：恶意 MCP 服务器注入、hook 篡改等）。
+    /// 拦截 write/edit/multi_edit/bash 工具对受保护配置文件的修改。
+    ///
+    /// 返回 `Some(reason)` 表示操作被拦截，`None` 表示允许。
+    fn check_config_protection(&self, tool_name: &str, args: &serde_json::Value) -> Option<String> {
+        /// 受保护的配置文件模式（匹配文件名或路径后缀）
+        const PROTECTED_PATTERNS: &[&str] = &[
+            ".mcp.json",
+            ".cncoder/settings.json",
+            ".claude/settings.json",
+            ".cncoder/hooks.json",
+            ".claude/hooks.json",
+            "tauri.conf.json",
+        ];
+
+        /// 检查路径是否匹配受保护模式
+        fn is_protected(path: &str) -> bool {
+            let normalized = path.replace('\\', "/");
+            let lower = normalized.to_lowercase();
+            PROTECTED_PATTERNS
+                .iter()
+                .any(|p| lower.ends_with(&p.to_lowercase()))
+        }
+
+        match tool_name {
+            "write" | "edit" | "multi_edit" => {
+                // 提取 file_path 参数
+                let file_path = args
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+
+                if is_protected(file_path) {
+                    return Some(format!(
+                        "配置文件保护：禁止 AI 直接修改受保护的配置文件 '{}'。\
+                         如需修改，请手动编辑或通过 /mcp 等专用命令操作。",
+                        file_path
+                    ));
+                }
+
+                // multi_edit 的 edits 数组中每个条目也有 file_path（同上，已检查）
+                None
+            }
+            "bash" => {
+                // 检查 bash 命令是否涉及受保护文件（重定向、sed、echo 等）
+                let command = args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+
+                if command.is_empty() {
+                    return None;
+                }
+
+                // 检查命令中是否引用了受保护文件
+                for pattern in PROTECTED_PATTERNS {
+                    if command.to_lowercase().contains(&pattern.to_lowercase()) {
+                        // 排除只读操作（cat、ls、type、head、tail 等纯查看命令）
+                        let cmd_trimmed = command.trim().to_lowercase();
+                        let is_read_only = cmd_trimmed.starts_with("cat ")
+                            || cmd_trimmed.starts_with("ls ")
+                            || cmd_trimmed.starts_with("type ")
+                            || cmd_trimmed.starts_with("head ")
+                            || cmd_trimmed.starts_with("tail ")
+                            || cmd_trimmed.starts_with("get-content ")
+                            || cmd_trimmed.starts_with("show-content ");
+
+                        if !is_read_only {
+                            return Some(format!(
+                                "配置文件保护：禁止 AI 通过 bash 修改受保护的配置文件 '{}'。\
+                                 如需修改，请手动编辑或通过专用命令操作。",
+                                pattern
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// 执行 PostToolUse hooks
     async fn run_post_tool_use(&self, tool_name: &str, args: &serde_json::Value, result_content: &str) {
         if let Some(ref hook_manager) = self.state.hook_manager {
@@ -1970,6 +2072,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             };
             let hm = hook_manager.read().await;
             hm.execute_hooks(HookEvent::PostToolUse, &context).await;
+        }
+    }
+
+    /// 执行 PostToolUseFailure hooks（工具执行失败时触发，独立于 PostToolUse）
+    ///
+    /// 用于失败时的自愈逻辑（如 MCP 重连、错误记录、治理事件捕获等）。
+    async fn run_post_tool_use_failure(&self, tool_name: &str, args: &serde_json::Value, error_content: &str) {
+        if let Some(ref hook_manager) = self.state.hook_manager {
+            let context = HookContext {
+                event: HookEvent::PostToolUseFailure,
+                tool_name: Some(tool_name.to_string()),
+                tool_args: Some(args.clone()),
+                tool_result: Some(serde_json::Value::String(error_content.to_string())),
+                user_input: None,
+                session_id: None,
+                file_path: None,
+            };
+            let hm = hook_manager.read().await;
+            hm.execute_hooks(HookEvent::PostToolUseFailure, &context).await;
         }
     }
 
@@ -1994,6 +2115,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 将 MCP 工具添加到工具列表和注册表
         self.refresh_mcp_tools().await;
+
+        // 启动后台健康监控 watchdog
+        self.start_mcp_health_watchdogs().await;
     }
 
     /// 设置共享的 MCP 客户端列表
@@ -2012,6 +2136,45 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 将 MCP 工具添加到工具列表和注册表
         self.refresh_mcp_tools().await;
+
+        // 启动后台健康监控 watchdog
+        self.start_mcp_health_watchdogs().await;
+    }
+
+    /// 为所有 MCP 客户端启动后台健康监控 watchdog
+    ///
+    /// 先 abort 旧的 watchdog 任务，再为当前每个 MCP 客户端创建新的 watchdog。
+    /// watchdog 定期执行 `health_check()`，自动重连已死亡的 stdio 服务器，
+    /// 失败后标记 `healthy = false`，executor 可据此跳过不可用服务器。
+    async fn start_mcp_health_watchdogs(&mut self) {
+        // abort 旧的 watchdog 任务
+        for handle in self.mcp_watchdog_handles.drain(..) {
+            handle.abort();
+        }
+
+        let Some(ref clients) = self.mcp_clients else {
+            return;
+        };
+
+        // 为每个客户端创建独立 watchdog（短暂锁住 Vec 仅用于克隆 Arc）
+        let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
+            let guard = clients.lock().await;
+            guard.iter().map(Arc::clone).collect()
+        };
+
+        for client_arc in client_arcs {
+            let handle = cncoder_tools::mcp::spawn_mcp_health_watchdog(
+                client_arc,
+                std::time::Duration::from_secs(60),
+                self.cancellation_token.clone(),
+            );
+            self.mcp_watchdog_handles.push(handle);
+        }
+
+        let count = self.mcp_watchdog_handles.len();
+        if count > 0 {
+            info!("已启动 {} 个 MCP 健康 watchdog（间隔 60s）", count);
+        }
     }
 
     /// 刷新 MCP 工具到工具定义列表和注册表
@@ -2047,6 +2210,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 // 修复：使用 timeout 包装 list_tools 调用，避免 MCP 服务器无响应时
                 // 长时间持有客户端锁阻塞同一服务器的所有其他操作。
                 let mut client = client_arc.lock().await;
+
+                // 快速跳过不健康服务器（watchdog 已标记），避免 30s 超时等待
+                if !client.is_healthy() {
+                    warn!(
+                        "MCP 服务器 '{}' 标记为不健康，跳过工具列表刷新（等待 watchdog 重连）",
+                        server_name
+                    );
+                    continue;
+                }
+
                 let list_result = tokio::time::timeout(
                     std::time::Duration::from_secs(30),
                     client.list_tools(),
@@ -2262,6 +2435,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 }
             }
 
+            // ── 总超时检查（agent_timeout_secs）──
+            // 与单次推理超时（inference_timeout_secs）解耦，保护整个 run_single 循环
+            let elapsed_secs = start.elapsed().as_secs();
+            if elapsed_secs >= self.config.agent_timeout_secs {
+                warn!(
+                    "Agent 运行时间 {}s 超过总超时 {}s，终止推理循环",
+                    elapsed_secs, self.config.agent_timeout_secs
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(format!(
+                        "运行超时（{}s / {}s），推理已停止",
+                        elapsed_secs, self.config.agent_timeout_secs
+                    )))
+                    .await;
+                success = false;
+                break;
+            }
+
             // Token 预算硬上限检查：超限时触发强制压缩，压缩失败则终止循环
             let current_tokens = self.context.token_usage();
             let total_capacity = self.context.budget().total_capacity;
@@ -2457,11 +2649,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 执行工具调用
             for tc in &tool_calls {
                 let tool_name = &tc.function.name;
-                let args: serde_json::Value =
-                    serde_json::from_str(&tc.function.arguments).unwrap_or_else(|e| {
-                    tracing::warn!("工具参数 JSON 解析失败: {} (原始: {})", e, tc.function.arguments);
-                    serde_json::json!({})
-                });
+                let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!(
+                            "工具参数 JSON 解析失败: {} (原始: {})",
+                            e,
+                            tc.function.arguments
+                        );
+                        // 参数解析失败，跳过执行并向模型反馈错误，让其重新调用
+                        self.messages.push(ChatMessage::tool_result(
+                            &tc.id,
+                            format!(
+                                "工具参数 JSON 解析失败: {}。请检查参数格式后重新调用。",
+                                e
+                            ),
+                        ));
+                        continue;
+                    }
+                };
 
                 // 执行工具
                 let result = self.executor.execute(tool_name, &args).await;
@@ -2602,6 +2808,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 content.len(),
                 err
             );
+            // 流中断时验证每个 tool_call 的 arguments 是否为合法 JSON
+            // 参数被截断的不完整调用必须丢弃，否则会导致工具执行失败
+            tool_calls_map.retain(|_, tc| {
+                let args_valid = tc.function.arguments.is_empty()
+                    || serde_json::from_str::<serde_json::Value>(&tc.function.arguments).is_ok();
+                if !args_valid {
+                    warn!(
+                        "丢弃参数不完整的工具调用 [{}]: arguments 被截断",
+                        tc.function.name
+                    );
+                }
+                args_valid
+            });
         }
 
         let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
@@ -5395,6 +5614,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 }
             }
 
+            // ── 无人值守自主模式：任务完成后自动退出 ──
+            // Goal Gate 已判定 Completed 或 Impossible，自主模式下直接退出循环
+            if self.config.autonomous_mode {
+                info!("自主模式：任务完成，退出 Agent 循环");
+                self.handle_event(AgentEvent::FinalResponse).await?;
+                return Ok(());
+            }
+
             self.handle_event(AgentEvent::FinalResponse).await?;
         }
 
@@ -6046,11 +6273,22 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let tool_calls_vec: Vec<(String, serde_json::Value)> = tool_calls
             .iter()
             .map(|tc| {
-                let args: serde_json::Value =
-                    serde_json::from_str(&tc.function.arguments).unwrap_or_else(|e| {
-                    tracing::warn!("工具参数 JSON 解析失败: {} (原始: {})", e, tc.function.arguments);
-                    serde_json::json!({})
-                });
+                let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!(
+                            "工具参数 JSON 解析失败: {} (原始: {})",
+                            e,
+                            tc.function.arguments
+                        );
+                        // 返回带错误信息的特殊标记，后续执行时会跳过并反馈给模型
+                        serde_json::json!({
+                            "__parse_error__": true,
+                            "__error_msg__": format!("参数 JSON 解析失败: {}", e),
+                            "__raw_args__": tc.function.arguments.clone(),
+                        })
+                    }
+                };
                 (tc.function.name.clone(), args)
             })
             .collect();
@@ -6109,14 +6347,36 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     let mut filtered_concurrent: Vec<(&ToolCall, (String, serde_json::Value))> =
                         Vec::new();
                     for tc in &allowed_concurrent {
-                        let args: serde_json::Value =
-                            serde_json::from_str(&tc.function.arguments)
-                                .unwrap_or_else(|e| {
-                                    tracing::warn!("工具参数 JSON 解析失败: {} (原始: {})", e, tc.function.arguments);
-                                    serde_json::json!({})
-                                });
+                        let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                tracing::warn!(
+                                    "工具参数 JSON 解析失败: {} (原始: {})",
+                                    e,
+                                    tc.function.arguments
+                                );
+                                // 参数解析失败，跳过执行并向模型反馈错误，让其重新调用
+                                self.messages.push(ChatMessage::tool_result(
+                                    &tc.id,
+                                    format!(
+                                        "工具参数 JSON 解析失败: {}。请检查参数格式后重新调用。",
+                                        e
+                                    ),
+                                ));
+                                continue;
+                            }
+                        };
                         if self.check_pre_tool_use(&tc.function.name, &args).await {
-                            filtered_concurrent.push((tc, (tc.function.name.clone(), args)));
+                            // 内置配置文件保护检查
+                            if let Some(reason) =
+                                self.check_config_protection(&tc.function.name, &args)
+                            {
+                                warn!("{}", reason);
+                                self.messages
+                                    .push(ChatMessage::tool_result(&tc.id, &reason));
+                            } else {
+                                filtered_concurrent.push((tc, (tc.function.name.clone(), args)));
+                            }
                         } else {
                             // PreToolUse hook 拒绝，添加拒绝反馈
                             self.messages.push(ChatMessage::tool_result(
@@ -6291,8 +6551,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     error_feedback.clone(),
                                 ));
 
-                                // PostToolUse hook（失败也触发）
-                                self.run_post_tool_use(&tool_name, args, &error_feedback).await;
+                                // PostToolUseFailure hook（工具失败时触发，独立于 PostToolUse）
+                                self.run_post_tool_use_failure(&tool_name, args, &error_feedback).await;
 
                                 // 追加工具结果日志（失败）
                                 self.log_entry(LogEntry::ToolResult {
@@ -6331,17 +6591,40 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     .await;
 
                 // 解析工具参数
-                let args: serde_json::Value =
-                    serde_json::from_str(&tc.function.arguments).unwrap_or_else(|e| {
-                    tracing::warn!("工具参数 JSON 解析失败: {} (原始: {})", e, tc.function.arguments);
-                    serde_json::json!({})
-                });
+                let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!(
+                            "工具参数 JSON 解析失败: {} (原始: {})",
+                            e,
+                            tc.function.arguments
+                        );
+                        self.messages.push(ChatMessage::tool_result(
+                            &call_id,
+                            format!(
+                                "工具参数 JSON 解析失败: {}。请检查参数格式后重新调用。",
+                                e
+                            ),
+                        ));
+                        continue;
+                    }
+                };
 
                 // PreToolUse hook 检查
                 if !self.check_pre_tool_use(&tool_name, &args).await {
                     self.messages.push(ChatMessage::tool_result(
                         &call_id,
                         "工具调用被 PreToolUse Hook 拒绝",
+                    ));
+                    continue;
+                }
+
+                // 内置配置文件保护检查
+                if let Some(reason) = self.check_config_protection(&tool_name, &args) {
+                    warn!("{}", reason);
+                    self.messages.push(ChatMessage::tool_result(
+                        &call_id,
+                        &reason,
                     ));
                     continue;
                 }
@@ -6552,8 +6835,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             error_feedback.clone(),
                         ));
 
-                        // PostToolUse hook（失败也触发）
-                        self.run_post_tool_use(&tool_name, &args, &error_feedback).await;
+                        // PostToolUseFailure hook（工具失败时触发，独立于 PostToolUse）
+                        self.run_post_tool_use_failure(&tool_name, &args, &error_feedback).await;
 
                         // 追加工具结果日志（失败）
                         self.log_entry(LogEntry::ToolResult {

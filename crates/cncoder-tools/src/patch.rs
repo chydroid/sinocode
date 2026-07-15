@@ -169,15 +169,54 @@ async fn apply_replace(
     })?;
 
     // 查找并替换
+    let used_fuzzy_match = false;
     if !content.contains(old_content) {
-        // 尝试模糊匹配（忽略空白差异）
+        // 精确匹配失败，尝试归一化模糊匹配（忽略行首尾空白、统一换行符差异）
+        // 这解决了 CRLF vs LF、tab vs space、行尾空白差异导致的编辑失败问题
         let normalized_old = normalize_whitespace(old_content);
         let normalized_content = normalize_whitespace(&content);
-        if normalized_content.contains(&normalized_old) {
-            return Err(ToolError::ExecutionFailed {
-                tool: "apply_patch".to_string(),
-                message: "未找到精确匹配，但存在空白差异的匹配。请使用精确的内容进行替换。".to_string(),
-            });
+        if let Some(norm_start) = normalized_content.find(&normalized_old) {
+            // 归一化匹配成功，定位原始文件中的对应区间
+            // 策略：归一化后每个"行"对应原文的一段，通过行映射找到原始偏移
+            let original_segment = locate_original_segment(&content, &normalized_content, norm_start, &normalized_old);
+            if let Some((orig_start, orig_end)) = original_segment {
+                // 检查归一化匹配是否唯一
+                let fuzzy_match_count = normalized_content.matches(&normalized_old).count();
+                if fuzzy_match_count > 1 {
+                    return Err(ToolError::ExecutionFailed {
+                        tool: "apply_patch".to_string(),
+                        message: format!(
+                            "精确匹配未找到，模糊匹配找到 {} 处匹配。请提供更多上下文行以唯一标识替换位置。",
+                            fuzzy_match_count
+                        ),
+                    });
+                }
+                // 使用原始区间执行替换
+                let new_file_content = format!(
+                    "{}{}{}",
+                    &content[..orig_start],
+                    new_content,
+                    &content[orig_end..]
+                );
+                // 写入文件
+                tokio::fs::write(&full_path, &new_file_content)
+                    .await
+                    .map_err(|e| ToolError::ExecutionFailed {
+                        tool: "apply_patch".to_string(),
+                        message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+                    })?;
+
+                return Ok(PatchResult {
+                    operation: "replace".to_string(),
+                    file_path: file_path.to_string(),
+                    success: true,
+                    description: format!(
+                        "替换了 {} 字节的内容（使用了模糊匹配，忽略空白差异）",
+                        orig_end - orig_start
+                    ),
+                    error: None,
+                });
+            }
         }
         return Err(ToolError::ExecutionFailed {
             tool: "apply_patch".to_string(),
@@ -198,6 +237,7 @@ async fn apply_replace(
     }
 
     let new_file_content = content.replacen(old_content, new_content, 1);
+    let _ = used_fuzzy_match; // 精确匹配路径不使用模糊标记
 
     // 写入文件
     tokio::fs::write(&full_path, &new_file_content)
@@ -384,6 +424,84 @@ fn normalize_whitespace(s: &str) -> String {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// 将归一化后的匹配区间映射回原始文件中的字节偏移区间。
+///
+/// 归一化过程：去除每行首尾空白、过滤空行、用 `\n` 连接。
+/// 此函数通过逐行扫描原始文件，累计归一化后的偏移，找到与目标区间对应的原始字节范围。
+///
+/// 返回 None 表示映射失败（理论上不应发生，除非归一化逻辑与匹配不一致）。
+fn locate_original_segment(
+    original: &str,
+    normalized: &str,
+    norm_start: usize,
+    normalized_old: &str,
+) -> Option<(usize, usize)> {
+    let norm_end = norm_start + normalized_old.len();
+
+    // 边界检查
+    if norm_end > normalized.len() {
+        return None;
+    }
+
+    // 逐行扫描原始文件，累计归一化偏移，找到匹配区间对应的原始字节范围
+    let mut norm_pos = 0usize; // 归一化字符串中的当前偏移
+    let mut orig_pos = 0usize; // 原始字符串中的当前字节偏移
+    let mut found_start: Option<usize> = None;
+    let mut found_end: Option<usize> = None;
+
+    for line in original.lines() {
+        let line_start = orig_pos;
+        let line_trimmed = line.trim();
+
+        // 计算原始行到下一行的偏移（包括行尾符 \n 或 \r\n）
+        let line_with_ending_len = original[line_start..]
+            .find('\n')
+            .map(|n| n + 1)
+            .unwrap_or(line.len());
+        orig_pos = line_start + line_with_ending_len;
+
+        if line_trimmed.is_empty() {
+            continue; // 空行在归一化中被过滤
+        }
+
+        let norm_line_len = line_trimmed.len();
+
+        // 检查归一化匹配是否开始于当前行
+        if found_start.is_none() && norm_pos + norm_line_len > norm_start {
+            // 在 line 中找 line_trimmed 的起始位置（处理前导空白）
+            let trim_start_in_line = line.find(line_trimmed).unwrap_or(0);
+            found_start = Some(line_start + trim_start_in_line + (norm_start - norm_pos));
+        }
+
+        // 检查归一化匹配是否结束于当前行
+        if found_start.is_some() && found_end.is_none() && norm_pos + norm_line_len >= norm_end {
+            let trim_start_in_line = line.find(line_trimmed).unwrap_or(0);
+            let end_offset_in_trimmed = norm_end - norm_pos;
+            found_end = Some(line_start + trim_start_in_line + end_offset_in_trimmed);
+        }
+
+        norm_pos += norm_line_len;
+        // 归一化用 \n 连接，每行后加 1（除非是最后一行）
+        if norm_pos < normalized.len() {
+            norm_pos += 1;
+        }
+
+        if found_start.is_some() && found_end.is_some() {
+            break;
+        }
+    }
+
+    // 如果匹配跨越到归一化字符串末尾
+    if found_start.is_some() && found_end.is_none() && norm_end == normalized.len() {
+        found_end = Some(original.len());
+    }
+
+    match (found_start, found_end) {
+        (Some(s), Some(e)) if s <= e && e <= original.len() => Some((s, e)),
+        _ => None,
+    }
 }
 
 /// 解析 unified diff 格式的 patch

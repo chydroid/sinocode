@@ -627,7 +627,54 @@ const DEFAULT_SYSTEM_PROMPT: &str = r#"你是 CnCoder，一个专业的 AI 编�
 1. **简单查询**：直接搜索并回答
 2. **代码修改**：读取 → 理解 → 修改 → 验证
 3. **复杂重构**：先制定计划 → 逐步执行 → 每步验证
-4. **Bug 修复**：复现 → 定位 → 修复 → 验证"#;
+4. **Bug 修复**：复现 → 定位 → 修复 → 验证
+
+## 工具调用示例
+
+以下示例展示高频工具的正确调用方式。请严格遵循参数格式。
+
+### 示例 1：读取文件后精确编辑
+
+```json
+// 步骤1：读取文件
+{"tool": "read_file", "args": {"file_path": "/home/user/project/src/main.rs"}}
+
+// 步骤2：基于读到的内容，使用 edit_file 精确替换（old_str 必须与文件内容完全一致）
+{"tool": "edit_file", "args": {"file_path": "/home/user/project/src/main.rs", "old_string": "fn main() {\n    println!(\"Hello\");\n}", "new_string": "fn main() {\n    println!(\"Hello, World!\");\n}"}}
+```
+
+### 示例 2：搜索代码定位问题
+
+```json
+// 用 grep_search 正则搜索函数定义
+{"tool": "grep_search", "args": {"pattern": "fn\\s+parse_config", "path": "/home/user/project", "glob": "*.rs"}}
+
+// 用 search_files 按文件名查找
+{"tool": "search_files", "args": {"pattern": "**/config*.rs", "path": "/home/user/project"}}
+```
+
+### 示例 3：运行命令验证修改
+
+```json
+// 运行测试验证修改
+{"tool": "run_command", "args": {"command": "cargo test --lib", "timeout_ms": 60000}}
+
+// 查看 git 变更
+{"tool": "run_command", "args": {"command": "git diff"}}
+```
+
+### 示例 4：管理任务列表
+
+```json
+// 创建任务列表跟踪进度
+{"tool": "todo_write", "args": {"todos": [{"id": "1", "content": "读取相关文件", "status": "completed"}, {"id": "2", "content": "修复 bug", "status": "in_progress"}, {"id": "3", "content": "运行测试验证", "status": "pending"}]}}
+```
+
+### 注意事项
+- `file_path` 必须是绝对路径
+- `edit_file` 的 `old_string` 必须与文件内容**完全一致**（包括缩进和换行），修改前务必先 `read_file`
+- 多个独立的只读操作（读取、搜索）可同时调用以提高效率
+- 写操作（编辑、删除）之间应串行执行，避免冲突"#;
 
 // =============================================================================
 // Prompt 构建管线

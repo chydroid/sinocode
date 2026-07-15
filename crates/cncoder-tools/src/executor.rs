@@ -614,7 +614,7 @@ impl ToolExecutor {
         // 3.8. 只读工具结果缓存检查（借鉴 MiMo-Code 工具结果缓存）
         // 对可缓存的只读幂等工具，按参数哈希查找缓存命中
         if !is_mcp_tool && Self::is_cacheable_read_only(tool_name) {
-            let cache_key = format!("{}:{}", tool_name, args_hash(args));
+            let cache_key = Self::compute_cache_key(tool_name, args);
             if let Ok(cache) = self.result_cache.lock() {
                 if let Some(cached) = cache.get(&cache_key) {
                     if cached.success {
@@ -908,7 +908,7 @@ impl ToolExecutor {
 
         // 缓存成功执行的只读工具结果（借鉴 MiMo-Code 工具结果缓存）
         if result.success && Self::is_cacheable_read_only(tool_name) {
-            let cache_key = format!("{}:{}", tool_name, args_hash(args));
+            let cache_key = Self::compute_cache_key(tool_name, args);
             if let Ok(mut cache) = self.result_cache.lock() {
                 if cache.len() >= self.result_cache_capacity {
                     cache.clear();
@@ -980,30 +980,47 @@ impl ToolExecutor {
         }
 
         // 并发执行：每个工具调用在独立的 tokio 任务中运行
-        let mut handles = Vec::with_capacity(calls.len());
+        // 使用 JoinSet 而非手动 Vec<JoinHandle>，JoinSet 在 drop 时自动 abort 所有无完成任务，
+        // 避免外部取消该 future 时 spawned tasks 仍在后台运行浪费资源。
+        let mut join_set: tokio::task::JoinSet<(usize, ToolResult<ToolExecutionResult>)> =
+            tokio::task::JoinSet::new();
 
-        for (tool_name, args) in calls {
+        for (idx, (tool_name, args)) in calls.iter().enumerate() {
             let executor = self.clone();
             let tool_name = tool_name.clone();
             let args = args.clone();
-            let handle = tokio::spawn(async move {
-                executor.execute(&tool_name, &args).await
+            join_set.spawn(async move {
+                (idx, executor.execute(&tool_name, &args).await)
             });
-            handles.push(handle);
         }
 
         // 等待所有任务完成，按原始顺序收集结果
-        let mut results = Vec::with_capacity(handles.len());
-        for handle in handles {
-            match handle.await {
-                Ok(result) => results.push(result),
-                Err(e) => results.push(Err(ToolError::ExecutionFailed {
-                    tool: "unknown".to_string(),
-                    message: format!("工具执行异常: {}", e),
-                })),
+        let mut results: Vec<Option<ToolResult<ToolExecutionResult>>> =
+            (0..calls.len()).map(|_| None).collect();
+        while let Some(join_result) = join_set.join_next().await {
+            match join_result {
+                Ok((idx, result)) => {
+                    results[idx] = Some(result);
+                }
+                Err(e) => {
+                    // 任务 panic 或被取消，找到第一个空位填充错误
+                    if let Some(slot) = results.iter_mut().find(|r| r.is_none()) {
+                        *slot = Some(Err(ToolError::ExecutionFailed {
+                            tool: "unknown".to_string(),
+                            message: format!("工具执行异常: {}", e),
+                        }));
+                    }
+                }
             }
         }
-        results
+        // join_set 在此处 drop，所有未完成任务被 abort
+
+        results.into_iter().map(|r| r.unwrap_or_else(|| {
+            Err(ToolError::ExecutionFailed {
+                tool: "unknown".to_string(),
+                message: "工具执行结果丢失".to_string(),
+            })
+        })).collect()
     }
 
     /// 执行 MCP 工具
@@ -1086,6 +1103,25 @@ impl ToolExecutor {
                 );
                 // 单独 lock 目标 client 调用 call_tool（不阻塞其他 MCP 操作）
                 let mut client = client_arc.lock().await;
+
+                // 健康检查：如果进程已死亡，尝试自动重启（最多 1 次）
+                // 避免 MCP 服务器崩溃后调用直接报 ToolNotFound
+                if !client.is_alive() {
+                    tracing::warn!(
+                        "execute_mcp_tool: MCP 服务器 '{}' 进程已死亡，尝试健康检查重启",
+                        server_name
+                    );
+                    if !client.health_check().await {
+                        return Err(ToolError::ExecutionFailed {
+                            tool: tool_name.to_string(),
+                            message: format!(
+                                "MCP 服务器 '{}' 已死亡且重启失败，请检查配置或手动 reload",
+                                server_name
+                            ),
+                        });
+                    }
+                }
+
                 // MCP 工具调用加 60 秒超时，防止服务器无响应时无限阻塞
                 let call_start = std::time::Instant::now();
                 let call_result = tokio::time::timeout(
@@ -1914,6 +1950,31 @@ impl ToolExecutor {
                 | "multi_edit"
                 | "syntax_aware_edit"
         )
+    }
+
+    /// 计算工具结果缓存键
+    ///
+    /// 对涉及文件路径的只读工具（read_file/file_info/list_directory 等），
+    /// 将文件/目录的 mtime 纳入缓存键，确保文件在外部被修改后缓存自动失效（智能失效）。
+    /// 无文件路径参数的工具（grep/glob/codegraph_*）使用工具名+参数哈希。
+    fn compute_cache_key(tool_name: &str, args: &serde_json::Value) -> String {
+        let path = args
+            .get("file_path")
+            .or_else(|| args.get("path"))
+            .or_else(|| args.get("dir"))
+            .and_then(|v| v.as_str());
+
+        if let Some(path) = path {
+            let mtime = std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0u128);
+            format!("{}:{}:{}", tool_name, args_hash(args), mtime)
+        } else {
+            format!("{}:{}", tool_name, args_hash(args))
+        }
     }
 
     /// 判断工具是否为可缓存的只读幂等工具
@@ -4248,17 +4309,69 @@ pub fn is_dangerous_command(command: &str) -> bool {
 
 /// 将复合命令按链式操作符（&&、||、;、|）拆分为子命令列表。
 /// 用于白名单校验时对每个子命令分别检查，防止 `ls && rm -rf /` 类绕过。
-/// 注意：这是启发式拆分，不处理引号内的操作符；但白名单场景下足够安全，
-/// 因为引号内包含操作符的子命令通常不应出现在受限白名单环境中。
+/// 引号感知：跳过单引号和双引号内的操作符，避免误拆 `echo "a && b"` 类命令。
 fn split_command_chain(command: &str) -> Vec<String> {
-    command
-        .replace("&&", "\x00")
-        .replace("||", "\x00")
-        .replace([';', '|'], "\x00")
-        .split('\x00')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    let mut result: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = command.chars().peekable();
+    let mut quote_char: Option<char> = None;
+
+    while let Some(ch) = chars.next() {
+        if let Some(qc) = quote_char {
+            // 在引号内，原样收集直到遇到闭合引号
+            current.push(ch);
+            if ch == qc {
+                quote_char = None;
+            }
+            continue;
+        }
+
+        // 不在引号内
+        if ch == '\'' || ch == '"' {
+            quote_char = Some(ch);
+            current.push(ch);
+            continue;
+        }
+
+        if ch == '&' {
+            if let Some('&') = chars.peek() {
+                chars.next(); // 消费第二个 &
+                if !current.trim().is_empty() {
+                    result.push(current.trim().to_string());
+                }
+                current.clear();
+                continue;
+            }
+            current.push(ch);
+        } else if ch == '|' {
+            if let Some('|') = chars.peek() {
+                chars.next(); // 消费第二个 |
+                if !current.trim().is_empty() {
+                    result.push(current.trim().to_string());
+                }
+                current.clear();
+                continue;
+            }
+            // 单 | 管道符也拆分
+            if !current.trim().is_empty() {
+                result.push(current.trim().to_string());
+            }
+            current.clear();
+        } else if ch == ';' {
+            if !current.trim().is_empty() {
+                result.push(current.trim().to_string());
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+
+    if !current.trim().is_empty() {
+        result.push(current.trim().to_string());
+    }
+
+    result
 }
 
 /// 执行 run_command：执行 shell 命令
@@ -4689,16 +4802,23 @@ fn detect_node_interpreter() -> Option<&'static str> {
 ///
 /// 使用 tempfile crate 创建随机名临时文件（O_EXCL），防止可预测路径导致的 symlink 攻击。
 /// 返回的路径对应的文件已创建（空文件），调用方可直接覆盖写入。
-fn make_temp_file_path(extension: &str) -> PathBuf {
+/// 返回 Result 而非 panic，避免临时目录不可写时整个 Agent 崩溃。
+fn make_temp_file_path(extension: &str) -> ToolResult<PathBuf> {
     let named = tempfile::Builder::new()
         .prefix("cncoder_tmp_")
         .suffix(&format!(".{}", extension))
         .tempfile_in(std::env::temp_dir())
-        .expect("创建临时文件失败");
-    let (_file, path) = named.keep().expect("保留临时文件失败");
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "make_temp_file".to_string(),
+            message: format!("创建临时文件失败: {}", e),
+        })?;
+    let (_file, path) = named.keep().map_err(|e| ToolError::ExecutionFailed {
+        tool: "make_temp_file".to_string(),
+        message: format!("保留临时文件失败: {}", e),
+    })?;
     // 关闭文件句柄，让调用方可以重新打开写入
     drop(_file);
-    path
+    Ok(path)
 }
 
 /// 解析代码执行工具的超时参数
@@ -4748,13 +4868,15 @@ async fn execute_run_python(
     })?;
 
     // 写入临时文件
-    let temp_path = make_temp_file_path("py");
-    tokio::fs::write(&temp_path, code).await.map_err(|e| {
-        ToolError::ExecutionFailed {
+    let temp_path = make_temp_file_path("py")?;
+    if let Err(e) = tokio::fs::write(&temp_path, code).await {
+        // 写入失败时清理已创建的空临时文件，防止泄漏
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(ToolError::ExecutionFailed {
             tool: "run_python".to_string(),
             message: format!("写入临时文件失败: {}", e),
-        }
-    })?;
+        });
+    }
 
     let start = Instant::now();
 
@@ -4831,13 +4953,15 @@ async fn execute_run_javascript(
     })?;
 
     // 写入临时文件
-    let temp_path = make_temp_file_path("js");
-    tokio::fs::write(&temp_path, code).await.map_err(|e| {
-        ToolError::ExecutionFailed {
+    let temp_path = make_temp_file_path("js")?;
+    if let Err(e) = tokio::fs::write(&temp_path, code).await {
+        // 写入失败时清理已创建的空临时文件，防止泄漏
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(ToolError::ExecutionFailed {
             tool: "run_javascript".to_string(),
             message: format!("写入临时文件失败: {}", e),
-        }
-    })?;
+        });
+    }
 
     let start = Instant::now();
 
@@ -12079,8 +12203,8 @@ mod tests {
     #[test]
     fn test_make_temp_file_path_unique() {
         // 验证临时文件路径唯一性
-        let path1 = make_temp_file_path("py");
-        let path2 = make_temp_file_path("py");
+        let path1 = make_temp_file_path("py").unwrap();
+        let path2 = make_temp_file_path("py").unwrap();
         assert_ne!(path1, path2, "两次生成的临时文件路径不应相同");
         assert_eq!(path1.extension().unwrap(), "py");
     }

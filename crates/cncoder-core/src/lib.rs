@@ -87,7 +87,7 @@ pub use scheduler::{CronSchedule, ScheduledTask, ScheduleMode, SchedulerEvent, S
 pub use secrets_scan::{SecretFinding, SecretType, Severity, scan_file, scan_text, format_findings};
 pub use session::{Session, SessionConfig, SessionId, SessionSnapshot, SessionStatus};
 pub use session_log::{LogEntry, SessionConfigSnapshot, SessionLog, ToolCallSnapshot};
-pub use session_store::{SessionData, SessionMetadata, SessionStore};
+pub use session_store::{CostAggregate, SessionData, SessionMetadata, SessionStore};
 pub use subagent::{
     ModelSelectionStrategy, SubagentConfig, SubagentExecutionMode, SubagentInfo, SubagentManager, SubagentPermission,
     SubagentResult, SubagentStatus, SubagentType, TaskComplexity,

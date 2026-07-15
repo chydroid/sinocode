@@ -48,6 +48,22 @@ pub struct SessionMetadata {
     pub parent_session_id: Option<String>,
 }
 
+/// 跨会话费用与 Token 用量聚合结果
+///
+/// 由 `SessionStore::aggregate_costs()` 返回，用于 `/cost --all` 命令
+/// 展示历史所有会话的累计费用和 Token 用量。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostAggregate {
+    /// 累计费用（美元）
+    pub total_cost_usd: f64,
+    /// 累计输入 Token
+    pub total_input_tokens: u64,
+    /// 累计输出 Token
+    pub total_output_tokens: u64,
+    /// 聚合的会话数量
+    pub session_count: u32,
+}
+
 // =============================================================================
 // 可序列化的会话数据
 // =============================================================================
@@ -377,6 +393,66 @@ impl SessionStore {
         metadata_list.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
 
         Ok(metadata_list)
+    }
+
+    /// 跨会话聚合费用与 Token 用量
+    ///
+    /// 扫描所有会话文件，从 `agent_loop_state` 中提取累计费用和 Token 用量，
+    /// 返回汇总结果。用于 `/cost --all` 命令展示历史总用量。
+    ///
+    /// 仅读取必要字段，避免反序列化完整 messages 列表。
+    pub async fn aggregate_costs(&self) -> CoreResult<CostAggregate> {
+        self.ensure_dir().await?;
+
+        let mut total_cost_usd = 0.0;
+        let mut total_input_tokens = 0u64;
+        let mut total_output_tokens = 0u64;
+        let mut session_count = 0u32;
+
+        let mut entries = tokio::fs::read_dir(&self.storage_dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+
+            match tokio::fs::read_to_string(&path).await {
+                Ok(content) => {
+                    // 使用 serde_json::Value 部分解析，避免反序列化完整 SessionData
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
+                        if let Some(state) = value.get("agent_loop_state") {
+                            let cost = state
+                                .get("total_cost_usd")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0);
+                            let input = state
+                                .get("total_input_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let output = state
+                                .get("total_output_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+
+                            total_cost_usd += cost;
+                            total_input_tokens += input;
+                            total_output_tokens += output;
+                            session_count += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("读取会话文件失败（聚合费用时跳过） {:?}: {}", path, e);
+                }
+            }
+        }
+
+        Ok(CostAggregate {
+            total_cost_usd,
+            total_input_tokens,
+            total_output_tokens,
+            session_count,
+        })
     }
 
     /// 从给定的元数据列表重建 SQLite 索引

@@ -432,6 +432,8 @@ struct McpServerStatus {
     transport: String,
     /// 响应延迟（毫秒），仅连接成功时有值
     latency_ms: Option<u64>,
+    /// 健康状态（watchdog 标记，false 表示最近健康检查失败）
+    healthy: bool,
 }
 
 // =============================================================================
@@ -6013,6 +6015,20 @@ async fn get_mcp_server_status(
         let mut client = client_arc.lock().await;
         let transport = client.transport_type().to_string();
         let name = client.server_name().to_string();
+        let healthy = client.is_healthy();
+
+        // 不健康服务器跳过 list_tools 调用，避免 30s 超时
+        if !healthy {
+            statuses.push(McpServerStatus {
+                name,
+                connected: false,
+                tool_count: 0,
+                transport,
+                latency_ms: None,
+                healthy: false,
+            });
+            continue;
+        }
 
         let start = std::time::Instant::now();
         match client.list_tools().await {
@@ -6024,16 +6040,19 @@ async fn get_mcp_server_status(
                     tool_count: tools.len(),
                     transport,
                     latency_ms: Some(latency_ms),
+                    healthy: true,
                 });
             }
             Err(e) => {
                 tracing::warn!("MCP 服务器 '{}' 健康检查失败: {}", name, e);
+                client.mark_unhealthy();
                 statuses.push(McpServerStatus {
                     name,
                     connected: false,
                     tool_count: 0,
                     transport,
                     latency_ms: None,
+                    healthy: false,
                 });
             }
         }
@@ -6841,6 +6860,25 @@ pub fn run() {
                                     tracing::info!("窗口关闭时已中止推理任务");
                                 }
                             }
+
+                            // 清理 MCP 子进程，防止孤儿进程持续占用资源
+                            // show 回调是同步的，用 tokio::spawn 创建异步清理任务
+                            let mcp_clients = app_state.mcp_clients.clone();
+                            tokio::spawn(async move {
+                                let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
+                                    let clients = mcp_clients.lock().await;
+                                    clients.iter().cloned().collect()
+                                };
+                                for client_arc in client_arcs {
+                                    if let Ok(mut guard) = client_arc.try_lock() {
+                                        let _ = guard.stop().await;
+                                    }
+                                }
+                                tracing::info!("窗口关闭时已清理 MCP 子进程");
+                            });
+
+                            // 短暂延迟让 MCP 清理任务启动，避免窗口立即销毁导致 tokio runtime 提前关闭
+                            // 注意：这是尽力而为，MCP 子进程的 Drop 也有兜底清理
                             win.destroy().unwrap_or_else(|e| {
                                 tracing::warn!("关闭窗口失败: {}", e);
                             });

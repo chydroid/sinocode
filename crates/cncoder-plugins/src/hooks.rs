@@ -45,6 +45,8 @@ pub enum HookEvent {
     PreToolUse,
     /// 工具执行后
     PostToolUse,
+    /// 工具执行失败后（独立于 PostToolUse，用于失败时的自愈/记录）
+    PostToolUseFailure,
 
     // === 对话生命周期 ===
     /// 用户提交提示词前（可修改）
@@ -119,6 +121,12 @@ pub struct Hook {
     /// 状态消息（兼容旧格式）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
+    /// 超时时间（秒，仅 Command 类型，默认 30）
+    #[serde(default)]
+    pub timeout: Option<u64>,
+    /// 是否异步执行（fire-and-forget，不阻塞主流程，不参与 proceed 判定）
+    #[serde(default)]
+    pub async_run: bool,
 }
 
 fn default_true() -> bool {
@@ -391,6 +399,8 @@ impl HookManager {
             matcher,
             enabled,
             status_message,
+            timeout: None,
+            async_run: false,
         })
     }
 
@@ -439,6 +449,33 @@ impl HookManager {
                     }
                 } else {
                     // 有 matcher 但上下文没有工具名，跳过
+                    continue;
+                }
+            }
+
+            // async hook: fire-and-forget，不阻塞主流程，不参与 proceed 判定
+            if hook.async_run && hook.hook_type == HookType::Command {
+                if let Some(ref command_str) = hook.command {
+                    let command_str = command_str.clone();
+                    let context_str = serde_json::to_string(&context.to_json()).unwrap_or_default();
+                    let project_root = self.project_root.clone();
+                    let timeout_secs = hook.timeout.unwrap_or(30);
+                    let hook_name = hook.name.clone();
+                    tokio::spawn(async move {
+                        let temp_manager = HookManager {
+                            hooks: Vec::new(),
+                            settings_path: None,
+                            project_root,
+                            llm_provider: None,
+                        };
+                        match temp_manager
+                            .run_hook_command(&command_str, &context_str, timeout_secs)
+                            .await
+                        {
+                            Ok(_) => tracing::debug!("async hook '{}' 执行完成", hook_name),
+                            Err(e) => tracing::warn!("async hook '{}' 执行失败: {}", hook_name, e),
+                        }
+                    });
                     continue;
                 }
             }
@@ -514,7 +551,7 @@ impl HookManager {
         };
 
         // 执行命令
-        let result = self.run_hook_command(&command_str, &context_str).await;
+        let result = self.run_hook_command(&command_str, &context_str, hook.timeout.unwrap_or(30)).await;
         let duration_ms = start.elapsed().as_millis() as u64;
 
         match result {
@@ -885,6 +922,7 @@ impl HookManager {
         &self,
         command_str: &str,
         stdin_data: &str,
+        timeout_secs: u64,
     ) -> PluginResult<String> {
         let trimmed = command_str.trim();
         if trimmed.is_empty() {
@@ -943,8 +981,8 @@ impl HookManager {
             drop(stdin);
         }
 
-        // 等待命令完成，设置 30 秒超时防止永久阻塞
-        let timeout_duration = std::time::Duration::from_secs(30);
+        // 等待命令完成，设置超时防止永久阻塞
+        let timeout_duration = std::time::Duration::from_secs(timeout_secs);
         let result = tokio::time::timeout(timeout_duration, child.wait_with_output()).await;
 
         match result {
@@ -965,8 +1003,8 @@ impl HookManager {
             Ok(Err(e)) => Err(e.into()),
             Err(_) => {
                 Err(crate::error::PluginError::Other(format!(
-                    "Hook 命令执行超时（30秒）: {}",
-                    command_str
+                    "Hook 命令执行超时（{}秒）: {}",
+                    timeout_secs, command_str
                 )))
             }
         }
@@ -974,14 +1012,15 @@ impl HookManager {
 
     /// 工具名称匹配
     ///
-    /// 支持通配符 `*`、逗号分隔、精确匹配
+    /// 支持通配符 `*`、逗号/管道符分隔、精确匹配
+    /// 兼容 ECC 的 `"Edit|Write|MultiEdit"` 和 cncoder 的 `"Edit,Write"` 格式
     fn match_tool_name(&self, matcher: &str, tool_name: &str) -> bool {
         if matcher == "*" || matcher == tool_name {
             return true;
         }
 
-        // 支持逗号分隔的多个匹配器
-        for pattern in matcher.split(',') {
+        // 支持逗号和管道符分隔的多个匹配器
+        for pattern in matcher.split([',', '|']) {
             let pattern = pattern.trim();
             if pattern == "*" || pattern == tool_name {
                 return true;
@@ -1058,6 +1097,8 @@ mod tests {
             matcher: Some("run_command".to_string()),
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         };
 
         let json = serde_json::to_string(&hook).unwrap();
@@ -1085,6 +1126,8 @@ mod tests {
             matcher: None,
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         };
 
         let json = serde_json::to_string(&hook).unwrap();
@@ -1127,6 +1170,8 @@ mod tests {
             matcher: None,
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         });
 
         manager.register(Hook {
@@ -1139,6 +1184,8 @@ mod tests {
             matcher: None,
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         });
 
         assert_eq!(manager.list_hooks().len(), 2);
@@ -1160,6 +1207,8 @@ mod tests {
             matcher: None,
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         });
 
         assert_eq!(manager.list_hooks().len(), 1);
@@ -1317,6 +1366,8 @@ mod tests {
             matcher: Some("Edit".to_string()),
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         });
 
         // 匹配的工具名
@@ -1343,6 +1394,8 @@ mod tests {
             matcher: None,
             enabled: false,
             status_message: None,
+            timeout: None,
+            async_run: false,
         });
 
         let context = HookContext::new(HookEvent::PreToolUse);
@@ -1363,6 +1416,8 @@ mod tests {
             matcher: None,
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         });
 
         let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
@@ -1388,6 +1443,8 @@ mod tests {
             matcher: None,
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         });
 
         let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
@@ -1463,6 +1520,8 @@ mod tests {
             matcher: None,
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         });
 
         let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
@@ -1489,6 +1548,8 @@ mod tests {
             matcher: None,
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         });
 
         let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
@@ -1516,6 +1577,8 @@ mod tests {
             matcher: None,
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         });
 
         // 上下文不含危险关键词 → 关键词匹配返回 proceed=true
@@ -1545,6 +1608,8 @@ mod tests {
             matcher: None,
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         });
 
         let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
@@ -1568,6 +1633,8 @@ mod tests {
             matcher: None,
             enabled: true,
             status_message: None,
+            timeout: None,
+            async_run: false,
         });
 
         // 上下文含 "dangerous" → 关键词匹配返回 proceed=false
