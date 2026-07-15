@@ -4,6 +4,31 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.62] - 2026-07-15
+
+### Added — MiMo-Code 差距提升（4 项中优先级）
+
+- **LLM 摘要质量优化**（`crates/cncoder-core/src/context.rs`）：`compact_with_llm` 的 prompt 显式要求保留工具调用关键信息（工具名称、关键参数如文件路径/命令、执行结果摘要含成功/失败和关键输出），防止摘要丢失重要的历史工具记录。对标 MiMo-Code 的上下文压缩质量保障。
+- **子代理费用上限（cost_cap）**（`crates/cncoder-core/src/subagent.rs`、`crates/cncoder-core/src/agent.rs`）：`SubagentConfig` 新增 `cost_cap: Option<f64>` 字段，子代理循环中每轮累计 `estimate_cost` 并检查上限，超限时终止子代理防止失控消耗。对标 MiMo-Code 的子代理资源隔离。`estimate_cost` 可见性从 `fn` 改为 `pub(crate) fn` 以支持子代理调用。
+- **退避 jitter + cap**（`crates/cncoder-core/src/agent.rs`）：任务重试的指数退避加入 `MAX_TASK_BACKOFF_SECS`（30 秒）上限和 75%-124% 随机抖动，用纳秒时间戳作随机源避免引入 `rand` 依赖。防止 thundering herd 和固定间隔导致的重试风暴。
+- **会话持久化与恢复**（`gui/src-tauri/src/lib.rs`、`gui/src/components/Layout.tsx`）：新增 `~/.cncoder/last_session.json` 记录上次活跃会话 ID。`resume_session` 和 `new_session` 自动持久化当前会话 ID；应用启动时优先使用 `get_last_session_id` 精确恢复上次会话，失败时 fallback 到按更新时间排序的列表逻辑。
+
+### Fixed — Bug 修复（7 项：1 高 + 3 中 + 3 低）
+
+- **Bug1（高）: 后台命令白名单绕过**（`crates/cncoder-tools/src/executor.rs`）：`run_in_background=true` 路径的 glob-to-regex 转换未使用 `regex::escape` + `^...$` 锚定，可被部分匹配绕过（如 `ls?` 匹配 `false`）。修复为与前台路径一致的安全转换逻辑。
+- **Bug2（中）: uninstall_mcp_server 持全局锁跨 await**（`gui/src-tauri/src/lib.rs`）：`uninstall_mcp_server` 持全局 Mutex 期间 `.lock().await` per-client 锁，阻塞所有 MCP 操作。修复为先 clone Arc 副本释放全局锁，锁外匹配后用 `ptr_eq` 移除。
+- **Bug3（中）: sandbox_check 逻辑错误**（`crates/cncoder-server/src/handlers/chat.rs`）：server-side chat handler 将工具名（如 `run_command`）当作 shell 命令传给 `check_command`，而非提取 `args.command` 中的实际命令。修复为先解析 args，仅对 `run_command` 工具检查实际命令。
+- **Bug4（中）: execute_mcp_tool try_lock 误报**（`crates/cncoder-tools/src/executor.rs`）：`execute_mcp_tool` 用 `try_lock` 跳过忙碌的 MCP 服务器导致误报 ToolNotFound。修复为快路径 try_lock + 慢路径 `.lock().await` 兜底，先 clone 所有 Arc 释放全局锁。
+- **Bug5（低）: 临时文件 symlink 攻击风险**（`crates/cncoder-tools/src/executor.rs`）：`run_python`/`run_js` 使用可预测的 PID+时间戳路径创建临时文件，存在 symlink 攻击风险。修复为使用 `tempfile::Builder` 的 `O_EXCL` 安全创建。`tempfile` 依赖从 `[dev-dependencies]` 提升至 `[dependencies]`。
+- **Bug6（低）: install_mcp_skill Windows 反斜杠被拒**（`gui/src-tauri/src/lib.rs`）：`install_mcp_skill` 的命令字符校验未允许 Windows 路径反斜杠，导致 `C:\path\to\cmd` 被拒。修复为在 Windows 平台额外允许 `\` 字符。
+- **Bug7（低）: 退避日志单位错误**（`crates/cncoder-core/src/agent.rs`）：退避日志显示 `{}秒后重试` 但实际值为毫秒且未除以 1000，造成误导。修复为 `{}ms 后重试`。
+
+### 验证
+
+- cargo check --workspace: 通过
+- Clippy: 0 warnings (`-D warnings`)
+- Rust tests: 全部通过
+
 ## [0.1.61] - 2026-07-15
 
 ### Added — MiMo-Code 差距提升（5 项：3 高 + 2 中）

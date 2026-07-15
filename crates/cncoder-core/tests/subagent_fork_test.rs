@@ -48,6 +48,7 @@ fn test_subagent_config_serde_roundtrip() {
         model_selection: Default::default(),
         execution_mode: SubagentExecutionMode::Fork,
         timeout_secs: 0,
+        cost_cap: None,
         cancellation_token: CancellationToken::new(),
     };
 
@@ -97,6 +98,7 @@ async fn test_fork_worker_not_found() {
         model_selection: Default::default(),
         execution_mode: SubagentExecutionMode::Fork,
         timeout_secs: 0,
+        cost_cap: None,
         cancellation_token: CancellationToken::new(),
     };
 
@@ -135,6 +137,7 @@ async fn test_inline_mode_unaffected_by_worker_command() {
         model_selection: Default::default(),
         execution_mode: SubagentExecutionMode::Inline,
         timeout_secs: 0,
+        cost_cap: None,
         cancellation_token: cancel.clone(),
     };
 
@@ -178,6 +181,7 @@ async fn test_fork_cancellation_propagates() {
         model_selection: Default::default(),
         execution_mode: SubagentExecutionMode::Fork,
         timeout_secs: 0,
+        cost_cap: None,
         cancellation_token: cancel_token.clone(),
     };
 

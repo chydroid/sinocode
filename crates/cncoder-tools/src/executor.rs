@@ -718,8 +718,12 @@ impl ToolExecutor {
                         let cmd_first = sub.split_whitespace().next().unwrap_or(sub.as_str());
                         let is_allowed = allowed.iter().any(|pattern| {
                             if pattern.contains('*') || pattern.contains('?') {
-                                let regex_pattern = pattern.replace('*', ".*").replace('?', ".");
-                                regex::Regex::new(&regex_pattern).is_ok_and(|re| re.is_match(cmd_first))
+                                // 先转义所有正则元字符，再将 \* 和 \? 替换为正则通配符，
+                                // 最后用 ^...$ 锚定确保全串匹配，防止白名单绕过（与前台路径一致）
+                                let escaped = regex::escape(pattern);
+                                let regex_pattern = escaped.replace("\\*", ".*").replace("\\?", ".");
+                                let anchored = format!("^{}$", regex_pattern);
+                                regex::Regex::new(&anchored).is_ok_and(|re| re.is_match(cmd_first))
                             } else {
                                 pattern == cmd_first
                             }
@@ -1033,24 +1037,42 @@ impl ToolExecutor {
                 "execute_mcp_tool: 获取 mcp_clients 锁，工具名='{}'，服务器='{}'",
                 tool_name, server_name
             );
-            // 短暂持锁：找到目标 client 的 Arc 副本后立即释放全局锁
+            // 先 clone 所有 client Arc 副本并释放全局锁，避免持全局锁等待 per-client 锁
             let target_arc = {
-                let clients = clients_arc.lock().await;
-                debug!(
-                    "execute_mcp_tool: 已获取锁，当前共 {} 个 MCP 客户端",
-                    clients.len()
-                );
+                let client_arcs: Vec<SharedMcpClient> = {
+                    let clients = clients_arc.lock().await;
+                    debug!(
+                        "execute_mcp_tool: 已获取锁，当前共 {} 个 MCP 客户端",
+                        clients.len()
+                    );
+                    clients.iter().cloned().collect()
+                };
+                // 全局锁已释放，在锁外匹配 server_name
+                // 快路径：try_lock 优先（常见情况：服务器空闲，立即命中）
                 let mut found: Option<SharedMcpClient> = None;
-                for client_arc in clients.iter() {
-                    // 用 try_lock 快速读取 server_name（不阻塞其他调用方）
-                    if let Ok(guard) = client_arc.try_lock() {
+                let mut need_slow_path = false;
+                for client_arc in client_arcs.iter() {
+                    match client_arc.try_lock() {
+                        Ok(guard) => {
+                            if guard.server_name() == server_name {
+                                found = Some(client_arc.clone());
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            // 锁被占用：目标服务器可能正忙，需走慢路径等待确认
+                            need_slow_path = true;
+                        }
+                    }
+                }
+                // 慢路径：快路径未命中且有服务器忙碌，逐个 .lock().await 匹配
+                if found.is_none() && need_slow_path {
+                    for client_arc in client_arcs.iter() {
+                        let guard = client_arc.lock().await;
                         if guard.server_name() == server_name {
                             found = Some(client_arc.clone());
                             break;
                         }
-                    } else {
-                        // 锁被占用：若名称已知则跳过，否则也跳过（无法读取名称）
-                        continue;
                     }
                 }
                 found
@@ -4665,17 +4687,18 @@ fn detect_node_interpreter() -> Option<&'static str> {
 
 /// 生成唯一的临时文件路径
 ///
-/// 使用进程 ID + 纳秒时间戳 + 自增计数器确保文件名唯一。
+/// 使用 tempfile crate 创建随机名临时文件（O_EXCL），防止可预测路径导致的 symlink 攻击。
+/// 返回的路径对应的文件已创建（空文件），调用方可直接覆盖写入。
 fn make_temp_file_path(extension: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let count = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let pid = std::process::id();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let filename = format!("cncoder_tmp_{}_{}_{}.{}", pid, now, count, extension);
-    std::env::temp_dir().join(filename)
+    let named = tempfile::Builder::new()
+        .prefix("cncoder_tmp_")
+        .suffix(&format!(".{}", extension))
+        .tempfile_in(std::env::temp_dir())
+        .expect("创建临时文件失败");
+    let (_file, path) = named.keep().expect("保留临时文件失败");
+    // 关闭文件句柄，让调用方可以重新打开写入
+    drop(_file);
+    path
 }
 
 /// 解析代码执行工具的超时参数

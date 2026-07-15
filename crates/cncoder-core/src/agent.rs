@@ -165,6 +165,9 @@ const MAX_TASK_GATE_REACT: u32 = 3;
 /// 超过此限制后，真正终止任务并进入 Error 状态。
 const MAX_TASK_RETRY: u32 = 3;
 
+/// 任务级重试的最大退避上限（秒），防止指数退避过大
+const MAX_TASK_BACKOFF_SECS: u64 = 30;
+
 /// Text Loop / N-gram 最大恢复次数（对标 MiMo-Code 的 TEXT_LOOP_MAX_RECOVERY=2 和 TEXT_NGRAM_MAX_RECOVERY=2）
 ///
 /// 当检测到文本循环或 N-gram 异常重复时，首次注入温和提示（MILD/REMIND），
@@ -784,7 +787,7 @@ pub struct SessionStats {
 /// 根据模型名称和 Token 数估算费用（美元）
 ///
 /// 价格基于常见模型的公开定价，仅为粗略估算。
-fn estimate_cost(model: &str, input_tokens: u32, output_tokens: u32) -> Option<f64> {
+pub(crate) fn estimate_cost(model: &str, input_tokens: u32, output_tokens: u32) -> Option<f64> {
     let model_lower = model.to_lowercase();
     let (input_price, output_price) = match model_lower.as_str() {
         // Anthropic Claude 系列
@@ -2842,6 +2845,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     },
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
                     timeout_secs: 0,
+                    cost_cap: None,
                     cancellation_token: tokio_util::sync::CancellationToken::new(),
                 };
 
@@ -3030,6 +3034,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     },
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
                     timeout_secs: 0,
+                    cost_cap: None,
                     cancellation_token: tokio_util::sync::CancellationToken::new(),
                 };
 
@@ -7011,16 +7016,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // Layer 2 指数退避（对标 MiMo-Code persistentRetrySchedule）
         // 退避序列: 1s, 2s, 4s（基于 task_retry_count-1，基数 1s）
-        let backoff_secs = 2u64.pow(self.state.task_retry_count.saturating_sub(1));
-        if backoff_secs > 0 {
+        // 加入 max backoff cap（MAX_TASK_BACKOFF_SECS）和 jitter（75%-125%），防止 thundering herd
+        let base_backoff_ms = 1000u64 * 2u64.pow(self.state.task_retry_count.saturating_sub(1));
+        let capped_backoff_ms = base_backoff_ms.min(MAX_TASK_BACKOFF_SECS * 1000);
+        // jitter: 使用纳秒时间戳作为简单随机源，避免引入 rand 依赖
+        let jitter_seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        let jitter_factor = 75 + (jitter_seed % 50); // 75%-124%
+        let backoff_ms = capped_backoff_ms * jitter_factor / 100;
+        if backoff_ms > 0 {
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::Warning(format!(
-                    "[任务重试] 第 {}/{} 次，等待 {}s 后重试...",
-                    self.state.task_retry_count, MAX_TASK_RETRY, backoff_secs
+                    "[任务重试] 第 {}/{} 次，等待 {:.1}s 后重试...",
+                    self.state.task_retry_count, MAX_TASK_RETRY, backoff_ms as f64 / 1000.0
                 )))
                 .await;
-            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
         }
 
         // 重置步骤级重试计数器
@@ -7691,6 +7705,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 model_selection: auto_model_selection,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
+                cost_cap: None,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
             },
             "plan" => SubagentConfig {
@@ -7709,6 +7724,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 model_selection: auto_model_selection,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
+                cost_cap: None,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
             },
             _ => SubagentConfig {
@@ -7723,6 +7739,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 model_selection: auto_model_selection,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
+                cost_cap: None,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
             },
         };
@@ -7785,9 +7802,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     let category = ToolErrorClass::from_error_message(err_msg);
                     if category.should_retry() {
                         tracing::warn!(
-                            "工具 {} 执行失败（第 {}/{} 次），分类: {:?}，{}秒后重试",
+                            "工具 {} 执行失败（第 {}/{} 次），分类: {:?}，{}ms 后重试",
                             tool_name, attempt, MAX_RETRIES, category,
-                            BASE_DELAY_MS * (1 << (attempt - 1)) / 1000
+                            BASE_DELAY_MS * (1 << (attempt - 1))
                         );
                         true
                     } else {
@@ -7798,9 +7815,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     let category = ToolErrorClass::from_error_message(&e.to_string());
                     if category.should_retry() {
                         tracing::warn!(
-                            "工具 {} 执行错误（第 {}/{} 次），分类: {:?}，{}秒后重试",
+                            "工具 {} 执行错误（第 {}/{} 次），分类: {:?}，{}ms 后重试",
                             tool_name, attempt, MAX_RETRIES, category,
-                            BASE_DELAY_MS * (1 << (attempt - 1)) / 1000
+                            BASE_DELAY_MS * (1 << (attempt - 1))
                         );
                         true
                     } else {

@@ -271,16 +271,32 @@ export default function Layout() {
   );
   const handleSessionLoaded = useCallback(() => setLoadedSession(null), []);
 
-  // 启动时自动加载最近一次会话，方便连续工作
+  // 启动时自动加载上次活跃会话，方便连续工作
   useEffect(() => {
     const loadLastSession = async () => {
       try {
+        // 优先使用持久化的上次活跃会话 ID（精确记录用户最后操作的会话）
+        const lastSessionId = await invoke<string | null>("get_last_session_id");
+        if (lastSessionId && isMountedRef.current) {
+          try {
+            const lastSession = await invoke<SessionDetail>("get_session", {
+              id: lastSessionId,
+            });
+            if (isMountedRef.current) {
+              setLoadedSession(lastSession);
+              return;
+            }
+          } catch {
+            // 持久化的会话可能已被删除，fallback 到列表排序逻辑
+          }
+        }
+
+        // Fallback：按更新时间降序取最近的有消息的会话
         const sessions = await invoke<
           Array<{ id: string; updatedAt: string; messageCount: number }>
         >("list_sessions");
         if (!isMountedRef.current || sessions.length === 0) return;
 
-        // 按更新时间降序排列，取最近的有消息的会话
         const sorted = sessions
           .filter((s) => s.messageCount > 0)
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));

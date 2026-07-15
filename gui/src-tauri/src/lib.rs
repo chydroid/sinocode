@@ -4618,6 +4618,40 @@ async fn export_session(
     }
 }
 
+/// 获取 last_session_id 文件路径
+fn last_session_file_path() -> std::path::PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".cncoder")
+        .join("last_session.json")
+}
+
+/// 保存 last_session_id 到文件（用于应用启动时恢复上次会话）
+async fn save_last_session_id(session_id: &str) {
+    let path = last_session_file_path();
+    let data = serde_json::json!({ "session_id": session_id });
+    if let Err(e) = tokio::fs::write(&path, data.to_string()).await {
+        tracing::warn!("保存 last_session_id 失败: {}", e);
+    }
+}
+
+/// 获取上次活跃会话 ID（用于应用启动时恢复）
+#[tauri::command]
+async fn get_last_session_id() -> Result<Option<String>, String> {
+    let path = last_session_file_path();
+    match tokio::fs::read_to_string(&path).await {
+        Ok(content) => {
+            let data: serde_json::Value = serde_json::from_str(&content)
+                .map_err(|e| format!("解析 last_session.json 失败: {}", e))?;
+            Ok(data
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 /// 恢复会话
 ///
 /// 从 SessionStore 加载会话数据，恢复消息历史到当前会话。
@@ -4659,11 +4693,12 @@ async fn resume_session(
         messages.len()
     };
 
-    // 设置当前会话 ID
+    // 设置当前会话 ID 并持久化（用于应用启动时恢复）
     {
         let mut sid = state.current_session_id.write().await;
-        *sid = Some(session_id);
+        *sid = Some(session_id.clone());
     }
+    save_last_session_id(&session_id).await;
 
     tracing::info!("已恢复会话，消息数: {}", msg_count);
     Ok(())
@@ -6021,13 +6056,19 @@ async fn install_mcp_skill(
     env: HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
     // 0. 安全校验：command 必须是纯可执行文件路径，不含 shell 元字符
-    if !command
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == '/')
-    {
+    // Windows 上额外允许反斜杠（路径分隔符），如 C:\Users\foo\npx.cmd
+    if !command.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || c == '.'
+            || c == '_'
+            || c == '-'
+            || c == '/'
+            || (cfg!(target_os = "windows") && c == '\\')
+    }) {
         return Err(format!(
-            "MCP 命令 '{}' 包含非法字符（仅允许字母、数字、._-/），参数应通过 args 数组传递",
-            command
+            "MCP 命令 '{}' 包含非法字符（仅允许字母、数字、._-/{}），参数应通过 args 数组传递",
+            command,
+            if cfg!(target_os = "windows") { "、\\" } else { "" }
         ));
     }
     if cncoder_tools::executor::is_dangerous_command(&command) {
@@ -6154,29 +6195,29 @@ async fn uninstall_mcp_server(
     state: tauri::State<'_, Arc<AppState>>,
     name: String,
 ) -> Result<serde_json::Value, String> {
-    // 短暂持锁：找到目标 client 的索引并 remove 后立即释放全局锁
-    let removed_arc = {
-        let mut clients = state.mcp_clients.lock().await;
-        let mut found: Option<cncoder_tools::mcp::SharedMcpClient> = None;
-        let mut i = 0;
-        while i < clients.len() {
-            // 用 .lock().await 读取 server_name（阻塞式，确保不跳过忙碌的服务器）
-            let name_match = {
-                let guard = clients[i].lock().await;
-                guard.server_name() == name
-            };
-            if name_match {
-                found = Some(clients.remove(i));
-                break;
-            } else {
-                i += 1;
-            }
-        }
-        found
+    // 先 clone 所有 client Arc 副本并释放全局锁，避免持全局锁等待 per-client 锁
+    let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
+        let clients = state.mcp_clients.lock().await;
+        clients.iter().cloned().collect()
     };
-    // 全局锁已释放，单独 lock 调用 stop（不阻塞其他 MCP 操作）
+    // 全局锁已释放，在锁外逐个 .lock().await 匹配 server_name（不阻塞其他 MCP 操作）
 
-    if let Some(client_arc) = removed_arc {
+    let mut found_arc: Option<cncoder_tools::mcp::SharedMcpClient> = None;
+    for client_arc in &client_arcs {
+        let guard = client_arc.lock().await;
+        if guard.server_name() == name {
+            found_arc = Some(client_arc.clone());
+            break;
+        }
+    }
+
+    if let Some(client_arc) = found_arc {
+        // 从全局列表中移除该 client（通过 Arc 指针比较）
+        {
+            let mut clients = state.mcp_clients.lock().await;
+            clients.retain(|c| !std::sync::Arc::ptr_eq(c, &client_arc));
+        }
+        // 全局锁已释放，单独 lock 调用 stop（不阻塞其他 MCP 操作）
         let mut client = client_arc.lock().await;
         if let Err(e) = client.stop().await {
             tracing::warn!("停止 MCP 客户端 '{}' 失败: {}", name, e);
@@ -6878,6 +6919,7 @@ pub fn run() {
             resume_session,
             new_session,
             branch_session,
+            get_last_session_id,
             // 工具
             list_tools,
             list_available_tools,

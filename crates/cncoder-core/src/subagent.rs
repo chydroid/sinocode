@@ -219,6 +219,12 @@ pub struct SubagentConfig {
     /// `timeout_secs` 控制总执行时间。0 表示使用默认值（600 秒）。
     #[serde(default)]
     pub timeout_secs: u64,
+    /// 费用上限（美元），超过后终止子代理防止失控消耗
+    ///
+    /// 对标 MiMo-Code 的子代理资源隔离：与主代理的 `cost_cap` 解耦，
+    /// 允许为每个子代理单独设置费用预算。None 表示不限制。
+    #[serde(default)]
+    pub cost_cap: Option<f64>,
     /// 取消令牌，用于中断正在执行的子代理
     ///
     /// 该字段不参与序列化/反序列化。反序列化时会创建一个新的未触发令牌。
@@ -241,6 +247,7 @@ impl Default for SubagentConfig {
             model_selection: ModelSelectionStrategy::default(),
             execution_mode: SubagentExecutionMode::default(),
             timeout_secs: 0,
+            cost_cap: None,
             cancellation_token: CancellationToken::new(),
         }
     }
@@ -630,6 +637,7 @@ impl SubagentManager {
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
                 timeout_secs: 0,
+                cost_cap: None,
                 cancellation_token: CancellationToken::new(),
             },
             // Plan: 规划代理
@@ -649,6 +657,7 @@ impl SubagentManager {
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
                 timeout_secs: 0,
+                cost_cap: None,
                 cancellation_token: CancellationToken::new(),
             },
             // General: 通用代理
@@ -664,6 +673,7 @@ impl SubagentManager {
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
                 timeout_secs: 0,
+                cost_cap: None,
                 cancellation_token: CancellationToken::new(),
             },
             // Code Reviewer: 优先级代码审查代理
@@ -685,6 +695,7 @@ impl SubagentManager {
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
                 timeout_secs: 0,
+                cost_cap: None,
                 cancellation_token: CancellationToken::new(),
             },
         ]
@@ -882,6 +893,7 @@ impl SubagentManager {
 
         let mut total_tokens = 0usize;
         let mut iterations = 0usize;
+        let mut total_cost = 0.0f64;
 
         // Agent Loop 主循环
         loop {
@@ -900,6 +912,17 @@ impl SubagentManager {
                 break;
             }
 
+            // 检查费用上限（对标 MiMo-Code 子代理资源隔离）
+            if let Some(cap) = config.cost_cap {
+                if total_cost >= cap {
+                    warn!(
+                        "子代理 [{}] 达到费用上限 ${:.4}（配额 ${:.4}）",
+                        id, total_cost, cap
+                    );
+                    break;
+                }
+            }
+
             // 检查子代理是否已被取消
             // 优先检查取消令牌（由 cancel() 方法触发），同时保留状态检查作为后备
             if config.cancellation_token.is_cancelled() {
@@ -916,7 +939,7 @@ impl SubagentManager {
 
             // 根据模型选择策略选择模型
             let (_, selected_model) = self.select_model(&config.model_selection, task);
-            let mut request = ChatRequest::new(selected_model, messages.clone());
+            let mut request = ChatRequest::new(selected_model.clone(), messages.clone());
 
             // 附加工具定义
             if !tools.is_empty() && self.provider.supports_tools() {
@@ -944,6 +967,15 @@ impl SubagentManager {
 
             // 统计 Token 使用（使用 saturating_add 防止溢出）
             total_tokens = total_tokens.saturating_add(response.usage.total_tokens as usize);
+
+            // 累计费用估算（对标 MiMo-Code 子代理资源追踪）
+            if let Some(cost) = crate::agent::estimate_cost(
+                &selected_model,
+                response.usage.prompt_tokens,
+                response.usage.completion_tokens,
+            ) {
+                total_cost += cost;
+            }
 
             // 提取响应
             let choice = response
@@ -1498,6 +1530,7 @@ mod tests {
             model_selection: ModelSelectionStrategy::SameAsParent,
             execution_mode: SubagentExecutionMode::default(),
             timeout_secs: 0,
+            cost_cap: None,
             cancellation_token: CancellationToken::new(),
         };
 

@@ -216,11 +216,28 @@ pub async fn chat(
                         })
                         .await;
 
-                    // 沙箱权限检查
+                    // 先解析工具参数（sandbox 检查需要提取实际命令）
+                    let args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
+                        .unwrap_or_else(|_| {
+                            // JSON 解析失败时返回错误消息给模型，而非静默使用 Null
+                            tracing::warn!("工具参数 JSON 解析失败: {}", tc.function.name);
+                            serde_json::json!({"error": "参数解析失败", "raw_arguments": tc.function.arguments})
+                        });
+
+                    // 沙箱权限检查：仅对 run_command 工具检查实际命令（非工具名），
+                    // 其他工具的路径安全由 executor 内部的 check_permission 覆盖。
                     // 先取出 check 结果并 drop 读锁，避免 guard 跨 tx.send().await 持有
                     let sandbox_check = {
                         let guard = sandbox_guard.read().await;
-                        guard.permissions().check_command(&tc.function.name)
+                        if tc.function.name == "run_command" {
+                            let cmd_str = args
+                                .get("command")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            guard.permissions().check_command(cmd_str)
+                        } else {
+                            cncoder_sandbox::permission::ApprovalResult::Approved
+                        }
                     };
                     if !sandbox_check.is_allowed() {
                         let deny_reason = match &sandbox_check {
@@ -243,12 +260,6 @@ pub async fn chat(
                     }
 
                     // 执行工具
-                    let args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
-                        .unwrap_or_else(|_| {
-                            // JSON 解析失败时返回错误消息给模型，而非静默使用 Null
-                            tracing::warn!("工具参数 JSON 解析失败: {}", tc.function.name);
-                            serde_json::json!({"error": "参数解析失败", "raw_arguments": tc.function.arguments})
-                        });
                     let result = executor.execute(&tc.function.name, &args).await;
 
                     let (success, result_str) = match result {

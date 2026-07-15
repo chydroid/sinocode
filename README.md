@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.61`
+🟡 **Alpha** | 版本 `0.1.62`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮对照 MiMo-Code 深入分析并实施 3 项提升 + 5 项 bug 修复：（1）**Goal Gate LLM Judge 集成**——将已有但未集成的 `goal_evaluator.rs` 接入 `goal_gate_check`，启发式无法判定时调用独立 LLM judge 评估任务完成度；（2）**Budgeted Read section-aware 读取**——Markdown 大文件按章节结构骨架+逐节填充预算，替代粗暴截断；（3）**Loop Reminders 增强**——自主循环提醒增加"工具结果是真实历史"提示；（4）**repair_orphan_tool_calls 活跃集合**——chat.rs/state.rs 从累积 HashSet 改为活跃集合模式；（5）**MCP try_lock 跳过忙碌服务器**——reload/uninstall 改用阻塞锁；（6）**glob-to-regex 白名单绕过**——转义元字符+锚定全串匹配。详见 [CHANGELOG.md](CHANGELOG.md)。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮实施 4 项 MiMo 差距提升 + 7 项 bug 修复：（1）**LLM 摘要质量优化**——compact prompt 显式保留工具调用关键信息；（2）**子代理费用上限**——`SubagentConfig` 新增 `cost_cap` 字段防止失控消耗；（3）**退避 jitter + cap**——指数退避加上限和随机抖动防止重试风暴；（4）**会话持久化与恢复**——启动时自动恢复上次活跃会话；（5）**后台命令白名单绕过**——修复 background 路径 glob-to-regex 未锚定；（6）**sandbox_check 逻辑错误**——修复将工具名当命令检查；（7）**临时文件 symlink 风险**——改用 `tempfile::Builder` 安全创建。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 主要特性
 
