@@ -76,10 +76,18 @@ pub struct FileSnapshot {
 pub struct Checkpoint {
     /// 元数据
     pub meta: CheckpointMeta,
-    /// 文件快照
+    /// 文件快照（非 git 仓库时使用；git 仓库时为空，使用 git_tree_hash）
     pub file_snapshots: Vec<FileSnapshot>,
     /// 对话历史快照（序列化的 ChatMessage 列表）
     pub conversation_snapshot: Vec<serde_json::Value>,
+    /// Git 树对象哈希（git 仓库时使用 `git stash create` 生成）
+    ///
+    /// 借鉴 MiMo-Code 的 Git Snapshot：在 git 仓库中，使用 git 对象库
+    /// 做轻量、增量、可 diff 的快照，无需复制文件内容。
+    /// `rewind` 时通过 `git checkout <hash> -- <paths>` 恢复文件。
+    /// None 表示非 git 仓库或快照创建失败，回退到 file_snapshots。
+    #[serde(default)]
+    pub git_tree_hash: Option<String>,
 }
 
 /// 回滚结果
@@ -242,38 +250,58 @@ impl CheckpointManager {
         let checkpoint_id = Uuid::new_v4().to_string();
         let created_at = Utc::now();
 
-        // 为受影响的文件创建快照
+        // 优先尝试 git 快照（轻量、增量、可 diff）
+        // 借鉴 MiMo-Code 的 Git Snapshot：git 仓库中使用 git 对象库
+        let git_tree_hash = if Self::is_git_repo(&self.project_root).await {
+            match Self::create_git_snapshot(&self.project_root).await {
+                Ok(Some(hash)) => {
+                    debug!("git 快照已创建: {}", hash);
+                    Some(hash)
+                }
+                Ok(None) => None, // 工作树干净或无变更
+                Err(e) => {
+                    warn!("git 快照创建失败，回退到文件快照: {}", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // 为受影响的文件创建快照（git 仓库时作为 fallback，非 git 仓库时为主快照）
         let mut file_snapshots = Vec::with_capacity(affected_files.len());
-        for file_path in &affected_files {
-            let full_path = match Self::validate_path_within_root(file_path, &self.project_root) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!("文件路径验证失败 {}: {}", file_path, e);
-                    file_snapshots.push(FileSnapshot {
-                        path: file_path.clone(),
-                        content: None,
-                        hash: None,
-                    });
-                    continue;
-                }
-            };
-            let snapshot = Self::snapshot_file(&full_path).await;
-            match snapshot {
-                Ok(s) => {
-                    file_snapshots.push(FileSnapshot {
-                        path: file_path.clone(),
-                        content: s.content,
-                        hash: s.hash,
-                    });
-                }
-                Err(e) => {
-                    // 快照失败不阻断主流程，记录警告
-                    warn!("文件快照失败 {}: {}", file_path, e);
-                    file_snapshots.push(FileSnapshot {
-                        path: file_path.clone(),
-                        content: None,
-                        hash: None,
-                    });
+        if git_tree_hash.is_none() {
+            for file_path in &affected_files {
+                let full_path = match Self::validate_path_within_root(file_path, &self.project_root) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!("文件路径验证失败 {}: {}", file_path, e);
+                        file_snapshots.push(FileSnapshot {
+                            path: file_path.clone(),
+                            content: None,
+                            hash: None,
+                        });
+                        continue;
+                    }
+                };
+                let snapshot = Self::snapshot_file(&full_path).await;
+                match snapshot {
+                    Ok(s) => {
+                        file_snapshots.push(FileSnapshot {
+                            path: file_path.clone(),
+                            content: s.content,
+                            hash: s.hash,
+                        });
+                    }
+                    Err(e) => {
+                        // 快照失败不阻断主流程，记录警告
+                        warn!("文件快照失败 {}: {}", file_path, e);
+                        file_snapshots.push(FileSnapshot {
+                            path: file_path.clone(),
+                            content: None,
+                            hash: None,
+                        });
+                    }
                 }
             }
         }
@@ -292,6 +320,7 @@ impl CheckpointManager {
             meta: meta.clone(),
             file_snapshots,
             conversation_snapshot: conversation.to_vec(),
+            git_tree_hash,
         };
 
         // 异步写入检查点文件
@@ -344,37 +373,60 @@ impl CheckpointManager {
         let mut restored_files = Vec::new();
         let mut deleted_files = Vec::new();
 
-        // 恢复文件快照
-        for snapshot in &checkpoint.file_snapshots {
-            match &snapshot.content {
-                Some(_content) => {
-                    // 文件在快照中存在，恢复内容
-                    match Self::restore_file(snapshot, &self.project_root).await {
-                        Ok(()) => {
-                            restored_files.push(snapshot.path.clone());
-                        }
-                        Err(e) => {
-                            warn!("恢复文件失败 {}: {}", snapshot.path, e);
+        // 优先使用 git 快照恢复（借鉴 MiMo-Code Git Snapshot）
+        if let Some(ref tree_hash) = checkpoint.git_tree_hash {
+            info!("使用 git 快照恢复: {}", tree_hash);
+            let paths: Vec<String> = checkpoint.meta.affected_files.clone();
+            match Self::rewind_git_snapshot(&self.project_root, tree_hash, &paths).await {
+                Ok(restored) => {
+                    restored_files = restored;
+                }
+                Err(e) => {
+                    warn!("git 快照恢复失败，回退到文件快照: {}", e);
+                    // 回退到文件快照恢复
+                    for snapshot in &checkpoint.file_snapshots {
+                        if snapshot.content.is_some() {
+                            match Self::restore_file(snapshot, &self.project_root).await {
+                                Ok(()) => restored_files.push(snapshot.path.clone()),
+                                Err(e) => warn!("恢复文件失败 {}: {}", snapshot.path, e),
+                            }
                         }
                     }
                 }
-                None => {
-                    // 快照中文件不存在，如果当前文件存在则删除
-                    let full_path = match Self::validate_path_within_root(&snapshot.path, &self.project_root) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            warn!("文件路径验证失败 {}: {}", snapshot.path, e);
-                            continue;
-                        }
-                    };
-                    if tokio::fs::try_exists(&full_path).await.unwrap_or(false) {
-                        match tokio::fs::remove_file(&full_path).await {
+            }
+        } else {
+            // 非 git 仓库：恢复文件快照
+            for snapshot in &checkpoint.file_snapshots {
+                match &snapshot.content {
+                    Some(_content) => {
+                        // 文件在快照中存在，恢复内容
+                        match Self::restore_file(snapshot, &self.project_root).await {
                             Ok(()) => {
-                                deleted_files.push(snapshot.path.clone());
-                                info!("删除检查点后新建的文件: {}", snapshot.path);
+                                restored_files.push(snapshot.path.clone());
                             }
                             Err(e) => {
-                                warn!("删除文件失败 {}: {}", snapshot.path, e);
+                                warn!("恢复文件失败 {}: {}", snapshot.path, e);
+                            }
+                        }
+                    }
+                    None => {
+                        // 快照中文件不存在，如果当前文件存在则删除
+                        let full_path = match Self::validate_path_within_root(&snapshot.path, &self.project_root) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                warn!("文件路径验证失败 {}: {}", snapshot.path, e);
+                                continue;
+                            }
+                        };
+                        if tokio::fs::try_exists(&full_path).await.unwrap_or(false) {
+                            match tokio::fs::remove_file(&full_path).await {
+                                Ok(()) => {
+                                    deleted_files.push(snapshot.path.clone());
+                                    info!("删除检查点后新建的文件: {}", snapshot.path);
+                                }
+                                Err(e) => {
+                                    warn!("删除文件失败 {}: {}", snapshot.path, e);
+                                }
                             }
                         }
                     }
@@ -611,9 +663,198 @@ impl CheckpointManager {
         })
     }
 
+    /// 后台异步创建检查点（Checkpoint Writer 子代理模式）
+    ///
+    /// 借鉴 MiMo-Code 的 Checkpoint Writer 子代理：主代理推理循环不被文件快照 IO 阻塞。
+    /// 生成 checkpoint_id 和元数据后立即返回，文件快照在 `tokio::spawn` 后台任务中完成。
+    /// 适用于写操作前的高频自动检查点场景。
+    ///
+    /// 注意：由于后台写入，调用后短期内 `list_checkpoints()` 可能不包含此检查点。
+    /// 需要同步等待的场景（如 rewind 前的检查点）请使用 `create_checkpoint`。
+    pub fn create_checkpoint_background(
+        self: &Arc<Self>,
+        trigger: CheckpointTrigger,
+        description: String,
+        affected_files: Vec<String>,
+        conversation: Vec<serde_json::Value>,
+    ) -> String {
+        let checkpoint_id = Uuid::new_v4().to_string();
+        let created_at = Utc::now();
+        let manager = Arc::clone(self);
+        let meta = CheckpointMeta {
+            id: checkpoint_id.clone(),
+            created_at,
+            trigger,
+            description: description.clone(),
+            affected_files: affected_files.clone(),
+            message_count: conversation.len(),
+            subagent_id: None,
+        };
+        let checkpoint_id_for_log = checkpoint_id.clone();
+
+        // 后台执行文件快照和保存
+        tokio::spawn(async move {
+            // 优先尝试 git 快照
+            let git_tree_hash = if Self::is_git_repo(&manager.project_root).await {
+                match Self::create_git_snapshot(&manager.project_root).await {
+                    Ok(Some(hash)) => Some(hash),
+                    Ok(None) => None,
+                    Err(e) => {
+                        warn!("后台 git 快照创建失败，回退到文件快照: {}", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mut file_snapshots = Vec::with_capacity(affected_files.len());
+            if git_tree_hash.is_none() {
+                for file_path in &affected_files {
+                    let full_path = match Self::validate_path_within_root(file_path, &manager.project_root) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            warn!("文件路径验证失败 {}: {}", file_path, e);
+                            file_snapshots.push(FileSnapshot {
+                                path: file_path.clone(),
+                                content: None,
+                                hash: None,
+                            });
+                            continue;
+                        }
+                    };
+                    match Self::snapshot_file(&full_path).await {
+                        Ok(s) => file_snapshots.push(FileSnapshot {
+                            path: file_path.clone(),
+                            content: s.content,
+                            hash: s.hash,
+                        }),
+                        Err(e) => {
+                            warn!("文件快照失败 {}: {}", file_path, e);
+                            file_snapshots.push(FileSnapshot {
+                                path: file_path.clone(),
+                                content: None,
+                                hash: None,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let checkpoint = Checkpoint {
+                meta: meta.clone(),
+                file_snapshots,
+                conversation_snapshot: conversation,
+                git_tree_hash,
+            };
+
+            if let Err(e) = manager.save_checkpoint(&checkpoint).await {
+                warn!("后台保存检查点 {} 失败: {}", checkpoint_id_for_log, e);
+                return;
+            }
+
+            // 更新索引（同步块内持锁，不跨 await）
+            {
+                let mut idx = manager
+                    .index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                idx.push(meta);
+            }
+            if let Err(e) = manager.save_index().await {
+                warn!("后台保存检查点索引失败: {}", e);
+                return;
+            }
+
+            // 超限清理
+            let should_cleanup = manager
+                .index
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                > manager.max_checkpoints;
+            if should_cleanup {
+                if let Err(e) = manager.cleanup().await {
+                    warn!("后台清理旧检查点失败: {}", e);
+                }
+            }
+
+            debug!("后台检查点已创建: {} ({})", checkpoint_id_for_log, description);
+        });
+
+        checkpoint_id
+    }
+
     // =========================================================================
     // 内部辅助方法
     // =========================================================================
+
+    /// 检查项目根目录是否为 git 仓库
+    async fn is_git_repo(project_root: &Path) -> bool {
+        tokio::process::Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(project_root)
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// 创建 git 快照（使用 `git stash create` 生成树对象哈希）
+    ///
+    /// `git stash create` 创建一个表示当前工作树和暂存区状态的 commit 对象，
+    /// 但不修改工作树或引用。返回该 commit 的哈希。
+    /// 如果工作树是干净的（无变更），返回 None，调用方应回退到文件快照。
+    async fn create_git_snapshot(project_root: &Path) -> CoreResult<Option<String>> {
+        let output = tokio::process::Command::new("git")
+            .args(["stash", "create"])
+            .current_dir(project_root)
+            .output()
+            .await
+            .map_err(|e| CoreError::Internal(format!("git stash create 执行失败: {}", e)))?;
+
+        if !output.status.success() {
+            return Ok(None);
+        }
+
+        let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if hash.is_empty() {
+            // 工作树干净，无变更可快照
+            Ok(None)
+        } else {
+            Ok(Some(hash))
+        }
+    }
+
+    /// 从 git 快照恢复文件
+    ///
+    /// 使用 `git checkout <hash> -- <paths>` 从树对象恢复指定文件。
+    async fn rewind_git_snapshot(
+        project_root: &Path,
+        tree_hash: &str,
+        paths: &[String],
+    ) -> CoreResult<Vec<String>> {
+        let mut restored = Vec::new();
+        for path in paths {
+            let output = tokio::process::Command::new("git")
+                .args(["checkout", tree_hash, "--", path])
+                .current_dir(project_root)
+                .output()
+                .await
+                .map_err(|e| CoreError::Internal(format!("git checkout 失败: {}", e)))?;
+
+            if output.status.success() {
+                restored.push(path.clone());
+            } else {
+                warn!(
+                    "git checkout 恢复文件失败 {}: {}",
+                    path,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+        }
+        Ok(restored)
+    }
 
     /// 规范化路径，解析 `.` 和 `..` 组件
     fn normalize_path(path: &Path) -> PathBuf {
@@ -844,31 +1085,23 @@ impl CheckpointCallbackWrapper {
 
 #[async_trait::async_trait]
 impl CheckpointCallback for CheckpointCallbackWrapper {
-    /// 在写操作前自动创建检查点
+    /// 在写操作前自动创建检查点（后台子代理模式）
     ///
+    /// 借鉴 MiMo-Code 的 Checkpoint Writer 子代理：使用 `create_checkpoint_background`
+    /// 在后台 tokio 任务中完成文件快照，不阻塞主代理工具执行。
     /// 检查点创建失败时仅记录警告，不阻断工具执行。
     async fn create_checkpoint_before_write(
         &self,
         description: &str,
         affected_files: Vec<String>,
     ) {
-        match self
-            .inner
-            .create_checkpoint(
-                CheckpointTrigger::FileModified,
-                description.to_string(),
-                affected_files,
-                &[], // 自动检查点不保存对话历史
-            )
-            .await
-        {
-            Ok(cp_id) => {
-                debug!("写操作前自动创建检查点: {}", cp_id);
-            }
-            Err(e) => {
-                warn!("自动创建检查点失败: {}，继续执行工具", e);
-            }
-        }
+        let cp_id = self.inner.create_checkpoint_background(
+            CheckpointTrigger::FileModified,
+            description.to_string(),
+            affected_files,
+            vec![], // 自动检查点不保存对话历史
+        );
+        debug!("写操作前已调度后台检查点: {}", cp_id);
     }
 }
 

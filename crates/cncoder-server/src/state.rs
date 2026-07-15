@@ -58,15 +58,24 @@ impl AppState {
         handle: JoinHandle<()>,
         event_tx: mpsc::Sender<SseEvent>,
     ) {
-        let mut tasks = self.running_tasks.write().await;
-        let mut txs = self.session_event_txs.write().await;
-        if let Some(old) = tasks.insert(session_id.to_string(), handle) {
-            old.abort();
-            tracing::warn!("会话 {} 已有运行中的任务，已取消旧任务", session_id);
-            // 修复旧任务可能遗留的孤立 tool_calls
+        // 锁内仅做 insert + abort，不跨锁 await 文件 IO
+        let need_repair = {
+            let mut tasks = self.running_tasks.write().await;
+            let mut txs = self.session_event_txs.write().await;
+            let need = if let Some(old) = tasks.insert(session_id.to_string(), handle) {
+                old.abort();
+                tracing::warn!("会话 {} 已有运行中的任务，已取消旧任务", session_id);
+                true
+            } else {
+                false
+            };
+            txs.insert(session_id.to_string(), event_tx);
+            need
+        }; // 写锁在此释放
+        // 锁外修复旧任务可能遗留的孤立 tool_calls，避免阻塞其他 handler
+        if need_repair {
             self.repair_session_messages(session_id).await;
         }
-        txs.insert(session_id.to_string(), event_tx);
     }
 
     /// 修复会话消息中的孤立 tool_calls

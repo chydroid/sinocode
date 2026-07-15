@@ -4,6 +4,28 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.61] - 2026-07-15
+
+### Added — MiMo-Code 差距提升（5 项：3 高 + 2 中）
+
+- **多层级上下文压缩（Hierarchical Summarization）**（`crates/cncoder-core/src/context.rs`）：`ContextManager` 新增 `summary_hierarchy` 分层摘要树与 `session_summary` 会话级摘要。每次 turn 压缩生成的摘要加入分层树，累积到阈值（默认 3 条）后合并提升为 session 摘要并注入后续上下文顶部，防止多次压缩后高层语义丢失。合并时每个 turn 摘要截取 500 字符、总计限制 2000 字符，使用 `truncate_str` 避免 UTF-8 边界问题。`compact_with_llm` 路径同步加入分层树；`reset()` 清空新字段。
+- **Git Snapshot 检查点后端**（`crates/cncoder-core/src/checkpoint.rs`）：`Checkpoint` 结构体新增 `git_tree_hash: Option<String>` 字段。在 git 仓库中优先使用 `git stash create` 生成树对象哈希作为轻量、增量、可 diff 的快照，无需复制文件内容；`rewind` 时通过 `git checkout <hash> -- <paths>` 逐文件恢复。新增 `is_git_repo`/`create_git_snapshot`/`rewind_git_snapshot` 三个辅助方法，git 快照失败时优雅回退到文件快照。
+- **Checkpoint Writer 子代理**（`crates/cncoder-core/src/checkpoint.rs`）：新增 `create_checkpoint_background()` 方法，使用 `tokio::spawn` 在后台完成文件快照 IO，主代理立即返回 checkpoint_id 不阻塞推理循环。`CheckpointCallbackWrapper::create_checkpoint_before_write()` 改用后台子代理写入。
+- **资源配额管理（cost_cap / token_cap）**（`crates/cncoder-core/src/agent.rs`）：`AgentLoopConfig` 新增 `cost_cap: Option<f64>` 与 `token_cap: Option<u64>` 字段。agent 循环每轮迭代开始时检查累计费用与 token 用量，超限时发送 `AgentStreamEvent::Error` 终止提示并停止推理循环，防止失控消耗。
+- **工具结果缓存（Read-Only Cache）**（`crates/cncoder-tools/src/executor.rs`）：`ToolExecutor` 新增 `result_cache` 与 `result_cache_capacity`（默认 64）。新增 `is_cacheable_read_only()` 方法覆盖 read_file/grep/glob/list_files/file_info/list_directory/codegraph_* 等只读幂等工具，按 `tool_name:args_hash` 缓存命中结果；写操作执行前清空缓存，超容量时整体清空。避免同一会话重复读取同一文件/目录。
+
+### Fixed — Bug 修复（3 项中等）
+
+- **Bug1: register_task 持双写锁跨 await**（`crates/cncoder-server/src/state.rs`）：`register_task` 原先在持有 `running_tasks` 和 `session_event_txs` 双写锁期间 await 调用 `repair_session_messages`（文件 IO），阻塞所有 handler。修复为锁内仅做 insert + abort + insert tx，释放锁后再调用 `repair_session_messages`。
+- **Bug2: marketplace git clone 无超时**（`crates/cncoder-plugins/src/marketplace.rs`）：3 处 `git clone` 调用无超时保护，网络不通或需凭据时会无限挂起。新增 `git_clone_with_timeout()` 辅助函数，使用 `spawn()` + `kill_on_drop(true)` + `tokio::time::timeout`（120 秒）模式，超时后自动 kill 子进程并返回明确错误。同时 `MarketplaceClient::new()` 中 `unwrap_or_default()` 改为 `unwrap_or_else` 保留 reqwest 超时配置。
+- **Bug3: sync_engine 同步 IO 阻塞风险**（`crates/cncoder-codegraph/src/facade.rs`）：`SyncEngine` 内部使用 `std::fs` 同步 IO，在异步上下文直接调用会阻塞 tokio 调度线程。调用方 `codegraph_tools.rs` 已有 `spawn_blocking` 包装，此处补充文档警告说明异步上下文必须通过 `spawn_blocking` 包装。
+
+### 验证
+
+- cargo check --workspace: 通过
+- Clippy: 0 warnings (`-D warnings`)
+- Rust tests: 全部通过
+
 ## [0.1.60] - 2026-07-15
 
 ### Added — MiMo-Code 差距提升（3 项）

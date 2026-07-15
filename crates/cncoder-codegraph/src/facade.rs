@@ -132,6 +132,9 @@ impl CodeGraph {
     }
 
     /// 创建同步引擎
+    ///
+    /// **注意**：`SyncEngine` 内部使用 `std::fs` 同步 IO，在异步上下文中调用时
+    /// 必须通过 `tokio::task::spawn_blocking` 包装，否则会阻塞 tokio 调度线程。
     pub fn sync_engine(&self) -> SyncEngine {
         SyncEngine::new(&self.project_root)
     }
@@ -139,6 +142,9 @@ impl CodeGraph {
     // ── 索引与同步 ──
 
     /// 全量索引项目
+    ///
+    /// **注意**：此方法使用同步 IO，在异步上下文中调用时必须通过
+    /// `tokio::task::spawn_blocking` 包装。
     pub fn index_all<F>(
         &self,
         on_progress: Option<F>,
@@ -151,6 +157,9 @@ impl CodeGraph {
     }
 
     /// 增量同步
+    ///
+    /// **注意**：此方法使用同步 IO，在异步上下文中调用时必须通过
+    /// `tokio::task::spawn_blocking` 包装。
     pub fn sync<F>(
         &self,
         on_progress: Option<F>,

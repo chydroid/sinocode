@@ -1022,6 +1022,20 @@ pub struct AgentLoopConfig {
     /// 借鉴 MiMo-Code 的 goalGate() 独立 judge 模型评审机制。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_judge_model: Option<String>,
+
+    /// 费用上限（美元），超过后自动停止推理循环
+    ///
+    /// 借鉴 MiMo-Code 的任务级资源配额：用户可设"花费超 $X 即停"，
+    /// 防止 Agent 失控导致高额 API 费用。None 表示不限制。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_cap: Option<f64>,
+
+    /// Token 总量上限（输入+输出累计），超过后自动停止推理循环
+    ///
+    /// 与 `compaction_threshold`（单次上下文压缩阈值）不同，
+    /// 本字段是整个会话的累计 token 配额。None 表示不限制。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_cap: Option<u64>,
 }
 
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
@@ -1054,6 +1068,8 @@ impl Default for AgentLoopConfig {
             extended_thinking: ExtendedThinkingConfig::default(),
             show_international_models: false,
             goal_judge_model: None,
+            cost_cap: None,
+            token_cap: None,
         }
     }
 }
@@ -2205,6 +2221,44 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // Agent 循环：推理 → 工具调用 → 推理 → ...
         for i in 0..self.config.max_iterations {
+            // ── 资源配额检查（费用/Token 上限）──
+            // 借鉴 MiMo-Code 的任务级资源配额：超限后注入终止提示并停止循环
+            if let Some(cap) = self.config.cost_cap {
+                if self.state.total_cost_usd >= cap {
+                    warn!(
+                        "费用 ${:.4} 超过上限 ${:.4}，终止推理循环",
+                        self.state.total_cost_usd, cap
+                    );
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Error(format!(
+                            "费用上限已达 ${:.4}（配额 ${:.4}），推理已停止",
+                            self.state.total_cost_usd, cap
+                        )))
+                        .await;
+                    success = false;
+                    break;
+                }
+            }
+            if let Some(cap) = self.config.token_cap {
+                let total_tokens = self.state.total_input_tokens + self.state.total_output_tokens;
+                if total_tokens >= cap {
+                    warn!(
+                        "Token 总量 {} 超过上限 {}，终止推理循环",
+                        total_tokens, cap
+                    );
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Error(format!(
+                            "Token 总量已达 {}（配额 {}），推理已停止",
+                            total_tokens, cap
+                        )))
+                        .await;
+                    success = false;
+                    break;
+                }
+            }
+
             // Token 预算硬上限检查：超限时触发强制压缩，压缩失败则终止循环
             let current_tokens = self.context.token_usage();
             let total_capacity = self.context.budget().total_capacity;

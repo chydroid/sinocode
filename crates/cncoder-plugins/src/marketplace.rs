@@ -48,6 +48,40 @@ fn std_command_no_window(program: impl AsRef<std::ffi::OsStr>) -> std::process::
     cmd
 }
 
+/// git clone 超时秒数
+const GIT_CLONE_TIMEOUT_SECS: u64 = 120;
+
+/// 执行 git clone 并附加超时保护
+///
+/// 网络挂起、HTTPS 凭据提示、host key 验证等场景会导致 git clone 无限阻塞。
+/// 超时后通过 `kill_on_drop` 自动 kill 子进程并返回错误，防止 tokio worker 线程被永久占用。
+async fn git_clone_with_timeout(
+    args: &[&str],
+    dest: &std::path::Path,
+) -> Result<std::process::Output, PluginError> {
+    let child = tokio_command_no_window("git")
+        .args(args)
+        .arg(dest)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| PluginError::Other(format!("git clone 启动失败: {}", e)))?;
+
+    let timeout = std::time::Duration::from_secs(GIT_CLONE_TIMEOUT_SECS);
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(result) => result.map_err(|e| PluginError::Other(format!("git clone 执行失败: {}", e))),
+        Err(_) => {
+            // 超时：wait_with_output 的 future 被 drop，child 也随之 drop，
+            // kill_on_drop(true) 确保底层 git 进程被 kill
+            Err(PluginError::Other(format!(
+                "git clone 超时（{}秒），可能网络不通或需要凭据",
+                GIT_CLONE_TIMEOUT_SECS
+            )))
+        }
+    }
+}
+
 // =============================================================================
 // 数据结构
 // =============================================================================
@@ -405,7 +439,13 @@ impl MarketplaceClient {
             .timeout(std::time::Duration::from_secs(30))
             .user_agent("cncoder-marketplace/0.1.10")
             .build()
-            .unwrap_or_default();
+            .unwrap_or_else(|e| {
+                tracing::warn!("HTTP 客户端构建失败（{}），回退到仅保留超时的默认客户端", e);
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(30))
+                    .build()
+                    .unwrap_or_default()
+            });
         Self { http }
     }
 
@@ -560,19 +600,11 @@ impl MarketplaceClient {
         validate_branch(&source.branch)?;
         validate_git_url(&source.url)?;
         let tmp = tempfile::tempdir()?;
-        let output = tokio_command_no_window("git")
-            .args([
-                "clone",
-                "--depth",
-                "1",
-                "--branch",
-                &source.branch,
-                &source.url,
-            ])
-            .arg(tmp.path())
-            .output()
-            .await
-            .map_err(|e| PluginError::Other(format!("git clone 失败: {}", e)))?;
+        let output = git_clone_with_timeout(
+            &["clone", "--depth", "1", "--branch", &source.branch, &source.url],
+            tmp.path(),
+        )
+        .await?;
 
         if !output.status.success() {
             return Err(PluginError::Other(format!(
@@ -662,19 +694,11 @@ impl MarketplaceClient {
             }
             _ => {
                 let tmp = tempfile::tempdir()?;
-                let output = tokio_command_no_window("git")
-                    .args([
-                        "clone",
-                        "--depth",
-                        "1",
-                        "--branch",
-                        &source.branch,
-                        &source.url,
-                    ])
-                    .arg(tmp.path())
-                    .output()
-                    .await
-                    .map_err(|e| PluginError::Other(format!("git clone 失败: {}", e)))?;
+                let output = git_clone_with_timeout(
+                    &["clone", "--depth", "1", "--branch", &source.branch, &source.url],
+                    tmp.path(),
+                )
+                .await?;
                 if !output.status.success() {
                     return Err(PluginError::Other(format!(
                         "git clone 失败: {}",
@@ -728,12 +752,11 @@ impl MarketplaceClient {
         validate_git_url(git_url)?;
 
         let tmp = tempfile::tempdir()?;
-        let output = tokio_command_no_window("git")
-            .args(["clone", "--depth", "1", git_url])
-            .arg(tmp.path())
-            .output()
-            .await
-            .map_err(|e| PluginError::Other(format!("git clone 失败: {}", e)))?;
+        let output = git_clone_with_timeout(
+            &["clone", "--depth", "1", git_url],
+            tmp.path(),
+        )
+        .await?;
         if !output.status.success() {
             return Err(PluginError::Other(format!(
                 "git clone 失败: {}",

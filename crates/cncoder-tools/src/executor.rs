@@ -160,6 +160,16 @@ pub struct ToolExecutor {
     /// 从 `ToolContext.permission_rules` 初始化，但以 `Arc<RwLock>` 形式持有，
     /// 使得 `/permissions` 斜杠命令可以在运行时修改规则而无需重建 executor。
     permission_rules: Arc<RwLock<PermissionRules>>,
+
+    /// 只读幂等工具的结果缓存（tool_name:args_hash → result）
+    ///
+    /// 借鉴 MiMo-Code 的工具结果缓存：对 read_file/grep/glob 等只读工具
+    /// 按参数哈希缓存结果，避免重复读取同一文件。写操作执行时自动清空。
+    /// 使用 `std::sync::Mutex` 因为锁仅持有极短时间（HashMap 查找/插入），不跨 await。
+    result_cache: Arc<std::sync::Mutex<HashMap<String, ToolExecutionResult>>>,
+
+    /// 结果缓存最大条目数
+    result_cache_capacity: usize,
 }
 
 /// 计算参数的简单哈希（用于 Doom Loop 检测的快速比较）
@@ -184,6 +194,8 @@ impl ToolExecutor {
             recent_calls: Arc::new(Mutex::new(VecDeque::with_capacity(12))),
             doom_loop_threshold: 3,
             permission_rules,
+            result_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            result_cache_capacity: 64,
         }
     }
 
@@ -599,8 +611,25 @@ impl ToolExecutor {
             .unwrap_or(120);
         let tool_timeout = Duration::from_secs(timeout_secs);
 
+        // 3.8. 只读工具结果缓存检查（借鉴 MiMo-Code 工具结果缓存）
+        // 对可缓存的只读幂等工具，按参数哈希查找缓存命中
+        if !is_mcp_tool && Self::is_cacheable_read_only(tool_name) {
+            let cache_key = format!("{}:{}", tool_name, args_hash(args));
+            if let Ok(cache) = self.result_cache.lock() {
+                if let Some(cached) = cache.get(&cache_key) {
+                    if cached.success {
+                        tracing::debug!("工具 '{}' 缓存命中", tool_name);
+                        self.registry.record_usage(tool_name);
+                        return Ok(cached.clone().with_duration(0));
+                    }
+                }
+            }
+        }
+
         // 4. 写操作前自动创建检查点（对所有写操作生效）
         if is_mcp_tool || Self::is_write_operation(tool_name) {
+            // 写操作前清空结果缓存，确保后续读取获取最新文件内容
+            self.clear_result_cache();
             // clone Arc 后立即释放 RwLockReadGuard，避免 guard 跨 await 持有（非 Send）
             let callback = {
                 let guard = self.context.checkpoint_callback.read().unwrap_or_else(|e| e.into_inner());
@@ -872,6 +901,17 @@ impl ToolExecutor {
 
         // 记录工具使用统计
         self.registry.record_usage(tool_name);
+
+        // 缓存成功执行的只读工具结果（借鉴 MiMo-Code 工具结果缓存）
+        if result.success && Self::is_cacheable_read_only(tool_name) {
+            let cache_key = format!("{}:{}", tool_name, args_hash(args));
+            if let Ok(mut cache) = self.result_cache.lock() {
+                if cache.len() >= self.result_cache_capacity {
+                    cache.clear();
+                }
+                cache.insert(cache_key, result.clone());
+            }
+        }
 
         tracing::debug!("工具执行完成: {} (耗时: {}ms)", tool_name, duration);
 
@@ -1852,6 +1892,41 @@ impl ToolExecutor {
                 | "multi_edit"
                 | "syntax_aware_edit"
         )
+    }
+
+    /// 判断工具是否为可缓存的只读幂等工具
+    ///
+    /// 借鉴 MiMo-Code 的工具结果缓存：仅对不产生副作用且结果确定的工具启用缓存。
+    /// web_fetch/web_search 不缓存（外部状态随时变化），run_command 不缓存（副作用）。
+    fn is_cacheable_read_only(tool_name: &str) -> bool {
+        matches!(
+            tool_name,
+            "read_file"
+                | "grep"
+                | "glob"
+                | "list_files"
+                | "file_info"
+                | "list_directory"
+                | "codegraph_search"
+                | "codegraph_status"
+                | "codegraph_list_files"
+                | "codegraph_get_node"
+                | "codegraph_get_callers"
+                | "codegraph_get_callees"
+                | "codegraph_get_impact_radius"
+                | "codegraph_find_usages"
+                | "codegraph_get_type_hierarchy"
+                | "codegraph_get_subgraph"
+        )
+    }
+
+    /// 清空工具结果缓存
+    ///
+    /// 在写操作执行前调用，确保后续读取获取最新文件内容。
+    pub fn clear_result_cache(&self) {
+        if let Ok(mut cache) = self.result_cache.lock() {
+            cache.clear();
+        }
     }
 
     /// 从工具参数中提取受影响的文件路径

@@ -1159,7 +1159,7 @@ pub struct ContextManager {
     /// Prompt 构建器
     builder: PromptBuilder,
 
-    /// 压缩后的对话摘要
+    /// 压缩后的对话摘要（当前 turn 层摘要）
     pub compacted_summary: Option<String>,
 
     /// 压缩次数
@@ -1167,6 +1167,21 @@ pub struct ContextManager {
 
     /// 自动压缩阈值（0.0-1.0，默认 0.92）
     auto_compact_threshold: f64,
+
+    /// 分层摘要树：turn 层摘要列表（借鉴 MiMo-Code 多层级上下文压缩）
+    ///
+    /// 每次压缩生成一个 turn-level summary，存入此列表。
+    /// 当列表达到 `session_summary_threshold` 时，合并为 session-level summary。
+    summary_hierarchy: Vec<String>,
+
+    /// Session 层摘要（高层语义骨架）
+    ///
+    /// 由多个 turn-level summaries 合并而成，保留长任务的高层语义。
+    /// 在 `compacted_messages()` 中注入顶部，防止多次压缩后高层语义丢失。
+    pub session_summary: Option<String>,
+
+    /// 触发 session 层摘要合并的 turn 摘要数量阈值
+    session_summary_threshold: usize,
 }
 
 /// 压缩结果
@@ -1209,6 +1224,9 @@ impl ContextManager {
             compacted_summary: None,
             compaction_count: 0,
             auto_compact_threshold: 0.92,
+            summary_hierarchy: Vec::new(),
+            session_summary: None,
+            session_summary_threshold: 3,
         }
     }
 
@@ -1223,6 +1241,9 @@ impl ContextManager {
             compacted_summary: None,
             compaction_count: 0,
             auto_compact_threshold: auto_compact_threshold.clamp(0.5, 0.99),
+            summary_hierarchy: Vec::new(),
+            session_summary: None,
+            session_summary_threshold: 3,
         }
     }
 
@@ -1361,6 +1382,13 @@ impl ContextManager {
         let summary = self.generate_summary(to_compress);
         self.compacted_summary = Some(summary.clone());
 
+        // 多层级压缩：将 turn 摘要加入分层树
+        // 借鉴 MiMo-Code hierarchical summarization：每 N 次压缩后合并为 session 摘要
+        self.summary_hierarchy.push(summary.clone());
+        if self.summary_hierarchy.len() >= self.session_summary_threshold {
+            self.promote_to_session_summary();
+        }
+
         debug!(
             "压缩完成: {} 条中间消息 -> 摘要, 保留 {} 条最近消息",
             to_compress.len(),
@@ -1370,13 +1398,58 @@ impl ContextManager {
         // 4. 组装压缩后的消息列表
         let mut result = system_messages;
 
-        // 将摘要作为系统消息插入
+        // 多层级压缩：如果有 session 层摘要，注入顶部（高层语义骨架）
+        if let Some(ref session) = self.session_summary {
+            result.push(ChatMessage::system(format!(
+                "[会话级摘要 - 跨多轮压缩的高层语义]\n{}",
+                session
+            )));
+        }
+
+        // 将当前 turn 摘要作为系统消息插入
         result.push(ChatMessage::system(summary));
 
         // 追加最近的消息
         result.extend(recent.iter().cloned());
 
         result
+    }
+
+    /// 将 turn 层摘要合并为 session 层摘要（多层级压缩核心方法）
+    ///
+    /// 借鉴 MiMo-Code hierarchical summarization：
+    /// 当 turn 层摘要累积到阈值时，合并为更高层的 session 摘要，
+    /// 保留高层语义骨架，防止多次压缩后关键信息丢失。
+    fn promote_to_session_summary(&mut self) {
+        if self.summary_hierarchy.is_empty() {
+            return;
+        }
+
+        // 合并所有 turn 摘要为 session 摘要
+        let mut combined = String::new();
+        if let Some(ref existing) = self.session_summary {
+            combined.push_str(existing);
+            combined.push_str("\n\n---\n\n");
+        }
+
+        for (i, summary) in self.summary_hierarchy.iter().enumerate() {
+            combined.push_str(&format!("## 压缩轮次 #{}\n", i + 1));
+            // 截取每个 turn 摘要的关键部分（前 500 字符），避免无限增长
+            let truncated = truncate_str(summary, 500);
+            combined.push_str(&truncated);
+            combined.push_str("\n\n");
+        }
+
+        // 限制 session 摘要总长度（最多 2000 字符）
+        combined = truncate_str(&combined, 2000);
+
+        self.session_summary = Some(combined);
+        self.summary_hierarchy.clear();
+
+        debug!(
+            "已将 {} 个 turn 摘要合并为 session 摘要 (第 {} 次压缩)",
+            self.session_summary_threshold, self.compaction_count
+        );
     }
 
     /// 对中间消息生成结构化摘要
@@ -2128,6 +2201,8 @@ impl ContextManager {
         self.builder.reset();
         self.compacted_summary = None;
         self.compaction_count = 0;
+        self.summary_hierarchy.clear();
+        self.session_summary = None;
     }
 
     /// 使用 LLM 生成压缩摘要
@@ -2266,7 +2341,13 @@ impl ContextManager {
                     }
 
                     self.compaction_count += 1;
-                    self.compacted_summary = Some(summary);
+                    self.compacted_summary = Some(summary.clone());
+
+                    // 多层级压缩：LLM 摘要也加入分层树
+                    self.summary_hierarchy.push(summary);
+                    if self.summary_hierarchy.len() >= self.session_summary_threshold {
+                        self.promote_to_session_summary();
+                    }
 
                     debug!(
                         "LLM 压缩完成 (第 {} 次), 消息数: {} → {}",

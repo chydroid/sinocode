@@ -6,7 +6,7 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.60`
+🟡 **Alpha** | 版本 `0.1.61`
 
 核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮对照 MiMo-Code 深入分析并实施 3 项提升 + 5 项 bug 修复：（1）**Goal Gate LLM Judge 集成**——将已有但未集成的 `goal_evaluator.rs` 接入 `goal_gate_check`，启发式无法判定时调用独立 LLM judge 评估任务完成度；（2）**Budgeted Read section-aware 读取**——Markdown 大文件按章节结构骨架+逐节填充预算，替代粗暴截断；（3）**Loop Reminders 增强**——自主循环提醒增加"工具结果是真实历史"提示；（4）**repair_orphan_tool_calls 活跃集合**——chat.rs/state.rs 从累积 HashSet 改为活跃集合模式；（5）**MCP try_lock 跳过忙碌服务器**——reload/uninstall 改用阻塞锁；（6）**glob-to-regex 白名单绕过**——转义元字符+锚定全串匹配。详见 [CHANGELOG.md](CHANGELOG.md)。
 
