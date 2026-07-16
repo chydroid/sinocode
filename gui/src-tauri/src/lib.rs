@@ -37,6 +37,7 @@ use cncoder_models::types::{
 };
 use cncoder_sandbox::config::SandboxConfig;
 use cncoder_sandbox::guard::SandboxGuard;
+use cncoder_sandbox::permission::{OperationRequest, OperationType, RiskLevel};
 use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::mcp::{McpClient, McpServerConfig};
 use cncoder_tools::registry::ToolRegistry;
@@ -4862,12 +4863,79 @@ async fn list_available_tools(
     Ok(tools)
 }
 
+/// 将工具调用映射为沙箱操作请求（用于审计日志和权限检查）
+///
+/// 根据工具名和参数推断操作类型和风险等级：
+/// - 读类工具（read_file/search_files/list_files 等）→ FileRead, Low
+/// - 写类工具（write_file/edit_file/notebook_edit 等）→ FileWrite, Medium
+/// - 删除类工具（delete_file）→ FileDelete, High
+/// - 命令类工具（run_command/bash/shell）→ CommandExecute, High
+/// - MCP 工具 → CommandExecute, Medium（无法预知副作用）
+/// - 其他 → CommandExecute, Medium
+fn map_tool_to_operation(tool_name: &str, args: &serde_json::Value) -> OperationRequest {
+    let target = args
+        .get("file_path")
+        .or_else(|| args.get("path"))
+        .or_else(|| args.get("command"))
+        .or_else(|| args.get("pattern"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let (operation, risk_level) = match tool_name {
+        // 读类工具
+        "read_file" | "search_files" | "search_content" | "list_files" | "list_directory"
+        | "glob" | "grep" | "find" | "view_file" | "cat" | "head" | "tail" => {
+            (OperationType::FileRead, RiskLevel::Low)
+        }
+        // 写类工具
+        "write_file" | "edit_file" | "notebook_edit" | "create_file" | "append_file"
+        | "move_file" | "copy_file" | "rename_file" | "mkdir" | "mkdir_p" => {
+            (OperationType::FileWrite, RiskLevel::Medium)
+        }
+        // 删除类工具
+        "delete_file" | "remove" | "rmdir" => (OperationType::FileDelete, RiskLevel::High),
+        // 命令类工具
+        "run_command" | "bash" | "shell" | "execute" | "exec" => {
+            (OperationType::CommandExecute, RiskLevel::High)
+        }
+        // MCP 工具：无法预知副作用，默认 Medium
+        _ if tool_name.starts_with("mcp__") => {
+            (OperationType::CommandExecute, RiskLevel::Medium)
+        }
+        // 其他工具
+        _ => (OperationType::CommandExecute, RiskLevel::Medium),
+    };
+
+    OperationRequest::new(operation, target, risk_level)
+}
+
 /// 执行工具
 #[tauri::command]
 async fn execute_tool(
     state: tauri::State<'_, Arc<AppState>>,
     request: ExecuteToolRequest,
 ) -> Result<ExecuteToolResponse, String> {
+    // A2/A6: 执行前权限预检查 + 审计日志
+    // 1. 执行器层面的权限预检查（危险命令、路径安全、受保护文件、Plan Mode 等）
+    //    与 AgentLoop 保持一致（agent.rs:5742），避免 GUI 直接执行绕过安全检查
+    if let Some(reason) = state.executor.check_permission(&request.tool_name, &request.arguments) {
+        // 记录被拒绝的审计日志
+        let op_request = map_tool_to_operation(&request.tool_name, &request.arguments);
+        let mut guard = state.sandbox_guard.write().await;
+        let _ = guard.guard_operation(op_request).await; // 审计日志记录（即使被拒绝也记录）
+        return Err(format!("权限拒绝: {}", reason));
+    }
+
+    // 2. 沙箱守卫审计日志（记录允许的操作）
+    {
+        let op_request = map_tool_to_operation(&request.tool_name, &request.arguments);
+        let mut guard = state.sandbox_guard.write().await;
+        if let Err(e) = guard.guard_operation(op_request).await {
+            return Err(format!("沙箱安全检查失败: {}", e));
+        }
+    }
+
     let result = state
         .executor
         .execute(&request.tool_name, &request.arguments)

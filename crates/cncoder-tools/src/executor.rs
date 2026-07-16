@@ -283,18 +283,46 @@ impl ToolExecutor {
     /// - `None`: 工具可以执行（权限检查通过）
     /// - `Some(reason)`: 工具会被拒绝，`reason` 是拒绝原因
     pub fn check_permission(&self, tool_name: &str, args: &serde_json::Value) -> Option<String> {
-        // 用户已运行时授权的工具跳过所有检查
+        // 用户已运行时授权的工具跳过审批对话框，但仍需通过安全检查
+        // （is_dangerous_command、check_path_permission、check_config_protection）
+        // 这是防止"授权一次后任意命令都通过"的关键安全边界
         let is_user_approved = self
             .context
             .runtime_overrides
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains(tool_name);
+
+        let is_mcp_tool = tool_name.starts_with("mcp__");
+
+        // 对 run_command 类工具，即使用户已授权也必须通过 is_dangerous_command 检查
+        // 防止用户授权"运行命令"后被用于执行 rm -rf / 等危险命令
+        if tool_name == "run_command" || tool_name == "bash" || tool_name == "shell" {
+            if let Some(command) = args.get("command").and_then(|v| v.as_str()) {
+                if is_dangerous_command(command) {
+                    return Some(
+                        "危险命令被拒绝（即使用户已授权该工具）: 命令匹配危险模式".to_string()
+                    );
+                }
+            }
+        }
+
+        // 路径安全检查（对带路径参数的文件操作工具）——即使用户已授权也必须通过
+        // 覆盖所有路径参数名：file_path/path（write_file/edit_file）、
+        // file（insert_at_line/replace_lines/multi_edit/syntax_aware_edit）、
+        // source/destination（move_file/copy_file）
+        for key in &["file_path", "path", "file", "source", "destination"] {
+            if let Some(file_path) = args.get(*key).and_then(|v| v.as_str()) {
+                if let Some(reason) = self.check_path_permission(file_path) {
+                    return Some(reason);
+                }
+            }
+        }
+
+        // 用户已授权的工具跳过剩余的审批/Plan Mode/权限规则检查
         if is_user_approved {
             return None;
         }
-
-        let is_mcp_tool = tool_name.starts_with("mcp__");
 
         // 1. Plan Mode 检查
         if *self.context.plan_mode.read().unwrap_or_else(|e| e.into_inner()) {
@@ -344,18 +372,7 @@ impl ToolExecutor {
             }
         }
 
-        // 3. 路径安全检查（对带路径参数的文件操作工具）
-        // 预检查路径是否在工作目录内、是否为受保护文件
-        // 覆盖所有路径参数名：file_path/path（write_file/edit_file）、
-        // file（insert_at_line/replace_lines/multi_edit/syntax_aware_edit）、
-        // source/destination（move_file/copy_file）
-        for key in &["file_path", "path", "file", "source", "destination"] {
-            if let Some(file_path) = args.get(*key).and_then(|v| v.as_str()) {
-                if let Some(reason) = self.check_path_permission(file_path) {
-                    return Some(reason);
-                }
-            }
-        }
+        // 路径安全检查已在用户授权检查前统一完成（见函数开头），此处不再重复
 
         None
     }
@@ -4000,13 +4017,31 @@ async fn execute_search_files(
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
 
+    // 路径遍历防护：拒绝含 .. 的 pattern 和绝对路径 pattern
+    // 绝对路径 pattern 可越界读取任意目录（如 /etc/passwd）
+    // 含 .. 的 pattern 可逃逸 search_dir（如 ../../etc/passwd）
+    let pattern_normalized = pattern.replace('\\', "/");
+    if Path::new(&pattern).is_absolute() {
+        return Err(ToolError::PermissionDenied(format!(
+            "search_files 不允许使用绝对路径 pattern: {}（请在 path 参数指定搜索目录）",
+            pattern
+        )));
+    }
+    if pattern_normalized.split('/').any(|c| c == "..") {
+        return Err(ToolError::PermissionDenied(format!(
+            "search_files pattern 不允许包含 '..': {}",
+            pattern
+        )));
+    }
+
     // 构建完整的 glob 模式路径（glob crate 内部使用 / 分隔，不依赖平台）
-    let full_pattern = if Path::new(&pattern).is_absolute() {
-        pattern.replace('\\', "/")
-    } else {
+    let full_pattern = {
         let dir_str = search_dir.to_string_lossy().replace('\\', "/");
         format!("{}/{}", dir_str, pattern)
     };
+
+    // 获取 search_dir 的 canonicalize 路径用于结果过滤
+    let canonical_search_root = std::fs::canonicalize(&search_dir).unwrap_or_else(|_| search_dir.clone());
 
     // 使用 glob crate 搜索
     let mut matched_files = Vec::new();
@@ -4015,7 +4050,17 @@ async fn execute_search_files(
             for entry in paths {
                 match entry {
                     Ok(path) => {
-                        matched_files.push(path.to_string_lossy().to_string());
+                        // 二次校验：canonicalize 结果路径，确保仍在 search_dir 内
+                        // 防止 glob 结果通过符号链接指向工作目录外
+                        let canonical_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        if canonical_path.starts_with(&canonical_search_root) {
+                            matched_files.push(path.to_string_lossy().to_string());
+                        } else {
+                            tracing::warn!(
+                                "search_files 过滤越界结果: {:?} (canonical: {:?}, root: {:?})",
+                                path, canonical_path, canonical_search_root
+                            );
+                        }
                     }
                     Err(e) => {
                         tracing::warn!("glob 匹配路径出错: {}", e);
@@ -4129,13 +4174,29 @@ async fn execute_search_content_fallback(
 ) -> ToolResult<ToolExecutionResult> {
     let file_glob = get_optional_string_arg(args, "glob").unwrap_or("**/*");
 
-    // 构建 glob 模式用于筛选文件
-    let full_glob = if Path::new(file_glob).is_absolute() {
-        file_glob.replace('\\', "/")
-    } else {
+    // 路径遍历防护：拒绝绝对路径和含 .. 的 glob 模式
+    let file_glob_normalized = file_glob.replace('\\', "/");
+    if Path::new(file_glob).is_absolute() {
+        return Err(ToolError::PermissionDenied(format!(
+            "search_content glob 不允许使用绝对路径: {}",
+            file_glob
+        )));
+    }
+    if file_glob_normalized.split('/').any(|c| c == "..") {
+        return Err(ToolError::PermissionDenied(format!(
+            "search_content glob 不允许包含 '..': {}",
+            file_glob
+        )));
+    }
+
+    // 构建 glob 模式用于筛选文件（始终相对于 search_dir）
+    let full_glob = {
         let dir_str = search_dir.to_string_lossy().replace('\\', "/");
         format!("{}/{}", dir_str, file_glob)
     };
+
+    // 获取 search_dir 的 canonicalize 路径用于结果过滤
+    let canonical_search_root = std::fs::canonicalize(search_dir).unwrap_or_else(|_| search_dir.to_path_buf());
 
     let mut results = Vec::new();
     let gitignore = crate::gitignore::GitignoreMatcher::load_from_project(search_dir);
@@ -4150,6 +4211,16 @@ async fn execute_search_content_fallback(
                         continue;
                     }
                 };
+
+                // 二次校验：canonicalize 结果路径确保在 search_dir 内
+                let canonical_entry = std::fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
+                if !canonical_entry.starts_with(&canonical_search_root) {
+                    tracing::warn!(
+                        "search_content 过滤越界结果: {:?}",
+                        entry
+                    );
+                    continue;
+                }
 
                 // 只搜索文件，跳过目录
                 if !entry.is_file() {
@@ -4837,6 +4908,77 @@ fn parse_code_timeout_arg(args: &serde_json::Value, tool_name: &str) -> Result<u
     }
 }
 
+/// A8: 统一的代码执行入口（run_python / run_javascript 共用）
+///
+/// 安全保证：
+/// 1. 当 OS 沙箱启用时（context.os_sandbox_config.enabled = true），通过
+///    `execute_in_sandbox` 执行，获得文件系统/网络/CPU/内存隔离
+/// 2. 当 OS 沙箱未启用时，通过 `run_command_with_process_tree` 执行，
+///    至少保证进程树隔离（Windows Job Object / Unix kill_on_drop），
+///    超时后整棵进程树（含孙子进程）被可靠回收，避免孤儿进程
+///
+/// 参数：
+/// - `tool_name`: 工具名（用于错误信息）
+/// - `interpreter`: 解释器路径（python / node）
+/// - `args`: 解释器参数（通常是临时脚本文件路径）
+/// - `cwd`: 工作目录
+/// - `timeout`: 超时时间
+/// - `context`: 工具上下文（用于读取 os_sandbox_config）
+async fn execute_code_with_sandbox(
+    tool_name: &str,
+    interpreter: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    context: &ToolContext,
+) -> Result<CodeExecOutput, String> {
+    // 1. OS 沙箱模式
+    if let Some(ref os_sandbox_config) = context.os_sandbox_config {
+        if os_sandbox_config.enabled {
+            tracing::info!("{} 通过 OS 沙箱执行", tool_name);
+            let all_args: Vec<&str> = args.to_vec();
+            let output = cncoder_sandbox::os_sandbox::execute_in_sandbox(
+                os_sandbox_config,
+                interpreter,
+                &all_args,
+                cwd,
+            )
+            .await
+            .map_err(|e| format!("OS 沙箱执行失败: {}", e))?;
+
+            return Ok(CodeExecOutput {
+                stdout: output.stdout,
+                stderr: output.stderr,
+                exit_code: output.exit_code.unwrap_or(-1),
+            });
+        }
+    }
+
+    // 2. 常规模式：进程树隔离（确保超时后整棵进程树被回收）
+    let output = crate::process_tree::run_command_with_process_tree(interpreter, args, cwd, timeout)
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                format!("{} 代码执行超时", tool_name)
+            } else {
+                format!("执行 {} 失败: {}", tool_name, e)
+            }
+        })?;
+
+    Ok(CodeExecOutput {
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        exit_code: output.status.code().unwrap_or(-1),
+    })
+}
+
+/// 代码执行输出（统一 OS 沙箱和常规模式的输出格式）
+struct CodeExecOutput {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+}
+
 /// 执行 run_python：运行 Python 代码
 ///
 /// 参数: code (必须), timeout (可选, 默认 30, 最大 120)
@@ -4880,43 +5022,36 @@ async fn execute_run_python(
 
     let start = Instant::now();
 
-    // 构建并执行命令
-    let mut cmd = command_no_window(python);
-    cmd.arg(&temp_path)
-        .current_dir(&context.working_dir)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    // A8: 统一通过进程树隔离 + OS 沙箱执行代码
+    let temp_arg = temp_path.to_string_lossy().into_owned();
+    let output = execute_code_with_sandbox(
+        "run_python",
+        python,
+        &[&temp_arg],
+        std::path::Path::new(&context.working_dir),
+        timeout_duration,
+        context,
+    )
+    .await;
 
-    let result = tokio::time::timeout(timeout_duration, cmd.output()).await;
     let execution_time_ms = start.elapsed().as_millis() as u64;
 
     // 清理临时文件（忽略错误）
     let _ = tokio::fs::remove_file(&temp_path).await;
 
-    let output = match result {
-        Err(_) => {
-            return Ok(ToolExecutionResult::failure(
-                "run_python",
-                format!("Python 代码执行超时 ({} 秒)", timeout_secs),
-            ));
+    let output = match output {
+        Err(msg) => {
+            return Ok(ToolExecutionResult::failure("run_python", msg));
         }
-        Ok(Err(e)) => {
-            return Ok(ToolExecutionResult::failure(
-                "run_python",
-                format!("执行 Python 代码失败: {}", e),
-            ));
-        }
-        Ok(Ok(output)) => output,
+        Ok(output) => output,
     };
 
-    let stdout = truncate_output_smart(&String::from_utf8_lossy(&output.stdout), CODE_OUTPUT_MAX_CHARS);
-    let stderr = truncate_output_smart(&String::from_utf8_lossy(&output.stderr), CODE_OUTPUT_MAX_CHARS);
-    let exit_code = output.status.code().unwrap_or(-1);
+    let stdout = truncate_output_smart(&output.stdout, CODE_OUTPUT_MAX_CHARS);
+    let stderr = truncate_output_smart(&output.stderr, CODE_OUTPUT_MAX_CHARS);
 
     let result_content = format!(
         "退出码: {}\n执行耗时: {} ms\n[stdout]\n{}\n[stderr]\n{}",
-        exit_code, execution_time_ms, stdout, stderr
+        output.exit_code, execution_time_ms, stdout, stderr
     );
 
     Ok(ToolExecutionResult::success("run_python", result_content))
@@ -4965,43 +5100,36 @@ async fn execute_run_javascript(
 
     let start = Instant::now();
 
-    // 构建并执行命令
-    let mut cmd = command_no_window(node);
-    cmd.arg(&temp_path)
-        .current_dir(&context.working_dir)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    // A8: 统一通过进程树隔离 + OS 沙箱执行代码
+    let temp_arg = temp_path.to_string_lossy().into_owned();
+    let output = execute_code_with_sandbox(
+        "run_javascript",
+        node,
+        &[&temp_arg],
+        std::path::Path::new(&context.working_dir),
+        timeout_duration,
+        context,
+    )
+    .await;
 
-    let result = tokio::time::timeout(timeout_duration, cmd.output()).await;
     let execution_time_ms = start.elapsed().as_millis() as u64;
 
     // 清理临时文件（忽略错误）
     let _ = tokio::fs::remove_file(&temp_path).await;
 
-    let output = match result {
-        Err(_) => {
-            return Ok(ToolExecutionResult::failure(
-                "run_javascript",
-                format!("JavaScript 代码执行超时 ({} 秒)", timeout_secs),
-            ));
+    let output = match output {
+        Err(msg) => {
+            return Ok(ToolExecutionResult::failure("run_javascript", msg));
         }
-        Ok(Err(e)) => {
-            return Ok(ToolExecutionResult::failure(
-                "run_javascript",
-                format!("执行 JavaScript 代码失败: {}", e),
-            ));
-        }
-        Ok(Ok(output)) => output,
+        Ok(output) => output,
     };
 
-    let stdout = truncate_output_smart(&String::from_utf8_lossy(&output.stdout), CODE_OUTPUT_MAX_CHARS);
-    let stderr = truncate_output_smart(&String::from_utf8_lossy(&output.stderr), CODE_OUTPUT_MAX_CHARS);
-    let exit_code = output.status.code().unwrap_or(-1);
+    let stdout = truncate_output_smart(&output.stdout, CODE_OUTPUT_MAX_CHARS);
+    let stderr = truncate_output_smart(&output.stderr, CODE_OUTPUT_MAX_CHARS);
 
     let result_content = format!(
         "退出码: {}\n执行耗时: {} ms\n[stdout]\n{}\n[stderr]\n{}",
-        exit_code, execution_time_ms, stdout, stderr
+        output.exit_code, execution_time_ms, stdout, stderr
     );
 
     Ok(ToolExecutionResult::success("run_javascript", result_content))

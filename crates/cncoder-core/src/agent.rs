@@ -1088,6 +1088,95 @@ impl Default for AgentLoopConfig {
     }
 }
 
+impl AgentLoopConfig {
+    /// 校验配置字段的边界合法性
+    ///
+    /// 在配置加载后调用，防止用户通过 TOML 配置非法值导致 Agent 行为异常：
+    /// - `max_iterations` 为 0 会导致立即退出，过大（>10000）可能失控
+    /// - `inference_timeout_secs` 为 0 会导致即时超时
+    /// - `compaction_threshold` 过小会导致每轮都压缩，过大可能导致 OOM
+    /// - `permission_mode` 必须是已知的枚举值
+    /// - `cost_cap` / `token_cap` 若设置必须为正数
+    pub fn validate(&self) -> Result<(), CoreError> {
+        use CoreError::ContextError;
+
+        if self.max_iterations == 0 {
+            return Err(ContextError(
+                "AgentLoopConfig.max_iterations 不能为 0（会导致 Agent 立即退出）".to_string(),
+            ));
+        }
+        if self.max_iterations > 10000 {
+            return Err(ContextError(format!(
+                "AgentLoopConfig.max_iterations 过大（{}），最大允许 10000",
+                self.max_iterations
+            )));
+        }
+        if self.inference_timeout_secs == 0 {
+            return Err(ContextError(
+                "AgentLoopConfig.inference_timeout_secs 不能为 0（会导致即时超时）".to_string(),
+            ));
+        }
+        if self.inference_timeout_secs > 3600 {
+            return Err(ContextError(format!(
+                "AgentLoopConfig.inference_timeout_secs 过大（{}s），最大允许 3600s",
+                self.inference_timeout_secs
+            )));
+        }
+        if self.agent_timeout_secs == 0 {
+            return Err(ContextError(
+                "AgentLoopConfig.agent_timeout_secs 不能为 0（会导致 Agent 立即超时退出）".to_string(),
+            ));
+        }
+        if self.agent_timeout_secs > 86400 {
+            return Err(ContextError(format!(
+                "AgentLoopConfig.agent_timeout_secs 过大（{}s），最大允许 86400s（24h）",
+                self.agent_timeout_secs
+            )));
+        }
+        if self.compaction_threshold < 1000 {
+            return Err(ContextError(format!(
+                "AgentLoopConfig.compaction_threshold 过小（{}），最小允许 1000（低于此值每轮都压缩）",
+                self.compaction_threshold
+            )));
+        }
+        if self.compaction_threshold > 2_000_000 {
+            return Err(ContextError(format!(
+                "AgentLoopConfig.compaction_threshold 过大（{}），最大允许 2000000（可能导致 OOM）",
+                self.compaction_threshold
+            )));
+        }
+        // permission_mode 枚举校验
+        match self.permission_mode.as_str() {
+            "strict" | "recommended" | "relaxed" | "full" => {}
+            other => {
+                return Err(ContextError(format!(
+                    "AgentLoopConfig.permission_mode '{}' 无效，必须是 strict/recommended/relaxed/full 之一",
+                    other
+                )));
+            }
+        }
+        // cost_cap 若设置必须为正数
+        if let Some(cap) = self.cost_cap {
+            if cap <= 0.0 {
+                return Err(ContextError(format!(
+                    "AgentLoopConfig.cost_cap 必须为正数，当前: {}",
+                    cap
+                )));
+            }
+        }
+        // token_cap 若设置必须为正数
+        if let Some(cap) = self.token_cap {
+            if cap == 0 {
+                return Err(ContextError(
+                    "AgentLoopConfig.token_cap 必须为正数，当前: 0".to_string(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Agent Loop 执行状态
 ///
 /// 包含当前状态、迭代计数、错误信息等运行时信息。
@@ -1998,6 +2087,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             ".cncoder/hooks.json",
             ".claude/hooks.json",
             "tauri.conf.json",
+            ".cncoder/config.toml",
+            ".git/config",
+            ".git/head",
+            ".git/index",
+            "cargo.toml",
+            "package.json",
         ];
 
         /// 检查路径是否匹配受保护模式
@@ -2111,13 +2206,28 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         || cmd_lower.contains("move ")
                         || cmd_lower.contains("rm ")
                         || cmd_lower.contains("del ")
-                        || cmd_lower.contains("remove-item");
+                        || cmd_lower.contains("remove-item")
+                        || cmd_lower.contains("dd of=")
+                        || cmd_lower.contains("install -m")
+                        || cmd_lower.contains("rsync")
+                        || cmd_lower.contains("tar -x")
+                        || cmd_lower.contains("cpio")
+                        || cmd_lower.contains("git checkout")
+                        || cmd_lower.contains("git restore")
+                        || cmd_lower.contains("copy-item")
+                        || cmd_lower.contains("move-item")
+                        || cmd_lower.contains("clear-content")
+                        || cmd_lower.contains("new-item")
+                        || cmd_lower.contains("[io.file]::writealltext")
+                        || cmd_lower.contains("[system.io.file]::writealltext");
 
                     // 存在命令链操作符时，不能简单以 starts_with 判定只读
                     let has_chain_operator = cmd_lower.contains(";")
                         || cmd_lower.contains("&&")
                         || cmd_lower.contains("||")
-                        || cmd_lower.contains("|");
+                        || cmd_lower.contains("|")
+                        || cmd_lower.contains("\n")
+                        || cmd_lower.contains("\r");
 
                     if has_write_operator || has_chain_operator {
                         return Some(deny(pattern));
@@ -2131,9 +2241,67 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         || cmd_trimmed.starts_with("head ")
                         || cmd_trimmed.starts_with("tail ")
                         || cmd_trimmed.starts_with("get-content ")
-                        || cmd_trimmed.starts_with("show-content ");
+                        || cmd_trimmed.starts_with("show-content ")
+                        || cmd_trimmed.starts_with("grep ")
+                        || cmd_trimmed.starts_with("findstr ")
+                        || cmd_trimmed.starts_with("file ")
+                        || cmd_trimmed.starts_with("stat ")
+                        || cmd_trimmed.starts_with("wc ")
+                        || cmd_trimmed.starts_with("dir ");
 
                     if !is_read_only {
+                        return Some(deny(pattern));
+                    }
+                }
+                None
+            }
+            // run_python / run_javascript: 扫描代码中的文件写入 API，检查是否写入受保护文件
+            "run_python" | "run_javascript" | "run_js" | "run_node" => {
+                let code = args
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+
+                if code.is_empty() {
+                    return None;
+                }
+
+                // 在代码文本中搜索受保护文件路径引用
+                let code_lower = code.to_lowercase();
+                for pattern in PROTECTED_PATTERNS {
+                    let pattern_lower = pattern.to_lowercase();
+                    if !code_lower.contains(&pattern_lower) {
+                        continue;
+                    }
+
+                    // 代码引用了受保护文件，进一步检查是否为写入操作
+                    // 检测多种语言的文件写入 API 模式
+                    let code_has_write_api = code_lower.contains("open(")
+                        || code_lower.contains(".write(")
+                        || code_lower.contains(".write_text(")
+                        || code_lower.contains(".write_bytes(")
+                        || code_lower.contains("writefile")
+                        || code_lower.contains("write_sync")
+                        || code_lower.contains("fs.write")
+                        || code_lower.contains("fs.writefile")
+                        || code_lower.contains("fs.writefilesync")
+                        || code_lower.contains("writefilesync")
+                        || code_lower.contains("shutil.move")
+                        || code_lower.contains("shutil.copy")
+                        || code_lower.contains("os.rename")
+                        || code_lower.contains("os.replace")
+                        || code_lower.contains("os.remove")
+                        || code_lower.contains("os.unlink")
+                        || code_lower.contains("pathlib")
+                        && (code_lower.contains(".write_text(") || code_lower.contains(".write_bytes("))
+                        || code_lower.contains("subprocess")
+                        || code_lower.contains("os.system")
+                        || code_lower.contains("execsync")
+                        || code_lower.contains("child_process")
+                        || code_lower.contains("spawn(")
+                        || code_lower.contains("exec(");
+
+                    if code_has_write_api {
                         return Some(deny(pattern));
                     }
                 }

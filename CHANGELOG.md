@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.66] - 2026-07-16
+
+### Security — 安全加固方案 A（3 Critical + 4 High + 1 Medium）
+
+基于 5 维度深度审查（Claude Code 兼容性、工程质量、性能与内存、用户体验、安全性）发现的 3 个 Critical + 18 个 High + 30 个 Medium 问题，实施安全加固方案 A。
+
+- **A1（Critical）: run_python/run_javascript 绕过配置文件保护**（`crates/cncoder-core/src/agent.rs`）：`check_config_protection` 只检查 `write_file`/`edit_file` 等直接文件操作工具，但 AI 可通过 `run_python`/`run_javascript` 执行代码间接修改受保护文件（如 `open('.env', 'w').write(...)`），完全绕过保护。修复为新增 `run_python`/`run_javascript` 检查分支，扫描代码中的文件写入 API（`open()`/`.write()`/`writefile`/`shutil.move`/`os.rename`/`subprocess`/`child_process` 等），匹配 PROTECTED_PATTERNS 时拒绝执行。同时扩展 PROTECTED_PATTERNS 从 6 个到 12 个（新增 `.cncoder/config.toml`、`.git/config`、`.git/HEAD`、`.git/index`、`cargo.toml`、`package.json`），并扩展 `run_command` 分支的写入操作符检测（新增 `dd of=`、`install -m`、`rsync`、`tar -x`、`cpio`、`git checkout`、`git restore`、`Copy-Item`、`Move-Item`、`Clear-Content`、`New-Item`、`[IO.File]::WriteAllText` 等）。
+- **A2（Critical）: GUI 工具执行路径完全绕过 SandboxGuard**（`gui/src-tauri/src/lib.rs`）：`execute_tool` Tauri 命令直接调用 `executor.execute()`，不调用 `check_permission()` 预检查，也不调用 `sandbox_guard.guard_operation()` 审计日志。这意味着 GUI 手动执行工具时，危险命令、路径遍历、受保护文件等安全检查全部被绕过。修复为：在 `execute_tool` 中先调用 `executor.check_permission()` 预检查（与 AgentLoop agent.rs:5742 保持一致），被拒绝时记录审计日志并返回错误；通过后再调用 `sandbox_guard.guard_operation()` 记录审计日志，最后才执行工具。新增 `map_tool_to_operation` 辅助函数将工具调用映射为 `OperationRequest`（读类工具→FileRead/Low、写类→FileWrite/Medium、删除类→FileDelete/High、命令类→CommandExecute/High、MCP 工具→CommandExecute/Medium）。
+- **A3（High）: search_files/search_content 路径遍历防护**（`crates/cncoder-tools/src/executor.rs`）：`execute_search_files` 和 `execute_search_content_fallback` 的 `pattern`/`glob` 参数未拒绝绝对路径和 `..`，攻击者可通过 `pattern="../../etc/passwd"` 或 `glob="/etc/**"` 突破搜索目录限制。修复为：拒绝绝对路径 pattern、拒绝含 `..` 的 pattern、glob 结果 canonicalize 后二次校验是否在搜索根目录内。
+- **A5（High）: runtime_overrides 过宽，跳过危险命令检查**（`crates/cncoder-tools/src/executor.rs`）：`check_permission` 中用户已授权工具（`runtime_overrides`）直接 `return None` 跳过所有检查，包括 `is_dangerous_command` 和 `check_path_permission`。这意味着用户授权 `run_command` 后，AI 可执行 `rm -rf /` 等危险命令。修复为重构检查顺序：先执行危险命令检查（不可跳过）、再执行路径安全检查（不可跳过）、最后才检查用户授权；用户授权只跳过 Plan Mode 和权限规则检查，不跳过安全检查。
+- **A6（Medium）: 审计日志覆盖 GUI 工具调用**（`gui/src-tauri/src/lib.rs`）：GUI `execute_tool` 路径无审计日志，用户手动执行的工具调用不被记录。修复为在 `execute_tool` 中调用 `sandbox_guard.guard_operation()` 记录审计日志，被拒绝和允许的操作都记录。
+- **A7（High）: AgentLoopConfig 无边界校验**（`crates/cncoder-core/src/agent.rs`）：`AgentLoopConfig` 缺少 `validate()` 方法，用户可通过 TOML 配置非法值（如 `max_iterations=0`、`inference_timeout_secs=-1`、`compaction_threshold=10`）。修复为新增 `validate()` 方法校验：`max_iterations` [1, 10000]、`inference_timeout_secs` [1, 3600]、`agent_timeout_secs` [1, 86400]、`compaction_threshold` [1000, 2000000]、`permission_mode` ∈ {strict, recommended, relaxed, full}、`cost_cap`/`token_cap` > 0 if Some。
+- **A8（Medium）: run_python/run_javascript 不走进程树隔离和 OS 沙箱**（`crates/cncoder-tools/src/executor.rs`）：`execute_run_python` 和 `execute_run_javascript` 直接使用 `tokio::process::Command::output()`，不走 `run_command_with_process_tree` 进程树隔离，也不走 `execute_in_sandbox` OS 沙箱。这意味着：超时后子进程可能成为孤儿进程（Windows 上尤其严重），且即使启用了 OS 沙箱配置也不会生效。修复为新增 `execute_code_with_sandbox` 统一入口函数，OS 沙箱启用时走 `execute_in_sandbox`（获得文件系统/网络/CPU/内存隔离），否则走 `run_command_with_process_tree`（至少保证进程树隔离，超时后整棵进程树被可靠回收）。
+
+### A4 — MCP HTTP SSRF 防护（已有实现，审查确认无需修改）
+
+- `validate_mcp_url` + `is_internal_address` 已实现，含 DNS 解析防 rebinding，拒绝 127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、169.254.0.0/16、::1 等内部地址。
+
 ## [0.1.65] - 2026-07-15
 
 ### Fixed — 全面 Bug 检查与修复（8 项：1 严重 + 3 高 + 3 中 + 1 低）
