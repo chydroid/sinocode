@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.68] - 2026-07-16
+
+### MiMo 兼容性提升方案 C（3 项：1 高 + 2 中）
+
+基于 MiMo-Code 对标调研剩余差距，实施兼容性提升方案 C。
+
+- **C1（高）: redo 栈实现**（`crates/cncoder-tools/src/executor.rs`、`crates/cncoder-cli/src/main.rs`、`crates/cncoder-cli/src/completer.rs`）：原 undo 栈只能撤销不能重做。新增 `redo_stack: Arc<Mutex<Vec<UndoAction>>>` 共享重做栈（跨 Clone 实例），`undo_last()` 成功后将 action 压入 redo 栈，新增 `redo_last()` 方法从 redo 栈弹出并执行逆操作（重新应用原始编辑），新增 `execute_redo_action()` 处理 6 种 UndoAction 的重做逻辑（EditFile 重新替换、DeleteFile 重新删除、CreateDirectory 重新创建、MoveFile 重新移动）。新写操作时清空 redo 栈（标准 undo/redo 行为）。CLI 新增 `/redo` 命令分发和补全器条目，帮助文本同步更新。
+- **C2（中）: few-shot 工具示例升级为 message-based**（`crates/cncoder-core/src/context.rs`、`crates/cncoder-core/src/agent.rs`）：原 few-shot 工具调用示例以纯文本 JSON 嵌入 `DEFAULT_SYSTEM_PROMPT`，模型需自行解析文本理解格式。升级为真实 ChatMessage 对（user → assistant_with_tools → tool_result），让模型通过 in-context learning 学习正确的工具调用格式、参数规范和调用时机。新增 `build_few_shot_messages()` 方法构建 4 组示例（读取后编辑串行、并行搜索、运行命令、任务管理），使用 `assistant_with_tools()` 和 `tool_result()` 构造真实工具调用流，`tool_call_id` 严格配对。每条消息用 `name = "fewshot"` 标记，agent.rs 消息组装时通过 `retain` 移除上一轮注入的 few-shot 消息防止累积。精简 `DEFAULT_SYSTEM_PROMPT` 中的纯文本示例为简短规范引用，节省 token。
+- **C3（中）: /rewind /undo /redo 纳入 SlashCommand 枚举**（`crates/cncoder-core/src/slash_commands.rs`）：原 `/rewind` `/undo` `/redo` 绕过 SlashCommand 枚举在 main.rs 字符串 match 中处理，GUI/TUI 补全下拉不可见。新增 `Rewind`/`Undo`/`Redo` 三个枚举变体，同步更新 `parse()`（含 `/rollback` 别名）、`name()`、`description()`、`builtin_commands()`、`build_prompt()`、`list_commands()`、`list_commands_with_category()`（归类为 utility）7 处。测试断言从 24 更新为 27，新增 8 个测试覆盖解析、别名、名称、描述、显示、分类。GUI 通过 `list_commands_with_category()` 自动可见新命令。
+
 ## [0.1.67] - 2026-07-16
 
 ### Performance — MiMo 兼容性 + 性能优化方案 B（2 高 + 3 中）

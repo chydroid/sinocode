@@ -21,7 +21,7 @@
 use crate::error::CoreResult;
 use crate::token_counter::TokenCounter;
 use cncoder_models::provider::ModelProvider;
-use cncoder_models::types::{ChatMessage, MessageContent};
+use cncoder_models::types::{ChatMessage, FunctionCall, MessageContent, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -629,48 +629,11 @@ const DEFAULT_SYSTEM_PROMPT: &str = r#"你是 CnCoder，一个专业的 AI 编�
 3. **复杂重构**：先制定计划 → 逐步执行 → 每步验证
 4. **Bug 修复**：复现 → 定位 → 修复 → 验证
 
-## 工具调用示例
+## 工具调用规范
 
-以下示例展示高频工具的正确调用方式。请严格遵循参数格式。
+工具调用示例以 few-shot 消息对的形式在系统提示词之后注入，无需在此赘述。
+以下规范务必遵守：
 
-### 示例 1：读取文件后精确编辑
-
-```json
-// 步骤1：读取文件
-{"tool": "read_file", "args": {"file_path": "/home/user/project/src/main.rs"}}
-
-// 步骤2：基于读到的内容，使用 edit_file 精确替换（old_str 必须与文件内容完全一致）
-{"tool": "edit_file", "args": {"file_path": "/home/user/project/src/main.rs", "old_string": "fn main() {\n    println!(\"Hello\");\n}", "new_string": "fn main() {\n    println!(\"Hello, World!\");\n}"}}
-```
-
-### 示例 2：搜索代码定位问题
-
-```json
-// 用 grep_search 正则搜索函数定义
-{"tool": "grep_search", "args": {"pattern": "fn\\s+parse_config", "path": "/home/user/project", "glob": "*.rs"}}
-
-// 用 search_files 按文件名查找
-{"tool": "search_files", "args": {"pattern": "**/config*.rs", "path": "/home/user/project"}}
-```
-
-### 示例 3：运行命令验证修改
-
-```json
-// 运行测试验证修改
-{"tool": "run_command", "args": {"command": "cargo test --lib", "timeout_ms": 60000}}
-
-// 查看 git 变更
-{"tool": "run_command", "args": {"command": "git diff"}}
-```
-
-### 示例 4：管理任务列表
-
-```json
-// 创建任务列表跟踪进度
-{"tool": "todo_write", "args": {"todos": [{"id": "1", "content": "读取相关文件", "status": "completed"}, {"id": "2", "content": "修复 bug", "status": "in_progress"}, {"id": "3", "content": "运行测试验证", "status": "pending"}]}}
-```
-
-### 注意事项
 - `file_path` 必须是绝对路径
 - `edit_file` 的 `old_string` 必须与文件内容**完全一致**（包括缩进和换行），修改前务必先 `read_file`
 - 多个独立的只读操作（读取、搜索）可同时调用以提高效率
@@ -1163,6 +1126,149 @@ impl PromptBuilder {
         }
 
         parts.join("\n\n")
+    }
+
+    /// 构建 few-shot 工具调用示例（对标 MiMo-Code 的 message-based few-shot）
+    ///
+    /// 将原本嵌入系统提示词的纯文本 JSON 示例升级为真实的 ChatMessage 对
+    /// （user → assistant_with_tools → tool_result），让模型通过 in-context
+    /// learning 学习正确的工具调用格式、参数规范和调用时机。
+    ///
+    /// 设计原则：
+    /// 1. 涵盖高频场景：读取后编辑（串行）、并行搜索、运行命令、任务管理
+    /// 2. tool_call_id 严格配对，assistant 的 tool_calls 与 tool 角色消息一一对应
+    /// 3. 示例内容贴近真实场景，参数格式正确，避免误导
+    /// 4. 控制总 token 数，避免占用过多上下文预算
+    pub fn build_few_shot_messages(&self) -> Vec<ChatMessage> {
+        // ----- 示例 1：读取文件后精确编辑（串行两步）-----
+        let ex1_user = ChatMessage::user("请把 src/main.rs 里的 \"Hello\" 改成 \"Hello, World!\"。");
+        let ex1_assistant_1 = ChatMessage::assistant_with_tools(
+            "我先读取文件内容，确认要替换的文本。",
+            vec![ToolCall {
+                id: "call_fewshot_1_1".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "read_file".to_string(),
+                    arguments: r#"{"file_path":"/home/user/project/src/main.rs"}"#.to_string(),
+                },
+            }],
+        );
+        let ex1_tool_1 = ChatMessage::tool_result(
+            "call_fewshot_1_1",
+            "     1\tfn main() {\n     2\t    println!(\"Hello\");\n     3\t}",
+        );
+        let ex1_assistant_2 = ChatMessage::assistant_with_tools(
+            "已确认文件内容，现在精确替换。",
+            vec![ToolCall {
+                id: "call_fewshot_1_2".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "edit_file".to_string(),
+                    arguments: r#"{"file_path":"/home/user/project/src/main.rs","old_string":"fn main() {\n    println!(\"Hello\");\n}","new_string":"fn main() {\n    println!(\"Hello, World!\");\n}"}"#.to_string(),
+                },
+            }],
+        );
+        let ex1_tool_2 = ChatMessage::tool_result(
+            "call_fewshot_1_2",
+            "已将 /home/user/project/src/main.rs 中的文本替换成功。",
+        );
+
+        // ----- 示例 2：并行搜索（同时调用两个只读工具）-----
+        let ex2_user = ChatMessage::user("帮我找到 parse_config 函数的定义，以及所有 config 开头的 rs 文件。");
+        let ex2_assistant = ChatMessage::assistant_with_tools(
+            "同时用正则搜索函数定义，并按文件名查找配置文件。",
+            vec![
+                ToolCall {
+                    id: "call_fewshot_2_1".to_string(),
+                    call_type: "function".to_string(),
+                    function: FunctionCall {
+                        name: "grep_search".to_string(),
+                        arguments: r#"{"pattern":"fn\\s+parse_config","path":"/home/user/project","glob":"*.rs"}"#.to_string(),
+                    },
+                },
+                ToolCall {
+                    id: "call_fewshot_2_2".to_string(),
+                    call_type: "function".to_string(),
+                    function: FunctionCall {
+                        name: "search_files".to_string(),
+                        arguments: r#"{"pattern":"**/config*.rs","path":"/home/user/project"}"#.to_string(),
+                    },
+                },
+            ],
+        );
+        let ex2_tool_1 = ChatMessage::tool_result(
+            "call_fewshot_2_1",
+            "src/config/parser.rs:42:fn parse_config(path: &Path) -> Result<Config>",
+        );
+        let ex2_tool_2 = ChatMessage::tool_result(
+            "call_fewshot_2_2",
+            "src/config/mod.rs\nsrc/config/parser.rs\nsrc/config/loader.rs",
+        );
+
+        // ----- 示例 3：运行命令验证修改 -----
+        let ex3_user = ChatMessage::user("运行测试验证刚才的修改。");
+        let ex3_assistant = ChatMessage::assistant_with_tools(
+            "运行 cargo test 验证修改。",
+            vec![ToolCall {
+                id: "call_fewshot_3_1".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "run_command".to_string(),
+                    arguments: r#"{"command":"cargo test --lib","timeout_ms":60000}"#.to_string(),
+                },
+            }],
+        );
+        let ex3_tool_1 = ChatMessage::tool_result(
+            "call_fewshot_3_1",
+            "running 12 tests\ntest result: ok. 12 passed; 0 failed",
+        );
+
+        // ----- 示例 4：任务列表管理 -----
+        let ex4_user = ChatMessage::user("帮我规划修复 bug 的步骤。");
+        let ex4_assistant = ChatMessage::assistant_with_tools(
+            "创建任务列表跟踪修复进度。",
+            vec![ToolCall {
+                id: "call_fewshot_4_1".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "todo_write".to_string(),
+                    arguments: r#"{"todos":[{"id":"1","content":"读取相关文件","status":"completed"},{"id":"2","content":"修复 bug","status":"in_progress"},{"id":"3","content":"运行测试验证","status":"pending"}]}"#.to_string(),
+                },
+            }],
+        );
+        let ex4_tool_1 = ChatMessage::tool_result(
+            "call_fewshot_4_1",
+            "已更新任务列表（3 项）。",
+        );
+
+        vec![
+            // 示例 1：读取后编辑（串行）
+            ex1_user,
+            ex1_assistant_1,
+            ex1_tool_1,
+            ex1_assistant_2,
+            ex1_tool_2,
+            // 示例 2：并行搜索
+            ex2_user,
+            ex2_assistant,
+            ex2_tool_1,
+            ex2_tool_2,
+            // 示例 3：运行命令
+            ex3_user,
+            ex3_assistant,
+            ex3_tool_1,
+            // 示例 4：任务管理
+            ex4_user,
+            ex4_assistant,
+            ex4_tool_1,
+        ]
+        .into_iter()
+        .map(|mut m| {
+            // 用 name 字段标记 few-shot 消息，便于下一轮推理时识别并移除，避免累积
+            m.name = Some("fewshot".to_string());
+            m
+        })
+        .collect()
     }
 
     /// 检查是否需要压缩

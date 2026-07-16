@@ -61,6 +61,12 @@ pub enum SlashCommand {
     Save,
     /// 导出当前会话（默认 Markdown，--json 导出 JSON）
     Export,
+    /// 回滚到指定检查点（/rewind [index|id]）
+    Rewind,
+    /// 撤销最近一次写操作（/undo）
+    Undo,
+    /// 重做最近一次被撤销的操作（/redo）
+    Redo,
     /// 质量验证（/verify [clippy|test|tsc|doc|all]）
     Verify,
     /// 进度仪表盘（/progress）
@@ -111,6 +117,9 @@ impl SlashCommand {
             "clear" | "cls" | "reset" => Self::Clear,
             "save" | "persist" => Self::Save,
             "export" | "dump" => Self::Export,
+            "rewind" | "rollback" => Self::Rewind,
+            "undo" => Self::Undo,
+            "redo" => Self::Redo,
             "verify" | "check" => Self::Verify,
             "progress" | "status" => Self::Progress,
             "diagnostics" | "diag" | "check_code" => Self::Diagnostics,
@@ -144,6 +153,9 @@ impl SlashCommand {
             Self::Clear => "clear",
             Self::Save => "save",
             Self::Export => "export",
+            Self::Rewind => "rewind",
+            Self::Undo => "undo",
+            Self::Redo => "redo",
             Self::Verify => "verify",
             Self::Progress => "progress",
             Self::Diagnostics => "diagnostics",
@@ -175,6 +187,9 @@ impl SlashCommand {
             Self::Clear => "清空当前会话上下文",
             Self::Save => "立即保存当前会话",
             Self::Export => "导出当前会话（Markdown 或 JSON）",
+            Self::Rewind => "回滚到指定检查点（/rewind [index|id]，无参数列出可用检查点）",
+            Self::Undo => "撤销最近一次写操作（edit_file/write_file/delete_file 等）",
+            Self::Redo => "重做最近一次被撤销的操作",
             Self::Verify => "运行质量验证（clippy/test/tsc/doc）",
             Self::Progress => "显示项目进度仪表盘",
             Self::Diagnostics => "运行代码诊断检查（check_code 工具）",
@@ -206,6 +221,9 @@ impl SlashCommand {
             Self::Clear,
             Self::Save,
             Self::Export,
+            Self::Rewind,
+            Self::Undo,
+            Self::Redo,
             Self::Verify,
             Self::Progress,
             Self::Diagnostics,
@@ -270,6 +288,18 @@ pub fn build_prompt(command: &SlashCommand, args: &str, code_context: Option<&st
         ),
         SlashCommand::Export => (
             "请将当前会话导出为 Markdown 或 JSON 格式。".to_string(),
+            vec![],
+        ),
+        SlashCommand::Rewind => (
+            "列出所有可用检查点，或回滚到指定检查点。无参数时列出检查点，有参数时回滚。".to_string(),
+            vec![],
+        ),
+        SlashCommand::Undo => (
+            "撤销最近一次写操作（如 edit_file、write_file、delete_file）。".to_string(),
+            vec![],
+        ),
+        SlashCommand::Redo => (
+            "重做最近一次被撤销的操作，恢复其效果。".to_string(),
             vec![],
         ),
         SlashCommand::Verify => build_verify_prompt(args),
@@ -802,6 +832,9 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Clear => "清空会话",
                 SlashCommand::Save => "保存会话",
                 SlashCommand::Export => "导出会话",
+                SlashCommand::Rewind => "回滚到指定检查点",
+                SlashCommand::Undo => "撤销最近一次写操作",
+                SlashCommand::Redo => "重做最近一次被撤销的操作",
                 SlashCommand::Verify => "质量验证",
                 SlashCommand::Progress => "进度仪表盘",
                 SlashCommand::Diagnostics => "代码诊断",
@@ -853,6 +886,7 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
                 | SlashCommand::Goal => "workflow",
                 SlashCommand::Mode | SlashCommand::Max => "mode",
                 SlashCommand::Clear | SlashCommand::Save | SlashCommand::Export => "utility",
+                SlashCommand::Rewind | SlashCommand::Undo | SlashCommand::Redo => "utility",
                 SlashCommand::Verify | SlashCommand::Progress | SlashCommand::Diagnostics => "workflow",
                 SlashCommand::Compact => "utility",
                 SlashCommand::Init => "utility",
@@ -996,7 +1030,7 @@ mod tests {
     #[test]
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
-        assert_eq!(cmds.len(), 24);
+        assert_eq!(cmds.len(), 27);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -1093,7 +1127,7 @@ mod tests {
     #[test]
     fn test_list_commands() {
         let cmds = list_commands();
-        assert_eq!(cmds.len(), 24);
+        assert_eq!(cmds.len(), 27);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Clear));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Save));
@@ -1214,7 +1248,7 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Export));
         assert!(cmds.contains(&SlashCommand::Diagnostics));
         assert!(cmds.contains(&SlashCommand::Compact));
-        assert_eq!(cmds.len(), 24);
+        assert_eq!(cmds.len(), 27);
     }
 
     #[test]
@@ -1334,5 +1368,76 @@ mod tests {
         assert!(prompt.contains("检查点"));
         assert!(!files.is_empty());
         assert!(files.contains(&".cncoder/task_tree.md".to_string()));
+    }
+
+    #[test]
+    fn test_parse_rewind_command() {
+        let (cmd, args) = SlashCommand::parse("/rewind").unwrap();
+        assert_eq!(cmd, SlashCommand::Rewind);
+        assert_eq!(args, "");
+
+        let (cmd, args) = SlashCommand::parse("/rewind 2").unwrap();
+        assert_eq!(cmd, SlashCommand::Rewind);
+        assert_eq!(args, "2");
+    }
+
+    #[test]
+    fn test_parse_rewind_alias_rollback() {
+        let (cmd, _) = SlashCommand::parse("/rollback").unwrap();
+        assert_eq!(cmd, SlashCommand::Rewind);
+    }
+
+    #[test]
+    fn test_parse_undo_command() {
+        let (cmd, args) = SlashCommand::parse("/undo").unwrap();
+        assert_eq!(cmd, SlashCommand::Undo);
+        assert_eq!(args, "");
+    }
+
+    #[test]
+    fn test_parse_redo_command() {
+        let (cmd, args) = SlashCommand::parse("/redo").unwrap();
+        assert_eq!(cmd, SlashCommand::Redo);
+        assert_eq!(args, "");
+    }
+
+    #[test]
+    fn test_builtin_commands_includes_rewind_undo_redo() {
+        let cmds = SlashCommand::builtin_commands();
+        assert!(cmds.contains(&SlashCommand::Rewind));
+        assert!(cmds.contains(&SlashCommand::Undo));
+        assert!(cmds.contains(&SlashCommand::Redo));
+    }
+
+    #[test]
+    fn test_rewind_undo_redo_name_description() {
+        assert_eq!(SlashCommand::Rewind.name(), "rewind");
+        assert_eq!(SlashCommand::Undo.name(), "undo");
+        assert_eq!(SlashCommand::Redo.name(), "redo");
+        assert!(!SlashCommand::Rewind.description().is_empty());
+        assert!(!SlashCommand::Undo.description().is_empty());
+        assert!(!SlashCommand::Redo.description().is_empty());
+    }
+
+    #[test]
+    fn test_rewind_undo_redo_display() {
+        assert_eq!(SlashCommand::Rewind.to_string(), "/rewind");
+        assert_eq!(SlashCommand::Undo.to_string(), "/undo");
+        assert_eq!(SlashCommand::Redo.to_string(), "/redo");
+    }
+
+    #[test]
+    fn test_list_commands_with_category_includes_rewind_undo_redo() {
+        let cmds = list_commands_with_category();
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"rewind"));
+        assert!(names.contains(&"undo"));
+        assert!(names.contains(&"redo"));
+        // 验证分类为 utility
+        for cmd in &cmds {
+            if cmd.name == "rewind" || cmd.name == "undo" || cmd.name == "redo" {
+                assert_eq!(cmd.category, "utility");
+            }
+        }
     }
 }

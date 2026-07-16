@@ -139,6 +139,9 @@ pub struct ToolExecutor {
     /// 撤销栈（共享，跨 Clone 实例）
     undo_stack: Arc<Mutex<Vec<UndoAction>>>,
 
+    /// C1: 重做栈（共享，跨 Clone 实例）— undo 弹出时压入 redo，redo 弹出时压回 undo
+    redo_stack: Arc<Mutex<Vec<UndoAction>>>,
+
     /// 后台进程表（共享，跨 Clone 实例）
     background_processes: Arc<Mutex<HashMap<u64, BackgroundProcessHandle>>>,
 
@@ -189,6 +192,7 @@ impl ToolExecutor {
             context,
             mcp_clients: Arc::new(RwLock::new(None)),
             undo_stack: Arc::new(Mutex::new(Vec::new())),
+            redo_stack: Arc::new(Mutex::new(Vec::new())),
             background_processes: Arc::new(Mutex::new(HashMap::new())),
             background_process_counter: Arc::new(AtomicU64::new(1)),
             recent_calls: Arc::new(Mutex::new(VecDeque::with_capacity(12))),
@@ -1402,6 +1406,8 @@ impl ToolExecutor {
         if let Some(action) = action {
             let mut stack = self.undo_stack.lock().await;
             stack.push(action);
+            // C1: 新写操作时清空 redo 栈（标准 undo/redo 行为：新操作后 redo 历史失效）
+            self.redo_stack.lock().await.clear();
         }
     }
 
@@ -1414,6 +1420,7 @@ impl ToolExecutor {
     /// 撤销最近一次写操作
     ///
     /// 从撤销栈弹出最近的操作并执行反向操作。
+    /// C1: 弹出的操作同时压入重做栈，支持 /redo 重新应用。
     /// 返回撤销操作的描述信息。
     pub async fn undo_last(&self) -> ToolResult<String> {
         let action = {
@@ -1425,7 +1432,42 @@ impl ToolExecutor {
             None => Err(ToolError::Internal(
                 "撤销栈为空，没有可撤销的操作".to_string(),
             )),
-            Some(action) => self.execute_undo_action(action).await,
+            Some(action) => {
+                // C1: 执行撤销前先克隆一份压入 redo 栈
+                let redo_action = action.clone();
+                let result = self.execute_undo_action(action).await;
+                if result.is_ok() {
+                    self.redo_stack.lock().await.push(redo_action);
+                }
+                result
+            }
+        }
+    }
+
+    /// C1: 重做最近一次被撤销的写操作
+    ///
+    /// 从重做栈弹出最近的操作并重新应用（执行正向操作）。
+    /// 重做成功后将其逆操作压回撤销栈，支持再次 /undo。
+    /// 返回重做操作的描述信息。
+    pub async fn redo_last(&self) -> ToolResult<String> {
+        let action = {
+            let mut stack = self.redo_stack.lock().await;
+            stack.pop()
+        };
+
+        match action {
+            None => Err(ToolError::Internal(
+                "重做栈为空，没有可重做的操作".to_string(),
+            )),
+            Some(action) => {
+                // C1: 执行重做（正向操作），成功后压回 undo 栈
+                let undo_action = action.clone();
+                let result = self.execute_redo_action(action).await;
+                if result.is_ok() {
+                    self.undo_stack.lock().await.push(undo_action);
+                }
+                result
+            }
         }
     }
 
@@ -1511,14 +1553,107 @@ impl ToolExecutor {
         }
     }
 
+    /// C1: 执行重做操作（重新应用原始编辑）
+    ///
+    /// UndoAction 记录的是"撤销时需要做的反向操作"，
+    /// redo 则需要执行该 action 的逆操作（即重新应用原始编辑）。
+    async fn execute_redo_action(&self, action: UndoAction) -> ToolResult<String> {
+        match action {
+            UndoAction::EditFile {
+                file_path,
+                old_str,
+                new_str,
+            } => {
+                let full_path = resolve_path(&file_path, &self.context)?;
+                let content = std::fs::read_to_string(&full_path)
+                    .map_err(|e| ToolError::Internal(format!("读取文件失败: {}", e)))?;
+                // redo: 将 old_str 替换回 new_str（重新应用原始编辑）
+                if !content.contains(&old_str) {
+                    return Err(ToolError::Internal(
+                        "无法重做：文件中未找到原始文本（可能已被修改）".to_string(),
+                    ));
+                }
+                let new_content = content.replacen(&old_str, &new_str, 1);
+                std::fs::write(&full_path, &new_content)
+                    .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))?;
+                Ok(format!("已重做 edit_file: {} (重新应用编辑)", file_path))
+            }
+            UndoAction::WriteFile {
+                file_path,
+                original_content,
+            } => {
+                let _full_path = resolve_path(&file_path, &self.context)?;
+                match original_content {
+                    Some(_content) => {
+                        // redo: 重新写入新内容（但我们不知道"新内容"是什么）
+                        // UndoAction::WriteFile 只保存了原始内容，redo 需要重新写入"新内容"
+                        // 由于我们没有保存新内容，redo WriteFile 无法精确重做
+                        // 这种情况下告诉用户使用 /rewind 或重新执行操作
+                        Err(ToolError::Internal(
+                            "无法重做 write_file: 新建文件的重做需要重新执行原始操作".to_string(),
+                        ))
+                    }
+                    None => {
+                        // 原始文件不存在（新建的文件），undo 时删除了它
+                        // redo: 重新创建空文件（但我们不知道内容）
+                        Err(ToolError::Internal(
+                            "无法重做 write_file: 新建文件的重做需要重新执行原始操作".to_string(),
+                        ))
+                    }
+                }
+            }
+            UndoAction::DeleteFile {
+                file_path,
+                original_content: _,
+            } => {
+                // redo: 重新删除文件
+                let full_path = resolve_path(&file_path, &self.context)?;
+                std::fs::remove_file(&full_path)
+                    .map_err(|e| ToolError::Internal(format!("删除文件失败: {}", e)))?;
+                Ok(format!("已重做 delete_file: {}", file_path))
+            }
+            UndoAction::CreateDirectory { path } => {
+                // redo: 重新创建目录
+                let full_path = resolve_path(&path, &self.context)?;
+                std::fs::create_dir_all(&full_path)
+                    .map_err(|e| ToolError::Internal(format!("创建目录失败: {}", e)))?;
+                Ok(format!("已重做 create_directory: {}", path))
+            }
+            UndoAction::MoveFile {
+                source,
+                destination,
+            } => {
+                // redo: 将文件从 source 移到 destination
+                let src_path = resolve_path(&source, &self.context)?;
+                let dest_path = resolve_path(&destination, &self.context)?;
+                std::fs::rename(&src_path, &dest_path)
+                    .map_err(|e| ToolError::Internal(format!("移动文件失败: {}", e)))?;
+                Ok(format!("已重做 move_file: {} -> {}", source, destination))
+            }
+            UndoAction::CopyFile { destination: _ } => {
+                // redo: 无法精确重做 copy_file（因为我们不知道源文件路径）
+                Err(ToolError::Internal(
+                    "无法重做 copy_file: 需要重新执行原始 copy 操作".to_string(),
+                ))
+            }
+        }
+    }
+
     /// 获取撤销栈大小
     pub async fn undo_stack_size(&self) -> usize {
         self.undo_stack.lock().await.len()
     }
 
+    /// C1: 获取重做栈大小
+    pub async fn redo_stack_size(&self) -> usize {
+        self.redo_stack.lock().await.len()
+    }
+
     /// 清空撤销栈
     pub async fn clear_undo_stack(&self) {
         self.undo_stack.lock().await.clear();
+        // C1: 清空 undo 时也清空 redo（redo 依赖 undo 的历史）
+        self.redo_stack.lock().await.clear();
     }
 
     /// 执行 undo_edit 工具：撤销最近一次文件编辑操作

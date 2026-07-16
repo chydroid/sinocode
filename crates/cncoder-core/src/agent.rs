@@ -4515,6 +4515,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             self.messages.pop();
         }
 
+        // C2: 移除上一轮注入的 few-shot 消息（通过 name == "fewshot" 标记识别），防止累积
+        self.messages.retain(|m| m.name.as_deref() != Some("fewshot"));
+
         // 构建最终消息列表
         let mut final_messages = Vec::new();
 
@@ -4522,6 +4525,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         if !system_prompt.is_empty() {
             final_messages.push(ChatMessage::system(&system_prompt));
         }
+
+        // C2: 注入 few-shot 工具调用示例（对标 MiMo-Code 的 message-based few-shot）
+        // 在系统提示词之后、记忆注入之前插入，让模型通过 in-context learning
+        // 学习正确的工具调用格式、参数规范和调用时机
+        let few_shot_messages = builder.build_few_shot_messages();
+        final_messages.extend(few_shot_messages);
 
         // 2. 记忆摘要（注入到系统提示词后）
         if let Some(ref memory) = self.memory {

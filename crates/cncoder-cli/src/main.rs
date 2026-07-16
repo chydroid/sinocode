@@ -3687,6 +3687,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             println!("  /status          显示当前状态");
             println!("  /rewind [n|last] 回滚到指定检查点（默认回滚上一个）");
             println!("  /undo            撤销最近一次写操作（细粒度）");
+            println!("  /redo            重做最近一次被撤销的操作");
             println!("  /checkpoints     列出所有检查点");
             println!("  /sessions        列出所有已保存的会话");
             println!("  /preview <id>    预览指定会话（不加载完整历史）");
@@ -3789,6 +3790,17 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 }
                 Err(e) => {
                     println!("[错误] 撤销失败: {}", e);
+                }
+            }
+        }
+        "/redo" => {
+            // C1: 重做最近一次被撤销的写操作
+            match session.executor.redo_last().await {
+                Ok(desc) => {
+                    println!("[重做] {}", desc);
+                }
+                Err(e) => {
+                    println!("[错误] 重做失败: {}", e);
                 }
             }
         }
@@ -5774,6 +5786,8 @@ fn handle_help() -> anyhow::Result<()> {
     println!("  /status          显示状态");
     println!("  /clear           清空对话");
     println!("  /rewind [n|last] 回滚到指定检查点");
+    println!("  /undo            撤销最近一次写操作");
+    println!("  /redo            重做最近一次被撤销的操作");
     println!("  /batch t1 | t2   并行执行多个任务");
     println!("  /checkpoints     列出所有检查点");
     println!();

@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.67`
+🟡 **Alpha** | 版本 `0.1.68`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮实施 6 项 MiMo 差距提升 + 8 项 bug 修复：（1）**Few-shot 工具调用示例**——system prompt 嵌入 JSON 示例提升准确率；（2）**Patch 归一化模糊匹配**——忽略空白/换行差异精确映射回原文；（3）**审批决策跨会话持久化**——`~/.cncoder/approval_rules.json` 按项目隔离；（4）**MCP 健康检查与自动重连**——进程死亡自动重启；（5）**审计日志轮转与导出**——10MB 自动轮转 + JSON/CSV 导出；（6）**工具结果缓存 mtime 智能失效**——文件外部修改后缓存自动过期。详见 [CHANGELOG.md](CHANGELOG.md)。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮实施 MiMo 兼容性提升方案 C（3 项）：（1）**redo 栈**——`/undo` + `/redo` 完整撤销重做，新写操作清空 redo 栈；（2）**few-shot 工具示例升级为 message-based**——真实 ChatMessage 对替代纯文本 JSON，模型通过 in-context learning 学习正确工具调用格式；（3）**`/rewind` `/undo` `/redo` 纳入 SlashCommand 枚举**——GUI/TUI 补全下拉自动可见。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 主要特性
 
