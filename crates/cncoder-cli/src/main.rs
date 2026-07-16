@@ -3111,9 +3111,14 @@ async fn handle_mcp_slash(args: &str, session: &mut ReplSession) {
                         let mut client = client_arc.lock().await;
                         let name = client.server_name().to_string();
                         let transport = client.transport_type();
-                        let (status, tool_count) = match client.list_tools().await {
-                            Ok(tools) => ("✓ 已连接".to_string(), tools.len()),
-                            Err(e) => (format!("✗ 错误: {}", e), 0),
+                        // B4: 添加 30s timeout，避免无响应 MCP 服务器无限阻塞
+                        let (status, tool_count) = match tokio::time::timeout(
+                            std::time::Duration::from_secs(30),
+                            client.list_tools(),
+                        ).await {
+                            Ok(Ok(tools)) => ("✓ 已连接".to_string(), tools.len()),
+                            Ok(Err(e)) => (format!("✗ 错误: {}", e), 0),
+                            Err(_) => ("✗ 超时（30s）".to_string(), 0),
                         };
                         println!("  {}. {} [{}] {} ({} 个工具)",
                             i + 1, name, transport, status, tool_count);

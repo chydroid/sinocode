@@ -18,6 +18,26 @@
 // Token 计数器
 // =============================================================================
 
+/// B3: 文本级 token 缓存
+///
+/// 缓存文本哈希 → token 数的映射，避免相同文本（如系统提示词、重复工具结果）重复计算。
+/// 使用 OnceLock 全局缓存，无需修改 PromptMessage 结构体或调用方代码。
+/// 缓存上限 256 条（足够覆盖常见场景），超限时移除最旧条目。
+static TOKEN_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, usize>>> =
+    std::sync::OnceLock::new();
+
+const TOKEN_CACHE_CAPACITY: usize = 256;
+
+/// 计算文本的 FNV-1a 哈希（快速、无碰撞风险低，用于缓存键）
+fn text_hash(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 /// Token 计数器
 ///
 /// 提供基于词级别分析的 Token 估算，模拟 BPE 分词行为。
@@ -35,6 +55,43 @@ impl TokenCounter {
     /// 4. 标点符号通常 1 token
     /// 5. 代码中的特殊符号（{}[]()<>+= 等）各约 1 token
     pub fn count_tokens(text: &str) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+
+        // B3: 短文本（< 32 字符）不缓存，计算比查表更快
+        if text.len() < 32 {
+            return Self::count_tokens_uncached(text);
+        }
+
+        // B3: 查询缓存
+        let key = text_hash(text);
+        let cache = TOKEN_CACHE.get_or_init(|| {
+            std::sync::Mutex::new(std::collections::HashMap::new())
+        });
+        if let Ok(cache) = cache.lock() {
+            if let Some(&count) = cache.get(&key) {
+                return count;
+            }
+        }
+
+        let count = Self::count_tokens_uncached(text);
+
+        // B3: 写入缓存（超限时移除一个条目，避免无限增长）
+        if let Ok(mut cache) = cache.lock() {
+            if cache.len() >= TOKEN_CACHE_CAPACITY {
+                if let Some(&oldest) = cache.keys().next() {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(key, count);
+        }
+
+        count
+    }
+
+    /// 不带缓存的 token 计数（内部实现）
+    fn count_tokens_uncached(text: &str) -> usize {
         if text.is_empty() {
             return 0;
         }

@@ -927,8 +927,11 @@ impl ToolExecutor {
         if result.success && Self::is_cacheable_read_only(tool_name) {
             let cache_key = Self::compute_cache_key(tool_name, args);
             if let Ok(mut cache) = self.result_cache.lock() {
+                // B1: 容量超限时移除单个最旧条目（近似 LRU），避免全清导致缓存抖动
                 if cache.len() >= self.result_cache_capacity {
-                    cache.clear();
+                    if let Some(oldest_key) = cache.keys().next().cloned() {
+                        cache.remove(&oldest_key);
+                    }
                 }
                 cache.insert(cache_key, result.clone());
             }
@@ -5747,12 +5750,11 @@ async fn execute_notebook_edit(
         new_cell
     } else {
         let mut c = new_cell;
-        c.as_object_mut()
-            .unwrap()
-            .remove("outputs");
-        c.as_object_mut()
-            .unwrap()
-            .remove("execution_count");
+        // B2: 安全匹配，避免 unwrap 导致 panic（虽然 json! 宏保证 Object，但防御性编程）
+        if let Some(map) = c.as_object_mut() {
+            map.remove("outputs");
+            map.remove("execution_count");
+        }
         c
     };
 

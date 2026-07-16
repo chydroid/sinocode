@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.67] - 2026-07-16
+
+### Performance — MiMo 兼容性 + 性能优化方案 B（2 高 + 3 中）
+
+基于 5 维度深度审查与 MiMo-Code 对标调研，实施性能优化和代码健壮性提升。
+
+- **B1（高）: result_cache 全清改为近似 LRU 淘汰**（`crates/cncoder-tools/src/executor.rs`）：工具结果缓存容量超限时执行 `cache.clear()` 全清，导致缓存命中率突降（抖动）。修复为移除单个最旧条目（`keys().next()`），避免全清导致的缓存抖动。mtime 智能失效（v0.1.63）已解决文件外部修改的缓存过期问题，本次修复解决容量管理的抖动问题。
+- **B2（高）: notebook_edit unwrap 脆弱代码修复**（`crates/cncoder-tools/src/executor.rs`）：`execute_notebook_edit` 中 `c.as_object_mut().unwrap()` 虽然当前安全（`json!` 宏保证 Object），但若未来构造逻辑变更会导致 panic。修复为 `if let Some(map) = c.as_object_mut()` 安全匹配，防御性编程。
+- **B3（中）: token 计数全局缓存**（`crates/cncoder-core/src/token_counter.rs`）：`TokenCounter::count_tokens` 是纯函数无缓存，context.rs 中 20+ 处调用每次都重新计算，长对话下 CPU 开销随消息数线性增长。修复为添加全局文本级缓存（`OnceLock<Mutex<HashMap<u64, usize>>>`），≥32 字符的文本按 FNV-1a 哈希缓存 token 数，缓存上限 256 条，超限移除最旧条目。短文本（< 32 字符）不缓存（计算比查表更快）。
+- **B4（中）: CLI /mcp list 添加 30s timeout**（`crates/cncoder-cli/src/main.rs`）：`/mcp list` 命令的 `client.list_tools().await` 无 timeout 保护，无响应 MCP 服务器会无限阻塞（mcp.rs 内部 read_line 有 30s 超时但最坏情况锁持有 30s）。修复为添加 `tokio::time::timeout(30s, ...)` 包装，超时显示"✗ 超时（30s）"。
+- **B5（中）: session messages 硬上限保护**（`crates/cncoder-core/src/agent.rs`）：`AgentLoop.messages: Vec<ChatMessage>` 无硬上限，靠 token 预算压缩兜底，但压缩触发前消息可能堆积导致内存线性增长。修复为在主循环中添加消息条数硬上限检查（500 条），超限时强制触发压缩，避免内存爆炸。
+
+### MiMo-Code 对标调研结论
+
+全面调研 5 个核心模块（Agent Loop、Subagent、Checkpoint、Edit Transaction、Session Store）与 MiMo-Code 的差距：
+- **已对标实现**：Layer 2 持久重试、doom loop 检测、Goal Gate（含 LLM Judge，优于 MiMo）、autonomous_mode、cost_cap/token_cap、4 层上下文压缩管线、子代理权限隔离+路径安全（优于 MiMo）、git checkpoint 回滚、原子编辑事务、跨会话记忆（FTS5）、费用聚合报告
+- **剩余差距**（未实施，列入后续方案 C）：编辑栈 undo/redo（操作级逆操作栈）、few-shot 工具示例升级（message-based 替代纯文本）、/rewind /undo 集成到 SlashCommand 枚举、Layer 3 会话级重试
+
 ## [0.1.66] - 2026-07-16
 
 ### Security — 安全加固方案 A（3 Critical + 4 High + 1 Medium）

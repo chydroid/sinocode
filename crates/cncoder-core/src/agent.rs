@@ -4420,6 +4420,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             return Ok(());
         }
 
+        // B5: 消息条数硬上限保护（防止 token 压缩未触发但消息堆积导致内存增长）
+        // 当消息数超过 500 条时，强制触发压缩，避免内存线性增长
+        const MAX_MESSAGES_BEFORE_FORCE_COMPACT: usize = 500;
+        if self.messages.len() > MAX_MESSAGES_BEFORE_FORCE_COMPACT {
+            warn!(
+                "消息条数 {} 超过硬上限 {}，触发强制压缩",
+                self.messages.len(),
+                MAX_MESSAGES_BEFORE_FORCE_COMPACT
+            );
+            self.handle_event(AgentEvent::CompactionNeeded).await?;
+            return Ok(());
+        }
+
         // 检查是否需要上下文压缩（基于 Token 阈值）
         if self.context.needs_compaction() {
             self.handle_event(AgentEvent::CompactionNeeded).await?;
