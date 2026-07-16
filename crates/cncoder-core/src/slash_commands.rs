@@ -69,6 +69,11 @@ pub enum SlashCommand {
     Redo,
     /// 质量验证（/verify [clippy|test|tsc|doc|all]）
     Verify,
+    /// D4: 测试驱动修复循环（/test [max_iterations]）
+    ///
+    /// 运行项目测试，若失败则将失败信息注入 agent 上下文触发自动修复，
+    /// 循环直到测试通过或达到最大迭代次数。对标 Claude Code 的 /test。
+    Test,
     /// 进度仪表盘（/progress）
     Progress,
     /// 代码诊断（/diagnostics，触发 check_code 工具）
@@ -98,7 +103,9 @@ impl SlashCommand {
         };
 
         let command = match cmd.to_lowercase().as_str() {
-            "tests" | "test" => Self::Tests,
+            "tests" => Self::Tests,
+            // D4: /test 独立于 /tests（生成测试），指向测试驱动修复循环
+            "test" | "testfix" => Self::Test,
             "docs" | "doc" | "document" | "documentation" => Self::Docs,
             "fix" | "bug" | "bugfix" => Self::Fix,
             "explain" | "exp" => Self::Explain,
@@ -157,6 +164,7 @@ impl SlashCommand {
             Self::Undo => "undo",
             Self::Redo => "redo",
             Self::Verify => "verify",
+            Self::Test => "test",
             Self::Progress => "progress",
             Self::Diagnostics => "diagnostics",
             Self::Compact => "compact",
@@ -191,6 +199,7 @@ impl SlashCommand {
             Self::Undo => "撤销最近一次写操作（edit_file/write_file/delete_file 等）",
             Self::Redo => "重做最近一次被撤销的操作",
             Self::Verify => "运行质量验证（clippy/test/tsc/doc）",
+            Self::Test => "测试驱动修复循环：运行测试→失败→自动修复→重试（/test [max_iterations]）",
             Self::Progress => "显示项目进度仪表盘",
             Self::Diagnostics => "运行代码诊断检查（check_code 工具）",
             Self::Compact => "手动压缩当前会话上下文",
@@ -225,6 +234,7 @@ impl SlashCommand {
             Self::Undo,
             Self::Redo,
             Self::Verify,
+            Self::Test,
             Self::Progress,
             Self::Diagnostics,
             Self::Compact,
@@ -303,6 +313,7 @@ pub fn build_prompt(command: &SlashCommand, args: &str, code_context: Option<&st
             vec![],
         ),
         SlashCommand::Verify => build_verify_prompt(args),
+        SlashCommand::Test => build_test_prompt(args),
         SlashCommand::Progress => build_progress_prompt(args),
         SlashCommand::Diagnostics => build_diagnostics_prompt(args),
         SlashCommand::Compact => build_compact_prompt(args),
@@ -721,6 +732,35 @@ fn build_verify_prompt(args: &str) -> (String, Vec<String>) {
     (prompt, vec![])
 }
 
+/// D4: 构建测试驱动修复循环的提示词
+///
+/// 此 prompt 作为 agent 的初始指令，告知 agent 即将进入测试驱动修复模式。
+/// 实际的测试失败信息由 CLI 层（`execute_test_fix`）在每轮迭代中动态注入。
+fn build_test_prompt(args: &str) -> (String, Vec<String>) {
+    let max_iterations = if args.trim().is_empty() {
+        3
+    } else {
+        args.trim().parse::<usize>().unwrap_or(3).clamp(1, 10)
+    };
+    let prompt = format!(
+        "即将进入**测试驱动修复循环**（最多 {} 轮）。\n\n\
+        流程：\n\
+        1. 运行项目测试命令（cargo test / npm test / pytest / go test，自动检测项目类型）\n\
+        2. 如果测试通过，输出「✓ 所有测试通过」并结束\n\
+        3. 如果测试失败，分析失败原因，定位到具体代码位置\n\
+        4. 使用 edit_file / write_file 等工具修复代码\n\
+        5. 重新运行测试验证修复效果\n\
+        6. 循环步骤 2-5 直到所有测试通过或达到最大轮数\n\n\
+        要求：\n\
+        - 每轮修复只针对失败的测试，不要改动无关代码\n\
+        - 修复后必须重新运行测试确认，不要假设修复成功\n\
+        - 如果同一失败连续 2 轮无法修复，总结原因并停止\n\
+        - 最终输出修复摘要：修复了哪些文件、哪些测试从失败转为通过",
+        max_iterations
+    );
+    (prompt, vec![])
+}
+
 fn build_progress_prompt(_args: &str) -> (String, Vec<String>) {
     let prompt = "请生成项目进度仪表盘，汇总以下信息：\n\n\
         ## 1. 任务完成情况\n\
@@ -836,6 +876,7 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Undo => "撤销最近一次写操作",
                 SlashCommand::Redo => "重做最近一次被撤销的操作",
                 SlashCommand::Verify => "质量验证",
+                SlashCommand::Test => "测试驱动修复循环（运行测试→失败→修复→重试）",
                 SlashCommand::Progress => "进度仪表盘",
                 SlashCommand::Diagnostics => "代码诊断",
                 SlashCommand::Compact => "上下文压缩",
@@ -887,7 +928,7 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
                 SlashCommand::Mode | SlashCommand::Max => "mode",
                 SlashCommand::Clear | SlashCommand::Save | SlashCommand::Export => "utility",
                 SlashCommand::Rewind | SlashCommand::Undo | SlashCommand::Redo => "utility",
-                SlashCommand::Verify | SlashCommand::Progress | SlashCommand::Diagnostics => "workflow",
+                SlashCommand::Verify | SlashCommand::Test | SlashCommand::Progress | SlashCommand::Diagnostics => "workflow",
                 SlashCommand::Compact => "utility",
                 SlashCommand::Init => "utility",
                 SlashCommand::Custom(_) => return None,
@@ -920,6 +961,47 @@ mod tests {
         let (cmd, args) = SlashCommand::parse("/tests jest").unwrap();
         assert_eq!(cmd, SlashCommand::Tests);
         assert_eq!(args, "jest");
+    }
+
+    #[test]
+    fn test_parse_test_command() {
+        // D4: /test 独立于 /tests，指向测试驱动修复循环
+        let (cmd, args) = SlashCommand::parse("/test").unwrap();
+        assert_eq!(cmd, SlashCommand::Test);
+        assert_eq!(args, "");
+    }
+
+    #[test]
+    fn test_parse_test_with_iterations() {
+        let (cmd, args) = SlashCommand::parse("/test 5").unwrap();
+        assert_eq!(cmd, SlashCommand::Test);
+        assert_eq!(args, "5");
+    }
+
+    #[test]
+    fn test_parse_testfix_alias() {
+        let (cmd, _) = SlashCommand::parse("/testfix").unwrap();
+        assert_eq!(cmd, SlashCommand::Test);
+    }
+
+    #[test]
+    fn test_build_test_prompt() {
+        let result = build_test_prompt("");
+        assert!(result.0.contains("测试驱动修复循环"));
+        assert!(result.0.contains("最多 3 轮"));
+        assert!(result.1.is_empty());
+    }
+
+    #[test]
+    fn test_build_test_prompt_custom_iterations() {
+        let result = build_test_prompt("5");
+        assert!(result.0.contains("最多 5 轮"));
+    }
+
+    #[test]
+    fn test_build_test_prompt_invalid_iterations_falls_back() {
+        let result = build_test_prompt("abc");
+        assert!(result.0.contains("最多 3 轮"));
     }
 
     #[test]
@@ -995,8 +1077,9 @@ mod tests {
 
     #[test]
     fn test_parse_aliases() {
+        // D4: /test 现在指向 Test（测试驱动修复循环），不再是 Tests 的别名
         let (cmd, _) = SlashCommand::parse("/test").unwrap();
-        assert_eq!(cmd, SlashCommand::Tests);
+        assert_eq!(cmd, SlashCommand::Test);
 
         let (cmd, _) = SlashCommand::parse("/doc").unwrap();
         assert_eq!(cmd, SlashCommand::Docs);
@@ -1030,7 +1113,7 @@ mod tests {
     #[test]
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
-        assert_eq!(cmds.len(), 27);
+        assert_eq!(cmds.len(), 28);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -1127,7 +1210,7 @@ mod tests {
     #[test]
     fn test_list_commands() {
         let cmds = list_commands();
-        assert_eq!(cmds.len(), 27);
+        assert_eq!(cmds.len(), 28);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Clear));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Save));
@@ -1248,7 +1331,7 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Export));
         assert!(cmds.contains(&SlashCommand::Diagnostics));
         assert!(cmds.contains(&SlashCommand::Compact));
-        assert_eq!(cmds.len(), 27);
+        assert_eq!(cmds.len(), 28);
     }
 
     #[test]

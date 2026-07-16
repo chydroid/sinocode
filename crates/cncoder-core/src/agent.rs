@@ -3173,6 +3173,265 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         self.project_root = root;
+
+        // D1: 自动生成仓库符号地图（repo map）并注入系统提示词
+        // 对标 Aider 的 repo map 和 Cursor 的 codebase indexing
+        // 如果 codegraph 已初始化且有索引数据，生成符号摘要注入 PromptBuilder
+        self.generate_and_inject_repo_map();
+    }
+
+    /// 从 codegraph 生成仓库符号地图并注入 PromptBuilder
+    ///
+    /// 对标 Aider 的 PageRank repo map 和 Cursor 的 codebase indexing。
+    /// 遍历 codegraph 已索引的文件，提取顶级符号（函数/方法/类/结构体/枚举/接口/Trait），
+    /// 格式化为紧凑的符号树摘要，让 LLM 在每轮推理时都能看到项目全局结构。
+    ///
+    /// 限制：
+    /// - 每个文件最多 15 个符号（避免大文件占满地图）
+    /// - 总大小限制 4KB（避免占用过多上下文预算）
+    /// - 仅包含顶级符号（Function/Method/Class/Struct/Enum/Interface/Trait/Module）
+    /// - codegraph 未初始化或无数据时静默跳过
+    fn generate_and_inject_repo_map(&mut self) {
+        use cncoder_codegraph::facade::{is_initialized, CodeGraph};
+        use cncoder_codegraph::types::NodeKind;
+
+        let root = &self.project_root;
+        if !is_initialized(root) {
+            debug!("Codegraph 未初始化，跳过 repo map 生成");
+            return;
+        }
+
+        let cg = match CodeGraph::open(root) {
+            Ok(cg) => cg,
+            Err(e) => {
+                debug!("打开 Codegraph 失败，跳过 repo map: {}", e);
+                return;
+            }
+        };
+
+        let files = match cg.get_files() {
+            Ok(files) if !files.is_empty() => files,
+            Ok(_) => {
+                debug!("Codegraph 无已索引文件，跳过 repo map");
+                return;
+            }
+            Err(e) => {
+                warn!("获取 Codegraph 文件列表失败: {}", e);
+                return;
+            }
+        };
+
+        let queries = cg.queries();
+        const MAX_SYMBOLS_PER_FILE: usize = 15;
+        const MAX_REPO_MAP_SIZE: usize = 4096;
+        // 顶级符号类型（排除局部变量、参数、字段等细节符号）
+        const TOP_LEVEL_KINDS: &[NodeKind] = &[
+            NodeKind::Function,
+            NodeKind::Method,
+            NodeKind::Class,
+            NodeKind::Struct,
+            NodeKind::Enum,
+            NodeKind::Interface,
+            NodeKind::Trait,
+            NodeKind::Module,
+            NodeKind::Constant,
+            NodeKind::TypeAlias,
+        ];
+
+        let mut repo_map = String::with_capacity(2048);
+        let mut total_symbols = 0usize;
+
+        for file in &files {
+            if repo_map.len() >= MAX_REPO_MAP_SIZE {
+                repo_map.push_str(&format!("\n... (已截断，共 {} 个文件)\n", files.len()));
+                break;
+            }
+
+            let nodes = match queries.get_nodes_by_file(&file.path) {
+                Ok(nodes) => nodes,
+                Err(_) => continue,
+            };
+
+            // 过滤顶级符号并按行号排序
+            let mut top_level: Vec<_> = nodes
+                .into_iter()
+                .filter(|n| TOP_LEVEL_KINDS.contains(&n.kind))
+                .collect();
+            top_level.sort_by_key(|n| n.start_line);
+
+            if top_level.is_empty() {
+                continue;
+            }
+
+            // 每文件最多 MAX_SYMBOLS_PER_FILE 个符号
+            let truncated = top_level.len() > MAX_SYMBOLS_PER_FILE;
+            let symbols: Vec<_> = top_level.into_iter().take(MAX_SYMBOLS_PER_FILE).collect();
+
+            repo_map.push_str(&format!("{}:\n", file.path));
+            for node in &symbols {
+                let kind_str = node.kind.as_str();
+                let sig = node.signature.as_deref().unwrap_or(&node.name);
+                // 截断过长的签名
+                let sig_display = if sig.len() > 80 {
+                    format!("{}...", &sig[..77])
+                } else {
+                    sig.to_string()
+                };
+                repo_map.push_str(&format!("  {} {} (line {})\n", kind_str, sig_display, node.start_line));
+                total_symbols += 1;
+            }
+            if truncated {
+                repo_map.push_str(&format!("  ... (另有 {} 个符号)\n", symbols.len()));
+            }
+            repo_map.push('\n');
+        }
+
+        if repo_map.is_empty() {
+            debug!("Codegraph 仓库符号地图为空（无顶级符号）");
+            return;
+        }
+
+        let summary = format!(
+            "--- 仓库符号地图 ({} 个文件, {} 个符号) ---\n{}",
+            files.len(),
+            total_symbols,
+            repo_map.trim_end()
+        );
+
+        self.context.builder_mut().set_repo_map_summary(summary);
+        info!(
+            "已注入 Codegraph 仓库符号地图: {} 个文件, {} 个符号, {} 字符",
+            files.len(),
+            total_symbols,
+            repo_map.len()
+        );
+    }
+
+    /// 从 codegraph 检索与用户查询相关的代码符号（D2: 自动 RAG）
+    ///
+    /// 对标 Cursor 的 codebase indexing 自动检索和 Continue.dev 的 codebase provider。
+    /// 从用户消息中提取搜索关键词（标识符、技术术语），用 codegraph 的 FTS5 全文搜索
+    /// 检索相关符号，返回格式化的符号列表让 LLM 知道项目中有哪些相关代码。
+    ///
+    /// 限制：
+    /// - 最多返回 10 个匹配符号
+    /// - 总大小限制 2KB
+    /// - codegraph 未初始化或无匹配时返回 None
+    fn search_codegraph_for_context(&self, user_message: &str) -> Option<String> {
+        use cncoder_codegraph::facade::{is_initialized, CodeGraph};
+        use cncoder_codegraph::types::SearchOptions;
+
+        let root = &self.project_root;
+        if !is_initialized(root) {
+            return None;
+        }
+
+        // 从用户消息中提取搜索关键词
+        let keywords = self.extract_search_keywords(user_message);
+        if keywords.is_empty() {
+            return None;
+        }
+
+        let cg = CodeGraph::open(root).ok()?;
+        let query = keywords.join(" ");
+
+        let options = SearchOptions {
+            limit: 10,
+            kinds: Vec::new(),
+            languages: Vec::new(),
+        };
+
+        let results = match cg.search(&query, &options) {
+            Ok(results) if !results.is_empty() => results,
+            Ok(_) => return None,
+            Err(e) => {
+                debug!("Codegraph 搜索失败: {}", e);
+                return None;
+            }
+        };
+
+        const MAX_CONTEXT_SIZE: usize = 2048;
+        let mut context = String::with_capacity(1024);
+        context.push_str("--- 相关代码符号（Codegraph 检索） ---\n");
+
+        for result in &results {
+            if context.len() >= MAX_CONTEXT_SIZE {
+                context.push_str("... (已截断)\n");
+                break;
+            }
+
+            let file = &result.node.file_path;
+            let name = &result.node.name;
+            let kind = result.node.kind.as_str();
+            let line = result.node.start_line;
+            let sig = result.node.signature.as_deref().unwrap_or(name);
+
+            // 截断过长签名
+            let sig_display = if sig.len() > 80 {
+                format!("{}...", &sig[..77])
+            } else {
+                sig.to_string()
+            };
+
+            context.push_str(&format!(
+                "{} {} ({}:{}) — {}\n",
+                kind, sig_display, file, line, name
+            ));
+        }
+
+        if context.lines().count() <= 1 {
+            return None;
+        }
+
+        Some(context.trim_end().to_string())
+    }
+
+    /// 从用户消息中提取搜索关键词
+    ///
+    /// 提取策略：
+    /// 1. CamelCase 标识符（如 `parseConfig`、`AgentLoop`）
+    /// 2. snake_case 标识符（如 `parse_config`、`agent_loop`）
+    /// 3. 技术关键词（如 `auth`、`config`、`error`、`test`）
+    /// 4. 过滤常见停用词和过短词
+    fn extract_search_keywords(&self, message: &str) -> Vec<String> {
+        let mut keywords = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        // 停用词和过短词过滤
+        const STOP_WORDS: &[&str] = &[
+            "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
+            "have", "has", "had", "do", "does", "did", "will", "would", "could",
+            "should", "may", "might", "must", "can", "this", "that", "these",
+            "those", "i", "you", "he", "she", "it", "we", "they", "what", "which",
+            "who", "when", "where", "why", "how", "all", "each", "every", "some",
+            "any", "none", "not", "no", "yes", "and", "or", "but", "if", "then",
+            "else", "of", "in", "on", "at", "to", "for", "with", "by", "from",
+            "about", "into", "through", "during", "before", "after", "above",
+            "below", "up", "down", "out", "off", "over", "under",
+        ];
+
+        for word in message.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            let word = word.trim_matches('_');
+            if word.len() < 3 {
+                continue;
+            }
+
+            let lower = word.to_lowercase();
+            if STOP_WORDS.contains(&lower.as_str()) {
+                continue;
+            }
+
+            // 去重
+            if seen.insert(lower.clone()) {
+                keywords.push(lower);
+            }
+
+            if keywords.len() >= 5 {
+                break;
+            }
+        }
+
+        keywords
     }
 
     /// 设置上下文记忆 Checkpoint 管理器
@@ -3957,6 +4216,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     tracing::warn!("持久记忆注入失败: {}", e);
                 }
             }
+        }
+
+        // D2: Codegraph 相关代码自动检索（对标 Cursor 的 codebase indexing 自动 RAG）
+        // 用 FTS5 全文搜索从用户消息中提取关键词，检索相关代码符号和文件
+        // 将检索结果作为系统上下文注入，让 LLM 知道项目中有哪些相关代码
+        if let Some(code_context) = self.search_codegraph_for_context(&user_message) {
+            info!("Codegraph 上下文注入: {}", code_context.lines().next().unwrap_or(""));
+            let code_msg = ChatMessage::system(&code_context);
+            self.messages.push(code_msg);
         }
 
         self.messages.push(user_msg);
@@ -6947,6 +7215,30 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     continue;
                 }
 
+                // D3: 高风险写操作前自动检查点（对标 Cline 的 shadow git checkpoint）
+                // 在文件写操作执行前，后台创建检查点，便于 /rewind 回滚
+                // 仅对文件写操作触发，限制频率避免检查点爆炸
+                if Self::is_file_write_tool(&tool_name) {
+                    if let Some(callback) = &self.checkpoint_callback {
+                        let affected_files = Self::extract_affected_files(&tool_name, &args, &self.project_root);
+                        if !affected_files.is_empty() {
+                            let manager = callback.manager();
+                            let description = format!("写操作前自动检查点: {}", tool_name);
+                            let conversation_json: Vec<serde_json::Value> = self.messages
+                                .iter()
+                                .map(|m| serde_json::to_value(m).unwrap_or(serde_json::Value::Null))
+                                .collect();
+                            let checkpoint_id = manager.create_checkpoint_background(
+                                crate::checkpoint::CheckpointTrigger::AutoBeforeWrite,
+                                description,
+                                affected_files,
+                                conversation_json,
+                            );
+                            debug!("写操作前自动检查点已创建: {} -> {}", tool_name, checkpoint_id);
+                        }
+                    }
+                }
+
                 // 拦截 task 工具调用，委托给 SubagentManager
                 let result = if tool_name == "task" {
                     self.execute_task_tool(&args).await
@@ -8476,6 +8768,126 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 未知工具：保守不重试
             _ => false,
         }
+    }
+
+    /// D3: 判断工具是否为文件写操作（需要自动检查点）
+    ///
+    /// 仅包含直接修改文件内容的工具，不含：
+    /// - `run_command`/`bash`：影响范围不可知，且已有 `CommandExecuted` 检查点触发机制
+    /// - `create_directory`：目录创建无文件内容，检查点意义不大
+    /// - `task`/`subagent`：子代理内部会通过 `SubagentStart` 触发器自行创建检查点
+    ///
+    /// 列表参考 `ToolExecutor::is_write_operation`，但收窄到"文件内容修改"语义。
+    fn is_file_write_tool(tool_name: &str) -> bool {
+        matches!(
+            tool_name,
+            "write_file"
+                | "create_file"
+                | "edit_file"
+                | "delete_file"
+                | "remove_file"
+                | "rename_file"
+                | "move_file"
+                | "copy_file"
+                | "hash_edit"
+                | "hashline_edit"
+                | "patch"
+                | "apply_patch"
+                | "insert_at_line"
+                | "replace_lines"
+                | "multi_edit"
+                | "syntax_aware_edit"
+        )
+    }
+
+    /// D3: 从工具参数中提取受影响的文件路径
+    ///
+    /// 返回相对于项目根目录的文件路径列表（使用正斜杠分隔）。
+    /// checkpoint 系统的 `validate_path_within_root` 拒绝绝对路径，因此必须规范化。
+    /// 对于无法确定具体文件的工具（如 `run_command`），返回空 Vec。
+    fn extract_affected_files(
+        tool_name: &str,
+        args: &serde_json::Value,
+        project_root: &std::path::Path,
+    ) -> Vec<String> {
+        let raw_files: Vec<String> = match tool_name {
+            // 单文件写操作：file_path 或 path 参数
+            "write_file" | "create_file" | "edit_file" | "delete_file" | "remove_file" => {
+                args.get("file_path")
+                    .or_else(|| args.get("path"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| vec![s.to_string()])
+                    .unwrap_or_default()
+            }
+            // 移动/复制/重命名：source + destination
+            "rename_file" | "move_file" | "copy_file" => {
+                let mut files = Vec::new();
+                if let Some(src) = args
+                    .get("source")
+                    .or_else(|| args.get("from"))
+                    .and_then(|v| v.as_str())
+                {
+                    files.push(src.to_string());
+                }
+                if let Some(dst) = args
+                    .get("destination")
+                    .or_else(|| args.get("to"))
+                    .and_then(|v| v.as_str())
+                {
+                    files.push(dst.to_string());
+                }
+                files
+            }
+            // hash_edit / hashline_edit：edits 数组，每个元素含 file_path
+            "hash_edit" | "hashline_edit" => args
+                .get("edits")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|op| {
+                            op.get("file_path").and_then(|v| v.as_str()).map(String::from)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            // apply_patch / patch：operations 数组，每个元素含 file_path
+            "apply_patch" | "patch" => args
+                .get("operations")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|op| {
+                            op.get("file_path").and_then(|v| v.as_str()).map(String::from)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            // 行级编辑：file 参数（部分工具也支持 file_path）
+            "insert_at_line" | "replace_lines" | "multi_edit" | "syntax_aware_edit" => args
+                .get("file")
+                .or_else(|| args.get("file_path"))
+                .and_then(|v| v.as_str())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+
+        // 规范化为相对 project_root 的路径（统一正斜杠分隔）
+        raw_files
+            .into_iter()
+            .filter_map(|p| {
+                let path = std::path::Path::new(&p);
+                if path.is_absolute() {
+                    // 绝对路径：剥离 project_root 前缀
+                    path.strip_prefix(project_root)
+                        .ok()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                } else {
+                    // 相对路径：统一分隔符
+                    Some(p.replace('\\', "/"))
+                }
+            })
+            .collect()
     }
 
     /// 判断工具是否为文件编辑工具

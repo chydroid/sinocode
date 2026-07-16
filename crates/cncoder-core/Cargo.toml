@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-core"
-version = "0.1.68"
+version = "0.1.69"
 edition = "2021"
 description = "CnCoder 核心引擎：Agent Loop 状态机、上下文管理、Prompt 构建、会话管理"
 authors = ["CnCoder Team"]
@@ -60,6 +60,7 @@ cncoder-models = { workspace = true }
 cncoder-tools = { workspace = true }
 cncoder-sandbox = { workspace = true }
 cncoder-plugins = { workspace = true }
+cncoder-codegraph = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

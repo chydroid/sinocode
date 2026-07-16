@@ -58,6 +58,8 @@ pub enum CheckpointTrigger {
     SubagentStart,
     /// 上下文压缩前
     PreCompaction,
+    /// D3: 写操作前自动检查点
+    AutoBeforeWrite,
 }
 
 /// 文件快照

@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.69] - 2026-07-16
+
+### 方案 D — 核心架构补全（2 高 + 1 高 + 1 中）
+
+深度调研主流 AI Coder（Claude Code、Cline、Cursor、Aider、Continue、MiMo-Code）与本项目差距，识别核心问题"有数据无集成"——codegraph、checkpoint、persistent_memory 等子系统已完整实现但 agent.rs 零引用。实施方案 D 补全 4 项核心集成。
+
+- **D1（高）: Codegraph repo map 自动注入系统提示词**（`crates/cncoder-core/Cargo.toml`、`crates/cncoder-core/src/agent.rs`）：CodeGraph 完整实现但 agent.rs 零引用，`PromptBuilder.repo_map_summary` 是死代码。新增 `cncoder-codegraph` 依赖，在 `set_project_root()` 末尾调用 `generate_and_inject_repo_map()`，打开 CodeGraph 遍历所有文件符号节点（Function/Method/Class/Struct/Enum/Interface/Trait/Module/Constant/TypeAlias），每文件最多 15 个符号、总大小限制 4KB，格式化为 `file_path:\n  kind signature (line N)` 注入 `PromptBuilder.repo_map_summary`，系统提示词自动包含项目符号地图，模型获得项目结构感知能力（对标 Cursor 的 codebase indexing、Claude Code 的 repo map）。
+- **D2（高）: Codegraph 用户查询相关代码自动检索**（`crates/cncoder-core/src/agent.rs`）：用户提问时无相关代码上下文注入，模型靠通配符 grep 盲目搜索。新增 `search_codegraph_for_context()` 方法，从用户消息提取关键词（`extract_search_keywords()` 按非字母数字分割，过滤停用词和 <3 字符词，最多 5 个），调用 CodeGraph FTS5 全文检索，最多 10 个结果、2KB 大小限制，格式化为系统消息注入对话历史（在持久记忆注入后、用户消息前），模型获得 RAG 式代码检索能力（对标 Cursor 的代码语义检索、Continue 的 RAG）。
+- **D3（高）: 高风险写操作前自动检查点**（`crates/cncoder-core/src/checkpoint.rs`、`crates/cncoder-core/src/agent.rs`）：checkpoint 系统已完整实现但仅在文件编辑工具的 post_edit 钩子中被动触发，高风险写操作前无主动检查点，/rewind 无法回滚到"写操作前"状态。`CheckpointTrigger` 枚举新增 `AutoBeforeWrite` 变体。在 agent.rs 工具执行前拦截：新增 `is_file_write_tool()` 判断 16 种文件写操作工具（write_file/edit_file/delete_file/move_file/copy_file/hash_edit/patch/apply_patch/insert_at_line/replace_lines/multi_edit/syntax_aware_edit 等，不含 run_command/task），新增 `extract_affected_files()` 从工具参数提取受影响文件路径（支持 file_path/path/file/source/destination/from/to/edits/operations 多种参数格式），路径规范化为相对 project_root 的正斜杠分隔格式。通过 `create_checkpoint_background()` 后台异步创建检查点不阻塞推理循环（对标 Cline 的 shadow git checkpoint、Claude Code 的自动 checkpoint）。
+- **D4（中）: 测试驱动修复循环 /test 命令**（`crates/cncoder-core/src/slash_commands.rs`、`crates/cncoder-cli/src/main.rs`、`crates/cncoder-cli/src/completer.rs`）：无"运行测试→失败→修复→重试"的自动化循环，用户需手动跑测试、复制失败信息、手动修复。新增 `SlashCommand::Test` 枚举变体（独立于 `Tests` 生成测试命令），`/test` 别名从 `Tests` 重新映射到 `Test`，新增 `build_test_prompt()` 生成修复循环提示词（支持 `/test [max_iterations]` 参数，默认 3 轮，范围 1-10）。CLI 新增 `execute_test_fix()` 方法：调用 `post_edit::run_tests()` 运行测试 → 失败则用 `format_feedback()` 构造反馈 → 通过 `process_user_message()` 注入 agent 触发完整工具调用循环修复 → 重新运行测试验证，循环直到通过或达到最大轮数。新增 `/test` `/testfix` 命令分发和补全器条目。`list_commands_with_category()` 归类为 workflow。测试断言从 27 更新为 28，新增 6 个测试覆盖解析、别名、prompt 构建、迭代次数解析（对标 Claude Code 的 /test 命令、Aider 的测试驱动修复）。
+
 ## [0.1.68] - 2026-07-16
 
 ### MiMo 兼容性提升方案 C（3 项：1 高 + 2 中）

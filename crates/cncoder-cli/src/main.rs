@@ -1732,6 +1732,77 @@ impl ReplSession {
         Ok(())
     }
 
+    /// D4: 测试驱动修复循环
+    ///
+    /// 对标 Claude Code 的 /test 命令。运行项目测试，若失败则将失败信息
+    /// 注入 agent 上下文触发自动修复，循环直到测试通过或达到最大迭代次数。
+    ///
+    /// # 参数
+    /// - `args`: 最大迭代次数（默认 3，范围 1-10）
+    async fn execute_test_fix(&mut self, args: &str) -> anyhow::Result<()> {
+        let max_iterations = if args.trim().is_empty() {
+            3
+        } else {
+            args.trim().parse::<usize>().unwrap_or(3).clamp(1, 10)
+        };
+
+        println!("\n🧪 开始测试驱动修复循环（最多 {} 轮）", max_iterations);
+        println!("   项目目录: {}", self.project_dir.display());
+
+        // 首次运行测试
+        let mut result = cncoder_core::post_edit::run_tests(&self.project_dir).await;
+
+        if result.passed {
+            println!("✓ 所有测试通过，无需修复");
+            return Ok(());
+        }
+
+        println!("❌ 测试失败，开始修复循环...");
+
+        for iteration in 1..=max_iterations {
+            println!("\n─── 第 {}/{} 轮修复 ───", iteration, max_iterations);
+
+            // 构造修复 prompt：包含测试失败信息
+            let feedback = cncoder_core::post_edit::format_feedback(&[result.clone()])
+                .unwrap_or_else(|| "测试失败，但无法获取详细失败信息".to_string());
+            let prompt = format!(
+                "测试驱动修复循环（第 {}/{} 轮）\n\n\
+                以下是测试失败信息，请分析失败原因并修复代码：\n\n{}\n\n\
+                要求：\n\
+                1. 定位失败的测试和对应的源代码\n\
+                2. 分析失败根因（不要只修复症状）\n\
+                3. 使用 edit_file 等工具修复\n\
+                4. 修复后不要重新运行测试（外部循环会自动运行）",
+                iteration, max_iterations, feedback
+            );
+
+            // 调用 agent 修复（经 AgentLoop 完整工具调用循环）
+            println!("🤖 调用 Agent 修复...");
+            if let Err(e) = self.process_user_message(&prompt).await {
+                println!("[错误] Agent 修复失败: {}", e);
+                return Err(e);
+            }
+
+            // 重新运行测试
+            println!("🧪 重新运行测试...");
+            result = cncoder_core::post_edit::run_tests(&self.project_dir).await;
+
+            if result.passed {
+                println!("\n✓ 所有测试通过！修复成功（第 {} 轮）", iteration);
+                return Ok(());
+            }
+
+            println!("❌ 第 {} 轮修复后测试仍未通过", iteration);
+        }
+
+        println!("\n⚠️ 达到最大迭代次数 {}，测试仍未通过", max_iterations);
+        let remaining = cncoder_core::post_edit::format_feedback(&[result])
+            .unwrap_or_else(|| "（无法获取详细失败信息）".to_string());
+        println!("   剩余失败信息：\n{}", remaining);
+
+        Ok(())
+    }
+
     /// 构建审查提示词
     fn build_review_prompt(&self, dimension: &ReviewDimension, file_paths: &Option<Vec<String>>) -> String {
         let files_desc = match file_paths {
@@ -2337,6 +2408,7 @@ impl ReplSession {
                     cncoder_core::checkpoint::CheckpointTrigger::Manual => "手动创建",
                     cncoder_core::checkpoint::CheckpointTrigger::SubagentStart => "子代理开始",
                     cncoder_core::checkpoint::CheckpointTrigger::PreCompaction => "压缩前",
+                    cncoder_core::checkpoint::CheckpointTrigger::AutoBeforeWrite => "写操作前",
                 };
                 let time_str = cp.created_at.format("%m-%d %H:%M:%S").to_string();
                 println!("{:<4} {:<36} {:<20} {:<15} {}", i + 1, cp.id, time_str, trigger_str, cp.description);
@@ -3802,6 +3874,12 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 Err(e) => {
                     println!("[错误] 重做失败: {}", e);
                 }
+            }
+        }
+        "/test" | "/testfix" => {
+            // D4: 测试驱动修复循环（运行测试→失败→修复→重试）
+            if let Err(e) = session.execute_test_fix(args).await {
+                println!("[错误] 测试修复循环失败: {}", e);
             }
         }
         "/checkpoints" => {

@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.68`
+🟡 **Alpha** | 版本 `0.1.69`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮实施 MiMo 兼容性提升方案 C（3 项）：（1）**redo 栈**——`/undo` + `/redo` 完整撤销重做，新写操作清空 redo 栈；（2）**few-shot 工具示例升级为 message-based**——真实 ChatMessage 对替代纯文本 JSON，模型通过 in-context learning 学习正确工具调用格式；（3）**`/rewind` `/undo` `/redo` 纳入 SlashCommand 枚举**——GUI/TUI 补全下拉自动可见。详见 [CHANGELOG.md](CHANGELOG.md)。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮实施核心架构补全方案 D（4 项）：（1）**Codegraph repo map 自动注入**——项目符号地图注入系统提示词，模型获得项目结构感知；（2）**Codegraph 用户查询相关代码自动检索**——FTS5 全文检索用户问题相关代码，RAG 式上下文注入；（3）**高风险写操作前自动检查点**——16 种文件写操作工具执行前后台创建检查点，/rewind 可回滚到"写操作前"状态；（4）**测试驱动修复循环 /test 命令**——运行测试→失败→自动修复→重试，对标 Claude Code /test。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 主要特性
 
