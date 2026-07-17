@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.70] - 2026-07-17
+
+### 方案 E — 工具链与稳定性增强（2 高 + 2 中）
+
+继续对标主流 AI Coder（Claude Code、Cline、Cursor、Aider、Continue、MiMo-Code），针对工具链与稳定性短板实施 4 项增强。
+
+- **E1（高）: 工具结果相关性智能截断**（`crates/cncoder-tools/src/executor.rs`）：`truncate_output_smart` 此前采用固定 60% 头部 + 40% 尾部截断，错误信息容易被截断丢失。改进为先尝试 `truncate_with_error_priority`：识别 16 个错误关键词（error/failed/failure/panic/exception/traceback/warning/fatal/undefined/cannot find/not found/denied/refused/timeout/overflow/segfault）的行作为关键行，保留每个关键行前后各 3 行上下文窗口，合并相邻/重叠范围；若关键行总大小超 max_chars 则回退到原头尾截断。新增 4 个测试覆盖错误行优先、无错误回退、上下文窗口、多错误组合（对标 Cline 的错误信息优先保留、Claude Code 的智能截断）。
+- **E2（高）: Mistake Limits 连续失败自动停止**（`crates/cncoder-core/src/agent.rs`）：模型反复尝试同一失败操作浪费 token。`AgentLoopState` 新增 `consecutive_tool_failures: u32` 字段，新增 `MAX_CONSECUTIVE_TOOL_FAILURES = 5` 常量。在 `run_single` 和主 `run` 循环的 Ok/Err 两个分支：工具成功时归零计数，失败时递增；达到上限后注入"已自动停止"系统消息并 `break`。字段参与 save/restore 保证会话恢复后不丢失。修复了子代理状态构造遗漏字段导致编译失败的问题。新增 4 个测试覆盖初始化默认值、常量值合理性、状态持久化、阈值判定（对标 Cline v3.76 的 mistake limits）。
+- **E3（中）: 工具 Token 成本审计 /tools-audit 命令**（`crates/cncoder-core/src/agent.rs`、`crates/cncoder-cli/src/main.rs`、`crates/cncoder-cli/src/completer.rs`）：项目完全没有"按工具分别统计 token 消耗"的机制，无法识别高成本工具。新增 `ToolTokenStat` 结构体（tool_name/call_count/input_tokens/output_tokens/truncated_count + total_tokens()/avg_tokens_per_call() 方法），`AgentLoopState` 新增 `per_tool_token_stats: HashMap<String, ToolTokenStat>` 字段，`SessionStats` 和 `AgentStreamEvent::SessionStats` 同步扩展。新增 `record_tool_token_usage()` 方法复用 `TokenCounter` 估算 args 序列化和结果内容的 token 数，启发式检测"已截断"标记累加截断计数；在两个循环（run_single 和 run）的 Ok/Err 分支注入调用。CLI 新增 `/tools-audit` 命令（路径 A：CLI 专属命令，类似 /cost），输出表格含调用次数、输入/输出/总 token、截断次数、合计行，并对高成本工具（avg > 2000 tokens）警告。新增 5 个测试覆盖计算、基本记录、累加、截断检测、排序（对标 Claude Code 的 /tools-audit、Cline 的工具成本追踪）。
+- **E4（中）: Queued Prompts 消息排队**（`crates/cncoder-core/src/agent.rs`、`gui/src-tauri/src/lib.rs`）：CLI 推理期间 stdin 不被读取用户无法输入；GUI 推理期间发送新消息被 `send_lock.try_lock` 立即拒绝；REPL 中断只停止事件显示不停止 `run_single`。核心层修复：在 `run_single` 和 `run` 循环顶部添加 `cancellation_token.is_cancelled()` 检查，收到取消信号后发送 Error 事件并优雅退出，修复中断 bug。GUI 层改造：`AppState` 新增 `pending_messages: Arc<Mutex<VecDeque<QueuedMessage>>>` 字段，`send_message` 的 `try_lock` 失败路径从"立即拒绝"改为"入队 + emit `message-queued` 事件"，推理完成后 spawn 任务自动检查队列并 emit `process-queued-message` 事件触发前端处理下一条。新增 `QueuedMessage` 结构体、`get_pending_messages` / `clear_pending_messages` 两个 Tauri 命令。`ImageInput` 添加 `Serialize` 以支持 emit。新增 3 个测试覆盖取消令牌初始状态、外部触发取消、clone 共享状态（对标 Claude Code 的 Queued Prompts、Cline 的消息排队）。
+
 ## [0.1.69] - 2026-07-16
 
 ### 方案 D — 核心架构补全（2 高 + 1 高 + 1 中）

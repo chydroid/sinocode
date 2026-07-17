@@ -9,7 +9,7 @@
 // =============================================================================
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
@@ -72,12 +72,26 @@ pub struct ChatMessageData {
 }
 
 /// 图像输入（前端粘贴的图像，Base64 编码）
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ImageInput {
     /// MIME 类型，如 "image/png"、"image/jpeg"
     pub media_type: String,
     /// Base64 编码的图像数据（不含 data: 前缀）
     pub data: String,
+}
+
+/// E4: 排队的待处理消息
+///
+/// 当用户在 Agent 推理期间发送新消息时，消息会被入队，
+/// 推理完成后自动处理队列中的下一条消息。
+#[derive(Debug, Clone)]
+pub struct QueuedMessage {
+    /// 消息文本
+    pub message: String,
+    /// 附带图像（可选）
+    pub images: Option<Vec<ImageInput>>,
+    /// 指定模型（可选）
+    pub model: Option<String>,
 }
 
 /// 工具调用数据（前端格式）
@@ -482,6 +496,8 @@ pub struct AppState {
     pub(crate) skill_search_cache: SkillSearchCache,
     /// 发送消息锁（防止并发 send_message 导致竞态条件）
     pub send_lock: Arc<tokio::sync::Mutex<()>>,
+    /// E4: 待处理消息队列（FIFO）— 推理期间用户发送的消息会被排队，推理完成后自动处理
+    pub pending_messages: Arc<tokio::sync::Mutex<VecDeque<QueuedMessage>>>,
     /// 检查点回调（跨会话共享，用于 DiffViewer 和回滚）
     pub checkpoint_callback: Arc<RwLock<Option<Arc<cncoder_core::checkpoint::CheckpointCallbackWrapper>>>>,
     /// 项目根目录（用于检查点管理器初始化）
@@ -622,6 +638,7 @@ impl AppState {
             subagent_manager: Arc::new(RwLock::new(subagent_manager)),
             skill_search_cache: Arc::new(RwLock::new(HashMap::new())),
             send_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending_messages: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
             checkpoint_callback: Arc::new(RwLock::new(None)),
             project_root: Arc::new(RwLock::new(".".to_string())),
             // 借鉴 MiMo-Code 的新增模块
@@ -928,8 +945,26 @@ async fn send_message(
 ) -> Result<String, String> {
     // 获取发送锁，防止并发 send_message 导致竞态条件
     // （两个请求同时进入 setup 阶段会导致两个 Agent 并发运行）
-    let _send_guard = state.send_lock.try_lock()
-        .map_err(|_| "正在处理上一个请求，请稍候".to_string())?;
+    // E4: Queued Prompts — 推理期间发送的新消息入队等待，推理完成后自动处理
+    let _send_guard = match state.send_lock.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            // 推理进行中，将消息入队
+            let mut queue = state.pending_messages.lock().await;
+            let queue_position = queue.len() + 1;
+            queue.push_back(QueuedMessage {
+                message: message.clone(),
+                images: images.clone(),
+                model: model.clone(),
+            });
+            tracing::info!("推理中，消息已入队（位置 {}）：{}", queue_position, message);
+            let _ = app_handle.emit("message-queued", serde_json::json!({
+                "message": message,
+                "queue_position": queue_position
+            }));
+            return Ok(format!("queued:{}", queue_position));
+        }
+    };
 
     // 如果有正在运行的 Agent，先取消
     {
@@ -1332,6 +1367,10 @@ async fn send_message(
         prompt
     };
 
+    // E4: clone pending_messages 供 spawn 任务完成后检查队列
+    let pending_messages_clone = state.pending_messages.clone();
+    let app_handle_for_queue = app_handle.clone();
+
     let handle = tokio::spawn(async move {
         let session_id = session_id_clone.clone();
 
@@ -1582,7 +1621,7 @@ async fn send_message(
                                                 "trigger_count": trigger_count,
                                             }),
                                         },
-                                        AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count } => AgentEventData {
+                                        AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count } => AgentEventData {
                                             session_id: session_id.clone(),
                                             event_type: "session_stats".to_string(),
                                             data: serde_json::json!({
@@ -1634,7 +1673,7 @@ async fn send_message(
                                                 event_type: "error".to_string(),
                                                 data: serde_json::json!({ "message": msg }),
                                             },
-                                            AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count } => AgentEventData {
+                                            AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count } => AgentEventData {
                                                 session_id: session_id.clone(),
                                                 event_type: "session_stats".to_string(),
                                                 data: serde_json::json!({
@@ -1776,6 +1815,28 @@ async fn send_message(
         }
 
         // Agent 句柄由下一次 send_message 或 stop_inference 清理
+
+        // E4: Queued Prompts — 推理完成后检查队列，自动处理下一条排队消息
+        {
+            let mut queue = pending_messages_clone.lock().await;
+            if let Some(next_msg) = queue.pop_front() {
+                let remaining = queue.len();
+                drop(queue); // 释放队列锁
+                tracing::info!(
+                    "推理完成，自动处理队列中的下一条消息（剩余 {} 条）：{}",
+                    remaining, next_msg.message
+                );
+                let _ = app_handle_for_queue.emit(
+                    "process-queued-message",
+                    serde_json::json!({
+                        "message": next_msg.message,
+                        "images": next_msg.images,
+                        "model": next_msg.model,
+                        "queue_remaining": remaining
+                    }),
+                );
+            }
+        }
     });
 
     // 保存 Agent 句柄
@@ -1785,6 +1846,35 @@ async fn send_message(
     }
 
     Ok(session_id)
+}
+
+/// E4: 获取待处理消息队列
+#[tauri::command]
+async fn get_pending_messages(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let queue = state.pending_messages.lock().await;
+    Ok(queue
+        .iter()
+        .map(|msg| {
+            serde_json::json!({
+                "message": msg.message,
+                "has_images": msg.images.is_some(),
+                "model": msg.model,
+            })
+        })
+        .collect())
+}
+
+/// E4: 清空待处理消息队列
+#[tauri::command]
+async fn clear_pending_messages(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    let mut queue = state.pending_messages.lock().await;
+    let count = queue.len();
+    queue.clear();
+    Ok(count)
 }
 
 /// 获取对话历史
@@ -4515,7 +4605,7 @@ async fn get_session(
                     AgentStreamEvent::RuleTriggered { rule_name, matched_text, reminder, trigger_count } => {
                         serde_json::json!({ "type": "rule_triggered", "content": format!("规则 '{}' 触发（第{}次）: {}", rule_name, trigger_count, reminder), "rule_name": rule_name, "matched_text": matched_text })
                     }
-                    AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count } => {
+                    AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count } => {
                         serde_json::json!({ "type": "session_stats", "content": format!("📊 {}入/{}出 tokens, ${:.4}, {} 工具, {} 轮", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count) })
                     }
                     AgentStreamEvent::InferenceStart { model_name, iteration } => {
@@ -6979,6 +7069,9 @@ pub fn run() {
             get_messages,
             stop_inference,
             health_check,
+            // E4: Queued Prompts 消息队列管理
+            get_pending_messages,
+            clear_pending_messages,
             // 聊天（兼容旧接口）
             chat,
             inline_completion,

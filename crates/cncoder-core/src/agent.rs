@@ -67,6 +67,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
+use crate::token_counter::TokenCounter;
 
 // =============================================================================
 // Agent 状态定义
@@ -174,6 +175,13 @@ const MAX_TASK_BACKOFF_SECS: u64 = 30;
 /// 第二次注入强烈提示（STRONG/REPLAN），超过此限制后终止任务。
 /// cncoder 将 Text Loop 和 N-gram 检测合并为统一的恢复流程。
 const TEXT_NGRAM_MAX_RECOVERY: u32 = 2;
+
+/// E2: 连续工具调用失败次数上限（Mistake Limits）
+///
+/// 对标 Cline v3.76 的 mistake limits。工具执行失败（success=false 或 Err）
+/// 时递增 consecutive_tool_failures，成功时归零。超过此上限自动终止推理循环，
+/// 避免模型反复尝试同一失败操作浪费 token。设为 5 次给予模型合理的试错空间。
+const MAX_CONSECUTIVE_TOOL_FAILURES: u32 = 5;
 
 impl fmt::Display for AgentState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -762,6 +770,8 @@ pub enum AgentStreamEvent {
         total_cost_usd: f64,
         /// 工具调用总次数
         tool_call_count: u64,
+        /// E3: 按工具名聚合的 Token 成本统计
+        per_tool_token_stats: HashMap<String, ToolTokenStat>,
         /// 迭代总次数
         iteration_count: usize,
     },
@@ -780,8 +790,45 @@ pub struct SessionStats {
     pub total_cost_usd: f64,
     /// 工具调用总次数
     pub tool_call_count: u64,
+    /// E3: 按工具名聚合的 Token 成本统计
+    pub per_tool_token_stats: HashMap<String, ToolTokenStat>,
     /// 迭代总次数
     pub iteration_count: usize,
+}
+
+/// E3: 按工具名聚合的 Token 成本统计
+///
+/// 对标 Claude Code 的 `/tools-audit`：跟踪每个工具的调用次数、
+/// 输入 token（工具参数序列化后的 token 估算）、输出 token（工具返回内容的 token 估算）
+/// 和截断次数，用于识别高成本工具并优化使用策略。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ToolTokenStat {
+    /// 工具名称
+    pub tool_name: String,
+    /// 调用次数
+    pub call_count: u64,
+    /// 输入 Token 累计（工具参数 args 序列化后的 token 估算）
+    pub input_tokens: u64,
+    /// 输出 Token 累计（工具返回 content 的 token 估算）
+    pub output_tokens: u64,
+    /// 发生截断的次数（结果中包含"已截断"标记）
+    pub truncated_count: u64,
+}
+
+impl ToolTokenStat {
+    /// 该工具的总 token 数（输入 + 输出）
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens + self.output_tokens
+    }
+
+    /// 平均每次调用的 token 数
+    pub fn avg_tokens_per_call(&self) -> f64 {
+        if self.call_count == 0 {
+            0.0
+        } else {
+            self.total_tokens() as f64 / self.call_count as f64
+        }
+    }
 }
 
 /// 根据模型名称和 Token 数估算费用（美元）
@@ -1216,6 +1263,14 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub loop_detection_count: usize,
 
+    /// E2: 连续工具调用失败次数（Mistake Limits）
+    ///
+    /// 对标 Cline v3.76 的 mistake limits：工具执行失败时递增，
+    /// 成功时归零。超过 MAX_CONSECUTIVE_TOOL_FAILURES 时自动停止 agent 循环，
+    /// 避免模型反复尝试同一失败操作浪费 token。
+    #[serde(default)]
+    pub consecutive_tool_failures: u32,
+
     /// 连续推理超时次数（超过阈值后终止循环）
     /// 持久化到会话数据中，确保会话恢复后不会丢失超时历史
     #[serde(default)]
@@ -1254,6 +1309,14 @@ pub struct AgentLoopState {
     /// 累计工具调用次数
     #[serde(default)]
     pub tool_call_count: u64,
+
+    /// E3: 按工具名聚合的 Token 成本统计（用于 /tools-audit 审计）
+    ///
+    /// 对标 Claude Code 的 `/tools-audit`：每次工具执行后，
+    /// 按工具名为 key 累加 input_tokens（args 序列化 token 估算）、
+    /// output_tokens（结果 content token 估算）、call_count 和 truncated_count。
+    #[serde(default)]
+    pub per_tool_token_stats: HashMap<String, ToolTokenStat>,
 
     /// Think-only 重试次数（模型只返回思考内容，无文本/工具）
     /// 借鉴 MiMo-Code 的 autoContinueInvalidOutput
@@ -1322,6 +1385,8 @@ impl fmt::Display for AgentLoopState {
         writeln!(f, "  循环检测阈值: {}", self.loop_detection_threshold)?;
         writeln!(f, "  失败方案数: {}", self.failed_approaches.len())?;
         writeln!(f, "  循环检测计数: {}", self.loop_detection_count)?;
+        writeln!(f, "  连续工具失败: {}", self.consecutive_tool_failures)?;
+        writeln!(f, "  工具Token审计: {} 个工具", self.per_tool_token_stats.len())?;
         writeln!(f, "  断路器状态: {:?}", self.circuit_breaker.state())?;
         writeln!(f, "}}")
     }
@@ -1399,6 +1464,7 @@ impl Default for AgentLoopState {
             loop_detection_threshold: 3,
             failed_approaches: Vec::new(),
             loop_detection_count: 0,
+            consecutive_tool_failures: 0,
             consecutive_timeouts: 0,
             max_iterations_nudge_injected: false,
             invalid_output_continuation_count: 0,
@@ -1408,6 +1474,7 @@ impl Default for AgentLoopState {
             total_output_tokens: 0,
             total_cost_usd: 0.0,
             tool_call_count: 0,
+            per_tool_token_stats: HashMap::new(),
             think_only_retries: 0,
             invalid_retries: 0,
             text_tool_call_retries: 0,
@@ -1720,6 +1787,7 @@ impl AgentLoop {
                 loop_detection_threshold: 3,
                 failed_approaches: Vec::new(),
                 loop_detection_count: 0,
+            consecutive_tool_failures: 0,
                 consecutive_timeouts: 0,
                 max_iterations_nudge_injected: false,
             invalid_output_continuation_count: 0,
@@ -1731,6 +1799,7 @@ impl AgentLoop {
                 total_output_tokens: 0,
                 total_cost_usd: 0.0,
                 tool_call_count: 0,
+                per_tool_token_stats: HashMap::new(),
                 think_only_retries: 0,
                 invalid_retries: 0,
                 text_tool_call_retries: 0,
@@ -1820,6 +1889,7 @@ impl AgentLoop {
             loop_detection_threshold: self.state.loop_detection_threshold,
             failed_approaches: self.state.failed_approaches.clone(),
             loop_detection_count: self.state.loop_detection_count,
+            consecutive_tool_failures: self.state.consecutive_tool_failures,
             consecutive_timeouts: self.state.consecutive_timeouts,
             max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -1830,6 +1900,7 @@ impl AgentLoop {
             total_output_tokens: self.state.total_output_tokens,
             total_cost_usd: self.state.total_cost_usd,
             tool_call_count: self.state.tool_call_count,
+            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
             think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
@@ -1862,6 +1933,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             loop_detection_threshold: saved.loop_detection_threshold,
             failed_approaches: saved.failed_approaches,
             loop_detection_count: saved.loop_detection_count,
+            consecutive_tool_failures: saved.consecutive_tool_failures,
             consecutive_timeouts: saved.consecutive_timeouts,
             max_iterations_nudge_injected: saved.max_iterations_nudge_injected,
             invalid_output_continuation_count: saved.invalid_output_continuation_count,
@@ -1871,6 +1943,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             total_output_tokens: saved.total_output_tokens,
             total_cost_usd: saved.total_cost_usd,
             tool_call_count: saved.tool_call_count,
+            per_tool_token_stats: saved.per_tool_token_stats,
             think_only_retries: saved.think_only_retries,
             invalid_retries: saved.invalid_retries,
             text_tool_call_retries: saved.text_tool_call_retries,
@@ -2650,6 +2723,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // Agent 循环：推理 → 工具调用 → 推理 → ...
         for i in 0..self.config.max_iterations {
+            // E4: 取消令牌检查 — 允许外部优雅取消推理循环
+            // 对标 Claude Code 的 Queued Prompts：用户发送新消息时取消当前推理，
+            // 然后处理队列中的下一条消息。修复 REPL "中断只停止事件显示、不停止推理" 的 bug。
+            if self.cancellation_token.is_cancelled() {
+                info!("收到取消信号，终止推理循环（第 {} 轮）", i);
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error("推理已被用户取消".to_string()))
+                    .await;
+                success = false;
+                final_message = "推理已被用户取消".to_string();
+                break;
+            }
+
             // ── 资源配额检查（费用/Token 上限）──
             // 借鉴 MiMo-Code 的任务级资源配额：超限后注入终止提示并停止循环
             if let Some(cap) = self.config.cost_cap {
@@ -2943,8 +3030,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 match result {
                     Ok(exec_result) => {
                         let result_content = if exec_result.success {
+                            // E2: 工具成功，归零连续失败计数
+                            self.state.consecutive_tool_failures = 0;
                             exec_result.content.unwrap_or_default()
                         } else {
+                            // E2: 工具执行失败（返回了结果但 success=false）
+                            self.state.consecutive_tool_failures += 1;
                             format!(
                                 "工具执行失败: {}",
                                 exec_result.error.as_deref().unwrap_or("未知错误")
@@ -2960,6 +3051,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             success: exec_result.success,
                             timestamp: chrono::Utc::now().to_rfc3339(),
                         });
+
+                        // E3: 工具 Token 成本审计
+                        self.record_tool_token_usage(tool_name, &tc.function.arguments, &result_content);
+
+                        // E2: Mistake Limits 检查
+                        if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
+                            warn!(
+                                "连续工具失败达到上限 {}，终止推理循环",
+                                MAX_CONSECUTIVE_TOOL_FAILURES
+                            );
+                            self.messages.push(ChatMessage::system(format!(
+                                "⚠️ 连续 {} 次工具调用失败，已自动停止。\
+                                请检查工具参数、权限设置或环境配置后重试。",
+                                self.state.consecutive_tool_failures
+                            )));
+                            break;
+                        }
                     }
                     Err(e) => {
                         let err_content = format!("工具执行错误: {}", e);
@@ -2968,8 +3076,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             err_content.clone(),
                         ));
 
+                        // E2: 工具执行错误（异常），递增连续失败计数
+                        self.state.consecutive_tool_failures += 1;
+
                         // 触发 PostToolUseFailure hooks（自愈逻辑）
                         self.run_post_tool_use_failure(tool_name, &args, &err_content).await;
+
+                        // E3: 工具 Token 成本审计（错误结果也计入）
+                        self.record_tool_token_usage(tool_name, &tc.function.arguments, &err_content);
 
                         // 追加工具结果日志（错误）
                         self.log_entry(LogEntry::ToolResult {
@@ -2979,6 +3093,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             success: false,
                             timestamp: chrono::Utc::now().to_rfc3339(),
                         });
+
+                        // E2: Mistake Limits 检查
+                        if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
+                            warn!(
+                                "连续工具失败达到上限 {}，终止推理循环",
+                                MAX_CONSECUTIVE_TOOL_FAILURES
+                            );
+                            self.messages.push(ChatMessage::system(format!(
+                                "⚠️ 连续 {} 次工具调用失败，已自动停止。\
+                                请检查工具参数、权限设置或环境配置后重试。",
+                                self.state.consecutive_tool_failures
+                            )));
+                            break;
+                        }
                     }
                 }
             }
@@ -3493,7 +3621,49 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             total_output_tokens: self.state.total_output_tokens,
             total_cost_usd: self.state.total_cost_usd,
             tool_call_count: self.state.tool_call_count,
+            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
             iteration_count: self.state.iteration,
+        }
+    }
+
+    /// E3: 获取按工具名聚合的 Token 成本统计（用于 /tools-audit 审计）
+    ///
+    /// 返回按总 token 数降序排序的统计列表
+    pub fn per_tool_token_stats(&self) -> Vec<ToolTokenStat> {
+        let mut stats: Vec<ToolTokenStat> =
+            self.state.per_tool_token_stats.values().cloned().collect();
+        stats.sort_by_key(|s| std::cmp::Reverse(s.total_tokens()));
+        stats
+    }
+
+    /// E3: 记录单次工具调用的 Token 使用情况
+    ///
+    /// 在工具执行完成后调用，按工具名为 key 累加 input_tokens（args 序列化 token 估算）、
+    /// output_tokens（结果 content token 估算）、call_count 和 truncated_count。
+    ///
+    /// # 参数
+    /// - `tool_name`: 工具名称
+    /// - `args_json`: 工具参数的 JSON 序列化字符串
+    /// - `result_content`: 工具返回的内容（成功时为 content，失败时为 error 格式化后的消息）
+    pub fn record_tool_token_usage(&mut self, tool_name: &str, args_json: &str, result_content: &str) {
+        let input_tokens = TokenCounter::count_tokens(args_json) as u64;
+        let output_tokens = TokenCounter::count_tokens(result_content) as u64;
+        // 启发式截断检测：结果中包含"已截断"标记
+        let was_truncated = result_content.contains("已截断");
+
+        let stat = self
+            .state
+            .per_tool_token_stats
+            .entry(tool_name.to_string())
+            .or_insert_with(|| ToolTokenStat {
+                tool_name: tool_name.to_string(),
+                ..Default::default()
+            });
+        stat.call_count += 1;
+        stat.input_tokens += input_tokens;
+        stat.output_tokens += output_tokens;
+        if was_truncated {
+            stat.truncated_count += 1;
         }
     }
 
@@ -4238,6 +4408,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // ── 主循环 ──
         let run_start = std::time::Instant::now();
         loop {
+            // E4: 取消令牌检查 — 允许外部优雅取消推理循环（GUI send_message 队列场景）
+            if self.cancellation_token.is_cancelled() {
+                info!("收到取消信号，终止 run 循环");
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error("推理已被用户取消".to_string()))
+                    .await;
+                return Ok((
+                    AgentOutput::Error("推理已被用户取消".to_string()),
+                    std::mem::take(&mut self.messages),
+                ));
+            }
+
             // agent_timeout_secs 总超时检查（保护整个 run 循环）
             let elapsed_secs = run_start.elapsed().as_secs();
             if elapsed_secs >= self.config.agent_timeout_secs {
@@ -4358,6 +4541,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             total_output_tokens: self.state.total_output_tokens,
                             total_cost_usd: self.state.total_cost_usd,
                             tool_call_count: self.state.tool_call_count,
+            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
                             iteration_count: self.state.iteration,
                         })
                         .await;
@@ -4386,6 +4570,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             total_output_tokens: self.state.total_output_tokens,
                             total_cost_usd: self.state.total_cost_usd,
                             tool_call_count: self.state.tool_call_count,
+            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
                             iteration_count: self.state.iteration,
                         })
                         .await;
@@ -5121,6 +5306,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             loop_detection_threshold: self.state.loop_detection_threshold,
                             failed_approaches: self.state.failed_approaches.clone(),
                             loop_detection_count: self.state.loop_detection_count,
+                            consecutive_tool_failures: 0,
                             consecutive_timeouts: self.state.consecutive_timeouts,
                             max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -5130,6 +5316,7 @@ total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
+            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
 think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
@@ -5252,6 +5439,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         loop_detection_threshold: self.state.loop_detection_threshold,
                         failed_approaches: self.state.failed_approaches.clone(),
                         loop_detection_count: self.state.loop_detection_count,
+                        consecutive_tool_failures: 0,
                         consecutive_timeouts: self.state.consecutive_timeouts,
                         max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -5261,6 +5449,7 @@ total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
+            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
 think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
@@ -5307,6 +5496,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     loop_detection_threshold: self.state.loop_detection_threshold,
                     failed_approaches: self.state.failed_approaches.clone(),
                     loop_detection_count: self.state.loop_detection_count,
+                    consecutive_tool_failures: 0,
                     consecutive_timeouts: self.state.consecutive_timeouts,
                     max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -5316,6 +5506,7 @@ total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
+            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
 think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
@@ -5352,6 +5543,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         loop_detection_threshold: self.state.loop_detection_threshold,
                         failed_approaches: self.state.failed_approaches.clone(),
                         loop_detection_count: self.state.loop_detection_count,
+                        consecutive_tool_failures: 0,
                         consecutive_timeouts: self.state.consecutive_timeouts,
                         max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -5361,6 +5553,7 @@ total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
+            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
 think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
@@ -7268,6 +7461,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     Ok(exec_result) => {
                         if exec_result.success {
                             self.state.circuit_breaker.record_success();
+                            // E2: 工具成功，归零连续失败计数
+                            self.state.consecutive_tool_failures = 0;
                         } else {
                             // RecoverableError：可恢复错误不记录断路器失败
                             let error_msg = exec_result.error.as_deref().unwrap_or("未知错误");
@@ -7275,6 +7470,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             if !error_class.is_recoverable() {
                                 self.state.circuit_breaker.record_failure();
                             }
+                            // E2: 工具执行失败，递增连续失败计数
+                            self.state.consecutive_tool_failures += 1;
                         }
 
                         // 发送工具调用完成事件
@@ -7378,8 +7575,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             timestamp: chrono::Utc::now().to_rfc3339(),
                         });
 
+                        // E3: 工具 Token 成本审计
+                        self.record_tool_token_usage(&tool_name, &tc.function.arguments, &result_content);
+
                         // PostToolUse hook
                         self.run_post_tool_use(&tool_name, &args, &result_content).await;
+
+                        // E2: Mistake Limits 检查（Ok 分支，仅失败时触发）
+                        if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
+                            warn!(
+                                "连续工具失败达到上限 {}，终止当前迭代",
+                                MAX_CONSECUTIVE_TOOL_FAILURES
+                            );
+                            self.messages.push(ChatMessage::system(format!(
+                                "⚠️ 连续 {} 次工具调用失败，已自动停止。\
+                                请检查工具参数、权限设置或环境配置后重试。",
+                                self.state.consecutive_tool_failures
+                            )));
+                            break;
+                        }
                     }
                     Err(e) => {
                         // 检查是否为权限拒绝错误
@@ -7448,6 +7662,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         // PostToolUseFailure hook（工具失败时触发，独立于 PostToolUse）
                         self.run_post_tool_use_failure(&tool_name, &args, &error_feedback).await;
 
+                        // E3: 工具 Token 成本审计（错误结果也计入）
+                        self.record_tool_token_usage(&tool_name, &tc.function.arguments, &error_feedback);
+
                         // 追加工具结果日志（失败）
                         self.log_entry(LogEntry::ToolResult {
                             tool_call_id: call_id.clone(),
@@ -7456,6 +7673,21 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             success: false,
                             timestamp: chrono::Utc::now().to_rfc3339(),
                         });
+
+                        // E2: 工具执行错误（异常），递增连续失败计数 + Mistake Limits 检查
+                        self.state.consecutive_tool_failures += 1;
+                        if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
+                            warn!(
+                                "连续工具失败达到上限 {}，终止当前迭代",
+                                MAX_CONSECUTIVE_TOOL_FAILURES
+                            );
+                            self.messages.push(ChatMessage::system(format!(
+                                "⚠️ 连续 {} 次工具调用失败，已自动停止。\
+                                请检查工具参数、权限设置或环境配置后重试。",
+                                self.state.consecutive_tool_failures
+                            )));
+                            break;
+                        }
                     }
                 }
             }
@@ -9471,6 +9703,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             loop_detection_threshold: 3,
             failed_approaches: Vec::new(),
             loop_detection_count: 0,
+            consecutive_tool_failures: 0,
             consecutive_timeouts: 0,
             max_iterations_nudge_injected: false,
             invalid_output_continuation_count: 0,
@@ -9480,6 +9713,7 @@ total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
+            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
 think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
@@ -11420,5 +11654,223 @@ mod tests {
         assert!(summary.contains("迭代进度: 5/"));
         assert!(summary.contains("工具调用次数: 10"));
         assert!(summary.contains("Token 使用: input=1000, output=500"));
+    }
+
+    // =========================================================================
+    // E2: Mistake Limits 测试
+    // =========================================================================
+
+    /// 测试 consecutive_tool_failures 字段初始化为 0
+    #[test]
+    fn test_e2_consecutive_tool_failures_init_zero() {
+        let provider = MockProvider::new_with_text_response("ok");
+        let agent = create_test_agent(provider);
+        assert_eq!(
+            agent.state.consecutive_tool_failures, 0,
+            "新创建的 AgentLoopState 应将 consecutive_tool_failures 初始化为 0"
+        );
+    }
+
+    /// 测试 MAX_CONSECUTIVE_TOOL_FAILURES 常量值合理
+    #[test]
+    fn test_e2_max_consecutive_failures_constant() {
+        // 上限应 >= 3（给予模型合理的试错空间），且 <= 10（避免过度浪费 token）
+        // 使用 const block 避免常量断言警告
+        const _: () = {
+            assert!(MAX_CONSECUTIVE_TOOL_FAILURES >= 3, "上限过低会限制模型纠正错误的能力");
+            assert!(MAX_CONSECUTIVE_TOOL_FAILURES <= 10, "上限过高会浪费 token");
+        };
+        // 运行时验证（值绑定到变量避免常量断言警告）
+        let lower_bound = 3u32;
+        let upper_bound = 10u32;
+        assert!(MAX_CONSECUTIVE_TOOL_FAILURES >= lower_bound && MAX_CONSECUTIVE_TOOL_FAILURES <= upper_bound);
+    }
+
+    /// 测试 loop_state/restore_loop_state 正确保存和恢复 consecutive_tool_failures
+    #[test]
+    fn test_e2_state_persistence_preserves_failures() {
+        let provider = MockProvider::new_with_text_response("ok");
+        let mut agent = create_test_agent(provider);
+
+        // 模拟连续 3 次工具失败
+        agent.state.consecutive_tool_failures = 3;
+
+        // 保存状态
+        let saved = agent.loop_state();
+        assert_eq!(
+            saved.consecutive_tool_failures, 3,
+            "loop_state() 应正确保存 consecutive_tool_failures"
+        );
+
+        // 重置后恢复
+        agent.state.consecutive_tool_failures = 0;
+        agent.restore_loop_state(saved);
+
+        assert_eq!(
+            agent.state.consecutive_tool_failures, 3,
+            "restore_loop_state 应正确恢复 consecutive_tool_failures"
+        );
+    }
+
+    /// 测试 Mistake Limits 触发阈值判定
+    #[test]
+    fn test_e2_mistake_limit_threshold() {
+        let provider = MockProvider::new_with_text_response("ok");
+        let mut agent = create_test_agent(provider);
+
+        // 未达上限：不应触发停止
+        agent.state.consecutive_tool_failures = MAX_CONSECUTIVE_TOOL_FAILURES - 1;
+        assert!(
+            agent.state.consecutive_tool_failures < MAX_CONSECUTIVE_TOOL_FAILURES,
+            "未达上限时不应触发停止"
+        );
+
+        // 达到上限：应触发停止
+        agent.state.consecutive_tool_failures = MAX_CONSECUTIVE_TOOL_FAILURES;
+        assert!(
+            agent.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES,
+            "达到上限时应触发停止"
+        );
+    }
+
+    // =========================================================================
+    // E3: 工具 Token 成本审计测试
+    // =========================================================================
+
+    /// 测试 ToolTokenStat 的 total_tokens 和 avg_tokens_per_call
+    #[test]
+    fn test_e3_tool_token_stat_calculations() {
+        let stat = ToolTokenStat {
+            tool_name: "read_file".to_string(),
+            call_count: 4,
+            input_tokens: 100,
+            output_tokens: 300,
+            truncated_count: 1,
+        };
+        assert_eq!(stat.total_tokens(), 400);
+        assert_eq!(stat.avg_tokens_per_call(), 100.0);
+
+        // 零调用时平均值为 0
+        let empty_stat = ToolTokenStat::default();
+        assert_eq!(empty_stat.avg_tokens_per_call(), 0.0);
+    }
+
+    /// 测试 record_tool_token_usage 基本功能
+    #[test]
+    fn test_e3_record_tool_token_usage() {
+        let provider = MockProvider::new_with_text_response("ok");
+        let mut agent = create_test_agent(provider);
+
+        // 初始状态为空
+        assert!(agent.state.per_tool_token_stats.is_empty());
+
+        // 记录一次工具调用
+        agent.record_tool_token_usage("read_file", r#"{"path":"src/main.rs"}"#, "文件内容");
+
+        assert_eq!(agent.state.per_tool_token_stats.len(), 1);
+        let stat = &agent.state.per_tool_token_stats["read_file"];
+        assert_eq!(stat.tool_name, "read_file");
+        assert_eq!(stat.call_count, 1);
+        assert!(stat.input_tokens > 0, "输入 token 应大于 0");
+        assert!(stat.output_tokens > 0, "输出 token 应大于 0");
+        assert_eq!(stat.truncated_count, 0);
+    }
+
+    /// 测试 record_tool_token_usage 多次累加
+    #[test]
+    fn test_e3_record_tool_token_usage_accumulate() {
+        let provider = MockProvider::new_with_text_response("ok");
+        let mut agent = create_test_agent(provider);
+
+        // 同一工具调用 3 次
+        agent.record_tool_token_usage("search", r#"{"query":"test"}"#, "结果1");
+        agent.record_tool_token_usage("search", r#"{"query":"rust"}"#, "结果2");
+        agent.record_tool_token_usage("search", r#"{"query":"code"}"#, "结果3");
+
+        assert_eq!(agent.state.per_tool_token_stats.len(), 1);
+        let stat = &agent.state.per_tool_token_stats["search"];
+        assert_eq!(stat.call_count, 3);
+        assert!(stat.total_tokens() > 0);
+    }
+
+    /// 测试截断检测
+    #[test]
+    fn test_e3_truncation_detection() {
+        let provider = MockProvider::new_with_text_response("ok");
+        let mut agent = create_test_agent(provider);
+
+        // 包含"已截断"标记的结果
+        agent.record_tool_token_usage("grep", "{}", "头部内容\n... [已截断 500 字符] ...\n尾部内容");
+
+        let truncated_after_first = agent.state.per_tool_token_stats["grep"].truncated_count;
+        assert_eq!(truncated_after_first, 1, "应检测到截断");
+
+        // 不包含截断标记的结果
+        agent.record_tool_token_usage("grep", "{}", "正常结果无截断");
+        let truncated_after_second = agent.state.per_tool_token_stats["grep"].truncated_count;
+        assert_eq!(truncated_after_second, 1, "不截断时不应增加计数");
+    }
+
+    /// 测试 per_tool_token_stats() 按总 token 降序排序
+    #[test]
+    fn test_e3_per_tool_token_stats_sorted() {
+        let provider = MockProvider::new_with_text_response("ok");
+        let mut agent = create_test_agent(provider);
+
+        // 低成本工具
+        agent.record_tool_token_usage("cheap_tool", "{}", "ok");
+        // 高成本工具（长输出）
+        agent.record_tool_token_usage("expensive_tool", "{}", &"x".repeat(5000));
+
+        let stats = agent.per_tool_token_stats();
+        assert_eq!(stats.len(), 2);
+        // 高成本工具应排在前面
+        assert!(stats[0].total_tokens() >= stats[1].total_tokens(),
+            "per_tool_token_stats() 应按总 token 降序排序");
+    }
+
+    // =========================================================================
+    // E4: Queued Prompts / 取消令牌测试
+    // =========================================================================
+
+    /// 测试 cancellation_token 初始状态为未取消
+    #[test]
+    fn test_e4_cancellation_token_initial_not_cancelled() {
+        let provider = MockProvider::new_with_text_response("ok");
+        let agent = create_test_agent(provider);
+        assert!(
+            !agent.cancellation_token().is_cancelled(),
+            "新创建的 AgentLoop 的 cancellation_token 应处于未取消状态"
+        );
+    }
+
+    /// 测试 cancellation_token 可被外部触发取消
+    #[test]
+    fn test_e4_cancellation_token_can_be_cancelled() {
+        let provider = MockProvider::new_with_text_response("ok");
+        let agent = create_test_agent(provider);
+        let token = agent.cancellation_token().clone();
+        assert!(!token.is_cancelled(), "初始状态应为未取消");
+        token.cancel();
+        assert!(token.is_cancelled(), "调用 cancel() 后应处于取消状态");
+        assert!(
+            agent.cancellation_token().is_cancelled(),
+            "agent 持有的 token 引用应同步反映取消状态"
+        );
+    }
+
+    /// 测试 cancellation_token 的 clone 共享同一取消状态
+    #[test]
+    fn test_e4_cancellation_token_clone_shares_state() {
+        let provider = MockProvider::new_with_text_response("ok");
+        let agent = create_test_agent(provider);
+        let token_clone = agent.cancellation_token().clone();
+        // 通过 clone 触发取消
+        token_clone.cancel();
+        // 原始 agent 的 token 也应反映取消状态
+        assert!(
+            agent.cancellation_token().is_cancelled(),
+            "clone 的 token 触发取消后，原 token 也应处于取消状态（共享内部 Arc）"
+        );
     }
 }

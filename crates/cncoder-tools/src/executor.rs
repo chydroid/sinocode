@@ -2643,16 +2643,29 @@ fn safe_truncate(s: &str, max_bytes: usize) -> &str {
     &s[..boundary]
 }
 
-/// 智能截断：保留头部和尾部，中间用省略号标记
+/// 智能截断：错误行优先保留 + 头尾截断回退
 ///
-/// 保留 60% 头部 + 40% 尾部，确保既能看到输出开头又能看到结尾。
+/// E1: 对标 Cline v4.0 的工具结果相关性截断。改进原有 60/40 头尾固定截断：
+/// 1. 识别"关键行"（含 error/failed/panic/exception/traceback/warning 等关键词）
+/// 2. 关键行 + 上下文窗口（前后各 3 行）优先保留
+/// 3. 剩余预算分配给头部和尾部
+/// 4. 若关键行总大小已超 max_chars，回退到 60/40 头尾截断
+///
+/// 这样命令输出中的错误信息和堆栈跟踪不会被截断丢失，
+/// 而搜索结果（无关键行）仍走原头尾截断逻辑。
+///
 /// UTF-8 边界安全。
 pub fn truncate_output_smart(content: &str, max_chars: usize) -> String {
     if content.len() <= max_chars {
         return content.to_string();
     }
 
-    // 保留 60% 头部 + 40% 尾部
+    // 尝试错误行优先截断
+    if let Some(result) = truncate_with_error_priority(content, max_chars) {
+        return result;
+    }
+
+    // 回退：保留 60% 头部 + 40% 尾部
     let head_size = (max_chars as f64 * 0.6) as usize;
     let tail_size = max_chars.saturating_sub(head_size);
 
@@ -2672,6 +2685,175 @@ pub fn truncate_output_smart(content: &str, max_chars: usize) -> String {
         content.len() - max_chars,
         tail
     )
+}
+
+/// 错误行优先截断
+///
+/// 识别关键行（错误/警告/堆栈跟踪），保留关键行 + 上下文窗口。
+/// 返回 None 表示关键行总大小超预算，应回退到头尾截断。
+fn truncate_with_error_priority(content: &str, max_chars: usize) -> Option<String> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    // 关键行关键词（大小写不敏感匹配）
+    const ERROR_KEYWORDS: &[&str] = &[
+        "error",
+        "failed",
+        "failure",
+        "panic",
+        "exception",
+        "traceback",
+        "warning",
+        "fatal",
+        "undefined",
+        "cannot find",
+        "not found",
+        "denied",
+        "refused",
+        "timeout",
+        "overflow",
+        "segfault",
+    ];
+
+    // 找到所有关键行的索引
+    let key_line_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            let lower = line.to_lowercase();
+            ERROR_KEYWORDS.iter().any(|kw| lower.contains(kw))
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    // 无关键行则回退
+    if key_line_indices.is_empty() {
+        return None;
+    }
+
+    // 计算关键行 + 上下文窗口（前后各 3 行）的行范围
+    const CONTEXT_LINES: usize = 3;
+    let mut selected_ranges: Vec<(usize, usize)> = Vec::new();
+    for &idx in &key_line_indices {
+        let start = idx.saturating_sub(CONTEXT_LINES);
+        let end = (idx + CONTEXT_LINES + 1).min(lines.len());
+        // 合并相邻/重叠范围
+        if let Some(last) = selected_ranges.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        selected_ranges.push((start, end));
+    }
+
+    // 计算选中内容的总字节大小
+    let mut selected_content = String::new();
+    for &(start, end) in &selected_ranges {
+        for line in &lines[start..end] {
+            selected_content.push_str(line);
+            selected_content.push('\n');
+        }
+    }
+
+    // 如果关键行内容已超预算，回退到头尾截断
+    if selected_content.len() > max_chars {
+        return None;
+    }
+
+    // 剩余预算用于头部和尾部
+    let remaining_budget = max_chars.saturating_sub(selected_content.len());
+    let head_budget = (remaining_budget as f64 * 0.5) as usize;
+    let tail_budget = remaining_budget.saturating_sub(head_budget);
+
+    let mut result = String::with_capacity(max_chars);
+    let mut truncated_chars = 0usize;
+    let mut last_end = 0usize;
+
+    // 添加头部（第一个选中范围之前的行）
+    if head_budget > 0 && selected_ranges[0].0 > 0 {
+        let head_end = selected_ranges[0].0.min(lines.len());
+        let mut head_size = 0usize;
+        for line in &lines[..head_end] {
+            head_size += line.len() + 1;
+            if head_size > head_budget {
+                head_size -= line.len() + 1;
+                break;
+            }
+        }
+        if head_size > 0 {
+            let mut written = 0usize;
+            for line in &lines[..head_end] {
+                if written + line.len() + 1 > head_size {
+                    break;
+                }
+                result.push_str(line);
+                result.push('\n');
+                written += line.len() + 1;
+            }
+            truncated_chars += head_size;
+        }
+    }
+
+    // 添加选中的关键行范围
+    for &(start, end) in &selected_ranges {
+        if start > last_end && last_end > 0 {
+            let skipped = lines[last_end..start]
+                .iter()
+                .map(|l| l.len() + 1)
+                .sum::<usize>();
+            result.push_str(&format!(
+                "\n... [已截断 {} 行 / {} 字符] ...\n\n",
+                start - last_end,
+                skipped
+            ));
+            truncated_chars += skipped;
+        }
+        for line in &lines[start..end] {
+            result.push_str(line);
+            result.push('\n');
+        }
+        last_end = end;
+    }
+
+    // 添加尾部（最后一个选中范围之后的行）
+    if tail_budget > 0 && last_end < lines.len() {
+        let tail_start = last_end;
+        let tail_lines = &lines[tail_start..];
+        let mut tail_size = 0usize;
+        for line in tail_lines {
+            tail_size += line.len() + 1;
+            if tail_size > tail_budget {
+                tail_size -= line.len() + 1;
+                break;
+            }
+        }
+        if tail_size > 0 {
+            let mut remaining = tail_size;
+            for line in tail_lines {
+                if remaining < line.len() + 1 {
+                    break;
+                }
+                result.push_str(line);
+                result.push('\n');
+                remaining -= line.len() + 1;
+            }
+            let total_tail_bytes: usize = tail_lines.iter().map(|l| l.len() + 1).sum();
+            truncated_chars += total_tail_bytes - tail_size;
+        }
+    }
+
+    if truncated_chars > 0 {
+        result = format!(
+            "{}\n... [总计已截断 {} 字符] ...",
+            result.trim_end(),
+            truncated_chars
+        );
+    }
+
+    Some(result)
 }
 
 /// 截断字符串预览，安全处理多字节字符
@@ -11168,6 +11350,71 @@ mod tests {
         let content = "short content";
         let result = truncate_output_smart(content, 100);
         assert_eq!(result, content);
+    }
+
+    // ── E1: 错误行优先截断测试 ──
+
+    #[test]
+    fn test_truncate_error_line_priority() {
+        // 错误行应被优先保留，即使它在输出中间
+        // 内容足够长以触发截断，max_chars 足够包含错误行+上下文
+        let lines: Vec<String> = (0..30)
+            .map(|i| {
+                if i == 15 {
+                    "ERROR: something went wrong".to_string()
+                } else {
+                    format!("normal line {:02}", i)
+                }
+            })
+            .collect();
+        let content = lines.join("\n");
+        // content 约 450 字节，max_chars=250 触发截断但能容纳错误行+上下文（7行≈175字节）
+        let result = truncate_output_smart(&content, 250);
+        assert!(result.contains("ERROR: something went wrong"), "错误行必须保留");
+        assert!(result.contains("已截断"), "应标记截断");
+    }
+
+    #[test]
+    fn test_truncate_no_error_lines_falls_back() {
+        // 无错误行时回退到头尾截断
+        let content = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10";
+        let result = truncate_output_smart(content, 30);
+        assert!(result.contains("line1"), "头部应保留");
+        assert!(result.contains("line10"), "尾部应保留");
+        assert!(result.contains("已截断"), "应标记截断");
+    }
+
+    #[test]
+    fn test_truncate_error_context_window() {
+        // 错误行的上下文窗口（前后各 3 行）也应保留
+        let content: String = (0..20)
+            .map(|i| {
+                if i == 10 {
+                    "panic: kernel panic".to_string()
+                } else {
+                    format!("line {}", i)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = truncate_output_smart(&content, 200);
+        assert!(result.contains("panic: kernel panic"), "panic 行必须保留");
+        assert!(result.contains("line 7"), "上下文窗口前 3 行应保留");
+        assert!(result.contains("line 13"), "上下文窗口后 3 行应保留");
+    }
+
+    #[test]
+    fn test_truncate_multiple_error_groups() {
+        // 多组错误行都应保留
+        let content = "info line 1\ninfo line 2\ninfo line 3\ninfo line 4\n\
+                       error: first error\n\
+                       info line 5\ninfo line 6\ninfo line 7\ninfo line 8\ninfo line 9\n\
+                       info line 10\ninfo line 11\ninfo line 12\n\
+                       fatal: second error\n\
+                       info line 13";
+        let result = truncate_output_smart(content, 300);
+        assert!(result.contains("error: first error"), "第一个错误应保留");
+        assert!(result.contains("fatal: second error"), "第二个错误应保留");
     }
 
     // ── 撤销功能测试 ──

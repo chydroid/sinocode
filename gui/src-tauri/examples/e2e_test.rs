@@ -421,6 +421,7 @@ async fn main() {
                     total_output_tokens,
                     total_cost_usd,
                     tool_call_count,
+                    per_tool_token_stats: _,
                     iteration_count,
                 } => {
                     println!("\n[事件] SessionStats:");

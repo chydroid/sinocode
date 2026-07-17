@@ -1065,7 +1065,7 @@ impl ReplSession {
                     println!("\x1b[36m  提醒: {}\x1b[0m", reminder);
                     println!("\x1b[33m  正在注入规则并重试...\x1b[0m");
                 }
-                AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count } => {
+                AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count } => {
                     println!("\x1b[2m📊 会话统计: {} 入 / {} 出 tokens, ${:.4}, {} 次工具调用, {} 轮迭代\x1b[0m",
                         total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count);
                 }
@@ -3770,6 +3770,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             println!("  /batch t1 | t2   并行执行多个任务（在独立 worktree 中）");
             println!("  /context         显示上下文使用情况");
             println!("  /cost [--all]    显示 Token 用量与成本（--all 跨会话汇总）");
+            println!("  /tools-audit     审计工具 Token 成本（按工具名聚合调用次数与 token 消耗）");
             println!("  /agents          列出自定义 Agent");
             println!("  /agent <name> [args]  调用自定义 Agent");
             println!("  /plugin [list|install|uninstall|search|marketplace|enable|disable]  插件/技能管理");
@@ -4192,6 +4193,45 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 println!("│                                      │");
                 println!("│ 提示: /cost --all 查看跨会话汇总    │");
                 println!("└──────────────────────────────────────┘");
+            }
+        }
+        "/tools-audit" => {
+            // E3: 工具 Token 成本审计
+            if let Some(ref al) = session.agent_loop {
+                let stats = al.per_tool_token_stats();
+                if stats.is_empty() {
+                    println!("[信息] 当前会话尚未执行任何工具调用。");
+                } else {
+                    let total_calls: u64 = stats.iter().map(|s| s.call_count).sum();
+                    let total_input: u64 = stats.iter().map(|s| s.input_tokens).sum();
+                    let total_output: u64 = stats.iter().map(|s| s.output_tokens).sum();
+                    let total_tokens = total_input + total_output;
+                    let total_truncated: u64 = stats.iter().map(|s| s.truncated_count).sum();
+
+                    println!("┌─ 工具 Token 成本审计（{} 个工具，{} 次调用）──────┐", stats.len(), total_calls);
+                    println!("│{:>20} │{:>6} │{:>10} │{:>10} │{:>10} │{:>8}│", "工具", "调用", "输入T", "输出T", "总T", "截断");
+                    println!("│{:─>20}─┼{:─>6}─┼{:─>10}─┼{:─>10}─┼{:─>10}─┼{:─>8}│", "", "", "", "", "", "");
+                    for s in &stats {
+                        println!("│{:>20} │{:>6} │{:>10} │{:>10} │{:>10} │{:>8}│",
+                            s.tool_name, s.call_count, s.input_tokens, s.output_tokens, s.total_tokens(), s.truncated_count);
+                    }
+                    println!("│{:─>20}─┼{:─>6}─┼{:─>10}─┼{:─>10}─┼{:─>10}─┼{:─>8}│", "", "", "", "", "", "");
+                    println!("│{:>20} │{:>6} │{:>10} │{:>10} │{:>10} │{:>8}│",
+                        "合计", total_calls, total_input, total_output, total_tokens, total_truncated);
+                    println!("└──────────────────────────────────────────────────────────────────────────────┘");
+                    if total_truncated > 0 {
+                        println!("[提示] {} 次工具结果被截断，考虑优化工具参数或分批处理以减少 token 浪费。", total_truncated);
+                    }
+                    // 高成本工具警告
+                    if let Some(top) = stats.first() {
+                        let avg = top.avg_tokens_per_call();
+                        if avg > 2000.0 {
+                            println!("[警告] 工具 '{}' 平均每次调用消耗 {:.0} tokens，建议评估是否可优化。", top.tool_name, avg);
+                        }
+                    }
+                }
+            } else {
+                println!("[错误] AgentLoop 未创建，无法获取工具审计数据。");
             }
         }
         "/init" => {

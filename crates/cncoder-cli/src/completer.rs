@@ -59,6 +59,7 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/export", "导出当前会话为 Markdown"),
     ("/context", "显示上下文使用情况"),
     ("/cost", "显示 Token 用量与成本估算"),
+    ("/tools-audit", "审计工具 Token 成本"),
     ("/agents", "列出自定义 Agent"),
     ("/agent", "调用自定义 Agent"),
 ];
