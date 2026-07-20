@@ -11,9 +11,10 @@
 //   - 输出：
 //       stdout 末行: SubagentResult JSON（一行）
 //       stderr:     过程日志（tracing）
-//   - 退出码：
-//       0 成功（无论 SubagentResult.success 如何）
-//       1 启动或执行致命错误
+//   - 退出码（Bug High 修复：统一文档，与函数实现一致）：
+//       0 子代理执行成功（SubagentResult.success == true）
+//       1 子代理执行失败（SubagentResult.success == false 或 manager.execute 返回 Err）
+//       2 启动致命错误（读取配置/构建 provider 失败等，由上层 anyhow::Result 处理）
 // =============================================================================
 
 use std::path::PathBuf;
@@ -27,7 +28,10 @@ use crate::provider_factory::{build_provider_and_executor, load_config};
 
 /// Worker 入口：从命令行参数解析输入，执行子代理，写结果到 stdout。
 ///
-/// 返回退出码：0 成功，1 执行失败，2 启动致命错误。
+/// 返回退出码（Bug High 修复：统一文档）：
+///   0 子代理执行成功
+///   1 子代理执行失败
+///   2 启动致命错误（由上层 anyhow::Result 处理）
 pub async fn run_worker(config_path: PathBuf, task: String) -> Result<u8> {
     // ── 读取 SubagentConfig ──
     let config_bytes = std::fs::read(&config_path)
@@ -68,10 +72,25 @@ pub async fn run_worker(config_path: PathBuf, task: String) -> Result<u8> {
     match result {
         Ok(subagent_result) => {
             // 序列化为单行 JSON 写入 stdout
-            let json = serde_json::to_string(&subagent_result)
-                .unwrap_or_else(|e| format!("{{\"error\": \"序列化结果失败: {}\"}}", e));
+            // Bug High 修复：兜底 JSON 必须包含 success 字段，
+            // 否则父进程反序列化 SubagentResult 时会失败（success 无 #[serde(default)]）
+            let json = serde_json::to_string(&subagent_result).unwrap_or_else(|e| {
+                serde_json::json!({
+                    "id": "",
+                    "name": "",
+                    "agent_type": "general",
+                    "output": "",
+                    "tokens_used": 0,
+                    "iterations": 0,
+                    "success": false,
+                    "error": format!("序列化结果失败: {}", e),
+                    "duration_ms": 0,
+                })
+                .to_string()
+            });
             println!("{}", json);
-            Ok(0)
+            // 成功执行且 success=true 返回 0，否则 1
+            Ok(if subagent_result.success { 0 } else { 1 })
         }
         Err(e) => {
             error!("子代理执行失败: {}", e);

@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// 断路器状态
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CircuitState {
     /// 正常状态，允许请求通过
     Closed,
@@ -52,14 +52,22 @@ impl Default for CircuitBreakerConfig {
 }
 
 /// 断路器
-#[derive(Debug, Clone)]
+///
+/// Bug L1 修复：实现 Serialize/Deserialize，使断路器状态可跨进程重启持久化。
+/// - `last_failure_time` 改用 `SystemTime`（可序列化），替代原 `Instant`（不可序列化）
+/// - `last_state_change` 保留 `Instant`（仅运行时调试用，通过 `#[serde(skip)]` 跳过序列化）
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CircuitBreaker {
     state: CircuitState,
     config: CircuitBreakerConfig,
     failure_count: usize,
     success_count: usize,
     half_open_calls: usize,
-    last_failure_time: Option<Instant>,
+    /// 上次失败时间（wall-clock），用于 Open 状态超时判断
+    last_failure_time: Option<SystemTime>,
+    /// 上次状态转换时间（仅运行时调试用，不参与持久化）
+    /// Instant 不实现 Default，故用自定义 default 函数返回当前时刻
+    #[serde(skip, default = "Instant::now")]
     last_state_change: Instant,
 }
 
@@ -88,7 +96,10 @@ impl CircuitBreaker {
             CircuitState::Closed => true,
             CircuitState::Open => {
                 if let Some(last_failure) = self.last_failure_time {
-                    if last_failure.elapsed() >= self.config.open_duration {
+                    // Bug L1 修复：SystemTime::elapsed 在系统时钟回拨时返回 Err，
+                    // 用 unwrap_or(Duration::ZERO) 兜底（视为未超时，继续 Open）
+                    let elapsed = last_failure.elapsed().unwrap_or(Duration::ZERO);
+                    if elapsed >= self.config.open_duration {
                         self.transition_to(CircuitState::HalfOpen);
                         self.half_open_calls = 0;
                         return true;
@@ -129,7 +140,7 @@ impl CircuitBreaker {
     /// 记录失败
     pub fn record_failure(&mut self) {
         self.failure_count += 1;
-        self.last_failure_time = Some(Instant::now());
+        self.last_failure_time = Some(SystemTime::now());
 
         match self.state {
             CircuitState::Closed => {
@@ -148,6 +159,16 @@ impl CircuitBreaker {
 
     pub fn state(&self) -> CircuitState {
         self.state
+    }
+
+    /// 返回当前累计失败次数
+    pub fn failure_count(&self) -> usize {
+        self.failure_count
+    }
+
+    /// 返回上次失败时间（用于序列化往返测试与调试）
+    pub fn last_failure_time(&self) -> Option<SystemTime> {
+        self.last_failure_time
     }
 
     pub fn reset(&mut self) {
@@ -242,5 +263,44 @@ mod tests {
         cb.allow_request();
         cb.record_failure();
         assert_eq!(cb.state(), CircuitState::Open);
+    }
+
+    /// Bug L1 回归测试：CircuitBreaker 应支持序列化与反序列化，
+    /// 状态、计数、配置在序列化往返后应保持一致。
+    #[test]
+    fn test_circuit_breaker_serde_roundtrip() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 3,
+            open_duration: Duration::from_secs(30),
+            half_open_max_calls: 2,
+            success_threshold: 2,
+        };
+        let mut cb = CircuitBreaker::new(config);
+        // 触发两次失败，让状态进入 Open
+        cb.record_failure();
+        cb.record_failure();
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        // 序列化
+        let json = serde_json::to_string(&cb).expect("CircuitBreaker 应可序列化");
+        assert!(json.contains("\"state\":\"Open\""), "序列化结果应包含 state:Open");
+
+        // 反序列化
+        let restored: CircuitBreaker =
+            serde_json::from_str(&json).expect("CircuitBreaker 应可反序列化");
+        assert_eq!(restored.state(), CircuitState::Open);
+        assert_eq!(restored.failure_count(), 3);
+        assert!(restored.last_failure_time().is_some());
+    }
+
+    #[test]
+    fn test_circuit_state_serde() {
+        // CircuitState 枚举应支持序列化
+        let states = vec![CircuitState::Closed, CircuitState::Open, CircuitState::HalfOpen];
+        let json = serde_json::to_string(&states).expect("CircuitState 应可序列化");
+        let restored: Vec<CircuitState> =
+            serde_json::from_str(&json).expect("CircuitState 应可反序列化");
+        assert_eq!(restored, states);
     }
 }

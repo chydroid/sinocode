@@ -624,6 +624,36 @@ impl ToolRegistry {
 
         self.register(
             Tool::new(
+                "multi_file_edit",
+                "对多个文件执行原子查找替换（全部成功才提交，任一失败自动回滚）。当需要同时修改多个相互依赖的文件（如重命名被多处引用的函数、跨文件重构）时使用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 多文件写入，需串行
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "事务描述（如 '重命名 UserService 并更新调用方'）"},
+                    "edits": {
+                        "type": "array",
+                        "description": "多文件编辑操作列表，每个元素针对一个文件的一次替换",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "file_path": {"type": "string", "description": "文件绝对路径"},
+                                "old_str":  {"type": "string", "description": "要替换的旧内容（在所属文件内必须唯一匹配）"},
+                                "new_str":  {"type": "string", "description": "替换后的新内容"}
+                            },
+                            "required": ["file_path", "old_str", "new_str"]
+                        }
+                    }
+                },
+                "required": ["description", "edits"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
                 "syntax_aware_edit",
                 "语法感知编辑（重命名符号、添加导入等）",
                 ToolCategory::FileSystem,

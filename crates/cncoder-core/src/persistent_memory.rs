@@ -217,6 +217,65 @@ impl PersistentMemoryStore {
         })
     }
 
+    /// 打开纯内存的临时记忆存储（不持久化到磁盘）
+    ///
+    /// Bug Critical 修复：当磁盘存储完全不可用时（如只读文件系统、权限不足），
+    /// 提供最终兜底方案，保证 GUI 仍可启动。
+    /// 数据仅在进程生命周期内有效，进程退出即丢失。
+    pub fn open_in_memory() -> Self {
+        let conn = Connection::open_in_memory()
+            .unwrap_or_else(|e| panic!("open_in_memory 失败（理论上不应发生）: {}", e));
+
+        // 与 open() 相同的表结构初始化
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS memories (
+                id              TEXT PRIMARY KEY,
+                category        TEXT NOT NULL,
+                title           TEXT NOT NULL,
+                content         TEXT NOT NULL,
+                task_id         TEXT,
+                tags            TEXT NOT NULL DEFAULT '',
+                created_at      TEXT NOT NULL,
+                updated_at      TEXT NOT NULL,
+                reference_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_memories_category ON memories(category);
+            CREATE INDEX IF NOT EXISTS idx_memories_task_id ON memories(task_id);
+            CREATE INDEX IF NOT EXISTS idx_memories_created_at ON memories(created_at DESC);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                title, content, tags,
+                content='memories', content_rowid='rowid',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                INSERT INTO memories_fts(rowid, title, content, tags)
+                VALUES (new.rowid, new.title, new.content, new.tags);
+            END;
+            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, title, content, tags)
+                VALUES ('delete', old.rowid, old.title, old.content, old.tags);
+            END;
+            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, title, content, tags)
+                VALUES ('delete', old.rowid, old.title, old.content, old.tags);
+                INSERT INTO memories_fts(rowid, title, content, tags)
+                VALUES (new.rowid, new.title, new.content, new.tags);
+            END;
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("open_in_memory 表初始化失败: {}", e));
+
+        tracing::warn!("持久化记忆存储降级为内存模式，进程退出后数据将丢失");
+
+        Self {
+            storage_dir: PathBuf::new(),
+            conn: Mutex::new(conn),
+        }
+    }
+
     /// 添加记忆条目
     ///
     /// 同时写入 SQLite 索引和对应的 Markdown 文件。
@@ -650,6 +709,11 @@ impl PersistentMemoryStore {
 
     /// 同步单条记忆到对应的 Markdown 文件
     fn sync_entry_to_markdown(&self, entry: &MemoryEntry) -> CoreResult<()> {
+        // Bug Critical 修复：内存模式（storage_dir 为空）跳过 Markdown 持久化，
+        // 仅依赖 SQLite 内存表（数据仅进程生命周期内有效）
+        if self.storage_dir.as_os_str().is_empty() {
+            return Ok(());
+        }
         let md_path = self.markdown_path_for(entry)?;
         let mut existing = match Self::read_markdown_sections(&md_path) {
             Ok(sections) => sections,

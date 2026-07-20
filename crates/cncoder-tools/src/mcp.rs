@@ -415,11 +415,28 @@ impl StdioMcpClient {
             // 终止整棵进程树（包括孙子进程），避免仅杀掉直接子进程留下孤儿
             child.terminate_tree();
             // 最多等待 3 秒让进程退出，避免无限阻塞
-            let _ = tokio::time::timeout(
+            let wait_result = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 child.wait(),
             )
             .await;
+            // Bug High 修复：3 秒超时后进程仍未退出会变成僵尸进程。
+            // 显式再次 terminate_tree 并 wait，确保子进程被回收。
+            if wait_result.is_err() {
+                tracing::warn!(
+                    "MCP 服务器 '{}' 3 秒内未退出，强制 terminate",
+                    self.config.name
+                );
+                // child.wait() 的 future 已被 timeout 丢弃，但 child 本身仍有效
+                // 再次 terminate_tree（幂等，内部调用 start_kill）并同步等待
+                child.terminate_tree();
+                // 最终等待（再给 1 秒）
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    child.wait(),
+                )
+                .await;
+            }
             tracing::info!("MCP 服务器 '{}' 已停止", self.config.name);
         }
         self.stdin = None;

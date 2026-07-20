@@ -42,8 +42,10 @@ where
 {
     let mut files = Vec::new();
     let mut count = 0;
+    // Bug High 修复：visited 集合改为存储 canonicalize 后的路径，
+    // 避免 symlink 环（如 a/link -> a/）导致无限递归栈溢出
     let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    walk_dir(root, root, &mut files, &mut count, &mut visited, &mut on_progress);
+    walk_dir(root, root, &mut files, &mut count, &mut visited, &mut on_progress, 0);
     files
 }
 
@@ -52,7 +54,15 @@ pub fn scan_directory_simple(root: &Path) -> Vec<String> {
     scan_directory(root, |_, _| {})
 }
 
+/// 最大递归深度，防止超深目录结构导致栈溢出
+const MAX_WALK_DEPTH: usize = 64;
+
 /// 递归遍历目录
+///
+/// Bug High 修复要点：
+/// 1. visited 集合存储 canonicalize 后的路径，正确识别 symlink 环
+/// 2. 添加 MAX_WALK_DEPTH 深度限制，防止超深目录栈溢出
+/// 3. 使用 symlink_metadata 不跟随 symlink，避免 is_dir() 误判
 fn walk_dir<F>(
     root: &Path,
     dir: &Path,
@@ -60,13 +70,20 @@ fn walk_dir<F>(
     count: &mut usize,
     visited: &mut std::collections::HashSet<PathBuf>,
     on_progress: &mut F,
+    depth: usize,
 ) where
     F: FnMut(usize, &str),
 {
-    if !dir.is_dir() || visited.contains(dir) {
+    if depth > MAX_WALK_DEPTH {
         return;
     }
-    visited.insert(dir.to_path_buf());
+
+    // canonicalize 后用于 visited 去重；失败则用原路径
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if visited.contains(&canonical) {
+        return;
+    }
+    visited.insert(canonical);
 
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
@@ -78,7 +95,19 @@ fn walk_dir<F>(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
-        if path.is_dir() {
+        // 使用 symlink_metadata 判断类型，不跟随 symlink
+        // 防止 symlink 环导致无限递归
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+
+        if file_type.is_symlink() {
+            // 跳过所有 symlink，避免环和外部路径逃逸
+            continue;
+        }
+
+        if file_type.is_dir() {
             // 跳过忽略目录
             if DEFAULT_IGNORE_DIRS.iter().any(|d| name_str == *d) {
                 continue;
@@ -87,8 +116,8 @@ fn walk_dir<F>(
             if name_str.starts_with('.') && name_str != "." {
                 continue;
             }
-            walk_dir(root, &path, files, count, visited, on_progress);
-        } else if path.is_file() {
+            walk_dir(root, &path, files, count, visited, on_progress, depth + 1);
+        } else if file_type.is_file() {
             let rel = match path.strip_prefix(root) {
                 Ok(r) => r,
                 Err(_) => continue,
@@ -190,5 +219,86 @@ mod tests {
         });
         assert_eq!(files.len(), 2);
         assert_eq!(count, 2);
+    }
+
+    /// Bug High 回归测试：symlink 环不应导致无限递归栈溢出
+    ///
+    /// 构造场景：root/link -> root（自引用环）
+    /// 修复前：walk_dir 会跟随 symlink 进入 root，再遇到 link，无限递归
+    /// 修复后：使用 entry.file_type() 检测 symlink 并跳过
+    #[test]
+    fn test_scan_directory_symlink_loop_does_not_hang() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        fs::write(root.join("main.rs"), "fn main() {}").unwrap();
+
+        // 创建自引用 symlink 环：root/loop_link -> root
+        // #[cfg(unix)] symlink 在 Windows 上需要管理员权限，这里用 symlink_metadata 模拟
+        // 即使创建失败，测试也不应失败（只是跳过 symlink 测试部分）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let _ = symlink(root, root.join("loop_link"));
+        }
+
+        // 设置 5 秒超时，防止修复失效时测试卡死
+        let result = std::thread::scope(|s| {
+            let handle = s.spawn(|| scan_directory_simple(root));
+            // 等待 5 秒
+            let timeout = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if handle.is_finished() {
+                    return Ok(handle.join().unwrap());
+                }
+                if std::time::Instant::now() > timeout {
+                    return Err("扫描超时（>5s），可能陷入 symlink 环无限递归");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+
+        let files = result.expect("扫描应在 5 秒内完成");
+        // main.rs 应该被扫描到
+        assert!(files.contains(&"main.rs".to_string()));
+    }
+
+    /// Bug High 回归测试：超深目录不应导致栈溢出
+    ///
+    /// 构造场景：创建 200 层深的目录树
+    /// 修复前：walk_dir 无深度限制，200 层递归可能栈溢出
+    /// 修复后：MAX_WALK_DEPTH=64，超过则停止递归
+    #[test]
+    fn test_scan_directory_deep_nesting_does_not_overflow() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        // 创建 200 层深目录
+        let mut deep = root.to_path_buf();
+        for i in 0..200 {
+            deep = deep.join(format!("level{}", i));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("deep.rs"), "fn deep() {}").unwrap();
+
+        // 应快速完成，不会栈溢出
+        let result = std::thread::scope(|s| {
+            let handle = s.spawn(|| scan_directory_simple(root));
+            let timeout = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if handle.is_finished() {
+                    return Ok(handle.join().unwrap());
+                }
+                if std::time::Instant::now() > timeout {
+                    return Err("扫描超时（>5s），可能栈溢出或卡死");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+
+        let files = result.expect("扫描应在 5 秒内完成");
+        // 浅层文件能扫描到，深层文件因 MAX_WALK_DEPTH 限制不会出现
+        // 但不会崩溃
+        let _ = files; // 仅验证不崩溃
     }
 }

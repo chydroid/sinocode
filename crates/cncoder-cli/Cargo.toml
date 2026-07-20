@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-cli"
-version = "0.1.70"
+version = "0.1.71"
 edition = "2021"
 description = "CnCoder CLI：终端交互界面、命令解析"
 authors = ["CnCoder Team"]
@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 # 异步运行时
 tokio = { workspace = true }
+tokio-util = "0.7"
 
 # 命令行解析
 clap = { workspace = true }

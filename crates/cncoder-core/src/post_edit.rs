@@ -28,6 +28,13 @@ pub struct PostEditResult {
     pub output: String,
     /// 检测到的错误数量
     pub error_count: usize,
+    /// 是否被跳过（如测试命令不可用、未知项目类型）
+    ///
+    /// Bug C2 修复：此前 `Err(e)` 分支返回 `test_passed()`，导致
+    /// 测试命令缺失（如 pytest 未安装）被误报为"所有测试通过"，
+    /// Agent 据此继续生成代码而不提示用户。新增 `skipped` 标记
+    /// 让 `format_feedback` 区分"真正通过"和"被跳过"。
+    pub skipped: bool,
 }
 
 impl PostEditResult {
@@ -37,6 +44,7 @@ impl PostEditResult {
             passed: true,
             output: String::new(),
             error_count: 0,
+            skipped: false,
         }
     }
 
@@ -46,6 +54,7 @@ impl PostEditResult {
             passed: true,
             output: String::new(),
             error_count: 0,
+            skipped: false,
         }
     }
 
@@ -55,6 +64,7 @@ impl PostEditResult {
             passed: false,
             output,
             error_count,
+            skipped: false,
         }
     }
 
@@ -64,6 +74,39 @@ impl PostEditResult {
             passed: false,
             output,
             error_count,
+            skipped: false,
+        }
+    }
+
+    /// 测试被跳过（命令不可用或项目类型未知）
+    ///
+    /// Bug C2 修复：与 `test_passed()` 区分，标记 `skipped = true`、
+    /// `passed = false`，让 `format_feedback` 把跳过原因反馈给 Agent，
+    /// 避免 Agent 误以为测试已通过。
+    pub fn test_skipped(reason: String) -> Self {
+        Self {
+            check_type: "test".to_string(),
+            passed: false,
+            output: reason,
+            error_count: 0,
+            skipped: true,
+        }
+    }
+
+    /// Lint 被跳过（linter 命令不可用）
+    ///
+    /// Bug High 修复：与 `lint_passed()` 区分，标记 `skipped = true`、
+    /// `passed = false`，让 `format_feedback` 把跳过原因反馈给 Agent，
+    /// 避免 Agent 误以为 lint 已通过而继续生成可能违规的代码。
+    /// 此前 `run_lint` 在 `Err(e)` 分支返回 `lint_passed()`，导致
+    /// linter 缺失（如 ruff/eslint 未安装）被误报为"lint 通过"。
+    pub fn lint_skipped(reason: String) -> Self {
+        Self {
+            check_type: "lint".to_string(),
+            passed: false,
+            output: reason,
+            error_count: 0,
+            skipped: true,
         }
     }
 }
@@ -156,8 +199,12 @@ pub async fn run_lint(working_dir: &Path, _edited_file: &str) -> PostEditResult 
         }
         Err(e) => {
             warn!("lint 命令执行失败: {}", e);
-            // linter 不可用不算失败，跳过
-            PostEditResult::lint_passed()
+            // Bug High 修复：linter 不可用（如 ruff/eslint 未安装）不应误报为"lint 通过"，
+            // 改为 lint_skipped 并附带原因，让 Agent 提示用户安装 linter
+            PostEditResult::lint_skipped(format!(
+                "lint 命令 '{}' 执行失败: {}（请确认 linter 已安装）",
+                program, e
+            ))
         }
     }
 }
@@ -180,7 +227,10 @@ pub async fn run_tests(working_dir: &Path) -> PostEditResult {
         ProjectType::Go => ("go", vec!["test".to_string(), "./...".to_string()]),
         ProjectType::Unknown => {
             info!("未知项目类型，跳过测试");
-            return PostEditResult::test_passed();
+            // Bug C2 修复：未知项目类型不应误报为"测试通过"
+            return PostEditResult::test_skipped(
+                "未知项目类型，无法识别测试框架（支持 Rust/Python/JavaScript/Go）".to_string()
+            );
         }
     };
 
@@ -196,8 +246,12 @@ pub async fn run_tests(working_dir: &Path) -> PostEditResult {
         }
         Err(e) => {
             warn!("测试命令执行失败: {}", e);
-            // 测试命令不可用不算失败，跳过
-            PostEditResult::test_passed()
+            // Bug C2 修复：测试命令不可用（如 pytest 未安装）不应误报为"测试通过"，
+            // 应明确告知 Agent 测试被跳过及原因，让 Agent 提示用户安装或更换测试方式
+            PostEditResult::test_skipped(format!(
+                "测试命令 '{}' 执行失败: {}（请确认测试工具已安装）",
+                program, e
+            ))
         }
     }
 }
@@ -333,6 +387,8 @@ fn count_test_failures(output: &str, project_type: &ProjectType) -> usize {
 ///
 /// 将 lint/test 结果格式化为系统消息，指导 Agent 进行修复
 pub fn format_feedback(results: &[PostEditResult]) -> Option<String> {
+    // Bug C2 修复：把 skipped 项也加入反馈（用不同措辞），
+    // 避免测试命令缺失被误报为"测试通过"
     let failures: Vec<&PostEditResult> = results.iter().filter(|r| !r.passed).collect();
     if failures.is_empty() {
         return None;
@@ -342,25 +398,35 @@ pub fn format_feedback(results: &[PostEditResult]) -> Option<String> {
     feedback.push_str("⚠️ 编辑后检查发现问题，请修复：\n\n");
 
     for result in failures {
-        feedback.push_str(&format!(
-            "【{}】{} 个错误\n```\n{}\n```\n\n",
-            result.check_type,
-            result.error_count,
-            // 截断过长的输出，只保留前 2000 字节的安全字符边界
-            if result.output.len() > 2000 {
-                // 使用 char_indices 找到不超过 2000 字节的最大字符边界
-                // 避免在多字节 UTF-8 字符（如中文/emoji）中间切片导致 panic
-                let end = result.output
-                    .char_indices()
-                    .take_while(|(i, _)| *i <= 2000)
-                    .last()
-                    .map(|(i, c)| i + c.len_utf8())
-                    .unwrap_or(0);
-                format!("{}...(输出已截断)", &result.output[..end])
-            } else {
-                result.output.trim().to_string()
-            }
-        ));
+        // 截断过长的输出，只保留前 2000 字节的安全字符边界
+        let output_display = if result.output.len() > 2000 {
+            // 使用 char_indices 找到不超过 2000 字节的最大字符边界
+            // 避免在多字节 UTF-8 字符（如中文/emoji）中间切片导致 panic
+            let end = result.output
+                .char_indices()
+                .take_while(|(i, _)| *i <= 2000)
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0);
+            format!("{}...(输出已截断)", &result.output[..end])
+        } else {
+            result.output.trim().to_string()
+        };
+
+        if result.skipped {
+            // Bug C2 修复：明确告知 Agent 测试被跳过的原因
+            feedback.push_str(&format!(
+                "【{}】测试被跳过（非通过）\n```\n{}\n```\n请提示用户安装对应测试工具或确认项目类型。\n\n",
+                result.check_type, output_display
+            ));
+        } else {
+            feedback.push_str(&format!(
+                "【{}】{} 个错误\n```\n{}\n```\n\n",
+                result.check_type,
+                result.error_count,
+                output_display
+            ));
+        }
     }
 
     feedback.push_str("请根据上述错误信息修复代码。");
@@ -413,5 +479,33 @@ mod tests {
     fn test_count_test_failures_rust() {
         let output = "running 3 tests\ntest foo ... ok\ntest bar ... FAILED\ntest baz ... FAILED\n\ntest result: FAILED. 1 passed; 2 failed;";
         assert_eq!(count_test_failures(output, &ProjectType::Rust), 2);
+    }
+
+    /// Bug C2 回归测试：test_skipped 应该 passed=false, skipped=true
+    #[test]
+    fn test_skipped_not_reported_as_passed() {
+        let r = PostEditResult::test_skipped("pytest 未安装".to_string());
+        assert!(!r.passed, "skipped 不应被误报为 passed");
+        assert!(r.skipped);
+        assert_eq!(r.error_count, 0);
+        assert!(r.output.contains("pytest"));
+    }
+
+    /// Bug C2 回归测试：test_skipped 必须能被 format_feedback 反馈给 Agent
+    #[test]
+    fn test_format_feedback_includes_skipped() {
+        let results = vec![PostEditResult::test_skipped("pytest 未安装".to_string())];
+        let feedback = format_feedback(&results);
+        assert!(feedback.is_some(), "skipped 必须被反馈，不能像 passed 那样被忽略");
+        let msg = feedback.unwrap();
+        assert!(msg.contains("跳过"), "反馈应明确标注'跳过'");
+        assert!(msg.contains("pytest"));
+    }
+
+    /// Bug C2 回归测试：test_passed 仍不应被反馈（避免回归）
+    #[test]
+    fn test_format_feedback_passed_still_silent() {
+        let results = vec![PostEditResult::lint_passed(), PostEditResult::test_passed()];
+        assert!(format_feedback(&results).is_none());
     }
 }

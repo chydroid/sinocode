@@ -45,6 +45,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::RwLock;
 use std::sync::RwLock as StdRwLock;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 mod tui;
@@ -359,6 +360,15 @@ struct ReplSession {
     /// Agent 是否正在运行（用于 Ctrl+C 中断判断）
     agent_running: Arc<AtomicBool>,
 
+    /// 当前推理任务的取消令牌（仅在 agent_loop spawn 期间有效）
+    ///
+    /// Bug C1 修复：CLI Ctrl+C 之前只设 agent_running 标志，
+    /// 但 run_single 循环从不读取此标志，导致中断信号被忽略。
+    /// 现在在 spawn 前从 AgentLoop clone 一份令牌保存到这里，
+    /// interrupt_agent 调用 token.cancel() 即可让 run_single 顶部
+    /// 的 is_cancelled() 检查生效（见 agent.rs run_single / run 循环顶部）。
+    agent_cancel_token: Option<CancellationToken>,
+
     /// 自定义斜杠命令（从 .cncoder/commands/*.md 加载）
     custom_commands: Vec<CustomCommand>,
 
@@ -514,6 +524,7 @@ impl ReplSession {
             approval_tx,
             project_dir,
             agent_running: Arc::new(AtomicBool::new(false)),
+            agent_cancel_token: None,
             custom_commands,
             custom_agents,
             plugin_runtime,
@@ -679,8 +690,17 @@ impl ReplSession {
     }
 
     /// 中断当前正在运行的 Agent
-    fn interrupt_agent(&self) {
-        // 设置中断标志，Agent 在下一次检查时会停止
+    ///
+    /// Bug C1 修复：此前仅设置 `agent_running` 标志，但 AgentLoop 的
+    /// `run_single` / `run` 循环从不读取此标志，导致 Ctrl+C 完全无法
+    /// 终止推理。现改为优先调用 `cancellation_token.cancel()`，
+    /// 让循环顶部的 `is_cancelled()` 检查生效并优雅退出。
+    fn interrupt_agent(&mut self) {
+        // 优先触发取消令牌（让正在 run_single 中 await 的循环立即响应）
+        if let Some(token) = self.agent_cancel_token.take() {
+            token.cancel();
+        }
+        // 兼容标志：部分简化循环路径仍读取 agent_running
         self.agent_running.store(false, Ordering::Relaxed);
     }
 
@@ -796,6 +816,11 @@ impl ReplSession {
             // 订阅事件流，用于实时输出
             let event_rx = agent_loop.subscribe();
 
+            // Bug C1 修复：在 spawn 前 clone cancellation_token 保存到 self，
+            // Ctrl+C 时 interrupt_agent 可调用 token.cancel() 让 run_single
+            // 顶部的 is_cancelled() 检查生效
+            self.agent_cancel_token = Some(agent_loop.cancellation_token().clone());
+
             // 并发执行：run_single 在后台运行，process_agent_events 实时消费事件
             let user_msg_owned = user_message.to_string();
             let agent_handle = tokio::spawn(async move {
@@ -815,6 +840,10 @@ impl ReplSession {
             // 等待 run_single 完成，取回 agent_loop 和结果
             let (mut returned_agent_loop, inner_result) = agent_handle.await
                 .map_err(|e| anyhow::anyhow!("Agent 执行异常: {}", e))?;
+
+            // Bug C1 修复：推理结束（无论成功失败）后清理取消令牌，
+            // 避免下一轮 Ctrl+C 误触发已结束任务的 token
+            self.agent_cancel_token = None;
 
             let result = inner_result;
 
@@ -999,7 +1028,10 @@ impl ReplSession {
                             _ => ApprovalDecision::Rejected { reason: "用户拒绝".to_string() },
                         };
 
-                        let _ = tx.send(decision).await;
+                        // Bug L3 修复：审批决定丢失会导致 agent 永久阻塞，必须记录
+                        if let Err(e) = tx.send(decision).await {
+                            tracing::warn!("发送审批决定失败（agent 可能已退出）: {}", e);
+                        }
                     } else {
                         // 没有审批 channel，自动拒绝
                         println!("[审批] 无审批通道，自动拒绝");
@@ -1757,6 +1789,41 @@ impl ReplSession {
             return Ok(());
         }
 
+        // Bug C2 修复：测试被跳过（命令缺失/未知项目类型）时直接退出，
+        // 避免进入无意义的"修复→仍然跳过"循环
+        if result.skipped {
+            println!("⚠️ 测试被跳过，无法执行测试驱动修复：");
+            println!("   {}", result.output);
+            println!("   提示：请安装对应测试工具或确认项目类型后重试");
+            return Ok(());
+        }
+
+        // Bug M1 修复：测试首次失败时，先尝试 2 次纯测试执行重试，
+        // 过滤瞬时失败（flaky test、文件锁、缓存陈旧），避免无谓消耗 LLM 调用。
+        const MAX_TEST_RETRIES: u32 = 2;
+        let mut test_retry = 0u32;
+        while !result.passed && !result.skipped && test_retry < MAX_TEST_RETRIES {
+            test_retry += 1;
+            let backoff = std::time::Duration::from_millis(500u64 * (1u64 << (test_retry - 1)));
+            println!(
+                "   ⟳ 测试可能瞬时失败，{}ms 后重试 ({}/{})",
+                backoff.as_millis(),
+                test_retry,
+                MAX_TEST_RETRIES
+            );
+            tokio::time::sleep(backoff).await;
+            result = cncoder_core::post_edit::run_tests(&self.project_dir).await;
+        }
+        // 重试后再次检查
+        if result.passed {
+            println!("✓ 测试在重试后通过（瞬时失败已过滤）");
+            return Ok(());
+        }
+        if result.skipped {
+            println!("⚠️ 重试后测试仍被跳过：{}", result.output);
+            return Ok(());
+        }
+
         println!("❌ 测试失败，开始修复循环...");
 
         for iteration in 1..=max_iterations {
@@ -1789,6 +1856,12 @@ impl ReplSession {
 
             if result.passed {
                 println!("\n✓ 所有测试通过！修复成功（第 {} 轮）", iteration);
+                return Ok(());
+            }
+
+            // Bug C2 修复：重试后变成 skipped（如测试工具被误删）也直接退出
+            if result.skipped {
+                println!("\n⚠️ 第 {} 轮后测试被跳过：{}", iteration, result.output);
                 return Ok(());
             }
 
@@ -2573,7 +2646,16 @@ impl ReplSession {
         };
 
         // 创建副本并修改工作目录为 worktree
-        let mut task_executor = executor.as_ref().clone();
+        //
+        // Bug Critical 修复：原先使用 `clone()` 浅克隆，由于 ToolExecutor 内部
+        // 所有共享字段（undo_stack、redo_stack、background_processes、recent_calls、
+        // result_cache）都是 `Arc<Mutex<...>>`，多个并发批量任务会污染彼此的状态：
+        // - undo 操作会撤销错误任务的操作
+        // - Doom Loop 检测会因其他任务的调用产生误判
+        // - background_processes 表会累积所有任务的进程
+        // 改用 `clone_isolated()` 隔离所有可变状态，仅共享只读部分（registry、
+        // permission_rules）和 MCP 客户端连接。
+        let mut task_executor = executor.as_ref().clone_isolated();
         task_executor.context_mut().working_dir = worktree_path.to_string_lossy().to_string();
 
         // 创建 AgentLoop

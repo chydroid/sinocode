@@ -408,9 +408,15 @@ pub struct SchedulerHandle {
 impl SchedulerHandle {
     /// 停止后台调度循环并等待后台任务退出
     pub async fn stop(mut self) {
-        let _ = self.stop_tx.send(());
+        // Bug L3 修复：stop 信号丢失会导致后台调度循环无法退出
+        // oneshot::Sender::send 是同步方法（非 async），不需要 await
+        if self.stop_tx.send(()).is_err() {
+            tracing::warn!("发送 stop 信号失败（scheduler 可能已退出）");
+        }
         if let Some(handle) = self.join_handle.take() {
-            let _ = handle.await;
+            if let Err(e) = handle.await {
+                tracing::warn!("等待 scheduler 后台任务退出失败: {}", e);
+            }
         }
     }
 }

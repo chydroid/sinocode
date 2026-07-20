@@ -152,6 +152,8 @@ fn is_write_tool(name: &str) -> bool {
     matches!(
         name,
         "write_file" | "edit_file" | "delete_file" | "apply_patch" | "create_directory" | "move_file" | "copy_file"
+            | "multi_edit" | "multi_file_edit" | "syntax_aware_edit" | "hash_edit"
+            | "insert_at_line" | "replace_lines"
     )
 }
 

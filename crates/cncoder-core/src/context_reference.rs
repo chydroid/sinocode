@@ -6,9 +6,10 @@
 //! # 语法
 //!
 //! - `@file:path/to/file.rs`        - 引用文件内容
+//! - `@folder:path/to/dir`          - 引用整个目录的文件树和内容（F1）
 //! - `@symbol:function_name`        - 引用符号定义
 //! - `@docs:keyword`                - 引用文档段落
-//! - `@url:https://example.com`     - 引用 URL 内容（提示由 web_fetch 工具获取）
+//! - `@url:https://example.com`     - 引用 URL 内容（F1: 自动获取）
 //!
 //! # 展开
 //!
@@ -35,6 +36,8 @@ use tracing::debug;
 pub enum ReferenceType {
     /// 文件引用：@file:path
     File,
+    /// 目录引用：@folder:path（F1）
+    Folder,
     /// 符号引用：@symbol:name
     Symbol,
     /// 文档引用：@docs:keyword
@@ -139,7 +142,7 @@ const SYMBOL_CONTEXT_LINES: usize = 2;
 
 /// 从文本中解析所有 @ 引用
 ///
-/// 支持 `@file:path` `@symbol:name` `@docs:keyword` `@url:url` 语法。
+/// 支持 `@file:path` `@folder:path` `@symbol:name` `@docs:keyword` `@url:url` 语法。
 /// 不解析代码块中的 @（围栏代码块 ` ``` ` 和行内代码 ` ` 内的 @ 会被跳过）。
 ///
 /// # 示例
@@ -151,7 +154,7 @@ const SYMBOL_CONTEXT_LINES: usize = 2;
 /// assert_eq!(refs.len(), 2);
 /// ```
 pub fn parse_references(text: &str) -> Vec<ContextReference> {
-    let re = Regex::new(r"@(?P<type>file|symbol|docs|url):(?P<target>[^\s]+)").unwrap();
+    let re = Regex::new(r"@(?P<type>file|folder|symbol|docs|url):(?P<target>[^\s]+)").unwrap();
     let mut refs = Vec::new();
     let mut in_fenced = false;
 
@@ -180,6 +183,7 @@ pub fn parse_references(text: &str) -> Vec<ContextReference> {
             }
             let ref_type = match &caps["type"] {
                 "file" => ReferenceType::File,
+                "folder" => ReferenceType::Folder,
                 "symbol" => ReferenceType::Symbol,
                 "docs" => ReferenceType::Docs,
                 "url" => ReferenceType::Url,
@@ -207,9 +211,10 @@ pub async fn expand_reference(
 ) -> ExpandedReference {
     match reference.ref_type {
         ReferenceType::File => expand_file(reference, working_dir).await,
+        ReferenceType::Folder => expand_folder(reference, working_dir).await,
         ReferenceType::Symbol => expand_symbol(reference, working_dir),
         ReferenceType::Docs => expand_docs(reference, working_dir),
-        ReferenceType::Url => expand_url(reference),
+        ReferenceType::Url => expand_url(reference).await,
     }
 }
 
@@ -270,6 +275,18 @@ async fn expand_file(reference: &ContextReference, working_dir: &str) -> Expande
     } else {
         Path::new(working_dir).join(target_path)
     };
+
+    // Bug Critical 修复：路径穿越防护
+    // 拒绝 @file:../../../etc/passwd 这类逃逸工作目录的引用
+    if let Err(msg) = ensure_path_within_dir(&full_path, working_dir) {
+        return ExpandedReference {
+            reference: reference.clone(),
+            content: String::new(),
+            estimated_tokens: 0,
+            success: false,
+            error: Some(msg),
+        };
+    }
 
     match tokio::fs::read_to_string(&full_path).await {
         Ok(content) => {
@@ -430,12 +447,127 @@ fn expand_docs(reference: &ContextReference, working_dir: &str) -> ExpandedRefer
     }
 }
 
-/// 展开 URL 引用：返回提示信息（实际 URL 获取由 web_fetch 工具负责）
-fn expand_url(reference: &ContextReference) -> ExpandedReference {
-    let content = format!(
-        "URL 引用: {}\n（提示：URL 内容获取由 web_fetch 工具负责，请使用 web_fetch 工具获取该 URL 的实际内容）",
-        reference.target
+/// 展开 URL 引用：F1 改造为实际获取 URL 内容
+///
+/// 此前仅返回提示文字"请使用 web_fetch 工具获取"，需要 LLM 多一次工具调用。
+/// F1 改为在消息预处理阶段直接调用 `cncoder_tools::fetch_url_for_context`
+/// 自动获取 URL 内容并注入对话上下文，对标 Cursor 的 @url 自动展开。
+///
+/// 复用 cncoder-tools 中 execute_web_fetch 的 SSRF 防护、HTML→Markdown 转换、
+/// 长度截断逻辑，避免在 cncoder-core 中重新引入 reqwest 依赖。
+async fn expand_url(reference: &ContextReference) -> ExpandedReference {
+    const MAX_URL_LENGTH: usize = 50_000;
+    match cncoder_tools::fetch_url_for_context(&reference.target, MAX_URL_LENGTH).await {
+        Ok(content) => {
+            let tokens = TokenCounter::count_tokens(&content);
+            ExpandedReference {
+                reference: reference.clone(),
+                content,
+                estimated_tokens: tokens,
+                success: true,
+                error: None,
+            }
+        }
+        Err(e) => ExpandedReference {
+            reference: reference.clone(),
+            content: String::new(),
+            estimated_tokens: 0,
+            success: false,
+            error: Some(format!("获取 URL '{}' 失败: {}", reference.target, e)),
+        },
+    }
+}
+
+/// 展开目录引用：F1 新增
+///
+/// 递归收集目录下的源代码与文档文件，输出文件树概览 + 每个文件的头部内容。
+/// 对标 Cursor 的 @folder 引用和 Continue 的 directory context provider。
+///
+/// 限制：
+/// - 最多 200 个文件（避免大目录爆炸）
+/// - 每个文件最多展示 50 行（避免单个文件占满上下文）
+/// - 总大小限制 100 KB
+async fn expand_folder(reference: &ContextReference, working_dir: &str) -> ExpandedReference {
+    let target_path = Path::new(&reference.target);
+    let full_path = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        Path::new(working_dir).join(target_path)
+    };
+
+    // Bug Critical 修复：路径穿越防护（与 expand_file 一致）
+    if let Err(msg) = ensure_path_within_dir(&full_path, working_dir) {
+        return ExpandedReference {
+            reference: reference.clone(),
+            content: String::new(),
+            estimated_tokens: 0,
+            success: false,
+            error: Some(msg),
+        };
+    }
+
+    if !full_path.is_dir() {
+        return ExpandedReference {
+            reference: reference.clone(),
+            content: String::new(),
+            estimated_tokens: 0,
+            success: false,
+            error: Some(format!("不是目录: {}", full_path.display())),
+        };
+    }
+
+    // 收集文件（源代码 + Markdown + 配置文件）
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_files(&full_path, &mut files, 200, is_folder_context_file);
+
+    const MAX_PER_FILE_LINES: usize = 50;
+    const MAX_TOTAL_BYTES: usize = 100 * 1024;
+    const MAX_DISPLAY_FILES: usize = 50;
+
+    let mut content = format!(
+        "目录 {}（共 {} 个文件，展示前 {} 个）：\n\n",
+        reference.target,
+        files.len(),
+        files.len().min(MAX_DISPLAY_FILES)
     );
+
+    let mut total_bytes = content.len();
+    for (idx, f) in files.iter().take(MAX_DISPLAY_FILES).enumerate() {
+        if total_bytes >= MAX_TOTAL_BYTES {
+            content.push_str(&format!(
+                "\n... (已达到 {} KB 上限，剩余 {} 个文件未展示)\n",
+                MAX_TOTAL_BYTES / 1024,
+                files.len() - idx
+            ));
+            break;
+        }
+
+        let rel = f
+            .strip_prefix(&full_path)
+            .unwrap_or(f)
+            .to_string_lossy()
+            .to_string();
+
+        // 同步读取（文件通常很小，避免 spawn 多个 tokio task）
+        match std::fs::read_to_string(f) {
+            Ok(text) => {
+                let lines: Vec<&str> = text.lines().take(MAX_PER_FILE_LINES).collect();
+                let head = lines.join("\n");
+                let truncated_note = if text.lines().count() > MAX_PER_FILE_LINES {
+                    format!("  ({} 行，已截断到 {} 行)", text.lines().count(), MAX_PER_FILE_LINES)
+                } else {
+                    String::new()
+                };
+                let block = format!("--- {}{} ---\n{}\n\n", rel, truncated_note, head);
+                total_bytes += block.len();
+                content.push_str(&block);
+            }
+            Err(e) => {
+                content.push_str(&format!("--- {} (读取失败: {}) ---\n\n", rel, e));
+            }
+        }
+    }
+
     let tokens = TokenCounter::count_tokens(&content);
     ExpandedReference {
         reference: reference.clone(),
@@ -518,6 +650,21 @@ fn is_markdown_file(path: &Path) -> bool {
     )
 }
 
+/// 判断路径是否为目录引用可展示的文件（源代码 + Markdown + 常见配置文件）
+///
+/// 用于 `@folder:` 引用展开时筛选目录下值得展示的文件，
+/// 比纯源代码筛选更宽松（包含 .toml/.json/.yaml/.yml/.ini/.cfg 等）。
+fn is_folder_context_file(path: &Path) -> bool {
+    if is_source_file(path) || is_markdown_file(path) {
+        return true;
+    }
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("toml") | Some("json") | Some("yaml") | Some("yml")
+            | Some("ini") | Some("cfg") | Some("conf") | Some("txt")
+    )
+}
+
 /// 递归收集文件，跳过忽略目录，最多收集 max_files 个
 ///
 /// 使用函数指针 `fn(&Path) -> bool` 而非泛型，避免递归调用时
@@ -556,10 +703,76 @@ fn collect_files(
 fn reference_label(reference: &ContextReference) -> String {
     match reference.ref_type {
         ReferenceType::File => format!("[文件: {}]", reference.target),
+        ReferenceType::Folder => format!("[目录: {}]", reference.target),
         ReferenceType::Symbol => format!("[符号: {}]", reference.target),
         ReferenceType::Docs => format!("[文档: {}]", reference.target),
         ReferenceType::Url => format!("[URL: {}]", reference.target),
     }
+}
+
+// =============================================================================
+// 路径穿越防护（Bug Critical 修复）
+// =============================================================================
+
+/// 校验 `target` 解析后的绝对路径必须位于 `working_dir` 之内。
+///
+/// 该函数优先使用 `canonicalize` 解析符号链接与 `..`，若任一端 canonicalize 失败
+/// （例如路径尚未存在），则降级为词法规范化，仅剥离 `.`/`..` 与多余分隔符。
+///
+/// 关键：两端必须使用同一种规范化方式，避免 `\\?\C:\...`（canonicalize 在 Windows
+/// 上的扩展路径语法）与 `C:\...`（词法规范化）混用导致 `starts_with` 误判。
+///
+/// 返回 `Err(String)` 时附带中文错误描述，调用方可直接作为 ExpandedReference.error。
+fn ensure_path_within_dir(target: &Path, working_dir: &str) -> Result<(), String> {
+    use std::path::Component;
+
+    let base = Path::new(working_dir);
+
+    /// 词法规范化：剥离 `.`/`..`，保留 Prefix 与 RootDir。
+    /// 不解析符号链接，不调用文件系统，可在路径不存在时使用。
+    fn lexical_normalize(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    let popped = out.pop();
+                    if !popped {
+                        out.push("..");
+                    }
+                }
+                Component::RootDir => {
+                    // 使用 OS 原生根分隔符（Windows 下 PathBuf::push("") 会追加 `\`）
+                    out.push(Component::RootDir.as_os_str());
+                }
+                Component::Normal(p) => out.push(p),
+                Component::Prefix(p) => out.push(p.as_os_str()),
+            }
+        }
+        out
+    }
+
+    // 优先尝试 canonicalize 两端；只要任一失败，两端都改用词法规范化，
+    // 避免扩展路径语法与普通路径混用导致 starts_with 误判
+    let (base_norm, target_norm) = match (base.canonicalize(), target.canonicalize()) {
+        (Ok(b), Ok(t)) => (b, t),
+        _ => (lexical_normalize(base), lexical_normalize(target)),
+    };
+
+    // 若 base_norm 为空（极端情况），无法校验，直接通过
+    if base_norm.as_os_str().is_empty() {
+        return Ok(());
+    }
+
+    // target 必须以 base 为前缀
+    if !target_norm.starts_with(&base_norm) {
+        return Err(format!(
+            "拒绝访问工作目录之外的路径: {}（工作目录: {}）",
+            target.display(),
+            base.display()
+        ));
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -635,6 +848,15 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_folder_reference() {
+        let refs = parse_references("扫描 @folder:src/components 整个目录");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].ref_type, ReferenceType::Folder);
+        assert_eq!(refs[0].target, "src/components");
+        assert_eq!(refs[0].raw, "@folder:src/components");
+    }
+
+    #[test]
     fn test_parse_edge_cases() {
         // 空字符串
         assert!(parse_references("").is_empty());
@@ -652,12 +874,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_expand_file_reference_nonexistent() {
+        // Bug Critical 修复后：target 必须在 working_dir 之内才允许访问
+        let temp_dir = tempfile::tempdir().unwrap();
+        let working_dir = temp_dir.path().to_string_lossy().to_string();
         let reference = ContextReference {
             ref_type: ReferenceType::File,
-            target: "/nonexistent/path/to/file.rs".to_string(),
-            raw: "@file:/nonexistent/path/to/file.rs".to_string(),
+            target: "nonexistent/path/to/file.rs".to_string(),
+            raw: "@file:nonexistent/path/to/file.rs".to_string(),
         };
-        let result = expand_reference(&reference, "/tmp").await;
+        let result = expand_reference(&reference, &working_dir).await;
         assert!(!result.success);
         assert!(result.error.is_some());
         assert!(result.error.as_ref().unwrap().contains("读取文件"));
@@ -677,7 +902,9 @@ mod tests {
             target: file_path.to_string_lossy().to_string(),
             raw: format!("@file:{}", file_path.display()),
         };
-        let result = expand_reference(&reference, "/tmp").await;
+        // working_dir 与 target 一致（同为 temp_dir），路径校验通过
+        let working_dir = temp_dir.path().to_string_lossy().to_string();
+        let result = expand_reference(&reference, &working_dir).await;
         assert!(result.success);
         assert!(result.content.contains("fn main()"));
         assert!(result.content.contains("println!"));
@@ -704,17 +931,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_expand_url_reference() {
+    async fn test_expand_url_reference_invalid() {
+        // 无效 URL 应当返回失败结果（而非 panic）
+        let reference = ContextReference {
+            ref_type: ReferenceType::Url,
+            target: "not-a-valid-url".to_string(),
+            raw: "@url:not-a-valid-url".to_string(),
+        };
+        let result = expand_reference(&reference, "/tmp").await;
+        assert!(!result.success);
+        assert!(result.error.is_some());
+        assert_eq!(result.estimated_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn test_expand_url_reference_network() {
+        // 真实 URL 抓取：网络可用时应成功，网络不可用时容许失败
         let reference = ContextReference {
             ref_type: ReferenceType::Url,
             target: "https://example.com".to_string(),
             raw: "@url:https://example.com".to_string(),
         };
         let result = expand_reference(&reference, "/tmp").await;
-        assert!(result.success);
-        assert!(result.content.contains("https://example.com"));
-        assert!(result.content.contains("web_fetch"));
-        assert!(result.estimated_tokens > 0);
+        // 网络可达时验证内容，不可达时仅验证不 panic
+        if result.success {
+            assert!(result.estimated_tokens > 0);
+            // example.com 通常返回 Example Domain 文本
+            assert!(
+                result.content.to_lowercase().contains("example domain")
+                    || !result.content.is_empty()
+            );
+        } else {
+            // 网络失败时应当带错误信息
+            assert!(result.error.is_some());
+        }
     }
 
     #[tokio::test]
@@ -779,6 +1029,94 @@ mod tests {
         let result = expand_reference(&reference, "/tmp").await;
         assert!(!result.success);
         assert!(result.error.as_ref().unwrap().contains("未找到文档"));
+    }
+
+    #[tokio::test]
+    async fn test_expand_folder_reference_success() {
+        // 创建临时目录并写入多个文件
+        let temp_dir = tempfile::tempdir().unwrap();
+        let sub_dir = temp_dir.path().join("sub");
+        std::fs::create_dir(&sub_dir).unwrap();
+        std::fs::write(temp_dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(temp_dir.path().join("lib.rs"), "pub fn lib_fn() {}\n").unwrap();
+        std::fs::write(sub_dir.join("mod.rs"), "pub mod inner {}\n").unwrap();
+        std::fs::write(temp_dir.path().join("README.md"), "# Title\n\nDocs.\n").unwrap();
+        // 应被忽略的目录
+        let ignore_dir = temp_dir.path().join("target");
+        std::fs::create_dir(&ignore_dir).unwrap();
+        std::fs::write(ignore_dir.join("ignored.rs"), "ignored\n").unwrap();
+
+        let reference = ContextReference {
+            ref_type: ReferenceType::Folder,
+            target: temp_dir.path().to_string_lossy().to_string(),
+            raw: format!("@folder:{}", temp_dir.path().display()),
+        };
+        // Bug Critical 修复后：working_dir 必须与 target 一致才通过路径校验
+        let working_dir = temp_dir.path().to_string_lossy().to_string();
+        let result = expand_reference(&reference, &working_dir).await;
+        assert!(result.success);
+        assert!(result.estimated_tokens > 0);
+        // 应包含所有源代码与 Markdown 文件
+        assert!(result.content.contains("main.rs"));
+        assert!(result.content.contains("fn main()"));
+        assert!(result.content.contains("lib.rs"));
+        assert!(result.content.contains("pub fn lib_fn"));
+        assert!(result.content.contains("mod.rs"));
+        assert!(result.content.contains("README.md"));
+        // target 目录应被跳过
+        assert!(!result.content.contains("ignored.rs"));
+    }
+
+    #[tokio::test]
+    async fn test_expand_folder_reference_not_a_dir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("not_a_dir.txt");
+        std::fs::write(&file_path, "hello").unwrap();
+
+        let reference = ContextReference {
+            ref_type: ReferenceType::Folder,
+            target: file_path.to_string_lossy().to_string(),
+            raw: format!("@folder:{}", file_path.display()),
+        };
+        // Bug Critical 修复后：working_dir 必须与 target 一致才通过路径校验
+        let working_dir = temp_dir.path().to_string_lossy().to_string();
+        let result = expand_reference(&reference, &working_dir).await;
+        assert!(!result.success);
+        assert!(result.error.as_ref().unwrap().contains("不是目录"));
+    }
+
+    #[tokio::test]
+    async fn test_expand_folder_reference_relative_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+
+        let reference = ContextReference {
+            ref_type: ReferenceType::Folder,
+            target: ".".to_string(),
+            raw: "@folder:.".to_string(),
+        };
+        let working_dir = temp_dir.path().to_string_lossy().to_string();
+        let result = expand_reference(&reference, &working_dir).await;
+        assert!(result.success);
+        assert!(result.content.contains("a.rs"));
+        assert!(result.content.contains("fn a()"));
+    }
+
+    #[tokio::test]
+    async fn test_expand_folder_reference_empty_dir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let reference = ContextReference {
+            ref_type: ReferenceType::Folder,
+            target: temp_dir.path().to_string_lossy().to_string(),
+            raw: format!("@folder:{}", temp_dir.path().display()),
+        };
+        // Bug Critical 修复后：working_dir 必须与 target 一致才通过路径校验
+        let working_dir = temp_dir.path().to_string_lossy().to_string();
+        let result = expand_reference(&reference, &working_dir).await;
+        // 空目录仍应成功返回（只是没有文件内容）
+        assert!(result.success);
+        assert!(result.content.contains("共 0 个文件"));
     }
 
     #[tokio::test]
@@ -900,5 +1238,106 @@ mod tests {
         let refs = parse_references(text);
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].target, "real.rs");
+    }
+
+    // =========================================================================
+    // Bug Critical 回归测试：路径穿越防护
+    // =========================================================================
+
+    #[test]
+    fn test_ensure_path_within_dir_accepts_inner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let working = tmp.path().to_string_lossy().to_string();
+        let target = tmp.path().join("src/main.rs");
+        assert!(ensure_path_within_dir(&target, &working).is_ok());
+    }
+
+    #[test]
+    fn test_ensure_path_within_dir_rejects_parent_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let working = tmp.path().to_string_lossy().to_string();
+        // 构造 .. 逃逸路径
+        let target = tmp.path().join("../../../etc/passwd");
+        assert!(ensure_path_within_dir(&target, &working).is_err());
+    }
+
+    #[test]
+    fn test_ensure_path_within_dir_rejects_absolute_outside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let working = tmp.path().to_string_lossy().to_string();
+        // 绝对路径指向工作目录外（跨驱动器或根目录外）
+        let target = if cfg!(windows) {
+            std::path::PathBuf::from("C:\\Windows\\System32\\drivers\\etc\\hosts")
+        } else {
+            std::path::PathBuf::from("/etc/passwd")
+        };
+        assert!(ensure_path_within_dir(&target, &working).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_expand_file_rejects_path_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let working = tmp.path().to_string_lossy().to_string();
+
+        // 在 tmp 外部准备一个敏感文件
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "TOP SECRET").unwrap();
+
+        // 通过 ../ 逃逸引用外部文件
+        let rel = pathdiff_relpath(tmp.path(), &secret);
+        let reference = ContextReference {
+            ref_type: ReferenceType::File,
+            target: rel,
+            raw: "@file:../secret.txt".to_string(),
+        };
+        let result = expand_reference(&reference, &working).await;
+        assert!(!result.success, "应拒绝路径穿越引用");
+        assert!(
+            result.error.unwrap_or_default().contains("工作目录之外"),
+            "错误信息应提示路径越权"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_expand_folder_rejects_path_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let working = tmp.path().to_string_lossy().to_string();
+
+        let outside = tempfile::tempdir().unwrap();
+        let rel = pathdiff_relpath(tmp.path(), outside.path());
+        let reference = ContextReference {
+            ref_type: ReferenceType::Folder,
+            target: rel,
+            raw: "@folder:../outside".to_string(),
+        };
+        let result = expand_reference(&reference, &working).await;
+        assert!(!result.success, "应拒绝目录穿越引用");
+        assert!(
+            result.error.unwrap_or_default().contains("工作目录之外"),
+            "错误信息应提示路径越权"
+        );
+    }
+
+    /// 计算从 base 到 target 的相对路径（用于测试构造逃逸路径）
+    fn pathdiff_relpath(base: &Path, target: &Path) -> String {
+        let base_components: Vec<_> = base.components().collect();
+        let target_components: Vec<_> = target.components().collect();
+        let common = base_components
+            .iter()
+            .zip(target_components.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let up_count = base_components.len() - common;
+        let mut rel = PathBuf::new();
+        for _ in 0..up_count {
+            rel.push("..");
+        }
+        for comp in &target_components[common..] {
+            if let std::path::Component::Normal(p) = comp {
+                rel.push(p);
+            }
+        }
+        rel.to_string_lossy().to_string()
     }
 }

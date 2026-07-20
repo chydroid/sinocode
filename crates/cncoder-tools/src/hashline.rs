@@ -423,7 +423,7 @@ async fn apply_hash_replace(
 
     let new_file_content = replace_line_by_number(&content, target.line_number, new_content);
 
-    tokio::fs::write(&full_path, &new_file_content)
+    crate::atomic_write_file(&full_path, new_file_content.as_bytes())
         .await
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "hash_edit".to_string(),
@@ -462,7 +462,7 @@ async fn apply_hash_delete(
     let target = locate_target_line(&content, hash, anchor_hash, anchor_position)?;
     let new_file_content = delete_line_by_number(&content, target.line_number);
 
-    tokio::fs::write(&full_path, &new_file_content)
+    crate::atomic_write_file(&full_path, new_file_content.as_bytes())
         .await
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "hash_edit".to_string(),
@@ -503,7 +503,7 @@ async fn apply_hash_insert(
     };
     let new_file_content = insert_at_line(&content, insert_line, insert_content);
 
-    tokio::fs::write(&full_path, &new_file_content)
+    crate::atomic_write_file(&full_path, new_file_content.as_bytes())
         .await
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "hash_edit".to_string(),
@@ -595,7 +595,7 @@ async fn apply_hash_replace_range(
 
     let new_file_content = replace_line_range(&content, start_line, end_line, new_content);
 
-    tokio::fs::write(&full_path, &new_file_content)
+    crate::atomic_write_file(&full_path, new_file_content.as_bytes())
         .await
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "hash_edit".to_string(),

@@ -703,6 +703,7 @@ fn tool_aliases(tool_name: &str) -> Vec<&str> {
         "insert_at_line" => aliases.extend_from_slice(&["InsertAtLine", "insertAtLine"]),
         "replace_lines" => aliases.extend_from_slice(&["ReplaceLines", "replaceLines"]),
         "multi_edit" => aliases.extend_from_slice(&["MultiEdit", "multiEdit", "multi_replace"]),
+        "multi_file_edit" => aliases.extend_from_slice(&["MultiFileEdit", "multiFileEdit", "multi_file"]),
         "syntax_aware_edit" => aliases.extend_from_slice(&["SyntaxAwareEdit", "syntaxEdit", "refactor"]),
         "undo_edit" => aliases.extend_from_slice(&["UndoEdit", "undo"]),
         "run_command" => aliases.extend_from_slice(&["Bash", "bash", "Command", "command"]),

@@ -203,6 +203,42 @@ impl ToolExecutor {
         }
     }
 
+    /// 克隆执行器但隔离所有可变共享状态
+    ///
+    /// Bug Critical 修复：批量任务（`execute_batch_tasks`）中原本使用 `clone()`
+    /// 浅克隆 ToolExecutor，由于内部所有共享字段（undo_stack、redo_stack、
+    /// background_processes、recent_calls、result_cache）都是 `Arc<Mutex<...>>`，
+    /// 多个并发任务会污染彼此的撤销栈、Doom Loop 检测计数、后台进程表等。
+    ///
+    /// 此方法创建新的 ToolExecutor：
+    /// - **保留共享的只读部分**：`registry`（工具注册表）、`permission_rules`（权限规则）
+    /// - **复制 `mcp_clients` 的 Arc 句柄**：MCP 客户端本身是有状态的，应跨任务共享
+    /// - **重置所有可变状态**：undo/redo 栈、background_processes、recent_calls、result_cache
+    ///
+    /// 调用方应在调用此方法后通过 `context_mut()` 修改 working_dir 等上下文字段。
+    pub fn clone_isolated(&self) -> Self {
+        Self {
+            // 只读部分：直接克隆 Arc 句柄
+            registry: Arc::clone(&self.registry),
+            // 上下文：克隆结构体（ToolContext 内部 Arc 字段仍共享，但 working_dir 等字段独立）
+            context: self.context.clone(),
+            // MCP 客户端：跨任务共享（避免每个批量任务重建连接）
+            mcp_clients: Arc::clone(&self.mcp_clients),
+            // 可变状态：全部重置为空
+            undo_stack: Arc::new(Mutex::new(Vec::new())),
+            redo_stack: Arc::new(Mutex::new(Vec::new())),
+            background_processes: Arc::new(Mutex::new(HashMap::new())),
+            background_process_counter: Arc::new(AtomicU64::new(1)),
+            recent_calls: Arc::new(Mutex::new(VecDeque::with_capacity(12))),
+            doom_loop_threshold: self.doom_loop_threshold,
+            // 权限规则：跨任务共享（/permissions 命令的修改应即时生效）
+            permission_rules: Arc::clone(&self.permission_rules),
+            // 结果缓存：每个任务独立，避免缓存污染
+            result_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            result_cache_capacity: self.result_cache_capacity,
+        }
+    }
+
     /// 检测 Doom Loop（相同工具+参数重复调用）
     ///
     /// 返回 `Some(重复次数)` 表示检测到 Doom Loop，应拒绝执行。
@@ -1174,18 +1210,44 @@ impl ToolExecutor {
                     }
                     Err(_) => {
                         warn!(
-                            "execute_mcp_tool: 工具 '{}' 调用超时（60秒），服务器 '{}' 可能无响应，正在终止进程树",
+                            "execute_mcp_tool: 工具 '{}' 调用超时（60秒），服务器 '{}' 无响应，标记不健康并终止进程树",
                             actual_tool_name, server_name
                         );
-                        // 修复：超时后 stop 操作也加 5 秒超时，避免 stop 本身无限阻塞
-                        // 导致客户端锁被长时间持有。stop 超时时记录警告并放弃 stop。
+                        // Bug M2 修复：超时后主动标记不健康并调度重启，
+                        // 避免后续调用持续失败（health_check 内含指数退避 3 次重连）
+                        // 1. 标记不健康，让 watchdog 跳过 is_alive 短路
+                        client.mark_unhealthy();
+                        // 2. stop 加 5 秒超时，避免 stop 本身无限阻塞
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(5),
                             client.stop(),
                         ).await;
+                        // 3. 释放锁：drop(client) 后才能在 spawn 中再次获取
+                        drop(client);
+                        // 4. 立即异步尝试重启（不阻塞当前调用返回错误）
+                        //    health_check 内含指数退避 3 次重试，失败时仅记录错误日志
+                        let client_arc_clone = client_arc.clone();
+                        let server_name_clone = server_name.to_string();
+                        tokio::spawn(async move {
+                            let mut guard = client_arc_clone.lock().await;
+                            if !guard.health_check().await {
+                                tracing::error!(
+                                    "MCP 服务器 '{}' 超时后自动重启失败，需手动 reload",
+                                    server_name_clone
+                                );
+                            } else {
+                                tracing::info!(
+                                    "MCP 服务器 '{}' 超时后自动重启成功",
+                                    server_name_clone
+                                );
+                            }
+                        });
                         return Err(ToolError::ExecutionFailed {
                             tool: tool_name.to_string(),
-                            message: format!("MCP 工具调用超时 (60秒) (服务器: '{}', 工具: '{}')", server_name, actual_tool_name),
+                            message: format!(
+                                "MCP 工具调用超时 (60秒) (服务器: '{}', 工具: '{}')，服务器已调度重启",
+                                server_name, actual_tool_name
+                            ),
                         });
                     }
                 }
@@ -2103,6 +2165,7 @@ impl ToolExecutor {
                 | "insert_at_line"
                 | "replace_lines"
                 | "multi_edit"
+                | "multi_file_edit"
                 | "syntax_aware_edit"
         )
     }
@@ -2196,6 +2259,17 @@ impl ToolExecutor {
             }
             "hash_edit" => {
                 // hash_edit 的 edits 数组中每个操作都有 file_path
+                args.get("edits")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|op| op.get("file_path").and_then(|v| v.as_str()).map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            "multi_file_edit" => {
+                // multi_file_edit 的 edits 数组中每个操作都有 file_path
                 args.get("edits")
                     .and_then(|v| v.as_array())
                     .map(|arr| {
@@ -2305,6 +2379,7 @@ async fn match_tool_and_execute(
         "insert_at_line" => execute_insert_at_line(args, context).await,
         "replace_lines" => execute_replace_lines(args, context).await,
         "multi_edit" => execute_multi_edit(args, context).await,
+        "multi_file_edit" => execute_multi_file_edit(args, context).await,
         "syntax_aware_edit" => execute_syntax_aware_edit(args, context).await,
         // undo_edit 在 ToolExecutor::execute 中作为特殊用例处理（需访问撤销栈）
         "search_files" => execute_search_files(args, context).await,
@@ -3164,8 +3239,8 @@ async fn execute_write_file(
         })?;
     }
 
-    // 写入文件
-    tokio::fs::write(&full_path, content).await.map_err(|e| {
+    // 写入文件（Bug High 修复：原子写入，避免崩溃时留下半截文件）
+    crate::atomic_write_file(&full_path, content.as_bytes()).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "write_file".to_string(),
             message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
@@ -3354,8 +3429,11 @@ async fn execute_edit_file(
 }
 
 /// 写入编辑后的文件内容
+///
+/// Bug High 修复：使用原子写入（temp file + rename + fsync），
+/// 避免进程崩溃/磁盘满时原文件被截断为半截内容。
 fn write_edit_file(full_path: &Path, new_content: &str) -> ToolResult<()> {
-    std::fs::write(full_path, new_content).map_err(|e| ToolError::ExecutionFailed {
+    crate::atomic_write_file_sync(full_path, new_content.as_bytes()).map_err(|e| ToolError::ExecutionFailed {
         tool: "edit_file".to_string(),
         message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
     })
@@ -3743,6 +3821,228 @@ async fn execute_multi_edit(
         details.join("\n")
     );
     Ok(ToolExecutionResult::success("multi_edit", summary))
+}
+
+/// 执行 multi_file_edit：对多个文件执行原子查找替换（事务保证）
+///
+/// 参数:
+/// - description (必需): 事务描述
+/// - edits (必需): 多文件编辑操作列表，每个元素包含 file_path / old_str / new_str
+///
+/// 原子性保证（两阶段提交）：
+/// 1. 阶段一（验证）：读取所有目标文件，在内存中应用每处替换，校验 old_str 唯一匹配。
+///    阶段一任一失败立即返回错误，所有文件保持原状（无任何 IO 写入）。
+/// 2. 阶段二（事务）：开启 EditTransaction 事务（若配置了回调），逐文件写入，
+///    全部成功则提交；任一写入失败则回滚（CheckpointManager 还原文件到事务开始前）。
+///
+/// 若 `edit_transaction_callback` 未配置，退化为非事务模式：
+/// 逐文件应用替换，任一失败时已写入的文件不会回滚（行为同多次 edit_file 串行调用）。
+/// 此时阶段一仍提供"先校验全部 old_str 再开始写入"的弱原子性保证。
+///
+/// 对同一文件的多处替换：阶段一用 HashMap 聚合，按 multi_edit 风格在内存中串行应用，
+/// 避免后写入覆盖先写入的问题。
+async fn execute_multi_file_edit(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let description = get_string_arg(args, "description").map_err(|_| ToolError::InvalidArguments {
+        tool: "multi_file_edit".to_string(),
+        message: "缺少必需参数 description".to_string(),
+    })?;
+
+    let edits = args
+        .get("edits")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "multi_file_edit".to_string(),
+            message: "缺少必需参数 edits（应为数组）".to_string(),
+        })?;
+
+    if edits.is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: "multi_file_edit".to_string(),
+            message: "edits 不能为空数组".to_string(),
+        });
+    }
+
+    // ── 阶段一：解析 + 校验所有 edits，按文件聚合并在内存中应用替换 ──
+    // 使用 Vec 而非 HashMap 以保持稳定顺序（基于首次出现的文件路径）
+    use std::collections::HashMap;
+    let mut file_order: Vec<String> = Vec::new();
+    let mut file_index: HashMap<String, usize> = HashMap::new();
+    // 每个文件累计的 (old_str, new_str) 列表
+    let mut file_edits: Vec<Vec<(String, String)>> = Vec::new();
+    // 每个文件对应的解析后全路径
+    let mut file_full_paths: Vec<std::path::PathBuf> = Vec::new();
+
+    for (idx, edit) in edits.iter().enumerate() {
+        let file_path = edit
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolError::InvalidArguments {
+                tool: "multi_file_edit".to_string(),
+                message: format!("edits[{}].file_path 缺失或非字符串", idx),
+            })?;
+        let old_str = edit
+            .get("old_str")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolError::InvalidArguments {
+                tool: "multi_file_edit".to_string(),
+                message: format!("edits[{}].old_str 缺失或非字符串", idx),
+            })?;
+        let new_str = edit
+            .get("new_str")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolError::InvalidArguments {
+                tool: "multi_file_edit".to_string(),
+                message: format!("edits[{}].new_str 缺失或非字符串", idx),
+            })?;
+        if old_str.is_empty() {
+            return Err(ToolError::InvalidArguments {
+                tool: "multi_file_edit".to_string(),
+                message: format!("edits[{}].old_str 不能为空字符串", idx),
+            });
+        }
+
+        // 按文件路径聚合（首次出现时创建条目并解析全路径）
+        let slot = if let Some(&i) = file_index.get(file_path) {
+            i
+        } else {
+            let full_path = resolve_path(file_path, context)?;
+            let i = file_order.len();
+            file_index.insert(file_path.to_string(), i);
+            file_order.push(file_path.to_string());
+            file_edits.push(Vec::new());
+            file_full_paths.push(full_path);
+            i
+        };
+        file_edits[slot].push((old_str.to_string(), new_str.to_string()));
+    }
+
+    // 对每个文件：读取 → 串行应用所有替换 → 校验每处 old_str 唯一匹配
+    // 全部成功后保存 new_content，任一失败立即返回（无 IO 写入）
+    let mut pending_writes: Vec<(std::path::PathBuf, String)> = Vec::with_capacity(file_order.len());
+
+    for (slot, edits_for_file) in file_edits.iter().enumerate() {
+        let full_path = &file_full_paths[slot];
+        let file_display = full_path.display().to_string();
+
+        let mut content = tokio::fs::read_to_string(full_path).await.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "multi_file_edit".to_string(),
+                message: format!("读取文件 '{}' 失败: {}", file_display, e),
+            }
+        })?;
+
+        for (sub_idx, (old_str, new_str)) in edits_for_file.iter().enumerate() {
+            let match_count = content.matches(old_str.as_str()).count();
+            if match_count == 0 {
+                return Err(ToolError::ExecutionFailed {
+                    tool: "multi_file_edit".to_string(),
+                    message: format!(
+                        "文件 '{}' 第 {} 处编辑: 未找到 old_str（原子性失败，未写入任何文件）",
+                        file_display,
+                        sub_idx + 1
+                    ),
+                });
+            }
+            if match_count > 1 {
+                return Err(ToolError::ExecutionFailed {
+                    tool: "multi_file_edit".to_string(),
+                    message: format!(
+                        "文件 '{}' 第 {} 处编辑: old_str 在文件中有 {} 处匹配，必须唯一匹配（原子性失败，未写入任何文件）",
+                        file_display,
+                        sub_idx + 1,
+                        match_count
+                    ),
+                });
+            }
+            // 串行应用：后续替换基于前面替换的结果
+            content = content.replacen(old_str.as_str(), new_str.as_str(), 1);
+        }
+
+        pending_writes.push((full_path.clone(), content));
+    }
+
+    // ── 阶段二：开启事务（若配置了回调）──
+    let tx_callback = context.edit_transaction_callback.as_ref();
+    let tx_id: Option<String> = if let Some(cb) = tx_callback {
+        let affected: Vec<String> = file_order.clone();
+        match cb.begin_transaction(description, affected).await {
+            Ok(id) => Some(id),
+            Err(e) => {
+                return Err(ToolError::ExecutionFailed {
+                    tool: "multi_file_edit".to_string(),
+                    message: format!("开启事务失败: {}", e),
+                });
+            }
+        }
+    } else {
+        None
+    };
+
+    // ── 阶段三：逐文件写入，任一失败则回滚 ──
+    for (i, (full_path, new_content)) in pending_writes.iter().enumerate() {
+        if let Err(e) = tokio::fs::write(full_path, new_content).await {
+            // 写入失败：若开启了事务则回滚
+            if let (Some(cb), Some(id)) = (tx_callback, tx_id.as_ref()) {
+                let _ = cb.rollback_transaction(id).await;
+            }
+            return Err(ToolError::ExecutionFailed {
+                tool: "multi_file_edit".to_string(),
+                message: format!(
+                    "写入文件 '{}' 失败（已回滚到事务开始前状态）: {}",
+                    full_path.display(),
+                    e
+                ),
+            });
+        }
+        // 记录操作数（便于审计）
+        if let (Some(cb), Some(id)) = (tx_callback, tx_id.as_ref()) {
+            let _ = cb.record_operation(id).await;
+        }
+        let _ = i; // 占位避免 unused 警告
+    }
+
+    // ── 阶段四：提交事务（若开启）──
+    if let (Some(cb), Some(id)) = (tx_callback, tx_id.as_ref()) {
+        if let Err(e) = cb.commit_transaction(id).await {
+            // 提交失败：尝试回滚保护
+            let _ = cb.rollback_transaction(id).await;
+            return Err(ToolError::ExecutionFailed {
+                tool: "multi_file_edit".to_string(),
+                message: format!("提交事务失败: {}", e),
+            });
+        }
+    }
+
+    // 生成摘要
+    let mut details = String::new();
+    let mut total_edits = 0usize;
+    for (i, (full_path, _)) in pending_writes.iter().enumerate() {
+        let n = file_edits[i].len();
+        total_edits += n;
+        details.push_str(&format!(
+            "  #{}: {} ({} 处替换)\n",
+            i + 1,
+            full_path.display(),
+            n
+        ));
+    }
+    let tx_note = if tx_id.is_some() {
+        "（事务已提交）"
+    } else {
+        "（未启用事务回调，仅阶段一校验保护）"
+    };
+    let summary = format!(
+        "✓ 多文件原子编辑完成{}：{} 个文件、{} 处替换\n描述: {}\n{}",
+        tx_note,
+        pending_writes.len(),
+        total_edits,
+        description,
+        details
+    );
+    Ok(ToolExecutionResult::success("multi_file_edit", summary))
 }
 
 /// 执行 syntax_aware_edit：语法感知编辑（重命名符号、添加导入、移除未使用导入）
@@ -6373,32 +6673,51 @@ async fn execute_archive(
 }
 
 /// 递归收集 source 下所有条目的相对路径
+///
+/// Bug High 修复：添加 visited 集合（canonicalize 后）和深度限制，
+/// 防止 symlink 环导致无限递归栈溢出。使用 symlink_metadata 不跟随 symlink。
 fn collect_entries(source: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
     let mut entries = Vec::new();
     if source.is_file() {
         entries.push(std::path::PathBuf::new());
         return Ok(entries);
     }
-    fn walk(
+    let mut visited: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+    fn walk_with_visited(
         base: &std::path::Path,
         current: &std::path::Path,
         entries: &mut Vec<std::path::PathBuf>,
+        visited: &mut std::collections::HashSet<std::path::PathBuf>,
+        depth: usize,
     ) -> std::io::Result<()> {
+        const MAX_DEPTH: usize = 64;
+        if depth > MAX_DEPTH {
+            return Ok(());
+        }
+        let canonical = current.canonicalize().unwrap_or_else(|_| current.to_path_buf());
+        if visited.contains(&canonical) {
+            return Ok(());
+        }
+        visited.insert(canonical);
         for entry in std::fs::read_dir(current)? {
             let entry = entry?;
             let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
             // 使用 unwrap_or 兜底，防止符号链接等场景下 strip_prefix 失败导致 panic
             let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
-            if path.is_dir() {
+            if file_type.is_dir() {
                 entries.push(rel);
-                walk(base, &path, entries)?;
+                walk_with_visited(base, &path, entries, visited, depth + 1)?;
             } else {
                 entries.push(rel);
             }
         }
         Ok(())
     }
-    walk(source, source, &mut entries)?;
+    walk_with_visited(source, source, &mut entries, &mut visited, 0)?;
     Ok(entries)
 }
 
@@ -10718,6 +11037,37 @@ async fn execute_check_dependencies(
 }
 
 // =============================================================================
+// F1: @url 引用上下文获取（公开 API，供 cncoder-core 调用）
+// =============================================================================
+
+/// 获取 URL 内容用于 @url 引用展开（F1）
+///
+/// 复用 `execute_web_fetch` 的 SSRF 防护、HTML→Markdown 转换、长度截断逻辑。
+/// 供 `cncoder-core::context_reference::expand_url` 在用户消息预处理阶段调用，
+/// 让 `@url:https://example.com/docs` 自动展开为实际网页内容注入对话上下文。
+///
+/// # 参数
+/// - `url`: 目标 URL（必须 http/https）
+/// - `max_length`: 最大字符数（默认 50000）
+///
+/// # 返回
+/// - `Ok(String)`: 处理后的内容（markdown/text/raw）
+/// - `Err(String)`: 错误信息（URL 无效 / SSRF 拦截 / 请求失败等）
+pub async fn fetch_url_for_context(url: &str, max_length: usize) -> Result<String, String> {
+    let args = serde_json::json!({
+        "url": url,
+        "format": "markdown",
+        "max_length": max_length,
+    });
+    let context = ToolContext::default();
+    match execute_web_fetch(&args, &context).await {
+        Ok(result) if result.success => Ok(result.content.unwrap_or_default()),
+        Ok(result) => Err(result.error.unwrap_or_else(|| "未知错误".to_string())),
+        Err(e) => Err(format!("{}", e)),
+    }
+}
+
+// =============================================================================
 // 单元测试
 // =============================================================================
 
@@ -12854,6 +13204,199 @@ mod tests {
         assert!(err.contains("空"), "错误信息应提示空数组: {}", err);
     }
 
+    // ── multi_file_edit 工具测试 ──
+
+    #[tokio::test]
+    async fn test_multi_file_edit_basic() {
+        // 两个文件，每文件一处替换，全部成功
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f1 = temp_dir.path().join("a.txt");
+        let f2 = temp_dir.path().join("b.txt");
+        std::fs::write(&f1, "alpha beta").unwrap();
+        std::fs::write(&f2, "gamma delta").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "description": "测试多文件编辑",
+            "edits": [
+                {"file_path": "a.txt", "old_str": "alpha", "new_str": "ALPHA"},
+                {"file_path": "b.txt", "old_str": "gamma", "new_str": "GAMMA"}
+            ]
+        });
+        let result = execute_multi_file_edit(&args, &context).await;
+        assert!(result.is_ok(), "multi_file_edit 应成功: {:?}", result);
+        let res = result.unwrap();
+        assert!(res.success, "应返回成功: {:?}", res.error);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "ALPHA beta");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "GAMMA delta");
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_edit_atomic_fail_no_write() {
+        // 第二个 edit 的 old_str 不存在 → 阶段一失败，两个文件都不应被修改
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f1 = temp_dir.path().join("a.txt");
+        let f2 = temp_dir.path().join("b.txt");
+        let original1 = "alpha beta";
+        let original2 = "gamma delta";
+        std::fs::write(&f1, original1).unwrap();
+        std::fs::write(&f2, original2).unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "description": "应失败的编辑",
+            "edits": [
+                {"file_path": "a.txt", "old_str": "alpha", "new_str": "ALPHA"},
+                {"file_path": "b.txt", "old_str": "not_exist", "new_str": "X"}
+            ]
+        });
+        let result = execute_multi_file_edit(&args, &context).await;
+        assert!(result.is_err(), "阶段一失败应返回错误");
+        // 原子性：阶段一失败时文件未被修改
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), original1);
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), original2);
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_edit_multiple_matches_fails() {
+        // old_str 在目标文件多处匹配 → 应失败且不写入
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f1 = temp_dir.path().join("a.txt");
+        std::fs::write(&f1, "dup dup").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "description": "多匹配应失败",
+            "edits": [
+                {"file_path": "a.txt", "old_str": "dup", "new_str": "X"}
+            ]
+        });
+        let result = execute_multi_file_edit(&args, &context).await;
+        assert!(result.is_err(), "多处匹配应失败");
+        // 原子性：失败时文件不变
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "dup dup");
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_edit_empty_edits() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({"description": "空", "edits": []});
+        let result = execute_multi_file_edit(&args, &context).await;
+        assert!(result.is_err(), "空 edits 应返回错误");
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_edit_missing_description() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "edits": [{"file_path": "a.txt", "old_str": "x", "new_str": "y"}]
+        });
+        let result = execute_multi_file_edit(&args, &context).await;
+        assert!(result.is_err(), "缺少 description 应返回错误");
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_edit_empty_old_str() {
+        // old_str 为空字符串应报错
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f1 = temp_dir.path().join("a.txt");
+        std::fs::write(&f1, "content").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "description": "测试",
+            "edits": [
+                {"file_path": "a.txt", "old_str": "", "new_str": "X"}
+            ]
+        });
+        let result = execute_multi_file_edit(&args, &context).await;
+        assert!(result.is_err(), "old_str 为空应返回错误");
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_edit_same_file_multiple_edits() {
+        // 同一文件多处编辑：聚合后串行应用，避免后写覆盖先写
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("same.txt");
+        std::fs::write(&f, "foo bar baz").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "description": "同文件多 edit",
+            "edits": [
+                {"file_path": "same.txt", "old_str": "foo", "new_str": "FOO"},
+                {"file_path": "same.txt", "old_str": "bar", "new_str": "BAR"},
+                {"file_path": "same.txt", "old_str": "baz", "new_str": "BAZ"}
+            ]
+        });
+        let result = execute_multi_file_edit(&args, &context).await;
+        assert!(result.is_ok(), "同文件多 edit 应成功: {:?}", result);
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "FOO BAR BAZ",
+            "同文件多处替换应叠加应用"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_edit_mixed_files_and_same_file() {
+        // 混合：多个不同文件 + 同一文件多处编辑
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f1 = temp_dir.path().join("a.txt");
+        let f2 = temp_dir.path().join("b.txt");
+        std::fs::write(&f1, "foo bar").unwrap();
+        std::fs::write(&f2, "hello world").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "description": "混合编辑",
+            "edits": [
+                {"file_path": "a.txt", "old_str": "foo", "new_str": "FOO"},
+                {"file_path": "b.txt", "old_str": "hello", "new_str": "HI"},
+                {"file_path": "a.txt", "old_str": "bar", "new_str": "BAR"}
+            ]
+        });
+        let result = execute_multi_file_edit(&args, &context).await;
+        assert!(result.is_ok(), "混合编辑应成功: {:?}", result);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "FOO BAR");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "HI world");
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_edit_registered() {
+        // 验证 multi_file_edit 工具已注册
+        let registry = ToolRegistry::default();
+        assert!(registry.contains("multi_file_edit"));
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_edit_via_executor() {
+        // 走完整 ToolExecutor::execute 链路（包含检查点逻辑）
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f1 = temp_dir.path().join("x.txt");
+        std::fs::write(&f1, "old_value").unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "multi_file_edit",
+                &serde_json::json!({
+                    "description": "通过 executor 执行",
+                    "edits": [
+                        {"file_path": "x.txt", "old_str": "old_value", "new_str": "new_value"}
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "executor 链路应成功: {:?}", result.error);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "new_value");
+    }
+
     // ── syntax_aware_edit 工具测试 ──
 
     #[tokio::test]
@@ -13780,5 +14323,94 @@ mod tests {
         let results = parse_ddg_results(html, 1);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].title, "Title 1");
+    }
+
+    // =========================================================================
+    // Bug Critical 回归测试：clone_isolated 状态隔离
+    // =========================================================================
+
+    #[tokio::test]
+    async fn test_clone_isolated_separates_undo_stack() {
+        // 验证 clone_isolated 后两个 executor 的 undo 栈不共享
+        let temp = TempDir::new().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp.path()));
+
+        // 在原 executor 上推入一条 undo 操作（直接操作 undo_stack）
+        {
+            let mut stack = executor.undo_stack.lock().await;
+            stack.push(UndoAction::WriteFile {
+                file_path: temp.path().join("dummy.rs").to_string_lossy().to_string(),
+                original_content: None,
+            });
+        }
+        assert_eq!(executor.undo_stack_size().await, 1, "原 executor 应有 1 条 undo");
+
+        // clone_isolated 后新 executor 的 undo 栈应为空
+        let isolated = executor.clone_isolated();
+        assert_eq!(
+            isolated.undo_stack_size().await,
+            0,
+            "clone_isolated 应创建独立的空 undo 栈"
+        );
+        assert_eq!(
+            executor.undo_stack_size().await,
+            1,
+            "原 executor 的 undo 栈不应被 clone_isolated 影响"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_clone_isolated_preserves_readonly_handles() {
+        // 验证 clone_isolated 保留只读部分的 Arc 句柄
+        let temp = TempDir::new().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp.path()));
+
+        let original_registry_ptr = Arc::as_ptr(executor.registry()) as usize;
+        let original_rules_ptr = Arc::as_ptr(&executor.permission_rules_handle()) as usize;
+
+        let isolated = executor.clone_isolated();
+        let isolated_registry_ptr = Arc::as_ptr(isolated.registry()) as usize;
+        let isolated_rules_ptr = Arc::as_ptr(&isolated.permission_rules_handle()) as usize;
+
+        assert_eq!(
+            original_registry_ptr, isolated_registry_ptr,
+            "registry 应跨 clone_isolated 共享同一 Arc"
+        );
+        assert_eq!(
+            original_rules_ptr, isolated_rules_ptr,
+            "permission_rules 应跨 clone_isolated 共享同一 Arc"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_clone_isolated_separates_doom_loop_history() {
+        // 验证 clone_isolated 后 recent_calls 不共享（Doom Loop 检测独立）
+        let temp = TempDir::new().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp.path()));
+
+        // 在原 executor 上记录一次调用
+        executor
+            .recent_calls
+            .lock()
+            .await
+            .push_back(("write_file".to_string(), 12345u64));
+
+        let isolated = executor.clone_isolated();
+        let isolated_calls = isolated.recent_calls.lock().await;
+        assert!(
+            isolated_calls.is_empty(),
+            "clone_isolated 应创建独立的空 recent_calls"
+        );
+        drop(isolated_calls);
+
+        let original_calls = executor.recent_calls.lock().await;
+        assert_eq!(
+            original_calls.len(),
+            1,
+            "原 executor 的 recent_calls 不应被影响"
+        );
     }
 }

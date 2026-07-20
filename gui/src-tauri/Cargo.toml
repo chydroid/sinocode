@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-gui"
-version = "0.1.70"
+version = "0.1.71"
 edition = "2021"
 description = "CnCoder GUI - Tauri 桌面应用"
 
@@ -33,6 +33,7 @@ cncoder-plugins = { workspace = true }
 cncoder-codegraph = { workspace = true }
 dirs = { workspace = true }
 encoding_rs = "0.8"
+base64 = "0.22"
 regex = { workspace = true }
 glob = { workspace = true }
 reqwest = { workspace = true }

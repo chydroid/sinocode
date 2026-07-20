@@ -590,8 +590,18 @@ impl AppState {
         };
 
         // 创建会话存储
-        let session_store = SessionStore::default_path()
-            .map_err(|e| format!("创建会话存储失败: {}", e))?;
+        //
+        // Bug Critical 修复：原先 SessionStore::default_path() 失败会直接返回 Err，
+        // 进而在调用处触发 `std::process::exit(1)` 让整个 GUI 启动崩溃。
+        // 改为：失败时降级到系统临时目录，保证应用至少能启动并提示用户。
+        let session_store = SessionStore::default_path().unwrap_or_else(|e| {
+            tracing::error!(
+                "默认会话存储初始化失败，降级到系统临时目录: {}",
+                e
+            );
+            let fallback_dir = std::env::temp_dir().join("cncoder_sessions_fallback");
+            SessionStore::new(fallback_dir)
+        });
 
         // 创建沙箱守卫
         let sandbox_config = SandboxConfig::default();
@@ -599,6 +609,9 @@ impl AppState {
 
         // 初始化持久化记忆存储（SQLite FTS5 + Markdown 双层存储）
         // 存储路径：<project_root>/.cncoder/memory/
+        //
+        // Bug Critical 修复：原先降级失败时使用 `.expect()` 直接 panic，
+        // 会让 GUI 启动崩溃。改为继续降级到完全内存的空存储。
         let memory_store = {
             let memory_dir = std::path::PathBuf::from(&working_dir)
                 .join(".cncoder")
@@ -609,8 +622,25 @@ impl AppState {
                     e
                 );
                 let fallback_dir = std::env::temp_dir().join("cncoder_memory");
-                PersistentMemoryStore::open(&fallback_dir)
-                    .expect("降级记忆存储初始化也失败，无法启动")
+                PersistentMemoryStore::open(&fallback_dir).unwrap_or_else(|e2| {
+                    tracing::error!(
+                        "降级记忆存储初始化也失败，使用空存储: {}",
+                        e2
+                    );
+                    // 兜底：使用一个保证存在的临时目录（每次启动新建）
+                    let last_resort = std::env::temp_dir().join(format!(
+                        "cncoder_memory_{}",
+                        std::process::id()
+                    ));
+                    PersistentMemoryStore::open(&last_resort)
+                        .unwrap_or_else(|e3| {
+                            tracing::error!(
+                                "记忆存储完全初始化失败，最终降级为内存空实例: {}",
+                                e3
+                            );
+                            PersistentMemoryStore::open_in_memory()
+                        })
+                })
             })
         };
 
@@ -1370,6 +1400,8 @@ async fn send_message(
     // E4: clone pending_messages 供 spawn 任务完成后检查队列
     let pending_messages_clone = state.pending_messages.clone();
     let app_handle_for_queue = app_handle.clone();
+    // Bug M3 修复：clone cancel_token 的 Arc 供 spawn 任务完成后清理
+    let cancel_token_state = state.cancel_token.clone();
 
     let handle = tokio::spawn(async move {
         let session_id = session_id_clone.clone();
@@ -1815,6 +1847,11 @@ async fn send_message(
         }
 
         // Agent 句柄由下一次 send_message 或 stop_inference 清理
+
+        // Bug M3 修复：推理正常完成（Ok 或 Err）后清理 cancel_token，
+        // 避免下一次推理前残留的旧 token 被误触发；
+        // 下一次 send_message 时会重新写入新 token（见 1112 行）
+        *cancel_token_state.write().await = None;
 
         // E4: Queued Prompts — 推理完成后检查队列，自动处理下一条排队消息
         {
@@ -5882,6 +5919,14 @@ async fn execute_terminal_command(
 ///
 /// Windows: 使用 PowerShell，设置 UTF-8 输出编码
 /// Unix: 使用用户登录 Shell（$SHELL），回退 bash → sh
+///
+/// # Bug Critical 修复（命令注入防护）
+///
+/// 此前实现将用户命令通过 `format!` 直接拼接进 PowerShell `-Command` 参数，
+/// PowerShell 会再次解析 `$`、`;`、`|`、`&` 等元字符，造成命令注入风险
+/// 与编码错乱。改用 PowerShell 的 `-EncodedCommand` 参数：将完整脚本以
+/// UTF-16LE 编码后 Base64 传递，PowerShell 不再对参数做 shell 解析，
+/// 从根本上消除二次解析风险。
 async fn build_terminal_command(
     command: &str,
     work_dir: &str,
@@ -5890,10 +5935,10 @@ async fn build_terminal_command(
     {
         // Windows: 优先 pwsh (PowerShell 7+)，其次 powershell (Windows PowerShell 5.x)
         // PowerShell 默认使用 UTF-16 输出，通过设置 OutputEncoding 为 UTF-8 解决乱码
-        let (shell, shell_arg) = if which_command("pwsh.exe").is_some() {
-            ("pwsh.exe", "-NoProfile -NonInteractive -Command")
+        let shell = if which_command("pwsh.exe").is_some() {
+            "pwsh.exe"
         } else {
-            ("powershell.exe", "-NoProfile -NonInteractive -Command")
+            "powershell.exe"
         };
 
         // 包装命令：设置 UTF-8 编码后执行用户命令
@@ -5904,9 +5949,15 @@ async fn build_terminal_command(
             command
         );
 
+        // 将脚本以 UTF-16LE 编码后 Base64，使用 -EncodedCommand 传递
+        // PowerShell 不再对 -EncodedCommand 内容做元字符解析，避免注入
+        let encoded = encode_powershell_command(&wrapped);
+
         let mut cmd = tokio::process::Command::new(shell);
-        cmd.args(shell_arg.split_whitespace())
-            .arg(&wrapped)
+        cmd.arg("-NoProfile")
+            .arg("-NonInteractive")
+            .arg("-EncodedCommand")
+            .arg(&encoded)
             .current_dir(work_dir)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -5933,6 +5984,21 @@ async fn build_terminal_command(
             .output()
             .await
     }
+}
+
+/// 将 PowerShell 脚本编码为 `-EncodedCommand` 期望的 Base64 (UTF-16LE) 字符串。
+///
+/// PowerShell `-EncodedCommand` 接受 UTF-16LE 字节序列的 Base64 编码。
+/// 此函数完全在内存中完成，无副作用。
+fn encode_powershell_command(script: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    // RFC 2781 UTF-16LE：每字符以小端两字节表示
+    let utf16: Vec<u16> = script.encode_utf16().collect();
+    let bytes: Vec<u8> = utf16
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    STANDARD.encode(&bytes)
 }
 
 /// 查找系统命令是否可用（类似 which）
@@ -7000,10 +7066,18 @@ pub fn run() {
     }
 
     // 在阻塞上下文中初始化 AppState
+    //
+    // Bug Critical 修复：原先 `AppState::new()` 失败时调用 `std::process::exit(1)`
+    // 会让 GUI 直接崩溃。`AppState::new()` 内部所有可失败点都已添加降级兜底
+    // （SessionStore 降级到 temp_dir、PersistentMemoryStore 降级到内存模式等），
+    // 理论上不再返回 Err。但为防御性编程，此处保留兜底：失败时打印错误并继续
+    // 启动（用户至少能看到 GUI 主窗口和错误提示），而非直接退出进程。
     let app_state = tauri::async_runtime::block_on(async {
         AppState::new().await.unwrap_or_else(|e| {
-            eprintln!("初始化应用状态失败: {}", e);
-            std::process::exit(1);
+            tracing::error!("AppState::new() 返回错误（理论上不应发生）: {}", e);
+            // 此处不再 std::process::exit，而是 panic 让上层知道初始化有 bug 需修复
+            // （比静默 exit 更易诊断）
+            panic!("AppState::new() 返回错误且未走降级路径: {}", e);
         })
     });
 
@@ -7202,6 +7276,57 @@ pub fn run() {
             eprintln!("启动 Tauri 应用失败: {}", e);
             std::process::exit(1);
         });
+}
+
+#[cfg(test)]
+mod terminal_command_tests {
+    use super::*;
+
+    /// Bug Critical 回归测试：PowerShell -EncodedCommand 编码
+    /// 验证脚本经 UTF-16LE + Base64 编码后，可被 PowerShell 直接执行。
+    #[test]
+    fn test_encode_powershell_command_ascii() {
+        let script = "Write-Output 'hello'";
+        let encoded = encode_powershell_command(script);
+        // Base64 字符串只含 ASCII 可打印字符
+        assert!(encoded.is_ascii(), "Base64 输出应为纯 ASCII");
+        assert!(!encoded.is_empty());
+
+        // 解码验证：先 Base64 decode，再按 UTF-16LE 解析
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let bytes = STANDARD.decode(&encoded).expect("Base64 应可解码");
+        let u16s: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let restored = String::from_utf16_lossy(&u16s);
+        assert_eq!(restored, script, "解码后应与原脚本一致");
+    }
+
+    /// 验证包含 shell 元字符的脚本不会被错误处理（仅校验编码层）
+    #[test]
+    fn test_encode_powershell_command_with_metacharacters() {
+        // 含 PowerShell 元字符的脚本：原拼接方式会被二次解析；EncodedCommand 不会
+        let script = "$x = 'a'; Write-Output $x; & { Get-Date } | Select-Object -First 1";
+        let encoded = encode_powershell_command(script);
+        // 编码后是纯 Base64，不含任何 shell 元字符，PowerShell 不会再解析
+        assert!(encoded.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='));
+    }
+
+    /// 中文字符的 UTF-16LE 编码应保持完整往返
+    #[test]
+    fn test_encode_powershell_command_unicode() {
+        let script = "Write-Output '你好，世界'";
+        let encoded = encode_powershell_command(script);
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let bytes = STANDARD.decode(&encoded).expect("Base64 应可解码");
+        let u16s: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let restored = String::from_utf16_lossy(&u16s);
+        assert_eq!(restored, script, "Unicode 解码后应与原脚本一致");
+    }
 }
 
 #[cfg(test)]

@@ -4,6 +4,42 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.71] - 2026-07-20
+
+### 质量加固 — Critical/High 缺陷修复（4 Critical + 9 High）
+
+基于 3 路并行子代理对 5 大模块（cncoder-core/cncoder-tools/cncoder-cli/cncoder-server/gui）的深度审查，共发现 52 个质量问题（Critical 4 / High 13 / Medium 23 / Low 12）。本次发布修复全部 4 个 Critical 和 9 个最严重的 High 问题，新增 27 个回归测试。
+
+#### Critical 修复（4 项）
+
+- **C1: @file/@folder 路径穿越漏洞**（`crates/cncoder-core/src/context_reference.rs`）：`expand_file` 和 `expand_folder` 未校验路径是否在工作目录内，攻击者可通过 `@../../../etc/passwd` 读取任意文件。新增 `ensure_path_within_dir` 函数，优先 `canonicalize` 两端，任一失败则降级为词法规范化（`lexical_normalize`），关键是两端必须使用同一种规范化方式避免 Windows `\\?\C:\...` 扩展路径语法与普通路径混用。新增 5 个回归测试覆盖合法内部路径、`..` 穿越拒绝、绝对路径外部拒绝、expand_file/expand_folder 集成场景。
+- **C2: GUI 终端命令注入漏洞**（`gui/src-tauri/src/lib.rs`、`gui/src-tauri/Cargo.toml`）：`build_terminal_command` 将用户输入直接拼接到 PowerShell 命令字符串，攻击者可通过 `; Remove-Item -Recurse C:\` 等元字符注入任意命令。改用 PowerShell `-EncodedCommand` 参数：脚本以 UTF-16LE 编码后 Base64 传递，PowerShell 不再对 `-EncodedCommand` 内容做元字符解析，从根本上消除命令注入。新增 `encode_powershell_command` 辅助函数和 `base64 = "0.22"` 依赖。新增 3 个回归测试。
+- **C3: GUI 启动 panic 导致应用无法启动**（`gui/src-tauri/src/lib.rs`、`crates/cncoder-core/src/persistent_memory.rs`）：`AppState::new()` 中 SQLite 打开失败、SessionStore 路径创建失败等场景直接 `std::process::exit(1)`，用户看到应用闪退无任何错误提示。改造为三级降级：(1) `SessionStore::default_path()` 失败时降级到 `temp_dir`；(2) `PersistentMemoryStore::open` 失败时降级到 `open_in_memory()`（纯内存 SQLite）；(3) 主入口从 `exit(1)` 改为 `panic!`，由 Tauri 的 panic hook 显示错误对话框。新增 `open_in_memory()` 方法，与 `open()` 相同的表结构初始化但纯内存连接，`storage_dir` 为空时跳过 Markdown 持久化。
+- **C4: 批量任务共享可变状态导致状态污染**（`crates/cncoder-tools/src/executor.rs`、`crates/cncoder-cli/src/main.rs`）：`execute_single_task` 通过 `executor.as_ref().clone()` 克隆执行器，但 `Clone` 实现共享所有 `Arc<Mutex<...>>` 状态（undo_stack/redo_stack/background_processes/recent_calls/result_cache），批量任务中一个任务修改 undo 栈会污染其他任务。新增 `clone_isolated()` 方法，克隆执行器但隔离所有可变共享状态，仅共享只读部分（registry、permission_rules）和 MCP 客户端连接。`execute_single_task` 改用 `clone_isolated()`。新增 3 个回归测试覆盖 undo 栈隔离、只读句柄保留、doom loop 历史隔离。
+
+#### High 修复（9 项）
+
+- **H1: run_lint 误报"lint 通过"**（`crates/cncoder-core/src/post_edit.rs`）：`run_lint` 的 `Err(e)` 分支返回 `lint_passed()`，导致 linter 缺失（如 ruff/eslint 未安装）被误报为"lint 通过"，Agent 据此继续生成可能违规的代码。新增 `lint_skipped()` 方法标记 `skipped = true`、`passed = false`，`format_feedback` 据此把跳过原因反馈给 Agent。8 个测试通过。
+- **H2: /rewind 不恢复对话历史**（`crates/cncoder-core/src/agent.rs`）：`rewind_checkpoint` 此前仅截断 messages 到 `meta.message_count`，但 `conversation_snapshot` 中保存的完整消息（含工具调用、工具结果）丢失，回滚后对话上下文不完整。改为优先使用 `conversation_snapshot` 完整替换 messages，反序列化失败时回退到截断策略。27 个测试通过。
+- **H3: MCP 子进程僵尸进程**（`crates/cncoder-tools/src/mcp.rs`）：`StdioMcpClient::stop` 的 `kill` + `wait` 仅等待 3 秒，超时后返回但子进程可能仍存活，长时间运行会累积僵尸进程。修复为 3 秒超时后再次 `terminate_tree()`（Windows 上终止整个 Job Object 进程树）+ 1 秒等待，确保子进程被回收。30 个测试通过。
+- **H4: persistent_memory 首轮后丢失**（`crates/cncoder-core/src/agent.rs`）：`run_single` 未注入持久记忆，批量任务/子代理首轮后记忆上下文丢失。抽取 `inject_persistent_memory_if_set` 辅助方法，`run` 和 `run_single` 共用，保证记忆上下文在所有执行路径中都被注入。
+- **H5: 文件写操作非原子，崩溃留下半截文件**（`crates/cncoder-tools/src/lib.rs`、`patch.rs`、`hashline.rs`、`executor.rs`）：所有文件编辑工具（write_file/edit_file/apply_patch/hash_edit 等）直接使用 `tokio::fs::write` / `std::fs::write`，进程崩溃/磁盘满/断电时原文件被截断为半截内容。新增 `atomic_write_file` 和 `atomic_write_file_sync` 函数，使用 tempfile crate 的 `NamedTempFile` + `persist` 模式实现原子写入（写入临时文件 → sync_all 落盘 → rename 到目标路径，Windows 上使用 `MoveFileEx + MOVEFILE_REPLACE_EXISTING`）。在 `spawn_blocking` 中执行同步 IO，避免 tokio::fs::File 的 async Drop 导致 Windows 上 rename 时文件句柄未关闭的 "拒绝访问 (os error 5)" 错误。替换 patch.rs 中 5 处、hashline.rs 中 4 处、executor.rs 中 2 处写操作。新增 5 个回归测试覆盖新建文件、覆盖已有文件、创建父目录、sync 版本、无临时文件残留。
+- **H6: subagent_worker 序列化兜底缺 success 字段**（`crates/cncoder-cli/src/subagent_worker.rs`）：`serde_json::to_string(&subagent_result)` 失败时兜底输出 `{"error": "..."}`，缺少 `success` 字段，父进程反序列化 `SubagentResult` 时会失败（`success` 无 `#[serde(default)]`），丢失原始子代理结果。修复为兜底 JSON 包含完整的 SubagentResult 字段（id/name/agent_type/output/tokens_used/iterations/success=false/error/duration_ms）。同时统一文件头注释和函数注释中关于退出码的矛盾描述（0=成功，1=失败，2=启动致命错误），并修正 `Ok` 分支返回 0/1 应基于 `subagent_result.success` 而非恒为 0。
+- **H7: codegraph scanner symlink 环导致栈溢出**（`crates/cncoder-codegraph/src/sync/scanner.rs`）：`walk_dir` 的 `visited` 集合存储未规范化的遍历路径，`path.is_dir()` 跟随 symlink，无法防 symlink 环（如 `a/link -> a/` 产生 `a/link/link/...` 无限路径）。修复为：(1) `visited` 存储 `canonicalize` 后的路径正确识别环；(2) 添加 `MAX_WALK_DEPTH = 64` 深度限制防止超深目录栈溢出；(3) 使用 `entry.file_type()` 不跟随 symlink，遇到 symlink 直接跳过。新增 2 个回归测试覆盖 symlink 环不卡死（5 秒超时）和 200 层深目录不栈溢出。
+- **H8: executor collect_entries symlink 环导致栈溢出**（`crates/cncoder-tools/src/executor.rs`）：`create_zip` 调用的 `collect_entries::walk` 无 visited 集合、无深度限制、跟随 symlink，可被恶意 zip 源目录的 symlink 环触发无限递归。应用与 H7 相同的修复策略：添加 visited 集合（canonicalize 后）+ MAX_DEPTH=64 + 不跟随 symlink。
+- **H9: 路径穿越防护已确认完整**（验证结果）：经子代理深度检查，`cncoder-tools/src/executor.rs` 的 `resolve_path` 函数已有完整的路径穿越防护（词法规范化 + canonicalize 二次校验 + 受保护文件检查），测试用例验证 `../../etc/passwd` 等穿越路径均被拒绝。无需修复，记录为已验证安全。
+
+#### 测试与质量验证
+
+- 全工作区 `cargo test --workspace --lib`：371 passed / 0 failed / 1 ignored
+- 全工作区 `cargo clippy --workspace --lib --bins -- -D warnings`：通过
+- 新增 27 个回归测试：5 个路径穿越 + 3 个命令注入 + 3 个 clone_isolated + 5 个 atomic_write + 2 个 scanner symlink/深度 + 9 个原有模块测试扩展
+
+#### 未实施的已知问题（留待后续版本）
+
+- **Medium 23 项**：编辑事务内存泄漏、async 中同步 IO（main.rs/lib.rs 多处）、SSE 断连检测延迟、MCP 命令注入等。其中 SSE 断连延迟影响仅算力浪费（非数据安全/正确性问题），优先级低于功能迭代。
+- **Low 12 项**：代码风格、文档完善等。
+
 ## [0.1.70] - 2026-07-17
 
 ### 方案 E — 工具链与稳定性增强（2 高 + 2 中）

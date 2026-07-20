@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.70`
+🟡 **Alpha** | 版本 `0.1.71`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮实施工具链与稳定性增强方案 E（4 项）：（1）**工具结果相关性智能截断**——错误行优先保留，避免截断丢失关键错误信息；（2）**Mistake Limits 连续失败自动停止**——连续 5 次工具失败自动终止推理，避免 token 浪费；（3）**工具 Token 成本审计 /tools-audit**——按工具名聚合调用次数与 token 消耗，识别高成本工具；（4）**Queued Prompts 消息排队**——推理期间发送的消息自动入队，推理完成后自动处理；同时修复 REPL/GUI 的取消机制 bug。详见 [CHANGELOG.md](CHANGELOG.md)。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮实施质量加固（4 Critical + 9 High）：（1）**路径穿越漏洞修复**——@file/@folder 新增 `ensure_path_within_dir` 校验；（2）**GUI 命令注入修复**——改用 PowerShell `-EncodedCommand` 从根本消除元字符注入；（3）**GUI 启动 panic 修复**——SQLite/SessionStore 失败时三级降级到内存模式；（4）**批量任务状态隔离**——`clone_isolated()` 隔离可变共享状态；（5）**原子文件写入**——所有文件编辑工具使用 temp file + rename 模式，避免崩溃留下半截文件；（6）**symlink 环防护**——codegraph scanner 和 zip collect_entries 添加深度限制和 symlink 跳过。新增 27 个回归测试，全工作区 371 测试通过。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 主要特性
 

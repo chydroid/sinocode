@@ -199,7 +199,7 @@ async fn apply_replace(
                     &content[orig_end..]
                 );
                 // 写入文件
-                tokio::fs::write(&full_path, &new_file_content)
+                crate::atomic_write_file(&full_path, new_file_content.as_bytes())
                     .await
                     .map_err(|e| ToolError::ExecutionFailed {
                         tool: "apply_patch".to_string(),
@@ -240,7 +240,7 @@ async fn apply_replace(
     let _ = used_fuzzy_match; // 精确匹配路径不使用模糊标记
 
     // 写入文件
-    tokio::fs::write(&full_path, &new_file_content)
+    crate::atomic_write_file(&full_path, new_file_content.as_bytes())
         .await
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "apply_patch".to_string(),
@@ -302,7 +302,7 @@ async fn apply_insert(
     new_content.push_str(content);
     new_content.push_str(&file_content[insert_pos..]);
 
-    tokio::fs::write(&full_path, &new_content)
+    crate::atomic_write_file(&full_path, new_content.as_bytes())
         .await
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "apply_patch".to_string(),
@@ -357,7 +357,7 @@ async fn apply_delete(
         new_content = new_content.replace("\n\n\n", "\n\n");
     }
 
-    tokio::fs::write(&full_path, &new_content)
+    crate::atomic_write_file(&full_path, new_content.as_bytes())
         .await
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "apply_patch".to_string(),
@@ -401,7 +401,7 @@ async fn apply_create(
             })?;
     }
 
-    tokio::fs::write(&full_path, content)
+    crate::atomic_write_file(&full_path, content.as_bytes())
         .await
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "apply_patch".to_string(),

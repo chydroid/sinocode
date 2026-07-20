@@ -1747,10 +1747,14 @@ impl AgentLoop {
         let event_tx_for_callback = event_tx.clone();
         #[allow(clippy::type_complexity)]
         let output_callback: Arc<dyn Fn(&str, &str) + Send + Sync> = Arc::new(move |stream_type, line| {
-            let _ = event_tx_for_callback.try_send(AgentStreamEvent::CommandOutput {
+            // Bug L3 修复：CommandOutput 是流式输出，丢失时记录 debug 级日志即可
+            // （channel 满或关闭时丢弃单条输出不影响功能正确性）
+            if let Err(e) = event_tx_for_callback.try_send(AgentStreamEvent::CommandOutput {
                 stream_type: stream_type.to_string(),
                 line: line.to_string(),
-            });
+            }) {
+                tracing::debug!("发送 CommandOutput 事件失败（channel 可能已满或关闭）: {}", e);
+            }
         });
 
         // 修复：将 output_callback 设置到 ToolExecutor 的上下文中
@@ -1861,6 +1865,15 @@ impl AgentLoop {
     /// `tokio::select!` 响应取消信号，优雅退出而非依赖 task abort。
     pub fn cancellation_token(&self) -> &tokio_util::sync::CancellationToken {
         &self.cancellation_token
+    }
+
+    /// 创建子代理用的 cancellation_token（Bug H3 修复）
+    ///
+    /// 此前子代理 SubagentConfig 直接 `CancellationToken::new()` 创建独立令牌，
+    /// 父 agent 调用 `cancel()` 无法传播到子代理，导致 Ctrl+C 后子代理仍继续运行。
+    /// 改为 `child_token()` 后，父 token 取消会自动级联到所有子 token。
+    pub fn child_cancellation_token(&self) -> tokio_util::sync::CancellationToken {
+        self.cancellation_token.child_token()
     }
 
     /// 获取当前状态
@@ -2707,6 +2720,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(prompt.clone());
 
+        // Bug High 修复：run_single 此前缺失 persistent_memory 注入（run 方法有），
+        // 导致批量任务/子代理使用 run_single 时记忆上下文丢失。
+        // 抽取为 inject_persistent_memory_if_set 辅助方法，run 和 run_single 共用。
+        // 顺序与 run 保持一致：先注入 memory system msg，再 push user msg。
+        self.inject_persistent_memory_if_set(&prompt).await;
+
         // 将用户消息添加到对话历史
         self.messages.push(ChatMessage::user(&prompt));
 
@@ -3248,6 +3267,37 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.persistent_memory = Some(store);
     }
 
+    /// 持久记忆自动注入：搜索与用户查询相关的记忆，作为系统上下文 push 到 messages
+    ///
+    /// Bug High 修复：此前仅在 `run` 方法中注入，`run_single`（批量任务、子代理使用）
+    /// 缺失此逻辑，导致记忆上下文在非交互场景下丢失。抽取为辅助方法保证两条路径一致。
+    ///
+    /// 注入顺序：在 user message 之前 push system message，让 LLM 先看到记忆上下文。
+    pub async fn inject_persistent_memory_if_set(&mut self, user_message: &str) {
+        let Some(store) = &self.persistent_memory else {
+            return;
+        };
+        // 仅使用读锁，并在同步查询完成后立即释放，避免长时间持有写锁阻塞其他任务
+        let memory_context = {
+            let guard = store.read().await;
+            guard.inject_context(user_message, 5)
+        };
+        match memory_context {
+            Ok(memory_context) if !memory_context.is_empty() => {
+                info!(
+                    "持久记忆自动注入: {}",
+                    memory_context.lines().next().unwrap_or("")
+                );
+                let memory_msg = ChatMessage::system(&memory_context);
+                self.messages.push(memory_msg);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("持久记忆注入失败: {}", e);
+            }
+        }
+    }
+
     /// 获取长期记忆管理器引用
     pub fn memory(&self) -> Option<&MemoryManager> {
         self.memory.as_ref()
@@ -3306,6 +3356,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 对标 Aider 的 repo map 和 Cursor 的 codebase indexing
         // 如果 codegraph 已初始化且有索引数据，生成符号摘要注入 PromptBuilder
         self.generate_and_inject_repo_map();
+    }
+
+    /// 截断签名到 max_chars 字符（按字符而非字节，避免 UTF-8 panic）
+    ///
+    /// Bug C3 修复：原 `&sig[..77]` 是字节切片，遇到中文/emoji 等多字节字符
+    /// 会在字符中间切断导致 panic。改为按 `chars()` 迭代器取前 `max_chars - 3`
+    /// 个字符再加 "..." 后缀。
+    fn truncate_signature_safe(sig: &str, max_chars: usize) -> String {
+        if sig.chars().count() <= max_chars {
+            return sig.to_string();
+        }
+        let take = max_chars.saturating_sub(3);
+        let truncated: String = sig.chars().take(take).collect();
+        format!("{}...", truncated)
     }
 
     /// 从 codegraph 生成仓库符号地图并注入 PromptBuilder
@@ -3399,12 +3463,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             for node in &symbols {
                 let kind_str = node.kind.as_str();
                 let sig = node.signature.as_deref().unwrap_or(&node.name);
-                // 截断过长的签名
-                let sig_display = if sig.len() > 80 {
-                    format!("{}...", &sig[..77])
-                } else {
-                    sig.to_string()
-                };
+                // Bug C3 修复：原 `&sig[..77]` 是字节切片，遇到多字节 UTF-8 字符
+                // （如中文函数名/注释）会 panic。改为按字符截断。
+                let sig_display = Self::truncate_signature_safe(sig, 80);
                 repo_map.push_str(&format!("  {} {} (line {})\n", kind_str, sig_display, node.start_line));
                 total_symbols += 1;
             }
@@ -3494,12 +3555,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             let line = result.node.start_line;
             let sig = result.node.signature.as_deref().unwrap_or(name);
 
-            // 截断过长签名
-            let sig_display = if sig.len() > 80 {
-                format!("{}...", &sig[..77])
-            } else {
-                sig.to_string()
-            };
+            // Bug C3 修复：原 `&sig[..77]` 是字节切片，遇到多字节 UTF-8 字符会 panic。
+            let sig_display = Self::truncate_signature_safe(sig, 80);
 
             context.push_str(&format!(
                 "{} {} ({}:{}) — {}\n",
@@ -3766,7 +3823,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
                     timeout_secs: 0,
                     cost_cap: None,
-                    cancellation_token: tokio_util::sync::CancellationToken::new(),
+                    // Bug H3 修复：子代理 cancellation_token 应使用 child_token()
+                    // 以便父 agent 取消时级联传播到子代理
+                    cancellation_token: self.child_cancellation_token(),
                 };
 
                 match manager.execute(config, "请审查代码并报告发现的问题。".to_string()).await {
@@ -3955,7 +4014,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
                     timeout_secs: 0,
                     cost_cap: None,
-                    cancellation_token: tokio_util::sync::CancellationToken::new(),
+                    // Bug H3 修复：子代理 cancellation_token 应使用 child_token()
+                    cancellation_token: self.child_cancellation_token(),
                 };
 
                 match manager.execute(config, "请分析代码复杂性并提出简化建议。".to_string()).await {
@@ -4151,7 +4211,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 拒绝当前计划，清空计划步骤
     pub async fn reject_plan(&mut self) -> CoreResult<()> {
         self.planned_steps.clear();
-        let _ = self.event_tx.send(AgentStreamEvent::PlanRejected).await;
+        // Bug L3 修复：关键事件发送失败时记录警告，便于排查 UI/TUI 无响应问题
+        if let Err(e) = self.event_tx.send(AgentStreamEvent::PlanRejected).await {
+            tracing::warn!("发送 PlanRejected 事件失败（接收端可能已关闭）: {}", e);
+        }
         Ok(())
     }
 
@@ -4223,7 +4286,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 如果 approval_tx 已被取出，则此方法无效。
     pub async fn submit_approval(&mut self, decision: ApprovalDecision) {
         if let Some(tx) = &self.approval_tx {
-            let _ = tx.send(decision).await;
+            // Bug L3 修复：审批决定丢失会导致 agent 永久阻塞在等待审批状态，必须记录
+            if let Err(e) = tx.send(decision).await {
+                tracing::warn!("发送审批决定失败（agent 可能已退出）: {}", e);
+            }
+        } else {
+            tracing::warn!("submit_approval 调用时 approval_tx 已被取出（agent 可能已退出）");
         }
     }
 
@@ -4288,8 +4356,42 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             let result = manager.rewind(&checkpoint_id).await
                 .map_err(|e| format!("回滚失败: {}", e))?;
 
-            // 同步消息：截断对话历史
-            if result.restored_message_count > 0 && result.restored_message_count < self.messages.len() {
+            // Bug High 修复：此前仅用 `restored_message_count` 截断 messages，
+            // 无法恢复检查点后被修改/编辑的消息内容。改为优先使用
+            // `conversation_snapshot` 完整替换 messages，回退到截断策略。
+            let checkpoint_full = manager.get_checkpoint(&checkpoint_id).await
+                .map_err(|e| format!("加载检查点详情失败: {}", e))?;
+
+            if !checkpoint_full.conversation_snapshot.is_empty() {
+                // 优先用快照完整替换 messages
+                let mut restored_messages = Vec::with_capacity(
+                    checkpoint_full.conversation_snapshot.len(),
+                );
+                for value in &checkpoint_full.conversation_snapshot {
+                    match serde_json::from_value::<ChatMessage>(value.clone()) {
+                        Ok(msg) => restored_messages.push(msg),
+                        Err(e) => {
+                            warn!("反序列化检查点对话消息失败，跳过此条: {}", e);
+                        }
+                    }
+                }
+                if !restored_messages.is_empty() {
+                    info!(
+                        "从检查点快照恢复 {} 条对话消息（原 {} 条）",
+                        restored_messages.len(),
+                        self.messages.len()
+                    );
+                    self.messages = restored_messages;
+                } else if result.restored_message_count > 0
+                    && result.restored_message_count < self.messages.len()
+                {
+                    // 快照反序列化全部失败时回退到截断策略
+                    self.messages.truncate(result.restored_message_count);
+                }
+            } else if result.restored_message_count > 0
+                && result.restored_message_count < self.messages.len()
+            {
+                // 无快照时回退到截断策略
                 self.messages.truncate(result.restored_message_count);
             }
 
@@ -4368,25 +4470,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let user_msg = ChatMessage::user(expanded_message);
         let user_content = user_msg.content.as_text();
 
-        // 持久记忆自动注入：搜索与用户查询相关的记忆，作为系统上下文
-        if let Some(store) = &self.persistent_memory {
-            // 仅使用读锁，并在同步查询完成后立即释放，避免长时间持有写锁阻塞其他任务
-            let memory_context = {
-                let guard = store.read().await;
-                guard.inject_context(&user_message, 5)
-            };
-            match memory_context {
-                Ok(memory_context) if !memory_context.is_empty() => {
-                    info!("持久记忆自动注入: {}", memory_context.lines().next().unwrap_or(""));
-                    let memory_msg = ChatMessage::system(&memory_context);
-                    self.messages.push(memory_msg);
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!("持久记忆注入失败: {}", e);
-                }
-            }
-        }
+        // Bug High 修复：抽取 persistent_memory 注入为辅助方法，run 和 run_single 共用
+        self.inject_persistent_memory_if_set(&user_message).await;
 
         // D2: Codegraph 相关代码自动检索（对标 Cursor 的 codebase indexing 自动 RAG）
         // 用 FTS5 全文搜索从用户消息中提取关键词，检索相关代码符号和文件
@@ -5306,7 +5391,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             loop_detection_threshold: self.state.loop_detection_threshold,
                             failed_approaches: self.state.failed_approaches.clone(),
                             loop_detection_count: self.state.loop_detection_count,
-                            consecutive_tool_failures: 0,
+                            // Bug H4 修复：状态转换不应重置 consecutive_tool_failures
+                            consecutive_tool_failures: self.state.consecutive_tool_failures,
                             consecutive_timeouts: self.state.consecutive_timeouts,
                             max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -5439,7 +5525,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         loop_detection_threshold: self.state.loop_detection_threshold,
                         failed_approaches: self.state.failed_approaches.clone(),
                         loop_detection_count: self.state.loop_detection_count,
-                        consecutive_tool_failures: 0,
+                        // Bug H4 修复：状态转换不应重置 consecutive_tool_failures，
+                        // 否则 E2 阈值检查可被绕过（重试推理后计数归零）
+                        consecutive_tool_failures: self.state.consecutive_tool_failures,
                         consecutive_timeouts: self.state.consecutive_timeouts,
                         max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -5496,7 +5584,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     loop_detection_threshold: self.state.loop_detection_threshold,
                     failed_approaches: self.state.failed_approaches.clone(),
                     loop_detection_count: self.state.loop_detection_count,
-                    consecutive_tool_failures: 0,
+                    // Bug H4 修复：状态转换不应重置 consecutive_tool_failures
+                    consecutive_tool_failures: self.state.consecutive_tool_failures,
                     consecutive_timeouts: self.state.consecutive_timeouts,
                     max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -5543,7 +5632,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         loop_detection_threshold: self.state.loop_detection_threshold,
                         failed_approaches: self.state.failed_approaches.clone(),
                         loop_detection_count: self.state.loop_detection_count,
-                        consecutive_tool_failures: 0,
+                        // Bug H4 修复：状态转换不应重置 consecutive_tool_failures，
+                        // 否则 E2 阈值检查可被绕过（重试推理后计数归零）
+                        consecutive_tool_failures: self.state.consecutive_tool_failures,
                         consecutive_timeouts: self.state.consecutive_timeouts,
                         max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -7204,6 +7295,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             Ok(exec_result) => {
                                 if exec_result.success {
                                     self.state.circuit_breaker.record_success();
+                                    // Bug H1 修复：并行工具路径遗漏 E2 计数。
+                                    // 工具成功时归零连续失败计数（与串行路径 7472 行一致）
+                                    self.state.consecutive_tool_failures = 0;
                                 } else {
                                     // RecoverableError：可恢复错误不记录断路器失败
                                     // （对标 MiMo-Code：参数错误/文件不存在等可由模型自我纠正）
@@ -7213,6 +7307,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     if !error_class.is_recoverable() {
                                         self.state.circuit_breaker.record_failure();
                                     }
+                                    // Bug H1 修复：并行工具路径遗漏 E2 计数。
+                                    // 工具执行失败时递增连续失败计数（与串行路径 7481 行一致）
+                                    self.state.consecutive_tool_failures += 1;
                                 }
 
                                 let _ = self
@@ -7253,6 +7350,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         tool_name, error_msg, error_class.recovery_hint()
                                     )
                                 };
+
+                                // Bug H2 修复：并行工具路径遗漏 E3 审计。
+                                // 注入工具 token 统计（与串行路径 7586 行一致）
+                                self.record_tool_token_usage(&tool_name, &tc.function.arguments, &result_content);
+
                                 self.messages
                                     .push(ChatMessage::tool_result(&tc.id, &result_content));
 
@@ -7267,6 +7369,27 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                                 // PostToolUse hook
                                 self.run_post_tool_use(&tool_name, args, &result_content).await;
+
+                                // Bug H1 修复：并行工具路径遗漏 E2 limit 检查。
+                                // 达到阈值时注入系统消息并终止推理（与串行路径 7592 行一致）
+                                if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentStreamEvent::Error(format!(
+                                            "连续 {} 次工具执行失败，已自动停止推理以避免 token 浪费",
+                                            self.state.consecutive_tool_failures
+                                        )))
+                                        .await;
+                                    self.messages.push(ChatMessage::system(
+                                        format!(
+                                            "已自动停止：连续 {} 次工具执行失败（超过阈值 {}），\
+                                             请检查工具配置或调整策略后重试。",
+                                            self.state.consecutive_tool_failures,
+                                            MAX_CONSECUTIVE_TOOL_FAILURES
+                                        ),
+                                    ));
+                                    break;
+                                }
                             }
                             Err(e) => {
                                 // 检查是否为权限拒绝错误
@@ -7296,6 +7419,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 if !recoverable {
                                     self.state.circuit_breaker.record_failure();
                                 }
+                                // Bug H1 修复：并行工具路径遗漏 E2 计数。
+                                // Err 分支同样递增连续失败计数（与串行路径 7685 行一致）
+                                self.state.consecutive_tool_failures += 1;
 
                                 if recoverable {
                                     debug!("工具 '{}' 可恢复错误（静默反馈）: {}", tc.function.name, err_msg);
@@ -7317,6 +7443,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     "工具 '{}' 执行失败: {}\n建议: {}",
                                     tc.function.name, err_msg, error_class.recovery_hint()
                                 );
+
+                                // Bug H2 修复：并行工具路径遗漏 E3 审计。
+                                // 注入工具 token 统计（与串行路径 7673 行一致）
+                                self.record_tool_token_usage(&tool_name, &tc.function.arguments, &error_feedback);
+
                                 // 仅不可恢复错误才记录 failed_approaches（避免策略误导）
                                 if !recoverable && error_class.needs_strategy_change() {
                                     self.state.failed_approaches
@@ -7341,6 +7472,27 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     success: false,
                                     timestamp: chrono::Utc::now().to_rfc3339(),
                                 });
+
+                                // Bug H1 修复：并行工具路径遗漏 E2 limit 检查。
+                                // 达到阈值时注入系统消息并终止推理（与串行路径 7686 行一致）
+                                if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentStreamEvent::Error(format!(
+                                            "连续 {} 次工具执行失败，已自动停止推理以避免 token 浪费",
+                                            self.state.consecutive_tool_failures
+                                        )))
+                                        .await;
+                                    self.messages.push(ChatMessage::system(
+                                        format!(
+                                            "已自动停止：连续 {} 次工具执行失败（超过阈值 {}），\
+                                             请检查工具配置或调整策略后重试。",
+                                            self.state.consecutive_tool_failures,
+                                            MAX_CONSECUTIVE_TOOL_FAILURES
+                                        ),
+                                    ));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -8831,7 +8983,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
                 cost_cap: None,
-                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                // Bug H3 修复：使用 child_token() 让父 agent 取消级联传播
+                cancellation_token: self.child_cancellation_token(),
             },
             "plan" => SubagentConfig {
                 agent_type: SubagentType::Plan,
@@ -8850,7 +9003,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
                 cost_cap: None,
-                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                // Bug H3 修复：使用 child_token() 让父 agent 取消级联传播
+                cancellation_token: self.child_cancellation_token(),
             },
             _ => SubagentConfig {
                 agent_type: SubagentType::General,
@@ -8860,12 +9014,54 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 system_prompt_prefix: None,
                 max_iterations: 20,
                 max_tokens: 100_000,
-                allowed_tools: None,
+                // Bug M4 修复：显式排除 "task" 工具，防止子代理再调用 task 形成无限递归。
+                // 之前为 None（允许所有工具），若子代理调用 task 会再次进入 execute_task_tool，
+                // 形成 A→task→B→task→C 的递归调用链，最终栈溢出。
+                // 通用工具集仍覆盖读写、搜索、命令、git、web 等绝大多数场景。
+                allowed_tools: Some(vec![
+                    "read_file".to_string(),
+                    "write_file".to_string(),
+                    "edit_file".to_string(),
+                    "multi_edit".to_string(),
+                    "multi_file_edit".to_string(),
+                    "search_files".to_string(),
+                    "search_content".to_string(),
+                    "grep_search".to_string(),
+                    "run_command".to_string(),
+                    "run_python".to_string(),
+                    "run_javascript".to_string(),
+                    "git_status".to_string(),
+                    "git_diff".to_string(),
+                    "git_log".to_string(),
+                    "git_show".to_string(),
+                    "git_branch".to_string(),
+                    "git_add".to_string(),
+                    "git_commit".to_string(),
+                    "git_blame".to_string(),
+                    "git_stash".to_string(),
+                    "git_checkout".to_string(),
+                    "list_directory".to_string(),
+                    "create_directory".to_string(),
+                    "move_file".to_string(),
+                    "copy_file".to_string(),
+                    "delete_file".to_string(),
+                    "insert_at_line".to_string(),
+                    "replace_lines".to_string(),
+                    "hash_edit".to_string(),
+                    "apply_patch".to_string(),
+                    "web_fetch".to_string(),
+                    "web_search".to_string(),
+                    "code_review".to_string(),
+                    "check_code".to_string(),
+                    "todo_write".to_string(),
+                    "note".to_string(),
+                ]),
                 model_selection: auto_model_selection,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
                 cost_cap: None,
-                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                // Bug H3 修复：使用 child_token() 让父 agent 取消级联传播
+                cancellation_token: self.child_cancellation_token(),
             },
         };
 
@@ -9435,9 +9631,35 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         continue;
                     }
                     Err(_) => {
-                        // 超时：尝试停止客户端并继续下一个
-                        warn!("MCP 客户端调用工具 '{}' 超时（60秒），跳过", tool_name);
-                        let _ = client.stop().await;
+                        // Bug M2 修复：超时后标记不健康并调度异步重启，
+                        // 避免后续调用持续失败。stop 加 5 秒超时避免无限阻塞。
+                        warn!(
+                            "MCP 客户端调用工具 '{}' 超时（60秒），标记不健康并调度重启",
+                            tool_name
+                        );
+                        client.mark_unhealthy();
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            client.stop(),
+                        ).await;
+                        // 释放锁后异步重启，避免阻塞当前循环
+                        drop(client);
+                        let client_arc_clone = client_arc.clone();
+                        let tool_name_clone = tool_name.to_string();
+                        tokio::spawn(async move {
+                            let mut guard = client_arc_clone.lock().await;
+                            if !guard.health_check().await {
+                                tracing::error!(
+                                    "MCP 服务器（调用工具 '{}' 时超时）自动重启失败，需手动 reload",
+                                    tool_name_clone
+                                );
+                            } else {
+                                tracing::info!(
+                                    "MCP 服务器（调用工具 '{}' 时超时）自动重启成功",
+                                    tool_name_clone
+                                );
+                            }
+                        });
                         continue;
                     }
                 }
@@ -11872,5 +12094,44 @@ mod tests {
             agent.cancellation_token().is_cancelled(),
             "clone 的 token 触发取消后，原 token 也应处于取消状态（共享内部 Arc）"
         );
+    }
+
+    /// Bug C3 回归测试：含多字节 UTF-8 字符的签名截断不应 panic
+    #[test]
+    fn test_c3_truncate_signature_safe_with_multibyte() {
+        // 中文字符（每字符 3 字节），80 字符 = 240 字节
+        // 原代码 `&sig[..77]` 会在第 26 个中文字符中间切片导致 panic
+        let sig = "这是测试函数签名".repeat(20); // 160 字符，全部中文
+        let truncated = AgentLoop::truncate_signature_safe(&sig, 80);
+        assert!(truncated.ends_with("..."));
+        // 截断后字符数应为 80（77 + "..."）
+        assert_eq!(truncated.chars().count(), 80);
+        // 不应 panic（如果原 bug 存在，此测试会 fail）
+    }
+
+    /// Bug C3 回归测试：短签名不截断
+    #[test]
+    fn test_c3_truncate_signature_safe_short() {
+        let sig = "fn short()";
+        let result = AgentLoop::truncate_signature_safe(sig, 80);
+        assert_eq!(result, sig);
+    }
+
+    /// Bug C3 回归测试：恰好等于阈值的签名不截断
+    #[test]
+    fn test_c3_truncate_signature_safe_exact_boundary() {
+        let sig: String = "a".repeat(80);
+        let result = AgentLoop::truncate_signature_safe(&sig, 80);
+        assert_eq!(result, sig);
+    }
+
+    /// Bug C3 回归测试：混合 ASCII 和多字节字符
+    #[test]
+    fn test_c3_truncate_signature_safe_mixed() {
+        // "fn 中文() { let x = 1; }" 混合字符
+        let sig = "fn 中文函数() { /* 这是一段很长的注释用于测试混合字符的截断行为 */ }";
+        let truncated = AgentLoop::truncate_signature_safe(sig, 20);
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.chars().count(), 20);
     }
 }
