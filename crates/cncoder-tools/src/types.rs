@@ -891,6 +891,15 @@ pub struct ToolContext {
     /// 内部函数检查"当前工具是否被用户授权"，避免非空集合全局绕过的安全隐患）
     #[serde(skip)]
     pub current_tool_name: Arc<RwLock<Option<String>>>,
+
+    /// 取消令牌（与 AgentLoop.cancellation_token 共享内部状态）
+    ///
+    /// M6 修复：工具执行期间可通过 `is_cancelled()` 检查或纳入 `tokio::select!`
+    /// 实现优雅取消。`CancellationToken` 内部使用 Arc，clone 共享同一取消状态，
+    /// 因此字段虽不可变，但 AgentLoop::new 中 clone 此 token 后，双方共享同一状态。
+    /// Default 创建未触发令牌；AgentLoop::new 中会用真实 token 覆盖（通过 clone 共享）。
+    #[serde(skip)]
+    pub cancellation_token: tokio_util::sync::CancellationToken,
 }
 
 impl Default for ToolContext {
@@ -920,6 +929,7 @@ impl Default for ToolContext {
             ],
             runtime_overrides: Arc::new(RwLock::new(HashSet::new())),
             current_tool_name: Arc::new(RwLock::new(None)),
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
         }
     }
 }

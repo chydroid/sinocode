@@ -1286,8 +1286,11 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub invalid_output_continuation_count: usize,
 
-    /// 断路器（运行时状态，不参与序列化）
-    #[serde(default, skip)]
+    /// 断路器（随会话持久化，重启后恢复熔断状态）
+    ///
+    /// M5 修复：此前为 `#[serde(default, skip)]` 导致进程重启后熔断状态丢失，
+    /// 已熔断的下游会在重启后立即被冲击。现在参与序列化，跟随 SessionData 持久化。
+    #[serde(default)]
     pub circuit_breaker: CircuitBreaker,
 
     /// Hook 管理器（可选，用于在 Agent 执行过程中触发 Hooks）
@@ -1767,6 +1770,11 @@ impl AgentLoop {
             *cb_guard = Some(output_callback);
         }
 
+        // M6: 使用 ToolExecutor context 中的 cancellation_token，使 AgentLoop 和工具执行层共享同一取消状态
+        // CancellationToken 内部使用 Arc，clone 共享同一取消状态，
+        // 工具执行期间可通过 context.cancellation_token.is_cancelled() 检查取消信号。
+        let cancellation_token = executor.context().cancellation_token.clone();
+
         info!("Agent Loop 初始化完成，配置: {:?}", config);
 
         let extended_thinking = config.extended_thinking.clone();
@@ -1852,7 +1860,7 @@ impl AgentLoop {
             override_model: None,
             persistent_memory: None,
             memory_checkpoint: None,
-            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            cancellation_token,
             goal_evaluator,
             mcp_watchdog_handles: Vec::new(),
         }
@@ -1889,7 +1897,8 @@ impl AgentLoop {
     /// 获取完整的 AgentLoopState（用于持久化）
     ///
     /// 返回状态的克隆，包含迭代次数、连续超时计数等运行时信息。
-    /// 注意：circuit_breaker 和 hook_manager 不会被序列化（#[serde(skip)]）。
+    /// M5 修复：circuit_breaker 现在参与序列化，随会话持久化。
+    /// hook_manager 仍不参与序列化（#[serde(skip)]）。
     pub fn loop_state(&self) -> AgentLoopState {
         AgentLoopState {
             state: self.state.state,
@@ -1906,8 +1915,8 @@ impl AgentLoop {
             consecutive_timeouts: self.state.consecutive_timeouts,
             max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
-            // circuit_breaker 不参与序列化，这里用默认值（序列化时会被 skip）
-            circuit_breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
+            // M5: 导出当前 circuit_breaker 实例（参与序列化，重启后恢复熔断状态）
+            circuit_breaker: self.state.circuit_breaker.clone(),
             hook_manager: None,
             total_input_tokens: self.state.total_input_tokens,
             total_output_tokens: self.state.total_output_tokens,
@@ -1929,10 +1938,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 从持久化的 AgentLoopState 恢复运行时状态
     ///
     /// 用于会话恢复时还原迭代次数、连续超时计数等。
-    /// circuit_breaker 和 hook_manager 保持当前运行时值（不从持久化恢复）。
+    /// M5 修复：circuit_breaker 现在从持久化恢复（saved.circuit_breaker），
+    /// 重启后保持熔断状态，避免已熔断的下游被冲击。
+    /// hook_manager 仍保持当前运行时值（不参与序列化）。
     pub fn restore_loop_state(&mut self, saved: AgentLoopState) {
-        // 保留当前运行时的 circuit_breaker 和 hook_manager
-        let circuit_breaker = std::mem::take(&mut self.state.circuit_breaker);
+        // hook_manager 不参与序列化，保留当前运行时值
         let hook_manager = self.state.hook_manager.clone();
 
         self.state = AgentLoopState {
@@ -1950,7 +1960,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             consecutive_timeouts: saved.consecutive_timeouts,
             max_iterations_nudge_injected: saved.max_iterations_nudge_injected,
             invalid_output_continuation_count: saved.invalid_output_continuation_count,
-            circuit_breaker,
+            // M5: 从持久化恢复 circuit_breaker（保持熔断状态）
+            circuit_breaker: saved.circuit_breaker,
             hook_manager,
             total_input_tokens: saved.total_input_tokens,
             total_output_tokens: saved.total_output_tokens,

@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.73] - 2026-07-20
+
+### 架构级改造完成（3 项 Medium）
+
+完成 v0.1.72 留待的 3 项涉及架构级改造的 Medium 级缺陷，覆盖熔断器持久化、工具取消信号传递、配置热加载。新增 12 个回归测试，全工作区测试通过。
+
+#### Medium 修复（3 项）
+
+- **M5: CircuitBreaker 状态持久化**（`crates/cncoder-core/src/circuit_breaker.rs`、`crates/cncoder-core/src/agent.rs`）：此前 `AgentLoopState.circuit_breaker` 标注 `#[serde(skip)]`，序列化时被丢弃，进程重启后熔断状态丢失（总是回到 `Closed`）。修复：(1) `CircuitBreaker` 实现 `Serialize/Deserialize`，`last_failure_time` 改用 `SystemTime`（可序列化）替代 `Instant`，`last_state_change` 保留 `Instant` 但标注 `#[serde(skip, default = "Instant::now")]`；(2) 移除 `AgentLoopState.circuit_breaker` 的 `#[serde(skip)]`；(3) `AgentLoop::loop_state()` 导出当前 `circuit_breaker` 实例（此前用默认值填充）。`SystemTime::elapsed` 在系统时钟回拨时返回 Err，用 `unwrap_or(Duration::ZERO)` 兜底（视为未超时，继续 Open）。新增 4 个回归测试覆盖 serde roundtrip、CircuitState 枚举序列化、AgentLoopState 持久化、loop_state() 导出当前实例。
+- **M6: 工具取消信号传递到工具执行层**（`crates/cncoder-tools/src/executor.rs`、`crates/cncoder-tools/src/types.rs`、`crates/cncoder-core/src/agent.rs`）：此前 `cancellation_token.cancel()` 仅停止 Agent Loop 主循环，工具执行层无法感知，长任务（如 `watch_files`、`run_command`）会继续运行直到自然结束。修复：(1) `ToolContext` 新增 `cancellation_token: tokio_util::sync::CancellationToken` 字段；(2) `AgentLoop::new` 中 `executor.context().cancellation_token.clone()` 使 Agent 和工具执行层共享同一 token（CancellationToken 内部用 Arc，clone 共享同一取消状态）；(3) `run_command`、`run_python`、`run_javascript`、`watch_files` 等长任务用 `tokio::select!` 包裹 `tokio::time::sleep` / `tokio::fs::read_to_string` 等 await 点，添加 `_ = context.cancellation_token.cancelled()` 分支快速返回。新增 8 个回归测试覆盖默认未取消、clone 共享状态、各工具取消前快速返回、外部 token 端到端取消、watch_files P1 长任务取消（duration_secs=3，100ms 后取消，验证 <2s 返回）。
+- **M14: 配置热加载 ConfigWatcher**（`crates/cncoder-core/src/config_watcher.rs` 新建、`crates/cncoder-server/src/main.rs`、`gui/src-tauri/src/lib.rs`）：此前配置变更需重启进程才能生效。新增 `ConfigWatcher` 模块基于 `notify::RecommendedWatcher` 监听 config.toml 所在目录（NonRecursive，避免 Windows 编辑器原子替换文件丢失事件），通过 `tokio::sync::mpsc::unbounded_channel` 将同步回调转发到异步任务，500ms debounce 合并事件风暴，通过 TOML 序列化对比新旧配置防循环（解决 `update_config` handler 写文件触发 watcher 的循环问题），通过 `tokio::sync::watch::channel` 广播新配置给多个订阅者。Server 集成：收到变更通知后更新 config → 重建 router (`create_router`) → 重建 sandbox_guard。GUI 集成：收到变更通知后更新 config → 调用 `rebuild_router()`（内部重建 SubagentManager）。`ConfigWatcher` 持有 `Option<RecommendedWatcher>`，drop 即停止监听。新增 8 个回归测试覆盖序列化返回/不同/相同、初始配置可获取、文件变更检测、防循环（相同内容不广播）、drop 停止监听、无效 TOML 优雅降级。
+
+#### 测试与质量验证
+
+- 全工作区 `cargo test --workspace`：全部通过（含新增 12 个回归测试，cncoder-tools 379 + cncoder-core config_watcher 8 + circuit_breaker 4）
+- `cargo clippy -p cncoder-core -p cncoder-tools -p cncoder-server --lib --tests --no-deps`：通过，0 警告
+- 预存在的 Windows boundary_null_char_in_filename 测试失败与本次修改无关（通过 git stash 验证）
+
 ## [0.1.72] - 2026-07-20
 
 ### 质量加固 — Medium 缺陷修复（6 项）

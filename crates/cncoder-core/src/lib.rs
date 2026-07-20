@@ -18,6 +18,7 @@ pub mod clarify;
 pub mod code_review;
 pub mod compose_mode;
 pub mod config;
+pub mod config_watcher;
 pub mod context;
 pub mod context_reference;
 pub mod context_rebuilder;
@@ -59,6 +60,7 @@ pub use checkpoint::{
 pub use clarify::{ClarityIssue, ClarityLevel, ClarityReport, IssueType, analyze_clarity};
 pub use compose_mode::{ComposePhase, ComposeTask, ComposeWorkflow, PhaseArtifact, Spec};
 pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig, ServerConfig};
+pub use config_watcher::ConfigWatcher;
 pub use context::{CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget, generate_init_instructions, load_project_instructions, load_project_instructions_with_cwd};
 pub use context_reference::{ContextReference, ExpandedReference, ReferenceType, expand_reference, expand_references_in_text, parse_references};
 pub use context_rebuilder::{BudgetAllocation, CheckpointDecision, ContextRebuildBudget, ContextRebuilder, RebuiltContext};

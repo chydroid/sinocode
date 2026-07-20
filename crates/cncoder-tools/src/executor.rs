@@ -5264,6 +5264,13 @@ async fn execute_run_command(
 
     // 非流式模式：使用进程树隔离执行命令，Windows 通过 Job Object 保证超时后
     // 整个进程树（包括 cmd /C 派生的孙子进程）被可靠回收。
+    // M6: 调用前检查取消信号，避免启动新命令
+    if context.cancellation_token.is_cancelled() {
+        return Ok(ToolExecutionResult::failure(
+            "run_command",
+            "命令被用户取消（未执行）".to_string(),
+        ));
+    }
     let output =
         crate::process_tree::run_command_with_process_tree(shell, &[shell_arg, command], &cwd, effective_timeout)
             .await
@@ -5345,11 +5352,29 @@ async fn execute_run_command_streaming(
     let callback = context.output_callback.read().unwrap_or_else(|e| e.into_inner()).clone();
 
     // 带超时的并发读取
+    // M6: 返回 Option<ToolExecutionResult>，Some 表示取消时直接返回的结果，None 表示正常完成
     let read_result = tokio::time::timeout(effective_timeout, async {
         let mut stdout_done = false;
         let mut stderr_done = false;
         loop {
             tokio::select! {
+                // M6: 监听取消信号，立即终止进程树并返回取消结果
+                _ = context.cancellation_token.cancelled() => {
+                    warn!("run_command: 收到取消信号，终止进程树");
+                    child.terminate_tree();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        child.wait(),
+                    ).await;
+                    return Some(ToolExecutionResult::failure(
+                        "run_command",
+                        format!(
+                            "命令被用户取消（已终止进程树）\n\n{}\n{}",
+                            truncate_output_smart(&stdout_content, 25000),
+                            truncate_output_smart(&stderr_content, 10000)
+                        ),
+                    ));
+                }
                 result = stdout_lines.next_line(), if !stdout_done => {
                     match result {
                         Ok(Some(text)) => {
@@ -5388,7 +5413,13 @@ async fn execute_run_command_streaming(
                 break;
             }
         }
+        None
     }).await;
+
+    // M6: 取消时直接返回取消结果（短路后续处理）
+    if let Ok(Some(cancel_result)) = read_result {
+        return Ok(cancel_result);
+    }
 
     // 超时时先终止整棵进程树，再等待退出（最多 3 秒）
     if read_result.is_err() {
@@ -5605,6 +5636,10 @@ async fn execute_code_with_sandbox(
     timeout: Duration,
     context: &ToolContext,
 ) -> Result<CodeExecOutput, String> {
+    // M6: 调用前检查取消信号
+    if context.cancellation_token.is_cancelled() {
+        return Err(format!("{} 被用户取消（未执行）", tool_name));
+    }
     // 1. OS 沙箱模式
     if let Some(ref os_sandbox_config) = context.os_sandbox_config {
         if os_sandbox_config.enabled {
@@ -5897,7 +5932,7 @@ async fn execute_git_status(
 /// 参数: query (必须), num (可选, 默认 5)
 async fn execute_web_search(
     args: &serde_json::Value,
-    _context: &ToolContext,
+    context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
     let query = get_string_arg(args, "query").map_err(|_| ToolError::InvalidArguments {
         tool: "web_search".to_string(),
@@ -5918,21 +5953,36 @@ async fn execute_web_search(
         message: format!("创建 HTTP 客户端失败: {}", e),
     })?;
 
-    let response = client
-        .get(&search_url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-        .header("Accept-Language", "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7")
-        .send()
-        .await
-        .map_err(|e| ToolError::ExecutionFailed {
-            tool: "web_search".to_string(),
-            message: format!("搜索请求失败: {}", e),
-        })?;
+    // M6: 用 select! 包裹 send()，收到取消信号时立即返回
+    let response = tokio::select! {
+        _ = context.cancellation_token.cancelled() => {
+            return Ok(ToolExecutionResult::failure(
+                "web_search",
+                "搜索请求被用户取消".to_string(),
+            ));
+        }
+        res = client
+            .get(&search_url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .header("Accept-Language", "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7")
+            .send() => res.map_err(|e| ToolError::ExecutionFailed {
+                tool: "web_search".to_string(),
+                message: format!("搜索请求失败: {}", e),
+            })?,
+    };
 
-    let html = response.text().await.map_err(|e| ToolError::ExecutionFailed {
-        tool: "web_search".to_string(),
-        message: format!("读取响应失败: {}", e),
-    })?;
+    let html = tokio::select! {
+        _ = context.cancellation_token.cancelled() => {
+            return Ok(ToolExecutionResult::failure(
+                "web_search",
+                "读取搜索结果被用户取消".to_string(),
+            ));
+        }
+        res = response.text() => res.map_err(|e| ToolError::ExecutionFailed {
+            tool: "web_search".to_string(),
+            message: format!("读取响应失败: {}", e),
+        })?,
+    };
 
     let results = parse_ddg_results(&html, num);
 
@@ -6057,7 +6107,7 @@ fn strip_html_tags(s: &str) -> String {
 ///   - max_length (可选, 默认 50000): 最大字符数
 async fn execute_web_fetch(
     args: &serde_json::Value,
-    _context: &ToolContext,
+    context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
     let url = get_string_arg(args, "url").map_err(|_| ToolError::InvalidArguments {
         tool: "web_fetch".to_string(),
@@ -6103,10 +6153,19 @@ async fn execute_web_fetch(
         tool: "web_fetch".to_string(),
         message: format!("创建 HTTP 客户端失败: {}", e),
     })?;
-    let response = client.get(url).send().await.map_err(|e| ToolError::ExecutionFailed {
-        tool: "web_fetch".to_string(),
-        message: format!("请求失败: {}", e),
-    })?;
+    // M6: 用 select! 包裹 send()，收到取消信号时立即返回
+    let response = tokio::select! {
+        _ = context.cancellation_token.cancelled() => {
+            return Ok(ToolExecutionResult::failure(
+                "web_fetch",
+                "请求被用户取消".to_string(),
+            ));
+        }
+        res = client.get(url).send() => res.map_err(|e| ToolError::ExecutionFailed {
+            tool: "web_fetch".to_string(),
+            message: format!("请求失败: {}", e),
+        })?,
+    };
 
     // 检查重定向（3xx）：返回提示而非跟随，保持安全策略
     let status = response.status();
@@ -6133,10 +6192,18 @@ async fn execute_web_fetch(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_lowercase();
-    let content = response.text().await.map_err(|e| ToolError::ExecutionFailed {
-        tool: "web_fetch".to_string(),
-        message: format!("读取响应失败: {}", e),
-    })?;
+    let content = tokio::select! {
+        _ = context.cancellation_token.cancelled() => {
+            return Ok(ToolExecutionResult::failure(
+                "web_fetch",
+                "读取响应被用户取消".to_string(),
+            ));
+        }
+        res = response.text() => res.map_err(|e| ToolError::ExecutionFailed {
+            tool: "web_fetch".to_string(),
+            message: format!("读取响应失败: {}", e),
+        })?,
+    };
 
     // 按格式处理内容
     let processed = match format {
@@ -6172,7 +6239,7 @@ async fn execute_web_fetch(
 ///   - follow_redirects (可选, 默认 true): 是否跟随重定向
 async fn execute_http_request(
     args: &serde_json::Value,
-    _context: &ToolContext,
+    context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
     let url = get_string_arg(args, "url").map_err(|_| ToolError::InvalidArguments {
         tool: "http_request".to_string(),
@@ -6262,12 +6329,21 @@ async fn execute_http_request(
         request_builder = request_builder.body(body.to_string());
     }
 
-    let response = request_builder.send().await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "http_request".to_string(),
-            message: format!("请求失败: {}", e),
+    // M6: 用 select! 包裹 send()，收到取消信号时立即返回
+    let response = tokio::select! {
+        _ = context.cancellation_token.cancelled() => {
+            return Ok(ToolExecutionResult::failure(
+                "http_request",
+                "请求被用户取消".to_string(),
+            ));
         }
-    })?;
+        res = request_builder.send() => res.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "http_request".to_string(),
+                message: format!("请求失败: {}", e),
+            }
+        })?,
+    };
 
     let status = response.status();
     let status_code = status.as_u16();
@@ -10386,18 +10462,26 @@ async fn execute_watch_files(
     let recursive = recursive && metadata.is_dir();
 
     let path_for_collect = full_path.clone();
-    let events = tokio::task::spawn_blocking(move || {
-        collect_watch_events_blocking(path_for_collect, recursive, duration_secs)
-    })
-    .await
-    .map_err(|e| ToolError::ExecutionFailed {
-        tool: "watch_files".to_string(),
-        message: format!("监听任务调度失败: {}", e),
-    })?
-    .map_err(|e| ToolError::ExecutionFailed {
-        tool: "watch_files".to_string(),
-        message: format!("文件监听失败: {}", e),
-    })?;
+    // M6: 用 select! 包裹 spawn_blocking，取消时提前返回
+    // 注意：阻塞任务无法立即终止，但会在 duration_secs 后自然退出
+    let events = tokio::select! {
+        _ = context.cancellation_token.cancelled() => {
+            return Ok(ToolExecutionResult::failure(
+                "watch_files",
+                "文件监听被用户取消".to_string(),
+            ));
+        }
+        res = tokio::task::spawn_blocking(move || {
+            collect_watch_events_blocking(path_for_collect, recursive, duration_secs)
+        }) => res.map_err(|e| ToolError::ExecutionFailed {
+            tool: "watch_files".to_string(),
+            message: format!("监听任务调度失败: {}", e),
+        })?
+            .map_err(|e| ToolError::ExecutionFailed {
+            tool: "watch_files".to_string(),
+            message: format!("文件监听失败: {}", e),
+        })?,
+    };
 
     let result = format_watch_events(&events, path, duration_secs);
     Ok(ToolExecutionResult::success("watch_files", result))
@@ -11147,9 +11231,11 @@ mod tests {
             output_callback: Arc::new(RwLock::new(None)),
             allowed_commands: None,
             tool_timeouts: Default::default(),
-            permission_rules: Default::default(),            protected_files: Default::default(),
+            permission_rules: Default::default(),
+            protected_files: Default::default(),
             runtime_overrides: Default::default(),
             current_tool_name: Default::default(),
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -14464,6 +14550,241 @@ mod tests {
             original_calls.len(),
             1,
             "原 executor 的 recent_calls 不应被影响"
+        );
+    }
+
+    // =====================================================================
+    // M6: 取消信号回归测试
+    // =====================================================================
+    // 验证 CancellationToken 已正确嵌入 ToolContext，且工具在调用前/调用中
+    // 能正确响应取消信号。CancellationToken 内部使用 Arc，clone 共享同一状态，
+    // 因此测试中可在 executor 构造后通过外部 clone 的 token 触发取消。
+
+    #[tokio::test]
+    async fn test_tool_context_default_cancellation_token_not_cancelled() {
+        // 默认构造的 ToolContext 应有未触发的 cancellation_token
+        let ctx = ToolContext::default();
+        assert!(
+            !ctx.cancellation_token.is_cancelled(),
+            "默认 cancellation_token 应处于未取消状态"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancellation_token_shared_via_clone() {
+        // 验证 CancellationToken clone 后共享同一取消状态
+        // 这是 M6 的核心机制：AgentLoop::new 中 clone token 注入 ToolContext，
+        // 二者共享同一取消信号
+        let ctx = ToolContext::default();
+        let external_token = ctx.cancellation_token.clone();
+
+        // 外部触发取消
+        external_token.cancel();
+        assert!(
+            ctx.cancellation_token.is_cancelled(),
+            "外部 clone 触发取消后，ToolContext 内的 token 也应为取消状态"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_command_cancelled_before_execution() {
+        // M6: run_command 非流式模式在调用前检查取消信号
+        // 在执行前触发取消，应立即返回失败结果（不启动命令）
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let ctx = test_context(temp_dir.path());
+        // 构造后触发取消（模拟 AgentLoop 在调用工具前收到取消信号）
+        ctx.cancellation_token.cancel();
+        let executor = ToolExecutor::new(registry, ctx);
+
+        let result = executor
+            .execute(
+                "run_command",
+                &serde_json::json!({"command": "echo hello"}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !result.success,
+            "取消后 run_command 应返回失败结果，实际 success={}",
+            result.success
+        );
+        let err = result.error.unwrap_or_default();
+        assert!(
+            err.contains("取消"),
+            "期望错误信息包含'取消'，实际: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_python_cancelled_before_execution() {
+        // M6: execute_code_with_sandbox（run_python）在调用前检查取消信号
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let ctx = test_context(temp_dir.path());
+        ctx.cancellation_token.cancel();
+        let executor = ToolExecutor::new(registry, ctx);
+
+        let result = executor
+            .execute("run_python", &serde_json::json!({"code": "print(1)"}))
+            .await
+            .unwrap();
+        // execute_code_with_sandbox 的 Err 会被 executor.execute 包装为 failure 结果
+        assert!(
+            !result.success,
+            "取消后 run_python 应返回失败结果，实际 success={}",
+            result.success
+        );
+        let err = result.error.unwrap_or_default();
+        assert!(
+            err.contains("取消"),
+            "期望错误信息包含'取消'，实际: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_javascript_cancelled_before_execution() {
+        // M6: execute_code_with_sandbox（run_javascript）在调用前检查取消信号
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let ctx = test_context(temp_dir.path());
+        ctx.cancellation_token.cancel();
+        let executor = ToolExecutor::new(registry, ctx);
+
+        let result = executor
+            .execute(
+                "run_javascript",
+                &serde_json::json!({"code": "console.log(1)"}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !result.success,
+            "取消后 run_javascript 应返回失败结果，实际 success={}",
+            result.success
+        );
+        let err = result.error.unwrap_or_default();
+        assert!(
+            err.contains("取消"),
+            "期望错误信息包含'取消'，实际: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_command_not_cancelled_executes_normally() {
+        // 对照测试：未触发取消时 run_command 正常执行
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "run_command",
+                &serde_json::json!({"command": "echo m6_ok"}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.success,
+            "未取消时 run_command 应正常执行，实际 success={}, error={:?}",
+            result.success,
+            result.error
+        );
+        let content = result.content.unwrap_or_default();
+        assert!(
+            content.contains("m6_ok"),
+            "期望输出包含 'm6_ok'，实际: {}",
+            content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_external_token_cancels_executor_tool() {
+        // M6 端到端：模拟 AgentLoop 持有 external_token，
+        // 通过 external_token.cancel() 触发 ToolContext 内的取消信号
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let ctx = test_context(temp_dir.path());
+        // 模拟 AgentLoop::new 中的 token 共享：外部 clone 一份
+        let agent_token = ctx.cancellation_token.clone();
+        let executor = ToolExecutor::new(registry, ctx);
+
+        // Agent 端触发取消（模拟用户中断）
+        agent_token.cancel();
+
+        let result = executor
+            .execute(
+                "run_command",
+                &serde_json::json!({"command": "echo should_not_run"}),
+            )
+            .await
+            .unwrap();
+        assert!(!result.success, "外部取消后工具应返回失败");
+        assert!(
+            result.error.unwrap_or_default().contains("取消"),
+            "应返回取消错误"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_watch_files_cancelled_during_watch() {
+        // M6 P1: watch_files 在监听期间响应取消信号
+        // 启动一个 3 秒的监听任务，100ms 后触发取消，应立即返回失败
+        // 注：select! 返回后 spawn_blocking 仍在后台运行至 duration_secs 结束，
+        // 因此 duration_secs 不宜设得过大，否则会拖慢测试套件
+        let temp_dir = tempfile::tempdir().unwrap();
+        let watch_path = temp_dir.path().to_path_buf();
+        let registry = Arc::new(ToolRegistry::default());
+        let ctx = test_context(temp_dir.path());
+        let cancel_token = ctx.cancellation_token.clone();
+        let executor = Arc::new(ToolExecutor::new(registry, ctx));
+        let executor_clone = executor.clone();
+        let watch_path_str = watch_path.to_string_lossy().to_string();
+
+        // 后台任务：100ms 后触发取消
+        let cancel_handle = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            cancel_token.cancel();
+        });
+
+        // 主任务：执行 watch_files，duration_secs=3
+        let start = std::time::Instant::now();
+        let result = executor_clone
+            .execute(
+                "watch_files",
+                &serde_json::json!({
+                    "path": watch_path_str,
+                    "duration_secs": 3,
+                    "recursive": false
+                }),
+            )
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+
+        // 取消任务应已完成
+        cancel_handle.await.unwrap();
+
+        // 验证返回取消失败结果
+        assert!(
+            !result.success,
+            "watch_files 取消后应返回失败结果，实际 success={}",
+            result.success
+        );
+        let err = result.error.unwrap_or_default();
+        assert!(
+            err.contains("取消"),
+            "期望错误信息包含'取消'，实际: {}",
+            err
+        );
+        // 验证提前返回（远小于 3 秒，应在 1 秒内返回）
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "取消后应提前返回，实际耗时 {:?}",
+            elapsed
         );
     }
 }

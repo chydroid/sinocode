@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.72`
+🟡 **Alpha** | 版本 `0.1.73`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。v0.1.71 实施质量加固（4 Critical + 9 High）：路径穿越漏洞修复、GUI 命令注入修复、GUI 启动 panic 三级降级、批量任务状态隔离、原子文件写入、symlink 环防护。v0.1.72 继续 Medium 级缺陷修复（6 项）：（1）**undo/redo 栈大小限制**——MAX=100 FIFO 淘汰防止内存泄漏；（2）**result_cache 真正 LRU**——`CachedToolResult` + `last_accessed` 时间戳淘汰最久未访问；（3）**SessionStore 并发写锁**——per-session `Mutex` 串行化避免 last-writer-wins 数据丢失；（4）**上下文压缩保留系统消息**——硬截断前抽取 system 消息重新插回；（5）**CLI 日志轮转**——10MB 限制 + 5 份轮转 + 7 天清理；（6）**GUI IPC 大小限制**——读取 5MB / 写入 10MB 上限。新增 3 个回归测试，全工作区 1541 测试通过。详见 [CHANGELOG.md](CHANGELOG.md)。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。v0.1.72 完成 Medium 级缺陷修复（6 项）：undo/redo 栈 FIFO 限制、result_cache LRU 淘汰、SessionStore per-session 并发写锁、上下文压缩保留系统消息、CLI 日志轮转、GUI IPC 大小限制。v0.1.73 完成剩余架构级改造（3 项）：（1）**CircuitBreaker 状态持久化**——`AgentLoopState.circuit_breaker` 序列化保留运行时熔断状态，跨重启不再丢失；（2）**工具取消信号传递**——`ToolContext.cancellation_token` 共享 `CancellationToken`，长任务（watch_files 等）通过 `tokio::select!` 响应取消；（3）**配置热加载 ConfigWatcher**——基于 `notify::RecommendedWatcher` 监听 config.toml，500ms debounce + TOML 序列化对比防循环，通过 `watch::channel` 广播，Server/GUI 自动重建 router 与 sandbox。新增 12 个回归测试，全工作区测试通过。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 主要特性
 

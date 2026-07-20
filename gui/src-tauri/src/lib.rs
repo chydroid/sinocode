@@ -23,6 +23,7 @@ use cncoder_core::agent::{AgentLoop, AgentStreamEvent, ApprovalDecision, AgentOu
 use cncoder_core::agent_mode::{AgentMode, ModeStateMachine, ModeTransition};
 use cncoder_core::checkpoint::CheckpointManager;
 use cncoder_core::config::{CnCoderConfig, ProviderEntry};
+use cncoder_core::config_watcher::ConfigWatcher;
 use cncoder_core::convert::tool_to_definition;
 use cncoder_core::persistent_memory::{MemoryCategory, MemoryEntry, PersistentMemoryStore};
 use cncoder_core::session_store::{SessionData, SessionStore};
@@ -458,6 +459,7 @@ struct McpServerStatus {
 /// 应用全局状态
 ///
 /// 持有所有核心引擎组件的引用，通过 Tauri 的 State 管理共享给 Commands。
+#[derive(Clone)]
 pub struct AppState {
     /// 全局配置
     pub config: Arc<RwLock<CnCoderConfig>>,
@@ -509,6 +511,9 @@ pub struct AppState {
     pub task_tree: Arc<RwLock<TaskTree>>,
     /// Agent 模式状态机（Build/Plan/Compose/Review/Debug）
     pub mode_state: Arc<RwLock<ModeStateMachine>>,
+    /// M14: 配置文件热重载监听器（持有 notify watcher，drop 即停止监听）
+    /// 通过 `Arc<Mutex<Option<ConfigWatcher>>>` 包装，便于在运行时替换或停止
+    pub config_watcher: Arc<std::sync::Mutex<Option<ConfigWatcher>>>,
 }
 
 impl AppState {
@@ -563,6 +568,7 @@ impl AppState {
             permission_rules: Default::default(),            protected_files: Default::default(),
             runtime_overrides: Default::default(),
             current_tool_name: Default::default(),
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
         };
 
         // 创建共享的 MCP 客户端列表（与 ToolExecutor/AgentLoop 共用同一 Arc）
@@ -675,13 +681,61 @@ impl AppState {
             memory_store: Arc::new(RwLock::new(memory_store)),
             task_tree: Arc::new(RwLock::new(task_tree)),
             mode_state: Arc::new(RwLock::new(mode_state)),
+            config_watcher: Arc::new(std::sync::Mutex::new(None)),
         };
 
         // 启动时重建路由器，注册所有已配置的提供商（支持全量提供商类型）
         // 此前遗留代码仅注册 openai/custom，导致重启后 deepseek/anthropic 等提供商丢失
         app_state.rebuild_router().await;
 
+        // ── M14: 启动配置文件热重载监听 ──
+        // 监听 config.toml 变更，自动重载 config 并调用 rebuild_router 重建派生组件
+        app_state.start_config_watcher();
+
         Ok(app_state)
+    }
+
+    /// M14: 启动配置文件热重载监听
+    ///
+    /// 监听 config.toml 变更，自动重载并调用 `rebuild_router()` 重建派生组件。
+    /// 如果找不到配置文件，跳过监听（不影响应用启动）。
+    fn start_config_watcher(&self) {
+        let config_path = match CnCoderConfig::find_config_file() {
+            Some(path) => path,
+            None => {
+                tracing::info!("未找到配置文件，GUI 配置热重载未启用");
+                return;
+            }
+        };
+
+        let initial_config = self.config.try_read().map(|c| c.clone()).unwrap_or_default();
+        let (watcher, mut rx) = ConfigWatcher::start(config_path.clone(), initial_config);
+
+        // 将 watcher 存入 AppState 字段，确保存活到应用退出
+        {
+            let mut slot = self.config_watcher.lock().unwrap();
+            *slot = Some(watcher);
+        }
+
+        let app_state = self.clone();
+        tokio::spawn(async move {
+            tracing::debug!("GUI 配置热重载任务已启动，监听: {:?}", config_path);
+            while rx.changed().await.is_ok() {
+                let new_config = rx.borrow().clone();
+                tracing::info!("GUI 收到配置热重载通知");
+
+                // 1. 更新 config
+                {
+                    let mut cfg = app_state.config.write().await;
+                    *cfg = new_config.clone();
+                }
+
+                // 2. 重建 router（rebuild_router 内部会重建 SubagentManager）
+                app_state.rebuild_router().await;
+                tracing::info!("GUI 配置热重载：router 已重建");
+            }
+            tracing::debug!("GUI 配置热重载任务退出");
+        });
     }
 
     /// 从路由器获取默认提供商

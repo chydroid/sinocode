@@ -14,7 +14,7 @@ use axum::{routing::delete, routing::get, routing::post, routing::put, Router};
 use axum::middleware::{self, Next};
 use axum::extract::Request;
 use axum::http::StatusCode;
-use cncoder_core::{CnCoderConfig, SessionStore};
+use cncoder_core::{CnCoderConfig, ConfigWatcher, SessionStore};
 use cncoder_models::router::ModelRouter;
 use cncoder_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
 use cncoder_sandbox::config::SandboxConfig;
@@ -178,6 +178,7 @@ async fn main() -> anyhow::Result<()> {
         protected_files: Default::default(),
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
     };
     let executor = Arc::new(ToolExecutor::new(registry, tool_context));
     tracing::info!("工具执行器已初始化");
@@ -216,6 +217,69 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tracing::warn!("服务器认证未启用，建议设置 CNCODER_SERVER_API_KEY 环境变量");
     }
+
+    // ── M14: 启动配置文件热重载监听 ──
+    // 监听 config.toml 变更，自动重载并重建 router / sandbox_guard 等派生组件
+    // _config_watcher 必须存活到 server 退出（持有 notify watcher，drop 即停止监听）
+    let _config_watcher: Option<ConfigWatcher>;
+    let _config_watcher_handle: tokio::task::JoinHandle<()> = {
+        let config_path = CnCoderConfig::find_config_file();
+        let app_state_for_reload = app_state.clone();
+
+        match config_path {
+            Some(path) => {
+                let initial_config = app_state_for_reload.config.read().await.clone();
+                let (watcher, mut rx) =
+                    ConfigWatcher::start(path.clone(), initial_config);
+                _config_watcher = Some(watcher);
+
+                tokio::spawn(async move {
+                    tracing::debug!("配置热重载任务已启动，监听: {:?}", path);
+                    while rx.changed().await.is_ok() {
+                        let new_config = rx.borrow().clone();
+                        tracing::info!("收到配置热重载通知，开始重建派生组件...");
+
+                        // 1. 更新 config
+                        {
+                            let mut cfg = app_state_for_reload.config.write().await;
+                            *cfg = new_config.clone();
+                        }
+
+                        // 2. 重建 router
+                        let default_model = new_config.general.default_model.clone();
+                        match new_config.create_router(&default_model, false) {
+                            Ok(new_router) => {
+                                let mut router = app_state_for_reload.router.write().await;
+                                *router = new_router;
+                                tracing::info!("配置热重载：router 已重建");
+                            }
+                            Err(e) => {
+                                tracing::warn!("配置热重载：重建 router 失败: {}，保留旧 router", e);
+                            }
+                        }
+
+                        // 3. 重建 sandbox_guard
+                        let new_sandbox_config = SandboxConfig {
+                            network_enabled: new_config.sandbox.network_enabled,
+                            strict_mode: new_config.sandbox.strict_mode,
+                            ..Default::default()
+                        };
+                        {
+                            let mut guard = app_state_for_reload.sandbox_guard.write().await;
+                            *guard = SandboxGuard::new(new_sandbox_config);
+                            tracing::info!("配置热重载：sandbox_guard 已重建");
+                        }
+                    }
+                    tracing::debug!("配置热重载任务退出");
+                })
+            }
+            None => {
+                _config_watcher = None;
+                tracing::info!("未找到配置文件，配置热重载未启用");
+                tokio::spawn(async {})
+            }
+        }
+    };
 
     // ── 路由配置 ──
     let app_state_for_shutdown = app_state.clone();
@@ -381,6 +445,7 @@ mod tests {
             protected_files: Default::default(),
             runtime_overrides: Default::default(),
             current_tool_name: Default::default(),
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
         };
         let executor = std::sync::Arc::new(cncoder_tools::executor::ToolExecutor::new(
             registry,

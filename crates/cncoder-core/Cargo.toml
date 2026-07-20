@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-core"
-version = "0.1.72"
+version = "0.1.73"
 edition = "2021"
 description = "CnCoder 核心引擎：Agent Loop 状态机、上下文管理、Prompt 构建、会话管理"
 authors = ["CnCoder Team"]
@@ -51,6 +51,9 @@ regex = { workspace = true }
 
 # 文本差异比较（检查点 diff）
 similar = { workspace = true }
+
+# 配置文件热重载监听（M14 ConfigWatcher）
+notify = { workspace = true }
 
 # SQLite 索引（会话元数据快速查询）
 rusqlite = { workspace = true }

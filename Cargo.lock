@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-cli"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "anyhow",
  "chrono",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-codegraph"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-core"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -685,6 +685,7 @@ dependencies = [
  "cncoder-tools",
  "dirs 5.0.1",
  "futures",
+ "notify",
  "pretty_assertions",
  "regex",
  "rusqlite",
@@ -703,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-gui"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -735,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-models"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -753,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-plugins"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -774,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-sandbox"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -794,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-server"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "anyhow",
  "axum",
@@ -812,6 +813,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tower 0.5.3",
  "tower-http",
  "tracing",
@@ -821,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-tools"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "anyhow",
  "async-trait",

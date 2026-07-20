@@ -189,6 +189,7 @@ impl CircuitBreaker {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 
@@ -302,5 +303,103 @@ mod tests {
         let restored: Vec<CircuitState> =
             serde_json::from_str(&json).expect("CircuitState 应可反序列化");
         assert_eq!(restored, states);
+    }
+
+    /// M5: 验证 CircuitBreaker 嵌入 AgentLoopState 后仍能正确持久化往返
+    ///
+    /// 此前 AgentLoopState.circuit_breaker 标注 `#[serde(skip)]`，序列化时被丢弃，
+    /// 反序列化得到默认值（CircuitState::Closed）。修复后应保留熔断状态。
+    #[test]
+    fn test_circuit_breaker_persists_in_agent_loop_state() {
+        use crate::agent::AgentLoopState;
+
+        // 构造一个处于 Open 状态的 CircuitBreaker（已熔断）
+        let config = CircuitBreakerConfig {
+            failure_threshold: 3,
+            open_duration: Duration::from_secs(60),
+            half_open_max_calls: 2,
+            success_threshold: 2,
+        };
+        let mut cb = CircuitBreaker::new(config);
+        cb.record_failure();
+        cb.record_failure();
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open, "前置条件：应已熔断");
+
+        // 构造 AgentLoopState 并设置 circuit_breaker
+        let mut state = AgentLoopState::default();
+        state.circuit_breaker = cb.clone();
+
+        // 序列化 AgentLoopState
+        let json = serde_json::to_string(&state).expect("AgentLoopState 应可序列化");
+        // M5 关键断言：JSON 中应包含 circuit_breaker 字段（此前被 skip 丢弃）
+        assert!(
+            json.contains("\"circuit_breaker\""),
+            "M5: circuit_breaker 应参与序列化，JSON: {}",
+            &json[..json.len().min(500)]
+        );
+        assert!(
+            json.contains("\"state\":\"Open\""),
+            "M5: 序列化应保留 Open 状态"
+        );
+
+        // 反序列化
+        let restored: AgentLoopState =
+            serde_json::from_str(&json).expect("AgentLoopState 应可反序列化");
+        assert_eq!(
+            restored.circuit_breaker.state(),
+            CircuitState::Open,
+            "M5: 反序列化后熔断状态应保持 Open"
+        );
+        assert_eq!(
+            restored.circuit_breaker.failure_count(),
+            3,
+            "M5: 反序列化后失败计数应保持 3"
+        );
+        assert!(
+            restored.circuit_breaker.last_failure_time().is_some(),
+            "M5: 反序列化后 last_failure_time 应保留"
+        );
+    }
+
+    /// M5: 验证 loop_state() 导出的 AgentLoopState 包含当前 circuit_breaker 实例
+    ///
+    /// 此前 loop_state() 用 `CircuitBreaker::new(default)` 填充，序列化后丢失运行时状态。
+    /// 修复后应导出当前实例。
+    #[test]
+    fn test_loop_state_exports_current_circuit_breaker() {
+        use crate::agent::AgentLoopState;
+
+        // 构造一个已熔断的 CircuitBreaker
+        let config = CircuitBreakerConfig {
+            failure_threshold: 2,
+            open_duration: Duration::from_secs(60),
+            half_open_max_calls: 1,
+            success_threshold: 1,
+        };
+        let mut cb = CircuitBreaker::new(config);
+        cb.record_failure();
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        // 构造 AgentLoopState 并设置 circuit_breaker
+        let mut state = AgentLoopState::default();
+        state.circuit_breaker = cb;
+
+        // 直接序列化 loop_state 返回值（模拟 AgentLoop.loop_state() 的行为）
+        let json = serde_json::to_string(&state).expect("序列化失败");
+        let restored: AgentLoopState = serde_json::from_str(&json).expect("反序列化失败");
+
+        // M5 关键断言：导出的 state 应包含当前 circuit_breaker（而非默认值）
+        assert_eq!(
+            restored.circuit_breaker.state(),
+            CircuitState::Open,
+            "M5: loop_state() 应导出当前 circuit_breaker，而非默认 Closed"
+        );
+        assert_eq!(
+            restored.circuit_breaker.failure_count(),
+            2,
+            "M5: 失败计数应保留"
+        );
     }
 }

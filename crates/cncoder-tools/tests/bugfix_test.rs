@@ -28,9 +28,11 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         output_callback: Arc::new(RwLock::new(None)),
         allowed_commands: None,
         tool_timeouts: Default::default(),
-        permission_rules: Default::default(),        protected_files: Default::default(),
+        permission_rules: Default::default(),
+        protected_files: Default::default(),
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
     };
     ToolExecutor::new(registry, context)
 }
@@ -53,9 +55,11 @@ fn create_plan_mode_executor(working_dir: &std::path::Path) -> ToolExecutor {
         output_callback: Arc::new(RwLock::new(None)),
         allowed_commands: None,
         tool_timeouts: Default::default(),
-        permission_rules: Default::default(),        protected_files: Default::default(),
+        permission_rules: Default::default(),
+        protected_files: Default::default(),
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
     };
     ToolExecutor::new(registry, context)
 }

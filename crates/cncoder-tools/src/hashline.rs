@@ -799,9 +799,11 @@ mod tests {
             output_callback: Arc::new(RwLock::new(None)),
             allowed_commands: None,
             tool_timeouts: Default::default(),
-            permission_rules: Default::default(),            protected_files: Default::default(),
+            permission_rules: Default::default(),
+            protected_files: Default::default(),
             runtime_overrides: Default::default(),
             current_tool_name: Default::default(),
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
         }
     }
 
