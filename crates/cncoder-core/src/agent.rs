@@ -7963,9 +7963,33 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             );
 
             // 2. 硬截断保留最近 20 条
+            // M11 修复：硬截断前抽取所有原始 system 消息，截断后重新插回
+            // 此前 drain(0..cutoff) 会连开头原始系统提示词一并丢弃，
+            // 只注入 progress_summary 作为新 system 消息，导致模型丢失关键系统指令
+            // （如安全规则、工具使用约束、语言偏好等）。
             let cutoff = self.messages.len().saturating_sub(20);
             if cutoff > 0 {
+                // 2.1 抽取所有 system 消息（截断区间内的）
+                let mut preserved_system_msgs: Vec<ChatMessage> = self
+                    .messages
+                    .iter()
+                    .take(cutoff)
+                    .filter(|m| m.role == "system")
+                    .cloned()
+                    .collect();
+
+                // 2.2 执行硬截断
                 self.messages.drain(0..cutoff);
+
+                // 2.3 将保留的 system 消息插入到消息列表开头
+                //     （在 progress_summary 注入之前，让原始系统指令优先级最高）
+                if !preserved_system_msgs.is_empty() {
+                    // 反转后逐个 insert(0, ...) 保持原始顺序
+                    preserved_system_msgs.reverse();
+                    for msg in preserved_system_msgs {
+                        self.messages.insert(0, msg);
+                    }
+                }
             }
 
             // 2.1 硬截断可能在消息列表开头留下孤立的 tool 消息

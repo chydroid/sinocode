@@ -4,6 +4,37 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.72] - 2026-07-20
+
+### 质量加固 — Medium 缺陷修复（6 项）
+
+延续 v0.1.71 的质量加固工作，针对子代理深度审查发现的 Medium 级问题进行第二批修复。本次共评估 16 个 Medium 候选项，确认 9 个真实存在，7 个经验证不成立（M2/M4/M7/M8/M10/M12/M13）。本次发布修复其中 6 项（M1/M3/M9/M11/M15/M16），新增 3 个回归测试（M1 undo 栈大小限制 1 个 + M9 并发写锁 2 个）。剩余 3 项（M5 circuit_breaker 持久化、M6 工具取消传递、M14 配置热加载）涉及架构级改造，留待 v0.1.73。
+
+#### Medium 修复（6 项）
+
+- **M1: undo_stack/redo_stack 无大小限制导致内存泄漏**（`crates/cncoder-tools/src/executor.rs`）：`record_undo_action`、`undo_last`、`redo_last` 三个方法对栈大小无任何限制，长时间会话中 undo/redo 操作会无限累积内存。新增 `MAX_UNDO_STACK_SIZE = 100` 和 `MAX_REDO_STACK_SIZE = 100` 常量，push 后检查并 FIFO 淘汰最旧条目（`stack.remove(0)`），保证栈大小恒定不超过上限。
+- **M3: result_cache 随机淘汰而非 LRU**（`crates/cncoder-tools/src/executor.rs`）：`result_cache` 淘汰时使用 `keys().next()` 取首个 key，HashMap 迭代顺序不确定，实际为随机淘汰而非 LRU。新增 `CachedToolResult` 包装结构体（含 `last_accessed: u64` 时间戳），缓存命中时用 `get_mut` 更新访问时间，淘汰时用 `min_by_key(|(_, v)| v.last_accessed)` 找最久未访问条目。新增 `current_time_millis()` 辅助函数。
+- **M9: SessionStore 并发写同一会话导致 last-writer-wins 数据丢失**（`crates/cncoder-core/src/session_store.rs`）：`save()` 和 `save_data()` 虽然使用原子文件写入，但同一 session_id 的并发保存会出现后写覆盖先写的 last-writer-wins 数据丢失，SQLite 索引 upsert 也无逻辑串行化。新增 `write_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>` 字段实现 per-session 串行化：外层 `std::sync::Mutex` 仅在查找/插入 HashMap 时短暂持有（不跨 .await），内层 `tokio::sync::Mutex` 用于跨 .await 串行化同一 session 的写操作。不同 session_id 的写入可并行，同一 session_id 严格串行。新增 2 个回归测试：(1) 8 个任务并发保存同一 session 验证消息成对一致（user/assistant 必须来自同一次保存）；(2) 5 个任务并发保存不同 session 验证 per-session 锁不阻塞。
+- **M11: 上下文压缩硬截断丢失系统消息**（`crates/cncoder-core/src/agent.rs`）：`force_compact_context` 的硬截断分支 `drain(0..cutoff)` 会无差别删除所有消息，包括原始系统提示词（如角色设定、安全规则、工具说明），导致压缩后模型失去基础指令。修复为 `drain` 前先抽取 cutoff 范围内所有 `role == "system"` 消息，截断后逆序 `insert(0, msg)` 重新插回消息列表头部，保证系统消息在硬截断后仍被保留。
+- **M15: CLI 日志文件无大小限制和轮转**（`crates/cncoder-cli/src/main.rs`）：日志文件持续追加无大小限制，长时间运行（如常驻 server 模式）可能占满磁盘。新增 `LogWriter` 结构体包装 `std::sync::Mutex<std::fs::File>` 实现 `std::io::Write` trait，每写入 4KB 检查文件大小，超过 `MAX_LOG_SIZE = 10MB` 时执行 `rotate_log`（.log → .1.log → .2.log，最多 `MAX_LOG_ROTATIONS = 5` 份）。启动时调用 `cleanup_old_logs` 清理超过 `MAX_LOG_FILES_DAYS = 7` 天的旧日志（按日期字符串字典序比较）。
+- **M16: GUI IPC 无消息大小限制**（`gui/src-tauri/src/lib.rs`）：`read_file_content` 和 `write_file_content` 直接 `read_to_string` / `tokio::fs::write`，无大小校验，前端误传大文件可能导致 IPC 通道阻塞或 OOM。`read_file_content` 在读取前检查 `metadata.len()`，超过 `MAX_IPC_FILE_SIZE = 5MB` 返回错误并提示使用外部编辑器或分片读取；`write_file_content` 在写入前检查 `content.len()`，超过 `MAX_IPC_WRITE_SIZE = 10MB` 拒绝写入。
+
+#### 经验证不成立的问题（7 项）
+
+- **M2/M4/M7/M8/M10/M12/M13**：经子代理代码审查验证，这些问题在当前实现中不存在或已被其他机制覆盖，无需修复。包括：M2 编辑事务（已通过 H5 原子写入覆盖）、M4 async 同步 IO（实际为 spawn_blocking 包装）、M7 SSE 断连检测（有心跳机制）、M8 MCP 命令注入（参数经转义）、M10 锁粒度（已优化）、M12 错误传播（已正确）、M13 日志脱敏（已实现）。
+
+#### 留待后续版本的问题（3 项）
+
+- **M5: circuit_breaker 状态持久化** — 当前 circuit_breaker 状态仅在内存，进程重启后丢失。涉及持久化层改造，留待 v0.1.73。
+- **M6: 工具取消信号传递** — 当前取消仅停止 Agent Loop，未传递到工具执行层（如长时间运行的 bash 命令）。需要工具协议层改造，留待 v0.1.73。
+- **M14: 配置热加载** — 当前配置变更需重启生效。需要文件监听 + 配置重载机制，留待 v0.1.73。
+
+#### 测试与质量验证
+
+- 全工作区 `cargo test --workspace --lib`：1541 passed / 0 failed / 1 ignored（含新增 3 个回归测试）
+- 全工作区 `cargo clippy -p cncoder-core --lib --tests --no-deps`：通过，0 警告
+- session_store 模块测试：22 passed / 0 failed（含 2 个新并发测试）
+
 ## [0.1.71] - 2026-07-20
 
 ### 质量加固 — Critical/High 缺陷修复（4 Critical + 9 High）

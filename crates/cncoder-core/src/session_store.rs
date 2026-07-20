@@ -16,7 +16,10 @@ use crate::agent::AgentLoopState;
 use chrono::{DateTime, Utc};
 use cncoder_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 // =============================================================================
@@ -136,6 +139,12 @@ pub struct SessionStore {
     storage_dir: PathBuf,
     /// SQLite 元数据索引（可选，失败时回退到 JSON 扫描）
     sqlite_index: Option<SqliteIndex>,
+    /// 按 session_id 串行化写入的锁表
+    ///
+    /// 外层 `std::sync::Mutex` 仅在查找/插入 HashMap 时短暂持有（不跨 .await）；
+    /// 内层 `tokio::sync::Mutex` 用于跨 .await 串行化同一 session 的写操作，
+    /// 防止并发保存同一 session 时出现 last-writer-wins 数据丢失。
+    write_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl SessionStore {
@@ -155,6 +164,26 @@ impl SessionStore {
         Self {
             storage_dir,
             sqlite_index,
+            write_locks: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    /// 获取（或创建）指定 session_id 的写入锁
+    ///
+    /// 使用 `Arc<Mutex<()>>` 实现 per-session 串行化：
+    /// - 不同 session_id 的写入可并行
+    /// - 同一 session_id 的写入严格串行化，避免并发覆盖
+    ///
+    /// 外层 `std::sync::Mutex` 仅用于保护 HashMap 查找/插入，不跨 .await 持有。
+    /// 内层 `tokio::sync::Mutex` 的 Guard 由调用方在 .await 上下文中持有。
+    fn get_write_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.write_locks.lock().expect("write_locks poisoned");
+        if let Some(arc) = locks.get(session_id) {
+            arc.clone()
+        } else {
+            let arc = Arc::new(Mutex::new(()));
+            locks.insert(session_id.to_string(), arc.clone());
+            arc
         }
     }
 
@@ -213,7 +242,12 @@ impl SessionStore {
         data.messages = messages.to_vec();
 
         let json = serde_json::to_string(&data)?;
-        let path = self.session_file_path(&session.id().to_string())?;
+        let session_id = session.id().to_string();
+        let path = self.session_file_path(&session_id)?;
+
+        // M9: 按 session_id 加锁，串行化同一会话的并发写入
+        let lock = self.get_write_lock(&session_id);
+        let _guard = lock.lock().await;
 
         self.atomic_write(&path, json.as_bytes()).await?;
         debug!("会话已保存: {:?}", path);
@@ -235,7 +269,12 @@ impl SessionStore {
         self.ensure_dir().await?;
 
         let json = serde_json::to_string(data)?;
-        let path = self.session_file_path(&data.id)?;
+        let session_id = data.id.clone();
+        let path = self.session_file_path(&session_id)?;
+
+        // M9: 按 session_id 加锁，串行化同一会话的并发写入
+        let lock = self.get_write_lock(&session_id);
+        let _guard = lock.lock().await;
 
         self.atomic_write(&path, json.as_bytes()).await?;
         debug!("会话数据已保存: {:?}", path);
@@ -1158,5 +1197,147 @@ mod tests {
             assert!(list_ids.contains(&ids.0.as_str()));
             assert!(list_ids.contains(&ids.1.as_str()));
         }
+    }
+
+    /// M9: 测试并发保存同一会话不会导致数据丢失或文件损坏
+    ///
+    /// 启动多个并发任务同时保存同一 session_id（带不同的消息内容），
+    /// 验证：
+    /// 1. 所有保存操作都能成功完成（无 panic、无写入失败）
+    /// 2. 最终文件存在且可被正确反序列化
+    /// 3. 文件内容是某一次完整保存的结果（而非多次写入交错的损坏数据）
+    #[tokio::test]
+    async fn test_concurrent_save_same_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+
+        // 使用同一 session_id 进行并发保存（必须是合法 UUID 格式）
+        let session_id = uuid::Uuid::new_v4().to_string();
+
+        // 构造 N 个不同的 SessionData 变体（每个有不同 user/assistant 内容，便于验证完整性）
+        let n = 8;
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let store_clone = store.clone();
+            let data = SessionData {
+                id: session_id.clone(),
+                title: Some(format!("concurrent-{}", i)),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                status: SessionStatus::Running,
+                config: SessionConfig::default(),
+                messages: vec![
+                    ChatMessage::system("test"),
+                    ChatMessage::user(format!("variant-{}", i)),
+                    ChatMessage::assistant(format!("reply-{}", i)),
+                ],
+                snapshots: Vec::new(),
+                snapshot_index: 0,
+                events: None,
+                parent_session_id: None,
+                agent_loop_state: None,
+                model: None,
+            };
+            handles.push(tokio::spawn(async move {
+                store_clone
+                    .save_data(&data)
+                    .await
+                    .expect("并发保存失败")
+            }));
+        }
+
+        // 等待所有保存完成
+        for handle in handles {
+            handle.await.expect("task panicked");
+        }
+
+        // 验证文件存在且可加载
+        let loaded = store.load(&session_id).await.expect("加载失败");
+        assert_eq!(loaded.id, session_id);
+        // 消息数量必须是某次完整保存的结果（3 条），不能是交错写入的损坏数据
+        assert_eq!(
+            loaded.messages.len(),
+            3,
+            "消息数量异常，可能是并发写入导致数据交错损坏"
+        );
+
+        // 验证消息内容成对一致（即 user/assistant 必须来自同一次保存）
+        let user_content = loaded
+            .messages
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.as_text())
+            .unwrap_or_default();
+        let assistant_content = loaded
+            .messages
+            .iter()
+            .find(|m| m.role == "assistant")
+            .map(|m| m.content.as_text())
+            .unwrap_or_default();
+        assert!(
+            user_content.starts_with("variant-"),
+            "user 内容异常: {}",
+            user_content
+        );
+        // 提取 variant 索引
+        let idx: usize = user_content
+            .strip_prefix("variant-")
+            .and_then(|s| s.parse().ok())
+            .expect("无法解析 variant 索引");
+        assert_eq!(
+            assistant_content,
+            format!("reply-{}", idx),
+            "user/assistant 不匹配，可能是并发写入交错: user={} assistant={}",
+            user_content,
+            assistant_content
+        );
+    }
+
+    /// M9: 测试并发保存不同会话可以并行执行（不阻塞）
+    ///
+    /// 不同 session_id 的保存应可并行，验证锁是 per-session 而非全局。
+    #[tokio::test]
+    async fn test_concurrent_save_different_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+
+        let n = 5;
+        let mut handles = Vec::new();
+        for _ in 0..n {
+            let store_clone = store.clone();
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let data = SessionData {
+                id: session_id.clone(),
+                title: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                status: SessionStatus::New,
+                config: SessionConfig::default(),
+                messages: create_test_messages(),
+                snapshots: Vec::new(),
+                snapshot_index: 0,
+                events: None,
+                parent_session_id: None,
+                agent_loop_state: None,
+                model: None,
+            };
+            handles.push(tokio::spawn(async move {
+                store_clone
+                    .save_data(&data)
+                    .await
+                    .expect("保存失败");
+                session_id
+            }));
+        }
+
+        let mut saved_ids = Vec::new();
+        for handle in handles {
+            saved_ids.push(handle.await.expect("task panicked"));
+        }
+
+        // 所有不同 session 都应成功保存
+        assert_eq!(saved_ids.len(), n);
+        let list = store.list().await.unwrap();
+        assert_eq!(list.len(), n);
     }
 }

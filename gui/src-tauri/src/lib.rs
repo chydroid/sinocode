@@ -2996,6 +2996,20 @@ async fn read_file_content(
 ) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
     let validated = validate_path_within_root(&path, &project_root, true).await?;
+
+    // M16 修复：IPC 消息大小限制，避免大文件传输导致前端 OOM 或 Tauri IPC 失败
+    // Tauri IPC 默认对大消息有传输限制，超过 5MB 的文件应通过分片或外部编辑器打开
+    const MAX_IPC_FILE_SIZE: u64 = 5 * 1024 * 1024; // 5 MB
+    let metadata = tokio::fs::metadata(&validated)
+        .await
+        .map_err(|e| format!("读取文件元数据失败: {}", e))?;
+    if metadata.len() > MAX_IPC_FILE_SIZE {
+        return Err(format!(
+            "文件过大（{} MB），超过 IPC 传输上限 5 MB。请使用外部编辑器打开，或通过 offset/limit 参数分片读取。",
+            metadata.len() / 1024 / 1024
+        ));
+    }
+
     tokio::fs::read_to_string(&validated)
         .await
         .map_err(|e| format!("读取文件失败: {}", e))
@@ -3017,6 +3031,15 @@ async fn write_file_content(
     path: String,
     content: String,
 ) -> Result<(), String> {
+    // M16 修复：IPC 写入大小限制，避免前端误传超大内容
+    const MAX_IPC_WRITE_SIZE: usize = 10 * 1024 * 1024; // 10 MB
+    if content.len() > MAX_IPC_WRITE_SIZE {
+        return Err(format!(
+            "写入内容过大（{} MB），超过 IPC 写入上限 10 MB。请使用外部编辑器或分片写入。",
+            content.len() / 1024 / 1024
+        ));
+    }
+
     let project_root = get_project_root(&state).await;
     let validated = validate_path_within_root(&path, &project_root, false).await?;
     if let Some(parent) = validated.parent() {

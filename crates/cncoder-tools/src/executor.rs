@@ -118,6 +118,17 @@ struct McpServerInfo {
     tools: Vec<String>,
 }
 
+/// 缓存的工具结果（M3 LRU 修复）
+///
+/// 包装原始结果和最后访问时间戳，用于 LRU 淘汰策略。
+#[derive(Clone)]
+struct CachedToolResult {
+    /// 工具执行结果
+    result: ToolExecutionResult,
+    /// 最后访问时间（Unix 时间戳，毫秒）
+    last_accessed: u64,
+}
+
 /// 工具执行器
 ///
 /// 接收工具调用请求，在安全沙箱中执行工具，返回执行结果。
@@ -169,7 +180,10 @@ pub struct ToolExecutor {
     /// 借鉴 MiMo-Code 的工具结果缓存：对 read_file/grep/glob 等只读工具
     /// 按参数哈希缓存结果，避免重复读取同一文件。写操作执行时自动清空。
     /// 使用 `std::sync::Mutex` 因为锁仅持有极短时间（HashMap 查找/插入），不跨 await。
-    result_cache: Arc<std::sync::Mutex<HashMap<String, ToolExecutionResult>>>,
+    ///
+    /// M3 修复：改为 LRU 缓存，记录最后访问时间戳，淘汰最久未访问的条目，
+    /// 而非随机淘汰（原 `cache.keys().next()` 是 HashMap 迭代顺序，近似随机）。
+    result_cache: Arc<std::sync::Mutex<HashMap<String, CachedToolResult>>>,
 
     /// 结果缓存最大条目数
     result_cache_capacity: usize,
@@ -181,6 +195,14 @@ fn args_hash(args: &serde_json::Value) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     args.to_string().hash(&mut hasher);
     hasher.finish()
+}
+
+/// 获取当前 Unix 时间戳（毫秒），用于 LRU 缓存的访问时间记录
+fn current_time_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl ToolExecutor {
@@ -672,12 +694,14 @@ impl ToolExecutor {
         // 对可缓存的只读幂等工具，按参数哈希查找缓存命中
         if !is_mcp_tool && Self::is_cacheable_read_only(tool_name) {
             let cache_key = Self::compute_cache_key(tool_name, args);
-            if let Ok(cache) = self.result_cache.lock() {
-                if let Some(cached) = cache.get(&cache_key) {
-                    if cached.success {
+            if let Ok(mut cache) = self.result_cache.lock() {
+                if let Some(cached) = cache.get_mut(&cache_key) {
+                    if cached.result.success {
+                        // M3 修复：更新访问时间戳，实现真正的 LRU
+                        cached.last_accessed = current_time_millis();
                         tracing::debug!("工具 '{}' 缓存命中", tool_name);
                         self.registry.record_usage(tool_name);
-                        return Ok(cached.clone().with_duration(0));
+                        return Ok(cached.result.clone().with_duration(0));
                     }
                 }
             }
@@ -967,13 +991,24 @@ impl ToolExecutor {
         if result.success && Self::is_cacheable_read_only(tool_name) {
             let cache_key = Self::compute_cache_key(tool_name, args);
             if let Ok(mut cache) = self.result_cache.lock() {
-                // B1: 容量超限时移除单个最旧条目（近似 LRU），避免全清导致缓存抖动
+                // M3 修复：真正的 LRU 淘汰，按 last_accessed 找最久未访问的条目删除
+                // 此前 `cache.keys().next()` 是 HashMap 随机迭代顺序，近似随机淘汰
                 if cache.len() >= self.result_cache_capacity {
-                    if let Some(oldest_key) = cache.keys().next().cloned() {
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_accessed)
+                        .map(|(k, _)| k.clone())
+                    {
                         cache.remove(&oldest_key);
                     }
                 }
-                cache.insert(cache_key, result.clone());
+                cache.insert(
+                    cache_key,
+                    CachedToolResult {
+                        result: result.clone(),
+                        last_accessed: current_time_millis(),
+                    },
+                );
             }
         }
 
@@ -1468,6 +1503,12 @@ impl ToolExecutor {
         if let Some(action) = action {
             let mut stack = self.undo_stack.lock().await;
             stack.push(action);
+            // M1 修复：undo_stack 大小限制，避免长期运行内存无限增长
+            // 超过上限时淘汰最旧的操作（FIFO 淘汰）
+            const MAX_UNDO_STACK_SIZE: usize = 100;
+            while stack.len() > MAX_UNDO_STACK_SIZE {
+                stack.remove(0);
+            }
             // C1: 新写操作时清空 redo 栈（标准 undo/redo 行为：新操作后 redo 历史失效）
             self.redo_stack.lock().await.clear();
         }
@@ -1499,7 +1540,13 @@ impl ToolExecutor {
                 let redo_action = action.clone();
                 let result = self.execute_undo_action(action).await;
                 if result.is_ok() {
-                    self.redo_stack.lock().await.push(redo_action);
+                    let mut redo = self.redo_stack.lock().await;
+                    redo.push(redo_action);
+                    // M1 修复：redo_stack 大小限制
+                    const MAX_REDO_STACK_SIZE: usize = 100;
+                    while redo.len() > MAX_REDO_STACK_SIZE {
+                        redo.remove(0);
+                    }
                 }
                 result
             }
@@ -1526,7 +1573,13 @@ impl ToolExecutor {
                 let undo_action = action.clone();
                 let result = self.execute_redo_action(action).await;
                 if result.is_ok() {
-                    self.undo_stack.lock().await.push(undo_action);
+                    let mut undo = self.undo_stack.lock().await;
+                    undo.push(undo_action);
+                    // M1 修复：undo_stack 大小限制
+                    const MAX_UNDO_STACK_SIZE: usize = 100;
+                    while undo.len() > MAX_UNDO_STACK_SIZE {
+                        undo.remove(0);
+                    }
                 }
                 result
             }

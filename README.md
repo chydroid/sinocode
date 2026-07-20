@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.71`
+🟡 **Alpha** | 版本 `0.1.72`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。本轮实施质量加固（4 Critical + 9 High）：（1）**路径穿越漏洞修复**——@file/@folder 新增 `ensure_path_within_dir` 校验；（2）**GUI 命令注入修复**——改用 PowerShell `-EncodedCommand` 从根本消除元字符注入；（3）**GUI 启动 panic 修复**——SQLite/SessionStore 失败时三级降级到内存模式；（4）**批量任务状态隔离**——`clone_isolated()` 隔离可变共享状态；（5）**原子文件写入**——所有文件编辑工具使用 temp file + rename 模式，避免崩溃留下半截文件；（6）**symlink 环防护**——codegraph scanner 和 zip collect_entries 添加深度限制和 symlink 跳过。新增 27 个回归测试，全工作区 371 测试通过。详见 [CHANGELOG.md](CHANGELOG.md)。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。v0.1.71 实施质量加固（4 Critical + 9 High）：路径穿越漏洞修复、GUI 命令注入修复、GUI 启动 panic 三级降级、批量任务状态隔离、原子文件写入、symlink 环防护。v0.1.72 继续 Medium 级缺陷修复（6 项）：（1）**undo/redo 栈大小限制**——MAX=100 FIFO 淘汰防止内存泄漏；（2）**result_cache 真正 LRU**——`CachedToolResult` + `last_accessed` 时间戳淘汰最久未访问；（3）**SessionStore 并发写锁**——per-session `Mutex` 串行化避免 last-writer-wins 数据丢失；（4）**上下文压缩保留系统消息**——硬截断前抽取 system 消息重新插回；（5）**CLI 日志轮转**——10MB 限制 + 5 份轮转 + 7 天清理；（6）**GUI IPC 大小限制**——读取 5MB / 写入 10MB 上限。新增 3 个回归测试，全工作区 1541 测试通过。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 主要特性
 

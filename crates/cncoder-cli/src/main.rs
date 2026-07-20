@@ -4690,9 +4690,27 @@ async fn main_inner() -> anyhow::Result<()> {
         .join("logs");
     std::fs::create_dir_all(&log_dir).ok();
 
+    // M15 修复：日志大小限制 + 轮转 + 旧日志清理
+    // 1. 当单日日志文件超过 MAX_LOG_SIZE（10MB）时，轮转为 .1.log / .2.log（最多保留 5 份）
+    // 2. 启动时清理超过 MAX_LOG_FILES_DAYS（7 天）的旧日志文件
+    const MAX_LOG_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
+    const MAX_LOG_ROTATIONS: usize = 5;
+    const MAX_LOG_FILES_DAYS: i64 = 7;
+
     // 创建日志文件路径（按日期命名）
-    let log_file_name = format!("cncoder-{}.log", chrono::Local::now().format("%Y-%m-%d"));
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let log_file_name = format!("cncoder-{}.log", today);
     let log_path = log_dir.join(&log_file_name);
+
+    // 启动时清理超过 7 天的旧日志
+    cleanup_old_logs(&log_dir, MAX_LOG_FILES_DAYS);
+
+    // 若当前日志文件超过大小限制，执行轮转
+    if let Ok(metadata) = std::fs::metadata(&log_path) {
+        if metadata.len() >= MAX_LOG_SIZE {
+            rotate_log(&log_dir, &log_file_name, MAX_LOG_ROTATIONS);
+        }
+    }
 
     // 打开日志文件（追加写入）
     let log_file = std::fs::OpenOptions::new()
@@ -4707,7 +4725,7 @@ async fn main_inner() -> anyhow::Result<()> {
         fmt::layer()
             .with_target(true)
             .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(f))
+            .with_writer(std::sync::Mutex::new(LogWriter::new(f, log_path.clone(), MAX_LOG_SIZE, MAX_LOG_ROTATIONS)))
     });
 
     let env_filter = EnvFilter::try_from_default_env()
@@ -6232,4 +6250,124 @@ fn handle_tools() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+// =============================================================================
+// M15 修复：日志文件大小限制 + 轮转 + 旧日志清理
+// =============================================================================
+
+/// 清理超过指定天数的旧日志文件
+fn cleanup_old_logs(log_dir: &std::path::Path, max_age_days: i64) {
+    let cutoff = chrono::Local::now() - chrono::Duration::days(max_age_days);
+    let cutoff_str = cutoff.format("%Y-%m-%d").to_string();
+
+    if let Ok(entries) = std::fs::read_dir(log_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            // 仅处理 cncoder-YYYY-MM-DD.log 或 cncoder-YYYY-MM-DD.log.N 格式
+            if !name_str.starts_with("cncoder-") {
+                continue;
+            }
+            // 提取日期部分
+            if let Some(date_part) = name_str.strip_prefix("cncoder-") {
+                let date_str: String = date_part
+                    .chars()
+                    .take_while(|c| *c != '.')
+                    .collect();
+                // 字符串比较：YYYY-MM-DD 格式可直接字典序比较
+                if date_str < cutoff_str {
+                    let _ = std::fs::remove_file(entry.path());
+                    tracing::debug!("清理旧日志: {}", name_str);
+                }
+            }
+        }
+    }
+}
+
+/// 轮转日志文件：cncoder-YYYY-MM-DD.log → .1.log, .1.log → .2.log, ...
+/// 保留最多 max_rotations 份轮转文件，超过的删除最旧的
+fn rotate_log(log_dir: &std::path::Path, base_name: &str, max_rotations: usize) {
+    // 从最旧的开始删除
+    for i in (1..=max_rotations).rev() {
+        let path = log_dir.join(format!("{}.{}", base_name, i));
+        if path.exists() {
+            if i == max_rotations {
+                let _ = std::fs::remove_file(&path);
+            } else {
+                let next = log_dir.join(format!("{}.{}", base_name, i + 1));
+                let _ = std::fs::rename(&path, &next);
+            }
+        }
+    }
+    // 当前日志文件轮转为 .1.log
+    let current = log_dir.join(base_name);
+    let rotated = log_dir.join(format!("{}.1", base_name));
+    let _ = std::fs::rename(&current, &rotated);
+}
+
+/// 包装日志文件写入器，当文件超过大小限制时自动轮转
+struct LogWriter {
+    file: std::sync::Mutex<std::fs::File>,
+    path: std::path::PathBuf,
+    max_size: u64,
+    max_rotations: usize,
+}
+
+impl LogWriter {
+    fn new(file: std::fs::File, path: std::path::PathBuf, max_size: u64, max_rotations: usize) -> Self {
+        Self {
+            file: std::sync::Mutex::new(file),
+            path,
+            max_size,
+            max_rotations,
+        }
+    }
+
+    fn maybe_rotate(&self) {
+        let Ok(file) = self.file.lock() else { return };
+        if let Ok(metadata) = file.metadata() {
+            if metadata.len() >= self.max_size {
+                drop(file);
+                // 释放锁后执行轮转
+                let base_name = self
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("cncoder.log");
+                let parent = self.path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                rotate_log(parent, base_name, self.max_rotations);
+                // 重新打开文件
+                if let Ok(new_file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)
+                {
+                    if let Ok(mut guard) = self.file.lock() {
+                        *guard = new_file;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // 检查是否需要轮转（每 4KB 检查一次以减少开销）
+        if buf.len() >= 4096 {
+            self.maybe_rotate();
+        }
+        let mut guard = self.file.lock().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::Other, "日志锁获取失败")
+        })?;
+        guard.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut guard = self.file.lock().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::Other, "日志锁获取失败")
+        })?;
+        guard.flush()
+    }
 }
