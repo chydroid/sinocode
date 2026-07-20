@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.73`
+🟡 **Alpha** | 版本 `0.1.74`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。v0.1.72 完成 Medium 级缺陷修复（6 项）：undo/redo 栈 FIFO 限制、result_cache LRU 淘汰、SessionStore per-session 并发写锁、上下文压缩保留系统消息、CLI 日志轮转、GUI IPC 大小限制。v0.1.73 完成剩余架构级改造（3 项）：（1）**CircuitBreaker 状态持久化**——`AgentLoopState.circuit_breaker` 序列化保留运行时熔断状态，跨重启不再丢失；（2）**工具取消信号传递**——`ToolContext.cancellation_token` 共享 `CancellationToken`，长任务（watch_files 等）通过 `tokio::select!` 响应取消；（3）**配置热加载 ConfigWatcher**——基于 `notify::RecommendedWatcher` 监听 config.toml，500ms debounce + TOML 序列化对比防循环，通过 `watch::channel` 广播，Server/GUI 自动重建 router 与 sandbox。新增 12 个回归测试，全工作区测试通过。详见 [CHANGELOG.md](CHANGELOG.md)。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。v0.1.73 完成剩余架构级改造（3 项 Medium）：CircuitBreaker 状态持久化、工具取消信号传递、配置热加载 ConfigWatcher。v0.1.74 针对 v0.1.73 三项改造进行深度完整性提升（G1-G9 共 9 项）：（1）**G1-G3 取消信号完整性**——补全 step_infer 推理过程、MCP 协议 `notifications/cancelled`、批量长任务（git_push/docker_run/archive 等）的取消监听；（2）**G4-G6 配置热加载闭环**——修复 GUI ConfigWatcher 引用循环、同步 executor.permission_mode、新增前端 `config-reloaded` 事件桥接；（3）**G7 配置漂移**——`to_data()` 同步 `agent_loop.config()` 运行时变更。顺带修复 `boundary_null_char_in_filename` 安全加固（NUL 字节注入防护）。新增 4 个回归测试，全工作区 1726 个测试通过。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 主要特性
 

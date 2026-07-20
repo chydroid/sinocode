@@ -4558,6 +4558,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         let msg = format!("{}", e);
                         error!("Inferring 步骤失败: {}", msg);
 
+                        // M6 加固：取消错误跳过 task_retry，直接终止循环
+                        //
+                        // 取消是用户主动行为（cancellation_token 已被触发），
+                        // 不应走 task_retry 路径（否则会重新推理与用户意图相悖）。
+                        // 同时下一轮循环边界的 is_cancelled() 检查会捕获并返回。
+                        if self.cancellation_token.is_cancelled() {
+                            info!("推理因取消失败，跳过 task_retry 终止循环");
+                            self.state.error_message = Some(msg);
+                            self.state.state = AgentState::Error;
+                            continue;
+                        }
+
                         // 尝试任务级重试（双层重试 Layer 2）
                         // 对标 MiMo-Code 的三层 Retry 机制：步骤级重试（Layer 1）
                         // 已在 step_decide 中处理，此处是任务级重试（Layer 2）。
@@ -5505,11 +5517,34 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let inference_timeout = std::time::Duration::from_secs(
             self.config.inference_timeout_secs,
         );
-        let response_result = tokio::time::timeout(
-            inference_timeout,
-            self.try_stream_inference(request.clone()),
-        )
-        .await;
+        // M6 加固：推理入口支持取消
+        //
+        // 此前直接 `tokio::time::timeout(timeout, try_stream_inference(...)).await`，
+        // 即使用户已取消，仍需等待 timeout 到期或 stream 返回才能退出。
+        // 改造为 `select! { biased; 取消优先; timeout(...)=... }`：
+        // - 取消信号到达时立即返回 Err，不走下面的"超时重试"路径
+        //   （取消是用户主动行为，不应递增 consecutive_timeouts）
+        // - timeout 到期或 try_stream_inference 完成时走原逻辑
+        //
+        // 注意：必须先 clone cancellation_token，否则 select! 中同时
+        // 不可变借用 self.cancellation_token 和可变借用 self（try_stream_inference）
+        // 会触发 E0502 借用冲突。CancellationToken 内部 Arc，clone 共享同一取消状态。
+        let cancel_token = self.cancellation_token.clone();
+        let response_result = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                info!("推理被用户取消（step_infer_with_provider 入口）");
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error("推理已被用户取消".to_string()))
+                    .await;
+                return Err(CoreError::Internal("推理已被用户取消".to_string()));
+            }
+            r = tokio::time::timeout(
+                inference_timeout,
+                self.try_stream_inference(request.clone()),
+            ) => r,
+        };
 
         let response_result = match response_result {
             Ok(result) => result,
@@ -8697,7 +8732,32 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 重置思考标志（在本次推理中如果收到 thinking delta 会被设为 true）
         self.last_inference_had_thinking = false;
 
-        while let Some(chunk_result) = stream.next().await {
+        // M6 加固：流式推理过程支持取消
+        //
+        // 此前 `while let Some(chunk_result) = stream.next().await` 会阻塞在 stream 上，
+        // 即使用户已触发 cancellation_token，仍需等待下一个 chunk 到达才能退出。
+        // 改造为 `tokio::select! { biased; 取消分支优先; stream.next() 分支 }`：
+        // - 取消信号到达时立即退出循环（保留已收集的部分内容/tool_calls）
+        // - stream 自然结束（None）或收到 chunk 时走原逻辑
+        //
+        // 注意：取消退出后不返回 Err，而是按"正常结束"处理已收集到的部分内容，
+        // 让 step_infer 走完整路径（处理 tool_calls/文本响应），后续循环边界
+        // 的 is_cancelled() 检查会终止循环。这避免了"取消即丢弃已生成内容"，
+        // 同时仍能快速响应取消信号。
+        loop {
+            let chunk_result = tokio::select! {
+                biased;
+                _ = self.cancellation_token.cancelled() => {
+                    info!("推理流被用户取消（已收集 content 长度={}，tool_calls={})",
+                        content.len(), tool_calls_map.len());
+                    break;
+                }
+                chunk = stream.next() => match chunk {
+                    Some(c) => c,
+                    None => break,
+                }
+            };
+
             match chunk_result {
                 Ok(chunk) => {
                     // 提取 usage（最后一个 chunk 可能包含）

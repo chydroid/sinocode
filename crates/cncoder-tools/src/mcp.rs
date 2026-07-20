@@ -457,6 +457,24 @@ impl StdioMcpClient {
         name: &str,
         arguments: serde_json::Value,
     ) -> ToolResult<ToolExecutionResult> {
+        // M6 加固：委托给 call_tool_with_cancel，无外部取消令牌
+        self.call_tool_with_cancel(name, arguments, None).await
+    }
+
+    /// 调用工具（支持外部 CancellationToken）
+    ///
+    /// M6 加固：在原 call_tool 基础上增加外部取消令牌监听。
+    /// - `external_cancel = None`：行为与原 call_tool 完全一致
+    /// - `external_cancel = Some(token)`：select! 同时监听 internal token（cancel_request 触发）
+    ///   和 external token（ToolContext.cancellation_token 触发）
+    ///   任一触发都返回 Err(ToolError::Cancelled)，并在 external 触发时发送
+    ///   `notifications/cancelled` 通知让 server 端及时终止长任务
+    pub async fn call_tool_with_cancel(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        external_cancel: Option<&CancellationToken>,
+    ) -> ToolResult<ToolExecutionResult> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let token = CancellationToken::new();
         self.pending_requests.write().await.insert(id, token.clone());
@@ -466,10 +484,27 @@ impl StdioMcpClient {
             "arguments": arguments
         });
 
-        let result = tokio::select! {
-            biased;
-            _ = token.cancelled() => Err(ToolError::Cancelled),
-            res = self.send_request_with_id(id, "tools/call", params) => res,
+        let result = match external_cancel {
+            Some(ext) => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => Err(ToolError::Cancelled),
+                    _ = ext.cancelled() => {
+                        // M6: 外部取消时，发送 MCP notifications/cancelled 通知
+                        // cancel_request 内部会 token.cancel() + send_notification
+                        let _ = self.cancel_request(id).await;
+                        Err(ToolError::Cancelled)
+                    }
+                    res = self.send_request_with_id(id, "tools/call", params) => res,
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => Err(ToolError::Cancelled),
+                    res = self.send_request_with_id(id, "tools/call", params) => res,
+                }
+            }
         };
 
         self.pending_requests.write().await.remove(&id);
@@ -493,12 +528,36 @@ impl StdioMcpClient {
     }
 
     /// 取消指定请求
+    ///
+    /// M6 加固：按 MCP 协议规范，取消请求时不仅取消本地 token，
+    /// 还需向 server 发送 `notifications/cancelled` 通知，
+    /// 让 server 端能及时终止长任务并释放资源。
+    ///
+    /// 参数：
+    /// - `id`: 要取消的请求 ID
+    ///
+    /// 返回：
+    /// - `Ok(())`: 本地 token 已取消（通知发送失败仅记录警告，不影响本地取消语义）
+    /// - `Err(RequestNotFound)`: 指定 ID 不在 pending_requests 中
     async fn cancel_request(&self, id: u64) -> ToolResult<()> {
-        if let Some(token) = self.pending_requests.read().await.get(&id) {
-            token.cancel();
-            Ok(())
-        } else {
-            Err(ToolError::RequestNotFound(id.to_string()))
+        let token_opt = self.pending_requests.read().await.get(&id).cloned();
+        match token_opt {
+            Some(token) => {
+                token.cancel();
+                // 发送 MCP 协议取消通知（best-effort，失败不阻断本地取消）
+                let params = serde_json::json!({
+                    "requestId": id,
+                    "reason": "client cancelled"
+                });
+                if let Err(e) = self.send_notification("notifications/cancelled", Some(params)).await {
+                    tracing::warn!(
+                        "MCP 服务器 '{}' 发送取消通知失败 (id={}): {}",
+                        self.config.name, id, e
+                    );
+                }
+                Ok(())
+            }
+            None => Err(ToolError::RequestNotFound(id.to_string())),
         }
     }
 
@@ -1447,6 +1506,32 @@ impl McpClient {
         }
     }
 
+    /// 调用工具（支持外部 CancellationToken）
+    ///
+    /// M6 加固：与 call_tool 平行的新接口，允许调用方传入外部取消令牌。
+    /// - Stdio 传输：在 select! 中同时监听 internal token 和 external token，
+    ///   external 触发时发送 `notifications/cancelled` 通知
+    /// - HTTP 传输：当前不支持请求级取消，external_cancel 被忽略（仍走原 call_tool）
+    pub async fn call_tool_with_cancel(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+        external_cancel: Option<&CancellationToken>,
+    ) -> ToolResult<ToolExecutionResult> {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => {
+                client
+                    .call_tool_with_cancel(name, arguments, external_cancel)
+                    .await
+            }
+            McpClientInner::Http(client) => {
+                // HTTP 传输暂不支持请求级取消；保持原行为
+                let _ = external_cancel;
+                client.call_tool(name, arguments).await
+            }
+        }
+    }
+
     /// 列出 MCP 服务器提供的资源
     pub async fn list_resources(&mut self) -> ToolResult<Vec<ResourceInfo>> {
         match &mut self.inner {
@@ -1952,5 +2037,56 @@ mod tests {
         assert!(validate_mcp_url("http://localhost:3000/mcp").is_err());
         assert!(validate_mcp_url("http://169.254.169.254/").is_err());
         assert!(validate_mcp_url("http://example.com/mcp").is_ok());
+    }
+
+    /// G2 回归测试：cancel_request 对不存在的 id 返回 RequestNotFound
+    ///
+    /// 验证：当 pending_requests 中不存在指定 id 时，
+    /// cancel_request 应返回 Err(ToolError::RequestNotFound)。
+    /// 此测试不依赖子进程启动，仅验证错误路径。
+    #[tokio::test]
+    async fn test_cancel_request_not_found() {
+        let config = McpServerConfig {
+            name: "test-cancel".to_string(),
+            command: "echo".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+        };
+        let client = McpClient::new(config);
+        // 未启动任何请求，cancel 一个不存在的 id 应返回 Err
+        let result = client.cancel_request(9999).await;
+        assert!(
+            result.is_err(),
+            "cancel 不存在的 id 应返回 Err，实际: {:?}",
+            result
+        );
+        match result.unwrap_err() {
+            ToolError::RequestNotFound(msg) => {
+                assert!(
+                    msg.contains("9999"),
+                    "错误信息应包含 id 9999，实际: {}",
+                    msg
+                );
+            }
+            other => panic!("期望 RequestNotFound，实际: {:?}", other),
+        }
+    }
+
+    /// G2 回归测试：Http 传输的 cancel_request 返回 RequestNotFound
+    ///
+    /// 验证：HTTP 传输不支持取消，应返回 Err(ToolError::RequestNotFound)。
+    #[tokio::test]
+    async fn test_cancel_request_http_not_supported() {
+        let config = McpTransportConfig::Http {
+            url: "http://example.com/mcp".to_string(),
+            headers: HashMap::new(),
+        };
+        let client = McpClient::from_transport_config(&config).unwrap();
+        let result = client.cancel_request(1).await;
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            ToolError::RequestNotFound(_) => {} // 预期
+            other => panic!("期望 RequestNotFound，实际: {:?}", other),
+        }
     }
 }

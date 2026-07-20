@@ -6360,14 +6360,14 @@ impl std::io::Write for LogWriter {
             self.maybe_rotate();
         }
         let mut guard = self.file.lock().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::Other, "日志锁获取失败")
+            std::io::Error::other("日志锁获取失败")
         })?;
         guard.write(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         let mut guard = self.file.lock().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::Other, "日志锁获取失败")
+            std::io::Error::other("日志锁获取失败")
         })?;
         guard.flush()
     }

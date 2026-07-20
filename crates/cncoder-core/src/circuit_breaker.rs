@@ -95,15 +95,37 @@ impl CircuitBreaker {
         match self.state {
             CircuitState::Closed => true,
             CircuitState::Open => {
-                if let Some(last_failure) = self.last_failure_time {
-                    // Bug L1 修复：SystemTime::elapsed 在系统时钟回拨时返回 Err，
-                    // 用 unwrap_or(Duration::ZERO) 兜底（视为未超时，继续 Open）
-                    let elapsed = last_failure.elapsed().unwrap_or(Duration::ZERO);
-                    if elapsed >= self.config.open_duration {
+                // M5 加固修复：
+                // (1) `last_failure_time == None` 异常状态（旧版数据迁移、JSON 字段缺失等）：
+                //     视为已超时，触发 HalfOpen 探测，避免永久死锁在 Open
+                // (2) `SystemTime::elapsed` 在时钟回拨（NTP 校时、VM 迁移、夏令时切换）时返回 Err：
+                //     视为已超时，触发 HalfOpen 探测，避免长时间卡死在 Open
+                //     HalfOpen 是"限量探测"安全状态，比"无限期 Open"更符合可用性目标
+                let elapsed = match self.last_failure_time {
+                    Some(last_failure) => match last_failure.elapsed() {
+                        Ok(d) => d,
+                        Err(_) => {
+                            tracing::warn!(
+                                "断路器检测到系统时钟回拨，触发 HalfOpen 探测以避免卡死"
+                            );
+                            self.transition_to(CircuitState::HalfOpen);
+                            self.half_open_calls = 0;
+                            return true;
+                        }
+                    },
+                    None => {
+                        tracing::warn!(
+                            "断路器 Open 状态缺少 last_failure_time，触发 HalfOpen 探测以避免死锁"
+                        );
                         self.transition_to(CircuitState::HalfOpen);
                         self.half_open_calls = 0;
                         return true;
                     }
+                };
+                if elapsed >= self.config.open_duration {
+                    self.transition_to(CircuitState::HalfOpen);
+                    self.half_open_calls = 0;
+                    return true;
                 }
                 false
             }
@@ -169,6 +191,11 @@ impl CircuitBreaker {
     /// 返回上次失败时间（用于序列化往返测试与调试）
     pub fn last_failure_time(&self) -> Option<SystemTime> {
         self.last_failure_time
+    }
+
+    /// 返回 HalfOpen 状态下已发起的探测调用数（用于序列化往返测试）
+    pub fn half_open_calls(&self) -> usize {
+        self.half_open_calls
     }
 
     pub fn reset(&mut self) {
@@ -401,5 +428,179 @@ mod tests {
             2,
             "M5: 失败计数应保留"
         );
+    }
+
+    /// F1 加固回归测试：Open 状态下 `last_failure_time == None` 不应永久死锁
+    ///
+    /// 场景：旧版数据迁移或 JSON 字段缺失导致反序列化后 `last_failure_time == None`，
+    /// 但 `state == Open`。修复前：永久拒绝所有请求无法自愈；
+    /// 修复后：触发 HalfOpen 探测，允许限量请求通过。
+    #[test]
+    fn test_open_state_with_none_last_failure_time_recovers() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_duration: Duration::from_secs(60),
+            half_open_max_calls: 2,
+            success_threshold: 1,
+        };
+        let mut cb = CircuitBreaker::new(config);
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        // 通过 serde_json::Value 构造异常 JSON：state=Open 但 last_failure_time=null
+        let mut value = serde_json::to_value(&cb).expect("序列化失败");
+        let obj = value.as_object_mut().expect("应为 JSON 对象");
+        obj.insert(
+            "last_failure_time".to_string(),
+            serde_json::Value::Null,
+        );
+        let restored: CircuitBreaker =
+            serde_json::from_value(value).expect("反序列化失败");
+        assert_eq!(restored.state(), CircuitState::Open);
+        // last_failure_time 应为 None（JSON null 反序列化为 Option::None）
+        assert!(restored.last_failure_time().is_none());
+
+        // F1 关键断言：调用 allow_request() 应触发 HalfOpen 探测而非永久拒绝
+        let mut cb = restored;
+        let allowed = cb.allow_request();
+        assert!(
+            allowed,
+            "F1: Open+None 应触发 HalfOpen 探测，允许限量请求通过"
+        );
+        assert_eq!(
+            cb.state(),
+            CircuitState::HalfOpen,
+            "F1: Open+None 调用 allow_request 后应转换为 HalfOpen"
+        );
+    }
+
+    /// F1 加固回归测试：SystemTime 时钟回拨场景应触发 HalfOpen 探测
+    ///
+    /// 场景：`last_failure_time` 被设为未来时间（模拟系统时钟回拨后，
+    /// 已记录的失败时间比当前时间还靠后），`elapsed()` 返回 Err。
+    /// 修复前：unwrap_or(Duration::ZERO) 视为未超时，卡死在 Open；
+    /// 修复后：触发 HalfOpen 探测，避免长时间卡死。
+    #[test]
+    fn test_clock_skew_triggers_half_open_probe() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_duration: Duration::from_secs(60),
+            half_open_max_calls: 2,
+            success_threshold: 1,
+        };
+        let mut cb = CircuitBreaker::new(config);
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        // 通过 serde_json::Value 构造未来时间戳的 last_failure_time
+        // SystemTime 默认 serde 序列化为 {"secs_since_epoch":N,"nanos_since_epoch":M}
+        let mut value = serde_json::to_value(&cb).expect("序列化失败");
+        let future_time = serde_json::json!({
+            "secs_since_epoch": 7258204800u64, // ~2200 年
+            "nanos_since_epoch": 0u32,
+        });
+        let obj = value.as_object_mut().expect("应为 JSON 对象");
+        obj.insert(
+            "last_failure_time".to_string(),
+            future_time,
+        );
+        let restored: CircuitBreaker =
+            serde_json::from_value(value).expect("反序列化失败");
+        assert_eq!(restored.state(), CircuitState::Open);
+        assert!(restored.last_failure_time().is_some());
+
+        // F1 关键断言：调用 allow_request() 应触发 HalfOpen 探测
+        let mut cb = restored;
+        let allowed = cb.allow_request();
+        assert!(
+            allowed,
+            "F1: 时钟回拨应触发 HalfOpen 探测，避免卡死在 Open"
+        );
+        assert_eq!(
+            cb.state(),
+            CircuitState::HalfOpen,
+            "F1: 时钟回拨后调用 allow_request 应转换为 HalfOpen"
+        );
+    }
+
+    /// F1 加固回归测试：HalfOpen 状态序列化往返
+    ///
+    /// 填补测试覆盖缺口：此前只测试 Open 状态序列化，未覆盖 HalfOpen。
+    /// HalfOpen 状态下 half_open_calls 计数应正确保留。
+    #[test]
+    fn test_half_open_state_serde_roundtrip() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_duration: Duration::from_millis(50),
+            half_open_max_calls: 3,
+            success_threshold: 2,
+        };
+        let mut cb = CircuitBreaker::new(config);
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        // 等待 open_duration 超时，触发 HalfOpen
+        std::thread::sleep(Duration::from_millis(80));
+        let allowed = cb.allow_request();
+        assert!(allowed);
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        // 注：Open→HalfOpen 转换路径中 transition_to 后 half_open_calls=0，
+        // 然后 return true（未经过 HalfOpen 分支的 +=1）。因此首次进入
+        // HalfOpen 后 half_open_calls 仍为 0。
+        // 这里我们再调用一次 allow_request 走 HalfOpen 分支使计数 +1
+        assert!(cb.allow_request(), "HalfOpen 第 1 次探测应允许");
+        assert_eq!(cb.half_open_calls(), 1, "HalfOpen 后 half_open_calls 应为 1");
+
+        // 序列化 → 反序列化
+        let json = serde_json::to_string(&cb).expect("序列化失败");
+        let restored: CircuitBreaker =
+            serde_json::from_str(&json).expect("反序列化失败");
+
+        // 关键断言：HalfOpen 状态和 half_open_calls 计数保留
+        assert_eq!(restored.state(), CircuitState::HalfOpen);
+        assert_eq!(
+            restored.half_open_calls(),
+            1,
+            "HalfOpen 状态下 half_open_calls 应保留"
+        );
+
+        // 反序列化后继续调用，剩余探测次数应正确计算
+        let mut cb = restored;
+        // half_open_max_calls = 3，已用 1，剩余 2 次
+        assert!(cb.allow_request(), "剩余 2 次探测应允许");
+        assert_eq!(cb.half_open_calls(), 2);
+        assert!(cb.allow_request(), "剩余 1 次探测应允许");
+        assert_eq!(cb.half_open_calls(), 3);
+        // 第 4 次应被拒绝（耗尽 half_open_max_calls）
+        assert!(!cb.allow_request(), "耗尽 half_open_max_calls 后应拒绝");
+    }
+
+    /// F1 加固回归测试：Closed 状态带 failure_count 序列化往返
+    ///
+    /// 填补测试覆盖缺口：Closed 状态下未达阈值的 failure_count 应保留。
+    #[test]
+    fn test_closed_state_with_failures_serde_roundtrip() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 5, // 阈值较高，failure_count=2 仍在 Closed
+            open_duration: Duration::from_secs(60),
+            half_open_max_calls: 3,
+            success_threshold: 2,
+        };
+        let mut cb = CircuitBreaker::new(config);
+        cb.record_failure();
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert_eq!(cb.failure_count(), 2);
+        assert!(cb.last_failure_time().is_some());
+
+        // 序列化 → 反序列化
+        let json = serde_json::to_string(&cb).expect("序列化失败");
+        let restored: CircuitBreaker =
+            serde_json::from_str(&json).expect("反序列化失败");
+
+        // 关键断言：Closed 状态、failure_count、last_failure_time 均保留
+        assert_eq!(restored.state(), CircuitState::Closed);
+        assert_eq!(restored.failure_count(), 2);
+        assert!(restored.last_failure_time().is_some());
     }
 }

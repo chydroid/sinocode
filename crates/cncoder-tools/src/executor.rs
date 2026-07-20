@@ -520,6 +520,17 @@ impl ToolExecutor {
     ) -> ToolResult<ToolExecutionResult> {
         let start = Instant::now();
 
+        // M6 加固：execute() 主入口统一取消检查
+        // 在调用任何工具前检查 cancellation_token，让 70+ 工具自动获得"调用前取消"能力，
+        // 避免每个工具重复实现入口检查。取消语义：返回 Ok(failure) 而非 Err，
+        // 让 Agent 层能继续处理（与现有 run_command/run_python 等入口检查保持一致）
+        if self.context.cancellation_token.is_cancelled() {
+            return Ok(ToolExecutionResult::failure(
+                tool_name,
+                "工具被用户取消（未执行）",
+            ));
+        }
+
         // 设置当前正在执行的工具名（供 resolve_path 等内部函数检查授权）
         {
             let mut ct = self
@@ -1217,33 +1228,55 @@ impl ToolExecutor {
                     }
                 }
 
-                // MCP 工具调用加 60 秒超时，防止服务器无响应时无限阻塞
-                let call_start = std::time::Instant::now();
-                let call_result = tokio::time::timeout(
-                    std::time::Duration::from_secs(60),
-                    client.call_tool(actual_tool_name, args.clone()),
-                ).await;
+                // M6 加固：三分支 select!（取消/超时/完成）
+                //
+                // 此前用 `tokio::time::timeout(60s, client.call_tool(...))` 仅处理超时，
+                // 无法响应 ToolContext.cancellation_token 的取消信号。
+                // 改造为三分支 select!：
+                // - 取消分支（biased 优先）：用户主动取消，立即返回，不调用 mark_unhealthy
+                //   （取消是用户行为，不是 server 错误；notifications/cancelled 已在
+                //   call_tool_with_cancel 内部发送给 server）
+                // - 超时分支：server 60 秒无响应，mark_unhealthy + stop + spawn 重启
+                // - 完成分支：正常处理 Ok/Err 结果
+                //
+                // 使用 CallOutcome 枚举避免借用冲突：
+                // select! 完成后 client 借用才释放，可在 match 中安全访问 client
+                enum CallOutcome {
+                    Cancelled,
+                    Timeout,
+                    Done(ToolResult<ToolExecutionResult>),
+                }
 
+                let call_start = std::time::Instant::now();
+                let outcome = tokio::select! {
+                    biased;
+                    _ = self.context.cancellation_token.cancelled() => CallOutcome::Cancelled,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => CallOutcome::Timeout,
+                    r = client.call_tool_with_cancel(
+                        actual_tool_name,
+                        args.clone(),
+                        Some(&self.context.cancellation_token),
+                    ) => CallOutcome::Done(r),
+                };
                 let call_elapsed = call_start.elapsed();
-                match call_result {
-                    Ok(Ok(result)) => {
-                        debug!(
-                            "execute_mcp_tool: 工具 '{}' 调用成功，耗时 {:?}",
-                            actual_tool_name, call_elapsed
-                        );
-                        return Ok(result);
-                    }
-                    Ok(Err(e)) => {
+
+                match outcome {
+                    CallOutcome::Cancelled => {
                         warn!(
-                            "execute_mcp_tool: 工具 '{}' 调用失败（耗时 {:?}），错误: {}",
-                            actual_tool_name, call_elapsed, e
+                            "execute_mcp_tool: 工具 '{}' 调用被用户取消（服务器 '{}'，耗时 {:?}）",
+                            actual_tool_name, server_name, call_elapsed
                         );
+                        // 不调用 mark_unhealthy（取消是用户行为，不是 server 错误）
+                        // notifications/cancelled 已在 call_tool_with_cancel 内部发送
                         return Err(ToolError::ExecutionFailed {
                             tool: tool_name.to_string(),
-                            message: format!("MCP 工具调用失败 (服务器: '{}', 工具: '{}'): {}", server_name, actual_tool_name, e),
+                            message: format!(
+                                "MCP 工具调用被用户取消 (服务器: '{}', 工具: '{}')",
+                                server_name, actual_tool_name
+                            ),
                         });
                     }
-                    Err(_) => {
+                    CallOutcome::Timeout => {
                         warn!(
                             "execute_mcp_tool: 工具 '{}' 调用超时（60秒），服务器 '{}' 无响应，标记不健康并终止进程树",
                             actual_tool_name, server_name
@@ -1284,6 +1317,27 @@ impl ToolExecutor {
                                 server_name, actual_tool_name
                             ),
                         });
+                    }
+                    CallOutcome::Done(call_result) => {
+                        match call_result {
+                            Ok(result) => {
+                                debug!(
+                                    "execute_mcp_tool: 工具 '{}' 调用成功，耗时 {:?}",
+                                    actual_tool_name, call_elapsed
+                                );
+                                return Ok(result);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "execute_mcp_tool: 工具 '{}' 调用失败（耗时 {:?}），错误: {}",
+                                    actual_tool_name, call_elapsed, e
+                                );
+                                return Err(ToolError::ExecutionFailed {
+                                    tool: tool_name.to_string(),
+                                    message: format!("MCP 工具调用失败 (服务器: '{}', 工具: '{}'): {}", server_name, actual_tool_name, e),
+                                });
+                            }
+                        }
                     }
                 }
             } else {
@@ -1378,15 +1432,42 @@ impl ToolExecutor {
             .kill_on_drop(true);
 
         let timeout_duration = Duration::from_secs(tool_def.default_timeout_secs);
-        let output = tokio::time::timeout(timeout_duration, cmd.output())
-            .await
-            .map_err(|_| ToolError::TimeoutError(format!(
-                "自定义工具 '{}' 执行超时 ({}秒)", tool_name, tool_def.default_timeout_secs
-            )))?
-            .map_err(|e| ToolError::ExecutionFailed {
+
+        // M6 加固：select! 三分支（取消/超时/完成）
+        //
+        // 此前仅 `tokio::time::timeout(timeout, cmd.output())` 处理超时，
+        // 无法响应 ToolContext.cancellation_token 取消信号。
+        // 改造为三分支 select!：取消优先（biased），用户取消时立即返回 failure
+        enum CustomToolOutcome {
+            Cancelled,
+            Timeout,
+            Done(std::io::Result<std::process::Output>),
+        }
+
+        let outcome = tokio::select! {
+            biased;
+            _ = context.cancellation_token.cancelled() => CustomToolOutcome::Cancelled,
+            _ = tokio::time::sleep(timeout_duration) => CustomToolOutcome::Timeout,
+            r = cmd.output() => CustomToolOutcome::Done(r),
+        };
+
+        let output = match outcome {
+            CustomToolOutcome::Cancelled => {
+                return Ok(ToolExecutionResult::failure(
+                    tool_name,
+                    format!("自定义工具 '{}' 被用户取消", tool_name),
+                ));
+            }
+            CustomToolOutcome::Timeout => {
+                return Err(ToolError::TimeoutError(format!(
+                    "自定义工具 '{}' 执行超时 ({}秒)", tool_name, tool_def.default_timeout_secs
+                )));
+            }
+            CustomToolOutcome::Done(r) => r.map_err(|e| ToolError::ExecutionFailed {
                 tool: tool_name.to_string(),
                 message: format!("执行自定义工具命令失败: {}", e),
-            })?;
+            })?,
+        };
 
         let stdout = truncate_output_smart(&String::from_utf8_lossy(&output.stdout), 50000);
         let stderr = truncate_output_smart(&String::from_utf8_lossy(&output.stderr), 10000);
@@ -2571,6 +2652,20 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 /// 对于绝对路径：如果路径在 working_dir 内，自动转为相对路径处理；
 /// 如果在 working_dir 外，拒绝访问。
 fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
+    // 安全加固：拒绝包含 NUL 字节 (\0) 的文件名
+    //
+    // NUL 字节在 C 字符串中是终止符，某些 OS API（特别是 POSIX 系统的 C 接口）
+    // 会在 NUL 处截断路径，导致"路径验证"与"实际访问"不一致的安全漏洞
+    // （Null Byte Injection）。例如 "safe.txt\0.evil" 可能被验证为 safe.txt
+    // 但实际写入 .evil 文件。Rust 标准库在 Windows 上会拒绝 NUL，但在
+    // 某些 Unix 接口上可能不拒绝，统一在应用层拒绝以确保跨平台安全。
+    if file_path.contains('\0') {
+        return Err(ToolError::InvalidArguments {
+            tool: "resolve_path".to_string(),
+            message: format!("文件路径包含非法 NUL 字节: {:?}", file_path),
+        });
+    }
+
     // 运行时用户授权覆盖：仅当"当前正在执行的工具"被用户明确授权时，
     // 才跳过路径安全检查。避免集合非空时全局绕过的安全隐患。
     let current_tool = context
@@ -5271,22 +5366,36 @@ async fn execute_run_command(
             "命令被用户取消（未执行）".to_string(),
         ));
     }
-    let output =
-        crate::process_tree::run_command_with_process_tree(shell, &[shell_arg, command], &cwd, effective_timeout)
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::TimedOut {
-                    ToolError::TimeoutError(format!(
-                        "命令执行超时 ({:?}): {}",
-                        effective_timeout, command
-                    ))
-                } else {
-                    ToolError::ExecutionFailed {
-                        tool: "run_command".to_string(),
-                        message: format!("执行命令失败: {}", e),
-                    }
-                }
-            })?;
+    // M6 加固：用 select! 监听取消信号，与流式路径行为对齐
+    // 注意：run_command_with_process_tree 内部使用 spawn_blocking 同步等待，
+    // 取消时 future 被 drop 但底层 spawn_blocking 任务会继续到完成（进程树在
+    // timeout 后仍会被 Job Object 回收）。select! 让 Agent 立即响应取消。
+    let cmd_args = [shell_arg, command];
+    let cmd_result = tokio::select! {
+        biased;
+        _ = context.cancellation_token.cancelled() => {
+            return Ok(ToolExecutionResult::failure(
+                "run_command",
+                "命令被用户取消（执行中，进程树将在超时后由 Job Object 回收）".to_string(),
+            ));
+        }
+        r = crate::process_tree::run_command_with_process_tree(
+            shell, &cmd_args, &cwd, effective_timeout
+        ) => r,
+    };
+    let output = cmd_result.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            ToolError::TimeoutError(format!(
+                "命令执行超时 ({:?}): {}",
+                effective_timeout, command
+            ))
+        } else {
+            ToolError::ExecutionFailed {
+                tool: "run_command".to_string(),
+                message: format!("执行命令失败: {}", e),
+            }
+        }
+    })?;
 
     let stdout = truncate_output_smart(&String::from_utf8_lossy(&output.stdout), 50000);
     let stderr = truncate_output_smart(&String::from_utf8_lossy(&output.stderr), 10000);
@@ -5645,14 +5754,24 @@ async fn execute_code_with_sandbox(
         if os_sandbox_config.enabled {
             tracing::info!("{} 通过 OS 沙箱执行", tool_name);
             let all_args: Vec<&str> = args.to_vec();
-            let output = cncoder_sandbox::os_sandbox::execute_in_sandbox(
-                os_sandbox_config,
-                interpreter,
-                &all_args,
-                cwd,
-            )
-            .await
-            .map_err(|e| format!("OS 沙箱执行失败: {}", e))?;
+            // M6 加固：用 select! 监听取消信号
+            // 注意：execute_in_sandbox 内部可能使用 spawn_blocking 同步等待，
+            // 取消时 future 被 drop 但底层 spawn_blocking 任务会继续到完成。
+            // 这里 select! 至少能让 Agent 立即响应取消，避免阻塞主循环。
+            let sandbox_result = tokio::select! {
+                biased;
+                _ = context.cancellation_token.cancelled() => {
+                    return Err(format!("{} 被用户取消（执行中）", tool_name));
+                }
+                r = cncoder_sandbox::os_sandbox::execute_in_sandbox(
+                    os_sandbox_config,
+                    interpreter,
+                    &all_args,
+                    cwd,
+                ) => r,
+            };
+            let output = sandbox_result
+                .map_err(|e| format!("OS 沙箱执行失败: {}", e))?;
 
             return Ok(CodeExecOutput {
                 stdout: output.stdout,
@@ -5663,15 +5782,24 @@ async fn execute_code_with_sandbox(
     }
 
     // 2. 常规模式：进程树隔离（确保超时后整棵进程树被回收）
-    let output = crate::process_tree::run_command_with_process_tree(interpreter, args, cwd, timeout)
-        .await
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::TimedOut {
-                format!("{} 代码执行超时", tool_name)
-            } else {
-                format!("执行 {} 失败: {}", tool_name, e)
-            }
-        })?;
+    // M6 加固：用 select! 监听取消信号
+    // 注意：run_command_with_process_tree 内部使用 spawn_blocking 同步等待子进程，
+    // 取消时 future 被 drop 但底层 spawn_blocking 任务会继续到完成（进程树在 timeout
+    // 后仍会被 Job Object 回收）。select! 让 Agent 立即响应取消，避免阻塞主循环。
+    let cmd_result = tokio::select! {
+        biased;
+        _ = context.cancellation_token.cancelled() => {
+            return Err(format!("{} 被用户取消（执行中）", tool_name));
+        }
+        r = crate::process_tree::run_command_with_process_tree(interpreter, args, cwd, timeout) => r,
+    };
+    let output = cmd_result.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            format!("{} 代码执行超时", tool_name)
+        } else {
+            format!("执行 {} 失败: {}", tool_name, e)
+        }
+    })?;
 
     Ok(CodeExecOutput {
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
@@ -6708,7 +6836,7 @@ async fn execute_archive(
                 })?;
             }
 
-            let count = tokio::task::spawn_blocking({
+            let archive_task = tokio::task::spawn_blocking({
                 let source = source.clone();
                 let archive_path = archive_path.clone();
                 let format = format.to_string();
@@ -6722,16 +6850,32 @@ async fn execute_archive(
                         _ => unreachable!(),
                     }
                 }
-            })
-            .await
-            .map_err(|e| ToolError::ExecutionFailed {
-                tool: "archive".to_string(),
-                message: format!("后台任务失败: {}", e),
-            })?
-            .map_err(|e| ToolError::ExecutionFailed {
-                tool: "archive".to_string(),
-                message: e,
-            })?;
+            });
+
+            // M6 加固：select! 二分支（取消/完成）
+            //
+            // spawn_blocking 内部是同步代码无法真正取消，但可以让函数立即返回
+            // 后台任务仍在执行（最多耗时取决于压缩本身），用户取消后产生的
+            // archive 文件可能是部分写入的（用户应自行清理）
+            let count = tokio::select! {
+                biased;
+                _ = context.cancellation_token.cancelled() => {
+                    return Ok(ToolExecutionResult::failure(
+                        "archive",
+                        "archive 创建被用户取消（后台任务可能仍在执行）".to_string(),
+                    ));
+                }
+                r = archive_task => {
+                    r.map_err(|e| ToolError::ExecutionFailed {
+                        tool: "archive".to_string(),
+                        message: format!("后台任务失败: {}", e),
+                    })?
+                    .map_err(|e| ToolError::ExecutionFailed {
+                        tool: "archive".to_string(),
+                        message: e,
+                    })?
+                }
+            };
 
             Ok(ToolExecutionResult::success(
                 "archive",
@@ -6758,7 +6902,7 @@ async fn execute_archive(
                 }
             })?;
 
-            let count = tokio::task::spawn_blocking({
+            let extract_task = tokio::task::spawn_blocking({
                 let archive_path = archive_path.clone();
                 let dest = dest.clone();
                 let format = format.to_string();
@@ -6772,16 +6916,29 @@ async fn execute_archive(
                         _ => unreachable!(),
                     }
                 }
-            })
-            .await
-            .map_err(|e| ToolError::ExecutionFailed {
-                tool: "archive".to_string(),
-                message: format!("后台任务失败: {}", e),
-            })?
-            .map_err(|e| ToolError::ExecutionFailed {
-                tool: "archive".to_string(),
-                message: e,
-            })?;
+            });
+
+            // M6 加固：select! 二分支（取消/完成）
+            // 与 create 模式一致，spawn_blocking 无法真正取消，仅让函数立即返回
+            let count = tokio::select! {
+                biased;
+                _ = context.cancellation_token.cancelled() => {
+                    return Ok(ToolExecutionResult::failure(
+                        "archive",
+                        "archive 解压被用户取消（后台任务可能仍在执行）".to_string(),
+                    ));
+                }
+                r = extract_task => {
+                    r.map_err(|e| ToolError::ExecutionFailed {
+                        tool: "archive".to_string(),
+                        message: format!("后台任务失败: {}", e),
+                    })?
+                    .map_err(|e| ToolError::ExecutionFailed {
+                        tool: "archive".to_string(),
+                        message: e,
+                    })?
+                }
+            };
 
             Ok(ToolExecutionResult::success(
                 "archive",
@@ -8544,12 +8701,47 @@ async fn execute_git_push(
 
     cmd.current_dir(&context.working_dir)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
-    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
-        tool: "git_push".to_string(),
-        message: format!("执行 git push 失败: {}", e),
-    })?;
+    // M6 加固：select! 三分支（取消/超时/完成）
+    //
+    // 此前直接 `cmd.output().await` 既无超时也无取消监听，
+    // git push 可能因网络问题长时间阻塞。改为 select!：
+    // - 取消优先（biased）：用户取消时立即返回 failure
+    // - 超时分支：120 秒上限（与 docker_run 一致）
+    // - 完成分支：正常处理 output
+    enum GitPushOutcome {
+        Cancelled,
+        Timeout,
+        Done(std::io::Result<std::process::Output>),
+    }
+
+    let outcome = tokio::select! {
+        biased;
+        _ = context.cancellation_token.cancelled() => GitPushOutcome::Cancelled,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(120)) => GitPushOutcome::Timeout,
+        r = cmd.output() => GitPushOutcome::Done(r),
+    };
+
+    let output = match outcome {
+        GitPushOutcome::Cancelled => {
+            return Ok(ToolExecutionResult::failure(
+                "git_push",
+                "git push 被用户取消".to_string(),
+            ));
+        }
+        GitPushOutcome::Timeout => {
+            return Ok(ToolExecutionResult::failure(
+                "git_push",
+                "git push 执行超时（120秒）".to_string(),
+            ));
+        }
+        GitPushOutcome::Done(r) => r.map_err(|e| ToolError::ExecutionFailed {
+            tool: "git_push".to_string(),
+            message: format!("执行 git push 失败: {}", e),
+        })?,
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -8970,7 +9162,20 @@ async fn execute_check_code(
         }
     };
 
-    let result = run_tool_command(program, &args_vec, &working_dir, 120).await;
+    // M6 加固：select! 二分支（取消/完成）
+    //
+    // run_tool_command 内部已有 120 秒超时，此处仅需增加取消监听
+    // 用户取消时立即返回 failure，不等 linter 完成
+    let result = tokio::select! {
+        biased;
+        _ = context.cancellation_token.cancelled() => {
+            return Ok(ToolExecutionResult::failure(
+                "check_code",
+                "代码检查被用户取消".to_string(),
+            ));
+        }
+        r = run_tool_command(program, &args_vec, &working_dir, 120) => r,
+    };
     let fallback_hint = if js_eslint_fallback {
         "\n\n💡 提示：未检测到 ESLint 配置文件，已回退到 TypeScript 类型检查。如需自动修复风格问题，请先安装 ESLint 并添加配置文件（.eslintrc.* 或 eslint.config.*）。"
     } else {
@@ -9132,14 +9337,26 @@ async fn execute_docker_run(
         message: format!("启动 docker 容器失败: {}", e),
     })?;
 
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
-        child.wait_with_output(),
-    )
-    .await;
+    // M6 加固：select! 三分支（取消/超时/完成）
+    //
+    // 此前仅 `tokio::time::timeout(timeout, child.wait_with_output())` 处理超时，
+    // 无法响应 ToolContext.cancellation_token 取消信号。
+    // 改造为三分支 select!：取消优先（biased），取消/超时都强制清理容器
+    enum DockerRunOutcome {
+        Cancelled,
+        Timeout,
+        Done(std::io::Result<std::process::Output>),
+    }
 
-    match result {
-        Ok(Ok(output)) => {
+    let outcome = tokio::select! {
+        biased;
+        _ = context.cancellation_token.cancelled() => DockerRunOutcome::Cancelled,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => DockerRunOutcome::Timeout,
+        r = child.wait_with_output() => DockerRunOutcome::Done(r),
+    };
+
+    match outcome {
+        DockerRunOutcome::Done(Ok(output)) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let exit_code = output.status.code().unwrap_or(-1);
@@ -9167,11 +9384,11 @@ async fn execute_docker_run(
                 ))
             }
         }
-        Ok(Err(e)) => Ok(ToolExecutionResult::failure(
+        DockerRunOutcome::Done(Err(e)) => Ok(ToolExecutionResult::failure(
             "docker_run",
             format!("等待容器执行失败: {}", e),
         )),
-        Err(_) => {
+        DockerRunOutcome::Timeout => {
             // 超时：尝试清理容器
             let _ = command_no_window("docker")
                 .arg("rm").arg("-f").arg(&container_label)
@@ -9182,6 +9399,19 @@ async fn execute_docker_run(
             Ok(ToolExecutionResult::failure(
                 "docker_run",
                 format!("容器执行超时（{} 秒），已强制清理容器 {}", timeout_secs, container_label),
+            ))
+        }
+        DockerRunOutcome::Cancelled => {
+            // M6: 用户取消时也强制清理容器，避免容器泄漏
+            let _ = command_no_window("docker")
+                .arg("rm").arg("-f").arg(&container_label)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .await;
+            Ok(ToolExecutionResult::failure(
+                "docker_run",
+                format!("容器执行被用户取消，已强制清理容器 {}", container_label),
             ))
         }
     }
@@ -14724,7 +14954,7 @@ mod tests {
             .unwrap();
         assert!(!result.success, "外部取消后工具应返回失败");
         assert!(
-            result.error.unwrap_or_default().contains("取消"),
+            result.error.as_ref().map(|e| e.contains("取消")).unwrap_or(false),
             "应返回取消错误"
         );
     }
@@ -14785,6 +15015,109 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "取消后应提前返回，实际耗时 {:?}",
             elapsed
+        );
+    }
+
+    /// F2 加固回归测试：execute() 主入口统一取消检查
+    ///
+    /// 验证任意工具（这里用 read_file 作为非长任务工具代表）在调用前
+    /// 若 cancellation_token 已取消，应立即返回 failure。
+    /// 修复前：只有 run_command / run_python 等自行实现入口检查的工具能响应；
+    /// 修复后：execute() 主入口统一检查，70+ 工具自动获得"调用前取消"能力。
+    #[tokio::test]
+    async fn test_f2_execute_entry_unified_cancel_check() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // 写入一个测试文件
+        std::fs::write(temp_dir.path().join("test.txt"), "hello").unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let ctx = test_context(temp_dir.path());
+        // 提前取消 token
+        ctx.cancellation_token.cancel();
+        let executor = ToolExecutor::new(registry, ctx);
+
+        // 执行 read_file（一个原本没有入口取消检查的工具）
+        let result = executor
+            .execute(
+                "read_file",
+                &serde_json::json!({"file_path": "test.txt"}),
+            )
+            .await
+            .unwrap();
+
+        // F2 关键断言：应返回取消失败，而非读取文件内容
+        assert!(
+            !result.success,
+            "F2: execute() 主入口应拦截已取消的工具调用"
+        );
+        assert!(
+            result.error.as_ref().map(|e| e.contains("取消")).unwrap_or(false),
+            "F2: 错误信息应包含'取消'，实际: {:?}",
+            result.error
+        );
+    }
+
+    /// F4 加固回归测试：run_command 非流式模式执行中取消
+    ///
+    /// 验证非流式 run_command 在命令执行期间收到取消信号时，
+    /// 应立即返回失败而非等待命令自然结束或 timeout。
+    /// 修复前：非流式路径无 select! 包裹，取消信号无效；
+    /// 修复后：用 select! 监听 cancellation_token，立即返回。
+    #[tokio::test]
+    async fn test_f4_run_command_non_streaming_cancelled_during_execution() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let ctx = test_context(temp_dir.path());
+        let cancel_token = ctx.cancellation_token.clone();
+        let executor = Arc::new(ToolExecutor::new(registry, ctx));
+
+        // 启动一个长时间运行的命令
+        // Windows: ping -n 30 127.0.0.1（约 29 秒）
+        // Unix: sleep 30
+        let command = if cfg!(target_os = "windows") {
+            "ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30"
+        };
+
+        let executor_clone = executor.clone();
+        let cmd_handle = tokio::spawn(async move {
+            executor_clone
+                .execute(
+                    "run_command",
+                    &serde_json::json!({
+                        "command": command,
+                        "timeout": 60,
+                        "stream_output": false
+                    }),
+                )
+                .await
+        });
+
+        // 100ms 后触发取消
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let start_cancel = std::time::Instant::now();
+        cancel_token.cancel();
+
+        // 等待命令返回
+        let result = cmd_handle.await.unwrap().unwrap();
+        let cancel_elapsed = start_cancel.elapsed();
+
+        // F4 关键断言：取消后应立即返回失败
+        assert!(
+            !result.success,
+            "F4: 非流式 run_command 取消后应返回失败"
+        );
+        assert!(
+            result.error.as_ref().map(|e| e.contains("取消")).unwrap_or(false),
+            "F4: 错误信息应包含'取消'，实际: {:?}",
+            result.error
+        );
+        // 取消后应在 2 秒内返回（远小于 30 秒的命令时长）
+        assert!(
+            cancel_elapsed < std::time::Duration::from_secs(2),
+            "F4: 取消后应快速返回，实际耗时 {:?}",
+            cancel_elapsed
         );
     }
 }

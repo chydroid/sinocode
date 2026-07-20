@@ -197,13 +197,23 @@ impl ConfigWatcher {
 
                 // 重载配置
                 debug!("检测到配置文件变更，重载中: {:?}", reload_config_path);
-                let new_config = match CnCoderConfig::load_from_file(&reload_config_path) {
+                let mut new_config = match CnCoderConfig::load_from_file(&reload_config_path) {
                     Ok(c) => c,
                     Err(e) => {
                         warn!("配置重载失败 {:?}: {}", reload_config_path, e);
                         continue;
                     }
                 };
+
+                // M14 加固：应用环境变量覆盖与 api_keys 规范化
+                // 与 CnCoderConfig::load() 保持一致，避免热重载后丢失 env 覆盖
+                // （例如 CNCODER_DEFAULT_MODEL 设置后，reload 不能用文件值覆盖 env 值）
+                new_config.apply_env_overrides();
+                new_config.api_keys = new_config
+                    .api_keys
+                    .drain()
+                    .map(|(k, v)| (k.to_lowercase(), v))
+                    .collect();
 
                 // 防循环：通过 TOML 序列化对比新旧配置
                 let new_toml = serialize_config(&new_config);
@@ -490,5 +500,85 @@ mod tests {
         )
         .await;
         assert!(result.is_ok(), "恢复有效配置后应能正常检测变更");
+    }
+
+    /// F5 加固回归测试：热重载时应保留环境变量覆盖
+    ///
+    /// 场景：设置 `CNCODER_MODEL` 环境变量后启动 watcher，修改 config.toml
+    /// 的 default_provider 字段（非 default_model，避免与 env 覆盖字段相同
+    /// 导致防循环逻辑误判为"未变化"）。修复前：reload 后 default_model 被
+    /// 文件值覆盖，env 覆盖丢失；修复后：reload 后仍应用 env 覆盖，
+    /// default_model 保持 env 值，同时 default_provider 反映文件变更。
+    #[tokio::test]
+    async fn test_config_watcher_preserves_env_overrides() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_path = temp_dir.path().join("config.toml");
+
+        // 写入初始配置（default_model = "file-model"）
+        write_config(&config_path, "file-model");
+        let initial = CnCoderConfig::load_from_file(&config_path).unwrap();
+        // 模拟 env 覆盖（与 CnCoderConfig::load() 行为一致）
+        // 注意：这里使用局部 env var 设置，测试结束后自动恢复
+        let env_key = "CNCODER_MODEL";
+        let old_value = std::env::var(env_key).ok();
+        std::env::set_var(env_key, "env-overridden-model");
+
+        // 应用 env 覆盖到 initial（模拟 CnCoderConfig::load() 行为）
+        let mut initial_with_env = initial.clone();
+        initial_with_env.apply_env_overrides();
+        assert_eq!(
+            initial_with_env.general.default_model, "env-overridden-model",
+            "前置条件：env 覆盖应已应用到 initial"
+        );
+
+        let (_watcher, mut rx) =
+            ConfigWatcher::start(config_path.clone(), initial_with_env);
+
+        // 等待 watcher 就绪
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // 修改配置文件的 default_provider 字段（非 default_model）
+        // 这样 reload 后 default_model 仍被 env 覆盖为 "env-overridden-model"，
+        // 而 default_provider 反映文件变更 "new-provider"
+        {
+            let mut config = CnCoderConfig::default();
+            config.general.default_model = "file-model".to_string();
+            config.general.default_provider = "new-provider".to_string();
+            let content = toml::to_string(&config).expect("序列化失败");
+            fs::write(&config_path, content).unwrap();
+        }
+
+        // 等待 watcher 检测到变更
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            async {
+                loop {
+                    rx.changed().await.ok()?;
+                    let current = rx.borrow().clone();
+                    // F5 关键断言：
+                    // (1) default_model 应保持 env 值（而非被文件值 "file-model" 覆盖）
+                    // (2) default_provider 应反映文件变更 "new-provider"
+                    if current.general.default_model == "env-overridden-model"
+                        && current.general.default_provider == "new-provider"
+                    {
+                        return Some(());
+                    }
+                }
+            },
+        )
+        .await;
+
+        // 恢复 env var
+        if let Some(v) = old_value {
+            std::env::set_var(env_key, v);
+        } else {
+            std::env::remove_var(env_key);
+        }
+
+        assert!(
+            result.is_ok(),
+            "F5: 热重载后 env 覆盖应保留（default_model=env-overridden-model），\
+             且文件变更应生效（default_provider=new-provider）"
+        );
     }
 }

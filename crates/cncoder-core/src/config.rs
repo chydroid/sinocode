@@ -484,7 +484,11 @@ impl CnCoderConfig {
     /// 应用环境变量覆盖
     ///
     /// 环境变量优先级高于配置文件，用于 CI/CD 等场景。
-    fn apply_env_overrides(&mut self) {
+    ///
+    /// M14 加固：pub 暴露给 ConfigWatcher，确保热重载时也能应用 env 覆盖，
+    /// 避免 reload 后 default_provider/default_model/project_root 等字段
+    /// 被文件值回退覆盖（丢失 env 覆盖语义）。
+    pub fn apply_env_overrides(&mut self) {
         if let Ok(val) = env::var(ENV_DEFAULT_PROVIDER) {
             debug!("环境变量覆盖默认提供商: {} → {}", self.general.default_provider, val);
             self.general.default_provider = val;

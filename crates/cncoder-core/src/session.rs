@@ -560,13 +560,25 @@ impl Session {
     ///
     /// 将 Session 转为可序列化的 SessionData，用于持久化存储。
     pub fn to_data(&self) -> SessionData {
+        // M5 加固：同步 agent_loop 运行时配置变更到 Session.config
+        //
+        // 此前 to_data() 直接使用 self.config.clone()，丢失了 agent_loop.config 在运行时
+        // 被修改的字段（如 trusted_tools、agent_effort_level、plan_mode、auto_approve_low_risk
+        // 等，这些字段在 agent.rs:2665/2709/4149/4217/4754/4881/4890 被直接修改）。
+        //
+        // 修复：用 agent_loop 当前的 config 覆盖 Session.config.agent_config，
+        // 确保运行时变更被持久化，下次 from_data() 恢复时能还原。
+        // 与 Session::branch()（session.rs:439）的同步方式保持一致。
+        let mut config = self.config.clone();
+        config.agent_config = self.agent_loop.config().clone();
+
         SessionData {
             id: self.id.to_string(),
             title: self.title.clone(),
             created_at: self.created_at,
             updated_at: self.updated_at,
             status: self.status.clone(),
-            config: self.config.clone(),
+            config,
             messages: self.messages.clone(),
             snapshots: self.snapshots.clone(),
             snapshot_index: self.snapshot_index,
@@ -779,5 +791,64 @@ mod tests {
 
         let json = session.to_json().unwrap();
         assert!(!json.is_empty());
+    }
+
+    /// G7 回归测试：to_data() 同步 agent_loop.config() 的运行时变更
+    ///
+    /// 验证：当用户在运行时通过 `set_agent_effort_level` 修改 agent_loop.config
+    /// 后，`to_data()` 应将最新值同步到 SessionData.config.agent_config，
+    /// 而非使用 Session.config 创建时的快照。
+    ///
+    /// 此前 bug：to_data() 直接使用 self.config.clone()，丢失运行时变更，
+    /// 导致 from_data() 恢复后 effort_level 回退到默认值。
+    #[test]
+    fn test_to_data_syncs_agent_loop_config() {
+        use cncoder_models::effort::EffortLevel;
+
+        let mut session = create_test_session();
+        // 默认 effort_level 应为 Normal
+        assert_eq!(
+            session.agent_loop().config().agent_effort_level,
+            EffortLevel::Normal
+        );
+
+        // 运行时修改 agent_loop.config.agent_effort_level
+        session
+            .agent_loop_mut()
+            .set_agent_effort_level(EffortLevel::Fast);
+
+        // to_data() 应同步最新值
+        let data = session.to_data();
+        assert_eq!(
+            data.config.agent_config.agent_effort_level,
+            EffortLevel::Fast,
+            "to_data() 必须同步 agent_loop.config() 的运行时变更"
+        );
+    }
+
+    /// G7 回归测试：from_data() 后 agent_loop.config 与 Session.config 一致
+    ///
+    /// 验证：经过 to_data() -> from_data() 往返后，新 Session 的
+    /// agent_loop.config 应与持久化的 SessionData.config.agent_config 一致。
+    #[test]
+    fn test_from_data_restores_agent_loop_config() {
+        use cncoder_models::effort::EffortLevel;
+
+        let mut session = create_test_session();
+        session
+            .agent_loop_mut()
+            .set_agent_effort_level(EffortLevel::Fast);
+
+        let data = session.to_data();
+        let provider = Arc::new(MockProvider) as Arc<dyn ModelProvider>;
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+
+        let restored = Session::from_data(data, provider, executor);
+        assert_eq!(
+            restored.agent_loop().config().agent_effort_level,
+            EffortLevel::Fast,
+            "from_data() 应正确恢复 agent_loop.config"
+        );
     }
 }

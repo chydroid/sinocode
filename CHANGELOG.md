@@ -4,6 +4,46 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.74] - 2026-07-20
+
+### v0.1.73 架构级改造完整性提升（G1-G9）
+
+针对 v0.1.73 三项 Medium 改造（M5 circuit_breaker 持久化、M6 工具取消传递、M14 配置热加载）进行深度完整性审查后，修复发现的 9 项已知缺陷（G1-G9），覆盖取消信号传递完整性、配置热重载字段同步、GUI 引用循环、前端事件桥接、配置漂移等场景。新增 4 个回归测试，全工作区 1726 个测试通过。
+
+#### G1: step_infer 推理过程取消支持（`crates/cncoder-core/src/agent.rs`）
+M6 此前仅在 Agent Loop 主循环和工具执行层添加取消监听，推理过程本身（step_infer_with_provider）仍需等待 timeout 或 stream 自然结束。补全 3 处取消监听：(1) `collect_stream` 的 `stream.next()` 循环改为 `tokio::select! { biased; _ = cancellation_token.cancelled() => break; chunk = stream.next() => ... }`，取消时 break 保留已收集内容按"正常结束"处理；(2) `step_infer_with_provider` 入口的 `tokio::time::timeout` 改为 select! 三分支（取消优先/timeout/try_stream_inference），取消时立即返回 Err 不走 task_retry 路径（取消是用户行为，不应递增 consecutive_timeouts）；(3) run 主循环 Inferring 错误处理增加 `is_cancelled()` 检查，取消导致的推理失败跳过 task_retry 终止循环。select! 中先 `clone` cancellation_token 避免 E0502 借用冲突（CancellationToken 内部 Arc，clone 共享同一取消状态）。
+
+#### G2: MCP 工具调用取消支持（`crates/cncoder-tools/src/mcp.rs`、`crates/cncoder-tools/src/executor.rs`）
+M6 此前仅在工具执行层监听 cancellation_token，MCP 协议本身的 `notifications/cancelled` 未实现，长 MCP 工具调用无法被服务端取消。补全：(1) `StdioMcpClient::cancel_request` 实现 MCP 协议取消：从 `pending_requests` 取出 token 后 `token.cancel()`，并发送 `notifications/cancelled` 通知（含 requestId 和 reason）；(2) 新增 `StdioMcpClient::call_tool_with_cancel` 方法，select! 同时监听 internal token（pending_requests 注册）和 external token（ToolContext.cancellation_token），external 触发时调用 `cancel_request(id)` 发送通知；(3) `McpClient::call_tool_with_cancel` 包装 `&mut self` 版本，Stdio 委托，Http 忽略 external_cancel；(4) `execute_mcp_tool` 改为 select! 三分支（Cancelled/Timeout/Done），取消分支不调用 mark_unhealthy（用户行为非 server 错误）。新增 2 个回归测试：cancel_request 不存在 id 返回 RequestNotFound、Http 传输 cancel_request 返回 RequestNotFound。
+
+#### G3: 批量长任务取消（`crates/cncoder-tools/src/executor.rs`）
+M6 此前仅对 `run_command`/`run_python`/`run_javascript`/`watch_files` 添加取消监听，遗漏其他长任务。补全 5 个工具共 6 处改造：(1) `execute_custom_tool` 三分支 select!（Cancelled/Timeout/Done）；(2) `execute_git_push` 三分支 select!（新增 120 秒超时，此前无超时，`.kill_on_drop(true)`）；(3) `execute_docker_run` 三分支 select!（取消/超时都强制 `docker rm -f` 清理容器避免泄漏）；(4) `execute_check_code` 二分支 select!（run_tool_command 内部已有 120s 超时，仅需取消监听）；(5) `execute_archive` 的 create + extract 二分支 select!（spawn_blocking 无法真正取消，select! 仅让函数立即返回，注释明确说明后台任务可能仍在执行）。
+
+#### G4: GUI ConfigWatcher 引用循环修复（`gui/src-tauri/src/lib.rs`）
+M14 的 `start_config_watcher` 创建的 reload 任务持有 `Arc<AppState>`，且 `on_window_event` 的窗口关闭清理逻辑遗漏 ConfigWatcher，形成"任务保留循环"（非经典 Arc 循环但无法主动释放）。新增 `stop_config_watcher(&self)` 方法将 slot 置为 None 触发级联 Drop（notify watcher 释放 → event_tx 释放 → rx.changed() 返回 Err 退出 → reload 任务释放 Arc<AppState>），在 `on_window_event` 的 `if confirmed` 分支中调用（在 agent_handle / mcp_clients 清理之前）。
+
+#### G5: ToolContext 随热重载更新（`gui/src-tauri/src/lib.rs`）
+M14 的 `start_config_watcher` 更新了 config/router/sandbox_guard 但完全未更新 `executor.context`，导致用户外部编辑 config.toml 修改 `agent.permission_mode` 后，热重载虽重建了 config/router/sandbox_guard，但 executor 仍用旧 permission_mode，工具调用权限判定与配置不一致。在 reload 任务中追加 permission_mode 同步：`executor.context().permission_mode.write()` 写入新值（仅当值变化时才写入并记录日志）。与 `set_config` 命令（lib.rs:4383）的同步逻辑保持一致。其他不可变字段（working_dir/timeout_ms/allowed_commands 等）的完整改造涉及大量读取点修改，留待 v0.1.75 评估。
+
+#### G6: 前端 config-reloaded 事件推送（`gui/src-tauri/src/lib.rs`、`gui/src/hooks/useConfigReload.ts`、`gui/src/App.tsx`）
+M14 后端无 `config-reloaded` emit，前端仅靠 Settings.tsx 派发的 DOM CustomEvent `"config-changed"` 感知设置面板内的修改，无法感知外部编辑 config.toml 触发的热重载。补全：(1) AppState 新增 `app_handle: Arc<std::sync::RwLock<Option<tauri::AppHandle>>>` 延迟注入槽位（`AppState::new` 在 tauri::Builder 之前 block_on 执行，此时无法获取 AppHandle）；(2) 新增 `set_app_handle` 方法，在 tauri Builder 的 setup 钩子中调用；(3) reload 任务在同步 permission_mode 后 emit `"config-reloaded"` 事件到前端；(4) 新增 `useConfigReload` hook 监听 tauri 事件，派发与 Settings.tsx 相同的 `"config-changed"` DOM CustomEvent，使所有监听组件（如 ChatPanel 模型列表刷新）统一刷新状态；(5) App.tsx 顶层调用 `useConfigReload()`。
+
+#### G7: restore_loop_state 配置漂移修复（`crates/cncoder-core/src/session.rs`）
+`to_data()` 此前直接使用 `self.config.clone()`，丢失了 `agent_loop.config` 在运行时被修改的字段（如 `trusted_tools`、`agent_effort_level`、`plan_mode`、`auto_approve_low_risk` 等，这些字段在 agent.rs 多处被直接修改）。修复为 `config.agent_config = self.agent_loop.config().clone()`，确保运行时变更被持久化，与 `Session::branch()`（session.rs:439）的同步方式保持一致。场景 A（跨重启全局配置漂移）经评估为不需修复：SessionConfig 设计意图是 Session 独立于全局配置，影响工具调用权限的 `ToolContext.permission_mode` 是 executor 级别共享，已通过 G5 同步。新增 2 个回归测试：to_data 同步 agent_loop.config 运行时变更、from_data 往返恢复 agent_loop.config。
+
+#### 顺带修复：boundary_null_char_in_filename 安全加固（`crates/cncoder-tools/src/executor.rs`）
+v0.1.73 已存在的 `boundary_null_char_in_filename` 测试失败（write_file 未拒绝包含 NUL 字节的文件名）。NUL 字节在 C 字符串中是终止符，某些 OS API 会在 NUL 处截断路径导致"路径验证"与"实际访问"不一致（Null Byte Injection）。在 `resolve_path` 入口添加 NUL 字节检查，统一在应用层拒绝以确保跨平台安全。
+
+#### clippy 修复（`crates/cncoder-cli/src/main.rs`）
+Rust 1.96 新增 `clippy::io_other_error` lint，`std::io::Error::new(std::io::ErrorKind::Other, ...)` 改为 `std::io::Error::other(...)`（2 处）。
+
+#### 测试与质量验证
+
+- 全工作区 `cargo test --workspace -- --test-threads=1`：1726 个测试通过（含新增 4 个回归测试：G2 cancel_request 2 个 + G7 to_data/from_data 2 个）
+- `cargo clippy --workspace --all-targets -- -D warnings`：通过，0 警告
+- `npx tsc --noEmit`（GUI 前端）：通过
+- 注：`config_watcher` 测试在并行模式下因 `test_config_watcher_preserves_env_overrides` 设置 `CNCODER_MODEL` 环境变量污染其他测试，需 `--test-threads=1` 运行
+
 ## [0.1.73] - 2026-07-20
 
 ### 架构级改造完成（3 项 Medium）

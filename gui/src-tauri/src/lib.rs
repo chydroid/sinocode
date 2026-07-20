@@ -514,6 +514,11 @@ pub struct AppState {
     /// M14: 配置文件热重载监听器（持有 notify watcher，drop 即停止监听）
     /// 通过 `Arc<Mutex<Option<ConfigWatcher>>>` 包装，便于在运行时替换或停止
     pub config_watcher: Arc<std::sync::Mutex<Option<ConfigWatcher>>>,
+    /// G6: AppHandle 延迟注入槽位
+    /// AppState::new 在 tauri::Builder 构建之前执行（block_on），此时无法获取
+    /// AppHandle。通过此槽位在 tauri setup 钩子中延迟注入，使配置热重载任务
+    /// 可以 emit 事件到前端。
+    pub app_handle: Arc<std::sync::RwLock<Option<tauri::AppHandle>>>,
 }
 
 impl AppState {
@@ -682,6 +687,7 @@ impl AppState {
             task_tree: Arc::new(RwLock::new(task_tree)),
             mode_state: Arc::new(RwLock::new(mode_state)),
             config_watcher: Arc::new(std::sync::Mutex::new(None)),
+            app_handle: Arc::new(std::sync::RwLock::new(None)),
         };
 
         // 启动时重建路由器，注册所有已配置的提供商（支持全量提供商类型）
@@ -733,9 +739,83 @@ impl AppState {
                 // 2. 重建 router（rebuild_router 内部会重建 SubagentManager）
                 app_state.rebuild_router().await;
                 tracing::info!("GUI 配置热重载：router 已重建");
+
+                // 3. M14 加固：重建 sandbox_guard
+                // 此前遗漏此步骤，导致用户修改 sandbox.network_enabled / sandbox.strict_mode
+                // 后 GUI 的 sandbox_guard 仍是旧配置，热重载对沙箱行为无效。
+                // 与 server main.rs 的 reload 逻辑对齐。
+                let new_sandbox_config = SandboxConfig {
+                    network_enabled: new_config.sandbox.network_enabled,
+                    strict_mode: new_config.sandbox.strict_mode,
+                    ..Default::default()
+                };
+                {
+                    let mut guard = app_state.sandbox_guard.write().await;
+                    *guard = SandboxGuard::new(new_sandbox_config);
+                    tracing::info!("GUI 配置热重载：sandbox_guard 已重建");
+                }
+
+                // 4. G5 加固：同步 ToolContext.permission_mode 到 executor
+                // start_config_watcher 此前完全不更新 executor.context，导致
+                // 用户外部编辑 config.toml 修改 agent.permission_mode 后，
+                // 热重载虽重建了 config/router/sandbox_guard，但 executor 仍使用旧
+                // permission_mode，工具调用权限判定与配置不一致。
+                // 与 set_config 命令（lib.rs:4383）的同步逻辑保持一致。
+                {
+                    let new_mode = new_config.agent.permission_mode.clone();
+                    let mut mode_guard = app_state
+                        .executor
+                        .context()
+                        .permission_mode
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *mode_guard != new_mode {
+                        *mode_guard = new_mode;
+                        tracing::info!("GUI 配置热重载：executor.permission_mode 已同步");
+                    }
+                }
+
+                // 5. G6 加固：通知前端配置已重载
+                // 此前前端仅靠 Settings.tsx 派发的 DOM CustomEvent "config-changed"
+                // 感知设置面板内的修改，无法感知外部编辑 config.toml 触发的热重载。
+                // 通过 tauri 事件桥接：前端 useConfigReload hook 监听此事件，
+                // 派发与 Settings.tsx 相同的 "config-changed" DOM CustomEvent，
+                // 使所有监听该事件的组件（如 ChatPanel）统一刷新状态。
+                if let Ok(handle_guard) = app_state.app_handle.read() {
+                    if let Some(handle) = handle_guard.as_ref() {
+                        let _ = handle.emit("config-reloaded", ());
+                        tracing::debug!("GUI 配置热重载：已通知前端（config-reloaded）");
+                    }
+                }
             }
             tracing::debug!("GUI 配置热重载任务退出");
         });
+    }
+
+    /// G4: 停止配置文件热重载监听
+    ///
+    /// 将 ConfigWatcher slot 置为 None，触发级联 Drop：
+    /// - ConfigWatcher 内部 notify watcher 被释放，停止监听文件变更
+    /// - watcher 持有的 event_tx 被释放，rx.changed() 返回 Err 退出循环
+    /// - reload 任务持有的 app_state Arc 引用计数减 1，避免"任务保留循环"
+    ///
+    /// 必须在窗口关闭时调用，否则 reload 任务会一直持有 Arc<AppState>，
+    /// 导致 AppState 无法被释放（虽非经典 Arc 循环，但无法主动释放）。
+    pub fn stop_config_watcher(&self) {
+        let mut slot = self.config_watcher.lock().unwrap();
+        if slot.is_some() {
+            *slot = None;
+            tracing::info!("GUI 配置文件热重载监听已停止");
+        }
+    }
+
+    /// G6: 注入 AppHandle
+    ///
+    /// 在 tauri setup 钩子中调用，使配置热重载任务可以 emit 事件到前端。
+    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
+        let mut guard = self.app_handle.write().unwrap();
+        *guard = Some(handle);
+        tracing::debug!("GUI AppHandle 已注入 AppState");
     }
 
     /// 从路由器获取默认提供商
@@ -7161,6 +7241,15 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        // G6: 在 setup 钩子中延迟注入 AppHandle 到 AppState，
+        // 使配置热重载任务可以 emit "config-reloaded" 事件到前端
+        .setup({
+            let app_state_for_setup = app_state.clone();
+            move |app| {
+                app_state_for_setup.set_app_handle(app.handle().clone());
+                Ok(())
+            }
+        })
         .on_window_event(|window, event| {
             // 拦截窗口关闭事件，弹出确认对话框
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -7181,6 +7270,12 @@ pub fn run() {
                             // 先 abort 推理任务，避免任务在窗口销毁后继续运行
                             // 可能导致半写入文件或未完成的 git 操作
                             let app_state = win.state::<Arc<AppState>>();
+
+                            // G4: 停止配置热重载监听，释放 ConfigWatcher 及其 reload 任务
+                            // 必须在清理 agent_handle / mcp_clients 之前调用，确保
+                            // reload 任务不再持有 Arc<AppState> 引用，使 AppState 可被释放
+                            app_state.stop_config_watcher();
+
                             if let Ok(mut guard) = app_state.agent_handle.try_write() {
                                 if let Some(handle) = guard.take() {
                                     handle.abort();
