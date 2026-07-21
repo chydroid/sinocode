@@ -185,32 +185,37 @@ impl SyncEngine {
                 .unwrap_or(0);
             let language = detect_language(rel_path);
 
-            // 写入节点和边（各方法内部已有事务保护）
+            // T2: 在事务中执行所有写入，保证原子性
             let node_count = extraction.nodes.len();
             let edges_count = extraction.edges.len();
             let errors = extraction.errors.clone();
-            if !extraction.nodes.is_empty() {
-                queries.insert_nodes_batch(&extraction.nodes)?;
-            }
-            if !extraction.edges.is_empty() {
-                queries.insert_edges_batch(&extraction.edges)?;
-            }
+            queries.with_transaction(|q| {
+                // 写入节点和边
+                if !extraction.nodes.is_empty() {
+                    q.insert_nodes_batch_inner(&extraction.nodes)?;
+                }
+                if !extraction.edges.is_empty() {
+                    q.insert_edges_batch_inner(&extraction.edges)?;
+                }
 
-            // 写入未解析引用（供解析阶段转换为 Calls/References 等边）
-            if !extraction.unresolved_references.is_empty() {
-                queries.insert_unresolved_references_batch(&extraction.unresolved_references)?;
-            }
+                // 写入未解析引用（供解析阶段转换为 Calls/References 等边）
+                if !extraction.unresolved_references.is_empty() {
+                    q.insert_unresolved_references_batch_inner(&extraction.unresolved_references)?;
+                }
 
-            // 写入文件记录
-            queries.upsert_file(&FileEntry {
-                path: rel_path.to_string(),
-                content_hash,
-                language,
-                size,
-                modified_at,
-                indexed_at,
-                node_count: node_count as u32,
-                errors,
+                // 写入文件记录
+                q.upsert_file_inner(&FileEntry {
+                    path: rel_path.to_string(),
+                    content_hash,
+                    language,
+                    size,
+                    modified_at,
+                    indexed_at,
+                    node_count: node_count as u32,
+                    errors,
+                })?;
+
+                Ok(())
             })?;
 
             result.nodes_created += node_count;
@@ -283,8 +288,11 @@ impl SyncEngine {
                 // 双重检查：文件确实不存在
                 let full_path = self.project_root.join(&tracked.path);
                 if !full_path.exists() {
-                    queries.delete_file(&tracked.path)?;
-                    queries.delete_nodes_by_file(&tracked.path)?;
+                    // T2: 事务保证 delete_file + delete_nodes_by_file 原子性
+                    queries.with_transaction(|q| {
+                        q.delete_file_inner(&tracked.path)?;
+                        Ok(())
+                    })?;
                     result.files_removed += 1;
                 }
             }
@@ -369,33 +377,39 @@ impl SyncEngine {
                     .unwrap_or(0);
                 let language = detect_language(rel_path);
 
-                // 删除旧节点（各方法内部已有事务保护）
+                // T2: 在事务中执行删除+插入+upsert，保证每个文件的索引原子性
                 let node_count = extraction.nodes.len();
                 let edges_count = extraction.edges.len();
                 let errors = extraction.errors.clone();
-                queries.delete_nodes_by_file(rel_path)?;
 
-                if !extraction.nodes.is_empty() {
-                    queries.insert_nodes_batch(&extraction.nodes)?;
-                }
-                if !extraction.edges.is_empty() {
-                    queries.insert_edges_batch(&extraction.edges)?;
-                }
+                queries.with_transaction(|q| {
+                    // 删除旧节点
+                    q.delete_nodes_by_file_inner(rel_path)?;
 
-                // 写入未解析引用（delete_nodes_by_file 已级联删除旧引用）
-                if !extraction.unresolved_references.is_empty() {
-                    queries.insert_unresolved_references_batch(&extraction.unresolved_references)?;
-                }
+                    if !extraction.nodes.is_empty() {
+                        q.insert_nodes_batch_inner(&extraction.nodes)?;
+                    }
+                    if !extraction.edges.is_empty() {
+                        q.insert_edges_batch_inner(&extraction.edges)?;
+                    }
 
-                queries.upsert_file(&FileEntry {
-                    path: rel_path.to_string(),
-                    content_hash,
-                    language,
-                    size,
-                    modified_at,
-                    indexed_at,
-                    node_count: node_count as u32,
-                    errors,
+                    // 写入未解析引用（delete_nodes_by_file 已级联删除旧引用）
+                    if !extraction.unresolved_references.is_empty() {
+                        q.insert_unresolved_references_batch_inner(&extraction.unresolved_references)?;
+                    }
+
+                    q.upsert_file_inner(&FileEntry {
+                        path: rel_path.to_string(),
+                        content_hash,
+                        language,
+                        size,
+                        modified_at,
+                        indexed_at,
+                        node_count: node_count as u32,
+                        errors,
+                    })?;
+
+                    Ok(())
                 })?;
 
                 result.nodes_updated += node_count;
@@ -443,31 +457,37 @@ impl SyncEngine {
             .unwrap_or(0);
         let language = detect_language(rel_path);
 
-        // 删除旧节点（各方法内部已有事务保护）
-        queries.delete_nodes_by_file(rel_path)?;
-
-        if !extraction.nodes.is_empty() {
-            queries.insert_nodes_batch(&extraction.nodes)?;
-        }
-        if !extraction.edges.is_empty() {
-            queries.insert_edges_batch(&extraction.edges)?;
-        }
-
-        // 写入未解析引用
-        if !extraction.unresolved_references.is_empty() {
-            queries.insert_unresolved_references_batch(&extraction.unresolved_references)?;
-        }
-
+        // T2: 在事务中执行删除+插入+upsert，保证原子性
+        // 防止崩溃后出现"旧节点已删除但新节点未写入"的数据不一致
         let node_count = extraction.nodes.len();
-        queries.upsert_file(&FileEntry {
-            path: rel_path.to_string(),
-            content_hash,
-            language,
-            size,
-            modified_at,
-            indexed_at,
-            node_count: node_count as u32,
-            errors: extraction.errors,
+        queries.with_transaction(|q| {
+            // 删除旧节点
+            q.delete_nodes_by_file_inner(rel_path)?;
+
+            if !extraction.nodes.is_empty() {
+                q.insert_nodes_batch_inner(&extraction.nodes)?;
+            }
+            if !extraction.edges.is_empty() {
+                q.insert_edges_batch_inner(&extraction.edges)?;
+            }
+
+            // 写入未解析引用
+            if !extraction.unresolved_references.is_empty() {
+                q.insert_unresolved_references_batch_inner(&extraction.unresolved_references)?;
+            }
+
+            q.upsert_file_inner(&FileEntry {
+                path: rel_path.to_string(),
+                content_hash,
+                language,
+                size,
+                modified_at,
+                indexed_at,
+                node_count: node_count as u32,
+                errors: extraction.errors,
+            })?;
+
+            Ok(())
         })?;
 
         // 解析未解析引用 → 创建边
@@ -478,10 +498,12 @@ impl SyncEngine {
     }
 
     /// 移除文件记录（用于文件删除事件）
+    /// T2: 使用事务保证 delete_file + delete_nodes_by_file 原子性
     pub fn remove_file(&self, queries: &QueryBuilder, rel_path: &str) -> CodeGraphResult<()> {
-        queries.delete_file(rel_path)?;
-        queries.delete_nodes_by_file(rel_path)?;
-        Ok(())
+        queries.with_transaction(|q| {
+            q.delete_file_inner(rel_path)?;
+            Ok(())
+        })
     }
 }
 

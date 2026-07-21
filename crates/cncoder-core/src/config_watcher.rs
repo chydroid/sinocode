@@ -333,7 +333,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_config_watcher_detects_file_change() {
+        // L2: 持有全局锁，防止 test_config_watcher_preserves_env_overrides
+        // 设置的 CNCODER_MODEL 环境变量污染本测试的 reload 流程
+        // （watcher reload 时会 apply_env_overrides，若 env 被污染则 default_model
+        // 会被覆盖为 env 值而非文件值，导致断言失败）
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         // 端到端测试：写入配置 → 启动 watcher → 修改配置 → 验证收到更新
         let temp_dir = tempfile::tempdir().unwrap();
         let config_path = temp_dir.path().join("config.toml");
@@ -379,7 +386,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_config_watcher_skips_unchanged_content() {
+        // L2: 持有全局锁，防止环境变量污染
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         // 防循环测试：写入相同内容不应触发广播
         let temp_dir = tempfile::tempdir().unwrap();
         let config_path = temp_dir.path().join("config.toml");
@@ -413,7 +424,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_config_watcher_drop_stops_monitoring() {
+        // L2: 持有全局锁，防止环境变量污染
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         // drop watcher 后，文件变更不应再触发广播
         let temp_dir = tempfile::tempdir().unwrap();
         let config_path = temp_dir.path().join("config.toml");
@@ -455,7 +470,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_config_watcher_handles_invalid_toml_gracefully() {
+        // L2: 持有全局锁，防止环境变量污染
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         // 配置文件被写入无效 TOML 时，watcher 应跳过本次更新而非崩溃
         let temp_dir = tempfile::tempdir().unwrap();
         let config_path = temp_dir.path().join("config.toml");

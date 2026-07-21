@@ -4,6 +4,47 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.76] - 2026-07-21
+
+### codegraph 事务原子性完整修复
+
+完成 v0.1.75 中 tools-H4 回退后遗留的事务原子性改造。为 6 个批量方法提取 `_inner` 私有变体（不开事务），`with_transaction` 闭包内调用 `_inner` 版本，彻底解决 SQLite 嵌套事务限制。
+
+#### T1: 批量方法 `_inner` 变体重构（`crates/cncoder-codegraph/src/db/queries.rs`）
+
+为以下 6 个方法添加 `pub(crate) fn *_inner` 变体（不开事务，供 `with_transaction` 闭包内调用）：
+- `insert_nodes_batch` / `insert_nodes_batch_inner`
+- `delete_nodes_by_file` / `delete_nodes_by_file_inner`
+- `insert_edges_batch` / `insert_edges_batch_inner`
+- `upsert_file` / `upsert_file_inner`
+- `delete_file` / `delete_file_inner`（内部调用 `delete_nodes_by_file_inner`）
+- `insert_unresolved_references_batch` / `insert_unresolved_references_batch_inner`
+
+公共方法委托 `_inner` 并包裹自己的 `unchecked_transaction()`，对外 API 完全向后兼容。恢复 `with_transaction` 方法，闭包内调用 `_inner` 版本避免嵌套事务。
+
+#### T2: sync_engine 5 处事务包裹重新应用（`crates/cncoder-codegraph/src/sync/sync_engine.rs`）
+
+将 v0.1.75 回退的独立调用改为使用 `with_transaction` + `_inner` 方法，覆盖 5 处代码路径：
+1. `index_all` 初始索引：`insert_nodes_batch_inner` + `insert_edges_batch_inner` + `insert_unresolved_references_batch_inner` + `upsert_file_inner`
+2. `index_all` 删除已不存在文件：`delete_file_inner`
+3. `index_all` 增量索引：`delete_nodes_by_file_inner` + `insert_nodes_batch_inner` + `insert_edges_batch_inner` + `insert_unresolved_references_batch_inner` + `upsert_file_inner`
+4. `index_file`：同增量索引模式
+5. `remove_file`：`delete_file_inner`
+
+任何一步失败时自动 ROLLBACK，保证数据库一致性。111 个单元测试全部通过。
+
+### 评估但未实施
+
+#### L1 ToolContext 热重载改造（评估结论：暂不实施）
+
+评估了将 `working_dir`、`allowed_commands`、`protected_files`、`timeout_ms`、`command_timeout_secs`、`max_file_read_size` 等 6 个不可变字段改造为 `Arc<RwLock<T>>` 以支持运行时热重载的方案。结论：
+- `working_dir` 有 25+ 处访问点（含 async 函数），改造风险较高
+- `allowed_commands` 有 10 处访问点
+- 现有 `permission_rules` 已通过"提升到 ToolExecutor"模式支持热重载
+- ConfigWatcher 已支持配置文件热重载，但 ToolContext 字段未跟随更新
+
+考虑到改动范围大（40+ 处访问点，涉及多个函数签名）、风险中（可能引入死锁、性能问题），且非当前急需，暂不实施。等后续有明确的运行时切换需求（如 TUI `:cd` 命令、GUI 设置面板实时生效）再做针对性改造。
+
 ## [0.1.75] - 2026-07-21
 
 ### 全面代码审计修复（13 项 High）

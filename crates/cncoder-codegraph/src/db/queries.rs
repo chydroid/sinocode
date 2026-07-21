@@ -74,49 +74,86 @@ impl<'a> QueryBuilder<'a> {
         Ok(())
     }
 
+    /// R3b-7: 在事务中执行多个操作，保证原子性
+    ///
+    /// 使用 `unchecked_transaction()` 在当前连接上开启事务，
+    /// 闭包内的所有 `*_inner` 方法都会在该事务中执行（不再各自开事务）。
+    /// 闭包返回 Ok 时提交，返回 Err 时自动回滚（Transaction drop 时执行 ROLLBACK）。
+    ///
+    /// # 示例
+    /// ```ignore
+    /// queries.with_transaction(|q| {
+    ///     q.delete_nodes_by_file_inner(rel_path)?;
+    ///     q.insert_nodes_batch_inner(&nodes)?;
+    ///     q.upsert_file_inner(&file)?;
+    ///     Ok(())
+    /// })?;
+    /// ```
+    pub fn with_transaction<F, T>(&self, f: F) -> CodeGraphResult<T>
+    where
+        F: FnOnce(&Self) -> CodeGraphResult<T>,
+    {
+        let tx = self.conn.unchecked_transaction()?;
+        let result = f(self);
+        match result {
+            Ok(v) => {
+                tx.commit()?;
+                Ok(v)
+            }
+            Err(e) => {
+                // tx drop 时自动 ROLLBACK
+                Err(e)
+            }
+        }
+    }
+
     /// 批量插入节点（单事务）
     pub fn insert_nodes_batch(&self, nodes: &[Node]) -> CodeGraphResult<()> {
         let tx = self.conn.unchecked_transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO nodes (
-                    id, kind, name, qualified_name, file_path, language,
-                    start_line, end_line, start_column, end_column,
-                    docstring, signature, visibility,
-                    is_exported, is_async, is_static, is_abstract,
-                    decorators, type_parameters, return_type, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )?;
-            for node in nodes {
-                let decorators = serde_json::to_string(&node.decorators)?;
-                let type_parameters = serde_json::to_string(&node.type_parameters)?;
-                let visibility: Option<&str> = node.visibility.map(|v| v.as_str());
-                stmt.execute(rusqlite::params![
-                    node.id,
-                    node.kind.as_str(),
-                    node.name,
-                    node.qualified_name,
-                    node.file_path,
-                    node.language.as_str(),
-                    node.start_line,
-                    node.end_line,
-                    node.start_column,
-                    node.end_column,
-                    node.docstring,
-                    node.signature,
-                    visibility,
-                    node.is_exported as i32,
-                    node.is_async as i32,
-                    node.is_static as i32,
-                    node.is_abstract as i32,
-                    decorators,
-                    type_parameters,
-                    node.return_type,
-                    node.updated_at,
-                ])?;
-            }
-        }
+        self.insert_nodes_batch_inner(nodes)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// 批量插入节点（不开事务，供 with_transaction 闭包内调用）
+    pub(crate) fn insert_nodes_batch_inner(&self, nodes: &[Node]) -> CodeGraphResult<()> {
+        let mut stmt = self.conn.prepare(
+            "INSERT OR REPLACE INTO nodes (
+                id, kind, name, qualified_name, file_path, language,
+                start_line, end_line, start_column, end_column,
+                docstring, signature, visibility,
+                is_exported, is_async, is_static, is_abstract,
+                decorators, type_parameters, return_type, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )?;
+        for node in nodes {
+            let decorators = serde_json::to_string(&node.decorators)?;
+            let type_parameters = serde_json::to_string(&node.type_parameters)?;
+            let visibility: Option<&str> = node.visibility.map(|v| v.as_str());
+            stmt.execute(rusqlite::params![
+                node.id,
+                node.kind.as_str(),
+                node.name,
+                node.qualified_name,
+                node.file_path,
+                node.language.as_str(),
+                node.start_line,
+                node.end_line,
+                node.start_column,
+                node.end_column,
+                node.docstring,
+                node.signature,
+                visibility,
+                node.is_exported as i32,
+                node.is_async as i32,
+                node.is_static as i32,
+                node.is_abstract as i32,
+                decorators,
+                type_parameters,
+                node.return_type,
+                node.updated_at,
+            ])?;
+        }
         Ok(())
     }
 
@@ -175,6 +212,11 @@ impl<'a> QueryBuilder<'a> {
 
     /// 删除指定文件的所有节点（级联删除关联边与未解析引用）
     pub fn delete_nodes_by_file(&self, file_path: &str) -> CodeGraphResult<()> {
+        self.delete_nodes_by_file_inner(file_path)
+    }
+
+    /// 删除指定文件的所有节点（不开事务，供 with_transaction 闭包内调用）
+    pub(crate) fn delete_nodes_by_file_inner(&self, file_path: &str) -> CodeGraphResult<()> {
         self.conn.execute(
             "DELETE FROM nodes WHERE file_path = ?",
             [file_path],
@@ -293,31 +335,35 @@ impl<'a> QueryBuilder<'a> {
     /// 批量插入边（单事务）
     pub fn insert_edges_batch(&self, edges: &[Edge]) -> CodeGraphResult<()> {
         let tx = self.conn.unchecked_transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-            )?;
-            for edge in edges {
-                let metadata: Option<String> = edge
-                    .metadata
-                    .as_ref()
-                    .map(|v| serde_json::to_string(v).unwrap_or_default());
-                let line: Option<i64> = edge.line.map(|l| l as i64);
-                let col: Option<i64> = edge.column.map(|c| c as i64);
-                let provenance: Option<&str> = edge.provenance.map(|p| p.as_str());
-                stmt.execute(rusqlite::params![
-                    edge.source,
-                    edge.target,
-                    edge.kind.as_str(),
-                    metadata,
-                    line,
-                    col,
-                    provenance,
-                ])?;
-            }
-        }
+        self.insert_edges_batch_inner(edges)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// 批量插入边（不开事务，供 with_transaction 闭包内调用）
+    pub(crate) fn insert_edges_batch_inner(&self, edges: &[Edge]) -> CodeGraphResult<()> {
+        let mut stmt = self.conn.prepare(
+            "INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )?;
+        for edge in edges {
+            let metadata: Option<String> = edge
+                .metadata
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_default());
+            let line: Option<i64> = edge.line.map(|l| l as i64);
+            let col: Option<i64> = edge.column.map(|c| c as i64);
+            let provenance: Option<&str> = edge.provenance.map(|p| p.as_str());
+            stmt.execute(rusqlite::params![
+                edge.source,
+                edge.target,
+                edge.kind.as_str(),
+                metadata,
+                line,
+                col,
+                provenance,
+            ])?;
+        }
         Ok(())
     }
 
@@ -473,6 +519,11 @@ impl<'a> QueryBuilder<'a> {
 
     /// 插入或更新文件记录
     pub fn upsert_file(&self, file: &FileEntry) -> CodeGraphResult<()> {
+        self.upsert_file_inner(file)
+    }
+
+    /// 插入或更新文件记录（不开事务，供 with_transaction 闭包内调用）
+    pub(crate) fn upsert_file_inner(&self, file: &FileEntry) -> CodeGraphResult<()> {
         let errors = serde_json::to_string(&file.errors)?;
 
         self.conn.execute(
@@ -516,8 +567,19 @@ impl<'a> QueryBuilder<'a> {
 
     /// 删除文件记录及其所有节点（级联删除关联边与未解析引用）
     pub fn delete_file(&self, path: &str) -> CodeGraphResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.delete_file_inner(path)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 删除文件记录及其所有节点（不开事务，供 with_transaction 闭包内调用）
+    ///
+    /// 调用 `delete_nodes_by_file_inner` 删除节点（级联删除关联边与未解析引用），
+    /// 再删除文件记录本身。
+    pub(crate) fn delete_file_inner(&self, path: &str) -> CodeGraphResult<()> {
         // 先删节点（触发 FK 级联删除 edges 和 unresolved_refs）
-        self.delete_nodes_by_file(path)?;
+        self.delete_nodes_by_file_inner(path)?;
         // 再删文件记录
         self.conn.execute("DELETE FROM files WHERE path = ?", [path])?;
         Ok(())
@@ -550,27 +612,37 @@ impl<'a> QueryBuilder<'a> {
             return Ok(());
         }
         let tx = self.conn.unchecked_transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO unresolved_refs
-                    (from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            )?;
-            for r in refs {
-                let candidates = serde_json::to_string(&r.candidates).unwrap_or_else(|_| "[]".into());
-                stmt.execute(rusqlite::params![
-                    r.from_node_id,
-                    r.reference_name,
-                    r.reference_kind,
-                    r.line,
-                    r.column,
-                    candidates,
-                    r.file_path,
-                    r.language.as_str(),
-                ])?;
-            }
-        }
+        self.insert_unresolved_references_batch_inner(refs)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// 批量插入未解析引用（不开事务，供 with_transaction 闭包内调用）
+    pub(crate) fn insert_unresolved_references_batch_inner(
+        &self,
+        refs: &[UnresolvedReference],
+    ) -> CodeGraphResult<()> {
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare(
+            "INSERT OR REPLACE INTO unresolved_refs
+                (from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )?;
+        for r in refs {
+            let candidates = serde_json::to_string(&r.candidates).unwrap_or_else(|_| "[]".into());
+            stmt.execute(rusqlite::params![
+                r.from_node_id,
+                r.reference_name,
+                r.reference_kind,
+                r.line,
+                r.column,
+                candidates,
+                r.file_path,
+                r.language.as_str(),
+            ])?;
+        }
         Ok(())
     }
 
