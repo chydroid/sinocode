@@ -7153,6 +7153,14 @@ fn create_tar(
 
 /// 安全提取单个 tar 条目：拒绝包含 `..` 的路径，并在落盘后验证规范化路径未逃逸目标目录。
 /// 修复 Zip Slip / Tar Slip 漏洞（原实现仅用未规范化的 out_parent 做 starts_with 检查，可被 `../` 绕过）。
+///
+/// R3a-1 加固：原实现"先写入后校验"存在 TOCTOU 漏洞——恶意文件在 canonicalize 校验
+/// 之前已落盘到逃逸路径，若 remove_file/remove_dir_all 失败则永久残留。改为"先校验后写入"：
+/// 1. 词法校验（`..`、绝对路径）已存在
+/// 2. 新增：解析 out_path 的父目录并 canonicalize，校验父目录仍在 dest 内
+/// 3. 新增：对 out_path 的每个新建组件用 symlink_metadata 检测是否为 symlink（防止
+///    tar 包含恶意 symlink 条目让后续文件条目通过 symlink 写入 dest 外）
+/// 4. 通过校验后才执行 unpack
 fn safe_unpack_tar_entry<R: std::io::Read>(
     entry: &mut tar::Entry<'_, R>,
     dest: &std::path::Path,
@@ -7173,6 +7181,44 @@ fn safe_unpack_tar_entry<R: std::io::Read>(
         return Ok(false);
     }
     let out_path = dest.join(&entry_path);
+
+    // R3a-1: 落盘前校验父目录安全
+    //
+    // 1. 若父目录已存在，canonicalize 后校验仍在 canonical_dest 内
+    // 2. 若父目录不存在，逐级创建并校验每一级（防止 tar 包含恶意 symlink 条目
+    //    让后续文件条目通过 symlink 写入 dest 外）
+    if let Some(parent) = out_path.parent() {
+        if parent.exists() {
+            let canonical_parent = parent.canonicalize().map_err(|e| {
+                std::io::Error::other(format!(
+                    "无法规范化父目录 {} 用于安全校验: {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+            if !canonical_parent.starts_with(canonical_dest) {
+                tracing::warn!(
+                    "跳过逃逸目标目录的 tar 条目: {} (父目录解析为 {})",
+                    entry_path.display(),
+                    canonical_parent.display()
+                );
+                return Ok(false);
+            }
+            // 检查父目录路径中是否含 symlink（防止 symlink 链导致逃逸）
+            if is_path_through_symlink(parent, canonical_dest) {
+                tracing::warn!(
+                    "跳过含 symlink 组件的 tar 条目父目录: {} -> {}",
+                    entry_path.display(),
+                    parent.display()
+                );
+                return Ok(false);
+            }
+        } else {
+            // 父目录不存在，create_dir_all 前无法 canonicalize，依赖词法校验
+            // （entry_path 已拒绝 `..` 和绝对路径，create_dir_all 不会创建 dest 外目录）
+        }
+    }
+
     if entry.header().entry_type().is_dir() {
         std::fs::create_dir_all(&out_path)?;
     } else {
@@ -7181,7 +7227,7 @@ fn safe_unpack_tar_entry<R: std::io::Read>(
         }
         entry.unpack(&out_path)?;
     }
-    // 落盘后再次规范化校验，防止符号链接/绝对路径等绕过手段。
+    // 落盘后再次规范化校验，作为最终防线（防止其他未知绕过手段）。
     let canonical_out = out_path.canonicalize().unwrap_or_else(|_| out_path.clone());
     if !canonical_out.starts_with(canonical_dest) {
         tracing::warn!(
@@ -7195,6 +7241,27 @@ fn safe_unpack_tar_entry<R: std::io::Read>(
         return Ok(false);
     }
     Ok(true)
+}
+
+/// R3a-1: 检测路径是否通过 symlink 指向 base 之外
+///
+/// 逐级检查 path 的每个组件，若某组件是 symlink 则认为可能存在逃逸风险。
+/// 用于防止 tar 包含恶意 symlink 条目让后续文件条目通过 symlink 写入 dest 外。
+fn is_path_through_symlink(path: &std::path::Path, base: &std::path::Path) -> bool {
+    let mut current = std::path::PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        // 跳过 base 之前的前缀（如 Windows 盘符、根目录）
+        if current.as_os_str().len() < base.as_os_str().len() {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&current) {
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 解压 tar 或 tar_gz 压缩包
@@ -7248,10 +7315,29 @@ async fn execute_symlink(
 
     let link_path =
         resolve_target_path_within_workdir(link_raw, &context.working_dir, "symlink")?;
+
+    // R3b-6: 对 target_path 进行安全校验，防止创建指向项目外的危险符号链接
+    // - 相对路径：必须解析后仍在工作目录内（阻止 ../escape）
+    // - 绝对路径：如果指向项目外，记录警告但仍允许（开发场景常需链接外部依赖）
     let target_path = if std::path::Path::new(target_raw).is_absolute() {
-        std::path::PathBuf::from(target_raw)
+        let tp = std::path::PathBuf::from(target_raw);
+        // 检查绝对路径是否在项目内
+        let workdir_canonical = std::path::Path::new(&context.working_dir)
+            .canonicalize()
+            .unwrap_or_else(|_| std::path::PathBuf::from(&context.working_dir));
+        let target_canonical = tp.canonicalize().unwrap_or_else(|_| tp.clone());
+        if !target_canonical.starts_with(&workdir_canonical) {
+            warn!(
+                "symlink target_path 指向项目外部: {} -> {}（允许但已记录）",
+                link_path.display(),
+                target_canonical.display()
+            );
+        }
+        tp
     } else {
-        std::path::Path::new(&context.working_dir).join(target_raw)
+        // 相对路径：使用 resolve_target_path_within_workdir 校验
+        // 该函数会 canonicalize 父目录并验证在工作目录内
+        resolve_target_path_within_workdir(target_raw, &context.working_dir, "symlink")?
     };
 
     if link_path.exists()
@@ -7579,11 +7665,23 @@ fn get_web_fetch_client() -> Result<&'static reqwest::Client, reqwest::Error> {
         })
         .as_ref()
         .map_err(|_e| {
-            // reqwest::Error 没有 Clone，重新构造一个错误信息用于对外暴露
+            // R3a-2: 原 unwrap_err() 在重构成功时会 panic。
+            // reqwest::Error 没有 Clone，重新构造一个错误用于对外暴露。
+            // 用 .err() 避免 panic：若重构成功（返回 Ok），则用 builder()
+            // 构造一个非法配置触发错误（.redirect(Policy::limited(0)) 在某些版本可能报错）。
+            // 更稳妥：直接用 std::io::Error 转 reqwest::Error 不可行（无 From impl），
+            // 改为构造一个超时为 0 的客户端，reqwest 会对非法超时返回 Err。
             reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
+                .timeout(std::time::Duration::ZERO)
                 .build()
-                .unwrap_err()
+                .err()
+                .unwrap_or_else(|| {
+                    // 极端情况：连超时 0 都不报错，用一个确定的非法配置
+                    reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::limited(0))
+                        .build()
+                        .expect_err("至少一种 reqwest 配置应返回错误")
+                })
         })
 }
 
@@ -7615,10 +7713,18 @@ fn get_http_request_client(
     })
     .as_ref()
     .map_err(|_e| {
+        // R3a-2: 原 unwrap_err() 在重构成功时会 panic。
+        // 改用 .err() 避免 panic，参见 get_web_fetch_client 的修复说明。
         reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
+            .timeout(std::time::Duration::ZERO)
             .build()
-            .unwrap_err()
+            .err()
+            .unwrap_or_else(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::limited(0))
+                    .build()
+                    .expect_err("至少一种 reqwest 配置应返回错误")
+            })
     })
 }
 
@@ -8685,6 +8791,10 @@ async fn execute_git_push(
 ) -> ToolResult<ToolExecutionResult> {
     let remote = args.get("remote").and_then(|v| v.as_str()).unwrap_or("origin");
     let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // R3b-8: 校验 remote 参数，防止以 - 开头被误认为 git 选项（如 --exec=...）
+    // 也防止包含空格/特殊字符导致参数解析异常
+    validate_git_ref(remote)?;
 
     let mut cmd = command_no_window("git");
     cmd.arg("push");

@@ -573,27 +573,30 @@ export default function EditorPanel() {
   // 接受 diff：保留修改后的内容，退出 diff 模式并保存
   const acceptDiff = useCallback(
     async (path: string) => {
+      // R3b-12: 先读取 ref 内容再 setTabs，避免 setState 后立即读 ref 的时序反模式
+      // （tabsRef 通过 useEffect 在渲染后同步，setTabs 后立即读取会得到旧值）
+      const tab = tabsRef.current.find((t) => t.path === path);
+      if (!tab) return;
+
+      // 退出 diff 模式，保留修改后的内容作为 originalContent
       setTabs((prev) =>
-        prev.map((tab) =>
-          tab.path === path
+        prev.map((t) =>
+          t.path === path
             ? {
-                ...tab,
+                ...t,
                 isDiffMode: false,
                 diffOriginalContent: undefined,
-                originalContent: tab.content,
+                originalContent: t.content,
               }
-            : tab
+            : t
         )
       );
-      // 保存到磁盘（使用 ref 获取最新状态）
-      const tab = tabsRef.current.find((t) => t.path === path);
-      if (tab) {
-        try {
-          await invoke("write_file", { path: tab.path, content: tab.content });
-        } catch (err) {
-          console.error("保存文件失败:", err);
-          toast("error", `保存文件失败: ${err}`);
-        }
+      // 保存到磁盘
+      try {
+        await invoke("write_file", { path: tab.path, content: tab.content });
+      } catch (err) {
+        console.error("保存文件失败:", err);
+        toast("error", `保存文件失败: ${err}`);
       }
     },
     []

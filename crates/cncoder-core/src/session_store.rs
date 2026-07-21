@@ -177,13 +177,38 @@ impl SessionStore {
     /// 外层 `std::sync::Mutex` 仅用于保护 HashMap 查找/插入，不跨 .await 持有。
     /// 内层 `tokio::sync::Mutex` 的 Guard 由调用方在 .await 上下文中持有。
     fn get_write_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.write_locks.lock().expect("write_locks poisoned");
+        // R3b-4: 使用 unwrap_or_else(into_inner) 从 mutex poisoning 恢复，
+        // 避免某个线程 panic 后所有后续操作级联 panic
+        let mut locks = self
+            .write_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(arc) = locks.get(session_id) {
             arc.clone()
         } else {
             let arc = Arc::new(Mutex::new(()));
             locks.insert(session_id.to_string(), arc.clone());
             arc
+        }
+    }
+
+    /// R3b-2: 移除指定 session_id 的写入锁条目
+    ///
+    /// 在会话删除时调用，防止 `write_locks` HashMap 无限增长导致内存泄漏。
+    ///
+    /// # 安全性
+    /// 仅当 `Arc::strong_count == 1`（即只有 HashMap 持有该锁，无其他任务正在使用）
+    /// 时才移除。如果有任务正在持有锁（strong_count > 1），保留条目以避免
+    /// 新创建的锁与旧锁失去互斥关系。
+    fn remove_write_lock(&self, session_id: &str) {
+        let mut locks = self
+            .write_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(arc) = locks.get(session_id) {
+            if Arc::strong_count(arc) == 1 {
+                locks.remove(session_id);
+            }
         }
     }
 
@@ -587,6 +612,10 @@ impl SessionStore {
                 warn!("删除 SQLite 索引记录失败（不影响删除）: {}", e);
             }
         }
+
+        // R3b-2: 清理 write_locks 条目，防止内存泄漏
+        // 仅当无其他任务持有该锁时才移除（strong_count == 1）
+        self.remove_write_lock(id);
 
         Ok(())
     }

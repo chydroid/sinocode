@@ -291,9 +291,37 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(server_addr).await?;
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            // 等待 Ctrl+C 或 SIGTERM 信号
-            tokio::signal::ctrl_c().await.ok();
-            tracing::info!("收到关闭信号，正在清理运行中的推理任务...");
+            // R3a-5: 同时监听 Ctrl+C (SIGINT) 和 SIGTERM 信号
+            //
+            // 原实现仅监听 ctrl_c()，Docker/Kubernetes 停止容器时发送的 SIGTERM
+            // 不会被捕获，导致服务器被 SIGKILL 强杀，正在进行的推理、未保存的会话、
+            // 未关闭的文件描述符全部丢失。
+            //
+            // 修复：在 Unix 上同时监听 SIGTERM，任一信号到达即触发优雅关闭。
+            // Windows 无 SIGTERM，仅监听 ctrl_c（及 ctrl_close，但 tokio 未封装）。
+            let shutdown_signal = async {
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let mut sigterm = signal(SignalKind::terminate())
+                        .expect("无法注册 SIGTERM handler");
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            tracing::info!("收到 SIGINT 信号");
+                        }
+                        _ = sigterm.recv() => {
+                            tracing::info!("收到 SIGTERM 信号");
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::signal::ctrl_c().await.ok();
+                    tracing::info!("收到 Ctrl+C 信号");
+                }
+            };
+            shutdown_signal.await;
+            tracing::info!("正在清理运行中的推理任务...");
 
             // abort 所有运行中的推理任务
             let mut tasks = app_state_for_shutdown.running_tasks.write().await;

@@ -61,7 +61,7 @@ use cncoder_tools::error::ToolError;
 use cncoder_plugins::hooks::{HookContext, HookEvent, HookManager};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1248,8 +1248,9 @@ pub struct AgentLoopState {
     pub consecutive_compactions: usize,
 
     /// 最近 N 次工具调用签名（用于循环检测）
+    /// R3b-5: 使用 VecDeque 替代 Vec，使 pop_front() 为 O(1) 而非 O(n)
     #[serde(default)]
-    pub recent_tool_signatures: Vec<String>,
+    pub recent_tool_signatures: VecDeque<String>,
 
     /// 循环检测阈值（连续重复次数）
     #[serde(default)]
@@ -1463,7 +1464,7 @@ impl Default for AgentLoopState {
             error_message: None,
             waiting_for_user: true,
             consecutive_compactions: 0,
-            recent_tool_signatures: Vec::new(),
+            recent_tool_signatures: VecDeque::new(),
             loop_detection_threshold: 3,
             failed_approaches: Vec::new(),
             loop_detection_count: 0,
@@ -1795,7 +1796,7 @@ impl AgentLoop {
                 error_message: None,
                 waiting_for_user: true,
                 consecutive_compactions: 0,
-                recent_tool_signatures: Vec::new(),
+                recent_tool_signatures: VecDeque::new(),
                 loop_detection_threshold: 3,
                 failed_approaches: Vec::new(),
                 loop_detection_count: 0,
@@ -5863,7 +5864,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 而非仅注入策略提示。用户批准则继续执行，拒绝则注入策略调整提示。
         if self.state.recent_tool_signatures.len() >= self.state.loop_detection_threshold {
             let recent = &self.state.recent_tool_signatures;
-            if let Some(last) = recent.last() {
+            if let Some(last) = recent.back() {
                 let repeat_count = recent.iter().rev().take_while(|s| s.as_str() == last.as_str()).count();
                 if repeat_count >= self.state.loop_detection_threshold {
                     warn!("检测到工具调用循环 (doom_loop): {} 重复 {} 次", last, repeat_count);
@@ -6963,11 +6964,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let user_request = self.find_original_user_request().unwrap_or_default();
         let evidence = self.build_goal_evidence(content);
 
-        let prompt = self
-            .goal_evaluator
-            .as_ref()
-            .expect("goal_evaluator 在调用前已检查为 Some")
-            .build_gate_judge_prompt(&user_request, content, &evidence);
+        // R3b-4: 防御性编程 — 调用方应已检查 is_some()，但若因代码演进漏检，
+        // 降级为启发式结果而非 panic
+        let evaluator = match self.goal_evaluator.as_ref() {
+            Some(e) => e,
+            None => {
+                warn!("goal_evaluator 为 None，降级为启发式结果");
+                return GoalGateVerdict::NeedsMoreWork(heuristic_hint.to_string());
+            }
+        };
+        let prompt = evaluator.build_gate_judge_prompt(&user_request, content, &evidence);
 
         let model = self
             .config
@@ -7332,9 +7338,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                         );
-                        self.state.recent_tool_signatures.push(signature);
+                        self.state.recent_tool_signatures.push_back(signature);
                         if self.state.recent_tool_signatures.len() > 10 {
-                            self.state.recent_tool_signatures.remove(0);
+                            self.state.recent_tool_signatures.pop_front();
                         }
 
                         match result {
@@ -7650,9 +7656,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                 );
-                self.state.recent_tool_signatures.push(signature);
+                self.state.recent_tool_signatures.push_back(signature);
                 if self.state.recent_tool_signatures.len() > 10 {
-                    self.state.recent_tool_signatures.remove(0);
+                    self.state.recent_tool_signatures.pop_front();
                 }
 
                 match result {
@@ -8027,10 +8033,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 // 2.2 执行硬截断
                 self.messages.drain(0..cutoff);
 
-                // 2.3 将保留的 system 消息插入到消息列表开头
-                //     （在 progress_summary 注入之前，让原始系统指令优先级最高）
+                // 2.3 将保留的 system 消息与 progress_summary 注入到消息列表开头
+                //     R3b-1 修复：先插入 summary，再反转后逐个 insert(0, ...) 插入原始 system
+                //     使最终顺序为 [sys1, ..., sysN, summary, ...other]
+                //     原始系统指令（安全规则、工具约束等）占据位置 0，优先级最高
+                if !progress_summary.is_empty() {
+                    let summary_msg = ChatMessage::system(&progress_summary);
+                    self.messages.insert(0, summary_msg);
+                }
                 if !preserved_system_msgs.is_empty() {
-                    // 反转后逐个 insert(0, ...) 保持原始顺序
                     preserved_system_msgs.reverse();
                     for msg in preserved_system_msgs {
                         self.messages.insert(0, msg);
@@ -8042,13 +8053,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             //      （其对应的 assistant(tool_calls) 已被截断掉），
             //      调用 repair_unpaired_tool_calls 修复配对，避免 API 400 错误
             self.repair_unpaired_tool_calls().await;
-
-            // 3. 将进度摘要作为 system message 注入到消息列表开头
-            //    （在所有现有消息之前，让模型了解任务全貌）
-            if !progress_summary.is_empty() {
-                let summary_msg = ChatMessage::system(&progress_summary);
-                self.messages.insert(0, summary_msg);
-            }
 
             self.context.rebuild_usage_from_messages(&self.messages);
 
@@ -10016,7 +10020,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             error_message: None,
             waiting_for_user: true,
             consecutive_compactions: 0,
-            recent_tool_signatures: Vec::new(),
+            recent_tool_signatures: VecDeque::new(),
             loop_detection_threshold: 3,
             failed_approaches: Vec::new(),
             loop_detection_count: 0,
@@ -11802,15 +11806,15 @@ mod tests {
         agent
             .state
             .recent_tool_signatures
-            .push("read_file:{}".to_string());
+            .push_back("read_file:{}".to_string());
         agent
             .state
             .recent_tool_signatures
-            .push("read_file:{}".to_string());
+            .push_back("read_file:{}".to_string());
         agent
             .state
             .recent_tool_signatures
-            .push("read_file:{}".to_string());
+            .push_back("read_file:{}".to_string());
         agent.state.loop_detection_count = 2;
 
         let result = agent.attempt_task_retry("stream connection error").await;

@@ -519,6 +519,12 @@ pub struct AppState {
     /// AppHandle。通过此槽位在 tauri setup 钩子中延迟注入，使配置热重载任务
     /// 可以 emit 事件到前端。
     pub app_handle: Arc<std::sync::RwLock<Option<tauri::AppHandle>>>,
+    /// R3a-6: CodeGraph 自动索引任务的 JoinHandle
+    ///
+    /// 首次打开项目时启动 spawn_blocking 索引任务，存入此槽位。
+    /// 窗口关闭时调用 abort + 短暂等待，避免进程退出时索引数据库损坏。
+    /// 使用 std::sync::Mutex（非 tokio::sync::Mutex）以便在同步回调中 try_lock。
+    pub codegraph_index_handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl AppState {
@@ -688,6 +694,7 @@ impl AppState {
             mode_state: Arc::new(RwLock::new(mode_state)),
             config_watcher: Arc::new(std::sync::Mutex::new(None)),
             app_handle: Arc::new(std::sync::RwLock::new(None)),
+            codegraph_index_handle: Arc::new(std::sync::Mutex::new(None)),
         };
 
         // 启动时重建路由器，注册所有已配置的提供商（支持全量提供商类型）
@@ -1379,16 +1386,27 @@ async fn send_message(
         agent.set_memory_checkpoint(memory_cp);
 
         // CodeGraph 自动索引：首次打开项目时后台索引，使符号搜索/定义跳转开箱即用
+        //
+        // R3a-6 加固：
+        // 1. 用 `catch_unwind` 包裹索引逻辑，防 panic 污染日志
+        // 2. 把 JoinHandle 存入 AppState，窗口关闭时可 abort + 短暂等待
         let codegraph_dir = project_root_for_cg.join(".codegraph");
         if !codegraph_dir.join("codegraph.db").exists() {
             let root_for_index = project_root_for_cg.clone();
             let app_handle_for_index = app_handle.clone();
-            tokio::task::spawn_blocking(move || {
+            let handle = tokio::task::spawn_blocking(move || {
                 tracing::info!("CodeGraph 自动索引开始: {}", root_for_index.display());
-                match cncoder_codegraph::CodeGraph::init_or_open(&root_for_index) {
-                    Ok(cg) => {
-                        match cg.index_all::<fn(&cncoder_codegraph::IndexProgress)>(None) {
-                            Ok(result) => {
+                // R3a-6: catch_unwind 防 panic 污染 tokio 线程池
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cncoder_codegraph::CodeGraph::init_or_open(&root_for_index)
+                }));
+                match result {
+                    Ok(Ok(cg)) => {
+                        let index_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            cg.index_all::<fn(&cncoder_codegraph::IndexProgress)>(None)
+                        }));
+                        match index_result {
+                            Ok(Ok(result)) => {
                                 tracing::info!(
                                     "CodeGraph 自动索引完成: {} 节点, {} 边, {} 文件",
                                     result.nodes_created,
@@ -1404,16 +1422,36 @@ async fn send_message(
                                     }),
                                 );
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 tracing::warn!("CodeGraph 索引失败: {}", e);
+                            }
+                            Err(p) => {
+                                tracing::error!(
+                                    "CodeGraph 索引 panic: {}",
+                                    p.downcast_ref::<String>()
+                                        .map(|s| s.as_str())
+                                        .unwrap_or("(非字符串 panic)")
+                                );
                             }
                         }
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         tracing::warn!("CodeGraph 初始化失败: {}", e);
+                    }
+                    Err(p) => {
+                        tracing::error!(
+                            "CodeGraph 初始化 panic: {}",
+                            p.downcast_ref::<String>()
+                                .map(|s| s.as_str())
+                                .unwrap_or("(非字符串 panic)")
+                        );
                     }
                 }
             });
+            // 存入 AppState，窗口关闭时可 abort
+            if let Ok(mut guard) = state.codegraph_index_handle.lock() {
+                *guard = Some(handle);
+            }
         }
     }
 
@@ -2466,7 +2504,9 @@ async fn lint_file(
 
     let (linter, args): (String, Vec<String>) = match ext.as_str() {
         "rs" => ("cargo".to_string(), vec!["clippy".to_string(), "--message-format=json".to_string()]),
-        "ts" | "tsx" => ("npx".to_string(), vec!["tsc".to_string(), "--noEmit".to_string()]),
+        // R3b-13: 此前 tsc 未传文件路径，会检查整个项目所有 TS 文件，
+        // 与 lint_file 单文件语义不符且耗时过长。改为只检查目标文件。
+        "ts" | "tsx" => ("npx".to_string(), vec!["tsc".to_string(), "--noEmit".to_string(), path.clone()]),
         "py" => ("ruff".to_string(), vec!["check".to_string(), "--format=json".to_string(), path.clone()]),
         "go" => ("go".to_string(), vec!["vet".to_string(), path.clone()]),
         _ => return Ok(Vec::new()),
@@ -2845,11 +2885,33 @@ async fn apply_replacements(
         let content = tokio::fs::read_to_string(&validated)
             .await
             .map_err(|e| format!("读取文件失败 {}: {}", file_path, e))?;
-        let mut new_content = content.clone();
+
+        // R3b-11: 按行号精准替换，而非全量字符串替换
+        // 此前 new_content.replace(old_text, new_text) 会替换文件中所有匹配行，
+        // 即使只有一行被预览。现改为按 line 号定位，仅替换对应行。
+        let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+        let mut changed = false;
         for item in &items {
-            new_content = new_content.replace(&item.old_text, &item.new_text);
+            // line 是 1-based，转为 0-based 索引
+            let idx = item.line as usize;
+            if idx == 0 || idx > lines.len() {
+                continue; // 行号越界，跳过
+            }
+            let line_idx = idx - 1;
+            // 安全检查：仅当行内容匹配 old_text 时才替换
+            // （防止文件在预览后被修改导致替换错误行）
+            if lines[line_idx] == item.old_text {
+                lines[line_idx] = item.new_text.clone();
+                changed = true;
+            }
         }
-        if new_content != content {
+
+        if changed {
+            // 重建文件内容，保留末尾换行符
+            let mut new_content = lines.join("\n");
+            if content.ends_with('\n') {
+                new_content.push('\n');
+            }
             tokio::fs::write(&validated, &new_content)
                 .await
                 .map_err(|e| format!("写入文件失败 {}: {}", file_path, e))?;
@@ -7275,6 +7337,16 @@ pub fn run() {
                             // 必须在清理 agent_handle / mcp_clients 之前调用，确保
                             // reload 任务不再持有 Arc<AppState> 引用，使 AppState 可被释放
                             app_state.stop_config_watcher();
+
+                            // R3a-6: 中止 CodeGraph 自动索引任务，避免进程退出时索引数据库损坏
+                            // spawn_blocking 无法真正取消同步代码，abort 仅让 JoinHandle 不等待
+                            // 但能避免 tokio runtime 阻塞关闭
+                            if let Ok(mut guard) = app_state.codegraph_index_handle.lock() {
+                                if let Some(handle) = guard.take() {
+                                    handle.abort();
+                                    tracing::info!("窗口关闭时已中止 CodeGraph 索引任务");
+                                }
+                            }
 
                             if let Ok(mut guard) = app_state.agent_handle.try_write() {
                                 if let Some(handle) = guard.take() {

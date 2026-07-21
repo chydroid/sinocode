@@ -7,6 +7,7 @@
 
 use cncoder_core::agent::{AgentLoopConfig, AgentLoopState, AgentState};
 use cncoder_core::circuit_breaker::CircuitBreaker;
+use std::collections::VecDeque;
 
 /// 测试 Agent 状态的初始值和分类
 #[test]
@@ -58,7 +59,7 @@ fn test_agent_loop_state_initial() {
         error_message: None,
         waiting_for_user: true,
         consecutive_compactions: 0,
-        recent_tool_signatures: Vec::new(),
+        recent_tool_signatures: VecDeque::new(),
         loop_detection_threshold: 0,
         failed_approaches: Vec::new(),
         loop_detection_count: 0,
@@ -200,7 +201,7 @@ fn test_agent_loop_state_serialize_deserialize() {
         error_message: None,
         waiting_for_user: false,
         consecutive_compactions: 1,
-        recent_tool_signatures: Vec::new(),
+        recent_tool_signatures: VecDeque::new(),
         loop_detection_threshold: 0,
         failed_approaches: Vec::new(),
         loop_detection_count: 0,

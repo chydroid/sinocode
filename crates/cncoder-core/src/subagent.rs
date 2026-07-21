@@ -301,6 +301,8 @@ pub enum SubagentStatus {
 struct ActiveSubagent {
     id: String,
     name: String,
+    /// R3b-3: 存储子代理类型，避免 list_active 时硬编码为 General
+    agent_type: SubagentType,
     started_at: chrono::DateTime<chrono::Utc>,
     status: SubagentStatus,
     /// 取消令牌，与 SubagentConfig.cancellation_token 共享内部状态
@@ -387,6 +389,7 @@ impl SubagentManager {
             agents.push(ActiveSubagent {
                 id: id.clone(),
                 name: config.name.clone(),
+                agent_type: config.agent_type.clone(),
                 started_at: chrono::Utc::now(),
                 status: SubagentStatus::Running,
                 cancellation_token: config.cancellation_token.clone(),
@@ -593,7 +596,7 @@ impl SubagentManager {
             .map(|a| SubagentInfo {
                 id: a.id.clone(),
                 name: a.name.clone(),
-                agent_type: SubagentType::General, // 活跃列表中不存储类型，使用默认值
+                agent_type: a.agent_type.clone(), // R3b-3: 使用实际类型，不再硬编码
                 status: a.status.clone(),
                 started_at: a.started_at,
             })

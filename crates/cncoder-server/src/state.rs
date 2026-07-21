@@ -197,6 +197,19 @@ impl AppState {
             .clone()
     }
 
+    /// R3b-2: 移除指定会话的保存互斥锁条目
+    ///
+    /// 在会话删除时调用，防止 `session_save_locks` HashMap 无限增长。
+    /// 仅当 `Arc::strong_count == 1`（无任务持有该锁）时才移除。
+    pub async fn remove_save_lock(&self, session_id: &str) {
+        let mut locks = self.session_save_locks.write().await;
+        if let Some(arc) = locks.get(session_id) {
+            if Arc::strong_count(arc) == 1 {
+                locks.remove(session_id);
+            }
+        }
+    }
+
     /// 取消指定会话的推理任务
     ///
     /// 先发送 Error 事件让客户端得知任务被取消，再 abort task

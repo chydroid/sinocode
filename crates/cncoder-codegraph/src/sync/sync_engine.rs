@@ -175,22 +175,7 @@ impl SyncEngine {
                 result.files_indexed += 1;
             }
 
-            // 写入节点和边
-            if !extraction.nodes.is_empty() {
-                queries.insert_nodes_batch(&extraction.nodes)?;
-                result.nodes_created += extraction.nodes.len();
-            }
-            if !extraction.edges.is_empty() {
-                queries.insert_edges_batch(&extraction.edges)?;
-                result.edges_created += extraction.edges.len();
-            }
-
-            // 写入未解析引用（供解析阶段转换为 Calls/References 等边）
-            if !extraction.unresolved_references.is_empty() {
-                queries.insert_unresolved_references_batch(&extraction.unresolved_references)?;
-            }
-
-            // 写入文件记录
+            // 准备文件记录数据
             let content_hash = hash_content(&content);
             let size = content.len() as u64;
             let modified_at = get_modified_at(&full_path).unwrap_or(0);
@@ -200,16 +185,36 @@ impl SyncEngine {
                 .unwrap_or(0);
             let language = detect_language(rel_path);
 
+            // 写入节点和边（各方法内部已有事务保护）
+            let node_count = extraction.nodes.len();
+            let edges_count = extraction.edges.len();
+            let errors = extraction.errors.clone();
+            if !extraction.nodes.is_empty() {
+                queries.insert_nodes_batch(&extraction.nodes)?;
+            }
+            if !extraction.edges.is_empty() {
+                queries.insert_edges_batch(&extraction.edges)?;
+            }
+
+            // 写入未解析引用（供解析阶段转换为 Calls/References 等边）
+            if !extraction.unresolved_references.is_empty() {
+                queries.insert_unresolved_references_batch(&extraction.unresolved_references)?;
+            }
+
+            // 写入文件记录
             queries.upsert_file(&FileEntry {
-                path: rel_path.clone(),
+                path: rel_path.to_string(),
                 content_hash,
                 language,
                 size,
                 modified_at,
                 indexed_at,
-                node_count: extraction.nodes.len() as u32,
-                errors: extraction.errors,
+                node_count: node_count as u32,
+                errors,
             })?;
+
+            result.nodes_created += node_count;
+            result.edges_created += edges_count;
         }
 
         // 解析未解析引用 → 创建 Calls/References/Imports 等边
@@ -353,23 +358,7 @@ impl SyncEngine {
                     Err(_) => continue,
                 };
 
-                // 删除旧节点
-                queries.delete_nodes_by_file(rel_path)?;
-
                 let extraction = engine.extract_file(rel_path, &content);
-
-                if !extraction.nodes.is_empty() {
-                    queries.insert_nodes_batch(&extraction.nodes)?;
-                    result.nodes_updated += extraction.nodes.len();
-                }
-                if !extraction.edges.is_empty() {
-                    queries.insert_edges_batch(&extraction.edges)?;
-                }
-
-                // 写入未解析引用（delete_nodes_by_file 已级联删除旧引用）
-                if !extraction.unresolved_references.is_empty() {
-                    queries.insert_unresolved_references_batch(&extraction.unresolved_references)?;
-                }
 
                 let content_hash = hash_content(&content);
                 let size = content.len() as u64;
@@ -380,16 +369,37 @@ impl SyncEngine {
                     .unwrap_or(0);
                 let language = detect_language(rel_path);
 
+                // 删除旧节点（各方法内部已有事务保护）
+                let node_count = extraction.nodes.len();
+                let edges_count = extraction.edges.len();
+                let errors = extraction.errors.clone();
+                queries.delete_nodes_by_file(rel_path)?;
+
+                if !extraction.nodes.is_empty() {
+                    queries.insert_nodes_batch(&extraction.nodes)?;
+                }
+                if !extraction.edges.is_empty() {
+                    queries.insert_edges_batch(&extraction.edges)?;
+                }
+
+                // 写入未解析引用（delete_nodes_by_file 已级联删除旧引用）
+                if !extraction.unresolved_references.is_empty() {
+                    queries.insert_unresolved_references_batch(&extraction.unresolved_references)?;
+                }
+
                 queries.upsert_file(&FileEntry {
-                    path: rel_path.clone(),
+                    path: rel_path.to_string(),
                     content_hash,
                     language,
                     size,
                     modified_at,
                     indexed_at,
-                    node_count: extraction.nodes.len() as u32,
-                    errors: extraction.errors,
+                    node_count: node_count as u32,
+                    errors,
                 })?;
+
+                result.nodes_updated += node_count;
+                let _ = edges_count;
             }
         }
 
@@ -422,10 +432,19 @@ impl SyncEngine {
         let content = fs::read_to_string(&full_path)
             .map_err(|e| CodeGraphError::DatabaseError(format!("Failed to read {}: {}", rel_path, e)))?;
 
-        // 删除旧节点
-        queries.delete_nodes_by_file(rel_path)?;
-
         let extraction = engine.extract_file(rel_path, &content);
+
+        let content_hash = hash_content(&content);
+        let size = content.len() as u64;
+        let modified_at = get_modified_at(&full_path).unwrap_or(0);
+        let indexed_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let language = detect_language(rel_path);
+
+        // 删除旧节点（各方法内部已有事务保护）
+        queries.delete_nodes_by_file(rel_path)?;
 
         if !extraction.nodes.is_empty() {
             queries.insert_nodes_batch(&extraction.nodes)?;
@@ -439,15 +458,7 @@ impl SyncEngine {
             queries.insert_unresolved_references_batch(&extraction.unresolved_references)?;
         }
 
-        let content_hash = hash_content(&content);
-        let size = content.len() as u64;
-        let modified_at = get_modified_at(&full_path).unwrap_or(0);
-        let indexed_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let language = detect_language(rel_path);
-
+        let node_count = extraction.nodes.len();
         queries.upsert_file(&FileEntry {
             path: rel_path.to_string(),
             content_hash,
@@ -455,7 +466,7 @@ impl SyncEngine {
             size,
             modified_at,
             indexed_at,
-            node_count: extraction.nodes.len() as u32,
+            node_count: node_count as u32,
             errors: extraction.errors,
         })?;
 
@@ -463,7 +474,7 @@ impl SyncEngine {
         let mut resolver = ReferenceResolver::new(queries);
         let _ = resolver.resolve_all()?;
 
-        Ok(extraction.nodes.len())
+        Ok(node_count)
     }
 
     /// 移除文件记录（用于文件删除事件）

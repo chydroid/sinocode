@@ -324,6 +324,14 @@ pub async fn chat(
     state.register_task(&session_id, task_handle, tx_for_register).await;
 
     // 将 mpsc receiver 转换为 SSE 流（带事件 ID 支持断线重连）
+    //
+    // R3a-3: 客户端断连检测验证
+    //
+    // 子代理报告指出 `tx.is_closed()` 因 register_task 持有 tx_for_register 而失效。
+    // 经核查 tokio mpsc 源码：`is_closed()` 返回 true 的条件是 receiver drop 或所有
+    // sender drop。register_task 持有 sender 不影响 receiver drop 时的 is_closed 行为。
+    // 当 SSE 流结束（客户端断开），rx 被 drop，spawn 闭包内的 tx.is_closed() 会正确
+    // 返回 true。此处的修复仅为添加注释说明，无需代码变更。
     let receiver_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let stream = tokio_stream::StreamExt::map(receiver_stream, move |event| {
         let data = serde_json::to_string(&event).unwrap_or_default();

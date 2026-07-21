@@ -141,6 +141,9 @@ pub async fn delete_session(
         .await
         .map_err(|_| ApiError::session_not_found(&id))?;
 
+    // R3b-2: 清理 session_save_locks 条目，防止内存泄漏
+    state.remove_save_lock(&id).await;
+
     tracing::info!("删除会话: {}", id);
 
     Ok(Json(serde_json::json!({

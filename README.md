@@ -6,9 +6,9 @@
 
 ## 项目状态
 
-🟡 **Alpha** | 版本 `0.1.74`
+🟡 **Alpha** | 版本 `0.1.75`
 
-核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。v0.1.73 完成剩余架构级改造（3 项 Medium）：CircuitBreaker 状态持久化、工具取消信号传递、配置热加载 ConfigWatcher。v0.1.74 针对 v0.1.73 三项改造进行深度完整性提升（G1-G9 共 9 项）：（1）**G1-G3 取消信号完整性**——补全 step_infer 推理过程、MCP 协议 `notifications/cancelled`、批量长任务（git_push/docker_run/archive 等）的取消监听；（2）**G4-G6 配置热加载闭环**——修复 GUI ConfigWatcher 引用循环、同步 executor.permission_mode、新增前端 `config-reloaded` 事件桥接；（3）**G7 配置漂移**——`to_data()` 同步 `agent_loop.config()` 运行时变更。顺带修复 `boundary_null_char_in_filename` 安全加固（NUL 字节注入防护）。新增 4 个回归测试，全工作区 1726 个测试通过。详见 [CHANGELOG.md](CHANGELOG.md)。
+核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。v0.1.73 完成剩余架构级改造（3 项 Medium）：CircuitBreaker 状态持久化、工具取消信号传递、配置热加载 ConfigWatcher。v0.1.74 针对 v0.1.73 三项改造进行深度完整性提升（G1-G9 共 9 项）。v0.1.75 进行二次全面代码审计，修复 13 项 High 级缺陷，覆盖并发安全（write_locks 内存泄漏、mutex poisoning 级联 panic）、状态一致性（force_compact_context summary/system_msgs 顺序颠倒、SubagentManager 硬编码 agent_type）、参数注入（execute_git_push remote、execute_symlink target_path）、阻塞式资源回收（StdioMcpClient::drop 阻塞 async executor）、React 时序反模式（acceptDiff 先 setTabs 后读 ref）等场景。新增 codegraph 5 处多操作写入事务包裹、agent_running RAII 守卫、apply_replacements 按行号精准替换。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 主要特性
 

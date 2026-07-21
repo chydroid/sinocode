@@ -255,6 +255,14 @@ mod tests {
     use std::fs;
     use std::io::Write;
 
+    /// L2: 全局环境变量串行化锁
+    ///
+    /// `test_config_watcher_preserves_env_overrides` 设置 `CNCODER_MODEL` 环境变量，
+    /// 在并行测试模式下会污染其他同时运行的测试（如 `test_config_watcher_detects_file_change`
+    /// 依赖 default_model 默认值）。使用全局 Mutex 强制所有测试串行执行，避免环境变量竞争。
+    /// 比 `serial_test` crate 更轻量，无需添加依赖。
+    static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// 辅助：写入配置文件
     ///
     /// 使用 CnCoderConfig::default() 序列化为完整 TOML，避免遗漏必需字段。
@@ -510,7 +518,11 @@ mod tests {
     /// 文件值覆盖，env 覆盖丢失；修复后：reload 后仍应用 env 覆盖，
     /// default_model 保持 env 值，同时 default_provider 反映文件变更。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_config_watcher_preserves_env_overrides() {
+        // L2: 持有全局锁，防止环境变量污染并行运行的其他测试
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         let temp_dir = tempfile::tempdir().unwrap();
         let config_path = temp_dir.path().join("config.toml");
 

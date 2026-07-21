@@ -909,14 +909,24 @@ impl Drop for StdioMcpClient {
         if let Some(mut child) = self.child.take() {
             // 终止整棵进程树，防止只 kill 直接子进程而留下孙子进程
             child.terminate_tree();
-            // 尝试等待子进程退出，避免僵尸进程（最多等待 100ms）
-            for _ in 0..10 {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-                    Err(_) => break,
+            // R3b-9: 在独立线程中等待子进程退出，避免阻塞 drop 调用线程。
+            // drop 可能在 async executor 线程上执行，原实现最多阻塞 100ms
+            // 会导致 tokio 运行时延迟尖峰。改为 spawn 独立线程带超时等待，
+            // 既避免僵尸进程又不阻塞 executor。
+            std::thread::spawn(move || {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(500);
+                while std::time::Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return,
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                        Err(_) => return,
+                    }
                 }
-            }
+                // 超时后最后尝试强制 kill + 非阻塞回收
+                let _ = child.start_kill();
+                let _ = child.try_wait();
+            });
         }
     }
 }

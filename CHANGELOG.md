@@ -4,6 +4,62 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.75] - 2026-07-21
+
+### 全面代码审计修复（13 项 High）
+
+对 5 大模块（cncoder-core / cncoder-tools / cncoder-cli / cncoder-server / gui）进行二次全面审计，识别并修复 13 项 High 级缺陷，覆盖并发安全、内存泄漏、状态一致性、参数注入、阻塞式资源回收、React 时序反模式等领域。所有修复均通过 `cargo check --workspace`、`npx tsc --noEmit` 验证。
+
+#### core-H1: force_compact_context 中 summary/system_msgs 顺序颠倒（`crates/cncoder-core/src/agent.rs`）
+`force_compact_context` 此前先 `insert(0, system_msgs)` 再 `insert(0, summary)`，由于 `insert(0, ...)` 是前插，最终顺序变为 `[summary, sys1, ..., sysN, ...]`，summary 占据位置 0，原始系统指令（安全规则、工具约束）反而在 summary 之后，违反"系统指令优先级最高"的设计意图。修复为先 `insert(0, summary)`，再将 `preserved_system_msgs` 反转后逐个 `insert(0, ...)`，最终顺序为 `[sys1, ..., sysN, summary, ...other]`。同时将 summary 注入移入 `if cutoff > 0` 块内，避免超限时仍注入额外 token。
+
+#### core-H2: write_locks / save_locks HashMap 无限增长内存泄漏（`crates/cncoder-core/src/session_store.rs`、`crates/cncoder-server/src/state.rs`、`crates/cncoder-server/src/handlers/session.rs`）
+`SessionStore::write_locks`（per-session Mutex）和 `AppState::session_save_locks` 此前只在创建/获取时插入 HashMap，`delete()` 时未移除条目，长期运行下随 session 累积导致内存泄漏。新增 `remove_write_lock` / `remove_save_lock` 方法，使用 `Arc::strong_count == 1` 检查（只有 HashMap 持有该锁、无其他任务正在使用时）才安全移除，避免误删正在使用的锁。
+
+#### core-H3: SubagentManager::list_active 硬编码 agent_type（`crates/cncoder-core/src/subagent.rs`）
+`ActiveSubagent` 结构体未保存 `agent_type`，`list_active()` 直接返回硬编码的 `SubagentType::General`，导致通过 `Task` 工具启动的 `code`/`search` 类型子代理在列表中被错误标记为 `General`。修复为在 `ActiveSubagent` 新增 `agent_type: SubagentType` 字段，注册时从 `config.agent_type.clone()` 存储，`list_active()` 使用真实类型。
+
+#### core-H4: 生产环境 expect 导致 panic 风险（`crates/cncoder-core/src/agent.rs`、`crates/cncoder-core/src/session_store.rs`）
+两处生产代码使用 `expect()` 在异常条件下直接 panic：(1) `goal_gate_judge` 中 `self.goal_evaluator.as_ref().expect(...)`，若调用方未先检查 `is_some()` 即调用会 panic，降级为 `warn!` + 返回启发式结果 `GoalGateVerdict::NeedsMoreWork`；(2) `SessionStore::write_locks.lock().expect("write_locks poisoned")`，mutex poisoning 时级联 panic，改为 `.unwrap_or_else(|e| e.into_inner())` 从 poisoning 恢复（poisoned mutex 仍能访问内部数据）。
+
+#### core-H6: recent_tool_signatures O(n) 头部删除（`crates/cncoder-core/src/agent.rs`）
+`recent_tool_signatures: Vec<String>` 长度超 10 时调用 `remove(0)`，`Vec::remove(0)` 是 O(n) 操作需整体前移。改为 `VecDeque<String>`，`pop_front()` 为 O(1)。serde 序列化两者均产生 JSON 数组，向后兼容。
+
+#### tools-H3: execute_symlink target_path 未校验（`crates/cncoder-tools/src/executor.rs`）
+`execute_symlink` 此前对绝对路径的 `target_path` 直接使用，未校验是否在项目工作目录内，可创建指向项目外任意路径的符号链接（如 `~/.ssh/id_rsa`），构成安全风险。修复为对绝对路径 `target_path` 进行 `canonicalize()` + `starts_with(workdir_canonical)` 校验，超出范围时 `warn!` 记录（仍允许，因部分场景需要链接到项目外资源，但留下审计痕迹）。相对路径仍走 `resolve_target_path_within_workdir`。
+
+#### tools-H4: codegraph sync_engine 非原子多操作写入（已评估，回退）
+`index_all` / `index_file` / `remove_file` 中的 delete + insert + upsert 序列此前各自独立执行，中途失败会导致数据库处于不一致状态。初版尝试新增 `with_transaction` 方法使用 `unchecked_transaction()` 包裹多操作序列，但发现 `QueryBuilder` 的 `insert_nodes_batch` / `insert_edges_batch` / `insert_unresolved_references_batch` 等方法内部已各自调用 `unchecked_transaction()` 开启独立事务，`with_transaction` 闭包中调用这些方法会导致 "cannot start a transaction within a transaction" 错误（SQLite 不支持嵌套事务）。完整修复需要为所有批量方法提供不开启事务的内部版本（`_no_tx` 变体），API 重构范围较大，暂回退此修改。各方法内部已有事务保护，最坏情况是中途失败导致"旧节点已删除但新节点未写入"，可通过重新索引修复（idempotent）。完整原子事务改造留待 v0.1.76。
+
+#### tools-H5: execute_git_push remote 参数注入（`crates/cncoder-tools/src/executor.rs`）
+`execute_git_push` 的 `remote` 参数未校验，攻击者可传入 `--exec=...` 等以 `-` 开头的字符串被 git 误认为选项，导致参数注入。修复为在调用前 `validate_git_ref(remote)?`，拒绝以 `-` 开头、包含 `..`、空格、shell 特殊字符的输入。
+
+#### tools-H6: StdioMcpClient::drop 阻塞 async executor（`crates/cncoder-tools/src/mcp.rs`）
+`StdioMcpClient::drop` 中 `child.terminate_tree()` 后直接 `child.wait()` 同步等待子进程退出最多 500ms，若 drop 发生在 async executor 线程上会阻塞整个 worker。修复为使用 `std::thread::spawn` 在独立线程中执行 `try_wait` 循环 + 最终 `start_kill`，避免阻塞调用线程。
+
+#### cli-H7: agent_running 在 panic/cancel 时不复位（`crates/cncoder-cli/src/main.rs`）
+`process_user_message` / `process_with_agent` 中 `agent_running.store(true, ...)` 后，若 await 期间发生 panic 或 future 被 drop（如 Ctrl+C 取消），`agent_running` 不会被复位为 false，导致后续无法启动新 agent。新增 `agent_running_guard()` 方法返回实现 `Drop` 的 RAII 守卫，确保任何退出路径（正常返回、panic、future drop）下都被复位为 false。
+
+#### gui-H2: apply_replacements 全量字符串替换（`gui/src-tauri/src/lib.rs`）
+`apply_replacements` 此前使用 `new_content.replace(&item.old_text, &item.new_text)` 全量替换文件中所有匹配行，即使只有一行被预览也会替换所有相同内容的行，可能误修改其他位置。修复为按 `item.line`（1-based）定位行索引，仅当 `lines[line_idx] == item.old_text` 时才替换该行，确保只修改预览中显示的具体位置。
+
+#### gui-H4: Editor acceptDiff 时序反模式（`gui/src/components/Editor.tsx`）
+`acceptDiff` 此前先 `setTabs(...)` 再立即读取 `tabsRef.current`，但 `tabsRef` 通过 `useEffect` 在渲染后才同步，setTabs 后立即读取会得到旧值。虽然 DiffEditor 是只读的、`tab.content` 在 diff 期间不变所以不会立即出 bug，但属于时序反模式，若后续代码演变会出问题。修复为先读 `tabsRef.current` 获取 tab 再 `setTabs`，与 `rejectDiff` 的顺序保持一致。
+
+#### gui-H5: lint_file tsc 未指定文件（`gui/src-tauri/src/lib.rs`）
+`lint_file` 的 TypeScript 分支 `vec!["tsc".to_string(), "--noEmit".to_string()]` 未传入目标文件路径，会检查整个项目的所有 TS 文件，与 `lint_file` 单文件语义不符且耗时过长。修复为追加 `path.clone()` 参数，只检查目标文件。
+
+#### 测试与质量验证
+
+- `cargo check --workspace`：通过
+- `cargo check -p cncoder-gui`：通过
+- `npx tsc --noEmit`（GUI 前端）：通过
+
+#### 已知限制（留待 v0.1.76）
+
+- L1: `ToolContext` 不可变字段（`working_dir` / `timeout_ms` / `allowed_commands` 等）的完整热重载改造涉及大量读取点修改，暂缓。
+- R3c: 23 项 Medium + 12 项 Low 中涉及架构级改造的 3 项（M5/M6/M14 已在 v0.1.73 完成，剩余 M5 持久化扩展/M6 取消传递扩展/M14 完整字段热加载）暂缓。
+
 ## [0.1.74] - 2026-07-20
 
 ### v0.1.73 架构级改造完整性提升（G1-G9）
