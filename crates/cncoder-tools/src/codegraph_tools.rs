@@ -1952,7 +1952,18 @@ struct VariableScope {
 ///
 /// 使用正则提取标识符，启发式判定输入/输出变量。
 fn analyze_variable_scope(all_lines: &[&str], start_idx: usize, end_idx: usize) -> VariableScope {
-    let ident_re = regex::Regex::new(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b").unwrap();
+    // P7.3e: 使用 OnceLock 缓存正则，避免每次调用都重新编译（性能问题）
+    // 正则模式为硬编码字面量，编译不会失败
+    static IDENT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ASSIGN_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let ident_re = IDENT_RE.get_or_init(|| regex::Regex::new(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b").unwrap());
+    let assign_re = ASSIGN_RE.get_or_init(|| {
+        // 范围内定义的变量（赋值语句左侧）
+        // 匹配模式：let/var/const/mut 变量名 = ... 或 变量名 = ... 或 变量名 := ...
+        regex::Regex::new(
+            r"(?:let\s+(?:mut\s+)?|var\s+|const\s+|mut\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*[:=]",
+        ).unwrap()
+    });
 
     // 提取范围内的代码
     let extracted_text: String = all_lines[start_idx..=end_idx].join("\n");
@@ -1970,12 +1981,6 @@ fn analyze_variable_scope(all_lines: &[&str], start_idx: usize, end_idx: usize) 
     } else {
         String::new()
     };
-
-    // 范围内定义的变量（赋值语句左侧）
-    // 匹配模式：let/var/const/mut 变量名 = ... 或 变量名 = ... 或 变量名 := ...
-    let assign_re = regex::Regex::new(
-        r"(?:let\s+(?:mut\s+)?|var\s+|const\s+|mut\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*[:=]",
-    ).unwrap();
 
     let mut defined_in_range: std::collections::HashSet<String> = std::collections::HashSet::new();
     for cap in assign_re.captures_iter(&extracted_text) {

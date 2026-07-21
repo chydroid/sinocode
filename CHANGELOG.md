@@ -4,6 +4,77 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.81] - 2026-07-22
+
+### 全项目深度审计修复 7 项 bug
+
+通过并行启动 4 个深度审计 agent（覆盖 core/models/tools/gui 四大模块），共发现并修复 7 项 bug，包含 3 项 High、2 项 Medium、2 项 Low 级问题。
+
+#### P7.3a: GUI formatter 子进程泄漏（High，资源泄漏）
+
+**问题**：`gui/src-tauri/src/lib.rs` 的 `format_code` 函数中，当 `stdin.write_all` 失败时，子进程未被显式 kill，导致子进程泄漏并占用端口/文件句柄。`child.wait()` 仅在 stdin 关闭后被调用，但 stdin 写入失败时不会自动关闭。
+
+**修复**：在 `write_all` 失败分支显式调用 `child.kill()` + `child.wait()` 回收子进程。
+
+**文件**：`gui/src-tauri/src/lib.rs`
+
+#### P7.3b: 配置加载后无验证（High，配置错误导致 Agent 失效）
+
+**问题**：`CnCoderConfig::from_default_with_api_keys` 加载配置后不验证关键字段范围。如果用户手动修改配置文件设置 `max_iterations=0` 或 `inference_timeout_secs=0`，Agent 会立即退出或即时超时，且无任何提示。
+
+**修复**：调用 `AgentLoopConfig::validate()` 验证 `max_iterations`、`inference_timeout_secs`、`agent_timeout_secs` 等关键字段范围，验证失败时回退到默认值并记录警告。
+
+**文件**：`crates/cncoder-core/src/config.rs`
+
+#### P7.3c: Session::set_messages 不同步 AgentLoop（High，状态不一致）
+
+**问题**：`Session::set_messages` 只更新 `self.messages`，未同步到 `self.agent_loop.messages`。`AgentLoop` 内部缓存的消息列表与 Session 不同步，调用 `agent_loop.run()` 时基于过时消息，导致 Agent 上下文断裂。
+
+**修复**：在 `set_messages` 中同步调用 `self.agent_loop.set_messages(messages.clone())`。
+
+**文件**：`crates/cncoder-core/src/session.rs`
+
+#### P7.3d: git_*/shell 工具未设置 kill_on_drop（Medium，进程泄漏）
+
+**问题**：`git_command`、`run_shell_command`、`command_no_window` 创建 `tokio::process::Command` 时未设置 `kill_on_drop(true)`。当 future 被提前 drop（如用户取消、超时）时，子进程不会被自动杀死，导致 git/PowerShell/shell 进程泄漏。
+
+**修复**：在三个 helper 函数中统一添加 `cmd.kill_on_drop(true)`。
+
+**文件**：`gui/src-tauri/src/lib.rs`、`crates/cncoder-tools/src/executor.rs`
+
+#### P7.3e: codegraph_tools 正则重复编译（Medium，性能）
+
+**问题**：`analyze_variable_scope` 每次调用都重新编译两个正则表达式（`IDENT_RE` 和 `ASSIGN_RE`），在大型文件上频繁调用时造成不必要的 CPU 开销。
+
+**修复**：使用 `std::sync::OnceLock` 缓存两个正则表达式，仅首次调用时编译。
+
+**文件**：`crates/cncoder-tools/src/codegraph_tools.rs`
+
+#### P7.3f: 多处 unreachable! 改为返回错误（Low，健壮性）
+
+**问题**：以下位置使用 `unreachable!()` 在意外输入时触发 panic，对未来扩展不友好：
+- `crates/cncoder-tools/src/executor.rs`：`notebook_edit` edit_mode 分支、`archive` create/extract format 分支
+- `crates/cncoder-core/src/scheduler.rs`：`parse_interval` unit 分支
+
+**修复**：统一改为返回 `Err(...)` 并给出友好的错误信息，便于未来扩展 unit/format 时优雅报错而非 panic。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`、`crates/cncoder-core/src/scheduler.rs`
+
+#### P7.3g: GUI event_consume 未包 catch_unwind（High，前端无响应）
+
+**问题**：`gui/src-tauri/src/lib.rs` 的 `run_agent` 中，`agent_run` 已用 `AssertUnwindSafe(...).catch_unwind()` 包裹防止 panic 传播，但 `event_consume` 没有。若 `event_consume` panic（如 emit 或序列化异常），panic 会通过 `tokio::join!` 传播，导致整个 spawn 任务 panic，JoinHandle 错误被静默丢弃，前端无响应。
+
+**修复**：`event_consume` 同样用 `catch_unwind` 包裹，并在 join 后检查结果，panic 时记录 error 日志。
+
+**文件**：`gui/src-tauri/src/lib.rs`
+
+### 验证
+
+- `cargo check --workspace`：0 错误 0 警告
+- `cargo test -p cncoder-core -p cncoder-models -p cncoder-tools --lib`：1286 测试通过（848+55+383），0 失败，1 忽略
+- `cargo clippy --workspace --all-targets`：0 警告
+- `npm run build`：成功
+
 ## [0.1.80] - 2026-07-21
 
 ### 借鉴 MiMo-Code 最新更新修复 5 项差距

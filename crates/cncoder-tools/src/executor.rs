@@ -41,6 +41,9 @@ fn command_no_window(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Co
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    // P7.3d: 设置 kill_on_drop，确保 future 被 drop（取消/超时）时子进程被杀死，
+    // 避免僵尸/孤儿进程。git_*、ripgrep 等短命令工具都通过此工厂创建。
+    cmd.kill_on_drop(true);
     cmd
 }
 
@@ -6672,7 +6675,13 @@ async fn execute_notebook_edit(
             }
             cells.insert(idx, new_cell);
         }
-        _ => unreachable!(),
+        // P7.3f: unreachable! 改为返回错误，避免未来扩展 edit_mode 时 panic
+        _ => {
+            return Err(ToolError::InvalidArguments {
+                tool: "notebook_edit".to_string(),
+                message: format!("无效的 edit_mode '{}'，仅支持 replace/insert_after/insert_before", edit_mode),
+            });
+        }
     }
 
     let total_cells = cells.len();
@@ -6913,7 +6922,8 @@ async fn execute_archive(
                         "tar_gz" => {
                             extract_tar(&archive_path, &dest, true).map_err(|e| e.to_string())
                         }
-                        _ => unreachable!(),
+                        // P7.3f: unreachable! 改为返回错误
+                        _ => Err(format!("未知的归档格式: {}（仅支持 zip/tar/tar_gz）", format)),
                     }
                 }
             });

@@ -1934,7 +1934,14 @@ async fn send_message(
         };
 
         // 并发运行 Agent 和事件消费，当外层任务被 abort 时两者同时被取消
-        tokio::join!(agent_run, event_consume);
+        // P7.3g: event_consume 同样用 catch_unwind 包裹，与 agent_run 对称。
+        // 若 event_consume panic（如 emit 或序列化异常），panic 会通过 join! 传播，
+        // 导致整个 spawn 任务 panic，JoinHandle 错误被静默丢弃，前端无响应。
+        let event_consume_safe = AssertUnwindSafe(event_consume).catch_unwind();
+        let (_agent_outcome, event_consume_outcome) = tokio::join!(agent_run, event_consume_safe);
+        if let Err(panic_payload) = event_consume_outcome {
+            tracing::error!("event_consume 发生 panic: {:?}", panic_payload);
+        }
 
         // 获取运行结果
         let result = result_rx.await.unwrap_or_else(|_| {
@@ -2975,9 +2982,13 @@ async fn format_file(
                 .map_err(|e| format!("启动 formatter 失败: {}", e))?;
             if let Some(mut stdin) = child.stdin.take() {
                 use std::io::Write;
-                stdin
-                    .write_all(content.as_bytes())
-                    .map_err(|e| format!("写入 stdin 失败: {}", e))?;
+                // P7.3a: write_all 失败时（如 formatter 崩溃导致 broken pipe）必须显式 kill 子进程，
+                // 否则 std::process::Child::drop 既不 kill 也不 wait，子进程变为僵尸/孤儿
+                if let Err(e) = stdin.write_all(content.as_bytes()) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("写入 stdin 失败: {}", e));
+                }
             }
             let output = child
                 .wait_with_output()
@@ -3997,6 +4008,8 @@ fn git_command() -> tokio::process::Command {
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    // P7.3d: 设置 kill_on_drop，避免前端取消/超时/窗口关闭时 git 子进程泄漏
+    cmd.kill_on_drop(true);
     cmd
 }
 
@@ -6188,6 +6201,8 @@ async fn build_terminal_command(
         {
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
+        // P7.3d: 设置 kill_on_drop，避免前端取消/超时时 shell 子进程泄漏
+        cmd.kill_on_drop(true);
         cmd.output().await
     }
 
@@ -6198,14 +6213,14 @@ async fn build_terminal_command(
             .unwrap_or_else(|_| "bash".to_string());
         let shell = if shell.is_empty() { "sh".to_string() } else { shell };
 
-        tokio::process::Command::new(&shell)
-            .arg("-c")
+        let mut cmd = tokio::process::Command::new(&shell);
+        cmd.arg("-c")
             .arg(command)
             .current_dir(work_dir)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .output()
-            .await
+            .kill_on_drop(true);
+        cmd.output().await
     }
 }
 

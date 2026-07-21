@@ -248,7 +248,8 @@ pub fn parse_interval(s: &str) -> Result<Duration, String> {
         "m" => num.checked_mul(60).ok_or_else(|| "间隔过大（溢出）".to_string())?,
         "h" => num.checked_mul(3600).ok_or_else(|| "间隔过大（溢出）".to_string())?,
         "d" => num.checked_mul(86400).ok_or_else(|| "间隔过大（溢出）".to_string())?,
-        _ => unreachable!(),
+        // P7.3f: unreachable! 改为返回错误，避免未来扩展 unit 时 panic
+        _ => return Err(format!("未知的间隔单位: {}（仅支持 s/m/h/d）", unit)),
     };
     Ok(Duration::from_secs(secs))
 }

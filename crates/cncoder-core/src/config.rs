@@ -369,6 +369,13 @@ impl CnCoderConfig {
             .map(|(k, v)| (k.to_lowercase(), v))
             .collect();
 
+        // P7.3b: 配置加载后验证关键参数范围，防止非法值（如 max_iterations=0）
+        // 导致 Agent 立即退出或即时超时。验证失败时回退到默认值并记录警告。
+        if let Err(e) = config.agent.validate() {
+            warn!("配置验证失败，回退到默认 agent 配置: {}", e);
+            config.agent = crate::agent::AgentLoopConfig::default();
+        }
+
         config
     }
 

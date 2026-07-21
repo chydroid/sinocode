@@ -319,7 +319,11 @@ impl Session {
     }
 
     /// 设置对话消息历史
+    ///
+    /// P7.3c: 同步消息到 AgentLoop，避免后续推理使用陈旧消息导致上下文不一致
+    /// 或 tool_calls 与 tool_results 不配对（API 400 错误）
     pub fn set_messages(&mut self, messages: Vec<ChatMessage>) {
+        self.agent_loop.set_messages(messages.clone());
         self.messages = messages;
         self.touch();
     }
