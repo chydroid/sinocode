@@ -3013,7 +3013,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     self.stop_reminder_injected = true;
                     continue;
                 }
-                final_message = content;
+                // P5.2 Bug1: 空 content + 空 tool_calls 时模型可能故障，
+                // 不应静默返回 success=true。为空时标记失败并给出提示。
+                if content.trim().is_empty() {
+                    warn!("模型返回空响应（content 和 tool_calls 均为空），标记为失败");
+                    final_message = "模型返回了空响应，未能完成任务。请重试或检查模型配置。".to_string();
+                    success = false;
+                } else {
+                    final_message = content;
+                }
                 break;
             }
 
@@ -3171,6 +3179,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     }
                 }
             }
+        }
+
+        // P5.2 Bug4: for 循环自然退出（max_iterations 耗尽）时 success 仍为 true，
+        // 调用方误以为任务成功。此时应标记失败并给出提示。
+        if final_message.is_empty() && success {
+            warn!(
+                "run_single 达到 max_iterations={} 上限仍未完成任务",
+                self.config.max_iterations
+            );
+            final_message = format!(
+                "已达到最大迭代次数 {} 上限，任务未完成。请缩小任务范围或增加 max_iterations 配置后重试。",
+                self.config.max_iterations
+            );
+            success = false;
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;

@@ -117,67 +117,31 @@ export default function Layout() {
     loadConfig();
   }, []);
 
-  // 定期健康检查（自适应间隔 + 页面可见性感知）
-  // P3.1: 修复健康检查刷屏与 token 浪费
-  // - 连接正常时间隔 5 分钟（300s），失败时缩短到 1 分钟（60s）加快恢复检测
-  // - 页面隐藏时暂停检查，可见时立即检查一次再恢复调度
-  // - 避免应用后台运行时持续消耗 API token
+  // 健康检查（仅在配置加载后检查一次）
+  // P5.1: 进一步简化 — 持续健康检查没必要：
+  // - 配置变更由 ConfigWatcher 自动重载并通知前端
+  // - API 临时故障会通过实际对话失败感知
+  // - 启动时检查一次确认配置正确即可
   useEffect(() => {
     if (!config?.default_provider) return;
 
-    const HEALTH_INTERVAL_OK_MS = 300_000; // 5 分钟
-    const HEALTH_INTERVAL_FAIL_MS = 60_000; // 1 分钟
-
-    let lastConnected = false;
-
+    let cancelled = false;
     const checkHealth = async () => {
       try {
         const result = await invoke<{ connected: boolean; error: string | null; provider: string | null; model: string | null }>("health_check");
-        if (!isMountedRef.current) return;
-        setIsConnected(result.connected);
-        setConnectionError(result.error);
-        lastConnected = result.connected;
-      } catch {
-        if (!isMountedRef.current) return;
-        setIsConnected(false);
-        setConnectionError("健康检查请求失败");
-        lastConnected = false;
-      }
-    };
-
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const scheduleNext = () => {
-      if (!isMountedRef.current) return;
-      // 页面隐藏时不调度下次检查，由 visibilitychange 恢复
-      if (document.hidden) return;
-      const delay = lastConnected ? HEALTH_INTERVAL_OK_MS : HEALTH_INTERVAL_FAIL_MS;
-      timer = setTimeout(async () => {
-        if (!isMountedRef.current) return;
-        await checkHealth();
-        scheduleNext();
-      }, delay);
-    };
-
-    // 页面可见性变化：可见时立即检查并恢复调度
-    const handleVisibilityChange = () => {
-      if (!document.hidden) {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
+        if (!cancelled && isMountedRef.current) {
+          setIsConnected(result.connected);
+          setConnectionError(result.error);
         }
-        checkHealth().then(() => {
-          if (isMountedRef.current) scheduleNext();
-        });
+      } catch {
+        if (!cancelled && isMountedRef.current) {
+          setIsConnected(false);
+          setConnectionError("健康检查请求失败");
+        }
       }
     };
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-
     checkHealth();
-    scheduleNext();
-    return () => {
-      if (timer) clearTimeout(timer);
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-    };
+    return () => { cancelled = true; };
   }, [config?.default_provider]);
 
   // 当前选中的模型（由 ChatPanel 模型选择器同步，用于左下角状态栏显示）

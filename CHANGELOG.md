@@ -4,6 +4,34 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.79] - 2026-07-21
+
+### 健康检查简化与 run_single 状态修复
+
+#### P5.1: 健康检查简化为仅启动时检查一次
+
+**问题**：v0.1.78 虽然将健康检查间隔延长到 5 分钟，但持续检查仍无必要——配置变更由 ConfigWatcher 自动重载，API 故障会通过实际对话失败感知。
+
+**修复**：移除所有定时器和 visibilitychange 监听，仅在配置加载后检查一次。
+
+**文件**：`gui/src/components/Layout.tsx`
+
+#### P5.2 Bug1: run_single 空响应静默成功（High）
+
+**问题**：`run_single` 中当模型返回空响应（`content` 空且 `tool_calls` 空）时，直接 `final_message = content`（空字符串）、`break`，最终返回 `success=true` 但 `message=""`。调用方误以为任务成功完成。
+
+**修复**：在 break 前检查 `content.trim().is_empty()`，为空时设置 `success=false` 并给出提示消息。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### P5.2 Bug4: run_single 达到 max_iterations 时 success 仍为 true（Medium）
+
+**问题**：`for i in 0..max_iterations` 循环因 `i` 达到上限自然退出时，`success` 保持初始值 `true`，`final_message` 为空。调用方收到 `success=true` 但任务实际未完成。
+
+**修复**：循环正常退出后检查 `final_message.is_empty() && success`，为真则设置 `success=false` 并提示达到迭代上限。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
 ## [0.1.78] - 2026-07-21
 
 ### 运行时功能测试修复
