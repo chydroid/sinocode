@@ -5842,6 +5842,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 如果有思考内容但无文本内容 → ThinkOnly
             // （扩展思考模式下，模型可能只返回思考内容而无文本输出）
             if self.last_inference_had_thinking {
+                // P6.2: GPT reasoning models 可能合法地以 reasoning 结束 step 而无 text part。
+                // 之前的分类总是返回 ThinkOnly，导致对 GPT 系列模型触发不必要重试（最多 3 次）。
+                // 参考 MiMo-Code 5a19a94：当模型匹配 gpt-* / o1 / o3 / o4 等 reasoning model
+                // 且 step 有 reasoning 但无 text 时，分类为 Final 而非 ThinkOnly。
+                if self.is_gpt_reasoning_model() {
+                    debug!("GPT reasoning model 以 reasoning 结束 step（无 text），分类为 Final");
+                    return StepClassification::Final;
+                }
                 return StepClassification::ThinkOnly;
             }
             return StepClassification::Invalid;
@@ -5854,6 +5862,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 6. 正常完成
         StepClassification::Final
+    }
+
+    /// 判断上次推理使用的模型是否是 GPT reasoning model
+    ///
+    /// GPT reasoning models（gpt-5*、o1*、o3*、o4*）可能合法地以 reasoning 结束 step
+    /// 而无单独的 text part。此方法用于 `classify_assistant_step` 区分 ThinkOnly 和 Final。
+    /// 参考 MiMo-Code 5a19a94。
+    fn is_gpt_reasoning_model(&self) -> bool {
+        let model = match &self.last_inference_model {
+            Some(m) => m,
+            None => return false,
+        };
+        let lower = model.to_lowercase();
+        // GPT-5 系列（gpt-5、gpt-5-mini、gpt-5.4 等）和 o 系列 reasoning models（o1/o3/o4）
+        // 注意：gpt-4 / gpt-3.5 不是 reasoning model，不做特殊处理
+        lower.starts_with("gpt-5")
+            || lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
     }
 
     /// 工具名规范化（对标 MiMo-Code 的 ToolCompat.resolveName）

@@ -1541,10 +1541,12 @@ impl ModelProvider for AnthropicProvider {
         let mut messages = self.convert_messages(&request.messages);
 
         // 提取 system 消息
+        // P6.5: 同 chat()，直接从原始 ChatMessage 提取文本
         let system = {
-            let system_parts: Vec<String> = messages.iter()
-                .filter(|m| m["role"].as_str() == Some("system"))
-                .map(|m| m["content"].as_str().unwrap_or("").to_string())
+            let system_parts: Vec<String> = request.messages.iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_text())
+                .filter(|s| !s.is_empty())
                 .collect();
             system_parts.join("\n\n")
         };

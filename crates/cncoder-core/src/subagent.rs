@@ -1273,20 +1273,24 @@ impl SubagentManager {
                 if Self::is_file_modifying_tool(tool_name) {
                     if let Some(path) = Self::extract_path_from_args(args) {
                         let path_str = path.to_string_lossy();
-                        // 安全修复：移除字符串前缀匹配（path_str.starts_with），
-                        // 仅使用 PathBuf::starts_with 进行路径组件比较。
-                        // 字符串前缀匹配会将 "/src-secret" 误判为在 "/src" 目录内。
-                        // 另外对路径进行 canonicalize 以防止符号链接绕过。
+                        // P6.1: 修复沙箱路径转义漏洞（.. 逃逸）
+                        // 参考 MiMo-Code 54adaac 和本项目 executor.rs:2757 / permission.rs:380 的策略：
+                        // 1. 显式拒绝包含 `..` 组件的路径 — Path::starts_with 不规范化路径，
+                        //    `/worktree/.cncoder/../src/x.ts` 的前 3 个组件匹配 `.cncoder`，
+                        //    但实际落在 src/，可逃逸沙箱。
+                        // 2. canonicalize 在文件不存在时失败回退到未规范化路径，fallback 不安全。
+                        // 3. 模型生成的路径不应包含 `..`，与 executor.rs 和 permission.rs 保持一致。
+                        if path.components().any(|c| c == std::path::Component::ParentDir) {
+                            return Err(CoreError::ToolError(format!(
+                                "受限写入子代理拒绝包含 '..' 的路径（防止沙箱逃逸）: {}",
+                                path_str
+                            )));
+                        }
                         let canonical_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                         let in_allowed_dir = allowed_dirs.iter().any(|dir| {
                             let dir_path = std::path::PathBuf::from(dir);
                             let canonical_dir = std::fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone());
-                            // 优先使用 canonical 后的路径组件比较
-                            if canonical_path.starts_with(&canonical_dir) {
-                                return true;
-                            }
-                            // 回退到原始路径组件比较（文件可能尚未创建）
-                            path.starts_with(&dir_path)
+                            canonical_path.starts_with(&canonical_dir)
                         });
                         if !in_allowed_dir {
                             return Err(CoreError::ToolError(format!(

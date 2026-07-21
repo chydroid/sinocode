@@ -4,6 +4,62 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.80] - 2026-07-21
+
+### 借鉴 MiMo-Code 最新更新修复 5 项差距
+
+通过对比 MiMo-Code 项目的最新提交（54adaac、5a19a94、c69feeb、64a1285），发现并修复本项目的 5 项差距。
+
+#### P6.1: 沙箱路径转义漏洞（High，安全）
+
+**问题**：`SubagentManager::check_permission` 的 `RestrictedWrite` 分支用 `Path::starts_with` 做前缀匹配，但 `Path::starts_with` 不规范化路径。攻击者可用 `/worktree/.cncoder/../src/x.ts` 逃逸沙箱（前 3 个组件匹配 `.cncoder` 但实际落在 src/）。`canonicalize` 在文件不存在时失败回退到未规范化路径，fallback 不安全。
+
+**修复**：显式拒绝包含 `..` 组件的路径，与 `executor.rs:2757`、`permission.rs:380` 保持一致策略。移除不安全的 fallback。
+
+**参考**：MiMo-Code 54adaac
+
+**文件**：`crates/cncoder-core/src/subagent.rs`
+
+#### P6.2: GPT reasoning model step classification（Medium，功能）
+
+**问题**：`classify_assistant_step` 对"有思考内容但无文本内容"的步骤一律分类为 `ThinkOnly`，没有针对 GPT reasoning model 的特殊处理。GPT reasoning model 可能合法地以 reasoning 结束 step 而无 text part，当前会触发最多 3 次不必要重试。
+
+**修复**：添加 `is_gpt_reasoning_model()` 方法，当模型匹配 `gpt-5*`/`o1*`/`o3*`/`o4*` 且 `last_inference_had_thinking = true` 且 `content_trimmed.is_empty()` 时，分类为 `Final` 而非 `ThinkOnly`。
+
+**参考**：MiMo-Code 5a19a94
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### P6.3: content:null 反序列化为字面字符串 "null"（Medium，数据污染）
+
+**问题**：`MessageContent::Deserialize` 的兜底分支 `Text(value.to_string())` 在 `content: null` 时会将 `Value::Null.to_string()`（等于 `"null"`）作为文本内容，污染上下文。OpenAI 兼容 API 在 assistant 仅发起 tool_calls 时常见返回 `content: null`。
+
+**修复**：在兜底分支前添加 `value.is_null()` 检查，为 null 时返回空字符串。
+
+**参考**：MiMo-Code c69feeb 相关
+
+**文件**：`crates/cncoder-models/src/types.rs`
+
+#### P6.4: Deref 对 Blocks 变体返回空字符串（Medium，静默失效）
+
+**问题**：`MessageContent::Deref` 对 `Blocks` 变体返回空字符串。`dreaming.rs` 的模式检测用 `&msg.content`（通过 Deref），若 content 为 Blocks 变体，错误模式/工作流模式/决策模式检测全部静默失败。
+
+**修复**：`dreaming.rs` 改用 `msg.content.as_text()` 获取完整文本。
+
+**参考**：MiMo-Code c69feeb 相关
+
+**文件**：`crates/cncoder-core/src/dreaming.rs`
+
+#### P6.5: AnthropicProvider 对 Blocks 形式 system 消息丢失内容（Medium，数据丢失）
+
+**问题**：`AnthropicProvider::chat()` 和 `chat_stream()` 从转换后的 JSON Value 提取 system 消息文本时用 `as_str()`，若 system 消息是 `Blocks` 变体（序列化为 JSON 数组），`as_str()` 返回 None，`unwrap_or("")` 丢弃内容。
+
+**修复**：直接从原始 `ChatMessage` 提取 system 文本（用 `as_text()`），而非从转换后的 JSON Value 提取。
+
+**参考**：MiMo-Code c69feeb 相关
+
+**文件**：`crates/cncoder-models/src/provider.rs`
+
 ## [0.1.79] - 2026-07-21
 
 ### 健康检查简化与 run_single 状态修复

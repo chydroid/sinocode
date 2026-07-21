@@ -188,7 +188,13 @@ impl<'de> Deserialize<'de> for MessageContent {
             let blocks: Vec<ContentBlock> =
                 serde_json::from_value(value).map_err(serde::de::Error::custom)?;
             Ok(MessageContent::Blocks(blocks))
+        } else if value.is_null() {
+            // P6.3: content: null 在 OpenAI 兼容 API 中常见（assistant 仅发起 tool_calls 时）。
+            // 之前兜底分支 value.to_string() 会将 null 转为字面字符串 "null"，污染上下文。
+            // 改为空字符串，与 as_text() 对空内容的处理一致。
+            Ok(MessageContent::Text(String::new()))
         } else {
+            // 其他类型（object/number/bool）兜底为 JSON 字符串表示
             Ok(MessageContent::Text(value.to_string()))
         }
     }

@@ -141,7 +141,9 @@ impl DreamingEngine {
         let mut decision_patterns: Vec<String> = Vec::new();
 
         for msg in session_messages {
-            let content = &msg.content;
+            // P6.4: 用 as_text() 替代 Deref，避免 Blocks 变体静默返回空字符串
+            // 导致错误模式/工作流模式/决策模式检测全部静默失败
+            let content = msg.content.as_text();
 
             // 检测反复出现的错误
             if content.contains("error")
@@ -149,7 +151,7 @@ impl DreamingEngine {
                 || content.contains("失败")
                 || content.contains("错误")
             {
-                let key = extract_error_key(content);
+                let key = extract_error_key(&content);
                 *error_patterns.entry(key).or_default() += 1;
             }
 
