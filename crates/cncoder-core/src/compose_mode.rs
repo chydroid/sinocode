@@ -598,6 +598,7 @@ impl ComposeWorkflow {
         let mut current_title = String::new();
         let mut current_desc = Vec::new();
         let mut current_files = Vec::new();
+        let mut current_completed = false;
         let mut in_task = false;
 
         for line in md.lines() {
@@ -611,14 +612,14 @@ impl ComposeWorkflow {
                         title: current_title.clone(),
                         description: current_desc.join("\n").trim().to_string(),
                         related_files: current_files.clone(),
-                        completed: false,
+                        completed: current_completed,
                     });
                 }
 
                 // 解析新任务: "T1 [x] 标题" 或 "T1 [ ] 标题" 或 "T1 标题"
-                // 使用正则或手动解析：先取 id（第一个空格前），再跳过 checkbox
                 current_id.clear();
                 current_title.clear();
+                current_completed = false;
 
                 let mut rest = stripped;
                 // 提取 ID（第一个空格前的部分）
@@ -630,9 +631,13 @@ impl ComposeWorkflow {
                     rest = "";
                 }
 
-                // 跳过 checkbox "[x]" 或 "[ ]"
+                // R2.3b: 解析 checkbox "[x]"/"[X]" 为已完成，"[ ]" 为未完成
                 if rest.starts_with('[') {
                     if let Some(close) = rest.find(']') {
+                        let checkbox = &rest[..=close];
+                        if checkbox == "[x]" || checkbox == "[X]" {
+                            current_completed = true;
+                        }
                         rest = rest[close + 1..].trim_start();
                     }
                 }
@@ -662,7 +667,7 @@ impl ComposeWorkflow {
                 title: current_title,
                 description: current_desc.join("\n").trim().to_string(),
                 related_files: current_files,
-                completed: false,
+                completed: current_completed,
             });
         }
 

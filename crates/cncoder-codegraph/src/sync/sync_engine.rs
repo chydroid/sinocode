@@ -58,6 +58,7 @@ pub struct SyncResult {
     pub files_added: usize,
     pub files_modified: usize,
     pub files_removed: usize,
+    pub files_skipped: usize,
     pub nodes_updated: usize,
     pub changed_files: Vec<String>,
     pub duration_ms: u64,
@@ -319,7 +320,12 @@ impl SyncEngine {
             // 读取并计算哈希
             let content = match fs::read_to_string(&full_path) {
                 Ok(c) => c,
-                Err(_) => continue,
+                Err(e) => {
+                    // R2.3g: 记录跳过原因，便于排查索引缺失问题
+                    tracing::warn!("跳过文件 {}（读取失败）: {}", full_path.display(), e);
+                    result.files_skipped = result.files_skipped.saturating_add(1);
+                    continue;
+                }
             };
             let content_hash = hash_content(&content);
 
@@ -363,7 +369,12 @@ impl SyncEngine {
                 let full_path = self.project_root.join(rel_path);
                 let content = match fs::read_to_string(&full_path) {
                     Ok(c) => c,
-                    Err(_) => continue,
+                    Err(e) => {
+                        // R2.3g: 记录跳过原因
+                        tracing::warn!("跳过文件 {}（读取失败）: {}", full_path.display(), e);
+                        result.files_skipped = result.files_skipped.saturating_add(1);
+                        continue;
+                    }
                 };
 
                 let extraction = engine.extract_file(rel_path, &content);

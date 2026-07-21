@@ -40,6 +40,8 @@ pub enum TransactionState {
     RolledBack,
     /// 已超时或显式丢弃
     Abandoned,
+    /// 回滚失败（磁盘状态可能不一致，需人工介入）
+    Failed,
 }
 
 impl TransactionState {
@@ -49,6 +51,7 @@ impl TransactionState {
             TransactionState::Committed => "committed",
             TransactionState::RolledBack => "rolled_back",
             TransactionState::Abandoned => "abandoned",
+            TransactionState::Failed => "failed",
         }
     }
 }
@@ -200,11 +203,11 @@ impl EditTransactionManager {
     ///
     /// 调用 CheckpointManager.rewind() 恢复到事务开始前的文件状态。
     pub async fn rollback(&self, tx_id: &str) -> CoreResult<EditTransaction> {
-        // 先取出事务信息和检查点 ID
+        // 先取出事务信息和检查点 ID（不修改状态，等回滚成功后再改）
         let (checkpoint_id, _) = {
-            let mut txs = self.transactions.lock().await;
+            let txs = self.transactions.lock().await;
             let tx = txs
-                .get_mut(tx_id)
+                .get(tx_id)
                 .ok_or_else(|| CoreError::Internal(format!("事务不存在: {}", tx_id)))?;
             if tx.state != TransactionState::Active {
                 return Err(CoreError::Internal(format!(
@@ -212,17 +215,30 @@ impl EditTransactionManager {
                     tx.state.as_str()
                 )));
             }
-            tx.state = TransactionState::RolledBack;
-            tx.updated_at = Utc::now();
             (tx.checkpoint_id.clone(), tx.clone())
         };
 
         // 执行回滚（CheckpointManager 内部已做同步保护，无需外部锁）
+        // R1.3a: 若 rewind 失败，事务状态保持 Active，调用方可重试或 mark_failed
         if let Some(cp_id) = checkpoint_id {
-            self.checkpoint.rewind(&cp_id).await?;
+            if let Err(e) = self.checkpoint.rewind(&cp_id).await {
+                // 回滚失败：标记 Failed 而非 RolledBack，保持状态与磁盘一致
+                let mut txs = self.transactions.lock().await;
+                if let Some(tx) = txs.get_mut(tx_id) {
+                    tx.state = TransactionState::Failed;
+                    tx.failure_reason = Some(format!("rollback 失败: {}", e));
+                    tx.updated_at = Utc::now();
+                }
+                return Err(e);
+            }
         }
 
-        let txs = self.transactions.lock().await;
+        // 回滚成功后才标记为 RolledBack
+        let mut txs = self.transactions.lock().await;
+        if let Some(tx) = txs.get_mut(tx_id) {
+            tx.state = TransactionState::RolledBack;
+            tx.updated_at = Utc::now();
+        }
         Ok(txs.get(tx_id).cloned().unwrap())
     }
 

@@ -245,11 +245,14 @@ impl Default for ServerConfig {
 // =============================================================================
 
 fn default_provider() -> String {
-    "custom".to_string()
+    // R2.3e: 返回空字符串而非 "custom" 占位符
+    // 首次启动未配置时，ModelRouter 会检测到空字符串并返回友好的配置引导错误
+    String::new()
 }
 
 fn default_model() -> String {
-    "custom-model-name".to_string()
+    // R2.3e: 同上，返回空字符串而非 "custom-model-name"
+    String::new()
 }
 
 fn default_context_window() -> usize {

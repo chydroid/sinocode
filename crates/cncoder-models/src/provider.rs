@@ -43,6 +43,22 @@ fn token_u32(value: Option<&serde_json::Value>, key: &str) -> u32 {
     )
 }
 
+/// 将 Anthropic 的 stop_reason 映射到 OpenAI 统一 finish_reason 格式。
+///
+/// 下游 `agent.rs` 通过检查 `finish_reason == Some("length")` 触发自动续写、
+/// `Some("content_filter")` 触发错误处理、`Some("tool_calls")` 路由工具调用。
+/// 若不映射，Anthropic 返回的 `max_tokens`/`tool_use`/`end_turn` 会导致这些逻辑失效。
+fn map_anthropic_finish_reason(stop_reason: Option<&str>) -> String {
+    match stop_reason {
+        Some("end_turn") => "stop".to_string(),
+        Some("tool_use") => "tool_calls".to_string(),
+        Some("max_tokens") => "length".to_string(),
+        Some("stop_sequence") => "stop".to_string(),
+        Some(other) => other.to_string(),
+        None => "stop".to_string(),
+    }
+}
+
 // =============================================================================
 // 模型提供商类型
 // =============================================================================
@@ -665,8 +681,9 @@ async fn request_with_retry(
                     // 优先解析 Retry-After 头
                     let backoff_delay = parse_retry_after(response.headers())
                         .unwrap_or_else(|| {
+                            // R3.3f: 使用 saturating_pow 防止 attempt 过大时溢出
                             // 降级为指数退避：1s, 2s, 4s, 8s
-                            std::time::Duration::from_millis(1000 * 2u64.pow(attempt))
+                            std::time::Duration::from_millis(1000 * 2u64.saturating_pow(attempt))
                         });
                     // 上限 60 秒，防止服务器返回过大的值导致长时间阻塞
                     let delay = backoff_delay.min(std::time::Duration::from_secs(60));
@@ -698,7 +715,8 @@ async fn request_with_retry(
             }
             Err(e) => {
                 if attempt < max_retries {
-                    let delay = std::time::Duration::from_millis(500 * 2u64.pow(attempt));
+                    // R3.3f: 使用 saturating_pow 防止溢出
+                    let delay = std::time::Duration::from_millis(500 * 2u64.saturating_pow(attempt));
                     tracing::warn!(
                         "请求失败: {} (重试 {}/{}, 等待 {:?})",
                         e, attempt, max_retries, delay
@@ -1392,11 +1410,24 @@ impl ModelProvider for AnthropicProvider {
             }]);
         }
 
+        // R1.3f: 仅在 tools 非空时设置，避免发送 "tools": [] 导致 Anthropic 400 错误
         if let Some(ref tools) = request.tools {
-            body["tools"] = serde_json::json!(Self::convert_tools(tools));
+            if !tools.is_empty() {
+                body["tools"] = serde_json::json!(Self::convert_tools(tools));
+            }
         }
 
-        if let Some(temperature) = request.temperature {
+        // R1.3g: Anthropic 扩展思考启用时 temperature 必须为 1.0，否则 API 返回 400
+        let thinking_enabled = request
+            .extended_thinking
+            .as_ref()
+            .map(|c| c.enabled)
+            .unwrap_or(false);
+
+        if thinking_enabled {
+            // thinking 启用时强制 temperature=1.0（Anthropic API 要求）
+            body["temperature"] = serde_json::json!(1.0);
+        } else if let Some(temperature) = request.temperature {
             body["temperature"] = serde_json::json!(temperature);
         }
 
@@ -1500,10 +1531,11 @@ impl ModelProvider for AnthropicProvider {
             choices: vec![Choice {
                 index: 0,
                 message: assistant_message,
-                finish_reason: anthropic_response["stop_reason"]
-                    .as_str()
-                    .unwrap_or("stop")
-                    .to_string(),
+                // R1.3d: 将 Anthropic 的 stop_reason 映射到 OpenAI 统一格式
+                // 下游 agent.rs 检查 "length"/"content_filter"/"tool_calls" 触发续写或工具调用
+                finish_reason: map_anthropic_finish_reason(
+                    anthropic_response["stop_reason"].as_str(),
+                ),
             }],
             usage: Usage {
                 prompt_tokens: token_u32(Some(&usage), "input_tokens"),
@@ -1575,7 +1607,17 @@ impl ModelProvider for AnthropicProvider {
             }
         }
 
-        if let Some(temperature) = request.temperature {
+        // R3.3a: Anthropic 扩展思考启用时 temperature 必须为 1.0，否则 API 返回 400
+        // （与 chat() 方法保持一致，修复 R1.3g 回归）
+        let thinking_enabled = request
+            .extended_thinking
+            .as_ref()
+            .map(|c| c.enabled)
+            .unwrap_or(false);
+
+        if thinking_enabled {
+            body["temperature"] = serde_json::json!(1.0);
+        } else if let Some(temperature) = request.temperature {
             body["temperature"] = serde_json::json!(temperature);
         }
 
@@ -1776,10 +1818,10 @@ impl AnthropicSseStream {
                 }
             }
             "message_delta" => {
-                let stop_reason = parsed["delta"]["stop_reason"]
-                    .as_str()
-                    .unwrap_or("stop")
-                    .to_string();
+                // R1.3d: 流式响应同样映射 stop_reason 到 OpenAI 格式
+                let stop_reason = map_anthropic_finish_reason(
+                    parsed["delta"]["stop_reason"].as_str(),
+                );
 
                 // 从 message_delta 中提取 usage 信息
                 let usage = if parsed["usage"].is_object() {

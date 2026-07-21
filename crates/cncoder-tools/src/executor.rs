@@ -7881,7 +7881,8 @@ async fn execute_list_directory(
     }
 
     let mut entries = Vec::new();
-    list_directory_recursive(&full_path, recursive, &mut entries).await?;
+    // R3.3g: 传入初始深度 0，递归内部会限制最大深度防止符号链接环/过深目录导致栈溢出
+    list_directory_recursive(&full_path, recursive, 0, &mut entries).await?;
 
     let result = if entries.is_empty() {
         format!("目录 '{}' 为空", full_path.display())
@@ -7903,12 +7904,21 @@ async fn execute_list_directory(
 /// 递归列出目录内容的辅助函数
 ///
 /// 使用 Box::pin 处理递归 async fn，需要 Send 以支持 tokio::spawn
+/// R3.3g: 增加 depth 参数，限制最大递归深度防止符号链接环/过深目录导致栈溢出
 fn list_directory_recursive<'a>(
     dir: &'a Path,
     recursive: bool,
+    depth: usize,
     entries: &'a mut Vec<String>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult<()>> + Send + 'a>> {
     Box::pin(async move {
+        // R3.3g: 最大递归深度 32，防止符号链接环或恶意超深目录导致栈溢出
+        const MAX_DEPTH: usize = 32;
+        if depth >= MAX_DEPTH {
+            entries.push(format!("[SKIP] 已达最大递归深度 {}，跳过: {}", MAX_DEPTH, dir.display()));
+            return Ok(());
+        }
+
         let mut read_dir = tokio::fs::read_dir(dir).await.map_err(|e| {
             ToolError::ExecutionFailed {
                 tool: "list_directory".to_string(),
@@ -7933,7 +7943,7 @@ fn list_directory_recursive<'a>(
             if file_type.is_dir() {
                 entries.push(format!("[DIR]  {}", file_name));
                 if recursive {
-                    list_directory_recursive(&entry.path(), true, entries).await?;
+                    list_directory_recursive(&entry.path(), true, depth + 1, entries).await?;
                 }
             } else {
                 entries.push(format!("[FILE] {}", file_name));
@@ -8324,10 +8334,12 @@ async fn execute_git_log(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
+    // R3.3h: max(1) 防止 count=0 生成 "git log -0"（无意义命令）
     let count = args
         .get("count")
         .and_then(|v| v.as_u64())
-        .unwrap_or(10);
+        .unwrap_or(10)
+        .max(1);
 
     let mut cmd = command_no_window("git");
     cmd.args(["log", "--oneline"])
@@ -8377,6 +8389,9 @@ async fn execute_git_show(
         message: "缺少必需参数 revision".to_string(),
     })?;
 
+    // R1.3h: 校验 revision 防止参数注入（如 --exec=... 触发任意命令执行）
+    validate_git_ref(&revision)?;
+
     let output = command_no_window("git")
         .args(["show", revision])
         .current_dir(&context.working_dir)
@@ -8424,6 +8439,8 @@ async fn execute_git_branch(
                 tool: "git_branch".to_string(),
                 message: "create 操作需要参数 name".to_string(),
             })?;
+            // R1.3h: 校验分支名防止参数注入
+            validate_git_ref(&name)?;
             (vec!["branch".to_string(), name.to_string()], "创建分支")
         }
         "delete" => {
@@ -8431,6 +8448,8 @@ async fn execute_git_branch(
                 tool: "git_branch".to_string(),
                 message: "delete 操作需要参数 name".to_string(),
             })?;
+            // R1.3h: 校验分支名防止参数注入
+            validate_git_ref(&name)?;
             (vec!["branch".to_string(), "-d".to_string(), name.to_string()], "删除分支")
         }
         _ => {

@@ -2916,6 +2916,22 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     // 推理成功，重置连续超时计数
                     self.state.consecutive_timeouts = 0;
                     total_tokens += result.tokens_used;
+
+                    // R3.3e: 更新 self.state 的费用/Token 统计，
+                    // 使 cost_cap/token_cap 检查生效（此前仅更新局部变量，配额检查形同虚设）
+                    let usage = self.last_inference_usage.take();
+                    let model_name = self
+                        .last_inference_model
+                        .take()
+                        .unwrap_or_else(|| self.model_name().to_string());
+                    if let Some(ref u) = usage {
+                        self.state.total_input_tokens += u.prompt_tokens as u64;
+                        self.state.total_output_tokens += u.completion_tokens as u64;
+                        if let Some(cost) = estimate_cost(&model_name, u.prompt_tokens, u.completion_tokens) {
+                            self.state.total_cost_usd += cost;
+                        }
+                    }
+
                     (result.content, result.tool_calls)
                 }
                 Ok(Err(e)) => {
@@ -3231,12 +3247,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     for choice in chunk.choices {
                         if let Some(token) = choice.delta.content {
                             content.push_str(&token);
-                            // 流式输出到 stdout
-                            print!("{}", token);
-                            use std::io::Write;
-                            let _ = std::io::stdout().flush();
-                            // 只计算增量 token，而非累积长度
-                            total_tokens += token.len() as u64 / 4 + 1;
+                            // R1.3b: 不直接 print! 到 stdout（污染 GUI/TUI 渲染）
+                            // 调用方通过返回的 content 自行渲染
+                            // R1.3c: token 估算改为更准确的字符数估算（4 字符 ≈ 1 token）
+                            total_tokens += (token.chars().count() as u64 + 3) / 4;
                         }
                         if let Some(deltas) = choice.delta.tool_calls {
                             for delta in deltas {
@@ -3273,8 +3287,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
         }
 
-        // 流式结束后换行
-        println!();
+        // R1.3b: 流式结束后不再 println!（避免污染 stdout）
 
         // 如果流式过程中发生错误且内容不完整，传播错误以触发重试
         // 仅当几乎没有收到有效内容时才视为错误（避免因流末尾的小错误丢弃大量有效输出）

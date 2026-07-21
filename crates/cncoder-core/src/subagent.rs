@@ -1324,6 +1324,7 @@ impl SubagentManager {
 
     /// 判断工具是否为文件修改类工具
     fn is_file_modifying_tool(tool_name: &str) -> bool {
+        // R3.3c: 补充遗漏的工具名（append_file/append_content/write_bytes/mkdir/copy_file/rename_file/notebook_edit）
         matches!(
             tool_name,
             "write_file"
@@ -1336,6 +1337,14 @@ impl SubagentManager {
                 | "remove_content"
                 | "apply_diff"
                 | "apply_patch"
+                | "append_file"
+                | "append_content"
+                | "write_bytes"
+                | "mkdir"
+                | "mkdir_p"
+                | "copy_file"
+                | "rename_file"
+                | "notebook_edit"
         )
     }
 
@@ -1346,14 +1355,22 @@ impl SubagentManager {
 
     /// 从工具参数中提取文件路径
     fn extract_path_from_args(args: &serde_json::Value) -> Option<std::path::PathBuf> {
-        if let Some(path) = args.get("file_path").and_then(|v| v.as_str()) {
-            return Some(std::path::PathBuf::from(path));
-        }
-        if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-            return Some(std::path::PathBuf::from(path));
-        }
-        if let Some(path) = args.get("directory").and_then(|v| v.as_str()) {
-            return Some(std::path::PathBuf::from(path));
+        // R3.3b: 补充 source/destination/target_path/dest/new_path 等参数名，
+        // 防止 move_file/copy_file/rename_file 等工具绕过沙箱路径权限检查
+        for key in &[
+            "file_path",
+            "path",
+            "directory",
+            "source",
+            "destination",
+            "target_path",
+            "dest",
+            "new_path",
+            "target",
+        ] {
+            if let Some(path) = args.get(*key).and_then(|v| v.as_str()) {
+                return Some(std::path::PathBuf::from(path));
+            }
         }
         None
     }

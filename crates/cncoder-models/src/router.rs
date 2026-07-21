@@ -244,6 +244,13 @@ impl ModelRouter {
     /// # 返回
     /// - `(provider_name, model_name)`: 选中的提供商名称和模型名称
     pub fn route(&self, user_input: &str) -> ModelResult<(String, String)> {
+        // R2.3e: 首次启动未配置时，default_provider 为空，返回友好错误引导用户配置
+        if self.providers.is_empty() {
+            return Err(crate::error::ModelError::ApiError(
+                "尚未注册任何模型提供商，请先在设置中配置 API Key".to_string()
+            ));
+        }
+
         // 如果用户手动指定了模型，搜索支持该模型的提供商
         if let Some(ref user_model) = self.config.user_override {
             for (name, provider) in &self.providers {
@@ -287,14 +294,23 @@ impl ModelRouter {
             .as_ref()
             .ok_or_else(|| crate::error::ModelError::ApiError("没有注册任何模型提供商".to_string()))?;
 
+        // R1.3e: 回退时使用默认提供商的 default_model，而非 target_model
+        // 避免将不支持的模型名（如 gpt-5-mini）发给 DeepSeek 等其他提供商
+        let fallback_model = self
+            .providers
+            .get(provider_name)
+            .map(|p| p.config().default_model.clone())
+            .unwrap_or_else(|| target_model.clone());
+
         tracing::info!(
-            "模型路由(回退): 任务复杂度={:?}, 提供商={}, 模型={}",
+            "模型路由(回退): 任务复杂度={:?}, 提供商={}, 模型={}（原请求: {}）",
             complexity,
             provider_name,
+            fallback_model,
             target_model
         );
 
-        Ok((provider_name.clone(), target_model.clone()))
+        Ok((provider_name.clone(), fallback_model))
     }
 
     /// 获取指定提供商的引用

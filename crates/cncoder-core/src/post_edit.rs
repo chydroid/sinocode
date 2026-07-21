@@ -267,7 +267,10 @@ pub async fn format_code(working_dir: &Path) -> PostEditResult {
         ProjectType::Python => ("ruff", vec!["format".to_string(), ".".to_string()]),
         ProjectType::JavaScript => ("npx", vec!["prettier".to_string(), "--write".to_string(), ".".to_string()]),
         ProjectType::Go => ("gofmt", vec!["-w".to_string(), ".".to_string()]),
-        ProjectType::Unknown => return PostEditResult::lint_passed(),
+        // R2.3c: 未知项目类型应跳过格式化，不应误报为 "lint passed"
+        ProjectType::Unknown => return PostEditResult::lint_skipped(
+            "未知项目类型，跳过格式化".to_string()
+        ),
     };
 
     match run_command(program, &args, working_dir, Duration::from_secs(30)).await {
@@ -281,7 +284,8 @@ pub async fn format_code(working_dir: &Path) -> PostEditResult {
         }
         Err(e) => {
             debug!("格式化命令不可用: {}", e);
-            PostEditResult::lint_passed()
+            // R2.3c: formatter 不可用时应跳过，而非误报为 "lint passed"
+            PostEditResult::lint_skipped(format!("格式化命令不可用: {}", e))
         }
     }
 }

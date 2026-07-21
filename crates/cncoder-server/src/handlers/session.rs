@@ -59,7 +59,11 @@ pub async fn create_session(
     let dir = home.join(".cncoder").join("sessions");
     tokio::fs::create_dir_all(&dir).await?;
     let file_path = dir.join(format!("{}.json", session_id));
-    tokio::fs::write(&file_path, json).await?;
+    // R2.3h: 使用 temp file + rename 实现原子写入
+    // 防止进程在写入过程中崩溃导致 session 文件损坏为半截 JSON
+    let temp_path = dir.join(format!("{}.json.tmp", session_id));
+    tokio::fs::write(&temp_path, &json).await?;
+    tokio::fs::rename(&temp_path, &file_path).await?;
 
     tracing::info!("创建会话: {}", session_id);
 

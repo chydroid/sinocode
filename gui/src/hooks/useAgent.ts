@@ -97,10 +97,12 @@ export function useAgent() {
 
   // 记录上次发送时间，用于超时重置检测
   const lastSendTimeRef = useRef<number>(0);
-  // isRunning 超时阈值（毫秒）：超过此时间未收到 done/error 事件，自动重置状态
-  const RUNNING_TIMEOUT_MS = 120_000; // 120 秒
-  // 首事件超时：invoke 成功后如果 15 秒内未收到任何事件，说明后端可能异常
-  const NO_EVENT_TIMEOUT_MS = 15_000; // 15 秒
+  // R1.3i: isRunning 超时阈值对齐后端 agent_timeout_secs（默认 1800s = 30 分钟）
+  // 前端 120s 远小于后端，导致复杂长任务被静默中断
+  const RUNNING_TIMEOUT_MS = 1_900_000; // 1900 秒（略大于后端 1800 秒，留出收尾时间）
+  // 首事件超时：invoke 成功后如果 30 秒内未收到任何事件，说明后端可能异常
+  // R1.3i: 从 15 秒延长到 30 秒，慢模型/冷启动场景首 token 可能 >15s
+  const NO_EVENT_TIMEOUT_MS = 30_000; // 30 秒
   const firstEventReceivedRef = useRef<boolean>(false);
   const noEventTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 

@@ -1432,9 +1432,20 @@ impl ContextManager {
         self.builder.budget.used = 0;
         for msg in messages {
             let text = msg.content.as_text();
-            let tokens = TokenCounter::count_tokens(&text);
+            let mut tokens = TokenCounter::count_tokens(&text);
             // 每条消息额外计入角色标记和分隔符的开销（约 4 token）
-            self.builder.budget.used += tokens + 4;
+            tokens += 4;
+            // R2.3d: 累加 assistant 消息的 tool_calls 参数 token
+            // 会话恢复后若不计算 tool_calls，会严重低估 token 使用量，
+            // 导致 needs_compaction() 返回 false，下一轮推理超出上下文窗口
+            if let Some(ref tool_calls) = msg.tool_calls {
+                for tc in tool_calls {
+                    tokens += TokenCounter::count_tokens(&tc.function.name);
+                    tokens += TokenCounter::count_tokens(&tc.function.arguments);
+                    tokens += 8; // JSON 结构开销（id/type/function 字段名）
+                }
+            }
+            self.builder.budget.used += tokens;
         }
         tracing::debug!(
             "从 {} 条消息重建 token 使用量: {} tokens",

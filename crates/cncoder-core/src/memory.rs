@@ -115,14 +115,16 @@ impl MemoryManager {
     ///
     /// 从 CNCODER.md 文件加载记忆内容。如果文件不存在，返回空记忆。
     pub async fn load(&self) -> CoreResult<MemoryContent> {
-        if !self.memory_file.exists() {
-            debug!("记忆文件不存在: {:?}", self.memory_file);
-            return Ok(MemoryContent::default());
-        }
-
-        let markdown = tokio::fs::read_to_string(&self.memory_file)
-            .await
-            .map_err(CoreError::IoError)?;
+        // R2.3a: 移除 exists() 预检查避免 TOCTOU 竞态
+        // 直接尝试读取，NotFound 时返回默认值
+        let markdown = match tokio::fs::read_to_string(&self.memory_file).await {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                debug!("记忆文件不存在: {:?}", self.memory_file);
+                return Ok(MemoryContent::default());
+            }
+            Err(e) => return Err(CoreError::IoError(e)),
+        };
 
         let content = Self::from_markdown(&markdown);
 

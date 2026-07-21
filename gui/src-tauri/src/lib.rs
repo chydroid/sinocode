@@ -4390,7 +4390,8 @@ async fn git_log(
     max_count: Option<usize>,
 ) -> Result<Vec<GitLogEntry>, String> {
     let project_root = get_project_root(&state).await;
-    let count = max_count.unwrap_or(50).to_string();
+    // R1.3j: max(1) 防止 max_count=0 生成 "git log -0" 导致 git 报错
+    let count = max_count.unwrap_or(50).max(1).to_string();
     let output = git_command()
         .args(["log", &format!("-{}", count), "--pretty=format:%H|%an|%ad|%s", "--date=short"])
         .current_dir(&project_root)

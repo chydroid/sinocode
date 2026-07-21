@@ -462,7 +462,9 @@ impl HookManager {
                     let project_root = self.project_root.clone();
                     let timeout_secs = hook.timeout.unwrap_or(30);
                     let hook_name = hook.name.clone();
-                    tokio::spawn(async move {
+                    // R2.3f: 用 spawn + 单独监控 task 检测 panic
+                    // tokio::JoinHandle await 返回 Err(JoinError) 表示 panic
+                    let handle: tokio::task::JoinHandle<()> = tokio::spawn(async move {
                         let temp_manager = HookManager {
                             hooks: Vec::new(),
                             settings_path: None,
@@ -475,6 +477,16 @@ impl HookManager {
                         {
                             Ok(_) => tracing::debug!("async hook '{}' 执行完成", hook_name),
                             Err(e) => tracing::warn!("async hook '{}' 执行失败: {}", hook_name, e),
+                        }
+                    });
+                    // spawn 一个监控 task 来 await JoinHandle，检测 panic
+                    tokio::spawn(async move {
+                        if let Err(join_err) = handle.await {
+                            if join_err.is_panic() {
+                                tracing::error!("async hook 任务 panic（已恢复）: {}", join_err);
+                            } else {
+                                tracing::warn!("async hook 任务被取消: {}", join_err);
+                            }
                         }
                     });
                     continue;

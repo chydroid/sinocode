@@ -4,6 +4,102 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.82] - 2026-07-22
+
+### 三轮深度审计修复 18 项 bug（第一轮 10 项 + 第二轮 8 项 + 第三轮 8 项）
+
+在前一轮 7 项修复（v0.1.81）基础上，继续进行三轮完整的"审计→记录→修复"循环，覆盖 core/models/tools/gui/cli/sandbox/plugins/codegraph/server 全部模块及集成场景，共发现并修复 26 项 bug（含回归修复）。
+
+#### R3.3a: Anthropic chat_stream 缺失 thinking temperature 修复（High，回归 bug）
+
+**问题**：R1.3g 修复了 `chat()` 中 Anthropic 扩展思考启用时 temperature 必须为 1.0 的限制，但遗漏了 `chat_stream()` 方法。流式推理 + 扩展思考时仍直接使用 `request.temperature`，导致 Anthropic API 返回 400 错误。
+
+**修复**：在 `chat_stream()` 中复制 `chat()` 的 thinking temperature 逻辑，thinking 启用时强制 temperature=1.0。
+
+**文件**：`crates/cncoder-models/src/provider.rs`
+
+#### R3.3b: extract_path_from_args 遗漏 source/destination 参数（High，安全漏洞）
+
+**问题**：`extract_path_from_args` 仅检查 `file_path`/`path`/`directory` 三个参数名，遗漏了 `source`/`destination`/`target_path`/`dest`/`new_path`/`target`。`move_file`/`copy_file`/`rename_file` 等工具使用这些参数名传递路径，导致沙箱权限检查被绕过。
+
+**修复**：遍历所有可能的路径参数名，确保所有文件操作工具的路径均经过沙箱权限检查。
+
+**文件**：`crates/cncoder-core/src/subagent.rs`
+
+#### R3.3c: is_file_modifying_tool 遗漏多个工具名（Medium，权限绕过）
+
+**问题**：`is_file_modifying_tool` 遗漏了 `append_file`/`append_content`/`write_bytes`/`mkdir`/`mkdir_p`/`copy_file`/`rename_file`/`notebook_edit` 等工具名，这些工具在只读子代理中应被阻止但未被识别为文件修改工具。
+
+**修复**：补充所有遗漏的工具名到匹配列表。
+
+**文件**：`crates/cncoder-core/src/subagent.rs`
+
+#### R3.3d: scaffold project_name 路径安全校验缺失（Medium，目录穿越）
+
+**问题**：`create_scaffold` 未校验 `project_name`，恶意项目名（如 `../../etc` 或 `foo/bar`）可导致目录穿越，在目标目录外创建文件。
+
+**修复**：新增 `TemplateVars::validate_project_name()` 方法，校验项目名不含路径分隔符、`..`、控制字符及 Windows 保留名，在 `create_scaffold` 入口处调用。
+
+**文件**：`crates/cncoder-core/src/scaffold.rs`
+
+#### R3.3e: run_single 费用/Token 状态不更新（High，配额检查失效）
+
+**问题**：`run_single` 推理成功后仅更新局部变量 `total_tokens`，未更新 `self.state.total_input_tokens`/`total_output_tokens`/`total_cost_usd`。导致 `cost_cap`/`token_cap` 配额检查始终看到 0，形同虚设。
+
+**修复**：推理成功后读取 `self.last_inference_usage` 并更新 `self.state` 的费用和 Token 统计，与 `run` 方法保持一致。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### R3.3f: 指数退避 pow 溢出风险（Medium，潜在 panic）
+
+**问题**：`request_with_retry` 中使用 `2u64.pow(attempt)` 计算退避延迟，当 `attempt` 过大时（如 max_retries 被调高）会溢出，debug 模式 panic、release 模式 wrap。
+
+**修复**：改用 `2u64.saturating_pow(attempt)` 防止溢出。
+
+**文件**：`crates/cncoder-models/src/provider.rs`
+
+#### R3.3g: 递归列目录无深度限制（Medium，栈溢出）
+
+**问题**：`list_directory_recursive` 无最大深度限制，遇到符号链接环或超深目录时会导致栈溢出。
+
+**修复**：增加 `depth` 参数，最大递归深度 32，超限时记录跳过信息而非继续递归。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R3.3h: execute_git_log 缺失 max(1)（Low，无效命令）
+
+**问题**：`execute_git_log` 的 `count` 参数未做下限检查，`count=0` 时生成 `git log -0` 无意义命令。
+
+**修复**：添加 `.max(1)` 确保 count 至少为 1。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+---
+
+#### 第一轮修复（R1.3a-R1.3j，10 项）
+
+- **R1.3a**：edit_transaction rollback 失败后状态标记为 Failed 而非 RolledBack（High）
+- **R1.3b**：infer_stream 移除 stdout 污染，防止 GUI/TUI 渲染异常（Medium）
+- **R1.3c**：token 估算改用 chars().count()/4，对 CJK 更准确（Low）
+- **R1.3d**：Anthropic finish_reason 映射修正（end_turn→stop, tool_use→tool_calls）（Medium）
+- **R1.3e**：路由回退使用默认模型而非目标模型（Medium）
+- **R1.3f**：Anthropic 空 tools 数组检查，避免 400 错误（Medium）
+- **R1.3g**：Anthropic thinking 启用时强制 temperature=1.0（High）
+- **R1.3h**：git_show/git_branch 参数注入防护（validate_git_ref）（Medium）
+- **R1.3i**：GUI isRunning 超时对齐后端 agent_timeout_secs（Medium）
+- **R1.3j**：git_log max_count 添加 max(1)（Low）
+
+#### 第二轮修复（R2.3a-R2.3h，8 项）
+
+- **R2.3a**：memory.rs 移除 TOCTOU 竞态（exists()+read_to_string()）（Medium）
+- **R2.3b**：compose_mode parse_tasks 解析 [x] checkbox 状态（Low）
+- **R2.3c**：post_edit format_code 改为 lint_skipped 避免误报（Low）
+- **R2.3d**：context rebuild_usage 累加 tool_calls token（Medium）
+- **R2.3e**：config default_provider/model 返回空字符串避免占位符（Medium）
+- **R2.3f**：async hook 用 JoinHandle 监控 panic（Medium）
+- **R2.3g**：SyncResult 新增 files_skipped 字段 + 读取错误日志（Low）
+- **R2.3h**：session 保存使用原子写入（temp file + rename）（Medium）
+
 ## [0.1.81] - 2026-07-22
 
 ### 全项目深度审计修复 7 项 bug

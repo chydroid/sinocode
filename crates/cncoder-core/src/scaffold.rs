@@ -122,6 +122,48 @@ impl TemplateVars {
         }
     }
 
+    /// R3.3d: 校验 project_name 是否安全（不含路径分隔符、..、控制字符）
+    ///
+    /// 防止恶意项目名（如 `../../etc` 或 `foo/bar`）导致目录穿越，
+    /// 在 `create_scaffold` 调用前应执行此校验。
+    pub fn validate_project_name(name: &str) -> CoreResult<()> {
+        if name.is_empty() {
+            return Err(CoreError::Internal("项目名不能为空".to_string()));
+        }
+        if name.contains('/') || name.contains('\\') {
+            return Err(CoreError::Internal(format!(
+                "项目名不能包含路径分隔符: {:?}",
+                name
+            )));
+        }
+        if name == ".." || name == "." || name.contains("..") {
+            return Err(CoreError::Internal(format!(
+                "项目名不能为 '.' 或 '..' 或包含 '..': {:?}",
+                name
+            )));
+        }
+        if name.chars().any(|c| c.is_control()) {
+            return Err(CoreError::Internal(format!(
+                "项目名不能包含控制字符: {:?}",
+                name
+            )));
+        }
+        // 检查 Windows 保留名
+        let upper = name.to_uppercase();
+        const RESERVED: &[&str] = &[
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ];
+        if RESERVED.contains(&upper.as_str()) {
+            return Err(CoreError::Internal(format!(
+                "项目名不能使用系统保留名: {:?}",
+                name
+            )));
+        }
+        Ok(())
+    }
+
     /// 设置描述
     pub fn with_description(mut self, desc: &str) -> Self {
         self.description = desc.to_string();
@@ -736,6 +778,9 @@ pub async fn create_scaffold(
     vars: &TemplateVars,
     target_dir: &Path,
 ) -> CoreResult<ScaffoldResult> {
+    // R3.3d: 校验 project_name 防止目录穿越
+    TemplateVars::validate_project_name(&vars.project_name)?;
+
     let project_dir = target_dir.join(&vars.project_name);
 
     // 检查目录是否已存在
