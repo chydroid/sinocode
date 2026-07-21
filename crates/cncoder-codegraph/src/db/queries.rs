@@ -101,7 +101,15 @@ impl<'a> QueryBuilder<'a> {
                 Ok(v)
             }
             Err(e) => {
-                // tx drop 时自动 ROLLBACK
+                // 显式 rollback 并记录日志，避免依赖 Drop 时 ROLLBACK 失败被静默吞掉
+                // （rusqlite Transaction::drop 的 ROLLBACK 错误被 #[allow(unused_must_use)] 忽略）
+                if let Err(rb_err) = tx.rollback() {
+                    tracing::error!(
+                        "codegraph 事务回滚失败（原错误: {:?}）: {}",
+                        e,
+                        rb_err
+                    );
+                }
                 Err(e)
             }
         }

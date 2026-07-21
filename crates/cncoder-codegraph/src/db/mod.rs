@@ -83,17 +83,6 @@ impl DatabaseConnection {
         &self.db_path
     }
 
-    /// 在事务中执行操作
-    pub fn transaction<F, T>(&self, f: F) -> CodeGraphResult<T>
-    where
-        F: FnOnce(&rusqlite::Transaction) -> CodeGraphResult<T>,
-    {
-        let tx = self.conn.unchecked_transaction()?;
-        let result = f(&tx)?;
-        tx.commit()?;
-        Ok(result)
-    }
-
     /// 获取数据库文件大小
     pub fn db_size(&self) -> u64 {
         std::fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0)

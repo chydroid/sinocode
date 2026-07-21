@@ -315,7 +315,12 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_config_watcher_returns_initial_config() {
+        // L2: 防御性持锁，与同模块其他 #[tokio::test] 保持一致
+        // （即使当前 start() 不读 env var，未来变更也不应引入 flaky）
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         // 即使监听启动失败，watch channel 也应返回初始配置
         let temp_dir = tempfile::tempdir().unwrap();
         let config_path = temp_dir.path().join("nonexistent_dir").join("config.toml");

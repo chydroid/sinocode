@@ -4,6 +4,71 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.77] - 2026-07-21
+
+### 三次全面代码审计与修复
+
+对 v0.1.76 实现进行真实性验证（确认无 `todo!()` / `unimplemented!()` / 假数据返回），并深度审计全项目潜在 bug，修复 6 项缺陷。
+
+#### R7.1: codegraph 事务回滚日志可观测性（Medium）
+
+**问题**：`QueryBuilder::with_transaction` 的 `Err` 分支依赖 `Transaction::drop` 自动 ROLLBACK，但 rusqlite 0.32 的 `Transaction::drop` 用 `#[allow(unused_must_use)]` 静默吞掉 ROLLBACK 错误。磁盘满或 IO 异常时回滚失败完全无告警，导致"静默数据不一致"。
+
+**修复**：在 `Err(e)` 分支显式调用 `tx.rollback()`，失败时通过 `tracing::error!` 记录原错误和回滚错误，便于排查。
+
+**文件**：`crates/cncoder-codegraph/src/db/queries.rs`
+
+#### R7.2: 删除死代码 `DatabaseConnection::transaction`（Low）
+
+**问题**：`DatabaseConnection::transaction` 方法与 `QueryBuilder::with_transaction` 功能重叠，但暴露了原始 `rusqlite::Transaction` 类型，破坏抽象边界。全工程 Grep 确认无任何调用点。
+
+**修复**：删除该方法。
+
+**文件**：`crates/cncoder-codegraph/src/db/mod.rs`
+
+#### R7.3: GUI 锁 poisoning 恢复（Medium）
+
+**问题**：`gui/src-tauri/src/lib.rs` 中 3 处 `Mutex::lock().unwrap()` / `RwLock::write().unwrap()` 在 async 上下文中，若另一线程 panic 毒化锁，会级联 panic 整个 GUI 进程。
+
+**修复**：改为 `unwrap_or_else(|e| e.into_inner())` 从 poisoning 状态恢复，允许取出 guard 继续执行。
+
+**位置**：
+- `start_config_watcher`（line 729）：`config_watcher.lock()`
+- `stop_config_watcher`（line 812）：`config_watcher.lock()`
+- `set_app_handle`（line 823）：`app_handle.write()`
+
+#### R7.4: config_watcher 测试一致性（Low）
+
+**问题**：`test_config_watcher_returns_initial_config` 未持有 `TEST_ENV_LOCK`，与同模块其他 5 个 `#[tokio::test]` 风格不一致。当前 `ConfigWatcher::start()` 不读 env var 所以安全，但未来变更可能引入 flaky。
+
+**修复**：添加 `let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());` 和 `#[allow(clippy::await_holding_lock)]` 标注。
+
+**文件**：`crates/cncoder-core/src/config_watcher.rs`
+
+#### R7.5: SIGTERM handler 注册失败优雅降级（Medium）
+
+**问题**：`cncoder-server/src/main.rs:307` 使用 `.expect("无法注册 SIGTERM handler")`，在容器环境（如受限沙箱、信号已被占用）下注册失败会 panic 退出进程，无法进入优雅关闭流程。
+
+**修复**：改为 `match signal(SignalKind::terminate())`，注册失败时 `tracing::warn!` 记录并仅监听 `ctrl_c()`，保证至少能响应 SIGINT。
+
+**文件**：`crates/cncoder-server/src/main.rs`
+
+#### R7.6: config provider_type 内层 match panic 改为返回错误（Medium）
+
+**问题**：`config.rs:857` 的 `_ => unreachable!()` 在外层 match 添加新 provider_type 到 `"mistral" | "together" | ...` 列表但忘了同步内层 match 时会 panic。虽然外层有 `_ =>` 兜底分支处理未知类型，但内外层不同步时仍可能触发。
+
+**修复**：改为 `other => return Err(format!("...内层 match 未匹配（外层 match 与内层不同步，请报告此 bug）"))`，将 panic 转为可恢复错误。
+
+**文件**：`crates/cncoder-core/src/config.rs`
+
+### 审计但未修复的项（评估结论）
+
+- **`with_transaction` 闭包签名暴露完整 `&QueryBuilder`**：未来维护者可能误在闭包内调用公共 `insert_nodes_batch` 等方法导致 SQLite 嵌套事务错误。引入 `TransactionalQueryBuilder` 新类型可编译期隔离，但当前 5 处调用点全部正确，改动范围大，过度工程化。
+- **`persistent_memory.rs:227,269 panic!`**：作为磁盘存储完全不可用时的最终降级方案，`Connection::open_in_memory()` 几乎不可能失败（除非 OOM）。再降级为 NoOp 存储需引入新类型，投入产出比低。
+- **`gui/src-tauri/src/lib.rs:7299 panic!`**：`AppState::new()` 失败时 panic。这是 GUI 启动致命错误，panic 比 `std::process::exit` 更易诊断（有栈回溯）。
+- **大量 Low 级别 `unwrap()`**：均逻辑上安全（前面有 `is_some()` / `starts_with()` / `count==1` 等检查），非 bug。
+- **`unreachable!()` 在穷尽 `match` 中**：如 `notebook_edit` 模式匹配、archive 格式匹配、scheduler 时间单位匹配，均属类型系统穷尽性保证，非 bug。
+
 ## [0.1.76] - 2026-07-21
 
 ### codegraph 事务原子性完整修复

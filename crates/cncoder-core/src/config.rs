@@ -844,6 +844,8 @@ fn create_provider_from_entry(
         | "minimax" | "baichuan" | "stepfun" | "vllm" => {
             // 新增提供商：使用对应构造函数 + OpenAI 兼容接口
             let key = api_key.unwrap_or_default();
+            // 内层 match 的所有分支已被外层 match 的 or 模式覆盖，
+            // 但仍返回错误以防未来新增 provider_type 时遗漏同步内层 match
             let mut provider_config = match entry.provider_type.as_str() {
                 "mistral" => ProviderConfig::mistral(&key),
                 "together" => ProviderConfig::together(&key),
@@ -854,7 +856,12 @@ fn create_provider_from_entry(
                 "baichuan" => ProviderConfig::baichuan(&key),
                 "stepfun" => ProviderConfig::stepfun(&key),
                 "vllm" => ProviderConfig::vllm(&entry.model),
-                _ => unreachable!(),
+                other => {
+                    return Err(format!(
+                        "提供商 {} 的 provider_type '{}' 在内层 match 未匹配（外层 match 与内层不同步，请报告此 bug）",
+                        entry.name, other
+                    ));
+                }
             };
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {

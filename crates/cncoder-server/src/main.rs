@@ -303,14 +303,26 @@ async fn main() -> anyhow::Result<()> {
                 #[cfg(unix)]
                 {
                     use tokio::signal::unix::{signal, SignalKind};
-                    let mut sigterm = signal(SignalKind::terminate())
-                        .expect("无法注册 SIGTERM handler");
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {
-                            tracing::info!("收到 SIGINT 信号");
+                    // 优雅降级：SIGTERM handler 注册失败时仅监听 ctrl_c，
+                    // 避免容器环境下信号注册异常导致进程无法启动关闭流程
+                    match signal(SignalKind::terminate()) {
+                        Ok(mut sigterm) => {
+                            tokio::select! {
+                                _ = tokio::signal::ctrl_c() => {
+                                    tracing::info!("收到 SIGINT 信号");
+                                }
+                                _ = sigterm.recv() => {
+                                    tracing::info!("收到 SIGTERM 信号");
+                                }
+                            }
                         }
-                        _ = sigterm.recv() => {
-                            tracing::info!("收到 SIGTERM 信号");
+                        Err(e) => {
+                            tracing::warn!(
+                                "SIGTERM handler 注册失败，仅监听 SIGINT: {}",
+                                e
+                            );
+                            tokio::signal::ctrl_c().await.ok();
+                            tracing::info!("收到 SIGINT 信号");
                         }
                     }
                 }

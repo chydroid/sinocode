@@ -726,7 +726,9 @@ impl AppState {
 
         // 将 watcher 存入 AppState 字段，确保存活到应用退出
         {
-            let mut slot = self.config_watcher.lock().unwrap();
+            // poisoning 恢复：若另一线程 panic 毒化 Mutex，仍取出 guard 继续执行
+            // （GUI 启动期间不应因单点 panic 级联崩溃整个进程）
+            let mut slot = self.config_watcher.lock().unwrap_or_else(|e| e.into_inner());
             *slot = Some(watcher);
         }
 
@@ -809,7 +811,8 @@ impl AppState {
     /// 必须在窗口关闭时调用，否则 reload 任务会一直持有 Arc<AppState>，
     /// 导致 AppState 无法被释放（虽非经典 Arc 循环，但无法主动释放）。
     pub fn stop_config_watcher(&self) {
-        let mut slot = self.config_watcher.lock().unwrap();
+        // poisoning 恢复：即使先前某线程 panic 毒化 Mutex，仍允许取出 guard 停止 watcher
+        let mut slot = self.config_watcher.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
             *slot = None;
             tracing::info!("GUI 配置文件热重载监听已停止");
@@ -820,7 +823,8 @@ impl AppState {
     ///
     /// 在 tauri setup 钩子中调用，使配置热重载任务可以 emit 事件到前端。
     pub fn set_app_handle(&self, handle: tauri::AppHandle) {
-        let mut guard = self.app_handle.write().unwrap();
+        // poisoning 恢复：RwLock 写锁毒化时仍允许注入 AppHandle
+        let mut guard = self.app_handle.write().unwrap_or_else(|e| e.into_inner());
         *guard = Some(handle);
         tracing::debug!("GUI AppHandle 已注入 AppState");
     }
