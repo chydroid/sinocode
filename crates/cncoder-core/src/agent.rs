@@ -3018,8 +3018,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
 
             // 执行工具调用
-            for tc in &tool_calls {
+            // P3.3: 使用索引遍历，以便在 break 前为剩余 tool_calls 补占位 tool_result，
+            // 避免 assistant(tool_calls) 后缺 tool 消息导致 API 400 错误
+            for (idx, tc) in tool_calls.iter().enumerate() {
                 let tool_name = &tc.function.name;
+                // P3.2: 空工具名防护 — 模型返回空 tool_name 时直接报错反馈，
+                // 不传到 executor.execute() 触发 ToolNotFound（错误信息不友好且浪费一次迭代）
+                if tool_name.is_empty() {
+                    warn!(
+                        "模型返回空工具名（tool_call_id={}），跳过执行",
+                        tc.id
+                    );
+                    self.messages.push(ChatMessage::tool_result(
+                        &tc.id,
+                        "错误：工具名为空。请提供有效的工具名称后重新调用，或直接回复用户。",
+                    ));
+                    continue;
+                }
                 let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
                     Ok(v) => v,
                     Err(e) => {
@@ -3092,6 +3107,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 "连续工具失败达到上限 {}，终止推理循环",
                                 MAX_CONSECUTIVE_TOOL_FAILURES
                             );
+                            // P3.3: 为剩余未执行的 tool_calls 补占位 tool_result，
+                            // 避免 assistant(tool_calls) 后缺 tool 消息导致下次 API 400 错误
+                            for remaining in &tool_calls[idx + 1..] {
+                                self.messages.push(ChatMessage::tool_result(
+                                    &remaining.id,
+                                    "[工具调用未执行：因前序工具连续失败，推理循环已终止]",
+                                ));
+                            }
                             self.messages.push(ChatMessage::system(format!(
                                 "⚠️ 连续 {} 次工具调用失败，已自动停止。\
                                 请检查工具参数、权限设置或环境配置后重试。",
@@ -3131,6 +3154,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 "连续工具失败达到上限 {}，终止推理循环",
                                 MAX_CONSECUTIVE_TOOL_FAILURES
                             );
+                            // P3.3: 为剩余未执行的 tool_calls 补占位 tool_result（同上 Ok 分支）
+                            for remaining in &tool_calls[idx + 1..] {
+                                self.messages.push(ChatMessage::tool_result(
+                                    &remaining.id,
+                                    "[工具调用未执行：因前序工具连续失败，推理循环已终止]",
+                                ));
+                            }
                             self.messages.push(ChatMessage::system(format!(
                                 "⚠️ 连续 {} 次工具调用失败，已自动停止。\
                                 请检查工具参数、权限设置或环境配置后重试。",

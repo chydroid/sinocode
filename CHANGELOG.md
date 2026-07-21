@@ -4,6 +4,41 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.78] - 2026-07-21
+
+### 运行时功能测试修复
+
+通过分析应用运行时日志（`app_2026-W29.log` / `app_2026-W30.log`），发现并修复 3 项功能缺陷。
+
+#### P3.1: 健康检查 token 浪费与日志刷屏（High）
+
+**问题**：`Layout.tsx` 健康检查每 30 秒调用一次 `health_check` Tauri 命令，每次发送真实 API 请求（"ping" + max_tokens=1）。应用后台运行时仍持续检查，一天 2880 次 API 调用，日志被 `DEBUG cncoder_models::provider: OpenAI API 请求` 刷屏。
+
+**修复**：
+- 连接正常时间隔延长到 5 分钟（300s），失败时缩短到 1 分钟（60s）加快恢复检测
+- 监听 `document.visibilitychange` 事件，页面隐藏时暂停检查，可见时立即检查一次再恢复调度
+- 避免应用后台运行时持续消耗 API token
+
+**文件**：`gui/src/components/Layout.tsx`
+
+#### P3.2: 空工具名防护（Medium）
+
+**问题**：模型偶尔返回空工具名（`tool_name = ""`），直接传给 `executor.execute("", &args)` 触发 `ToolNotFound` 错误。错误信息"工具未注册: "不友好，且浪费一次迭代。
+
+**修复**：在 `run_single` 工具调用循环开头检查 `tool_name.is_empty()`，为空时推送错误 tool_result 反馈模型，要求重新调用或直接回复用户。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### P3.3: tool_calls 消息序列不配对修复（High）
+
+**问题**：`run_single` 中工具调用循环的两个 `break` 路径（连续失败达上限 `MAX_CONSECUTIVE_TOOL_FAILURES`）会跳出 for 循环，但此时 `assistant_with_tools` 消息的 tool_calls 中，剩余未处理的 tool_calls 没有对应的 `tool` 消息。下次 API 调用时 DeepSeek 报 400 错误：`An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'`。
+
+**根因**：`run_single` 直接调用 `infer_stream`，不经过 `step_infer`（含 `repair_unpaired_tool_calls` 修复逻辑），因此消息序列缺陷不会被自动修复。
+
+**修复**：将 for 循环改为索引遍历 `for (idx, tc) in tool_calls.iter().enumerate()`，在两个 `break` 之前为 `tool_calls[idx+1..]` 中的每个 tool_call 补占位 tool_result，确保消息序列始终完整。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
 ## [0.1.77] - 2026-07-21
 
 ### 三次全面代码审计与修复

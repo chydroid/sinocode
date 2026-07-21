@@ -117,9 +117,18 @@ export default function Layout() {
     loadConfig();
   }, []);
 
-  // 定期健康检查（使用 setTimeout 链式调度，避免并发请求堆积）
+  // 定期健康检查（自适应间隔 + 页面可见性感知）
+  // P3.1: 修复健康检查刷屏与 token 浪费
+  // - 连接正常时间隔 5 分钟（300s），失败时缩短到 1 分钟（60s）加快恢复检测
+  // - 页面隐藏时暂停检查，可见时立即检查一次再恢复调度
+  // - 避免应用后台运行时持续消耗 API token
   useEffect(() => {
     if (!config?.default_provider) return;
+
+    const HEALTH_INTERVAL_OK_MS = 300_000; // 5 分钟
+    const HEALTH_INTERVAL_FAIL_MS = 60_000; // 1 分钟
+
+    let lastConnected = false;
 
     const checkHealth = async () => {
       try {
@@ -127,27 +136,47 @@ export default function Layout() {
         if (!isMountedRef.current) return;
         setIsConnected(result.connected);
         setConnectionError(result.error);
+        lastConnected = result.connected;
       } catch {
         if (!isMountedRef.current) return;
         setIsConnected(false);
         setConnectionError("健康检查请求失败");
+        lastConnected = false;
       }
     };
 
     let timer: ReturnType<typeof setTimeout> | null = null;
     const scheduleNext = () => {
       if (!isMountedRef.current) return;
+      // 页面隐藏时不调度下次检查，由 visibilitychange 恢复
+      if (document.hidden) return;
+      const delay = lastConnected ? HEALTH_INTERVAL_OK_MS : HEALTH_INTERVAL_FAIL_MS;
       timer = setTimeout(async () => {
         if (!isMountedRef.current) return;
         await checkHealth();
         scheduleNext();
-      }, 30000);
+      }, delay);
     };
+
+    // 页面可见性变化：可见时立即检查并恢复调度
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        checkHealth().then(() => {
+          if (isMountedRef.current) scheduleNext();
+        });
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     checkHealth();
     scheduleNext();
     return () => {
       if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [config?.default_provider]);
 
