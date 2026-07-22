@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-tools"
-version = "0.1.83"
+version = "0.1.84"
 edition = "2021"
 description = "CnCoder 工具系统：工具注册、执行引擎、内置工具集、MCP 客户端"
 authors = ["CnCoder Team"]

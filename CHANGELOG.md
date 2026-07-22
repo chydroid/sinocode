@@ -4,6 +4,35 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.84] - 2026-07-22
+
+### 输出格式化与操作系统适配提升
+
+针对用户反馈的"AI 输出缺少格式化（编号列表不换行）"和"工具调用未根据操作系统适配导致命令失败"两个问题，从 system prompt 层面引导 AI 自行规范输出（不使用正则后处理）。
+
+#### R5.4a: 强化 system prompt 输出格式化要求
+
+**问题**：`DEFAULT_SYSTEM_PROMPT` 的"输出格式"部分过于简单，未明确要求列表换行与结构化输出，导致 AI 在分析/结论输出时将编号列表（如 `1.问题A 2.问题B`）挤在同一行，可读性差。
+
+**修复**：重写"输出格式"部分，明确要求：
+- 编号列表/无序列表每一项必须独占一行，禁止多项挤在同一行（附错误/正确示例）
+- 用 Markdown 标题、列表、代码块组织内容，避免大段纯文本堆砌
+- 代码/命令/日志/配置用代码块包裹并标注语言
+- 多要点用列表，单论述用段落，段落间空行分隔
+
+**文件**：`crates/cncoder-core/src/context.rs`
+
+#### R5.4b: 新增操作系统适配工具调用规范
+
+**问题**：system prompt 未要求 AI 在调用 `run_command` 时根据操作系统选择兼容命令，AI 可能生成 Linux 专有命令（`grep`/`cat`/`ls`/`&&`）在 Windows 上执行失败。虽然 `run_command` 工具代码已做平台适配（Windows 用 `cmd /C`，Unix 用 `sh -c`），但 AI 生成的命令内容本身需平台兼容。
+
+**修复**：在"工具调用规范"部分新增 `run_command` 平台适配条目：
+- Windows：PowerShell/cmd 语法（反斜杠路径、`$env:VAR`、`Select-String`/`Get-Content`/`Get-ChildItem`、`;` 分隔）
+- 类 Unix：sh 语法（正斜杠路径、`$VAR`、`grep`/`cat`/`ls`、`&&` 串联）
+- 不确定平台时优先用 Rust 标准库或跨平台工具（如 `rg`）
+
+**文件**：`crates/cncoder-core/src/context.rs`
+
 ## [0.1.83] - 2026-07-22
 
 ### 第四轮深度审计修复 12 项缺陷（8 High + 4 Medium）
