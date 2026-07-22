@@ -13,7 +13,9 @@ use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
 use futures::stream::Stream;
+use futures::FutureExt;
 use std::convert::Infallible;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -95,7 +97,13 @@ pub async fn chat(
     let model_clone = model.clone();
     let state_clone = state.clone();
 
-    let task_handle = tokio::spawn(async move {
+    let task_handle = tokio::spawn({
+        // R4.3a: catch_unwind 保护，panic 时通知前端并注销任务，避免 SSE 连接静默挂起
+        let tx_panic = tx.clone();
+        let session_id_panic = session_id_clone.clone();
+        let state_panic = state_clone.clone();
+        async move {
+        let result = AssertUnwindSafe(async move {
         // 获取路由器中的提供商，clone 后立即释放读锁，避免阻塞其他推理请求
         let provider = {
             let router_guard = router.read().await;
@@ -316,8 +324,23 @@ pub async fn chat(
                 .await;
         }
 
+        }).catch_unwind().await;
+
+        if let Err(_panic) = result {
+            tracing::error!(
+                "推理任务 panic (session: {})",
+                session_id_panic
+            );
+            let _ = tx_panic
+                .send(SseEvent::Error {
+                    message: "推理任务发生内部错误".to_string(),
+                })
+                .await;
+        }
+
         // 任务完成后注销句柄和 SSE sender，允许该会话发起新推理
-        state_clone.unregister_task(&session_id_clone).await;
+        state_panic.unregister_task(&session_id_panic).await;
+        }
     });
 
     // 注册任务句柄和 SSE sender（如果该会话已有运行中任务，自动取消旧的）

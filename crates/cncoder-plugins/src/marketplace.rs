@@ -912,6 +912,14 @@ async fn copy_dir_recursive(src: &Path, dest: &Path) -> PluginResult<()> {
         let dest_path = dest.join(entry.file_name());
 
         let file_type = entry.file_type().await?;
+        // R4.3d: 拒绝符号链接，防止恶意插件包通过 symlink 进行路径穿越读取敏感文件
+        if file_type.is_symlink() {
+            tracing::warn!(
+                "跳过符号链接（潜在路径穿越风险）: {}",
+                src_path.display()
+            );
+            continue;
+        }
         if file_type.is_dir() {
             // 跳过 .git 目录
             if entry.file_name() == ".git" {

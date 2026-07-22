@@ -4,6 +4,108 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.83] - 2026-07-22
+
+### 第四轮深度审计修复 12 项缺陷（8 High + 4 Medium）
+
+在 v0.1.82 三轮审计修复 26 项 bug 基础上，进行第四轮四维度（功能完整性/用户体验/性能/测试覆盖）并行审计，筛选并修复 12 项高优先级缺陷，覆盖并发安全、序列化稳定性、资源耗尽防护、安全加固、用户体验等领域。
+
+#### R4.3a: SSE 推理任务 spawn 缺少 catch_unwind（High，会话假死）
+
+**问题**：`chat.rs` 的 `tokio::spawn` 后台推理任务未包裹 `catch_unwind`，任务体内 panic 会导致任务静默终止，SSE 连接挂起且前端无法感知错误。
+
+**修复**：在 spawn 闭包外层添加 `AssertUnwindSafe + catch_unwind`，panic 时通过 `tx.send(SseEvent::Error)` 通知前端，并确保 `unregister_task` 被调用。
+
+**文件**：`crates/cncoder-server/src/handlers/chat.rs`
+
+#### R4.3b: SessionStatus 使用 Debug 格式序列化（High，数据兼容性风险）
+
+**问题**：`session_store_sqlite.rs` 使用 `format!("{:?}", meta.status)` 序列化会话状态，Debug 格式不是稳定协议，枚举重命名或 Rust 版本升级会导致历史数据解析失败。`parse_status` 还遗漏了 `WaitingForApproval` 和 `Paused` 两个变体。
+
+**修复**：改用 `serde_json::to_string` 稳定序列化，`parse_status` 优先按 JSON 格式解析，回退兼容旧 Debug 格式，补全全部 7 个变体。
+
+**文件**：`crates/cncoder-core/src/session_store_sqlite.rs`
+
+#### R4.3c: MCP 响应 ID 不匹配无限循环（High，死循环）
+
+**问题**：`mcp.rs` 中 `response.id != Some(id)` 时 `continue` 无计数限制，高频通知服务器或异常服务器会导致读取循环无限运行。
+
+**修复**：添加连续不匹配计数器，超过 50 次后返回错误退出。
+
+**文件**：`crates/cncoder-tools/src/mcp.rs`
+
+#### R4.3d: 插件安装 copy_dir_recursive 未检测 symlink（High，路径穿越）
+
+**问题**：`marketplace.rs` 的 `copy_dir_recursive` 不检测符号链接，恶意插件包可通过 symlink 读取沙箱外的敏感文件。
+
+**修复**：添加 `file_type.is_symlink()` 检查，遇到符号链接时跳过并记录警告。
+
+**文件**：`crates/cncoder-plugins/src/marketplace.rs`
+
+#### R4.3e: GUI lib.rs 多处裸 unwrap（High，panic 风险）
+
+**问题**：`lib.rs` 中 `images.unwrap()`、`sid.clone().unwrap()`、`found.unwrap()` 三处裸 unwrap，虽在逻辑上有前置条件保证，但模式危险，条件变更时易导致 GUI panic。
+
+**修复**：分别改用 `if let`、`expect` 带说明、`ok_or_else + ?` 错误处理。
+
+**文件**：`gui/src-tauri/src/lib.rs`
+
+#### R4.3f: Toast 无堆叠上限且无 aria-live（High，UX + 无障碍）
+
+**问题**：`Toast.tsx` 无 Toast 数量上限，错误风暴时 Toast 遮挡全屏；容器无 `role="alert"`/`aria-live`，屏幕阅读器无法感知；无手动关闭按钮。
+
+**修复**：添加 `MAX_TOASTS=5` 上限（超出时丢弃最旧），添加 `role="alert"`/`aria-live="polite"`，添加手动关闭按钮。
+
+**文件**：`gui/src/components/Toast.tsx`
+
+#### R4.3g: 切换会话丢失输入草稿（High，UX）
+
+**问题**：`ChatPanel.tsx` 的 `input` state 在切换会话时保留上一会话的输入或被清空，用户未发送的输入丢失。
+
+**修复**：用 `useRef<Map<sessionId, string>>` 维护各会话输入草稿，切换会话时保存旧草稿、恢复新草稿。
+
+**文件**：`gui/src/components/ChatPanel.tsx`
+
+#### R4.3h: Session snapshots 无上限（High，OOM）
+
+**问题**：`session.rs` 的 `create_snapshot` 每次完整 clone messages，无快照数量上限，长会话场景内存持续增长导致 OOM。
+
+**修复**：添加 `MAX_SNAPSHOTS=50` 上限，超出时移除最早快照并相应调整 `snapshot_index`。
+
+**文件**：`crates/cncoder-core/src/session.rs`
+
+#### R4.3i: Token/Thinking 事件 send().await 阻塞推理（Medium，性能）
+
+**问题**：`agent.rs` 流式推理中每个 Token/Thinking 事件通过 `send().await` 发送，channel 满（256 缓冲）时阻塞推理循环，客户端处理慢时拖慢整体推理。
+
+**修复**：改用 `try_send()`，channel 满时丢弃事件不阻塞推理循环（Token 丢弃不影响最终结果）。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### R4.3j: grep_fallback 无结果数上限（Medium，OOM）
+
+**问题**：`executor.rs` 的 `execute_grep_fallback` 高频关键词匹配大文件时 `results` Vec 无限膨胀，可能导致 OOM。
+
+**修复**：添加 `MAX_RESULTS=5000` 上限，达到上限时停止搜索并提示结果可能已截断。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R4.3k: read_file 不处理二进制文件（Medium，工具失败）
+
+**问题**：`execute_read_file` 使用 `read_to_string` 读取文件，遇到非 UTF-8 二进制文件直接返回 IO 错误，对用户不友好。
+
+**修复**：改为先 `tokio::fs::read` 读取字节，检测前 8KB 是否包含 null 字节（二进制特征），二进制文件返回明确错误，非 UTF-8 文件返回具体编码错误。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R4.3l: get_save_lock TOCTOU 竞态（Medium，并发安全）
+
+**问题**：`state.rs` 的 `get_save_lock` 采用"先读锁查找，未命中再写锁创建"模式，虽 `entry().or_insert_with()` 保证正确性，但读锁释放后写锁获取前存在竞态窗口，代码模式易被误读为不安全。
+
+**修复**：简化为单次 `write().await` + `entry().or_insert_with()`，消除读后写模式，代码更清晰且无 TOCTOU 嫌疑。
+
+**文件**：`crates/cncoder-server/src/state.rs`
+
 ## [0.1.82] - 2026-07-22
 
 ### 三轮深度审计修复 18 项 bug（第一轮 10 项 + 第二轮 8 项 + 第三轮 8 项）

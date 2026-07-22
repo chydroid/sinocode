@@ -363,6 +363,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   ]);
   const [activeSessionId, setActiveSessionId] = useState("default");
   const [input, setInput] = useState("");
+  // R4.3g: 输入草稿，切换会话时保存/恢复未发送的输入，避免误清空
+  const inputDraftsRef = useRef<Map<string, string>>(new Map());
+  const prevActiveSessionIdRef = useRef<string>(activeSessionId);
   const [slashSuggestions, setSlashSuggestions] = useState<{ name: string; desc: string; category: string }[]>([]);
   const [slashOpen, setSlashOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
@@ -540,6 +543,22 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
     loadSession(loadedSession);
   }, [loadedSession, onSessionLoaded, activeSessionId]);
+
+  // R4.3g: 切换会话时保存旧会话输入草稿，恢复新会话草稿
+  useEffect(() => {
+    const prevId = prevActiveSessionIdRef.current;
+    const currId = activeSessionId;
+    if (prevId !== currId) {
+      // 保存旧会话的未发送输入
+      inputDraftsRef.current.set(prevId, input);
+      // 恢复新会话的草稿（无草稿则清空）
+      const draft = inputDraftsRef.current.get(currId) ?? "";
+      setInput(draft);
+      prevActiveSessionIdRef.current = currId;
+    }
+    // 仅在会话切换时触发，不依赖 input（避免每次输入都触发）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSessionId]);
 
   // 会话切换/加载时自动滚动到底部
   // 使用 ref 标记 + 多次延迟尝试，确保 Virtuoso 完成渲染后再滚动

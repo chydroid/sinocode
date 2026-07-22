@@ -1155,12 +1155,16 @@ async fn send_message(
         let mut messages = state.current_messages.write().await;
         let has_images = images.as_ref().is_some_and(|v| !v.is_empty());
         if has_images {
-            let img_tuples: Vec<(String, String)> = images
-                .unwrap()
-                .iter()
-                .map(|i| (i.media_type.clone(), i.data.clone()))
-                .collect();
-            messages.push(ModelChatMessage::user_multimodal(&message, img_tuples));
+            // R4.3e: 用 if let 替代裸 unwrap，消除 panic 风险
+            if let Some(imgs) = &images {
+                let img_tuples: Vec<(String, String)> = imgs
+                    .iter()
+                    .map(|i| (i.media_type.clone(), i.data.clone()))
+                    .collect();
+                messages.push(ModelChatMessage::user_multimodal(&message, img_tuples));
+            } else {
+                messages.push(ModelChatMessage::user(&message));
+            }
         } else {
             messages.push(ModelChatMessage::user(&message));
         }
@@ -1172,7 +1176,8 @@ async fn send_message(
         if sid.is_none() {
             *sid = Some(uuid::Uuid::new_v4().to_string());
         }
-        sid.clone().unwrap()
+        // R4.3e: 用 expect 带说明替代裸 unwrap，panic 时有清晰定位
+        sid.clone().expect("current_session_id 已在上文初始化")
     };
 
     // 增量持久化：在推理开始前立即保存用户消息，防止进程崩溃导致数据丢失
@@ -2750,7 +2755,8 @@ async fn codegraph_find_definition(
             }
             return Ok(None);
         }
-        let r = found.unwrap();
+        // R4.3e: 用 ok_or_else + ? 替代裸 unwrap，转为错误处理
+        let r = found.ok_or_else(|| "内部错误: 符号搜索结果为空".to_string())?;
         Ok(Some(SymbolLocation {
             name: r.node.name,
             file_path: r.node.file_path,

@@ -671,6 +671,9 @@ impl StdioMcpClient {
         // 读取响应，跳过通知消息
         let response = {
             let mut stdout_guard = stdout.lock().await;
+            // R4.3c: 连续 ID 不匹配计数器，防止高频通知/异常服务器导致无限循环
+            let mut mismatch_count = 0u32;
+            const MAX_MISMATCH: u32 = 50;
 
             loop {
                 let mut line = String::new();
@@ -800,9 +803,16 @@ impl StdioMcpClient {
 
                 // 验证响应 ID 匹配请求 ID，防止乱序响应导致错误结果
                 if response.id != Some(id) {
+                    mismatch_count += 1;
+                    if mismatch_count >= MAX_MISMATCH {
+                        return Err(ToolError::Internal(format!(
+                            "MCP 响应 ID 连续 {} 次不匹配 (期望 {}), 服务器可能异常",
+                            mismatch_count, id
+                        )));
+                    }
                     tracing::warn!(
-                        "MCP 响应 ID 不匹配: 期望 {}, 实际 {:?}, 跳过",
-                        id, response.id
+                        "MCP 响应 ID 不匹配: 期望 {}, 实际 {:?}, 跳过 ({}/{})",
+                        id, response.id, mismatch_count, MAX_MISMATCH
                     );
                     continue;
                 }

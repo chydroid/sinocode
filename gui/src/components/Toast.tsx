@@ -29,15 +29,29 @@ export function toast(type: ToastItem['type'], message: string, duration = 3000)
   }
 }
 
+// R4.3f: Toast 堆叠上限，防止错误风暴时 Toast 遮挡全屏
+const MAX_TOASTS = 5;
+
 export const ToastContainer: React.FC = () => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const timerIdsRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+
+  const removeToast = (id: string) => {
+    setToasts(prev => prev.filter(t => t.id !== id));
+  };
 
   useEffect(() => {
     addToastFn = (toastData) => {
       const id = Date.now().toString() + Math.random().toString(36).slice(2);
       const newToast: ToastItem = { ...toastData, id };
-      setToasts(prev => [...prev, newToast]);
+      // R4.3f: 限制堆叠数量，超过上限时丢弃最旧的
+      setToasts(prev => {
+        const next = [...prev, newToast];
+        if (next.length > MAX_TOASTS) {
+          next.shift();
+        }
+        return next;
+      });
 
       const timerId = setTimeout(() => {
         setToasts(prev => prev.filter(t => t.id !== id));
@@ -54,7 +68,13 @@ export const ToastContainer: React.FC = () => {
   }, []);
 
   return (
-    <div className="fixed top-4 right-4 z-50 flex flex-col gap-2 pointer-events-none">
+    // R4.3f: 添加 aria-live 让屏幕阅读器能感知 Toast 内容变化
+    <div
+      className="fixed top-4 right-4 z-50 flex flex-col gap-2 pointer-events-none"
+      role="alert"
+      aria-live="polite"
+      aria-atomic="false"
+    >
       {toasts.map(t => (
         <div
           key={t.id}
@@ -62,6 +82,14 @@ export const ToastContainer: React.FC = () => {
         >
           <span className="text-base">{TOAST_ICONS[t.type]}</span>
           <span>{t.message}</span>
+          {/* R4.3f: 手动关闭按钮 */}
+          <button
+            onClick={() => removeToast(t.id)}
+            className="ml-1 opacity-70 hover:opacity-100 transition-opacity"
+            aria-label="关闭通知"
+          >
+            ✕
+          </button>
         </div>
       ))}
     </div>

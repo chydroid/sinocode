@@ -373,6 +373,16 @@ impl Session {
         }
         self.snapshots.push(snapshot.clone());
         self.snapshot_index = self.snapshots.len() - 1;
+
+        // R4.3h: 限制快照数量上限，防止长会话场景内存持续增长导致 OOM
+        const MAX_SNAPSHOTS: usize = 50;
+        if self.snapshots.len() > MAX_SNAPSHOTS {
+            let excess = self.snapshots.len() - MAX_SNAPSHOTS;
+            // 移除最早的快照（队首），snapshot_index 相应前移
+            self.snapshots.drain(0..excess);
+            self.snapshot_index = self.snapshot_index.saturating_sub(excess);
+        }
+
         self.touch();
 
         snapshot

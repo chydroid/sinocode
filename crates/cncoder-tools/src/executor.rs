@@ -3256,11 +3256,28 @@ async fn execute_read_file(
 
     let full_path = resolve_path(file_path, context)?;
 
-    // 读取文件内容
-    let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+    // R4.3k: 二进制文件检测，避免 read_to_string 遇到非 UTF-8 直接失败
+    let raw_bytes = tokio::fs::read(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "read_file".to_string(),
             message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+    // 检查前 8KB 是否包含 null 字节（二进制文件的典型特征）
+    let check_len = raw_bytes.len().min(8192);
+    if raw_bytes[..check_len].contains(&0x00) {
+        return Err(ToolError::ExecutionFailed {
+            tool: "read_file".to_string(),
+            message: format!(
+                "文件 '{}' 是二进制文件（包含 null 字节），无法作为文本读取",
+                full_path.display()
+            ),
+        });
+    }
+    let content = String::from_utf8(raw_bytes).map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "read_file".to_string(),
+            message: format!("文件 '{}' 不是有效的 UTF-8 文本: {}", full_path.display(), e),
         }
     })?;
 
@@ -9782,10 +9799,16 @@ async fn execute_grep_fallback(
     let gitignore = crate::gitignore::GitignoreMatcher::load_from_project(search_dir);
 
     let mut results = Vec::new();
+    // R4.3j: 结果数上限，防止高频关键词匹配大文件时 results 膨胀导致 OOM
+    const MAX_RESULTS: usize = 5000;
 
     match glob::glob(&full_glob) {
         Ok(paths) => {
             for entry in paths {
+                // 达到上限时停止搜索
+                if results.len() >= MAX_RESULTS {
+                    break;
+                }
                 let entry = match entry {
                     Ok(e) => e,
                     Err(e) => {
@@ -9814,6 +9837,9 @@ async fn execute_grep_fallback(
                     if re.is_match(line) {
                         let file_path_str = entry.to_string_lossy().to_string();
                         results.push(format!("{}:{}: {}", file_path_str, line_num + 1, line));
+                        if results.len() >= MAX_RESULTS {
+                            break;
+                        }
                     }
                 }
             }
@@ -9827,8 +9853,14 @@ async fn execute_grep_fallback(
     }
 
     let count = results.len();
+    let truncated = count >= MAX_RESULTS;
     let result = if results.is_empty() {
         format!("未找到匹配正则 '{}' 的内容", pattern)
+    } else if truncated {
+        format!(
+            "找到 {} 处匹配（已达上限 {}，结果可能已截断）:\n{}",
+            count, MAX_RESULTS, results.join("\n")
+        )
     } else {
         format!(
             "找到 {} 处匹配:\n{}",

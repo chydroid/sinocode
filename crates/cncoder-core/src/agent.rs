@@ -8870,35 +8870,35 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         // 处理思考增量（扩展思考模式）
                         if let Some(thinking_delta) = choice.delta.thinking {
                             self.last_inference_had_thinking = true;
+                            // R4.3i: try_send 避免通道满时阻塞推理循环
                             let _ = self
                                 .event_tx
-                                .send(AgentStreamEvent::Thinking {
+                                .try_send(AgentStreamEvent::Thinking {
                                     content: thinking_delta,
-                                })
-                                .await;
+                                });
                         }
 
                         // 处理文本增量
                         if let Some(token) = choice.delta.content {
                             content.push_str(&token);
                             // 发送流式 Token 事件
+                            // R4.3i: try_send 避免通道满时阻塞推理循环
                             let _ = self
                                 .event_tx
-                                .send(AgentStreamEvent::Token(token))
-                                .await;
+                                .try_send(AgentStreamEvent::Token(token));
 
                             // TTSR: 检查流式规则
                             if let Some(trigger) = self.stream_rules.check(&content) {
                                 let trigger_count = self.stream_rules.trigger_count(&trigger.rule_name);
+                                // R4.3i: try_send 避免通道满时阻塞推理循环
                                 let _ = self
                                     .event_tx
-                                    .send(AgentStreamEvent::RuleTriggered {
+                                    .try_send(AgentStreamEvent::RuleTriggered {
                                         rule_name: trigger.rule_name.clone(),
                                         matched_text: trigger.matched_text.clone(),
                                         reminder: trigger.reminder.clone(),
                                         trigger_count,
-                                    })
-                                    .await;
+                                    });
                                 rule_trigger = Some(trigger);
                                 // 中止当前生成流
                                 break;

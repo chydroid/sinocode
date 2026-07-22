@@ -103,7 +103,8 @@ impl SqliteIndex {
                 meta.title,
                 meta.created_at.to_rfc3339(),
                 meta.updated_at.to_rfc3339(),
-                format!("{:?}", meta.status),
+                // R4.3b: 改用 serde JSON 序列化（稳定协议），替代不稳定的 Debug 格式
+                serde_json::to_string(&meta.status).unwrap_or_else(|_| format!("{:?}", meta.status)),
                 meta.model,
                 meta.message_count as i64,
                 meta.parent_session_id,
@@ -211,11 +212,22 @@ impl SqliteIndex {
 }
 
 /// 解析 SessionStatus 字符串（容错处理历史数据）
+///
+/// R4.3b: 优先按 serde JSON 格式解析（带引号，如 "New"），
+/// 失败时回退兼容旧版 Debug 格式（不带引号，如 New）。
+/// 同时补全 WaitingForApproval 和 Paused 变体（此前缺失会导致回退为 New）。
 fn parse_status(s: &str) -> SessionStatus {
+    // 优先按 serde JSON 格式解析（新数据）
+    if let Ok(status) = serde_json::from_str::<SessionStatus>(s) {
+        return status;
+    }
+    // 回退兼容旧版 Debug 格式（历史数据）
     match s {
         "New" => SessionStatus::New,
         "Running" => SessionStatus::Running,
         "WaitingForUser" => SessionStatus::WaitingForUser,
+        "WaitingForApproval" => SessionStatus::WaitingForApproval,
+        "Paused" => SessionStatus::Paused,
         "Completed" => SessionStatus::Completed,
         "Error" => SessionStatus::Error,
         _ => {

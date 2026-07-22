@@ -182,14 +182,9 @@ impl AppState {
     /// 返回 Arc<Mutex> 的 clone，调用方在 await 期间持有锁，
     /// 串行化同一会话的 load-save 操作，防止并发覆盖。
     pub async fn get_save_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
-        // 先尝试读锁快速路径
-        {
-            let locks = self.session_save_locks.read().await;
-            if let Some(lock) = locks.get(session_id) {
-                return lock.clone();
-            }
-        }
-        // 写锁创建新条目（可能有并发竞争，用 entry API 确保唯一）
+        // R4.3l: 直接使用写锁 + entry API，消除"先读后写"的 TOCTOU 竞态窗口。
+        // entry().or_insert_with() 在写锁保护下原子完成"检查并创建"，
+        // 已存在条目时仅读取不修改，性能与读锁快速路径相当。
         let mut locks = self.session_save_locks.write().await;
         locks
             .entry(session_id.to_string())
