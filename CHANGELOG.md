@@ -4,6 +4,100 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.86] - 2026-07-23
+
+### 第七轮全面审计与修复（R7）
+
+通过四维度并行审计（并发安全、错误处理、安全性、GUI 前端），发现并修复 10 项缺陷，覆盖 SSRF 重定向绕过、HTTP 日期解析 panic、沙箱默认白名单高危命令、写锁持有期间阻塞 IO、React 事件监听器泄漏等问题。
+
+#### R7.3a: HTTP 日期解析 u32 下溢 panic
+
+**问题**：`parse_http_date` 中 `day: u32` 未校验范围，`days_from_civil` 中 `d - 1` 在 `day=0` 时 u32 下溢 panic。
+
+**修复**：添加 day（1-31）、hour（0-23）、minute（0-59）、second（0-59）范围校验。
+
+**文件**：`crates/cncoder-models/src/provider.rs`
+
+#### R7.3b: HTTP 重定向 SSRF 绕过
+
+**问题**：`execute_http_request` 对初始 URL 做 `is_internal_address` 校验，但 `Policy::limited(10)` 跟随重定向时不重新校验目标地址，攻击者可通过外部 302 重定向到内网地址绕过 SSRF 防护。
+
+**修复**：改用 `Policy::custom` 自定义重定向策略，每次重定向前校验目标协议（仅 http/https）和地址（`is_internal_address`），同时保留最多 10 次重定向限制。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R7.3c: 沙箱默认白名单包含高危命令
+
+**问题**：`SandboxConfig::default().allowed_commands` 包含 `docker`/`docker-compose`/`ssh`/`scp`/`curl`/`wget`/`find`/`chmod`/`powershell`/`pwsh`/`cmd` 等高危命令，可被用于逃逸沙箱或执行破坏性操作。
+
+**修复**：从默认白名单移除所有高危命令（docker 可挂载主机文件系统、ssh 可远程执行、curl/wget 可下载任意文件、find 支持 -exec/-delete、powershell/cmd 可派生任意子命令），用户如有需要可在配置文件中显式添加。
+
+**文件**：`crates/cncoder-sandbox/src/config.rs`
+
+#### R7.3d: multi_file_edit 回滚失败消息误导
+
+**问题**：写入失败后执行回滚，但回滚结果被 `let _ =` 静默丢弃，错误消息始终声称"已回滚到事务开始前状态"，即使回滚失败也可能存在残留修改。
+
+**修复**：捕获回滚结果，区分"已回滚到事务开始前状态"与"回滚失败，可能存在残留修改"两种消息。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R7.3e: useAgent 超时提示与实际值不一致
+
+**问题**：`NO_EVENT_TIMEOUT_MS = 30_000`（30 秒），但注释和错误文案写"15 秒"，误导用户。
+
+**修复**：将注释和错误文案统一为"30 秒"。
+
+**文件**：`gui/src/hooks/useAgent.ts`
+
+#### R7.3h: Dashboard 并行加载单接口失败导致整体失败
+
+**问题**：`fetchStats` 和 `handleRefresh` 使用 `Promise.all`，任一接口失败则整体 reject，两个 `setStats`/`setSessions` 都不执行，仪表盘完全无数据。
+
+**修复**：改用 `Promise.allSettled`，对每个结果独立处理，单接口失败只显示对应错误，不影响其他接口数据。
+
+**文件**：`gui/src/components/Dashboard.tsx`
+
+#### R7.3i: InlineEditDiff 事件监听器每次渲染重新注册
+
+**问题**：`useEffect` 无依赖数组，每次渲染都 `addEventListener`/`removeEventListener`，造成不必要的开销和潜在的监听器泄漏。
+
+**修复**：`handleKeyDown` 用 `useCallback` 包裹（依赖 `[onAccept, onReject]`），`useEffect` 添加 `[handleKeyDown]` 依赖数组。
+
+**文件**：`gui/src/components/InlineEditInput.tsx`
+
+#### R7.3j: ReferencesWidget 事件监听器每次渲染重新注册
+
+**问题**：同 R7.3i，`useEffect` 无依赖数组。
+
+**修复**：`handleKeyDown` 用 `useCallback` 包裹（依赖 `[selectedIndex, references, onJumpTo, onClose]`），`useEffect` 添加 `[handleKeyDown]` 依赖数组。
+
+**文件**：`gui/src/components/ReferencesWidget.tsx`
+
+#### R7.3k: update_config 写锁持有期间执行阻塞 IO
+
+**问题**：`update_config` 在 `state.config.write().await` 持有写锁期间执行 `tokio::fs::canonicalize`（async IO）和 `config.save()`（同步 IO），阻塞所有读请求。
+
+**修复**：将 canonicalize 移到锁外执行（锁外校验 project_root），锁内仅修改内存字段并 clone 配置，锁外执行 save。
+
+**文件**：`crates/cncoder-server/src/handlers/config.rs`
+
+#### R7.3l: build_file_tree 同步 IO 阻塞 executor
+
+**问题**：`build_file_tree` 使用 `std::fs::read_dir`（同步 IO），被 async handler 直接调用时阻塞 tokio executor 线程。
+
+**修复**：两个调用点用 `tokio::task::spawn_blocking` 包裹，将同步 IO 移到阻塞线程池执行。
+
+**文件**：`crates/cncoder-server/src/handlers/files.rs`
+
+#### 测试修复: config 测试断言与实现不一致
+
+**问题**：R2.3e 将 `default_provider()`/`default_model()` 从 `"custom"`/`"custom-model-name"` 改为空字符串，但 3 个测试仍断言旧值，导致测试失败。
+
+**修复**：更新 `test_default_config`、`test_empty_toml_parse`、`test_partial_toml_parse` 的断言为空字符串。
+
+**文件**：`crates/cncoder-core/src/config.rs`
+
 ## [0.1.85] - 2026-07-23
 
 ### Token 节约与工具调用效率提升

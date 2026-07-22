@@ -120,15 +120,32 @@ export default function Dashboard() {
   const fetchStats = useCallback(async () => {
     try {
       setLoading(true);
-      // 并行加载仪表盘统计和会话列表
-      const [data, sessionList] = await Promise.all([
+      // R7.3h: 并行加载仪表盘统计和会话列表，任一失败不影响另一个
+      const [statsResult, sessionsResult] = await Promise.allSettled([
         invoke<DashboardStats>("get_dashboard_stats"),
         invoke<SessionMetadata[]>("list_sessions"),
       ]);
       if (!isMountedRef.current) return;
-      setStats(data);
-      setSessions(sessionList);
-      setError(null);
+      let hasError = false;
+      if (statsResult.status === "fulfilled") {
+        setStats(statsResult.value);
+      } else {
+        hasError = true;
+      }
+      if (sessionsResult.status === "fulfilled") {
+        setSessions(sessionsResult.value);
+      } else {
+        hasError = true;
+      }
+      if (hasError) {
+        const failedMsg = [
+          statsResult.status === "rejected" ? `统计: ${statsResult.reason}` : null,
+          sessionsResult.status === "rejected" ? `会话: ${sessionsResult.reason}` : null,
+        ].filter(Boolean).join("; ");
+        setError(failedMsg);
+      } else {
+        setError(null);
+      }
     } catch (e) {
       if (!isMountedRef.current) return;
       setError(String(e));
@@ -143,14 +160,31 @@ export default function Dashboard() {
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [data, sessionList] = await Promise.all([
+      const [statsResult, sessionsResult] = await Promise.allSettled([
         invoke<DashboardStats>("get_dashboard_stats"),
         invoke<SessionMetadata[]>("list_sessions"),
       ]);
       if (!isMountedRef.current) return;
-      setStats(data);
-      setSessions(sessionList);
-      setError(null);
+      let hasError = false;
+      if (statsResult.status === "fulfilled") {
+        setStats(statsResult.value);
+      } else {
+        hasError = true;
+      }
+      if (sessionsResult.status === "fulfilled") {
+        setSessions(sessionsResult.value);
+      } else {
+        hasError = true;
+      }
+      if (hasError) {
+        const failedMsg = [
+          statsResult.status === "rejected" ? `统计: ${statsResult.reason}` : null,
+          sessionsResult.status === "rejected" ? `会话: ${sessionsResult.reason}` : null,
+        ].filter(Boolean).join("; ");
+        setError(failedMsg);
+      } else {
+        setError(null);
+      }
     } catch (e) {
       if (!isMountedRef.current) return;
       setError(String(e));

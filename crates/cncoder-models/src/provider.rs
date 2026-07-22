@@ -773,6 +773,10 @@ fn parse_http_date(s: &str) -> Option<std::time::SystemTime> {
     }
 
     let day: u32 = parts[1].parse().ok()?;
+    // R7.3a: 校验 day 范围，防止 days_from_civil 中 `d - 1` 在 day=0 时 u32 下溢 panic
+    if day == 0 || day > 31 {
+        return None;
+    }
     let month = match parts[2] {
         "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
         "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8,
@@ -789,6 +793,10 @@ fn parse_http_date(s: &str) -> Option<std::time::SystemTime> {
     let hour: u32 = time_parts[0].parse().ok()?;
     let minute: u32 = time_parts[1].parse().ok()?;
     let second: u32 = time_parts[2].parse().ok()?;
+    // R7.3a: 校验时间范围（忽略闰秒 60）
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
 
     // 转换为 Unix 时间戳（假设 GMT），使用 checked 算术防止极端日期溢出
     days_from_civil(year, month, day)

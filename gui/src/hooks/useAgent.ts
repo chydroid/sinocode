@@ -321,12 +321,12 @@ export function useAgent() {
         images: images || null,
       });
       // invoke 成功后启动"无事件超时"检测
-      // 如果 15 秒内没有收到任何 agent-event，说明后端事件流可能异常
+      // 如果 30 秒内没有收到任何 agent-event，说明后端事件流可能异常
       if (noEventTimerRef.current) clearTimeout(noEventTimerRef.current);
       noEventTimerRef.current = setTimeout(() => {
         if (!firstEventReceivedRef.current && isRunningRef.current) {
           const diagMsg = [
-            "发送消息后 15 秒内未收到任何响应事件。可能的原因：",
+            "发送消息后 30 秒内未收到任何响应事件。可能的原因：",
             "1. 模型 API 返回了错误（请检查模型名是否正确、API Key 是否有效）",
             "2. 网络连接问题（请检查是否能访问模型 API 地址）",
             "3. 后端 Agent 异常（请查看日志：%APPDATA%\\cncoder\\logs\\app.log）",

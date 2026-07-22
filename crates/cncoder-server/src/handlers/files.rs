@@ -172,7 +172,10 @@ pub async fn get_file_tree(
         )));
     }
 
-    let tree = build_file_tree(&root_path, max_depth, 0)?;
+    let root_owned = root_path.to_path_buf();
+    let tree = tokio::task::spawn_blocking(move || build_file_tree(&root_owned, max_depth, 0))
+        .await
+        .map_err(|e| ApiError::internal(format!("文件树构建任务失败: {}", e)))??;
 
     Ok(Json(tree))
 }
@@ -204,7 +207,10 @@ pub async fn get_file_tree_post(
         )));
     }
 
-    let tree = build_file_tree(&root_path, max_depth, 0)?;
+    let root_owned = root_path.to_path_buf();
+    let tree = tokio::task::spawn_blocking(move || build_file_tree(&root_owned, max_depth, 0))
+        .await
+        .map_err(|e| ApiError::internal(format!("文件树构建任务失败: {}", e)))??;
 
     Ok(Json(tree))
 }

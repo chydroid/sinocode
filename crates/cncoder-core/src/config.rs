@@ -993,8 +993,8 @@ mod tests {
     fn test_default_config() {
         let config = CnCoderConfig::default();
 
-        assert_eq!(config.general.default_provider, "custom");
-        assert_eq!(config.general.default_model, "custom-model-name");
+        assert_eq!(config.general.default_provider, "");
+        assert_eq!(config.general.default_model, "");
         assert_eq!(config.general.context_window, 200_000);
         assert!(config.general.project_root.is_none());
         assert!(config.api_keys.is_empty());
@@ -1228,7 +1228,7 @@ default_provider = "deepseek"
         // 指定的值
         assert_eq!(config.general.default_provider, "deepseek");
         // 未指定的值使用默认值
-        assert_eq!(config.general.default_model, "custom-model-name");
+        assert_eq!(config.general.default_model, "");
         assert_eq!(config.general.context_window, 200_000);
         assert!(config.api_keys.is_empty());
         assert_eq!(config.agent.max_iterations, 50);
@@ -1239,8 +1239,8 @@ default_provider = "deepseek"
     #[test]
     fn test_empty_toml_parse() {
         let config: CnCoderConfig = toml::from_str("").unwrap();
-        assert_eq!(config.general.default_provider, "custom");
-        assert_eq!(config.general.default_model, "custom-model-name");
+        assert_eq!(config.general.default_provider, "");
+        assert_eq!(config.general.default_model, "");
         assert_eq!(config.general.context_window, 200_000);
     }
 

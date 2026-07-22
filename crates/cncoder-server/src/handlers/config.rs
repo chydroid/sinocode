@@ -50,21 +50,12 @@ pub async fn update_config(
     State(state): State<AppState>,
     Json(req): Json<UpdateConfigRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let mut config = state.config.write().await;
+    // R7.3k: 将 canonicalize 和 save 移到锁外执行，避免写锁持有期间
+    // 执行 async/sync IO 阻塞所有读请求
 
-    // 按字段更新
-    if let Some(provider) = req.default_provider {
-        config.general.default_provider = provider;
-    }
-    if let Some(model) = req.default_model {
-        config.general.default_model = model;
-    }
-    if let Some(window) = req.context_window {
-        config.general.context_window = window;
-    }
-    if let Some(root) = req.project_root {
-        // 校验 project_root 必须为已存在的目录，防止通过配置切换读写任意目录
-        let root_path = std::path::Path::new(&root);
+    // 1. 在锁外校验 project_root（async IO）
+    let canonical_root: Option<String> = if let Some(root) = req.project_root.as_ref() {
+        let root_path = std::path::Path::new(root);
         if !root_path.is_absolute() {
             return Err(ApiError::bad_request("project_root 必须为绝对路径"));
         }
@@ -74,17 +65,37 @@ pub async fn update_config(
         if !canonical.is_dir() {
             return Err(ApiError::bad_request("project_root 必须是目录"));
         }
-        config.general.project_root = Some(canonical.to_string_lossy().to_string());
-    }
-    if let Some(enabled) = req.network_enabled {
-        config.sandbox.network_enabled = enabled;
-    }
-    if let Some(strict) = req.strict_mode {
-        config.sandbox.strict_mode = strict;
-    }
+        Some(canonical.to_string_lossy().to_string())
+    } else {
+        None
+    };
 
-    // 保存配置到文件
-    config
+    // 2. 获取写锁，仅修改内存（快速），随后 clone 释放锁
+    let config_to_save = {
+        let mut config = state.config.write().await;
+        if let Some(provider) = req.default_provider {
+            config.general.default_provider = provider;
+        }
+        if let Some(model) = req.default_model {
+            config.general.default_model = model;
+        }
+        if let Some(window) = req.context_window {
+            config.general.context_window = window;
+        }
+        if let Some(canonical) = canonical_root {
+            config.general.project_root = Some(canonical);
+        }
+        if let Some(enabled) = req.network_enabled {
+            config.sandbox.network_enabled = enabled;
+        }
+        if let Some(strict) = req.strict_mode {
+            config.sandbox.strict_mode = strict;
+        }
+        config.clone()
+    }; // 写锁释放
+
+    // 3. 锁外执行 save（同步 IO，不阻塞读请求）
+    config_to_save
         .save()
         .map_err(|e| ApiError::config_save_failed(e.to_string()))?;
 

@@ -4152,15 +4152,21 @@ async fn execute_multi_file_edit(
     // ── 阶段三：逐文件写入，任一失败则回滚 ──
     for (i, (full_path, new_content)) in pending_writes.iter().enumerate() {
         if let Err(e) = tokio::fs::write(full_path, new_content).await {
-            // 写入失败：若开启了事务则回滚
-            if let (Some(cb), Some(id)) = (tx_callback, tx_id.as_ref()) {
-                let _ = cb.rollback_transaction(id).await;
-            }
+            // 写入失败：若开启了事务则回滚，并区分回滚成功/失败
+            let rollback_status = if let (Some(cb), Some(id)) = (tx_callback, tx_id.as_ref()) {
+                match cb.rollback_transaction(id).await {
+                    Ok(_) => "（已回滚到事务开始前状态）".to_string(),
+                    Err(re) => format!("（回滚失败，可能存在残留修改: {}）", re),
+                }
+            } else {
+                String::new()
+            };
             return Err(ToolError::ExecutionFailed {
                 tool: "multi_file_edit".to_string(),
                 message: format!(
-                    "写入文件 '{}' 失败（已回滚到事务开始前状态）: {}",
+                    "写入文件 '{}' 失败{}: {}",
                     full_path.display(),
+                    rollback_status,
                     e
                 ),
             });
@@ -7732,7 +7738,34 @@ fn get_http_request_client(
     cell.get_or_init(|| {
         let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60));
         builder = builder.redirect(if follow_redirects {
-            reqwest::redirect::Policy::limited(10)
+            // R7.3b: 自定义重定向策略，每次重定向前校验目标地址，
+            // 防止通过重定向绕过初始 URL 的 SSRF 校验
+            reqwest::redirect::Policy::custom(move |attempt| {
+                // 先提取所有需要的数据（owned），释放对 attempt 的借用，
+                // 以便后续 attempt.error()/follow()/stop() 可以 move attempt
+                let url = attempt.url();
+                let scheme = url.scheme().to_string();
+                let host = url.host_str().map(|h| h.to_string());
+
+                if scheme != "http" && scheme != "https" {
+                    return attempt.error(format!(
+                        "不允许的重定向协议: {}",
+                        scheme
+                    ));
+                }
+                if let Some(ref host) = host {
+                    if is_internal_address(host, true) {
+                        return attempt.error(format!(
+                            "重定向目标为内网地址，已阻止: {}",
+                            host
+                        ));
+                    }
+                }
+                if attempt.previous().len() >= 10 {
+                    return attempt.stop();
+                }
+                attempt.follow()
+            })
         } else {
             reqwest::redirect::Policy::none()
         });

@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { FiCheck, FiX, FiLoader } from "react-icons/fi";
 
 interface InlineEditInputProps {
@@ -80,7 +80,7 @@ interface InlineEditDiffProps {
 }
 
 export function InlineEditDiff({ position, originalText, modifiedText, onAccept, onReject }: InlineEditDiffProps) {
-  const handleKeyDown = (e: KeyboardEvent) => {
+  const handleKeyDown = useCallback((e: KeyboardEvent) => {
     if (e.key === "Escape") {
       e.preventDefault();
       onReject();
@@ -88,12 +88,12 @@ export function InlineEditDiff({ position, originalText, modifiedText, onAccept,
       e.preventDefault();
       onAccept();
     }
-  };
+  }, [onAccept, onReject]);
 
   useEffect(() => {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  });
+  }, [handleKeyDown]);
 
   return (
     <div

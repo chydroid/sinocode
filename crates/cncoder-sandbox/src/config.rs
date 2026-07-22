@@ -72,6 +72,15 @@ impl Default for SandboxConfig {
                 "raw.githubusercontent.com".to_string(),
                 "objects.githubusercontent.com".to_string(),
             ],
+            // R7.3c: 默认白名单仅包含相对安全的开发工具命令
+            // 高危命令（docker/ssh/scp/curl/wget/find/chmod/powershell/pwsh/cmd）已移除：
+            //   - docker/docker-compose: 可挂载主机文件系统逃逸沙箱
+            //   - ssh/scp: 可远程执行/传输，绕过本机沙箱
+            //   - curl/wget: 可下载任意文件（已有 http_request/web_fetch 工具替代）
+            //   - find: -exec/-delete 可执行任意命令（已有 search_files/grep 工具替代）
+            //   - chmod: 修改文件权限
+            //   - powershell/pwsh/cmd: 可派生任意子命令，绕过白名单
+            // 用户如有需要可在配置文件中显式添加
             allowed_commands: vec![
                 "ls".to_string(), "cat".to_string(), "grep".to_string(),
                 "git".to_string(), "cargo".to_string(), "npm".to_string(),
@@ -84,18 +93,14 @@ impl Default for SandboxConfig {
                 "vitest".to_string(), "jest".to_string(), "pytest".to_string(),
                 "go".to_string(), "java".to_string(), "javac".to_string(),
                 "mvn".to_string(), "gradle".to_string(),
-                "docker".to_string(), "docker-compose".to_string(),
-                "ssh".to_string(), "scp".to_string(),
-                "curl".to_string(), "wget".to_string(),
                 "mkdir".to_string(), "rmdir".to_string(), "cp".to_string(),
                 "mv".to_string(), "touch".to_string(), "echo".to_string(),
                 "head".to_string(), "tail".to_string(), "wc".to_string(),
-                "find".to_string(), "which".to_string(), "where".to_string(),
+                "which".to_string(), "where".to_string(),
                 "type".to_string(), "sort".to_string(), "uniq".to_string(),
-                "diff".to_string(), "chmod".to_string(), "cd".to_string(),
+                "diff".to_string(), "cd".to_string(),
                 "pwd".to_string(), "env".to_string(), "set".to_string(),
-                "powershell".to_string(), "pwsh".to_string(),
-                "cmd".to_string(), "tasklist".to_string(),
+                "tasklist".to_string(),
             ],
             forbidden_commands: vec![
                 "rm -rf /".to_string(), "mkfs".to_string(), "dd if=".to_string(),

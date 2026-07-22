@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { FiX, FiFileText } from "react-icons/fi";
 import { accessibleClick } from "../utils/a11y";
 
@@ -33,7 +33,7 @@ export default function ReferencesWidget({ position, references, onJumpTo, onClo
 
   const getFileName = (path: string) => path.split(/[\\/]/).pop() || path;
 
-  const handleKeyDown = (e: KeyboardEvent) => {
+  const handleKeyDown = useCallback((e: KeyboardEvent) => {
     if (e.key === "Escape") {
       e.preventDefault();
       onClose();
@@ -48,12 +48,12 @@ export default function ReferencesWidget({ position, references, onJumpTo, onClo
       onJumpTo(references[selectedIndex].filePath, references[selectedIndex].line);
       onClose();
     }
-  };
+  }, [selectedIndex, references, onJumpTo, onClose]);
 
   useEffect(() => {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  });
+  }, [handleKeyDown]);
 
   useEffect(() => {
     const el = listRef.current?.children[selectedIndex] as HTMLElement;
