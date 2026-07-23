@@ -257,9 +257,17 @@ impl App {
         // - 如果已结束且 panic，写 error 日志并重置 is_generating
         if let Some(handle) = self.inference_task.take() {
             if handle.is_finished() {
-                // 已完成的任务不再需要手动 abort；记录 panic 状态以排查
-                tracing::debug!("上一个推理任务已结束（可能包含 panic），详见日志");
-                // 不再 await 它（会消耗 JoinHandle）；TUI 状态会通过正常事件流重置
+                // R14-F1: 任务已结束（可能 panic），但若未通过正常事件流重置，
+                // is_generating 仍为 true 会导致 TUI 死锁（无法发送新消息）。
+                // 主动重置状态，让用户能继续操作。
+                if self.is_generating {
+                    tracing::error!("上一个推理任务已结束但 is_generating 未重置（可能 panic），强制重置");
+                    self.is_generating = false;
+                    self.status = AppStatus::Idle;
+                    self.current_output = "[推理任务异常终止（可能 panic），已强制重置状态]".to_string();
+                } else {
+                    tracing::debug!("上一个推理任务已正常结束");
+                }
             } else {
                 // 仍运行中：保留以供后续状态检查
                 self.inference_task = Some(handle);
@@ -560,9 +568,11 @@ impl App {
                     let completed_tool_calls: Vec<ToolCall> = self
                         .tool_calls
                         .iter()
-                        .filter(|tc| !tc.name.is_empty())
-                        .map(|tc| ToolCall {
-                            id: format!("call_{}", tc.name),
+                        .enumerate()
+                        .filter(|(_, tc)| !tc.name.is_empty())
+                        .map(|(idx, tc)| ToolCall {
+                            // R14-F2: 使用索引+名称生成唯一 ID，避免同工具多次调用时 ID 冲突
+                            id: format!("call_{}_{}", idx, tc.name),
                             call_type: "function".to_string(),
                             function: cncoder_models::types::FunctionCall {
                                 name: tc.name.clone(),
@@ -989,7 +999,7 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            " v0.1.0-alpha",
+            format!(" v{}", env!("CARGO_PKG_VERSION")),
             Style::default().fg(Color::DarkGray),
         ),
         Span::raw(" │ "),

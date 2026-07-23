@@ -352,6 +352,18 @@ pub async fn chat(
             )
             .await;
         } else {
+            // R14-F9: provider 为 None 时也保存用户消息，防止用户输入丢失
+            let save_lock = state_clone.get_save_lock(&session_id_clone).await;
+            let _save_guard = save_lock.lock().await;
+            save_chat_history(
+                &session_store,
+                &session_id_clone,
+                &messages,
+                &user_message,
+                &model_clone,
+            )
+            .await;
+
             let _ = tx
                 .send(SseEvent::Error {
                     message: ApiError::no_provider().message,

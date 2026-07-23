@@ -4,6 +4,116 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.93] - 2026-07-23
+
+### 第十四轮功能完成性审计与修复（R14）
+
+通过六维度并行审计（cncoder-core / cncoder-tools+codegraph / plugins+sandbox+models / server+cli / GUI 前端 / 前后端 API 契约），总计发现 59 项问题（6 High / 29 Medium / 24 Low）。前后端 API 契约一致性良好（0 高危，前端所有 invoke 调用均有后端注册）。本轮聚焦修复 12 项 High/Medium 缺陷，覆盖 TUI panic 后状态死锁、工具调用 ID 冲突、Terminal 多标签半实现、edit_transaction unwrap 竞态、Windows Job Object 静默失效、unreachable! panic 风险、provider None 时用户消息丢失等。
+
+#### R14-F1: TUI panic 后重置 is_generating
+
+**问题**：`tui.rs` 的 `send_message` 检测到上一个推理任务已结束（可能 panic）时，未重置 `is_generating` 状态，导致 TUI 死锁无法发送新消息。
+
+**修复**：任务已结束且 `is_generating` 仍为 true 时，强制重置状态为 Idle 并提示用户。
+
+**文件**：`crates/cncoder-cli/src/tui.rs`
+
+#### R14-F2: TUI 工具调用 ID 唯一化
+
+**问题**：`tui.rs` 的 `StreamDone` 事件处理使用 `format!("call_{}", tc.name)` 生成工具调用 ID，同一工具被多次调用时 ID 重复，导致 tool_result 无法正确配对。
+
+**修复**：改用 `format!("call_{}_{}", idx, tc.name)` 包含索引，保证唯一性。
+
+**文件**：`crates/cncoder-cli/src/tui.rs`
+
+#### R14-F3: Terminal 移除多标签 UI
+
+**问题**：`Terminal.tsx` UI 暴露多标签功能（addTab/closeTab/标签切换栏），但所有标签共享同一个 `useTerminal()` 实例，切换标签时输出/历史/运行状态不会隔离，造成用户困惑。
+
+**修复**：移除多标签 UI，简化为单标签，消除用户困惑。
+
+**文件**：`gui/src/components/Terminal.tsx`
+
+#### R14-F4: edit_transaction unwrap 改为 ok_or_else
+
+**问题**：`edit_transaction.rs:242` 的 `rollback` 中 `unwrap()` 与前面的 `if let Some` 逻辑矛盾，并发删除事务后可能 panic。
+
+**修复**：改为 `ok_or_else` 返回错误。
+
+**文件**：`crates/cncoder-core/src/edit_transaction.rs`
+
+#### R14-F5: Windows Job Object 失败增加 warn 日志
+
+**问题**：`os_sandbox.rs` 的 `AssignProcessToJobObject` 失败被静默忽略，沙箱资源限制可能静默失效，用户以为命令在沙箱内运行实际无限制。
+
+**修复**：分配失败时记录 warn 日志，让用户知道沙箱限制未生效。
+
+**文件**：`crates/cncoder-sandbox/src/os_sandbox.rs`
+
+#### R14-F6: MessageContent Deref 文档增强
+
+**问题**：`types.rs` 的 `Deref for MessageContent` 对 Blocks 变体返回空字符串，隐式 Deref 调用可能得到空内容。
+
+**修复**：添加文档注释明确警告，调用方应使用 `as_text()` 获取完整文本。
+
+**文件**：`crates/cncoder-models/src/types.rs`
+
+#### R14-F7: CLI unreachable! 改为安全返回
+
+**问题**：`main.rs:4827` 的 `unreachable!("SubagentWorker 应在欢迎横幅前处理")` 在命令分发中存在 panic 风险，未来重构改变处理顺序会崩溃。
+
+**修复**：改为 `tracing::error!` + `return Ok(())`。
+
+**文件**：`crates/cncoder-cli/src/main.rs`
+
+#### R14-F8: headless 未知 provider 增加 warn 日志
+
+**问题**：`headless.rs` 的 `create_headless_router` 中未知 provider 类型静默回退到 OpenAI，无任何日志提示。
+
+**修复**：回退时记录 warn 日志。
+
+**文件**：`crates/cncoder-cli/src/headless.rs`
+
+#### R14-F9: provider None 时保存用户消息
+
+**问题**：`chat.rs` 的 provider 为 None 时仅发送 Error 事件，用户消息未被持久化，导致用户输入丢失。
+
+**修复**：在 else 分支中也调用 `save_chat_history` 保存用户消息。
+
+**文件**：`crates/cncoder-server/src/handlers/chat.rs`
+
+#### R14-F10: archive create unreachable! 改为 Err
+
+**问题**：`executor.rs:6939` 的 `unreachable!()` 与同文件 extract 模式（已改为返回 Err）不一致，未来新增格式时会 panic。
+
+**修复**：改为 `Err(format!("未知的归档格式: ..."))`，与 extract 模式保持一致。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R14-F11: Settings 空 catch 增加 console.error
+
+**问题**：`Settings.tsx:1061` 的 `invoke("set_config", ...).catch(() => {})` 在组件卸载时静默丢弃 API Key 持久化错误。
+
+**修复**：增加 `console.error` 记录失败原因。
+
+**文件**：`gui/src/components/Settings.tsx`
+
+#### R14-F12: permission create_dir_all 失败增加日志
+
+**问题**：`permission.rs` 的 `save_persistent_rules` 和 `save_to_file` 中 `create_dir_all` 失败被静默忽略。
+
+**修复**：失败时记录 warn 日志。
+
+**文件**：`crates/cncoder-sandbox/src/permission.rs`
+
+#### R14 附加修复: TUI 版本号硬编码
+
+**问题**：`tui.rs:992` 标题栏版本号硬编码为 `v0.1.0-alpha`，未使用 `env!("CARGO_PKG_VERSION")`，与实际版本不一致。
+
+**修复**：改为 `format!(" v{}", env!("CARGO_PKG_VERSION"))`。
+
+**文件**：`crates/cncoder-cli/src/tui.rs`
+
 ## [0.1.92] - 2026-07-23
 
 ### 第十三轮全面审计与修复（R13）

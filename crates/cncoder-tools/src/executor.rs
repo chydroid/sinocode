@@ -6936,7 +6936,8 @@ async fn execute_archive(
                             .map_err(|e| e.to_string()),
                         "tar_gz" => create_tar(&source, &archive_path, true)
                             .map_err(|e| e.to_string()),
-                        _ => unreachable!(),
+                        // R14-F10: 改为返回错误，与 extract 模式保持一致
+                        _ => Err(format!("未知的归档格式: {}（仅支持 zip/tar/tar_gz）", format)),
                     }
                 }
             });

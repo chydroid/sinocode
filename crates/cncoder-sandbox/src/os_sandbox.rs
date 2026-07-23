@@ -493,8 +493,16 @@ async fn execute_with_process_limits(
     if let Some(pid) = child.id() {
         let handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) };
         if let Ok(handle) = handle {
-            let _ = unsafe { AssignProcessToJobObject(job.0, handle) };
+            // R14-F5: Job Object 分配失败时记录 warn，让用户知道沙箱限制未生效
+            if unsafe { AssignProcessToJobObject(job.0, handle) }.is_err() {
+                tracing::warn!(
+                    "AssignProcessToJobObject 失败 (pid={})，沙箱资源限制未生效",
+                    pid
+                );
+            }
             let _ = unsafe { CloseHandle(handle) };
+        } else {
+            tracing::warn!("OpenProcess 失败 (pid={})，无法加入 Job Object", pid);
         }
     }
 

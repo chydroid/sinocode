@@ -1058,7 +1058,10 @@ export default function Settings({ onClose }: SettingsProps) {
         clearTimeout(customInstructionsTimerRef.current);
       }
       Object.entries(pendingApiKeysRef.current).forEach(([provider, value]) => {
-        invoke("set_config", { key: `api_key.${provider}`, value }).catch(() => {});
+        // R14-F11: 记录 API Key 持久化失败，便于排查
+        invoke("set_config", { key: `api_key.${provider}`, value }).catch((e) => {
+          console.error(`API Key 持久化失败 (provider=${provider}):`, e);
+        });
       });
     };
   }, []);

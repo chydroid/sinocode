@@ -238,7 +238,10 @@ impl PermissionManager {
 
         // 确保目录存在
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            // R14-F12: 记录目录创建失败，便于排查
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                tracing::warn!("创建 approval_rules 目录失败: {}", e);
+            }
         }
 
         match serde_json::to_string_pretty(&all_rules) {
@@ -555,7 +558,10 @@ impl PermissionManager {
     /// 保存权限列表到文件
     pub fn save_to_file(&self, path: &Path) -> SandboxResult<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
+            // R14-F12: 记录目录创建失败
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                tracing::warn!("创建权限文件目录失败: {}", e);
+            }
         }
         let content = serde_json::to_string_pretty(&self.permissions)
             .map_err(|e| SandboxError::ConfigError(format!("序列化权限失败: {}", e)))?;

@@ -4823,8 +4823,10 @@ async fn main_inner() -> anyhow::Result<()> {
             Commands::Help => handle_help()?,
             Commands::Completions { shell } => handle_completions(shell)?,
             Commands::SubagentWorker { .. } => {
-                // 已在前面处理，此处 unreachable
-                unreachable!("SubagentWorker 应在欢迎横幅前处理")
+                // R14-F7: 已在前面处理，正常不会走到这里。
+                // 改为安全返回而非 unreachable!，防止未来重构改变处理顺序时 panic。
+                tracing::error!("SubagentWorker 未在欢迎横幅前处理，可能是代码逻辑错误");
+                return Ok(());
             }
         }
         return Ok(());

@@ -239,7 +239,10 @@ impl EditTransactionManager {
             tx.state = TransactionState::RolledBack;
             tx.updated_at = Utc::now();
         }
-        Ok(txs.get(tx_id).cloned().unwrap())
+        // R14-F4: 使用 ok_or_else 替代 unwrap，防止并发删除后 panic
+        txs.get(tx_id)
+            .cloned()
+            .ok_or_else(|| CoreError::Internal(format!("事务不存在: {}", tx_id)))
     }
 
     /// 标记事务失败（记录失败原因，不自动回滚）

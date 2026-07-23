@@ -1,26 +1,15 @@
 import { useState, useRef, useEffect, useCallback } from "react";
-import { FiX, FiPlus, FiTrash2, FiChevronDown } from "react-icons/fi";
+import { FiTrash2, FiChevronDown } from "react-icons/fi";
 import { invoke } from "@tauri-apps/api/core";
 import { useTerminal } from "../hooks/useTerminal";
-import { accessibleClick } from "../utils/a11y";
-
-// 终端标签页
-interface TerminalTab {
-  id: string;
-  title: string;
-}
 
 interface TerminalProps {
   onClose: () => void;
 }
 
 export default function Terminal({ onClose }: TerminalProps) {
-  // 多标签页支持
-  const [tabs, setTabs] = useState<TerminalTab[]>([
-    { id: "1", title: "终端 1" },
-  ]);
-  const [activeTabId, setActiveTabId] = useState("1");
-  const tabCounterRef = useRef(1);
+  // R14-F3: 移除多标签 UI（原实现所有标签共享同一 useTerminal 实例，
+  // 切换标签时输出/历史/运行状态不会隔离，造成用户困惑）
   const [appVersion, setAppVersion] = useState("...");
 
   // 获取应用版本号
@@ -30,8 +19,6 @@ export default function Terminal({ onClose }: TerminalProps) {
       .catch(() => setAppVersion("unknown"));
   }, []);
 
-  // 每个标签页有独立的 terminal hook 实例
-  // 为简化实现，当前使用单个终端实例
   const { outputs, isRunning, executeCommand, clearOutputs, navigateHistory } =
     useTerminal();
 
@@ -104,30 +91,6 @@ export default function Terminal({ onClose }: TerminalProps) {
     [handleSubmit, isRunning, clearOutputs, navigateHistory, input.length]
   );
 
-  // 新建终端标签页
-  const addTab = useCallback(() => {
-    tabCounterRef.current += 1;
-    const newId = String(tabCounterRef.current);
-    setTabs((prev) => [...prev, { id: newId, title: `终端 ${newId}` }]);
-    setActiveTabId(newId);
-  }, []);
-
-  // 关闭终端标签页
-  const closeTab = useCallback(
-    (id: string) => {
-      if (tabs.length <= 1) {
-        onClose();
-        return;
-      }
-      const newTabs = tabs.filter((t) => t.id !== id);
-      setTabs(newTabs);
-      if (activeTabId === id) {
-        setActiveTabId(newTabs[newTabs.length - 1].id);
-      }
-    },
-    [tabs, activeTabId, onClose]
-  );
-
   return (
     <div
       className="flex flex-col h-full font-mono text-sm"
@@ -144,46 +107,9 @@ export default function Terminal({ onClose }: TerminalProps) {
           borderColor: "var(--terminal-border)",
         }}
       >
-        {/* 标签页 */}
-        <div className="flex items-center gap-1" role="tablist" aria-label="终端标签页">
-          {tabs.map((tab) => (
-            <div
-              key={tab.id}
-              className={`flex items-center gap-1 px-3 py-1 rounded-t text-xs cursor-pointer transition-colors ${
-                tab.id === activeTabId
-                  ? "border-t-2 border-accent"
-                  : "opacity-60 hover:opacity-100"
-              }`}
-              style={{
-                backgroundColor:
-                  tab.id === activeTabId
-                    ? "var(--terminal-bg)"
-                    : "var(--terminal-toolbar)",
-                color: tab.id === activeTabId ? "var(--terminal-text)" : "var(--terminal-cursor)",
-              }}
-              aria-selected={tab.id === activeTabId}
-              {...accessibleClick(() => setActiveTabId(tab.id), "tab")}
-            >
-              <span>{tab.title}</span>
-              <button
-                className="ml-1 hover:text-error transition-colors"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeTab(tab.id);
-                }}
-                title="关闭标签页"
-              >
-                <FiX className="w-3 h-3" />
-              </button>
-            </div>
-          ))}
-          <button
-            className="p-1 opacity-60 hover:opacity-100 transition-opacity"
-            onClick={addTab}
-            title="新建终端 (Ctrl+Shift+`)"
-          >
-            <FiPlus className="w-3.5 h-3.5" />
-          </button>
+        {/* 终端标题 */}
+        <div className="flex items-center gap-1 px-3 py-1 text-xs">
+          <span style={{ color: "var(--terminal-text)" }}>终端</span>
         </div>
 
         {/* 操作按钮 */}

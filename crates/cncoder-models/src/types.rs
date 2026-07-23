@@ -140,6 +140,9 @@ impl std::fmt::Display for MessageContent {
     }
 }
 
+/// R14-F6: 注意 — Deref 对 Blocks 变体返回空字符串。
+/// 调用方不应通过 Deref 隐式访问 MessageContent 内容，
+/// 应始终使用 `as_text()` 获取完整文本。
 impl std::ops::Deref for MessageContent {
     type Target = str;
     fn deref(&self) -> &Self::Target {

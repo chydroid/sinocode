@@ -477,6 +477,12 @@ fn create_headless_router(config: &CnCoderConfig, model: &str) -> anyhow::Result
                     Arc::new(OpenAiProvider::new(pc)?)
                 }
                 _ => {
+                    // R14-F8: 未知 provider_type 回退到 OpenAI 兼容模式，记录 warn
+                    tracing::warn!(
+                        "未知 provider_type '{}' (provider={}), 回退到 openai 兼容模式",
+                        entry.provider_type,
+                        entry.name
+                    );
                     let key = api_key.unwrap_or_default();
                     let mut pc = ProviderConfig::openai(&key);
                     pc.default_model = entry.model.clone();
