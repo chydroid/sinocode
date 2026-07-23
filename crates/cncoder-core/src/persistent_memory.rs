@@ -151,6 +151,9 @@ impl PersistentMemoryStore {
             .map_err(|e| CoreError::Internal(format!("设置 WAL 失败: {}", e)))?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(|e| CoreError::Internal(format!("设置 synchronous 失败: {}", e)))?;
+        // R13-F1: 设置 busy_timeout，防止并发写时立即返回 SQLITE_BUSY
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(|e| CoreError::Internal(format!("设置 busy_timeout 失败: {}", e)))?;
 
         // 创建表 + FTS5 全文索引
         conn.execute_batch(
@@ -563,6 +566,25 @@ impl PersistentMemoryStore {
         // 截断到 limit
         results.truncate(limit);
         Ok(results)
+    }
+
+    /// R13-F18: 重建 FTS5 全文索引。
+    ///
+    /// 当触发器因外部修改、磁盘错误等原因导致 FTS5 索引与主表不一致时，
+    /// 调用此方法可强制重建索引。内部执行 `INSERT INTO memories_fts(memories_fts) VALUES('rebuild')`。
+    pub fn rebuild_fts_index(&self) -> CoreResult<()> {
+        // R12-F14: Mutex poisoned 时强制恢复
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
+        conn.execute(
+            "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
+            [],
+        )
+        .map_err(|e| CoreError::Internal(format!("重建 FTS5 索引失败: {}", e)))?;
+        info!("FTS5 全文索引已重建");
+        Ok(())
     }
 
     /// 按类别列出记忆

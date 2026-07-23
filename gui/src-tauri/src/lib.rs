@@ -5096,6 +5096,9 @@ async fn resume_session(
     // 清除审批通道（与 stop_inference/new_session 保持一致）
     *state.approval_tx.write().await = None;
 
+    // R13-F14: 清理 cancel_token，避免切换会话后 stop_inference 读到陈旧 token
+    *state.cancel_token.write().await = None;
+
     // 从存储加载会话数据
     let data = state
         .session_store
@@ -5174,6 +5177,9 @@ async fn new_session(
         let mut tx = state.approval_tx.write().await;
         *tx = None;
     }
+
+    // R13-F14: 清理 cancel_token，与 load_session 保持一致
+    *state.cancel_token.write().await = None;
 
     tracing::info!("创建新会话: {}", session_id);
     Ok(session_id)

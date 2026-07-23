@@ -761,7 +761,8 @@ impl ToolExecutor {
             .get(tool_name)
             .ok_or_else(|| ToolError::ToolNotFound(tool_name.to_string()))?;
 
-        tracing::debug!("执行工具: {} (参数: {})", tool_name, args);
+        // R13-F7: 不在 debug 日志记录完整参数（可能含敏感信息如文件内容/token）
+        tracing::debug!("执行工具: {}", tool_name);
 
         // 6.5. 自定义工具走自定义命令执行路径
         if matches!(tool.category, ToolCategory::Custom(_)) {
@@ -2937,7 +2938,7 @@ pub fn truncate_output_smart(content: &str, max_chars: usize) -> String {
     format!(
         "{}\n\n... [已截断 {} 字符] ...\n\n{}",
         head,
-        content.len() - max_chars,
+        content.chars().count() - max_chars, // R13-F15: 显示字符数而非字节数
         tail
     )
 }
@@ -3346,7 +3347,8 @@ async fn execute_read_file(
         let lines: Vec<&str> = content.lines().collect();
         let start = offset.min(lines.len());
         let end = match limit {
-            Some(l) => (start + l as usize).min(lines.len()),
+            // R13-F2: 使用 saturating_add 防止 limit 极大值导致整数溢出 panic
+            Some(l) => start.saturating_add(l as usize).min(lines.len()),
             None => lines.len(),
         };
         // 带行号输出
@@ -11070,7 +11072,7 @@ async fn execute_clipboard_write(
 
     Ok(ToolExecutionResult::success(
         "clipboard_write",
-        format!("已写入剪贴板 ({} 字符)", text.len()),
+        format!("已写入剪贴板 ({} 字符)", text.chars().count()), // R13-F15: 显示字符数而非字节数
     ))
 }
 

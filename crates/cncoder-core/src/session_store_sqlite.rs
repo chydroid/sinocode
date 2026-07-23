@@ -52,6 +52,9 @@ impl SqliteIndex {
         // 正常同步级别（兼顾性能与安全）
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(|e| CoreError::SessionError(format!("设置 synchronous 失败: {}", e)))?;
+        // R13-F1: 设置 busy_timeout，防止并发写时立即返回 SQLITE_BUSY
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(|e| CoreError::SessionError(format!("设置 busy_timeout 失败: {}", e)))?;
 
         // 创建表结构
         conn.execute_batch(

@@ -348,8 +348,8 @@ fn glob_to_regex(pattern: &str) -> regex::Regex {
         match ch {
             '*' => out.push_str(".*"),
             '?' => out.push('.'),
-            // 转义正则元字符
-            c if "+^${}()|[]\\".contains(c) => {
+            // 转义正则元字符（R13-F8: 补齐 `.` 转义，避免点号被当通配符）
+            c if "+^$.{}()|[]\\".contains(c) => {
                 out.push('\\');
                 out.push(c);
             }

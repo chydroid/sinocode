@@ -480,17 +480,33 @@ impl SessionStore {
                     // 使用 serde_json::Value 部分解析，避免反序列化完整 SessionData
                     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
                         if let Some(state) = value.get("agent_loop_state") {
+                            // R13-F19: 兼容字符串形式的数值（历史会话格式变更）
                             let cost = state
                                 .get("total_cost_usd")
                                 .and_then(|v| v.as_f64())
+                                .or_else(|| {
+                                    state.get("total_cost_usd")
+                                        .and_then(|v| v.as_str())
+                                        .and_then(|s| s.parse::<f64>().ok())
+                                })
                                 .unwrap_or(0.0);
                             let input = state
                                 .get("total_input_tokens")
                                 .and_then(|v| v.as_u64())
+                                .or_else(|| {
+                                    state.get("total_input_tokens")
+                                        .and_then(|v| v.as_str())
+                                        .and_then(|s| s.parse::<u64>().ok())
+                                })
                                 .unwrap_or(0);
                             let output = state
                                 .get("total_output_tokens")
                                 .and_then(|v| v.as_u64())
+                                .or_else(|| {
+                                    state.get("total_output_tokens")
+                                        .and_then(|v| v.as_str())
+                                        .and_then(|s| s.parse::<u64>().ok())
+                                })
                                 .unwrap_or(0);
 
                             total_cost_usd += cost;

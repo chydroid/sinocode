@@ -309,7 +309,8 @@ pub async fn chat(
                             let content = r.content.unwrap_or_default();
                             (r.success, content)
                         }
-                        Err(e) => (false, format!("{{\"error\": \"{}\"}}", e)),
+                        // R13-F4: 使用 serde_json 构造 JSON，避免错误消息含引号/反斜杠时破坏 JSON 格式
+                        Err(e) => (false, serde_json::json!({"error": e.to_string()}).to_string()),
                     };
 
                     // 发送 ToolResult 事件
@@ -556,6 +557,10 @@ async fn save_chat_history(
 
         // 记录本次使用的模型
         data.model = Some(model.to_string());
+
+        // R13-F11: 推理结束后更新会话状态为 WaitingForUser，
+        // 避免崩溃恢复后 status 仍为 Running 导致前端显示"运行中"但实际无任务
+        data.status = cncoder_core::session::SessionStatus::WaitingForUser;
 
         // 如果没有标题，用第一条用户消息设置标题
         if data.title.is_none() {

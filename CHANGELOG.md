@@ -4,6 +4,172 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.92] - 2026-07-23
+
+### 第十三轮全面审计与修复（R13）
+
+通过六维度并行审计（数据完整性、数值与边界、字符串与编码、状态机一致性、配置与初始化、日志与可观测性），发现并修复 20 项缺陷，覆盖 SQLite 并发写 busy_timeout、usize 加法溢出、JSON 拼接格式破坏、崩溃恢复状态归一化、取消时丢弃不完整 tool_calls、工具参数日志脱敏、glob 点号转义、UTF-8 BOM 剥离、字节安全截断、rewind 瞬态计数器重置、热重载 permission_mode 同步、PluginRuntime reload 一致性、FTS5 索引重建、费用聚合字符串兼容、数据库行映射解析失败告警等。
+
+#### R13-F1: SQLite busy_timeout 防并发写失败
+
+**问题**：`session_store_sqlite.rs` 与 `persistent_memory.rs` 未设置 `busy_timeout`，并发写时立即返回 `SQLITE_BUSY` 错误。
+
+**修复**：在 `synchronous` pragma 后添加 `busy_timeout=5000`，让写操作等待 5 秒而非立即失败。
+
+**文件**：`crates/cncoder-core/src/session_store_sqlite.rs`、`crates/cncoder-core/src/persistent_memory.rs`
+
+#### R13-F2: usize 加法溢出 panic
+
+**问题**：`executor.rs` 中 `start + l as usize` 在极端情况下（大偏移量）可能溢出，debug 构建 panic、release 构建回绕。
+
+**修复**：改用 `saturating_add` 防止溢出。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R13-F3: 搜索范围结束索引溢出
+
+**问题**：`executor.rs` 中 `start + 5` 同样存在溢出风险。
+
+**修复**：改用 `saturating_add(5).min(lines.len())`。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R13-F4: JSON 拼接格式破坏
+
+**问题**：`chat.rs` 使用 `format!("{{\"error\": \"{}\"}}", e)` 拼接 JSON，当错误消息含引号或反斜杠时破坏 JSON 格式。
+
+**修复**：改用 `serde_json::json!({"error": e.to_string()}).to_string()` 宏构造。
+
+**文件**：`crates/cncoder-server/src/handlers/chat.rs`
+
+#### R13-F5: 崩溃恢复状态归一化
+
+**问题**：`agent.rs` 的 `restore_loop_state` 直接恢复保存的非终态状态（Inferring/Executing/Compacting），导致状态机错乱。
+
+**修复**：将非终态状态强制归一化为 Idle，并记录 warn 日志。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### R13-F6: 取消时丢弃不完整 tool_calls
+
+**问题**：用户取消推理时，半收集状态的 tool_calls（arguments JSON 不完整、id/name 缺失）仍会被执行，导致混乱错误。
+
+**修复**：取消时检测并丢弃所有 tool_calls，保留已生成 content 作为响应。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### R13-F7: 工具参数日志脱敏
+
+**问题**：`agent.rs` 与 `executor.rs` 的 debug 日志记录 `tc.function.arguments`，可能包含密码、私钥、文件内容等敏感信息。
+
+**修复**：改为记录 `tc.function.name`，移除参数内容。
+
+**文件**：`crates/cncoder-core/src/agent.rs`、`crates/cncoder-tools/src/executor.rs`
+
+#### R13-F8: glob_to_regex 点号转义
+
+**问题**：`queries.rs` 的 `glob_to_regex` 未转义 `.`，导致 `test.spec.ts` 中的 `.` 匹配任意字符。
+
+**修复**：在正则元字符转义列表中补齐 `.`。
+
+**文件**：`crates/cncoder-codegraph/src/graph/queries.rs`
+
+#### R13-F9: UTF-8 BOM 剥离
+
+**问题**：`sync_engine.rs` 与 `index.rs` 使用 `fs::read_to_string` 读取文件，未处理 Windows 上 VS/Notepad 保存的 BOM 文件，导致首个字符为 `\u{feff}` 影响解析。
+
+**修复**：新增 `read_to_string_no_bom()` 工具函数，`strip_prefix('\u{feff}')` 剥离 BOM。
+
+**文件**：`crates/cncoder-codegraph/src/sync/sync_engine.rs`、`crates/cncoder-codegraph/src/context/index.rs`
+
+#### R13-F10: 字节安全截断
+
+**问题**：`index.rs` 与 `formatter.rs` 使用 `chars().take()` 按字符截取，但 CJK 字符占 3 字节，实际字节数可能达 `max_len * 3`，超出预期。
+
+**修复**：改为字节安全截断，使用 `is_char_boundary` 回退到字符边界。
+
+**文件**：`crates/cncoder-codegraph/src/context/index.rs`、`crates/cncoder-codegraph/src/context/formatter.rs`
+
+#### R13-F11: 推理结束后更新会话状态
+
+**问题**：`chat.rs` 的 `save_chat_history` 未在推理结束后更新会话状态，导致会话状态卡在 Inferring。
+
+**修复**：推理结束后将状态设为 `WaitingForUser`。
+
+**文件**：`crates/cncoder-server/src/handlers/chat.rs`
+
+#### R13-F12: rewind_checkpoint 重置瞬态计数器
+
+**问题**：`agent.rs` 的 `rewind_checkpoint` 未重置 `recent_tool_signatures`、`failed_approaches`、`loop_detection_count`、`consecutive_tool_failures`、`consecutive_compactions`、`circuit_breaker` 等瞬态计数器，导致回退后立即触发循环检测或断路器。
+
+**修复**：rewind 时清空所有瞬态计数器并重置断路器。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### R13-F13: Error 状态重置 consecutive_compactions
+
+**问题**：`agent.rs` 进入 Error 状态时未重置 `consecutive_compactions`，导致恢复后首次压缩即触发强制截断。
+
+**修复**：Error 状态转换时重置压缩计数器。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### R13-F14: cancel_token 清理一致性
+
+**问题**：`lib.rs` 的 `load_session` 与 `new_session` 未清理 `cancel_token`，导致切换会话后 `stop_inference` 读到陈旧 token。
+
+**修复**：在 load_session 和 new_session 中清理 cancel_token。
+
+**文件**：`gui/src-tauri/src/lib.rs`
+
+#### R13-F15: .len()→.chars().count() 用于显示
+
+**问题**：多处使用 `.len()`（字节数）作为"字符数"显示给用户，CJK 文本显示偏大。
+
+**修复**：改为 `.chars().count()` 用于显示消息。
+
+**文件**：`crates/cncoder-core/src/agent.rs`、`crates/cncoder-core/src/context.rs`、`crates/cncoder-tools/src/executor.rs`、`crates/cncoder-cli/src/headless.rs`
+
+#### R13-F16: 热重载 permission_mode 同步 + plugin_runtime 重建
+
+**问题**：`main.rs` 配置热重载时未同步 executor 的 `permission_mode`，也未重建 `plugin_runtime`，导致配置变更不生效。
+
+**修复**：热重载时同步 permission_mode 并重建 plugin_runtime。
+
+**文件**：`crates/cncoder-server/src/main.rs`
+
+#### R13-F17: PluginRuntime::reload 一致性
+
+**问题**：`runtime.rs` 的 `reload()` 未像 `new()` 一样加载 `settings.json` 中的 hooks，导致热重载后 hooks 丢失。
+
+**修复**：reload 中添加 settings.json hooks 加载逻辑。
+
+**文件**：`crates/cncoder-plugins/src/runtime.rs`
+
+#### R13-F18: FTS5 索引重建方法
+
+**问题**：`persistent_memory.rs` 缺少 FTS5 索引重建接口，索引损坏时无法恢复。
+
+**修复**：新增 `rebuild_fts_index()` 方法，执行 `INSERT INTO memories_fts(memories_fts) VALUES('rebuild')`。
+
+**文件**：`crates/cncoder-core/src/persistent_memory.rs`
+
+#### R13-F19: aggregate_costs 兼容字符串数值
+
+**问题**：`session_store.rs` 的 `aggregate_costs` 假设 `total_cost_usd` 始终为数值类型，但旧版本数据可能存储为字符串，导致解析失败返回 0。
+
+**修复**：先尝试 `as_f64()`，失败再尝试 `as_str().parse::<f64>()`。
+
+**文件**：`crates/cncoder-core/src/session_store.rs`
+
+#### R13-F20: 数据库行映射解析失败告警
+
+**问题**：`models.rs` 的 `row_to_*` 函数在枚举解析失败时静默回退到默认值，无任何日志，难以排查数据问题。
+
+**修复**：新增 `warn_parse_fail()` 辅助函数，解析失败时记录 warn 日志。
+
+**文件**：`crates/cncoder-codegraph/src/db/models.rs`
+
 ## [0.1.91] - 2026-07-23
 
 ### 第十二轮全面审计与修复（R12）

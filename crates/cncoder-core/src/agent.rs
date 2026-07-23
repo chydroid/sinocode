@@ -1946,8 +1946,22 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // hook_manager 不参与序列化，保留当前运行时值
         let hook_manager = self.state.hook_manager.clone();
 
+        // R13-F5: 崩溃恢复时，将非终态的中间状态归一化为 Idle，
+        // 避免恢复后处于 Inferring/Executing/Compacting 等中间状态但底层
+        // provider/stream/tool 执行上下文已丢失，导致下一次 run() 空转或 panic。
+        let restored_state = match saved.state {
+            AgentState::Idle | AgentState::Error | AgentState::WaitingApproval => saved.state,
+            _ => {
+                warn!(
+                    "崩溃恢复：将中间状态 {:?} 归一化为 Idle，避免状态机错乱",
+                    saved.state
+                );
+                AgentState::Idle
+            }
+        };
+
         self.state = AgentLoopState {
-            state: saved.state,
+            state: restored_state,
             iteration: saved.iteration,
             previous_state: saved.previous_state,
             error_message: saved.error_message,
@@ -3062,10 +3076,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
                     Ok(v) => v,
                     Err(e) => {
+                        // R13-F7: 不记录原始参数（可能含敏感信息），仅记录工具名和错误
                         tracing::warn!(
-                            "工具参数 JSON 解析失败: {} (原始: {})",
+                            "工具参数 JSON 解析失败: {} (工具: {})",
                             e,
-                            tc.function.arguments
+                            tc.function.name
                         );
                         // 参数解析失败，跳过执行并向模型反馈错误，让其重新调用
                         self.messages.push(ChatMessage::tool_result(
@@ -4479,6 +4494,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 // 无快照时回退到截断策略
                 self.messages.truncate(result.restored_message_count);
             }
+
+            // R13-F12: 回滚后重置瞬态计数器，避免旧计数器干扰回退后的执行
+            // - recent_tool_signatures 仍记录旧工具签名，回退后第一次调用相同工具即触发 doom_loop 误报
+            // - circuit_breaker 可能仍处于 Open 状态，回退后的工具调用被直接拒绝
+            // - failed_approaches / loop_detection_count / consecutive_tool_failures 仍含旧数据
+            self.state.recent_tool_signatures.clear();
+            self.state.failed_approaches.clear();
+            self.state.loop_detection_count = 0;
+            self.state.consecutive_tool_failures = 0;
+            self.state.consecutive_compactions = 0;
+            self.state.circuit_breaker.reset();
+            info!("回滚后已重置瞬态计数器（doom_loop/circuit_breaker/failed_approaches 等）");
 
             Ok(result)
         } else {
@@ -6457,7 +6484,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 }
                 let args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
                     .unwrap_or_else(|e| {
-                        tracing::warn!("工具参数 JSON 解析失败: {} (原始: {})", e, tc.function.arguments);
+                        // R13-F7: 不记录原始参数（可能含敏感信息），仅记录工具名和错误
+                        tracing::warn!("工具参数 JSON 解析失败: {} (工具: {})", e, tc.function.name);
                         serde_json::json!({})
                     });
                 if let Some(reason) = self.executor.check_permission(&tc.function.name, &args) {
@@ -7298,10 +7326,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
                     Ok(v) => v,
                     Err(e) => {
+                        // R13-F7: 不记录原始参数（可能含敏感信息），仅记录工具名和错误
                         tracing::warn!(
-                            "工具参数 JSON 解析失败: {} (原始: {})",
+                            "工具参数 JSON 解析失败: {} (工具: {})",
                             e,
-                            tc.function.arguments
+                            tc.function.name
                         );
                         // 返回带错误信息的特殊标记，后续执行时会跳过并反馈给模型
                         serde_json::json!({
@@ -7677,10 +7706,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
                     Ok(v) => v,
                     Err(e) => {
+                        // R13-F7: 不记录原始参数（可能含敏感信息），仅记录工具名和错误
                         tracing::warn!(
-                            "工具参数 JSON 解析失败: {} (原始: {})",
+                            "工具参数 JSON 解析失败: {} (工具: {})",
                             e,
-                            tc.function.arguments
+                            tc.function.name
                         );
                         self.messages.push(ChatMessage::tool_result(
                             &call_id,
@@ -7833,7 +7863,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                             while end > 0 && !latest_content.is_char_boundary(end) {
                                                 end -= 1;
                                             }
-                                            format!("{}...(已截断，共 {} 字符)", &latest_content[..end], latest_content.len())
+                                            format!("{}...(已截断，共 {} 字符)", &latest_content[..end], latest_content.chars().count()) // R13-F15: 显示字符数而非字节数
                                         } else {
                                             latest_content
                                         };
@@ -8967,6 +8997,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 将工具调用按索引排序
         let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
         tool_calls.sort_by_key(|(idx, _)| *idx);
+
+        // R13-F6: 用户取消时丢弃所有 tool_calls，避免不完整的 tool_call
+        // （如 arguments JSON 不完整、id/name 缺失）被执行导致混乱错误。
+        // 用户取消意图是不再执行任何操作，应保留已生成内容作为响应。
+        if self.cancellation_token.is_cancelled() && !tool_calls.is_empty() {
+            warn!(
+                "用户取消时丢弃 {} 个不完整 tool_calls（保留已生成 content 长度={}）",
+                tool_calls.len(),
+                content.len()
+            );
+            tool_calls.clear();
+        }
+
         let tool_calls: Vec<ToolCall> = tool_calls
             .into_iter()
             .map(|(_, tc)| tc)
@@ -10082,6 +10125,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
             AgentState::Error => {
                 warn!("Agent 进入错误状态: {:?}", self.state.error_message);
+                // R13-F13: 重置压缩计数器，避免错误恢复后首次压缩即触发强制截断
+                self.state.consecutive_compactions = 0;
             }
             _ => {}
         }

@@ -354,7 +354,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                             .unwrap_or(0);
                         format!("{}...[输出已截断，共 {} 字符]",
                             &result_content[..end],
-                            result_content.len())
+                            result_content.chars().count()) // R13-F15: 显示字符数而非字节数
                     } else {
                         result_content.clone()
                     };

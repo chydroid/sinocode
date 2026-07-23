@@ -18,6 +18,16 @@ use crate::error::{CodeGraphError, CodeGraphResult};
 use crate::extractor::{detect_language, ExtractionEngine};
 use crate::resolution::ReferenceResolver;
 use crate::types::{ExtractionError, ErrorSeverity, FileEntry};
+
+/// R13-F9: 读取文件并剥离 UTF-8 BOM（\u{FEFF}）。
+///
+/// Windows 上 Visual Studio / Notepad 保存的文件常带 BOM，
+/// `fs::read_to_string` 会将 BOM 作为 \u{FEFF} 保留在字符串开头，
+/// 导致 tree-sitter 解析异常或首符号提取错误。
+fn read_to_string_no_bom(path: &Path) -> std::io::Result<String> {
+    let content = fs::read_to_string(path)?;
+    Ok(content.strip_prefix('\u{feff}').map(|s| s.to_string()).unwrap_or(content))
+}
 use crate::sync::scanner::scan_directory;
 
 /// 索引进度回调
@@ -152,7 +162,7 @@ impl SyncEngine {
             }
 
             let full_path = self.project_root.join(rel_path);
-            let content = match fs::read_to_string(&full_path) {
+            let content = match read_to_string_no_bom(&full_path) {
                 Ok(c) => c,
                 Err(e) => {
                     result.files_errored += 1;
@@ -320,7 +330,7 @@ impl SyncEngine {
             }
 
             // 读取并计算哈希
-            let content = match fs::read_to_string(&full_path) {
+            let content = match read_to_string_no_bom(&full_path) {
                 Ok(c) => c,
                 Err(e) => {
                     // R2.3g: 记录跳过原因，便于排查索引缺失问题
@@ -369,7 +379,7 @@ impl SyncEngine {
                 }
 
                 let full_path = self.project_root.join(rel_path);
-                let content = match fs::read_to_string(&full_path) {
+                let content = match read_to_string_no_bom(&full_path) {
                     Ok(c) => c,
                     Err(e) => {
                         // R2.3g: 记录跳过原因
@@ -459,7 +469,7 @@ impl SyncEngine {
         rel_path: &str,
     ) -> CodeGraphResult<usize> {
         let full_path = self.project_root.join(rel_path);
-        let content = fs::read_to_string(&full_path)
+        let content = read_to_string_no_bom(&full_path)
             .map_err(|e| CodeGraphError::DatabaseError(format!("Failed to read {}: {}", rel_path, e)))?;
 
         let extraction = engine.extract_file(rel_path, &content);

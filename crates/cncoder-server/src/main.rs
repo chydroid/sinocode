@@ -269,6 +269,34 @@ async fn main() -> anyhow::Result<()> {
                             *guard = SandboxGuard::new(new_sandbox_config);
                             tracing::info!("配置热重载：sandbox_guard 已重建");
                         }
+
+                        // R13-F16: 4. 同步 executor 的 permission_mode（与 GUI 修复一致）
+                        {
+                            let mut pm = app_state_for_reload
+                                .executor
+                                .context()
+                                .permission_mode
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner());
+                            *pm = new_config.agent.permission_mode.clone();
+                            tracing::info!(
+                                "配置热重载：permission_mode 已同步为 '{}'",
+                                new_config.agent.permission_mode
+                            );
+                        }
+
+                        // R13-F16: 5. 重建 plugin_runtime（hooks/skills/commands 改动需热重载生效）
+                        {
+                            let mut pr = app_state_for_reload.plugin_runtime.write().await;
+                            if let Err(e) = pr.reload().await {
+                                tracing::warn!(
+                                    "配置热重载：plugin_runtime 重建失败: {}，保留旧实例",
+                                    e
+                                );
+                            } else {
+                                tracing::info!("配置热重载：plugin_runtime 已重建");
+                            }
+                        }
                     }
                     tracing::debug!("配置热重载任务退出");
                 })

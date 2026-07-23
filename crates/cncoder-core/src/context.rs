@@ -1944,8 +1944,8 @@ impl ContextManager {
                     msg.content = MessageContent::text(format!(
                         "{}\n\n[工具输出已截断: 原始 {} 字符, 显示 {} 字符]",
                         &text[..truncate_at],
-                        original_len,
-                        truncate_at
+                        text.chars().count(),          // R13-F15: 显示字符数而非字节数
+                        text[..truncate_at].chars().count() // R13-F15: 显示字符数而非字节数
                     ));
                     total_truncated += original_len - truncate_at;
                 }
@@ -2775,7 +2775,7 @@ fn microcompact_tool_output(content: &str) -> String {
         format!(
             "{}...\n[微压缩: 原始 {} 字符]",
             &content[..truncate_at],
-            content.len()
+            content.chars().count() // R13-F15: 显示字符数而非字节数
         )
     } else {
         content.to_string()
@@ -2857,7 +2857,7 @@ impl CheckpointManager {
             content
         };
         std::fs::write(self.checkpoint_path(), truncated)?;
-        debug!("Checkpoint 已保存 ({} 字符)", truncated.len());
+        debug!("Checkpoint 已保存 ({} 字符)", truncated.chars().count()); // R13-F15: 显示字符数而非字节数
         Ok(())
     }
 
@@ -2909,7 +2909,7 @@ impl CheckpointManager {
             content = format!("...[早期记忆已截断]...\n{}", &content[start..]);
         }
         std::fs::write(self.memory_path(), &content)?;
-        debug!("MEMORY.md 已追加 ({} 字符)", content.len());
+        debug!("MEMORY.md 已追加 ({} 字符)", content.chars().count()); // R13-F15: 显示字符数而非字节数
         Ok(())
     }
 

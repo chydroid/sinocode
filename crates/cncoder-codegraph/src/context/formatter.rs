@@ -25,17 +25,23 @@ fn is_generated_file(file_path: &str) -> bool {
         || p.ends_with(".pb.js")
 }
 
-/// 截断字符串到指定长度（带省略号）
+/// 截断字符串到指定字节长度（带省略号）
+//
+// R13-F10: 按字节安全截断（回退到 is_char_boundary），避免 CJK 文本
+// 用 chars().take() 按字符截取导致实际字节数达 max_len * 3。
 fn truncate(s: &str, max_len: usize) -> String {
     if s.len() <= max_len {
         return s.to_string();
     }
     if max_len < 3 {
+        // 极小限制时按字符截取，避免在多字节字符中间切断
         return s.chars().take(max_len).collect();
     }
-    let take = max_len.saturating_sub(3);
-    let head: String = s.chars().take(take).collect();
-    format!("{}...", head)
+    let mut end = max_len.saturating_sub(3);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
 }
 
 /// 将 TaskContext 格式化为紧凑的 Markdown 文档

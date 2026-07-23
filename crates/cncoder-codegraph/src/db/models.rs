@@ -5,20 +5,29 @@
 use rusqlite::Row;
 use crate::types::*;
 
+// R13-F20: 解析失败时记录 warn 日志的辅助函数
+fn warn_parse_fail(field: &str, value: &str, context: &str) {
+    tracing::warn!("{} 解析失败 ({}): {}", field, context, value);
+}
+
 pub fn row_to_node(row: &Row) -> rusqlite::Result<Node> {
+    let kind_str = row.get::<_, String>("kind")?;
+    let kind = kind_str.parse().unwrap_or_else(|_| {
+        warn_parse_fail("node kind", &kind_str, "row_to_node");
+        NodeKind::Variable
+    });
+    let lang_str = row.get::<_, String>("language")?;
+    let language = lang_str.parse().unwrap_or_else(|_| {
+        warn_parse_fail("node language", &lang_str, "row_to_node");
+        Language::Unknown
+    });
     Ok(Node {
         id: row.get("id")?,
-        kind: row
-            .get::<_, String>("kind")?
-            .parse()
-            .unwrap_or(NodeKind::Variable),
+        kind,
         name: row.get("name")?,
         qualified_name: row.get("qualified_name")?,
         file_path: row.get("file_path")?,
-        language: row
-            .get::<_, String>("language")?
-            .parse()
-            .unwrap_or(Language::Unknown),
+        language,
         start_line: row.get("start_line")?,
         end_line: row.get("end_line")?,
         start_column: row.get("start_column")?,
@@ -42,9 +51,12 @@ pub fn row_to_node(row: &Row) -> rusqlite::Result<Node> {
 
 pub fn row_to_edge(row: &Row) -> rusqlite::Result<Edge> {
     let metadata_str: Option<String> = row.get("metadata")?;
-    let metadata = metadata_str
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok());
+    let metadata = metadata_str.as_deref().and_then(|s| {
+        serde_json::from_str(s).unwrap_or_else(|e| {
+            warn_parse_fail("edge metadata", s, &format!("row_to_edge: {}", e));
+            None
+        })
+    });
 
     let provenance_str: Option<String> = row.get("provenance")?;
     let provenance = provenance_str.as_deref().map(|s| match s {
@@ -56,13 +68,16 @@ pub fn row_to_edge(row: &Row) -> rusqlite::Result<Edge> {
     let line: Option<i64> = row.get("line")?;
     let col: Option<i64> = row.get("col")?;
 
+    let kind_str = row.get::<_, String>("kind")?;
+    let kind = kind_str.parse().unwrap_or_else(|_| {
+        warn_parse_fail("edge kind", &kind_str, "row_to_edge");
+        EdgeKind::References
+    });
+
     Ok(Edge {
         source: row.get("source")?,
         target: row.get("target")?,
-        kind: row
-            .get::<_, String>("kind")?
-            .parse()
-            .unwrap_or(EdgeKind::References),
+        kind,
         metadata,
         line: line.map(|l| l as u32),
         column: col.map(|c| c as u32),
@@ -72,18 +87,23 @@ pub fn row_to_edge(row: &Row) -> rusqlite::Result<Edge> {
 
 pub fn row_to_file_entry(row: &Row) -> rusqlite::Result<FileEntry> {
     let errors_str: Option<String> = row.get("errors")?;
-    let errors = errors_str
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
+    let errors = errors_str.as_deref().and_then(|s| {
+        serde_json::from_str(s).unwrap_or_else(|e| {
+            warn_parse_fail("file errors", s, &format!("row_to_file_entry: {}", e));
+            None
+        })
+    }).unwrap_or_default();
+
+    let lang_str = row.get::<_, String>("language")?;
+    let language = lang_str.parse().unwrap_or_else(|_| {
+        warn_parse_fail("file language", &lang_str, "row_to_file_entry");
+        Language::Unknown
+    });
 
     Ok(FileEntry {
         path: row.get("path")?,
         content_hash: row.get("content_hash")?,
-        language: row
-            .get::<_, String>("language")?
-            .parse()
-            .unwrap_or(Language::Unknown),
+        language,
         size: row.get("size")?,
         modified_at: row.get("modified_at")?,
         indexed_at: row.get("indexed_at")?,
@@ -94,10 +114,12 @@ pub fn row_to_file_entry(row: &Row) -> rusqlite::Result<FileEntry> {
 
 pub fn row_to_unresolved_reference(row: &Row) -> rusqlite::Result<UnresolvedReference> {
     let candidates_str: Option<String> = row.get("candidates")?;
-    let candidates = candidates_str
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
+    let candidates = candidates_str.as_deref().and_then(|s| {
+        serde_json::from_str(s).unwrap_or_else(|e| {
+            warn_parse_fail("unresolved candidates", s, &format!("row_to_unresolved_reference: {}", e));
+            None
+        })
+    }).unwrap_or_default();
 
     Ok(UnresolvedReference {
         from_node_id: row.get("from_node_id")?,

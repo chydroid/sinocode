@@ -493,7 +493,10 @@ impl<'a> ContextBuilder<'a> {
                         .to_string_lossy()
                         .to_string()
                 };
-                match std::fs::read_to_string(&full_path) {
+                // R13-F9: 剥离 UTF-8 BOM，避免首行解析异常
+                match std::fs::read_to_string(&full_path)
+                    .map(|c| c.strip_prefix('\u{feff}').map(|s| s.to_string()).unwrap_or(c))
+                {
                     Ok(content) => {
                         let lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
                         file_cache.insert(node.file_path.clone(), lines.clone());
@@ -510,9 +513,13 @@ impl<'a> ContextBuilder<'a> {
                 continue;
             }
             let content: String = lines[start..end].join("\n");
+            // R13-F10: 按字节安全截断（回退到 char_boundary），避免 CJK 文本超出预算
             let truncated = if content.len() > max_size {
-                let take = max_size.min(content.len());
-                content.chars().take(take).collect::<String>() + "..."
+                let mut end = max_size.saturating_sub(3);
+                while end > 0 && !content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}...", &content[..end])
             } else {
                 content
             };

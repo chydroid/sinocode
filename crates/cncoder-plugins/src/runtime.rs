@@ -164,6 +164,17 @@ impl PluginRuntime {
         for hook in &self.plugin.hooks {
             hook_manager.register(hook.clone());
         }
+
+        // R13-F17: 重新加载 settings.json 中的 Hook 配置（与 new() 保持一致）
+        for dir_name in &[".cncoder", ".claude"] {
+            let settings_path = self.project_root.join(dir_name).join("settings.json");
+            if settings_path.exists() {
+                if let Err(e) = hook_manager.load_from_settings(&settings_path).await {
+                    warn!("reload: 从 {} 加载 Hook 配置失败: {}", settings_path.display(), e);
+                }
+            }
+        }
+
         *self.hook_manager.write().await = hook_manager;
 
         info!("插件运行时重新加载完成");
