@@ -29,6 +29,24 @@ pub async fn create_session(
         .or_else(|| config.general.project_root.clone());
     drop(config);
 
+    // R12-F3: 校验 root_path 必须是绝对路径且为有效目录
+    // 防止 LLM 设置 root_path 为项目外路径后利用工具操作影响项目外文件
+    if let Some(ref rp) = root_path {
+        let p = std::path::Path::new(rp);
+        if !p.is_absolute() {
+            return Err(ApiError::bad_request(format!(
+                "root_path 必须是绝对路径: {}",
+                rp
+            )));
+        }
+        if !p.is_dir() {
+            return Err(ApiError::bad_request(format!(
+                "root_path 不是有效目录: {}",
+                rp
+            )));
+        }
+    }
+
     // 构建会话数据并保存
     let session_data = cncoder_core::session_store::SessionData {
         id: session_id.clone(),

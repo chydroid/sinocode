@@ -112,26 +112,51 @@ pub async fn chat(
 
         if let Some(provider) = provider {
             // 执行插件 pre-chat hook
-            // 注意：plugin_runtime 读锁在 execute_hooks().await 期间持有，
-            // 但 plugin_runtime 写操作极少（仅热重载配置时），影响可接受
-            {
+            // R12-F13: 释放 plugin_runtime 读锁后再执行 hooks，避免锁跨 execute_hooks().await
+            // 长时间持有（hook 可能执行 30s），阻塞热重载等写操作。
+            // hook_manager 是 Arc<RwLock<HookManager>>，clone Arc 后即可独立访问。
+            let hook_manager_arc = {
                 let runtime = plugin_runtime.read().await;
-                let mut context = cncoder_plugins::hooks::HookContext::new(
-                    cncoder_plugins::hooks::HookEvent::UserPromptSubmit,
-                );
-                context.user_input = Some(user_message.clone());
-                let hook_results = runtime.execute_hooks(
+                runtime.hook_manager().clone()
+            };
+            let mut context = cncoder_plugins::hooks::HookContext::new(
+                cncoder_plugins::hooks::HookEvent::UserPromptSubmit,
+            );
+            context.user_input = Some(user_message.clone());
+            let hook_results = hook_manager_arc
+                .read()
+                .await
+                .execute_hooks(
                     cncoder_plugins::hooks::HookEvent::UserPromptSubmit,
                     &context,
-                ).await;
-                if !runtime.should_proceed(&hook_results) {
-                    let _ = tx
-                        .send(SseEvent::Error {
-                            message: "插件 Hook 拒绝了此次对话".to_string(),
-                        })
-                        .await;
-                    return;
+                )
+                .await;
+            // 内联 should_proceed 逻辑（与 PluginRuntime::should_proceed 保持一致）：
+            // 1. 任一 Hook 执行失败（proceed=false）则阻止
+            // 2. 任一 Hook 输出包含 "deny" 关键词则阻止
+            let should_proceed = hook_results.iter().all(|r| {
+                if !r.proceed {
+                    return false;
                 }
+                if let Some(ref output) = r.output {
+                    let trimmed = output.trim().to_lowercase();
+                    if trimmed == "deny"
+                        || trimmed
+                            .split_whitespace()
+                            .any(|word| word.starts_with("deny"))
+                    {
+                        return false;
+                    }
+                }
+                true
+            });
+            if !should_proceed {
+                let _ = tx
+                    .send(SseEvent::Error {
+                        message: "插件 Hook 拒绝了此次对话".to_string(),
+                    })
+                    .await;
+                return;
             }
 
             // 工具调用循环
@@ -227,9 +252,10 @@ pub async fn chat(
                     // 先解析工具参数（sandbox 检查需要提取实际命令）
                     let args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
                         .unwrap_or_else(|_| {
-                            // JSON 解析失败时返回错误消息给模型，而非静默使用 Null
+                            // R12-F16: JSON 解析失败时不回传 raw_arguments，避免参数内容
+                            // （可能含敏感信息或注入文本）被模型再次摄入。仅返回结构化错误。
                             tracing::warn!("工具参数 JSON 解析失败: {}", tc.function.name);
-                            serde_json::json!({"error": "参数解析失败", "raw_arguments": tc.function.arguments})
+                            serde_json::json!({"error": "参数解析失败", "tool_name": tc.function.name})
                         });
 
                     // 沙箱权限检查：对 shell 类工具检查实际命令（非工具名），

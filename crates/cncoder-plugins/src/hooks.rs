@@ -983,6 +983,11 @@ impl HookManager {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .current_dir(project_root);
+        // R12-F10: 补齐 CREATE_NO_WINDOW，避免 Hook 执行时闪窗
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x08000000);
+        }
 
         let mut child = cmd.spawn()?;
 

@@ -258,6 +258,19 @@ pub fn scan_text(content: &str) -> Vec<SecretFinding> {
 ///
 /// 读取文件内容并扫描。如果文件无法读取，返回空列表。
 pub async fn scan_file(path: &std::path::Path) -> Vec<SecretFinding> {
+    // R12-F5: 限制文件大小，防止超大文件（如日志、数据库 dump）导致 OOM
+    const MAX_SCAN_SIZE: u64 = 10 * 1024 * 1024; // 10 MiB
+    if let Ok(metadata) = tokio::fs::metadata(path).await {
+        if metadata.len() > MAX_SCAN_SIZE {
+            tracing::debug!(
+                "跳过过大文件的密钥扫描: {:?} ({} bytes > {} bytes)",
+                path,
+                metadata.len(),
+                MAX_SCAN_SIZE
+            );
+            return Vec::new();
+        }
+    }
     match tokio::fs::read_to_string(path).await {
         Ok(content) => scan_text(&content),
         Err(_) => Vec::new(),

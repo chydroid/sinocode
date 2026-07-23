@@ -510,6 +510,11 @@ impl PluginRuntime {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        // R12-F7: Windows 补 CREATE_NO_WINDOW，避免弹窗
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x08000000);
+        }
 
         let timeout_duration = std::time::Duration::from_secs(120);
         let result = tokio::time::timeout(timeout_duration, cmd.output()).await;
@@ -622,7 +627,8 @@ impl PluginRuntime {
                 }
                 cmd.stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
-                    .current_dir(&self.project_root);
+                    .current_dir(&self.project_root)
+                    .kill_on_drop(true); // R12-F7: 防止 abort 路径子进程泄漏
                 let output = cmd.output().await?;
 
                 let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -657,7 +663,12 @@ impl PluginRuntime {
                     }
                     cmd.stdout(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::piped())
-                        .current_dir(&self.project_root);
+                        .current_dir(&self.project_root)
+                        .kill_on_drop(true); // R12-F7: 防止 abort 路径子进程泄漏
+                    #[cfg(target_os = "windows")]
+                    {
+                        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                    }
                     let output = cmd.output().await?;
                     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                     if !output.status.success() {
@@ -697,7 +708,12 @@ impl PluginRuntime {
                 cmd.args(["/C", &full_command])
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
-                    .current_dir(&self.project_root);
+                    .current_dir(&self.project_root)
+                    .kill_on_drop(true); // R12-F7: 防止 abort 路径子进程泄漏
+                #[cfg(target_os = "windows")]
+                {
+                    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                }
                 let output = cmd.output().await?;
                 let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                 if !output.status.success() {

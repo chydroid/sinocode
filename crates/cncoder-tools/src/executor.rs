@@ -1531,14 +1531,10 @@ impl ToolExecutor {
             "delete_file" => {
                 let file_path = args.get("file_path").and_then(|v| v.as_str());
                 if let Some(fp) = file_path {
-                    if let Some(content) = self.read_file_for_undo(fp).await {
-                        Some(UndoAction::DeleteFile {
-                            file_path: fp.to_string(),
-                            original_content: content,
-                        })
-                    } else {
-                        None
-                    }
+                    self.read_file_for_undo(fp).await.map(|content| UndoAction::DeleteFile {
+                        file_path: fp.to_string(),
+                        original_content: content,
+                    })
                 } else {
                     None
                 }
@@ -2734,11 +2730,18 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
         // 保留受保护文件检查（防止授权工具读取 .env、.ssh 等敏感文件）
         let root_normalized = strip_verbatim_prefix(&normalize_path(&working_dir));
         let full_path_normalized = strip_verbatim_prefix(&full_path);
-        let relative_to_root = full_path_normalized
-            .strip_prefix(&root_normalized)
-            .unwrap_or(&full_path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        // R12-F2: 绝对路径必须在项目根目录内，strip_prefix 失败时拒绝而非回退到绝对路径
+        // 防止授权工具通过绝对路径绕过受保护文件检查
+        let relative_to_root = match full_path_normalized.strip_prefix(&root_normalized) {
+            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+            Err(_) => {
+                return Err(ToolError::PermissionDenied(format!(
+                    "路径不在项目根目录内: {}（项目根目录: {}）",
+                    file_path,
+                    working_dir.display()
+                )));
+            }
+        };
         for protected in &context.protected_files {
             let protected_normalized = protected.replace('\\', "/");
             let protected_trimmed = protected_normalized.trim_end_matches('/');
@@ -3182,11 +3185,17 @@ fn has_ripgrep() -> bool {
     use std::sync::OnceLock;
     static RIPGREP_AVAILABLE: OnceLock<bool> = OnceLock::new();
     *RIPGREP_AVAILABLE.get_or_init(|| {
-        std::process::Command::new("rg")
-            .arg("--version")
+        let mut cmd = std::process::Command::new("rg");
+        cmd.arg("--version")
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
+            .stderr(std::process::Stdio::null());
+        // R12-F10: 补齐 CREATE_NO_WINDOW，避免首次探测时闪窗
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        cmd.status()
             .map(|s| s.success())
             .unwrap_or(false)
     })
@@ -6667,11 +6676,14 @@ async fn execute_notebook_edit(
 
     // 构建新单元格
     // Jupyter .ipynb 格式：source 字段是字符串数组（每行一个元素，保留行尾换行符）
-    let source_lines: Vec<String> = source
-        .split('\n')
+    // R12-F11: 使用 lines() 而非 split('\n')，正确处理 CRLF（\r\n）行尾
+    let source_lines_vec: Vec<&str> = source.lines().collect();
+    let total_lines = source_lines_vec.len();
+    let source_lines: Vec<String> = source_lines_vec
+        .into_iter()
         .enumerate()
         .map(|(i, line)| {
-            if i < source.split('\n').count() - 1 {
+            if i < total_lines.saturating_sub(1) {
                 format!("{}\n", line)
             } else {
                 line.to_string()
@@ -8483,7 +8495,7 @@ async fn execute_git_show(
     })?;
 
     // R1.3h: 校验 revision 防止参数注入（如 --exec=... 触发任意命令执行）
-    validate_git_ref(&revision)?;
+    validate_git_ref(revision)?;
 
     let output = command_no_window("git")
         .args(["show", revision])
@@ -8533,7 +8545,7 @@ async fn execute_git_branch(
                 message: "create 操作需要参数 name".to_string(),
             })?;
             // R1.3h: 校验分支名防止参数注入
-            validate_git_ref(&name)?;
+            validate_git_ref(name)?;
             (vec!["branch".to_string(), name.to_string()], "创建分支")
         }
         "delete" => {
@@ -8542,7 +8554,7 @@ async fn execute_git_branch(
                 message: "delete 操作需要参数 name".to_string(),
             })?;
             // R1.3h: 校验分支名防止参数注入
-            validate_git_ref(&name)?;
+            validate_git_ref(name)?;
             (vec!["branch".to_string(), "-d".to_string(), name.to_string()], "删除分支")
         }
         _ => {

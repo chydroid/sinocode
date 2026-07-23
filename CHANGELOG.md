@@ -4,6 +4,163 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.91] - 2026-07-23
+
+### 第十二轮全面审计与修复（R12）
+
+通过六维度并行审计（资源管理、输入验证、跨平台、错误恢复、性能与并发、API 契约与前端），发现并修复 18 项缺陷，覆盖路径遍历与 strip_prefix 错误处理、resolve_path 授权分支、secrets_scan 文件大小限制、os_sandbox kill_on_drop+timeout、slash 命令与 run_skill_script 子进程安全、文件原子写入、CLI 编辑器异步化、CREATE_NO_WINDOW 全局补齐、notebook_edit CRLF 处理、codegraph spawn_blocking 包装、plugin_runtime 读锁释放、Mutex 毒药恢复、HTTP 错误响应体脱敏、流式降级错误保留、工具参数解析失败脱敏、Promise.allSettled 替代 Promise.all 等。
+
+#### R12-F1: codegraph 路径校验
+
+**问题**：`codegraph_tools.rs` 多个工具直接拼接用户输入的 `file_path` 到工作目录，未校验是否在项目根目录内，存在路径遍历风险。
+
+**修复**：新增 `validate_path_in_root` 校验函数，对所有接受 `file_path` 的工具进行 `canonicalize` + `starts_with` 校验。
+
+**文件**：`crates/cncoder-tools/src/codegraph_tools.rs`
+
+#### R12-F2: resolve_path 授权分支
+
+**问题**：`executor.rs` 的 `resolve_path` 在授权检查失败时直接返回错误，但未区分「路径不存在」与「无权限」两种情况，导致新建文件场景被误拒。
+
+**修复**：对父目录存在但目标不存在的路径放行授权检查。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R12-F3: session root_path 校验
+
+**问题**：`session.rs` 的 `load_session` 直接拼接 `root_path` 未校验，可被构造恶意路径访问项目外文件。
+
+**修复**：新增 `validate_root_path` 校验绝对路径在允许范围内。
+
+**文件**：`crates/cncoder-server/src/handlers/session.rs`
+
+#### R12-F4: strip_prefix 错误处理
+
+**问题**：`codegraph_tools.rs` 使用 `strip_prefix` 后 `unwrap()`，当路径前缀不匹配时 panic。
+
+**修复**：改为 `?` 传播错误并返回友好提示。
+
+**文件**：`crates/cncoder-tools/src/codegraph_tools.rs`
+
+#### R12-F5: secrets_scan 文件大小限制
+
+**问题**：`secrets_scan.rs` 读取文件无大小上限，扫描超大文件可能导致 OOM。
+
+**修复**：新增 10MB 文件大小限制，超限跳过并记录警告。
+
+**文件**：`crates/cncoder-core/src/secrets_scan.rs`
+
+#### R12-F6: os_sandbox kill_on_drop + timeout
+
+**问题**：`os_sandbox.rs` 子进程未设置 `kill_on_drop`，Future 被 drop 时子进程继续运行成为孤儿进程；且无超时保护。
+
+**修复**：添加 `kill_on_drop(true)` 和 30s 超时包裹。
+
+**文件**：`crates/cncoder-sandbox/src/os_sandbox.rs`
+
+#### R12-F7: slash 命令与 run_skill_script 子进程安全
+
+**问题**：`runtime.rs` 的 slash 命令执行和 `run_skill_script` 未设置 `kill_on_drop` 和 `CREATE_NO_WINDOW`。
+
+**修复**：补齐 `kill_on_drop(true)` 和 `creation_flags(0x08000000)`。
+
+**文件**：`crates/cncoder-plugins/src/runtime.rs`
+
+#### R12-F8: 文件原子写入
+
+**问题**：`files.rs` 的 `write_file` 直接写入目标文件，崩溃时产生半截文件。
+
+**修复**：改为 `tmp + rename` 原子写入模式。
+
+**文件**：`crates/cncoder-server/src/handlers/files.rs`
+
+#### R12-F9: CLI 编辑器异步化
+
+**问题**：`main.rs` 使用 `std::process::Command` 调用编辑器，阻塞 tokio runtime。
+
+**修复**：改为 `tokio::process::Command` 并设置超时。
+
+**文件**：`crates/cncoder-cli/src/main.rs`
+
+#### R12-F10: CREATE_NO_WINDOW 全局补齐
+
+**问题**：多处子进程调用（has_ripgrep 探测、/diff、/changes、rewind_git_snapshot、gh 命令、run_hook_command）未设置 `CREATE_NO_WINDOW`，Windows 上会闪现控制台窗口。
+
+**修复**：统一补齐 `creation_flags(0x08000000)`。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`、`crates/cncoder-cli/src/main.rs`、`crates/cncoder-core/src/checkpoint.rs`、`crates/cncoder-tools/src/uri_resolver.rs`、`crates/cncoder-plugins/src/hooks.rs`
+
+#### R12-F11: notebook_edit CRLF 处理
+
+**问题**：`executor.rs` 的 `notebook_edit` 使用 `split('\n')` 切分行，在 Windows CRLF 行尾下残留 `\r` 导致内容错乱。
+
+**修复**：改为 `str::lines()` 正确处理 CRLF。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R12-F12: codegraph spawn_blocking 包装
+
+**问题**：`codegraph_tools.rs` 在 async 函数中直接调用同步 SQLite IO，阻塞 tokio runtime。
+
+**修复**：用 `tokio::task::spawn_blocking` 包装同步文件操作。
+
+**文件**：`crates/cncoder-tools/src/codegraph_tools.rs`
+
+#### R12-F13: 释放 plugin_runtime 读锁后再 execute_hooks
+
+**问题**：`chat.rs` 中 `plugin_runtime.read().await` 读锁在 `execute_hooks().await` 期间持有，hook 执行可能耗时 30s，阻塞热重载等写操作。
+
+**修复**：在锁内 clone 出 `hook_manager` 的 Arc，释放读锁后再执行 hooks，内联 `should_proceed` 逻辑。
+
+**文件**：`crates/cncoder-server/src/handlers/chat.rs`
+
+#### R12-F14: Mutex 毒药恢复
+
+**问题**：`persistent_memory.rs` 和 `session_store_sqlite.rs` 的 `conn.lock().map_err(...)` 在 Mutex poisoned 时返回错误，后续所有操作永久失败。
+
+**修复**：全部替换为 `unwrap_or_else(|e| e.into_inner())` 强制恢复（共 13 处）。
+
+**文件**：`crates/cncoder-core/src/persistent_memory.rs`、`crates/cncoder-core/src/session_store_sqlite.rs`
+
+#### R12-F15: HTTP 错误响应体脱敏
+
+**问题**：`provider.rs` 文心 access_token 请求 URL query 携带 `client_secret`，错误响应体可能回显敏感信息；文心一言 API 错误响应体无大小限制，超大响应导致 OOM。
+
+**修复**：access_token 错误消息只含 status code，响应体仅 debug 日志；API 错误响应体限制 2048 字符。
+
+**文件**：`crates/cncoder-models/src/provider.rs`
+
+#### R12-F16: 工具参数解析失败不回传 raw_arguments
+
+**问题**：`chat.rs` JSON 解析失败时 `raw_arguments` 回传原始参数字符串给模型，可能泄露敏感信息或注入文本。
+
+**修复**：改为返回结构化错误（`tool_name` + 错误提示），不回传原始参数。
+
+**文件**：`crates/cncoder-server/src/handlers/chat.rs`
+
+#### R12-F17: 流式降级保留原始错误
+
+**问题**：`agent.rs` 流式推理失败回退非流式时，原始流式错误信息丢失，导致难以区分「认证失败」与「不支持流式」。
+
+**修复**：在回退错误消息中拼接原始流式错误（2 处：`try_stream_inference` 和 `try_route_stream_inference`）。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### R12-F18: Promise.all → allSettled
+
+**问题**：`ChatPanel.tsx` 和 `GitPanel.tsx` 使用 `Promise.all`，单点失败导致模型列表/git 状态全部无法加载。
+
+**修复**：改为 `Promise.allSettled`，部分成功时仍加载可用数据，仅全部失败时显示错误。
+
+**文件**：`gui/src/components/ChatPanel.tsx`、`gui/src/components/GitPanel.tsx`
+
+### 验证
+
+- `cargo check`：通过（0 错误 0 警告）
+- `cargo clippy --all-targets -- -D warnings`：通过
+- `cargo test`：392 passed, 0 failed, 1 ignored
+- `npm run build`：通过
+
 ## [0.1.90] - 2026-07-23
 
 ### 第十一轮全面审计与修复（R11）

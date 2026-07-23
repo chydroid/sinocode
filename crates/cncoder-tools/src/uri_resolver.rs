@@ -309,6 +309,11 @@ async fn resolve_gh_resource(
     // 构建 gh 命令
     let mut cmd = tokio::process::Command::new("gh");
     cmd.arg(gh_subcommand).arg("view").arg(&number).arg("--json");
+    // R12-F10: 补齐 CREATE_NO_WINDOW，避免 gh 调用时闪窗
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x08000000);
+    }
     match gh_subcommand {
         "pr" => {
             cmd.arg("number,title,body,state,author,createdAt,updatedAt,labels,additions,deletions,changedFiles,headRefName,baseRefName");

@@ -890,9 +890,15 @@ impl CheckpointManager {
     ) -> CoreResult<Vec<String>> {
         let mut restored = Vec::new();
         for path in paths {
-            let output = tokio::process::Command::new("git")
-                .args(["checkout", tree_hash, "--", path])
-                .current_dir(project_root)
+            let mut cmd = tokio::process::Command::new("git");
+            cmd.args(["checkout", tree_hash, "--", path])
+                .current_dir(project_root);
+            // R12-F10: 补齐 CREATE_NO_WINDOW，与同文件 is_git_repo/create_git_snapshot 保持一致
+            #[cfg(target_os = "windows")]
+            {
+                cmd.creation_flags(0x08000000);
+            }
+            let output = cmd
                 .output()
                 .await
                 .map_err(|e| CoreError::Internal(format!("git checkout 失败: {}", e)))?;

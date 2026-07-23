@@ -80,9 +80,11 @@ impl SqliteIndex {
 
     /// 插入或更新会话元数据
     pub fn upsert(&self, meta: &SessionMetadata) -> CoreResult<()> {
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::SessionError(format!("获取 SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
         conn.execute(
             r#"
             INSERT INTO sessions
@@ -116,9 +118,11 @@ impl SqliteIndex {
 
     /// 删除指定会话的索引记录
     pub fn delete(&self, id: &str) -> CoreResult<()> {
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::SessionError(format!("获取 SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])
             .map_err(|e| CoreError::SessionError(format!("删除会话索引失败: {}", e)))?;
         Ok(())
@@ -126,9 +130,11 @@ impl SqliteIndex {
 
     /// 列出所有会话元数据（按 updated_at 降序）
     pub fn list_all(&self) -> CoreResult<Vec<SessionMetadata>> {
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::SessionError(format!("获取 SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
         let mut stmt = conn
             .prepare(
                 r#"
@@ -191,9 +197,11 @@ impl SqliteIndex {
 
     /// 清空索引（用于重建）
     pub fn clear(&self) -> CoreResult<()> {
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::SessionError(format!("获取 SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
         conn.execute("DELETE FROM sessions", [])
             .map_err(|e| CoreError::SessionError(format!("清空会话索引失败: {}", e)))?;
         Ok(())
@@ -201,9 +209,11 @@ impl SqliteIndex {
 
     /// 统计索引中的记录数
     pub fn count(&self) -> CoreResult<usize> {
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::SessionError(format!("获取 SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .map_err(|e| CoreError::SessionError(format!("统计会话索引失败: {}", e)))?;

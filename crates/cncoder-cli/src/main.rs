@@ -3087,7 +3087,14 @@ async fn handle_memory_slash(args: &str, session: &mut ReplSession) {
                 .unwrap_or_else(|_| {
                     if cfg!(windows) { "notepad".to_string() } else { "vi".to_string() }
                 });
-            match std::process::Command::new(&editor).arg(&target).status() {
+            // R12-F9: 改用 tokio::process::Command 避免阻塞 tokio runtime worker 线程
+            let mut cmd = tokio::process::Command::new(&editor);
+            cmd.arg(&target);
+            #[cfg(target_os = "windows")]
+            {
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+            match cmd.status().await {
                 Ok(status) if status.success() => {
                     println!("✓ 编辑器已关闭，记忆文件已更新");
                 }
@@ -4152,12 +4159,13 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         }
         "/diff" => {
             // 显示所有未提交的 Git 变更
-            let output = tokio::process::Command::new("git")
-                .arg("diff")
-                .arg("--stat")
-                .current_dir(&session.project_dir)
-                .output()
-                .await;
+            let mut cmd = tokio::process::Command::new("git");
+            cmd.arg("diff").arg("--stat").current_dir(&session.project_dir);
+            #[cfg(target_os = "windows")]
+            {
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+            let output = cmd.output().await;
             match output {
                 Ok(o) if o.status.success() => {
                     let stat = String::from_utf8_lossy(&o.stdout);
@@ -4166,11 +4174,13 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                     } else {
                         println!("📊 变更统计:\n{}", stat);
                         // 显示完整 diff
-                        let full_diff = tokio::process::Command::new("git")
-                            .arg("diff")
-                            .current_dir(&session.project_dir)
-                            .output()
-                            .await;
+                        let mut cmd2 = tokio::process::Command::new("git");
+                        cmd2.arg("diff").current_dir(&session.project_dir);
+                        #[cfg(target_os = "windows")]
+                        {
+                            cmd2.creation_flags(0x08000000);
+                        }
+                        let full_diff = cmd2.output().await;
                         if let Ok(d) = full_diff {
                             let diff_text = String::from_utf8_lossy(&d.stdout);
                             if !diff_text.trim().is_empty() {
@@ -4190,11 +4200,13 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         }
         "/changes" => {
             // 显示当前会话修改的文件列表
-            let output = tokio::process::Command::new("git")
-                .args(["status", "--short"])
-                .current_dir(&session.project_dir)
-                .output()
-                .await;
+            let mut cmd = tokio::process::Command::new("git");
+            cmd.args(["status", "--short"]).current_dir(&session.project_dir);
+            #[cfg(target_os = "windows")]
+            {
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+            let output = cmd.output().await;
             match output {
                 Ok(o) if o.status.success() => {
                     let status = String::from_utf8_lossy(&o.stdout);

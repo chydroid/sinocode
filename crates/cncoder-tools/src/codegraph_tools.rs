@@ -1282,13 +1282,20 @@ pub async fn execute_test_affected(
         let cg = open_codegraph(&working_dir_for_cg)?;
 
         // 规范化 file_path：相对路径直接使用，绝对路径转为相对项目根的路径
+        // R12-F4: strip_prefix 失败时返回错误，而非保留绝对路径（防止信息泄露与不一致）
         let normalized_path = {
             let p = PathBuf::from(&file_path_for_cg);
             if p.is_absolute() {
                 let root = PathBuf::from(&working_dir_for_cg);
-                p.strip_prefix(&root)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| file_path_for_cg.clone())
+                match p.strip_prefix(&root) {
+                    Ok(stripped) => stripped.to_string_lossy().replace('\\', "/"),
+                    Err(_) => {
+                        return Err(format!(
+                            "绝对路径不在项目根目录内: {}（项目根: {}）",
+                            file_path_for_cg, working_dir_for_cg
+                        ));
+                    }
+                }
             } else {
                 file_path_for_cg.replace('\\', "/")
             }
@@ -1598,10 +1605,8 @@ pub async fn execute_rename_symbol(
         }
     };
 
-    // 第二阶段：在主线程中执行文件编辑（IO 操作）
-    let mut changed_files: Vec<(String, usize)> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-
+    // 第二阶段：执行文件编辑（IO 操作）
+    // R12-F12: 使用 spawn_blocking 包装同步文件 IO，避免阻塞 tokio runtime
     // 按 file_path 分组
     let mut file_groups: std::collections::HashMap<String, Vec<u32>> =
         std::collections::HashMap::new();
@@ -1624,72 +1629,103 @@ pub async fn execute_rename_symbol(
         }
     };
 
-    for (file_path, lines) in &file_groups {
-        // 构建文件完整路径
-        let full_path = {
-            let p = PathBuf::from(file_path);
-            if p.is_absolute() {
-                p
-            } else {
-                project_root.join(&p)
-            }
-        };
+    let new_name = plan.new_name.clone();
+    let edit_result = tokio::task::spawn_blocking(move || -> (Vec<(String, usize)>, Vec<String>) {
+        let mut changed: Vec<(String, usize)> = Vec::new();
+        let mut errs: Vec<String> = Vec::new();
 
-        let content = match std::fs::read_to_string(&full_path) {
-            Ok(c) => c,
-            Err(e) => {
-                errors.push(format!("读取文件 {} 失败: {}", file_path, e));
-                continue;
-            }
-        };
-
-        let content_lines: Vec<&str> = content.lines().collect();
-        let mut modified_lines: Vec<String> =
-            content_lines.iter().map(|s| s.to_string()).collect();
-        let mut changes_in_file = 0usize;
-
-        // 将行号转为 0-based 索引
-        let mut target_lines: Vec<usize> = lines
-            .iter()
-            .map(|l| {
-                let idx = (*l as usize).saturating_sub(1);
-                idx.min(modified_lines.len().saturating_sub(1))
-            })
-            .collect();
-        target_lines.sort_unstable();
-        target_lines.dedup();
-
-        for &line_idx in &target_lines {
-            if line_idx >= modified_lines.len() {
-                continue;
-            }
-            let original = &modified_lines[line_idx];
-            let replaced = re.replace_all(original, plan.new_name.as_str());
-            if replaced != *original {
-                modified_lines[line_idx] = replaced.into_owned();
-                changes_in_file += 1;
-            }
-        }
-
-        if changes_in_file > 0 {
-            let new_content = modified_lines.join("\n");
-            // 保留末尾换行（如果原文件有的话）
-            let final_content = if content.ends_with('\n') {
-                format!("{}\n", new_content)
-            } else {
-                new_content
+        for (file_path, lines) in &file_groups {
+            // 构建文件完整路径
+            // R12-F1: 校验绝对路径必须在项目根目录内，防止 LLM 通过绝对路径读写任意文件
+            let full_path = {
+                let p = PathBuf::from(file_path);
+                if p.is_absolute() {
+                    match p.canonicalize() {
+                        Ok(canonical) => {
+                            let root_canonical = project_root.canonicalize().unwrap_or_else(|_| project_root.clone());
+                            if !canonical.starts_with(&root_canonical) {
+                                errs.push(format!("路径不在项目根目录内: {}", file_path));
+                                continue;
+                            }
+                            canonical
+                        }
+                        Err(e) => {
+                            errs.push(format!("路径规范化失败 {}: {}", file_path, e));
+                            continue;
+                        }
+                    }
+                } else {
+                    project_root.join(&p)
+                }
             };
 
-            match std::fs::write(&full_path, final_content) {
-                Ok(_) => {
-                    changed_files.push((file_path.clone(), changes_in_file));
-                }
+            let content = match std::fs::read_to_string(&full_path) {
+                Ok(c) => c,
                 Err(e) => {
-                    errors.push(format!("写入文件 {} 失败: {}", file_path, e));
+                    errs.push(format!("读取文件 {} 失败: {}", file_path, e));
+                    continue;
+                }
+            };
+
+            let content_lines: Vec<&str> = content.lines().collect();
+            let mut modified_lines: Vec<String> =
+                content_lines.iter().map(|s| s.to_string()).collect();
+            let mut changes_in_file = 0usize;
+
+            // 将行号转为 0-based 索引
+            let mut target_lines: Vec<usize> = lines
+                .iter()
+                .map(|l| {
+                    let idx = (*l as usize).saturating_sub(1);
+                    idx.min(modified_lines.len().saturating_sub(1))
+                })
+                .collect();
+            target_lines.sort_unstable();
+            target_lines.dedup();
+
+            for &line_idx in &target_lines {
+                if line_idx >= modified_lines.len() {
+                    continue;
+                }
+                let original = &modified_lines[line_idx];
+                let replaced = re.replace_all(original, new_name.as_str());
+                if replaced != *original {
+                    modified_lines[line_idx] = replaced.into_owned();
+                    changes_in_file += 1;
+                }
+            }
+
+            if changes_in_file > 0 {
+                let new_content = modified_lines.join("\n");
+                // 保留末尾换行（如果原文件有的话）
+                let final_content = if content.ends_with('\n') {
+                    format!("{}\n", new_content)
+                } else {
+                    new_content
+                };
+
+                match std::fs::write(&full_path, final_content) {
+                    Ok(_) => {
+                        changed.push((file_path.clone(), changes_in_file));
+                    }
+                    Err(e) => {
+                        errs.push(format!("写入文件 {} 失败: {}", file_path, e));
+                    }
                 }
             }
         }
-    }
+        (changed, errs)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        (
+            Vec::new(),
+            vec![format!("文件编辑任务失败: {}", e)],
+        )
+    });
+
+    let changed_files = edit_result.0;
+    let errors = edit_result.1;
 
     // 第三阶段：生成结果报告
     let mut output_lines = Vec::new();
@@ -1813,131 +1849,153 @@ pub async fn execute_extract_function(
     }
 
     let project_root = PathBuf::from(&context.working_dir);
-    let full_path = {
-        let p = PathBuf::from(&file_path);
-        if p.is_absolute() {
-            p
-        } else {
-            project_root.join(&p)
-        }
-    };
+    let new_function_name_clone = new_function_name.clone();
+    let file_path_clone = file_path.clone();
+    // R12-F12: 使用 spawn_blocking 包装同步文件 IO，避免阻塞 tokio runtime
+    let extract_result = tokio::task::spawn_blocking(move || -> Result<(String, String, VariableScope), String> {
+        // R12-F1: 校验绝对路径必须在项目根目录内（与 rename_symbol 一致）
+        let full_path = {
+            let p = PathBuf::from(&file_path_clone);
+            if p.is_absolute() {
+                match p.canonicalize() {
+                    Ok(canonical) => {
+                        let root_canonical = project_root.canonicalize().unwrap_or_else(|_| project_root.clone());
+                        if !canonical.starts_with(&root_canonical) {
+                            return Err(format!("路径不在项目根目录内: {}", file_path_clone));
+                        }
+                        canonical
+                    }
+                    Err(e) => {
+                        return Err(format!("路径规范化失败 {}: {}", file_path_clone, e));
+                    }
+                }
+            } else {
+                project_root.join(&p)
+            }
+        };
 
-    let content = match std::fs::read_to_string(&full_path) {
-        Ok(c) => c,
-        Err(e) => {
-            return Ok(ToolExecutionResult::failure(
-                "extract_function",
-                format!("读取文件 {} 失败: {}", file_path, e),
-            ));
-        }
-    };
+        let content = match std::fs::read_to_string(&full_path) {
+            Ok(c) => c,
+            Err(e) => {
+                return Err(format!("读取文件 {} 失败: {}", file_path_clone, e));
+            }
+        };
 
-    let all_lines: Vec<&str> = content.lines().collect();
+        let all_lines: Vec<&str> = content.lines().collect();
 
-    // 验证行范围不超过文件
-    if end_line > all_lines.len() {
-        return Ok(ToolExecutionResult::failure(
-            "extract_function",
-            format!(
+        // 验证行范围不超过文件
+        if end_line > all_lines.len() {
+            return Err(format!(
                 "结束行 {} 超出文件总行数 {}",
                 end_line,
                 all_lines.len()
-            ),
-        ));
-    }
-
-    // 转为 0-based 索引
-    let start_idx = start_line - 1;
-    let end_idx = end_line - 1;
-
-    // 提取的代码行（保持原缩进）
-    let extracted_lines: Vec<&str> = all_lines[start_idx..=end_idx].to_vec();
-
-    // 分析变量作用域
-    let scope = analyze_variable_scope(&all_lines, start_idx, end_idx);
-
-    // 生成新函数
-    let new_function = generate_function(
-        &new_function_name,
-        &extracted_lines,
-        &scope,
-        &file_path,
-    );
-
-    // 生成函数调用替换
-    let call_line = generate_call(&new_function_name, &scope);
-
-    // 构建新文件内容
-    let mut new_lines: Vec<String> = Vec::with_capacity(all_lines.len() + 10);
-
-    // 在提取范围之前插入新函数（保持原文件的行结构）
-    // 找到插入位置：提取范围前一行
-    for (i, line) in all_lines.iter().enumerate() {
-        if i == start_idx {
-            // 插入新函数定义（在提取范围之前）
-            new_lines.push(new_function.clone());
-            new_lines.push(String::new()); // 空行分隔
-            // 替换提取范围为函数调用
-            new_lines.push(call_line.clone());
-        } else if i > start_idx && i <= end_idx {
-            // 跳过提取范围内的行（已被函数调用替换）
-            continue;
-        } else {
-            new_lines.push(line.to_string());
-        }
-    }
-
-    let new_content = new_lines.join("\n");
-    let final_content = if content.ends_with('\n') {
-        format!("{}\n", new_content)
-    } else {
-        new_content
-    };
-
-    match std::fs::write(&full_path, final_content) {
-        Ok(_) => {}
-        Err(e) => {
-            return Ok(ToolExecutionResult::failure(
-                "extract_function",
-                format!("写入文件 {} 失败: {}", file_path, e),
             ));
         }
+
+        // 转为 0-based 索引
+        let start_idx = start_line - 1;
+        let end_idx = end_line - 1;
+
+        // 提取的代码行（保持原缩进）
+        let extracted_lines: Vec<&str> = all_lines[start_idx..=end_idx].to_vec();
+
+        // 分析变量作用域
+        let scope = analyze_variable_scope(&all_lines, start_idx, end_idx);
+
+        // 生成新函数
+        let new_function = generate_function(
+            &new_function_name_clone,
+            &extracted_lines,
+            &scope,
+            &file_path_clone,
+        );
+
+        // 生成函数调用替换
+        let call_line = generate_call(&new_function_name_clone, &scope);
+
+        // 构建新文件内容
+        let mut new_lines: Vec<String> = Vec::with_capacity(all_lines.len() + 10);
+
+        // 在提取范围之前插入新函数（保持原文件的行结构）
+        // 找到插入位置：提取范围前一行
+        for (i, line) in all_lines.iter().enumerate() {
+            if i == start_idx {
+                // 插入新函数定义（在提取范围之前）
+                new_lines.push(new_function.clone());
+                new_lines.push(String::new()); // 空行分隔
+                // 替换提取范围为函数调用
+                new_lines.push(call_line.clone());
+            } else if i > start_idx && i <= end_idx {
+                // 跳过提取范围内的行（已被函数调用替换）
+                continue;
+            } else {
+                new_lines.push(line.to_string());
+            }
+        }
+
+        let new_content = new_lines.join("\n");
+        let final_content = if content.ends_with('\n') {
+            format!("{}\n", new_content)
+        } else {
+            new_content
+        };
+
+        match std::fs::write(&full_path, &final_content) {
+            Ok(_) => {}
+            Err(e) => {
+                return Err(format!("写入文件 {} 失败: {}", file_path_clone, e));
+            }
+        }
+
+        Ok((new_function, call_line, scope))
+    })
+    .await
+    .map_err(|e| ToolError::ExecutionFailed {
+        tool: "extract_function".to_string(),
+        message: format!("文件编辑任务失败: {}", e),
+    })?;
+
+    match extract_result {
+        Ok((new_function, call_line, scope)) => {
+            // 生成结果报告
+            let mut output_lines = Vec::new();
+            output_lines.push(format!("**提取函数: `{}`**", new_function_name));
+            output_lines.push(format!("- 文件: `{}`", file_path));
+            output_lines.push(format!("- 提取范围: 行 {}-{}", start_line, end_line));
+            output_lines.push(format!("- 参数: {}", if scope.inputs.is_empty() {
+                "无".to_string()
+            } else {
+                scope.inputs.join(", ")
+            }));
+            output_lines.push(format!("- 返回: {}", if scope.outputs.is_empty() {
+                "无".to_string()
+            } else {
+                scope.outputs.join(", ")
+            }));
+            output_lines.push(String::new());
+            output_lines.push("**生成的新函数:**".to_string());
+            output_lines.push("```".to_string());
+            output_lines.push(new_function.trim().to_string());
+            output_lines.push("```".to_string());
+            output_lines.push(String::new());
+            output_lines.push("**原位置替换为:**".to_string());
+            output_lines.push("```".to_string());
+            output_lines.push(call_line);
+            output_lines.push("```".to_string());
+            output_lines.push(String::new());
+            output_lines.push("> ⚠ 提取的函数使用启发式变量作用域分析，请检查参数和返回值是否正确。".to_string());
+            output_lines.push("> 建议运行 `lint` 工具验证提取后的代码正确性。".to_string());
+
+            let output = output_lines.join("\n");
+            Ok(ToolExecutionResult::success(
+                "extract_function",
+                truncate_output_smart(&output, 30000),
+            ))
+        }
+        Err(e) => {
+            Ok(ToolExecutionResult::failure("extract_function", e))
+        }
     }
-
-    // 生成结果报告
-    let mut output_lines = Vec::new();
-    output_lines.push(format!("**提取函数: `{}`**", new_function_name));
-    output_lines.push(format!("- 文件: `{}`", file_path));
-    output_lines.push(format!("- 提取范围: 行 {}-{}", start_line, end_line));
-    output_lines.push(format!("- 参数: {}", if scope.inputs.is_empty() {
-        "无".to_string()
-    } else {
-        scope.inputs.join(", ")
-    }));
-    output_lines.push(format!("- 返回: {}", if scope.outputs.is_empty() {
-        "无".to_string()
-    } else {
-        scope.outputs.join(", ")
-    }));
-    output_lines.push(String::new());
-    output_lines.push("**生成的新函数:**".to_string());
-    output_lines.push("```".to_string());
-    output_lines.push(new_function.trim().to_string());
-    output_lines.push("```".to_string());
-    output_lines.push(String::new());
-    output_lines.push("**原位置替换为:**".to_string());
-    output_lines.push("```".to_string());
-    output_lines.push(call_line);
-    output_lines.push("```".to_string());
-    output_lines.push(String::new());
-    output_lines.push("> ⚠ 提取的函数使用启发式变量作用域分析，请检查参数和返回值是否正确。".to_string());
-    output_lines.push("> 建议运行 `lint` 工具验证提取后的代码正确性。".to_string());
-
-    let output = output_lines.join("\n");
-    Ok(ToolExecutionResult::success(
-        "extract_function",
-        truncate_output_smart(&output, 30000),
-    ))
 }
 
 /// 变量作用域分析结果

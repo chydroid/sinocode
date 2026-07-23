@@ -292,9 +292,24 @@ pub async fn write_file(
             .map_err(|e| ApiError::file_write_failed(e.to_string()))?;
     }
 
-    tokio::fs::write(&path, &req.content)
+    // R12-F8: 使用 tmp + rename 原子写入，防止崩溃导致半截文件
+    let temp_path = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("cncoder")
+    ));
+    tokio::fs::write(&temp_path, &req.content)
         .await
         .map_err(|e| ApiError::file_write_failed(e.to_string()))?;
+    tokio::fs::rename(&temp_path, &path)
+        .await
+        .map_err(|e| {
+            // rename 失败时清理临时文件
+            let temp_path_clone = temp_path.clone();
+            tokio::spawn(async move {
+                let _ = tokio::fs::remove_file(&temp_path_clone).await;
+            });
+            ApiError::file_write_failed(e.to_string())
+        })?;
 
     tracing::info!("文件已写入: {}", req.path);
 
@@ -341,10 +356,23 @@ pub async fn edit_file(
     // 执行替换
     let new_content = content.replacen(&req.old_str, &req.new_str, 1);
 
-    // 写回文件
-    tokio::fs::write(&path, &new_content)
+    // R12-F8: 使用 tmp + rename 原子写入，防止编辑过程中崩溃导致源文件损坏
+    let temp_path = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("cncoder")
+    ));
+    tokio::fs::write(&temp_path, &new_content)
         .await
         .map_err(|e| ApiError::file_write_failed(e.to_string()))?;
+    tokio::fs::rename(&temp_path, &path)
+        .await
+        .map_err(|e| {
+            let temp_path_clone = temp_path.clone();
+            tokio::spawn(async move {
+                let _ = tokio::fs::remove_file(&temp_path_clone).await;
+            });
+            ApiError::file_write_failed(e.to_string())
+        })?;
 
     tracing::info!("文件已编辑: {} (替换了 1 处)", req.path);
 

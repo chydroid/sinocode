@@ -3250,7 +3250,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             // R1.3b: 不直接 print! 到 stdout（污染 GUI/TUI 渲染）
                             // 调用方通过返回的 content 自行渲染
                             // R1.3c: token 估算改为更准确的字符数估算（4 字符 ≈ 1 token）
-                            total_tokens += (token.chars().count() as u64 + 3) / 4;
+                            total_tokens += (token.chars().count() as u64).div_ceil(4);
                         }
                         if let Some(deltas) = choice.delta.tool_calls {
                             for delta in deltas {
@@ -8709,14 +8709,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 debug!("使用流式推理");
                 self.collect_stream(stream).await
             }
-            Err(_) => {
-                // 流式不支持，回退到非流式
-                debug!("流式推理不可用，回退到非流式");
+            Err(stream_err) => {
+                // R12-F17: 保留原始流式错误，避免丢失诊断信息（如认证失败 vs 不支持流式）
+                debug!("流式推理不可用（{}），回退到非流式", stream_err);
                 let response = self
                     .provider
                     .chat(request)
                     .await
-                    .map_err(|e| CoreError::ModelError(format!("{}", e)))?;
+                    .map_err(|e| CoreError::ModelError(format!(
+                        "流式推理失败: {}; 非流式回退也失败: {}", stream_err, e
+                    )))?;
 
                 let choice = response
                     .choices
@@ -8765,10 +8767,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 debug!("使用路由流式推理");
                 self.collect_stream(stream).await
             }
-            Err(_) => {
-                // 路由流式不可用，回退到路由非流式（保留原始 request 的工具/温度/思考配置）
-                debug!("路由流式推理不可用，回退到路由非流式");
-                self.try_route_non_stream_inference(user_input, request).await
+            Err(stream_err) => {
+                // R12-F17: 保留原始流式错误，避免丢失诊断信息
+                debug!("路由流式推理不可用（{}），回退到路由非流式", stream_err);
+                self.try_route_non_stream_inference(user_input, request)
+                    .await
+                    .map_err(|e| CoreError::Internal(format!(
+                        "路由流式推理失败: {}; 路由非流式回退也失败: {}", stream_err, e
+                    )))
             }
         }
     }

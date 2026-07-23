@@ -532,12 +532,39 @@ async fn execute_directly(
     args: &[&str],
     working_dir: &Path,
 ) -> Result<SandboxOutput, OsSandboxError> {
-    let output = tokio::process::Command::new(command)
-        .args(args)
+    // R12-F6: 添加 kill_on_drop 防止子进程在 panic/abort 路径泄漏
+    let mut cmd = tokio::process::Command::new(command);
+    cmd.args(args)
         .current_dir(working_dir)
-        .output()
-        .await
-        .map_err(|e| OsSandboxError::ExecutionError(format!("执行失败: {}", e)))?;
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    // R12-F6: 添加 120s 超时，防止交互式命令永久阻塞 tokio runtime
+    const DIRECT_EXEC_TIMEOUT_SECS: u64 = 120;
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(DIRECT_EXEC_TIMEOUT_SECS),
+        cmd.output(),
+    )
+    .await
+    {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            return Err(OsSandboxError::ExecutionError(format!("执行失败: {}", e)));
+        }
+        Err(_) => {
+            return Err(OsSandboxError::ExecutionError(format!(
+                "命令执行超时（{}秒）: {} {}",
+                DIRECT_EXEC_TIMEOUT_SECS,
+                command,
+                args.join(" ")
+            )));
+        }
+    };
 
     Ok(SandboxOutput {
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),

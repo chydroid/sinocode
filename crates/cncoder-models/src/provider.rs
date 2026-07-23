@@ -2197,9 +2197,15 @@ impl WenxinProvider {
 
         if !resp.status().is_success() {
             let status = resp.status();
+            // R12-F15: 该请求 URL query 中携带 client_secret，错误响应体可能回显敏感信息，
+            // 不应直接拼入错误消息。仅在 debug 日志中记录，错误消息只含 status code。
             let error_text = resp.text().await.unwrap_or_default();
+            tracing::debug!(
+                "文心 access_token 请求失败 ({}): {}",
+                status, error_text
+            );
             return Err(ModelError::ApiError(format!(
-                "获取文心 access_token 失败 ({}): {}", status, error_text
+                "获取文心 access_token 失败 (HTTP {})", status
             )));
         }
 
@@ -2303,7 +2309,15 @@ impl ModelProvider for WenxinProvider {
 
         if !response.status().is_success() {
             let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
+            // R12-F15: 限制错误响应体大小，防止 OOM 并避免敏感信息泄露
+            const MAX_ERROR_BODY_LEN: usize = 2048;
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(MAX_ERROR_BODY_LEN)
+                .collect::<String>();
             return Err(ModelError::ApiError(format!(
                 "文心一言 API 返回错误 ({}): {}",
                 status, error_text

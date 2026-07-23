@@ -289,9 +289,11 @@ impl PersistentMemoryStore {
         entry.reference_count = 0;
 
         let tags_str = entry.tags.join(",");
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::Internal(format!("SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
 
         conn.execute(
             r#"INSERT INTO memories
@@ -329,9 +331,11 @@ impl PersistentMemoryStore {
 
     /// 更新记忆条目
     pub fn update(&self, id: &str, title: Option<&str>, content: Option<&str>, tags: Option<&[String]>) -> CoreResult<Option<MemoryEntry>> {
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::Internal(format!("SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
 
         // 先读取现有条目
         // R10-F11: 区分 QueryReturnedNoRows（合法，返回 None）与其他 SQLite 错误（应传播）
@@ -403,9 +407,11 @@ impl PersistentMemoryStore {
 
     /// 删除记忆条目
     pub fn delete(&self, id: &str) -> CoreResult<bool> {
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::Internal(format!("SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
         let affected = conn
             .execute("DELETE FROM memories WHERE id = ?1", params![id])
             .map_err(|e| CoreError::Internal(format!("删除记忆失败: {}", e)))?;
@@ -426,9 +432,11 @@ impl PersistentMemoryStore {
         let fts_query = Self::build_fts_query(query);
         let has_cjk = query.chars().any(Self::is_cjk_char);
 
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::Internal(format!("SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
 
         // 1. FTS5 查询（英文/拉丁字符效果最佳）
         let mut results: Vec<MemorySearchResult> = Vec::new();
@@ -559,9 +567,11 @@ impl PersistentMemoryStore {
 
     /// 按类别列出记忆
     pub fn list_by_category(&self, category: MemoryCategory, limit: usize) -> CoreResult<Vec<MemoryEntry>> {
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::Internal(format!("SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
         let mut stmt = conn
             .prepare(
                 r#"SELECT id, category, title, content, task_id, tags, created_at, updated_at, reference_count
@@ -607,9 +617,11 @@ impl PersistentMemoryStore {
 
     /// 列出指定任务的所有进度记录
     pub fn list_task_progress(&self, task_id: &str) -> CoreResult<Vec<MemoryEntry>> {
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::Internal(format!("SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
         let mut stmt = conn
             .prepare(
                 r#"SELECT id, category, title, content, task_id, tags, created_at, updated_at, reference_count
@@ -656,9 +668,11 @@ impl PersistentMemoryStore {
 
     /// 增加引用计数（衡量重要性）
     pub fn increment_reference(&self, id: &str) -> CoreResult<()> {
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::Internal(format!("SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
         conn.execute(
             "UPDATE memories SET reference_count = reference_count + 1 WHERE id = ?1",
             params![id],
@@ -669,9 +683,11 @@ impl PersistentMemoryStore {
 
     /// 获取总数
     pub fn count(&self) -> CoreResult<usize> {
-        let conn = self.conn.lock().map_err(|e| {
-            CoreError::Internal(format!("SQLite 锁失败: {}", e))
-        })?;
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
             .map_err(|e| CoreError::Internal(format!("查询总数失败: {}", e)))?;

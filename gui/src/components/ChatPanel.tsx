@@ -434,26 +434,31 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 挂载时加载可用模型列表与默认模型
   useEffect(() => {
     const loadModels = async () => {
-      try {
-        const [models, cfg] = await Promise.all([
-          invoke<string[]>("list_available_models"),
-          invoke<{ default_model?: string }>("get_config"),
-        ]);
-        if (!isMountedRef.current) return;
-        setAvailableModels(models);
-        // 仅当默认模型存在于可用列表中时才选中，否则清空
-        let initialModel = "";
-        if (cfg.default_model && models.includes(cfg.default_model)) {
-          initialModel = cfg.default_model;
-        } else if (models.length > 0) {
-          // 默认选择第一个可用模型
-          initialModel = models[0];
-        }
-        setSelectedModel(initialModel);
-        onModelChange?.(initialModel);
-      } catch (e) {
-        console.error("加载模型列表失败:", e);
+      // R12-F18: 使用 allSettled 避免单点失败导致模型列表与配置都无法加载
+      const [modelsResult, cfgResult] = await Promise.allSettled([
+        invoke<string[]>("list_available_models"),
+        invoke<{ default_model?: string }>("get_config"),
+      ]);
+      if (!isMountedRef.current) return;
+      const models = modelsResult.status === "fulfilled" ? modelsResult.value : [];
+      const cfg = cfgResult.status === "fulfilled" ? cfgResult.value : {};
+      if (modelsResult.status === "rejected") {
+        console.error("加载模型列表失败:", modelsResult.reason);
       }
+      if (cfgResult.status === "rejected") {
+        console.error("加载配置失败:", cfgResult.reason);
+      }
+      setAvailableModels(models);
+      // 仅当默认模型存在于可用列表中时才选中，否则清空
+      let initialModel = "";
+      if (cfg.default_model && models.includes(cfg.default_model)) {
+        initialModel = cfg.default_model;
+      } else if (models.length > 0) {
+        // 默认选择第一个可用模型
+        initialModel = models[0];
+      }
+      setSelectedModel(initialModel);
+      onModelChange?.(initialModel);
     };
     loadModels();
 
