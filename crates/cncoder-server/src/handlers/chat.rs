@@ -232,14 +232,22 @@ pub async fn chat(
                             serde_json::json!({"error": "参数解析失败", "raw_arguments": tc.function.arguments})
                         });
 
-                    // 沙箱权限检查：仅对 run_command 工具检查实际命令（非工具名），
+                    // 沙箱权限检查：对 shell 类工具检查实际命令（非工具名），
                     // 其他工具的路径安全由 executor 内部的 check_permission 覆盖。
                     // 先取出 check 结果并 drop 读锁，避免 guard 跨 tx.send().await 持有
+                    // R11-F4: 扩展匹配 bash/shell 工具名，与 executor.rs check_permission 保持一致
                     let sandbox_check = {
                         let guard = sandbox_guard.read().await;
-                        if tc.function.name == "run_command" {
+                        let is_shell_tool = matches!(
+                            tc.function.name.as_str(),
+                            "run_command" | "bash" | "shell"
+                        );
+                        if is_shell_tool {
+                            // 不同工具的参数字段名可能不同，按优先级尝试
                             let cmd_str = args
                                 .get("command")
+                                .or_else(|| args.get("script"))
+                                .or_else(|| args.get("cmd"))
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
                             guard.permissions().check_command(cmd_str)

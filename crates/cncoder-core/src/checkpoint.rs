@@ -400,11 +400,39 @@ impl CheckpointManager {
                 Err(e) => {
                     warn!("git 快照恢复失败，回退到文件快照: {}", e);
                     // 回退到文件快照恢复
+                    // R11-F5: 补齐 content.is_none() 分支的删除逻辑（与非 git 路径对称），
+                    // 否则检查点后新建的文件不会被清理，导致工作区状态不一致
                     for snapshot in &checkpoint.file_snapshots {
-                        if snapshot.content.is_some() {
-                            match Self::restore_file(snapshot, &self.project_root).await {
-                                Ok(()) => restored_files.push(snapshot.path.clone()),
-                                Err(e) => warn!("恢复文件失败 {}: {}", snapshot.path, e),
+                        match &snapshot.content {
+                            Some(_) => {
+                                match Self::restore_file(snapshot, &self.project_root).await {
+                                    Ok(()) => restored_files.push(snapshot.path.clone()),
+                                    Err(e) => warn!("恢复文件失败 {}: {}", snapshot.path, e),
+                                }
+                            }
+                            None => {
+                                // 快照中文件不存在，如果当前文件存在则删除
+                                let full_path = match Self::validate_path_within_root(
+                                    &snapshot.path,
+                                    &self.project_root,
+                                ) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        warn!("文件路径验证失败 {}: {}", snapshot.path, e);
+                                        continue;
+                                    }
+                                };
+                                if tokio::fs::try_exists(&full_path).await.unwrap_or(false) {
+                                    match tokio::fs::remove_file(&full_path).await {
+                                        Ok(()) => {
+                                            deleted_files.push(snapshot.path.clone());
+                                            info!("删除检查点后新建的文件: {}", snapshot.path);
+                                        }
+                                        Err(e) => {
+                                            warn!("删除文件失败 {}: {}", snapshot.path, e);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

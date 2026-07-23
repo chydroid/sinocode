@@ -125,6 +125,17 @@ const FileTreeNode = memo(function FileTreeNode({
       )}
     </div>
   );
+}, (prev, next) => {
+  // R11-F9: 自定义比较函数，避免 expandedDirs/Map 引用变化导致全树重渲染
+  // 仅当当前节点相关的状态变化时才重渲染
+  return (
+    prev.entry.path === next.entry.path &&
+    prev.depth === next.depth &&
+    prev.expandedDirs.has(prev.entry.path) === next.expandedDirs.has(next.entry.path) &&
+    prev.dirChildren.get(prev.entry.path) === next.dirChildren.get(next.entry.path) &&
+    prev.onToggleDir === next.onToggleDir &&
+    prev.onContextMenu === next.onContextMenu
+  );
 });
 
 export default function FileTree() {
@@ -261,7 +272,13 @@ export default function FileTree() {
       );
     };
 
-    setup().catch((e) => console.error("监听 Agent 事件失败:", e));
+    // R11-F14: 补齐 .then 处理，防止组件在 listen() resolve 前已卸载导致监听器泄漏
+    setup().then(() => {
+      if (!mounted && unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+    }).catch((e) => console.error("监听 Agent 事件失败:", e));
 
     return () => {
       mounted = false;

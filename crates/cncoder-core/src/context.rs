@@ -813,7 +813,17 @@ impl PromptBuilder {
         let context = Self::detect_project_context_uncached(project_dir);
 
         // 更新缓存
+        // R11-F15: 限制缓存条目数，避免长期运行中切换大量项目目录导致内存增长
         if let Ok(mut cache) = cache.lock() {
+            const MAX_CACHE_ENTRIES: usize = 32;
+            while cache.len() >= MAX_CACHE_ENTRIES {
+                // 淘汰任意一个旧条目（HashMap 无序，近似 LRU）
+                if let Some(key) = cache.keys().next().cloned() {
+                    cache.remove(&key);
+                } else {
+                    break;
+                }
+            }
             cache.insert(project_dir.to_path_buf(), context.clone());
         }
 

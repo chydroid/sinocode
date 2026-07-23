@@ -1518,23 +1518,30 @@ impl ToolExecutor {
             }
             "write_file" => {
                 let file_path = args.get("file_path").and_then(|v| v.as_str());
-                file_path.map(|fp| {
-                    let original_content = self.read_file_for_undo(fp);
-                    UndoAction::WriteFile {
+                if let Some(fp) = file_path {
+                    let original_content = self.read_file_for_undo(fp).await;
+                    Some(UndoAction::WriteFile {
                         file_path: fp.to_string(),
                         original_content,
-                    }
-                })
+                    })
+                } else {
+                    None
+                }
             }
             "delete_file" => {
                 let file_path = args.get("file_path").and_then(|v| v.as_str());
-                file_path.and_then(|fp| {
-                    self.read_file_for_undo(fp)
-                        .map(|content| UndoAction::DeleteFile {
+                if let Some(fp) = file_path {
+                    if let Some(content) = self.read_file_for_undo(fp).await {
+                        Some(UndoAction::DeleteFile {
                             file_path: fp.to_string(),
                             original_content: content,
                         })
-                })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             }
             "create_directory" => {
                 args.get("path")
@@ -1563,23 +1570,27 @@ impl ToolExecutor {
             }
             // 行级编辑工具：保存文件原始内容，撤销时整体恢复
             "insert_at_line" | "replace_lines" => {
-                args.get("file").and_then(|v| v.as_str()).map(|fp| {
-                    let original_content = self.read_file_for_undo(fp);
-                    UndoAction::WriteFile {
+                if let Some(fp) = args.get("file").and_then(|v| v.as_str()) {
+                    let original_content = self.read_file_for_undo(fp).await;
+                    Some(UndoAction::WriteFile {
                         file_path: fp.to_string(),
                         original_content,
-                    }
-                })
+                    })
+                } else {
+                    None
+                }
             }
             // multi_edit / syntax_aware_edit 涉及多次或语义级修改，撤销时整体恢复原始内容
             "multi_edit" | "syntax_aware_edit" => {
-                args.get("file").and_then(|v| v.as_str()).map(|fp| {
-                    let original_content = self.read_file_for_undo(fp);
-                    UndoAction::WriteFile {
+                if let Some(fp) = args.get("file").and_then(|v| v.as_str()) {
+                    let original_content = self.read_file_for_undo(fp).await;
+                    Some(UndoAction::WriteFile {
                         file_path: fp.to_string(),
                         original_content,
-                    }
-                })
+                    })
+                } else {
+                    None
+                }
             }
             _ => None,
         };
@@ -1599,9 +1610,10 @@ impl ToolExecutor {
     }
 
     /// 读取文件内容用于撤销（通过 resolve_path 解析路径）
-    fn read_file_for_undo(&self, file_path: &str) -> Option<String> {
+    /// R11-F8: 改为 async 避免在 async 上下文中阻塞 tokio runtime
+    async fn read_file_for_undo(&self, file_path: &str) -> Option<String> {
         let full_path = resolve_path(file_path, &self.context).ok()?;
-        std::fs::read_to_string(&full_path).ok()
+        tokio::fs::read_to_string(&full_path).await.ok()
     }
 
     /// 撤销最近一次写操作
@@ -1679,7 +1691,8 @@ impl ToolExecutor {
                 new_str,
             } => {
                 let full_path = resolve_path(&file_path, &self.context)?;
-                let content = std::fs::read_to_string(&full_path)
+                let content = tokio::fs::read_to_string(&full_path)
+                    .await
                     .map_err(|e| ToolError::Internal(format!("读取文件失败: {}", e)))?;
                 // 将 new_str 替换回 old_str
                 if !content.contains(&new_str) {
@@ -1688,7 +1701,8 @@ impl ToolExecutor {
                     ));
                 }
                 let new_content = content.replacen(&new_str, &old_str, 1);
-                std::fs::write(&full_path, &new_content)
+                tokio::fs::write(&full_path, &new_content)
+                    .await
                     .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))?;
                 Ok(format!("已撤销 edit_file: {} (恢复旧文本)", file_path))
             }
@@ -1699,12 +1713,14 @@ impl ToolExecutor {
                 let full_path = resolve_path(&file_path, &self.context)?;
                 match original_content {
                     Some(content) => {
-                        std::fs::write(&full_path, &content)
+                        tokio::fs::write(&full_path, &content)
+                            .await
                             .map_err(|e| ToolError::Internal(format!("恢复文件失败: {}", e)))?;
                         Ok(format!("已撤销 write_file: {} (恢复原始内容)", file_path))
                     }
                     None => {
-                        std::fs::remove_file(&full_path)
+                        tokio::fs::remove_file(&full_path)
+                            .await
                             .map_err(|e| ToolError::Internal(format!("删除文件失败: {}", e)))?;
                         Ok(format!(
                             "已撤销 write_file: {} (删除新创建的文件)",
@@ -1720,16 +1736,19 @@ impl ToolExecutor {
                 let full_path = resolve_path(&file_path, &self.context)?;
                 // 确保父目录存在
                 if let Some(parent) = full_path.parent() {
-                    std::fs::create_dir_all(parent)
+                    tokio::fs::create_dir_all(parent)
+                        .await
                         .map_err(|e| ToolError::Internal(format!("创建父目录失败: {}", e)))?;
                 }
-                std::fs::write(&full_path, &original_content)
+                tokio::fs::write(&full_path, &original_content)
+                    .await
                     .map_err(|e| ToolError::Internal(format!("恢复文件失败: {}", e)))?;
                 Ok(format!("已撤销 delete_file: {} (重新创建文件)", file_path))
             }
             UndoAction::CreateDirectory { path } => {
                 let full_path = resolve_path(&path, &self.context)?;
-                std::fs::remove_dir(&full_path)
+                tokio::fs::remove_dir(&full_path)
+                    .await
                     .map_err(|e| ToolError::Internal(format!("删除目录失败: {}", e)))?;
                 Ok(format!("已撤销 create_directory: {} (删除空目录)", path))
             }
@@ -1739,13 +1758,15 @@ impl ToolExecutor {
             } => {
                 let dest_path = resolve_path(&destination, &self.context)?;
                 let src_path = resolve_path(&source, &self.context)?;
-                std::fs::rename(&dest_path, &src_path)
+                tokio::fs::rename(&dest_path, &src_path)
+                    .await
                     .map_err(|e| ToolError::Internal(format!("移回文件失败: {}", e)))?;
                 Ok(format!("已撤销 move_file: {} -> {}", destination, source))
             }
             UndoAction::CopyFile { destination } => {
                 let full_path = resolve_path(&destination, &self.context)?;
-                std::fs::remove_file(&full_path)
+                tokio::fs::remove_file(&full_path)
+                    .await
                     .map_err(|e| ToolError::Internal(format!("删除副本失败: {}", e)))?;
                 Ok(format!("已撤销 copy_file: {} (删除副本)", destination))
             }
@@ -1764,7 +1785,8 @@ impl ToolExecutor {
                 new_str,
             } => {
                 let full_path = resolve_path(&file_path, &self.context)?;
-                let content = std::fs::read_to_string(&full_path)
+                let content = tokio::fs::read_to_string(&full_path)
+                    .await
                     .map_err(|e| ToolError::Internal(format!("读取文件失败: {}", e)))?;
                 // redo: 将 old_str 替换回 new_str（重新应用原始编辑）
                 if !content.contains(&old_str) {
@@ -1773,7 +1795,8 @@ impl ToolExecutor {
                     ));
                 }
                 let new_content = content.replacen(&old_str, &new_str, 1);
-                std::fs::write(&full_path, &new_content)
+                tokio::fs::write(&full_path, &new_content)
+                    .await
                     .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))?;
                 Ok(format!("已重做 edit_file: {} (重新应用编辑)", file_path))
             }
@@ -1807,14 +1830,16 @@ impl ToolExecutor {
             } => {
                 // redo: 重新删除文件
                 let full_path = resolve_path(&file_path, &self.context)?;
-                std::fs::remove_file(&full_path)
+                tokio::fs::remove_file(&full_path)
+                    .await
                     .map_err(|e| ToolError::Internal(format!("删除文件失败: {}", e)))?;
                 Ok(format!("已重做 delete_file: {}", file_path))
             }
             UndoAction::CreateDirectory { path } => {
                 // redo: 重新创建目录
                 let full_path = resolve_path(&path, &self.context)?;
-                std::fs::create_dir_all(&full_path)
+                tokio::fs::create_dir_all(&full_path)
+                    .await
                     .map_err(|e| ToolError::Internal(format!("创建目录失败: {}", e)))?;
                 Ok(format!("已重做 create_directory: {}", path))
             }
@@ -1825,7 +1850,8 @@ impl ToolExecutor {
                 // redo: 将文件从 source 移到 destination
                 let src_path = resolve_path(&source, &self.context)?;
                 let dest_path = resolve_path(&destination, &self.context)?;
-                std::fs::rename(&src_path, &dest_path)
+                tokio::fs::rename(&src_path, &dest_path)
+                    .await
                     .map_err(|e| ToolError::Internal(format!("移动文件失败: {}", e)))?;
                 Ok(format!("已重做 move_file: {} -> {}", source, destination))
             }

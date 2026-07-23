@@ -121,18 +121,7 @@ struct FileEntry {
     size: Option<u64>,
 }
 
-/// 会话信息（前端格式）
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionInfo {
-    /// 会话 ID
-    pub id: String,
-    /// 创建时间
-    pub created_at: String,
-    /// 消息数量
-    pub message_count: usize,
-    /// 使用的模型
-    pub model: String,
-}
+// R11-F13: 删除未使用的 SessionInfo 死代码（会话元数据由 SessionMetadataFront 提供，后者已配置 camelCase）
 
 /// 配置信息（前端格式）
 #[derive(Serialize, Deserialize)]
@@ -1191,7 +1180,14 @@ async fn send_message(
         let now = chrono::Utc::now();
         // R9-F4: 若会话已存在，保留所有元数据（title/config/snapshots/parent/model 等），
         // 仅更新 messages、updated_at、status，避免每次发消息清空元数据
-        let existing_data = state.session_store.load(&session_id).await.ok();
+        // R11-F12: load 失败时记录日志而非静默吞没，便于排查存储层问题
+        let existing_data = match state.session_store.load(&session_id).await {
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing::warn!("加载已有会话数据失败（将使用空元数据）: {}", e);
+                None
+            }
+        };
         let created_at = existing_data
             .as_ref()
             .map(|d| d.created_at)
@@ -2000,7 +1996,14 @@ async fn send_message(
                 // 加载已有会话数据以保留 title/created_at/config 等字段
                 let messages_snapshot = current_messages.read().await.clone();
                 let events_snapshot = collected_events.read().await.clone();
-                let existing = session_store.load(&session_id_clone).await.ok();
+                // R11-F12: load 失败时记录日志而非静默吞没
+                let existing = match session_store.load(&session_id_clone).await {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        tracing::warn!("加载会话数据失败（将使用空元数据）: {}", e);
+                        None
+                    }
+                };
                 let session_data = cncoder_core::session_store::SessionData {
                     id: session_id_clone,
                     title: existing.as_ref().and_then(|d| d.title.clone()),
@@ -2032,7 +2035,14 @@ async fn send_message(
                 // 失败时同样保存已收集的事件
                 let messages_snapshot = current_messages.read().await.clone();
                 let events_snapshot = collected_events.read().await.clone();
-                let existing = session_store.load(&session_id_clone).await.ok();
+                // R11-F12: load 失败时记录日志而非静默吞没
+                let existing = match session_store.load(&session_id_clone).await {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        tracing::warn!("加载会话数据失败（将使用空元数据）: {}", e);
+                        None
+                    }
+                };
                 let session_data = cncoder_core::session_store::SessionData {
                     id: session_id_clone.clone(),
                     title: existing.as_ref().and_then(|d| d.title.clone()),
@@ -3997,11 +4007,17 @@ async fn save_hooks(
     let entries: Vec<serde_json::Value> = hooks
         .iter()
         .map(|h| {
-            serde_json::json!({
-                "event": format!("{:?}", h.event),
-                "command": h.command,
-                "matcher": h.matcher,
-                "status_message": h.status_message,
+            // R11-F2: 完整序列化 Hook 全部字段（之前仅保留 4 个字段，丢失 name/hook_type/prompt/agent_config/enabled/timeout/async_run）
+            serde_json::to_value(h).unwrap_or_else(|e| {
+                tracing::error!("序列化 Hook 失败，使用部分字段: {} (hook: {})", e, h.name);
+                serde_json::json!({
+                    "name": h.name,
+                    "event": format!("{:?}", h.event),
+                    "hook_type": format!("{:?}", h.hook_type),
+                    "command": h.command,
+                    "matcher": h.matcher,
+                    "status_message": h.status_message,
+                })
             })
         })
         .collect();
@@ -7374,13 +7390,14 @@ pub fn run() {
     // Bug Critical 修复：原先 `AppState::new()` 失败时调用 `std::process::exit(1)`
     // 会让 GUI 直接崩溃。`AppState::new()` 内部所有可失败点都已添加降级兜底
     // （SessionStore 降级到 temp_dir、PersistentMemoryStore 降级到内存模式等），
-    // 理论上不再返回 Err。但为防御性编程，此处保留兜底：失败时打印错误并继续
-    // 启动（用户至少能看到 GUI 主窗口和错误提示），而非直接退出进程。
+    // 理论上不再返回 Err。
+    //
+    // R11-F6: 若未来代码改动引入新的失败路径导致 Err 返回，此处 panic 会让进程崩溃。
+    // 这是故意的开发期诊断手段：比静默 exit 更易定位（panic 带完整 backtrace）。
+    // 生产环境若触发此路径，用户需查看日志文件排查根因。
     let app_state = tauri::async_runtime::block_on(async {
         AppState::new().await.unwrap_or_else(|e| {
             tracing::error!("AppState::new() 返回错误（理论上不应发生）: {}", e);
-            // 此处不再 std::process::exit，而是 panic 让上层知道初始化有 bug 需修复
-            // （比静默 exit 更易诊断）
             panic!("AppState::new() 返回错误且未走降级路径: {}", e);
         })
     });

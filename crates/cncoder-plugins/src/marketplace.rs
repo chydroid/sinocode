@@ -944,11 +944,12 @@ fn find_skill_dir(root: &Path) -> PluginResult<PathBuf> {
 
     // 查找 skills/ 子目录
     let skills_dir = root.join("skills");
-    if skills_dir.exists() && skills_dir.is_dir() {
+    // R11-F11: 使用 is_real_dir 不跟随 symlink，防止恶意插件用 symlink 逃逸
+    if is_real_dir(&skills_dir) {
         if let Ok(entries) = std::fs::read_dir(&skills_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_dir() && path.join("SKILL.md").exists() {
+                if is_real_dir(&path) && path.join("SKILL.md").exists() {
                     return Ok(path);
                 }
             }
@@ -969,7 +970,8 @@ fn find_skill_dir_recursive(dir: &Path, depth: usize) -> PluginResult<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            // R11-F11: 使用 is_real_dir 不跟随 symlink
+            if is_real_dir(&path) {
                 // 跳过 .git 目录
                 if entry.file_name() == ".git" {
                     continue;
@@ -988,6 +990,13 @@ fn find_skill_dir_recursive(dir: &Path, depth: usize) -> PluginResult<PathBuf> {
         "未找到 SKILL.md: {}",
         dir.display()
     )))
+}
+
+/// 判断是否为非 symlink 的真实目录（不跟随符号链接）
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 /// 校验插件/技能名是否为单一路径组件，防止路径遍历攻击。

@@ -241,15 +241,23 @@ interface McpServerInfo {
 }
 
 // Hook 条目（与后端 cncoder_plugins::Hook 对应）
+// R11-F7: 补全 timeout/async_run/agent_config 字段，与后端 Hook 结构体一致
 interface HookEntry {
   name: string;
   event: string;
-  hook_type: string;
+  hook_type: "command" | "prompt" | "agent";
   command: string | null;
   prompt: string | null;
+  agent_config: {
+    max_iterations: number;
+    system_prompt: string;
+    read_only: boolean;
+  } | null;
   matcher: string | null;
   enabled: boolean;
   status_message: string | null;
+  timeout: number | null;
+  async_run: boolean;
 }
 
 const HOOK_EVENTS = [
@@ -969,9 +977,12 @@ export default function Settings({ onClose }: SettingsProps) {
       hook_type: "command",
       command: newHookCommand.trim(),
       prompt: null,
+      agent_config: null,
       matcher: null,
       enabled: true,
       status_message: null,
+      timeout: null,
+      async_run: false,
     };
     const prev = hooksList;
     const updated = [...hooksList, hook];

@@ -3493,6 +3493,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let queries = cg.queries();
         const MAX_SYMBOLS_PER_FILE: usize = 15;
         const MAX_REPO_MAP_SIZE: usize = 4096;
+        // R11-F10: 限制处理的文件数，避免 N+1 查询在大型项目上阻塞 runtime 过久
+        // 完整修复需要添加批量查询接口 + 缓存 repo map（记录为已知性能优化项）
+        const MAX_FILES_FOR_REPO_MAP: usize = 500;
         // 顶级符号类型（排除局部变量、参数、字段等细节符号）
         const TOP_LEVEL_KINDS: &[NodeKind] = &[
             NodeKind::Function,
@@ -3510,9 +3513,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let mut repo_map = String::with_capacity(2048);
         let mut total_symbols = 0usize;
 
-        for file in &files {
+        for (idx, file) in files.iter().enumerate() {
             if repo_map.len() >= MAX_REPO_MAP_SIZE {
                 repo_map.push_str(&format!("\n... (已截断，共 {} 个文件)\n", files.len()));
+                break;
+            }
+            // R11-F10: 超过文件数上限时停止，避免 N+1 查询阻塞过久
+            if idx >= MAX_FILES_FOR_REPO_MAP {
+                repo_map.push_str(&format!("\n... (仅扫描前 {} 个文件，共 {} 个)\n", MAX_FILES_FOR_REPO_MAP, files.len()));
                 break;
             }
 

@@ -789,12 +789,31 @@ impl PersistentMemoryStore {
         Ok(match entry.category {
             MemoryCategory::TaskProgress => {
                 let task_id = entry.task_id.clone().unwrap_or_else(|| "unknown".to_string());
+                // R11-F1: 校验 task_id 防止路径遍历（Agent/LLM 可传入恶意 task_id 如 "../../etc/passwd"）
+                Self::validate_single_component(&task_id)?;
                 self.storage_dir.join("tasks").join(&task_id).join("progress.md")
             }
             MemoryCategory::Project | MemoryCategory::Decision => self.storage_dir.join("MEMORY.md"),
             MemoryCategory::Checkpoint => self.storage_dir.join("checkpoint.md"),
             MemoryCategory::Note => self.storage_dir.join("notes.md"),
         })
+    }
+
+    /// 校验字符串为单一路径组件（不含分隔符、..、空字节），防止路径遍历
+    fn validate_single_component(s: &str) -> CoreResult<()> {
+        if s.is_empty()
+            || s.contains('/')
+            || s.contains('\\')
+            || s.contains("..")
+            || s.contains('\0')
+            || s.contains(std::path::MAIN_SEPARATOR)
+        {
+            return Err(CoreError::Internal(format!(
+                "非法路径组件（含分隔符/遍历/空字节）: {:?}",
+                s
+            )));
+        }
+        Ok(())
     }
 
     /// 读取 Markdown 文件中的章节（按 ### 分割）
