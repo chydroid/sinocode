@@ -2532,7 +2532,6 @@ function ToggleSwitch({
 // R15-F6: 工具浏览器标签页
 // 利用之前未被前端调用的命令：
 //   - list_tools: 列出所有工具（含 risk_level / category / permission_policy）
-//   - get_tool_definitions: 获取工具 JSON Schema 定义
 //   - execute_tool: 手动执行工具（受 AgentMode 白名单限制）
 // =============================================================================
 

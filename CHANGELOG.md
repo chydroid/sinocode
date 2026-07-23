@@ -42,9 +42,11 @@
 
 #### R15-F6: 工具浏览器（Settings）
 
-**新增**：利用 `list_tools`、`get_tool_definitions` 和 `execute_tool` 命令在设置面板新增"工具浏览器"标签页。支持查看所有已注册工具列表、工具参数定义，并可手动执行工具查看结果。
+**新增**：利用 `list_tools` 和 `execute_tool` 命令在设置面板新增"工具浏览器"标签页。支持查看所有已注册工具列表、工具参数定义，并可手动执行工具查看结果。
 
-**文件**：`gui/src/components/Settings.tsx`
+**清理**：移除冗余的 `get_tool_definitions` 后端命令（功能不完整，risk_level/category/permission_policy 返回空字符串，且与 `list_tools` 完全冗余）。前端工具浏览器统一使用 `list_tools`。
+
+**文件**：`gui/src/components/Settings.tsx`、`gui/src-tauri/src/lib.rs`
 
 #### R15-F7: Skill 搜索（PluginManager）
 

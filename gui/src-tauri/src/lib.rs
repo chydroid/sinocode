@@ -24,7 +24,6 @@ use cncoder_core::agent_mode::{AgentMode, ModeStateMachine, ModeTransition};
 use cncoder_core::checkpoint::CheckpointManager;
 use cncoder_core::config::{CnCoderConfig, ProviderEntry};
 use cncoder_core::config_watcher::ConfigWatcher;
-use cncoder_core::convert::tool_to_definition;
 use cncoder_core::persistent_memory::{MemoryCategory, MemoryEntry, PersistentMemoryStore};
 use cncoder_core::session_store::{SessionData, SessionStore};
 use cncoder_core::slash_commands::{build_prompt as build_slash_prompt, SlashCommand};
@@ -34,7 +33,6 @@ use cncoder_models::provider::{create_provider, ModelProvider, ProviderConfig};
 use cncoder_models::router::{ModelRouter, RouterConfig};
 use cncoder_models::types::{
     ChatMessage as ModelChatMessage, ChatRequest, EffortLevel,
-    ToolDefinition,
 };
 use cncoder_sandbox::config::SandboxConfig;
 use cncoder_sandbox::guard::SandboxGuard;
@@ -1063,40 +1061,13 @@ impl AppState {
             *mgr_guard = new_manager;
         }
     }
-
-    /// 获取工具定义列表（用于 AgentLoop）
-    fn get_tool_definitions(&self) -> Vec<ToolDefinition> {
-        self.executor
-            .registry()
-            .all()
-            .iter()
-            .map(tool_to_definition)
-            .collect()
-    }
 }
 
 // =============================================================================
 // Tauri Commands - 工具定义
 // =============================================================================
-
-/// 获取工具定义列表
-///
-/// 返回所有可用工具的 JSON Schema 定义，供前端展示工具详情或构建自定义 AgentLoop。
-#[tauri::command]
-fn get_tool_definitions(state: tauri::State<'_, Arc<AppState>>) -> Vec<ToolInfo> {
-    let definitions = state.get_tool_definitions();
-    definitions
-        .into_iter()
-        .map(|def| ToolInfo {
-            name: def.function.name,
-            description: def.function.description,
-            parameters: def.function.parameters,
-            risk_level: String::new(),
-            category: String::new(),
-            permission_policy: String::new(),
-        })
-        .collect()
-}
+// 注：get_tool_definitions 命令已移除（功能不完整且与 list_tools 冗余）。
+// 前端工具浏览器统一使用 list_tools（返回完整 risk_level/category/permission_policy）。
 
 // =============================================================================
 // Tauri Commands - 基础
@@ -7604,7 +7575,6 @@ pub fn run() {
             list_tools,
             list_available_tools,
             execute_tool,
-            get_tool_definitions,
             // 审批
             submit_approval,
             // 扩展思考
