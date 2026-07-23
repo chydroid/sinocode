@@ -46,6 +46,8 @@ export function useAgent() {
   const [isRunning, setIsRunning] = useState(false);
   const isRunningRef = useRef(false);
   const [events, setEvents] = useState<AgentStreamEvent[]>([]);
+  // R8.3b: 跟踪被截断丢弃的事件总数，供 ChatPanel 正确计算 slice 起点
+  const [droppedEventCount, setDroppedEventCount] = useState(0);
   const [tokenCount, setTokenCount] = useState(0);
   const [cost, setCost] = useState(0);
   const [contextUsage, setContextUsage] = useState(0);
@@ -68,6 +70,8 @@ export function useAgent() {
     setEvents(prev => {
       const next = prev.concat(batch);
       if (next.length > 2000) {
+        const dropped = next.length - 2000;
+        setDroppedEventCount(d => d + dropped);
         return next.slice(-2000);
       }
       return next;
@@ -367,6 +371,7 @@ export function useAgent() {
     firstEventReceivedRef.current = false;
     pendingRef.current = [];
     setEvents([]);
+    setDroppedEventCount(0);
     setTokenCount(0);
     setCost(0);
     setContextUsage(0);
@@ -410,6 +415,7 @@ export function useAgent() {
   return {
     isRunning,
     events,
+    droppedEventCount,
     tokenCount,
     cost,
     contextUsage,

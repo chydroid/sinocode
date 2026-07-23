@@ -4,6 +4,92 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.87] - 2026-07-23
+
+### 第八轮全面审计与修复（R8）
+
+通过五维度并行审计（资源管理、输入验证、跨平台、错误恢复、GUI 状态），发现并修复 14 项缺陷，覆盖 React useEffect 依赖循环卡死、事件截断丢事件、子进程无超时保护、Windows cmd 单 & 命令分隔符绕过、子进程控制台窗口闪烁、缓存无界增长、卸载后 setState、列表 key 不稳定、i18n Provider 重渲染等问题。
+
+#### R8.3a: SessionHistory 预览永久卡死
+
+**问题**：`useEffect` 依赖数组包含 `previewCache`/`previewLoading` state，`setPreviewLoading` 触发 re-render → cleanup 设 `cancelled=true` → 新 effect 早返回 → `finally` 跳过 `setPreviewLoading(delete)` → 预览永久停留在"加载中"。
+
+**修复**：使用 `useRef` 读取 `previewCache`/`previewLoading` 最新值，依赖数组改为 `[expandedId, getSession]`。
+
+**文件**：`gui/src/components/SessionHistory.tsx`
+
+#### R8.3b: events 截断导致 ChatPanel 丢失新事件
+
+**问题**：`useAgent` events 数组截断到 2000 条时，`ChatPanel` 的 `processedEventCountRef` 未考虑丢弃偏移，导致新事件被永久丢弃。
+
+**修复**：新增 `droppedEventCount` state 跟踪被截断丢弃的事件总数，截断时累加；`ChatPanel` 事件分发 useEffect 考虑截断偏移正确计算 slice 起点。
+
+**文件**：`gui/src/hooks/useAgent.ts`、`gui/src/components/ChatPanel.tsx`
+
+#### R8.3c: Skill 脚本执行无超时保护
+
+**问题**：`run_skill_script` 无超时和 `kill_on_drop`，恶意或卡死脚本可永久阻塞调用方。
+
+**修复**：添加 `kill_on_drop(true)` 和 120 秒超时保护。
+
+**文件**：`crates/cncoder-plugins/src/runtime.rs`
+
+#### R8.3d: Windows cmd.exe 单 & 命令分隔符未拆分
+
+**问题**：`split_command_chain` 仅拆分 `&&` 和 `||`，未拆分 Windows cmd.exe 的单 `&` 命令分隔符，导致白名单校验可被绕过（如 `echo hello & del /f file`）。
+
+**修复**：在 Windows 上对单 `&` 也执行拆分。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R8.3e: 子进程控制台窗口未隐藏（9 处）
+
+**问题**：`worktree.rs`、`checkpoint.rs`、`cli/main.rs` 中 9 处 git 子进程调用未设置 `CREATE_NO_WINDOW`，在 Windows 上会闪烁黑色控制台窗口。
+
+**修复**：所有子进程调用添加 `#[cfg(target_os = "windows")] creation_flags(0x08000000)`。
+
+**文件**：`crates/cncoder-tools/src/worktree.rs`、`crates/cncoder-core/src/checkpoint.rs`、`crates/cncoder-cli/src/main.rs`
+
+#### R8.3f: skill_search_cache 无界增长
+
+**问题**：`skill_search_cache` 仅在写入时清理过期条目，无容量上限，长会话可导致内存增长。
+
+**修复**：添加 256 条容量限制，超过时淘汰最旧条目。
+
+**文件**：`gui/src-tauri/src/lib.rs`
+
+#### R8.3g-R8.3h: 卸载后 setState 未防护
+
+**问题**：`usePlugins.ts` 和 `TaskTreeView.tsx` 的 `finally` 块在组件卸载后仍调用 `setState`，触发 React 警告。
+
+**修复**：添加 `isMountedRef` 守卫。
+
+**文件**：`gui/src/hooks/usePlugins.ts`、`gui/src/components/TaskTreeView.tsx`
+
+#### R8.3i-R8.3l: React 列表 key 使用数组索引
+
+**问题**：`Settings.tsx`、`GitPanel.tsx`、`SearchPanel.tsx`、`SymbolSearch.tsx` 中列表渲染使用数组索引 `i` 作为 key，列表项增删时导致 DOM 复用错误。
+
+**修复**：改用稳定唯一值（如 `entry.hash`、`entry.file`、`symbol.qualifiedName` 等）作为 key。
+
+**文件**：`gui/src/components/Settings.tsx`、`gui/src/components/GitPanel.tsx`、`gui/src/components/SearchPanel.tsx`、`gui/src/components/SymbolSearch.tsx`
+
+#### R8.3m: ChatPanel handleApproval 缺少 t 依赖
+
+**问题**：`handleApproval` 的 `useCallback` 依赖数组仅有 `[agent]`，缺少 `t`（i18n 翻译函数），语言切换后错误提示不更新。
+
+**修复**：依赖数组改为 `[agent, t]`。
+
+**文件**：`gui/src/components/ChatPanel.tsx`
+
+#### R8.3n: i18n Provider value 未 useMemo
+
+**问题**：`I18nProvider` 的 `value` 对象每次渲染都生成新引用，导致所有 `useI18n` 消费者不必要地重渲染。
+
+**修复**：用 `useMemo` 包裹 `value`，依赖 `[language, t, setLanguage, ready]`。
+
+**文件**：`gui/src/i18n/index.tsx`
+
 ## [0.1.86] - 2026-07-23
 
 ### 第七轮全面审计与修复（R7）

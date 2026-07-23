@@ -2300,7 +2300,7 @@ export default function Settings({ onClose }: SettingsProps) {
               <div className="space-y-1.5">
                 {hooksList.map((hook, index) => (
                   <div
-                    key={index}
+                    key={`${hook.name}-${hook.matcher}-${index}`}
                     className="flex items-center gap-2 p-2 bg-surface-active/50 rounded border border-border"
                   >
                     <button

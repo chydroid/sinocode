@@ -259,7 +259,8 @@ export function usePlugins() {
         console.error("从市场安装技能失败:", err);
         return false;
       } finally {
-        setIsInstalling(false);
+        // R8.3g: 防止组件卸载后 setState
+        if (isMountedRef.current) setIsInstalling(false);
       }
     },
     [loadPlugins]

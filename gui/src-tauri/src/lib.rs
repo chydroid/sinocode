@@ -5695,10 +5695,22 @@ async fn search_skills(
         }
     }
 
-    // 3. 写入缓存
+    // 3. 写入缓存（R8.3f: 添加容量限制，超过 256 条时淘汰最旧条目）
     {
         let mut cache = state.skill_search_cache.write().await;
-        cache.insert(query_lower, (std::time::Instant::now(), results.clone()));
+        // 惰性淘汰：先移除已过期条目
+        let now = std::time::Instant::now();
+        cache.retain(|_, (ts, _)| now.duration_since(*ts).as_secs() < 300);
+        // 容量限制：超过 256 条时淘汰最旧的条目
+        if cache.len() >= 256 {
+            let mut entries: Vec<_> = cache.iter().map(|(k, (ts, _))| (k.clone(), *ts)).collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let to_remove = entries.len().saturating_sub(255);
+            for (k, _) in entries.into_iter().take(to_remove) {
+                cache.remove(&k);
+            }
+        }
+        cache.insert(query_lower, (now, results.clone()));
     }
 
     Ok(results)

@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, memo } from "react";
+import { useState, useEffect, useMemo, useRef, memo } from "react";
 import { Virtuoso } from "react-virtuoso";
 import {
   FiSearch,
@@ -244,10 +244,19 @@ export default function SessionHistory({
   }, []);
 
   // 会话展开时加载预览（带缓存，避免重复加载）
+  // R8.3a: 修复 effect 依赖卡死 bug —— 原依赖 [expandedId, previewCache, previewLoading, getSession]
+  // 导致 setPreviewLoading 触发 re-render → cleanup 设 cancelled=true → 新 effect 早返回
+  // → finally 中 setPreviewLoading(delete) 被跳过 → previewLoading 永远包含 expandedId → 永久"加载中"
+  // 修复：用 ref 读取 previewCache/previewLoading 最新值，依赖数组只保留 [expandedId, getSession]
+  const previewCacheRef = useRef(previewCache);
+  const previewLoadingRef = useRef(previewLoading);
+  previewCacheRef.current = previewCache;
+  previewLoadingRef.current = previewLoading;
+
   useEffect(() => {
     if (!expandedId) return;
-    // 已缓存或正在加载则跳过
-    if (previewCache[expandedId] || previewLoading.has(expandedId)) return;
+    // 通过 ref 读取最新值，避免将 previewCache/previewLoading 放入依赖数组
+    if (previewCacheRef.current[expandedId] || previewLoadingRef.current.has(expandedId)) return;
 
     let cancelled = false;
     const loadPreview = async () => {
@@ -292,7 +301,7 @@ export default function SessionHistory({
     return () => {
       cancelled = true;
     };
-  }, [expandedId, previewCache, previewLoading, getSession]);
+  }, [expandedId, getSession]);
 
   // 判断是否在搜索模式
   const isSearchMode = searchQuery.trim().length > 0;

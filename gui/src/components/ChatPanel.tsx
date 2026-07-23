@@ -585,10 +585,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
   // 将 useAgent 的事件流分发到当前正在运行的会话
   useEffect(() => {
-    if (agent.events.length <= processedEventCountRef.current) return;
+    // R8.3b: 考虑 useAgent events 截断导致的 droppedEventCount 偏移
+    // events 数组最多保留 2000 条，旧事件被丢弃时 droppedEventCount 累加
+    // 绝对位置 = 数组索引 + droppedEventCount
+    const absoluteLength = agent.events.length + agent.droppedEventCount;
+    if (absoluteLength <= processedEventCountRef.current) return;
 
-    const newEvents = agent.events.slice(processedEventCountRef.current);
-    processedEventCountRef.current = agent.events.length;
+    // slice 起点 = 已处理的绝对位置 - droppedEventCount（转换为数组索引）
+    const sliceStart = Math.max(0, processedEventCountRef.current - agent.droppedEventCount);
+    const newEvents = agent.events.slice(sliceStart);
+    processedEventCountRef.current = absoluteLength;
 
     const targetSessionId = runningSessionIdRef.current || activeSessionId;
     if (!targetSessionId) return;
@@ -615,7 +621,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     if (!agent.isRunning) {
       runningSessionIdRef.current = null;
     }
-  }, [agent.events, agent.isRunning, activeSessionId]);
+  }, [agent.events, agent.droppedEventCount, agent.isRunning, activeSessionId]);
 
   // 独立处理 isRunning 变为 false 时的状态清理
   // 当 stopInference 被调用但后端未发出新事件时（如 abort 后无残余事件），
@@ -1002,7 +1008,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       console.error("提交审批失败:", e);
       toast("error", `${t("chat.approval.failed")}: ${e}`);
     }
-  }, [agent]);
+  }, [agent, t]);
 
   // 重试：找到错误之前的最后一条用户消息，重新发送
   const handleRetry = useCallback(async (errorIndex: number) => {

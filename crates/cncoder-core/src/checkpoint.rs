@@ -793,10 +793,15 @@ impl CheckpointManager {
 
     /// 检查项目根目录是否为 git 仓库
     async fn is_git_repo(project_root: &Path) -> bool {
-        tokio::process::Command::new("git")
-            .args(["rev-parse", "--is-inside-work-tree"])
-            .current_dir(project_root)
-            .output()
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(project_root);
+        // R8.3e: Windows 上隐藏控制台窗口
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        cmd.output()
             .await
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -808,10 +813,15 @@ impl CheckpointManager {
     /// 但不修改工作树或引用。返回该 commit 的哈希。
     /// 如果工作树是干净的（无变更），返回 None，调用方应回退到文件快照。
     async fn create_git_snapshot(project_root: &Path) -> CoreResult<Option<String>> {
-        let output = tokio::process::Command::new("git")
-            .args(["stash", "create"])
-            .current_dir(project_root)
-            .output()
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.args(["stash", "create"])
+            .current_dir(project_root);
+        // R8.3e: Windows 上隐藏控制台窗口
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let output = cmd.output()
             .await
             .map_err(|e| CoreError::Internal(format!("git stash create 执行失败: {}", e)))?;
 

@@ -502,26 +502,36 @@ impl PluginRuntime {
         #[cfg(not(target_os = "windows"))]
         cmd.args(["-c", script]);
 
-        let output = cmd
-            .env("CNCODER_SKILL_CONTEXT", &context_json)
+        // R8.3c: 添加 kill_on_drop 和超时保护，防止脚本 hang 导致调用方永久阻塞
+        // 参照 hooks.rs 的 Hook 命令执行实现
+        cmd.env("CNCODER_SKILL_CONTEXT", &context_json)
             .env("CNCODER_PROJECT_ROOT", self.project_root.to_string_lossy().to_string())
             .current_dir(&self.project_root)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .output()
-            .await
-            .map_err(|e| PluginError::Other(format!("脚本执行失败: {}", e)))?;
+            .kill_on_drop(true);
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(PluginError::Other(format!(
-                "脚本退出码: {}, 错误: {}",
-                output.status,
-                stderr.trim()
-            )));
+        let timeout_duration = std::time::Duration::from_secs(120);
+        let result = tokio::time::timeout(timeout_duration, cmd.output()).await;
+
+        match result {
+            Ok(Ok(output)) => {
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    return Err(PluginError::Other(format!(
+                        "脚本退出码: {}, 错误: {}",
+                        output.status,
+                        stderr.trim()
+                    )));
+                }
+                Ok(String::from_utf8_lossy(&output.stdout).to_string())
+            }
+            Ok(Err(e)) => Err(PluginError::Other(format!("脚本执行失败: {}", e))),
+            Err(_) => Err(PluginError::Other(format!(
+                "Skill 脚本执行超时（120秒）: {}",
+                script
+            ))),
         }
-
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
     /// 获取所有 Skill 的元数据摘要（用于 Prompt 注入）

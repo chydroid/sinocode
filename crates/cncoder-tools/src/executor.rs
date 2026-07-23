@@ -5207,6 +5207,15 @@ fn split_command_chain(command: &str) -> Vec<String> {
                 current.clear();
                 continue;
             }
+            // R8.3d: Windows cmd.exe 的单 & 是命令分隔符（顺序执行，不管前一条是否成功）
+            // 不拆分会导致白名单绕过：白名单命令 & 危险命令
+            if cfg!(target_os = "windows") {
+                if !current.trim().is_empty() {
+                    result.push(current.trim().to_string());
+                }
+                current.clear();
+                continue;
+            }
             current.push(ch);
         } else if ch == '|' {
             if let Some('|') = chars.peek() {

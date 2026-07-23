@@ -91,11 +91,18 @@ impl WorktreeManager {
             let worktree = self.active_worktrees.remove(pos);
 
             // 尝试 git worktree remove
-            let _ = std::process::Command::new("git")
+            let mut git_cmd = std::process::Command::new("git");
+            git_cmd
                 .args(["worktree", "remove", "--force"])
                 .arg(&worktree.path)
-                .current_dir(&self.project_root)
-                .output();
+                .current_dir(&self.project_root);
+            // R8.3e: Windows 上隐藏控制台窗口
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                git_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+            let _ = git_cmd.output();
 
             // 删除目录
             if worktree.path.exists() {

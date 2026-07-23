@@ -12,6 +12,7 @@ import {
   useState,
   useCallback,
   useEffect,
+  useMemo,
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -110,7 +111,11 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     [language]
   );
 
-  const value: I18nContextValue = { language, t, setLanguage, ready };
+  // R8.3n: useMemo 包裹 value，避免每次渲染都生成新对象导致所有消费者重渲染
+  const value = useMemo<I18nContextValue>(
+    () => ({ language, t, setLanguage, ready }),
+    [language, t, setLanguage, ready]
+  );
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }

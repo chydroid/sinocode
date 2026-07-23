@@ -166,7 +166,7 @@ export default function SymbolSearch({ isOpen, onClose, onOpenFile, workingDir }
           )}
           {results.map((symbol, i) => (
             <div
-              key={i}
+              key={`${symbol.qualifiedName}-${symbol.filePath}-${symbol.startLine}`}
               className={`flex items-center gap-2 px-3 py-2 cursor-pointer text-sm transition-colors ${
                 i === selectedIndex
                   ? "bg-accent/20 text-accent"

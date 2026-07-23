@@ -334,9 +334,9 @@ export default function SearchPanel({
                   输入搜索内容进行替换 (Ctrl+H)
                 </div>
               )}
-              {replacePreviews.map((preview, i) => (
+              {replacePreviews.map((preview) => (
                 <div
-                  key={i}
+                  key={`${preview.filePath}-${preview.line}`}
                   className="px-3 py-2 border-b border-border hover:bg-surface-hover transition-colors"
                 >
                   <div className="flex items-center gap-2 mb-1">

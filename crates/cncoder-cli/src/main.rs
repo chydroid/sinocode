@@ -6169,7 +6169,15 @@ fn handle_doctor() -> anyhow::Result<()> {
 
     // 检查 4: Git
     // 使用同步方式检查，因为 handle_doctor 不是 async 函数
-    match std::process::Command::new("git").arg("--version").output() {
+    let mut git_cmd = std::process::Command::new("git");
+    git_cmd.arg("--version");
+    // R8.3e: Windows 上隐藏控制台窗口
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        git_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    match git_cmd.output() {
         Ok(output) => {
             let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
             println!("[OK] Git: {}", version);

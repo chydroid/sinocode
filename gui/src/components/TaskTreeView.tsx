@@ -208,10 +208,10 @@ export default function TaskTreeView({ onClose }: TaskTreeViewProps) {
       } catch (e) {
         setError(`切换状态失败：${String(e)}`);
       } finally {
-        setLoading(false);
+        // R8.3h: 防止组件卸载后 setState
+        if (isMountedRef.current) setLoading(false);
       }
-    },
-    [loadTasks]
+    }, [loadTasks]
   );
 
   // 统计信息

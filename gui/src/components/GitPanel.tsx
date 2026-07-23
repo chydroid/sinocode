@@ -353,12 +353,12 @@ export default function GitPanel({ onClose }: GitPanelProps) {
             工作区干净，无变更
           </div>
         ) : (
-          statusEntries.map((entry, i) => {
+          statusEntries.map((entry) => {
             const { label, color } = statusLabel(entry.status);
             const isSelected = selectedFiles.has(entry.file);
             return (
               <div
-                key={i}
+                key={entry.file}
                 className={`flex items-center gap-2 px-2 py-1 rounded cursor-pointer text-xs ${
                   isSelected ? "bg-accent/20" : "hover:bg-surface-hover"
                 }`}
@@ -483,8 +483,8 @@ export default function GitPanel({ onClose }: GitPanelProps) {
           ) : logEntries.length === 0 ? (
             <div className="px-2 py-3 text-center text-xs text-text-tertiary">暂无提交记录</div>
           ) : (
-            logEntries.map((entry, i) => (
-              <div key={i} className="px-2 py-1 border-b border-border/30 text-xs">
+            logEntries.map((entry) => (
+              <div key={entry.hash} className="px-2 py-1 border-b border-border/30 text-xs">
                 <div className="flex items-center gap-2">
                   <span className="font-mono text-accent text-[10px]">
                     {entry.hash.slice(0, 7)}
