@@ -1,9 +1,28 @@
 import { useState, useCallback, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { FiZap, FiWifi, FiWifiOff, FiTerminal, FiSun, FiMoon } from "react-icons/fi";
+import { FiZap, FiWifi, FiWifiOff, FiTerminal, FiSun, FiMoon, FiCpu, FiActivity } from "react-icons/fi";
 import { useTheme } from "../hooks/useTheme";
 
 type Mode = "plan" | "act";
+
+type AgentMode = "Build" | "Plan" | "Compose" | "Review" | "Debug";
+type EffortLevel = "Low" | "Medium" | "High" | "XHigh";
+
+const AGENT_MODES: AgentMode[] = ["Build", "Plan", "Compose", "Review", "Debug"];
+const EFFORT_LEVELS: EffortLevel[] = ["Low", "Medium", "High", "XHigh"];
+const EFFORT_LABELS: Record<EffortLevel, string> = {
+  Low: "低",
+  Medium: "中",
+  High: "高",
+  XHigh: "超高",
+};
+const MODE_LABELS: Record<AgentMode, string> = {
+  Build: "构建",
+  Plan: "计划",
+  Compose: "编排",
+  Review: "审查",
+  Debug: "调试",
+};
 
 interface StatusBarProps {
   isConnected?: boolean;
@@ -38,11 +57,47 @@ export default function StatusBar({
 }: StatusBarProps) {
   const [mode, setMode] = useState<Mode>(planMode ? "plan" : "act");
   const { theme, toggleTheme } = useTheme();
+  // R15-F6: AgentMode 和 EffortLevel 状态
+  const [agentMode, setAgentMode] = useState<AgentMode>("Build");
+  const [effortLevel, setEffortLevel] = useState<EffortLevel>("Medium");
+  const [showModePicker, setShowModePicker] = useState(false);
+  const [showEffortPicker, setShowEffortPicker] = useState(false);
+  // R15-F3: 模式切换历史（利用之前未调用的 mode_history 命令）
+  const [modeHistory, setModeHistory] = useState<Array<{
+    from: string;
+    to: string;
+    at: string;
+    reason: string | null;
+  }>>([]);
 
   // 同步外部 planMode prop 变化（如 Settings 中切换配置）
   useEffect(() => {
     setMode(planMode ? "plan" : "act");
   }, [planMode]);
+
+  // R15-F6: 初始化时加载当前 AgentMode 和 EffortLevel
+  useEffect(() => {
+    invoke<string>("mode_get").then((m) => setAgentMode(m as AgentMode)).catch(() => {});
+    invoke<string>("get_effort_level").then((e) => {
+      // 后端返回 "Low" / "Medium" / "High" / "XHigh"
+      const level = e.replace(/["']/g, "") as EffortLevel;
+      if (EFFORT_LEVELS.includes(level)) setEffortLevel(level);
+    }).catch(() => {});
+  }, []);
+
+  // R15-F3: 打开模式选择器时加载切换历史
+  useEffect(() => {
+    if (showModePicker) {
+      invoke<Array<{ from: string; to: string; at: string; reason: string | null }>>("mode_history")
+        .then((h) => {
+          // 仅保留最近 5 条，倒序展示（最新在上）
+          setModeHistory(h.slice(-5).reverse());
+        })
+        .catch(() => {
+          setModeHistory([]);
+        });
+    }
+  }, [showModePicker]);
 
   // 切换 Plan/Act 模式并同步到后端配置（下一条消息生效）
   const handleToggleMode = useCallback(() => {
@@ -56,6 +111,29 @@ export default function StatusBar({
       setMode(mode);
     });
   }, [mode]);
+
+  // R15-F6: 切换 AgentMode
+  const handleSetAgentMode = useCallback((m: AgentMode) => {
+    const prev = agentMode;
+    setAgentMode(m);
+    setShowModePicker(false);
+    invoke("mode_set", { target: m.toLowerCase() }).catch((e) => {
+      console.error("切换 AgentMode 失败:", e);
+      setAgentMode(prev);
+    });
+  }, [agentMode]);
+
+  // R15-F6: 切换 EffortLevel
+  const handleSetEffortLevel = useCallback((l: EffortLevel) => {
+    const prev = effortLevel;
+    setEffortLevel(l);
+    setShowEffortPicker(false);
+    const apiLevel = l === "XHigh" ? "xhigh" : l.toLowerCase();
+    invoke("set_effort_level", { level: apiLevel }).catch((e) => {
+      console.error("切换 EffortLevel 失败:", e);
+      setEffortLevel(prev);
+    });
+  }, [effortLevel]);
 
   return (
     <div className="flex items-center justify-between px-3 py-0.5 bg-surface-secondary border-t border-border text-xs text-text-secondary select-none">
@@ -74,6 +152,84 @@ export default function StatusBar({
           <FiZap className="w-3 h-3" />
           <span className="uppercase font-semibold">{mode}</span>
         </button>
+
+        {/* R15-F6: AgentMode 选择器 */}
+        <div className="relative">
+          <button
+            onClick={() => { setShowModePicker(!showModePicker); setShowEffortPicker(false); }}
+            className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-surface-hover transition-colors"
+            title="Agent 模式（影响工具白名单）"
+          >
+            <FiCpu className="w-3 h-3" />
+            <span>{MODE_LABELS[agentMode]}</span>
+          </button>
+          {showModePicker && (
+            <div className="absolute bottom-full left-0 mb-1 bg-surface border border-border rounded shadow-lg z-50 min-w-[120px]">
+              {AGENT_MODES.map((m) => (
+                <button
+                  key={m}
+                  onClick={() => handleSetAgentMode(m)}
+                  className={`block w-full text-left px-3 py-1 hover:bg-surface-hover transition-colors ${
+                    m === agentMode ? "text-accent font-semibold" : ""
+                  }`}
+                >
+                  {MODE_LABELS[m]}
+                </button>
+              ))}
+              {/* R15-F3: 模式切换历史 */}
+              {modeHistory.length > 0 && (
+                <div className="border-t border-border mt-1 pt-1 px-3 py-1">
+                  <div className="text-text-tertiary text-[10px] mb-0.5">最近切换</div>
+                  {modeHistory.map((h, i) => {
+                    const fromLabel = MODE_LABELS[h.from as AgentMode] || h.from;
+                    const toLabel = MODE_LABELS[h.to as AgentMode] || h.to;
+                    const time = (() => {
+                      try {
+                        const d = new Date(h.at);
+                        return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+                      } catch {
+                        return "";
+                      }
+                    })();
+                    return (
+                      <div key={`${h.at}-${i}`} className="text-[10px] text-text-tertiary py-0.5">
+                        <span>{time}</span> <span>{fromLabel}</span> → <span className="text-text-secondary">{toLabel}</span>
+                        {h.reason && <span className="text-text-tertiary"> ({h.reason})</span>}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* R15-F6: EffortLevel 选择器 */}
+        <div className="relative">
+          <button
+            onClick={() => { setShowEffortPicker(!showEffortPicker); setShowModePicker(false); }}
+            className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-surface-hover transition-colors"
+            title="扩展思考级别（下一条消息生效）"
+          >
+            <FiActivity className="w-3 h-3" />
+            <span>思考:{EFFORT_LABELS[effortLevel]}</span>
+          </button>
+          {showEffortPicker && (
+            <div className="absolute bottom-full left-0 mb-1 bg-surface border border-border rounded shadow-lg z-50 min-w-[80px]">
+              {EFFORT_LEVELS.map((l) => (
+                <button
+                  key={l}
+                  onClick={() => handleSetEffortLevel(l)}
+                  className={`block w-full text-left px-3 py-1 hover:bg-surface-hover transition-colors ${
+                    l === effortLevel ? "text-accent font-semibold" : ""
+                  }`}
+                >
+                  {EFFORT_LABELS[l]}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
 
         {/* 当前模型 */}
         {modelName && (

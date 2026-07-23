@@ -17,11 +17,15 @@ import {
   FiCheck,
   FiPlay,
   FiAtSign,
+  FiLayers,
+  FiTrash2,
+  FiRefreshCw,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
 import type { SessionDetail, SymbolInfo, RefCandidate } from "../types";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { accessibleClick } from "../utils/a11y";
 import {
   type ChatDisplayItem,
@@ -403,6 +407,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const latestLoadSessionIdRef = useRef<string | null>(null);
   // 跟踪最新的 @/斜杠补全请求，防止旧请求结果覆盖当前输入。
   const autocompleteRequestIdRef = useRef(0);
+  // R15-F1: 消息队列状态（推理期间发送的消息入队等待）
+  const [pendingQueueCount, setPendingQueueCount] = useState(0);
+  const pendingQueueCountRef = useRef(0);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0] || {
     id: "empty",
@@ -416,6 +423,106 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   useEffect(() => {
     return () => { isMountedRef.current = false; };
   }, []);
+
+  // R15-F1: 消息队列指示器 — 监听 message-queued / process-queued-message 事件，
+  // 并通过 get_pending_messages 同步初始状态。利用之前未被前端调用的命令。
+  const refreshQueueCount = useCallback(async () => {
+    try {
+      const queue = await invoke<Array<unknown>>("get_pending_messages");
+      if (!isMountedRef.current) return;
+      const count = queue.length;
+      pendingQueueCountRef.current = count;
+      setPendingQueueCount(count);
+    } catch {
+      // 后端未就绪或命令不可用时静默忽略
+    }
+  }, []);
+
+  useEffect(() => {
+    // 初始同步队列状态
+    refreshQueueCount();
+    let unlistenQueued: UnlistenFn | null = null;
+    let unlistenProcessed: UnlistenFn | null = null;
+    let active = true;
+
+    (async () => {
+      try {
+        unlistenQueued = await listen<{ queue_position: number }>("message-queued", () => {
+          if (!active || !isMountedRef.current) return;
+          const next = pendingQueueCountRef.current + 1;
+          pendingQueueCountRef.current = next;
+          setPendingQueueCount(next);
+        });
+        unlistenProcessed = await listen<{ queue_remaining: number }>("process-queued-message", (e) => {
+          if (!active || !isMountedRef.current) return;
+          // queue_remaining 是取出当前消息后剩余的数量
+          const remaining = e.payload?.queue_remaining ?? 0;
+          pendingQueueCountRef.current = remaining;
+          setPendingQueueCount(remaining);
+        });
+      } catch {
+        // 事件监听失败时静默忽略（非关键路径）
+      }
+    })();
+
+    return () => {
+      active = false;
+      unlistenQueued?.();
+      unlistenProcessed?.();
+    };
+  }, [refreshQueueCount]);
+
+  // R15-F1: 清空消息队列
+  const handleClearQueue = useCallback(async () => {
+    try {
+      const cleared = await invoke<number>("clear_pending_messages");
+      if (!isMountedRef.current) return;
+      pendingQueueCountRef.current = 0;
+      setPendingQueueCount(0);
+      if (cleared > 0) {
+        toast("success", `已清空 ${cleared} 条排队消息`);
+      }
+    } catch (e) {
+      toast("error", `清空队列失败: ${e}`);
+    }
+  }, []);
+
+  // R15-F2: 会话消息刷新 — 利用之前未调用的 get_messages 命令，
+  // 当前端显示与后端不同步时（如外部修改），允许用户手动刷新。
+  const handleRefreshMessages = useCallback(async () => {
+    try {
+      const backendMessages = await invoke<Array<{
+        role: string;
+        content: string;
+        tool_calls?: Array<{ id: string; name: string; arguments: string }>;
+      }>>("get_messages");
+      if (!isMountedRef.current) return;
+      // 适配 SessionMessage 类型（get_messages 不返回 timestamp/model/tokensUsed，填默认值）
+      const sessionMessages = backendMessages.map((m) => ({
+        role: m.role,
+        content: m.content,
+        timestamp: new Date().toISOString(),
+        model: null,
+        tokensUsed: null,
+        toolCalls: null,
+      }));
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === activeSessionId
+            ? {
+                ...s,
+                displayItems: displayItemsFromMessages(sessionMessages),
+                isLoading: false,
+                streamingAssistant: null,
+              }
+            : s
+        )
+      );
+      toast("success", "已从后端刷新会话消息");
+    } catch (e) {
+      toast("error", `刷新消息失败: ${e}`);
+    }
+  }, [activeSessionId]);
 
   // 自动滚动由 Virtuoso 的 followOutput 管理，无需手动 scrollIntoView
   // isNearBottomRef 由 Virtuoso atBottomStateChange 回调更新
@@ -1518,6 +1625,35 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               >
                 <FiImage className="w-4 h-4" />
               </button>
+              {/* R15-F2: 刷新会话消息（从后端重新拉取，解决显示不同步问题） */}
+              <button
+                type="button"
+                onClick={handleRefreshMessages}
+                className="p-1.5 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
+                title="从后端刷新会话消息"
+                aria-label="刷新消息"
+              >
+                <FiRefreshCw className="w-4 h-4" />
+              </button>
+              {/* R15-F1: 消息队列指示器 — 推理期间发送的消息会入队，显示队列长度和清空按钮 */}
+              {pendingQueueCount > 0 && (
+                <div
+                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-warning/15 text-warning text-xs"
+                  title={`有 ${pendingQueueCount} 条消息排队等待推理完成后自动处理`}
+                >
+                  <FiLayers className="w-3 h-3" />
+                  <span>{pendingQueueCount} 排队</span>
+                  <button
+                    type="button"
+                    onClick={handleClearQueue}
+                    className="ml-0.5 p-0.5 rounded hover:bg-warning/25 transition-colors"
+                    title="清空排队消息"
+                    aria-label="清空排队消息"
+                  >
+                    <FiTrash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
             </div>
             <div className="flex items-center" style={{ marginRight: "30px" }}>
               {/* 模型选择下拉框：向上弹出 */}

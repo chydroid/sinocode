@@ -94,6 +94,7 @@ const zhCN = {
   "settings.tab.model": "模型设置",
   "settings.tab.agent": "Agent 行为",
   "settings.tab.security": "安全与沙箱",
+  "settings.tab.tools": "工具浏览器",
   "settings.tab.mcp": "MCP 服务器",
   "settings.tab.hooks": "Hooks",
   "settings.tab.server": "服务器",

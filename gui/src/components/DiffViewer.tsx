@@ -97,6 +97,9 @@ const CheckpointMode: React.FC = () => {
     | { type: 'rewindLast' }
     | null
   >(null);
+  // R15-F5: 检查点对比模式（利用之前未调用的 diff_checkpoints 命令）
+  const [compareMode, setCompareMode] = useState(false);
+  const [compareFrom, setCompareFrom] = useState<string | null>(null);
 
   // 组件挂载状态，防止卸载后 setState
   const isMountedRef = useRef(true);
@@ -126,9 +129,10 @@ const CheckpointMode: React.FC = () => {
     loadCheckpoints();
   }, [loadCheckpoints]);
 
+  // 普通模式：选中检查点 → 与当前状态 diff
   useEffect(() => {
-    if (!selectedCheckpoint) {
-      setDiff(null);
+    if (compareMode || !selectedCheckpoint) {
+      if (!compareMode) setDiff(null);
       return;
     }
     (async () => {
@@ -150,7 +154,35 @@ const CheckpointMode: React.FC = () => {
         }
       }
     })();
-  }, [selectedCheckpoint]);
+  }, [selectedCheckpoint, compareMode]);
+
+  // R15-F5: 对比模式 — 选中两个检查点后调用 diff_checkpoints
+  useEffect(() => {
+    if (!compareMode || !compareFrom || !selectedCheckpoint || compareFrom === selectedCheckpoint) {
+      if (compareMode) setDiff(null);
+      return;
+    }
+    (async () => {
+      setLoading(true);
+      try {
+        const result = await invoke<CheckpointDiffDto>('diff_checkpoints', {
+          fromId: compareFrom,
+          toId: selectedCheckpoint,
+        });
+        if (!isMountedRef.current) return;
+        setDiff(result);
+        setSelectedFile(result.changedFiles[0]?.path ?? null);
+      } catch (e) {
+        toast('error', `对比检查点失败: ${e}`);
+        if (!isMountedRef.current) return;
+        setDiff(null);
+      } finally {
+        if (isMountedRef.current) {
+          setLoading(false);
+        }
+      }
+    })();
+  }, [compareMode, compareFrom, selectedCheckpoint]);
 
   const executeConfirmedAction = useCallback(async () => {
     if (!confirmAction) return;
@@ -178,6 +210,41 @@ const CheckpointMode: React.FC = () => {
   const handleRewindLast = useCallback(() => {
     setConfirmAction({ type: 'rewindLast' });
   }, []);
+
+  // R15-F5: 切换对比模式
+  const handleToggleCompare = useCallback(() => {
+    setCompareMode((v) => {
+      const next = !v;
+      if (next) {
+        // 进入对比模式：清空选中，等待用户选择两个检查点
+        setSelectedCheckpoint(null);
+        setCompareFrom(null);
+        setDiff(null);
+      } else {
+        // 退出对比模式：清空对比来源
+        setCompareFrom(null);
+      }
+      return next;
+    });
+  }, []);
+
+  // R15-F5: 对比模式下点击检查点的逻辑
+  const handleCheckpointClick = useCallback((cpId: string) => {
+    if (compareMode) {
+      // 对比模式：第一次点击设为 from，第二次点击设为 to
+      if (!compareFrom) {
+        setCompareFrom(cpId);
+        setSelectedCheckpoint(null);
+      } else if (compareFrom === cpId) {
+        // 再次点击 from 取消
+        setCompareFrom(null);
+      } else {
+        setSelectedCheckpoint(cpId);
+      }
+    } else {
+      setSelectedCheckpoint(cpId);
+    }
+  }, [compareMode, compareFrom]);
 
   const selectedFileDiff = diff?.changedFiles.find((f) => f.path === selectedFile);
 
@@ -211,6 +278,24 @@ const CheckpointMode: React.FC = () => {
           >
             {rewinding ? '⏳' : '↶ 回滚上次'}
           </button>
+          {/* R15-F5: 对比两个检查点模式 */}
+          <button
+            onClick={handleToggleCompare}
+            disabled={checkpoints.length < 2}
+            className={`px-2 py-1 text-xs rounded disabled:opacity-50 ${
+              compareMode
+                ? 'bg-purple-600 hover:bg-purple-700 text-white'
+                : 'bg-surface-hover hover:bg-accent/20 text-text border border-border'
+            }`}
+            title="选择两个检查点对比差异"
+          >
+            {compareMode ? '✓ 对比模式' : '⇄ 对比'}
+          </button>
+          {compareMode && (
+            <span className="text-xs text-purple-400 self-center">
+              {compareFrom ? '已选起点，再选终点' : '点击选择起点检查点'}
+            </span>
+          )}
         </div>
       </div>
 
@@ -226,24 +311,38 @@ const CheckpointMode: React.FC = () => {
             </div>
           ) : (
             <ul className="py-1">
-              {checkpoints.map((cp) => (
-                <li
-                  key={cp.id}
-                  onClick={() => setSelectedCheckpoint(cp.id)}
-                  className={`px-3 py-2 cursor-pointer text-xs border-l-2 ${
-                    selectedCheckpoint === cp.id
-                      ? 'bg-accent/20 border-accent'
-                      : 'border-transparent hover:bg-gray-700/50'
-                  }`}
-                >
-                  <div className="font-medium truncate">{cp.description || '(无描述)'}</div>
-                  <div className="flex items-center gap-2 mt-1 text-gray-500">
-                    <span>{new Date(cp.createdAt).toLocaleString()}</span>
-                    <span className="px-1 bg-gray-700 rounded">{cp.fileCount} 文件</span>
-                  </div>
-                  <div className="text-gray-600 mt-0.5">{cp.trigger}</div>
-                </li>
-              ))}
+              {checkpoints.map((cp) => {
+                // R15-F5: 对比模式下高亮 from 检查点
+                const isFrom = compareMode && compareFrom === cp.id;
+                const isTo = compareMode && selectedCheckpoint === cp.id;
+                const isActive = !compareMode && selectedCheckpoint === cp.id;
+                return (
+                  <li
+                    key={cp.id}
+                    onClick={() => handleCheckpointClick(cp.id)}
+                    className={`px-3 py-2 cursor-pointer text-xs border-l-2 ${
+                      isActive
+                        ? 'bg-accent/20 border-accent'
+                        : isFrom
+                        ? 'bg-purple-600/20 border-purple-500'
+                        : isTo
+                        ? 'bg-purple-600/30 border-purple-400'
+                        : 'border-transparent hover:bg-gray-700/50'
+                    }`}
+                  >
+                    <div className="font-medium truncate">
+                      {isFrom && <span className="text-purple-400 mr-1">[起点]</span>}
+                      {isTo && <span className="text-purple-300 mr-1">[终点]</span>}
+                      {cp.description || '(无描述)'}
+                    </div>
+                    <div className="flex items-center gap-2 mt-1 text-gray-500">
+                      <span>{new Date(cp.createdAt).toLocaleString()}</span>
+                      <span className="px-1 bg-gray-700 rounded">{cp.fileCount} 文件</span>
+                    </div>
+                    <div className="text-gray-600 mt-0.5">{cp.trigger}</div>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>
@@ -256,13 +355,18 @@ const CheckpointMode: React.FC = () => {
                 <span className="text-green-400">+{diff.totalLinesAdded}</span>
                 <span className="text-red-400">-{diff.totalLinesRemoved}</span>
                 <span className="text-gray-500">{diff.changedFiles.length} 个文件变更</span>
-                <button
-                  onClick={() => selectedCheckpoint && handleRewind(selectedCheckpoint)}
-                  disabled={rewinding}
-                  className="ml-auto px-2 py-0.5 bg-orange-600 hover:bg-orange-700 disabled:opacity-50 rounded text-white"
-                >
-                  {rewinding ? '⏳ 回滚中' : '↶ 回滚到此点'}
-                </button>
+                {compareMode && (
+                  <span className="text-purple-400">检查点对比</span>
+                )}
+                {!compareMode && (
+                  <button
+                    onClick={() => selectedCheckpoint && handleRewind(selectedCheckpoint)}
+                    disabled={rewinding}
+                    className="ml-auto px-2 py-0.5 bg-orange-600 hover:bg-orange-700 disabled:opacity-50 rounded text-white"
+                  >
+                    {rewinding ? '⏳ 回滚中' : '↶ 回滚到此点'}
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-1 overflow-hidden">
@@ -305,7 +409,7 @@ const CheckpointMode: React.FC = () => {
             </>
           ) : (
             <div className="flex-1 flex items-center justify-center text-xs text-gray-500">
-              {loading ? '加载中...' : '← 选择一个检查点查看 diff'}
+              {loading ? '加载中...' : compareMode ? '← 选择两个检查点进行对比（先点起点，再点终点）' : '← 选择一个检查点查看 diff'}
             </div>
           )}
         </div>
@@ -335,6 +439,8 @@ const GitDiffMode: React.FC = () => {
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [patch, setPatch] = useState<string>('');
   const [loading, setLoading] = useState(false);
+  // R15-F4: 全量 diff 模式（利用之前未调用的 git_diff_all 命令）
+  const [showAllDiff, setShowAllDiff] = useState(false);
 
   // 组件挂载状态，防止卸载后 setState
   const isMountedRef = useRef(true);
@@ -369,12 +475,34 @@ const GitDiffMode: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // R15-F4: 加载全量 git diff
+  const loadAllDiff = useCallback(async () => {
+    setLoading(true);
+    setShowAllDiff(true);
+    setSelectedFile(null);
+    setPatch('');
+    try {
+      const result = await invoke<string>('git_diff_all');
+      if (!isMountedRef.current) return;
+      setPatch(result);
+    } catch (e) {
+      toast('error', `获取全量 diff 失败: ${e}`);
+      if (!isMountedRef.current) return;
+      setPatch('');
+    } finally {
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
   // 加载选中文件的 diff
   useEffect(() => {
     if (!selectedFile) {
-      setPatch('');
+      if (!showAllDiff) setPatch('');
       return;
     }
+    setShowAllDiff(false);
     (async () => {
       setLoading(true);
       try {
@@ -391,7 +519,7 @@ const GitDiffMode: React.FC = () => {
         }
       }
     })();
-  }, [selectedFile]);
+  }, [selectedFile, showAllDiff]);
 
   return (
     <div className="flex flex-1 overflow-hidden">
@@ -401,13 +529,24 @@ const GitDiffMode: React.FC = () => {
           <span className="text-xs text-text-tertiary">
             {files.length > 0 ? `${files.length} 个文件变更` : t('diff.git.no_changes')}
           </span>
-          <button
-            onClick={loadFiles}
-            disabled={loading}
-            className="px-2 py-0.5 text-xs bg-accent hover:bg-accent-hover disabled:opacity-50 rounded text-white"
-          >
-            {t('diff.git.refresh')}
-          </button>
+          <div className="flex items-center gap-1">
+            {/* R15-F4: 查看全量变更（利用 git_diff_all） */}
+            <button
+              onClick={loadAllDiff}
+              disabled={loading || files.length === 0}
+              className="px-2 py-0.5 text-xs bg-surface-hover hover:bg-accent/20 disabled:opacity-50 rounded text-text border border-border"
+              title="查看所有文件的完整 diff"
+            >
+              全部
+            </button>
+            <button
+              onClick={loadFiles}
+              disabled={loading}
+              className="px-2 py-0.5 text-xs bg-accent hover:bg-accent-hover disabled:opacity-50 rounded text-white"
+            >
+              {t('diff.git.refresh')}
+            </button>
+          </div>
         </div>
         {files.length === 0 ? (
           <div className="p-3 text-xs text-gray-500 text-center">
@@ -439,11 +578,16 @@ const GitDiffMode: React.FC = () => {
 
       {/* 右侧：patch 内容 */}
       <div className="flex-1 overflow-auto">
+        {showAllDiff && patch && (
+          <div className="px-3 py-1 border-b border-border bg-accent/10 text-xs text-accent">
+            全部变更 diff（{files.length} 个文件）
+          </div>
+        )}
         {patch ? (
           <DiffPatchView patch={patch} />
         ) : (
           <div className="p-4 text-xs text-gray-500">
-            {loading ? '加载中...' : '← 选择一个文件查看 diff'}
+            {loading ? '加载中...' : '← 选择一个文件查看 diff，或点击"全部"查看完整变更'}
           </div>
         )}
       </div>

@@ -2356,12 +2356,219 @@ impl ModelProvider for WenxinProvider {
         })
     }
 
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let access_token = self.get_access_token().await?;
+        let url = Self::get_chat_url(&request.model, &access_token);
+
+        let messages = Self::convert_messages(&request.messages);
+
+        let mut body = serde_json::json!({
+            "messages": messages,
+            "stream": true,
+        });
+
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_output_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(temperature);
+        }
+
+        tracing::debug!(
+            "文心一言流式 API 请求: {} ({} 条消息)",
+            request.model, request.messages.len()
+        );
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
+            request_with_retry(
+                &self.client,
+                self.client.post(&url).json(&body),
+                DEFAULT_MAX_RETRIES,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!(
+                "文心一言流式推理超时（{}秒）",
+                STREAM_TIMEOUT_SECS
+            ))
+        })??;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            const MAX_ERROR_BODY_LEN: usize = 2048;
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(MAX_ERROR_BODY_LEN)
+                .collect::<String>();
+            return Err(ModelError::ApiError(format!(
+                "文心一言流式 API 返回错误 ({}): {}",
+                status, error_text
+            )));
+        }
+
+        let byte_stream = response.bytes_stream().boxed();
+        let sse_stream = WenxinSseStream::new(byte_stream, request.model.clone());
+
+        Ok(Box::new(sse_stream))
+    }
+
     fn provider_type(&self) -> ProviderType {
         ProviderType::Wenxin
     }
 
     fn config(&self) -> &ProviderConfig {
         &self.config
+    }
+}
+
+// =============================================================================
+// 文心一言 SSE 流解析器
+// =============================================================================
+
+/// 文心一言 SSE 流解析器
+///
+/// 文心一言流式响应格式与 OpenAI 不同：
+/// - 每个 SSE data 行是一个 JSON：`{"id":"...","result":"增量文本","is_end":false,"usage":{...}}`
+/// - 终止标志是 `is_end: true`
+/// - 无 [DONE] 标记
+pub struct WenxinSseStream {
+    /// 底层字节流
+    stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    /// 行缓冲区
+    buffer: String,
+    /// 是否完成
+    done: bool,
+    /// 模型名称（用于构造 ChatStreamChunk）
+    model: String,
+    /// chunk 计数器（用于 choices index）
+    chunk_index: u32,
+}
+
+impl WenxinSseStream {
+    /// 创建新的文心一言 SSE 流解析器
+    pub fn new(
+        stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+        model: String,
+    ) -> Self {
+        Self {
+            stream,
+            buffer: String::new(),
+            done: false,
+            model,
+            chunk_index: 0,
+        }
+    }
+}
+
+impl Stream for WenxinSseStream {
+    type Item = ModelResult<ChatStreamChunk>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        loop {
+            if this.done {
+                return Poll::Ready(None);
+            }
+
+            // 尝试从缓冲区提取完整的 SSE 事件
+            if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+                for line in event_text.lines() {
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        let data = data.trim();
+                        // 文心一言无 [DONE] 标记，通过 is_end 字段判断
+                        if let Ok(wenxin_chunk) = serde_json::from_str::<serde_json::Value>(data) {
+                            let result_text = wenxin_chunk["result"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            let is_end = wenxin_chunk["is_end"]
+                                .as_bool()
+                                .unwrap_or(false);
+                            let id = wenxin_chunk["id"]
+                                .as_str()
+                                .unwrap_or("wenxin")
+                                .to_string();
+
+                            let usage = if is_end {
+                                let u = &wenxin_chunk["usage"];
+                                if !u.is_null() {
+                                    Some(Usage {
+                                        prompt_tokens: token_u32(Some(u), "prompt_tokens"),
+                                        completion_tokens: token_u32(Some(u), "completion_tokens"),
+                                        total_tokens: token_u32(Some(u), "total_tokens"),
+                                        ..Default::default()
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                            let idx = this.chunk_index;
+                            this.chunk_index += 1;
+
+                            let chunk = ChatStreamChunk {
+                                id,
+                                model: this.model.clone(),
+                                choices: vec![StreamChoice {
+                                    index: idx,
+                                    delta: DeltaMessage {
+                                        content: if result_text.is_empty() { None } else { Some(result_text) },
+                                        tool_calls: None,
+                                        thinking: None,
+                                        reasoning_content: None,
+                                    },
+                                    finish_reason: if is_end {
+                                        Some("stop".to_string())
+                                    } else {
+                                        None
+                                    },
+                                }],
+                                usage,
+                            };
+
+                            if is_end {
+                                this.done = true;
+                            }
+                            return Poll::Ready(Some(Ok(chunk)));
+                        }
+                        // 解析失败，跳过此行继续
+                    }
+                }
+                // 没有有效的 data 行，继续提取下一个事件
+                continue;
+            }
+
+            // 缓冲区中没有完整事件，从底层流读取更多数据
+            match this.stream.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    this.buffer.push_str(&text.replace("\r\n", "\n"));
+                    continue;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Some(Err(ModelError::HttpError(e))));
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => {
+                    return Poll::Pending;
+                }
+            }
+        }
     }
 }
 

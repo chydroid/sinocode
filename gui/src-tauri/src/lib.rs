@@ -648,7 +648,14 @@ impl AppState {
                                 "记忆存储完全初始化失败，最终降级为内存空实例: {}",
                                 e3
                             );
-                            PersistentMemoryStore::open_in_memory()
+                            // R15-F3: open_in_memory 返回 Result。
+                            // 若内存 SQLite 也失败，说明 SQLite 库本身损坏，整个应用无法运行。
+                            PersistentMemoryStore::open_in_memory().unwrap_or_else(|e4| {
+                                panic!(
+                                    "SQLite 内存数据库初始化失败，应用无法继续运行: {} | 原始错误: {}",
+                                    e4, e3
+                                )
+                            })
                         })
                 })
             })
@@ -1364,6 +1371,12 @@ async fn send_message(
     {
         let level = state.effort_level.read().await;
         agent.set_effort_level(level.clone());
+    }
+
+    // R15-F4: 同步当前 AgentMode 到 agent.state，使工具白名单在执行层生效
+    {
+        let ms = state.mode_state.read().await;
+        agent.set_agent_mode(ms.current);
     }
 
     // 设置子代理管理器（使 task/Review/Simplify 工具可用）
@@ -5355,6 +5368,21 @@ async fn execute_tool(
     state: tauri::State<'_, Arc<AppState>>,
     request: ExecuteToolRequest,
 ) -> Result<ExecuteToolResponse, String> {
+    // R15-F4: AgentMode 工具白名单强制检查
+    // Plan/Review/Compose 模式下，只允许白名单内的工具执行
+    {
+        let mode_state = state.mode_state.read().await;
+        let current_mode = mode_state.current;
+        if !current_mode.is_tool_allowed(&request.tool_name) {
+            return Err(format!(
+                "当前模式 {:?} 不允许执行工具 '{}'（仅允许: {:?}）",
+                current_mode,
+                request.tool_name,
+                current_mode.tool_whitelist()
+            ));
+        }
+    }
+
     // A2/A6: 执行前权限预检查 + 审计日志
     // 1. 执行器层面的权限预检查（危险命令、路径安全、受保护文件、Plan Mode 等）
     //    与 AgentLoop 保持一致（agent.rs:5742），避免 GUI 直接执行绕过安全检查
@@ -5454,6 +5482,15 @@ async fn set_effort_level(
     *current = effort.clone();
 
     Ok(format!("{:?}", effort))
+}
+
+/// R15-F5: 获取当前思考级别（配套 set_effort_level，支持前端回显）
+#[tauri::command]
+async fn get_effort_level(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let current = state.effort_level.read().await;
+    Ok(format!("{:?}", *current))
 }
 
 // =============================================================================
@@ -7572,6 +7609,7 @@ pub fn run() {
             submit_approval,
             // 扩展思考
             set_effort_level,
+            get_effort_level,
             // 插件
             list_plugins,
             toggle_plugin,

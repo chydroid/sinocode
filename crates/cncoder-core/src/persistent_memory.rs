@@ -222,12 +222,15 @@ impl PersistentMemoryStore {
 
     /// 打开纯内存的临时记忆存储（不持久化到磁盘）
     ///
-    /// Bug Critical 修复：当磁盘存储完全不可用时（如只读文件系统、权限不足），
+    /// 当磁盘存储完全不可用时（如只读文件系统、权限不足），
     /// 提供最终兜底方案，保证 GUI 仍可启动。
     /// 数据仅在进程生命周期内有效，进程退出即丢失。
-    pub fn open_in_memory() -> Self {
+    ///
+    /// R15-F3: 改为返回 Result，避免 panic 导致兜底失效。
+    /// 调用方应在失败时使用 NoOp 存储或跳过记忆功能。
+    pub fn open_in_memory() -> CoreResult<Self> {
         let conn = Connection::open_in_memory()
-            .unwrap_or_else(|e| panic!("open_in_memory 失败（理论上不应发生）: {}", e));
+            .map_err(|e| CoreError::Internal(format!("open_in_memory 失败: {}", e)))?;
 
         // 与 open() 相同的表结构初始化
         conn.execute_batch(
@@ -269,14 +272,14 @@ impl PersistentMemoryStore {
             END;
             "#,
         )
-        .unwrap_or_else(|e| panic!("open_in_memory 表初始化失败: {}", e));
+        .map_err(|e| CoreError::Internal(format!("open_in_memory 表初始化失败: {}", e)))?;
 
         tracing::warn!("持久化记忆存储降级为内存模式，进程退出后数据将丢失");
 
-        Self {
+        Ok(Self {
             storage_dir: PathBuf::new(),
             conn: Mutex::new(conn),
-        }
+        })
     }
 
     /// 添加记忆条目

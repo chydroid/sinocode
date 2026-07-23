@@ -36,6 +36,7 @@
 
 use crate::checkpoint::CheckpointManager;
 use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
+use crate::agent_mode::AgentMode;
 use crate::config::OutputStyle;
 use crate::context::{ContextManager, TokenBudget};
 use crate::convert::{mcp_tool_to_definition, tool_to_definition};
@@ -1376,6 +1377,11 @@ pub struct AgentLoopState {
     /// 超过 TEXT_NGRAM_MAX_RECOVERY 后终止任务。
     #[serde(default)]
     pub text_ngram_recovery_count: u32,
+
+    /// R15-F4: 当前 Agent 模式（Build/Plan/Compose/Review/Debug）
+    /// 用于在工具执行层强制白名单约束
+    #[serde(default)]
+    pub agent_mode: AgentMode,
 }
 
 impl fmt::Display for AgentLoopState {
@@ -1488,6 +1494,7 @@ impl Default for AgentLoopState {
             task_gate_react_count: 0,
             text_loop_recovery_count: 0,
             text_ngram_recovery_count: 0,
+            agent_mode: AgentMode::Build,
         }
     }
 }
@@ -1822,6 +1829,7 @@ impl AgentLoop {
             task_gate_react_count: 0,
             text_loop_recovery_count: 0,
             text_ngram_recovery_count: 0,
+            agent_mode: AgentMode::Build,
             },
             config,
             provider,
@@ -1933,6 +1941,7 @@ task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+            agent_mode: self.state.agent_mode,
         }
     }
 
@@ -1992,6 +2001,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 task_gate_react_count: saved.task_gate_react_count,
                 text_loop_recovery_count: saved.text_loop_recovery_count,
                 text_ngram_recovery_count: saved.text_ngram_recovery_count,
+                agent_mode: saved.agent_mode,
         };
         info!(
             "已恢复 Agent Loop 状态: 迭代={}, 连续超时={}, 状态={:?}",
@@ -2706,6 +2716,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.extended_thinking.effort_level = level;
     }
 
+    /// R15-F4: 设置当前 Agent 模式（用于工具白名单强制约束）
+    pub fn set_agent_mode(&mut self, mode: AgentMode) {
+        self.state.agent_mode = mode;
+    }
+
     /// 获取扩展思考的力度级别
     pub fn effort_level(&self) -> &EffortLevel {
         &self.extended_thinking.effort_level
@@ -3105,6 +3120,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                 // 内置配置文件保护检查
                 if let Some(reason) = self.check_config_protection(tool_name, &args) {
+                    warn!("{}", reason);
+                    self.messages.push(ChatMessage::tool_result(&tc.id, &reason));
+                    continue;
+                }
+
+                // R15-F4: AgentMode 工具白名单强制检查
+                // Plan/Review/Compose 模式下，只允许白名单内的工具执行
+                if !self.state.agent_mode.is_tool_allowed(tool_name) {
+                    let reason = format!(
+                        "当前模式 {} 不允许执行工具 '{}'（仅允许只读操作）",
+                        self.state.agent_mode, tool_name
+                    );
                     warn!("{}", reason);
                     self.messages.push(ChatMessage::tool_result(&tc.id, &reason));
                     continue;
@@ -5536,6 +5563,7 @@ task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+                        agent_mode: self.state.agent_mode,
                         };
                         return Ok(());
                     }
@@ -5694,6 +5722,7 @@ task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+                    agent_mode: self.state.agent_mode,
                     };
                     return Err(CoreError::ModelError(err_msg));
                 }
@@ -5752,6 +5781,7 @@ task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+                agent_mode: self.state.agent_mode,
                 };
                 return Ok(());
             }
@@ -5801,6 +5831,7 @@ task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+                    agent_mode: self.state.agent_mode,
                     };
                     return Ok(());
                 }
@@ -10195,6 +10226,7 @@ task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+            agent_mode: self.state.agent_mode,
         };
     }
 }

@@ -96,6 +96,7 @@ const en: TranslationDict = {
   "settings.tab.model": "Model",
   "settings.tab.agent": "Agent Behavior",
   "settings.tab.security": "Security & Sandbox",
+  "settings.tab.tools": "Tool Browser",
   "settings.tab.mcp": "MCP Servers",
   "settings.tab.hooks": "Hooks",
   "settings.tab.server": "Server",

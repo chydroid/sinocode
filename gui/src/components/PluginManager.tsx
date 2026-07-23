@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import {
   FiX,
   FiPlus,
@@ -16,6 +16,7 @@ import {
   FiGlobe,
   FiRefreshCw,
 } from "react-icons/fi";
+import { invoke } from "@tauri-apps/api/core";
 import { usePlugins } from "../hooks/usePlugins";
 import { ConfirmDialog } from "./ConfirmDialog";
 import type { FrontendPluginInfo, MarketplaceSkillEntry, MarketplaceSource } from "../hooks/usePlugins";
@@ -23,6 +24,15 @@ import { accessibleClick } from "../utils/a11y";
 
 interface PluginManagerProps {
   onClose: () => void;
+}
+
+// Skill 搜索结果（与后端 SkillSearchResult 结构对应）
+interface SkillSearchResult {
+  name: string;
+  description: string;
+  tags: string[];
+  triggers: string[];
+  match_type: string;
 }
 
 // 主视图标签
@@ -55,6 +65,7 @@ const SOURCE_LABELS: Record<string, string> = {
 export default function PluginManager({ onClose }: PluginManagerProps) {
   const {
     plugins,
+    allPlugins,
     isLoading,
     isInstalling,
     filter,
@@ -118,10 +129,18 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
   const [newMarketName, setNewMarketName] = useState("");
   const [newMarketSource, setNewMarketSource] = useState("");
 
+  // ── 已安装 Skill 搜索状态（利用 search_skills 后端命令） ──
+  const [skillQuery, setSkillQuery] = useState("");
+  const [skillResults, setSkillResults] = useState<SkillSearchResult[] | null>(null);
+
   // 组件挂载状态，防止卸载后 setState
   const isMountedRef = useRef(true);
   // 市场搜索请求序列号，防止旧结果覆盖新结果
   const marketSearchSeqRef = useRef(0);
+  // Skill 搜索请求序列号，防止旧结果覆盖新结果
+  const skillSearchSeqRef = useRef(0);
+  // Skill 搜索防抖定时器
+  const skillSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -158,10 +177,53 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     }
   }, [feedback]);
 
+  // Skill 搜索防抖：输入停止 300ms 后触发后端搜索
+  useEffect(() => {
+    if (skillSearchTimerRef.current) {
+      clearTimeout(skillSearchTimerRef.current);
+    }
+    const q = skillQuery.trim();
+    if (!q) {
+      setSkillResults(null);
+      return;
+    }
+    skillSearchTimerRef.current = setTimeout(() => {
+      void handleSkillSearch(q);
+    }, 300);
+    return () => {
+      if (skillSearchTimerRef.current) {
+        clearTimeout(skillSearchTimerRef.current);
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [skillQuery]);
+
   // 显示反馈
   const showFeedback = (type: "success" | "error", message: string) => {
     setFeedback({ type, message });
   };
+
+  // 搜索已安装的 Skills（利用 search_skills 后端命令，带 5 分钟缓存）
+  const handleSkillSearch = useCallback(async (query: string) => {
+    const seq = ++skillSearchSeqRef.current;
+    try {
+      const results = await invoke<SkillSearchResult[]>("search_skills", { query });
+      if (seq !== skillSearchSeqRef.current || !isMountedRef.current) return;
+      setSkillResults(results);
+    } catch (err) {
+      if (seq !== skillSearchSeqRef.current || !isMountedRef.current) return;
+      console.error("Skill 搜索失败:", err);
+      setSkillResults([]);
+    }
+  }, []);
+
+  // 计算最终展示的插件列表：当有 Skill 搜索结果时，从全量插件中筛选匹配项（忽略分类过滤）
+  const displayedPlugins: FrontendPluginInfo[] =
+    skillResults !== null
+      ? allPlugins.filter((p) =>
+          skillResults.some((r) => r.name === p.name)
+        )
+      : plugins;
 
   // 加载市场源列表
   const loadMarketplaces = async () => {
@@ -419,7 +481,38 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                 {tab.label}
               </button>
             ))}
+            {/* Skill 搜索框（利用 search_skills 后端命令，按名称/触发词/标签/描述匹配） */}
+            <div className="flex items-center gap-1 ml-auto flex-shrink-0">
+              <div className="relative">
+                <FiSearch className="absolute left-1.5 top-1/2 -translate-y-1/2 w-3 h-3 text-text-tertiary" />
+                <input
+                  type="text"
+                  value={skillQuery}
+                  onChange={(e) => setSkillQuery(e.target.value)}
+                  placeholder="搜索已安装 Skill..."
+                  className="input pl-6 pr-2 py-1 text-xs w-44"
+                />
+              </div>
+              {skillQuery && (
+                <button
+                  onClick={() => setSkillQuery("")}
+                  className="p-0.5 rounded text-text-tertiary hover:text-text hover:bg-surface-hover"
+                  title="清除搜索"
+                >
+                  <FiX className="w-3 h-3" />
+                </button>
+              )}
+            </div>
           </div>
+
+          {/* Skill 搜索结果计数 */}
+          {skillResults !== null && (
+            <div className="px-3 py-1 text-[10px] text-text-tertiary border-b border-border/50 bg-surface-active/20">
+              {skillResults.length > 0
+                ? `找到 ${skillResults.length} 个匹配的 Skill`
+                : "未找到匹配的 Skill"}
+            </div>
+          )}
 
           {/* 反馈消息 */}
           {feedback && (
@@ -447,19 +540,21 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
               </div>
             )}
 
-            {!isLoading && plugins.length === 0 && (
+            {!isLoading && displayedPlugins.length === 0 && (
               <div className="flex items-center justify-center py-8 text-text-tertiary text-sm">
                 <div className="text-center">
                   <FiPackage className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
-                  <p>暂无插件</p>
+                  <p>{skillResults !== null ? "未找到匹配的 Skill" : "暂无插件"}</p>
                   <p className="text-xs mt-1 text-text-tertiary">
-                    点击上方"安装"按钮添加插件，或切换到"市场浏览"
+                    {skillResults !== null
+                      ? "尝试更换关键词，或清除搜索查看全部"
+                      : '点击上方"安装"按钮添加插件，或切换到"市场浏览"'}
                   </p>
                 </div>
               </div>
             )}
 
-            {plugins.map((plugin: FrontendPluginInfo) => (
+            {displayedPlugins.map((plugin: FrontendPluginInfo) => (
               <div key={plugin.name} className="border-b border-border/50">
                 {/* 插件条目 */}
                 <div

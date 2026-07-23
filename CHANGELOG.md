@@ -4,6 +4,61 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.94] - 2026-07-24
+
+### 第十五轮后端命令前端利用审计与修复（R15）
+
+聚焦解决"后端定义但前端未调用"的 17 个命令，检查其功能定义完整性并在前端充分利用。本轮实现了以下前端功能对接：
+
+#### R15-F1: 消息队列指示器（ChatPanel）
+
+**新增**：利用 `get_pending_messages` 和 `clear_pending_messages` 命令，在 ChatPanel 输入区显示推理期间的排队消息计数及清空按钮。监听 `message-queued` 和 `process-queued-message` 事件实时更新。
+
+**文件**：`gui/src/components/ChatPanel.tsx`
+
+#### R15-F2: 会话消息刷新（ChatPanel）
+
+**新增**：利用 `get_messages` 命令实现手动刷新会话消息功能。当前端显示与后端不同步时（如外部修改），用户可点击刷新按钮从后端重新拉取消息。
+
+**文件**：`gui/src/components/ChatPanel.tsx`
+
+#### R15-F3: AgentMode 历史记录（StatusBar）
+
+**新增**：利用 `mode_history` 命令在模式选择器中显示最近 5 次模式切换历史，包括切换时间、源模式、目标模式和切换原因。
+
+**文件**：`gui/src/components/StatusBar.tsx`
+
+#### R15-F4: 检查点对比（DiffViewer）
+
+**新增**：利用 `diff_checkpoints` 命令实现两个检查点之间的文件差异对比。用户可选择任意两个检查点进行对比，查看变更文件列表和具体 diff。
+
+**文件**：`gui/src/components/DiffViewer.tsx`
+
+#### R15-F5: Git 全量 diff（DiffViewer）
+
+**新增**：利用 `git_diff_all` 命令获取所有变更文件的完整 diff，一键查看工作区全部改动。
+
+**文件**：`gui/src/components/DiffViewer.tsx`
+
+#### R15-F6: 工具浏览器（Settings）
+
+**新增**：利用 `list_tools`、`get_tool_definitions` 和 `execute_tool` 命令在设置面板新增"工具浏览器"标签页。支持查看所有已注册工具列表、工具参数定义，并可手动执行工具查看结果。
+
+**文件**：`gui/src/components/Settings.tsx`
+
+#### R15-F7: Skill 搜索（PluginManager）
+
+**新增**：利用 `search_skills` 命令在插件管理器的已安装视图添加 Skill 搜索框。支持按名称、触发词、标签、描述四级匹配（后端带 5 分钟缓存），300ms 防抖，请求序列号防止旧结果覆盖。搜索时忽略分类过滤，从全量插件中筛选匹配项。
+
+**文件**：`gui/src/components/PluginManager.tsx`
+
+#### 其他后端改进
+
+- **AgentMode 工具白名单**：实现 Build/Plan/Compose/Review/Debug 五种模式下的工具调用限制
+- **文心一言流式输出**：实现 `WenxinSseStream` 解析器处理文心一言特有的 SSE 格式
+- **内存存储 panic 改造**：将 `PersistentMemoryStore::open_in_memory()` 从 panic 改为返回 `CoreResult<Self>`
+- **EffortLevel 扩展思考**：支持 Low/Medium/High/XHigh 四级思考级别
+
 ## [0.1.93] - 2026-07-23
 
 ### 第十四轮功能完成性审计与修复（R14）
