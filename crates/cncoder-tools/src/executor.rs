@@ -3973,8 +3973,8 @@ async fn execute_multi_edit(
         }
     }
 
-    // 所有编辑成功后写入文件
-    tokio::fs::write(&full_path, &content).await.map_err(|e| {
+    // R9-F2: 所有编辑成功后写入文件（使用原子写入，防止崩溃导致半截文件）
+    crate::atomic_write_file(&full_path, content.as_bytes()).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "multi_edit".to_string(),
             message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
@@ -6086,6 +6086,14 @@ async fn execute_git_status(
             tool: "git_status".to_string(),
             message: format!("执行 git status 失败: {}", e),
         })?;
+    // R9-F10: 检测 non-git 目录，避免返回误导性的空成功结果
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Ok(ToolExecutionResult::failure(
+            "git_status",
+            format!("git status 失败（退出码 {}）: {}", output.status.code().unwrap_or(-1), stderr.trim()),
+        ));
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(ToolExecutionResult::success("git_status", stdout.to_string()))
 }
@@ -12045,6 +12053,76 @@ mod tests {
         assert!(result.success);
         let content = result.content.unwrap();
         assert!(content.contains("hello"));
+    }
+
+    // R9-F8: split_command_chain 单元测试 - 安全关键函数必须有测试覆盖
+    #[test]
+    fn test_split_command_chain_single_command() {
+        assert_eq!(split_command_chain("echo hello"), vec!["echo hello"]);
+    }
+
+    #[test]
+    fn test_split_command_chain_double_and() {
+        assert_eq!(
+            split_command_chain("echo a && echo b"),
+            vec!["echo a", "echo b"]
+        );
+    }
+
+    #[test]
+    fn test_split_command_chain_double_or() {
+        assert_eq!(
+            split_command_chain("echo a || echo b"),
+            vec!["echo a", "echo b"]
+        );
+    }
+
+    #[test]
+    fn test_split_command_chain_semicolon() {
+        assert_eq!(
+            split_command_chain("echo a; echo b"),
+            vec!["echo a", "echo b"]
+        );
+    }
+
+    #[test]
+    fn test_split_command_chain_pipe() {
+        assert_eq!(
+            split_command_chain("echo a | grep b"),
+            vec!["echo a", "grep b"]
+        );
+    }
+
+    #[test]
+    fn test_split_command_chain_double_quotes_preserve_separator() {
+        // 引号内的 && 不应被拆分
+        assert_eq!(
+            split_command_chain(r#"echo "a && b""#),
+            vec![r#"echo "a && b""#]
+        );
+    }
+
+    #[test]
+    fn test_split_command_chain_single_quotes_preserve_separator() {
+        // 单引号内的 && 不应被拆分
+        assert_eq!(
+            split_command_chain("echo 'a && b'"),
+            vec!["echo 'a && b'"]
+        );
+    }
+
+    #[test]
+    fn test_split_command_chain_empty() {
+        assert!(split_command_chain("").is_empty());
+        assert!(split_command_chain("   ").is_empty());
+    }
+
+    #[test]
+    fn test_split_command_chain_multiple_separators() {
+        assert_eq!(
+            split_command_chain("a && b || c ; d"),
+            vec!["a", "b", "c", "d"]
+        );
     }
 
     #[tokio::test]

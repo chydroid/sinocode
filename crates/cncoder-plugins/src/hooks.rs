@@ -105,7 +105,6 @@ pub struct Hook {
     /// 事件类型
     pub event: HookEvent,
     /// Hook 类型
-    #[serde(rename = "type")]
     pub hook_type: HookType,
     /// 命令（Command 类型）
     pub command: Option<String>,
@@ -1115,7 +1114,8 @@ mod tests {
         };
 
         let json = serde_json::to_string(&hook).unwrap();
-        assert!(json.contains("\"type\":\"command\""));
+        // R9-F7: hook_type 字段不再 rename 为 "type"，使用原始字段名
+        assert!(json.contains("\"hook_type\":\"command\""));
         assert!(json.contains("\"name\":\"block-dangerous\""));
 
         let deserialized: Hook = serde_json::from_str(&json).unwrap();

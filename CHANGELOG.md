@@ -4,6 +4,116 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.88] - 2026-07-23
+
+### 第九轮全面审计与修复（R9）
+
+通过五维度并行审计（功能完成度、业务逻辑、数据一致性、API 契约、测试覆盖），发现并修复 13 项缺陷，覆盖推理超时默认值不一致、multi_edit 非原子写入、disabled_plugins 非原子写入、send_message 清空元数据、checkpoint 非原子写入、Hook serde rename 导致 save_hooks 失败、split_command_chain 零测试、git 工具 non-git 目录误报、resume_session 元数据不同步、write_locks 内存泄漏、DiagnosticInfo 缺 filePath、Config 解析失败无备份等问题。
+
+#### R9-F1: inference_timeout_secs 默认值不一致
+
+**问题**：config.rs init 模板写入 `inference_timeout_secs = 300`，但 agent.rs 代码默认值为 `120`，测试断言为 `120`，三者不一致导致用户首次 init 后推理超时静默翻倍。
+
+**修复**：统一模板默认值为 `120`。
+
+**文件**：`crates/cncoder-core/src/config.rs`
+
+#### R9-F2: execute_multi_edit 非原子写入
+
+**问题**：`execute_multi_edit` 最终落盘使用 `tokio::fs::write` 而非原子写入，崩溃时产生半截文件。与 `execute_write_file`/`write_edit_file` 使用 `atomic_write_file` 不一致。
+
+**修复**：改用 `crate::atomic_write_file`。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R9-F3: save_disabled_plugins 非原子写入
+
+**问题**：`save_disabled_plugins` 直接 `tokio::fs::write`，崩溃导致禁用列表损坏，配合 `load_disabled_plugins` 静默返回空 Vec，已禁用的危险插件可能复活。
+
+**修复**：改用 `cncoder_tools::atomic_write_file`（tmp + rename）。
+
+**文件**：`crates/cncoder-plugins/src/compat.rs`
+
+#### R9-F4: send_message 增量保存清空元数据
+
+**问题**：`send_message` 在推理开始前增量保存时，用默认值覆盖已存在会话的 title/config/snapshots/parent_session_id/model 等字段，导致用户自定义标题被覆盖、checkpoint 链断裂、分支血缘丢失。
+
+**修复**：先 `session_store.load` 获取已有数据，仅更新 messages/updated_at/status，保留其余字段。
+
+**文件**：`gui/src-tauri/src/lib.rs`
+
+#### R9-F5: checkpoint 非原子写入
+
+**问题**：`save_checkpoint`/`save_index` 使用 `tokio::fs::write`，崩溃导致检查点或索引文件损坏，回滚点丢失。
+
+**修复**：添加 `atomic_write_json` 辅助函数（tmp + rename），在两处使用。
+
+**文件**：`crates/cncoder-core/src/checkpoint.rs`
+
+#### R9-F7: Hook 结构体 hook_type serde rename 导致 save_hooks 失败
+
+**问题**：`Hook` 结构体 `hook_type` 字段有 `#[serde(rename = "type")]`，但前端 `HookEntry` 接口使用 `hook_type` 字段名，导致 `save_hooks` 反序列化失败（missing field `type`），Hook 保存功能完全不可用。
+
+**修复**：移除 `#[serde(rename = "type")]`，使序列化/反序列化字段名为 `hook_type`，与前端一致。
+
+**文件**：`crates/cncoder-plugins/src/hooks.rs`
+
+#### R9-F8: split_command_chain 安全关键函数零测试
+
+**问题**：`split_command_chain` 是白名单校验核心函数（R8.3d 在此添加 Windows 单 & 拆分），但完全无单元测试。
+
+**修复**：添加 9 个测试用例，覆盖单命令、&&/||/;/| 拆分、引号保护、空输入、多分隔符混合。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R9-F9: parse_http_date day=0 缺回归测试
+
+**问题**：R7.3a 修复了 day=0 导致 u32 下溢 panic，但测试只覆盖 day=99，未覆盖 day=0 这一原始 panic 触发条件。
+
+**修复**：添加 `parse_http_date("Mon, 00 Jan 2024 00:00:00 GMT").is_none()` 断言。
+
+**文件**：`crates/cncoder-models/src/provider.rs`
+
+#### R9-F10: git 工具未检测 non-git 目录
+
+**问题**：`execute_git_status` 在 non-git 目录执行时返回空 stdout + `success: true`，Agent 误以为工作区干净。
+
+**修复**：检查 `output.status.success()`，非零退出码时返回 failure 并包含 stderr 信息。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### R9-F11: resume_session 未同步元数据
+
+**问题**：`resume_session` 仅恢复 messages 和 session_id，丢弃 title/model/snapshots/parent_session_id 等元数据，导致切换会话后模型显示错误、checkpoint 列表不反映真实状态。
+
+**修复**：在 AppState 添加 `current_session_meta` 字段，resume_session 时从 SessionData 同步元数据。新增 `SessionMeta` 类型。
+
+**文件**：`gui/src-tauri/src/lib.rs`、`crates/cncoder-core/src/session.rs`
+
+#### R9-F12: write_locks 在 delete_session 时不清理
+
+**问题**：`remove_write_lock` 仅在 `strong_count == 1` 时移除条目，已删除会话若有在途保存任务则永久残留，长运行实例内存泄漏。
+
+**修复**：会话删除时强制移除锁条目（无视 strong_count），已删除会话不应再有保存任务。
+
+**文件**：`crates/cncoder-core/src/session_store.rs`
+
+#### R9-F13: DiagnosticInfo 缺 filePath 字段
+
+**问题**：Rust `DiagnosticInfo` 结构体不含 `file_path`，前端 `DiagnosticItem` 接口要求 `filePath: string`，前端需手动补充 `filePath` 绕过不一致。
+
+**修复**：在 `DiagnosticInfo` 添加 `file_path: String` 字段，`lint_file` 返回前统一填充。
+
+**文件**：`gui/src-tauri/src/lib.rs`
+
+#### R9-F14: Config 解析失败无备份
+
+**问题**：配置文件损坏时 `load_from_file` 直接返回 `ParseError`，不备份原文件，用户配置可能被下次 save 覆盖永久丢失。
+
+**修复**：解析失败时备份原文件为 `config.toml.corrupt-{timestamp}`，错误消息包含备份路径。
+
+**文件**：`crates/cncoder-core/src/config.rs`
+
 ## [0.1.87] - 2026-07-23
 
 ### 第八轮全面审计与修复（R8）

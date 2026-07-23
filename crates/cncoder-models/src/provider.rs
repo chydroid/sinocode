@@ -896,6 +896,8 @@ mod retry_tests {
     fn test_parse_http_date_invalid() {
         assert!(parse_http_date("invalid").is_none());
         assert!(parse_http_date("Mon, 99 Xxx 2024 00:00:00 GMT").is_none());
+        // R9-F9: day=0 是原始 panic 的直接触发条件，必须有回归测试
+        assert!(parse_http_date("Mon, 00 Jan 2024 00:00:00 GMT").is_none());
     }
 
     #[test]

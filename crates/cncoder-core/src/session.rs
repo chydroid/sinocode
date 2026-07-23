@@ -50,6 +50,21 @@ impl Default for SessionId {
     }
 }
 
+/// R9-F11: 当前会话的元数据快照（供前端查询）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionMeta {
+    /// 会话标题
+    pub title: Option<String>,
+    /// 使用的模型
+    pub model: Option<String>,
+    /// 父会话 ID（分支会话）
+    pub parent_session_id: Option<String>,
+    /// 快照数量
+    pub snapshot_count: usize,
+    /// 当前快照索引
+    pub snapshot_index: usize,
+}
+
 // =============================================================================
 // 会话状态
 // =============================================================================

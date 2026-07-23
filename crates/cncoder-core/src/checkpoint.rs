@@ -18,6 +18,20 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// R9-F5: 原子写入 JSON 文件（tmp + rename），防止崩溃导致半截文件
+async fn atomic_write_json(path: &Path, content: &str) -> CoreResult<()> {
+    let tmp_path = path.with_extension("json.tmp");
+    tokio::fs::write(&tmp_path, content).await?;
+    if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(CoreError::Internal(format!(
+            "原子写入 {:?} 失败: {}",
+            path, e
+        )));
+    }
+    Ok(())
+}
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -975,7 +989,8 @@ impl CheckpointManager {
     async fn save_checkpoint(&self, checkpoint: &Checkpoint) -> CoreResult<()> {
         let path = self.storage_dir.join(format!("{}.json", checkpoint.meta.id));
         let json = serde_json::to_string_pretty(checkpoint)?;
-        tokio::fs::write(&path, json).await?;
+        // R9-F5: 使用原子写入（tmp + rename），防止崩溃导致半截 JSON
+        atomic_write_json(&path, &json).await?;
         Ok(())
     }
 

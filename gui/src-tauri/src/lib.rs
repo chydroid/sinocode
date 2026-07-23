@@ -321,6 +321,8 @@ struct DiagnosticInfo {
     end_line: u32,
     end_column: u32,
     code: Option<String>,
+    /// R9-F13: 文件路径（前端 DiagnosticItem 接口要求此字段）
+    file_path: String,
 }
 
 /// 符号位置（跳转定义/查找引用）
@@ -479,6 +481,8 @@ pub struct AppState {
     pub current_messages: Arc<RwLock<Vec<ModelChatMessage>>>,
     /// 当前会话 ID
     pub current_session_id: Arc<RwLock<Option<String>>>,
+    /// R9-F11: 当前会话元数据（resume_session 时从 SessionData 同步）
+    pub current_session_meta: Arc<RwLock<Option<cncoder_core::session::SessionMeta>>>,
     /// 当前运行的 Agent 任务句柄（用于取消）
     pub agent_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
     /// 审批决定发送端
@@ -677,6 +681,7 @@ impl AppState {
             // Agent 集成字段
             current_messages: Arc::new(RwLock::new(Vec::new())),
             current_session_id: Arc::new(RwLock::new(None)),
+            current_session_meta: Arc::new(RwLock::new(None)),
             agent_handle: Arc::new(RwLock::new(None)),
             approval_tx: Arc::new(RwLock::new(None)),
             cancel_token: Arc::new(RwLock::new(None)),
@@ -1184,28 +1189,43 @@ async fn send_message(
     {
         let messages_snapshot = state.current_messages.read().await.clone();
         let now = chrono::Utc::now();
-        // 若会话已存在，保留原始 created_at，避免每次发消息都重置创建时间
-        let created_at = state
-            .session_store
-            .load(&session_id)
-            .await
-            .ok()
+        // R9-F4: 若会话已存在，保留所有元数据（title/config/snapshots/parent/model 等），
+        // 仅更新 messages、updated_at、status，避免每次发消息清空元数据
+        let existing_data = state.session_store.load(&session_id).await.ok();
+        let created_at = existing_data
+            .as_ref()
             .map(|d| d.created_at)
             .unwrap_or(now);
         let session_data = cncoder_core::session_store::SessionData {
             id: session_id.clone(),
-            title: Some(message.chars().take(50).collect()),
+            title: existing_data
+                .as_ref()
+                .and_then(|d| d.title.clone())
+                .or_else(|| Some(message.chars().take(50).collect())),
             created_at,
             updated_at: now,
             status: cncoder_core::session::SessionStatus::Running,
-            config: cncoder_core::session::SessionConfig::default(),
+            config: existing_data
+                .as_ref()
+                .map(|d| d.config.clone())
+                .unwrap_or_default(),
             messages: messages_snapshot,
-            snapshots: Vec::new(),
-            snapshot_index: 0,
-            events: None,
-            parent_session_id: None,
-            agent_loop_state: None,
-            model: None,
+            snapshots: existing_data
+                .as_ref()
+                .map(|d| d.snapshots.clone())
+                .unwrap_or_default(),
+            snapshot_index: existing_data
+                .as_ref()
+                .map(|d| d.snapshot_index)
+                .unwrap_or(0),
+            events: existing_data.as_ref().and_then(|d| d.events.clone()),
+            parent_session_id: existing_data
+                .as_ref()
+                .and_then(|d| d.parent_session_id.clone()),
+            agent_loop_state: existing_data
+                .as_ref()
+                .and_then(|d| d.agent_loop_state.clone()),
+            model: existing_data.as_ref().and_then(|d| d.model.clone()),
         };
         if let Err(e) = state.session_store.save_data(&session_data).await {
             tracing::warn!("增量保存会话失败（用户消息阶段）: {}", e);
@@ -2528,7 +2548,7 @@ async fn lint_file(
         _ => return Ok(Vec::new()),
     };
 
-    let result = tokio::task::spawn_blocking(move || -> Result<Vec<DiagnosticInfo>, String> {
+    let mut result = tokio::task::spawn_blocking(move || -> Result<Vec<DiagnosticInfo>, String> {
         let mut cmd = std::process::Command::new(linter);
         cmd.args(&args).current_dir(&working_dir);
         #[cfg(windows)]
@@ -2555,9 +2575,14 @@ async fn lint_file(
         Ok(diagnostics)
     })
     .await
-    .map_err(|e| format!("lint 任务失败: {}", e))?;
+    .map_err(|e| format!("lint 任务失败: {}", e))??;
 
-    result
+    // R9-F13: 为所有诊断补充 file_path，使前端 DiagnosticItem 类型完整
+    for d in &mut result {
+        d.file_path = path.clone();
+    }
+
+    Ok(result)
 }
 
 /// 解析 cargo clippy JSON 输出
@@ -2594,6 +2619,7 @@ fn parse_cargo_clippy(output: &str) -> Vec<DiagnosticInfo> {
                                     end_line,
                                     end_column,
                                     code: code.clone(),
+                                    file_path: String::new(),
                                 });
                                 break;
                             }
@@ -2635,6 +2661,7 @@ fn parse_tsc(output: &str) -> Vec<DiagnosticInfo> {
                         end_line: line_num,
                         end_column: col + 1,
                         code: None,
+                        file_path: String::new(),
                     });
                 }
             }
@@ -2669,6 +2696,7 @@ fn parse_ruff(output: &str) -> Vec<DiagnosticInfo> {
                     end_line,
                     end_column,
                     code,
+                    file_path: String::new(),
                 });
             }
         }
@@ -2695,6 +2723,7 @@ fn parse_go_vet(output: &str) -> Vec<DiagnosticInfo> {
                 end_line: line_num,
                 end_column: col + 1,
                 code: None,
+                file_path: String::new(),
             });
         }
     }
@@ -5072,6 +5101,18 @@ async fn resume_session(
         *sid = Some(session_id.clone());
     }
     save_last_session_id(&session_id).await;
+
+    // R9-F11: 同步会话元数据到 AppState，供前端查询模型/checkpoint/分支关系
+    {
+        let mut meta = state.current_session_meta.write().await;
+        *meta = Some(cncoder_core::session::SessionMeta {
+            title: data.title.clone(),
+            model: data.model.clone(),
+            parent_session_id: data.parent_session_id.clone(),
+            snapshot_count: data.snapshots.len(),
+            snapshot_index: data.snapshot_index,
+        });
+    }
 
     tracing::info!("已恢复会话，消息数: {}", msg_count);
     Ok(())

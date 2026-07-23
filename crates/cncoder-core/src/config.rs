@@ -389,8 +389,16 @@ impl CnCoderConfig {
 
         let content = fs::read_to_string(path)
             .map_err(|e| ConfigError::IoError(e.to_string()))?;
-        let config: CnCoderConfig = toml::from_str(&content)
-            .map_err(|e| ConfigError::ParseError(e.to_string()))?;
+        let config: CnCoderConfig = toml::from_str(&content).map_err(|e| {
+            // R9-F14: 配置解析失败时备份损坏文件，便于用户恢复
+            let backup = path.with_extension(format!("toml.corrupt-{}", chrono::Utc::now().timestamp()));
+            if let Err(backup_err) = fs::write(&backup, &content) {
+                warn!("备份损坏的配置文件失败: {}", backup_err);
+            } else {
+                warn!("配置文件解析失败，已备份至: {:?}", backup);
+            }
+            ConfigError::ParseError(format!("{}（已备份至 {:?}）", e, backup))
+        })?;
         info!("成功加载配置文件: {:?}", path);
         Ok(config)
     }
@@ -597,7 +605,7 @@ api_key_env = "OPENAI_API_KEY"
 # 最大迭代次数（工具调用循环）
 max_iterations = 50
 # 推理超时时间（秒）
-inference_timeout_secs = 300
+inference_timeout_secs = 120
 # Agent 运行总超时（秒，默认 1800=30 分钟，包裹整个 agent.run()）
 agent_timeout_secs = 1800
 # 上下文压缩阈值（Token 数，超过此值触发压缩）

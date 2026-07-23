@@ -1003,7 +1003,10 @@ pub async fn save_disabled_plugins(disabled: &[String]) -> PluginResult<()> {
     }
     let json = serde_json::json!({ "disabled": disabled });
     let content = serde_json::to_string_pretty(&json)?;
-    tokio::fs::write(&path, content).await?;
+    // R9-F3: 使用原子写入（tmp + rename），防止崩溃导致禁用列表损坏
+    cncoder_tools::atomic_write_file(&path, content.as_bytes())
+        .await
+        .map_err(|e| PluginError::Other(format!("原子写入 disabled_plugins.json 失败: {}", e)))?;
     Ok(())
 }
 

@@ -196,20 +196,15 @@ impl SessionStore {
     ///
     /// 在会话删除时调用，防止 `write_locks` HashMap 无限增长导致内存泄漏。
     ///
-    /// # 安全性
-    /// 仅当 `Arc::strong_count == 1`（即只有 HashMap 持有该锁，无其他任务正在使用）
-    /// 时才移除。如果有任务正在持有锁（strong_count > 1），保留条目以避免
-    /// 新创建的锁与旧锁失去互斥关系。
+    /// R9-F12: 会话已删除时强制移除锁条目（无视 strong_count），
+    /// 因为已删除的会话不应再有保存任务。若有在途保存任务持有旧锁，
+    /// 它会在完成时自然释放 Arc，不影响新会话（新会话使用新的 session_id）。
     fn remove_write_lock(&self, session_id: &str) {
         let mut locks = self
             .write_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(arc) = locks.get(session_id) {
-            if Arc::strong_count(arc) == 1 {
-                locks.remove(session_id);
-            }
-        }
+        locks.remove(session_id);
     }
 
     /// 使用默认路径创建 SessionStore
