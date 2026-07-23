@@ -5063,7 +5063,9 @@ async fn resume_session(
     session_id: String,
 ) -> Result<(), String> {
     // 获取发送锁，防止与 send_message 并发导致竞态
-    let _send_guard = state.send_lock.try_lock()
+    // R10-F10: tokio::sync::Mutex 不会 poison，try_lock 失败仅表示锁被占用
+    let _send_guard = state.send_lock
+        .try_lock()
         .map_err(|_| "正在处理请求，请稍候".to_string())?;
 
     // 取消正在运行的 Agent，防止消息历史被覆盖
@@ -5124,7 +5126,9 @@ async fn new_session(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
     // 获取发送锁，防止与 send_message 并发导致竞态
-    let _send_guard = state.send_lock.try_lock()
+    // R10-F10: tokio::sync::Mutex 不会 poison，try_lock 失败仅表示锁被占用
+    let _send_guard = state.send_lock
+        .try_lock()
         .map_err(|_| "正在处理请求，请稍候".to_string())?;
 
     // 取消正在运行的 Agent，防止消息历史被覆盖
@@ -5196,7 +5200,9 @@ async fn branch_session(
     session_id: String,
 ) -> Result<String, String> {
     // 获取发送锁，防止与 send_message 并发导致竞态
-    let _send_guard = state.send_lock.try_lock()
+    // R10-F10: tokio::sync::Mutex 不会 poison，try_lock 失败仅表示锁被占用
+    let _send_guard = state.send_lock
+        .try_lock()
         .map_err(|_| "正在处理请求，请稍候".to_string())?;
 
     // 取消正在运行的 Agent，防止消息历史被覆盖

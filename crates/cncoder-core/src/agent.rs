@@ -8467,7 +8467,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos() as u64)
             .unwrap_or(0);
-        let jitter_factor = 75 + (jitter_seed % 50); // 75%-124%
+        let jitter_factor = 75 + (jitter_seed % 51); // 75%-125%
         let backoff_ms = capped_backoff_ms * jitter_factor / 100;
         if backoff_ms > 0 {
             let _ = self

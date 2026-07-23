@@ -278,7 +278,7 @@ export function usePlugins() {
         console.error("从 Git 安装技能失败:", err);
         return false;
       } finally {
-        setIsInstalling(false);
+        if (isMountedRef.current) setIsInstalling(false);
       }
     },
     [loadPlugins]

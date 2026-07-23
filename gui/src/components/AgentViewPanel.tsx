@@ -116,6 +116,7 @@ export default function AgentViewPanel({ onClose }: AgentViewPanelProps) {
       await invoke("cancel_subagent", { id });
       refresh();
     } catch (e) {
+      if (!isMountedRef.current) return;
       setError(String(e));
     }
   }, [refresh]);

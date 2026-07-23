@@ -98,13 +98,17 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
     setError(null);
     try {
       const result = await invoke<MemoryEntry[]>("memory_search", { query: searchQuery });
+      if (!isMountedRef.current) return;
       setEntries(result || []);
     } catch (e) {
       console.warn("搜索记忆失败:", e);
+      if (!isMountedRef.current) return;
       setError(`搜索失败：${String(e)}`);
       setEntries([]);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   }, [searchQuery, loadEntries]);
 
@@ -126,15 +130,19 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
         content: newContent,
         tags,
       });
+      if (!isMountedRef.current) return;
       setNewTitle("");
       setNewContent("");
       setNewTags("");
       setShowAddForm(false);
       await loadEntries();
     } catch (e) {
+      if (!isMountedRef.current) return;
       setError(`添加失败：${String(e)}`);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   }, [newTitle, newContent, newCategory, newTags, loadEntries]);
 
@@ -153,14 +161,18 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
     setLoading(true);
     try {
       await invoke("memory_delete", { id });
+      if (!isMountedRef.current) return;
       if (selectedEntry?.id === id) {
         setSelectedEntry(null);
       }
       await loadEntries();
     } catch (e) {
+      if (!isMountedRef.current) return;
       setError(`删除失败：${String(e)}`);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   }, [confirmAction, loadEntries, selectedEntry]);
 

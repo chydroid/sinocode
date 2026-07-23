@@ -226,7 +226,9 @@ impl SyncEngine {
         // 解析未解析引用 → 创建 Calls/References/Imports 等边
         // 必须在所有节点写入完成后执行，否则跨文件引用无法匹配目标节点
         let mut resolver = ReferenceResolver::new(queries);
-        let _ = resolver.resolve_all()?;
+        // R10-F7: 累加 resolver 创建的边数（原 `let _ = resolver.resolve_all()?;` 丢弃了统计）
+        let resolver_stats = resolver.resolve_all()?;
+        result.edges_created += resolver_stats.edges_created;
 
         if let Some(ref mut f) = progress_fn {
             f(&IndexProgress {
@@ -424,13 +426,16 @@ impl SyncEngine {
                 })?;
 
                 result.nodes_updated += node_count;
-                let _ = edges_count;
+                // R10-F7: SyncResult 无 edges_created 字段，记录日志供调试
+                tracing::debug!("sync: 文件 {} 产生 {} 条边", rel_path, edges_count);
             }
         }
 
         // 解析未解析引用 → 创建边
         let mut resolver = ReferenceResolver::new(queries);
-        let _ = resolver.resolve_all()?;
+        // R10-F7: SyncResult 无 edges_created 字段，记录日志供调试
+        let resolver_stats = resolver.resolve_all()?;
+        tracing::debug!("sync: resolver 创建了 {} 条边", resolver_stats.edges_created);
 
         if let Some(ref mut f) = progress_fn {
             f(&IndexProgress {

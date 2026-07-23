@@ -137,6 +137,7 @@ export default function GitPanel({ onClose }: GitPanelProps) {
         files: Array.from(selectedFiles),
         message: commitMessage.trim(),
       });
+      if (!isMountedRef.current) return;
       toast("success", `已提交 ${selectedFiles.size} 个文件`);
       setCommitMessage("");
       setSelectedFiles(new Set());
@@ -144,7 +145,9 @@ export default function GitPanel({ onClose }: GitPanelProps) {
     } catch (err) {
       toast("error", `提交失败: ${err}`);
     } finally {
-      setCommitting(false);
+      if (isMountedRef.current) {
+        setCommitting(false);
+      }
     }
   };
 
@@ -159,22 +162,26 @@ export default function GitPanel({ onClose }: GitPanelProps) {
         case "push":
           setPushing(true);
           await invoke<string>("git_push");
+          if (!isMountedRef.current) return;
           toast("success", "已推送到远程仓库");
           break;
         case "pull":
           setPulling(true);
           const pullResult = await invoke<string>("git_pull");
+          if (!isMountedRef.current) return;
           toast("success", pullResult || "拉取完成");
           refresh();
           break;
         case "checkout":
           await invoke("git_checkout", { branch: action.branch });
+          if (!isMountedRef.current) return;
           toast("success", `已切换到分支: ${action.branch}`);
           setShowBranchList(false);
           refresh();
           break;
         case "stashDrop":
           await invoke<string>("git_stash", { action: "drop" });
+          if (!isMountedRef.current) return;
           toast("success", "已丢弃最近的 stash");
           loadStashList();
           break;
@@ -182,16 +189,20 @@ export default function GitPanel({ onClose }: GitPanelProps) {
     } catch (err) {
       toast("error", `操作失败: ${err}`);
     } finally {
-      setPushing(false);
-      setPulling(false);
+      if (isMountedRef.current) {
+        setPushing(false);
+        setPulling(false);
+      }
     }
   };
 
   const loadStashList = async () => {
     try {
       const result = await invoke<string>("git_stash", { action: "list" });
+      if (!isMountedRef.current) return;
       setStashList(result || "暂无 stash 记录");
     } catch (err) {
+      if (!isMountedRef.current) return;
       setStashList(`加载失败: ${err}`);
     }
   };
@@ -199,6 +210,7 @@ export default function GitPanel({ onClose }: GitPanelProps) {
   const handleStashAction = async (action: "push" | "pop") => {
     try {
       const result = await invoke<string>("git_stash", { action });
+      if (!isMountedRef.current) return;
       toast("success", result || `${action} 完成`);
       if (action === "pop") {
         refresh();
@@ -213,11 +225,14 @@ export default function GitPanel({ onClose }: GitPanelProps) {
     setLoadingLog(true);
     try {
       const entries = await invoke<GitLogEntry[]>("git_log", { maxCount: 30 });
+      if (!isMountedRef.current) return;
       setLogEntries(entries);
     } catch (err) {
       toast("error", `加载提交历史失败: ${err}`);
     } finally {
-      setLoadingLog(false);
+      if (isMountedRef.current) {
+        setLoadingLog(false);
+      }
     }
   };
 

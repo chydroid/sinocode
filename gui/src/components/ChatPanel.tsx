@@ -43,6 +43,8 @@ interface ChatPanelProps {
 
 /// 粘贴的图像（Base64 编码）
 type PastedImage = {
+  /// 唯一标识，用于 React key 稳定化
+  id: string;
   /// MIME 类型，如 "image/png"
   media_type: string;
   /// Base64 编码数据（不含 data: 前缀）
@@ -825,7 +827,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             const data = match[2];
             setPastedImages((prev) => [
               ...prev,
-              { media_type, data, preview_url: dataUrl },
+              { id: crypto.randomUUID(), media_type, data, preview_url: dataUrl },
             ]);
           }
         };
@@ -1369,7 +1371,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         {pastedImages.length > 0 && (
           <div className="flex flex-wrap gap-2 mb-2 p-2 bg-surface-active/50 rounded">
             {pastedImages.map((img, index) => (
-              <div key={index} className="relative group">
+              <div key={img.id} className="relative group">
                 <img
                   src={img.preview_url}
                   alt={`${t("chat.paste_image")} ${index + 1}`}

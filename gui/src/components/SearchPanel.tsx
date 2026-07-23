@@ -380,7 +380,7 @@ export default function SearchPanel({
               )}
               {results.map((result, i) => (
                 <div
-                  key={i}
+                  key={`${result.path}-${result.line ?? ""}`}
                   className={`flex items-start gap-2 px-3 py-2 cursor-pointer text-sm transition-colors ${
                     i === selectedIndex
                       ? "bg-accent/20 text-accent"

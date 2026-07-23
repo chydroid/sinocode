@@ -336,7 +336,7 @@ export default function FileTree() {
     if (!newItemDialog || !newItemName.trim()) return;
     const trimmedName = newItemName.trim();
     if (/[\\/:*?"<>|]/.test(trimmedName)) {
-      alert("文件名不能包含以下字符: \\ / : * ? \" < > |");
+      toast("error", "文件名不能包含以下字符: \\ / : * ? \" < > |");
       return;
     }
     try {
@@ -542,9 +542,9 @@ export default function FileTree() {
           className="fixed bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50"
           style={{ left: contextMenu.x, top: contextMenu.y }}
         >
-          {getContextMenuItems().map((item, i) => (
+          {getContextMenuItems().map((item) => (
             <button
-              key={i}
+              key={item.label}
               onClick={() => {
                 item.onClick();
                 setContextMenu(null);

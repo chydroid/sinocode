@@ -649,6 +649,9 @@ fn extract_sse_event(buffer: &mut String) -> Option<String> {
 /// 默认最大重试次数
 const DEFAULT_MAX_RETRIES: u32 = 3;
 
+/// R10-F16: 流式推理超时时间（秒），与错误消息保持同步
+const STREAM_TIMEOUT_SECS: u64 = 300;
+
 /// 带重试的 HTTP 请求
 ///
 /// 对 429 限流和 5xx 服务器错误使用指数退避重试，
@@ -1103,7 +1106,7 @@ impl ModelProvider for OpenAiProvider {
         body["stream_options"] = serde_json::json!({"include_usage": true});
 
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(300), // 流式推理 5 分钟超时
+            std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
             request_with_retry(
                 &self.client,
                 self.client.post(&url).json(&body),
@@ -1111,7 +1114,12 @@ impl ModelProvider for OpenAiProvider {
             ),
         )
         .await
-        .map_err(|_| ModelError::TimeoutError("流式推理超时（5分钟）".to_string()))??;
+        .map_err(|_| {
+            ModelError::TimeoutError(format!(
+                "流式推理超时（{}秒）",
+                STREAM_TIMEOUT_SECS
+            ))
+        })??;
 
         // 使用带行缓冲的 SSE 流解析器，解决 TCP 分包问题
         let byte_stream = response.bytes_stream().boxed();
@@ -1646,7 +1654,7 @@ impl ModelProvider for AnthropicProvider {
         tracing::debug!("Anthropic 流式 API 请求: {} ({} 条消息)", request.model, request.messages.len());
 
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(300), // 流式推理 5 分钟超时
+            std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
             request_with_retry(
                 &self.client,
                 self.client.post(&url).json(&body),
@@ -1654,7 +1662,12 @@ impl ModelProvider for AnthropicProvider {
             ),
         )
         .await
-        .map_err(|_| ModelError::TimeoutError("流式推理超时（5分钟）".to_string()))??;
+        .map_err(|_| {
+            ModelError::TimeoutError(format!(
+                "流式推理超时（{}秒）",
+                STREAM_TIMEOUT_SECS
+            ))
+        })??;
 
         // 使用带行缓冲的 SSE 流解析器
         let byte_stream = response.bytes_stream().boxed();

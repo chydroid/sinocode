@@ -326,11 +326,30 @@ async fn resolve_gh_resource(
     cmd.current_dir(&context.working_dir);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
+    // R10-F12: 设置 stdin 为 null 避免 gh 未认证时等待交互输入导致永久阻塞
+    cmd.stdin(std::process::Stdio::null());
 
-    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
-        tool: "read_file".to_string(),
-        message: format!("执行 gh CLI 失败（是否已安装 gh？）: {}", e),
-    })?;
+    // R10-F12: 添加 30s 超时，防止网络异常或 gh 卡住导致 Agent 循环挂死
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        cmd.output(),
+    )
+    .await
+    {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "read_file".to_string(),
+                message: format!("执行 gh CLI 失败（是否已安装 gh？）: {}", e),
+            });
+        }
+        Err(_) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "read_file".to_string(),
+                message: "执行 gh CLI 超时（30s），可能是网络异常或 gh 未认证".to_string(),
+            });
+        }
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

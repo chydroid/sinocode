@@ -128,8 +128,9 @@ fn test_default_config_values() {
     let config = CnCoderConfig::default();
 
     // 通用配置
-    assert_eq!(config.general.default_provider, "custom");
-    assert_eq!(config.general.default_model, "custom-model-name");
+    // R2.3e: default_provider/default_model 返回空字符串，首次启动未配置时由 ModelRouter 返回配置引导错误
+    assert_eq!(config.general.default_provider, "");
+    assert_eq!(config.general.default_model, "");
     assert_eq!(config.general.context_window, 200_000);
     assert!(config.general.project_root.is_none());
 
@@ -176,8 +177,8 @@ default_provider = "deepseek"
     let config = CnCoderConfig::load_from_file(&config_path).unwrap();
     // 指定的值
     assert_eq!(config.general.default_provider, "deepseek");
-    // 未指定的值使用默认值
-    assert_eq!(config.general.default_model, "custom-model-name");
+    // 未指定的值使用默认值（R2.3e: default_model 默认为空字符串）
+    assert_eq!(config.general.default_model, "");
     assert_eq!(config.general.context_window, 200_000);
 }
 

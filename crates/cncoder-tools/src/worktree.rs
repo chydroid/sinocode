@@ -57,11 +57,13 @@ impl WorktreeManager {
             .map_err(|e| format!("创建 worktree 目录失败: {}", e))?;
 
         // 尝试 git worktree add
+        // R10-F13: 设置 stdin 为 null，防止 git 在凭据提示时等待输入导致永久阻塞
         let git_result = std::process::Command::new("git")
             .args(["worktree", "add", "--detach"])
             .arg(&worktree_path)
             .arg("HEAD")
             .current_dir(&self.project_root)
+            .stdin(std::process::Stdio::null())
             .output();
 
         match git_result {
@@ -95,7 +97,9 @@ impl WorktreeManager {
             git_cmd
                 .args(["worktree", "remove", "--force"])
                 .arg(&worktree.path)
-                .current_dir(&self.project_root);
+                .current_dir(&self.project_root)
+                // R10-F13: 设置 stdin 为 null，防止凭据提示阻塞
+                .stdin(std::process::Stdio::null());
             // R8.3e: Windows 上隐藏控制台窗口
             #[cfg(target_os = "windows")]
             {

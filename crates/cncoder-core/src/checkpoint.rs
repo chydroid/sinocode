@@ -995,14 +995,32 @@ impl CheckpointManager {
     }
 
     /// 从磁盘加载检查点
+    ///
+    /// R10-F3: 文件损坏（JSON 解析失败）时从内存索引中移除该条目并删除损坏文件，
+    /// 返回错误让调用方选择其他检查点，而非阻断整个检查点系统。
     async fn load_checkpoint(&self, id: &str) -> CoreResult<Checkpoint> {
         let path = self.storage_dir.join(format!("{}.json", id));
         if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
             return Err(CoreError::Internal(format!("检查点不存在: {}", id)));
         }
         let json = tokio::fs::read_to_string(&path).await?;
-        let checkpoint: Checkpoint = serde_json::from_str(&json)?;
-        Ok(checkpoint)
+        match serde_json::from_str::<Checkpoint>(&json) {
+            Ok(checkpoint) => Ok(checkpoint),
+            Err(e) => {
+                warn!("检查点 {} 内容损坏，已从索引移除: {}", id, e);
+                // 从内存索引中移除损坏的检查点条目
+                self.index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|m| m.id != id);
+                // 删除损坏的检查点文件
+                let _ = tokio::fs::remove_file(&path).await;
+                Err(CoreError::Internal(format!(
+                    "检查点 {} 内容损坏并已清理: {}",
+                    id, e
+                )))
+            }
+        }
     }
 
     /// 保存索引到磁盘（异步，避免在异步上下文中执行同步 IO）
@@ -1010,18 +1028,82 @@ impl CheckpointManager {
         let path = self.storage_dir.join(INDEX_FILE_NAME);
         let index_snapshot = self.index.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let json = serde_json::to_string_pretty(&index_snapshot)?;
-        tokio::fs::write(&path, json).await?;
+        // R10-F1: 使用原子写入（tmp + rename），防止崩溃导致 index.json 半截文件
+        atomic_write_json(&path, &json).await?;
         Ok(())
     }
 
     /// 从磁盘加载索引
+    ///
+    /// R10-F2: index.json 损坏时降级重建（扫描磁盘上所有检查点文件），
+    /// 而非直接返回错误阻断 CheckpointManager 初始化。
     fn load_index(storage_dir: &Path) -> CoreResult<Vec<CheckpointMeta>> {
         let path = storage_dir.join(INDEX_FILE_NAME);
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let json = std::fs::read_to_string(path)?;
-        let index: Vec<CheckpointMeta> = serde_json::from_str(&json)?;
+        let json = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("读取检查点索引失败，将重建: {}", e);
+                return Self::rebuild_index_from_disk(storage_dir);
+            }
+        };
+        match serde_json::from_str::<Vec<CheckpointMeta>>(&json) {
+            Ok(idx) => Ok(idx),
+            Err(e) => {
+                warn!("解析检查点索引失败，将重建: {}", e);
+                // 备份损坏的 index.json 供事后分析
+                let backup = path.with_extension(format!(
+                    "json.corrupt-{}",
+                    chrono::Utc::now().timestamp()
+                ));
+                let _ = std::fs::rename(&path, &backup);
+                Self::rebuild_index_from_disk(storage_dir)
+            }
+        }
+    }
+
+    /// R10-F2: 扫描存储目录下所有检查点文件，重建索引
+    ///
+    /// 当 index.json 损坏或缺失时调用。遍历所有 `{id}.json` 文件
+    /// （排除 index.json 和 *.tmp），逐个解析提取 CheckpointMeta。
+    fn rebuild_index_from_disk(storage_dir: &Path) -> CoreResult<Vec<CheckpointMeta>> {
+        let mut index = Vec::new();
+        let entries = match std::fs::read_dir(storage_dir) {
+            Ok(e) => e,
+            Err(e) => {
+                warn!("扫描检查点目录失败，返回空索引: {}", e);
+                return Ok(Vec::new());
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // 仅处理 .json 文件，排除 index.json 和 .tmp 文件
+            let filename = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => continue,
+            };
+            if !filename.ends_with(".json") || filename == INDEX_FILE_NAME {
+                continue;
+            }
+            // 解析检查点文件提取 meta
+            let json = match std::fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            // 只解析 meta 字段，避免完整 Checkpoint 反序列化开销
+            #[derive(Deserialize)]
+            struct MetaOnly {
+                meta: CheckpointMeta,
+            }
+            if let Ok(meta_only) = serde_json::from_str::<MetaOnly>(&json) {
+                index.push(meta_only.meta);
+            }
+        }
+        // 按创建时间排序
+        index.sort_by_key(|m| m.created_at);
+        info!("从磁盘重建检查点索引: {} 条", index.len());
         Ok(index)
     }
 }

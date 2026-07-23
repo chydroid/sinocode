@@ -102,13 +102,28 @@ impl DreamingEngine {
     }
 
     /// 加载已有记忆
+    ///
+    /// R10-F6: 记忆文件损坏时备份原文件（避免下次保存覆盖导致永久丢失），
+    /// 再回退为空列表，并在日志中记录备份路径供用户恢复。
     fn load_memories(&mut self) -> Result<(), String> {
         let file = self.memory_path.join("memories.json");
         if file.exists() {
             let content = std::fs::read_to_string(&file)
                 .map_err(|e| format!("读取记忆文件失败: {}", e))?;
             self.memories = serde_json::from_str(&content).unwrap_or_else(|e| {
-                tracing::warn!("记忆文件解析失败，使用空列表: {} (文件: {:?})", e, file);
+                let backup = file.with_extension(format!(
+                    "json.corrupt-{}",
+                    chrono::Utc::now().timestamp()
+                ));
+                let backup_msg = if std::fs::rename(&file, &backup).is_ok() {
+                    format!("原文件已备份至 {:?}", backup)
+                } else {
+                    "备份失败".to_string()
+                };
+                tracing::warn!(
+                    "记忆文件解析失败，使用空列表: {} (文件: {:?}, {})",
+                    e, file, backup_msg
+                );
                 Vec::new()
             });
         }

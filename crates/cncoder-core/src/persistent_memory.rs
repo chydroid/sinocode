@@ -334,24 +334,27 @@ impl PersistentMemoryStore {
         })?;
 
         // 先读取现有条目
+        // R10-F11: 区分 QueryReturnedNoRows（合法，返回 None）与其他 SQLite 错误（应传播）
         type ExistingRow = (String, String, String, Option<String>, String, String, String);
-        let existing: Option<ExistingRow> = conn
-            .query_row(
-                "SELECT category, title, content, task_id, tags, created_at, updated_at FROM memories WHERE id = ?1",
-                params![id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                    ))
-                },
-            )
-            .ok();
+        let existing: Option<ExistingRow> = match conn.query_row(
+            "SELECT category, title, content, task_id, tags, created_at, updated_at FROM memories WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        ) {
+            Ok(row) => Some(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(CoreError::Internal(format!("查询记忆条目失败: {}", e))),
+        };
 
         let Some((category_str, old_title, old_content, task_id, old_tags, created_at, _)) = existing
         else {

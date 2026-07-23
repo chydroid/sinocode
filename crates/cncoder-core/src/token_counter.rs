@@ -23,10 +23,50 @@
 /// 缓存文本哈希 → token 数的映射，避免相同文本（如系统提示词、重复工具结果）重复计算。
 /// 使用 OnceLock 全局缓存，无需修改 PromptMessage 结构体或调用方代码。
 /// 缓存上限 256 条（足够覆盖常见场景），超限时移除最旧条目。
-static TOKEN_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, usize>>> =
+///
+/// R10-F15: 修复 LRU 淘汰逻辑。原实现用 `HashMap.keys().next()` 移除条目，
+/// 但 HashMap 无序，实际为随机替换而非 LRU。现改用 `VecDeque` 记录插入顺序，
+/// 淘汰时 `pop_front()` 移除最旧条目，实现真正的 LRU。
+static TOKEN_CACHE: std::sync::OnceLock<std::sync::Mutex<TokenCache>> =
     std::sync::OnceLock::new();
 
 const TOKEN_CACHE_CAPACITY: usize = 256;
+
+/// R10-F15: token 缓存（HashMap + VecDeque 维护插入顺序）
+struct TokenCache {
+    /// key → token 数
+    map: std::collections::HashMap<u64, usize>,
+    /// 插入顺序（最旧在前），用于 LRU 淘汰
+    order: std::collections::VecDeque<u64>,
+}
+
+impl TokenCache {
+    fn new() -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &u64) -> Option<usize> {
+        self.map.get(key).copied()
+    }
+
+    fn insert(&mut self, key: u64, value: usize, capacity: usize) {
+        if !self.map.contains_key(&key) {
+            self.order.push_back(key);
+        }
+        self.map.insert(key, value);
+        // LRU 淘汰：超限时移除最旧条目
+        while self.order.len() > capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
 
 /// 计算文本的 FNV-1a 哈希（快速、无碰撞风险低，用于缓存键）
 fn text_hash(text: &str) -> u64 {
@@ -67,24 +107,19 @@ impl TokenCounter {
         // B3: 查询缓存
         let key = text_hash(text);
         let cache = TOKEN_CACHE.get_or_init(|| {
-            std::sync::Mutex::new(std::collections::HashMap::new())
+            std::sync::Mutex::new(TokenCache::new())
         });
         if let Ok(cache) = cache.lock() {
-            if let Some(&count) = cache.get(&key) {
+            if let Some(count) = cache.get(&key) {
                 return count;
             }
         }
 
         let count = Self::count_tokens_uncached(text);
 
-        // B3: 写入缓存（超限时移除一个条目，避免无限增长）
+        // B3: 写入缓存（R10-F15: 使用 VecDeque 维护 LRU 淘汰顺序）
         if let Ok(mut cache) = cache.lock() {
-            if cache.len() >= TOKEN_CACHE_CAPACITY {
-                if let Some(&oldest) = cache.keys().next() {
-                    cache.remove(&oldest);
-                }
-            }
-            cache.insert(key, count);
+            cache.insert(key, count, TOKEN_CACHE_CAPACITY);
         }
 
         count

@@ -4,6 +4,148 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.89] - 2026-07-23
+
+### 第十轮全面审计与修复（R10）
+
+通过六维度并行审计（功能完成度、业务逻辑、并发安全、错误处理、API 契约、GUI 前端），发现并修复 17 项缺陷，覆盖检查点索引非原子写入、索引损坏无降级重建、检查点内容损坏阻断加载、记忆文件损坏静默丢弃、代码图谱边统计丢失、Token 缓存 LRU 淘汰失效、流式推理超时硬编码、退避抖动范围错误、gh CLI 子进程无超时、git worktree 子进程 stdin 未关闭、持久记忆更新错误分类、GUI 异步 setState 无卸载守卫、列表 key 不稳定、alert 阻塞 UI 等问题。另修复 3 处 config_test 过时断言（default_provider/default_model 在 R2.3e 已改为空字符串）。
+
+#### R10-F1: checkpoint save_index 非原子写入
+
+**问题**：R9-F5 只修复了 `save_checkpoint`，遗漏了 `save_index`。`save_index` 仍使用 `tokio::fs::write`，崩溃导致 index.json 半截文件。
+
+**修复**：`save_index` 改用 `atomic_write_json`（tmp + rename）。
+
+**文件**：`crates/cncoder-core/src/checkpoint.rs`
+
+#### R10-F2: 检查点索引损坏无降级重建
+
+**问题**：`load_index` 遇到解析错误时直接返回 Err，导致整个检查点系统不可用。实际上磁盘上的 `{id}.json` 文件仍可用，可重建索引。
+
+**修复**：解析失败时备份原文件（`.corrupt-{timestamp}`），扫描磁盘所有 `{id}.json` 提取 meta 重建索引，按 created_at 排序。
+
+**文件**：`crates/cncoder-core/src/checkpoint.rs`
+
+#### R10-F3: 检查点内容损坏阻断加载
+
+**问题**：`load_checkpoint` 遇到解析错误时直接返回 Err，损坏的检查点文件残留导致每次加载都失败。
+
+**修复**：解析失败时从索引移除该条目并删除损坏文件，返回带清理说明的错误。
+
+**文件**：`crates/cncoder-core/src/checkpoint.rs`
+
+#### R10-F4: MemoryPanel 异步 setState 无卸载守卫
+
+**问题**：`handleSearch`/`handleAdd`/`executeDelete` 三个 async 函数在 await 后直接 setState，组件卸载后触发 React 警告（Can't perform state update on unmounted component）。
+
+**修复**：添加 `isMountedRef` 检查，await 后 setState 前验证组件仍挂载。
+
+**文件**：`gui/src/components/MemoryPanel.tsx`
+
+#### R10-F5: ChatPanel 粘贴图片列表 key 不稳定
+
+**问题**：粘贴图片列表使用 `key={index}`，动态增删图片时 React DOM 复用错误，可能导致图片预览错乱。
+
+**修复**：`PastedImage` 类型新增 `id` 字段，粘贴时用 `crypto.randomUUID()` 生成，`key` 改用 `img.id`。
+
+**文件**：`gui/src/components/ChatPanel.tsx`
+
+#### R10-F6: 记忆文件损坏静默丢弃
+
+**问题**：`dreaming.rs` 的 `load_memories` 遇到解析错误时 `unwrap_or_else(|_| Vec::new())` 静默丢弃，用户无法察觉数据损坏，也无法恢复。
+
+**修复**：解析失败时备份原文件（`.corrupt-{timestamp}`），日志记录备份路径。
+
+**文件**：`crates/cncoder-core/src/dreaming.rs`
+
+#### R10-F7: 代码图谱边统计丢失
+
+**问题**：`index_project` 方法中 `let _ = resolver.resolve_all()?;` 丢弃了 resolver 创建的边数统计，`edges_created` 数据不准确。`sync` 方法错误地尝试累加到不存在的 `SyncResult.edges_created` 字段。
+
+**修复**：`index_project` 累加 `resolver_stats.edges_created`；`sync` 方法改为 `tracing::debug!` 日志记录（SyncResult 无 edges_created 字段）。
+
+**文件**：`crates/cncoder-codegraph/src/sync/sync_engine.rs`
+
+#### R10-F8: GUI 多组件异步 setState 无卸载守卫
+
+**问题**：GitPanel（5 处）、usePlugins（1 处）、AgentViewPanel（1 处）的 async 函数在 await 后直接 setState，组件卸载后触发 React 警告。
+
+**修复**：所有相关 async 函数添加 `isMountedRef` 检查。
+
+**文件**：`gui/src/components/GitPanel.tsx`、`gui/src/hooks/usePlugins.ts`、`gui/src/components/AgentViewPanel.tsx`
+
+#### R10-F9: 列表 key 使用数组索引不稳定
+
+**问题**：SearchPanel 搜索结果使用 `key={i}`，FileTree 右键菜单使用 `key={i}`，动态增删时 React DOM 复用错误。
+
+**修复**：SearchPanel 改用 `` `${result.path}-${result.line ?? ""}` ``；FileTree 改用 `key={item.label}`。
+
+**文件**：`gui/src/components/SearchPanel.tsx`、`gui/src/components/FileTree.tsx`
+
+#### R10-F11: 持久记忆更新错误分类
+
+**问题**：`persistent_memory.rs` 的 `update` 方法用 `.ok()` 吞掉所有查询错误，将真实数据库错误（非"条目不存在"）也当作 None 处理，导致后续 INSERT 失败而无法定位根因。
+
+**修复**：区分 `QueryReturnedNoRows`（返回 None）与其他错误（返回 Err）。
+
+**文件**：`crates/cncoder-core/src/persistent_memory.rs`
+
+#### R10-F12: gh CLI 子进程无超时
+
+**问题**：`read_gh_resource` 调用 `gh CLI` 无超时，网络异常或 gh 未认证时子进程可能挂起，阻塞工具执行。stdin 未关闭可能导致 gh 等待输入。
+
+**修复**：添加 30s 超时（`tokio::time::timeout`）和 `stdin(Stdio::null())`，超时返回明确错误提示。
+
+**文件**：`crates/cncoder-tools/src/uri_resolver.rs`
+
+#### R10-F13: git worktree 子进程 stdin 未关闭
+
+**问题**：`worktree.rs` 的 `create`/`cleanup` 调用 git 命令未关闭 stdin，git 可能等待输入导致挂起。
+
+**修复**：两处 git 命令添加 `.stdin(std::process::Stdio::null())`。
+
+**文件**：`crates/cncoder-tools/src/worktree.rs`
+
+#### R10-F14: FileTree 使用 alert 阻塞 UI
+
+**问题**：FileTree 右键菜单错误处理使用 `alert()`，阻塞主线程且不符合 Tauri 应用规范。
+
+**修复**：改为 `toast("error", ...)` 非阻塞通知。
+
+**文件**：`gui/src/components/FileTree.tsx`
+
+#### R10-F15: Token 缓存 LRU 淘汰失效
+
+**问题**：`token_counter.rs` 的缓存使用裸 `HashMap`，淘汰时 `keys().next()` 是随机移除而非 LRU（最近最少使用），可能淘汰高频使用的条目。
+
+**修复**：新增 `TokenCache` 结构（HashMap + VecDeque 维护插入顺序），`insert` 时淘汰队首最旧条目。
+
+**文件**：`crates/cncoder-core/src/token_counter.rs`
+
+#### R10-F16: 流式推理超时硬编码
+
+**问题**：`provider.rs` 两处 `tokio::time::timeout` 硬编码 `300` 秒，错误消息也硬编码"5分钟"，修改时需同步多处。
+
+**修复**：提取 `STREAM_TIMEOUT_SECS` 常量，错误消息用 `format!("流式推理超时（{}秒）", STREAM_TIMEOUT_SECS)`。
+
+**文件**：`crates/cncoder-models/src/provider.rs`
+
+#### R10-F17: 退避抖动范围错误
+
+**问题**：`agent.rs` 的 jitter 计算 `75 + (jitter_seed % 50)` 生成 75-124，但注释和意图是 75%-125%，遗漏了 125。
+
+**修复**：改为 `75 + (jitter_seed % 51)` 生成 75-125。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### R10-T1: config_test 过时断言
+
+**问题**：`config_test.rs` 中 3 处断言期望 `default_provider = "custom"`、`default_model = "custom-model-name"`，但 R2.3e 已将这两个默认值改为空字符串，测试断言未同步更新导致失败。
+
+**修复**：更新断言为空字符串，添加注释说明 R2.3e 设计决策。
+
+**文件**：`crates/cncoder-core/tests/integration/config_test.rs`
+
 ## [0.1.88] - 2026-07-23
 
 ### 第九轮全面审计与修复（R9）
