@@ -1297,7 +1297,28 @@ pub struct McpClient {
     inner: McpClientInner,
     /// 健康状态标志（health_check 失败后标记为 false，成功后标记为 true）
     healthy: bool,
+    /// 最近一次 ensure_connected 重连失败记录（借鉴 jcode `SharedMcpPool::recent_failure`）
+    ///
+    /// 记录失败时间和错误消息。在 `ENSURE_CONNECT_COOLDOWN_SECS` 冷却期内，
+    /// `ensure_connected` 直接返回缓存的错误，避免每次工具调用都触发昂贵的重连。
+    /// watchdog 重连成功后会通过 `clear_connect_failure` 清除此记录。
+    last_connect_failure: Option<ConnectFailureRecord>,
 }
+
+/// 连接失败记录（借鉴 jcode `FailedConnectRecord`）
+#[derive(Debug, Clone)]
+struct ConnectFailureRecord {
+    /// 失败发生的时间
+    at: std::time::Instant,
+    /// 失败的错误消息（缓存返回给调用方）
+    error: String,
+}
+
+/// ensure_connected 失败后的冷却期（秒）
+///
+/// 借鉴 jcode `COOLDOWN_DURATION`：在冷却期内跳过重连尝试，
+/// 避免不可用的 MCP 服务器持续拖慢工具执行。
+const ENSURE_CONNECT_COOLDOWN_SECS: u64 = 30;
 
 /// 共享的单个 MCP 客户端（Arc<Mutex<>> 包装，支持细粒度并发）
 pub type SharedMcpClient = std::sync::Arc<tokio::sync::Mutex<McpClient>>;
@@ -1321,6 +1342,7 @@ impl McpClient {
             server_name: name,
             inner: McpClientInner::Stdio(Box::new(StdioMcpClient::new(config))),
             healthy: true,
+            last_connect_failure: None,
         }
     }
 
@@ -1338,6 +1360,7 @@ impl McpClient {
                     server_name: "stdio-server".to_string(),
                     inner: McpClientInner::Stdio(Box::new(StdioMcpClient::new(server_config))),
                     healthy: true,
+                    last_connect_failure: None,
                 })
             }
             McpTransportConfig::Http { url, headers } => {
@@ -1348,6 +1371,7 @@ impl McpClient {
                         headers.clone(),
                     )?),
                     healthy: true,
+                    last_connect_failure: None,
                 })
             }
         }
@@ -1530,7 +1554,7 @@ impl McpClient {
         }
     }
 
-    /// 确保 MCP 服务器已连接（借鉴 jcode `connect-on-first-call`）
+    /// 确保 MCP 服务器已连接（借鉴 jcode `connect-on-first-call` + `recent_failure`）
     ///
     /// 在 `call_tool` / `list_tools` 前调用。如果进程已死，尝试重连。
     /// 重连带 30 秒超时边界，永不挂死。
@@ -1538,9 +1562,37 @@ impl McpClient {
     /// - 进程存活：直接返回 Ok
     /// - 进程已死：尝试 `stop` + `start`（30 秒超时），失败则返回错误
     /// - HTTP 客户端：总是返回 Ok（HTTP 是无状态连接）
+    ///
+    /// # 近期失败跳过（借鉴 jcode `SharedMcpPool::recent_failure`）
+    ///
+    /// 如果上次 `ensure_connected` 重连失败且在 `ENSURE_CONNECT_COOLDOWN_SECS`
+    /// 冷却期内，直接返回缓存的错误，不触发昂贵的重连尝试。
+    /// 这避免了不可用的 MCP 服务器在每次工具调用时都拖慢执行。
+    /// watchdog 后台重连成功后会调用 `clear_connect_failure` 清除失败记录。
     async fn ensure_connected(&mut self) -> ToolResult<()> {
         if self.is_alive() {
             return Ok(());
+        }
+
+        // 借鉴 jcode `recent_failure`：检查是否在冷却期内
+        if let Some(failure) = &self.last_connect_failure {
+            let elapsed = failure.at.elapsed();
+            let cooldown = std::time::Duration::from_secs(ENSURE_CONNECT_COOLDOWN_SECS);
+            if elapsed < cooldown {
+                let remaining = cooldown - elapsed;
+                tracing::debug!(
+                    "MCP: 跳过 '{}' 的重连（上次失败 {}s 前，冷却期剩余 {}s）",
+                    self.server_name,
+                    elapsed.as_secs(),
+                    remaining.as_secs()
+                );
+                return Err(crate::error::ToolError::Internal(format!(
+                    "MCP 服务器 '{}' 近期重连失败（{}s 前），冷却期内跳过重连：{}",
+                    self.server_name,
+                    elapsed.as_secs(),
+                    failure.error
+                )));
+            }
         }
 
         // 进程已死，尝试重连
@@ -1565,22 +1617,46 @@ impl McpClient {
             Ok(Ok(())) => {
                 tracing::info!("MCP 服务器 [{}] 重连成功", self.server_name);
                 self.healthy = true;
+                // 重连成功，清除失败记录
+                self.last_connect_failure = None;
                 Ok(())
             }
             Ok(Err(e)) => {
                 self.healthy = false;
-                Err(crate::error::ToolError::Internal(format!(
-                    "MCP 服务器 '{}' 重连失败: {}",
-                    self.server_name, e
-                )))
+                let error_msg = format!("MCP 服务器 '{}' 重连失败: {}", self.server_name, e);
+                // 记录失败，启动冷却期
+                self.last_connect_failure = Some(ConnectFailureRecord {
+                    at: std::time::Instant::now(),
+                    error: error_msg.clone(),
+                });
+                Err(crate::error::ToolError::Internal(error_msg))
             }
             Err(_) => {
                 self.healthy = false;
-                Err(crate::error::ToolError::Internal(format!(
+                let error_msg = format!(
                     "MCP 服务器 '{}' 重连超时（{}秒）",
                     self.server_name, RECONNECT_TIMEOUT_SECS
-                )))
+                );
+                // 记录失败，启动冷却期
+                self.last_connect_failure = Some(ConnectFailureRecord {
+                    at: std::time::Instant::now(),
+                    error: error_msg.clone(),
+                });
+                Err(crate::error::ToolError::Internal(error_msg))
             }
+        }
+    }
+
+    /// 清除连接失败记录（借鉴 jcode `finish_connect` 成功路径）
+    ///
+    /// watchdog 后台重连成功后调用，使下次 `ensure_connected` 不再被冷却期阻塞。
+    pub fn clear_connect_failure(&mut self) {
+        if self.last_connect_failure.is_some() {
+            tracing::debug!(
+                "MCP 服务器 [{}] 连接失败记录已清除（watchdog 重连成功）",
+                self.server_name
+            );
+            self.last_connect_failure = None;
         }
     }
 
@@ -1840,6 +1916,12 @@ pub fn spawn_mcp_health_watchdog(
                         );
                         // 重连成功，清除失败记录
                         last_reconnect_failure = None;
+                        // 借鉴 jcode `finish_connect` 成功路径：
+                        // 清除 ensure_connected 的失败冷却记录，
+                        // 使下次工具调用不再被冷却期阻塞
+                        if let Ok(mut guard) = client.try_lock() {
+                            guard.clear_connect_failure();
+                        }
                     }
                 }
             }

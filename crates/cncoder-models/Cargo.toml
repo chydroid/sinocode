@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-models"
-version = "0.1.98"
+version = "0.1.99"
 edition = "2021"
 description = "CnCoder 模型抽象层：多模型统一接口、OpenAI/Anthropic/本地模型适配器"
 authors = ["CnCoder Team"]
@@ -32,6 +32,9 @@ tracing = { workspace = true }
 
 # 时间
 chrono = { workspace = true }
+
+# 目录路径
+dirs = { workspace = true }
 
 # 内部依赖
 # 注意：cncoder-models 不应依赖 cncoder-tools，否则会形成循环依赖

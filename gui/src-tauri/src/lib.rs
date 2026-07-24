@@ -1858,6 +1858,13 @@ async fn send_message(
                                                 "iteration": iteration,
                                             }),
                                         },
+                                        AgentStreamEvent::StreamKeepalive { timestamp } => AgentEventData {
+                                            session_id: session_id.clone(),
+                                            event_type: "stream_keepalive".to_string(),
+                                            data: serde_json::json!({
+                                                "timestamp": timestamp,
+                                            }),
+                                        },
                                     };
 
                                     // 实时推送事件到前端
@@ -4924,6 +4931,10 @@ async fn get_session(
                     }
                     AgentStreamEvent::InferenceStart { model_name, iteration } => {
                         serde_json::json!({ "type": "inference_start", "model_name": model_name, "iteration": iteration })
+                    }
+                    AgentStreamEvent::StreamKeepalive { .. } => {
+                        // 心跳事件不持久化到会话历史
+                        serde_json::json!({ "type": "stream_keepalive" })
                     }
                 }
             })

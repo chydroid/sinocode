@@ -1127,6 +1127,9 @@ impl ReplSession {
                         println!("\x1b[2m🤖 推理开始 (第 {} 轮)\x1b[0m", iteration + 1);
                     }
                 }
+                AgentStreamEvent::StreamKeepalive { .. } => {
+                    // 流式心跳事件：CLI 无需处理，保持连接活跃即可
+                }
             }
         }
     }

@@ -4,6 +4,131 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.99] - 2026-07-25
+
+### 借鉴 jcode 改进：取消信号、软中断、心跳、压缩追踪、消费账本、会话指标等 10 项
+
+继续深度借鉴 jcode 的优秀设计，实施回合级取消注册表、软中断注入、流式心跳、压缩事件追踪、配置重载监听器、Provider 消费账本、无锁会话指标、启动性能剖析、会话备份清理和超限压缩恢复。
+
+#### 改进#1: Turn Cancel Registry（回合级取消信号注册表）[High]
+
+**借鉴**：jcode `turn_cancel_registry`。
+
+**实现**：
+- 新增 `turn_cancel_registry` 模块：进程级全局注册表，维护 session_id → 活跃 turn 取消令牌映射
+- `ActiveTurnGuard` RAII 结构体管理注册与清理，drop 时自动移除
+- `register_active_turn(session_id, token)` 注册当前 turn 的取消令牌
+- `cancel_session(session_id)` 即时取消所有活跃 turn，无需获取 agent 锁
+- 解决 agent mutex 占用时取消信号无法及时传达的问题
+
+#### 改进#2: Soft Interrupt System（软中断系统）[High]
+
+**借鉴**：jcode `soft_interrupt`。
+
+**实现**：
+- 新增 `soft_interrupt` 模块：允许用户在 agent 执行期间发送消息
+- `SoftInterrupt` 结构体带优先级（urgent）和来源标记
+- 全局队列按 session_id 隔离，支持持久化
+- `take_post_tool_soft_interrupt` 在工具执行后安全点注入用户消息
+- `format_injected_message` 将多个中断合并为单条系统消息
+- 集成到 `AgentLoop::run`：工具执行后检查紧急中断并注入
+
+#### 改进#3: Stream Keepalive Events（流式心跳事件）[Medium]
+
+**借鉴**：jcode `stream_keepalive_ticker`。
+
+**实现**：
+- 在 `collect_stream` 中启动独立心跳 task，每 15 秒发送 `StreamKeepalive` 事件
+- 防止 SSE 代理/负载均衡器因空闲超时断开连接
+- `cancellation_token` 触发时自动终止心跳 task
+- 前端 `useAgent.ts` 静默忽略心跳事件（不显示，仅保持连接活跃）
+- Tauri `lib.rs` 序列化 `StreamKeepalive` 事件
+
+#### 改进#4: Compaction Event Tracking（压缩事件追踪）[Medium]
+
+**借鉴**：jcode `compaction_event`。
+
+**实现**：
+- 新增 `compaction_event` 模块：结构化记录每次压缩的指标
+- `CompactionEvent` 包含触发原因、token 变化、耗时、消息处理数量等
+- `CompactionEventTracker` 支持历史记录（默认 50 条）和统计快照
+- 集成到 `ContextManager`：压缩后记录事件，支持压缩效果分析
+
+#### 改进#5: Config Reload Listeners（配置重载监听器）[Medium]
+
+**借鉴**：jcode `notify_config_reloaded`。
+
+**实现**：
+- 新增 `config_reload_listeners` 模块：发布-订阅模式
+- `on_config_reloaded(callback)` 注册配置重载回调
+- `notify_config_reloaded()` 通知所有订阅者触发缓存失效等副作用
+- panic 隔离：单个回调 panic 不影响其他回调
+- 集成到 `config_watcher`：热重载后通知监听器（与 watch channel 互补）
+
+#### 改进#6: Provider Activity Ledger（Provider 消费账本）[Medium]
+
+**借鉴**：jcode `provider_activity_ledger`。
+
+**实现**：
+- 新增 `provider_activity` 模块（cncoder-models）：跨 provider 消费统计
+- `ProviderSpend` 按日/月/全部三档统计 USD 消费
+- `record_spend(source_key, usd)` 记录消费，自动滚动日期桶
+- 磁盘持久化到 `provider-activity.json`，进程重启后恢复
+- 跨会话、跨进程共享，支持用户查看累计使用成本
+
+#### 改进#7: Lock-free Session Metrics（无锁会话指标）[Medium]
+
+**借鉴**：jcode `session_metrics`。
+
+**实现**：
+- 新增 `session_metrics` 模块：会话指标存储在进程级全局注册表
+- 滑动窗口（20 个样本）计算近期 token 使用率
+- `record_token_usage`/`record_turn`/`record_activity` 记录指标
+- `snapshot` 获取快照，`forget` 清理会话指标防止内存泄漏
+- `forget_inactive` 清理不活跃会话指标
+- 外部系统（如调度器、dashboard）可无锁读取会话指标
+
+#### 改进#8: Startup Profile（启动性能剖析）[Low]
+
+**借鉴**：jcode `startup_profile`。
+
+**实现**：
+- 新增 `startup_profile` 模块：启动过程关键节点打标记
+- `init()` 记录启动开始时间，`mark(name)` 打阶段标记
+- `report()` 生成格式化报告（含 delta 和 from_start）
+- `report_to_log()` 输出报告到日志
+- 用于回归检测和性能优化定位
+
+#### 改进#9: Session Backup Pruning（会话备份清理）[Low]
+
+**借鉴**：jcode `session/maintenance`。
+
+**实现**：
+- 新增 `session_backup_pruning` 模块：定期清理过期 .bak 文件
+- 速率限制：每小时最多执行一次清理
+- 保留 7 天内的备份文件，超期自动删除
+- `force_prune` 跳过速率限制，用于手动触发
+- 仅清理 .bak 文件，不影响原始会话文件
+
+#### 改进#10: Oversized OpenAI Compaction Recovery（超限压缩恢复）[High]
+
+**借鉴**：jcode `oversized_compaction`。
+
+**实现**：
+- 新增 `oversized_compaction` 模块：从 OpenAI `context_length_exceeded` 错误消息中解析实际 token 数和限制数
+- `parse_oversized_error(err_str)` 提取 max_tokens、actual_tokens、溢出比例
+- 根据溢出比例计算建议保留消息数（轻微超限保留 4 条，中度 3 条，严重 2 条）
+- `diagnostic_message` 生成诊断信息，发送 `Warning` 事件给前端
+- 集成到 `AgentLoop` 错误处理：超限时解析并记录诊断，再触发压缩重试
+- 流式 usage 实时更新：`collect_stream` 中收到 usage 立即更新 `session_metrics`，即使推理中断也能记录已消费 token
+
+#### 测试与验证
+
+- 新增 28 个单元测试（oversized_compaction 12、session_metrics 6、startup_profile 5、session_backup_pruning 5）
+- `cargo check` 通过（仅 1 个无关 dead_code 警告）
+- 完整测试套件：1060 passed / 1 failed（预先存在的 error.rs 测试失败，与本次改动无关）
+- 版本号统一更新至 0.1.99（9 个 Cargo.toml + package.json + tauri.conf.json）
+
 ## [0.1.98] - 2026-07-25
 
 ### 借鉴 jcode 改进：崩溃检测、审批队列、工具入参密钥检测、缓存归因联动

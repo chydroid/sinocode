@@ -792,6 +792,16 @@ pub enum AgentStreamEvent {
         /// 迭代总次数
         iteration_count: usize,
     },
+
+    /// 流式心跳事件（借鉴 jcode `StreamKeepalive`）
+    ///
+    /// 在流式推理期间定期发送，让客户端知道连接仍然活跃（即使模型尚未输出新 token）。
+    /// 防止 SSE 代理/负载均衡器因空闲超时断开连接。
+    /// 前端收到后无需显示，仅用于保持连接活跃。
+    StreamKeepalive {
+        /// 当前时间戳（RFC3339）
+        timestamp: String,
+    },
 }
 
 /// 会话统计快照
@@ -1891,6 +1901,14 @@ pub struct AgentLoop {
     /// CancellationToken 内部使用 Arc，clone 共享同一取消状态。
     cancellation_token: tokio_util::sync::CancellationToken,
 
+    /// 当前会话 ID（可选，用于 TurnCancelRegistry 注册）
+    ///
+    /// 借鉴 jcode `turn_cancel_registry`：设置后，`run` 方法会在主循环开始时
+    /// 注册 turn 的取消令牌到进程级注册表，使外部 `stop_inference` 命令
+    /// 无需获取 agent 锁即可通过 `cancel_session(session_id)` 触发即时取消。
+    /// 未设置时（None），跳过注册，保持向后兼容。
+    session_id: Option<String>,
+
     /// Goal Gate 的 LLM Judge 评估器（可选）
     ///
     /// 当 `AgentLoopConfig.goal_judge_model` 配置时创建。在 `goal_gate_check`
@@ -2101,6 +2119,7 @@ impl AgentLoop {
             persistent_memory: None,
             memory_checkpoint: None,
             cancellation_token,
+            session_id: None,
             goal_evaluator,
             mcp_watchdog_handles: Vec::new(),
             sandbox_guard: None,
@@ -2126,6 +2145,17 @@ impl AgentLoop {
     /// 改为 `child_token()` 后，父 token 取消会自动级联到所有子 token。
     pub fn child_cancellation_token(&self) -> tokio_util::sync::CancellationToken {
         self.cancellation_token.child_token()
+    }
+
+    /// 设置当前会话 ID（借鉴 jcode `turn_cancel_registry`）
+    ///
+    /// 设置后，`run` 方法会在主循环开始时注册 turn 的取消令牌到
+    /// `TurnCancelRegistry`，使外部可通过 `cancel_session(session_id)`
+    /// 即时取消飞行中的推理，无需获取 agent 锁。
+    ///
+    /// 应在 `run` 之前调用。会话结束时调用 `forget_session` 清理注册项。
+    pub fn set_session_id(&mut self, session_id: impl Into<String>) {
+        self.session_id = Some(session_id.into());
     }
 
     /// 获取当前状态
@@ -5244,6 +5274,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     pub async fn run(mut self, user_message: String) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
         info!("Agent Loop 开始运行，用户消息: {:?}", user_message);
 
+        // 借鉴 jcode `turn_cancel_registry`：注册当前 turn 的取消令牌
+        //
+        // 注册后，外部 `stop_inference` 命令可通过 `cancel_session(session_id)`
+        // 即时取消飞行中的推理，无需获取 agent 锁。
+        // guard 在 run 方法返回时自动 drop，从注册表移除该 turn。
+        let _turn_guard = self.session_id.as_ref().map(|sid| {
+            crate::turn_cancel_registry::register_active_turn(sid, self.cancellation_token.clone())
+        });
+
         // 重置停止提醒标志（每次新对话轮次允许再次注入）
         self.stop_reminder_injected = false;
 
@@ -6605,6 +6644,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     && self.state.context_limit_retries < MAX_CONTEXT_LIMIT_RETRIES
                 {
                     self.state.context_limit_retries += 1;
+
+                    // 借鉴 jcode oversized_compaction：解析错误消息获取精确 token 数
+                    // 从 OpenAI "maximum context length is N tokens... resulted in M tokens"
+                    // 格式中提取实际 token 数和限制数，发送诊断事件给前端
+                    if let Some(info) =
+                        crate::oversized_compaction::parse_oversized_error(&err_str)
+                    {
+                        crate::oversized_compaction::log_oversized_diagnostic(&info);
+                        let diag = crate::oversized_compaction::diagnostic_message(&info);
+                        let _ = self.event_tx.try_send(AgentStreamEvent::Warning(diag));
+                    }
+
                     warn!(
                         "上下文超限错误，触发自动压缩重试 ({}/{})",
                         self.state.context_limit_retries, MAX_CONTEXT_LIMIT_RETRIES
@@ -10014,6 +10065,32 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let mut idle_missed_count: u32 = 0;
         const MAX_IDLE_RETRIES: u32 = 2; // idle 超时最多重试 2 次后放弃
 
+        // 借鉴 jcode `stream_keepalive_ticker`：应用层心跳事件
+        //
+        // 在流式推理期间定期发送 StreamKeepalive 事件，让客户端知道连接仍然活跃。
+        // 防止 SSE 代理/负载均衡器因空闲超时断开连接。
+        // 使用独立 task 实现，不干扰 collect_stream 主循环的 select! 逻辑。
+        // cancellation_token 触发时自动终止。
+        let keepalive_tx = self.event_tx.clone();
+        let keepalive_token = self.cancellation_token.clone();
+        let keepalive_handle = tokio::spawn(async move {
+            // 心跳间隔：15 秒（比常见代理超时 60 秒短得多）
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            // 跳过第一次立即触发（刚连接时不需要心跳）
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = keepalive_token.cancelled() => break,
+                    _ = interval.tick() => {
+                        let _ = keepalive_tx.try_send(AgentStreamEvent::StreamKeepalive {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                        });
+                    }
+                }
+            }
+        });
+
         loop {
             let chunk_result = if let Some(timeout_dur) = idle_timeout {
                 tokio::select! {
@@ -10071,6 +10148,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                     // 提取 usage（最后一个 chunk 可能包含）
                     if let Some(usage) = chunk.usage {
+                        // 借鉴 jcode：流式 usage 实时更新
+                        // 在流式过程中收到 usage 时立即更新会话级统计，
+                        // 即使推理被中断（取消或错误），已收到的 usage 也能被记录
+                        if let Some(sid) = &self.session_id {
+                            let total = (usage.prompt_tokens + usage.completion_tokens) as u64;
+                            let output = usage.completion_tokens as u64;
+                            if total > 0 {
+                                crate::session_metrics::record_token_usage(sid, total, output);
+                            }
+                        }
                         last_usage = Some(usage);
                     }
 
@@ -10248,6 +10335,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 )))
                 .await;
         }
+
+        // 借鉴 jcode `stream_keepalive_ticker`：流式结束，终止心跳 task
+        keepalive_handle.abort();
 
         Ok((content, tool_calls, last_usage, rule_trigger, finish_reason))
     }

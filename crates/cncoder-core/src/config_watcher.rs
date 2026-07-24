@@ -242,6 +242,11 @@ impl ConfigWatcher {
                     debug!("所有配置订阅者已关闭，reload 任务退出");
                     break;
                 }
+
+                // 借鉴 jcode `notify_config_reloaded`：通知所有注册的回调
+                // 触发子系统缓存失效、状态重建等副作用
+                // （与 watch::channel 互补：watch 用于获取新值，回调用于触发副作用）
+                crate::config_reload_listeners::notify_config_reloaded();
             }
         });
 

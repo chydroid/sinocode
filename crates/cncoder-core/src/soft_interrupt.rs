@@ -1,0 +1,491 @@
+// =============================================================================
+// CnCoder Core - 软中断队列系统 (Soft Interrupt System)
+// =============================================================================
+// 借鉴 jcode `agent/interrupts.rs` + `soft_interrupt_store.rs`：
+// - 允许用户在 agent 执行期间发送消息，不打断当前工具执行
+// - 消息排队到下一个安全点（工具执行后、流式无工具调用时）注入
+// - 支持 urgent 级别：紧急中断跳过剩余待执行工具，立即注入
+// - 持久化到磁盘，崩溃恢复后不丢失
+//
+// 解决的问题：
+//   用户在 agent 执行长任务时想补充信息或纠正方向，当前只能等到下一轮迭代。
+//   软中断让用户消息排队，在安全点注入，提升交互体验。
+//
+// 与 cncoder 现有 E4 Queued Prompts 的区别：
+//   - Queued Prompts：在 run 开始前排队，run 结束后处理
+//   - Soft Interrupt：在 run 执行中排队，在安全点注入到当前 turn
+// =============================================================================
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tracing::debug;
+
+/// 软中断来源（借鉴 jcode `SoftInterruptSource`）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SoftInterruptSource {
+    /// 用户在 agent 执行期间发送的新消息
+    UserMessage,
+    /// 系统通知（如配置变更、文件外部修改等）
+    SystemNotification,
+    /// 工具建议（如 post_edit 扫描发现的问题）
+    ToolSuggestion,
+}
+
+/// 软中断条目（借鉴 jcode `SoftInterrupt`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SoftInterrupt {
+    /// 消息内容
+    pub content: String,
+    /// 是否紧急（紧急中断跳过剩余待执行工具）
+    pub urgent: bool,
+    /// 来源
+    pub source: SoftInterruptSource,
+    /// 入队时间
+    pub enqueued_at: DateTime<Utc>,
+}
+
+/// 已注入的软中断记录（借鉴 jcode `InjectedSoftInterrupt`）
+#[derive(Debug, Clone)]
+pub struct InjectedSoftInterrupt {
+    /// 原始软中断
+    pub interrupt: SoftInterrupt,
+    /// 注入时间
+    pub injected_at: DateTime<Utc>,
+}
+
+/// 进程级全局队列：session_id -> Vec<SoftInterrupt>
+static QUEUE: OnceLock<Mutex<HashMap<String, Vec<SoftInterrupt>>>> = OnceLock::new();
+
+/// 获取全局队列
+fn queue() -> &'static Mutex<HashMap<String, Vec<SoftInterrupt>>> {
+    QUEUE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 持久化目录（cncoder home 下的 soft-interrupts/）
+fn store_dir() -> std::path::PathBuf {
+    let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    home.join(".cncoder").join("soft-interrupts")
+}
+
+/// 持久化文件路径
+fn store_path(session_id: &str) -> std::path::PathBuf {
+    // 替换路径分隔符，避免 session_id 包含 / 导致目录穿越
+    let safe_id = session_id.replace(['/', '\\', ':'], "_");
+    store_dir().join(format!("{}.json", safe_id))
+}
+
+/// 将软中断入队（借鉴 jcode `queue_soft_interrupt`）
+///
+/// # 参数
+/// - `session_id`: 会话 ID
+/// - `content`: 消息内容
+/// - `urgent`: 是否紧急（紧急中断跳过剩余待执行工具）
+/// - `source`: 来源
+pub fn queue_soft_interrupt(
+    session_id: &str,
+    content: String,
+    urgent: bool,
+    source: SoftInterruptSource,
+) {
+    let interrupt = SoftInterrupt {
+        content,
+        urgent,
+        source,
+        enqueued_at: Utc::now(),
+    };
+
+    let mut q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    q.entry(session_id.to_string())
+        .or_insert_with(Vec::new)
+        .push(interrupt);
+
+    debug!(
+        "SoftInterrupt 入队: session={}, urgent={}",
+        session_id, urgent
+    );
+
+    // 持久化（best-effort）
+    drop(q);
+    let _ = persist_soft_interrupts(session_id);
+}
+
+/// 在工具执行后取出待注入的软中断（借鉴 jcode `take_post_tool_soft_interrupt`）
+///
+/// 如果有紧急中断，返回所有待注入的软中断（紧急中断会导致跳过剩余工具）。
+/// 如果只有非紧急中断，也返回它们（在工具执行后的安全点注入）。
+///
+/// # 返回
+/// 待注入的软中断列表（按入队顺序），如果没有则返回空 Vec
+pub fn take_post_tool_soft_interrupt(session_id: &str) -> Vec<SoftInterrupt> {
+    let mut q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    let interrupts = match q.get_mut(session_id) {
+        Some(v) if !v.is_empty() => std::mem::take(v),
+        _ => return Vec::new(),
+    };
+    drop(q);
+
+    debug!(
+        "SoftInterrupt 取出 {} 条待注入 (session={})",
+        interrupts.len(),
+        session_id
+    );
+
+    // 持久化（队列已清空）
+    let _ = persist_soft_interrupts(session_id);
+
+    interrupts
+}
+
+/// 检查是否有紧急中断待处理（借鉴 jcode `has_urgent_interrupt`）
+///
+/// 用于 agent 主循环在执行工具前检查：如果有紧急中断，
+/// 跳过剩余工具执行，立即进入注入流程。
+pub fn has_urgent_interrupt(session_id: &str) -> bool {
+    let q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    q.get(session_id)
+        .map(|v| v.iter().any(|i| i.urgent))
+        .unwrap_or(false)
+}
+
+/// 获取待注入的软中断数量（不取出）
+pub fn pending_count(session_id: &str) -> usize {
+    let q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    q.get(session_id).map(|v| v.len()).unwrap_or(0)
+}
+
+/// 清除指定 session 的所有软中断
+pub fn clear_session(session_id: &str) {
+    let mut q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    q.remove(session_id);
+    drop(q);
+
+    // 删除持久化文件
+    let path = store_path(session_id);
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// 持久化软中断到磁盘（借鉴 jcode `persist_soft_interrupt_snapshot`）
+///
+/// 将当前队列快照写入 `~/.cncoder/soft-interrupts/{session_id}.json`。
+/// 崩溃恢复后可通过 `restore_persisted_soft_interrupts` 还原。
+fn persist_soft_interrupts(session_id: &str) -> std::io::Result<()> {
+    let q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    let interrupts = q.get(session_id).cloned().unwrap_or_default();
+    drop(q);
+
+    let dir = store_dir();
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir)?;
+    }
+
+    let path = store_path(session_id);
+    let json = serde_json::to_string_pretty(&interrupts)?;
+    std::fs::write(&path, json)?;
+
+    debug!(
+        "SoftInterrupt 持久化: session={}, count={}",
+        session_id,
+        interrupts.len()
+    );
+
+    Ok(())
+}
+
+/// 从磁盘恢复持久化的软中断（借鉴 jcode `restore_persisted_soft_interrupts`）
+///
+/// 会话恢复时调用，将磁盘上的软中断加载回内存队列。
+///
+/// # 返回
+/// 恢复的软中断数量
+pub fn restore_persisted_soft_interrupts(session_id: &str) -> usize {
+    let path = store_path(session_id);
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(_) => return 0,
+    };
+
+    let interrupts: Vec<SoftInterrupt> = match serde_json::from_str(&content) {
+        Ok(v) => v,
+        Err(e) => {
+            debug!(
+                "SoftInterrupt 恢复失败（JSON 解析错误）: session={}, error={}",
+                session_id, e
+            );
+            return 0;
+        }
+    };
+
+    let count = interrupts.len();
+    if count == 0 {
+        return 0;
+    }
+
+    let mut q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    q.insert(session_id.to_string(), interrupts);
+    drop(q);
+
+    debug!(
+        "SoftInterrupt 恢复: session={}, count={}",
+        session_id, count
+    );
+
+    count
+}
+
+/// 将软中断转换为系统消息文本（借鉴 jcode `inject_soft_interrupts`）
+///
+/// 将多条软中断合并为一条系统消息，注入到对话历史中。
+/// 格式：
+/// ```text
+/// [用户补充信息]
+/// 1. (紧急) <content1>
+/// 2. <content2>
+/// ```
+pub fn format_injected_message(interrupts: &[SoftInterrupt]) -> Option<String> {
+    if interrupts.is_empty() {
+        return None;
+    }
+
+    let mut output = String::new();
+    output.push_str("[用户补充信息]\n");
+
+    for (idx, interrupt) in interrupts.iter().enumerate() {
+        let prefix = if interrupt.urgent { "(紧急) " } else { "" };
+        output.push_str(&format!(
+            "{}. {}{}\n",
+            idx + 1,
+            prefix,
+            interrupt.content
+        ));
+    }
+
+    Some(output)
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_queue_and_take() {
+        clear_session("test_queue_and_take");
+
+        queue_soft_interrupt(
+            "test_queue_and_take",
+            "请改用 TypeScript".to_string(),
+            false,
+            SoftInterruptSource::UserMessage,
+        );
+        queue_soft_interrupt(
+            "test_queue_and_take",
+            "记得加注释".to_string(),
+            false,
+            SoftInterruptSource::UserMessage,
+        );
+
+        assert_eq!(pending_count("test_queue_and_take"), 2);
+
+        let taken = take_post_tool_soft_interrupt("test_queue_and_take");
+        assert_eq!(taken.len(), 2);
+        assert_eq!(taken[0].content, "请改用 TypeScript");
+        assert_eq!(taken[1].content, "记得加注释");
+
+        // 取出后队列应清空
+        assert_eq!(pending_count("test_queue_and_take"), 0);
+    }
+
+    #[test]
+    fn test_urgent_interrupt() {
+        clear_session("test_urgent");
+
+        queue_soft_interrupt(
+            "test_urgent",
+            "停一下，方向不对".to_string(),
+            true,
+            SoftInterruptSource::UserMessage,
+        );
+
+        assert!(has_urgent_interrupt("test_urgent"));
+    }
+
+    #[test]
+    fn test_no_urgent_interrupt() {
+        clear_session("test_no_urgent");
+
+        queue_soft_interrupt(
+            "test_no_urgent",
+            "补充一下".to_string(),
+            false,
+            SoftInterruptSource::UserMessage,
+        );
+
+        assert!(!has_urgent_interrupt("test_no_urgent"));
+    }
+
+    #[test]
+    fn test_mixed_urgent_and_normal() {
+        clear_session("test_mixed");
+
+        queue_soft_interrupt(
+            "test_mixed",
+            "normal message".to_string(),
+            false,
+            SoftInterruptSource::UserMessage,
+        );
+        queue_soft_interrupt(
+            "test_mixed",
+            "URGENT: stop".to_string(),
+            true,
+            SoftInterruptSource::SystemNotification,
+        );
+
+        assert!(has_urgent_interrupt("test_mixed"));
+        assert_eq!(pending_count("test_mixed"), 2);
+    }
+
+    #[test]
+    fn test_clear_session() {
+        queue_soft_interrupt(
+            "test_clear",
+            "msg".to_string(),
+            false,
+            SoftInterruptSource::UserMessage,
+        );
+        assert_eq!(pending_count("test_clear"), 1);
+
+        clear_session("test_clear");
+        assert_eq!(pending_count("test_clear"), 0);
+    }
+
+    #[test]
+    fn test_take_empty_returns_empty() {
+        clear_session("test_take_empty");
+        let taken = take_post_tool_soft_interrupt("test_take_empty");
+        assert!(taken.is_empty());
+    }
+
+    #[test]
+    fn test_format_injected_message_empty() {
+        let result = format_injected_message(&[]);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_format_injected_message_normal() {
+        let interrupts = vec![
+            SoftInterrupt {
+                content: "改用 Python".to_string(),
+                urgent: false,
+                source: SoftInterruptSource::UserMessage,
+                enqueued_at: Utc::now(),
+            },
+            SoftInterrupt {
+                content: "加错误处理".to_string(),
+                urgent: false,
+                source: SoftInterruptSource::UserMessage,
+                enqueued_at: Utc::now(),
+            },
+        ];
+
+        let result = format_injected_message(&interrupts).unwrap();
+        assert!(result.contains("[用户补充信息]"));
+        assert!(result.contains("1. 改用 Python"));
+        assert!(result.contains("2. 加错误处理"));
+    }
+
+    #[test]
+    fn test_format_injected_message_urgent() {
+        let interrupts = vec![SoftInterrupt {
+            content: "立即停止".to_string(),
+            urgent: true,
+            source: SoftInterruptSource::UserMessage,
+            enqueued_at: Utc::now(),
+        }];
+
+        let result = format_injected_message(&interrupts).unwrap();
+        assert!(result.contains("(紧急)"));
+        assert!(result.contains("立即停止"));
+    }
+
+    #[test]
+    fn test_persist_and_restore() {
+        clear_session("test_persist_restore");
+
+        queue_soft_interrupt(
+            "test_persist_restore",
+            "persistent message".to_string(),
+            true,
+            SoftInterruptSource::UserMessage,
+        );
+
+        // 持久化（queue_soft_interrupt 内部已调用）
+        let _ = persist_soft_interrupts("test_persist_restore");
+
+        // 清除内存队列
+        {
+            let mut q = queue().lock().unwrap();
+            q.remove("test_persist_restore");
+        }
+
+        assert_eq!(pending_count("test_persist_restore"), 0);
+
+        // 从磁盘恢复
+        let restored = restore_persisted_soft_interrupts("test_persist_restore");
+        assert_eq!(restored, 1);
+        assert_eq!(pending_count("test_persist_restore"), 1);
+
+        // 验证恢复的内容
+        let taken = take_post_tool_soft_interrupt("test_persist_restore");
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].content, "persistent message");
+        assert!(taken[0].urgent);
+
+        // 清理
+        clear_session("test_persist_restore");
+    }
+
+    #[test]
+    fn test_restore_nonexistent() {
+        let restored = restore_persisted_soft_interrupts("nonexistent_session_99999");
+        assert_eq!(restored, 0);
+    }
+
+    #[test]
+    fn test_multiple_sessions_isolated() {
+        clear_session("test_multi_a");
+        clear_session("test_multi_b");
+
+        queue_soft_interrupt(
+            "test_multi_a",
+            "msg A".to_string(),
+            false,
+            SoftInterruptSource::UserMessage,
+        );
+        queue_soft_interrupt(
+            "test_multi_b",
+            "msg B".to_string(),
+            true,
+            SoftInterruptSource::UserMessage,
+        );
+
+        assert!(!has_urgent_interrupt("test_multi_a"));
+        assert!(has_urgent_interrupt("test_multi_b"));
+
+        // 取出 A 不影响 B
+        let taken_a = take_post_tool_soft_interrupt("test_multi_a");
+        assert_eq!(taken_a.len(), 1);
+        assert_eq!(pending_count("test_multi_b"), 1);
+
+        clear_session("test_multi_a");
+        clear_session("test_multi_b");
+    }
+}

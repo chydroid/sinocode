@@ -18,6 +18,7 @@ pub mod error;
 pub mod failover;
 pub mod network_retry;
 pub mod provider;
+pub mod provider_activity;
 pub mod router;
 pub mod types;
 

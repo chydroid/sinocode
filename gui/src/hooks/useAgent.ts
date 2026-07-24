@@ -241,6 +241,10 @@ export function useAgent() {
             }
             push(streamEvent, true);
             break;
+          case "stream_keepalive":
+            // 借鉴 jcode StreamKeepalive：应用层心跳，无需显示，仅保持连接活跃
+            // 静默忽略，不 push 到事件列表
+            break;
           case "error":
             isRunningRef.current = false;
             setIsRunning(false);
