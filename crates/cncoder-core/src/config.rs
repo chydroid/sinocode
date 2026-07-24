@@ -430,6 +430,9 @@ impl CnCoderConfig {
     /// 保存配置到指定文件路径
     ///
     /// 自动创建不存在的配置目录。
+    ///
+    /// 借鉴 jcode `config_file::invalidate_cache`：保存后记录缓存失效，
+    /// 因为配置变更会改变 system prompt 前缀，导致 provider 的 prompt cache 失效。
     pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
         // 确保目录存在
         if let Some(parent) = path.parent() {
@@ -456,7 +459,44 @@ impl CnCoderConfig {
             })?;
 
         info!("配置已保存到: {:?}", path);
+
+        // 借鉴 jcode `config_file::invalidate_cache`：记录配置变更导致的缓存失效
+        // 配置变更会改变 system prompt（如 default_model、工具列表等），
+        // 使 provider 的 prompt cache 命中失效
+        crate::prompt_cache::record_cache_invalidation(
+            "config_save",
+            &format!("配置已保存到 {:?}，system prompt 前缀可能已变更", path),
+        );
+
         Ok(())
+    }
+
+    /// 局部更新配置（load → patch → save 模式，借鉴 jcode `set_default_model`）
+    ///
+    /// 避免 caller 直接修改 Config 再整体保存时 clobber 其他字段。
+    /// 调用方传入一个闭包对 config 进行局部修改，然后自动保存。
+    ///
+    /// # 示例
+    /// ```ignore
+    /// config.patch_save(|c| {
+    ///     c.general.default_model = "new-model".to_string();
+    /// })?;
+    /// ```
+    pub fn patch_save<F>(&mut self, patch: F) -> Result<(), ConfigError>
+    where
+        F: FnOnce(&mut Self),
+    {
+        patch(self);
+        self.save()
+    }
+
+    /// 设置默认模型并保存（借鉴 jcode `set_default_model`）
+    ///
+    /// 使用 patch_save 避免覆盖其他字段。
+    pub fn set_default_model(&mut self, model: String) -> Result<(), ConfigError> {
+        self.patch_save(|c| {
+            c.general.default_model = model;
+        })
     }
 
     /// 获取指定提供商的 API Key（安全解析）
@@ -614,6 +654,8 @@ compaction_threshold = 150000
 plan_mode = false
 # 自动审批低风险工具
 auto_approve_low_risk = true
+# 流式推理 idle 超时（秒，两个 chunk 之间最大间隔，0=禁用）
+stream_idle_timeout_secs = 60
 
 [sandbox]
 # 是否启用网络访问

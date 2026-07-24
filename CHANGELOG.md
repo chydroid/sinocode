@@ -4,6 +4,65 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.97] - 2026-07-24
+
+### 借鉴 jcode 改进：权限审批流程与消息级 Rewind
+
+继续借鉴 jcode 的优秀设计，实施权限审计日志集成、Action 分级验证和消息级 Rewind 功能。
+
+#### 改进#1: ActionLog 权限审计日志集成 [High]
+
+**借鉴**：jcode `safety::SafetySystem` 的 `ActionLog.tier` 字段和审批流程关联设计。
+
+**实现**：
+- 为 `AuditEntry` 添加 `action_tier: Option<ActionTier>` 和 `permission_request_id: Option<String>` 字段，记录动作分级和关联审批请求 ID
+- 新增 `AuditLogger::create_entry_with_tier` 方法，支持填充新字段（原 `create_entry` 保持向后兼容）
+- 重写 `SandboxGuard::guard_operation` 集成完整的审批流程：
+  1. 先进行硬性安全检查（危险命令、黑名单、路径越界等），拒绝直接终止
+  2. 硬性检查通过后调用 `classify_action` 推导 `ActionTier`
+  3. `AutoAllowed`：自动放行，审计 tier=AutoAllowed
+  4. `RequiresPermission` 且已注入 notifier：构造 `PermissionRequest` 请求用户审批，审计 tier=RequiresPermission 并关联 request_id
+  5. `RequiresPermission` 但未注入 notifier：回退到 `check_operation` 结果（保持向后兼容）
+- 为 `PermissionManager` 添加 `has_notifier()` 方法，用于判断是否走审批流程
+
+**测试**：新增 7 个单元测试覆盖 AutoAllowed 路径、硬性拒绝路径、notifier 注入后审批通过/拒绝/超时、未注入 notifier 回退、request_id 一致性验证。cncoder-sandbox 全部 60 个测试通过。
+
+#### 改进#2: Action 分级与 AutoAllowed 白名单验证 [Medium]
+
+**借鉴**：jcode `safety::ActionTier` 的两级分类设计（AutoAllowed / RequiresPermission，无 "always denied"）。
+
+**验证结果**：
+- 本项目已有 `ActionTier` 枚举和 `classify_action` 方法，基于 `RiskLevel` 和持久化规则推导
+- 与 jcode 的差异：jcode 基于工具名白名单（read/glob/grep 等 11 个只读工具），本项目基于 `RiskLevel`（Low → AutoAllowed）
+- 本项目在 `SandboxGuard::guard_operation` 中实际调用 `classify_action` 做拦截（比 jcode 更严格，jcode 的 `classify` 仅用于日志分组，不在生产路径自动调用）
+- GUI 和 server 均已调用 `guard_operation` 记录审计日志
+- 实现完整，无需额外修改
+
+#### 改进#3: 消息级 Rewind + Undo 快照 [Medium]
+
+**借鉴**：jcode Tier 1 Message Rewind（`rewind_to_message` / `undo_rewind` / `RewindUndoSnapshot`）。
+
+**实现**：新增 `crates/cncoder-core/src/message_rewind.rs` 模块，提供对话消息级别的回滚能力：
+- `MessageRewindSnapshot`：保存回滚前的完整消息列表，用于一步 undo
+- `compute_rewind_targets`：计算可回滚的消息索引列表（只对 user/assistant 消息编号，1-based）
+- `rewind_to_message`：执行消息级 Rewind，返回截断后的消息列表和结果
+- `list_rewind_points`：列出可回滚的消息点（用于 UI 显示）
+- **配对安全**：截断时若目标消息是带 `tool_calls` 的 assistant 消息，自动回退到前一条可回滚消息，避免留下未配对的 tool_calls（API 400 错误）
+- **一步 undo**：仅保留最近一次 rewind 前的快照（`Option` 包装）
+
+在 `Session` 中集成：
+- 新增 `rewind_undo_snapshot: Option<MessageRewindSnapshot>` 字段（纯内存，不序列化）
+- 新增 `rewind_to_message(index)` / `undo_rewind()` / `has_rewind_undo()` / `list_rewind_points()` / `rewind_target_count()` 方法
+- 修改 messages 后自动同步到 `AgentLoop` 和 `ContextManager`（通过 `set_messages`）
+
+**测试**：12 个单元测试覆盖目标过滤、基本回滚、首条消息回滚、索引越界、tool_calls 配对安全、首条带 tool_calls、回滚点列表、预览截断、空消息列表、快照构造、消息完整性验证。
+
+#### 测试统计
+
+- cncoder-sandbox: 60 passed（含 7 个新增）
+- cncoder-core message_rewind: 12 passed
+- 全项目 `cargo check --workspace` 编译通过
+
 ## [0.1.96] - 2026-07-24
 
 ### 借鉴 jcode 改进：工具系统与错误恢复增强

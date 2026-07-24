@@ -28,8 +28,9 @@ pub mod worktree;
 pub use error::ToolError;
 pub use executor::{ToolExecutor, fetch_url_for_context};
 pub use mcp::{
-    McpClient, McpHttpClient, McpServerConfig, McpTool, McpTransportConfig, PromptArgument,
-    PromptInfo, PromptMessage, PromptMessageContent, PromptResult, ResourceContent, ResourceInfo,
+    CachedMcpSchema, McpClient, McpHttpClient, McpSchemaCache, McpServerConfig, McpTool,
+    McpTransportConfig, PromptArgument, PromptInfo, PromptMessage, PromptMessageContent,
+    PromptResult, ResourceContent, ResourceInfo,
 };
 pub use mcp_server::{McpServer, McpServerRunConfig};
 pub use partition::{ToolPartition, infer_dependencies, partition_tool_names};

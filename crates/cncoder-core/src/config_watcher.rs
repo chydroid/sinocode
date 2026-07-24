@@ -225,6 +225,17 @@ impl ConfigWatcher {
                 last_config_toml = new_toml;
                 info!("配置已热重载: {:?}", reload_config_path);
 
+                // 借鉴 jcode `config_file::invalidate_cache`：配置热重载后记录缓存失效
+                // 热重载的配置变更（如 default_model、tools 列表）会改变 system prompt 前缀，
+                // 使 provider 的 prompt cache 命中失效。记录此事件便于诊断 cache miss。
+                crate::prompt_cache::record_cache_invalidation(
+                    "config_reload",
+                    &format!(
+                        "配置热重载: {:?}（system prompt 前缀可能已变更）",
+                        reload_config_path
+                    ),
+                );
+
                 // 广播新配置
                 if tx.send(new_config).is_err() {
                     // 所有订阅者已关闭，退出

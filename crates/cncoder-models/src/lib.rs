@@ -15,6 +15,7 @@
 
 pub mod effort;
 pub mod error;
+pub mod failover;
 pub mod network_retry;
 pub mod provider;
 pub mod router;
@@ -22,6 +23,9 @@ pub mod types;
 
 // 重新导出核心类型
 pub use error::ModelError;
+pub use failover::{
+    classify_failover_error_message, should_mark_provider_unavailable, FailoverDecision,
+};
 pub use provider::{
     create_provider, detect_ollama_capabilities, AnthropicProvider, DeepSeekProvider,
     GroqProvider, ModelProvider, OllamaCapabilities, OllamaModelInfo, OllamaProvider,

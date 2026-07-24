@@ -886,8 +886,16 @@ impl SubagentManager {
         let system_prompt = self.build_system_prompt(config);
 
         // 创建独立的对话历史
+        // 借鉴 jcode `append_fork_notice`：子代理是 fork 而非原创会话，
+        // 插入系统提醒告知 agent 这是子任务，避免重复父会话已完成的工作。
         let mut messages: Vec<ChatMessage> = vec![
             ChatMessage::system(&system_prompt),
+            ChatMessage::system(
+                "你是被父会话调度的子代理（subagent），而非独立的新会话。\
+                 父会话已经完成了部分工作并将任务委派给你。\
+                 请专注于完成分配给你的具体任务，不要重复父会话已完成的步骤。\
+                 完成后简要返回结果，由父会话决定后续操作。"
+            ),
             ChatMessage::user(task),
         ];
 

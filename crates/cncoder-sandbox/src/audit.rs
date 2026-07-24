@@ -3,7 +3,7 @@
 // =============================================================================
 
 use crate::error::{SandboxError, SandboxResult};
-use crate::permission::{ApprovalResult, OperationType, RiskLevel};
+use crate::permission::{ActionTier, ApprovalResult, OperationType, RiskLevel};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -20,6 +20,16 @@ pub struct AuditEntry {
     pub risk_level: RiskLevel,
     pub result: ApprovalResult,
     pub details: Option<String>,
+    /// 动作分级（借鉴 jcode `safety::ActionTier`）
+    ///
+    /// 记录该操作是被自动放行（AutoAllowed）还是需要审批（RequiresPermission），
+    /// 便于审计分析权限策略的有效性。
+    /// 使用 `#[serde(default)]` 保持与旧日志文件的向后兼容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_tier: Option<ActionTier>,
+    /// 权限审批请求 ID（关联 PermissionRequest.id，便于追踪审批流程）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_request_id: Option<String>,
 }
 
 /// 审计日志查询过滤器
@@ -96,7 +106,9 @@ impl AuditLogger {
         self.recent_entries.push_back(entry);
     }
 
-    /// 创建一条审计日志
+    /// 创建一条审计日志（基础版本，不包含 action_tier 和 permission_request_id）
+    ///
+    /// 保留此方法以保持向后兼容；新代码应优先使用 `create_entry_with_tier`。
     pub fn create_entry(
         operation: OperationType,
         target: String,
@@ -112,6 +124,34 @@ impl AuditLogger {
             risk_level,
             result,
             details,
+            action_tier: None,
+            permission_request_id: None,
+        }
+    }
+
+    /// 创建一条审计日志（完整版本，包含 action_tier 和 permission_request_id）
+    ///
+    /// 借鉴 jcode 的审计日志设计：记录动作分级和审批请求 ID，
+    /// 便于后续审计分析权限策略的有效性，以及追踪完整审批流程。
+    pub fn create_entry_with_tier(
+        operation: OperationType,
+        target: String,
+        risk_level: RiskLevel,
+        result: ApprovalResult,
+        details: Option<String>,
+        action_tier: Option<ActionTier>,
+        permission_request_id: Option<String>,
+    ) -> AuditEntry {
+        AuditEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now(),
+            operation,
+            target,
+            risk_level,
+            result,
+            details,
+            action_tier,
+            permission_request_id,
         }
     }
 
@@ -344,6 +384,8 @@ mod tests {
             risk_level,
             result,
             details: None,
+            action_tier: None,
+            permission_request_id: None,
         }
     }
 

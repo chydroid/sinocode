@@ -1508,6 +1508,8 @@ impl McpClient {
 
     /// 列出可用工具
     pub async fn list_tools(&mut self) -> ToolResult<Vec<McpTool>> {
+        // 借鉴 jcode `CONNECT_ON_CALL_TIMEOUT`：调用前确保连接存活
+        self.ensure_connected().await?;
         match &mut self.inner {
             McpClientInner::Stdio(client) => client.list_tools().await,
             McpClientInner::Http(client) => client.fetch_tools().await,
@@ -1520,9 +1522,65 @@ impl McpClient {
         name: &str,
         arguments: serde_json::Value,
     ) -> ToolResult<ToolExecutionResult> {
+        // 借鉴 jcode `CONNECT_ON_CALL_TIMEOUT`：调用前确保连接存活
+        self.ensure_connected().await?;
         match &mut self.inner {
             McpClientInner::Stdio(client) => client.call_tool(name, arguments).await,
             McpClientInner::Http(client) => client.call_tool(name, arguments).await,
+        }
+    }
+
+    /// 确保 MCP 服务器已连接（借鉴 jcode `connect-on-first-call`）
+    ///
+    /// 在 `call_tool` / `list_tools` 前调用。如果进程已死，尝试重连。
+    /// 重连带 30 秒超时边界，永不挂死。
+    ///
+    /// - 进程存活：直接返回 Ok
+    /// - 进程已死：尝试 `stop` + `start`（30 秒超时），失败则返回错误
+    /// - HTTP 客户端：总是返回 Ok（HTTP 是无状态连接）
+    async fn ensure_connected(&mut self) -> ToolResult<()> {
+        if self.is_alive() {
+            return Ok(());
+        }
+
+        // 进程已死，尝试重连
+        tracing::warn!(
+            "MCP 服务器 [{}] 连接已断开，尝试重连（30秒超时）",
+            self.server_name
+        );
+
+        // 先清理旧状态
+        if let Err(e) = self.stop().await {
+            tracing::debug!("清理旧 MCP 会话失败（可忽略）: {}", e);
+        }
+
+        // 带超时的重连
+        const RECONNECT_TIMEOUT_SECS: u64 = 30;
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(RECONNECT_TIMEOUT_SECS),
+            self.start(),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                tracing::info!("MCP 服务器 [{}] 重连成功", self.server_name);
+                self.healthy = true;
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                self.healthy = false;
+                Err(crate::error::ToolError::Internal(format!(
+                    "MCP 服务器 '{}' 重连失败: {}",
+                    self.server_name, e
+                )))
+            }
+            Err(_) => {
+                self.healthy = false;
+                Err(crate::error::ToolError::Internal(format!(
+                    "MCP 服务器 '{}' 重连超时（{}秒）",
+                    self.server_name, RECONNECT_TIMEOUT_SECS
+                )))
+            }
         }
     }
 
@@ -1780,12 +1838,277 @@ fn extract_tool_result_text(result: &serde_json::Value) -> String {
 }
 
 // =============================================================================
+// MCP Schema 磁盘缓存（借鉴 jcode `mcp_schema_cache`）
+// =============================================================================
+// 缓存 MCP 工具定义到磁盘，加速启动并避免 prompt cache miss。
+// 当 MCP 服务器不可用或超时时，回退到磁盘缓存。
+// 缓存有效期：MCP_SCHEMA_CACHE_MAX_AGE_HOURS = 24 小时
+// =============================================================================
+
+/// MCP schema 缓存的最大年龄（小时）
+const MCP_SCHEMA_CACHE_MAX_AGE_HOURS: i64 = 24;
+
+/// 单个 MCP 服务器的缓存 schema
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedMcpSchema {
+    /// 工具列表
+    pub tools: Vec<McpTool>,
+    /// 缓存时间（RFC3339）
+    pub cached_at: String,
+}
+
+/// MCP schema 磁盘缓存
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpSchemaCache {
+    /// 缓存格式版本
+    pub version: u32,
+    /// 所有服务器的缓存 schema（key = server_name）
+    pub schemas: HashMap<String, CachedMcpSchema>,
+}
+
+impl Default for McpSchemaCache {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            schemas: HashMap::new(),
+        }
+    }
+}
+
+impl McpSchemaCache {
+    /// 获取缓存文件路径
+    ///
+    /// 默认路径：`~/.cncoder/mcp-schema-cache.json`
+    /// 可通过 `CNCODER_HOME` 环境变量覆盖根目录。
+    fn cache_path() -> Option<std::path::PathBuf> {
+        if let Ok(custom_home) = std::env::var("CNCODER_HOME") {
+            if !custom_home.is_empty() {
+                return Some(std::path::PathBuf::from(custom_home).join("mcp-schema-cache.json"));
+            }
+        }
+        let home = dirs::home_dir()?;
+        Some(home.join(".cncoder").join("mcp-schema-cache.json"))
+    }
+
+    /// 从磁盘加载缓存
+    ///
+    /// 若文件不存在、解析失败则返回空缓存。
+    pub fn load() -> Self {
+        let path = match Self::cache_path() {
+            Some(p) => p,
+            None => return Self::default(),
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                match serde_json::from_str::<Self>(&content) {
+                    Ok(cache) => cache,
+                    Err(e) => {
+                        tracing::warn!("解析 MCP schema 缓存失败（使用空缓存）: {}", e);
+                        Self::default()
+                    }
+                }
+            }
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// 保存缓存到磁盘（原子写入）
+    pub fn save(&self) {
+        let path = match Self::cache_path() {
+            Some(p) => p,
+            None => return,
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.exists() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    tracing::debug!("创建 MCP schema 缓存目录失败: {}", e);
+                    return;
+                }
+            }
+        }
+        match serde_json::to_string_pretty(self) {
+            Ok(content) => {
+                let tmp_path = path.with_extension("json.tmp");
+                if std::fs::write(&tmp_path, &content).is_err() {
+                    return;
+                }
+                if std::fs::rename(&tmp_path, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return;
+                }
+                tracing::debug!("MCP schema 缓存已保存: {:?}", path);
+            }
+            Err(e) => {
+                tracing::warn!("序列化 MCP schema 缓存失败: {}", e);
+            }
+        }
+    }
+
+    /// 获取指定服务器的缓存工具列表（若未过期）
+    ///
+    /// 返回 `Some(Vec<McpTool>)` 表示缓存有效，`None` 表示无缓存或已过期。
+    pub fn get(&self, server_name: &str) -> Option<Vec<McpTool>> {
+        let cached = self.schemas.get(server_name)?;
+        // 检查缓存年龄
+        if let Ok(cached_at) = chrono::DateTime::parse_from_rfc3339(&cached.cached_at) {
+            let age = chrono::Utc::now()
+                .signed_duration_since(cached_at.with_timezone(&chrono::Utc));
+            if age.num_hours() > MCP_SCHEMA_CACHE_MAX_AGE_HOURS {
+                tracing::debug!(
+                    "MCP schema 缓存已过期（server={}, {}h > {}h）",
+                    server_name,
+                    age.num_hours(),
+                    MCP_SCHEMA_CACHE_MAX_AGE_HOURS
+                );
+                return None;
+            }
+        }
+        Some(cached.tools.clone())
+    }
+
+    /// 更新指定服务器的缓存
+    pub fn set(&mut self, server_name: &str, tools: Vec<McpTool>) {
+        self.schemas.insert(
+            server_name.to_string(),
+            CachedMcpSchema {
+                tools,
+                cached_at: chrono::Utc::now().to_rfc3339(),
+            },
+        );
+    }
+
+    /// 移除指定服务器的缓存
+    pub fn remove(&mut self, server_name: &str) {
+        self.schemas.remove(server_name);
+    }
+
+    /// 清空所有缓存
+    pub fn clear(&mut self) {
+        self.schemas.clear();
+    }
+}
+
+// =============================================================================
 // 单元测试
 // =============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mcp_schema_cache_set_get() {
+        let mut cache = McpSchemaCache::default();
+        let tools = vec![
+            McpTool {
+                name: "tool1".to_string(),
+                description: "测试工具1".to_string(),
+                input_schema: serde_json::json!({"type": "object"}),
+            },
+            McpTool {
+                name: "tool2".to_string(),
+                description: "测试工具2".to_string(),
+                input_schema: serde_json::json!({"type": "object"}),
+            },
+        ];
+        cache.set("test-server", tools.clone());
+
+        let retrieved = cache.get("test-server");
+        assert!(retrieved.is_some(), "应能获取刚设置的缓存");
+        let retrieved = retrieved.unwrap();
+        assert_eq!(retrieved.len(), 2);
+        assert_eq!(retrieved[0].name, "tool1");
+        assert_eq!(retrieved[1].name, "tool2");
+    }
+
+    #[test]
+    fn test_mcp_schema_cache_miss() {
+        let cache = McpSchemaCache::default();
+        assert!(cache.get("nonexistent").is_none(), "不存在的缓存应返回 None");
+    }
+
+    #[test]
+    fn test_mcp_schema_cache_remove() {
+        let mut cache = McpSchemaCache::default();
+        cache.set("server1", vec![]);
+        assert!(cache.get("server1").is_some());
+
+        cache.remove("server1");
+        assert!(cache.get("server1").is_none(), "移除后应返回 None");
+    }
+
+    #[test]
+    fn test_mcp_schema_cache_clear() {
+        let mut cache = McpSchemaCache::default();
+        cache.set("server1", vec![]);
+        cache.set("server2", vec![]);
+        assert_eq!(cache.schemas.len(), 2);
+
+        cache.clear();
+        assert!(cache.schemas.is_empty(), "清空后应无缓存");
+    }
+
+    #[test]
+    fn test_mcp_schema_cache_serialization() {
+        let mut cache = McpSchemaCache::default();
+        cache.set("server1", vec![
+            McpTool {
+                name: "tool1".to_string(),
+                description: "desc".to_string(),
+                input_schema: serde_json::json!({}),
+            },
+        ]);
+
+        let json = serde_json::to_string(&cache).unwrap();
+        let deserialized: McpSchemaCache = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.version, 1);
+        assert_eq!(deserialized.schemas.len(), 1);
+        assert!(deserialized.get("server1").is_some());
+    }
+
+    #[test]
+    fn test_mcp_schema_cache_expired() {
+        let mut cache = McpSchemaCache::default();
+        // 手动构造过期缓存（25小时前）
+        let expired_time = chrono::Utc::now() - chrono::Duration::hours(25);
+        cache.schemas.insert(
+            "expired-server".to_string(),
+            CachedMcpSchema {
+                tools: vec![],
+                cached_at: expired_time.to_rfc3339(),
+            },
+        );
+
+        // 过期缓存应返回 None
+        assert!(
+            cache.get("expired-server").is_none(),
+            "过期缓存应返回 None"
+        );
+    }
+
+    #[test]
+    fn test_mcp_schema_cache_not_expired() {
+        let mut cache = McpSchemaCache::default();
+        // 1小时前的缓存（未过期）
+        let recent_time = chrono::Utc::now() - chrono::Duration::hours(1);
+        cache.schemas.insert(
+            "recent-server".to_string(),
+            CachedMcpSchema {
+                tools: vec![
+                    McpTool {
+                        name: "tool1".to_string(),
+                        description: "desc".to_string(),
+                        input_schema: serde_json::json!({}),
+                    },
+                ],
+                cached_at: recent_time.to_rfc3339(),
+            },
+        );
+
+        let retrieved = cache.get("recent-server");
+        assert!(retrieved.is_some(), "未过期缓存应返回 Some");
+        assert_eq!(retrieved.unwrap().len(), 1);
+    }
 
     #[test]
     fn test_mcp_server_config_serialization() {

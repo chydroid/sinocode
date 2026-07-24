@@ -30,12 +30,14 @@ pub mod error;
 pub mod goal_evaluator;
 pub mod log_redact;
 pub mod max_mode;
+pub mod message_rewind;
 pub mod memory;
 pub mod outcomes;
 pub mod persistent_memory;
 pub mod pipeline;
 pub mod post_edit;
 pub mod prompt_cache;
+pub mod restart_snapshot;
 pub mod scaffold;
 pub mod scheduler;
 pub mod secrets_scan;
@@ -63,7 +65,16 @@ pub use clarify::{ClarityIssue, ClarityLevel, ClarityReport, IssueType, analyze_
 pub use compose_mode::{ComposePhase, ComposeTask, ComposeWorkflow, PhaseArtifact, Spec};
 pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig, ServerConfig};
 pub use config_watcher::ConfigWatcher;
-pub use context::{CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget, generate_init_instructions, load_project_instructions, load_project_instructions_with_cwd};
+pub use context::{
+    CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget,
+    CHARS_PER_TOKEN, COMPACTION_THRESHOLD_RATIO, CRITICAL_THRESHOLD_RATIO,
+    DEFAULT_TOKEN_BUDGET, EMERGENCY_TOOL_RESULT_MAX_CHARS,
+    approx_tokens_from_chars, compaction_threshold_tokens, content_char_boundary,
+    critical_threshold_tokens, emergency_truncate_tool_result, emergency_truncate_tool_results,
+    emergency_truncate_tool_results_default, generate_init_instructions,
+    load_project_instructions, load_project_instructions_with_cwd,
+    safe_compaction_cutoff, truncate_str_boundary,
+};
 pub use context_reference::{ContextReference, ExpandedReference, ReferenceType, expand_reference, expand_references_in_text, parse_references};
 pub use context_rebuilder::{BudgetAllocation, CheckpointDecision, ContextRebuildBudget, ContextRebuilder, RebuiltContext};
 pub use context_selector::{CandidateType, ContextCandidate, ContextSelector};
@@ -83,6 +94,14 @@ pub use pipeline::{
     software_development_pipeline, software_development_validators,
 };
 pub use prompt_cache::{CacheEntry, PromptCache};
+pub use message_rewind::{
+    MessageRewindSnapshot, RewindResult as MessageRewindResult,
+    compute_rewind_targets, list_rewind_points, rewind_target_count, rewind_to_message,
+};
+pub use restart_snapshot::{
+    clear_snapshot, get_restorable_session, load_snapshot, save_current_snapshot,
+    set_auto_restore_on_next_start, RestartSnapshot, RestartSnapshotSession,
+};
 pub use scaffold::{
     ScaffoldResult, TemplateFile, TemplateType, TemplateVars, create_scaffold, get_post_commands,
     get_template_files, list_templates,

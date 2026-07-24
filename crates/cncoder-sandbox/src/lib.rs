@@ -22,4 +22,7 @@ pub use guard::SandboxGuard;
 pub use os_sandbox::{
     execute_in_sandbox, NetworkPolicy, OsSandboxConfig, OsSandboxError, SandboxOutput,
 };
-pub use permission::{ApprovalResult, OperationRequest, OperationType, Permission, PermissionManager, RiskLevel};
+pub use permission::{
+    ActionTier, ApprovalResult, OperationRequest, OperationType, Permission, PermissionManager,
+    PermissionNotifier, PermissionRequest, PermissionResult, RiskLevel,
+};

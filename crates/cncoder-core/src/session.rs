@@ -218,6 +218,12 @@ pub struct Session {
     /// 当前快照索引（用于 undo/redo）
     snapshot_index: usize,
 
+    /// 消息级 Rewind 的 undo 快照（借鉴 jcode `RewindUndoSnapshot`）
+    ///
+    /// 纯内存状态，不参与序列化。仅保留最近一次 rewind 前的完整消息列表，
+    /// 用于一步 undo。rewind 后再次 rewind 会覆盖此快照（只支持一步 undo）。
+    rewind_undo_snapshot: Option<crate::message_rewind::MessageRewindSnapshot>,
+
     /// 父会话 ID（如果是分支会话，记录源会话 ID）
     parent_session_id: Option<SessionId>,
 }
@@ -258,6 +264,7 @@ impl Session {
             messages: Vec::new(),
             snapshots: Vec::new(),
             snapshot_index: 0,
+            rewind_undo_snapshot: None,
             parent_session_id: None,
         }
     }
@@ -448,6 +455,87 @@ impl Session {
         self.snapshots.len()
     }
 
+    // =========================================================================
+    // 消息级 Rewind（借鉴 jcode `rewind_to_message` / `undo_rewind`）
+    // =========================================================================
+
+    /// 获取可回滚的消息数量（user/assistant 消息数）
+    pub fn rewind_target_count(&self) -> usize {
+        crate::message_rewind::rewind_target_count(&self.messages)
+    }
+
+    /// 列出可回滚的消息点（用于 UI 显示回滚点列表）
+    ///
+    /// 返回 `(1-based 编号, 消息索引, 角色, 内容预览)` 列表。
+    pub fn list_rewind_points(&self) -> Vec<(usize, usize, String, String)> {
+        crate::message_rewind::list_rewind_points(&self.messages)
+    }
+
+    /// 是否有可撤销的消息级 rewind
+    pub fn has_rewind_undo(&self) -> bool {
+        self.rewind_undo_snapshot.is_some()
+    }
+
+    /// 执行消息级 Rewind（借鉴 jcode `rewind_to_message`）
+    ///
+    /// 将对话回滚到第 `message_index` 条可见消息（1-based，只对 user/assistant 编号）。
+    /// 回滚前的状态会保存到 `rewind_undo_snapshot`，可通过 `undo_rewind()` 恢复。
+    ///
+    /// # 配对安全
+    /// 如果目标消息是带 `tool_calls` 的 assistant 消息，自动回退到前一条
+    /// 可回滚消息，避免留下未配对的 tool_calls（API 400 错误）。
+    ///
+    /// # 参数
+    /// - `message_index`: 1-based 可见消息编号
+    ///
+    /// # 返回
+    /// - `Ok(RewindResult)`: 回滚成功，包含移除消息数等信息
+    /// - `Err(CoreError)`: 索引越界或其他错误
+    pub fn rewind_to_message(&mut self, message_index: usize) -> CoreResult<crate::message_rewind::RewindResult> {
+        let (truncated, result) = crate::message_rewind::rewind_to_message(&self.messages, message_index)
+            .map_err(CoreError::SessionError)?;
+
+        // 保存 undo 快照（回滚前的完整消息列表）
+        let visible_count = crate::message_rewind::rewind_target_count(&self.messages);
+        self.rewind_undo_snapshot = Some(crate::message_rewind::MessageRewindSnapshot {
+            messages: self.messages.clone(),
+            visible_message_count: visible_count,
+            created_at: chrono::Utc::now(),
+        });
+
+        // 应用截断后的消息列表
+        self.set_messages(truncated);
+
+        info!(
+            "消息级 Rewind: 回滚到第 {} 条消息，移除 {} 条消息。使用 undo_rewind() 可恢复。",
+            result.actual_target, result.removed_count
+        );
+
+        Ok(result)
+    }
+
+    /// 撤销最近一次消息级 Rewind（借鉴 jcode `undo_rewind`）
+    ///
+    /// 恢复到 rewind 前的消息列表。仅支持一步 undo（再次调用返回错误）。
+    ///
+    /// # 返回
+    /// - `Ok(restored_count)`: 恢复的消息数
+    /// - `Err(CoreError)`: 没有 rewind 可撤销
+    pub fn undo_rewind(&mut self) -> CoreResult<usize> {
+        let snapshot = self.rewind_undo_snapshot.take().ok_or_else(|| {
+            CoreError::SessionError("没有可撤销的消息级 rewind".to_string())
+        })?;
+
+        let current_count = crate::message_rewind::rewind_target_count(&self.messages);
+        let restored = snapshot.visible_message_count.saturating_sub(current_count);
+
+        // 恢复消息列表
+        self.set_messages(snapshot.messages);
+
+        info!("消息级 Rewind undo: 恢复了 {} 条消息", restored);
+        Ok(restored)
+    }
+
     /// 创建会话分支
     ///
     /// 从当前会话状态创建一个新的分支，保留原会话不变。
@@ -498,6 +586,7 @@ impl Session {
             messages: self.messages.clone(),
             snapshots: Vec::new(),
             snapshot_index: 0,
+            rewind_undo_snapshot: None,
             parent_session_id: Some(self.id),
         })
     }
@@ -578,6 +667,7 @@ impl Session {
             messages: data.messages,
             snapshots: data.snapshots,
             snapshot_index,
+            rewind_undo_snapshot: None,
             parent_session_id: data.parent_session_id
                 .as_deref()
                 .and_then(|s| uuid::Uuid::parse_str(s).ok())

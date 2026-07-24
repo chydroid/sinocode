@@ -6,7 +6,10 @@
 use crate::audit::{AuditEntry, AuditFilter, AuditLogger};
 use crate::config::SandboxConfig;
 use crate::error::{SandboxError, SandboxResult};
-use crate::permission::{ApprovalResult, OperationRequest, PermissionManager};
+use crate::permission::{
+    ActionTier, ApprovalResult, OperationRequest, PermissionManager, PermissionRequest,
+    PermissionResult,
+};
 
 /// 沙箱守卫
 /// 统一的安全检查入口，整合权限管理和审计日志
@@ -49,52 +52,128 @@ impl SandboxGuard {
 
     /// 检查并记录操作
     /// 如果操作被拒绝，记录审计日志并返回错误
+    ///
+    /// 借鉴 jcode 的审批流程设计，整合 ActionTier 分级和 PermissionRequest 通知：
+    /// 1. 先进行硬性安全检查（危险命令、黑名单、路径越界等），任何拒绝直接终止
+    /// 2. 硬性检查通过后，调用 `classify_action` 推导 ActionTier：
+    ///    - `AutoAllowed`：白名单内或低风险自动放行，记录审计 tier=AutoAllowed
+    ///    - `RequiresPermission` 且已注入 notifier：构造 PermissionRequest 请求用户审批，
+    ///      审计 tier=RequiresPermission 并关联 permission_request_id
+    ///    - `RequiresPermission` 但未注入 notifier：回退到 check_operation 的结果
+    ///      （保持向后兼容，避免未集成审批 UI 的调用方行为回退）
+    /// 3. 所有路径均记录审计日志，便于后续审计分析
     pub async fn guard_operation(&mut self, request: OperationRequest) -> SandboxResult<()> {
-        // 1. 先进行权限检查
+        // 1. 先进行硬性安全检查（危险命令、黑名单、路径越界等）
         let check_result = self.permission_manager.check_operation(&request);
 
-        // 2. 如果权限检查通过且可以自动审批，标记为自动审批
-        let result = if check_result.is_allowed() && self.permission_manager.auto_approve_low_risk(&request) {
-            ApprovalResult::AutoApproved
-        } else {
-            check_result
-        };
+        // 2. 硬性检查拒绝：直接拒绝并记录审计（无审批请求 ID）
+        if !check_result.is_allowed() {
+            let details = match &check_result {
+                ApprovalResult::Denied { reason } => Some(reason.clone()),
+                _ => None,
+            };
+            // 硬性拒绝的操作风险较高，归类为 RequiresPermission（但未走审批流程）
+            let entry = AuditLogger::create_entry_with_tier(
+                request.operation.clone(),
+                request.target.clone(),
+                request.risk_level.clone(),
+                check_result.clone(),
+                details,
+                Some(ActionTier::RequiresPermission),
+                None,
+            );
+            self.audit_logger.log(entry).await;
 
-        // 3. 创建审计日志条目
-        let details = if !result.is_allowed() {
-            if let ApprovalResult::Denied { ref reason } = result {
-                Some(reason.clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let entry = AuditEntry {
-            id: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            operation: request.operation.clone(),
-            target: request.target.clone(),
-            risk_level: request.risk_level.clone(),
-            result: result.clone(),
-            details,
-        };
-
-        // 4. 记录审计日志
-        self.audit_logger.log(entry).await;
-
-        // 5. 返回结果
-        if result.is_allowed() {
-            Ok(())
-        } else {
-            match result {
+            return match check_result {
                 ApprovalResult::Denied { reason } => {
                     Err(SandboxError::PermissionDenied(reason))
                 }
-                _ => {
-                    Err(SandboxError::PermissionDenied("操作被拒绝".to_string()))
+                _ => Err(SandboxError::PermissionDenied("操作被拒绝".to_string())),
+            };
+        }
+
+        // 3. 硬性检查通过，调用 classify_action 推导 ActionTier
+        let tier = self.permission_manager.classify_action(&request);
+
+        // 4. 根据 ActionTier 和 notifier 是否注入决定审批流程
+        let (final_result, permission_request_id) = match tier {
+            ActionTier::AutoAllowed => {
+                // 自动放行：低风险或持久化规则已批准
+                (ApprovalResult::AutoApproved, None)
+            }
+            ActionTier::RequiresPermission => {
+                // 检查是否注入了 notifier
+                // 未注入时回退到 check_operation 的结果，保持向后兼容
+                if !self.permission_manager.has_notifier() {
+                    // 回退：使用 check_operation 的结果（已通过硬性检查）
+                    // 若 auto_approve_low_risk 也匹配，标记为 AutoApproved
+                    let result = if self.permission_manager.auto_approve_low_risk(&request) {
+                        ApprovalResult::AutoApproved
+                    } else {
+                        check_result.clone()
+                    };
+                    (result, None)
+                } else {
+                    // 已注入 notifier：构造 PermissionRequest 并通过 notifier 请求用户审批
+                    let action_desc = format!("{:?}: {}", request.operation, request.target);
+                    let perm_request = PermissionRequest::new(
+                        action_desc,
+                        request.risk_level.clone(),
+                        request.target.clone(),
+                    );
+                    let request_id = perm_request.id.clone();
+
+                    let perm_result = self
+                        .permission_manager
+                        .request_permission(perm_request)
+                        .await;
+
+                    // 将 PermissionResult 转换为 ApprovalResult
+                    let approval = match perm_result {
+                        PermissionResult::Approved { message } => {
+                            let _ = message; // 审批消息仅用于回显，不影响审计记录
+                            ApprovalResult::Approved
+                        }
+                        PermissionResult::Denied { reason } => {
+                            ApprovalResult::Denied { reason }
+                        }
+                        PermissionResult::Timeout => ApprovalResult::Denied {
+                            reason: "审批超时，用户未响应".to_string(),
+                        },
+                    };
+                    (approval, Some(request_id))
                 }
+            }
+        };
+
+        // 5. 创建审计日志条目（包含 action_tier 和 permission_request_id）
+        let details = match &final_result {
+            ApprovalResult::Denied { reason } => Some(reason.clone()),
+            _ => None,
+        };
+
+        let entry = AuditLogger::create_entry_with_tier(
+            request.operation.clone(),
+            request.target.clone(),
+            request.risk_level.clone(),
+            final_result.clone(),
+            details,
+            Some(tier.clone()),
+            permission_request_id,
+        );
+
+        // 6. 记录审计日志
+        self.audit_logger.log(entry).await;
+
+        // 7. 返回结果
+        if final_result.is_allowed() {
+            Ok(())
+        } else {
+            match final_result {
+                ApprovalResult::Denied { reason } => {
+                    Err(SandboxError::PermissionDenied(reason))
+                }
+                _ => Err(SandboxError::PermissionDenied("操作被拒绝".to_string())),
             }
         }
     }
@@ -269,5 +348,206 @@ mod tests {
         );
         // 非严格模式下低风险操作应该被自动审批
         assert!(guard.guard_operation(request).await.is_ok());
+    }
+
+    // =========================================================================
+    // 新增测试：覆盖 ActionTier 分级和 PermissionRequest 审批流程审计
+    // =========================================================================
+
+    /// 构造一个始终返回指定 PermissionResult 的通知器
+    fn make_notifier(
+        result: PermissionResult,
+    ) -> crate::permission::PermissionNotifier {
+        Box::new(move |_req| {
+            let result = result.clone();
+            Box::pin(async move { result })
+        })
+    }
+
+    /// 验证 AutoAllowed 路径的审计日志：tier=AutoAllowed 且无 permission_request_id
+    #[tokio::test]
+    async fn test_guard_audit_tier_auto_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = SandboxGuard::with_log_dir(test_config(), dir.path().to_path_buf());
+
+        let request = OperationRequest::new(
+            OperationType::FileRead,
+            "src/main.rs".to_string(),
+            RiskLevel::Low,
+        );
+        guard.guard_operation(request).await.unwrap();
+
+        let entries = guard.audit_log().entries();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.action_tier, Some(ActionTier::AutoAllowed));
+        assert!(entry.permission_request_id.is_none());
+        assert!(matches!(entry.result, ApprovalResult::AutoApproved));
+    }
+
+    /// 验证硬性拒绝路径的审计日志：tier=RequiresPermission 且无 permission_request_id
+    #[tokio::test]
+    async fn test_guard_audit_tier_hard_deny() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = SandboxGuard::with_log_dir(test_config(), dir.path().to_path_buf());
+
+        let request = OperationRequest::new(
+            OperationType::CommandExecute,
+            "sudo rm -rf /".to_string(),
+            RiskLevel::Dangerous,
+        );
+        let _ = guard.guard_operation(request).await;
+
+        let entries = guard.audit_log().entries();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        // 硬性拒绝归类为 RequiresPermission，但因未走审批流程故无 request_id
+        assert_eq!(entry.action_tier, Some(ActionTier::RequiresPermission));
+        assert!(entry.permission_request_id.is_none());
+        assert!(matches!(entry.result, ApprovalResult::Denied { .. }));
+    }
+
+    /// 验证注入审批器后审批通过的审计日志
+    #[tokio::test]
+    async fn test_guard_with_notifier_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = SandboxGuard::with_log_dir(test_config(), dir.path().to_path_buf());
+
+        // 注入始终批准的通知器
+        guard.permissions_mut().set_notifier(make_notifier(PermissionResult::Approved {
+            message: Some("用户批准".to_string()),
+        }));
+
+        // 非严格模式下，未知命令 check_command 返回 Approved（白名单外但非严格模式允许）
+        // classify_action 会因 RiskLevel::High 返回 RequiresPermission
+        let request = OperationRequest::new(
+            OperationType::CommandExecute,
+            "cargo build".to_string(),
+            RiskLevel::High,
+        );
+        let result = guard.guard_operation(request).await;
+        assert!(result.is_ok());
+
+        let entries = guard.audit_log().entries();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.action_tier, Some(ActionTier::RequiresPermission));
+        assert!(entry.permission_request_id.is_some());
+        assert!(matches!(entry.result, ApprovalResult::Approved));
+    }
+
+    /// 验证注入审批器后审批拒绝的审计日志
+    #[tokio::test]
+    async fn test_guard_with_notifier_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = SandboxGuard::with_log_dir(test_config(), dir.path().to_path_buf());
+
+        guard.permissions_mut().set_notifier(make_notifier(PermissionResult::Denied {
+            reason: "用户拒绝执行".to_string(),
+        }));
+
+        let request = OperationRequest::new(
+            OperationType::CommandExecute,
+            "cargo build".to_string(),
+            RiskLevel::High,
+        );
+        let result = guard.guard_operation(request).await;
+        assert!(result.is_err());
+
+        let entries = guard.audit_log().entries();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.action_tier, Some(ActionTier::RequiresPermission));
+        assert!(entry.permission_request_id.is_some());
+        assert!(matches!(entry.result, ApprovalResult::Denied { .. }));
+    }
+
+    /// 验证注入审批器后审批超时的审计日志
+    #[tokio::test]
+    async fn test_guard_with_notifier_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = SandboxGuard::with_log_dir(test_config(), dir.path().to_path_buf());
+
+        guard
+            .permissions_mut()
+            .set_notifier(make_notifier(PermissionResult::Timeout));
+
+        let request = OperationRequest::new(
+            OperationType::CommandExecute,
+            "cargo build".to_string(),
+            RiskLevel::High,
+        );
+        let result = guard.guard_operation(request).await;
+        assert!(result.is_err());
+
+        let entries = guard.audit_log().entries();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.action_tier, Some(ActionTier::RequiresPermission));
+        assert!(entry.permission_request_id.is_some());
+        // 超时转换为 Denied
+        assert!(matches!(entry.result, ApprovalResult::Denied { .. }));
+    }
+
+    /// 验证未注入通知器时 RequiresPermission 操作回退到 check_operation 结果
+    ///
+    /// 未注入 notifier 时，`guard_operation` 不会走审批流程，而是回退到
+    /// `check_operation` 的结果（保持向后兼容）。
+    /// 对于非严格模式下的未知命令 `cargo build`，`check_command` 返回 `Approved`，
+    /// 因此操作被允许，审计 tier=RequiresPermission 但无 request_id。
+    #[tokio::test]
+    async fn test_guard_no_notifier_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = SandboxGuard::with_log_dir(test_config(), dir.path().to_path_buf());
+
+        // 未注入通知器，RequiresPermission 操作回退到 check_operation 结果
+        let request = OperationRequest::new(
+            OperationType::CommandExecute,
+            "cargo build".to_string(),
+            RiskLevel::High,
+        );
+        // 非严格模式下未知命令被 check_command 允许
+        let result = guard.guard_operation(request).await;
+        assert!(result.is_ok());
+
+        let entries = guard.audit_log().entries();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        // tier 仍为 RequiresPermission（因 RiskLevel::High），但未走审批流程故无 request_id
+        assert_eq!(entry.action_tier, Some(ActionTier::RequiresPermission));
+        assert!(entry.permission_request_id.is_none());
+        // 回退到 check_operation 的 Approved 结果
+        assert!(matches!(entry.result, ApprovalResult::Approved));
+    }
+
+    /// 验证审计日志的 permission_request_id 与 PermissionRequest.id 一致
+    #[tokio::test]
+    async fn test_guard_audit_request_id_consistency() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = SandboxGuard::with_log_dir(test_config(), dir.path().to_path_buf());
+
+        // 用 Arc<Mutex> 捕获通知器收到的 PermissionRequest.id
+        let captured_id = Arc::new(Mutex::new(None::<String>));
+        let captured_id_clone = captured_id.clone();
+        let notifier: crate::permission::PermissionNotifier = Box::new(move |req| {
+            let id = req.id.clone();
+            *captured_id_clone.lock().unwrap() = Some(id);
+            Box::pin(async move { PermissionResult::Approved { message: None } })
+        });
+        guard.permissions_mut().set_notifier(notifier);
+
+        let request = OperationRequest::new(
+            OperationType::CommandExecute,
+            "cargo test".to_string(),
+            RiskLevel::High,
+        );
+        guard.guard_operation(request).await.unwrap();
+
+        let entries = guard.audit_log().entries();
+        let entry = &entries[0];
+        let captured = captured_id.lock().unwrap().clone();
+        assert_eq!(entry.permission_request_id, captured);
     }
 }

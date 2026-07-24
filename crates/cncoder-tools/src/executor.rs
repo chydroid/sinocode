@@ -879,6 +879,16 @@ impl ToolExecutor {
             }
         }
 
+        // 6.5b. 超时转后台执行：run_command 的 timeout_to_background 参数
+        // 当命令超时后不终止进程，而是将其保留为后台进程，返回后台进程 ID。
+        // 用户可通过 check_command 工具查询后续输出。
+        if tool_name == "run_command" {
+            if let Some(true) = args.get("timeout_to_background").and_then(|v| v.as_bool()) {
+                self.registry.record_usage(tool_name);
+                return self.execute_run_command_timeout_to_background(args).await;
+            }
+        }
+
         // 6.6. 后台命令管理工具
         if tool_name == "check_command" {
             let id = match args.get("id").and_then(|v| v.as_u64()) {
@@ -2021,6 +2031,187 @@ impl ToolExecutor {
         Ok(ToolExecutionResult::success("list_mcp_servers", output))
     }
 
+    /// 超时转后台执行 run_command（借鉴 jcode `timeout_to_background`）
+    ///
+    /// 启动命令为后台进程，在超时时间内轮询检查是否完成：
+    /// - 若在超时前完成，读取输出并返回（与普通 run_command 一致）
+    /// - 若超时，不终止进程，返回成功结果告知用户命令已转后台
+    ///   （包含后台进程 ID，用户可用 check_command 查询后续输出）
+    pub async fn execute_run_command_timeout_to_background(
+        &self,
+        args: &serde_json::Value,
+    ) -> ToolResult<ToolExecutionResult> {
+        let command = match get_string_arg(args, "command") {
+            Ok(cmd) => cmd,
+            Err(_) => {
+                return Ok(ToolExecutionResult::failure(
+                    "run_command",
+                    "缺少必需参数 command",
+                ));
+            }
+        };
+
+        // 检查命令白名单（与前台路径一致）
+        if let Some(allowed) = &self.context.allowed_commands {
+            let sub_commands = split_command_chain(&command);
+            for sub in &sub_commands {
+                let cmd_first = sub.split_whitespace().next().unwrap_or(sub.as_str());
+                let is_allowed = allowed.iter().any(|pattern| {
+                    if pattern.contains('*') || pattern.contains('?') {
+                        let escaped = regex::escape(pattern);
+                        let regex_pattern = escaped.replace("\\*", ".*").replace("\\?", ".");
+                        let anchored = format!("^{}$", regex_pattern);
+                        regex::Regex::new(&anchored).is_ok_and(|re| re.is_match(cmd_first))
+                    } else {
+                        pattern == cmd_first
+                    }
+                });
+                if !is_allowed {
+                    return Ok(ToolExecutionResult::failure(
+                        "run_command",
+                        format!(
+                            "命令 '{}' 不在白名单中（子命令 '{}' 不被允许）。允许的命令: {:?}",
+                            command, cmd_first, allowed
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // 检查危险命令
+        if is_dangerous_command(&command) {
+            return Ok(ToolExecutionResult::failure(
+                "run_command",
+                format!("危险命令被阻止: {}", command),
+            ));
+        }
+
+        let cwd = match get_optional_string_arg(args, "cwd") {
+            Some(p) => match resolve_path(p, &self.context) {
+                Ok(path) => path,
+                Err(e) => return Err(e),
+            },
+            None => PathBuf::from(&self.context.working_dir),
+        };
+
+        // 计算超时（与 execute_run_command 一致的优先级）
+        let explicit_timeout_ms = get_optional_u64_arg(args, "timeout_ms");
+        let effective_timeout = match explicit_timeout_ms {
+            Some(ms) => std::time::Duration::from_millis(ms),
+            None if self.context.command_timeout_secs > 0 => {
+                std::time::Duration::from_secs(self.context.command_timeout_secs)
+            }
+            None => std::time::Duration::from_millis(self.context.timeout_ms),
+        };
+
+        // 启动为后台进程
+        let bg_id = match self.spawn_background_process(&command, &cwd).await {
+            Ok(id) => id,
+            Err(e) => {
+                return Ok(ToolExecutionResult::failure(
+                    "run_command",
+                    format!("启动命令失败: {}", e),
+                ));
+            }
+        };
+
+        // 在超时时间内轮询检查进程是否完成
+        // 每 200ms 检查一次，避免过于频繁的锁竞争
+        let poll_interval = std::time::Duration::from_millis(200);
+        let deadline = std::time::Instant::now() + effective_timeout;
+
+        loop {
+            // 检查取消信号
+            if self.context.cancellation_token.is_cancelled() {
+                return Ok(ToolExecutionResult::success(
+                    "run_command",
+                    format!(
+                        "命令被用户取消，但后台进程仍在运行 (ID: {})\n\
+                         使用 check_command 工具查询状态，或 kill_background_command 终止。\n\
+                         命令: {}",
+                        bg_id, command
+                    ),
+                ));
+            }
+
+            // 检查是否超时
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                // 超时：进程仍在后台运行，返回转后台消息
+                let partial_output = match self.check_background_process(bg_id).await {
+                    Ok(info) => {
+                        let mut out = String::new();
+                        if !info.stdout.is_empty() {
+                            out.push_str("--- 已收集的 stdout ---\n");
+                            out.push_str(&truncate_output_smart(&info.stdout, 25000));
+                        }
+                        if !info.stderr.is_empty() {
+                            out.push_str("\n--- 已收集的 stderr ---\n");
+                            out.push_str(&truncate_output_smart(&info.stderr, 10000));
+                        }
+                        out
+                    }
+                    Err(_) => String::new(),
+                };
+
+                let msg = format!(
+                    "命令超时（{:?}），已自动转为后台执行\n\
+                     后台进程 ID: {}\n\
+                     命令: {}\n\
+                     目录: {}\n\
+                     使用 check_command 工具查询后续输出，或 kill_background_command 终止。\n\n{}",
+                    effective_timeout, bg_id, command, cwd.display(), partial_output
+                );
+                return Ok(ToolExecutionResult::success("run_command", msg));
+            }
+
+            // 检查进程是否已完成
+            match self.check_background_process(bg_id).await {
+                Ok(info) => {
+                    if !info.running {
+                        // 进程已完成，返回完整输出
+                        let mut content = String::new();
+                        if let Some(code) = info.exit_code {
+                            if code == 0 {
+                                content.push_str(&info.stdout);
+                                if !info.stderr.is_empty() {
+                                    content.push_str(&format!("\n[stderr] {}", info.stderr));
+                                }
+                            } else {
+                                content.push_str(&format!(
+                                    "命令退出码: {}\n[stdout] {}\n[stderr] {}",
+                                    code,
+                                    truncate_output_smart(&info.stdout, 50000),
+                                    truncate_output_smart(&info.stderr, 10000)
+                                ));
+                            }
+                        } else {
+                            content.push_str(&info.stdout);
+                        }
+                        // 清理已完成后台进程记录
+                        let _ = self.remove_background_process(bg_id).await;
+                        return Ok(ToolExecutionResult::success("run_command", content));
+                    }
+                }
+                Err(_) => {
+                    // 查询失败（进程可能已被回收），返回转后台消息
+                    return Ok(ToolExecutionResult::success(
+                        "run_command",
+                        format!(
+                            "命令已转后台执行 (ID: {})\n使用 check_command 工具查询状态。\n命令: {}",
+                            bg_id, command
+                        ),
+                    ));
+                }
+            }
+
+            // 等待下一次轮询或超时
+            let remaining = deadline - now;
+            let wait = std::cmp::min(poll_interval, remaining);
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     /// 在后台启动一个命令
     ///
     /// 命令会异步执行，不阻塞当前调用。
@@ -2311,6 +2502,15 @@ impl ToolExecutor {
         let _ = handle.child.wait().await;
 
         Ok(format!("已终止后台进程 {}", id))
+    }
+
+    /// 从后台进程表中移除已完成的进程记录（不终止进程）
+    ///
+    /// 用于 `timeout_to_background` 场景：命令在超时前完成时，清理后台进程记录。
+    pub async fn remove_background_process(&self, id: u64) -> ToolResult<()> {
+        let mut processes = self.background_processes.lock().await;
+        processes.remove(&id);
+        Ok(())
     }
 
     /// 判断工具是否为写操作
@@ -12398,6 +12598,108 @@ mod tests {
         assert!(list_result.success);
         let list_content = list_result.content.unwrap();
         assert!(list_content.contains("后台进程列表"), "期望'后台进程列表'，实际: {}", list_content);
+    }
+
+    #[tokio::test]
+    async fn test_run_command_timeout_to_background_completes() {
+        // 命令在超时前完成 → 应返回正常输出
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "run_command",
+                &serde_json::json!({
+                    "command": "echo quick_output",
+                    "timeout_to_background": true,
+                    "timeout_ms": 5000
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "期望成功，实际: {:?}", result);
+        let content = result.content.unwrap();
+        assert!(
+            content.contains("quick_output"),
+            "期望包含 'quick_output'，实际: {}",
+            content
+        );
+        assert!(
+            !content.contains("已自动转为后台执行"),
+            "快速命令不应转后台，实际: {}",
+            content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_command_timeout_to_background_exceeds() {
+        // 命令超时 → 应返回"已转后台"消息和后台进程ID
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let long_command = if cfg!(target_os = "windows") {
+            "ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30"
+        };
+
+        let start = std::time::Instant::now();
+        let result = executor
+            .execute(
+                "run_command",
+                &serde_json::json!({
+                    "command": long_command,
+                    "timeout_to_background": true,
+                    "timeout_ms": 500
+                }),
+            )
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+
+        // 应在超时后很快返回（不是等命令完成）
+        assert!(
+            elapsed.as_secs() < 5,
+            "应在超时后快速返回，实际耗时 {:?}",
+            elapsed
+        );
+
+        assert!(result.success, "期望成功（转后台），实际: {:?}", result);
+        let content = result.content.unwrap();
+        assert!(
+            content.contains("已自动转为后台执行"),
+            "期望包含'已自动转为后台执行'，实际: {}",
+            content
+        );
+        assert!(
+            content.contains("后台进程 ID:"),
+            "期望包含'后台进程 ID:'，实际: {}",
+            content
+        );
+
+        // 提取后台进程 ID 并验证可以用 check_command 查询
+        let id_str = content
+            .split("后台进程 ID: ")
+            .nth(1)
+            .and_then(|s| s.split('\n').next())
+            .unwrap_or("0");
+        let id: u64 = id_str.trim().parse().unwrap_or(0);
+        assert!(id > 0, "期望后台进程 ID > 0，实际: {}", id);
+
+        // 用 check_command 查询状态
+        let check_result = executor
+            .execute("check_command", &serde_json::json!({"id": id}))
+            .await
+            .unwrap();
+        assert!(check_result.success, "期望查询成功，实际: {:?}", check_result);
+
+        // 清理：终止后台进程
+        let _ = executor
+            .execute("kill_background_command", &serde_json::json!({"id": id}))
+            .await;
     }
 
     #[tokio::test]

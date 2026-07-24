@@ -17,6 +17,99 @@ pub enum RiskLevel {
     Dangerous,
 }
 
+/// 工具动作分级（借鉴 jcode `safety::ActionTier`）
+///
+/// 将工具动作分为两档：
+/// - `AutoAllowed`：白名单内自动放行，无需用户审批
+/// - `RequiresPermission`：需要用户显式审批才能执行
+///
+/// 与 `RiskLevel` 的区别：RiskLevel 是细粒度风险评级（4 档），
+/// ActionTier 是审批策略分档（2 档），直接决定是否触发审批流程。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionTier {
+    /// 自动放行（低风险读类操作）
+    AutoAllowed,
+    /// 需要用户审批（写类、命令执行、网络访问等）
+    RequiresPermission,
+}
+
+impl ActionTier {
+    /// 根据 RiskLevel 推导默认 ActionTier
+    ///
+    /// Low → AutoAllowed，其余 → RequiresPermission
+    pub fn from_risk(risk: &RiskLevel) -> Self {
+        match risk {
+            RiskLevel::Low => ActionTier::AutoAllowed,
+            _ => ActionTier::RequiresPermission,
+        }
+    }
+
+    /// 是否需要审批
+    pub fn requires_permission(&self) -> bool {
+        matches!(self, ActionTier::RequiresPermission)
+    }
+}
+
+/// 权限审批请求（借鉴 jcode `safety::PermissionRequest`）
+///
+/// 当 ActionTier 为 RequiresPermission 时，构造此请求发送给 Notifier。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    /// 请求 ID（用于关联审批结果）
+    pub id: String,
+    /// 动作描述（如 "执行命令: rm -rf /tmp/cache"）
+    pub action: String,
+    /// 风险等级
+    pub risk_level: RiskLevel,
+    /// 动作分级
+    pub tier: ActionTier,
+    /// 目标资源（如命令文本、文件路径）
+    pub target: String,
+    /// 请求时间
+    pub timestamp: DateTime<Utc>,
+}
+
+impl PermissionRequest {
+    /// 创建新的权限审批请求
+    pub fn new(action: String, risk_level: RiskLevel, target: String) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            action,
+            tier: ActionTier::from_risk(&risk_level),
+            risk_level,
+            target,
+            timestamp: Utc::now(),
+        }
+    }
+}
+
+/// 权限审批结果（借鉴 jcode `safety::PermissionResult`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PermissionResult {
+    /// 已批准，附带可选消息（如 "用户批准执行"）
+    Approved { message: Option<String> },
+    /// 已拒绝，附带原因（回灌给模型解释为何不能执行）
+    Denied { reason: String },
+    /// 请求超时（用户未响应）
+    Timeout,
+}
+
+impl PermissionResult {
+    /// 是否被允许
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, PermissionResult::Approved { .. })
+    }
+
+    /// 提取拒绝原因（若有）
+    pub fn denial_reason(&self) -> Option<&str> {
+        match self {
+            PermissionResult::Denied { reason } => Some(reason),
+            PermissionResult::Timeout => Some("审批超时，用户未响应"),
+            _ => None,
+        }
+    }
+}
+
 /// 操作类型
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum OperationType {
@@ -146,12 +239,27 @@ pub struct PersistentApprovalRule {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// 权限审批通知器类型（借鉴 jcode `safety::register_permission_notifier`）
+///
+/// Notifier 是一个 async 函数，接收 PermissionRequest，返回 PermissionResult。
+/// 具体实现由 GUI/CLI 层注入（如 GUI 弹窗审批、CLI 命令行确认），
+/// sandbox 模块本身不依赖具体 UI。
+pub type PermissionNotifier = Box<
+    dyn Fn(PermissionRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = PermissionResult> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// 权限管理器
 pub struct PermissionManager {
     config: SandboxConfig,
     permissions: Vec<Permission>,
     /// 持久化审批规则（跨会话生效）
     persistent_rules: Vec<PersistentApprovalRule>,
+    /// 权限审批通知器（借鉴 jcode `register_permission_notifier`，OnceLock 注入）
+    ///
+    /// None 表示未注入通知器，RequiresPermission 操作将直接被拒绝。
+    notifier: Option<std::sync::Arc<PermissionNotifier>>,
 }
 
 impl PermissionManager {
@@ -160,7 +268,64 @@ impl PermissionManager {
             config,
             permissions: Vec::new(),
             persistent_rules: Vec::new(),
+            notifier: None,
         }
+    }
+
+    /// 注入权限审批通知器（借鉴 jcode `register_permission_notifier`）
+    ///
+    /// 注入后，`request_permission` 会通过通知器向用户请求审批。
+    /// 未注入时，RequiresPermission 操作直接被拒绝。
+    pub fn set_notifier(&mut self, notifier: PermissionNotifier) {
+        self.notifier = Some(std::sync::Arc::new(notifier));
+    }
+
+    /// 检查是否已注入权限审批通知器
+    ///
+    /// 用于 `SandboxGuard::guard_operation` 决定是否走审批流程：
+    /// - 已注入：构造 PermissionRequest 并请求用户审批
+    /// - 未注入：回退到 check_operation 的结果（保持向后兼容）
+    pub fn has_notifier(&self) -> bool {
+        self.notifier.is_some()
+    }
+
+    /// 请求用户审批（异步，借鉴 jcode `request_permission`）
+    ///
+    /// 若未注入通知器，返回 Denied。
+    pub async fn request_permission(&self, request: PermissionRequest) -> PermissionResult {
+        match &self.notifier {
+            Some(notifier) => (notifier)(request).await,
+            None => PermissionResult::Denied {
+                reason: "未配置权限审批通知器，操作被拒绝".to_string(),
+            },
+        }
+    }
+
+    /// 根据操作请求推导 ActionTier（借鉴 jcode `safety::classify`）
+    ///
+    /// 结合 RiskLevel 和持久化审批规则：
+    /// - 持久化规则已批准的操作 → AutoAllowed
+    /// - Low 风险且非严格模式 → AutoAllowed
+    /// - 其余 → RequiresPermission
+    pub fn classify_action(&self, request: &OperationRequest) -> ActionTier {
+        // 持久化规则匹配 → 自动放行
+        let operation_str = match request.operation {
+            OperationType::FileRead => "FileRead",
+            OperationType::FileWrite => "FileWrite",
+            OperationType::FileDelete => "FileDelete",
+            OperationType::CommandExecute => "CommandExecute",
+            OperationType::NetworkAccess => "NetworkAccess",
+        };
+        if self.matches_persistent_rule(&request.target, operation_str) {
+            return ActionTier::AutoAllowed;
+        }
+
+        // 低风险且非严格模式 → 自动放行
+        if !self.config.strict_mode && matches!(request.risk_level, RiskLevel::Low) {
+            return ActionTier::AutoAllowed;
+        }
+
+        ActionTier::RequiresPermission
     }
 
     /// 获取持久化规则文件的路径
@@ -617,6 +782,121 @@ mod tests {
             strict_mode: true,
             ..SandboxConfig::default()
         }
+    }
+
+    // ========== ActionTier 分级测试 ==========
+
+    #[test]
+    fn test_action_tier_from_risk() {
+        assert_eq!(ActionTier::from_risk(&RiskLevel::Low), ActionTier::AutoAllowed);
+        assert_eq!(ActionTier::from_risk(&RiskLevel::Medium), ActionTier::RequiresPermission);
+        assert_eq!(ActionTier::from_risk(&RiskLevel::High), ActionTier::RequiresPermission);
+        assert_eq!(ActionTier::from_risk(&RiskLevel::Dangerous), ActionTier::RequiresPermission);
+    }
+
+    #[test]
+    fn test_action_tier_requires_permission() {
+        assert!(!ActionTier::AutoAllowed.requires_permission());
+        assert!(ActionTier::RequiresPermission.requires_permission());
+    }
+
+    #[test]
+    fn test_classify_action_low_risk_non_strict() {
+        let pm = PermissionManager::new(test_config());
+        let req = OperationRequest::new(
+            OperationType::FileRead,
+            "/tmp/test.txt".to_string(),
+            RiskLevel::Low,
+        );
+        assert_eq!(pm.classify_action(&req), ActionTier::AutoAllowed);
+    }
+
+    #[test]
+    fn test_classify_action_high_risk() {
+        let pm = PermissionManager::new(test_config());
+        let req = OperationRequest::new(
+            OperationType::CommandExecute,
+            "rm -rf /".to_string(),
+            RiskLevel::Dangerous,
+        );
+        assert_eq!(pm.classify_action(&req), ActionTier::RequiresPermission);
+    }
+
+    #[test]
+    fn test_classify_action_low_risk_strict_mode() {
+        // 严格模式下即使 Low 风险也需审批
+        let pm = PermissionManager::new(strict_config());
+        let req = OperationRequest::new(
+            OperationType::FileRead,
+            "/tmp/test.txt".to_string(),
+            RiskLevel::Low,
+        );
+        assert_eq!(pm.classify_action(&req), ActionTier::RequiresPermission);
+    }
+
+    #[test]
+    fn test_permission_request_construction() {
+        let req = PermissionRequest::new(
+            "执行命令: ls".to_string(),
+            RiskLevel::Low,
+            "ls".to_string(),
+        );
+        assert!(!req.id.is_empty());
+        assert_eq!(req.tier, ActionTier::AutoAllowed);
+        assert_eq!(req.risk_level, RiskLevel::Low);
+    }
+
+    #[test]
+    fn test_permission_result_is_allowed() {
+        assert!(PermissionResult::Approved { message: None }.is_allowed());
+        assert!(PermissionResult::Approved { message: Some("ok".to_string()) }.is_allowed());
+        assert!(!PermissionResult::Denied { reason: "no".to_string() }.is_allowed());
+        assert!(!PermissionResult::Timeout.is_allowed());
+    }
+
+    #[test]
+    fn test_permission_result_denial_reason() {
+        assert_eq!(
+            PermissionResult::Denied { reason: "禁止".to_string() }.denial_reason(),
+            Some("禁止")
+        );
+        assert_eq!(PermissionResult::Timeout.denial_reason(), Some("审批超时，用户未响应"));
+        assert_eq!(
+            PermissionResult::Approved { message: None }.denial_reason(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_permission_without_notifier_denied() {
+        // 未注入通知器时，request_permission 应返回 Denied
+        let pm = PermissionManager::new(test_config());
+        let req = PermissionRequest::new(
+            "执行命令".to_string(),
+            RiskLevel::Medium,
+            "rm".to_string(),
+        );
+        let result = pm.request_permission(req).await;
+        assert!(!result.is_allowed());
+        assert!(result.denial_reason().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_request_permission_with_notifier() {
+        // 注入一个总是批准的通知器
+        let mut pm = PermissionManager::new(test_config());
+        pm.set_notifier(Box::new(|_req| {
+            Box::pin(async {
+                PermissionResult::Approved { message: Some("测试批准".to_string()) }
+            })
+        }));
+        let req = PermissionRequest::new(
+            "执行命令".to_string(),
+            RiskLevel::Medium,
+            "ls".to_string(),
+        );
+        let result = pm.request_permission(req).await;
+        assert!(result.is_allowed());
     }
 
     // ========== 命令检查测试 ==========

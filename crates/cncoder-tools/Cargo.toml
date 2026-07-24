@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-tools"
-version = "0.1.96"
+version = "0.1.97"
 edition = "2021"
 description = "CnCoder 工具系统：工具注册、执行引擎、内置工具集、MCP 客户端"
 authors = ["CnCoder Team"]
@@ -62,6 +62,9 @@ flate2 = "1"
 
 # 时间处理（note 工具的时间戳）
 chrono = { workspace = true }
+
+# 目录路径（MCP schema 缓存路径解析）
+dirs = { workspace = true }
 
 # 内部依赖
 cncoder-sandbox = { workspace = true }

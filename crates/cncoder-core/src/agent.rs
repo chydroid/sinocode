@@ -51,8 +51,8 @@ use cncoder_models::effort::EffortLevel as AgentEffortLevel;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::router::ModelRouter;
 use cncoder_models::types::{
-    ChatMessage, ChatRequest, ChatStreamChunk, EffortLevel, ExtendedThinkingConfig, MessageContent,
-    ToolCall, ToolDefinition,
+    ChatMessage, ChatRequest, ChatStreamChunk, EffortLevel, ExtendedThinkingConfig, FunctionCall,
+    MessageContent, ToolCall, ToolDefinition,
 };
 use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::mcp::McpClient;
@@ -129,6 +129,14 @@ enum StepClassification {
     Filtered,
     /// 模型错误：finish_reason=error
     Failed(String),
+}
+
+/// 文本包裹工具调用恢复结果（借鉴 jcode `recover_text_wrapped_tool_call`）
+struct ToolCallRecovery {
+    /// 恢复的工具调用
+    calls: Vec<ToolCall>,
+    /// 移除工具调用后的清理文本
+    cleaned_text: String,
 }
 
 /// Goal Gate 判定结果（对标 MiMo-Code 的 goalGate verdict）
@@ -1128,6 +1136,22 @@ pub struct AgentLoopConfig {
     /// 安全限制（max_iterations / agent_timeout_secs / cost_cap / token_cap）仍然生效。
     #[serde(default)]
     pub autonomous_mode: bool,
+
+    /// 流式推理的 idle 超时（秒，借鉴 jcode `stream_idle_timeout`）
+    ///
+    /// 控制流式响应中两个 chunk 之间的最大间隔时间。
+    /// 如果在此时间内没有收到新 chunk，认为连接已断，触发重试或报错。
+    /// 与 `inference_timeout_secs`（总超时）解耦：
+    /// - `inference_timeout_secs` 保护单次 LLM 调用的总时长
+    /// - `stream_idle_timeout_secs` 保护流式响应的活跃度
+    /// 默认 60 秒，0 表示禁用 idle 超时（仅使用总超时）。
+    #[serde(default = "default_stream_idle_timeout_secs")]
+    pub stream_idle_timeout_secs: u64,
+}
+
+/// `stream_idle_timeout_secs` 的默认值（供 serde 属性使用）
+fn default_stream_idle_timeout_secs() -> u64 {
+    60
 }
 
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
@@ -1166,6 +1190,7 @@ impl Default for AgentLoopConfig {
             cost_cap: None,
             token_cap: None,
             autonomous_mode: false,
+            stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
         }
     }
 }
@@ -1253,6 +1278,13 @@ impl AgentLoopConfig {
                     "AgentLoopConfig.token_cap 必须为正数，当前: 0".to_string(),
                 ));
             }
+        }
+        // stream_idle_timeout_secs 校验（0 表示禁用，允许；过大则警告）
+        if self.stream_idle_timeout_secs > 600 {
+            return Err(ContextError(format!(
+                "AgentLoopConfig.stream_idle_timeout_secs 过大（{}s），最大允许 600s（10分钟）",
+                self.stream_idle_timeout_secs
+            )));
         }
 
         Ok(())
@@ -2731,6 +2763,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 从 MCP 客户端获取工具，同时注册到 ToolRegistry
         if let Some(ref mcp_clients) = self.mcp_clients {
+            // 借鉴 jcode `mcp_schema_cache`：加载磁盘缓存，用于服务器不可用时的回退
+            let mut schema_cache = cncoder_tools::McpSchemaCache::load();
+            let mut cache_dirty = false;
+
             // 短暂持锁：clone 所有 client 的 Arc 副本后立即释放全局锁
             let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
                 let clients = mcp_clients.lock().await;
@@ -2752,6 +2788,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         "MCP 服务器 '{}' 标记为不健康，跳过工具列表刷新（等待 watchdog 重连）",
                         server_name
                     );
+                    // 回退到磁盘缓存
+                    if let Some(cached_tools) = schema_cache.get(&server_name) {
+                        info!(
+                            "MCP 服务器 '{}' 不健康，使用磁盘缓存（{} 个工具）",
+                            server_name,
+                            cached_tools.len()
+                        );
+                        self.register_mcp_tools_from_cache(&server_name, &cached_tools);
+                    }
                     continue;
                 }
 
@@ -2780,15 +2825,66 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             self.tools.push(mcp_tool_to_definition(&prefixed_tool));
                         }
                         debug!("从 MCP 服务器 '{}' 获取到 {} 个工具", server_name, mcp_tools.len());
+
+                        // 更新磁盘缓存
+                        schema_cache.set(&server_name, mcp_tools);
+                        cache_dirty = true;
                     }
                     Ok(Err(e)) => {
                         warn!("从 MCP 服务器 '{}' 获取工具失败: {}", server_name, e);
+                        // 回退到磁盘缓存
+                        if let Some(cached_tools) = schema_cache.get(&server_name) {
+                            info!(
+                                "MCP 服务器 '{}' 获取失败，使用磁盘缓存（{} 个工具）",
+                                server_name,
+                                cached_tools.len()
+                            );
+                            self.register_mcp_tools_from_cache(&server_name, &cached_tools);
+                        }
                     }
                     Err(_) => {
                         warn!("从 MCP 服务器 '{}' 获取工具超时（30秒），跳过", server_name);
+                        // 回退到磁盘缓存
+                        if let Some(cached_tools) = schema_cache.get(&server_name) {
+                            info!(
+                                "MCP 服务器 '{}' 超时，使用磁盘缓存（{} 个工具）",
+                                server_name,
+                                cached_tools.len()
+                            );
+                            self.register_mcp_tools_from_cache(&server_name, &cached_tools);
+                        }
                     }
                 }
             }
+
+            // 若缓存有变更，保存到磁盘
+            if cache_dirty {
+                schema_cache.save();
+            }
+        }
+    }
+
+    /// 从缓存的 MCP 工具列表注册到 registry 和 tools 列表
+    ///
+    /// 当 MCP 服务器不可用时，使用磁盘缓存中的工具定义回退。
+    fn register_mcp_tools_from_cache(
+        &mut self,
+        server_name: &str,
+        cached_tools: &[cncoder_tools::mcp::McpTool],
+    ) {
+        self.executor.registry().unregister_mcp_tools(server_name);
+        self.executor
+            .registry()
+            .register_mcp_tools(cached_tools.to_vec(), server_name);
+
+        for mcp_tool in cached_tools {
+            let prefixed_name = format!("mcp__{}__{}", server_name, mcp_tool.name);
+            let prefixed_tool = cncoder_tools::mcp::McpTool {
+                name: prefixed_name.clone(),
+                description: mcp_tool.description.clone(),
+                input_schema: mcp_tool.input_schema.clone(),
+            };
+            self.tools.push(mcp_tool_to_definition(&prefixed_tool));
         }
     }
 
@@ -5729,13 +5825,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         return Ok(());
                     }
 
-                    // finish_reason="length" 自动续写：输出被截断时追加续写请求
-                    let content = if finish_reason.as_deref() == Some("length")
+                    // 借鉴 jcode：截断自动续写 + Provider 守门检测
+                    let content = if Self::is_truncated_finish_reason(&finish_reason)
                         && tool_calls.is_empty()
                         && self.state.consecutive_timeouts < 3
                     {
                         self.auto_continue_output(content).await?
                     } else {
+                        // 借鉴 jcode `provider_guardrail_notice`：检测守门停止并提示用户
+                        if let Some(notice) = Self::provider_guardrail_notice(
+                            &finish_reason,
+                            content.is_empty(),
+                            self.last_inference_had_thinking,
+                        ) {
+                            let _ = self
+                                .event_tx
+                                .try_send(AgentStreamEvent::Warning(notice));
+                        }
                         content
                     };
 
@@ -6005,13 +6111,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 // 推理成功，重置上下文超限重试计数（借鉴 jcode turn_loops.rs）
                 self.state.context_limit_retries = 0;
 
-                // finish_reason="length" 自动续写：输出被截断时追加续写请求
-                let content = if finish_reason.as_deref() == Some("length")
+                // 借鉴 jcode：截断自动续写 + Provider 守门检测
+                let content = if Self::is_truncated_finish_reason(&finish_reason)
                     && tool_calls.is_empty()
                     && self.state.consecutive_timeouts < 3
                 {
                     self.auto_continue_output(content).await?
                 } else {
+                    // 借鉴 jcode `provider_guardrail_notice`：检测守门停止并提示用户
+                    if let Some(notice) = Self::provider_guardrail_notice(
+                        &finish_reason,
+                        content.is_empty(),
+                        self.last_inference_had_thinking,
+                    ) {
+                        let _ = self
+                            .event_tx
+                            .try_send(AgentStreamEvent::Warning(notice));
+                    }
                     content
                 };
 
@@ -6068,12 +6184,208 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
     }
 
-    /// 步骤：决策
+    /// 过滤截断响应中的无效工具调用（借鉴 jcode `filter_truncated_tool_calls`）
     ///
-    /// 步骤分类（对标 MiMo-Code 的 classifyAssistantStep）
+    /// 当 `finish_reason = max_tokens`（或 `length`）时，模型响应被截断，
+    /// 可能产生输入为 null/空字符串的损坏工具调用。执行这些调用会失败。
+    /// 此函数丢弃这些无效调用，保留有效调用。
     ///
-    /// 根据 finish_reason、内容、工具调用状态判断下一步行为。
-    /// 优先级：Continue > Failed > Filtered > Invalid > ThinkOnly > TextToolCall > Final
+    /// 返回被丢弃的数量。
+    fn filter_truncated_tool_calls(
+        tool_calls: &mut Vec<ToolCall>,
+        finish_reason: &Option<String>,
+    ) -> usize {
+        let is_truncated = finish_reason
+            .as_deref()
+            .map(|r| matches!(r, "max_tokens" | "length" | "max_output_tokens"))
+            .unwrap_or(false);
+        if !is_truncated || tool_calls.is_empty() {
+            return 0;
+        }
+        let original_len = tool_calls.len();
+        tool_calls.retain(|tc| {
+            let args = tc.function.arguments.trim();
+            !args.is_empty() && args != "null" && args != "{}"
+        });
+        let dropped = original_len - tool_calls.len();
+        if dropped > 0 {
+            warn!(
+                "finish_reason=max_tokens，丢弃 {} 个无效工具调用（空/null 参数）",
+                dropped
+            );
+        }
+        dropped
+    }
+
+    /// 从文本内容中恢复文本包裹的工具调用（借鉴 jcode `recover_text_wrapped_tool_call`）
+    ///
+    /// 某些 provider（OpenRouter/Kimi/Mistral 等）不遵循标准 tool_calls 格式，
+    /// 而是把工具调用包在纯文本里输出。此函数尝试从 text content 中解析出工具调用。
+    ///
+    /// 支持的格式：
+    /// 1. `to=functions.xxx\n{json}`（jcode/OpenRouter/Kimi 风格）
+    /// 2. `<tool_call>\n{"name":"xxx","arguments":{json}}\n</tool_call>`（Mistral 风格）
+    /// 3. ````tool_code\nxxx\n{json}````（部分 provider）
+    ///
+    /// 仅当 `tool_calls` 为空且 `content` 中检测到工具调用模式时才尝试恢复。
+    /// 恢复成功后从 content 中移除已解析的工具调用部分。
+    ///
+    /// 返回恢复的工具调用数量。
+    fn recover_text_wrapped_tool_call(
+        content: &mut String,
+        tool_calls: &mut Vec<ToolCall>,
+    ) -> usize {
+        if !tool_calls.is_empty() || content.is_empty() {
+            return 0;
+        }
+
+        let mut recovered: Vec<ToolCall> = Vec::new();
+        let mut cleaned_content = content.clone();
+
+        // 格式1: to=functions.xxx\n{json}
+        if let Some(recovery) = Self::parse_to_functions_format(&cleaned_content) {
+            recovered.extend(recovery.calls);
+            cleaned_content = recovery.cleaned_text;
+        }
+
+        // 格式2: <tool_call>\n{"name":"xxx","arguments":{json}}\n</tool_call>
+        if recovered.is_empty() {
+            if let Some(recovery) = Self::parse_xml_tool_call_format(&cleaned_content) {
+                recovered.extend(recovery.calls);
+                cleaned_content = recovery.cleaned_text;
+            }
+        }
+
+        if recovered.is_empty() {
+            return 0;
+        }
+
+        let count = recovered.len();
+        warn!(
+            "从文本内容中恢复了 {} 个文本包裹的工具调用（非标准 provider 兼容）",
+            count
+        );
+        tool_calls.extend(recovered);
+        *content = cleaned_content.trim().to_string();
+        count
+    }
+
+    /// 解析 `to=functions.xxx\n{json}` 格式的工具调用
+    fn parse_to_functions_format(text: &str) -> Option<ToolCallRecovery> {
+        let marker = "to=functions.";
+        let pos = text.find(marker)?;
+        let after_marker = &text[pos + marker.len()..];
+
+        // 提取工具名（直到换行或空白）
+        let name_end = after_marker
+            .find(|c: char| c.is_whitespace() || c == '\n')
+            .unwrap_or(after_marker.len());
+        let tool_name = after_marker[..name_end].trim();
+        if tool_name.is_empty() {
+            return None;
+        }
+
+        // 提取 JSON 参数（从第一个 { 开始）
+        let json_start = after_marker.find('{')?;
+        let json_slice = &after_marker[json_start..];
+
+        // 流式解析 JSON 对象（找到匹配的闭合括号）
+        let json_str = Self::extract_balanced_json(json_slice)?;
+
+        // 验证 JSON 可解析
+        serde_json::from_str::<serde_json::Value>(json_str).ok()?;
+
+        // 构建清理后的文本（移除工具调用部分）
+        let cleaned = format!("{}{}", &text[..pos], &after_marker[json_start + json_str.len()..]);
+
+        Some(ToolCallRecovery {
+            calls: vec![ToolCall {
+                id: format!("recovered_{}", uuid::Uuid::new_v4().as_simple()),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: tool_name.to_string(),
+                    arguments: json_str.to_string(),
+                },
+            }],
+            cleaned_text: cleaned,
+        })
+    }
+
+    /// 解析 `<tool_call>\n{"name":"xxx","arguments":{json}}\n</tool_call>` 格式
+    fn parse_xml_tool_call_format(text: &str) -> Option<ToolCallRecovery> {
+        let start_marker = "<tool_call>";
+        let end_marker = "</tool_call>";
+
+        let start_pos = text.find(start_marker)?;
+        let end_pos = text.find(end_marker)?;
+        if end_pos <= start_pos + start_marker.len() {
+            return None;
+        }
+
+        let json_str = text[start_pos + start_marker.len()..end_pos].trim();
+        let parsed: serde_json::Value = serde_json::from_str(json_str).ok()?;
+
+        let name = parsed.get("name")?.as_str()?.to_string();
+        let arguments = parsed
+            .get("arguments")
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "{}".to_string());
+
+        let cleaned = format!(
+            "{}{}",
+            &text[..start_pos],
+            &text[end_pos + end_marker.len()..]
+        );
+
+        Some(ToolCallRecovery {
+            calls: vec![ToolCall {
+                id: format!("recovered_{}", uuid::Uuid::new_v4().as_simple()),
+                call_type: "function".to_string(),
+                function: FunctionCall { name, arguments },
+            }],
+            cleaned_text: cleaned,
+        })
+    }
+
+    /// 从字符串起始位置提取平衡的 JSON 对象（匹配 { 和 }）
+    fn extract_balanced_json(s: &str) -> Option<&str> {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() || bytes[0] != b'{' {
+            return None;
+        }
+
+        let mut depth: i32 = 0;
+        let mut in_string = false;
+        let mut escape = false;
+
+        for (i, &b) in bytes.iter().enumerate() {
+            if escape {
+                escape = false;
+                continue;
+            }
+            if b == b'\\' && in_string {
+                escape = true;
+                continue;
+            }
+            if b == b'"' {
+                in_string = !in_string;
+                continue;
+            }
+            if in_string {
+                continue;
+            }
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[..=i]);
+                }
+            }
+        }
+        None
+    }
+
     fn classify_assistant_step(
         &self,
         tool_calls: &[ToolCall],
@@ -6320,15 +6632,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
         }
 
-        let tool_calls = self
+        let mut tool_calls = self
             .last_inference_tool_calls
             .take()
             .unwrap_or_default();
-        let content = self
+        let mut content = self
             .last_inference_content
             .take()
             .unwrap_or_default();
         let finish_reason = self.last_finish_reason.take();
+
+        // ── 过滤截断响应中的无效工具调用（借鉴 jcode filter_truncated_tool_calls）──
+        // finish_reason=max_tokens 时，模型可能产生 null/空参数的损坏工具调用。
+        // 丢弃这些无效调用，避免执行失败。
+        Self::filter_truncated_tool_calls(&mut tool_calls, &finish_reason);
+
+        // ── 恢复文本包裹的工具调用（借鉴 jcode recover_text_wrapped_tool_call）──
+        // 某些 provider（OpenRouter/Kimi/Mistral）把工具调用包在纯文本里输出，
+        // 当 tool_calls 为空时尝试从 content 中解析出工具调用。
+        Self::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
 
         // ── 步骤分类（对标 MiMo-Code classifyAssistantStep）──
         // 根据 finish_reason 和内容判断下一步行为，避免 think-only/empty
@@ -8458,6 +8780,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
         }
 
+        // 借鉴 jcode `note_compaction_applied`：压缩后记录缓存失效
+        // 压缩改变了消息历史，provider 的 prompt cache 会失效
+        crate::prompt_cache::record_cache_invalidation(
+            "compaction",
+            &format!(
+                "上下文压缩完成: 消息 {} -> {}, token {} -> {}",
+                before_len, after_len, before_tokens, after_tokens
+            ),
+        );
+
         Ok(())
     }
 
@@ -8980,14 +9312,43 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         &mut self,
         request: ChatRequest,
     ) -> CoreResult<(String, Vec<ToolCall>, Option<cncoder_models::types::Usage>, Option<crate::stream_rules::RuleTriggerResult>, Option<String>)> {
+        // 借鉴 jcode `log_openai_stream_lifecycle`：记录流式推理生命周期阶段
+        let lifecycle_start = std::time::Instant::now();
+        let model_name = self.model_name().to_string();
+        info!(
+            "[stream_lifecycle] https_request_start model={} messages={} tools={}",
+            model_name,
+            request.messages.len(),
+            request.tools.as_ref().map(|t| t.len()).unwrap_or(0)
+        );
+
         // 尝试流式推理
         match self.provider.chat_stream(request.clone()).await {
             Ok(stream) => {
-                debug!("使用流式推理");
-                self.collect_stream(stream).await
+                let connect_elapsed = lifecycle_start.elapsed();
+                info!(
+                    "[stream_lifecycle] https_connected elapsed_ms={} model={}",
+                    connect_elapsed.as_millis(),
+                    model_name
+                );
+                let result = self.collect_stream(stream).await;
+                let total_elapsed = lifecycle_start.elapsed();
+                info!(
+                    "[stream_lifecycle] stream_completed elapsed_ms={} model={} content_len={}",
+                    total_elapsed.as_millis(),
+                    model_name,
+                    result.as_ref().map(|(c, _, _, _, _)| c.len()).unwrap_or(0)
+                );
+                result
             }
             Err(stream_err) => {
                 // R12-F17: 保留原始流式错误，避免丢失诊断信息（如认证失败 vs 不支持流式）
+                let elapsed = lifecycle_start.elapsed();
+                warn!(
+                    "[stream_lifecycle] https_http_error elapsed_ms={} error=\"{}\"",
+                    elapsed.as_millis(),
+                    stream_err
+                );
                 debug!("流式推理不可用（{}），回退到非流式", stream_err);
                 let response = self
                     .provider
@@ -9131,22 +9492,74 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 让 step_infer 走完整路径（处理 tool_calls/文本响应），后续循环边界
         // 的 is_cancelled() 检查会终止循环。这避免了"取消即丢弃已生成内容"，
         // 同时仍能快速响应取消信号。
+        //
+        // 借鉴 jcode `stream_idle_timeout`：流式 idle 超时
+        // 在两个 chunk 之间若超过 idle_timeout 无数据，认为连接已断，
+        // 触发流中断处理（保留已收集内容，避免无限等待）。
+        let idle_timeout_secs = self.config.stream_idle_timeout_secs;
+        let idle_timeout = if idle_timeout_secs > 0 {
+            Some(std::time::Duration::from_secs(idle_timeout_secs))
+        } else {
+            None
+        };
+        let mut idle_missed_count: u32 = 0;
+        const MAX_IDLE_RETRIES: u32 = 2; // idle 超时最多重试 2 次后放弃
+
         loop {
-            let chunk_result = tokio::select! {
-                biased;
-                _ = self.cancellation_token.cancelled() => {
-                    info!("推理流被用户取消（已收集 content 长度={}，tool_calls={})",
-                        content.len(), tool_calls_map.len());
-                    break;
+            let chunk_result = if let Some(timeout_dur) = idle_timeout {
+                tokio::select! {
+                    biased;
+                    _ = self.cancellation_token.cancelled() => {
+                        info!("推理流被用户取消（已收集 content 长度={}，tool_calls={})",
+                            content.len(), tool_calls_map.len());
+                        break;
+                    }
+                    _ = tokio::time::sleep(timeout_dur) => {
+                        // 借鉴 jcode `stream_idle_timeout`：idle 超时
+                        idle_missed_count += 1;
+                        warn!(
+                            "流式响应 idle 超时（{}秒无数据），第 {} 次超时（已收集 content 长度={}，tool_calls={}）",
+                            idle_timeout_secs, idle_missed_count,
+                            content.len(), tool_calls_map.len()
+                        );
+
+                        // 发送 keepalive 提示事件，让前端知道连接可能不稳定
+                        let _ = self.event_tx.try_send(AgentStreamEvent::Warning(
+                            format!("流式响应空闲超时（{}秒无数据），正在重试...", idle_timeout_secs)
+                        ));
+
+                        if idle_missed_count > MAX_IDLE_RETRIES {
+                            // 超过最大重试次数，放弃等待
+                            warn!("流式响应 idle 超时达到最大重试次数 {}，终止流式收集", MAX_IDLE_RETRIES);
+                            break;
+                        }
+                        continue; // 重试，等待下一个 chunk
+                    }
+                    chunk = stream.next() => match chunk {
+                        Some(c) => c,
+                        None => break,
+                    }
                 }
-                chunk = stream.next() => match chunk {
-                    Some(c) => c,
-                    None => break,
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = self.cancellation_token.cancelled() => {
+                        info!("推理流被用户取消（已收集 content 长度={}，tool_calls={})",
+                            content.len(), tool_calls_map.len());
+                        break;
+                    }
+                    chunk = stream.next() => match chunk {
+                        Some(c) => c,
+                        None => break,
+                    }
                 }
             };
 
             match chunk_result {
                 Ok(chunk) => {
+                    // 收到新数据，重置 idle 超时计数器（连接活跃）
+                    idle_missed_count = 0;
+
                     // 提取 usage（最后一个 chunk 可能包含）
                     if let Some(usage) = chunk.usage {
                         last_usage = Some(usage);
@@ -9334,20 +9747,24 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     // 辅助方法
     // =========================================================================
 
-    /// 自动续写被截断的输出（finish_reason="length"）
+    /// 自动续写被截断的输出（借鉴 jcode `maybe_continue_incomplete_response`）
     ///
-    /// 当模型输出因 max_tokens 被截断时，追加一条 "继续" 消息让模型补全剩余内容。
-    /// 最多续写 2 次，避免无限循环。
+    /// 当模型输出因 max_tokens/length/incomplete/trunc 被截断时，
+    /// 追加一条 "继续" 消息让模型补全剩余内容。
+    /// 最多续写 3 次（借鉴 jcode `MAX_INCOMPLETE_CONTINUATION_ATTEMPTS = 3`），避免无限循环。
     async fn auto_continue_output(&mut self, initial_content: String) -> CoreResult<String> {
         let mut content = initial_content;
-        let max_continues = 2;
+        let max_continues = 3; // 借鉴 jcode MAX_INCOMPLETE_CONTINUATION_ATTEMPTS
 
         for _ in 0..max_continues {
-            info!("输出被截断（finish_reason=length），自动续写...");
+            info!("输出被截断（finish_reason 为截断类），自动续写...");
 
             // 追加 assistant 消息（当前已截断的内容）+ user 续写请求
+            // 借鉴 jcode `continuation_prompt_for_stop_reason`：明确指示不要重复已输出内容
             self.messages.push(ChatMessage::assistant(&content));
-            self.messages.push(ChatMessage::user("请继续输出，从你中断的地方开始，不要重复已输出的内容。"));
+            self.messages.push(ChatMessage::user(
+                "[系统提示：你的上一次响应在完成前被截断。请从你中断的地方继续输出，不要重复已输出的内容。]"
+            ));
 
             // 构建续写请求
             let model = self.model_name().to_string();
@@ -9370,8 +9787,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             match result {
                 Ok(Ok((continuation, _tool_calls, _usage, _trigger, finish_reason))) => {
                     content.push_str(&continuation);
-                    // 如果续写后仍然 length，继续循环；否则退出
-                    if finish_reason.as_deref() != Some("length") {
+                    // 如果续写后仍然截断，继续循环；否则退出
+                    if !Self::is_truncated_finish_reason(&finish_reason) {
                         // 续写完成，移除临时消息（assistant + user continue），避免污染历史
                         self.messages.pop(); // user continue
                         self.messages.pop(); // assistant
@@ -9393,6 +9810,74 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         Ok(content)
+    }
+
+    /// 判断 finish_reason 是否表示响应被截断（借鉴 jcode `should_continue_after_stop_reason`）
+    ///
+    /// 以下 finish_reason 表示输出未完成，需要续写：
+    /// - `length`：达到 max_tokens 限制
+    /// - `max_tokens`：OpenAI 风格的 max_tokens 截断
+    /// - `max_output_tokens`：Anthropic 风格的截断
+    /// - `incomplete`：部分 provider 使用的截断标志
+    /// - `trunc`：部分 provider 使用的截断标志
+    fn is_truncated_finish_reason(finish_reason: &Option<String>) -> bool {
+        match finish_reason.as_deref() {
+            Some(r) => matches!(
+                r,
+                "length" | "max_tokens" | "max_output_tokens" | "incomplete" | "trunc"
+            ),
+            None => false,
+        }
+    }
+
+    /// 检测 Provider 守门停止并返回用户友好提示（借鉴 jcode `provider_guardrail_notice`）
+    ///
+    /// 当模型因安全策略/内容过滤/拒绝等原因停止时，返回用户友好提示。
+    /// 返回 Some(notice) 表示检测到守门停止，None 表示正常停止。
+    fn provider_guardrail_notice(
+        finish_reason: &Option<String>,
+        visible_text_empty: bool,
+        had_reasoning: bool,
+    ) -> Option<String> {
+        let reason = finish_reason.as_deref()?;
+        let lower = reason.to_lowercase();
+
+        // 借鉴 jcode `is_guardrail_stop_reason`：守门类停止原因
+        let is_guardrail = lower.contains("refusal")
+            || lower.contains("content_filter")
+            || lower.contains("content filter")
+            || lower.contains("safety")
+            || lower.contains("guardrail")
+            || lower.contains("policy_violation")
+            || lower.contains("policy violation")
+            || lower.contains("blocked")
+            || lower.contains("filtered");
+
+        if is_guardrail {
+            return Some(format!(
+                "⚠️ 模型因安全策略停止响应（stop_reason: {}）。\
+                 这通常意味着模型拒绝了当前请求。建议：\n\
+                 1. 改写请求，避免敏感内容\n\
+                 2. 检查是否触发了内容过滤规则\n\
+                 3. 尝试换一个模型或 provider",
+                reason
+            ));
+        }
+
+        // 非守门但可见文本为空（可能是静默拒绝）
+        if visible_text_empty && !had_reasoning {
+            return Some(
+                "⚠️ 模型返回了空响应（无文本内容、无工具调用）。\
+                 可能原因：\n\
+                 1. 模型无法理解请求\n\
+                 2. 触发了 provider 的隐式过滤\n\
+                 3. 上下文过长导致模型无响应\n\
+                 建议：简化请求或清理上下文后重试"
+                    .to_string(),
+            );
+        }
+
+        None
     }
 
     /// 发送状态变更事件

@@ -668,17 +668,24 @@ impl ReplSession {
             McpClient::new(server_config)
         };
 
-        // 启动并初始化客户端
+        // 启动并初始化客户端（借鉴 jcode `CONNECT_ON_CALL_TIMEOUT`：30 秒超时边界）
         let mut client = client;
         // 设置服务器名称（用于 MCP 工具名前缀）
         client.set_server_name(name.to_string());
-        match client.start().await {
-            Ok(()) => {
+        let start_timeout = std::time::Duration::from_secs(30);
+        match tokio::time::timeout(start_timeout, client.start()).await {
+            Ok(Ok(())) => {
                 tracing::info!("MCP 服务器 '{}' 已启动", name);
                 Some(client)
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!("MCP 服务器 '{}' 启动失败: {}", name, e);
+                let _ = client.stop().await;
+                None
+            }
+            Err(_) => {
+                tracing::warn!("MCP 服务器 '{}' 启动超时（30秒），跳过", name);
+                let _ = client.stop().await;
                 None
             }
         }

@@ -18,8 +18,66 @@ use cncoder_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::path::PathBuf;
 use tracing::{debug, info, warn};
+
+// =============================================================================
+// Cache 失效记录（借鉴 jcode `cache_invalidation`）
+// =============================================================================
+// 记录 prompt cache 失效的原因和来源，用于诊断 cache miss。
+// 进程内全局 ring buffer，最近 N 条记录。
+
+/// Cache 失效记录
+#[derive(Debug, Clone)]
+pub struct CacheInvalidationRecord {
+    /// 失效来源（如 "config reload"、"prompt changed"、"manual clear"）
+    pub source: String,
+    /// 失效原因详情
+    pub detail: String,
+    /// 记录时间
+    pub timestamp: DateTime<Utc>,
+}
+
+/// 全局 cache 失效记录 ring buffer（进程级，最近 32 条）
+static INVALIDATION_LOG: Mutex<Vec<CacheInvalidationRecord>> = Mutex::new(Vec::new());
+const MAX_INVALIDATION_RECORDS: usize = 32;
+
+/// 记录一次 cache 失效（借鉴 jcode `cache_invalidation::record`）
+pub fn record_cache_invalidation(source: &str, detail: &str) {
+    let record = CacheInvalidationRecord {
+        source: source.to_string(),
+        detail: detail.to_string(),
+        timestamp: Utc::now(),
+    };
+    if let Ok(mut log) = INVALIDATION_LOG.lock() {
+        log.push(record);
+        if log.len() > MAX_INVALIDATION_RECORDS {
+            log.remove(0);
+        }
+    }
+}
+
+/// 查询指定时间之后的 cache 失效记录（借鉴 jcode `most_recent_since`）
+pub fn cache_invalidation_since(since: DateTime<Utc>) -> Vec<CacheInvalidationRecord> {
+    if let Ok(log) = INVALIDATION_LOG.lock() {
+        log.iter()
+            .filter(|r| r.timestamp > since)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// 获取最近的 cache 失效记录
+pub fn recent_cache_invalidations(count: usize) -> Vec<CacheInvalidationRecord> {
+    if let Ok(log) = INVALIDATION_LOG.lock() {
+        log.iter().rev().take(count).cloned().collect()
+    } else {
+        Vec::new()
+    }
+}
 
 // =============================================================================
 // 缓存条目
@@ -224,6 +282,12 @@ impl PromptCache {
             }
         }
 
+        // 借鉴 jcode `cache_invalidation::record`：记录 LRU 淘汰事件
+        record_cache_invalidation(
+            "lru_evict",
+            &format!("LRU 淘汰 {} 个条目（容量上限 {}）", to_evict.len(), self.max_entries),
+        );
+
         info!("LRU 淘汰: 移除了 {} 个条目", to_evict.len());
     }
 
@@ -243,6 +307,12 @@ impl PromptCache {
         tokio::fs::write(&cache_file, data)
             .await
             .map_err(|e| CoreError::ContextError(format!("写入缓存文件失败: {}", e)))?;
+
+        // 借鉴 jcode `cache_invalidation::record`：记录保存事件
+        record_cache_invalidation(
+            "save",
+            &format!("保存 {} 个缓存条目到磁盘", self.entries.len()),
+        );
 
         debug!("保存缓存到: {:?}", cache_file);
         Ok(())
@@ -271,6 +341,14 @@ impl PromptCache {
 
         self.entries = entries;
         info!("加载缓存: {} 个条目", self.entries.len());
+
+        // 借鉴 jcode `cache_invalidation::record`：记录加载事件
+        // 加载是冷启动重建缓存，相当于让之前的内存失效记录"过期"
+        record_cache_invalidation(
+            "load",
+            &format!("从磁盘加载 {} 个缓存条目（冷启动重建）", self.entries.len()),
+        );
+
         Ok(())
     }
 
@@ -286,7 +364,16 @@ impl PromptCache {
 
     /// 清空所有缓存
     pub fn clear(&mut self) {
+        let count = self.entries.len();
         self.entries.clear();
+
+        // 借鉴 jcode `cache_invalidation::record`：记录清空事件
+        if count > 0 {
+            record_cache_invalidation(
+                "manual_clear",
+                &format!("手动清空 {} 个缓存条目", count),
+            );
+        }
     }
 }
 

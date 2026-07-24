@@ -725,7 +725,8 @@ impl ToolRegistry {
                     "command": {"type": "string", "description": "要执行的命令"},
                     "cwd": {"type": "string", "description": "工作目录"},
                     "timeout_ms": {"type": "integer", "description": "超时时间（毫秒）"},
-                    "run_in_background": {"type": "boolean", "description": "是否在后台运行（不阻塞，返回进程 ID）", "default": false}
+                    "run_in_background": {"type": "boolean", "description": "是否在后台运行（不阻塞，返回进程 ID）", "default": false},
+                    "timeout_to_background": {"type": "boolean", "description": "超时后自动转为后台执行（不终止进程，返回后台进程 ID）", "default": false}
                 },
                 "required": ["command"]
             }))

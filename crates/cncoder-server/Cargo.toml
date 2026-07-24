@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-server"
-version = "0.1.96"
+version = "0.1.97"
 edition = "2021"
 description = "CnCoder 本地 HTTP 服务：供 GUI 调用的后端 API"
 authors = ["CnCoder Team"]

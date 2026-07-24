@@ -443,6 +443,49 @@ pub struct ToolUsageStat {
 // 工具执行结果
 // =============================================================================
 
+/// 工具返回的图片（借鉴 jcode `ToolImage`）
+///
+/// 支持截图、图表、渲染结果等图片输出，作为工具返回值的一等公民。
+/// data 为 base64 编码的图片数据，media_type 为 MIME 类型。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolImage {
+    /// MIME 类型（如 "image/png"、"image/jpeg"）
+    pub media_type: String,
+    /// base64 编码的图片数据
+    pub data: String,
+}
+
+impl ToolImage {
+    /// 创建新的工具图片
+    pub fn new(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data: data.into(),
+        }
+    }
+
+    /// 从文件路径加载图片（读取并 base64 编码）
+    pub fn from_file(path: &std::path::Path) -> Result<Self, std::io::Error> {
+        let data = std::fs::read(path)?;
+        let media_type = match path.extension().and_then(|s| s.to_str()) {
+            Some("png") => "image/png",
+            Some("jpg") | Some("jpeg") => "image/jpeg",
+            Some("gif") => "image/gif",
+            Some("webp") => "image/webp",
+            _ => "application/octet-stream",
+        };
+        Ok(Self {
+            media_type: media_type.to_string(),
+            data: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data),
+        })
+    }
+
+    /// data URI 形式（"data:image/png;base64,..."）
+    pub fn to_data_uri(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data)
+    }
+}
+
 /// 工具执行结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolExecutionResult {
@@ -463,6 +506,15 @@ pub struct ToolExecutionResult {
 
     /// 额外元数据
     pub metadata: HashMap<String, String>,
+
+    /// 结果标题（可选，供 UI 展示，借鉴 jcode `ToolOutput.title`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+
+    /// 图片列表（可选，借鉴 jcode `ToolOutput.images`）
+    /// 支持工具返回截图、图表等图片输出
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ToolImage>,
 }
 
 impl ToolExecutionResult {
@@ -475,6 +527,8 @@ impl ToolExecutionResult {
             error: None,
             duration_ms: 0,
             metadata: HashMap::new(),
+            title: None,
+            images: Vec::new(),
         }
     }
 
@@ -487,12 +541,32 @@ impl ToolExecutionResult {
             error: Some(error.into()),
             duration_ms: 0,
             metadata: HashMap::new(),
+            title: None,
+            images: Vec::new(),
         }
     }
 
     /// 设置执行耗时
     pub fn with_duration(mut self, ms: u64) -> Self {
         self.duration_ms = ms;
+        self
+    }
+
+    /// 设置结果标题（借鉴 jcode `ToolOutput.title`）
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// 添加图片（借鉴 jcode `ToolOutput.images`）
+    pub fn with_image(mut self, image: ToolImage) -> Self {
+        self.images.push(image);
+        self
+    }
+
+    /// 添加多张图片
+    pub fn with_images(mut self, images: Vec<ToolImage>) -> Self {
+        self.images.extend(images);
         self
     }
 }

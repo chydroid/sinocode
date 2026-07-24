@@ -308,8 +308,21 @@ impl SessionStore {
     /// 原子写入文件：先写入同目录临时文件，再 rename 替换目标文件
     ///
     /// 防止进程在写入过程中崩溃导致文件损坏。rename 在同一文件系统上是原子的。
+    ///
+    /// 借鉴 jcode `persistence::save_with_backup`：覆盖前将旧文件备份为 `.bak`，
+    /// 使崩溃或新数据损坏时仍可从备份恢复。
     async fn atomic_write(&self, path: &std::path::Path, content: &[u8]) -> CoreResult<()> {
         let tmp_path = path.with_extension("tmp");
+
+        // 若目标文件已存在，先备份为 .bak（best-effort，失败不影响主流程）
+        // 借鉴 jcode `backup_previous_session_file`：保留上一版以便回滚
+        if path.exists() {
+            let bak_path = path.with_extension("bak");
+            if let Err(e) = tokio::fs::copy(path, &bak_path).await {
+                debug!("创建 .bak 备份失败（不影响保存）: {}", e);
+            }
+        }
+
         tokio::fs::write(&tmp_path, content).await?;
         // rename 失败时清理临时文件，避免残留
         if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
@@ -317,6 +330,87 @@ impl SessionStore {
             return Err(e.into());
         }
         Ok(())
+    }
+
+    /// 清理过期的 .bak 备份文件
+    ///
+    /// 借鉴 jcode `prune_old_backups`：扫描会话目录，删除超过 `max_age_days` 天的 .bak 文件，
+    /// 防止备份文件无限增长占用磁盘。
+    ///
+    /// 此方法为 best-effort：任何单个文件删除失败仅记录日志，不中断整体清理。
+    /// 应在 SessionStore 初始化时以后台任务方式调用（非阻塞主流程）。
+    ///
+    /// # 参数
+    /// - `max_age_days`: 备份最大保留天数，默认 30 天
+    pub async fn prune_old_backups(&self, max_age_days: u64) -> CoreResult<usize> {
+        if !self.storage_dir.exists() {
+            return Ok(0);
+        }
+
+        let mut read_dir = tokio::fs::read_dir(&self.storage_dir).await?;
+        let now = std::time::SystemTime::now();
+        let max_age = std::time::Duration::from_secs(max_age_days * 24 * 60 * 60);
+        let mut pruned = 0usize;
+
+        while let Some(entry) = read_dir.next_entry().await? {
+            let path = entry.path();
+
+            // 仅处理 .bak 文件
+            if path.extension().and_then(|s| s.to_str()) != Some("bak") {
+                continue;
+            }
+
+            // 读取文件修改时间，判断是否过期
+            let metadata = match tokio::fs::metadata(&path).await {
+                Ok(m) => m,
+                Err(_) => continue, // 无法读取元数据，跳过
+            };
+
+            let modified = match metadata.modified() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+
+            let age = match now.duration_since(modified) {
+                Ok(d) => d,
+                Err(_) => continue, // 修改时间在未来（时钟漂移），跳过
+            };
+
+            if age > max_age {
+                match tokio::fs::remove_file(&path).await {
+                    Ok(()) => {
+                        pruned += 1;
+                        debug!("清理过期 .bak 备份: {:?}", path);
+                    }
+                    Err(e) => {
+                        warn!("清理 .bak 备份失败: {:?} - {}", path, e);
+                    }
+                }
+            }
+        }
+
+        if pruned > 0 {
+            info!("已清理 {} 个过期 .bak 备份文件（>{} 天）", pruned, max_age_days);
+        }
+
+        Ok(pruned)
+    }
+
+    /// 后台启动 .bak 备份清理（非阻塞）
+    ///
+    /// 在 SessionStore 初始化时调用，spawn 一个后台任务执行清理。
+    /// 使用 `tokio::spawn` 确保不阻塞主流程，失败仅记录日志。
+    pub fn spawn_backup_prune_task(self: &Arc<Self>, max_age_days: u64) {
+        let store = self.clone();
+        tokio::spawn(async move {
+            // 延迟 5 秒启动，避免与启动期其他初始化竞争 IO
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+
+            tracing::info!("开始后台清理过期 .bak 备份（保留 {} 天）", max_age_days);
+            if let Err(e) = store.prune_old_backups(max_age_days).await {
+                tracing::warn!("后台清理 .bak 备份失败: {}", e);
+            }
+        });
     }
 
     /// 从 SessionData 提取元数据并写入 SQLite 索引
@@ -1379,5 +1473,110 @@ mod tests {
         assert_eq!(saved_ids.len(), n);
         let list = store.list().await.unwrap();
         assert_eq!(list.len(), n);
+    }
+
+    /// 测试 .bak 备份在保存时被创建
+    ///
+    /// 借鉴 jcode `backup_previous_session_file`：保存已存在的会话时应生成 .bak 备份。
+    #[tokio::test]
+    async fn test_bak_backup_created_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let mut data = SessionData {
+            id: session_id.clone(),
+            title: Some("v1".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::New,
+            config: SessionConfig::default(),
+            messages: create_test_messages(),
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model: None,
+        };
+
+        // 第一次保存（无 .bak 生成，因为文件不存在）
+        store.save_data(&data).await.unwrap();
+
+        let bak_path = dir.path().join(format!("{}.bak", session_id));
+        assert!(
+            !bak_path.exists(),
+            "首次保存不应生成 .bak（无旧文件可备份）"
+        );
+
+        // 修改后第二次保存（应生成 .bak）
+        data.title = Some("v2".to_string());
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        store.save_data(&data).await.unwrap();
+
+        assert!(bak_path.exists(), "第二次保存应生成 .bak 备份");
+        // .bak 内容应是 v1
+        let bak_content = tokio::fs::read_to_string(&bak_path).await.unwrap();
+        assert!(bak_content.contains("v1"), ".bak 应保留上一版内容");
+    }
+
+    /// 测试 prune_old_backups 清理过期 .bak 文件
+    ///
+    /// 借鉴 jcode `prune_old_backups`：超过 max_age_days 的 .bak 应被清理，
+    /// 新于 max_age_days 的应保留。
+    #[tokio::test]
+    async fn test_prune_old_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        // 1. 创建一个"旧" .bak 文件（修改时间为 60 天前）
+        let old_bak = dir.path().join("old-session.bak");
+        tokio::fs::write(&old_bak, b"{}").await.unwrap();
+
+        // 把修改时间设置为 60 天前
+        let old_time = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(60 * 24 * 60 * 60);
+        let _ = filetime::set_file_mtime(
+            &old_bak,
+            filetime::FileTime::from_system_time(old_time),
+        );
+
+        // 2. 创建一个"新" .bak 文件（修改时间为当前）
+        let new_bak = dir.path().join("new-session.bak");
+        tokio::fs::write(&new_bak, b"{}").await.unwrap();
+
+        // 3. 创建一个非 .bak 文件（不应被清理）
+        let json_file = dir.path().join("session.json");
+        tokio::fs::write(&json_file, b"{}").await.unwrap();
+
+        // 执行清理：保留 30 天
+        let pruned = store.prune_old_backups(30).await.unwrap();
+
+        // 应清理 1 个（旧的）
+        assert_eq!(pruned, 1, "应清理 1 个过期 .bak 文件");
+        assert!(!old_bak.exists(), "旧 .bak 应被删除");
+        assert!(new_bak.exists(), "新 .bak 应保留");
+        assert!(json_file.exists(), "非 .bak 文件不应被清理");
+    }
+
+    /// 测试 prune_old_backups 在空目录上不报错
+    #[tokio::test]
+    async fn test_prune_old_backups_empty_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let pruned = store.prune_old_backups(30).await.unwrap();
+        assert_eq!(pruned, 0, "空目录应清理 0 个文件");
+    }
+
+    /// 测试 prune_old_backups 在不存在的目录上不报错
+    #[tokio::test]
+    async fn test_prune_old_backups_nonexistent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let nonexistent = dir.path().join("does-not-exist");
+        let store = SessionStore::new(nonexistent);
+
+        let pruned = store.prune_old_backups(30).await.unwrap();
+        assert_eq!(pruned, 0, "不存在的目录应清理 0 个文件");
     }
 }

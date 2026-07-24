@@ -29,6 +29,62 @@ use std::sync::Mutex;
 use tracing::{debug, info, warn};
 
 // =============================================================================
+// 压缩常量体系（借鉴 jcode `compaction-core::constants`）
+// =============================================================================
+// 统一管理上下文压缩相关的阈值和系数，便于全局调整和测试。
+// 对标 jcode 的 DEFAULT_TOKEN_BUDGET / COMPACTION_THRESHOLD /
+// CRITICAL_THRESHOLD / EMERGENCY_TOOL_RESULT_MAX_CHARS / CHARS_PER_TOKEN。
+
+/// 默认 Token 预算（与 TokenBudget::default 的 total_capacity 对齐）
+pub const DEFAULT_TOKEN_BUDGET: usize = 200_000;
+
+/// 常规压缩阈值比例（0.80 = 80% 触发常规压缩）
+///
+/// 借鉴 jcode `COMPACTION_THRESHOLD = 0.80`：当 token 使用量达到
+/// `total_capacity * 0.80` 时，触发常规压缩（工具结果截断 + 历史裁剪）。
+pub const COMPACTION_THRESHOLD_RATIO: f64 = 0.80;
+
+/// 紧急压缩阈值比例（0.95 = 95% 触发紧急截断）
+///
+/// 借鉴 jcode `CRITICAL_THRESHOLD = 0.95`：当 token 使用量达到
+/// `total_capacity * 0.95` 时，触发紧急截断（无视配对关系，强制丢弃最旧消息）。
+pub const CRITICAL_THRESHOLD_RATIO: f64 = 0.95;
+
+/// 紧急压缩时单条工具结果的最大字符数
+///
+/// 借鉴 jcode `EMERGENCY_TOOL_RESULT_MAX_CHARS = 4000`：
+/// 紧急压缩时将每条工具结果截断到 4000 字符，最大限度释放空间。
+pub const EMERGENCY_TOOL_RESULT_MAX_CHARS: usize = 4_000;
+
+/// 字符到 Token 的估算系数（1 token ≈ 4 字符）
+///
+/// 借鉴 jcode `CHARS_PER_TOKEN = 4`：用于在没有 tokenizer 时快速估算 token 数。
+/// 此系数对英文较准，中文略偏低（中文约 1.5-2 字符/token），
+/// 但作为紧急估算的兜底系数已足够稳定。
+pub const CHARS_PER_TOKEN: usize = 4;
+
+/// 计算"达到常规压缩阈值"时的 token 数
+///
+/// `threshold = total_capacity * COMPACTION_THRESHOLD_RATIO`
+pub fn compaction_threshold_tokens(total_capacity: usize) -> usize {
+    ((total_capacity as f64) * COMPACTION_THRESHOLD_RATIO) as usize
+}
+
+/// 计算"达到紧急压缩阈值"时的 token 数
+///
+/// `threshold = total_capacity * CRITICAL_THRESHOLD_RATIO`
+pub fn critical_threshold_tokens(total_capacity: usize) -> usize {
+    ((total_capacity as f64) * CRITICAL_THRESHOLD_RATIO) as usize
+}
+
+/// 从字符数快速估算 token 数（兜底估算，非精确）
+///
+/// 借鉴 jcode `approx_tokens_from_chars`：`chars / CHARS_PER_TOKEN`。
+pub fn approx_tokens_from_chars(chars: usize) -> usize {
+    chars / CHARS_PER_TOKEN
+}
+
+// =============================================================================
 // 项目指令文件加载（层级发现）
 // =============================================================================
 
@@ -57,19 +113,46 @@ fn find_instruction_file(dir: &Path) -> Option<PathBuf> {
 
 /// 查找用户级全局指令文件
 ///
-/// 位置：`~/.cncoder/CNCODER.md` 或 `~/.claude/CLAUDE.md`
+/// 发现顺序（优先级从高到低）：
+/// 1. `~/.cncoder/CNCODER.md`（cncoder 原生）
+/// 2. `~/.config/cncoder/CNCODER.md`（XDG 标准，借鉴 jcode 的多路径查找）
+/// 3. `~/.claude/CLAUDE.md`（Claude Code 兼容）
 fn find_global_instructions() -> Option<PathBuf> {
+    let file_names = ["CNCODER.md", "AGENTS.md", "CLAUDE.md"];
+
+    // 1. ~/.cncoder/（cncoder 原生主目录）
     if let Some(home) = dirs::home_dir() {
-        for dir_name in &[".cncoder", ".claude"] {
-            let dir = home.join(dir_name);
-            for file_name in &["CNCODER.md", "AGENTS.md", "CLAUDE.md"] {
-                let path = dir.join(file_name);
-                if path.is_file() {
-                    return Some(path);
-                }
+        let dir = home.join(".cncoder");
+        for file_name in &file_names {
+            let path = dir.join(file_name);
+            if path.is_file() {
+                return Some(path);
             }
         }
     }
+
+    // 2. ~/.config/cncoder/（XDG 标准路径，Linux 环境常用）
+    if let Some(config_dir) = dirs::config_dir() {
+        let dir = config_dir.join("cncoder");
+        for file_name in &file_names {
+            let path = dir.join(file_name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    // 3. ~/.claude/（Claude Code 兼容）
+    if let Some(home) = dirs::home_dir() {
+        let dir = home.join(".claude");
+        for file_name in &file_names {
+            let path = dir.join(file_name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
     None
 }
 
@@ -525,6 +608,28 @@ impl TokenBudget {
     /// 是否超过压缩阈值
     pub fn needs_compaction(&self, threshold: usize) -> bool {
         self.used > threshold
+    }
+
+    /// 是否达到常规压缩阈值（80%，借鉴 jcode `COMPACTION_THRESHOLD`）
+    ///
+    /// `used > total_capacity * 0.80`
+    pub fn is_compaction_threshold_reached(&self) -> bool {
+        self.used > compaction_threshold_tokens(self.total_capacity)
+    }
+
+    /// 是否达到紧急压缩阈值（95%，借鉴 jcode `CRITICAL_THRESHOLD`）
+    ///
+    /// `used > total_capacity * 0.95`
+    pub fn is_critical_threshold_reached(&self) -> bool {
+        self.used > critical_threshold_tokens(self.total_capacity)
+    }
+
+    /// 当前使用比例（0.0 - 1.0+）
+    pub fn usage_ratio(&self) -> f64 {
+        if self.total_capacity == 0 {
+            return 1.0;
+        }
+        self.used as f64 / self.total_capacity as f64
     }
 
     /// 估算文本的 Token 数量
@@ -2824,6 +2929,14 @@ pub fn emergency_truncate_tool_results(messages: &mut [ChatMessage], max_chars: 
     truncated_count
 }
 
+/// 紧急批量截断工具输出（使用默认 4000 字符上限）
+///
+/// 借鉴 jcode `EMERGENCY_TOOL_RESULT_MAX_CHARS`：在 force_compact 场景下，
+/// 使用 4000 字符作为紧急截断上限，最大限度释放上下文空间。
+pub fn emergency_truncate_tool_results_default(messages: &mut [ChatMessage]) -> usize {
+    emergency_truncate_tool_results(messages, EMERGENCY_TOOL_RESULT_MAX_CHARS)
+}
+
 /// 检测错误是否为请求 payload 过大错误（借鉴 jcode `is_request_payload_too_large_error`）
 ///
 /// 不同 provider 对 payload 过大的表述不同，覆盖常见模式：
@@ -2908,11 +3021,13 @@ pub fn safe_compaction_cutoff(messages: &[ChatMessage], initial_cutoff: usize) -
     0
 }
 
-/// 安全截断到字符边界
+/// 按字节截断到最近的 UTF-8 字符边界（借鉴 jcode `truncate_str_boundary`）
 ///
-/// 当 max_bytes 落在多字节字符中间时，回退到最近的字符边界，
-/// 避免产生无效 UTF-8 序列。
-fn content_char_boundary(s: &str, max_bytes: usize) -> usize {
+/// 如果 `max_bytes` 落在多字节字符中间，向前回退到最近的字符边界，
+/// 避免切坏 UTF-8 多字节字符（如中文、emoji）。
+///
+/// 返回安全截断点的字节偏移（可直接用于 `&s[..offset]`）。
+pub fn content_char_boundary(s: &str, max_bytes: usize) -> usize {
     if max_bytes >= s.len() {
         return s.len();
     }
@@ -2922,6 +3037,15 @@ fn content_char_boundary(s: &str, max_bytes: usize) -> usize {
         boundary -= 1;
     }
     boundary
+}
+
+/// 安全截断字符串到指定字节上限（不切坏 UTF-8 多字节字符）
+///
+/// 借鉴 jcode `truncate_str_boundary`：返回截断后的字符串切片。
+/// 若 `max_bytes` 落在多字节字符中间，向前回退到最近的字符边界。
+pub fn truncate_str_boundary(s: &str, max_bytes: usize) -> &str {
+    let boundary = content_char_boundary(s, max_bytes);
+    &s[..boundary]
 }
 
 /// 微压缩工具输出
@@ -3429,6 +3553,100 @@ mod tests {
         let long_chinese = "你好世界这是一段很长的中文文本";
         let result = truncate_str(long_chinese, 5);
         assert!(result.ends_with("..."));
+    }
+
+    #[test]
+    fn test_content_char_boundary_ascii() {
+        // ASCII：每个字符 1 字节，boundary 等于 max_bytes
+        assert_eq!(content_char_boundary("hello world", 5), 5);
+        assert_eq!(&"hello world"[..content_char_boundary("hello world", 5)], "hello");
+    }
+
+    #[test]
+    fn test_content_char_boundary_chinese() {
+        // 中文：每个字符 3 字节，截断到 4 字节应回退到 3 字节边界（1 个字符）
+        let s = "你好世界";
+        assert_eq!(s.len(), 12); // 4 个中文字符 = 12 字节
+        // 截断到 4 字节 -> 回退到 3 字节（第一个字符后）
+        assert_eq!(content_char_boundary(s, 4), 3);
+        assert_eq!(&s[..content_char_boundary(s, 4)], "你");
+        // 截断到 6 字节 -> 正好在字符边界
+        assert_eq!(content_char_boundary(s, 6), 6);
+        assert_eq!(&s[..content_char_boundary(s, 6)], "你好");
+    }
+
+    #[test]
+    fn test_content_char_boundary_emoji() {
+        // Emoji：每个 emoji 4 字节
+        let s = "😀😁😂";
+        assert_eq!(s.len(), 12); // 3 个 emoji = 12 字节
+        // 截断到 5 字节 -> 回退到 4 字节（第一个 emoji 后）
+        assert_eq!(content_char_boundary(s, 5), 4);
+        assert_eq!(&s[..content_char_boundary(s, 5)], "😀");
+    }
+
+    #[test]
+    fn test_content_char_boundary_no_truncation_needed() {
+        // max_bytes >= len：返回完整长度
+        assert_eq!(content_char_boundary("hello", 10), 5);
+        assert_eq!(content_char_boundary("你好", 100), 6);
+    }
+
+    #[test]
+    fn test_truncate_str_boundary_function() {
+        // ASCII
+        assert_eq!(truncate_str_boundary("hello world", 5), "hello");
+        // 中文：不切坏多字节字符
+        assert_eq!(truncate_str_boundary("你好世界", 7), "你好"); // 7 -> 6
+        // 完整保留
+        assert_eq!(truncate_str_boundary("hi", 100), "hi");
+    }
+
+    #[test]
+    fn test_compaction_threshold_tokens() {
+        // 200K * 0.80 = 160K
+        assert_eq!(compaction_threshold_tokens(200_000), 160_000);
+        // 100K * 0.80 = 80K
+        assert_eq!(compaction_threshold_tokens(100_000), 80_000);
+    }
+
+    #[test]
+    fn test_critical_threshold_tokens() {
+        // 200K * 0.95 = 190K
+        assert_eq!(critical_threshold_tokens(200_000), 190_000);
+        // 100K * 0.95 = 95K
+        assert_eq!(critical_threshold_tokens(100_000), 95_000);
+    }
+
+    #[test]
+    fn test_approx_tokens_from_chars() {
+        // 4000 字符 / 4 = 1000 tokens
+        assert_eq!(approx_tokens_from_chars(4000), 1000);
+        // 0 字符 = 0 tokens
+        assert_eq!(approx_tokens_from_chars(0), 0);
+        // 3 字符 = 0 tokens（整数除法）
+        assert_eq!(approx_tokens_from_chars(3), 0);
+    }
+
+    #[test]
+    fn test_token_budget_threshold_methods() {
+        let mut budget = TokenBudget::default();
+        // 200K 容量，80% = 160K，95% = 190K
+
+        budget.used = 100_000;
+        assert!(!budget.is_compaction_threshold_reached());
+        assert!(!budget.is_critical_threshold_reached());
+        assert!(budget.usage_ratio() < 0.80);
+
+        budget.used = 170_000;
+        assert!(budget.is_compaction_threshold_reached());
+        assert!(!budget.is_critical_threshold_reached());
+        assert!(budget.usage_ratio() >= 0.80 && budget.usage_ratio() < 0.95);
+
+        budget.used = 195_000;
+        assert!(budget.is_compaction_threshold_reached());
+        assert!(budget.is_critical_threshold_reached());
+        assert!(budget.usage_ratio() >= 0.95);
     }
 
     #[test]
@@ -4000,21 +4218,6 @@ mod tests {
 
         // 至少第 1 层或第 3 层应该有效果
         assert!(result.tool_result_truncated > 0 || result.microcompact_saved > 0 || result.snip_compacted);
-    }
-
-    #[test]
-    fn test_content_char_boundary_ascii() {
-        let s = "hello world";
-        assert_eq!(content_char_boundary(s, 5), 5);
-        assert_eq!(content_char_boundary(s, 100), 11);
-    }
-
-    #[test]
-    fn test_content_char_boundary_cjk() {
-        let s = "你好世界";
-        // "你" 是 3 字节 UTF-8，截断到 4 字节应回退到 3
-        assert_eq!(content_char_boundary(s, 4), 3);
-        assert_eq!(content_char_boundary(s, 6), 6);
     }
 
     #[test]

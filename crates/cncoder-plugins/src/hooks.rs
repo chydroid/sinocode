@@ -419,11 +419,23 @@ impl HookManager {
     ///
     /// 返回所有 Hook 的执行结果。
     /// 如果任何 Hook 返回 proceed=false，则操作被阻止。
+    ///
+    /// 递归保护（借鉴 jcode `hooks_suppressed`）：Hook 命令内若再次调用 cncoder，
+    /// 通过 `CNCODER_HOOK_EVENT` 环境变量检测递归，跳过 Hook 执行避免无限循环。
     pub async fn execute_hooks(
         &self,
         event: HookEvent,
         context: &HookContext,
     ) -> Vec<HookResult> {
+        // 递归保护：如果当前进程是由 Hook 命令启动的子进程，
+        // 则跳过 Hook 执行，避免 hook → cncoder → hook 无限递归
+        if std::env::var("CNCODER_HOOK_EVENT").is_ok() {
+            debug!(
+                "检测到 CNCODER_HOOK_EVENT 环境变量，跳过 Hook 执行（递归保护）"
+            );
+            return Vec::new();
+        }
+
         let mut results = Vec::new();
 
         for hook in &self.hooks {
@@ -524,6 +536,100 @@ impl HookManager {
     /// 按 event 过滤 Hook
     pub fn hooks_for_event(&self, event: &HookEvent) -> Vec<&Hook> {
         self.hooks.iter().filter(|h| &h.event == event).collect()
+    }
+
+    /// 热路径预检：是否为指定事件配置了 Hook（借鉴 jcode `hook_configured`）
+    ///
+    /// 在热路径（如 PreToolUse 前的每次工具调用）先查"是否配置了 hook"，
+    /// 无配置则跳过 payload 构造和 execute_hooks 调用，零开销。
+    ///
+    /// # 示例
+    /// ```ignore
+    /// if hm.hook_configured(&HookEvent::PreToolUse) {
+    ///     let results = hm.execute_hooks(HookEvent::PreToolUse, &context).await;
+    ///     if !hm.should_proceed(&results) { /* 拒绝 */ }
+    /// }
+    /// ```
+    pub fn hook_configured(&self, event: &HookEvent) -> bool {
+        // 递归保护：Hook 子进程内永远返回 false
+        if std::env::var("CNCODER_HOOK_EVENT").is_ok() {
+            return false;
+        }
+        self.hooks
+            .iter()
+            .any(|h| &h.event == event && h.enabled)
+    }
+
+    /// 派发 Observer 事件（fire-and-forget，借鉴 jcode `dispatch_observer`）
+    ///
+    /// 用于非阻塞的事件通知（如 PostToolUse、SessionStart、Stop 等 Observer 类 hook）：
+    /// - spawn 后台 task 执行所有匹配的 async hook
+    /// - 不等待结果，不阻塞 agent 主循环
+    /// - 失败只记日志
+    ///
+    /// 与 `execute_hooks` 的区别：
+    /// - execute_hooks 是同步阻塞的（等待所有 hook 完成后才返回）
+    /// - dispatch_observer 是 fire-and-forget（spawn 后立即返回）
+    ///
+    /// 仅适用于不需要 proceed 判定的 Observer 事件。
+    /// Gate 事件（如 PreToolUse）仍需用 execute_hooks 同步等待。
+    pub fn dispatch_observer(&self, event: HookEvent, context: HookContext) {
+        // 递归保护
+        if std::env::var("CNCODER_HOOK_EVENT").is_ok() {
+            return;
+        }
+
+        // 热路径预检：无配置则直接返回
+        if !self.hook_configured(&event) {
+            return;
+        }
+
+        // 收集匹配的 async Command hook
+        let async_hooks: Vec<Hook> = self
+            .hooks
+            .iter()
+            .filter(|h| h.event == event && h.enabled && h.async_run && h.hook_type == HookType::Command)
+            .cloned()
+            .collect();
+
+        if async_hooks.is_empty() {
+            return;
+        }
+
+        let project_root = self.project_root.clone();
+        let event_name = format!("{:?}", event);
+
+        tokio::spawn(async move {
+            for hook in async_hooks {
+                if let Some(ref command_str) = hook.command {
+                    let command_str = command_str.clone();
+                    let context_str = serde_json::to_string(&context.to_json()).unwrap_or_default();
+                    let timeout_secs = hook.timeout.unwrap_or(30);
+                    let hook_name = hook.name.clone();
+
+                    let temp_manager = HookManager {
+                        hooks: Vec::new(),
+                        settings_path: None,
+                        project_root: project_root.clone(),
+                        llm_provider: None,
+                    };
+
+                    match temp_manager
+                        .run_hook_command(&command_str, &context_str, timeout_secs)
+                        .await
+                    {
+                        Ok(_) => tracing::debug!(
+                            "observer hook '{}' 执行完成（event={}）",
+                            hook_name, event_name
+                        ),
+                        Err(e) => tracing::warn!(
+                            "observer hook '{}' 执行失败（event={}）: {}",
+                            hook_name, event_name, e
+                        ),
+                    }
+                }
+            }
+        });
     }
 
     /// 执行单个 Command Hook
@@ -982,7 +1088,10 @@ impl HookManager {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
-            .current_dir(project_root);
+            .current_dir(project_root)
+            // 递归保护：设置环境变量标记当前进程是 Hook 执行，
+            // 子进程中的 cncoder 检测到此变量后跳过 Hook 执行
+            .env("CNCODER_HOOK_EVENT", "1");
         // R12-F10: 补齐 CREATE_NO_WINDOW，避免 Hook 执行时闪窗
         #[cfg(target_os = "windows")]
         {

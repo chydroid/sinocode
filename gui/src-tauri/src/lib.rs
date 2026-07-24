@@ -666,9 +666,13 @@ impl AppState {
         // 初始化 Agent 模式状态机（默认 Build 模式）
         let mode_state = ModeStateMachine::new();
 
+        // 借鉴 jcode `prune_old_backups`：启动时后台清理过期 .bak 备份（保留 30 天）
+        let session_store = Arc::new(session_store);
+        session_store.spawn_backup_prune_task(30);
+
         let app_state = Self {
             config: Arc::new(RwLock::new(config)),
-            session_store: Arc::new(session_store),
+            session_store,
             router: Arc::new(RwLock::new(router)),
             executor,
             sandbox_guard: Arc::new(RwLock::new(sandbox_guard)),

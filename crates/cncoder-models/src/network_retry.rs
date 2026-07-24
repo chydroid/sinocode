@@ -60,10 +60,11 @@ pub fn classify_message(message: &str) -> Option<String> {
 
 /// 核心分类逻辑：基于错误文本中的标记词判定。
 ///
-/// 借鉴 jcode `classify_text`：覆盖以下网络错误标记：
+/// 借鉴 jcode `classify_text` + `is_transient_transport_error`：覆盖以下网络错误标记：
 /// - TCP 层：connection reset/aborted/refused、broken pipe、host down、no route
 /// - TLS 层：close_notify、peer closed connection、tls handshake eof
-/// - reqwest/hyper：client error (Connect)、connection error
+/// - reqwest/hyper：client error (Connect)、client error (SendRequest)、connection error
+/// - HTTP/2：stream error received、keep-alive timed out、http2 error
 /// - DNS 层：dns error、failed to lookup address、name resolution、could not resolve host
 /// - 超时：operation timed out、timed out、timeout
 /// - 其他：connection closed before message completed、unexpected eof
@@ -78,13 +79,21 @@ fn classify_text(text: &str) -> Option<String> {
         "host is down",
         "no route to host",
         "not connected",
-        // TLS 层异常关闭
+        // TLS 层异常关闭（rustls 指纹）
         "close_notify",
         "peer closed connection",
         "tls handshake eof",
         // reqwest/hyper 包装的连接阶段失败
         "client error (connect)",
+        "client error (sendrequest)",
         "connection error",
+        // HTTP/2 传输层错误（hyper/h2 指纹）
+        "stream error received",
+        "stream error",
+        "keep-alive timed out",
+        "http2 error",
+        "h2 error",
+        "protocol error",
         // DNS 解析失败
         "dns error",
         "failed to lookup address",
@@ -100,13 +109,34 @@ fn classify_text(text: &str) -> Option<String> {
         // 其他连接异常
         "error trying to connect",
         "connection closed before message completed",
+        "connection closed",
         "unexpected eof",
         "end of file before message completed",
+        "io error",
     ];
     if network_markers.iter().any(|marker| text.contains(marker)) {
         return Some("网络连接似乎已中断".to_string());
     }
     None
+}
+
+/// 判定错误是否为瞬时传输层错误（借鉴 jcode `is_transient_transport_error`）
+///
+/// 与 `classify_message` 的区别：此函数专用于 provider 调用的传输层错误识别，
+/// 覆盖 reqwest/hyper/h2/rustls 的具体错误指纹。
+///
+/// 返回 `true` 表示是瞬时传输错误（值得重试），`false` 表示是确定性失败。
+///
+/// # 示例
+///
+/// ```
+/// use cncoder_models::network_retry::is_transient_transport_error;
+///
+/// assert!(is_transient_transport_error("connection reset by peer"));
+/// assert!(!is_transient_transport_error("401 unauthorized"));
+/// ```
+pub fn is_transient_transport_error(message: &str) -> bool {
+    classify_message(message).is_some()
 }
 
 /// 返回当前平台的网络等待计划描述。
@@ -253,6 +283,12 @@ mod tests {
             "client error (Connect): tls handshake eof",
             // 响应体中断
             "error decoding response body: request or response body error: operation timed out",
+            // HTTP/2 stream error（借鉴 jcode h2 指纹）
+            "client error (SendRequest): stream error received: server sent GOAWAY",
+            // h2 protocol error
+            "h2 error: protocol error",
+            // connection closed（独立于 "before message completed"）
+            "connection closed",
         ];
         for error in &real_errors {
             assert!(
@@ -260,6 +296,30 @@ mod tests {
                 "should classify as network interruption: {error}"
             );
         }
+    }
+
+    #[test]
+    fn is_transient_transport_error_matches_jcode_fingerprints() {
+        // 借鉴 jcode `is_transient_transport_error` 单测：覆盖各传输层错误指纹
+        assert!(is_transient_transport_error("connection reset by peer"));
+        assert!(is_transient_transport_error("connection closed"));
+        assert!(is_transient_transport_error("connection refused"));
+        assert!(is_transient_transport_error("broken pipe"));
+        assert!(is_transient_transport_error("timed out"));
+        // rustls 特有
+        assert!(is_transient_transport_error("peer closed connection without sending TLS close_notify"));
+        assert!(is_transient_transport_error("tls handshake eof"));
+        // reqwest 包装
+        assert!(is_transient_transport_error("client error (Connect): operation timed out"));
+        assert!(is_transient_transport_error("client error (SendRequest): http2 error"));
+        // HTTP/2
+        assert!(is_transient_transport_error("stream error received"));
+        assert!(is_transient_transport_error("keep-alive timed out"));
+        // 确定性失败不应匹配
+        assert!(!is_transient_transport_error("401 unauthorized"));
+        assert!(!is_transient_transport_error("403 forbidden"));
+        assert!(!is_transient_transport_error("insufficient_quota"));
+        assert!(!is_transient_transport_error("context length exceeded"));
     }
 
     #[test]

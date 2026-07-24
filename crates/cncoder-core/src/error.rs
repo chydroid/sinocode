@@ -67,44 +67,119 @@ impl CoreError {
     /// 用于 Layer 2 持久重试机制：只有瞬时错误（网络/超时/限流/5xx）才重试，
     /// 永久错误（认证/配置/不支持）直接失败。
     pub fn is_retryable(&self) -> bool {
+        matches!(self.category(), ErrorCategory::Transient)
+    }
+
+    /// 错误分类（借鉴 jcode `ErrorCategory`）
+    ///
+    /// 将错误映射到语义类别，用于遥测统计、重试决策和用户提示。
+    /// `Transient` 类别可重试，其他类别为确定性失败。
+    pub fn category(&self) -> ErrorCategory {
         match self {
-            CoreError::TimeoutError(_) => true,
+            CoreError::TimeoutError(_) => ErrorCategory::ProviderTimeout,
             CoreError::ModelError(msg) => {
                 let lower = msg.to_lowercase();
-                lower.contains("timeout")
-                    || lower.contains("超时")
-                    || lower.contains("429")
-                    || lower.contains("rate limit")
-                    || lower.contains("速率限制")
-                    || lower.contains("too many requests")
+                // 认证失败
+                if lower.contains("401") || lower.contains("unauthorized")
+                    || lower.contains("invalid api key") || lower.contains("invalid x-api-key")
+                    || lower.contains("authentication")
+                {
+                    return ErrorCategory::AuthFailed;
+                }
+                // 限流
+                if lower.contains("429") || lower.contains("rate limit")
+                    || lower.contains("速率限制") || lower.contains("too many requests")
                     || lower.contains("overloaded")
-                    || lower.contains("500")
-                    || lower.contains("502")
-                    || lower.contains("503")
-                    || lower.contains("504")
-                    || lower.contains("529")
+                {
+                    return ErrorCategory::RateLimited;
+                }
+                // 5xx 服务器错误
+                if lower.contains("500") || lower.contains("502") || lower.contains("503")
+                    || lower.contains("504") || lower.contains("529")
                     || lower.contains("internal server error")
                     || lower.contains("bad gateway")
                     || lower.contains("service unavailable")
                     || lower.contains("gateway timeout")
-                    || lower.contains("connection")
-                    || lower.contains("eof")
-                    || lower.contains("reset")
-                    || lower.contains("broken pipe")
-                    || lower.contains("stream")
-                    || lower.contains("network")
+                {
+                    return ErrorCategory::ProviderError;
+                }
+                // 网络错误
+                if lower.contains("timeout") || lower.contains("超时")
+                    || lower.contains("connection") || lower.contains("eof")
+                    || lower.contains("reset") || lower.contains("broken pipe")
+                    || lower.contains("stream") || lower.contains("network")
+                {
+                    return ErrorCategory::Transient;
+                }
+                // 其他模型错误
+                ErrorCategory::ProviderError
             }
-            // IO 错误中只有部分可重试（连接重置等）
+            CoreError::ToolError(_) => ErrorCategory::ToolError,
+            CoreError::SandboxError(_) => ErrorCategory::PermissionDenied,
             CoreError::IoError(e) => {
                 let msg = e.to_string().to_lowercase();
-                msg.contains("connection reset")
-                    || msg.contains("broken pipe")
-                    || msg.contains("timed out")
-                    || msg.contains("temporarily unavailable")
+                if msg.contains("connection reset") || msg.contains("broken pipe")
+                    || msg.contains("timed out") || msg.contains("temporarily unavailable")
+                {
+                    ErrorCategory::Transient
+                } else {
+                    ErrorCategory::Internal
+                }
             }
-            // 不可重试的错误
-            _ => false,
+            CoreError::ContextError(_) => ErrorCategory::ContextLimit,
+            CoreError::SessionError(_) => ErrorCategory::Internal,
+            CoreError::InvalidStateTransition { .. } => ErrorCategory::Internal,
+            CoreError::Internal(_) => ErrorCategory::Internal,
+            CoreError::SerializationError(_) => ErrorCategory::Internal,
         }
+    }
+}
+
+/// 错误类别（借鉴 jcode `ErrorCategory`）
+///
+/// 用于遥测分类和重试决策。`Transient` 可重试，其他为确定性失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorCategory {
+    /// Provider 超时
+    ProviderTimeout,
+    /// 认证失败（401/403/API Key 无效）
+    AuthFailed,
+    /// 限流（429）
+    RateLimited,
+    /// Provider 服务器错误（5xx）
+    ProviderError,
+    /// 瞬时网络错误（连接重置/断流/DNS）
+    Transient,
+    /// 工具执行错误
+    ToolError,
+    /// MCP 协议错误
+    McpError,
+    /// 权限不足
+    PermissionDenied,
+    /// 上下文超限
+    ContextLimit,
+    /// 内部错误（状态/序列化/会话）
+    Internal,
+}
+
+impl ErrorCategory {
+    /// 是否可重试
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            ErrorCategory::Transient
+                | ErrorCategory::ProviderTimeout
+                | ErrorCategory::RateLimited
+                | ErrorCategory::ProviderError
+        )
+    }
+
+    /// 是否应触发 provider 故障转移
+    pub fn should_failover(&self) -> bool {
+        matches!(
+            self,
+            ErrorCategory::ProviderTimeout | ErrorCategory::ProviderError | ErrorCategory::Transient
+        )
     }
 }
 
@@ -136,4 +211,74 @@ mod tests {
         assert!(!CoreError::SessionError("会话不存在".into()).is_retryable());
         assert!(!CoreError::Internal("内部错误".into()).is_retryable());
     }
+
+    #[test]
+    fn test_error_category_classification() {
+        // 超时
+        assert_eq!(
+            CoreError::TimeoutError("推理超时".into()).category(),
+            ErrorCategory::ProviderTimeout
+        );
+        // 认证失败
+        assert_eq!(
+            CoreError::ModelError("401 Unauthorized".into()).category(),
+            ErrorCategory::AuthFailed
+        );
+        assert_eq!(
+            CoreError::ModelError("invalid api key".into()).category(),
+            ErrorCategory::AuthFailed
+        );
+        // 限流
+        assert_eq!(
+            CoreError::ModelError("429 Too Many Requests".into()).category(),
+            ErrorCategory::RateLimited
+        );
+        // 5xx
+        assert_eq!(
+            CoreError::ModelError("503 Service Unavailable".into()).category(),
+            ErrorCategory::ProviderError
+        );
+        // 瞬时网络错误
+        assert_eq!(
+            CoreError::ModelError("connection reset by peer".into()).category(),
+            ErrorCategory::Transient
+        );
+        assert_eq!(
+            CoreError::ModelError("stream interrupted".into()).category(),
+            ErrorCategory::Transient
+        );
+        // 工具错误
+        assert_eq!(
+            CoreError::ToolError("工具不存在".into()).category(),
+            ErrorCategory::ToolError
+        );
+        // 上下文超限
+        assert_eq!(
+            CoreError::ContextError("上下文过长".into()).category(),
+            ErrorCategory::ContextLimit
+        );
+    }
+
+    #[test]
+    fn test_error_category_retryable_and_failover() {
+        // 可重试
+        assert!(ErrorCategory::Transient.is_retryable());
+        assert!(ErrorCategory::ProviderTimeout.is_retryable());
+        assert!(ErrorCategory::RateLimited.is_retryable());
+        assert!(ErrorCategory::ProviderError.is_retryable());
+        // 不可重试
+        assert!(!ErrorCategory::AuthFailed.is_retryable());
+        assert!(!ErrorCategory::ToolError.is_retryable());
+        assert!(!ErrorCategory::PermissionDenied.is_retryable());
+        assert!(!ErrorCategory::ContextLimit.is_retryable());
+        assert!(!ErrorCategory::Internal.is_retryable());
+
+        // 故障转移
+        assert!(ErrorCategory::ProviderTimeout.should_failover());
+        assert!(ErrorCategory::ProviderError.should_failover());
+        assert!(ErrorCategory::Transient.should_failover());
+        assert!(!ErrorCategory::AuthFailed.should_failover());
+        assert!(!ErrorCategory::RateLimited.should_failover());
+    }
+
 }
