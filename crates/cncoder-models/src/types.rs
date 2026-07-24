@@ -550,7 +550,7 @@ pub struct Choice {
 }
 
 /// Token 使用统计
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct Usage {
     /// 输入 Token 数
     pub prompt_tokens: u32,
@@ -569,6 +569,95 @@ pub struct Usage {
     /// 创建缓存所写入的 Token 数（首次缓存写入按 125% 计费）
     #[serde(default)]
     pub cache_creation_input_tokens: u32,
+}
+
+impl Usage {
+    /// 合并 OpenAI 的 `prompt_tokens_details.cached_tokens` 到 `cache_read_input_tokens`
+    ///
+    /// OpenAI 的 usage 结构为：
+    /// ```json
+    /// {"prompt_tokens": N, "prompt_tokens_details": {"cached_tokens": M}}
+    /// ```
+    /// 其中 `cached_tokens` 表示从 prompt cache 命中读取的 token 数，
+    /// 语义等价于 Anthropic 的 `cache_read_input_tokens`。
+    ///
+    /// 调用此方法后，`cache_read_input_tokens` 取 `max(已有值, cached_tokens)`，
+    /// 避免覆盖 Anthropic provider 已填充的值。
+    fn merge_openai_cached_tokens(&mut self, cached_tokens: u32) {
+        if cached_tokens > self.cache_read_input_tokens {
+            self.cache_read_input_tokens = cached_tokens;
+        }
+    }
+}
+
+/// 为 Usage 实现自定义 Deserialize，统一处理 OpenAI/Anthropic 的 cache 字段
+///
+/// 兼容三种格式：
+/// 1. Anthropic: `{"input_tokens": N, "cache_read_input_tokens": M, "cache_creation_input_tokens": K}`
+///    （注意：Anthropic 用 input_tokens 而非 prompt_tokens，但 cncoder 的 provider
+///    层手动构建 Usage，不会走这个 Deserialize；只有 OpenAI 兼容 API 会走）
+/// 2. OpenAI: `{"prompt_tokens": N, "completion_tokens": M, "total_tokens": K,
+///            "prompt_tokens_details": {"cached_tokens": C}}`
+/// 3. 旧格式: `{"prompt_tokens": N, "completion_tokens": M, "total_tokens": K}`
+impl<'de> Deserialize<'de> for Usage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct RawUsage {
+            prompt_tokens: u32,
+            completion_tokens: u32,
+            total_tokens: u32,
+            cache_read_input_tokens: u32,
+            cache_creation_input_tokens: u32,
+            // OpenAI 的嵌套字段：prompt_tokens_details.cached_tokens
+            prompt_tokens_details: Option<PromptTokensDetails>,
+            // Anthropic 的别名（部分兼容 API 可能用这些字段名）
+            input_tokens: Option<u32>,
+            output_tokens: Option<u32>,
+        }
+
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct PromptTokensDetails {
+            cached_tokens: u32,
+        }
+
+        let raw = RawUsage::deserialize(deserializer)?;
+        // 优先用 prompt_tokens（OpenAI），为 0 时回退到 input_tokens（Anthropic 别名）
+        let prompt_tokens = if raw.prompt_tokens > 0 {
+            raw.prompt_tokens
+        } else {
+            raw.input_tokens.unwrap_or(0)
+        };
+        let completion_tokens = if raw.completion_tokens > 0 {
+            raw.completion_tokens
+        } else {
+            raw.output_tokens.unwrap_or(0)
+        };
+        let total_tokens = if raw.total_tokens > 0 {
+            raw.total_tokens
+        } else {
+            prompt_tokens.saturating_add(completion_tokens)
+        };
+
+        let mut usage = Usage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cache_read_input_tokens: raw.cache_read_input_tokens,
+            cache_creation_input_tokens: raw.cache_creation_input_tokens,
+        };
+
+        // 合并 OpenAI 的 prompt_tokens_details.cached_tokens
+        if let Some(details) = raw.prompt_tokens_details {
+            usage.merge_openai_cached_tokens(details.cached_tokens);
+        }
+
+        Ok(usage)
+    }
 }
 
 // =============================================================================

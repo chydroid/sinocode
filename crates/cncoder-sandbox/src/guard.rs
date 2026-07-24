@@ -140,6 +140,16 @@ impl SandboxGuard {
                         PermissionResult::Timeout => ApprovalResult::Denied {
                             reason: "审批超时，用户未响应".to_string(),
                         },
+                        PermissionResult::Queued { request_id } => {
+                            // Queued 状态表示审批已入队但未决，在同步审批流程中视为拒绝
+                            // （异步审批场景应由调用方轮询 check_approval 获取最终结果）
+                            ApprovalResult::Denied {
+                                reason: format!(
+                                    "审批请求已入队（id={}），但同步流程无法等待异步结果",
+                                    request_id
+                                ),
+                            }
+                        }
                     };
                     (approval, Some(request_id))
                 }

@@ -60,6 +60,8 @@ use cncoder_tools::partition::infer_dependencies;
 use cncoder_tools::types::{PermissionPolicy, RiskLevel, ToolExecutionResult};
 use cncoder_tools::error::ToolError;
 use cncoder_plugins::hooks::{HookContext, HookEvent, HookManager};
+use cncoder_sandbox::guard::SandboxGuard;
+use cncoder_sandbox::permission::{OperationRequest, OperationType, RiskLevel as SandboxRiskLevel};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1900,6 +1902,45 @@ pub struct AgentLoop {
     /// 每次 `set_mcp_clients` / `set_mcp_clients_shared` 时重建。
     /// 旧句柄先 abort 再替换，避免重复 watchdog。
     mcp_watchdog_handles: Vec<tokio::task::JoinHandle<()>>,
+
+    /// 沙箱守卫（可选，借鉴 jcode `Registry::execute` 单一拦截入口设计）
+    ///
+    /// 借鉴 jcode 的 `pre_tool` gate 模式：在 agent loop 的工具执行路径中
+    /// 插入 `guard_operation` 调用，让 SandboxGuard 的危险命令检测、路径越界
+    /// 检测、持久化审批规则、审计日志（含 action_tier / permission_request_id）
+    /// 对 agent 自动调用的工具真正生效。
+    ///
+    /// 使用 `Arc<tokio::sync::Mutex<_>>` 包装，因为 `guard_operation` 需要
+    /// `&mut self`，而 AgentLoop 在异步上下文中可能被多处引用。
+    /// 未注入时回退到 None，保持向后兼容（仅依赖 check_pre_tool_use +
+    /// check_config_protection 的内置检查）。
+    sandbox_guard: Option<Arc<tokio::sync::Mutex<SandboxGuard>>>,
+
+    /// 锁定的工具快照（借鉴 jcode `locked_tools`）
+    ///
+    /// 首次推理后将工具列表冻结为快照，后续 turn 一律返回此快照，
+    /// 避免 MCP 工具异步注册或 watchdog 重连导致工具列表变化，
+    /// 进而破坏 provider 的 prompt cache 前缀。
+    ///
+    /// 清空时机：会话切换、rewind、显式 mcp 管理工具调用、
+    /// 以及一次性 MCP 后台注册补齐。
+    locked_tools: Option<Vec<ToolDefinition>>,
+
+    /// MCP 后台注册 race 的一次性 guard（借鉴 jcode `mcp_late_register_resolved`）
+    ///
+    /// MCP 服务器在后台异步连接，首轮快照可能不含 `mcp__*` 工具。
+    /// 此 guard 允许恰好一次重建以拾取后到的 MCP 工具（接受一次
+    /// prompt-cache miss），之后 latch 为 true，防止"波浪式连接"的
+    /// MCP 服务器反复 thrash 缓存。
+    ///
+    /// 重置为 false 的时机：显式 unlock_tools()（如 mcp reload）。
+    mcp_late_register_resolved: bool,
+
+    /// 缓存追踪器（借鉴 jcode `CacheTracker`）
+    ///
+    /// 追踪每次请求的消息前缀哈希，检测 provider prompt cache 是否被
+    /// 意外破坏。当工具列表变化、rewind、会话切换时调用 reset()。
+    cache_tracker: crate::cache_tracker::CacheTracker,
 }
 
 impl Drop for AgentLoop {
@@ -2062,6 +2103,10 @@ impl AgentLoop {
             cancellation_token,
             goal_evaluator,
             mcp_watchdog_handles: Vec::new(),
+            sandbox_guard: None,
+            locked_tools: None,
+            mcp_late_register_resolved: false,
+            cache_tracker: crate::cache_tracker::CacheTracker::new(),
         }
     }
 
@@ -2384,6 +2429,131 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
         }
         true
+    }
+
+    /// 注入沙箱守卫（借鉴 jcode `Registry::execute` 单一拦截入口设计）
+    ///
+    /// 注入后，agent loop 的工具执行路径会在 `check_pre_tool_use` +
+    /// `check_config_protection` 通过后，调用 `guard_operation` 进行：
+    /// - 危险命令检测（sudo / rm -rf / format / mkfs 等）
+    /// - 命令黑名单和 shell 元字符检测
+    /// - 文件路径越界检测（`..` 组件、符号链接保护）
+    /// - 网络域名白名单
+    /// - 持久化审批规则匹配（"总是允许"的规则）
+    /// - 异步用户审批（通过 PermissionRequest notifier）
+    /// - 完整审计日志（含 action_tier / permission_request_id）
+    ///
+    /// 未注入时，agent loop 仅依赖 `check_pre_tool_use` + `check_config_protection`
+    /// 的内置检查，保持向后兼容。
+    pub fn set_sandbox_guard(&mut self, guard: Arc<tokio::sync::Mutex<SandboxGuard>>) {
+        info!("Agent Loop 已注入沙箱守卫，工具执行路径将统一走 guard_operation");
+        self.sandbox_guard = Some(guard);
+    }
+
+    /// 沙箱守卫检查（借鉴 jcode `Registry::execute` 的 pre_tool gate）
+    ///
+    /// 在工具执行前调用 `SandboxGuard::guard_operation`，统一执行：
+    /// 1. 危险命令 / 黑名单 / 路径越界 / 网络白名单的硬性检查
+    /// 2. ActionTier 分级（AutoAllowed / RequiresPermission）
+    /// 3. 必要时构造 PermissionRequest 走异步审批
+    /// 4. 记录审计日志（含 action_tier / permission_request_id）
+    ///
+    /// # 参数
+    /// - `tool_name`: 工具名（write_file / edit_file / run_command / read_file 等）
+    /// - `args`: 工具参数 JSON
+    ///
+    /// # 返回
+    /// - `Ok(())`: 操作允许（自动放行或用户已审批）
+    /// - `Err(reason)`: 操作被拒绝（含拒绝原因，可直接反馈给模型）
+    async fn check_sandbox_guard(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Result<(), String> {
+        let guard = match self.sandbox_guard {
+            Some(ref g) => g.clone(),
+            None => return Ok(()), // 未注入，回退到原行为
+        };
+
+        // 从工具名 + args 推导 OperationRequest
+        let request = match Self::build_operation_request(tool_name, args) {
+            Some(r) => r,
+            None => return Ok(()), // 工具不涉及沙箱检查（如 grep/glob 等只读工具）
+        };
+
+        let mut guard = guard.lock().await;
+        match guard.guard_operation(request).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(format!("{}", e)),
+        }
+    }
+
+    /// 根据工具名和参数构造 OperationRequest
+    ///
+    /// 借鉴 jcode `Registry::execute` 的统一入口设计：
+    /// - 文件写工具（write_file / edit_file / multi_edit / delete_file）→ FileWrite
+    /// - 文件读工具（read_file / grep / glob / ls）→ FileRead
+    /// - 命令执行工具（run_command / bash）→ CommandExecute
+    /// - 网络访问工具（web_fetch / web_search）→ NetworkAccess
+    /// - 其他工具（无沙箱风险）→ None
+    ///
+    /// 风险等级映射：
+    /// - FileRead: Low（自动放行）
+    /// - FileWrite: Medium（需审批，除非持久化规则允许）
+    /// - FileDelete: High（需审批）
+    /// - CommandExecute: High（需审批，含危险命令硬性检测）
+    /// - NetworkAccess: Medium（需审批，含域名白名单）
+    fn build_operation_request(
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<OperationRequest> {
+        let (operation, target, risk) = match tool_name {
+            "write_file" | "edit_file" | "multi_edit" => {
+                let target = args
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (OperationType::FileWrite, target, SandboxRiskLevel::Medium)
+            }
+            "delete_file" => {
+                let target = args
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (OperationType::FileDelete, target, SandboxRiskLevel::High)
+            }
+            "read_file" => {
+                let target = args
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (OperationType::FileRead, target, SandboxRiskLevel::Low)
+            }
+            "run_command" | "bash" => {
+                let target = args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (OperationType::CommandExecute, target, SandboxRiskLevel::High)
+            }
+            "web_fetch" | "web_search" => {
+                let target = args
+                    .get("url")
+                    .or_else(|| args.get("query"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (OperationType::NetworkAccess, target, SandboxRiskLevel::Medium)
+            }
+            // 其他工具不触发沙箱检查
+            _ => return None,
+        };
+
+        Some(OperationRequest::new(operation, target, risk))
     }
 
     /// 内置配置文件保护检查
@@ -2744,6 +2914,94 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
     }
 
+    /// 获取当前可用的工具定义列表（借鉴 jcode `tool_definitions`）
+    ///
+    /// **核心机制**：首次推理后将工具列表冻结为 `locked_tools` 快照，
+    /// 后续 turn 一律返回此快照，避免 MCP 工具异步注册或 watchdog 重连
+    /// 导致工具列表变化，进而破坏 provider 的 prompt cache 前缀。
+    ///
+    /// **MCP 后台注册 race 处理**：MCP 服务器在后台异步连接，首轮快照
+    /// 可能不含 `mcp__*` 工具。此方法允许恰好一次重建以拾取后到的
+    /// MCP 工具（接受一次 prompt-cache miss），之后 latch 为 true，
+    /// 防止"波浪式连接"的 MCP 服务器反复 thrash 缓存。
+    ///
+    /// 清空快照的时机：rewind、undo_rewind、会话切换、显式 mcp 管理工具调用。
+    pub async fn tool_definitions(&mut self) -> Vec<ToolDefinition> {
+        // 若已锁定快照
+        if let Some(ref locked) = self.locked_tools {
+            // 一次性 guard 已 latch：直接返回快照，不再扫描 registry
+            if self.mcp_late_register_resolved {
+                return locked.clone();
+            }
+            // 检测 registry 中是否有快照里没有的 mcp__ 工具
+            if self.registry_has_new_mcp_tools(locked).await {
+                info!(
+                    "MCP 工具在首轮锁定后注册 — 重建一次以暴露它们。\
+                     这是一次有意识的 prompt-cache miss（#206 修复）"
+                );
+                // latch 一次性 guard，清空快照准备重建
+                // 注意：不调用 unlock_tools()，因为它会重新 arm guard
+                self.mcp_late_register_resolved = true;
+                self.locked_tools = None;
+                // 借鉴 jcode：工具列表变化导致 prompt cache 必然失效，重置追踪器
+                self.cache_tracker.reset();
+                // fallthrough 到下方的重建逻辑
+            } else {
+                // 无新 MCP 工具（可能还在连接中），下次 turn 再检查
+                return locked.clone();
+            }
+        }
+
+        // 构建当前工具列表并锁定快照
+        let tools = self.tools.clone();
+        info!("锁定工具列表（{} 个工具）以保持 cache 稳定性", tools.len());
+        self.locked_tools = Some(tools.clone());
+        tools
+    }
+
+    /// 检测 registry 中是否有 locked 快照里没有的 mcp__ 工具
+    ///
+    /// 借鉴 jcode `registry_has_new_mcp_tools`：仅检测 MCP 工具
+    /// （其他工具的异步变化不触发重建）。
+    async fn registry_has_new_mcp_tools(&self, locked: &[ToolDefinition]) -> bool {
+        let registry_names: HashSet<String> = self
+            .executor
+            .registry()
+            .all()
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+
+        registry_names.iter().any(|name| {
+            name.starts_with("mcp__") && !locked.iter().any(|t| t.function.name == *name)
+        })
+    }
+
+    /// 解锁工具快照，下次推理时重建
+    ///
+    /// 借鉴 jcode `unlock_tools`：清空 locked_tools 并重新 arm
+    /// mcp_late_register_resolved guard，以便显式 reload 后能再次检查。
+    pub fn unlock_tools(&mut self) {
+        if self.locked_tools.is_some() {
+            info!("工具列表已解锁 — 下次请求将拾取当前工具");
+            self.locked_tools = None;
+            // 借鉴 jcode：工具列表变化导致 prompt cache 必然失效，重置追踪器
+            self.cache_tracker.reset();
+        }
+        // 重新 arm 一次性 guard，允许下次快照检查 MCP 后台注册
+        self.mcp_late_register_resolved = false;
+    }
+
+    /// 当工具执行可能改变了 registry 时解锁（如 mcp connect/disconnect/reload）
+    ///
+    /// 借鉴 jcode `unlock_tools_if_needed`：仅当 LLM 调用名为 `mcp`
+    /// 的管理工具时才触发解锁。
+    pub fn unlock_tools_if_needed(&mut self, tool_name: &str) {
+        if tool_name == "mcp" {
+            self.unlock_tools();
+        }
+    }
+
     /// 刷新 MCP 工具到工具定义列表和注册表
     ///
     /// 从所有 MCP 客户端获取工具列表，并添加到 self.tools 中，
@@ -2861,6 +3119,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             if cache_dirty {
                 schema_cache.save();
             }
+        }
+
+        // 借鉴 jcode `locked_tools`：MCP 工具列表变化后解锁快照，
+        // 让下次推理重建工具列表（这通常发生在初始化阶段或显式 reload）
+        if self.locked_tools.is_some() {
+            debug!("refresh_mcp_tools 后解锁工具快照（工具列表已变化）");
+            self.locked_tools = None;
+            // 注意：不重置 mcp_late_register_resolved，因为 refresh_mcp_tools
+            // 是显式调用（如 set_mcp_clients），不属于"后台异步注册 race"
         }
     }
 
@@ -3162,8 +3429,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             let model = self.model_name().to_string();
             let mut request = ChatRequest::new(&model, self.messages.clone());
 
-            if !self.tools.is_empty() {
-                request = request.with_tools(self.tools.clone());
+            // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
+            let tools_snapshot = self.tool_definitions().await;
+            if !tools_snapshot.is_empty() {
+                request = request.with_tools(tools_snapshot);
                 // 达到 max_iterations 时禁止工具调用（对标 MiMo-Code toolChoice: "none"）
                 if self.state.max_iterations_nudge_injected {
                     request = request
@@ -3381,6 +3650,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     continue;
                 }
 
+                // 沙箱守卫检查（借鉴 jcode `Registry::execute` 单一拦截入口）
+                // 在 pre_tool hook + config_protection 通过后，调用 guard_operation
+                // 统一执行危险命令检测、路径越界检测、审批流程、审计日志
+                if let Err(reason) = self.check_sandbox_guard(tool_name, &args).await {
+                    warn!("沙箱守卫拒绝工具 '{}': {}", tool_name, reason);
+                    self.messages.push(ChatMessage::tool_result(&tc.id, &reason));
+                    continue;
+                }
+
                 // R15-F4: AgentMode 工具白名单强制检查
                 // Plan/Review/Compose 模式下，只允许白名单内的工具执行
                 if !self.state.agent_mode.is_tool_allowed(tool_name) {
@@ -3397,7 +3675,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 let result = self.executor.execute(tool_name, &args).await;
                 match result {
                     Ok(exec_result) => {
-                        let result_content = if exec_result.success {
+                        let raw_content = if exec_result.success {
                             // E2: 工具成功，归零连续失败计数
                             self.state.consecutive_tool_failures = 0;
                             exec_result.content.unwrap_or_default()
@@ -3409,6 +3687,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 exec_result.error.as_deref().unwrap_or("未知错误")
                             )
                         };
+                        // guard_context_overflow：执行期对单条工具输出做预算控制
+                        // （借鉴 jcode `guard_context_overflow`，防止单条 grep/cat 撑爆历史）
+                        let result_content = crate::context::guard_context_overflow(
+                            tool_name,
+                            &raw_content,
+                            self.context.token_usage(),
+                            self.context.budget().total_capacity,
+                        );
+                        // cap_tool_output_for_history：512KB 硬上限兜底
+                        // （借鉴 jcode `cap_tool_output_for_history`，保护 prompt cache）
+                        let result_content = crate::context::cap_tool_output_for_history(
+                            tool_name,
+                            &result_content,
+                        );
                         self.messages.push(ChatMessage::tool_result(&tc.id, &result_content));
 
                         // 追加工具结果日志
@@ -3521,111 +3813,242 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     }
 
     /// 流式推理，收集完整内容
+    ///
+    /// 借鉴 jcode `track_attempt_output` + mid-stream retry：
+    /// 流式响应中途出错时，已流式输出的 token 不丢弃，通过 retry 续传。
+    /// 最多重试 `MID_STREAM_MAX_RETRIES` 次（默认 2），避免无限循环。
+    /// 重试时追加"继续"指令让模型从断点补全，而非重发整段 prompt。
     async fn infer_stream(
         &self,
         request: ChatRequest,
     ) -> CoreResult<InferResult> {
-        let stream = self
-            .provider
-            .chat_stream(request)
-            .await
-            .map_err(|e| CoreError::ModelError(e.to_string()))?;
-
-        let mut content = String::new();
-        let mut tool_calls_map: std::collections::HashMap<u32, ToolCall> =
+        const MID_STREAM_MAX_RETRIES: u32 = 2;
+        let mut accumulated_content = String::new();
+        let mut accumulated_tool_calls: std::collections::HashMap<u32, ToolCall> =
             std::collections::HashMap::new();
         let mut total_tokens = 0u64;
-        // 追踪流式过程中是否发生错误（对标 MiMo-Code：流中断应传播到 Layer 2/3 重试）
-        let mut stream_error: Option<String> = None;
+        let mut attempts = 0u32;
 
-        futures::pin_mut!(stream);
-        while let Some(chunk_result) = stream.next().await {
-            match chunk_result {
-                Ok(chunk) => {
-                    for choice in chunk.choices {
-                        if let Some(token) = choice.delta.content {
-                            content.push_str(&token);
-                            // R1.3b: 不直接 print! 到 stdout（污染 GUI/TUI 渲染）
-                            // 调用方通过返回的 content 自行渲染
-                            // R1.3c: token 估算改为更准确的字符数估算（4 字符 ≈ 1 token）
-                            total_tokens += (token.chars().count() as u64).div_ceil(4);
-                        }
-                        if let Some(deltas) = choice.delta.tool_calls {
-                            for delta in deltas {
-                                let entry = tool_calls_map
-                                    .entry(delta.index)
-                                    .or_insert_with(|| ToolCall {
-                                        id: String::new(),
-                                        call_type: "function".to_string(),
-                                        function: cncoder_models::types::FunctionCall {
-                                            name: String::new(),
-                                            arguments: String::new(),
-                                        },
-                                    });
-                                if let Some(id) = delta.id {
-                                    entry.id = id;
-                                }
-                                if let Some(name) = delta.name {
-                                    entry.function.name = name;
-                                }
-                                if let Some(args) = delta.arguments {
-                                    entry.function.arguments.push_str(&args);
+        loop {
+            // 构建本次尝试的请求：首次用原 request，重试时追加"继续"指令
+            let attempt_request = if attempts == 0 {
+                request.clone()
+            } else {
+                // 借鉴 jcode `track_attempt_output`：保留已累积的输出，
+                // 追加 assistant 消息（已累积内容）+ user 续写请求
+                let mut msgs = request.messages.clone();
+                msgs.push(ChatMessage::assistant(&accumulated_content));
+                msgs.push(ChatMessage::user(
+                    "[系统提示：你的上一次响应在流式传输中中断。\
+                     请从你中断的地方继续输出，不要重复已输出的内容。]"
+                ));
+                ChatRequest {
+                    model: request.model.clone(),
+                    messages: msgs,
+                    tools: request.tools.clone(),
+                    tool_choice: request.tool_choice.clone(),
+                    max_tokens: request.max_tokens,
+                    temperature: request.temperature,
+                    stream: request.stream,
+                    stop: request.stop.clone(),
+                    extended_thinking: request.extended_thinking.clone(),
+                }
+            };
+
+            let stream = self
+                .provider
+                .chat_stream(attempt_request)
+                .await
+                .map_err(|e| CoreError::ModelError(e.to_string()))?;
+
+            let mut stream_error: Option<String> = None;
+            let mut chunk_content = String::new();
+            let mut chunk_tool_calls: std::collections::HashMap<u32, ToolCall> =
+                std::collections::HashMap::new();
+
+            futures::pin_mut!(stream);
+            while let Some(chunk_result) = stream.next().await {
+                match chunk_result {
+                    Ok(chunk) => {
+                        for choice in chunk.choices {
+                            if let Some(token) = choice.delta.content {
+                                chunk_content.push_str(&token);
+                                total_tokens += (token.chars().count() as u64).div_ceil(4);
+                            }
+                            if let Some(deltas) = choice.delta.tool_calls {
+                                for delta in deltas {
+                                    let entry = chunk_tool_calls
+                                        .entry(delta.index)
+                                        .or_insert_with(|| ToolCall {
+                                            id: String::new(),
+                                            call_type: "function".to_string(),
+                                            function: cncoder_models::types::FunctionCall {
+                                                name: String::new(),
+                                                arguments: String::new(),
+                                            },
+                                        });
+                                    if let Some(id) = delta.id {
+                                        entry.id = id;
+                                    }
+                                    if let Some(name) = delta.name {
+                                        entry.function.name = name;
+                                    }
+                                    if let Some(args) = delta.arguments {
+                                        entry.function.arguments.push_str(&args);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                Err(e) => {
-                    warn!("流式响应块错误: {}", e);
-                    // 记录错误，不再静默吞掉
-                    // 对标 MiMo-Code：流中断应传播为 ModelError，触发 Layer 2/3 重试
-                    stream_error = Some(format!("{}", e));
-                    break;
+                    Err(e) => {
+                        warn!("流式响应块错误: {}", e);
+                        stream_error = Some(format!("{}", e));
+                        break;
+                    }
                 }
             }
-        }
 
-        // R1.3b: 流式结束后不再 println!（避免污染 stdout）
+            // 借鉴 jcode `OpenAIStreamFailure`：根据错误类型决定是否重试
+            if let Some(err) = stream_error {
+                // 无任何内容 → 直接失败
+                if chunk_content.is_empty() && chunk_tool_calls.is_empty() && accumulated_content.is_empty() {
+                    return Err(CoreError::ModelError(format!(
+                        "流式响应中断，未收到任何有效内容: {}",
+                        err
+                    )));
+                }
 
-        // 如果流式过程中发生错误且内容不完整，传播错误以触发重试
-        // 仅当几乎没有收到有效内容时才视为错误（避免因流末尾的小错误丢弃大量有效输出）
-        if let Some(err) = stream_error {
-            if content.is_empty() && tool_calls_map.is_empty() {
-                return Err(CoreError::ModelError(format!(
-                    "流式响应中断，未收到任何有效内容: {}",
-                    err
-                )));
-            }
-            // 有部分内容但流中断 — 记录警告但保留部分结果
-            warn!(
-                "流式响应中断但有部分内容 ({}字符)，保留部分结果。错误: {}",
-                content.len(),
-                err
-            );
-            // 流中断时验证每个 tool_call 的 arguments 是否为合法 JSON
-            // 参数被截断的不完整调用必须丢弃，否则会导致工具执行失败
-            tool_calls_map.retain(|_, tc| {
-                let args_valid = tc.function.arguments.is_empty()
-                    || serde_json::from_str::<serde_json::Value>(&tc.function.arguments).is_ok();
-                if !args_valid {
+                // 有部分内容但流中断
+                // 借鉴 jcode `track_attempt_output`：累积本次尝试的输出
+                accumulated_content.push_str(&chunk_content);
+                for (idx, tc) in chunk_tool_calls {
+                    // 合并 tool_calls（同 index 的追加 arguments）
+                    let entry = accumulated_tool_calls
+                        .entry(idx)
+                        .or_insert_with(|| ToolCall {
+                            id: String::new(),
+                            call_type: "function".to_string(),
+                            function: cncoder_models::types::FunctionCall {
+                                name: String::new(),
+                                arguments: String::new(),
+                            },
+                        });
+                    if !tc.id.is_empty() {
+                        entry.id = tc.id;
+                    }
+                    if !tc.function.name.is_empty() {
+                        entry.function.name = tc.function.name;
+                    }
+                    entry.function.arguments.push_str(&tc.function.arguments);
+                }
+
+                if attempts < MID_STREAM_MAX_RETRIES && self.is_retryable_stream_error(&err) {
+                    attempts += 1;
                     warn!(
-                        "丢弃参数不完整的工具调用 [{}]: arguments 被截断",
-                        tc.function.name
+                        "流式响应中断但有部分内容（累计 {} 字符），尝试重试 {}/{}",
+                        accumulated_content.len(),
+                        attempts,
+                        MID_STREAM_MAX_RETRIES
                     );
+                    continue;
                 }
-                args_valid
+
+                // 重试次数耗尽或错误不可重试，保留部分结果
+                warn!(
+                    "流式响应中断，保留部分结果（累计 {} 字符）。错误: {}",
+                    accumulated_content.len(),
+                    err
+                );
+                // 流中断时丢弃 arguments 不完整的 tool_call
+                accumulated_tool_calls.retain(|_, tc| {
+                    let args_valid = tc.function.arguments.is_empty()
+                        || serde_json::from_str::<serde_json::Value>(&tc.function.arguments).is_ok();
+                    if !args_valid {
+                        warn!(
+                            "丢弃参数不完整的工具调用 [{}]: arguments 被截断",
+                            tc.function.name
+                        );
+                    }
+                    args_valid
+                });
+
+                let mut tool_calls: Vec<(u32, ToolCall)> = accumulated_tool_calls.into_iter().collect();
+                tool_calls.sort_by_key(|(idx, _)| *idx);
+                let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
+                return Ok(InferResult {
+                    content: accumulated_content,
+                    tool_calls,
+                    tokens_used: total_tokens,
+                });
+            }
+
+            // 流式正常完成：累积最终内容
+            accumulated_content.push_str(&chunk_content);
+            for (idx, tc) in chunk_tool_calls {
+                let entry = accumulated_tool_calls
+                    .entry(idx)
+                    .or_insert_with(|| ToolCall {
+                        id: String::new(),
+                        call_type: "function".to_string(),
+                        function: cncoder_models::types::FunctionCall {
+                            name: String::new(),
+                            arguments: String::new(),
+                        },
+                    });
+                if !tc.id.is_empty() {
+                    entry.id = tc.id;
+                }
+                if !tc.function.name.is_empty() {
+                    entry.function.name = tc.function.name;
+                }
+                entry.function.arguments.push_str(&tc.function.arguments);
+            }
+
+            let mut tool_calls: Vec<(u32, ToolCall)> = accumulated_tool_calls.into_iter().collect();
+            tool_calls.sort_by_key(|(idx, _)| *idx);
+            let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
+            return Ok(InferResult {
+                content: accumulated_content,
+                tool_calls,
+                tokens_used: total_tokens,
             });
         }
+    }
 
-        let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
-        tool_calls.sort_by_key(|(idx, _)| *idx);
-        let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
-
-        Ok(InferResult {
-            content,
-            tool_calls,
-            tokens_used: total_tokens,
-        })
+    /// 判断流式错误是否可重试（借鉴 jcode `is_retryable_error`）
+    ///
+    /// 可重试：网络瞬时错误、连接重置、超时
+    /// 不可重试：认证失败、上下文超限、内容过滤
+    fn is_retryable_stream_error(&self, error: &str) -> bool {
+        let lower = error.to_ascii_lowercase();
+        // 不可重试的错误
+        if lower.contains("401")
+            || lower.contains("403")
+            || lower.contains("unauthorized")
+            || lower.contains("forbidden")
+            || lower.contains("context length")
+            || lower.contains("token limit")
+            || lower.contains("content filter")
+            || lower.contains("safety")
+        {
+            return false;
+        }
+        // 可重试的错误：网络瞬时错误
+        lower.contains("connection reset")
+            || lower.contains("broken pipe")
+            || lower.contains("timeout")
+            || lower.contains("timed out")
+            || lower.contains("eof")
+            || lower.contains("unexpected eof")
+            || lower.contains("hyper")
+            || lower.contains("reqwest")
+            || lower.contains("transport")
+            || lower.contains("429")
+            || lower.contains("rate limit")
+            || lower.contains("500")
+            || lower.contains("502")
+            || lower.contains("503")
+            || lower.contains("504")
     }
 
     /// 设置长期记忆管理器
@@ -5747,8 +6170,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             let mut request = ChatRequest::new(model, self.messages.clone());
 
             // 如果有可用工具且默认 provider 支持工具调用，则附加工具定义
-            if !self.tools.is_empty() && self.provider.supports_tools() {
-                request = request.with_tools(self.tools.clone());
+            // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
+            let tools_snapshot = self.tool_definitions().await;
+            if !tools_snapshot.is_empty() && self.provider.supports_tools() {
+                request = request.with_tools(tools_snapshot);
                 // 达到 max_iterations 时禁止工具调用（对标 MiMo-Code toolChoice: "none"）
                 if self.state.max_iterations_nudge_injected {
                     request = request
@@ -5891,9 +6316,22 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let mut request = ChatRequest::new(model, self.messages.clone());
 
         // 如果有可用工具且模型支持工具调用，则附加工具定义
-        if !self.tools.is_empty() && self.provider.supports_tools() {
-            request = request.with_tools(self.tools.clone());
+        // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
+        let tools_snapshot = self.tool_definitions().await;
+        if !tools_snapshot.is_empty() && self.provider.supports_tools() {
+            request = request.with_tools(tools_snapshot);
             request = request.with_tool_choice(cncoder_models::types::ToolChoice::Auto);
+        }
+
+        // 借鉴 jcode `CacheTracker::record_request`：记录前缀哈希以检测 cache 违背
+        if let Some(violation) = self.cache_tracker.record_request(&self.messages) {
+            // 检查是否有已知失效记录可以解释这次违背
+            let invalidations = crate::prompt_cache::cache_invalidation_since(
+                chrono::Utc::now() - chrono::Duration::minutes(5),
+            );
+            let attribution =
+                crate::cache_tracker::attribute_violation(&violation.reason, &invalidations);
+            debug!("CacheTracker: {}", attribution);
         }
 
         // 设置最大输出 Token
@@ -7057,6 +7495,35 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     });
                 if let Some(reason) = self.executor.check_permission(&tc.function.name, &args) {
                     permission_denied_tools.push((tc.clone(), reason));
+                } else {
+                    // 工具入参层密钥检测（借鉴 jcode `scan_tool_input`）
+                    // 在权限检查通过后、实际执行前，扫描参数中的密钥
+                    let findings = crate::secrets_scan::scan_tool_arguments(
+                        &tc.function.name,
+                        &args,
+                    );
+                    if let Some(block_reason) =
+                        crate::secrets_scan::should_block_for_secrets(&findings)
+                    {
+                        // Critical 级别密钥：阻断执行
+                        tracing::warn!(
+                            "工具入参密钥检测阻断: tool={}, findings={}",
+                            tc.function.name,
+                            findings.len()
+                        );
+                        permission_denied_tools.push((tc.clone(), block_reason));
+                    } else if !findings.is_empty() {
+                        // 非阻断性密钥发现：记录警告，允许执行
+                        if let Some(warning) =
+                            crate::secrets_scan::format_tool_args_warning(&findings)
+                        {
+                            tracing::warn!(
+                                "工具入参密钥警告: tool={}, warning={}",
+                                tc.function.name,
+                                warning
+                            );
+                        }
+                    }
                 }
             }
 
@@ -7992,6 +8459,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 warn!("{}", reason);
                                 self.messages
                                     .push(ChatMessage::tool_result(&tc.id, &reason));
+                            } else if let Err(reason) = self
+                                .check_sandbox_guard(&tc.function.name, &args)
+                                .await
+                            {
+                                // 沙箱守卫拒绝（危险命令 / 路径越界 / 审批未通过）
+                                warn!("沙箱守卫拒绝工具 '{}': {}", tc.function.name, reason);
+                                self.messages
+                                    .push(ChatMessage::tool_result(&tc.id, &reason));
                             } else {
                                 filtered_concurrent.push((tc, (tc.function.name.clone(), args)));
                             }
@@ -8309,6 +8784,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     continue;
                 }
 
+                // 沙箱守卫检查（借鉴 jcode `Registry::execute` 单一拦截入口）
+                // 在 pre_tool hook + config_protection 通过后，调用 guard_operation
+                // 统一执行危险命令检测、路径越界检测、审批流程、审计日志
+                if let Err(reason) = self.check_sandbox_guard(&tool_name, &args).await {
+                    warn!("沙箱守卫拒绝工具 '{}': {}", tool_name, reason);
+                    self.messages.push(ChatMessage::tool_result(&call_id, &reason));
+                    continue;
+                }
+
                 // D3: 高风险写操作前自动检查点（对标 Cline 的 shadow git checkpoint）
                 // 在文件写操作执行前，后台创建检查点，便于 /rewind 回滚
                 // 仅对文件写操作触发，限制频率避免检查点爆炸
@@ -8463,6 +8947,21 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         } else {
                             result_content
                         };
+
+                        // guard_context_overflow：执行期对单条工具输出做预算控制
+                        // （借鉴 jcode `guard_context_overflow`，防止单条 grep/cat 撑爆历史）
+                        let result_content = crate::context::guard_context_overflow(
+                            &tool_name,
+                            &result_content,
+                            self.context.token_usage(),
+                            self.context.budget().total_capacity,
+                        );
+                        // cap_tool_output_for_history：512KB 硬上限兜底
+                        // （借鉴 jcode `cap_tool_output_for_history`，保护 prompt cache）
+                        let result_content = crate::context::cap_tool_output_for_history(
+                            &tool_name,
+                            &result_content,
+                        );
 
                         self.messages
                             .push(ChatMessage::tool_result(&call_id, &result_content));
@@ -8665,6 +9164,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 工具执行完成，清理拒绝记录并回到 BuildingPrompt 继续循环
         self.pending_rejected_ids.clear();
+
+        // 借鉴 jcode `unlock_tools_if_needed`：如果本轮执行了 mcp 管理工具
+        // （connect/disconnect/reload），工具列表可能已变化，解锁快照让下次
+        // 推理重建。这里检测本轮所有工具调用是否包含 "mcp"。
+        // 注意：cncoder 目前没有 "mcp" 管理工具，但保留此检测点为未来扩展做准备。
+        // 真正触发解锁的路径是 refresh_mcp_tools() 被显式调用时。
+        for tc in &tool_calls {
+            self.unlock_tools_if_needed(&tc.function.name);
+        }
+
         self.handle_event(AgentEvent::ToolExecutionComplete).await?;
         Ok(())
     }
@@ -9769,8 +10278,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 构建续写请求
             let model = self.model_name().to_string();
             let mut request = ChatRequest::new(model, self.messages.clone());
-            if !self.tools.is_empty() && self.provider.supports_tools() {
-                request = request.with_tools(self.tools.clone());
+            // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
+            let tools_snapshot = self.tool_definitions().await;
+            if !tools_snapshot.is_empty() && self.provider.supports_tools() {
+                request = request.with_tools(tools_snapshot);
                 request = request.with_tool_choice(cncoder_models::types::ToolChoice::Auto);
             }
             request = request.with_max_tokens(self.provider.max_output_tokens());

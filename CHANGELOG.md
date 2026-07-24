@@ -4,6 +4,76 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.98] - 2026-07-25
+
+### 借鉴 jcode 改进：崩溃检测、审批队列、工具入参密钥检测、缓存归因联动
+
+继续深度借鉴 jcode 的优秀设计，实施 PID 崩溃检测、审批队列持久化、工具入参层密钥检测和缓存违背归因联动。
+
+#### 改进#1: PID-based 崩溃检测 [High]
+
+**借鉴**：jcode `restart_snapshot` 的 `pid_alive` 集成。
+
+**实现**：
+- 为 `RestartSnapshot` 添加 `pid: u32` 字段，`save_current_snapshot` 时记录当前进程 PID
+- 新增 `is_pid_alive(pid)` 跨平台函数（Unix: libc::kill(pid, 0)；Windows: OpenProcess）
+- 新增 `is_crash_recovery()` 函数：检查快照中的 PID 是否已退出，判定是否为崩溃恢复
+- 更新 `get_restorable_session()`：若快照 PID 仍存活（多实例启动），跳过自动恢复
+- `#[serde(default)]` 兼容旧格式快照（无 pid 字段）
+- 测试：新增 10 个单元测试覆盖 PID 存活检测、崩溃判定、向后兼容等场景
+
+#### 改进#2: PermissionResult::Queued + 审批队列持久化 [High]
+
+**借鉴**：jcode `safety::ApprovalQueue` 和 `PermissionResult::Queued`。
+
+**实现**：
+- 为 `PermissionResult` 添加 `Queued { request_id }` 变体，支持异步非阻塞审批
+- 新增 `ApprovalQueue` 模块（`cncoder-sandbox/src/approval_queue.rs`）：
+  - `enqueue`/`resolve`/`check` 完整的入队、解决、查询流程
+  - TTL 过期清理：超过默认 300 秒的未决请求自动转为 Timeout
+  - 磁盘持久化：原子写入 `approval-queue.json`，进程崩溃后可恢复
+  - 加载时自动过滤已过期请求（直接标记 Timeout）
+  - 全局单例（OnceLock）+ 便捷函数（enqueue/resolve/check/cleanup_expired）
+- `PermissionResult` 新增 `is_pending()` 和 `queued_request_id()` 方法
+- `SandboxGuard` 的 match 补齐 `Queued` 分支处理
+- 测试：新增 14 个单元测试覆盖入队、解决、过期清理、持久化、全局队列等场景
+
+#### 改进#3: 工具入参层密钥检测 [High]
+
+**借鉴**：jcode `scan_tool_input` 的工具入参密钥扫描。
+
+**实现**：
+- 新增 `scan_tool_arguments(tool_name, args)` 函数：将工具参数 JSON 序列化后扫描密钥
+- 新增 `should_block_for_secrets(findings)` 函数：Critical 级别（私钥、AWS Secret Key）阻断执行
+- 新增 `format_tool_args_warning(findings)` 函数：High/Medium 级别生成非阻断警告
+- 集成到 `AgentLoop` 工具预检查路径（agent.rs:7498）：权限检查通过后、实际执行前扫描
+  - Critical：阻断，加入 `permission_denied_tools`
+  - High/Medium/Low：记录警告日志，允许执行
+- 与 post_edit 扫描互补：post_edit 扫描已写入文件，工具入参扫描在执行前拦截
+- 测试：新增 10 个单元测试覆盖 AWS Key、GitHub Token、私钥、正常参数、分级阻断等场景
+
+#### 改进#4: DocumentedInvalidation + cache miss 检测器联动 [Medium]
+
+**借鉴**：jcode `cache_tracker` 与 `cache_invalidation` 的归因联动。
+
+**实现**：
+- 新增 `attribute_violation_with_time_window(violation_reason, since)` 函数：按时间窗口过滤失效记录
+- 重构 `record_global_request` 集成归因逻辑：
+  1. 检测到前缀哈希违背时，查询自上次请求以来的 `CacheInvalidationRecord`
+  2. 调用 `attribute_violation_with_time_window` 进行归因
+  3. 在日志中同时输出原始违背原因和归因结果
+- 新增 `LAST_REQUEST_TIME` 全局变量跟踪上次请求时间
+- 默认归因窗口 3600 秒（无上次请求时间时回退使用）
+- 测试：新增 4 个单元测试覆盖时间窗口过滤、归因集成、请求时间更新等场景
+
+#### 测试统计
+
+- cncoder-sandbox: 74 个测试通过（+14 新增）
+- cncoder-core cache_tracker: 17 个测试通过（+4 新增）
+- cncoder-core restart_snapshot: 17 个测试通过（+10 新增）
+- cncoder-core secrets_scan: 24 个测试通过（+10 新增）
+- 总计新增 38 个单元测试，全部通过
+
 ## [0.1.97] - 2026-07-24
 
 ### 借鉴 jcode 改进：权限审批流程与消息级 Rewind

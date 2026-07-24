@@ -288,7 +288,18 @@ impl SessionStore {
     pub async fn save_data(&self, data: &SessionData) -> CoreResult<()> {
         self.ensure_dir().await?;
 
-        let json = serde_json::to_string(data)?;
+        // 借鉴 jcode `memorable_session_id`：当 title 为 None 时自动生成可记忆名称
+        // 让用户在 /resume 选择会话时看到 "clever-otter-abc123" 而非空白
+        let data = if data.title.is_none() {
+            let memorable = crate::memorable_name::memorable_name_from_session_id(&data.id);
+            let mut data = data.clone();
+            data.title = Some(memorable);
+            data
+        } else {
+            data.clone()
+        };
+
+        let json = serde_json::to_string(&data)?;
         let session_id = data.id.clone();
         let path = self.session_file_path(&session_id)?;
 
@@ -300,7 +311,7 @@ impl SessionStore {
         debug!("会话数据已保存: {:?}", path);
 
         // 同步更新 SQLite 索引（失败仅记录日志，不影响主流程）
-        self.upsert_index_from_data(data);
+        self.upsert_index_from_data(&data);
 
         Ok(())
     }

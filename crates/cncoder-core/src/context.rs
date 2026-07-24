@@ -63,6 +63,43 @@ pub const EMERGENCY_TOOL_RESULT_MAX_CHARS: usize = 4_000;
 /// 但作为紧急估算的兜底系数已足够稳定。
 pub const CHARS_PER_TOKEN: usize = 4;
 
+/// 上下文溢出保护：总占比阈值（90%）
+///
+/// 借鉴 jcode `CONTEXT_GUARD_THRESHOLD = 0.90`：当工具输出 projected token
+/// 超过 `token_budget * 0.90` 时，对单条输出做截断保护。
+pub const CONTEXT_GUARD_THRESHOLD: f64 = 0.90;
+
+/// 上下文溢出保护：单输出占比上限（30%）
+///
+/// 借鉴 jcode `SINGLE_OUTPUT_MAX_FRACTION = 0.30`：单条工具输出不得超过
+/// `token_budget * 0.30`，否则截断并附说明（防止单条 grep/cat 撑爆历史）。
+pub const SINGLE_OUTPUT_MAX_FRACTION: f64 = 0.30;
+
+/// 图片固定 token 成本（借鉴 jcode `IMAGE_TOKEN_COST = 1600`）
+///
+/// 多模态场景下，单张图片对上下文的占用按固定 1600 token 估算，
+/// 而非用 base64 长度 / 4（后者会高估约 100 倍，导致 triple compaction bug）。
+pub const IMAGE_TOKEN_COST: usize = 1600;
+
+/// hard_compact 起始保留轮数（借鉴 jcode `RECENT_TURNS_TO_KEEP = 10`）
+///
+/// 紧急压缩时，初始尝试保留最近 10 条消息（约 5 轮对话），
+/// 如果仍超预算则二分递减到 `MIN_TURNS_TO_KEEP`。
+pub const RECENT_TURNS_TO_KEEP: usize = 10;
+
+/// hard_compact 最小保留轮数（借鉴 jcode `MIN_TURNS_TO_KEEP = 2`）
+///
+/// 二分递减时的下限：无论预算多紧，至少保留最近 2 条消息，
+/// 确保模型能看到最近的 user/assistant 交互。
+pub const MIN_TURNS_TO_KEEP: usize = 2;
+
+/// 工具输出历史保留最大字符数（借鉴 jcode `MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY = 512KB`）
+///
+/// 工具返回的输出在写入对话历史前，如果超过此阈值则截断并附说明，
+/// 保护 prompt cache、远程协议和会话历史。
+/// 512KB 对应约 128K tokens，足以容纳合理的 grep/cat 输出。
+pub const MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY: usize = 512 * 1024;
+
 /// 计算"达到常规压缩阈值"时的 token 数
 ///
 /// `threshold = total_capacity * COMPACTION_THRESHOLD_RATIO`
@@ -2910,6 +2947,85 @@ pub fn emergency_truncate_tool_result(content: &str, max_chars: usize) -> String
     )
 }
 
+/// 工具输出历史保留截断（借鉴 jcode `cap_tool_output_for_history`）
+///
+/// 工具返回的输出在写入对话历史前，如果超过 `MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY`
+/// (512KB) 则截断并附说明。这是保护 prompt cache、远程协议和会话历史的硬性上限。
+///
+/// 与 `guard_context_overflow` 的区别：
+/// - `guard_context_overflow`：基于当前上下文占比的动态截断（90% / 30% 阈值）
+/// - `cap_tool_output_for_history`：固定 512KB 硬上限，无论上下文占比如何
+///
+/// 两者可以叠加使用：先 `guard_context_overflow` 动态截断，
+/// 再 `cap_tool_output_for_history` 硬上限兜底。
+pub fn cap_tool_output_for_history(tool_name: &str, output: &str) -> String {
+    let char_count = output.chars().count();
+    if char_count <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
+        return output.to_string();
+    }
+
+    let kept = truncate_str_boundary(output, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY);
+    format!(
+        "{}\n\n[Tool output truncated: tool `{}` produced {} chars; kept first {} chars \
+         to protect the remote protocol, session history, and prompt cache. \
+         Use more targeted queries or pagination to retrieve specific sections.]",
+        kept, tool_name, char_count, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY,
+    )
+}
+
+/// 上下文溢出保护：执行期对单条工具输出做预算控制（借鉴 jcode `guard_context_overflow`）
+///
+/// 在工具执行返回后立即检查：当前已用 token + 输出预估 token 是否会超过
+/// `token_budget * 0.90`，或单条输出本身是否超过 `token_budget * 0.30`。
+/// 任一条件命中即对输出做 head+tail 截断并附说明，防止单条 grep/cat
+/// 撑爆上下文与 prompt cache。
+///
+/// 与 `emergency_truncate_tool_result` 的区别：
+/// - `emergency_truncate_tool_result`：用于压缩阶段（已经超限后）
+/// - `guard_context_overflow`：用于执行阶段（预测会超限，提前截断）
+///
+/// # 参数
+/// - `tool_name`: 工具名（用于在截断提示中指明来源）
+/// - `output`: 原始工具输出
+/// - `current_tokens`: 当前已用 token（不含本次输出）
+/// - `token_budget`: 总 token 预算
+///
+/// # 返回
+/// 截断后的输出（如未超限则原样返回）
+pub fn guard_context_overflow(
+    tool_name: &str,
+    output: &str,
+    current_tokens: usize,
+    token_budget: usize,
+) -> String {
+    let output_tokens = approx_tokens_from_chars(output.chars().count());
+    let projected = current_tokens.saturating_add(output_tokens);
+    let threshold_tokens = ((token_budget as f64) * CONTEXT_GUARD_THRESHOLD) as usize;
+    let single_max_tokens = ((token_budget as f64) * SINGLE_OUTPUT_MAX_FRACTION) as usize;
+
+    let needs_truncation = projected > threshold_tokens || output_tokens > single_max_tokens;
+    if !needs_truncation {
+        return output.to_string();
+    }
+
+    // 单输出最大字符数（由 single_max_tokens 反推）
+    let max_chars = single_max_tokens.saturating_mul(CHARS_PER_TOKEN).max(4_000);
+    let kept = truncate_str_boundary(output, max_chars);
+    format!(
+        "{}\n\n⚠️ OUTPUT TRUNCATED: tool `{}` produced {} chars (≈{} tokens); \
+         kept first {} chars to protect context budget (current {}/{}, single-output limit {}). \
+         Use more targeted queries or pagination to retrieve specific sections.",
+        kept,
+        tool_name,
+        output.chars().count(),
+        output_tokens,
+        max_chars,
+        current_tokens,
+        token_budget,
+        single_max_tokens,
+    )
+}
+
 /// 紧急批量截断工具输出（借鉴 jcode `emergency_truncate_tool_results`）
 ///
 /// 遍历消息列表，对 tool 角色的消息内容进行 head+tail 截断。
@@ -2943,13 +3059,365 @@ pub fn emergency_truncate_tool_results_default(messages: &mut [ChatMessage]) -> 
 /// - HTTP 413 Payload Too Large
 /// - "request entity too large"
 /// - "payload too large"
+///
+/// # 413 状态码独立匹配（修复 bug）
+///
+/// 原实现 `lower.contains("413")` 会把 "version 4130" / "id=4134" 等误判为 413 错误。
+/// 借鉴 jcode `contains_independent_status_code`：只在 413 作为独立 token 出现时
+/// 才匹配（前后是非数字字符或字符串边界）。
 pub fn is_request_payload_too_large_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     lower.contains("payload too large")
         || lower.contains("request entity too large")
-        || lower.contains("413")
         || lower.contains("payload_too_large")
         || lower.contains("request too large")
+        || lower.contains("request_too_large")
+        || lower.contains("exceeds the maximum size")
+        || lower.contains("request exceeds the maximum size")
+        || contains_independent_status_code(&lower, "413")
+}
+
+/// 检测字符串中是否包含独立的状态码 token（借鉴 jcode `contains_independent_status_code`）
+///
+/// "独立" 指状态码前后均为非数字字符或字符串边界，避免 "4130" / "1413" 等被误匹配。
+/// 例如：
+/// - "HTTP 413 Payload Too Large" → true（413 前后均为空格）
+/// - "error code: 413" → true
+/// - "version 4130" → false（413 后面是 0）
+/// - "id=1413" → false（413 前面是 1）
+fn contains_independent_status_code(haystack: &str, code: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let code_bytes = code.as_bytes();
+    if code_bytes.is_empty() || bytes.len() < code_bytes.len() {
+        return false;
+    }
+
+    let mut start = 0;
+    while start + code_bytes.len() <= bytes.len() {
+        if &bytes[start..start + code_bytes.len()] == code_bytes {
+            // 检查前一个字符是否为非数字（或边界）
+            let prev_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
+            // 检查后一个字符是否为非数字（或边界）
+            let next_pos = start + code_bytes.len();
+            let next_ok = next_pos >= bytes.len() || !bytes[next_pos].is_ascii_digit();
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        start += 1;
+    }
+    false
+}
+
+/// HTTP 413 错误时按字节预算剥离最老的图片（借鉴 jcode `emergency_strip_large_images`）
+///
+/// 当 provider 返回 413 Payload Too Large 时，往往是因为消息中累积了过多的 inline base64
+/// 图片。此函数从最老的图片开始剥离，直到总字节低于 `byte_budget` 或没有图片可剥离。
+///
+/// 剥离的图片会被替换为文本标记 `[Image omitted during emergency context recovery...]`，
+/// 保留消息结构完整性。
+///
+/// # 图片分类型策略（借鉴 jcode `image 分类型截断`）
+///
+/// - `Base64` 图片：计入 payload 字节预算，超限时优先剥离
+/// - `Url` 图片：不计入 payload（provider 服务端拉取），**永不剥离**
+///
+/// 这样在剥离时能保留 URL 图片的视觉信息，仅移除占用 payload 的 Base64 图片。
+///
+/// # 参数
+/// - `messages`: 消息列表（原地修改）
+/// - `byte_budget`: 图片总字节预算（如 12MB）
+///
+/// # 返回
+/// 被剥离的图片数量
+pub fn emergency_strip_large_images(
+    messages: &mut [ChatMessage],
+    byte_budget: usize,
+) -> usize {
+    use cncoder_models::types::{ContentBlock, ImageSource, MessageContent};
+
+    // 收集所有图片的总字节数（仅 Base64 计入，URL 视为 0）
+    let total_image_bytes: usize = messages
+        .iter()
+        .flat_map(|m| match &m.content {
+            MessageContent::Blocks(blocks) => blocks.iter().collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .filter_map(|b| match b {
+            ContentBlock::Image { source } => match source {
+                ImageSource::Base64 { data, .. } => Some(data.len()),
+                ImageSource::Url { .. } => Some(0), // URL 不占 payload
+            },
+            _ => None,
+        })
+        .sum();
+
+    if total_image_bytes <= byte_budget {
+        return 0; // 未超预算，无需剥离
+    }
+
+    let mut stripped = 0usize;
+    let mut bytes_freed = 0usize;
+    let bytes_to_free = total_image_bytes.saturating_sub(byte_budget);
+
+    // 从最老的消息开始剥离 Base64 图片（URL 图片永不剥离）
+    for msg in messages.iter_mut() {
+        if let MessageContent::Blocks(blocks) = &mut msg.content {
+            for block in blocks.iter_mut() {
+                if let ContentBlock::Image { source } = block {
+                    let img_bytes = match source {
+                        ImageSource::Base64 { data, .. } => data.len(),
+                        ImageSource::Url { .. } => 0,
+                    };
+                    if img_bytes == 0 {
+                        // URL 图片：跳过，永不剥离
+                        continue;
+                    }
+                    // 剥离此 Base64 图片，替换为文本标记
+                    *block = ContentBlock::Text {
+                        text: "[Image omitted during emergency context recovery to fit provider payload limit]".to_string(),
+                    };
+                    stripped += 1;
+                    bytes_freed += img_bytes;
+                    if bytes_freed >= bytes_to_free {
+                        return stripped;
+                    }
+                }
+            }
+        }
+    }
+
+    stripped
+}
+
+/// 图片类型计数（借鉴 jcode `count_images_by_type`）
+///
+/// 用于诊断和日志：统计消息列表中各类图片的数量与字节占用。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageTypeCounts {
+    /// Base64 图片数量
+    pub base64_count: usize,
+    /// Base64 图片总字节数
+    pub base64_bytes: usize,
+    /// URL 图片数量
+    pub url_count: usize,
+}
+
+/// 统计消息列表中各类型图片的数量与字节占用（借鉴 jcode `count_images_by_type`）
+///
+/// 用于 emergency_strip_large_images 前后的诊断对比，观察剥离效果。
+pub fn count_images_by_type(messages: &[ChatMessage]) -> ImageTypeCounts {
+    use cncoder_models::types::{ContentBlock, ImageSource, MessageContent};
+
+    let mut counts = ImageTypeCounts::default();
+    for msg in messages {
+        if let MessageContent::Blocks(blocks) = &msg.content {
+            for block in blocks {
+                if let ContentBlock::Image { source } = block {
+                    match source {
+                        ImageSource::Base64 { data, .. } => {
+                            counts.base64_count += 1;
+                            counts.base64_bytes += data.len();
+                        }
+                        ImageSource::Url { .. } => {
+                            counts.url_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// 带选项的紧急图片剥离（借鉴 jcode `emergency_strip_large_images_with_options`）
+///
+/// 与 [`emergency_strip_large_images`] 的区别：
+/// - `preserve_latest`: 为 true 时，保留最后一条 Base64 图片（即便超预算），
+///   确保模型仍有当前视觉上下文。仅在剥离其他图片后仍未达标时才考虑剥离最新图片。
+///
+/// # 参数
+/// - `messages`: 消息列表（原地修改）
+/// - `byte_budget`: Base64 图片总字节预算
+/// - `preserve_latest`: 是否保留最后一条 Base64 图片
+///
+/// # 返回
+/// 被剥离的图片数量
+pub fn emergency_strip_large_images_with_options(
+    messages: &mut [ChatMessage],
+    byte_budget: usize,
+    preserve_latest: bool,
+) -> usize {
+    use cncoder_models::types::{ContentBlock, ImageSource, MessageContent};
+
+    let counts = count_images_by_type(messages);
+    if counts.base64_bytes <= byte_budget {
+        return 0;
+    }
+
+    // 定位最后一条 Base64 图片的 (msg_idx, block_idx)
+    let mut latest_base64: Option<(usize, usize)> = None;
+    if preserve_latest {
+        for (msg_idx, msg) in messages.iter().enumerate() {
+            if let MessageContent::Blocks(blocks) = &msg.content {
+                for (block_idx, block) in blocks.iter().enumerate() {
+                    if let ContentBlock::Image { source } = block {
+                        if matches!(source, ImageSource::Base64 { .. }) {
+                            latest_base64 = Some((msg_idx, block_idx));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let bytes_to_free = counts.base64_bytes.saturating_sub(byte_budget);
+    let mut stripped = 0usize;
+    let mut bytes_freed = 0usize;
+
+    // 第一遍：剥离所有非"最新"的 Base64 图片
+    for (msg_idx, msg) in messages.iter_mut().enumerate() {
+        if let MessageContent::Blocks(blocks) = &mut msg.content {
+            for (block_idx, block) in blocks.iter_mut().enumerate() {
+                if let ContentBlock::Image { source } = block {
+                    let img_bytes = match source {
+                        ImageSource::Base64 { data, .. } => data.len(),
+                        ImageSource::Url { .. } => 0,
+                    };
+                    if img_bytes == 0 {
+                        continue;
+                    }
+                    // 跳过"最新 Base64 图片"（第一遍保留）
+                    if preserve_latest && latest_base64 == Some((msg_idx, block_idx)) {
+                        continue;
+                    }
+                    *block = ContentBlock::Text {
+                        text: "[Image omitted during emergency context recovery to fit provider payload limit]".to_string(),
+                    };
+                    stripped += 1;
+                    bytes_freed += img_bytes;
+                    if bytes_freed >= bytes_to_free {
+                        return stripped;
+                    }
+                }
+            }
+        }
+    }
+
+    // 第二遍：若仍未达标且 preserve_latest=true，剥离最新图片
+    if preserve_latest && bytes_freed < bytes_to_free {
+        if let Some((msg_idx, block_idx)) = latest_base64 {
+            if let Some(msg) = messages.get_mut(msg_idx) {
+                if let MessageContent::Blocks(blocks) = &mut msg.content {
+                    if let Some(block) = blocks.get_mut(block_idx) {
+                        if let ContentBlock::Image { source } = block {
+                            if let ImageSource::Base64 { data, .. } = source {
+                                let img_bytes = data.len();
+                                *block = ContentBlock::Text {
+                                    text: "[Latest image omitted during emergency context recovery to fit provider payload limit]".to_string(),
+                                };
+                                stripped += 1;
+                                // bytes_freed 用于诊断；此处为最后一次剥离，不再需要判断
+                                let _ = bytes_freed.wrapping_add(img_bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    stripped
+}
+
+/// 紧急压缩：二分递减寻找能装进预算的 cutoff（借鉴 jcode `hard_compact`）
+///
+/// 当上下文超过 `CRITICAL_THRESHOLD_RATIO` (95%) 时，需要紧急压缩。
+/// 借鉴 jcode 的二分递减算法：
+///
+/// 1. 从 `RECENT_TURNS_TO_KEEP` (10) 开始尝试
+/// 2. 用 `safe_compaction_cutoff` 确保 tool_use/tool_result 配对安全
+/// 3. 估算保留段的 token 数
+/// 4. 如果超过预算，将 `turns_to_keep` 减半（下限 `MIN_TURNS_TO_KEEP` = 2）
+/// 5. 重复直到找到第一个能装进预算的 cutoff，或达到下限
+///
+/// 与固定 `keep_recent=4` 的区别：
+/// - 固定值在大上下文窗口下可能浪费预算（保留太少）
+/// - 固定值在小上下文窗口下可能仍超限（保留太多）
+/// - 二分递减自适应：先尝试保留更多，超限才递减
+///
+/// # 参数
+/// - `messages`: 完整消息列表（含 system 消息）
+/// - `token_budget`: 总 token 预算
+///
+/// # 返回
+/// 建议的 cutoff 索引（`messages[..cutoff]` 丢弃，`messages[cutoff..]` 保留）。
+/// 返回 0 表示无法压缩（消息太少或配对失败）。
+pub fn hard_compact_with_binary_decrease(
+    messages: &[ChatMessage],
+    token_budget: usize,
+) -> usize {
+    // 过滤掉 system 消息，只对对话消息计算
+    let conversation_messages: Vec<&ChatMessage> = messages
+        .iter()
+        .filter(|m| m.role != "system")
+        .collect();
+    let active_len = conversation_messages.len();
+
+    // 边界检查
+    if active_len <= MIN_TURNS_TO_KEEP {
+        return 0;
+    }
+
+    // 起始保留轮数：不超过 active_len - 1
+    let mut turns_to_keep = RECENT_TURNS_TO_KEEP.min(active_len.saturating_sub(1));
+
+    loop {
+        // 计算初步 cutoff（在 conversation_messages 索引空间）
+        let initial_cutoff = active_len.saturating_sub(turns_to_keep);
+
+        // 应用 safe_compaction_cutoff 确保 tool_use/tool_result 配对
+        // 注意：safe_compaction_cutoff 接收完整的 messages 切片，我们需要构造一个
+        // 仅含对话消息的切片，然后在 active 索引空间内计算
+        let active_slice: Vec<ChatMessage> = conversation_messages
+            .iter()
+            .map(|m| (*m).clone())
+            .collect();
+        let safe_cutoff = safe_compaction_cutoff(&active_slice, initial_cutoff);
+
+        if safe_cutoff == 0 && initial_cutoff > 0 {
+            // 无法安全配对，尝试更大的 turns_to_keep（更小的 cutoff）
+            if turns_to_keep >= active_len.saturating_sub(1) {
+                return 0; // 已经保留最多仍无法配对
+            }
+            turns_to_keep = (turns_to_keep + 1).min(active_len.saturating_sub(1));
+            continue;
+        }
+
+        // 估算保留段的 token 数
+        let recent = &active_slice[safe_cutoff..];
+        let recent_chars: usize = recent
+            .iter()
+            .map(|m| m.content.as_text().chars().count())
+            .sum();
+        let recent_tokens = approx_tokens_from_chars(recent_chars);
+
+        if recent_tokens <= token_budget {
+            // 找到合适的 cutoff，返回在原 messages 索引空间的等价位置
+            // 由于 messages 可能含 system 消息在前，需要计算偏移
+            let system_count = messages.len().saturating_sub(active_len);
+            return system_count + safe_cutoff;
+        }
+
+        // 仍超预算，二分递减
+        if turns_to_keep <= MIN_TURNS_TO_KEEP {
+            // 已到下限，返回当前 safe_cutoff（即使仍超预算，至少不破坏配对）
+            let system_count = messages.len().saturating_sub(active_len);
+            return system_count + safe_cutoff;
+        }
+
+        turns_to_keep = (turns_to_keep / 2).max(MIN_TURNS_TO_KEEP);
+    }
 }
 
 /// 安全压缩截止点（借鉴 jcode `safe_compaction_cutoff`）
@@ -4351,5 +4819,221 @@ mod tests {
         // 再用空消息列表重建，应重置为 0
         ctx.rebuild_usage_from_messages(&[]);
         assert_eq!(ctx.token_usage(), 0, "重建后 token 使用量应重置为 0");
+    }
+
+    // =========================================================================
+    // emergency_strip_large_images / count_images_by_type 测试（借鉴 jcode）
+    // =========================================================================
+
+    fn make_msg_with_base64_image(text: &str, data_len: usize) -> ChatMessage {
+        use cncoder_models::types::{ContentBlock, ImageSource};
+        let data = "x".repeat(data_len);
+        ChatMessage::user_multimodal(
+            text,
+            vec![("image/png".to_string(), data)],
+        )
+    }
+
+    fn make_msg_with_url_image(text: &str, url: &str) -> ChatMessage {
+        use cncoder_models::types::{ContentBlock, ImageSource, MessageContent};
+        let mut msg = ChatMessage::user(text);
+        msg.content = MessageContent::Blocks(vec![
+            ContentBlock::Text { text: text.to_string() },
+            ContentBlock::Image {
+                source: ImageSource::Url { url: url.to_string() },
+            },
+        ]);
+        msg
+    }
+
+    #[test]
+    fn test_count_images_by_type_empty() {
+        let messages = vec![ChatMessage::user("hello")];
+        let counts = count_images_by_type(&messages);
+        assert_eq!(counts, ImageTypeCounts::default());
+    }
+
+    #[test]
+    fn test_count_images_by_type_mixed() {
+        let messages = vec![
+            make_msg_with_base64_image("msg1", 1000),
+            make_msg_with_url_image("msg2", "https://example.com/a.png"),
+            make_msg_with_base64_image("msg3", 2000),
+            make_msg_with_url_image("msg4", "https://example.com/b.png"),
+        ];
+        let counts = count_images_by_type(&messages);
+        assert_eq!(counts.base64_count, 2);
+        assert_eq!(counts.base64_bytes, 3000);
+        assert_eq!(counts.url_count, 2);
+    }
+
+    #[test]
+    fn test_emergency_strip_no_images() {
+        let mut messages = vec![ChatMessage::user("plain text")];
+        let stripped = emergency_strip_large_images(&mut messages, 1000);
+        assert_eq!(stripped, 0);
+    }
+
+    #[test]
+    fn test_emergency_strip_under_budget() {
+        let mut messages = vec![make_msg_with_base64_image("msg", 500)];
+        // 预算 1000，实际 500，无需剥离
+        let stripped = emergency_strip_large_images(&mut messages, 1000);
+        assert_eq!(stripped, 0);
+    }
+
+    #[test]
+    fn test_emergency_strip_over_budget_strips_oldest_first() {
+        // 三条 Base64 图片消息，分别 1000/2000/3000 字节，总 6000
+        let mut messages = vec![
+            make_msg_with_base64_image("oldest", 1000),
+            make_msg_with_base64_image("middle", 2000),
+            make_msg_with_base64_image("newest", 3000),
+        ];
+        // 预算 3500，需释放 2500 字节
+        // 剥离 oldest(1000) + middle(2000) = 3000 >= 2500，停止
+        let stripped = emergency_strip_large_images(&mut messages, 3500);
+        assert_eq!(stripped, 2);
+
+        // 验证：前两条被替换为文本标记，第三条保留
+        let counts = count_images_by_type(&messages);
+        assert_eq!(counts.base64_count, 1);
+        assert_eq!(counts.base64_bytes, 3000);
+    }
+
+    #[test]
+    fn test_emergency_strip_url_images_never_stripped() {
+        // URL 图片不计入预算，永不剥离
+        let mut messages = vec![
+            make_msg_with_url_image("url1", "https://example.com/a.png"),
+            make_msg_with_url_image("url2", "https://example.com/b.png"),
+        ];
+        // 预算 0（强制触发剥离逻辑），但 URL 图片字节为 0，total=0<=0，不剥离
+        let stripped = emergency_strip_large_images(&mut messages, 0);
+        assert_eq!(stripped, 0);
+
+        let counts = count_images_by_type(&messages);
+        assert_eq!(counts.url_count, 2);
+        assert_eq!(counts.base64_count, 0);
+    }
+
+    #[test]
+    fn test_emergency_strip_mixed_base64_and_url() {
+        // 混合：1 个 URL + 2 个 Base64（各 2000 字节）
+        let mut messages = vec![
+            make_msg_with_url_image("url", "https://example.com/a.png"),
+            make_msg_with_base64_image("b64-1", 2000),
+            make_msg_with_base64_image("b64-2", 2000),
+        ];
+        // 预算 1000，需释放 3000 字节
+        let stripped = emergency_strip_large_images(&mut messages, 1000);
+        // 两个 Base64 都被剥离
+        assert_eq!(stripped, 2);
+
+        // URL 图片应保留
+        let counts = count_images_by_type(&messages);
+        assert_eq!(counts.url_count, 1);
+        assert_eq!(counts.base64_count, 0);
+    }
+
+    #[test]
+    fn test_emergency_strip_with_options_preserve_latest() {
+        // 三条 Base64 图片，分别 1000/1000/5000 字节，总 7000
+        let mut messages = vec![
+            make_msg_with_base64_image("oldest", 1000),
+            make_msg_with_base64_image("middle", 1000),
+            make_msg_with_base64_image("latest", 5000),
+        ];
+        // 预算 1000，需释放 6000 字节
+        // preserve_latest=true：先剥离 oldest+middle(2000)，仍不达标，再剥离 latest(5000)
+        let stripped =
+            emergency_strip_large_images_with_options(&mut messages, 1000, true);
+        // 第一次剥离 oldest+middle=2000，不够；继续剥离 latest
+        // 但 latest 是最后一条，第一遍跳过，第二遍才剥离
+        // 剥离 oldest(1000) + middle(1000) = 2000 < 6000，第二遍剥离 latest(5000) → 总 7000 >= 6000
+        assert_eq!(stripped, 3);
+        let counts = count_images_by_type(&messages);
+        assert_eq!(counts.base64_count, 0);
+    }
+
+    #[test]
+    fn test_emergency_strip_with_options_preserve_latest_keeps_latest_when_enough_freed() {
+        // 三条 Base64 图片：oldest=5000, middle=2000, latest=1000，总 8000
+        let mut messages = vec![
+            make_msg_with_base64_image("oldest", 5000),
+            make_msg_with_base64_image("middle", 2000),
+            make_msg_with_base64_image("latest", 1000),
+        ];
+        // 预算 1500，需释放 6500 字节
+        // preserve_latest=true：剥离 oldest(5000) + middle(2000) = 7000 >= 6500，无需剥离 latest
+        let stripped =
+            emergency_strip_large_images_with_options(&mut messages, 1500, true);
+        assert_eq!(stripped, 2);
+
+        // latest 应保留
+        let counts = count_images_by_type(&messages);
+        assert_eq!(counts.base64_count, 1);
+        assert_eq!(counts.base64_bytes, 1000);
+    }
+
+    #[test]
+    fn test_emergency_strip_with_options_no_preserve_strips_in_order() {
+        // preserve_latest=false：行为应与 emergency_strip_large_images 一致
+        let mut messages1 = vec![
+            make_msg_with_base64_image("oldest", 1000),
+            make_msg_with_base64_image("middle", 2000),
+            make_msg_with_base64_image("newest", 3000),
+        ];
+        let mut messages2 = messages1.clone();
+
+        let s1 = emergency_strip_large_images(&mut messages1, 3500);
+        let s2 =
+            emergency_strip_large_images_with_options(&mut messages2, 3500, false);
+        assert_eq!(s1, s2);
+        assert_eq!(
+            count_images_by_type(&messages1),
+            count_images_by_type(&messages2)
+        );
+    }
+
+    #[test]
+    fn test_emergency_strip_with_options_no_images() {
+        let mut messages = vec![ChatMessage::user("plain text")];
+        let stripped =
+            emergency_strip_large_images_with_options(&mut messages, 1000, true);
+        assert_eq!(stripped, 0);
+    }
+
+    #[test]
+    fn test_emergency_strip_with_options_only_url_images() {
+        let mut messages = vec![
+            make_msg_with_url_image("url1", "https://example.com/a.png"),
+            make_msg_with_url_image("url2", "https://example.com/b.png"),
+        ];
+        // URL 图片不计入预算，base64_bytes=0 <= 0，无需剥离
+        let stripped =
+            emergency_strip_large_images_with_options(&mut messages, 0, true);
+        assert_eq!(stripped, 0);
+    }
+
+    #[test]
+    fn test_emergency_strip_replaces_with_text_marker() {
+        let mut messages = vec![make_msg_with_base64_image("msg", 1000)];
+        let stripped = emergency_strip_large_images(&mut messages, 0);
+        assert_eq!(stripped, 1);
+
+        // 验证图片被替换为文本标记
+        use cncoder_models::types::{ContentBlock, MessageContent};
+        let content = &messages[0].content;
+        match content {
+            MessageContent::Blocks(blocks) => {
+                let has_text_marker = blocks.iter().any(|b| match b {
+                    ContentBlock::Text { text } => text.contains("Image omitted"),
+                    _ => false,
+                });
+                assert!(has_text_marker, "应包含图片剥离文本标记");
+            }
+            _ => panic!("应为 Blocks 变体"),
+        }
     }
 }

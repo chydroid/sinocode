@@ -12,6 +12,8 @@
 
 pub mod agent;
 pub mod agent_mode;
+pub mod active_char_estimate;
+pub mod cache_tracker;
 pub mod checkpoint;
 pub mod circuit_breaker;
 pub mod clarify;
@@ -30,6 +32,7 @@ pub mod error;
 pub mod goal_evaluator;
 pub mod log_redact;
 pub mod max_mode;
+pub mod memorable_name;
 pub mod message_rewind;
 pub mod memory;
 pub mod outcomes;
@@ -67,13 +70,19 @@ pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, Provide
 pub use config_watcher::ConfigWatcher;
 pub use context::{
     CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget,
-    CHARS_PER_TOKEN, COMPACTION_THRESHOLD_RATIO, CRITICAL_THRESHOLD_RATIO,
-    DEFAULT_TOKEN_BUDGET, EMERGENCY_TOOL_RESULT_MAX_CHARS,
-    approx_tokens_from_chars, compaction_threshold_tokens, content_char_boundary,
-    critical_threshold_tokens, emergency_truncate_tool_result, emergency_truncate_tool_results,
+    CHARS_PER_TOKEN, COMPACTION_THRESHOLD_RATIO, CONTEXT_GUARD_THRESHOLD,
+    CRITICAL_THRESHOLD_RATIO, DEFAULT_TOKEN_BUDGET, EMERGENCY_TOOL_RESULT_MAX_CHARS,
+    IMAGE_TOKEN_COST, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY, MIN_TURNS_TO_KEEP,
+    RECENT_TURNS_TO_KEEP, SINGLE_OUTPUT_MAX_FRACTION,
+    approx_tokens_from_chars, cap_tool_output_for_history, compaction_threshold_tokens,
+    content_char_boundary, critical_threshold_tokens, count_images_by_type,
+    emergency_strip_large_images, emergency_strip_large_images_with_options,
+    emergency_truncate_tool_result, emergency_truncate_tool_results,
     emergency_truncate_tool_results_default, generate_init_instructions,
-    load_project_instructions, load_project_instructions_with_cwd,
-    safe_compaction_cutoff, truncate_str_boundary,
+    guard_context_overflow, hard_compact_with_binary_decrease,
+    is_request_payload_too_large_error, load_project_instructions,
+    load_project_instructions_with_cwd, safe_compaction_cutoff, truncate_str_boundary,
+    ImageTypeCounts,
 };
 pub use context_reference::{ContextReference, ExpandedReference, ReferenceType, expand_reference, expand_references_in_text, parse_references};
 pub use context_rebuilder::{BudgetAllocation, CheckpointDecision, ContextRebuildBudget, ContextRebuilder, RebuiltContext};
@@ -99,15 +108,18 @@ pub use message_rewind::{
     compute_rewind_targets, list_rewind_points, rewind_target_count, rewind_to_message,
 };
 pub use restart_snapshot::{
-    clear_snapshot, get_restorable_session, load_snapshot, save_current_snapshot,
-    set_auto_restore_on_next_start, RestartSnapshot, RestartSnapshotSession,
+    clear_snapshot, get_restorable_session, is_crash_recovery, load_snapshot,
+    save_current_snapshot, set_auto_restore_on_next_start, RestartSnapshot, RestartSnapshotSession,
 };
 pub use scaffold::{
     ScaffoldResult, TemplateFile, TemplateType, TemplateVars, create_scaffold, get_post_commands,
     get_template_files, list_templates,
 };
 pub use scheduler::{CronSchedule, ScheduledTask, ScheduleMode, SchedulerEvent, SchedulerHandle, SchedulerRunner, TaskScheduler, parse_cron, parse_interval};
-pub use secrets_scan::{SecretFinding, SecretType, Severity, scan_file, scan_text, format_findings};
+pub use secrets_scan::{
+    SecretFinding, SecretType, Severity, format_findings, format_tool_args_warning,
+    scan_file, scan_text, scan_tool_arguments, should_block_for_secrets,
+};
 pub use session::{Session, SessionConfig, SessionId, SessionSnapshot, SessionStatus};
 pub use session_log::{LogEntry, SessionConfigSnapshot, SessionLog, ToolCallSnapshot};
 pub use session_store::{CostAggregate, SessionData, SessionMetadata, SessionStore};

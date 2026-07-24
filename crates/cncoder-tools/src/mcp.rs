@@ -1715,6 +1715,12 @@ impl McpClient {
 ///
 /// # 返回
 /// watchdog 任务的 JoinHandle，可用于等待任务结束
+///
+/// # 借鉴 jcode `SharedMcpPool` 的 retry-after 抑制
+///
+/// 当重连失败时，记录失败时间并在 `MCP_RECONNECT_SUPPRESSION_SECS` 内
+/// 跳过重连尝试，避免短时间内反复重连已死亡的服务器（"MCP: Skipping
+/// reconnect to '{}' for {}s after recent failure"）。
 pub fn spawn_mcp_health_watchdog(
     client: SharedMcpClient,
     interval: std::time::Duration,
@@ -1722,6 +1728,10 @@ pub fn spawn_mcp_health_watchdog(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
+        // 借鉴 jcode `SharedMcpPool::last_errors`：记录上次重连失败时间，
+        // 在抑制窗口内跳过重连
+        let mut last_reconnect_failure: Option<std::time::Instant> = None;
+        const MCP_RECONNECT_SUPPRESSION_SECS: u64 = 30;
         // 跳过第一次立即触发（启动时刚 initialize 过，无需立即检查）
         ticker.tick().await;
 
@@ -1778,6 +1788,30 @@ pub fn spawn_mcp_health_watchdog(
                     // 第二步：需要重连，执行完整的 health_check（含指数退避）
                     // 此时锁会被 health_check 内部的 stop/start 占用较长时间，
                     // 但这是必要的：重连期间必须独占客户端
+
+                    // 借鉴 jcode `SharedMcpPool::last_errors`：检查是否在抑制窗口内
+                    if let Some(failure_time) = last_reconnect_failure {
+                        let elapsed = failure_time.elapsed();
+                        let suppression = std::time::Duration::from_secs(MCP_RECONNECT_SUPPRESSION_SECS);
+                        if elapsed < suppression {
+                            let remaining = suppression - elapsed;
+                            let server_name = {
+                                let guard = match client.try_lock() {
+                                    Ok(g) => g,
+                                    Err(_) => continue,
+                                };
+                                guard.server_name().to_string()
+                            };
+                            tracing::debug!(
+                                "MCP: 跳过 '{}' 的重连（上次失败 {}s 前，抑制窗口剩余 {}s）",
+                                server_name,
+                                elapsed.as_secs(),
+                                remaining.as_secs()
+                            );
+                            continue;
+                        }
+                    }
+
                     tracing::warn!(
                         "MCP 健康 watchdog：检测到服务器已死，开始重连"
                     );
@@ -1798,10 +1832,14 @@ pub fn spawn_mcp_health_watchdog(
                         tracing::warn!(
                             "MCP 健康 watchdog：重连失败，服务器标记为不健康"
                         );
+                        // 借鉴 jcode：记录失败时间，启动抑制窗口
+                        last_reconnect_failure = Some(std::time::Instant::now());
                     } else {
                         tracing::info!(
                             "MCP 健康 watchdog：重连成功"
                         );
+                        // 重连成功，清除失败记录
+                        last_reconnect_failure = None;
                     }
                 }
             }
@@ -1855,6 +1893,12 @@ pub struct CachedMcpSchema {
     pub tools: Vec<McpTool>,
     /// 缓存时间（RFC3339）
     pub cached_at: String,
+    /// 服务器配置指纹（借鉴 jcode `fingerprint_config`）
+    ///
+    /// 对 command + args + env 计算确定性 hash。
+    /// 配置变更 → 指纹变 → 缓存自动失效，无需 TTL。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_fingerprint: Option<u64>,
 }
 
 /// MCP schema 磁盘缓存
@@ -1944,9 +1988,12 @@ impl McpSchemaCache {
         }
     }
 
-    /// 获取指定服务器的缓存工具列表（若未过期）
+    /// 获取指定服务器的缓存工具列表（若未过期且指纹匹配）
     ///
-    /// 返回 `Some(Vec<McpTool>)` 表示缓存有效，`None` 表示无缓存或已过期。
+    /// 返回 `Some(Vec<McpTool>)` 表示缓存有效，`None` 表示无缓存、已过期或指纹不匹配。
+    ///
+    /// 借鉴 jcode `fingerprint_config`：若提供了 `expected_fingerprint`，
+    /// 则校验缓存中的指纹是否匹配。配置变更 → 指纹变 → 缓存自动失效。
     pub fn get(&self, server_name: &str) -> Option<Vec<McpTool>> {
         let cached = self.schemas.get(server_name)?;
         // 检查缓存年龄
@@ -1966,6 +2013,36 @@ impl McpSchemaCache {
         Some(cached.tools.clone())
     }
 
+    /// 带指纹校验的获取（借鉴 jcode `tools_for`）
+    ///
+    /// 若缓存的 config_fingerprint 与 expected_fingerprint 不匹配，返回 None。
+    pub fn get_with_fingerprint(
+        &self,
+        server_name: &str,
+        expected_fingerprint: u64,
+    ) -> Option<Vec<McpTool>> {
+        let cached = self.schemas.get(server_name)?;
+        // 指纹校验：配置变更 → 指纹变 → 缓存失效
+        if cached.config_fingerprint != Some(expected_fingerprint) {
+            tracing::debug!(
+                "MCP schema 缓存指纹不匹配（server={}, expected={}, actual={:?}）",
+                server_name,
+                expected_fingerprint,
+                cached.config_fingerprint
+            );
+            return None;
+        }
+        // 同时检查 TTL（双保险）
+        if let Ok(cached_at) = chrono::DateTime::parse_from_rfc3339(&cached.cached_at) {
+            let age = chrono::Utc::now()
+                .signed_duration_since(cached_at.with_timezone(&chrono::Utc));
+            if age.num_hours() > MCP_SCHEMA_CACHE_MAX_AGE_HOURS {
+                return None;
+            }
+        }
+        Some(cached.tools.clone())
+    }
+
     /// 更新指定服务器的缓存
     pub fn set(&mut self, server_name: &str, tools: Vec<McpTool>) {
         self.schemas.insert(
@@ -1973,8 +2050,71 @@ impl McpSchemaCache {
             CachedMcpSchema {
                 tools,
                 cached_at: chrono::Utc::now().to_rfc3339(),
+                config_fingerprint: None,
             },
         );
+    }
+
+    /// 带指纹的更新（借鉴 jcode `update`）
+    ///
+    /// 返回 true 表示指纹变化（实际更新），false 表示指纹相同（无需重写）。
+    pub fn set_with_fingerprint(
+        &mut self,
+        server_name: &str,
+        tools: Vec<McpTool>,
+        fingerprint: u64,
+    ) -> bool {
+        let existing = self.schemas.get(server_name);
+        if let Some(cached) = existing {
+            if cached.config_fingerprint == Some(fingerprint) {
+                // 指纹相同，无需更新
+                return false;
+            }
+        }
+        self.schemas.insert(
+            server_name.to_string(),
+            CachedMcpSchema {
+                tools,
+                cached_at: chrono::Utc::now().to_rfc3339(),
+                config_fingerprint: Some(fingerprint),
+            },
+        );
+        true
+    }
+
+    /// 计算服务器配置的指纹（借鉴 jcode `fingerprint_config`）
+    ///
+    /// 对 command + args + env 计算确定性 hash：
+    /// - env 字段排序后 hash（避免顺序差异）
+    /// - args 用分隔符连接（避免 `["a","b"]` 与 `["ab"]` 同 hash）
+    pub fn fingerprint_config(
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+
+        // command
+        command.hash(&mut hasher);
+        // args 用分隔符连接，避免 ["a","b"] 与 ["ab"] 同 hash
+        hasher.write_u8(0xFF); // 分隔符
+        args.iter().for_each(|a| {
+            a.hash(&mut hasher);
+            hasher.write_u8(0x00); // 参数边界
+        });
+
+        // env 排序后 hash
+        hasher.write_u8(0xFE); // 分隔符
+        let mut env_keys: Vec<&String> = env.keys().collect();
+        env_keys.sort();
+        for key in env_keys {
+            key.hash(&mut hasher);
+            hasher.write_u8(0x01); // kv 分隔
+            env.get(key).unwrap().hash(&mut hasher);
+        }
+
+        hasher.finish()
     }
 
     /// 移除指定服务器的缓存

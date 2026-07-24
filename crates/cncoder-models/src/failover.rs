@@ -16,6 +16,47 @@
 // =============================================================================
 
 use crate::network_retry::is_transient_transport_error;
+use serde::{Deserialize, Serialize};
+
+/// 检查错误文本中是否包含独立的状态码（借鉴 jcode `contains_independent_status_code`）
+///
+/// 确保不把 "model version 4130 failed" 误判为 413 错误。
+/// 独立 token 定义：状态码前后是非字母数字字符或字符串边界。
+pub fn contains_independent_status_code(text: &str, code: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let code_lower = code.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let code_bytes = code_lower.as_bytes();
+
+    let mut start = 0;
+    while start + code_bytes.len() <= bytes.len() {
+        if let Some(pos) = lower[start..].find(&code_lower) {
+            let abs_pos = start + pos;
+            let end_pos = abs_pos + code_bytes.len();
+
+            // 检查前驱字符是否为非字母数字（或边界）
+            let prefix_ok = abs_pos == 0 || {
+                let prev = bytes[abs_pos - 1];
+                !prev.is_ascii_alphanumeric()
+            };
+
+            // 检查后继字符是否为非字母数字（或边界）
+            let suffix_ok = end_pos == bytes.len() || {
+                let next = bytes[end_pos];
+                !next.is_ascii_alphanumeric()
+            };
+
+            if prefix_ok && suffix_ok {
+                return true;
+            }
+
+            start = abs_pos + 1;
+        } else {
+            break;
+        }
+    }
+    false
+}
 
 /// 故障转移决策（借鉴 jcode `FailoverDecision`）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,15 +106,17 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
         "quota_exceeded",
         "rate limit",
         "rate_limit",
-        "429",
         "too many requests",
         "payment required",
-        "402",
         "billing",
         "credit balance is too low",
         "exceeded your current quota",
     ];
-    if quota_markers.iter().any(|m| lower.contains(m)) {
+    // 借鉴 jcode `contains_independent_status_code`：确保 429/402 作为独立 token 匹配
+    if quota_markers.iter().any(|m| lower.contains(m))
+        || contains_independent_status_code(&lower, "429")
+        || contains_independent_status_code(&lower, "402")
+    {
         return FailoverDecision::RetryAndMarkUnavailable;
     }
 
@@ -85,12 +128,13 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
         "maximum context length",
         "context window",
         "context length",
-        "413",
         "payload too large",
         "request entity too large",
         "request too large",
     ];
-    if context_markers.iter().any(|m| lower.contains(m)) {
+    if context_markers.iter().any(|m| lower.contains(m))
+        || contains_independent_status_code(&lower, "413")
+    {
         return FailoverDecision::RetryNextProvider;
     }
 
@@ -101,9 +145,7 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
 
     // 4. 认证失败 → 确定性失败，不切换（切换也无法解决）
     let auth_markers = [
-        "401",
         "unauthorized",
-        "403",
         "forbidden",
         "invalid api key",
         "invalid_api_key",
@@ -112,7 +154,10 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
         "permission_denied",
         "permission denied",
     ];
-    if auth_markers.iter().any(|m| lower.contains(m)) {
+    if auth_markers.iter().any(|m| lower.contains(m))
+        || contains_independent_status_code(&lower, "401")
+        || contains_independent_status_code(&lower, "403")
+    {
         return FailoverDecision::None;
     }
 
@@ -136,6 +181,118 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
 /// 仅在配额耗尽、速率限制等确定性故障时返回 true。
 pub fn should_mark_provider_unavailable(error_message: &str) -> bool {
     classify_failover_error_message(error_message).should_mark_unavailable()
+}
+
+// =============================================================================
+// Provider 故障转移用户提示（借鉴 jcode `ProviderFailoverPrompt`）
+// =============================================================================
+// 在 provider 切换前向用户展示成本估算，避免静默切换导致用户对 token 消耗无感知。
+// 提示信息包含：源/目标 provider、失败原因、重发预估 input tokens。
+// =============================================================================
+
+/// 字符到 token 的粗略估算系数
+///
+/// 借鉴 jcode `estimate_tokens_from_chars`：英文约 4 字符/token，
+/// 中文约 1.5 字符/token，混合内容取折中值 3.0 字符/token。
+/// 此估算仅用于用户提示，不参与计费。
+const CHARS_PER_TOKEN: f64 = 3.0;
+
+/// 根据输入字符数粗略估算 token 数（借鉴 jcode `estimate_tokens_from_chars`）
+///
+/// 仅用于 provider 切换前的成本提示，不参与实际计费。
+/// 向上取整以避免低估。
+pub fn estimate_tokens_from_chars(input_chars: usize) -> u64 {
+    if input_chars == 0 {
+        return 0;
+    }
+    let tokens = (input_chars as f64) / CHARS_PER_TOKEN;
+    tokens.ceil() as u64
+}
+
+/// Provider 故障转移用户提示（借鉴 jcode `ProviderFailoverPrompt`）
+///
+/// 在 provider 切换前构造此结构，序列化为带前缀的单行 JSON 用于日志/事件流，
+/// 同时提供 `to_user_notice()` 生成中文用户友好提示（如 "将重发约 1200 input tokens"）。
+///
+/// # 设计目的
+/// - 避免静默切换导致用户对 token 消耗无感知
+/// - 让用户知道失败原因和切换目标，便于排查
+/// - 在重试预算中提供可见的成本估算
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderFailoverPrompt {
+    /// 源 provider 名称（发生故障的）
+    pub from_provider: String,
+    /// 目标 provider 名称（即将切换到的）
+    pub to_provider: String,
+    /// 失败原因（错误消息的摘要，可能截断）
+    pub reason: String,
+    /// 预估重发 input 字符数
+    pub estimated_input_chars: u64,
+    /// 预估重发 input token 数（由 `estimate_tokens_from_chars` 计算）
+    pub estimated_input_tokens: u64,
+}
+
+impl ProviderFailoverPrompt {
+    /// 构造一个新的故障转移提示
+    ///
+    /// # 参数
+    /// - `from_provider`: 源 provider 名称
+    /// - `to_provider`: 目标 provider 名称
+    /// - `reason`: 失败原因（建议传入已截断的错误摘要，避免过长）
+    /// - `estimated_input_chars`: 即将重发的 prompt 字符数
+    pub fn new(
+        from_provider: impl Into<String>,
+        to_provider: impl Into<String>,
+        reason: impl Into<String>,
+        estimated_input_chars: u64,
+    ) -> Self {
+        let estimated_input_tokens = estimate_tokens_from_chars(estimated_input_chars as usize);
+        Self {
+            from_provider: from_provider.into(),
+            to_provider: to_provider.into(),
+            reason: reason.into(),
+            estimated_input_chars,
+            estimated_input_tokens,
+        }
+    }
+
+    /// 生成带前缀的单行 JSON 错误消息（借鉴 jcode `to_error_message`）
+    ///
+    /// 格式：`[provider_failover] {"from_provider":"...","to_provider":"...",...}`
+    /// 便于日志解析和事件流过滤。
+    pub fn to_error_message(&self) -> String {
+        // 序列化为紧凑 JSON（无空白），并压平为单行
+        let json = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
+        // 移除可能的换行（虽然 serde_json 默认不输出换行，但 reason 内可能含 \n）
+        let single_line = json.replace('\n', " ").replace('\r', " ");
+        format!("[provider_failover] {}", single_line)
+    }
+
+    /// 生成中文用户友好提示（借鉴 jcode `to_user_notice`）
+    ///
+    /// 返回示例：`⚠ provider 切换：openai → anthropy（原因：429 Too Many Requests），将重发约 1200 input tokens`
+    pub fn to_user_notice(&self) -> String {
+        // 截断过长的 reason，避免提示框溢出
+        let reason_preview = if self.reason.len() > 120 {
+            format!("{}...", &self.reason[..120])
+        } else {
+            self.reason.clone()
+        };
+
+        format!(
+            "⚠ provider 切换：{} → {}（原因：{}），将重发约 {} input tokens",
+            self.from_provider, self.to_provider, reason_preview, self.estimated_input_tokens
+        )
+    }
+
+    /// 从带前缀的 JSON 消息解析回 `ProviderFailoverPrompt`（借鉴 jcode `parse_error_message`）
+    ///
+    /// 用于测试和日志回放。若前缀不匹配或解析失败返回 `None`。
+    pub fn parse_error_message(message: &str) -> Option<Self> {
+        let prefix = "[provider_failover] ";
+        let json_str = message.strip_prefix(prefix)?;
+        serde_json::from_str(json_str).ok()
+    }
 }
 
 #[cfg(test)]
@@ -264,5 +421,134 @@ mod tests {
         assert!(!FailoverDecision::None.should_mark_unavailable());
         assert!(!FailoverDecision::RetryNextProvider.should_mark_unavailable());
         assert!(FailoverDecision::RetryAndMarkUnavailable.should_mark_unavailable());
+    }
+
+    // =========================================================================
+    // ProviderFailoverPrompt 测试（借鉴 jcode）
+    // =========================================================================
+
+    #[test]
+    fn test_estimate_tokens_from_chars() {
+        // 0 字符 → 0 token
+        assert_eq!(estimate_tokens_from_chars(0), 0);
+        // 3 字符 → 1 token（精确）
+        assert_eq!(estimate_tokens_from_chars(3), 1);
+        // 4 字符 → 2 token（向上取整：4/3=1.33 → 2）
+        assert_eq!(estimate_tokens_from_chars(4), 2);
+        // 3000 字符 → 1000 token
+        assert_eq!(estimate_tokens_from_chars(3000), 1000);
+        // 3001 字符 → 1001 token（向上取整）
+        assert_eq!(estimate_tokens_from_chars(3001), 1001);
+    }
+
+    #[test]
+    fn test_provider_failover_prompt_new() {
+        let prompt = ProviderFailoverPrompt::new(
+            "openai",
+            "anthropic",
+            "429 Too Many Requests",
+            3600,
+        );
+        assert_eq!(prompt.from_provider, "openai");
+        assert_eq!(prompt.to_provider, "anthropic");
+        assert_eq!(prompt.reason, "429 Too Many Requests");
+        assert_eq!(prompt.estimated_input_chars, 3600);
+        // 3600 / 3.0 = 1200 token
+        assert_eq!(prompt.estimated_input_tokens, 1200);
+    }
+
+    #[test]
+    fn test_provider_failover_prompt_to_error_message_roundtrip() {
+        let prompt = ProviderFailoverPrompt::new(
+            "openai",
+            "deepseek",
+            "context length exceeded",
+            9000,
+        );
+        let msg = prompt.to_error_message();
+        assert!(msg.starts_with("[provider_failover] {"));
+        assert!(msg.contains("\"from_provider\":\"openai\""));
+        assert!(msg.contains("\"to_provider\":\"deepseek\""));
+        assert!(msg.contains("\"estimated_input_tokens\":3000"));
+        // 单行：不应包含换行符
+        assert!(!msg.contains('\n'));
+        assert!(!msg.contains('\r'));
+
+        // 往返解析
+        let parsed = ProviderFailoverPrompt::parse_error_message(&msg);
+        assert!(parsed.is_some());
+        assert_eq!(parsed.unwrap(), prompt);
+    }
+
+    #[test]
+    fn test_provider_failover_prompt_to_error_message_newlines_in_reason() {
+        // reason 内含换行符时，应被替换为空格，保持单行
+        let prompt = ProviderFailoverPrompt::new(
+            "openai",
+            "anthropic",
+            "error:\nConnection reset\nby peer",
+            100,
+        );
+        let msg = prompt.to_error_message();
+        assert!(!msg.contains('\n'));
+        assert!(!msg.contains('\r'));
+        // 仍可成功解析
+        let parsed = ProviderFailoverPrompt::parse_error_message(&msg);
+        assert!(parsed.is_some());
+        assert!(parsed.unwrap().reason.contains("Connection reset"));
+    }
+
+    #[test]
+    fn test_provider_failover_prompt_to_user_notice() {
+        let prompt = ProviderFailoverPrompt::new(
+            "openai",
+            "anthropic",
+            "429 Too Many Requests",
+            3600,
+        );
+        let notice = prompt.to_user_notice();
+        assert!(notice.contains("openai"));
+        assert!(notice.contains("anthropic"));
+        assert!(notice.contains("429 Too Many Requests"));
+        assert!(notice.contains("1200"));
+        assert!(notice.contains("input tokens"));
+    }
+
+    #[test]
+    fn test_provider_failover_prompt_to_user_notice_truncates_long_reason() {
+        let long_reason = "x".repeat(200);
+        let prompt = ProviderFailoverPrompt::new("a", "b", long_reason.clone(), 100);
+        let notice = prompt.to_user_notice();
+        // reason 应被截断为 120 字符 + "..."
+        assert!(notice.contains("..."));
+        // 原始 reason 长度 200，截断后不应完整出现
+        assert!(!notice.contains(&long_reason));
+    }
+
+    #[test]
+    fn test_provider_failover_prompt_parse_invalid() {
+        // 前缀不匹配
+        assert!(ProviderFailoverPrompt::parse_error_message("not a failover message").is_none());
+        // 前缀匹配但 JSON 无效
+        assert!(ProviderFailoverPrompt::parse_error_message("[provider_failover] not json").is_none());
+        // 空字符串
+        assert!(ProviderFailoverPrompt::parse_error_message("").is_none());
+    }
+
+    #[test]
+    fn test_provider_failover_prompt_zero_chars() {
+        let prompt = ProviderFailoverPrompt::new("a", "b", "test", 0);
+        assert_eq!(prompt.estimated_input_tokens, 0);
+        let notice = prompt.to_user_notice();
+        assert!(notice.contains("0 input tokens"));
+    }
+
+    #[test]
+    fn test_provider_failover_prompt_equality() {
+        let p1 = ProviderFailoverPrompt::new("a", "b", "reason", 300);
+        let p2 = ProviderFailoverPrompt::new("a", "b", "reason", 300);
+        let p3 = ProviderFailoverPrompt::new("a", "c", "reason", 300);
+        assert_eq!(p1, p2);
+        assert_ne!(p1, p3);
     }
 }

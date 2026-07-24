@@ -958,6 +958,7 @@ mod tests {
                     status_message: Some("检查编辑权限".to_string()),
                     timeout: None,
                     async_run: false,
+                    mode: None,
                 },
                 Hook {
                     name: "bash-check".to_string(),
@@ -971,6 +972,7 @@ mod tests {
                     status_message: Some("检查命令执行权限".to_string()),
                     timeout: None,
                     async_run: false,
+                    mode: None,
                 },
                 Hook {
                     name: "session-start".to_string(),
@@ -984,6 +986,7 @@ mod tests {
                     status_message: None,
                     timeout: None,
                     async_run: false,
+                    mode: None,
                 },
             ],
             commands: vec![

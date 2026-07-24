@@ -7,7 +7,9 @@
 //! 4. 审计日志：完整的操作记录
 //! 5. 沙箱守卫：统一的安全检查入口
 //! 6. OS 级隔离：bubblewrap/sandbox-exec/进程级限制
+//! 7. 审批队列：异步审批请求管理 + TTL 过期清理 + 磁盘持久化
 
+pub mod approval_queue;
 pub mod audit;
 pub mod config;
 pub mod error;
@@ -15,6 +17,7 @@ pub mod guard;
 pub mod os_sandbox;
 pub mod permission;
 
+pub use approval_queue::{ApprovalQueue, QueueEntry};
 pub use audit::{AuditEntry, AuditFilter, AuditLogger};
 pub use config::SandboxConfig;
 pub use error::SandboxError;

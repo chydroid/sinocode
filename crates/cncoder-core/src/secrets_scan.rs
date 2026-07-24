@@ -311,6 +311,115 @@ pub fn count_by_severity(findings: &[SecretFinding], min_severity: Severity) -> 
 }
 
 // =============================================================================
+// 工具入参层密钥检测（借鉴 jcode `scan_tool_input`）
+// =============================================================================
+// 在工具执行前对其参数进行密钥扫描，防止 Agent 将密钥泄露给：
+// 1. 外部命令（如 curl 带认证头、git push 带凭证）
+// 2. 网络请求（如 HTTP 工具的 URL 中包含 token）
+// 3. 文件写入（如将密钥写入日志或配置文件）
+//
+// 与 post_edit 扫描互补：
+// - post_edit 扫描：扫描已写入的文件内容
+// - 工具入参扫描：扫描工具参数，在执行前拦截
+
+/// 扫描工具入参中的密钥（借鉴 jcode `scan_tool_input`）
+///
+/// 将工具名和参数（JSON 序列化）拼接后扫描。
+/// 参数值是 JSON 字符串，密钥模式（如 AKIA...、sk-...）会被正则匹配捕获。
+///
+/// # 参数
+/// - `tool_name`: 工具名称（如 "run_command"、"write_file"）
+/// - `args`: 工具参数（JSON Value）
+///
+/// # 返回
+/// 检测到的密钥列表，按行号排序
+pub fn scan_tool_arguments(tool_name: &str, args: &serde_json::Value) -> Vec<SecretFinding> {
+    // 将参数序列化为 pretty-printed JSON，便于按行定位
+    let args_str = serde_json::to_string_pretty(args).unwrap_or_default();
+
+    // 拼接工具名和参数，扫描整体
+    // 格式：tool: <name>\nargs: <json>
+    let combined = format!("tool: {}\nargs: {}", tool_name, args_str);
+
+    scan_text(&combined)
+}
+
+/// 根据密钥扫描结果决定是否应阻止工具执行
+///
+/// 借鉴 jcode 的分级策略：
+/// - **Critical**（私钥、AWS Secret Key）：阻断执行，返回拒绝原因
+/// - **High 及以下**（API Key、Token、密码等）：不阻断，仅警告
+///   理由：模型可能合理地使用 API Key 配置部署命令等场景，
+///   阻断会干扰正常任务流；Critical 级别的私钥泄露风险过高，必须阻断。
+///
+/// # 参数
+/// - `findings`: 密钥扫描结果
+///
+/// # 返回
+/// - `Some(reason)`: 应阻断执行，`reason` 是拒绝原因
+/// - `None`: 允许执行（可能仍有警告，但不足以阻断）
+pub fn should_block_for_secrets(findings: &[SecretFinding]) -> Option<String> {
+    let critical_count = count_by_severity(findings, Severity::Critical);
+    if critical_count == 0 {
+        return None;
+    }
+
+    // 收集 Critical 级别发现的类型和位置
+    let critical_findings: Vec<&SecretFinding> = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Critical)
+        .collect();
+
+    let details: Vec<String> = critical_findings
+        .iter()
+        .map(|f| format!("{:?} at line {}", f.secret_type, f.line_number))
+        .collect();
+
+    Some(format!(
+        "工具入参包含 {} 个严重级别密钥（{}），执行被阻止以防止密钥泄露。\
+         请将密钥移到环境变量或配置文件中，不要通过工具参数直接传递。",
+        critical_count,
+        details.join(", ")
+    ))
+}
+
+/// 格式化工具入参密钥扫描结果为警告文本（不阻断，仅提示）
+///
+/// 用于 High/Medium/Low 级别发现的非阻断性警告。
+pub fn format_tool_args_warning(findings: &[SecretFinding]) -> Option<String> {
+    if findings.is_empty() {
+        return None;
+    }
+
+    let critical_count = count_by_severity(findings, Severity::Critical);
+    let high_count = count_by_severity(findings, Severity::High);
+    let medium_count = count_by_severity(findings, Severity::Medium);
+
+    let mut output = String::new();
+    output.push_str(&format!(
+        "⚠️  工具入参密钥扫描警告（共 {} 个发现：{} Critical, {} High, {} Medium）：\n",
+        findings.len(),
+        critical_count,
+        high_count,
+        medium_count
+    ));
+
+    for f in findings.iter().take(10) {
+        output.push_str(&format!(
+            "  [{}] 第 {} 行: {} ({:?})\n",
+            f.severity, f.line_number, f.masked_text, f.secret_type
+        ));
+    }
+
+    if findings.len() > 10 {
+        output.push_str(&format!("  ... 还有 {} 个发现未显示\n", findings.len() - 10));
+    }
+
+    output.push_str("\n建议将密钥移到环境变量中，避免通过工具参数直接传递。");
+    Some(output)
+}
+
+// =============================================================================
 // 单元测试
 // =============================================================================
 #[cfg(test)]
@@ -450,5 +559,112 @@ mod tests {
         for i in 1..findings.len() {
             assert!(findings[i - 1].line_number <= findings[i].line_number);
         }
+    }
+
+    #[test]
+    fn test_scan_tool_arguments_detects_aws_key() {
+        let args = serde_json::json!({
+            "command": "export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"
+        });
+        let findings = scan_tool_arguments("run_command", &args);
+        assert!(!findings.is_empty(), "应检测到 AWS Access Key");
+        assert!(findings.iter().any(|f| f.secret_type == SecretType::AwsAccessKeyId));
+    }
+
+    #[test]
+    fn test_scan_tool_arguments_detects_github_token() {
+        let args = serde_json::json!({
+            "command": "git remote add origin https://ghp_1234567890abcdefghijklmnopqrstuvwxyz@github.com/user/repo.git"
+        });
+        let findings = scan_tool_arguments("run_command", &args);
+        assert!(findings.iter().any(|f| f.secret_type == SecretType::GithubToken));
+    }
+
+    #[test]
+    fn test_scan_tool_arguments_detects_private_key() {
+        let args = serde_json::json!({
+            "content": "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA..."
+        });
+        let findings = scan_tool_arguments("write_file", &args);
+        assert!(findings.iter().any(|f| f.secret_type == SecretType::PrivateKey));
+        assert!(findings.iter().any(|f| f.severity == Severity::Critical));
+    }
+
+    #[test]
+    fn test_scan_tool_arguments_clean_args() {
+        let args = serde_json::json!({
+            "command": "ls -la",
+            "cwd": "/tmp"
+        });
+        let findings = scan_tool_arguments("run_command", &args);
+        assert!(findings.is_empty(), "正常参数不应检测到密钥");
+    }
+
+    #[test]
+    fn test_should_block_for_secrets_critical() {
+        let findings = vec![SecretFinding {
+            secret_type: SecretType::PrivateKey,
+            matched_text: "-----BEGIN RSA PRIVATE KEY-----".to_string(),
+            masked_text: "----****-----".to_string(),
+            line_number: 1,
+            column: 1,
+            severity: Severity::Critical,
+        }];
+        let result = should_block_for_secrets(&findings);
+        assert!(result.is_some(), "Critical 级别应阻断");
+        assert!(result.unwrap().contains("严重级别密钥"));
+    }
+
+    #[test]
+    fn test_should_block_for_secrets_high_not_blocked() {
+        let findings = vec![SecretFinding {
+            secret_type: SecretType::GithubToken,
+            matched_text: "ghp_1234567890abcdefghijklmnopqrstuvwxyz".to_string(),
+            masked_text: "ghp_****wxyz".to_string(),
+            line_number: 1,
+            column: 1,
+            severity: Severity::High,
+        }];
+        let result = should_block_for_secrets(&findings);
+        assert!(result.is_none(), "High 级别不应阻断");
+    }
+
+    #[test]
+    fn test_should_block_for_secrets_empty() {
+        let result = should_block_for_secrets(&[]);
+        assert!(result.is_none(), "空结果不应阻断");
+    }
+
+    #[test]
+    fn test_format_tool_args_warning_with_findings() {
+        let findings = vec![SecretFinding {
+            secret_type: SecretType::OpenAiApiKey,
+            matched_text: "sk-1234567890abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGHIJKLMNOP".to_string(),
+            masked_text: "sk-1****NOP".to_string(),
+            line_number: 5,
+            column: 10,
+            severity: Severity::High,
+        }];
+        let warning = format_tool_args_warning(&findings);
+        assert!(warning.is_some());
+        let warning = warning.unwrap();
+        assert!(warning.contains("工具入参密钥扫描警告"));
+        assert!(warning.contains("1"));
+        assert!(warning.contains("High"));
+    }
+
+    #[test]
+    fn test_format_tool_args_warning_empty() {
+        assert!(format_tool_args_warning(&[]).is_none());
+    }
+
+    #[test]
+    fn test_scan_tool_arguments_includes_tool_name() {
+        // 工具名本身不含密钥，但参数中的密钥应被检测到
+        let args = serde_json::json!({
+            "url": "https://api.example.com?token=AKIAIOSFODNN7EXAMPLE"
+        });
+        let findings = scan_tool_arguments("fetch_url", &args);
+        assert!(!findings.is_empty(), "URL 中的 AWS Key 应被检测到");
     }
 }

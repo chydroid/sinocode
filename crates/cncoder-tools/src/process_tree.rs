@@ -7,7 +7,11 @@
 //
 // 平台实现：
 //   - Windows: Job Object + JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-//   - Unix:    依赖 kill_on_drop 回收直接子进程；未来可扩展进程组
+//   - Unix:    setsid() 创建新会话 + kill(-pid, SIGKILL) 杀整个进程组
+//              （借鉴 jcode `crates/jcode-base/src/platform.rs` 的
+//               `setsid()` + `signal_detached_process_group`）
+//              仅靠 kill_on_drop 只能杀直接子进程，对 `bash -c "sleep 1000"`
+//              的 sleep 孙子进程无法回收。
 // =============================================================================
 
 use std::path::Path;
@@ -21,6 +25,9 @@ use tracing::{debug, warn};
 /// 该结构体在 Windows 上额外持有 Job Object 句柄；当句柄关闭时，所有仍属于
 /// 该 Job 的进程（包括孙子进程）会被系统强制终止。由于需要跨 await 边界传递，
 /// 内部裸 HANDLE 被包装为 Send 安全的 `SendHandle`。
+///
+/// Unix 上通过 `setsid()` 让子进程成为新会话 leader，`terminate_tree` 调用
+/// `kill(-pid, SIGKILL)` 杀死整个进程组（含孙子进程）。
 pub struct ProcessTreeChild {
     child: Child,
     #[cfg(target_os = "windows")]
@@ -63,11 +70,24 @@ impl ProcessTreeChild {
     /// 终止整个进程树。
     ///
     /// Windows 上先调用 Job Object 终止整树（包括孙子进程），再 start_kill 兜底；
-    /// Unix 上仅 kill 直接子进程（kill_on_drop 会处理）。
+    /// Unix 上调用 `kill(-pid, SIGKILL)` 杀死整个进程组（含孙子进程），
+    /// 再 start_kill 兜底（防止 setsid 失败时进程组 kill 不生效）。
     pub fn terminate_tree(&mut self) {
         #[cfg(target_os = "windows")]
         {
             self._job.terminate(1);
+        }
+        #[cfg(unix)]
+        {
+            if let Some(pid) = self.child.id() {
+                // 借鉴 jcode `signal_detached_process_group`：
+                // setsid() 让子进程成为新会话 leader，其 PID == PGID，
+                // kill(-pid, SIGKILL) 会杀死整个进程组（含孙子进程）
+                unsafe {
+                    // libc::kill 第一个参数为负数表示发送给整个进程组
+                    let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
         }
         let _ = self.child.start_kill();
     }
@@ -78,11 +98,29 @@ impl ProcessTreeChild {
 /// Windows 平台上会将子进程加入新创建的 Job Object；即使后续只 kill 直接子进程，
 /// 在 `ProcessTreeChild` 被 drop 时关闭 Job 句柄也能回收所有后代进程。
 ///
+/// Unix 平台上通过 `pre_exec(setsid)` 让子进程成为新会话 leader，
+/// `terminate_tree` 调用 `kill(-pid, SIGKILL)` 杀死整个进程组。
+///
 /// 主要用于流式执行场景；非流式执行请使用 `run_command_with_process_tree`，
 /// 它在 Windows 上使用 `WaitForSingleObject` 等待，可被超时可靠取消。
 pub fn spawn_with_process_tree(cmd: &mut Command) -> std::io::Result<ProcessTreeChild> {
     // 必须先配置管道，否则 stdout/stderr 无法读取
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    // Unix 平台：在 fork 后、exec 前调用 setsid() 创建新会话
+    // 借鉴 jcode `crates/jcode-base/src/platform.rs:401-413` 的 pre_exec(setsid)
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
 
     let child = cmd.spawn()?;
 
@@ -139,10 +177,25 @@ async fn run_command_unix(
         .current_dir(cwd)
         .kill_on_drop(true);
 
+    // 先获取 pid 用于超时后杀整个进程组（wait_with_output 会消费 child，
+    // 无法在超时后再调用 child.terminate_tree()）
     let child = spawn_with_process_tree(&mut cmd)?;
-    tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "命令执行超时"))?
+    let pid = child.id();
+
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(result) => result,
+        Err(_) => {
+            // 超时：杀整个进程组（含孙子进程）
+            // 借鉴 jcode `signal_detached_process_group`：setsid 让子进程成为
+            // 新会话 leader，kill(-pid, SIGKILL) 杀死整个进程组
+            if let Some(pid) = pid {
+                unsafe {
+                    let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "命令执行超时"))
+        }
+    }
 }
 
 // =============================================================================
@@ -327,7 +380,80 @@ impl Drop for SendHandle {
         .await
         .map_err(|e| std::io::Error::other(format!("spawn_blocking 失败: {}", e)))?
     }
+
+    /// Windows 平台检查 PID 是否存活（借鉴 jcode `pid_alive`）
+    ///
+    /// 使用 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` 检查进程是否存在。
+    /// 若调用失败（返回 None 或错误），认为进程不存在。
+    pub fn is_pid_alive_windows(pid: u32) -> bool {
+        // SAFETY: OpenProcess 是线程安全的 Win32 API，PROCESS_QUERY_LIMITED_INFORMATION
+        // 是只读查询权限，不会修改进程状态
+        match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(handle) => {
+                // 进程存在，关闭句柄
+                let _ = unsafe { CloseHandle(handle) };
+                true
+            }
+            Err(_) => {
+                // OpenProcess 失败通常意味着进程不存在（ERROR_INVALID_PARAMETER）
+                // 或权限不足（ERROR_ACCESS_DENIED，但进程存在）
+                // 对于后者，我们保守返回 false（在 RestartSnapshot 场景下，
+                // 即使误判为不存在也只是触发恢复，不会造成数据损坏）
+                false
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 use windows_impl::{run_command_windows, JobObject};
+
+// =============================================================================
+// PID 存活检测（借鉴 jcode `pid_alive`）
+// =============================================================================
+// 用于 RestartSnapshot 的崩溃恢复判断：
+// - 保存上次进程的 PID 到快照
+// - 启动时检查该 PID 是否仍存活
+//   - 若不存活：上次进程已退出（可能是崩溃）
+//   - 若存活：上次进程仍在运行（可能是多实例）
+//
+// 平台实现：
+//   - Unix:    libc::kill(pid, 0) == 0 表示进程存在
+//   - Windows: OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) 成功表示进程存在
+
+/// 检查指定 PID 的进程是否仍然存活。
+///
+/// 借鉴 jcode `pid_alive`：用于崩溃恢复判断。
+/// 注意：PID 可能被复用，因此即使返回 true 也不一定是同一个进程。
+/// 在 RestartSnapshot 场景下，由于快照通常在短时间内恢复，PID 复用风险较低。
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: libc::kill(pid, 0) 是安全的系统调用，信号 0 不实际发送信号
+        unsafe {
+            let result = libc::kill(pid as i32, 0);
+            if result == 0 {
+                return true;
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            // ESRCH: 进程不存在; EPERM: 进程存在但无权限
+            errno == libc::EPERM
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::is_pid_alive_windows(pid)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// 获取当前进程的 PID。
+pub fn current_pid() -> u32 {
+    std::process::id()
+}

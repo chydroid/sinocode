@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-tools"
-version = "0.1.97"
+version = "0.1.98"
 edition = "2021"
 description = "CnCoder 工具系统：工具注册、执行引擎、内置工具集、MCP 客户端"
 authors = ["CnCoder Team"]
@@ -81,6 +81,11 @@ windows = { version = "0.58", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+
+# Unix 平台：setsid + 进程组 kill，确保可靠终止整个进程树（含孙子进程）
+# 借鉴 jcode `crates/jcode-base/src/platform.rs` 的 `setsid()` + `signal_detached_process_group`
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

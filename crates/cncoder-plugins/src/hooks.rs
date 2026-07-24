@@ -97,6 +97,51 @@ pub enum HookType {
     Agent,
 }
 
+/// Hook 模式（借鉴 jcode `HookMode`：Observer/Gate 显式分层）
+///
+/// 区分两类 Hook 的执行语义：
+/// - `Observer`：非阻塞事件通知（fire-and-forget），不参与 proceed 判定，
+///   失败仅记日志。适用于 PostToolUse、SessionStart、Stop 等通知场景。
+/// - `Gate`：阻塞审批，可拒绝操作（proceed=false），必须同步等待结果。
+///   适用于 PreToolUse、UserPromptSubmit、PreCompact 等准入场景。
+///
+/// 与 `async_run` 字段的关系：
+/// - `async_run == true` 等价于 `mode == Observer`
+/// - `async_run == false`（默认）等价于 `mode == Gate`
+/// - 显式设置 `mode` 字段时优先使用 `mode`，向后兼容 `async_run`
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HookMode {
+    /// 阻塞审批 Gate：同步等待，可拒绝操作
+    Gate,
+    /// 非阻塞观察者 Observer：fire-and-forget，不参与 proceed 判定
+    Observer,
+}
+
+impl HookMode {
+    /// 是否为阻塞审批模式
+    pub fn is_gate(self) -> bool {
+        matches!(self, HookMode::Gate)
+    }
+
+    /// 是否为非阻塞观察者模式
+    pub fn is_observer(self) -> bool {
+        matches!(self, HookMode::Observer)
+    }
+}
+
+/// Gate 类 Hook 的默认超时（秒）
+///
+/// 借鉴 jcode `GATE_DEFAULT_TIMEOUT_SECS`：阻塞审批应快速返回，
+/// 避免拖慢 agent 主循环。30 秒足够覆盖大多数 lint/format/test 命令。
+pub const GATE_DEFAULT_TIMEOUT_SECS: u64 = 30;
+
+/// Observer 类 Hook 的默认超时（秒）
+///
+/// 借鉴 jcode `OBSERVER_DEFAULT_TIMEOUT_SECS`：观察者 hook 可执行较重的
+/// 异步任务（如通知、统计上报），给予 60 秒宽松超时。
+pub const OBSERVER_DEFAULT_TIMEOUT_SECS: u64 = 60;
+
 /// Hook 配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hook {
@@ -126,6 +171,15 @@ pub struct Hook {
     /// 是否异步执行（fire-and-forget，不阻塞主流程，不参与 proceed 判定）
     #[serde(default)]
     pub async_run: bool,
+    /// 显式 Hook 模式（借鉴 jcode `HookMode`：Observer/Gate 分层）
+    ///
+    /// - `Some(HookMode::Observer)` 等价于 `async_run = true`
+    /// - `Some(HookMode::Gate)` 等价于 `async_run = false`
+    /// - `None`（默认）：从 `async_run` 字段推导模式（向后兼容）
+    ///
+    /// 推荐新配置显式设置此字段，避免 `async_run` 的语义歧义。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<HookMode>,
 }
 
 fn default_true() -> bool {
@@ -142,6 +196,85 @@ pub struct AgentHookConfig {
     /// 只读模式
     #[serde(default)]
     pub read_only: bool,
+}
+
+impl Hook {
+    /// 解析当前 Hook 的有效模式（借鉴 jcode `effective_mode`）
+    ///
+    /// 优先级：
+    /// 1. 显式 `mode` 字段（`Some(HookMode::...)`）
+    /// 2. 回退到 `async_run` 字段（`true` → Observer，`false` → Gate）
+    ///
+    /// 这样既支持新配置显式声明模式，又向后兼容旧配置的 `async_run` 字段。
+    pub fn effective_mode(&self) -> HookMode {
+        if let Some(mode) = self.mode {
+            return mode;
+        }
+        if self.async_run {
+            HookMode::Observer
+        } else {
+            HookMode::Gate
+        }
+    }
+
+    /// 解析当前 Hook 的有效超时（秒）（借鉴 jcode `effective_timeout_secs`）
+    ///
+    /// 优先级：
+    /// 1. 显式 `timeout` 字段
+    /// 2. 按 `effective_mode()` 返回默认值：
+    ///    - Gate → `GATE_DEFAULT_TIMEOUT_SECS`（30 秒）
+    ///    - Observer → `OBSERVER_DEFAULT_TIMEOUT_SECS`（60 秒）
+    pub fn effective_timeout_secs(&self) -> u64 {
+        if let Some(t) = self.timeout {
+            return t;
+        }
+        match self.effective_mode() {
+            HookMode::Gate => GATE_DEFAULT_TIMEOUT_SECS,
+            HookMode::Observer => OBSERVER_DEFAULT_TIMEOUT_SECS,
+        }
+    }
+
+    /// 是否为阻塞审批模式（便捷方法）
+    pub fn is_gate(&self) -> bool {
+        self.effective_mode().is_gate()
+    }
+
+    /// 是否为非阻塞观察者模式（便捷方法）
+    pub fn is_observer(&self) -> bool {
+        self.effective_mode().is_observer()
+    }
+}
+
+/// 事件默认模式分类（借鉴 jcode `event_default_mode`）
+///
+/// 根据事件的语义推荐默认模式：
+/// - 准入/审批类事件（Pre*）默认 Gate
+/// - 通知/后置类事件（Post*、Stop、SessionStart 等）默认 Observer
+///
+/// 此函数仅用于"未显式声明 mode 且 async_run 为 false"时的默认推荐，
+/// 实际执行仍以 [`Hook::effective_mode`] 为准。
+impl HookEvent {
+    pub fn default_mode(&self) -> HookMode {
+        match self {
+            // 准入审批类：默认 Gate
+            HookEvent::PreToolUse
+            | HookEvent::UserPromptSubmit
+            | HookEvent::PreCompact
+            | HookEvent::PreCheckpoint
+            | HookEvent::SubagentStart => HookMode::Gate,
+
+            // 通知/后置类：默认 Observer
+            HookEvent::PostToolUse
+            | HookEvent::PostToolUseFailure
+            | HookEvent::Stop
+            | HookEvent::SessionStart
+            | HookEvent::SessionStop
+            | HookEvent::Notification
+            | HookEvent::SubagentStop
+            | HookEvent::TaskCompleted
+            | HookEvent::PostRewind => HookMode::Observer,
+        }
+    }
 }
 
 /// Hook 执行上下文
@@ -389,6 +522,17 @@ impl HookManager {
                     .unwrap_or(true),
             });
 
+        // 解析显式 mode 字段（借鉴 jcode HookMode）
+        // 接受 "gate" / "observer" 两种值；未指定时为 None，由 effective_mode 推导
+        let mode = value
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .and_then(|s| match s.to_ascii_lowercase().as_str() {
+                "gate" => Some(HookMode::Gate),
+                "observer" => Some(HookMode::Observer),
+                _ => None,
+            });
+
         Ok(Hook {
             name,
             event,
@@ -401,6 +545,7 @@ impl HookManager {
             status_message,
             timeout: None,
             async_run: false,
+            mode,
         })
     }
 
@@ -1225,6 +1370,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         };
 
         let json = serde_json::to_string(&hook).unwrap();
@@ -1255,6 +1401,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         };
 
         let json = serde_json::to_string(&hook).unwrap();
@@ -1299,6 +1446,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         });
 
         manager.register(Hook {
@@ -1313,6 +1461,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         });
 
         assert_eq!(manager.list_hooks().len(), 2);
@@ -1336,6 +1485,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         });
 
         assert_eq!(manager.list_hooks().len(), 1);
@@ -1495,6 +1645,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         });
 
         // 匹配的工具名
@@ -1523,6 +1674,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         });
 
         let context = HookContext::new(HookEvent::PreToolUse);
@@ -1545,6 +1697,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         });
 
         let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
@@ -1572,6 +1725,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         });
 
         let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
@@ -1649,6 +1803,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         });
 
         let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
@@ -1677,6 +1832,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         });
 
         let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
@@ -1706,6 +1862,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         });
 
         // 上下文不含危险关键词 → 关键词匹配返回 proceed=true
@@ -1737,6 +1894,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         });
 
         let context = HookContext::new(HookEvent::PreToolUse).with_tool_name("Edit");
@@ -1762,6 +1920,7 @@ mod tests {
             status_message: None,
             timeout: None,
             async_run: false,
+            mode: None,
         });
 
         // 上下文含 "dangerous" → 关键词匹配返回 proceed=false
@@ -1771,5 +1930,219 @@ mod tests {
         let results = manager.execute_hooks(HookEvent::PreToolUse, &context).await;
         assert_eq!(results.len(), 1);
         assert!(!results[0].proceed);
+    }
+
+    // =========================================================================
+    // HookMode / Observer/Gate 显式分层测试（借鉴 jcode）
+    // =========================================================================
+
+    #[test]
+    fn test_hook_mode_serde() {
+        let json = serde_json::to_string(&HookMode::Gate).unwrap();
+        assert_eq!(json, "\"gate\"");
+
+        let json = serde_json::to_string(&HookMode::Observer).unwrap();
+        assert_eq!(json, "\"observer\"");
+
+        let mode: HookMode = serde_json::from_str("\"gate\"").unwrap();
+        assert_eq!(mode, HookMode::Gate);
+
+        let mode: HookMode = serde_json::from_str("\"observer\"").unwrap();
+        assert_eq!(mode, HookMode::Observer);
+    }
+
+    #[test]
+    fn test_hook_mode_is_gate_is_observer() {
+        assert!(HookMode::Gate.is_gate());
+        assert!(!HookMode::Gate.is_observer());
+
+        assert!(!HookMode::Observer.is_gate());
+        assert!(HookMode::Observer.is_observer());
+    }
+
+    #[test]
+    fn test_effective_mode_explicit_overrides_async_run() {
+        // 显式 mode 优先于 async_run
+        let hook = Hook {
+            name: "test".to_string(),
+            event: HookEvent::PreToolUse,
+            hook_type: HookType::Command,
+            command: None,
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+            timeout: None,
+            async_run: true, // 与 mode 冲突，应以 mode 为准
+            mode: Some(HookMode::Gate),
+        };
+        assert_eq!(hook.effective_mode(), HookMode::Gate);
+        assert!(hook.is_gate());
+    }
+
+    #[test]
+    fn test_effective_mode_falls_back_to_async_run() {
+        // 无显式 mode 时从 async_run 推导
+        let mut hook = Hook {
+            name: "test".to_string(),
+            event: HookEvent::PostToolUse,
+            hook_type: HookType::Command,
+            command: None,
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+            timeout: None,
+            async_run: true,
+            mode: None,
+        };
+        assert_eq!(hook.effective_mode(), HookMode::Observer);
+
+        hook.async_run = false;
+        hook.mode = None;
+        assert_eq!(hook.effective_mode(), HookMode::Gate);
+    }
+
+    #[test]
+    fn test_effective_timeout_secs_uses_explicit_timeout() {
+        let hook = Hook {
+            name: "test".to_string(),
+            event: HookEvent::PreToolUse,
+            hook_type: HookType::Command,
+            command: None,
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+            timeout: Some(120),
+            async_run: false,
+            mode: None,
+        };
+        // 显式 timeout 优先
+        assert_eq!(hook.effective_timeout_secs(), 120);
+    }
+
+    #[test]
+    fn test_effective_timeout_secs_default_for_gate() {
+        let hook = Hook {
+            name: "test".to_string(),
+            event: HookEvent::PreToolUse,
+            hook_type: HookType::Command,
+            command: None,
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+            timeout: None,
+            async_run: false, // → Gate
+            mode: None,
+        };
+        assert_eq!(hook.effective_timeout_secs(), GATE_DEFAULT_TIMEOUT_SECS);
+        assert_eq!(hook.effective_timeout_secs(), 30);
+    }
+
+    #[test]
+    fn test_effective_timeout_secs_default_for_observer() {
+        let hook = Hook {
+            name: "test".to_string(),
+            event: HookEvent::PostToolUse,
+            hook_type: HookType::Command,
+            command: None,
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+            timeout: None,
+            async_run: true, // → Observer
+            mode: None,
+        };
+        assert_eq!(hook.effective_timeout_secs(), OBSERVER_DEFAULT_TIMEOUT_SECS);
+        assert_eq!(hook.effective_timeout_secs(), 60);
+    }
+
+    #[test]
+    fn test_event_default_mode_pre_events_are_gate() {
+        // 准入审批类事件默认 Gate
+        assert_eq!(HookEvent::PreToolUse.default_mode(), HookMode::Gate);
+        assert_eq!(HookEvent::UserPromptSubmit.default_mode(), HookMode::Gate);
+        assert_eq!(HookEvent::PreCompact.default_mode(), HookMode::Gate);
+        assert_eq!(HookEvent::PreCheckpoint.default_mode(), HookMode::Gate);
+        assert_eq!(HookEvent::SubagentStart.default_mode(), HookMode::Gate);
+    }
+
+    #[test]
+    fn test_event_default_mode_post_events_are_observer() {
+        // 通知/后置类事件默认 Observer
+        assert_eq!(HookEvent::PostToolUse.default_mode(), HookMode::Observer);
+        assert_eq!(HookEvent::PostToolUseFailure.default_mode(), HookMode::Observer);
+        assert_eq!(HookEvent::Stop.default_mode(), HookMode::Observer);
+        assert_eq!(HookEvent::SessionStart.default_mode(), HookMode::Observer);
+        assert_eq!(HookEvent::SessionStop.default_mode(), HookMode::Observer);
+        assert_eq!(HookEvent::Notification.default_mode(), HookMode::Observer);
+        assert_eq!(HookEvent::SubagentStop.default_mode(), HookMode::Observer);
+        assert_eq!(HookEvent::TaskCompleted.default_mode(), HookMode::Observer);
+        assert_eq!(HookEvent::PostRewind.default_mode(), HookMode::Observer);
+    }
+
+    #[test]
+    fn test_parse_single_hook_with_explicit_mode() {
+        let mut manager = HookManager::new();
+        let settings_json = serde_json::json!({
+            "PostToolUse": [
+                {
+                    "name": "notify",
+                    "type": "command",
+                    "command": "echo done",
+                    "mode": "observer",
+                },
+            ],
+            "PreToolUse": [
+                {
+                    "name": "gate-check",
+                    "type": "command",
+                    "command": "echo ok",
+                    "mode": "gate",
+                },
+            ],
+        });
+
+        manager.parse_hooks_from_settings(&settings_json).unwrap();
+        let hooks = manager.list_hooks();
+        assert_eq!(hooks.len(), 2);
+
+        let notify = hooks.iter().find(|h| h.name == "notify").unwrap();
+        assert_eq!(notify.mode, Some(HookMode::Observer));
+        assert!(notify.is_observer());
+
+        let gate_check = hooks.iter().find(|h| h.name == "gate-check").unwrap();
+        assert_eq!(gate_check.mode, Some(HookMode::Gate));
+        assert!(gate_check.is_gate());
+    }
+
+    #[test]
+    fn test_parse_single_hook_invalid_mode_ignored() {
+        let mut manager = HookManager::new();
+        let settings_json = serde_json::json!({
+            "PostToolUse": [
+                {
+                    "name": "bad-mode",
+                    "type": "command",
+                    "command": "echo done",
+                    "mode": "invalid_value",
+                },
+            ],
+        });
+
+        manager.parse_hooks_from_settings(&settings_json).unwrap();
+        let hooks = manager.list_hooks();
+        assert_eq!(hooks.len(), 1);
+        // 无效 mode 值应被忽略，回退到 None → 由 async_run(false) 推导为 Gate
+        assert_eq!(hooks[0].mode, None);
+        assert!(hooks[0].is_gate());
     }
 }

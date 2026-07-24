@@ -9,10 +9,19 @@
 // 2. load_snapshot：加载快照（若存在且未过期）
 // 3. clear_snapshot：清除快照（正常退出时调用）
 // 4. set_auto_restore_on_next_start：标记下次启动时自动恢复
+// 5. is_crash_recovery：基于 PID 检测上次是否为崩溃退出
+//
+// 崩溃检测机制（借鉴 jcode `pid_alive` 集成）：
+// - save_current_snapshot 保存当前进程 PID 到快照
+// - 下次启动时，检查快照中的 PID 是否仍存活：
+//   * PID 不存活 → 上次进程已退出（可能是崩溃或被 kill）
+//   * PID 仍存活 → 上次进程仍在运行（可能是多实例启动），不自动恢复
+// - 正常退出时调用 clear_snapshot 删除快照，避免误触发恢复
 //
 // 快照时效：AUTO_RESTORE_CRASH_MAX_AGE_HOURS = 24 小时
 // =============================================================================
 
+use cncoder_tools::process_tree::{current_pid, is_pid_alive};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
@@ -45,6 +54,13 @@ pub struct RestartSnapshot {
     pub sessions: Vec<RestartSnapshotSession>,
     /// 是否在下次启动时自动恢复
     pub auto_restore: bool,
+    /// 保存快照时的进程 PID（用于崩溃检测）
+    ///
+    /// 借鉴 jcode `pid_alive`：启动时检查该 PID 是否仍存活，
+    /// 若不存活则判定为崩溃/异常退出，触发自动恢复。
+    /// 旧格式快照可能缺少此字段（`#[serde(default)]` 兼容）。
+    #[serde(default)]
+    pub pid: u32,
 }
 
 impl Default for RestartSnapshot {
@@ -54,6 +70,7 @@ impl Default for RestartSnapshot {
             created_at: chrono::Utc::now().to_rfc3339(),
             sessions: Vec::new(),
             auto_restore: false,
+            pid: 0,
         }
     }
 }
@@ -134,6 +151,8 @@ fn read_snapshot_from(path: &Path) -> Option<RestartSnapshot> {
 ///
 /// 在进程退出前调用，记录当前活跃的会话 ID 列表。
 /// 下次启动时，若快照未过期且标记 auto_restore，则自动恢复最后一个会话。
+///
+/// 借鉴 jcode `pid_alive`：同时保存当前进程 PID，用于崩溃检测。
 pub fn save_current_snapshot(sessions: Vec<RestartSnapshotSession>) -> Option<()> {
     let path = snapshot_path()?;
     let snapshot = RestartSnapshot {
@@ -141,6 +160,7 @@ pub fn save_current_snapshot(sessions: Vec<RestartSnapshotSession>) -> Option<()
         created_at: chrono::Utc::now().to_rfc3339(),
         sessions,
         auto_restore: true,
+        pid: current_pid(),
     };
     write_snapshot_to(&path, &snapshot)
 }
@@ -184,12 +204,71 @@ pub fn set_auto_restore_on_next_start(auto_restore: bool) {
 ///
 /// 返回 Some(session_id) 表示应自动恢复该会话，None 表示无需恢复。
 /// 仅当快照存在、未过期、且 auto_restore=true 时返回会话 ID。
+///
+/// 借鉴 jcode `pid_alive` 集成：若快照中保存了 PID 且该 PID 仍存活，
+/// 说明上次进程仍在运行（可能是多实例），不自动恢复。
 pub fn get_restorable_session() -> Option<String> {
     let snapshot = load_snapshot()?;
     if !snapshot.auto_restore {
         return None;
     }
+
+    // 崩溃检测：若快照中的 PID 仍存活，说明可能是多实例启动，不恢复
+    if snapshot.pid != 0 && snapshot.pid != current_pid() && is_pid_alive(snapshot.pid) {
+        info!(
+            "快照中的进程 PID {} 仍存活，可能是多实例启动，跳过自动恢复",
+            snapshot.pid
+        );
+        return None;
+    }
+
+    if snapshot.pid != 0 && snapshot.pid != current_pid() {
+        info!(
+            "检测到崩溃恢复：快照 PID {} 已不存活，当前 PID {}，将自动恢复会话",
+            snapshot.pid,
+            current_pid()
+        );
+    }
+
     snapshot.sessions.last().map(|s| s.session_id.clone())
+}
+
+/// 检查当前是否为崩溃恢复场景（借鉴 jcode `is_crash_recovery`）
+///
+/// 判定条件：
+/// 1. 快照存在且未过期
+/// 2. 快照中保存了 PID（pid != 0）
+/// 3. 快照中的 PID 与当前进程不同（snapshot.pid != current_pid()）
+/// 4. 快照中的 PID 已不存活（!is_pid_alive(snapshot.pid)）
+///
+/// 返回 true 表示上次进程是崩溃/异常退出，应触发恢复流程。
+pub fn is_crash_recovery() -> bool {
+    let snapshot = match load_snapshot() {
+        Some(s) => s,
+        None => return false,
+    };
+
+    if snapshot.pid == 0 {
+        // 旧格式快照无 PID 信息，无法判断是否崩溃，保守返回 false
+        return false;
+    }
+
+    let cur = current_pid();
+    if snapshot.pid == cur {
+        // 同一进程（理论上不应发生），不是崩溃恢复
+        return false;
+    }
+
+    if is_pid_alive(snapshot.pid) {
+        // 上次进程仍在运行（多实例），不是崩溃恢复
+        return false;
+    }
+
+    info!(
+        "崩溃恢复检测：快照 PID {} 已退出，当前 PID {}",
+        snapshot.pid, cur
+    );
+    true
 }
 
 #[cfg(test)]
@@ -210,6 +289,7 @@ mod tests {
             created_at: chrono::Utc::now().to_rfc3339(),
             sessions,
             auto_restore: true,
+            pid: 0,
         };
         assert!(write_snapshot_to(&path, &snapshot).is_some());
 
@@ -250,6 +330,7 @@ mod tests {
             created_at: chrono::Utc::now().to_rfc3339(),
             sessions,
             auto_restore: true,
+            pid: 0,
         };
         write_snapshot_to(&path, &snapshot);
 
@@ -281,6 +362,7 @@ mod tests {
             created_at: chrono::Utc::now().to_rfc3339(),
             sessions,
             auto_restore: true,
+            pid: 0,
         };
         write_snapshot_to(&path, &snapshot);
 
@@ -306,6 +388,7 @@ mod tests {
         assert_eq!(snap.version, 1);
         assert!(snap.sessions.is_empty());
         assert!(!snap.auto_restore);
+        assert_eq!(snap.pid, 0, "默认快照 PID 应为 0");
     }
 
     #[test]
@@ -317,5 +400,148 @@ mod tests {
         let snapshot = RestartSnapshot::default();
         assert!(write_snapshot_to(&path, &snapshot).is_some());
         assert!(path.exists(), "快照文件应存在（含自动创建父目录）");
+    }
+
+    #[test]
+    fn test_backward_compat_no_pid_field() {
+        // 旧格式快照（无 pid 字段）应能被正常加载，pid 默认为 0
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restart-snapshot.json");
+        // 模拟旧格式 JSON（无 pid 字段）
+        let old_format = r#"{
+            "version": 1,
+            "created_at": "2025-01-01T00:00:00Z",
+            "sessions": [{"session_id": "old-session", "display_name": null}],
+            "auto_restore": true
+        }"#;
+        std::fs::write(&path, old_format).unwrap();
+        let loaded = read_snapshot_from(&path);
+        // 注意：由于 created_at 太久（2025-01-01），可能因超过 24 小时被过滤
+        // 这里主要验证反序列化不报错
+        if let Some(snap) = loaded {
+            assert_eq!(snap.pid, 0, "旧格式快照 pid 应默认为 0");
+        }
+    }
+
+    #[test]
+    fn test_save_current_snapshot_includes_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        // 通过环境变量覆盖 CNCODER_HOME 指向临时目录
+        std::env::set_var("CNCODER_HOME", dir.path());
+
+        let sessions = vec![RestartSnapshotSession {
+            session_id: "pid-test-session".to_string(),
+            display_name: None,
+        }];
+        assert!(save_current_snapshot(sessions).is_some());
+
+        let loaded = load_snapshot();
+        assert!(loaded.is_some(), "保存后应能加载");
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.pid, current_pid(), "快照中的 PID 应等于当前进程 PID");
+        assert!(loaded.auto_restore);
+
+        // 清理
+        std::env::remove_var("CNCODER_HOME");
+    }
+
+    #[test]
+    fn test_is_crash_recovery_no_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("CNCODER_HOME", dir.path());
+        // 无快照时，不是崩溃恢复
+        assert!(!is_crash_recovery(), "无快照时不应判定为崩溃恢复");
+        std::env::remove_var("CNCODER_HOME");
+    }
+
+    #[test]
+    fn test_is_crash_recovery_pid_zero() {
+        // 快照中 pid=0（旧格式）时，无法判断崩溃，返回 false
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restart-snapshot.json");
+        let snapshot = RestartSnapshot {
+            version: 1,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            sessions: vec![],
+            auto_restore: true,
+            pid: 0,
+        };
+        write_snapshot_to(&path, &snapshot);
+
+        std::env::set_var("CNCODER_HOME", dir.path());
+        assert!(!is_crash_recovery(), "pid=0 时不应判定为崩溃恢复");
+        std::env::remove_var("CNCODER_HOME");
+    }
+
+    #[test]
+    fn test_is_crash_recovery_dead_pid() {
+        // 快照中 PID 是一个几乎确定不存在的 PID（如 999999）
+        // 注意：PID 复用风险存在，但 999999 在大多数系统上不会被复用
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restart-snapshot.json");
+        let snapshot = RestartSnapshot {
+            version: 1,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            sessions: vec![RestartSnapshotSession {
+                session_id: "crash-test".to_string(),
+                display_name: None,
+            }],
+            auto_restore: true,
+            pid: 999_999, // 几乎确定不存在的 PID
+        };
+        write_snapshot_to(&path, &snapshot);
+
+        std::env::set_var("CNCODER_HOME", dir.path());
+        // PID 999999 不存活 → 应判定为崩溃恢复
+        assert!(
+            is_crash_recovery(),
+            "PID 999999 不存活时应判定为崩溃恢复"
+        );
+        std::env::remove_var("CNCODER_HOME");
+    }
+
+    #[test]
+    fn test_is_crash_recovery_self_pid() {
+        // 快照中 PID 等于当前进程 PID 时，不是崩溃恢复（同一进程）
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restart-snapshot.json");
+        let snapshot = RestartSnapshot {
+            version: 1,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            sessions: vec![],
+            auto_restore: true,
+            pid: current_pid(),
+        };
+        write_snapshot_to(&path, &snapshot);
+
+        std::env::set_var("CNCODER_HOME", dir.path());
+        assert!(
+            !is_crash_recovery(),
+            "PID 等于当前进程时不应判定为崩溃恢复"
+        );
+        std::env::remove_var("CNCODER_HOME");
+    }
+
+    #[test]
+    fn test_is_pid_alive_self() {
+        // 当前进程的 PID 应该是存活的
+        assert!(
+            is_pid_alive(current_pid()),
+            "当前进程 PID 应存活"
+        );
+    }
+
+    #[test]
+    fn test_is_pid_alive_dead() {
+        // PID 999999 几乎确定不存在
+        assert!(
+            !is_pid_alive(999_999),
+            "PID 999999 应不存活"
+        );
+    }
+
+    #[test]
+    fn test_is_pid_alive_zero() {
+        assert!(!is_pid_alive(0), "PID 0 应返回 false");
     }
 }

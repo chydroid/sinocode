@@ -92,6 +92,13 @@ pub enum PermissionResult {
     Denied { reason: String },
     /// 请求超时（用户未响应）
     Timeout,
+    /// 已入队等待审批（借鉴 jcode `PermissionResult::Queued`）
+    ///
+    /// 用于异步非阻塞审批场景：
+    /// - notifier 立即返回 Queued，不阻塞等待用户决定
+    /// - 调用方可通过 `request_id` 后续查询审批结果
+    /// - 支持审批队列持久化，进程崩溃后可恢复未决请求
+    Queued { request_id: String },
 }
 
 impl PermissionResult {
@@ -100,11 +107,24 @@ impl PermissionResult {
         matches!(self, PermissionResult::Approved { .. })
     }
 
+    /// 是否仍在等待审批（Queued 状态）
+    pub fn is_pending(&self) -> bool {
+        matches!(self, PermissionResult::Queued { .. })
+    }
+
     /// 提取拒绝原因（若有）
     pub fn denial_reason(&self) -> Option<&str> {
         match self {
             PermissionResult::Denied { reason } => Some(reason),
             PermissionResult::Timeout => Some("审批超时，用户未响应"),
+            _ => None,
+        }
+    }
+
+    /// 提取 Queued 状态的 request_id（若有）
+    pub fn queued_request_id(&self) -> Option<&str> {
+        match self {
+            PermissionResult::Queued { request_id } => Some(request_id),
             _ => None,
         }
     }

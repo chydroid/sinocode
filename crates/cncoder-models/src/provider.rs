@@ -678,6 +678,106 @@ fn mask_url_secrets(s: &str) -> String {
     result
 }
 
+// =============================================================================
+// 共享 HTTP 客户端（借鉴 jcode shared_http_client / fresh_transport_client）
+// =============================================================================
+//
+// 设计动机：
+// - 每个 provider 独立 `reqwest::Client::builder().build()` 会创建独立的连接池
+//   和 TLS 会话缓存，浪费内存且无法跨 provider 复用 keep-alive 连接。
+// - 长时间 idle 后首次请求可能踩到 stale HTTP/2 连接，表现为偶发
+//   "stream error received: unspecific protocol error"。开启 HTTP/2 keepalive
+//   ping 可主动探测半死连接。
+// - 弱网下重试必须使用全新连接，避免复用已 poisoned 的连接（TLS BadRecordMac、
+//   HTTP/2 stream error 等），否则重试必然失败。
+//
+// 解决方案：
+// - `shared_http_client()`：进程级单例，所有 provider 共享，配置 HTTP/2 keepalive
+//   和连接池参数。
+// - `fresh_transport_client()`：重试时按需创建的新客户端，禁用连接池
+//   (`pool_max_idle_per_host(0)`)，强制开新 TCP+TLS 连接。
+
+/// HTTP 客户端共享配置的连接超时（秒）
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
+
+/// HTTP 客户端共享配置的 TCP keepalive 间隔（秒）
+const HTTP_TCP_KEEPALIVE_SECS: u64 = 30;
+
+/// HTTP 客户端共享配置的 HTTP/2 keepalive 间隔（秒）
+const HTTP2_KEEPALIVE_INTERVAL_SECS: u64 = 30;
+
+/// HTTP 客户端共享配置的 HTTP/2 keepalive 超时（秒）
+const HTTP2_KEEPALIVE_TIMEOUT_SECS: u64 = 15;
+
+/// HTTP 客户端共享配置的连接池 idle 超时（秒）
+const HTTP_POOL_IDLE_TIMEOUT_SECS: u64 = 90;
+
+/// HTTP 客户端共享配置的每 host 最大 idle 连接数
+const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 8;
+
+/// 进程级共享 HTTP 客户端（借鉴 jcode `shared_http_client`）
+///
+/// 使用 `OnceLock` 懒初始化，进程内所有 provider 共享同一个 `reqwest::Client`：
+/// - 复用连接池，避免重复建立 TCP/TLS 连接
+/// - HTTP/2 keepalive ping 主动探测半死的多路复用连接
+/// - 配置合理的 pool_idle_timeout 和 pool_max_idle_per_host
+///
+/// Provider 在 `new()` 时应通过 `shared_http_client().builder()` 派生自定义 client
+/// （添加 default_headers 等），避免完全重新构建。
+pub fn shared_http_client() -> &'static reqwest::Client {
+    use std::sync::OnceLock;
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        build_shared_client_builder()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// 构建共享 HTTP 客户端的 builder（含所有 keepalive 和连接池配置）
+///
+/// Provider 可在此基础上追加 `.default_headers()` 等自定义配置后 `.build()`。
+fn build_shared_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(HTTP_TCP_KEEPALIVE_SECS)))
+        // HTTP/2 keepalive ping：主动探测半死的池化连接
+        // 没有 keepalive ping，NAT/VPN/弱 Wi-Fi 下的 stale 多路复用连接
+        // 会以 "http2 error: stream error received: unspecific protocol error" 出现
+        .http2_keep_alive_interval(Some(std::time::Duration::from_secs(
+            HTTP2_KEEPALIVE_INTERVAL_SECS,
+        )))
+        .http2_keep_alive_timeout(std::time::Duration::from_secs(HTTP2_KEEPALIVE_TIMEOUT_SECS))
+        .http2_keep_alive_while_idle(true)
+        .pool_idle_timeout(Some(std::time::Duration::from_secs(HTTP_POOL_IDLE_TIMEOUT_SECS)))
+        .pool_max_idle_per_host(HTTP_POOL_MAX_IDLE_PER_HOST)
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+/// 重试时使用的全新 HTTP 客户端（借鉴 jcode `fresh_transport_client`）
+///
+/// 构建一个**不复用连接池**的客户端：`pool_max_idle_per_host(0)` 强制每次请求
+/// 都开新 TCP+TLS 连接。这是 transport-fault 重试**能成功**的关键——失败连接
+/// 可能已 poisoned（如 TLS BadRecordMac、HTTP/2 stream error），重试必须用全新连接。
+///
+/// 构建一个 client 约 10ms，对已 backoff ≥1s 的重试路径无影响。
+/// 若构建失败则回退到 `shared_http_client()`。
+pub fn fresh_transport_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(HTTP_TCP_KEEPALIVE_SECS)))
+        .http2_keep_alive_interval(Some(std::time::Duration::from_secs(
+            HTTP2_KEEPALIVE_INTERVAL_SECS,
+        )))
+        .http2_keep_alive_timeout(std::time::Duration::from_secs(HTTP2_KEEPALIVE_TIMEOUT_SECS))
+        .http2_keep_alive_while_idle(true)
+        // 不池化复用：每次请求都开新连接
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| shared_http_client().clone())
+}
+
 /// 带重试的 HTTP 请求
 ///
 /// 对 429 限流和 5xx 服务器错误使用指数退避重试，
@@ -689,17 +789,31 @@ fn mask_url_secrets(s: &str) -> String {
 /// - 整数秒：`Retry-After: 120`
 /// - HTTP 日期：`Retry-After: Fri, 31 Dec 2023 23:59:59 GMT`
 async fn request_with_retry(
-    _client: &reqwest::Client,
+    client: &reqwest::Client,
     request_builder: reqwest::RequestBuilder,
     max_retries: u32,
 ) -> ModelResult<reqwest::Response> {
     let mut last_error = None;
     for attempt in 0..=max_retries {
+        // 重试时（attempt >= 1）使用 fresh_transport_client，强制开新连接
+        // attempt 0 用原始 client 复用连接池
+        // 借鉴 jcode fresh_transport_client：失败连接可能已 poisoned（TLS BadRecordMac、
+        // HTTP/2 stream error 等），重试必须用全新连接才能成功
+        let attempt_client: reqwest::Client = if attempt == 0 {
+            client.clone()
+        } else {
+            fresh_transport_client()
+        };
+
+        // 克隆 RequestBuilder 并 build() 得到 Request，用 attempt_client.execute() 执行
+        // 这样可以在 attempt 之间切换 client（RequestBuilder 绑定到原 client 无法直接切换）
         let request = request_builder
             .try_clone()
-            .ok_or_else(|| ModelError::RequestError("无法克隆请求".to_string()))?;
+            .ok_or_else(|| ModelError::RequestError("无法克隆请求".to_string()))?
+            .build()
+            .map_err(|e| ModelError::RequestError(format!("构建请求失败: {}", e)))?;
 
-        match request.send().await {
+        match attempt_client.execute(request).await {
             Ok(response) => {
                 let status = response.status();
                 if status.is_success() {
@@ -747,7 +861,11 @@ async fn request_with_retry(
                     // R3.3f: 使用 saturating_pow 防止溢出
                     let delay = std::time::Duration::from_millis(500 * 2u64.saturating_pow(attempt));
                     // R16-F1: 脱敏 URL 中的 access_token/client_secret 等敏感参数
-                    let masked = mask_url_secrets(&e.to_string());
+                    // 使用 format!("{e:#}") 展开完整错误链（借鉴 jcode），
+                    // 能看到深层 cause（如 hyper 的 "http2 error: stream error"），
+                    // 避免 e.to_string() 只看顶层 context 错过传输错误关键词
+                    let error_str = format!("{e:#}");
+                    let masked = mask_url_secrets(&error_str);
                     tracing::warn!(
                         "请求失败: {} (重试 {}/{}, 等待 {:?})",
                         masked, attempt, max_retries, delay
@@ -756,7 +874,8 @@ async fn request_with_retry(
                     last_error = Some(ModelError::RequestError(masked));
                     continue;
                 }
-                let masked = mask_url_secrets(&e.to_string());
+                let error_str = format!("{e:#}");
+                let masked = mask_url_secrets(&error_str);
                 return Err(ModelError::RequestError(masked));
             }
         }
@@ -1052,10 +1171,11 @@ impl OpenAiProvider {
         }
         headers.insert("Content-Type", reqwest::header::HeaderValue::from_static("application/json"));
 
-        let client = reqwest::Client::builder()
+        // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
+        // 在共享配置基础上追加 default_headers 和 timeout
+        let client = build_shared_client_builder()
             .default_headers(headers)
             .timeout(std::time::Duration::from_secs(120))
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(ModelError::HttpError)?;
 
@@ -1297,10 +1417,10 @@ impl AnthropicProvider {
         headers.insert("anthropic-version", reqwest::header::HeaderValue::from_static("2024-10-22"));
         headers.insert("Content-Type", reqwest::header::HeaderValue::from_static("application/json"));
 
-        let client = reqwest::Client::builder()
+        // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
+        let client = build_shared_client_builder()
             .default_headers(headers)
             .timeout(std::time::Duration::from_secs(120))
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(ModelError::HttpError)?;
 
@@ -2182,9 +2302,9 @@ struct TokenCache {
 impl WenxinProvider {
     /// 创建新的文心一言提供商实例
     pub fn new(config: ProviderConfig) -> ModelResult<Self> {
-        let client = reqwest::Client::builder()
+        // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
+        let client = build_shared_client_builder()
             .timeout(std::time::Duration::from_secs(120))
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(ModelError::HttpError)?;
 

@@ -24,13 +24,14 @@ pub mod types;
 // 重新导出核心类型
 pub use error::ModelError;
 pub use failover::{
-    classify_failover_error_message, should_mark_provider_unavailable, FailoverDecision,
+    classify_failover_error_message, estimate_tokens_from_chars, should_mark_provider_unavailable,
+    FailoverDecision, ProviderFailoverPrompt,
 };
 pub use provider::{
-    create_provider, detect_ollama_capabilities, AnthropicProvider, DeepSeekProvider,
-    GroqProvider, ModelProvider, OllamaCapabilities, OllamaModelInfo, OllamaProvider,
-    OpenAiProvider, OpenRouterProvider, ProviderConfig, ProviderType, QwenProvider,
-    WenxinProvider, ZhipuProvider,
+    create_provider, detect_ollama_capabilities, fresh_transport_client, shared_http_client,
+    AnthropicProvider, DeepSeekProvider, GroqProvider, ModelProvider, OllamaCapabilities,
+    OllamaModelInfo, OllamaProvider, OpenAiProvider, OpenRouterProvider, ProviderConfig,
+    ProviderType, QwenProvider, WenxinProvider, ZhipuProvider,
 };
 pub use router::ModelRouter;
 pub use types::*;
