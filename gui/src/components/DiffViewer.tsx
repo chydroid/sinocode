@@ -211,22 +211,23 @@ const CheckpointMode: React.FC = () => {
     setConfirmAction({ type: 'rewindLast' });
   }, []);
 
-  // R15-F5: 切换对比模式
+  // R15-F5: 切换对比模式（避免在 setState updater 中调用其他 setState）
   const handleToggleCompare = useCallback(() => {
-    setCompareMode((v) => {
-      const next = !v;
-      if (next) {
-        // 进入对比模式：清空选中，等待用户选择两个检查点
-        setSelectedCheckpoint(null);
-        setCompareFrom(null);
-        setDiff(null);
-      } else {
-        // 退出对比模式：清空对比来源
-        setCompareFrom(null);
-      }
-      return next;
-    });
+    setCompareMode((v) => !v);
   }, []);
+
+  // 对比模式切换时的清理副作用
+  useEffect(() => {
+    if (compareMode) {
+      // 进入对比模式：清空选中，等待用户选择两个检查点
+      setSelectedCheckpoint(null);
+      setCompareFrom(null);
+      setDiff(null);
+    } else {
+      // 退出对比模式：清空对比来源
+      setCompareFrom(null);
+    }
+  }, [compareMode]);
 
   // R15-F5: 对比模式下点击检查点的逻辑
   const handleCheckpointClick = useCallback((cpId: string) => {
@@ -605,6 +606,12 @@ const CompareFilesMode: React.FC = () => {
   const [fileB, setFileB] = useState('');
   const [patch, setPatch] = useState('');
   const [loading, setLoading] = useState(false);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => { isMountedRef.current = false; };
+  }, []);
 
   const handleCompare = useCallback(async () => {
     if (!fileA.trim() || !fileB.trim()) {
@@ -618,11 +625,13 @@ const CompareFilesMode: React.FC = () => {
         fileA: fileA.trim(),
         fileB: fileB.trim(),
       });
+      if (!isMountedRef.current) return;
       setPatch(result);
     } catch (e) {
+      if (!isMountedRef.current) return;
       toast('error', `对比失败: ${e}`);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) setLoading(false);
     }
   }, [fileA, fileB, t]);
 

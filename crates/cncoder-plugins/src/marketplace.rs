@@ -561,7 +561,30 @@ impl MarketplaceClient {
             .get(&url)
             .send()
             .await
-            .map_err(|e| PluginError::Other(format!("获取市场清单失败: {}", e)))?;
+            .map_err(|e| {
+                // 区分网络错误（超时/连接失败）和其他错误，给出更友好的提示
+                if e.is_timeout() {
+                    PluginError::Other(format!(
+                        "拉取市场清单超时（30秒）：{}。请检查网络连接或代理设置。源: {}",
+                        source.name, source.source
+                    ))
+                } else if e.is_connect() {
+                    PluginError::Other(format!(
+                        "无法连接到 GitHub：{}。raw.githubusercontent.com 可能被屏蔽，请配置代理或使用国内镜像。源: {}",
+                        e, source.name
+                    ))
+                } else {
+                    PluginError::Other(format!("获取市场清单失败: {}", e))
+                }
+            })?;
+
+        if resp.status() == 404 {
+            // 仓库或清单文件不存在
+            return Err(PluginError::Other(format!(
+                "市场清单不存在（HTTP 404）：{}。请确认仓库 {} 分支 {} 下有 .claude-plugin/marketplace.json",
+                source.name, source.source, source.branch
+            )));
+        }
 
         if !resp.status().is_success() {
             // 尝试备用路径：marketplace.json（不带 .claude-plugin 前缀）
@@ -569,13 +592,21 @@ impl MarketplaceClient {
                 "https://raw.githubusercontent.com/{}/{}/marketplace.json",
                 source.source, source.branch
             );
+            info!("主清单 404，尝试备用路径: {}", alt_url);
             let alt_resp = self.http.get(&alt_url).send().await.map_err(|e| {
-                PluginError::Other(format!("获取市场清单失败: {}", e))
+                PluginError::Other(format!("获取备用市场清单失败: {}", e))
             })?;
+
+            if alt_resp.status() == 404 {
+                return Err(PluginError::Other(format!(
+                    "市场清单不存在（HTTP 404）：{}。仓库 {} 分支 {} 下未找到 marketplace.json",
+                    source.name, source.source, source.branch
+                )));
+            }
 
             if !alt_resp.status().is_success() {
                 return Err(PluginError::Other(format!(
-                    "市场清单不存在（HTTP {}）：{}",
+                    "市场清单获取失败（HTTP {}）：{}",
                     resp.status(),
                     source.name
                 )));

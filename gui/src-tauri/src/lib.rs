@@ -5895,13 +5895,16 @@ async fn install_plugin(
 }
 
 /// 解析 <skill>@<marketplace> 格式的引用
+///
+/// 返回 (skill_name, marketplace_name)
+/// 如果没有 @，则默认使用 "cncoder-official" 市场（与 CLI 和默认市场源保持一致，使用连字符）
 fn parse_market_ref(input: &str) -> (String, String) {
     if let Some(idx) = input.find('@') {
         let skill = input[..idx].to_string();
         let marketplace = input[idx + 1..].to_string();
         (skill, marketplace)
     } else {
-        (input.to_string(), "cncoder_official".to_string())
+        (input.to_string(), "cncoder-official".to_string())
     }
 }
 

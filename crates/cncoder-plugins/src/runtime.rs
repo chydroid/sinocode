@@ -322,11 +322,16 @@ impl PluginRuntime {
     /// 返回轻量级的元数据列表，不包含 SKILL.md 正文内容。
     /// 模型通过此列表了解可用 Skill，并通过 `load_skill` 工具按需加载完整内容。
     pub fn list_skill_metadata(&self) -> Vec<&SkillMetadata> {
-        self.plugin
+        // 借鉴 jcode：强制按名称排序，避免 HashMap 迭代顺序随机导致
+        // 系统提示字节变化，破坏 provider 端的 KV prompt cache
+        let mut items: Vec<&SkillMetadata> = self
+            .plugin
             .skills
             .iter()
             .map(|s| &s.metadata)
-            .collect()
+            .collect();
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        items
     }
 
     /// 按需加载 Skill 的完整内容

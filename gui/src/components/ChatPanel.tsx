@@ -1098,6 +1098,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     processedEventCountRef.current = 0;
     runningSessionIdRef.current = null;
     toolCallIndexRef.current = new Map();
+    setToolCallDecisions(new Map());
   };
 
   // 关闭会话
@@ -1107,6 +1108,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       toast("error", t("chat.session.close_running"));
       return;
     }
+    // 清理该会话关联的 ref 数据，避免内存泄漏
+    sessionEventsRef.current.delete(sessionId);
+    inputDraftsRef.current.delete(sessionId);
     const remaining = sessions.filter((s) => s.id !== sessionId);
     setSessions(remaining);
     if (activeSessionId === sessionId && remaining.length > 0) {

@@ -952,6 +952,37 @@ impl CheckpointManager {
         Ok(full_path)
     }
 
+    /// R16-F2: 异步验证路径是否在项目根目录内，解析符号链接
+    ///
+    /// 在 lexical 校验基础上，对已存在的文件/目录执行 canonicalize
+    /// 二次校验，防止通过符号链接绕过路径限制。
+    async fn validate_path_within_root_async(
+        file_path: &str,
+        project_root: &Path,
+    ) -> CoreResult<PathBuf> {
+        let full_path = Self::validate_path_within_root(file_path, project_root)?;
+        // 对已存在的路径执行 canonicalize 二次校验（解析符号链接）
+        if full_path.exists() {
+            let canonical = tokio::fs::canonicalize(&full_path)
+                .await
+                .map_err(|e| CoreError::Internal(format!(
+                    "路径规范化失败: {} ({})", file_path, e
+                )))?;
+            // 规范化 project_root 以确保前缀比较正确
+            let canonical_root = tokio::fs::canonicalize(project_root)
+                .await
+                .unwrap_or_else(|_| project_root.to_path_buf());
+            if !canonical.starts_with(&canonical_root) {
+                return Err(CoreError::Internal(format!(
+                    "路径通过符号链接逃逸出项目根目录: {}",
+                    file_path
+                )));
+            }
+            return Ok(canonical);
+        }
+        Ok(full_path)
+    }
+
     /// 计算项目根目录的 SHA-256 哈希（取前 8 位）
     fn compute_project_hash(project_root: &Path) -> String {
         let path_str = project_root.to_string_lossy();

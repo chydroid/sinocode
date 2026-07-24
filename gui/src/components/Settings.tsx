@@ -2624,8 +2624,18 @@ function ToolBrowserTab() {
     if (!selectedTool) return;
     setExecuting(true);
     setExecResult(null);
+    let args: unknown;
     try {
-      const args = JSON.parse(argsText);
+      args = JSON.parse(argsText);
+    } catch (e) {
+      if (!isMountedRef.current) return;
+      const parseErr = e instanceof Error ? e.message : String(e);
+      setExecResult({ success: false, result: `参数 JSON 格式无效: ${parseErr}` });
+      toast("error", `参数 JSON 格式无效: ${parseErr}`);
+      if (isMountedRef.current) setExecuting(false);
+      return;
+    }
+    try {
       // 利用 execute_tool 命令（之前未被前端调用，受 AgentMode 白名单限制）
       const result = await invoke<{ success: boolean; result: unknown }>("execute_tool", {
         request: { tool_name: selectedTool.name, arguments: args },

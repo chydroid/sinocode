@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { FiZap, FiWifi, FiWifiOff, FiTerminal, FiSun, FiMoon, FiCpu, FiActivity } from "react-icons/fi";
 import { useTheme } from "../hooks/useTheme";
@@ -69,6 +69,13 @@ export default function StatusBar({
     at: string;
     reason: string | null;
   }>>([]);
+  const isMountedRef = useRef(true);
+  const modeHistorySeqRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => { isMountedRef.current = false; };
+  }, []);
 
   // 同步外部 planMode prop 变化（如 Settings 中切换配置）
   useEffect(() => {
@@ -77,27 +84,42 @@ export default function StatusBar({
 
   // R15-F6: 初始化时加载当前 AgentMode 和 EffortLevel
   useEffect(() => {
-    invoke<string>("mode_get").then((m) => setAgentMode(m as AgentMode)).catch(() => {});
+    invoke<string>("mode_get").then((m) => { if (isMountedRef.current) setAgentMode(m as AgentMode); }).catch(() => {});
     invoke<string>("get_effort_level").then((e) => {
+      if (!isMountedRef.current) return;
       // 后端返回 "Low" / "Medium" / "High" / "XHigh"
       const level = e.replace(/["']/g, "") as EffortLevel;
       if (EFFORT_LEVELS.includes(level)) setEffortLevel(level);
     }).catch(() => {});
   }, []);
 
-  // R15-F3: 打开模式选择器时加载切换历史
+  // R15-F3: 打开模式选择器时加载切换历史（带 seq 保护防止旧结果覆盖新请求）
   useEffect(() => {
     if (showModePicker) {
+      const seq = ++modeHistorySeqRef.current;
       invoke<Array<{ from: string; to: string; at: string; reason: string | null }>>("mode_history")
         .then((h) => {
+          if (seq !== modeHistorySeqRef.current || !isMountedRef.current) return;
           // 仅保留最近 5 条，倒序展示（最新在上）
           setModeHistory(h.slice(-5).reverse());
         })
         .catch(() => {
+          if (seq !== modeHistorySeqRef.current || !isMountedRef.current) return;
           setModeHistory([]);
         });
     }
   }, [showModePicker]);
+
+  // 点击外部关闭下拉框
+  useEffect(() => {
+    if (!showModePicker && !showEffortPicker) return;
+    const handleClickOutside = () => {
+      setShowModePicker(false);
+      setShowEffortPicker(false);
+    };
+    document.addEventListener('click', handleClickOutside);
+    return () => document.removeEventListener('click', handleClickOutside);
+  }, [showModePicker, showEffortPicker]);
 
   // 切换 Plan/Act 模式并同步到后端配置（下一条消息生效）
   const handleToggleMode = useCallback(() => {
@@ -108,7 +130,8 @@ export default function StatusBar({
       value: String(newMode === "plan"),
     }).catch((e) => {
       console.error("同步 plan_mode 到后端失败:", e);
-      setMode(mode);
+      // 使用函数式更新避免闭包陈旧值
+      setMode((prev) => (prev === newMode ? mode : prev));
     });
   }, [mode]);
 
@@ -322,7 +345,7 @@ export default function StatusBar({
         <span
           className="flex items-center gap-1"
           data-tooltip={isConnected ? "已连接到模型 API" : (connectionError || "未连接")}
-          data-tooltip-long={isConnected || !connectionError || connectionError.length <= 30 ? undefined : ""}
+          data-tooltip-long={isConnected || !connectionError || connectionError.length <= 30 ? undefined : "true"}
         >
           {isConnected ? (
             <>

@@ -4,6 +4,91 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.95] - 2026-07-24
+
+### 功能测试与 Bug 修复（R17）
+
+通过实际安装运行 CnCoder GUI 与 CLI，模拟用户操作测试 skill 搜索、安装、卸载等核心功能，发现并修复以下问题。同时借鉴 jcode 项目优点改进 skill 系统。
+
+#### Bug#1: GUI 默认市场名不一致 [High]
+
+**修复**：GUI `parse_market_ref` 函数默认市场名错误使用 `cncoder_official`（下划线），而 CLI 和默认市场源使用 `cncoder-official`（连字符），导致 GUI 市场安装时无法找到默认市场。已统一为连字符格式。
+
+**文件**：`gui/src-tauri/src/lib.rs`
+
+#### Bug#2: 市场清单拉取错误提示不友好 [High]
+
+**修复**：市场清单拉取失败时无法区分网络超时、连接被屏蔽和仓库不存在（404），用户难以排查。现在：
+- 超时（30s）时提示检查网络连接或代理设置
+- 连接失败时提示 raw.githubusercontent.com 可能被屏蔽
+- 404 时明确指出仓库路径和分支下未找到 marketplace.json
+- 主清单 404 时自动尝试备用路径并记录日志
+
+**文件**：`crates/cncoder-plugins/src/marketplace.rs`
+
+#### Bug#3: DiffViewer CompareFilesMode 缺失 isMountedRef [High]
+
+**修复**：文件对比模式异步调用 `compare_files` 后直接 setState，若用户在对比过程中切换 Diff 模式会触发"setState on unmounted component"警告。已添加 isMountedRef 守卫。
+
+**文件**：`gui/src/components/DiffViewer.tsx`
+
+#### Bug#4: ChatPanel 会话关闭内存泄漏 [Medium]
+
+**修复**：关闭会话时只过滤 `sessions` state，但 `sessionEventsRef`（Map）和 `inputDraftsRef`（Map）中该会话的 entry 未被删除，长时间使用下反复打开/关闭会话会造成内存持续增长。已补充 Map.delete 清理。
+
+**文件**：`gui/src/components/ChatPanel.tsx`
+
+#### Bug#5: 新建会话未重置 toolCallDecisions [Medium]
+
+**修复**：`handleNewSession` 重置了 `processedEventCountRef`、`runningSessionIdRef`、`toolCallIndexRef`，但遗漏了 `setToolCallDecisions(new Map())`，导致状态语义不一致。已补充。
+
+**文件**：`gui/src/components/ChatPanel.tsx`
+
+#### Bug#6: DiffViewer handleToggleCompare setState updater 反模式 [Medium]
+
+**修复**：在 `setCompareMode` 的 updater 函数中调用其他 setState（`setSelectedCheckpoint`、`setCompareFrom`、`setDiff`），React 反模式，StrictMode 下双调用会导致问题。已改为 useEffect 监听 compareMode 变化做清理。
+
+**文件**：`gui/src/components/DiffViewer.tsx`
+
+#### Bug#7: StatusBar 缺失 isMountedRef 与下拉框无外部关闭 [Medium]
+
+**修复**：
+- 初始化加载 AgentMode/EffortLevel 和 mode_history 的 `.then` 回调缺少 isMountedRef 检查
+- mode_history 请求缺少 seq 保护，快速打开/关闭选择器时旧请求会覆盖新结果
+- 两个下拉框（模式选择器、努力级别选择器）没有"点击外部关闭"机制
+- `handleToggleMode` 失败回滚使用闭包 `mode` 而非函数式更新
+- `data-tooltip-long` 属性逻辑错误（空字符串不触发 long 模式）
+
+**文件**：`gui/src/components/StatusBar.tsx`
+
+#### Bug#8: PluginManager handleInstallFromMarket 卸载后 setState [Medium]
+
+**修复**：市场技能安装的 `await installFromMarketplace(...)` 后调用 `showFeedback` 和 `setInstallingSkill` 缺少 isMountedRef 检查。已补充。
+
+**文件**：`gui/src/components/PluginManager.tsx`
+
+#### Bug#9: Skill 搜索失败 fallback 不合理 [Low]
+
+**修复**：`search_skills` 失败时 `setSkillResults([])` 会导致显示"未找到匹配的 Skill"而非全部插件。已改为 `setSkillResults(null)` 回退到显示全部。
+
+**文件**：`gui/src/components/PluginManager.tsx`
+
+#### Bug#10: ToolBrowserTab JSON.parse 错误提示不友好 [Medium]
+
+**修复**：工具执行时 JSON.parse 失败会被外层 catch 捕获，显示"执行失败: SyntaxError: Unexpected token..."，用户难以定位是 JSON 格式问题。已单独 try/catch JSON.parse 并给出"参数 JSON 格式无效"明确提示。
+
+**文件**：`gui/src/components/Settings.tsx`
+
+#### 借鉴 jcode: Skill list 强制排序 [Improvement]
+
+**改进**：借鉴 jcode 项目，`list_skill_metadata` 返回的列表强制按名称排序，避免 HashMap 迭代顺序随机导致系统提示字节变化，破坏 provider 端的 KV prompt cache。
+
+**文件**：`crates/cncoder-plugins/src/runtime.rs`
+
+### 额外清理
+
+- 清理 target/debug 目录释放 185GB 磁盘空间（详见 v0.1.94 清理记录）
+
 ## [0.1.94] - 2026-07-24
 
 ### 第十五轮后端命令前端利用审计与修复（R15）

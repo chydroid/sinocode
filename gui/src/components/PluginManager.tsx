@@ -213,7 +213,8 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     } catch (err) {
       if (seq !== skillSearchSeqRef.current || !isMountedRef.current) return;
       console.error("Skill 搜索失败:", err);
-      setSkillResults([]);
+      // 搜索失败时回退到 null（显示全部插件），而非空数组（会显示"未找到"）
+      setSkillResults(null);
     }
   }, []);
 
@@ -331,6 +332,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     }
     setInstallingSkill(entry.name);
     const success = await installFromMarketplace(selectedMarket, entry.name);
+    if (!isMountedRef.current) return;
     if (success) {
       showFeedback("success", `已安装 ${entry.name}`);
     } else {

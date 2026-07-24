@@ -652,6 +652,32 @@ const DEFAULT_MAX_RETRIES: u32 = 3;
 /// R10-F16: 流式推理超时时间（秒），与错误消息保持同步
 const STREAM_TIMEOUT_SECS: u64 = 300;
 
+/// R16-F1: 脱敏 URL 中的敏感查询参数
+///
+/// reqwest 错误的 Display 会输出完整 URL，文心一言等 Provider 将
+/// access_token / client_secret 拼接到 URL 查询串中，导致密钥泄露到
+/// 日志和错误链。本函数将敏感参数值替换为 `<redacted>`。
+fn mask_url_secrets(s: &str) -> String {
+    // 覆盖常见的敏感参数名
+    const SENSITIVE_PARAMS: &[&str] = &[
+        "access_token", "client_secret", "client_id", "api_key", "token", "secret",
+    ];
+    let mut result = s.to_string();
+    for param in SENSITIVE_PARAMS {
+        // 匹配 `param=value` 模式（value 到下一个 & 或字符串末尾）
+        let needle = format!("{}=", param);
+        while let Some(start) = result.find(&needle) {
+            let value_start = start + needle.len();
+            let value_end = result[value_start..]
+                .find('&')
+                .map(|p| value_start + p)
+                .unwrap_or(result.len());
+            result.replace_range(value_start..value_end, "<redacted>");
+        }
+    }
+    result
+}
+
 /// 带重试的 HTTP 请求
 ///
 /// 对 429 限流和 5xx 服务器错误使用指数退避重试，
@@ -720,15 +746,18 @@ async fn request_with_retry(
                 if attempt < max_retries {
                     // R3.3f: 使用 saturating_pow 防止溢出
                     let delay = std::time::Duration::from_millis(500 * 2u64.saturating_pow(attempt));
+                    // R16-F1: 脱敏 URL 中的 access_token/client_secret 等敏感参数
+                    let masked = mask_url_secrets(&e.to_string());
                     tracing::warn!(
                         "请求失败: {} (重试 {}/{}, 等待 {:?})",
-                        e, attempt, max_retries, delay
+                        masked, attempt, max_retries, delay
                     );
                     tokio::time::sleep(delay).await;
-                    last_error = Some(ModelError::RequestError(e.to_string()));
+                    last_error = Some(ModelError::RequestError(masked));
                     continue;
                 }
-                return Err(ModelError::RequestError(e.to_string()));
+                let masked = mask_url_secrets(&e.to_string());
+                return Err(ModelError::RequestError(masked));
             }
         }
     }
@@ -1026,6 +1055,7 @@ impl OpenAiProvider {
         let client = reqwest::Client::builder()
             .default_headers(headers)
             .timeout(std::time::Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(ModelError::HttpError)?;
 
@@ -1270,6 +1300,7 @@ impl AnthropicProvider {
         let client = reqwest::Client::builder()
             .default_headers(headers)
             .timeout(std::time::Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(ModelError::HttpError)?;
 
@@ -2153,6 +2184,7 @@ impl WenxinProvider {
     pub fn new(config: ProviderConfig) -> ModelResult<Self> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(ModelError::HttpError)?;
 
@@ -2193,7 +2225,11 @@ impl WenxinProvider {
             ])
             .send()
             .await
-            .map_err(|e| ModelError::RequestError(e.to_string()))?;
+            .map_err(|e| {
+                // R16-F1: 脱敏 URL 中的 client_id/client_secret
+                let masked = mask_url_secrets(&e.to_string());
+                ModelError::RequestError(masked)
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
