@@ -179,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),
+        stdin_request_tx: None,
     };
     let executor = Arc::new(ToolExecutor::new(registry, tool_context));
     tracing::info!("工具执行器已初始化");
@@ -514,6 +515,7 @@ mod tests {
             runtime_overrides: Default::default(),
             current_tool_name: Default::default(),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
+            stdin_request_tx: None,
         };
         let executor = std::sync::Arc::new(cncoder_tools::executor::ToolExecutor::new(
             registry,

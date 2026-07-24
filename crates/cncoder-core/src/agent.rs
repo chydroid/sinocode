@@ -184,6 +184,12 @@ const TEXT_NGRAM_MAX_RECOVERY: u32 = 2;
 /// 避免模型反复尝试同一失败操作浪费 token。设为 5 次给予模型合理的试错空间。
 const MAX_CONSECUTIVE_TOOL_FAILURES: u32 = 5;
 
+/// 上下文超限自动压缩重试次数上限（借鉴 jcode turn_loops.rs 的 MAX_CONTEXT_LIMIT_RETRIES）
+///
+/// 当 provider 返回上下文超限错误时，自动触发压缩并重试推理。
+/// 超过此上限后放弃重试，转为 Error 状态。jcode 设为 5，cncoder 保持一致。
+const MAX_CONTEXT_LIMIT_RETRIES: u32 = 5;
+
 impl fmt::Display for AgentState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
@@ -970,6 +976,31 @@ pub struct AgentLoopConfig {
     #[serde(default)]
     pub permission_mode: String,
 
+    /// 工具 Profile（借鉴 jcode ToolConfig.profile）
+    ///
+    /// 控制 Agent 可用的基础工具集，与 AgentMode 的工具白名单叠加：
+    /// - "full"（默认）：不限制基础工具集，由 AgentMode 进一步过滤
+    /// - "minimal"：仅暴露核心读写工具（read/write/edit/grep/glob/list_files）
+    /// - "none"：不暴露任何内置工具（仅 MCP 和自定义工具可用）
+    ///
+    /// AgentMode 的 tool_whitelist 在此基础上进一步收窄。
+    /// enabled_tools / disabled_tools 提供更细粒度的控制。
+    #[serde(default)]
+    pub tool_profile: String,
+
+    /// 显式启用的工具列表（借鉴 jcode ToolConfig.enabled）
+    ///
+    /// 设置后仅这些工具可用（叠加 tool_profile）。
+    /// 支持 "*" 或 "all" 表示启用全部。
+    #[serde(default)]
+    pub enabled_tools: Vec<String>,
+
+    /// 显式禁用的工具列表（借鉴 jcode ToolConfig.disabled）
+    ///
+    /// 在 tool_profile 和 enabled_tools 应用后，从中移除这些工具。
+    #[serde(default)]
+    pub disabled_tools: Vec<String>,
+
     /// 是否显示国际模型提供商（默认隐藏，国内无法直接访问）
     #[serde(default)]
     pub show_international_models: bool,
@@ -1113,6 +1144,9 @@ impl Default for AgentLoopConfig {
             compaction_threshold: 150_000,
             auto_approve_low_risk: true,
             permission_mode: "recommended".to_string(),
+            tool_profile: String::new(), // 空字符串等价于 "full"
+            enabled_tools: Vec::new(),
+            disabled_tools: Vec::new(),
             plan_mode: false,
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
@@ -1222,6 +1256,121 @@ impl AgentLoopConfig {
         }
 
         Ok(())
+    }
+
+    /// 根据 tool_profile 返回基础工具集。
+    ///
+    /// 借鉴 jcode `ToolConfig::base_allowed_tools`：
+    /// - None 表示不限制（profile 为 "full" 或空，且 enabled_tools 未设置）
+    /// - Some(set) 表示仅允许 set 中的工具
+    ///
+    /// Profile 层级（从宽到窄）：
+    /// 1. "" / "full"：不限制
+    /// 2. "minimal" / "lite"：仅核心读写工具
+    /// 3. "none" / "off" / "disabled"：无内置工具
+    fn tool_profile_set(&self) -> Option<HashSet<String>> {
+        // 先处理 enabled_tools（显式启用列表优先）
+        let mut explicit: HashSet<String> = HashSet::new();
+        let mut enables_all = false;
+        for name in &self.enabled_tools {
+            let normalized = name.trim().trim_matches('"').to_string();
+            if normalized.is_empty() {
+                continue;
+            }
+            if normalized == "*" || normalized.eq_ignore_ascii_case("all") {
+                enables_all = true;
+            } else {
+                explicit.insert(normalized);
+            }
+        }
+
+        if enables_all {
+            return None; // "*" / "all" 启用全部
+        }
+        if !explicit.is_empty() {
+            return Some(explicit);
+        }
+
+        // 按 profile 字段选择预设工具集
+        let profile = self.tool_profile.trim().to_ascii_lowercase();
+        match profile.as_str() {
+            "" | "full" => None, // 默认不限制
+            "minimal" | "lite" | "small" => Some(
+                [
+                    "read_file",
+                    "write_file",
+                    "edit_file",
+                    "list_files",
+                    "grep",
+                    "glob",
+                    "search",
+                ]
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect(),
+            ),
+            "none" | "off" | "disabled" => Some(HashSet::new()),
+            // 未知 profile 值：保守起见不限制（避免误配置导致工具全不可用）
+            _ => None,
+        }
+    }
+
+    /// 解析最终允许的工具集（结合 profile + enabled + disabled）。
+    ///
+    /// 返回 None 表示不限制（由 AgentMode 进一步过滤），
+    /// 返回 Some(set) 表示仅允许 set 中的工具。
+    ///
+    /// 调用方应在 AgentMode 的 tool_whitelist 之外叠加此限制：
+    /// ```ignore
+    /// let config_set = config.resolve_allowed_tools();
+    /// let mode_set = mode.tool_whitelist();
+    /// // 取交集
+    /// ```
+    pub fn resolve_allowed_tools(&self) -> Option<HashSet<String>> {
+        let mut allowed = self.tool_profile_set();
+
+        // 应用 disabled_tools（从 allowed 中移除）
+        if !self.disabled_tools.is_empty() {
+            let disabled: HashSet<String> = self
+                .disabled_tools
+                .iter()
+                .map(|s| s.trim().trim_matches('"').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            if let Some(ref mut set) = allowed {
+                for name in &disabled {
+                    set.remove(name);
+                }
+            } else {
+                // allowed 为 None（不限制），但 disabled 非空
+                // 需要转为 Some(set) 以应用 disabled
+                // 由于无法枚举所有工具，此处保持 None 并在 is_tool_enabled 中单独检查 disabled
+            }
+        }
+
+        allowed
+    }
+
+    /// 检查单个工具是否被 profile 系统允许。
+    ///
+    /// 此方法仅检查 profile 层，不检查 AgentMode 层。
+    /// 调用方应同时检查 `mode.is_tool_allowed(name)`。
+    pub fn is_tool_profile_allowed(&self, tool_name: &str) -> bool {
+        // 先检查 disabled_tools
+        let is_disabled = self
+            .disabled_tools
+            .iter()
+            .any(|s| s.trim().trim_matches('"').eq_ignore_ascii_case(tool_name));
+        if is_disabled {
+            return false;
+        }
+
+        // 再检查 profile / enabled 集合
+        match self.resolve_allowed_tools() {
+            None => true,                       // 不限制
+            Some(set) => set.contains(tool_name),
+        }
     }
 }
 
@@ -1382,6 +1531,13 @@ pub struct AgentLoopState {
     /// 用于在工具执行层强制白名单约束
     #[serde(default)]
     pub agent_mode: AgentMode,
+
+    /// 上下文超限自动压缩重试计数器（借鉴 jcode turn_loops.rs 的 context_limit_retries）
+    ///
+    /// 当 provider 返回上下文超限错误时，自动触发压缩并重试推理。
+    /// 成功推理后归零。超过 MAX_CONTEXT_LIMIT_RETRIES 后放弃重试。
+    #[serde(default)]
+    pub context_limit_retries: u32,
 }
 
 impl fmt::Display for AgentLoopState {
@@ -1495,6 +1651,7 @@ impl Default for AgentLoopState {
             text_loop_recovery_count: 0,
             text_ngram_recovery_count: 0,
             agent_mode: AgentMode::Build,
+            context_limit_retries: 0,
         }
     }
 }
@@ -1830,6 +1987,7 @@ impl AgentLoop {
             text_loop_recovery_count: 0,
             text_ngram_recovery_count: 0,
             agent_mode: AgentMode::Build,
+            context_limit_retries: 0,
             },
             config,
             provider,
@@ -1942,6 +2100,7 @@ task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             agent_mode: self.state.agent_mode,
+            context_limit_retries: self.state.context_limit_retries,
         }
     }
 
@@ -2002,6 +2161,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 text_loop_recovery_count: saved.text_loop_recovery_count,
                 text_ngram_recovery_count: saved.text_ngram_recovery_count,
                 agent_mode: saved.agent_mode,
+                context_limit_retries: saved.context_limit_retries,
         };
         info!(
             "已恢复 Agent Loop 状态: 迭代={}, 连续超时={}, 状态={:?}",
@@ -5564,6 +5724,7 @@ task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         agent_mode: self.state.agent_mode,
+                    context_limit_retries: self.state.context_limit_retries,
                         };
                         return Ok(());
                     }
@@ -5723,6 +5884,7 @@ task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     agent_mode: self.state.agent_mode,
+                    context_limit_retries: self.state.context_limit_retries,
                     };
                     return Err(CoreError::ModelError(err_msg));
                 }
@@ -5782,6 +5944,7 @@ task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 agent_mode: self.state.agent_mode,
+                context_limit_retries: self.state.context_limit_retries,
                 };
                 return Ok(());
             }
@@ -5832,12 +5995,15 @@ task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     agent_mode: self.state.agent_mode,
+                    context_limit_retries: self.state.context_limit_retries,
                     };
                     return Ok(());
                 }
 
                 // 推理成功，重置连续超时计数
                 self.state.consecutive_timeouts = 0;
+                // 推理成功，重置上下文超限重试计数（借鉴 jcode turn_loops.rs）
+                self.state.context_limit_retries = 0;
 
                 // finish_reason="length" 自动续写：输出被截断时追加续写请求
                 let content = if finish_reason.as_deref() == Some("length")
@@ -5879,6 +6045,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 Ok(())
             }
             Err(e) => {
+                // 借鉴 jcode turn_loops.rs：检测上下文超限错误，自动压缩后重试
+                let err_str = e.to_string();
+                if Self::is_context_limit_error(&err_str)
+                    && self.state.context_limit_retries < MAX_CONTEXT_LIMIT_RETRIES
+                {
+                    self.state.context_limit_retries += 1;
+                    warn!(
+                        "上下文超限错误，触发自动压缩重试 ({}/{})",
+                        self.state.context_limit_retries, MAX_CONTEXT_LIMIT_RETRIES
+                    );
+                    // 推进到压缩状态，压缩完成后会回到 BuildingPrompt 重新推理
+                    self.handle_event(AgentEvent::CompactionNeeded).await?;
+                    return Ok(());
+                }
                 let err_msg = format!("模型推理失败: {}", e);
                 error!("{}", err_msg);
                 self.handle_event(AgentEvent::ErrorOccurred(err_msg.clone()))
@@ -5960,6 +6140,40 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             || lower.starts_with("o1")
             || lower.starts_with("o3")
             || lower.starts_with("o4")
+    }
+
+    /// 检测错误信息是否为上下文超限错误（借鉴 jcode turn_loops.rs 的 try_auto_compact_after_context_limit）
+    ///
+    /// 不同 provider 对上下文超限的表述不同，覆盖常见的错误消息模式：
+    /// - OpenAI: "maximum context length", "context_length_exceeded"
+    /// - Anthropic: "context window", "too long"
+    /// - 通义千问: "context length", "token limit"
+    /// - 文心一言: "上下文长度", "token 超限"
+    fn is_context_limit_error(err_str: &str) -> bool {
+        let lower = err_str.to_ascii_lowercase();
+        const MARKERS: &[&str] = &[
+            "maximum context length",
+            "context_length_exceeded",
+            "context length exceeded",
+            "context window",
+            "context_window",
+            "context limit",
+            "context_limit",
+            "token limit",
+            "token_limit",
+            "上下文长度",
+            "上下文超限",
+            "token 超限",
+            "request too large",
+            "payload too large",
+            "input too long",
+            "exceeded the context",
+            "exceeded the token",
+            "reduce the length",
+            "too many tokens",
+            "too long",
+        ];
+        MARKERS.iter().any(|m| lower.contains(m))
     }
 
     /// 工具名规范化（对标 MiMo-Code 的 ToolCompat.resolveName）
@@ -8561,6 +8775,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 重置连续超时计数器
         self.state.consecutive_timeouts = 0;
+        // 重置上下文超限重试计数器
+        self.state.context_limit_retries = 0;
 
         // 清空 failed_approaches 和 recent_tool_signatures
         self.state.failed_approaches.clear();
@@ -10227,6 +10443,7 @@ task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             agent_mode: self.state.agent_mode,
+            context_limit_retries: self.state.context_limit_retries,
         };
     }
 }
@@ -12415,5 +12632,298 @@ mod tests {
         let truncated = AgentLoop::truncate_signature_safe(sig, 20);
         assert!(truncated.ends_with("..."));
         assert_eq!(truncated.chars().count(), 20);
+    }
+
+    // =========================================================================
+    // 工具 Profile 系统测试（借鉴 jcode ToolConfig）
+    // =========================================================================
+
+    /// 默认配置（profile=空，enabled/disabled 均空）应不限制工具
+    #[test]
+    fn test_tool_profile_default_unrestricted() {
+        let config = AgentLoopConfig::default();
+        assert_eq!(config.tool_profile, "");
+        assert!(config.enabled_tools.is_empty());
+        assert!(config.disabled_tools.is_empty());
+        // resolve 应返回 None（不限制）
+        assert_eq!(config.resolve_allowed_tools(), None);
+        // 任意工具都应被允许
+        assert!(config.is_tool_profile_allowed("read_file"));
+        assert!(config.is_tool_profile_allowed("any_tool"));
+    }
+
+    /// profile="full" 等价于不限制
+    #[test]
+    fn test_tool_profile_full_unrestricted() {
+        let mut config = AgentLoopConfig::default();
+        config.tool_profile = "full".to_string();
+        assert_eq!(config.resolve_allowed_tools(), None);
+        assert!(config.is_tool_profile_allowed("read_file"));
+        assert!(config.is_tool_profile_allowed("any_tool"));
+    }
+
+    /// profile="minimal" 仅允许核心读写工具
+    #[test]
+    fn test_tool_profile_minimal() {
+        let mut config = AgentLoopConfig::default();
+        config.tool_profile = "minimal".to_string();
+        let allowed = config.resolve_allowed_tools().expect("minimal 应返回 Some(set)");
+        // 核心工具应被允许
+        for tool in ["read_file", "write_file", "edit_file", "list_files", "grep", "glob", "search"] {
+            assert!(allowed.contains(tool), "minimal 应允许 {}", tool);
+            assert!(config.is_tool_profile_allowed(tool), "{} 应通过 is_tool_profile_allowed", tool);
+        }
+        // 非核心工具应被拒绝
+        assert!(!allowed.contains("run_command"));
+        assert!(!config.is_tool_profile_allowed("run_command"));
+        assert!(!config.is_tool_profile_allowed("run_tests"));
+    }
+
+    /// profile="lite" 是 "minimal" 的别名
+    #[test]
+    fn test_tool_profile_lite_alias() {
+        let mut config = AgentLoopConfig::default();
+        config.tool_profile = "lite".to_string();
+        let allowed = config.resolve_allowed_tools().expect("lite 应返回 Some(set)");
+        assert!(allowed.contains("read_file"));
+        assert!(!allowed.contains("run_command"));
+    }
+
+    /// profile="none" 不允许任何内置工具
+    #[test]
+    fn test_tool_profile_none_blocks_all() {
+        let mut config = AgentLoopConfig::default();
+        config.tool_profile = "none".to_string();
+        let allowed = config.resolve_allowed_tools().expect("none 应返回 Some(空集)");
+        assert!(allowed.is_empty());
+        assert!(!config.is_tool_profile_allowed("read_file"));
+        assert!(!config.is_tool_profile_allowed("any_tool"));
+    }
+
+    /// profile="off" / "disabled" 是 "none" 的别名
+    #[test]
+    fn test_tool_profile_off_alias() {
+        for alias in ["off", "disabled"] {
+            let mut config = AgentLoopConfig::default();
+            config.tool_profile = alias.to_string();
+            let allowed = config.resolve_allowed_tools().expect("应返回 Some");
+            assert!(allowed.is_empty(), "{} 应阻止所有工具", alias);
+        }
+    }
+
+    /// profile 大小写不敏感
+    #[test]
+    fn test_tool_profile_case_insensitive() {
+        let mut config = AgentLoopConfig::default();
+        config.tool_profile = "MINIMAL".to_string();
+        let allowed = config.resolve_allowed_tools().expect("MINIMAL 应返回 Some(set)");
+        assert!(allowed.contains("read_file"));
+        assert!(!allowed.contains("run_command"));
+    }
+
+    /// 未知 profile 值保守起见不限制
+    #[test]
+    fn test_tool_profile_unknown_unrestricted() {
+        let mut config = AgentLoopConfig::default();
+        config.tool_profile = "unknown_profile".to_string();
+        assert_eq!(config.resolve_allowed_tools(), None);
+        assert!(config.is_tool_profile_allowed("any_tool"));
+    }
+
+    /// enabled_tools=["*"] 或 ["all"] 启用全部
+    #[test]
+    fn test_enabled_tools_wildcard() {
+        let mut config = AgentLoopConfig::default();
+        config.tool_profile = "minimal".to_string(); // 即使 profile 限制，enabled="*" 应覆盖
+        config.enabled_tools = vec!["*".to_string()];
+        assert_eq!(config.resolve_allowed_tools(), None);
+        assert!(config.is_tool_profile_allowed("any_tool"));
+
+        config.enabled_tools = vec!["all".to_string()];
+        assert_eq!(config.resolve_allowed_tools(), None);
+    }
+
+    /// enabled_tools 显式列表优先于 profile
+    #[test]
+    fn test_enabled_tools_explicit_list() {
+        let mut config = AgentLoopConfig::default();
+        config.tool_profile = "none".to_string(); // profile 阻止全部
+        config.enabled_tools = vec!["read_file".to_string(), "grep".to_string()];
+        let allowed = config
+            .resolve_allowed_tools()
+            .expect("enabled_tools 显式列表应返回 Some(set)");
+        assert!(allowed.contains("read_file"));
+        assert!(allowed.contains("grep"));
+        assert!(!allowed.contains("write_file"));
+        assert!(!allowed.contains("run_command"));
+    }
+
+    /// disabled_tools 从 allowed 集合中移除
+    #[test]
+    fn test_disabled_tools_override() {
+        let mut config = AgentLoopConfig::default();
+        config.tool_profile = "minimal".to_string();
+        config.disabled_tools = vec!["write_file".to_string()];
+        let allowed = config
+            .resolve_allowed_tools()
+            .expect("minimal + disabled 应返回 Some(set)");
+        // write_file 被禁用
+        assert!(!allowed.contains("write_file"));
+        assert!(!config.is_tool_profile_allowed("write_file"));
+        // read_file 仍可用
+        assert!(allowed.contains("read_file"));
+        assert!(config.is_tool_profile_allowed("read_file"));
+    }
+
+    /// disabled_tools 在 profile=full（不限制）时仍应生效
+    #[test]
+    fn test_disabled_tools_with_full_profile() {
+        let mut config = AgentLoopConfig::default();
+        config.tool_profile = "full".to_string();
+        config.disabled_tools = vec!["run_command".to_string()];
+        // resolve 返回 None（不限制），但 is_tool_profile_allowed 应阻止 disabled 工具
+        assert_eq!(config.resolve_allowed_tools(), None);
+        assert!(!config.is_tool_profile_allowed("run_command"));
+        assert!(config.is_tool_profile_allowed("read_file"));
+    }
+
+    /// enabled_tools + disabled_tools 组合
+    #[test]
+    fn test_enabled_plus_disabled_combination() {
+        let mut config = AgentLoopConfig::default();
+        config.enabled_tools = vec![
+            "read_file".to_string(),
+            "write_file".to_string(),
+            "grep".to_string(),
+        ];
+        config.disabled_tools = vec!["write_file".to_string()];
+        let allowed = config
+            .resolve_allowed_tools()
+            .expect("enabled + disabled 组合应返回 Some(set)");
+        assert!(allowed.contains("read_file"));
+        assert!(allowed.contains("grep"));
+        // write_file 被 disabled 移除
+        assert!(!allowed.contains("write_file"));
+        assert!(!config.is_tool_profile_allowed("write_file"));
+    }
+
+    /// 带引号和空格的工具名应被正确规范化
+    #[test]
+    fn test_tool_name_normalization() {
+        let mut config = AgentLoopConfig::default();
+        config.enabled_tools = vec!["\"read_file\"".to_string(), " write_file ".to_string()];
+        config.disabled_tools = vec!["\"write_file\"".to_string()];
+        let allowed = config
+            .resolve_allowed_tools()
+            .expect("规范化后应返回 Some(set)");
+        assert!(allowed.contains("read_file"));
+        // write_file 在 enabled 中但也在 disabled 中，应被移除
+        assert!(!allowed.contains("write_file"));
+    }
+
+    /// 空字符串工具名应被忽略
+    #[test]
+    fn test_empty_tool_names_ignored() {
+        let mut config = AgentLoopConfig::default();
+        config.enabled_tools = vec!["".to_string(), "   ".to_string(), "read_file".to_string()];
+        let allowed = config
+            .resolve_allowed_tools()
+            .expect("应返回 Some(set)");
+        assert!(allowed.contains("read_file"));
+        assert_eq!(allowed.len(), 1);
+    }
+
+    /// disabled_tools 大小写不敏感
+    #[test]
+    fn test_disabled_tools_case_insensitive() {
+        let mut config = AgentLoopConfig::default();
+        config.tool_profile = "full".to_string();
+        config.disabled_tools = vec!["RUN_COMMAND".to_string()];
+        assert!(!config.is_tool_profile_allowed("run_command"));
+        assert!(!config.is_tool_profile_allowed("Run_Command"));
+    }
+
+    // =========================================================================
+    // 上下文超限重试预算测试（借鉴 jcode turn_loops.rs）
+    // =========================================================================
+
+    /// 测试 is_context_limit_error 正确识别各种 provider 的超限错误
+    #[test]
+    fn test_is_context_limit_error_detection() {
+        // OpenAI 风格
+        assert!(AgentLoop::is_context_limit_error(
+            "This model's maximum context length is 8192 tokens"
+        ));
+        assert!(AgentLoop::is_context_limit_error(
+            "context_length_exceeded"
+        ));
+        assert!(AgentLoop::is_context_limit_error(
+            "Context length exceeded"
+        ));
+        // Anthropic 风格
+        assert!(AgentLoop::is_context_limit_error(
+            "prompt is too long: context_window"
+        ));
+        // 通义千问/文心一言 风格
+        assert!(AgentLoop::is_context_limit_error("上下文长度超限"));
+        assert!(AgentLoop::is_context_limit_error("token 超限"));
+        assert!(AgentLoop::is_context_limit_error("Token limit exceeded"));
+        // 通用
+        assert!(AgentLoop::is_context_limit_error(
+            "request too large"
+        ));
+        assert!(AgentLoop::is_context_limit_error(
+            "too many tokens in input"
+        ));
+        assert!(AgentLoop::is_context_limit_error(
+            "Please reduce the length of the messages"
+        ));
+    }
+
+    /// 测试 is_context_limit_error 不误判非超限错误
+    #[test]
+    fn test_is_context_limit_error_no_false_positive() {
+        assert!(!AgentLoop::is_context_limit_error("timeout"));
+        assert!(!AgentLoop::is_context_limit_error("connection refused"));
+        assert!(!AgentLoop::is_context_limit_error("rate limit exceeded"));
+        assert!(!AgentLoop::is_context_limit_error("authentication failed"));
+        assert!(!AgentLoop::is_context_limit_error("internal server error"));
+        assert!(!AgentLoop::is_context_limit_error("模型推理失败: 网络错误"));
+    }
+
+    /// 测试 is_context_limit_error 大小写不敏感
+    #[test]
+    fn test_is_context_limit_error_case_insensitive() {
+        assert!(AgentLoop::is_context_limit_error(
+            "MAXIMUM CONTEXT LENGTH exceeded"
+        ));
+        assert!(AgentLoop::is_context_limit_error(
+            "Context_Window too long"
+        ));
+        assert!(AgentLoop::is_context_limit_error(
+            "TOKEN LIMIT reached"
+        ));
+    }
+
+    /// 测试 context_limit_retries 字段初始化为 0
+    #[test]
+    fn test_context_limit_retries_init_zero() {
+        let provider = MockProvider::new_with_text_response("ok");
+        let agent = create_test_agent(provider);
+        assert_eq!(
+            agent.state.context_limit_retries, 0,
+            "新创建的 AgentLoopState 应将 context_limit_retries 初始化为 0"
+        );
+    }
+
+    /// 测试 MAX_CONTEXT_LIMIT_RETRIES 常量值合理
+    #[test]
+    fn test_max_context_limit_retries_constant() {
+        let lower = 3u32;
+        let upper = 10u32;
+        assert!(
+            MAX_CONTEXT_LIMIT_RETRIES >= lower && MAX_CONTEXT_LIMIT_RETRIES <= upper,
+            "MAX_CONTEXT_LIMIT_RETRIES 应在 3-10 之间"
+        );
     }
 }

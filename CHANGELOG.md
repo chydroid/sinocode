@@ -4,6 +4,78 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.96] - 2026-07-24
+
+### 借鉴 jcode 改进：工具系统与错误恢复增强
+
+全面参考 jcode 项目的优秀设计，实施三项重要改进，提升工具管理灵活性和错误恢复韧性。
+
+#### 改进#1: 工具 Profile 系统 [High]
+
+**借鉴**：jcode `ToolConfig` 的 `base_allowed_tools` / `enabled` / `disabled` 设计。
+
+**实现**：在 `AgentLoopConfig` 中添加三层工具控制机制：
+- `tool_profile`：预设工具集（"full" 不限制 / "minimal" 核心读写 / "none" 无内置工具）
+- `enabled_tools`：显式启用列表，支持 "*" 通配符，优先级高于 profile
+- `disabled_tools`：显式禁用列表，从允许集中移除
+
+新增方法：
+- `tool_profile_set()`：根据 profile 返回基础工具集
+- `resolve_allowed_tools()`：结合 profile + enabled + disabled 解析最终允许集
+- `is_tool_profile_allowed()`：检查单个工具是否被 profile 系统允许
+
+与 `AgentMode` 的工具白名单叠加使用：profile 控制基础工具集，AgentMode 在此基础上进一步收窄。
+
+**测试**：16 个单元测试覆盖默认值、full/minimal/none profile、别名（lite/off/disabled）、大小写不敏感、通配符、显式列表、禁用覆盖、组合场景、规范化、空值忽略等。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### 改进#2: 上下文超限重试预算 [High]
+
+**借鉴**：jcode `turn_loops.rs` 的 `MAX_CONTEXT_LIMIT_RETRIES` 和 `try_auto_compact_after_context_limit` 机制。
+
+**实现**：当 provider 返回上下文超限错误时，自动触发压缩并重试推理，而非直接失败：
+- 新增 `MAX_CONTEXT_LIMIT_RETRIES = 5` 常量（与 jcode 一致）
+- 新增 `context_limit_retries` 字段到 `AgentLoopState`（持久化，会话恢复后保留）
+- 新增 `is_context_limit_error()` 方法，识别各种 provider 的超限错误：
+  - OpenAI: "maximum context length", "context_length_exceeded"
+  - Anthropic: "context window", "too long"
+  - 通义千问/文心一言: "上下文长度", "token 超限"
+  - 通用: "request too large", "too many tokens", "reduce the length"
+- 推理失败时检测超限错误，递增计数器，转入 Compacting 状态压缩后重试
+- 推理成功时重置计数器
+- `attempt_task_retry` 中同步重置此计数器
+
+**测试**：5 个单元测试覆盖错误识别（中英文、大小写不敏感）、误判防护、字段初始化、常量值范围。
+
+**文件**：`crates/cncoder-core/src/agent.rs`
+
+#### 改进#3: StdinInputRequest 交互式工具协议 [High]
+
+**借鉴**：jcode `StdinInputRequest` 和 `ToolContext.stdin_request_tx` 的四元组协议设计。
+
+**实现**：为工具系统添加交互式 stdin 输入能力，使工具（如 bash）能在子进程需要输入时向前端请求：
+- 新增 `StdinInputRequest` 结构体：
+  - `request_id`：唯一标识，用于匹配请求与响应
+  - `prompt`：提示文本（如 "Password: "），前端可展示
+  - `is_password`：true 时前端用密码框遮蔽输入
+  - `response_tx`：oneshot channel sender，工具端持有 receiver 阻塞等待
+- `ToolContext` 新增 `stdin_request_tx` 字段（`Option<UnboundedSender<StdinInputRequest>>`）
+- `Option` 表示 headless/无前端场景下为 `None`，工具应降级处理
+- 使用 `UnboundedSender` 避免工具执行阻塞在 channel 满时
+
+**数据流**：工具检测子进程需要 stdin → 通过 mpsc channel 发送 StdinInputRequest → 服务器转发到前端 → 用户输入 → oneshot channel 回传 → 工具写入子进程 stdin。
+
+**测试**：5 个单元测试覆盖默认无通道、oneshot 通信、mpsc 转发、channel 关闭错误处理、可设置通道。
+
+**文件**：`crates/cncoder-tools/src/types.rs`、`crates/cncoder-tools/src/mcp_server.rs`、`crates/cncoder-server/src/main.rs`、`crates/cncoder-cli/src/{main,headless,provider_factory}.rs`、`gui/src-tauri/src/lib.rs`、`crates/cncoder-tools/src/{executor,hashline,patch}.rs`
+
+### 测试验证
+
+- cncoder-core：883 个测试全部通过
+- cncoder-tools：397 个测试全部通过
+- 工作区全量编译通过
+
 ## [0.1.95] - 2026-07-24
 
 ### 功能测试与 Bug 修复（R17）

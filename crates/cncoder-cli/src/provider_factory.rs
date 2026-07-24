@@ -101,6 +101,7 @@ fn create_executor(
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),
+        stdin_request_tx: None,
     };
     Arc::new(ToolExecutor::new(registry, context))
 }

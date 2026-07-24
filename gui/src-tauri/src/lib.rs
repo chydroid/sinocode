@@ -571,6 +571,7 @@ impl AppState {
             runtime_overrides: Default::default(),
             current_tool_name: Default::default(),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
+            stdin_request_tx: None,
         };
 
         // 创建共享的 MCP 客户端列表（与 ToolExecutor/AgentLoop 共用同一 Arc）

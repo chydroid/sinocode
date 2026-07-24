@@ -28,6 +28,7 @@ pub mod distill;
 pub mod edit_transaction;
 pub mod error;
 pub mod goal_evaluator;
+pub mod log_redact;
 pub mod max_mode;
 pub mod memory;
 pub mod outcomes;
@@ -47,6 +48,7 @@ pub mod stream_rules;
 pub mod subagent;
 pub mod task_tree;
 pub mod token_counter;
+pub mod util;
 
 // 类型转换实现（Tool/McpTool → ToolDefinition）
 pub mod convert;

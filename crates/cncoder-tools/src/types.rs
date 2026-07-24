@@ -800,6 +800,28 @@ fn glob_match_impl(pattern: &[u8], text: &[u8]) -> bool {
 // 工具调用上下文
 // =============================================================================
 
+/// 交互式工具的 stdin 输入请求（借鉴 jcode StdinInputRequest）
+///
+/// 当工具（如 bash）检测到子进程需要 stdin 输入时，通过此结构体
+/// 向前端发起请求。前端收到后展示输入框，用户输入完成后通过
+/// `response_tx` 回传输入内容，工具将其写入子进程 stdin。
+///
+/// 设计要点：
+/// - `request_id`: 唯一标识，用于匹配请求与响应
+/// - `prompt`: 提示文本（如 "Password: "），前端可展示
+/// - `is_password`: true 时前端用密码框遮蔽输入
+/// - `response_tx`: oneshot channel，工具端持有 receiver 阻塞等待
+pub struct StdinInputRequest {
+    /// 唯一请求 ID（格式建议: "stdin-{tool_call_id}-{counter}"）
+    pub request_id: String,
+    /// 提示文本（如 "Password: "），前端展示给用户
+    pub prompt: String,
+    /// 是否为密码输入（true 时前端遮蔽输入字符）
+    pub is_password: bool,
+    /// oneshot channel sender，用于回传用户输入
+    pub response_tx: tokio::sync::oneshot::Sender<String>,
+}
+
 /// 工具调用上下文
 ///
 /// 包含工具执行时的环境信息，如工作目录、沙箱配置等。
@@ -900,6 +922,16 @@ pub struct ToolContext {
     /// Default 创建未触发令牌；AgentLoop::new 中会用真实 token 覆盖（通过 clone 共享）。
     #[serde(skip)]
     pub cancellation_token: tokio_util::sync::CancellationToken,
+
+    /// 交互式 stdin 请求通道（借鉴 jcode ToolContext.stdin_request_tx）
+    ///
+    /// 当工具（如 bash）检测到子进程需要 stdin 输入时，通过此 channel
+    /// 向前端发起请求。`Option` 表示 headless/无前端场景下为 `None`，
+    /// 工具应降级为直接失败或跳过交互。
+    ///
+    /// 使用 `UnboundedSender` 避免工具执行阻塞在 channel 满时。
+    #[serde(skip)]
+    pub stdin_request_tx: Option<tokio::sync::mpsc::UnboundedSender<StdinInputRequest>>,
 }
 
 impl Default for ToolContext {
@@ -930,6 +962,7 @@ impl Default for ToolContext {
             runtime_overrides: Arc::new(RwLock::new(HashSet::new())),
             current_tool_name: Arc::new(RwLock::new(None)),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
+            stdin_request_tx: None,
         }
     }
 }
@@ -1086,5 +1119,94 @@ mod tests {
         // run_command 应该匹配 Bash 别名
         let decision = rules.check("run_command", &serde_json::json!({"command": "echo hello"}));
         assert_eq!(decision, PermissionDecision::Allow);
+    }
+
+    // =========================================================================
+    // StdinInputRequest 测试（借鉴 jcode StdinInputRequest）
+    // =========================================================================
+
+    /// 测试 ToolContext 默认无 stdin 通道
+    #[test]
+    fn test_tool_context_default_no_stdin_channel() {
+        let ctx = ToolContext::default();
+        assert!(ctx.stdin_request_tx.is_none(), "默认 ToolContext 应无 stdin 通道");
+    }
+
+    /// 测试 StdinInputRequest 的 oneshot channel 通信
+    #[tokio::test]
+    async fn test_stdin_input_request_channel_communication() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let request = StdinInputRequest {
+            request_id: "stdin-test-1".to_string(),
+            prompt: "Password: ".to_string(),
+            is_password: true,
+            response_tx: tx,
+        };
+
+        // 验证字段
+        assert_eq!(request.request_id, "stdin-test-1");
+        assert_eq!(request.prompt, "Password: ");
+        assert!(request.is_password);
+
+        // 模拟前端响应
+        let input = "user_input".to_string();
+        request.response_tx.send(input.clone()).unwrap();
+
+        // 工具端接收
+        let received = rx.await.unwrap();
+        assert_eq!(received, input);
+    }
+
+    /// 测试 StdinInputRequest 通过 mpsc channel 转发
+    #[tokio::test]
+    async fn test_stdin_input_request_mpsc_forwarding() {
+        let (mpsc_tx, mut mpsc_rx) =
+            tokio::sync::mpsc::unbounded_channel::<StdinInputRequest>();
+
+        // 构造请求并发送到 mpsc channel
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel::<String>();
+        let request = StdinInputRequest {
+            request_id: "stdin-test-2".to_string(),
+            prompt: String::new(),
+            is_password: false,
+            response_tx,
+        };
+        mpsc_tx.send(request).unwrap();
+
+        // 服务器端接收
+        let received_req = mpsc_rx.recv().await.unwrap();
+        assert_eq!(received_req.request_id, "stdin-test-2");
+        assert!(!received_req.is_password);
+
+        // 服务器端转发响应给工具
+        received_req.response_tx.send("response".to_string()).unwrap();
+        let tool_received = response_rx.await.unwrap();
+        assert_eq!(tool_received, "response");
+    }
+
+    /// 测试 StdinInputRequest 在 channel 关闭时的错误处理
+    #[tokio::test]
+    async fn test_stdin_input_request_channel_closed() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let _request = StdinInputRequest {
+            request_id: "stdin-test-3".to_string(),
+            prompt: String::new(),
+            is_password: false,
+            response_tx: tx,
+        };
+
+        // drop request 后，response_rx 应收到错误
+        drop(_request);
+        let result = rx.await;
+        assert!(result.is_err(), "channel 关闭后应收到错误");
+    }
+
+    /// 测试 ToolContext 可设置 stdin 通道
+    #[test]
+    fn test_tool_context_with_stdin_channel() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<StdinInputRequest>();
+        let mut ctx = ToolContext::default();
+        ctx.stdin_request_tx = Some(tx);
+        assert!(ctx.stdin_request_tx.is_some());
     }
 }

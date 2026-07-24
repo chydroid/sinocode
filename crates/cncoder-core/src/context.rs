@@ -1172,6 +1172,95 @@ impl PromptBuilder {
         parts.join("\n\n")
     }
 
+    /// 按缓存友好性拆分构建系统提示词。
+    ///
+    /// 借鉴 jcode `build_system_prompt_split`：将系统提示词拆分为静态前缀和
+    /// 动态后缀两部分，使 provider 端能对静态前缀复用 KV cache，降低每轮
+    /// 推理的 prefill 开销。
+    ///
+    /// **静态前缀**（会话期间几乎不变，高 cache 命中率）：
+    /// - 默认系统提示词 / 自定义系统消息
+    /// - 沙箱配置
+    /// - 开发者指令
+    /// - 项目指令
+    ///
+    /// **动态后缀**（可能每轮变化，不参与前缀 cache）：
+    /// - 目录指令
+    /// - Skills 元数据（skill 列表可能动态变化）
+    /// - 活跃规则
+    /// - 项目技术栈检测
+    /// - 仓库符号地图
+    ///
+    /// 返回 `(static_prefix, dynamic_suffix)`。调用方可选择：
+    /// - 拼接为单个系统消息（与 `build_system_message` 等价，向后兼容）
+    /// - 拆分为两条系统消息，对静态前缀标记 cache_control（Anthropic）
+    ///
+    /// # 示例
+    ///
+    /// ```ignore
+    /// let (static_part, dynamic_part) = builder.build_system_message_split();
+    /// // 拼接使用（等价于 build_system_message）
+    /// let full = if dynamic_part.is_empty() {
+    ///     static_part
+    /// } else {
+    ///     format!("{}\n\n{}", static_part, dynamic_part)
+    /// };
+    /// ```
+    pub fn build_system_message_split(&self) -> (String, String) {
+        let mut static_parts = Vec::new();
+        let mut dynamic_parts = Vec::new();
+
+        // ===== 静态前缀 =====
+        let has_system_msg = self.messages.iter().any(|m| m.role == "system");
+        if has_system_msg {
+            for msg in &self.messages {
+                if msg.role == "system" {
+                    static_parts.push(msg.content.clone());
+                }
+            }
+        } else {
+            static_parts.push(DEFAULT_SYSTEM_PROMPT.to_string());
+        }
+
+        if !self.sandbox_config.is_empty() {
+            static_parts.push(format!("--- 沙箱配置 ---\n{}", self.sandbox_config));
+        }
+
+        if !self.developer_instructions.is_empty() {
+            static_parts.push(format!("--- 开发者指令 ---\n{}", self.developer_instructions));
+        }
+
+        if !self.project_instructions.is_empty() {
+            static_parts.push(format!("--- 项目指令 ---\n{}", self.project_instructions));
+        }
+
+        // ===== 动态后缀 =====
+        for (dir, instructions) in &self.directory_instructions {
+            dynamic_parts.push(format!("--- 目录指令 ({}) ---\n{}", dir, instructions));
+        }
+
+        if !self.skills_metadata.is_empty() {
+            dynamic_parts.push(format!("--- 已启用 Skills ---\n{}", self.skills_metadata));
+        }
+
+        for rule in &self.active_rules {
+            dynamic_parts.push(rule.clone());
+        }
+
+        if let Some(ref project_dir) = self.project_dir {
+            let project_context = Self::detect_project_context(project_dir);
+            if !project_context.is_empty() {
+                dynamic_parts.push(format!("--- 项目技术栈 ---\n{}", project_context.trim_end()));
+            }
+        }
+
+        if !self.repo_map_summary.is_empty() {
+            dynamic_parts.push(format!("--- 仓库符号地图 ---\n{}", self.repo_map_summary));
+        }
+
+        (static_parts.join("\n\n"), dynamic_parts.join("\n\n"))
+    }
+
     /// 构建 few-shot 工具调用示例（对标 MiMo-Code 的 message-based few-shot）
     ///
     /// 将原本嵌入系统提示词的纯文本 JSON 示例升级为真实的 ChatMessage 对

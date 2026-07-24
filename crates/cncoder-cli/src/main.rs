@@ -2760,6 +2760,7 @@ fn create_executor(
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),
+        stdin_request_tx: None,
     };
     Arc::new(ToolExecutor::new(registry, context))
 }
@@ -6322,6 +6323,12 @@ fn handle_tools() -> anyhow::Result<()> {
 // =============================================================================
 
 /// 清理超过指定天数的旧日志文件
+///
+/// 借鉴 jcode `cleanup_old_logs_in` 的安全策略：
+/// 1. 严格限定文件名前缀 `cncoder-` 和扩展名 `.log`（含轮转后缀 `.log.N`）
+/// 2. 验证日期部分为合法 `YYYY-MM-DD` 格式，避免误删非日志文件
+/// 3. 验证条目为文件而非目录，避免误删同名子目录
+/// 4. 使用日期字符串字典序比较（ISO 日期格式天然支持）
 fn cleanup_old_logs(log_dir: &std::path::Path, max_age_days: i64) {
     let cutoff = chrono::Local::now() - chrono::Duration::days(max_age_days);
     let cutoff_str = cutoff.format("%Y-%m-%d").to_string();
@@ -6330,16 +6337,33 @@ fn cleanup_old_logs(log_dir: &std::path::Path, max_age_days: i64) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            // 仅处理 cncoder-YYYY-MM-DD.log 或 cncoder-YYYY-MM-DD.log.N 格式
+
+            // 严格限定前缀：必须是 cncoder- 开头
             if !name_str.starts_with("cncoder-") {
                 continue;
             }
-            // 提取日期部分
+
+            // 验证条目是文件而非目录
+            // 借鉴 jcode：避免误删同目录下的 memory/ 等子目录
+            if !entry
+                .metadata()
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+
+            // 提取日期部分并验证格式
             if let Some(date_part) = name_str.strip_prefix("cncoder-") {
                 let date_str: String = date_part
                     .chars()
                     .take_while(|c| *c != '.')
                     .collect();
+                // 验证日期格式为 YYYY-MM-DD（10 字符，第 5 和第 8 位为 '-'，其余为数字）
+                // 这同时过滤掉非日志文件（如 events-*.jsonl、notes-*.txt 等）
+                if !is_valid_iso_date(&date_str) {
+                    continue;
+                }
                 // 字符串比较：YYYY-MM-DD 格式可直接字典序比较
                 if date_str < cutoff_str {
                     let _ = std::fs::remove_file(entry.path());
@@ -6348,6 +6372,20 @@ fn cleanup_old_logs(log_dir: &std::path::Path, max_age_days: i64) {
             }
         }
     }
+}
+
+/// 验证字符串是否为合法的 ISO 日期格式 `YYYY-MM-DD`。
+///
+/// 仅做格式校验（4 位数字-2 位数字-2 位数字），不校验日期合法性
+/// （如 2026-02-30 也会通过），因为清理逻辑用的是字典序比较，
+/// 格式合法但日期非法的文件名不会影响正确文件的清理。
+fn is_valid_iso_date(s: &str) -> bool {
+    s.len() == 10
+        && s.as_bytes()[4] == b'-'
+        && s.as_bytes()[7] == b'-'
+        && s.as_bytes()[0..4].iter().all(|b| b.is_ascii_digit())
+        && s.as_bytes()[5..7].iter().all(|b| b.is_ascii_digit())
+        && s.as_bytes()[8..10].iter().all(|b| b.is_ascii_digit())
 }
 
 /// 轮转日志文件：cncoder-YYYY-MM-DD.log → .1.log, .1.log → .2.log, ...
@@ -6434,5 +6472,76 @@ impl std::io::Write for LogWriter {
             std::io::Error::other("日志锁获取失败")
         })?;
         guard.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_valid_iso_date_accepts_valid_dates() {
+        assert!(is_valid_iso_date("2026-07-24"));
+        assert!(is_valid_iso_date("2000-01-01"));
+        assert!(is_valid_iso_date("9999-12-31"));
+    }
+
+    #[test]
+    fn is_valid_iso_date_rejects_invalid_formats() {
+        assert!(!is_valid_iso_date("2026-7-24")); // 月份不是 2 位
+        assert!(!is_valid_iso_date("2026/07/24")); // 分隔符错误
+        assert!(!is_valid_iso_date("20260724")); // 无分隔符
+        assert!(!is_valid_iso_date("abcd-ef-gh")); // 非数字
+        assert!(!is_valid_iso_date("")); // 空串
+        assert!(!is_valid_iso_date("2026-07-24-extra")); // 过长
+        assert!(!is_valid_iso_date("events-2026-07-24")); // 前缀不对
+    }
+
+    #[test]
+    fn cleanup_old_logs_preserves_non_log_files() {
+        // 借鉴 jcode cleanup_removes_only_old_jcode_logs 测试：
+        // 验证清理逻辑不会误删同目录下的非日志数据
+        use std::fs;
+        use std::time::SystemTime;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cncoder-log-cleanup-test-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp log dir");
+
+        // 旧日期格式的日志文件 - 应被删除
+        let old_log = dir.join("cncoder-2000-01-01.log");
+        fs::write(&old_log, "x").unwrap();
+
+        // 新日期格式的日志文件 - 应保留
+        let new_log = dir.join("cncoder-2099-01-01.log");
+        fs::write(&new_log, "x").unwrap();
+
+        // 非日志数据 - 应保留（即使日期很旧）
+        let old_memory = dir.join("memory-events-2000-01-01.jsonl");
+        fs::write(&old_memory, "x").unwrap();
+
+        // 无效日期格式的 cncoder- 前缀文件 - 应保留
+        let invalid = dir.join("cncoder-config.json");
+        fs::write(&invalid, "x").unwrap();
+
+        // 子目录 - 应保留
+        let subdir = dir.join("cncoder-backup");
+        fs::create_dir_all(&subdir).unwrap();
+
+        // 用 7 天作为阈值
+        cleanup_old_logs(&dir, 7);
+
+        assert!(!old_log.exists(), "旧日志应被删除");
+        assert!(new_log.exists(), "新日志应保留");
+        assert!(old_memory.exists(), "memory-events 应保留");
+        assert!(invalid.exists(), "非日期格式文件应保留");
+        assert!(subdir.is_dir(), "子目录应保留");
+
+        fs::remove_dir_all(&dir).ok();
     }
 }
