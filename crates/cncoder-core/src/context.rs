@@ -1636,40 +1636,19 @@ impl ContextManager {
         }
 
         // 2. 分割：保留最近 N 条，中间部分压缩
-        let mut split_point = conversation_messages.len().saturating_sub(keep_recent);
+        let initial_split = conversation_messages.len().saturating_sub(keep_recent);
 
-        // 向后调整分界点，确保不在 assistant(tool_calls) 和 tool_result 之间切开
+        // 使用 safe_compaction_cutoff 确保不在 assistant(tool_calls) 和 tool_result 之间切开
         // 否则会导致 API 400 错误：recent 段以 tool_result 开头但缺少对应的 assistant(tool_calls)
-        while split_point < conversation_messages.len() {
-            let msg = &conversation_messages[split_point];
-            if msg.role == "tool" {
-                // 向前查找是否有对应的 assistant(tool_calls)，将分界点移到 assistant 之前
-                let mut found_assistant = false;
-                for j in (0..split_point).rev() {
-                    let prev = &conversation_messages[j];
-                    if prev.role == "assistant" {
-                        if let Some(ref tcs) = prev.tool_calls {
-                            if tcs.iter().any(|tc| {
-                                msg.tool_call_id.as_deref() == Some(&tc.id)
-                            }) {
-                                split_point = j;
-                                found_assistant = true;
-                                break;
-                            }
-                        }
-                        break;
-                    }
-                    // 遇到非 tool、非 assistant 的消息时停止回溯
-                    if prev.role != "tool" {
-                        break;
-                    }
-                }
-                if !found_assistant {
-                    break;
-                }
-            } else {
-                break;
-            }
+        // 此函数会扫描保留段中所有 tool_result，向前回溯直到每条都有配对的 tool_use
+        let split_point = safe_compaction_cutoff(&conversation_messages, initial_split);
+
+        // safe_compaction_cutoff 返回 0 表示无法安全配对，放弃本次压缩
+        if split_point == 0 && initial_split > 0 {
+            debug!("safe_compaction_cutoff 无法配对 tool_use/tool_result，放弃本次压缩");
+            let mut result = system_messages;
+            result.extend(conversation_messages);
+            return result;
         }
 
         let to_compress = &conversation_messages[..split_point];
@@ -2802,6 +2781,133 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// 紧急截断工具输出（借鉴 jcode `emergency_truncated_tool_result`）
+///
+/// 与 `truncate_str` 只保留头部不同，此函数保留 head + tail，
+/// 中间用省略号替代。工具输出的开头通常包含状态信息，
+/// 结尾包含最终结果，两者都重要。
+///
+/// 分配策略：head = max_chars/2，tail = max_chars/4，剩余给省略号标记。
+pub fn emergency_truncate_tool_result(content: &str, max_chars: usize) -> String {
+    let char_count = content.chars().count();
+    if char_count <= max_chars {
+        return content.to_string();
+    }
+    let keep_head = max_chars / 2;
+    let keep_tail = max_chars / 4;
+    let head: String = content.chars().take(keep_head).collect();
+    let tail: String = content.chars().skip(char_count - keep_tail).collect();
+    format!(
+        "{}\n...[truncated {} chars]...\n{}",
+        head,
+        char_count - keep_head - keep_tail,
+        tail
+    )
+}
+
+/// 紧急批量截断工具输出（借鉴 jcode `emergency_truncate_tool_results`）
+///
+/// 遍历消息列表，对 tool 角色的消息内容进行 head+tail 截断。
+/// 返回被截断的消息数量。
+pub fn emergency_truncate_tool_results(messages: &mut [ChatMessage], max_chars: usize) -> usize {
+    let mut truncated_count = 0;
+    for msg in messages.iter_mut() {
+        if msg.role == "tool" {
+            let content = msg.content.as_text();
+            if content.chars().count() > max_chars {
+                let truncated = emergency_truncate_tool_result(&content, max_chars);
+                msg.content = MessageContent::Text(truncated);
+                truncated_count += 1;
+            }
+        }
+    }
+    truncated_count
+}
+
+/// 检测错误是否为请求 payload 过大错误（借鉴 jcode `is_request_payload_too_large_error`）
+///
+/// 不同 provider 对 payload 过大的表述不同，覆盖常见模式：
+/// - HTTP 413 Payload Too Large
+/// - "request entity too large"
+/// - "payload too large"
+pub fn is_request_payload_too_large_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("payload too large")
+        || lower.contains("request entity too large")
+        || lower.contains("413")
+        || lower.contains("payload_too_large")
+        || lower.contains("request too large")
+}
+
+/// 安全压缩截止点（借鉴 jcode `safe_compaction_cutoff`）
+///
+/// 压缩时将消息分为两段：`[..cutoff]` 为待压缩（丢弃）的前缀，
+/// `[cutoff..]` 为保留的近期后缀。若保留段中存在 `tool` 消息，
+/// 其对应的 `assistant(tool_calls)` 也必须位于保留段内，否则 API 会因
+/// tool_result 缺少配对的 tool_use 而返回 400 错误。
+///
+/// 本函数扫描保留段中所有 tool_result 的 tool_call_id，若其配对的
+/// tool_use 落在被丢弃的前缀中，则将截止点向前移动（减小 cutoff），
+/// 直到所有 tool_result 都能在保留段内找到配对的 tool_use。
+/// 若无法完全配对（异常消息序列），返回 0 表示不压缩。
+///
+/// 与 `compact` 中原有的边界调整相比，此函数处理一般情形：
+/// 保留段中可能有多个交错 tool_call/tool_result 对，均需成对保留。
+pub fn safe_compaction_cutoff(messages: &[ChatMessage], initial_cutoff: usize) -> usize {
+    let mut cutoff = initial_cutoff.min(messages.len());
+
+    // 跟踪保留段中已见的 tool_use id 和缺失配对的 tool_result id
+    let mut available_tool_ids: HashSet<String> = HashSet::new();
+    let mut missing_tool_ids: HashSet<String> = HashSet::new();
+
+    // 扫描保留段 [cutoff..]，收集 tool_use id 并标记缺少配对的 tool_result
+    for msg in &messages[cutoff..] {
+        if msg.role == "assistant" {
+            if let Some(ref tcs) = msg.tool_calls {
+                for tc in tcs {
+                    available_tool_ids.insert(tc.id.clone());
+                    missing_tool_ids.remove(&tc.id);
+                }
+            }
+        } else if msg.role == "tool" {
+            if let Some(ref tool_call_id) = msg.tool_call_id {
+                if !available_tool_ids.contains(tool_call_id) {
+                    missing_tool_ids.insert(tool_call_id.clone());
+                }
+            }
+        }
+    }
+
+    if missing_tool_ids.is_empty() {
+        return cutoff;
+    }
+
+    // 从 cutoff 向前回溯，逐步扩大保留段，直到所有 tool_result 都有配对
+    for (idx, msg) in messages[..cutoff].iter().enumerate().rev() {
+        if msg.role == "assistant" {
+            if let Some(ref tcs) = msg.tool_calls {
+                for tc in tcs {
+                    available_tool_ids.insert(tc.id.clone());
+                    missing_tool_ids.remove(&tc.id);
+                }
+            }
+        } else if msg.role == "tool" {
+            if let Some(ref tool_call_id) = msg.tool_call_id {
+                if !available_tool_ids.contains(tool_call_id) {
+                    missing_tool_ids.insert(tool_call_id.clone());
+                }
+            }
+        }
+        if missing_tool_ids.is_empty() {
+            cutoff = idx;
+            return cutoff;
+        }
+    }
+
+    // 无法为所有 tool_result 找到配对的 tool_use，放弃压缩
+    0
+}
+
 /// 安全截断到字符边界
 ///
 /// 当 max_bytes 落在多字节字符中间时，回退到最近的字符边界，
@@ -3324,6 +3430,129 @@ mod tests {
         let result = truncate_str(long_chinese, 5);
         assert!(result.ends_with("..."));
     }
+
+    #[test]
+    fn test_safe_compaction_cutoff_keeps_tool_use_with_tool_result() {
+        // 借鉴 jcode safe_cutoff_keeps_tool_use_with_tool_result
+        // 保留段含 tool_result 时，其配对的 tool_use 必须也保留
+        let tool_use = ChatMessage::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                id: "call_1".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "read".to_string(),
+                    arguments: "{\"file\":\"src/lib.rs\"}".to_string(),
+                },
+            }],
+        );
+        let tool_result = ChatMessage::tool_result("call_1", "ok");
+        let messages = vec![
+            ChatMessage::user("old"),
+            tool_use,
+            tool_result,
+            ChatMessage::user("new"),
+        ];
+        // initial_cutoff=2 会把 tool_use 放入丢弃段，safe_compaction_cutoff 应回退到 1
+        assert_eq!(safe_compaction_cutoff(&messages, 2), 1);
+    }
+
+    #[test]
+    fn test_safe_compaction_cutoff_no_tool_messages() {
+        // 无 tool 消息时，cutoff 不变
+        let messages = vec![
+            ChatMessage::user("a"),
+            ChatMessage::assistant("b"),
+            ChatMessage::user("c"),
+            ChatMessage::assistant("d"),
+        ];
+        assert_eq!(safe_compaction_cutoff(&messages, 2), 2);
+    }
+
+    #[test]
+    fn test_safe_compaction_cutoff_already_paired() {
+        // tool_use 和 tool_result 都在保留段，cutoff 不变
+        let tool_use = ChatMessage::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                id: "call_1".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "read".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+        );
+        let tool_result = ChatMessage::tool_result("call_1", "ok");
+        let messages = vec![
+            ChatMessage::user("old"),
+            ChatMessage::assistant("old reply"),
+            tool_use,
+            tool_result,
+        ];
+        // cutoff=2 保留 [tool_use, tool_result]，已配对，不变
+        assert_eq!(safe_compaction_cutoff(&messages, 2), 2);
+    }
+
+    #[test]
+    fn test_safe_compaction_cutoff_multiple_interleaved() {
+        // 多个交错 tool_use/tool_result 对，全部需配对
+        let tc = |id: &str| ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read".to_string(),
+                arguments: "{}".to_string(),
+            },
+        };
+        let messages = vec![
+            ChatMessage::user("old1"),
+            ChatMessage::assistant_with_tools("", vec![tc("c1")]),
+            ChatMessage::tool_result("c1", "r1"),
+            ChatMessage::assistant_with_tools("", vec![tc("c2")]),
+            ChatMessage::tool_result("c2", "r2"),
+            ChatMessage::user("new"),
+        ];
+        // cutoff=4 保留 [tool_result(c2), user(new)]，c2 的 tool_use 在丢弃段
+        // 应回退到包含 c2 的 tool_use（idx=3），即 cutoff=3
+        assert_eq!(safe_compaction_cutoff(&messages, 4), 3);
+    }
+
+    #[test]
+    fn test_emergency_truncate_tool_result_preserves_head_tail() {
+        let content = "HEAD".to_string() + &"x".repeat(200) + "TAIL";
+        let result = emergency_truncate_tool_result(&content, 100);
+        assert!(result.starts_with("HEAD"));
+        assert!(result.ends_with("TAIL"));
+        assert!(result.contains("truncated"));
+    }
+
+    #[test]
+    fn test_emergency_truncate_tool_results_batch() {
+        let mut messages = vec![
+            ChatMessage::tool_result("c1", &"a".repeat(50)),
+            ChatMessage::tool_result("c2", &"b".repeat(200)),
+            ChatMessage::user("keep"),
+        ];
+        let count = emergency_truncate_tool_results(&mut messages, 100);
+        assert_eq!(count, 1);
+        // 短消息不变
+        assert_eq!(messages[0].content.as_text().chars().count(), 50);
+        // 长消息被截断
+        assert!(messages[1].content.as_text().contains("truncated"));
+    }
+
+    #[test]
+    fn test_is_request_payload_too_large_error() {
+        assert!(is_request_payload_too_large_error("413 Payload Too Large"));
+        assert!(is_request_payload_too_large_error(
+            "request entity too large"
+        ));
+        assert!(is_request_payload_too_large_error("payload_too_large"));
+        assert!(!is_request_payload_too_large_error("401 unauthorized"));
+        assert!(!is_request_payload_too_large_error("rate limited"));
+    }
+
 
     #[test]
     fn test_compact_summary_structure() {

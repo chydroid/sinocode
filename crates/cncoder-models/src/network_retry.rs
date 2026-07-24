@@ -126,6 +126,9 @@ pub fn wait_plan() -> NetworkWaitPlan {
 /// 借鉴 jcode `wait_until_probably_online`：指数退避（1s 起，上限 30s），
 /// 每轮先探测连通性，成功即返回，否则 sleep 后重试。
 ///
+/// 改进：加入 0.8-1.2 随机抖动（借鉴 jcode `retry_backoff_delay`），
+/// 避免多客户端在网络恢复时同时重连造成"惊群"效应。
+///
 /// 注意：此函数会阻塞当前 task 直到网络恢复，调用方应确保在独立的
 /// tokio task 中调用，避免阻塞主循环。
 pub async fn wait_until_probably_online() {
@@ -134,9 +137,25 @@ pub async fn wait_until_probably_online() {
         if probe_connectivity().await {
             return;
         }
-        sleep(delay).await;
+        // 抖动退避：base * (0.8..1.2 随机)，避免惊群
+        let jittered = jitter_duration(delay);
+        sleep(jittered).await;
         delay = (delay * 2).min(Duration::from_secs(30));
     }
+}
+
+/// 为退避时间添加 0.8-1.2 倍随机抖动（借鉴 jcode `retry_backoff_delay`）。
+///
+/// 使用纳秒时间戳作为简单随机源，避免引入 rand 依赖。
+/// 抖动范围 0.8-1.2 与 jcode 一致，防止多个客户端同时重试。
+fn jitter_duration(base: Duration) -> Duration {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    // jitter_factor: 80-120（即 0.8x - 1.2x）
+    let jitter_factor = 80 + (seed % 41);
+    Duration::from_millis(base.as_millis() as u64 * jitter_factor / 100)
 }
 
 /// 探测当前是否可达外网。
@@ -156,20 +175,17 @@ pub async fn is_probably_online() -> bool {
 /// - `https://cloudflare.com/cdn-cgi/trace`（国际兜底）
 ///
 /// 任一端点返回 HTTP 成功状态（2xx）即视为在线。
+///
+/// 使用共享 HTTP 客户端（借鉴 jcode 共享 client 思路），避免在
+/// `wait_until_probably_online` 的重试循环中每次都构造新的 `reqwest::Client`
+/// （含连接池、TLS 会话），减少开销并复用连接。
 async fn probe_connectivity() -> bool {
     const PROBE_ENDPOINTS: &[&str] = &[
         "https://www.baidu.com",
         "https://www.aliyun.com",
         "https://cloudflare.com/cdn-cgi/trace",
     ];
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
+    let client = shared_probe_client();
     for endpoint in PROBE_ENDPOINTS {
         let request = client.head(*endpoint);
         match request.send().await {
@@ -186,6 +202,24 @@ async fn probe_connectivity() -> bool {
         }
     }
     false
+}
+
+/// 共享连通性探测 HTTP 客户端
+///
+/// 使用 `OnceLock` 懒初始化，进程内复用同一个 `reqwest::Client`：
+/// - 复用连接池，避免每次探测都重新建立 TCP/TLS 连接
+/// - 5 秒超时，禁用重定向（探测仅需知道端点是否可达）
+/// - 在 `wait_until_probably_online` 的指数退避循环中显著减少开销
+fn shared_probe_client() -> &'static reqwest::Client {
+    use std::sync::OnceLock;
+    static PROBE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    PROBE_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
 }
 
 #[cfg(test)]

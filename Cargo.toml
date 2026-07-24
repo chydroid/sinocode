@@ -2,7 +2,7 @@
 # CnCoder - 中国人的编码神器
 # AI 开发框架 - Rust Workspace 根配置
 # =============================================================================
-# 版本: 0.1.95
+# 版本: 0.1.96
 # 许可证: Apache License 2.0
 # =============================================================================
 
@@ -132,9 +132,15 @@ strip = true          # 去除调试符号
 panic = "abort"       # 发布模式使用 abort 减少二进制体积
 
 [profile.dev]
-# 开发构建优化：快速编译
+# 开发构建优化：自身代码 opt-level=0 保证快速增量编译
 opt-level = 0
 debug = true
+
+# 依赖包在 dev 下也做基础优化（借鉴 jcode [profile.dev.package."*"]）
+# 依赖很少重编译，做 opt-level=1 可显著加速运行时（如 reqwest/serde/tokio），
+# 同时不影响自身代码的增量编译速度
+[profile.dev.package."*"]
+opt-level = 1
 
 [profile.test]
 # 测试构建：启用一些优化以加速测试运行

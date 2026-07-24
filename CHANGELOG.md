@@ -70,10 +70,83 @@
 
 **文件**：`crates/cncoder-tools/src/types.rs`、`crates/cncoder-tools/src/mcp_server.rs`、`crates/cncoder-server/src/main.rs`、`crates/cncoder-cli/src/{main,headless,provider_factory}.rs`、`gui/src-tauri/src/lib.rs`、`crates/cncoder-tools/src/{executor,hashline,patch}.rs`
 
+### 借鉴 jcode 改进：网络韧性与上下文压缩优化（批次二）
+
+继续参考 jcode 项目，实施七项中低难度改进，提升网络韧性、上下文压缩安全性和开发体验。
+
+#### 改进#4: 网络重试抖动退避 [Medium]
+
+**借鉴**：jcode `retry_backoff_delay` 的 0.8-1.2 倍随机抖动。
+
+**实现**：在 `wait_until_probably_online` 的指数退避中加入 `jitter_duration`，使用纳秒时间戳作为随机源（避免引入 rand 依赖），防止多个客户端在网络恢复时同时重连造成"惊群"效应。
+
+**测试**：覆盖于现有 network_retry 测试集。
+
+**文件**：`crates/cncoder-models/src/network_retry.rs`
+
+#### 改进#5: 紧急工具输出截断（head+tail 保留）[Medium]
+
+**借鉴**：jcode `emergency_truncate_tool_results`。
+
+**实现**：新增 `emergency_truncate_tool_result` 和 `emergency_truncate_tool_results`，与原有 `truncate_str`（仅保留头部）不同，保留 head（max_chars/2）+ tail（max_chars/4），中间用省略号标记。工具输出的开头通常含状态信息，结尾含最终结果，两者都重要。
+
+**测试**：2 个单元测试覆盖 head+tail 保留和批量截断。
+
+**文件**：`crates/cncoder-core/src/context.rs`
+
+#### 改进#6: safe_compaction_cutoff 安全压缩截止点 [High]
+
+**借鉴**：jcode `safe_compaction_cutoff`。
+
+**实现**：替换 `compact()` 中原有的简单边界调整逻辑。新函数扫描保留段中所有 tool_result 的 tool_call_id，若其配对的 tool_use 落在丢弃段，则向前回溯扩大保留段，直到每条 tool_result 都有配对的 tool_use。处理一般情形：保留段中可能有多个交错 tool_call/tool_result 对。无法完全配对时返回 0（放弃压缩），避免 API 400 错误。
+
+**测试**：4 个单元测试覆盖配对回退、无 tool 消息、已配对不变、多交错场景。
+
+**文件**：`crates/cncoder-core/src/context.rs`
+
+#### 改进#7: Levenshtein 工具名纠错 [Medium]
+
+**借鉴**：jcode `levenshtein` 和 "did you mean" 建议逻辑。
+
+**实现**：新增 `levenshtein`（双行 DP）、`suggest_tool_names`（子串优先 + 距离阈值缩放）、`format_tool_suggestion`。两处 `ToolNotFound` 错误（executor 风险检查前和执行前）均附加"（你是否想调用: xxx？）"提示，帮助模型自我纠正拼写错误。
+
+**测试**：6 个单元测试覆盖距离计算、近似匹配、无匹配、子串优先、提示格式。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`
+
+#### 改进#8: opt-level 开发构建调优 [Low]
+
+**借鉴**：jcode `[profile.dev.package."*"]` 配置。
+
+**实现**：在根 `Cargo.toml` 添加 `[profile.dev.package."*"] opt-level = 1`，依赖包（reqwest/serde/tokio 等，很少重编译）在 dev 下也做基础优化，显著加速运行时，同时不影响自身代码的增量编译速度（自身仍 opt-level = 0）。
+
+**文件**：`Cargo.toml`
+
+#### 改进#9: 共享 HTTP 客户端（连通性探测）[Low]
+
+**借鉴**：jcode 共享 reqwest::Client 思路。
+
+**实现**：`probe_connectivity` 改用 `shared_probe_client()`（`OnceLock<reqwest::Client>` 懒初始化），进程内复用同一 client，避免在 `wait_until_probably_online` 的重试循环中每次都构造新 client（含连接池、TLS 会话），减少开销并复用连接。
+
+**测试**：覆盖于现有 network_retry 测试集。
+
+**文件**：`crates/cncoder-models/src/network_retry.rs`
+
+#### 改进#10: 请求 payload 过大错误识别 [Medium]
+
+**借鉴**：jcode `is_request_payload_too_large_error`。
+
+**实现**：新增函数识别 HTTP 413、"request entity too large"、"payload too large"、"payload_too_large"、"request too large" 等模式，用于在 provider 调用失败时区分 payload 过大（需压缩）与其他错误。
+
+**测试**：1 个单元测试覆盖正负样本。
+
+**文件**：`crates/cncoder-core/src/context.rs`
+
 ### 测试验证
 
-- cncoder-core：883 个测试全部通过
-- cncoder-tools：397 个测试全部通过
+- cncoder-core：883 个测试全部通过（含 7 个新增）
+- cncoder-tools：403 个测试全部通过（含 6 个新增）
+- cncoder-models：5 个 network_retry 测试全部通过
 - 工作区全量编译通过
 
 ## [0.1.95] - 2026-07-24

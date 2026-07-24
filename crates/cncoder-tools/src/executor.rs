@@ -618,7 +618,10 @@ impl ToolExecutor {
             let tool = self
                 .registry
                 .get(tool_name)
-                .ok_or_else(|| ToolError::ToolNotFound(tool_name.to_string()))?;
+                .ok_or_else(|| {
+                    let suggestion = format_tool_suggestion(tool_name, &self.registry.names());
+                    ToolError::ToolNotFound(format!("{}{}", tool_name, suggestion))
+                })?;
 
             // 3.1 权限规则检查（对标 Claude Code 的 allow/deny/ask 系统）
             // 用户已运行时授权的工具跳过此检查；全权模式下将 Ask 视为 Allow，
@@ -759,7 +762,10 @@ impl ToolExecutor {
         let tool = self
             .registry
             .get(tool_name)
-            .ok_or_else(|| ToolError::ToolNotFound(tool_name.to_string()))?;
+            .ok_or_else(|| {
+                let suggestion = format_tool_suggestion(tool_name, &self.registry.names());
+                ToolError::ToolNotFound(format!("{}{}", tool_name, suggestion))
+            })?;
 
         // R13-F7: 不在 debug 日志记录完整参数（可能含敏感信息如文件内容/token）
         tracing::debug!("执行工具: {}", tool_name);
@@ -3201,6 +3207,76 @@ fn has_ripgrep() -> bool {
             .unwrap_or(false)
     })
 }
+
+/// Levenshtein 编辑距离（借鉴 jcode `levenshtein`）
+///
+/// 用于工具名 "did you mean" 纠错建议。仅在此场景使用，O(n*m) 双行实现足够。
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr: Vec<usize> = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+/// 为未找到的工具名生成 "did you mean" 纠错建议（借鉴 jcode 的 suggest 逻辑）
+///
+/// 从候选工具名中找出与 `requested` 编辑距离最近的若干个，阈值按名称长度缩放。
+/// 返回最多 3 个建议（按距离升序）。
+fn suggest_tool_names(requested: &str, candidates: &[String]) -> Vec<String> {
+    let needle = requested.to_ascii_lowercase();
+    let mut scored: Vec<(usize, &str)> = Vec::new();
+    for candidate in candidates {
+        let hay = candidate.to_ascii_lowercase();
+        let score = if hay == needle {
+            0
+        } else if hay.contains(&needle) || needle.contains(&hay) {
+            // 子串匹配优先
+            1
+        } else {
+            let dist = levenshtein(&needle, &hay);
+            // 仅接受近似拼写错误，阈值按较长名称缩放
+            let threshold = (hay.len().max(needle.len()) / 3).max(2);
+            if dist <= threshold {
+                3 + dist
+            } else {
+                continue;
+            }
+        };
+        scored.push((score, candidate.as_str()));
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    scored
+        .into_iter()
+        .take(3)
+        .map(|(_, name)| name.to_string())
+        .collect()
+}
+
+/// 构建 "did you mean" 提示后缀，无建议时返回空字符串
+fn format_tool_suggestion(requested: &str, candidates: &[String]) -> String {
+    let suggestions = suggest_tool_names(requested, candidates);
+    if suggestions.is_empty() {
+        String::new()
+    } else {
+        format!("（你是否想调用: {}？）", suggestions.join(", "))
+    }
+}
+
 
 // =============================================================================
 // 内置工具执行函数
@@ -11705,6 +11781,62 @@ mod tests {
     use super::*;
     use crate::registry::ToolRegistry;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_levenshtein_basic() {
+        assert_eq!(levenshtein("", "abc"), 3);
+        assert_eq!(levenshtein("abc", ""), 3);
+        assert_eq!(levenshtein("abc", "abc"), 0);
+        assert_eq!(levenshtein("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn test_suggest_tool_names_near_miss() {
+        let candidates = vec![
+            "read_file".to_string(),
+            "write_file".to_string(),
+            "list_files".to_string(),
+            "search".to_string(),
+        ];
+        // 拼写错误 read_fil 应建议 read_file
+        let suggestions = suggest_tool_names("read_fil", &candidates);
+        assert!(suggestions.contains(&"read_file".to_string()));
+    }
+
+    #[test]
+    fn test_suggest_tool_names_no_match() {
+        let candidates = vec!["read_file".to_string(), "search".to_string()];
+        // 完全不相关的名字不应产生建议
+        let suggestions = suggest_tool_names("zzzzzzzzz", &candidates);
+        assert!(suggestions.is_empty());
+    }
+
+    #[test]
+    fn test_suggest_tool_names_substring_priority() {
+        let candidates = vec![
+            "read_file".to_string(),
+            "read_file_large".to_string(),
+            "write".to_string(),
+        ];
+        // 子串匹配应优先返回
+        let suggestions = suggest_tool_names("read", &candidates);
+        assert!(!suggestions.is_empty());
+        assert!(suggestions.iter().any(|s| s.contains("read")));
+    }
+
+    #[test]
+    fn test_format_tool_suggestion_empty() {
+        let candidates = vec!["alpha".to_string()];
+        assert_eq!(format_tool_suggestion("zzzzz", &candidates), "");
+    }
+
+    #[test]
+    fn test_format_tool_suggestion_nonempty() {
+        let candidates = vec!["read_file".to_string()];
+        let s = format_tool_suggestion("read_fil", &candidates);
+        assert!(s.contains("read_file"));
+        assert!(s.contains("你是否想调用"));
+    }
 
     /// 创建测试用的临时目录和上下文
     fn test_context(temp_dir: &std::path::Path) -> ToolContext {
