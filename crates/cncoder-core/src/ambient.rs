@@ -204,7 +204,12 @@ impl AmbientSession {
         if self.stats.consecutive_errors >= self.config.safety.max_consecutive_errors {
             return false;
         }
-        let elapsed = (Utc::now() - self.config.started_at).num_seconds() as u64;
+        // R7-BUG-009 修复：时钟回拨（NTP 校时、VM 迁移）会导致 now < started_at，
+        // num_seconds() 返回负值，as u64 回绕为巨大值，提前触发终止。
+        // 用 max(0) 钳制负值，保证回绕后 elapsed=0 而非巨大值。
+        let elapsed = (Utc::now() - self.config.started_at)
+            .num_seconds()
+            .max(0) as u64;
         if elapsed >= self.config.safety.max_total_duration_secs {
             return false;
         }

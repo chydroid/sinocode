@@ -4,6 +4,101 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.106] - 2026-07-26
+
+### 第7轮深度检查：bug 修复 + jcode 对照（R7-BUG-001 ~ R7-BUG-016 共 16 项）
+
+在第6轮基础上继续深度审计，修复安全漏洞、并发竞态、算法错误、资源泄漏、测试隔离等缺陷，并借鉴 jcode 实现 per-provider 健康跟踪与自动备份恢复能力。
+
+#### 修复 R7-BUG-001: checkpoint.rs 检查点 ID 路径遍历漏洞 [High]
+
+`load_checkpoint`、`save_checkpoint`、`get_checkpoint` 方法直接使用 `id` 参数拼接文件路径，未做格式校验，存在路径遍历风险。修复：在方法入口处校验 `id` 为合法 UUID 格式，拒绝包含路径分隔符的输入。
+
+#### 修复 R7-BUG-002: swarm.rs 广播消息无界内存增长 [High]
+
+广播消息（to=None）采用复制策略，不从队列移除，且无清理机制，导致内存无限增长。修复：为 `ChannelMessage` 新增 `delivered_to` 字段追踪已投递成员，当所有成员都接收后从队列移除。
+
+#### 修复 R7-BUG-003: embedding.rs 符号位乘法逻辑错误 [High]
+
+对同一 token 的每次出现都执行符号位乘法，导致最终向量值取决于 token 出现次数的奇偶性。修复：在累加频率时同步应用符号位，确保每个哈希桶的符号仅由其哈希值决定。
+
+#### 修复 R7-BUG-004: restart_snapshot.rs 非原子写入且缺少 fsync [Medium]
+
+使用 `std::fs::write` 直接写入文件，非原子写入，缺少 fsync，OS 崩溃时可能导致文件内容为空。修复：改用 `File::create + write_all + sync_all + rename` 原子写入模式。
+
+#### 修复 R7-BUG-005: subagent.rs 并发 execute_parallel 僵尸清理竞态 [Medium]
+
+僵尸清理逻辑遍历所有 active_agents，将所有 Running 状态的代理标记为 Failed，导致并发执行时误伤其他批次的代理。修复：预生成本批次代理 ID 集合，清理时只处理这些 ID 的代理。
+
+#### 修复 R7-BUG-006: rate_limiter.rs refill_rate 为零时除零 panic [Medium]
+
+`refill_rate_per_sec` 为 0 或负值时除零产生 inf，导致 `Duration::from_secs_f64(inf)` panic。修复：检查 `refill_rate_per_sec <= 0.0` 时返回 `Duration::MAX`，避免除零。
+
+#### 修复 R7-BUG-007: soft_interrupt.rs 非原子写入 [Medium]
+
+使用 `std::fs::write` 直接写入文件，非原子写入，崩溃时可能留下半截文件。修复：改用 `tmp + sync_all + rename` 原子写入模式。
+
+#### 修复 R7-BUG-008: os_sandbox.rs CPU 时间与壁钟超时语义混淆 [Medium]
+
+将 `cpu_time_limit_secs` 同时用作 CPU 时间限制和壁钟超时，导致 sleep/IO 密集命令被过早终止。修复：新增 `wall_clock_timeout_secs` 字段分离两种语义。
+
+#### 修复 R7-BUG-009: ambient.rs 时钟回拨导致 elapsed 时间回绕 [Low]
+
+时钟回拨导致 `now < started_at`，`num_seconds()` 返回负值，`as u64` 回绕为巨大值，提前触发终止。修复：用 `max(0)` 钳制负值。同时修复 checkpoint.rs Windows 路径前缀不一致问题。
+
+#### 修复 R7-BUG-010: context.rs 字节/字符语义不一致 [Low]
+
+参数 `max_result_chars` 暗示字符数，但实际与 `text.len()`（字节数）比较，对多字节文本语义不一致。修复：统一为字节语义并重命名参数为 `max_result_bytes`。
+
+#### 修复 R7-BUG-011: agent.rs auto_continue 取消时消息状态污染 [Low]
+
+`auto_continue_output` 在循环中 push 临时消息后，若 future 被取消，pop 不会执行，残留消息污染会话历史。修复：记录原始长度，推理后立即移除临时消息，函数结束前截断回原始长度。
+
+#### 修复 R7-BUG-012: os_sandbox.rs bubblewrap 路径遍历校验缺失 [Low]
+
+`writable_dirs`、`readonly_dirs`、`denied_dirs` 直接拼接到 bwrap 参数中，未校验路径是否包含 `..` 或绝对路径逃逸。修复：对所有目录执行 `canonicalize` 并校验是否为绝对路径且规范化后不含相对组件。
+
+#### 修复 R7-BUG-013: network_retry.rs jitter 超过 30s 上限 [Medium]
+
+`retry_delay` 在 30s 上限后应用 jitter，可能导致最终延迟达 36s（30s * 1.2）。修复：对 jitter 后的结果再次施加 30s 硬上限。
+
+#### 修复 R7-BUG-014: restart_snapshot.rs 测试隔离 CNCODER_HOME 竞态 [Medium]
+
+多个测试通过 `std::env::set_var("CNCODER_HOME", ...)` 修改进程级环境变量，并行执行时互相干扰。修复：用全局 Mutex 序列化所有依赖 CNCODER_HOME 的测试。
+
+#### 修复 R7-BUG-015: config_reload_listeners.rs 测试隔离全局 LISTENERS 竞态 [Medium]
+
+所有测试共享全局 `LISTENERS`，并行执行时 `clear_listeners()` 会互相清除其他测试注册的回调。修复：用全局 Mutex 序列化所有测试。
+
+#### 修复 R7-BUG-016: provider_activity.rs 测试磁盘清理不完整 [Medium]
+
+`record_spend` 每次从磁盘加载最新账本，测试仅清理内存 STORE 不够，磁盘上遗留的 key 数据会被重新加载导致累加。修复：测试清理时同步 `persist_to_disk` 到磁盘。
+
+### jcode 借鉴改进：Per-Provider 健康跟踪与连接冷却
+
+**借鉴**：jcode `provider-core::health`。
+
+新增 `provider_health.rs` 模块（cncoder-models），实现 per-provider 级别的健康跟踪与连接冷却：
+
+- **健康状态机**：Healthy → Degraded → Dead → Degraded → Healthy
+- **指数退避冷却**：连续失败 3 次进入冷却期，初始 30s，指数退避上限 600s
+- **自动恢复**：冷却期过后转为 Degraded，连续成功 2 次后恢复 Healthy
+- **路由器集成**：`chat_with_model` 和 `route_and_chat_stream` 跳过冷却中的 provider，自动切换到支持同模型的替代 provider
+- **与现有 CircuitBreaker 互补**：CircuitBreaker 是 agent 全局熔断，per-provider health 是 provider 粒度冷却，单 provider 故障不影响其他 provider
+
+### jcode 借鉴改进：自动从 .bak 备份恢复
+
+**借鉴**：jcode `restore_from_backup`。
+
+`session_store.rs` 的 `load` 方法在主文件解析失败时自动尝试从 `.bak` 备份恢复：
+
+1. 读取并尝试解析主文件
+2. 主文件解析失败时，查找并读取 `.bak` 备份文件
+3. 备份解析成功则返回备份数据，并 best-effort 用备份覆盖损坏的主文件
+4. 主文件和备份都失败则返回错误
+
+此前项目中有大量 `.bak` 创建逻辑（session_store、checkpoint、config、dreaming），但全部是 best-effort 留存供事后人工分析，无自动恢复。本次补齐了备份与恢复的闭环。
+
 ## [0.1.105] - 2026-07-25
 
 ### 第6轮深度检查：bug 修复 + jcode 对照（R6-BUG-001 ~ R6-BUG-010 共 10 项）

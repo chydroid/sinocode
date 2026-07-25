@@ -1075,6 +1075,15 @@ impl CheckpointManager {
     /// R10-F3: 文件损坏（JSON 解析失败）时从内存索引中移除该条目并删除损坏文件，
     /// 返回错误让调用方选择其他检查点，而非阻断整个检查点系统。
     async fn load_checkpoint(&self, id: &str) -> CoreResult<Checkpoint> {
+        // R7-BUG-001 修复：校验 checkpoint_id 为合法 UUID 格式，
+        // 防止通过 /rewind <id> 注入 ../../etc/passwd 等路径实现路径遍历。
+        // 检查点 ID 由 create_checkpoint 用 Uuid::new_v4 生成，必为标准 UUID 格式。
+        if uuid::Uuid::parse_str(id).is_err() {
+            return Err(CoreError::Internal(format!(
+                "非法检查点 ID（必须是 UUID 格式）: {}",
+                id
+            )));
+        }
         let path = self.storage_dir.join(format!("{}.json", id));
         if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
             return Err(CoreError::Internal(format!("检查点不存在: {}", id)));

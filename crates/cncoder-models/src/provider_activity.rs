@@ -427,11 +427,14 @@ mod tests {
 
         // 必须先 ensure_loaded，否则 STORE 为 None 时清理无效
         ensure_loaded();
-        // 清除可能的历史记录
+        // R7-BUG-016 修复：record_spend 每次从磁盘加载，仅清理内存 STORE 不够，
+        // 磁盘上遗留的 key 数据会被重新加载导致累加。必须同步清理磁盘。
         {
             let mut store_guard = STORE.lock().unwrap();
             if let Some(store) = store_guard.as_mut() {
                 store.entries.remove(key);
+                // 同步清理到磁盘，防止历史运行遗留数据干扰
+                persist_to_disk(store);
             }
         }
 
@@ -443,11 +446,12 @@ mod tests {
         assert!((snapshot.month_usd - 0.03).abs() < 0.0001);
         assert!((snapshot.all_time_usd - 0.03).abs() < 0.0001);
 
-        // 清理
+        // 清理（内存 + 磁盘）
         {
             let mut store_guard = STORE.lock().unwrap();
             if let Some(store) = store_guard.as_mut() {
                 store.entries.remove(key);
+                persist_to_disk(store);
             }
         }
     }
@@ -458,11 +462,12 @@ mod tests {
 
         // 必须先 ensure_loaded，否则 STORE 为 None 时清理无效
         ensure_loaded();
-        // 清除可能的历史记录
+        // R7-BUG-016 修复：同步清理磁盘，防止历史运行遗留数据干扰
         {
             let mut store_guard = STORE.lock().unwrap();
             if let Some(store) = store_guard.as_mut() {
                 store.entries.remove(key);
+                persist_to_disk(store);
             }
         }
 
@@ -473,11 +478,12 @@ mod tests {
         assert!(entry.last_used_unix_secs.is_some());
         assert!(entry.spend.is_none()); // record_use 不记录消费
 
-        // 清理
+        // 清理（内存 + 磁盘）
         {
             let mut store_guard = STORE.lock().unwrap();
             if let Some(store) = store_guard.as_mut() {
                 store.entries.remove(key);
+                persist_to_disk(store);
             }
         }
     }

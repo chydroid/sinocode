@@ -225,6 +225,13 @@ pub struct SubagentConfig {
     /// 允许为每个子代理单独设置费用预算。None 表示不限制。
     #[serde(default)]
     pub cost_cap: Option<f64>,
+    /// 外部指定的子代理 ID（R7-BUG-005 修复）
+    ///
+    /// None 时由 `execute` 内部用 `Uuid::new_v4` 自动生成。
+    /// `execute_parallel` 会预生成 ID 写入此字段，以便清理僵尸时能精准
+    /// 识别本批次启动的代理，避免误伤其他并发批次的 Running 代理。
+    #[serde(default)]
+    pub id: Option<String>,
     /// 取消令牌，用于中断正在执行的子代理
     ///
     /// 该字段不参与序列化/反序列化。反序列化时会创建一个新的未触发令牌。
@@ -248,6 +255,7 @@ impl Default for SubagentConfig {
             execution_mode: SubagentExecutionMode::default(),
             timeout_secs: 0,
             cost_cap: None,
+            id: None,
             cancellation_token: CancellationToken::new(),
         }
     }
@@ -379,7 +387,12 @@ impl SubagentManager {
     /// 创建独立的对话历史（只有系统提示词 + 任务描述），
     /// 执行 Agent Loop 直到完成或达到限制。
     pub async fn execute(&self, config: SubagentConfig, task: String) -> CoreResult<SubagentResult> {
-        let id = uuid::Uuid::new_v4().to_string();
+        // R7-BUG-005 修复：优先使用外部指定的 id（execute_parallel 预生成），
+        // 否则内部生成。让 execute_parallel 能精准识别本批次启动的代理。
+        let id = config
+            .id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let start_time = std::time::Instant::now();
 
         info!("子代理 [{}] ({}) 开始执行任务: {}", id, config.name, task);
@@ -487,6 +500,20 @@ impl SubagentManager {
         let mut join_set = tokio::task::JoinSet::new();
         let total = tasks.len();
 
+        // R7-BUG-005 修复：预生成本批次每个子代理的 id，写入 config.id，
+        // 清理僵尸时只处理这些 id，避免误伤其他并发批次的 Running 代理。
+        let batch_ids: std::collections::HashSet<String> = (0..total)
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .collect();
+        let tasks: Vec<(SubagentConfig, String)> = tasks
+            .into_iter()
+            .zip(batch_ids.iter().cloned())
+            .map(|((mut config, task), id)| {
+                config.id = Some(id);
+                (config, task)
+            })
+            .collect();
+
         info!("并行启动 {} 个子代理", total);
 
         for (config, task) in tasks {
@@ -563,14 +590,16 @@ impl SubagentManager {
 
         // 最终清理：JoinSet 已完全排空，任何仍标记为 Running 的代理都是僵尸
         // （panic 或取消导致 execute() 内部的状态更新未执行）。
-        // 将它们标记为 Failed 并从列表中移除，防止 active_agents 列表无限增长。
-        // 无条件执行此清理——即使 catch_unwind 已在 execute() 中捕获 panic，
-        // 也作为安全网确保不会有残留。
+        // R7-BUG-005 修复：只清理本批次启动的代理（batch_ids），
+        // 避免误伤其他并发 execute_parallel 批次仍在运行的代理。
         {
             let mut agents = self.active_agents.write().await;
             let mut zombie_count = 0usize;
             for agent in agents.iter_mut() {
-                if agent.status == SubagentStatus::Running {
+                // 仅处理本批次的代理
+                if batch_ids.contains(&agent.id)
+                    && agent.status == SubagentStatus::Running
+                {
                     agent.status = SubagentStatus::Failed;
                     zombie_count += 1;
                 }
@@ -581,8 +610,15 @@ impl SubagentManager {
                     zombie_count, join_error_count, zombie_count
                 );
             }
-            // 移除所有非 Running 代理（Completed/Failed/Cancelled）
-            agents.retain(|a| a.status == SubagentStatus::Running);
+            // 移除本批次中所有非 Running 代理（Completed/Failed/Cancelled）
+            agents.retain(|a| {
+                // 保留其他批次的代理（不在 batch_ids 中）
+                if !batch_ids.contains(&a.id) {
+                    return true;
+                }
+                // 本批次代理：仅保留 Running 状态（理论上不应有，因为上面已全部标记 Failed）
+                a.status == SubagentStatus::Running
+            });
         }
 
         info!("并行子代理执行完成，共 {} 个结果", results.len());
@@ -642,6 +678,7 @@ impl SubagentManager {
                 execution_mode: SubagentExecutionMode::default(),
                 timeout_secs: 0,
                 cost_cap: None,
+                id: None,
                 cancellation_token: CancellationToken::new(),
             },
             // Plan: 规划代理
@@ -662,6 +699,7 @@ impl SubagentManager {
                 execution_mode: SubagentExecutionMode::default(),
                 timeout_secs: 0,
                 cost_cap: None,
+                id: None,
                 cancellation_token: CancellationToken::new(),
             },
             // General: 通用代理
@@ -678,6 +716,7 @@ impl SubagentManager {
                 execution_mode: SubagentExecutionMode::default(),
                 timeout_secs: 0,
                 cost_cap: None,
+                id: None,
                 cancellation_token: CancellationToken::new(),
             },
             // Code Reviewer: 优先级代码审查代理
@@ -700,6 +739,7 @@ impl SubagentManager {
                 execution_mode: SubagentExecutionMode::default(),
                 timeout_secs: 0,
                 cost_cap: None,
+                id: None,
                 cancellation_token: CancellationToken::new(),
             },
         ]
@@ -1564,6 +1604,7 @@ mod tests {
             execution_mode: SubagentExecutionMode::default(),
             timeout_secs: 0,
             cost_cap: None,
+            id: None,
             cancellation_token: CancellationToken::new(),
         };
 

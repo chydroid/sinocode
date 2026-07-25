@@ -45,8 +45,18 @@ pub struct OsSandboxConfig {
     pub network: NetworkPolicy,
     /// 内存限制（MB）
     pub memory_limit_mb: Option<u32>,
-    /// CPU 时间限制（秒）
+    /// CPU 时间限制（秒）—— 仅限制进程实际占用 CPU 的时间，不限制 I/O 等待
+    ///
+    /// 注意：与 `wall_clock_timeout_secs` 语义不同。一个 `sleep 60` 命令
+    /// CPU 时间≈0 但壁钟时间=60秒。
     pub cpu_time_limit_secs: Option<u32>,
+    /// 壁钟超时（秒）—— 限制命令总执行时间，无论 CPU 占用多少
+    ///
+    /// R7-BUG-008 修复：原实现将 `cpu_time_limit_secs` 同时用作 CPU 时间限制
+    /// 和壁钟超时，导致 sleep/IO 密集命令被过早终止。新增此字段分离两种语义。
+    /// None 时回退到 `cpu_time_limit_secs`，再 None 时使用默认 120 秒（保持向后兼容）。
+    #[serde(default)]
+    pub wall_clock_timeout_secs: Option<u32>,
     /// 严格模式：沙箱不可用时拒绝执行而非静默降级
     ///
     /// 安全考量：当 `enabled=true` 但平台不支持沙箱（如 bwrap 缺失）时，
@@ -66,6 +76,7 @@ impl Default for OsSandboxConfig {
             network: NetworkPolicy::Disabled,
             memory_limit_mb: None,
             cpu_time_limit_secs: None,
+            wall_clock_timeout_secs: None,
             strict_mode: false,
         }
     }
@@ -195,6 +206,40 @@ async fn execute_with_bubblewrap(
         "--unshare-all".to_string(),
         "--die-with-parent".to_string(),
     ];
+
+    // R7-BUG-012 修复：校验 writable_dirs / readonly_dirs / denied_dirs 路径，
+    // 防止配置中包含 ".." 或相对路径逃逸导致 bwrap 挂载项目外目录。
+    // 要求所有目录必须是绝对路径且规范化后不含 ".."。
+    let validate_dir = |dir: &str| -> Result<(), OsSandboxError> {
+        let p = std::path::Path::new(dir);
+        if !p.is_absolute() {
+            return Err(OsSandboxError::ConfigError(format!(
+                "沙箱目录配置必须是绝对路径: {}",
+                dir
+            )));
+        }
+        // 规范化后与原路径比较，若不同说明含 ".." 或 "." 等相对组件
+        let canonical = p
+            .canonicalize()
+            .map_err(|e| OsSandboxError::ConfigError(format!("沙箱目录不存在或无法访问: {} ({})", dir, e)))?;
+        if canonical != p {
+            return Err(OsSandboxError::ConfigError(format!(
+                "沙箱目录配置包含 '..' 或 '.' 相对组件，请使用规范化绝对路径: {} -> {}",
+                dir,
+                canonical.display()
+            )));
+        }
+        Ok(())
+    };
+    for dir in &config.writable_dirs {
+        validate_dir(dir)?;
+    }
+    for dir in &config.readonly_dirs {
+        validate_dir(dir)?;
+    }
+    for dir in &config.denied_dirs {
+        validate_dir(dir)?;
+    }
 
     // 挂载项目目录为可写
     for dir in &config.writable_dirs {
@@ -494,8 +539,11 @@ async fn execute_with_process_limits(
     .map_err(|e| OsSandboxError::ExecutionError(format!("SetInformationJobObject 失败: {}", e)))?;
 
     // 壁钟超时（区别于 Job 的 CPU 时间限制）
+    // R7-BUG-008 修复：优先使用 wall_clock_timeout_secs，回退到 cpu_time_limit_secs
+    // 保持向后兼容，再 None 时使用默认 120 秒
     let timeout = config
-        .cpu_time_limit_secs
+        .wall_clock_timeout_secs
+        .or(config.cpu_time_limit_secs)
         .map(|s| std::time::Duration::from_secs(s as u64))
         .unwrap_or(std::time::Duration::from_secs(120));
 
@@ -660,6 +708,7 @@ mod tests {
             network: NetworkPolicy::AllowedHosts(vec!["api.openai.com".to_string()]),
             memory_limit_mb: Some(512),
             cpu_time_limit_secs: Some(30),
+            wall_clock_timeout_secs: Some(60),
             strict_mode: false,
         };
         let json = serde_json::to_string(&config).unwrap();

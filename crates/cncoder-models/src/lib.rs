@@ -21,6 +21,7 @@ pub mod failover;
 pub mod network_retry;
 pub mod provider;
 pub mod provider_activity;
+pub mod provider_health;
 pub mod reasoning_effort;
 pub mod router;
 pub mod types;

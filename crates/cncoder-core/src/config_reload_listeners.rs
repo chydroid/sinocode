@@ -137,8 +137,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    // R7-BUG-015 修复：所有测试共享全局 LISTENERS，并行执行时 clear_listeners()
+    // 会互相清除其他测试注册的回调，导致断言失败。用全局 Mutex 序列化所有测试。
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn test_register_and_notify() {
+        let _lock = test_lock();
         clear_listeners();
 
         let counter = Arc::new(AtomicUsize::new(0));
@@ -160,6 +169,7 @@ mod tests {
 
     #[test]
     fn test_multiple_listeners() {
+        let _lock = test_lock();
         clear_listeners();
 
         let counter1 = Arc::new(AtomicUsize::new(0));
@@ -184,6 +194,7 @@ mod tests {
 
     #[test]
     fn test_panic_isolation() {
+        let _lock = test_lock();
         clear_listeners();
 
         let counter = Arc::new(AtomicUsize::new(0));
@@ -207,6 +218,7 @@ mod tests {
 
     #[test]
     fn test_notify_no_listeners() {
+        let _lock = test_lock();
         clear_listeners();
         assert_eq!(listener_count(), 0);
 

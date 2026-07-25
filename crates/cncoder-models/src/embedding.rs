@@ -82,18 +82,15 @@ impl Embedder for LocalEmbedder {
             total += 1;
         }
 
-        // 填入向量并 L2 归一化
+        // R7-BUG-003 修复：符号位必须在累加时同步应用，而非事后逐 token 乘。
+        // 原实现按原始 tokens（含重复）逐个乘 sign，导致最终符号取决于 token 出现
+        // 次数的奇偶性而非哈希符号本身——例如 token 出现 3 次 sign=-1 时被乘 -1
+        // 三次得负，出现 2 次得正，完全错误。多个 token 哈希到同一索引时更混乱。
+        // 正确做法：在累加频率时同步乘 sign，保证每个哈希桶的符号仅由其哈希值决定。
         for (h, freq) in term_freq {
             let idx = (h % self.dim as u64) as usize;
-            vec[idx] += freq as f32;
-        }
-
-        // 加上符号位（减少哈希冲突）
-        for token in &tokens {
-            let h = hash_token(token);
-            let idx = (h % self.dim as u64) as usize;
             let sign = if h & 1 == 0 { 1.0 } else { -1.0 };
-            vec[idx] *= sign;
+            vec[idx] += freq as f32 * sign;
         }
 
         // 除以总数进行归一化

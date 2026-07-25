@@ -88,7 +88,10 @@ pub fn retry_delay(attempt: u32, base_ms: u64, server_hint: Option<Duration>) ->
     // 指数退避：base_ms * 2^attempt，上限 30s
     let delay_ms = base_ms.saturating_mul(2u64.saturating_pow(attempt));
     let capped = Duration::from_millis(delay_ms.min(30_000));
-    jitter_duration(capped)
+    // R7-BUG-013 修复：jitter 在 cap 之后应用，可能导致最终延迟超过 30s 上限
+    // （30s * 1.2 = 36s）。对 jitter 后的结果再次施加 cap，确保硬上限不被突破。
+    let jittered = jitter_duration(capped);
+    jittered.min(Duration::from_secs(30))
 }
 
 /// 网络等待计划描述。

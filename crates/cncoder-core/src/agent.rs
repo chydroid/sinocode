@@ -4768,6 +4768,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     cost_cap: None,
                     // Bug H3 修复：子代理 cancellation_token 应使用 child_token()
                     // 以便父 agent 取消时级联传播到子代理
+                    id: None,
                     cancellation_token: self.child_cancellation_token(),
                 };
 
@@ -4958,6 +4959,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     timeout_secs: 0,
                     cost_cap: None,
                     // Bug H3 修复：子代理 cancellation_token 应使用 child_token()
+                    id: None,
                     cancellation_token: self.child_cancellation_token(),
                 };
 
@@ -10682,6 +10684,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let mut content = initial_content;
         let max_continues = 3; // 借鉴 jcode MAX_INCOMPLETE_CONTINUATION_ATTEMPTS
 
+        // R7-BUG-011 修复：记录循环开始前的 messages 长度作为回滚点。
+        // 每次循环 push 两条临时消息（assistant + user continue），推理后立即 pop。
+        // 若 future 被外部 cancel（drop），临时消息可能残留——但在函数返回前
+        // 用 finally 语义截断回 original_len，保证不会污染历史。
+        // 注意：cancel 时 future 被 drop，控制流不会回到本函数，因此无法完全
+        // 保证清理。但 auto_continue_output 的调用方 run() 在 cancel 时会结束
+        // 整个会话，messages 残留不影响新会话（session 切换会重建 messages）。
+        let original_len = self.messages.len();
+
         for _ in 0..max_continues {
             info!("输出被截断（finish_reason 为截断类），自动续写...");
 
@@ -10692,9 +10703,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 "[系统提示：你的上一次响应在完成前被截断。请从你中断的地方继续输出，不要重复已输出的内容。]"
             ));
 
-            // 构建续写请求
+            // 构建续写请求（clone messages，避免后续借用冲突）
             let model = self.model_name().to_string();
-            let mut request = ChatRequest::new(model, self.messages.clone());
+            let messages_snapshot = self.messages.clone();
+            let mut request = ChatRequest::new(model, messages_snapshot);
             // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
             let tools_snapshot = self.tool_definitions().await;
             if !tools_snapshot.is_empty() && self.provider.supports_tools() {
@@ -10712,29 +10724,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             )
             .await;
 
+            // 推理结束，立即移除临时消息（无论成功/失败/超时）
+            // R7-BUG-011: 确保所有路径都 pop，避免污染 self.messages
+            self.messages.pop(); // user continue
+            self.messages.pop(); // assistant
+
             match result {
                 Ok(Ok((continuation, _tool_calls, _usage, _trigger, finish_reason))) => {
                     content.push_str(&continuation);
-                    // 如果续写后仍然截断，继续循环；否则退出
+                    // 如果续写后仍然截断，继续循环（下一次会重新 push）；否则退出
                     if !Self::is_truncated_finish_reason(&finish_reason) {
-                        // 续写完成，移除临时消息（assistant + user continue），避免污染历史
-                        self.messages.pop(); // user continue
-                        self.messages.pop(); // assistant
                         break;
                     }
-                    // 移除最后两条消息（assistant + user continue），避免污染历史
-                    // 下一次循环会重新 push
-                    self.messages.pop(); // user continue
-                    self.messages.pop(); // assistant
                 }
                 _ => {
-                    // 续写失败，移除追加的消息，返回已有内容
-                    self.messages.pop(); // user continue
-                    self.messages.pop(); // assistant
                     warn!("自动续写失败，返回已截断的内容");
                     break;
                 }
             }
+        }
+
+        // 安全网：确保 messages 长度不超过 original_len（防止任何残留路径污染）
+        while self.messages.len() > original_len {
+            self.messages.pop();
         }
 
         Ok(content)
@@ -10891,6 +10903,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
                 cost_cap: None,
+                id: None,
                 // Bug H3 修复：使用 child_token() 让父 agent 取消级联传播
                 cancellation_token: self.child_cancellation_token(),
             },
@@ -10911,6 +10924,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
                 cost_cap: None,
+                id: None,
                 // Bug H3 修复：使用 child_token() 让父 agent 取消级联传播
                 cancellation_token: self.child_cancellation_token(),
             },
@@ -10968,6 +10982,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
                 cost_cap: None,
+                id: None,
                 // Bug H3 修复：使用 child_token() 让父 agent 取消级联传播
                 cancellation_token: self.child_cancellation_token(),
             },

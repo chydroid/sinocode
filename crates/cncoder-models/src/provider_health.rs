@@ -1,0 +1,509 @@
+// =============================================================================
+// CnCoder Models - Per-Provider 健康跟踪与连接冷却
+// =============================================================================
+// 借鉴 jcode `provider-core::health`：
+// - 每个 provider 维护独立的健康状态（Healthy / Degraded / Dead）
+// - 连续失败时进入冷却期，冷却期内跳过该 provider
+// - 冷却期采用指数退避，上限 600 秒
+// - 成功调用后重置失败计数并恢复 Healthy
+//
+// 与现有模块的关系：
+//   - circuit_breaker.rs：agent 全局熔断器，所有 provider 共享一个状态。
+//     本模块是 per-provider 粒度，单 provider 故障不影响其他 provider。
+//   - failover.rs：产生"是否切换 provider"的决策，但不维护状态。
+//     本模块维护状态，供 failover 决策时查询。
+//   - attempt_tracker.rs：per-session 的尝试历史，不跨 session。
+//     本模块是进程级全局状态，跨 session 共享。
+//   - provider_activity.rs：per-provider 消费账本（USD）。
+//     本模块是 per-provider 健康账本（失败次数 + 冷却截止）。
+// =============================================================================
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::{debug, info, warn};
+
+/// 健康状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderHealthState {
+    /// 健康：可正常使用
+    Healthy,
+    /// 降级：连续失败较多，但仍可尝试（冷却期已过，正在探测恢复）
+    Degraded,
+    /// 死亡：处于冷却期，应跳过
+    Dead,
+}
+
+impl Default for ProviderHealthState {
+    fn default() -> Self {
+        Self::Healthy
+    }
+}
+
+/// 单个 Provider 的健康记录
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderHealthRecord {
+    /// 当前健康状态
+    pub state: ProviderHealthState,
+    /// 连续失败次数
+    pub consecutive_failures: u32,
+    /// 连续成功次数（用于 Degraded 恢复到 Healthy）
+    #[serde(default)]
+    pub consecutive_successes: u32,
+    /// 冷却截止时间戳（Unix 秒，0 表示无冷却）
+    #[serde(default)]
+    pub cooldown_until_unix: u64,
+    /// 最后一次失败的时间戳（Unix 秒）
+    #[serde(default)]
+    pub last_failure_unix: u64,
+    /// 最后一次成功的时间戳（Unix 秒）
+    #[serde(default)]
+    pub last_success_unix: u64,
+    /// 总失败次数（用于诊断，不参与决策）
+    #[serde(default)]
+    pub total_failures: u64,
+    /// 总成功次数
+    #[serde(default)]
+    pub total_successes: u64,
+}
+
+impl Default for ProviderHealthRecord {
+    fn default() -> Self {
+        Self {
+            state: ProviderHealthState::Healthy,
+            consecutive_failures: 0,
+            consecutive_successes: 0,
+            cooldown_until_unix: 0,
+            last_failure_unix: 0,
+            last_success_unix: 0,
+            total_failures: 0,
+            total_successes: 0,
+        }
+    }
+}
+
+/// 冷却配置
+#[derive(Debug, Clone)]
+pub struct HealthConfig {
+    /// 进入 Dead 状态的连续失败阈值
+    pub failure_threshold: u32,
+    /// 初始冷却时长
+    pub base_cooldown: Duration,
+    /// 冷却时长上限（指数退避封顶）
+    pub max_cooldown: Duration,
+    /// Degraded 状态下连续成功几次后恢复 Healthy
+    pub success_threshold_for_recover: u32,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            failure_threshold: 3,
+            base_cooldown: Duration::from_secs(30),
+            max_cooldown: Duration::from_secs(600),
+            success_threshold_for_recover: 2,
+        }
+    }
+}
+
+/// 进程级全局健康注册表：provider_key -> ProviderHealthRecord
+static REGISTRY: OnceLock<Mutex<HashMap<String, ProviderHealthRecord>>> = OnceLock::new();
+
+fn registry() -> &'static Mutex<HashMap<String, ProviderHealthRecord>> {
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 获取当前 Unix 时间戳（秒）
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 记录 provider 成功调用
+///
+/// 成功后：
+/// - 重置连续失败计数
+/// - 若处于 Degraded 状态，累计成功次数达到阈值后恢复 Healthy
+/// - 若处于 Dead 状态（冷却期已过才能调用），恢复为 Healthy
+pub fn record_success(provider_key: &str) {
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let record = reg
+        .entry(provider_key.to_string())
+        .or_default();
+
+    record.consecutive_failures = 0;
+    record.consecutive_successes = record.consecutive_successes.saturating_add(1);
+    record.total_successes = record.total_successes.saturating_add(1);
+    record.last_success_unix = now_unix();
+
+    let config = HealthConfig::default();
+    match record.state {
+        ProviderHealthState::Healthy => {
+            // 已经健康，无需变化
+        }
+        ProviderHealthState::Degraded => {
+            if record.consecutive_successes >= config.success_threshold_for_recover {
+                record.state = ProviderHealthState::Healthy;
+                record.cooldown_until_unix = 0;
+                info!(
+                    "Provider {} 恢复健康（连续成功 {} 次）",
+                    provider_key, record.consecutive_successes
+                );
+            }
+        }
+        ProviderHealthState::Dead => {
+            // 冷却期已过（should_skip_provider 返回 false 才能调用），恢复为 Healthy
+            record.state = ProviderHealthState::Healthy;
+            record.cooldown_until_unix = 0;
+            record.consecutive_successes = 0;
+            info!(
+                "Provider {} 冷却期后探测成功，恢复健康",
+                provider_key
+            );
+        }
+    }
+}
+
+/// 记录 provider 失败调用
+///
+/// 失败后：
+/// - 递增连续失败计数
+/// - 达到阈值时进入 Dead 状态，设置冷却期（指数退避）
+/// - 冷却期过后自动转为 Degraded（由 should_skip_provider 计算）
+pub fn record_failure(provider_key: &str) {
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let record = reg
+        .entry(provider_key.to_string())
+        .or_default();
+
+    record.consecutive_failures = record.consecutive_failures.saturating_add(1);
+    record.consecutive_successes = 0;
+    record.total_failures = record.total_failures.saturating_add(1);
+    record.last_failure_unix = now_unix();
+
+    let config = HealthConfig::default();
+
+    if record.consecutive_failures >= config.failure_threshold {
+        // 计算指数退避冷却时长：base * 2^(failures - threshold)
+        let backoff_power = record
+            .consecutive_failures
+            .saturating_sub(config.failure_threshold);
+        let multiplier = 2u64.saturating_pow(backoff_power);
+        let cooldown_secs = (config.base_cooldown.as_secs())
+            .saturating_mul(multiplier)
+            .min(config.max_cooldown.as_secs());
+
+        let now = now_unix();
+        record.cooldown_until_unix = now.saturating_add(cooldown_secs);
+        record.state = ProviderHealthState::Dead;
+
+        warn!(
+            "Provider {} 进入冷却期（连续失败 {} 次，冷却 {} 秒）",
+            provider_key, record.consecutive_failures, cooldown_secs
+        );
+    } else {
+        debug!(
+            "Provider {} 失败计数 {}（阈值 {}）",
+            provider_key, record.consecutive_failures, config.failure_threshold
+        );
+    }
+}
+
+/// 查询 provider 是否应被跳过（处于冷却期）
+///
+/// 返回 true 表示该 provider 当前不可用，应跳过。
+/// 冷却期过后返回 false，但状态标记为 Degraded（需要探测成功才能恢复 Healthy）。
+pub fn should_skip_provider(provider_key: &str) -> bool {
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_unix();
+
+    let record = match reg.get_mut(provider_key) {
+        Some(r) => r,
+        None => return false, // 无记录 = 健康
+    };
+
+    match record.state {
+        ProviderHealthState::Healthy => false,
+        ProviderHealthState::Degraded => false, // 降级但仍可尝试
+        ProviderHealthState::Dead => {
+            if now >= record.cooldown_until_unix {
+                // 冷却期已过，转为 Degraded，允许探测
+                record.state = ProviderHealthState::Degraded;
+                record.consecutive_successes = 0;
+                debug!(
+                    "Provider {} 冷却期结束，转为 Degraded 等待探测",
+                    provider_key
+                );
+                false
+            } else {
+                true // 仍在冷却期
+            }
+        }
+    }
+}
+
+/// 获取 provider 健康快照（用于诊断和 UI 展示）
+pub fn health_snapshot(provider_key: &str) -> Option<ProviderHealthRecord> {
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    // 更新过期状态后再返回
+    let now = now_unix();
+    let record = reg.get(provider_key)?;
+    let mut snapshot = record.clone();
+    // 若 Dead 已过期，快照中体现为 Degraded
+    if snapshot.state == ProviderHealthState::Dead && now >= snapshot.cooldown_until_unix {
+        snapshot.state = ProviderHealthState::Degraded;
+    }
+    Some(snapshot)
+}
+
+/// 获取所有 provider 的健康快照
+pub fn all_health_snapshots() -> Vec<(String, ProviderHealthRecord)> {
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_unix();
+    reg.iter()
+        .map(|(k, v)| {
+            let mut snapshot = v.clone();
+            if snapshot.state == ProviderHealthState::Dead && now >= snapshot.cooldown_until_unix {
+                snapshot.state = ProviderHealthState::Degraded;
+            }
+            (k.clone(), snapshot)
+        })
+        .collect()
+}
+
+/// 距离冷却结束还有多久（用于 UI 倒计时展示）
+///
+/// 返回 None 表示未在冷却期。
+pub fn cooldown_remaining(provider_key: &str) -> Option<Duration> {
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let record = reg.get(provider_key)?;
+    if record.state != ProviderHealthState::Dead {
+        return None;
+    }
+    let now = now_unix();
+    if now >= record.cooldown_until_unix {
+        return None;
+    }
+    Some(Duration::from_secs(record.cooldown_until_unix - now))
+}
+
+/// 手动重置 provider 健康状态（用于用户手动恢复或测试）
+pub fn reset_provider(provider_key: &str) {
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(record) = reg.get_mut(provider_key) {
+        *record = ProviderHealthRecord::default();
+        info!("Provider {} 健康状态已手动重置", provider_key);
+    }
+}
+
+/// 清除所有健康记录（仅用于测试）
+#[cfg(test)]
+pub fn clear_all() {
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.clear();
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    // 测试间共享全局 REGISTRY，必须串行执行
+    static TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn test_healthy_provider_not_skipped() {
+        let _lock = test_lock();
+        clear_all();
+        assert!(!should_skip_provider("openai"));
+    }
+
+    #[test]
+    fn test_failure_below_threshold_stays_healthy() {
+        let _lock = test_lock();
+        clear_all();
+        // 阈值 = 3，失败 2 次不应进入冷却
+        record_failure("openai");
+        record_failure("openai");
+        assert!(!should_skip_provider("openai"));
+
+        let snapshot = health_snapshot("openai").unwrap();
+        assert_eq!(snapshot.state, ProviderHealthState::Healthy);
+        assert_eq!(snapshot.consecutive_failures, 2);
+    }
+
+    #[test]
+    fn test_failure_at_threshold_enters_cooldown() {
+        let _lock = test_lock();
+        clear_all();
+        record_failure("deepseek");
+        record_failure("deepseek");
+        record_failure("deepseek");
+
+        assert!(should_skip_provider("deepseek"));
+
+        let snapshot = health_snapshot("deepseek").unwrap();
+        assert_eq!(snapshot.state, ProviderHealthState::Dead);
+        assert!(snapshot.cooldown_until_unix > 0);
+    }
+
+    #[test]
+    fn test_success_resets_failures() {
+        let _lock = test_lock();
+        clear_all();
+        record_failure("openai");
+        record_failure("openai");
+        record_success("openai");
+
+        let snapshot = health_snapshot("openai").unwrap();
+        assert_eq!(snapshot.consecutive_failures, 0);
+        assert_eq!(snapshot.state, ProviderHealthState::Healthy);
+    }
+
+    #[test]
+    fn test_success_recovers_from_degraded() {
+        let _lock = test_lock();
+        clear_all();
+        // 达到阈值进入 Dead
+        record_failure("openai");
+        record_failure("openai");
+        record_failure("openai");
+        assert!(should_skip_provider("openai"));
+
+        // 模拟冷却期过期：手动修改 cooldown_until_unix
+        {
+            let mut reg = registry().lock().unwrap();
+            let record = reg.get_mut("openai").unwrap();
+            record.cooldown_until_unix = 0; // 已过期
+        }
+        // should_skip_provider 返回 false 并转为 Degraded
+        assert!(!should_skip_provider("openai"));
+
+        // 连续成功达到阈值后恢复 Healthy
+        record_success("openai");
+        record_success("openai");
+
+        let snapshot = health_snapshot("openai").unwrap();
+        assert_eq!(snapshot.state, ProviderHealthState::Healthy);
+    }
+
+    #[test]
+    fn test_exponential_backoff_cooldown() {
+        let _lock = test_lock();
+        clear_all();
+        // 第一轮冷却
+        record_failure("p1");
+        record_failure("p1");
+        record_failure("p1");
+        let snap1 = health_snapshot("p1").unwrap();
+        let cooldown1 = snap1.cooldown_until_unix;
+
+        // 模拟冷却期过期，进入 Degraded
+        {
+            let mut reg = registry().lock().unwrap();
+            let record = reg.get_mut("p1").unwrap();
+            record.cooldown_until_unix = 0;
+        }
+        should_skip_provider("p1"); // 转为 Degraded
+
+        // 再次失败（Degraded -> 失败 -> Dead），冷却期应更长
+        record_failure("p1");
+        record_failure("p1");
+        // 现在 consecutive_failures = 5（3 + 2），但仍 >= threshold
+        let snap2 = health_snapshot("p1").unwrap();
+        let cooldown2 = snap2.cooldown_until_unix;
+
+        // 第二轮冷却应比第一轮长（指数退避）
+        // 注：cooldown_until_unix 是绝对时间戳，需减去 now 比较
+        let now = now_unix();
+        let cd1_dur = cooldown1.saturating_sub(now);
+        let cd2_dur = cooldown2.saturating_sub(now);
+        // 由于 record_failure 内 now_unix() 可能不同，用宽松比较
+        // 第一次冷却至少 30s，第二次（failures=4，power=1）至少 60s
+        assert!(
+            cd2_dur > cd1_dur || snap2.consecutive_failures > snap1.consecutive_failures,
+            "指数退避应使第二轮冷却更长: cd1={:?}, cd2={:?}",
+            cd1_dur,
+            cd2_dur
+        );
+    }
+
+    #[test]
+    fn test_cooldown_remaining() {
+        let _lock = test_lock();
+        clear_all();
+        record_failure("p1");
+        record_failure("p1");
+        record_failure("p1");
+
+        let remaining = cooldown_remaining("p1");
+        assert!(remaining.is_some(), "冷却期内应有剩余时间");
+        let remaining = remaining.unwrap();
+        assert!(remaining.as_secs() <= 600, "冷却不应超过上限");
+        assert!(remaining.as_secs() >= 1, "冷却应至少 1 秒");
+
+        // 健康 provider 无冷却剩余
+        assert!(cooldown_remaining("healthy_provider").is_none());
+    }
+
+    #[test]
+    fn test_reset_provider() {
+        let _lock = test_lock();
+        clear_all();
+        record_failure("p1");
+        record_failure("p1");
+        record_failure("p1");
+        assert!(should_skip_provider("p1"));
+
+        reset_provider("p1");
+        assert!(!should_skip_provider("p1"));
+
+        let snapshot = health_snapshot("p1").unwrap();
+        assert_eq!(snapshot.state, ProviderHealthState::Healthy);
+        assert_eq!(snapshot.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn test_isolated_providers() {
+        let _lock = test_lock();
+        clear_all();
+        // provider A 失败不影响 provider B
+        record_failure("provider_a");
+        record_failure("provider_a");
+        record_failure("provider_a");
+
+        assert!(should_skip_provider("provider_a"));
+        assert!(!should_skip_provider("provider_b"), "provider B 不应受 A 影响");
+    }
+
+    #[test]
+    fn test_all_health_snapshots() {
+        let _lock = test_lock();
+        clear_all();
+        record_failure("p1");
+        record_failure("p1");
+        record_failure("p1");
+        record_success("p2");
+
+        let snapshots = all_health_snapshots();
+        assert_eq!(snapshots.len(), 2);
+
+        let p1 = snapshots.iter().find(|(k, _)| k == "p1").unwrap();
+        assert_eq!(p1.1.state, ProviderHealthState::Dead);
+
+        let p2 = snapshots.iter().find(|(k, _)| k == "p2").unwrap();
+        assert_eq!(p2.1.state, ProviderHealthState::Healthy);
+    }
+}

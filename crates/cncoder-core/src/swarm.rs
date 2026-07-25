@@ -146,6 +146,11 @@ pub struct ChannelMessage {
     pub content: String,
     /// 时间戳
     pub timestamp: DateTime<Utc>,
+    /// R7-BUG-002 修复：广播消息已投递成员集合（仅 to=None 时使用）。
+    /// 当所有活跃成员都接收后，从队列移除，防止广播消息无界累积导致 OOM。
+    /// 序列化为默认空集合，向后兼容旧数据。
+    #[serde(default)]
+    pub delivered_to: std::collections::HashSet<String>,
 }
 
 impl ChannelMessage {
@@ -156,6 +161,7 @@ impl ChannelMessage {
             channel,
             content: content.into(),
             timestamp: Utc::now(),
+            delivered_to: std::collections::HashSet::new(),
         }
     }
 
@@ -171,6 +177,7 @@ impl ChannelMessage {
             channel,
             content: content.into(),
             timestamp: Utc::now(),
+            delivered_to: std::collections::HashSet::new(),
         }
     }
 }
@@ -319,21 +326,43 @@ impl SwarmState {
     /// 接收消息（取出发给指定成员的直接消息，复制广播消息）
     ///
     /// - 直接消息（to = Some(id)）：取出并返回
-    /// - 广播消息（to = None）：复制返回，不从队列移除（让其他成员也能收到）
+    /// - 广播消息（to = None）：复制返回；记录已投递成员到 `delivered_to`，
+    ///   当所有活跃成员都接收后从队列移除，防止无界累积导致 OOM（R7-BUG-002 修复）。
     ///   发送者不会收到自己的广播
     pub fn recv_messages(&mut self, member_id: &str) -> Vec<ChannelMessage> {
         let mut received = Vec::new();
+        // 收集当前所有成员 ID（用于判断广播消息是否已全部投递）
+        // 用所有成员而非仅活跃成员，因为任何状态的成员都可能来接收消息；
+        // 已退出成员（Failed/Terminated）的清理由其他机制处理。
+        // R7-BUG-002 修复：广播消息在所有成员都接收后从队列移除，防止无界累积。
+        let all_members: std::collections::HashSet<String> = self
+            .members
+            .keys()
+            .cloned()
+            .collect();
+
         for msgs in self.messages.values_mut() {
             let mut i = 0;
             while i < msgs.len() {
-                let msg = &msgs[i];
+                let msg = &mut msgs[i];
                 if msg.to.as_deref() == Some(member_id) {
                     // 直接消息：取出
                     received.push(msgs.remove(i));
                 } else if msg.to.is_none() && msg.from != member_id {
-                    // 广播消息：复制（不从队列移除）
+                    // 广播消息：记录投递，复制返回
+                    msg.delivered_to.insert(member_id.to_string());
                     received.push(msg.clone());
-                    i += 1;
+                    // 若所有成员都已接收（含发送者本身视为已"接收"），
+                    // 从队列移除，防止无界累积
+                    let sender = msg.from.clone();
+                    let delivered = msg.delivered_to.clone();
+                    let all_delivered =
+                        all_members.iter().all(|m| m == &sender || delivered.contains(m));
+                    if all_delivered {
+                        msgs.remove(i);
+                    } else {
+                        i += 1;
+                    }
                 } else {
                     i += 1;
                 }

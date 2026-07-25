@@ -193,7 +193,23 @@ fn persist_soft_interrupts(session_id: &str) -> std::io::Result<()> {
 
     let path = store_path(session_id);
     let json = serde_json::to_string_pretty(&interrupts)?;
-    std::fs::write(&path, json)?;
+    // R7-BUG-007 修复：原实现 std::fs::write 非原子，崩溃时可能留下半截文件，
+    // 导致 restore_persisted_soft_interrupts 解析失败丢失待注入中断。
+    // 改用 tmp + sync_all + rename 原子写入，与 checkpoint.rs 保持一致。
+    let tmp_path = path.with_extension("json.tmp");
+    let write_result: std::io::Result<()> = (|| {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, &path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
 
     debug!(
         "SoftInterrupt 持久化: session={}, count={}",

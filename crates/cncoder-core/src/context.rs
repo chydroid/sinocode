@@ -2199,24 +2199,28 @@ impl ContextManager {
     ///
     /// 当工具返回大量输出时（如搜索结果、文件内容），直接发送给模型会浪费 Token。
     /// 此方法将每条工具结果截断到预算内，并标注截断信息。
+    ///
+    /// R7-BUG-010 修复：参数 `max_result_chars` 实际与 `text.len()`（字节数）比较，
+    /// 对中文等多字节文本语义不一致。重命名为 `max_result_bytes` 明确语义，
+    /// 保持向后兼容（pub API 不变，仅文档+参数名调整）。
     #[allow(clippy::ptr_arg)]
     pub fn apply_tool_result_budget(
         messages: &mut Vec<ChatMessage>,
-        max_result_chars: usize,
+        max_result_bytes: usize,
     ) -> usize {
         let mut total_truncated = 0;
         for msg in messages.iter_mut() {
             if msg.role == "tool" {
                 let text = msg.content.as_text();
-                if text.len() > max_result_chars {
+                if text.len() > max_result_bytes {
                     let original_len = text.len();
-                    // 安全截断到字符边界
-                    let truncate_at = content_char_boundary(text.as_str(), max_result_chars);
+                    // 安全截断到字符边界（不切断 UTF-8 多字节字符）
+                    let truncate_at = content_char_boundary(text.as_str(), max_result_bytes);
                     msg.content = MessageContent::text(format!(
-                        "{}\n\n[工具输出已截断: 原始 {} 字符, 显示 {} 字符]",
+                        "{}\n\n[工具输出已截断: 原始 {} 字节, 显示 {} 字节]",
                         &text[..truncate_at],
-                        text.chars().count(),          // R13-F15: 显示字符数而非字节数
-                        text[..truncate_at].chars().count() // R13-F15: 显示字符数而非字节数
+                        original_len,        // R7-BUG-010: 统一为字节语义
+                        truncate_at          // R7-BUG-010: 统一为字节语义
                     ));
                     total_truncated += original_len - truncate_at;
                 }

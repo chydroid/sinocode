@@ -69,8 +69,15 @@ impl TokenBucket {
         } else {
             // 计算等待 1 个令牌所需时间
             let needed = 1.0 - self.tokens;
-            let wait_secs = needed / self.refill_rate_per_sec;
-            Duration::from_secs_f64(wait_secs)
+            // R7-BUG-006 修复：refill_rate_per_sec 为 0 或负值时除零会产生 inf，
+            // Duration::from_secs_f64(inf) 会 panic。配置错误不应让进程崩溃，
+            // 返回 Duration::MAX 表示"永远等不到令牌"，调用方可降级处理。
+            if self.refill_rate_per_sec <= 0.0 {
+                Duration::MAX
+            } else {
+                let wait_secs = needed / self.refill_rate_per_sec;
+                Duration::from_secs_f64(wait_secs)
+            }
         }
     }
 }

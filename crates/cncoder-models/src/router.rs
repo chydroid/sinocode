@@ -369,16 +369,45 @@ impl ModelRouter {
         let model = request.model.clone();
 
         // 搜索支持该模型的提供商
-        for provider in self.providers.values() {
+        // 借鉴 jcode `provider_health`：跳过处于冷却期的提供商
+        for (name, provider) in &self.providers {
             if provider.config().available_models.contains(&model) {
-                return provider.chat(request).await;
+                // 检查 per-provider 健康状态，跳过冷却中的提供商
+                if crate::provider_health::should_skip_provider(name) {
+                    tracing::info!(
+                        "跳过冷却中的提供商 {}（模型 {}），尝试下一个",
+                        name,
+                        model
+                    );
+                    continue;
+                }
+                let result = provider.chat(request).await;
+                // 记录 per-provider 健康状态
+                match &result {
+                    Ok(_) => crate::provider_health::record_success(name),
+                    Err(_) => crate::provider_health::record_failure(name),
+                }
+                return result;
             }
         }
 
         // 没有找到显式支持该模型的提供商，使用默认提供商
         if let Some(name) = &self.default_provider {
             if let Some(provider) = self.providers.get(name) {
-                return provider.chat(request).await;
+                // 默认提供商也检查健康状态
+                if crate::provider_health::should_skip_provider(name) {
+                    tracing::warn!(
+                        "默认提供商 {} 处于冷却期，无法回退",
+                        name
+                    );
+                } else {
+                    let result = provider.chat(request).await;
+                    match &result {
+                        Ok(_) => crate::provider_health::record_success(name),
+                        Err(_) => crate::provider_health::record_failure(name),
+                    }
+                    return result;
+                }
             }
         }
 
@@ -448,7 +477,8 @@ impl ModelRouter {
             .ok_or_else(|| crate::error::ModelError::ApiError(format!("提供商 {} 未注册", provider_name)))?;
 
         // 设置请求中的模型为路由选择的模型
-        request.model = model_name;
+        // 注意：clone 后保留 model_name 供后续健康检查使用
+        request.model = model_name.clone();
 
         tracing::info!(
             "路由流式推理: 提供商={}, 模型={}",
@@ -456,7 +486,49 @@ impl ModelRouter {
             request.model
         );
 
-        provider.chat_stream(request).await
+        // 借鉴 jcode `provider_health`：检查 per-provider 健康状态
+        // 若主提供商处于冷却期，尝试找到支持同模型的替代提供商
+        if crate::provider_health::should_skip_provider(&provider_name) {
+            tracing::info!(
+                "主提供商 {} 处于冷却期，流式推理尝试替代提供商",
+                provider_name
+            );
+            // 搜索支持同模型的替代提供商
+            for (alt_name, alt_provider) in &self.providers {
+                if alt_name != &provider_name
+                    && alt_provider.config().available_models.contains(&model_name)
+                    && !crate::provider_health::should_skip_provider(alt_name)
+                {
+                    tracing::info!(
+                        "流式推理切换到替代提供商 {}（模型 {}）",
+                        alt_name,
+                        model_name
+                    );
+                    let result = alt_provider.chat_stream(request).await;
+                    if result.is_err() {
+                        crate::provider_health::record_failure(alt_name);
+                    }
+                    // 流式路径仅在创建失败时记录失败；
+                    // 创建成功时不立即记录成功，因为流消费阶段可能仍会失败。
+                    // 流消费失败由 agent.rs 的 circuit_breaker 处理。
+                    return result;
+                }
+            }
+            // 无替代提供商，记录失败并返回错误
+            crate::provider_health::record_failure(&provider_name);
+            return Err(crate::error::ModelError::ApiError(format!(
+                "提供商 {} 处于冷却期且无可用替代提供商",
+                provider_name
+            )));
+        }
+
+        let result = provider.chat_stream(request).await;
+        if result.is_err() {
+            crate::provider_health::record_failure(&provider_name);
+        }
+        // 创建成功时不立即记录成功，因为流消费阶段可能仍会失败。
+        // 流消费失败由 agent.rs 的 circuit_breaker 处理。
+        result
     }
 
     /// 获取路由决策信息（不执行推理）

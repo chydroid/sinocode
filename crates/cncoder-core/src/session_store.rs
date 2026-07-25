@@ -503,10 +503,56 @@ impl SessionStore {
         }
 
         let content = tokio::fs::read_to_string(&path).await?;
-        let data: SessionData = serde_json::from_str(&content)?;
-        debug!("会话已加载: {:?}", path);
 
-        Ok(data)
+        // 尝试解析主文件
+        match serde_json::from_str::<SessionData>(&content) {
+            Ok(data) => {
+                debug!("会话已加载: {:?}", path);
+                Ok(data)
+            }
+            Err(parse_err) => {
+                // 主文件解析失败，尝试从 .bak 备份恢复
+                // 借鉴 jcode `restore_from_backup`：损坏时自动回退到上一版本
+                warn!(
+                    "会话文件解析失败，尝试从 .bak 恢复: {:?} (错误: {})",
+                    path, parse_err
+                );
+                let bak_path = path.with_extension("bak");
+                if bak_path.exists() {
+                    match tokio::fs::read_to_string(&bak_path).await {
+                        Ok(bak_content) => {
+                            match serde_json::from_str::<SessionData>(&bak_content) {
+                                Ok(bak_data) => {
+                                    warn!(
+                                        "从 .bak 备份恢复会话成功: {:?}",
+                                        bak_path
+                                    );
+                                    // best-effort：用备份覆盖损坏的主文件
+                                    let _ = tokio::fs::copy(&bak_path, &path).await;
+                                    return Ok(bak_data);
+                                }
+                                Err(bak_parse_err) => {
+                                    warn!(
+                                        ".bak 备份也解析失败: {:?} (错误: {})",
+                                        bak_path, bak_parse_err
+                                    );
+                                }
+                            }
+                        }
+                        Err(read_err) => {
+                            warn!("读取 .bak 备份失败: {:?} (错误: {})", bak_path, read_err);
+                        }
+                    }
+                } else {
+                    warn!("无 .bak 备份可用: {:?}", bak_path);
+                }
+                // 主文件和备份都失败，返回原始解析错误
+                Err(CoreError::SessionError(format!(
+                    "会话文件解析失败且无可用备份: {} (错误: {})",
+                    id, parse_err
+                )))
+            }
+        }
     }
 
     /// 列出所有会话元数据

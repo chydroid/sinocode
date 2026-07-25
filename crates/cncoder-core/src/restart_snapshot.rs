@@ -105,11 +105,22 @@ fn write_snapshot_to(path: &Path, snapshot: &RestartSnapshot) -> Option<()> {
     match serde_json::to_string_pretty(snapshot) {
         Ok(content) => {
             let tmp_path = path.with_extension("json.tmp");
-            if std::fs::write(&tmp_path, &content).is_err() {
-                return None;
-            }
-            if std::fs::rename(&tmp_path, path).is_err() {
+            // R7-BUG-004 修复：原实现 std::fs::write 后直接 rename，缺少 fsync。
+            // OS 崩溃/断电时 rename 可能先于数据落盘，导致目标文件存在但内容为空。
+            // 改用 File::create + write_all + sync_all + rename 原子写入模式，
+            // 与 checkpoint.rs::atomic_write_json 保持一致。
+            let write_result = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut file = std::fs::File::create(&tmp_path)?;
+                file.write_all(content.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&tmp_path, path)?;
+                Ok(())
+            })();
+            if let Err(e) = write_result {
                 let _ = std::fs::remove_file(&tmp_path);
+                warn!("写入重启快照失败: {}", e);
                 return None;
             }
             debug!("重启快照已保存: {:?}", path);
@@ -275,6 +286,19 @@ pub fn is_crash_recovery() -> bool {
 mod tests {
     use super::*;
 
+    // R7-BUG-014 修复：多个测试通过 std::env::set_var("CNCODER_HOME", ...) 修改
+    // 进程级环境变量，并行执行时互相干扰（A 设置后 B 覆盖，A 读取时得到 B 的路径）。
+    // 用全局 Mutex 序列化所有依赖 CNCODER_HOME 的测试，确保同一时刻只有一个测试在运行。
+    // 注意：std::sync::Mutex 的 lock 在测试 panic 时会 poison，这里用 parking_lot
+    // 风格的 try_lock_for 不适用（std 没有），改为在 poison 时恢复（into_inner）。
+    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 获取环境变量测试锁，确保 CNCODER_HOME 相关测试串行执行
+    /// 锁 poisoned 时自动恢复（避免一个测试 panic 阻塞后续所有测试）
+    fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn test_save_and_load_snapshot() {
         let dir = tempfile::tempdir().unwrap();
@@ -425,6 +449,7 @@ mod tests {
 
     #[test]
     fn test_save_current_snapshot_includes_pid() {
+        let _lock = env_test_lock(); // R7-BUG-014: 序列化 CNCODER_HOME 相关测试
         let dir = tempfile::tempdir().unwrap();
         // 通过环境变量覆盖 CNCODER_HOME 指向临时目录
         std::env::set_var("CNCODER_HOME", dir.path());
@@ -447,6 +472,7 @@ mod tests {
 
     #[test]
     fn test_is_crash_recovery_no_snapshot() {
+        let _lock = env_test_lock(); // R7-BUG-014: 序列化 CNCODER_HOME 相关测试
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("CNCODER_HOME", dir.path());
         // 无快照时，不是崩溃恢复
@@ -456,6 +482,7 @@ mod tests {
 
     #[test]
     fn test_is_crash_recovery_pid_zero() {
+        let _lock = env_test_lock(); // R7-BUG-014: 序列化 CNCODER_HOME 相关测试
         // 快照中 pid=0（旧格式）时，无法判断崩溃，返回 false
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("restart-snapshot.json");
@@ -475,6 +502,7 @@ mod tests {
 
     #[test]
     fn test_is_crash_recovery_dead_pid() {
+        let _lock = env_test_lock(); // R7-BUG-014: 序列化 CNCODER_HOME 相关测试
         // 快照中 PID 是一个几乎确定不存在的 PID（如 999999）
         // 注意：PID 复用风险存在，但 999999 在大多数系统上不会被复用
         let dir = tempfile::tempdir().unwrap();
@@ -502,6 +530,7 @@ mod tests {
 
     #[test]
     fn test_is_crash_recovery_self_pid() {
+        let _lock = env_test_lock(); // R7-BUG-014: 序列化 CNCODER_HOME 相关测试
         // 快照中 PID 等于当前进程 PID 时，不是崩溃恢复（同一进程）
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("restart-snapshot.json");
