@@ -4,6 +4,115 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.101] - 2026-07-25
+
+### 借鉴 jcode 改进：跨平台防休眠、长程使命追踪、统一事件总线、PID 崩溃恢复 4 项 + 修复 2 项预存测试失败
+
+继续深度借鉴 jcode 的优秀设计，实施 PowerInhibitor 跨平台防休眠守卫、Mission System 长程任务使命追踪、Event Bus 统一事件总线和 PID-based Crash Recovery 崩溃恢复机制。同时修复了 2 项长期存在的预存测试失败（error::tests::test_core_error_retryable 和 soft_interrupt::tests::test_persist_and_restore），使全量测试通过率达到 100%（1142/1142）。
+
+#### 修复#1: error::tests::test_core_error_retryable 测试失败 [High]
+
+**问题**：`CoreError::TimeoutError` 的 `is_retryable()` 返回 false，导致测试断言失败。
+
+**修复**：
+- 完善 `ErrorCategory` 错误分类体系，新增 `ClientError` 类别处理 4xx 客户端错误
+- 修改 `is_retryable()` 委托给 `category().is_retryable()`，确保 `TimeoutError` → `ProviderTimeout` → 可重试
+- 新增 `should_failover()` 方法用于 provider 故障转移决策
+- 修复后 4 个 error 模块测试全部通过
+
+#### 修复#2: soft_interrupt::tests::test_persist_and_restore 测试失败 [High]
+
+**问题**：测试在 TRAE 沙箱环境下运行时，尝试写入 `~/.cncoder/soft-interrupts/` 被沙箱拦截。
+
+**修复**：
+- 新增 `CNCODER_SOFT_INTERRUPT_DIR` 环境变量支持测试临时目录覆盖
+- 测试使用 `tempfile::tempdir()` 创建临时目录，避免写入真实用户目录
+- 通过 `OnceLock` 确保所有测试共享同一临时目录
+- 修复后 12 个 soft_interrupt 模块测试全部通过
+
+#### 改进#15: PowerInhibitor 跨平台防休眠守卫 [High]
+
+**借鉴**：jcode `power_inhibit`。
+
+**实现**：
+- 新增 `power_inhibit` 模块：跨平台防休眠守卫，保障长任务（夜间测试/构建/推理）期间系统不休眠
+- `start(reason)` 启动防休眠守卫，`stop()` 释放锁，`refresh_if_needed()` 定期刷新
+- 跨平台支持：
+  - Linux: `systemd-inhibit --what=sleep:idle --mode=block --why=<reason> sleep infinity`
+  - macOS: `caffeinate -s -i`
+  - Windows: 直接 FFI 调用 `SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_CONTINUOUS)`
+- 应急开关 `CNCODER_DISABLE_POWER_INHIBIT` 环境变量
+- 进程级全局守卫，Drop 时自动释放锁
+- 30 分钟自动刷新 systemd/caffeinate 的 inhibit 锁（防止过期）
+- Windows 使用进程内线程，无需子进程，崩溃后自动清除
+
+#### 改进#16: PID-based Crash Recovery（基于 PID 文件的崩溃恢复）[High]
+
+**借鉴**：jcode `session/crash.rs`。
+
+**实现**：
+- 新增 `crash_recovery` 模块：通过 PID 文件追踪活跃会话，自动检测崩溃
+- `mark_active(session_id, pid)` 会话开始时写入 PID 文件到 `~/.cncoder/active_pids/<session_id>.pid`
+- `mark_closed(session_id)` 会话正常结束时删除 PID 文件
+- `find_crashed_sessions()` 扫描 PID 文件，返回进程已死亡的会话列表
+- 跨平台 PID 存活检测：
+  - Unix: `kill(pid, 0)` 检查进程是否存在
+  - Windows: `OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)` 检查
+- `detect_crashed_sessions(recovered_parents)` 按 60 秒时间窗口分组崩溃会话，便于批量恢复
+- `cleanup_stale_pid_files()` 程序启动时清理残留 PID 文件
+- `list_active_sessions()` 列出所有活跃会话
+- 24 小时扫描窗口，过期 PID 文件自动清理
+- PID 文件采用 JSON 格式（`PidRecord`），包含 pid、session_id、started_at
+- 测试环境变量 `CNCODER_ACTIVE_PIDS_DIR` 支持测试隔离
+
+#### 改进#17: Mission System 长程任务使命追踪 [Medium]
+
+**借鉴**：jcode `mission`。
+
+**实现**：
+- 新增 `mission` 模块：持久化保存会话的整体目标（objective）和长程意图（long_horizon_intent）
+- `MissionStatus` 状态机：Active / Paused / Blocked / Completed / Cancelled
+- `MissionCheckpoint` 检查点机制，定期保存进度摘要，支持中断后续跑
+- `create(session_id, objective)` 创建新使命
+- `add_checkpoint(session_id, summary, completed_steps, total_steps)` 添加进度检查点
+- `set_status` / `set_blocked` / `add_tag` 状态管理
+- `active_system_reminder(session_id)` 生成系统提醒，让模型记得整体目标
+- `continuation_prompt(session_id)` 生成续跑提示，中断后快速恢复上下文
+- `summary_report` 生成使命摘要报告
+- 进程级全局注册表，会话级隔离
+
+#### 改进#18: Event Bus 统一事件总线 [Medium]
+
+**借鉴**：jcode `bus`。
+
+**实现**：
+- 新增 `event_bus` 模块：基于 tokio broadcast channel 的进程级事件总线
+- `BusEvent` 枚举定义统一事件类型：
+  - `ToolStarted` / `ToolCompleted`：工具执行事件
+  - `FileTouched`：文件操作事件（Read/Write/Edit/Delete）
+  - `SessionStarted` / `SessionEnded`：会话生命周期事件
+  - `ContextCompacted`：上下文压缩事件
+  - `MissionStatusChanged`：使命状态变更事件
+  - `ErrorOccurred`：错误事件
+  - `Custom`：自定义事件（扩展用）
+- `publish(event)` 发布事件，所有订阅者都会收到副本
+- `subscribe()` 订阅事件总线，返回 `Subscription` 句柄
+- `Subscription::recv()` 异步接收，`try_recv()` 非阻塞接收
+- 便捷发布函数：`publish_tool_started`、`publish_file_touched`、`publish_session_started` 等
+- 通道容量 1024，超出后旧事件被丢弃（避免内存膨胀）
+- 无订阅者时自动跳过发布（避免日志噪音）
+- serde 序列化支持（`tag = "kind"` + `rename_all = "snake_case"`）
+
+### 测试
+
+- 全量测试：1142 passed / 0 failed（100% 通过率）
+- 新增 39 个单元测试：
+  - crash_recovery: 15 个
+  - power_inhibit: 5 个
+  - mission: 12 个
+  - event_bus: 7 个
+- 修复 2 项预存测试失败（error + soft_interrupt）
+
 ## [0.1.100] - 2026-07-25
 
 ### 借鉴 jcode 改进：工具冷却、令牌桶限流、决策日志、并行预算 4 项

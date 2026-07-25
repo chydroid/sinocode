@@ -67,7 +67,7 @@ impl CoreError {
     /// 用于 Layer 2 持久重试机制：只有瞬时错误（网络/超时/限流/5xx）才重试，
     /// 永久错误（认证/配置/不支持）直接失败。
     pub fn is_retryable(&self) -> bool {
-        matches!(self.category(), ErrorCategory::Transient)
+        self.category().is_retryable()
     }
 
     /// 错误分类（借鉴 jcode `ErrorCategory`）
@@ -103,6 +103,14 @@ impl CoreError {
                 {
                     return ErrorCategory::ProviderError;
                 }
+                // 4xx 客户端错误（除 401/403/429 外，如 400/404/422）
+                // 这类错误重试无意义，应直接失败
+                if lower.contains("400") || lower.contains("404") || lower.contains("422")
+                    || lower.contains("not found") || lower.contains("bad request")
+                    || lower.contains("invalid request") || lower.contains("validation")
+                {
+                    return ErrorCategory::ClientError;
+                }
                 // 网络错误
                 if lower.contains("timeout") || lower.contains("超时")
                     || lower.contains("connection") || lower.contains("eof")
@@ -111,8 +119,8 @@ impl CoreError {
                 {
                     return ErrorCategory::Transient;
                 }
-                // 其他模型错误
-                ErrorCategory::ProviderError
+                // 其他模型错误（无法分类，保守归为客户端错误，不可重试）
+                ErrorCategory::ClientError
             }
             CoreError::ToolError(_) => ErrorCategory::ToolError,
             CoreError::SandboxError(_) => ErrorCategory::PermissionDenied,
@@ -148,6 +156,8 @@ pub enum ErrorCategory {
     RateLimited,
     /// Provider 服务器错误（5xx）
     ProviderError,
+    /// 客户端错误（4xx，除 401/403/429 外，如 400/404/422）
+    ClientError,
     /// 瞬时网络错误（连接重置/断流/DNS）
     Transient,
     /// 工具执行错误
@@ -238,6 +248,15 @@ mod tests {
             CoreError::ModelError("503 Service Unavailable".into()).category(),
             ErrorCategory::ProviderError
         );
+        // 4xx 客户端错误
+        assert_eq!(
+            CoreError::ModelError("404 Not Found".into()).category(),
+            ErrorCategory::ClientError
+        );
+        assert_eq!(
+            CoreError::ModelError("400 Bad Request".into()).category(),
+            ErrorCategory::ClientError
+        );
         // 瞬时网络错误
         assert_eq!(
             CoreError::ModelError("connection reset by peer".into()).category(),
@@ -268,6 +287,7 @@ mod tests {
         assert!(ErrorCategory::ProviderError.is_retryable());
         // 不可重试
         assert!(!ErrorCategory::AuthFailed.is_retryable());
+        assert!(!ErrorCategory::ClientError.is_retryable());
         assert!(!ErrorCategory::ToolError.is_retryable());
         assert!(!ErrorCategory::PermissionDenied.is_retryable());
         assert!(!ErrorCategory::ContextLimit.is_retryable());

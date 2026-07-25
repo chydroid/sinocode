@@ -65,7 +65,15 @@ fn queue() -> &'static Mutex<HashMap<String, Vec<SoftInterrupt>>> {
 }
 
 /// 持久化目录（cncoder home 下的 soft-interrupts/）
+///
+/// 测试可通过环境变量 `CNCODER_SOFT_INTERRUPT_DIR` 覆盖，
+/// 避免写入真实用户目录（沙箱限制/测试隔离）。
 fn store_dir() -> std::path::PathBuf {
+    if let Ok(custom) = std::env::var("CNCODER_SOFT_INTERRUPT_DIR") {
+        if !custom.is_empty() {
+            return std::path::PathBuf::from(custom);
+        }
+    }
     let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     home.join(".cncoder").join("soft-interrupts")
 }
@@ -274,9 +282,28 @@ pub fn format_injected_message(interrupts: &[SoftInterrupt]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
+
+    /// 测试专用的临时目录，避免写入真实用户目录（沙箱限制/测试隔离）
+    static TEST_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+
+    /// 在第一次调用时设置环境变量 `CNCODER_SOFT_INTERRUPT_DIR`，指向临时目录。
+    /// 后续调用为 no-op。所有测试共享同一临时目录，由操作系统在进程退出时清理。
+    fn setup_test_dir() {
+        TEST_DIR.get_or_init(|| {
+            let dir = tempfile::tempdir().ok().map(|t| t.keep());
+            if let Some(ref p) = dir {
+                // 注意：tempdir 会在 drop 时删除目录，但这里保持路径持久存在
+                // 因为测试结束后整个进程会退出，目录由系统清理
+                std::env::set_var("CNCODER_SOFT_INTERRUPT_DIR", p);
+            }
+            dir
+        });
+    }
 
     #[test]
     fn test_queue_and_take() {
+        setup_test_dir();
         clear_session("test_queue_and_take");
 
         queue_soft_interrupt(
@@ -319,6 +346,7 @@ mod tests {
 
     #[test]
     fn test_no_urgent_interrupt() {
+        setup_test_dir();
         clear_session("test_no_urgent");
 
         queue_soft_interrupt(
@@ -461,6 +489,7 @@ mod tests {
 
     #[test]
     fn test_multiple_sessions_isolated() {
+        setup_test_dir();
         clear_session("test_multi_a");
         clear_session("test_multi_b");
 
