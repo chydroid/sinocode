@@ -4,6 +4,82 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.104] - 2026-07-25
+
+### 借鉴 jcode 三次改进：孤岛模块接入业务路径（G5/G7/G9/G11/G14/G16/G17/G18/G19/G20 共 10 项）
+
+将前期已实现但尚未接入业务路径的模块集成到 Agent 主循环与启动流程，让功能真正生效。覆盖长程目标追踪、统一事件总线、文件活动追踪、跨 Provider 消费账本、软中断注入、防休眠守卫、权限加固、启动打点、会话备份清理、配置重载回调。
+
+#### 改进 G5: Mission 系统提醒注入 [High]
+
+**借鉴**：jcode `mission`。
+
+在 `agent.rs::step_build_prompt` 中注入 `mission::active_system_reminder`，将当前会话的活跃 Mission 目标、长程意图、最近进度追加到系统提示词末尾，避免长任务中模型"忘记目标"陷入局部优化。
+
+#### 改进 G7: Event Bus 全局事件订阅与发布 [Medium]
+
+**借鉴**：jcode `bus`。
+
+在 `agent.rs` 关键事件点发布事件到 `event_bus`：
+- 工具开始/完成（`publish_tool_started` / `publish_tool_completed`）
+- 会话开始/结束（`publish_session_started` / `publish_session_ended`）
+
+解耦模块间的事件通知，作为后续审计、监控、UI 实时更新的底座。
+
+#### 改进 G9: File Activity 接入 executor [High]
+
+**借鉴**：jcode `file_touch_service`。
+
+在 `agent.rs` 工具执行成功后调用新增的 `record_file_activity` 方法，根据工具名映射文件操作类型（Read/Write/Edit/Delete/Rename/Move），记录到 `file_activity` 全局追踪器，提供会话级文件访问历史和热度统计。
+
+#### 改进 G11: Provider Activity 接入 provider [High]
+
+**借鉴**：jcode `provider_activity`。
+
+在推理成功并计算消费后，调用 `provider_activity::record_spend` 记录跨 Provider 消费账本，`source_key` 格式为 `"ProviderType:model_name"`，支持按日/月/全部三档统计 USD 消费，持久化到 `~/.cncoder/provider_activity.json`。
+
+#### 改进 G14: 软中断工具后注入 [Medium]
+
+**借鉴**：jcode `soft_interrupt`。
+
+在工具执行后的安全点调用 `take_post_tool_soft_interrupt` 取出待注入的软中断，格式化为系统消息加入对话历史，让模型在下一轮推理时看到用户补充信息。
+
+#### 改进 G16: Power Inhibit 启动长任务时调用 [Medium]
+
+**借鉴**：jcode `power_inhibit`。
+
+在 `agent.rs::run` 方法中添加 `PowerInhibitGuard` RAII 守卫，自主循环模式（`max_iterations > 1`）下启动防休眠守卫防止系统休眠，Drop 时自动释放 inhibit 锁。
+
+#### 改进 G17: 权限硬化启动时一键加固 [High]
+
+**借鉴**：jcode `jcode-storage`。
+
+在 `core/lib.rs` 添加 `init_runtime_prerequisites` 统一初始化函数，整合权限加固（`harden_permissions::harden_cncoder_home`），CLI 和 GUI 入口分别调用。
+
+#### 改进 G18: 启动性能打点 [Medium]
+
+**借鉴**：jcode 启动流程。
+
+在 `init_runtime_prerequisites` 中调用 `startup_profile::init` 和 `startup_profile::mark`，记录启动各阶段耗时。
+
+#### 改进 G19: 会话备份后台周期清理 [Medium]
+
+**借鉴**：jcode `session/maintenance.rs`。
+
+在 `core/lib.rs` 添加 `spawn_session_backup_pruning_task` 函数，在 GUI 入口启动后台任务，每小时清理一次过期 `.bak` 文件（保留 7 天）。
+
+#### 改进 G20: 配置重载回调注册 [Medium]
+
+**借鉴**：jcode 配置热加载。
+
+在 `init_runtime_prerequisites` 中调用 `register_builtin_config_listeners`，使用 `OnceLock` 保证幂等地注册内置配置重载回调（日志提示、cache_tracker 重置建议）。
+
+#### 验证
+
+- `cargo check --workspace` 通过（仅 1 个无关 dead_code 警告）
+- `cargo test -p cncoder-core --lib`：1290 passed, 0 failed
+- 版本号统一到 0.1.104（9 个 Cargo.toml + package.json + tauri.conf.json + README + CHANGELOG）
+
 ## [0.1.103] - 2026-07-25
 
 ### 借鉴 jcode 二次改进（续）：本地 Embedding、跨会话 RAG 检索、Ambient 循环、DAG 计划、Swarm 协调 5 项

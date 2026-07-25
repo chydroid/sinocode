@@ -235,6 +235,67 @@ impl Default for CompactionEventTracker {
     }
 }
 
+// -------------------- 进程级全局追踪器（便于从 ContextManager 集成） --------------------
+
+use std::sync::OnceLock;
+
+/// 进程级全局追踪器（按 session_id 隔离）
+///
+/// 提供全局入口，避免修改 ContextManager 的构造签名。
+/// ContextManager 在 compact/compact_pipeline 末尾调用 `record_global`。
+static GLOBAL_TRACKERS: OnceLock<Mutex<std::collections::HashMap<String, CompactionEventTracker>>> =
+    OnceLock::new();
+
+fn global_trackers(
+) -> &'static Mutex<std::collections::HashMap<String, CompactionEventTracker>> {
+    GLOBAL_TRACKERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 记录一次压缩事件到全局追踪器（按 session_id 隔离）
+///
+/// 若 session_id 为空，使用 "__default__"。
+pub fn record_global(session_id: &str, event: CompactionEvent) {
+    let sid = if session_id.is_empty() {
+        "__default__"
+    } else {
+        session_id
+    };
+    let mut trackers = global_trackers()
+        .lock()
+        .expect("CompactionEvent global mutex poisoned");
+    let tracker = trackers
+        .entry(sid.to_string())
+        .or_insert_with(CompactionEventTracker::new);
+    tracker.record(event);
+}
+
+/// 获取指定会话的压缩统计快照
+pub fn stats_for(session_id: &str) -> Option<CompactionStats> {
+    let trackers = global_trackers()
+        .lock()
+        .expect("CompactionEvent global mutex poisoned");
+    trackers.get(session_id).map(|t| t.stats())
+}
+
+/// 获取指定会话的压缩事件历史
+pub fn history_for(session_id: &str) -> Vec<CompactionEvent> {
+    let trackers = global_trackers()
+        .lock()
+        .expect("CompactionEvent global mutex poisoned");
+    trackers
+        .get(session_id)
+        .map(|t| t.history())
+        .unwrap_or_default()
+}
+
+/// 清除指定会话的压缩事件历史
+pub fn forget(session_id: &str) {
+    let mut trackers = global_trackers()
+        .lock()
+        .expect("CompactionEvent global mutex poisoned");
+    trackers.remove(session_id);
+}
+
 // =============================================================================
 // 单元测试
 // =============================================================================

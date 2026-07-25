@@ -141,6 +141,39 @@ struct ToolCallRecovery {
     cleaned_text: String,
 }
 
+/// G16: 防休眠守卫的 RAII 包装
+///
+/// 借鉴 jcode power_inhibit：在自主循环任务期间防止系统休眠。
+/// 仅在 `should_start=true` 且 `power_inhibit::start` 成功时持有守卫，
+/// Drop 时自动调用 `power_inhibit::stop` 释放 inhibit 锁。
+struct PowerInhibitGuard {
+    /// 是否由本 guard 启动了防休眠（用于决定 Drop 时是否 stop）
+    active: bool,
+}
+
+impl PowerInhibitGuard {
+    /// 条件性启动防休眠守卫
+    ///
+    /// # 参数
+    /// - `should_start`: 是否应该启动（如 max_iterations > 1）
+    /// - `reason`: 防休眠原因
+    fn maybe_start(should_start: bool, reason: String) -> Self {
+        if !should_start {
+            return Self { active: false };
+        }
+        let started = crate::power_inhibit::start(reason);
+        Self { active: started }
+    }
+}
+
+impl Drop for PowerInhibitGuard {
+    fn drop(&mut self) {
+        if self.active {
+            crate::power_inhibit::stop();
+        }
+    }
+}
+
 /// Goal Gate 判定结果（对标 MiMo-Code 的 goalGate verdict）
 ///
 /// 借鉴 MiMo-Code 的 Goal Gate 机制（packages/opencode/src/session/goal.ts），
@@ -3541,6 +3574,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         self.state.total_output_tokens += u.completion_tokens as u64;
                         if let Some(cost) = estimate_cost(&model_name, u.prompt_tokens, u.completion_tokens) {
                             self.state.total_cost_usd += cost;
+
+                            // G11: 记录跨 Provider 消费账本（借鉴 jcode provider_activity）
+                            // source_key 格式: "ProviderType:model_name"，如 "OpenAI:gpt-4o"
+                            let source_key = format!("{:?}:{}", self.provider.provider_type(), model_name);
+                            cncoder_models::provider_activity::record_spend(&source_key, cost);
                         }
                     }
 
@@ -5340,6 +5378,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     pub async fn run(mut self, user_message: String) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
         info!("Agent Loop 开始运行，用户消息: {:?}", user_message);
 
+        // G16: 防休眠守卫（借鉴 jcode power_inhibit）
+        // 在自主循环模式（max_iterations > 1）下，启动防休眠守卫防止系统休眠。
+        // RAII guard 在 run 方法返回时自动释放 inhibit 锁。
+        // 短任务（单轮问答）不需要防休眠，避免不必要的资源占用。
+        let _power_guard = PowerInhibitGuard::maybe_start(
+            self.config.max_iterations > 1,
+            format!("CnCoder 自主任务: {}", &user_message[..user_message.len().min(80)]),
+        );
+
+        // G7: 发布会话开始事件到 Event Bus（借鉴 jcode bus）
+        if let Some(sid) = &self.session_id {
+            crate::event_bus::publish_session_started(sid);
+        }
+
         // 借鉴 jcode `turn_cancel_registry`：注册当前 turn 的取消令牌
         //
         // 注册后，外部 `stop_inference` 命令可通过 `cancel_session(session_id)`
@@ -5572,6 +5624,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             output: output.clone(),
                         })
                         .await;
+                    // G7: 发布会话结束事件到 Event Bus（借鉴 jcode bus）
+                    if let Some(sid) = &self.session_id {
+                        crate::event_bus::publish_session_ended(
+                            sid,
+                            crate::event_bus::SessionEndReason::Completed,
+                        );
+                    }
                     return Ok((output, std::mem::take(&mut self.messages)));
                 }
 
@@ -5599,6 +5658,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         .event_tx
                         .send(AgentStreamEvent::Error(err_msg.clone()))
                         .await;
+                    // G7: 发布会话结束事件到 Event Bus（借鉴 jcode bus）
+                    if let Some(sid) = &self.session_id {
+                        crate::event_bus::publish_session_ended(
+                            sid,
+                            crate::event_bus::SessionEndReason::Crashed,
+                        );
+                    }
                     return Ok((AgentOutput::Error(err_msg), std::mem::take(&mut self.messages)));
                 }
 
@@ -6031,6 +6097,22 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     final_messages.push(ChatMessage::system(&rebuild_context));
                 }
                 debug!("已注入上下文记忆 checkpoint");
+            }
+        }
+
+        // G5: Mission 系统提醒注入（借鉴 jcode mission active_system_reminder）
+        // 如果当前会话有活跃的 Mission，注入目标提醒让模型记得整体目标，
+        // 避免长任务中"忘记目标"陷入局部优化或偏离方向
+        if let Some(sid) = &self.session_id {
+            if let Some(reminder) = crate::mission::active_system_reminder(sid) {
+                if let Some(system_msg) = final_messages.first_mut() {
+                    system_msg.content = MessageContent::text(format!(
+                        "{}\n{}",
+                        system_msg.content.as_text(),
+                        reminder
+                    ));
+                    debug!("已注入 Mission 系统提醒: session={}", sid);
+                }
             }
         }
 
@@ -8982,6 +9064,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     }
                 }
 
+                // G7: 发布工具开始事件到 Event Bus（借鉴 jcode bus）
+                {
+                    let sid = self.session_id.as_deref().unwrap_or("__default__");
+                    crate::event_bus::publish_tool_started(sid, &call_id, &tool_name);
+                }
+
                 // 拦截 task 工具调用，委托给 SubagentManager
                 let result = if tool_name == "task" {
                     self.execute_task_tool(&args).await
@@ -9034,6 +9122,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 duration_ms: exec_result.duration_ms,
                             })
                             .await;
+
+                        // G7: 发布工具完成事件到 Event Bus（借鉴 jcode bus）
+                        {
+                            let sid = self.session_id.as_deref().unwrap_or("__default__");
+                            crate::event_bus::publish_tool_completed(
+                                sid,
+                                &call_id,
+                                &tool_name,
+                                exec_result.success,
+                                exec_result.duration_ms,
+                            );
+                        }
 
                         // 记录失败方案（仅不可恢复错误才记录，避免策略误导）
                         if !exec_result.success {
@@ -9145,6 +9245,28 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                         // PostToolUse hook
                         self.run_post_tool_use(&tool_name, &args, &result_content).await;
+
+                        // G9: File Activity 追踪（借鉴 jcode file_touch_service）
+                        // 记录工具对文件的读写活动，用于会话级文件访问历史和热度统计
+                        self.record_file_activity(&tool_name, &args, exec_result.success, &result_content);
+
+                        // G14: 软中断注入（借鉴 jcode soft_interrupt）
+                        // 在工具执行后的安全点，检查是否有用户补充信息待注入。
+                        // 如果有，格式化为系统消息加入对话历史，让模型在下一轮推理时看到。
+                        if let Some(sid) = &self.session_id {
+                            let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(sid);
+                            if !interrupts.is_empty() {
+                                if let Some(msg) = crate::soft_interrupt::format_injected_message(&interrupts) {
+                                    let has_urgent = interrupts.iter().any(|i| i.urgent);
+                                    info!(
+                                        "注入软中断: {} 条（紧急={}）",
+                                        interrupts.len(),
+                                        has_urgent
+                                    );
+                                    self.messages.push(ChatMessage::system(&msg));
+                                }
+                            }
+                        }
 
                         // E2: Mistake Limits 检查（Ok 分支，仅失败时触发）
                         if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
@@ -11023,6 +11145,149 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 | "apply_patch" | "create_file" | "delete_file"
                 | "move_file" | "copy_file"
         )
+    }
+
+    /// G9: 记录文件活动到 file_activity 全局追踪器
+    ///
+    /// 借鉴 jcode `file_touch_service`：在工具执行后，根据工具名和参数
+    /// 推断文件操作类型（Read/Write/Edit/Delete/Rename/Move），记录到
+    /// 进程级注册表，用于：
+    /// - 会话级文件访问历史（哪些文件被读/写/创建/删除）
+    /// - 文件热度统计（最常访问的文件）
+    /// - 上下文提示（最近修改的文件优先纳入上下文）
+    ///
+    /// 仅记录文件相关工具，非文件工具（如 run_command/web_fetch）跳过。
+    fn record_file_activity(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        success: bool,
+        result_content: &str,
+    ) {
+        use crate::file_activity::{self, FileActivityKind};
+
+        // 映射工具名到文件操作类型
+        let kind = match tool_name {
+            "read_file" | "grep" | "glob" | "ls" | "list_files" | "search_files"
+            | "search_content" => FileActivityKind::Read,
+            "write_file" | "create_file" => FileActivityKind::Write,
+            "edit_file" | "multi_edit" | "hash_edit" | "hashline_edit" | "apply_patch"
+            | "patch" | "insert_at_line" | "replace_lines" | "syntax_aware_edit" => {
+                FileActivityKind::Edit
+            }
+            "delete_file" | "remove_file" => FileActivityKind::Delete,
+            "rename_file" => FileActivityKind::Rename,
+            "move_file" => FileActivityKind::Move,
+            // 非文件工具：跳过
+            _ => return,
+        };
+
+        // 提取文件路径（复用 extract_affected_files 的逻辑，但这里需要原始路径）
+        let paths: Vec<String> = match tool_name {
+            // 单文件操作：file_path 或 path 参数
+            "write_file" | "create_file" | "edit_file" | "delete_file" | "remove_file"
+            | "read_file" => args
+                .get("file_path")
+                .or_else(|| args.get("path"))
+                .and_then(|v| v.as_str())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            // 移动/复制/重命名：source + destination
+            "rename_file" | "move_file" | "copy_file" => {
+                let mut files = Vec::new();
+                if let Some(src) = args
+                    .get("source")
+                    .or_else(|| args.get("from"))
+                    .and_then(|v| v.as_str())
+                {
+                    files.push(src.to_string());
+                }
+                if let Some(dst) = args
+                    .get("destination")
+                    .or_else(|| args.get("to"))
+                    .and_then(|v| v.as_str())
+                {
+                    files.push(dst.to_string());
+                }
+                files
+            }
+            // hash_edit / hashline_edit：edits[].file_path
+            "hash_edit" | "hashline_edit" => args
+                .get("edits")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|op| {
+                            op.get("file_path").and_then(|v| v.as_str()).map(String::from)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            // apply_patch / patch：operations[].file_path
+            "apply_patch" | "patch" => args
+                .get("operations")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|op| {
+                            op.get("file_path").and_then(|v| v.as_str()).map(String::from)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            // 行级编辑：file 参数
+            "insert_at_line" | "replace_lines" | "multi_edit" | "syntax_aware_edit" => args
+                .get("file")
+                .or_else(|| args.get("file_path"))
+                .and_then(|v| v.as_str())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            // grep/glob/search 等无具体文件路径，跳过
+            _ => return,
+        };
+
+        if paths.is_empty() {
+            return;
+        }
+
+        // 估算字节数（从结果内容长度，仅对读操作有意义）
+        let bytes = if kind == FileActivityKind::Read {
+            result_content.len() as u64
+        } else {
+            // 写操作：从 args.content 或 args.new_content 估算
+            args.get("content")
+                .or_else(|| args.get("new_content"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.len() as u64)
+                .unwrap_or(0)
+        };
+
+        let session_id = self
+            .session_id
+            .as_deref()
+            .unwrap_or("__default__");
+
+        for path in paths {
+            let normalized = file_activity::normalize_path(&path);
+            if success {
+                file_activity::touch_with_bytes(
+                    session_id,
+                    &normalized,
+                    kind,
+                    tool_name,
+                    bytes,
+                );
+            } else {
+                let err = result_content.lines().next().unwrap_or("unknown error");
+                file_activity::touch_failed(
+                    session_id,
+                    &normalized,
+                    kind,
+                    tool_name,
+                    err,
+                );
+            }
+        }
     }
 
     /// 自动提交 Git 变更（借鉴 Aider 的自动提交机制）

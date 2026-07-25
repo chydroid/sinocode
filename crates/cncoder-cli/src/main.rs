@@ -4783,6 +4783,10 @@ async fn main_inner() -> anyhow::Result<()> {
     // ── 解析命令行参数 ──
     let cli = pre_cli?;
 
+    // ── 运行时前置初始化（G17 权限加固 + G18 启动打点 + G20 配置重载回调） ──
+    // 借鉴 jcode 启动流程：在日志系统就绪后、业务逻辑前执行一键加固和打点
+    cncoder_core::init_runtime_prerequisites("cli");
+
     // ── 加载配置（供子命令和主流程使用） ──
     let config = CnCoderConfig::load();
 

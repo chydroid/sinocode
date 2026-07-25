@@ -15,12 +15,12 @@
 // - session_search：跨所有会话语义检索，返回最相关的片段
 // =============================================================================
 
-use cncoder_models::embedding::{cosine_similarity, embed, EmbeddingEntry, EmbeddingIndex};
-use chrono::{DateTime, Utc};
+use cncoder_models::embedding::{embed, EmbeddingEntry, EmbeddingIndex};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use tracing::{debug, info};
+use tracing::debug;
 
 /// 检索结果条目
 #[derive(Debug, Clone, Serialize, Deserialize)]

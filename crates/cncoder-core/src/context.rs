@@ -18,6 +18,9 @@
 //   9. 用户消息          - 用户实际输入
 // =============================================================================
 
+use crate::compaction_event::{
+    record_global as record_compaction_event_global, CompactionEvent, CompactionTrigger,
+};
 use crate::error::CoreResult;
 use crate::token_counter::TokenCounter;
 use cncoder_models::provider::ModelProvider;
@@ -1610,6 +1613,12 @@ pub struct ContextManager {
 
     /// 触发 session 层摘要合并的 turn 摘要数量阈值
     session_summary_threshold: usize,
+
+    /// 当前会话 ID（可选，用于压缩事件追踪）
+    ///
+    /// 由 AgentLoop 在设置 session_id 时同步设置。
+    /// 未设置时压缩事件归到 "__default__" bucket。
+    pub session_id: Option<String>,
 }
 
 /// 压缩结果
@@ -1655,6 +1664,7 @@ impl ContextManager {
             summary_hierarchy: Vec::new(),
             session_summary: None,
             session_summary_threshold: 3,
+            session_id: None,
         }
     }
 
@@ -1672,7 +1682,13 @@ impl ContextManager {
             summary_hierarchy: Vec::new(),
             session_summary: None,
             session_summary_threshold: 3,
+            session_id: None,
         }
+    }
+
+    /// 设置会话 ID（用于压缩事件追踪）
+    pub fn set_session_id(&mut self, session_id: impl Into<String>) {
+        self.session_id = Some(session_id.into());
     }
 
     /// 获取 Prompt 构建器的可变引用
@@ -1825,10 +1841,26 @@ impl ContextManager {
         }
 
         // 将当前 turn 摘要作为系统消息插入
-        result.push(ChatMessage::system(summary));
+        result.push(ChatMessage::system(summary.clone()));
 
         // 追加最近的消息
         result.extend(recent.iter().cloned());
+
+        // 记录结构化压缩事件（借鉴 jcode CompactionEvent）
+        let event = CompactionEvent {
+            trigger: CompactionTrigger::Auto,
+            pre_tokens: None,
+            post_tokens: None,
+            tokens_saved: None,
+            duration_ms: None,
+            messages_dropped: Some(0),
+            messages_compacted: Some(to_compress.len()),
+            summary_chars: Some(summary.chars().count()),
+            active_messages: Some(result.len()),
+            timestamp: chrono::Utc::now(),
+        };
+        let sid = self.session_id.clone().unwrap_or_default();
+        record_compaction_event_global(&sid, event);
 
         result
     }
@@ -2076,8 +2108,8 @@ impl ContextManager {
         }
 
         // 第 2 层：历史消息裁剪（当估算 Token 超过上下文窗口 80% 时触发）
-        let estimated_tokens = Self::estimate_messages_tokens(messages);
-        if estimated_tokens > budget.total_capacity * 80 / 100 {
+        let estimated_tokens_before = Self::estimate_messages_tokens(messages);
+        if estimated_tokens_before > budget.total_capacity * 80 / 100 {
             result.snip_compacted = Self::snip_compact_if_needed(
                 messages,
                 budget.max_messages,
@@ -2121,6 +2153,35 @@ impl ContextManager {
                 .join("\n");
             Self::verify_compaction_quality(&original_messages, &mut summary);
             result.summary = Some(summary);
+        }
+
+        // 记录结构化压缩事件（仅在发生实际压缩时）
+        if result.tool_result_truncated > 0
+            || result.snip_compacted
+            || result.microcompact_saved > 0
+            || result.llm_compacted
+        {
+            let trigger = if result.llm_compacted {
+                CompactionTrigger::Forced
+            } else {
+                CompactionTrigger::Auto
+            };
+            let event = CompactionEvent {
+                trigger,
+                pre_tokens: Some(estimated_tokens_before as u64),
+                post_tokens: Some(estimated_tokens_after as u64),
+                tokens_saved: Some(
+                    estimated_tokens_before.saturating_sub(estimated_tokens_after) as u64,
+                ),
+                duration_ms: None,
+                messages_dropped: None,
+                messages_compacted: None,
+                summary_chars: result.summary.as_ref().map(|s| s.chars().count()),
+                active_messages: Some(messages.len()),
+                timestamp: chrono::Utc::now(),
+            };
+            let sid = self.session_id.clone().unwrap_or_default();
+            record_compaction_event_global(&sid, event);
         }
 
         result

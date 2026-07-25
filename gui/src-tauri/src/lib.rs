@@ -7418,6 +7418,23 @@ pub fn run() {
         tracing::info!("日志系统已初始化，当前日志文件: {:?}", log_path);
     }
 
+    // ── 运行时前置初始化（G17 权限加固 + G18 启动打点 + G20 配置重载回调） ──
+    // 借鉴 jcode 启动流程：在日志系统就绪后、业务逻辑前执行一键加固和打点
+    cncoder_core::init_runtime_prerequisites("gui");
+
+    // ── 启动后台会话备份清理任务（G19） ──
+    // 每小时清理一次 ~/.cncoder/sessions/ 下的过期 .bak 备份
+    {
+        let sessions_dir = dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(".cncoder")
+            .join("sessions");
+        if sessions_dir.exists() {
+            cncoder_core::spawn_session_backup_pruning_task(sessions_dir, 1);
+            tracing::debug!("会话备份清理任务已启动（每小时一次）");
+        }
+    }
+
     // 在阻塞上下文中初始化 AppState
     //
     // Bug Critical 修复：原先 `AppState::new()` 失败时调用 `std::process::exit(1)`
