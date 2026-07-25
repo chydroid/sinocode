@@ -3488,6 +3488,34 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 设置流式
             request = request.with_stream(true);
 
+            // 借鉴 jcode `rate_limiter`：推理前令牌桶限流，防止突发请求触发 429
+            // 按 model_name 维度限流（不同 provider 的 model name 通常不同）
+            let provider_key = self.model_name().to_string();
+            let rate_decision = crate::rate_limiter::acquire(&provider_key, None);
+            if !rate_decision.allowed {
+                // 限流拒绝（需要等待时间超过最大等待），快速失败
+                warn!(
+                    "推理请求被限流（{}），需等待 {} 秒，超过最大等待时间，快速失败",
+                    provider_key,
+                    rate_decision.wait_duration.as_secs()
+                );
+                final_message = format!(
+                    "请求过于频繁，已被限流。请稍后重试（建议等待 {} 秒）",
+                    rate_decision.wait_duration.as_secs()
+                );
+                success = false;
+                break;
+            }
+            if !rate_decision.wait_duration.is_zero() {
+                // 令牌不足但可等待，sleep 后继续
+                debug!(
+                    "推理请求限流等待 {} ms（{}）",
+                    rate_decision.wait_duration.as_millis(),
+                    provider_key
+                );
+                tokio::time::sleep(rate_decision.wait_duration).await;
+            }
+
             // 执行推理（带超时保护）
             let inference_timeout = std::time::Duration::from_secs(self.config.inference_timeout_secs);
             let infer_result = tokio::time::timeout(
@@ -3701,6 +3729,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     continue;
                 }
 
+                // 借鉴 jcode `tool_cooldown`：工具粒度冷却检查
+                // 连续失败的工具会被短期禁用，避免反复触发同一错误
+                if crate::tool_cooldown::is_cooling_down(tool_name) {
+                    let remaining = crate::tool_cooldown::cooldown_remaining_secs(tool_name);
+                    let reason = format!(
+                        "工具 '{}' 因连续失败正处于冷却中（剩余 {} 秒），请稍后重试或换用其他工具",
+                        tool_name, remaining
+                    );
+                    warn!("{}", reason);
+                    self.messages.push(ChatMessage::tool_result(&tc.id, &reason));
+                    continue;
+                }
+
                 // 执行工具
                 let result = self.executor.execute(tool_name, &args).await;
                 match result {
@@ -3708,10 +3749,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         let raw_content = if exec_result.success {
                             // E2: 工具成功，归零连续失败计数
                             self.state.consecutive_tool_failures = 0;
+                            // 借鉴 jcode `tool_cooldown`：成功后重置冷却状态
+                            crate::tool_cooldown::record_success(tool_name);
                             exec_result.content.unwrap_or_default()
                         } else {
                             // E2: 工具执行失败（返回了结果但 success=false）
                             self.state.consecutive_tool_failures += 1;
+                            // 借鉴 jcode `tool_cooldown`：记录失败，连续失败达阈值后进入冷却
+                            let cooldown_snap =
+                                crate::tool_cooldown::record_failure(tool_name, None, None);
+                            if cooldown_snap.is_cooling_down {
+                                warn!(
+                                    "工具 '{}' 进入冷却（第 {} 次，剩余 {} 秒）",
+                                    tool_name,
+                                    cooldown_snap.cooldown_count,
+                                    cooldown_snap.cooldown_remaining_secs
+                                );
+                            }
                             format!(
                                 "工具执行失败: {}",
                                 exec_result.error.as_deref().unwrap_or("未知错误")
@@ -3776,6 +3830,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                         // E2: 工具执行错误（异常），递增连续失败计数
                         self.state.consecutive_tool_failures += 1;
+
+                        // 借鉴 jcode `tool_cooldown`：记录异常失败
+                        let cooldown_snap =
+                            crate::tool_cooldown::record_failure(tool_name, None, None);
+                        if cooldown_snap.is_cooling_down {
+                            warn!(
+                                "工具 '{}' 进入冷却（第 {} 次，剩余 {} 秒）",
+                                tool_name,
+                                cooldown_snap.cooldown_count,
+                                cooldown_snap.cooldown_remaining_secs
+                            );
+                        }
 
                         // 触发 PostToolUseFailure hooks（自愈逻辑）
                         self.run_post_tool_use_failure(tool_name, &args, &err_content).await;
@@ -7145,6 +7211,54 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 根据 finish_reason 和内容判断下一步行为，避免 think-only/empty
         // 响应被误判为最终回复导致任务过早终止。
         let classification = self.classify_assistant_step(&tool_calls, &content, &finish_reason);
+
+        // 借鉴 jcode `decision_journal`：持久化步骤分类决策，支持事后回溯
+        if let Some(sid) = &self.session_id {
+            let (dtype, trigger, description) = match &classification {
+                StepClassification::Final => (
+                    crate::decision_journal::DecisionType::Final,
+                    format!("finish_reason={:?}", finish_reason),
+                    "模型返回最终回复".to_string(),
+                ),
+                StepClassification::Continue => (
+                    crate::decision_journal::DecisionType::Continue,
+                    format!("tool_calls={}", tool_calls.len()),
+                    format!("继续执行 {} 个工具调用", tool_calls.len()),
+                ),
+                StepClassification::TextToolCall => (
+                    crate::decision_journal::DecisionType::TextToolCall,
+                    "text_contains_tool_call".to_string(),
+                    "模型用文字描述工具调用而非使用 API".to_string(),
+                ),
+                StepClassification::ThinkOnly => (
+                    crate::decision_journal::DecisionType::ThinkOnly,
+                    "content_is_thinking_only".to_string(),
+                    "模型仅返回思考内容".to_string(),
+                ),
+                StepClassification::Invalid => (
+                    crate::decision_journal::DecisionType::Invalid,
+                    "empty_response".to_string(),
+                    "模型返回空响应".to_string(),
+                ),
+                StepClassification::Filtered => (
+                    crate::decision_journal::DecisionType::Filtered,
+                    "finish_reason=content_filter".to_string(),
+                    "模型输出被内容过滤".to_string(),
+                ),
+                StepClassification::Failed(reason) => (
+                    crate::decision_journal::DecisionType::Failed,
+                    "finish_reason=error".to_string(),
+                    format!("模型返回错误: {}", reason),
+                ),
+            };
+            crate::decision_journal::record(
+                sid,
+                dtype,
+                trigger,
+                description,
+                self.state.iteration,
+            );
+        }
 
         // 只在自主循环模式下做 auto-continuation（单轮对话直接返回）
         if self.config.max_iterations > 1 {

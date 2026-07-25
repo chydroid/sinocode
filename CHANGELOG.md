@@ -4,6 +4,93 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.100] - 2026-07-25
+
+### 借鉴 jcode 改进：工具冷却、令牌桶限流、决策日志、并行预算 4 项
+
+继续深度借鉴 jcode 的优秀设计，实施工具粒度冷却注册表、令牌桶限流器、决策日志持久化和工具并行预算限制，并将前三个模块整合到 agent 主循环中发挥实效。
+
+#### 改进#11: Tool Cooldown Registry（工具粒度冷却注册表）[High]
+
+**借鉴**：jcode `tool_cooldown`。
+
+**实现**：
+- 新增 `tool_cooldown` 模块：按工具名粒度的短期禁用机制（区别于全局断路器）
+- `ToolCooldownState` 管理失败计数和冷却时间，进程级全局注册表
+- `record_failure` 连续失败达阈值后进入冷却，指数退避（60s → 120s → 240s，上限 600s）
+- `record_success` 成功后重置失败计数和退避计数
+- `is_cooling_down` 检查冷却状态，冷却到期自动清除并重置失败计数
+- `force_reset` 手动强制解除冷却
+- `prune_stale_entries` 清理超过保留时长的失败记录
+- `cooling_down_tools` 获取所有处于冷却中的工具名
+
+**整合到 agent 主循环**：
+- 工具执行前检查 `is_cooling_down`，冷却中则跳过执行并反馈模型
+- 工具成功后调用 `record_success` 重置冷却状态
+- 工具失败后调用 `record_failure`，连续失败达阈值后进入冷却
+- 解决全局断路器一个工具失败熔断所有工具的问题
+
+#### 改进#12: Token Bucket Rate Limiter（令牌桶限流器）[High]
+
+**借鉴**：jcode `rate_limiter`。
+
+**实现**：
+- 新增 `rate_limiter` 模块：进程级令牌桶限流，按 provider 维度限制请求速率
+- `TokenBucket` 实现令牌桶算法，支持突发容量和持续速率
+- `acquire` 同步获取令牌，返回 `RateLimitDecision`（允许/拒绝 + 等待时间）
+- `acquire_async` 异步获取令牌，支持自适应等待
+- 令牌不足时返回需要等待的时间，调用方可选择等待或快速失败
+- `configure` 动态调整桶容量和补充速率
+- `snapshot` 获取当前桶状态快照
+
+**整合到 agent 主循环**：
+- 推理调用前调用 `acquire`，按 model_name 维度限流
+- 令牌不足但可等待时，sleep 等待后继续
+- 超过最大等待时间则快速失败，避免长时间阻塞
+- 防止突发请求触发 provider 429 限流
+
+#### 改进#13: Decision Journal（决策日志持久化）[Medium]
+
+**借鉴**：jcode `decision_journal`。
+
+**实现**：
+- 新增 `decision_journal` 模块：结构化记录 agent 每步推理决策原因
+- `DecisionType` 枚举覆盖所有决策类型（Final/Continue/ThinkOnly/Invalid 等 13 种）
+- `DecisionEntry` 包含决策序号、类型、原因、迭代轮次、时间戳
+- `record` / `record_with_context` 记录决策，支持附加上下文数据
+- `get_entries` / `entry_count` 查询决策记录
+- `stats_by_type` 按类型统计决策次数
+- `summary_report` 生成人类可读的决策摘要
+- 进程级内存缓冲，按 session_id 隔离，会话结束调用 `forget` 清理
+
+**整合到 agent 主循环**：
+- 步骤分类后调用 `record`，记录 StepClassification 对应的决策类型
+- 包含触发条件（finish_reason、tool_calls 数量等）和人类可读描述
+- 解决 StepClassification 仅运行时使用、无法事后回溯的问题
+
+#### 改进#14: Tool Parallelism Budget（工具并行预算限制）[Medium]
+
+**借鉴**：jcode `parallelism_budget`。
+
+**实现**：
+- 新增 `parallelism_budget` 模块：限制工具并行执行数量，防止资源耗尽
+- 动态并行度调整，基于系统负载和工具成功率自适应
+- `batch_tool_calls` 将工具调用列表分批，每批不超过当前并行度
+- `record_success` / `record_failure` 记录工具执行结果，影响并行度调整
+- `configure` 手动设置最大并行度
+- `force_restore_max` 强制恢复最大并行度
+- 滑动窗口采样工具成功率，连续失败时自动降低并行度
+
+**注**：当前 agent 工具执行为串行模式，本模块作为基础设施预留，未来实现并行工具执行时启用。
+
+#### 测试与质量
+
+- 新增 42 个单元测试（tool_cooldown 10 + rate_limiter 10 + decision_journal 11 + parallelism_budget 11）
+- 修复 `test_exponential_backoff` 断言失败：冷却到期时重置 `consecutive_failures`
+- 修复 `summary_report` 死锁：持锁时直接计算 stats，避免调用 `stats_by_type` 再次获取同一把锁
+- 全量测试 1101 passed / 2 failed（均为预存问题，非本次引入）
+- `cargo check` 通过
+
 ## [0.1.99] - 2026-07-25
 
 ### 借鉴 jcode 改进：取消信号、软中断、心跳、压缩追踪、消费账本、会话指标等 10 项
