@@ -370,12 +370,22 @@ pub fn format_search_results(results: &[SearchResult]) -> String {
 /// 生成会话摘要（用于索引）
 ///
 /// 提取消息的关键内容，截断到合理长度。
+///
+/// R8-BUG-008 修复：原实现长度判断用字节（`text.len()`）但截断用字符
+/// （`text.chars().take(max_len)`），对多字节 UTF-8 文本（如中文）语义不一致：
+/// 一个 50 字符的中文文本约 150 字节，`len() <= 100` 为 false 触发截断，
+/// 但 `chars().take(100)` 取 100 个字符（300 字节），结果比原文还长。
+/// 修复：统一为字节语义——按字节截断，但保证不切断 UTF-8 字符边界。
 pub fn summarize_for_index(text: &str, max_len: usize) -> String {
     if text.len() <= max_len {
         return text.to_string();
     }
-    // 截取前 max_len 字符
-    let truncated: String = text.chars().take(max_len).collect();
+    // 按字节截断，回退到最近的字符边界避免切断 UTF-8 字符
+    let mut end = max_len;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = text.get(..end).unwrap_or(text);
     format!("{}...", truncated)
 }
 

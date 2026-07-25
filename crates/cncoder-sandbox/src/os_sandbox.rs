@@ -282,8 +282,12 @@ async fn execute_with_bubblewrap(
     debug!("bwrap 参数: {:?}", bwrap_args);
 
     // 壁钟超时（区别于 CPU 时间限制）
+    // R8-BUG-004 修复：Linux bwrap 实现仅使用 cpu_time_limit_secs，忽略了
+    // wall_clock_timeout_secs 字段，导致 sleep/IO 密集命令被过早终止。
+    // 应用与 Windows 一致的逻辑：优先 wall_clock_timeout_secs，回退 cpu_time_limit_secs。
     let timeout_duration = config
-        .cpu_time_limit_secs
+        .wall_clock_timeout_secs
+        .or(config.cpu_time_limit_secs)
         .map(|s| std::time::Duration::from_secs(s as u64))
         .unwrap_or(std::time::Duration::from_secs(120));
 
@@ -343,8 +347,10 @@ async fn execute_with_seatbelt(
     debug!("Seatbelt 策略文件: {:?}", policy_file);
 
     // 壁钟超时
+    // R8-BUG-004 修复：macOS seatbelt 实现与 Linux 同步，优先使用 wall_clock_timeout_secs
     let timeout_duration = config
-        .cpu_time_limit_secs
+        .wall_clock_timeout_secs
+        .or(config.cpu_time_limit_secs)
         .map(|s| std::time::Duration::from_secs(s as u64))
         .unwrap_or(std::time::Duration::from_secs(120));
 

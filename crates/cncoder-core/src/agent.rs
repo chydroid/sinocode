@@ -7151,9 +7151,22 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ///
     /// 模型有时会返回大小写或分隔符不同的工具名（如 `WriteFile` vs `write_file`，
     /// `list-files` vs `list_files`）。此方法尝试匹配已注册的工具名。
-    /// 三级匹配：精确 → 大小写不敏感 → canonical（忽略分隔符和大小写）
+    ///
+    /// JC-IDEA-005 借鉴 jcode `resolve_tool_name`：先做别名映射（处理 `functions.`
+    /// 前缀、Claude Code 别名、Anthropic OAuth PascalCase 名），再做三级模糊匹配。
+    ///
+    /// 四级匹配：别名映射 → 精确 → 大小写不敏感 → canonical（忽略分隔符和大小写）
     fn resolve_tool_name(&self, requested: &str) -> String {
         let registered: Vec<String> = self.executor.registry().names();
+
+        // 0. JC-IDEA-005：别名映射（functions. 前缀剥离 + Claude Code/OAuth 别名）
+        let resolved = cncoder_tools::types::resolve_tool_name(requested);
+        if resolved != requested {
+            if registered.iter().any(|n| n == resolved) {
+                debug!("工具名规范化: {} → {}（别名映射）", requested, resolved);
+                return resolved.to_string();
+            }
+        }
 
         // 1. 精确匹配
         if registered.iter().any(|n| n == requested) {

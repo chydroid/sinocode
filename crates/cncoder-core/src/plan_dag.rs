@@ -318,23 +318,40 @@ impl PlanGraph {
         false
     }
 
-    /// 阻塞依赖给定节点的所有 Pending 节点
+    /// 阻塞依赖给定节点的所有 Pending 节点（递归处理传递依赖）
+    ///
+    /// R8-BUG-011 修复：原实现仅阻塞**直接**依赖失败节点的 Pending 节点，不递归
+    /// 处理传递依赖。例如 DAG A→B→C：A 失败时 B 被阻塞，但 C 仍为 Pending，
+    /// 导致 `is_all_completed()` 永远返回 false，用户无法知道 C 已被隐式阻塞。
+    /// 修复：递归阻塞所有传递依赖的 Pending 节点。
     fn block_dependents(&mut self, failed_node_id: &str) {
-        let mut to_block: Vec<String> = Vec::new();
-        for (id, node) in &self.nodes {
-            if node.status == NodeStatus::Pending
-                && node.dependencies.contains(&failed_node_id.to_string())
-            {
-                to_block.push(id.clone());
+        // 工作队列：待检查的直接依赖节点
+        let mut queue: Vec<String> = vec![failed_node_id.to_string()];
+        let mut blocked_count = 0usize;
+
+        while let Some(current) = queue.pop() {
+            let mut to_block: Vec<String> = Vec::new();
+            for (id, node) in &self.nodes {
+                if node.status == NodeStatus::Pending
+                    && node.dependencies.contains(&current)
+                {
+                    to_block.push(id.clone());
+                }
+            }
+            for id in to_block {
+                if let Some(node) = self.nodes.get_mut(&id) {
+                    node.status = NodeStatus::Blocked;
+                    blocked_count += 1;
+                    debug!("节点 {} 因依赖 {} 失败被阻塞", id, current);
+                    // 将新阻塞的节点加入队列，继续处理其传递依赖
+                    queue.push(id);
+                }
             }
         }
-        for id in to_block {
-            if let Some(node) = self.nodes.get_mut(&id) {
-                node.status = NodeStatus::Blocked;
-                debug!("节点 {} 因依赖 {} 失败被阻塞", id, failed_node_id);
-            }
+
+        if blocked_count > 0 {
+            self.version += 1;
         }
-        self.version += 1;
     }
 
     /// 更新 Pending 节点为 Ready（如果所有依赖完成）
@@ -684,6 +701,69 @@ mod tests {
 
         // n2 应被阻塞
         assert_eq!(graph.nodes.get("n2").unwrap().status, NodeStatus::Blocked);
+    }
+
+    /// R8-BUG-011 回归测试：验证传递依赖的递归阻塞。
+    ///
+    /// 修复前：A→B→C 链中 A 失败仅阻塞 B，C 仍为 Pending，
+    /// 导致 `is_all_completed()` 永远返回 false。
+    /// 修复后：递归阻塞所有传递依赖，C 也被标记为 Blocked。
+    #[test]
+    fn test_mark_failed_blocks_transitive_dependents() {
+        let mut graph = PlanGraph::new();
+        // 构建链式 DAG: n1 -> n2 -> n3
+        graph.add_node(make_node("n1", NodeAction::Explore));
+        graph.add_node(make_node("n2", NodeAction::Implement).depends_on("n1"));
+        graph.add_node(make_node("n3", NodeAction::Verify).depends_on("n2"));
+
+        graph.initialize();
+        // n1 就绪，n2/n3 为 Pending
+        assert_eq!(graph.ready_node_ids(), vec!["n1".to_string()]);
+
+        graph.mark_active("n1");
+        graph.mark_failed("n1", Some("error".to_string()));
+
+        // n2（直接依赖）应被阻塞
+        assert_eq!(
+            graph.nodes.get("n2").unwrap().status,
+            NodeStatus::Blocked,
+            "直接依赖 n2 应被阻塞"
+        );
+        // n3（传递依赖）也应被阻塞
+        assert_eq!(
+            graph.nodes.get("n3").unwrap().status,
+            NodeStatus::Blocked,
+            "传递依赖 n3 也应被阻塞"
+        );
+        // 无 Pending 节点残留
+        assert!(
+            !graph
+                .nodes
+                .values()
+                .any(|n| n.status == NodeStatus::Pending),
+            "不应有 Pending 节点残留"
+        );
+        // has_failure 应为 true
+        assert!(graph.has_failure());
+    }
+
+    /// R8-BUG-011 回归测试：菱形依赖的递归阻塞。
+    /// A → B, A → C, B → D, C → D。A 失败应阻塞 B、C、D 全部。
+    #[test]
+    fn test_mark_failed_blocks_diamond_transitive() {
+        let mut graph = PlanGraph::new();
+        graph.add_node(make_node("a", NodeAction::Explore));
+        graph.add_node(make_node("b", NodeAction::Implement).depends_on("a"));
+        graph.add_node(make_node("c", NodeAction::Implement).depends_on("a"));
+        graph.add_node(make_node("d", NodeAction::Verify).depends_on("b").depends_on("c"));
+
+        graph.initialize();
+        graph.mark_active("a");
+        graph.mark_failed("a", None);
+
+        assert_eq!(graph.nodes.get("b").unwrap().status, NodeStatus::Blocked);
+        assert_eq!(graph.nodes.get("c").unwrap().status, NodeStatus::Blocked);
+        assert_eq!(graph.nodes.get("d").unwrap().status, NodeStatus::Blocked);
     }
 
     #[test]

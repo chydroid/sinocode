@@ -59,7 +59,13 @@ impl TokenBucket {
 
     /// 尝试消耗 1 个令牌
     ///
-    /// 返回需要等待的时间（0 表示立即可用）
+    /// 返回需要等待的时间（0 表示立即可用）。
+    ///
+    /// R8-BUG-014 修复：原实现在 `tokens < 1.0` 时**不消耗令牌**，仅返回等待时间。
+    /// 这导致并发调用者都会获得 `allowed=true`，全部等待后执行，限流形同虚设。
+    /// 修复：等待路径也预借令牌（`tokens -= 1.0`，允许为负），这样后续调用者
+    /// 会看到更少的令牌，从而正确限流。拒绝路径（`acquire` 中 `wait > max_wait`）
+    /// 由调用方回补预借的令牌。
     fn try_consume(&mut self, now: Instant) -> Duration {
         self.refill(now);
 
@@ -67,8 +73,13 @@ impl TokenBucket {
             self.tokens -= 1.0;
             Duration::ZERO
         } else {
-            // 计算等待 1 个令牌所需时间
-            let needed = 1.0 - self.tokens;
+            // R8-BUG-014 修复：预借令牌（允许 tokens 为负），防止并发调用者绕过限流。
+            // 例如：tokens=0.5 时，预借后 tokens=-0.5，下一个调用者会看到 -0.5，
+            // 预借后 tokens=-1.5，等待时间递增，请求被平滑分发。
+            self.tokens -= 1.0;
+            // 预借后 tokens 可能为负，调用者需等待至 tokens 回到 0（回本）。
+            // needed = -tokens（等价于 0.0 - tokens）。
+            let needed = -self.tokens;
             // R7-BUG-006 修复：refill_rate_per_sec 为 0 或负值时除零会产生 inf，
             // Duration::from_secs_f64(inf) 会 panic。配置错误不应让进程崩溃，
             // 返回 Duration::MAX 表示"永远等不到令牌"，调用方可降级处理。
@@ -191,10 +202,11 @@ pub fn acquire(provider_key: &str, max_wait: Option<Duration>) -> RateLimitDecis
             wait.as_secs_f64(),
             max_wait.as_secs_f64()
         );
-        // R3-BUG-001 修复：删除错误的 `bucket.tokens += 1.0;` 回补逻辑。
-        // try_consume 在 tokens < 1.0 时本就不会消耗令牌（仅在 tokens >= 1.0 时 -1.0），
-        // 因此拒绝路径无需"回补"。原实现凭空增加 1 个令牌，反复拒绝后 tokens 会远超 capacity，
-        // 限流器形同虚设。正确做法是什么都不做。
+        // R8-BUG-014 修复：try_consume 现在在等待路径预借令牌（tokens -= 1.0），
+        // 拒绝时调用方不执行请求，必须回补预借的令牌，否则会导致过度限流。
+        // 注意：R3-BUG-001 当时的"删除回补"是正确的，因为那时 try_consume 不消耗令牌；
+        // 现在 R8-BUG-014 改为预借令牌，回补再次成为必要。
+        bucket.tokens += 1.0;
         RateLimitDecision {
             allowed: false,
             wait_duration: wait,
@@ -399,5 +411,75 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let result = rt.block_on(acquire_async("test_async_rejected", Some(Duration::from_millis(100))));
         assert!(result.is_err());
+    }
+
+    /// R8-BUG-014 回归测试：验证并发调用者获得递增的等待时间，限流器正确工作。
+    ///
+    /// 修复前：try_consume 在 tokens < 1.0 时不消耗令牌，多个调用者获得相同
+    /// 的 wait_duration，全部等待后执行，限流形同虚设。
+    /// 修复后：try_consume 预借令牌，后续调用者看到更少的令牌，等待时间递增。
+    #[test]
+    fn test_concurrent_callers_increasing_wait() {
+        reset("test_concurrent_wait");
+        // 容量 1，每秒 1 个令牌
+        configure("test_concurrent_wait", Some(1), Some(1.0));
+
+        // 第一次：满桶消耗，立即可用
+        let d1 = acquire("test_concurrent_wait", None);
+        assert!(d1.allowed);
+        assert!(d1.wait_duration.is_zero());
+
+        // 第二次：tokens=0，预借后 tokens=-1.0，wait ≈ 1.0s
+        let d2 = acquire("test_concurrent_wait", Some(Duration::from_secs(5)));
+        assert!(d2.allowed);
+        assert!(d2.wait_duration.as_millis() >= 900, "第二次应等待约 1s");
+
+        // 第三次：tokens=-1.0，预借后 tokens=-2.0，wait ≈ 2.0s（递增）
+        let d3 = acquire("test_concurrent_wait", Some(Duration::from_secs(5)));
+        assert!(d3.allowed);
+        assert!(
+            d3.wait_duration.as_millis() >= 1900,
+            "第三次应等待约 2s（递增），实际: {}ms",
+            d3.wait_duration.as_millis()
+        );
+
+        // 第四次：tokens=-2.0，预借后 tokens=-3.0，wait ≈ 3.0s（继续递增）
+        let d4 = acquire("test_concurrent_wait", Some(Duration::from_secs(5)));
+        assert!(d4.allowed);
+        assert!(
+            d4.wait_duration.as_millis() >= 2900,
+            "第四次应等待约 3s（递增），实际: {}ms",
+            d4.wait_duration.as_millis()
+        );
+    }
+
+    /// R8-BUG-014 回归测试：拒绝路径回补预借令牌，避免过度限流。
+    #[test]
+    fn test_reject_refunds_preborrowed_token() {
+        reset("test_reject_refund");
+        // 容量 1，每秒 0.1 个令牌（10s 补充 1 个）
+        configure("test_reject_refund", Some(1), Some(0.1));
+
+        // 消耗唯一令牌
+        acquire("test_reject_refund", None);
+
+        // 第二次：预借后 tokens=-1.0，wait ≈ 10s，超过 max_wait=1s → 拒绝并回补
+        let d2 = acquire("test_reject_refund", Some(Duration::from_secs(1)));
+        assert!(!d2.allowed);
+
+        // 回补后 tokens=0。再次拒绝应保持 tokens=0（不会因反复拒绝而变成正数）
+        let d3 = acquire("test_reject_refund", Some(Duration::from_secs(1)));
+        assert!(!d3.allowed);
+
+        // 反复拒绝不应让 tokens 超过 capacity（原 R3-BUG-001 的问题）
+        for _ in 0..10 {
+            let _ = acquire("test_reject_refund", Some(Duration::from_secs(1)));
+        }
+        let snap = snapshot("test_reject_refund").unwrap();
+        assert!(
+            snap.2 <= 1.0,
+            "反复拒绝后 tokens 不应超过 capacity，实际: {:.2}",
+            snap.2
+        );
     }
 }

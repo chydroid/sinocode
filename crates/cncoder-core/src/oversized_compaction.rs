@@ -66,6 +66,18 @@ pub fn parse_oversized_error(err_str: &str) -> Option<OversizedCompactionInfo> {
         return None;
     }
 
+    // R8-BUG-012 修复：添加合理性校验。
+    // 超限错误意味着 actual_tokens > max_tokens。若解析到 actual <= max，
+    // 说明提取了错误的数字（如 "tokens long" 回退分支匹配到了 max_tokens 的数字），
+    // 返回 None 让调用方走默认压缩路径，避免基于错误数据做激进压缩。
+    if actual_tokens <= max_tokens {
+        warn!(
+            "解析超限错误但 actual({}) <= max({})，可能提取了错误数字，跳过定向压缩",
+            actual_tokens, max_tokens
+        );
+        return None;
+    }
+
     let overflow_ratio = actual_tokens as f64 / max_tokens as f64;
     let suggested_keep_recent = compute_keep_recent(overflow_ratio);
 

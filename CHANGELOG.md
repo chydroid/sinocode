@@ -4,6 +4,61 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.107] - 2026-07-26
+
+### 第8轮深度检查：bug 修复 + jcode 对照（R8-BUG-001 ~ R8-BUG-015 共 7 项 + 2 项 jcode 借鉴）
+
+在第7轮基础上继续深度审计，修复限流绕过、超时配置失效、Instant 回绕 panic、DAG 传递依赖阻塞缺失、路径匹配误报、字符边界截断、超限解析错误决策等缺陷，并借鉴 jcode 实现工具 Intent 注入与工具名规范化能力。
+
+#### 修复 R8-BUG-014: rate_limiter.rs 令牌消耗缺陷 [High]
+
+`try_consume` 在 `tokens < 1.0` 时不消耗令牌仅返回等待时间，导致并发调用者同时看到同一 `tokens` 值绕过限流。修复：等待路径预借令牌（允许 tokens 为负），拒绝路径回补令牌，调整 `needed` 计算为 `-self.tokens`。新增 `test_concurrent_callers_increasing_wait` 与 `test_reject_refunds_preborrowed_token` 测试覆盖并发场景。
+
+#### 修复 R8-BUG-004: os_sandbox.rs Linux/macOS 超时配置失效 [High]
+
+Linux bwrap 与 macOS seatbelt 实现仅使用 `cpu_time_limit_secs` 作为壁钟超时，忽略 `wall_clock_timeout_secs` 字段，导致 sleep/IO 密集命令被过早终止。修复：应用与 Windows 一致的逻辑——`config.wall_clock_timeout_secs.or(config.cpu_time_limit_secs)`，优先壁钟超时，回退 CPU 时间限制。
+
+#### 修复 R8-BUG-015: session_metrics.rs Instant panic [Medium]
+
+`Instant - Duration` 在结果早于 Instant 纪元（系统启动时间）时会 panic。系统刚启动（uptime < 3600 秒）或短生命周期测试环境会触发。修复：`prune_samples` 与 `forget_inactive` 中改用 `now.checked_sub`，None 时跳过时间清理（仅保留数量清理）。
+
+#### 修复 R8-BUG-011: plan_dag.rs 传递依赖阻塞缺失 [Medium]
+
+原实现仅阻塞**直接**依赖失败节点的 Pending 节点，不递归处理传递依赖。例如 DAG A→B→C：A 失败时 B 被阻塞，但 C 仍为 Pending，导致 `is_all_completed()` 永远返回 false，用户无法知道 C 已被隐式阻塞。修复：`block_dependents` 改为递归广度优先搜索，使用工作队列阻塞所有传递依赖的 Pending 节点，并递增 `version` 触发版本变更。新增 `test_mark_failed_blocks_transitive_dependents` 与 `test_mark_failed_blocks_diamond_transitive` 测试。
+
+#### 修复 R8-BUG-005: permission.rs 子串匹配误报 [Medium]
+
+`path.contains(protected)` 导致含保护文件名子串的路径被误拦，如 `my-env.txt` 被 `.env` 误拦。修复：新增 `path_matches_protected` 函数，按精确度从高到低实现三种匹配策略——文件名精确匹配（`file_name()` 等于 protected）、路径组件精确匹配（components 中存在等于 protected 的 Normal 段）、路径后缀匹配（protected 含分隔符时作为路径后缀）。不再使用子串匹配。
+
+#### 修复 R8-BUG-008: session_search.rs 字节/字符语义不一致 [Low]
+
+`summarize_for_index` 长度判断用字节（`text.len()`）但截断用字符（`chars().take(max_len)`），对多字节 UTF-8 文本（如中文）语义不一致：50 字符的中文文本约 150 字节，`len() <= 100` 为 false 触发截断，但 `chars().take(100)` 取 100 个字符（300 字节），结果比原文还长。修复：统一为字节语义——按字节截断，但回退到最近的 UTF-8 字符边界避免切断字符。
+
+#### 修复 R8-BUG-012: oversized_compaction.rs 解析健壮性 [Medium]
+
+未校验 `actual_tokens > max_tokens`，超限错误意味着 `actual > max`，若解析到 `actual <= max`（如回退分支匹配到了 `max_tokens` 的数字），可能基于错误数据做激进压缩。修复：添加合理性校验，`actual_tokens <= max_tokens` 时返回 `None` 让调用方走默认压缩路径，并打印 warn 日志便于诊断。
+
+### jcode 借鉴改进：工具 Intent 注入（JC-IDEA-005）
+
+**借鉴**：jcode `ensure_intent_in_schema` 与 `TOOL_INTENT_DESCRIPTION`。
+
+新增 `ensure_intent_in_schema` 函数（cncoder-core/src/convert.rs），集中为所有工具（包括 MCP 代理工具）的参数 schema 注入 `intent` 必填字段：
+
+- **设计意图**：`intent` 是模型生成的短自然语言标签，解释本次工具调用的目的，用于 UI 紧凑展示（如显示"查找 main 函数"而非完整 grep 命令）。无需每个工具单独 wiring。
+- **处理逻辑**：仅处理 object 形状的 schema；在 `properties` 中插入 `intent` 字段（若已存在则保留原值）；在 `required` 数组中追加 `"intent"`（去重）。
+- **集成点**：`tool_to_definition` 与 `mcp_tool_to_definition` 均调用此函数，确保内置工具与 MCP 工具统一支持紧凑 UI 展示。
+- **新增 4 个单元测试**覆盖：existing required、missing required、empty schema、MCP 工具。
+
+### jcode 借鉴改进：工具名规范化（JC-IDEA-005）
+
+**借鉴**：jcode `resolve_tool_name`。
+
+新增 `resolve_tool_name` 函数（cncoder-tools/src/types.rs），将模型返回的工具名（可能含命名空间前缀、Claude Code 别名、Anthropic OAuth PascalCase 名）解析为 cncoder 注册表使用的规范内部名：
+
+- **处理顺序**：1) 剥离 `functions.` 前缀（OpenAI function-calling 命名空间，如 `functions.bash` → `bash`）；2) 别名映射（Claude Code 兼容别名 + Anthropic OAuth PascalCase 名，如 `Read` → `read_file`、`Bash` → `run_command`）。
+- **放置位置**：放在 `types` 而非 `Registry` 中，让低层 crate（如 config）能规范化工具名而不依赖完整工具子系统。
+- **Agent 集成**：`agent.rs` 的 `resolve_tool_name` 方法新增第 0 级别名映射步骤，调用 `cncoder_tools::types::resolve_tool_name` 后再走原有三级模糊匹配（精确 → 大小写不敏感 → canonical）。未识别的名称原样返回，由调用方做后续注册表匹配。
+
 ## [0.1.106] - 2026-07-26
 
 ### 第7轮深度检查：bug 修复 + jcode 对照（R7-BUG-001 ~ R7-BUG-016 共 16 项）

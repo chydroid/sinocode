@@ -79,8 +79,12 @@ fn prune_samples(metrics: &mut SessionMetrics, now: Instant) {
     }
 
     // 清理超过 1 小时的样本
-    let cutoff = now - Duration::from_secs(3600);
-    metrics.token_samples.retain(|(ts, _, _)| *ts > cutoff);
+    // R8-BUG-015 修复：`Instant - Duration` 在结果早于 Instant 纪元（通常为系统启动时间）
+    // 时会 panic。系统刚启动（uptime < 3600 秒）或短生命周期测试环境会触发。
+    // 改用 checked_sub，None 时跳过时间清理（仅保留数量清理）。
+    if let Some(cutoff) = now.checked_sub(Duration::from_secs(3600)) {
+        metrics.token_samples.retain(|(ts, _, _)| *ts > cutoff);
+    }
 }
 
 /// 记录 token 使用量（借鉴 jcode `record_token_usage`）
@@ -186,7 +190,12 @@ pub fn forget(session_id: &str) {
 pub fn forget_inactive(max_idle_secs: u64) -> usize {
     ensure_init();
     let now = Instant::now();
-    let cutoff = now - Duration::from_secs(max_idle_secs);
+    // R8-BUG-015 修复：同 prune_samples，使用 checked_sub 避免 Instant 纪元 panic。
+    // 若无法计算 cutoff（系统刚启动且 max_idle_secs 较大），跳过清理返回 0。
+    let cutoff = match now.checked_sub(Duration::from_secs(max_idle_secs)) {
+        Some(c) => c,
+        None => return 0,
+    };
 
     let mut reg = lock_registry();
     let reg = reg.as_mut().unwrap();

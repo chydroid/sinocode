@@ -766,6 +766,51 @@ fn matches_tool_name(rule: &str, tool_name: &str) -> bool {
     aliases.iter().any(|a| *a == rule || a.eq_ignore_ascii_case(rule))
 }
 
+/// 工具名规范化（借鉴 jcode `resolve_tool_name`，JC-IDEA-005）
+///
+/// 将模型返回的工具名（可能含命名空间前缀、Claude Code 别名、Anthropic OAuth
+/// PascalCase 名）解析为 cncoder 注册表使用的规范内部名。
+///
+/// **处理顺序**：
+/// 1. 剥离 `functions.` 前缀（OpenAI function-calling 命名空间，如 `functions.bash`）
+/// 2. 别名映射（Claude Code 兼容别名 + Anthropic OAuth PascalCase 名）
+///
+/// 放在 `types` 而非 `Registry` 中，让低层 crate（如 config）能规范化工具名
+/// 而不依赖完整工具子系统。
+///
+/// 未识别的名称原样返回，由调用方做后续的注册表匹配。
+pub fn resolve_tool_name(name: &str) -> &str {
+    // 1. 剥离 OpenAI function-calling 命名空间前缀（如 `functions.bash` → `bash`）
+    //    仅剥离一次，`mcp.functions.bash` 不被处理（保留 MCP 命名空间）
+    let name = name.strip_prefix("functions.").unwrap_or(name);
+
+    // 2. 别名映射：Claude Code 兼容别名 + Anthropic OAuth PascalCase 名
+    match name {
+        // 文件系统工具
+        "Read" | "read" | "file_read" => "read_file",
+        "Write" | "write" | "file_write" => "write_file",
+        "Edit" | "edit" | "file_edit" => "edit_file",
+        "Delete" | "delete" => "delete_file",
+
+        // 命令执行工具
+        "Bash" | "bash" | "shell" | "shell_exec" | "Command" | "command" => "run_command",
+
+        // 搜索工具
+        "Grep" | "grep" | "file_grep" => "search_content",
+        "Glob" | "glob" => "search_files",
+
+        // 网络工具
+        "WebFetch" | "webfetch" => "web_fetch",
+        "WebSearch" | "websearch" => "web_search",
+
+        // Git 工具（Git 是泛称，映射到最常用的 git_status）
+        "Git" | "git" => "git_status",
+
+        // 其他未识别的名称原样返回
+        other => other,
+    }
+}
+
 /// 获取工具名的所有可能别名
 fn tool_aliases(tool_name: &str) -> Vec<&str> {
     let mut aliases = vec![tool_name];

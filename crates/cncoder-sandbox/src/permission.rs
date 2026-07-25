@@ -243,6 +243,42 @@ fn normalize_path(path: &Path) -> PathBuf {
     components.iter().collect()
 }
 
+/// 检查路径是否匹配受保护文件规则（R8-BUG-005 修复）
+///
+/// 匹配策略（按精确度从高到低）：
+/// 1. **文件名精确匹配**：路径的 `file_name()` 等于 protected（如 ".env" 匹配 "/app/.env"）
+/// 2. **路径组件精确匹配**：路径的某个 component 等于 protected（如 "secrets" 匹配 "/app/secrets/db.key"）
+/// 3. **路径后缀匹配**：规范化路径以 protected 作为路径后缀结尾
+///    （如 "config/secrets.json" 匹配 "/app/config/secrets.json"）
+///
+/// 不再使用子串匹配，避免 "my-env.txt" 被 ".env" 误拦。
+fn path_matches_protected(path: &Path, protected: &str) -> bool {
+    // 策略 1：文件名精确匹配
+    if path.file_name().map(|f| f == protected).unwrap_or(false) {
+        return true;
+    }
+
+    // 策略 2：路径组件精确匹配
+    let protected_os = std::ffi::OsStr::new(protected);
+    for component in path.components() {
+        if let std::path::Component::Normal(name) = component {
+            if name == protected_os {
+                return true;
+            }
+        }
+    }
+
+    // 策略 3：路径后缀匹配（protected 含分隔符时，作为路径后缀）
+    if protected.contains('/') || protected.contains('\\') {
+        let protected_path = Path::new(protected);
+        if path.ends_with(protected_path) {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// 持久化的审批规则（跨会话生效）
 ///
 /// 用户在审批 UI 中选择"始终允许"时，规则会保存到 `~/.cncoder/approval_rules.json`，
@@ -574,8 +610,13 @@ impl PermissionManager {
         }
 
         // 1. 检查受保护文件
+        // R8-BUG-005 修复：原实现使用 `path.contains(protected)` 子串匹配，会导致严重误报：
+        //   - protected=".env" 会误拦 "my-env-config.txt"
+        //   - protected="config" 会误拦 "/path/to/configuration.ts"
+        // 修复：改用精确匹配——检查路径的文件名或路径组件是否等于 protected，
+        // 以及规范化路径是否以 protected（作为路径后缀）结尾。
         for protected in &self.config.protected_files {
-            if path.contains(protected) {
+            if path_matches_protected(path_buf, protected) {
                 return ApprovalResult::Denied {
                     reason: format!("禁止访问受保护路径: {} (匹配: {})", path, protected),
                 };
