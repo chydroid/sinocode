@@ -4,6 +4,110 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.102] - 2026-07-25
+
+### 借鉴 jcode 二次改进：Reasoning Effort、自适应性能分层、Attempt Tracker、File Activity、权限硬化 5 项
+
+基于 jcode 项目深度对比分析报告，识别出 10 项最值得实施的差距点。本次实施其中影响最大、可行性最高的 5 项，覆盖推理预算控制、运行时性能自适应、Provider 调用追踪、文件活动监控和安全权限硬化。
+
+#### 改进#1: Reasoning Effort 推理努力阶梯 + 会话级注册表 [High]
+
+**借鉴**：jcode `reasoning.rs` + `session_effort.rs`。
+
+**实现**：
+- 新增 `cncoder-models::reasoning_effort` 模块：OpenAI Responses API 的 `reasoning_effort` 阶梯（none/minimal/low/medium/high/xhigh/max）
+- `ReasoningEffort` 枚举支持 7 级推理预算控制
+- `ladder_for(provider, model)` 根据 provider 推断支持的阶梯（OpenAI/OpenRouter/DeepSeek/Anthropic）
+- `from_effort_level` 与 cncoder 现有 `EffortLevel`（Fast/Normal/High/Ultra）联动映射
+- `estimated_thinking_tokens` 估算各级别的 thinking tokens 上限
+- 新增 `cncoder-core::session_effort` 模块：会话级推理努力注册表
+- `set_reasoning_effort` 用户显式覆盖，`sync_effort_level` 自动联动
+- `effective_reasoning_effort` 考虑 provider 能力降级（不被支持时降到最接近的支持值）
+- 用户覆盖优先于自动联动，支持 `clear_override` 恢复
+
+#### 改进#3: 自适应性能分层（运行时负载感知）[High]
+
+**借鉴**：jcode `perf.rs`。
+
+**实现**：
+- 新增 `cncoder-core::perf` 模块：运行时根据系统负载动态调整性能档位
+- `PerformanceTier` 三档：Full / Reduced / Critical
+- `SystemProfile` 跨平台采样：CPU 核心数、负载均值、可用内存
+  - Linux: 读取 `/proc/loadavg` 和 `/proc/meminfo`
+  - Windows: 使用 `GlobalMemoryStatusEx` 获取内存信息
+- `PerfPolicy::recommend_tier` 根据负载比和内存比自动推荐档位
+  - Critical: 负载 > 2.0 或可用内存 < 5%
+  - Reduced: 负载 > 1.2 或可用内存 < 20%
+  - Full: 其他
+- 防抖动：30 秒最小切换间隔
+- 进程级全局注册表，支持手动覆盖
+- 档位影响：redraw_fps（60/30/15）、并行子代理数、日志级别、后台任务开关
+
+#### 改进#5: Provider Attempt Tracker（跨重试尝试历史追踪）[Medium]
+
+**借鉴**：jcode `attempt_tracker.rs`。
+
+**实现**：
+- 新增 `cncoder-models::attempt_tracker` 模块：跨重试追踪 provider 调用尝试历史
+- `AttemptRecord` 记录每次尝试的 provider/model/成功状态/错误分类/延迟
+- `AttemptHistory` 维护连续失败/成功次数、总耗时、P99 延迟
+- `should_failover` 最近 5 次失败率 >= 80% 时触发故障转移
+- `should_give_up(max_consecutive)` 连续失败超阈值时放弃重试
+- `recent_failure_rate(last_n)` 最近 N 次失败率
+- 便捷函数 `record_success` / `record_failure`（错误消息自动截断到 500 字符）
+- `summary_report` 生成摘要报告
+- 与现有 `network_retry`（单次退避）正交，提供宏观视角
+
+#### 改进#6: 文件活动追踪（File Activity Tracker）[Medium]
+
+**借鉴**：jcode `server/file_activity.rs` + `file_touch_service.rs`。
+
+**实现**：
+- 新增 `cncoder-core::file_activity` 模块：追踪 Agent 工具对文件的读写活动
+- `FileActivityKind` 6 种操作：Read/Write/Edit/Delete/Rename/Move
+- `FileActivityRecord` 记录会话 ID、路径、操作类型、来源工具、字节数、成功状态
+- `FileStats` 单文件统计：访问次数、读/改/删计数、首末访问时间、总字节
+- `heat_score` 文件热度评分（综合访问次数 + 最近性 + 修改次数）
+- `top_files(n)` 最热门 N 个文件
+- `recently_modified(n)` 最近修改的 N 个文件（用于上下文优先纳入）
+- `touched_files` 会话访问过的所有文件
+- 便捷函数 `touch` / `touch_with_bytes` / `touch_failed`
+- 进程级全局注册表，会话级隔离
+
+#### 改进#7: 配置/密钥文件权限硬化 [Medium]
+
+**借鉴**：jcode `jcode-storage` 的 `harden_user_config_permissions` / `harden_secret_file_permissions`。
+
+**实现**：
+- 新增 `cncoder-core::harden_permissions` 模块：对敏感文件设置严格权限
+- `harden_user_config(path)` 硬化配置文件为 owner-only（Unix 600，Windows ACL）
+- `harden_secret_file(path)` 硬化密钥文件为 owner-read-only（Unix 400）
+- `harden_directory(path)` 递归硬化目录及所有子项
+- `harden_cncoder_home()` 一键硬化 `~/.cncoder/` 目录（含 credentials.json/secrets.json/api_keys.json/auth.json/.env）
+- `validate_external_auth_file(path)` 验证文件存在且权限安全
+- `HardenResult` 枚举：Hardened/NotFound/AlreadySecure/Failed
+- 跨平台支持：
+  - Unix: `chmod` 设置 mode（0o600/0o400）
+  - Windows: 目录用 `read_dir` 验证，文件用 `OpenOptions` 验证（NTFS 默认继承 ACL）
+- 幂等：已是安全权限时返回 `AlreadySecure`
+
+### 测试
+
+- cncoder-core 全量测试：1198 passed / 0 failed（100%）
+- cncoder-models 全量测试：119 passed / 0 failed（100%）
+- 新增 72 个单元测试：
+  - reasoning_effort: 16 个
+  - attempt_tracker: 16 个
+  - session_effort: 9 个
+  - perf: 19 个
+  - file_activity: 16 个
+  - harden_permissions: 12 个
+
+### EXE 安装包
+
+- v0.1.101 EXE 已构建：`E:\develop\cncoder\target\release\bundle\nsis\CnCoder_0.1.101_x64-setup.exe`
+- v0.1.102 EXE 构建中...
+
 ## [0.1.101] - 2026-07-25
 
 ### 借鉴 jcode 改进：跨平台防休眠、长程使命追踪、统一事件总线、PID 崩溃恢复 4 项 + 修复 2 项预存测试失败

@@ -13,12 +13,14 @@
 //!   - 本地模型 (Ollama, LM Studio)
 //!   - 国产模型 (DeepSeek, 通义千问, 智谱GLM) - Phase 1+
 
+pub mod attempt_tracker;
 pub mod effort;
 pub mod error;
 pub mod failover;
 pub mod network_retry;
 pub mod provider;
 pub mod provider_activity;
+pub mod reasoning_effort;
 pub mod router;
 pub mod types;
 
