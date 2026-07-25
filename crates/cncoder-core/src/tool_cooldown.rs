@@ -71,7 +71,7 @@ pub struct ToolCooldownSnapshot {
 static REGISTRY: Mutex<Option<HashMap<String, ToolCooldownState>>> = Mutex::new(None);
 
 fn ensure_init() {
-    let mut reg = REGISTRY.lock().expect("ToolCooldownRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     if reg.is_none() {
         *reg = Some(HashMap::new());
     }
@@ -96,7 +96,7 @@ pub fn record_failure(
     let threshold = failure_threshold.unwrap_or(DEFAULT_FAILURE_THRESHOLD);
     let base_cooldown = cooldown_secs.unwrap_or(DEFAULT_COOLDOWN_SECS);
 
-    let mut reg = REGISTRY.lock().expect("ToolCooldownRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
 
     let state = reg
@@ -138,7 +138,7 @@ pub fn record_success(tool_name: &str) {
     ensure_init();
     let now = Instant::now();
 
-    let mut reg = REGISTRY.lock().expect("ToolCooldownRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
 
     if let Some(state) = reg.get_mut(tool_name) {
@@ -162,7 +162,7 @@ pub fn is_cooling_down(tool_name: &str) -> bool {
     ensure_init();
     let now = Instant::now();
 
-    let mut reg = REGISTRY.lock().expect("ToolCooldownRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
 
     let state = match reg.get_mut(tool_name) {
@@ -191,7 +191,7 @@ pub fn cooldown_remaining_secs(tool_name: &str) -> u64 {
     ensure_init();
     let now = Instant::now();
 
-    let reg = REGISTRY.lock().expect("ToolCooldownRegistry mutex poisoned");
+    let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_ref().unwrap();
 
     match reg.get(tool_name) {
@@ -214,7 +214,7 @@ pub fn snapshot(tool_name: &str) -> Option<ToolCooldownSnapshot> {
     ensure_init();
     let now = Instant::now();
 
-    let reg = REGISTRY.lock().expect("ToolCooldownRegistry mutex poisoned");
+    let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_ref()?;
 
     let state = reg.get(tool_name)?;
@@ -250,7 +250,7 @@ fn make_snapshot(tool_name: &str, state: &ToolCooldownState, now: Instant) -> To
 /// 强制解除工具冷却（手动恢复，借鉴 jcode `force_reset`）
 pub fn force_reset(tool_name: &str) {
     ensure_init();
-    let mut reg = REGISTRY.lock().expect("ToolCooldownRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(reg) = reg.as_mut() {
         if let Some(state) = reg.get_mut(tool_name) {
             state.cooldown_until = None;
@@ -268,7 +268,7 @@ pub fn prune_stale_entries() -> usize {
     let now = Instant::now();
     let cutoff = now - Duration::from_secs(FAILURE_HISTORY_TTL_SECS);
 
-    let mut reg = REGISTRY.lock().expect("ToolCooldownRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
 
     let before = reg.len();
@@ -289,7 +289,7 @@ pub fn cooling_down_tools() -> Vec<String> {
     ensure_init();
     let now = Instant::now();
 
-    let reg = REGISTRY.lock().expect("ToolCooldownRegistry mutex poisoned");
+    let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_ref().unwrap();
 
     reg.iter()

@@ -213,7 +213,7 @@ pub fn start(reason: impl Into<String>) -> bool {
         reason,
     };
 
-    let mut guard = GUARD.lock().expect("PowerInhibitor mutex poisoned");
+    let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
     // 如果已有旧守卫，先停止
     if let Some(old) = guard.take() {
         stop_inner(old);
@@ -226,7 +226,7 @@ pub fn start(reason: impl Into<String>) -> bool {
 ///
 /// 释放 inhibit 锁，允许系统正常休眠。
 pub fn stop() {
-    let mut guard = GUARD.lock().expect("PowerInhibitor mutex poisoned");
+    let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(inner) = guard.take() {
         stop_inner(inner);
         info!("PowerInhibitor 已停止");
@@ -266,7 +266,7 @@ fn stop_inner(inner: PowerInhibitorInner) {
 /// systemd/caffeinate 的 inhibit 锁可能过期，需定期 refresh。
 /// Windows 的 SetThreadExecutionState(ES_CONTINUOUS) 不需要 refresh。
 pub fn refresh_if_needed() {
-    let mut guard = GUARD.lock().expect("PowerInhibitor mutex poisoned");
+    let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let inner = match guard.as_mut() {
         Some(i) => i,
         None => return,
@@ -326,13 +326,13 @@ pub fn refresh_if_needed() {
 
 /// 查询当前防休眠状态
 pub fn is_active() -> bool {
-    let guard = GUARD.lock().expect("PowerInhibitor mutex poisoned");
+    let guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
     guard.is_some()
 }
 
 /// 获取当前守卫的原因（用于日志/调试）
 pub fn current_reason() -> Option<String> {
-    let guard = GUARD.lock().expect("PowerInhibitor mutex poisoned");
+    let guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
     guard.as_ref().map(|i| i.reason.clone())
 }
 

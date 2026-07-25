@@ -416,7 +416,7 @@ fn registry() -> &'static Mutex<HashMap<String, SwarmState>> {
 
 /// 创建 swarm
 pub fn create_swarm(swarm_id: &str) -> bool {
-    let mut reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if reg.contains_key(swarm_id) {
         return false;
     }
@@ -427,7 +427,7 @@ pub fn create_swarm(swarm_id: &str) -> bool {
 
 /// 添加成员
 pub fn add_member(swarm_id: &str, member: SwarmMember) -> bool {
-    let mut reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(state) = reg.get_mut(swarm_id) {
         state.add_member(member)
     } else {
@@ -437,7 +437,7 @@ pub fn add_member(swarm_id: &str, member: SwarmMember) -> bool {
 
 /// 移除成员
 pub fn remove_member(swarm_id: &str, member_id: &str) -> bool {
-    let mut reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(state) = reg.get_mut(swarm_id) {
         state.remove_member(member_id)
     } else {
@@ -447,7 +447,7 @@ pub fn remove_member(swarm_id: &str, member_id: &str) -> bool {
 
 /// 标记就绪
 pub fn mark_ready(swarm_id: &str, member_id: &str) -> bool {
-    let mut reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(state) = reg.get_mut(swarm_id) {
         state.mark_ready(member_id)
     } else {
@@ -457,7 +457,7 @@ pub fn mark_ready(swarm_id: &str, member_id: &str) -> bool {
 
 /// 分配任务
 pub fn assign_task(swarm_id: &str, member_id: &str, task: String) -> bool {
-    let mut reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(state) = reg.get_mut(swarm_id) {
         state.assign_task(member_id, task)
     } else {
@@ -467,7 +467,7 @@ pub fn assign_task(swarm_id: &str, member_id: &str, task: String) -> bool {
 
 /// 标记完成
 pub fn mark_completed(swarm_id: &str, member_id: &str, result: Option<String>) -> bool {
-    let mut reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(state) = reg.get_mut(swarm_id) {
         state.mark_completed(member_id, result)
     } else {
@@ -477,7 +477,7 @@ pub fn mark_completed(swarm_id: &str, member_id: &str, result: Option<String>) -
 
 /// 标记失败
 pub fn mark_failed(swarm_id: &str, member_id: &str, reason: Option<String>) -> bool {
-    let mut reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(state) = reg.get_mut(swarm_id) {
         state.mark_failed(member_id, reason)
     } else {
@@ -487,7 +487,7 @@ pub fn mark_failed(swarm_id: &str, member_id: &str, reason: Option<String>) -> b
 
 /// 发送消息
 pub fn send_message(swarm_id: &str, msg: ChannelMessage) -> bool {
-    let mut reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(state) = reg.get_mut(swarm_id) {
         state.send_message(msg);
         true
@@ -498,7 +498,7 @@ pub fn send_message(swarm_id: &str, msg: ChannelMessage) -> bool {
 
 /// 接收消息
 pub fn recv_messages(swarm_id: &str, member_id: &str) -> Vec<ChannelMessage> {
-    let mut reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(state) = reg.get_mut(swarm_id) {
         state.recv_messages(member_id)
     } else {
@@ -508,7 +508,7 @@ pub fn recv_messages(swarm_id: &str, member_id: &str) -> Vec<ChannelMessage> {
 
 /// 获取可分配的 Agent
 pub fn assignable_agents(swarm_id: &str) -> Vec<String> {
-    let reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.get(swarm_id)
         .map(|s| s.assignable_agents().iter().map(|m| m.member_id.clone()).collect())
         .unwrap_or_default()
@@ -516,7 +516,7 @@ pub fn assignable_agents(swarm_id: &str) -> Vec<String> {
 
 /// 获取 stale 成员
 pub fn stale_members(swarm_id: &str, timeout_secs: i64) -> Vec<String> {
-    let reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.get(swarm_id)
         .map(|s| s.stale_members(timeout_secs))
         .unwrap_or_default()
@@ -524,7 +524,7 @@ pub fn stale_members(swarm_id: &str, timeout_secs: i64) -> Vec<String> {
 
 /// 清理已完成成员
 pub fn cleanup_finished(swarm_id: &str) -> usize {
-    let mut reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.get_mut(swarm_id)
         .map(|s| s.cleanup_finished())
         .unwrap_or(0)
@@ -532,19 +532,19 @@ pub fn cleanup_finished(swarm_id: &str) -> usize {
 
 /// 移除 swarm
 pub fn remove_swarm(swarm_id: &str) {
-    let mut reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.remove(swarm_id);
 }
 
 /// 列出所有 swarm
 pub fn list_swarms() -> Vec<String> {
-    let reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.keys().cloned().collect()
 }
 
 /// 生成 swarm 摘要
 pub fn swarm_summary(swarm_id: &str) -> Option<String> {
-    let reg = registry().lock().expect("SwarmRegistry mutex poisoned");
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     let state = reg.get(swarm_id)?;
     let coordinators = state.coordinators().len();
     let agents = state.agents().len();

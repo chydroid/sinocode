@@ -3322,6 +3322,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 影响模型选择策略、验证深度、子代理并发数等。
     pub fn set_agent_effort_level(&mut self, level: AgentEffortLevel) {
         info!("Agent 努力级别已设置为: {}", level);
+        // R3 接入 session_effort：同步到会话级注册表，让 reasoning_effort 自动联动。
+        // 原实现直接修改 config 绕过了 session_effort 注册表，导致
+        // effective_reasoning_effort() 无法获取最新 EffortLevel 进行降级映射。
+        // 注意：需在 level 被 move 到 config 之前 clone。
+        if let Some(sid) = &self.session_id {
+            crate::session_effort::sync_effort_level(sid, level.clone());
+        }
         self.config.agent_effort_level = level;
     }
 
@@ -3374,10 +3381,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 然后处理队列中的下一条消息。修复 REPL "中断只停止事件显示、不停止推理" 的 bug。
             if self.cancellation_token.is_cancelled() {
                 info!("收到取消信号，终止推理循环（第 {} 轮）", i);
+                // R6-BUG-007 修复：终止路径用 try_send 避免 send().await 在通道满时阻塞，
+                // 确保取消/超限信号能快速完成终止流程（前端来不及消费也不应拖延终止）
                 let _ = self
                     .event_tx
-                    .send(AgentStreamEvent::Error("推理已被用户取消".to_string()))
-                    .await;
+                    .try_send(AgentStreamEvent::Error("推理已被用户取消".to_string()));
                 success = false;
                 final_message = "推理已被用户取消".to_string();
                 break;
@@ -3393,11 +3401,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     );
                     let _ = self
                         .event_tx
-                        .send(AgentStreamEvent::Error(format!(
+                        .try_send(AgentStreamEvent::Error(format!(
                             "费用上限已达 ${:.4}（配额 ${:.4}），推理已停止",
                             self.state.total_cost_usd, cap
-                        )))
-                        .await;
+                        )));
                     success = false;
                     break;
                 }
@@ -3411,11 +3418,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     );
                     let _ = self
                         .event_tx
-                        .send(AgentStreamEvent::Error(format!(
+                        .try_send(AgentStreamEvent::Error(format!(
                             "Token 总量已达 {}（配额 {}），推理已停止",
                             total_tokens, cap
-                        )))
-                        .await;
+                        )));
                     success = false;
                     break;
                 }
@@ -3431,11 +3437,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 );
                 let _ = self
                     .event_tx
-                    .send(AgentStreamEvent::Error(format!(
+                    .try_send(AgentStreamEvent::Error(format!(
                         "运行超时（{}s / {}s），推理已停止",
                         elapsed_secs, self.config.agent_timeout_secs
-                    )))
-                    .await;
+                    )));
                 success = false;
                 break;
             }
@@ -3454,17 +3459,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 );
                 let _ = self
                     .event_tx
-                    .send(AgentStreamEvent::Error(forced_msg))
-                    .await;
+                    .try_send(AgentStreamEvent::Error(forced_msg));
                 if let Err(e) = self.force_compact_context().await {
                     warn!("force_compact_context 失败: {}，终止循环", e);
                     let _ = self
                         .event_tx
-                        .send(AgentStreamEvent::Error(format!(
+                        .try_send(AgentStreamEvent::Error(format!(
                             "强制压缩失败，终止推理: {}",
                             e
-                        )))
-                        .await;
+                        )));
                     success = false;
                     break;
                 }
@@ -3476,11 +3479,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     );
                     let _ = self
                         .event_tx
-                        .send(AgentStreamEvent::Error(format!(
+                        .try_send(AgentStreamEvent::Error(format!(
                             "压缩后 token {} 仍超过硬上限 {}，终止推理",
                             after_tokens, total_capacity
-                        )))
-                        .await;
+                        )));
                     success = false;
                     break;
                 }
@@ -3576,8 +3578,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             self.state.total_cost_usd += cost;
 
                             // G11: 记录跨 Provider 消费账本（借鉴 jcode provider_activity）
-                            // source_key 格式: "ProviderType:model_name"，如 "OpenAI:gpt-4o"
-                            let source_key = format!("{:?}:{}", self.provider.provider_type(), model_name);
+                            // source_key 格式: "provider_type:model_name"，如 "openai:gpt-4o"
+                            // BUG-024 修复：使用 as_str() 替代 {:?}，避免 Debug 格式随枚举重命名而变化
+                            let source_key = format!("{}:{}", self.provider.provider_type().as_str(), model_name);
                             cncoder_models::provider_activity::record_spend(&source_key, cost);
                         }
                     }
@@ -6047,8 +6050,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 移除上一轮注入的系统消息（系统提示词和自主循环提醒），防止重复注入
         // 仅移除开头和结尾的系统消息，保留对话中间的持久系统消息（如记忆注入、策略提示）
-        while self.messages.first().is_some_and(|m| m.role == "system") {
-            self.messages.remove(0);
+        // PERF-BUG-002 修复：用 drain 替代 while remove(0)，避免 O(N²) 复杂度
+        let leading_sys_count = self
+            .messages
+            .iter()
+            .take_while(|m| m.role == "system")
+            .count();
+        if leading_sys_count > 0 {
+            self.messages.drain(..leading_sys_count);
         }
         while self.messages.last().is_some_and(|m| m.role == "system") {
             self.messages.pop();
@@ -6450,9 +6459,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             content.is_empty(),
                             self.last_inference_had_thinking,
                         ) {
-                            let _ = self
+                            // R5-BUG-008: Warning 通道满时降级为 warn! 日志
+                            if let Err(_) = self
                                 .event_tx
-                                .try_send(AgentStreamEvent::Warning(notice));
+                                .try_send(AgentStreamEvent::Warning(notice.clone()))
+                            {
+                                warn!("Provider guardrail notice（事件通道满，降级为日志）: {}", notice);
+                            }
                         }
                         content
                     };
@@ -6749,9 +6762,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         content.is_empty(),
                         self.last_inference_had_thinking,
                     ) {
-                        let _ = self
+                        // R5-BUG-008: Warning 通道满时降级为 warn! 日志
+                        if let Err(_) = self
                             .event_tx
-                            .try_send(AgentStreamEvent::Warning(notice));
+                            .try_send(AgentStreamEvent::Warning(notice.clone()))
+                        {
+                            warn!("Provider guardrail notice（事件通道满，降级为日志）: {}", notice);
+                        }
                     }
                     content
                 };
@@ -6801,7 +6818,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     {
                         crate::oversized_compaction::log_oversized_diagnostic(&info);
                         let diag = crate::oversized_compaction::diagnostic_message(&info);
-                        let _ = self.event_tx.try_send(AgentStreamEvent::Warning(diag));
+                        // R5-BUG-008: Warning 事件包含重要诊断信息，通道满时降级为 warn! 日志
+                        if let Err(_) = self.event_tx.try_send(AgentStreamEvent::Warning(diag.clone())) {
+                            warn!("上下文超限诊断（事件通道满，降级为日志）: {}", diag);
+                        }
                     }
 
                     warn!(
@@ -8737,8 +8757,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         .collect();
 
                     // 并发执行
-                    let concurrent_results =
-                        self.executor.execute_concurrent(&concurrent_args).await;
+                    // R3 接入 parallelism_budget：按当前预算切分批次，避免突发资源耗尽。
+                    // batch_tool_calls 内部调用 current_concurrent()（含自适应调整），
+                    // 返回的批次大小受预算限制；每批之间释放执行槽给其他任务。
+                    let batches = crate::parallelism_budget::batch_tool_calls(&concurrent_args);
+                    let mut concurrent_results: Vec<Result<ToolExecutionResult, ToolError>> = Vec::with_capacity(concurrent_args.len());
+                    for batch in batches {
+                        let mut batch_results = self.executor.execute_concurrent(&batch).await;
+                        concurrent_results.append(&mut batch_results);
+                    }
 
                     // 处理并发执行结果
                     for ((tc, (_, args)), result) in filtered_concurrent
@@ -8781,6 +8808,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     // 工具执行失败时递增连续失败计数（与串行路径 7481 行一致）
                                     self.state.consecutive_tool_failures += 1;
                                 }
+                                // R3 接入 parallelism_budget：记录工具结果用于自适应调整并行度。
+                                // 成功/失败都会更新 recent_success_rate，maybe_adapt 据此调整 current_concurrent。
+                                crate::parallelism_budget::record_tool_result(exec_result.success);
 
                                 let _ = self
                                     .event_tx
@@ -8840,6 +8870,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 // PostToolUse hook
                                 self.run_post_tool_use(&tool_name, args, &result_content).await;
 
+                                // BUG-032 修复：并发工具路径遗漏 file_activity 记录（与串行路径 9251 对称）
+                                self.record_file_activity(&tool_name, args, exec_result.success, &result_content);
+
+                                // BUG-002 修复：并发工具路径遗漏软中断注入（与串行路径 9257 对称）
+                                if let Some(sid) = &self.session_id {
+                                    let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(sid);
+                                    if !interrupts.is_empty() {
+                                        if let Some(msg) = crate::soft_interrupt::format_injected_message(&interrupts) {
+                                            info!(
+                                                "并发路径注入软中断: {} 条",
+                                                interrupts.len()
+                                            );
+                                            self.messages.push(ChatMessage::system(&msg));
+                                        }
+                                    }
+                                }
+
                                 // Bug H1 修复：并行工具路径遗漏 E2 limit 检查。
                                 // 达到阈值时注入系统消息并终止推理（与串行路径 7592 行一致）
                                 if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
@@ -8892,6 +8939,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 // Bug H1 修复：并行工具路径遗漏 E2 计数。
                                 // Err 分支同样递增连续失败计数（与串行路径 7685 行一致）
                                 self.state.consecutive_tool_failures += 1;
+
+                                // R3 接入 parallelism_budget：Err 路径也记录失败，让自适应算法感知错误率。
+                                // 注意：权限拒绝路径已 continue 跳过，不会到达这里。
+                                crate::parallelism_budget::record_tool_result(false);
 
                                 if recoverable {
                                     debug!("工具 '{}' 可恢复错误（静默反馈）: {}", tc.function.name, err_msg);
@@ -9512,7 +9563,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 此前 drain(0..cutoff) 会连开头原始系统提示词一并丢弃，
             // 只注入 progress_summary 作为新 system 消息，导致模型丢失关键系统指令
             // （如安全规则、工具使用约束、语言偏好等）。
-            let cutoff = self.messages.len().saturating_sub(20);
+            //
+            // J5-001 借鉴 jcode safe_compaction_cutoff：硬截断可能切断
+            // ToolUse ↔ ToolResult 配对关系，导致保留段开头出现悬空 ToolResult
+            // （引用的 tool_use_id 已被截断）。此处先用 safe_compaction_cutoff
+            // 调整 cutoff，尽量保留配对完整性；剩余无法修复的悬空 ToolResult
+            // 由下方 repair_unpaired_tool_calls 兜底移除。
+            let initial_cutoff = self.messages.len().saturating_sub(20);
+            let cutoff = crate::compaction_safety::safe_compaction_cutoff(
+                &self.messages,
+                initial_cutoff,
+            );
+            if cutoff != initial_cutoff {
+                warn!(
+                    "safe_compaction_cutoff: cutoff 从 {} 回退到 {} 以保留 ToolUse↔ToolResult 配对",
+                    initial_cutoff, cutoff
+                );
+            }
             if cutoff > 0 {
                 // 2.1 抽取所有 system 消息（截断区间内的）
                 let mut preserved_system_msgs: Vec<ChatMessage> = self
@@ -10346,9 +10413,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         );
 
                         // 发送 keepalive 提示事件，让前端知道连接可能不稳定
-                        let _ = self.event_tx.try_send(AgentStreamEvent::Warning(
-                            format!("流式响应空闲超时（{}秒无数据），正在重试...", idle_timeout_secs)
-                        ));
+                        // R5-BUG-008: Warning 通道满时降级为 warn! 日志
+                        let idle_warn = format!(
+                            "流式响应空闲超时（{}秒无数据），正在重试...", idle_timeout_secs
+                        );
+                        if let Err(_) = self.event_tx.try_send(AgentStreamEvent::Warning(idle_warn.clone())) {
+                            warn!("流式空闲超时（事件通道满，降级为日志）: {}", idle_warn);
+                        }
 
                         if idle_missed_count > MAX_IDLE_RETRIES {
                             // 超过最大重试次数，放弃等待
@@ -10407,11 +10478,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         if let Some(thinking_delta) = choice.delta.thinking {
                             self.last_inference_had_thinking = true;
                             // R4.3i: try_send 避免通道满时阻塞推理循环
-                            let _ = self
+                            // R5-BUG-004: 通道满时记录 debug 日志（不阻塞推理），
+                            // 便于诊断"UI 输出残缺"问题。trace 级别避免日志膨胀。
+                            if let Err(_) = self
                                 .event_tx
                                 .try_send(AgentStreamEvent::Thinking {
                                     content: thinking_delta,
-                                });
+                                })
+                            {
+                                tracing::trace!("Thinking 事件因通道满被丢弃");
+                            }
                         }
 
                         // 处理文本增量
@@ -10419,22 +10495,33 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             content.push_str(&token);
                             // 发送流式 Token 事件
                             // R4.3i: try_send 避免通道满时阻塞推理循环
-                            let _ = self
+                            // R5-BUG-004: Token 是 UI 输出的核心数据，通道满时
+                            // 记录 debug 日志（不阻塞推理），便于诊断输出残缺。
+                            if let Err(_) = self
                                 .event_tx
-                                .try_send(AgentStreamEvent::Token(token));
+                                .try_send(AgentStreamEvent::Token(token))
+                            {
+                                tracing::trace!("Token 事件因通道满被丢弃");
+                            }
 
                             // TTSR: 检查流式规则
                             if let Some(trigger) = self.stream_rules.check(&content) {
                                 let trigger_count = self.stream_rules.trigger_count(&trigger.rule_name);
                                 // R4.3i: try_send 避免通道满时阻塞推理循环
-                                let _ = self
+                                if let Err(_) = self
                                     .event_tx
                                     .try_send(AgentStreamEvent::RuleTriggered {
                                         rule_name: trigger.rule_name.clone(),
                                         matched_text: trigger.matched_text.clone(),
                                         reminder: trigger.reminder.clone(),
                                         trigger_count,
-                                    });
+                                    })
+                                {
+                                    tracing::debug!(
+                                        "RuleTriggered 事件因通道满被丢弃: rule={}",
+                                        trigger.rule_name
+                                    );
+                                }
                                 rule_trigger = Some(trigger);
                                 // 中止当前生成流
                                 break;
@@ -10477,6 +10564,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     warn!("流式响应块错误: {}", e);
                     // 网络错误或连接中断时中断流，避免残留的不完整 tool_call 被执行
                     if content.is_empty() && tool_calls_map.is_empty() {
+                        // CONC-BUG-001 修复：早返回前 abort keepalive_handle，避免泄漏
+                        // 注意：keepalive_handle 是 JoinHandle<()> 而非 Option，
+                        // 直接调用 abort() 即可（abort 是幂等的，重复调用无副作用）
+                        keepalive_handle.abort();
                         return Err(CoreError::ModelError(format!(
                             "流式响应在收到任何数据前失败: {}", e
                         )));
@@ -11607,17 +11698,30 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         let client_arc_clone = client_arc.clone();
                         let tool_name_clone = tool_name.to_string();
                         tokio::spawn(async move {
-                            let mut guard = client_arc_clone.lock().await;
-                            if !guard.health_check().await {
-                                tracing::error!(
-                                    "MCP 服务器（调用工具 '{}' 时超时）自动重启失败，需手动 reload",
-                                    tool_name_clone
-                                );
-                            } else {
-                                tracing::info!(
+                            // CONC-BUG-010 修复：health_check 内部有指数退避重试（最多 3 次，
+                            // 每次 1s/2s 延迟），最坏情况持锁 ~6 秒。期间所有其他线程对同一
+                            // MCP 客户端的调用都会阻塞等待锁。这里加 10 秒总超时，
+                            // 超时则放弃重启并标记永久不健康，避免锁被长期占用。
+                            let health_ok = tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                async {
+                                    let mut guard = client_arc_clone.lock().await;
+                                    guard.health_check().await
+                                },
+                            ).await;
+                            match health_ok {
+                                Ok(true) => tracing::info!(
                                     "MCP 服务器（调用工具 '{}' 时超时）自动重启成功",
                                     tool_name_clone
-                                );
+                                ),
+                                Ok(false) => tracing::error!(
+                                    "MCP 服务器（调用工具 '{}' 时超时）自动重启失败，需手动 reload",
+                                    tool_name_clone
+                                ),
+                                Err(_) => tracing::error!(
+                                    "MCP 服务器（调用工具 '{}' 时超时）自动重启超时（>10s），放弃重启",
+                                    tool_name_clone
+                                ),
                             }
                         });
                         continue;

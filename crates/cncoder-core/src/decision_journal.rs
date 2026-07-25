@@ -94,8 +94,15 @@ struct SessionJournal {
 /// 进程级全局注册表：session_id -> SessionJournal
 static REGISTRY: Mutex<Option<HashMap<String, SessionJournal>>> = Mutex::new(None);
 
+/// CONC-BUG-005 修复：Mutex 中毒恢复。原代码使用 `expect("poisoned")` 在任意线程
+/// panic 持锁后会导致后续所有调用级联 panic。改为 `into_inner()` 取出内部数据继续使用，
+/// 避免 panic 扩散。其他模块（checkpoint.rs、session_store_sqlite.rs）已采用此策略。
+fn lock_registry() -> std::sync::MutexGuard<'static, Option<HashMap<String, SessionJournal>>> {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn ensure_init() {
-    let mut reg = REGISTRY.lock().expect("DecisionJournal mutex poisoned");
+    let mut reg = lock_registry();
     if reg.is_none() {
         *reg = Some(HashMap::new());
     }
@@ -104,7 +111,7 @@ fn ensure_init() {
 /// 初始化会话的决策日志（在会话开始时调用）
 pub fn init_session(session_id: &str) {
     ensure_init();
-    let mut reg = REGISTRY.lock().expect("DecisionJournal mutex poisoned");
+    let mut reg = lock_registry();
     let reg = reg.as_mut().unwrap();
 
     reg.insert(
@@ -148,7 +155,7 @@ pub fn record_with_context(
     ensure_init();
     let now = Instant::now();
 
-    let mut reg = REGISTRY.lock().expect("DecisionJournal mutex poisoned");
+    let mut reg = lock_registry();
     let reg = reg.as_mut().unwrap();
 
     let journal = reg
@@ -196,7 +203,7 @@ pub fn record_with_context(
 /// 获取会话的所有决策记录（用于持久化到 session_log）
 pub fn get_entries(session_id: &str) -> Vec<DecisionEntry> {
     ensure_init();
-    let reg = REGISTRY.lock().expect("DecisionJournal mutex poisoned");
+    let reg = lock_registry();
     let reg = reg.as_ref().unwrap();
 
     match reg.get(session_id) {
@@ -208,7 +215,7 @@ pub fn get_entries(session_id: &str) -> Vec<DecisionEntry> {
 /// 获取决策记录数
 pub fn entry_count(session_id: &str) -> usize {
     ensure_init();
-    let reg = REGISTRY.lock().expect("DecisionJournal mutex poisoned");
+    let reg = lock_registry();
     let reg = reg.as_ref().unwrap();
 
     reg.get(session_id)
@@ -219,7 +226,7 @@ pub fn entry_count(session_id: &str) -> usize {
 /// 按决策类型统计
 pub fn stats_by_type(session_id: &str) -> HashMap<String, u64> {
     ensure_init();
-    let reg = REGISTRY.lock().expect("DecisionJournal mutex poisoned");
+    let reg = lock_registry();
     let reg = reg.as_ref().unwrap();
 
     let mut stats: HashMap<String, u64> = HashMap::new();
@@ -235,7 +242,7 @@ pub fn stats_by_type(session_id: &str) -> HashMap<String, u64> {
 /// 清理会话决策日志（会话结束时调用，防止内存泄漏）
 pub fn forget(session_id: &str) {
     ensure_init();
-    let mut reg = REGISTRY.lock().expect("DecisionJournal mutex poisoned");
+    let mut reg = lock_registry();
     if let Some(reg) = reg.as_mut() {
         if reg.remove(session_id).is_some() {
             debug!("DecisionJournal: 已清理会话 {}", session_id);
@@ -246,7 +253,7 @@ pub fn forget(session_id: &str) {
 /// 生成决策摘要报告（用于调试输出）
 pub fn summary_report(session_id: &str) -> String {
     ensure_init();
-    let reg = REGISTRY.lock().expect("DecisionJournal mutex poisoned");
+    let reg = lock_registry();
     let reg = reg.as_ref().unwrap();
 
     match reg.get(session_id) {

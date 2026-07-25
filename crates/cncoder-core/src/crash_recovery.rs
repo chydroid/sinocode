@@ -160,12 +160,21 @@ pub struct CrashedSessionsInfo {
 pub fn is_pid_running(pid: u32) -> bool {
     #[cfg(unix)]
     {
+        // R6-BUG-006 修复：`pid as i32` 在 pid > i32::MAX 时会产生负值，
+        // 负值 pid 在 POSIX kill() 中有特殊语义（-1 = 向调用者所在进程组发信号，
+        // -pgid = 向指定进程组发信号），可能误杀整个进程组。
+        // 校验范围，超限时保守视为存活（崩溃恢复场景下更安全，避免误判为新会话）。
+        // 实际系统 pid_max 通常远小于 i32::MAX（Linux 默认 4194304），此分支几乎不会触发。
+        if pid > i32::MAX as u32 {
+            return true;
+        }
         // SAFETY: kill(pid, 0) 是 POSIX 标准的进程存活检测方法，不会发送信号
         let result = unsafe { libc_kill(pid as i32, 0) };
         if result == 0 {
             true
         } else {
             // errno == ESRCH 表示进程不存在；其他错误（EPERM 等）保守视为存活
+            // R6-BUG-008: ESRCH=3 在所有主流 Unix（Linux/macOS/BSD）上一致，硬编码安全
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             errno != libc_esrch()
         }
@@ -286,7 +295,13 @@ pub fn find_crashed_sessions() -> Vec<CrashedSession> {
         } else {
             // 文件损坏，清理
             debug!("PID 文件损坏，删除: {:?}", path);
-            let _ = std::fs::remove_file(&path);
+            // R5-BUG-009 修复：区分"文件不存在"（可忽略）与其他错误（需告警），
+            // 避免损坏文件因删除失败（权限不足等）而残留，下次扫描重复处理。
+            if let Err(e) = std::fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!("清理损坏的 PID 文件失败 {:?}: {}", path, e);
+                }
+            }
             continue;
         };
 
@@ -311,7 +326,11 @@ pub fn find_crashed_sessions() -> Vec<CrashedSession> {
                     session_id, started
                 );
                 // 清理过期的 PID 文件
-                let _ = std::fs::remove_file(&path);
+                if let Err(e) = std::fs::remove_file(&path) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warn!("清理过期 PID 文件失败 {:?}: {}", path, e);
+                    }
+                }
                 continue;
             }
         }

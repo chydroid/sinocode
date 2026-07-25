@@ -417,6 +417,25 @@ struct SendHandle(windows::Win32::Foundation::HANDLE);
 #[cfg(target_os = "windows")]
 unsafe impl Send for SendHandle {}
 
+// R6-BUG-003 修复：原 SendHandle 缺少 Drop 实现，若 execute_with_process_limits
+// 在 CreateJobObjectW 成功后、手动 CloseHandle 前提前 return（如
+// SetInformationJobObject 失败、Command::spawn 失败）或 panic，
+// Job Object 句柄会泄漏，长期运行可能耗尽内核句柄表。
+// 实现 Drop 自动关闭句柄，保证所有退出路径都释放资源。
+#[cfg(target_os = "windows")]
+impl Drop for SendHandle {
+    fn drop(&mut self) {
+        // SAFETY: CloseHandle 对有效句柄调用是安全的；重复关闭或关闭无效句柄
+        // 仅返回错误（此处忽略）。windows crate 保证调用安全。
+        // is_invalid 检查避免对默认零值句柄调用 CloseHandle（如构造失败时）。
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 async fn execute_with_process_limits(
     config: &OsSandboxConfig,
@@ -458,8 +477,10 @@ async fn execute_with_process_limits(
     if let Some(cpu_secs) = config.cpu_time_limit_secs {
         limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_TIME;
         // CPU 时间以 100ns 为单位
+        // BUG-032 修复：使用 saturating_mul 防止大 cpu_secs 值溢出
+        // （与上方 JobMemoryLimit 的 saturating_mul 模式保持一致）
         limits.BasicLimitInformation.PerJobUserTimeLimit =
-            (cpu_secs as i64) * 10_000_000;
+            (cpu_secs as i64).saturating_mul(10_000_000);
     }
 
     unsafe {
@@ -510,8 +531,11 @@ async fn execute_with_process_limits(
     // 保证 Future 满足 Send 约束。
     let result = tokio::time::timeout(timeout, child.wait_with_output()).await;
 
-    // 关闭 Job Object 句柄：会杀掉所有仍在 job 中的进程（KILL_ON_JOB_CLOSE）
-    let _ = unsafe { CloseHandle(job.0) };
+    // R6-BUG-003 修复：关闭 Job Object 句柄（会杀掉所有仍在 job 中的进程，
+    // KILL_ON_JOB_CLOSE）。改用显式 drop(job) 触发 Drop trait 自动 CloseHandle，
+    // 避免与 SendHandle 的 Drop 实现双重关闭。保留"先关 job 再处理 result"
+    // 的语义，确保超时路径下子进程被尽快终止。
+    drop(job);
 
     match result {
         Ok(Ok(output)) => Ok(SandboxOutput {

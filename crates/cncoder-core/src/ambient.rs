@@ -258,10 +258,16 @@ fn registry() -> &'static Mutex<HashMap<String, AmbientSession>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// CONC-BUG-007 修复：Mutex 中毒恢复。原代码 13 处 `expect("poisoned")` 在任意
+/// Ambient 任务 panic 后会导致整个 Ambient 会话管理永久不可用。
+fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<String, AmbientSession>> {
+    registry().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 启动 Ambient 会话
 pub fn start_ambient(config: AmbientConfig) -> bool {
     let session_id = config.session_id.clone();
-    let mut reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let mut reg = lock_registry();
 
     if reg.contains_key(&session_id) {
         warn!("Ambient 会话已存在: {}", session_id);
@@ -279,7 +285,7 @@ pub fn start_ambient(config: AmbientConfig) -> bool {
 
 /// 停止 Ambient 会话（用户手动终止）
 pub fn stop_ambient(session_id: &str) -> bool {
-    let mut reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let mut reg = lock_registry();
     if let Some(session) = reg.get_mut(session_id) {
         session.status = AmbientStatus::Cancelled;
         info!("停止 Ambient 会话: {}", session_id);
@@ -290,7 +296,7 @@ pub fn stop_ambient(session_id: &str) -> bool {
 
 /// 暂停 Ambient 会话
 pub fn pause_ambient(session_id: &str) -> bool {
-    let mut reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let mut reg = lock_registry();
     if let Some(session) = reg.get_mut(session_id) {
         if session.status == AmbientStatus::Running || session.status == AmbientStatus::Waiting {
             session.status = AmbientStatus::Paused;
@@ -303,7 +309,7 @@ pub fn pause_ambient(session_id: &str) -> bool {
 
 /// 恢复 Ambient 会话
 pub fn resume_ambient(session_id: &str) -> bool {
-    let mut reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let mut reg = lock_registry();
     if let Some(session) = reg.get_mut(session_id) {
         if session.status == AmbientStatus::Paused {
             session.status = AmbientStatus::Waiting;
@@ -316,13 +322,13 @@ pub fn resume_ambient(session_id: &str) -> bool {
 
 /// 获取 Ambient 会话
 pub fn get_session(session_id: &str) -> Option<AmbientSession> {
-    let reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let reg = lock_registry();
     reg.get(session_id).cloned()
 }
 
 /// 获取当前状态
 pub fn get_status(session_id: &str) -> AmbientStatus {
-    let reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let reg = lock_registry();
     reg.get(session_id)
         .map(|s| s.status)
         .unwrap_or(AmbientStatus::Cancelled)
@@ -330,7 +336,7 @@ pub fn get_status(session_id: &str) -> AmbientStatus {
 
 /// 检查是否应继续下一次循环
 pub fn should_continue(session_id: &str) -> bool {
-    let reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let reg = lock_registry();
     reg.get(session_id)
         .map(|s| s.should_continue())
         .unwrap_or(false)
@@ -344,7 +350,7 @@ pub fn record_cycle(
     errors: u32,
     cost: f64,
 ) -> bool {
-    let mut reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let mut reg = lock_registry();
     if let Some(session) = reg.get_mut(session_id) {
         session.record_cycle(summary, tool_calls, errors, cost);
 
@@ -374,7 +380,7 @@ pub fn record_cycle(
 
 /// 标记循环开始
 pub fn mark_cycle_start(session_id: &str) -> bool {
-    let mut reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let mut reg = lock_registry();
     if let Some(session) = reg.get_mut(session_id) {
         if session.status == AmbientStatus::Waiting || session.status == AmbientStatus::Pending {
             session.status = AmbientStatus::Running;
@@ -386,19 +392,19 @@ pub fn mark_cycle_start(session_id: &str) -> bool {
 
 /// 获取下一次循环的等待时间
 pub fn next_delay(session_id: &str) -> Option<Duration> {
-    let reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let reg = lock_registry();
     reg.get(session_id).map(|s| s.next_delay())
 }
 
 /// 移除会话
 pub fn remove_session(session_id: &str) {
-    let mut reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let mut reg = lock_registry();
     reg.remove(session_id);
 }
 
 /// 列出所有活跃的 Ambient 会话 ID
 pub fn list_active_sessions() -> Vec<String> {
-    let reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let reg = lock_registry();
     reg.iter()
         .filter(|(_, s)| {
             s.status != AmbientStatus::Completed
@@ -411,7 +417,7 @@ pub fn list_active_sessions() -> Vec<String> {
 
 /// 生成状态摘要
 pub fn status_report(session_id: &str) -> Option<String> {
-    let reg = registry().lock().expect("AmbientRegistry mutex poisoned");
+    let reg = lock_registry();
     let s = reg.get(session_id)?;
     Some(format!(
         "Ambient 状态: session={}, status={:?}, cycles={}, tool_calls={}, errors={}, cost=${:.4}, last={}",

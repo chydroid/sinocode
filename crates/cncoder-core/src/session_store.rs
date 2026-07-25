@@ -275,6 +275,25 @@ impl SessionStore {
         // 同步更新 SQLite 索引（失败仅记录日志，不影响主流程）
         self.upsert_index_from_data(&data);
 
+        // R6-BUG-001 修复：原实现 `Arc::strong_count(&lock) == 1` 是死代码——
+        // 本地变量 `lock` 仍持有 Arc 引用，strong_count 至少为 2（HashMap + 本地），
+        // 条件永远为 false，导致 write_locks HashMap 无限增长（内存泄漏）。
+        //
+        // 正确做法：先 drop _guard 释放 tokio Mutex，再在持有 HashMap 锁的情况下
+        // 检查 strong_count。此时 strong_count = HashMap(1) + 本地lock(1) = 2
+        // 表示无其他并发保存任务在等待此锁，可安全移除条目。
+        // 必须在持有 HashMap 锁时检查，防止与并发的 get_write_lock 竞态。
+        drop(_guard);
+        {
+            let mut locks = self
+                .write_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if Arc::strong_count(&lock) == 2 {
+                locks.remove(&session_id);
+            }
+        }
+
         Ok(())
     }
 
@@ -313,6 +332,18 @@ impl SessionStore {
         // 同步更新 SQLite 索引（失败仅记录日志，不影响主流程）
         self.upsert_index_from_data(&data);
 
+        // R6-BUG-001 修复：同 save()，在持有 HashMap 锁时检查 strong_count == 2
+        drop(_guard);
+        {
+            let mut locks = self
+                .write_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if Arc::strong_count(&lock) == 2 {
+                locks.remove(&session_id);
+            }
+        }
+
         Ok(())
     }
 
@@ -334,7 +365,16 @@ impl SessionStore {
             }
         }
 
-        tokio::fs::write(&tmp_path, content).await?;
+        // PERSIST-BUG-003 修复：用 File + sync_all 替代 tokio::fs::write，
+        // 确保数据落盘后再 rename，与 checkpoint.rs::atomic_write_json 保持一致。
+        // 否则 OS 崩溃/断电时 rename 可能先于数据落盘，导致目标文件存在但内容为空。
+        {
+            use tokio::io::AsyncWriteExt;
+            let mut file = tokio::fs::File::create(&tmp_path).await?;
+            file.write_all(content).await?;
+            file.sync_all().await?; // 关键：fsync 确保数据落盘
+        }
+
         // rename 失败时清理临时文件，避免残留
         if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
             let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -732,6 +772,17 @@ impl SessionStore {
         // R3b-2: 清理 write_locks 条目，防止内存泄漏
         // 仅当无其他任务持有该锁时才移除（strong_count == 1）
         self.remove_write_lock(id);
+
+        // BUG-056 修复：清理全局注册表中该会话的残留数据，防止内存泄漏。
+        // 长期运行的 GUI 进程在多次创建/关闭会话后，这些 HashMap 会无限增长。
+        // 所有清理都是 best-effort，失败不影响主流程。
+        crate::session_metrics::forget(id);
+        crate::session_effort::remove_session(id);
+        crate::session_search::clear_session_index(id);
+        crate::file_activity::remove_session(id);
+        crate::decision_journal::forget(id);
+        crate::ambient::remove_session(id);
+        cncoder_models::attempt_tracker::remove_session(id);
 
         Ok(())
     }

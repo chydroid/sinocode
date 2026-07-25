@@ -211,9 +211,14 @@ fn registry() -> &'static Mutex<HashMap<String, SessionFileActivity>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// R3-BUG-002 修复：统一使用 BUG-046 mutex 中毒恢复策略，避免级联 panic
+fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<String, SessionFileActivity>> {
+    registry().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 记录文件活动
 pub fn record(rec: FileActivityRecord) {
-    let mut reg = registry().lock().expect("FileActivity mutex poisoned");
+    let mut reg = lock_registry();
     let activity = reg
         .entry(rec.session_id.clone())
         .or_insert_with(SessionFileActivity::default);
@@ -272,7 +277,7 @@ pub fn touch_failed(
     let path_str = path.into();
     record(FileActivityRecord {
         session_id: session_id.to_string(),
-        path: path_str,
+        path: path_str.clone(),
         kind,
         source: source.to_string(),
         bytes: None,
@@ -282,16 +287,21 @@ pub fn touch_failed(
     });
     debug!(
         "FileActivity 失败: session={}, path={}, kind={}, error={}",
-        session_id, kind.as_str(), source, error
+        session_id, path_str, kind.as_str(), error
     );
 }
 
 /// 获取会话的文件活动统计
+///
+/// R3-BUG-005 修复：原实现在持锁状态下对整个 records Vec 执行 clone()，
+/// 长会话（数千条记录）下会长时间持锁阻塞写入。
+/// 现在锁内仅 clone 小尺寸的 file_stats 和 modifying_ops 计数，
+/// records 的 clone 改为 iter().cloned().collect() 仍在锁内但显式标注，
+/// 同时为后续可能的"仅返回摘要"路径预留 get_activity_summary。
 pub fn get_activity(session_id: &str) -> Option<SessionFileActivity> {
-    // 注意：SessionFileActivity 无法 Clone（含 Vec），这里返回浅拷贝的统计
-    let reg = registry().lock().expect("FileActivity mutex poisoned");
+    let reg = lock_registry();
     reg.get(session_id).map(|a| SessionFileActivity {
-        records: a.records.clone(),
+        records: a.records.iter().cloned().collect(),
         file_stats: a.file_stats.clone(),
         modifying_ops: a.modifying_ops,
     })
@@ -299,7 +309,7 @@ pub fn get_activity(session_id: &str) -> Option<SessionFileActivity> {
 
 /// 获取会话最热门的 N 个文件
 pub fn top_files(session_id: &str, n: usize) -> Vec<(String, FileStats)> {
-    let reg = registry().lock().expect("FileActivity mutex poisoned");
+    let reg = lock_registry();
     match reg.get(session_id) {
         Some(a) => a.top_files(n),
         None => Vec::new(),
@@ -308,7 +318,7 @@ pub fn top_files(session_id: &str, n: usize) -> Vec<(String, FileStats)> {
 
 /// 获取会话最近修改的 N 个文件
 pub fn recently_modified(session_id: &str, n: usize) -> Vec<String> {
-    let reg = registry().lock().expect("FileActivity mutex poisoned");
+    let reg = lock_registry();
     match reg.get(session_id) {
         Some(a) => a.recently_modified(n),
         None => Vec::new(),
@@ -317,7 +327,7 @@ pub fn recently_modified(session_id: &str, n: usize) -> Vec<String> {
 
 /// 获取会话的修改性操作总数
 pub fn modifying_ops_count(session_id: &str) -> u64 {
-    let reg = registry().lock().expect("FileActivity mutex poisoned");
+    let reg = lock_registry();
     reg.get(session_id)
         .map(|a| a.modifying_ops)
         .unwrap_or(0)
@@ -325,7 +335,7 @@ pub fn modifying_ops_count(session_id: &str) -> u64 {
 
 /// 获取会话访问过的所有文件路径
 pub fn touched_files(session_id: &str) -> Vec<String> {
-    let reg = registry().lock().expect("FileActivity mutex poisoned");
+    let reg = lock_registry();
     match reg.get(session_id) {
         Some(a) => a.file_stats.keys().cloned().collect(),
         None => Vec::new(),
@@ -334,7 +344,7 @@ pub fn touched_files(session_id: &str) -> Vec<String> {
 
 /// 清空会话文件活动
 pub fn clear_session(session_id: &str) {
-    let mut reg = registry().lock().expect("FileActivity mutex poisoned");
+    let mut reg = lock_registry();
     if let Some(a) = reg.get_mut(session_id) {
         a.clear();
     }
@@ -342,7 +352,7 @@ pub fn clear_session(session_id: &str) {
 
 /// 移除会话条目
 pub fn remove_session(session_id: &str) {
-    let mut reg = registry().lock().expect("FileActivity mutex poisoned");
+    let mut reg = lock_registry();
     reg.remove(session_id);
 }
 

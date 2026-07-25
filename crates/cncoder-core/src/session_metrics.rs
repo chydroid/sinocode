@@ -57,9 +57,14 @@ pub struct SessionMetricsSnapshot {
 /// 进程级全局注册表：session_id -> SessionMetrics
 static REGISTRY: Mutex<Option<HashMap<String, SessionMetrics>>> = Mutex::new(None);
 
+/// BUG-046 修复：Mutex 中毒恢复，避免级联 panic
+fn lock_registry() -> std::sync::MutexGuard<'static, Option<HashMap<String, SessionMetrics>>> {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 确保注册表已初始化
 fn ensure_init() {
-    let mut reg = REGISTRY.lock().expect("SessionMetrics mutex poisoned");
+    let mut reg = lock_registry();
     if reg.is_none() {
         *reg = Some(HashMap::new());
     }
@@ -83,7 +88,7 @@ pub fn record_token_usage(session_id: &str, total_tokens: u64, output_tokens: u6
     ensure_init();
     let now = Instant::now();
 
-    let mut reg = REGISTRY.lock().expect("SessionMetrics mutex poisoned");
+    let mut reg = lock_registry();
     let reg = reg.as_mut().unwrap();
 
     let metrics = reg
@@ -103,7 +108,7 @@ pub fn record_turn(session_id: &str) {
     ensure_init();
     let now = Instant::now();
 
-    let mut reg = REGISTRY.lock().expect("SessionMetrics mutex poisoned");
+    let mut reg = lock_registry();
     let reg = reg.as_mut().unwrap();
 
     let metrics = reg
@@ -119,7 +124,7 @@ pub fn record_activity(session_id: &str) {
     ensure_init();
     let now = Instant::now();
 
-    let mut reg = REGISTRY.lock().expect("SessionMetrics mutex poisoned");
+    let mut reg = lock_registry();
     let reg = reg.as_mut().unwrap();
 
     let metrics = reg
@@ -134,7 +139,7 @@ pub fn snapshot(session_id: &str) -> Option<SessionMetricsSnapshot> {
     ensure_init();
     let now = Instant::now();
 
-    let reg = REGISTRY.lock().expect("SessionMetrics mutex poisoned");
+    let reg = lock_registry();
     let reg = reg.as_ref()?;
 
     let metrics = reg.get(session_id)?;
@@ -169,7 +174,7 @@ pub fn has_activity(session_id: &str) -> bool {
 /// 会话结束时调用，防止内存泄漏。
 pub fn forget(session_id: &str) {
     ensure_init();
-    let mut reg = REGISTRY.lock().expect("SessionMetrics mutex poisoned");
+    let mut reg = lock_registry();
     if let Some(reg) = reg.as_mut() {
         if reg.remove(session_id).is_some() {
             debug!("SessionMetrics: 已清理 session={}", session_id);
@@ -183,7 +188,7 @@ pub fn forget_inactive(max_idle_secs: u64) -> usize {
     let now = Instant::now();
     let cutoff = now - Duration::from_secs(max_idle_secs);
 
-    let mut reg = REGISTRY.lock().expect("SessionMetrics mutex poisoned");
+    let mut reg = lock_registry();
     let reg = reg.as_mut().unwrap();
 
     let before = reg.len();

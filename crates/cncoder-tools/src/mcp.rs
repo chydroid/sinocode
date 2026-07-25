@@ -2055,7 +2055,31 @@ impl McpSchemaCache {
         match serde_json::to_string_pretty(self) {
             Ok(content) => {
                 let tmp_path = path.with_extension("json.tmp");
-                if std::fs::write(&tmp_path, &content).is_err() {
+                // BUG-051 修复：用 File + sync_all 替代 std::fs::write，
+                // 确保数据落盘后再 rename，与 checkpoint.rs/session_store.rs 保持一致。
+                let write_ok = {
+                    let mut file = match std::fs::File::create(&tmp_path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            tracing::warn!("创建 MCP schema 缓存临时文件失败: {}", e);
+                            return;
+                        }
+                    };
+                    use std::io::Write;
+                    if let Err(e) = file.write_all(content.as_bytes()) {
+                        tracing::warn!("写入 MCP schema 缓存失败: {}", e);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return;
+                    }
+                    // 关键：fsync 确保数据落盘后再 rename
+                    if let Err(e) = file.sync_all() {
+                        tracing::warn!("sync_all MCP schema 缓存失败: {}", e);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return;
+                    }
+                    true
+                };
+                if !write_ok {
                     return;
                 }
                 if std::fs::rename(&tmp_path, &path).is_err() {

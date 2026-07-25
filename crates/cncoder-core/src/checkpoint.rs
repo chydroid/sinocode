@@ -19,10 +19,24 @@ use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// R9-F5: 原子写入 JSON 文件（tmp + rename），防止崩溃导致半截文件
+/// R9-F5: 原子写入 JSON 文件（tmp + fsync + rename），防止崩溃导致半截文件
+///
+/// PERSIST-BUG-001 修复：在 rename 前对 tmp 文件执行 sync_all（fsync），
+/// 确保数据落盘后再原子替换。否则在 OS 崩溃/断电时，rename 可能
+/// 先于数据落盘，导致目标文件存在但内容为空或部分写入。
 async fn atomic_write_json(path: &Path, content: &str) -> CoreResult<()> {
     let tmp_path = path.with_extension("json.tmp");
-    tokio::fs::write(&tmp_path, content).await?;
+
+    // PERSIST-BUG-001 修复：用 File + sync_all 替代 tokio::fs::write，
+    // 确保数据落盘后再 rename
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        file.write_all(content.as_bytes()).await?;
+        file.sync_all().await?; // 关键：fsync 确保数据落盘
+        // file drop 时关闭句柄
+    }
+
     if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(CoreError::Internal(format!(
@@ -659,16 +673,19 @@ impl CheckpointManager {
         for snapshot in &checkpoint.file_snapshots {
             let full_path = Self::validate_path_within_root(&snapshot.path, &self.project_root)?;
             let old_content = snapshot.content.as_deref().unwrap_or("");
-            let new_content = if tokio::fs::try_exists(&full_path).await.unwrap_or(false) {
+            let old_exists = snapshot.content.is_some();
+
+            // R6-BUG-002 修复：原代码两次调用 try_exists（读取内容前 + 判断 new_exists），
+            // 中间文件可能被删除/创建导致 TOCTOU 竞态，使 new_content 与 new_exists 不一致。
+            // 修复：只调用一次 try_exists，复用结果，保证一致性。
+            let new_exists = tokio::fs::try_exists(&full_path).await.unwrap_or(false);
+            let new_content = if new_exists {
                 tokio::fs::read_to_string(&full_path).await.map_err(|e| {
                     CoreError::Internal(format!("读取文件 {} 失败: {}", full_path.display(), e))
                 })?
             } else {
                 String::new()
             };
-
-            let old_exists = snapshot.content.is_some();
-            let new_exists = tokio::fs::try_exists(&full_path).await.unwrap_or(false);
 
             let (diff_type, patch, added, removed) = if !old_exists && new_exists {
                 let a = new_content.lines().count();
@@ -949,36 +966,30 @@ impl CheckpointManager {
                 file_path
             )));
         }
-        Ok(full_path)
-    }
-
-    /// R16-F2: 异步验证路径是否在项目根目录内，解析符号链接
-    ///
-    /// 在 lexical 校验基础上，对已存在的文件/目录执行 canonicalize
-    /// 二次校验，防止通过符号链接绕过路径限制。
-    async fn validate_path_within_root_async(
-        file_path: &str,
-        project_root: &Path,
-    ) -> CoreResult<PathBuf> {
-        let full_path = Self::validate_path_within_root(file_path, project_root)?;
-        // 对已存在的路径执行 canonicalize 二次校验（解析符号链接）
+        // SEC-BUG-005 修复：同步版本也需解析符号链接，否则攻击者可在项目内创建
+        // 指向 /etc 等系统目录的符号链接，绕过沙箱写项目外文件。
+        // 仅对已存在的路径补充 canonicalize 二次校验（不存在路径无法 canonicalize）。
         if full_path.exists() {
-            let canonical = tokio::fs::canonicalize(&full_path)
-                .await
-                .map_err(|e| CoreError::Internal(format!(
-                    "路径规范化失败: {} ({})", file_path, e
-                )))?;
-            // 规范化 project_root 以确保前缀比较正确
-            let canonical_root = tokio::fs::canonicalize(project_root)
-                .await
+            let canonical = std::fs::canonicalize(&full_path).map_err(|e| {
+                CoreError::Internal(format!(
+                    "无法解析符号链接 {:?}: {}",
+                    full_path, e
+                ))
+            })?;
+            // R6-BUG-009 修复：canonicalize 在 Windows 上返回 `\\?\` 前缀的扩展路径，
+            // 而传入的 project_root 可能是普通路径，直接 starts_with 比较会因前缀
+            // 不一致而误判为逃逸，导致所有文件操作失败。
+            // 修复：对 project_root 也执行 canonicalize（若存在），用规范化后的
+            // 根路径做前缀比较。project_root 不存在时回退到 lexical 比较。
+            let canonical_root = std::fs::canonicalize(project_root)
                 .unwrap_or_else(|_| project_root.to_path_buf());
             if !canonical.starts_with(&canonical_root) {
                 return Err(CoreError::Internal(format!(
-                    "路径通过符号链接逃逸出项目根目录: {}",
-                    file_path
+                    "符号链接逃逸出项目根目录: {} -> {}",
+                    file_path,
+                    canonical.display()
                 )));
             }
-            return Ok(canonical);
         }
         Ok(full_path)
     }

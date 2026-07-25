@@ -7,16 +7,51 @@
 // 1. FailoverDecision 枚举：None / RetryNextProvider / RetryAndMarkUnavailable
 // 2. classify_failover_error_message：按错误文本分类决策
 // 3. should_mark_provider_unavailable：判断是否应标记 provider 不可用
+// 4. error_looks_like_credential_failure：识别凭据失败（J5-004 借鉴 jcode）
 //
 // 决策矩阵：
 // - 瞬时传输错误（connection reset / TLS / HTTP2）→ None（同 provider 重试）
 // - 413 / 上下文超限 → RetryNextProvider（换更大上下文 provider）
 // - 402 / 429 / 配额耗尽 → RetryAndMarkUnavailable（标记不可用并切换）
-// - 401 / 403 / API key 无效 → None（确定性失败，交由上层处理）
+// - 401 / 403 / 凭据失败 → RetryAndMarkUnavailable（J5-004：标记不可用并切换，
+//   多 provider 配置时可降级到其他 provider；单 provider 时错误仍会传播）
 // =============================================================================
 
 use crate::network_retry::is_transient_transport_error;
 use serde::{Deserialize, Serialize};
+
+/// J5-004 借鉴 jcode `error_looks_like_credential_failure`：
+/// 检测错误文本是否表示凭据失败（OAuth token 过期、API key 无效等）。
+///
+/// 凭据失败的关键特性：**同一 provider 的所有路由都会失败**（因为它们共享凭据）。
+/// 因此故障转移时应跳过同 provider 的全部路由，而非仅跳过失败的路由。
+///
+/// 识别的关键词模式覆盖：
+/// - OAuth 类：token refresh failed / refresh_token_invalidated / re-authenticate /
+///   session has ended / invalid_grant
+/// - API key 类：invalid api key / incorrect api key / invalid_api_key /
+///   authentication_error
+/// - Token 过期：token expired / oauth token expired
+/// - 通用：unauthorized
+pub fn error_looks_like_credential_failure(error_message: &str) -> bool {
+    let lower = error_message.to_ascii_lowercase();
+    const CREDENTIAL_MARKERS: &[&str] = &[
+        "token refresh failed",
+        "refresh_token_invalidated",
+        "re-authenticate",
+        "re-auth",
+        "session has ended",
+        "authentication_error",
+        "invalid_grant",
+        "invalid api key",
+        "incorrect api key",
+        "invalid_api_key",
+        "token expired",
+        "oauth token expired",
+        "unauthorized",
+    ];
+    CREDENTIAL_MARKERS.iter().any(|m| lower.contains(m))
+}
 
 /// 检查错误文本中是否包含独立的状态码（借鉴 jcode `contains_independent_status_code`）
 ///
@@ -92,7 +127,7 @@ impl FailoverDecision {
 /// - 瞬时传输错误 → `None`（同 provider 重试，网络问题会自行恢复）
 /// - 上下文超限 / 413 → `RetryNextProvider`（换更大上下文窗口的 provider）
 /// - 配额耗尽 / 402 / 429 → `RetryAndMarkUnavailable`（标记不可用并切换）
-/// - 认证失败 / 401 / 403 → `None`（确定性失败，不切换，交由上层处理）
+/// - 认证/凭据失败 / 401 / 403 → `RetryAndMarkUnavailable`（J5-004：标记不可用并切换）
 /// - 其他未知错误 → `None`（保守策略，不切换）
 pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision {
     let lower = error_message.to_ascii_lowercase();
@@ -143,22 +178,27 @@ pub fn classify_failover_error_message(error_message: &str) -> FailoverDecision 
         return FailoverDecision::None;
     }
 
-    // 4. 认证失败 → 确定性失败，不切换（切换也无法解决）
+    // 4. 认证/凭据失败 → 标记不可用并切换
+    // J5-004 借鉴 jcode `error_looks_like_credential_failure`：
+    // 凭据失败时，同一 provider 的所有路由都会失败（共享凭据）。
+    // 原实现返回 None（不切换），导致：
+    //   - 单 provider 配置：无 fallback，错误直接传播（行为不变）
+    //   - 多 provider 配置：本可切换到其他 provider 却不切换，用户体验差
+    // 现改为 RetryAndMarkUnavailable：标记当前 provider 不可用，尝试下一个 provider。
+    // 若只有一个 provider 配置，则无 fallback 可用，错误仍会传播。
     let auth_markers = [
-        "unauthorized",
         "forbidden",
-        "invalid api key",
-        "invalid_api_key",
         "invalid x-api-key",
         "authentication failed",
         "permission_denied",
         "permission denied",
     ];
-    if auth_markers.iter().any(|m| lower.contains(m))
+    if error_looks_like_credential_failure(error_message)
+        || auth_markers.iter().any(|m| lower.contains(m))
         || contains_independent_status_code(&lower, "401")
         || contains_independent_status_code(&lower, "403")
     {
-        return FailoverDecision::None;
+        return FailoverDecision::RetryAndMarkUnavailable;
     }
 
     // 5. 模型不存在 → 换 provider（其他 provider 可能有此模型）
@@ -360,21 +400,50 @@ mod tests {
     }
 
     #[test]
-    fn test_auth_error_no_switch() {
+    fn test_auth_error_marks_unavailable() {
+        // J5-004: 认证/凭据失败现在标记不可用并切换（原为 None 不切换）
+        // 多 provider 配置时可降级到其他 provider；单 provider 时错误仍会传播
         let errors = [
             "401 unauthorized",
             "403 forbidden: permission_denied",
             "invalid x-api-key",
             "invalid_api_key: Invalid API key",
+            "token refresh failed: re-authenticate required",
+            "oauth token expired",
+            "invalid_grant",
         ];
         for err in &errors {
             let decision = classify_failover_error_message(err);
             assert_eq!(
                 decision,
-                FailoverDecision::None,
-                "should not switch for auth error: {err}"
+                FailoverDecision::RetryAndMarkUnavailable,
+                "should mark unavailable for auth error: {err}"
             );
+            assert!(decision.should_switch_provider());
+            assert!(decision.should_mark_unavailable());
         }
+    }
+
+    #[test]
+    fn test_error_looks_like_credential_failure() {
+        // J5-004: 测试凭据失败检测函数
+        assert!(error_looks_like_credential_failure("token refresh failed"));
+        assert!(error_looks_like_credential_failure("refresh_token_invalidated"));
+        assert!(error_looks_like_credential_failure("please re-authenticate"));
+        assert!(error_looks_like_credential_failure("session has ended"));
+        assert!(error_looks_like_credential_failure("authentication_error"));
+        assert!(error_looks_like_credential_failure("invalid_grant"));
+        assert!(error_looks_like_credential_failure("invalid api key"));
+        assert!(error_looks_like_credential_failure("incorrect api key"));
+        assert!(error_looks_like_credential_failure("token expired"));
+        assert!(error_looks_like_credential_failure("oauth token expired"));
+        assert!(error_looks_like_credential_failure("401 unauthorized"));
+
+        // 非凭据失败
+        assert!(!error_looks_like_credential_failure("connection reset by peer"));
+        assert!(!error_looks_like_credential_failure("context length exceeded"));
+        assert!(!error_looks_like_credential_failure("rate limit exceeded"));
+        assert!(!error_looks_like_credential_failure("model not found"));
     }
 
     #[test]
@@ -406,7 +475,9 @@ mod tests {
         assert!(should_mark_provider_unavailable("429 rate limit"));
         assert!(!should_mark_provider_unavailable("connection reset"));
         assert!(!should_mark_provider_unavailable("context length exceeded"));
-        assert!(!should_mark_provider_unavailable("401 unauthorized"));
+        // J5-004: 认证失败现在也标记不可用
+        assert!(should_mark_provider_unavailable("401 unauthorized"));
+        assert!(should_mark_provider_unavailable("invalid api key"));
     }
 
     #[test]

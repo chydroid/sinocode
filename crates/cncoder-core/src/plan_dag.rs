@@ -458,7 +458,7 @@ fn registry() -> &'static Mutex<HashMap<String, PlanGraph>> {
 
 /// 创建新计划
 pub fn create_plan(plan_id: &str) -> bool {
-    let mut reg = registry().lock().expect("PlanRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if reg.contains_key(plan_id) {
         return false;
     }
@@ -469,13 +469,13 @@ pub fn create_plan(plan_id: &str) -> bool {
 
 /// 获取计划（克隆）
 pub fn get_plan(plan_id: &str) -> Option<PlanGraph> {
-    let reg = registry().lock().expect("PlanRegistry mutex poisoned");
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.get(plan_id).cloned()
 }
 
 /// 添加节点到计划
 pub fn add_node(plan_id: &str, node: PlanNode) -> bool {
-    let mut reg = registry().lock().expect("PlanRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(graph) = reg.get_mut(plan_id) {
         graph.add_node(node)
     } else {
@@ -485,7 +485,7 @@ pub fn add_node(plan_id: &str, node: PlanNode) -> bool {
 
 /// 添加依赖
 pub fn add_dependency(plan_id: &str, node_id: &str, dep_id: &str) -> bool {
-    let mut reg = registry().lock().expect("PlanRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(graph) = reg.get_mut(plan_id) {
         graph.add_dependency(node_id, dep_id)
     } else {
@@ -495,7 +495,7 @@ pub fn add_dependency(plan_id: &str, node_id: &str, dep_id: &str) -> bool {
 
 /// 获取就绪节点
 pub fn ready_nodes(plan_id: &str) -> Vec<String> {
-    let reg = registry().lock().expect("PlanRegistry mutex poisoned");
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.get(plan_id)
         .map(|g| g.ready_node_ids())
         .unwrap_or_default()
@@ -503,7 +503,7 @@ pub fn ready_nodes(plan_id: &str) -> Vec<String> {
 
 /// 标记节点完成
 pub fn mark_completed(plan_id: &str, node_id: &str, summary: Option<String>) -> bool {
-    let mut reg = registry().lock().expect("PlanRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(graph) = reg.get_mut(plan_id) {
         graph.mark_completed(node_id, summary)
     } else {
@@ -513,7 +513,7 @@ pub fn mark_completed(plan_id: &str, node_id: &str, summary: Option<String>) -> 
 
 /// 标记节点失败
 pub fn mark_failed(plan_id: &str, node_id: &str, reason: Option<String>) -> bool {
-    let mut reg = registry().lock().expect("PlanRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(graph) = reg.get_mut(plan_id) {
         graph.mark_failed(node_id, reason)
     } else {
@@ -523,7 +523,7 @@ pub fn mark_failed(plan_id: &str, node_id: &str, reason: Option<String>) -> bool
 
 /// 初始化计划
 pub fn initialize_plan(plan_id: &str) {
-    let mut reg = registry().lock().expect("PlanRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(graph) = reg.get_mut(plan_id) {
         graph.initialize();
     }
@@ -531,19 +531,19 @@ pub fn initialize_plan(plan_id: &str) {
 
 /// 移除计划
 pub fn remove_plan(plan_id: &str) {
-    let mut reg = registry().lock().expect("PlanRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.remove(plan_id);
 }
 
 /// 获取计划摘要
 pub fn plan_summary(plan_id: &str) -> Option<PlanGraphSummary> {
-    let reg = registry().lock().expect("PlanRegistry mutex poisoned");
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.get(plan_id).map(|g| g.summary())
 }
 
 /// 生成 Mermaid 图表
 pub fn plan_to_mermaid(plan_id: &str) -> Option<String> {
-    let reg = registry().lock().expect("PlanRegistry mutex poisoned");
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.get(plan_id).map(|g| g.to_mermaid())
 }
 

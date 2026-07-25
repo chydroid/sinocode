@@ -353,7 +353,8 @@ impl SubagentManager {
     /// 创建子代理管理器
     pub fn new(provider: Arc<dyn ModelProvider>, executor: Arc<ToolExecutor>) -> Self {
         let default_model = provider.default_model().to_string();
-        let default_provider = format!("{:?}", provider.provider_type()).to_lowercase();
+        // BUG-024 修复：使用 as_str() 替代 {:?}，避免 Debug 格式随枚举重命名而变化
+        let default_provider = provider.provider_type().as_str().to_string();
         Self {
             provider,
             executor,

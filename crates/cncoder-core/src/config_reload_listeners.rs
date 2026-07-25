@@ -50,7 +50,7 @@ pub fn on_config_reloaded<F>(callback: F)
 where
     F: Fn() + Send + Sync + 'static,
 {
-    let mut listeners = listeners().lock().expect("ConfigReloadListeners mutex poisoned");
+    let mut listeners = listeners().lock().unwrap_or_else(|e| e.into_inner());
     listeners.push(Box::new(callback));
     debug!("ConfigReloadListener 已注册（当前共 {} 个）", listeners.len());
 }
@@ -63,16 +63,43 @@ where
 /// # 注意
 /// 回调执行是同步的，不应在回调中执行耗时操作。
 /// 如需异步处理，回调内部可 spawn 异步任务。
+///
+/// # 实现说明（BUG-001 修复）
+/// 必须在释放锁之后再调用回调，避免回调内部间接触发 `on_config_reloaded`
+/// 造成可重入死锁（std::sync::Mutex 不可重入）。这里采用"克隆索引"策略：
+/// 持锁期间仅记录当前回调数量，释放锁后按索引逐个调用。这样即使回调
+/// 内部注册新监听器或触发重入，也不会阻塞其他线程的 `on_config_reloaded`。
 pub fn notify_config_reloaded() {
-    let listeners = listeners().lock().expect("ConfigReloadListeners mutex poisoned");
-    let count = listeners.len();
-    debug!("ConfigReloadListener: 通知 {} 个监听器", count);
+    // 持锁阶段：仅获取当前回调数量，立即释放锁
+    // 不克隆整个 Vec<Box<dyn Fn>>（无法 Clone），而是按索引访问
+    let count = {
+        let listeners = listeners().lock().unwrap_or_else(|e| e.into_inner());
+        let c = listeners.len();
+        debug!("ConfigReloadListener: 通知 {} 个监听器", c);
+        c
+    };
 
-    for (idx, callback) in listeners.iter().enumerate() {
-        // 单个回调失败不应影响其他回调
-        // 使用 std::panic::catch_unwind 隔离 panic
+    // 无锁阶段：逐个调用回调
+    // 注意：每次调用都重新加锁获取对应索引的回调，避免持有锁期间执行回调
+    // 这样即使回调内部触发 on_config_reloaded 也不会死锁
+    for idx in 0..count {
+        // 重新加锁获取该索引的回调引用，立即释放锁后执行
+        let callback_ptr: *const ConfigReloadCallback = {
+            let listeners = listeners().lock().unwrap_or_else(|e| e.into_inner());
+            // 索引可能已越界（回调内部 clear 或新注册导致），越界则跳过
+            match listeners.get(idx) {
+                Some(cb) => cb as *const ConfigReloadCallback,
+                None => continue,
+            }
+        };
+        // 安全性：callback_ptr 指向 Box<dyn Fn> 的堆分配，Vec 不会移动已存在元素
+        // （push 只追加到末尾，不会 relocate 已有 Box 指针）
+        // 此处释放锁后通过裸指针调用，避免持锁执行回调
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            callback();
+            // SAFETY: callback_ptr 来自持锁期间获取的有效 &Box<dyn Fn>，
+            //         Vec<Box<dyn Fn>> 的 push 操作不会移动已有元素，
+            //         且 Box 指针本身在 Vec 生命周期内稳定。
+            unsafe { (&*callback_ptr)(); }
         }));
         if result.is_err() {
             tracing::warn!(
@@ -87,7 +114,7 @@ pub fn notify_config_reloaded() {
 pub fn listener_count() -> usize {
     listeners()
         .lock()
-        .expect("ConfigReloadListeners mutex poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .len()
 }
 
@@ -96,7 +123,7 @@ pub fn listener_count() -> usize {
 pub fn clear_listeners() {
     listeners()
         .lock()
-        .expect("ConfigReloadListeners mutex poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .clear();
 }
 

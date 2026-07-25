@@ -16,6 +16,7 @@
 // =============================================================================
 
 use cncoder_models::embedding::{embed, EmbeddingEntry, EmbeddingIndex};
+#[cfg(test)]
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -84,6 +85,11 @@ static GLOBAL_INDEX: OnceLock<Mutex<SessionSearchIndex>> = OnceLock::new();
 
 fn global_index() -> &'static Mutex<SessionSearchIndex> {
     GLOBAL_INDEX.get_or_init(|| Mutex::new(SessionSearchIndex::new()))
+}
+
+/// BUG-046 修复：Mutex 中毒恢复，避免级联 panic
+fn lock_index() -> std::sync::MutexGuard<'static, SessionSearchIndex> {
+    global_index().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 会话搜索索引
@@ -291,25 +297,25 @@ pub struct IndexStats {
 
 /// 向全局索引添加消息
 pub fn add_message(msg: IndexableMessage) {
-    let mut idx = global_index().lock().expect("SessionSearchIndex mutex poisoned");
+    let mut idx = lock_index();
     idx.add_message(msg);
 }
 
 /// 批量添加消息
 pub fn add_messages(messages: Vec<IndexableMessage>) {
-    let mut idx = global_index().lock().expect("SessionSearchIndex mutex poisoned");
+    let mut idx = lock_index();
     idx.add_messages(messages);
 }
 
 /// 索引会话
 pub fn index_session(session_id: &str, messages: Vec<IndexableMessage>) -> bool {
-    let mut idx = global_index().lock().expect("SessionSearchIndex mutex poisoned");
+    let mut idx = lock_index();
     idx.index_session(session_id, messages)
 }
 
 /// 搜索
 pub fn search(query: &str, opts: &SearchOptions) -> Vec<SearchResult> {
-    let idx = global_index().lock().expect("SessionSearchIndex mutex poisoned");
+    let idx = lock_index();
     idx.search(query, opts)
 }
 
@@ -324,19 +330,19 @@ pub fn quick_search(query: &str, top_n: usize) -> Vec<SearchResult> {
 
 /// 清空全局索引
 pub fn clear_index() {
-    let mut idx = global_index().lock().expect("SessionSearchIndex mutex poisoned");
+    let mut idx = lock_index();
     idx.clear();
 }
 
 /// 清除指定会话
 pub fn clear_session_index(session_id: &str) {
-    let mut idx = global_index().lock().expect("SessionSearchIndex mutex poisoned");
+    let mut idx = lock_index();
     idx.clear_session(session_id);
 }
 
 /// 获取统计信息
 pub fn index_stats() -> IndexStats {
-    let idx = global_index().lock().expect("SessionSearchIndex mutex poisoned");
+    let idx = lock_index();
     idx.stats()
 }
 

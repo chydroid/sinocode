@@ -191,7 +191,12 @@ fn parse_cron_field(field: &str, min: u32, max: u32) -> Result<CronField, String
 
 impl CronSchedule {
     /// 检查给定时间是否匹配
-    pub fn matches(&self, time: &DateTime<Utc>) -> bool {
+    ///
+    /// **BUG-040 修复**：原实现接受 `DateTime<Utc>` 但用户配置 cron 表达式时
+    /// 语义上期望本地时间（如 `"0 9 * * 1-5"` 表示工作日 9 点，指本地 9 点）。
+    /// 使用 UTC 会导致东八区用户在 UTC 9 点（本地 17 点）触发。
+    /// 现改为接受 `DateTime<Local>`，调用方需传入本地时间。
+    pub fn matches(&self, time: &DateTime<chrono::Local>) -> bool {
         self.minute.values.contains(&time.minute())
             && self.hour.values.contains(&time.hour())
             && self.day_of_month.values.contains(&time.day())
@@ -203,16 +208,26 @@ impl CronSchedule {
     }
 
     /// 计算下次执行时间（简化实现）
-    pub fn next_run_after(&self, from: &DateTime<Utc>) -> DateTime<Utc> {
+    ///
+    /// **BUG-040 修复**：返回 `Option`，无匹配时返回 None（原实现返回 from+7天，
+    /// 调用方无法区分"7天后执行"和"7天内无匹配"）。
+    pub fn next_run_after(&self, from: &DateTime<chrono::Local>) -> Option<DateTime<chrono::Local>> {
         let mut check = *from;
         // 逐分钟检查（最多检查7天）
         for _ in 0..10080 {
             check += chrono::Duration::minutes(1);
             if self.matches(&check) {
-                return check;
+                return Some(check);
             }
         }
-        check
+        None
+    }
+
+    /// 兼容旧 API：接受 UTC 时间并在内部转换为本地时间。
+    /// **已废弃**：新代码应直接使用 `matches` / `next_run_after` 的本地时间版本。
+    #[deprecated(note = "使用接受 DateTime<Local> 的 matches 代替")]
+    pub fn matches_utc(&self, time: &DateTime<Utc>) -> bool {
+        self.matches(&time.with_timezone(&chrono::Local))
     }
 }
 
@@ -286,7 +301,8 @@ impl TaskScheduler {
         let schedule = parse_cron(expression)?;
         self.next_task_seq += 1;
         let id = format!("cron_{}", self.next_task_seq);
-        let now = Utc::now();
+        let now = chrono::Local::now();
+        // BUG-040 修复：使用本地时间匹配 cron 表达式
         let next_run = schedule.next_run_after(&now);
 
         self.tasks.push(ScheduledTask {
@@ -299,7 +315,7 @@ impl TaskScheduler {
             args,
             enabled: true,
             last_run: None,
-            next_run: Some(next_run.to_rfc3339()),
+            next_run: next_run.map(|t| t.to_rfc3339()),
             run_count: 0,
             created_at: now.to_rfc3339(),
         });
@@ -545,9 +561,11 @@ impl SchedulerRunner {
     fn compute_next_run(schedule: &ScheduleMode, now: &DateTime<Utc>) -> Option<String> {
         match schedule {
             ScheduleMode::Cron { expression } => {
+                // BUG-040 修复：cron 表达式语义为本地时间，需转换
+                let local_now = now.with_timezone(&chrono::Local);
                 parse_cron(expression)
                     .ok()
-                    .map(|s| s.next_run_after(now).to_rfc3339())
+                    .and_then(|s| s.next_run_after(&local_now).map(|t| t.to_rfc3339()))
             }
             ScheduleMode::Interval { seconds, .. } => {
                 let next = *now
@@ -581,7 +599,7 @@ mod tests {
     #[test]
     fn test_parse_cron_every_minute() {
         let schedule = parse_cron("* * * * *").unwrap();
-        let now = Utc::now();
+        let now = chrono::Local::now();
         assert!(schedule.matches(&now));
     }
 
@@ -664,8 +682,8 @@ mod tests {
     #[test]
     fn test_cron_next_run() {
         let schedule = parse_cron("0 9 * * *").unwrap();
-        let now = Utc::now();
-        let next = schedule.next_run_after(&now);
+        let now = chrono::Local::now();
+        let next = schedule.next_run_after(&now).expect("应在 7 天内找到下次执行时间");
         assert!(next > now);
         assert_eq!(next.hour(), 9);
         assert_eq!(next.minute(), 0);
@@ -745,6 +763,8 @@ mod tests {
 
     #[test]
     fn test_compute_next_run_cron() {
+        // BUG-040 修复后 cron 表达式语义为本地时间（如 "0 9 * * *" = 本地 9 点）。
+        // 测试需用本地时区验证，而非 UTC。
         let schedule = ScheduleMode::Cron {
             expression: "0 9 * * *".to_string(),
         };
@@ -753,10 +773,12 @@ mod tests {
         assert!(next.is_some());
         let next_time = DateTime::parse_from_rfc3339(&next.unwrap())
             .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(next_time.hour(), 9);
+            .with_timezone(&chrono::Local);
+        assert_eq!(next_time.hour(), 9, "cron 0 9 * * * 应在本地 9 点触发");
         assert_eq!(next_time.minute(), 0);
-        assert!(next_time > now);
+        // 比较 local 时间确保 next 在未来
+        let now_local = now.with_timezone(&chrono::Local);
+        assert!(next_time > now_local);
     }
 
     #[test]

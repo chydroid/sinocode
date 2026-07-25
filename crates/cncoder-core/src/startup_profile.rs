@@ -31,7 +31,7 @@ static PROFILE: Mutex<Option<StartupProfile>> = Mutex::new(None);
 ///
 /// 在程序入口调用，记录启动开始时间。
 pub fn init() {
-    let mut profile = PROFILE.lock().expect("StartupProfile mutex poisoned");
+    let mut profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
     *profile = Some(StartupProfile {
         start: Instant::now(),
         marks: Vec::new(),
@@ -43,7 +43,7 @@ pub fn init() {
 /// # 参数
 /// - `name`: 阶段名称（如 "config_loaded"、"mcp_connected"、"ui_ready"）
 pub fn mark(name: &str) {
-    let mut profile = PROFILE.lock().expect("StartupProfile mutex poisoned");
+    let mut profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
 
     if let Some(profile) = profile.as_mut() {
         let elapsed = profile.start.elapsed();
@@ -61,7 +61,7 @@ pub fn mark(name: &str) {
 /// # 返回
 /// 格式化的报告文本，包含每个阶段的 delta 和 from_start
 pub fn report() -> String {
-    let profile = PROFILE.lock().expect("StartupProfile mutex poisoned");
+    let profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
 
     match profile.as_ref() {
         None => "启动剖析未初始化（请先调用 init()）".to_string(),
@@ -99,20 +99,20 @@ pub fn report_to_log() {
 
 /// 获取启动总耗时（秒）
 pub fn total_elapsed_secs() -> Option<f64> {
-    let profile = PROFILE.lock().expect("StartupProfile mutex poisoned");
+    let profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
     profile.as_ref().map(|p| p.start.elapsed().as_secs_f64())
 }
 
 /// 获取已记录的标记数量
 pub fn mark_count() -> usize {
-    let profile = PROFILE.lock().expect("StartupProfile mutex poisoned");
+    let profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
     profile.as_ref().map(|p| p.marks.len()).unwrap_or(0)
 }
 
 /// 清除剖析数据（仅用于测试）
 #[cfg(test)]
 pub fn reset() {
-    let mut profile = PROFILE.lock().expect("StartupProfile mutex poisoned");
+    let mut profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
     *profile = None;
 }
 

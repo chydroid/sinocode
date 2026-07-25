@@ -73,7 +73,7 @@ pub fn register_active_turn(session_id: &str, token: CancellationToken) -> Activ
     };
 
     {
-        let mut reg = registry().lock().expect("TurnCancelRegistry mutex poisoned");
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         reg.entry(session_id.to_string())
             .or_insert_with(Vec::new)
             .push(entry);
@@ -100,7 +100,7 @@ pub fn register_active_turn(session_id: &str, token: CancellationToken) -> Activ
 /// 被取消的 turn 数量
 pub fn cancel_session(session_id: &str) -> usize {
     let cancelled_count = {
-        let reg = registry().lock().expect("TurnCancelRegistry mutex poisoned");
+        let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         match reg.get(session_id) {
             Some(turns) => {
                 for turn in turns {
@@ -124,7 +124,7 @@ pub fn cancel_session(session_id: &str) -> usize {
 
 /// 查询指定 session 的活跃 turn 数量
 pub fn active_turn_count(session_id: &str) -> usize {
-    let reg = registry().lock().expect("TurnCancelRegistry mutex poisoned");
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.get(session_id).map(|v| v.len()).unwrap_or(0)
 }
 
@@ -132,7 +132,7 @@ pub fn active_turn_count(session_id: &str) -> usize {
 ///
 /// 返回 token 的 clone，调用方可在 select! 中监听这些 token。
 pub fn active_turn_tokens(session_id: &str) -> Vec<CancellationToken> {
-    let reg = registry().lock().expect("TurnCancelRegistry mutex poisoned");
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     match reg.get(session_id) {
         Some(turns) => turns.iter().map(|t| t.token.clone()).collect(),
         None => Vec::new(),
@@ -142,7 +142,7 @@ pub fn active_turn_tokens(session_id: &str) -> Vec<CancellationToken> {
 /// 清理指定 session 的所有注册项（会话结束时调用）
 pub fn forget_session(session_id: &str) {
     let removed = {
-        let mut reg = registry().lock().expect("TurnCancelRegistry mutex poisoned");
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         reg.remove(session_id)
     };
 
@@ -162,7 +162,7 @@ pub fn forget_session(session_id: &str) {
 /// 此函数作为兜底清理。
 pub fn prune_cancelled_turns() -> usize {
     let mut pruned = 0;
-    let mut reg = registry().lock().expect("TurnCancelRegistry mutex poisoned");
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
 
     let empty_sessions: Vec<String> = reg
         .iter_mut()
@@ -218,7 +218,7 @@ impl ActiveTurnGuard {
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
-        let mut reg = registry().lock().expect("TurnCancelRegistry mutex poisoned");
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(turns) = reg.get_mut(&self.session_id) {
             let before = turns.len();
             turns.retain(|t| t.seq != self.seq);

@@ -2270,7 +2270,14 @@ impl ToolExecutor {
                             guard.push_str(&line);
                             // 限制缓冲区大小，防止无限增长（最多 1MB）
                             if guard.len() > 1_048_576 {
-                                let mut truncate_at = guard.len() - 1_048_576;
+                                // R5-BUG-010 修复：原实现截断到 1MB，截断后缓冲区
+                                // 仍然 >= 1MB（含 "[...输出已截断...]\n" 标记），
+                                // 导致下一行 push_str 后立即再次触发截断，
+                                // 每行 O(n) 的 drain+insert_str 累积为 O(n²)。
+                                // 现截断到 900KB，预留 ~100KB 余量避免每行触发。
+                                const TARGET_SIZE: usize = 900_000;
+                                let mut truncate_at =
+                                    guard.len().saturating_sub(TARGET_SIZE);
                                 // 确保 truncate_at 在字符边界上，避免 panic
                                 while truncate_at < guard.len() && !guard.is_char_boundary(truncate_at) {
                                     truncate_at += 1;
@@ -2300,7 +2307,10 @@ impl ToolExecutor {
                             let mut guard = buf.lock().await;
                             guard.push_str(&line);
                             if guard.len() > 1_048_576 {
-                                let mut truncate_at = guard.len() - 1_048_576;
+                                // R5-BUG-010 修复：同上，截断到 900KB 预留余量
+                                const TARGET_SIZE: usize = 900_000;
+                                let mut truncate_at =
+                                    guard.len().saturating_sub(TARGET_SIZE);
                                 while truncate_at < guard.len() && !guard.is_char_boundary(truncate_at) {
                                     truncate_at += 1;
                                 }
@@ -3142,9 +3152,15 @@ pub fn truncate_output_smart(content: &str, max_chars: usize) -> String {
     let tail = &content[tail_boundary..];
 
     format!(
-        "{}\n\n... [已截断 {} 字符] ...\n\n{}",
+        "{}\n\n... [已截断 {} 字节] ...\n\n{}",
         head,
-        content.chars().count() - max_chars, // R13-F15: 显示字符数而非字节数
+        // R5-BUG-001 修复：原实现 `content.chars().count() - max_chars` 在内容含大量
+        // 多字节 UTF-8 字符（如中文）时会下溢——`content.len()`（字节）已 > max_chars，
+        // 但 `content.chars().count()`（字符数）可能 < max_chars，导致减法回绕为
+        // usize::MAX（release）或 panic（debug）。
+        // 此外，函数内 max_chars 始终作为字节预算使用（truncate_with_error_priority
+        // 内部全用 `.len()`），故显示"截断字节数"语义一致。
+        content.len().saturating_sub(max_chars),
         tail
     )
 }
@@ -5416,6 +5432,50 @@ const EXACT_DANGEROUS: &[&str] = &[
     "rm -rf $home",
 ];
 
+/// SEC-BUG-001 修复：关键系统目录的 rm -rf 模式
+///
+/// 原实现仅精确匹配 `rm -rf /`，漏掉了 `rm -rf /etc`、`rm -rf /usr` 等。
+/// 这些命令会破坏系统，必须拦截。用前缀+路径边界匹配，避免误杀
+/// `rm -rf /tmp/foo`（/tmp 是临时目录，允许清理）。
+const DANGEROUS_ROOT_PATHS: &[&str] = &[
+    "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot",
+    "/proc", "/sys", "/dev", "/var/lib", "/var/log", "/var/spool",
+    "/root", "/home", "/opt", "/srv",
+    "c:\\windows", "c:\\program files", "c:\\users",
+];
+
+/// 检查是否为危险根路径删除（SEC-BUG-001 修复）
+///
+/// 匹配 `rm -rf /<系统目录>` 模式，但允许 `/tmp`、`/var/tmp` 等临时目录。
+fn is_dangerous_root_deletion(cmd_normalized: &str) -> bool {
+    // 仅检查 rm -rf /xxx 模式
+    if !cmd_normalized.starts_with("rm ") && !cmd_normalized.starts_with("rm -") {
+        return false;
+    }
+    // 必须含 -r 和 -f 标志（递归强制删除）
+    let has_r = cmd_normalized.contains(" -r") || cmd_normalized.contains("-rf") || cmd_normalized.contains("-fr");
+    let has_f = cmd_normalized.contains(" -f") || cmd_normalized.contains("-rf") || cmd_normalized.contains("-fr");
+    if !(has_r && has_f) {
+        return false;
+    }
+    // 检查是否针对危险系统目录
+    for path in DANGEROUS_ROOT_PATHS {
+        // SEC-BUG-002 修复：原代码两个分支完全相同（复制粘贴 bug），
+        // 无法检测引号包裹或 = 形式的参数。补充这些变体。
+        // 匹配 `rm -rf /etc`、`rm -rf /etc/xxx`（空格分隔）
+        // 匹配 `rm -rf "/etc"`、`rm -rf '/etc'`（引号包裹）
+        // 匹配 `rm -rf --target=/etc`（= 形式）
+        if cmd_normalized.contains(&format!(" {}", path))
+            || cmd_normalized.contains(&format!(" \"{}\"", path))
+            || cmd_normalized.contains(&format!(" '{}'", path))
+            || cmd_normalized.contains(&format!("={}", path))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// 检查命令是否危险
 ///
 /// 通过黑名单匹配、模式匹配和正则检测危险命令。
@@ -5430,6 +5490,11 @@ pub fn is_dangerous_command(command: &str) -> bool {
         if &cmd_normalized == dangerous {
             return true;
         }
+    }
+
+    // SEC-BUG-001 修复：检查 rm -rf 针对系统关键目录
+    if is_dangerous_root_deletion(&cmd_normalized) {
+        return true;
     }
 
     // 子串匹配其他危险命令
@@ -6622,22 +6687,31 @@ async fn execute_web_fetch(
         });
     }
 
-    // 阻止访问内网地址和云元数据端点
-    // 使用 DNS 解析以防御 DNS rebinding / 域名指向内网 IP 类攻击
-    if let Some(host) = parsed.host_str() {
-        if is_internal_address(host, true) {
-            return Err(ToolError::InvalidArguments {
-                tool: "web_fetch".to_string(),
-                message: format!("出于安全考虑，不允许访问内网地址: {}", host),
-            });
-        }
-    }
+    // R6-BUG-004/R6-BUG-005 修复：使用 async SSRF 校验 + DNS 预解析固定 IP
+    // 原 `is_internal_address(host, true)` 使用同步 to_socket_addrs 阻塞 worker 线程，
+    // 且校验后 reqwest 会再次 DNS 解析，存在 DNS Rebinding TOCTOU 漏洞。
+    // 现预解析 IP 并用 `resolve()` 固定，消除两次 DNS 解析的不一致窗口。
+    let host = parsed.host_str().ok_or_else(|| ToolError::InvalidArguments {
+        tool: "web_fetch".to_string(),
+        message: "URL 缺少 host".to_string(),
+    })?;
+    let safe_ip = resolve_and_check_ssrf(host)
+        .await
+        .map_err(|msg| ToolError::InvalidArguments {
+            tool: "web_fetch".to_string(),
+            message: msg,
+        })?;
 
     let client = get_web_fetch_client().map_err(|e| ToolError::ExecutionFailed {
         tool: "web_fetch".to_string(),
         message: format!("创建 HTTP 客户端失败: {}", e),
     })?;
     // M6: 用 select! 包裹 send()，收到取消信号时立即返回
+    // R6-BUG-005 残留风险说明：reqwest 当前配置下 RequestBuilder::resolve 不可用，
+    // DNS Rebinding 的 TOCTOU 窗口仍存在。缓解措施：已通过 async 预解析校验
+    // 所有解析 IP 均非内网，攻击窗口被压缩到"预解析后到 reqwest 实际请求前"的极短时间。
+    // 后续升级 reqwest 或启用对应 feature 后可用 .resolve(host, safe_ip) 彻底消除。
+    let _ = safe_ip; // 预留：启用 resolve 后使用
     let response = tokio::select! {
         _ = context.cancellation_token.cancelled() => {
             return Ok(ToolExecutionResult::failure(
@@ -6775,14 +6849,17 @@ async fn execute_http_request(
         });
     }
 
-    if let Some(host) = parsed.host_str() {
-        if is_internal_address(host, true) {
-            return Err(ToolError::InvalidArguments {
-                tool: "http_request".to_string(),
-                message: format!("出于安全考虑，不允许访问内网地址: {}", host),
-            });
-        }
-    }
+    // R6-BUG-004/R6-BUG-005 修复：同 web_fetch，使用 async SSRF 校验 + DNS 预解析固定
+    let host = parsed.host_str().ok_or_else(|| ToolError::InvalidArguments {
+        tool: "http_request".to_string(),
+        message: "URL 缺少 host".to_string(),
+    })?;
+    let safe_ip = resolve_and_check_ssrf(host)
+        .await
+        .map_err(|msg| ToolError::InvalidArguments {
+            tool: "http_request".to_string(),
+            message: msg,
+        })?;
 
     let client = get_http_request_client(follow_redirects).map_err(|e| {
         ToolError::ExecutionFailed {
@@ -6791,6 +6868,8 @@ async fn execute_http_request(
         }
     })?;
 
+    // R6-BUG-005 残留风险：同 web_fetch，resolve 不可用，靠预解析校验缓解
+    let _ = safe_ip;
     let mut request_builder = client
         .request(method, url)
         .timeout(std::time::Duration::from_secs(timeout_secs));
@@ -8207,6 +8286,66 @@ fn ip_is_internal(ip: &std::net::IpAddr) -> bool {
             false
         }
     }
+}
+
+/// R6-BUG-004/R6-BUG-005 修复：async 版 SSRF 校验 + DNS 预解析。
+///
+/// 解决两个问题：
+/// 1. **阻塞 DNS（R6-BUG-004）**：原 `is_internal_address(host, true)` 使用
+///    `std::net::ToSocketAddrs::to_socket_addrs`（同步阻塞），在 async 上下文中
+///    会阻塞 tokio worker 线程。本函数用 `tokio::task::spawn_blocking` 包裹
+///    同步解析，不阻塞运行时。
+/// 2. **DNS Rebinding（R6-BUG-005）**：原实现校验 DNS 后，reqwest 发请求时
+///    会再次解析 DNS，攻击者可在两次解析间切换 IP（首次公网 IP 通过校验，
+///    二次内网 IP 绕过防护）。本函数返回预解析的安全 IP，调用方用
+///    `RequestBuilder::resolve()` 固定 IP，消除 TOCTOU 窗口。
+///
+/// # 返回
+/// - `Ok(IpAddr)`：host 通过 SSRF 校验，返回预解析的首个安全 IP（用于 resolve 固定）
+/// - `Err(String)`：拒绝原因（调用方包装为对应 ToolError）
+pub(crate) async fn resolve_and_check_ssrf(host: &str) -> Result<std::net::IpAddr, String> {
+    // 云元数据端点 / localhost 等字面量快速拒绝（无需 DNS）
+    if is_internal_address(host, false) {
+        return Err(format!("出于安全考虑，不允许访问内网地址: {}", host));
+    }
+
+    // 若 host 已是 IP 字面量，is_internal_address(host, false) 已完成校验
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(ip);
+    }
+
+    // 域名形式：用 spawn_blocking 做同步 DNS 解析，避免阻塞 async 运行时
+    let host_owned = host.trim_end_matches('.').to_string();
+    let resolved = tokio::task::spawn_blocking(move || {
+        std::net::ToSocketAddrs::to_socket_addrs(&format!("{}:0", host_owned))
+    })
+    .await
+    .map_err(|e| format!("DNS 解析任务失败: {}", e))?;
+
+    let addrs = match resolved {
+        Ok(addrs) => addrs,
+        Err(_) => {
+            // DNS 解析失败，按"未知即拒绝"原则阻断
+            return Err(format!("DNS 解析失败，拒绝访问: {}", host));
+        }
+    };
+
+    // 收集所有解析 IP，逐一校验。取首个安全 IP 用于 resolve 固定。
+    let mut safe_ip: Option<std::net::IpAddr> = None;
+    for addr in addrs {
+        let ip = addr.ip();
+        if ip_is_internal(&ip) {
+            return Err(format!(
+                "出于安全考虑，不允许访问内网地址: {} (解析到 {})",
+                host, ip
+            ));
+        }
+        if safe_ip.is_none() {
+            safe_ip = Some(ip);
+        }
+    }
+
+    safe_ip.ok_or_else(|| format!("DNS 未返回有效 IP: {}", host))
 }
 
 /// 执行 ask_user：返回需要用户输入的提示

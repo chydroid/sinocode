@@ -105,7 +105,7 @@ pub fn queue_soft_interrupt(
         enqueued_at: Utc::now(),
     };
 
-    let mut q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
     q.entry(session_id.to_string())
         .or_insert_with(Vec::new)
         .push(interrupt);
@@ -128,7 +128,7 @@ pub fn queue_soft_interrupt(
 /// # 返回
 /// 待注入的软中断列表（按入队顺序），如果没有则返回空 Vec
 pub fn take_post_tool_soft_interrupt(session_id: &str) -> Vec<SoftInterrupt> {
-    let mut q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
     let interrupts = match q.get_mut(session_id) {
         Some(v) if !v.is_empty() => std::mem::take(v),
         _ => return Vec::new(),
@@ -152,7 +152,7 @@ pub fn take_post_tool_soft_interrupt(session_id: &str) -> Vec<SoftInterrupt> {
 /// 用于 agent 主循环在执行工具前检查：如果有紧急中断，
 /// 跳过剩余工具执行，立即进入注入流程。
 pub fn has_urgent_interrupt(session_id: &str) -> bool {
-    let q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    let q = queue().lock().unwrap_or_else(|e| e.into_inner());
     q.get(session_id)
         .map(|v| v.iter().any(|i| i.urgent))
         .unwrap_or(false)
@@ -160,13 +160,13 @@ pub fn has_urgent_interrupt(session_id: &str) -> bool {
 
 /// 获取待注入的软中断数量（不取出）
 pub fn pending_count(session_id: &str) -> usize {
-    let q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    let q = queue().lock().unwrap_or_else(|e| e.into_inner());
     q.get(session_id).map(|v| v.len()).unwrap_or(0)
 }
 
 /// 清除指定 session 的所有软中断
 pub fn clear_session(session_id: &str) {
-    let mut q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
     q.remove(session_id);
     drop(q);
 
@@ -182,7 +182,7 @@ pub fn clear_session(session_id: &str) {
 /// 将当前队列快照写入 `~/.cncoder/soft-interrupts/{session_id}.json`。
 /// 崩溃恢复后可通过 `restore_persisted_soft_interrupts` 还原。
 fn persist_soft_interrupts(session_id: &str) -> std::io::Result<()> {
-    let q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
+    let q = queue().lock().unwrap_or_else(|e| e.into_inner());
     let interrupts = q.get(session_id).cloned().unwrap_or_default();
     drop(q);
 
@@ -233,8 +233,12 @@ pub fn restore_persisted_soft_interrupts(session_id: &str) -> usize {
         return 0;
     }
 
-    let mut q = queue().lock().expect("SoftInterrupt queue mutex poisoned");
-    q.insert(session_id.to_string(), interrupts);
+    // BUG-004 修复：使用 entry().or_default().extend() 追加而非覆盖，
+    // 避免恢复时丢失已通过 queue_soft_interrupt 入队的新中断
+    let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
+    q.entry(session_id.to_string())
+        .or_default()
+        .extend(interrupts);
     drop(q);
 
     debug!(
@@ -446,6 +450,7 @@ mod tests {
 
     #[test]
     fn test_persist_and_restore() {
+        setup_test_dir();
         clear_session("test_persist_restore");
 
         queue_soft_interrupt(

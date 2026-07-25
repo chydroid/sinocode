@@ -218,13 +218,13 @@ fn global_policy() -> &'static Mutex<PerfPolicy> {
 
 /// 获取当前性能档位
 pub fn current_tier() -> PerformanceTier {
-    let policy = global_policy().lock().expect("PerfPolicy mutex poisoned");
+    let policy = global_policy().lock().unwrap_or_else(|e| e.into_inner());
     policy.tier
 }
 
 /// 获取当前性能策略快照
 pub fn current_policy() -> PerfPolicy {
-    let policy = global_policy().lock().expect("PerfPolicy mutex poisoned");
+    let policy = global_policy().lock().unwrap_or_else(|e| e.into_inner());
     policy.clone()
 }
 
@@ -232,13 +232,13 @@ pub fn current_policy() -> PerfPolicy {
 ///
 /// 返回是否发生了档位切换
 pub fn update_profile(profile: SystemProfile) -> bool {
-    let mut policy = global_policy().lock().expect("PerfPolicy mutex poisoned");
+    let mut policy = global_policy().lock().unwrap_or_else(|e| e.into_inner());
     policy.update(profile)
 }
 
 /// 手动设置档位（用户覆盖）
 pub fn set_tier(tier: PerformanceTier) {
-    let mut policy = global_policy().lock().expect("PerfPolicy mutex poisoned");
+    let mut policy = global_policy().lock().unwrap_or_else(|e| e.into_inner());
     policy.set_tier(tier);
 }
 

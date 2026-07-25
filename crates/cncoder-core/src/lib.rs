@@ -20,6 +20,7 @@ pub mod circuit_breaker;
 pub mod clarify;
 pub mod code_review;
 pub mod compaction_event;
+pub mod compaction_safety;
 pub mod compose_mode;
 pub mod config;
 pub mod config_reload_listeners;

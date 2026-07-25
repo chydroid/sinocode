@@ -287,45 +287,51 @@ pub fn init_global_queue(ttl_secs: i64, store_dir: PathBuf) {
     let _ = GLOBAL_QUEUE.set(Mutex::new(ApprovalQueue::new(ttl_secs, store_dir)));
 }
 
+/// CONC-BUG-008 修复：Mutex 中毒恢复。权限审批是安全关键路径，
+/// 一旦中毒所有需要审批的工具调用都会 panic，导致 agent 完全不可用。
+fn lock_queue() -> std::sync::MutexGuard<'static, ApprovalQueue> {
+    global_queue().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 全局入队（便捷方法）
 pub fn enqueue(request: PermissionRequest) -> PermissionResult {
-    let mut queue = global_queue().lock().expect("审批队列 Mutex 中毒");
+    let mut queue = lock_queue();
     queue.enqueue(request)
 }
 
 /// 全局解决（便捷方法）
 pub fn resolve(request_id: &str, result: PermissionResult) -> bool {
-    let mut queue = global_queue().lock().expect("审批队列 Mutex 中毒");
+    let mut queue = lock_queue();
     queue.resolve(request_id, result)
 }
 
 /// 全局查询（便捷方法）
 pub fn check(request_id: &str) -> Option<PermissionResult> {
-    let queue = global_queue().lock().expect("审批队列 Mutex 中毒");
+    let queue = lock_queue();
     queue.check(request_id)
 }
 
 /// 全局过期清理（便捷方法）
 pub fn cleanup_expired() -> usize {
-    let mut queue = global_queue().lock().expect("审批队列 Mutex 中毒");
+    let mut queue = lock_queue();
     queue.cleanup_expired()
 }
 
 /// 全局持久化（便捷方法）
 pub fn save_queue_to_disk() -> std::io::Result<()> {
-    let queue = global_queue().lock().expect("审批队列 Mutex 中毒");
+    let queue = lock_queue();
     queue.save_to_disk()
 }
 
 /// 全局加载（便捷方法）
 pub fn load_queue_from_disk() -> std::io::Result<usize> {
-    let mut queue = global_queue().lock().expect("审批队列 Mutex 中毒");
+    let mut queue = lock_queue();
     queue.load_from_disk()
 }
 
 /// 获取未决请求数量（便捷方法）
 pub fn pending_count() -> usize {
-    let queue = global_queue().lock().expect("审批队列 Mutex 中毒");
+    let queue = lock_queue();
     queue.pending_count()
 }
 

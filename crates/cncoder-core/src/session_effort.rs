@@ -46,12 +46,17 @@ fn registry() -> &'static Mutex<HashMap<String, SessionEffortEntry>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// BUG-046 修复：统一使用 Mutex 中毒恢复策略，避免级联 panic
+fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<String, SessionEffortEntry>> {
+    registry().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 设置会话的推理努力级别（用户显式覆盖）
 ///
 /// 调用后该会话的 reasoning 不再随 EffortLevel 自动联动，
 /// 直到调用 `clear_override`。
 pub fn set_reasoning_effort(session_id: &str, effort: ReasoningEffort) {
-    let mut reg = registry().lock().expect("SessionEffort registry mutex poisoned");
+    let mut reg = lock_registry();
     let entry = reg
         .entry(session_id.to_string())
         .or_insert_with(SessionEffortEntry::default);
@@ -69,7 +74,7 @@ pub fn set_reasoning_effort(session_id: &str, effort: ReasoningEffort) {
 /// 当用户切换 EffortLevel（如 Fast → High）时调用，
 /// reasoning 会根据映射自动调整，除非已显式覆盖。
 pub fn sync_effort_level(session_id: &str, level: EffortLevel) {
-    let mut reg = registry().lock().expect("SessionEffort registry mutex poisoned");
+    let mut reg = lock_registry();
     let entry = reg
         .entry(session_id.to_string())
         .or_insert_with(SessionEffortEntry::default);
@@ -87,7 +92,7 @@ pub fn sync_effort_level(session_id: &str, level: EffortLevel) {
 
 /// 获取会话当前的推理努力级别
 pub fn get_reasoning_effort(session_id: &str) -> ReasoningEffort {
-    let reg = registry().lock().expect("SessionEffort registry mutex poisoned");
+    let reg = lock_registry();
     reg.get(session_id)
         .map(|e| e.reasoning)
         .unwrap_or_default()
@@ -95,13 +100,13 @@ pub fn get_reasoning_effort(session_id: &str) -> ReasoningEffort {
 
 /// 获取会话条目（含 effort_level 和 override 状态）
 pub fn get_entry(session_id: &str) -> Option<SessionEffortEntry> {
-    let reg = registry().lock().expect("SessionEffort registry mutex poisoned");
+    let reg = lock_registry();
     reg.get(session_id).cloned()
 }
 
 /// 清除用户覆盖，恢复自动联动
 pub fn clear_override(session_id: &str) {
-    let mut reg = registry().lock().expect("SessionEffort registry mutex poisoned");
+    let mut reg = lock_registry();
     if let Some(entry) = reg.get_mut(session_id) {
         entry.user_override = false;
         entry.reasoning = ReasoningEffort::from_effort_level(&entry.effort_level);
@@ -112,7 +117,7 @@ pub fn clear_override(session_id: &str) {
 
 /// 清理会话条目（会话结束时调用）
 pub fn remove_session(session_id: &str) {
-    let mut reg = registry().lock().expect("SessionEffort registry mutex poisoned");
+    let mut reg = lock_registry();
     reg.remove(session_id);
 }
 
@@ -152,7 +157,7 @@ pub fn effective_reasoning_effort(
 
 /// 获取所有已注册会话 ID
 pub fn list_sessions() -> Vec<String> {
-    let reg = registry().lock().expect("SessionEffort registry mutex poisoned");
+    let reg = lock_registry();
     reg.keys().cloned().collect()
 }
 

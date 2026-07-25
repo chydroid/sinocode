@@ -68,8 +68,13 @@ pub struct ParallelismBudgetSnapshot {
 /// 进程级全局预算
 static BUDGET: Mutex<Option<BudgetConfig>> = Mutex::new(None);
 
+// R3-BUG-002 修复：统一使用 BUG-046 mutex 中毒恢复策略，避免级联 panic
+fn lock_budget() -> std::sync::MutexGuard<'static, Option<BudgetConfig>> {
+    BUDGET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn ensure_init() {
-    let mut b = BUDGET.lock().expect("ParallelismBudget mutex poisoned");
+    let mut b = lock_budget();
     if b.is_none() {
         *b = Some(BudgetConfig::default());
     }
@@ -78,7 +83,7 @@ fn ensure_init() {
 /// 配置最大并行度
 pub fn configure(max_concurrent: usize, adaptive: bool) {
     ensure_init();
-    let mut b = BUDGET.lock().expect("ParallelismBudget mutex poisoned");
+    let mut b = lock_budget();
     let b = b.as_mut().unwrap();
 
     b.max_concurrent = max_concurrent.max(MIN_CONCURRENT);
@@ -97,7 +102,7 @@ pub fn current_concurrent() -> usize {
     ensure_init();
     maybe_adapt();
 
-    let b = BUDGET.lock().expect("ParallelismBudget mutex poisoned");
+    let b = lock_budget();
     b.as_ref()
         .map(|b| b.current_concurrent)
         .unwrap_or(DEFAULT_MAX_CONCURRENT)
@@ -106,7 +111,7 @@ pub fn current_concurrent() -> usize {
 /// 记录工具执行结果（用于自适应调整）
 pub fn record_tool_result(success: bool) {
     ensure_init();
-    let mut b = BUDGET.lock().expect("ParallelismBudget mutex poisoned");
+    let mut b = lock_budget();
     let b = b.as_mut().unwrap();
 
     b.recent_samples += 1;
@@ -119,32 +124,36 @@ pub fn record_tool_result(success: bool) {
         b.recent_success_rate = b.recent_success_rate * (1.0 - weight);
     }
 
-    // 样本数过多时重置（避免长期记忆影响）
+    // R3-BUG-004 修复：样本数过多时同步重置成功率为乐观初值，
+    // 避免样本计数与成功率窗口语义不一致（计数显示 50 但成功率仍是 100+ 样本的长期历史）。
     if b.recent_samples > 100 {
         b.recent_samples = 50;
+        b.recent_success_rate = 1.0;
     }
 }
 
 /// 自适应调整并行度
+///
+/// R3-BUG-003 修复：原实现采用"先检查后修改"的双次加锁模式，
+/// 两次加锁之间存在 TOCTOU 窗口，高并发下多个线程可同时通过第一次检查，
+/// 然后依次进入第二次加锁段，导致并行度被重复下调。
+/// 现合并为单次加锁，在持锁期间完成检查与修改。
 fn maybe_adapt() {
     let now = Instant::now();
-    let should_check = {
-        let b = BUDGET.lock().expect("ParallelismBudget mutex poisoned");
-        match &*b {
-            Some(b) if b.adaptive => match b.last_check {
-                Some(last) => now.duration_since(last) > Duration::from_secs(ADAPTIVE_CHECK_INTERVAL_SECS),
-                None => true,
-            },
-            _ => false,
-        }
+    let mut b = lock_budget();
+    let b = match b.as_mut() {
+        Some(b) if b.adaptive => b,
+        _ => return,
     };
 
+    // 在同一把锁内完成"是否需要检查"判断
+    let should_check = match b.last_check {
+        Some(last) => now.duration_since(last) > Duration::from_secs(ADAPTIVE_CHECK_INTERVAL_SECS),
+        None => true,
+    };
     if !should_check {
         return;
     }
-
-    let mut b = BUDGET.lock().expect("ParallelismBudget mutex poisoned");
-    let b = b.as_mut().unwrap();
     b.last_check = Some(now);
 
     let old = b.current_concurrent;
@@ -180,7 +189,7 @@ fn maybe_adapt() {
 /// 获取快照
 pub fn snapshot() -> ParallelismBudgetSnapshot {
     ensure_init();
-    let b = BUDGET.lock().expect("ParallelismBudget mutex poisoned");
+    let b = lock_budget();
     let b = b.as_ref().unwrap();
 
     ParallelismBudgetSnapshot {
@@ -202,7 +211,7 @@ pub fn reset() {
 /// 强制恢复到最大并行度（手动恢复）
 pub fn force_restore_max() {
     ensure_init();
-    let mut b = BUDGET.lock().expect("ParallelismBudget mutex poisoned");
+    let mut b = lock_budget();
     let b = b.as_mut().unwrap();
     b.current_concurrent = b.max_concurrent;
     b.recent_success_rate = 1.0;

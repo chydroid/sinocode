@@ -4783,9 +4783,32 @@ async fn main_inner() -> anyhow::Result<()> {
     // ── 解析命令行参数 ──
     let cli = pre_cli?;
 
+    // R4-BUG-010 修复：校验 max_iterations >= 1。
+    // AgentLoopConfig::validate() 禁止 0，但 AgentLoop::new 不调用 validate，
+    // 0 会静默通过导致空任务。此处提前拦截，给出明确错误。
+    if cli.max_iterations == 0 {
+        anyhow::bail!("--max-iterations 不能为 0，最小值为 1");
+    }
+
     // ── 运行时前置初始化（G17 权限加固 + G18 启动打点 + G20 配置重载回调） ──
     // 借鉴 jcode 启动流程：在日志系统就绪后、业务逻辑前执行一键加固和打点
     cncoder_core::init_runtime_prerequisites("cli");
+
+    // R3 接入 restart_snapshot（崩溃恢复）：
+    // 启动时检测上次是否崩溃退出，若是则提示用户可恢复的会话 ID。
+    // 注意：此处仅提示，不强制恢复——用户可能已经通过 --resume <id> 显式指定。
+    // 真正的自动恢复逻辑在下方会话创建后判断（避免与 --resume 冲突）。
+    let crash_recovery_session: Option<String> = if cncoder_core::is_crash_recovery() {
+        cncoder_core::get_restorable_session()
+    } else {
+        None
+    };
+    if let Some(ref sid) = crash_recovery_session {
+        println!("⚠️  检测到上次进程异常退出（崩溃恢复模式）");
+        println!("    可恢复的会话 ID: {}", sid);
+        println!("    使用 /resume {} 或重新启动时加 --resume {} 恢复该会话", sid, sid);
+        println!();
+    }
 
     // ── 加载配置（供子命令和主流程使用） ──
     let config = CnCoderConfig::load();
@@ -4906,7 +4929,10 @@ async fn main_inner() -> anyhow::Result<()> {
             permission_mode,
             output_format,
             working_dir: cli.project.clone(),
-            model: if cli.model != "gpt-4o" {
+            model: if cli.model != "gpt-5.4" {
+                // R4-BUG-006 修复：原比较 "gpt-4o" 与实际默认值 "gpt-5.4" 不匹配，
+                // 导致逻辑反转——用户不传 --model 时反而覆盖配置默认值，
+                // 用户传 --model gpt-4o 时反而使用配置默认值。改为匹配实际 default_value。
                 Some(cli.model.clone())
             } else {
                 None
@@ -4989,6 +5015,10 @@ async fn main_inner() -> anyhow::Result<()> {
 
     // ── 恢复会话 ──
     if let Some(ref resume_arg) = cli.resume {
+        // R4-BUG-005 修复：空字符串 resume 参数应明确报错
+        if resume_arg.trim().is_empty() {
+            anyhow::bail!("--resume 参数不能为空");
+        }
         // 支持 --resume last 恢复最近一次会话
         let session_id = if resume_arg == "last" {
             // 读取 last_session 文件
@@ -5048,7 +5078,17 @@ async fn main_inner() -> anyhow::Result<()> {
                         };
                     }
                     Err(e) => {
-                        println!("[警告] 恢复会话失败: {}，将创建新会话", e);
+                        // R4-BUG-004 修复：显式 --resume <id> 加载失败应报错退出，
+                        // 而非静默创建新会话。仅 --resume last 找不到记录时允许降级。
+                        if resume_arg == "last" {
+                            println!("[警告] 恢复最近会话失败: {}，将创建新会话", e);
+                        } else {
+                            anyhow::bail!(
+                                "恢复会话失败 (ID: {}): {}\n\
+                                请检查会话 ID 是否正确，使用 /list 查看可用会话",
+                                session_id, e
+                            );
+                        }
                     }
                 }
             }
@@ -5084,6 +5124,26 @@ async fn main_inner() -> anyhow::Result<()> {
     // ── 设置 Agent 努力级别 ──
     if let Some(ref effort) = cli.effort {
         session.set_agent_effort_level(effort);
+    }
+
+    // R3 接入 restart_snapshot（崩溃恢复）：
+    // 会话完全初始化后，保存当前活跃会话快照。
+    // 若进程崩溃，下次启动时可通过 is_crash_recovery() 检测并恢复此 session_id。
+    // 此处保存的快照在 REPL 正常退出前会通过 clear_snapshot() 清除；
+    // 仅当进程异常终止（崩溃/被 kill）时快照才会残留，触发下次启动恢复。
+    {
+        let sid = session.session_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let display_name = session.messages.first()
+            .and_then(|m| match &m.content {
+                cncoder_models::types::MessageContent::Text(t) => Some(t.chars().take(80).collect::<String>()),
+                _ => None,
+            });
+        let _ = cncoder_core::save_current_snapshot(vec![
+            cncoder_core::RestartSnapshotSession {
+                session_id: sid,
+                display_name,
+            },
+        ]);
     }
 
     // ── 单次任务模式 ──
@@ -5290,6 +5350,12 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
             println!("[Dreaming] 已从本次会话提取 {} 条记忆", new_memories.len());
         }
     }
+
+    // R3 接入 restart_snapshot（崩溃恢复）：
+    // 正常退出时清除快照，避免下次启动误触发恢复。
+    // 仅当进程异常终止（panic/被 kill/断电）时快照才会残留，
+    // 下次启动通过 is_crash_recovery() 检测残留快照的 PID 是否已不存活来判定崩溃。
+    cncoder_core::clear_snapshot();
 
     Ok(())
 }

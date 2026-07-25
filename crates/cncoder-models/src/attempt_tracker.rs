@@ -152,9 +152,14 @@ fn registry() -> &'static Mutex<HashMap<String, AttemptHistory>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// BUG-046 修复：Mutex 中毒恢复，避免级联 panic
+fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<String, AttemptHistory>> {
+    registry().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 记录一次尝试
 pub fn record_attempt(session_id: &str, record: AttemptRecord) {
-    let mut reg = registry().lock().expect("AttemptTracker mutex poisoned");
+    let mut reg = lock_registry();
     let history = reg
         .entry(session_id.to_string())
         .or_insert_with(AttemptHistory::default);
@@ -221,13 +226,13 @@ pub fn record_failure(
 
 /// 获取会话的尝试历史
 pub fn get_history(session_id: &str) -> Option<AttemptHistory> {
-    let reg = registry().lock().expect("AttemptTracker mutex poisoned");
+    let reg = lock_registry();
     reg.get(session_id).cloned()
 }
 
 /// 获取当前连续失败次数
 pub fn consecutive_failures(session_id: &str) -> u32 {
-    let reg = registry().lock().expect("AttemptTracker mutex poisoned");
+    let reg = lock_registry();
     reg.get(session_id)
         .map(|h| h.consecutive_failures)
         .unwrap_or(0)
@@ -235,7 +240,7 @@ pub fn consecutive_failures(session_id: &str) -> u32 {
 
 /// 是否应触发故障转移
 pub fn should_failover(session_id: &str) -> bool {
-    let reg = registry().lock().expect("AttemptTracker mutex poisoned");
+    let reg = lock_registry();
     reg.get(session_id)
         .map(|h| h.should_failover())
         .unwrap_or(false)
@@ -243,7 +248,7 @@ pub fn should_failover(session_id: &str) -> bool {
 
 /// 是否应放弃重试
 pub fn should_give_up(session_id: &str, max_consecutive_failures: u32) -> bool {
-    let reg = registry().lock().expect("AttemptTracker mutex poisoned");
+    let reg = lock_registry();
     reg.get(session_id)
         .map(|h| h.should_give_up(max_consecutive_failures))
         .unwrap_or(false)
@@ -251,7 +256,7 @@ pub fn should_give_up(session_id: &str, max_consecutive_failures: u32) -> bool {
 
 /// 清空会话历史
 pub fn clear_history(session_id: &str) {
-    let mut reg = registry().lock().expect("AttemptTracker mutex poisoned");
+    let mut reg = lock_registry();
     if let Some(h) = reg.get_mut(session_id) {
         h.clear();
     }
@@ -259,13 +264,13 @@ pub fn clear_history(session_id: &str) {
 
 /// 移除会话条目
 pub fn remove_session(session_id: &str) {
-    let mut reg = registry().lock().expect("AttemptTracker mutex poisoned");
+    let mut reg = lock_registry();
     reg.remove(session_id);
 }
 
 /// 生成摘要报告
 pub fn summary_report(session_id: &str) -> Option<String> {
-    let reg = registry().lock().expect("AttemptTracker mutex poisoned");
+    let reg = lock_registry();
     let h = reg.get(session_id)?;
 
     Some(format!(

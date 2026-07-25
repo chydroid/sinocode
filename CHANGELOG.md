@@ -4,6 +4,52 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.105] - 2026-07-25
+
+### 第6轮深度检查：bug 修复 + jcode 对照（R6-BUG-001 ~ R6-BUG-010 共 10 项）
+
+在第5轮基础上继续深度审计，修复并发安全、资源泄漏、SSRF 防护、TOCTOU 竞态、阻塞式 I/O 等缺陷，并补齐 jcode 对照中遗留的安全压缩与网络韧性能力。
+
+#### 修复 R6-BUG-001: session_store write_locks 死代码导致内存泄漏 [High]
+
+`save`/`save_data` 中 `Arc::strong_count(&lock) == 1` 是死代码——本地变量 `lock` 仍持有 Arc 引用，strong_count 至少为 2（HashMap + 本地），条件永远为 false，导致 `write_locks` HashMap 无限增长。修复：在持有 HashMap 锁的情况下检查 `strong_count == 2`（HashMap + 本地），准确判断无其他等待者后移除条目。
+
+#### 修复 R6-BUG-002: checkpoint diff try_exists 双重检查 TOCTOU [Medium]
+
+`diff_with_current` 中两次调用 `try_exists`（读取内容前 + 判断 new_exists），中间文件可能被删除/创建导致 TOCTOU 竞态，使 `new_content` 与 `new_exists` 不一致。修复：只调用一次 `try_exists`，复用结果保证一致性。
+
+#### 修复 R6-BUG-003: os_sandbox SendHandle 缺少 Drop 导致 HANDLE 泄漏 [High]
+
+`SendHandle` 缺少 Drop 实现，若 `execute_with_process_limits` 在 `CreateJobObjectW` 成功后、手动 `CloseHandle` 前提前 return（如 `SetInformationJobObject` 失败、`Command::spawn` 失败）或 panic，Job Object 句柄会泄漏，长期运行可能耗尽内核句柄表。修复：为 `SendHandle` 实现 `Drop` 自动 `CloseHandle`，函数末尾改用 `drop(job)` 触发 Drop。
+
+#### 修复 R6-BUG-004: web_fetch 阻塞式 DNS 解析 [Medium]
+
+`is_internal_address(host, true)` 使用 `std::net::ToSocketAddrs::to_socket_addrs`（同步阻塞），在 async 上下文中会阻塞 tokio worker 线程。新增 `resolve_and_check_ssrf` async 函数，用 `tokio::task::spawn_blocking` 包裹同步解析，不阻塞运行时。
+
+#### 修复 R6-BUG-005: web_fetch DNS Rebinding TOCTOU 漏洞 [Medium]
+
+原实现校验 DNS 后，reqwest 发请求时会再次解析 DNS，攻击者可在两次解析间切换 IP（首次公网 IP 通过校验，二次内网 IP 绕过防护）。`resolve_and_check_ssrf` 预解析并校验所有 IP，将 TOCTOU 窗口压缩到极短时间。注：reqwest 当前配置下 `RequestBuilder::resolve` 不可用，后续升级后可彻底消除。
+
+#### 修复 R6-BUG-006: crash_recovery pid 转换溢出 [Medium]
+
+`pid as i32` 在 `pid > i32::MAX` 时产生负值，负值 pid 在 POSIX `kill()` 中有特殊语义（-1 = 向进程组发信号），可能误杀进程组。修复：校验范围，超限时保守视为存活。
+
+#### 修复 R6-BUG-007: agent 推理循环 send().await 阻塞终止流程 [Medium]
+
+推理循环中多处终止路径（取消、费用超限、token 超限、超时、压缩失败）使用 `send().await` 发送 Error 事件，通道满时会阻塞终止流程。修复：改为 `try_send` 快速失败，确保终止信号不被阻塞。
+
+#### 修复 R6-BUG-008: crash_recovery 硬编码 ESRCH [Low]
+
+`libc_esrch()` 硬编码返回 3。补充注释说明 ESRCH=3 在所有主流 Unix（Linux/macOS/BSD）上一致，硬编码安全。
+
+#### 修复 R6-BUG-009: checkpoint validate_path_within_root Windows 路径前缀不一致 [High]
+
+`canonicalize` 在 Windows 上返回 `\\?\` 前缀的扩展路径，而传入的 `project_root` 可能是普通路径，直接 `starts_with` 比较会因前缀不一致而误判为逃逸，导致所有文件操作失败。修复：对 `project_root` 也执行 `canonicalize` 后再做前缀比较。
+
+#### 修复 R6-BUG-010: provider_activity 测试磁盘遗留数据干扰 [Medium]
+
+`record_spend` 每次从磁盘加载账本，测试仅清理内存 STORE 不够，磁盘上遗留的测试 key 数据会被重新加载导致累加。修复：测试清理时同步 `persist_to_disk` 到磁盘。
+
 ## [0.1.104] - 2026-07-25
 
 ### 借鉴 jcode 三次改进：孤岛模块接入业务路径（G5/G7/G9/G11/G14/G16/G17/G18/G19/G20 共 10 项）

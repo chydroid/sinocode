@@ -418,11 +418,107 @@ impl PersistentMemoryStore {
             tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
             e.into_inner()
         });
+
+        // PERSIST-BUG-002 修复：先查询条目信息，用于同步删除 Markdown 章节
+        let entry_info: Option<(MemoryCategory, Option<String>)> = conn
+            .query_row(
+                "SELECT category, task_id FROM memories WHERE id = ?1",
+                params![id],
+                |row| {
+                    let cat_str: String = row.get(0)?;
+                    let task_id: Option<String> = row.get(1)?;
+                    let category = match cat_str.as_str() {
+                        "project" => MemoryCategory::Project,
+                        "checkpoint" => MemoryCategory::Checkpoint,
+                        "note" => MemoryCategory::Note,
+                        "task_progress" => MemoryCategory::TaskProgress,
+                        "decision" => MemoryCategory::Decision,
+                        _ => MemoryCategory::Note,
+                    };
+                    Ok((category, task_id))
+                },
+            )
+            .ok();
+
         let affected = conn
             .execute("DELETE FROM memories WHERE id = ?1", params![id])
             .map_err(|e| CoreError::Internal(format!("删除记忆失败: {}", e)))?;
         drop(conn);
+
+        // PERSIST-BUG-002 修复：同步从 Markdown 文件移除对应章节
+        if affected > 0 {
+            if let Some((category, task_id)) = entry_info {
+                if let Err(e) = self.remove_entry_from_markdown(id, category, task_id) {
+                    tracing::warn!(
+                        "从 Markdown 移除条目 {} 失败（SQLite 已删除）: {}",
+                        id, e
+                    );
+                }
+            }
+        }
+
         Ok(affected > 0)
+    }
+
+    /// PERSIST-BUG-002 修复：从 Markdown 文件中移除指定 id 的章节
+    ///
+    /// 按 `{{id:xxx}}` marker 定位章节，移除该章节（含分隔空行）。
+    fn remove_entry_from_markdown(
+        &self,
+        id: &str,
+        category: MemoryCategory,
+        task_id: Option<String>,
+    ) -> CoreResult<()> {
+        if self.storage_dir.as_os_str().is_empty() {
+            return Ok(());
+        }
+
+        // 构造一个临时 entry 用于计算路径
+        let temp_entry = MemoryEntry {
+            id: id.to_string(),
+            category,
+            task_id,
+            title: String::new(),
+            content: String::new(),
+            tags: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            reference_count: 0,
+        };
+        let md_path = self.markdown_path_for(&temp_entry)?;
+
+        let mut existing = match Self::read_markdown_sections(&md_path) {
+            Ok(sections) => sections,
+            Err(_) => return Ok(()), // 文件不存在视为已删除
+        };
+
+        let marker = format!("{{{{id:{}}}}}", id);
+        let before_len = existing.len();
+        existing.retain(|section| !section.contains(&marker));
+
+        if existing.len() == before_len {
+            // 未找到章节，无需写回
+            return Ok(());
+        }
+
+        // 写回文件（与 sync_entry_to_markdown 一致的标题行）
+        let title_line = match category {
+            MemoryCategory::Project => "# 项目记忆（MEMORY.md）\n\n> 持久项目知识、规则、架构决策。可手动编辑。\n",
+            MemoryCategory::Checkpoint => "# 会话检查点\n\n> 自动维护的会话状态快照。\n",
+            MemoryCategory::Note => "# 临时笔记\n\n> 临时记录区。\n",
+            MemoryCategory::TaskProgress => "# 任务进度\n\n> 每个任务的进度日志。\n",
+            MemoryCategory::Decision => "# 关键决策\n\n> 自动维护的决策记录。\n",
+        };
+        let mut content = title_line.to_string();
+        for section in &existing {
+            content.push_str(section);
+            content.push_str("\n\n");
+        }
+        if let Some(parent) = md_path.parent() {
+            std::fs::create_dir_all(parent).map_err(CoreError::IoError)?;
+        }
+        std::fs::write(&md_path, &content).map_err(CoreError::IoError)?;
+        Ok(())
     }
 
     /// 全文检索（FTS5 + LIKE 兜底）

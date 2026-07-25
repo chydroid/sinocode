@@ -154,7 +154,8 @@ impl CompactionEventTracker {
 
     /// 记录一次压缩事件
     pub fn record(&self, event: CompactionEvent) {
-        let mut events = self.events.lock().expect("CompactionEventTracker mutex poisoned");
+        // CONC-BUG-009 修复：Mutex 中毒恢复，避免压缩流程 panic 级联扩散
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
 
         // 记录压缩指标
         if let Some(saved) = event.tokens_saved {
@@ -177,7 +178,7 @@ impl CompactionEventTracker {
 
     /// 获取压缩统计快照
     pub fn stats(&self) -> CompactionStats {
-        let events = self.events.lock().expect("CompactionEventTracker mutex poisoned");
+        let events = self.events.lock().unwrap_or_else(|e| e.into_inner());
 
         let total_compactions = events.len();
         let total_tokens_saved: u64 = events
@@ -216,7 +217,7 @@ impl CompactionEventTracker {
     pub fn history(&self) -> Vec<CompactionEvent> {
         self.events
             .lock()
-            .expect("CompactionEventTracker mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -224,7 +225,7 @@ impl CompactionEventTracker {
     pub fn clear(&self) {
         self.events
             .lock()
-            .expect("CompactionEventTracker mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
 }
@@ -262,7 +263,7 @@ pub fn record_global(session_id: &str, event: CompactionEvent) {
     };
     let mut trackers = global_trackers()
         .lock()
-        .expect("CompactionEvent global mutex poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     let tracker = trackers
         .entry(sid.to_string())
         .or_insert_with(CompactionEventTracker::new);
@@ -273,7 +274,7 @@ pub fn record_global(session_id: &str, event: CompactionEvent) {
 pub fn stats_for(session_id: &str) -> Option<CompactionStats> {
     let trackers = global_trackers()
         .lock()
-        .expect("CompactionEvent global mutex poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     trackers.get(session_id).map(|t| t.stats())
 }
 
@@ -281,7 +282,7 @@ pub fn stats_for(session_id: &str) -> Option<CompactionStats> {
 pub fn history_for(session_id: &str) -> Vec<CompactionEvent> {
     let trackers = global_trackers()
         .lock()
-        .expect("CompactionEvent global mutex poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     trackers
         .get(session_id)
         .map(|t| t.history())
@@ -292,7 +293,7 @@ pub fn history_for(session_id: &str) -> Vec<CompactionEvent> {
 pub fn forget(session_id: &str) {
     let mut trackers = global_trackers()
         .lock()
-        .expect("CompactionEvent global mutex poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     trackers.remove(session_id);
 }
 

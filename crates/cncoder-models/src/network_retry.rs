@@ -17,6 +17,80 @@
 use std::time::Duration;
 use tokio::time::sleep;
 
+/// J5-005 借鉴 jcode `retry_after.rs`：HTTP `Retry-After` 头解析的硬上限。
+///
+/// 防止恶意/错误配置的服务端通过返回超长 Retry-After（如 "86400" 秒 = 1 天）
+/// 冻结客户端。超过此上限的等待会被截断到此值。
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// J5-005 借鉴 jcode `retry_after`：解析 HTTP `Retry-After` 头。
+///
+/// 支持两种格式（RFC 7231 §7.1.3）：
+/// 1. delta-seconds：`"7"` → 等待 7 秒
+/// 2. HTTP-date：`"Wed, 21 Oct 2026 07:28:00 GMT"` → 等待到该时间点
+///
+/// 返回值受 `MAX_RETRY_AFTER` 上限约束。
+///
+/// # 参数
+/// - `headers`: HTTP 响应头
+///
+/// # 返回
+/// - `Some(Duration)`: 解析成功，等待指定时长（不超过 60s）
+/// - `None`: 头不存在或解析失败
+pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?;
+    let value_str = value.to_str().ok()?;
+
+    // 尝试 1：delta-seconds 格式
+    if let Ok(secs) = value_str.trim().parse::<u64>() {
+        let duration = Duration::from_secs(secs);
+        return Some(min_duration(duration, MAX_RETRY_AFTER));
+    }
+
+    // 尝试 2：HTTP-date 格式（IMF-fixdate，如 "Wed, 21 Oct 2026 07:28:00 GMT"）
+    // 使用 chrono::DateTime::parse_from_rfc2822 解析（RFC 2822 与 IMF-fixdate 兼容）
+    if let Ok(date) = chrono::DateTime::parse_from_rfc2822(value_str.trim()) {
+        let now = chrono::Utc::now();
+        if date > now {
+            let diff = date.signed_duration_since(now);
+            // chrono Duration → std Duration，负值或零已过滤
+            let std_diff = diff.to_std().unwrap_or(Duration::ZERO);
+            return Some(min_duration(std_diff, MAX_RETRY_AFTER));
+        }
+        // date 已过去，不等待
+        return Some(Duration::ZERO);
+    }
+
+    None
+}
+
+/// 返回两个 Duration 中较小的那个
+fn min_duration(a: Duration, b: Duration) -> Duration {
+    if a < b { a } else { b }
+}
+
+/// J5-005 借鉴 jcode `retry_delay`：根据重试次数和服务端提示计算重试延迟。
+///
+/// 优先使用服务端 `Retry-After` 提示（受 `MAX_RETRY_AFTER` 上限约束），
+/// 无提示时回退到指数退避 + 抖动。
+///
+/// # 参数
+/// - `attempt`: 当前重试次数（0 = 首次失败后）
+/// - `base_ms`: 指数退避的基准毫秒数
+/// - `server_hint`: 服务端 `Retry-After` 提示（可选）
+///
+/// # 返回
+/// 计算后的等待时长
+pub fn retry_delay(attempt: u32, base_ms: u64, server_hint: Option<Duration>) -> Duration {
+    if let Some(hint) = server_hint {
+        return min_duration(hint, MAX_RETRY_AFTER);
+    }
+    // 指数退避：base_ms * 2^attempt，上限 30s
+    let delay_ms = base_ms.saturating_mul(2u64.saturating_pow(attempt));
+    let capped = Duration::from_millis(delay_ms.min(30_000));
+    jitter_duration(capped)
+}
+
 /// 网络等待计划描述。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkWaitPlan {
@@ -356,5 +430,97 @@ mod tests {
         let plan = wait_plan();
         assert!(!plan.reason.is_empty());
         assert!(!plan.listener_summary.is_empty());
+    }
+
+    // =====================================================================
+    // J5-005: Retry-After 头解析测试
+    // =====================================================================
+
+    #[test]
+    fn retry_after_parses_delta_seconds() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn retry_after_parses_http_date() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        // 未来 10 秒的 HTTP-date
+        let future = chrono::Utc::now() + chrono::Duration::seconds(10);
+        let date_str = future.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        headers.insert(reqwest::header::RETRY_AFTER, date_str.parse().unwrap());
+        let parsed = retry_after(&headers).expect("应解析成功");
+        // 应在 0-60s 之间（受 MAX_RETRY_AFTER 上限约束）
+        assert!(parsed <= Duration::from_secs(60));
+        assert!(parsed > Duration::ZERO);
+    }
+
+    #[test]
+    fn retry_after_caps_at_max() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        // 86400 秒 = 1 天，应被截断到 60s
+        headers.insert(reqwest::header::RETRY_AFTER, "86400".parse().unwrap());
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn retry_after_returns_none_when_absent() {
+        let headers = reqwest::header::HeaderMap::new();
+        assert_eq!(retry_after(&headers), None);
+    }
+
+    #[test]
+    fn retry_after_returns_none_for_invalid() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "not a date".parse().unwrap());
+        assert_eq!(retry_after(&headers), None);
+    }
+
+    #[test]
+    fn retry_after_past_date_returns_zero() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        // 过去的时间，应返回 0（不等待）
+        let past = chrono::Utc::now() - chrono::Duration::seconds(60);
+        let date_str = past.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        headers.insert(reqwest::header::RETRY_AFTER, date_str.parse().unwrap());
+        assert_eq!(retry_after(&headers), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn retry_delay_uses_server_hint() {
+        let hint = Some(Duration::from_secs(5));
+        let delay = retry_delay(0, 1000, hint);
+        assert_eq!(delay, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn retry_delay_caps_server_hint() {
+        let hint = Some(Duration::from_secs(120));
+        let delay = retry_delay(0, 1000, hint);
+        // 服务端提示超 60s 上限应被截断
+        assert_eq!(delay, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn retry_delay_falls_back_to_exponential_backoff() {
+        // 无服务端提示时使用指数退避
+        let delay0 = retry_delay(0, 1000, None);
+        let delay1 = retry_delay(1, 1000, None);
+        let delay2 = retry_delay(2, 1000, None);
+        // 基准 1000ms，2^attempt 倍增
+        // delay0 = 1000ms * 0.8-1.2 jitter
+        // delay1 = 2000ms * 0.8-1.2 jitter
+        // delay2 = 4000ms * 0.8-1.2 jitter
+        assert!(delay0.as_millis() >= 800 && delay0.as_millis() <= 1200);
+        assert!(delay1.as_millis() >= 1600 && delay1.as_millis() <= 2400);
+        assert!(delay2.as_millis() >= 3200 && delay2.as_millis() <= 4800);
+    }
+
+    #[test]
+    fn retry_delay_caps_at_30s() {
+        // 高 attempt 不应超过 30s
+        let delay = retry_delay(20, 1000, None);
+        assert!(delay <= Duration::from_secs(30));
     }
 }

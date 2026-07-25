@@ -171,21 +171,26 @@ fn global_embedder() -> &'static Mutex<Box<dyn Embedder>> {
     GLOBAL_EMBEDDER.get_or_init(|| Mutex::new(Box::new(LocalEmbedder::default())))
 }
 
+/// BUG-046 修复：Mutex 中毒恢复，避免级联 panic
+fn lock_embedder() -> std::sync::MutexGuard<'static, Box<dyn Embedder>> {
+    global_embedder().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 设置全局 Embedder（用于切换到 ONNX 等后端）
 pub fn set_global_embedder(embedder: Box<dyn Embedder>) {
-    let mut guard = global_embedder().lock().expect("GlobalEmbedder mutex poisoned");
+    let mut guard = lock_embedder();
     *guard = embedder;
 }
 
 /// 使用全局 Embedder 嵌入文本
 pub fn embed(text: &str) -> EmbeddingVec {
-    let guard = global_embedder().lock().expect("GlobalEmbedder mutex poisoned");
+    let guard = lock_embedder();
     guard.embed(text)
 }
 
 /// 使用全局 Embedder 批量嵌入
 pub fn embed_batch(texts: &[&str]) -> Vec<EmbeddingVec> {
-    let guard = global_embedder().lock().expect("GlobalEmbedder mutex poisoned");
+    let guard = lock_embedder();
     guard.embed_batch(texts)
 }
 
@@ -199,7 +204,7 @@ pub fn is_model_available(_model_dir: Option<&std::path::Path>) -> bool {
 
 /// 获取当前全局 Embedder 的后端名称
 pub fn current_backend() -> String {
-    let guard = global_embedder().lock().expect("GlobalEmbedder mutex poisoned");
+    let guard = lock_embedder();
     guard.backend_name().to_string()
 }
 

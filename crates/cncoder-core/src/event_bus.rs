@@ -29,8 +29,15 @@ struct EventBusInner {
     sender: broadcast::Sender<BusEvent>,
 }
 
+/// CONC-BUG-006 修复：Mutex 中毒恢复。原代码在任意订阅者回调 panic 后会导致
+/// 后续所有 publish/subscribe 调用级联 panic，整个事件总线瘫痪。
+/// 改为 `into_inner()` 恢复。
+fn lock_bus() -> std::sync::MutexGuard<'static, Option<EventBusInner>> {
+    BUS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn ensure_init() {
-    let mut bus = BUS.lock().expect("EventBus mutex poisoned");
+    let mut bus = lock_bus();
     if bus.is_none() {
         let (sender, _) = broadcast::channel(CHANNEL_CAPACITY);
         *bus = Some(EventBusInner { sender });
@@ -162,7 +169,7 @@ impl Subscription {
 /// 所有订阅者都会收到事件副本。无订阅者时事件被丢弃。
 pub fn publish(event: BusEvent) {
     ensure_init();
-    let bus = BUS.lock().expect("EventBus mutex poisoned");
+    let bus = lock_bus();
     if let Some(bus) = bus.as_ref() {
         let subscriber_count = bus.sender.receiver_count();
         if subscriber_count == 0 {
@@ -186,7 +193,7 @@ pub fn publish(event: BusEvent) {
 /// 可同时存在多个订阅者。
 pub fn subscribe() -> Subscription {
     ensure_init();
-    let bus = BUS.lock().expect("EventBus mutex poisoned");
+    let bus = lock_bus();
     let rx = bus.as_ref().unwrap().sender.subscribe();
     debug!("EventBus 新订阅者，当前订阅者数: {}", rx.len());
     Subscription {
@@ -197,7 +204,7 @@ pub fn subscribe() -> Subscription {
 
 /// 获取当前订阅者数量
 pub fn subscriber_count() -> usize {
-    let bus = BUS.lock().expect("EventBus mutex poisoned");
+    let bus = lock_bus();
     bus.as_ref().map(|b| b.sender.receiver_count()).unwrap_or(0)
 }
 

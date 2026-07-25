@@ -22,7 +22,7 @@ use tracing::{debug, info};
 static REGISTRY: Mutex<Option<HashMap<String, Mission>>> = Mutex::new(None);
 
 fn ensure_init() {
-    let mut reg = REGISTRY.lock().expect("MissionRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     if reg.is_none() {
         *reg = Some(HashMap::new());
     }
@@ -131,7 +131,7 @@ impl Mission {
 pub fn create(session_id: &str, objective: impl Into<String>) -> Mission {
     ensure_init();
     let mission = Mission::new(session_id, objective);
-    let mut reg = REGISTRY.lock().expect("MissionRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
     reg.insert(session_id.to_string(), mission.clone());
     info!("使命已创建: session={}, objective={}", session_id, mission.objective);
@@ -141,7 +141,7 @@ pub fn create(session_id: &str, objective: impl Into<String>) -> Mission {
 /// 设置长程意图（借鉴 jcode `long_horizon_intent`）
 pub fn set_long_horizon_intent(session_id: &str, intent: impl Into<String>) -> bool {
     ensure_init();
-    let mut reg = REGISTRY.lock().expect("MissionRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
     if let Some(mission) = reg.get_mut(session_id) {
         mission.long_horizon_intent = intent.into();
@@ -160,7 +160,7 @@ pub fn add_checkpoint(
     total_steps: Option<usize>,
 ) -> Option<MissionCheckpoint> {
     ensure_init();
-    let mut reg = REGISTRY.lock().expect("MissionRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
     let mission = reg.get_mut(session_id)?;
 
@@ -195,7 +195,7 @@ pub fn add_checkpoint(
 /// 更新状态（借鉴 jcode `MissionStatus` 转换）
 pub fn set_status(session_id: &str, status: MissionStatus) -> bool {
     ensure_init();
-    let mut reg = REGISTRY.lock().expect("MissionRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
     if let Some(mission) = reg.get_mut(session_id) {
         let old = mission.status;
@@ -217,7 +217,7 @@ pub fn set_status(session_id: &str, status: MissionStatus) -> bool {
 /// 设置阻塞原因
 pub fn set_blocked(session_id: &str, reason: impl Into<String>) -> bool {
     ensure_init();
-    let mut reg = REGISTRY.lock().expect("MissionRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
     if let Some(mission) = reg.get_mut(session_id) {
         mission.status = MissionStatus::Blocked;
@@ -232,7 +232,7 @@ pub fn set_blocked(session_id: &str, reason: impl Into<String>) -> bool {
 /// 添加标签
 pub fn add_tag(session_id: &str, tag: impl Into<String>) -> bool {
     ensure_init();
-    let mut reg = REGISTRY.lock().expect("MissionRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
     if let Some(mission) = reg.get_mut(session_id) {
         let tag = tag.into();
@@ -249,7 +249,7 @@ pub fn add_tag(session_id: &str, tag: impl Into<String>) -> bool {
 /// 获取使命快照
 pub fn get(session_id: &str) -> Option<Mission> {
     ensure_init();
-    let reg = REGISTRY.lock().expect("MissionRegistry mutex poisoned");
+    let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     reg.as_ref()?.get(session_id).cloned()
 }
 
@@ -341,7 +341,7 @@ pub fn summary_report(session_id: &str) -> String {
 /// 获取所有活跃使命的 session_id
 pub fn active_sessions() -> Vec<String> {
     ensure_init();
-    let reg = REGISTRY.lock().expect("MissionRegistry mutex poisoned");
+    let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     reg.as_ref()
         .map(|reg| {
             reg.iter()
@@ -360,7 +360,7 @@ pub fn active_sessions() -> Vec<String> {
 /// 清理会话的使命（会话结束时调用）
 pub fn forget(session_id: &str) {
     ensure_init();
-    let mut reg = REGISTRY.lock().expect("MissionRegistry mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(reg) = reg.as_mut() {
         if reg.remove(session_id).is_some() {
             debug!("使命已清理: session={}", session_id);

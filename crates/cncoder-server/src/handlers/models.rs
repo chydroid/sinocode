@@ -27,7 +27,8 @@ pub async fn list_models(
             let available_models = router.list_models(name)?;
             Some(ModelInfo {
                 provider: name.to_string(),
-                provider_type: format!("{:?}", provider.provider_type()),
+                // BUG-024 修复：使用 as_str() 返回稳定字符串，避免 Debug 格式不稳定
+                provider_type: provider.provider_type().as_str().to_string(),
                 default_model: provider.default_model().to_string(),
                 available_models: available_models.to_vec(),
             })

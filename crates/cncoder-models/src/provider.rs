@@ -108,6 +108,38 @@ pub enum ProviderType {
     Custom(String),
 }
 
+impl ProviderType {
+    /// 返回 ProviderType 的稳定字符串标识，用于持久化（如 source_key、配置序列化）。
+    ///
+    /// **不要使用 `format!("{:?}", self)`** 作为持久化键——Debug 格式会随
+    /// 枚举变体重命名/字段变化而改变，导致历史数据失效。
+    /// 此方法返回稳定的 snake_case 标识符，Custom 变体返回其内部字符串。
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::OpenAI => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Ollama => "ollama",
+            Self::LMStudio => "lmstudio",
+            Self::DeepSeek => "deepseek",
+            Self::Qwen => "qwen",
+            Self::Zhipu => "zhipu",
+            Self::Wenxin => "wenxin",
+            Self::OpenRouter => "openrouter",
+            Self::Groq => "groq",
+            Self::Mistral => "mistral",
+            Self::Together => "together",
+            Self::Fireworks => "fireworks",
+            Self::Cohere => "cohere",
+            Self::Moonshot => "moonshot",
+            Self::MiniMax => "minimax",
+            Self::Baichuan => "baichuan",
+            Self::StepFun => "stepfun",
+            Self::Vllm => "vllm",
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+}
+
 // =============================================================================
 // 模型提供商配置
 // =============================================================================
@@ -652,6 +684,16 @@ const DEFAULT_MAX_RETRIES: u32 = 3;
 /// R10-F16: 流式推理超时时间（秒），与错误消息保持同步
 const STREAM_TIMEOUT_SECS: u64 = 300;
 
+/// R4-BUG-011 修复：SSE 缓冲区上限（10 MB）。
+///
+/// 三个 SSE 解析器（OpenAi / Anthropic / Wenxin）的 `buffer: String` 在
+/// 持续接收字节但未遇到 `\n\n` 事件分隔符时会无限增长。正常情况下单条
+/// SSE 事件远小于 1 MB，10 MB 已是极端宽松的上限。
+///
+/// 超过上限通常意味着上游发送了格式错误的数据（缺少 `\n\n` 分隔符）、
+/// 连接被劫持或服务端 bug。直接返回错误比 OOM 更安全。
+const SSE_MAX_BUFFER_SIZE: usize = 10 * 1024 * 1024;
+
 /// R16-F1: 脱敏 URL 中的敏感查询参数
 ///
 /// reqwest 错误的 Display 会输出完整 URL，文心一言等 Provider 将
@@ -666,13 +708,21 @@ fn mask_url_secrets(s: &str) -> String {
     for param in SENSITIVE_PARAMS {
         // 匹配 `param=value` 模式（value 到下一个 & 或字符串末尾）
         let needle = format!("{}=", param);
-        while let Some(start) = result.find(&needle) {
+        // R4-BUG-001 修复：原实现 `while let Some(start) = result.find(&needle)`
+        // 在 replace_range 后未推进搜索位置，导致同一 `param=` 被反复匹配，
+        // 形成**无限循环**——文心一言等 Provider 发生任何 HTTP 错误时进程永久挂起。
+        // 修复：记录搜索起点，每次替换后跳过已处理区域。
+        let mut search_from = 0usize;
+        while let Some(rel_start) = result[search_from..].find(&needle) {
+            let start = search_from + rel_start;
             let value_start = start + needle.len();
             let value_end = result[value_start..]
                 .find('&')
                 .map(|p| value_start + p)
                 .unwrap_or(result.len());
             result.replace_range(value_start..value_end, "<redacted>");
+            // 推进搜索位置到替换后的 `<redacted>` 之后，避免重复匹配
+            search_from = value_start + "<redacted>".len();
         }
     }
     result
@@ -1363,6 +1413,14 @@ impl Stream for OpenAiSseStream {
             // 缓冲区中没有完整事件，从底层流读取更多数据
             match this.stream.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(bytes))) => {
+                    // R4-BUG-011 修复：缓冲区上限保护，避免无 \n\n 分隔符时 OOM
+                    if this.buffer.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(ModelError::ParseError(format!(
+                            "SSE 缓冲区超过上限 ({} bytes)，上游数据格式异常（缺少事件分隔符）",
+                            SSE_MAX_BUFFER_SIZE
+                        )))));
+                    }
                     let text = String::from_utf8_lossy(&bytes).to_string();
                     // 统一换行符，简化后续解析
                     this.buffer.push_str(&text.replace("\r\n", "\n"));
@@ -2095,6 +2153,14 @@ impl Stream for AnthropicSseStream {
             // 缓冲区中没有完整事件，从底层流读取更多数据
             match this.stream.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(bytes))) => {
+                    // R4-BUG-011 修复：缓冲区上限保护，避免无 \n\n 分隔符时 OOM
+                    if this.buffer.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(ModelError::ParseError(format!(
+                            "SSE 缓冲区超过上限 ({} bytes)，上游数据格式异常（缺少事件分隔符）",
+                            SSE_MAX_BUFFER_SIZE
+                        )))));
+                    }
                     let text = String::from_utf8_lossy(&bytes).to_string();
                     // 统一换行符，简化后续解析
                     this.buffer.push_str(&text.replace("\r\n", "\n"));
@@ -2709,6 +2775,14 @@ impl Stream for WenxinSseStream {
             // 缓冲区中没有完整事件，从底层流读取更多数据
             match this.stream.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(bytes))) => {
+                    // R4-BUG-011 修复：缓冲区上限保护，避免无 \n\n 分隔符时 OOM
+                    if this.buffer.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(ModelError::ParseError(format!(
+                            "SSE 缓冲区超过上限 ({} bytes)，上游数据格式异常（缺少事件分隔符）",
+                            SSE_MAX_BUFFER_SIZE
+                        )))));
+                    }
                     let text = String::from_utf8_lossy(&bytes).to_string();
                     this.buffer.push_str(&text.replace("\r\n", "\n"));
                     continue;

@@ -17,7 +17,86 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use chrono::{DateTime, Utc};
-use tracing::debug;
+use tracing::{debug, warn};
+
+/// 跨进程文件锁的有效期（秒）。超过此时间的锁文件视为 stale（进程崩溃遗留），
+/// 可被强制覆盖。30 秒足以覆盖正常的 load → modify → persist 流程。
+const LOCK_STALE_SECS: u64 = 30;
+
+/// CONC-BUG-002 修复：跨进程互斥锁。
+///
+/// 原实现 `load_from_disk() → 修改 → persist_to_disk()` 之间无任何同步，
+/// CLI 与 GUI 进程并发调用时会读相同旧数据各自累加后写回，导致后写者覆盖前写者，
+/// 消费记录丢失。此处用 lock 文件 + stale 检测实现简单互斥（不引入 fs2/libc 依赖）。
+///
+/// **注意**：这是 best-effort 锁，不保证强一致性（极端情况下 stale 检测可能误判）。
+/// 对于消费账本这种非关键数据足够；若需强一致应改用 SQLite。
+struct FileLock {
+    path: std::path::PathBuf,
+    _file: std::fs::File,
+}
+
+impl FileLock {
+    fn acquire(lock_path: std::path::PathBuf) -> Option<Self> {
+        // 尝试创建 lock 文件（create_new 保证原子性）
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                // 写入 PID + 时间戳，便于 stale 检测
+                let _ = std::io::Write::write_all(
+                    &mut file,
+                    format!("{}:{}", std::process::id(), Utc::now().timestamp()).as_bytes(),
+                );
+                Some(FileLock {
+                    path: lock_path,
+                    _file: file,
+                })
+            }
+            Err(_) => {
+                // lock 文件已存在，检查是否 stale
+                if let Ok(metadata) = std::fs::metadata(&lock_path) {
+                    if let Ok(modified) = metadata.modified() {
+                        if let Ok(elapsed) = modified.elapsed() {
+                            if elapsed.as_secs() > LOCK_STALE_SECS {
+                                warn!(
+                                    "ProviderActivity 锁文件已 stale（>{}s），强制覆盖",
+                                    LOCK_STALE_SECS
+                                );
+                                let _ = std::fs::remove_file(&lock_path);
+                                // 递归重试一次
+                                return std::fs::OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .open(&lock_path)
+                                    .ok()
+                                    .map(|f| FileLock {
+                                        path: lock_path,
+                                        _file: f,
+                                    });
+                            }
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// 获取账本的跨进程锁（best-effort，失败不阻塞主流程）
+fn acquire_ledger_lock() -> Option<FileLock> {
+    let lock_path = ledger_path().with_extension("json.lock");
+    FileLock::acquire(lock_path)
+}
 
 /// 单个 Provider 的消费统计（借鉴 jcode `ProviderSpend`）
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -73,7 +152,8 @@ fn month_string() -> String {
 
 /// 确保账本已加载到内存（借鉴 jcode `with_fresh_store`）
 fn ensure_loaded() {
-    let mut store = STORE.lock().expect("ProviderActivity mutex poisoned");
+    // CONC-BUG-005 修复：Mutex 中毒恢复
+    let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
     if store.is_none() {
         let loaded = load_from_disk().unwrap_or_default();
         *store = Some(loaded);
@@ -147,7 +227,8 @@ fn roll_spend(spend: &mut ProviderSpend) {
 /// 仅更新最后使用时间，不涉及消费。
 pub fn record_use(source_key: &str) {
     ensure_loaded();
-    let mut store_guard = STORE.lock().expect("ProviderActivity mutex poisoned");
+    // CONC-BUG-005 修复：Mutex 中毒恢复
+    let mut store_guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let store = store_guard.as_mut().unwrap();
 
     let entry = store
@@ -159,6 +240,8 @@ pub fn record_use(source_key: &str) {
     // best-effort 持久化
     let store_clone = store.clone();
     drop(store_guard);
+    // CONC-BUG-002 修复：跨进程锁保护持久化
+    let _lock = acquire_ledger_lock();
     persist_to_disk(&store_clone);
 }
 
@@ -167,10 +250,20 @@ pub fn record_use(source_key: &str) {
 /// # 参数
 /// - `source_key`: provider 标识（如 "openai:gpt-4"、"anthropic:claude-3"）
 /// - `usd`: 消费金额（美元）
+///
+/// # 实现说明（BUG-003 + CONC-BUG-002 修复）
+/// 为避免跨进程并发覆盖（CLI 和 GUI 同时运行时），使用跨进程文件锁
+/// 保护 load → modify → persist 整个临界区。进程内仍用 Mutex 串行化。
 pub fn record_spend(source_key: &str, usd: f64) {
-    ensure_loaded();
-    let mut store_guard = STORE.lock().expect("ProviderActivity mutex poisoned");
-    let store = store_guard.as_mut().unwrap();
+    // 持锁期间完成：加载磁盘最新 → 合并 → 写回磁盘 → 更新内存缓存
+    // CONC-BUG-005 修复：Mutex 中毒恢复
+    let mut store_guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
+
+    // CONC-BUG-002 修复：跨进程文件锁保护临界区
+    let _lock = acquire_ledger_lock();
+
+    // BUG-003 修复：每次都从磁盘重新加载最新账本，避免跨进程覆盖
+    let mut store = load_from_disk().unwrap_or_default();
 
     let entry = store
         .entries
@@ -189,16 +282,17 @@ pub fn record_spend(source_key: &str, usd: f64) {
         source_key, usd, spend.day_usd, spend.month_usd, spend.all_time_usd
     );
 
-    // 持久化
-    let store_clone = store.clone();
-    drop(store_guard);
-    persist_to_disk(&store_clone);
+    // 持久化到磁盘（持锁期间，保证进程内原子性）
+    persist_to_disk(&store);
+
+    // 更新内存缓存（供 spend_snapshot 等读取，避免每次都读磁盘）
+    *store_guard = Some(store);
 }
 
 /// 获取单个 provider 的消费快照（借鉴 jcode `spend_snapshot`）
 pub fn spend_snapshot(source_key: &str) -> Option<ProviderSpend> {
     ensure_loaded();
-    let store_guard = STORE.lock().expect("ProviderActivity mutex poisoned");
+    let store_guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let store = store_guard.as_ref()?;
 
     store
@@ -214,7 +308,7 @@ pub fn spend_snapshot(source_key: &str) -> Option<ProviderSpend> {
 /// 获取所有 provider 的活动记录（借鉴 jcode `all_entries`）
 pub fn all_entries() -> HashMap<String, ProviderActivityEntry> {
     ensure_loaded();
-    let store_guard = STORE.lock().expect("ProviderActivity mutex poisoned");
+    let store_guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let store = store_guard.as_ref().unwrap();
 
     // 对每个 entry 执行 roll_spend
@@ -257,7 +351,7 @@ pub fn summary_text() -> String {
 
 /// 强制重新加载账本（用于配置变更或手动刷新）
 pub fn reload() {
-    let mut store_guard = STORE.lock().expect("ProviderActivity mutex poisoned");
+    let mut store_guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
     *store_guard = load_from_disk();
 }
 
@@ -408,12 +502,16 @@ mod tests {
 
         // 必须先 ensure_loaded，否则 STORE 为 None 时清理无效
         ensure_loaded();
-        // 清除历史（含磁盘已加载内容）
+
+        // R6-BUG-010 修复：record_spend 每次从磁盘加载，仅清理内存 STORE 不够，
+        // 磁盘上遗留的 key1/key2 数据会被重新加载导致累加。必须同步清理磁盘。
         {
             let mut store_guard = STORE.lock().unwrap();
             if let Some(store) = store_guard.as_mut() {
                 store.entries.remove(key1);
                 store.entries.remove(key2);
+                // 同步清理到磁盘，防止历史运行遗留数据干扰
+                persist_to_disk(store);
             }
         }
 
@@ -426,12 +524,13 @@ mod tests {
         assert!((s1.day_usd - 0.05).abs() < 0.0001);
         assert!((s2.day_usd - 0.10).abs() < 0.0001);
 
-        // 清理
+        // 清理（内存 + 磁盘）
         {
             let mut store_guard = STORE.lock().unwrap();
             if let Some(store) = store_guard.as_mut() {
                 store.entries.remove(key1);
                 store.entries.remove(key2);
+                persist_to_disk(store);
             }
         }
     }

@@ -83,9 +83,22 @@ impl ProcessTreeChild {
                 // 借鉴 jcode `signal_detached_process_group`：
                 // setsid() 让子进程成为新会话 leader，其 PID == PGID，
                 // kill(-pid, SIGKILL) 会杀死整个进程组（含孙子进程）
-                unsafe {
-                    // libc::kill 第一个参数为负数表示发送给整个进程组
-                    let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                //
+                // R5-BUG-002 修复：pid 为 u32，`pid as i32` 在 pid > i32::MAX 时
+                // 产生负值（符号位扩展），`-(负值)` 取反后变成正值，
+                // 被 kill 解释为"发送给 PID = 正值 的单个进程"而非进程组，
+                // 可能杀死无关进程。极端情况下 `pid as i32 == i32::MIN` 时
+                // 取反是 UB。这里显式校验范围，超限回退到 start_kill。
+                if pid <= i32::MAX as u32 {
+                    unsafe {
+                        // libc::kill 第一个参数为负数表示发送给整个进程组
+                        let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                    }
+                } else {
+                    warn!(
+                        "PID {} 超出 i32::MAX，无法发送进程组信号，回退到 start_kill",
+                        pid
+                    );
                 }
             }
         }
@@ -188,9 +201,18 @@ async fn run_command_unix(
             // 超时：杀整个进程组（含孙子进程）
             // 借鉴 jcode `signal_detached_process_group`：setsid 让子进程成为
             // 新会话 leader，kill(-pid, SIGKILL) 杀死整个进程组
+            //
+            // R5-BUG-002 修复：同 terminate_tree，校验 pid <= i32::MAX 后再转换。
             if let Some(pid) = pid {
-                unsafe {
-                    let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                if pid <= i32::MAX as u32 {
+                    unsafe {
+                        let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                    }
+                } else {
+                    warn!(
+                        "PID {} 超出 i32::MAX，跳过进程组 kill，依赖 kill_on_drop 回收",
+                        pid
+                    );
                 }
             }
             Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "命令执行超时"))

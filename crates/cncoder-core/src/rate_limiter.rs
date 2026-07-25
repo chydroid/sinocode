@@ -92,7 +92,7 @@ pub struct RateLimitDecision {
 static REGISTRY: Mutex<Option<HashMap<String, TokenBucket>>> = Mutex::new(None);
 
 fn ensure_init() {
-    let mut reg = REGISTRY.lock().expect("RateLimiter mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     if reg.is_none() {
         *reg = Some(HashMap::new());
     }
@@ -108,7 +108,7 @@ pub fn configure(
     refill_rate_per_sec: Option<f64>,
 ) {
     ensure_init();
-    let mut reg = REGISTRY.lock().expect("RateLimiter mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
 
     // 仅在不存在时创建（避免重置已消费的令牌）
@@ -144,7 +144,7 @@ pub fn acquire(provider_key: &str, max_wait: Option<Duration>) -> RateLimitDecis
     let now = Instant::now();
     let max_wait = max_wait.unwrap_or(Duration::from_secs(DEFAULT_MAX_WAIT_SECS));
 
-    let mut reg = REGISTRY.lock().expect("RateLimiter mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
 
     let bucket = reg
@@ -184,8 +184,10 @@ pub fn acquire(provider_key: &str, max_wait: Option<Duration>) -> RateLimitDecis
             wait.as_secs_f64(),
             max_wait.as_secs_f64()
         );
-        // 不消耗令牌（因为没真正等待）
-        bucket.tokens += 1.0;
+        // R3-BUG-001 修复：删除错误的 `bucket.tokens += 1.0;` 回补逻辑。
+        // try_consume 在 tokens < 1.0 时本就不会消耗令牌（仅在 tokens >= 1.0 时 -1.0），
+        // 因此拒绝路径无需"回补"。原实现凭空增加 1 个令牌，反复拒绝后 tokens 会远超 capacity，
+        // 限流器形同虚设。正确做法是什么都不做。
         RateLimitDecision {
             allowed: false,
             wait_duration: wait,
@@ -225,7 +227,7 @@ pub fn snapshot(provider_key: &str) -> Option<(u32, f64, f64)> {
     ensure_init();
     let now = Instant::now();
 
-    let mut reg = REGISTRY.lock().expect("RateLimiter mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
 
     let bucket = reg.get_mut(provider_key)?;
@@ -237,7 +239,7 @@ pub fn snapshot(provider_key: &str) -> Option<(u32, f64, f64)> {
 /// 重置 provider 的令牌桶（测试用）
 pub fn reset(provider_key: &str) {
     ensure_init();
-    let mut reg = REGISTRY.lock().expect("RateLimiter mutex poisoned");
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(reg) = reg.as_mut() {
         reg.remove(provider_key);
     }

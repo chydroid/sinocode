@@ -445,8 +445,18 @@ impl CnCoderConfig {
 
         // 原子写入：先写入临时文件，再重命名，避免写入过程中崩溃导致配置损坏
         let temp_path = path.with_extension("toml.tmp");
-        fs::write(&temp_path, &content)
-            .map_err(|e| ConfigError::IoError(format!("写入临时文件失败: {}", e)))?;
+        // R4-BUG-003 修复：用 File + sync_all 替代 fs::write，确保数据落盘后再 rename。
+        // 与 session_store.rs::atomic_write 和 checkpoint.rs::atomic_write_json 保持一致。
+        // 否则 OS 崩溃/断电时 rename 可能先于数据落盘，导致配置文件存在但内容为空。
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&temp_path)
+                .map_err(|e| ConfigError::IoError(format!("创建临时文件失败: {}", e)))?;
+            file.write_all(content.as_bytes())
+                .map_err(|e| ConfigError::IoError(format!("写入临时文件失败: {}", e)))?;
+            file.sync_all()
+                .map_err(|e| ConfigError::IoError(format!("sync_all 失败: {}", e)))?;
+        }
 
         // std::fs::rename 在 Unix 上是原子操作且覆盖目标；
         // 在 Windows 上使用 MoveFileExW + MOVEFILE_REPLACE_EXISTING，也会覆盖目标。
@@ -559,8 +569,19 @@ impl CnCoderConfig {
 
         if let Ok(val) = env::var(ENV_CONTEXT_WINDOW) {
             if let Ok(window) = val.parse::<usize>() {
-                debug!("环境变量覆盖上下文窗口: {} → {}", self.general.context_window, window);
-                self.general.context_window = window;
+                // R5-BUG-007 修复：context_window 必须有合理下限。
+                // 0 或过小值会导致 TokenBudget::for_model 计算出全 0 预算，
+                // 后续 token 计数 / 百分比计算可能触发除零 panic 或不可预期行为。
+                // 1000 是任何现代 LLM 的最小有效窗口（连 GPT-3.5 都有 4K）。
+                if window >= 1000 {
+                    debug!("环境变量覆盖上下文窗口: {} → {}", self.general.context_window, window);
+                    self.general.context_window = window;
+                } else {
+                    warn!(
+                        "环境变量 {}={} 过小（最低 1000），已忽略",
+                        ENV_CONTEXT_WINDOW, window
+                    );
+                }
             }
         }
 

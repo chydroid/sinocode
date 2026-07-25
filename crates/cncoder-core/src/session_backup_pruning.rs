@@ -33,7 +33,8 @@ static LAST_PRUNE: std::sync::Mutex<Option<SystemTime>> = std::sync::Mutex::new(
 /// - `true`: 距上次清理已超过间隔，可以执行清理
 /// - `false`: 在间隔内，跳过清理
 fn claim_prune_slot() -> bool {
-    let mut last = LAST_PRUNE.lock().expect("SessionBackupPruning mutex poisoned");
+    // BUG-046 修复：Mutex 中毒恢复，避免级联 panic
+    let mut last = LAST_PRUNE.lock().unwrap_or_else(|e| e.into_inner());
     let now = SystemTime::now();
 
     match *last {
