@@ -4,6 +4,133 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.103] - 2026-07-25
+
+### 借鉴 jcode 二次改进（续）：本地 Embedding、跨会话 RAG 检索、Ambient 循环、DAG 计划、Swarm 协调 5 项
+
+继续推进 10 项差距点中剩余 5 项的实施，覆盖语义检索基础设施、长时无人值守、复杂任务编排与多智能体协作，进一步完善 Agent 的记忆与协作能力。
+
+#### 改进#4: 本地 Embedding 模型（向量嵌入基础设施）[High]
+
+**借鉴**：jcode `embedding.rs`。
+
+**实现**：
+- 新增 `cncoder-models::embedding` 模块：抽象 `Embedder` trait + 本地 TF-IDF/哈希实现
+- `EmbeddingVec` 类型别名 + `EMBEDDING_DIM` 常量（默认 256 维）
+- `LocalEmbedder`：基于词频 + L2 范数归一化的本地嵌入器，无外部依赖
+  - 中英文混合分词（按 Unicode 词字符边界切分）
+  - 哈希到固定维度空间，避免词表膨胀
+  - L2 归一化，使余弦相似度退化为点积
+- `cosine_similarity` 余弦相似度计算（处理零向量、维度不匹配）
+- `EmbeddingEntry`：嵌入条目（向量 + 原文 + 元数据）
+- `EmbeddingIndex`：嵌入索引，支持 `add`/`search`/`search_with_filter`/持久化（JSON）
+- `find_similar`：在已有向量集合中查找最相似的 N 条
+- 单元测试覆盖：嵌入维度、相似度边界、索引去重、过滤器、持久化往返
+
+#### 改进#2: 跨会话 RAG 检索 SessionSearchTool [High]
+
+**借鉴**：jcode `session_search.rs` + `SessionSearchTool`。
+
+**实现**：
+- 新增 `cncoder-core::session_search` 模块：基于 embedding 的历史会话语义检索
+- `SessionSearchIndex`：会话搜索索引，支持增量索引、按会话分组去重
+  - `index_session`：从 `SessionData` 提取消息并嵌入到索引
+  - `index_all_sessions`：批量索引所有历史会话
+  - `search`：基于向量相似度检索，支持会话过滤、工具消息过滤、最小分数阈值
+  - 每会话最多保留 N 条（避免单会话霸占结果）
+- `SearchOptions`：top_n、min_score、max_per_session、session_filter、include_tool_messages
+- `SearchResult`：包含 session_id、匹配文本、相似度分数、消息角色、时间戳
+- `format_search_results`：将检索结果格式化为 Prompt 上下文文本
+- `warmup_index`：异步预热索引（在后台线程中索引所有会话）
+- 单元测试覆盖：单会话/多会话检索、过滤、去重、空索引、最小分数
+
+#### 改进#10: Ambient 后台自主循环 [Medium]
+
+**借鉴**：jcode `ambient.rs`。
+
+**实现**：
+- 新增 `cncoder-core::ambient` 模块：Agent 在后台周期性自驱动执行
+- `AmbientStatus`：8 种状态（Pending/Running/Waiting/Paused/Completed/Cancelled/Failed）
+- `AmbientSchedule`：3 种调度策略
+  - `Fixed`：固定间隔（秒）
+  - `ExponentialBackoff`：指数退避（起始/最大间隔、倍数）
+  - `EventDriven`：事件触发（带超时）
+- `AmbientSafetyLimits`：安全限制
+  - 单次循环最大工具调用数
+  - 最大总循环次数
+  - 最大总运行时长（秒）
+  - 最大成本上限（USD，可选）
+  - 连续错误阈值（超过自动失败）
+- `AmbientStats`：循环执行统计（完成数、失败数、连续错误、总工具调用、总成本、总时长）
+- `AmbientSession`：运行时状态管理
+  - `should_continue`：综合判断是否继续下一次循环
+  - `next_cycle_delay`：根据调度策略计算下次循环延迟
+  - `record_cycle_result`：记录循环结果并更新统计
+- `AmbientConfig`：完整配置（目标、调度、安全限制、启动时间）
+- 进程级全局注册表：`start_ambient`/`stop_ambient`/`pause_ambient`/`resume_ambient`/`get_ambient_status`
+- 单元测试覆盖：状态转换、调度策略、安全限制触发、统计累积
+
+#### 改进#8: DAG 计划执行引擎 [Medium]
+
+**借鉴**：jcode `plan_dag.rs`。
+
+**实现**：
+- 新增 `cncoder-core::plan_dag` 模块：将层次型 TaskTree 升级为 DAG 调度
+- `NodeAction`：6 种动作类型（Explore/Implement/Verify/Fix/Synthesize/Critique）
+- `NodeStatus`：7 种节点状态（Pending/Ready/Active/Completed/Failed/Blocked/Skipped）
+- `PlanNode`：节点定义（id、标题、描述、动作、状态、依赖列表、元数据）
+- `PlanGraph`：DAG 图（节点表 + 版本号）
+  - `add_node`/`remove_node`：节点增删
+  - `add_dependency`/`remove_dependency`：依赖关系管理
+  - `dependencies_completed`：检查节点依赖是否全部完成
+  - `ready_nodes`：获取所有就绪节点（依赖完成 + 状态为 Pending/Ready）
+  - `mark_ready`/`mark_active`/`mark_completed`/`mark_failed`/`mark_blocked`/`mark_skipped`：状态转换
+  - `mark_failed` 时自动将所有依赖此节点的 Pending 节点标记为 Blocked
+  - `mark_completed` 时自动更新依赖此节点的 Pending 节点为 Ready
+  - `topological_order`：拓扑排序（用于串行执行）
+  - `critical_path`：关键路径分析（最长依赖链）
+  - `is_complete`/`has_failed`/`progress`：进度查询
+- 进程级全局注册表：`create_plan`/`add_node`/`mark_completed`/`mark_failed`/`get_plan`/`list_ready_nodes`
+- 单元测试覆盖：节点增删、依赖管理、状态转换、依赖失败阻塞、拓扑排序、关键路径
+
+#### 改进#9: Swarm 多智能体协调系统基础 [Medium]
+
+**借鉴**：jcode `jcode-swarm-core` + `server/comm_control.rs`。
+
+**实现**：
+- 新增 `cncoder-core::swarm` 模块：多智能体协调基础
+- `SwarmRole`：角色（Agent / Coordinator）
+- `SwarmLifecycleStatus`：7 种生命周期状态（Spawned/Ready/Running/Paused/Completed/Failed/Terminated）
+- `SwarmMember`：成员记录（成员 ID、会话 ID、角色、状态、心跳、任务、元数据）
+  - `is_active`/`is_assignable`：状态判断
+  - `heartbeat`：心跳更新
+- `ChannelIndex`：4 种通道（Main/Broadcast/Error/Custom(u32)）
+- `ChannelMessage`：通道消息（发送者、接收者、通道、内容、时间戳）
+  - `new`：广播消息（to = None）
+  - `direct`：直接消息（to = Some）
+- `SwarmState`：单个 swarm 协调组状态
+  - 成员管理：`add_member`/`remove_member`/`get_member`/`coordinators`/`agents`/`assignable_agents`
+  - 任务分配：`assign_task`/`mark_ready`/`mark_completed`/`mark_failed`
+  - 消息传递：`send_message`/`recv_messages`/`peek_messages`
+    - 直接消息：取出并返回（一次性消费）
+    - 广播消息：复制返回（所有成员都能收到，发送者除外）
+  - `stale_members`：检查超时成员（无心跳超过阈值）
+  - `cleanup_finished`：清理已完成/失败/终止的成员
+- 进程级全局注册表：`create_swarm`/`add_member`/`remove_member`/`mark_ready`/`assign_task`/`mark_completed`/`mark_failed`/`send_message`/`recv_messages`/`get_swarm`/`list_swarms`
+- 单元测试覆盖：成员管理、状态转换、任务分配、直接/广播消息传递、超时检测、清理
+
+#### 测试修复
+
+- 修复 `cncoder-tools/src/mcp.rs` 测试中 `CachedMcpSchema` 缺失 `config_fingerprint` 字段
+- 修复 `cncoder-tools/tests/bugfix_test.rs` 和 `cncoder-core/tests/integration/tools_test.rs` 中 `ToolContext` 缺失 `stdin_request_tx` 字段
+- 修复 `cncoder-models/src/provider_activity.rs` 测试 `test_multiple_providers_isolated` 并行干扰问题：在清理前先调用 `ensure_loaded()` 确保磁盘状态已加载到内存（同样的修复应用到 `test_record_spend_accumulates` 和 `test_record_use_updates_timestamp`）
+
+#### 测试统计
+
+- 全工作区 2177 项测试全部通过（cncoder-tools 111、cncoder-core 1290、cncoder-cli 10、cncoder-models 149、cncoder-plugins 131、cncoder-server 412、cncoder-gui 74）
+- 5 个新模块共新增 ~70 项单元测试
+- `cargo check --workspace --tests` 通过
+
 ## [0.1.102] - 2026-07-25
 
 ### 借鉴 jcode 二次改进：Reasoning Effort、自适应性能分层、Attempt Tracker、File Activity、权限硬化 5 项

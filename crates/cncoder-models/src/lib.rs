@@ -15,6 +15,7 @@
 
 pub mod attempt_tracker;
 pub mod effort;
+pub mod embedding;
 pub mod error;
 pub mod failover;
 pub mod network_retry;

@@ -33,6 +33,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),
+        stdin_request_tx: None,
     };
     ToolExecutor::new(registry, context)
 }
@@ -60,6 +61,7 @@ fn create_plan_mode_executor(working_dir: &std::path::Path) -> ToolExecutor {
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),
+        stdin_request_tx: None,
     };
     ToolExecutor::new(registry, context)
 }

@@ -2298,6 +2298,7 @@ mod tests {
             CachedMcpSchema {
                 tools: vec![],
                 cached_at: expired_time.to_rfc3339(),
+                config_fingerprint: None,
             },
         );
 
@@ -2324,6 +2325,7 @@ mod tests {
                     },
                 ],
                 cached_at: recent_time.to_rfc3339(),
+                config_fingerprint: None,
             },
         );
 

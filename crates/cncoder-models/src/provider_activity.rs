@@ -331,6 +331,8 @@ mod tests {
         // 使用唯一的 key 避免与其他测试冲突
         let key = "test_record_spend_accumulates";
 
+        // 必须先 ensure_loaded，否则 STORE 为 None 时清理无效
+        ensure_loaded();
         // 清除可能的历史记录
         {
             let mut store_guard = STORE.lock().unwrap();
@@ -360,6 +362,8 @@ mod tests {
     fn test_record_use_updates_timestamp() {
         let key = "test_record_use_updates_timestamp";
 
+        // 必须先 ensure_loaded，否则 STORE 为 None 时清理无效
+        ensure_loaded();
         // 清除可能的历史记录
         {
             let mut store_guard = STORE.lock().unwrap();
@@ -402,7 +406,9 @@ mod tests {
         let key1 = "test_multi_provider_1";
         let key2 = "test_multi_provider_2";
 
-        // 清除历史
+        // 必须先 ensure_loaded，否则 STORE 为 None 时清理无效
+        ensure_loaded();
+        // 清除历史（含磁盘已加载内容）
         {
             let mut store_guard = STORE.lock().unwrap();
             if let Some(store) = store_guard.as_mut() {
