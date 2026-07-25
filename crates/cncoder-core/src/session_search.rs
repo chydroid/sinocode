@@ -13,6 +13,16 @@
 // 与 cncoder 现有 session_store 的区别：
 // - session_store：按会话 ID 查询完整历史，无跨会话检索
 // - session_search：跨所有会话语义检索，返回最相关的片段
+//
+// =============================================================================
+// ⚠️ 状态：部分接入（仅清理钩子，核心检索功能未启用）
+// =============================================================================
+// R9-IMPROVE-029: 本模块已在 lib.rs 注册为 pub mod，但仅 session_store.rs 的
+// delete_session 路径调用了 session_search::clear_session_index（会话删除时清理索引）。
+// 核心跨会话 RAG 检索功能（index_session/search_sessions）未启用。
+//
+// 当前仅作为基础设施储备，供未来跨会话语义检索场景接入。
+// 接入前不应在 UI 或文档中宣称"支持跨会话 RAG 检索"。
 // =============================================================================
 
 use cncoder_models::embedding::{embed, EmbeddingEntry, EmbeddingIndex};

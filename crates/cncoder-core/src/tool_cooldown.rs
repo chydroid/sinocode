@@ -133,7 +133,16 @@ pub fn record_failure(
 
 /// 记录工具执行成功（借鉴 jcode `record_success`）
 ///
-/// 成功后重置连续失败计数，但不影响当前冷却期（冷却期内的成功仍算冷却生效）。
+/// R9-IMPROVE-028 (AGENT-017): 改进成功重置策略，修复 flapping 检测失效。
+///
+/// 此前实现：一次成功即清零 consecutive_failures、cooldown_count、cooldown_until。
+/// 问题：破坏 flapping 检测——fail×3 → success×1 → fail×3 不会触发退避升级，
+/// 永远停在 base cooldown，对间歇性故障工具是危险的。
+///
+/// 改进：只清零 consecutive_failures 和 cooldown_until（解除当前冷却），
+/// 保留 cooldown_count（退避历史）。这样：
+/// - 冷却中成功：解除冷却，但下次失败仍用更高退避倍数（flapping 检测有效）
+/// - 冷却到期自然解除（is_cooling_down 检测）：完全重置包括 cooldown_count
 pub fn record_success(tool_name: &str) {
     ensure_init();
     let now = Instant::now();
@@ -142,15 +151,23 @@ pub fn record_success(tool_name: &str) {
     let reg = reg.as_mut().unwrap();
 
     if let Some(state) = reg.get_mut(tool_name) {
-        if state.consecutive_failures > 0 || state.cooldown_until.is_some() {
+        let was_cooling = state.cooldown_until.is_some();
+        if state.consecutive_failures > 0 || was_cooling {
             debug!(
-                "工具 {} 成功，重置失败计数（此前连续失败 {} 次）",
-                tool_name, state.consecutive_failures
+                "工具 {} 成功，重置失败计数（此前连续失败 {} 次，退避历史 count={}，was_cooling={}）",
+                tool_name, state.consecutive_failures, state.cooldown_count, was_cooling
             );
         }
         state.consecutive_failures = 0;
-        state.cooldown_count = 0; // 成功后重置退避计数
         state.cooldown_until = None;
+        // R9-IMPROVE-028: 区分两种成功场景
+        // - 冷却中成功（was_cooling=true，flapping 场景）：保留 cooldown_count，
+        //   下次失败用更高退避倍数，防止"失败→成功→失败"循环永远停在 base cooldown
+        // - 非冷却中成功（was_cooling=false，稳定运行）：清零 cooldown_count，
+        //   工具已恢复正常，下次失败从 base 重新开始退避
+        if !was_cooling {
+            state.cooldown_count = 0;
+        }
         state.last_updated = now;
     }
 }
@@ -369,6 +386,73 @@ mod tests {
         let snap = snapshot(tool).unwrap();
         assert_eq!(snap.consecutive_failures, 0);
         assert!(!snap.is_cooling_down);
+    }
+
+    /// R9-IMPROVE-028 (AGENT-017): 验证 flapping 检测——冷却中成功保留 cooldown_count
+    #[test]
+    fn test_record_success_in_cooldown_preserves_count() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tool = "test_tool_flapping";
+        reset_tool(tool);
+
+        // 3 次失败进入第 1 次冷却
+        record_failure(tool, Some(3), Some(60));
+        record_failure(tool, Some(3), Some(60));
+        let snap1 = record_failure(tool, Some(3), Some(60));
+        assert!(snap1.is_cooling_down);
+        assert_eq!(snap1.cooldown_count, 1);
+
+        // 冷却中成功（flapping 场景）：应保留 cooldown_count
+        record_success(tool);
+        let snap2 = snapshot(tool).unwrap();
+        assert_eq!(snap2.consecutive_failures, 0, "成功应清零失败计数");
+        assert!(!snap2.is_cooling_down, "成功应解除冷却");
+        assert_eq!(
+            snap2.cooldown_count, 1,
+            "冷却中成功应保留 cooldown_count 用于 flapping 检测"
+        );
+
+        // 再次 3 次失败：cooldown_count 应升到 2（退避升级）
+        record_failure(tool, Some(3), Some(60));
+        record_failure(tool, Some(3), Some(60));
+        let snap3 = record_failure(tool, Some(3), Some(60));
+        assert_eq!(
+            snap3.cooldown_count, 2,
+            "flapping 后再次失败应触发退避升级"
+        );
+    }
+
+    /// R9-IMPROVE-028: 验证非冷却中成功清零 cooldown_count（稳定运行恢复）
+    #[test]
+    fn test_record_success_outside_cooldown_resets_count() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tool = "test_tool_stable_recovery";
+        reset_tool(tool);
+
+        // 3 次失败进入冷却
+        record_failure(tool, Some(3), Some(1));
+        record_failure(tool, Some(3), Some(1));
+        record_failure(tool, Some(3), Some(1));
+        assert_eq!(snapshot(tool).unwrap().cooldown_count, 1);
+
+        // 模拟冷却到期（is_cooling_down 会清零 consecutive_failures 但保留 cooldown_count）
+        {
+            let mut reg = REGISTRY.lock().unwrap();
+            let reg = reg.as_mut().unwrap();
+            let state = reg.get_mut(tool).unwrap();
+            state.cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+        }
+        assert!(!is_cooling_down(tool));
+        // 冷却到期后 cooldown_count 仍为 1（保留退避历史）
+        assert_eq!(snapshot(tool).unwrap().cooldown_count, 1);
+
+        // 非冷却中成功（稳定运行）：应清零 cooldown_count
+        record_success(tool);
+        let snap = snapshot(tool).unwrap();
+        assert_eq!(
+            snap.cooldown_count, 0,
+            "非冷却中成功应清零 cooldown_count，工具已稳定恢复"
+        );
     }
 
     #[test]

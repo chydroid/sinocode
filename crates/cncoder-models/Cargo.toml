@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-models"
-version = "0.1.107"
+version = "0.1.108"
 edition = "2021"
 description = "CnCoder 模型抽象层：多模型统一接口、OpenAI/Anthropic/本地模型适配器"
 authors = ["CnCoder Team"]
@@ -42,3 +42,4 @@ dirs = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 pretty_assertions = { workspace = true }
+tempfile = { workspace = true }

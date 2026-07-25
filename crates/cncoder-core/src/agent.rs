@@ -4788,12 +4788,27 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     }
                 }
             } else {
-                // 没有子代理管理器，返回空结果框架
+                // R9-IMPROVE-005 (AGENT-002): 没有子代理管理器时，此前返回 score:8 的空壳
+                // 结果，让前端显示虚假的"良好"评分，严重误导用户决策。改为返回 score:0 并
+                // 通过 issues 明确告知"审查功能未启用"，让用户知道这不是真实评分。
                 ReviewResult {
                     dimension: dimension.to_string(),
-                    issues: vec![],
-                    score: 8,
-                    suggestions: vec![],
+                    issues: vec![ReviewIssue {
+                        severity: "info".to_string(),
+                        file_path: None,
+                        line_number: None,
+                        description: format!(
+                            "代码审查功能未启用：未配置 SubagentManager。无法对「{}」维度进行实际审查，当前评分 0 不代表代码质量。",
+                            dimension
+                        ),
+                        fix_suggestion: Some(
+                            "若需启用代码审查，请在配置中设置 subagent_manager.".to_string(),
+                        ),
+                    }],
+                    score: 0,
+                    suggestions: vec![
+                        "若需启用代码审查，请在配置中设置 subagent_manager.".to_string(),
+                    ],
                 }
             };
 
@@ -4978,11 +4993,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     }
                 }
             } else {
-                // 没有子代理管理器，返回空结果框架
+                // R9-IMPROVE-005 (AGENT-002): 没有子代理管理器时，此前返回空壳结果，
+                // 让用户以为已执行简化分析。改为通过 suggestions 明确告知"功能未启用"。
                 SimplifyResult {
                     file_path: file_path.clone(),
                     complexities: vec![],
-                    suggestions: vec![],
+                    suggestions: vec![SimplifySuggestion {
+                        suggestion_type: "info".to_string(),
+                        description: "代码简化分析功能未启用：未配置 SubagentManager。无法对文件进行实际简化分析。".to_string(),
+                        original: None,
+                        simplified: None,
+                    }],
                     lines_savable: 0,
                 }
             };
@@ -5508,6 +5529,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     std::mem::take(&mut self.messages),
                 ));
             }
+
+            // R9-IMPROVE-012 (POWER-INHIBIT-001): 刷新防休眠锁。
+            // systemd/caffeinate 的 inhibit 锁会在 REFRESH_INTERVAL_SECS（30 分钟）后过期，
+            // 此前 refresh_if_needed 从未被生产代码调用，导致长任务（如夜间构建、长会话推理）
+            // 运行超过 30 分钟后系统进入休眠，任务中断。现在在主循环每次迭代时刷新。
+            crate::power_inhibit::refresh_if_needed();
 
             match self.state.state {
                 AgentState::BuildingPrompt => {
@@ -9804,12 +9831,43 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         // 4. 已完成的工作：扫描最近的 assistant 消息中的完成信号
+        // R9-IMPROVE-027 (AGENT-016): 改进完成信号检测。
+        // 此前问题：
+        //   1. 硬编码 13 个信号词，漏掉"实现了/修复了/测试通过/写入完毕/已提交"等常见信号
+        //   2. 纯 `contains` 子串匹配，"未成功"包含"成功"会被误判为完成
+        //   3. `line.len() < 200` 按字节长度，中文一行 200 字节约 66 汉字，过滤过严
+        // 改进：
+        //   1. 扩展信号词列表，覆盖更多完成表述
+        //   2. 加否定语境过滤（行首/信号词前出现"未/不/没有/尚未/not"时排除）
+        //   3. 长度过滤改为字符计数（line.chars().count() < 200）
         let mut completed_work: Vec<String> = Vec::new();
         let completion_signals = [
             "已完成", "已经完成", "已创建", "已修改", "已删除", "已实现",
-            "成功", "通过测试", "已修复",
-            "completed", "finished", "done", "successfully",
+            "成功", "通过测试", "已修复", "已提交", "已写入", "已更新",
+            "实现了", "修复了", "完成了", "添加了", "更新了",
+            "completed", "finished", "done", "successfully", "implemented",
+            "fixed", "added", "updated", "committed", "passed",
         ];
+        // 否定词：信号词前 6 字符内出现否定词时排除该命中
+        let negation_words = ["未", "不", "没有", "尚未", "没", "非", "not", "didn't", "failed to"];
+        // 检测信号词命中是否处于否定语境
+        let is_negated = |line_lower: &str, signal: &str| -> bool {
+            if let Some(pos) = line_lower.find(signal) {
+                let start = pos.saturating_sub(6);
+                // 按字符安全取前缀
+                let prefix: String = line_lower[..pos]
+                    .chars()
+                    .rev()
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                negation_words.iter().any(|neg| prefix.contains(neg))
+            } else {
+                false
+            }
+        };
         // 只扫描最近 10 条 assistant 消息
         let recent_assistant: Vec<&ChatMessage> = self
             .messages
@@ -9821,13 +9879,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         for msg in recent_assistant.into_iter().rev() {
             let content = msg.content.as_text();
             if !content.is_empty()
-                && completion_signals.iter().any(|s| content.to_lowercase().contains(s))
+                && completion_signals.iter().any(|s| {
+                    let cl = content.to_lowercase();
+                    cl.contains(s) && !is_negated(&cl, s)
+                })
             {
                 // 提取包含完成信号的段落（按行分割，取包含信号的行）
                 for line in content.lines() {
                     let line_lower = line.to_lowercase();
-                    if completion_signals.iter().any(|s| line_lower.contains(s))
-                        && line.len() < 200
+                    if completion_signals.iter().any(|s| {
+                        line_lower.contains(s) && !is_negated(&line_lower, s)
+                    }) && line.chars().count() < 200
                     {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() && !completed_work.contains(&trimmed.to_string()) {
@@ -10656,11 +10718,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             })
             .collect();
         if tool_calls.len() < before_count {
+            // R9-IMPROVE-006 (AGENT-008): 修复格式串参数重复 bug。
+            // 此前 before_count 重复传入两次，导致消息显示"处理了 X 个（X → Y）"，
+            // 第一个 X 应为丢弃数（before_count - tool_calls.len()），意义不明。
+            let dropped = before_count - tool_calls.len();
             let msg = format!(
-                "处理了 {} 个不完整的 tool_call（{} → {}）",
+                "处理了 {} 个不完整的 tool_call（原 {} 个 → 保留 {} 个，丢弃 {} 个）",
                 before_count,
                 before_count,
-                tool_calls.len()
+                tool_calls.len(),
+                dropped
             );
             warn!("{}", msg);
             warnings_collected.push(msg);
@@ -11286,9 +11353,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         use crate::file_activity::{self, FileActivityKind};
 
         // 映射工具名到文件操作类型
+        // R9-IMPROVE-008 (AGENT-007): 补齐 is_tool_idempotent 中列为只读的工具
+        // （view/view_file/find/file_tree/resolve_uri/view_uri），此前这些工具的
+        // 读取活动未被记录到 file_activity，导致 /files 命令和审计数据不完整。
         let kind = match tool_name {
             "read_file" | "grep" | "glob" | "ls" | "list_files" | "search_files"
-            | "search_content" => FileActivityKind::Read,
+            | "search_content" | "view" | "view_file" | "find" | "file_tree"
+            | "resolve_uri" | "view_uri" => FileActivityKind::Read,
             "write_file" | "create_file" => FileActivityKind::Write,
             "edit_file" | "multi_edit" | "hash_edit" | "hashline_edit" | "apply_patch"
             | "patch" | "insert_at_line" | "replace_lines" | "syntax_aware_edit" => {
@@ -11409,6 +11480,74 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
     }
 
+    /// 根据用户消息关键词推断 conventional commit 前缀（R9-IMPROVE-007 / AGENT-011）
+    ///
+    /// 此前 auto_commit 硬编码 "feat:" 前缀，污染 git 历史。改为根据用户消息
+    /// 内容推断提交类型，默认用中性的 "chore:" 而非 "feat:"。
+    ///
+    /// 推断规则（中英文关键词匹配，按优先级）：
+    /// - fix: 修复/解决/bug/fix/repair/resolve
+    /// - docs: 文档/doc/readme/文档
+    /// - refactor: 重构/refactor/restructure
+    /// - test: 测试/test/测试
+    /// - style: 格式化/format/style/lint
+    /// - perf: 性能/perf/optimize/优化
+    /// - chore: （默认，无法匹配其他类型时）
+    /// - feat: 新增/添加/实现/add/implement/create/new
+    fn infer_conventional_commit_prefix(&self, subject: &str) -> &'static str {
+        let lower = subject.to_lowercase();
+        // 注意优先级：fix 优先于 feat（"修复并新增" 应为 fix）
+        if lower.contains("修复")
+            || lower.contains("解决")
+            || lower.contains("bug")
+            || lower.contains("fix")
+            || lower.contains("repair")
+            || lower.contains("resolve")
+        {
+            "fix"
+        } else if lower.contains("文档")
+            || lower.contains("doc")
+            || lower.contains("readme")
+            || lower.contains("changelog")
+        {
+            "docs"
+        } else if lower.contains("重构")
+            || lower.contains("refactor")
+            || lower.contains("restructure")
+        {
+            "refactor"
+        } else if lower.contains("测试")
+            || lower.contains("test")
+        {
+            "test"
+        } else if lower.contains("格式化")
+            || lower.contains("format")
+            || lower.contains("style")
+            || lower.contains("lint")
+        {
+            "style"
+        } else if lower.contains("性能")
+            || lower.contains("perf")
+            || lower.contains("optimize")
+            || lower.contains("优化")
+        {
+            "perf"
+        } else if lower.contains("新增")
+            || lower.contains("添加")
+            || lower.contains("实现")
+            || lower.contains("add")
+            || lower.contains("implement")
+            || lower.contains("create")
+            || lower.contains("new")
+            || lower.contains("feature")
+        {
+            "feat"
+        } else {
+            // 默认用中性的 chore，不虚假声称是新功能
+            "chore"
+        }
+    }
+
     /// 自动提交 Git 变更（借鉴 Aider 的自动提交机制）
     ///
     /// 在 Agent 完成一轮对话后自动执行：
@@ -11481,10 +11620,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .trim();
         // 截断到 72 字符（Git 推荐的提交标题长度）
         let subject: String = user_msg.chars().take(72).collect();
+        // R9-IMPROVE-007 (AGENT-011): 此前所有自动提交都硬编码 "feat:" 前缀，
+        // 污染 git 历史，破坏 conventional commits 工作流。
+        // 改为根据用户消息关键词推断提交类型，默认用中性的 "chore:" 而非 "feat:"。
         let commit_message = if subject.is_empty() {
             "chore: auto-commit".to_string()
         } else {
-            format!("feat: {}", subject)
+            let prefix = self.infer_conventional_commit_prefix(&subject);
+            format!("{}: {}", prefix, subject)
         };
 
         let mut commit_cmd = Command::new("git");

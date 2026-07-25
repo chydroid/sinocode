@@ -1154,24 +1154,113 @@ impl SubagentManager {
 
     /// 估算任务复杂度
     ///
-    /// 根据任务描述中的关键词判断复杂度。
-    /// - 包含"重构"、"设计"、"架构"等关键词 → Complex
-    /// - 包含"格式化"、"重命名"、"查找"等关键词 → Simple
-    /// - 其他 → Medium
+    /// R9-IMPROVE-024 (SUBAGENT-002): 改进任务复杂度评估算法。
+    ///
+    /// 此前实现的问题：
+    /// 1. **无加权**：简单关键词和复杂关键词各计 1 分，"格式化" 和 "重构" 权重相同，
+    ///    导致 "重构并格式化" 这种实际为 Complex 的任务被判为 Simple（1:1 平局走 Simple 分支）。
+    /// 2. **无否定语境过滤**："不重构"、"无需优化"、"don't refactor" 等否定表述会被
+    ///    误判为 Complex，导致模型选择过重。
+    /// 3. **无任务规模信号**：忽略 "所有"、"整个"、"多文件"、"across modules" 等规模词，
+    ///    这些词是复杂度的强信号。
+    /// 4. **简单比较无阈值**：`complex_score > simple_score` 的简单比较缺乏明确阈值，
+    ///    边界情况（如 1:0）行为不直观。
+    ///
+    /// 改进方案：
+    /// - 加权评分：复杂关键词权重 3（架构/重构），中等权重 2（优化/设计），简单权重 1
+    /// - 否定语境过滤：检测关键词前 8 字符内的否定词，过滤掉被否定的关键词
+    /// - 任务规模信号：检测规模词，每命中一个为 complex_score 加 2 分
+    /// - 阈值化决策：complex_score >= 3 且 > simple_score → Complex；
+    ///   simple_score > 0 且 complex_score < 3 → Simple；否则 Medium
     fn estimate_complexity(&self, description: &str) -> TaskComplexity {
         let desc = description.to_lowercase();
 
-        // 简单任务关键词
-        let simple_keywords = ["格式化", "重命名", "查找", "列出", "format", "rename", "find", "list", "简单", "simple"];
-        // 复杂任务关键词
-        let complex_keywords = ["重构", "设计", "架构", "优化", "refactor", "design", "architect", "optimize", "复杂", "complex", "多文件"];
+        // 加权关键词表（关键词, 权重）
+        // 权重反映该词对复杂度的指示强度
+        const SIMPLE_KEYWORDS: &[(&str, u32)] = &[
+            ("格式化", 1),
+            ("重命名", 1),
+            ("查找", 1),
+            ("列出", 1),
+            ("简单", 1),
+            ("format", 1),
+            ("rename", 1),
+            ("find", 1),
+            ("list", 1),
+            ("simple", 1),
+        ];
+        const COMPLEX_KEYWORDS: &[(&str, u32)] = &[
+            // 高权重：架构性改动
+            ("架构", 3),
+            ("architect", 3),
+            ("重构", 3),
+            ("refactor", 3),
+            ("restructure", 3),
+            // 中权重：设计/优化
+            ("设计", 2),
+            ("design", 2),
+            ("优化", 2),
+            ("optimize", 2),
+            ("多文件", 2),
+            ("复杂", 2),
+            ("complex", 2),
+        ];
+        // 任务规模信号词（命中即为复杂度强信号）
+        const SCALE_KEYWORDS: &[&str] = &[
+            "所有", "整个", "全部", "跨模块", "多个模块", "全面", "彻底",
+            "all", "entire", "whole", "across modules", "multiple files",
+            "comprehensive", "throughout",
+        ];
+        // 否定词（中英文），用于过滤被否定的关键词
+        const NEGATION_WORDS: &[&str] = &[
+            "不", "无需", "不要", "不用", "并非", "没有", "避免",
+            "don't", "no need", "without", "not", "never", "avoid",
+        ];
 
-        let simple_score = simple_keywords.iter().filter(|k| desc.contains(*k)).count();
-        let complex_score = complex_keywords.iter().filter(|k| desc.contains(*k)).count();
+        // 检测某个关键词命中是否处于否定语境（关键词前 8 字符内出现否定词）
+        // 注意：必须按字符（而非字节）切片，否则中文字符多字节会 panic
+        let is_negated = |haystack: &str, keyword: &str| -> bool {
+            if let Some(pos) = haystack.find(keyword) {
+                // 取关键词前的字符（最多 8 个），按字符边界安全切片
+                let prefix: String = haystack[..pos]
+                    .chars()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                NEGATION_WORDS.iter().any(|neg| prefix.contains(neg))
+            } else {
+                false
+            }
+        };
 
-        if complex_score > simple_score {
+        // 累加简单分（过滤被否定的关键词）
+        let simple_score: u32 = SIMPLE_KEYWORDS
+            .iter()
+            .filter(|(kw, _)| desc.contains(kw) && !is_negated(&desc, kw))
+            .map(|(_, w)| *w)
+            .sum();
+
+        // 累加复杂分（过滤被否定的关键词）
+        let mut complex_score: u32 = COMPLEX_KEYWORDS
+            .iter()
+            .filter(|(kw, _)| desc.contains(kw) && !is_negated(&desc, kw))
+            .map(|(_, w)| *w)
+            .sum();
+
+        // 任务规模信号：每个命中为 complex 加 2 分
+        let scale_hits: u32 = SCALE_KEYWORDS
+            .iter()
+            .filter(|kw| desc.contains(*kw) && !is_negated(&desc, kw))
+            .count() as u32;
+        complex_score += scale_hits * 2;
+
+        // 阈值化决策
+        if complex_score >= 3 && complex_score > simple_score {
             TaskComplexity::Complex
-        } else if simple_score > 0 {
+        } else if simple_score > 0 && complex_score < 3 {
             TaskComplexity::Simple
         } else {
             TaskComplexity::Medium
@@ -2180,6 +2269,60 @@ mod tests {
         let manager = create_test_manager();
         assert_eq!(manager.estimate_complexity("修复登录页面的按钮样式问题"), TaskComplexity::Medium);
         assert_eq!(manager.estimate_complexity("添加一个新的 API 端点"), TaskComplexity::Medium);
+    }
+
+    // R9-IMPROVE-024 (SUBAGENT-002): 新增否定语境和规模信号测试
+
+    #[test]
+    fn test_estimate_complexity_negation_context() {
+        let manager = create_test_manager();
+        // "不要重构" - 否定语境，重构不应计入复杂分
+        assert_eq!(
+            manager.estimate_complexity("不要重构这个模块，只需要简单修改"),
+            TaskComplexity::Simple,
+            "否定语境下的'重构'不应触发 Complex"
+        );
+        // "无需优化" - 否定语境
+        assert_eq!(
+            manager.estimate_complexity("无需优化性能，当前性能已经足够"),
+            TaskComplexity::Medium,
+            "否定语境下的'优化'不应触发 Complex"
+        );
+        // "don't refactor" - 英文否定
+        assert_eq!(
+            manager.estimate_complexity("don't refactor the code, just format it"),
+            TaskComplexity::Simple,
+            "英文否定 'don't refactor' 应过滤掉 refactor，剩 format 触发 Simple"
+        );
+    }
+
+    #[test]
+    fn test_estimate_complexity_scale_signals() {
+        let manager = create_test_manager();
+        // 规模词 + 复杂词 → 强 Complex
+        assert_eq!(
+            manager.estimate_complexity("重构所有模块的架构"),
+            TaskComplexity::Complex,
+            "规模词'所有'+'重构'+'架构'应触发 Complex"
+        );
+        // 仅规模词 + 简单词：规模词加 2 分但未达阈值，简单词应胜出
+        // "查找整个项目" → simple=1 (查找), complex=2 (整个) → complex<3 → Simple
+        assert_eq!(
+            manager.estimate_complexity("查找整个项目中的 TODO"),
+            TaskComplexity::Simple,
+            "规模词未达 Complex 阈值时应让位 Simple 信号"
+        );
+    }
+
+    #[test]
+    fn test_estimate_complexity_weighted_keywords() {
+        let manager = create_test_manager();
+        // "重构并格式化"：重构权重 3 > 格式化权重 1，应判 Complex
+        assert_eq!(
+            manager.estimate_complexity("重构并格式化代码"),
+            TaskComplexity::Complex,
+            "加权后重构(3)应胜过格式化(1)"
+        );
     }
 
     // ── SharedBlackboard 测试 ──

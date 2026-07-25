@@ -363,7 +363,12 @@ impl ProviderConfig {
             ],
             max_context_window: 128_000,
             max_output_tokens: 4_096,
-            supports_tools: true,
+            // R9-IMPROVE-004 (MODELS-002): WenxinProvider 未实现真正的工具调用 ——
+            // convert_messages 将 tool 消息降级为纯文本 "[工具结果] {}"，chat() 不发送
+            // tools 字段，响应解析不读 function_call。此前 supports_tools=true 会让 agent
+            // 构造工具调用请求，但 Wenxin 永远不会真正调用工具，工具循环完全失效。
+            // 改为 false 以准确反映实现状态，避免误导上层。
+            supports_tools: false,
             supports_images: false,
             supports_prompt_caching: false,
             supports_extended_thinking: false,
@@ -872,14 +877,11 @@ async fn request_with_retry(
                 // 429 限流或 5xx 服务器错误，重试
                 if status.as_u16() == 429 || status.is_server_error() {
                     // 优先解析 Retry-After 头
-                    let backoff_delay = parse_retry_after(response.headers())
-                        .unwrap_or_else(|| {
-                            // R3.3f: 使用 saturating_pow 防止 attempt 过大时溢出
-                            // 降级为指数退避：1s, 2s, 4s, 8s
-                            std::time::Duration::from_millis(1000 * 2u64.saturating_pow(attempt))
-                        });
-                    // 上限 60 秒，防止服务器返回过大的值导致长时间阻塞
-                    let delay = backoff_delay.min(std::time::Duration::from_secs(60));
+                    let server_hint = parse_retry_after(response.headers());
+                    // R9-IMPROVE-013 (MODELS-010): 使用 network_retry::retry_delay 统一退避策略，
+                    // 复用其 jitter（0.8-1.2x）和 30s 硬上限，避免 thundering herd。
+                    // 此前用纯指数退避无 jitter，多客户端同时 429 时会同步重试加剧限流。
+                    let delay = crate::network_retry::retry_delay(attempt, 1000, server_hint);
                     tracing::warn!(
                         "HTTP {} (重试 {}/{}, 等待 {:?})",
                         status, attempt, max_retries, delay
@@ -908,8 +910,9 @@ async fn request_with_retry(
             }
             Err(e) => {
                 if attempt < max_retries {
-                    // R3.3f: 使用 saturating_pow 防止溢出
-                    let delay = std::time::Duration::from_millis(500 * 2u64.saturating_pow(attempt));
+                    // R9-IMPROVE-013 (MODELS-010): 连接错误同样使用 network_retry::retry_delay
+                    // 统一退避策略（含 jitter），避免 thundering herd。
+                    let delay = crate::network_retry::retry_delay(attempt, 500, None);
                     // R16-F1: 脱敏 URL 中的 access_token/client_secret 等敏感参数
                     // 使用 format!("{e:#}") 展开完整错误链（借鉴 jcode），
                     // 能看到深层 cause（如 hyper 的 "http2 error: stream error"），
@@ -1910,6 +1913,14 @@ pub struct AnthropicSseStream {
     model: String,
     /// 输入 Token 数（从 message_start 事件的 usage 中提取）
     input_tokens: u32,
+    /// 缓存读取 Token 数（R9-IMPROVE-003: 从 message_start 事件的 usage 中提取）
+    ///
+    /// Anthropic SSE 规范：`cache_read_input_tokens` 和 `cache_creation_input_tokens`
+    /// 位于 `message_start` 事件的 `message.usage` 中，而非 `message_delta` 事件。
+    /// 此前代码在 `message_delta` 中提取这两个字段，导致 Prompt Caching 统计永远为 0。
+    cache_read_input_tokens: u32,
+    /// 缓存创建 Token 数（同上，从 message_start 事件提取）
+    cache_creation_input_tokens: u32,
     /// 是否完成
     done: bool,
 }
@@ -1925,6 +1936,8 @@ impl AnthropicSseStream {
             message_id: String::new(),
             model: String::new(),
             input_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
             done: false,
         }
     }
@@ -1945,6 +1958,14 @@ impl AnthropicSseStream {
                     // 提取 input_tokens（Anthropic 在 message_start 中提供）
                     self.input_tokens =
                         token_u32(Some(&msg["usage"]), "input_tokens");
+                    // R9-IMPROVE-003 (MODELS-006): cache_read_input_tokens 和
+                    // cache_creation_input_tokens 位于 message_start 事件的 usage 中
+                    // （Anthropic SSE 规范），而非 message_delta 事件。此前在 message_delta
+                    // 中提取导致 Prompt Caching 统计永远为 0，成本分析/缓存命中率监控全部错误。
+                    self.cache_read_input_tokens =
+                        token_u32(Some(&msg["usage"]), "cache_read_input_tokens");
+                    self.cache_creation_input_tokens =
+                        token_u32(Some(&msg["usage"]), "cache_creation_input_tokens");
                 }
                 // message_start 不产生输出块
                 None
@@ -2060,18 +2081,15 @@ impl AnthropicSseStream {
                     let output_tokens =
                         token_u32(Some(&parsed["usage"]), "output_tokens");
                     let input_tokens = self.input_tokens;
+                    // R9-IMPROVE-003 (MODELS-006): cache_read/creation_input_tokens
+                    // 在 message_delta 事件中不存在（Anthropic SSE 规范），使用从
+                    // message_start 事件中提取并存储的值。
                     Some(Usage {
                         prompt_tokens: input_tokens,
                         completion_tokens: output_tokens,
                         total_tokens: input_tokens.saturating_add(output_tokens),
-                        cache_read_input_tokens: token_u32(
-                            Some(&parsed["usage"]),
-                            "cache_read_input_tokens",
-                        ),
-                        cache_creation_input_tokens: token_u32(
-                            Some(&parsed["usage"]),
-                            "cache_creation_input_tokens",
-                        ),
+                        cache_read_input_tokens: self.cache_read_input_tokens,
+                        cache_creation_input_tokens: self.cache_creation_input_tokens,
                     })
                 } else {
                     None

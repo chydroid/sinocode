@@ -253,8 +253,25 @@ impl ModelRouter {
 
         // 如果用户手动指定了模型，搜索支持该模型的提供商
         if let Some(ref user_model) = self.config.user_override {
+            // R9-IMPROVE-014 (MODELS-014): route() 此前不检查 provider_health，
+            // 可能返回处于冷却期的 provider，与 chat_with_model/route_and_chat_stream
+            // 的实际执行 provider 不一致。现在优先返回非冷却期的 provider。
+            // 第一轮：跳过冷却期的 provider
+            for (name, provider) in &self.providers {
+                if provider.config().available_models.contains(user_model)
+                    && !crate::provider_health::should_skip_provider(name)
+                {
+                    return Ok((name.clone(), user_model.clone()));
+                }
+            }
+            // 第二轮：所有支持该模型的 provider 都在冷却期，降级返回第一个支持的
+            // （better to try a cooling-down provider than fail outright）
             for (name, provider) in &self.providers {
                 if provider.config().available_models.contains(user_model) {
+                    tracing::warn!(
+                        "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
+                        user_model, name
+                    );
                     return Ok((name.clone(), user_model.clone()));
                 }
             }
@@ -276,13 +293,27 @@ impl ModelRouter {
         };
 
         // 搜索支持该模型的提供商
+        // R9-IMPROVE-014 (MODELS-014): 优先返回非冷却期的 provider
+        // 第一轮：跳过冷却期的 provider
         for (name, provider) in &self.providers {
-            if provider.config().available_models.contains(target_model) {
+            if provider.config().available_models.contains(target_model)
+                && !crate::provider_health::should_skip_provider(name)
+            {
                 tracing::info!(
                     "模型路由: 任务复杂度={:?}, 提供商={}, 模型={}",
                     complexity,
                     name,
                     target_model
+                );
+                return Ok((name.clone(), target_model.clone()));
+            }
+        }
+        // 第二轮：所有支持该模型的 provider 都在冷却期，降级返回第一个支持的
+        for (name, provider) in &self.providers {
+            if provider.config().available_models.contains(target_model) {
+                tracing::warn!(
+                    "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
+                    target_model, name
                 );
                 return Ok((name.clone(), target_model.clone()));
             }

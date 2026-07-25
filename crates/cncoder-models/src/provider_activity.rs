@@ -135,7 +135,18 @@ pub struct ProviderActivityStore {
 static STORE: Mutex<Option<ProviderActivityStore>> = Mutex::new(None);
 
 /// 持久化文件路径
+///
+/// 默认路径：`~/.cncoder/provider_activity.json`
+/// 可通过 `CNCODER_HOME` 环境变量覆盖根目录（主要用于测试隔离，
+/// 与 restart_snapshot/approval_queue 等模块保持一致）。
 fn ledger_path() -> std::path::PathBuf {
+    // 测试/自定义覆盖：CNCODER_HOME 环境变量优先
+    if let Ok(custom_home) = std::env::var("CNCODER_HOME") {
+        if !custom_home.is_empty() {
+            return std::path::PathBuf::from(custom_home)
+                .join("provider_activity.json");
+        }
+    }
     let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     home.join(".cncoder").join("provider_activity.json")
 }
@@ -358,10 +369,59 @@ pub fn reload() {
 // =============================================================================
 // 单元测试
 // =============================================================================
+//
+// R9-IMPROVE-017 (MODELS-020): 测试隔离修复。
+// 此前测试直接使用真实路径 `~/.cncoder/provider_activity.json`，存在三个问题：
+// 1. 测试与生产数据共用同一文件，遗留数据会让累加测试失败（如 day_usd 始终
+//    包含历史运行的旧值，断言 `(day_usd - 0.03).abs() < 0.0001` 永远不成立）。
+// 2. 多个测试并行运行时通过 `STORE` 全局 Mutex + `load_from_disk()` 互相干扰。
+// 3. TRAE Sandbox 阻止测试写入 `C:\Users\CHY\.cncoder\`。
+//
+// 修复方案（与 restart_snapshot/approval_queue 模块一致）：
+// - `ledger_path()` 支持 `CNCODER_HOME` 环境变量覆盖
+// - 全局 `ENV_TEST_LOCK` Mutex 序列化所有依赖 CNCODER_HOME 的测试
+// - 每个测试使用独立 tempdir，并在 setup 时调用 `reload()` 清空内存缓存
+// =============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // R9-IMPROVE-017: 全局测试锁。多个测试通过 std::env::set_var("CNCODER_HOME", ...)
+    // 修改进程级环境变量，并行执行时互相干扰。用全局 Mutex 序列化所有依赖
+    // CNCODER_HOME 的测试，确保同一时刻只有一个测试在运行。
+    // 锁 poisoned 时自动恢复（避免一个测试 panic 阻塞后续所有测试）。
+    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 获取环境变量测试锁，确保 CNCODER_HOME 相关测试串行执行
+    fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 测试 setup：获取锁 + 创建独立 tempdir + 设置 CNCODER_HOME + 清空内存缓存
+    ///
+    /// 返回 (锁守卫, tempdir)。tempdir 必须在测试期间保活，否则目录被自动清理。
+    ///
+    /// **关键点**：每次切换 CNCODER_HOME 后必须调用 `reload()` 清空内存中的
+    /// `STORE` 缓存，否则 `ensure_loaded()` 看到 STORE 已有数据就跳过磁盘加载，
+    /// 导致读到上一个测试的旧数据。
+    fn setup_isolated_home() -> (std::sync::MutexGuard<'static, ()>, tempfile::TempDir) {
+        let lock = env_test_lock();
+        let dir = tempfile::tempdir().expect("创建 tempdir 失败");
+        std::env::set_var("CNCODER_HOME", dir.path());
+        // 清空内存缓存，强制下次 ensure_loaded 从新的 CNCODER_HOME 加载
+        reload();
+        (lock, dir)
+    }
+
+    /// 测试 teardown：清空内存缓存 + 移除 CNCODER_HOME 环境变量
+    fn teardown_isolated_home() {
+        // 清空内存缓存，避免影响后续测试
+        let mut store_guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        *store_guard = None;
+        drop(store_guard);
+        std::env::remove_var("CNCODER_HOME");
+    }
 
     #[test]
     fn test_roll_spend_same_day() {
@@ -422,122 +482,113 @@ mod tests {
 
     #[test]
     fn test_record_spend_accumulates() {
-        // 使用唯一的 key 避免与其他测试冲突
+        // R9-IMPROVE-017: 使用独立 tempdir 隔离测试环境
+        let _lock = setup_isolated_home().0;
         let key = "test_record_spend_accumulates";
 
-        // 必须先 ensure_loaded，否则 STORE 为 None 时清理无效
-        ensure_loaded();
-        // R7-BUG-016 修复：record_spend 每次从磁盘加载，仅清理内存 STORE 不够，
-        // 磁盘上遗留的 key 数据会被重新加载导致累加。必须同步清理磁盘。
-        {
-            let mut store_guard = STORE.lock().unwrap();
-            if let Some(store) = store_guard.as_mut() {
-                store.entries.remove(key);
-                // 同步清理到磁盘，防止历史运行遗留数据干扰
-                persist_to_disk(store);
-            }
-        }
-
+        // tempdir 是空的，无需预先清理
         record_spend(key, 0.01);
         record_spend(key, 0.02);
 
-        let snapshot = spend_snapshot(key).unwrap();
-        assert!((snapshot.day_usd - 0.03).abs() < 0.0001);
-        assert!((snapshot.month_usd - 0.03).abs() < 0.0001);
-        assert!((snapshot.all_time_usd - 0.03).abs() < 0.0001);
+        let snapshot = spend_snapshot(key).expect("应有消费快照");
+        assert!(
+            (snapshot.day_usd - 0.03).abs() < 0.0001,
+            "day_usd 应为 0.03，实际为 {}",
+            snapshot.day_usd
+        );
+        assert!(
+            (snapshot.month_usd - 0.03).abs() < 0.0001,
+            "month_usd 应为 0.03，实际为 {}",
+            snapshot.month_usd
+        );
+        assert!(
+            (snapshot.all_time_usd - 0.03).abs() < 0.0001,
+            "all_time_usd 应为 0.03，实际为 {}",
+            snapshot.all_time_usd
+        );
 
-        // 清理（内存 + 磁盘）
-        {
-            let mut store_guard = STORE.lock().unwrap();
-            if let Some(store) = store_guard.as_mut() {
-                store.entries.remove(key);
-                persist_to_disk(store);
-            }
-        }
+        teardown_isolated_home();
     }
 
     #[test]
     fn test_record_use_updates_timestamp() {
+        let _lock = setup_isolated_home().0;
         let key = "test_record_use_updates_timestamp";
-
-        // 必须先 ensure_loaded，否则 STORE 为 None 时清理无效
-        ensure_loaded();
-        // R7-BUG-016 修复：同步清理磁盘，防止历史运行遗留数据干扰
-        {
-            let mut store_guard = STORE.lock().unwrap();
-            if let Some(store) = store_guard.as_mut() {
-                store.entries.remove(key);
-                persist_to_disk(store);
-            }
-        }
 
         record_use(key);
 
         let entries = all_entries();
-        let entry = entries.get(key).unwrap();
+        let entry = entries.get(key).expect("应有记录");
         assert!(entry.last_used_unix_secs.is_some());
         assert!(entry.spend.is_none()); // record_use 不记录消费
 
-        // 清理（内存 + 磁盘）
-        {
-            let mut store_guard = STORE.lock().unwrap();
-            if let Some(store) = store_guard.as_mut() {
-                store.entries.remove(key);
-                persist_to_disk(store);
-            }
-        }
+        teardown_isolated_home();
     }
 
     #[test]
     fn test_summary_text() {
+        let _lock = setup_isolated_home().0;
+
         let text = summary_text();
-        // 应该包含"今日"或"暂无"
-        assert!(text.contains("今日") || text.contains("暂无"));
+        // 空账本应返回"暂无消费记录"
+        assert!(
+            text.contains("暂无"),
+            "空账本应显示'暂无'，实际为: {}",
+            text
+        );
+
+        // 记录一笔消费后应有"今日"
+        record_spend("test_summary_provider", 0.5);
+        let text = summary_text();
+        assert!(
+            text.contains("今日"),
+            "有消费记录后应显示'今日'，实际为: {}",
+            text
+        );
+
+        teardown_isolated_home();
     }
 
     #[test]
     fn test_spend_snapshot_nonexistent() {
+        let _lock = setup_isolated_home().0;
+
         let snapshot = spend_snapshot("nonexistent_provider_99999");
         assert!(snapshot.is_none());
+
+        teardown_isolated_home();
     }
 
     #[test]
     fn test_multiple_providers_isolated() {
+        let _lock = setup_isolated_home().0;
         let key1 = "test_multi_provider_1";
         let key2 = "test_multi_provider_2";
-
-        // 必须先 ensure_loaded，否则 STORE 为 None 时清理无效
-        ensure_loaded();
-
-        // R6-BUG-010 修复：record_spend 每次从磁盘加载，仅清理内存 STORE 不够，
-        // 磁盘上遗留的 key1/key2 数据会被重新加载导致累加。必须同步清理磁盘。
-        {
-            let mut store_guard = STORE.lock().unwrap();
-            if let Some(store) = store_guard.as_mut() {
-                store.entries.remove(key1);
-                store.entries.remove(key2);
-                // 同步清理到磁盘，防止历史运行遗留数据干扰
-                persist_to_disk(store);
-            }
-        }
 
         record_spend(key1, 0.05);
         record_spend(key2, 0.10);
 
-        let s1 = spend_snapshot(key1).unwrap();
-        let s2 = spend_snapshot(key2).unwrap();
+        let s1 = spend_snapshot(key1).expect("key1 应有快照");
+        let s2 = spend_snapshot(key2).expect("key2 应有快照");
 
-        assert!((s1.day_usd - 0.05).abs() < 0.0001);
-        assert!((s2.day_usd - 0.10).abs() < 0.0001);
+        assert!(
+            (s1.day_usd - 0.05).abs() < 0.0001,
+            "key1 day_usd 应为 0.05，实际为 {}",
+            s1.day_usd
+        );
+        assert!(
+            (s2.day_usd - 0.10).abs() < 0.0001,
+            "key2 day_usd 应为 0.10，实际为 {}",
+            s2.day_usd
+        );
 
-        // 清理（内存 + 磁盘）
-        {
-            let mut store_guard = STORE.lock().unwrap();
-            if let Some(store) = store_guard.as_mut() {
-                store.entries.remove(key1);
-                store.entries.remove(key2);
-                persist_to_disk(store);
-            }
-        }
+        // 验证 key1 不包含 key2 的消费（隔离性）
+        assert!(
+            (s1.month_usd - 0.05).abs() < 0.0001,
+            "key1 month_usd 应为 0.05（隔离），实际为 {}",
+            s1.month_usd
+        );
+
+        teardown_isolated_home();
     }
 }

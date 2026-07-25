@@ -866,16 +866,33 @@ pub async fn execute_codegraph_node(
             }
         } else if let Some(fp) = file_path {
             let q = cg.queries();
+            // R9-IMPROVE-010 (TOOLS-020): 规范化 file_path，与 execute_test_affected 一致。
+            // 此前直接将用户输入（可能是绝对路径或含 \ 的 Windows 路径）传给
+            // get_nodes_by_file，而 CodeGraph 索引中存储的路径可能是相对路径且使用 / 分隔，
+            // 导致 Windows 用户传入绝对路径时查询失败。
+            let normalized_fp = {
+                let p = std::path::PathBuf::from(&fp);
+                if p.is_absolute() {
+                    let root = std::path::PathBuf::from(&working_dir);
+                    match p.strip_prefix(&root) {
+                        Ok(stripped) => stripped.to_string_lossy().replace('\\', "/"),
+                        // strip_prefix 失败时回退到原路径（向后兼容）
+                        Err(_) => fp.replace('\\', "/"),
+                    }
+                } else {
+                    fp.replace('\\', "/")
+                }
+            };
             let nodes = q
-                .get_nodes_by_file(&fp)
+                .get_nodes_by_file(&normalized_fp)
                 .map_err(|e| format!("查询文件符号失败: {}", e))?;
 
             if nodes.is_empty() {
-                return Ok(format!("文件 '{}' 中未找到已索引的符号。", fp));
+                return Ok(format!("文件 '{}' 中未找到已索引的符号。", normalized_fp));
             }
 
             let mut lines = Vec::new();
-            lines.push(format!("# 文件符号: {} ({} 个)\n", fp, nodes.len()));
+            lines.push(format!("# 文件符号: {} ({} 个)\n", normalized_fp, nodes.len()));
             for n in &nodes {
                 lines.push(format_node_brief(n));
             }
@@ -1033,10 +1050,16 @@ pub async fn execute_codegraph_files(
         let files = cg.get_files().map_err(|e| format!("获取文件列表失败: {}", e))?;
 
         let filtered: Vec<_> = match &lang_filter {
-            Some(lf) => files
-                .iter()
-                .filter(|f| f.language.as_str() == lf.as_str())
-                .collect(),
+            // R9-IMPROVE-011 (TOOLS-021): 语言过滤改用大小写不敏感匹配。
+            // 此前用 f.language.as_str() == lf.as_str() 精确匹配，用户传入 "rust"
+            // 但 CodeGraph 存储的可能是 "Rust"，导致查询返回空结果且无提示。
+            Some(lf) => {
+                let lf_lower = lf.to_lowercase();
+                files
+                    .iter()
+                    .filter(|f| f.language.as_str().to_lowercase() == lf_lower)
+                    .collect()
+            }
             None => files.iter().collect(),
         };
 
@@ -1704,7 +1727,9 @@ pub async fn execute_rename_symbol(
                     new_content
                 };
 
-                match std::fs::write(&full_path, final_content) {
+                // R9-IMPROVE-001 (TOOLS-013): 使用原子写入，避免崩溃/断电时留下半截文件
+                // rename_symbol 可能批量修改多个文件，中途崩溃会导致部分文件已修改、部分未修改。
+                match crate::atomic_write_file_sync(&full_path, final_content.as_bytes()) {
                     Ok(_) => {
                         changed.push((file_path.clone(), changes_in_file));
                     }
@@ -1940,7 +1965,9 @@ pub async fn execute_extract_function(
             new_content
         };
 
-        match std::fs::write(&full_path, &final_content) {
+        // R9-IMPROVE-002 (TOOLS-014): 使用原子写入，避免崩溃时原文件被截断损坏
+        // extract_function 替换原代码为新函数定义 + 函数调用，写入中途崩溃会丢失代码。
+        match crate::atomic_write_file_sync(&full_path, final_content.as_bytes()) {
             Ok(_) => {}
             Err(e) => {
                 return Err(format!("写入文件 {} 失败: {}", file_path_clone, e));

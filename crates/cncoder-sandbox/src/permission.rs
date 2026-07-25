@@ -252,14 +252,31 @@ fn normalize_path(path: &Path) -> PathBuf {
 ///    （如 "config/secrets.json" 匹配 "/app/config/secrets.json"）
 ///
 /// 不再使用子串匹配，避免 "my-env.txt" 被 ".env" 误拦。
+///
+/// R9-IMPROVE-030: 处理目录型受保护条目（尾部带 `/` 或 `\`，如 ".ssh/"）。
+/// 此前实现未规范化 protected，导致 `.ssh/` 与路径组件 `.ssh`（无斜杠）字符串不等，
+/// 三种策略均不匹配，`/home/user/.ssh/id_rsa` 被错误放行。
+/// 修复：统一去除 protected 尾部斜杠后再比较。
 fn path_matches_protected(path: &Path, protected: &str) -> bool {
+    // 规范化 protected：去除尾部斜杠（目录标记），统一为名称比较
+    // 例如 ".ssh/" → ".ssh"，".aws/" → ".aws"
+    let protected_normalized = protected.trim_end_matches(['/', '\\']);
+    if protected_normalized.is_empty() {
+        return false;
+    }
+
     // 策略 1：文件名精确匹配
-    if path.file_name().map(|f| f == protected).unwrap_or(false) {
+    if path
+        .file_name()
+        .map(|f| f == protected_normalized)
+        .unwrap_or(false)
+    {
         return true;
     }
 
     // 策略 2：路径组件精确匹配
-    let protected_os = std::ffi::OsStr::new(protected);
+    // 命中即表示路径经过该目录（如路径含 `.ssh` 组件 → 位于 .ssh/ 目录下）
+    let protected_os = std::ffi::OsStr::new(protected_normalized);
     for component in path.components() {
         if let std::path::Component::Normal(name) = component {
             if name == protected_os {
@@ -269,8 +286,8 @@ fn path_matches_protected(path: &Path, protected: &str) -> bool {
     }
 
     // 策略 3：路径后缀匹配（protected 含分隔符时，作为路径后缀）
-    if protected.contains('/') || protected.contains('\\') {
-        let protected_path = Path::new(protected);
+    if protected_normalized.contains('/') || protected_normalized.contains('\\') {
+        let protected_path = Path::new(protected_normalized);
         if path.ends_with(protected_path) {
             return true;
         }
@@ -1054,6 +1071,51 @@ mod tests {
         assert!(!pm.check_file_path(".git/config", false).is_allowed());
         assert!(!pm.check_file_path("/home/user/.ssh/id_rsa", false).is_allowed());
         assert!(!pm.check_file_path("/home/user/.aws/credentials", true).is_allowed());
+    }
+
+    /// R9-IMPROVE-030: 回归测试——目录型受保护条目（尾部带 `/`）必须正确匹配路径组件
+    #[test]
+    fn test_path_matches_protected_directory_trailing_slash() {
+        use std::path::Path;
+        // 目录型条目（尾部带斜杠）
+        assert!(path_matches_protected(
+            Path::new("/home/user/.ssh/id_rsa"),
+            ".ssh/"
+        ));
+        assert!(path_matches_protected(
+            Path::new("/home/user/.aws/credentials"),
+            ".aws/"
+        ));
+        assert!(path_matches_protected(
+            Path::new("/root/.ssh/config"),
+            ".ssh/"
+        ));
+        // 目录型条目匹配该目录下的任意深度路径
+        assert!(path_matches_protected(
+            Path::new("/home/user/.ssh/sub/deep/key"),
+            ".ssh/"
+        ));
+        // 非匹配路径不应被误拦
+        assert!(!path_matches_protected(
+            Path::new("/home/user/my-ssh-notes.txt"),
+            ".ssh/"
+        ));
+        // 普通文件型条目仍正常工作
+        assert!(path_matches_protected(Path::new("/app/.env"), ".env"));
+        assert!(!path_matches_protected(
+            Path::new("/app/my-env.txt"),
+            ".env"
+        ));
+        // 路径后缀型条目
+        assert!(path_matches_protected(
+            Path::new("/app/.git/config"),
+            ".git/config"
+        ));
+        // 反斜杠尾部也应被规范化
+        assert!(path_matches_protected(
+            Path::new("C:\\Users\\user\\.ssh\\id_rsa"),
+            ".ssh\\"
+        ));
     }
 
     #[test]

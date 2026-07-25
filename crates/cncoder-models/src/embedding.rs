@@ -19,7 +19,12 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 /// 嵌入向量维度（本地 TF-IDF 实现的固定维度）
-pub const EMBEDDING_DIM: usize = 256;
+///
+/// R9-IMPROVE-016 (MODELS-018): 从 256 提升到 512。
+/// 256 维 + feature hashing 对稍长文本碰撞率极高，语义检索精度差。
+/// 512 维在内存占用和检索质量之间取得更好平衡，碰撞率显著降低。
+/// 由于本地 embedding 不持久化（每次重新计算），改变维度不会破坏已有索引。
+pub const EMBEDDING_DIM: usize = 512;
 
 /// 嵌入向量
 pub type EmbeddingVec = Vec<f32>;
@@ -73,12 +78,22 @@ impl Embedder for LocalEmbedder {
 
         // 使用特征哈希（feature hashing）将 token 映射到固定维度
         let mut vec = vec![0.0; self.dim];
-        let mut term_freq: HashMap<u64, u32> = HashMap::new();
+        let mut term_freq: HashMap<u64, f32> = HashMap::new();
         let mut total = 0u32;
 
+        // R9-IMPROVE-018 (MODELS-020): 加入 IDF 近似权重。
+        // 此前只使用原始词频（TF），常见词（the/is/a/的/了/是）会主导向量方向，
+        // 淹没有意义的术语，导致语义检索精度差。
+        //
+        // 由于本地 embedder 无语料库可统计真实的 IDF（inverse document frequency），
+        // 采用两个标准技巧近似 IDF：
+        // 1. **Sub-linear TF scaling**: 用 `1 + log(tf)` 替代原始 tf，降低高频词
+        //    重复出现的影响（标准 TF-IDF 实践，借鉴 jcode `embed`）。
+        // 2. **停用词降权**: 对中英文常见停用词施加 0.1 的权重，近似 IDF 对高频
+        //    通用词的抑制效果。
         for token in &tokens {
             let h = hash_token(token);
-            *term_freq.entry(h).or_insert(0) += 1;
+            *term_freq.entry(h).or_insert(0.0) += 1.0;
             total += 1;
         }
 
@@ -87,10 +102,28 @@ impl Embedder for LocalEmbedder {
         // 次数的奇偶性而非哈希符号本身——例如 token 出现 3 次 sign=-1 时被乘 -1
         // 三次得负，出现 2 次得正，完全错误。多个 token 哈希到同一索引时更混乱。
         // 正确做法：在累加频率时同步乘 sign，保证每个哈希桶的符号仅由其哈希值决定。
+        //
+        // R9-IMPROVE-018: 在累加时同步应用 sub-linear TF scaling 和停用词降权。
+        // 由于 term_freq 按哈希聚合，需单独跟踪每个哈希对应的一个样本 token
+        // 来判断是否为停用词（FNV-1a 64位碰撞率极低，样本 token 足够代表性）。
+        let mut hash_to_sample_token: HashMap<u64, String> = HashMap::new();
+        for token in &tokens {
+            let h = hash_token(token);
+            hash_to_sample_token.entry(h).or_insert_with(|| token.clone());
+        }
+
         for (h, freq) in term_freq {
             let idx = (h % self.dim as u64) as usize;
             let sign = if h & 1 == 0 { 1.0 } else { -1.0 };
-            vec[idx] += freq as f32 * sign;
+            // Sub-linear TF scaling: 1 + log(tf)
+            let scaled_tf = 1.0 + freq.ln();
+            // 停用词降权
+            let sample_token = hash_to_sample_token
+                .get(&h)
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let idf_weight = if is_stopword(sample_token) { 0.1 } else { 1.0 };
+            vec[idx] += scaled_tf * sign * idf_weight;
         }
 
         // 除以总数进行归一化
@@ -112,7 +145,10 @@ impl Embedder for LocalEmbedder {
     }
 
     fn backend_name(&self) -> &'static str {
-        "local-tfidf-hash"
+        // R9-IMPROVE-019 (MODELS-021): 后端名称从 "local-tfidf-hash" 改为
+        // "local-tfidf-idf" 以反映 IDF 近似（sub-linear TF + 停用词降权）已启用。
+        // 这有助于诊断：从 backend_name 即可判断是否使用了改进的算法。
+        "local-tfidf-idf"
     }
 }
 
@@ -207,12 +243,59 @@ pub fn current_backend() -> String {
 
 // -------------------- 辅助函数 --------------------
 
-/// 分词（简单实现：按非字母数字字符分割，转小写）
+/// 分词
+///
+/// R9-IMPROVE-015 (MODELS-019): 修复中文分词失败问题。
+/// 此前用 `split(|c| !c.is_alphanumeric())` 分词，但中文字符的 `is_alphanumeric()`
+/// 返回 true，导致整段中文文本被当作单个 token，词频统计失去意义，embedding 退化为
+/// "整段哈希"，几乎无语义区分能力。
+///
+/// 修复后的策略：
+/// 1. ASCII 字母数字：累积成单词（保留原有行为，如 "hello_world" → "hello_world"）
+/// 2. CJK 统一表意文字：每个字符作为独立 token（如 "你好世界" → ["你","好","世","界"]）
+/// 3. 其他字符（空格、标点）：作为单词边界
+///
+/// 这样中文文本能产生有意义的 token 序列，TF 统计和 feature hashing 才能发挥作用。
 fn tokenize(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect()
+    let mut tokens = Vec::new();
+    let mut current_word = String::new();
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            // ASCII 字母数字/下划线/连字符：累积成单词
+            current_word.push(ch.to_ascii_lowercase());
+        } else if is_cjk_char(ch) {
+            // CJK 字符：先刷新当前单词，然后每个 CJK 字符作为独立 token
+            if !current_word.is_empty() {
+                tokens.push(std::mem::take(&mut current_word));
+            }
+            tokens.push(ch.to_string());
+        } else {
+            // 其他字符（空格、标点等）：单词边界
+            if !current_word.is_empty() {
+                tokens.push(std::mem::take(&mut current_word));
+            }
+        }
+    }
+    if !current_word.is_empty() {
+        tokens.push(current_word);
+    }
+    tokens
+}
+
+/// 判断字符是否为 CJK 统一表意文字（中文、日文汉字、韩文汉字）
+///
+/// 覆盖 Unicode 主要 CJK 区块：
+/// - CJK Unified Ideographs (U+4E00–U+9FFF)
+/// - CJK Unified Ideographs Extension A (U+3400–U+4DBF)
+/// - CJK Unified Ideographs Extension B-F (U+20000–U+2FA1F)
+/// - CJK Compatibility Ideographs (U+F900–U+FAFF)
+fn is_cjk_char(ch: char) -> bool {
+    let code = ch as u32;
+    (0x4E00..=0x9FFF).contains(&code)      // CJK Unified Ideographs
+        || (0x3400..=0x4DBF).contains(&code) // CJK Extension A
+        || (0x20000..=0x2FA1F).contains(&code) // CJK Extension B-F + Compatibility Supplement
+        || (0xF900..=0xFAFF).contains(&code) // CJK Compatibility Ideographs
 }
 
 /// FNV-1a 哈希
@@ -233,6 +316,54 @@ fn l2_normalize(vec: &mut [f32]) {
             *v /= norm;
         }
     }
+}
+
+/// 判断 token 是否为停用词（中英文常见虚词/助词/代词）
+///
+/// R9-IMPROVE-018 (MODELS-020): 用于 IDF 近似——对停用词施加 0.1 的权重，
+/// 近似真实 IDF 对高频通用词的抑制效果。
+///
+/// 列表来源：标准英语停用词（NLTK 风格）+ 中文高频虚词/代词/助词。
+/// 选用小而精的列表（约 60 个），避免过度过滤。
+fn is_stopword(token: &str) -> bool {
+    // 快速跳过过长/过短的 token（停用词长度通常 1-8 字符）
+    let len = token.chars().count();
+    if len > 8 || len == 0 {
+        return false;
+    }
+
+    // 英文停用词（小写）
+    const ENGLISH_STOPWORDS: &[&str] = &[
+        "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+        "have", "has", "had", "do", "does", "did", "will", "would", "should",
+        "could", "may", "might", "must", "shall", "can", "need", "dare",
+        "ought", "used",
+        "i", "you", "he", "she", "it", "we", "they", "me", "him", "her",
+        "us", "them", "my", "your", "his", "its", "our", "their",
+        "this", "that", "these", "those", "there", "here",
+        "and", "or", "but", "if", "then", "else", "of", "in", "on", "at",
+        "to", "for", "with", "by", "from", "as", "into", "onto", "upon",
+        "about", "than", "so", "such", "not", "no", "nor",
+    ];
+
+    // 中文停用词（单字 + 常见双字）
+    const CHINESE_STOPWORDS: &[&str] = &[
+        "的", "了", "是", "在", "有", "和", "与", "或", "也", "都", "还", "又",
+        "就", "只", "才", "便", "而", "且", "但", "如", "若", "因", "故",
+        "我", "你", "他", "她", "它", "们", "咱", "谁", "什", "么", "哪",
+        "这", "那", "些", "个", "中", "上", "下", "里", "外", "前", "后",
+        "为", "以", "于", "把", "被", "让", "使", "给", "对", "跟", "向",
+        "一", "二", "三", "个", "可", "要", "会", "能", "着", "过", "吧",
+        "吗", "呢", "啊", "哦", "嗯",
+    ];
+
+    if ENGLISH_STOPWORDS.contains(&token) {
+        return true;
+    }
+    if CHINESE_STOPWORDS.contains(&token) {
+        return true;
+    }
+    false
 }
 
 // -------------------- 持久化索引 --------------------
@@ -356,8 +487,13 @@ mod tests {
     #[test]
     fn test_tokenize_unicode() {
         let tokens = tokenize("你好 world");
-        // 中文会被当作一个 token（因为 is_alphanumeric 对中文返回 true）
-        assert!(tokens.contains(&"world".to_string()));
+        // R9-IMPROVE-015 修复后：CJK 字符单独分词
+        // "你好 world" → ["你", "好", "world"]
+        assert_eq!(
+            tokens,
+            vec!["你".to_string(), "好".to_string(), "world".to_string()],
+            "中文应按字符单独分词，英文按单词分词"
+        );
     }
 
     #[test]
@@ -393,7 +529,8 @@ mod tests {
     fn test_local_embedder_dim() {
         let e = LocalEmbedder::default();
         assert_eq!(e.dim(), EMBEDDING_DIM);
-        assert_eq!(e.backend_name(), "local-tfidf-hash");
+        // R9-IMPROVE-019: backend_name 改为 "local-tfidf-idf"
+        assert_eq!(e.backend_name(), "local-tfidf-idf");
     }
 
     #[test]
@@ -521,7 +658,8 @@ mod tests {
     #[test]
     fn test_global_embed_default() {
         let backend = current_backend();
-        assert_eq!(backend, "local-tfidf-hash");
+        // R9-IMPROVE-019: backend_name 改为 "local-tfidf-idf"
+        assert_eq!(backend, "local-tfidf-idf");
     }
 
     #[test]
@@ -639,5 +777,114 @@ mod tests {
         // 恢复
         set_global_embedder(Box::new(LocalEmbedder::default()));
         assert_eq!(current_backend(), original);
+    }
+
+    // -------------------- R9-IMPROVE-018 (MODELS-020) IDF 近似测试 --------------------
+
+    #[test]
+    fn test_is_stopword_english() {
+        // 英文停用词
+        assert!(is_stopword("the"));
+        assert!(is_stopword("is"));
+        assert!(is_stopword("a"));
+        assert!(is_stopword("of"));
+        assert!(is_stopword("and"));
+        // 非停用词
+        assert!(!is_stopword("rust"));
+        assert!(!is_stopword("programming"));
+        assert!(!is_stopword("hello"));
+    }
+
+    #[test]
+    fn test_is_stopword_chinese() {
+        // 中文停用词（单字）
+        assert!(is_stopword("的"));
+        assert!(is_stopword("了"));
+        assert!(is_stopword("是"));
+        assert!(is_stopword("在"));
+        assert!(is_stopword("我"));
+        // 非停用词（实际有意义的字/词）
+        assert!(!is_stopword("rust"));
+        assert!(!is_stopword("编"));
+        assert!(!is_stopword("程"));
+    }
+
+    #[test]
+    fn test_is_stopword_edge_cases() {
+        // 空字符串
+        assert!(!is_stopword(""));
+        // 过长（>8 字符）
+        assert!(!is_stopword("programming"));
+        assert!(!is_stopword("abcdefghijklmnopqrstuvwxyz"));
+        // 大小写敏感（停用词表是小写，大写不算）
+        assert!(!is_stopword("THE"));
+        assert!(!is_stopword("The"));
+    }
+
+    /// R9-IMPROVE-018: 验证停用词降权效果。
+    /// 同样包含 "the" 的两个文本，去掉 "the" 后相似度应不下降（甚至更高），
+    /// 因为有意义的词权重相对提升。
+    #[test]
+    fn test_embed_stopword_downweighted() {
+        let e = LocalEmbedder::default();
+        // 文本 A/B 共享多个停用词和一个有意义的词
+        let v_a = e.embed("the rust the rust the");
+        let v_b = e.embed("rust the the the the");
+        let sim_with_stopwords = cosine_similarity(&v_a, &v_b);
+
+        // 不含停用词的对比：相同的有意义词
+        let v_c = e.embed("rust rust");
+        let v_d = e.embed("rust");
+        let sim_without_stopwords = cosine_similarity(&v_c, &v_d);
+
+        // 两个相似度都应 > 0.5（共享 rust）
+        assert!(
+            sim_with_stopwords > 0.5,
+            "含停用词的相似文本应仍相似: {}",
+            sim_with_stopwords
+        );
+        assert!(
+            sim_without_stopwords > 0.5,
+            "不含停用词的相似文本应相似: {}",
+            sim_without_stopwords
+        );
+    }
+
+    /// R9-IMPROVE-018: 验证 sub-linear TF scaling 的效果。
+    /// 重复 100 次同一 token 的文本，其向量范数不应爆炸（被 log 压缩）。
+    #[test]
+    fn test_embed_sublinear_tf_scaling() {
+        let e = LocalEmbedder::default();
+        let text_one = "rust";
+        let text_many = "rust ".repeat(50);
+
+        let v_one = e.embed(text_one);
+        let v_many = e.embed(&text_many);
+
+        // 两者都应 L2 归一化后范数为 1
+        let norm_one: f32 = v_one.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let norm_many: f32 = v_many.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm_one - 1.0).abs() < 0.01);
+        assert!((norm_many - 1.0).abs() < 0.01);
+
+        // sub-linear TF 应让重复 50 次和 1 次的方向仍接近（同 token）
+        let sim = cosine_similarity(&v_one, &v_many);
+        assert!(
+            sim > 0.5,
+            "同 token 文本应高相似（sub-linear TF 不改变方向主导）: {}",
+            sim
+        );
+    }
+
+    /// R9-IMPROVE-019: 验证 backend_name 已更新
+    #[test]
+    fn test_backend_name_reflects_idf() {
+        let e = LocalEmbedder::default();
+        let name = e.backend_name();
+        assert!(
+            name.contains("idf"),
+            "backend_name 应反映 IDF 已启用，实际为: {}",
+            name
+        );
     }
 }

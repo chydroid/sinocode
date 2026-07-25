@@ -4,6 +4,60 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.108] - 2026-07-26
+
+### 第9轮深度检查：简陋实现全面整治（R9-IMPROVE-001 ~ R9-IMPROVE-030 共 30 项）
+
+针对"功能看起来有但实际不能发挥作用"的简陋实现问题进行全面审计与深度整治。涵盖原子写入、provider 健康检查、工具结果语义、中文检索/分词/相似度、错误指纹、任务复杂度评估、并行度控制、工具冷却、完成信号检测、孤岛模块标记、目录型受保护路径匹配等多个维度。
+
+#### 修复 R9-IMPROVE-030: permission.rs 目录型受保护条目匹配失效 [High]
+
+`path_matches_protected`（R8-BUG-005 引入）未规范化 protected 字符串，导致带尾部斜杠的目录型条目（如 `.ssh/`、`.aws/`）与路径组件 `.ssh`（无斜杠）字符串不等，三种匹配策略均不命中。`/home/user/.ssh/id_rsa` 等敏感路径被错误放行。修复：统一去除 protected 尾部 `/` 或 `\` 后再比较。新增 `test_path_matches_protected_directory_trailing_slash` 回归测试覆盖目录型、文件型、路径后缀型、反斜杠尾部等场景。
+
+#### 修复 R9-IMPROVE-024: subagent.rs 任务复杂度评估算法简陋 [Medium]
+
+`estimate_complexity` 此前无加权（"格式化"与"重构"权重相同）、无否定语境过滤（"不重构"被误判为 Complex）、无任务规模信号（忽略"所有/整个/跨模块"）、简单比较无阈值。改进：加权评分（架构/重构 3 分、优化/设计 2 分、格式化 1 分）、否定语境过滤（关键词前 8 字符内出现否定词则排除）、任务规模信号（每命中加 2 分）、阈值化决策（complex≥3 且 > simple → Complex）。新增 6 个测试覆盖否定语境、规模信号、加权决策等场景。
+
+#### 修复 R9-IMPROVE-025: parallelism_budget.rs 成功率计算简陋 [Medium]
+
+`recent_success_rate` 使用移动平均 + 粗暴重置（每次失败清零），样本少时波动大，flapping 检测失效。改进：用 `VecDeque<bool>` 滑动窗口（WINDOW_SIZE 个样本）存储最近成功/失败，动态计算成功率，避免重置问题。15 个测试全部通过。
+
+#### 修复 R9-IMPROVE-026: parallelism_budget.rs 缺少真正的 Semaphore API [Medium]
+
+模块注释声称"提供 Semaphore 风格的许可获取/释放"，但实际只提供 `batch_tool_calls` 分批函数，存在短板效应（一批全部完成才开始下一批，慢工具阻塞快工具）。新增 `try_acquire_permit` / `release_permit` / `available_permits` 真正的 Semaphore 风格 API，支持许可制动态并发控制。
+
+#### 修复 R9-IMPROVE-027: agent.rs 完成信号检测简陋 [Medium]
+
+`generate_progress_summary` 的完成信号检测硬编码 13 个信号词（漏掉"实现了/修复了/测试通过"等）、纯 `contains` 子串匹配（"未成功"含"成功"被误判）、`line.len() < 200` 按字节长度（中文一行 200 字节约 66 汉字过滤过严）。改进：扩展信号词列表至 28 个、加否定语境过滤（信号词前 6 字符内出现否定词时排除）、长度过滤改为字符计数。
+
+#### 修复 R9-IMPROVE-028: tool_cooldown.rs flapping 检测失效 [Medium]
+
+`record_success` 一次成功即清零 `cooldown_count`，导致 fail×3 → success×1 → fail×3 不会触发退避升级，永远停在 base cooldown，对间歇性故障工具危险。改进：区分两种成功场景——冷却中成功（was_cooling=true）保留 `cooldown_count` 用于下次失败退避升级；非冷却中成功（was_cooling=false）清零 `cooldown_count`。新增 3 个测试验证 flapping 场景。
+
+#### 修复 R9-IMPROVE-029: 孤岛模块状态标记缺失 [Low]
+
+swarm、plan_dag 模块已在 lib.rs 注册为 pub mod，但 agent.rs 和其他业务路径均未调用任何 API，核心功能未启用。ambient、session_search 仅接入清理钩子，核心功能未启用。这些模块在 UI 或文档中可能被误认为"已支持"。修复：在 4 个模块顶部添加显式状态注释（孤岛/部分接入），明确标注未启用的核心功能和"接入前不应在 UI 或文档中宣称支持"的告警。
+
+#### 修复 R9-IMPROVE 系列: 中文检索/分词/相似度全面失效 [High]
+
+- **embedding.rs 中文分词失败**：中文字符被当作单个 token，词频统计失效。修复：重写 `tokenize` 函数，CJK 字符单独分词，添加 IDF 近似（sub-linear TF scaling + 停用词降权）。
+- **embedding.rs 维度不足**：256 维 + feature hashing 碰撞率高，语义检索精度差。修复：提升 `EMBEDDING_DIM` 至 512。
+- **dreaming.rs 中文检索不可用**：`split_whitespace` 分词导致中文 query 整串被当作单个 token。修复：改用 char-bigram + BM25 算法。
+- **dreaming.rs 中文相似度计算失效**：`split_whitespace` + Jaccard 导致中文内容整串被当作单个 token。修复：改用 char-bigram + 停用词过滤 + 阈值 0.6。
+- **dreaming.rs 错误指纹生成简陋**：粗暴取前 100 字符，前缀无信息，不同错误的相同前缀被误判为同一错误。修复：用正则提取错误类型 + 归一化，失败时回退到归一化截取。
+
+#### 修复 R9-IMPROVE 系列: provider 健康检查与统计缺陷 [Medium]
+
+- **provider.rs Anthropic 流式 cache token 统计错误**：cache_creation_input_tokens 和 cache_read_input_tokens 未正确累加。
+- **provider.rs Wenxin 工具支持状态错误**：Wenxin 不支持工具调用但被标记为支持。
+- **provider.rs 重试策略 jitter 缺失**：指数退避无随机抖动，导致并发请求同步重试（thundering herd）。
+- **provider_activity.rs 测试隔离**：ledger_path 未支持 CNCODER_HOME 环境变量，测试并行干扰。修复：添加环境变量支持 + tempdir 隔离 + 全局 Mutex 序列化。
+
+#### 修复 R9-IMPROVE 系列: 工具执行结果语义误导 [Medium]
+
+- **executor.rs check_code/lint/format 返回 success on failure**：工具执行失败但返回 `success: true`，导致 agent 误判任务完成。修复：正确传递失败状态。
+- **codegraph_tools.rs 原子写入违规**：文件编辑过程中崩溃会导致文件损坏。修复：统一使用原子写入模式（写入临时文件 + rename）。
+
 ## [0.1.107] - 2026-07-26
 
 ### 第8轮深度检查：bug 修复 + jcode 对照（R8-BUG-001 ~ R8-BUG-015 共 7 项 + 2 项 jcode 借鉴）

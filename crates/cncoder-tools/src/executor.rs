@@ -9872,12 +9872,16 @@ async fn execute_check_code(
                     truncate_output_smart(&combined, 30000),
                     fallback_hint
                 );
-                Ok(ToolExecutionResult::success("check_code", output))
+                // R9-IMPROVE-009 (TOOLS-001): 检查失败时返回 failure 而非 success，
+                // 让 LLM 能通过 success/failure 字段区分"检查通过"和"检查失败"。
+                Ok(ToolExecutionResult::failure("check_code", output))
             }
         }
         Err(e) => {
-            // checker 不可用（如 ruff/tsc 未安装）返回提示
-            Ok(ToolExecutionResult::success(
+            // R9-IMPROVE-009 (TOOLS-002): checker 不可用（如 ruff/tsc 未安装）时
+            // 返回 failure 而非 success，避免 LLM 误判为"检查通过"而在未真正检查的
+            // 情况下继续编辑代码，掩盖潜在错误。
+            Ok(ToolExecutionResult::failure(
                 "check_code",
                 format!("⚠ 代码检查工具不可用（项目类型: {}）：{}", project_type, e),
             ))
@@ -11926,12 +11930,14 @@ async fn execute_lint(_args: &serde_json::Value, context: &ToolContext) -> ToolR
                     error_count,
                     truncate_output_smart(&combined, 30000)
                 );
-                Ok(ToolExecutionResult::success("lint", output))
+                // R9-IMPROVE-009 (TOOLS-001): Lint 失败时返回 failure 而非 success
+                Ok(ToolExecutionResult::failure("lint", output))
             }
         }
         Err(e) => {
-            // linter 不可用（如 ruff/eslint 未安装）不算失败，返回提示
-            Ok(ToolExecutionResult::success(
+            // R9-IMPROVE-009 (TOOLS-002): linter 不可用时返回 failure 而非 success，
+            // 避免 LLM 误判为"检查通过"
+            Ok(ToolExecutionResult::failure(
                 "lint",
                 format!("⚠ Lint 工具不可用（项目类型: {}）：{}", project_type, e),
             ))
@@ -11976,10 +11982,11 @@ async fn execute_format(_args: &serde_json::Value, context: &ToolContext) -> Too
                     project_type,
                     truncate_output_smart(&combined, 30000)
                 );
-                Ok(ToolExecutionResult::success("format", output))
+                // R9-IMPROVE-009 (TOOLS-001): 格式化失败时返回 failure 而非 success
+                Ok(ToolExecutionResult::failure("format", output))
             }
         }
-        Err(e) => Ok(ToolExecutionResult::success(
+        Err(e) => Ok(ToolExecutionResult::failure(
             "format",
             format!("⚠ 格式化工具不可用（项目类型: {}）：{}", project_type, e),
         )),
