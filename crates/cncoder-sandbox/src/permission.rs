@@ -224,6 +224,77 @@ const WINDOWS_DANGEROUS_COMMANDS: &[&str] = &[
     "icacls /grant",
 ];
 
+// R10-DEEP-022: 命令模式匹配（token 边界）
+//
+// 原实现用 `command_lower.contains(pattern)` 做 substring 匹配，存在两类问题：
+//
+//   1. 误报（false positive）：
+//      - "sudo" 会拦 "echo sudoers" / "grep sudo file"
+//      - "format" 会拦 "format_data.py" / "echo format"
+//      - "mkfs" 也会拦 "mkfsreport.txt"
+//
+//   2. 绕过（false negative）：
+//      - "rm  -rf"（多空格）不匹配 "rm -rf"
+//      - "rm\t-rf"（tab 分隔）不匹配 "rm -rf"
+//
+// 修复方案：将命令和模式都按 whitespace 分割为 token 数组，
+// 用滑动窗口检查 pattern_tokens 是否作为连续子序列出现在 cmd_tokens 中。
+// 单个 token 匹配规则（`token_matches`）：
+//   - 精确匹配：pattern_token == cmd_token
+//   - 边界前缀匹配：cmd_token 以 pattern_token 开头，且下一个字符为非字母数字非下划线
+//     （处理 "mkfs" 匹配 "mkfs.ext4"，"sudo" 不匹配 "sudor"）
+//
+// 这样既消除误报（"sudo" 不再拦 "sudoers"），又修复绕过（多空格折叠后仍匹配）。
+
+/// 检查命令是否包含指定模式（token 边界匹配）
+///
+/// 将命令和模式按 whitespace 分割为 token 数组，滑动窗口查找 pattern_tokens
+/// 作为连续子序列。每个 token 用 `token_matches` 比较。
+fn command_contains_pattern(cmd_lower: &str, pattern: &str) -> bool {
+    let cmd_tokens: Vec<&str> = cmd_lower.split_whitespace().collect();
+    let pattern_tokens: Vec<&str> = pattern.split_whitespace().collect();
+
+    if pattern_tokens.is_empty() || cmd_tokens.len() < pattern_tokens.len() {
+        return false;
+    }
+
+    // 滑动窗口查找 pattern_tokens 作为连续子序列
+    for i in 0..=(cmd_tokens.len() - pattern_tokens.len()) {
+        let mut matched = true;
+        for (j, pt) in pattern_tokens.iter().enumerate() {
+            if !token_matches(pt, cmd_tokens[i + j]) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+/// 单个 token 匹配（边界感知）
+///
+/// 匹配规则：
+/// 1. 精确匹配：pattern_token == cmd_token
+/// 2. 边界前缀匹配：cmd_token 以 pattern_token 开头，且 pattern_token 之后的
+///    字符为非字母数字、非下划线（处理 "mkfs" 匹配 "mkfs.ext4"，
+///    "sudo" 不匹配 "sudor" / "sudoers"）
+fn token_matches(pattern_token: &str, cmd_token: &str) -> bool {
+    if pattern_token == cmd_token {
+        return true;
+    }
+    // 边界前缀匹配
+    if cmd_token.starts_with(pattern_token) && pattern_token.len() < cmd_token.len() {
+        let next_char = cmd_token[pattern_token.len()..].chars().next();
+        if let Some(c) = next_char {
+            return !c.is_alphanumeric() && c != '_';
+        }
+    }
+    false
+}
+
 /// 规范化路径：去除 `.` 组件并折叠 `..` 组件（假设调用方已拒绝恶意 `..`）。
 fn normalize_path(path: &Path) -> PathBuf {
     let mut components = Vec::new();
@@ -478,7 +549,9 @@ impl PermissionManager {
         if let Some(parent) = path.parent() {
             // R14-F12: 记录目录创建失败，便于排查
             if let Err(e) = std::fs::create_dir_all(parent) {
+                // R10-DEEP-007: 创建目录失败应直接 return，避免后续 write 必然失败
                 tracing::warn!("创建 approval_rules 目录失败: {}", e);
+                return;
             }
         }
 
@@ -546,8 +619,9 @@ impl PermissionManager {
         let command_lower = command_trimmed.to_lowercase();
 
         // 1. 检查危险命令模式
+        // R10-DEEP-022: 改用 token 边界匹配，避免 substring 误报和绕过
         for pattern in DANGEROUS_PATTERNS {
-            if command_lower.contains(pattern) {
+            if command_contains_pattern(&command_lower, pattern) {
                 return ApprovalResult::Denied {
                     reason: format!("命令包含危险模式: {}", pattern),
                 };
@@ -574,8 +648,9 @@ impl PermissionManager {
         }
 
         // 2. 检查 Windows 危险命令
+        // R10-DEEP-022: 改用 token 边界匹配
         for pattern in WINDOWS_DANGEROUS_COMMANDS {
-            if command_lower.contains(pattern) {
+            if command_contains_pattern(&command_lower, pattern) {
                 return ApprovalResult::Denied {
                     reason: format!("命令包含 Windows 危险模式: {}", pattern),
                 };
@@ -583,8 +658,9 @@ impl PermissionManager {
         }
 
         // 3. 检查黑名单
+        // R10-DEEP-022: 改用 token 边界匹配
         for forbidden in &self.config.forbidden_commands {
-            if command_lower.contains(&forbidden.to_lowercase()) {
+            if command_contains_pattern(&command_lower, &forbidden.to_lowercase()) {
                 return ApprovalResult::Denied {
                     reason: format!("命令在黑名单中: {}", forbidden),
                 };
@@ -1045,6 +1121,95 @@ mod tests {
         // 命令检查应该不区分大小写
         assert!(pm.check_command("LS").is_allowed());
         assert!(pm.check_command("Git status").is_allowed());
+    }
+
+    /// R10-DEEP-022: 验证 token 边界匹配消除误报
+    #[test]
+    fn test_check_command_no_false_positive_substring() {
+        let pm = PermissionManager::new(test_config());
+        // 原实现用 substring contains 会误报以下命令：
+        // "sudo" 不应拦 "echo sudoers" / "grep sudo file"
+        // 注意：这些命令本身不在白名单，但在非严格模式下应被允许（Approved）
+        assert!(
+            pm.check_command("echo sudoers").is_allowed(),
+            "echo sudoers 不应被 sudo 模式误报"
+        );
+        // "format" 不应拦 "format_data.py"（但这不是命令，构造一个合法的命令）
+        // 注：由于 echo 在白名单，"echo format_data" 应通过白名单检查
+        assert!(
+            pm.check_command("echo format_data").is_allowed(),
+            "echo format_data 不应被 format 模式误报"
+        );
+        // "mkfs" 不应拦 "mkfsreport.txt"（构造一个能通过白名单的命令）
+        assert!(
+            pm.check_command("cat mkfsreport.txt").is_allowed(),
+            "cat mkfsreport.txt 不应被 mkfs 模式误报"
+        );
+    }
+
+    /// R10-DEEP-022: 验证 token 边界匹配修复多空格绕过
+    #[test]
+    fn test_check_command_catches_whitespace_bypass() {
+        let pm = PermissionManager::new(test_config());
+        // 原实现用 substring contains 会绕过：
+        // "rm  -rf"（多空格）不匹配 "rm -rf" pattern
+        // 新实现用 split_whitespace 折叠多空格后匹配
+        assert!(
+            !pm.check_command("rm  -rf /tmp/test_bypass").is_allowed(),
+            "rm  -rf（多空格）应被 rm -rf 模式拦截"
+        );
+        assert!(
+            !pm.check_command("rm\t-rf /tmp/test_bypass").is_allowed(),
+            "rm\\t-rf（tab 分隔）应被 rm -rf 模式拦截"
+        );
+    }
+
+    /// R10-DEEP-022: 直接测试 command_contains_pattern 辅助函数
+    #[test]
+    fn test_command_contains_pattern_token_aware() {
+        // 单 token 精确匹配
+        assert!(command_contains_pattern("sudo ls", "sudo"));
+        assert!(command_contains_pattern("ls sudo", "sudo"));
+        // 单 token 边界前缀匹配
+        assert!(command_contains_pattern("mkfs.ext4 /dev/sda", "mkfs"));
+        assert!(command_contains_pattern("format.com C:", "format.com"));
+        // 单 token 不应误报（边界字符为字母数字）
+        assert!(!command_contains_pattern("echo sudoers", "sudo"));
+        assert!(!command_contains_pattern("cat mkfsreport", "mkfs"));
+        assert!(!command_contains_pattern("cat format_data", "format"));
+        // 多 token 精确匹配
+        assert!(command_contains_pattern("rm -rf /home", "rm -rf"));
+        assert!(command_contains_pattern("sudo rm -rf /", "rm -rf"));
+        // 多 token 前缀匹配（最后一个 token 以 = 结尾）
+        assert!(command_contains_pattern("dd if=/dev/zero of=/dev/sda", "dd if="));
+        // 多空格折叠
+        assert!(command_contains_pattern("rm  -rf /home", "rm -rf"));
+        assert!(command_contains_pattern("rm\t-rf /home", "rm -rf"));
+        // 空模式
+        assert!(!command_contains_pattern("ls", ""));
+        // cmd 比 pattern 短
+        assert!(!command_contains_pattern("ls", "ls -la"));
+    }
+
+    /// R10-DEEP-022: 直接测试 token_matches 辅助函数
+    #[test]
+    fn test_token_matches_boundary_aware() {
+        // 精确匹配
+        assert!(token_matches("sudo", "sudo"));
+        assert!(token_matches("rm", "rm"));
+        // 边界前缀匹配（next char 为非字母数字非下划线）
+        assert!(token_matches("mkfs", "mkfs.ext4")); // next: '.'
+        assert!(token_matches("format", "format.com")); // next: '.'
+        assert!(token_matches("if=", "if=/dev/zero")); // next: '/'
+        assert!(token_matches("rm", "rm-1")); // next: '-'
+        // 不应匹配（next char 为字母或下划线）
+        assert!(!token_matches("sudo", "sudoers")); // next: 'e'
+        assert!(!token_matches("sudo", "sudor")); // next: 'r'
+        assert!(!token_matches("mkfs", "mkfsreport")); // next: 'r'
+        assert!(!token_matches("format", "format_data")); // next: '_'
+        // 长度不足不匹配
+        assert!(!token_matches("sudo", "sud"));
+        assert!(!token_matches("sudo", "su"));
     }
 
     #[test]

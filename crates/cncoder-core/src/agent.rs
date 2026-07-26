@@ -895,43 +895,92 @@ impl ToolTokenStat {
 ///
 /// 价格基于常见模型的公开定价，仅为粗略估算。
 pub(crate) fn estimate_cost(model: &str, input_tokens: u32, output_tokens: u32) -> Option<f64> {
+    estimate_cost_with_cache(model, input_tokens, output_tokens, 0, 0)
+}
+
+/// 模型价格表条目（input_price / output_price 单位：美元/1K tokens）
+///
+/// R10-DEEP-014: 将价格表提取为常量数组，按"具体度"降序排列，
+/// 避免原 match 臂中 `gpt-4o` 必须在 `gpt-4` 之前的顺序敏感问题。
+///
+/// 注：价格基于厂商公开定价（2024-2025），仅为粗略估算。
+const PRICING_TABLE: &[(&str, f64, f64)] = &[
+    ("claude-4-opus", 0.015, 0.075),
+    ("claude-4-sonnet", 0.003, 0.015),
+    ("claude-3-7-sonnet", 0.003, 0.015),
+    ("claude-3-5-sonnet", 0.003, 0.015),
+    ("claude-3-5-haiku", 0.0008, 0.004),
+    ("claude-3-opus", 0.015, 0.075),
+    ("claude-3-haiku", 0.00025, 0.00125),
+    ("gpt-4o-mini", 0.00015, 0.0006),
+    ("gpt-4o", 0.0025, 0.01),
+    ("gpt-4-turbo", 0.01, 0.03),
+    ("gpt-4", 0.03, 0.06),
+    ("gpt-3.5", 0.0005, 0.0015),
+    ("o1-mini", 0.003, 0.012),
+    ("o1", 0.015, 0.06),
+    ("gemini-2", 0.00125, 0.005),
+    ("gemini-1.5-pro", 0.00125, 0.005),
+    ("gemini-1.5-flash", 0.000075, 0.0003),
+    ("deepseek-v3", 0.00027, 0.0011),
+    ("deepseek-chat", 0.00027, 0.0011),
+    ("deepseek-r1", 0.00055, 0.00219),
+    ("qwen-max", 0.0024, 0.0096),
+    ("qwen-plus", 0.0004, 0.0012),
+    ("qwen-turbo", 0.00005, 0.0002),
+    ("glm-4", 0.0007, 0.0007),
+    ("glm-3", 0.0003, 0.0003),
+];
+
+/// 在价格表中查找模型价格（first-match，数组顺序即优先级）
+fn lookup_price(model_lower: &str) -> Option<(f64, f64)> {
+    for (pattern, in_p, out_p) in PRICING_TABLE {
+        if model_lower.contains(pattern) {
+            return Some((*in_p, *out_p));
+        }
+    }
+    None
+}
+
+/// 根据模型名称和 Token 数估算费用（美元），支持 cache token
+///
+/// R10-DEEP-014: 改进点
+/// 1. 支持 cache_read_input_tokens（按 input 价格 10% 计费，借鉴 Anthropic prompt cache）
+/// 2. 支持 cache_creation_input_tokens（按 input 价格 125% 计费）
+/// 3. 未知模型时 warn 日志记录，避免静默丢弃导致 cost_cap 配额检查失效
+pub(crate) fn estimate_cost_with_cache(
+    model: &str,
+    input_tokens: u32,
+    output_tokens: u32,
+    cache_read_tokens: u32,
+    cache_creation_tokens: u32,
+) -> Option<f64> {
     let model_lower = model.to_lowercase();
-    let (input_price, output_price) = match model_lower.as_str() {
-        // Anthropic Claude 系列
-        s if s.contains("claude-4-opus") => (0.015, 0.075),
-        s if s.contains("claude-4-sonnet") || s.contains("claude-3-7-sonnet") => (0.003, 0.015),
-        s if s.contains("claude-3-5-sonnet") => (0.003, 0.015),
-        s if s.contains("claude-3-5-haiku") => (0.0008, 0.004),
-        s if s.contains("claude-3-opus") => (0.015, 0.075),
-        s if s.contains("claude-3-haiku") => (0.00025, 0.00125),
-        // OpenAI GPT 系列
-        s if s.contains("gpt-4o-mini") => (0.00015, 0.0006),
-        s if s.contains("gpt-4o") => (0.0025, 0.01),
-        s if s.contains("gpt-4-turbo") => (0.01, 0.03),
-        s if s.contains("gpt-4") => (0.03, 0.06),
-        s if s.contains("gpt-3.5") => (0.0005, 0.0015),
-        s if s.contains("o1-mini") => (0.003, 0.012),
-        s if s.contains("o1") => (0.015, 0.06),
-        // Google Gemini 系列
-        s if s.contains("gemini-2") => (0.00125, 0.005),
-        s if s.contains("gemini-1.5-pro") => (0.00125, 0.005),
-        s if s.contains("gemini-1.5-flash") => (0.000075, 0.0003),
-        // DeepSeek 系列
-        s if s.contains("deepseek-v3") || s.contains("deepseek-chat") => (0.00027, 0.0011),
-        s if s.contains("deepseek-r1") => (0.00055, 0.00219),
-        // Qwen 系列
-        s if s.contains("qwen-max") => (0.0024, 0.0096),
-        s if s.contains("qwen-plus") => (0.0004, 0.0012),
-        s if s.contains("qwen-turbo") => (0.00005, 0.0002),
-        // GLM 系列
-        s if s.contains("glm-4") => (0.0007, 0.0007),
-        s if s.contains("glm-3") => (0.0003, 0.0003),
-        _ => return None,
+    let (input_price, output_price) = match lookup_price(&model_lower) {
+        Some(p) => p,
+        None => {
+            static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>>
+                = std::sync::OnceLock::new();
+            let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            if let Ok(mut set) = warned.lock() {
+                if !set.contains(&model_lower) {
+                    warn!(
+                        "未登记模型 {} 的价格表条目，费用估算返回 None（cost_cap 配额检查将对该模型失效）。",
+                        model
+                    );
+                    set.insert(model_lower.clone());
+                }
+            }
+            return None;
+        }
     };
-    Some(
-        (input_tokens as f64 / 1000.0) * input_price
-            + (output_tokens as f64 / 1000.0) * output_price,
-    )
+
+    let cache_read_cost = (cache_read_tokens as f64 / 1000.0) * input_price * 0.1;
+    let cache_creation_cost = (cache_creation_tokens as f64 / 1000.0) * input_price * 1.25;
+    let input_cost = (input_tokens as f64 / 1000.0) * input_price;
+    let output_cost = (output_tokens as f64 / 1000.0) * output_price;
+
+    Some(input_cost + output_cost + cache_read_cost + cache_creation_cost)
 }
 
 /// 审批决定
@@ -3226,11 +3275,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ///
     /// 将当前信任的工具名称列表持久化到 `.cncoder/trusted_tools.json`，
     /// 下次启动时可通过 `load_trusted_tools` 恢复。
-    async fn save_trusted_tools(&self) {
+    async fn save_trusted_tools(&self) -> CoreResult<()> {
         let trusted_dir = self.project_root.join(".cncoder");
         if let Err(e) = tokio::fs::create_dir_all(&trusted_dir).await {
             warn!("创建 .cncoder 目录失败: {}", e);
-            return;
+            return Err(CoreError::IoError(e));
         }
 
         let path = trusted_dir.join("trusted_tools.json");
@@ -3239,14 +3288,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             Ok(data) => {
                 if let Err(e) = tokio::fs::write(&path, data).await {
                     warn!("保存信任工具列表失败: {}", e);
+                    return Err(CoreError::IoError(e));
                 } else {
                     debug!("信任工具列表已保存到 {:?}", path);
                 }
             }
             Err(e) => {
                 warn!("序列化信任工具列表失败: {}", e);
+                return Err(CoreError::SerializationError(e));
             }
         }
+        Ok(())
     }
 
     /// 从磁盘加载信任工具列表
@@ -3574,7 +3626,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Some(ref u) = usage {
                         self.state.total_input_tokens += u.prompt_tokens as u64;
                         self.state.total_output_tokens += u.completion_tokens as u64;
-                        if let Some(cost) = estimate_cost(&model_name, u.prompt_tokens, u.completion_tokens) {
+                        if let Some(cost) = estimate_cost_with_cache(
+                            &model_name,
+                            u.prompt_tokens,
+                            u.completion_tokens,
+                            u.cache_read_input_tokens,
+                            u.cache_creation_input_tokens,
+                        ) {
                             self.state.total_cost_usd += cost;
 
                             // G11: 记录跨 Provider 消费账本（借鉴 jcode provider_activity）
@@ -5227,13 +5285,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let plan_path = plan_file.to_string_lossy().to_string();
         info!("计划文件已生成: {}", plan_path);
 
-        let _ = self
+        if let Err(e) = self
             .event_tx
             .send(AgentStreamEvent::PlanGenerated {
                 plan_path: plan_path.clone(),
                 content: plan_content,
             })
-            .await;
+            .await
+        {
+            warn!("发送 PlanGenerated 事件失败: {}", e);
+        }
 
         Ok(())
     }
@@ -5418,6 +5479,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             crate::event_bus::publish_session_started(sid);
         }
 
+        // R10-DEEP-009: 接入 mission 系统生产端，修复"消费端已接线但生产端未接线"死代码陷阱。
+        // 此前 active_system_reminder 在主循环中被调用，但 mission::create 从未被任何业务路径调用，
+        // 导致注册表始终为空、提醒永远返回 None。此处补全生产端：会话首次进入 run 时，
+        // 若尚无 Mission，则用首条用户消息作为目标创建之。
+        // 仅在不存在时创建，避免覆盖后续 turn 累积的检查点和状态。
+        if let Some(sid) = &self.session_id {
+            if crate::mission::get(sid).is_none() {
+                crate::mission::create(sid, user_message.as_str());
+                info!("已为会话 {} 创建 Mission 追踪", sid);
+            }
+        }
+
         // 借鉴 jcode `turn_cancel_registry`：注册当前 turn 的取消令牌
         //
         // 注册后，外部 `stop_inference` 命令可通过 `cancel_session(session_id)`
@@ -5542,6 +5615,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Err(e) = self.step_build_prompt().await {
                         let msg = format!("{}", e);
                         error!("BuildingPrompt 步骤失败: {}", msg);
+                        // R10-DEEP-015: 发布 ErrorOccurred 事件到 EventBus
+                        let sid = self.session_id.as_deref().unwrap_or("__default__");
+                        crate::event_bus::publish_error(sid, "building_prompt", &msg);
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
@@ -5553,6 +5629,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Err(e) = self.step_infer().await {
                         let msg = format!("{}", e);
                         error!("Inferring 步骤失败: {}", msg);
+
+                        // R10-DEEP-015: 发布 ErrorOccurred 事件
+                        let sid = self.session_id.as_deref().unwrap_or("__default__");
+                        crate::event_bus::publish_error(sid, "inferring", &msg);
 
                         // M6 加固：取消错误跳过 task_retry，直接终止循环
                         //
@@ -5587,6 +5667,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Err(e) = self.step_decide().await {
                         let msg = format!("{}", e);
                         error!("Deciding 步骤失败: {}", msg);
+                        // R10-DEEP-015: 发布 ErrorOccurred 事件
+                        let sid = self.session_id.as_deref().unwrap_or("__default__");
+                        crate::event_bus::publish_error(sid, "deciding", &msg);
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
@@ -5598,6 +5681,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Err(e) = self.step_execute().await {
                         let msg = format!("{}", e);
                         error!("Executing 步骤失败: {}", msg);
+                        // R10-DEEP-015: 发布 ErrorOccurred 事件
+                        let sid = self.session_id.as_deref().unwrap_or("__default__");
+                        crate::event_bus::publish_error(sid, "executing", &msg);
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
@@ -5609,6 +5695,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Err(e) = self.step_compact().await {
                         let msg = format!("{}", e);
                         error!("Compacting 步骤失败: {}", msg);
+                        // R10-DEEP-015: 发布 ErrorOccurred 事件
+                        let sid = self.session_id.as_deref().unwrap_or("__default__");
+                        crate::event_bus::publish_error(sid, "compacting", &msg);
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
@@ -5621,6 +5710,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Err(e) = self.handle_event(AgentEvent::FinalResponse).await {
                         let msg = format!("{}", e);
                         error!("Responding 状态转换失败: {}", msg);
+                        // R10-DEEP-015: 发布 ErrorOccurred 事件
+                        let sid = self.session_id.as_deref().unwrap_or("__default__");
+                        crate::event_bus::publish_error(sid, "responding", &msg);
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
@@ -5763,7 +5855,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     for tc in &self.pending_tool_calls {
                                         self.config.trusted_tools.insert(tc.function.name.clone());
                                     }
-                                    self.save_trusted_tools().await;
+                                    if let Err(e) = self.save_trusted_tools().await {
+                                        warn!("保存信任工具失败: {}", e);
+                                    }
                                 }
 
                                 // pending_tool_calls 保留，fire UserApproved → Executing
@@ -5902,7 +5996,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         }
                                     }
                                     // 持久化信任列表
-                                    self.save_trusted_tools().await;
+                                    if let Err(e) = self.save_trusted_tools().await {
+                                        warn!("保存信任工具失败: {}", e);
+                                    }
                                     self.pending_permission_denied.clear();
                                     self.handle_event(AgentEvent::UserApproved).await?;
                                 }
@@ -6151,6 +6247,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     ));
                     debug!("已注入 Mission 系统提醒: session={}", sid);
                 }
+            } else {
+                // R10-DEEP-009: mission 未创建或非活跃状态，记录原因便于调试
+                debug!(
+                    "Mission 系统提醒未注入: session={}, 原因: {}",
+                    sid,
+                    match crate::mission::get(sid) {
+                        None => "mission 未创建".to_string(),
+                        Some(m) => format!("mission 状态非活跃: {}", m.status),
+                    }
+                );
             }
         }
 
@@ -7547,8 +7653,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 .unwrap_or_else(|| self.model_name().to_string());
             let prompt_tokens = usage.as_ref().map(|u| u.prompt_tokens);
             let completion_tokens = usage.as_ref().map(|u| u.completion_tokens);
-            let cost_usd = match (prompt_tokens, completion_tokens) {
-                (Some(p), Some(c)) => estimate_cost(&model_name, p, c),
+            let cache_read_tokens = usage.as_ref().map(|u| u.cache_read_input_tokens);
+            let cache_creation_tokens = usage.as_ref().map(|u| u.cache_creation_input_tokens);
+            let cost_usd = match (prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens) {
+                (Some(p), Some(c), Some(cr), Some(cc)) => estimate_cost_with_cache(&model_name, p, c, cr, cc),
                 _ => None,
             };
             // 累计 Token 和费用
@@ -7881,8 +7989,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 .unwrap_or_else(|| self.model_name().to_string());
             let prompt_tokens = usage.as_ref().map(|u| u.prompt_tokens);
             let completion_tokens = usage.as_ref().map(|u| u.completion_tokens);
-            let cost_usd = match (prompt_tokens, completion_tokens) {
-                (Some(p), Some(c)) => estimate_cost(&model_name, p, c),
+            let cache_read_tokens = usage.as_ref().map(|u| u.cache_read_input_tokens);
+            let cache_creation_tokens = usage.as_ref().map(|u| u.cache_creation_input_tokens);
+            let cost_usd = match (prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens) {
+                (Some(p), Some(c), Some(cr), Some(cc)) => estimate_cost_with_cache(&model_name, p, c, cr, cc),
                 _ => None,
             };
             // 累计 Token 和费用
@@ -9695,6 +9805,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             ),
         );
 
+        // R10-DEEP-015: 紧急压缩路径也发布 ContextCompacted 事件
+        // （此前 force_compact_context 不发布事件，订阅者无法感知紧急压缩）
+        let sid = self.session_id.as_deref().unwrap_or("__default__");
+        let messages_removed = before_len.saturating_sub(after_len);
+        crate::event_bus::publish_context_compacted(sid, messages_removed, 0);
+
         Ok(())
     }
 
@@ -9778,32 +9894,43 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         // 3. 关键文件：从 tool_calls 中提取文件路径
-        let mut key_files: Vec<String> = Vec::new();
-        let file_tool_names = [
+        // R10-DEEP-023: 修复 O(M*T*K²) 嵌套循环性能问题。
+        // 原实现：
+        //   - `file_tool_names.contains()` 线性扫描 6 个元素（O(K)）
+        //   - `!key_files.contains(&entry)` 线性扫描已收集文件（O(K)）
+        //   - 整体退化为 O(M*T*K²)，长会话下数十万次迭代
+        // 新实现：
+        //   - 用 HashSet 查 file_tool_names 和已收集文件，O(1) 查找
+        //   - 整体降为 O(M*T)，常数因子从 24 降到 ~1
+        use std::collections::HashSet;
+        let file_tool_names: HashSet<&str> = [
             "write_file",
             "edit_file",
             "multi_edit",
             "read_file",
             "delete_file",
             "create_file",
-        ];
+        ].into_iter().collect();
+        let path_keys = ["path", "file_path", "file", "filename"];
+        let mut key_files_set: HashSet<String> = HashSet::new();
+        let mut key_files_order: Vec<String> = Vec::new();
         for msg in &self.messages {
             if msg.role == "assistant" {
                 if let Some(tool_calls) = &msg.tool_calls {
                     for tc in tool_calls {
-                        if file_tool_names.contains(&tc.function.name.as_str()) {
+                        if file_tool_names.contains(tc.function.name.as_str()) {
                             // 尝试从 arguments JSON 中提取 path/file 参数
                             if let Ok(args) =
                                 serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
                             {
-                                for key in &["path", "file_path", "file", "filename"] {
+                                for key in &path_keys {
                                     if let Some(path) = args.get(key).and_then(|v| v.as_str()) {
                                         let entry = format!(
                                             "{}: {}",
                                             tc.function.name, path
                                         );
-                                        if !key_files.contains(&entry) {
-                                            key_files.push(entry);
+                                        if key_files_set.insert(entry.clone()) {
+                                            key_files_order.push(entry);
                                         }
                                         break;
                                     }
@@ -9814,17 +9941,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 }
             }
         }
-        if !key_files.is_empty() {
+        if !key_files_order.is_empty() {
             summary.push_str("## 关键文件\n");
             // 限制最多 20 个文件，避免摘要过长
-            let limit = key_files.len().min(20);
-            for f in &key_files[..limit] {
+            let limit = key_files_order.len().min(20);
+            for f in &key_files_order[..limit] {
                 summary.push_str(&format!("- {}\n", f));
             }
-            if key_files.len() > 20 {
+            if key_files_order.len() > 20 {
                 summary.push_str(&format!(
                     "- ... 以及其他 {} 个文件\n",
-                    key_files.len() - 20
+                    key_files_order.len() - 20
                 ));
             }
             summary.push('\n');
@@ -9853,7 +9980,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 检测信号词命中是否处于否定语境
         let is_negated = |line_lower: &str, signal: &str| -> bool {
             if let Some(pos) = line_lower.find(signal) {
-                let start = pos.saturating_sub(6);
                 // 按字符安全取前缀
                 let prefix: String = line_lower[..pos]
                     .chars()
@@ -10235,6 +10361,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             messages_removed,
             timestamp: chrono::Utc::now().to_rfc3339(),
         });
+
+        // R10-DEEP-015: 发布 ContextCompacted 事件到 EventBus
+        // （此前 publish_context_compacted 从未被调用，事件孤岛）
+        let summary_len = self
+            .context
+            .compacted_summary
+            .as_ref()
+            .map(|s| s.len())
+            .unwrap_or(0);
+        let sid = self.session_id.as_deref().unwrap_or("__default__");
+        crate::event_bus::publish_context_compacted(sid, messages_removed, summary_len);
 
         // 压缩完成，回到 BuildingPrompt
         self.handle_event(AgentEvent::CompactionComplete).await?;
@@ -11467,6 +11604,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     tool_name,
                     bytes,
                 );
+                // R10-DEEP-015: 发布 FileTouched 事件到 EventBus
+                // （此前 publish_file_touched 从未被调用，事件孤岛）
+                let op = match kind {
+                    file_activity::FileActivityKind::Read => crate::event_bus::FileOp::Read,
+                    file_activity::FileActivityKind::Write => crate::event_bus::FileOp::Write,
+                    file_activity::FileActivityKind::Edit => crate::event_bus::FileOp::Edit,
+                    file_activity::FileActivityKind::Delete => crate::event_bus::FileOp::Delete,
+                    // Rename/Move 在 FileOp 枚举中没有对应值，统一映射为 Write
+                    file_activity::FileActivityKind::Rename | file_activity::FileActivityKind::Move => crate::event_bus::FileOp::Write,
+                };
+                crate::event_bus::publish_file_touched(session_id, &normalized, op);
             } else {
                 let err = result_content.lines().next().unwrap_or("unknown error");
                 file_activity::touch_failed(

@@ -45,11 +45,16 @@ impl FileLock {
             .open(&lock_path)
         {
             Ok(mut file) => {
-                // 写入 PID + 时间戳，便于 stale 检测
-                let _ = std::io::Write::write_all(
+                // R10-DEEP-024: 写入 PID + 时间戳便于 stale 检测。
+                // 原实现用 `let _ =` 吞噬 write_all 错误，若写入失败，
+                // stale 检测将无法识别真正的 stale 锁（因为无法读取 PID/时间戳）。
+                // 现在写入失败时记 warn 日志，但仍然持有锁（避免因日志写入失败而放弃锁）。
+                if let Err(e) = std::io::Write::write_all(
                     &mut file,
                     format!("{}:{}", std::process::id(), Utc::now().timestamp()).as_bytes(),
-                );
+                ) {
+                    warn!("ProviderActivity 写入锁文件 PID 失败（不影响锁持有）: {}", e);
+                }
                 Some(FileLock {
                     path: lock_path,
                     _file: file,
@@ -65,7 +70,15 @@ impl FileLock {
                                     "ProviderActivity 锁文件已 stale（>{}s），强制覆盖",
                                     LOCK_STALE_SECS
                                 );
-                                let _ = std::fs::remove_file(&lock_path);
+                                // R10-DEEP-024: remove_file 失败时记 warn，
+                                // 避免静默丢失失败原因（如权限不足导致锁无法释放）
+                                if let Err(e) = std::fs::remove_file(&lock_path) {
+                                    warn!(
+                                        "ProviderActivity 删除 stale 锁文件失败 {:?}: {}",
+                                        lock_path, e
+                                    );
+                                    return None;
+                                }
                                 // 递归重试一次
                                 return std::fs::OpenOptions::new()
                                     .write(true)
@@ -166,7 +179,10 @@ fn ensure_loaded() {
     // CONC-BUG-005 修复：Mutex 中毒恢复
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
     if store.is_none() {
-        let loaded = load_from_disk().unwrap_or_default();
+        let loaded = match load_from_disk() {
+            Some(store) => store,
+            None => ProviderActivityStore::default(),
+        };
         *store = Some(loaded);
     }
 }
@@ -174,7 +190,16 @@ fn ensure_loaded() {
 /// 从磁盘加载账本
 fn load_from_disk() -> Option<ProviderActivityStore> {
     let path = ledger_path();
-    let content = std::fs::read_to_string(&path).ok()?;
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return None;
+        }
+        Err(e) => {
+            warn!("ProviderActivity 账本读取失败: {}", e);
+            return None;
+        }
+    };
     match serde_json::from_str::<ProviderActivityStore>(&content) {
         Ok(store) => {
             debug!(
@@ -184,7 +209,9 @@ fn load_from_disk() -> Option<ProviderActivityStore> {
             Some(store)
         }
         Err(e) => {
-            debug!("ProviderActivity 账本加载失败: {}", e);
+            warn!("ProviderActivity 账本解析失败: {}，将使用空账本", e);
+            let bak_path = path.with_extension("json.bak");
+            let _ = std::fs::rename(&path, &bak_path);
             None
         }
     }
@@ -198,7 +225,7 @@ fn persist_to_disk(store: &ProviderActivityStore) {
     if let Some(parent) = path.parent() {
         if !parent.exists() {
             if let Err(e) = std::fs::create_dir_all(parent) {
-                debug!("ProviderActivity 创建目录失败: {}", e);
+                warn!("ProviderActivity 创建目录失败: {}", e);
                 return;
             }
         }
@@ -207,11 +234,11 @@ fn persist_to_disk(store: &ProviderActivityStore) {
     match serde_json::to_string_pretty(store) {
         Ok(json) => {
             if let Err(e) = std::fs::write(&path, json) {
-                debug!("ProviderActivity 持久化失败: {}", e);
+                warn!("ProviderActivity 持久化失败: {}", e);
             }
         }
         Err(e) => {
-            debug!("ProviderActivity 序列化失败: {}", e);
+            warn!("ProviderActivity 序列化失败: {}", e);
         }
     }
 }

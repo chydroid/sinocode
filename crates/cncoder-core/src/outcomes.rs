@@ -8,6 +8,20 @@
 //   - 支持多种预设标准（代码审查、功能实现等）
 //   - 评分维度可配置，每个维度有权重
 //   - 评分逻辑通过子代理实现，本模块只定义数据结构
+//
+// ⚠️ 状态：孤岛模块（R10-DEEP-016 标记）
+// Outcome 的所有预设构造器（code_review / feature_implementation / bug_fix）
+// 和 OutcomeGrade::evaluate 从未被项目内任何生产代码调用，仅在 lib.rs
+// 通过 pub use 重新导出但无消费者。模块内部形成闭合调用链
+// （evaluate 调用 calculate_weighted_score），但顶层入口从未被触发。
+//
+// 注意：dev_data.rs 中的 InteractionOutcome 是不同类型，与本模块无关。
+// agent_mode.rs 中的 test_tool_whitelist_review_contains_code_review 是测试
+// 函数名包含 "code_review" 字样，并非调用 Outcome::code_review()。
+//
+// 当前仅作为设计储备保留。如需启用，最自然的接入点是在 agent.rs
+// 完成任务后调用 OutcomeGrade::evaluate 评判结果，并据此触发 retry 或
+// 标记任务完成。
 // =============================================================================
 
 use serde::{Deserialize, Serialize};

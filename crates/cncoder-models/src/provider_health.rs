@@ -123,6 +123,60 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Stale provider 回收阈值：超过此数量的 Healthy provider 将触发清理。
+///
+/// R10-DEEP-020: 长运行进程中，曾经使用过但已不再使用的 provider 会累积在
+/// REGISTRY 中，导致内存泄漏和 `all_health_snapshots` 性能退化。
+/// 当 Healthy 状态的 provider 数量超过此阈值时，清理那些长时间未活动
+/// （last_success_unix 距今超过 STALE_PROVIDER_TTL 秒）的条目。
+/// Dead / Degraded 状态的 provider 不清理（避免清理后丢失冷却状态）。
+const MAX_HEALTHY_PROVIDERS: usize = 64;
+/// Stale provider 的 TTL（秒）。超过此时间未活动的 Healthy provider 可被清理。
+const STALE_PROVIDER_TTL: u64 = 3600; // 1 小时
+
+/// 清理 REGISTRY 中长时间未活动的 Healthy provider（内部函数）。
+///
+/// R10-DEEP-020: 在 record_success / record_failure 写入后调用，
+/// 当 Healthy 状态的 provider 数量超过 MAX_HEALTHY_PROVIDERS 时，
+/// 移除 last_success_unix 距今超过 STALE_PROVIDER_TTL 秒的条目。
+/// Dead / Degraded 状态的 provider 不清理（保留冷却状态用于故障转移决策）。
+fn cleanup_stale_providers(reg: &mut HashMap<String, ProviderHealthRecord>) {
+    // 仅当 Healthy provider 数量超阈值时触发清理
+    let healthy_count = reg
+        .values()
+        .filter(|r| r.state == ProviderHealthState::Healthy)
+        .count();
+    if healthy_count <= MAX_HEALTHY_PROVIDERS {
+        return;
+    }
+
+    let now = now_unix();
+    let stale_threshold = now.saturating_sub(STALE_PROVIDER_TTL);
+
+    // 收集需要清理的 key（Healthy 且 last_success_unix < stale_threshold）
+    let to_remove: Vec<String> = reg
+        .iter()
+        .filter(|(_, r)| {
+            r.state == ProviderHealthState::Healthy
+                && r.last_success_unix > 0
+                && r.last_success_unix < stale_threshold
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let removed = to_remove.len();
+    for key in to_remove {
+        reg.remove(&key);
+    }
+    if removed > 0 {
+        debug!(
+            "ProviderHealth 清理 {} 个 stale healthy provider（保留 {} 条）",
+            removed,
+            reg.len()
+        );
+    }
+}
+
 /// 记录 provider 成功调用
 ///
 /// 成功后：
@@ -166,6 +220,9 @@ pub fn record_success(provider_key: &str) {
             );
         }
     }
+
+    // R10-DEEP-020: 回收 stale provider
+    cleanup_stale_providers(&mut reg);
 }
 
 /// 记录 provider 失败调用
@@ -211,6 +268,10 @@ pub fn record_failure(provider_key: &str) {
             provider_key, record.consecutive_failures, config.failure_threshold
         );
     }
+
+    // R10-DEEP-020: 回收 stale provider（仅在失败未触发 Dead 状态时才有意义，
+    // 因为 Dead 状态不会被 cleanup_stale_providers 清理）
+    cleanup_stale_providers(&mut reg);
 }
 
 /// 查询 provider 是否应被跳过（处于冷却期）
@@ -505,5 +566,74 @@ mod tests {
 
         let p2 = snapshots.iter().find(|(k, _)| k == "p2").unwrap();
         assert_eq!(p2.1.state, ProviderHealthState::Healthy);
+    }
+
+    /// R10-DEEP-020: 验证 stale healthy provider 回收
+    #[test]
+    fn test_cleanup_stale_providers_removes_inactive() {
+        let _lock = test_lock();
+        clear_all();
+        // 直接操作 REGISTRY 注入超阈值数量的 stale Healthy provider
+        {
+            let mut reg = registry().lock().unwrap();
+            let stale_threshold = now_unix().saturating_sub(STALE_PROVIDER_TTL + 100);
+            for i in 0..(MAX_HEALTHY_PROVIDERS + 10) {
+                let key = format!("stale_provider_{}", i);
+                let mut record = ProviderHealthRecord::default();
+                record.state = ProviderHealthState::Healthy;
+                record.last_success_unix = stale_threshold; // 远古时间
+                reg.insert(key, record);
+            }
+            // 再加一个"新鲜"的 provider，不应被清理
+            let mut fresh = ProviderHealthRecord::default();
+            fresh.state = ProviderHealthState::Healthy;
+            fresh.last_success_unix = now_unix();
+            reg.insert("fresh_provider".to_string(), fresh);
+            // 再加一个 Dead 状态的 stale provider，不应被清理（保留冷却状态）
+            let mut dead = ProviderHealthRecord::default();
+            dead.state = ProviderHealthState::Dead;
+            dead.last_failure_unix = stale_threshold;
+            dead.cooldown_until_unix = now_unix() + 60;
+            reg.insert("dead_stale".to_string(), dead);
+
+            cleanup_stale_providers(&mut reg);
+
+            // stale Healthy provider 应被清理
+            assert_eq!(
+                reg.len(),
+                2,
+                "应保留 fresh_provider 和 dead_stale，实际: {}",
+                reg.len()
+            );
+            assert!(reg.contains_key("fresh_provider"));
+            assert!(reg.contains_key("dead_stale"));
+            // stale Healthy provider 应被清理
+            assert!(!reg.contains_key("stale_provider_0"));
+        }
+    }
+
+    /// R10-DEEP-020: 验证未超阈值时不触发清理
+    #[test]
+    fn test_cleanup_skipped_when_below_threshold() {
+        let _lock = test_lock();
+        clear_all();
+        {
+            let mut reg = registry().lock().unwrap();
+            let stale_threshold = now_unix().saturating_sub(STALE_PROVIDER_TTL + 100);
+            // 仅 MAX_HEALTHY_PROVIDERS - 1 个 stale provider，不应触发清理
+            for i in 0..(MAX_HEALTHY_PROVIDERS - 1) {
+                let key = format!("below_threshold_{}", i);
+                let mut record = ProviderHealthRecord::default();
+                record.state = ProviderHealthState::Healthy;
+                record.last_success_unix = stale_threshold;
+                reg.insert(key, record);
+            }
+            cleanup_stale_providers(&mut reg);
+            assert_eq!(
+                reg.len(),
+                MAX_HEALTHY_PROVIDERS - 1,
+                "未超阈值不应触发清理"
+            );
+        }
     }
 }

@@ -375,8 +375,26 @@ impl CnCoderConfig {
         // P7.3b: 配置加载后验证关键参数范围，防止非法值（如 max_iterations=0）
         // 导致 Agent 立即退出或即时超时。验证失败时回退到默认值并记录警告。
         if let Err(e) = config.agent.validate() {
-            warn!("配置验证失败，回退到默认 agent 配置: {}", e);
-            config.agent = crate::agent::AgentLoopConfig::default();
+            warn!("配置验证失败: {}，将重置非法字段为默认值", e);
+            // R10-DEEP-006: 字段级修复，仅重置非法字段，保留合法字段
+            let defaults = crate::agent::AgentLoopConfig::default();
+            if config.agent.max_iterations == 0 {
+                warn!("max_iterations=0 非法，重置为默认值 {}", defaults.max_iterations);
+                config.agent.max_iterations = defaults.max_iterations;
+            }
+            if config.agent.inference_timeout_secs == 0 {
+                warn!("inference_timeout_secs=0 非法，重置为默认值 {}", defaults.inference_timeout_secs);
+                config.agent.inference_timeout_secs = defaults.inference_timeout_secs;
+            }
+            if config.agent.agent_timeout_secs == 0 {
+                warn!("agent_timeout_secs=0 非法，重置为默认值 {}", defaults.agent_timeout_secs);
+                config.agent.agent_timeout_secs = defaults.agent_timeout_secs;
+            }
+            // 重新验证，如果仍失败则整体回退
+            if let Err(e2) = config.agent.validate() {
+                warn!("字段级修复后仍验证失败: {}，回退到完整默认 agent 配置", e2);
+                config.agent = defaults;
+            }
         }
 
         config

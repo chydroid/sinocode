@@ -208,6 +208,13 @@ pub fn set_status(session_id: &str, status: MissionStatus) -> bool {
             "使命状态变更: session={}, {} -> {}",
             session_id, old, status
         );
+        // R10-DEEP-015: 发布 MissionStatusChanged 事件到 EventBus
+        // （此前 publish_mission_status_changed 从未被调用，事件孤岛）
+        crate::event_bus::publish_mission_status_changed(
+            session_id,
+            &format!("{:?}", old),
+            &format!("{:?}", status),
+        );
         true
     } else {
         false
@@ -220,9 +227,16 @@ pub fn set_blocked(session_id: &str, reason: impl Into<String>) -> bool {
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
     if let Some(mission) = reg.get_mut(session_id) {
+        // R10-DEEP-015: 捕获 old 状态用于事件发布
+        let old = mission.status;
         mission.status = MissionStatus::Blocked;
         mission.block_reason = Some(reason.into());
         mission.updated_at = chrono::Utc::now().to_rfc3339();
+        crate::event_bus::publish_mission_status_changed(
+            session_id,
+            &format!("{:?}", old),
+            &format!("{:?}", MissionStatus::Blocked),
+        );
         true
     } else {
         false

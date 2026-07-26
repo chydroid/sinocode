@@ -2024,7 +2024,14 @@ impl ContextManager {
                     // 注意：to_lowercase() 可能改变某些 Unicode 字符的字节长度
                     // （如德语 ß -> SS），导致 pos 在 line 中不是有效字符边界。
                     // 直接在 lower 上切片，确保字节边界对齐，避免 panic。
-                    let end = (pos + keyword.len() + 100).min(lower.len());
+                    // R10-DEEP-002: 修复 UTF-8 字符边界 panic。
+                    // `pos + keyword.len() + 100` 可能落在多字节字符中间，导致切片 panic。
+                    // 修复：向前调整到下一个字符边界。
+                    let mut end = (pos + keyword.len() + 100).min(lower.len());
+                    while end < lower.len() && !lower.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    let end = end.min(lower.len());
                     let snippet = &lower[pos..end];
                     entities.insert(snippet.trim().to_string());
                 }

@@ -250,6 +250,20 @@ pub fn forget(session_id: &str) {
     }
 }
 
+/// 列出所有已知会话 ID（R10-DEEP-014 修复）
+///
+/// 返回所有当前在内存注册表中有决策日志的 session_id 列表。
+/// 用于 /progress 等命令在没有显式 session_id 参数时，
+/// 枚举最近活跃会话的决策状态，避免读取 API 完全闲置。
+pub fn all_sessions() -> Vec<String> {
+    ensure_init();
+    let reg = lock_registry();
+    match reg.as_ref() {
+        Some(reg) => reg.keys().cloned().collect(),
+        None => Vec::new(),
+    }
+}
+
 /// 生成决策摘要报告（用于调试输出）
 pub fn summary_report(session_id: &str) -> String {
     ensure_init();
@@ -485,5 +499,39 @@ mod tests {
 
         cleanup(sid1);
         cleanup(sid2);
+    }
+
+    #[test]
+    fn test_all_sessions_lists_active_session_ids() {
+        // R10-DEEP-014: all_sessions 用于 /progress 命令枚举活跃会话。
+        // 注意：全局注册表可能被其他测试污染，所以用 "包含" 而非 "等于" 断言。
+        let sid = "test_dj_all_sessions_r10_deep_014";
+        cleanup(sid);
+
+        init_session(sid);
+        record(sid, DecisionType::Final, "t", "d", 1);
+
+        let sessions = all_sessions();
+        assert!(
+            sessions.iter().any(|s| s == sid),
+            "all_sessions 应包含刚记录的会话 {}，实际: {:?}",
+            sid,
+            sessions
+        );
+
+        cleanup(sid);
+    }
+
+    #[test]
+    fn test_all_sessions_empty_after_forget() {
+        let sid = "test_dj_all_sessions_forget";
+        cleanup(sid);
+        init_session(sid);
+        record(sid, DecisionType::Continue, "t", "d", 1);
+        // 确保存在
+        assert!(all_sessions().iter().any(|s| s == sid));
+        // forget 后应不再出现
+        forget(sid);
+        assert!(!all_sessions().iter().any(|s| s == sid));
     }
 }

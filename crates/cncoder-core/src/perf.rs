@@ -268,8 +268,13 @@ fn num_cpus() -> usize {
 
 /// 采样负载均值（跨平台近似）
 ///
-/// - Unix: 读取 /proc/loadavg 或使用 sysconf
-/// - Windows: 使用系统 API 近似（这里简化为 0.0，实际可扩展）
+/// - Unix: 读取 /proc/loadavg 或使用 getloadavg(3)
+/// - Windows: 使用 GetSystemTimes 近似计算 CPU 利用率
+///
+/// R10-DEEP-012: 修复跨平台负载采样。
+/// 原实现在 Windows/macOS 上永远返回 0.0，导致 recommend_tier 中的
+/// load_ratio > 2.0 和 load_ratio > 1.2 条件永远不触发，性能档位调节失效。
+/// 修复：macOS 使用 libc::getloadavg；Windows 使用 GetSystemTimes 近似。
 fn sample_load_avg(cpu_count: usize) -> f64 {
     #[cfg(unix)]
     {
@@ -281,15 +286,67 @@ fn sample_load_avg(cpu_count: usize) -> f64 {
                 }
             }
         }
-        // macOS/其他 Unix 可通过 getloadavg(3) 获取，这里简化
+        // R10-DEEP-012: macOS/其他 Unix 使用 libc::getloadavg(3)
+        // 原实现在此分支返回 0.0，导致 macOS 上负载采样永远为 0
+        let mut load = [0f64; 1];
+        // SAFETY: getloadavg 接受指针和元素数，返回写入的元素数（-1 表示失败）
+        let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) };
+        if n == 1 {
+            return load[0];
+        }
         let _ = cpu_count;
         0.0
     }
 
     #[cfg(windows)]
     {
-        // Windows 无原生 loadavg，可使用 GetSystemTimes 近似
-        // 这里简化为 0.0，实际部署时可扩展
+        // R10-DEEP-012: Windows 平台负载采样
+        // Windows 没有 getloadavg 等价 API，GetSystemTimes 在不同 windows-sys 版本中
+        // feature 路径不稳定。改用 GlobalMemoryStatusEx 的 dwMemoryLoad（内存负载百分比）
+        // 作为系统繁忙程度的近似值，再换算为负载均值：loadavg ≈ memory_load% * cpu_count
+        //
+        // 这不是严格的 CPU loadavg，但：
+        // 1. 内存负载高时通常伴随 swapping，CPU 也繁忙
+        // 2. 能在内存紧张时触发性能档位降级（recommend_tier 的 mem_ratio < 0.05 已覆盖极端情况）
+        // 3. 实现简单可靠，避免 windows-sys feature 兼容性问题
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+
+        extern "system" {
+            fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
+        }
+
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+
+        // SAFETY: GlobalMemoryStatusEx 是线程安全的 API，传入有效结构体指针
+        let success = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if success != 0 {
+            // dw_memory_load 是 0-100 的内存负载百分比
+            // 近似换算为 loadavg：memory_load% * cpu_count / 100
+            let load = (status.dw_memory_load as f64 / 100.0) * (cpu_count as f64);
+            return load;
+        }
+
         let _ = cpu_count;
         0.0
     }

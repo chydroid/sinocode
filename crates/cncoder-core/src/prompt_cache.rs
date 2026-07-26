@@ -242,10 +242,18 @@ impl PromptCache {
 
     /// 估算消息列表的 Token 数
     ///
-    /// 粗略估算：1 token ≈ 4 字符
+    /// R10-DEEP-021: 改用 `TokenCounter::count_tokens` 精确计数（BPE 模拟）。
+    /// 原实现 `chars / 4` 在中文/代码场景下严重低估（中文每字符约 1.5 token，
+    /// 而非 0.25），导致 prompt_cache 的 token_count 字段不准确，影响 LRU
+    /// 淘汰决策。现在统一使用项目唯一的精确 token 计数实现。
     fn estimate_tokens(messages: &[ChatMessage]) -> usize {
-        let total_chars: usize = messages.iter().map(|m| m.content.chars().count()).sum();
-        total_chars / 4
+        use crate::token_counter::TokenCounter;
+        let mut total = 0usize;
+        for msg in messages {
+            // 每条消息约 4 token 固定开销（role + 格式标记）+ 内容 token
+            total += 4 + TokenCounter::count_tokens(&msg.role) + TokenCounter::count_tokens(&msg.content);
+        }
+        total
     }
 
     /// 清理过期缓存（LRU 淘汰）

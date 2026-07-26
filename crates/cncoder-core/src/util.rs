@@ -67,11 +67,21 @@ pub fn truncate_for_log(value: &str, max_chars: usize) -> String {
     format!("{}… [{} chars total]", truncated, value.chars().count())
 }
 
-/// 简单的 token 数估算（chars / 4）。
+/// 简单的 token 数估算（已废弃）。
 ///
-/// 借鉴 jcode `estimate_tokens`：用于上下文压缩启发式判断，不追求精确。
+/// R10-DEEP-021: 项目中存在 4 套 token 计数实现，本函数是其中最简陋的
+/// `chars / 4` 版本，在中文/代码场景下严重低估（中文每字符约 1.5 token，
+/// 而非 0.25），导致依赖它的启发式判断失效。
+///
+/// 现已废弃，委托给 `token_counter::TokenCounter::count_tokens`（BPE 模拟）
+/// 统一实现。新代码应直接使用 `TokenCounter::count_tokens`。
+///
+/// # 已知调用方
+///
+/// 当前无外部调用方（仅 doctest 和单元测试引用），保留是为了向后兼容。
+#[deprecated(note = "使用 `token_counter::TokenCounter::count_tokens` 代替")]
 pub fn estimate_tokens(s: &str) -> usize {
-    s.chars().count() / 4
+    crate::token_counter::TokenCounter::count_tokens(s)
 }
 
 #[cfg(test)]
@@ -117,8 +127,21 @@ mod tests {
     }
 
     #[test]
-    fn estimate_tokens_uses_quarter_of_chars() {
-        assert_eq!(estimate_tokens("abcdefgh"), 2);
-        assert_eq!(estimate_tokens("你好世界"), 1); // 4 chars / 4 = 1
+    fn estimate_tokens_delegates_to_token_counter() {
+        // R10-DEEP-021: estimate_tokens 现委托给 TokenCounter::count_tokens
+        // 不再使用 chars / 4 简陋算法。验证委托正确性。
+        let s = "hello world";
+        assert_eq!(
+            estimate_tokens(s),
+            crate::token_counter::TokenCounter::count_tokens(s)
+        );
+        // 中文应给出更准确的计数（每字符约 1.5 token，4 字符约 6-8 token）
+        let cn = "你好世界";
+        let cn_tokens = estimate_tokens(cn);
+        assert!(
+            cn_tokens >= 5,
+            "中文 token 计数应 >= 5（每字符约 1.5 token），实际: {}",
+            cn_tokens
+        );
     }
 }

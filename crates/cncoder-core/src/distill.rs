@@ -10,6 +10,19 @@
 // 与 Dreaming 引擎互补：
 // - Dreaming：提取事实性记忆（决策、偏好、架构笔记）
 // - Distill：提取程序性记忆（工作流、操作序列、技能）
+//
+// ⚠️ 状态：孤岛模块（R10-DEEP-016 标记）
+// DistillEngine 的顶层入口（with_defaults / distill_and_save）从未被项目内
+// 任何生产代码调用，仅在 lib.rs 通过 pub use 重新导出但无消费者。
+// 模块内部形成完整调用链（distill_and_save → analyze / distill_skills /
+// save_skills），但该链路在生产代码中从未被触发。
+//
+// 注意：slash_commands.rs 中虽有 /distill 斜杠命令，但其 build_distill_prompt
+// 只生成提示词交由 LLM 执行，并未调用本模块的 Rust API。
+//
+// 当前仅作为设计储备保留。如需启用，最自然的接入点是在 /distill 命令的
+// handler 中调用 DistillEngine::distill_and_save，传入会话历史并指定
+// 输出目录（如 ~/.cncoder/skills/）。
 // =============================================================================
 
 use crate::error::{CoreError, CoreResult};

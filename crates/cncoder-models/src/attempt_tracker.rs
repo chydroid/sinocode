@@ -40,9 +40,19 @@ pub struct AttemptRecord {
 }
 
 /// 单个会话的尝试历史
+///
+/// R10-DEEP-018: records 字段加入无界增长保护。
+/// 长会话中 provider 调用可能产生数千条尝试记录，导致内存膨胀和
+/// `p99_latency_ms` / `recent_failure_rate` 性能退化。现引入 MAX_RECORDS 上限：
+/// 超限时一次性 drain 旧记录至 TRIM_TARGET，保留近 TRIM_TARGET 条。
+/// consecutive_failures / consecutive_successes / total_duration_ms 是累计
+/// 统计，与 records 长度解耦，drain 旧 records 不影响统计正确性。
+/// attempt_number 在 drain 后会"跳跃"（如从 2001 跳到 8001），但这只是
+/// 序号展示问题，不影响 attempt_tracker 的核心决策（基于 consecutive_*
+/// 和 recent_failure_rate）。
 #[derive(Debug, Clone, Default)]
 pub struct AttemptHistory {
-    /// 所有尝试记录（按时间顺序）
+    /// 所有尝试记录（按时间顺序，受 MAX_RECORDS 上限保护）
     pub records: Vec<AttemptRecord>,
     /// 连续失败次数
     pub consecutive_failures: u32,
@@ -50,12 +60,23 @@ pub struct AttemptHistory {
     pub consecutive_successes: u32,
     /// 总耗时
     pub total_duration_ms: u64,
+    /// 累计尝试次数（含已淘汰的记录，用于 attempt_number 编号）
+    ///
+    /// R10-DEEP-018: drain 旧 records 后 records.len() 不再反映真实尝试总数，
+    /// 引入 total_attempt_count 保持 attempt_number 单调递增。
+    pub total_attempt_count: u64,
 }
+
+/// records 字段硬上限。超过此值会触发批量淘汰。
+const MAX_RECORDS: usize = 5_000;
+/// 淘汰后保留的记录数（MAX_RECORDS 的 80%）。
+const RECORDS_TRIM_TARGET: usize = 4_000;
 
 impl AttemptHistory {
     /// 添加一次尝试记录
     pub fn record(&mut self, mut record: AttemptRecord) {
-        record.attempt_number = (self.records.len() + 1) as u32;
+        self.total_attempt_count = self.total_attempt_count.saturating_add(1);
+        record.attempt_number = self.total_attempt_count as u32;
 
         if record.success {
             self.consecutive_successes += 1;
@@ -65,26 +86,50 @@ impl AttemptHistory {
             self.consecutive_successes = 0;
         }
 
-        self.total_duration_ms += record.duration_ms;
+        self.total_duration_ms = self.total_duration_ms.saturating_add(record.duration_ms);
         self.records.push(record);
+
+        // R10-DEEP-018: 无界集合保护 - 超过 MAX_RECORDS 时批量淘汰最旧记录。
+        if self.records.len() > MAX_RECORDS {
+            let drain_count = self.records.len() - RECORDS_TRIM_TARGET;
+            self.records.drain(0..drain_count);
+            debug!(
+                "AttemptHistory records 达到上限，淘汰 {} 条旧记录，保留 {} 条",
+                drain_count,
+                self.records.len()
+            );
+        }
     }
 
     /// 总尝试次数
+    ///
+    /// R10-DEEP-018: 返回累计总数（含已 drain 的记录），而非 records.len()。
+    /// 这样即使 records 被淘汰，total_attempts 仍反映会话的真实尝试规模。
     pub fn total_attempts(&self) -> usize {
-        self.records.len()
+        self.total_attempt_count as usize
     }
 
     /// 成功次数
+    ///
+    /// 注意：drain 旧记录后此值仅反映保留窗口内的成功数，不是会话全量。
+    /// 如需全量成功率，应使用 `success_rate` 的累计版本（基于 total_*)。
     pub fn success_count(&self) -> usize {
         self.records.iter().filter(|r| r.success).count()
     }
 
     /// 失败次数
+    ///
+    /// 注意：drain 旧记录后此值仅反映保留窗口内的失败数。
     pub fn failure_count(&self) -> usize {
         self.records.iter().filter(|r| !r.success).count()
     }
 
     /// 成功率（0.0 - 1.0）
+    ///
+    /// R10-DEEP-018: 基于保留窗口内的 records 计算。
+    /// 若需基于累计总数的近似成功率，可使用：
+    ///   1.0 - (consecutive_failures as f64 / total_attempt_count as f64)
+    /// 但这会忽略历史成功，仅适合近期失败率判断。
     pub fn success_rate(&self) -> f64 {
         if self.records.is_empty() {
             return 1.0;
@@ -93,22 +138,54 @@ impl AttemptHistory {
     }
 
     /// 平均延迟（毫秒）
+    ///
+    /// R10-DEEP-018: 基于累计总耗时和累计总次数计算，
+    /// 不受 records drain 影响。
     pub fn average_latency_ms(&self) -> f64 {
-        if self.records.is_empty() {
+        if self.total_attempt_count == 0 {
             return 0.0;
         }
-        self.total_duration_ms as f64 / self.records.len() as f64
+        self.total_duration_ms as f64 / self.total_attempt_count as f64
     }
 
     /// P99 延迟（毫秒）
+    ///
+    /// R10-DEEP-019: 修复 P99 计算简陋问题。
+    /// 原实现 `((len - 1) * 0.99).round()` 在小样本下退化为最大值，
+    /// 且 round() 不符合统计学标准的 nearest-rank 或线性插值法。
+    ///
+    /// 新实现采用线性插值法（业界标准，参考 numpy.percentile 默认方法）：
+    ///   1. 排序延迟样本
+    ///   2. 计算连续秩 rank = (n - 1) * 0.99
+    ///   3. 取 floor(rank) 和 ceil(rank) 两个相邻样本
+    ///   4. 按小数部分线性插值
+    ///
+    /// 小样本（如 n=10）时仍接近最大值，但避免了 round() 的边界跳变；
+    /// 大样本时给出更平滑、更接近真实 P99 的估计。
     pub fn p99_latency_ms(&self) -> u64 {
         if self.records.is_empty() {
             return 0;
         }
         let mut latencies: Vec<u64> = self.records.iter().map(|r| r.duration_ms).collect();
         latencies.sort_unstable();
-        let idx = ((latencies.len() as f64 - 1.0) * 0.99).round() as usize;
-        latencies[idx.min(latencies.len() - 1)]
+        let n = latencies.len();
+        if n == 1 {
+            return latencies[0];
+        }
+        // 线性插值法：rank ∈ [0, n-1]
+        let rank = (n as f64 - 1.0) * 0.99;
+        let lower = rank.floor() as usize;
+        let upper = rank.ceil() as usize;
+        // 边界保护：upper 不会超过 n-1（rank 上界为 n-1）
+        let lower_idx = lower.min(n - 1);
+        let upper_idx = upper.min(n - 1);
+        if lower_idx == upper_idx {
+            return latencies[lower_idx];
+        }
+        let frac = rank - lower as f64;
+        let lower_val = latencies[lower_idx] as f64;
+        let upper_val = latencies[upper_idx] as f64;
+        (lower_val + (upper_val - lower_val) * frac).round() as u64
     }
 
     /// 最近 N 次尝试的失败率
@@ -142,6 +219,7 @@ impl AttemptHistory {
         self.consecutive_failures = 0;
         self.consecutive_successes = 0;
         self.total_duration_ms = 0;
+        self.total_attempt_count = 0;
     }
 }
 
@@ -518,5 +596,103 @@ mod tests {
         let msg = h.records[0].error_message.as_ref().unwrap();
         assert_eq!(msg.len(), 500, "错误消息应被截断到 500 字符");
         remove_session("test_trunc");
+    }
+
+    /// R10-DEEP-018: 验证 records Vec 无界增长保护
+    #[test]
+    fn test_records_bounded_after_exceeding_max() {
+        let mut h = AttemptHistory::default();
+        // 写入 MAX_RECORDS + 500 条记录
+        for _ in 0..(MAX_RECORDS + 500) {
+            h.record(make_record(true, 100, "openai"));
+        }
+        // 长度应被压回 RECORDS_TRIM_TARGET 附近
+        assert!(
+            h.records.len() <= MAX_RECORDS,
+            "records 长度 {} 应不超过 MAX_RECORDS ({})",
+            h.records.len(),
+            MAX_RECORDS
+        );
+        assert!(
+            h.records.len() >= RECORDS_TRIM_TARGET,
+            "records 长度 {} 应至少为 RECORDS_TRIM_TARGET ({})",
+            h.records.len(),
+            RECORDS_TRIM_TARGET
+        );
+        // total_attempt_count 应反映真实总数（不受 drain 影响）
+        assert_eq!(h.total_attempt_count, (MAX_RECORDS + 500) as u64);
+        // total_attempts() 应基于 total_attempt_count，而非 records.len()
+        assert_eq!(h.total_attempts(), MAX_RECORDS + 500);
+        // attempt_number 应保持单调递增（即使 records 被 drain）
+        // drain 在 len > MAX_RECORDS 时触发，第一次触发时 len = MAX_RECORDS + 1 = 5001，
+        // drain_count = 5001 - RECORDS_TRIM_TARGET = 1001，
+        // 移除 attempt_number 1..=1001 的记录，保留 attempt_number 1002 起的记录。
+        // 之后插入 attempt_number 5002..5500（共 499 条），不再触发 drain。
+        // 因此 records[0].attempt_number 应为 1002。
+        let drain_count = (MAX_RECORDS + 1) - RECORDS_TRIM_TARGET;
+        assert_eq!(
+            h.records[0].attempt_number,
+            (drain_count + 1) as u32,
+            "drain 后第一条记录的 attempt_number 应保持单调递增"
+        );
+    }
+
+    /// R10-DEEP-018: 验证 drain 后累计统计正确
+    #[test]
+    fn test_cumulative_stats_preserved_after_drain() {
+        let mut h = AttemptHistory::default();
+        // 全部成功，每条 100ms
+        for _ in 0..(MAX_RECORDS + 100) {
+            h.record(make_record(true, 100, "openai"));
+        }
+        // average_latency_ms 基于累计 total_duration_ms / total_attempt_count
+        assert_eq!(h.average_latency_ms(), 100.0);
+        // total_duration_ms 应累计全部
+        assert_eq!(h.total_duration_ms, ((MAX_RECORDS + 100) as u64) * 100);
+    }
+
+    /// R10-DEEP-019: 验证 P99 线性插值法在小样本下不退化为最大值
+    #[test]
+    fn test_p99_linear_interpolation_small_sample() {
+        let mut h = AttemptHistory::default();
+        // 10 个样本：10, 20, 30, ..., 100
+        for i in 1..=10 {
+            h.record(make_record(true, i * 10, "openai"));
+        }
+        let p99 = h.p99_latency_ms();
+        // n=10, rank = 9 * 0.99 = 8.91, lower=8 (val=90), upper=9 (val=100), frac=0.91
+        // P99 = 90 + (100 - 90) * 0.91 = 99.1 → round → 99
+        assert_eq!(
+            p99, 99,
+            "P99 应使用线性插值法，10 样本下应为 99，实际: {}",
+            p99
+        );
+        // 不应等于最大值 100
+        assert_ne!(p99, 100, "P99 不应在小样本下退化为最大值");
+    }
+
+    /// R10-DEEP-019: 验证 P99 单样本边界
+    #[test]
+    fn test_p99_single_sample() {
+        let mut h = AttemptHistory::default();
+        h.record(make_record(true, 42, "openai"));
+        assert_eq!(h.p99_latency_ms(), 42);
+    }
+
+    /// R10-DEEP-019: 验证 P99 大样本接近最大值
+    #[test]
+    fn test_p99_large_sample_near_max() {
+        let mut h = AttemptHistory::default();
+        for i in 1..=1000 {
+            h.record(make_record(true, i, "openai"));
+        }
+        let p99 = h.p99_latency_ms();
+        // n=1000, rank = 999 * 0.99 = 989.01, lower=989 (val=990), upper=990 (val=991)
+        // P99 = 990 + (991 - 990) * 0.01 = 990.01 → round → 990
+        assert!(
+            p99 >= 990 && p99 <= 991,
+            "P99 大样本应接近最大值 1000，实际: {}",
+            p99
+        );
     }
 }

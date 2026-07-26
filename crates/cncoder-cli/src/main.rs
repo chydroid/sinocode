@@ -3160,7 +3160,10 @@ async fn handle_hooks_slash(args: &str, session: &mut ReplSession) {
     ];
     for path in &settings_candidates {
         if path.exists() {
-            let _ = hook_manager.load_from_settings(path).await;
+            // R10-DEEP-024: 不再吞噬 hook 加载错误，输出警告便于用户排查配置问题
+            if let Err(e) = hook_manager.load_from_settings(path).await {
+                eprintln!("警告: 从 {} 加载 Hook 配置失败: {}", path.display(), e);
+            }
         }
     }
     let all_hooks = hook_manager.list_hooks().to_vec();
@@ -3651,13 +3654,20 @@ async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
                         if dir.exists() {
                             println!("  作用域: {}，类型: {}，路径: {}", scope, kind_dir, dir.display());
                             if kind_dir == &"plugins" {
-                                if let Some(manifest) =
-                                    cncoder_plugins::PluginManifest::load_from_dir(&dir)
-                                {
-                                    println!("  名称: {} v{}", manifest.name, manifest.version);
-                                    println!("  描述: {}", manifest.description);
-                                    if let Some(a) = manifest.author {
-                                        println!("  作者: {}", a);
+                                // R10-DEEP-024: load_from_dir 返回 PluginResult<Option<_>>
+                                match cncoder_plugins::PluginManifest::load_from_dir(&dir) {
+                                    Ok(Some(manifest)) => {
+                                        println!("  名称: {} v{}", manifest.name, manifest.version);
+                                        println!("  描述: {}", manifest.description);
+                                        if let Some(a) = manifest.author {
+                                            println!("  作者: {}", a);
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        // 文件不存在，非错误，跳过
+                                    }
+                                    Err(e) => {
+                                        eprintln!("  警告: 读取插件清单失败: {}", e);
                                     }
                                 }
                             }
@@ -5668,9 +5678,15 @@ fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Result<()> {
                         found = true;
                         plugin_count += 1;
                         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-                        let version = cncoder_plugins::PluginManifest::load_from_dir(&path)
-                            .map(|m| format!(" v{}", m.version))
-                            .unwrap_or_default();
+                        // R10-DEEP-024: load_from_dir 返回 PluginResult<Option<_>>
+                        let version = match cncoder_plugins::PluginManifest::load_from_dir(&path) {
+                            Ok(Some(m)) => format!(" v{}", m.version),
+                            Ok(None) => String::new(),
+                            Err(e) => {
+                                eprintln!("  警告: 读取 {} 清单失败: {}", name, e);
+                                String::new()
+                            }
+                        };
                         println!("  • [插件包] {}{}", name, version);
                     }
                 }
@@ -5695,9 +5711,15 @@ fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Result<()> {
                     found = true;
                     plugin_count += 1;
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-                    let version = cncoder_plugins::PluginManifest::load_from_dir(&path)
-                        .map(|m| format!(" v{}", m.version))
-                        .unwrap_or_default();
+                    // R10-DEEP-024: load_from_dir 返回 PluginResult<Option<_>>
+                    let version = match cncoder_plugins::PluginManifest::load_from_dir(&path) {
+                        Ok(Some(m)) => format!(" v{}", m.version),
+                        Ok(None) => String::new(),
+                        Err(e) => {
+                            eprintln!("  警告: 读取 {} 清单失败: {}", name, e);
+                            String::new()
+                        }
+                    };
                     println!("  • [插件包] {}{}", name, version);
                 }
             }

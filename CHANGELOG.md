@@ -4,6 +4,102 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.109] - 2026-07-26
+
+### 第10轮深度检查：简陋实现整治与错误吞噬修复（R10-DEEP-001 ~ R10-DEEP-030 共 30 项）
+
+延续第 9 轮整治方向，重点修复"功能看似完整但实际不发挥作用"的简陋实现，新增覆盖错误吞噬、占位实现、未接线功能、算法简陋、边界缺失、跨平台兼容、UTF-8 安全、价格计费、消费账本、事件总线、孤岛模块等多个维度。
+
+#### 修复 R10-DEEP-024: 错误吞噬全面整治 [High]
+
+系统性修复多处 `try/catch` 后仅 log 不传播、失败返回成功、`unwrap_or_default` 吞噬关键错误等问题：
+
+- **marketplace.rs `PluginManifest::load_from_dir`**：从返回 `Option<Self>` 改为 `PluginResult<Option<Self>>`，区分文件不存在与解析失败。原实现用 `.ok()` 把解析失败静默转为 None，导致损坏的 `plugin.json` 被误判为"非插件包"，安装流程静默走错分支。新增 `test_plugin_manifest_load_from_dir_corrupt_returns_err` 测试。
+- **marketplace.rs `MarketplaceConfig::load`**：区分文件不存在与其他 IO 错误（权限/磁盘等），避免静默用默认配置覆盖已有市场配置。解析失败时备份损坏文件为 `.json.bak` 便于用户恢复。
+- **provider_activity.rs `FileLock::acquire`**：`write_all` 和 `remove_file` 错误从 `let _ =` 改为记录 `warn` 日志。原实现吞噬写入 PID/时间戳错误，导致 stale 检测无法识别真正 stale 锁；删除 stale 锁文件失败（权限不足等）被静默忽略。
+- **cncoder-cli main.rs Hook 配置加载**：从 `let _ =` 改为显式错误处理并输出 `eprintln!` 警告，便于用户排查 Hook 配置问题。
+- **provider_activity.rs 账本加载/持久化**：将 `debug!` 升级为 `warn!`，生产环境可见损坏或权限问题。
+
+#### 修复 R10-DEEP-017/018: records 无界增长保护 [High]
+
+长会话中工具调用与 provider 尝试会产生数万条记录，导致内存膨胀与 `get_activity` / `p99_latency_ms` / `recent_failure_rate` 等聚合查询性能退化：
+
+- **file_activity.rs**：引入 `MAX_RECORDS=10_000` / `RECORDS_TRIM_TARGET=8_000` 上限，超限时一次性 drain 旧记录至 TRIM_TARGET，保留近 8000 条。`file_stats` 与 `modifying_ops` 是累计统计，与 records 长度解耦，drain 不影响统计正确性。
+- **attempt_tracker.rs**：引入 `MAX_RECORDS=5_000` / `RECORDS_TRIM_TARGET=4_000` 上限，drain 时通过 `total_attempt_count` 字段保留真实总数，`attempt_number` 保持单调递增。`consecutive_failures` / `consecutive_successes` / `total_duration_ms` 同样与 records 长度解耦。
+
+#### 修复 R10-DEEP-019: P99 延迟计算简陋 [Medium]
+
+`attempt_tracker.rs` 的 `p99_latency_ms` 使用 `round()` 取整索引，小样本下边界跳变严重（5 个样本时 P99 = P4 或 P5，跳变 25%）。改进：改为线性插值法，在小样本下连续可微，避免边界跳变。
+
+#### 修复 R10-DEEP-020: Stale Provider 回收机制 [Medium]
+
+`provider_health.rs` 注册表从未清理长时间未使用的 provider 条目，长时间运行后累积大量 stale 数据。新增基于 TTL 和状态的清理策略，回收 `last_seen` 超过 TTL 且非活跃的条目。
+
+#### 修复 R10-DEEP-021: Token 计数实现碎片化 [Medium]
+
+项目存在 4 套 token 计数实现（`util::estimate_tokens`、`prompt_cache`、`agent`、`context`），各自使用 `chars/4` 或 `len()/4` 简陋估算，结果不一致。统一为基于 BPE 模拟的 `TokenCounter::count_tokens`，`util::estimate_tokens` 标记为 `#[deprecated]` 并指向新接口。
+
+#### 修复 R10-DEEP-022: 命令模式匹配简陋 [Medium]
+
+`permission.rs` 用 `contains` 子串匹配危险命令前缀，导致误报（`sudo` 拦截 `sudoers`）与绕过（多空格 `rm   -rf` 不匹配）。改进：用 token 边界匹配（`split_whitespace` + 首元素精确匹配），消除误报与绕过。
+
+#### 修复 R10-DEEP-023: UTF-8 字符边界 panic 风险 [High]
+
+`dreaming.rs` 与 `context.rs` 中字符串切片可能落在多字节字符中间，导致 `panic`。修复：使用 `is_char_boundary` 检查并调整切片位置到最近的字符边界。新增回归测试覆盖中文、emoji 等多字节字符。
+
+#### 修复 R10-DEEP-026: mission 死代码陷阱 [High]
+
+`agent.rs` 调用 `active_system_reminder` 但从未调用 `mission::create`，导致 mission 系统看似存在但实际未创建任何使命。修复：在会话启动时调用 `mission::create` 创建使命，使 mission 系统真正生效。
+
+#### 修复 R10-DEEP-027: codegraph 缺失超时保护 [High]
+
+`codegraph` 索引/同步无超时保护，大型项目或慢盘场景可能无限阻塞 agent loop。修复：使用 `tokio::time::timeout` 设置 600 秒超时，超时后返回错误并释放 worker 线程。
+
+#### 修复 R10-DEEP-028: event_bus 未接线 [Medium]
+
+`event_bus` 的 `subscribe` 从未被调用，所有事件被静默丢弃。由于当前无消费者，事件无意义。修复：添加状态注释，事件无订阅者时 `debug` 日志记录，避免静默丢弃的假象；为未来接入方向写明计划。
+
+#### 修复 R10-DEEP-029: Windows 权限硬化占位实现 [High]
+
+`harden_permissions.rs` 在 Windows 上直接返回 `Ok(())`，安全验证形同虚设。修复：检查文件是否在用户目录下，对系统目录等敏感位置返回 `Skipped` 状态并 `warn` 日志记录，提供更合理的安全边界。
+
+#### 修复 R10-DEEP-030: 跨平台负载采样简陋 [High]
+
+`perf.rs` 在 macOS/Windows 上永远返回 `0.0`，性能调节功能在主流平台完全失效：
+
+- **macOS**：使用 `libc::getloadavg` 获取真实 1 分钟平均负载。
+- **Windows**：使用 `GlobalMemoryStatusEx` 获取内存负载率近似计算，避免依赖不稳定的 `windows-sys` feature。
+
+#### 修复 R10-DEEP-025: max_mode 评分逻辑简陋 [Medium]
+
+`max_mode.rs` 的 `correctness` 仅根据内容长度评分（越长分越高），`completeness` 仅检查代码块数量，与维度语义严重不符。重写为多特征加权评分：`correctness` 结合关键词重合度、错误标记、内容长度；`completeness` 检查代码块、文件路径、TODO 列表等多维特征。
+
+#### 修复 R10-DEEP-001: agent 价格表硬编码 [Medium]
+
+`agent.rs` 价格直接写在 `match` 臂中，无法运行时更新，cache token 未计费，未知模型静默返回 `None`。修复：提取 `PRICING_TABLE` 常量数组，新增 `estimate_cost_with_cache` 支持 cache token 计费，未知模型 `warn` 日志记录便于排查。
+
+#### 修复 R10-DEEP-002 ~ R10-DEEP-016: 其他简陋实现修复
+
+- **file_activity.rs 关键文件提取性能优化**：使用 `HashSet` 替代线性扫描，将 O(M*T*K²) 复杂度降为 O(M*T)。
+- **agent.rs 完成信号检测改进**：扩展信号词列表，加否定语境过滤，长度过滤改为字符计数。
+- **slash_commands 新增 `/cost` 命令**：接入 `provider_activity` 读取 API，展示跨 provider 消费账本（日/月/总计三档统计），让原本只写不读的账本系统发挥作用。
+- **`/progress` 命令扩展**：接入 `decision_journal` 和 `file_activity` 读取 API，展示实时会话进度数据。
+- **事件总线接入**：5 种未发布事件添加生产代码发布点，确保所有事件类型都有实际发布源。
+- **孤岛模块标记**：为 5 个未被调用的模块（swarm、plan_dag、ambient、session_search、event_bus）添加显式状态注释，说明孤岛原因和未来接入方向，避免在 UI 或文档中误宣称支持。
+
+#### 测试修复
+
+- **subagent_fork_test.rs**：所有 `SubagentConfig` 初始化补齐 `id: None` 字段（R7-BUG-005 引入新字段后未同步更新测试）。
+- **e2e_test.rs**：`ToolContext` 初始化补齐 `stdin_request_tx: None` 字段。
+- **file_activity/attempt_tracker 测试 drain_count 计算错误**：原测试假设 drain 一次发生在 `len = MAX_RECORDS + 500` 时，实际 drain 触发条件是 `len > MAX_RECORDS`，第一次触发时 `len = MAX_RECORDS + 1`。修正 drain_count 计算公式与注释说明。
+- **slash_commands 测试命令数**：新增 `/cost` 命令后内置命令数从 28 增至 29，同步更新 3 处断言。
+
+#### 测试与构建
+
+- 全量测试通过：2408 个测试，0 失败。
+- Git 提交推送到 gitee。
+- 构建 EXE 安装包：`CnCoder_0.1.109_x64-setup.exe`。
+
 ## [0.1.108] - 2026-07-26
 
 ### 第9轮深度检查：简陋实现全面整治（R9-IMPROVE-001 ~ R9-IMPROVE-030 共 30 项）

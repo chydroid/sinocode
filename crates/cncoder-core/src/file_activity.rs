@@ -123,15 +123,28 @@ impl FileStats {
 }
 
 /// 会话级文件活动历史
+///
+/// R10-DEEP-017: records 字段加入无界增长保护。
+/// 长会话中工具可能产生数万条文件活动记录，导致内存膨胀和
+/// `get_activity` / `records_for_path` 性能退化。现引入 MAX_RECORDS 上限：
+/// 超限时一次性 drain 旧记录至 TRIM_TARGET，保留近 TRIM_TARGET 条。
+/// file_stats 和 modifying_ops 是累计统计，与 records 长度解耦，
+/// drain 旧 records 不影响统计正确性。
 #[derive(Debug, Default)]
 pub struct SessionFileActivity {
-    /// 所有活动记录（按时间顺序）
+    /// 所有活动记录（按时间顺序，受 MAX_RECORDS 上限保护）
     pub records: Vec<FileActivityRecord>,
     /// 文件路径 -> 统计
     pub file_stats: HashMap<String, FileStats>,
     /// 修改性操作总数
     pub modifying_ops: u64,
 }
+
+/// records 字段硬上限。超过此值会触发批量淘汰。
+const MAX_RECORDS: usize = 10_000;
+/// 淘汰后保留的记录数（MAX_RECORDS 的 80%）。
+/// 一次性 drain 到该水位，避免每次 push 都 O(n) 移动元素。
+const RECORDS_TRIM_TARGET: usize = 8_000;
 
 impl SessionFileActivity {
     fn record(&mut self, rec: FileActivityRecord) {
@@ -161,6 +174,18 @@ impl SessionFileActivity {
         }
 
         self.records.push(rec);
+
+        // R10-DEEP-017: 无界集合保护 - 超过 MAX_RECORDS 时批量淘汰最旧记录。
+        // 一次性 drain 到 RECORDS_TRIM_TARGET，摊销 O(n) 成本到 2000 次插入。
+        if self.records.len() > MAX_RECORDS {
+            let drain_count = self.records.len() - RECORDS_TRIM_TARGET;
+            self.records.drain(0..drain_count);
+            debug!(
+                "FileActivity records 达到上限，淘汰 {} 条旧记录，保留 {} 条",
+                drain_count,
+                self.records.len()
+            );
+        }
     }
 
     /// 获取最热门的 N 个文件（按热度评分排序）
@@ -354,6 +379,18 @@ pub fn clear_session(session_id: &str) {
 pub fn remove_session(session_id: &str) {
     let mut reg = lock_registry();
     reg.remove(session_id);
+}
+
+/// 列出所有已知会话 ID（R10-DEEP-014 修复）
+///
+/// 返回所有当前在内存注册表中有活动记录的 session_id 列表。
+/// 用于 /progress 等命令在没有显式 session_id 参数时，
+/// 枚举最近活跃会话的文件活动状态，避免读取 API 完全闲置。
+///
+/// 返回顺序：按 session_id 字典序（调用方可自行按其他维度排序）。
+pub fn all_sessions() -> Vec<String> {
+    let reg = lock_registry();
+    reg.keys().cloned().collect()
 }
 
 /// 规范化文件路径（绝对路径，正斜杠分隔）
@@ -593,5 +630,115 @@ mod tests {
         let back: FileActivityRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(back.session_id, "s1");
         assert_eq!(back.kind, FileActivityKind::Edit);
+    }
+
+    #[test]
+    fn test_all_sessions_lists_active_session_ids() {
+        // R10-DEEP-014: all_sessions 用于 /progress 命令枚举活跃会话。
+        // 注意：全局注册表可能被其他测试污染，所以用 "包含" 而非 "等于" 断言。
+        let test_sid = "test_all_sessions_unique_sid_r10_deep_014";
+        // 清理可能的旧数据
+        remove_session(test_sid);
+        // 写入两条记录
+        touch(
+            test_sid,
+            "/all_sessions_test_a.rs",
+            FileActivityKind::Edit,
+            "test",
+        );
+        touch(
+            test_sid,
+            "/all_sessions_test_b.rs",
+            FileActivityKind::Write,
+            "test",
+        );
+
+        let sessions = all_sessions();
+        assert!(
+            sessions.iter().any(|s| s == test_sid),
+            "all_sessions 应包含刚写入的会话 {}，实际: {:?}",
+            test_sid,
+            sessions
+        );
+
+        // 清理
+        remove_session(test_sid);
+    }
+
+    #[test]
+    fn test_all_sessions_empty_after_remove() {
+        let test_sid = "test_all_sessions_remove_r10";
+        touch(test_sid, "/x.rs", FileActivityKind::Read, "test");
+        // 确保存在
+        assert!(all_sessions().iter().any(|s| s == test_sid));
+        // 移除后应不再出现
+        remove_session(test_sid);
+        assert!(!all_sessions().iter().any(|s| s == test_sid));
+    }
+
+    /// R10-DEEP-017: 验证 records Vec 无界增长保护
+    #[test]
+    fn test_records_bounded_after_exceeding_max() {
+        let mut activity = SessionFileActivity::default();
+        // 写入 MAX_RECORDS + 500 条记录，应触发一次 drain
+        for i in 0..(MAX_RECORDS + 500) {
+            activity.record(make_record(
+                "s1",
+                &format!("/file_{}.rs", i),
+                FileActivityKind::Read,
+                "read_file",
+            ));
+        }
+        // 长度应被压回 RECORDS_TRIM_TARGET 附近（可能因后续插入略有增加）
+        assert!(
+            activity.records.len() <= MAX_RECORDS,
+            "records 长度 {} 应不超过 MAX_RECORDS ({})",
+            activity.records.len(),
+            MAX_RECORDS
+        );
+        assert!(
+            activity.records.len() >= RECORDS_TRIM_TARGET,
+            "records 长度 {} 应至少为 RECORDS_TRIM_TARGET ({})",
+            activity.records.len(),
+            RECORDS_TRIM_TARGET
+        );
+        // 保留的应是最新的记录（drain 掉了最旧的）
+        // drain 在 len > MAX_RECORDS 时触发，第一次触发时 len = MAX_RECORDS + 1 = 10001，
+        // drain_count = 10001 - RECORDS_TRIM_TARGET = 2001，
+        // 移除 file_0 ..= file_2000，保留 file_2001 起的记录。
+        // 之后插入 file_10001 .. file_10499（共 499 条），len 从 8001 增长到 8499，
+        // 不再触发 drain。
+        let drain_count = (MAX_RECORDS + 1) - RECORDS_TRIM_TARGET;
+        let first_kept = &activity.records[0];
+        assert_eq!(
+            first_kept.path,
+            format!("/file_{}.rs", drain_count),
+            "应保留最新记录，最旧记录应被淘汰"
+        );
+    }
+
+    /// R10-DEEP-017: 验证 drain 后统计计数仍然正确（累计统计不受影响）
+    #[test]
+    fn test_stats_preserved_after_drain() {
+        let mut activity = SessionFileActivity::default();
+        // 写入足以触发 drain 的记录，全部针对同一文件
+        for _ in 0..(MAX_RECORDS + 100) {
+            activity.record(make_record(
+                "s1",
+                "/stable.rs",
+                FileActivityKind::Edit,
+                "edit_file",
+            ));
+        }
+        // file_stats 应反映全部调用次数（不受 records drain 影响）
+        let stats = activity.file_stats.get("/stable.rs").unwrap();
+        assert_eq!(
+            stats.total_accesses,
+            (MAX_RECORDS + 100) as u64,
+            "file_stats 应累计全部调用，不受 records drain 影响"
+        );
+        assert_eq!(stats.modify_count, (MAX_RECORDS + 100) as u64);
+        // modifying_ops 同样应累计
+        assert_eq!(activity.modifying_ops, (MAX_RECORDS + 100) as u64);
     }
 }

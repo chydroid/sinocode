@@ -8,6 +8,16 @@
 // - 帮助 Agent 在执行前收集足够信息
 //
 // GPT Engineer 核心理念：宁可多问，不可错做
+//
+// ⚠️ 状态：孤岛模块（R10-DEEP-016 标记）
+// 本模块的全部公开 API（analyze_clarity、ClarityReport::* 等）从未被
+// 项目内任何生产代码调用，仅在 lib.rs 通过 pub use 重新导出但无消费者。
+// 模块内部调用链是闭合的（analyze_clarity 调用 IssueType::description 等），
+// 但顶层入口 analyze_clarity 从未在生产路径被触发。
+//
+// 当前仅作为设计储备保留。如需启用，最自然的接入点是在 agent.rs
+// step_build_prompt 之前调用 analyze_clarity 检测用户提示词清晰度，
+// 必要时通过 BusEvent::Custom 发布澄清建议。
 // =============================================================================
 
 use serde::{Deserialize, Serialize};

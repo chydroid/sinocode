@@ -481,7 +481,21 @@ fn extract_error_type(content: &str) -> Option<String> {
     for pat in patterns {
         if let Some(idx) = content.find(pat) {
             // 向前找标识符名（最多 30 字符）
-            let start = content[..idx].rfind(|c: char| c.is_whitespace()).map(|s| s + 1).unwrap_or(0);
+            // R10-DEEP-001: 修复 UTF-8 字符边界 panic。
+            // 原实现 `rfind(...).map(|s| s + 1)` 中 s 是空白字符的字节起始位置，
+            // +1 对单字节空白（ASCII space）有效，但对多字节空白（如 U+3000 全角空格、
+            // U+2003 em space，占 3 字节）会落在字符中间，导致后续切片 panic。
+            // 修复：跳过完整的空白字符（可能是多字节）。
+            let start = content[..idx]
+                .rfind(|c: char| c.is_whitespace())
+                .map(|s| {
+                    let mut next = s + 1;
+                    while next < idx && !content.is_char_boundary(next) {
+                        next += 1;
+                    }
+                    next
+                })
+                .unwrap_or(0);
             let candidate = &content[start..idx + pat.len()];
             // 验证前缀看起来像错误类型名（字母开头）
             let prefix = &content[start..idx];

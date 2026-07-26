@@ -174,19 +174,26 @@ pub struct PluginManifest {
 impl PluginManifest {
     /// 从指定目录的 .claude-plugin/plugin.json 加载清单
     ///
-    /// 若文件不存在或解析失败，返回 None。
-    pub fn load_from_dir(dir: &Path) -> Option<Self> {
+    /// 返回值语义：
+    /// - `Ok(Some(manifest))`：文件存在且解析成功
+    /// - `Ok(None)`：文件不存在（视为非插件包，非错误）
+    /// - `Err(e)`：文件存在但读取或解析失败（调用方应记录并处理）
+    ///
+    /// R10-DEEP-024: 修复错误吞噬。原实现用 `.ok()` 把解析失败静默转为 None，
+    /// 与"文件不存在"不可区分，导致损坏的 plugin.json 被误判为"非插件包"，
+    /// 安装流程静默走错分支（独立技能而非完整插件包），用户无法得到反馈。
+    pub fn load_from_dir(dir: &Path) -> PluginResult<Option<Self>> {
         let path = dir.join(".claude-plugin").join("plugin.json");
         if !path.exists() {
-            return None;
+            return Ok(None);
         }
-        match std::fs::read_to_string(&path) {
-            Ok(content) => serde_json::from_str(&content).ok(),
-            Err(e) => {
-                warn!("读取 plugin.json 失败 {:?}: {}", path, e);
-                None
-            }
-        }
+        let content = std::fs::read_to_string(&path).map_err(|e| {
+            PluginError::Other(format!("读取 plugin.json 失败 {:?}: {}", path, e))
+        })?;
+        let manifest: Self = serde_json::from_str(&content).map_err(|e| {
+            PluginError::Other(format!("解析 plugin.json 失败 {:?}: {}", path, e))
+        })?;
+        Ok(Some(manifest))
     }
 }
 
@@ -307,6 +314,11 @@ impl MarketplaceConfig {
     }
 
     /// 加载配置，如果不存在则用默认市场初始化
+    ///
+    /// R10-DEEP-024: 修复错误吞噬。原实现把所有 IO 错误（权限不足、磁盘错误等）
+    /// 都当作"文件不存在"处理，静默用默认配置覆盖，可能丢失用户已有的市场配置。
+    /// 现在区分 NotFound 与其他 IO 错误：仅 NotFound 时初始化默认配置，
+    /// 其他错误返回默认配置但不尝试覆盖保存（避免损坏已有文件）。
     pub async fn load() -> Self {
         let path = match Self::default_path() {
             Ok(p) => p,
@@ -319,17 +331,36 @@ impl MarketplaceConfig {
         match tokio::fs::read_to_string(&path).await {
             Ok(content) => {
                 serde_json::from_str(&content).unwrap_or_else(|e| {
-                    warn!("解析市场配置失败，使用默认配置: {}", e);
+                    // R10-DEEP-024: 解析失败时备份损坏文件，便于用户恢复
+                    warn!(
+                        "解析市场配置失败 {:?}: {}，备份损坏文件后使用默认配置",
+                        path, e
+                    );
+                    let bak_path = path.with_extension("json.bak");
+                    if let Err(rename_err) = std::fs::rename(&path, &bak_path) {
+                        warn!(
+                            "备份损坏的市场配置文件失败 {:?}: {}",
+                            path, rename_err
+                        );
+                    }
                     Self::with_defaults()
                 })
             }
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // 文件不存在，用默认配置初始化
                 let config = Self::with_defaults();
-                if let Err(e) = config.save().await {
-                    warn!("保存默认市场配置失败: {}", e);
+                if let Err(save_err) = config.save().await {
+                    warn!("保存默认市场配置失败: {}", save_err);
                 }
                 config
+            }
+            Err(e) => {
+                // 其他 IO 错误（权限、磁盘等）：不覆盖已有文件
+                warn!(
+                    "读取市场配置失败 {:?}: {}，使用默认配置（不覆盖已有文件）",
+                    path, e
+                );
+                Self::with_defaults()
             }
         }
     }
@@ -444,7 +475,16 @@ impl MarketplaceClient {
                 reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(30))
                     .build()
-                    .unwrap_or_default()
+                    .unwrap_or_else(|e2| {
+                        // R10-DEEP-024: 极端情况下两次构建都失败（如 TLS 后端不可用），
+                        // 记 error 日志后返回默认客户端。默认客户端无超时配置，
+                        // 可能在网络挂起时永久阻塞，但至少允许进程启动。
+                        tracing::error!(
+                            "默认 HTTP 客户端也构建失败（{}），网络功能可能不可用",
+                            e2
+                        );
+                        reqwest::Client::new()
+                    })
             });
         Self { http }
     }
@@ -797,7 +837,16 @@ impl MarketplaceClient {
 
         // 优先检测：根目录是否为完整插件包
         if is_plugin_package(tmp.path()) {
-            let manifest = PluginManifest::load_from_dir(tmp.path());
+            // R10-DEEP-024: load_from_dir 现在返回 PluginResult<Option<_>>
+            // 解析失败时返回 Err，避免损坏的 plugin.json 被静默跳过
+            let manifest = match PluginManifest::load_from_dir(tmp.path()) {
+                Ok(Some(m)) => Some(m),
+                Ok(None) => None,
+                Err(e) => {
+                    warn!("加载插件清单失败，将使用目录名作为名称: {}", e);
+                    None
+                }
+            };
             let name = manifest
                 .as_ref()
                 .map(|m| m.name.clone())
@@ -885,7 +934,15 @@ impl MarketplaceClient {
         project_root: Option<&Path>,
     ) -> PluginResult<InstalledEntry> {
         let (dest, kind, name) = if is_plugin_package(src_dir) {
-            let manifest = PluginManifest::load_from_dir(src_dir);
+            // R10-DEEP-024: load_from_dir 返回 PluginResult<Option<_>>
+            let manifest = match PluginManifest::load_from_dir(src_dir) {
+                Ok(Some(m)) => Some(m),
+                Ok(None) => None,
+                Err(e) => {
+                    warn!("加载插件清单失败，使用 fallback 名称: {}", e);
+                    None
+                }
+            };
             let name = manifest
                 .as_ref()
                 .map(|m| m.name.clone())
@@ -1351,7 +1408,8 @@ mod tests {
         let json = r#"{"name": "dir-plugin", "description": "from dir", "version": "0.2.0"}"#;
         std::fs::write(claude_plugin_dir.join("plugin.json"), json).unwrap();
 
-        let manifest = PluginManifest::load_from_dir(plugin_dir).unwrap();
+        // R10-DEEP-024: load_from_dir 现在返回 PluginResult<Option<_>>
+        let manifest = PluginManifest::load_from_dir(plugin_dir).unwrap().unwrap();
         assert_eq!(manifest.name, "dir-plugin");
         assert_eq!(manifest.version, "0.2.0");
     }
@@ -1359,7 +1417,21 @@ mod tests {
     #[test]
     fn test_plugin_manifest_load_from_dir_missing() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(PluginManifest::load_from_dir(tmp.path()).is_none());
+        // 文件不存在时返回 Ok(None)
+        assert!(PluginManifest::load_from_dir(tmp.path()).unwrap().is_none());
+    }
+
+    /// R10-DEEP-024: 验证损坏的 plugin.json 返回 Err 而非静默 None
+    #[test]
+    fn test_plugin_manifest_load_from_dir_corrupt_returns_err() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_plugin_dir = tmp.path().join(".claude-plugin");
+        std::fs::create_dir_all(&claude_plugin_dir).unwrap();
+        // 写入无效 JSON
+        std::fs::write(claude_plugin_dir.join("plugin.json"), "not a json").unwrap();
+        // 应返回 Err，而不是静默返回 None
+        let result = PluginManifest::load_from_dir(tmp.path());
+        assert!(result.is_err(), "损坏的 plugin.json 应返回 Err，而非静默 None");
     }
 
     #[test]

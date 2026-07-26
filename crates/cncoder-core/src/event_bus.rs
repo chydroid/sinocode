@@ -1,4 +1,19 @@
 // =============================================================================
+// 状态：publish 端已全面接入（subscribe 端暂未接入消费方）
+// =============================================================================
+// R10-DEEP-015 更新：所有 9 个事件的 publish_* 便捷函数现已被生产代码调用：
+//   - publish_tool_started / publish_tool_completed  → agent.rs 工具执行路径
+//   - publish_session_started / publish_session_ended → agent.rs 会话生命周期
+//   - publish_file_touched                           → agent.rs::record_file_activity
+//   - publish_context_compacted                      → agent.rs::step_compact / force_compact_context
+//   - publish_mission_status_changed                 → mission.rs::set_status / set_blocked
+//   - publish_error                                  → agent.rs 主循环 6 个错误分支
+//   - publish_custom                                 → 保留给业务侧自定义事件
+//
+// subscribe 端仍未被任何模块消费，事件因 subscriber_count == 0 在 publish 中被丢弃
+// （debug 日志会记录"无订阅者"）。这是预期行为，作为基础设施储备，待未来 GUI
+// 日志面板、消费统计看板等模块接入 subscribe 后即可消费事件流。
+// =============================================================================
 // CnCoder Core - 统一事件总线 (Event Bus)
 // =============================================================================
 // 借鉴 jcode `bus`：
@@ -173,7 +188,7 @@ pub fn publish(event: BusEvent) {
     if let Some(bus) = bus.as_ref() {
         let subscriber_count = bus.sender.receiver_count();
         if subscriber_count == 0 {
-            // 无订阅者，跳过（避免日志噪音）
+            debug!("EventBus 事件 {:?} 无订阅者，事件被丢弃", event);
             return;
         }
         match bus.sender.send(event) {

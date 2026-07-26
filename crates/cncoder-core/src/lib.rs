@@ -223,6 +223,9 @@ pub fn init_runtime_prerequisites(profile_name: &str) {
         harden_permissions::HardenResult::NotFound => {
             tracing::debug!("[init_runtime] ~/.cncoder/ 不存在，跳过权限加固");
         }
+        harden_permissions::HardenResult::Skipped => {
+            tracing::debug!("[init_runtime] ~/.cncoder/ 权限硬化已跳过（平台不支持真正硬化）");
+        }
         harden_permissions::HardenResult::Failed(e) => {
             tracing::warn!("[init_runtime] ~/.cncoder/ 权限加固失败: {}", e);
         }

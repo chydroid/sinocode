@@ -472,53 +472,242 @@ impl MaxModeRunner {
 
     /// 使用规则评分（无 LLM）
     ///
-    /// 适用于自动化测试或简单场景。规则：
-    /// - correctness: 内容长度 > 50 字符 → 0.8，否则 0.4
-    /// - completeness: 包含 "```"（代码块）→ 0.9，否则 0.5
-    /// - code_quality: 包含 "fn " 或 "def " 或 "function " → 0.8，否则 0.5
-    /// - performance: 默认 0.7
-    /// - readability: 平均行长 < 80 → 0.9，否则 0.6
-    /// - security: 不包含 "eval(" 和 "exec(" → 0.9，否则 0.3
+    /// 适用于自动化测试或简单场景。R10-DEEP-013: 重写各维度评分逻辑，避免
+    /// 原实现"内容长度 > 50 → correctness=0.8"等与维度语义严重不符的简陋判断。
+    ///
+    /// 新规则结合多特征加权，更合理地反映各维度语义：
+    /// - **correctness**：内容非空 + 与问题关键词重合度 + 无显式错误标记（TODO/FIXME/panic!/unimplemented!）
+    /// - **completeness**：内容长度阶梯 + 是否包含代码块 + 是否包含解释性文本
+    /// - **code_quality**：代码特征（函数定义/类型注解/错误处理/测试）综合
+    /// - **performance**：是否避免已知低效模式（嵌套循环/O(n²) 嫌疑/无界集合）
+    /// - **readability**：平均行长 + 注释密度 + 空行比例
+    /// - **security**：是否包含危险 API（eval/exec/system/sql 拼接/硬编码密钥）
     pub fn evaluate_with_rules(&self, question: &str, attempts: Vec<String>) -> MaxModeResult {
         self.evaluate(question, attempts, |req| {
             let content = req.attempt_content;
+            let question_lower = req.question.to_lowercase();
             let mut scores = HashMap::new();
 
-            let correctness = if content.chars().count() > 50 { 0.8 } else { 0.4 };
+            // R10-DEEP-013: correctness 综合特征=(1)内容非空 (2)与问题关键词重合度 (3)无显式错误标记
+            let correctness = {
+                if content.is_empty() {
+                    0.1
+                } else {
+                    let mut score: f64 = 0.3; // 非空基础分
+                    // 关键词重合度：从问题中抽取长度>=3的单词，计算在答案中出现的比例
+                    let q_words: Vec<&str> = question_lower
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|s| s.len() >= 3)
+                        .collect();
+                    if !q_words.is_empty() {
+                        let content_lower = content.to_lowercase();
+                        let hit = q_words.iter().filter(|w| content_lower.contains(*w)).count();
+                        let ratio = hit as f64 / q_words.len() as f64;
+                        score += ratio * 0.4;
+                    } else {
+                        score += 0.2;
+                    }
+                    // 显式错误/未完成标记扣分
+                    let bad_markers = ["todo!", "fixme", "panic!", "unimplemented!", "todo:", "fix me"];
+                    let bad_count = bad_markers.iter().filter(|m| content.to_lowercase().contains(*m)).count();
+                    score -= bad_count as f64 * 0.15;
+                    score.clamp(0.0, 1.0)
+                }
+            };
             scores.insert(ScoreDimension::Correctness, correctness);
 
-            let completeness = if content.contains("```") { 0.9 } else { 0.5 };
+            // R10-DEEP-013: completeness 综合特征=(1)长度阶梯 (2)代码块 (3)解释性文本
+            let completeness = {
+                if content.is_empty() {
+                    0.1
+                } else {
+                    let mut score: f64 = 0.0;
+                    let char_count = content.chars().count();
+                    if char_count >= 500 {
+                        score += 0.4;
+                    } else if char_count >= 200 {
+                        score += 0.3;
+                    } else if char_count >= 80 {
+                        score += 0.2;
+                    } else {
+                        score += 0.1;
+                    }
+                    if content.contains("```") {
+                        score += 0.3;
+                    }
+                    let has_explanation = content.contains('，') || content.contains('。')
+                        || content.to_lowercase().contains("because")
+                        || content.to_lowercase().contains("therefore")
+                        || content.contains("由于") || content.contains("因此") || content.contains("因为");
+                    if has_explanation {
+                        score += 0.3;
+                    }
+                    score.clamp(0.0, 1.0)
+                }
+            };
             scores.insert(ScoreDimension::Completeness, completeness);
 
-            let code_quality = if content.contains("fn ") || content.contains("def ") || content.contains("function ") {
-                0.8
-            } else {
-                0.5
+            // R10-DEEP-013: code_quality 综合特征=函数定义/类型注解/错误处理/测试
+            let code_quality = {
+                if content.is_empty() {
+                    0.1
+                } else {
+                    let has_func = content.contains("fn ") || content.contains("def ")
+                        || content.contains("function ") || content.contains("func ");
+                    let has_type = content.contains(": i32") || content.contains(": i64")
+                        || content.contains(": String") || content.contains(": bool")
+                        || content.contains(": str") || content.contains("-> ")
+                        || content.contains(": int") || content.contains(": str")
+                        || content.contains(": bool") || content.contains(": float");
+                    let has_error_handling = content.contains("Result<") || content.contains("Option<")
+                        || content.contains("try") || content.contains("catch")
+                        || content.contains("?") || content.contains("unwrap_or")
+                        || content.contains("expect(") || content.contains("if err");
+                    let has_test = content.contains("#[test]") || content.contains("#[cfg(test)]")
+                        || content.contains("test_") || content.contains("def test")
+                        || content.contains("it(") || content.contains("describe(");
+
+                    let mut score: f64 = 0.2; // 基础分
+                    if has_func { score += 0.25; }
+                    if has_type { score += 0.2; }
+                    if has_error_handling { score += 0.25; }
+                    if has_test { score += 0.1; }
+                    score.clamp(0.0, 1.0)
+                }
             };
             scores.insert(ScoreDimension::CodeQuality, code_quality);
 
-            scores.insert(ScoreDimension::Performance, 0.7);
-
-            let avg_line_len = if content.is_empty() {
-                0.0
-            } else {
-                let lines: Vec<&str> = content.lines().collect();
-                let total: usize = lines.iter().map(|l| l.chars().count()).sum();
-                if lines.is_empty() { 0.0 } else { total as f64 / lines.len() as f64 }
+            // R10-DEEP-013: performance 检测已知低效模式=嵌套循环/O(n²)/无界集合增长
+            let performance = {
+                if content.is_empty() {
+                    0.5
+                } else {
+                    let mut score: f64 = 0.8; // 默认良好
+                    let content_low = content.to_lowercase();
+                    // 检测：出现 "for " 后 5 行内再出现 "for "/"while " 视为嵌套循环嫌疑
+                    if content_low.matches("for ").count() >= 2 || content_low.matches("while ").count() >= 2 {
+                        let lines: Vec<&str> = content.lines().collect();
+                        let mut nested = false;
+                        for i in 0..lines.len().saturating_sub(1) {
+                            let low = lines[i].to_lowercase();
+                            if low.contains("for ") || low.contains("while ") {
+                                for j in (i + 1)..lines.len().min(i + 6) {
+                                    let low2 = lines[j].to_lowercase();
+                                    if low2.contains("for ") || low2.contains("while ") {
+                                        nested = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if nested { break; }
+                        }
+                        if nested {
+                            score -= 0.3;
+                        }
+                    }
+                    // 显式 O(n²) 字样
+                    if content.contains("O(n²)") || content.contains("O(n^2)")
+                        || content.contains("O(N²)") || content.contains("O(N^2)") {
+                        score -= 0.2;
+                    }
+                    // 无界集合增长（Vec::new() 后在循环中 push 且无容量预估）
+                    if content.contains("Vec::new()") && content.contains("push(") {
+                        score -= 0.1;
+                    }
+                    score.clamp(0.0, 1.0)
+                }
             };
-            let readability = if avg_line_len < 80.0 { 0.9 } else { 0.6 };
+            scores.insert(ScoreDimension::Performance, performance);
+
+            // R10-DEEP-013: readability 综合特征=平均行长+注释密度+空行比例
+            let readability = {
+                if content.is_empty() {
+                    0.5
+                } else {
+                    let lines: Vec<&str> = content.lines().collect();
+                    let non_empty: Vec<&str> = lines.iter().copied().filter(|l| !l.trim().is_empty()).collect();
+                    let avg_line_len = if non_empty.is_empty() {
+                        0.0
+                    } else {
+                        let total: usize = non_empty.iter().map(|l| l.chars().count()).sum();
+                        total as f64 / non_empty.len() as f64
+                    };
+                    // 平均行长评分：理想区间 [30, 80]
+                    let len_score: f64 = if avg_line_len <= 80.0 && avg_line_len >= 30.0 {
+                        0.4
+                    } else if avg_line_len < 30.0 {
+                        0.3
+                    } else if avg_line_len <= 120.0 {
+                        0.25
+                    } else {
+                        0.1
+                    };
+                    // 注释密度：注释行占比（理想 5%-25%）
+                    let comment_lines = non_empty.iter()
+                        .filter(|l| l.trim_start().starts_with("//") || l.trim_start().starts_with('#') || l.trim_start().starts_with("///"))
+                        .count();
+                    let comment_ratio = comment_lines as f64 / non_empty.len() as f64;
+                    let comment_score = if comment_ratio >= 0.05 && comment_ratio <= 0.25 {
+                        0.3
+                    } else if comment_ratio > 0.25 && comment_ratio <= 0.5 {
+                        0.2
+                    } else if comment_ratio > 0.0 {
+                        0.15
+                    } else {
+                        0.1
+                    };
+                    // 空行比例：合理分段（理想 5%-30%）
+                    let blank = lines.len() - non_empty.len();
+                    let blank_ratio = if lines.is_empty() { 0.0 } else { blank as f64 / lines.len() as f64 };
+                    let blank_score = if blank_ratio >= 0.05 && blank_ratio <= 0.3 {
+                        0.3
+                    } else if blank_ratio > 0.3 {
+                        0.15
+                    } else {
+                        0.1
+                    };
+                    (len_score + comment_score + blank_score).clamp(0.0_f64, 1.0_f64)
+                }
+            };
             scores.insert(ScoreDimension::Readability, readability);
 
-            let security = if content.contains("eval(") || content.contains("exec(") {
-                0.3
-            } else {
-                0.9
+            // R10-DEEP-013: security 检测危险 API=eval/exec/system/sql 拼接/硬编码密钥
+            let security = {
+                if content.is_empty() {
+                    0.5
+                } else {
+                    let content_low = content.to_lowercase();
+                    let mut score: f64 = 0.9;
+                    let danger_signals = [
+                        "eval(", "exec(", "system(", "popen(",
+                        "os.system", "subprocess.call(\"", "subprocess.run(shell=true",
+                        "innerhtml", "dangerouslysetinnerhtml",
+                    ];
+                    let mut danger_count = 0;
+                    for s in &danger_signals {
+                        if content_low.contains(s) {
+                            danger_count += 1;
+                        }
+                    }
+                    // SQL 拼接嫌疑（字符串拼接 + sql 关键字）
+                    if (content_low.contains("select ") || content_low.contains("insert into") || content_low.contains("update "))
+                        && (content.contains("+") || content.contains("format!") || content.contains("{}")) {
+                        danger_count += 1;
+                    }
+                    // 硬编码密钥嫌疑
+                    if content_low.contains("api_key = \"") || content_low.contains("password = \"")
+                        || content_low.contains("secret = \"") || content_low.contains("token = \"") {
+                        danger_count += 1;
+                    }
+                    score -= danger_count as f64 * 0.2;
+                    score.clamp(0.0, 1.0)
+                }
             };
             scores.insert(ScoreDimension::Security, security);
 
             let feedback = format!(
-                "规则评分：correctness={:.1}, completeness={:.1}, code_quality={:.1}",
-                correctness, completeness, code_quality
+                "规则评分：correctness={:.2}, completeness={:.2}, code_quality={:.2}, performance={:.2}, readability={:.2}, security={:.2}",
+                correctness, completeness, code_quality, performance, readability, security
             );
 
             JudgeVerdict { scores, feedback }

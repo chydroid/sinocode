@@ -1,6 +1,18 @@
 //! 上下文智能选择模块
 //! 基于相关性评分自动选取最有价值的上下文
 //! 参考 Cursor 的 codebase indexing 和 Claude Code 的上下文压缩策略
+//!
+//! ⚠️ 状态：孤岛模块（R10-DEEP-016 标记）
+//!
+//! ContextSelector 的所有公开 API（new / select_context / build_file_candidates /
+//! build_message_candidates）从未被项目内任何生产代码调用。模块内部形成闭合
+//! 调用链（select_context 调用 score_relevance 等），但顶层入口
+//! ContextSelector::new 从未在生产路径被构造。
+//!
+//! `.trae/documents/codegraph-rust-port-plan.md` 中规划了 ContextSelector
+//! 与 CodeGraph 的集成，但尚未落地。当前仅作为设计储备保留。
+//! 如需启用，最自然的接入点是在 agent.rs step_build_prompt 中调用
+//! ContextSelector::select_context 自动选取相关文件作为上下文。
 
 use crate::token_counter::TokenCounter;
 use regex::Regex;

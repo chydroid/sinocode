@@ -12,6 +12,17 @@
 //   b) 压缩历史消息（已有 4 层管线）
 //   c) 用当前用户查询检索相关记忆
 //   d) 按预算将记忆注入到压缩后的上下文顶部
+//
+// ⚠️ 状态：孤岛模块（R10-DEEP-016 标记）
+// ContextRebuilder 的所有公开 API（new / rebuild / decide_checkpoint）从未被
+// 项目内任何生产代码调用，仅在 lib.rs 通过 pub use 重新导出但无消费者。
+// 模块内部形成闭合调用链（rebuild 调用 allocated 等），但顶层入口
+// ContextRebuilder::new 从未在生产路径被构造。
+//
+// 当前仅作为设计储备保留。如需启用，最自然的接入点是在 agent.rs
+// force_compact_context / step_compact 完成后调用 ContextRebuilder::rebuild
+// 从 persistent_memory 重建上下文，并在 step_build_prompt 之前调用
+// decide_checkpoint 决定是否保存检查点。
 // =============================================================================
 
 use crate::error::CoreResult;

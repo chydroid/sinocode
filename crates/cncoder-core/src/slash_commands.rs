@@ -76,6 +76,11 @@ pub enum SlashCommand {
     Test,
     /// 进度仪表盘（/progress）
     Progress,
+    /// 消费账本查看（/cost [detail]，无参数显示汇总，detail 显示每 provider 明细）
+    ///
+    /// 接入 cncoder_models::provider_activity 读取 API，让 record_spend 写入的
+    /// 跨 provider 消费数据可被用户查看。修复 R10-DEEP-013：消费账本只写不读孤岛。
+    Cost,
     /// 代码诊断（/diagnostics，触发 check_code 工具）
     Diagnostics,
     /// 手动上下文压缩（/compact）
@@ -129,6 +134,7 @@ impl SlashCommand {
             "redo" => Self::Redo,
             "verify" | "check" => Self::Verify,
             "progress" | "status" => Self::Progress,
+            "cost" | "spend" | "spending" => Self::Cost,
             "diagnostics" | "diag" | "check_code" => Self::Diagnostics,
             "compact" | "compress" | "distill_context" => Self::Compact,
             "init" | "initialize" => Self::Init,
@@ -166,6 +172,7 @@ impl SlashCommand {
             Self::Verify => "verify",
             Self::Test => "test",
             Self::Progress => "progress",
+            Self::Cost => "cost",
             Self::Diagnostics => "diagnostics",
             Self::Compact => "compact",
             Self::Init => "init",
@@ -201,6 +208,7 @@ impl SlashCommand {
             Self::Verify => "运行质量验证（clippy/test/tsc/doc）",
             Self::Test => "测试驱动修复循环：运行测试→失败→自动修复→重试（/test [max_iterations]）",
             Self::Progress => "显示项目进度仪表盘",
+            Self::Cost => "查看跨 provider 消费账本（/cost [detail] 显示明细）",
             Self::Diagnostics => "运行代码诊断检查（check_code 工具）",
             Self::Compact => "手动压缩当前会话上下文",
             Self::Init => "分析项目结构并生成 AGENTS.md 项目指令文件",
@@ -236,6 +244,7 @@ impl SlashCommand {
             Self::Verify,
             Self::Test,
             Self::Progress,
+            Self::Cost,
             Self::Diagnostics,
             Self::Compact,
             Self::Init,
@@ -315,6 +324,7 @@ pub fn build_prompt(command: &SlashCommand, args: &str, code_context: Option<&st
         SlashCommand::Verify => build_verify_prompt(args),
         SlashCommand::Test => build_test_prompt(args),
         SlashCommand::Progress => build_progress_prompt(args),
+        SlashCommand::Cost => build_cost_prompt(args),
         SlashCommand::Diagnostics => build_diagnostics_prompt(args),
         SlashCommand::Compact => build_compact_prompt(args),
         SlashCommand::Init => build_init_prompt(args),
@@ -762,23 +772,189 @@ fn build_test_prompt(args: &str) -> (String, Vec<String>) {
 }
 
 fn build_progress_prompt(_args: &str) -> (String, Vec<String>) {
-    let prompt = "请生成项目进度仪表盘，汇总以下信息：\n\n\
+    // R10-DEEP-014 修复：接入 decision_journal 和 file_activity 读取 API。
+    // 原实现只生成静态指令文本，从未调用任何读取函数，导致这两个模块的
+    // 数据被持续写入但完全无法在 /progress 中查看（只写不读孤岛）。
+    // 现在从全局注册表枚举最近活跃会话，把真实的决策摘要和文件活动
+    // 嵌入到 prompt 中，让 LLM 基于真实数据生成进度报告。
+    use crate::decision_journal;
+    use crate::file_activity;
+
+    // ── 1. 找出最近活跃会话（按 modifying_ops 降序，取 top 1）──
+    let fa_sessions = file_activity::all_sessions();
+    let active_session: Option<String> = if !fa_sessions.is_empty() {
+        let mut best: Option<(String, u64)> = None;
+        for sid in &fa_sessions {
+            let ops = file_activity::modifying_ops_count(sid);
+            match &best {
+                None => best = Some((sid.clone(), ops)),
+                Some((_, b_ops)) if ops > *b_ops => best = Some((sid.clone(), ops)),
+                _ => {}
+            }
+        }
+        best.map(|(s, _)| s)
+    } else {
+        None
+    };
+
+    // ── 2. 文件活动摘要（基于 active_session）──
+    let file_activity_section = match &active_session {
+        None => "*（当前无活跃会话的文件活动记录）*\n".to_string(),
+        Some(sid) => {
+            let touched = file_activity::touched_files(sid);
+            let recent = file_activity::recently_modified(sid, 5);
+            let ops = file_activity::modifying_ops_count(sid);
+            let mut buf = String::new();
+            buf.push_str(&format!(
+                "- 活跃会话：`{}`\n",
+                shorten(sid, 16)
+            ));
+            buf.push_str(&format!("- 修改性操作总数：{}\n", ops));
+            buf.push_str(&format!("- 访问过的文件数：{}\n", touched.len()));
+            if !recent.is_empty() {
+                buf.push_str("- 最近修改的 5 个文件：\n");
+                for f in &recent {
+                    buf.push_str(&format!("  - {}\n", f));
+                }
+            } else {
+                buf.push_str("- 最近修改的文件：（无）\n");
+            }
+            buf
+        }
+    };
+
+    // ── 3. 决策日志摘要（基于 active_session 或所有 sessions）──
+    let decision_section = match &active_session {
+        None => {
+            // 没有 file_activity 数据时，回退到 decision_journal 自身的 sessions
+            let dj_sessions = decision_journal::all_sessions();
+            if dj_sessions.is_empty() {
+                "*（当前无决策日志记录）*\n".to_string()
+            } else {
+                let mut buf = format!("- 已记录决策的会话数：{}\n", dj_sessions.len());
+                let total_entries: usize = dj_sessions
+                    .iter()
+                    .map(|s| decision_journal::entry_count(s))
+                    .sum();
+                buf.push_str(&format!("- 决策总条数：{}\n", total_entries));
+                buf
+            }
+        }
+        Some(sid) => {
+            let count = decision_journal::entry_count(sid);
+            if count == 0 {
+                format!("- 会话 `{}` 暂无决策记录\n", shorten(sid, 16))
+            } else {
+                let report = decision_journal::summary_report(sid);
+                format!("- 会话 `{}` 的决策摘要（共 {} 条）：\n```\n{}\n```\n",
+                    shorten(sid, 16), count, report)
+            }
+        }
+    };
+
+    let prompt = format!(
+        "请生成项目进度仪表盘，汇总以下信息：\n\n\
         ## 1. 任务完成情况\n\
         读取 `.cncoder/task_tree.md`（如存在），显示：\n\
         - 总任务数 / 已完成数 / 完成率\n\
         - 当前进行中的任务（InProgress）\n\
         - 下一个待处理的任务（Pending，按优先级排序）\n\n\
-        ## 2. 最近决策与笔记\n\
+        ## 2. 会话文件活动（实时数据）\n\
+        {file_activity_section}\n\
+        ## 3. 会话决策日志（实时数据）\n\
+        {decision_section}\n\
+        ## 4. 持久化记忆\n\
         查询持久化记忆中最近 5 条 decision/note 类别条目\n\n\
-        ## 3. 最近检查点\n\
+        ## 5. 最近检查点\n\
         列出最近 3 个检查点的时间、触发原因、涉及文件数\n\n\
-        ## 4. Git 状态\n\
+        ## 6. Git 状态\n\
         运行 `git status --short` 和 `git log --oneline -5`\n\
         显示未提交的修改文件数和最近提交\n\n\
-        ## 5. 下一步建议\n\
-        基于以上信息，建议接下来应做的 1-3 个任务"
-        .to_string();
+        ## 7. 下一步建议\n\
+        基于以上信息，建议接下来应做的 1-3 个任务",
+        file_activity_section = file_activity_section,
+        decision_section = decision_section,
+    );
     (prompt, vec![".cncoder/task_tree.md".to_string()])
+}
+
+/// 将字符串截断到指定长度（用于在 prompt 中显示长 session_id）
+fn shorten(s: &str, max_len: usize) -> &str {
+    if s.len() <= max_len {
+        s
+    } else {
+        // 注意 UTF-8 字符边界，避免 panic
+        let mut end = max_len;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    }
+}
+
+/// 构建 /cost 命令的提示词（R10-DEEP-013 修复）
+///
+/// 直接调用 provider_activity 读取 API，将跨 provider 消费账本数据
+/// 注入到提示词中，让用户能看到 record_spend 写入的数据。
+///
+/// - 无参数：显示汇总（今日/本月/总计）
+/// - `detail`：显示每 provider 明细
+fn build_cost_prompt(args: &str) -> (String, Vec<String>) {
+    use cncoder_models::provider_activity;
+
+    let detail_mode = args.trim().eq_ignore_ascii_case("detail")
+        || args.trim().eq_ignore_ascii_case("all")
+        || args.trim().eq_ignore_ascii_case("verbose");
+
+    // 调用读取 API（修复只写不读孤岛）
+    let summary = provider_activity::summary_text();
+    let prompt = if detail_mode {
+        let entries = provider_activity::all_entries();
+        if entries.is_empty() {
+            "暂无消费记录（账本为空）。".to_string()
+        } else {
+            let mut buf = String::new();
+            buf.push_str("# 跨 Provider 消费账本（明细）\n\n");
+            buf.push_str(&format!("**汇总**：{}\n\n", summary));
+            buf.push_str("| Provider | 当日 ($USD) | 当月 ($USD) | 总计 ($USD) | 最后使用 |\n");
+            buf.push_str("|----------|-------------:|------------:|------------:|----------|\n");
+
+            // 收集并按 all_time_usd 降序排序
+            let mut rows: Vec<(&String, &provider_activity::ProviderActivityEntry)> =
+                entries.iter().collect();
+            rows.sort_by(|a, b| {
+                let sa = a.1.spend.as_ref().map(|s| s.all_time_usd).unwrap_or(0.0);
+                let sb = b.1.spend.as_ref().map(|s| s.all_time_usd).unwrap_or(0.0);
+                sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            for (key, entry) in rows {
+                let (day, month, all) = match &entry.spend {
+                    Some(s) => (s.day_usd, s.month_usd, s.all_time_usd),
+                    None => (0.0, 0.0, 0.0),
+                };
+                let last_used = entry
+                    .last_used_unix_secs
+                    .map(|secs| {
+                        chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
+                            .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+                            .unwrap_or_else(|| format!("{} (s)", secs))
+                    })
+                    .unwrap_or_else(|| "—".to_string());
+                buf.push_str(&format!(
+                    "| `{}` | {:.4} | {:.4} | {:.4} | {} |\n",
+                    key, day, month, all, last_used
+                ));
+            }
+
+            buf.push_str("\n> 提示：使用 `/cost` 查看汇总，`/cost detail` 查看明细。\n");
+            buf
+        }
+    } else {
+        format!("# 跨 Provider 消费账本\n\n**{}**\n\n> 提示：使用 `/cost detail` 查看每 provider 明细。", summary)
+    };
+
+    (prompt, vec![])
 }
 
 fn build_diagnostics_prompt(args: &str) -> (String, Vec<String>) {
@@ -878,6 +1054,7 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Verify => "质量验证",
                 SlashCommand::Test => "测试驱动修复循环（运行测试→失败→修复→重试）",
                 SlashCommand::Progress => "进度仪表盘",
+                SlashCommand::Cost => "查看跨 provider 消费账本",
                 SlashCommand::Diagnostics => "代码诊断",
                 SlashCommand::Compact => "上下文压缩",
                 SlashCommand::Init => "初始化项目指令",
@@ -928,7 +1105,7 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
                 SlashCommand::Mode | SlashCommand::Max => "mode",
                 SlashCommand::Clear | SlashCommand::Save | SlashCommand::Export => "utility",
                 SlashCommand::Rewind | SlashCommand::Undo | SlashCommand::Redo => "utility",
-                SlashCommand::Verify | SlashCommand::Test | SlashCommand::Progress | SlashCommand::Diagnostics => "workflow",
+                SlashCommand::Verify | SlashCommand::Test | SlashCommand::Progress | SlashCommand::Cost | SlashCommand::Diagnostics => "workflow",
                 SlashCommand::Compact => "utility",
                 SlashCommand::Init => "utility",
                 SlashCommand::Custom(_) => return None,
@@ -1113,7 +1290,7 @@ mod tests {
     #[test]
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
-        assert_eq!(cmds.len(), 28);
+        assert_eq!(cmds.len(), 29);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -1210,7 +1387,7 @@ mod tests {
     #[test]
     fn test_list_commands() {
         let cmds = list_commands();
-        assert_eq!(cmds.len(), 28);
+        assert_eq!(cmds.len(), 29);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Clear));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Save));
@@ -1331,7 +1508,7 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Export));
         assert!(cmds.contains(&SlashCommand::Diagnostics));
         assert!(cmds.contains(&SlashCommand::Compact));
-        assert_eq!(cmds.len(), 28);
+        assert_eq!(cmds.len(), 29);
     }
 
     #[test]
@@ -1447,10 +1624,127 @@ mod tests {
         assert!(prompt.contains("任务完成情况"));
         assert!(prompt.contains("Git 状态"));
         assert!(prompt.contains("下一步建议"));
-        assert!(prompt.contains("决策与笔记"));
+        // R10-DEEP-014: /progress 现在接入 decision_journal/file_activity 读取 API，
+        // prompt 中应包含"文件活动"和"决策日志"两个实时数据章节
+        assert!(prompt.contains("文件活动"));
+        assert!(prompt.contains("决策日志"));
         assert!(prompt.contains("检查点"));
         assert!(!files.is_empty());
         assert!(files.contains(&".cncoder/task_tree.md".to_string()));
+    }
+
+    #[test]
+    fn test_build_progress_prompt_includes_realtime_data() {
+        // R10-DEEP-014: 验证 /progress 接入了 file_activity 和 decision_journal 读取 API
+        // 即使注册表为空，prompt 也应包含"无活跃会话"或"无决策日志记录"等回退文案，
+        // 而不是只显示静态指令文本。
+        let (prompt, _) = build_progress_prompt("");
+        let has_realtime_section = prompt.contains("无活跃会话")
+            || prompt.contains("活跃会话")
+            || prompt.contains("修改性操作总数");
+        assert!(
+            has_realtime_section,
+            "progress prompt 应包含 file_activity 实时数据，实际: {}",
+            prompt
+        );
+
+        let has_decision_section = prompt.contains("无决策日志")
+            || prompt.contains("决策摘要")
+            || prompt.contains("决策总条数")
+            || prompt.contains("暂无决策记录");
+        assert!(
+            has_decision_section,
+            "progress prompt 应包含 decision_journal 实时数据，实际: {}",
+            prompt
+        );
+    }
+
+    #[test]
+    fn test_parse_cost_command() {
+        // 无参数 → 汇总模式
+        let (cmd, args) = SlashCommand::parse("/cost").unwrap();
+        assert_eq!(cmd, SlashCommand::Cost);
+        assert_eq!(args, "");
+
+        // 别名 spend
+        let (cmd, _) = SlashCommand::parse("/spend").unwrap();
+        assert_eq!(cmd, SlashCommand::Cost);
+
+        // 别名 spending
+        let (cmd, _) = SlashCommand::parse("/spending").unwrap();
+        assert_eq!(cmd, SlashCommand::Cost);
+
+        // detail 参数 → 明细模式
+        let (cmd, args) = SlashCommand::parse("/cost detail").unwrap();
+        assert_eq!(cmd, SlashCommand::Cost);
+        assert_eq!(args, "detail");
+    }
+
+    #[test]
+    fn test_build_cost_prompt_summary_mode() {
+        // 汇总模式：返回的提示词应包含"消费账本"标题
+        let (prompt, files) = build_cost_prompt("");
+        assert!(prompt.contains("消费账本"));
+        // 不应包含明细表格表头
+        assert!(!prompt.contains("| Provider |"));
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn test_build_cost_prompt_detail_mode() {
+        // 明细模式：返回的提示词应触发明细分支。
+        // 账本可能为空（生产环境无 CNCODER_HOME 隔离），此时返回"暂无消费记录"；
+        // 账本非空时返回带 | Provider | 表头的表格。两种情况都视为合法。
+        // 此测试主要验证 detail/all/DETAIL 别名能进入明细分支（不被汇总分支吞掉）。
+        for arg in ["detail", "DETAIL", "all", "verbose"] {
+            let (prompt, _) = build_cost_prompt(arg);
+            let is_detail_branch = prompt.contains("| Provider |") || prompt.contains("暂无消费记录");
+            assert!(
+                is_detail_branch,
+                "参数 `{}` 应触发明细分支，实际 prompt: {}",
+                arg,
+                prompt
+            );
+            // 明细分支的两种结果都不应包含汇总模式的提示文案
+            assert!(
+                !prompt.contains("使用 `/cost detail` 查看每 provider 明细"),
+                "参数 `{}` 不应进入汇总分支",
+                arg
+            );
+        }
+
+        // 汇总模式：无参数时应进入汇总分支
+        let (prompt_summary, _) = build_cost_prompt("");
+        assert!(
+            prompt_summary.contains("使用 `/cost detail` 查看每 provider 明细"),
+            "空参数应进入汇总分支，实际 prompt: {}",
+            prompt_summary
+        );
+    }
+
+    #[test]
+    fn test_cost_command_in_builtin_list() {
+        let builtins = SlashCommand::builtin_commands();
+        assert!(
+            builtins.iter().any(|c| *c == SlashCommand::Cost),
+            "Cost 命令应出现在 builtin_commands 列表中"
+        );
+    }
+
+    #[test]
+    fn test_cost_command_name_and_description() {
+        assert_eq!(SlashCommand::Cost.name(), "cost");
+        assert!(SlashCommand::Cost.description().contains("消费"));
+    }
+
+    #[test]
+    fn test_cost_command_category() {
+        let cmds = list_commands_with_category();
+        let cost_cmd = cmds
+            .iter()
+            .find(|c| c.name == "cost")
+            .expect("cost 命令应出现在分类列表中");
+        assert_eq!(cost_cmd.category, "workflow");
     }
 
     #[test]

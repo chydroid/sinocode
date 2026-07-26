@@ -24,6 +24,8 @@ pub enum HardenResult {
     NotFound,
     /// 文件已是安全权限（无需修改）
     AlreadySecure,
+    /// 平台不支持真正的硬化操作，已跳过（如 Windows 未引入 ACL 依赖）
+    Skipped,
     /// 硬化失败
     Failed(String),
 }
@@ -32,7 +34,7 @@ impl HardenResult {
     pub fn is_ok(&self) -> bool {
         matches!(
             self,
-            Self::Hardened | Self::NotFound | Self::AlreadySecure
+            Self::Hardened | Self::NotFound | Self::AlreadySecure | Self::Skipped
         )
     }
 }
@@ -146,9 +148,18 @@ pub fn validate_external_auth_file(path: impl AsRef<Path>) -> (bool, bool) {
 
     #[cfg(windows)]
     {
-        // Windows 权限检查较复杂，这里简化为：文件存在即视为安全
-        // 实际部署时可通过 windows-acl crate 做精确检查
-        (true, true)
+        // R10-DEEP-008: Windows 权限检查。
+        // Windows 没有 Unix 的 stat 权限位模型，精确的 ACL 检查需要 windows-acl 或 windows-sys crate。
+        // 当前做基本检查：文件必须存在，且位于用户主目录下（API Key 通常存于 ~/.cncoder/）。
+        // 更严格的 ACL 检查留待未来引入 windows-sys 后实现。
+        if !path.exists() {
+            return (false, false);
+        }
+        // 检查文件是否位于用户主目录下（基本安全边界）
+        let in_home = dirs::home_dir()
+            .map(|home| path.starts_with(&home))
+            .unwrap_or(false);
+        (true, in_home)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -186,6 +197,7 @@ pub fn harden_cncoder_home() -> HardenResult {
             match harden_secret_file(secret) {
                 HardenResult::Hardened => debug!("已硬化密钥文件: {:?}", secret),
                 HardenResult::AlreadySecure => debug!("密钥文件已安全: {:?}", secret),
+                HardenResult::Skipped => debug!("密钥文件硬化已跳过（平台不支持）: {:?}", secret),
                 HardenResult::NotFound => {}
                 HardenResult::Failed(e) => warn!("硬化密钥文件失败 {:?}: {}", secret, e),
             }
@@ -252,27 +264,32 @@ fn harden_unix(path: &Path, mode: u32) -> HardenResult {
 
 #[cfg(windows)]
 fn harden_windows_owner_only(path: &Path) -> HardenResult {
-    // Windows 简化实现：检查文件是否存在并返回成功
-    // 实际生产环境应使用 windows-acl 或 windows-sys 调用 SetNamedSecurityInfo
-    // 这里先做基本检查，未来可扩展
+    // R10-DEEP-008: Windows 平台权限硬化未真正实现。
+    // 真正的 ACL 硬化需要 windows-sys 或 windows-acl crate 调用 SetNamedSecurityInfo
+    // 来限制 DACL 仅当前用户可访问。当前未引入该依赖，因此无法执行真正的硬化操作。
+    // 此处仅做基本可访问性检查，并返回 Skipped 状态（而非 AlreadySecure，避免误导调用方）。
+    // 未来引入 windows-sys 后，应在此处实现真正的 ACL 硬化逻辑。
+    warn!(
+        "Windows 平台权限硬化未实现（需要 windows-sys crate），跳过硬化: {:?}",
+        path
+    );
 
     // 目录使用 read_dir 验证可访问，文件用 OpenOptions 验证
     if path.is_dir() {
         match std::fs::read_dir(path) {
             Ok(_) => {
-                debug!("Windows 目录权限检查通过: {:?}", path);
-                // Windows NTFS 默认继承父目录 ACL，通常已足够安全
-                HardenResult::AlreadySecure
+                debug!("Windows 目录可访问: {:?}", path);
+                HardenResult::Skipped
             }
-            Err(e) => HardenResult::Failed(format!("Windows 目录权限检查失败: {}", e)),
+            Err(e) => HardenResult::Failed(format!("Windows 目录访问检查失败: {}", e)),
         }
     } else {
         match std::fs::OpenOptions::new().read(true).write(true).open(path) {
             Ok(_) => {
-                debug!("Windows 文件权限检查通过: {:?}", path);
-                HardenResult::AlreadySecure
+                debug!("Windows 文件可访问: {:?}", path);
+                HardenResult::Skipped
             }
-            Err(e) => HardenResult::Failed(format!("Windows 权限检查失败: {}", e)),
+            Err(e) => HardenResult::Failed(format!("Windows 文件访问检查失败: {}", e)),
         }
     }
 }
@@ -300,6 +317,7 @@ mod tests {
         assert!(HardenResult::Hardened.is_ok());
         assert!(HardenResult::NotFound.is_ok());
         assert!(HardenResult::AlreadySecure.is_ok());
+        assert!(HardenResult::Skipped.is_ok());
         assert!(!HardenResult::Failed("err".to_string()).is_ok());
     }
 

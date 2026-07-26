@@ -518,53 +518,68 @@ pub async fn execute_codegraph_init(
     let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
     let working_dir = context.working_dir.clone();
 
-    let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let root = PathBuf::from(&working_dir);
+    // R10-DEEP-010: 添加超时保护，避免大型代码库索引无限阻塞
+    let result = match tokio::time::timeout(
+        std::time::Duration::from_secs(600),
+        tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let root = PathBuf::from(&working_dir);
 
-        // 强制重建：删除旧数据库
-        if force {
-            let db_path = cncoder_codegraph::get_database_path(&root);
-            if db_path.exists() {
-                std::fs::remove_file(&db_path).map_err(|e| format!("删除旧数据库失败: {}", e))?;
+            // 强制重建：删除旧数据库
+            if force {
+                let db_path = cncoder_codegraph::get_database_path(&root);
+                if db_path.exists() {
+                    std::fs::remove_file(&db_path).map_err(|e| format!("删除旧数据库失败: {}", e))?;
+                }
             }
-        }
 
-        let cg = if is_initialized(&root) {
-            CodeGraph::open(&root).map_err(|e| format!("打开 CodeGraph 失败: {}", e))?
-        } else {
-            CodeGraph::init(&root).map_err(|e| format!("初始化 CodeGraph 失败: {}", e))?
-        };
+            let cg = if is_initialized(&root) {
+                CodeGraph::open(&root).map_err(|e| format!("打开 CodeGraph 失败: {}", e))?
+            } else {
+                CodeGraph::init(&root).map_err(|e| format!("初始化 CodeGraph 失败: {}", e))?
+            };
 
-        let index_result = cg
-            .index_all::<fn(&cncoder_codegraph::IndexProgress)>(None)
-            .map_err(|e| format!("索引失败: {}", e))?;
+            let index_result = cg
+                .index_all::<fn(&cncoder_codegraph::IndexProgress)>(None)
+                .map_err(|e| format!("索引失败: {}", e))?;
 
-        let mut lines = Vec::new();
-        lines.push("# CodeGraph 索引完成\n".to_string());
-        lines.push(format!("- 项目: `{}`", root.display()));
-        lines.push(format!("- 索引文件: {} (跳过 {}, 错误 {})", index_result.files_indexed, index_result.files_skipped, index_result.files_errored));
-        lines.push(format!("- 创建节点: {}", index_result.nodes_created));
-        lines.push(format!("- 创建边: {}", index_result.edges_created));
-        lines.push(format!("- 耗时: {}ms", index_result.duration_ms));
+            let mut lines = Vec::new();
+            lines.push("# CodeGraph 索引完成\n".to_string());
+            lines.push(format!("- 项目: `{}`", root.display()));
+            lines.push(format!("- 索引文件: {} (跳过 {}, 错误 {})", index_result.files_indexed, index_result.files_skipped, index_result.files_errored));
+            lines.push(format!("- 创建节点: {}", index_result.nodes_created));
+            lines.push(format!("- 创建边: {}", index_result.edges_created));
+            lines.push(format!("- 耗时: {}ms", index_result.duration_ms));
 
-        if !index_result.errors.is_empty() {
-            lines.push(format!("\n**错误 ({}):**", index_result.errors.len()));
-            for err in index_result.errors.iter().take(10) {
-                lines.push(format!("- {}: {}", err.file_path.as_deref().unwrap_or("?"), err.message));
+            if !index_result.errors.is_empty() {
+                lines.push(format!("\n**错误 ({}):**", index_result.errors.len()));
+                for err in index_result.errors.iter().take(10) {
+                    lines.push(format!("- {}: {}", err.file_path.as_deref().unwrap_or("?"), err.message));
+                }
+                if index_result.errors.len() > 10 {
+                    lines.push(format!("- ... 还有 {} 个错误", index_result.errors.len() - 10));
+                }
             }
-            if index_result.errors.len() > 10 {
-                lines.push(format!("- ... 还有 {} 个错误", index_result.errors.len() - 10));
-            }
-        }
 
-        lines.push("\n现在可以使用 codegraph_search / codegraph_explore / codegraph_callers 等工具查询代码图谱。".to_string());
-        Ok(lines.join("\n"))
-    })
+            lines.push("\n现在可以使用 codegraph_search / codegraph_explore / codegraph_callers 等工具查询代码图谱。".to_string());
+            Ok(lines.join("\n"))
+        }),
+    )
     .await
-    .map_err(|e| ToolError::ExecutionFailed {
-        tool: "codegraph_init".to_string(),
-        message: format!("索引任务失败: {}", e),
-    })?;
+    {
+        Ok(Ok(inner)) => inner,
+        Ok(Err(e)) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "codegraph_init".to_string(),
+                message: format!("索引任务失败: {}", e),
+            });
+        }
+        Err(_) => {
+            return Ok(ToolExecutionResult::failure(
+                "codegraph_init",
+                "代码图谱索引超时（10分钟），请尝试缩小项目范围或使用增量同步",
+            ));
+        }
+    };
 
     match result {
         Ok(output) => Ok(ToolExecutionResult::success("codegraph_init", output)),
@@ -579,40 +594,55 @@ pub async fn execute_codegraph_sync(
 ) -> ToolResult<ToolExecutionResult> {
     let working_dir = context.working_dir.clone();
 
-    let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
-        let sync_result = cg
-            .sync::<fn(&cncoder_codegraph::IndexProgress)>(None)
-            .map_err(|e| format!("同步失败: {}", e))?;
+    // R10-DEEP-010: 添加超时保护，避免大型代码库同步无限阻塞
+    let result = match tokio::time::timeout(
+        std::time::Duration::from_secs(600),
+        tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let cg = open_codegraph(&working_dir)?;
+            let sync_result = cg
+                .sync::<fn(&cncoder_codegraph::IndexProgress)>(None)
+                .map_err(|e| format!("同步失败: {}", e))?;
 
-        let mut lines = Vec::new();
-        lines.push("# CodeGraph 增量同步完成\n".to_string());
-        lines.push(format!("- 检查文件: {}", sync_result.files_checked));
-        lines.push(format!("- 新增: {}", sync_result.files_added));
-        lines.push(format!("- 修改: {}", sync_result.files_modified));
-        lines.push(format!("- 删除: {}", sync_result.files_removed));
-        lines.push(format!("- 更新节点: {}", sync_result.nodes_updated));
-        lines.push(format!("- 耗时: {}ms", sync_result.duration_ms));
+            let mut lines = Vec::new();
+            lines.push("# CodeGraph 增量同步完成\n".to_string());
+            lines.push(format!("- 检查文件: {}", sync_result.files_checked));
+            lines.push(format!("- 新增: {}", sync_result.files_added));
+            lines.push(format!("- 修改: {}", sync_result.files_modified));
+            lines.push(format!("- 删除: {}", sync_result.files_removed));
+            lines.push(format!("- 更新节点: {}", sync_result.nodes_updated));
+            lines.push(format!("- 耗时: {}ms", sync_result.duration_ms));
 
-        if !sync_result.changed_files.is_empty() && sync_result.changed_files.len() <= 20 {
-            lines.push("\n**变更文件:**".to_string());
-            for f in &sync_result.changed_files {
-                lines.push(format!("- {}", f));
+            if !sync_result.changed_files.is_empty() && sync_result.changed_files.len() <= 20 {
+                lines.push("\n**变更文件:**".to_string());
+                for f in &sync_result.changed_files {
+                    lines.push(format!("- {}", f));
+                }
+            } else if sync_result.changed_files.len() > 20 {
+                lines.push(format!("\n**变更文件 (前 20 / {}):**", sync_result.changed_files.len()));
+                for f in sync_result.changed_files.iter().take(20) {
+                    lines.push(format!("- {}", f));
+                }
             }
-        } else if sync_result.changed_files.len() > 20 {
-            lines.push(format!("\n**变更文件 (前 20 / {}):**", sync_result.changed_files.len()));
-            for f in sync_result.changed_files.iter().take(20) {
-                lines.push(format!("- {}", f));
-            }
-        }
 
-        Ok(lines.join("\n"))
-    })
+            Ok(lines.join("\n"))
+        }),
+    )
     .await
-    .map_err(|e| ToolError::ExecutionFailed {
-        tool: "codegraph_sync".to_string(),
-        message: format!("同步任务失败: {}", e),
-    })?;
+    {
+        Ok(Ok(inner)) => inner,
+        Ok(Err(e)) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "codegraph_sync".to_string(),
+                message: format!("同步任务失败: {}", e),
+            });
+        }
+        Err(_) => {
+            return Ok(ToolExecutionResult::failure(
+                "codegraph_sync",
+                "代码图谱同步超时（10分钟），请尝试缩小项目范围",
+            ));
+        }
+    };
 
     match result {
         Ok(output) => Ok(ToolExecutionResult::success("codegraph_sync", output)),
