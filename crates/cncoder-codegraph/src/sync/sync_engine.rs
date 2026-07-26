@@ -518,7 +518,14 @@ impl SyncEngine {
 
         // 解析未解析引用 → 创建边
         let mut resolver = ReferenceResolver::new(queries);
-        let _ = resolver.resolve_all()?;
+        // R11-DEEP-009: 不再 `let _ =` 丢弃 resolve_all 的统计信息。
+        // 错误仍通过 `?` 传播，统计信息记录到 debug 日志，便于排查索引完整性
+        // （与 sync() 增量同步路径 R10-F7 保持一致）。
+        let resolver_stats = resolver.resolve_all()?;
+        tracing::debug!(
+            "index_file: 文件 {} resolver 创建了 {} 条边",
+            rel_path, resolver_stats.edges_created
+        );
 
         Ok(node_count)
     }

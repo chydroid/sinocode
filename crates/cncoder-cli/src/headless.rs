@@ -527,7 +527,7 @@ fn create_headless_executor(
         plan_mode: Arc::new(RwLock::new(plan_mode)),
         skip_approval,
         permission_mode: Arc::new(RwLock::new("recommended".to_string())),
-        timeout_ms: 60_000,
+        timeout_ms: 30_000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
         os_sandbox_config: None,
@@ -537,7 +537,12 @@ fn create_headless_executor(
         output_callback: Arc::new(RwLock::new(None)),
         allowed_commands: None,
         tool_timeouts: Default::default(),
-        permission_rules: Default::default(),
+        // R11-DEEP-001: 修复 headless 模式跳过权限规则加载的安全漏洞。
+        // 原实现 `Default::default()` 导致用户在 ~/.cncoder/permissions.json
+        // 和 .cncoder/settings.json 中配置的 allow/deny/ask 规则全部失效，
+        // headless 模式下安全策略被静默绕过。现与 main.rs / provider_factory.rs
+        // 保持一致，调用 load_permission_rules_with_settings 加载完整规则。
+        permission_rules: crate::load_permission_rules_with_settings(std::path::Path::new(working_dir)),
         protected_files: Default::default(),
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),

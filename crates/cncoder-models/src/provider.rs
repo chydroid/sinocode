@@ -2439,7 +2439,18 @@ impl WenxinProvider {
             let status = resp.status();
             // R12-F15: 该请求 URL query 中携带 client_secret，错误响应体可能回显敏感信息，
             // 不应直接拼入错误消息。仅在 debug 日志中记录，错误消息只含 status code。
-            let error_text = resp.text().await.unwrap_or_default();
+            // R11-DEEP-008: 不再 unwrap_or_default 吞噬 body 读取失败。
+            // 读取失败时记录 warn 便于诊断（如网络中断、响应体过大等）。
+            let error_text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(
+                        "文心 access_token 请求失败且响应体读取失败 ({}): {}",
+                        status, e
+                    );
+                    String::new()
+                }
+            };
             tracing::debug!(
                 "文心 access_token 请求失败 ({}): {}",
                 status, error_text
@@ -2551,13 +2562,17 @@ impl ModelProvider for WenxinProvider {
             let status = response.status();
             // R12-F15: 限制错误响应体大小，防止 OOM 并避免敏感信息泄露
             const MAX_ERROR_BODY_LEN: usize = 2048;
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(MAX_ERROR_BODY_LEN)
-                .collect::<String>();
+            // R11-DEEP-008: 不再 unwrap_or_default 吞噬 body 读取失败。
+            let error_text = match response.text().await {
+                Ok(t) => t.chars().take(MAX_ERROR_BODY_LEN).collect::<String>(),
+                Err(e) => {
+                    tracing::warn!(
+                        "文心一言 API 返回错误 (HTTP {}) 且响应体读取失败: {}",
+                        status, e
+                    );
+                    String::new()
+                }
+            };
             return Err(ModelError::ApiError(format!(
                 "文心一言 API 返回错误 ({}): {}",
                 status, error_text
@@ -2642,13 +2657,17 @@ impl ModelProvider for WenxinProvider {
         if !response.status().is_success() {
             let status = response.status();
             const MAX_ERROR_BODY_LEN: usize = 2048;
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(MAX_ERROR_BODY_LEN)
-                .collect::<String>();
+            // R11-DEEP-008: 不再 unwrap_or_default 吞噬 body 读取失败。
+            let error_text = match response.text().await {
+                Ok(t) => t.chars().take(MAX_ERROR_BODY_LEN).collect::<String>(),
+                Err(e) => {
+                    tracing::warn!(
+                        "文心一言流式 API 返回错误 (HTTP {}) 且响应体读取失败: {}",
+                        status, e
+                    );
+                    String::new()
+                }
+            };
             return Err(ModelError::ApiError(format!(
                 "文心一言流式 API 返回错误 ({}): {}",
                 status, error_text

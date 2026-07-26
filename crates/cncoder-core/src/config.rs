@@ -845,6 +845,20 @@ port = 9876
             router.set_default_provider(&self.general.default_provider);
         }
 
+        // R11-DEEP-002: 修复 GeneralConfig.fallback_models 未透传到 RouterConfig。
+        // 原实现 ModelRouter::new() 使用 RouterConfig::default()（fallback_models 为空），
+        // 用户在 settings.toml [general] 下配置 fallback_models 会被静默忽略，
+        // 主模型失败后不会触发回退。router.rs 内置的 route_with_fallback 逻辑
+        // 因配置未透传而永远不触发。现显式调用 set_fallback_models 注入配置。
+        if !self.general.fallback_models.is_empty() {
+            router.set_fallback_models(self.general.fallback_models.clone());
+            info!(
+                "已配置模型回退链（{} 个）: {}",
+                self.general.fallback_models.len(),
+                self.general.fallback_models.join(", ")
+            );
+        }
+
         Ok(router)
     }
 }

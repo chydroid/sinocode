@@ -528,7 +528,15 @@ impl SessionStore {
                                         bak_path
                                     );
                                     // best-effort：用备份覆盖损坏的主文件
-                                    let _ = tokio::fs::copy(&bak_path, &path).await;
+                                    // R11-DEEP-006: 不再静默丢弃 copy 错误。覆盖失败时
+                                    // 主文件仍为损坏状态，下次加载还会触发 .bak 恢复流程，
+                                    // 记录 warn 日志便于运维发现并手动介入。
+                                    if let Err(copy_err) = tokio::fs::copy(&bak_path, &path).await {
+                                        warn!(
+                                            "从 .bak 恢复会话时覆盖主文件失败 {:?}: {}（主文件仍损坏，已返回备份数据）",
+                                            path, copy_err
+                                        );
+                                    }
                                     return Ok(bak_data);
                                 }
                                 Err(bak_parse_err) => {

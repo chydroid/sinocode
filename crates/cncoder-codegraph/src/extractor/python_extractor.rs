@@ -211,8 +211,12 @@ fn clean_docstring_body(inner: &str) -> String {
 
     let mut result = vec![first.to_string()];
     for line in lines.iter().skip(1) {
-        if line.len() >= common_indent {
-            result.push(line[common_indent..].to_string());
+        // R11-DEEP-012: 使用 get() 而非直接索引，避免 common_indent 落在
+        // 多字节 UTF-8 字符中间导致 panic。虽然 Python 源码缩进通常为 ASCII
+        // 空格/Tab，但 docstring 内容可能包含 Unicode 空白（如 U+00A0），
+        // 此时 common_indent（字节长度）可能不在字符边界上。
+        if let Some(rest) = line.get(common_indent..) {
+            result.push(rest.to_string());
         } else {
             result.push(String::new());
         }

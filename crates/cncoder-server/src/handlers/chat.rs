@@ -151,11 +151,18 @@ pub async fn chat(
                 true
             });
             if !should_proceed {
-                let _ = tx
+                // R11-DEEP-004: 不再吞噬 send 错误。
+                if let Err(e) = tx
                     .send(SseEvent::Error {
                         message: "插件 Hook 拒绝了此次对话".to_string(),
                     })
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        "SSE Error 事件发送失败 (session={}, hook 拒绝): {}",
+                        session_id_clone, e
+                    );
+                }
                 return;
             }
 
@@ -176,11 +183,18 @@ pub async fn chat(
                     break;
                 }
                 if iterations >= max_iterations {
-                    let _ = tx
+                    // R11-DEEP-004: 不再吞噬 send 错误。
+                    if let Err(e) = tx
                         .send(SseEvent::Error {
                             message: format!("工具调用循环超过最大迭代次数 ({})", max_iterations),
                         })
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(
+                            "SSE Error 事件发送失败 (session={}, max_iter): {}",
+                            session_id_clone, e
+                        );
+                    }
                     repair_orphan_tool_calls(&mut messages);
                     break;
                 }
@@ -197,11 +211,18 @@ pub async fn chat(
                 let response = match provider.chat(chat_request).await {
                     Ok(resp) => resp,
                     Err(e) => {
-                        let _ = tx
+                        // R11-DEEP-004: 不再吞噬 send 错误。
+                        if let Err(send_err) = tx
                             .send(SseEvent::Error {
                                 message: ApiError::chat_failed(e.to_string()).message,
                             })
-                            .await;
+                            .await
+                        {
+                            tracing::warn!(
+                                "SSE Error 事件发送失败 (session={}, chat_failed): {}",
+                                session_id_clone, send_err
+                            );
+                        }
                         break;
                     }
                 };
@@ -210,11 +231,18 @@ pub async fn chat(
                 let choice = match response.choices.into_iter().next() {
                     Some(c) => c,
                     None => {
-                        let _ = tx
+                        // R11-DEEP-004: 不再吞噬 send 错误。
+                        if let Err(e) = tx
                             .send(SseEvent::Error {
                                 message: "模型返回空响应".to_string(),
                             })
-                            .await;
+                            .await
+                        {
+                            tracing::warn!(
+                                "SSE Error 事件发送失败 (session={}, empty_resp): {}",
+                                session_id_clone, e
+                            );
+                        }
                         break;
                     }
                 };
@@ -230,24 +258,39 @@ pub async fn chat(
                     // 没有工具调用，结束循环
                     final_content = content;
                     // 发送 Token 事件（完整内容）
-                    let _ = tx
+                    // R11-DEEP-004: 不再吞噬 send 错误。channel 满(背压)或 receiver 关闭
+                    // (客户端断开)时记录 warn 日志，便于排障"客户端看到不完整回答"。
+                    if let Err(e) = tx
                         .send(SseEvent::Token {
                             content: final_content.clone(),
                         })
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(
+                            "SSE Token 事件发送失败 (session={}): {}",
+                            session_id_clone, e
+                        );
+                    }
                     break;
                 }
 
                 // 执行工具调用
                 for tc in &tool_calls {
                     // 发送 ToolCall 事件
-                    let _ = tx
+                    // R11-DEEP-004: 不再吞噬 send 错误。
+                    if let Err(e) = tx
                         .send(SseEvent::ToolCall {
                             call_id: tc.id.clone(),
                             tool_name: tc.function.name.clone(),
                             arguments: tc.function.arguments.clone(),
                         })
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(
+                            "SSE ToolCall 事件发送失败 (session={}, tool={}): {}",
+                            session_id_clone, tc.function.name, e
+                        );
+                    }
 
                     // 先解析工具参数（sandbox 检查需要提取实际命令）
                     let args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
@@ -314,14 +357,21 @@ pub async fn chat(
                     };
 
                     // 发送 ToolResult 事件
-                    let _ = tx
+                    // R11-DEEP-004: 不再吞噬 send 错误。
+                    if let Err(e) = tx
                         .send(SseEvent::ToolResult {
                             call_id: tc.id.clone(),
                             tool_name: tc.function.name.clone(),
                             success,
                             content: result_str.clone(),
                         })
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(
+                            "SSE ToolResult 事件发送失败 (session={}, tool={}): {}",
+                            session_id_clone, tc.function.name, e
+                        );
+                    }
 
                     // 添加工具结果到消息
                     messages.push(cncoder_models::types::ChatMessage::tool_result(
@@ -333,11 +383,18 @@ pub async fn chat(
             }
 
             // 发送完成事件
-            let _ = tx
+            // R11-DEEP-004: 不再吞噬 send 错误。
+            if let Err(e) = tx
                 .send(SseEvent::Done {
                     output: final_content.clone(),
                 })
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    "SSE Done 事件发送失败 (session={}): {}",
+                    session_id_clone, e
+                );
+            }
 
             // 保存完整对话历史（包含工具调用循环中的助手消息、工具结果等）
             // 使用 per-session 互斥锁串行化保存，防止并发 load-save 覆盖
@@ -364,11 +421,18 @@ pub async fn chat(
             )
             .await;
 
-            let _ = tx
+            // R11-DEEP-004: 不再吞噬 send 错误。
+            if let Err(e) = tx
                 .send(SseEvent::Error {
                     message: ApiError::no_provider().message,
                 })
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    "SSE Error 事件发送失败 (session={}, no_provider): {}",
+                    session_id_clone, e
+                );
+            }
         }
 
         }).catch_unwind().await;
@@ -378,11 +442,19 @@ pub async fn chat(
                 "推理任务 panic (session: {})",
                 session_id_panic
             );
-            let _ = tx_panic
+            // R11-DEEP-004: 不再吞噬 panic 通知 send 错误。客户端在等 SSE 事件时
+            // 会看到流结束但不知道是异常终止。此处至少记录 warn 便于排障。
+            if let Err(e) = tx_panic
                 .send(SseEvent::Error {
                     message: "推理任务发生内部错误".to_string(),
                 })
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    "SSE panic 通知发送失败 (session={}): {}",
+                    session_id_panic, e
+                );
+            }
         }
 
         // 任务完成后注销句柄和 SSE sender，允许该会话发起新推理
@@ -404,7 +476,16 @@ pub async fn chat(
     // 返回 true。此处的修复仅为添加注释说明，无需代码变更。
     let receiver_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let stream = tokio_stream::StreamExt::map(receiver_stream, move |event| {
-        let data = serde_json::to_string(&event).unwrap_or_default();
+        // R11-DEEP-004: 修复错误吞噬。原 `unwrap_or_default()` 在序列化失败时
+        // 返回空字符串，客户端收到空 data 字段的 SSE 事件，既无错误提示也无重试，
+        // 后端完全无日志。改为显式记录失败原因，至少返回一个错误占位 JSON。
+        let data = match serde_json::to_string(&event) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!("SSE 事件序列化失败: {}, event={:?}", e, event);
+                "{\"error\":\"internal_serialization_failed\"}".to_string()
+            }
+        };
         let event_type = match &event {
             SseEvent::Token { .. } => "token",
             SseEvent::ToolCall { .. } => "tool_call",

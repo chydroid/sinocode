@@ -7085,7 +7085,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let json_str = Self::extract_balanced_json(json_slice)?;
 
         // 验证 JSON 可解析
-        serde_json::from_str::<serde_json::Value>(json_str).ok()?;
+        // R11-DEEP-003: 修复错误吞噬。原 `.ok()?` 把 JSON 解析失败静默转为 None，
+        // 导致模型请求的工具调用被完全丢弃且无日志。Agent 误以为模型未发起工具调用，
+        // 用户看到"模型说要用某工具但实际没调用"且日志查不到原因。
+        if let Err(e) = serde_json::from_str::<serde_json::Value>(json_str) {
+            warn!(
+                "工具调用 JSON 恢复失败（balanced_json 路径）: {}, raw={:?}",
+                e,
+                json_str.chars().take(200).collect::<String>()
+            );
+            return None;
+        }
 
         // 构建清理后的文本（移除工具调用部分）
         let cleaned = format!("{}{}", &text[..pos], &after_marker[json_start + json_str.len()..]);
@@ -7115,7 +7125,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         let json_str = text[start_pos + start_marker.len()..end_pos].trim();
-        let parsed: serde_json::Value = serde_json::from_str(json_str).ok()?;
+        // R11-DEEP-003: 修复错误吞噬。同 balanced_json 路径，原 `.ok()?` 静默丢弃解析失败。
+        let parsed: serde_json::Value = match serde_json::from_str(json_str) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(
+                    "工具调用 JSON 恢复失败（XML marker 路径 {}..{}）: {}, raw={:?}",
+                    start_marker, end_marker, e,
+                    json_str.chars().take(200).collect::<String>()
+                );
+                return None;
+            }
+        };
 
         let name = parsed.get("name")?.as_str()?.to_string();
         let arguments = parsed

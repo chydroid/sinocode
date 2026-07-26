@@ -19,6 +19,11 @@ use notify::{Watcher, RecursiveMode, EventKind, Event, RecommendedWatcher, Confi
 
 use crate::sync::scanner::is_source_file;
 
+/// R11-DEEP-010: pending 集合大小硬上限，防止 take_pending() 长期不被调用时
+/// HashSet 无限增长导致内存膨胀。达到上限后丢弃新事件并记录 warn（首次触发）。
+/// 10_000 个相对路径约占几 MB，对监控场景足够宽裕。
+const MAX_PENDING_FILES: usize = 10_000;
+
 /// 监听选项
 #[derive(Debug, Clone)]
 pub struct WatchOptions {
@@ -93,7 +98,18 @@ impl FileWatcher {
                         let rel_str = rel.to_string_lossy().replace('\\', "/");
                         if is_source_file(&rel_str) && !is_always_ignored(&rel_str) {
                             if let Ok(mut p) = pending.lock() {
-                                p.insert(rel_str);
+                                // R11-DEEP-010: 无界集合保护。达到上限后丢弃新事件，
+                                // 记录 warn 提示调用方未及时调用 take_pending()。
+                                // 已存在的路径 insert 会返回 false 不增加大小，所以
+                                // 重复事件不会触发丢弃逻辑。
+                                if p.len() >= MAX_PENDING_FILES && !p.contains(&rel_str) {
+                                    tracing::warn!(
+                                        "FileWatcher pending 集合已达上限 {}，丢弃新事件: {}（请检查 take_pending() 调用频率）",
+                                        MAX_PENDING_FILES, rel_str
+                                    );
+                                } else {
+                                    p.insert(rel_str);
+                                }
                             }
                         }
                     }
@@ -179,7 +195,10 @@ impl FileWatcher {
     pub fn ingest_event(&self, rel_path: &str) {
         if is_source_file(rel_path) && !is_always_ignored(rel_path) {
             if let Ok(mut p) = self.pending.lock() {
-                p.insert(rel_path.to_string());
+                // R11-DEEP-010: 与 notify 回调保持一致的容量保护
+                if p.len() < MAX_PENDING_FILES || p.contains(rel_path) {
+                    p.insert(rel_path.to_string());
+                }
             }
         }
     }

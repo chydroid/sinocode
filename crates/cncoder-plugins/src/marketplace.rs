@@ -466,9 +466,13 @@ impl Default for MarketplaceClient {
 impl MarketplaceClient {
     /// 创建市场客户端
     pub fn new() -> Self {
+        // R11-DEEP-013: 之前 user_agent 硬编码 "cncoder-marketplace/0.1.10"，
+        // 版本号不会随发布更新，导致服务端无法识别实际客户端版本用于兼容性判断。
+        // 改为使用 CARGO_PKG_VERSION 宏，编译时自动注入当前 crate 版本。
+        let user_agent = format!("cncoder-marketplace/{}", env!("CARGO_PKG_VERSION"));
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
-            .user_agent("cncoder-marketplace/0.1.10")
+            .user_agent(user_agent)
             .build()
             .unwrap_or_else(|e| {
                 tracing::warn!("HTTP 客户端构建失败（{}），回退到仅保留超时的默认客户端", e);

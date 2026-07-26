@@ -18,7 +18,7 @@ use cncoder_tools::executor::ToolExecutor;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 // =============================================================================
@@ -668,10 +668,22 @@ impl Session {
             snapshots: data.snapshots,
             snapshot_index,
             rewind_undo_snapshot: None,
-            parent_session_id: data.parent_session_id
+            parent_session_id: data
+                .parent_session_id
                 .as_deref()
-                .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                .map(SessionId),
+                .and_then(|s| match uuid::Uuid::parse_str(s) {
+                    Ok(u) => Some(SessionId(u)),
+                    // R11-DEEP-007: 不再静默丢弃解析错误。parent_session_id 损坏会
+                    // 导致分支链断裂（无法追溯源会话），记录 warn 便于排查
+                    // 持久化数据损坏问题。返回 None 仍允许会话正常加载。
+                    Err(e) => {
+                        warn!(
+                            "parent_session_id 解析失败，已忽略分支关系: {} (raw={:?})",
+                            e, s
+                        );
+                        None
+                    }
+                }),
         }
     }
 

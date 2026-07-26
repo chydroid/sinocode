@@ -6,7 +6,53 @@
 // =============================================================================
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// R11-DEEP-011: git 命令执行超时上限。R10-F13 已通过 stdin=null 阻止凭据提示阻塞，
+/// 但 git 在大仓库、网络文件系统或锁竞争场景下仍可能长时间卡住。60 秒足够完成
+/// worktree 创建/删除（基于本地 HEAD，不涉及网络 fetch），超时则视为环境异常。
+const GIT_COMMAND_TIMEOUT_SECS: u64 = 60;
+
+/// 执行命令并应用超时（同步实现）
+///
+/// 使用 spawn + try_wait 轮询模式，超时后 kill 子进程。
+/// 返回 (exit_status, stdout, stderr)，与 Command::output 行为一致。
+fn run_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动子进程失败: {}", e))?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child
+            .try_wait()
+            .map_err(|e| format!("等待子进程失败: {}", e))?
+        {
+            Some(_status) => {
+                // 进程已退出，使用 wait_with_output 捕获 stdout/stderr
+                // try_wait 已确认退出，wait_with_output 会立即返回
+                return child
+                    .wait_with_output()
+                    .map_err(|e| format!("收集子进程输出失败: {}", e));
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "命令执行超时（{}秒），已终止子进程",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
 
 /// Worktree 管理器 - 在隔离的 git worktree 中执行任务
 ///
@@ -58,21 +104,41 @@ impl WorktreeManager {
 
         // 尝试 git worktree add
         // R10-F13: 设置 stdin 为 null，防止 git 在凭据提示时等待输入导致永久阻塞
-        let git_result = std::process::Command::new("git")
+        // R11-DEEP-011: 添加 60 秒超时，防止大仓库/网络文件系统/锁竞争导致永久阻塞
+        let mut git_cmd = std::process::Command::new("git");
+        git_cmd
             .args(["worktree", "add", "--detach"])
             .arg(&worktree_path)
             .arg("HEAD")
             .current_dir(&self.project_root)
-            .stdin(std::process::Stdio::null())
-            .output();
+            .stdin(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            git_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let git_result = run_with_timeout(
+            &mut git_cmd,
+            Duration::from_secs(GIT_COMMAND_TIMEOUT_SECS),
+        );
 
         match git_result {
             Ok(output) if output.status.success() => {
                 tracing::info!("Git worktree 创建成功: {}", worktree_path.display());
             }
-            _ => {
-                // 如果不是 git 仓库或 git worktree 失败，使用简单拷贝
-                tracing::warn!("无法创建 git worktree，使用文件链接模式");
+            Ok(output) => {
+                // git 命令执行完成但返回非零状态码
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                tracing::warn!(
+                    "无法创建 git worktree（status={}），使用文件链接模式。stderr: {}",
+                    output.status,
+                    stderr.trim()
+                );
+                copy_project_files(&self.project_root, &worktree_path)?;
+            }
+            Err(e) => {
+                // 启动失败或超时
+                tracing::warn!("无法创建 git worktree: {}，使用文件链接模式", e);
                 copy_project_files(&self.project_root, &worktree_path)?;
             }
         }
@@ -106,9 +172,32 @@ impl WorktreeManager {
                 use std::os::windows::process::CommandExt;
                 git_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
             }
-            let _ = git_cmd.output();
+            // R11-DEEP-011: 不再 `let _ =` 静默丢弃 git 输出，且添加 60 秒超时。
+            // 超时或失败不影响后续的物理删除（兜底），仅记录日志便于排障。
+            match run_with_timeout(
+                &mut git_cmd,
+                Duration::from_secs(GIT_COMMAND_TIMEOUT_SECS),
+            ) {
+                Ok(output) if output.status.success() => {
+                    tracing::debug!("git worktree remove 成功: {}", worktree.path.display());
+                }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    tracing::warn!(
+                        "git worktree remove 返回非零状态: {}，stderr: {}（将继续物理删除）",
+                        output.status,
+                        stderr.trim()
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "git worktree remove 执行失败: {}（将继续物理删除）",
+                        e
+                    );
+                }
+            }
 
-            // 删除目录
+            // 删除目录（兜底，无论 git 命令是否成功）
             if worktree.path.exists() {
                 std::fs::remove_dir_all(&worktree.path)
                     .map_err(|e| format!("清理 worktree 失败: {}", e))?;

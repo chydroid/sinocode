@@ -116,7 +116,15 @@ impl ConfigWatcher {
                     });
                     if involves_config {
                         // 通知异步任务去重载
-                        let _ = event_tx.send(());
+                        // R11-DEEP-005: 不再静默丢弃 send 错误。send 失败唯一原因是
+                        // event_rx 已 drop（reload 任务退出，通常发生在 ConfigWatcher 被
+                        // drop 时）。这种情况下记录 debug 日志便于排障，不报错。
+                        if let Err(e) = event_tx.send(()) {
+                            tracing::debug!(
+                                "配置监听事件转发失败（reload 任务已退出？）: {}",
+                                e
+                            );
+                        }
                     }
                 }
             },

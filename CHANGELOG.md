@@ -4,6 +4,73 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.110] - 2026-07-26
+
+### 第11轮深度检查：安全漏洞与错误吞噬整治（R11-DEEP-001 ~ R11-DEEP-013 共 13 项）
+
+延续第 10 轮整治方向，本轮重点修复安全漏洞（权限绕过）、配置未接线（模型回退链）、错误吞噬（JSON 解析、SSE 事件、配置热重载、API 响应体、会话恢复）、边界安全（git 命令超时、无界集合、UTF-8 字符边界）、硬编码版本号等问题。
+
+#### 修复 R11-DEEP-001: headless 模式权限规则完全绕过 [Critical]
+
+- **headless.rs**：`permission_rules: Default::default()` 导致 headless 模式下用户配置的 allow/deny/ask 权限规则完全不加载，所有文件操作和命令执行绕过用户配置的安全策略。改为调用 `crate::load_permission_rules_with_settings`，与 main.rs 保持一致加载逻辑。同步统一 `timeout_ms` 为 30_000，与 main.rs 一致。
+- **main.rs**：将 `load_permission_rules` 和 `load_permission_rules_with_settings` 改为 `pub(crate)` 可见性，允许 headless.rs 调用。
+
+#### 修复 R11-DEEP-002: 模型回退链配置未透传 [High]
+
+- **config.rs `create_router`**：`GeneralConfig.fallback_models` 未传递给 `ModelRouter`，导致用户配置的模型回退链完全不生效。主模型失败后直接报错而非尝试回退链中的下一个模型。新增 `router.set_fallback_models(self.general.fallback_models.clone())` 调用并记录 info 日志。
+
+#### 修复 R11-DEEP-003: 工具调用 JSON 解析失败静默丢弃 [High]
+
+- **agent.rs**：两处 `serde_json::from_str(...).ok()?` 将 JSON 解析错误静默转为 None，无任何日志。改为 match 语句，记录 warn 日志包含错误详情和原始 JSON 片段（前 200 字符），便于排查模型输出格式问题。
+
+#### 修复 R11-DEEP-004: SSE 事件序列化与发送错误吞噬 [High]
+
+- **chat.rs**：系统性修复 SSE 事件处理中的错误吞噬：
+  - `serde_json::to_string(&event).unwrap_or_default()` 在序列化失败时返回空字符串，客户端收到无法解析的 SSE 事件。改为 match 语句，错误时记录 error 日志并返回 `{"error":"internal_serialization_failed"}` 结构化错误。
+  - 多处 `let _ = tx.send(...)` 忽略 channel 发送错误（背压满或 receiver 关闭）。全部改为显式错误处理，记录 warn 日志包含 session_id 和事件类型。覆盖 Token/ToolCall/ToolResult/Done/Error 等所有事件类型。
+
+#### 修复 R11-DEEP-005: 配置热重载事件转发错误吞噬 [Medium]
+
+- **config_watcher.rs**：notify 回调中 `let _ = event_tx.send(())` 静默丢弃 send 错误。send 失败唯一原因是 reload 任务已退出（ConfigWatcher 被 drop），添加 debug 日志便于排障。
+
+#### 修复 R11-DEEP-006: 会话 .bak 恢复覆盖主文件错误吞噬 [Medium]
+
+- **session_store.rs**：从 .bak 备份恢复会话时 `let _ = tokio::fs::copy(&bak_path, &path).await` 静默丢弃 copy 错误。覆盖失败时主文件仍为损坏状态，下次加载还会触发恢复流程。改为 warn 日志记录，便于运维发现并手动介入。
+
+#### 修复 R11-DEEP-007: parent_session_id 解析错误静默丢弃 [Medium]
+
+- **session.rs**：`uuid::Uuid::parse_str(s).ok()` 静默丢弃格式错误的 parent_session_id，导致分支链断裂且无任何日志。改为 match 语句记录 warn 日志，返回 None 仍允许会话正常加载。
+
+#### 修复 R11-DEEP-008: 文心一言 API 错误响应体读取失败吞噬 [Medium]
+
+- **provider.rs**：三处 `resp.text().await.unwrap_or_default()` 在响应体读取失败时（网络中断、响应体过大等）返回空字符串，丢失诊断信息。改为 match 语句，读取失败时记录 warn 日志包含 HTTP 状态码和读取错误，仍返回空字符串作为错误消息体（不阻塞错误流程）。
+
+#### 修复 R11-DEEP-009: 代码图增量索引 resolver 统计信息丢弃 [Low]
+
+- **sync_engine.rs `index_file`**：`let _ = resolver.resolve_all()?` 丢弃了 resolver 创建的边数统计。错误仍通过 `?` 传播，但统计信息被丢弃。改为记录 debug 日志，与 sync() 增量同步路径（R10-F7）保持一致。
+
+#### 修复 R11-DEEP-010: FileWatcher pending 集合无界增长 [Medium]
+
+- **watcher.rs**：`pending: Arc<Mutex<HashSet<String>>>` 无大小限制，take_pending() 长期不被调用时 HashSet 无限增长导致内存膨胀。新增 `MAX_PENDING_FILES = 10_000` 硬上限，达到上限后丢弃新事件并记录 warn。同步更新 `ingest_event` 方法保持一致。
+
+#### 修复 R11-DEEP-011: git worktree 命令无超时 [Medium]
+
+- **worktree.rs**：`git worktree add` 和 `git worktree remove --force` 命令无超时，在大仓库、网络文件系统或锁竞争场景下可能永久阻塞。R10-F13 已通过 stdin=null 阻止凭据提示阻塞，但未覆盖其他卡住场景。新增 `run_with_timeout` 辅助函数（spawn + try_wait 轮询，超时 kill），设置 60 秒超时。同时将 cleanup 中 `let _ = git_cmd.output()` 改为显式错误处理并记录日志。
+
+#### 修复 R11-DEEP-012: Python docstring 字节索引字符边界风险 [Low]
+
+- **python_extractor.rs `clean_docstring_body`**：`line[common_indent..]` 使用字节索引切片，common_indent 落在多字节 UTF-8 字符中间时会 panic。虽然 Python 源码缩进通常为 ASCII 空格/Tab，但 docstring 内容可能包含 Unicode 空白（如 U+00A0）。改用 `line.get(common_indent..)` 安全切片，不在字符边界时返回空字符串。
+
+#### 修复 R11-DEEP-013: marketplace user_agent 版本号硬编码 [Low]
+
+- **marketplace.rs**：`user_agent("cncoder-marketplace/0.1.10")` 版本号硬编码，不随发布更新，导致服务端无法识别实际客户端版本。改用 `env!("CARGO_PKG_VERSION")` 宏，编译时自动注入当前 crate 版本。
+
+### 测试与构建
+
+- 全量测试通过：2419 个测试通过，0 失败（cncoder-cli 部分集成测试因 TRAE Sandbox 限制无法访问 `~/.cncoder/` 目录，非代码问题）
+- 统一更新 13 处版本号（10 个 Cargo.toml、tauri.conf.json、package.json、README.md）
+- 构建 EXE 安装包：`CnCoder_0.1.110_x64-setup.exe`
+
 ## [0.1.109] - 2026-07-26
 
 ### 第10轮深度检查：简陋实现整治与错误吞噬修复（R10-DEEP-001 ~ R10-DEEP-030 共 30 项）

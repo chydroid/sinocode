@@ -2788,7 +2788,7 @@ fn permissions_file_path() -> Option<PathBuf> {
 ///
 /// 文件格式：`{"allow": [...], "deny": [...], "ask": [...]}`
 /// 文件不存在时返回空规则集（全部使用默认行为）。
-fn load_permission_rules() -> PermissionRules {
+pub(crate) fn load_permission_rules() -> PermissionRules {
     let path = match permissions_file_path() {
         Some(p) => p,
         None => return PermissionRules::default(),
@@ -2810,7 +2810,7 @@ fn load_permission_rules() -> PermissionRules {
 ///
 /// settings.json 的 permissions 格式：
 /// `{"permissions": {"allow": [...], "deny": [...], "ask": [...]}}`
-fn load_permission_rules_with_settings(project_dir: &Path) -> PermissionRules {
+pub(crate) fn load_permission_rules_with_settings(project_dir: &Path) -> PermissionRules {
     let mut rules = load_permission_rules();
 
     // 合并 .claude/settings.json 和 .cncoder/settings.json 的 permissions 字段
