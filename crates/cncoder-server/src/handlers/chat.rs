@@ -123,14 +123,20 @@ pub async fn chat(
                 cncoder_plugins::hooks::HookEvent::UserPromptSubmit,
             );
             context.user_input = Some(user_message.clone());
-            let hook_results = hook_manager_arc
-                .read()
-                .await
-                .execute_hooks(
+            // R12-DEEP-009: 限制 hook_manager 读锁作用域，避免读锁跨 execute_hooks().await
+            // 长时间持有（hook 可能执行 30s），阻塞热重载等写操作。
+            // execute_hooks 需要 &self，故锁必须在调用期间持有，但通过花括号
+            // 明确锁释放时机：execute_hooks 返回后立即释放，should_proceed
+            // 检查不再需要读锁（仅依赖已返回的 results 切片）。
+            let hook_results = {
+                let hm = hook_manager_arc.read().await;
+                hm.execute_hooks(
                     cncoder_plugins::hooks::HookEvent::UserPromptSubmit,
                     &context,
                 )
-                .await;
+                .await
+            };
+            // 读锁已释放
             // 内联 should_proceed 逻辑（与 PluginRuntime::should_proceed 保持一致）：
             // 1. 任一 Hook 执行失败（proceed=false）则阻止
             // 2. 任一 Hook 输出包含 "deny" 关键词则阻止

@@ -614,10 +614,22 @@ impl HookManager {
             if hook.async_run && hook.hook_type == HookType::Command {
                 if let Some(ref command_str) = hook.command {
                     let command_str = command_str.clone();
-                    let context_str = serde_json::to_string(&context.to_json()).unwrap_or_default();
+                    let hook_name = hook.name.clone();
+                    // R12-DEEP-004: 不再 unwrap_or_default 吞噬序列化失败。
+                    // context 序列化失败时传空 JSON 对象给 hook，hook 仍能执行，
+                    // 但记录 warn 便于排查 context 序列化问题。
+                    let context_str = match serde_json::to_string(&context.to_json()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!(
+                                "Hook context 序列化失败 (hook={}): {}，传空对象给 hook",
+                                hook_name, e
+                            );
+                            "{}".to_string()
+                        }
+                    };
                     let project_root = self.project_root.clone();
                     let timeout_secs = hook.timeout.unwrap_or(30);
-                    let hook_name = hook.name.clone();
                     // R2.3f: 用 spawn + 单独监控 task 检测 panic
                     // tokio::JoinHandle await 返回 Err(JoinError) 表示 panic
                     let handle: tokio::task::JoinHandle<()> = tokio::spawn(async move {
@@ -748,9 +760,19 @@ impl HookManager {
             for hook in async_hooks {
                 if let Some(ref command_str) = hook.command {
                     let command_str = command_str.clone();
-                    let context_str = serde_json::to_string(&context.to_json()).unwrap_or_default();
-                    let timeout_secs = hook.timeout.unwrap_or(30);
                     let hook_name = hook.name.clone();
+                    // R12-DEEP-004: 同步路径修复，不再 unwrap_or_default 吞噬序列化失败
+                    let context_str = match serde_json::to_string(&context.to_json()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!(
+                                "Hook context 序列化失败 (hook={}): {}，传空对象给 hook",
+                                hook_name, e
+                            );
+                            "{}".to_string()
+                        }
+                    };
+                    let timeout_secs = hook.timeout.unwrap_or(30);
 
                     let temp_manager = HookManager {
                         hooks: Vec::new(),

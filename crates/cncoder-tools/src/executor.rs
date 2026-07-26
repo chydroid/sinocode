@@ -1609,14 +1609,20 @@ impl ToolExecutor {
         };
 
         if let Some(action) = action {
-            let mut stack = self.undo_stack.lock().await;
-            stack.push(action);
-            // M1 修复：undo_stack 大小限制，避免长期运行内存无限增长
-            // 超过上限时淘汰最旧的操作（FIFO 淘汰）
-            const MAX_UNDO_STACK_SIZE: usize = 100;
-            while stack.len() > MAX_UNDO_STACK_SIZE {
-                stack.remove(0);
+            // R12-DEEP-011: 修复嵌套锁。原实现在持有 undo_stack 锁的同时获取
+            // redo_stack 锁，若其他代码以相反顺序获取这两把锁会导致死锁。
+            // 修复：先完成 undo_stack 操作并释放锁，再获取 redo_stack 锁。
+            {
+                let mut stack = self.undo_stack.lock().await;
+                stack.push(action);
+                // M1 修复：undo_stack 大小限制，避免长期运行内存无限增长
+                // 超过上限时淘汰最旧的操作（FIFO 淘汰）
+                const MAX_UNDO_STACK_SIZE: usize = 100;
+                while stack.len() > MAX_UNDO_STACK_SIZE {
+                    stack.remove(0);
+                }
             }
+            // undo_stack 锁已释放
             // C1: 新写操作时清空 redo 栈（标准 undo/redo 行为：新操作后 redo 历史失效）
             self.redo_stack.lock().await.clear();
         }
@@ -2189,7 +2195,11 @@ impl ToolExecutor {
                             content.push_str(&info.stdout);
                         }
                         // 清理已完成后台进程记录
-                        let _ = self.remove_background_process(bg_id).await;
+                        // R13-DEEP-008: 不再静默丢弃清理失败，避免注册表残留导致
+                        // list_background_processes 返回已死进程。
+                        if let Err(e) = self.remove_background_process(bg_id).await {
+                            tracing::warn!("清理后台进程注册条目失败: bg_id={}, err={}", bg_id, e);
+                        }
                         return Ok(ToolExecutionResult::success("run_command", content));
                     }
                 }
@@ -4501,8 +4511,11 @@ async fn execute_multi_file_edit(
             });
         }
         // 记录操作数（便于审计）
+        // R13-DEEP-007: 不再静默丢弃审计记录失败。
         if let (Some(cb), Some(id)) = (tx_callback, tx_id.as_ref()) {
-            let _ = cb.record_operation(id).await;
+            if let Err(e) = cb.record_operation(id).await {
+                tracing::warn!("multi_file_edit 审计记录失败 (tx={}): {}", id, e);
+            }
         }
         let _ = i; // 占位避免 unused 警告
     }
@@ -4511,10 +4524,21 @@ async fn execute_multi_file_edit(
     if let (Some(cb), Some(id)) = (tx_callback, tx_id.as_ref()) {
         if let Err(e) = cb.commit_transaction(id).await {
             // 提交失败：尝试回滚保护
-            let _ = cb.rollback_transaction(id).await;
+            // R13-DEEP-007: 不再静默丢弃回滚失败，将回滚错误合并到返回消息中，
+            // 便于用户感知文件系统可能处于不一致状态。
+            let rollback_status = match cb.rollback_transaction(id).await {
+                Ok(_) => String::new(),
+                Err(rb_err) => {
+                    tracing::error!(
+                        "multi_file_edit 提交失败且回滚也失败 (tx={}): commit_err={}, rollback_err={}",
+                        id, e, rb_err
+                    );
+                    format!("；回滚也失败: {}（文件可能处于不一致状态）", rb_err)
+                }
+            };
             return Err(ToolError::ExecutionFailed {
                 tool: "multi_file_edit".to_string(),
-                message: format!("提交事务失败: {}", e),
+                message: format!("提交事务失败: {}{}", e, rollback_status),
             });
         }
     }

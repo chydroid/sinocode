@@ -537,12 +537,21 @@ impl PermissionManager {
         }
 
         // 用当前内存中的规则替换同项目的规则
-        let current_project = self
+        // R12-DEEP-001: 修复多项目规则重复/清空失败 bug。
+        // 原实现用 `first()` 只取第一个规则的项目路径，导致：
+        // 1. persistent_rules 包含多个项目时，只有第一个项目的旧规则被删除，
+        //    其他项目的旧规则保留后 extend 新规则，造成磁盘上规则重复。
+        // 2. persistent_rules 为空时 current_project="" , retain 保留所有
+        //    project_path != "" 的规则，当前项目的旧规则无法清除。
+        // 修复：收集 persistent_rules 中所有不同的 project_path，删除这些项目
+        // 的旧规则后再 extend。persistent_rules 为空时不删除任何规则（因为没有
+        // 要替换的项目），这与"空内存状态=不修改磁盘"语义一致。
+        let current_projects: std::collections::HashSet<&str> = self
             .persistent_rules
-            .first()
-            .map(|r| r.project_path.clone())
-            .unwrap_or_default();
-        all_rules.retain(|r| r.project_path != current_project);
+            .iter()
+            .map(|r| r.project_path.as_str())
+            .collect();
+        all_rules.retain(|r| !current_projects.contains(r.project_path.as_str()));
         all_rules.extend(self.persistent_rules.iter().cloned());
 
         // 确保目录存在

@@ -1089,7 +1089,18 @@ impl McpHttpClient {
         // 检查 HTTP 状态码，非 2xx 视为错误
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            // R12-DEEP-002: 不再 unwrap_or_default 吞噬 body 读取失败。
+            // 读取失败时记录 warn 便于诊断（如网络中断、连接被重置等）。
+            let body = match response.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(
+                        "MCP 服务器返回 HTTP {} 且响应体读取失败: {}",
+                        status, e
+                    );
+                    String::new()
+                }
+            };
             return Err(ToolError::Internal(format!(
                 "MCP 服务器返回 HTTP 错误: {} - {}",
                 status,

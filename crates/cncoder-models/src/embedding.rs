@@ -65,6 +65,17 @@ impl Default for LocalEmbedder {
 
 impl LocalEmbedder {
     pub fn new(dim: usize) -> Self {
+        // R13-DEEP-002: 防止 dim=0 导致除零 panic（h % self.dim as u64）。
+        // dim=0 无意义（空向量无法表示语义），使用默认维度兜底。
+        let dim = if dim == 0 {
+            tracing::warn!(
+                "LocalEmbedder::new(0) 不合法（会导致除零 panic），回退到默认维度 {}",
+                EMBEDDING_DIM
+            );
+            EMBEDDING_DIM
+        } else {
+            dim
+        };
         Self { dim }
     }
 }

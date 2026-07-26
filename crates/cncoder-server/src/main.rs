@@ -291,15 +291,25 @@ async fn main() -> anyhow::Result<()> {
                         }
 
                         // R13-F16: 5. 重建 plugin_runtime（hooks/skills/commands 改动需热重载生效）
-                        {
-                            let mut pr = app_state_for_reload.plugin_runtime.write().await;
-                            if let Err(e) = pr.reload().await {
+                        // R13-DEEP-011: 在锁外构建新的 PluginRuntime，避免写锁持有跨
+                        // reload().await 阻塞所有 plugin_runtime 读请求（如 chat hook 执行）。
+                        // reload() 内部执行文件系统扫描（load_all）和 settings.json 解析，
+                        // 可能持续数秒。改为锁外 new + 锁内 swap。
+                        let project_root = {
+                            let pr = app_state_for_reload.plugin_runtime.read().await;
+                            pr.project_root().to_path_buf()
+                        };
+                        match PluginRuntime::new(project_root).await {
+                            Ok(new_pr) => {
+                                let mut pr = app_state_for_reload.plugin_runtime.write().await;
+                                *pr = new_pr;
+                                tracing::info!("配置热重载：plugin_runtime 已重建");
+                            }
+                            Err(e) => {
                                 tracing::warn!(
                                     "配置热重载：plugin_runtime 重建失败: {}，保留旧实例",
                                     e
                                 );
-                            } else {
-                                tracing::info!("配置热重载：plugin_runtime 已重建");
                             }
                         }
                     }

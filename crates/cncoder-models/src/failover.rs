@@ -302,7 +302,22 @@ impl ProviderFailoverPrompt {
     /// 便于日志解析和事件流过滤。
     pub fn to_error_message(&self) -> String {
         // 序列化为紧凑 JSON（无空白），并压平为单行
-        let json = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
+        // R13-DEEP-005: 序列化失败时不再返回 "{}"（丢失所有诊断信息），
+        // 回退为 json! 宏构建（Value 永远可序列化），保留关键诊断字段。
+        let json = match serde_json::to_string(self) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("ProviderFailoverPrompt 序列化失败: {}，回退为 json! 宏", e);
+                serde_json::json!({
+                    "from_provider": &self.from_provider,
+                    "to_provider": &self.to_provider,
+                    "reason": &self.reason,
+                    "estimated_input_chars": self.estimated_input_chars,
+                    "estimated_input_tokens": self.estimated_input_tokens,
+                })
+                .to_string()
+            }
+        };
         // 移除可能的换行（虽然 serde_json 默认不输出换行，但 reason 内可能含 \n）
         let single_line = json.replace('\n', " ").replace('\r', " ");
         format!("[provider_failover] {}", single_line)
@@ -313,8 +328,15 @@ impl ProviderFailoverPrompt {
     /// 返回示例：`⚠ provider 切换：openai → anthropy（原因：429 Too Many Requests），将重发约 1200 input tokens`
     pub fn to_user_notice(&self) -> String {
         // 截断过长的 reason，避免提示框溢出
+        // R12-DEEP-006: 修复 UTF-8 字符边界 panic。原 `&self.reason[..120]`
+        // 在 reason 包含多字节字符（如中文）且字节 120 落在字符中间时会 panic。
+        // 使用 is_char_boundary 向前回退到最近的字符边界。
         let reason_preview = if self.reason.len() > 120 {
-            format!("{}...", &self.reason[..120])
+            let mut end = 120;
+            while !self.reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &self.reason[..end])
         } else {
             self.reason.clone()
         };

@@ -95,21 +95,28 @@ pub async fn switch_model(
     drop(router);
 
     // 更新配置中的默认模型
-    let mut config = state.config.write().await;
+    // R13-DEEP-009: 将 save 移到锁外执行，避免写锁持有期间执行同步文件 I/O
+    // 阻塞所有读请求。同时分离 config 和 router 锁获取，避免嵌套锁。
+    // 参照 update_config 的修复模式（R7.3k）。
+    let config_to_save = {
+        let mut config = state.config.write().await;
+        if let Some(provider) = &req.provider {
+            config.general.default_provider = provider.clone();
+        }
+        config.general.default_model = req.model.clone();
+        config.clone()
+    }; // config 写锁释放
 
-    if let Some(provider) = &req.provider {
-        config.general.default_provider = provider.clone();
-    }
-    config.general.default_model = req.model.clone();
-
-    // 保存配置
-    config
+    // 锁外执行 save（同步 IO，不阻塞读请求）
+    config_to_save
         .save()
         .map_err(|e| ApiError::model_switch_failed(e.to_string()))?;
 
-    // 如果指定了提供商，也更新路由器的用户覆盖
-    let mut router = state.router.write().await;
-    router.set_user_override(Some(req.model.clone()));
+    // 独立获取 router 写锁（不与 config 锁嵌套，避免死锁风险）
+    {
+        let mut router = state.router.write().await;
+        router.set_user_override(Some(req.model.clone()));
+    }
 
     tracing::info!("模型已切换: {:?}", req.model);
 

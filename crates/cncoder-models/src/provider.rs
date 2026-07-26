@@ -896,13 +896,17 @@ async fn request_with_retry(
                 // 4xx 客户端错误，不重试
                 // 限制错误响应体大小，防止恶意/异常响应导致 OOM
                 const MAX_ERROR_BODY_LEN: usize = 2048;
-                let body_text = response
-                    .text()
-                    .await
-                    .unwrap_or_default()
-                    .chars()
-                    .take(MAX_ERROR_BODY_LEN)
-                    .collect::<String>();
+                // R12-DEEP-003: 不再 unwrap_or_default 吞噬 body 读取失败。
+                let body_text = match response.text().await {
+                    Ok(t) => t.chars().take(MAX_ERROR_BODY_LEN).collect::<String>(),
+                    Err(e) => {
+                        tracing::warn!(
+                            "API 返回 HTTP {} 且响应体读取失败: {}",
+                            status, e
+                        );
+                        String::new()
+                    }
+                };
                 return Err(ModelError::ApiError(format!(
                     "HTTP {}: {}",
                     status, body_text

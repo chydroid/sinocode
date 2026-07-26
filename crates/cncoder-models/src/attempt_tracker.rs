@@ -276,8 +276,14 @@ pub fn record_failure(
     error_message: &str,
 ) {
     // 截断错误消息到 500 字符
+    // R12-DEEP-007: 修复 UTF-8 字符边界 panic。原 `&error_message[..500]`
+    // 在 error_message 包含多字节字符且字节 500 落在字符中间时会 panic。
     let truncated = if error_message.len() > 500 {
-        &error_message[..500]
+        let mut end = 500;
+        while !error_message.is_char_boundary(end) {
+            end -= 1;
+        }
+        &error_message[..end]
     } else {
         error_message
     };

@@ -111,10 +111,12 @@ pub async fn update_config(
 ///
 /// POST /api/config/init
 pub async fn init_config(
-    State(state): State<AppState>,
+    State(_): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let config = state.config.read().await;
-
+    // R13-DEEP-010: 移除不必要的读锁。
+    // CnCoderConfig::init() 是静态方法，不读取 state.config 内容，
+    // 持有读锁会在同步文件 I/O 期间阻塞所有 config 写请求（如 update_config、
+    // switch_model）和读请求，无任何保护作用。
     match cncoder_core::config::CnCoderConfig::init() {
         Ok(path) => {
             tracing::info!("配置文件已初始化: {:?}", path);
@@ -125,7 +127,6 @@ pub async fn init_config(
         }
         Err(_) => {
             // 配置文件已存在
-            drop(config);
             Err(ApiError::config_already_exists())
         }
     }

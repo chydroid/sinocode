@@ -2532,10 +2532,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 session_id: None,
                 file_path: None,
             };
-            let hm = hook_manager.read().await;
-            let results = hm.execute_hooks(HookEvent::PreToolUse, &context).await;
-            if !hm.should_proceed(&results) {
-                let reason = hm.denial_reason(&results).unwrap_or("Hook 拒绝");
+            // R12-DEEP-008: 限制读锁作用域，避免读锁跨 execute_hooks().await 长时间持有。
+            // should_proceed / denial_reason 是不使用 self 的纯函数式方法，
+            // 仅依赖 results 切片，故在锁释放后直接内联调用。
+            let results = {
+                let hm = hook_manager.read().await;
+                hm.execute_hooks(HookEvent::PreToolUse, &context).await
+            };
+            // 读锁已释放
+            if !results.iter().all(|r| r.proceed) {
+                let reason = results
+                    .iter()
+                    .find(|r| !r.proceed)
+                    .and_then(|r| r.reason.as_deref())
+                    .unwrap_or("Hook 拒绝");
                 warn!("PreToolUse Hook 拒绝工具 '{}': {}", tool_name, reason);
                 return false;
             }
@@ -2919,8 +2929,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 session_id: None,
                 file_path: None,
             };
-            let hm = hook_manager.read().await;
-            hm.execute_hooks(HookEvent::PostToolUse, &context).await;
+            // R12-DEEP-008: 限制读锁作用域，避免读锁跨 execute_hooks().await 长时间持有。
+            {
+                let hm = hook_manager.read().await;
+                hm.execute_hooks(HookEvent::PostToolUse, &context).await;
+            }
         }
     }
 
@@ -2938,8 +2951,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 session_id: None,
                 file_path: None,
             };
-            let hm = hook_manager.read().await;
-            hm.execute_hooks(HookEvent::PostToolUseFailure, &context).await;
+            // R12-DEEP-008: 限制读锁作用域，避免读锁跨 execute_hooks().await 长时间持有。
+            {
+                let hm = hook_manager.read().await;
+                hm.execute_hooks(HookEvent::PostToolUseFailure, &context).await;
+            }
         }
     }
 
@@ -6073,10 +6089,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 session_id: None,
                 file_path: None,
             };
-            let hm = hook_manager.read().await;
-            let results = hm.execute_hooks(HookEvent::UserPromptSubmit, &context).await;
-            if !hm.should_proceed(&results) {
-                rejection_reason = hm.denial_reason(&results).unwrap_or("Hook 拒绝").to_string();
+            // R12-DEEP-008: 限制读锁作用域，避免读锁跨 execute_hooks().await 长时间持有。
+            let results = {
+                let hm = hook_manager.read().await;
+                hm.execute_hooks(HookEvent::UserPromptSubmit, &context).await
+            };
+            // 读锁已释放
+            if !results.iter().all(|r| r.proceed) {
+                rejection_reason = results
+                    .iter()
+                    .find(|r| !r.proceed)
+                    .and_then(|r| r.reason.as_deref())
+                    .unwrap_or("Hook 拒绝")
+                    .to_string();
                 hook_rejected = true;
             }
         }
@@ -10249,8 +10274,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 session_id: None,
                 file_path: None,
             };
-            let hm = hook_manager.read().await;
-            hm.execute_hooks(HookEvent::PreCompact, &context).await;
+            // R12-DEEP-008: 限制读锁作用域，避免读锁跨 execute_hooks().await 长时间持有。
+            {
+                let hm = hook_manager.read().await;
+                hm.execute_hooks(HookEvent::PreCompact, &context).await;
+            }
         }
 
         // 递增连续压缩计数器

@@ -40,7 +40,13 @@ pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<R
 
             let release: serde_json::Value = match resp.json().await {
                 Ok(v) => v,
-                Err(_) => return Ok(None),
+                // R13-DEEP-008: 不再静默丢弃 JSON 解析失败。
+                // GitHub 返回 HTML 错误页或被劫持内容时解析会失败，
+                // 用户可能错过安全更新。记录日志便于诊断。
+                Err(e) => {
+                    tracing::debug!("更新检查: GitHub API 响应 JSON 解析失败: {}", e);
+                    return Ok(None);
+                }
             };
 
             let latest_version = release["tag_name"]

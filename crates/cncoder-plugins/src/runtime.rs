@@ -186,6 +186,11 @@ impl PluginRuntime {
         self.plugin.project_instructions.as_deref()
     }
 
+    /// 获取项目根目录路径
+    pub fn project_root(&self) -> &std::path::Path {
+        &self.project_root
+    }
+
     /// 获取所有规则
     pub fn rules(&self) -> &[RuleFile] {
         &self.plugin.rules
@@ -204,8 +209,17 @@ impl PluginRuntime {
         event: HookEvent,
         context: &HookContext,
     ) -> Vec<HookExecutionResult> {
-        let manager = self.hook_manager.read().await;
-        let results = manager.execute_hooks(event.clone(), context).await;
+        // R12-DEEP-010: 修复嵌套锁和锁跨 await 问题。
+        // 原实现：let manager = self.hook_manager.read().await;
+        //         let results = manager.execute_hooks(...).await;  // 读锁跨 await（30s）
+        //         let mut cache = self.hook_results.write().await; // 读锁仍持有！嵌套锁
+        // 修复：用花括号限制 manager 作用域，execute_hooks 完成后立即释放读锁，
+        // 再获取 hook_results 写锁。避免读锁跨写锁获取导致的潜在死锁和锁竞争。
+        let results = {
+            let manager = self.hook_manager.read().await;
+            manager.execute_hooks(event.clone(), context).await
+        };
+        // 读锁已释放
 
         // 转换为兼容的 HookExecutionResult
         let compat_results: Vec<HookExecutionResult> = results
@@ -220,7 +234,7 @@ impl PluginRuntime {
             })
             .collect();
 
-        // 缓存结果
+        // 缓存结果（读锁已释放，安全获取写锁）
         let mut cache = self.hook_results.write().await;
         for result in &compat_results {
             cache.insert(result.hook_name.clone(), HookResult {

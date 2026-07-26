@@ -3355,11 +3355,20 @@ async fn handle_mcp_slash(args: &str, session: &mut ReplSession) {
                         Ok(v) => v,
                         Err(e) => {
                             // 解析失败不静默重置：备份损坏的文件并警告用户
+                            // R13-DEEP-004: 不再丢弃备份写入错误并误导用户"已备份"。
                             let backup_path = mcp_path.with_extension("json.bak");
-                            let _ = std::fs::write(&backup_path, &content);
-                            println!("[警告] .mcp.json 解析失败: {}", e);
-                            println!("  已将原文件备份至: {}", backup_path.display());
-                            println!("  将以空配置重新开始，原有 MCP 配置已保留在备份文件中");
+                            match std::fs::write(&backup_path, &content) {
+                                Ok(()) => {
+                                    println!("[警告] .mcp.json 解析失败: {}", e);
+                                    println!("  已将原文件备份至: {}", backup_path.display());
+                                    println!("  将以空配置重新开始，原有 MCP 配置已保留在备份文件中");
+                                }
+                                Err(backup_err) => {
+                                    println!("[警告] .mcp.json 解析失败: {}", e);
+                                    println!("  ⚠ 备份失败: {}，原文件内容可能丢失", backup_err);
+                                    println!("  将以空配置重新开始");
+                                }
+                            }
                             serde_json::json!({})
                         }
                     }
@@ -5148,12 +5157,19 @@ async fn main_inner() -> anyhow::Result<()> {
                 cncoder_models::types::MessageContent::Text(t) => Some(t.chars().take(80).collect::<String>()),
                 _ => None,
             });
-        let _ = cncoder_core::save_current_snapshot(vec![
+        // R13-DEEP-008: 不再静默丢弃重启快照保存失败。
+        // 快照保存失败时崩溃后无法恢复会话，需记录警告。
+        // save_current_snapshot 返回 Option<()>，None 表示失败（路径不可用或写入失败）。
+        if cncoder_core::save_current_snapshot(vec![
             cncoder_core::RestartSnapshotSession {
                 session_id: sid,
                 display_name,
             },
-        ]);
+        ])
+        .is_none()
+        {
+            eprintln!("[警告] 重启快照保存失败，崩溃后可能无法恢复会话");
+        }
     }
 
     // ── 单次任务模式 ──
@@ -5343,7 +5359,11 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
                 let last_file = dirs::config_dir()
                     .map(|d| d.join("cncoder").join("last_session"))
                     .unwrap_or_else(|| std::path::PathBuf::from(".cncoder/last_session"));
-                let _ = std::fs::write(&last_file, &session_id);
+                // R13-DEEP-008: 不再静默丢弃 last_session 写入失败。
+                // 写入失败时 --resume last 功能不可用，需告知用户。
+                if let Err(e) = std::fs::write(&last_file, &session_id) {
+                    eprintln!("[警告] 无法保存 last_session: {}，--resume last 功能可能不可用", e);
+                }
             }
             Err(e) => {
                 eprintln!("[警告] 无法初始化会话存储: {}，自动保存跳过", e);

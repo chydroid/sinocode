@@ -301,7 +301,28 @@ pub fn record_spend(source_key: &str, usd: f64) {
     let _lock = acquire_ledger_lock();
 
     // BUG-003 修复：每次都从磁盘重新加载最新账本，避免跨进程覆盖
-    let mut store = load_from_disk().unwrap_or_default();
+    // R13-DEEP-001: 不再 unwrap_or_default 吞噬读取失败。
+    // - 文件不存在（首次运行）→ default() 合法
+    // - 文件存在但读取失败（瞬时 I/O 错误）→ 磁盘上有数据但无法读取，
+    //   此时写入空账本+新消费会覆盖原有数据，造成数据丢失。应中止写入。
+    // - 文件存在但解析失败 → load_from_disk 已将文件重命名为 .bak，
+    //   原文件已不存在，default() 合法
+    let mut store = match load_from_disk() {
+        Some(store) => store,
+        None => {
+            let path = ledger_path();
+            if path.exists() {
+                // 文件存在但读取失败（非 NotFound、非解析失败），
+                // 磁盘上有数据但无法读取，中止写入避免覆盖。
+                warn!(
+                    "ProviderActivity 账本读取失败但文件存在，跳过本次消费记录避免数据丢失: {}",
+                    path.display()
+                );
+                return;
+            }
+            ProviderActivityStore::default()
+        }
+    };
 
     let entry = store
         .entries

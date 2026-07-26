@@ -4,6 +4,69 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.111] - 2026-07-26
+
+### 第12-13轮深度检查：锁竞争优化与数据安全整治（R12-DEEP-008 ~ R13-DEEP-011 共 14 项）
+
+延续第 11 轮整治方向，本轮重点修复锁持有跨 await / 嵌套锁（agent.rs/chat.rs/models.rs/config.rs/main.rs）、数据丢失与 DB 损坏（provider_activity.rs/queries.rs/embedding.rs）、错误吞噬（failover.rs/executor.rs/main.rs/updater.rs）、MCP 配置备份误导用户等问题。
+
+#### 修复 R12-DEEP-008: agent.rs hook_manager 读锁跨 execute_hooks().await（5处） [High]
+
+- **agent.rs**：5 处 `hook_manager.read().await` + `execute_hooks().await` 模式导致读锁在 hook 执行期间（最长 30s）长时间持有，阻塞热重载等写操作。涉及 PreToolUse、PostToolUse、PostToolUseFailure、UserPromptSubmit、PreCompact。通过花括号限制读锁作用域，execute_hooks 完成后立即释放读锁，should_proceed / denial_reason 检查内联（不依赖 self 状态）。
+
+#### 修复 R12-DEEP-009: chat.rs hook_manager 读锁跨 execute_hooks().await [High]
+
+- **chat.rs**：`hook_manager_arc.read().await` 临时对象跨 `execute_hooks().await` 持有读锁。改为花括号明确锁作用域，execute_hooks 返回后释放读锁，should_proceed 检查不再需要读锁。
+
+#### 修复 R13-DEEP-001: provider_activity.rs 消费账本 unwrap_or_default 数据丢失 [Critical]
+
+- **provider_activity.rs**：`record_spend()` 中 `load_from_disk().unwrap_or_default()` 在文件存在但 I/O 读取失败时返回空账本，新消费写入后覆盖磁盘原有所有历史消费记录。改为检查文件是否存在：存在则中止写入避免覆盖，不存在才使用 default（首次运行）。
+
+#### 修复 R13-DEEP-002: embedding.rs dim=0 除零 panic [Critical]
+
+- **embedding.rs**：`LocalEmbedder::new(0)` 不校验 dim，`embed()` 中 `h % self.dim as u64` 在 dim=0 时触发整数除零 panic。构造函数中 dim=0 回退到默认维度 EMBEDDING_DIM 并记录 warn。
+
+#### 修复 R13-DEEP-003: queries.rs 边元数据序列化失败致 DB 损坏 [Critical]
+
+- **queries.rs**：`insert_edge` 和 `insert_edges_batch_inner` 中 `serde_json::to_string(v).unwrap_or_default()` 序列化失败时返回空字符串写入 DB，导致 row_to_edge 读取时 from_str("") 失败返回 None，元数据静默丢失且读写语义不一致。改为传播错误（`?`），调用方可感知并处理。
+
+#### 修复 R13-DEEP-004: main.rs MCP 备份失败误导用户 [High]
+
+- **main.rs**：`.mcp.json` 解析失败时 `let _ = std::fs::write(&backup_path, &content)` 丢弃备份写入错误，下一行 `println!("已将原文件备份至")` 无论备份成功与否都告知用户"已备份"，误导用户。改为检查备份写入结果，失败时输出不同消息。
+
+#### 修复 R13-DEEP-005: failover.rs 错误消息序列化失败丢诊断信息 [High]
+
+- **failover.rs**：`to_error_message()` 中 `serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())` 序列化失败时返回 `"[provider_failover] {}"`，完全丢失 from/to provider、reason 等关键诊断信息。改为 `json!` 宏回退（Value 永远可序列化），保留关键诊断字段。
+
+#### 修复 R13-DEEP-007: executor.rs 事务回滚失败 + 审计记录失败静默丢弃 [High]
+
+- **executor.rs**：`multi_file_edit` 中事务提交失败后 `let _ = cb.rollback_transaction(id).await` 丢弃回滚错误，文件系统可能处于不一致状态但用户只看到"提交失败"。改为记录 error 日志并将回滚错误合并到返回消息中。审计记录失败 `let _ = cb.record_operation(id).await` 同样改为 warn 日志。
+
+#### 修复 R13-DEEP-008: 多处 let _ = 丢弃关键错误 [High]
+
+- **main.rs**：`last_session` 写入失败 `let _ = std::fs::write(...)` 改为 eprintln 警告（影响 --resume last 功能）；重启快照保存失败 `let _ = save_current_snapshot(...)` 改为检查 None 并 eprintln 警告（影响崩溃恢复）。
+- **executor.rs**：后台进程清理失败 `let _ = self.remove_background_process(...)` 改为 warn 日志（避免注册表残留导致 list_background_processes 返回已死进程）。
+- **updater.rs**：更新检查 JSON 解析失败 `Err(_) => return Ok(None)` 改为 debug 日志（避免用户错过安全更新）。
+
+#### 修复 R13-DEEP-009: switch_model 持锁跨同步 I/O + 嵌套锁 [High]
+
+- **models.rs**：`switch_model` 持有 `config` 写锁期间调用 `config.save()`（同步文件 I/O）阻塞所有读请求，同时嵌套获取 `router` 写锁存在死锁风险。参照 `update_config` 的修复模式（R7.3k）：锁内仅修改内存 + clone 释放锁，锁外执行 save；分离 config 和 router 锁获取。
+
+#### 修复 R13-DEEP-010: init_config 持读锁跨同步 I/O（多余锁） [Medium]
+
+- **config.rs**：`init_config` 获取 `config.read().await` 但完全不使用 config 内容（`CnCoderConfig::init()` 是静态方法），读锁在同步文件 I/O 期间阻塞所有 config 读写请求。移除不必要的读锁。
+
+#### 修复 R13-DEEP-011: 热重载持 plugin_runtime 写锁跨 reload().await [High]
+
+- **main.rs**：配置热重载持有 `plugin_runtime` 写锁调用 `reload().await`，内部执行文件系统扫描（load_all）和 settings.json 解析，可能持续数秒，阻塞所有 `plugin_runtime.read()` 请求（如 chat hook 执行）。改为锁外构建新 `PluginRuntime::new()` + 锁内 swap。新增 `PluginRuntime::project_root()` 访问器。
+
+### 测试与交付
+
+- 全量测试：2419 个测试通过（0 失败）
+- 版本号统一更新：13 处（10 个 Cargo.toml + tauri.conf.json + package.json + README.md）
+- Git 提交并推送到 gitee
+- EXE 安装包：`CnCoder_0.1.111_x64-setup.exe`
+
 ## [0.1.110] - 2026-07-26
 
 ### 第11轮深度检查：安全漏洞与错误吞噬整治（R11-DEEP-001 ~ R11-DEEP-013 共 13 项）

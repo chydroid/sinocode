@@ -316,10 +316,14 @@ impl<'a> QueryBuilder<'a> {
 
     /// 插入边（重复边自动忽略，基于唯一索引 `idx_edges_identity`）
     pub fn insert_edge(&self, edge: &Edge) -> CodeGraphResult<()> {
-        let metadata: Option<String> = edge
-            .metadata
-            .as_ref()
-            .map(|v| serde_json::to_string(v).unwrap_or_default());
+        // R13-DEEP-003: 不再 unwrap_or_default 吞噬序列化失败。
+        // 原实现序列化失败时返回空字符串 ""，存入 DB 后 row_to_edge 读取时
+        // from_str("") 失败返回 None，导致元数据静默丢失且读写语义不一致。
+        // 修复：序列化失败传播错误，调用方可据此感知并处理。
+        let metadata: Option<String> = match edge.metadata.as_ref() {
+            Some(v) => Some(serde_json::to_string(v)?),
+            None => None,
+        };
         let line: Option<i64> = edge.line.map(|l| l as i64);
         let col: Option<i64> = edge.column.map(|c| c as i64);
         let provenance: Option<&str> = edge.provenance.map(|p| p.as_str());
@@ -355,10 +359,11 @@ impl<'a> QueryBuilder<'a> {
              VALUES (?, ?, ?, ?, ?, ?, ?)",
         )?;
         for edge in edges {
-            let metadata: Option<String> = edge
-                .metadata
-                .as_ref()
-                .map(|v| serde_json::to_string(v).unwrap_or_default());
+            // R13-DEEP-003: 同 insert_edge，不再 unwrap_or_default 吞噬序列化失败。
+            let metadata: Option<String> = match edge.metadata.as_ref() {
+                Some(v) => Some(serde_json::to_string(v)?),
+                None => None,
+            };
             let line: Option<i64> = edge.line.map(|l| l as i64);
             let col: Option<i64> = edge.column.map(|c| c as i64);
             let provenance: Option<&str> = edge.provenance.map(|p| p.as_str());

@@ -43,10 +43,19 @@ impl Default for McpServerRunConfig {
             name: "cncoder".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             tool_context: ToolContext {
+                // R12-DEEP-005: current_dir() 失败时 unwrap_or_default() 返回
+                // 空 PathBuf，导致 working_dir="" 。空工作目录会导致所有相对路径
+                // 解析为当前进程目录，可能引发安全问题。改为回退到 "." 显式表示
+                // 当前目录，并记录 warn 便于排查。
                 working_dir: std::env::current_dir()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(
+                            "获取当前目录失败: {}，回退到 \".\" ",
+                            e
+                        );
+                        ".".to_string()
+                    }),
                 plan_mode: Arc::new(RwLock::new(false)),
                 skip_approval: false, // 安全默认：不自动批准，要求用户确认
                 permission_mode: Arc::new(RwLock::new("recommended".to_string())),
