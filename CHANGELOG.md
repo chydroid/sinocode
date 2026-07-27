@@ -4,6 +4,127 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.113] - 2026-07-28
+
+### P0-P3 全面对标 jcode 改进（共 14 项新功能）
+
+本次更新是对标 jcode 项目的全面改进，从 P0（核心能力）到 P3（锦上添花）四个层级依次实施，涵盖 Provider 运行时、Embedding、Overnight、PDF、Fuzzy、自动更新、生产力统计、批量操作、遥测、Gateway、编译优化、Email 通知、Setup Hints、Import 等 14 项新功能。
+
+#### P0 - 核心能力差距
+
+##### P0.1: Gemini Provider 实现 [provider.rs]
+- 新增 `GeminiProvider`，完整实现 Google AI Gemini API 调用
+- 支持 `generateContent` 和 `streamGenerateContent` 端点
+- 支持 system_instruction、tools、generation_config 等 Gemini 原生参数
+- 支持多模态内容（文本 + 图像 inlineData/fileData）
+- 内置 SSE 流式解析器，支持增量文本去重和工具调用累积
+
+##### P0.1: Bedrock Provider 实现 [provider.rs]
+- 新增 `BedrockProvider`，完整实现 AWS Bedrock Converse API
+- 内置 AWS SigV4 签名（HMAC-SHA256），无需 aws-sdk 依赖
+- 支持 `converse` 和 `converse-stream` 端点
+- 支持 `ListFoundationModels` 模型列表查询
+
+##### P0.2: 本地 ONNX Embedding 推理 [embedding.rs]
+- 新增 `OnnxEmbedder`，基于 MiniLM-L6-v2 模型的神经网络嵌入
+- 使用 tract ONNX 运行时进行本地推理，精度远高于 TF-IDF
+- 自动从 HuggingFace 下载模型文件到缓存目录
+- 推理失败时自动降级为 TF-IDF（零依赖风险）
+- 支持 `create_best_embedder()` 工厂函数自动选择最佳嵌入器
+- 通过 `onnx-embedding` feature flag 可选启用
+
+##### P0.3: Overnight 后台持续运行模式 [overnight.rs]
+- 新增 `OvernightManager`，支持后台持续运行 Agent 处理任务队列
+- 优先级队列（BinaryHeap），高优先级任务优先执行
+- 支持任务提交、取消、暂停、恢复
+- 自动休眠（空闲超时）和唤醒（新任务提交）
+- 任务结果持久化到 JSON 文件
+- 使用 CancellationToken 支持优雅关闭
+- 全局单例模式，支持多会话共享
+
+##### P0.4: PDF 解析支持 [pdf.rs]
+- 新增 `read_pdf` 工具，支持读取 PDF 文件并提取文本
+- 支持指定页码范围提取
+- 自动检测总页数、密码保护、文件损坏
+- 7 种错误类型分类（FileNotFound/NotPdf/PasswordProtected/Corrupted 等）
+- 注册到内置工具链，分类为 FileSystem
+
+#### P1 - 用户体验提升
+
+##### P1.1: Fuzzy 模糊匹配优化 [fuzzy.rs]
+- 新增高性能模糊匹配模块，借鉴 jcode `jcode-fuzzy`
+- 字符级 DP 算法 + 滚动数组优化（O(n*m) 时间，O(m) 空间）
+- 支持 Unicode 字符（CJK、Emoji 等）
+- 启发式加分：连续匹配、首字符、大小写精确、单词边界
+- 提供 fuzzy_match、fuzzy_match_list、match_highlights、string_similarity、fzf_match 五个核心函数
+
+##### P1.2: 自动更新机制增强 [updater.rs]
+- 新增 `UpdateChecker`，支持定时后台检查和 Builder 模式
+- 新增 `download_and_install()`，支持自动下载和安装更新
+- SHA256 校验和验证
+- Windows 批处理脚本延迟替换（解决 exe 占用问题）
+- 断点续传支持（Range header）
+- 下载进度显示
+- 新增 `--auto-update` 命令行参数
+
+##### P1.3: 生产力统计 [productivity.rs]
+- 新增 `ProductivityTracker`，追踪开发者每日/每周生产力指标
+- 统计代码编写量、工具调用次数、会话时长、token 消耗
+- 生产力得分算法（综合效率、活跃度、质量指标）
+- 趋势分析和智能建议
+- 数据持久化到 JSON 文件
+
+##### P1.4: 批量操作类型化框架 [batch.rs]
+- 新增 `BatchExecutor<T>`，泛型批量操作执行器
+- 4 种执行模式：Sequential/Parallel/Transactional/BestEffort
+- 拓扑排序依赖解析（Kahn 算法）
+- 指数退避重试策略 + 确定性 jitter
+- 全局/单操作超时控制
+- 事务性回滚支持
+
+#### P2 - 架构优化
+
+##### P2.1: 遥测系统 [telemetry.rs]
+- 新增 `TelemetryClient`，匿名使用数据收集
+- 8 种事件类型：AppStart/AppShutdown/ModelRequest/ToolCall 等
+- 默认关闭（需用户主动开启）
+- 严格的隐私保护（不收集代码内容、文件路径、API key）
+- 批量发送 + 失败静默丢弃
+
+##### P2.2: Gateway 网关模式 [gateway.rs]
+- 新增 `GatewayManager`，多客户端接入管理
+- 7 种客户端类型：Cli/Gui/Web/IdePlugin/Api/Mobile/Other
+- 会话跨客户端共享
+- 消息路由（点对点 + 广播）
+- 心跳检测和超时清理
+
+##### P2.3: 编译优化 [Cargo.toml]
+- 借鉴 jcode 策略，对 30+ 个计算密集型 crate 使用 per-crate opt-level=3
+- 涵盖 tree-sitter、regex、serde_json、sha2、similar、rusqlite、memchr、tract ONNX 等
+- dev 和 test 构建均应用优化，不影响自身代码增量编译速度
+
+#### P3 - 锦上添花
+
+##### P3: Email 通知 [notify_email.rs]
+- 新增 `EmailNotifier`，支持 SMTP 邮件发送
+- 7 种通知类型：TaskCompleted/TaskFailed/ErrorAlert/DailySummary 等
+- 原生 SMTP 客户端实现（tokio TCP + STARTTLS + AUTH LOGIN）
+- HTML + 纯文本双格式邮件
+- 优先级排序 + 失败重试
+
+##### P3: Setup Hints 设置引导 [setup_hints.rs]
+- 新增 `SetupHintManager`，首次使用引导
+- 自动检测环境：API Key、Git、Node.js、Rust 工具链、磁盘空间
+- 步骤式向导（API Key → 模型选择 → 编辑器设置等）
+- 配置持久化
+
+##### P3: Import 导入功能 [import_config.rs]
+- 新增 `ConfigImporter`，从其他工具迁移配置
+- 支持 6 种导入源：ClaudeCode/Cursor/Copilot/Continue/Aider/Custom
+- 自动检测配置目录
+- 支持 API Keys、Skills、MCP 配置、Commands 导入
+- 冲突处理：跳过/覆盖/合并
+
 ## [0.1.112] - 2026-07-27
 
 ### 第14-17轮深度检查：TOCTOU 竞态修复与错误吞噬整治（R17-DEEP-002 ~ R17-DEEP-009 共 8 项）

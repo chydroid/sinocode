@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-cli"
-version = "0.1.112"
+version = "0.1.113"
 edition = "2021"
 description = "CnCoder CLI：终端交互界面、命令解析"
 authors = ["CnCoder Team"]
@@ -51,6 +51,12 @@ chrono = { workspace = true }
 
 # 目录路径
 dirs = { workspace = true }
+
+# 哈希计算（SHA256 校验和验证）
+sha2 = { workspace = true }
+
+# 临时文件（用于下载更新）
+tempfile = { workspace = true }
 
 # Diff 计算
 similar = { workspace = true }

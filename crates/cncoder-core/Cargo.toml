@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-core"
-version = "0.1.112"
+version = "0.1.113"
 edition = "2021"
 description = "CnCoder 核心引擎：Agent Loop 状态机、上下文管理、Prompt 构建、会话管理"
 authors = ["CnCoder Team"]
@@ -31,6 +31,9 @@ toml = { workspace = true }
 
 # 目录路径
 dirs = { workspace = true }
+
+# HTTP 客户端（遥测系统）
+reqwest = { workspace = true }
 
 # 错误处理
 thiserror = { workspace = true }

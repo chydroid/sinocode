@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-models"
-version = "0.1.112"
+version = "0.1.113"
 edition = "2021"
 description = "CnCoder 模型抽象层：多模型统一接口、OpenAI/Anthropic/本地模型适配器"
 authors = ["CnCoder Team"]
@@ -33,11 +33,25 @@ tracing = { workspace = true }
 # 时间
 chrono = { workspace = true }
 
+# 哈希计算（AWS SigV4 签名）
+sha2 = { workspace = true }
+hmac = "0.12"
+hex = "0.4"
+
 # 目录路径
 dirs = { workspace = true }
 
+# ONNX 推理运行时（本地 Embedding）
+tract-onnx = { workspace = true, optional = true }
+# HuggingFace Tokenizer
+tokenizers = { workspace = true, features = ["http"], optional = true }
+
 # 内部依赖
 # 注意：cncoder-models 不应依赖 cncoder-tools，否则会形成循环依赖
+
+[features]
+default = []
+onnx-embedding = ["dep:tract-onnx", "dep:tokenizers"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

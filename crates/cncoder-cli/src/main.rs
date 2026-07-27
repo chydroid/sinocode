@@ -142,6 +142,10 @@ pub struct Cli {
     #[arg(long = "check-update", default_value_t = false)]
     pub check_update: bool,
 
+    /// 自动下载并安装更新
+    #[arg(long = "auto-update", default_value_t = false)]
+    pub auto_update: bool,
+
     /// 以 MCP Server 模式运行（通过 stdio 暴露工具给外部 AI Agent）
     #[arg(long = "mcp-server", default_value_t = false)]
     pub mcp_server: bool,
@@ -4890,8 +4894,9 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── 检查更新 ──
-    if cli.check_update {
-        match updater::check_for_updates(env!("CARGO_PKG_VERSION")).await {
+    if cli.check_update || cli.auto_update {
+        let current_version = env!("CARGO_PKG_VERSION");
+        match updater::check_for_updates(current_version).await {
             Ok(Some(release)) => {
                 println!("发现新版本: {}", release.version);
                 println!("标签: {}", release.tag);
@@ -4899,9 +4904,32 @@ async fn main_inner() -> anyhow::Result<()> {
                 if !release.notes.is_empty() {
                     println!("更新说明:\n{}", release.notes);
                 }
+
+                // 如果指定了 --auto-update，自动下载并安装
+                if cli.auto_update {
+                    match std::env::current_exe() {
+                        Ok(exe_path) => {
+                            println!("\n正在自动下载并安装更新...");
+                            match updater::download_and_install(&release, &exe_path).await {
+                                Ok(()) => {
+                                    println!("更新安装完成！请重启程序以使用新版本 v{}", release.version);
+                                }
+                                Err(e) => {
+                                    eprintln!("自动更新失败: {}", e);
+                                    eprintln!("请手动从 {} 下载更新", release.url);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("无法获取当前可执行文件路径: {}", e);
+                        }
+                    }
+                } else {
+                    println!("\n提示: 使用 --auto-update 参数可以自动下载并安装更新");
+                }
             }
             Ok(None) => {
-                println!("当前已是最新版本 (v{})", env!("CARGO_PKG_VERSION"));
+                println!("当前已是最新版本 (v{})", current_version);
             }
             Err(e) => {
                 eprintln!("检查更新失败: {}", e);

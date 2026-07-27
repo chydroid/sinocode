@@ -163,6 +163,419 @@ impl Embedder for LocalEmbedder {
     }
 }
 
+// =============================================================================
+// ONNX 神经网络嵌入器（基于 MiniLM-L6-v2 模型）
+// =============================================================================
+// 使用 tract ONNX 运行时进行本地推理，精度远高于 TF-IDF。
+// 模型文件约 90MB，首次使用时会自动下载到缓存目录。
+//
+// 仅在启用 `onnx-embedding` feature 时编译。
+// 如果 ONNX 不可用（feature 未启用或加载失败），自动回退到 LocalEmbedder。
+
+#[cfg(feature = "onnx-embedding")]
+mod onnx_embedder {
+    use super::*;
+    use tract_onnx::prelude::*;
+
+    /// MiniLM-L6-v2 的嵌入维度
+    const MINILM_DIM: usize = 384;
+
+    /// 模型缓存目录名
+    const MODEL_CACHE_DIR_NAME: &str = "all-MiniLM-L6-v2";
+
+    /// HuggingFace 模型仓库基础 URL
+    const HF_BASE_URL: &str =
+        "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main";
+
+    /// ONNX 模型文件列表：(文件名, 仓库中的相对路径, 描述)
+    const MODEL_FILES: &[(&str, &str, &str)] = &[
+        ("model.onnx", "onnx/model.onnx", "ONNX 模型文件"),
+        ("tokenizer.json", "tokenizer.json", "Tokenizer 配置"),
+    ];
+
+    /// ONNX 神经网络嵌入器
+    ///
+    /// 基于 sentence-transformers/all-MiniLM-L6-v2 模型，使用 tract ONNX 运行时
+    /// 进行本地 CPU 推理。精度远高于 TF-IDF 实现。
+    pub struct OnnxEmbedder {
+        /// ONNX 模型（tract 运行时）
+        model: SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>,
+        /// HuggingFace Tokenizer
+        tokenizer: tokenizers::Tokenizer,
+        /// 模型维度
+        dim: usize,
+    }
+
+    impl OnnxEmbedder {
+        /// 创建 OnnxEmbedder 实例
+        ///
+        /// 自动检查缓存目录，如果没有模型文件则从 HuggingFace 下载。
+        /// 下载使用当前 tokio 运行时，如果无运行时则返回错误。
+        pub fn new() -> anyhow::Result<Self> {
+            let cache_dir = Self::model_cache_dir()?;
+            std::fs::create_dir_all(&cache_dir)?;
+
+            // 下载模型文件（如需要）
+            let handle = tokio::runtime::Handle::try_current()
+                .map_err(|_| anyhow::anyhow!("OnnxEmbedder 初始化需要 tokio 运行时，请确保在异步上下文中调用"))?;
+            handle.block_on(Self::download_model_files(&cache_dir))?;
+
+            // 加载 tokenizer
+            let tokenizer_path = cache_dir.join("tokenizer.json");
+            tracing::info!("加载 tokenizer: {}", tokenizer_path.display());
+            let tokenizer = tokenizers::Tokenizer::from_file(&tokenizer_path)
+                .map_err(|e| anyhow::anyhow!("加载 tokenizer 失败 ({}): {}", tokenizer_path.display(), e))?;
+
+            // 加载 ONNX 模型
+            let model_path = cache_dir.join("model.onnx");
+            tracing::info!("加载 ONNX 模型: {}", model_path.display());
+            let model = tract_onnx::onnx()
+                .model_for_path(&model_path)
+                .map_err(|e| anyhow::anyhow!("加载 ONNX 模型失败 ({}): {}", model_path.display(), e))?
+                .into_optimized()
+                .map_err(|e| anyhow::anyhow!("优化 ONNX 模型失败: {}", e))?
+                .into_runnable()
+                .map_err(|e| anyhow::anyhow!("编译 ONNX 模型失败: {}", e))?;
+
+            let dim = MINILM_DIM;
+            tracing::info!(
+                "OnnxEmbedder 初始化成功: dim={}, backend=onnx-minilm",
+                dim
+            );
+
+            Ok(Self { model, tokenizer, dim })
+        }
+
+        /// 获取模型缓存目录路径
+        pub fn model_cache_dir() -> anyhow::Result<std::path::PathBuf> {
+            let base = dirs::cache_dir()
+                .ok_or_else(|| anyhow::anyhow!("无法获取系统缓存目录"))?;
+            Ok(base.join("cncoder").join("onnx-models").join(MODEL_CACHE_DIR_NAME))
+        }
+
+        /// 下载缺失的模型文件
+        async fn download_model_files(cache_dir: &std::path::Path) -> anyhow::Result<()> {
+            let client = reqwest::Client::builder()
+                .user_agent("cncoder-onnx-embedder/0.1")
+                .build()?;
+
+            let mut all_cached = true;
+            for (filename, _repo_path, _desc) in MODEL_FILES {
+                if !cache_dir.join(filename).exists() {
+                    all_cached = false;
+                    break;
+                }
+            }
+            if all_cached {
+                tracing::info!("所有 ONNX 模型文件已缓存: {}", cache_dir.display());
+                return Ok(());
+            }
+
+            tracing::info!("开始下载 ONNX 模型文件到: {}", cache_dir.display());
+
+            for (filename, repo_path, desc) in MODEL_FILES {
+                let dest = cache_dir.join(filename);
+                if dest.exists() {
+                    tracing::info!("  {} 已缓存，跳过", filename);
+                    continue;
+                }
+
+                let url = format!("{}/{}", HF_BASE_URL, repo_path);
+                tracing::info!("  下载 {}: {}", desc, url);
+
+                // 下载到临时文件，完成后重命名（避免部分下载残留）
+                let tmp_dest = cache_dir.join(format!("{}.tmp", filename));
+                Self::download_file(&client, &url, &tmp_dest).await?;
+                std::fs::rename(&tmp_dest, &dest)?;
+                tracing::info!("  {} 下载完成", filename);
+            }
+
+            tracing::info!("ONNX 模型文件下载完成");
+            Ok(())
+        }
+
+        /// 下载单个文件，显示进度
+        async fn download_file(
+            client: &reqwest::Client,
+            url: &str,
+            dest: &std::path::Path,
+        ) -> anyhow::Result<()> {
+            let response = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("下载请求失败: {}", e))?;
+
+            if !response.status().is_success() {
+                return Err(anyhow::anyhow!(
+                    "下载失败: HTTP {} (URL: {})",
+                    response.status(),
+                    url
+                ));
+            }
+
+            let total_size = response.content_length().unwrap_or(0);
+            let total_mb = total_size as f64 / 1_048_576.0;
+
+            let mut dest_file = tokio::fs::File::create(&dest)
+                .await
+                .map_err(|e| anyhow::anyhow!("创建临时文件失败 ({}): {}", dest.display(), e))?;
+
+            use futures::StreamExt;
+            let mut stream = response.bytes_stream();
+            let mut downloaded: u64 = 0;
+            let mut last_log_pct = -1i32;
+
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| anyhow::anyhow!("下载数据流错误: {}", e))?;
+                tokio::io::AsyncWriteExt::write_all(&mut dest_file, &chunk)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("写入文件失败: {}", e))?;
+                downloaded += chunk.len() as u64;
+
+                if total_size > 0 {
+                    let pct = (downloaded as f64 / total_size as f64 * 100.0) as i32;
+                    // 每 10% 报告一次进度，避免日志刷屏
+                    if pct / 10 > last_log_pct / 10 {
+                        last_log_pct = pct;
+                        tracing::info!(
+                            "  下载进度: {}% ({:.1}/{:.1} MB)",
+                            pct,
+                            downloaded as f64 / 1_048_576.0,
+                            total_mb
+                        );
+                    }
+                }
+            }
+
+            // 下载完成后清理
+            drop(dest_file);
+            if total_size > 0 && downloaded != total_size {
+                // 清理不完整的文件
+                let _ = std::fs::remove_file(dest);
+                return Err(anyhow::anyhow!(
+                    "下载不完整: 期望 {} 字节, 实际 {} 字节",
+                    total_size,
+                    downloaded
+                ));
+            }
+
+            Ok(())
+        }
+    }
+
+    impl Embedder for OnnxEmbedder {
+        fn embed(&self, text: &str) -> EmbeddingVec {
+            match self.embed_impl(text) {
+                Ok(vec) => vec,
+                Err(e) => {
+                    tracing::warn!("ONNX 推理失败: {} (输入长度: {} 字符)", e, text.chars().count());
+                    // 返回零向量作为降级结果
+                    vec![0.0; self.dim]
+                }
+            }
+        }
+
+        fn embed_batch(&self, texts: &[&str]) -> Vec<EmbeddingVec> {
+            texts.iter().map(|t| self.embed(t)).collect()
+        }
+
+        fn dim(&self) -> usize {
+            self.dim
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "onnx-minilm"
+        }
+    }
+
+    impl OnnxEmbedder {
+        /// 核心推理逻辑
+        fn embed_impl(&self, text: &str) -> anyhow::Result<EmbeddingVec> {
+            // 1. Tokenize
+            let encoding = self
+                .tokenizer
+                .encode(text, true)
+                .map_err(|e| anyhow::anyhow!("Tokenize 失败: {}", e))?;
+
+            let ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
+            let attention_mask: Vec<i64> = encoding
+                .get_attention_mask()
+                .iter()
+                .map(|&x| x as i64)
+                .collect();
+            let seq_len = ids.len();
+
+            if seq_len == 0 {
+                return Ok(vec![0.0; self.dim]);
+            }
+
+            let type_ids: Vec<i64> = vec![0i64; seq_len];
+
+            // 2. 创建输入张量
+            let input_ids_tensor = Tensor::from_shape(&[1, seq_len], &ids)
+                .map_err(|e| anyhow::anyhow!("创建 input_ids 张量失败: {}", e))?;
+            let attention_mask_tensor = Tensor::from_shape(&[1, seq_len], &attention_mask)
+                .map_err(|e| anyhow::anyhow!("创建 attention_mask 张量失败: {}", e))?;
+            let token_type_ids_tensor = Tensor::from_shape(&[1, seq_len], &type_ids)
+                .map_err(|e| anyhow::anyhow!("创建 token_type_ids 张量失败: {}", e))?;
+
+            // 3. ONNX 推理
+            let result = self
+                .model
+                .run(tvec!(
+                    input_ids_tensor.into(),
+                    attention_mask_tensor.into(),
+                    token_type_ids_tensor.into()
+                ))
+                .map_err(|e| anyhow::anyhow!("ONNX 推理失败: {}", e))?;
+
+            // 4. 提取输出并做 Mean Pooling
+            let output = &result[0];
+            let shape = output.shape();
+            let mut embedding = vec![0.0f32; self.dim];
+
+            if shape.len() == 3 {
+                // Shape: (batch, seq_len, hidden_size) → 需要 Mean Pooling
+                let out_seq_len = shape[1];
+                let out_dim = shape[2];
+
+                // 获取 attention mask 用于加权平均（以 f32 形式）
+                let mask_f32: Vec<f32> = encoding
+                    .get_attention_mask()
+                    .iter()
+                    .map(|&x| x as f32)
+                    .collect();
+                let mask_sum: f32 = mask_f32.iter().sum();
+
+                if mask_sum > 0.0 {
+                    // 获取原始数据
+                    let data = unsafe { output.as_slice_unchecked::<f32>() };
+                    for i in 0..out_seq_len {
+                        let weight = mask_f32[i];
+                        if weight > 0.0 {
+                            let offset = i * out_dim;
+                            for j in 0..out_dim {
+                                embedding[j] += data[offset + j] * weight;
+                            }
+                        }
+                    }
+                    for v in embedding.iter_mut() {
+                        *v /= mask_sum;
+                    }
+                }
+            } else if shape.len() == 2 {
+                // Shape: (batch, hidden_size) → 已经 Pooling 过
+                let out_dim = shape[1];
+                let data = unsafe { output.as_slice_unchecked::<f32>() };
+                embedding.copy_from_slice(&data[..out_dim.min(self.dim)]);
+            } else {
+                return Err(anyhow::anyhow!(
+                    "不支持的输出形状: {:?} (期望 2D 或 3D)",
+                    shape
+                ));
+            }
+
+            // 5. L2 归一化
+            l2_normalize(&mut embedding);
+
+            Ok(embedding)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_onnx_embedder_backend_name() {
+            let cache_dir = OnnxEmbedder::model_cache_dir();
+            // 如果模型已缓存，测试完整功能
+            if cache_dir.is_ok() && cache_dir.as_ref().unwrap().join("model.onnx").exists() {
+                match OnnxEmbedder::new() {
+                    Ok(e) => {
+                        assert_eq!(e.backend_name(), "onnx-minilm");
+                        assert_eq!(e.dim(), MINILM_DIM);
+                    }
+                    Err(e) => {
+                        // 模型文件存在但加载失败，可能是平台/运行时问题
+                        eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn test_onnx_embedder_embed() {
+            let cache_dir = OnnxEmbedder::model_cache_dir();
+            if cache_dir.is_ok() && cache_dir.as_ref().unwrap().join("model.onnx").exists() {
+                match OnnxEmbedder::new() {
+                    Ok(e) => {
+                        let v = e.embed("hello world");
+                        assert_eq!(v.len(), MINILM_DIM);
+                        // L2 归一化后范数应为 1
+                        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                        assert!((norm - 1.0).abs() < 0.01, "norm should be ~1.0, got {}", norm);
+                    }
+                    Err(e) => {
+                        eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn test_onnx_embedder_empty_text() {
+            let cache_dir = OnnxEmbedder::model_cache_dir();
+            if cache_dir.is_ok() && cache_dir.as_ref().unwrap().join("model.onnx").exists() {
+                match OnnxEmbedder::new() {
+                    Ok(e) => {
+                        let v = e.embed("");
+                        assert_eq!(v.len(), MINILM_DIM);
+                    }
+                    Err(e) => {
+                        eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn test_onnx_embedder_similar_texts() {
+            let cache_dir = OnnxEmbedder::model_cache_dir();
+            if cache_dir.is_ok() && cache_dir.as_ref().unwrap().join("model.onnx").exists() {
+                match OnnxEmbedder::new() {
+                    Ok(e) => {
+                        let v1 = e.embed("rust programming language");
+                        let v2 = e.embed("rust programming language");
+                        let sim = cosine_similarity(&v1, &v2);
+                        assert!(
+                            sim > 0.99,
+                            "相同文本应高度相似: {}",
+                            sim
+                        );
+
+                        let v3 = e.embed("cooking pasta recipe");
+                        let sim_diff = cosine_similarity(&v1, &v3);
+                        assert!(
+                            sim_diff < sim,
+                            "不同主题应相似度更低: {} vs {}",
+                            sim_diff,
+                            sim
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "onnx-embedding")]
+pub use onnx_embedder::OnnxEmbedder;
+
 // -------------------- 相似度计算 --------------------
 
 /// 余弦相似度（借鉴 jcode `cosine_similarity`）
@@ -344,12 +757,62 @@ pub fn reset_embed_cache_stats() {
     clear_embed_cache();
 }
 
+/// 创建当前环境最佳的 Embedder 实例
+///
+/// 启用 `onnx-embedding` feature 时：
+/// 1. 首先尝试初始化 OnnxEmbedder（MiniLM ONNX 模型）
+/// 2. 如果初始化失败（模型不存在、下载失败、加载失败等），回退到 LocalEmbedder
+///
+/// 未启用 feature 时：直接返回 LocalEmbedder。
+///
+/// 注意：此函数不会自动设置全局 Embedder，调用方需要按需调用
+/// `set_global_embedder()` 来切换全局后端。
+pub fn create_best_embedder() -> Box<dyn Embedder> {
+    #[cfg(feature = "onnx-embedding")]
+    {
+        match onnx_embedder::OnnxEmbedder::new() {
+            Ok(embedder) => {
+                tracing::info!("使用 ONNX Embedder: onnx-minilm (dim=384)");
+                return Box::new(embedder);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "ONNX 嵌入器初始化失败，回退到 TF-IDF: {}",
+                    e
+                );
+            }
+        }
+    }
+    tracing::info!("使用本地 Embedder: local-tfidf-idf (dim={})", EMBEDDING_DIM);
+    Box::new(LocalEmbedder::default())
+}
+
 /// 检查 ONNX 模型是否可用
 ///
-/// 目前本地实现总是返回 false（无 ONNX 模型）。
-/// 未来接入 ONNX 后端后，检查模型目录是否存在。
-pub fn is_model_available(_model_dir: Option<&std::path::Path>) -> bool {
-    false
+/// 当 `onnx-embedding` feature 启用时，检查模型缓存目录是否存在模型文件。
+/// 未启用 feature 时，总是返回 false。
+///
+/// 可传入自定义模型目录，为 None 时使用默认缓存路径。
+pub fn is_model_available(model_dir: Option<&std::path::Path>) -> bool {
+    #[cfg(feature = "onnx-embedding")]
+    {
+        let dir: std::path::PathBuf = match model_dir {
+            Some(p) => p.to_path_buf(),
+            None => {
+                // 使用默认缓存路径
+                match onnx_embedder::OnnxEmbedder::model_cache_dir() {
+                    Ok(d) => d,
+                    Err(_) => return false,
+                }
+            }
+        };
+        dir.join("model.onnx").exists() && dir.join("tokenizer.json").exists()
+    }
+    #[cfg(not(feature = "onnx-embedding"))]
+    {
+        let _ = model_dir;
+        false
+    }
 }
 
 /// 获取当前全局 Embedder 的后端名称

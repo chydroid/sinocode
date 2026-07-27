@@ -59,6 +59,26 @@ fn map_anthropic_finish_reason(stop_reason: Option<&str>) -> String {
     }
 }
 
+/// 将 Gemini 的 finishReason 映射到 OpenAI 统一 finish_reason 格式。
+///
+/// Gemini API 的 finishReason 取值：
+/// - STOP: 自然结束
+/// - MAX_TOKENS: 达到最大 token 限制
+/// - SAFETY: 安全过滤
+/// - RECITATION: 版权内容检测
+/// - MALFORMED_FUNCTION_CALL: 格式错误的函数调用
+/// - OTHER: 其他原因
+fn map_gemini_finish_reason(finish_reason: Option<&str>) -> String {
+    match finish_reason {
+        Some("STOP") => "stop".to_string(),
+        Some("MAX_TOKENS") => "length".to_string(),
+        Some("SAFETY") | Some("RECITATION") => "content_filter".to_string(),
+        Some("MALFORMED_FUNCTION_CALL") => "tool_calls".to_string(),
+        Some(other) => other.to_string(),
+        None => "stop".to_string(),
+    }
+}
+
 // =============================================================================
 // 模型提供商类型
 // =============================================================================
@@ -104,6 +124,10 @@ pub enum ProviderType {
     StepFun,
     /// 本地 vLLM
     Vllm,
+    /// Google Gemini API
+    Gemini,
+    /// AWS Bedrock API
+    Bedrock,
     /// 自定义兼容 OpenAI 格式的 API
     Custom(String),
 }
@@ -135,6 +159,8 @@ impl ProviderType {
             Self::Baichuan => "baichuan",
             Self::StepFun => "stepfun",
             Self::Vllm => "vllm",
+            Self::Gemini => "gemini",
+            Self::Bedrock => "bedrock",
             Self::Custom(s) => s.as_str(),
         }
     }
@@ -234,6 +260,37 @@ impl ProviderConfig {
             supports_tools: true,
             supports_images: true,
             supports_prompt_caching: true,
+            supports_extended_thinking: true,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// 创建 AWS Bedrock 配置
+    ///
+    /// base_url 从 AWS_REGION 环境变量构建，默认使用 us-east-1。
+    /// 默认模型为 Anthropic Claude Sonnet 4。
+    /// 认证使用 AWS SigV4 签名，需要 AWS_ACCESS_KEY_ID 和 AWS_SECRET_ACCESS_KEY 环境变量。
+    pub fn bedrock() -> Self {
+        let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+        let base_url = format!("https://bedrock-runtime.{}.amazonaws.com", region);
+
+        Self {
+            provider_type: ProviderType::Bedrock,
+            base_url,
+            api_key: std::env::var("AWS_ACCESS_KEY_ID").ok(),
+            secret_key: std::env::var("AWS_SECRET_ACCESS_KEY").ok(),
+            default_model: "anthropic.claude-sonnet-4-20250514-v1:0".to_string(),
+            available_models: vec![
+                "anthropic.claude-sonnet-4-20250514-v1:0".to_string(),
+                "anthropic.claude-opus-4-20250514-v1:0".to_string(),
+                "anthropic.claude-haiku-4-20250514-v1:0".to_string(),
+                "anthropic.claude-3-5-sonnet-20241022-v2:0".to_string(),
+            ],
+            max_context_window: 200_000,
+            max_output_tokens: 8_192,
+            supports_tools: true,
+            supports_images: true,
+            supports_prompt_caching: false,
             supports_extended_thinking: true,
             extra: HashMap::new(),
         }
@@ -635,6 +692,35 @@ impl ProviderConfig {
             supports_images: false,
             supports_prompt_caching: false,
             supports_extended_thinking: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// 创建 Google Gemini 配置
+    ///
+    /// 使用 Google AI Gemini API (https://generativelanguage.googleapis.com/v1beta/)
+    /// API Key 通过 query parameter `?key=` 传递，而非 Authorization header。
+    pub fn gemini(api_key: impl Into<String>) -> Self {
+        Self {
+            provider_type: ProviderType::Gemini,
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            api_key: Some(api_key.into()),
+            secret_key: None,
+            default_model: "gemini-2.5-pro".to_string(),
+            available_models: vec![
+                "gemini-2.5-pro".to_string(),
+                "gemini-2.5-flash".to_string(),
+                "gemini-2.0-flash".to_string(),
+                "gemini-2.0-flash-lite".to_string(),
+                "gemini-1.5-pro".to_string(),
+                "gemini-1.5-flash".to_string(),
+            ],
+            max_context_window: 1_000_000,
+            max_output_tokens: 8_192,
+            supports_tools: true,
+            supports_images: true,
+            supports_prompt_caching: false,
+            supports_extended_thinking: true,
             extra: HashMap::new(),
         }
     }
@@ -2264,6 +2350,809 @@ impl Stream for AnthropicSseStream {
 }
 
 // =============================================================================
+// Gemini 提供商实现
+// =============================================================================
+
+/// Google Gemini API 提供商
+///
+/// 使用 Google AI Gemini API (https://generativelanguage.googleapis.com/v1beta/)。
+/// API Key 通过 query parameter `?key=` 传递，而非 Authorization header。
+/// 支持 Gemini 的 system_instruction、tools、generation_config 等参数格式。
+pub struct GeminiProvider {
+    /// 提供商配置
+    config: ProviderConfig,
+
+    /// HTTP 客户端
+    client: reqwest::Client,
+}
+
+impl GeminiProvider {
+    /// 创建新的 Gemini 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        let _api_key = config
+            .api_key
+            .as_ref()
+            .ok_or_else(|| ModelError::MissingApiKey("Gemini API Key 未配置".to_string()))?;
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "Content-Type",
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+
+        let client = build_shared_client_builder()
+            .default_headers(headers)
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .map_err(ModelError::HttpError)?;
+
+        Ok(Self { config, client })
+    }
+
+    /// 构建请求 URL，将 API Key 作为 query parameter 附加
+    fn build_url(&self, model: &str, stream: bool) -> String {
+        let action = if stream {
+            "streamGenerateContent"
+        } else {
+            "generateContent"
+        };
+        let api_key = self.config.api_key.as_deref().unwrap_or("");
+        format!(
+            "{}?alt=sse&key={}",
+            format!(
+                "{}/models/{}:{}",
+                self.config.base_url.trim_end_matches('/'),
+                model,
+                action
+            ),
+            api_key
+        )
+    }
+
+    /// 将通用消息格式转换为 Gemini API 的 contents 格式
+    ///
+    /// Gemini API 的 contents 使用 `parts` 数组表示消息内容，角色映射：
+    /// - user → "user"
+    /// - assistant → "model"
+    /// - tool → "function"（functionResponse 格式）
+    /// - system → 提取到 system_instruction 中
+    fn convert_messages(&self, messages: &[ChatMessage]) -> (Vec<serde_json::Value>, Option<serde_json::Value>) {
+        let mut contents = Vec::new();
+        let mut system_parts: Vec<String> = Vec::new();
+
+        for m in messages {
+            match m.role.as_str() {
+                "system" => {
+                    system_parts.push(m.content.as_text());
+                }
+                "user" => {
+                    let parts = Self::content_to_gemini_parts(&m.content);
+                    contents.push(serde_json::json!({
+                        "role": "user",
+                        "parts": parts,
+                    }));
+                }
+                "assistant" => {
+                    let mut parts = Vec::new();
+                    // 提取文本内容
+                    let text = m.content.as_text();
+                    if !text.is_empty() {
+                        parts.push(serde_json::json!({"text": text}));
+                    }
+                    // 提取工具调用
+                    if let Some(tool_calls) = &m.tool_calls {
+                        for tc in tool_calls {
+                            let args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
+                                .unwrap_or(serde_json::Value::Null);
+                            parts.push(serde_json::json!({
+                                "functionCall": {
+                                    "name": tc.function.name,
+                                    "args": args,
+                                }
+                            }));
+                        }
+                    }
+                    // 如果 parts 为空，添加一个空文本占位
+                    if parts.is_empty() {
+                        parts.push(serde_json::json!({"text": ""}));
+                    }
+                    contents.push(serde_json::json!({
+                        "role": "model",
+                        "parts": parts,
+                    }));
+                }
+                "tool" => {
+                    // Gemini 使用 functionResponse 格式
+                    let tool_call_id = m.tool_call_id.clone().unwrap_or_default();
+                    let response_content: serde_json::Value = serde_json::from_str(&m.content.as_text())
+                        .unwrap_or(serde_json::Value::String(m.content.as_text()));
+                    contents.push(serde_json::json!({
+                        "role": "function",
+                        "parts": [{
+                            "functionResponse": {
+                                "name": tool_call_id,
+                                "response": response_content,
+                            }
+                        }],
+                    }));
+                }
+                _ => {}
+            }
+        }
+
+        let system_instruction = if system_parts.is_empty() {
+            None
+        } else {
+            Some(serde_json::json!({
+                "parts": system_parts.into_iter().map(|s| serde_json::json!({"text": s})).collect::<Vec<_>>(),
+            }))
+        };
+
+        (contents, system_instruction)
+    }
+
+    /// 将 MessageContent 转换为 Gemini parts 数组
+    fn content_to_gemini_parts(content: &MessageContent) -> Vec<serde_json::Value> {
+        match content {
+            MessageContent::Text(text) => {
+                vec![serde_json::json!({"text": text})]
+            }
+            MessageContent::Blocks(blocks) => {
+                blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => {
+                            Some(serde_json::json!({"text": text}))
+                        }
+                        ContentBlock::Image { source } => {
+                            match source {
+                                ImageSource::Base64 { media_type, data } => {
+                                    Some(serde_json::json!({
+                                        "inlineData": {
+                                            "mimeType": media_type,
+                                            "data": data,
+                                        }
+                                    }))
+                                }
+                                ImageSource::Url { url } => {
+                                    Some(serde_json::json!({
+                                        "fileData": {
+                                            "mimeType": "image/png",
+                                            "fileUri": url,
+                                        }
+                                    }))
+                                }
+                            }
+                        }
+                        ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. } => {
+                            // 这些类型在 content_to_gemini_parts 中不处理（由 convert_messages 处理）
+                            None
+                        }
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// 将 OpenAI 格式的工具定义转换为 Gemini 格式
+    ///
+    /// Gemini 需要 functionDeclarations 数组包装在 tools 中。
+    fn convert_tools(tools: &[ToolDefinition]) -> Vec<serde_json::Value> {
+        let function_declarations: Vec<serde_json::Value> = tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "name": t.function.name,
+                    "description": t.function.description,
+                    "parameters": t.function.parameters,
+                })
+            })
+            .collect();
+
+        if function_declarations.is_empty() {
+            vec![]
+        } else {
+            vec![serde_json::json!({
+                "functionDeclarations": function_declarations,
+            })]
+        }
+    }
+
+    /// 构建 Gemini API 请求体
+    fn build_request_body(&self, request: &ChatRequest) -> serde_json::Value {
+        let (contents, system_instruction) = self.convert_messages(&request.messages);
+
+        let mut body = serde_json::json!({
+            "contents": contents,
+        });
+
+        if let Some(si) = system_instruction {
+            body["system_instruction"] = si;
+        }
+
+        if let Some(ref tools) = request.tools {
+            if !tools.is_empty() {
+                body["tools"] = serde_json::json!(Self::convert_tools(tools));
+            }
+        }
+
+        // 构建 generationConfig
+        let mut gen_config = serde_json::json!({});
+
+        if let Some(max_tokens) = request.max_tokens {
+            gen_config["maxOutputTokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temperature) = request.temperature {
+            gen_config["temperature"] = serde_json::json!(temperature);
+        }
+        if let Some(ref stop) = request.stop {
+            if !stop.is_empty() {
+                gen_config["stopSequences"] = serde_json::json!(stop);
+            }
+        }
+
+        if gen_config.as_object().map_or(true, |o| o.is_empty()) {
+            // 不发送空的 generationConfig
+        } else {
+            body["generationConfig"] = gen_config;
+        }
+
+        body
+    }
+
+    /// 解析 Gemini 非流式响应，转换为统一格式
+    fn parse_gemini_response(
+        &self,
+        response: serde_json::Value,
+        model: &str,
+    ) -> ModelResult<ChatResponse> {
+        let candidates = response["candidates"]
+            .as_array()
+            .ok_or_else(|| ModelError::ParseError("Gemini 响应缺少 candidates 字段".to_string()))?;
+
+        if candidates.is_empty() {
+            return Err(ModelError::ApiError("Gemini 返回空 candidates".to_string()));
+        }
+
+        let first = &candidates[0];
+        let content = &first["content"];
+
+        // 提取文本内容
+        let text_parts: Vec<String> = content["parts"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let combined_text = text_parts.join("");
+
+        // 提取工具调用
+        let tool_calls: Vec<ToolCall> = content["parts"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|p| p.get("functionCall").is_some())
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let fc = &p["functionCall"];
+                        ToolCall {
+                            id: format!("call_{}", i),
+                            call_type: "function".to_string(),
+                            function: FunctionCall {
+                                name: fc["name"].as_str().unwrap_or("").to_string(),
+                                arguments: serde_json::to_string(&fc["args"])
+                                    .unwrap_or_else(|_| "{}".to_string()),
+                            },
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // 提取 usage 信息
+        let usage_meta = &response["usageMetadata"];
+        let prompt_tokens = token_u32(Some(usage_meta), "promptTokenCount");
+        let completion_tokens = token_u32(Some(usage_meta), "candidatesTokenCount");
+        let total_tokens = token_u32(Some(usage_meta), "totalTokenCount");
+
+        let finish_reason = map_gemini_finish_reason(first["finishReason"].as_str());
+
+        let assistant_message = if tool_calls.is_empty() {
+            ChatMessage::assistant(combined_text)
+        } else {
+            ChatMessage::assistant_with_tools(combined_text, tool_calls)
+        };
+
+        Ok(ChatResponse {
+            id: response["id"]
+                .as_str()
+                .unwrap_or("gemini-unknown")
+                .to_string(),
+            model: model.to_string(),
+            choices: vec![Choice {
+                index: 0,
+                message: assistant_message,
+                finish_reason,
+            }],
+            usage: Usage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: if total_tokens > 0 {
+                    total_tokens
+                } else {
+                    prompt_tokens.saturating_add(completion_tokens)
+                },
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            },
+            thinking: None,
+        })
+    }
+
+    /// 列出可用模型
+    ///
+    /// 调用 Gemini API 的 models.list 端点获取可用模型列表。
+    pub async fn list_models(&self) -> ModelResult<Vec<String>> {
+        let api_key = self.config.api_key.as_deref().unwrap_or("");
+        let url = format!(
+            "{}?key={}",
+            format!("{}/models", self.config.base_url.trim_end_matches('/')),
+            api_key
+        );
+
+        let response = request_with_retry(
+            &self.client,
+            self.client.get(&url),
+            DEFAULT_MAX_RETRIES,
+        )
+        .await?;
+
+        let body: serde_json::Value = tokio::time::timeout(
+            std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+            response.json(),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!(
+                "响应体读取超时（{}秒）",
+                BODY_READ_TIMEOUT_SECS
+            ))
+        })?
+        .map_err(ModelError::HttpError)?;
+
+        let models: Vec<String> = body["models"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| {
+                        // 只返回支持 generateContent 的模型
+                        let supported = m["supportedGenerationMethods"]
+                            .as_array()
+                            .map(|methods| {
+                                methods.iter().any(|method| {
+                                    method.as_str() == Some("generateContent")
+                                })
+                            })
+                            .unwrap_or(false);
+                        if supported {
+                            m["name"].as_str().map(|n| {
+                                // 提取模型名称，去掉 "models/" 前缀
+                                n.strip_prefix("models/").unwrap_or(n).to_string()
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(models)
+    }
+
+    /// 验证 API Key 是否有效
+    ///
+    /// 通过尝试列出模型来验证 API Key 的有效性。
+    pub async fn validate_api_key(&self) -> ModelResult<bool> {
+        match self.list_models().await {
+            Ok(models) => {
+                tracing::info!(
+                    "Gemini API Key 验证成功，可用模型: {}",
+                    models.join(", ")
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                tracing::warn!("Gemini API Key 验证失败: {}", e);
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ModelProvider for GeminiProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        let url = self.build_url(&request.model, false);
+
+        let body = self.build_request_body(&request);
+
+        tracing::debug!(
+            "Gemini API 请求: {} ({} 条消息)",
+            request.model,
+            request.messages.len()
+        );
+
+        let response = request_with_retry(
+            &self.client,
+            self.client.post(&url).json(&body),
+            DEFAULT_MAX_RETRIES,
+        )
+        .await?;
+
+        let gemini_response: serde_json::Value = tokio::time::timeout(
+            std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+            response.json(),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!(
+                "响应体读取超时（{}秒）",
+                BODY_READ_TIMEOUT_SECS
+            ))
+        })?
+        .map_err(ModelError::HttpError)?;
+
+        self.parse_gemini_response(gemini_response, &request.model)
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let url = self.build_url(&request.model, true);
+
+        let body = self.build_request_body(&request);
+
+        tracing::debug!(
+            "Gemini 流式 API 请求: {} ({} 条消息)",
+            request.model,
+            request.messages.len()
+        );
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
+            request_with_retry(
+                &self.client,
+                self.client.post(&url).json(&body),
+                DEFAULT_MAX_RETRIES,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!(
+                "流式推理超时（{}秒）",
+                STREAM_TIMEOUT_SECS
+            ))
+        })??;
+
+        let byte_stream = response.bytes_stream().boxed();
+        let sse_stream = GeminiSseStream::new(byte_stream, request.model.clone());
+
+        Ok(Box::new(sse_stream))
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Gemini
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        &self.config
+    }
+}
+
+// =============================================================================
+// Gemini SSE 流解析器（带行缓冲）
+// =============================================================================
+
+/// Gemini SSE 流解析器，带行缓冲
+///
+/// 解析 Gemini 的 streamGenerateContent SSE 事件格式。
+/// Gemini 流式响应格式为 SSE，每个 data 行包含一个完整的
+/// GenerateContentResponse JSON 对象。
+///
+/// 流式响应中的 candidates 数组包含增量内容，每个 chunk 可能：
+/// - 包含新的文本片段
+/// - 包含 functionCall
+/// - 包含 finishReason 标记结束
+pub struct GeminiSseStream {
+    /// 底层字节流
+    stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    /// 行缓冲区
+    buffer: String,
+    /// 模型名称
+    model: String,
+    /// 是否完成
+    done: bool,
+    /// 累积的文本内容（用于去重）
+    accumulated_text: String,
+    /// 累积的工具调用（用于构建完整的 ToolCallDelta）
+    pending_tool_call: Option<(String, String, String)>, // (id, name, accumulated_args)
+    /// 已发送的 tool_call 数量
+    tool_call_count: u32,
+}
+
+impl GeminiSseStream {
+    /// 创建新的 Gemini SSE 流解析器
+    pub fn new(
+        stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+        model: String,
+    ) -> Self {
+        Self {
+            stream,
+            buffer: String::new(),
+            model,
+            done: false,
+            accumulated_text: String::new(),
+            pending_tool_call: None,
+            tool_call_count: 0,
+        }
+    }
+
+    /// 解析 Gemini SSE 事件并转换为 ChatStreamChunk
+    fn parse_event(&mut self, data: &str) -> Option<ModelResult<ChatStreamChunk>> {
+        let parsed: serde_json::Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(Err(ModelError::ParseError(format!(
+                    "解析 Gemini SSE 事件失败: {}",
+                    e
+                ))))
+            }
+        };
+
+        // 检查错误
+        if let Some(error) = parsed.get("error") {
+            let msg = error["message"]
+                .as_str()
+                .unwrap_or("未知 Gemini SSE 错误");
+            return Some(Err(ModelError::ApiError(format!(
+                "Gemini SSE 错误: {}",
+                msg
+            ))));
+        }
+
+        let candidates = match parsed["candidates"].as_array() {
+            Some(c) => c,
+            None => return None,
+        };
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let first = &candidates[0];
+        let content = &first["content"];
+        let parts = match content["parts"].as_array() {
+            Some(p) => p,
+            None => return None,
+        };
+
+        let mut text_chunks = Vec::new();
+        let mut tool_call_chunks: Vec<ToolCallDelta> = Vec::new();
+        let mut has_finish_reason = false;
+        let mut finish_reason_str = String::new();
+
+        for part in parts {
+            // 文本增量
+            if let Some(text) = part["text"].as_str() {
+                if !text.is_empty() {
+                    text_chunks.push(text);
+                }
+            }
+
+            // 函数调用
+            if let Some(fc) = part.get("functionCall") {
+                let name = fc["name"].as_str().unwrap_or("").to_string();
+                let args = fc["args"].clone();
+
+                let args_str = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+
+                // 检查是否和 pending_tool_call 同名
+                if let Some((_id, existing_name, ref existing_args)) = &self.pending_tool_call {
+                    if *existing_name == name {
+                        // 追加参数
+                        let merged = format!("{}{}", existing_args, args_str);
+                        self.pending_tool_call = Some((
+                            format!("call_{}", self.tool_call_count),
+                            name,
+                            merged,
+                        ));
+                        // 发送增量参数
+                        tool_call_chunks.push(ToolCallDelta {
+                            index: self.tool_call_count,
+                            id: None,
+                            name: None,
+                            arguments: Some(args_str),
+                        });
+                        continue;
+                    }
+                }
+
+                // 新的工具调用
+                self.tool_call_count += 1;
+                let id = format!("call_{}", self.tool_call_count);
+                self.pending_tool_call = Some((id.clone(), name.clone(), args_str.clone()));
+
+                tool_call_chunks.push(ToolCallDelta {
+                    index: self.tool_call_count,
+                    id: Some(id),
+                    name: Some(name),
+                    arguments: Some(args_str),
+                });
+            }
+
+            // 函数响应（通常不需要输出）
+            if part.get("functionResponse").is_some() {
+                // 忽略
+            }
+        }
+
+        // 检查 finishReason
+        if let Some(fr) = first["finishReason"].as_str() {
+            has_finish_reason = true;
+            finish_reason_str = map_gemini_finish_reason(Some(fr));
+        }
+
+        // 提取 usage
+        let usage = parsed.get("usageMetadata").map(|um| Usage {
+            prompt_tokens: token_u32(Some(um), "promptTokenCount"),
+            completion_tokens: token_u32(Some(um), "candidatesTokenCount"),
+            total_tokens: token_u32(Some(um), "totalTokenCount"),
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+        });
+
+        // 计算文本增量
+        let new_full_text = text_chunks
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join("");
+
+        let incremental_text = if !new_full_text.is_empty() {
+            // 如果 new_full_text 以 accumulated_text 开头，取增量
+            if new_full_text.starts_with(&self.accumulated_text) {
+                new_full_text[self.accumulated_text.len()..].to_string()
+            } else {
+                // 重置累积文本
+                self.accumulated_text = new_full_text.clone();
+                new_full_text.clone()
+            }
+        } else {
+            String::new()
+        };
+
+        if !incremental_text.is_empty() {
+            self.accumulated_text.push_str(&incremental_text);
+        }
+
+        // 构建输出
+        if incremental_text.is_empty()
+            && tool_call_chunks.is_empty()
+            && !has_finish_reason
+            && usage.is_none()
+        {
+            return None;
+        }
+
+        let delta = DeltaMessage {
+            content: if incremental_text.is_empty() {
+                None
+            } else {
+                Some(incremental_text)
+            },
+            tool_calls: if tool_call_chunks.is_empty() {
+                None
+            } else {
+                Some(tool_call_chunks)
+            },
+            thinking: None,
+            reasoning_content: None,
+        };
+
+        let finish_reason_option = if has_finish_reason {
+            if finish_reason_str.is_empty() {
+                None
+            } else {
+                Some(finish_reason_str)
+            }
+        } else {
+            None
+        };
+
+        Some(Ok(ChatStreamChunk {
+            id: String::new(),
+            model: self.model.clone(),
+            choices: vec![StreamChoice {
+                index: 0,
+                delta,
+                finish_reason: finish_reason_option,
+            }],
+            usage,
+        }))
+    }
+}
+
+impl Stream for GeminiSseStream {
+    type Item = ModelResult<ChatStreamChunk>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        loop {
+            if this.done {
+                return Poll::Ready(None);
+            }
+
+            // 尝试从缓冲区提取完整的 SSE 事件
+            if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+                // 解析 SSE 事件中的 data 行
+                for line in event_text.lines() {
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        let data = data.trim();
+                        if data.is_empty() {
+                            continue;
+                        }
+                        if let Some(result) = this.parse_event(data) {
+                            return Poll::Ready(Some(result));
+                        }
+                        // 事件不产生输出，继续提取
+                        continue;
+                    }
+                }
+                // 没有有效的 data 行，继续提取下一个事件
+                continue;
+            }
+
+            // 缓冲区中没有完整事件，从底层流读取更多数据
+            match this.stream.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    // 缓冲区上限保护
+                    if this.buffer.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(ModelError::ParseError(format!(
+                            "SSE 缓冲区超过上限 ({} bytes)，上游数据格式异常（缺少事件分隔符）",
+                            SSE_MAX_BUFFER_SIZE
+                        )))));
+                    }
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    this.buffer.push_str(&text.replace("\r\n", "\n"));
+                    continue;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Some(Err(ModelError::HttpError(e))));
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => {
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
 // DeepSeek 提供商实现
 // =============================================================================
 
@@ -3050,6 +3939,878 @@ impl ModelProvider for OllamaProvider {
 }
 
 // =============================================================================
+// AWS Bedrock 提供商实现
+// =============================================================================
+
+/// AWS SigV4 签名结果
+struct SigV4Signature {
+    authorization: String,
+    amz_date: String,
+    content_sha256: String,
+}
+
+/// 计算 SHA-256 哈希并返回 hex 编码
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+/// 计算 HMAC-SHA256 并返回原始字节
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key)
+        .expect("HMAC can take key of any size");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// 计算 AWS SigV4 签名
+///
+/// 简化的 SigV4 实现，使用 HMAC-SHA256 计算签名。
+/// 构建 Canonical Request → StringToSign → Signing Key → Signature。
+fn sign_aws_request(
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+    method: &str,
+    uri: &str,
+    body: &[u8],
+) -> SigV4Signature {
+    let now = chrono::Utc::now();
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let service = "bedrock";
+    let content_sha256 = sha256_hex(body);
+
+    let host = format!("bedrock-runtime.{}.amazonaws.com", region);
+    let canonical_headers = format!(
+        "content-type:application/json\nhost:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
+        host, content_sha256, amz_date
+    );
+    let signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date";
+
+    let canonical_request = format!(
+        "{}\n{}\n\n{}\n{}\n{}",
+        method, uri, canonical_headers, signed_headers, content_sha256
+    );
+
+    let credential_scope = format!("{}/{}/{}/aws4_request", date_stamp, region, service);
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+        amz_date,
+        credential_scope,
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let k_date = hmac_sha256(format!("AWS4{}", secret_key).as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+        access_key, credential_scope, signed_headers, signature
+    );
+
+    SigV4Signature {
+        authorization,
+        amz_date,
+        content_sha256,
+    }
+}
+
+/// AWS Bedrock API 提供商
+///
+/// 通过 AWS Bedrock Converse API 访问 Claude 等模型。
+/// 使用 AWS SigV4 签名认证，需要 AWS_ACCESS_KEY_ID 和 AWS_SECRET_ACCESS_KEY 环境变量。
+pub struct BedrockProvider {
+    /// 提供商配置
+    config: ProviderConfig,
+
+    /// HTTP 客户端
+    client: reqwest::Client,
+}
+
+impl BedrockProvider {
+    /// 创建新的 Bedrock 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        let _access_key = config
+            .api_key
+            .as_ref()
+            .ok_or_else(|| ModelError::MissingApiKey("AWS_ACCESS_KEY_ID 未配置".to_string()))?;
+
+        let _secret_key = config
+            .secret_key
+            .as_ref()
+            .ok_or_else(|| ModelError::MissingApiKey("AWS_SECRET_ACCESS_KEY 未配置".to_string()))?;
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "Content-Type",
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+
+        let client = build_shared_client_builder()
+            .default_headers(headers)
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .map_err(ModelError::HttpError)?;
+
+        Ok(Self { config, client })
+    }
+
+    /// 从 base_url 提取 AWS 区域
+    fn region(&self) -> &str {
+        // base_url: https://bedrock-runtime.{region}.amazonaws.com
+        self.config
+            .base_url
+            .trim_start_matches("https://bedrock-runtime.")
+            .trim_end_matches(".amazonaws.com")
+            .trim_end_matches('/')
+    }
+
+    /// 构建 Converse API URL
+    fn converse_url(&self, model: &str, stream: bool) -> String {
+        let action = if stream {
+            "converse-stream"
+        } else {
+            "converse"
+        };
+        format!(
+            "{}/model/{}/{}",
+            self.config.base_url.trim_end_matches('/'),
+            model,
+            action
+        )
+    }
+
+    /// 将通用消息格式转换为 Bedrock Converse API 格式
+    ///
+    /// Bedrock Converse API 的消息格式：
+    /// - system 消息提取到请求体的 system 字段
+    /// - user 消息：`{"role": "user", "content": [{"text": "..."}]}`
+    /// - assistant 消息：`{"role": "assistant", "content": [{"text": "..."}, ...]}`
+    /// - tool 结果：`{"role": "user", "content": [{"toolResult": {...}}]}`
+    fn convert_messages(
+        &self,
+        messages: &[ChatMessage],
+    ) -> (Vec<serde_json::Value>, Option<serde_json::Value>) {
+        let mut result = Vec::new();
+        let mut system_parts: Vec<String> = Vec::new();
+
+        for m in messages {
+            match m.role.as_str() {
+                "system" => {
+                    system_parts.push(m.content.as_text());
+                }
+                "user" => {
+                    let content = self.content_to_blocks(&m.content);
+                    result.push(serde_json::json!({
+                        "role": "user",
+                        "content": content,
+                    }));
+                }
+                "assistant" => {
+                    let mut content_blocks = Vec::new();
+                    let text = m.content.as_text();
+                    if !text.is_empty() {
+                        content_blocks.push(serde_json::json!({"text": text}));
+                    }
+                    if let Some(tool_calls) = &m.tool_calls {
+                        for tc in tool_calls {
+                            let input: serde_json::Value =
+                                serde_json::from_str(&tc.function.arguments)
+                                    .unwrap_or(serde_json::Value::Null);
+                            content_blocks.push(serde_json::json!({
+                                "toolUse": {
+                                    "toolUseId": tc.id,
+                                    "name": tc.function.name,
+                                    "input": input,
+                                }
+                            }));
+                        }
+                    }
+                    result.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": content_blocks,
+                    }));
+                }
+                "tool" => {
+                    let tool_use_id = m.tool_call_id.clone().unwrap_or_default();
+                    let content_text = m.content.as_text();
+                    // 尝试解析 JSON 内容，否则作为纯文本
+                    let tool_content: serde_json::Value =
+                        serde_json::from_str(&content_text).unwrap_or(serde_json::Value::String(
+                            content_text,
+                        ));
+                    result.push(serde_json::json!({
+                        "role": "user",
+                        "content": [{
+                            "toolResult": {
+                                "toolUseId": tool_use_id,
+                                "content": [{"text": tool_content.to_string()}],
+                            }
+                        }],
+                    }));
+                }
+                _ => {}
+            }
+        }
+
+        let system = if system_parts.is_empty() {
+            None
+        } else {
+            Some(serde_json::json!(
+                system_parts
+                    .into_iter()
+                    .map(|s| serde_json::json!({"text": s}))
+                    .collect::<Vec<_>>()
+            ))
+        };
+
+        (result, system)
+    }
+
+    /// 将 MessageContent 转换为 Bedrock content blocks
+    fn content_to_blocks(&self, content: &MessageContent) -> Vec<serde_json::Value> {
+        match content {
+            MessageContent::Text(text) => {
+                vec![serde_json::json!({"text": text})]
+            }
+            MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(serde_json::json!({"text": text})),
+                    ContentBlock::Image { source } => match source {
+                        ImageSource::Base64 { media_type, data } => {
+                            let format = media_type
+                                .strip_prefix("image/")
+                                .unwrap_or("png");
+                            Some(serde_json::json!({
+                                "image": {
+                                    "format": format,
+                                    "source": {
+                                        "bytes": data,
+                                    }
+                                }
+                            }))
+                        }
+                        ImageSource::Url { .. } => None,
+                    },
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// 将 OpenAI 格式的工具定义转换为 Bedrock Converse toolConfig 格式
+    fn convert_tools(tools: &[ToolDefinition]) -> Vec<serde_json::Value> {
+        tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "toolSpec": {
+                        "name": t.function.name,
+                        "description": t.function.description,
+                        "inputSchema": {
+                            "json": t.function.parameters,
+                        }
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// 列出可用模型
+    ///
+    /// 调用 Bedrock ListFoundationModels API 获取可用模型列表。
+    /// 如果 API 调用失败，回退到配置中的可用模型列表。
+    pub async fn list_models(&self) -> ModelResult<Vec<String>> {
+        let region = self.region();
+        let url = format!(
+            "https://bedrock.{}.amazonaws.com/foundation-models",
+            region
+        );
+        let uri = "/foundation-models";
+        let body = b"";
+        let access_key = self.config.api_key.as_deref().unwrap_or("");
+        let secret_key = self.config.secret_key.as_deref().unwrap_or("");
+        let sig = sign_aws_request(access_key, secret_key, region, "GET", uri, body);
+
+        let response = request_with_retry(
+            &self.client,
+            self.client
+                .get(&url)
+                .header("Authorization", &sig.authorization)
+                .header("x-amz-date", &sig.amz_date)
+                .header("x-amz-content-sha256", &sig.content_sha256),
+            DEFAULT_MAX_RETRIES,
+        )
+        .await?;
+
+        let body: serde_json::Value = tokio::time::timeout(
+            std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+            response.json(),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
+        })?
+        .map_err(ModelError::HttpError)?;
+
+        let models: Vec<String> = body["modelSummaries"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| {
+                        m["modelId"].as_str().map(|s| s.to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if models.is_empty() {
+            Ok(self.config.available_models.clone())
+        } else {
+            Ok(models)
+        }
+    }
+
+    /// 验证 API Key 是否有效
+    ///
+    /// 通过尝试列出模型来验证 AWS 凭证的有效性。
+    pub async fn validate_api_key(&self) -> ModelResult<bool> {
+        match self.list_models().await {
+            Ok(models) => {
+                tracing::info!(
+                    "AWS Bedrock 凭证验证成功，可用模型数: {}",
+                    models.len()
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                tracing::warn!("AWS Bedrock 凭证验证失败: {}", e);
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ModelProvider for BedrockProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        let model = if request.model.is_empty() {
+            self.config.default_model.clone()
+        } else {
+            request.model.clone()
+        };
+        let url = self.converse_url(&model, false);
+        let (messages, system) = self.convert_messages(&request.messages);
+
+        let mut body = serde_json::json!({
+            "messages": messages,
+            "inferenceConfig": {
+                "maxTokens": request.max_tokens.unwrap_or(4096),
+            },
+        });
+
+        if let Some(sys) = system {
+            body["system"] = sys;
+        }
+
+        if let Some(ref tools) = request.tools {
+            if !tools.is_empty() {
+                body["toolConfig"] = serde_json::json!({
+                    "tools": Self::convert_tools(tools),
+                });
+            }
+        }
+
+        if let Some(temperature) = request.temperature {
+            body["inferenceConfig"]["temperature"] = serde_json::json!(temperature);
+        }
+
+        let body_bytes =
+            serde_json::to_vec(&body).map_err(|e| ModelError::ParseError(e.to_string()))?;
+        let access_key = self.config.api_key.as_deref().unwrap_or("");
+        let secret_key = self.config.secret_key.as_deref().unwrap_or("");
+        let region = self.region();
+        let uri = format!("/model/{}/converse", model);
+        let sig = sign_aws_request(access_key, secret_key, region, "POST", &uri, &body_bytes);
+
+        tracing::debug!(
+            "Bedrock Converse API 请求: {} ({} 条消息)",
+            model,
+            request.messages.len()
+        );
+
+        let response = request_with_retry(
+            &self.client,
+            self.client
+                .post(&url)
+                .header("Authorization", &sig.authorization)
+                .header("x-amz-date", &sig.amz_date)
+                .header("x-amz-content-sha256", &sig.content_sha256)
+                .body(body_bytes),
+            DEFAULT_MAX_RETRIES,
+        )
+        .await?;
+
+        let bedrock_response: serde_json::Value = tokio::time::timeout(
+            std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+            response.json(),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!(
+                "响应体读取超时（{}秒）",
+                BODY_READ_TIMEOUT_SECS
+            ))
+        })?
+        .map_err(ModelError::HttpError)?;
+
+        // 解析响应
+        let output = &bedrock_response["output"];
+        let message = &output["message"];
+        let content_array = message["content"].as_array();
+
+        let content = content_array
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|block| block["text"].as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+            .unwrap_or_default();
+
+        let tool_calls: Vec<ToolCall> = content_array
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|block| {
+                        let tool_use = block.get("toolUse")?;
+                        Some(ToolCall {
+                            id: tool_use["toolUseId"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                            call_type: "function".to_string(),
+                            function: FunctionCall {
+                                name: tool_use["name"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string(),
+                                arguments: serde_json::to_string(&tool_use["input"])
+                                    .unwrap_or_else(|_| "{}".to_string()),
+                            },
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let usage = bedrock_response["usage"].clone();
+        let response_id = bedrock_response["ResponseMetadata"]["RequestId"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string();
+
+        let assistant_message = if tool_calls.is_empty() {
+            ChatMessage::assistant(content)
+        } else {
+            ChatMessage::assistant_with_tools(content, tool_calls)
+        };
+
+        Ok(ChatResponse {
+            id: response_id,
+            model,
+            choices: vec![Choice {
+                index: 0,
+                message: assistant_message,
+                finish_reason: map_anthropic_finish_reason(
+                    bedrock_response["stopReason"].as_str(),
+                ),
+            }],
+            usage: Usage {
+                prompt_tokens: token_u32(Some(&usage), "inputTokens"),
+                completion_tokens: token_u32(Some(&usage), "outputTokens"),
+                total_tokens: token_u32(Some(&usage), "totalTokens"),
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            },
+            thinking: None,
+        })
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Bedrock
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        &self.config
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let model = if request.model.is_empty() {
+            self.config.default_model.clone()
+        } else {
+            request.model.clone()
+        };
+        let url = self.converse_url(&model, true);
+        let (messages, system) = self.convert_messages(&request.messages);
+
+        let mut body = serde_json::json!({
+            "messages": messages,
+            "inferenceConfig": {
+                "maxTokens": request.max_tokens.unwrap_or(4096),
+            },
+        });
+
+        if let Some(sys) = system {
+            body["system"] = sys;
+        }
+
+        if let Some(ref tools) = request.tools {
+            if !tools.is_empty() {
+                body["toolConfig"] = serde_json::json!({
+                    "tools": Self::convert_tools(tools),
+                });
+            }
+        }
+
+        if let Some(temperature) = request.temperature {
+            body["inferenceConfig"]["temperature"] = serde_json::json!(temperature);
+        }
+
+        let body_bytes =
+            serde_json::to_vec(&body).map_err(|e| ModelError::ParseError(e.to_string()))?;
+        let access_key = self.config.api_key.as_deref().unwrap_or("");
+        let secret_key = self.config.secret_key.as_deref().unwrap_or("");
+        let region = self.region();
+        let uri = format!("/model/{}/converse-stream", model);
+        let sig = sign_aws_request(access_key, secret_key, region, "POST", &uri, &body_bytes);
+
+        tracing::debug!(
+            "Bedrock Converse Stream API 请求: {} ({} 条消息)",
+            model,
+            request.messages.len()
+        );
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
+            request_with_retry(
+                &self.client,
+                self.client
+                    .post(&url)
+                    .header("Authorization", &sig.authorization)
+                    .header("x-amz-date", &sig.amz_date)
+                    .header("x-amz-content-sha256", &sig.content_sha256)
+                    .body(body_bytes),
+                DEFAULT_MAX_RETRIES,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!(
+                "流式推理超时（{}秒）",
+                STREAM_TIMEOUT_SECS
+            ))
+        })??;
+
+        let byte_stream = response.bytes_stream().boxed();
+        let sse_stream = BedrockSseStream::new(byte_stream);
+
+        Ok(Box::new(sse_stream))
+    }
+}
+
+// =============================================================================
+// Bedrock SSE 流解析器
+// =============================================================================
+
+/// Bedrock Converse Stream SSE 流解析器
+///
+/// 解析 Bedrock Converse Stream API 的 SSE 事件格式：
+/// - `messageStart` → 消息开始（提取 role）
+/// - `contentBlockStart` → 内容块开始（toolUse 块产生 ToolCallDelta）
+/// - `contentBlockDelta` → 内容增量（text / toolUse.input）
+/// - `contentBlockStop` → 内容块结束
+/// - `messageStop` → 消息结束（提取 stopReason）
+/// - `metadata` → 元数据（提取 usage 信息）
+pub struct BedrockSseStream {
+    /// 底层字节流
+    stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    /// 行缓冲区
+    buffer: String,
+    /// 消息 ID
+    message_id: String,
+    /// 模型名称
+    model: String,
+    /// 是否完成
+    done: bool,
+    /// 输入 Token 数
+    input_tokens: u32,
+    /// 输出 Token 数
+    output_tokens: u32,
+    /// 停止原因
+    stop_reason: Option<String>,
+}
+
+impl BedrockSseStream {
+    /// 创建新的 Bedrock SSE 流解析器
+    pub fn new(
+        stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    ) -> Self {
+        Self {
+            stream,
+            buffer: String::new(),
+            message_id: String::new(),
+            model: String::new(),
+            done: false,
+            input_tokens: 0,
+            output_tokens: 0,
+            stop_reason: None,
+        }
+    }
+
+    /// 解析 Bedrock SSE 事件并转换为 ChatStreamChunk
+    fn parse_event(
+        &mut self,
+        event_type: &str,
+        data: &str,
+    ) -> Option<ModelResult<ChatStreamChunk>> {
+        let parsed: serde_json::Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(Err(ModelError::ParseError(format!(
+                    "解析 Bedrock SSE 事件失败: {}",
+                    e
+                ))));
+            }
+        };
+
+        match event_type {
+            "messageStart" => {
+                self.message_id = chrono::Utc::now()
+                    .format("%Y%m%d%H%M%S%3f")
+                    .to_string();
+                None
+            }
+            "contentBlockStart" => {
+                let index = saturating_u32(parsed["contentBlockIndex"].as_u64().unwrap_or(0));
+                // 检查是否是 toolUse 块
+                if let Some(tool_use) = parsed["start"].get("toolUse") {
+                    let id = tool_use["toolUseId"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    let name = tool_use["name"].as_str().unwrap_or("").to_string();
+                    Some(Ok(ChatStreamChunk {
+                        id: self.message_id.clone(),
+                        model: self.model.clone(),
+                        choices: vec![StreamChoice {
+                            index: 0,
+                            delta: DeltaMessage {
+                                content: None,
+                                tool_calls: Some(vec![ToolCallDelta {
+                                    index,
+                                    id: Some(id),
+                                    name: Some(name),
+                                    arguments: None,
+                                }]),
+                                thinking: None,
+                                reasoning_content: None,
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                    }))
+                } else {
+                    None
+                }
+            }
+            "contentBlockDelta" => {
+                let index = saturating_u32(parsed["contentBlockIndex"].as_u64().unwrap_or(0));
+                let delta = &parsed["delta"];
+
+                // 文本增量
+                if let Some(text) = delta["text"].as_str() {
+                    Some(Ok(ChatStreamChunk {
+                        id: self.message_id.clone(),
+                        model: self.model.clone(),
+                        choices: vec![StreamChoice {
+                            index: 0,
+                            delta: DeltaMessage {
+                                content: Some(text.to_string()),
+                                tool_calls: None,
+                                thinking: None,
+                                reasoning_content: None,
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                    }))
+                }
+                // 工具调用参数增量
+                else if let Some(input) = delta["toolUse"]["input"].as_str() {
+                    Some(Ok(ChatStreamChunk {
+                        id: self.message_id.clone(),
+                        model: self.model.clone(),
+                        choices: vec![StreamChoice {
+                            index: 0,
+                            delta: DeltaMessage {
+                                content: None,
+                                tool_calls: Some(vec![ToolCallDelta {
+                                    index,
+                                    id: None,
+                                    name: None,
+                                    arguments: Some(input.to_string()),
+                                }]),
+                                thinking: None,
+                                reasoning_content: None,
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                    }))
+                } else {
+                    None
+                }
+            }
+            "contentBlockStop" => {
+                // 内容块结束，不需要输出
+                None
+            }
+            "messageStop" => {
+                let stop_reason = map_anthropic_finish_reason(
+                    parsed["stopReason"].as_str(),
+                );
+                self.stop_reason = Some(stop_reason.clone());
+                Some(Ok(ChatStreamChunk {
+                    id: self.message_id.clone(),
+                    model: self.model.clone(),
+                    choices: vec![StreamChoice {
+                        index: 0,
+                        delta: DeltaMessage {
+                            content: None,
+                            tool_calls: None,
+                            thinking: None,
+                            reasoning_content: None,
+                        },
+                        finish_reason: Some(stop_reason),
+                    }],
+                    usage: None,
+                }))
+            }
+            "metadata" => {
+                self.input_tokens = token_u32(Some(&parsed["usage"]), "inputTokens");
+                self.output_tokens = token_u32(Some(&parsed["usage"]), "outputTokens");
+                let total = token_u32(Some(&parsed["usage"]), "totalTokens");
+                Some(Ok(ChatStreamChunk {
+                    id: self.message_id.clone(),
+                    model: self.model.clone(),
+                    choices: vec![StreamChoice {
+                        index: 0,
+                        delta: DeltaMessage {
+                            content: None,
+                            tool_calls: None,
+                            thinking: None,
+                            reasoning_content: None,
+                        },
+                        finish_reason: self.stop_reason.clone(),
+                    }],
+                    usage: Some(Usage {
+                        prompt_tokens: self.input_tokens,
+                        completion_tokens: self.output_tokens,
+                        total_tokens: total,
+                        cache_read_input_tokens: 0,
+                        cache_creation_input_tokens: 0,
+                    }),
+                }))
+            }
+            "error" => {
+                let error_msg = parsed["error"]["message"]
+                    .as_str()
+                    .unwrap_or("未知 Bedrock SSE 错误");
+                tracing::error!("Bedrock SSE 错误事件: {}", error_msg);
+                Some(Err(ModelError::ApiError(format!(
+                    "Bedrock SSE 错误: {}",
+                    error_msg
+                ))))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Stream for BedrockSseStream {
+    type Item = ModelResult<ChatStreamChunk>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        loop {
+            if this.done {
+                return Poll::Ready(None);
+            }
+
+            if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+                let mut event_type = "";
+                let mut data = "";
+
+                for line in event_text.lines() {
+                    if let Some(et) = line.strip_prefix("event: ") {
+                        event_type = et.trim();
+                    } else if let Some(d) = line.strip_prefix("data: ") {
+                        data = d.trim();
+                    }
+                }
+
+                if !data.is_empty() {
+                    if let Some(result) = this.parse_event(event_type, data) {
+                        return Poll::Ready(Some(result));
+                    }
+                    continue;
+                }
+
+                continue;
+            }
+
+            match this.stream.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    if this.buffer.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(ModelError::ParseError(format!(
+                            "SSE 缓冲区超过上限 ({} bytes)，上游数据格式异常（缺少事件分隔符）",
+                            SSE_MAX_BUFFER_SIZE
+                        )))));
+                    }
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    this.buffer.push_str(&text.replace("\r\n", "\n"));
+                    continue;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Some(Err(ModelError::HttpError(e))));
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => {
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
 // 创建提供商工厂函数
 // =============================================================================
 
@@ -3084,6 +4845,12 @@ pub fn create_provider(config: ProviderConfig) -> ModelResult<Arc<dyn ModelProvi
         }
         ProviderType::Groq => {
             Ok(Arc::new(GroqProvider::new(config)?))
+        }
+        ProviderType::Gemini => {
+            Ok(Arc::new(GeminiProvider::new(config)?))
+        }
+        ProviderType::Bedrock => {
+            Ok(Arc::new(BedrockProvider::new(config)?))
         }
         // 新增提供商均兼容 OpenAI 格式，复用 OpenAiProvider
         ProviderType::Mistral

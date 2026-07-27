@@ -34,9 +34,20 @@ pub use failover::{
 };
 pub use provider::{
     create_provider, detect_ollama_capabilities, fresh_transport_client, shared_http_client,
-    AnthropicProvider, DeepSeekProvider, GroqProvider, ModelProvider, OllamaCapabilities,
-    OllamaModelInfo, OllamaProvider, OpenAiProvider, OpenRouterProvider, ProviderConfig,
-    ProviderType, QwenProvider, WenxinProvider, ZhipuProvider,
+    AnthropicProvider, BedrockProvider, DeepSeekProvider, GeminiProvider, GroqProvider,
+    ModelProvider, OllamaCapabilities, OllamaModelInfo, OllamaProvider, OpenAiProvider,
+    OpenRouterProvider, ProviderConfig, ProviderType, QwenProvider, WenxinProvider, ZhipuProvider,
 };
 pub use router::ModelRouter;
 pub use types::*;
+
+// 重新导出 Embedding 相关类型
+pub use embedding::{
+    batch_cosine_similarity, cosine_similarity, create_best_embedder, current_backend, embed,
+    embed_batch, embed_cache_stats, find_similar, is_model_available, set_global_embedder,
+    Embedder, EmbeddingEntry, EmbeddingIndex, EmbeddingVec, LocalEmbedder, EMBEDDING_DIM,
+};
+
+// ONNX Embedder（仅在启用 onnx-embedding feature 时可用）
+#[cfg(feature = "onnx-embedding")]
+pub use embedding::OnnxEmbedder;

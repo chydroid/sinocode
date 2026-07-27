@@ -1659,6 +1659,26 @@ impl ToolRegistry {
             })),
         )?;
 
+        self.register(
+            Tool::new(
+                "read_pdf",
+                "读取 PDF 文件内容，提取文本。支持指定页码范围。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_timeout(60)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "PDF 文件绝对路径"},
+                    "start_page": {"type": "integer", "description": "起始页码（1-based，可选，默认为第 1 页）"},
+                    "end_page": {"type": "integer", "description": "结束页码（1-based，可选，默认为最后一页）"}
+                },
+                "required": ["file_path"]
+            })),
+        )?;
+
         // ── 代码审查工具（优先级 P0-P3 裁决）──
         self.register(
             Tool::new(

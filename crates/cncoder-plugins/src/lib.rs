@@ -11,6 +11,7 @@ pub mod compat;
 pub mod config_import;
 pub mod error;
 pub mod hooks;
+pub mod import_config;
 pub mod marketplace;
 pub mod runtime;
 pub mod skills;
@@ -22,6 +23,9 @@ pub use error::{PluginError, PluginResult};
 pub use hooks::{
     AgentHookConfig, Hook, HookContext, HookEvent, HookLlmProvider, HookManager, HookResult,
     HookType,
+};
+pub use import_config::{
+    ConfigImporter, ImportDetail, ImportResult, ImportSource, ImportStatus,
 };
 pub use marketplace::{
     InstalledEntry, InstalledKind, MarketplaceClient, MarketplaceConfig, MarketplaceManifest,

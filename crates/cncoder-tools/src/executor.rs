@@ -2911,6 +2911,7 @@ async fn match_tool_and_execute(
         "clipboard_read" => execute_clipboard_read(args, context).await,
         "clipboard_write" => execute_clipboard_write(args, context).await,
         "read_image" => execute_read_image(args, context).await,
+        "read_pdf" => execute_read_pdf(args, context).await,
         "code_review" => execute_code_review(args, context).await,
         "note" => execute_note(args, context).await,
         "output_style" => execute_output_style(args, context).await,
@@ -11755,6 +11756,34 @@ async fn execute_read_image(
             base64_data
         ),
     ))
+}
+
+/// 执行 read_pdf：读取 PDF 文件内容，提取文本
+///
+/// 参数: file_path (必须) - PDF 文件路径
+///       start_page (可选) - 起始页码（1-based）
+///       end_page (可选) - 结束页码（1-based）
+async fn execute_read_pdf(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
+        tool: "read_pdf".to_string(),
+        message: "缺少必需参数 file_path".to_string(),
+    })?;
+
+    let start_page = get_optional_u64_arg(args, "start_page");
+    let end_page = get_optional_u64_arg(args, "end_page");
+
+    let full_path = resolve_path(file_path, context)?;
+
+    match crate::pdf::read_pdf(&full_path, start_page, end_page) {
+        Ok(result) => Ok(ToolExecutionResult::success("read_pdf", result.text)),
+        Err(e) => {
+            let err_msg = format!("{}", e);
+            Ok(ToolExecutionResult::failure("read_pdf", err_msg))
+        }
+    }
 }
 
 /// 执行 code_review：优先级代码审查

@@ -6,8 +6,10 @@
 //! 3. 内置核心工具集
 //! 4. MCP 客户端（Phase 1+）
 
+pub mod batch;
 pub mod error;
 pub mod executor;
+pub mod fuzzy;
 pub mod gitignore;
 pub mod html_utils;
 pub mod hashline;
@@ -15,6 +17,7 @@ pub mod mcp;
 pub mod mcp_server;
 pub mod partition;
 pub mod patch;
+pub mod pdf;
 pub mod process_tree;
 pub mod registry;
 pub mod repo_map;

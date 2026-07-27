@@ -112,6 +112,10 @@ tree-sitter-java = "0.21"
 tree-sitter-c = "0.21"
 tree-sitter-cpp = "0.21"
 
+# ── ONNX 推理运行时（本地 Embedding）──
+tract-onnx = "0.21"
+tokenizers = "0.21"
+
 # ── 内部 crate 依赖 ──
 cncoder-core = { path = "crates/cncoder-core" }
 cncoder-models = { path = "crates/cncoder-models" }
@@ -145,3 +149,114 @@ opt-level = 1
 [profile.test]
 # 测试构建：启用一些优化以加速测试运行
 opt-level = 1
+
+# =============================================================================
+# Per-crate 编译优化（借鉴 jcode 策略）
+# =============================================================================
+# 对第三方计算密集型 crate 强制使用 opt-level=3，即使 dev/selfdev/test 构建也不降级。
+# 这些 crate 纯计算、依赖少、极少变动，优化一次后在迭代中缓存复用。
+# 自身代码保持 opt-level=0 保证快速增量编译。
+
+# ── 模糊匹配（字符级 DP，每次搜索都执行）──
+[profile.dev.package."cncoder-tools"]
+opt-level = 3
+
+# ── CodeGraph tree-sitter 解析（语法树构建，大文件开销大）──
+[profile.dev.package."tree-sitter"]
+opt-level = 3
+[profile.dev.package."tree-sitter-rust"]
+opt-level = 3
+[profile.dev.package."tree-sitter-python"]
+opt-level = 3
+[profile.dev.package."tree-sitter-javascript"]
+opt-level = 3
+[profile.dev.package."tree-sitter-typescript"]
+opt-level = 3
+[profile.dev.package."tree-sitter-go"]
+opt-level = 3
+[profile.dev.package."tree-sitter-java"]
+opt-level = 3
+[profile.dev.package."tree-sitter-c"]
+opt-level = 3
+[profile.dev.package."tree-sitter-cpp"]
+opt-level = 3
+
+# ── 正则表达式引擎（ripgrep 核心，grep/glob 工具高频使用）──
+[profile.dev.package."regex"]
+opt-level = 3
+[profile.dev.package."regex-automata"]
+opt-level = 3
+[profile.dev.package."regex-syntax"]
+opt-level = 3
+
+# ── 序列化/反序列化（serde/serde_json 在每次请求中执行）──
+[profile.dev.package."serde_json"]
+opt-level = 3
+[profile.dev.package."serde"]
+opt-level = 3
+
+# ── 哈希计算（SHA2 用于 Hashline 内容哈希编辑）──
+[profile.dev.package."sha2"]
+opt-level = 3
+[profile.dev.package."sha2-asm"]
+opt-level = 3
+
+# ── 文本差异比较（similar crate 用于 diff 渲染）──
+[profile.dev.package."similar"]
+opt-level = 3
+
+# ── SQLite（rusqlite 用于会话索引和 CodeGraph 存储）──
+[profile.dev.package."rusqlite"]
+opt-level = 3
+[profile.dev.package."libsqlite3-sys"]
+opt-level = 3
+
+# ── 内存分配器（hashbrown HashMap 用于全局注册表）──
+[profile.dev.package."hashbrown"]
+opt-level = 3
+
+# ── 字节处理（base64 编码/解码）──
+[profile.dev.package."base64"]
+opt-level = 3
+
+# ── 快速搜索（memchr SIMD 搜索）──
+[profile.dev.package."memchr"]
+opt-level = 3
+
+# ── ONNX 推理运行时（embedding 模型推理）──
+[profile.dev.package."tract-core"]
+opt-level = 3
+[profile.dev.package."tract-linalg"]
+opt-level = 3
+[profile.dev.package."tract-onnx"]
+opt-level = 3
+[profile.dev.package."tract-onnx-opl"]
+opt-level = 3
+[profile.dev.package."tract-hir"]
+opt-level = 3
+[profile.dev.package."tract-data"]
+opt-level = 3
+[profile.dev.package."tract-nnef"]
+opt-level = 3
+[profile.dev.package."ndarray"]
+opt-level = 3
+[profile.dev.package."tokenizers"]
+opt-level = 3
+
+# ── 测试构建也应用相同优化 ──
+[profile.test.package."tree-sitter"]
+opt-level = 3
+[profile.test.package."regex"]
+opt-level = 3
+[profile.test.package."regex-automata"]
+opt-level = 3
+[profile.test.package."serde_json"]
+opt-level = 3
+[profile.test.package."sha2"]
+opt-level = 3
+[profile.test.package."similar"]
+opt-level = 3
+[profile.test.package."rusqlite"]
+opt-level = 3
+[profile.test.package."memchr"]
+opt-level = 3

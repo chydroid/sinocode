@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-tools"
-version = "0.1.112"
+version = "0.1.113"
 edition = "2021"
 description = "CnCoder 工具系统：工具注册、执行引擎、内置工具集、MCP 客户端"
 authors = ["CnCoder Team"]
@@ -70,6 +70,9 @@ dirs = { workspace = true }
 cncoder-sandbox = { workspace = true }
 cncoder-models = { workspace = true }
 cncoder-codegraph = { workspace = true }
+
+# PDF 解析
+pdf-extract = "0.7"
 
 # 临时文件安全创建（防 symlink 攻击）
 tempfile = { workspace = true }
