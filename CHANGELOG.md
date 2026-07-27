@@ -4,6 +4,48 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.112] - 2026-07-27
+
+### 第14-17轮深度检查：TOCTOU 竞态修复与错误吞噬整治（R17-DEEP-002 ~ R17-DEEP-009 共 8 项）
+
+延续前几轮整治方向，本轮重点修复 TOCTOU 竞态条件、无界增长的集合（内存泄漏）、错误静默吞噬、文件大小检查窗口等问题。涉及 agent.rs、checkpoint.rs、uri_resolver.rs、files.rs、process_tree.rs、state.rs、main.rs。
+
+#### 修复 R17-DEEP-002: agent.rs failed_approaches 无界增长 [High]
+
+- **agent.rs**：3 处 `failed_approaches.push(format!("重复调用: {}", ...))` 缺少长度限制（行 5920、5962、7501），而其他 4 处 push 点均有 `if len > 5 { remove(0); }` 检查。长时间运行的 Agent 在 doom_loop 场景下会累积无限条目。统一添加长度限制（最多保留 5 条）。
+
+#### 修复 R17-DEEP-003: checkpoint.rs create_checkpoint TOCTOU 竞态 [Medium]
+
+- **checkpoint.rs**：`create_checkpoint` 中 3 次独立加锁（push meta、检查 len、获取 last description），push 和 len 检查之间有 `save_index().await`，存在 TOCTOU 竞态窗口。合并 push 和 len 检查到同一次锁内，消除竞态；同时直接使用本地 `description` 变量替代第三次加锁获取 last description。
+
+#### 修复 R17-DEEP-004: uri_resolver.rs agent_registry 无界增长（内存泄漏） [High]
+
+- **uri_resolver.rs**：`agent_registry` 全局静态 HashMap 在子代理完成后注册结果，但生产代码中**从未**调用 `unregister_agent_result_async` 清理（仅测试代码调用）。每个条目包含完整的子代理输出（`serde_json::Value`），长期运行的服务会持续累积导致内存无限增长。添加 `MAX_AGENT_REGISTRY_SIZE = 200` 容量上限，超过时清空旧条目。
+
+#### 修复 R17-DEEP-005: files.rs read_file TOCTOU 竞态与文件大小检查窗口 [High]
+
+- **files.rs**：`read_file` 先 `exists()`/`is_file()` 同步检查，再 `metadata()` 异步检查，再 `read_to_string()` 异步读取，三步之间文件可能被删除/替换/增长。且 `metadata.len()` 检查与 `read_to_string` 之间存在窗口，文件可能在检查通过后被追加写入超过 MAX_READ_SIZE，导致 OOM。改为直接 `File::open` + `take(MAX_READ_SIZE + 1)` 限制读取字节数，一次性消除竞态窗口。
+
+#### 修复 R17-DEEP-006: files.rs edit_file TOCTOU 竞态 [Low]
+
+- **files.rs**：`edit_file` 中 `path.exists()` 同步检查与 `read_to_string()` 异步读取之间存在 await 窗口，文件可能在检查后被删除。移除冗余的 `exists()` 检查，直接调用 `read_to_string` 并通过 `io::ErrorKind::NotFound` 判断文件是否存在。
+
+#### 修复 R17-DEEP-007: process_tree.rs 进程输出读取错误被静默吞噬 [Medium]
+
+- **process_tree.rs**：`run_command_with_process_tree_windows` 中 `let _ = out.read_to_end(&mut stdout)` 和 `let _ = err.read_to_end(&mut stderr)` 静默丢弃 I/O 错误。管道 I/O 错误会导致输出不完整，但函数仍返回 `Ok(Output { ... })`，调用方无法区分"命令无输出"和"输出读取失败"。改为记录 `warn!` 日志。
+
+#### 修复 R17-DEEP-008: state.rs/main.rs try_send 错误被静默吞噬 [Low]
+
+- **state.rs** / **main.rs**：`cancel_task` 和 shutdown 流程中 `let _ = tx.try_send(SseEvent::Error {...})` 完全吞噬发送错误。channel 满或客户端断连时错误被静默丢弃，取消/关闭通知可能丢失且不可见。改为 `if let Err(e) = ... { tracing::debug!(...); }` 记录日志。
+
+#### 修复 R17-DEEP-009: files.rs 临时文件清理错误被静默吞噬 [Low]
+
+- **files.rs**：`write_file` 和 `edit_file` 中 rename 失败后 `tokio::spawn` 清理临时文件，但 `let _ = tokio::fs::remove_file(...)` 吞噬清理错误，如果临时文件因权限或锁定无法删除，问题完全不可见。改为 `if let Err(e) = ... { tracing::warn!(...); }` 记录日志。
+
+#### 其他改进
+
+- **agent.rs**：修正 5 处 `hook_manager` 读锁注释的误导性描述。原注释声称"避免读锁跨 execute_hooks().await 长时间持有"，但实际读锁在 `execute_hooks` 期间一直持有。修正注释为准确描述：读锁会跨 await 持有，但由于使用 RwLock，多个并发调用可同时读取，仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
+
 ## [0.1.111] - 2026-07-26
 
 ### 第12-13轮深度检查：锁竞争优化与数据安全整治（R12-DEEP-008 ~ R13-DEEP-011 共 14 项）

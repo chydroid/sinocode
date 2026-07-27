@@ -21,7 +21,7 @@
 use crate::compaction_event::{
     record_global as record_compaction_event_global, CompactionEvent, CompactionTrigger,
 };
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::token_counter::TokenCounter;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::types::{ChatMessage, FunctionCall, MessageContent, ToolCall};
@@ -220,12 +220,55 @@ fn process_imports(content: &str, base_dir: &Path, depth: u32) -> String {
             } else {
                 base_dir.join(import_path)
             };
-            if let Ok(imported) = std::fs::read_to_string(&resolved) {
-                let imported_dir = resolved.parent().unwrap_or(base_dir);
-                let processed = process_imports(&imported, imported_dir, depth + 1);
-                result.push_str(&processed);
-                result.push('\n');
-                continue;
+            // R15-DEEP-040: 添加文件大小限制和读取失败日志。
+            // 1. 大小限制：防止恶意/误写的 CNCODER.md 引用超大文件（如 /dev/zero）
+            //    导致进程 OOM 崩溃。1MB 足以容纳任何合理的指令文件。
+            // 2. 读取失败日志：原实现 if let Ok(...) 静默跳过读取失败，
+            //    用户无法感知导入路径错误（如拼写错误、权限不足）。
+            match std::fs::metadata(&resolved) {
+                Ok(meta) => {
+                    const MAX_IMPORT_SIZE: u64 = 1024 * 1024; // 1MB
+                    if meta.len() > MAX_IMPORT_SIZE {
+                        tracing::warn!(
+                            "导入文件过大，已跳过: {} ({} bytes > {} bytes 上限)",
+                            resolved.display(),
+                            meta.len(),
+                            MAX_IMPORT_SIZE
+                        );
+                        result.push_str(line);
+                        result.push('\n');
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "导入路径不存在或无法访问: {} : {}",
+                        resolved.display(),
+                        e
+                    );
+                    result.push_str(line);
+                    result.push('\n');
+                    continue;
+                }
+            }
+            match std::fs::read_to_string(&resolved) {
+                Ok(imported) => {
+                    let imported_dir = resolved.parent().unwrap_or(base_dir);
+                    let processed = process_imports(&imported, imported_dir, depth + 1);
+                    result.push_str(&processed);
+                    result.push('\n');
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "导入文件读取失败: {} : {}",
+                        resolved.display(),
+                        e
+                    );
+                    result.push_str(line);
+                    result.push('\n');
+                    continue;
+                }
             }
         }
         result.push_str(line);
@@ -3389,14 +3432,25 @@ pub fn emergency_strip_large_images_with_options(
                                     text: "[Latest image omitted during emergency context recovery to fit provider payload limit]".to_string(),
                                 };
                                 stripped += 1;
-                                // bytes_freed 用于诊断；此处为最后一次剥离，不再需要判断
-                                let _ = bytes_freed.wrapping_add(img_bytes);
+                                // bytes_freed 用于诊断；更新累计释放字节数
+                                // R14-DEEP-015: 修复笔误，原 `let _ = bytes_freed.wrapping_add(img_bytes)`
+                                // 丢弃了计算结果导致 bytes_freed 未更新
+                                bytes_freed = bytes_freed.wrapping_add(img_bytes);
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    if stripped > 0 {
+        tracing::debug!(
+            "紧急图片剥离完成: stripped={}, bytes_freed={}, bytes_to_free={}",
+            stripped,
+            bytes_freed,
+            bytes_to_free
+        );
     }
 
     stripped
@@ -3444,6 +3498,13 @@ pub fn hard_compact_with_binary_decrease(
     // 起始保留轮数：不超过 active_len - 1
     let mut turns_to_keep = RECENT_TURNS_TO_KEEP.min(active_len.saturating_sub(1));
 
+    // R16-DEEP-046: 将消息克隆移到循环外，避免每次迭代都克隆全部消息
+    // （消息内容在循环中不变，只有 turns_to_keep/cutoff 变化）
+    let active_slice: Vec<ChatMessage> = conversation_messages
+        .iter()
+        .map(|m| (*m).clone())
+        .collect();
+
     loop {
         // 计算初步 cutoff（在 conversation_messages 索引空间）
         let initial_cutoff = active_len.saturating_sub(turns_to_keep);
@@ -3451,10 +3512,6 @@ pub fn hard_compact_with_binary_decrease(
         // 应用 safe_compaction_cutoff 确保 tool_use/tool_result 配对
         // 注意：safe_compaction_cutoff 接收完整的 messages 切片，我们需要构造一个
         // 仅含对话消息的切片，然后在 active 索引空间内计算
-        let active_slice: Vec<ChatMessage> = conversation_messages
-            .iter()
-            .map(|m| (*m).clone())
-            .collect();
         let safe_cutoff = safe_compaction_cutoff(&active_slice, initial_cutoff);
 
         if safe_cutoff == 0 && initial_cutoff > 0 {
@@ -3715,7 +3772,9 @@ impl CheckpointManager {
         } else {
             content
         };
-        std::fs::write(self.checkpoint_path(), truncated)?;
+        // R15-DEEP-029: 改用原子写入，避免写入过程中崩溃导致 checkpoint 损坏，
+        // 下次会话恢复时上下文断裂。
+        cncoder_tools::atomic_write_file_sync(&self.checkpoint_path(), truncated.as_bytes())?;
         debug!("Checkpoint 已保存 ({} 字符)", truncated.chars().count()); // R13-F15: 显示字符数而非字节数
         Ok(())
     }
@@ -3744,7 +3803,22 @@ impl CheckpointManager {
     /// 将重要信息（用户偏好、关键决策等）追加到项目级持久记忆
     pub fn append_memory(&self, entry: &str) -> CoreResult<()> {
         self.ensure_dir()?;
-        let existing = self.load_memory().unwrap_or_default();
+        // R15-DEEP-030: 修复 load_memory 失败导致用户记忆被清空的严重 bug。
+        // 原实现 load_memory().unwrap_or_default() 在文件读取失败（权限/IO 错误）时
+        // 静默返回空字符串，随后整体写回会覆盖原有记忆，一次磁盘故障即清空用户全部记忆。
+        // 修复：直接读取并区分"文件不存在"（正常，返回空）和"读取失败"（错误，向上传递）。
+        let existing = match std::fs::read_to_string(self.memory_path()) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                tracing::error!(
+                    "读取 MEMORY.md 失败 ({}): {}，拒绝写入以保护已有记忆",
+                    self.memory_path().display(),
+                    e
+                );
+                return Err(CoreError::IoError(e));
+            }
+        };
         let mut content = existing;
         if !content.is_empty() && !content.ends_with('\n') {
             content.push('\n');
@@ -3767,7 +3841,8 @@ impl CheckpointManager {
             }
             content = format!("...[早期记忆已截断]...\n{}", &content[start..]);
         }
-        std::fs::write(self.memory_path(), &content)?;
+        // R15-DEEP-030: 改用原子写入，避免写入过程中崩溃导致 MEMORY.md 损坏。
+        cncoder_tools::atomic_write_file_sync(&self.memory_path(), content.as_bytes())?;
         debug!("MEMORY.md 已追加 ({} 字符)", content.chars().count()); // R13-F15: 显示字符数而非字节数
         Ok(())
     }
@@ -3776,7 +3851,18 @@ impl CheckpointManager {
     pub fn load_memory(&self) -> Option<String> {
         match std::fs::read_to_string(self.memory_path()) {
             Ok(content) if !content.trim().is_empty() => Some(content),
-            _ => None,
+            Ok(_) => None, // 文件存在但为空
+            Err(e) => {
+                // R15-DEEP-030: 区分 NotFound（正常）和其他 IO 错误（应告警）
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        "读取 MEMORY.md 失败 ({}): {}",
+                        self.memory_path().display(),
+                        e
+                    );
+                }
+                None
+            }
         }
     }
 

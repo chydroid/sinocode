@@ -689,6 +689,14 @@ const DEFAULT_MAX_RETRIES: u32 = 3;
 /// R10-F16: 流式推理超时时间（秒），与错误消息保持同步
 const STREAM_TIMEOUT_SECS: u64 = 300;
 
+/// R16-DEEP-043: 非流式响应体读取超时（秒）
+///
+/// `request_with_retry` 内部对 `execute()` 有 120 秒超时，但仅保护连接建立
+/// 和响应头接收阶段。返回后 `response.json().await`（body 解析）无超时保护，
+/// 恶意/异常服务端可在发送响应头后慢速滴注响应体，导致调用无限期挂起。
+/// 此超时覆盖 body 读取阶段，防止资源被长期占用。
+const BODY_READ_TIMEOUT_SECS: u64 = 120;
+
 /// R4-BUG-011 修复：SSE 缓冲区上限（10 MB）。
 ///
 /// 三个 SSE 解析器（OpenAi / Anthropic / Wenxin）的 `buffer: String` 在
@@ -868,8 +876,21 @@ async fn request_with_retry(
             .build()
             .map_err(|e| ModelError::RequestError(format!("构建请求失败: {}", e)))?;
 
-        match attempt_client.execute(request).await {
-            Ok(response) => {
+        // R14-DEEP-020: 为 execute 添加超时保护。
+        // fresh_transport_client()（重试路径）未设置 client 级 timeout，
+        // 若服务端接受连接后慢速不响应（如 429 限流挂起、5xx 异常状态），
+        // execute().await 会无限期阻塞。此处用 tokio::time::timeout 包裹，
+        // 仅保护"连接建立 + 发送请求 + 接收响应头"阶段，不影响后续 bytes_stream()
+        // 流式读取（流式读取由调用方的 STREAM_TIMEOUT_SECS 和 idle 超时保护）。
+        // 超时值 120s 与首次尝试的 client 级 timeout 保持一致。
+        const EXECUTE_TIMEOUT_SECS: u64 = 120;
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(EXECUTE_TIMEOUT_SECS),
+            attempt_client.execute(request),
+        )
+        .await
+        {
+            Ok(Ok(response)) => {
                 let status = response.status();
                 if status.is_success() {
                     return Ok(response);
@@ -912,7 +933,8 @@ async fn request_with_retry(
                     status, body_text
                 )));
             }
-            Err(e) => {
+            // R14-DEEP-020: execute() 返回的错误（连接失败、TLS 错误等）
+            Ok(Err(e)) => {
                 if attempt < max_retries {
                     // R9-IMPROVE-013 (MODELS-010): 连接错误同样使用 network_retry::retry_delay
                     // 统一退避策略（含 jitter），避免 thundering herd。
@@ -934,6 +956,21 @@ async fn request_with_retry(
                 let error_str = format!("{e:#}");
                 let masked = mask_url_secrets(&error_str);
                 return Err(ModelError::RequestError(masked));
+            }
+            // R14-DEEP-020: execute() 超时（服务端接受连接后慢速不响应）
+            Err(_elapsed) => {
+                let msg = format!(
+                    "请求超时（{}秒内未收到响应头，重试 {}/{})",
+                    EXECUTE_TIMEOUT_SECS, attempt, max_retries
+                );
+                if attempt < max_retries {
+                    let delay = crate::network_retry::retry_delay(attempt, 500, None);
+                    tracing::warn!("{}，等待 {:?}", msg, delay);
+                    tokio::time::sleep(delay).await;
+                    last_error = Some(ModelError::TimeoutError(msg));
+                    continue;
+                }
+                return Err(ModelError::TimeoutError(msg));
             }
         }
     }
@@ -1276,7 +1313,19 @@ impl ModelProvider for OpenAiProvider {
         )
         .await?;
 
-        let chat_response: ChatResponse = response.json().await.map_err(ModelError::HttpError)?;
+        // R16-DEEP-043: 为 body 读取添加超时，防止慢速滴注响应体导致挂起
+        let chat_response: ChatResponse = tokio::time::timeout(
+            std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+            response.json(),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!(
+                "响应体读取超时（{}秒）",
+                BODY_READ_TIMEOUT_SECS
+            ))
+        })?
+        .map_err(ModelError::HttpError)?;
         Ok(chat_response)
     }
 
@@ -1687,8 +1736,19 @@ impl ModelProvider for AnthropicProvider {
         .await?;
 
         // 解析 Anthropic 响应并转换为统一格式
-        let anthropic_response: serde_json::Value =
-            response.json().await.map_err(ModelError::HttpError)?;
+        // R16-DEEP-043: 为 body 读取添加超时，防止慢速滴注响应体导致挂起
+        let anthropic_response: serde_json::Value = tokio::time::timeout(
+            std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+            response.json(),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!(
+                "响应体读取超时（{}秒）",
+                BODY_READ_TIMEOUT_SECS
+            ))
+        })?
+        .map_err(ModelError::HttpError)?;
 
         // 提取思考内容（如果存在 thinking 块）
         let thinking_block = anthropic_response["content"]
@@ -2583,8 +2643,19 @@ impl ModelProvider for WenxinProvider {
             )));
         }
 
-        let wenxin_response: serde_json::Value =
-            response.json().await.map_err(ModelError::HttpError)?;
+        // R16-DEEP-043: 为 body 读取添加超时，防止慢速滴注响应体导致挂起
+        let wenxin_response: serde_json::Value = tokio::time::timeout(
+            std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+            response.json(),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!(
+                "响应体读取超时（{}秒）",
+                BODY_READ_TIMEOUT_SECS
+            ))
+        })?
+        .map_err(ModelError::HttpError)?;
 
         // 解析文心一言响应
         let content = wenxin_response["result"]

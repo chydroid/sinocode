@@ -340,7 +340,7 @@ impl CheckpointManager {
             id: checkpoint_id.clone(),
             created_at,
             trigger,
-            description,
+            description: description.clone(),
             affected_files: affected_files.clone(),
             message_count: conversation.len(),
             subagent_id: None,
@@ -357,32 +357,27 @@ impl CheckpointManager {
         self.save_checkpoint(&checkpoint).await?;
 
         // 更新索引：只在同步块内持锁，不跨 await
-        {
+        // R17-DEEP-003: 合并 push 和 len 检查到同一次锁内，消除 TOCTOU 竞态
+        // （原实现 push 后释放锁，再重新加锁检查 len，期间可能被其他线程修改）
+        let should_cleanup = {
             let mut idx = self
                 .index
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             idx.push(meta);
-        }
+            idx.len() > self.max_checkpoints
+        };
         self.save_index().await?;
 
         // 如果超过最大检查点数量，清理最旧的
-        let should_cleanup = self.index.lock().unwrap_or_else(|e| e.into_inner()).len()
-            > self.max_checkpoints;
         if should_cleanup {
             self.cleanup().await?;
         }
 
-        let description_for_log = self
-            .index
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last()
-            .map(|m| m.description.clone())
-            .unwrap_or_default();
+        // R17-DEEP-003: 直接使用本地 description 变量，无需再次加锁获取 last
         debug!(
             "检查点已创建: {} ({})",
-            checkpoint_id, description_for_log
+            checkpoint_id, description
         );
         Ok(checkpoint_id)
     }

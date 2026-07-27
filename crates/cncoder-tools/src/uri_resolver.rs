@@ -27,6 +27,12 @@ type AgentRegistry = RwLock<HashMap<String, serde_json::Value>>;
 
 static AGENT_REGISTRY: OnceLock<AgentRegistry> = OnceLock::new();
 
+/// R17-DEEP-004: 注册表最大容量上限
+/// 子代理结果通常在被读取后即不再需要，但生产代码中从不调用 unregister。
+/// 设置上限防止长期运行的服务因累积子代理结果而导致内存无限增长。
+/// 超过上限时清空旧条目（子代理结果为短生命周期数据，旧结果极少被再次读取）。
+const MAX_AGENT_REGISTRY_SIZE: usize = 200;
+
 fn agent_registry() -> &'static AgentRegistry {
     AGENT_REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
 }
@@ -34,6 +40,14 @@ fn agent_registry() -> &'static AgentRegistry {
 /// 注册子 Agent 的结果（供 agent:// URI 读取）
 pub fn register_agent_result(agent_id: &str, result: serde_json::Value) {
     let mut map = agent_registry().blocking_write();
+    // R17-DEEP-004: 容量保护，防止无界增长
+    if map.len() >= MAX_AGENT_REGISTRY_SIZE {
+        tracing::warn!(
+            "agent_registry 已达上限 ({}), 清空旧条目",
+            MAX_AGENT_REGISTRY_SIZE
+        );
+        map.clear();
+    }
     map.insert(agent_id.to_string(), result);
     debug!("已注册 agent 结果: {}", agent_id);
 }
@@ -41,6 +55,14 @@ pub fn register_agent_result(agent_id: &str, result: serde_json::Value) {
 /// 异步注册子 Agent 的结果
 pub async fn register_agent_result_async(agent_id: &str, result: serde_json::Value) {
     let mut map = agent_registry().write().await;
+    // R17-DEEP-004: 容量保护，防止无界增长
+    if map.len() >= MAX_AGENT_REGISTRY_SIZE {
+        tracing::warn!(
+            "agent_registry 已达上限 ({}), 清空旧条目",
+            MAX_AGENT_REGISTRY_SIZE
+        );
+        map.clear();
+    }
     map.insert(agent_id.to_string(), result);
     debug!("已注册 agent 结果: {}", agent_id);
 }

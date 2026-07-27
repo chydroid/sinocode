@@ -344,9 +344,15 @@ fn is_stop_word(word: &str) -> bool {
 }
 
 /// 获取词分割正则表达式（懒加载）
+// R14-DEEP-010: 不再使用 expect 导致 panic，改为编译失败时返回永不匹配的降级正则。
 fn get_word_split_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| Regex::new(r"\W+").expect("正则表达式编译失败"))
+    REGEX.get_or_init(|| {
+        Regex::new(r"\W+").unwrap_or_else(|e| {
+            tracing::error!("词分割正则编译失败: {}，降级为永不匹配", e);
+            Regex::new(r"$^").unwrap()
+        })
+    })
 }
 
 /// 从 JSON 消息中提取内容字符串

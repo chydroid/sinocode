@@ -492,7 +492,16 @@ impl StdioMcpClient {
                     _ = ext.cancelled() => {
                         // M6: 外部取消时，发送 MCP notifications/cancelled 通知
                         // cancel_request 内部会 token.cancel() + send_notification
-                        let _ = self.cancel_request(id).await;
+                        // R14-DEEP-016: 不再静默丢弃取消通知发送错误。
+                        // 发送失败通常意味着 MCP 服务器 stdin 管道已关闭或无响应，
+                        // 此时服务器可能仍在后台运行工具，记录 warn 日志便于诊断。
+                        if let Err(e) = self.cancel_request(id).await {
+                            tracing::warn!(
+                                "MCP 取消通知发送失败 (request_id={}): {}",
+                                id,
+                                e
+                            );
+                        }
                         Err(ToolError::Cancelled)
                     }
                     res = self.send_request_with_id(id, "tools/call", params) => res,
@@ -743,13 +752,21 @@ impl StdioMcpClient {
                                     total.unwrap_or(0.0)
                                 );
                                 if let Some(tx) = &self.progress_tx {
-                                    let _ = tx.send(ProgressNotification {
+                                    // R14-DEEP-017: broadcast send 失败（所有接收端关闭）
+                                    // 不影响工具执行，但记录 debug 日志便于诊断订阅者生命周期
+                                    if let Err(e) = tx.send(ProgressNotification {
                                         server_name: self.config.name.clone(),
                                         tool_name: String::new(),
                                         progress,
                                         total,
                                         message,
-                                    });
+                                    }) {
+                                        tracing::debug!(
+                                            "MCP 进度通知广播失败（无活跃订阅者）[{}]: {}",
+                                            self.config.name,
+                                            e
+                                        );
+                                    }
                                 }
                             }
                             // 日志通知

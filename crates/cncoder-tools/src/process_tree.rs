@@ -382,13 +382,19 @@ impl Drop for SendHandle {
             let _ = unsafe { CloseHandle(sync_handle) };
 
             // 读取 stdout/stderr
+            // R17-DEEP-007: 不再静默丢弃读取错误，记录日志便于诊断
+            // （管道 I/O 错误会导致输出不完整，调用方需感知）
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             if let Some(mut out) = child.stdout.take() {
-                let _ = out.read_to_end(&mut stdout);
+                if let Err(e) = out.read_to_end(&mut stdout) {
+                    tracing::warn!("[run_cmd_win] 读取 stdout 失败: {}", e);
+                }
             }
             if let Some(mut err) = child.stderr.take() {
-                let _ = err.read_to_end(&mut stderr);
+                if let Err(e) = err.read_to_end(&mut stderr) {
+                    tracing::warn!("[run_cmd_win] 读取 stderr 失败: {}", e);
+                }
             }
 
             let status = child.wait()?;

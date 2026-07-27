@@ -1930,6 +1930,19 @@ pub struct AgentLoop {
     /// - 拒绝：注入策略调整提示，回到 BuildingPrompt 重新决策
     pending_doom_loop: bool,
 
+    /// 临时批准的工具名称集合（仅对当前批次工具调用有效）
+    ///
+    /// R16-DEEP-041: 修复 runtime_overrides 永不清理的安全问题。
+    /// 当用户选择"允许"（Approved，非 ApprovedAll）或 doom_loop 批准时，
+    /// 工具被加入 runtime_overrides 使 Executor 跳过权限检查。但此前
+    /// 这些工具从未被移除，导致一次性批准变成会话级永久批准 ——
+    /// 后续相同工具的调用将自动通过，不再弹出权限对话框，存在安全风险。
+    ///
+    /// 修复方案：将临时批准的工具记录到此集合，在 step_execute 结束时
+    /// 从 runtime_overrides 中移除（但保留属于 trusted_tools 的工具）。
+    /// ApprovedAll 路径不记录到此集合（工具已加入 trusted_tools 持久化）。
+    temp_approved_tools: HashSet<String>,
+
     /// 审批请求发送端（外部可通过此 channel 发送审批结果）
     approval_tx: Option<mpsc::Sender<ApprovalDecision>>,
 
@@ -2188,6 +2201,7 @@ impl AgentLoop {
             pending_rejected_ids: HashSet::new(),
             pending_permission_denied: Vec::new(),
             pending_doom_loop: false,
+            temp_approved_tools: HashSet::new(),
             approval_tx: Some(approval_tx),
             approval_rx: Some(approval_rx),
             project_root: PathBuf::from("."),
@@ -2532,7 +2546,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 session_id: None,
                 file_path: None,
             };
-            // R12-DEEP-008: 限制读锁作用域，避免读锁跨 execute_hooks().await 长时间持有。
+            // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
+            // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
+            // （hook 命令执行是异步的）。由于使用 RwLock，多个并发工具可同时读取
+            // hook_manager，仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
             // should_proceed / denial_reason 是不使用 self 的纯函数式方法，
             // 仅依赖 results 切片，故在锁释放后直接内联调用。
             let results = {
@@ -2929,7 +2946,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 session_id: None,
                 file_path: None,
             };
-            // R12-DEEP-008: 限制读锁作用域，避免读锁跨 execute_hooks().await 长时间持有。
+            // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
+            // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
+            // （hook 命令执行是异步的）。由于使用 RwLock，多个并发调用可同时读取，
+            // 仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
             {
                 let hm = hook_manager.read().await;
                 hm.execute_hooks(HookEvent::PostToolUse, &context).await;
@@ -2951,7 +2971,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 session_id: None,
                 file_path: None,
             };
-            // R12-DEEP-008: 限制读锁作用域，避免读锁跨 execute_hooks().await 长时间持有。
+            // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
+            // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
+            // （hook 命令执行是异步的）。由于使用 RwLock，多个并发调用可同时读取，
+            // 仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
             {
                 let hm = hook_manager.read().await;
                 hm.execute_hooks(HookEvent::PostToolUseFailure, &context).await;
@@ -3160,13 +3183,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             };
             // 全局锁已释放，逐个 lock 调用 list_tools（不阻塞其他 MCP 操作）
             for client_arc in client_arcs {
-                let server_name = {
-                    let guard = client_arc.lock().await;
-                    guard.server_name().to_string()
-                };
-                // 修复：使用 timeout 包装 list_tools 调用，避免 MCP 服务器无响应时
-                // 长时间持有客户端锁阻塞同一服务器的所有其他操作。
+                // R15-DEEP-039: 合并两次锁为一次，消除 TOCTOU 竞态。
+                // 原实现先加锁读取 server_name、释放锁、再加锁执行后续操作，
+                // 两次加锁间其他线程可能 stop()/mark_unhealthy() 改变状态，
+                // 导致 server_name 与实际状态不一致。
+                // server_name() 是 O(1) 内存读取，无需拆分锁。
                 let mut client = client_arc.lock().await;
+                let server_name = client.server_name().to_string();
 
                 // 快速跳过不健康服务器（watchdog 已标记），避免 30s 超时等待
                 if !client.is_healthy() {
@@ -5856,13 +5879,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                                 // 将工具添加到 runtime_overrides，使 Executor 跳过 doom_loop 检查
                                 // （Executor 的 check_doom_loop 在 runtime_overrides 检查之后）
+                                // R16-DEEP-041: 同时记录到 temp_approved_tools，step_execute 结束后清理
                                 let overrides = self.executor.context().runtime_overrides.clone();
                                 {
                                     let mut overrides_write = overrides
                                         .write()
                                         .unwrap_or_else(|e| e.into_inner());
                                     for tc in &self.pending_tool_calls {
-                                        overrides_write.insert(tc.function.name.clone());
+                                        let name = tc.function.name.clone();
+                                        overrides_write.insert(name.clone());
+                                        self.temp_approved_tools.insert(name);
                                     }
                                 }
 
@@ -5902,6 +5928,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 self.state
                                     .failed_approaches
                                     .push(format!("重复调用: {}", loop_desc));
+                                // R17-DEEP-002: 限制 failed_approaches 长度，防止无界增长
+                                // （与其他 push 点保持一致，最多保留 5 条）
+                                if self.state.failed_approaches.len() > 5 {
+                                    self.state.failed_approaches.remove(0);
+                                }
                                 self.state.recent_tool_signatures.clear();
 
                                 // 注入策略调整提示
@@ -5945,6 +5976,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 self.state
                                     .failed_approaches
                                     .push(format!("重复调用: {}", loop_desc));
+                                // R17-DEEP-002: 限制 failed_approaches 长度，防止无界增长
+                                if self.state.failed_approaches.len() > 5 {
+                                    self.state.failed_approaches.remove(0);
+                                }
                                 self.state.recent_tool_signatures.clear();
 
                                 let strategy_hint = generate_strategy_hint(&self.state.failed_approaches);
@@ -5983,13 +6018,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     info!("用户批准操作，进入执行状态");
                                     // 将待审批的工具添加到 runtime_overrides，
                                     // 使执行器跳过权限规则、路径校验等检查
+                                    // R16-DEEP-041: 记录到 temp_approved_tools，step_execute 结束后清理
+                                    // （Approved 仅授权本次调用，不应永久跳过权限检查）
                                     let overrides = self.executor.context().runtime_overrides.clone();
                                     {
                                         let mut overrides_write = overrides
                                             .write()
                                             .unwrap_or_else(|e| e.into_inner());
                                         for tc in &self.pending_tool_calls {
-                                            overrides_write.insert(tc.function.name.clone());
+                                            let name = tc.function.name.clone();
+                                            overrides_write.insert(name.clone());
+                                            self.temp_approved_tools.insert(name);
                                         }
                                     }
                                     self.pending_permission_denied.clear();
@@ -6089,7 +6128,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 session_id: None,
                 file_path: None,
             };
-            // R12-DEEP-008: 限制读锁作用域，避免读锁跨 execute_hooks().await 长时间持有。
+            // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
+            // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
+            // （hook 命令执行是异步的）。由于使用 RwLock，多个并发调用可同时读取，
+            // 仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
             let results = {
                 let hm = hook_manager.read().await;
                 hm.execute_hooks(HookEvent::UserPromptSubmit, &context).await
@@ -7428,13 +7470,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             self.state.failed_approaches.clear();
                             self.executor.clear_doom_loop_history().await;
 
+                            // R16-DEEP-041: 记录到 temp_approved_tools，step_execute 结束后清理
                             let overrides = self.executor.context().runtime_overrides.clone();
                             {
                                 let mut overrides_write = overrides
                                     .write()
                                     .unwrap_or_else(|e| e.into_inner());
                                 for tc in &loop_tool_calls {
-                                    overrides_write.insert(tc.function.name.clone());
+                                    let name = tc.function.name.clone();
+                                    overrides_write.insert(name.clone());
+                                    self.temp_approved_tools.insert(name);
                                 }
                             }
 
@@ -7475,6 +7520,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         // 没有工具调用（可能是纯文本循环），回退到策略提示
                         self.state.loop_detection_count += 1;
                         self.state.failed_approaches.push(format!("重复调用: {}", last));
+                        // R17-DEEP-002: 限制 failed_approaches 长度，防止无界增长
+                        if self.state.failed_approaches.len() > 5 {
+                            self.state.failed_approaches.remove(0);
+                        }
                         self.state.recent_tool_signatures.clear();
                         let strategy_hint = generate_strategy_hint(&self.state.failed_approaches);
                         self.messages.push(ChatMessage::system(&strategy_hint));
@@ -9710,6 +9759,34 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             self.unlock_tools_if_needed(&tc.function.name);
         }
 
+        // R16-DEEP-041: 清理临时批准的工具，防止一次性批准变成永久批准。
+        // 从 runtime_overrides 中移除 temp_approved_tools 中的工具，
+        // 但保留同时属于 trusted_tools 的工具（ApprovedAll 持久化白名单）。
+        if !self.temp_approved_tools.is_empty() {
+            let overrides = self.executor.context().runtime_overrides.clone();
+            let mut removed: Vec<String> = Vec::new();
+            {
+                let mut overrides_write = overrides
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                for name in self.temp_approved_tools.drain() {
+                    // 仅当工具不在 trusted_tools 中时才移除
+                    if !self.config.trusted_tools.contains(&name) {
+                        if overrides_write.remove(&name) {
+                            removed.push(name);
+                        }
+                    }
+                }
+            }
+            if !removed.is_empty() {
+                debug!(
+                    "已清理 {} 个临时批准的工具（保留 trusted_tools 中的工具）: {:?}",
+                    removed.len(),
+                    removed
+                );
+            }
+        }
+
         self.handle_event(AgentEvent::ToolExecutionComplete).await?;
         Ok(())
     }
@@ -10274,7 +10351,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 session_id: None,
                 file_path: None,
             };
-            // R12-DEEP-008: 限制读锁作用域，避免读锁跨 execute_hooks().await 长时间持有。
+            // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
+            // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
+            // （hook 命令执行是异步的）。由于使用 RwLock，多个并发调用可同时读取，
+            // 仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
             {
                 let hm = hook_manager.read().await;
                 hm.execute_hooks(HookEvent::PreCompact, &context).await;
@@ -10722,7 +10802,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         // 在流式过程中收到 usage 时立即更新会话级统计，
                         // 即使推理被中断（取消或错误），已收到的 usage 也能被记录
                         if let Some(sid) = &self.session_id {
-                            let total = (usage.prompt_tokens + usage.completion_tokens) as u64;
+                            // R15-DEEP-037: u32 加法先于 as u64 转换，两者之和超 u32::MAX 时
+                            // debug 模式 panic、release 模式 wrap-around，导致 token 统计错误。
+                            // 修复：先转 u64 再相加（对比 agent.rs:3643 的正确写法）。
+                            let total = (usage.prompt_tokens as u64) + (usage.completion_tokens as u64);
                             let output = usage.completion_tokens as u64;
                             if total > 0 {
                                 crate::session_metrics::record_token_usage(sid, total, output);

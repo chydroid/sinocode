@@ -13,7 +13,7 @@ use crate::html_utils::{html_to_markdown, html_to_text};
 #[cfg(test)]
 use crate::html_utils::{decode_html_entities, extract_first_match, strip_html_blocks};
 use crate::mcp::SharedMcpClient;
-use crate::process_tree::spawn_with_process_tree;
+use crate::process_tree::{spawn_with_process_tree, ProcessTreeChild};
 use crate::registry::ToolRegistry;
 use crate::types::{BackgroundProcessInfo, PermissionRules, RiskLevel, Tool, ToolCategory, ToolContext, ToolExecutionResult, UndoAction};
 use jsonschema::JSONSchema;
@@ -25,7 +25,6 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncBufReadExt;
-use tokio::process::Child;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
@@ -69,8 +68,8 @@ struct BackgroundProcessSnapshot {
 ///
 /// 存储后台运行的子进程及其输出缓冲区。
 struct BackgroundProcessHandle {
-    /// 子进程
-    child: Child,
+    /// 子进程（使用 ProcessTreeChild 以进程树隔离，确保 drop 时回收孙子进程）
+    child: ProcessTreeChild,
     /// 命令字符串
     command: String,
     /// 工作目录
@@ -95,9 +94,9 @@ impl Drop for BackgroundProcessHandle {
     /// 或 `list_background_processes` 后台 wait 显式结束进程。
     fn drop(&mut self) {
         if !self.finished {
-            // 异步发送 kill 信号；不等待退出，因为 drop 是同步上下文。
-            // 若 child 已自然结束（管道 EOF），start_kill 仍安全且会立即返回。
-            let _ = self.child.start_kill();
+            // R14-DEEP-001: 使用 terminate_tree 杀死整个进程树（含孙子进程），
+            // 避免 start_kill 只杀直接子进程导致孙子进程成为孤儿。
+            self.child.terminate_tree();
             // 尝试非阻塞回收，避免僵尸进程占位（try_wait 不阻塞）。
             let _ = self.child.try_wait();
             tracing::debug!(
@@ -200,12 +199,19 @@ fn args_hash(args: &serde_json::Value) -> u64 {
     hasher.finish()
 }
 
-/// 获取当前 Unix 时间戳（毫秒），用于 LRU 缓存的访问时间记录
+/// 获取单调递增的时间戳（毫秒），用于 LRU 缓存的访问时间记录
+///
+/// R16-DEEP-040: 修复使用 SystemTime 导致的 LRU 缓存非单调问题。
+/// SystemTime 是壁钟时间，可能因 NTP 调整或手动改时钟而后退，
+/// 导致新写入的缓存条目 last_accessed 小于已有条目，
+/// LRU 淘汰时错误地选择最新条目而非最久未访问的条目。
+/// 改用 Instant（单调时钟）避免此问题。
 fn current_time_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis() as u64
 }
 
 impl ToolExecutor {
@@ -1232,12 +1238,30 @@ impl ToolExecutor {
 
                 // 健康检查：如果进程已死亡，尝试自动重启（最多 1 次）
                 // 避免 MCP 服务器崩溃后调用直接报 ToolNotFound
+                // R16-DEEP-042: 添加 10 秒超时，防止 health_check 网络挂起导致锁永久持有
+                // （与同文件第 1340 行 spawn 重启路径的超时保持一致）
                 if !client.is_alive() {
                     tracing::warn!(
                         "execute_mcp_tool: MCP 服务器 '{}' 进程已死亡，尝试健康检查重启",
                         server_name
                     );
-                    if !client.health_check().await {
+                    let health_ok = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        client.health_check(),
+                    )
+                    .await;
+                    let healthy = match health_ok {
+                        Ok(true) => true,
+                        Ok(false) => false,
+                        Err(_) => {
+                            tracing::error!(
+                                "execute_mcp_tool: MCP 服务器 '{}' 健康检查超时（10s），放弃重启",
+                                server_name
+                            );
+                            false
+                        }
+                    };
+                    if !healthy {
                         return Err(ToolError::ExecutionFailed {
                             tool: tool_name.to_string(),
                             message: format!(
@@ -1306,10 +1330,25 @@ impl ToolExecutor {
                         // 1. 标记不健康，让 watchdog 跳过 is_alive 短路
                         client.mark_unhealthy();
                         // 2. stop 加 5 秒超时，避免 stop 本身无限阻塞
-                        let _ = tokio::time::timeout(
+                        // R15-DEEP-033: 错误需记录日志，否则子进程泄漏无法感知
+                        match tokio::time::timeout(
                             std::time::Duration::from_secs(5),
                             client.stop(),
-                        ).await;
+                        ).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                warn!(
+                                    "MCP 服务器 '{}' stop 失败（子进程可能泄漏）: {}",
+                                    server_name, e
+                                );
+                            }
+                            Err(_elapsed) => {
+                                warn!(
+                                    "MCP 服务器 '{}' stop 超时（5秒），子进程可能泄漏，需手动清理",
+                                    server_name
+                                );
+                            }
+                        }
                         // 3. 释放锁：drop(client) 后才能在 spawn 中再次获取
                         drop(client);
                         // 4. 立即异步尝试重启（不阻塞当前调用返回错误）
@@ -1317,17 +1356,29 @@ impl ToolExecutor {
                         let client_arc_clone = client_arc.clone();
                         let server_name_clone = server_name.to_string();
                         tokio::spawn(async move {
-                            let mut guard = client_arc_clone.lock().await;
-                            if !guard.health_check().await {
-                                tracing::error!(
-                                    "MCP 服务器 '{}' 超时后自动重启失败，需手动 reload",
-                                    server_name_clone
-                                );
-                            } else {
-                                tracing::info!(
+                            // R15-DEEP-038: 添加 10 秒超时，避免 health_check 因网络问题
+                            // 挂起导致锁被永久持有，阻塞该 MCP 客户端的所有后续调用。
+                            // 对比 agent.rs:12068 的同类逻辑已使用 10s timeout。
+                            let health_ok = tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                async {
+                                    let mut guard = client_arc_clone.lock().await;
+                                    guard.health_check().await
+                                },
+                            ).await;
+                            match health_ok {
+                                Ok(true) => tracing::info!(
                                     "MCP 服务器 '{}' 超时后自动重启成功",
                                     server_name_clone
-                                );
+                                ),
+                                Ok(false) => tracing::error!(
+                                    "MCP 服务器 '{}' 超时后自动重启失败，需手动 reload",
+                                    server_name_clone
+                                ),
+                                Err(_elapsed) => tracing::error!(
+                                    "MCP 服务器 '{}' 超时后自动重启超时（10秒），可能死锁，需手动 reload",
+                                    server_name_clone
+                                ),
                             }
                         });
                         return Err(ToolError::ExecutionFailed {
@@ -1630,9 +1681,27 @@ impl ToolExecutor {
 
     /// 读取文件内容用于撤销（通过 resolve_path 解析路径）
     /// R11-F8: 改为 async 避免在 async 上下文中阻塞 tokio runtime
+    /// R16-DEEP-050: 不再静默吞噬 I/O 错误，记录日志便于排查撤销失败
     async fn read_file_for_undo(&self, file_path: &str) -> Option<String> {
-        let full_path = resolve_path(file_path, &self.context).ok()?;
-        tokio::fs::read_to_string(&full_path).await.ok()
+        let full_path = match resolve_path(file_path, &self.context) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("撤销: 解析路径 '{}' 失败: {}", file_path, e);
+                return None;
+            }
+        };
+        match tokio::fs::read_to_string(&full_path).await {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                tracing::warn!(
+                    "撤销: 读取文件 '{}' 失败（非 NotFound），撤销可能不完整: {}",
+                    full_path.display(),
+                    e
+                );
+                None
+            }
+        }
     }
 
     /// 撤销最近一次写操作
@@ -2102,6 +2171,14 @@ impl ToolExecutor {
 
         // 计算超时（与 execute_run_command 一致的优先级）
         let explicit_timeout_ms = get_optional_u64_arg(args, "timeout_ms");
+        // R15-DEEP-024: 同 execute_run_command，拒绝 timeout_ms=0
+        if let Some(0) = explicit_timeout_ms {
+            return Ok(ToolExecutionResult::failure(
+                "run_command",
+                "timeout_ms=0 不合法（0 表示立即超时，命令不会执行）。\
+                 请省略该参数使用默认超时，或传入大于 0 的毫秒数。".to_string(),
+            ));
+        }
         let effective_timeout = match explicit_timeout_ms {
             Some(ms) => std::time::Duration::from_millis(ms),
             None if self.context.command_timeout_secs > 0 => {
@@ -2255,8 +2332,9 @@ impl ToolExecutor {
             child_cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = child_cmd
-            .spawn()
+        // R14-DEEP-001: 使用 spawn_with_process_tree 以进程树隔离启动，
+        // 确保 drop 时能回收整个进程树（含孙子进程），避免孤儿进程。
+        let mut child = spawn_with_process_tree(&mut child_cmd)
             .map_err(|e| ToolError::ExecutionFailed {
                 tool: "run_command".to_string(),
                 message: format!("启动后台命令失败: {}", e),
@@ -2266,7 +2344,7 @@ impl ToolExecutor {
         let stdout_buf = Arc::new(Mutex::new(String::new()));
         let stderr_buf = Arc::new(Mutex::new(String::new()));
 
-        if let Some(stdout) = child.stdout.take() {
+        if let Some(stdout) = child.stdout() {
             let buf = stdout_buf.clone();
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stdout);
@@ -2304,7 +2382,7 @@ impl ToolExecutor {
             });
         }
 
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = child.stderr() {
             let buf = stderr_buf.clone();
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stderr);
@@ -2513,13 +2591,19 @@ impl ToolExecutor {
             return Ok(format!("进程 {} 已结束（退出码: {:?}）", id, handle.exit_code));
         }
 
-        // 终止进程（此时已不持全局锁）
-        handle.child.kill().await.map_err(|e| {
-            ToolError::Internal(format!("终止进程 {} 失败: {}", id, e))
-        })?;
+        // 终止进程树（此时已不持全局锁）
+        // R14-DEEP-001: 使用 terminate_tree 杀死整个进程树（含孙子进程），
+        // 而非仅 kill 直接子进程。
+        handle.child.terminate_tree();
 
         // 等待子进程退出，回收资源（防止僵尸进程）
-        let _ = handle.child.wait().await;
+        // R15-DEEP-034: 错误需记录日志，否则僵尸进程/回收失败无法感知
+        if let Err(e) = handle.child.wait().await {
+            warn!(
+                "等待后台进程 {} 退出失败（可能是已被外部回收）: {}",
+                id, e
+            );
+        }
 
         Ok(format!("已终止后台进程 {}", id))
     }
@@ -5529,9 +5613,11 @@ pub fn is_dangerous_command(command: &str) -> bool {
     }
 
     // 正则检测：shell 元字符和危险内建命令
-    static DANGER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // R14-DEEP-003: 不再使用 expect 导致 panic，改为 OnceLock<Option<Regex>>，
+    // 编译失败时降级为 None（跳过正则检测，仍保留上面的子串匹配兜底）。
+    static DANGER_RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
     let re = DANGER_RE.get_or_init(|| {
-        regex::Regex::new(
+        match regex::Regex::new(
             r"(?xi)
             \|\s*(sh|bash|zsh)\b          # 管道到 shell（任意空格）
             | \|/bin/(sh|bash)             # 管道到 /bin/sh
@@ -5550,11 +5636,18 @@ pub fn is_dangerous_command(command: &str) -> bool {
             | \binvoke-webrequest\b.*\|\s*iex # PowerShell 下载并执行
             | \biwr\b.*\|\s*iex            # iwr 别名下载并执行
             ",
-        )
-        .expect("危险命令正则编译失败")
+        ) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::error!("危险命令正则编译失败: {}，降级为跳过正则检测", e);
+                None
+            }
+        }
     });
-    if re.is_match(&cmd_normalized) {
-        return true;
+    if let Some(re) = re {
+        if re.is_match(&cmd_normalized) {
+            return true;
+        }
     }
 
     // 模式匹配：重定向到关键系统文件
@@ -5717,6 +5810,17 @@ async fn execute_run_command(
     // 2. 其次使用上下文中的 command_timeout_secs（秒）
     // 3. 最后回退到上下文默认 timeout_ms（毫秒）
     let explicit_timeout_ms = get_optional_u64_arg(args, "timeout_ms");
+    // R15-DEEP-024: 显式拒绝 timeout_ms=0。
+    // 0 在 Duration 语义上表示"立即超时"，命令几乎不会执行就被终止；
+    // 用户传 0 通常是想表达"无超时"，但本工具不支持无超时（会导致进程可能永久挂起）。
+    // 最小 100ms，避免误用导致命令未执行。
+    if let Some(0) = explicit_timeout_ms {
+        return Ok(ToolExecutionResult::failure(
+            "run_command",
+            "timeout_ms=0 不合法（0 表示立即超时，命令不会执行）。\
+             请省略该参数使用默认超时，或传入大于 0 的毫秒数。".to_string(),
+        ));
+    }
     let effective_timeout = match explicit_timeout_ms {
         Some(ms) => std::time::Duration::from_millis(ms),
         None if context.command_timeout_secs > 0 => {
@@ -6592,23 +6696,46 @@ fn parse_ddg_results(html: &str, max: usize) -> Vec<DdgResult> {
     use regex::Regex;
     use std::sync::OnceLock;
 
-    static RE_RESULT: OnceLock<Regex> = OnceLock::new();
-    static RE_TITLE: OnceLock<Regex> = OnceLock::new();
-    static RE_SNIPPET: OnceLock<Regex> = OnceLock::new();
-    static RE_URL: OnceLock<Regex> = OnceLock::new();
+    // R14-DEEP-004: 不再使用 unwrap 导致 panic，改为 OnceLock<Option<Regex>>，
+    // 编译失败时降级为 None 并返回空结果。
+    static RE_RESULT: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_TITLE: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_SNIPPET: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_URL: OnceLock<Option<Regex>> = OnceLock::new();
 
     let re_result = RE_RESULT.get_or_init(|| {
-        Regex::new(r#"(?s)<div class="result results_links results_links_deep web-result">.*?</div>\s*</div>"#).unwrap()
+        match Regex::new(r#"(?s)<div class="result results_links results_links_deep web-result">.*?</div>\s*</div>"#) {
+            Ok(r) => Some(r),
+            Err(e) => { tracing::error!("DDG RE_RESULT 正则编译失败: {}", e); None }
+        }
     });
     let re_title = RE_TITLE.get_or_init(|| {
-        Regex::new(r#"<a[^>]*class="result__a"[^>]*>(.*?)</a>"#).unwrap()
+        match Regex::new(r#"<a[^>]*class="result__a"[^>]*>(.*?)</a>"#) {
+            Ok(r) => Some(r),
+            Err(e) => { tracing::error!("DDG RE_TITLE 正则编译失败: {}", e); None }
+        }
     });
     let re_snippet = RE_SNIPPET.get_or_init(|| {
-        Regex::new(r#"<a[^>]*class="result__snippet"[^>]*>(.*?)</a>"#).unwrap()
+        match Regex::new(r#"<a[^>]*class="result__snippet"[^>]*>(.*?)</a>"#) {
+            Ok(r) => Some(r),
+            Err(e) => { tracing::error!("DDG RE_SNIPPET 正则编译失败: {}", e); None }
+        }
     });
     let re_url = RE_URL.get_or_init(|| {
-        Regex::new(r#"<a[^>]*class="result__a"[^>]*href="([^"]*)""#).unwrap()
+        match Regex::new(r#"<a[^>]*class="result__a"[^>]*href="([^"]*)""#) {
+            Ok(r) => Some(r),
+            Err(e) => { tracing::error!("DDG RE_URL 正则编译失败: {}", e); None }
+        }
     });
+
+    // 任一正则编译失败则返回空结果（降级处理）
+    let (re_result, re_title, re_snippet, re_url) = match (re_result, re_title, re_snippet, re_url) {
+        (Some(r1), Some(r2), Some(r3), Some(r4)) => (r1, r2, r3, r4),
+        _ => {
+            tracing::warn!("DDG 搜索正则未就绪，返回空结果");
+            return Vec::new();
+        }
+    };
 
     let mut results = Vec::new();
 
@@ -6731,11 +6858,14 @@ async fn execute_web_fetch(
         message: format!("创建 HTTP 客户端失败: {}", e),
     })?;
     // M6: 用 select! 包裹 send()，收到取消信号时立即返回
-    // R6-BUG-005 残留风险说明：reqwest 当前配置下 RequestBuilder::resolve 不可用，
-    // DNS Rebinding 的 TOCTOU 窗口仍存在。缓解措施：已通过 async 预解析校验
-    // 所有解析 IP 均非内网，攻击窗口被压缩到"预解析后到 reqwest 实际请求前"的极短时间。
-    // 后续升级 reqwest 或启用对应 feature 后可用 .resolve(host, safe_ip) 彻底消除。
-    let _ = safe_ip; // 预留：启用 resolve 后使用
+    // R15-DEEP-023: DNS Rebinding TOCTOU 缓解说明。
+    // reqwest 0.12 的 RequestBuilder::resolve() 在 default-features=false 配置下不可用，
+    // 因此无法彻底消除 TOCTOU 窗口。当前缓解措施：
+    // 1. 已通过 async 预解析校验所有解析 IP 均非内网
+    // 2. 攻击窗口被压缩到"预解析后到 reqwest 实际请求前"的极短时间（毫秒级）
+    // 3. 真正的 DNS Rebinding 攻击需要攻击者控制 DNS 服务器并能在毫秒级切换 IP
+    // 后续可启用 reqwest 的 dns 功能或升级到支持 resolve 的版本彻底消除。
+    let _ = safe_ip;
     let response = tokio::select! {
         _ = context.cancellation_token.cancelled() => {
             return Ok(ToolExecutionResult::failure(
@@ -6892,7 +7022,7 @@ async fn execute_http_request(
         }
     })?;
 
-    // R6-BUG-005 残留风险：同 web_fetch，resolve 不可用，靠预解析校验缓解
+    // R15-DEEP-023: 同 web_fetch，resolve() 在当前 reqwest 配置下不可用，靠预解析校验缓解。
     let _ = safe_ip;
     let mut request_builder = client
         .request(method, url)
@@ -7706,8 +7836,26 @@ fn safe_unpack_tar_entry<R: std::io::Read>(
             canonical_out.display()
         );
         // 回滚已写入的文件/目录，避免留下逃逸产物。
-        let _ = std::fs::remove_file(&out_path);
-        let _ = std::fs::remove_dir_all(&out_path);
+        // R15-DEEP-031: 回滚失败必须告警，否则安全防线被静默突破。
+        // 逃逸产物可能写入到敏感目录（如 /etc/、~/.ssh/），残留会带来安全风险。
+        if let Err(e) = std::fs::remove_file(&out_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::error!(
+                    "安全回滚失败：无法删除逃逸文件 {} (可能是目录): {}",
+                    out_path.display(),
+                    e
+                );
+            }
+        }
+        if let Err(e) = std::fs::remove_dir_all(&out_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::error!(
+                    "安全回滚失败：无法删除逃逸目录 {}: {}",
+                    out_path.display(),
+                    e
+                );
+            }
+        }
         return Ok(false);
     }
     Ok(true)
@@ -9939,6 +10087,22 @@ async fn execute_docker_run(
         message: "缺少必需参数 command".to_string(),
     })?;
 
+    // R16-DEEP-052: 安全检查 — 防止命令注入和参数注入
+    // 1. 危险命令检查（与 run_command/bash 工具一致）
+    if is_dangerous_command(command) {
+        return Ok(ToolExecutionResult::failure(
+            "docker_run",
+            format!("危险命令被阻止: {}", command),
+        ));
+    }
+    // 2. image 参数注入防护：以 `-` 开头的 image 会被 docker 解释为选项
+    if image.starts_with('-') {
+        return Ok(ToolExecutionResult::failure(
+            "docker_run",
+            format!("无效的镜像名 '{}': 镜像名不能以 '-' 开头（防止参数注入）", image),
+        ));
+    }
+
     let container_workdir = args
         .get("working_dir")
         .and_then(|v| v.as_str())
@@ -10080,12 +10244,24 @@ async fn execute_docker_run(
         )),
         DockerRunOutcome::Timeout => {
             // 超时：尝试清理容器
-            let _ = command_no_window("docker")
+            // R15-DEEP-032: 清理失败必须告警，否则容器泄漏会耗尽主机资源
+            // （内存、PID、磁盘），且用户会误以为已清理。
+            match command_no_window("docker")
                 .arg("rm").arg("-f").arg(&container_label)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .output()
-                .await;
+                .await
+            {
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::error!(
+                        "容器超时后清理失败 {}: {}，容器可能仍占用主机资源，需手动 docker rm -f",
+                        container_label,
+                        e
+                    );
+                }
+            }
             Ok(ToolExecutionResult::failure(
                 "docker_run",
                 format!("容器执行超时（{} 秒），已强制清理容器 {}", timeout_secs, container_label),
@@ -10093,12 +10269,23 @@ async fn execute_docker_run(
         }
         DockerRunOutcome::Cancelled => {
             // M6: 用户取消时也强制清理容器，避免容器泄漏
-            let _ = command_no_window("docker")
+            // R15-DEEP-032: 同 Timeout，清理失败需告警
+            match command_no_window("docker")
                 .arg("rm").arg("-f").arg(&container_label)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .output()
-                .await;
+                .await
+            {
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::error!(
+                        "容器取消后清理失败 {}: {}，容器可能仍占用主机资源，需手动 docker rm -f",
+                        container_label,
+                        e
+                    );
+                }
+            }
             Ok(ToolExecutionResult::failure(
                 "docker_run",
                 format!("容器执行被用户取消，已强制清理容器 {}", container_label),

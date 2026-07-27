@@ -297,10 +297,20 @@ impl SessionLog {
         compacted.extend(recent);
 
         // 序列化压缩后的日志
+        // R16-DEEP-047: 不再静默丢弃序列化失败的条目，记录警告并保留占位信息
         let content: String = compacted
             .iter()
-            .filter_map(|e| serde_json::to_string(e).ok())
-            .map(|s| s + "\n")
+            .map(|e| match serde_json::to_string(e) {
+                Ok(s) => s + "\n",
+                Err(err) => {
+                    tracing::warn!("日志条目序列化失败，保留占位信息: {}", err);
+                    format!(
+                        "{{\"error\":\"序列化失败: {}\",\"timestamp\":\"{}\"}}\n",
+                        err.to_string().replace('"', "\\\""),
+                        Utc::now().to_rfc3339()
+                    )
+                }
+            })
             .collect();
 
         // 锁定写入器并 take() 走，确保压缩前的数据已落盘且文件句柄被释放。

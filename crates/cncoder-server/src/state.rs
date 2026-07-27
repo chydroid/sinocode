@@ -83,7 +83,17 @@ impl AppState {
     /// 加载会话消息，为缺少 tool_result 的 assistant(tool_calls) 补占位消息，
     /// 然后保存。防止 abort/中断导致的 API 400 错误。
     async fn repair_session_messages(&self, session_id: &str) {
-        if let Ok(mut data) = self.session_store.load(session_id).await {
+        // R16-DEEP-049: 加载失败时记录日志，避免会话保持损坏状态而无声无息
+        let mut data = match self.session_store.load(session_id).await {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(
+                    "加载会话 {} 数据失败，跳过孤立 tool_calls 修复: {}",
+                    session_id, e
+                );
+                return;
+            }
+        };
             let mut messages = data.messages.clone();
             let mut changed = false;
 
@@ -166,7 +176,6 @@ impl AppState {
                     tracing::info!("已修复会话 {} 的孤立 tool_calls", session_id);
                 }
             }
-        }
     }
 
     /// 注销推理任务句柄和 SSE sender（任务正常完成后调用）
@@ -215,10 +224,16 @@ impl AppState {
         let tx = txs.remove(session_id);
         if let Some(handle) = handle {
             // 先发送 Error 事件，让客户端得知任务被取消（而非正常结束）
+            // R17-DEEP-008: 记录 send 错误便于诊断（channel 满或客户端断连）
             if let Some(tx) = &tx {
-                let _ = tx.try_send(SseEvent::Error {
+                if let Err(e) = tx.try_send(SseEvent::Error {
                     message: "推理任务已被用户取消".to_string(),
-                });
+                }) {
+                    tracing::debug!(
+                        "取消任务时发送 SSE 事件失败 (session={}): {}",
+                        session_id, e
+                    );
+                }
             }
             handle.abort();
             tracing::info!("已取消会话 {} 的推理任务", session_id);

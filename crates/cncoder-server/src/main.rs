@@ -227,7 +227,8 @@ async fn main() -> anyhow::Result<()> {
     // 监听 config.toml 变更，自动重载并重建 router / sandbox_guard 等派生组件
     // _config_watcher 必须存活到 server 退出（持有 notify watcher，drop 即停止监听）
     let _config_watcher: Option<ConfigWatcher>;
-    let _config_watcher_handle: tokio::task::JoinHandle<()> = {
+    // R14-DEEP-021: 改为 Option，避免 None 分支无意义的 tokio::spawn(async {})
+    let _config_watcher_handle: Option<tokio::task::JoinHandle<()>> = {
         let config_path = CnCoderConfig::find_config_file();
         let app_state_for_reload = app_state.clone();
 
@@ -238,7 +239,7 @@ async fn main() -> anyhow::Result<()> {
                     ConfigWatcher::start(path.clone(), initial_config);
                 _config_watcher = Some(watcher);
 
-                tokio::spawn(async move {
+                Some(tokio::spawn(async move {
                     tracing::debug!("配置热重载任务已启动，监听: {:?}", path);
                     while rx.changed().await.is_ok() {
                         let new_config = rx.borrow().clone();
@@ -314,12 +315,12 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                     tracing::debug!("配置热重载任务退出");
-                })
+                }))
             }
             None => {
                 _config_watcher = None;
                 tracing::info!("未找到配置文件，配置热重载未启用");
-                tokio::spawn(async {})
+                None
             }
         }
     };
@@ -383,9 +384,15 @@ async fn main() -> anyhow::Result<()> {
             let mut txs = app_state_for_shutdown.session_event_txs.write().await;
             for (sid, handle) in tasks.drain() {
                 if let Some(tx) = txs.get(&sid) {
-                    let _ = tx.try_send(crate::types::SseEvent::Error {
+                    // R17-DEEP-008: 记录 send 错误便于诊断
+                    if let Err(e) = tx.try_send(crate::types::SseEvent::Error {
                         message: "服务器正在关闭".to_string(),
-                    });
+                    }) {
+                        tracing::debug!(
+                            "关闭时发送 SSE 事件失败 (session={}): {}",
+                            sid, e
+                        );
+                    }
                 }
                 handle.abort();
                 tracing::info!("已中止会话 {} 的推理任务", sid);

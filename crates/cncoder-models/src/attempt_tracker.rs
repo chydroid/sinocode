@@ -76,7 +76,12 @@ impl AttemptHistory {
     /// 添加一次尝试记录
     pub fn record(&mut self, mut record: AttemptRecord) {
         self.total_attempt_count = self.total_attempt_count.saturating_add(1);
-        record.attempt_number = self.total_attempt_count as u32;
+        // R15-DEEP-036: 使用 saturating cast 避免 usize -> u32 截断。
+        // total_attempt_count 通过 saturating_add 可达到 usize::MAX，
+        // 直接 `as u32` 会静默截断导致 attempt_number 回绕到小值，
+        // 破坏单调递增不变式（影响 retry 决策和日志排序）。
+        record.attempt_number = u32::try_from(self.total_attempt_count)
+            .unwrap_or(u32::MAX);
 
         if record.success {
             self.consecutive_successes += 1;

@@ -268,8 +268,16 @@ impl ConfigWatcher {
 ///
 /// 使用 TOML 而非 JSON，因为配置本身就是 TOML 格式，序列化更稳定。
 /// 失败时返回空字符串（视为"总是不同"，触发广播）。
+///
+/// R14-DEEP-013: 不再静默吞噬序列化错误。空字符串会让防循环判断认为
+/// "配置已变化"从而触发广播，但底层序列化失败意味着后续每次序列化都会
+/// 返回空字符串，导致 watch channel 持续广播但订阅者无法识别真实变化。
+/// 记录错误日志便于排查根因（通常是配置结构未正确实现 Serialize）。
 fn serialize_config(config: &CnCoderConfig) -> String {
-    toml::to_string(config).unwrap_or_default()
+    toml::to_string(config).unwrap_or_else(|e| {
+        tracing::error!("配置 TOML 序列化失败: {}，将返回空字符串触发广播", e);
+        String::new()
+    })
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ use cncoder_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::path::PathBuf;
 use tracing::{debug, info, warn};
@@ -77,6 +78,51 @@ pub fn recent_cache_invalidations(count: usize) -> Vec<CacheInvalidationRecord> 
     } else {
         Vec::new()
     }
+}
+
+// =============================================================================
+// 全局命中率统计（借鉴 jcode `cache_metrics`）
+// =============================================================================
+// 进程级原子计数器，跟踪所有 PromptCache 实例的 hit/miss 总数。
+// 借鉴 jcode 的设计：即使 PromptCache 被重建（如配置热重载），
+// 全局计数器仍保留，便于诊断长期缓存效果。
+
+/// 全局命中次数
+static GLOBAL_HIT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// 全局未命中次数
+static GLOBAL_MISS_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// 记录一次缓存命中
+pub fn record_cache_hit() {
+    GLOBAL_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 记录一次缓存未命中
+pub fn record_cache_miss() {
+    GLOBAL_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 获取全局缓存命中率统计
+///
+/// 返回 (hit_count, miss_count, hit_rate)。
+/// hit_rate = hit_count / (hit_count + miss_count)，无数据时返回 0.0。
+pub fn cache_hit_rate_stats() -> (u64, u64, f64) {
+    let hit = GLOBAL_HIT_COUNT.load(Ordering::Relaxed);
+    let miss = GLOBAL_MISS_COUNT.load(Ordering::Relaxed);
+    let total = hit + miss;
+    let rate = if total == 0 {
+        0.0
+    } else {
+        hit as f64 / total as f64
+    };
+    (hit, miss, rate)
+}
+
+/// 重置全局缓存命中率统计（仅用于测试）
+#[cfg(test)]
+pub fn reset_cache_hit_rate_stats() {
+    GLOBAL_HIT_COUNT.store(0, Ordering::Relaxed);
+    GLOBAL_MISS_COUNT.store(0, Ordering::Relaxed);
 }
 
 // =============================================================================
@@ -153,6 +199,8 @@ impl PromptCache {
         if let Some(entry) = self.entries.get_mut(&hash) {
             entry.last_used = Utc::now();
             entry.use_count += 1;
+            // R14-DEEP-018: 记录全局命中率统计
+            record_cache_hit();
             debug!(
                 "缓存命中: hash={}, 使用次数={}",
                 &hash[..8],
@@ -161,6 +209,8 @@ impl PromptCache {
             // 由于借用限制，需要重新获取不可变引用
             self.entries.get(&hash)
         } else {
+            // R14-DEEP-018: 记录全局命中率统计
+            record_cache_miss();
             debug!("缓存未命中: hash={}", &hash[..8]);
             None
         }

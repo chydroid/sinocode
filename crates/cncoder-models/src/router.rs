@@ -459,7 +459,18 @@ impl ModelRouter {
         match self.chat_with_model(request.clone()).await {
             Ok(response) => return Ok(response),
             Err(e) => {
-                tracing::warn!("主模型 '{}' 请求失败，尝试回退: {}", primary_model, e);
+                // R16-DEEP-051: 借鉴 jcode，使用 FailoverDecision 分类错误
+                // 决定是否标记 provider 不可用，并记录结构化日志
+                let error_msg = format!("{}", e);
+                let decision = crate::failover::classify_failover_error_message(&error_msg);
+                tracing::warn!(
+                    "主模型 '{}' 请求失败，尝试回退（failover={:?}）: {}",
+                    primary_model, decision, e
+                );
+                // 配额耗尽/认证失效等确定性故障 → 记录到 provider_health
+                if decision.should_mark_unavailable() {
+                    crate::provider_health::record_failure(&primary_model);
+                }
             }
         }
 
@@ -476,10 +487,20 @@ impl ModelRouter {
             match self.chat_with_model(fallback_request).await {
                 Ok(response) => {
                     tracing::info!("回退模型 '{}' 成功", fallback_model);
+                    // 回退成功后记录成功，恢复 provider 健康状态
+                    crate::provider_health::record_success(fallback_model);
                     return Ok(response);
                 }
                 Err(e) => {
-                    tracing::warn!("回退模型 '{}' 也失败: {}", fallback_model, e);
+                    let error_msg = format!("{}", e);
+                    let decision = crate::failover::classify_failover_error_message(&error_msg);
+                    tracing::warn!(
+                        "回退模型 '{}' 也失败（failover={:?}）: {}",
+                        fallback_model, decision, e
+                    );
+                    if decision.should_mark_unavailable() {
+                        crate::provider_health::record_failure(fallback_model);
+                    }
                 }
             }
         }

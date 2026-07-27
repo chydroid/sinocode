@@ -326,11 +326,25 @@ impl SwarmState {
     }
 
     /// 发送消息
+    ///
+    /// R16-DEEP-044: 添加每通道消息上限，防止成员退出或从不调用 recv_messages
+    /// 导致直接/广播消息无界累积引发 OOM。超限时丢弃最旧的消息。
     pub fn send_message(&mut self, msg: ChannelMessage) {
-        self.messages
+        const MAX_MESSAGES_PER_CHANNEL: usize = 500;
+        let msgs = self
+            .messages
             .entry(msg.channel)
-            .or_insert_with(Vec::new)
-            .push(msg);
+            .or_insert_with(Vec::new);
+        if msgs.len() >= MAX_MESSAGES_PER_CHANNEL {
+            let drop_count = msgs.len() - MAX_MESSAGES_PER_CHANNEL + 1;
+            msgs.drain(0..drop_count);
+            tracing::warn!(
+                "swarm 通道消息队列已达上限 {}，丢弃 {} 条最旧消息",
+                MAX_MESSAGES_PER_CHANNEL,
+                drop_count
+            );
+        }
+        msgs.push(msg);
     }
 
     /// 接收消息（取出发给指定成员的直接消息，复制广播消息）

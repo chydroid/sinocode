@@ -228,33 +228,56 @@ pub async fn read_file(
 
     let path = validate_path_within_root(&query.path, Path::new(&project_root)).await?;
 
-    if !path.exists() {
-        return Err(ApiError::file_not_found(&query.path));
-    }
+    // R17-DEEP-005: 消除 TOCTOU 竞态和文件大小检查窗口
+    // 原实现先 exists()/is_file() 同步检查，再 metadata() 异步检查，再 read_to_string() 异步读取，
+    // 三步之间文件可能被删除/替换/增长。且 metadata.len() 检查与 read_to_string 之间存在窗口，
+    // 文件可能在检查通过后被追加写入超过 MAX_READ_SIZE，导致 read_to_string OOM。
+    //
+    // 修复：直接 open + take(MAX_READ_SIZE + 1) 限制读取字节数，
+    // 一次性消除 exists/is_file/metadata/read_to_string 四次独立检查的竞态窗口。
+    const MAX_READ_SIZE: u64 = 10 * 1024 * 1024; // 10 MiB
 
-    if !path.is_file() {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(&path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ApiError::file_not_found(&query.path)
+        } else {
+            ApiError::file_read_failed(e.to_string())
+        }
+    })?;
+
+    // 检查是否为文件（而非目录等）
+    let metadata = file.metadata().await.map_err(|e| {
+        ApiError::file_read_failed(e.to_string())
+    })?;
+    if !metadata.is_file() {
         return Err(ApiError::bad_request(format!(
             "路径不是文件: {}",
             query.path
         )));
     }
 
-    // 文件大小限制：防止读取超大文件导致 OOM
-    const MAX_READ_SIZE: u64 = 10 * 1024 * 1024; // 10 MiB
-    let metadata = tokio::fs::metadata(&path)
-        .await
-        .map_err(|e| ApiError::file_read_failed(e.to_string()))?;
-    if metadata.len() > MAX_READ_SIZE {
+    // take(MAX_READ_SIZE + 1) 读取最多 MAX_READ_SIZE + 1 字节
+    // 如果实际读到 > MAX_READ_SIZE，说明文件过大
+    let mut reader = file.take(MAX_READ_SIZE + 1);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.map_err(|e| {
+        ApiError::file_read_failed(e.to_string())
+    })?;
+
+    if bytes.len() as u64 > MAX_READ_SIZE {
         return Err(ApiError::bad_request(format!(
-            "文件过大（{} 字节），最大允许 {} 字节",
-            metadata.len(),
+            "文件过大（超过 {} 字节上限）",
             MAX_READ_SIZE
         )));
     }
 
-    let content = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(|e| ApiError::file_read_failed(e.to_string()))?;
+    let content = String::from_utf8(bytes).map_err(|e| {
+        ApiError::bad_request(format!(
+            "文件不是有效的 UTF-8 文本: {}",
+            e
+        ))
+    })?;
 
     Ok(Json(ReadFileResponse {
         path: query.path,
@@ -304,9 +327,12 @@ pub async fn write_file(
         .await
         .map_err(|e| {
             // rename 失败时清理临时文件
+            // R17-DEEP-009: 记录清理失败错误，避免静默丢失临时文件
             let temp_path_clone = temp_path.clone();
             tokio::spawn(async move {
-                let _ = tokio::fs::remove_file(&temp_path_clone).await;
+                if let Err(e) = tokio::fs::remove_file(&temp_path_clone).await {
+                    tracing::warn!("清理临时文件失败: {}", e);
+                }
             });
             ApiError::file_write_failed(e.to_string())
         })?;
@@ -332,14 +358,18 @@ pub async fn edit_file(
 
     let path = validate_path_within_root(&req.path, Path::new(&project_root)).await?;
 
-    if !path.exists() {
-        return Err(ApiError::file_not_found(&req.path));
-    }
-
-    // 读取文件内容
+    // R17-DEEP-006: 移除冗余的 exists() 检查，消除 TOCTOU 竞态
+    // （exists() 与 read_to_string() 之间文件可能被删除）
+    // 直接调用 read_to_string，通过错误类型判断文件是否存在
     let content = tokio::fs::read_to_string(&path)
         .await
-        .map_err(|e| ApiError::file_read_failed(e.to_string()))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ApiError::file_not_found(&req.path)
+            } else {
+                ApiError::file_read_failed(e.to_string())
+            }
+        })?;
 
     // 查找匹配
     let match_count = content.matches(&req.old_str).count();

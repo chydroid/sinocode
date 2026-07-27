@@ -304,7 +304,18 @@ pub fn refresh_if_needed() {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn(),
-                _ => unreachable!(),
+                // R15-DEEP-027: unreachable!() 改为提前 return。
+                // 上方 match 已过滤 LinuxSystemd | MacosCaffeinate，分支仅包含这两种平台，
+                // 但使用 unreachable!() 在未来新增 InhibitPlatform 变体时会导致 panic。
+                // 改为返回 None 等价于"无可刷新子进程"，更安全。
+                _ => {
+                    debug!(
+                        "PowerInhibitor: 当前平台 {:?} 不支持子进程刷新，跳过",
+                        inner.platform
+                    );
+                    inner.last_refresh = std::time::Instant::now();
+                    return;
+                }
             };
             match new_child {
                 Ok(c) => {

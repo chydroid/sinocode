@@ -372,7 +372,14 @@ impl MarketplaceConfig {
             tokio::fs::create_dir_all(parent).await?;
         }
         let content = serde_json::to_string_pretty(self)?;
-        tokio::fs::write(&path, content).await?;
+        // R15-DEEP-028: 改用原子写入（tempfile + persist），避免写入过程中崩溃
+        // 导致 marketplaces.json 损坏为半截 JSON，下次启动时市场源配置丢失。
+        // 对比：cncoder-server/src/handlers/files.rs:295 和 session.rs:80 已采用原子写入。
+        cncoder_tools::atomic_write_file(&path, content.as_bytes())
+            .await
+            .map_err(|e| {
+                crate::error::PluginError::Other(format!("原子写入市场配置失败: {}", e))
+            })?;
         Ok(())
     }
 
@@ -756,7 +763,22 @@ impl MarketplaceClient {
                 let src_dir = if entry.path.is_empty() {
                     Path::new(&source.source).to_path_buf()
                 } else {
-                    Path::new(&source.source).join(&entry.path)
+                    // R14-DEEP-002: 路径遍历校验，与 Git 源类型一致。
+                    // 防止恶意市场清单通过 entry.path="../../../.ssh" 逃逸源目录。
+                    let candidate = Path::new(&source.source).join(&entry.path);
+                    let base_canonical = Path::new(&source.source)
+                        .canonicalize()
+                        .unwrap_or_else(|_| Path::new(&source.source).to_path_buf());
+                    let candidate_canonical = candidate
+                        .canonicalize()
+                        .unwrap_or_else(|_| candidate.clone());
+                    if !candidate_canonical.starts_with(&base_canonical) {
+                        return Err(PluginError::Other(format!(
+                            "安全的路径遍历检测: entry.path '{}' 逃逸了源目录",
+                            entry.path
+                        )));
+                    }
+                    candidate
                 };
                 if !src_dir.exists() {
                     return Err(PluginError::Other(format!(

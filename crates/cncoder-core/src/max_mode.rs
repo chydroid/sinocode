@@ -354,8 +354,18 @@ impl MaxModeRunner {
     }
 
     /// 使用默认配置创建
+    // R14-DEEP-008: 不再使用 expect 导致 panic。若默认配置校验失败（未来
+    // validate 规则变更），降级为跳过校验直接使用默认配置，并记录 error。
     pub fn with_default() -> Self {
-        Self::new(MaxModeConfig::default()).expect("默认配置应通过校验")
+        Self::new(MaxModeConfig::default()).unwrap_or_else(|e| {
+            tracing::error!(
+                "默认 MaxModeConfig 校验失败: {}，降级为跳过校验直接使用默认配置",
+                e
+            );
+            Self {
+                config: MaxModeConfig::default(),
+            }
+        })
     }
 
     /// 获取配置引用

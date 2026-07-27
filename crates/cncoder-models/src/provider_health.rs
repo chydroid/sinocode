@@ -115,6 +115,27 @@ fn registry() -> &'static Mutex<HashMap<String, ProviderHealthRecord>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 锁定 REGISTRY 并处理 Mutex 中毒。
+///
+/// R14-DEEP-014: 原实现各调用点使用 `lock().unwrap_or_else(|e| e.into_inner())`
+/// 静默恢复中毒的 Mutex，但未记录任何日志。Mutex 中毒意味着持锁期间某个线程
+/// panic，这是底层 bug 的信号，需要记录 error 日志便于排查。
+/// 恢复策略保持不变（取 inner data 继续使用），但添加一次性错误日志。
+fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<String, ProviderHealthRecord>> {
+    registry().lock().unwrap_or_else(|e| {
+        // 中毒的 Mutex：底层 panic 发生在持锁期间。记录 error 后恢复使用。
+        // 使用静态 OnceLock 确保同一进程内只记录一次，避免日志洪泛。
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        LOGGED.get_or_init(|| {
+            tracing::error!(
+                "ProviderHealth REGISTRY Mutex 中毒（持锁期间发生 panic），已恢复使用内部数据。\
+                 这通常意味着某个 provider 健康更新路径中存在 panic，请检查近期日志"
+            );
+        });
+        e.into_inner()
+    })
+}
+
 /// 获取当前 Unix 时间戳（秒）
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -184,7 +205,7 @@ fn cleanup_stale_providers(reg: &mut HashMap<String, ProviderHealthRecord>) {
 /// - 若处于 Degraded 状态，累计成功次数达到阈值后恢复 Healthy
 /// - 若处于 Dead 状态（冷却期已过才能调用），恢复为 Healthy
 pub fn record_success(provider_key: &str) {
-    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = lock_registry();
     let record = reg
         .entry(provider_key.to_string())
         .or_default();
@@ -232,7 +253,7 @@ pub fn record_success(provider_key: &str) {
 /// - 达到阈值时进入 Dead 状态，设置冷却期（指数退避）
 /// - 冷却期过后自动转为 Degraded（由 should_skip_provider 计算）
 pub fn record_failure(provider_key: &str) {
-    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = lock_registry();
     let record = reg
         .entry(provider_key.to_string())
         .or_default();
@@ -279,7 +300,7 @@ pub fn record_failure(provider_key: &str) {
 /// 返回 true 表示该 provider 当前不可用，应跳过。
 /// 冷却期过后返回 false，但状态标记为 Degraded（需要探测成功才能恢复 Healthy）。
 pub fn should_skip_provider(provider_key: &str) -> bool {
-    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = lock_registry();
     let now = now_unix();
 
     let record = match reg.get_mut(provider_key) {
@@ -309,7 +330,7 @@ pub fn should_skip_provider(provider_key: &str) -> bool {
 
 /// 获取 provider 健康快照（用于诊断和 UI 展示）
 pub fn health_snapshot(provider_key: &str) -> Option<ProviderHealthRecord> {
-    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let reg = lock_registry();
     // 更新过期状态后再返回
     let now = now_unix();
     let record = reg.get(provider_key)?;
@@ -323,7 +344,7 @@ pub fn health_snapshot(provider_key: &str) -> Option<ProviderHealthRecord> {
 
 /// 获取所有 provider 的健康快照
 pub fn all_health_snapshots() -> Vec<(String, ProviderHealthRecord)> {
-    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let reg = lock_registry();
     let now = now_unix();
     reg.iter()
         .map(|(k, v)| {
@@ -340,7 +361,7 @@ pub fn all_health_snapshots() -> Vec<(String, ProviderHealthRecord)> {
 ///
 /// 返回 None 表示未在冷却期。
 pub fn cooldown_remaining(provider_key: &str) -> Option<Duration> {
-    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let reg = lock_registry();
     let record = reg.get(provider_key)?;
     if record.state != ProviderHealthState::Dead {
         return None;
@@ -354,7 +375,7 @@ pub fn cooldown_remaining(provider_key: &str) -> Option<Duration> {
 
 /// 手动重置 provider 健康状态（用于用户手动恢复或测试）
 pub fn reset_provider(provider_key: &str) {
-    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = lock_registry();
     if let Some(record) = reg.get_mut(provider_key) {
         *record = ProviderHealthRecord::default();
         info!("Provider {} 健康状态已手动重置", provider_key);
@@ -364,7 +385,7 @@ pub fn reset_provider(provider_key: &str) {
 /// 清除所有健康记录（仅用于测试）
 #[cfg(test)]
 pub fn clear_all() {
-    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = lock_registry();
     reg.clear();
 }
 

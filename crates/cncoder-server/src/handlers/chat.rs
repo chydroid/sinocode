@@ -335,14 +335,25 @@ pub async fn chat(
                             cncoder_sandbox::permission::ApprovalResult::Denied { reason } => reason.clone(),
                             _ => "操作被拒绝".to_string(),
                         };
-                        let _ = tx
+                        // R14-DEEP-007: 不再忽略 send 错误。客户端断开后继续执行
+                        // 会浪费 API tokens 和计算资源。
+                        if tx
                             .send(SseEvent::ToolResult {
                                 call_id: tc.id.clone(),
                                 tool_name: tc.function.name.clone(),
                                 success: false,
                                 content: format!("沙箱策略拒绝: {}", deny_reason),
                             })
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            tracing::info!(
+                                "SSE 客户端已断开（沙箱拒绝通知发送失败），终止工具循环 (session: {})",
+                                session_id_clone
+                            );
+                            repair_orphan_tool_calls(&mut messages);
+                            break;
+                        }
                         messages.push(cncoder_models::types::ChatMessage::tool_result(
                             &tc.id,
                             format!("沙箱策略拒绝: {}", deny_reason),
@@ -647,33 +658,42 @@ async fn save_chat_history(
     model: &str,
 ) {
     // 重新加载会话数据
-    if let Ok(mut data) = session_store.load(session_id).await {
-        // 整体替换消息列表，保留完整的工具调用上下文
-        data.messages = messages.to_vec();
+    // R16-DEEP-048: 加载失败时记录错误日志，避免整轮对话静默丢失
+    match session_store.load(session_id).await {
+        Ok(mut data) => {
+            // 整体替换消息列表，保留完整的工具调用上下文
+            data.messages = messages.to_vec();
 
-        // 更新时间
-        data.updated_at = chrono::Utc::now();
+            // 更新时间
+            data.updated_at = chrono::Utc::now();
 
-        // 记录本次使用的模型
-        data.model = Some(model.to_string());
+            // 记录本次使用的模型
+            data.model = Some(model.to_string());
 
-        // R13-F11: 推理结束后更新会话状态为 WaitingForUser，
-        // 避免崩溃恢复后 status 仍为 Running 导致前端显示"运行中"但实际无任务
-        data.status = cncoder_core::session::SessionStatus::WaitingForUser;
+            // R13-F11: 推理结束后更新会话状态为 WaitingForUser，
+            // 避免崩溃恢复后 status 仍为 Running 导致前端显示"运行中"但实际无任务
+            data.status = cncoder_core::session::SessionStatus::WaitingForUser;
 
-        // 如果没有标题，用第一条用户消息设置标题
-        if data.title.is_none() {
-            let title = if user_message.chars().count() > 50 {
-                format!("{}...", user_message.chars().take(50).collect::<String>())
-            } else {
-                user_message.to_string()
-            };
-            data.title = Some(title);
+            // 如果没有标题，用第一条用户消息设置标题
+            if data.title.is_none() {
+                let title = if user_message.chars().count() > 50 {
+                    format!("{}...", user_message.chars().take(50).collect::<String>())
+                } else {
+                    user_message.to_string()
+                };
+                data.title = Some(title);
+            }
+
+            // 保存：使用 SessionStore 的原子写入（临时文件 + rename），避免崩溃导致数据损坏
+            if let Err(e) = session_store.save_data(&data).await {
+                tracing::warn!("保存会话历史失败 ({}): {}", session_id, e);
+            }
         }
-
-        // 保存：使用 SessionStore 的原子写入（临时文件 + rename），避免崩溃导致数据损坏
-        if let Err(e) = session_store.save_data(&data).await {
-            tracing::warn!("保存会话历史失败 ({}): {}", session_id, e);
+        Err(e) => {
+            tracing::error!(
+                "加载会话数据失败，无法保存聊天历史 ({}): {} — 本轮 {} 条消息未持久化",
+                session_id, e, messages.len()
+            );
         }
     }
 }

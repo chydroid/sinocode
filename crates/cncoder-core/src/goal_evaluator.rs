@@ -534,7 +534,15 @@ impl GoalEvaluator {
             }
         } else if let Some(start) = response.find('{') {
             if let Some(end) = response.rfind('}') {
-                &response[start..=end]
+                // R15-DEEP-025: 防御畸形响应（如 "}abc{"）导致切片越界 panic。
+                // find('{') 返回首个 '{' 位置，rfind('}') 返回最后一个 '}' 位置。
+                // 若 end < start（如 "}abc{" 中 start=4, end=0），
+                // response[start..=end] 会因 start > end 触发 slice panic。
+                if end >= start {
+                    &response[start..=end]
+                } else {
+                    response
+                }
             } else {
                 response
             }

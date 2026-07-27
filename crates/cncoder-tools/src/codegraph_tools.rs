@@ -1708,7 +1708,22 @@ pub async fn execute_rename_symbol(
                         }
                     }
                 } else {
-                    project_root.join(&p)
+                    // R16-DEEP-053: 相对路径也需规范化校验，防止 ../../ 逃逸
+                    let joined = project_root.join(&p);
+                    match joined.canonicalize() {
+                        Ok(canonical) => {
+                            let root_canonical = project_root.canonicalize().unwrap_or_else(|_| project_root.clone());
+                            if !canonical.starts_with(&root_canonical) {
+                                errs.push(format!("相对路径逃逸出项目根目录: {}", file_path));
+                                continue;
+                            }
+                            canonical
+                        }
+                        Err(e) => {
+                            errs.push(format!("路径规范化失败 {}: {}", file_path, e));
+                            continue;
+                        }
+                    }
                 }
             };
 
@@ -1938,7 +1953,27 @@ pub async fn execute_extract_function(
 
         let all_lines: Vec<&str> = content.lines().collect();
 
-        // 验证行范围不超过文件
+        // R15-DEEP-026: 严格校验行范围参数，防止 usize 下溢和切片越界 panic。
+        // 原实现仅校验 end_line > all_lines.len()，未校验：
+        // - start_line = 0 → start_line - 1 下溢为 usize::MAX，切片越界 panic
+        // - start_line > end_line → start_idx > end_idx，切片 [start..=end] panic
+        // - start_line > all_lines.len() → start_idx 超出文件范围
+        if start_line == 0 {
+            return Err("起始行必须大于 0（行号从 1 开始）".to_string());
+        }
+        if end_line < start_line {
+            return Err(format!(
+                "结束行 {} 小于起始行 {}",
+                end_line, start_line
+            ));
+        }
+        if start_line > all_lines.len() {
+            return Err(format!(
+                "起始行 {} 超出文件总行数 {}",
+                start_line,
+                all_lines.len()
+            ));
+        }
         if end_line > all_lines.len() {
             return Err(format!(
                 "结束行 {} 超出文件总行数 {}",
@@ -1947,7 +1982,7 @@ pub async fn execute_extract_function(
             ));
         }
 
-        // 转为 0-based 索引
+        // 转为 0-based 索引（已校验 start_line >= 1，不会下溢）
         let start_idx = start_line - 1;
         let end_idx = end_line - 1;
 

@@ -27,6 +27,10 @@ pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<R
     let url = "https://api.github.com/repos/cncoder-community/cncoder/releases/latest";
     let client = reqwest::Client::builder()
         .user_agent("cncoder")
+        // R14-DEEP-019: 添加总请求超时，防止 GitHub API 端点
+        // TCP 连接建立后慢速不响应时导致 CLI 进程无限期挂死。
+        // 30s 足以完成 GitHub API release 查询（通常 < 2s）。
+        .timeout(std::time::Duration::from_secs(30))
         .build()?;
 
     let resp = client.get(url).send().await;

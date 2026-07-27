@@ -438,7 +438,11 @@ impl DevDataCollector {
         }
 
         // 确保目录存在
-        let _ = std::fs::create_dir_all(storage_dir);
+        // R16-DEEP-045: 不再静默丢弃目录创建失败，记录日志便于排查
+        if let Err(e) = std::fs::create_dir_all(storage_dir) {
+            tracing::warn!("创建交互记录存储目录失败: {} : {}", storage_dir.display(), e);
+            return;
+        }
 
         // 按日期分文件存储
         let now = Utc::now();
@@ -448,18 +452,23 @@ impl DevDataCollector {
         // 覆盖模式写入 JSONL：每次保存重写整个当日文件
         // （原实现使用 append 模式但写入全部 records，导致旧记录被重复写入）
         use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
+        match std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&file_path)
         {
-            for record in records.iter() {
-                if let Ok(json) = serde_json::to_string(record) {
-                    if let Err(e) = writeln!(file, "{}", json) {
-                        eprintln!("写入交互记录失败: {}", e);
+            Ok(mut file) => {
+                for record in records.iter() {
+                    if let Ok(json) = serde_json::to_string(record) {
+                        if let Err(e) = writeln!(file, "{}", json) {
+                            tracing::warn!("写入交互记录失败: {}", e);
+                        }
                     }
                 }
+            }
+            Err(e) => {
+                tracing::warn!("打开交互记录文件失败: {} : {}", file_path.display(), e);
             }
         }
     }

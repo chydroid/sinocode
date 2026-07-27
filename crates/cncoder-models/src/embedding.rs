@@ -224,18 +224,124 @@ fn lock_embedder() -> std::sync::MutexGuard<'static, Box<dyn Embedder>> {
 pub fn set_global_embedder(embedder: Box<dyn Embedder>) {
     let mut guard = lock_embedder();
     *guard = embedder;
+    // 切换后端时清空缓存（不同 embedder 的向量空间不兼容）
+    clear_embed_cache();
+}
+
+// =============================================================================
+// Embedding 缓存（借鉴 jcode `embedding_cache`）
+// =============================================================================
+// R14-DEEP-022: 对 embed() 结果做 LRU 缓存。
+//
+// 场景：session_search 的 RAG 索引/查询会反复 embed 相同文本（如重建索引、
+// 重复查询、相同消息被多会话引用）。LocalEmbedder 的 TF-IDF+hash 计算虽
+// 快（~10μs/1KB），但累积起来在高频 RAG 场景仍可观。
+//
+// 设计：
+// - 使用 text 的哈希（FNV-1a 64bit）作为 key，避免存储完整文本
+// - 进程级 HashMap，上限 EMBED_CACHE_CAPACITY 条
+// - 超过容量时清空一半（类似 prompt_cache 的 evict 策略，简单有效）
+// - 命中率统计通过原子计数器跟踪，便于诊断缓存效果
+
+/// 缓存容量上限
+const EMBED_CACHE_CAPACITY: usize = 2048;
+
+/// 全局 embedding 缓存
+static EMBED_CACHE: OnceLock<Mutex<HashMap<u64, EmbeddingVec>>> = OnceLock::new();
+
+fn embed_cache() -> &'static Mutex<HashMap<u64, EmbeddingVec>> {
+    EMBED_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 缓存命中/未命中计数器
+static EMBED_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EMBED_CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 清空 embedding 缓存（用于切换 embedder 后或测试）
+fn clear_embed_cache() {
+    if let Ok(mut cache) = embed_cache().lock() {
+        cache.clear();
+    }
+}
+
+/// 计算 text 的缓存 key
+fn embed_cache_key(text: &str) -> u64 {
+    // 使用 FNV-1a 64bit（与 hash_token 一致，无需额外依赖）
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 /// 使用全局 Embedder 嵌入文本
+///
+/// R14-DEEP-022: 优先查缓存，未命中时计算并缓存结果。
 pub fn embed(text: &str) -> EmbeddingVec {
+    let key = embed_cache_key(text);
+
+    // 1. 查缓存
+    if let Ok(cache) = embed_cache().lock() {
+        if let Some(vec) = cache.get(&key) {
+            EMBED_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return vec.clone();
+        }
+    }
+    EMBED_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // 2. 未命中，计算
     let guard = lock_embedder();
-    guard.embed(text)
+    let vec = guard.embed(text);
+    drop(guard); // 释放 embedder 锁后再获取缓存锁，避免双重锁
+
+    // 3. 写入缓存（容量超限时清空一半）
+    if let Ok(mut cache) = embed_cache().lock() {
+        if cache.len() >= EMBED_CACHE_CAPACITY {
+            // 简单的淘汰策略：清空一半最旧的条目
+            // HashMap 无序，移除前一半等价于随机淘汰（近似 FIFO）
+            let remove_count = EMBED_CACHE_CAPACITY / 2;
+            let keys_to_remove: Vec<u64> = cache.keys().take(remove_count).copied().collect();
+            for k in keys_to_remove {
+                cache.remove(&k);
+            }
+        }
+        cache.insert(key, vec.clone());
+    }
+
+    vec
 }
 
 /// 使用全局 Embedder 批量嵌入
 pub fn embed_batch(texts: &[&str]) -> Vec<EmbeddingVec> {
-    let guard = lock_embedder();
-    guard.embed_batch(texts)
+    texts.iter().map(|t| embed(t)).collect()
+}
+
+/// 获取 embedding 缓存命中率统计
+///
+/// 返回 (hits, misses, hit_rate, cache_size)
+pub fn embed_cache_stats() -> (u64, u64, f64, usize) {
+    let hits = EMBED_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed);
+    let misses = EMBED_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed);
+    let total = hits + misses;
+    let rate = if total == 0 {
+        0.0
+    } else {
+        hits as f64 / total as f64
+    };
+    let size = embed_cache()
+        .lock()
+        .map(|c| c.len())
+        .unwrap_or(0);
+    (hits, misses, rate, size)
+}
+
+/// 重置 embedding 缓存统计（仅用于测试）
+#[cfg(test)]
+pub fn reset_embed_cache_stats() {
+    EMBED_CACHE_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    EMBED_CACHE_MISSES.store(0, std::sync::atomic::Ordering::Relaxed);
+    clear_embed_cache();
 }
 
 /// 检查 ONNX 模型是否可用

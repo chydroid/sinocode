@@ -213,20 +213,39 @@ const DEFAULT_ATTRIBUTION_WINDOW_SECS: i64 = 3600; // 1 小时
 
 /// 初始化全局 CacheTracker
 pub fn init_global_tracker() {
-    if let Ok(mut guard) = GLOBAL_TRACKER.lock() {
-        if guard.is_none() {
-            *guard = Some(CacheTracker::new());
-            debug!("全局 CacheTracker 已初始化");
-        }
+    // R15-DEEP-035: 与本仓库其他模块（provider_health.rs、event_bus.rs 等）统一约定，
+    // Mutex 中毒后必须恢复并记录一次性错误日志，便于排查底层 panic 原因。
+    // 原实现 `if let Ok(guard) = ...lock()` 在 Mutex 中毒时静默失败，
+    // 导致 CacheTracker 永远无法初始化，prompt-cache 违背检测功能悄无声息地失效。
+    let mut guard = GLOBAL_TRACKER.lock().unwrap_or_else(|e| {
+        static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        LOGGED.get_or_init(|| {
+            tracing::error!(
+                "CacheTracker GLOBAL_TRACKER Mutex 中毒（持锁期间发生 panic），已恢复使用内部数据"
+            );
+        });
+        e.into_inner()
+    });
+    if guard.is_none() {
+        *guard = Some(CacheTracker::new());
+        debug!("全局 CacheTracker 已初始化");
     }
 }
 
 /// 重置全局 CacheTracker
 pub fn reset_global_tracker() {
-    if let Ok(mut guard) = GLOBAL_TRACKER.lock() {
-        if let Some(tracker) = guard.as_mut() {
-            tracker.reset();
-        }
+    // R15-DEEP-035: 同 init_global_tracker，Mutex 中毒需恢复并记录日志
+    let mut guard = GLOBAL_TRACKER.lock().unwrap_or_else(|e| {
+        static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        LOGGED.get_or_init(|| {
+            tracing::error!(
+                "CacheTracker GLOBAL_TRACKER Mutex 中毒（reset_global_tracker 路径），已恢复"
+            );
+        });
+        e.into_inner()
+    });
+    if let Some(tracker) = guard.as_mut() {
+        tracker.reset();
     }
 }
 
@@ -243,12 +262,31 @@ pub fn reset_global_tracker() {
 pub fn record_global_request(messages: &[ChatMessage]) -> Option<String> {
     let now = Utc::now();
     // 读取上次请求时间（用于归因时间窗口）
+    // R15-DEEP-035: LAST_REQUEST_TIME 同样需要恢复中毒 Mutex
     let last_request_time = LAST_REQUEST_TIME
         .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().copied());
+        .unwrap_or_else(|e| {
+            static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            LOGGED.get_or_init(|| {
+                tracing::error!(
+                    "CacheTracker LAST_REQUEST_TIME Mutex 中毒（record_global_request 读取路径），已恢复"
+                );
+            });
+            e.into_inner()
+        })
+        .as_ref()
+        .copied();
 
-    let result = if let Ok(mut guard) = GLOBAL_TRACKER.lock() {
+    let result = {
+        let mut guard = GLOBAL_TRACKER.lock().unwrap_or_else(|e| {
+            static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            LOGGED.get_or_init(|| {
+                tracing::error!(
+                    "CacheTracker GLOBAL_TRACKER Mutex 中毒（record_global_request 路径），已恢复"
+                );
+            });
+            e.into_inner()
+        });
         if let Some(tracker) = guard.as_mut() {
             tracker.record_request(messages).map(|v| {
                 // 集成归因逻辑：使用上次请求时间作为时间窗口起点
@@ -265,12 +303,19 @@ pub fn record_global_request(messages: &[ChatMessage]) -> Option<String> {
         } else {
             None
         }
-    } else {
-        None
     };
 
     // 更新 last_request_time（无论是否检测到违背）
-    if let Ok(mut t) = LAST_REQUEST_TIME.lock() {
+    {
+        let mut t = LAST_REQUEST_TIME.lock().unwrap_or_else(|e| {
+            static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            LOGGED.get_or_init(|| {
+                tracing::error!(
+                    "CacheTracker LAST_REQUEST_TIME Mutex 中毒（record_global_request 写入路径），已恢复"
+                );
+            });
+            e.into_inner()
+        });
         *t = Some(now);
     }
 
