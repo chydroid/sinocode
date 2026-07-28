@@ -491,15 +491,17 @@ mod onnx_embedder {
         fn test_onnx_embedder_backend_name() {
             let cache_dir = OnnxEmbedder::model_cache_dir();
             // 如果模型已缓存，测试完整功能
-            if cache_dir.is_ok() && cache_dir.as_ref().unwrap().join("model.onnx").exists() {
-                match OnnxEmbedder::new() {
-                    Ok(e) => {
-                        assert_eq!(e.backend_name(), "onnx-minilm");
-                        assert_eq!(e.dim(), MINILM_DIM);
-                    }
-                    Err(e) => {
-                        // 模型文件存在但加载失败，可能是平台/运行时问题
-                        eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
+            if let Ok(ref dir) = cache_dir {
+                if dir.join("model.onnx").exists() {
+                    match OnnxEmbedder::new() {
+                        Ok(e) => {
+                            assert_eq!(e.backend_name(), "onnx-minilm");
+                            assert_eq!(e.dim(), MINILM_DIM);
+                        }
+                        Err(e) => {
+                            // 模型文件存在但加载失败，可能是平台/运行时问题
+                            eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
+                        }
                     }
                 }
             }
@@ -508,17 +510,19 @@ mod onnx_embedder {
         #[test]
         fn test_onnx_embedder_embed() {
             let cache_dir = OnnxEmbedder::model_cache_dir();
-            if cache_dir.is_ok() && cache_dir.as_ref().unwrap().join("model.onnx").exists() {
-                match OnnxEmbedder::new() {
-                    Ok(e) => {
-                        let v = e.embed("hello world");
-                        assert_eq!(v.len(), MINILM_DIM);
-                        // L2 归一化后范数应为 1
-                        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                        assert!((norm - 1.0).abs() < 0.01, "norm should be ~1.0, got {}", norm);
-                    }
-                    Err(e) => {
-                        eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
+            if let Ok(ref dir) = cache_dir {
+                if dir.join("model.onnx").exists() {
+                    match OnnxEmbedder::new() {
+                        Ok(e) => {
+                            let v = e.embed("hello world");
+                            assert_eq!(v.len(), MINILM_DIM);
+                            // L2 归一化后范数应为 1
+                            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                            assert!((norm - 1.0).abs() < 0.01, "norm should be ~1.0, got {}", norm);
+                        }
+                        Err(e) => {
+                            eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
+                        }
                     }
                 }
             }
@@ -527,14 +531,16 @@ mod onnx_embedder {
         #[test]
         fn test_onnx_embedder_empty_text() {
             let cache_dir = OnnxEmbedder::model_cache_dir();
-            if cache_dir.is_ok() && cache_dir.as_ref().unwrap().join("model.onnx").exists() {
-                match OnnxEmbedder::new() {
-                    Ok(e) => {
-                        let v = e.embed("");
-                        assert_eq!(v.len(), MINILM_DIM);
-                    }
-                    Err(e) => {
-                        eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
+            if let Ok(ref dir) = cache_dir {
+                if dir.join("model.onnx").exists() {
+                    match OnnxEmbedder::new() {
+                        Ok(e) => {
+                            let v = e.embed("");
+                            assert_eq!(v.len(), MINILM_DIM);
+                        }
+                        Err(e) => {
+                            eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
+                        }
                     }
                 }
             }
@@ -543,29 +549,31 @@ mod onnx_embedder {
         #[test]
         fn test_onnx_embedder_similar_texts() {
             let cache_dir = OnnxEmbedder::model_cache_dir();
-            if cache_dir.is_ok() && cache_dir.as_ref().unwrap().join("model.onnx").exists() {
-                match OnnxEmbedder::new() {
-                    Ok(e) => {
-                        let v1 = e.embed("rust programming language");
-                        let v2 = e.embed("rust programming language");
-                        let sim = cosine_similarity(&v1, &v2);
-                        assert!(
-                            sim > 0.99,
-                            "相同文本应高度相似: {}",
-                            sim
-                        );
+            if let Ok(ref dir) = cache_dir {
+                if dir.join("model.onnx").exists() {
+                    match OnnxEmbedder::new() {
+                        Ok(e) => {
+                            let v1 = e.embed("rust programming language");
+                            let v2 = e.embed("rust programming language");
+                            let sim = cosine_similarity(&v1, &v2);
+                            assert!(
+                                sim > 0.99,
+                                "相同文本应高度相似: {}",
+                                sim
+                            );
 
-                        let v3 = e.embed("cooking pasta recipe");
-                        let sim_diff = cosine_similarity(&v1, &v3);
-                        assert!(
-                            sim_diff < sim,
-                            "不同主题应相似度更低: {} vs {}",
-                            sim_diff,
-                            sim
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
+                            let v3 = e.embed("cooking pasta recipe");
+                            let sim_diff = cosine_similarity(&v1, &v3);
+                            assert!(
+                                sim_diff < sim,
+                                "不同主题应相似度更低: {} vs {}",
+                                sim_diff,
+                                sim
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
+                        }
                     }
                 }
             }

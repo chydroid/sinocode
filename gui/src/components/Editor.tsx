@@ -474,7 +474,10 @@ export default function EditorPanel() {
       await invoke("write_file", { path: currentTab.path, content: currentTab.content });
 
       // 自动格式化（如果启用）
-      const autoFormat = localStorage.getItem("cncoder:autoFormat") === "true";
+      let autoFormat = false;
+      try {
+        autoFormat = localStorage.getItem("cncoder:autoFormat") === "true";
+      } catch { /* localStorage 不可用时忽略 */ }
       if (autoFormat) {
         try {
           const formatted = await invoke<string | null>("format_file", { path: currentTab.path });

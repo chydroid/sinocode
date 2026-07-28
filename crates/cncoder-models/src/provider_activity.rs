@@ -267,7 +267,7 @@ pub fn record_use(source_key: &str) {
     ensure_loaded();
     // CONC-BUG-005 修复：Mutex 中毒恢复
     let mut store_guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let store = store_guard.as_mut().unwrap();
+    let store = store_guard.as_mut().expect("STORE 应在 ensure_loaded() 后已初始化");
 
     let entry = store
         .entries

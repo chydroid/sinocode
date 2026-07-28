@@ -348,9 +348,13 @@ export default function Settings({ onClose }: SettingsProps) {
   }, []);
 
   // 编辑器：保存时自动格式化（纯前端 localStorage，不走后端 config）
-  const [autoFormat, setAutoFormat] = useState(
-    () => typeof localStorage !== "undefined" && localStorage.getItem("cncoder:autoFormat") === "true"
-  );
+  const [autoFormat, setAutoFormat] = useState(() => {
+    try {
+      return typeof localStorage !== "undefined" && localStorage.getItem("cncoder:autoFormat") === "true";
+    } catch {
+      return false;
+    }
+  });
 
   // Derived state for output_style parsing
   const [outputStyleDropdown, setOutputStyleDropdown] = useState("Default");
@@ -2130,7 +2134,7 @@ export default function Settings({ onClose }: SettingsProps) {
                 checked={autoFormat}
                 onChange={(v) => {
                   setAutoFormat(v);
-                  localStorage.setItem("cncoder:autoFormat", String(v));
+                  try { localStorage.setItem("cncoder:autoFormat", String(v)); } catch { /* ignore */ }
                 }}
               />
             </SettingField>

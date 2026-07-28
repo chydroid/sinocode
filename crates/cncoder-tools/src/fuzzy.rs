@@ -50,8 +50,9 @@ pub fn fuzzy_match(pattern: &str, target: &str) -> f64 {
     }
 
     // 小写版本用于大小写不敏感比较
-    let p_lower: Vec<char> = p.iter().map(|c| c.to_lowercase().next().unwrap()).collect();
-    let t_lower: Vec<char> = t.iter().map(|c| c.to_lowercase().next().unwrap()).collect();
+    // char::to_lowercase() 对任何有效 char 至少返回一个字符，使用 expect 明确语义
+    let p_lower: Vec<char> = p.iter().map(|c| c.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符")).collect();
+    let t_lower: Vec<char> = t.iter().map(|c| c.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符")).collect();
 
     let neg = f64::NEG_INFINITY;
     let mut prev = vec![neg; m];
@@ -183,7 +184,7 @@ pub fn match_highlights(pattern: &str, target: &str) -> Vec<(usize, usize)> {
         return Vec::new();
     }
 
-    let p_lower: Vec<char> = p.iter().map(|c| c.to_lowercase().next().unwrap()).collect();
+    let p_lower: Vec<char> = p.iter().map(|c| c.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符")).collect();
 
     // 贪心查找最佳匹配位置：对每个模式字符，在目标中查找匹配位置
     let mut matched_positions: Vec<usize> = Vec::new();
@@ -193,7 +194,7 @@ pub fn match_highlights(pattern: &str, target: &str) -> Vec<(usize, usize)> {
         let mut found = false;
         // 先尝试从 search_start 开始找（优先连续匹配）
         for (idx, tc) in t_all.iter().enumerate().skip(search_start) {
-            if !tc.is_whitespace() && tc.to_lowercase().next().unwrap() == *pc_lower {
+            if !tc.is_whitespace() && tc.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符") == *pc_lower {
                 matched_positions.push(idx);
                 search_start = idx + 1;
                 found = true;
@@ -204,7 +205,7 @@ pub fn match_highlights(pattern: &str, target: &str) -> Vec<(usize, usize)> {
         if !found {
             for (idx, tc) in t_all.iter().enumerate() {
                 if !tc.is_whitespace()
-                    && tc.to_lowercase().next().unwrap() == *pc_lower
+                    && tc.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符") == *pc_lower
                     && !matched_positions.contains(&idx)
                 {
                     matched_positions.push(idx);
@@ -330,7 +331,7 @@ pub fn fzf_match(pattern: &str, target: &str) -> Option<(f64, Vec<usize>)> {
         return None;
     }
 
-    let p_lower: Vec<char> = p.iter().map(|c| c.to_lowercase().next().unwrap()).collect();
+    let p_lower: Vec<char> = p.iter().map(|c| c.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符")).collect();
 
     let mut positions: Vec<usize> = Vec::new();
     let mut score = 0.0f64;
@@ -344,7 +345,7 @@ pub fn fzf_match(pattern: &str, target: &str) -> Option<(f64, Vec<usize>)> {
             if tc.is_whitespace() {
                 continue;
             }
-            if tc.to_lowercase().next().unwrap() == *pc_lower {
+            if tc.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符") == *pc_lower {
                 positions.push(idx);
 
                 // 基础得分：位置越靠前分越高

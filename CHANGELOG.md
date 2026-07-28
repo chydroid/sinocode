@@ -4,6 +4,32 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.123] - 2026-07-28
+
+### 第11轮代码质量改进：unwrap 安全性加固（共 8 项修复）
+
+#### R11-BUG-001: fuzzy.rs 生产代码 unwrap 替换为 expect [Medium]
+
+- **fuzzy.rs**: 将 6 处 `.to_lowercase().next().unwrap()` 替换为 `.expect()` 附带明确错误信息，提高代码健壮性和可读性。
+
+#### R11-BUG-002: provider_activity.rs Option unwrap 替换为 expect [Medium]
+
+- **provider_activity.rs**: `record_use()` 和 `all_entries()` 中的 `.as_mut().unwrap()` 和 `.as_ref().unwrap()` 替换为 `.expect()` 附带错误信息，防止未来重构引入 panic。
+
+#### R11-BUG-003: embedding.rs 测试代码 is_ok+unwrap 替换为 if let [Low]
+
+- **embedding.rs**: 4 个测试函数中的 `cache_dir.is_ok() && cache_dir.as_ref().unwrap()` 模式替换为 `if let Ok(ref dir) = cache_dir` 模式，消除不必要的 unwrap。
+
+#### R11-BUG-004~006: 前端 localStorage 增加 try/catch 保护 [Low]
+
+- **Editor.tsx**: `localStorage.getItem("cncoder:autoFormat")` 增加 try/catch 保护
+- **Settings.tsx**: `useState` 初始化中的 `localStorage.getItem` 增加 try/catch 保护
+- **Settings.tsx**: `onChange` 回调中的 `localStorage.setItem` 增加 try/catch 保护
+
+#### R11-BUG-007: main.rs unwrap 替换为 expect [Low]
+
+- **main.rs**: `get_mut("mcpServers").unwrap()` 和 `strip_prefix("api_keys.").unwrap()` 替换为 `.expect()` 附带明确错误信息。
+
 ## [0.1.122] - 2026-07-28
 
 ### 第10轮深度检查：死代码清理（共 12 项修复）

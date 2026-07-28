@@ -3383,7 +3383,7 @@ async fn handle_mcp_slash(args: &str, session: &mut ReplSession) {
                 .as_object_mut()
                 .map(|o| {
                     o.entry("mcpServers").or_insert_with(|| serde_json::json!({}));
-                    o.get_mut("mcpServers").unwrap()
+                    o.get_mut("mcpServers").expect("mcpServers 键应已由 or_insert_with 确保存在")
                 })
                 .and_then(|v| v.as_object_mut());
             match servers {
@@ -5490,7 +5490,7 @@ fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
                     })?;
                 }
                 k if k.starts_with("api_keys.") => {
-                    let provider_name = k.strip_prefix("api_keys.").unwrap();
+                    let provider_name = k.strip_prefix("api_keys.").expect("starts_with 保证前缀存在");
                     // 统一小写存储，与 config 加载时的规范化逻辑和 GUI 的存储方式保持一致
                     config.api_keys.insert(provider_name.to_lowercase(), value.clone());
                 }
