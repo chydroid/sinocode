@@ -228,7 +228,7 @@ pub fn wait_plan() -> NetworkWaitPlan {
     }
 }
 
-/// 阻塞等待直到网络恢复可达。
+/// 阻塞等待直到网络恢复可达，或达到最大等待时间。
 ///
 /// 借鉴 jcode `wait_until_probably_online`：指数退避（1s 起，上限 30s），
 /// 每轮先探测连通性，成功即返回，否则 sleep 后重试。
@@ -236,13 +236,30 @@ pub fn wait_plan() -> NetworkWaitPlan {
 /// 改进：加入 0.8-1.2 随机抖动（借鉴 jcode `retry_backoff_delay`），
 /// 避免多客户端在网络恢复时同时重连造成"惊群"效应。
 ///
-/// 注意：此函数会阻塞当前 task 直到网络恢复，调用方应确保在独立的
+/// R7-FIX-001: 添加最大等待时间（默认 5 分钟），防止网络永久不可达时
+/// 无限循环阻塞。超时后返回 `false`，调用方应据此决定是否放弃或降级。
+///
+/// 注意：此函数会阻塞当前 task 直到网络恢复或超时，调用方应确保在独立的
 /// tokio task 中调用，避免阻塞主循环。
-pub async fn wait_until_probably_online() {
+///
+/// # 返回
+/// - `true`: 网络已恢复
+/// - `false`: 超时，网络仍未恢复
+pub async fn wait_until_probably_online() -> bool {
+    let max_wait = Duration::from_secs(300); // 5 分钟最大等待
+    let start = std::time::Instant::now();
     let mut delay = Duration::from_secs(1);
     loop {
         if probe_connectivity().await {
-            return;
+            return true;
+        }
+        // 检查是否超时
+        if start.elapsed() >= max_wait {
+            tracing::warn!(
+                "等待网络恢复超时（{} 秒），放弃等待",
+                max_wait.as_secs()
+            );
+            return false;
         }
         // 抖动退避：base * (0.8..1.2 随机)，避免惊群
         let jittered = jitter_duration(delay);

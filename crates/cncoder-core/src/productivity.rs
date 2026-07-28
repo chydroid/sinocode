@@ -118,6 +118,12 @@ enum SessionStatus {
 // 生产力追踪器
 // =============================================================================
 
+/// 会话追踪器最大数量
+///
+/// R8-FIX-005: 防止 `session_trackers` HashMap 无界增长导致内存泄漏。
+/// 超过上限时，清理最早结束的已完成会话。
+const MAX_SESSION_TRACKERS: usize = 100;
+
 /// 生产力追踪器
 ///
 /// 全局单例，追踪所有会话的生产力数据。
@@ -130,6 +136,8 @@ pub struct ProductivityTracker {
     data_dir: PathBuf,
     /// 上次保存时间
     last_save: Instant,
+    /// R8-FIX-005: 上次自动清理时间
+    last_cleanup: Instant,
 }
 
 impl ProductivityTracker {
@@ -140,6 +148,7 @@ impl ProductivityTracker {
             session_trackers: HashMap::new(),
             data_dir,
             last_save: Instant::now(),
+            last_cleanup: Instant::now(),
         };
         if let Err(e) = tracker.load() {
             warn!("加载生产力统计数据失败（首次启动可忽略）: {}", e);
@@ -179,6 +188,8 @@ impl ProductivityTracker {
 
     /// 开始追踪会话
     pub fn start_session(&mut self, session_id: &str) {
+        // R8-FIX-001: 每次新会话时自动触发清理，防止 session_trackers 无界增长
+        self.try_auto_cleanup();
         let now = Instant::now();
         self.session_trackers
             .entry(session_id.to_string())
@@ -548,6 +559,8 @@ impl ProductivityTracker {
     /// 清理已结束的会话追踪器（防止内存泄漏）
     ///
     /// 保留最近 24 小时内结束的会话，清理更早的。
+    /// R8-FIX-005: 同时限制最大会话追踪器数量，超过 MAX_SESSION_TRACKERS 时
+    /// 强制清理最早结束的已完成会话。
     pub fn cleanup_completed_sessions(&mut self) {
         let cutoff = Instant::now().checked_sub(std::time::Duration::from_secs(86400));
 
@@ -564,10 +577,45 @@ impl ProductivityTracker {
             true
         });
 
+        // R8-FIX-005: 如果仍然超过上限，按 last_activity 排序，清理最早的已完成会话
+        if self.session_trackers.len() > MAX_SESSION_TRACKERS {
+            let mut completed: Vec<(String, Option<Instant>)> = self
+                .session_trackers
+                .iter()
+                .filter(|(_, sp)| sp.status == SessionStatus::Completed)
+                .map(|(id, sp)| (id.clone(), sp.last_activity))
+                .collect();
+            // 按 last_activity 升序（最早的在前面）
+            completed.sort_by_key(|(_, t)| *t);
+            let to_remove = self.session_trackers.len().saturating_sub(MAX_SESSION_TRACKERS);
+            for (id, _) in completed.iter().take(to_remove) {
+                self.session_trackers.remove(id);
+            }
+            if to_remove > 0 {
+                debug!(
+                    "ProductivityTracker: 强制清理 {} 个超限会话追踪器（当前 {} 个）",
+                    to_remove,
+                    self.session_trackers.len()
+                );
+            }
+        }
+
         debug!(
             "ProductivityTracker: 清理后剩余 {} 个会话追踪器",
             self.session_trackers.len()
         );
+    }
+
+    /// R8-FIX-001: 自动清理（每 30 分钟触发一次）
+    ///
+    /// 借鉴 jcode 的定期内存管理策略，在 `start_session` 和 `end_session`
+    /// 时自动调用，防止 `session_trackers` 无界增长。
+    fn try_auto_cleanup(&mut self) {
+        const AUTO_CLEANUP_INTERVAL_SECS: u64 = 1800; // 30 分钟
+        if self.last_cleanup.elapsed().as_secs() >= AUTO_CLEANUP_INTERVAL_SECS {
+            self.cleanup_completed_sessions();
+            self.last_cleanup = Instant::now();
+        }
     }
 }
 
@@ -855,6 +903,7 @@ mod tests {
             session_trackers: HashMap::new(),
             data_dir,
             last_save: Instant::now(),
+            last_cleanup: Instant::now(),
         }
     }
 

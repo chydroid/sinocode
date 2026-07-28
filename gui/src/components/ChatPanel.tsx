@@ -441,25 +441,45 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   useEffect(() => {
     // 初始同步队列状态
     refreshQueueCount();
-    let unlistenQueued: UnlistenFn | null = null;
-    let unlistenProcessed: UnlistenFn | null = null;
+    // R7-FIX-003: 使用 ref 对象存储 unlisten 函数，避免组件卸载时 async IIFE
+    // 尚未完成导致 unlisten 变量为 null 而无法清理监听器（内存泄漏）。
+    // 修复：IIFE 每完成一个 await listen 后立即检查 active 标志，若组件已卸载
+    // 则立即 unlisten；cleanup 函数通过 ref 对象访问已注册的 unlisten 函数。
+    const unlistenRef: { queued: UnlistenFn | null; processed: UnlistenFn | null } = {
+      queued: null,
+      processed: null,
+    };
     let active = true;
 
     (async () => {
       try {
-        unlistenQueued = await listen<{ queue_position: number }>("message-queued", () => {
+        const uq = await listen<{ queue_position: number }>("message-queued", () => {
           if (!active || !isMountedRef.current) return;
           const next = pendingQueueCountRef.current + 1;
           pendingQueueCountRef.current = next;
           setPendingQueueCount(next);
         });
-        unlistenProcessed = await listen<{ queue_remaining: number }>("process-queued-message", (e) => {
+        // 组件可能在 await 期间卸载，立即清理
+        if (!active) {
+          uq();
+          return;
+        }
+        unlistenRef.queued = uq;
+
+        const up = await listen<{ queue_remaining: number }>("process-queued-message", (e) => {
           if (!active || !isMountedRef.current) return;
           // queue_remaining 是取出当前消息后剩余的数量
           const remaining = e.payload?.queue_remaining ?? 0;
           pendingQueueCountRef.current = remaining;
           setPendingQueueCount(remaining);
         });
+        // 组件可能在 await 期间卸载，立即清理
+        if (!active) {
+          up();
+          unlistenRef.queued?.();
+          return;
+        }
+        unlistenRef.processed = up;
       } catch {
         // 事件监听失败时静默忽略（非关键路径）
       }
@@ -467,8 +487,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
     return () => {
       active = false;
-      unlistenQueued?.();
-      unlistenProcessed?.();
+      unlistenRef.queued?.();
+      unlistenRef.processed?.();
     };
   }, [refreshQueueCount]);
 
@@ -688,13 +708,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     needsScrollToBottomRef.current = false;
     const idx = activeSession.displayItems.length - 1;
     // 多次尝试：Virtuoso 虚拟化渲染可能需要多帧才能完成
+    // R7-FIX-005: 捕获 timeout ID 并在 cleanup 中清除，防止组件卸载后触发
+    const timers: ReturnType<typeof setTimeout>[] = [];
     const scroll = (delay: number) => {
-      setTimeout(() => {
+      timers.push(setTimeout(() => {
         virtuosoRef.current?.scrollToIndex({ index: idx, behavior: "auto" });
-      }, delay);
+      }, delay));
     };
     scroll(50);
     scroll(200);
+    return () => timers.forEach(clearTimeout);
   }, [activeSession.displayItems.length, activeSessionId]);
 
   // 将 useAgent 的事件流分发到当前正在运行的会话

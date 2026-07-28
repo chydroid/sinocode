@@ -311,7 +311,7 @@ export default function EditorPanel() {
           if (event_type === "tool_call_started") {
             const toolName = data?.tool_name;
             if (toolName === "write_file" || toolName === "edit_file") {
-              const callId = data?.call_id;
+              const callId = data?.call_id as string | undefined;
               const args = data?.arguments;
               const filePath =
                 typeof args === "string"
@@ -322,7 +322,8 @@ export default function EditorPanel() {
                         return undefined;
                       }
                     })()
-                  : args?.file_path || args?.path;
+                  : (args as Record<string, unknown>)?.file_path as string | undefined
+                    || (args as Record<string, unknown>)?.path as string | undefined;
               if (callId && filePath) {
                 // 查找已打开的标签，保存当前内容作为 diff 原始内容
                 const existingTab = tabsRef.current.find((t) => t.path === filePath);
@@ -338,7 +339,7 @@ export default function EditorPanel() {
 
           // 工具调用结束：进入 diff 模式
           if (event_type === "tool_call_finished") {
-            const callId = data?.call_id;
+            const callId = data?.call_id as string | undefined;
             const toolName = data?.tool_name;
             if (callId && (toolName === "write_file" || toolName === "edit_file")) {
               const pending = pendingDiffs.current.get(callId);

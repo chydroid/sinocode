@@ -4,6 +4,54 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.120] - 2026-07-28
+
+### 第8轮深度检查：资源管理、内存安全、下载安全（共 5 项修复）
+
+#### R8-FIX-001: productivity.rs - `cleanup_completed_sessions` 未被自动调用 [Medium]
+
+- **productivity.rs**: `cleanup_completed_sessions` 方法存在但从未被自动调用，导致 `session_trackers` HashMap 无界增长。修复：新增 `try_auto_cleanup` 方法（每 30 分钟自动触发），在 `start_session` 和 `end_session` 时自动调用清理。
+
+#### R8-FIX-002: overnight.rs - `task_cards` VecDeque 无上限 [Medium]
+
+- **overnight.rs**: `TaskCoordinator::add_card` 和 `add_cards` 方法没有对 `task_cards` VecDeque 进行容量限制，大量任务卡片可导致内存问题。修复：添加 `MAX_TASK_CARDS = 500` 上限，超限时拒绝添加并返回 `false`/实际添加数量。
+
+#### R8-FIX-003: update_core.rs - 下载缓冲区无大小限制 [High]
+
+- **update_core.rs**: `download_update` 方法直接根据服务器返回的 `content_length` 分配 `Vec` 缓冲区，无最大大小限制。恶意服务器返回超大 Content-Length 可导致 OOM。修复：添加 `MAX_DOWNLOAD_SIZE = 500MB` 限制，在分配前检查 Content-Length，并在流式下载循环中运行时检查实际下载量。
+
+#### R8-FIX-004: import_config.rs - `copy_dir_recursive` 无深度限制 [Medium]
+
+- **import_config.rs**: `copy_dir_recursive` 递归复制目录时无深度限制，深层嵌套或符号链接循环可导致栈溢出。修复：添加 `MAX_COPY_DEPTH = 50` 限制，新增 `copy_dir_recursive_with_depth` 方法进行深度检查。
+
+#### R8-FIX-005: productivity.rs - 添加 `MAX_SESSION_TRACKERS` 上限 [Medium]
+
+- **productivity.rs**: `cleanup_completed_sessions` 仅按时间清理，无绝对数量上限。若短时间内产生大量会话，仍可能超过合理范围。修复：添加 `MAX_SESSION_TRACKERS = 100` 硬上限，超限时强制清理最早结束的已完成会话。
+
+## [0.1.119] - 2026-07-28
+
+### 第7轮深度检查：网络等待、事件清理、SSE调度公平性（共 5 项修复）
+
+#### R7-FIX-001: network_retry.rs - `wait_until_probably_online` 添加最大等待时间 [Medium]
+
+- **network_retry.rs**: `wait_until_probably_online` 函数在循环中等待网络恢复，无最大等待时间限制。若网络永久不可达，会无限阻塞。修复：添加 5 分钟最大等待时间，超时后返回 `false` 让调用方决定是否放弃或降级。
+
+#### R7-FIX-002: agent_checkpoint.rs - `cleanup_old_checkpoints` TOCTOU 竞态确认 [无需修复]
+
+- **agent_checkpoint.rs**: `cleanup_old_checkpoints` 方法签名使用 `&mut self`，Rust 借用检查器已保证独占访问，不存在 TOCTOU 竞态。
+
+#### R7-FIX-003: ChatPanel.tsx - 事件监听器清理竞态（内存泄漏）[Medium]
+
+- **ChatPanel.tsx**: 消息队列事件监听器在 async IIFE 中注册，若组件在 `await listen()` 完成前卸载，`unlisten` 变量为 null，cleanup 函数无法清理已注册的监听器，导致内存泄漏。修复：使用 ref 对象存储 unlisten 函数，每完成一个 `await listen` 后检查 `active` 标志，若组件已卸载则立即 unlisten。
+
+#### R7-FIX-004: provider.rs - SSE 流循环添加最大迭代次数限制 [Medium]
+
+- **provider.rs**: 四个 SSE 流实现（OpenAiSseStream、AnthropicSseStream、WenxinSseStream、BedrockSseStream）的 `poll_next` 循环无单次迭代上限。若缓冲区积累大量事件，单次 poll 可能处理过多事件导致调度器饥饿。修复：添加 `SSE_MAX_ITEMS_PER_POLL = 100`，达到上限后返回 `Poll::Pending` 并唤醒 waker。
+
+#### R7-FIX-005: ChatPanel.tsx - setTimeout 清理缺失 [Low]
+
+- **ChatPanel.tsx**: 会话切换时的自动滚动使用 `setTimeout` 但未在 cleanup 中清除。若组件在延迟期间卸载，回调仍会触发（虽影响不大）。修复：捕获 timeout ID 并在 cleanup 中 `clearTimeout`。
+
 ## [0.1.118] - 2026-07-28
 
 ### 第6轮深度检查：panic风险消除与孤儿模块标注（共 20 项修复）

@@ -8,6 +8,7 @@
 // =============================================================================
 
 use crate::error::PluginResult;
+use crate::error::PluginError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
@@ -135,6 +136,12 @@ impl ImportResult {
 ///
 /// 负责从其他 AI 编码工具导入配置到 CnCoder。
 pub struct ConfigImporter;
+
+/// 递归复制目录最大深度
+///
+/// R8-FIX-004: 防止恶意目录结构（深层嵌套、符号链接循环）导致栈溢出。
+/// 借鉴 jcode 的目录遍历深度限制，超过深度时返回错误。
+const MAX_COPY_DEPTH: u32 = 50;
 
 impl ConfigImporter {
     /// 从其他工具导入配置
@@ -914,6 +921,24 @@ impl ConfigImporter {
 
     /// 递归复制目录
     fn copy_dir_recursive(source: &Path, target: &Path) -> PluginResult<()> {
+        Self::copy_dir_recursive_with_depth(source, target, 0)
+    }
+
+    /// 递归复制目录（带深度限制）
+    ///
+    /// R8-FIX-004: 限制递归深度为 MAX_COPY_DEPTH，防止深层嵌套或符号链接循环
+    /// 导致栈溢出。
+    fn copy_dir_recursive_with_depth(source: &Path, target: &Path, depth: u32) -> PluginResult<()> {
+        if depth > MAX_COPY_DEPTH {
+            return Err(PluginError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!(
+                    "目录复制深度超过限制 {} (当前深度: {})，可能存在循环链接或嵌套过深",
+                    MAX_COPY_DEPTH, depth
+                ),
+            )));
+        }
+
         std::fs::create_dir_all(target)?;
 
         let entries = std::fs::read_dir(source)?;
@@ -923,7 +948,7 @@ impl ConfigImporter {
             let target_path = target.join(entry.file_name());
 
             if path.is_dir() {
-                Self::copy_dir_recursive(&path, &target_path)?;
+                Self::copy_dir_recursive_with_depth(&path, &target_path, depth + 1)?;
             } else {
                 std::fs::copy(&path, &target_path)?;
             }

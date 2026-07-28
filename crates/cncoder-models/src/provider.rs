@@ -793,6 +793,12 @@ const BODY_READ_TIMEOUT_SECS: u64 = 120;
 /// 连接被劫持或服务端 bug。直接返回错误比 OOM 更安全。
 const SSE_MAX_BUFFER_SIZE: usize = 10 * 1024 * 1024;
 
+/// R7-FIX-004: SSE 流单次 poll 最大产出事件数
+///
+/// 防止单次 poll 处理过多缓冲事件导致调度器饥饿（其他 task 无法获得执行时间）。
+/// 达到上限后返回 Poll::Pending 并唤醒 waker，让运行时有机会调度其他 task。
+const SSE_MAX_ITEMS_PER_POLL: usize = 100;
+
 /// R16-F1: 脱敏 URL 中的敏感查询参数
 ///
 /// reqwest 错误的 Display 会输出完整 URL，文心一言等 Provider 将
@@ -1514,6 +1520,8 @@ impl Stream for OpenAiSseStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        // R7-FIX-004: 限制单次 poll 的迭代次数，防止调度器饥饿
+        let mut iterations = 0usize;
 
         loop {
             if this.done {
@@ -1522,6 +1530,11 @@ impl Stream for OpenAiSseStream {
 
             // 尝试从缓冲区提取完整的 SSE 事件
             if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+                iterations += 1;
+                if iterations >= SSE_MAX_ITEMS_PER_POLL {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 // 解析 SSE 事件中的 data 行
                 for line in event_text.lines() {
                     if let Some(data) = line.strip_prefix("data: ") {
@@ -2286,6 +2299,8 @@ impl Stream for AnthropicSseStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        // R7-FIX-004: 限制单次 poll 的迭代次数，防止调度器饥饿
+        let mut iterations = 0usize;
 
         loop {
             if this.done {
@@ -2294,6 +2309,11 @@ impl Stream for AnthropicSseStream {
 
             // 尝试从缓冲区提取完整的 SSE 事件
             if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+                iterations += 1;
+                if iterations >= SSE_MAX_ITEMS_PER_POLL {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 // 解析 SSE 事件中的 event 和 data 行
                 let mut event_type = "";
                 let mut data = "";
@@ -3697,6 +3717,8 @@ impl Stream for WenxinSseStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        // R7-FIX-004: 限制单次 poll 的迭代次数，防止调度器饥饿
+        let mut iterations = 0usize;
 
         loop {
             if this.done {
@@ -3705,6 +3727,11 @@ impl Stream for WenxinSseStream {
 
             // 尝试从缓冲区提取完整的 SSE 事件
             if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+                iterations += 1;
+                if iterations >= SSE_MAX_ITEMS_PER_POLL {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 for line in event_text.lines() {
                     if let Some(data) = line.strip_prefix("data: ") {
                         let data = data.trim();
@@ -4754,6 +4781,8 @@ impl Stream for BedrockSseStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        // R7-FIX-004: 限制单次 poll 的迭代次数，防止调度器饥饿
+        let mut iterations = 0usize;
 
         loop {
             if this.done {
@@ -4761,6 +4790,11 @@ impl Stream for BedrockSseStream {
             }
 
             if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+                iterations += 1;
+                if iterations >= SSE_MAX_ITEMS_PER_POLL {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 let mut event_type = "";
                 let mut data = "";
 

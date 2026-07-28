@@ -1046,6 +1046,12 @@ pub struct CoordinatorProgress {
     pub reported_at: String,
 }
 
+/// 任务卡片队列最大容量
+///
+/// R8-FIX-002: 防止 `task_cards` VecDeque 无界增长导致内存问题。
+/// 借鉴 jcode 的任务队列上限设计，超过上限时拒绝添加新任务。
+pub const MAX_TASK_CARDS: usize = 500;
+
 /// 任务协调器
 pub struct TaskCoordinator {
     config: CoordinatorConfig,
@@ -1095,13 +1101,42 @@ impl TaskCoordinator {
     }
 
     /// 添加任务卡片
-    pub fn add_card(&mut self, card: OvernightTaskCard) {
+    ///
+    /// R8-FIX-002: 限制队列最大容量，超过 MAX_TASK_CARDS 时拒绝添加。
+    /// 返回 `true` 表示添加成功，`false` 表示队列已满。
+    pub fn add_card(&mut self, card: OvernightTaskCard) -> bool {
+        if self.task_cards.len() >= MAX_TASK_CARDS {
+            warn!(
+                "任务卡片队列已满（{} 个），拒绝添加任务: {}",
+                MAX_TASK_CARDS,
+                card.task.id
+            );
+            return false;
+        }
         self.task_cards.push_back(card);
+        true
     }
 
     /// 批量添加任务卡片
-    pub fn add_cards(&mut self, cards: Vec<OvernightTaskCard>) {
-        self.task_cards.extend(cards);
+    ///
+    /// R8-FIX-002: 限制队列最大容量，超过 MAX_TASK_CARDS 时只添加能容纳的部分。
+    /// 返回实际添加的数量。
+    pub fn add_cards(&mut self, cards: Vec<OvernightTaskCard>) -> usize {
+        let available = MAX_TASK_CARDS.saturating_sub(self.task_cards.len());
+        if available == 0 {
+            warn!("任务卡片队列已满（{} 个），拒绝批量添加", MAX_TASK_CARDS);
+            return 0;
+        }
+        let to_add = cards.len().min(available);
+        if to_add < cards.len() {
+            warn!(
+                "任务卡片队列容量不足，只添加 {}/{} 个任务",
+                to_add,
+                cards.len()
+            );
+        }
+        self.task_cards.extend(cards.into_iter().take(to_add));
+        to_add
     }
 
     /// 对任务进行预检

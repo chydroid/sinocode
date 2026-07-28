@@ -217,6 +217,12 @@ pub struct UpdateManager {
     progress_callback: Option<Arc<dyn Fn(DownloadProgress) + Send + Sync>>,
 }
 
+/// 下载最大文件大小（500 MB）
+///
+/// R8-FIX-003: 防止恶意服务器返回超大 Content-Length 导致 OOM。
+/// 借鉴 jcode 的下载大小限制，超过限制时拒绝下载。
+const MAX_DOWNLOAD_SIZE: u64 = 500 * 1024 * 1024;
+
 impl UpdateManager {
     /// 创建更新管理器
     pub fn new(current_version: String, config: UpdateConfig) -> Self {
@@ -356,6 +362,16 @@ impl UpdateManager {
 
         let total_size = response.content_length();
 
+        // R8-FIX-003: 检查下载大小是否超过限制
+        if let Some(size) = total_size {
+            if size > MAX_DOWNLOAD_SIZE {
+                return Err(format!(
+                    "下载文件过大: {} bytes（最大允许 {} bytes）",
+                    size, MAX_DOWNLOAD_SIZE
+                ));
+            }
+        }
+
         // 流式下载并跟踪进度
         let mut downloaded: u64 = 0;
         let mut buffer = Vec::with_capacity(total_size.unwrap_or(1024 * 1024) as usize);
@@ -367,6 +383,14 @@ impl UpdateManager {
             let chunk = chunk_result.map_err(|e| format!("下载数据块失败: {}", e))?;
             buffer.extend_from_slice(&chunk);
             downloaded += chunk.len() as u64;
+
+            // R8-FIX-003: 运行时检查下载大小，防止 Content-Length 缺失时的超大下载
+            if downloaded > MAX_DOWNLOAD_SIZE {
+                return Err(format!(
+                    "下载文件超过最大允许大小: {} bytes（最大 {} bytes）",
+                    downloaded, MAX_DOWNLOAD_SIZE
+                ));
+            }
 
             // 通知进度回调
             if let Some(ref callback) = self.progress_callback {
