@@ -4,6 +4,55 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.126] - 2026-07-28
+
+### 第14轮代码质量改进：错误上下文、性能优化、用户反馈（共 15 项修复）
+
+#### R14-BUG-001: session_store.rs atomic_write rename 丢失文件路径上下文 [High]
+
+- **session_store.rs**: `atomic_write()` 中 rename 失败时 `e.into()` 直接转换错误，丢失了 `tmp_path` 和 `path` 上下文。改为 `CoreError::Internal(format!("原子写入 {:?} → {:?} 失败: {}", ...))`
+
+#### R14-BUG-002: session_store.rs load 读取会话文件失败无 session ID [High]
+
+- **session_store.rs**: `load()` 中 `read_to_string` 失败时裸 `?` 传播错误，缺少 `id` 和 `path` 上下文。改为 `.map_err()` 添加 `"读取会话文件 {:?} (id={}) 失败: {}"` 上下文
+
+#### R14-BUG-003: session_store.rs atomic_write IO 失败无文件路径 [Medium]
+
+- **session_store.rs**: `atomic_write()` 中 `File::create`、`write_all`、`sync_all` 三处 IO 操作均使用裸 `?`，失败时无文件路径信息。改为每处添加 `.map_err()` 附带 `tmp_path` 上下文
+
+#### R14-BUG-004~005: session_store.rs 序列化失败无 session ID [Medium]
+
+- **session_store.rs**: `save()` 和 `save_data()` 中 `serde_json::to_string` 失败时裸 `?` 传播，缺少 session ID。改为 `.map_err()` 添加 `"序列化会话 {} 失败"` 上下文
+
+#### R14-BUG-006: checkpoint.rs atomic_write_json IO 失败无文件路径 [Medium]
+
+- **checkpoint.rs**: `atomic_write_json()` 中 `File::create`、`write_all`、`sync_all` 三处 IO 操作使用裸 `?`，与同函数内 rename 的错误处理不一致。改为每处添加 `.map_err()` 附带 `tmp_path` 上下文
+
+#### R14-BUG-007: checkpoint.rs compute_file_hash 读取失败无文件路径 [High]
+
+- **checkpoint.rs**: `compute_file_hash()` 中 `tokio::fs::read` 失败时裸 `?` 传播，缺少 `path` 上下文。改为 `.map_err()` 添加 `"计算文件哈希失败 {:?}"` 上下文
+
+#### R14-BUG-008: checkpoint.rs snapshot_file 读取失败无文件路径 [High]
+
+- **checkpoint.rs**: `snapshot_file()` 中 `read_to_string` 失败时裸 `?` 传播，缺少 `path` 上下文。改为 `.map_err()` 添加 `"读取文件快照失败 {:?}"` 上下文
+
+#### R14-BUG-009: checkpoint.rs restore_file IO 失败无文件路径 [High]
+
+- **checkpoint.rs**: `restore_file()` 中 `create_dir_all`、`write`、`remove_file` 三处 IO 操作使用裸 `?`，恢复失败时无法定位是哪个文件。改为每处添加 `.map_err()` 附带文件路径上下文
+
+#### R14-PERF-001~003: Vec::with_capacity 性能优化 [Low]
+
+- **agent.rs**: `execute_review()` 中 `results` 从 `Vec::new()` 改为 `Vec::with_capacity(dimensions.len())`，避免多次重分配
+- **agent.rs**: `execute_simplify()` 中 `results` 从 `Vec::new()` 改为 `Vec::with_capacity(file_paths.len())`
+- **code_metrics.rs**: `analyze_project()` 中 `all_analyses` 从 `Vec::new()` 改为 `Vec::with_capacity(source_files.len())`
+
+#### R14-UI-001~004: 前端错误反馈缺失 [Medium]
+
+- **Settings.tsx**: `addMcpServer` 失败时仅 `console.error`，用户无反馈。添加 `toast("error", ...)` 提示
+- **Settings.tsx**: `loadConfiguredProviders` 失败时仅 `console.error`，用户看到空列表不知是错误。添加 `toast("error", ...)` 提示
+- **Settings.tsx**: `loadAvailableTools` 失败时仅 `console.error`，用户看到"暂无可用工具"不知是错误。添加 `toast("error", ...)` 提示
+- **ChatPanel.tsx**: `handlePaste` 中 `reader.onerror` 仅 `console.error`，用户粘贴图片失败无反馈。添加 `toast("error", ...)` 提示
+
 ## [0.1.125] - 2026-07-28
 
 ### 第13轮代码质量深度检查：unsafe代码、资源泄漏、内存安全审查（检查通过，无修复项）

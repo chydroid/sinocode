@@ -390,7 +390,7 @@ impl CodeMetricsAnalyzer {
             .collect();
 
         // 分析每个文件
-        let mut all_analyses: Vec<(String, FileAnalysis)> = Vec::new();
+        let mut all_analyses: Vec<(String, FileAnalysis)> = Vec::with_capacity(source_files.len());
         for file_path in &source_files {
             let content = std::fs::read_to_string(file_path)
                 .map_err(|e| format!("读取文件 {} 失败: {}", file_path.display(), e))?;

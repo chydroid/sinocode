@@ -261,7 +261,9 @@ impl SessionStore {
         // 使用传入的 messages 覆盖（可能比 session 内部的更新）
         data.messages = messages.to_vec();
 
-        let json = serde_json::to_string(&data)?;
+        let json = serde_json::to_string(&data).map_err(|e| {
+            CoreError::Internal(format!("序列化会话 {} 失败: {}", session.id(), e))
+        })?;
         let session_id = session.id().to_string();
         let path = self.session_file_path(&session_id)?;
 
@@ -318,7 +320,9 @@ impl SessionStore {
             data.clone()
         };
 
-        let json = serde_json::to_string(&data)?;
+        let json = serde_json::to_string(&data).map_err(|e| {
+            CoreError::Internal(format!("序列化会话 {} 失败: {}", data.id, e))
+        })?;
         let session_id = data.id.clone();
         let path = self.session_file_path(&session_id)?;
 
@@ -370,15 +374,24 @@ impl SessionStore {
         // 否则 OS 崩溃/断电时 rename 可能先于数据落盘，导致目标文件存在但内容为空。
         {
             use tokio::io::AsyncWriteExt;
-            let mut file = tokio::fs::File::create(&tmp_path).await?;
-            file.write_all(content).await?;
-            file.sync_all().await?; // 关键：fsync 确保数据落盘
+            let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
+                CoreError::Internal(format!("创建临时文件 {:?} 失败: {}", tmp_path, e))
+            })?;
+            file.write_all(content).await.map_err(|e| {
+                CoreError::Internal(format!("写入临时文件 {:?} 失败: {}", tmp_path, e))
+            })?;
+            file.sync_all().await.map_err(|e| {
+                CoreError::Internal(format!("sync 临时文件 {:?} 失败: {}", tmp_path, e))
+            })?; // 关键：fsync 确保数据落盘
         }
 
         // rename 失败时清理临时文件，避免残留
         if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(e.into());
+            return Err(CoreError::Internal(format!(
+                "原子写入 {:?} → {:?} 失败: {}",
+                tmp_path, path, e
+            )));
         }
         Ok(())
     }
@@ -502,7 +515,9 @@ impl SessionStore {
             )));
         }
 
-        let content = tokio::fs::read_to_string(&path).await?;
+        let content = tokio::fs::read_to_string(&path).await.map_err(|e| {
+            CoreError::Internal(format!("读取会话文件 {:?} (id={}) 失败: {}", path, id, e))
+        })?;
 
         // 尝试解析主文件
         match serde_json::from_str::<SessionData>(&content) {

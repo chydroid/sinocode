@@ -849,6 +849,7 @@ export default function Settings({ onClose }: SettingsProps) {
       setCustomProviders(custom);
     } catch (e) {
       console.error("加载已配置提供商失败:", e);
+      if (mountedRef.current) toast("error", `加载已配置提供商失败: ${e}`, 4000);
     }
   }, []);
 
@@ -1047,6 +1048,7 @@ export default function Settings({ onClose }: SettingsProps) {
       console.error("Failed to load available tools:", err);
       if (!mountedRef.current) return;
       setAvailableTools([]);
+      toast("error", `加载工具列表失败: ${err}`, 4000);
     } finally {
       if (mountedRef.current) {
         setToolsLoading(false);
@@ -1095,6 +1097,7 @@ export default function Settings({ onClose }: SettingsProps) {
       loadMcpServers();
     } catch (err) {
       console.error("Failed to add MCP server:", err);
+      toast("error", `添加 MCP 服务器失败: ${err}`, 4000);
     }
   }, [newMcpName, newMcpCommand, newMcpArgs, loadMcpServers]);
 

@@ -4827,7 +4827,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         dimensions: Vec<ReviewDimension>,
         file_paths: Option<Vec<String>>,
     ) -> CoreResult<Vec<ReviewResult>> {
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(dimensions.len());
 
         for dimension in dimensions {
             let prompt = self.build_review_prompt(&dimension, &file_paths);
@@ -5016,7 +5016,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         &mut self,
         file_paths: Vec<String>,
     ) -> CoreResult<Vec<SimplifyResult>> {
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(file_paths.len());
 
         for file_path in &file_paths {
             let prompt = format!(

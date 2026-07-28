@@ -967,6 +967,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         };
         reader.onerror = () => {
           console.error("读取剪贴板图片失败");
+          toast("error", "读取剪贴板图片失败，请重试", 3000);
         };
         reader.readAsDataURL(file);
       }

@@ -31,9 +31,15 @@ async fn atomic_write_json(path: &Path, content: &str) -> CoreResult<()> {
     // 确保数据落盘后再 rename
     {
         use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::File::create(&tmp_path).await?;
-        file.write_all(content.as_bytes()).await?;
-        file.sync_all().await?; // 关键：fsync 确保数据落盘
+        let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
+            CoreError::Internal(format!("创建临时文件 {:?} 失败: {}", tmp_path, e))
+        })?;
+        file.write_all(content.as_bytes()).await.map_err(|e| {
+            CoreError::Internal(format!("写入临时文件 {:?} 失败: {}", tmp_path, e))
+        })?;
+        file.sync_all().await.map_err(|e| {
+            CoreError::Internal(format!("sync 临时文件 {:?} 失败: {}", tmp_path, e))
+        })?; // 关键：fsync 确保数据落盘
         // file drop 时关闭句柄
     }
 
@@ -1000,7 +1006,9 @@ impl CheckpointManager {
 
     /// 计算文件 SHA-256 哈希
     async fn compute_file_hash(path: &Path) -> CoreResult<String> {
-        let content = tokio::fs::read(path).await?;
+        let content = tokio::fs::read(path).await.map_err(|e| {
+            CoreError::Internal(format!("计算文件哈希失败 {:?}: {}", path, e))
+        })?;
         let mut hasher = Sha256::new();
         hasher.update(&content);
         let result = hasher.finalize();
@@ -1019,7 +1027,9 @@ impl CheckpointManager {
             });
         }
 
-        let content = tokio::fs::read_to_string(path).await?;
+        let content = tokio::fs::read_to_string(path).await.map_err(|e| {
+            CoreError::Internal(format!("读取文件快照失败 {:?}: {}", path, e))
+        })?;
         let hash = Self::compute_file_hash(path).await?;
 
         Ok(FileSnapshot {
@@ -1039,15 +1049,21 @@ impl CheckpointManager {
             Some(content) => {
                 // 确保父目录存在
                 if let Some(parent) = full_path.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
+                    tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                        CoreError::Internal(format!("恢复文件创建目录失败 {:?}: {}", parent, e))
+                    })?;
                 }
-                tokio::fs::write(&full_path, content).await?;
+                tokio::fs::write(&full_path, content).await.map_err(|e| {
+                    CoreError::Internal(format!("恢复文件写入失败 {:?}: {}", full_path, e))
+                })?;
                 debug!("已恢复文件: {}", snapshot.path);
             }
             None => {
                 // 快照中文件不存在，删除当前文件
                 if tokio::fs::try_exists(&full_path).await.unwrap_or(false) {
-                    tokio::fs::remove_file(&full_path).await?;
+                    tokio::fs::remove_file(&full_path).await.map_err(|e| {
+                        CoreError::Internal(format!("恢复时删除文件失败 {:?}: {}", full_path, e))
+                    })?;
                     debug!("已删除文件: {}", snapshot.path);
                 }
             }
