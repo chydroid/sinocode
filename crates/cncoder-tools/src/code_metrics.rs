@@ -1558,7 +1558,13 @@ pub fn generate_report(
                 .unwrap_or_default()
                 .to_string_lossy();
             let content = if item.content.len() > 60 {
-                format!("{}...", &item.content[..57])
+                // R17-BUG-001: 使用 is_char_boundary 安全切片，避免 UTF-8 多字节字符中间截断 panic
+                // 参照 failover.rs:333-338 和 attempt_tracker.rs:284-291 的修复模式
+                let mut end = 57;
+                while end > 0 && !item.content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}...", &item.content[..end])
             } else {
                 item.content.clone()
             };

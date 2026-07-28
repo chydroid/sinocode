@@ -397,6 +397,19 @@ impl CnCoderConfig {
             }
         }
 
+        // R17-BUG-006: 统一校验 context_window 下限，覆盖文件来源值
+        // 此前仅 env override 路径有 1000 下限检查（R5-BUG-007），
+        // 用户在 TOML 中写 context_window = 0 或 100 不会被发现，
+        // 可能导致 TokenBudget::for_model 计算出全 0 预算触发除零 panic。
+        const MIN_CONTEXT_WINDOW: usize = 1000;
+        if config.general.context_window < MIN_CONTEXT_WINDOW {
+            warn!(
+                "context_window={} 低于最小值 {}，已重置为默认值 200000",
+                config.general.context_window, MIN_CONTEXT_WINDOW
+            );
+            config.general.context_window = 200_000;
+        }
+
         config
     }
 

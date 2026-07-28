@@ -80,6 +80,12 @@ pub async fn update_config(
             config.general.default_model = model;
         }
         if let Some(window) = req.context_window {
+            // R17-BUG-005: 校验 context_window 范围，防止 0 值触发除零 panic
+            if window < 1000 {
+                return Err(ApiError::bad_request(
+                    "context_window 最小为 1000，防止 TokenBudget 计算异常",
+                ));
+            }
             config.general.context_window = window;
         }
         if let Some(canonical) = canonical_root {

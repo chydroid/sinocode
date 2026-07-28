@@ -975,7 +975,8 @@ fn install_update_unix(new_file: &Path, current_exe: &Path) -> anyhow::Result<()
 #[cfg(not(unix))]
 fn install_update_unix(_new_file: &Path, _current_exe: &Path) -> anyhow::Result<()> {
     // Windows 上不应调用此函数，install_update 会走 install_update_windows
-    unreachable!("install_update_unix 不应在非 Unix 平台上被调用")
+    // R17-BUG-002: 改为返回错误而非 unreachable!，避免未来调用顺序变更时 panic
+    anyhow::bail!("install_update_unix 不应在非 Unix 平台上被调用")
 }
 
 // =============================================================================

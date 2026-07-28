@@ -12155,7 +12155,7 @@ pub(crate) async fn run_tool_command(
             Ok((exit_code, stdout, stderr))
         }
         Ok(Err(e)) => Err(format!("等待命令失败: {}", e)),
-        Err(_) => Err("命令执行超时".to_string()),
+        Err(_) => Err(format!("命令执行超时（{}秒）", timeout_secs)),
     }
 }
 

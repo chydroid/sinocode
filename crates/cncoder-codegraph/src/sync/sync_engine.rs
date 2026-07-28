@@ -24,7 +24,29 @@ use crate::types::{ExtractionError, ErrorSeverity, FileEntry};
 /// Windows 上 Visual Studio / Notepad 保存的文件常带 BOM，
 /// `fs::read_to_string` 会将 BOM 作为 \u{FEFF} 保留在字符串开头，
 /// 导致 tree-sitter 解析异常或首符号提取错误。
+///
+/// R17-BUG-004: 增加文件大小检查，避免大文件 OOM
 fn read_to_string_no_bom(path: &Path) -> std::io::Result<String> {
+    // R17-BUG-004: 与 background_indexer 保持一致的 5MB 上限
+    const MAX_SYNC_FILE_SIZE: u64 = 5 * 1024 * 1024;
+    if let Ok(metadata) = fs::metadata(path) {
+        if metadata.len() > MAX_SYNC_FILE_SIZE {
+            tracing::warn!(
+                "文件 {} 大小 {}MB 超过同步上限 {}MB，跳过",
+                path.display(),
+                metadata.len() / 1024 / 1024,
+                MAX_SYNC_FILE_SIZE / 1024 / 1024
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "文件过大（{}MB），超过同步上限 {}MB",
+                    metadata.len() / 1024 / 1024,
+                    MAX_SYNC_FILE_SIZE / 1024 / 1024
+                ),
+            ));
+        }
+    }
     let content = fs::read_to_string(path)?;
     Ok(content.strip_prefix('\u{feff}').map(|s| s.to_string()).unwrap_or(content))
 }

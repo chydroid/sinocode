@@ -4,6 +4,83 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.129] - 2026-07-28
+
+### 第17轮代码质量检查：API命名一致性、配置校验、资源限制、综合复查（共 9 项修复）
+
+#### R17-BUG-001: code_metrics.rs UTF-8 字节边界 panic [High]
+
+- **code_metrics.rs:1561**: `&item.content[..57]` 使用固定字节索引对 UTF-8 字符串切片，若内容包含多字节字符（如中文）且字节 57 落在字符中间会触发 panic。使用 `is_char_boundary()` 回退到最近的字符边界修复，参照 failover.rs:333-338 和 attempt_tracker.rs:284-291 的修复模式。
+
+#### R17-BUG-002: updater.rs unreachable! 改为返回错误 [Medium]
+
+- **updater.rs:977**: `install_update_unix` 在非 Unix 平台的占位实现使用 `unreachable!()`，改为 `anyhow::bail!()` 返回错误，避免未来调用顺序变更时 panic。
+
+#### R17-BUG-003: background_indexer 文件读取无大小限制（OOM 风险）[High]
+
+- **background_indexer.rs**: `index_file()` 和 `get_file_hash()` 使用 `std::fs::read_to_string` 全量读取文件，无大小上限。增加 5MB 文件大小检查，超过则跳过并记录 warn 日志，避免大文件（如 minified JS、巨型 JSON）导致 OOM。
+
+#### R17-BUG-004: sync_engine 文件读取无大小限制 [Medium]
+
+- **sync_engine.rs**: `read_to_string_no_bom()` 在多个同步路径中被调用，均无文件大小检查。增加 5MB 上限检查，与 background_indexer 保持一致。
+
+#### R17-BUG-005: server update_config 不校验 context_window 范围 [High]
+
+- **handlers/config.rs:82**: `PUT /api/config` 的 `context_window` 直接赋值，无范围检查。增加 `< 1000` 时返回 `ApiError::bad_request`，防止 0 值触发 TokenBudget 计算除零 panic。
+
+#### R17-BUG-006: core config.rs context_window 文件来源值无下限校验 [High]
+
+- **config.rs:load()**: 此前仅 env override 路径有 1000 下限检查（R5-BUG-007），用户在 TOML 中写 `context_window = 0` 不会被发现。在 `load()` 末尾增加统一校验，低于 1000 时重置为默认值 200000。
+
+#### R17-BUG-007: execute_batch_tasks 无并发上限 [High]
+
+- **main.rs:2573**: `execute_batch_tasks` 对所有任务通过 `tokio::spawn` 直接并行启动，无 Semaphore 限制。引入 `tokio::sync::Semaphore`（默认上限 4），防止大量任务同时启动导致 CPU 过载、文件句柄耗尽、provider 限流。
+
+#### R17-BUG-008: IndexProgress/IndexResult/IndexStatus 同名类型冲突 [P0]
+
+- **background_indexer.rs**: `IndexProgress`、`IndexResult`、`IndexStatus` 与 `sync_engine.rs` 中的同名类型冲突，字段集截然不同，通过 `pub mod background_indexer` 对外可访问，使用者极易混淆。重命名为 `BackgroundIndexProgress`、`BackgroundIndexResult`、`BackgroundIndexStatus`，消除歧义。
+
+#### R17-BUG-009: MCP 客户端 fetch_tools 与 list_tools 命名不一致 [P1]
+
+- **mcp.rs**: `McpHttpClient::fetch_tools` 与 `McpClient::list_tools` 命名不一致，而 `list_resources`/`list_prompts` 都用 `list_*` 前缀。将 `McpHttpClient::fetch_tools` 重命名为 `list_tools`，`McpStdioClient::fetch_tools`（私有方法）重命名为 `fetch_tool_list` 以避免与公共 `list_tools` 冲突。
+
+#### R17-REVIEW-001: API 命名一致性审查 [检查通过，保留现状]
+
+- snake_case 函数命名：所有 `pub fn` 均遵循 snake_case，未发现 camelCase 混用
+- 结果类型别名：`SandboxResult`/`ModelResult`/`ToolResult`/`PluginResult`/`CodeGraphResult`/`CoreResult` 全部遵循统一模式
+- Provider 结构体命名：`OpenAiProvider`/`AnthropicProvider`/`GeminiProvider` 等均遵循 `<Vendor>Provider` 模式
+- `save_*` 一致性：所有持久化方法均使用 `save_*` 前缀
+- 模块路径与文件名匹配：所有 `pub mod X;` 声明都对应 `X.rs` 或 `X/mod.rs` 文件
+
+#### R17-REVIEW-002: 资源限制审查 [部分修复，保留现状]
+
+- 良好实践已实现：LRU 缓存淘汰（result_cache_capacity=64）、FileWatcher pending 上限（MAX_PENDING_FILES=10000）、共享 HTTP 客户端 + 连接池、完整超时体系（推理 120s/Agent 1800s/流式 idle 60s）、指数退避重试 + jitter、JoinSet 自动 abort、取消令牌机制
+- 保留现状项：`cost_cap`/`token_cap` 默认 None（设计决策，有 max_iterations=50 和 agent_timeout_secs=1800s 兜底）、`MAX_GOAL_REACT` 硬编码常量（功能正常，未来可配置化）
+
+## [0.1.128] - 2026-07-28
+
+### 第16轮代码质量检查：异步阻塞、错误类型一致性、测试覆盖（共 1 项修复）
+
+#### R16-BUG-001: run_tool_command 超时错误信息缺少超时秒数 [Low]
+
+- **executor.rs**: `run_tool_command()` 中超时错误 `"命令执行超时".to_string()` 改为 `format!("命令执行超时（{}秒）", timeout_secs)`，便于调试时快速定位超时配置
+
+#### R16-REVIEW-001: 异步阻塞调用审查（13 处）[检查通过]
+
+- **std::thread::sleep**（18 处）：全部位于测试代码或同步函数中，无 async 运行时阻塞
+  - `mcp.rs:949`：Drop 中的等待已用 `std::thread::spawn` 隔离（设计良好）
+  - `codegraph_tools.rs:1730`：已用 `tokio::task::spawn_blocking` 包装（设计良好）
+- **std::fs**（30 处）：全部位于同步函数或 `spawn_blocking` 闭包中，无异步阻塞
+
+#### R16-REVIEW-002: 错误类型一致性审查 [检查通过，保留现状]
+
+- `setup_hints.rs`、`notify_email.rs`、`productivity.rs` 使用 `Result<T, String>` 而非专用错误类型
+  - 这三个模块目前为死代码（R15 已确认），暂不重构
+- `executor.rs` 归档操作中 `.map_err(|e| e.to_string())` 模式
+  - 属于设计决策（统一不同归档库的错误类型），非 bug
+- `agent.rs` checkpoint 操作中 `format!` 错误转换
+  - R14 已添加上下文信息，当前为函数签名约束
+
 ## [0.1.127] - 2026-07-28
 
 ### 第15轮代码质量改进：依赖清理、冗余clone消除、死代码审查（共 13 项修复）

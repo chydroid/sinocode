@@ -19,9 +19,13 @@ use crate::extractor::ExtractionEngine;
 use crate::db::DatabaseConnection;
 use crate::db::queries::QueryBuilder;
 
-/// 索引进度信息
+/// 后台索引进度信息
+///
+/// R17-BUG-008: 重命名为 BackgroundIndexProgress，避免与 sync::BackgroundIndexProgress 同名冲突。
+/// sync_engine::BackgroundIndexProgress 用于全量/增量同步进度（phase/current/total），
+/// 本类型用于后台索引器进度（含 nodes/edges 统计），语义不同。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndexProgress {
+pub struct BackgroundIndexProgress {
     /// 总文件数
     pub total_files: u64,
     /// 已索引文件数
@@ -37,17 +41,19 @@ pub struct IndexProgress {
     /// 预估剩余时间（毫秒）
     pub estimated_remaining_ms: Option<u64>,
     /// 索引状态
-    pub status: IndexStatus,
+    pub status: BackgroundIndexStatus,
     /// 发现的节点总数
     pub total_nodes: u64,
     /// 发现的边总数
     pub total_edges: u64,
 }
 
-/// 索引状态
+/// 后台索引状态
+///
+/// R17-BUG-008: 重命名为 BackgroundIndexStatus，避免与 sync::IndexPhase 同概念异名。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum IndexStatus {
+pub enum BackgroundIndexStatus {
     /// 空闲
     Idle,
     /// 扫描文件中
@@ -62,9 +68,11 @@ pub enum IndexStatus {
     Failed,
 }
 
-/// 索引结果
+/// 后台索引结果
+///
+/// R17-BUG-008: 重命名为 BackgroundIndexResult，避免与 sync::IndexResult 同名冲突。
 #[derive(Debug, Clone)]
-pub struct IndexResult {
+pub struct BackgroundIndexResult {
     /// 索引的总文件数
     pub total_files: u64,
     /// 成功索引的文件数
@@ -143,10 +151,10 @@ pub struct BackgroundIndexer {
     config: BackgroundIndexConfig,
     db: Arc<DatabaseConnection>,
     engine: Arc<ExtractionEngine>,
-    progress: Arc<RwLock<IndexProgress>>,
+    progress: Arc<RwLock<BackgroundIndexProgress>>,
     cancel_flag: Arc<AtomicBool>,
     /// 进度通知通道
-    progress_tx: Mutex<Option<mpsc::UnboundedSender<IndexProgress>>>,
+    progress_tx: Mutex<Option<mpsc::UnboundedSender<BackgroundIndexProgress>>>,
     /// 索引状态
     total_nodes: AtomicU64,
     total_edges: AtomicU64,
@@ -162,7 +170,7 @@ impl BackgroundIndexer {
             config,
             db,
             engine: Arc::new(ExtractionEngine::new()),
-            progress: Arc::new(RwLock::new(IndexProgress {
+            progress: Arc::new(RwLock::new(BackgroundIndexProgress {
                 total_files: 0,
                 indexed_files: 0,
                 failed_files: 0,
@@ -170,7 +178,7 @@ impl BackgroundIndexer {
                 current_file: None,
                 elapsed_ms: 0,
                 estimated_remaining_ms: None,
-                status: IndexStatus::Idle,
+                status: BackgroundIndexStatus::Idle,
                 total_nodes: 0,
                 total_edges: 0,
             })),
@@ -182,12 +190,12 @@ impl BackgroundIndexer {
     }
 
     /// 获取当前进度
-    pub async fn get_progress(&self) -> IndexProgress {
+    pub async fn get_progress(&self) -> BackgroundIndexProgress {
         self.progress.read().await.clone()
     }
 
     /// 设置进度通知通道
-    pub async fn set_progress_channel(&self, tx: mpsc::UnboundedSender<IndexProgress>) {
+    pub async fn set_progress_channel(&self, tx: mpsc::UnboundedSender<BackgroundIndexProgress>) {
         let mut guard = self.progress_tx.lock().await;
         *guard = Some(tx);
     }
@@ -199,7 +207,7 @@ impl BackgroundIndexer {
         let progress = self.progress.clone();
         tokio::spawn(async move {
             let mut p = progress.write().await;
-            p.status = IndexStatus::Cancelled;
+            p.status = BackgroundIndexStatus::Cancelled;
         });
     }
 
@@ -216,14 +224,14 @@ impl BackgroundIndexer {
     /// 启动全量索引
     ///
     /// 扫描项目目录中的所有源代码文件，解析并存储到知识图谱数据库。
-    pub async fn index_all(&self) -> IndexResult {
+    pub async fn index_all(&self) -> BackgroundIndexResult {
         self.reset_cancel();
         let start = Instant::now();
 
         // 更新状态：扫描中
         {
             let mut p = self.progress.write().await;
-            p.status = IndexStatus::Scanning;
+            p.status = BackgroundIndexStatus::Scanning;
             p.total_files = 0;
             p.indexed_files = 0;
             p.failed_files = 0;
@@ -241,8 +249,8 @@ impl BackgroundIndexer {
             Ok(files) => files,
             Err(e) => {
                 let mut p = self.progress.write().await;
-                p.status = IndexStatus::Failed;
-                return IndexResult {
+                p.status = BackgroundIndexStatus::Failed;
+                return BackgroundIndexResult {
                     total_files: 0,
                     indexed_files: 0,
                     failed_files: 0,
@@ -268,7 +276,7 @@ impl BackgroundIndexer {
         // 更新状态：索引中
         {
             let mut p = self.progress.write().await;
-            p.status = IndexStatus::Indexing;
+            p.status = BackgroundIndexStatus::Indexing;
             p.total_files = total;
         }
         self.notify_progress().await;
@@ -329,9 +337,9 @@ impl BackgroundIndexer {
         {
             let mut p = self.progress.write().await;
             p.status = if self.is_cancelled() {
-                IndexStatus::Cancelled
+                BackgroundIndexStatus::Cancelled
             } else {
-                IndexStatus::Completed
+                BackgroundIndexStatus::Completed
             };
             p.indexed_files = indexed;
             p.failed_files = failed;
@@ -344,7 +352,7 @@ impl BackgroundIndexer {
         }
         self.notify_progress().await;
 
-        IndexResult {
+        BackgroundIndexResult {
             total_files: total,
             indexed_files: indexed,
             failed_files: failed,
@@ -361,8 +369,31 @@ impl BackgroundIndexer {
     /// 提取符号并持久化到知识图谱数据库。
     /// R10-BUG-001: 此前仅提取符号返回计数，未实际写入数据库，
     /// 导致 BackgroundIndexer 成为死代码。
+    /// R17-BUG-003: 增加文件大小检查，避免大文件 OOM
     fn index_file(&self, file_path: &Path) -> Result<(u64, u64), IndexError> {
         let path_str = file_path.to_string_lossy().to_string();
+
+        // R17-BUG-003: 读取前检查文件大小，超过 5MB 跳过避免 OOM
+        const MAX_INDEX_FILE_SIZE: u64 = 5 * 1024 * 1024;
+        if let Ok(metadata) = std::fs::metadata(file_path) {
+            if metadata.len() > MAX_INDEX_FILE_SIZE {
+                tracing::warn!(
+                    "文件 {} 大小 {}MB 超过索引上限 {}MB，跳过索引",
+                    path_str,
+                    metadata.len() / 1024 / 1024,
+                    MAX_INDEX_FILE_SIZE / 1024 / 1024
+                );
+                return Err(IndexError {
+                    file_path: path_str.clone(),
+                    message: format!(
+                        "文件过大（{}MB），超过索引上限 {}MB",
+                        metadata.len() / 1024 / 1024,
+                        MAX_INDEX_FILE_SIZE / 1024 / 1024
+                    ),
+                    language: None,
+                });
+            }
+        }
 
         // 读取文件内容
         let source = match std::fs::read_to_string(file_path) {
@@ -598,7 +629,7 @@ mod tests {
 
     #[test]
     fn test_index_progress_default() {
-        let progress = IndexProgress {
+        let progress = BackgroundIndexProgress {
             total_files: 0,
             indexed_files: 0,
             failed_files: 0,
@@ -606,10 +637,10 @@ mod tests {
             current_file: None,
             elapsed_ms: 0,
             estimated_remaining_ms: None,
-            status: IndexStatus::Idle,
+            status: BackgroundIndexStatus::Idle,
             total_nodes: 0,
             total_edges: 0,
         };
-        assert_eq!(progress.status, IndexStatus::Idle);
+        assert_eq!(progress.status, BackgroundIndexStatus::Idle);
     }
 }

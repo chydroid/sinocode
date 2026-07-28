@@ -403,7 +403,7 @@ impl StdioMcpClient {
         tracing::debug!("已发送 initialized 通知");
 
         // 4. 获取工具列表
-        self.tools = self.fetch_tools().await?;
+        self.tools = self.fetch_tool_list().await?;
         tracing::info!("MCP 服务器 '{}' 提供 {} 个工具", self.config.name, self.tools.len());
 
         Ok(())
@@ -447,7 +447,7 @@ impl StdioMcpClient {
 
     /// 列出可用工具
     async fn list_tools(&mut self) -> ToolResult<Vec<McpTool>> {
-        self.tools = self.fetch_tools().await?;
+        self.tools = self.fetch_tool_list().await?;
         Ok(self.tools.clone())
     }
 
@@ -917,7 +917,8 @@ impl StdioMcpClient {
     }
 
     /// 从服务器获取工具列表
-    async fn fetch_tools(&self) -> ToolResult<Vec<McpTool>> {
+    /// R17-BUG-009: 重命名为 fetch_tool_list，避免与公共 list_tools 方法混淆
+    async fn fetch_tool_list(&self) -> ToolResult<Vec<McpTool>> {
         let result = self.send_request("tools/list", serde_json::json!({})).await?;
 
         let tools_value = result
@@ -1244,7 +1245,10 @@ impl McpHttpClient {
     }
 
     /// 获取工具列表
-    pub async fn fetch_tools(&mut self) -> ToolResult<Vec<McpTool>> {
+    ///
+    /// R17-BUG-009: 重命名为 list_tools，与 McpClient::list_tools 和
+    /// list_resources/list_prompts 命名约定对齐。
+    pub async fn list_tools(&mut self) -> ToolResult<Vec<McpTool>> {
         let result = self.send_request("tools/list", serde_json::json!({})).await?;
         let tools = result.get("tools").cloned().unwrap_or(serde_json::Value::Array(vec![]));
         serde_json::from_value(tools)
@@ -1564,7 +1568,7 @@ impl McpClient {
         self.ensure_connected().await?;
         match &mut self.inner {
             McpClientInner::Stdio(client) => client.list_tools().await,
-            McpClientInner::Http(client) => client.fetch_tools().await,
+            McpClientInner::Http(client) => client.list_tools().await,
         }
     }
 

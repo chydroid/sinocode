@@ -2570,7 +2570,17 @@ impl ReplSession {
     ///
     /// 为每个任务创建独立的 git worktree，使用 tokio 并行执行。
     /// 每个任务拥有独立的 ToolExecutor（工作目录指向 worktree）和 AgentLoop。
+    ///
+    /// R17-BUG-007: 引入 Semaphore 限制并发度，防止大量任务同时启动
+    /// 导致 CPU 过载、文件句柄耗尽、provider 限流。默认上限 4。
     async fn execute_batch_tasks(&self, tasks: Vec<&str>) -> Vec<BatchTaskResult> {
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+
+        // R17-BUG-007: 并发度上限，可考虑未来从配置读取
+        const MAX_CONCURRENT_BATCH_TASKS: usize = 4;
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_BATCH_TASKS));
+
         let mut handles = Vec::new();
         let provider = self
             .router
@@ -2586,8 +2596,22 @@ impl ReplSession {
             let project_dir = self.project_dir.clone();
             let provider = provider.clone();
             let executor = executor.clone();
+            let permit_sem = semaphore.clone();
 
             let handle = tokio::spawn(async move {
+                // R17-BUG-007: 获取信号量许可，限制并发度
+                let _permit = match permit_sem.acquire().await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return BatchTaskResult {
+                            task: task.clone(),
+                            success: false,
+                            output: String::new(),
+                            error: format!("获取并发许可失败: {}", e),
+                        };
+                    }
+                };
+
                 // 为每个任务创建独立的 worktree
                 let worktree_name = format!("batch-{}", i);
                 let worktree_path = project_dir
