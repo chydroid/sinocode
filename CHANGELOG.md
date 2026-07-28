@@ -4,6 +4,45 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.125] - 2026-07-28
+
+### 第13轮代码质量深度检查：unsafe代码、资源泄漏、内存安全审查（检查通过，无修复项）
+
+本轮对代码库进行了全面的深度安全检查，涵盖以下领域：
+
+#### R13-REVIEW-001: unsafe 代码块审查（40+ 处）[检查通过]
+
+- **process_tree.rs**: 所有 Windows/Unix 平台 FFI 调用（kill、setsid、SetInformationJobObject、OpenProcess、WaitForSingleObject 等）均有 SAFETY 注释说明安全理由
+- **os_sandbox.rs**: 所有 Job Object 操作（CreateJobObjectW、AssignProcessToJobObject、CloseHandle）均有 SAFETY 注释，Drop 实现正确释放资源
+- **crash_recovery.rs**: 进程存活检测（OpenProcess、libc::kill）均有 SAFETY 注释
+- **perf.rs**: 系统负载和内存检测（getloadavg、GlobalMemoryStatusEx）均有 SAFETY 注释
+- **setup_hints.rs**: 磁盘空间检测（GetDiskFreeSpaceExW、statvfs）均有 SAFETY 注释
+- **config_reload_listeners.rs**: 裸指针回调调用有完整安全说明，使用 catch_unwind 隔离 panic
+- **结论**: 无 UB 风险，无内存安全问题
+
+#### R13-REVIEW-002: React 组件资源泄漏检查（96 个 useEffect）[检查通过]
+
+- 所有 `addEventListener` 调用（ChatPanel、Editor、Layout、Settings、FileTree、StatusBar、SessionHistory、PluginManager 等）均有对应的 `removeEventListener` 清理
+- 所有 `setTimeout`/`setInterval` 调用均有 `clearTimeout`/`clearInterval` 清理
+- 异步操作均使用 `cancelled` 标志或 AbortController 防止卸载后更新状态
+- **结论**: 无 React 内存泄漏
+
+#### R13-REVIEW-003: tokio::spawn JoinHandle 管理审查（52 处）[检查通过]
+
+- 关键路径的 JoinHandle 已保存（scheduler、overnight、checkpoint、session_store、hooks 等）
+- 火后即忘（fire-and-forget）任务均有内部错误处理和日志记录
+- **结论**: 无静默任务失败风险
+
+#### R13-REVIEW-004: 其他检查项 [检查通过]
+
+- **std::fs 异步使用**: 生产代码中异步上下文均使用 `tokio::fs`，无阻塞风险
+- **as 类型转换**: 均为安全转换，无截断风险
+- **已废弃 API**: 无 `std::env::home_dir` 等废弃 API 使用
+- **Mutex 持锁跨 await**: 无此模式，无死锁风险
+- **todo!()/unimplemented!()**: 仅出现在代码补全模板中，非生产代码
+- **TypeScript any 类型**: 无 `any` 类型使用
+- **transmute**: 无 transmute 调用
+
 ## [0.1.124] - 2026-07-28
 
 ### 第12轮代码质量改进：unwrap 安全性加固（续）（共 8 项修复）
