@@ -1556,7 +1556,7 @@ fn is_valid_identifier(name: &str) -> bool {
         return false;
     }
     let mut chars = name.chars();
-    let first = chars.next().unwrap();
+    let first = chars.next().expect("is_valid_identifier: name 非空已在前面检查");
     if !(first.is_ascii_alphabetic() || first == '_') {
         return false;
     }

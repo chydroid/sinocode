@@ -1102,7 +1102,8 @@ impl NestedAgentScheduler {
     /// 标记任务开始执行
     pub fn start_task(&mut self, task_id: &str) -> Option<NestedAgentTask> {
         if let Some(pos) = self.task_queue.iter().position(|t| t.id == task_id) {
-            let mut task = self.task_queue.remove(pos).unwrap();
+            let mut task = self.task_queue.remove(pos)
+                .expect("start_task: position 由 position() 返回，保证存在");
             task.status = NestedAgentTaskStatus::Running;
             self.current_running += 1;
             let task_clone = task.clone();

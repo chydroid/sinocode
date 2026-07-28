@@ -1198,8 +1198,8 @@ pub fn find_todos(content: &str, file_path: &str) -> Vec<TodoItem> {
             .trim();
 
         if let Some(caps) = todo_re.captures(cleaned) {
-            let todo_type = caps.get(1).unwrap().as_str().to_uppercase();
-            let content = caps.get(2).unwrap().as_str().trim().to_string();
+            let todo_type = caps.get(1).expect("TODO regex 保证捕获组1存在").as_str().to_uppercase();
+            let content = caps.get(2).expect("TODO regex 保证捕获组2存在").as_str().trim().to_string();
             items.push(TodoItem {
                 file_path: file_path.to_string(),
                 line: line_num + 1,

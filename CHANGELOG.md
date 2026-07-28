@@ -4,6 +4,31 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.124] - 2026-07-28
+
+### 第12轮代码质量改进：unwrap 安全性加固（续）（共 8 项修复）
+
+#### R12-BUG-001~003: agent_loop_improvements.rs unwrap 替换为 expect [Medium]
+
+- **agent_loop_improvements.rs**: `start_task()`、`cancel_task()` 中的 `.remove(pos).unwrap()` 替换为 `.expect()` 附带明确错误信息
+- **agent_loop_improvements.rs**: `aggregate_results()` 中的 `.result.as_ref().unwrap()` 替换为 `.expect()` 附带错误信息
+
+#### R12-BUG-004: code_metrics.rs caps.get unwrap 替换为 expect [Low]
+
+- **code_metrics.rs**: `extract_todos()` 中的 `caps.get(1).unwrap()` 和 `caps.get(2).unwrap()` 替换为 `.expect()` 附带错误信息
+
+#### R12-BUG-005: codegraph_tools.rs chars.next unwrap 替换为 expect [Low]
+
+- **codegraph_tools.rs**: `is_valid_identifier()` 中的 `chars.next().unwrap()` 替换为 `.expect()` 附带错误信息
+
+#### R12-BUG-006~008: structured_output.rs as_object/as_array unwrap 替换为 expect [Low]
+
+- **structured_output.rs**: `validate_json_schema()` 中的 2 处 `.as_object().unwrap()` 和 1 处 `.as_array().unwrap()` 替换为 `.expect()` 附带错误信息
+
+### 其他改进
+
+- 修复 Cargo.toml 版本号与 package.json/tauri.conf.json 不一致的问题
+
 ## [0.1.123] - 2026-07-28
 
 ### 第11轮代码质量改进：unwrap 安全性加固（共 8 项修复）

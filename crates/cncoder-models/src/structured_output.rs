@@ -419,7 +419,7 @@ fn validate_json_schema(value: &Value, schema: &Value) -> Vec<String> {
 
                 // 检查 required 字段
                 if let Some(required) = schema.get("required").and_then(|v| v.as_array()) {
-                    let obj = value.as_object().unwrap();
+                    let obj = value.as_object().expect("validate_json_schema: 已检查 value.is_object()");
                     for field in required {
                         if let Some(field_name) = field.as_str() {
                             if !obj.contains_key(field_name) {
@@ -431,7 +431,7 @@ fn validate_json_schema(value: &Value, schema: &Value) -> Vec<String> {
 
                 // 检查 properties
                 if let Some(properties) = schema.get("properties").and_then(|v| v.as_object()) {
-                    let obj = value.as_object().unwrap();
+                    let obj = value.as_object().expect("validate_json_schema: 已检查 value.is_object()");
                     for (key, prop_schema) in properties {
                         if let Some(prop_value) = obj.get(key) {
                             let prop_errors = validate_json_schema(prop_value, prop_schema);
@@ -450,7 +450,7 @@ fn validate_json_schema(value: &Value, schema: &Value) -> Vec<String> {
 
                 // 检查 items schema
                 if let Some(items_schema) = schema.get("items") {
-                    let arr = value.as_array().unwrap();
+                    let arr = value.as_array().expect("validate_json_schema: 已检查 value.is_array()");
                     for (i, item) in arr.iter().enumerate() {
                         let item_errors = validate_json_schema(item, items_schema);
                         for e in item_errors {
