@@ -138,7 +138,9 @@ panic = "abort"       # 发布模式使用 abort 减少二进制体积
 [profile.dev]
 # 开发构建优化：自身代码 opt-level=0 保证快速增量编译
 opt-level = 0
-debug = true
+# debug=1 仅保留行号表（~80% 体积缩减），避免生成数百 MB 的 .pdb 文件
+# 堆栈回溯仍然包含行号，足够日常开发调试
+debug = 1
 
 # 依赖包在 dev 下也做基础优化（借鉴 jcode [profile.dev.package."*"]）
 # 依赖很少重编译，做 opt-level=1 可显著加速运行时（如 reqwest/serde/tokio），
