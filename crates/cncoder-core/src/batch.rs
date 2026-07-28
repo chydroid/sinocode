@@ -315,8 +315,6 @@ pub struct BatchOperationResult {
 ///
 /// 管理批量操作的执行，支持并发控制、进度追踪和错误处理。
 pub struct BatchExecutor {
-    #[allow(dead_code)]
-    config: BatchConfig,
     progress: BatchProgress,
     operations: Vec<BatchOperation>,
 }
@@ -326,7 +324,7 @@ impl BatchExecutor {
     pub fn new(
         session_id: impl Into<String>,
         tool_call_id: impl Into<String>,
-        config: BatchConfig,
+        _config: BatchConfig,
         operations: Vec<BatchOperation>,
     ) -> Self {
         let total = operations.len();
@@ -346,7 +344,6 @@ impl BatchExecutor {
         }
 
         Self {
-            config,
             progress,
             operations,
         }

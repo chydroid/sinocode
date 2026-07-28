@@ -106,11 +106,9 @@ struct SessionProductivity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)]
 enum SessionStatus {
     #[default]
     Active,
-    Idle,
     Completed,
 }
 

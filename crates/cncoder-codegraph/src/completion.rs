@@ -242,17 +242,13 @@ pub enum CompletionTriggerKind {
 pub struct CompletionEngine<'a> {
     /// 查询构建器
     queries: &'a QueryBuilder<'a>,
-    /// 项目根目录（预留：用于文件路径解析）
-    #[allow(dead_code)]
-    project_root: String,
 }
 
 impl<'a> CompletionEngine<'a> {
     /// 创建补全引擎
-    pub fn new(queries: &'a QueryBuilder<'a>, project_root: impl Into<String>) -> Self {
+    pub fn new(queries: &'a QueryBuilder<'a>, _project_root: impl Into<String>) -> Self {
         Self {
             queries,
-            project_root: project_root.into(),
         }
     }
 

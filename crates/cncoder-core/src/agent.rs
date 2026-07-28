@@ -5361,18 +5361,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
     }
 
-    /// 判断工具是否为危险级别
-    ///
-    /// Dangerous 级别工具强制进入审批流程，且不可自动批准。
-    #[allow(dead_code)]
-    fn is_dangerous_tool(&self, tool_name: &str) -> bool {
-        if let Some(tool) = self.executor.registry().get(tool_name) {
-            tool.risk_level == RiskLevel::Dangerous
-        } else {
-            false
-        }
-    }
-
     /// 获取工具的权限策略
     ///
     /// 优先使用配置中的 tool_permissions，若未配置则使用工具定义中的 permission_policy，

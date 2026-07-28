@@ -792,9 +792,6 @@ pub struct ProgressTracker {
     completed_steps: usize,
     /// 当前步骤描述
     current_step: Option<String>,
-    /// 开始时间
-    #[allow(dead_code)]
-    start_time: chrono::DateTime<chrono::Utc>,
     /// 步骤耗时记录
     step_durations: Vec<u64>,
 }
@@ -806,7 +803,6 @@ impl ProgressTracker {
             total_steps,
             completed_steps: 0,
             current_step: None,
-            start_time: chrono::Utc::now(),
             step_durations: Vec::new(),
         }
     }
@@ -1280,17 +1276,14 @@ pub enum DelegationPattern {
 
 /// 委托任务构建器
 pub struct DelegationBuilder {
-    #[allow(dead_code)]
-    pattern: DelegationPattern,
     parent_id: String,
     tasks: Vec<NestedAgentTask>,
 }
 
 impl DelegationBuilder {
     /// 创建委托构建器
-    pub fn new(pattern: DelegationPattern, parent_id: impl Into<String>) -> Self {
+    pub fn new(_pattern: DelegationPattern, parent_id: impl Into<String>) -> Self {
         Self {
-            pattern,
             parent_id: parent_id.into(),
             tasks: Vec::new(),
         }

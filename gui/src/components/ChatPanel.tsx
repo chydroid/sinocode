@@ -398,7 +398,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const runningSessionIdRef = useRef<string | null>(null);
   const processedEventCountRef = useRef(0);
   const toolCallIndexRef = useRef<Map<string, number>>(new Map());
-  const isNearBottomRef = useRef(true);
   const slashCommandsRef = useRef<{ name: string; desc: string; category: string }[] | null>(null);
   const isMountedRef = useRef(true);
   const virtuosoRef = useRef<React.ComponentRef<typeof Virtuoso> | null>(null);
@@ -545,7 +544,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   }, [activeSessionId]);
 
   // 自动滚动由 Virtuoso 的 followOutput 管理，无需手动 scrollIntoView
-  // isNearBottomRef 由 Virtuoso atBottomStateChange 回调更新
 
   // 虚拟化渲染项：流式输出时追加临时 assistant 项
   const renderItems = useMemo<ChatDisplayItem[]>(() => {
@@ -1453,13 +1451,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           <Virtuoso
             ref={virtuosoRef}
             className="h-full"
-            followOutput={(isAtBottom) => {
-              isNearBottomRef.current = isAtBottom;
-              return isAtBottom ? "smooth" : false;
-            }}
-            atBottomStateChange={(atBottom) => {
-              isNearBottomRef.current = atBottom;
-            }}
+            followOutput={(isAtBottom) => isAtBottom ? "smooth" : false}
             data={renderItems}
             computeItemKey={(index, item) => getItemId(item as ChatDisplayItem, index)}
             itemContent={(index, item) => {

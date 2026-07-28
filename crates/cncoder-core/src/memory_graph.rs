@@ -24,7 +24,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info};
 
 // =============================================================================
@@ -310,9 +310,6 @@ pub struct MemoryGraph {
     max_nodes: usize,
     /// 边数上限
     max_edges: usize,
-    /// 创建时间
-    #[allow(dead_code)]
-    created_at: Instant,
 }
 
 impl MemoryGraph {
@@ -325,7 +322,6 @@ impl MemoryGraph {
             reverse_adjacency: HashMap::new(),
             max_nodes,
             max_edges,
-            created_at: Instant::now(),
         }
     }
 

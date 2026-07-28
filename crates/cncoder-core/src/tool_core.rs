@@ -111,17 +111,13 @@ pub enum ValidationErrorCode {
 /// 工具验证器
 pub struct ToolValidator {
     rules: Vec<ToolValidationRule>,
-    /// 工具名称
-    #[allow(dead_code)]
-    tool_name: String,
 }
 
 impl ToolValidator {
     /// 创建验证器
-    pub fn new(tool_name: impl Into<String>, rules: Vec<ToolValidationRule>) -> Self {
+    pub fn new(_tool_name: impl Into<String>, rules: Vec<ToolValidationRule>) -> Self {
         Self {
             rules,
-            tool_name: tool_name.into(),
         }
     }
 

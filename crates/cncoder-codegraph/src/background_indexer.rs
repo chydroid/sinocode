@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 
 use crate::extractor::ExtractionEngine;
 use crate::db::DatabaseConnection;
+use crate::db::queries::QueryBuilder;
 
 /// 索引进度信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,7 +141,6 @@ impl Default for BackgroundIndexConfig {
 /// 管理索引任务的生命周期，支持启动、取消、进度查询。
 pub struct BackgroundIndexer {
     config: BackgroundIndexConfig,
-    #[allow(dead_code)]
     db: Arc<DatabaseConnection>,
     engine: Arc<ExtractionEngine>,
     progress: Arc<RwLock<IndexProgress>>,
@@ -357,6 +357,10 @@ impl BackgroundIndexer {
     }
 
     /// 索引单个文件
+    ///
+    /// 提取符号并持久化到知识图谱数据库。
+    /// R10-BUG-001: 此前仅提取符号返回计数，未实际写入数据库，
+    /// 导致 BackgroundIndexer 成为死代码。
     fn index_file(&self, file_path: &Path) -> Result<(u64, u64), IndexError> {
         let path_str = file_path.to_string_lossy().to_string();
 
@@ -386,6 +390,21 @@ impl BackgroundIndexer {
 
         let nodes = result.nodes.len() as u64;
         let edges = result.edges.len() as u64;
+
+        // R10-BUG-001: 将提取的节点和边持久化到数据库
+        if !result.nodes.is_empty() || !result.edges.is_empty() {
+            let q = QueryBuilder::new(self.db.connection());
+            // 先删除该文件的旧数据（支持增量更新）
+            if let Err(e) = q.delete_nodes_by_file(&path_str) {
+                tracing::warn!("删除文件 {} 的旧节点数据失败: {}", path_str, e);
+            }
+            if let Err(e) = q.insert_nodes_batch_inner(&result.nodes) {
+                tracing::warn!("批量插入节点失败 (文件 {}): {}", path_str, e);
+            }
+            if let Err(e) = q.insert_edges_batch_inner(&result.edges) {
+                tracing::warn!("批量插入边失败 (文件 {}): {}", path_str, e);
+            }
+        }
 
         Ok((nodes, edges))
     }

@@ -28,11 +28,6 @@ pub const BACKGROUND_UPDATE_THRESHOLD: Duration = Duration::from_secs(15);
 /// 下载进度条宽度（字符数）
 const DOWNLOAD_PROGRESS_BAR_WIDTH: usize = 24;
 
-/// GitHub API Releases 端点
-#[allow(dead_code)]
-const GITHUB_API_RELEASES_URL: &str =
-    "https://api.github.com/repos/chnic888/cncoder/releases/latest";
-
 /// 用户代理字符串
 const USER_AGENT: &str = "CnCoder-Update/1.0";
 

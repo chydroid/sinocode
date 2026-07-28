@@ -1061,9 +1061,6 @@ pub struct TaskCoordinator {
     completed_status: HashMap<String, OvernightTaskStatus>,
     /// 已完成任务结果
     completed_results: HashMap<String, String>,
-    /// 进度历史
-    #[allow(dead_code)]
-    progress_history: Vec<CoordinatorProgress>,
     /// 开始时间
     started_at: Option<Instant>,
     /// 预检执行器
@@ -1080,7 +1077,6 @@ impl TaskCoordinator {
             task_cards: VecDeque::new(),
             completed_status: HashMap::new(),
             completed_results: HashMap::new(),
-            progress_history: Vec::new(),
             started_at: None,
             preflight_runner: None,
             progress_callback: None,

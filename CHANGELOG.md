@@ -4,6 +4,31 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.122] - 2026-07-28
+
+### 第10轮深度检查：死代码清理（共 12 项修复）
+
+#### R10-BUG-001: BackgroundIndexer DB死代码修复 [Critical]
+
+- **background_indexer.rs**: `BackgroundIndexer::index_file` 方法之前仅提取代码符号返回计数，未实际写入数据库，导致 BackgroundIndexer 成为死代码。修复：添加 `QueryBuilder` 依赖，将提取的节点和边批量持久化到知识图谱数据库，并添加错误日志记录。
+
+#### R10-BUG-002: ChatPanel.tsx - isNearBottomRef 死代码清理 [Low]
+
+- **ChatPanel.tsx**: `isNearBottomRef` 仅被写入（由 Virtuoso 的 `followOutput` 和 `atBottomStateChange` 回调更新），但从未被读取。滚动逻辑已由 Virtuoso 的 `followOutput` 直接管理。修复：移除 `isNearBottomRef` 变量、相关回调和注释。
+
+#### R10-BUG-003~012: 10处死代码清理 [Low]
+
+- **completion.rs**: 移除 `CompletionEngine.project_root` 字段（存储但从未读取）
+- **agent_loop_improvements.rs**: 移除 `ProgressTracker.start_time` 字段（存储但从未读取）
+- **agent_loop_improvements.rs**: 移除 `DelegationBuilder.pattern` 字段（存储但从未读取）
+- **agent.rs**: 移除 `is_dangerous_tool` 方法（从未被调用，危险工具检查已通过 `max_risk_level >= RiskLevel::Dangerous` 内联实现）
+- **batch.rs**: 移除 `BatchExecutor.config` 字段（存储但从未读取）
+- **memory_graph.rs**: 移除 `MemoryGraph.created_at` 字段（存储但从未读取）
+- **productivity.rs**: 移除 `SessionStatus::Idle` 变体（从未被使用）
+- **overnight.rs**: 移除 `TaskCoordinator.progress_history` 字段（存储但从未读取）
+- **tool_core.rs**: 移除 `ToolValidator.tool_name` 字段（存储但从未读取）
+- **update_core.rs**: 移除 `GITHUB_API_RELEASES_URL` 常量（定义但从未使用）
+
 ## [0.1.121] - 2026-07-28
 
 ### 第9轮深度检查：输出保护、内存泄漏、事件安全（共 4 项修复）
