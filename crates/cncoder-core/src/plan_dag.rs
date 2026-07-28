@@ -437,7 +437,8 @@ impl PlanGraph {
             return false;
         }
 
-        let node = self.nodes.get_mut(node_id).unwrap();
+        let node = self.nodes.get_mut(node_id)
+            .expect("add_dependency: node_id 已通过 contains_key 检查");
         if !node.dependencies.contains(&dep_id.to_string()) {
             node.dependencies.push(dep_id.to_string());
             self.version += 1;
@@ -609,7 +610,8 @@ impl PlanGraph {
         }
 
         // 更新节点
-        let node = self.nodes.get_mut(node_id).unwrap();
+        let node = self.nodes.get_mut(node_id)
+            .expect("complete_node: node_id 已通过验证");
         node.status = NodeStatus::Completed;
         node.completed_at = Some(Utc::now());
         node.result_summary = Some(artifact.findings.clone());
@@ -704,7 +706,8 @@ impl PlanGraph {
         };
 
         // 翻转父节点为复合节点
-        let node = self.nodes.get_mut(node_id).unwrap();
+        let node = self.nodes.get_mut(node_id)
+            .expect("expand_node: node_id 已通过验证");
         node.expanded = true;
         node.status = NodeStatus::Pending;
         node.owner = None;
@@ -764,7 +767,8 @@ impl PlanGraph {
         }
 
         // 重新排队 Gate
-        let gate = self.nodes.get_mut(gate_id).unwrap();
+        let gate = self.nodes.get_mut(gate_id)
+            .expect("inject_from_gate: gate_id 已通过验证");
         gate.status = NodeStatus::Pending;
         gate.owner = None;
         for id in &new_ids {
@@ -790,7 +794,8 @@ impl PlanGraph {
 
     /// 验证 Deep 模式 Gate 的审计通过
     fn validate_gate_pass(&self, gate_id: &str, artifact: &HandoffArtifact) -> Result<(), String> {
-        let gate = self.nodes.get(gate_id).unwrap();
+        let gate = self.nodes.get(gate_id)
+            .ok_or_else(|| format!("validate_gate_pass: Gate 节点不存在: {gate_id}"))?;
         let scope: Vec<&PlanNode> = gate.dependencies.iter()
             .filter_map(|id| self.nodes.get(id))
             .filter(|n| !n.is_gate)
@@ -928,7 +933,8 @@ impl PlanGraph {
             .map(|n| n.id.clone());
 
         if let Some(gate_id) = existing {
-            let gate = self.nodes.get_mut(&gate_id).unwrap();
+            let gate = self.nodes.get_mut(&gate_id)
+                .expect("ensure_root_gate: gate_id 来自 nodes.values() 查找，必定存在");
             for id in root_ids {
                 if !gate.dependencies.contains(&id) {
                     gate.dependencies.push(id);

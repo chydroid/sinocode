@@ -8,6 +8,12 @@
 // - 支持命令执行和脚本执行两种 hook 类型
 // - 支持条件触发（基于工具名、状态等）
 //
+// ⚠️ 模块状态：孤岛模块（island）
+//    - cncoder-core 的 hooks 模块已完整实现，但 agent.rs 实际使用的是
+//      cncoder-plugins 的 HookManager（cncoder_plugins::hooks::HookManager）
+//    - 两个模块功能重叠，需要统一
+//    - 接入计划：将本模块的类型定义与 cncoder-plugins 的 HookManager 整合
+//
 // 解决的问题：
 //   1. 用户无法在工具执行前后插入自定义逻辑（如自动格式化、lint 检查）
 //   2. 无法在 Agent 启动/停止时执行自定义脚本

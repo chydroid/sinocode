@@ -9,6 +9,11 @@
 // - 工具安全：权限控制、沙箱策略、调用审计
 // - 工具性能：工具热度统计、缓存策略、并行执行
 //
+// ⚠️ 模块状态：孤岛模块（island）
+//    - 工具增强层已完整实现，但尚未接入 cncoder-tools 的工具注册/执行流程
+//    - 接入前不应在 UI 或文档中宣称支持
+//    - 接入计划：将 ToolCore 接入 ToolRegistry 的注册和执行流程
+//
 // 与现有 cncoder-tools 的关系：
 //   - cncoder-tools 提供底层的 ToolDefinition、ToolExecutor、ToolRegistry
 //   - 本模块在其之上提供增强层：验证、编排、安全、性能分析

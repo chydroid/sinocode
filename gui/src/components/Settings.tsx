@@ -650,9 +650,9 @@ export default function Settings({ onClose }: SettingsProps) {
       // 部分配置可能已保存（set_config 是逐个执行的），重新加载配置以同步本地状态
       toast("error", `保存失败：${errMsg}（部分配置可能已保存，正在重新加载）`, 6000);
       try {
-        const freshConfig = await invoke<Record<string, unknown>>("get_config");
+        const freshConfig = await invoke<AppConfig>("get_config");
         if (mountedRef.current && freshConfig) {
-          setConfig(freshConfig as any);
+          setConfig(freshConfig);
         }
       } catch {
         // 重新加载也失败，用户需手动检查

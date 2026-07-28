@@ -4,6 +4,39 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.118] - 2026-07-28
+
+### 第6轮深度检查：panic风险消除与孤儿模块标注（共 20 项修复）
+
+#### 修复 R6-FIX-001~006: plan_dag.rs 生产代码 unwrap() 消除 [Medium]
+
+- **plan_dag.rs**：6 处 `self.nodes.get_mut/get(node_id).unwrap()` 在传入无效 node_id 时会 panic。全部替换为 `expect()` 带描述性错误消息，或改用 `ok_or_else` 返回 `Result::Err`。覆盖 `add_dependency`、`complete_node`、`expand_node`、`inject_from_gate`、`validate_gate_pass`、`ensure_root_gate` 六个函数。
+
+#### 修复 R6-FIX-007~009: structured_edit.rs 正则编译 unwrap() 消除 [Low]
+
+- **structured_edit.rs**：3 处 `Regex::new(...).unwrap()` 在硬编码正则应永不失败的情况下使用 `unwrap()` 不够规范。全部替换为 `expect("硬编码正则，不应失败")`。
+
+#### 修复 R6-FIX-010: Settings.tsx as any 类型断言消除 [Low]
+
+- **Settings.tsx**：`setConfig(freshConfig as any)` 绕过类型检查。改用 `invoke<AppConfig>` 并直接传递 `freshConfig`。
+
+#### 修复 R6-FIX-011: Editor.tsx any 类型替换 [Low]
+
+- **Editor.tsx**：`Record<string, any>` 改为 `Record<string, unknown>`，提升类型安全。
+
+#### 修复 R6-ANNOTATE-001~008: 孤儿模块状态标注 [Medium]
+
+8 个已完整实现但未接入核心流程的"孤岛模块"添加显式状态注释：
+- **agent_runtime.rs**：AgentRuntime 未接入 Agent Loop
+- **agent_loop_improvements.rs**：改进策略未接入主循环
+- **protocol.rs**：协议层未接入 cncoder-server
+- **render_core.rs**：渲染管线未接入 CLI/GUI
+- **tool_core.rs**：工具增强层未接入 ToolRegistry
+- **import_core.rs**：导入器未接入 CLI/GUI 导入菜单
+- **selfdev.rs**：自开发能力未注册为 Agent 工具
+- **rules.rs**：规则引擎未接入 agent.rs（与 stream_rules 功能重叠）
+- **hooks.rs**：cncoder-core hooks 模块孤岛（agent 使用 cncoder-plugins hooks）
+
 ## [0.1.114] - 2026-07-28
 
 ### P1 深度索引与结构化输出增强（共 3 项新功能）

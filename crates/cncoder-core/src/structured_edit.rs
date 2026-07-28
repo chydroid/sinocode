@@ -811,7 +811,8 @@ pub fn parse_search_replace_blocks(text: &str) -> Vec<SearchReplaceBlock> {
     let mut current_file: Option<PathBuf> = None;
 
     // 模式2: 先解析文件路径注释行
-    let file_pattern = regex::Regex::new(r"(?m)^\s*(?://|#|--)\s*(.+\.\w+)\s*$").unwrap();
+    let file_pattern = regex::Regex::new(r"(?m)^\s*(?://|#|--)\s*(.+\.\w+)\s*$")
+        .expect("文件路径注释正则表达式硬编码，不应失败");
     for cap in file_pattern.captures_iter(text) {
         let path = cap[1].trim();
         if path.contains('.') && !path.contains(' ') {
@@ -823,7 +824,7 @@ pub fn parse_search_replace_blocks(text: &str) -> Vec<SearchReplaceBlock> {
     let search_replace_pattern = regex::Regex::new(
         r"(?s)<<<<<<< SEARCH\s*\n(.*?)\n?=======\s*\n(.*?)\n?>>>>>>> REPLACE",
     )
-    .unwrap();
+    .expect("SEARCH/REPLACE 正则表达式硬编码，不应失败");
 
     for cap in search_replace_pattern.captures_iter(text) {
         let search = cap[1].to_string();
@@ -863,7 +864,7 @@ pub fn parse_edit_instructions(text: &str) -> Vec<EditOperation> {
     let diff_pattern = regex::Regex::new(
         r"(?s)```diff\s*\n(?:---\s+(.+?)\n\+\+\+\s+(.+?)\n)?(.*?)```",
     )
-    .unwrap();
+    .expect("diff 格式正则表达式硬编码，不应失败");
 
     for cap in diff_pattern.captures_iter(text) {
         let file_path = cap

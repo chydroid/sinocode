@@ -302,7 +302,7 @@ export default function EditorPanel() {
     let mounted = true;
 
     const setupListener = async () => {
-      unlisten = await listen<{ event_type: string; data: Record<string, any> }>(
+      unlisten = await listen<{ event_type: string; data: Record<string, unknown> }>(
         "agent-event",
         async (event) => {
           const { event_type, data } = event.payload;

@@ -4,6 +4,11 @@
 // 借鉴 jcode `jcode-agent-runtime` 的独立运行时设计：
 // 将 Agent 执行生命周期与工具执行分离，形成独立的运行时抽象层。
 //
+// ⚠️ 模块状态：孤岛模块（island）
+//    - AgentRuntime 类型已完整实现，但尚未接入 agent.rs 的 Agent Loop
+//    - 接入前不应在 UI 或文档中宣称支持
+//    - 接入计划：将 AgentRuntime 包装 AgentLoop，提供策略/指标/生命周期管理
+//
 // 核心概念：
 // - RuntimeStrategy：执行策略（Sequential/Parallel/Swarm/Adaptive）
 // - RuntimePhase：运行时阶段（Init/Planning/Executing/Verifying/Completing）

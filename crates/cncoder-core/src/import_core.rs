@@ -4,6 +4,11 @@
 // 借鉴 jcode `jcode-import-core` 的导入设计：
 // 从其他编程 Agent 工具导入配置、会话和设置。
 //
+// ⚠️ 模块状态：孤岛模块（island）
+//    - 导入器已完整实现，但尚未接入 CLI 或 GUI 的导入菜单
+//    - 注意：cncoder-plugins/src/import_config.rs 中有一个独立的导入实现
+//    - 接入计划：统一两个导入实现，接入 CLI /import 命令和 GUI 设置面板
+//
 // 支持的导入源：
 // - Claude Code / Claude CLI
 // - GitHub Copilot / Copilot CLI

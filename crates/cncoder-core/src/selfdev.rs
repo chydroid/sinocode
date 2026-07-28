@@ -4,6 +4,11 @@
 // 借鉴 jcode `jcode-selfdev-types` 的自开发设计：
 // 让 Agent 能够检测、修改和优化自身的代码和配置。
 //
+// ⚠️ 模块状态：孤岛模块（island）
+//    - 自开发能力已完整实现，但尚未接入 Agent 工具链
+//    - 接入前不应在 UI 或文档中宣称支持
+//    - 接入计划：将 SelfDev 能力注册为 Agent 工具，允许 Agent 优化自身配置
+//
 // 核心概念：
 // - SelfDevCapability：自开发能力类型（配置调优、插件开发、Prompt 优化等）
 // - SelfDevProfile：自开发编译配置（借鉴 jcode 的 selfdev profile）

@@ -8,6 +8,12 @@
 // 4. 错误恢复（Error Recovery）：分级错误处理策略
 // 5. 进度追踪（Progress Tracking）：任务进度可视化
 //
+// ⚠️ 模块状态：孤岛模块（island）
+//    - 改进策略已完整实现，但尚未接入 agent.rs 的 Agent Loop 主循环
+//    - 接入前不应在 UI 或文档中宣称支持
+//    - 接入计划：将 Reflection/Planning/Self-Correction 策略接入 agent.rs 的
+//      handle_event 和 process_tool_result 流程
+//
 // 解决的问题：
 //   1. Agent 缺乏结构化反思能力，容易陷入循环
 //   2. 工具失败时缺乏智能重试策略

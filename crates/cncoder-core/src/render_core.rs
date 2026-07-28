@@ -4,6 +4,11 @@
 // 借鉴 jcode `jcode-render-core` 的渲染抽象设计：
 // 将输出渲染与内容生成分离，支持多种输出格式和渲染策略。
 //
+// ⚠️ 模块状态：孤岛模块（island）
+//    - 渲染管线已完整实现，但尚未接入 CLI 或 GUI 的渲染路径
+//    - 接入前不应在 UI 或文档中宣称支持
+//    - 接入计划：将 RenderPipeline 接入 CLI 输出和 GUI 消息渲染
+//
 // 核心概念：
 // - RenderFormat：输出格式（Text/Markdown/JSON/HTML/Stream）
 // - RenderStrategy：渲染策略（Incremental/Buffered/Hybrid）
