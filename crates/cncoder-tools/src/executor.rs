@@ -1051,6 +1051,11 @@ impl ToolExecutor {
 
         tracing::debug!("工具执行完成: {} (耗时: {}ms)", tool_name, duration);
 
+        // R9-IMPROVE-002: 借鉴 jcode `cap_tool_output_for_history`，
+        // 限制工具输出大小（512KB），保护会话历史和 prompt cache。
+        // 超过限制时截断并添加可见提示，引导 Agent 使用文件重定向。
+        let result = Self::cap_tool_output(tool_name, result);
+
         Ok(result)
     }
 
@@ -2689,6 +2694,34 @@ impl ToolExecutor {
                 | "codegraph_get_type_hierarchy"
                 | "codegraph_get_subgraph"
         )
+    }
+
+    /// R9-IMPROVE-002: 借鉴 jcode `cap_tool_output_for_history`，
+    /// 限制工具输出大小，保护会话历史、prompt cache 和远程协议。
+    ///
+    /// 当工具输出超过 `MAX_TOOL_OUTPUT_CHARS`（512KB 字符数）时，
+    /// 截断并添加可见提示，引导 Agent 使用文件重定向处理大输出。
+    const MAX_TOOL_OUTPUT_CHARS: usize = 512 * 1024; // 512KB
+
+    fn cap_tool_output(tool_name: &str, mut result: ToolExecutionResult) -> ToolExecutionResult {
+        let content = match &result.content {
+            Some(s) => s,
+            None => return result,
+        };
+        let char_count = content.chars().count();
+        if char_count <= Self::MAX_TOOL_OUTPUT_CHARS {
+            return result;
+        }
+
+        // 截断到 MAX_TOOL_OUTPUT_CHARS 字符（保留前部）
+        let truncated: String = content.chars().take(Self::MAX_TOOL_OUTPUT_CHARS).collect();
+        result.content = Some(format!(
+            "{}\n\n[工具输出已被截断: 工具 `{}` 产生了 {} 字符的输出，\
+             仅保留前 {} 字符以保护会话历史和 prompt cache。\
+             建议将大输出重定向到文件后使用 read_file 工具读取目标部分。]",
+            truncated, tool_name, char_count, Self::MAX_TOOL_OUTPUT_CHARS,
+        ));
+        result
     }
 
     /// 清空工具结果缓存

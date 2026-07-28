@@ -4,6 +4,26 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.121] - 2026-07-28
+
+### 第9轮深度检查：输出保护、内存泄漏、事件安全（共 4 项修复）
+
+#### R9-IMPROVE-001: executor.rs - 工具输出截断保护（借鉴 jcode `cap_tool_output_for_history`）[High]
+
+- **executor.rs**: 新增 `cap_tool_output` 方法，当工具输出超过 `MAX_TOOL_OUTPUT_CHARS`（512KB）时自动截断，保留前部内容并添加可见提示，引导 Agent 使用文件重定向处理大输出。借鉴 jcode 的 `cap_tool_output_for_history` 设计，保护会话历史、prompt cache 和远程协议免受超大输出的影响。
+
+#### R9-BUG-001: Editor.tsx - pendingDiffs 内存泄漏修复 [Medium]
+
+- **Editor.tsx**: `useEffect` 的 cleanup 函数未清理 `pendingDiffs` map。若组件在工具调用进行中卸载，pendingDiffs 中的条目永远不会被清理导致内存泄漏。修复：在 cleanup 中调用 `pendingDiffs.current.clear()`。
+
+#### R9-BUG-002: agent.rs - session_id 空值事件发布安全修复 [Medium]
+
+- **agent.rs**: 多处事件发布使用 `"__default__"` 作为 session_id 的 fallback 值，可能导致无效的事件总线发布。修复：所有事件发布改为仅在 `session_id` 为 `Some` 时才发布，消除无效事件。
+
+#### R9-BUG-003: ChatPanel.tsx - 非 Error 类型异常消息提取修复 [Low]
+
+- **ChatPanel.tsx**: `handleSend` 和 `handleRetry` 中使用 `String(err)` 提取错误消息，对于非 Error 类型的异常会生成无意义字符串。修复：改用 `err instanceof Error ? err.message : String(err)` 正确提取错误消息。
+
 ## [0.1.120] - 2026-07-28
 
 ### 第8轮深度检查：资源管理、内存安全、下载安全（共 5 项修复）

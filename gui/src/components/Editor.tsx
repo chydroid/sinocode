@@ -393,6 +393,10 @@ export default function EditorPanel() {
     return () => {
       mounted = false;
       unlisten?.();
+      // R9-BUG-001: 组件卸载时清理 pendingDiffs，防止内存泄漏。
+      // 此前 cleanup 函数未清理 pendingDiffs，若组件在工具调用进行中卸载，
+      // pendingDiffs 中的条目永远不会被清理。
+      pendingDiffs.current.clear();
     };
   }, []);
 

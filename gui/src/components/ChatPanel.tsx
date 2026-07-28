@@ -837,7 +837,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       await agent.sendMessage(trimmed, selectedModel, imagesToSend);
     } catch (err) {
       console.error("发送消息失败:", err);
-      const errMsg = String(err);
+      // R9-BUG-004: 使用 instanceof Error 提取错误消息，处理非 Error 类型的异常
+      const errMsg = err instanceof Error ? err.message : String(err);
       // 在对话窗口显示错误（不仅仅依赖 toast）
       setSessions((prev) =>
         prev.map((s) =>
@@ -1188,11 +1189,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       await agent.sendMessage(lastUserMsg, selectedModel, []);
     } catch (err) {
       console.error("重试发送失败:", err);
-      toast("error", `${t("chat.retry.failed")}: ${err}`);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      toast("error", `${t("chat.retry.failed")}: ${errMsg}`);
+      // R9-BUG-002: 重试失败时清理 runningSessionIdRef 和 loading 状态，
+      // 同时确保在会话可能已切换的情况下仍正确更新目标会话。
+      runningSessionIdRef.current = null;
       setSessions((prev) =>
         prev.map((s) => (s.id === targetSessionId ? { ...s, isLoading: false } : s))
       );
-      runningSessionIdRef.current = null;
     }
   }, [agent, activeSession.displayItems, activeSessionId, selectedModel, availableModels]);
 

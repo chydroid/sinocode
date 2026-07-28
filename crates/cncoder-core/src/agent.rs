@@ -5655,8 +5655,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         let msg = format!("{}", e);
                         error!("BuildingPrompt 步骤失败: {}", msg);
                         // R10-DEEP-015: 发布 ErrorOccurred 事件到 EventBus
-                        let sid = self.session_id.as_deref().unwrap_or("__default__");
-                        crate::event_bus::publish_error(sid, "building_prompt", &msg);
+                        // R9-BUG-003: 仅在 session_id 存在时发布事件，避免使用 "__default__" 硬编码
+                        if let Some(sid) = self.session_id.as_deref() {
+                            crate::event_bus::publish_error(sid, "building_prompt", &msg);
+                        }
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
@@ -5670,8 +5672,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         error!("Inferring 步骤失败: {}", msg);
 
                         // R10-DEEP-015: 发布 ErrorOccurred 事件
-                        let sid = self.session_id.as_deref().unwrap_or("__default__");
-                        crate::event_bus::publish_error(sid, "inferring", &msg);
+                        if let Some(sid) = self.session_id.as_deref() {
+                            crate::event_bus::publish_error(sid, "inferring", &msg);
+                        }
 
                         // M6 加固：取消错误跳过 task_retry，直接终止循环
                         //
@@ -5706,9 +5709,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Err(e) = self.step_decide().await {
                         let msg = format!("{}", e);
                         error!("Deciding 步骤失败: {}", msg);
-                        // R10-DEEP-015: 发布 ErrorOccurred 事件
-                        let sid = self.session_id.as_deref().unwrap_or("__default__");
-                        crate::event_bus::publish_error(sid, "deciding", &msg);
+                        // R9-BUG-003: 仅在 session_id 存在时发布事件
+                        if let Some(sid) = self.session_id.as_deref() {
+                            crate::event_bus::publish_error(sid, "deciding", &msg);
+                        }
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
@@ -5720,9 +5724,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Err(e) = self.step_execute().await {
                         let msg = format!("{}", e);
                         error!("Executing 步骤失败: {}", msg);
-                        // R10-DEEP-015: 发布 ErrorOccurred 事件
-                        let sid = self.session_id.as_deref().unwrap_or("__default__");
-                        crate::event_bus::publish_error(sid, "executing", &msg);
+                        if let Some(sid) = self.session_id.as_deref() {
+                            crate::event_bus::publish_error(sid, "executing", &msg);
+                        }
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
@@ -5734,9 +5738,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Err(e) = self.step_compact().await {
                         let msg = format!("{}", e);
                         error!("Compacting 步骤失败: {}", msg);
-                        // R10-DEEP-015: 发布 ErrorOccurred 事件
-                        let sid = self.session_id.as_deref().unwrap_or("__default__");
-                        crate::event_bus::publish_error(sid, "compacting", &msg);
+                        if let Some(sid) = self.session_id.as_deref() {
+                            crate::event_bus::publish_error(sid, "compacting", &msg);
+                        }
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
@@ -5749,9 +5753,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Err(e) = self.handle_event(AgentEvent::FinalResponse).await {
                         let msg = format!("{}", e);
                         error!("Responding 状态转换失败: {}", msg);
-                        // R10-DEEP-015: 发布 ErrorOccurred 事件
-                        let sid = self.session_id.as_deref().unwrap_or("__default__");
-                        crate::event_bus::publish_error(sid, "responding", &msg);
+                        if let Some(sid) = self.session_id.as_deref() {
+                            crate::event_bus::publish_error(sid, "responding", &msg);
+                        }
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
@@ -9363,8 +9367,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 }
 
                 // G7: 发布工具开始事件到 Event Bus（借鉴 jcode bus）
-                {
-                    let sid = self.session_id.as_deref().unwrap_or("__default__");
+                // R9-BUG-003: 仅在 session_id 存在时发布
+                if let Some(sid) = self.session_id.as_deref() {
                     crate::event_bus::publish_tool_started(sid, &call_id, &tool_name);
                 }
 
@@ -9422,8 +9426,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             .await;
 
                         // G7: 发布工具完成事件到 Event Bus（借鉴 jcode bus）
-                        {
-                            let sid = self.session_id.as_deref().unwrap_or("__default__");
+                        if let Some(sid) = self.session_id.as_deref() {
                             crate::event_bus::publish_tool_completed(
                                 sid,
                                 &call_id,
@@ -9930,9 +9933,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // R10-DEEP-015: 紧急压缩路径也发布 ContextCompacted 事件
         // （此前 force_compact_context 不发布事件，订阅者无法感知紧急压缩）
-        let sid = self.session_id.as_deref().unwrap_or("__default__");
-        let messages_removed = before_len.saturating_sub(after_len);
-        crate::event_bus::publish_context_compacted(sid, messages_removed, 0);
+        if let Some(sid) = self.session_id.as_deref() {
+            let messages_removed = before_len.saturating_sub(after_len);
+            crate::event_bus::publish_context_compacted(sid, messages_removed, 0);
+        }
 
         Ok(())
     }
@@ -10499,8 +10503,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .as_ref()
             .map(|s| s.len())
             .unwrap_or(0);
-        let sid = self.session_id.as_deref().unwrap_or("__default__");
-        crate::event_bus::publish_context_compacted(sid, messages_removed, summary_len);
+        if let Some(sid) = self.session_id.as_deref() {
+            crate::event_bus::publish_context_compacted(sid, messages_removed, summary_len);
+        }
 
         // 压缩完成，回到 BuildingPrompt
         self.handle_event(AgentEvent::CompactionComplete).await?;
