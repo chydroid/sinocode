@@ -4,6 +4,35 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.127] - 2026-07-28
+
+### 第15轮代码质量改进：依赖清理、冗余clone消除、死代码审查（共 13 项修复）
+
+#### R15-BUG-001: tool_suggestion.rs 测试中 .to_string().to_string() 冗余调用 [Low]
+
+- **tool_suggestion.rs**: `test_suggest_with_recent_tools` 中 `"rs".to_string().to_string()` 和 `"read".to_string().to_string()` 为冗余双重转换，改为单次 `.to_string()`
+
+#### R15-DEP-001~007: 移除 7 个未使用的依赖项 [Medium]
+
+- **cncoder-tools/Cargo.toml**: 移除 `jsonrpsee`（MCP 实际使用 reqwest HTTP+SSE）、`anyhow`（错误处理统一使用 thiserror）
+- **cncoder-sandbox/Cargo.toml**: 移除 `async-trait`（无 `#[async_trait]` 使用）、`anyhow`
+- **cncoder-codegraph/Cargo.toml**: 移除 `async-trait`、`anyhow`、`glob`（使用自定义 `glob_to_regex`）
+- **cncoder-plugins/Cargo.toml**: 移除 `anyhow`、`cncoder-sandbox`（未直接引用）
+
+#### R15-PERF-001~005: 消除 5 处冗余 clone [Low]
+
+- **provider.rs:2867**: Gemini `chat_stream` 中 `request.model.clone()` 改为 move `request.model`（owned 值后续不再使用）
+- **provider.rs:3662**: Wenxin `chat_stream` 中同上
+- **provider.rs:4335**: Bedrock `chat` 中 `request.model.clone()` 改为 move
+- **provider.rs:4490**: Bedrock `chat_stream` 中同上
+- **agent.rs:5408**: `checkpoints[target_idx].id.clone()` 改为 `&checkpoints[target_idx].id`（后续仅以引用使用，`checkpoints` 不再被访问）
+
+#### R15-REVIEW-001: 死代码审查 [检查通过，保留]
+
+- 审查了 7 个模块的 72 个公开函数和 30 个传递性死代码
+- `notify_email.rs`、`productivity.rs`、`setup_hints.rs`、`telemetry.rs` 四个模块目前无外部调用者，但作为功能模块保留供未来使用
+- `soft_interrupt.rs`、`tool_cooldown.rs`、`power_inhibit.rs` 中部分函数仅测试调用，属于 API 预留
+
 ## [0.1.126] - 2026-07-28
 
 ### 第14轮代码质量改进：错误上下文、性能优化、用户反馈（共 15 项修复）

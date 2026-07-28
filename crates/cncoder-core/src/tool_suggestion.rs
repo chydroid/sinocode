@@ -668,8 +668,8 @@ mod tests {
         let engine = ToolSuggestionEngine::new();
         let ctx = SuggestionContext {
             task_description: "实现新功能".to_string(),
-            file_extensions: vec!["rs".to_string().to_string()],
-            recent_tools: vec!["read".to_string().to_string()],
+            file_extensions: vec!["rs".to_string()],
+            recent_tools: vec!["read".to_string()],
             project_type: None,
         };
         let result = engine.suggest(&ctx);

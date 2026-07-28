@@ -26,7 +26,7 @@ serde_json = { workspace = true }
 
 # 错误处理
 thiserror = { workspace = true }
-anyhow = { workspace = true }
+# anyhow 已移除
 
 # 日志
 tracing = { workspace = true }
@@ -42,13 +42,12 @@ regex = { workspace = true }
 
 # 异步运行时
 tokio = { workspace = true }
-async-trait = { workspace = true }
 
 # 时间处理
 chrono = { workspace = true }
 
 # 文件搜索
-glob = { workspace = true }
+# glob 已移除：使用自定义 glob_to_regex
 
 [dev-dependencies]
 tempfile = { workspace = true }

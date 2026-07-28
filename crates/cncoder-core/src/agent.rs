@@ -5405,15 +5405,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 checkpoints.len().saturating_sub(steps)
             };
 
-            let checkpoint_id = checkpoints[target_idx].id.clone();
+            let checkpoint_id = &checkpoints[target_idx].id;
 
-            let result = manager.rewind(&checkpoint_id).await
+            let result = manager.rewind(checkpoint_id).await
                 .map_err(|e| format!("回滚失败: {}", e))?;
 
             // Bug High 修复：此前仅用 `restored_message_count` 截断 messages，
             // 无法恢复检查点后被修改/编辑的消息内容。改为优先使用
             // `conversation_snapshot` 完整替换 messages，回退到截断策略。
-            let checkpoint_full = manager.get_checkpoint(&checkpoint_id).await
+            let checkpoint_full = manager.get_checkpoint(checkpoint_id).await
                 .map_err(|e| format!("加载检查点详情失败: {}", e))?;
 
             if !checkpoint_full.conversation_snapshot.is_empty() {

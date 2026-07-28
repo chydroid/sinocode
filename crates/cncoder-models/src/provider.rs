@@ -2864,7 +2864,7 @@ impl ModelProvider for GeminiProvider {
         })??;
 
         let byte_stream = response.bytes_stream().boxed();
-        let sse_stream = GeminiSseStream::new(byte_stream, request.model.clone());
+        let sse_stream = GeminiSseStream::new(byte_stream, request.model);
 
         Ok(Box::new(sse_stream))
     }
@@ -3659,7 +3659,7 @@ impl ModelProvider for WenxinProvider {
         }
 
         let byte_stream = response.bytes_stream().boxed();
-        let sse_stream = WenxinSseStream::new(byte_stream, request.model.clone());
+        let sse_stream = WenxinSseStream::new(byte_stream, request.model);
 
         Ok(Box::new(sse_stream))
     }
@@ -4332,7 +4332,7 @@ impl ModelProvider for BedrockProvider {
         let model = if request.model.is_empty() {
             self.config.default_model.clone()
         } else {
-            request.model.clone()
+            request.model
         };
         let url = self.converse_url(&model, false);
         let (messages, system) = self.convert_messages(&request.messages);
@@ -4487,7 +4487,7 @@ impl ModelProvider for BedrockProvider {
         let model = if request.model.is_empty() {
             self.config.default_model.clone()
         } else {
-            request.model.clone()
+            request.model
         };
         let url = self.converse_url(&model, true);
         let (messages, system) = self.convert_messages(&request.messages);

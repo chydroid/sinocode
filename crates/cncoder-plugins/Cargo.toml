@@ -19,7 +19,7 @@ serde_yaml = { workspace = true }
 
 # 错误处理
 thiserror = { workspace = true }
-anyhow = { workspace = true }
+# anyhow 已移除
 
 # 日志
 tracing = { workspace = true }
@@ -38,7 +38,7 @@ tempfile = { workspace = true }
 
 # 内部依赖
 cncoder-tools = { workspace = true }
-cncoder-sandbox = { workspace = true }
+# cncoder-sandbox 已移除：未直接使用
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
