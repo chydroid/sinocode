@@ -1,0 +1,41 @@
+feat: v0.1.114-0.1.117 - 多轮工具扩展与模块完善（第4-5轮）
+
+第4轮（v0.1.114）：P1深度索引与结构化输出增强
+- 新增 Java/C/C++ 语言提取器（java_extractor, c_extractor）
+- 新增后台索引引擎（background_indexer），支持增量索引和进度追踪
+- 新增结构化输出增强（structured_output），支持JSON模式/JSON Schema/工具调用解析
+- CodeGraph 支持语言从6种扩展到8种
+
+第5轮（v0.1.115-0.1.117）：工具系统全面扩展
+- 新增会话导出（conversation_export），支持Markdown/JSON/HTML/纯文本
+- 新增代码验证（code_validation），支持多语言编译检查和静态分析
+- 新增工具缓存（tool_cache），含TTL/LRU/增量保存
+- 新增工具推荐引擎（tool_suggestion），基于上下文的智能推荐
+- 新增Agent状态检查点（agent_checkpoint），支持崩溃恢复和任务暂停/恢复
+- 新增工作区信任机制（workspace_trust），管理信任状态和权限限制
+- 新增结构化编辑（structured_edit），支持SEARCH/REPLACE精确替换
+- 新增Agent运行时（agent_runtime），支持Sequential/Parallel/Swarm/Adaptive策略
+- 新增Hook系统（hooks），支持PreToolUse/PostToolUse/Notification等事件
+- 新增规则引擎（rules），支持项目级和用户级规则管理
+- 新增图记忆系统（memory_graph），支持节点/边/图遍历和LRU淘汰
+- 新增Skills系统（skills），支持技能加载/执行/管理
+- 新增自动更新核心（update_core），GitHub Release检查/SHA256校验
+- 新增渲染抽象层（render_core），支持多输出格式和渲染策略
+- 新增导入功能（import_core），支持从ClaudeCode/Cursor/Copilot等迁移
+- 新增自开发能力（selfdev），支持配置优化/Prompt优化/编译优化
+- 新增协议层（protocol），JSON-over-socket通信协议
+- 新增工具基础设施（tool_core），工具验证/元数据/发现/编排
+- 新增批量操作框架（batch），支持Sequential/Parallel/Transactional
+- 增强Overnight模式（overnight），任务优先级/持久化/优雅关闭
+- 增强DAG任务规划（plan_dag），节点依赖/并行执行/Gate审计
+- 增强生产力统计（productivity），趋势分析和智能建议
+- 新增Provider健康诊断（provider_doctor）
+- 新增Agent循环改进（agent_loop_improvements），Reflection/Planning/Self-Correction
+- 新增测试生成（test_gen），支持多语言单元测试骨架生成
+- 新增API文档生成器（api_doc），支持Rust/Python/JS/TS/Go
+- 新增依赖分析器（dep_analyzer），版本检测/安全漏洞/过期依赖
+- 新增代码健康检查（code_metrics），复杂度/行数/TODO追踪
+- 新增代码片段管理器（snippet_manager），CRUD/搜索/导入导出
+- 新增项目结构分析器（proj_struct），目录树/文件类型/建议
+- 注册所有新模块到工具链，完善lib.rs重导出
+- 版本更新至0.1.117

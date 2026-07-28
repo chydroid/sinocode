@@ -11,14 +11,19 @@
 //!   - 会话结构定义
 
 pub mod agent;
+pub mod agent_loop_improvements;
 pub mod agent_mode;
+pub mod agent_runtime;
+pub mod agent_checkpoint;
 pub mod ambient;
+pub mod batch;
 pub mod active_char_estimate;
 pub mod cache_tracker;
 pub mod checkpoint;
 pub mod circuit_breaker;
 pub mod clarify;
 pub mod code_review;
+pub mod code_validation;
 pub mod compaction_event;
 pub mod compaction_safety;
 pub mod compose_mode;
@@ -29,6 +34,7 @@ pub mod context;
 pub mod context_rebuilder;
 pub mod context_reference;
 pub mod context_selector;
+pub mod conversation_export;
 pub mod crash_recovery;
 pub mod decision_journal;
 pub mod dreaming;
@@ -37,14 +43,17 @@ pub mod edit_transaction;
 pub mod error;
 pub mod gateway;
 pub mod event_bus;
+pub mod hooks;
 pub mod file_activity;
 pub mod goal_evaluator;
 pub mod harden_permissions;
+pub mod import_core;
 pub mod log_redact;
 pub mod max_mode;
 pub mod memorable_name;
 pub mod message_rewind;
 pub mod memory;
+pub mod memory_graph;
 pub mod mission;
 pub mod notify_email;
 pub mod outcomes;
@@ -56,15 +65,19 @@ pub mod persistent_memory;
 pub mod plan_dag;
 pub mod power_inhibit;
 pub mod productivity;
+pub mod protocol;
 pub mod pipeline;
 pub mod post_edit;
 pub mod prompt_cache;
 pub mod rate_limiter;
+pub mod render_core;
 pub mod restart_snapshot;
+pub mod rules;
 pub mod scaffold;
 pub mod scheduler;
 pub mod secrets_scan;
 pub mod slash_commands;
+pub mod selfdev;
 pub mod session;
 pub mod session_backup_pruning;
 pub mod session_effort;
@@ -73,32 +86,68 @@ pub mod session_log;
 pub mod session_metrics;
 pub mod session_search;
 pub mod session_store;
+pub mod skills;
 pub mod soft_interrupt;
 mod session_store_sqlite;
 pub mod startup_profile;
 pub mod stream_rules;
+pub mod structured_edit;
 pub mod subagent;
 pub mod swarm;
 pub mod task_tree;
 pub mod telemetry;
 pub mod token_counter;
+pub mod tool_cache;
 pub mod tool_cooldown;
+pub mod tool_core;
+pub mod tool_suggestion;
 pub mod turn_cancel_registry;
+pub mod update_core;
 pub mod util;
+pub mod workspace_trust;
 
 // 类型转换实现（Tool/McpTool → ToolDefinition）
 pub mod convert;
 pub mod dev_data;
 // 重新导出核心类型，方便外部使用
 pub use agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentLoopState, AgentOutput, AgentState, AgentStreamEvent, ApprovalDecision, PlannedStep, ReviewDimension, ReviewIssue, ReviewResult, ComplexityIssue, SimplifySuggestion, SimplifyResult, RunSingleResult, SessionStats};
+pub use agent_loop_improvements::{
+    AgentLoopImprovements, DelegationBuilder, DelegationPattern, ErrorCategory,
+    ErrorRecovery, ErrorRecoveryEngine, NestedAgentDefinition, NestedAgentResult,
+    NestedAgentScheduler, NestedAgentStats, NestedAgentTask, NestedAgentTaskStatus,
+    Plan, PlanStatus, PlanStep, PlanStepStatus, PlanningEngine, ProgressTracker,
+    Reflection, ReflectionEngine,
+};
+pub use agent_checkpoint::{
+    AgentCheckpoint, AgentCheckpointManager, CheckpointConfig, CheckpointSummary,
+    CheckpointType, global_checkpoint_manager,
+};
 pub use agent_mode::{AgentMode, ModeStateMachine, ModeTransition, enter_compose_mode, enter_debug_mode, enter_plan_mode, enter_review_mode, return_to_build};
+pub use agent_runtime::{
+    AgentRuntime, TaskComplexity as RuntimeTaskComplexity, RuntimeBuilder, RuntimeConfig,
+    RuntimeEvent, RuntimeMetrics, RuntimePhase, RuntimeStrategy,
+};
+pub use batch::{
+    BatchConfig, BatchExecutor, BatchOperation, BatchOperationResult, BatchProgress,
+    BatchResult, BatchSubcallProgress, BatchSubcallState,
+};
 pub use checkpoint::{
     Checkpoint, CheckpointCallbackWrapper, CheckpointDiff, CheckpointManager, CheckpointMeta, CheckpointTrigger, FileDiff, FileDiffType, FileSnapshot, RewindResult,
 };
 pub use clarify::{ClarityIssue, ClarityLevel, ClarityReport, IssueType, analyze_clarity};
+pub use code_review::{PriorityCounts, ReviewFinding, ReviewPriority, ReviewResult as CodeReviewResult, parse_review_output};
+pub use code_validation::{
+    CodeValidator, CompileError, CompileWarning, LintIssue, LintSeverity, TestFailure,
+    TestRunResult, ValidationConfig, ValidationResult, quick_validate, quick_validate_snippet,
+};
 pub use compose_mode::{ComposePhase, ComposeTask, ComposeWorkflow, PhaseArtifact, Spec};
 pub use config::{CnCoderConfig, ConfigError, GeneralConfig, OutputStyle, ProviderEntry, SandboxConfig, ServerConfig};
 pub use config_watcher::ConfigWatcher;
+pub use conversation_export::{
+    ConversationExporter, ExportConfig as ConversationExportConfig,
+    ExportFormat as ConversationExportFormat, ExportResult as ConversationExportResult,
+    ExportSessionData, export_to_html, export_to_json, export_to_markdown,
+};
 pub use context::{
     CompactionResult, ContextManager, PipelineCompactionResult, PromptBuilder, TokenBudget,
     CHARS_PER_TOKEN, COMPACTION_THRESHOLD_RATIO, CONTEXT_GUARD_THRESHOLD,
@@ -126,14 +175,50 @@ pub use error::CoreError;
 pub use goal_evaluator::{CompilationStatus, CriterionEvaluation, GoalCondition, GoalEvaluationResult, GoalEvaluator, GoalType, JudgeCriterionEval, JudgeResponse, TestResultSummary, EvaluationEvidence};
 pub use max_mode::{JudgeRequest, JudgeVerdict, MaxModeConfig, MaxModeResult, MaxModeRunner, ReasoningAttempt, ScoreDimension, parse_judge_response};
 pub use memory::{MemoryContent, MemoryManager};
+pub use memory_graph::{
+    EdgeId, GraphRetrievalResult, GraphTraversalContext, MemoryEdge, MemoryEdgeType,
+    MemoryGraph, MemoryNode, MemoryNodeType, NodeId,
+};
+pub use notify_email::{EmailConfig, EmailNotifier, NotificationPriority};
+pub use overnight::{
+    AggregationMode, CoordinatorConfig, CoordinatorProgress, OvernightConfig,
+    OvernightManager, OvernightState, OvernightStats, OvernightTask, OvernightTaskCard,
+    OvernightTaskExecutor, OvernightTaskStatus, OvernightTaskType, PreflightCategory,
+    PreflightCheck, PreflightResult, PreflightRunner, PreflightSeverity, TaskCoordinator,
+    TaskDependency, TaskDependencyType, TaskEstimate, TaskLogEntry, TaskLogLevel,
+    TaskRetryPolicy, global_overnight_manager, init_overnight_manager,
+};
 pub use outcomes::{Criterion, CriterionScore, Outcome, OutcomeGrade};
 pub use persistent_memory::{MemoryCategory, MemoryEntry, MemorySearchResult, PersistentMemoryStore};
 pub use pipeline::{
     Artifact, ArtifactType, ArtifactValidator, KeywordValidator, NonEmptyValidator, Pipeline,
-    PipelinePhase, PipelineResult, ValidationResult, ValidatorMap, bug_fix_pipeline,
+    PipelinePhase, PipelineResult, ValidationResult as PipelineValidationResult, ValidatorMap, bug_fix_pipeline,
     software_development_pipeline, software_development_validators,
 };
 pub use prompt_cache::{CacheEntry, PromptCache};
+pub use protocol::{
+    AgentId, ContextEntry as ProtocolContextEntry, HistoryMessage, ImageAttachment,
+    InputShellResult, MessageId, ModelInfo, ModelSelection, NotificationType,
+    ProtocolEvent, ProtocolRequest, SubagentProtocolConfig,
+    SwarmChannelInfo, TaskGraphNodeSpec, ToolCallData, ToolCallSummary,
+    TranscriptMode, decode_request, encode_event, encode_request,
+};
+pub use render_core::{
+    AnsiRenderer, ChunkType, ColorSupport, HintLevel, PlainTextRenderer, RenderChunk,
+    RenderContext, RenderFormat, RenderPipeline, RenderStrategy, Renderer, RendererFactory,
+    ToolCallStatus,
+};
+pub use selfdev::{
+    FileStats, SelfDevAction, SelfDevCapability, SelfDevContext, SelfDevExecutor, SelfDevPlan,
+    SelfDevPlanner, SelfDevProfile, SelfDevResult, SelfDevStep,
+};
+pub use import_core::{
+    ExportConfig, ExportFormat, ImportConfig, ImportResult, ImportSource, Importer,
+};
+pub use hooks::{
+    HookCondition, HookContext, HookDefinition, HookEvent, HookManager, HookResult,
+    HookStats, create_builtin_hooks, global_hook_manager,
+};
 pub use message_rewind::{
     MessageRewindSnapshot, RewindResult as MessageRewindResult,
     compute_rewind_targets, list_rewind_points, rewind_target_count, rewind_to_message,
@@ -141,6 +226,11 @@ pub use message_rewind::{
 pub use restart_snapshot::{
     clear_snapshot, get_restorable_session, is_crash_recovery, load_snapshot,
     save_current_snapshot, set_auto_restore_on_next_start, RestartSnapshot, RestartSnapshotSession,
+};
+pub use rules::{
+    Rule, RuleCondition, RuleLoader, RuleScope, RuleSet, RuleType, add_rule, create_builtin_rules,
+    get_rules_prompt, global_rule_set, init_rules, list_rules, parse_rule_file, remove_rule,
+    search_rules_by_tag,
 };
 pub use scaffold::{
     ScaffoldResult, TemplateFile, TemplateType, TemplateVars, create_scaffold, get_post_commands,
@@ -154,12 +244,46 @@ pub use secrets_scan::{
 pub use session::{Session, SessionConfig, SessionId, SessionSnapshot, SessionStatus};
 pub use session_log::{LogEntry, SessionConfigSnapshot, SessionLog, ToolCallSnapshot};
 pub use session_store::{CostAggregate, SessionData, SessionMetadata, SessionStore};
+pub use skills::{
+    Skill, SkillActivation, SkillManager, SkillParam, SkillTrigger, activate_skill,
+    active_skills_prompt, create_builtin_skills, deactivate_skill, global_skill_manager,
+    init_skills, match_skills, parse_skill_file, register_skill, search_skills,
+};
 pub use subagent::{
     ModelSelectionStrategy, SubagentConfig, SubagentExecutionMode, SubagentInfo, SubagentManager, SubagentPermission,
     SubagentResult, SubagentStatus, SubagentType, TaskComplexity,
 };
+pub use structured_edit::{
+    BatchEdit, BatchEditResult, EditOperation, EditResult, EditStrategy, SearchReplaceBlock,
+    StructuredEditor, global_editor, parse_edit_instructions, parse_search_replace_blocks,
+};
 pub use task_tree::{TaskNode, TaskPriority, TaskStatus, TaskTree};
 pub use token_counter::TokenCounter;
+pub use tool_cache::{
+    CacheEntryMeta, CachedToolResult, ToolCacheConfig, ToolCacheStats, ToolResultCache,
+    cache_insert, cache_invalidate_file, cache_lookup, global_tool_cache,
+};
+pub use tool_core::{
+    EnhancedToolMetadata, OrchestrationStep, SecurityCheckResult, ToolCategory, ToolDiscoverer,
+    ToolExample, ToolMetadataBuilder, ToolOrchestrationPlan, ToolOrchestrator, ToolParamType,
+    ToolPermission, ToolSearchQuery, ToolSecurityAuditor, ToolSecurityPolicy, ToolSortBy,
+    ToolUsageStats, ToolValidationRule, ToolValidator, ValidationError, ValidationErrorCode,
+};
+pub use tool_suggestion::{
+    SuggestionContext, SuggestionResult, ToolCandidate, ToolSuggestionEngine,
+    global_tool_suggestion_engine,
+};
+pub use update_core::{
+    DownloadProgress, GitHubAsset, GitHubRelease, UpdateCheckResult, UpdateConfig,
+    UpdateEstimate, UpdateManager, UpdateSource, UpdateStatus, estimate_release_update_duration,
+    format_bytes, format_download_progress_bar, format_duration_estimate, get_asset_name,
+    parse_sha256sums, version_is_newer, BACKGROUND_UPDATE_THRESHOLD,
+};
+
+pub use workspace_trust::{
+    TrustCheckResult, TrustPolicy, TrustRecord, TrustStatus, WorkspaceTrustManager,
+    global_trust_manager, init_workspace_trust_manager,
+};
 
 // =============================================================================
 // 运行时前置初始化（统一入口，供 CLI / GUI 启动时调用）

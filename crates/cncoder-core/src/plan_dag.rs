@@ -1,28 +1,24 @@
 // =============================================================================
-// CnCoder Core - DAG 计划执行引擎
+// CnCoder Core - 增强 DAG 计划执行引擎（v2.0）
 // =============================================================================
-// 借鉴 jcode `jcode-plan`：将层次型 TaskTree 升级为有向无环图（DAG）调度，
-// 支持节点间依赖关系、并行执行、状态机管理。
+// 借鉴 jcode `jcode-plan` + `jcode-swarm-core` 的深度设计，在原有 PlanNode/PlanGraph
+// 基础上新增以下高级特性：
 //
-// 核心概念：
-// - PlanNode：计划节点，含动作类型（explore/implement/verify/fix/synthesize/critique）
-// - PlanGraph：完整 DAG，含节点和边
-// - NodeStatus：节点状态（Pending/Ready/Active/Completed/Failed/Blocked）
-// - Schedule：调度器，根据依赖关系决定可执行节点
+// 【新增特性】
+// - HandoffArtifact：类型化交接产物，含 findings/evidence/confidence/what_i_did_not_check
+// - ConfidenceLevel：机器可读的置信度分级（Low/Medium/High），支持 lenient 解析
+// - Deep/Light 双模式：Deep 模式强制 Gate 审计 + 严格产物验证
+// - NodeOrigin：追踪节点来源（Seed/Expand/Gap/Gate），支持增长度统计
+// - Gate 机制：自动插入 Critique/Verify Gate，Gate 不可跳过
+// - expand_node：节点分解为子 DAG（复合节点）
+// - inject_from_gate：Gate 注入新节点（对抗性增长路径）
+// - 产物验证：Deep 模式要求 findings + what_i_did_not_check + confidence
+// - Gate 审计：Gate 必须覆盖所有审计范围内的节点
+// - 循环检测：Kahn 算法 + 依赖去重
 //
-// 与 cncoder 现有 task_tree 的区别：
-// - task_tree：父-子层次结构，仅支持顺序执行
-// - dag：支持任意依赖关系，可并行执行无依赖的节点
-//
-// =============================================================================
-// ⚠️ 状态：已实现但未接入业务路径（孤岛模块）
-// =============================================================================
-// R9-IMPROVE-029: 本模块已在 lib.rs 注册为 pub mod，但 agent.rs 和其他业务路径
-// 均未调用任何 plan_dag:: API。DAG 计划调度功能（依赖解析、并行执行、状态机）未启用。
-//
-// 当前仅作为基础设施储备，供未来复杂任务规划场景接入。
-// 接入前不应在 UI 或文档中宣称"支持 DAG 计划调度"。
-// 参考：agent.rs 现有的 task_tree 是层次型计划，plan_dag 是其图结构扩展。
+// 【接入状态】
+// 已通过 Agent 工具链注册为 plan_dag_* 系列工具，Agent 可在 Deep 或 Light 模式下
+// 使用 DAG 计划引擎进行复杂任务分解和并行执行。
 // =============================================================================
 
 use chrono::{DateTime, Utc};
@@ -62,6 +58,176 @@ impl NodeAction {
     }
 }
 
+/// DAG 引擎模式（借鉴 jcode `Mode`）
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DAGMode {
+    /// 轻量模式：快速并行，无强制 Gate，宽松产物
+    #[default]
+    Light,
+    /// 深度模式：复合节点自动插入审定 Gate，严格产物验证
+    Deep,
+}
+
+impl DAGMode {
+    pub fn requires_gates(self) -> bool {
+        matches!(self, DAGMode::Deep)
+    }
+}
+
+/// 节点来源（借鉴 jcode `NodeOrigin`）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeOrigin {
+    /// 初始种子节点
+    Seed,
+    /// 从 expand_node 分解而来
+    Expand,
+    /// 从 Gate 注入而来
+    Gap,
+    /// 自动插入的 Gate 节点
+    Gate,
+}
+
+/// 机器可读的置信度分级（借鉴 jcode `ConfidenceLevel`）
+///
+/// 置信度是任务图的广度信号：Low 置信度节点表示其范围未充分覆盖，
+/// Gate 会优先探测这些节点，Deep 模式下不能跳过它们。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConfidenceLevel {
+    Low,
+    Medium,
+    High,
+}
+
+impl ConfidenceLevel {
+    /// Lenient 解析：接受 Agent 实际输出的各种置信度表达形式
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return None;
+        }
+        // 否定/不确定表达 → Low
+        const NEGATIONS: [&str; 7] = [
+            "not high", "not confident", "not certain", "not sure",
+            "no confidence", "unsure", "uncertain",
+        ];
+        if NEGATIONS.iter().any(|neg| normalized.contains(neg)) {
+            return Some(Self::Low);
+        }
+        if normalized.contains("low") {
+            return Some(Self::Low);
+        }
+        if normalized.contains("med") || normalized.contains("moderate") {
+            return Some(Self::Medium);
+        }
+        if normalized.contains("high") || normalized.contains("certain") || normalized.contains("confident") {
+            return Some(Self::High);
+        }
+        // 数值解析
+        let (value, raw_token, after) = extract_leading_number(&normalized)?;
+        let after = after.trim_start();
+        let denominator = after
+            .strip_prefix('/')
+            .or_else(|| after.strip_prefix("out of "))
+            .or_else(|| after.strip_prefix("of "))
+            .and_then(|rest| extract_leading_number(rest.trim_start()).map(|(d, _, _)| d))
+            .filter(|d| *d > 0.0);
+        let percent = if let Some(denominator) = denominator {
+            value / denominator * 100.0
+        } else if normalized.contains('%') || value > 10.0 {
+            value
+        } else if value <= 1.0 && raw_token.contains('.') {
+            value * 100.0
+        } else {
+            value * 10.0
+        };
+        Some(if percent < 50.0 { Self::Low } else if percent < 80.0 { Self::Medium } else { Self::High })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// 提取字符串开头的数字
+fn extract_leading_number(s: &str) -> Option<(f64, &str, &str)> {
+    let start = s.find(|c: char| c.is_ascii_digit() || c == '.')?;
+    let rest = &s[start..];
+    let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
+    let token = &rest[..end];
+    let value: f64 = token.parse().ok()?;
+    Some((value, token, &rest[end..]))
+}
+
+/// 类型化交接产物（借鉴 jcode `HandoffArtifact`）
+///
+/// Deep 模式下 findings 和 what_i_did_not_check 为必填项。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandoffArtifact {
+    /// 交付摘要
+    #[serde(default)]
+    pub findings: String,
+    /// 证据引用（file:line, commit refs, paths）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_cases_considered: Vec<String>,
+    /// 验证结果（代码类节点）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_questions: Vec<String>,
+    /// 置信度（自由文本，可解析为 ConfidenceLevel）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+    /// 未检查的范围（Gate 将其转化为新节点）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub what_i_did_not_check: Vec<String>,
+}
+
+impl HandoffArtifact {
+    pub fn brief(findings: impl Into<String>) -> Self {
+        Self { findings: findings.into(), ..Self::default() }
+    }
+
+    pub fn confidence_level(&self) -> Option<ConfidenceLevel> {
+        self.confidence.as_deref().and_then(ConfidenceLevel::parse)
+    }
+
+    /// 渲染为下游节点的数据流段落
+    pub fn render_section(&self, id: &str, kind: &str) -> String {
+        let mut body = format!("## {id} ({kind})\n");
+        if !self.findings.trim().is_empty() {
+            body.push_str(&self.findings);
+            body.push('\n');
+        }
+        if !self.evidence.is_empty() {
+            body.push_str(&format!("Evidence: {}\n", self.evidence.join("; ")));
+        }
+        if !self.edge_cases_considered.is_empty() {
+            body.push_str(&format!("Edge cases considered: {}\n", self.edge_cases_considered.join("; ")));
+        }
+        if let Some(validation) = &self.validation {
+            body.push_str(&format!("Validation: {validation}\n"));
+        }
+        if !self.open_questions.is_empty() {
+            body.push_str(&format!("Open questions: {}\n", self.open_questions.join("; ")));
+        }
+        if let Some(confidence) = &self.confidence {
+            body.push_str(&format!("Confidence: {confidence}\n"));
+        }
+        if !self.what_i_did_not_check.is_empty() {
+            body.push_str(&format!("What was not checked: {}\n", self.what_i_did_not_check.join("; ")));
+        }
+        body
+    }
+}
+
 /// 节点状态（借鉴 jcode `PlanGraphSummary` 的状态集）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -88,7 +254,7 @@ impl Default for NodeStatus {
     }
 }
 
-/// 计划节点
+/// 计划节点（增强版：支持 DAG 高级特性）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanNode {
     /// 节点 ID
@@ -111,6 +277,24 @@ pub struct PlanNode {
     pub result_summary: Option<String>,
     /// 自定义元数据
     pub metadata: HashMap<String, String>,
+    /// 【新增】节点来源
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<NodeOrigin>,
+    /// 【新增】是否为 Gate 节点
+    #[serde(default)]
+    pub is_gate: bool,
+    /// 【新增】父节点 ID（复合节点分解而来）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// 【新增】是否已分解（复合节点）
+    #[serde(default)]
+    pub expanded: bool,
+    /// 【新增】所有者（分配的执行者）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// 【新增】类型化产物
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<HandoffArtifact>,
 }
 
 impl PlanNode {
@@ -126,6 +310,12 @@ impl PlanNode {
             completed_at: None,
             result_summary: None,
             metadata: HashMap::new(),
+            origin: Some(NodeOrigin::Seed),
+            is_gate: false,
+            parent: None,
+            expanded: false,
+            owner: None,
+            output: None,
         }
     }
 
@@ -142,20 +332,65 @@ impl PlanNode {
     pub fn is_leaf(&self) -> bool {
         self.dependencies.is_empty()
     }
+
+    /// 是否为复合节点（已分解）
+    pub fn is_composite(&self) -> bool {
+        self.expanded
+    }
+
+    /// 是否已完成
+    pub fn is_done(&self) -> bool {
+        matches!(self.status, NodeStatus::Completed)
+    }
+
+    /// 是否为终态
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.status, NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Skipped)
+    }
 }
 
-/// 计划图（DAG）
+impl Default for PlanNode {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            description: String::new(),
+            action: NodeAction::Explore,
+            status: NodeStatus::Pending,
+            dependencies: Vec::new(),
+            created_at: Utc::now(),
+            completed_at: None,
+            result_summary: None,
+            metadata: HashMap::new(),
+            origin: None,
+            is_gate: false,
+            parent: None,
+            expanded: false,
+            owner: None,
+            output: None,
+        }
+    }
+}
+
+/// 计划图（增强 DAG + Deep/Light 模式）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanGraph {
     /// 所有节点（id -> node）
     pub nodes: HashMap<String, PlanNode>,
     /// 版本号（每次修改递增）
     pub version: u64,
+    /// 【新增】引擎模式
+    #[serde(default)]
+    pub mode: DAGMode,
 }
 
 impl PlanGraph {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_mode(mode: DAGMode) -> Self {
+        Self { mode, ..Self::default() }
     }
 
     /// 添加节点
@@ -328,6 +563,406 @@ impl PlanGraph {
         false
     }
 
+    // =========================================================================
+    // 【新增】高级 DAG 操作（借鉴 jcode-plan ops）
+    // =========================================================================
+
+    /// 使用类型化产物完成节点（Deep 模式增强版）
+    ///
+    /// Deep 模式下验证产物完整性（findings + what_i_did_not_check + confidence）。
+    /// Gate 节点额外验证审计覆盖。
+    pub fn complete_node_with_artifact(
+        &mut self,
+        node_id: &str,
+        artifact: HandoffArtifact,
+        actor: &str,
+    ) -> Result<(), String> {
+        // 检查节点存在且状态正确
+        let (_status, is_gate, _owner) = {
+            let node = self.nodes.get(node_id)
+                .ok_or_else(|| format!("节点不存在: {node_id}"))?;
+            if node.status != NodeStatus::Active && node.status != NodeStatus::Ready {
+                return Err(format!("节点 '{node_id}' 状态为 {:?}，无法完成", node.status));
+            }
+            if node.owner.as_deref() != Some(actor) && node.owner.is_some() {
+                return Err(format!("'{actor}' 不拥有节点 '{node_id}'"));
+            }
+            (node.status, node.is_gate, node.owner.clone())
+        };
+
+        // Deep 模式验证产物
+        if self.mode.requires_gates() && !is_gate {
+            if artifact.findings.trim().is_empty() {
+                return Err(format!("Deep 模式要求非空 findings"));
+            }
+            if artifact.what_i_did_not_check.is_empty() {
+                return Err("Deep 模式要求列出 'what_i_did_not_check'".into());
+            }
+            if artifact.confidence_level().is_none() {
+                return Err("Deep 模式要求声明置信度 (low/medium/high)".into());
+            }
+        }
+
+        // Gate 审计验证
+        if is_gate && self.mode.requires_gates() {
+            self.validate_gate_pass(node_id, &artifact)?;
+        }
+
+        // 更新节点
+        let node = self.nodes.get_mut(node_id).unwrap();
+        node.status = NodeStatus::Completed;
+        node.completed_at = Some(Utc::now());
+        node.result_summary = Some(artifact.findings.clone());
+        node.output = Some(artifact);
+        self.version += 1;
+        self.update_ready_states();
+        Ok(())
+    }
+
+    /// 分解节点为子 DAG（复合节点路径）
+    ///
+    /// 节点变为复合节点（join/synthesis 点），添加子节点并在 Deep 模式下
+    /// 自动插入 Gate。
+    pub fn expand_node(
+        &mut self,
+        node_id: &str,
+        actor: &str,
+        children: Vec<PlanNode>,
+    ) -> Result<Vec<String>, String> {
+        // 验证节点
+        {
+            let node = self.nodes.get(node_id)
+                .ok_or_else(|| format!("节点不存在: {node_id}"))?;
+            if node.is_gate {
+                return Err(format!("Gate 节点 '{node_id}' 不能分解"));
+            }
+            if node.expanded {
+                return Err(format!("节点 '{node_id}' 已分解"));
+            }
+            if node.status != NodeStatus::Active && node.status != NodeStatus::Ready {
+                return Err(format!("节点 '{node_id}' 状态为 {:?}，无法分解", node.status));
+            }
+            if node.owner.as_deref() != Some(actor) && node.owner.is_some() {
+                return Err(format!("'{actor}' 不拥有节点 '{node_id}'"));
+            }
+            if children.is_empty() {
+                return Err("expand_node 至少需要一个子节点".into());
+            }
+        }
+
+        // 验证子节点 ID
+        let child_ids: Vec<String> = children.iter().map(|c| c.id.clone()).collect();
+        for cid in &child_ids {
+            if self.nodes.contains_key(cid) {
+                return Err(format!("子节点 ID 冲突: {cid}"));
+            }
+        }
+
+        // 插入子节点
+        let mut synth_deps = child_ids.clone();
+        for mut child in children {
+            child.parent = Some(node_id.to_string());
+            child.origin = Some(NodeOrigin::Expand);
+            self.nodes.insert(child.id.clone(), child);
+        }
+
+        // Deep 模式：插入 Gate
+        let _gate_id = if self.mode.requires_gates() {
+            let gate_id = format!("{node_id}::gate");
+            let gate_kind = self.nodes.get(node_id)
+                .map(|n| match n.action {
+                    NodeAction::Implement | NodeAction::Fix => NodeAction::Verify,
+                    _ => NodeAction::Critique,
+                })
+                .unwrap_or(NodeAction::Critique);
+            let gate_content = match gate_kind {
+                NodeAction::Verify => format!(
+                    "验证 '{node_id}' 的工作：运行验收检查。如有失败，注入修复节点。"
+                ),
+                _ => format!(
+                    "审定 '{node_id}' 的工作：阅读每个子节点的 what_i_did_not_check，寻找未覆盖的缺口。为每个缺口注入新节点。"
+                ),
+            };
+            let gate = PlanNode {
+                id: gate_id.clone(),
+                title: format!("Gate: {node_id}"),
+                description: gate_content,
+                action: gate_kind,
+                status: NodeStatus::Pending,
+                dependencies: child_ids.clone(),
+                created_at: Utc::now(),
+                origin: Some(NodeOrigin::Gate),
+                is_gate: true,
+                parent: Some(node_id.to_string()),
+                ..Default::default()
+            };
+            self.nodes.insert(gate_id.clone(), gate);
+            synth_deps.push(gate_id.clone());
+            Some(gate_id)
+        } else {
+            None
+        };
+
+        // 翻转父节点为复合节点
+        let node = self.nodes.get_mut(node_id).unwrap();
+        node.expanded = true;
+        node.status = NodeStatus::Pending;
+        node.owner = None;
+        for dep in synth_deps {
+            if !node.dependencies.contains(&dep) {
+                node.dependencies.push(dep);
+            }
+        }
+        self.version += 1;
+
+        // 循环检测
+        if !self.cycle_nodes().is_empty() {
+            return Err("expand_node 会形成循环依赖".into());
+        }
+
+        Ok(child_ids)
+    }
+
+    /// Gate 注入新节点（对抗性增长路径）
+    ///
+    /// Gate 不分解自身，而是添加新的兄弟节点并重新排队以依赖它们。
+    pub fn inject_from_gate(
+        &mut self,
+        gate_id: &str,
+        actor: &str,
+        new_nodes: Vec<PlanNode>,
+    ) -> Result<Vec<String>, String> {
+        let parent = {
+            let gate = self.nodes.get(gate_id)
+                .ok_or_else(|| format!("节点不存在: {gate_id}"))?;
+            if !gate.is_gate {
+                return Err(format!("节点 '{gate_id}' 不是 Gate"));
+            }
+            if gate.owner.as_deref() != Some(actor) && gate.owner.is_some() {
+                return Err(format!("'{actor}' 不拥有 Gate '{gate_id}'"));
+            }
+            if gate.status != NodeStatus::Active && gate.status != NodeStatus::Ready {
+                return Err(format!("Gate '{gate_id}' 状态为 {:?}", gate.status));
+            }
+            if new_nodes.is_empty() {
+                return Err("inject_from_gate 至少需要一个新节点".into());
+            }
+            gate.parent.clone()
+        };
+
+        // 验证并插入新节点
+        let new_ids: Vec<String> = new_nodes.iter().map(|c| c.id.clone()).collect();
+        for cid in &new_ids {
+            if self.nodes.contains_key(cid) {
+                return Err(format!("节点 ID 冲突: {cid}"));
+            }
+        }
+        for mut child in new_nodes {
+            child.parent = parent.clone();
+            child.origin = Some(NodeOrigin::Gap);
+            self.nodes.insert(child.id.clone(), child);
+        }
+
+        // 重新排队 Gate
+        let gate = self.nodes.get_mut(gate_id).unwrap();
+        gate.status = NodeStatus::Pending;
+        gate.owner = None;
+        for id in &new_ids {
+            if !gate.dependencies.contains(id) {
+                gate.dependencies.push(id.clone());
+            }
+        }
+
+        // 父节点也要依赖新节点
+        if let Some(parent_id) = &parent {
+            if let Some(parent_node) = self.nodes.get_mut(parent_id) {
+                for id in &new_ids {
+                    if !parent_node.dependencies.contains(id) {
+                        parent_node.dependencies.push(id.clone());
+                    }
+                }
+            }
+        }
+
+        self.version += 1;
+        Ok(new_ids)
+    }
+
+    /// 验证 Deep 模式 Gate 的审计通过
+    fn validate_gate_pass(&self, gate_id: &str, artifact: &HandoffArtifact) -> Result<(), String> {
+        let gate = self.nodes.get(gate_id).unwrap();
+        let scope: Vec<&PlanNode> = gate.dependencies.iter()
+            .filter_map(|id| self.nodes.get(id))
+            .filter(|n| !n.is_gate)
+            .collect();
+        if scope.is_empty() {
+            return Ok(());
+        }
+
+        // 检查：所有审计范围内的节点必须已完成
+        let pending: Vec<&str> = scope.iter()
+            .filter(|n| !n.is_done())
+            .map(|n| n.id.as_str())
+            .collect();
+        if !pending.is_empty() {
+            return Err(format!("Gate 审计范围有未完成节点: {}", pending.join(", ")));
+        }
+
+        // 检查节点 ID 是否在产物中被提及
+        let mentions = |id: &str| -> bool {
+            artifact.findings.contains(id)
+                || artifact.open_questions.iter().any(|q| q.contains(id))
+        };
+
+        // 低置信度债务检查
+        let low_confidence: Vec<String> = scope.iter()
+            .filter(|n| n.output.as_ref()
+                .and_then(|a| a.confidence_level())
+                == Some(ConfidenceLevel::Low))
+            .filter(|n| !mentions(&n.id))
+            .map(|n| n.id.clone())
+            .collect();
+        if !low_confidence.is_empty() {
+            return Err(format!(
+                "Gate 不能通过：节点 [{}] 以 LOW 置信度完成但未被产物提及。请注入跟进节点或说明原因。",
+                low_confidence.join(", ")
+            ));
+        }
+
+        // 小范围审计：所有节点必须被提及
+        const ENUM_CAP: usize = 20;
+        if scope.len() <= ENUM_CAP {
+            let uncovered: Vec<String> = scope.iter()
+                .filter(|n| !mentions(&n.id))
+                .map(|n| n.id.clone())
+                .collect();
+            if !uncovered.is_empty() {
+                return Err(format!(
+                    "Gate 必须提及审计范围内的每个节点: {}", uncovered.join(", ")
+                ));
+            }
+        } else {
+            // 大范围审计：非 HIGH 置信度节点必须被提及
+            let uncovered: Vec<String> = scope.iter()
+                .filter(|n| n.output.as_ref()
+                    .and_then(|a| a.confidence_level())
+                    != Some(ConfidenceLevel::High))
+                .filter(|n| !mentions(&n.id))
+                .map(|n| n.id.clone())
+                .collect();
+            if !uncovered.is_empty() {
+                return Err(format!(
+                    "Gate 必须提及非 HIGH 置信度的节点: {}", uncovered.join(", ")
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// 获取低置信度已完成节点 ID 列表
+    pub fn low_confidence_done_ids(&self) -> Vec<String> {
+        self.nodes.values()
+            .filter(|n| n.is_done() && !n.is_gate)
+            .filter(|n| n.output.as_ref()
+                .and_then(|a| a.confidence_level())
+                == Some(ConfidenceLevel::Low))
+            .map(|n| n.id.clone())
+            .collect()
+    }
+
+    /// 是否所有节点都到达终态
+    pub fn all_terminal(&self) -> bool {
+        self.nodes.values().all(|n| n.is_terminal())
+    }
+
+    /// 使用 Kahn 算法检测循环依赖
+    pub fn cycle_nodes(&self) -> Vec<String> {
+        let known: HashSet<&str> = self.nodes.keys().map(String::as_str).collect();
+        let mut indegree: HashMap<&str, usize> = HashMap::new();
+        for id in self.nodes.keys() {
+            indegree.entry(id.as_str()).or_insert(0);
+        }
+        for node in self.nodes.values() {
+            let unique_deps: HashSet<&str> = node.dependencies.iter()
+                .map(String::as_str)
+                .filter(|dep| known.contains(dep))
+                .collect();
+            *indegree.entry(node.id.as_str()).or_insert(0) += unique_deps.len();
+        }
+        let mut queue: Vec<&str> = indegree.iter()
+            .filter_map(|(id, deg)| (*deg == 0).then_some(*id))
+            .collect();
+        queue.sort_unstable();
+        let mut visited = HashSet::new();
+        while let Some(id) = queue.pop() {
+            if !visited.insert(id) { continue; }
+            for node in self.nodes.values() {
+                if node.dependencies.iter().any(|dep| dep == id) {
+                    if let Some(deg) = indegree.get_mut(node.id.as_str()) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 { queue.push(node.id.as_str()); }
+                    }
+                }
+            }
+        }
+        let mut leftover: Vec<String> = self.nodes.keys()
+            .filter(|id| !visited.contains(id.as_str()))
+            .cloned()
+            .collect();
+        leftover.sort();
+        leftover
+    }
+
+    /// 确保 Deep 模式根 Gate 存在
+    pub fn ensure_root_gate(&mut self) {
+        if !self.mode.requires_gates() { return; }
+        let root_ids: Vec<String> = self.nodes.values()
+            .filter(|n| n.parent.is_none() && !n.is_gate)
+            .map(|n| n.id.clone())
+            .collect();
+        if root_ids.is_empty() { return; }
+
+        let existing = self.nodes.values()
+            .find(|n| n.is_gate && n.parent.is_none())
+            .map(|n| n.id.clone());
+
+        if let Some(gate_id) = existing {
+            let gate = self.nodes.get_mut(&gate_id).unwrap();
+            for id in root_ids {
+                if !gate.dependencies.contains(&id) {
+                    gate.dependencies.push(id);
+                }
+            }
+            if gate.is_terminal() {
+                gate.status = NodeStatus::Pending;
+                gate.owner = None;
+            }
+        } else {
+            let all_code = self.nodes.values()
+                .filter(|n| n.parent.is_none() && !n.is_gate)
+                .all(|n| matches!(n.action, NodeAction::Implement | NodeAction::Fix));
+            let gate_kind = if all_code { NodeAction::Verify } else { NodeAction::Critique };
+            let gate_id = "plan::root_gate".to_string();
+            let content = match gate_kind {
+                NodeAction::Verify => "最终计划验证：运行整个计划的验收检查。如有失败，注入修复节点。".into(),
+                _ => "最终计划审定：审计整个计划。读取每个已完成节点的产物，寻找未覆盖的方面。为每个缺口注入新节点。".into(),
+            };
+            let gate = PlanNode {
+                id: gate_id,
+                title: "Root Gate".into(),
+                description: content,
+                action: gate_kind,
+                status: NodeStatus::Pending,
+                dependencies: root_ids,
+                origin: Some(NodeOrigin::Gate),
+                is_gate: true,
+                ..Default::default()
+            };
+            self.nodes.insert(gate.id.clone(), gate);
+        }
+    }
+
     /// 阻塞依赖给定节点的所有 Pending 节点（递归处理传递依赖）
     ///
     /// R8-BUG-011 修复：原实现仅阻塞**直接**依赖失败节点的 Pending 节点，不递归
@@ -413,9 +1048,21 @@ impl PlanGraph {
                 NodeStatus::Blocked => summary.blocked += 1,
                 NodeStatus::Skipped => summary.skipped += 1,
             }
+            if node.is_gate {
+                summary.gates += 1;
+            }
+            if node.is_done() && !node.is_gate
+                && node.output.as_ref().and_then(|a| a.confidence_level()) == Some(ConfidenceLevel::Low)
+            {
+                summary.low_confidence += 1;
+            }
         }
         summary.total = self.nodes.len();
         summary.version = self.version;
+        summary.mode = match self.mode {
+            DAGMode::Deep => "deep".into(),
+            DAGMode::Light => "light".into(),
+        };
         summary
     }
 
@@ -460,7 +1107,7 @@ impl PlanGraph {
     }
 }
 
-/// 计划图摘要统计（借鉴 jcode `PlanGraphSummary`）
+/// 计划图摘要统计（增强版）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanGraphSummary {
     pub total: usize,
@@ -472,6 +1119,15 @@ pub struct PlanGraphSummary {
     pub blocked: usize,
     pub skipped: usize,
     pub version: u64,
+    /// 【新增】引擎模式
+    #[serde(default)]
+    pub mode: String,
+    /// 【新增】Gate 节点数
+    #[serde(default)]
+    pub gates: usize,
+    /// 【新增】低置信度节点数
+    #[serde(default)]
+    pub low_confidence: usize,
 }
 
 // -------------------- 全局注册表 --------------------
@@ -485,12 +1141,21 @@ fn registry() -> &'static Mutex<HashMap<String, PlanGraph>> {
 
 /// 创建新计划
 pub fn create_plan(plan_id: &str) -> bool {
+    create_plan_with_mode(plan_id, DAGMode::Light)
+}
+
+/// 创建新计划（指定模式）
+pub fn create_plan_with_mode(plan_id: &str, mode: DAGMode) -> bool {
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if reg.contains_key(plan_id) {
         return false;
     }
-    reg.insert(plan_id.to_string(), PlanGraph::new());
-    info!("创建计划: {}", plan_id);
+    let mut graph = PlanGraph::with_mode(mode);
+    if mode.requires_gates() {
+        graph.ensure_root_gate();
+    }
+    reg.insert(plan_id.to_string(), graph);
+    info!("创建计划: {} (mode={:?})", plan_id, mode);
     true
 }
 
@@ -504,7 +1169,11 @@ pub fn get_plan(plan_id: &str) -> Option<PlanGraph> {
 pub fn add_node(plan_id: &str, node: PlanNode) -> bool {
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(graph) = reg.get_mut(plan_id) {
-        graph.add_node(node)
+        let result = graph.add_node(node);
+        if graph.mode.requires_gates() {
+            graph.ensure_root_gate();
+        }
+        result
     } else {
         false
     }
@@ -535,6 +1204,51 @@ pub fn mark_completed(plan_id: &str, node_id: &str, summary: Option<String>) -> 
         graph.mark_completed(node_id, summary)
     } else {
         false
+    }
+}
+
+/// 使用类型化产物完成节点（增强版）
+pub fn complete_node_with_artifact(
+    plan_id: &str,
+    node_id: &str,
+    artifact: HandoffArtifact,
+    actor: &str,
+) -> Result<(), String> {
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(graph) = reg.get_mut(plan_id) {
+        graph.complete_node_with_artifact(node_id, artifact, actor)
+    } else {
+        Err(format!("计划不存在: {plan_id}"))
+    }
+}
+
+/// 分解节点为子 DAG
+pub fn expand_plan_node(
+    plan_id: &str,
+    node_id: &str,
+    actor: &str,
+    children: Vec<PlanNode>,
+) -> Result<Vec<String>, String> {
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(graph) = reg.get_mut(plan_id) {
+        graph.expand_node(node_id, actor, children)
+    } else {
+        Err(format!("计划不存在: {plan_id}"))
+    }
+}
+
+/// Gate 注入新节点
+pub fn inject_from_gate(
+    plan_id: &str,
+    gate_id: &str,
+    actor: &str,
+    new_nodes: Vec<PlanNode>,
+) -> Result<Vec<String>, String> {
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(graph) = reg.get_mut(plan_id) {
+        graph.inject_from_gate(gate_id, actor, new_nodes)
+    } else {
+        Err(format!("计划不存在: {plan_id}"))
     }
 }
 

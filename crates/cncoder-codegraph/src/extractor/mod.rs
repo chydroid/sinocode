@@ -22,6 +22,8 @@ pub mod rust_extractor;
 pub mod typescript_extractor;
 pub mod python_extractor;
 pub mod go_extractor;
+pub mod java_extractor;
+pub mod c_extractor;
 
 pub use trait_def::{LanguageExtractor, ImportInfo, VariableInfo};
 pub use engine::{TreeSitterExtractor, ExtractionEngine};
@@ -29,6 +31,8 @@ pub use rust_extractor::RustExtractor;
 pub use typescript_extractor::TypeScriptExtractor;
 pub use python_extractor::PythonExtractor;
 pub use go_extractor::GoExtractor;
+pub use java_extractor::JavaExtractor;
+pub use c_extractor::CExtractor;
 
 use crate::types::Language;
 
@@ -44,6 +48,9 @@ pub fn get_extractor(language: Language) -> Option<Box<dyn LanguageExtractor>> {
         }
         Language::Python => Some(Box::new(PythonExtractor::new())),
         Language::Go => Some(Box::new(GoExtractor::new())),
+        Language::Java => Some(Box::new(JavaExtractor::new())),
+        Language::C => Some(Box::new(CExtractor::new_c())),
+        Language::Cpp => Some(Box::new(CExtractor::new())),
         _ => None,
     }
 }
@@ -57,11 +64,11 @@ pub fn detect_language(file_path: &str) -> Language {
         "tsx" => Language::Tsx,
         "js" | "mjs" | "cjs" => Language::JavaScript,
         "jsx" => Language::Jsx,
-        "py" => Language::Python,
+        "py" | "pyi" | "pyx" => Language::Python,
         "go" => Language::Go,
-        "java" => Language::Java,
+        "java" | "kt" | "kts" => Language::Java,
         "c" | "h" => Language::C,
-        "cpp" | "cc" | "cxx" | "hpp" | "hh" => Language::Cpp,
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "c++" => Language::Cpp,
         _ => Language::Unknown,
     }
 }

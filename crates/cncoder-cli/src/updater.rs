@@ -5,6 +5,8 @@
 // 支持自动下载、SHA256 校验、平台适配安装。
 // =============================================================================
 
+#![allow(dead_code)]
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;

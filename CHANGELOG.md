@@ -4,6 +4,56 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.114] - 2026-07-28
+
+### P1 深度索引与结构化输出增强（共 3 项新功能）
+
+#### P1-1: Java 语言提取器 [java_extractor.rs]
+- 新增 `JavaExtractor`，完整实现 Java 代码的语义提取
+- 支持 class_declaration、interface_declaration、enum_declaration 类型提取
+- 支持 method_declaration、constructor_declaration 方法提取
+- 支持 field_declaration 字段提取，含 final 常量识别
+- 支持 import_declaration 导入语句提取
+- 支持 public/private/protected 可见性解析
+- 支持注解检测（@Override、@Deprecated 等）
+- 支持 enum_constant 枚举成员提取
+
+#### P1-1: C/C++ 语言提取器 [c_extractor.rs]
+- 新增 `CExtractor`，支持 C 和 C++ 两种模式
+- 支持 function_definition 函数定义提取
+- 支持 class_specifier（C++）、struct_specifier 类型提取
+- 支持 enum_specifier 枚举和 enumerator 枚举成员提取
+- 支持 field_declaration 字段提取
+- 支持 preproc_include 预处理包含指令提取
+- 支持 access_specifier（public/private/protected）可见性解析
+- 支持 storage_class_specifier（static）检测
+- 支持 type_definition、using_declaration、alias_declaration 类型别名提取
+
+#### P1-1: 后台索引引擎 [background_indexer.rs]
+- 新增 `BackgroundIndexer`，支持异步后台代码索引
+- 支持索引进度追踪（文件数、节点数、边数、预估剩余时间）
+- 支持增量索引（文件哈希检测，避免重复索引）
+- 支持可取消的索引任务
+- 支持进度通知通道（mpsc 实时推送）
+- 支持多种源代码文件类型识别（30+ 种文件扩展名）
+- 支持目录忽略规则（node_modules、target、.git 等）
+- 支持 glob 模式忽略（*.min.js、*.generated.* 等）
+
+#### P1-2: 结构化输出增强 [structured_output.rs]
+- 新增 `StructuredOutputParser`，支持 LLM 结构化输出解析
+- 支持 JSON 模式：强制模型输出合法 JSON，自动提取 markdown 代码块
+- 支持 JSON Schema 模式：输出符合指定 Schema，含 required 字段和类型检查
+- 支持结构化文本模式：模板占位符提取
+- 支持工具调用模式：解析 JSON 和 XML 格式的工具调用
+- 支持自动格式修复：尾部逗号、单引号、未加引号键名、JavaScript 注释
+- 支持 `build_response_format` 生成 API 请求参数
+- 支持 `build_format_instruction` 生成系统提示词格式约束
+
+### 改进
+- CodeGraph 支持语言从 6 种扩展到 8 种（新增 Java、C/C++）
+- 语言检测新增 pyi、pyx、hxx、c++ 等扩展名
+- 测试数量从 2668 增加到 2710（+42 个新测试）
+
 ## [0.1.113] - 2026-07-28
 
 ### P0-P3 全面对标 jcode 改进（共 14 项新功能）

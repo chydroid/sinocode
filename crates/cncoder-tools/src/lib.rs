@@ -6,7 +6,9 @@
 //! 3. 内置核心工具集
 //! 4. MCP 客户端（Phase 1+）
 
+pub mod api_doc;
 pub mod batch;
+pub mod dep_analyzer;
 pub mod error;
 pub mod executor;
 pub mod fuzzy;
@@ -19,9 +21,13 @@ pub mod partition;
 pub mod patch;
 pub mod pdf;
 pub mod process_tree;
+pub mod proj_struct;
 pub mod registry;
 pub mod repo_map;
+pub mod code_metrics;
 pub mod codegraph_tools;
+pub mod snippet_manager;
+pub mod test_gen;
 pub mod tool_search;
 pub mod types;
 pub mod uri_resolver;
@@ -43,6 +49,10 @@ pub use types::*;
 pub use patch::{PatchOperation, PatchResult, apply_patch_operation, parse_unified_diff, execute_apply_patch};
 pub use repo_map::{RepoMap, RepoMapStats, Symbol, SymbolKind, FileSymbols, Language, detect_language};
 pub use worktree::{Worktree, WorktreeManager};
+pub use snippet_manager::{
+    CodeSnippet, SnippetCollection, SnippetManager, SnippetManagerConfig, SnippetSearchQuery,
+    SortOrder,
+};
 
 // =============================================================================
 // 原子文件写入

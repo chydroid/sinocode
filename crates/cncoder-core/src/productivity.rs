@@ -106,6 +106,7 @@ struct SessionProductivity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
 enum SessionStatus {
     #[default]
     Active,
@@ -1155,7 +1156,7 @@ mod tests {
 
         {
             let mut tracker = ProductivityTracker::new(data_dir.clone());
-            let today = ProductivityTracker::today();
+            let _today = ProductivityTracker::today();
             tracker.start_session("test-session-1");
             tracker.record_message("test-session-1", 100, 50);
             tracker.record_tool_call("test-session-1", "read_file");

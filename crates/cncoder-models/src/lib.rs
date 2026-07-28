@@ -24,6 +24,7 @@ pub mod provider_activity;
 pub mod provider_health;
 pub mod reasoning_effort;
 pub mod router;
+pub mod structured_output;
 pub mod types;
 
 // 重新导出核心类型
@@ -46,6 +47,13 @@ pub use embedding::{
     batch_cosine_similarity, cosine_similarity, create_best_embedder, current_backend, embed,
     embed_batch, embed_cache_stats, find_similar, is_model_available, set_global_embedder,
     Embedder, EmbeddingEntry, EmbeddingIndex, EmbeddingVec, LocalEmbedder, EMBEDDING_DIM,
+};
+
+// 重新导出结构化输出相关类型
+pub use structured_output::{
+    build_format_instruction, build_response_format, extract_json_from_text,
+    JsonSchemaDefinition, StructuredOutputConfig, StructuredOutputMode, StructuredOutputParser,
+    ValidationResult,
 };
 
 // ONNX Embedder（仅在启用 onnx-embedding feature 时可用）

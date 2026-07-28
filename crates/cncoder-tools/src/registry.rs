@@ -1895,6 +1895,28 @@ impl ToolRegistry {
             })),
         )?;
 
+        // ── 依赖分析工具 ──
+        self.register(
+            Tool::new(
+                "analyze_dependencies",
+                "分析项目依赖文件，解析依赖版本、检测过时依赖和安全漏洞，生成依赖报告。支持 Rust(Cargo.toml)、Node.js(package.json)、Python(requirements.txt)、Go(go.mod) 四种项目的依赖文件解析。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读分析，可并发
+            .with_timeout(60)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string", "description": "项目根目录路径（默认为当前工作目录）"},
+                    "check_updates": {"type": "boolean", "description": "是否检查依赖更新，默认 true", "default": true},
+                    "check_security": {"type": "boolean", "description": "是否检查安全漏洞，默认 true", "default": true},
+                    "ignore_dev_deps": {"type": "boolean", "description": "是否忽略开发依赖，默认 false", "default": false},
+                    "generate_markdown": {"type": "boolean", "description": "是否生成 Markdown 报告，默认 true", "default": true}
+                }
+            })),
+        )?;
+
         // ── 网络工具：通用 HTTP 请求 ──
         self.register(
             Tool::new(
@@ -2007,8 +2029,242 @@ impl ToolRegistry {
             })),
         )?;
 
+        // ── 代码健康检查工具 ──
+        self.register(
+            Tool::new(
+                "check_code_health",
+                "分析项目代码健康度，生成代码指标与健康检查报告。统计代码行数（代码行/注释行/空行）、圈复杂度、认知复杂度、嵌套深度、TODO/FIXME 跟踪，并输出 0-100 分健康评分和 Markdown 报告。支持 Rust、Python、JavaScript/TypeScript、Go 语言。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读分析，可并发
+            .with_timeout(120)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string", "description": "项目根目录路径（默认为当前工作目录）"},
+                    "check_complexity": {"type": "boolean", "description": "是否检查代码复杂度，默认 true", "default": true},
+                    "track_todos": {"type": "boolean", "description": "是否跟踪 TODO/FIXME 标记，默认 true", "default": true},
+                    "max_function_length_threshold": {"type": "integer", "description": "最大函数长度阈值（行数），默认 50", "default": 50},
+                    "max_complexity_threshold": {"type": "integer", "description": "最大圈复杂度阈值，默认 15", "default": 15},
+                    "max_nesting_threshold": {"type": "integer", "description": "最大嵌套深度阈值，默认 4", "default": 4},
+                    "generate_markdown": {"type": "boolean", "description": "是否生成 Markdown 报告，默认 true", "default": true},
+                    "file_extensions": {"type": "array", "items": {"type": "string"}, "description": "文件扩展名过滤（空表示自动检测所有支持语言）"},
+                    "exclude_dirs": {"type": "array", "items": {"type": "string"}, "description": "要排除的目录，默认排除 node_modules/target/.git/__pycache__/dist/build/vendor"},
+                    "recursive": {"type": "boolean", "description": "是否递归扫描子目录，默认 true", "default": true}
+                }
+            })),
+        )?;
+
+        // ── 项目结构分析工具 ──
+        self.register(
+            Tool::new(
+                "analyze_project_structure",
+                "分析项目文件结构，生成目录树，统计文件类型分布，检测大型文件和空目录，提供项目组织改进建议。支持深度限制、隐藏文件过滤、忽略模式配置，输出 Markdown 格式分析报告。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读分析，可并发
+            .with_timeout(120)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string", "description": "项目根目录路径（默认为当前工作目录）"},
+                    "max_depth": {"type": "integer", "description": "最大遍历深度，0 表示不限制，默认 10"},
+                    "show_hidden": {"type": "boolean", "description": "是否显示隐藏文件（以 . 开头），默认 false", "default": false},
+                    "ignore_patterns": {"type": "array", "items": {"type": "string"}, "description": "额外忽略模式列表（默认已忽略 node_modules/target/.git 等）"},
+                    "large_file_threshold": {"type": "integer", "description": "大型文件阈值（字节），默认 1MB（1048576）", "default": 1048576},
+                    "generate_markdown": {"type": "boolean", "description": "是否生成 Markdown 报告，默认 true", "default": true},
+                    "generate_tree_text": {"type": "boolean", "description": "是否生成 ASCII 目录树，默认 true", "default": true}
+                }
+            })),
+        )?;
+
         // ── CodeGraph 工具 ──
         crate::codegraph_tools::register_codegraph_tools(self)?;
+
+        // ── 测试生成工具 ──
+        self.register(
+            Tool::new(
+                "test_gen",
+                "自动生成测试代码。分析源文件中的函数/方法签名，生成对应语言的单元测试骨架。支持 Rust、Python、JavaScript/TypeScript、Go、Java 等语言。支持增量模式（只生成缺失的测试）。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读分析，可并发
+            .with_timeout(30)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "要生成测试的源文件路径"},
+                    "language": {"type": "string", "description": "语言（auto=自动检测，rust/python/javascript/typescript/go/java）", "default": "auto"},
+                    "framework": {"type": "string", "description": "测试框架（auto=自动选择）", "default": "auto"},
+                    "include_edge_cases": {"type": "boolean", "description": "是否包含边界条件测试", "default": true},
+                    "incremental": {"type": "boolean", "description": "是否增量模式（只生成缺失的测试）", "default": false},
+                    "output_file": {"type": "string", "description": "输出文件路径（默认自动生成）"}
+                },
+                "required": ["file_path"]
+            })),
+        )?;
+
+        // ── API 文档生成工具 ──
+        self.register(
+            Tool::new(
+                "generate_api_doc",
+                "从代码中提取函数、结构体、接口等定义，生成 Markdown 格式的 API 文档。支持 Rust、Python、JavaScript/TypeScript、Go 等语言。可自动检测语言，支持递归扫描目录。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读分析，可并发
+            .with_timeout(60)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "要生成文档的文件或目录路径"},
+                    "language": {"type": "string", "description": "语言（auto=自动检测，rust/python/javascript/typescript/go）", "default": "auto"},
+                    "include_private": {"type": "boolean", "description": "是否包含私有 API", "default": false},
+                    "recursive": {"type": "boolean", "description": "是否递归扫描子目录", "default": true},
+                    "generate_toc": {"type": "boolean", "description": "是否生成目录", "default": true},
+                    "include_docstrings": {"type": "boolean", "description": "是否包含文档注释", "default": true}
+                },
+                "required": ["path"]
+            })),
+        )?;
+
+        // ── Git 扩展工具 ──
+        self.register(
+            Tool::new(
+                "git_pull",
+                "从远程仓库拉取并合并更改（git pull）。支持指定远程和分支，支持 rebase 模式。",
+                ToolCategory::Git,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_timeout(120)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "remote": {"type": "string", "description": "远程仓库名称，默认 origin", "default": "origin"},
+                    "branch": {"type": "string", "description": "分支名称，默认当前分支"},
+                    "rebase": {"type": "boolean", "description": "是否使用 rebase 模式（--rebase），默认 false", "default": false}
+                }
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "git_fetch",
+                "从远程仓库获取更新（git fetch）。不合并，只下载远程对象和引用。",
+                ToolCategory::Git,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_timeout(120)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "remote": {"type": "string", "description": "远程仓库名称，默认 origin", "default": "origin"},
+                    "prune": {"type": "boolean", "description": "是否清理已删除的远程分支（--prune），默认 false", "default": false}
+                }
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "git_remote",
+                "管理 Git 远程仓库。支持列出、添加、删除、重命名远程仓库。",
+                ToolCategory::Git,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_timeout(30)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "add", "remove", "rename", "get_url", "set_url"], "description": "操作类型"},
+                    "name": {"type": "string", "description": "远程仓库名称（add/remove/rename 时必需）"},
+                    "url": {"type": "string", "description": "远程仓库 URL（add/set_url 时必需）"},
+                    "new_name": {"type": "string", "description": "新名称（rename 时必需）"}
+                },
+                "required": ["action"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "git_tag",
+                "管理 Git 标签。支持列出、创建、删除标签，支持轻量标签和附注标签。",
+                ToolCategory::Git,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_timeout(30)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "create", "delete", "push"], "description": "操作类型"},
+                    "name": {"type": "string", "description": "标签名称（create/delete 时必需）"},
+                    "message": {"type": "string", "description": "附注标签消息（create 时，为空则创建轻量标签）"},
+                    "commit": {"type": "string", "description": "指定提交（create 时，默认 HEAD）"}
+                },
+                "required": ["action"]
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "git_reset",
+                "重置当前 HEAD 到指定状态。支持 soft/mixed/hard 三种模式。hard 模式会丢弃工作区更改，请谨慎使用！",
+                ToolCategory::Git,
+                RiskLevel::Dangerous,
+            )
+            .with_parallelizable(false)
+            .with_timeout(30)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "commit": {"type": "string", "description": "目标提交（哈希、分支名或 HEAD~N），默认 HEAD", "default": "HEAD"},
+                    "mode": {"type": "string", "enum": ["soft", "mixed", "hard"], "description": "重置模式：soft=保留暂存区和工作区，mixed=保留工作区，hard=丢弃所有更改", "default": "mixed"},
+                    "file": {"type": "string", "description": "指定文件路径（仅取消暂存，不改变提交）"}
+                },
+                "required": []
+            })),
+        )?;
+
+        // ── 代码片段管理工具 ──
+        self.register(
+            Tool::new(
+                "manage_snippets",
+                "管理代码片段。支持添加、列出、搜索、删除代码片段，按标签分类，全文搜索。可从源文件自动提取函数/类作为片段，支持导入导出 JSON 文件。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读操作可并发
+            .with_timeout(30)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "list", "search", "delete", "extract", "import", "export", "popular", "prompt", "tags", "languages"],
+                        "description": "操作类型：add=添加片段, list=列出片段, search=搜索片段, delete=删除片段, extract=从文件提取片段, import=从JSON导入, export=导出到JSON, popular=获取最常用片段, prompt=生成AI上下文提示词, tags=列出所有标签, languages=列出所有语言"
+                    },
+                    "id": {"type": "string", "description": "片段 ID（delete 操作时必需）"},
+                    "title": {"type": "string", "description": "片段标题（add 操作时必需）"},
+                    "description": {"type": "string", "description": "片段描述（add 操作时可选）"},
+                    "code": {"type": "string", "description": "代码内容（add 操作时必需）"},
+                    "language": {"type": "string", "description": "编程语言（add/list/search 操作时可选）"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "标签列表（add/list/search 操作时可选）"},
+                    "source_file": {"type": "string", "description": "来源文件路径（add 操作时可选）"},
+                    "keyword": {"type": "string", "description": "搜索关键词（search 操作时可选）"},
+                    "sort_order": {"type": "string", "enum": ["title", "created_at", "updated_at", "usage_count", "language"], "description": "排序方式（search/list 操作时可选）", "default": "updated_at"},
+                    "limit": {"type": "integer", "description": "返回结果数量上限（search/list/popular 操作时可选）"},
+                    "path": {"type": "string", "description": "文件路径（extract/import/export 操作时必需）"},
+                    "context": {"type": "string", "description": "AI 上下文描述（prompt 操作时可选）"}
+                },
+                "required": ["action"]
+            })),
+        )?;
 
         tracing::info!("已注册 {} 个内置工具", self.count());
         Ok(())

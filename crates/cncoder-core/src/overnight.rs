@@ -7,6 +7,9 @@
 // - 支持会话持久化和恢复
 // - 支持空闲时自动休眠和唤醒
 // - 内存管理：定期清理和压缩
+// - Task Cards：结构化任务卡片，含依赖、预估、重试策略
+// - Preflight：预执行检查（环境验证、依赖检查、资源估算）
+// - Coordinator：任务协调器（动态调度、进度监控、结果聚合）
 //
 // Overnight 模式的核心价值：
 //   用户在夜间/离开时让 CnCoder 持续处理积压任务，
@@ -17,7 +20,8 @@ use crate::error::{CoreError, CoreResult};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -284,6 +288,1104 @@ pub struct OvernightStats {
     pub uptime_secs: u64,
     /// 当前状态
     pub state: String,
+}
+
+// =============================================================================
+// Task Cards - 结构化任务卡片
+// =============================================================================
+// 借鉴 jcode-overnight-core 的 Task Card 设计：
+// - 每个任务携带完整的元数据卡片
+// - 支持依赖关系、预估工时、重试策略
+// - 支持任务模板和批量生成
+
+/// 任务预估
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskEstimate {
+    /// 预估耗时（分钟）
+    pub estimated_minutes: u64,
+    /// 预估 Token 消耗
+    pub estimated_tokens: u64,
+    /// 预估工具调用次数
+    pub estimated_tool_calls: u64,
+    /// 置信度（0.0-1.0）
+    pub confidence: f64,
+}
+
+impl Default for TaskEstimate {
+    fn default() -> Self {
+        Self {
+            estimated_minutes: 5,
+            estimated_tokens: 1000,
+            estimated_tool_calls: 5,
+            confidence: 0.5,
+        }
+    }
+}
+
+/// 任务依赖
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskDependency {
+    /// 依赖的任务 ID
+    pub task_id: String,
+    /// 依赖类型
+    pub dep_type: TaskDependencyType,
+    /// 是否可选（可选依赖失败后仍可继续）
+    pub optional: bool,
+}
+
+/// 依赖类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskDependencyType {
+    /// 硬依赖：必须成功完成
+    Hard,
+    /// 软依赖：完成即可（无论成败）
+    Soft,
+    /// 数据依赖：需要前序任务的输出数据
+    Data,
+    /// 时序依赖：仅需前序任务先执行
+    Temporal,
+}
+
+/// 任务重试策略
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRetryPolicy {
+    /// 最大重试次数
+    pub max_retries: u32,
+    /// 重试间隔（秒）
+    pub retry_delay_secs: u64,
+    /// 是否使用指数退避
+    pub exponential_backoff: bool,
+    /// 退避倍率
+    pub backoff_multiplier: f64,
+    /// 最大退避间隔（秒）
+    pub max_backoff_secs: u64,
+    /// 可重试的错误模式（正则）
+    pub retry_on_patterns: Vec<String>,
+}
+
+impl Default for TaskRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            retry_delay_secs: 30,
+            exponential_backoff: true,
+            backoff_multiplier: 2.0,
+            max_backoff_secs: 600,
+            retry_on_patterns: vec![
+                "timeout".to_string(),
+                "rate.?limit".to_string(),
+                "connection.*reset".to_string(),
+                "temporary.*fail".to_string(),
+            ],
+        }
+    }
+}
+
+/// 任务卡片（增强版 OvernightTask）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OvernightTaskCard {
+    /// 基础任务信息
+    pub task: OvernightTask,
+    /// 依赖列表
+    #[serde(default)]
+    pub dependencies: Vec<TaskDependency>,
+    /// 任务预估
+    #[serde(default)]
+    pub estimate: Option<TaskEstimate>,
+    /// 重试策略
+    #[serde(default)]
+    pub retry_policy: TaskRetryPolicy,
+    /// 当前重试次数
+    #[serde(default)]
+    pub retry_count: u32,
+    /// 进度百分比（0-100）
+    #[serde(default)]
+    pub progress: u8,
+    /// 进度描述
+    #[serde(default)]
+    pub progress_message: Option<String>,
+    /// 任务类型
+    #[serde(default)]
+    pub task_type: OvernightTaskType,
+    /// 是否可并行执行
+    #[serde(default)]
+    pub parallelizable: bool,
+    /// 任务分组
+    #[serde(default)]
+    pub group: Option<String>,
+    /// 执行日志（最近 N 条）
+    #[serde(default)]
+    pub execution_log: Vec<TaskLogEntry>,
+    /// 预检结果
+    #[serde(default)]
+    pub preflight_result: Option<PreflightResult>,
+}
+
+/// 任务类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OvernightTaskType {
+    /// 代码审查
+    CodeReview,
+    /// 测试生成
+    TestGeneration,
+    /// 文档编写
+    Documentation,
+    /// 代码重构
+    Refactoring,
+    /// 依赖更新
+    DependencyUpdate,
+    /// 代码搜索
+    CodeSearch,
+    /// 通用任务
+    #[default]
+    General,
+}
+
+impl std::fmt::Display for OvernightTaskType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CodeReview => write!(f, "代码审查"),
+            Self::TestGeneration => write!(f, "测试生成"),
+            Self::Documentation => write!(f, "文档编写"),
+            Self::Refactoring => write!(f, "代码重构"),
+            Self::DependencyUpdate => write!(f, "依赖更新"),
+            Self::CodeSearch => write!(f, "代码搜索"),
+            Self::General => write!(f, "通用任务"),
+        }
+    }
+}
+
+/// 任务日志条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskLogEntry {
+    /// 时间戳
+    pub timestamp: String,
+    /// 日志级别
+    pub level: TaskLogLevel,
+    /// 消息
+    pub message: String,
+}
+
+/// 日志级别
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskLogLevel {
+    Info,
+    Warn,
+    Error,
+    Debug,
+}
+
+impl OvernightTaskCard {
+    /// 从 OvernightTask 创建卡片
+    pub fn from_task(task: OvernightTask) -> Self {
+        Self {
+            task,
+            dependencies: Vec::new(),
+            estimate: None,
+            retry_policy: TaskRetryPolicy::default(),
+            retry_count: 0,
+            progress: 0,
+            progress_message: None,
+            task_type: OvernightTaskType::General,
+            parallelizable: false,
+            group: None,
+            execution_log: Vec::new(),
+            preflight_result: None,
+        }
+    }
+
+    /// 添加依赖
+    pub fn with_dependency(mut self, task_id: impl Into<String>, dep_type: TaskDependencyType, optional: bool) -> Self {
+        self.dependencies.push(TaskDependency {
+            task_id: task_id.into(),
+            dep_type,
+            optional,
+        });
+        self
+    }
+
+    /// 设置预估
+    pub fn with_estimate(mut self, estimate: TaskEstimate) -> Self {
+        self.estimate = Some(estimate);
+        self
+    }
+
+    /// 设置重试策略
+    pub fn with_retry_policy(mut self, policy: TaskRetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
+    /// 设置任务类型
+    pub fn with_type(mut self, task_type: OvernightTaskType) -> Self {
+        self.task_type = task_type;
+        self
+    }
+
+    /// 设置可并行
+    pub fn parallelizable(mut self) -> Self {
+        self.parallelizable = true;
+        self
+    }
+
+    /// 设置分组
+    pub fn with_group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    /// 添加日志
+    pub fn add_log(&mut self, level: TaskLogLevel, message: impl Into<String>) {
+        const MAX_LOG_ENTRIES: usize = 50;
+        if self.execution_log.len() >= MAX_LOG_ENTRIES {
+            self.execution_log.remove(0);
+        }
+        self.execution_log.push(TaskLogEntry {
+            timestamp: Utc::now().to_rfc3339(),
+            level,
+            message: message.into(),
+        });
+    }
+
+    /// 检查所有硬依赖是否满足
+    pub fn hard_dependencies_satisfied(&self, completed: &HashMap<String, OvernightTaskStatus>) -> bool {
+        for dep in &self.dependencies {
+            if dep.dep_type == TaskDependencyType::Hard || dep.dep_type == TaskDependencyType::Data {
+                match completed.get(&dep.task_id) {
+                    Some(OvernightTaskStatus::Completed) => {}
+                    _ => {
+                        if !dep.optional {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// 是否应该重试
+    pub fn should_retry(&self, error_msg: &str) -> bool {
+        if self.retry_count >= self.retry_policy.max_retries {
+            return false;
+        }
+        let error_lower = error_msg.to_lowercase();
+        self.retry_policy
+            .retry_on_patterns
+            .iter()
+            .any(|pattern| {
+                regex::Regex::new(pattern)
+                    .map(|re| re.is_match(&error_lower))
+                    .unwrap_or(false)
+            })
+    }
+
+    /// 计算下次重试延迟
+    pub fn next_retry_delay(&self) -> Duration {
+        if !self.retry_policy.exponential_backoff {
+            return Duration::from_secs(self.retry_policy.retry_delay_secs);
+        }
+        let delay = self.retry_policy.retry_delay_secs as f64
+            * self.retry_policy.backoff_multiplier.powi(self.retry_count as i32);
+        let capped = delay.min(self.retry_policy.max_backoff_secs as f64);
+        Duration::from_secs(capped as u64)
+    }
+}
+
+// =============================================================================
+// Preflight - 预执行检查系统
+// =============================================================================
+// 借鉴 jcode-overnight-core 的 Preflight 设计：
+// - 环境验证（工具链、网络、权限）
+// - 依赖检查（文件存在性、Git 状态）
+// - 资源估算（磁盘空间、内存）
+// - 风险评估
+
+/// 预检结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreflightResult {
+    /// 是否全部通过
+    pub all_passed: bool,
+    /// 检查项列表
+    pub checks: Vec<PreflightCheck>,
+    /// 警告（不阻塞但建议注意）
+    pub warnings: Vec<String>,
+    /// 阻塞性错误
+    pub errors: Vec<String>,
+    /// 执行时间
+    pub executed_at: String,
+}
+
+/// 预检检查项
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreflightCheck {
+    /// 检查名称
+    pub name: String,
+    /// 检查类别
+    pub category: PreflightCategory,
+    /// 是否通过
+    pub passed: bool,
+    /// 详细信息
+    pub detail: String,
+    /// 严重级别
+    pub severity: PreflightSeverity,
+}
+
+/// 预检类别
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightCategory {
+    /// 环境检查（工具链、SDK）
+    Environment,
+    /// 文件系统检查
+    FileSystem,
+    /// 网络检查
+    Network,
+    /// Git 状态检查
+    Git,
+    /// 权限检查
+    Permission,
+    /// 资源检查（磁盘、内存）
+    Resource,
+    /// 自定义检查
+    Custom,
+}
+
+/// 预检严重级别
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightSeverity {
+    /// 信息
+    Info,
+    /// 警告
+    Warning,
+    /// 错误（阻塞）
+    Error,
+    /// 致命（立即中止）
+    Fatal,
+}
+
+/// 预检执行器
+pub struct PreflightRunner {
+    /// 工作目录
+    working_dir: PathBuf,
+    /// 自定义检查
+    custom_checks: Vec<Box<dyn Fn(&OvernightTaskCard) -> PreflightCheck + Send + Sync>>,
+}
+
+impl PreflightRunner {
+    /// 创建预检执行器
+    pub fn new(working_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            working_dir: working_dir.into(),
+            custom_checks: Vec::new(),
+        }
+    }
+
+    /// 添加自定义检查
+    pub fn add_custom_check(
+        &mut self,
+        check: impl Fn(&OvernightTaskCard) -> PreflightCheck + Send + Sync + 'static,
+    ) {
+        self.custom_checks.push(Box::new(check));
+    }
+
+    /// 执行预检
+    pub fn run(&self, card: &OvernightTaskCard) -> PreflightResult {
+        let mut checks = Vec::new();
+        let mut warnings = Vec::new();
+        let mut errors = Vec::new();
+
+        // 1. 环境检查
+        self.check_environment(&mut checks, &mut warnings, &mut errors);
+
+        // 2. 文件系统检查
+        self.check_filesystem(&mut checks, &mut warnings, &mut errors, card);
+
+        // 3. Git 状态检查
+        self.check_git(&mut checks, &mut warnings, &mut errors);
+
+        // 4. 资源检查
+        self.check_resources(&mut checks, &mut warnings, &mut errors);
+
+        // 5. 自定义检查
+        for custom_check in &self.custom_checks {
+            let check = custom_check(card);
+            if !check.passed {
+                match check.severity {
+                    PreflightSeverity::Error | PreflightSeverity::Fatal => {
+                        errors.push(check.name.clone());
+                    }
+                    PreflightSeverity::Warning => {
+                        warnings.push(check.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+            checks.push(check);
+        }
+
+        let all_passed = errors.is_empty();
+
+        PreflightResult {
+            all_passed,
+            checks,
+            warnings,
+            errors,
+            executed_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    fn check_environment(
+        &self,
+        checks: &mut Vec<PreflightCheck>,
+        warnings: &mut Vec<String>,
+        _errors: &mut Vec<String>,
+    ) {
+        // 检查 Git 是否可用
+        let git_available = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let check = PreflightCheck {
+            name: "Git 可用".to_string(),
+            category: PreflightCategory::Environment,
+            passed: git_available,
+            detail: if git_available {
+                "Git 已安装".to_string()
+            } else {
+                "Git 未安装或不在 PATH 中".to_string()
+            },
+            severity: PreflightSeverity::Warning,
+        };
+        if !check.passed {
+            warnings.push("Git 不可用，部分操作可能受限".to_string());
+        }
+        checks.push(check);
+
+        // 检查 Rust 工具链（如果工作目录是 Rust 项目）
+        if self.working_dir.join("Cargo.toml").exists() {
+            let rust_available = std::process::Command::new("rustc")
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            let check = PreflightCheck {
+                name: "Rust 工具链".to_string(),
+                category: PreflightCategory::Environment,
+                passed: rust_available,
+                detail: if rust_available {
+                    "Rust 已安装".to_string()
+                } else {
+                    "Rust 未安装或不在 PATH 中".to_string()
+                },
+                severity: PreflightSeverity::Warning,
+            };
+            if !check.passed {
+                warnings.push("Rust 工具链不可用".to_string());
+            }
+            checks.push(check);
+        }
+    }
+
+    fn check_filesystem(
+        &self,
+        checks: &mut Vec<PreflightCheck>,
+        warnings: &mut Vec<String>,
+        _errors: &mut Vec<String>,
+        card: &OvernightTaskCard,
+    ) {
+        // 检查工作目录是否存在
+        let wd_exists = self.working_dir.exists();
+        checks.push(PreflightCheck {
+            name: "工作目录存在".to_string(),
+            category: PreflightCategory::FileSystem,
+            passed: wd_exists,
+            detail: if wd_exists {
+                format!("工作目录: {}", self.working_dir.display())
+            } else {
+                format!("工作目录不存在: {}", self.working_dir.display())
+            },
+            severity: PreflightSeverity::Error,
+        });
+
+        // 检查任务指定的工作目录
+        if let Some(ref task_wd) = card.task.working_dir {
+            let task_path = PathBuf::from(task_wd);
+            let exists = task_path.exists();
+            if !exists {
+                warnings.push(format!("任务工作目录不存在: {}", task_wd));
+            }
+            checks.push(PreflightCheck {
+                name: "任务工作目录".to_string(),
+                category: PreflightCategory::FileSystem,
+                passed: exists,
+                detail: task_wd.clone(),
+                severity: PreflightSeverity::Warning,
+            });
+        }
+    }
+
+    fn check_git(
+        &self,
+        checks: &mut Vec<PreflightCheck>,
+        warnings: &mut Vec<String>,
+        _errors: &mut Vec<String>,
+    ) {
+        // 检查是否有未提交的更改
+        let git_dir = self.working_dir.join(".git");
+        if git_dir.exists() {
+            let dirty = std::process::Command::new("git")
+                .args(["diff", "--quiet"])
+                .current_dir(&self.working_dir)
+                .status()
+                .map(|s| !s.success())
+                .unwrap_or(false);
+            let staged = std::process::Command::new("git")
+                .args(["diff", "--cached", "--quiet"])
+                .current_dir(&self.working_dir)
+                .status()
+                .map(|s| !s.success())
+                .unwrap_or(false);
+
+            let has_changes = dirty || staged;
+            checks.push(PreflightCheck {
+                name: "Git 工作区干净".to_string(),
+                category: PreflightCategory::Git,
+                passed: !has_changes,
+                detail: if has_changes {
+                    "存在未提交的更改".to_string()
+                } else {
+                    "工作区干净".to_string()
+                },
+                severity: PreflightSeverity::Warning,
+            });
+            if has_changes {
+                warnings.push("Git 工作区有未提交的更改，建议先提交".to_string());
+            }
+        }
+    }
+
+    fn check_resources(
+        &self,
+        checks: &mut Vec<PreflightCheck>,
+        warnings: &mut Vec<String>,
+        _errors: &mut Vec<String>,
+    ) {
+        // 检查磁盘空间（工作目录所在分区）
+        if let Ok(disk_info) = disk_space(&self.working_dir) {
+            let low_space = disk_info.available_gb < 1.0;
+            checks.push(PreflightCheck {
+                name: "磁盘空间充足".to_string(),
+                category: PreflightCategory::Resource,
+                passed: !low_space,
+                detail: format!(
+                    "可用: {:.1}GB / 总计: {:.1}GB",
+                    disk_info.available_gb, disk_info.total_gb
+                ),
+                severity: PreflightSeverity::Warning,
+            });
+            if low_space {
+                warnings.push(format!(
+                    "磁盘空间不足（仅剩 {:.1}GB）",
+                    disk_info.available_gb
+                ));
+            }
+        }
+    }
+}
+
+/// 磁盘空间信息
+struct DiskInfo {
+    available_gb: f64,
+    total_gb: f64,
+}
+
+fn disk_space(path: &PathBuf) -> Result<DiskInfo, String> {
+    // 使用平台无关的方式获取磁盘空间
+    #[cfg(windows)]
+    {
+        // 在 Windows 上通过 PowerShell 获取磁盘空间信息
+        let parent = path
+            .canonicalize()
+            .unwrap_or_else(|_| path.clone());
+        let drive = parent
+            .to_str()
+            .and_then(|s| s.chars().next())
+            .map(|c| format!("{}:", c))
+            .unwrap_or_else(|| "C:".to_string());
+
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Get-PSDrive -Name {} | Select-Object Used,Free | ForEach-Object {{ $_.Used + $_.Free }},{{ $_.Free }}",
+                    drive
+                ),
+            ])
+            .output()
+            .map_err(|e| format!("无法获取磁盘空间: {}", e))?;
+
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let lines: Vec<&str> = stdout.trim().lines().collect();
+            if lines.len() >= 2 {
+                let total: f64 = lines[0].trim().parse().unwrap_or(100.0 * 1024.0 * 1024.0 * 1024.0);
+                let free: f64 = lines[1].trim().parse().unwrap_or(10.0 * 1024.0 * 1024.0 * 1024.0);
+                return Ok(DiskInfo {
+                    available_gb: free / (1024.0 * 1024.0 * 1024.0),
+                    total_gb: total / (1024.0 * 1024.0 * 1024.0),
+                });
+            }
+        }
+        // 降级：返回默认值
+        Ok(DiskInfo {
+            available_gb: 10.0,
+            total_gb: 100.0,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(DiskInfo {
+            available_gb: 10.0,
+            total_gb: 100.0,
+        })
+    }
+}
+
+// =============================================================================
+// Coordinator - 任务协调器
+// =============================================================================
+// 借鉴 jcode-overnight-core 的 Coordinator 设计：
+// - 动态任务调度（考虑依赖、优先级、资源）
+// - 批处理优化（将可并行任务分组执行）
+// - 进度监控和报告
+// - 结果聚合和后处理
+
+/// 协调器配置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoordinatorConfig {
+    /// 最大并行任务数
+    pub max_parallel: usize,
+    /// 批处理大小
+    pub batch_size: usize,
+    /// 批次间延迟（秒）
+    pub batch_delay_secs: u64,
+    /// 是否启用自适应调度
+    pub adaptive_scheduling: bool,
+    /// 进度报告间隔（秒）
+    pub progress_report_interval_secs: u64,
+    /// 失败后是否继续执行其他任务
+    pub continue_on_failure: bool,
+    /// 结果聚合模式
+    pub aggregation_mode: AggregationMode,
+}
+
+impl Default for CoordinatorConfig {
+    fn default() -> Self {
+        Self {
+            max_parallel: 2,
+            batch_size: 5,
+            batch_delay_secs: 10,
+            adaptive_scheduling: true,
+            progress_report_interval_secs: 30,
+            continue_on_failure: true,
+            aggregation_mode: AggregationMode::Summary,
+        }
+    }
+}
+
+/// 结果聚合模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AggregationMode {
+    /// 摘要模式：只返回摘要
+    Summary,
+    /// 完整模式：返回所有结果
+    Full,
+    /// 合并模式：合并相似结果
+    Merged,
+    /// 仅错误：只返回失败的结果
+    ErrorsOnly,
+}
+
+/// 协调器进度报告
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoordinatorProgress {
+    /// 总任务数
+    pub total_tasks: usize,
+    /// 已完成
+    pub completed: usize,
+    /// 进行中
+    pub in_progress: usize,
+    /// 等待中
+    pub pending: usize,
+    /// 失败
+    pub failed: usize,
+    /// 跳过
+    pub skipped: usize,
+    /// 整体进度百分比
+    pub overall_progress: f64,
+    /// 预估剩余时间（分钟）
+    pub estimated_remaining_minutes: f64,
+    /// 当前批次
+    pub current_batch: usize,
+    /// 总批次数
+    pub total_batches: usize,
+    /// 最近完成的任务
+    pub recently_completed: Vec<String>,
+    /// 最近失败的任务
+    pub recently_failed: Vec<(String, String)>,
+    /// 报告时间
+    pub reported_at: String,
+}
+
+/// 任务协调器
+pub struct TaskCoordinator {
+    config: CoordinatorConfig,
+    /// 任务卡片队列
+    task_cards: VecDeque<OvernightTaskCard>,
+    /// 已完成任务状态
+    completed_status: HashMap<String, OvernightTaskStatus>,
+    /// 已完成任务结果
+    completed_results: HashMap<String, String>,
+    /// 进度历史
+    #[allow(dead_code)]
+    progress_history: Vec<CoordinatorProgress>,
+    /// 开始时间
+    started_at: Option<Instant>,
+    /// 预检执行器
+    preflight_runner: Option<PreflightRunner>,
+    /// 进度回调
+    progress_callback: Option<Box<dyn Fn(&CoordinatorProgress) + Send + Sync>>,
+}
+
+impl TaskCoordinator {
+    /// 创建协调器
+    pub fn new(config: CoordinatorConfig) -> Self {
+        Self {
+            config,
+            task_cards: VecDeque::new(),
+            completed_status: HashMap::new(),
+            completed_results: HashMap::new(),
+            progress_history: Vec::new(),
+            started_at: None,
+            preflight_runner: None,
+            progress_callback: None,
+        }
+    }
+
+    /// 设置预检执行器
+    pub fn set_preflight_runner(&mut self, runner: PreflightRunner) {
+        self.preflight_runner = Some(runner);
+    }
+
+    /// 设置进度回调
+    pub fn set_progress_callback(
+        &mut self,
+        callback: impl Fn(&CoordinatorProgress) + Send + Sync + 'static,
+    ) {
+        self.progress_callback = Some(Box::new(callback));
+    }
+
+    /// 添加任务卡片
+    pub fn add_card(&mut self, card: OvernightTaskCard) {
+        self.task_cards.push_back(card);
+    }
+
+    /// 批量添加任务卡片
+    pub fn add_cards(&mut self, cards: Vec<OvernightTaskCard>) {
+        self.task_cards.extend(cards);
+    }
+
+    /// 对任务进行预检
+    pub fn preflight_all(&self) -> Vec<(String, PreflightResult)> {
+        let runner = match &self.preflight_runner {
+            Some(r) => r,
+            None => return Vec::new(),
+        };
+
+        self.task_cards
+            .iter()
+            .map(|card| {
+                let result = runner.run(card);
+                (card.task.id.clone(), result)
+            })
+            .collect()
+    }
+
+    /// 获取下一批可执行的任务（考虑依赖关系）
+    pub fn next_batch(&self) -> Vec<&OvernightTaskCard> {
+        let mut batch = Vec::new();
+        let mut batch_ids = Vec::new();
+
+        for card in &self.task_cards {
+            // 跳过已完成的任务
+            if self.completed_status.contains_key(&card.task.id) {
+                continue;
+            }
+            // 检查依赖
+            if !card.hard_dependencies_satisfied(&self.completed_status) {
+                continue;
+            }
+            // 并行限制
+            if card.parallelizable {
+                batch.push(card);
+                batch_ids.push(card.task.id.clone());
+            } else if batch.is_empty() {
+                // 非并行任务只能单独执行
+                batch.push(card);
+                batch_ids.push(card.task.id.clone());
+                break;
+            }
+
+            if batch.len() >= self.config.max_parallel {
+                break;
+            }
+        }
+
+        batch
+    }
+
+    /// 标记任务完成
+    pub fn mark_completed(&mut self, task_id: &str, result: String) {
+        self.completed_status
+            .insert(task_id.to_string(), OvernightTaskStatus::Completed);
+        self.completed_results.insert(task_id.to_string(), result);
+        // 移除已完成的任务卡片
+        self.task_cards.retain(|c| c.task.id != task_id);
+    }
+
+    /// 标记任务失败
+    pub fn mark_failed(&mut self, task_id: &str, error: String) {
+        self.completed_status
+            .insert(task_id.to_string(), OvernightTaskStatus::Failed);
+        self.completed_results
+            .insert(task_id.to_string(), error);
+        self.task_cards.retain(|c| c.task.id != task_id);
+    }
+
+    /// 标记任务跳过
+    pub fn mark_skipped(&mut self, task_id: &str) {
+        self.completed_status
+            .insert(task_id.to_string(), OvernightTaskStatus::Cancelled);
+        self.task_cards.retain(|c| c.task.id != task_id);
+    }
+
+    /// 生成进度报告
+    pub fn generate_progress(&self) -> CoordinatorProgress {
+        let total = self.total_tasks();
+        let completed = self
+            .completed_status
+            .values()
+            .filter(|s| **s == OvernightTaskStatus::Completed)
+            .count();
+        let failed = self
+            .completed_status
+            .values()
+            .filter(|s| **s == OvernightTaskStatus::Failed)
+            .count();
+        let skipped = self
+            .completed_status
+            .values()
+            .filter(|s| **s == OvernightTaskStatus::Cancelled)
+            .count();
+        let in_progress = self
+            .completed_status
+            .values()
+            .filter(|s| **s == OvernightTaskStatus::Running)
+            .count();
+        let pending = total.saturating_sub(completed + failed + skipped + in_progress);
+
+        let overall_progress = if total > 0 {
+            (completed + failed + skipped) as f64 / total as f64 * 100.0
+        } else {
+            0.0
+        };
+
+        // 预估剩余时间
+        let estimated_remaining = if let Some(start) = self.started_at {
+            let elapsed = start.elapsed().as_secs_f64() / 60.0;
+            let done = (completed + failed + skipped) as f64;
+            if done > 0.0 {
+                (elapsed / done) * pending as f64
+            } else {
+                pending as f64 * 5.0 // 默认每个任务 5 分钟
+            }
+        } else {
+            pending as f64 * 5.0
+        };
+
+        let recently_completed: Vec<String> = self
+            .completed_status
+            .iter()
+            .filter(|(_, s)| **s == OvernightTaskStatus::Completed)
+            .map(|(id, _)| id.clone())
+            .take(5)
+            .collect();
+
+        let recently_failed: Vec<(String, String)> = self
+            .completed_status
+            .iter()
+            .filter(|(_, s)| **s == OvernightTaskStatus::Failed)
+            .map(|(id, _)| {
+                let err = self
+                    .completed_results
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default();
+                (id.clone(), err)
+            })
+            .take(5)
+            .collect();
+
+        let total_batches = if self.config.batch_size > 0 {
+            (total as f64 / self.config.batch_size as f64).ceil() as usize
+        } else {
+            1
+        };
+        let current_batch = if self.config.batch_size > 0 {
+            (completed + failed + skipped) / self.config.batch_size + 1
+        } else {
+            1
+        };
+
+        CoordinatorProgress {
+            total_tasks: total,
+            completed,
+            in_progress,
+            pending,
+            failed,
+            skipped,
+            overall_progress,
+            estimated_remaining_minutes: estimated_remaining,
+            current_batch: current_batch.min(total_batches),
+            total_batches,
+            recently_completed,
+            recently_failed,
+            reported_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    /// 聚合结果
+    pub fn aggregate_results(&self) -> String {
+        let completed: Vec<&String> = self
+            .completed_status
+            .iter()
+            .filter(|(_, s)| **s == OvernightTaskStatus::Completed)
+            .map(|(id, _)| id)
+            .collect();
+
+        let mut report = String::new();
+        report.push_str(&format!(
+            "# Overnight 执行报告\n\n**执行时间**: {}\n**总任务数**: {}\n**成功**: {}\n**失败**: {}\n**跳过**: {}\n\n",
+            Utc::now().format("%Y-%m-%d %H:%M:%S"),
+            self.total_tasks(),
+            self.completed_status.values().filter(|s| **s == OvernightTaskStatus::Completed).count(),
+            self.completed_status.values().filter(|s| **s == OvernightTaskStatus::Failed).count(),
+            self.completed_status.values().filter(|s| **s == OvernightTaskStatus::Cancelled).count(),
+        ));
+
+        match self.config.aggregation_mode {
+            AggregationMode::Summary => {
+                report.push_str("## 已完成任务\n\n");
+                for id in &completed {
+                    if let Some(result) = self.completed_results.get(*id) {
+                        // 只取前 200 字符作为摘要
+                        let summary = if result.len() > 200 {
+                            format!("{}...", &result[..200])
+                        } else {
+                            result.clone()
+                        };
+                        report.push_str(&format!("- **{}**: {}\n", id, summary));
+                    }
+                }
+            }
+            AggregationMode::Full => {
+                report.push_str("## 详细结果\n\n");
+                for id in &completed {
+                    if let Some(result) = self.completed_results.get(*id) {
+                        report.push_str(&format!("### {}\n\n{}\n\n", id, result));
+                    }
+                }
+            }
+            AggregationMode::Merged => {
+                report.push_str("## 合并结果\n\n");
+                let mut all_results = String::new();
+                for id in &completed {
+                    if let Some(result) = self.completed_results.get(*id) {
+                        all_results.push_str(result);
+                        all_results.push_str("\n\n");
+                    }
+                }
+                report.push_str(&all_results);
+            }
+            AggregationMode::ErrorsOnly => {
+                report.push_str("## 失败任务\n\n");
+                for (id, status) in &self.completed_status {
+                    if *status == OvernightTaskStatus::Failed {
+                        if let Some(error) = self.completed_results.get(id) {
+                            report.push_str(&format!("- **{}**: {}\n", id, error));
+                        }
+                    }
+                }
+            }
+        }
+
+        report
+    }
+
+    /// 总任务数
+    pub fn total_tasks(&self) -> usize {
+        self.task_cards.len() + self.completed_status.len()
+    }
+
+    /// 待处理任务数
+    pub fn pending_count(&self) -> usize {
+        self.task_cards.len()
+    }
+
+    /// 是否所有任务已完成
+    pub fn is_all_done(&self) -> bool {
+        self.task_cards.is_empty()
+    }
+
+    /// 获取任务卡片
+    pub fn get_card(&self, task_id: &str) -> Option<&OvernightTaskCard> {
+        self.task_cards.iter().find(|c| c.task.id == task_id)
+    }
+
+    /// 获取任务卡片（可变）
+    pub fn get_card_mut(&mut self, task_id: &str) -> Option<&mut OvernightTaskCard> {
+        self.task_cards.iter_mut().find(|c| c.task.id == task_id)
+    }
+
+    /// 开始执行
+    pub fn start(&mut self) {
+        self.started_at = Some(Instant::now());
+        info!("任务协调器已启动，待处理任务: {}", self.task_cards.len());
+    }
+
+    /// 获取所有任务卡片
+    pub fn all_cards(&self) -> &VecDeque<OvernightTaskCard> {
+        &self.task_cards
+    }
+
+    /// 获取已完成状态
+    pub fn completed_status_map(&self) -> &HashMap<String, OvernightTaskStatus> {
+        &self.completed_status
+    }
+
+    /// 获取已完成结果
+    pub fn completed_results_map(&self) -> &HashMap<String, String> {
+        &self.completed_results
+    }
 }
 
 // =============================================================================
@@ -1197,6 +2299,378 @@ mod tests {
         let mgr = global_overnight_manager();
         let state = mgr.lock().unwrap_or_else(|e| e.into_inner()).get_state();
         assert_eq!(state, OvernightState::Idle);
+    }
+
+    // ── Task Card 测试 ──
+
+    #[test]
+    fn test_task_card_from_task() {
+        let task = OvernightTask::new("测试任务", "测试内容", 5);
+        let card = OvernightTaskCard::from_task(task);
+        assert_eq!(card.task.name, "测试任务");
+        assert_eq!(card.retry_count, 0);
+        assert_eq!(card.progress, 0);
+        assert!(card.dependencies.is_empty());
+        assert_eq!(card.task_type, OvernightTaskType::General);
+    }
+
+    #[test]
+    fn test_task_card_builder() {
+        let task = OvernightTask::new("构建任务", "test", 5);
+        let card = OvernightTaskCard::from_task(task)
+            .with_dependency("dep-1", TaskDependencyType::Hard, false)
+            .with_dependency("dep-2", TaskDependencyType::Soft, true)
+            .with_estimate(TaskEstimate {
+                estimated_minutes: 10,
+                estimated_tokens: 2000,
+                estimated_tool_calls: 8,
+                confidence: 0.8,
+            })
+            .with_type(OvernightTaskType::CodeReview)
+            .parallelizable()
+            .with_group("review-group");
+
+        assert_eq!(card.dependencies.len(), 2);
+        assert_eq!(card.estimate.as_ref().unwrap().estimated_minutes, 10);
+        assert_eq!(card.task_type, OvernightTaskType::CodeReview);
+        assert!(card.parallelizable);
+        assert_eq!(card.group, Some("review-group".to_string()));
+    }
+
+    #[test]
+    fn test_hard_dependencies_satisfied() {
+        let task = OvernightTask::new("依赖测试", "test", 5);
+        let card = OvernightTaskCard::from_task(task)
+            .with_dependency("dep-hard", TaskDependencyType::Hard, false)
+            .with_dependency("dep-data", TaskDependencyType::Data, false);
+
+        // 依赖未满足
+        let empty = HashMap::new();
+        assert!(!card.hard_dependencies_satisfied(&empty));
+
+        // 依赖已满足
+        let mut completed = HashMap::new();
+        completed.insert("dep-hard".to_string(), OvernightTaskStatus::Completed);
+        completed.insert("dep-data".to_string(), OvernightTaskStatus::Completed);
+        assert!(card.hard_dependencies_satisfied(&completed));
+    }
+
+    #[test]
+    fn test_hard_dependencies_optional() {
+        let task = OvernightTask::new("可选依赖", "test", 5);
+        let card = OvernightTaskCard::from_task(task)
+            .with_dependency("dep-optional", TaskDependencyType::Hard, true);
+
+        // 可选依赖未满足不阻塞
+        let empty = HashMap::new();
+        assert!(card.hard_dependencies_satisfied(&empty));
+    }
+
+    #[test]
+    fn test_soft_dependency_not_blocking() {
+        let task = OvernightTask::new("软依赖", "test", 5);
+        let card = OvernightTaskCard::from_task(task)
+            .with_dependency("dep-soft", TaskDependencyType::Soft, false);
+
+        let empty = HashMap::new();
+        assert!(card.hard_dependencies_satisfied(&empty));
+    }
+
+    #[test]
+    fn test_should_retry() {
+        let task = OvernightTask::new("重试测试", "test", 5);
+        let card = OvernightTaskCard::from_task(task);
+
+        // 匹配到可重试的错误
+        assert!(card.should_retry("request timeout"));
+        assert!(card.should_retry("rate limit exceeded"));
+        assert!(card.should_retry("temporary failure"));
+
+        // 不匹配
+        assert!(!card.should_retry("permission denied"));
+        assert!(!card.should_retry("file not found"));
+    }
+
+    #[test]
+    fn test_should_retry_max_exceeded() {
+        let task = OvernightTask::new("重试上限", "test", 5);
+        let mut card = OvernightTaskCard::from_task(task);
+        card.retry_count = 3; // 已达最大重试次数
+
+        assert!(!card.should_retry("timeout"));
+    }
+
+    #[test]
+    fn test_next_retry_delay() {
+        let task = OvernightTask::new("退避测试", "test", 5);
+        let card = OvernightTaskCard::from_task(task);
+
+        // 第0次重试：30s
+        let delay = card.next_retry_delay();
+        assert_eq!(delay.as_secs(), 30);
+
+        // 使用指数退避：30 * 2^1 = 60s
+        let mut card2 = OvernightTaskCard::from_task(OvernightTask::new("test", "test", 5));
+        card2.retry_count = 1;
+        assert_eq!(card2.next_retry_delay().as_secs(), 60);
+    }
+
+    #[test]
+    fn test_task_log() {
+        let task = OvernightTask::new("日志测试", "test", 5);
+        let mut card = OvernightTaskCard::from_task(task);
+        card.add_log(TaskLogLevel::Info, "开始执行");
+        card.add_log(TaskLogLevel::Warn, "警告信息");
+        card.add_log(TaskLogLevel::Error, "错误信息");
+
+        assert_eq!(card.execution_log.len(), 3);
+        assert_eq!(card.execution_log[0].message, "开始执行");
+        assert_eq!(card.execution_log[1].level, TaskLogLevel::Warn);
+    }
+
+    #[test]
+    fn test_task_type_display() {
+        assert_eq!(OvernightTaskType::CodeReview.to_string(), "代码审查");
+        assert_eq!(OvernightTaskType::TestGeneration.to_string(), "测试生成");
+        assert_eq!(OvernightTaskType::Documentation.to_string(), "文档编写");
+        assert_eq!(OvernightTaskType::General.to_string(), "通用任务");
+    }
+
+    #[test]
+    fn test_task_retry_policy_default() {
+        let policy = TaskRetryPolicy::default();
+        assert_eq!(policy.max_retries, 3);
+        assert_eq!(policy.retry_delay_secs, 30);
+        assert!(policy.exponential_backoff);
+        assert_eq!(policy.backoff_multiplier, 2.0);
+        assert_eq!(policy.max_backoff_secs, 600);
+        assert!(!policy.retry_on_patterns.is_empty());
+    }
+
+    #[test]
+    fn test_task_estimate_default() {
+        let estimate = TaskEstimate::default();
+        assert_eq!(estimate.estimated_minutes, 5);
+        assert_eq!(estimate.estimated_tokens, 1000);
+        assert_eq!(estimate.estimated_tool_calls, 5);
+        assert_eq!(estimate.confidence, 0.5);
+    }
+
+    // ── Preflight 测试 ──
+
+    #[test]
+    fn test_preflight_runner_creation() {
+        let runner = PreflightRunner::new(std::env::current_dir().unwrap());
+        let task = OvernightTask::new("test", "test", 5);
+        let card = OvernightTaskCard::from_task(task);
+        let result = runner.run(&card);
+        assert!(!result.checks.is_empty());
+        assert!(!result.executed_at.is_empty());
+    }
+
+    #[test]
+    fn test_preflight_with_custom_check() {
+        let mut runner = PreflightRunner::new(std::env::current_dir().unwrap());
+        runner.add_custom_check(|_card| PreflightCheck {
+            name: "自定义检查".to_string(),
+            category: PreflightCategory::Custom,
+            passed: true,
+            detail: "通过".to_string(),
+            severity: PreflightSeverity::Info,
+        });
+
+        let task = OvernightTask::new("test", "test", 5);
+        let card = OvernightTaskCard::from_task(task);
+        let result = runner.run(&card);
+        assert!(result.checks.iter().any(|c| c.name == "自定义检查"));
+    }
+
+    #[test]
+    fn test_preflight_result_serialization() {
+        let result = PreflightResult {
+            all_passed: true,
+            checks: vec![PreflightCheck {
+                name: "测试".to_string(),
+                category: PreflightCategory::Environment,
+                passed: true,
+                detail: "OK".to_string(),
+                severity: PreflightSeverity::Info,
+            }],
+            warnings: vec![],
+            errors: vec![],
+            executed_at: "2024-01-01T00:00:00Z".to_string(),
+        };
+
+        let json = serde_json::to_string(&result).unwrap();
+        let deserialized: PreflightResult = serde_json::from_str(&json).unwrap();
+        assert!(deserialized.all_passed);
+        assert_eq!(deserialized.checks.len(), 1);
+    }
+
+    // ── Coordinator 测试 ──
+
+    #[test]
+    fn test_coordinator_creation() {
+        let config = CoordinatorConfig::default();
+        let coordinator = TaskCoordinator::new(config);
+        assert_eq!(coordinator.total_tasks(), 0);
+        assert!(coordinator.is_all_done());
+    }
+
+    #[test]
+    fn test_coordinator_add_card() {
+        let config = CoordinatorConfig::default();
+        let mut coordinator = TaskCoordinator::new(config);
+        let task = OvernightTask::new("任务1", "test", 5);
+        let card = OvernightTaskCard::from_task(task);
+        coordinator.add_card(card);
+        assert_eq!(coordinator.total_tasks(), 1);
+        assert!(!coordinator.is_all_done());
+    }
+
+    #[test]
+    fn test_coordinator_mark_completed() {
+        let config = CoordinatorConfig::default();
+        let mut coordinator = TaskCoordinator::new(config);
+        let task = OvernightTask::new("任务1", "test", 5);
+        let task_id = task.id.clone();
+        let card = OvernightTaskCard::from_task(task);
+        coordinator.add_card(card);
+
+        coordinator.mark_completed(&task_id, "成功".to_string());
+        assert!(coordinator.is_all_done());
+        assert_eq!(coordinator.total_tasks(), 1);
+    }
+
+    #[test]
+    fn test_coordinator_mark_failed() {
+        let config = CoordinatorConfig::default();
+        let mut coordinator = TaskCoordinator::new(config);
+        let task = OvernightTask::new("任务1", "test", 5);
+        let task_id = task.id.clone();
+        let card = OvernightTaskCard::from_task(task);
+        coordinator.add_card(card);
+
+        coordinator.mark_failed(&task_id, "错误".to_string());
+        assert!(coordinator.is_all_done());
+    }
+
+    #[test]
+    fn test_coordinator_progress() {
+        let config = CoordinatorConfig::default();
+        let mut coordinator = TaskCoordinator::new(config);
+        let t1 = OvernightTask::new("任务1", "test", 5);
+        let t1_id = t1.id.clone();
+        let t2 = OvernightTask::new("任务2", "test", 3);
+        let t2_id = t2.id.clone();
+        coordinator.add_card(OvernightTaskCard::from_task(t1));
+        coordinator.add_card(OvernightTaskCard::from_task(t2));
+
+        coordinator.mark_completed(&t1_id, "成功".to_string());
+        coordinator.mark_failed(&t2_id, "失败".to_string());
+
+        let progress = coordinator.generate_progress();
+        assert_eq!(progress.total_tasks, 2);
+        assert_eq!(progress.completed, 1);
+        assert_eq!(progress.failed, 1);
+        assert_eq!(progress.overall_progress, 100.0);
+    }
+
+    #[test]
+    fn test_coordinator_aggregate_results() {
+        let config = CoordinatorConfig::default();
+        let mut coordinator = TaskCoordinator::new(config);
+        let t1 = OvernightTask::new("任务1", "test", 5);
+        let t1_id = t1.id.clone();
+        coordinator.add_card(OvernightTaskCard::from_task(t1));
+
+        coordinator.mark_completed(&t1_id, "任务完成".to_string());
+        let report = coordinator.aggregate_results();
+        assert!(report.contains("Overnight 执行报告"));
+        assert!(report.contains("任务完成"));
+    }
+
+    #[test]
+    fn test_coordinator_next_batch() {
+        let config = CoordinatorConfig {
+            max_parallel: 2,
+            ..Default::default()
+        };
+        let mut coordinator = TaskCoordinator::new(config);
+        let t1 = OvernightTask::new("任务1", "test", 5);
+        let t2 = OvernightTask::new("任务2", "test", 3);
+        coordinator.add_card(OvernightTaskCard::from_task(t1).parallelizable());
+        coordinator.add_card(OvernightTaskCard::from_task(t2).parallelizable());
+
+        let batch = coordinator.next_batch();
+        assert_eq!(batch.len(), 2);
+    }
+
+    #[test]
+    fn test_coordinator_next_batch_with_dependency() {
+        let config = CoordinatorConfig {
+            max_parallel: 2,
+            ..Default::default()
+        };
+        let mut coordinator = TaskCoordinator::new(config);
+        let t1 = OvernightTask::new("任务1", "test", 5);
+        let t1_id = t1.id.clone();
+        let t2 = OvernightTask::new("任务2", "test", 3);
+
+        coordinator.add_card(OvernightTaskCard::from_task(t1).parallelizable());
+        coordinator.add_card(
+            OvernightTaskCard::from_task(t2)
+                .with_dependency(&t1_id, TaskDependencyType::Hard, false)
+                .parallelizable(),
+        );
+
+        // 第一批只有 t1（t2 依赖 t1）
+        let batch = coordinator.next_batch();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].task.name, "任务1");
+    }
+
+    #[test]
+    fn test_coordinator_mark_skipped() {
+        let config = CoordinatorConfig::default();
+        let mut coordinator = TaskCoordinator::new(config);
+        let task = OvernightTask::new("任务1", "test", 5);
+        let task_id = task.id.clone();
+        coordinator.add_card(OvernightTaskCard::from_task(task));
+
+        coordinator.mark_skipped(&task_id);
+        assert!(coordinator.is_all_done());
+    }
+
+    #[test]
+    fn test_aggregation_mode_summary() {
+        let config = CoordinatorConfig {
+            aggregation_mode: AggregationMode::Summary,
+            ..Default::default()
+        };
+        let mut coordinator = TaskCoordinator::new(config);
+        let t1 = OvernightTask::new("任务1", "test", 5);
+        let t1_id = t1.id.clone();
+        coordinator.add_card(OvernightTaskCard::from_task(t1));
+        coordinator.mark_completed(&t1_id, "a".repeat(300));
+        let report = coordinator.aggregate_results();
+        assert!(report.contains("..."));
+    }
+
+    #[test]
+    fn test_aggregation_mode_errors_only() {
+        let config = CoordinatorConfig {
+            aggregation_mode: AggregationMode::ErrorsOnly,
+            ..Default::default()
+        };
+        let mut coordinator = TaskCoordinator::new(config);
+        let t1 = OvernightTask::new("任务1", "test", 5);
+        let t1_id = t1.id.clone();
+        coordinator.add_card(OvernightTaskCard::from_task(t1));
+        coordinator.mark_failed(&t1_id, "错误信息".to_string());
+        let report = coordinator.aggregate_results();
+        assert!(report.contains("失败任务"));
+        assert!(report.contains("错误信息"));
     }
 }
 

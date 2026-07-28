@@ -30,6 +30,8 @@ pub mod context;
 pub mod sync;
 pub mod resolution;
 pub mod facade;
+pub mod background_indexer;
+pub mod completion;
 
 pub use types::*;
 pub use error::CodeGraphError;
