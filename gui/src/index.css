@@ -239,8 +239,8 @@ body {
   top: calc(100% + 4px);
   left: 50%;
   transform: translateX(-50%);
-  background: rgba(0, 0, 0, 0.85);
-  color: #fff;
+  background: var(--surface-active);
+  color: var(--text);
   padding: 3px 8px;
   border-radius: 4px;
   font-size: 11px;
@@ -301,21 +301,46 @@ body {
 
   /* 主按钮 */
   .btn-primary {
-    @apply px-3 py-1.5 text-xs bg-accent hover:bg-accent-hover text-white rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed;
+    @apply px-3 py-1.5 text-xs bg-accent hover:bg-accent-hover text-white rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface;
   }
 
   /* 次要按钮 */
   .btn-secondary {
-    @apply px-3 py-1.5 text-xs text-text-secondary hover:text-text border border-border hover:border-border-hover rounded-lg transition-colors;
+    @apply px-3 py-1.5 text-xs text-text-secondary hover:text-text border border-border hover:border-border-hover rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface;
   }
 
   /* 危险按钮 */
   .btn-danger {
-    @apply px-3 py-1.5 text-xs text-error rounded-lg transition-colors;
+    @apply px-3 py-1.5 text-xs text-error rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-error focus-visible:ring-offset-2 focus-visible:ring-offset-surface;
     background: color-mix(in srgb, var(--error) 20%, transparent);
   }
   .btn-danger:hover {
     background: color-mix(in srgb, var(--error) 30%, transparent);
+  }
+
+  /* 幽灵按钮（图标按钮） */
+  .btn-ghost {
+    @apply p-1.5 text-text-secondary hover:text-text hover:bg-surface-hover rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1 focus-visible:ring-offset-surface;
+  }
+
+  /* 成功按钮 */
+  .btn-success {
+    @apply px-3 py-1.5 text-xs text-white rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-success focus-visible:ring-offset-2 focus-visible:ring-offset-surface;
+    background: color-mix(in srgb, var(--success) 20%, transparent);
+    color: var(--success);
+  }
+  .btn-success:hover {
+    background: color-mix(in srgb, var(--success) 30%, transparent);
+  }
+
+  /* 面板头部 */
+  .panel-header {
+    @apply flex items-center justify-between px-3 py-2 border-b border-border;
+  }
+
+  /* 面板标题 */
+  .panel-title {
+    @apply text-sm font-medium text-text;
   }
 }
 
@@ -328,4 +353,19 @@ body {
 select option {
   background: var(--surface-secondary);
   color: var(--text);
+}
+
+/* =============================================================================
+   全局按钮 focus-visible 样式
+   确保所有图标按钮和未使用 .btn-* 类的按钮都有键盘焦点反馈
+   ============================================================================= */
+
+button:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent);
+  border-radius: 4px;
+}
+
+button:not(:disabled):focus-visible {
+  z-index: 1;
 }

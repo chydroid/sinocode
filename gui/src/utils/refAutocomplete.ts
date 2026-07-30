@@ -44,15 +44,16 @@ export function detectAtReference(
 
   // 1. 检测 @file:query 模式
   const fileMatch = before.match(/(?:^|\s)@file:([^\s]*)$/);
-  if (fileMatch) {
-    const atIdx = before.lastIndexOf("@", cursorPos);
+  if (fileMatch && fileMatch.index !== undefined) {
+    // 使用正则匹配的索引精确定位 @，而非 lastIndexOf，避免多个 @ 时定位错误
+    const atIdx = fileMatch.index + (fileMatch[0].startsWith('@') ? 0 : 1);
     return { mode: "file", query: fileMatch[1], atPos: atIdx };
   }
 
   // 2. 检测 @symbol:query 模式
   const symbolMatch = before.match(/(?:^|\s)@symbol:([^\s]*)$/);
-  if (symbolMatch) {
-    const atIdx = before.lastIndexOf("@", cursorPos);
+  if (symbolMatch && symbolMatch.index !== undefined) {
+    const atIdx = symbolMatch.index + (symbolMatch[0].startsWith('@') ? 0 : 1);
     return { mode: "symbol", query: symbolMatch[1], atPos: atIdx };
   }
 
@@ -70,7 +71,9 @@ export function detectAtReference(
     const isPrefix =
       partial === "" || REF_TYPES.some((t) => t.startsWith(partial));
     if (isPrefix) {
-      const atIdx = before.lastIndexOf("@", cursorPos);
+      const atIdx = typeMatch.index !== undefined
+        ? typeMatch.index + (typeMatch[0].startsWith('@') ? 0 : 1)
+        : before.lastIndexOf("@", cursorPos);
       return { mode: "type", query: partial, atPos: atIdx };
     }
   }

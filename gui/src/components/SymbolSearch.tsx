@@ -30,12 +30,12 @@ function kindIcon(kind: string): string {
 }
 
 function kindColor(kind: string): string {
-  if (kind.includes("function")) return "text-blue-400";
-  if (kind.includes("class")) return "text-purple-400";
-  if (kind.includes("struct")) return "text-green-400";
-  if (kind.includes("trait") || kind.includes("interface")) return "text-orange-400";
-  if (kind.includes("enum")) return "text-pink-400";
-  if (kind.includes("module")) return "text-cyan-400";
+  if (kind.includes("function")) return "text-info";
+  if (kind.includes("class")) return "text-accent";
+  if (kind.includes("struct")) return "text-success";
+  if (kind.includes("trait") || kind.includes("interface")) return "text-warning";
+  if (kind.includes("enum")) return "text-error";
+  if (kind.includes("module")) return "text-info";
   return "text-text-tertiary";
 }
 
@@ -121,11 +121,11 @@ export default function SymbolSearch({ isOpen, onClose, onOpenFile, workingDir }
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-start justify-center pt-[15vh]"
+      className="fixed inset-0 z-50 flex items-start justify-center pt-[15vh] bg-black/50"
       onClick={onClose}
     >
       <div
-        className="w-[560px] max-h-[500px] bg-surface-secondary border border-border rounded-lg shadow-2xl overflow-hidden flex flex-col"
+        className="w-[560px] max-w-[90vw] max-h-[500px] bg-surface-secondary border border-border rounded-lg shadow-2xl overflow-hidden flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center border-b border-border">

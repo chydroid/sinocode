@@ -17,13 +17,13 @@ interface MemoryPanelProps {
   onClose: () => void;
 }
 
-// 分类标签颜色
+// 分类标签颜色 - 使用主题语义色，适配深色/浅色/高对比度主题
 const categoryColors: Record<MemoryCategory, string> = {
-  project: "bg-blue-500/15 text-blue-400 border-blue-500/30",
-  checkpoint: "bg-purple-500/15 text-purple-400 border-purple-500/30",
-  note: "bg-green-500/15 text-green-400 border-green-500/30",
-  task_progress: "bg-orange-500/15 text-orange-400 border-orange-500/30",
-  decision: "bg-red-500/15 text-red-400 border-red-500/30",
+  project: "bg-info/15 text-info border-info/30",
+  checkpoint: "bg-accent/15 text-accent border-accent/30",
+  note: "bg-success/15 text-success border-success/30",
+  task_progress: "bg-warning/15 text-warning border-warning/30",
+  decision: "bg-error/15 text-error border-error/30",
 };
 
 // 分类显示名

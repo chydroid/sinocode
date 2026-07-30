@@ -619,16 +619,25 @@ export default function Settings({ onClose }: SettingsProps) {
       // 连接测试成功
       toast("success", `连接测试成功：${testResult}`, 4000);
 
-      // 保存所有模型配置
+      // 保存所有模型配置 — 使用 Promise.allSettled 确保所有请求都被发出，避免部分保存
       const providerKey = modelDraft.default_provider;
-      await invoke("set_config", { key: "default_provider", value: providerKey });
-      await invoke("set_config", { key: `api_key.${providerKey}`, value: modelDraft.api_key });
-      await invoke("set_config", { key: "base_url", value: modelDraft.base_url });
-      await invoke("set_config", { key: "default_model", value: modelDraft.default_model });
-      await invoke("set_config", { key: "context_window", value: String(modelDraft.context_window) });
-      await invoke("set_config", { key: "inference_timeout_secs", value: String(modelDraft.inference_timeout_secs) });
-      await invoke("set_config", { key: "agent_timeout_secs", value: String(modelDraft.agent_timeout_secs) });
-      await invoke("set_config", { key: "compaction_threshold", value: String(modelDraft.compaction_threshold) });
+      const configEntries: Array<[string, string]> = [
+        ["default_provider", providerKey],
+        [`api_key.${providerKey}`, modelDraft.api_key],
+        ["base_url", modelDraft.base_url],
+        ["default_model", modelDraft.default_model],
+        ["context_window", String(modelDraft.context_window)],
+        ["inference_timeout_secs", String(modelDraft.inference_timeout_secs)],
+        ["agent_timeout_secs", String(modelDraft.agent_timeout_secs)],
+        ["compaction_threshold", String(modelDraft.compaction_threshold)],
+      ];
+      const results = await Promise.allSettled(
+        configEntries.map(([key, value]) => invoke("set_config", { key, value }))
+      );
+      const failures = results.filter(r => r.status === "rejected");
+      if (failures.length > 0) {
+        throw new Error(`${failures.length}/${configEntries.length} 项配置保存失败`);
+      }
 
       // 更新本地 config state（检查组件是否仍挂载）
       if (!mountedRef.current) return;
@@ -1232,9 +1241,9 @@ export default function Settings({ onClose }: SettingsProps) {
                             <span className="text-xs px-1.5 py-0.5 rounded bg-surface-hover text-text-tertiary">回退{idx}</span>
                           )}
                           {p.is_active ? (
-                            <span className="text-xs px-1.5 py-0.5 rounded bg-green-500/20 text-green-500">已验证</span>
+                            <span className="text-xs px-1.5 py-0.5 rounded bg-success/20 text-success">已验证</span>
                           ) : (
-                            <span className="text-xs px-1.5 py-0.5 rounded bg-red-500/20 text-red-500">未验证</span>
+                            <span className="text-xs px-1.5 py-0.5 rounded bg-error/20 text-error">未验证</span>
                           )}
                         </div>
                         <div className="text-xs text-text-tertiary truncate">

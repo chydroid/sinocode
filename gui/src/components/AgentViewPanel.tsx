@@ -67,6 +67,8 @@ export default function AgentViewPanel({ onClose }: AgentViewPanelProps) {
   // 防止轮询并发堆积
   const isRefreshingRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 跟踪是否有活跃子智能体，用于动态调整轮询频率
+  const hasRunningRef = useRef(false);
 
   const refresh = useCallback(async () => {
     if (isRefreshingRef.current) return;
@@ -77,6 +79,8 @@ export default function AgentViewPanel({ onClose }: AgentViewPanelProps) {
       const result = await invoke<SubagentInfo[]>("list_subagents");
       if (!isMountedRef.current) return;
       setSubagents(result || []);
+      // 更新活跃状态：有 running 子智能体时高频轮询，否则低频
+      hasRunningRef.current = (result || []).some(s => s.status === "running" || s.status === "pending");
     } catch (e) {
       if (!isMountedRef.current) return;
       setError(String(e));
@@ -95,11 +99,13 @@ export default function AgentViewPanel({ onClose }: AgentViewPanelProps) {
 
     const scheduleNext = () => {
       if (!isMountedRef.current) return;
+      // 有活跃子智能体时 2 秒轮询，无活跃时 10 秒轮询以减少资源消耗
+      const interval = hasRunningRef.current ? 2000 : 10000;
       timerRef.current = setTimeout(async () => {
         if (!isMountedRef.current) return;
         await refresh();
         scheduleNext();
-      }, 2000);
+      }, interval);
     };
     scheduleNext();
 

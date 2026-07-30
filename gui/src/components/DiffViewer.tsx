@@ -353,11 +353,11 @@ const CheckpointMode: React.FC = () => {
           {diff ? (
             <>
               <div className="flex items-center gap-4 px-3 py-1.5 text-xs border-b border-border bg-surface-active">
-                <span className="text-green-400">+{diff.totalLinesAdded}</span>
-                <span className="text-red-400">-{diff.totalLinesRemoved}</span>
-                <span className="text-gray-500">{diff.changedFiles.length} 个文件变更</span>
+                <span className="text-success">+{diff.totalLinesAdded}</span>
+                <span className="text-error">-{diff.totalLinesRemoved}</span>
+                <span className="text-text-tertiary">{diff.changedFiles.length} 个文件变更</span>
                 {compareMode && (
-                  <span className="text-purple-400">检查点对比</span>
+                  <span className="text-accent">检查点对比</span>
                 )}
                 {!compareMode && (
                   <button
@@ -388,10 +388,10 @@ const CheckpointMode: React.FC = () => {
                         </span>
                         <span className="flex gap-1 ml-1 shrink-0">
                           {f.linesAdded > 0 && (
-                            <span className="text-green-400">+{f.linesAdded}</span>
+                            <span className="text-success">+{f.linesAdded}</span>
                           )}
                           {f.linesRemoved > 0 && (
-                            <span className="text-red-400">-{f.linesRemoved}</span>
+                            <span className="text-error">-{f.linesRemoved}</span>
                           )}
                         </span>
                       </li>
@@ -691,17 +691,17 @@ const DiffPatchView = React.memo(function DiffPatchView({ patch }: { patch: stri
   return (
     <pre className="text-xs font-mono leading-relaxed">
       {lines.map((line, idx) => {
-        let className = 'text-gray-300 px-3 ';
+        let className = 'text-text px-3 ';
         if (line.startsWith('+++') || line.startsWith('---')) {
-          className += 'bg-purple-900/30 text-purple-300';
+          className += 'bg-accent/15 text-accent';
         } else if (line.startsWith('@@')) {
-          className += 'bg-blue-900/30 text-blue-300';
+          className += 'bg-info/15 text-info';
         } else if (line.startsWith('+')) {
-          className += 'bg-green-900/20 text-green-400';
+          className += 'bg-success/15 text-success';
         } else if (line.startsWith('-')) {
-          className += 'bg-red-900/20 text-red-400';
+          className += 'bg-error/15 text-error';
         } else if (line.startsWith('diff ')) {
-          className += 'bg-yellow-900/30 text-yellow-300 font-bold';
+          className += 'bg-warning/15 text-warning font-bold';
         }
 
         return (

@@ -230,6 +230,13 @@ export default function SessionHistory({
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [branchingId, setBranchingId] = useState<string | null>(null);
+  // 组件挂载状态，防止卸载后 setState
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => { isMountedRef.current = false; };
+  }, []);
 
   // 初始化加载
   useEffect(() => {
@@ -386,9 +393,9 @@ export default function SessionHistory({
         onSelectSession(detail);
       }
     } catch (e) {
-      console.error("恢复会话失败:", e);
+      if (isMountedRef.current) console.error("恢复会话失败:", e);
     } finally {
-      setRestoringId(null);
+      if (isMountedRef.current) setRestoringId(null);
     }
   };
 
@@ -401,6 +408,7 @@ export default function SessionHistory({
     if (deletingId) return;
     setDeletingId(deleteConfirm.sessionId);
     const success = await deleteSession(deleteConfirm.sessionId);
+    if (!isMountedRef.current) return;
     setDeletingId(null);
     if (!success) {
       setDeleteConfirm({ open: false, sessionId: "", sessionTitle: "" });
@@ -460,10 +468,12 @@ export default function SessionHistory({
         setBranchError("创建分支失败，请重试");
       }
     } catch (e) {
-      console.error("创建分支失败:", e);
-      setBranchError("创建分支失败，请重试");
+      if (isMountedRef.current) {
+        console.error("创建分支失败:", e);
+        setBranchError("创建分支失败，请重试");
+      }
     } finally {
-      setBranchingId(null);
+      if (isMountedRef.current) setBranchingId(null);
     }
   };
 

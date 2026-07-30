@@ -42,6 +42,8 @@ export default function SearchPanel({
   const inputRef = useRef<HTMLInputElement>(null);
   // 请求序号，防止旧请求结果覆盖新请求结果
   const requestSeqRef = useRef(0);
+  // 替换预览请求序号，防止旧请求结果覆盖新请求结果
+  const replaceSeqRef = useRef(0);
   // 组件挂载状态，防止卸载后 setState
   const isMountedRef = useRef(true);
 
@@ -153,20 +155,23 @@ export default function SearchPanel({
   // 替换预览
   const handlePreviewReplace = async () => {
     if (!query.trim() || !projectRoot) return;
+    const seq = ++replaceSeqRef.current;
     setIsReplacing(true);
     try {
       const previews = await invoke<ReplacePreview[]>(
         "replace_in_files",
         { path: projectRoot, pattern: query, replacement: replaceText, useRegex, filePattern: filePattern || null }
       );
+      if (seq !== replaceSeqRef.current || !isMountedRef.current) return;
       setReplacePreviews(previews);
       if (previews.length === 0) {
         toast("info", "无匹配结果");
       }
     } catch (e) {
+      if (seq !== replaceSeqRef.current || !isMountedRef.current) return;
       toast("error", `替换预览失败: ${e}`);
     }
-    setIsReplacing(false);
+    if (isMountedRef.current) setIsReplacing(false);
   };
 
   // 应用替换
@@ -175,14 +180,16 @@ export default function SearchPanel({
     setIsReplacing(true);
     try {
       const count = await invoke<number>("apply_replacements", { replacements: replacePreviews });
+      if (!isMountedRef.current) return;
       toast("success", `已替换 ${count} 个文件`);
       setReplacePreviews([]);
       setQuery("");
       onClose();
     } catch (e) {
+      if (!isMountedRef.current) return;
       toast("error", `替换失败: ${e}`);
     }
-    setIsReplacing(false);
+    if (isMountedRef.current) setIsReplacing(false);
   };
 
   if (!isOpen) return null;
@@ -203,11 +210,11 @@ export default function SearchPanel({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-start justify-center pt-[15vh]"
+      className="fixed inset-0 z-50 flex items-start justify-center pt-[15vh] bg-black/50"
       onClick={onClose}
     >
       <div
-        className="w-[600px] max-h-[500px] bg-surface-secondary border border-border rounded-lg shadow-2xl overflow-hidden flex flex-col"
+        className="w-[600px] max-w-[90vw] max-h-[500px] bg-surface-secondary border border-border rounded-lg shadow-2xl overflow-hidden flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 搜索模式切换 + 输入框 */}

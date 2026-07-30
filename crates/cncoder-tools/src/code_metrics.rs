@@ -576,7 +576,6 @@ impl CodeMetricsAnalyzer {
         while i < lines.len() {
             let line = lines[i].trim();
             if fn_pattern.is_match(line) {
-                eprintln!("DEBUG fn match at line {} (lang={:?}): '{}'", i, lang, line);
                 let start = i;
                 let mut depth = 0;
                 let mut found_open = false;
@@ -592,7 +591,7 @@ impl CodeMetricsAnalyzer {
                                 found_open = true;
                             }
                             '}' => {
-                                depth -= 1;
+                                if depth > 0 { depth -= 1; }
                                 if depth == 0 && found_open {
                                     lengths.push(j - start + 1);
                                     i = j + 1;
@@ -668,7 +667,7 @@ impl CodeMetricsAnalyzer {
                                 found_open = true;
                             }
                             '}' => {
-                                depth -= 1;
+                                if depth > 0 { depth -= 1; }
                                 if depth == 0 && found_open {
                                     end = j;
                                     break;
@@ -686,7 +685,7 @@ impl CodeMetricsAnalyzer {
                     j += 1;
                 }
                 if end == start {
-                    end = j.min(lines.len() - 1);
+                    end = j.min(lines.len().saturating_sub(1));
                 }
 
                 let fn_body: Vec<&str> = lines[start..=end].to_vec();
@@ -728,7 +727,7 @@ impl CodeMetricsAnalyzer {
                                 found_open = true;
                             }
                             '}' => {
-                                current_depth -= 1;
+                                if current_depth > 0 { current_depth -= 1; }
                                 if current_depth == 0 && found_open {
                                     depths.push(max_depth);
                                     fn_done = true;

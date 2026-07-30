@@ -35,6 +35,7 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "command_output"
     | "system"
     | "session_stats"
+    | "stream_keepalive"
     | "error"
     | "warning"
     | "done";
@@ -67,15 +68,19 @@ export function useAgent() {
     pendingRef.current = [];
     // 限制 events 数组大小，防止长会话内存泄漏
     // 保留最近 2000 条事件，旧事件已由 ChatPanel 的 processedEventCountRef 处理
+    let dropped = 0;
     setEvents(prev => {
       const next = prev.concat(batch);
       if (next.length > 2000) {
-        const dropped = next.length - 2000;
-        setDroppedEventCount(d => d + dropped);
+        dropped = next.length - 2000;
         return next.slice(-2000);
       }
       return next;
     });
+    // 在 updater 外部更新 droppedEventCount，避免 StrictMode 双重调用导致计数翻倍
+    if (dropped > 0) {
+      setDroppedEventCount(d => d + dropped);
+    }
   }, []);
 
   const push = useCallback((ev: AgentStreamEvent, immediate = false) => {

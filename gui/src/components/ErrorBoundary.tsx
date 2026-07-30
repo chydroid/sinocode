@@ -23,7 +23,7 @@ export class ErrorBoundary extends Component<Props, State> {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="flex flex-col items-center justify-center h-screen gap-4 bg-bg text-text">
+        <div className="flex flex-col items-center justify-center h-screen gap-4 bg-surface text-text">
           <h1 className="text-xl font-bold">应用发生错误</h1>
           <pre className="text-xs text-error max-w-[80%] overflow-auto whitespace-pre-wrap">
             {this.state.error?.message}

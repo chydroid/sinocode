@@ -917,6 +917,10 @@ fn disk_space(path: &PathBuf) -> Result<DiskInfo, String> {
             .to_str()
             .and_then(|s| s.chars().next())
             .map(|c| format!("{}:", c))
+            .filter(|d| {
+                // 严格校验：仅允许 [a-zA-Z]: 格式，防止 UNC 路径注入
+                d.len() == 2 && d.ends_with(':') && d.chars().next().unwrap().is_ascii_alphabetic()
+            })
             .unwrap_or_else(|| "C:".to_string());
 
         let output = std::process::Command::new("powershell")

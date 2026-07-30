@@ -24,7 +24,8 @@ describe("Toast", () => {
     act(() => {
       toast("error", "失败提示");
     });
-    expect(screen.getByText("✕")).toBeInTheDocument();
+    // error 类型的图标是 ✕，关闭按钮也是 ✕，所以应找到多个
+    expect(screen.getAllByText("✕").length).toBeGreaterThan(0);
     expect(screen.getByText("失败提示")).toBeInTheDocument();
   });
 

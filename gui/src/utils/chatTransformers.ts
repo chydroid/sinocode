@@ -164,6 +164,7 @@ export function rebuildDisplayItemsFromEvents(
       case "review_completed":
       case "simplify_started":
       case "simplify_completed":
+      case "session_stats":
         if (currentAssistantMessage) {
           items.push(currentAssistantMessage);
           currentAssistantMessage = null;
@@ -308,6 +309,7 @@ export function appendEvents(
       case "review_completed":
       case "simplify_started":
       case "simplify_completed":
+      case "session_stats":
         flushStreaming();
         const systemContent = event.content || event.line || "";
         if (systemContent.trim().length >= 2) {

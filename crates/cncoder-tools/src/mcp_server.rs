@@ -19,9 +19,9 @@ use crate::executor::ToolExecutor;
 use crate::registry::ToolRegistry;
 use crate::types::ToolContext;
 use serde::{Deserialize, Serialize};
-use std::io::{self, BufRead, Write};
 use std::sync::{Arc, RwLock};
-use tracing::{debug, error, info, warn};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tracing::{debug, info, warn};
 
 /// MCP 协议版本
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -209,30 +209,32 @@ impl McpServer {
 
     /// 运行 MCP Server，从 stdin 读取请求，向 stdout 写入响应
     ///
-    /// 阻塞当前线程，直到 stdin 关闭或收到退出信号。
+    /// 异步读取 stdin，不会阻塞 tokio worker 线程。
     pub async fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         info!("MCP Server 启动: {} v{}", self.config.name, self.config.version);
 
-        let stdin = io::stdin();
-        let mut stdout = io::stdout();
+        let stdin = tokio::io::stdin();
+        let mut stdout = tokio::io::stdout();
+        let mut reader = BufReader::new(stdin);
+        let mut line = String::new();
 
-        for line in stdin.lock().lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(e) => {
-                    error!("读取 stdin 失败: {}", e);
-                    break;
-                }
-            };
+        loop {
+            line.clear();
+            let bytes_read = reader.read_line(&mut line).await?;
+            if bytes_read == 0 {
+                // EOF: stdin 已关闭
+                break;
+            }
 
-            if line.trim().is_empty() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
 
-            debug!("收到请求: {}", line);
+            debug!("收到请求: {}", trimmed);
 
             // 解析 JSON-RPC 请求
-            let request: JsonRpcRequest = match serde_json::from_str(&line) {
+            let request: JsonRpcRequest = match serde_json::from_str(trimmed) {
                 Ok(r) => r,
                 Err(e) => {
                     let resp = JsonRpcResponse::error(
@@ -241,8 +243,9 @@ impl McpServer {
                         format!("Parse error: {}", e),
                     );
                     let resp_json = serde_json::to_string(&resp)?;
-                    writeln!(stdout, "{}", resp_json)?;
-                    stdout.flush()?;
+                    stdout.write_all(resp_json.as_bytes()).await?;
+                    stdout.write_all(b"\n").await?;
+                    stdout.flush().await?;
                     continue;
                 }
             };
@@ -254,8 +257,9 @@ impl McpServer {
             if request.id.is_some() {
                 let resp_json = serde_json::to_string(&response)?;
                 debug!("发送响应: {}", resp_json);
-                writeln!(stdout, "{}", resp_json)?;
-                stdout.flush()?;
+                stdout.write_all(resp_json.as_bytes()).await?;
+                stdout.write_all(b"\n").await?;
+                stdout.flush().await?;
             }
         }
 

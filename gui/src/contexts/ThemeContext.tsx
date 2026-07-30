@@ -69,9 +69,11 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
     const handler = () => {
-      if (!localStorage.getItem(THEME_KEY)) {
-        setThemeState(getSystemTheme());
-      }
+      try {
+        if (!localStorage.getItem(THEME_KEY)) {
+          setThemeState(getSystemTheme());
+        }
+      } catch {}
     };
     mediaQuery.addEventListener('change', handler);
     return () => mediaQuery.removeEventListener('change', handler);

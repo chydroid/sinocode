@@ -2,7 +2,7 @@ import { useState, useRef, useEffect, memo, useCallback, useMemo } from "react";
 import ReactMarkdown from "react-markdown";
 import { Virtuoso } from "react-virtuoso";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
-import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
+import { oneDark, oneLight } from "react-syntax-highlighter/dist/esm/styles/prism";
 import {
   FiSend,
   FiCpu,
@@ -36,6 +36,7 @@ import {
 } from "../utils/chatTransformers";
 import { detectAtReference, getTypeCandidates } from "../utils/refAutocomplete";
 import { useI18n } from "../i18n";
+import { useTheme } from "../hooks/useTheme";
 
 interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
@@ -91,7 +92,9 @@ interface ChatSession {
   isLoading: boolean;
 }
 
-const MarkdownContent = memo(({ content }: { content: string }) => (
+const MarkdownContent = memo(({ content }: { content: string }) => {
+  const { isDark } = useTheme();
+  return (
   <div className="prose prose-invert prose-sm max-w-none">
     <ReactMarkdown
       components={{
@@ -99,7 +102,7 @@ const MarkdownContent = memo(({ content }: { content: string }) => (
           const match = /language-(\w+)/.exec(className || "");
           return match ? (
             <SyntaxHighlighter
-              style={oneDark}
+              style={isDark ? oneDark : oneLight}
               language={match[1]}
               PreTag="div"
               {...props}
@@ -117,7 +120,8 @@ const MarkdownContent = memo(({ content }: { content: string }) => (
       {content}
     </ReactMarkdown>
   </div>
-));
+  );
+});
 
 interface MessageItemProps {
   item: ChatDisplayItem;
@@ -834,6 +838,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     try {
       await agent.sendMessage(trimmed, selectedModel, imagesToSend);
     } catch (err) {
+      if (!isMountedRef.current) return;
       console.error("发送消息失败:", err);
       // R9-BUG-004: 使用 instanceof Error 提取错误消息，处理非 Error 类型的异常
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -1387,8 +1392,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             key={session.id}
             className={`flex items-center gap-2 px-3 py-2 text-sm cursor-pointer border-r border-border whitespace-nowrap ${
               session.id === activeSessionId
-                ? "bg-bg-primary text-text-primary"
-                : "text-text-secondary hover:bg-bg-hover"
+                ? "bg-surface text-text border-b-2 border-b-accent"
+                : "text-text-secondary hover:bg-surface-hover"
             }`}
             aria-selected={session.id === activeSessionId}
             {...accessibleClick(() => {
@@ -1408,7 +1413,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   e.stopPropagation();
                   handleCloseSession(session.id);
                 }}
-                className="text-text-tertiary hover:text-text-primary"
+                className="text-text-tertiary hover:text-text rounded p-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
               >
                 <FiX className="w-3 h-3" />
               </button>
@@ -1417,7 +1422,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         ))}
         <button
           onClick={handleNewSession}
-          className="px-3 py-2 text-text-tertiary hover:text-text-primary"
+          className="px-3 py-2 text-text-tertiary hover:text-text rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           title={t("chat.new_session_short")}
         >
           <FiPlus className="w-4 h-4" />
@@ -1428,7 +1433,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           !replay && (
             <button
               onClick={() => startReplay(activeSessionId)}
-              className="flex items-center gap-1 text-xs px-2 py-1 ml-auto rounded bg-surface-hover text-text-secondary hover:bg-surface-active hover:text-text-primary transition-colors"
+              className="flex items-center gap-1 text-xs px-2 py-1 ml-auto rounded bg-surface-hover text-text-secondary hover:bg-surface-active hover:text-text transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
               title={t("chat.replay.tooltip")}
               aria-label={t("chat.replay.tooltip")}
             >

@@ -101,6 +101,7 @@ export default function TitleBar({
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           data-tooltip={dashboardVisible ? "返回编辑器" : "打开仪表盘"}
+          aria-label={dashboardVisible ? "返回编辑器" : "打开仪表盘"}
         >
           <FiGrid className="w-4 h-4" />
         </button>
@@ -112,6 +113,7 @@ export default function TitleBar({
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           data-tooltip={fileTreeCollapsed ? "显示文件树" : "隐藏文件树"}
+          aria-label={fileTreeCollapsed ? "显示文件树" : "隐藏文件树"}
         >
           <FiSidebar className="w-4 h-4" />
         </button>
@@ -123,6 +125,7 @@ export default function TitleBar({
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           data-tooltip={chatPanelCollapsed ? "显示 AI 面板" : "隐藏 AI 面板"}
+          aria-label={chatPanelCollapsed ? "显示 AI 面板" : "隐藏 AI 面板"}
         >
           <FiMessageSquare className="w-4 h-4" />
         </button>
@@ -146,6 +149,7 @@ export default function TitleBar({
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           data-tooltip="会话历史"
+          aria-label="会话历史"
         >
           <FiClock className="w-4 h-4" />
         </button>
@@ -157,6 +161,7 @@ export default function TitleBar({
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           data-tooltip="插件管理"
+          aria-label="插件管理"
         >
           <FiPackage className="w-4 h-4" />
         </button>
@@ -168,6 +173,7 @@ export default function TitleBar({
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           data-tooltip="持久化记忆"
+          aria-label="持久化记忆"
         >
           <FiDatabase className="w-4 h-4" />
         </button>
@@ -179,6 +185,7 @@ export default function TitleBar({
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           data-tooltip="任务树"
+          aria-label="任务树"
         >
           <FiList className="w-4 h-4" />
         </button>
@@ -190,6 +197,7 @@ export default function TitleBar({
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           data-tooltip="Git 面板"
+          aria-label="Git 面板"
         >
           <FiGitBranch className="w-4 h-4" />
         </button>
@@ -213,6 +221,7 @@ export default function TitleBar({
               : "text-text-secondary hover:bg-surface-hover hover:text-text"
           }`}
           data-tooltip="检查点 & Diff 查看器"
+          aria-label="检查点与 Diff 查看器"
         >
           <FiGitCommit className="w-4 h-4" />
         </button>
@@ -222,6 +231,7 @@ export default function TitleBar({
           onClick={handleOpenSettings}
           className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
           data-tooltip="设置"
+          aria-label="设置"
         >
           <FiSettings className="w-4 h-4" />
         </button>

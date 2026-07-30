@@ -4,6 +4,91 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.130] - 2026-07-30
+
+### 第18轮：UI 全面审查提升 + 前后端 Bug 修复（共 30+ 项修复）
+
+#### UI 设计质量提升
+
+##### R18-UI-001: Tailwind 缺失动画定义导致 Toast/Settings 动画失效 [High]
+- **tailwind.config.js**: 添加 `slide-in` 和 `slide-in-right` 动画及关键帧定义。Toast 通知的 `animate-slide-in` 和设置面板的 `animate-slide-in-right` 之前引用了未定义的动画类，导致过渡效果完全失效。
+
+##### R18-UI-002: 无效 Tailwind CSS 类名导致会话标签样式丢失 [High]
+- **ChatPanel.tsx**: `bg-bg-primary`、`bg-bg-hover`、`text-text-primary` 等类名在配置中不存在。修正为 `bg-surface`、`bg-surface-hover`、`text-text`，激活态添加 `border-b-2 border-b-accent` 增强视觉区分。
+
+##### R18-UI-003: ErrorBoundary 背景色类名无效 [High]
+- **ErrorBoundary.tsx**: `bg-bg` 改为 `bg-surface`，修复错误页面背景色丢失。
+
+##### R18-UI-004: 硬编码颜色未适配主题系统 [High]
+- **MemoryPanel.tsx**: 分类标签颜色从 `bg-blue-500/15 text-blue-400` 等改为 `bg-info/15 text-info` 等主题语义色，适配深色/浅色/高对比度主题。
+- **SymbolSearch.tsx**: 符号类型颜色从 `text-blue-400` 等改为 `text-info` 等语义色。
+- **Settings.tsx**: 验证状态标签从 `bg-green-500/20 text-green-500` 改为 `bg-success/20 text-success`。
+- **DiffViewer.tsx**: Diff 行颜色从 `bg-green-900/20 text-green-400` 等改为 `bg-success/15 text-success` 等语义色，同时修复 `text-gray-300`/`text-gray-500` 为 `text-text`/`text-text-tertiary`。
+
+##### R18-UI-005: 代码高亮主题不跟随应用主题 [Medium]
+- **ChatPanel.tsx**: `SyntaxHighlighter` 硬编码使用 `oneDark` 主题。改为根据 `useTheme()` 的 `isDark` 动态选择 `oneDark`/`oneLight`。
+
+##### R18-UI-006: 按钮缺少 focus-visible 键盘焦点状态 [High]
+- **index.css**: 为 `.btn-primary`、`.btn-secondary`、`.btn-danger` 添加 `focus-visible:ring-2` 样式。新增 `.btn-ghost`（图标按钮）、`.btn-success`、`.panel-header`、`.panel-title` 组件类。添加全局 `button:focus-visible` 样式确保所有按钮有键盘焦点反馈。
+
+##### R18-UI-007: 图标按钮缺少 aria-label 无障碍标签 [High]
+- **TitleBar.tsx**: 为全部 12 个工具栏按钮添加 `aria-label` 属性，屏幕阅读器可正确识别按钮用途。
+
+##### R18-UI-008: Tooltip 主题不适配 [Low]
+- **index.css**: Tooltip 从硬编码 `rgba(0,0,0,0.85)` 改为 `var(--surface-active)` 和 `var(--text)`，适配所有主题。
+
+##### R18-UI-009: 弹窗响应式布局和遮罩一致性 [Medium]
+- **SearchPanel.tsx/SymbolSearch.tsx**: 添加 `max-w-[90vw]` 防止小屏幕溢出。遮罩从透明改为 `bg-black/50`，z-index 统一为 `z-50`。
+
+#### 前端逻辑 Bug 修复
+
+##### R18-FE-001: useAgent setDroppedEventCount 在 setEvents updater 内调用 [High]
+- **useAgent.ts**: 在 `setEvents` updater 函数内调用 `setDroppedEventCount` 违反 React 设计原则，StrictMode 下会导致计数翻倍。将 dropped 计数逻辑移到 updater 外部。
+
+##### R18-FE-002: chatTransformers 未处理 session_stats 事件 [High]
+- **chatTransformers.ts**: `appendEvents` 和 `rebuildDisplayItemsFromEvents` 的 switch 语句中缺少 `session_stats` case，导致该事件被静默丢弃。添加处理逻辑。
+
+##### R18-FE-003: refAutocomplete lastIndexOf("@") 定位错误 [High]
+- **refAutocomplete.ts**: 当输入中存在多个 `@` 符号时，`lastIndexOf("@")` 可能定位到错误的 `@`。改用正则匹配的 `index` 精确定位 `@` 位置。
+
+##### R18-FE-004: SearchPanel 替换预览无竞态保护 [High]
+- **SearchPanel.tsx**: `handlePreviewReplace` 缺少请求序列号保护，快速点击时旧结果可能覆盖新结果。添加 `replaceSeqRef` 竞态保护，同时为 `handleApplyReplace` 添加 `isMountedRef` 检查。
+
+##### R18-FE-005: Settings 非原子性保存 [High]
+- **Settings.tsx**: 8 个 `set_config` 调用逐个执行，中途失败导致配置部分保存。改用 `Promise.allSettled` 并行发送所有请求，确保所有请求都被发出。
+
+##### R18-FE-006: ThemeContext 系统主题监听器未保护 localStorage [Medium]
+- **ThemeContext.tsx**: `mediaQuery.addEventListener` 的 handler 中 `localStorage.getItem` 未包裹 try-catch，隐私模式下会抛出异常。添加 try-catch 保护。
+
+##### R18-FE-007: SessionHistory 异步操作未检查 mounted 状态 [Medium]
+- **SessionHistory.tsx**: `handleRestore`、`handleDeleteConfirm`、`handleBranch` 三个函数在 await 后未检查 `isMountedRef`，组件卸载后 setState 触发 React 警告。添加 `isMountedRef` 检查。
+
+##### R18-FE-008: ChatPanel handleSend catch 块未检查 mounted [Medium]
+- **ChatPanel.tsx**: `sendMessage` 抛出异常后，catch 块中 `setSessions` 和 `toast` 未检查 `isMountedRef`。添加检查。
+
+##### R18-FE-009: useAgent stream_keepalive 事件类型不在联合类型中 [Low]
+- **useAgent.ts**: `stream_keepalive` 在 switch 中处理但不在 `AgentStreamEvent["type"]` 联合类型中。添加类型定义。
+
+##### R18-FE-010: AgentViewPanel 轮询频率未优化 [Medium]
+- **AgentViewPanel.tsx**: 无论是否有活跃子智能体都每 2 秒轮询。改为有活跃子智能体时 2 秒轮询，无活跃时 10 秒轮询，减少资源消耗。
+
+#### Rust 后端 Bug 修复
+
+##### R18-BE-001: 生产代码遗留 debug 打印 [Medium]
+- **code_metrics.rs:579**: `eprintln!("DEBUG fn match at line {}...")` 遗留在生产代码中，每次分析函数长度都向 stderr 输出调试信息。删除该行。
+
+##### R18-BE-002: 异步函数中使用阻塞式 stdin 读取 [Medium]
+- **mcp_server.rs:213-219**: `pub async fn run()` 内部使用 `stdin.lock().lines()` 同步阻塞读取，阻塞整个 tokio worker 线程。改用 `tokio::io::stdin()` + `AsyncBufReadExt::read_line()` 异步读取。
+
+##### R18-BE-003: 括号深度计数器可能变为负数 [Low]
+- **code_metrics.rs:594,670,730**: `depth -= 1` 在遇到未匹配的 `}` 时会使 depth 变为负数，可能导致函数体结束误判。添加 `if depth > 0` 守卫。
+
+##### R18-BE-004: lines.len() - 1 在边界条件下有下溢风险 [Low]
+- **code_metrics.rs:689**: `lines.len() - 1` 在 `lines` 为空时 panic（usize 下溢）。改为 `lines.len().saturating_sub(1)`。
+
+##### R18-BE-005: PowerShell 命令中 drive 参数注入风险 [Low]
+- **overnight.rs:916-920**: `drive` 来自路径首字符，UNC 路径以 `\\` 开头时会生成 `drive = "\:"` 注入到 PowerShell 命令。添加严格校验，仅允许 `[a-zA-Z]:` 格式。
+
 ## [0.1.129] - 2026-07-28
 
 ### 第17轮代码质量检查：API命名一致性、配置校验、资源限制、综合复查（共 9 项修复）
