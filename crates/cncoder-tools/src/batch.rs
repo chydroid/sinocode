@@ -594,7 +594,16 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
         if has_failure {
             if self.config.enable_rollback {
                 info!("执行回滚 ({} 个回滚操作)", self.rollback_stack.len());
-                let _ = self.rollback().await;
+                if let Err(rollback_err) = self.rollback().await {
+                    error!("回滚部分失败: {}", rollback_err);
+                    // 在结果中标记回滚失败，让调用方感知
+                    if let Some(last) = self.results.last_mut() {
+                        last.error = Some(format!(
+                            "操作失败且回滚部分失败: {}",
+                            rollback_err
+                        ));
+                    }
+                }
             } else {
                 warn!("事务失败但 enable_rollback=false，不回滚");
             }

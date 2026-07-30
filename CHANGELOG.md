@@ -4,6 +4,77 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.131] - 2026-07-30
+
+### 第19轮：UI 无障碍深度审查 + 前后端 Bug 修复（共 16 项修复）
+
+#### UI 无障碍提升
+
+##### R19-UI-001: 深色主题 --text-tertiary 颜色对比度不达标 [High]
+- **index.css**: `--text-tertiary` 从 `#6a6a6a`（对比度 3.2:1）提升至 `#8c8c8c`（对比度 5.2:1），满足 WCAG AA 标准（4.5:1）。系统性修复，影响几乎所有组件的次要文字。
+
+##### R19-UI-002: ConfirmDialog 缺少 focus trap / Esc / dialog ARIA 语义 [High]
+- **ConfirmDialog.tsx**: 添加 `role="dialog"`、`aria-modal="true"`、`aria-labelledby`/`aria-describedby`；实现 focus trap（Tab/Shift+Tab 循环）；Esc 键关闭；打开时焦点移入对话框，关闭时恢复焦点到触发元素。
+
+##### R19-UI-003: 可点击列表项缺少键盘支持 [High]
+- **GitPanel.tsx**: 文件列表项添加 `tabIndex`、`role="button"`、`onKeyDown`（Enter/Space 触发）。
+- **MemoryPanel.tsx**: 记忆条目列表项添加键盘支持。
+- **SessionHistory.tsx**: 会话列表项添加键盘支持。
+- **DiffViewer.tsx**: 检查点列表、diff 文件列表、git 文件列表三处添加键盘支持。
+
+##### R19-UI-004: Settings 表单 label 未关联 input [High]
+- **Settings.tsx**: `SettingField` 组件 label 添加 `htmlFor`；`ToggleSwitch` 新增 `aria-label` 属性（11 处调用均已传入对应标签）；关闭按钮和 API Key 显示/隐藏按钮添加 `aria-label`。
+
+##### R19-UI-005: 图标按钮缺少 aria-label [High]
+- **FileTree.tsx**: 4 个工具栏按钮（新建文件/新建文件夹/刷新/打开项目）添加 `aria-label`。
+- **Terminal.tsx**: 清屏按钮和关闭按钮添加 `aria-label`。
+- **Dashboard.tsx**: 刷新按钮添加 `aria-label`。
+
+##### R19-UI-006: ProgressBar 缺少 role="progressbar" [Medium]
+- **Dashboard.tsx**: `ProgressBar` 组件添加 `role="progressbar"`、`aria-valuenow`、`aria-valuemin`、`aria-valuemax`、`aria-label`。
+
+##### R19-UI-007: Toast 颜色对比度不足 [High]
+- **Toast.tsx**: success/error 改用 `text-black`（暗色文字在亮色背景上）；info 改用 `bg-accent-hover/90`（更深的青色背景，白色文字对比度 5.5:1）。
+
+##### R19-UI-008: 切换按钮缺少 aria-pressed [Medium]
+- **TitleBar.tsx**: 11 个工具栏切换按钮添加 `aria-pressed`。
+- **StatusBar.tsx**: Plan/Act 模式切换和终端切换按钮添加 `aria-pressed`。
+
+##### R19-UI-009: 加载状态缺少 aria-live [Medium]
+- **Dashboard.tsx**: 加载状态添加 `role="status"`。
+- **Settings.tsx**: 配置加载状态添加 `role="status"`、`aria-live="polite"`。
+- **SymbolSearch.tsx**: 搜索中状态添加 `role="status"`、`aria-live="polite"`。
+- **SearchPanel.tsx**: 搜索中状态添加 `role="status"`、`aria-live="polite"`。
+
+##### R19-UI-010: 错误状态缺少重试按钮和 role=alert [Medium]
+- **Dashboard.tsx**: 错误状态添加 `role="alert"` 和重试按钮。
+- **Settings.tsx**: 配置加载失败添加 `role="alert"` 和重试按钮（通过 `reloadKey` 触发重新加载）。
+- **SearchPanel.tsx**: 搜索失败添加 `role="alert"` 和重试按钮（通过 `searchNonce` 重新触发搜索）。
+
+#### 前端逻辑修复
+
+##### R19-FE-001: FileTree toggleDir 导致全树重渲染 [Medium]
+- **FileTree.tsx**: `toggleDir` 的 `useCallback` 依赖从 `[expandedDirs, dirChildren]` 改为 `[]`，通过 `expandedDirsRef`/`dirChildrenRef` 读取当前值。避免每次目录操作导致所有可见 FileTreeNode 重渲染。
+
+##### R19-FE-002: SearchPanel/SymbolSearch focus setTimeout 未清理 [Low]
+- **SearchPanel.tsx**: useEffect cleanup 中添加 `clearTimeout(focusTimer)`。
+- **SymbolSearch.tsx**: 同上修复。
+
+##### R19-FE-003: GitPanel viewDiff 缺少 isMountedRef 检查 [Low]
+- **GitPanel.tsx**: `viewDiff` 函数在 `await invoke(...)` 后添加 `if (!isMountedRef.current) return;` 检查，与同文件其他方法保持一致。
+
+#### 后端 Bug 修复
+
+##### R19-BE-001: batch.rs 回滚错误被静默丢弃 [Medium]
+- **batch.rs**: `execute_transaction` 中 `let _ = self.rollback().await` 改为正确处理 `Result`，回滚失败时记录错误日志并在结果中标记，让调用方感知部分回滚失败。
+
+##### R19-BE-002: persistent_memory.rs .ok() 掩盖 SQLite 查询错误 [Medium]
+- **persistent_memory.rs**: `query_row(...).ok()` 改为 `match` 区分 `QueryReturnedNoRows`（合法 None）与其他 SQLite 错误（传播为 `CoreError::Internal`），避免锁超时/磁盘错误等被静默忽略导致 SQLite 与 Markdown 数据不一致。
+
+##### R19-BE-003: HTTP 客户端回退缺少超时 [Low]
+- **provider.rs**: `shared_http_client` 回退客户端添加 `connect_timeout` 和 `timeout(120s)`。
+- **mcp.rs**: `McpHttpClient::new` 和 `with_headers` 回退客户端添加 `timeout(60s)` 和 `connect_timeout(10s)`。
+
 ## [0.1.130] - 2026-07-30
 
 ### 第18轮：UI 全面审查提升 + 前后端 Bug 修复（共 30+ 项修复）

@@ -143,6 +143,7 @@ export default function FileTree() {
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
   const expandedDirsRef = useRef(expandedDirs);
   const [dirChildren, setDirChildren] = useState<Map<string, FileEntry[]>>(new Map());
+  const dirChildrenRef = useRef(dirChildren);
   const [rootPath, setRootPath] = useState<string>("");
   const rootPathRef = useRef(rootPath);
   const [refreshing, setRefreshing] = useState(false);
@@ -152,6 +153,7 @@ export default function FileTree() {
   // 保持 ref 与 state 同步，供稳定回调使用
   useEffect(() => { rootPathRef.current = rootPath; }, [rootPath]);
   useEffect(() => { expandedDirsRef.current = expandedDirs; }, [expandedDirs]);
+  useEffect(() => { dirChildrenRef.current = dirChildren; }, [dirChildren]);
   useEffect(() => { refreshingRef.current = refreshing; }, [refreshing]);
 
   // 启动时从配置恢复项目根目录
@@ -291,9 +293,11 @@ export default function FileTree() {
   }, [refreshTree]);
 
   // 切换目录展开/折叠
+  // R19-FE-001: 使用 ref 读取 expandedDirs/dirChildren，使回调引用稳定（依赖 []），
+  // 避免 FileTreeNode 因 onToggleDir 引用变化而全树重渲染
   const toggleDir = useCallback(
     async (path: string) => {
-      const isExpanded = expandedDirs.has(path);
+      const isExpanded = expandedDirsRef.current.has(path);
       setExpandedDirs((prev) => {
         const next = new Set(prev);
         if (next.has(path)) {
@@ -304,7 +308,7 @@ export default function FileTree() {
         return next;
       });
       // 展开时加载子目录内容
-      if (!isExpanded && !dirChildren.has(path)) {
+      if (!isExpanded && !dirChildrenRef.current.has(path)) {
         try {
           const entries = await invoke<FileEntry[]>("list_files", { path });
           setDirChildren((prev) => {
@@ -317,7 +321,7 @@ export default function FileTree() {
         }
       }
     },
-    [expandedDirs, dirChildren]
+    []
   );
 
   // 右键菜单
@@ -493,6 +497,7 @@ export default function FileTree() {
           <button
             className="p-1 hover:bg-surface-active rounded"
             title="新建文件"
+            aria-label="新建文件"
             onClick={() => handleNewFile()}
           >
             <FiPlus className="w-3.5 h-3.5" />
@@ -500,6 +505,7 @@ export default function FileTree() {
           <button
             className="p-1 hover:bg-surface-active rounded"
             title="新建文件夹"
+            aria-label="新建文件夹"
             onClick={() => handleNewFolder()}
           >
             <FiFolderPlus className="w-3.5 h-3.5" />
@@ -507,6 +513,7 @@ export default function FileTree() {
           <button
             className={`p-1 hover:bg-surface-active rounded ${refreshing ? "opacity-50 cursor-not-allowed" : ""}`}
             title="刷新文件树"
+            aria-label="刷新文件树"
             onClick={refreshTree}
             disabled={refreshing}
           >
@@ -515,6 +522,7 @@ export default function FileTree() {
           <button
             className="p-1 hover:bg-surface-active rounded"
             title="打开项目文件夹"
+            aria-label="打开项目"
             onClick={handleOpenFolder}
           >
             <FiFolder className="w-3.5 h-3.5" />

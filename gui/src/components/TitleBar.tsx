@@ -102,6 +102,7 @@ export default function TitleBar({
           }`}
           data-tooltip={dashboardVisible ? "返回编辑器" : "打开仪表盘"}
           aria-label={dashboardVisible ? "返回编辑器" : "打开仪表盘"}
+          aria-pressed={dashboardVisible}
         >
           <FiGrid className="w-4 h-4" />
         </button>
@@ -114,6 +115,7 @@ export default function TitleBar({
           }`}
           data-tooltip={fileTreeCollapsed ? "显示文件树" : "隐藏文件树"}
           aria-label={fileTreeCollapsed ? "显示文件树" : "隐藏文件树"}
+          aria-pressed={!fileTreeCollapsed}
         >
           <FiSidebar className="w-4 h-4" />
         </button>
@@ -126,6 +128,7 @@ export default function TitleBar({
           }`}
           data-tooltip={chatPanelCollapsed ? "显示 AI 面板" : "隐藏 AI 面板"}
           aria-label={chatPanelCollapsed ? "显示 AI 面板" : "隐藏 AI 面板"}
+          aria-pressed={!chatPanelCollapsed}
         >
           <FiMessageSquare className="w-4 h-4" />
         </button>
@@ -138,6 +141,7 @@ export default function TitleBar({
           }`}
           data-tooltip={focusMode ? "退出纯交互模式 (Ctrl+Shift+M)" : "纯交互模式 (Ctrl+Shift+M)"}
           aria-label="切换纯交互模式"
+          aria-pressed={focusMode}
         >
           <FiMaximize className="w-4 h-4" />
         </button>
@@ -150,6 +154,7 @@ export default function TitleBar({
           }`}
           data-tooltip="会话历史"
           aria-label="会话历史"
+          aria-pressed={sessionHistoryActive}
         >
           <FiClock className="w-4 h-4" />
         </button>
@@ -162,6 +167,7 @@ export default function TitleBar({
           }`}
           data-tooltip="插件管理"
           aria-label="插件管理"
+          aria-pressed={pluginManagerActive}
         >
           <FiPackage className="w-4 h-4" />
         </button>
@@ -174,6 +180,7 @@ export default function TitleBar({
           }`}
           data-tooltip="持久化记忆"
           aria-label="持久化记忆"
+          aria-pressed={memoryPanelActive}
         >
           <FiDatabase className="w-4 h-4" />
         </button>
@@ -186,6 +193,7 @@ export default function TitleBar({
           }`}
           data-tooltip="任务树"
           aria-label="任务树"
+          aria-pressed={taskTreeActive}
         >
           <FiList className="w-4 h-4" />
         </button>
@@ -198,6 +206,7 @@ export default function TitleBar({
           }`}
           data-tooltip="Git 面板"
           aria-label="Git 面板"
+          aria-pressed={gitPanelActive}
         >
           <FiGitBranch className="w-4 h-4" />
         </button>
@@ -210,6 +219,7 @@ export default function TitleBar({
           }`}
           data-tooltip="子智能体视图"
           aria-label="切换子智能体视图"
+          aria-pressed={agentViewActive}
         >
           <FiCpu className="w-4 h-4" />
         </button>
@@ -222,6 +232,7 @@ export default function TitleBar({
           }`}
           data-tooltip="检查点 & Diff 查看器"
           aria-label="检查点与 Diff 查看器"
+          aria-pressed={diffViewerActive}
         >
           <FiGitCommit className="w-4 h-4" />
         </button>

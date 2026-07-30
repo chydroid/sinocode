@@ -114,6 +114,7 @@ export default function GitPanel({ onClose }: GitPanelProps) {
   const viewDiff = useCallback(async (file: string) => {
     try {
       const diff = await invoke<string>("git_diff", { file });
+      if (!isMountedRef.current) return;
       setDiffContent(diff);
       setDiffFile(file);
     } catch (err) {
@@ -386,6 +387,9 @@ export default function GitPanel({ onClose }: GitPanelProps) {
                   isSelected ? "bg-accent/20" : "hover:bg-surface-hover"
                 }`}
                 onClick={() => toggleFileSelect(entry.file)}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleFileSelect(entry.file); } }}
+                tabIndex={0}
+                role="button"
               >
                 <input
                   type="checkbox"

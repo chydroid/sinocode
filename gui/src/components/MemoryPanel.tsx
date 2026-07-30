@@ -369,6 +369,9 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
               <li
                 key={entry.id}
                 onClick={() => setSelectedEntry(entry)}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelectedEntry(entry); } }}
+                tabIndex={0}
+                role="button"
                 className={`px-3 py-2 cursor-pointer transition-colors ${
                   selectedEntry?.id === entry.id
                     ? "bg-surface-active"

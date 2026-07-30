@@ -289,6 +289,7 @@ export default function Settings({ onClose }: SettingsProps) {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
   const [savingKey, setSavingKey] = useState<SettingKey | null>(null);
   const [savedKey, setSavedKey] = useState<SettingKey | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("model");
@@ -488,7 +489,7 @@ export default function Settings({ onClose }: SettingsProps) {
         clearTimeout(savedKeyTimerRef.current);
       }
     };
-  }, []);
+  }, [reloadKey]);
 
   // Save a single config key
   const saveConfig = useCallback(async (key: SettingKey, value: string) => {
@@ -1282,6 +1283,7 @@ export default function Settings({ onClose }: SettingsProps) {
                   setShowInternationalModels(v);
                   saveConfig("show_international_models", String(v));
                 }}
+                label="显示国际模型提供商"
               />
             </SettingField>
 
@@ -1480,6 +1482,7 @@ export default function Settings({ onClose }: SettingsProps) {
                   onClick={() => setShowApiKey(prev => ({ ...prev, [modelDraft.default_provider]: !prev[modelDraft.default_provider] }))}
                   className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text transition-colors"
                   title={showApiKey[modelDraft.default_provider] ? "隐藏" : "显示"}
+                  aria-label={showApiKey[modelDraft.default_provider] ? "隐藏密钥" : "显示密钥"}
                 >
                   <FiEye className="w-3.5 h-3.5" />
                 </button>
@@ -1712,6 +1715,7 @@ export default function Settings({ onClose }: SettingsProps) {
               <ToggleSwitch
                 checked={config.plan_mode ?? false}
                 onChange={(v) => updateConfig("plan_mode", v)}
+                label="计划模式"
               />
             </SettingField>
 
@@ -1724,6 +1728,7 @@ export default function Settings({ onClose }: SettingsProps) {
               <ToggleSwitch
                 checked={config.auto_approve_low_risk ?? true}
                 onChange={(v) => updateConfig("auto_approve_low_risk", v)}
+                label="自动审批低风险"
               />
             </SettingField>
 
@@ -1819,6 +1824,7 @@ export default function Settings({ onClose }: SettingsProps) {
               <ToggleSwitch
                 checked={config.extended_thinking_enabled ?? false}
                 onChange={(v) => updateConfig("extended_thinking_enabled", v)}
+                label="扩展思考"
               />
             </SettingField>
 
@@ -1851,6 +1857,7 @@ export default function Settings({ onClose }: SettingsProps) {
               <ToggleSwitch
                 checked={config.auto_lint_after_edit ?? false}
                 onChange={(v) => updateConfig("auto_lint_after_edit", v)}
+                label={t("settings.agent.auto_lint")}
               />
             </SettingField>
 
@@ -1863,6 +1870,7 @@ export default function Settings({ onClose }: SettingsProps) {
               <ToggleSwitch
                 checked={config.auto_test_after_edit ?? false}
                 onChange={(v) => updateConfig("auto_test_after_edit", v)}
+                label={t("settings.agent.auto_test")}
               />
             </SettingField>
 
@@ -1875,6 +1883,7 @@ export default function Settings({ onClose }: SettingsProps) {
               <ToggleSwitch
                 checked={config.auto_commit_after_task ?? false}
                 onChange={(v) => updateConfig("auto_commit_after_task", v)}
+                label={t("settings.agent.auto_commit")}
               />
             </SettingField>
 
@@ -1887,6 +1896,7 @@ export default function Settings({ onClose }: SettingsProps) {
               <ToggleSwitch
                 checked={config.auto_fix_after_edit ?? false}
                 onChange={(v) => updateConfig("auto_fix_after_edit", v)}
+                label={t("settings.agent.auto_fix")}
               />
             </SettingField>
 
@@ -1984,6 +1994,7 @@ export default function Settings({ onClose }: SettingsProps) {
               <ToggleSwitch
                 checked={config.network_enabled ?? true}
                 onChange={(v) => updateConfig("network_enabled", v)}
+                label="网络访问"
               />
             </SettingField>
 
@@ -1996,6 +2007,7 @@ export default function Settings({ onClose }: SettingsProps) {
               <ToggleSwitch
                 checked={config.strict_mode ?? false}
                 onChange={(v) => updateConfig("strict_mode", v)}
+                label="沙箱严格模式"
               />
             </SettingField>
 
@@ -2148,6 +2160,7 @@ export default function Settings({ onClose }: SettingsProps) {
                   setAutoFormat(v);
                   try { localStorage.setItem("cncoder:autoFormat", String(v)); } catch { /* ignore */ }
                 }}
+                label="保存时自动格式化"
               />
             </SettingField>
           </div>
@@ -2425,6 +2438,7 @@ export default function Settings({ onClose }: SettingsProps) {
             onClick={onClose}
             className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
             title="关闭"
+            aria-label="关闭"
           >
             <FiX className="w-4 h-4" />
           </button>
@@ -2453,17 +2467,23 @@ export default function Settings({ onClose }: SettingsProps) {
           {/* Right content area */}
           <div className="flex-1 overflow-y-auto px-5 py-4">
             {isLoading && (
-              <div className="flex flex-col items-center justify-center py-12 text-text-tertiary">
+              <div className="flex flex-col items-center justify-center py-12 text-text-tertiary" role="status" aria-live="polite">
                 <FiLoader className="w-6 h-6 animate-spin mb-2" />
                 <span className="text-sm">加载配置中...</span>
               </div>
             )}
 
             {error && !isLoading && (
-              <div className="flex flex-col items-center justify-center py-12">
+              <div className="flex flex-col items-center justify-center py-12" role="alert">
                 <FiAlertCircle className="w-8 h-8 text-error mb-2" />
                 <span className="text-sm text-error mb-1">加载配置失败</span>
-                <span className="text-xs text-text-tertiary">{error}</span>
+                <span className="text-xs text-text-tertiary mb-3">{error}</span>
+                <button
+                  onClick={() => { setIsLoading(true); setError(null); setReloadKey(k => k + 1); }}
+                  className="px-3 py-1.5 text-xs rounded bg-accent text-white hover:bg-accent/90 transition-colors"
+                >
+                  重试
+                </button>
               </div>
             )}
 
@@ -2508,7 +2528,7 @@ function SettingField({
   return (
     <div>
       <div className="flex items-center gap-2 mb-1">
-        <label className="text-sm font-medium text-text">{label}</label>
+        <label className="text-sm font-medium text-text" htmlFor={`setting-${label}`}>{label}</label>
         {saving && (
           <FiLoader className="w-3 h-3 text-text-tertiary animate-spin" />
         )}
@@ -2526,15 +2546,18 @@ function SettingField({
 function ToggleSwitch({
   checked,
   onChange,
+  label,
 }: {
   checked: boolean;
   onChange: (value: boolean) => void;
+  label?: string;
 }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
+      aria-label={label}
       onClick={() => onChange(!checked)}
       className={`relative w-9 h-5 rounded-full transition-colors ${
         checked ? "bg-accent" : "bg-surface-active"

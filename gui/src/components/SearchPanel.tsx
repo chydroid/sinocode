@@ -39,6 +39,7 @@ export default function SearchPanel({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState(false);
+  const [searchNonce, setSearchNonce] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   // 请求序号，防止旧请求结果覆盖新请求结果
   const requestSeqRef = useRef(0);
@@ -57,16 +58,18 @@ export default function SearchPanel({
   // 打开时重置并聚焦
   useEffect(() => {
     isMountedRef.current = true;
+    let focusTimer: ReturnType<typeof setTimeout>;
     if (isOpen) {
       setQuery("");
       setResults([]);
       setSelectedIndex(0);
       setReplacePreviews([]);
       if (initialMode) setMode(initialMode);
-      setTimeout(() => inputRef.current?.focus(), 50);
+      focusTimer = setTimeout(() => inputRef.current?.focus(), 50);
     }
     return () => {
       isMountedRef.current = false;
+      clearTimeout(focusTimer);
     };
   }, [isOpen, initialMode]);
 
@@ -134,7 +137,7 @@ export default function SearchPanel({
     }, 300);
 
     return () => clearTimeout(debounce);
-  }, [query, mode, projectRoot]);
+  }, [query, mode, projectRoot, searchNonce]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.nativeEvent.isComposing) return;
@@ -369,13 +372,24 @@ export default function SearchPanel({
           ) : (
             <>
               {isSearching && (
-                <div className="text-center text-text-tertiary text-sm py-4">
+                <div className="text-center text-text-tertiary text-sm py-4" role="status" aria-live="polite">
                   搜索中...
                 </div>
               )}
               {!isSearching && results.length === 0 && query.trim() && (
-                <div className={`text-center text-sm py-4 ${searchError ? "text-error" : "text-text-tertiary"}`}>
+                <div
+                  className={`text-center text-sm py-4 ${searchError ? "text-error" : "text-text-tertiary"}`}
+                  role={searchError ? "alert" : undefined}
+                >
                   {searchError ? "搜索失败，请重试" : "无结果"}
+                  {searchError && (
+                    <button
+                      onClick={() => { setSearchError(false); setSearchNonce((n) => n + 1); }}
+                      className="ml-2 px-2 py-0.5 text-xs rounded bg-accent text-white hover:bg-accent/90 transition-colors"
+                    >
+                      重试
+                    </button>
+                  )}
                 </div>
               )}
               {!isSearching && results.length === 0 && !query.trim() && (

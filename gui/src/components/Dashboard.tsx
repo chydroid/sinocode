@@ -90,9 +90,16 @@ function BarChart({
 }
 
 // 进度条组件
-function ProgressBar({ percent, color }: { percent: number; color: string }) {
+function ProgressBar({ percent, color, label }: { percent: number; color: string; label: string }) {
   return (
-    <div className="w-full h-2 bg-surface-active rounded-full overflow-hidden">
+    <div
+      className="w-full h-2 bg-surface-active rounded-full overflow-hidden"
+      role="progressbar"
+      aria-valuenow={Math.round(percent)}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-label={label}
+    >
       <div
         className={`h-full rounded-full transition-all duration-500 ${color}`}
         style={{ width: `${Math.min(percent, 100)}%` }}
@@ -201,7 +208,7 @@ export default function Dashboard() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center h-full text-text-secondary">
+      <div className="flex items-center justify-center h-full text-text-secondary" role="status">
         <div className="text-center">
           <div className="animate-spin w-8 h-8 border-2 border-accent border-t-transparent rounded-full mx-auto mb-3" />
           <p>加载仪表盘数据...</p>
@@ -212,8 +219,15 @@ export default function Dashboard() {
 
   if (error || !stats) {
     return (
-      <div className="flex items-center justify-center h-full text-error">
+      <div className="flex flex-col items-center justify-center h-full text-error gap-3" role="alert">
         <p>加载失败: {error}</p>
+        <button
+          onClick={handleRefresh}
+          disabled={refreshing}
+          className="px-3 py-1.5 text-sm text-text bg-surface-hover hover:bg-surface-active rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          {refreshing ? "重试中..." : "重试"}
+        </button>
       </div>
     );
   }
@@ -296,6 +310,7 @@ export default function Dashboard() {
           disabled={refreshing}
           className="p-2 text-text-secondary hover:text-text hover:bg-surface-hover rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           title="刷新数据"
+          aria-label="刷新数据"
         >
           <FiRefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
         </button>
@@ -348,6 +363,7 @@ export default function Dashboard() {
                 <ProgressBar
                   percent={inputPercent}
                   color="bg-accent"
+                  label="输入/输出 Token 分配"
                 />
               </div>
               <span className="text-xs text-text-secondary w-24 text-right">
@@ -373,6 +389,7 @@ export default function Dashboard() {
                     <ProgressBar
                       percent={(tokens / modelMax) * 100}
                       color="bg-accent"
+                      label={`Token 使用量：${model}`}
                     />
                   </div>
                 ))}
@@ -478,6 +495,7 @@ export default function Dashboard() {
                     ? "bg-warning"
                     : "bg-success"
                 }
+                label="预算使用"
               />
             </div>
           )}
@@ -568,7 +586,7 @@ export default function Dashboard() {
                       </span>
                       <span className="text-text-secondary">{tool.count} 次</span>
                     </div>
-                    <ProgressBar percent={percent} color="bg-accent" />
+                    <ProgressBar percent={percent} color="bg-accent" label={`工具使用次数：${tool.name}`} />
                   </div>
                 );
               })}

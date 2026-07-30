@@ -420,8 +420,8 @@ impl PersistentMemoryStore {
         });
 
         // PERSIST-BUG-002 修复：先查询条目信息，用于同步删除 Markdown 章节
-        let entry_info: Option<(MemoryCategory, Option<String>)> = conn
-            .query_row(
+        // 区分 "行不存在"（合法 None）与 "查询出错"（应传播错误）
+        let entry_info: Option<(MemoryCategory, Option<String>)> = match conn.query_row(
                 "SELECT category, task_id FROM memories WHERE id = ?1",
                 params![id],
                 |row| {
@@ -437,8 +437,15 @@ impl PersistentMemoryStore {
                     };
                     Ok((category, task_id))
                 },
-            )
-            .ok();
+            ) {
+            Ok(info) => Some(info),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => {
+                return Err(CoreError::Internal(format!(
+                    "查询记忆条目信息失败: {}", e
+                )));
+            }
+        };
 
         let affected = conn
             .execute("DELETE FROM memories WHERE id = ?1", params![id])

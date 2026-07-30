@@ -171,6 +171,7 @@ export default function StatusBar({
               : "bg-success/15 text-success"
           }`}
           title={mode === "plan" ? "Plan 模式：仅规划不执行（点击切换）" : "Act 模式：规划并执行（点击切换）"}
+          aria-pressed={mode === "act"}
         >
           <FiZap className="w-3 h-3" />
           <span className="uppercase font-semibold">{mode}</span>
@@ -319,6 +320,7 @@ export default function StatusBar({
                 : "hover:bg-surface-hover"
             }`}
             title="切换终端 (Ctrl+`)"
+            aria-pressed={terminalOpen}
           >
             <FiTerminal className="w-3 h-3" />
             <span>终端</span>

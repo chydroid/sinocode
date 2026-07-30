@@ -8,9 +8,9 @@ export interface ToastItem {
 }
 
 const TOAST_STYLES = {
-  success: 'bg-success/90 text-white',
-  error: 'bg-error/90 text-white',
-  info: 'bg-accent/90 text-white',
+  success: 'bg-success/90 text-black',
+  error: 'bg-error/90 text-black',
+  info: 'bg-accent-hover/90 text-white',
   warning: 'bg-warning/90 text-black',
 };
 

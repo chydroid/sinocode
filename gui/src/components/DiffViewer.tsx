@@ -321,6 +321,9 @@ const CheckpointMode: React.FC = () => {
                   <li
                     key={cp.id}
                     onClick={() => handleCheckpointClick(cp.id)}
+                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleCheckpointClick(cp.id); } }}
+                    tabIndex={0}
+                    role="button"
                     className={`px-3 py-2 cursor-pointer text-xs border-l-2 ${
                       isActive
                         ? 'bg-accent/20 border-accent'
@@ -377,6 +380,9 @@ const CheckpointMode: React.FC = () => {
                       <li
                         key={f.path}
                         onClick={() => setSelectedFile(f.path)}
+                        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelectedFile(f.path); } }}
+                        tabIndex={0}
+                        role="button"
                         className={`px-3 py-1.5 cursor-pointer text-xs flex items-center justify-between ${
                           selectedFile === f.path
                             ? 'bg-accent/20'
@@ -559,6 +565,9 @@ const GitDiffMode: React.FC = () => {
               <li
                 key={f.path}
                 onClick={() => setSelectedFile(f.path)}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelectedFile(f.path); } }}
+                tabIndex={0}
+                role="button"
                 className={`px-3 py-1.5 cursor-pointer text-xs flex items-center gap-2 ${
                   selectedFile === f.path
                     ? 'bg-accent/20'

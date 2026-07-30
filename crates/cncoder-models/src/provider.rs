@@ -885,7 +885,14 @@ pub fn shared_http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         build_shared_client_builder()
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .unwrap_or_else(|_| {
+                // 回退客户端也必须配置超时，防止无限阻塞
+                reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+                    .timeout(std::time::Duration::from_secs(120))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            })
     })
 }
 

@@ -51,14 +51,16 @@ export default function SymbolSearch({ isOpen, onClose, onOpenFile, workingDir }
 
   useEffect(() => {
     isMountedRef.current = true;
+    let focusTimer: ReturnType<typeof setTimeout>;
     if (isOpen) {
       setQuery("");
       setResults([]);
       setSelectedIndex(0);
-      setTimeout(() => inputRef.current?.focus(), 50);
+      focusTimer = setTimeout(() => inputRef.current?.focus(), 50);
     }
     return () => {
       isMountedRef.current = false;
+      clearTimeout(focusTimer);
     };
   }, [isOpen]);
 
@@ -149,7 +151,7 @@ export default function SymbolSearch({ isOpen, onClose, onOpenFile, workingDir }
         </div>
         <div className="overflow-y-auto flex-1">
           {isSearching && (
-            <div className="text-center text-text-tertiary text-sm py-4">搜索中...</div>
+            <div className="text-center text-text-tertiary text-sm py-4" role="status" aria-live="polite">搜索中...</div>
           )}
           {!isSearching && results.length === 0 && query.trim() && (
             <div className="text-center text-text-tertiary text-sm py-4">

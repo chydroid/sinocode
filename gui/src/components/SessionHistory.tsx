@@ -517,6 +517,9 @@ export default function SessionHistory({
         className="px-3 py-2 border-b border-border/50 hover:bg-surface-hover/50 cursor-pointer transition-colors"
         onClick={() => handleSessionClick(session)}
         onContextMenu={(e) => handleContextMenu(e, session)}
+        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleSessionClick(session); } }}
+        tabIndex={0}
+        role="button"
       >
         <div className="flex items-start gap-2">
           <FiMessageSquare className="w-3.5 h-3.5 text-accent flex-shrink-0 mt-0.5" />

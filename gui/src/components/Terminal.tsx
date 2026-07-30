@@ -118,6 +118,7 @@ export default function Terminal({ onClose }: TerminalProps) {
             className="p-1 opacity-60 hover:opacity-100 transition-opacity"
             onClick={clearOutputs}
             title="清屏 (Ctrl+L)"
+            aria-label="清屏"
           >
             <FiTrash2 className="w-3.5 h-3.5" />
           </button>
@@ -125,6 +126,7 @@ export default function Terminal({ onClose }: TerminalProps) {
             className="p-1 opacity-60 hover:opacity-100 transition-opacity"
             onClick={onClose}
             title="关闭终端"
+            aria-label="关闭终端"
           >
             <FiChevronDown className="w-3.5 h-3.5" />
           </button>
