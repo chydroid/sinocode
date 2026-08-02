@@ -24,13 +24,15 @@ import {
   FiLoader,
   FiAlertCircle,
   FiExternalLink,
+  FiFile,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
 import type { SessionDetail, SymbolInfo, RefCandidate } from "../types";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { accessibleClick } from "../utils/a11y";
+import { extractFilePaths } from "./Editor";
 import {
   type ChatDisplayItem,
   getItemId,
@@ -68,6 +70,8 @@ const FILE_EDITING_TOOLS = new Set<string>([
   "write_file",
   "edit_file",
   "multi_edit",
+  "multi_file_edit",
+  "hash_edit",
   "syntax_aware_edit",
   "insert_at_line",
   "replace_lines",
@@ -336,10 +340,13 @@ const MessageItem = memo(
         );
       case "assistant":
         return (
-          <div className="flex flex-col items-start">
+          <div className="flex flex-col items-start fade-in">
             <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-surface-hover text-text">
               {isStreaming ? (
-                <p className="whitespace-pre-wrap">{item.content}</p>
+                <p className="whitespace-pre-wrap">
+                  {item.content}
+                  <span className="streaming-cursor" />
+                </p>
               ) : (
                 <MarkdownContent content={item.content} />
               )}
@@ -356,18 +363,23 @@ const MessageItem = memo(
           acceptRejectState === "none" &&
           !!onAccept &&
           !!onReject;
+        // P3-盲区三：多文件编辑工具的文件列表（点击可跳转到 Editor 的 diff 标签）
+        const multiFiles = item.tool_name === "multi_file_edit" && item.status === "success"
+          ? extractFilePaths(item.tool_args)
+          : [];
+        const showMultiFileSummary = multiFiles.length > 1;
         return (
-          <div className="flex flex-col items-start">
-            <div className="my-1 border border-border rounded bg-surface-active/50">
+          <div className="flex flex-col items-start fade-in">
+            <div className={`my-1 border rounded bg-surface-active/50 transition-colors ${item.status === "error" ? "border-error/30" : isFileEditing ? "border-accent/20" : "border-border"}`}>
               <div
-                className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-xs"
+                className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-xs hover:bg-surface-hover/50 transition-colors rounded-t"
                 aria-expanded={isExpanded}
                 {...accessibleClick(() => onToggleExpand(toggleId))}
               >
-                {isExpanded ? <FiChevronDown className="w-3 h-3" /> : <FiChevronRight className="w-3 h-3" />}
-                <FiCpu className="w-3 h-3 text-warning" />
-                <span className="font-mono text-warning">{item.tool_name}</span>
-                {item.status === "running" && <span className="text-warning animate-pulse">{t("chat.tool.running")}</span>}
+                {isExpanded ? <FiChevronDown className="w-3 h-3 text-text-tertiary" /> : <FiChevronRight className="w-3 h-3 text-text-tertiary" />}
+                <FiCpu className={`w-3 h-3 ${item.status === "error" ? "text-error" : item.status === "success" ? "text-success" : "text-warning"}`} />
+                <span className={`font-mono ${item.status === "error" ? "text-error" : item.status === "success" ? "text-text-secondary" : "text-warning"}`}>{item.tool_name}</span>
+                {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
                 {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
                 {item.status === "error" && <span className="text-error">{t("chat.tool.error")}</span>}
                 {acceptRejectState === "accepted" && (
@@ -378,6 +390,11 @@ const MessageItem = memo(
                 {acceptRejectState === "rejected" && (
                   <span className="text-text-tertiary flex items-center gap-0.5">
                     <FiRotateCcw className="w-3 h-3" /> {t("chat.rejected")}
+                  </span>
+                )}
+                {isFileEditing && item.tool_name !== "delete_file" && item.status === "success" && (
+                  <span className="text-accent/70 text-[10px]" title="Diff 预览已在编辑器中打开">
+                    · Diff 预览
                   </span>
                 )}
               </div>
@@ -391,6 +408,27 @@ const MessageItem = memo(
                         : JSON.stringify(item.tool_args, null, 2)}
                     </pre>
                   </div>
+                  {showMultiFileSummary && (
+                    <div className="mt-2 pt-2 border-t border-border">
+                      <span className="text-text-tertiary">修改的文件 ({multiFiles.length}):</span>
+                      <div className="mt-1 space-y-0.5">
+                        {multiFiles.map((fp) => {
+                          const fn = fp.split(/[/\\]/).pop() || fp;
+                          return (
+                            <button
+                              key={fp}
+                              onClick={() => emit("focus-editor-tab", { filePath: fp })}
+                              className="flex items-center gap-1 text-text-secondary hover:text-text hover:bg-surface-hover rounded px-1 py-0.5 w-full text-left"
+                            >
+                              <FiFile className="w-3 h-3 shrink-0" />
+                              <span>{fn}</span>
+                              <span className="text-text-tertiary truncate ml-1 text-[10px]">{fp}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
               {showAcceptReject && (

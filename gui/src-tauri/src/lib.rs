@@ -2430,11 +2430,56 @@ async fn inline_completion(
     let end_line = (cursor_line + context_lines / 2).min(lines.len());
     let context = lines[start_line..end_line].join("\n");
 
+    // P3-盲区七：尝试从 CodeGraph 获取当前文件的符号上下文，增强补全质量
+    // CodeGraph 提供已定义的函数/类/方法签名，让 LLM 能引用已有符号而非重新定义
+    let symbol_context = {
+        let project_root = state.project_root.read().await.clone();
+        let codegraph_db = std::path::Path::new(&project_root)
+            .join(".codegraph")
+            .join("codegraph.db");
+        if codegraph_db.exists() {
+            match cncoder_codegraph::CodeGraph::init_or_open(std::path::Path::new(&project_root)) {
+                Ok(cg) => {
+                    match cg.queries().get_nodes_by_file(&request.file_path) {
+                        Ok(nodes) if !nodes.is_empty() => {
+                            let symbols: Vec<String> = nodes
+                                .iter()
+                                .take(20)
+                                .filter_map(|n| {
+                                    let sig = n.signature.as_deref()
+                                        .unwrap_or(&n.name);
+                                    if sig.is_empty() {
+                                        None
+                                    } else {
+                                        Some(format!("  {} ({})", sig, n.kind.as_str()))
+                                    }
+                                })
+                                .collect();
+                            if !symbols.is_empty() {
+                                format!(
+                                    "\n\n当前文件已定义的符号（供参考，不要重复定义）:\n{}",
+                                    symbols.join("\n")
+                                )
+                            } else {
+                                String::new()
+                            }
+                        }
+                        _ => String::new(),
+                    }
+                }
+                Err(_) => String::new(),
+            }
+        } else {
+            String::new()
+        }
+    };
+
     let prompt = format!(
-        "你是一名 {} 编程助手。请根据以下光标位置的上下文，只给出接下来要补全的代码片段，不要解释，不要重复已有内容。\n\n文件: {}\n上下文:\n{}\n\n光标位于第 {} 行第 {} 列。请只输出补全代码:",
+        "你是一名 {} 编程助手。请根据以下光标位置的上下文，只给出接下来要补全的代码片段，不要解释，不要重复已有内容。\n\n文件: {}\n上下文:\n{}{}\n\n光标位于第 {} 行第 {} 列。请只输出补全代码:",
         language,
         request.file_path,
         context,
+        symbol_context,
         request.cursor_line + 1,
         request.cursor_column + 1
     );
@@ -2447,6 +2492,61 @@ async fn inline_completion(
     .with_temperature(0.2);
 
     let start = std::time::Instant::now();
+
+    // P2-盲区六：优先使用快速模型（Groq > DeepSeek > Ollama），降低补全延迟
+    // Groq 推理延迟 ~200ms，DeepSeek ~500ms，Ollama 本地 ~100ms
+    let fast_priority = [
+        cncoder_models::ProviderType::Groq,
+        cncoder_models::ProviderType::DeepSeek,
+        cncoder_models::ProviderType::Ollama,
+    ];
+
+    for ptype in &fast_priority {
+        for name in router.list_providers() {
+            if let Some(provider) = router.get_provider(name) {
+                if provider.provider_type() == *ptype {
+                    if let Some(models) = router.list_models(name) {
+                        if let Some(first_model) = models.first() {
+                            let mut req = chat_request.clone();
+                            req.model = first_model.clone();
+                            tracing::info!(
+                                "内联补全使用快速模型: {} / {}",
+                                name,
+                                first_model
+                            );
+                            match provider.chat(req).await {
+                                Ok(response) => {
+                                    let completion = response
+                                        .choices
+                                        .first()
+                                        .map(|c| c.message.content.as_text())
+                                        .unwrap_or_default();
+                                    let completion = clean_completion(&completion, language);
+                                    return Ok(InlineCompletionResponse {
+                                        completion,
+                                        confidence: 0.85,
+                                        model: response.model,
+                                        latency_ms: start.elapsed().as_millis() as u64,
+                                    });
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "快速补全模型 {} 失败，尝试下一个: {}",
+                                        name,
+                                        e
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 回退到默认路由（使用主模型）
+    tracing::info!("内联补全回退到默认路由");
     match router.route_and_chat(&prompt, chat_request).await {
         Ok(response) => {
             let completion = response
@@ -2454,14 +2554,7 @@ async fn inline_completion(
                 .first()
                 .map(|c| c.message.content.as_text())
                 .unwrap_or_default();
-            // 去除可能的代码块标记
-            let completion = completion
-                .trim_start_matches("```")
-                .trim_start_matches(&format!("{}\n", language))
-                .trim_start_matches("plaintext\n")
-                .trim_end_matches("```")
-                .trim()
-                .to_string();
+            let completion = clean_completion(&completion, language);
             Ok(InlineCompletionResponse {
                 completion,
                 confidence: 0.85,
@@ -2471,6 +2564,17 @@ async fn inline_completion(
         }
         Err(e) => Err(format!("补全失败: {}", e)),
     }
+}
+
+/// 清理模型返回的补全文本：去除代码块标记和语言前缀
+fn clean_completion(completion: &str, language: &str) -> String {
+    completion
+        .trim_start_matches("```")
+        .trim_start_matches(&format!("{}\n", language))
+        .trim_start_matches("plaintext\n")
+        .trim_end_matches("```")
+        .trim()
+        .to_string()
 }
 
 /// 内联 AI 编辑（Ctrl+K）

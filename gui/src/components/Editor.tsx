@@ -8,7 +8,7 @@ import * as monaco from "monaco-editor";
 loader.config({ monaco });
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo, FiChevronRight } from "react-icons/fi";
+import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo, FiChevronRight, FiColumns, FiAlignJustify, FiPlus, FiMinus } from "react-icons/fi";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { useInlineCompletion } from "../hooks/useInlineCompletion";
@@ -128,6 +128,92 @@ function shouldTriggerCompletion(
   return true;
 }
 
+// 需要触发 diff 预览的编辑工具集合
+const EDIT_TOOLS = new Set([
+  "write_file",
+  "edit_file",
+  "multi_edit",
+  "multi_file_edit",
+  "hash_edit",
+  "syntax_aware_edit",
+  "insert_at_line",
+  "replace_lines",
+]);
+
+// 文件操作工具集合（显示操作摘要通知，而非内容 diff）
+const FILE_OP_TOOLS = new Set([
+  "delete_file",
+  "move_file",
+  "copy_file",
+  "create_directory",
+]);
+
+// 从工具参数中提取文件路径（支持单文件和多文件编辑）
+// 导出供 ChatPanel 的多文件 diff 摘要使用
+export function extractFilePaths(args: unknown): string[] {
+  let obj: Record<string, unknown>;
+  if (typeof args === "string") {
+    try {
+      obj = JSON.parse(args);
+    } catch {
+      return [];
+    }
+  } else if (args && typeof args === "object") {
+    obj = args as Record<string, unknown>;
+  } else {
+    return [];
+  }
+
+  // Case 1: 顶层 file_path 或 path（write_file/edit_file/multi_edit 等）
+  const singlePath = (obj.file_path as string) || (obj.path as string);
+  if (singlePath) return [singlePath];
+
+  // Case 2: edits 数组（multi_file_edit，每个 edit 有独立 file_path）
+  if (Array.isArray(obj.edits)) {
+    const paths = obj.edits
+      .map((e: Record<string, unknown>) => (e?.file_path as string) || (e?.path as string))
+      .filter((p): p is string => typeof p === "string");
+    if (paths.length > 0) return [...new Set(paths)]; // 去重
+  }
+
+  // Case 3: source/destination（move_file/copy_file 使用此参数格式）
+  const source = obj.source as string | undefined;
+  const destination = obj.destination as string | undefined;
+  if (source || destination) {
+    return [source, destination].filter((p): p is string => typeof p === "string");
+  }
+
+  return [];
+}
+
+// 计算 diff 统计：新增行数和删除行数（基于集合差集，O(n+m) 近似）
+function computeDiffStats(original: string, modified: string): { additions: number; deletions: number } {
+  if (!original && !modified) return { additions: 0, deletions: 0 };
+  if (!original) return { additions: modified.split("\n").length, deletions: 0 };
+  if (!modified) return { additions: 0, deletions: original.split("\n").length };
+  const origLines = original.split("\n");
+  const modLines = modified.split("\n");
+  const origSet = new Map<string, number>();
+  for (const line of origLines) {
+    origSet.set(line, (origSet.get(line) || 0) + 1);
+  }
+  const modSet = new Map<string, number>();
+  for (const line of modLines) {
+    modSet.set(line, (modSet.get(line) || 0) + 1);
+  }
+  let additions = 0;
+  let deletions = 0;
+  for (const [line, count] of modSet) {
+    const origCount = origSet.get(line) || 0;
+    if (count > origCount) additions += count - origCount;
+  }
+  for (const [line, count] of origSet) {
+    const modCount = modSet.get(line) || 0;
+    if (count > modCount) deletions += count - modCount;
+  }
+  return { additions, deletions };
+}
+
 export default function EditorPanel() {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTab, setActiveTab] = useState<string | null>(null);
@@ -136,8 +222,8 @@ export default function EditorPanel() {
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
   const monacoRef = useRef<Monaco | null>(null);
   const providerRef = useRef<ReturnType<Monaco["languages"]["registerInlineCompletionsProvider"]> | null>(null);
-  // 跟踪待处理的 diff 操作：call_id -> { filePath, originalContent }
-  const pendingDiffs = useRef<Map<string, { filePath: string; originalContent: string }>>(new Map());
+  // 跟踪待处理的 diff 操作：call_id -> [{ filePath, originalContent }]（支持多文件编辑）
+  const pendingDiffs = useRef<Map<string, Array<{ filePath: string; originalContent: string }>>>(new Map());
   // 使用 ref 持有最新 tabs，避免事件监听器频繁重建
   const tabsRef = useRef<Tab[]>([]);
   const activeTabRef = useRef<string | null>(null);
@@ -147,6 +233,8 @@ export default function EditorPanel() {
   const { isDark, isHighContrast } = useTheme();
   // 编辑器字号状态（支持 Ctrl+= / Ctrl+- / Ctrl+0 缩放）
   const [fontSize, setFontSize] = useState(14);
+  // Diff 视图模式：split（分屏对比）或 inline（内联 +/- 标记）
+  const [diffViewMode, setDiffViewMode] = useState<"split" | "inline">("split");
   // 光标位置（用于面包屑栏显示）
   const [cursorPosition, setCursorPosition] = useState<{ line: number; column: number }>({ line: 1, column: 1 });
   // Ctrl+K 内联编辑状态
@@ -309,29 +397,41 @@ export default function EditorPanel() {
 
           // 工具调用开始：记录文件路径和当前内容
           if (event_type === "tool_call_started") {
-            const toolName = data?.tool_name;
-            if (toolName === "write_file" || toolName === "edit_file") {
+            const toolName = data?.tool_name as string | undefined;
+            if (toolName && EDIT_TOOLS.has(toolName)) {
               const callId = data?.call_id as string | undefined;
-              const args = data?.arguments;
-              const filePath =
-                typeof args === "string"
-                  ? (() => {
-                      try {
-                        return JSON.parse(args)?.file_path || JSON.parse(args)?.path;
-                      } catch {
-                        return undefined;
-                      }
-                    })()
-                  : (args as Record<string, unknown>)?.file_path as string | undefined
-                    || (args as Record<string, unknown>)?.path as string | undefined;
-              if (callId && filePath) {
-                // 查找已打开的标签，保存当前内容作为 diff 原始内容
-                const existingTab = tabsRef.current.find((t) => t.path === filePath);
-                if (existingTab) {
-                  pendingDiffs.current.set(callId, {
-                    filePath,
-                    originalContent: existingTab.content,
-                  });
+              const filePaths = extractFilePaths(data?.arguments);
+              if (callId && filePaths.length > 0) {
+                const entries: Array<{ filePath: string; originalContent: string }> = [];
+                const unopenedPaths: string[] = [];
+
+                // 第一遍：同步收集已打开标签的内容，立即设置 pendingDiffs 避免竞态
+                for (const filePath of filePaths) {
+                  const existingTab = tabsRef.current.find((t) => t.path === filePath);
+                  if (existingTab) {
+                    entries.push({ filePath, originalContent: existingTab.content });
+                  } else {
+                    unopenedPaths.push(filePath);
+                  }
+                }
+                // 立即写入 pendingDiffs（即使部分条目尚未读取，避免 tool_call_finished 时竞态）
+                pendingDiffs.current.set(callId, entries);
+
+                // 第二遍：异步读取未打开文件的内容，追加到 pendingDiffs
+                for (const filePath of unopenedPaths) {
+                  try {
+                    const content = await invoke<string>("read_file", { path: filePath });
+                    const existing = pendingDiffs.current.get(callId);
+                    if (existing) {
+                      existing.push({ filePath, originalContent: content });
+                    }
+                  } catch {
+                    const existing = pendingDiffs.current.get(callId);
+                    if (existing) {
+                      // 文件可能不存在（新建文件场景），originalContent 设为空字符串
+                      existing.push({ filePath, originalContent: "" });
+                    }
+                  }
                 }
               }
             }
@@ -340,35 +440,67 @@ export default function EditorPanel() {
           // 工具调用结束：进入 diff 模式
           if (event_type === "tool_call_finished") {
             const callId = data?.call_id as string | undefined;
-            const toolName = data?.tool_name;
-            if (callId && (toolName === "write_file" || toolName === "edit_file")) {
+            const toolName = data?.tool_name as string | undefined;
+            if (callId && toolName && EDIT_TOOLS.has(toolName)) {
               const pending = pendingDiffs.current.get(callId);
               if (pending) {
                 pendingDiffs.current.delete(callId);
                 if (!mounted) return;
-                try {
-                  // 从磁盘读取修改后的内容
-                  const newContent = await invoke<string>("read_file", {
-                    path: pending.filePath,
-                  });
-                  if (!mounted) return;
-                  setTabs((prev) =>
-                    prev.map((tab) =>
-                      tab.path === pending.filePath
-                        ? {
-                            ...tab,
-                            content: newContent,
-                            diffOriginalContent: pending.originalContent,
-                            isDiffMode: true,
-                          }
-                        : tab
-                    )
-                  );
-                  setActiveTab(pending.filePath);
-                } catch (e) {
-                  console.error("读取修改后文件失败:", e);
-                  toast("error", `读取修改后文件失败: ${e}`);
+                for (const entry of pending) {
+                  try {
+                    // 从磁盘读取修改后的内容
+                    const newContent = await invoke<string>("read_file", {
+                      path: entry.filePath,
+                    });
+                    if (!mounted) return;
+                    const fileName = entry.filePath.split(/[/\\]/).pop() || entry.filePath;
+                    setTabs((prev) => {
+                      const existing = prev.find((t) => t.path === entry.filePath);
+                      if (existing) {
+                        // 更新已有标签：进入 diff 模式
+                        return prev.map((tab) =>
+                          tab.path === entry.filePath
+                            ? {
+                                ...tab,
+                                content: newContent,
+                                diffOriginalContent: entry.originalContent,
+                                isDiffMode: true,
+                              }
+                            : tab
+                        );
+                      } else {
+                        // P1-盲区二：为未打开的文件创建新标签并直接进入 diff 模式
+                        return [...prev, {
+                          path: entry.filePath,
+                          name: fileName,
+                          content: newContent,
+                          originalContent: newContent,
+                          language: detectLanguage(fileName),
+                          diffOriginalContent: entry.originalContent,
+                          isDiffMode: true,
+                        }];
+                      }
+                    });
+                    setActiveTab(entry.filePath);
+                  } catch (e) {
+                    console.error("读取修改后文件失败:", e);
+                    toast("error", `读取修改后文件失败: ${e}`);
+                  }
                 }
+              }
+            }
+            // 文件操作（删除/移动/复制/建目录）：显示操作摘要通知
+            if (callId && toolName && FILE_OP_TOOLS.has(toolName)) {
+              const filePaths = extractFilePaths(data?.arguments);
+              if (filePaths.length > 0) {
+                const opMap: Record<string, string> = {
+                  delete_file: "删除文件",
+                  move_file: "移动文件",
+                  copy_file: "复制文件",
+                  create_directory: "创建目录",
+                };
+                const opDesc = opMap[toolName] || toolName;
+                toast("info", `${opDesc}: ${filePaths.join(", ")}`);
               }
             }
           }
@@ -397,6 +529,26 @@ export default function EditorPanel() {
       // 此前 cleanup 函数未清理 pendingDiffs，若组件在工具调用进行中卸载，
       // pendingDiffs 中的条目永远不会被清理。
       pendingDiffs.current.clear();
+    };
+  }, []);
+
+  // 监听 focus-editor-tab 事件：ChatPanel 的多文件 diff 摘要点击文件时触发
+  // 切换到对应文件的 diff 标签页
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    const setup = async () => {
+      unlisten = await listen<{ filePath: string }>("focus-editor-tab", (event) => {
+        const { filePath } = event.payload;
+        if (filePath) {
+          setActiveTab(filePath);
+        }
+      });
+    };
+    setup().catch((err) => {
+      console.error("Failed to listen focus-editor-tab:", err);
+    });
+    return () => {
+      unlisten?.();
     };
   }, []);
 
@@ -820,36 +972,62 @@ export default function EditorPanel() {
       </div>
 
       {/* Diff 操作栏 */}
-      {currentTab?.isDiffMode && (
+      {currentTab?.isDiffMode && (() => {
+        const stats = computeDiffStats(currentTab.diffOriginalContent || "", currentTab.content);
+        return (
         <div className="flex items-center gap-2 px-3 py-1.5 bg-surface-secondary border-b border-border">
-          <span className="text-xs text-accent font-medium">Diff 模式</span>
-          <span className="text-xs text-text-tertiary">— AI 修改了此文件</span>
+          <span className="text-xs text-accent font-medium flex items-center gap-1">
+            <FiCode className="w-3.5 h-3.5" />
+            Diff
+          </span>
+          {/* Diff 统计 */}
+          <span className="text-xs flex items-center gap-1.5">
+            <span className="text-success flex items-center gap-0.5 font-mono">
+              <FiPlus className="w-3 h-3" />{stats.additions}
+            </span>
+            <span className="text-error flex items-center gap-0.5 font-mono">
+              <FiMinus className="w-3 h-3" />{stats.deletions}
+            </span>
+          </span>
           <div className="flex-1" />
+          {/* 分屏/内联切换 */}
+          <button
+            onClick={() => setDiffViewMode(prev => prev === "split" ? "inline" : "split")}
+            className="flex items-center gap-1 px-2 py-0.5 text-xs bg-surface-hover text-text-secondary rounded hover:bg-surface-active hover:text-text transition-all"
+            aria-label={diffViewMode === "split" ? "切换到内联视图" : "切换到分屏视图"}
+            title={diffViewMode === "split" ? "切换到内联视图" : "切换到分屏视图"}
+          >
+            {diffViewMode === "split" ? <FiAlignJustify className="w-3 h-3" /> : <FiColumns className="w-3 h-3" />}
+            {diffViewMode === "split" ? "内联" : "分屏"}
+          </button>
+          <div className="w-px h-4 bg-border" />
           <button
             onClick={() => acceptDiff(currentTab.path)}
-            className="flex items-center gap-1 px-2 py-0.5 text-xs bg-success/20 text-success rounded hover:bg-success/30 transition-colors"
+            className="flex items-center gap-1 px-2.5 py-0.5 text-xs bg-success/15 text-success rounded hover:bg-success/25 hover:shadow-sm transition-all font-medium"
             aria-label="接受全部 AI 修改"
           >
             <FiCheck className="w-3 h-3" />
-            接受全部
+            接受
           </button>
           <button
             onClick={() => rejectDiff(currentTab.path)}
-            className="flex items-center gap-1 px-2 py-0.5 text-xs bg-error/20 text-error rounded hover:bg-error/30 transition-colors"
+            className="flex items-center gap-1 px-2.5 py-0.5 text-xs bg-error/15 text-error rounded hover:bg-error/25 hover:shadow-sm transition-all font-medium"
             aria-label="拒绝全部 AI 修改"
           >
             <FiXCircle className="w-3 h-3" />
-            拒绝全部
+            拒绝
           </button>
           <button
             onClick={() => toggleDiffMode(currentTab.path)}
-            className="px-2 py-0.5 text-xs bg-surface-hover text-text-secondary rounded hover:bg-surface-active transition-colors"
+            className="p-1 text-xs text-text-tertiary hover:text-text hover:bg-surface-active rounded transition-all"
             aria-label="关闭 Diff 视图"
+            title="关闭 Diff"
           >
-            关闭 Diff
+            <FiX className="w-3 h-3" />
           </button>
         </div>
-      )}
+        );
+      })()}
 
       {/* 面包屑导航栏 + 字号控制 */}
       {currentTab && (
@@ -919,7 +1097,7 @@ export default function EditorPanel() {
                 // DiffEditor 仅用于审查变更，设为只读避免用户编辑丢失
                 // （DiffEditor 未绑定 onChange，编辑不会回写到 tab.content）
                 readOnly: true,
-                renderSideBySide: true,
+                renderSideBySide: diffViewMode === "split",
                 fontSize,
                 fontFamily: '"JetBrains Mono", "Fira Code", monospace',
                 minimap: { enabled: true },

@@ -4,6 +4,94 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.0] - 2026-08-02
+
+### 正式发布：UX 精致化 + Inline 补全优化 + Diff 预览完善 + 安全加固
+
+从 Alpha 阶段升级到正式发布版本。本轮完成 UX 精致度提升、Inline 补全优化、Diff 预览全面覆盖、多文件批量 diff 面板、CodeGraph 上下文集成，以及 3 项安全/健壮性修复。
+
+#### UX 精致化提升
+
+##### UX-001: Diff 视觉精致度 — inline/split 切换 + 统计摘要 + 工具栏精致化
+- **Editor.tsx**：新增 `diffViewMode` 状态（"split" | "inline"），支持分屏/内联 diff 视图一键切换。
+- **Editor.tsx**：新增 `computeDiffStats` 函数，基于行级集合差集计算 +X/-Y 变更统计，O(n+m) 复杂度。
+- **Editor.tsx**：重新设计 Diff 工具栏：图标化布局 + 绿色加号/红色减号统计 + 分屏/内联切换按钮 + 分隔线 + 精致化 Accept/Reject/Close 按钮。
+- **DiffEditor**：`renderSideBySide` 从硬编码 `true` 改为 `diffViewMode === "split"` 动态切换。
+
+##### UX-002: 流式输出光标动画
+- **index.css**：新增 `@keyframes cursor-blink` 动画 + `.streaming-cursor` 类（2px 宽度、accent 色、1s 闪烁）。
+- **ChatPanel.tsx**：流式输出（isStreaming）文本末尾添加 `<span className="streaming-cursor" />`，实现打字机光标效果。
+
+##### UX-003: 工具调用卡片视觉层级
+- **ChatPanel.tsx**：工具卡片添加 `fade-in` 入场动画。
+- **ChatPanel.tsx**：卡片边框按状态着色（error=红色边框、file editing=accent 边框、default=标准边框）。
+- **ChatPanel.tsx**：工具图标按状态着色（error=红、success=绿、running=黄）。
+- **ChatPanel.tsx**：运行状态从 `animate-pulse` 改为 `subtle-pulse`（更柔和的 1.5s 脉冲）。
+- **ChatPanel.tsx**：Diff 预览指示器使用 accent 色 + 10px 字号，更精致。
+
+##### UX-004: 全局过渡动画 + 滚动条美化
+- **index.css**：新增 `fade-in`（0.2s 淡入+上移）、`slide-down`（0.25s 展开）、`subtle-pulse`（1.5s 脉冲）动画。
+- **index.css**：新增 `.diff-stat-add` / `.diff-stat-del` 样式类。
+- **index.css**：WebKit 滚动条美化（8px 宽、圆角、半透明、hover 加深）。
+
+#### Inline 补全优化
+
+##### INLINE-001: LRU 缓存
+- **useInlineCompletion.ts**：新增 djb2 哈希函数 + LRU 缓存（60s TTL、50 条上限、按时间戳淘汰）。
+- 缓存命中时跳过 `invoke("inline_completion")` 网络请求，直接返回缓存结果。
+
+##### INLINE-002: 快速模型自动选择
+- **lib.rs `inline_completion`**：优先使用快速模型（Groq > DeepSeek > Ollama），降低补全延迟。
+- 遍历已配置提供商，按优先级匹配 `ProviderType`，使用提供商首个模型调用 `provider.chat()`。
+- 全部快速模型失败时回退到 `router.route_and_chat()` 默认路由。
+- 提取 `clean_completion` 辅助函数消除重复代码。
+
+##### INLINE-003: CodeGraph 符号上下文集成
+- **lib.rs `inline_completion`**：从 CodeGraph 数据库查询当前文件的已定义符号（函数/类/方法签名）。
+- 将符号签名注入补全 prompt（"当前文件已定义的符号（供参考，不要重复定义）"），提升补全质量。
+- 通过 `state.project_root` 定位 `.codegraph/codegraph.db`，`CodeGraph::init_or_open` 打开数据库，`get_nodes_by_file` 查询符号。
+
+#### Diff 预览完善
+
+##### DIFF-001: 扩展 diff 工具覆盖（2 → 8 种）
+- **Editor.tsx**：`EDIT_TOOLS` 集合从 `write_file`/`edit_file` 扩展到 8 种编辑工具（含 `multi_edit`/`multi_file_edit`/`hash_edit`/`syntax_aware_edit`/`insert_at_line`/`replace_lines`）。
+- **Editor.tsx**：`FILE_OP_TOOLS` 集合（`delete_file`/`move_file`/`copy_file`/`create_directory`）显示操作摘要 toast 通知。
+
+##### DIFF-002: 未打开文件自动读取 + 新标签创建
+- **Editor.tsx**：`tool_call_started` 时若文件未在编辑器中打开，主动 `invoke("read_file")` 读取内容作为 diff 基线。
+- **Editor.tsx**：`tool_call_finished` 时为未打开的文件创建新标签页并直接进入 diff 模式。
+
+##### DIFF-003: 竞态条件修复
+- **Editor.tsx**：`tool_call_started` 改为两遍策略——先同步收集已打开标签条目并立即 `pendingDiffs.set()`，再异步读取未打开文件追加。避免 `tool_call_finished` 在 `await read_file` 完成前触发导致 diff 丢失。
+
+##### DIFF-004: 多文件批量 diff 面板
+- **Editor.tsx**：导出 `extractFilePaths` 函数，支持 3 种参数格式（`file_path`/`path`、`edits[]` 数组、`source`/`destination`）。
+- **Editor.tsx**：新增 `focus-editor-tab` 事件监听，收到事件后 `setActiveTab` 切换到对应 diff 标签。
+- **ChatPanel.tsx**：`multi_file_edit` 工具成功后展开区显示可点击文件列表，点击发送 `focus-editor-tab` 事件跳转 Editor diff 标签。
+- **ChatPanel.tsx**：`FILE_EDITING_TOOLS` 同步新增 `multi_file_edit`/`hash_edit`。
+
+##### DIFF-005: extractFilePaths 参数格式修复
+- **Editor.tsx**：`extractFilePaths` 新增 Case 3 处理 `move_file`/`copy_file` 的 `source`/`destination` 参数格式。
+
+#### 安全/健壮性修复
+
+##### FIX-001: Mermaid XSS 防护
+- **MermaidDiagram.tsx**：`mermaid.initialize` 显式设置 `securityLevel: "strict"`，配合 `dangerouslySetInnerHTML` 防止 XSS。
+
+##### FIX-002: storage 原子写修复
+- **storage.rs `write_json_atomic`**：临时文件命名从 `with_extension("json.tmp")` 改为 `with_file_name` 追加 `.tmp`，避免非 .json 路径命名错误；rename 失败时 `remove_file` 清理临时文件。
+
+##### FIX-003: pricing 缓存刷新 Drop guard
+- **pricing.rs `schedule_refresh`**：新增 `RefreshGuard` Drop guard，确保 panic/取消时 `REFRESH_IN_FLIGHT` 标志重置，避免永久阻塞缓存刷新。
+
+#### 版本号
+
+##### VER-001: 版本号 bump 0.1.132 → 1.0.0
+- **所有 Rust crate Cargo.toml**（cncoder-core/codegraph/models/plugins/sandbox/server/tools/cli/gui）：版本号统一 bump 至 1.0.0。
+- **gui/package.json**、**gui/src-tauri/tauri.conf.json**：版本号 bump 至 1.0.0。
+- **Cargo.toml**（workspace 根）：版本注释 bump 至 1.0.0。
+- **README.md**：项目状态从 🟡 Alpha 升级为 🟢 Stable，Phase 7/8 标记为完成。
+
 ## [0.1.132] - 2026-08-02
 
 ### 第20轮：新功能扩展（模型定价/进程标题/Mermaid/Skill 安装/配置向导）+ 前后端 Bug 修复（共 18 项）

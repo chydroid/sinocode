@@ -2,6 +2,18 @@ import { invoke } from "@tauri-apps/api/core";
 import { useState, useCallback, useRef, useEffect } from "react";
 import type { InlineCompletionResponse } from "../types";
 
+// 简单哈希函数（djb2），用于生成内容指纹作为缓存键——快速、无 crypto 依赖
+function contentHash(content: string): string {
+  let hash = 5381;
+  for (let i = 0; i < content.length; i++) {
+    hash = ((hash << 5) + hash + content.charCodeAt(i)) | 0;
+  }
+  return hash.toString(36);
+}
+
+const CACHE_TTL = 60_000; // 缓存有效期 60 秒
+const CACHE_MAX = 50;     // 最多缓存 50 条补全
+
 export function useInlineCompletion() {
   const [isLoading, setIsLoading] = useState(false);
   const [lastCompletion, setLastCompletion] = useState<string | null>(null);
@@ -10,6 +22,8 @@ export function useInlineCompletion() {
   const requestIdRef = useRef(0);
   const mountedRef = useRef(true);
   const lastCompletionRef = useRef<string | null>(null);
+  // LRU 补全缓存：key = `${contentHash}:${line}:${col}`，避免同一位置重复请求
+  const completionCache = useRef<Map<string, { completion: string; ts: number }>>(new Map());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -18,6 +32,7 @@ export function useInlineCompletion() {
       if (debounceTimer.current) {
         clearTimeout(debounceTimer.current);
       }
+      completionCache.current.clear();
     };
   }, []);
 
@@ -34,6 +49,14 @@ export function useInlineCompletion() {
       cursorColumn: number,
       language?: string
     ): Promise<string | null> => {
+      // 缓存命中检查：同一内容+同一光标位置在 TTL 内直接返回缓存结果
+      const cacheKey = `${contentHash(content)}:${cursorLine}:${cursorColumn}`;
+      const cached = completionCache.current.get(cacheKey);
+      if (cached && Date.now() - cached.ts < CACHE_TTL) {
+        setLastCompletion(cached.completion);
+        return cached.completion;
+      }
+
       const myId = ++requestIdRef.current;
       setIsLoading(true);
       try {
@@ -54,6 +77,17 @@ export function useInlineCompletion() {
         // 仅处理最新请求的结果，避免竞态
         if (myId !== requestIdRef.current || !mountedRef.current) return null;
         if (result.completion) {
+          // 写入缓存
+          completionCache.current.set(cacheKey, {
+            completion: result.completion,
+            ts: Date.now(),
+          });
+          // LRU 淘汰：超过上限时删除最旧条目
+          if (completionCache.current.size > CACHE_MAX) {
+            const oldest = [...completionCache.current.entries()]
+              .sort((a, b) => a[1].ts - b[1].ts)[0];
+            if (oldest) completionCache.current.delete(oldest[0]);
+          }
           setLastCompletion(result.completion);
           return result.completion;
         }
