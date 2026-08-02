@@ -256,9 +256,12 @@ async fn boundary_write_file_huge_content() {
         read_content.contains(&line),
         "读取内容应包含原始长行片段"
     );
+    // 5MB 内容超过 cap_tool_output 的 512KB 限制，输出会被截断。
+    // 验证截断提示存在（证明大输出被正确处理，不会 OOM）
     assert!(
-        read_content.len() > content.len(),
-        "带行号的读取内容应比原内容长"
+        read_content.contains("工具输出已被截断"),
+        "超过 512KB 的读取结果应包含截断提示: {}",
+        &read_content[..read_content.len().min(200)]
     );
 }
 

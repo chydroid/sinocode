@@ -7528,9 +7528,9 @@ pub fn run() {
 
     // ── 启动后台会话备份清理任务（G19） ──
     // 每小时清理一次 ~/.cncoder/sessions/ 下的过期 .bak 备份
-    // 注意：必须在 Tauri setup 钩子内调用，因为 spawn_session_backup_pruning_task
-    // 内部使用 tokio::spawn，需要 tokio runtime 上下文。在 setup 之前调用会导致
-    // "there is no reactor running" panic。
+    // 注意：必须在 Tauri setup 钩子内通过 tauri::async_runtime::spawn 启动，
+    // 因为 setup 钩子是同步闭包，不在 Tokio runtime guard 上下文中，
+    // 直接调用 tokio::spawn 会 panic（"there is no reactor running"）。
     let sessions_dir_for_setup = dirs::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join(".cncoder")
@@ -7563,9 +7563,38 @@ pub fn run() {
             let sessions_dir = sessions_dir_for_setup.clone();
             move |app| {
                 app_state_for_setup.set_app_handle(app.handle().clone());
-                // G19: 在 Tauri runtime 上下文内启动会话备份清理任务
+                // G19: 启动会话备份清理任务（每小时一次）
+                //
+                // 注意：Tauri setup 钩子是同步闭包，不在 Tokio runtime guard 上下文中，
+                // 直接调用 tokio::spawn 会 panic（"there is no reactor running"）。
+                // 必须使用 tauri::async_runtime::spawn，它通过全局 runtime handle
+                // 在任意上下文中派发任务到 Tauri 内部的 Tokio runtime。
                 if sessions_dir.exists() {
-                    cncoder_core::spawn_session_backup_pruning_task(sessions_dir, 1);
+                    tauri::async_runtime::spawn(async move {
+                        let interval_secs = 3600u64;
+                        // 启动时先清理一次（强制清理，跳过速率限制）
+                        let pruned =
+                            cncoder_core::session_backup_pruning::force_prune(&sessions_dir);
+                        if pruned > 0 {
+                            tracing::info!(
+                                "[session_backup_pruning] 启动清理: 删除 {} 个过期备份",
+                                pruned
+                            );
+                        }
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+                            // 周期清理使用带速率限制的版本
+                            let pruned = cncoder_core::session_backup_pruning::prune_old_session_backups(
+                                &sessions_dir,
+                            );
+                            if pruned > 0 {
+                                tracing::info!(
+                                    "[session_backup_pruning] 周期清理: 删除 {} 个过期备份",
+                                    pruned
+                                );
+                            }
+                        }
+                    });
                     tracing::debug!("会话备份清理任务已启动（每小时一次）");
                 }
                 Ok(())

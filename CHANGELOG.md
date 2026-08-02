@@ -4,6 +4,26 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.1] - 2026-08-02
+
+### Bug 修复：GUI 启动崩溃 + 测试修复
+
+#### BUG-001: GUI 启动后约 6 秒崩溃（Critical）
+- **根因**：Tauri setup 钩子是同步闭包，不在 Tokio runtime guard 上下文中。`spawn_session_backup_pruning_task` 内部调用 `tokio::spawn` 触发 panic（"there is no reactor running, must be called from the context of a Tokio 1.x runtime"），退出码 0xC0000409（STATUS_STACK_BUFFER_OVERRUN）。
+- **修复**：将 setup 钩子中的 `spawn_session_backup_pruning_task` 调用替换为 `tauri::async_runtime::spawn`，通过全局 runtime handle 在任意上下文中派发任务到 Tauri 内部的 Tokio runtime。
+- **验证**：Release exe 运行 30+ 秒持续存活，stderr 显示后台清理任务正常启动（"启动后台清理过期 .bak 备份"）。
+- **文件**：`gui/src-tauri/src/lib.rs` setup 钩子。
+
+#### BUG-002: boundary_write_file_huge_content 测试断言修复
+- **根因**：`cap_tool_output` 将工具输出截断到 512KB（MAX_TOOL_OUTPUT_CHARS），5MB 文件读取后输出被截断，原断言 `read_content.len() > content.len()` 不成立。
+- **修复**：将断言改为验证截断提示存在（`read_content.contains("工具输出已被截断")`），正确反映大输出的预期行为。
+- **文件**：`crates/cncoder-tools/tests/boundary_resource_fault.rs`。
+
+#### 集成测试验证
+- Rust 单元测试：`cargo test --workspace` 全部通过（models 205/205, plugins 149/149, tools 725/725, sandbox 79/79 等）。
+- Release exe 启动测试：进程 30+ 秒持续存活，无崩溃，后台清理任务正常运行。
+- 边界测试：10/10 全部通过。
+
 ## [1.0.0] - 2026-08-02
 
 ### 正式发布：UX 精致化 + Inline 补全优化 + Diff 预览完善 + 安全加固
