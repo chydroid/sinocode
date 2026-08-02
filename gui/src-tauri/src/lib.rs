@@ -7528,16 +7528,13 @@ pub fn run() {
 
     // ── 启动后台会话备份清理任务（G19） ──
     // 每小时清理一次 ~/.cncoder/sessions/ 下的过期 .bak 备份
-    {
-        let sessions_dir = dirs::home_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join(".cncoder")
-            .join("sessions");
-        if sessions_dir.exists() {
-            cncoder_core::spawn_session_backup_pruning_task(sessions_dir, 1);
-            tracing::debug!("会话备份清理任务已启动（每小时一次）");
-        }
-    }
+    // 注意：必须在 Tauri setup 钩子内调用，因为 spawn_session_backup_pruning_task
+    // 内部使用 tokio::spawn，需要 tokio runtime 上下文。在 setup 之前调用会导致
+    // "there is no reactor running" panic。
+    let sessions_dir_for_setup = dirs::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".cncoder")
+        .join("sessions");
 
     // 在阻塞上下文中初始化 AppState
     //
@@ -7563,8 +7560,14 @@ pub fn run() {
         // 使配置热重载任务可以 emit "config-reloaded" 事件到前端
         .setup({
             let app_state_for_setup = app_state.clone();
+            let sessions_dir = sessions_dir_for_setup.clone();
             move |app| {
                 app_state_for_setup.set_app_handle(app.handle().clone());
+                // G19: 在 Tauri runtime 上下文内启动会话备份清理任务
+                if sessions_dir.exists() {
+                    cncoder_core::spawn_session_backup_pruning_task(sessions_dir, 1);
+                    tracing::debug!("会话备份清理任务已启动（每小时一次）");
+                }
                 Ok(())
             }
         })
