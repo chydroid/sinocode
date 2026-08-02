@@ -20,6 +20,10 @@ import {
   FiLayers,
   FiTrash2,
   FiRefreshCw,
+  FiDownload,
+  FiLoader,
+  FiAlertCircle,
+  FiExternalLink,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -37,6 +41,7 @@ import {
 import { detectAtReference, getTypeCandidates } from "../utils/refAutocomplete";
 import { useI18n } from "../i18n";
 import { useTheme } from "../hooks/useTheme";
+import { MermaidDiagram } from "./MermaidDiagram";
 
 interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
@@ -84,6 +89,159 @@ const REPLAY_SPEED_MS: Record<1 | 2 | 4, number> = {
   4: 80,
 };
 
+/// 检测 Git 仓库 URL（支持 GitHub/GitLab/Bitbucket），返回可克隆的 URL（null 表示非仓库链接）
+function extractGitRepoUrl(href: string): string | null {
+  try {
+    const url = new URL(href);
+    const supportedHosts = new Set([
+      "github.com", "www.github.com",
+      "gitlab.com", "www.gitlab.com",
+      "bitbucket.org", "www.bitbucket.org",
+    ]);
+    if (!supportedHosts.has(url.hostname)) return null;
+    // 路径形如 /owner/repo 或 /owner/repo/...
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts.length < 2) return null;
+    const owner = parts[0];
+    const repo = parts[1].replace(/\.git$/, "");
+    if (!owner || !repo) return null;
+    // 排除平台自身的非仓库页面
+    const nonRepo = new Set([
+      "settings", "notifications", "login", "signup", "explore",
+      "marketplace", "pulls", "issues", "search", "trending",
+      "collections", "events", "sponsors", "topics", "about",
+      "pricing", "security", "customer-stories", "readme",
+      "dashboard", "users", "org", "help", "contact",
+    ]);
+    if (nonRepo.has(owner.toLowerCase())) return null;
+    return `${url.origin}/${owner}/${repo}`;
+  } catch {
+    return null;
+  }
+}
+
+/// 从 git URL 中提取仓库名（用于已安装检测）
+function deriveRepoName(gitUrl: string): string {
+  const parts = gitUrl.split("/").filter(Boolean);
+  const last = parts[parts.length - 1] || "";
+  return last.replace(/\.git$/, "").toLowerCase();
+}
+
+/// 聊天消息中的 Git 链接旁显示「安装此 skill」按钮
+const SkillInstallButton = memo(({ gitUrl }: { gitUrl: string }) => {
+  const [status, setStatus] = useState<"idle" | "confirming" | "installing" | "success" | "error">("idle");
+  const [skillInfo, setSkillInfo] = useState<{ name: string; description: string; triggers: string[] } | null>(null);
+  const confirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 检查是否已安装：通过 list_plugins 查找匹配仓库名的插件
+  useEffect(() => {
+    let cancelled = false;
+    const repoName = deriveRepoName(gitUrl);
+    invoke<Array<{ name: string; description: string }>>("list_plugins")
+      .then(plugins => {
+        if (cancelled) return;
+        // 仅精确匹配仓库名，避免短仓库名（如 "core"/"ui"）被子串匹配误判为已安装，
+        // 否则会阻止用户安装不相关的新 skill。漏判（假阴性）由后端"目录已存在"错误兜底。
+        const installed = plugins.some(p => p.name.toLowerCase() === repoName);
+        if (installed) {
+          setStatus("success");
+          setSkillInfo({ name: repoName, description: "", triggers: [] });
+        }
+      })
+      .catch(() => { /* 检查失败不影响安装流程 */ });
+    return () => { cancelled = true; };
+  }, [gitUrl]);
+
+  // 清理确认超时定时器
+  useEffect(() => {
+    return () => {
+      if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+    };
+  }, []);
+
+  const handleInstall = async (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (status === "installing" || status === "success") return;
+
+    // 二次确认机制：首次点击进入确认态，3 秒内再次点击才执行安装
+    if (status === "idle" || status === "error") {
+      setStatus("confirming");
+      // 3 秒后自动恢复，防止用户误点后卡在确认态
+      if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = setTimeout(() => {
+        setStatus(prev => prev === "confirming" ? "idle" : prev);
+      }, 3000);
+      return;
+    }
+
+    // confirming 态：执行安装
+    if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+    setStatus("installing");
+    toast("info", `正在从 ${gitUrl} 克隆并安装 skill...`, 3000);
+    try {
+      // install_skill_from_git 返回安装的 skill 名称
+      const installedName = await invoke<string>("install_skill_from_git", { gitUrl, scope: "user" });
+      setStatus("success");
+      // 拉取已安装 skill 的元数据（触发词、描述），用于提示用户如何使用
+      try {
+        const results = await invoke<Array<{ name: string; description: string; tags: string[]; triggers: string[]; match_type: string }>>("search_skills", { query: installedName });
+        // 仅取精确匹配的元数据；若无精确匹配则不显示触发词提示（避免取无关 skill 的元数据误导用户）
+        const meta = results.find(r => r.name === installedName);
+        if (meta) {
+          setSkillInfo({ name: meta.name, description: meta.description, triggers: meta.triggers });
+          const triggerHint = meta.triggers.length > 0
+            ? `（触发词: ${meta.triggers.slice(0, 3).join(", ")}）`
+            : "";
+          toast("success", `「${meta.name}」安装成功${triggerHint}。在聊天中提及相关内容即可自动激活`, 6000);
+        } else {
+          toast("success", `Skill「${installedName}」安装成功，已可在当前会话中使用`, 4000);
+        }
+      } catch {
+        toast("success", `Skill「${installedName}」安装成功，已可在当前会话中使用`, 4000);
+      }
+      // 通知插件列表刷新
+      window.dispatchEvent(new CustomEvent("plugins-changed"));
+    } catch (err) {
+      setStatus("error");
+      toast("error", `Skill 安装失败: ${String(err)}`, 6000);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleInstall}
+      disabled={status === "installing" || status === "success"}
+      className={`inline-flex items-center gap-1 ml-2 px-2 py-0.5 text-xs rounded border transition-colors align-middle ${
+        status === "success"
+          ? "border-success/40 bg-success/15 text-success"
+          : status === "error"
+          ? "border-error/40 bg-error/15 text-error hover:bg-error/25"
+          : status === "confirming"
+          ? "border-warning/50 bg-warning/15 text-warning hover:bg-warning/25 animate-pulse"
+          : status === "installing"
+          ? "border-accent/40 bg-accent/15 text-accent"
+          : "border-accent/40 bg-accent/15 text-accent hover:bg-accent/25"
+      } disabled:opacity-60 disabled:cursor-not-allowed`}
+      title={
+        status === "success" && skillInfo
+          ? `已安装: ${skillInfo.name}${skillInfo.description ? " — " + skillInfo.description : ""}`
+          : status === "success" ? "已安装"
+          : status === "confirming" ? "再次点击确认安装（防止误操作）"
+          : "将此仓库作为 skill 克隆并安装"
+      }
+    >
+      {status === "installing" && <FiLoader className="w-3 h-3 animate-spin" />}
+      {status === "success" && <FiCheck className="w-3 h-3" />}
+      {status === "error" && <FiAlertCircle className="w-3 h-3" />}
+      {status === "confirming" && <FiAlertCircle className="w-3 h-3" />}
+      {status === "idle" && <FiDownload className="w-3 h-3" />}
+      {status === "installing" ? "安装中..." : status === "success" ? "已安装" : status === "error" ? "重试" : status === "confirming" ? "确认安装?" : "安装 skill"}
+    </button>
+  );
+});
+
 interface ChatSession {
   id: string;
   title: string;
@@ -100,19 +258,46 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
       components={{
         code({ className, children, ...props }) {
           const match = /language-(\w+)/.exec(className || "");
-          return match ? (
-            <SyntaxHighlighter
-              style={isDark ? oneDark : oneLight}
-              language={match[1]}
-              PreTag="div"
-              {...props}
-            >
-              {String(children).replace(/\n$/, "")}
-            </SyntaxHighlighter>
-          ) : (
+          if (match) {
+            // mermaid 代码块：交给 MermaidDiagram 渲染为 SVG
+            if (match[1] === "mermaid") {
+              return <MermaidDiagram code={String(children).replace(/\n$/, "")} />;
+            }
+            return (
+              <SyntaxHighlighter
+                style={isDark ? oneDark : oneLight}
+                language={match[1]}
+                PreTag="div"
+                {...props}
+              >
+                {String(children).replace(/\n$/, "")}
+              </SyntaxHighlighter>
+            );
+          }
+          return (
             <code className={className} {...props}>
               {children}
             </code>
+          );
+        },
+        // 检测 Git 仓库链接（GitHub/GitLab/Bitbucket），在链接旁渲染「安装 skill」按钮
+        a({ href, children, ...props }) {
+          const gitUrl = href ? extractGitRepoUrl(href) : null;
+          if (gitUrl) {
+            return (
+              <span className="inline-flex items-center flex-wrap">
+                <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+                  {children}
+                  <FiExternalLink className="inline w-3 h-3 ml-0.5 opacity-60" />
+                </a>
+                <SkillInstallButton gitUrl={gitUrl} />
+              </span>
+            );
+          }
+          return (
+            <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+              {children}
+            </a>
           );
         },
       }}
@@ -1214,10 +1399,17 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   }, []);
 
   // 拒绝文件修改：回滚到上一个检查点（即该工具调用之前的状态），并记录状态
+  // isRejectingRef 防止双击"Reject"触发两次 rewind_last_checkpoint：
+  // 第一次回滚后检查点已变更，第二次会撤销更早的编辑，误伤已接受的修改。
+  // hasRejected 检查无效，因为 setToolCallDecisions 在 await invoke 之后才执行。
+  const isRejectingRef = useRef(false);
   const handleRejectToolCall = useCallback(async (callId: string) => {
     if (agent.isRunning) {
       toast("error", t("chat.rollback.agent_running"));
       return;
+    }
+    if (isRejectingRef.current) {
+      return; // 回滚进行中，忽略重复点击
     }
     // 防止连续多次拒绝：第一次回滚后检查点已变更，再次回滚会撤销更早的编辑，
     // 可能误伤已接受的修改。要求用户重新加载会话后再操作。
@@ -1226,6 +1418,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       toast("warning", "已有一次回滚操作，请重新加载会话后再拒绝其他修改，以免撤销过多内容");
       return;
     }
+    isRejectingRef.current = true;
     try {
       const result = await invoke<{
         success: boolean;
@@ -1247,6 +1440,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     } catch (err) {
       console.error("回滚失败:", err);
       toast("error", `${t("chat.rollback.failed")}: ${err}`);
+    } finally {
+      isRejectingRef.current = false;
     }
   }, [agent.isRunning, t, toolCallDecisions]);
 

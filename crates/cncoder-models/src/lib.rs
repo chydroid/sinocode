@@ -19,6 +19,7 @@ pub mod embedding;
 pub mod error;
 pub mod failover;
 pub mod network_retry;
+pub mod pricing;
 pub mod provider;
 pub mod provider_activity;
 pub mod provider_health;
@@ -33,6 +34,7 @@ pub use failover::{
     classify_failover_error_message, estimate_tokens_from_chars, should_mark_provider_unavailable,
     FailoverDecision, ProviderFailoverPrompt,
 };
+pub use pricing::{models_dev_provider_id, estimate_cost, lookup as lookup_pricing, ModelCost};
 pub use provider::{
     create_provider, detect_ollama_capabilities, fresh_transport_client, shared_http_client,
     AnthropicProvider, BedrockProvider, DeepSeekProvider, GeminiProvider, GroqProvider,

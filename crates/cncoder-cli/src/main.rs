@@ -4841,6 +4841,12 @@ async fn main_inner() -> anyhow::Result<()> {
     // 借鉴 jcode 启动流程：在日志系统就绪后、业务逻辑前执行一键加固和打点
     cncoder_core::init_runtime_prerequisites("cli");
 
+    // ── 设置进程标题（借鉴 jcode process_title） ──
+    // 跨平台设置进程标题（Linux/macOS 修改 argv[0]，Windows 设置控制台窗口标题）
+    // Linux 上额外通过 prctl(PR_SET_NAME) 设置 killall 名为 "cncoder"，让
+    // `killall cncoder` 能精准匹配本进程；无会话时使用 "cncoder:client"
+    cncoder_core::process_title::set_client_generic_title();
+
     // R3 接入 restart_snapshot（崩溃恢复）：
     // 启动时检测上次是否崩溃退出，若是则提示用户可恢复的会话 ID。
     // 注意：此处仅提示，不强制恢复——用户可能已经通过 --resume <id> 显式指定。
@@ -5118,6 +5124,8 @@ async fn main_inner() -> anyhow::Result<()> {
                         // 恢复对话消息历史
                         session.messages = data.messages;
                         session.session_id = Some(session_id.clone());
+                        // 更新进程标题为会话模式（借鉴 jcode set_client_session_title）
+                        cncoder_core::process_title::set_client_session_title(&session_id);
                         // 恢复会话后，尝试重建 AgentLoop，保留完整能力
                         session.agent_loop = match ReplSession::try_create_agent_loop_with_reason(&session.router, &session.executor, session.plan_mode, session.max_tool_iterations) {
                             Ok(mut al) => {

@@ -183,7 +183,12 @@ pub async fn run_lint(working_dir: &Path, _edited_file: &str) -> PostEditResult 
         ProjectType::Go => ("go", vec!["vet".to_string(), "./...".to_string()]),
         ProjectType::Unknown => {
             info!("未知项目类型，跳过 lint 检查");
-            return PostEditResult::lint_passed();
+            // Bug 修复：原返回 lint_passed()，与 run_tests/format_code 的 Unknown 分支
+            // 不一致，且与 Bug High 修复（linter 不可用应 lint_skipped）的初衷矛盾——
+            // 未知项目类型时并未真正运行 lint，误报 passed 会让 Agent 认为代码无问题。
+            return PostEditResult::lint_skipped(
+                "未知项目类型，无法识别 linter（支持 Rust/Python/JavaScript/Go）".to_string(),
+            );
         }
     };
 
@@ -311,6 +316,11 @@ async fn run_command(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    // Bug 修复：tokio::process::Child 默认 kill_on_drop=false，超时后 wait_with_output
+    // 的 future 被丢弃时子进程不会被终止，成为孤儿进程持续占用资源（lint/test 可能
+    // 长时间挂起）。开启 kill_on_drop 确保超时或任务取消时子进程被一并终止。
+    cmd.kill_on_drop(true);
+
     let child = cmd.spawn().map_err(|e| format!("启动命令失败: {}", e))?;
 
     let result = tokio::time::timeout(timeout, child.wait_with_output()).await;
@@ -418,10 +428,12 @@ pub fn format_feedback(results: &[PostEditResult]) -> Option<String> {
         };
 
         if result.skipped {
-            // Bug C2 修复：明确告知 Agent 测试被跳过的原因
+            // Bug C2 修复：明确告知 Agent 检查被跳过的原因
+            // 用 check_type 区分 lint/test，避免对 lint 结果误称"测试被跳过"
+            let noun = if result.check_type == "test" { "测试" } else { "检查" };
             feedback.push_str(&format!(
-                "【{}】测试被跳过（非通过）\n```\n{}\n```\n请提示用户安装对应测试工具或确认项目类型。\n\n",
-                result.check_type, output_display
+                "【{}】{}被跳过（非通过）\n```\n{}\n```\n请提示用户安装对应工具或确认项目类型。\n\n",
+                result.check_type, noun, output_display
             ));
         } else {
             feedback.push_str(&format!(

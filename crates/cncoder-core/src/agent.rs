@@ -3718,6 +3718,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     e
                                 )))
                                 .await;
+                            // Bug 修复：原 break 未设置 success/final_message，
+                            // 虽然下方安全网（line ~4026）会兜底设 success=false，
+                            // 但错误消息会变成"已达到最大迭代次数"误导用户。
+                            // 此处显式设置，让用户看到真实失败原因。
+                            final_message = format!("强制压缩上下文失败，终止推理: {}", e);
+                            success = false;
                             break;
                         }
                     }
@@ -8890,7 +8896,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.state.tool_call_count += tool_calls_vec.len() as u64;
 
         // 按层执行，层内并发，层间顺序执行
+        // Bug 修复：原 break 仅退出内层 for 循环，外层 for layer 循环会继续执行后续层。
+        // 若某层触发连续失败上限，后续层中的成功工具会把 consecutive_tool_failures 归零，
+        // 绕过"自动停止"设计意图。此处在外层循环顶部加守护检查，确保一旦触发上限
+        // 即终止所有剩余层的执行。
         for layer in &layers {
+            // 连续失败上限守护：内层 break 后此处再次判断并退出外层循环
+            if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
+                warn!(
+                    "连续工具失败已达上限 {}，跳过剩余层的工具执行",
+                    MAX_CONSECUTIVE_TOOL_FAILURES
+                );
+                break;
+            }
             // 分离当前层的工具调用为并发组和串行组：
             // - 并发组：注册的可并行工具（非 task），可通过 execute_concurrent 并发执行
             // - 串行组：task 工具、未注册（MCP）工具、以及非并行工具（写入/git 等需串行）

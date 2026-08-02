@@ -382,6 +382,11 @@ export default function Settings({ onClose }: SettingsProps) {
   const [fetchingModels, setFetchingModels] = useState(false);
   // 国际模型开关：默认隐藏国外提供商（国内无法直接访问）
   const [showInternationalModels, setShowInternationalModels] = useState(false);
+  // 首次配置向导：当无已配置提供商时引导用户 3 步完成配置
+  // step 1=选择提供商, 2=输入密钥, 3=测试并选择模型
+  const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1);
+  // 向导步骤 3 的内联连接测试结果（null=未测试, {type, message}=测试结果）
+  const [wizardTestResult, setWizardTestResult] = useState<{ type: "success" | "error"; message: string } | null>(null);
   // 自定义 OpenAI 提供商列表（用户可添加多个）
   const [customProviders, setCustomProviders] = useState<Array<{ name: string; baseUrl: string; models: string[] }>>([]);
   // 已配置的提供商列表（含是否验证可用状态）
@@ -601,8 +606,9 @@ export default function Settings({ onClose }: SettingsProps) {
   }, []);
 
   // 保存模型配置（先测试连接，成功才保存）
-  const saveModelConfig = useCallback(async () => {
-    if (!config) return;
+  // 返回 true=保存成功, false=测试或保存失败（错误已通过 toast 反馈）
+  const saveModelConfig = useCallback(async (): Promise<boolean> => {
+    if (!config) return false;
     setTestingConnection(true);
     toast("info", "正在测试连接...", 2000);
     try {
@@ -641,7 +647,7 @@ export default function Settings({ onClose }: SettingsProps) {
       }
 
       // 更新本地 config state（检查组件是否仍挂载）
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return false;
       setConfig(prev => prev ? {
         ...prev,
         default_provider: modelDraft.default_provider,
@@ -659,6 +665,7 @@ export default function Settings({ onClose }: SettingsProps) {
       // 刷新已配置提供商列表
       loadConfiguredProviders();
       toast("success", "模型配置已保存", 3000);
+      return true;
     } catch (err) {
       const errMsg = String(err);
       // 部分配置可能已保存（set_config 是逐个执行的），重新加载配置以同步本地状态
@@ -671,6 +678,7 @@ export default function Settings({ onClose }: SettingsProps) {
       } catch {
         // 重新加载也失败，用户需手动检查
       }
+      return false;
     } finally {
       if (mountedRef.current) setTestingConnection(false);
     }
@@ -960,8 +968,21 @@ export default function Settings({ onClose }: SettingsProps) {
   useEffect(() => {
     if (activeTab === "model") {
       loadConfiguredProviders();
+      // 重置向导到第一步（仅在无已配置提供商时生效）
+      setWizardStep(1);
+      setWizardTestResult(null);
     }
   }, [activeTab, loadConfiguredProviders]);
+
+  // 向导步骤 3：当模型列表拉取完成且当前 default_model 不在列表中时，自动选中第一个
+  useEffect(() => {
+    if (wizardStep !== 3) return;
+    if (fetchingModels || providerModels.length === 0) return;
+    const currentModel = modelDraft.default_model.trim();
+    if (!currentModel || !providerModels.includes(currentModel)) {
+      setModelDraft(prev => ({ ...prev, default_model: providerModels[0] }));
+    }
+  }, [wizardStep, fetchingModels, providerModels, modelDraft.default_model]);
 
   // Hooks 管理
   const loadHooks = useCallback(async () => {
@@ -1179,7 +1200,9 @@ export default function Settings({ onClose }: SettingsProps) {
             <div className="flex items-start gap-2 p-3 bg-accent/10 border border-accent/20 rounded-lg">
               <FiAlertCircle className="w-4 h-4 text-accent flex-shrink-0 mt-0.5" />
               <p className="text-xs text-text-secondary">
-                修改配置后点击底部「保存」按钮，系统会先测试连接，连接成功才会保存配置。
+                {configuredProviders.length === 0
+                  ? "欢迎使用 CnCoder！请通过下方向导完成首次模型配置（仅需 3 步）。"
+                  : "修改配置后点击底部「保存」按钮，系统会先测试连接，连接成功才会保存配置。"}
               </p>
             </div>
 
@@ -1425,6 +1448,263 @@ export default function Settings({ onClose }: SettingsProps) {
               )}
             </div>
 
+            {/* 首次配置向导：无已配置提供商时引导用户 3 步完成配置 */}
+            {configuredProviders.length === 0 && (
+              <div className="border border-accent/30 rounded-lg overflow-hidden bg-accent/5">
+                {/* 向导标题 */}
+                <div className="flex items-center gap-2 px-4 py-3 bg-accent/10 border-b border-accent/20">
+                  <FiZap className="w-4 h-4 text-accent" />
+                  <span className="text-sm font-medium text-text">快速配置向导</span>
+                  <span className="text-xs text-text-tertiary">（3 步完成首次配置）</span>
+                </div>
+
+                {/* 步骤指示器 */}
+                <div className="flex items-center px-4 py-2.5 border-b border-border bg-surface/50">
+                  {[
+                    { n: 1, label: "选择提供商" },
+                    { n: 2, label: "输入密钥" },
+                    { n: 3, label: "测试并保存" },
+                  ].map((s, i) => (
+                    <div key={s.n} className="flex items-center flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className={`flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-bold ${
+                          wizardStep >= s.n ? "bg-accent text-white" : "bg-surface-active text-text-tertiary"
+                        }`}>
+                          {wizardStep > s.n ? <FiCheck className="w-3 h-3" /> : s.n}
+                        </span>
+                        <span className={`text-xs ${wizardStep >= s.n ? "text-text" : "text-text-tertiary"}`}>
+                          {s.label}
+                        </span>
+                      </div>
+                      {i < 2 && (
+                        <div className={`flex-1 h-px mx-2 ${wizardStep > s.n ? "bg-accent" : "bg-border"}`} />
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                {/* Step 1: 选择提供商 */}
+                {wizardStep === 1 && (
+                  <div className="p-4 space-y-3">
+                    <p className="text-xs text-text-secondary">
+                      选择你要使用的 AI 模型提供商。国内提供商推荐 DeepSeek、通义千问；本地运行可选 Ollama。
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {PROVIDER_GROUPS.filter(g => g.label !== "国际" || showInternationalModels).flatMap(g =>
+                        g.providers.map(p => (
+                          <button
+                            key={p.value}
+                            type="button"
+                            onClick={() => {
+                              switchProvider(p.value);
+                              setWizardStep(2);
+                            }}
+                            className={`flex flex-col items-start gap-1 p-3 rounded-lg border text-left transition-all ${
+                              modelDraft.default_provider === p.value
+                                ? "border-accent bg-accent/15"
+                                : "border-border bg-surface hover:border-accent/50 hover:bg-surface-hover"
+                            }`}
+                          >
+                            <div className="flex items-center gap-2">
+                              <span className="text-sm font-medium text-text">{p.label}</span>
+                              {!p.needsApiKey && (
+                                <span className="text-[10px] px-1 py-0.5 rounded bg-success/15 text-success">免密钥</span>
+                              )}
+                            </div>
+                            <span className="text-[10px] text-text-tertiary">
+                              {p.models.length > 0 ? `${p.models.length} 个模型` : "自定义模型"}
+                            </span>
+                            <span className="text-[10px] text-text-tertiary truncate w-full">
+                              {g.label}
+                            </span>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                    {!showInternationalModels && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowInternationalModels(true);
+                          saveConfig("show_international_models", "true");
+                        }}
+                        className="text-xs text-accent hover:underline"
+                      >
+                        显示国际模型提供商（OpenAI/Anthropic 等）
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Step 2: 输入 API 密钥 */}
+                {wizardStep === 2 && (
+                  <div className="p-4 space-y-3">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setWizardStep(1)}
+                        className="text-xs text-text-tertiary hover:text-text"
+                      >
+                        ← 返回
+                      </button>
+                      <span className="text-sm font-medium text-text">
+                        {findProvider(modelDraft.default_provider)?.label || modelDraft.default_provider}
+                      </span>
+                    </div>
+                    {findProvider(modelDraft.default_provider)?.needsApiKey !== false ? (
+                      <>
+                        <div>
+                          <label className="block text-xs text-text-secondary mb-1">API 密钥 *</label>
+                          <div className="relative">
+                            <input
+                              type={showApiKey[modelDraft.default_provider] ? "text" : "password"}
+                              value={modelDraft.api_key}
+                              onChange={(e) => updateModelDraft("api_key", e.target.value)}
+                              className="input w-full pr-8"
+                              placeholder={`输入 ${modelDraft.default_provider} API Key...`}
+                              autoFocus
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowApiKey(prev => ({ ...prev, [modelDraft.default_provider]: !prev[modelDraft.default_provider] }))}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text"
+                              title={showApiKey[modelDraft.default_provider] ? "隐藏" : "显示"}
+                            >
+                              <FiEye className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs text-text-secondary mb-1">API 端点（可选）</label>
+                          <input
+                            type="text"
+                            value={modelDraft.base_url}
+                            onChange={(e) => updateModelDraft("base_url", e.target.value)}
+                            className="input w-full"
+                            placeholder={findProvider(modelDraft.default_provider)?.baseUrl || "https://..."}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setWizardStep(3)}
+                          disabled={!modelDraft.api_key.trim()}
+                          className="btn-primary w-full disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          下一步 →
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <p className="text-xs text-text-tertiary">
+                          本地模型通常无需 API Key，可直接进入下一步。
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setWizardStep(3)}
+                          className="btn-primary w-full"
+                        >
+                          下一步 →
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* Step 3: 测试并选择模型 */}
+                {wizardStep === 3 && (
+                  <div className="p-4 space-y-3">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => { setWizardStep(2); setWizardTestResult(null); }}
+                        className="text-xs text-text-tertiary hover:text-text"
+                      >
+                        ← 返回
+                      </button>
+                      <span className="text-sm font-medium text-text">选择模型并测试</span>
+                    </div>
+                    <div>
+                      <label className="block text-xs text-text-secondary mb-1">
+                        默认模型 {fetchingModels && <span className="text-text-tertiary">（正在获取可用模型列表...）</span>}
+                      </label>
+                      <input
+                        type="text"
+                        value={modelDraft.default_model}
+                        onChange={(e) => { updateModelDraft("default_model", e.target.value); setWizardTestResult(null); }}
+                        className="input w-full"
+                        placeholder="选择或输入模型名称"
+                        list="wizard-models-list"
+                      />
+                      <datalist id="wizard-models-list">
+                        {providerModels.map((m) => (
+                          <option key={m} value={m} />
+                        ))}
+                      </datalist>
+                      {providerModels.length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          {providerModels.slice(0, 8).map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => { updateModelDraft("default_model", m); setWizardTestResult(null); }}
+                              className={`px-2 py-0.5 text-xs rounded transition-colors ${
+                                modelDraft.default_model === m
+                                  ? "bg-accent/30 text-accent"
+                                  : "bg-surface-hover text-text-secondary hover:bg-surface-active"
+                              }`}
+                            >
+                              {m}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {providerModels.length === 0 && !fetchingModels && (
+                        <p className="mt-1 text-xs text-text-tertiary">
+                          未获取到模型列表，请手动输入模型名称（如 <code className="text-accent">gpt-4o</code>、<code className="text-accent">deepseek-chat</code> 等）
+                        </p>
+                      )}
+                    </div>
+                    {/* 内联连接测试结果 */}
+                    {wizardTestResult && (
+                      <div className={`flex items-start gap-2 p-2.5 rounded-lg text-xs ${
+                        wizardTestResult.type === "success"
+                          ? "bg-success/15 text-success border border-success/30"
+                          : "bg-error/15 text-error border border-error/30"
+                      }`}>
+                        {wizardTestResult.type === "success"
+                          ? <FiCheck className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                          : <FiAlertCircle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />}
+                        <span className="break-all">{wizardTestResult.message}</span>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setWizardTestResult(null);
+                        // 直接调用 saveModelConfig：内部已先测试连接再保存，
+                        // 无需在此重复调用 test_connection（避免双重网络请求与误导性成功消息）。
+                        const success = await saveModelConfig();
+                        if (!mountedRef.current) return;
+                        setWizardTestResult(
+                          success
+                            ? { type: "success", message: "配置已保存，可关闭设置开始使用" }
+                            : { type: "error", message: "保存失败，请查看上方提示信息" }
+                        );
+                      }}
+                      disabled={testingConnection || !modelDraft.default_model.trim()}
+                      className="w-full px-4 py-2 text-sm bg-green-600/90 text-white rounded-lg hover:bg-green-600 transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {testingConnection ? <FiLoader className="w-4 h-4 animate-spin" /> : <FiCheck className="w-4 h-4" />}
+                      {testingConnection ? "测试连接中..." : "测试连接并完成配置"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 已有已配置提供商时显示手动配置表单 */}
+            {configuredProviders.length > 0 && (
+              <>
             <SettingField
               label="默认提供商"
               description="选择 AI 模型提供商（国内/本地/自定义）"
@@ -1626,6 +1906,8 @@ export default function Settings({ onClose }: SettingsProps) {
                 {modelDirty && <span className="w-2 h-2 bg-yellow-400 rounded-full" />}
               </button>
             </div>
+              </>
+            )}
 
             {/* API 密钥管理 */}
             <div className="pt-4 border-t border-border">

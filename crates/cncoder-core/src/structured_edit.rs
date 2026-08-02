@@ -357,12 +357,20 @@ impl StructuredEditor {
 
     /// 精确匹配
     fn find_matches_exact(&self, content: &str, search: &str) -> Vec<(usize, usize)> {
+        // 空 search 会导致 find 永远返回 Some(0) 且 start 不前进 → 死循环
+        if search.is_empty() {
+            return Vec::new();
+        }
         let mut matches = Vec::new();
         let mut start = 0;
         while let Some(pos) = content[start..].find(search) {
             let abs_pos = start + pos;
             matches.push((abs_pos, abs_pos + search.len()));
-            start = abs_pos + 1;
+            // Bug 修复：原 `start = abs_pos + 1` 在 search 以多字节字符（如中文/emoji）
+            // 开头时会落到字符中间，导致下一次 `content[start..]` 切片 panic。
+            // 改为推进到匹配末尾（非重叠匹配），既避免 panic，又与 apply_replacements
+            // 要求的非重叠区间一致（重叠区间会令 apply_replacements 的 last_end > start 而 panic）。
+            start = abs_pos + search.len();
         }
         matches
     }
@@ -377,6 +385,10 @@ impl StructuredEditor {
 
         // 规范化空白符后再匹配
         let normalized_search = normalize_whitespace(search);
+        // 空 search（或全空白规范化后为空）会导致死循环
+        if normalized_search.is_empty() {
+            return Vec::new();
+        }
         let normalized_content = normalize_whitespace(content);
 
         let mut matches = Vec::new();
@@ -391,7 +403,9 @@ impl StructuredEditor {
                 abs_pos + normalized_search.len(),
             );
             matches.push((raw_start, raw_end));
-            start = abs_pos + 1;
+            // Bug 修复：原 `start = abs_pos + 1` 在规范化内容含多字节字符时会落到
+            // 字符中间导致 `normalized_content[start..]` 切片 panic。改为推进到匹配末尾。
+            start = abs_pos + normalized_search.len();
         }
         matches
     }
@@ -766,32 +780,38 @@ fn normalize_whitespace(s: &str) -> String {
     result
 }
 
-/// 将规范化字符串中的位置映射回原始字符串
+/// 将规范化字符串中的字节位置映射回原始字符串的字节位置
+///
+/// Bug 修复：原实现用 `raw.chars().enumerate()` 的字符索引 `i` 当作字节索引
+/// 传入 `raw[skip..]`，在含多字节字符（中文/emoji）时会因落在字符中间而 panic。
+/// 且原实现返回的也是字符索引，被调用方当作字节偏移用于 `content[start..end]`，
+/// 多字节场景下同样会 panic 或错位。重写为全程使用 `char_indices` 的字节偏移。
 fn map_normalized_to_raw(raw: &str, normalized: &str, normalized_pos: usize) -> usize {
-    let _raw_pos = 0;
-    let mut norm_pos = 0;
+    let mut norm_byte = 0usize; // normalized 中的字节偏移
+    let mut prev_was_ws = false; // 原始串中前一个字符是否为空白（用于跳过被折叠的连续空白）
 
-    for (i, c) in raw.chars().enumerate() {
-        if norm_pos >= normalized_pos {
-            return i;
+    for (raw_byte, raw_c) in raw.char_indices() {
+        // 被折叠的连续空白：normalized 中只占一个 ' '，已在遇到首个空白时消费，
+        // 此处直接跳过，不做位置检查（否则会返回空白串中间的错误位置）。
+        if raw_c.is_whitespace() && prev_was_ws {
+            continue;
         }
-        if c.is_whitespace() && norm_pos < normalized.len() {
-            // 跳过连续空白
-            let norm_char = normalized.chars().nth(norm_pos).unwrap_or(' ');
-            if norm_char == ' ' {
-                // 跳过原始中的连续空白
-                let mut skip = i;
-                while skip < raw.len() && raw[skip..].chars().next().map_or(false, |c| c.is_whitespace()) {
-                    skip += raw[skip..].chars().next().map_or(0, |c| c.len_utf8());
-                }
-                norm_pos += 1;
-                continue;
-            }
+        // 到达或越过目标位置 → 返回当前原始字节偏移
+        if norm_byte >= normalized_pos {
+            return raw_byte;
         }
-        if c == normalized.chars().nth(norm_pos).unwrap_or('\0') {
-            norm_pos += 1;
+        // 推进 normalized 偏移
+        if raw_c.is_whitespace() {
+            // 一段连续空白在 normalized 中压缩为单个空格（1 字节）
+            norm_byte += 1;
+            prev_was_ws = true;
+        } else {
+            norm_byte += raw_c.len_utf8();
+            prev_was_ws = false;
         }
     }
+    // 越过末尾或 normalized_pos 超出范围 → 返回原始串长度
+    let _ = normalized; // 保留参数以兼容调用方签名，实际由规范化规则保证一致性
     raw.len()
 }
 
@@ -1105,5 +1125,50 @@ new code
             normalize_whitespace("hello\nworld"),
             "hello world"
         );
+    }
+
+    // ---- 多字节字符回归测试（修复前会 panic）----
+
+    /// 回归测试：search 以多字节字符开头且存在 2+ 次匹配时，
+    /// 原 `start = abs_pos + 1` 会落到字符中间导致 `content[start..]` panic。
+    #[test]
+    fn test_find_matches_exact_multibyte_no_panic() {
+        let editor = StructuredEditor::new();
+        let content = "重构A 重构B";
+        let matches = editor.find_matches_exact(content, "重构");
+        assert_eq!(matches.len(), 2, "应找到 2 次非重叠匹配");
+        // "重构"=6B；首次在字节 0；"重构A "=3+3+1+1=8B，故第二次在字节 8
+        assert_eq!(matches[0], (0, 6));
+        assert_eq!(matches[1], (8, 14));
+    }
+
+    /// 回归测试：模糊匹配在多字节内容上不应 panic（原 start=abs_pos+1 同样有问题）。
+    #[test]
+    fn test_find_matches_fuzzy_multibyte_no_panic() {
+        let editor = StructuredEditor::new();
+        // 含连续空格的中文内容，强制走模糊匹配路径
+        let content = "重构  A   重构  B";
+        let matches = editor.find_matches_fuzzy(content, "重构");
+        assert_eq!(matches.len(), 2, "模糊匹配应找到 2 次");
+    }
+
+    /// 回归测试：map_normalized_to_raw 在多字节+折叠空白场景下应返回正确的字节偏移。
+    #[test]
+    fn test_map_normalized_to_raw_multibyte() {
+        // raw: 重(0-2) (3) (4) 构(5-7) → normalized: 重(0-2) (3) 构(4-6)
+        let raw = "重  构";
+        let normalized = normalize_whitespace(raw);
+        // normalized 中 "构" 起始字节偏移为 4
+        let pos = map_normalized_to_raw(raw, &normalized, 4);
+        // raw 中 "构" 起始字节偏移为 5（重=3B + 2空格=2B）
+        assert_eq!(pos, 5, "应映射到 raw 中 '构' 的字节偏移 5");
+    }
+
+    /// 回归测试：空 search 应安全返回空结果（原实现会死循环）。
+    #[test]
+    fn test_find_matches_exact_empty_search() {
+        let editor = StructuredEditor::new();
+        let matches = editor.find_matches_exact("hello", "");
+        assert!(matches.is_empty());
     }
 }

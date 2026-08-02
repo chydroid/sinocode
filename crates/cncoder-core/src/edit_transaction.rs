@@ -219,7 +219,9 @@ impl EditTransactionManager {
         };
 
         // 执行回滚（CheckpointManager 内部已做同步保护，无需外部锁）
-        // R1.3a: 若 rewind 失败，事务状态保持 Active，调用方可重试或 mark_failed
+        // R1.3a: 若 rewind 失败，事务状态被标记为 Failed（而非保持 Active），
+        // 因为 rewind 失败意味着磁盘状态可能不一致，不应再允许重试 rollback
+        // （rollback 要求 Active 状态，Failed 会被拒绝，强制人工介入）。
         if let Some(cp_id) = checkpoint_id {
             if let Err(e) = self.checkpoint.rewind(&cp_id).await {
                 // 回滚失败：标记 Failed 而非 RolledBack，保持状态与磁盘一致

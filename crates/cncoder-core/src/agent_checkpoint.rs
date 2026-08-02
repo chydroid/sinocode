@@ -237,7 +237,17 @@ impl AgentCheckpointManager {
         };
 
         // 保存到文件
-        self.save_checkpoint_to_disk(&checkpoint).await?;
+        // Bug 修复：原实现 file_size 恒为 0（注释写"写入时计算"但从未真正计算），
+        // 导致 CheckpointSummary.file_size 永远是 0。现在让 save_checkpoint_to_disk
+        // 返回写入字节数，用于填充 in-memory 检查点与摘要。
+        // 注：on-disk JSON 中 file_size 仍为 0（自引用问题，序列化时无法预知自身大小），
+        // 但 in-memory 摘要（用于展示/统计）现在正确。
+        let file_size = self.save_checkpoint_to_disk(&checkpoint).await?;
+
+        let checkpoint = AgentCheckpoint {
+            file_size,
+            ..checkpoint
+        };
 
         // 更新索引
         let summary = CheckpointSummary {
@@ -248,7 +258,7 @@ impl AgentCheckpointManager {
             tool_call_count,
             tokens_used,
             current_step,
-            file_size: checkpoint.file_size,
+            file_size,
         };
         self.index.insert(id.clone(), summary);
         self.session_checkpoints
@@ -280,8 +290,8 @@ impl AgentCheckpointManager {
         Ok(checkpoint)
     }
 
-    /// 保存检查点到磁盘
-    async fn save_checkpoint_to_disk(&self, checkpoint: &AgentCheckpoint) -> CoreResult<()> {
+    /// 保存检查点到磁盘，返回写入的字节数
+    async fn save_checkpoint_to_disk(&self, checkpoint: &AgentCheckpoint) -> CoreResult<u64> {
         tokio::fs::create_dir_all(&self.config.checkpoint_dir)
             .await
             .map_err(|e| CoreError::ContextError(format!("创建检查点目录失败: {}", e)))?;
@@ -295,7 +305,7 @@ impl AgentCheckpointManager {
             .map_err(|e| CoreError::ContextError(format!("写入检查点文件失败: {}", e)))?;
 
         debug!("检查点已保存: {:?} ({} bytes)", file_path, data.len());
-        Ok(())
+        Ok(data.len() as u64)
     }
 
     /// 从磁盘加载检查点

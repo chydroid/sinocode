@@ -4,6 +4,89 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.132] - 2026-08-02
+
+### 第20轮：新功能扩展（模型定价/进程标题/Mermaid/Skill 安装/配置向导）+ 前后端 Bug 修复（共 18 项）
+
+#### 新功能
+
+##### R20-NEW-001: 实时模型定价目录（models.dev 集成）
+- **crates/cncoder-models/src/pricing.rs**（新增）：从 `https://models.dev/api.json` 拉取 140+ 提供商的每模型 input/output/cache_read/cache_write USD 价格。24 小时磁盘缓存（`~/.cncoder/cache/models_dev_pricing.json`），`lookup()`/`estimate_cost()` 永不阻塞网络——缓存缺失/过期时仅调度后台刷新并返回 `None`。内存缓存按磁盘路径键控避免 `CNCODER_HOME` 串扰；`REFRESH_IN_FLIGHT` AtomicBool 保证同一时刻仅一个刷新任务；测试构建和 `CNCODER_DISABLE_PRICING_REFRESH=1` 时不发起网络请求。OpenRouter 风格 ID（`anthropic/claude-...`）自动剥离前缀重试。
+- **crates/cncoder-models/src/lib.rs**：导出 `pricing` 模块及 `ModelCost`/`estimate_cost`/`lookup`/`models_dev_provider_id`。
+- **crates/cncoder-core/src/token_counter.rs**：新增 `estimate_call_cost`/`estimate_messages_cost`，基于定价目录估算单次调用或消息列表的 USD 成本。
+
+##### R20-NEW-002: 统一存储抽象层
+- **crates/cncoder-core/src/storage.rs**（新增）：提供 `cncoder_dir()`/`subdir()`/`ensure_dir()`/`read_json`/`read_json_or_default`/`write_json`/`write_json_atomic`/`cache_file`，作为 `~/.cncoder` 路径与 JSON 读写的单一来源（Single Source of Truth），消除 checkpoint/crash_recovery/session_store 等模块各自重复 `dirs::home_dir().join(".cncoder")` + `fs::read` + `serde_json` 的模式。原子写入通过临时文件 + rename 实现，写入前自动创建父目录。已声明为 pub 模块，待后续逐步迁移调用方。
+
+##### R20-NEW-003: 跨平台进程标题管理
+- **crates/cncoder-core/src/process_title.rs**（新增）：`set_title()` 跨平台设置进程标题（Linux/macOS 修改 argv[0]，Windows 设置控制台窗口标题）。Linux 上额外通过 `prctl(PR_SET_NAME)` 设置 `killall` 名为 `"cncoder"`（7 字符，满足 15 字符限制），让 `killall cncoder` 能精准匹配。`compact_process_title()` 将 prefix + name 合并并按字符（非字节）截断到 15 字符限制内。`OnceLock` 保证 `prctl` 仅首次调用执行。
+- **crates/cncoder-cli/src/main.rs**：启动时调用 `set_client_generic_title()`（标题 `cncoder:client`），恢复会话时调用 `set_client_session_title(&session_id)`（标题 `cncoder:c:<id前缀>`）。
+
+##### R20-NEW-004: 安全密钥输入（CLI 不回显）
+- **crates/cncoder-core/src/secret_input.rs**（新增）：`read_secret(prompt)` 从 stdin 安全读取密码/API key。Unix 用 `libc::termios` 关闭 ECHO，Windows 用 `GetConsoleMode`/`SetConsoleMode` 关闭 `ENABLE_ECHO_INPUT`；非 TTY 环境降级为普通读取。`SecretString` 包装器在 `Drop` 时清零内存防止密钥残留，仅通过 `reveal()` 暴露只读引用（不实现 `Deref` 避免意外泄漏）。读取完毕后立即恢复终端原始终端设置。已声明为 pub 模块，待后续 CLI 密钥输入场景接入。
+
+##### R20-NEW-005: Mermaid 图表渲染
+- **gui/src/components/MermaidDiagram.tsx**（新增）：React 组件，将 Mermaid 源码渲染为 SVG。`useEffect` 内 `mermaid.initialize` 根据主题（`isDark`）切换 dark/default 主题；`securityLevel: strict` 剥离潜在危险内容。`isMountedRef` + `cancelled` 双重守卫防止卸载后 setState；cleanup 清理 mermaid.render 残留的临时 DOM 节点。加载态有 `role="status"`/`aria-live`，错误态显示原始源码便于调试。
+- **gui/src/components/ChatPanel.tsx**：Markdown `code` 渲染器检测 `language-mermaid` 时交给 `MermaidDiagram` 组件渲染，其余语言仍走 `SyntaxHighlighter`。
+
+##### R20-NEW-006: 聊天中 Git 仓库链接一键安装 Skill
+- **gui/src/components/ChatPanel.tsx**：新增 `extractGitRepoUrl()` 检测消息中的 GitHub/GitLab/Bitbucket 仓库链接（排除 settings/explore/dashboard 等非仓库页面），`SkillInstallButton` 组件在链接旁渲染「安装 skill」按钮。安装流程：先通过 `list_plugins` 检查是否已安装（精确匹配仓库名避免误判）→ 首次点击进入确认态（3 秒超时自动恢复，防误操作）→ 再次点击调用 `install_skill_from_git` → 安装后拉取 `search_skills` 元数据显示触发词提示 → `dispatchEvent("plugins-changed")` 通知插件列表刷新。状态机覆盖 idle/confirming/installing/success/error 五态。
+
+##### R20-NEW-007: 首次配置向导（3 步引导）
+- **gui/src/components/Settings.tsx**：当 `configuredProviders.length === 0` 时显示 3 步配置向导（替代手动表单）：Step 1 选择提供商（网格按钮，标注免密钥/模型数/分类）→ Step 2 输入 API 密钥（显示/隐藏切换、可选端点）→ Step 3 测试并选择模型（datalist + 快捷选择按钮 + 内联测试结果）。步骤指示器带完成勾选标记；模型列表拉取完成后若当前模型不在列表中自动选中第一个。已有配置的提供商时仍显示原有手动配置表单。
+
+##### R20-NEW-008: 插件管理器已安装标记 + 自动刷新
+- **gui/src/components/PluginManager.tsx**：监听 `plugins-changed` 自定义事件，从聊天安装 skill 后自动刷新插件列表并提示「插件列表已更新」。市场浏览中通过 `installedNames`（useMemo 集合，小写匹配）标记已安装 skill——显示「已安装」徽章并将安装按钮替换为勾选图标，避免重复安装。
+
+#### 前端逻辑修复
+
+##### R20-FE-001: Settings 向导 Step 3 双重 test_connection 网络请求 + saveModelConfig 误报连接成功 [P1]
+- **gui/src/components/Settings.tsx**：原向导 Step 3 按钮先调用 `test_connection` 再调用 `saveModelConfig`，而 `saveModelConfig` 内部也会测试连接，产生双重网络请求；且 `saveModelConfig` 内部 catch 不 re-throw，导致即使保存失败 `wizardTestResult` 仍误显示「连接成功」。修复：`saveModelConfig` 改为返回 `Promise<boolean>`（true=保存成功，false=测试或保存失败），向导按钮直接调用 `saveModelConfig` 并根据返回值设置 `wizardTestResult`，消除重复请求与误导性成功消息。
+
+##### R20-FE-002: ChatPanel 双击 Reject 触发两次 rewind_last_checkpoint [P1]
+- **gui/src/components/ChatPanel.tsx**：`handleRejectToolCall` 中 `await invoke("rewind_last_checkpoint")` 期间用户双击 Reject 会触发两次回滚——第一次回滚后检查点已变更，第二次会撤销更早的编辑，误伤已接受的修改。原有的 `hasRejected` 检查无效（`setToolCallDecisions` 在 await 之后才执行）。修复：新增 `isRejectingRef`（useRef），进入函数时置 true，`finally` 块重置 false，并发调用直接 return。
+
+#### 后端逻辑修复
+
+##### R20-BE-001: structured_edit 多字节字符切片 panic [High]
+- **crates/cncoder-core/src/structured_edit.rs**：`find_matches_exact`/`find_matches_fuzzy` 中 `start = abs_pos + 1` 在 search 以多字节字符（中文/emoji）开头且存在 2+ 次匹配时，会落到字符中间导致下一次 `content[start..]` 切片 panic。改为 `start = abs_pos + search.len()`（非重叠匹配），既避免 panic 又与 `apply_replacements` 要求的非重叠区间一致。新增空 search 守卫（原实现 `find` 永远返回 `Some(0)` 且 start 不前进 → 死循环）。`map_normalized_to_raw` 原实现用 `raw.chars().enumerate()` 的字符索引 `i` 当作字节索引传入 `raw[skip..]`，多字节场景下 panic；重写为全程使用 `char_indices` 的字节偏移。新增 4 个多字节回归测试。
+
+##### R20-BE-002: agent_runtime phase_start 不可变导致阶段耗时统计全部错误 [Medium]
+- **crates/cncoder-core/src/agent_runtime.rs**：`phase_start: Instant` 为不可变字段，`transition_phase(&self)` 无法重置它，导致每次阶段转换都用运行启动时刻计算 elapsed——各阶段耗时全部错误且重入同一阶段时会累加。改为 `Mutex<Instant>`，`transition_phase` 中取出已耗时后立即重置为 `Instant::now()`。
+
+##### R20-BE-003: agent 连续工具失败 break 仅退出内层循环 [Medium]
+- **crates/cncoder-core/src/agent.rs**：工具按层执行时，某层触发 `MAX_CONSECUTIVE_TOOL_FAILURES` 上限后 `break` 仅退出内层 for 循环，外层 `for layer` 循环会继续执行后续层。后续层中的成功工具会把 `consecutive_tool_failures` 归零，绕过「自动停止」设计意图。在外层循环顶部加守护检查，一旦触发上限即 `break` 终止所有剩余层。
+
+##### R20-BE-004: agent 强制压缩上下文失败 break 未设置错误消息 [Medium]
+- **crates/cncoder-core/src/agent.rs**：强制压缩上下文失败时原 `break` 未设置 `success`/`final_message`，虽下方安全网会兜底设 `success=false`，但错误消息变为「已达到最大迭代次数」误导用户。显式设置 `final_message` 为真实失败原因 + `success = false`。
+
+##### R20-BE-005: agent_checkpoint file_size 恒为 0 [Low]
+- **crates/cncoder-core/src/agent_checkpoint.rs**：原实现 `file_size` 恒为 0（注释写「写入时计算」但从未真正计算），导致 `CheckpointSummary.file_size` 永远是 0。`save_checkpoint_to_disk` 改为返回写入字节数 `u64`，用于填充 in-memory 检查点与摘要（注：on-disk JSON 中 file_size 仍为 0，因序列化时无法预知自身大小，但用于展示/统计的 in-memory 摘要现在正确）。
+
+##### R20-BE-006: post_edit lint 误报 passed + 子进程孤儿 + 反馈文案混淆 [Medium]
+- **crates/cncoder-core/src/post_edit.rs**：
+  - `run_lint` Unknown 项目类型原返回 `lint_passed()`，与 `run_tests`/`format_code` 的 Unknown 分支不一致，且误报 passed 会让 Agent 认为代码无问题。改为返回 `lint_skipped()`。
+  - `run_command` 中 `tokio::process::Child` 默认 `kill_on_drop=false`，超时后 `wait_with_output` 的 future 被丢弃时子进程不会被终止，成为孤儿进程持续占用资源。开启 `kill_on_drop(true)`。
+  - `format_feedback` 对所有 skipped 结果统一输出「测试被跳过」，对 lint 结果误称「测试」。用 `check_type` 区分「测试」/「检查」。
+
+##### R20-BE-007: render_core 颜色支持检测测试断言过严 [Low]
+- **crates/cncoder-core/src/render_core.rs**：`test_color_support_detection` 原仅允许 `Ansi256 | None`，但实际颜色支持取决于 `COLORTERM`/`TERM`/`NO_COLOR` 环境变量，现代终端（如 Windows Terminal）可能返回 `TrueColor`/`Ansi16`，导致测试在部分环境失败。放宽为允许所有合法 `ColorSupport` 变体。
+
+#### 依赖更新
+
+##### R20-DEP-001: 版本号 bump 0.1.131 → 0.1.132 + 新增 mermaid/proctitle 依赖
+- **所有 Rust crate Cargo.toml**（cncoder-core/codegraph/models/plugins/sandbox/server/tools/cli）：版本号统一 bump 至 0.1.132。
+- **gui/package.json**、**gui/src-tauri/Cargo.toml**、**gui/src-tauri/tauri.conf.json**：版本号 bump 至 0.1.132。
+- **Cargo.toml**（workspace 根）：版本注释 bump 至 0.1.132。
+- **crates/cncoder-core/Cargo.toml**：新增 `proctitle = "0.1"` 依赖（进程标题设置）。
+- **gui/package.json**：新增 `mermaid ^11` 依赖。
+- **README.md**：项目状态版本号更新至 0.1.132。
+- **Cargo.lock**：同步更新依赖锁定版本。
+
+---
+
+**说明**：本版本含 8 项新功能、2 项前端 P1 修复、7 项后端修复、1 项依赖更新，共 18 项。其中 `storage.rs` 和 `secret_input.rs` 已作为 pub 模块声明，待后续逐步接入现有调用方。
+
 ## [0.1.131] - 2026-07-30
 
 ### 第19轮：UI 无障碍深度审查 + 前后端 Bug 修复（共 16 项修复）

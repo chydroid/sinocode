@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-core"
-version = "0.1.122"
+version = "0.1.132"
 edition = "2021"
 description = "CnCoder 核心引擎：Agent Loop 状态机、上下文管理、Prompt 构建、会话管理"
 authors = ["CnCoder Team"]
@@ -69,8 +69,13 @@ cncoder-sandbox = { workspace = true }
 cncoder-plugins = { workspace = true }
 cncoder-codegraph = { workspace = true }
 
+# 进程标题设置（跨平台，proctitle::set_title）
+# Linux/macOS 修改 argv[0]；Windows 设置控制台窗口标题
+proctitle = "0.1"
+
 # 平台特定依赖（perf.rs 跨平台负载采样）
 # Unix 使用 libc::getloadavg；Windows 使用 GlobalMemoryStatusEx（kernel32.dll，无需额外依赖）
+# process_title.rs 在 Linux 上额外使用 libc::prctl(PR_SET_NAME) 设置 killall 名
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

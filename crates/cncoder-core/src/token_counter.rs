@@ -208,6 +208,65 @@ impl TokenCounter {
         let base = Self::count_tokens(code);
         (base as f64 * 1.10).ceil() as usize
     }
+
+    /// 估算单次模型调用的 USD 成本（集成 models.dev 定价目录）。
+    ///
+    /// 内部调用 `cncoder_models::pricing::estimate_cost`，定价数据来自
+    /// models.dev 24h 磁盘缓存，永不阻塞网络。
+    ///
+    /// # 参数
+    /// - `provider_type`：provider 类型
+    /// - `model`：模型 ID
+    /// - `input_text`：输入文本（自动估算 token 数）
+    /// - `output_text`：输出文本（自动估算 token 数）
+    /// - `cache_read_tokens`：缓存读 token 数（可选）
+    ///
+    /// # 返回
+    /// `Some(usd)` 表示有定价可估算；`None` 表示缓存未命中或无该 provider 映射。
+    pub fn estimate_call_cost(
+        provider_type: &cncoder_models::ProviderType,
+        model: &str,
+        input_text: &str,
+        output_text: &str,
+        cache_read_tokens: Option<usize>,
+    ) -> Option<f64> {
+        let input_tokens = Self::count_tokens(input_text);
+        let output_tokens = Self::count_tokens(output_text);
+        cncoder_models::pricing::estimate_cost(
+            provider_type,
+            model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+        )
+    }
+
+    /// 估算消息列表的 USD 成本（集成 models.dev 定价目录）。
+    ///
+    /// 将消息列表的 `role`+`content` 文本合并估算输入 token 数，
+    /// 然后调用 `estimate_cost` 计算成本。适用于预估整段对话的输入成本。
+    ///
+    /// # 参数
+    /// - `provider_type`：provider 类型
+    /// - `model`：模型 ID
+    /// - `messages`：JSON 消息列表（与 `count_messages_tokens` 相同格式）
+    /// - `output_text`：预期的输出文本（用于估算输出成本）
+    pub fn estimate_messages_cost(
+        provider_type: &cncoder_models::ProviderType,
+        model: &str,
+        messages: &[serde_json::Value],
+        output_text: &str,
+    ) -> Option<f64> {
+        let input_tokens = Self::count_messages_tokens(messages);
+        let output_tokens = Self::count_tokens(output_text);
+        cncoder_models::pricing::estimate_cost(
+            provider_type,
+            model,
+            input_tokens,
+            output_tokens,
+            None,
+        )
+    }
 }
 
 // =============================================================================
@@ -433,5 +492,33 @@ mod tests {
             short,
             long
         );
+    }
+
+    #[test]
+    fn test_estimate_call_cost_returns_none_for_local_provider() {
+        // 本地 provider（Ollama）无外部定价，应返回 None
+        let cost = TokenCounter::estimate_call_cost(
+            &cncoder_models::ProviderType::Ollama,
+            "llama3",
+            "hello world",
+            "hi there",
+            None,
+        );
+        assert!(cost.is_none(), "本地 provider 应返回 None");
+    }
+
+    #[test]
+    fn test_estimate_messages_cost_returns_none_for_local_provider() {
+        let messages = vec![
+            serde_json::json!({"role": "system", "content": "你是助手"}),
+            serde_json::json!({"role": "user", "content": "hello"}),
+        ];
+        let cost = TokenCounter::estimate_messages_cost(
+            &cncoder_models::ProviderType::LMStudio,
+            "local-model",
+            &messages,
+            "response",
+        );
+        assert!(cost.is_none(), "本地 provider 应返回 None");
     }
 }

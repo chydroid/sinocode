@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
   FiX,
   FiPlus,
@@ -154,6 +154,18 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     loadPlugins();
   }, [loadPlugins]);
 
+  // 监听插件变更事件（如从聊天中安装 skill 后自动刷新列表）
+  useEffect(() => {
+    const handlePluginsChanged = () => {
+      if (isMountedRef.current) {
+        loadPlugins();
+        showFeedback("success", "插件列表已更新");
+      }
+    };
+    window.addEventListener("plugins-changed", handlePluginsChanged);
+    return () => window.removeEventListener("plugins-changed", handlePluginsChanged);
+  }, [loadPlugins]);
+
   // 切换到市场浏览时加载市场源
   useEffect(() => {
     if (mainView === "marketplace" && marketplaces.length === 0) {
@@ -225,6 +237,13 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
           skillResults.some((r) => r.name === p.name)
         )
       : plugins;
+
+  // 已安装插件名称集合（用于市场浏览中标记已安装的 skill）
+  const installedNames = useMemo(() => {
+    const s = new Set<string>();
+    allPlugins.forEach(p => { s.add(p.name.toLowerCase()); });
+    return s;
+  }, [allPlugins]);
 
   // 加载市场源列表
   const loadMarketplaces = async () => {
@@ -846,7 +865,9 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
               </div>
             )}
 
-            {searchResults.map((entry: MarketplaceSkillEntry) => (
+            {searchResults.map((entry: MarketplaceSkillEntry) => {
+              const isInstalled = installedNames.has(entry.name.toLowerCase());
+              return (
               <div
                 key={`${entry.name}-${entry.path}`}
                 className="border-b border-border/50 px-3 py-2 hover:bg-surface-hover/50"
@@ -863,6 +884,12 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                       {entry.author && (
                         <span className="text-[10px] text-text-tertiary">
                           by {entry.author}
+                        </span>
+                      )}
+                      {isInstalled && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-success/20 text-success flex items-center gap-0.5">
+                          <FiCheck className="w-2.5 h-2.5" />
+                          已安装
                         </span>
                       )}
                     </div>
@@ -884,17 +911,24 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                       </div>
                     )}
                   </div>
-                  <button
-                    onClick={() => handleInstallFromMarket(entry)}
-                    disabled={installingSkill === entry.name || isInstalling}
-                    className="btn-primary flex items-center gap-1 text-xs flex-shrink-0"
-                  >
-                    <FiDownload className="w-3 h-3" />
-                    {installingSkill === entry.name ? "安装中..." : "安装"}
-                  </button>
+                  {isInstalled ? (
+                    <span className="text-xs text-success flex items-center gap-1 flex-shrink-0">
+                      <FiCheck className="w-3 h-3" />
+                    </span>
+                  ) : (
+                    <button
+                      onClick={() => handleInstallFromMarket(entry)}
+                      disabled={installingSkill === entry.name || isInstalling}
+                      className="btn-primary flex items-center gap-1 text-xs flex-shrink-0"
+                    >
+                      <FiDownload className="w-3 h-3" />
+                      {installingSkill === entry.name ? "安装中..." : "安装"}
+                    </button>
+                  )}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </>
       )}

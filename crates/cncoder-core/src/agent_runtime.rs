@@ -420,7 +420,11 @@ pub struct AgentRuntime {
     start_time: Instant,
 
     /// 当前阶段开始时间
-    phase_start: Instant,
+    ///
+    /// Bug 修复：原为 `Instant`（不可变），`transition_phase(&self)` 无法重置它，
+    /// 导致每次阶段转换都用运行启动时刻计算 elapsed，各阶段耗时全部错误且在重入
+    /// 时间一阶段时累加。改为 `Mutex<Instant>` 以便在转换时重置为当前时刻。
+    phase_start: std::sync::Mutex<Instant>,
 
     /// 事件回调列表
     event_callbacks: Vec<RuntimeEventCallback>,
@@ -441,7 +445,7 @@ impl AgentRuntime {
                 ..Default::default()
             })),
             start_time: now,
-            phase_start: now,
+            phase_start: std::sync::Mutex::new(now),
             event_callbacks: Vec::new(),
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -469,7 +473,16 @@ impl AgentRuntime {
             let mut metrics = self.metrics.lock().await;
             from = metrics.current_phase;
             let phase_key = format!("{:?}", from);
-            let elapsed = self.phase_start.elapsed().as_millis() as u64;
+            // 取出当前阶段已耗时，并立即重置阶段起点为当前时刻
+            let elapsed = {
+                let mut phase_start = self
+                    .phase_start
+                    .lock()
+                    .expect("phase_start mutex poisoned");
+                let elapsed = phase_start.elapsed().as_millis() as u64;
+                *phase_start = Instant::now();
+                elapsed
+            };
             metrics
                 .phase_durations
                 .entry(phase_key)
