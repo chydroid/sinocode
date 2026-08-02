@@ -37,11 +37,12 @@ function MermaidDiagramImpl({ code }: MermaidDiagramProps) {
       setError(null);
       try {
         // 在 effect 内部 initialize 以响应主题切换；startOnLoad:false 禁用自动扫描
-        // securityLevel 保持默认 'strict'，剥离潜在危险内容
+        // securityLevel 显式设为 'strict'，剥离潜在危险内容（配合 dangerouslySetInnerHTML 防御 XSS）
         mermaid.initialize({
           startOnLoad: false,
           theme: isDark ? "dark" : "default",
           fontFamily: "inherit",
+          securityLevel: "strict",
         });
         const result = await mermaid.render(id, code);
         if (cancelled || !isMountedRef.current) return;

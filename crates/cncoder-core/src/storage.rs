@@ -116,13 +116,20 @@ pub fn write_json_atomic<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Res
     if let Some(parent) = path.parent() {
         ensure_dir(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    // 临时文件名：在原文件名后追加 .tmp（保留原扩展名，避免 with_extension 替换导致命名错误）
+    let tmp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp")
+    ));
     let json = serde_json::to_vec_pretty(value)
         .with_context(|| format!("序列化 JSON 失败: {}", path.display()))?;
     std::fs::write(&tmp, json)
         .with_context(|| format!("写入临时文件失败: {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("重命名临时文件失败: {} -> {}", tmp.display(), path.display()))?;
+    // rename 失败时清理临时文件，避免残留碎片
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("重命名临时文件失败: {} -> {}", tmp.display(), path.display()));
+    }
     Ok(())
 }
 

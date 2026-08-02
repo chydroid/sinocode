@@ -201,6 +201,7 @@ fn ensure_cache_fresh() -> Option<Arc<PricingCache>> {
 /// - 用 `REFRESH_IN_FLIGHT` 保证同一时刻只有一个刷新任务
 /// - 测试构建或环境变量 `CNCODER_DISABLE_PRICING_REFRESH=1` 时不发起网络请求
 /// - 优先复用当前 tokio runtime；无 runtime 时起独立线程 + 临时 runtime
+/// - 使用 Drop guard 确保任务 panic 或被取消时 `REFRESH_IN_FLIGHT` 也能重置
 pub fn schedule_refresh() {
     // 测试构建保持纯净，不发起网络请求
     let forced = std::env::var_os("CNCODER_FORCE_PRICING_REFRESH").is_some();
@@ -213,11 +214,19 @@ pub fn schedule_refresh() {
     if REFRESH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return;
     }
+    // Drop guard：无论 async 任务正常完成、panic 还是被 runtime 取消，
+    // 都保证 REFRESH_IN_FLIGHT 被重置为 false，避免永久阻塞后续刷新
+    struct RefreshGuard;
+    impl Drop for RefreshGuard {
+        fn drop(&mut self) {
+            REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+        }
+    }
     let work = || async {
+        let _guard = RefreshGuard;
         if let Err(e) = refresh_now().await {
             tracing::warn!("[pricing] models.dev 缓存刷新失败: {:#}", e);
         }
-        REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(work());
