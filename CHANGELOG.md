@@ -4,6 +4,41 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.4] - 2026-08-03
+
+### 新功能：对话输入持久化 + 历史输入 + 消息格式化美化
+
+#### FEAT-001: 输入草稿持久化（Critical）
+- **背景**：Layout 使用 `switch` 条件渲染右侧面板，切换到仪表盘/插件管理/Git 等面板时 ChatPanel 被卸载，所有 `useState` 和 `useRef` 丢失，导致用户已输入的未发送内容消失。
+- **改造**：
+  - 新增 localStorage 持久化层：组件挂载时从 `cncoder:input-drafts` 恢复草稿 Map，组件卸载时序列化保存。
+  - `input` 变化时实时保存到 `inputDraftsRef`（不再等会话切换才保存），确保任何时刻卸载都能恢复。
+  - 保留会话切换草稿恢复逻辑，与持久化层协同工作。
+- **文件**：`gui/src/components/ChatPanel.tsx`。
+
+#### FEAT-002: 上下箭头历史输入浏览（P1）
+- **背景**：用户希望输入框为空时按上/下箭头能快速浏览之前发送过的消息，类似终端的历史命令功能。
+- **改造**：
+  - 新增 `inputHistory` state，从 `cncoder:input-history` 初始化，最多保存 50 条。
+  - `handleSend` 中将发送的消息添加到历史（去重最新一条），同步持久化到 localStorage。
+  - `handleKeyDown` 中：当输入框为空且无斜杠/引用补全弹窗时，ArrowUp 浏览上一条历史，ArrowDown 浏览下一条历史。首次按上箭头跳到最新一条，到达最新后按 Down 清空输入框退出浏览模式。
+  - `handleInputChange` 中用户手动编辑时自动退出历史浏览模式（重置 `historyNavIndexRef`）。
+  - 浏览历史时光标自动移到末尾。
+- **文件**：`gui/src/components/ChatPanel.tsx`。
+
+#### FEAT-003: LLM 输出消息格式化美化（P1）
+- **背景**：原 `MarkdownContent` 仅使用 `prose prose-invert prose-sm max-w-none`，行距偏窄、段落间距小、字体偏粗，大段文字看起来"一大团"。
+- **改造**：
+  - 行距加大：`leading-[1.7]`（约从默认 1.5 提升到 1.7，提升幅度约 10%）。
+  - 段落间距加大到 0.5 行：`[&_p]:my-2.5`（10px，约 0.5 行）。
+  - 字体粗细变细：`font-light`（300，比默认 400 更细），标题保持 `font-normal`（400）以保持层次。
+  - 列表间距优化：`[&_ul]:my-2.5`、`[&_ol]:my-2.5`、`[&_li]:my-1`。
+  - 代码块/引用/分隔线间距优化：`[&_pre]:my-3`、`[&_blockquote]:my-3`、`[&_hr]:my-4`。
+- **文件**：`gui/src/components/ChatPanel.tsx`。
+
+#### 测试
+- TypeScript 编译通过（`tsc --noEmit`）。
+
 ## [1.0.3] - 2026-08-03
 
 ### 新功能：Toast 系统统一化 + 插件市场国内可用性改造

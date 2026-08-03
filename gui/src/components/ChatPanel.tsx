@@ -257,7 +257,19 @@ interface ChatSession {
 const MarkdownContent = memo(({ content }: { content: string }) => {
   const { isDark } = useTheme();
   return (
-  <div className="prose prose-invert prose-sm max-w-none">
+  <div className="prose prose-invert prose-sm max-w-none
+    font-light leading-[1.7]
+    [&_p]:my-2.5 [&_p]:leading-[1.7]
+    [&_ul]:my-2.5 [&_ol]:my-2.5
+    [&_li]:my-1 [&_li]:leading-[1.6]
+    [&_h1]:mt-4 [&_h1]:mb-2 [&_h1]:font-normal
+    [&_h2]:mt-3.5 [&_h2]:mb-2 [&_h2]:font-normal
+    [&_h3]:mt-3 [&_h3]:mb-1.5 [&_h3]:font-normal
+    [&_pre]:my-3
+    [&_code]:font-light
+    [&_blockquote]:my-3 [&_blockquote]:leading-[1.7]
+    [&_hr]:my-4
+  ">
     <ReactMarkdown
       components={{
         code({ className, children, ...props }) {
@@ -597,8 +609,22 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [activeSessionId, setActiveSessionId] = useState("default");
   const [input, setInput] = useState("");
   // R4.3g: 输入草稿，切换会话时保存/恢复未发送的输入，避免误清空
+  // R16-DEEP-032: 持久化到 localStorage，切换面板（组件卸载）时也不丢失
+  const INPUT_DRAFTS_KEY = "cncoder:input-drafts";
   const inputDraftsRef = useRef<Map<string, string>>(new Map());
   const prevActiveSessionIdRef = useRef<string>(activeSessionId);
+  // R16-DEEP-033: 历史输入记录，输入框为空时按上下箭头浏览
+  const INPUT_HISTORY_KEY = "cncoder:input-history";
+  const MAX_INPUT_HISTORY = 50;
+  const [inputHistory, setInputHistory] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem(INPUT_HISTORY_KEY);
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+  const historyNavIndexRef = useRef(-1); // -1 表示不在历史浏览模式
   const [slashSuggestions, setSlashSuggestions] = useState<{ name: string; desc: string; category: string }[]>([]);
   const [slashOpen, setSlashOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
@@ -904,20 +930,53 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   }, [loadedSession, onSessionLoaded, activeSessionId]);
 
   // R4.3g: 切换会话时保存旧会话输入草稿，恢复新会话草稿
+  // R16-DEEP-032: 持久化到 localStorage，组件卸载（切换到仪表盘等）也不丢失
+  // 组件挂载时从 localStorage 恢复草稿 Map
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(INPUT_DRAFTS_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as Record<string, string>;
+        inputDraftsRef.current = new Map(Object.entries(parsed));
+        // 恢复当前会话的草稿
+        const draft = inputDraftsRef.current.get(activeSessionId) ?? "";
+        if (draft) setInput(draft);
+      }
+    } catch (e) {
+      console.warn("恢复输入草稿失败:", e);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // input 变化时实时保存到 inputDraftsRef（不再等会话切换才保存）
+  useEffect(() => {
+    inputDraftsRef.current.set(activeSessionId, input);
+  }, [input, activeSessionId]);
+
+  // 会话切换时从 inputDraftsRef 恢复草稿
   useEffect(() => {
     const prevId = prevActiveSessionIdRef.current;
     const currId = activeSessionId;
     if (prevId !== currId) {
-      // 保存旧会话的未发送输入
-      inputDraftsRef.current.set(prevId, input);
-      // 恢复新会话的草稿（无草稿则清空）
       const draft = inputDraftsRef.current.get(currId) ?? "";
       setInput(draft);
       prevActiveSessionIdRef.current = currId;
     }
-    // 仅在会话切换时触发，不依赖 input（避免每次输入都触发）
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSessionId]);
+
+  // 组件卸载时持久化草稿到 localStorage（切换到仪表盘等场景）
+  useEffect(() => {
+    return () => {
+      try {
+        const obj = Object.fromEntries(inputDraftsRef.current);
+        localStorage.setItem(INPUT_DRAFTS_KEY, JSON.stringify(obj));
+      } catch (e) {
+        console.warn("保存输入草稿失败:", e);
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // 会话切换/加载时自动滚动到底部
   // 使用 ref 标记 + 多次延迟尝试，确保 Virtuoso 完成渲染后再滚动
@@ -1048,6 +1107,22 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // 清除上一轮的工具调用决策状态
     setToolCallDecisions(new Map());
 
+    // R16-DEEP-033: 记录到历史输入（去重最新一条，限制最大数量）
+    if (trimmed) {
+      setInputHistory((prev) => {
+        if (prev[prev.length - 1] === trimmed) return prev;
+        const next = [...prev, trimmed].slice(-MAX_INPUT_HISTORY);
+        try {
+          localStorage.setItem(INPUT_HISTORY_KEY, JSON.stringify(next));
+        } catch (e) {
+          console.warn("保存历史输入失败:", e);
+        }
+        return next;
+      });
+    }
+    // 重置历史导航索引
+    historyNavIndexRef.current = -1;
+
     setInput("");
     setPastedImages([]);
     if (textareaRef.current) {
@@ -1160,6 +1235,48 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         return;
       }
     }
+    // R16-DEEP-033: 输入框为空且无补全弹窗时，按上下箭头浏览历史输入
+    if (!slashOpen && !refOpen && input === "" && inputHistory.length > 0) {
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (historyNavIndexRef.current === -1) {
+          // 首次按上箭头：跳到最新一条
+          historyNavIndexRef.current = inputHistory.length - 1;
+        } else {
+          historyNavIndexRef.current = Math.max(0, historyNavIndexRef.current - 1);
+        }
+        setInput(inputHistory[historyNavIndexRef.current]);
+        // 将光标移到末尾
+        requestAnimationFrame(() => {
+          if (textareaRef.current) {
+            const len = textareaRef.current.value.length;
+            textareaRef.current.selectionStart = len;
+            textareaRef.current.selectionEnd = len;
+          }
+        });
+        return;
+      }
+      if (e.key === "ArrowDown" && historyNavIndexRef.current !== -1) {
+        e.preventDefault();
+        if (historyNavIndexRef.current < inputHistory.length - 1) {
+          historyNavIndexRef.current += 1;
+          setInput(inputHistory[historyNavIndexRef.current]);
+        } else {
+          // 到达最新一条之后，清空输入框并退出历史浏览
+          historyNavIndexRef.current = -1;
+          setInput("");
+        }
+        requestAnimationFrame(() => {
+          if (textareaRef.current) {
+            const len = textareaRef.current.value.length;
+            textareaRef.current.selectionStart = len;
+            textareaRef.current.selectionEnd = len;
+          }
+        });
+        return;
+      }
+    }
+
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       handleSend();
@@ -1211,6 +1328,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
     setInput(value);
+    // R16-DEEP-033: 用户手动编辑时退出历史浏览模式
+    historyNavIndexRef.current = -1;
     const textarea = e.target;
     textarea.style.height = "auto";
     const minHeight = 88;
