@@ -1,33 +1,128 @@
 import React, { useEffect, useRef, useState } from 'react';
+import {
+  FiCheckCircle,
+  FiXCircle,
+  FiAlertTriangle,
+  FiInfo,
+  FiX,
+  FiWifiOff,
+  FiSettings,
+  FiGitBranch,
+  FiRefreshCw,
+} from 'react-icons/fi';
+
+export type ToastType = 'success' | 'error' | 'warning' | 'info';
+
+/// 语义分类：用于选择更精确的图标与配色
+/// - default: 通用（按 type 决定图标）
+/// - network: 网络相关错误（优先使用 FiWifiOff）
+/// - config:  配置缺失/无效（优先使用 FiSettings）
+/// - git:     Git 仓库/分支相关（优先使用 FiGitBranch）
+/// - checkpoint: 检查点系统相关（按 type 决定图标，但配色偏 warning）
+export type ToastCategory =
+  | 'default'
+  | 'network'
+  | 'config'
+  | 'git'
+  | 'checkpoint';
+
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
 
 export interface ToastItem {
   id: string;
-  type: 'success' | 'error' | 'info' | 'warning';
+  type: ToastType;
   message: string;
   duration?: number;
+  action?: ToastAction;
+  category?: ToastCategory;
 }
 
-const TOAST_STYLES = {
-  success: 'bg-success/90 text-black',
-  error: 'bg-error/90 text-black',
-  info: 'bg-accent-hover/90 text-white',
-  warning: 'bg-warning/90 text-black',
+// ── 样式与图标映射 ──
+// 按 type 提供基础配色，category 在需要时覆盖图标
+const TOAST_STYLES: Record<ToastType, string> = {
+  success: 'bg-success/90 text-black border-success',
+  error: 'bg-error/90 text-white border-error',
+  info: 'bg-accent-hover/90 text-white border-accent-hover',
+  warning: 'bg-warning/90 text-black border-warning',
 };
 
-const TOAST_ICONS = {
-  success: '✓',
-  error: '✕',
-  info: 'ℹ',
-  warning: '⚠',
+const TOAST_ICONS: Record<ToastType, React.ReactNode> = {
+  success: <FiCheckCircle className="w-4 h-4 flex-shrink-0" />,
+  error: <FiXCircle className="w-4 h-4 flex-shrink-0" />,
+  info: <FiInfo className="w-4 h-4 flex-shrink-0" />,
+  warning: <FiAlertTriangle className="w-4 h-4 flex-shrink-0" />,
+};
+
+// 按 category 覆盖图标，突出语义
+const CATEGORY_ICONS: Partial<Record<ToastCategory, React.ReactNode>> = {
+  network: <FiWifiOff className="w-4 h-4 flex-shrink-0" />,
+  config: <FiSettings className="w-4 h-4 flex-shrink-0" />,
+  git: <FiGitBranch className="w-4 h-4 flex-shrink-0" />,
+  checkpoint: <FiRefreshCw className="w-4 h-4 flex-shrink-0" />,
 };
 
 let addToastFn: ((toast: Omit<ToastItem, 'id'>) => void) | null = null;
 
-export function toast(type: ToastItem['type'], message: string, duration = 3000) {
+/// 通用 toast 函数（保持向后兼容）
+export function toast(
+  type: ToastType,
+  message: string,
+  duration = 3000,
+  category: ToastCategory = 'default',
+) {
   if (addToastFn) {
-    addToastFn({ type, message, duration });
+    addToastFn({ type, message, duration, category });
   }
 }
+
+/// 带操作按钮的 toast：用于引导用户前往某处修复问题
+export function toastWithAction(
+  type: ToastType,
+  message: string,
+  action: ToastAction,
+  duration = 5000,
+  category: ToastCategory = 'default',
+) {
+  if (addToastFn) {
+    addToastFn({ type, message, duration, action, category });
+  }
+}
+
+// ── 便捷语义化 API ──
+// 这些函数封装常见场景，让调用方更易使用，并自动归类 category
+export const toastApi = {
+  success: (msg: string, duration = 3000) =>
+    toast('success', msg, duration, 'default'),
+  info: (msg: string, duration = 3000) =>
+    toast('info', msg, duration, 'default'),
+  warning: (msg: string, duration = 4000) =>
+    toast('warning', msg, duration, 'default'),
+  error: (msg: string, duration = 4000) =>
+    toast('error', msg, duration, 'default'),
+  /// 网络错误（连接失败、超时、拉取远程清单失败等）
+  network: (msg: string, duration = 5000) =>
+    toast('error', msg, duration, 'network'),
+  /// 配置缺失或无效（如未配置 API Key、未初始化某模块）
+  config: (msg: string, duration = 5000) =>
+    toast('warning', msg, duration, 'config'),
+  /// Git 相关错误（非 Git 仓库、Git 未安装、分支不存在等）
+  git: (msg: string, duration = 5000) =>
+    toast('warning', msg, duration, 'git'),
+  /// 检查点系统错误（管理器未初始化、加载检查点失败等）
+  checkpoint: (msg: string, duration = 4000) =>
+    toast('error', msg, duration, 'checkpoint'),
+  /// 带操作按钮的提示
+  withAction: (
+    type: ToastType,
+    msg: string,
+    action: ToastAction,
+    duration = 5000,
+    category: ToastCategory = 'default',
+  ) => toastWithAction(type, msg, action, duration, category),
+};
 
 // R4.3f: Toast 堆叠上限，防止错误风暴时 Toast 遮挡全屏
 const MAX_TOASTS = 5;
@@ -75,23 +170,39 @@ export const ToastContainer: React.FC = () => {
       aria-live="polite"
       aria-atomic="false"
     >
-      {toasts.map(t => (
-        <div
-          key={t.id}
-          className={`px-4 py-2 rounded-lg shadow-lg text-sm flex items-center gap-2 pointer-events-auto animate-slide-in ${TOAST_STYLES[t.type]}`}
-        >
-          <span className="text-base">{TOAST_ICONS[t.type]}</span>
-          <span>{t.message}</span>
-          {/* R4.3f: 手动关闭按钮 */}
-          <button
-            onClick={() => removeToast(t.id)}
-            className="ml-1 opacity-70 hover:opacity-100 transition-opacity"
-            aria-label="关闭通知"
+      {toasts.map(t => {
+        const icon =
+          (t.category && CATEGORY_ICONS[t.category]) || TOAST_ICONS[t.type];
+        return (
+          <div
+            key={t.id}
+            className={`px-3 py-2 rounded-lg shadow-lg text-sm flex items-start gap-2 pointer-events-auto animate-slide-in border-l-4 ${TOAST_STYLES[t.type]}`}
           >
-            ✕
-          </button>
-        </div>
-      ))}
+            <span className="mt-0.5">{icon}</span>
+            <span className="flex-1 break-words leading-snug">{t.message}</span>
+            {/* 操作按钮 */}
+            {t.action && (
+              <button
+                onClick={() => {
+                  t.action?.onClick();
+                  removeToast(t.id);
+                }}
+                className="ml-1 px-2 py-0.5 rounded text-xs font-medium bg-white/20 hover:bg-white/30 transition-colors flex-shrink-0"
+              >
+                {t.action.label}
+              </button>
+            )}
+            {/* R4.3f: 手动关闭按钮 */}
+            <button
+              onClick={() => removeToast(t.id)}
+              className="ml-1 opacity-70 hover:opacity-100 transition-opacity flex-shrink-0"
+              aria-label="关闭通知"
+            >
+              <FiX className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        );
+      })}
     </div>
   );
 };

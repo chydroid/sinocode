@@ -4,6 +4,72 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.3] - 2026-08-03
+
+### 新功能：Toast 系统统一化 + 插件市场国内可用性改造
+
+#### FEAT-001: Toast 提示系统统一化（P1）
+- **背景**：原 Toast 系统仅 4 种基础类型（success/error/info/warning），使用字符图标（✓/✕/ℹ/⚠），不区分错误性质。DiffViewer 中"加载检查点失败: 检查点管理器未初始化"和 GitPanel 中"当前项目目录不是 Git 仓库，请先在设置中配置项目根目录或执行 git init"等提示不友好，将后端错误直接抛给用户。
+- **改造**：
+  - `Toast.tsx` 重构：使用 `react-icons/fi` SVG 图标替代字符图标，新增 5 种语义分类（network/config/git/checkpoint/default），每种分类对应专属图标（FiWifiOff/FiSettings/FiGitBranch/FiRefreshCw）。
+  - 新增 `toastApi` 便捷 API：`toastApi.network()`、`toastApi.config()`、`toastApi.git()`、`toastApi.checkpoint()` 等，自动归类语义并设置合理时长。
+  - 新增 `toastWithAction()` 函数：支持带操作按钮的 toast，用于引导用户前往某处修复问题。
+  - 视觉增强：添加左侧 4px 彩色边框，区分错误性质；文字支持自动换行；操作按钮使用半透明背景。
+- **文件**：`gui/src/components/Toast.tsx`。
+
+#### FEAT-002: 不友好提示替换（P1）
+- **DiffViewer.tsx**：`toast('error', '加载检查点失败: ${e}')` 替换为语义化提示。检测"未初始化"错误时提示"检查点系统尚未就绪，请先在聊天中发送一条消息以创建会话"；检测网络错误时使用 `toastApi.network()`；其他错误使用 `toastApi.checkpoint()`。
+- **GitPanel.tsx**：`toast("warning", "当前项目目录不是 Git 仓库，请先在设置中配置项目根目录或执行 git init")` 替换为简短提示"当前目录不是 Git 仓库，无法显示 Git 状态"，并带"打开设置"操作按钮。点击按钮通过全局事件 `cncoder:open-settings` 触发 Layout 打开设置面板。同时优化 Git 未安装、超时等其他错误的提示文案。
+- **Layout.tsx**：新增 `cncoder:open-settings` 全局事件监听器，让任意组件都能通过 `window.dispatchEvent(new CustomEvent("cncoder:open-settings"))` 打开设置。
+- **文件**：`gui/src/components/DiffViewer.tsx`、`gui/src/components/GitPanel.tsx`、`gui/src/components/Layout.tsx`。
+
+#### FEAT-003: 插件市场默认源改造（Critical）
+- **背景**：原默认市场源 `claude-official` 指向 `anthropics/claude-plugins-official`（仓库存在但命名误导），`cncoder-official` 指向 `cncoder-community/cncoder-skills-official`（仓库不存在）。国内用户访问 `raw.githubusercontent.com` 经常超时，导致市场一直处于"正在加载中"状态，无法浏览安装插件。
+- **调研**：实际访问验证了 5 个国内 AI 编程助手（Trae/CodeBuddy/通义灵码/文心快码/Cursor）和 7 个候选 GitHub 仓库，确认 4 个真实存在且活跃维护的市场源。
+- **改造**：
+  - `marketplace.rs` 默认市场源从 2 个（含 1 个虚假）替换为 4 个经实际访问验证真实存在的源：
+    1. `anthropic-official`（`anthropics/claude-plugins-official`，200+ 大厂插件）
+    2. `anthropic-skills`（`anthropics/skills`，官方 Skills 标准实现）
+    3. `anthropic-claude-code`（`anthropics/claude-code`，13 个官方插件）
+    4. `wshobson-agents`（`wshobson/agents`，94 个社区插件）
+  - 新增 `migrate_legacy()` 方法：自动迁移旧版配置——清理不存在的 `cncoder-official` 源、将旧 `claude-official` 重命名为 `anthropic-official`、补充缺失的默认源、保留用户自定义源。`MarketplaceConfig::load()` 加载时自动调用。
+  - CLI `parse_market_ref` 默认市场名从 `cncoder-official` 改为 `anthropic-official`（GUI 和 CLI 同步）。
+- **文件**：`crates/cncoder-plugins/src/marketplace.rs`、`crates/cncoder-cli/src/main.rs`、`gui/src-tauri/src/lib.rs`。
+
+#### FEAT-004: Gitee 源类型支持（P1）
+- **背景**：国内用户访问 GitHub 不稳定，需要支持 gitee.com 作为镜像源。
+- **改造**：
+  - `parse_source()` 新增 `https://gitee.com/owner/repo` URL 识别，标记为 `gitee` 源类型，默认分支 `master`（gitee 默认分支多为 master）。
+  - 新增 `fetch_manifest_gitee()` 方法：使用 gitee raw 文件 URL（`https://gitee.com/{owner}/{repo}/raw/{branch}/{path}`）拉取清单。
+  - `fetch_manifest()` 新增 `gitee` 分支处理。
+- **文件**：`crates/cncoder-plugins/src/marketplace.rs`。
+
+#### FEAT-005: GitHub CDN Fallback 机制（Critical）
+- **背景**：国内访问 `raw.githubusercontent.com` 经常超时或被屏蔽，导致市场清单拉取失败。
+- **改造**：
+  - 重写 `fetch_manifest_github()`：按以下顺序尝试 6 个候选 URL：
+    1. `raw.githubusercontent.com` 直连（主路径 `.claude-plugin/marketplace.json`）
+    2. `cdn.jsdelivr.net` jsdelivr CDN（国内有节点）
+    3. `gh-proxy.com` GitHub 代理
+    4-6. 同上三个镜像的备用路径（根目录 `marketplace.json`）
+  - 新增 `fetch_manifest_from_urls()` 辅助方法：按顺序尝试 URL 列表，第一个成功返回的响应用作解析，所有 URL 失败时返回包含所有尝试详情的友好错误。
+  - 错误信息包含：市场名、尝试的 URL 数量、最后一个错误、首个尝试地址、修复建议（检查网络/改用 Gitee 镜像/配置代理）。
+- **文件**：`crates/cncoder-plugins/src/marketplace.rs`。
+
+#### FEAT-006: 市场加载失败提示优化（P1）
+- **背景**：原 `PluginManager.tsx` 中市场加载状态提示不区分"加载中"、"无市场源"、"无结果"三种状态，且 `searchMarketplace` hook 吞掉错误返回空数组，前端无法区分"无结果"和"加载失败"。
+- **改造**：
+  - `usePlugins.ts` 的 `searchMarketplace` 不再 catch 错误，让调用方能区分"无结果"和"加载失败"。
+  - `marketplace_search` Tauri 命令：当所有市场源都拉取失败时返回 `Err`（包含每个市场的错误详情），而非静默返回空数组。
+  - `PluginManager.tsx` `handleMarketSearch`：catch 分支根据错误内容使用 `toastApi.network()` 给出友好提示——超时提示"国内访问 GitHub 可能不稳定，建议添加 Gitee 镜像源"，404 提示"市场清单文件不存在"，其他错误显示详情。
+  - 搜索结果区域：区分"加载中"（旋转图标 + "正在从市场源拉取技能清单…"）、"无市场源"（提示添加市场源 + 推荐源列表）、"无结果"（提示更换关键词 + 网络问题排查）三种状态。
+- **文件**：`gui/src/hooks/usePlugins.ts`、`gui/src-tauri/src/lib.rs`、`gui/src/components/PluginManager.tsx`。
+
+#### 测试
+- 新增 6 个单元测试覆盖 gitee URL 解析、新默认市场源、迁移逻辑（清理虚假源、重命名旧源、保留用户自定义源）。
+- `cncoder-plugins` 全部 35 个 marketplace 测试通过。
+- Rust 编译通过（`cargo check`），TypeScript 编译通过（`tsc --noEmit`）。
+
 ## [1.0.2] - 2026-08-03
 
 ### Bug 修复：状态栏连接状态 + CodeGraph 索引栈溢出闪退 + panic 日志

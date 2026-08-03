@@ -21,6 +21,7 @@ import { usePlugins } from "../hooks/usePlugins";
 import { ConfirmDialog } from "./ConfirmDialog";
 import type { FrontendPluginInfo, MarketplaceSkillEntry, MarketplaceSource } from "../hooks/usePlugins";
 import { accessibleClick } from "../utils/a11y";
+import { toastApi } from "./Toast";
 
 interface PluginManagerProps {
   onClose: () => void;
@@ -335,7 +336,22 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     } catch (err) {
       console.error("搜索失败:", err);
       if (seq !== marketSearchSeqRef.current || !isMountedRef.current) return;
-      showFeedback("error", "搜索失败");
+      // R16-DEEP-031: 友好的市场加载失败提示，区分网络错误和其他错误
+      const errMsg = String(err);
+      if (errMsg.includes("超时") || errMsg.includes("timeout") || errMsg.includes("无法连接")) {
+        toastApi.network(
+          "市场源拉取超时，国内访问 GitHub 可能不稳定。建议添加 Gitee 镜像源或配置代理",
+          8000,
+        );
+      } else if (errMsg.includes("404")) {
+        toastApi.network(
+          "市场清单文件不存在（404），请确认市场源仓库地址正确",
+          6000,
+        );
+      } else {
+        toastApi.network(`市场源拉取失败：${errMsg}`, 8000);
+      }
+      setSearchResults([]);
     } finally {
       if (seq === marketSearchSeqRef.current && isMountedRef.current) {
         setIsSearching(false);
@@ -846,13 +862,44 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
 
           {/* 搜索结果列表 */}
           <div className="flex-1 overflow-auto">
-            {searchResults.length === 0 && !isSearching && (
+            {/* R16-DEEP-031: 区分"加载中"、"无市场源"、"无结果"三种状态，给出友好提示 */}
+            {isSearching && (
+              <div className="flex items-center justify-center py-8 text-text-tertiary text-sm">
+                <div className="text-center">
+                  <FiRefreshCw className="w-8 h-8 mx-auto mb-2 text-text-tertiary animate-spin" />
+                  <p>正在从市场源拉取技能清单…</p>
+                  <p className="text-xs mt-1 text-text-tertiary">
+                    国内访问 GitHub 可能较慢，正在尝试 CDN 加速
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {!isSearching && marketplaces.length === 0 && (
+              <div className="flex items-center justify-center py-8 text-text-tertiary text-sm">
+                <div className="text-center">
+                  <FiGlobe className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
+                  <p>尚未配置任何市场源</p>
+                  <p className="text-xs mt-1 text-text-tertiary">
+                    点击下方"添加市场源"以开始浏览插件市场
+                  </p>
+                  <p className="text-xs mt-1 text-text-tertiary">
+                    推荐：anthropics/claude-plugins-official、anthropics/skills
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {!isSearching && marketplaces.length > 0 && searchResults.length === 0 && (
               <div className="flex items-center justify-center py-8 text-text-tertiary text-sm">
                 <div className="text-center">
                   <FiSearch className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
-                  <p>正在加载市场技能...</p>
+                  <p>未找到匹配的市场技能</p>
                   <p className="text-xs mt-1 text-text-tertiary">
-                    也可输入关键词筛选（支持 name、description、tags）
+                    可输入关键词筛选（支持 name、description、tags）
+                  </p>
+                  <p className="text-xs mt-1 text-text-tertiary">
+                    若持续无结果，可能是网络问题，请尝试添加 Gitee 镜像源
                   </p>
                 </div>
               </div>

@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { toast } from './Toast';
+import { toast, toastApi } from './Toast';
 import { ConfirmDialog } from './ConfirmDialog';
 import { useI18n } from '../i18n';
 
@@ -117,7 +117,18 @@ const CheckpointMode: React.FC = () => {
       if (!isMountedRef.current) return;
       setCheckpoints(result);
     } catch (e) {
-      toast('error', `加载检查点失败: ${e}`);
+      // R16-DEEP-031: 友好的检查点错误提示，区分"未初始化"和其他错误
+      const errMsg = String(e);
+      if (errMsg.includes('未初始化') || errMsg.includes('not initialized')) {
+        toastApi.checkpoint(
+          '检查点系统尚未就绪，请先在聊天中发送一条消息以创建会话',
+          5000,
+        );
+      } else if (errMsg.includes('network') || errMsg.includes('timeout') || errMsg.includes('超时')) {
+        toastApi.network('加载检查点列表失败：网络异常，请检查连接后重试', 5000);
+      } else {
+        toastApi.checkpoint(`加载检查点列表失败：${errMsg}`, 5000);
+      }
     } finally {
       if (isMountedRef.current) {
         setLoading(false);

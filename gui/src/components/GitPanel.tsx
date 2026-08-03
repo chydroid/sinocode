@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { toast } from "./Toast";
+import { toast, toastApi, toastWithAction } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { accessibleClick } from "../utils/a11y";
 import {
@@ -91,13 +91,27 @@ export default function GitPanel({ onClose }: GitPanelProps) {
         branchListResult.status === "rejected"
       ) {
         const errMsg = String(branchResult.reason);
-        // 根据错误类型提供更友好的提示
-        if (errMsg.includes("not a git repository") || errMsg.includes("不是 git 仓库")) {
-          toast("warning", "当前项目目录不是 Git 仓库，请先在设置中配置项目根目录或执行 git init");
-        } else if (errMsg.includes("No such file or directory") || errMsg.includes("系统找不到指定的文件")) {
-          toast("error", "未找到 Git 可执行文件，请确保已安装 Git 并添加到系统 PATH");
+        // R16-DEEP-031: 友好的 Git 错误提示，使用语义分类图标
+        if (errMsg.includes("not a git repository") || errMsg.includes("不是 git 仓库") || errMsg.includes("not a git repo")) {
+          // 提供"打开设置"操作按钮，通过全局事件触发
+          toastWithAction(
+            "warning",
+            "当前目录不是 Git 仓库，无法显示 Git 状态",
+            {
+              label: "打开设置",
+              onClick: () => {
+                window.dispatchEvent(new CustomEvent("cncoder:open-settings"));
+              },
+            },
+            6000,
+            "git",
+          );
+        } else if (errMsg.includes("No such file or directory") || errMsg.includes("系统找不到指定的文件") || errMsg.includes("not found") || errMsg.includes("无法找到")) {
+          toastApi.git("未检测到 Git，请安装 Git 后重启应用", 6000);
+        } else if (errMsg.includes("timeout") || errMsg.includes("超时")) {
+          toastApi.git("Git 操作超时，请检查仓库大小或网络连接", 5000);
         } else {
-          toast("error", `Git 状态加载失败: ${errMsg}`);
+          toastApi.git(`Git 状态加载失败：${errMsg}`, 5000);
         }
       }
     } finally {

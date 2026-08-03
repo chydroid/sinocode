@@ -232,17 +232,13 @@ export function usePlugins() {
   }, []);
 
   // 搜索市场中的技能
+  // R16-DEEP-031: 不再吞掉错误，让调用方能区分"无结果"和"加载失败"
   const searchMarketplace = useCallback(
     async (query: string, marketName?: string): Promise<MarketplaceSkillEntry[]> => {
-      try {
-        return await invoke<MarketplaceSkillEntry[]>("marketplace_search", {
-          query,
-          marketName: marketName ?? null,
-        });
-      } catch (err) {
-        console.error("搜索市场技能失败:", err);
-        return [];
-      }
+      return await invoke<MarketplaceSkillEntry[]>("marketplace_search", {
+        query,
+        marketName: marketName ?? null,
+      });
     },
     []
   );

@@ -463,6 +463,13 @@ export default function Layout() {
     };
   }, [handleOpenFile]);
 
+  // R16-DEEP-031: 监听全局"打开设置"事件，供 toast 操作按钮等触发
+  useEffect(() => {
+    const handler = () => setSettingsOpen(true);
+    window.addEventListener("cncoder:open-settings", handler);
+    return () => window.removeEventListener("cncoder:open-settings", handler);
+  }, []);
+
   // 命令面板命令列表
   const paletteCommands: PaletteCommand[] = useMemo(
     () => [

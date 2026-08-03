@@ -268,11 +268,14 @@ fn validate_git_url(url: &str) -> PluginResult<()> {
 }
 
 impl MarketplaceSource {
-    /// 创建 Claude Code 官方市场源
-    pub fn claude_official() -> Self {
+    /// 创建 Anthropic 官方插件市场源（200+ 大厂插件）
+    ///
+    /// 实际仓库 anthropics/claude-plugins-official，已通过调研确认存在且活跃维护。
+    /// 含 Adobe、Google、AWS、Microsoft、Shopify、Vercel、Stripe 等大厂插件。
+    pub fn anthropic_official() -> Self {
         let now = Utc::now().to_rfc3339();
         Self {
-            name: "claude-official".to_string(),
+            name: "anthropic-official".to_string(),
             source_type: "github".to_string(),
             source: "anthropics/claude-plugins-official".to_string(),
             url: "https://github.com/anthropics/claude-plugins-official".to_string(),
@@ -282,14 +285,51 @@ impl MarketplaceSource {
         }
     }
 
-    /// 创建 CnCoder 自建市场源
-    pub fn cncoder_official() -> Self {
+    /// 创建 Anthropic Skills 市场源（官方 Skills 标准实现）
+    ///
+    /// 实际仓库 anthropics/skills，含 document-skills（pdf/xlsx/docx/pptx）、
+    /// example-skills（12 个示例）、claude-api 等。
+    pub fn anthropic_skills() -> Self {
         let now = Utc::now().to_rfc3339();
         Self {
-            name: "cncoder-official".to_string(),
+            name: "anthropic-skills".to_string(),
             source_type: "github".to_string(),
-            source: "cncoder-community/cncoder-skills-official".to_string(),
-            url: "https://github.com/cncoder-community/cncoder-skills-official".to_string(),
+            source: "anthropics/skills".to_string(),
+            url: "https://github.com/anthropics/skills".to_string(),
+            branch: "main".to_string(),
+            added_at: now.clone(),
+            last_updated: now,
+        }
+    }
+
+    /// 创建 Anthropic Claude Code 自带插件市场源（13 个官方插件）
+    ///
+    /// 实际仓库 anthropics/claude-code，含 agent-sdk-dev、code-review、
+    /// commit-commands、feature-dev、frontend-design、hookify、plugin-dev 等。
+    pub fn anthropic_claude_code() -> Self {
+        let now = Utc::now().to_rfc3339();
+        Self {
+            name: "anthropic-claude-code".to_string(),
+            source_type: "github".to_string(),
+            source: "anthropics/claude-code".to_string(),
+            url: "https://github.com/anthropics/claude-code".to_string(),
+            branch: "main".to_string(),
+            added_at: now.clone(),
+            last_updated: now,
+        }
+    }
+
+    /// 创建社区市场源 wshobson/agents（94 个插件）
+    ///
+    /// 实际仓库 wshobson/agents，由 Seth Hobson 维护，覆盖文档、调试、Git PR、
+    /// 安全、DevOps 等。已通过调研确认存在且活跃维护。
+    pub fn wshobson_agents() -> Self {
+        let now = Utc::now().to_rfc3339();
+        Self {
+            name: "wshobson-agents".to_string(),
+            source_type: "github".to_string(),
+            source: "wshobson/agents".to_string(),
+            url: "https://github.com/wshobson/agents".to_string(),
             branch: "main".to_string(),
             added_at: now.clone(),
             last_updated: now,
@@ -319,6 +359,8 @@ impl MarketplaceConfig {
     /// 都当作"文件不存在"处理，静默用默认配置覆盖，可能丢失用户已有的市场配置。
     /// 现在区分 NotFound 与其他 IO 错误：仅 NotFound 时初始化默认配置，
     /// 其他错误返回默认配置但不尝试覆盖保存（避免损坏已有文件）。
+    ///
+    /// R16-DEEP-029: 加载后自动迁移旧版市场配置（清理不存在的源、补充新默认源）。
     pub async fn load() -> Self {
         let path = match Self::default_path() {
             Ok(p) => p,
@@ -328,7 +370,7 @@ impl MarketplaceConfig {
             }
         };
 
-        match tokio::fs::read_to_string(&path).await {
+        let mut config = match tokio::fs::read_to_string(&path).await {
             Ok(content) => {
                 serde_json::from_str(&content).unwrap_or_else(|e| {
                     // R10-DEEP-024: 解析失败时备份损坏文件，便于用户恢复
@@ -362,7 +404,16 @@ impl MarketplaceConfig {
                 );
                 Self::with_defaults()
             }
+        };
+
+        // R16-DEEP-029: 自动迁移旧版配置，如有变更则保存
+        if config.migrate_legacy().await {
+            if let Err(e) = config.save().await {
+                warn!("保存迁移后的市场配置失败: {}", e);
+            }
         }
+
+        config
     }
 
     /// 保存配置到默认路径
@@ -384,13 +435,73 @@ impl MarketplaceConfig {
     }
 
     /// 使用默认市场源创建配置
+    ///
+    /// R16-DEEP-029: 替换原虚假市场源（claude-official/cncoder-official 指向不存在的仓库）
+    /// 为 4 个经实际访问验证真实存在的市场源。详见调研报告。
     pub fn with_defaults() -> Self {
         Self {
             marketplaces: vec![
-                MarketplaceSource::claude_official(),
-                MarketplaceSource::cncoder_official(),
+                MarketplaceSource::anthropic_official(),
+                MarketplaceSource::anthropic_skills(),
+                MarketplaceSource::anthropic_claude_code(),
+                MarketplaceSource::wshobson_agents(),
             ],
         }
+    }
+
+    /// 迁移旧版市场配置
+    ///
+    /// R16-DEEP-029: 旧版本默认市场源 claude-official（指向 anthropics/claude-plugins-official）
+    /// 和 cncoder-official（指向不存在的 cncoder-community/cncoder-skills-official）。
+    /// 升级到新版本时，自动清理不存在的源并补充新的默认源，保留用户自定义源。
+    pub async fn migrate_legacy(&mut self) -> bool {
+        let mut changed = false;
+
+        // 1. 移除指向不存在仓库的旧源（cncoder-community/cncoder-skills-official）
+        let initial_len = self.marketplaces.len();
+        self.marketplaces
+            .retain(|m| m.source != "cncoder-community/cncoder-skills-official");
+        if self.marketplaces.len() < initial_len {
+            changed = true;
+            info!("迁移：移除不存在的旧市场源 cncoder-official");
+        }
+
+        // 2. 将旧的 claude-official（指向 anthropics/claude-plugins-official）重命名为
+        //    anthropic-official，避免与新的默认源重复
+        for m in &mut self.marketplaces {
+            if m.name == "claude-official"
+                && m.source == "anthropics/claude-plugins-official"
+            {
+                m.name = "anthropic-official".to_string();
+                changed = true;
+                info!("迁移：将旧市场源 claude-official 重命名为 anthropic-official");
+            }
+        }
+
+        // 3. 去重：确保不会有同名的市场源
+        let mut seen = std::collections::HashSet::new();
+        let mut deduped = Vec::new();
+        for m in &self.marketplaces {
+            if seen.insert(m.name.clone()) {
+                deduped.push(m.clone());
+            } else {
+                changed = true;
+                info!("迁移：移除重复的市场源 {}", m.name);
+            }
+        }
+        self.marketplaces = deduped;
+
+        // 4. 补充缺失的默认源（保留用户自定义源）
+        let defaults = Self::with_defaults();
+        for default in defaults.marketplaces {
+            if !self.marketplaces.iter().any(|m| m.name == default.name) {
+                self.marketplaces.push(default);
+                changed = true;
+                info!("迁移：补充默认市场源 {}", self.marketplaces.last().unwrap().name);
+            }
+        }
+
+        changed
     }
 
     /// 添加市场源
@@ -505,6 +616,7 @@ impl MarketplaceClient {
     /// 支持格式：
     /// - "owner/repo" → GitHub 源
     /// - "https://github.com/owner/repo" → GitHub 源
+    /// - "https://gitee.com/owner/repo" → Gitee 源（国内加速）
     /// - "https://gitlab.com/owner/repo" → Git 源
     /// - "/path/to/dir" → 本地源
     pub fn parse_source(name: &str, source: &str) -> PluginResult<MarketplaceSource> {
@@ -543,6 +655,25 @@ impl MarketplaceClient {
             });
         }
 
+        // Gitee URL（国内可访问的 Git 托管平台）
+        // R16-DEEP-030: 支持 gitee.com 源类型，方便国内用户使用 gitee 镜像
+        if trimmed.starts_with("https://gitee.com/") {
+            let url = trimmed.trim_end_matches(".git").to_string();
+            let source_str = url
+                .strip_prefix("https://gitee.com/")
+                .unwrap_or(trimmed)
+                .to_string();
+            return Ok(MarketplaceSource {
+                name: name.to_string(),
+                source_type: "gitee".to_string(),
+                source: source_str,
+                url,
+                branch: "master".to_string(), // gitee 默认分支多为 master
+                added_at: now.clone(),
+                last_updated: now,
+            });
+        }
+
         // 其他 Git URL
         if trimmed.starts_with("https://") || trimmed.starts_with("git@") {
             return Ok(MarketplaceSource {
@@ -570,14 +701,15 @@ impl MarketplaceClient {
         }
 
         Err(PluginError::Other(format!(
-            "无法解析市场源: {}（支持 owner/repo、GitHub URL、本地路径）",
+            "无法解析市场源: {}（支持 owner/repo、GitHub URL、Gitee URL、本地路径）",
             source
         )))
     }
 
     /// 从市场源拉取清单
     ///
-    /// 对于 GitHub 源：从 raw.githubusercontent.com 拉取 .claude-plugin/marketplace.json
+    /// 对于 GitHub 源：从 raw.githubusercontent.com 拉取，失败时尝试 jsdelivr CDN 等 fallback
+    /// 对于 Gitee 源：从 gitee.com 拉取 raw 文件
     /// 对于 Git 源：git clone 后读取文件
     /// 对于本地源：直接读取文件
     pub async fn fetch_manifest(
@@ -586,6 +718,7 @@ impl MarketplaceClient {
     ) -> PluginResult<MarketplaceManifest> {
         match source.source_type.as_str() {
             "github" => self.fetch_manifest_github(source).await,
+            "gitee" => self.fetch_manifest_gitee(source).await,
             "git" => self.fetch_manifest_git(source).await,
             "local" => self.fetch_manifest_local(source).await,
             other => Err(PluginError::Other(format!(
@@ -595,83 +728,134 @@ impl MarketplaceClient {
         }
     }
 
-    /// 从 GitHub 拉取清单
+    /// 尝试从指定 URL 列表中拉取并解析市场清单
+    ///
+    /// 按 urls 顺序尝试，第一个成功返回的响应用作解析。
+    /// 用于 GitHub 直连失败时自动 fallback 到 jsdelivr CDN 等国内可访问镜像。
+    async fn fetch_manifest_from_urls(
+        &self,
+        urls: &[String],
+        source_name: &str,
+    ) -> PluginResult<MarketplaceManifest> {
+        let mut last_err: Option<PluginError> = None;
+        for (idx, url) in urls.iter().enumerate() {
+            info!("拉取市场清单 [{}/{}]: {}", idx + 1, urls.len(), url);
+            match self.http.get(url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    return resp
+                        .json::<MarketplaceManifest>()
+                        .await
+                        .map_err(|e| PluginError::Other(format!("解析市场清单失败: {}", e)));
+                }
+                Ok(resp) if resp.status() == 404 => {
+                    // 404 不是网络错误，记日志后尝试下一个 URL
+                    tracing::debug!("URL 返回 404: {}", url);
+                    last_err = Some(PluginError::Other(format!(
+                        "市场清单不存在（HTTP 404）"
+                    )));
+                }
+                Ok(resp) => {
+                    tracing::debug!("URL 返回 HTTP {}: {}", resp.status(), url);
+                    last_err = Some(PluginError::Other(format!(
+                        "市场清单获取失败（HTTP {}）",
+                        resp.status()
+                    )));
+                }
+                Err(e) => {
+                    // 网络错误（超时/连接失败）：尝试下一个 fallback URL
+                    tracing::debug!("URL 网络错误 {}: {}", e, url);
+                    last_err = Some(if e.is_timeout() {
+                        PluginError::Other(format!("拉取市场清单超时: {}", e))
+                    } else if e.is_connect() {
+                        PluginError::Other(format!("无法连接: {}", e))
+                    } else {
+                        PluginError::Other(format!("获取市场清单失败: {}", e))
+                    });
+                }
+            }
+        }
+        // 所有 URL 都失败，返回友好的综合错误
+        let primary_url = urls.first().map(|u| u.as_str()).unwrap_or("(无)");
+        Err(PluginError::Other(format!(
+            "市场「{}」清单拉取失败：所有源均不可用（已尝试 {} 个地址）。最后一个错误：{}。建议：1) 检查网络；2) 在设置中改用 Gitee 镜像源；3) 配置系统代理。首个尝试地址: {}",
+            source_name,
+            urls.len(),
+            last_err.map(|e| e.to_string()).unwrap_or_default(),
+            primary_url
+        )))
+    }
+
+    /// 从 GitHub 拉取清单（带国内 CDN fallback）
+    ///
+    /// R16-DEEP-030: 国内访问 raw.githubusercontent.com 经常超时或被屏蔽，
+    /// 现按以下顺序尝试：
+    /// 1. raw.githubusercontent.com（直连）
+    /// 2. jsdelivr CDN（cdn.jsdelivr.net，国内有节点）
+    /// 3. ghproxy 代理（ghproxy.com，备用）
+    /// 同时尝试 .claude-plugin/marketplace.json 和根目录 marketplace.json 两个路径。
     async fn fetch_manifest_github(
         &self,
         source: &MarketplaceSource,
     ) -> PluginResult<MarketplaceManifest> {
-        let url = format!(
-            "https://raw.githubusercontent.com/{}/{}/.claude-plugin/marketplace.json",
-            source.source, source.branch
-        );
-
-        info!("从 GitHub 拉取市场清单: {}", url);
-
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| {
-                // 区分网络错误（超时/连接失败）和其他错误，给出更友好的提示
-                if e.is_timeout() {
-                    PluginError::Other(format!(
-                        "拉取市场清单超时（30秒）：{}。请检查网络连接或代理设置。源: {}",
-                        source.name, source.source
-                    ))
-                } else if e.is_connect() {
-                    PluginError::Other(format!(
-                        "无法连接到 GitHub：{}。raw.githubusercontent.com 可能被屏蔽，请配置代理或使用国内镜像。源: {}",
-                        e, source.name
-                    ))
-                } else {
-                    PluginError::Other(format!("获取市场清单失败: {}", e))
-                }
-            })?;
-
-        if resp.status() == 404 {
-            // 仓库或清单文件不存在
-            return Err(PluginError::Other(format!(
-                "市场清单不存在（HTTP 404）：{}。请确认仓库 {} 分支 {} 下有 .claude-plugin/marketplace.json",
-                source.name, source.source, source.branch
-            )));
-        }
-
-        if !resp.status().is_success() {
-            // 尝试备用路径：marketplace.json（不带 .claude-plugin 前缀）
-            let alt_url = format!(
+        // 候选 URL 列表：先尝试 .claude-plugin/marketplace.json，再尝试根目录 marketplace.json
+        // 每个 path 在不同镜像下生成一个 URL，整体顺序：直连主路径 → CDN 主路径 → 代理主路径 → 直连备路径 → CDN 备路径 → 代理备路径
+        let paths = [
+            format!(
+                "https://raw.githubusercontent.com/{}/{}/.claude-plugin/marketplace.json",
+                source.source, source.branch
+            ),
+            format!(
+                "https://cdn.jsdelivr.net/gh/{}/{}@{}/.claude-plugin/marketplace.json",
+                source.source, source.branch, source.branch
+            ),
+            format!(
+                "https://gh-proxy.com/https://raw.githubusercontent.com/{}/{}/.claude-plugin/marketplace.json",
+                source.source, source.branch
+            ),
+            format!(
                 "https://raw.githubusercontent.com/{}/{}/marketplace.json",
                 source.source, source.branch
-            );
-            info!("主清单 404，尝试备用路径: {}", alt_url);
-            let alt_resp = self.http.get(&alt_url).send().await.map_err(|e| {
-                PluginError::Other(format!("获取备用市场清单失败: {}", e))
-            })?;
+            ),
+            format!(
+                "https://cdn.jsdelivr.net/gh/{}/{}@{}/marketplace.json",
+                source.source, source.branch, source.branch
+            ),
+            format!(
+                "https://gh-proxy.com/https://raw.githubusercontent.com/{}/{}/marketplace.json",
+                source.source, source.branch
+            ),
+        ];
 
-            if alt_resp.status() == 404 {
-                return Err(PluginError::Other(format!(
-                    "市场清单不存在（HTTP 404）：{}。仓库 {} 分支 {} 下未找到 marketplace.json",
-                    source.name, source.source, source.branch
-                )));
-            }
+        info!(
+            "从 GitHub 拉取市场清单（含国内 CDN fallback）：{}（共 {} 个候选地址）",
+            source.name,
+            paths.len()
+        );
 
-            if !alt_resp.status().is_success() {
-                return Err(PluginError::Other(format!(
-                    "市场清单获取失败（HTTP {}）：{}",
-                    resp.status(),
-                    source.name
-                )));
-            }
+        self.fetch_manifest_from_urls(&paths, &source.name).await
+    }
 
-            return alt_resp
-                .json::<MarketplaceManifest>()
-                .await
-                .map_err(|e| PluginError::Other(format!("解析市场清单失败: {}", e)));
-        }
+    /// 从 Gitee 拉取清单（国内可访问）
+    ///
+    /// R16-DEEP-030: 支持 gitee.com 源类型，使用 gitee 的 raw 文件 URL。
+    /// gitee raw URL 格式：https://gitee.com/{owner}/{repo}/raw/{branch}/{path}
+    async fn fetch_manifest_gitee(
+        &self,
+        source: &MarketplaceSource,
+    ) -> PluginResult<MarketplaceManifest> {
+        let paths = [
+            format!(
+                "https://gitee.com/{}/raw/{}/.claude-plugin/marketplace.json",
+                source.source, source.branch
+            ),
+            format!(
+                "https://gitee.com/{}/raw/{}/marketplace.json",
+                source.source, source.branch
+            ),
+        ];
 
-        resp.json::<MarketplaceManifest>()
-            .await
-            .map_err(|e| PluginError::Other(format!("解析市场清单失败: {}", e)))
+        info!("从 Gitee 拉取市场清单: {}", source.name);
+        self.fetch_manifest_from_urls(&paths, &source.name).await
     }
 
     /// 从 Git 仓库拉取清单
@@ -1276,6 +1460,25 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_source_gitee_url() {
+        // R16-DEEP-030: 验证 gitee URL 解析
+        let source =
+            MarketplaceClient::parse_source("test", "https://gitee.com/owner/repo").unwrap();
+        assert_eq!(source.source_type, "gitee");
+        assert_eq!(source.source, "owner/repo");
+        assert_eq!(source.url, "https://gitee.com/owner/repo");
+        assert_eq!(source.branch, "master");
+    }
+
+    #[test]
+    fn test_parse_source_gitee_url_with_git_suffix() {
+        let source =
+            MarketplaceClient::parse_source("test", "https://gitee.com/owner/repo.git").unwrap();
+        assert_eq!(source.url, "https://gitee.com/owner/repo");
+        assert_eq!(source.source_type, "gitee");
+    }
+
+    #[test]
     fn test_parse_source_invalid() {
         let result = MarketplaceClient::parse_source("test", "not a valid source");
         assert!(result.is_err());
@@ -1283,39 +1486,51 @@ mod tests {
 
     #[test]
     fn test_default_marketplace_sources() {
-        let claude = MarketplaceSource::claude_official();
-        assert_eq!(claude.name, "claude-official");
-        assert_eq!(claude.source, "anthropics/claude-plugins-official");
+        // R16-DEEP-029: 验证新的默认市场源
+        let anthropic = MarketplaceSource::anthropic_official();
+        assert_eq!(anthropic.name, "anthropic-official");
+        assert_eq!(anthropic.source, "anthropics/claude-plugins-official");
 
-        let cncoder = MarketplaceSource::cncoder_official();
-        assert_eq!(cncoder.name, "cncoder-official");
-        assert_eq!(cncoder.source, "cncoder-community/cncoder-skills-official");
+        let skills = MarketplaceSource::anthropic_skills();
+        assert_eq!(skills.name, "anthropic-skills");
+        assert_eq!(skills.source, "anthropics/skills");
+
+        let claude_code = MarketplaceSource::anthropic_claude_code();
+        assert_eq!(claude_code.name, "anthropic-claude-code");
+        assert_eq!(claude_code.source, "anthropics/claude-code");
+
+        let wshobson = MarketplaceSource::wshobson_agents();
+        assert_eq!(wshobson.name, "wshobson-agents");
+        assert_eq!(wshobson.source, "wshobson/agents");
     }
 
     #[test]
     fn test_marketplace_config_with_defaults() {
+        // R16-DEEP-029: 验证默认配置包含 4 个真实存在的市场源
         let config = MarketplaceConfig::with_defaults();
-        assert_eq!(config.marketplaces.len(), 2);
-        assert_eq!(config.marketplaces[0].name, "claude-official");
-        assert_eq!(config.marketplaces[1].name, "cncoder-official");
+        assert_eq!(config.marketplaces.len(), 4);
+        assert_eq!(config.marketplaces[0].name, "anthropic-official");
+        assert_eq!(config.marketplaces[1].name, "anthropic-skills");
+        assert_eq!(config.marketplaces[2].name, "anthropic-claude-code");
+        assert_eq!(config.marketplaces[3].name, "wshobson-agents");
     }
 
     #[test]
     fn test_marketplace_config_add_remove() {
         let mut config = MarketplaceConfig::default();
-        let source = MarketplaceSource::claude_official();
+        let source = MarketplaceSource::anthropic_official();
         config.add(source);
         assert_eq!(config.marketplaces.len(), 1);
 
         // 添加同名市场应更新
-        let mut updated = MarketplaceSource::claude_official();
+        let mut updated = MarketplaceSource::anthropic_official();
         updated.branch = "dev".to_string();
         config.add(updated);
         assert_eq!(config.marketplaces.len(), 1);
         assert_eq!(config.marketplaces[0].branch, "dev");
 
         // 移除
-        assert!(config.remove("claude-official"));
+        assert!(config.remove("anthropic-official"));
         assert_eq!(config.marketplaces.len(), 0);
         assert!(!config.remove("nonexistent"));
     }
@@ -1323,9 +1538,78 @@ mod tests {
     #[test]
     fn test_marketplace_config_find() {
         let config = MarketplaceConfig::with_defaults();
-        assert!(config.find("claude-official").is_some());
-        assert!(config.find("cncoder-official").is_some());
+        assert!(config.find("anthropic-official").is_some());
+        assert!(config.find("anthropic-skills").is_some());
+        assert!(config.find("anthropic-claude-code").is_some());
+        assert!(config.find("wshobson-agents").is_some());
         assert!(config.find("nonexistent").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_migrate_legacy_removes_fake_source() {
+        // R16-DEEP-029: 验证迁移逻辑能清理不存在的旧源
+        let mut config = MarketplaceConfig {
+            marketplaces: vec![MarketplaceSource {
+                name: "cncoder-official".to_string(),
+                source_type: "github".to_string(),
+                source: "cncoder-community/cncoder-skills-official".to_string(),
+                url: "https://github.com/cncoder-community/cncoder-skills-official".to_string(),
+                branch: "main".to_string(),
+                added_at: "2026-01-01T00:00:00Z".to_string(),
+                last_updated: "2026-01-01T00:00:00Z".to_string(),
+            }],
+        };
+        let changed = config.migrate_legacy().await;
+        assert!(changed, "迁移应检测到变更");
+        // 不存在的源应被移除
+        assert!(config.find("cncoder-official").is_none());
+        // 默认源应被补充
+        assert!(config.find("anthropic-official").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_migrate_legacy_renames_claude_official() {
+        // R16-DEEP-029: 旧版 claude-official 应被重命名为 anthropic-official
+        let mut config = MarketplaceConfig {
+            marketplaces: vec![MarketplaceSource {
+                name: "claude-official".to_string(),
+                source_type: "github".to_string(),
+                source: "anthropics/claude-plugins-official".to_string(),
+                url: "https://github.com/anthropics/claude-plugins-official".to_string(),
+                branch: "main".to_string(),
+                added_at: "2026-01-01T00:00:00Z".to_string(),
+                last_updated: "2026-01-01T00:00:00Z".to_string(),
+            }],
+        };
+        let changed = config.migrate_legacy().await;
+        assert!(changed);
+        // 旧名应不存在
+        assert!(config.find("claude-official").is_none());
+        // 新名应存在（重命名而来，不会重复添加）
+        assert!(config.find("anthropic-official").is_some());
+        assert_eq!(config.marketplaces.len(), 4); // 1 重命名 + 3 补充
+    }
+
+    #[tokio::test]
+    async fn test_migrate_legacy_preserves_user_custom() {
+        // R16-DEEP-029: 用户自定义源应被保留
+        let mut config = MarketplaceConfig {
+            marketplaces: vec![MarketplaceSource {
+                name: "my-custom".to_string(),
+                source_type: "gitee".to_string(),
+                source: "myorg/myrepo".to_string(),
+                url: "https://gitee.com/myorg/myrepo".to_string(),
+                branch: "master".to_string(),
+                added_at: "2026-01-01T00:00:00Z".to_string(),
+                last_updated: "2026-01-01T00:00:00Z".to_string(),
+            }],
+        };
+        let _ = config.migrate_legacy().await;
+        // 用户自定义源应保留
+        assert!(config.find("my-custom").is_some());
+        // 默认源应被补充
+        assert!(config.find("anthropic-official").is_some());
+        assert_eq!(config.marketplaces.len(), 5); // 1 自定义 + 4 默认
     }
 
     #[test]
@@ -1393,7 +1677,8 @@ mod tests {
         let loaded: MarketplaceConfig =
             serde_json::from_str(&tokio::fs::read_to_string(&config_path).await.unwrap())
                 .unwrap();
-        assert_eq!(loaded.marketplaces.len(), 2);
+        // R16-DEEP-029: 默认市场源从 2 个变为 4 个
+        assert_eq!(loaded.marketplaces.len(), 4);
     }
 
     #[test]

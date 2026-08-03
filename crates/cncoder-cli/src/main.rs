@@ -3539,7 +3539,7 @@ async fn handle_plugin_slash(args: &str, session: &mut ReplSession) {
         "install" | "add" => {
             if rest.is_empty() {
                 println!("用法: /plugin install <name> [--git|--path] [--scope user|project]");
-                println!("示例: /plugin install my-skill@cncoder-official");
+                println!("示例: /plugin install my-skill@anthropic-official");
                 println!("      /plugin install https://github.com/owner/repo --git");
                 println!("      /plugin install ./local/skill --path");
                 return;
@@ -6085,14 +6085,15 @@ async fn handle_plugin_update(
 /// 解析 <skill>@<marketplace> 格式的引用
 ///
 /// 返回 (skill_name, marketplace_name)
-/// 如果没有 @，则默认使用 "cncoder-official" 市场
+/// 如果没有 @，则默认使用 "anthropic-official" 市场
+/// R16-DEEP-029: 默认市场从 cncoder-official（指向不存在的仓库）改为 anthropic-official
 fn parse_market_ref(input: &str) -> (String, String) {
     if let Some(idx) = input.find('@') {
         let skill = input[..idx].to_string();
         let marketplace = input[idx + 1..].to_string();
         (skill, marketplace)
     } else {
-        (input.to_string(), "cncoder-official".to_string())
+        (input.to_string(), "anthropic-official".to_string())
     }
 }
 

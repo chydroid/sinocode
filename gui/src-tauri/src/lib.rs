@@ -6029,14 +6029,15 @@ async fn install_plugin(
 /// 解析 <skill>@<marketplace> 格式的引用
 ///
 /// 返回 (skill_name, marketplace_name)
-/// 如果没有 @，则默认使用 "cncoder-official" 市场（与 CLI 和默认市场源保持一致，使用连字符）
+/// 如果没有 @，则默认使用 "anthropic-official" 市场
+/// R16-DEEP-029: 默认市场从 cncoder-official（指向不存在的仓库）改为 anthropic-official
 fn parse_market_ref(input: &str) -> (String, String) {
     if let Some(idx) = input.find('@') {
         let skill = input[..idx].to_string();
         let marketplace = input[idx + 1..].to_string();
         (skill, marketplace)
     } else {
-        (input.to_string(), "cncoder-official".to_string())
+        (input.to_string(), "anthropic-official".to_string())
     }
 }
 
@@ -6101,6 +6102,8 @@ async fn marketplace_update(name: Option<String>) -> Result<(), String> {
 }
 
 /// 搜索市场中的技能
+///
+/// R16-DEEP-031: 当所有市场源都拉取失败时返回 Err，让前端能区分"无结果"和"加载失败"。
 #[tauri::command]
 async fn marketplace_search(
     query: String,
@@ -6120,10 +6123,13 @@ async fn marketplace_search(
 
     let query_lower = query.to_lowercase();
     let mut results = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut success_count = 0;
 
     for source in &sources_to_search {
         match client.fetch_manifest(source).await {
             Ok(manifest) => {
+                success_count += 1;
                 for skill in manifest.skills {
                     if skill.name.to_lowercase().contains(&query_lower)
                         || skill.description.to_lowercase().contains(&query_lower)
@@ -6135,8 +6141,18 @@ async fn marketplace_search(
             }
             Err(e) => {
                 tracing::warn!("从市场 {} 拉取清单失败: {}", source.name, e);
+                errors.push(format!("{}: {}", source.name, e));
             }
         }
+    }
+
+    // R16-DEEP-031: 所有市场都失败时返回 Err，让前端给出"加载失败"而非"无结果"的提示
+    if success_count == 0 && !errors.is_empty() {
+        return Err(format!(
+            "所有市场源拉取失败（共 {} 个）：\n{}",
+            errors.len(),
+            errors.join("\n")
+        ));
     }
 
     Ok(results)
