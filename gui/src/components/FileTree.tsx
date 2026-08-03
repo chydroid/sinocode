@@ -18,6 +18,12 @@ import {
   FiTrash2,
   FiFolderPlus,
   FiRefreshCw,
+  FiEdit3,
+  FiCopy,
+  FiScissors,
+  FiClipboard,
+  FiExternalLink,
+  FiLink,
 } from "react-icons/fi";
 import type { FileEntry, AppConfig } from "../types";
 
@@ -51,6 +57,8 @@ interface ContextMenuItem {
   icon: React.ReactNode;
   onClick: () => void;
   danger?: boolean;
+  separator?: boolean; // R16-DEEP-037: 分隔符
+  disabled?: boolean;  // R16-DEEP-037: 禁用状态
 }
 
 // 文件树节点组件（递归渲染，使用 memo 避免不必要的重渲染）
@@ -126,13 +134,17 @@ const FileTreeNode = memo(function FileTreeNode({
     </div>
   );
 }, (prev, next) => {
-  // R11-F9: 自定义比较函数，避免 expandedDirs/Map 引用变化导致全树重渲染
-  // 仅当当前节点相关的状态变化时才重渲染
+  // R16-DEEP-036: 修复二级及更深目录无法展开的 bug
+  // 原比较函数只检查当前节点的展开状态，不检查 expandedDirs/dirChildren 引用变化。
+  // 当二级目录展开时，一级目录的展开状态和子目录列表未变，一级节点不重渲染，
+  // 导致二级节点接收不到新的 expandedDirs prop，无法展开。
+  // 修复：当 expandedDirs 或 dirChildren 引用变化时，所有节点都重渲染。
+  // 对于中等规模文件树（几百个文件），性能开销可接受。
   return (
     prev.entry.path === next.entry.path &&
     prev.depth === next.depth &&
-    prev.expandedDirs.has(prev.entry.path) === next.expandedDirs.has(next.entry.path) &&
-    prev.dirChildren.get(prev.entry.path) === next.dirChildren.get(next.entry.path) &&
+    prev.expandedDirs === next.expandedDirs &&
+    prev.dirChildren === next.dirChildren &&
     prev.onToggleDir === next.onToggleDir &&
     prev.onContextMenu === next.onContextMenu
   );
@@ -186,6 +198,11 @@ export default function FileTree() {
   } | null>(null);
   const [newItemName, setNewItemName] = useState("");
   const [deleteConfirm, setDeleteConfirm] = useState<{ path: string; name: string } | null>(null);
+  // R16-DEEP-037: 剪贴板状态（复制/剪切）
+  const [clipboard, setClipboard] = useState<{ path: string; operation: "copy" | "cut" } | null>(null);
+  // R16-DEEP-037: 重命名对话框状态
+  const [renameDialog, setRenameDialog] = useState<{ path: string; name: string; isDir: boolean } | null>(null);
+  const [renameValue, setRenameValue] = useState("");
 
   // 加载根目录文件列表
   const loadRootFiles = useCallback(async (path: string) => {
@@ -444,6 +461,91 @@ export default function FileTree() {
     }
   };
 
+  // R16-DEEP-037: 重命名文件/文件夹
+  const handleRename = (entry: FileEntry) => {
+    setRenameDialog({ path: entry.path, name: entry.name, isDir: entry.is_dir });
+    setRenameValue(entry.name);
+  };
+
+  const handleRenameConfirm = async () => {
+    if (!renameDialog || !renameValue.trim()) return;
+    const trimmed = renameValue.trim();
+    if (/[\\/:*?"<>|]/.test(trimmed)) {
+      toast("error", "文件名不能包含以下字符: \\ / : * ? \" < > |");
+      return;
+    }
+    const parentPath = renameDialog.path.replace(/[/\\]+$/, "").split(/[/\\]/).slice(0, -1).join("/");
+    const newPath = `${parentPath}/${trimmed}`;
+    if (newPath === renameDialog.path) {
+      setRenameDialog(null);
+      return;
+    }
+    try {
+      await invoke("rename_file", { oldPath: renameDialog.path, newPath });
+      toast("success", "重命名成功");
+      refreshTree();
+    } catch (e) {
+      toast("error", `重命名失败: ${e}`);
+    }
+    setRenameDialog(null);
+    setRenameValue("");
+  };
+
+  // R16-DEEP-037: 复制
+  const handleCopy = (entry: FileEntry) => {
+    setClipboard({ path: entry.path, operation: "copy" });
+    toast("info", `已复制: ${entry.name}`);
+  };
+
+  // R16-DEEP-037: 剪切
+  const handleCut = (entry: FileEntry) => {
+    setClipboard({ path: entry.path, operation: "cut" });
+    toast("info", `已剪切: ${entry.name}`);
+  };
+
+  // R16-DEEP-037: 粘贴
+  const handlePaste = async (targetDir: string) => {
+    if (!clipboard) return;
+    const srcName = clipboard.path.split(/[/\\]/).pop() || "item";
+    const destPath = `${targetDir.replace(/[/\\]+$/, "")}/${srcName}`;
+    if (destPath === clipboard.path) {
+      toast("warning", "源路径和目标路径相同");
+      return;
+    }
+    try {
+      if (clipboard.operation === "copy") {
+        await invoke("copy_entry", { srcPath: clipboard.path, destPath });
+        toast("success", "粘贴成功");
+      } else {
+        await invoke("rename_file", { oldPath: clipboard.path, newPath: destPath });
+        toast("success", "移动成功");
+        setClipboard(null);
+      }
+      refreshTree();
+    } catch (e) {
+      toast("error", `粘贴失败: ${e}`);
+    }
+  };
+
+  // R16-DEEP-037: 复制路径到剪贴板
+  const handleCopyPath = async (path: string) => {
+    try {
+      await navigator.clipboard.writeText(path);
+      toast("success", "路径已复制到剪贴板");
+    } catch (e) {
+      toast("error", `复制路径失败: ${e}`);
+    }
+  };
+
+  // R16-DEEP-037: 在系统文件资源管理器中打开
+  const handleOpenInExplorer = async (path: string) => {
+    try {
+      await invoke("open_in_explorer", { path });
+    } catch (e) {
+      toast("error", `打开资源管理器失败: ${e}`);
+    }
+  };
+
   // 右键菜单项
   const getContextMenuItems = (): ContextMenuItem[] => {
     if (!contextMenu) return [];
@@ -451,6 +553,7 @@ export default function FileTree() {
     const items: ContextMenuItem[] = [];
 
     if (entry.is_dir) {
+      // 目录菜单
       items.push({
         label: "新建文件",
         icon: <FiPlus className="w-3 h-3" />,
@@ -461,11 +564,44 @@ export default function FileTree() {
         icon: <FiFolderPlus className="w-3 h-3" />,
         onClick: () => handleNewFolder(entry.path),
       });
+      // 粘贴（仅当剪贴板有内容时可用）
+      items.push({
+        label: "粘贴",
+        icon: <FiClipboard className="w-3 h-3" />,
+        onClick: () => handlePaste(entry.path),
+        disabled: !clipboard,
+      });
+      items.push({ label: "", icon: <></>, onClick: () => {}, separator: true });
+      items.push({
+        label: "重命名",
+        icon: <FiEdit3 className="w-3 h-3" />,
+        onClick: () => handleRename(entry),
+      });
+      items.push({
+        label: "复制",
+        icon: <FiCopy className="w-3 h-3" />,
+        onClick: () => handleCopy(entry),
+      });
+      items.push({
+        label: "剪切",
+        icon: <FiScissors className="w-3 h-3" />,
+        onClick: () => handleCut(entry),
+      });
+      items.push({
+        label: "复制路径",
+        icon: <FiLink className="w-3 h-3" />,
+        onClick: () => handleCopyPath(entry.path),
+      });
+      items.push({ label: "", icon: <></>, onClick: () => {}, separator: true });
+      items.push({
+        label: "在资源管理器中打开",
+        icon: <FiExternalLink className="w-3 h-3" />,
+        onClick: () => handleOpenInExplorer(entry.path),
+      });
       items.push({
         label: "刷新",
         icon: <FiRefreshCw className="w-3 h-3" />,
         onClick: () => {
-          // 确保该目录被展开并刷新其内容
           if (!expandedDirs.has(entry.path)) {
             toggleDir(entry.path);
           } else {
@@ -478,13 +614,43 @@ export default function FileTree() {
           }
         },
       });
+      items.push({ label: "", icon: <></>, onClick: () => {}, separator: true });
+      items.push({
+        label: "删除",
+        icon: <FiTrash2 className="w-3 h-3" />,
+        onClick: () => handleDelete(entry.path),
+        danger: true,
+      });
+    } else {
+      // 文件菜单
+      items.push({
+        label: "重命名",
+        icon: <FiEdit3 className="w-3 h-3" />,
+        onClick: () => handleRename(entry),
+      });
+      items.push({
+        label: "复制",
+        icon: <FiCopy className="w-3 h-3" />,
+        onClick: () => handleCopy(entry),
+      });
+      items.push({
+        label: "剪切",
+        icon: <FiScissors className="w-3 h-3" />,
+        onClick: () => handleCut(entry),
+      });
+      items.push({
+        label: "复制路径",
+        icon: <FiLink className="w-3 h-3" />,
+        onClick: () => handleCopyPath(entry.path),
+      });
+      items.push({ label: "", icon: <></>, onClick: () => {}, separator: true });
+      items.push({
+        label: "删除",
+        icon: <FiTrash2 className="w-3 h-3" />,
+        onClick: () => handleDelete(entry.path),
+        danger: true,
+      });
     }
-    items.push({
-      label: "删除",
-      icon: <FiTrash2 className="w-3 h-3" />,
-      onClick: () => handleDelete(entry.path),
-      danger: true,
-    });
     return items;
   };
 
@@ -564,26 +730,35 @@ export default function FileTree() {
       {/* 右键菜单 */}
       {contextMenu && (
         <div
-          className="fixed bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50"
+          className="fixed bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[180px]"
           style={{ left: contextMenu.x, top: contextMenu.y }}
         >
-          {getContextMenuItems().map((item) => (
-            <button
-              key={item.label}
-              onClick={() => {
-                item.onClick();
-                setContextMenu(null);
-              }}
-              className={`flex items-center gap-2 w-full px-3 py-1.5 text-xs transition-colors ${
-                item.danger
-                  ? "text-error hover:bg-surface-hover"
-                  : "text-text hover:bg-surface-hover"
-              }`}
-            >
-              {item.icon}
-              {item.label}
-            </button>
-          ))}
+          {getContextMenuItems().map((item, idx) =>
+            item.separator ? (
+              <div key={`sep-${idx}`} className="h-px bg-border my-1 mx-2" />
+            ) : (
+              <button
+                key={item.label}
+                onClick={() => {
+                  if (!item.disabled) {
+                    item.onClick();
+                    setContextMenu(null);
+                  }
+                }}
+                disabled={item.disabled}
+                className={`flex items-center gap-2 w-full px-3 py-1.5 text-xs transition-colors ${
+                  item.disabled
+                    ? "text-text-tertiary cursor-not-allowed opacity-50"
+                    : item.danger
+                    ? "text-error hover:bg-surface-hover"
+                    : "text-text hover:bg-surface-hover"
+                }`}
+              >
+                {item.icon}
+                {item.label}
+              </button>
+            )
+          )}
         </div>
       )}
 
@@ -621,6 +796,47 @@ export default function FileTree() {
               </button>
               <button className="btn-primary" onClick={handleConfirmNew}>
                 创建
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 重命名对话框 */}
+      {renameDialog && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 animate-fade-in"
+          onClick={() => setRenameDialog(null)}
+        >
+          <div
+            className="bg-surface border border-border rounded-xl shadow-2xl p-6 max-w-sm w-full mx-4 animate-slide-up"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-text font-semibold text-base">
+              重命名{renameDialog.isDir ? "文件夹" : "文件"}
+            </h3>
+            <input
+              type="text"
+              value={renameValue}
+              onChange={(e) => setRenameValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleRenameConfirm();
+                if (e.key === "Escape") setRenameDialog(null);
+              }}
+              placeholder="新名称"
+              className="input w-full mt-3"
+              autoFocus
+              onFocus={(e) => e.target.select()}
+            />
+            <div className="flex justify-end gap-2 mt-4">
+              <button
+                className="btn-secondary"
+                onClick={() => setRenameDialog(null)}
+              >
+                取消
+              </button>
+              <button className="btn-primary" onClick={handleRenameConfirm}>
+                确认
               </button>
             </div>
           </div>

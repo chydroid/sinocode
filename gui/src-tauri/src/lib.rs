@@ -3471,6 +3471,111 @@ async fn delete_file(
     }
 }
 
+/// 重命名/移动文件或目录
+///
+/// R16-DEEP-037: 前端 FileTree 右键菜单使用此命令重命名文件或文件夹。
+#[tauri::command]
+async fn rename_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    old_path: String,
+    new_path: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let validated_old = validate_path_within_root(&old_path, &project_root, true).await?;
+    let validated_new = validate_path_within_root(&new_path, &project_root, false).await?;
+    tokio::fs::rename(&validated_old, &validated_new)
+        .await
+        .map_err(|e| format!("重命名失败: {}", e))
+}
+
+/// 复制文件或目录（递归复制目录）
+///
+/// R16-DEEP-037: 前端 FileTree 右键菜单使用此命令复制文件或文件夹。
+#[tauri::command]
+async fn copy_entry(
+    state: tauri::State<'_, Arc<AppState>>,
+    src_path: String,
+    dest_path: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let validated_src = validate_path_within_root(&src_path, &project_root, true).await?;
+    let validated_dest = validate_path_within_root(&dest_path, &project_root, false).await?;
+
+    let meta = tokio::fs::metadata(&validated_src)
+        .await
+        .map_err(|e| format!("获取源文件信息失败: {}", e))?;
+
+    if meta.is_dir() {
+        // 递归复制目录
+        tokio::task::spawn_blocking(move || {
+            copy_dir_recursive(std::path::Path::new(&validated_src), std::path::Path::new(&validated_dest))
+        })
+        .await
+        .map_err(|e| format!("复制任务失败: {}", e))?
+        .map_err(|e| format!("复制目录失败: {}", e))
+    } else {
+        tokio::fs::copy(&validated_src, &validated_dest)
+            .await
+            .map_err(|e| format!("复制文件失败: {}", e))?;
+        Ok(())
+    }
+}
+
+/// 递归复制目录的辅助函数
+fn copy_dir_recursive(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dest_path = dest.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&src_path, &dest_path)?;
+        } else {
+            std::fs::copy(&src_path, &dest_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// 在系统文件资源管理器中打开目录或选中文件
+///
+/// R16-DEEP-037: 前端 FileTree 右键菜单使用此命令在 Windows 资源管理器中打开。
+#[tauri::command]
+async fn open_in_explorer(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&validated)
+            .spawn()
+            .map_err(|e| format!("打开资源管理器失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&validated)
+            .spawn()
+            .map_err(|e| format!("打开 Finder 失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&validated)
+            .spawn()
+            .map_err(|e| format!("打开文件管理器失败: {}", e))?;
+        Ok(())
+    }
+}
+
 /// 搜索文件名
 ///
 /// 递归遍历目录树，返回文件名包含指定模式的文件路径列表。
@@ -7769,6 +7874,9 @@ pub fn run() {
             write_file,
             create_dir,
             delete_file,
+            rename_file,
+            copy_entry,
+            open_in_explorer,
             search_files,
             grep_content,
             list_project_files,

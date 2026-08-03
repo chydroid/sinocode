@@ -4,6 +4,41 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.6] - 2026-08-03
+
+### 新功能：资源管理器右键菜单增强 + 多级目录展开修复
+
+#### FIX-001: 二级及更深目录无法展开（Critical）
+- **现象**：点击一级目录可以展开二级目录，但点击二级目录无法展开三级及更深目录。
+- **根因**：`FileTreeNode` 的 memo 比较函数只检查当前节点的展开状态（`expandedDirs.has(entry.path)`），不检查 `expandedDirs`/`dirChildren` 引用变化。当二级目录展开时，一级目录的展开状态和子目录列表未变，一级节点不重渲染，导致二级节点接收不到新的 `expandedDirs` prop，无法展开。
+- **修复**：修改 memo 比较函数，当 `expandedDirs` 或 `dirChildren` 引用变化时所有节点重渲染。对中等规模文件树性能开销可接受。
+- **文件**：`gui/src/components/FileTree.tsx`。
+
+#### FEAT-002: 右键菜单功能增强（P1）
+- **背景**：原右键菜单仅有"删除"（文件）或"新建文件/新建文件夹/刷新/删除"（目录），功能过于简陋。
+- **新增菜单项**：
+  - **重命名**：弹出对话框输入新名称，调用后端 `rename_file` 命令（文件和目录都支持）。
+  - **复制**：将文件/目录路径存入剪贴板状态，操作类型为 copy。
+  - **剪切**：将文件/目录路径存入剪贴板状态，操作类型为 cut。
+  - **粘贴**：在目录中粘贴剪贴板内容（复制调用 `copy_entry`，剪切调用 `rename_file` 移动）。剪贴板为空时禁用。
+  - **复制路径**：使用 `navigator.clipboard.writeText` 复制完整路径到系统剪贴板。
+  - **在资源管理器中打开**：调用后端 `open_in_explorer` 命令，在 Windows 资源管理器/Finder/xdg-open 中打开（仅目录）。
+- **菜单结构**：使用分隔符分组（新建/粘贴 → 重命名/复制/剪切/复制路径 → 资源管理器/刷新 → 删除），符合主流编码工具习惯。
+- **UI 改进**：菜单最小宽度 180px，禁用项半透明+不可点击，分隔符 1px 灰线。
+- **文件**：`gui/src/components/FileTree.tsx`。
+
+#### FEAT-003: 新增后端文件操作命令（P1）
+- `rename_file`：重命名/移动文件或目录（使用 `tokio::fs::rename`），带路径验证。
+- `copy_entry`：复制文件或目录（文件用 `tokio::fs::copy`，目录用递归复制 `copy_dir_recursive`），带路径验证。
+- `open_in_explorer`：在系统文件资源管理器中打开（Windows: explorer，macOS: open，Linux: xdg-open），带路径验证。
+- `copy_dir_recursive`：递归复制目录的辅助函数。
+- 所有命令均使用 `validate_path_within_root` 确保路径在项目根目录内，防止越权访问。
+- **文件**：`gui/src-tauri/src/lib.rs`。
+
+#### 测试
+- TypeScript 编译通过（`tsc --noEmit`）。
+- Rust 编译通过（`cargo check --bin cncoder-gui`）。
+
 ## [1.0.5] - 2026-08-03
 
 ### 修复：闪退问题修复 + 调试日志增强
