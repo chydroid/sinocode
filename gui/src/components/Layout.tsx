@@ -117,6 +117,35 @@ export default function Layout() {
     loadConfig();
   }, []);
 
+  // 监听配置热重载事件：后端 ConfigWatcher 检测到配置文件变更后，
+  // 会 emit "config-reloaded" 事件。前端收到后重新加载配置，
+  // 这会触发健康检查 useEffect（依赖 config?.default_provider）重新执行。
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let mounted = true;
+    (async () => {
+      try {
+        unlisten = await listen("config-reloaded", async () => {
+          if (!mounted || !isMountedRef.current) return;
+          try {
+            const cfg = await invoke<AppConfig>("get_config");
+            if (mounted && isMountedRef.current) {
+              setConfig(cfg);
+            }
+          } catch (e) {
+            console.error("热重载后重新加载配置失败:", e);
+          }
+        });
+      } catch (e) {
+        console.error("监听 config-reloaded 事件失败:", e);
+      }
+    })();
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, []);
+
   // 健康检查（仅在配置加载后检查一次）
   // P5.1: 进一步简化 — 持续健康检查没必要：
   // - 配置变更由 ConfigWatcher 自动重载并通知前端

@@ -1408,58 +1408,70 @@ async fn send_message(
         if !codegraph_dir.join("codegraph.db").exists() {
             let root_for_index = project_root_for_cg.clone();
             let app_handle_for_index = app_handle.clone();
-            let handle = tokio::task::spawn_blocking(move || {
-                tracing::info!("CodeGraph 自动索引开始: {}", root_for_index.display());
-                // R3a-6: catch_unwind 防 panic 污染 tokio 线程池
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    cncoder_codegraph::CodeGraph::init_or_open(&root_for_index)
-                }));
-                match result {
-                    Ok(Ok(cg)) => {
-                        let index_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            cg.index_all::<fn(&cncoder_codegraph::IndexProgress)>(None)
+            // 使用独立线程（8MB 栈）运行 CodeGraph 索引，而非 spawn_blocking（默认 2MB 栈）。
+            // tree-sitter 解析深度嵌套代码时递归较深，2MB 栈可能溢出导致 native segfault，
+            // catch_unwind 无法捕获 native 崩溃，整个进程会被操作系统杀死。
+            // 8MB 栈可显著降低栈溢出风险。
+            let handle = tokio::task::spawn(async move {
+                let thread = std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024) // 8MB 栈
+                    .name("codegraph-indexer".to_string())
+                    .spawn(move || {
+                        tracing::info!("CodeGraph 自动索引开始: {}", root_for_index.display());
+                        // R3a-6: catch_unwind 防 panic 污染线程
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            cncoder_codegraph::CodeGraph::init_or_open(&root_for_index)
                         }));
-                        match index_result {
-                            Ok(Ok(result)) => {
-                                tracing::info!(
-                                    "CodeGraph 自动索引完成: {} 节点, {} 边, {} 文件",
-                                    result.nodes_created,
-                                    result.edges_created,
-                                    result.files_indexed
-                                );
-                                let _ = app_handle_for_index.emit(
-                                    "codegraph_indexed",
-                                    serde_json::json!({
-                                        "nodes": result.nodes_created,
-                                        "edges": result.edges_created,
-                                        "files": result.files_indexed,
-                                    }),
-                                );
+                        match result {
+                            Ok(Ok(cg)) => {
+                                let index_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    cg.index_all::<fn(&cncoder_codegraph::IndexProgress)>(None)
+                                }));
+                                match index_result {
+                                    Ok(Ok(result)) => {
+                                        tracing::info!(
+                                            "CodeGraph 自动索引完成: {} 节点, {} 边, {} 文件",
+                                            result.nodes_created,
+                                            result.edges_created,
+                                            result.files_indexed
+                                        );
+                                        let _ = app_handle_for_index.emit(
+                                            "codegraph_indexed",
+                                            serde_json::json!({
+                                                "nodes": result.nodes_created,
+                                                "edges": result.edges_created,
+                                                "files": result.files_indexed,
+                                            }),
+                                        );
+                                    }
+                                    Ok(Err(e)) => {
+                                        tracing::warn!("CodeGraph 索引失败: {}", e);
+                                    }
+                                    Err(p) => {
+                                        tracing::error!(
+                                            "CodeGraph 索引 panic: {}",
+                                            p.downcast_ref::<String>()
+                                                .map(|s| s.as_str())
+                                                .unwrap_or("(非字符串 panic)")
+                                        );
+                                    }
+                                }
                             }
                             Ok(Err(e)) => {
-                                tracing::warn!("CodeGraph 索引失败: {}", e);
+                                tracing::warn!("CodeGraph 初始化失败: {}", e);
                             }
                             Err(p) => {
                                 tracing::error!(
-                                    "CodeGraph 索引 panic: {}",
+                                    "CodeGraph 初始化 panic: {}",
                                     p.downcast_ref::<String>()
                                         .map(|s| s.as_str())
                                         .unwrap_or("(非字符串 panic)")
                                 );
                             }
                         }
-                    }
-                    Ok(Err(e)) => {
-                        tracing::warn!("CodeGraph 初始化失败: {}", e);
-                    }
-                    Err(p) => {
-                        tracing::error!(
-                            "CodeGraph 初始化 panic: {}",
-                            p.downcast_ref::<String>()
-                                .map(|s| s.as_str())
-                                .unwrap_or("(非字符串 panic)")
-                        );
-                    }
+                    });
+                if let Err(e) = thread {
+                    tracing::error!("启动 CodeGraph 索引线程失败: {}", e);
                 }
             });
             // 存入 AppState，窗口关闭时可 abort
@@ -7520,6 +7532,37 @@ pub fn run() {
             .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_target(false))
             .init();
         tracing::info!("日志系统已初始化，当前日志文件: {:?}", log_path);
+    }
+
+    // ── 全局 panic hook ──
+    // 设置自定义 panic hook，将 panic 信息写入日志文件。
+    // 默认情况下，release 模式（windows_subsystem = "windows"）的 panic 信息
+    // 只输出到 stderr，而 stderr 在无控制台窗口时丢失，导致闪退无任何记录。
+    // 此 hook 确保 panic 信息被 tracing 捕获并写入日志文件，便于事后排查。
+    {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "(unknown location)".to_string());
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.clone()))
+                .unwrap_or_else(|| "(non-string panic payload)".to_string());
+            let backtrace = std::backtrace::Backtrace::capture();
+            tracing::error!(
+                "PANIC at {}: {}\nBacktrace:\n{}",
+                location,
+                payload,
+                backtrace
+            );
+            // 仍然调用默认 hook（如果有）
+            default_hook(info);
+        }));
+        tracing::debug!("全局 panic hook 已安装");
     }
 
     // ── 运行时前置初始化（G17 权限加固 + G18 启动打点 + G20 配置重载回调） ──

@@ -4,6 +4,29 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.2] - 2026-08-03
+
+### Bug 修复：状态栏连接状态 + CodeGraph 索引栈溢出闪退 + panic 日志
+
+#### BUG-001: 已验证模型在状态栏显示"未连接"（P1）
+- **根因**：用户在模型配置中验证 deepseek/ECLOUD 自定义模型后，后端 ConfigWatcher 热重载配置并 emit `config-reloaded` 事件，但前端未监听该事件，导致状态栏的健康检查状态未更新，持续显示"未连接"。
+- **修复**：`Layout.tsx` 新增 `config-reloaded` 事件监听器，收到事件后重新调用 `get_config` 加载配置，触发依赖 `config?.default_provider` 的健康检查 `useEffect` 重新执行。
+- **文件**：`gui/src/components/Layout.tsx`。
+
+#### BUG-002: 执行任务时创建 .codegraph 后闪退（Critical）
+- **根因**：`send_message` 中 CodeGraph 自动索引使用 `tokio::task::spawn_blocking`（默认 2MB 栈），tree-sitter 解析深度嵌套代码时递归过深导致 native 栈溢出（segfault）。`catch_unwind` 无法捕获 native 崩溃，整个进程被操作系统直接杀死，无任何日志记录。
+- **修复**：改用 `std::thread::Builder::spawn` 创建独立线程并设置 8MB 栈大小（`stack_size(8 * 1024 * 1024)`），外层包装 `tokio::task::spawn` 保持 async 接口。8MB 栈可显著降低 tree-sitter 递归解析的栈溢出风险。
+- **文件**：`gui/src-tauri/src/lib.rs` send_message 函数。
+
+#### BUG-003: Release 模式闪退无日志记录（P1）
+- **根因**：`windows_subsystem = "windows"` 模式下无控制台窗口，panic 信息仅输出到 stderr 而丢失，导致闪退后无法排查。
+- **修复**：在 `run()` 函数中日志系统初始化后安装全局 panic hook，捕获 panic 的位置、payload 和 backtrace，通过 `tracing::error!` 写入日志文件，同时保留默认 hook 行为。
+- **文件**：`gui/src-tauri/src/lib.rs` run 函数。
+
+#### 验证
+- Release exe 启动后持续运行无崩溃，日志无 PANIC 记录。
+- 状态栏配置变更后正确更新连接状态。
+
 ## [1.0.1] - 2026-08-02
 
 ### Bug 修复：GUI 启动崩溃 + 测试修复
