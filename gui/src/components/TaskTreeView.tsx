@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { toast } from "./Toast";
 import { accessibleClick } from "../utils/a11y";
 import {
@@ -172,6 +173,34 @@ export default function TaskTreeView({ onClose }: TaskTreeViewProps) {
 
   useEffect(() => {
     loadTasks();
+  }, [loadTasks]);
+
+  // R20-FE-005: 监听 agent-event 事件，自动刷新任务树（工具调用完成后任务状态可能变更）
+  useEffect(() => {
+    let unlisten: UnlistenFn | null = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    (async () => {
+      try {
+        unlisten = await listen<{ event_type: string }>("agent-event", (event) => {
+          const eventType = event.payload?.event_type;
+          // 工具调用完成或推理完成时刷新任务树
+          if (eventType === "tool_call_finished" || eventType === "done" || eventType === "inference_complete") {
+            // 防抖：连续事件只刷新一次
+            if (debounceTimer) clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(() => {
+              debounceTimer = null;
+              if (isMountedRef.current) loadTasks();
+            }, 500);
+          }
+        });
+      } catch {
+        // 监听失败不影响功能
+      }
+    })();
+    return () => {
+      unlisten?.();
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
   }, [loadTasks]);
 
   // 添加任务

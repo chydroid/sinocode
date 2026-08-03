@@ -6,15 +6,16 @@ import { useTheme } from "../hooks/useTheme";
 type Mode = "plan" | "act";
 
 type AgentMode = "Build" | "Plan" | "Compose" | "Review" | "Debug";
-type EffortLevel = "Low" | "Medium" | "High" | "XHigh";
+type EffortLevel = "None" | "Low" | "Medium" | "High" | "XHigh";
 
 const AGENT_MODES: AgentMode[] = ["Build", "Plan", "Compose", "Review", "Debug"];
-const EFFORT_LEVELS: EffortLevel[] = ["Low", "Medium", "High", "XHigh"];
+const EFFORT_LEVELS: EffortLevel[] = ["None", "Low", "Medium", "High"];
 const EFFORT_LABELS: Record<EffortLevel, string> = {
-  Low: "低",
-  Medium: "中",
-  High: "高",
-  XHigh: "超高",
+  None: "不推理",
+  Low: "浅推理",
+  Medium: "中等推理",
+  High: "深度推理",
+  XHigh: "极限推理",
 };
 const MODE_LABELS: Record<AgentMode, string> = {
   Build: "构建",

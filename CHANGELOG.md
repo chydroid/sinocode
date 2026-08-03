@@ -4,6 +4,47 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.7] - 2026-08-03
+
+### 修复与增强：取消推理bug + 连接状态同步 + 内容折叠 + 推理深度设置
+
+#### FIX-001: 取消推理后无法再次推理（Critical）
+- **现象**：用户点"取消推理"后，再次输入内容总是提示"推理已被用户取消"，点重试也无效。
+- **根因**：`CancellationToken` 一旦 cancel 无法恢复。`AgentLoop::new` 从共享的 `ToolExecutor` context 克隆 token，而 `state.executor`（`Arc<ToolExecutor>`）跨推理复用。取消后 token 永久 cancelled，后续每次推理都克隆到已取消的 token，导致推理循环立即退出且所有工具调用返回"被取消"。
+- **修复**：新增 `ToolExecutor::clone_shared_with_fresh_token` 方法，每次推理创建共享所有 Arc 状态（undo_stack、permission_rules 等）但含全新 cancellation_token 的执行器。原 `state.executor` 的 token 从不被取消。
+- **文件**：`crates/cncoder-tools/src/executor.rs`、`gui/src-tauri/src/lib.rs`。
+
+#### FIX-002: 切换模型后右下角状态总显示"未连接"（P1）
+- **现象**：切换模型后不管模型是否可用，状态栏总显示"未连接"。
+- **根因**：`handleModelChange` 只更新 `currentModel` 状态，不触发健康检查。`health_check` 命令也不支持检查指定模型。
+- **修复**：`health_check` 新增可选 `model` 参数；`handleModelChange` 切换模型后立即调用 `health_check` 检查该模型可用性并同步连接状态；监听 Settings 保存后的 `config-changed` 事件刷新连接状态。
+- **文件**：`gui/src-tauri/src/lib.rs`、`gui/src/components/Layout.tsx`。
+
+#### FEAT-003: 空响应/守门提示折叠显示（P2）
+- **背景**：空响应警告（"⚠️ 模型返回了空响应"）包含多行详情，占用过多聊天空间。
+- **修复**：warning 类型消息默认只显示首行摘要，详情通过"详情/收起"按钮展开/折叠。
+- **文件**：`gui/src/components/ChatPanel.tsx`。
+
+#### FEAT-004: 长助手消息折叠显示（P2）
+- **背景**：推理内容输出过长时，聊天面板被大量文本占满。
+- **修复**：超过 30 行的助手消息默认折叠，显示前 10 行 + "已折叠 N 行" + 后 5 行，提供"展开全部/收起"按钮。
+- **文件**：`gui/src/components/ChatPanel.tsx`。
+
+#### FEAT-005: 任务树自动刷新（P2）
+- **背景**：Agent 完成任务后任务树状态不会实时更新。
+- **修复**：TaskTreeView 监听 `agent-event` 事件，在工具调用完成/推理完成时自动刷新任务树（500ms 防抖）。
+- **文件**：`gui/src/components/TaskTreeView.tsx`。
+
+#### FEAT-006: 推理深度设置（P1）
+- **背景**：用户需要在设置中调整推理深度。
+- **修复**：`EffortLevel` 枚举新增 `None` 变体（不推理，禁用扩展思考）。状态栏推理深度选项改为：不推理/浅推理/中等推理/深度推理（默认中等）。`set_effort_level` 命令和配置解析均支持 "none"。
+- **文件**：`crates/cncoder-models/src/types.rs`、`crates/cncoder-core/src/agent.rs`、`gui/src-tauri/src/lib.rs`、`gui/src/components/StatusBar.tsx`。
+
+#### 测试
+- TypeScript 编译通过（`tsc --noEmit`）。
+- Rust 编译通过（`cargo check --bin cncoder-gui`）。
+- cncoder-models 全部 205 个单元测试通过。
+
 ## [1.0.6] - 2026-08-03
 
 ### 新功能：资源管理器右键菜单增强 + 多级目录展开修复

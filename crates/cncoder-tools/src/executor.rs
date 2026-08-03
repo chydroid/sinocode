@@ -270,6 +270,40 @@ impl ToolExecutor {
         }
     }
 
+    /// 克隆执行器但使用全新的 cancellation_token，共享所有其他 Arc 状态。
+    ///
+    /// R20-BUG-001 修复：取消推理后无法再次推理。
+    ///
+    /// 根因：`CancellationToken` 一旦 cancel 无法恢复。`AgentLoop::new` 从 executor
+    /// context 克隆 token（executor.rs types.rs:1042），而 `state.executor` 是
+    /// `Arc<ToolExecutor>` 跨推理复用。用户点"取消"后 token 永久 cancelled，
+    /// 后续每次 `AgentLoop::new` 都克隆到已取消的 token，导致推理循环立即退出
+    /// （agent.rs:3473 `is_cancelled()` 为 true）且所有工具调用返回"被取消"
+    /// （executor.rs:536 入口检查）。
+    ///
+    /// 修复：每次推理前调用此方法，创建共享所有 Arc 状态（undo_stack、
+    /// background_processes、permission_rules、result_cache 等）但含全新
+    /// cancellation_token 的执行器。原 `state.executor` 的 token 从不被取消，
+    /// 仅 agent 使用的临时 executor 的 token 被取消。
+    pub fn clone_shared_with_fresh_token(&self) -> Self {
+        let mut fresh_context = self.context.clone();
+        fresh_context.cancellation_token = tokio_util::sync::CancellationToken::new();
+        Self {
+            registry: Arc::clone(&self.registry),
+            context: fresh_context,
+            mcp_clients: Arc::clone(&self.mcp_clients),
+            undo_stack: Arc::clone(&self.undo_stack),
+            redo_stack: Arc::clone(&self.redo_stack),
+            background_processes: Arc::clone(&self.background_processes),
+            background_process_counter: Arc::clone(&self.background_process_counter),
+            recent_calls: Arc::clone(&self.recent_calls),
+            doom_loop_threshold: self.doom_loop_threshold,
+            permission_rules: Arc::clone(&self.permission_rules),
+            result_cache: Arc::clone(&self.result_cache),
+            result_cache_capacity: self.result_cache_capacity,
+        }
+    }
+
     /// 检测 Doom Loop（相同工具+参数重复调用）
     ///
     /// 返回 `Some(重复次数)` 表示检测到 Doom Loop，应拒绝执行。

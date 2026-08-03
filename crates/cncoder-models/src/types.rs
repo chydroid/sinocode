@@ -226,6 +226,8 @@ pub struct ExtendedThinkingConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum EffortLevel {
+    /// 不推理 - 禁用扩展思考，直接输出
+    None,
     /// 低 - 快速响应，最少思考
     Low,
     /// 中 - 平衡思考深度和速度
@@ -259,6 +261,7 @@ impl ExtendedThinkingConfig {
     /// 根据思考级别获取默认预算 Token 数
     pub fn default_budget_for_level(level: &EffortLevel) -> u32 {
         match level {
+            EffortLevel::None => 0,
             EffortLevel::Low => 4_000,
             EffortLevel::Medium => 10_000,
             EffortLevel::High => 32_000,

@@ -3389,7 +3389,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     }
 
     /// 设置扩展思考的力度级别
+    /// R20-FE-006: 当 level 为 None 时禁用扩展思考
     pub fn set_effort_level(&mut self, level: EffortLevel) {
+        self.extended_thinking.enabled = level != EffortLevel::None;
         self.extended_thinking.effort_level = level;
     }
 

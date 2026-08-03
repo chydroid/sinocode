@@ -1286,7 +1286,10 @@ async fn send_message(
     drop(config);
 
     // 创建 AgentLoop
-    let mut agent = AgentLoop::new(agent_config, provider, state.executor.clone());
+    // R20-BUG-001: 使用 clone_shared_with_fresh_token 创建含全新 cancellation_token 的执行器，
+    // 避免上次"取消推理"导致 token 永久 cancelled、后续推理全部立即失败。
+    let fresh_executor = Arc::new(state.executor.clone_shared_with_fresh_token());
+    let mut agent = AgentLoop::new(agent_config, provider, fresh_executor);
 
     // 保存取消令牌到 AppState，供 cancel_chat 优雅取消 WaitingApproval
     *state.cancel_token.write().await = Some(agent.cancellation_token().clone());
@@ -2303,6 +2306,7 @@ struct HealthCheckResult {
 #[tauri::command]
 async fn health_check(
     state: tauri::State<'_, Arc<AppState>>,
+    model: Option<String>,
 ) -> Result<HealthCheckResult, String> {
     let config = state.config.read().await;
     let provider_name = config.general.default_provider.clone();
@@ -2323,10 +2327,13 @@ async fn health_check(
             let default_model = cfg.default_model.clone();
             let available_models = cfg.available_models.clone();
 
-            // 健康检查使用的模型：优先 default_model，但如果它不在 available_models 中
-            // （且 available_models 非空），则使用 available_models 的第一个模型
-            // 这避免配置中 default_model 过期或不匹配导致健康检查持续失败
-            let model = if !available_models.is_empty()
+            // R20-BUG-002: 健康检查使用的模型：
+            // 1. 优先使用前端传入的 model（用户在 ChatPanel 切换的模型）
+            // 2. 其次 default_model，但如果它不在 available_models 中
+            //    （且 available_models 非空），则使用 available_models 的第一个模型
+            let model = if let Some(m) = model {
+                m
+            } else if !available_models.is_empty()
                 && !available_models.contains(&default_model)
             {
                 tracing::warn!(
@@ -4879,6 +4886,7 @@ async fn set_config(
         }
         "thinking_effort_level" => {
             config.agent.extended_thinking.effort_level = match value.to_lowercase().as_str() {
+                "none" => cncoder_models::types::EffortLevel::None,
                 "low" => cncoder_models::types::EffortLevel::Low,
                 "medium" => cncoder_models::types::EffortLevel::Medium,
                 "high" => cncoder_models::types::EffortLevel::High,
@@ -5684,11 +5692,12 @@ async fn set_effort_level(
     level: String,
 ) -> Result<String, String> {
     let effort = match level.to_lowercase().as_str() {
+        "none" | "off" | "no" => EffortLevel::None,
         "low" => EffortLevel::Low,
         "medium" | "med" => EffortLevel::Medium,
         "high" => EffortLevel::High,
         "xhigh" | "x-high" | "x_high" | "extreme" => EffortLevel::XHigh,
-        _ => return Err(format!("未知思考级别: {}。可选: low, medium, high, xhigh", level)),
+        _ => return Err(format!("未知思考级别: {}。可选: none, low, medium, high, xhigh", level)),
     };
 
     let mut current = state.effort_level.write().await;

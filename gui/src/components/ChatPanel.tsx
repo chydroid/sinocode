@@ -338,6 +338,72 @@ interface MessageItemProps {
   acceptRejectState?: "none" | "accepted" | "rejected";
 }
 
+/// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
+const COLLAPSE_LINE_THRESHOLD = 30;
+const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
+  content,
+  isStreaming,
+}: {
+  content: string;
+  isStreaming: boolean;
+}) {
+  const [collapsed, setCollapsed] = useState(true);
+  const lines = content.split("\n");
+  const isLong = !isStreaming && lines.length > COLLAPSE_LINE_THRESHOLD;
+
+  if (!isLong || !collapsed) {
+    return (
+      <>
+        {isStreaming ? (
+          <p className="whitespace-pre-wrap">
+            {content}
+            <span className="streaming-cursor" />
+          </p>
+        ) : (
+          <MarkdownContent content={content} />
+        )}
+        {isLong && !collapsed && (
+          <button
+            type="button"
+            className="mt-1 text-xs text-accent hover:underline"
+            onClick={() => setCollapsed(true)}
+          >
+            收起
+          </button>
+        )}
+      </>
+    );
+  }
+
+  // 折叠状态：显示前 10 行 + 省略号 + 后 5 行
+  const headLines = lines.slice(0, 10);
+  const tailLines = lines.slice(-5);
+  const headContent = headLines.join("\n");
+  const tailContent = tailLines.join("\n");
+  const hiddenCount = lines.length - headLines.length - tailLines.length;
+
+  return (
+    <div>
+      <div className="opacity-90">
+        <MarkdownContent content={headContent} />
+      </div>
+      <div className="my-1 text-center text-xs text-text-tertiary">
+        ⋯ 已折叠 {hiddenCount} 行 ⋯
+      </div>
+      <div className="opacity-90">
+        <MarkdownContent content={tailContent} />
+      </div>
+      <button
+        type="button"
+        className="mt-1 text-xs text-accent hover:underline"
+        onClick={() => setCollapsed(false)}
+      >
+        展开全部
+      </button>
+    </div>
+  );
+});
+
 const MessageItem = memo(
   ({ item, index, isStreaming, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none" }: MessageItemProps) => {
     const { t } = useI18n();
@@ -354,14 +420,7 @@ const MessageItem = memo(
         return (
           <div className="flex flex-col items-start fade-in">
             <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-surface-hover text-text">
-              {isStreaming ? (
-                <p className="whitespace-pre-wrap">
-                  {item.content}
-                  <span className="streaming-cursor" />
-                </p>
-              ) : (
-                <MarkdownContent content={item.content} />
-              )}
+              <CollapsibleAssistantContent content={item.content} isStreaming={!!isStreaming} />
             </div>
           </div>
         );
@@ -575,14 +634,41 @@ const MessageItem = memo(
             )}
           </div>
         );
-      case "warning":
+      case "warning": {
+        // R20-FE-003: 空响应/守门提示折叠显示 — 只显示首行摘要，详情可展开
+        const lines = item.content.split("\n");
+        const hasDetails = lines.length > 1;
+        const summary = lines[0];
+        const details = lines.slice(1).join("\n").trim();
         return (
           <div className="flex justify-start">
-            <div className="max-w-[90%] rounded-lg px-3 py-2 text-xs bg-warning/15 text-warning border border-warning/30 whitespace-pre-wrap">
-              {item.content}
+            <div className="max-w-[90%] rounded-lg px-3 py-2 text-xs bg-warning/15 text-warning border border-warning/30">
+              <div className="flex items-start gap-1">
+                <span className="whitespace-pre-wrap flex-1">{summary}</span>
+                {hasDetails && (
+                  <button
+                    type="button"
+                    className="flex-shrink-0 text-warning/70 hover:text-warning underline text-xs ml-1"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const el = (e.currentTarget.parentElement?.nextSibling as HTMLElement);
+                      if (el) el.style.display = el.style.display === "none" ? "block" : "none";
+                      e.currentTarget.textContent = e.currentTarget.textContent === "详情" ? "收起" : "详情";
+                    }}
+                  >
+                    详情
+                  </button>
+                )}
+              </div>
+              {hasDetails && (
+                <div className="mt-1 text-warning/80 text-xs whitespace-pre-wrap" style={{ display: "none" }}>
+                  {details}
+                </div>
+              )}
             </div>
           </div>
         );
+      }
       default:
         return null;
     }

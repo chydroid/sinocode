@@ -120,6 +120,8 @@ export default function Layout() {
   // 监听配置热重载事件：后端 ConfigWatcher 检测到配置文件变更后，
   // 会 emit "config-reloaded" 事件。前端收到后重新加载配置，
   // 这会触发健康检查 useEffect（依赖 config?.default_provider）重新执行。
+  // R20-BUG-002: 同时监听前端 "config-changed" 事件（Settings 保存后发出），
+  // 立即重新检查连接状态，避免右下角持续显示"未连接"。
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let mounted = true;
@@ -140,9 +142,29 @@ export default function Layout() {
         console.error("监听 config-reloaded 事件失败:", e);
       }
     })();
+    // Settings 保存模型配置后触发连接状态刷新
+    const handleConfigChanged = () => {
+      if (!isMountedRef.current) return;
+      (async () => {
+        try {
+          const result = await invoke<{ connected: boolean; error: string | null }>("health_check", { model: null });
+          if (isMountedRef.current) {
+            setIsConnected(result.connected);
+            setConnectionError(result.error);
+          }
+        } catch {
+          if (isMountedRef.current) {
+            setIsConnected(false);
+            setConnectionError("健康检查请求失败");
+          }
+        }
+      })();
+    };
+    window.addEventListener("config-changed", handleConfigChanged);
     return () => {
       mounted = false;
       unlisten?.();
+      window.removeEventListener("config-changed", handleConfigChanged);
     };
   }, []);
 
@@ -157,7 +179,7 @@ export default function Layout() {
     let cancelled = false;
     const checkHealth = async () => {
       try {
-        const result = await invoke<{ connected: boolean; error: string | null; provider: string | null; model: string | null }>("health_check");
+        const result = await invoke<{ connected: boolean; error: string | null; provider: string | null; model: string | null }>("health_check", { model: null });
         if (!cancelled && isMountedRef.current) {
           setIsConnected(result.connected);
           setConnectionError(result.error);
@@ -177,6 +199,21 @@ export default function Layout() {
   const [currentModel, setCurrentModel] = useState("");
   const handleModelChange = useCallback((model: string) => {
     setCurrentModel(model);
+    // R20-BUG-002: 切换模型后立即检查该模型的可用性，同步右下角连接状态
+    (async () => {
+      try {
+        const result = await invoke<{ connected: boolean; error: string | null }>("health_check", { model });
+        if (isMountedRef.current) {
+          setIsConnected(result.connected);
+          setConnectionError(result.error);
+        }
+      } catch {
+        if (isMountedRef.current) {
+          setIsConnected(false);
+          setConnectionError("健康检查请求失败");
+        }
+      }
+    })();
   }, []);
   const displayModelName = currentModel || agentModelName || config?.default_model || config?.model || "";
 
