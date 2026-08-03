@@ -255,6 +255,7 @@ impl SessionStore {
         session: &Session,
         messages: &[ChatMessage],
     ) -> CoreResult<()> {
+        info!("保存会话: {}", session.id());
         self.ensure_dir().await?;
 
         let mut data = session.to_data();
@@ -506,6 +507,7 @@ impl SessionStore {
     /// # 参数
     /// - `id`: 会话 ID 字符串
     pub async fn load(&self, id: &str) -> CoreResult<SessionData> {
+        info!("加载会话: {}", id);
         let path = self.session_file_path(id)?;
 
         if !path.exists() {

@@ -515,12 +515,14 @@ impl RenderPipeline {
         chunks.push(RenderChunk::tool_call(name, status));
         if !output.is_empty() {
             // 截断长输出
+            // R16-DEEP-034: 用 chars().take() 代替字节切片，避免多字节字符边界 panic
             let max_len = self.context.term_width * 10;
             let display = if output.len() > max_len {
+                let truncated: String = output.chars().take(max_len).collect();
                 format!(
                     "{}...\n[输出已截断，共 {} 字符]",
-                    &output[..max_len],
-                    output.len()
+                    truncated,
+                    output.chars().count()
                 )
             } else {
                 output.to_string()

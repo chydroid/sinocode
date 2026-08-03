@@ -5502,9 +5502,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 在自主循环模式（max_iterations > 1）下，启动防休眠守卫防止系统休眠。
         // RAII guard 在 run 方法返回时自动释放 inhibit 锁。
         // 短任务（单轮问答）不需要防休眠，避免不必要的资源占用。
+        // R16-DEEP-034: 用 chars().take() 代替字节切片，避免多字节字符（中文）边界 panic
+        let truncated_msg: String = user_message.chars().take(80).collect();
         let _power_guard = PowerInhibitGuard::maybe_start(
             self.config.max_iterations > 1,
-            format!("CnCoder 自主任务: {}", &user_message[..user_message.len().min(80)]),
+            format!("CnCoder 自主任务: {}", truncated_msg),
         );
 
         // G7: 发布会话开始事件到 Event Bus（借鉴 jcode bus）
@@ -5600,6 +5602,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // ── 主循环 ──
         let run_start = std::time::Instant::now();
         loop {
+            info!("Agent 迭代 #{} 开始，状态: {:?}", self.state.iteration, self.state.state);
+
             // E4: 取消令牌检查 — 允许外部优雅取消推理循环（GUI send_message 队列场景）
             if self.cancellation_token.is_cancelled() {
                 info!("收到取消信号，终止 run 循环");
@@ -5792,6 +5796,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             crate::event_bus::SessionEndReason::Completed,
                         );
                     }
+                    info!("Agent Loop 正常结束，共迭代 {} 次", self.state.iteration);
                     return Ok((output, std::mem::take(&mut self.messages)));
                 }
 
@@ -9379,6 +9384,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 }
 
                 // 拦截 task 工具调用，委托给 SubagentManager
+                info!("开始执行工具: {}", tool_name);
                 let result = if tool_name == "task" {
                     self.execute_task_tool(&args).await
                 } else if self.executor.registry().get(&tool_name).is_some() {
@@ -9388,6 +9394,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     // 尝试 MCP 工具执行
                     self.execute_mcp_tool(&tool_name, &args).await
                 };
+                info!("工具 {} 执行完成", tool_name);
 
                 // 记录工具签名用于循环检测
                 let signature = format!(

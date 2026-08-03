@@ -737,7 +737,8 @@ impl AppState {
         }
 
         let app_state = self.clone();
-        tokio::spawn(async move {
+        // R16-DEEP-035: 统一使用 tauri::async_runtime::spawn
+        tauri::async_runtime::spawn(async move {
             tracing::debug!("GUI 配置热重载任务已启动，监听: {:?}", config_path);
             while rx.changed().await.is_ok() {
                 let new_config = rx.borrow().clone();
@@ -2170,6 +2171,7 @@ async fn stop_inference(
     state: tauri::State<'_, Arc<AppState>>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    tracing::info!("收到停止推理请求，会话: {}", state.current_session_id.read().await.clone().unwrap_or_default());
     // 先取出句柄并释放锁，避免嵌套锁获取导致死锁
     let handle_to_abort = {
         let mut handle_guard = state.agent_handle.write().await;
@@ -5074,6 +5076,7 @@ async fn delete_session(
     state: tauri::State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<(), String> {
+    tracing::debug!("删除会话: {}", id);
     // 检查是否为当前活跃会话且 Agent 正在运行
     {
         let current_sid = state.current_session_id.read().await.clone();
@@ -5260,6 +5263,7 @@ async fn resume_session(
 async fn new_session(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
+    tracing::debug!("创建新会话");
     // 获取发送锁，防止与 send_message 并发导致竞态
     // R10-F10: tokio::sync::Mutex 不会 poison，try_lock 失败仅表示锁被占用
     let _send_guard = state.send_lock
@@ -5337,6 +5341,7 @@ async fn branch_session(
     state: tauri::State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<String, String> {
+    tracing::debug!("分支会话: {}", session_id);
     // 获取发送锁，防止与 send_message 并发导致竞态
     // R10-F10: tokio::sync::Mutex 不会 poison，try_lock 失败仅表示锁被占用
     let _send_guard = state.send_lock
@@ -7660,6 +7665,9 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(focused) = event {
+                tracing::debug!("窗口焦点变化: focused={}", focused);
+            }
             // 拦截窗口关闭事件，弹出确认对话框
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -7703,9 +7711,10 @@ pub fn run() {
                             }
 
                             // 清理 MCP 子进程，防止孤儿进程持续占用资源
-                            // show 回调是同步的，用 tokio::spawn 创建异步清理任务
+                            // R16-DEEP-035: 用 tauri::async_runtime::spawn 代替 tokio::spawn，
+                            // 窗口关闭回调不在 Tokio runtime guard 上下文中，tokio::spawn 会 panic
                             let mcp_clients = app_state.mcp_clients.clone();
-                            tokio::spawn(async move {
+                            tauri::async_runtime::spawn(async move {
                                 let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
                                     let clients = mcp_clients.lock().await;
                                     clients.iter().cloned().collect()

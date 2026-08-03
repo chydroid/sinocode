@@ -4,6 +4,36 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.5] - 2026-08-03
+
+### 修复：闪退问题修复 + 调试日志增强
+
+#### FIX-001: Agent 字符串字节边界 panic（Critical）
+- **现象**：用户发送包含中文的消息时，应用闪退。日志记录 `PANIC at agent.rs:5507: end byte index 80 is not a char boundary; it is inside '、'`。
+- **根因**：`format!("CnCoder 自主任务: {}", &user_message[..user_message.len().min(80)])` 使用字节切片截断用户消息，80 字节落在中文字符（3 字节 UTF-8）中间导致 panic。出现 2 次。
+- **修复**：用 `user_message.chars().take(80).collect::<String>()` 代替字节切片，按字符安全截断。
+- **文件**：`crates/cncoder-core/src/agent.rs`。
+
+#### FIX-002: 窗口关闭时 tokio::spawn 无 runtime 上下文 panic（Critical）
+- **现象**：关闭窗口时应用闪退。日志记录 `PANIC at lib.rs:7708: there is no reactor running, must be called from the context of a Tokio 1.x runtime`。
+- **根因**：窗口关闭回调（`on_window_event` 的 `CloseRequested`）不在 Tokio runtime guard 上下文中，直接调用 `tokio::spawn` 会 panic。违反 project memory 硬约束"Tauri async tasks must use tauri::async_runtime::spawn"。
+- **修复**：将 `tokio::spawn` 改为 `tauri::async_runtime::spawn`。同时将配置热重载任务（lib.rs:740）的 `tokio::spawn` 也统一改为 `tauri::async_runtime::spawn`。
+- **文件**：`gui/src-tauri/src/lib.rs`。
+
+#### FIX-003: render_core 字符串字节边界 panic 修复（P1）
+- **现象**：工具输出包含中文且超过截断长度时可能 panic。
+- **根因**：`&output[..max_len]` 使用字节切片，`max_len = term_width * 10` 可能不在字符边界上。
+- **修复**：用 `output.chars().take(max_len).collect::<String>()` 代替字节切片。
+- **文件**：`crates/cncoder-core/src/render_core.rs`。
+
+#### FEAT-004: 调试日志增强（P2）
+- **背景**：项目仍需调试打磨，需要在关键路径添加日志方便排查问题。
+- **新增日志点**：
+  - `agent.rs`：Agent 主循环每次迭代开始（`Agent 迭代 #N 开始，状态: X`）、工具执行前后（`开始执行工具: X` / `工具 X 执行完成`）、Agent Loop 正常结束（`Agent Loop 正常结束，共迭代 N 次`）。
+  - `lib.rs`：`stop_inference`、`delete_session`、`new_session`、`branch_session` 命令入口日志；窗口焦点变化日志（`窗口焦点变化: focused=X`）。
+  - `session_store.rs`：会话保存/加载入口日志（`保存会话: X` / `加载会话: X`）。
+- **文件**：`crates/cncoder-core/src/agent.rs`、`gui/src-tauri/src/lib.rs`、`crates/cncoder-core/src/session_store.rs`。
+
 ## [1.0.4] - 2026-08-03
 
 ### 新功能：对话输入持久化 + 历史输入 + 消息格式化美化
