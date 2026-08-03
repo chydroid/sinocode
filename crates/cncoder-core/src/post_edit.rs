@@ -328,8 +328,9 @@ async fn run_command(
     match result {
         Ok(Ok(output)) => {
             let exit_code = output.status.code().unwrap_or(-1);
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            // 使用多编码回退解码，避免中文 Windows 上 GBK 输出乱码
+            let stdout = cncoder_tools::decode_output(&output.stdout);
+            let stderr = cncoder_tools::decode_output(&output.stderr);
             Ok((exit_code, stdout, stderr))
         }
         Ok(Err(e)) => Err(format!("等待命令失败: {}", e)),

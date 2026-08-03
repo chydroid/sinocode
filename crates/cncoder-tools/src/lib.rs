@@ -73,6 +73,46 @@ pub use snippet_manager::{
 
 use std::path::Path;
 
+/// 解码命令/进程输出字节为字符串，避免中文 Windows 等环境下出现乱码。
+///
+/// 解码顺序：
+/// 1. 优先 UTF-8（现代工具默认输出 UTF-8）。
+/// 2. UTF-8 失败时，按常见东亚编码依次尝试：GBK（简体中文 cp936）、
+///    Shift_JIS（日文）、Big5（繁体中文），任一能完整解码即采用。
+/// 3. 全部失败则回退到 `from_utf8_lossy`（无效字节替换为 U+FFFD）。
+///
+/// 这样既能正确显示 UTF-8 输出，也能恢复中文 Windows 上 git/cargo/python
+/// 等命令以 GBK 编码输出的中文内容，避免出现 `` 乱码。
+pub fn decode_output(bytes: &[u8]) -> String {
+    // 1) 先尝试 UTF-8
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+
+    // 2) 尝试常见东亚编码
+    #[cfg(windows)]
+    {
+        // Windows 中文系统常用 GBK (Codepage 936)
+        let (s, _, had_errors) = encoding_rs::GBK.decode(bytes);
+        if !had_errors {
+            return s.into_owned();
+        }
+        // 尝试 Shift_JIS (日文)
+        let (s, _, had_errors) = encoding_rs::SHIFT_JIS.decode(bytes);
+        if !had_errors {
+            return s.into_owned();
+        }
+        // 尝试 Big5 (繁体中文)
+        let (s, _, had_errors) = encoding_rs::BIG5.decode(bytes);
+        if !had_errors {
+            return s.into_owned();
+        }
+    }
+
+    // 3) 最终回退：lossy 解码
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// 原子写入文件（async 版本）
 ///
 /// 使用 temp file + rename 模式，保证写入要么完全成功要么完全失败，

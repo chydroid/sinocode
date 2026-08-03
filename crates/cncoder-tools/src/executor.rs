@@ -1579,8 +1579,8 @@ impl ToolExecutor {
             })?,
         };
 
-        let stdout = truncate_output_smart(&String::from_utf8_lossy(&output.stdout), 50000);
-        let stderr = truncate_output_smart(&String::from_utf8_lossy(&output.stderr), 10000);
+        let stdout = truncate_output_smart(&crate::decode_output(&output.stdout), 50000);
+        let stderr = truncate_output_smart(&crate::decode_output(&output.stderr), 10000);
         let exit_code = output.status.code().unwrap_or(-1);
 
         let result_content = if output.status.success() {
@@ -5450,7 +5450,7 @@ async fn execute_search_content_with_ripgrep(
         message: format!("执行 ripgrep 失败: {}", e),
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = crate::decode_output(&output.stdout);
 
     let result = if stdout.is_empty() {
         format!("未找到包含 '{}' 的内容", pattern)
@@ -6006,8 +6006,8 @@ async fn execute_run_command(
         }
     })?;
 
-    let stdout = truncate_output_smart(&String::from_utf8_lossy(&output.stdout), 50000);
-    let stderr = truncate_output_smart(&String::from_utf8_lossy(&output.stderr), 10000);
+    let stdout = truncate_output_smart(&crate::decode_output(&output.stdout), 50000);
+    let stderr = truncate_output_smart(&crate::decode_output(&output.stderr), 10000);
     let exit_code = output.status.code().unwrap_or(-1);
 
     let result_content = if output.status.success() {
@@ -6058,11 +6058,14 @@ async fn execute_run_command_streaming(
     })?;
 
     // 使用 BufReader 逐行读取
-    let stdout_reader = tokio::io::BufReader::new(stdout);
-    let stderr_reader = tokio::io::BufReader::new(stderr);
+    // 注意：不能用 lines()/next_line()，因为它假定 UTF-8；遇到 GBK/cp936 输出时
+    // 会返回 InvalidData 错误并被当作"流结束"，导致后续输出全部丢失（乱码/截断）。
+    // 改用 read_until(b'\n') 读取原始字节，再用 decode_output 多编码回退解码。
+    let mut stdout_reader = tokio::io::BufReader::new(stdout);
+    let mut stderr_reader = tokio::io::BufReader::new(stderr);
 
-    let mut stdout_lines = stdout_reader.lines();
-    let mut stderr_lines = stderr_reader.lines();
+    let mut stdout_buf: Vec<u8> = Vec::new();
+    let mut stderr_buf: Vec<u8> = Vec::new();
 
     let mut stdout_content = String::new();
     let mut stderr_content = String::new();
@@ -6093,34 +6096,57 @@ async fn execute_run_command_streaming(
                         ),
                     ));
                 }
-                result = stdout_lines.next_line(), if !stdout_done => {
+                result = stdout_reader.read_until(b'\n', &mut stdout_buf), if !stdout_done => {
                     match result {
-                        Ok(Some(text)) => {
+                        Ok(0) => {
+                            // stdout 已结束（EOF）
+                            stdout_done = true;
+                        }
+                        Ok(_) => {
+                            // 去掉行尾换行符后解码（多编码回退，避免 GBK 输出乱码）
+                            let line_bytes = if stdout_buf.last() == Some(&b'\n') {
+                                &stdout_buf[..stdout_buf.len() - 1]
+                            } else {
+                                &stdout_buf[..]
+                            };
+                            let text = crate::decode_output(line_bytes);
                             stdout_content.push_str(&text);
                             stdout_content.push('\n');
                             // 通过回调发送流式输出
                             if let Some(ref cb) = callback {
                                 cb("stdout", &text);
                             }
+                            stdout_buf.clear();
                         }
-                        Ok(None) | Err(_) => {
-                            // stdout 已结束
+                        Err(_) => {
+                            // 读取错误视为流结束
                             stdout_done = true;
                         }
                     }
                 }
-                result = stderr_lines.next_line(), if !stderr_done => {
+                result = stderr_reader.read_until(b'\n', &mut stderr_buf), if !stderr_done => {
                     match result {
-                        Ok(Some(text)) => {
+                        Ok(0) => {
+                            // stderr 已结束（EOF）
+                            stderr_done = true;
+                        }
+                        Ok(_) => {
+                            let line_bytes = if stderr_buf.last() == Some(&b'\n') {
+                                &stderr_buf[..stderr_buf.len() - 1]
+                            } else {
+                                &stderr_buf[..]
+                            };
+                            let text = crate::decode_output(line_bytes);
                             stderr_content.push_str(&text);
                             stderr_content.push('\n');
                             // 通过回调发送流式输出
                             if let Some(ref cb) = callback {
                                 cb("stderr", &text);
                             }
+                            stderr_buf.clear();
                         }
-                        Ok(None) | Err(_) => {
-                            // stderr 已结束
+                        Err(_) => {
+                            // 读取错误视为流结束
                             stderr_done = true;
                         }
                     }
@@ -6411,8 +6437,8 @@ async fn execute_code_with_sandbox(
     })?;
 
     Ok(CodeExecOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        stdout: crate::decode_output(&output.stdout).to_string(),
+        stderr: crate::decode_output(&output.stderr).to_string(),
         exit_code: output.status.code().unwrap_or(-1),
     })
 }
@@ -6627,8 +6653,8 @@ async fn execute_git_diff(
             tool: "git_diff".to_string(),
             message: format!("执行 git diff 失败: {}", e),
         })?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
     if !output.status.success() && !stderr.is_empty() {
         Ok(ToolExecutionResult::failure(
             "git_diff",
@@ -6662,13 +6688,13 @@ async fn execute_git_status(
         })?;
     // R9-F10: 检测 non-git 目录，避免返回误导性的空成功结果
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = crate::decode_output(&output.stderr);
         return Ok(ToolExecutionResult::failure(
             "git_status",
             format!("git status 失败（退出码 {}）: {}", output.status.code().unwrap_or(-1), stderr.trim()),
         ));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = crate::decode_output(&output.stdout);
     Ok(ToolExecutionResult::success("git_status", stdout.to_string()))
 }
 
@@ -9121,8 +9147,8 @@ async fn execute_git_log(
         message: format!("执行 git log 失败: {}", e),
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     if !output.status.success() && !stderr.is_empty() {
         return Ok(ToolExecutionResult::failure(
@@ -9167,8 +9193,8 @@ async fn execute_git_show(
             message: format!("执行 git show 失败: {}", e),
         })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     if !output.status.success() {
         return Ok(ToolExecutionResult::failure(
@@ -9235,8 +9261,8 @@ async fn execute_git_branch(
             message: format!("执行 git branch 失败: {}", e),
         })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     if !output.status.success() {
         return Ok(ToolExecutionResult::failure(
@@ -9306,8 +9332,8 @@ async fn execute_git_add(
         message: format!("执行 git add 失败: {}", e),
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     if !output.status.success() {
         return Ok(ToolExecutionResult::failure(
@@ -9400,8 +9426,8 @@ async fn execute_git_commit(
             message: format!("执行 git commit 失败: {}", e),
         })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     if !output.status.success() {
         return Ok(ToolExecutionResult::failure(
@@ -9515,8 +9541,8 @@ async fn execute_git_blame(
         message: format!("执行 git blame 失败: {}", e),
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     if !output.status.success() {
         return Ok(ToolExecutionResult::failure(
@@ -9645,8 +9671,8 @@ async fn execute_git_push(
         })?,
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     if !output.status.success() {
         return Ok(ToolExecutionResult::failure(
@@ -9736,8 +9762,8 @@ async fn execute_create_pull_request(
         message: format!("执行 gh pr create 失败: {}", e),
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     if !output.status.success() {
         return Ok(ToolExecutionResult::failure(
@@ -9801,8 +9827,8 @@ async fn execute_git_stash(
         message: format!("执行 git stash 失败: {}", e),
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     if !output.status.success() {
         return Ok(ToolExecutionResult::failure(
@@ -9854,8 +9880,8 @@ async fn execute_git_checkout(
         message: format!("执行 git checkout 失败: {}", e),
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     if !output.status.success() {
         return Ok(ToolExecutionResult::failure(
@@ -9906,8 +9932,8 @@ async fn execute_git_merge(
         message: format!("执行 git merge 失败: {}", e),
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     if !output.status.success() {
         // 合并冲突时 git merge 返回非零退出码，stderr 包含冲突信息
@@ -9966,8 +9992,8 @@ async fn execute_git_rebase(
         message: format!("执行 git rebase 失败: {}", e),
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     if !output.status.success() {
         // rebase 冲突时返回非零退出码，输出包含冲突信息
@@ -10279,13 +10305,13 @@ async fn execute_docker_run(
 
     match outcome {
         DockerRunOutcome::Done(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = crate::decode_output(&output.stdout);
+            let stderr = crate::decode_output(&output.stderr);
             let exit_code = output.status.code().unwrap_or(-1);
 
             if exit_code == 0 {
                 let combined = if stderr.is_empty() {
-                    stdout.into_owned()
+                    stdout
                 } else {
                     format!("{}\n[stderr]\n{}", stdout, stderr)
                 };
@@ -10538,14 +10564,14 @@ async fn execute_grep_with_ripgrep(
     // 用 -1 表示异常终止，落入 else 分支按无匹配或错误处理
     let exit_code = output.status.code().unwrap_or(-1);
     if exit_code == 2 {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = crate::decode_output(&output.stderr);
         return Err(ToolError::ExecutionFailed {
             tool: "grep_search".to_string(),
             message: format!("ripgrep 执行错误: {}", stderr.trim()),
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = crate::decode_output(&output.stdout);
 
     let result = if stdout.is_empty() {
         format!("未找到匹配正则 '{}' 的内容", pattern)
@@ -11199,7 +11225,7 @@ async fn execute_list_processes(
             message: format!("获取进程列表失败: {}", e),
         })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = crate::decode_output(&output.stdout);
 
     // 如果有过滤条件，筛选匹配行
     let result = if let Some(filter) = filter {
@@ -11704,7 +11730,7 @@ async fn execute_clipboard_read(
             ));
         }
 
-        let content = String::from_utf8_lossy(&output.stdout).to_string();
+        let content = crate::decode_output(&output.stdout).to_string();
         Ok(ToolExecutionResult::success(
             "clipboard_read",
             truncate_output_smart(&content, 50000),
@@ -11752,7 +11778,7 @@ async fn execute_clipboard_write(
             })?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = crate::decode_output(&output.stderr);
             return Ok(ToolExecutionResult::failure(
                 "clipboard_write",
                 format!("写入剪贴板失败: {}", stderr.trim()),
@@ -12184,8 +12210,8 @@ pub(crate) async fn run_tool_command(
     match result {
         Ok(Ok(output)) => {
             let exit_code = output.status.code().unwrap_or(-1);
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let stdout = crate::decode_output(&output.stdout).to_string();
+            let stderr = crate::decode_output(&output.stderr).to_string();
             Ok((exit_code, stdout, stderr))
         }
         Ok(Err(e)) => Err(format!("等待命令失败: {}", e)),

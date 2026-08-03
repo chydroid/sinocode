@@ -4,6 +4,38 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.8] - 2026-08-03
+
+### 修复与增强：文件树彩色图标 + 输出乱码 + 写文件闪窗
+
+#### FEAT-001: 文件树图标按文件类型显示彩色图标
+- **现象**：`FileTree.tsx` 的 `getFileIcon` 仅支持少数几种灰/单色图标（rs/ts/js/json/toml/yaml/md/txt），其余文件统一显示灰色默认图标，难以快速区分文件类型。
+- **修复**：重写 `getFileIcon`，新增 20+ 种 react-icons/fi 图标（FiTerminal/FiDatabase/FiBox/FiLock/FiPackage/FiShield/FiImage/FiVideo/FiMusic/FiArchive/FiCpu/FiGitBranch 等），覆盖 60+ 扩展名与特殊文件名（Dockerfile/Makefile/LICENSE/README/package.json/Cargo.toml/.gitignore/.env 等），按语言/格式类别分配鲜明颜色（Rust 橙、TS 蓝、JS 黄、Python 绿、Go 青、Java 红、Vue 绿、Svelte 橙、SQL 粉、图片粉、视频紫、压缩包琥珀等），显著提升文件树可读性。
+- **文件**：`gui/src/components/FileTree.tsx`。
+
+#### FIX-002: 输出内容偶尔出现乱码（命令输出编码）
+- **现象**：Agent 执行 `run_command`/`git_diff`/`git_log` 等工具，或 GUI Git 面板显示 git 输出时，中文内容偶现 `` 乱码，或长输出在某行后突然截断。
+- **根因**：
+  1. 中文 Windows 控制台默认代码页为 GBK（cp936），`git`/`cargo`/`python` 等命令的中文输出常以 GBK 编码；而代码统一用 `String::from_utf8_lossy` 解码，无效字节被替换为 U+FFFD（``）。
+  2. 流式 `run_command` 使用 `tokio::BufReader::lines()`/`next_line()`，该方法假定 UTF-8；遇到 GBK 字节序列返回 `InvalidData` 错误，被当作"流结束"，导致后续输出全部丢失。
+  3. `cncoder-tools`/`cncoder-core` 未引入 `encoding_rs`，无法做多编码回退。
+- **修复**：
+  1. 新增共享解码函数 `cncoder_tools::decode_output`：优先 UTF-8，失败则依次尝试 GBK/Shift_JIS/Big5，最终回退 `from_utf8_lossy`。
+  2. `executor.rs` 所有命令输出（含自定义工具、`run_command` 非流式与流式、`git_diff`/`git_status`/`git_log`/`git_show`/`docker_run`/`search_content`/代码执行）改用 `decode_output`。
+  3. 流式 `run_command` 改用 `read_until(b'\n')` 读取原始字节 + `decode_output` 解码，彻底修复 GBK 输出截断问题。
+  4. `post_edit.rs`（lint/test/format 输出）改用 `decode_output`。
+  5. GUI `lib.rs` 全部 git/linter/formatter 命令输出改用既有的 `decode_terminal_output`（同样的多编码回退逻辑）。
+  6. 为 `cncoder-tools` 添加 `encoding_rs = "0.8"` 依赖。
+- **文件**：`crates/cncoder-tools/src/lib.rs`、`crates/cncoder-tools/src/executor.rs`、`crates/cncoder-core/src/post_edit.rs`、`crates/cncoder-tools/Cargo.toml`、`gui/src-tauri/src/lib.rs`。
+
+#### FIX-003: 写文件时闪现控制台窗口（Windows CREATE_NO_WINDOW）
+- **现象**：Windows 上写文件/操作文件时偶尔闪现黑色控制台窗口后消失。
+- **根因**：部分 `std::process::Command::new` 调用未设置 `CREATE_NO_WINDOW` (0x08000000) 标志，Windows 默认会为子进程创建控制台窗口。
+- **修复**：
+  1. `open_in_explorer`（GUI 右键"在资源管理器中打开"）的 `explorer` 调用补齐 `creation_flags(CREATE_NO_WINDOW)`。
+  2. `code_validation.rs` 中 14 处子进程调用（cargo/python/npx/node/go/javac/npm/mvn/ruff 的编译/测试/lint 检查）统一通过新增的 `command_no_window` 辅助函数附加 `CREATE_NO_WINDOW`，避免任何校验路径闪窗。
+- **文件**：`gui/src-tauri/src/lib.rs`、`crates/cncoder-core/src/code_validation.rs`。
+
 ## [1.0.7] - 2026-08-03
 
 ### 修复与增强：取消推理bug + 连接状态同步 + 内容折叠 + 推理深度设置

@@ -2692,8 +2692,8 @@ async fn lint_file(
             .output()
             .map_err(|e| format!("运行 linter 失败: {}", e))?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = decode_terminal_output(&output.stdout);
+        let stderr = decode_terminal_output(&output.stderr);
         let combined = format!("{}\n{}", stdout, stderr);
 
         let diagnostics = match ext.as_str() {
@@ -3160,7 +3160,7 @@ async fn format_file(
                 .wait_with_output()
                 .map_err(|e| format!("等待 formatter 失败: {}", e))?;
             if output.status.success() {
-                let formatted = String::from_utf8_lossy(&output.stdout).to_string();
+                let formatted = decode_terminal_output(&output.stdout).to_string();
                 if formatted != content {
                     return Ok(Some(formatted));
                 }
@@ -3172,7 +3172,7 @@ async fn format_file(
             .output()
             .map_err(|e| format!("运行 formatter 失败: {}", e))?;
         if output.status.success() {
-            let formatted = String::from_utf8_lossy(&output.stdout).to_string();
+            let formatted = decode_terminal_output(&output.stdout).to_string();
             if formatted != content {
                 return Ok(Some(formatted));
             }
@@ -3557,9 +3557,11 @@ async fn open_in_explorer(
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("explorer")
-            .arg(&validated)
-            .spawn()
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let mut cmd = std::process::Command::new("explorer");
+        cmd.arg(&validated).creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
             .map_err(|e| format!("打开资源管理器失败: {}", e))?;
         Ok(())
     }
@@ -4316,10 +4318,10 @@ async fn git_status(
     if !output.status.success() {
         return Err(format!(
             "git status 失败: {}",
-            String::from_utf8_lossy(&output.stderr)
+            decode_terminal_output(&output.stderr)
         ));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = decode_terminal_output(&output.stdout);
     let entries = text
         .lines()
         .filter(|l| !l.is_empty())
@@ -4346,7 +4348,7 @@ async fn git_diff(
         .output()
         .await
         .map_err(|e| format!("执行 git diff 失败: {}", e))?;
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(decode_terminal_output(&output.stdout).to_string())
 }
 
 /// 获取工作区所有变更的 diff（git diff --no-color，不含参数）
@@ -4361,7 +4363,7 @@ async fn git_diff_all(
         .output()
         .await
         .map_err(|e| format!("执行 git diff 失败: {}", e))?;
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(decode_terminal_output(&output.stdout).to_string())
 }
 
 /// 变更文件信息（用于 DiffViewer Git 模式文件列表）
@@ -4384,7 +4386,7 @@ async fn git_diff_files(
         .await
         .map_err(|e| format!("执行 git diff --name-status 失败: {}", e))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = decode_terminal_output(&output.stdout);
     let files: Vec<FileChangeInfo> = stdout
         .lines()
         .filter(|line| !line.is_empty())
@@ -4445,7 +4447,7 @@ async fn compare_files(
         .await
         .map_err(|e| format!("执行 git diff --no-index 失败: {}", e))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stdout = decode_terminal_output(&output.stdout).to_string();
     if stdout.is_empty() {
         Ok("（两个文件内容相同）".to_string())
     } else {
@@ -4514,10 +4516,10 @@ async fn git_branch(
     if !output.status.success() {
         return Err(format!(
             "git branch 失败: {}",
-            String::from_utf8_lossy(&output.stderr)
+            decode_terminal_output(&output.stderr)
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(decode_terminal_output(&output.stdout).trim().to_string())
 }
 
 /// 列出所有本地分支
@@ -4535,10 +4537,10 @@ async fn git_branch_list(
     if !output.status.success() {
         return Err(format!(
             "git branch 失败: {}",
-            String::from_utf8_lossy(&output.stderr)
+            decode_terminal_output(&output.stderr)
         ));
     }
-    let branches = String::from_utf8_lossy(&output.stdout)
+    let branches = decode_terminal_output(&output.stdout)
         .lines()
         .filter(|l| !l.is_empty())
         .map(|l| l.trim().to_string())
@@ -4561,11 +4563,11 @@ async fn git_push(
     if !output.status.success() {
         return Err(format!(
             "git push 失败: {}",
-            String::from_utf8_lossy(&output.stderr)
+            decode_terminal_output(&output.stderr)
         ));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout = decode_terminal_output(&output.stdout).to_string();
+    let stderr = decode_terminal_output(&output.stderr).to_string();
     Ok(if stdout.is_empty() { stderr } else { stdout })
 }
 
@@ -4584,11 +4586,11 @@ async fn git_pull(
     if !output.status.success() {
         return Err(format!(
             "git pull 失败: {}",
-            String::from_utf8_lossy(&output.stderr)
+            decode_terminal_output(&output.stderr)
         ));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout = decode_terminal_output(&output.stdout).to_string();
+    let stderr = decode_terminal_output(&output.stderr).to_string();
     Ok(if stdout.is_empty() { stderr } else { stdout })
 }
 
@@ -4609,7 +4611,7 @@ async fn git_checkout(
     if !output.status.success() {
         return Err(format!(
             "git checkout 失败: {}",
-            String::from_utf8_lossy(&output.stderr)
+            decode_terminal_output(&output.stderr)
         ));
     }
     Ok(())
@@ -4639,11 +4641,11 @@ async fn git_stash(
         return Err(format!(
             "git stash {} 失败: {}",
             action,
-            String::from_utf8_lossy(&output.stderr)
+            decode_terminal_output(&output.stderr)
         ));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout = decode_terminal_output(&output.stdout).to_string();
+    let stderr = decode_terminal_output(&output.stderr).to_string();
     Ok(if stdout.is_empty() {
         if stderr.is_empty() { "完成".to_string() } else { stderr }
     } else {
@@ -4678,10 +4680,10 @@ async fn git_log(
     if !output.status.success() {
         return Err(format!(
             "git log 失败: {}",
-            String::from_utf8_lossy(&output.stderr)
+            decode_terminal_output(&output.stderr)
         ));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = decode_terminal_output(&output.stdout);
     let entries = text
         .lines()
         .filter(|l| !l.is_empty())

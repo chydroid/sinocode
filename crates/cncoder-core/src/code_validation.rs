@@ -16,6 +16,18 @@ use tracing::{debug, info, warn};
 
 use crate::error::{CoreError, CoreResult};
 
+/// 创建子进程命令，Windows 下附加 CREATE_NO_WINDOW 避免闪现控制台窗口
+fn command_no_window(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 // =============================================================================
 // 类型定义
 // =============================================================================
@@ -401,7 +413,7 @@ impl CodeValidator {
         &self,
         _file_path: &Path,
     ) -> CoreResult<(Vec<CompileError>, Vec<CompileWarning>)> {
-        let output = Command::new("cargo")
+        let output = command_no_window("cargo")
             .args(["check", "--message-format=json"])
             .current_dir(&self.project_root)
             .output()
@@ -474,7 +486,7 @@ impl CodeValidator {
         &self,
         file_path: &Path,
     ) -> CoreResult<(Vec<CompileError>, Vec<CompileWarning>)> {
-        let output = Command::new("python")
+        let output = command_no_window("python")
             .args(["-m", "py_compile", &file_path.display().to_string()])
             .output();
 
@@ -539,7 +551,7 @@ impl CodeValidator {
         &self,
         file_path: &Path,
     ) -> CoreResult<(Vec<CompileError>, Vec<CompileWarning>)> {
-        let output = Command::new("npx")
+        let output = command_no_window("npx")
             .args([
                 "tsc",
                 "--noEmit",
@@ -573,7 +585,7 @@ impl CodeValidator {
         &self,
         file_path: &Path,
     ) -> CoreResult<(Vec<CompileError>, Vec<CompileWarning>)> {
-        let output = Command::new("node")
+        let output = command_no_window("node")
             .args(["--check", &file_path.display().to_string()])
             .output();
 
@@ -666,7 +678,7 @@ impl CodeValidator {
         &self,
         file_path: &Path,
     ) -> CoreResult<(Vec<CompileError>, Vec<CompileWarning>)> {
-        let output = Command::new("go")
+        let output = command_no_window("go")
             .args(["vet", &file_path.display().to_string()])
             .output();
 
@@ -718,7 +730,7 @@ impl CodeValidator {
         &self,
         file_path: &Path,
     ) -> CoreResult<(Vec<CompileError>, Vec<CompileWarning>)> {
-        let output = Command::new("javac")
+        let output = command_no_window("javac")
             .args(["-Xlint:all", &file_path.display().to_string()])
             .output();
 
@@ -796,7 +808,7 @@ impl CodeValidator {
     }
 
     fn rust_test_run(&self) -> CoreResult<TestRunResult> {
-        let output = Command::new("cargo")
+        let output = command_no_window("cargo")
             .args(["test", "--message-format=json"])
             .current_dir(&self.project_root)
             .output()
@@ -846,7 +858,7 @@ impl CodeValidator {
     }
 
     fn python_test_run(&self) -> CoreResult<TestRunResult> {
-        let output = Command::new("python")
+        let output = command_no_window("python")
             .args(["-m", "pytest", "--tb=short", "-q"])
             .current_dir(&self.project_root)
             .output();
@@ -921,7 +933,7 @@ impl CodeValidator {
 
     fn js_test_run(&self) -> CoreResult<TestRunResult> {
         // 尝试 npm test 或 jest
-        let output = Command::new("npm")
+        let output = command_no_window("npm")
             .args(["test", "--", "--json"])
             .current_dir(&self.project_root)
             .output();
@@ -968,7 +980,7 @@ impl CodeValidator {
     }
 
     fn go_test_run(&self) -> CoreResult<TestRunResult> {
-        let output = Command::new("go")
+        let output = command_no_window("go")
             .args(["test", "./...", "-json"])
             .current_dir(&self.project_root)
             .output();
@@ -1031,7 +1043,7 @@ impl CodeValidator {
 
     fn java_test_run(&self) -> CoreResult<TestRunResult> {
         // 尝试 mvn test 或 gradle test
-        let output = Command::new("mvn")
+        let output = command_no_window("mvn")
             .args(["test", "-q"])
             .current_dir(&self.project_root)
             .output();
@@ -1095,7 +1107,7 @@ impl CodeValidator {
     }
 
     fn rust_lint(&self) -> CoreResult<Vec<LintIssue>> {
-        let output = Command::new("cargo")
+        let output = command_no_window("cargo")
             .args(["clippy", "--message-format=json"])
             .current_dir(&self.project_root)
             .output()
@@ -1146,7 +1158,7 @@ impl CodeValidator {
 
     fn python_lint(&self) -> CoreResult<Vec<LintIssue>> {
         // 尝试 ruff 或 flake8
-        let output = Command::new("ruff")
+        let output = command_no_window("ruff")
             .args(["check", "--output-format=json", "."])
             .current_dir(&self.project_root)
             .output();
@@ -1193,7 +1205,7 @@ impl CodeValidator {
 
     fn js_lint(&self) -> CoreResult<Vec<LintIssue>> {
         // 尝试 eslint
-        let output = Command::new("npx")
+        let output = command_no_window("npx")
             .args(["eslint", "--format=json", "."])
             .current_dir(&self.project_root)
             .output();

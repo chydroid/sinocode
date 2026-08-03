@@ -24,28 +24,264 @@ import {
   FiClipboard,
   FiExternalLink,
   FiLink,
+  FiTerminal,
+  FiDatabase,
+  FiBox,
+  FiLock,
+  FiPackage,
+  FiShield,
+  FiImage,
+  FiVideo,
+  FiMusic,
+  FiArchive,
+  FiCpu,
+  FiGitBranch,
 } from "react-icons/fi";
 import type { FileEntry, AppConfig } from "../types";
 
-// 根据文件扩展名获取图标
+// 根据文件扩展名/文件名获取彩色图标
+// 按文件类型分配鲜明颜色，便于在文件树中快速识别
 function getFileIcon(filename: string) {
-  const ext = filename.split(".").pop()?.toLowerCase() || "";
+  const lower = filename.toLowerCase();
+  const ext = lower.split(".").pop() || "";
+
+  // 1) 特殊文件名（无扩展名或语义特殊的文件）
+  switch (lower) {
+    case "dockerfile":
+      return <FiBox className="w-4 h-4 text-blue-400 flex-shrink-0" />;
+    case "makefile":
+      return <FiSettings className="w-4 h-4 text-amber-400 flex-shrink-0" />;
+    case "license":
+    case "license.md":
+    case "license.txt":
+      return <FiShield className="w-4 h-4 text-yellow-400 flex-shrink-0" />;
+    case "readme":
+    case "readme.md":
+    case "readme.txt":
+      return <FiFileText className="w-4 h-4 text-sky-300 flex-shrink-0" />;
+    case "package.json":
+      return <FiPackage className="w-4 h-4 text-red-400 flex-shrink-0" />;
+    case "cargo.toml":
+      return <FiPackage className="w-4 h-4 text-orange-400 flex-shrink-0" />;
+    case "cargo.lock":
+      return <FiLock className="w-4 h-4 text-orange-300 flex-shrink-0" />;
+    case "package-lock.json":
+    case "yarn.lock":
+    case "pnpm-lock.yaml":
+      return <FiLock className="w-4 h-4 text-gray-500 flex-shrink-0" />;
+    case ".gitignore":
+    case ".gitattributes":
+      return <FiGitBranch className="w-4 h-4 text-orange-400 flex-shrink-0" />;
+    case ".env":
+    case ".env.local":
+    case ".env.production":
+    case ".env.development":
+      return <FiSettings className="w-4 h-4 text-lime-400 flex-shrink-0" />;
+  }
+
+  // 2) 按扩展名匹配
   switch (ext) {
+    // === 编程语言 ===
     case "rs":
-      return <FiSettings className="w-4 h-4 text-warning flex-shrink-0" />;
+      return <FiSettings className="w-4 h-4 text-orange-400 flex-shrink-0" />;
     case "ts":
     case "tsx":
+      return <FiCode className="w-4 h-4 text-blue-400 flex-shrink-0" />;
     case "js":
     case "jsx":
-      return <FiCode className="w-4 h-4 text-info flex-shrink-0" />;
+    case "mjs":
+    case "cjs":
+      return <FiCode className="w-4 h-4 text-yellow-400 flex-shrink-0" />;
+    case "py":
+    case "pyw":
+      return <FiCode className="w-4 h-4 text-green-400 flex-shrink-0" />;
+    case "go":
+      return <FiCode className="w-4 h-4 text-cyan-400 flex-shrink-0" />;
+    case "java":
+      return <FiCode className="w-4 h-4 text-red-400 flex-shrink-0" />;
+    case "kt":
+    case "kts":
+      return <FiCode className="w-4 h-4 text-purple-400 flex-shrink-0" />;
+    case "swift":
+      return <FiCode className="w-4 h-4 text-orange-500 flex-shrink-0" />;
+    case "c":
+    case "h":
+      return <FiCode className="w-4 h-4 text-blue-500 flex-shrink-0" />;
+    case "cpp":
+    case "cc":
+    case "cxx":
+    case "hpp":
+    case "hxx":
+      return <FiCode className="w-4 h-4 text-blue-400 flex-shrink-0" />;
+    case "cs":
+      return <FiCode className="w-4 h-4 text-purple-500 flex-shrink-0" />;
+    case "php":
+      return <FiCode className="w-4 h-4 text-indigo-400 flex-shrink-0" />;
+    case "rb":
+      return <FiCode className="w-4 h-4 text-red-500 flex-shrink-0" />;
+    case "scala":
+    case "sc":
+      return <FiCode className="w-4 h-4 text-red-400 flex-shrink-0" />;
+    case "lua":
+      return <FiCode className="w-4 h-4 text-blue-400 flex-shrink-0" />;
+    case "r":
+      return <FiCode className="w-4 h-4 text-blue-500 flex-shrink-0" />;
+    case "dart":
+      return <FiCode className="w-4 h-4 text-cyan-500 flex-shrink-0" />;
+    case "zig":
+      return <FiCode className="w-4 h-4 text-orange-400 flex-shrink-0" />;
+    case "ex":
+    case "exs":
+      return <FiCode className="w-4 h-4 text-purple-400 flex-shrink-0" />;
+    case "clj":
+    case "cljs":
+      return <FiCode className="w-4 h-4 text-emerald-400 flex-shrink-0" />;
+    case "hs":
+      return <FiCode className="w-4 h-4 text-purple-500 flex-shrink-0" />;
+
+    // === Shell / 脚本 ===
+    case "sh":
+    case "bash":
+    case "zsh":
+    case "fish":
+      return <FiTerminal className="w-4 h-4 text-green-500 flex-shrink-0" />;
+    case "ps1":
+    case "psm1":
+      return <FiTerminal className="w-4 h-4 text-blue-400 flex-shrink-0" />;
+    case "bat":
+    case "cmd":
+      return <FiTerminal className="w-4 h-4 text-amber-500 flex-shrink-0" />;
+    case "sql":
+      return <FiDatabase className="w-4 h-4 text-pink-400 flex-shrink-0" />;
+    case "pl":
+    case "pm":
+      return <FiCode className="w-4 h-4 text-indigo-500 flex-shrink-0" />;
+
+    // === 配置 / 数据格式 ===
     case "json":
-    case "toml":
+      return <FiHash className="w-4 h-4 text-amber-400 flex-shrink-0" />;
     case "yaml":
     case "yml":
-      return <FiHash className="w-4 h-4 text-warning flex-shrink-0" />;
+      return <FiHash className="w-4 h-4 text-purple-300 flex-shrink-0" />;
+    case "toml":
+      return <FiHash className="w-4 h-4 text-orange-300 flex-shrink-0" />;
+    case "xml":
+    case "plist":
+      return <FiHash className="w-4 h-4 text-green-300 flex-shrink-0" />;
+    case "ini":
+    case "cfg":
+    case "conf":
+    case "config":
+      return <FiSettings className="w-4 h-4 text-gray-400 flex-shrink-0" />;
+    case "csv":
+    case "tsv":
+      return <FiHash className="w-4 h-4 text-emerald-300 flex-shrink-0" />;
+    case "lock":
+      return <FiLock className="w-4 h-4 text-gray-500 flex-shrink-0" />;
+
+    // === 文档 ===
     case "md":
+    case "mdx":
+    case "markdown":
+      return <FiFileText className="w-4 h-4 text-sky-300 flex-shrink-0" />;
     case "txt":
+    case "log":
       return <FiFileText className="w-4 h-4 text-text-secondary flex-shrink-0" />;
+    case "pdf":
+      return <FiFileText className="w-4 h-4 text-red-500 flex-shrink-0" />;
+    case "rst":
+    case "adoc":
+      return <FiFileText className="w-4 h-4 text-sky-400 flex-shrink-0" />;
+    case "rtf":
+      return <FiFileText className="w-4 h-4 text-purple-300 flex-shrink-0" />;
+
+    // === 前端 / 标记 ===
+    case "html":
+    case "htm":
+      return <FiCode className="w-4 h-4 text-orange-400 flex-shrink-0" />;
+    case "css":
+      return <FiCode className="w-4 h-4 text-blue-400 flex-shrink-0" />;
+    case "scss":
+    case "sass":
+      return <FiCode className="w-4 h-4 text-pink-400 flex-shrink-0" />;
+    case "less":
+      return <FiCode className="w-4 h-4 text-blue-300 flex-shrink-0" />;
+    case "vue":
+      return <FiCode className="w-4 h-4 text-green-400 flex-shrink-0" />;
+    case "svelte":
+      return <FiCode className="w-4 h-4 text-orange-500 flex-shrink-0" />;
+    case "astro":
+      return <FiCode className="w-4 h-4 text-purple-500 flex-shrink-0" />;
+
+    // === 数据库 ===
+    case "sqlite":
+    case "sqlite3":
+    case "db":
+    case "mdb":
+      return <FiDatabase className="w-4 h-4 text-indigo-300 flex-shrink-0" />;
+
+    // === 图片 ===
+    case "png":
+    case "jpg":
+    case "jpeg":
+    case "gif":
+    case "svg":
+    case "webp":
+    case "ico":
+    case "bmp":
+    case "tiff":
+    case "tif":
+      return <FiImage className="w-4 h-4 text-pink-400 flex-shrink-0" />;
+
+    // === 视频 ===
+    case "mp4":
+    case "mkv":
+    case "mov":
+    case "avi":
+    case "webm":
+    case "flv":
+    case "wmv":
+      return <FiVideo className="w-4 h-4 text-purple-400 flex-shrink-0" />;
+
+    // === 音频 ===
+    case "mp3":
+    case "wav":
+    case "flac":
+    case "ogg":
+    case "aac":
+    case "m4a":
+      return <FiMusic className="w-4 h-4 text-purple-300 flex-shrink-0" />;
+
+    // === 压缩包 ===
+    case "zip":
+    case "tar":
+    case "gz":
+    case "tgz":
+    case "rar":
+    case "7z":
+    case "bz2":
+    case "xz":
+      return <FiArchive className="w-4 h-4 text-amber-500 flex-shrink-0" />;
+
+    // === 字体 ===
+    case "ttf":
+    case "otf":
+    case "woff":
+    case "woff2":
+      return <FiFileText className="w-4 h-4 text-gray-400 flex-shrink-0" />;
+
+    // === 二进制 / 可执行 ===
+    case "exe":
+    case "dll":
+    case "so":
+    case "dylib":
+    case "bin":
+    case "obj":
+    case "o":
+    case "a":
+    case "lib":
+      return <FiCpu className="w-4 h-4 text-gray-500 flex-shrink-0" />;
+
     default:
       return <FiFile className="w-4 h-4 text-text-tertiary flex-shrink-0" />;
   }

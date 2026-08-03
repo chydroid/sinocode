@@ -77,6 +77,9 @@ pdf-extract = "0.7"
 # 临时文件安全创建（防 symlink 攻击）
 tempfile = { workspace = true }
 
+# 编码检测/解码（命令输出在中文 Windows 上常为 GBK/cp936，需多编码回退避免乱码）
+encoding_rs = "0.8"
+
 # Windows 平台：Job Object 进程树隔离，确保超时可靠终止所有子进程
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [

@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-gui"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -878,6 +878,7 @@ dependencies = [
  "cncoder-models",
  "cncoder-sandbox",
  "dirs 5.0.1",
+ "encoding_rs",
  "flate2",
  "futures",
  "glob",
