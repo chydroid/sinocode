@@ -1333,8 +1333,12 @@ impl TaskCoordinator {
                 for id in &completed {
                     if let Some(result) = self.completed_results.get(*id) {
                         // 只取前 200 字符作为摘要
-                        let summary = if result.len() > 200 {
-                            format!("{}...", &result[..200])
+                        // 注意：原代码 `&result[..200]` 是字节切片，含中文/emoji 时
+                        // 第 200 字节可能落在多字节 UTF-8 字符中间导致 panic。
+                        // 改用 chars() 按字符切片，安全且符合"前 200 字符"语义。
+                        let summary = if result.chars().count() > 200 {
+                            let truncated: String = result.chars().take(200).collect();
+                            format!("{}...", truncated)
                         } else {
                             result.clone()
                         };

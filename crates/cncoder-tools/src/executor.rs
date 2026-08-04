@@ -6279,11 +6279,17 @@ fn detect_python_interpreter() -> Option<&'static str> {
     static PYTHON_INTERPRETER: OnceLock<Option<&'static str>> = OnceLock::new();
     *PYTHON_INTERPRETER.get_or_init(|| {
         for cmd in &["python3", "python"] {
-            if std::process::Command::new(cmd)
-                .arg("--version")
+            let mut command = std::process::Command::new(cmd);
+            command.arg("--version")
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
+                .stderr(std::process::Stdio::null());
+            // Windows 下隐藏控制台窗口，避免探测时闪窗
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+            if command.status()
                 .map(|s| s.success())
                 .unwrap_or(false)
             {
@@ -6302,11 +6308,17 @@ fn detect_node_interpreter() -> Option<&'static str> {
     static NODE_INTERPRETER: OnceLock<Option<&'static str>> = OnceLock::new();
     *NODE_INTERPRETER.get_or_init(|| {
         for cmd in &["node"] {
-            if std::process::Command::new(cmd)
-                .arg("--version")
+            let mut command = std::process::Command::new(cmd);
+            command.arg("--version")
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
+                .stderr(std::process::Stdio::null());
+            // Windows 下隐藏控制台窗口，避免探测时闪窗
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+            if command.status()
                 .map(|s| s.success())
                 .unwrap_or(false)
             {

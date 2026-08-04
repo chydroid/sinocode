@@ -277,7 +277,25 @@ impl SessionLog {
     ///
     /// 注意：压缩会重写整个文件，因此需要先 flush 并丢弃旧的写入器，
     /// 重写文件后再打开新的写入器，避免句柄指向被替换的旧 inode。
+    ///
+    /// BUG-4.1 修复：原实现存在两个问题：
+    /// 1. `replay()` 在未持有写入器锁的情况下调用，并发 `append()` 可能在
+    ///    `replay()` 与 `take()` 之间写入新条目，压缩后这些条目丢失（数据丢失）。
+    /// 2. `take()` 后若 `std::fs::write` 或 `rename` 失败，写入器留在 None 状态，
+    ///    后续所有 `append()` 永久失败（写入器永久不可用）。
+    ///
+    /// 修复：持有写入器锁贯穿整个压缩过程，且无论写入是否成功都尝试恢复写入器。
     pub fn compact_log(&self) -> Result<(), String> {
+        // 持有写入器锁整个压缩过程，防止：
+        // 1. 并发 append() 在 replay() 与 take() 之间写入新条目（数据丢失）
+        // 2. 压缩失败时写入器留在 None 状态（永久不可用）
+        let mut writer_guard = self.writer.lock().map_err(|e| format!("日志锁中毒: {}", e))?;
+
+        // 压缩前先 flush，确保 BufWriter 中的缓冲数据已落盘
+        if let Some(writer) = writer_guard.as_mut() {
+            writer.flush().map_err(|e| format!("压缩前 flush 失败: {}", e))?;
+        }
+
         let entries = self.replay()?;
         if entries.len() < 50 {
             return Ok(()); // 不需要压缩
@@ -313,40 +331,32 @@ impl SessionLog {
             })
             .collect();
 
-        // 锁定写入器并 take() 走，确保压缩前的数据已落盘且文件句柄被释放。
-        // 这一步是必须的：在 Windows 上，若文件仍被打开，rename 会失败。
-        {
-            let mut guard = self.writer.lock().map_err(|e| format!("日志锁中毒: {}", e))?;
-            if let Some(mut writer) = guard.take() {
-                writer.flush().map_err(|e| format!("压缩前 flush 失败: {}", e))?;
-                // writer 在此 drop，关闭文件句柄
-            }
-        }
+        // 释放文件句柄（Windows 上 rename 需要文件未被打开）
+        // take() 后 writer_guard 为 None，但锁仍持有，并发 append() 会阻塞等待而非失败
+        let _ = writer_guard.take();
 
         // 使用临时文件 + rename 实现原子写入
-        let temp_path = self.path.with_extension("compact_tmp");
-        std::fs::write(&temp_path, &content)
-            .map_err(|e| format!("写入压缩日志失败: {}", e))?;
-
         // std::fs::rename 在 Unix 上是原子操作且覆盖目标；
         // 在 Windows 上使用 MoveFileExW + MOVEFILE_REPLACE_EXISTING，也会覆盖目标。
-        // 不需要预先删除目标文件，否则删除成功但 rename 失败时会丢失数据。
-        std::fs::rename(&temp_path, &self.path)
+        let temp_path = self.path.with_extension("compact_tmp");
+        let write_result = std::fs::write(&temp_path, &content)
+            .and_then(|_| std::fs::rename(&temp_path, &self.path))
             .map_err(|e| {
                 let _ = std::fs::remove_file(&temp_path);
-                format!("重命名压缩日志失败: {}", e)
-            })?;
+                format!("压缩日志原子写入失败: {}", e)
+            });
 
-        // 重新打开文件，恢复持久写入器
-        {
-            let mut guard = self.writer.lock().map_err(|e| format!("日志锁中毒: {}", e))?;
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
-                .map_err(|e| format!("压缩后重新打开日志失败: {}", e))?;
-            *guard = Some(BufWriter::new(file));
-        }
+        // 无论写入是否成功，都尝试重新打开文件恢复写入器：
+        // - 写入成功：打开新的压缩后文件
+        // - 写入失败：原始文件仍完好，打开它即可恢复正常
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| format!("压缩后重新打开日志失败: {}", e))?;
+        *writer_guard = Some(BufWriter::new(file));
+
+        write_result?;
 
         Ok(())
     }

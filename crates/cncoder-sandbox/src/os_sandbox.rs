@@ -554,12 +554,17 @@ async fn execute_with_process_limits(
         .unwrap_or(std::time::Duration::from_secs(120));
 
     // 同步创建子进程并将其加入 Job Object。
-    let child = tokio::process::Command::new(command)
+    // BUG-2.1 修复：补齐 CREATE_NO_WINDOW，与 execute_directly 保持一致，
+    // 避免 OS 沙箱启用时（Windows 路径）执行命令闪现控制台窗口。
+    let mut sandbox_cmd = tokio::process::Command::new(command);
+    sandbox_cmd
         .args(args)
         .current_dir(working_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    sandbox_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let child = sandbox_cmd
         .spawn()
         .map_err(|e| OsSandboxError::ExecutionError(format!("执行失败: {}", e)))?;
 

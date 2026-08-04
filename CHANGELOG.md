@@ -4,6 +4,59 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.9] - 2026-08-04
+
+### 修复：6 轮全面 Bug 审查成果
+
+> 对全项目进行 6 轮串行 bug 审查（核心库/工具执行器/Tauri 命令边界、plugins/sandbox/models/cli、前端组件、codegraph/session 存储、server/并发竞态），共发现并修复 5 个真 bug，其余模块排查后确认为非 bug。
+
+#### FIX-1.1: `glob_match` 在 pattern=`*` 时 panic [Critical]
+- **现象**：用户配置 `ignore_patterns` 含 `*`（合理 glob 通配符）时，`background_indexer.rs` 的 `glob_match` 触发 panic。
+- **根因**：`if pattern.starts_with('*') && pattern.ends_with('*')` 分支中 `&pattern[1..pattern.len() - 1]`，当 pattern 为单字符 `*` 时 `pattern.len() - 1 = 0`，`&pattern[1..0]` 起始大于结束导致 panic。
+- **修复**：显式处理 `pattern == "*"` 返回 true；为 `starts_with('*') && ends_with('*')` 分支增加 `pattern.len() >= 2` 守卫。补充边界测试用例。
+- **文件**：`crates/cncoder-codegraph/src/background_indexer.rs`。
+
+#### FIX-1.2: `detect_python_interpreter` / `detect_node_interpreter` Windows 闪窗 [Medium]
+- **现象**：Windows 上首次调用 `run_python`/`run_javascript` 工具时，探测解释器过程会闪现控制台窗口。
+- **根因**：v1.0.8 修复了 `code_validation.rs` 14 处子进程的 `CREATE_NO_WINDOW`，但遗漏了 `executor.rs` 中 `detect_python_interpreter` 与 `detect_node_interpreter` 的 `std::process::Command::new(cmd).arg("--version").status()` 调用。
+- **修复**：为两处 `std::process::Command` 增加 `#[cfg(target_os = "windows")] command.creation_flags(0x08000000)`。
+- **文件**：`crates/cncoder-tools/src/executor.rs`。
+
+#### FIX-1.3: `overnight.rs` 字节切片导致中文 panic [High]
+- **现象**：夜间任务结果含中文/emoji 且长度 > 200 字节时，生成摘要触发 `byte index is not a char boundary` panic，导致夜间报告崩溃。
+- **根因**：注释写"只取前 200 字符作为摘要"，但实际用 `&result[..200]` 字节切片，第 200 字节可能落在多字节 UTF-8 字符中间。
+- **修复**：改用 `result.chars().take(200).collect()` 按字符切片，符合注释意图。
+- **文件**：`crates/cncoder-core/src/overnight.rs`。
+
+#### FIX-2.1: `os_sandbox.rs` Windows 路径未设 CREATE_NO_WINDOW [Medium]
+- **现象**：Windows + 启用 OS 沙箱执行任意命令时闪现控制台窗口。
+- **根因**：`execute_in_sandbox` 的 `#[cfg(target_os = "windows")]` 分支创建子进程时未设置 `CREATE_NO_WINDOW`，而同文件 `execute_directly` 已正确设置。
+- **修复**：将 `Command::new(command).args(...).spawn()` 链改为先创建 `mut sandbox_cmd`，调用 `sandbox_cmd.creation_flags(0x08000000)` 再 spawn。
+- **文件**：`crates/cncoder-sandbox/src/os_sandbox.rs`。
+
+#### FIX-4.1: `compact_log` 写入器永久损坏 + 并发数据丢失 [High]
+- **现象**：`session_log.rs` 的 `compact_log` 在 `std::fs::write` 或 `rename` 失败后，写入器永久留在 `None` 状态，后续所有 `append()` 调用返回 "日志写入器不可用"；多线程并发调用 `append()` 与 `compact_log()` 时，`replay()` 与 `take()` 之间的并发写入条目会被永久丢失。
+- **根因**：
+  1. `take()` 后若 `write`/`rename` 失败，函数直接返回 `Err`，写入器留在 `None`，未尝试恢复。
+  2. `replay()` 在未持有写入器锁的情况下调用，并发 `append()` 的新条目不在 `entries` 中，文件被 rename 后丢失。
+- **修复**：持有写入器锁贯穿整个 `compact_log` 过程（并发 `append()` 阻塞等待而非失败）；压缩前先 `flush` 落盘；无论 `write`+`rename` 是否成功都尝试重新打开文件恢复写入器；用 `and_then` 链式处理简化错误路径。
+- **文件**：`crates/cncoder-core/src/session_log.rs`。
+
+### 排查后确认非 bug（避免误改）
+
+6 轮审查中以下候选项经反复验证确认为非 bug，未做修改：
+- **UTF-8 字节切片**：`permission.rs`/`subagents.rs`/`skills.rs`/`hashline.rs`/`code_review.rs`/`render_core.rs`/`server/main.rs` 等 `&content[3..]`、`&header[7..]` 等切片均针对 ASCII 前缀且 `starts_with` 已保证长度。
+- **前端 `JSON.parse`**：ChatPanel/Editor/usePlugins/Settings 全部有 try-catch 保护。
+- **前端索引访问**：FileTree/GitPanel/ChatPanel/Editor/Layout/PluginManager/Dashboard 所有数组索引访问前均有 `length > 0` 守卫。
+- **codegraph/session 存储**：session_store/session_store_sqlite/session_metrics/session_effort/conversation_export 均使用 `unwrap_or_else(into_inner)` 中毒恢复 + `checked_sub` 防纪元 panic + 原子写入。
+- **server/并发竞态**：gateway/agent/agent_runtime/scheduler/edit_transaction/swarm/overnight/checkpoint/config_watcher/subagent/executor/batch/codegraph_tools/mcp 均无跨 await 持锁、无死锁、无未启用功能风险。
+- **Tauri 命令服务端**：`lib.rs` 所有 `tokio::spawn`/`tokio::task::spawn` 均在 async tauri command 上下文中（与 `tauri::async_runtime::spawn` 行为等价），取消流程顺序正确，MCP 状态检查不持锁调用 `list_tools`。
+
+### 测试
+- `cargo check` 全工作区编译通过。
+- `cargo test` 全部测试通过。
+- 5 个 bug 修复均补充对应测试用例。
+
 ## [1.0.8] - 2026-08-03
 
 ### 修复与增强：文件树彩色图标 + 输出乱码 + 写文件闪窗

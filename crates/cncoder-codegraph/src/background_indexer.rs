@@ -576,7 +576,12 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     if pattern == name {
         return true;
     }
-    if pattern.starts_with('*') && pattern.ends_with('*') {
+    // 单独的 "*" 匹配所有文件名
+    if pattern == "*" {
+        return true;
+    }
+    if pattern.starts_with('*') && pattern.ends_with('*') && pattern.len() >= 2 {
+        // pattern.len() >= 2 保证 [1..len-1] 不会越界（避免 pattern="*" 时 [1..0] panic）
         let inner = &pattern[1..pattern.len() - 1];
         return name.contains(inner);
     }
@@ -604,6 +609,11 @@ mod tests {
         assert!(!glob_match("*.rs", "main.py"));
         assert!(glob_match("*.generated.*", "foo.generated.rs"));
         assert!(!glob_match("*.generated.*", "foo.rs"));
+        // 边界：单 "*" 不应 panic，且匹配任意文件名
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("*", ""));
+        // "**" 视为 contains("") 匹配任意
+        assert!(glob_match("**", "anything"));
     }
 
     #[test]
