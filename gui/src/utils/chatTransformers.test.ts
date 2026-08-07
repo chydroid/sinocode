@@ -94,13 +94,13 @@ describe("displayItemsFromMessages", () => {
   it("单条 user 消息转换为 user item", () => {
     const items = displayItemsFromMessages([makeUserMsg("hello")]);
     expect(items).toHaveLength(1);
-    expect(items[0]).toEqual({ type: "user", content: "hello" });
+    expect(items[0]).toEqual({ type: "user", content: "hello", timestamp: "2026-07-02T10:00:00Z" });
   });
 
   it("单条 assistant 消息转换为 assistant item", () => {
     const items = displayItemsFromMessages([makeAssistantMsg("world")]);
     expect(items).toHaveLength(1);
-    expect(items[0]).toEqual({ type: "assistant", content: "world" });
+    expect(items[0]).toEqual({ type: "assistant", content: "world", timestamp: "2026-07-02T10:00:05Z" });
   });
 
   it("未知角色消息转换为 system item", () => {
@@ -138,7 +138,8 @@ describe("rebuildDisplayItemsFromEvents", () => {
       makeEvent({ type: "user", content: "hello" }),
     ]);
     expect(items).toHaveLength(1);
-    expect(items[0]).toEqual({ type: "user", content: "hello" });
+    expect(items[0]).toEqual(expect.objectContaining({ type: "user", content: "hello" }));
+    expect(typeof (items[0] as any).timestamp).toBe("string");
   });
 
   it("token 事件累积为 assistant item", () => {
@@ -147,7 +148,8 @@ describe("rebuildDisplayItemsFromEvents", () => {
       makeEvent({ type: "token", content: " world" }),
     ]);
     expect(items).toHaveLength(1);
-    expect(items[0]).toEqual({ type: "assistant", content: "Hello world" });
+    expect(items[0]).toEqual(expect.objectContaining({ type: "assistant", content: "Hello world" }));
+    expect(typeof (items[0] as any).timestamp).toBe("string");
   });
 
   it("tool_call_started 转换为 running tool_call item", () => {
@@ -215,8 +217,33 @@ describe("rebuildDisplayItemsFromEvents", () => {
       }),
     ]);
     expect(items).toHaveLength(2);
-    expect(items[0]).toEqual({ type: "assistant", content: "thinking..." });
+    expect(items[0]).toEqual(expect.objectContaining({ type: "assistant", content: "thinking..." }));
     expect(items[1].type).toBe("tool_call");
+  });
+
+  it("thinking 与 token 分离为 reasoning 与 content", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "thinking", content: "Analyzing..." }),
+      makeEvent({ type: "token", content: "Result" }),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toEqual(expect.objectContaining({
+      type: "assistant",
+      content: "Result",
+      reasoning: "Analyzing...",
+    }));
+  });
+
+  it("仅 thinking 无 token 时仍保留 assistant item（带 reasoning）", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "thinking", content: "Pure thought block" }),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toEqual(expect.objectContaining({
+      type: "assistant",
+      content: "",
+      reasoning: "Pure thought block",
+    }));
   });
 });
 
@@ -230,7 +257,7 @@ describe("appendEvents", () => {
       makeEvent({ type: "user", content: "hi" }),
     ]);
     expect(result.items).toHaveLength(1);
-    expect(result.items[0]).toEqual({ type: "user", content: "hi" });
+    expect(result.items[0]).toEqual(expect.objectContaining({ type: "user", content: "hi" }));
     expect(result.streaming).toBeNull();
   });
 
@@ -240,19 +267,44 @@ describe("appendEvents", () => {
       makeEvent({ type: "token", content: " world" }),
     ]);
     expect(result.items).toHaveLength(0);
-    expect(result.streaming).toEqual({ content: "Hello world" });
+    expect(result.streaming).toEqual({ content: "Hello world", reasoning: "" });
   });
 
-  it("done 事件 flush streaming 为 assistant item", () => {
+  it("thinking 事件累积到 streaming.reasoning 与 token 分离", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "thinking", content: "Let me think" }),
+      makeEvent({ type: "token", content: "Answer" }),
+    ]);
+    expect(result.items).toHaveLength(0);
+    expect(result.streaming).toEqual({ content: "Answer", reasoning: "Let me think" });
+  });
+
+  it("done 事件 flush streaming 为 assistant item（无 reasoning 字段）", () => {
     const result = appendEvents(
       [],
-      { content: "streaming content" },
+      { content: "streaming content", reasoning: "" },
       new Map(),
       [makeEvent({ type: "done" })]
     );
     expect(result.items).toHaveLength(1);
-    expect(result.items[0]).toEqual({ type: "assistant", content: "streaming content" });
+    expect(result.items[0]).toEqual(expect.objectContaining({ type: "assistant", content: "streaming content" }));
+    expect((result.items[0] as any).reasoning).toBeUndefined();
     expect(result.streaming).toBeNull();
+  });
+
+  it("done 事件 flush streaming 含 reasoning 时携带该字段", () => {
+    const result = appendEvents(
+      [],
+      { content: "final answer", reasoning: "thought process" },
+      new Map(),
+      [makeEvent({ type: "done" })]
+    );
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toEqual(expect.objectContaining({
+      type: "assistant",
+      content: "final answer",
+      reasoning: "thought process",
+    }));
   });
 
   it("tool_call_finished 通过 toolIdx 精确匹配更新状态", () => {
@@ -309,6 +361,6 @@ describe("appendEvents", () => {
     expect(original).toHaveLength(1); // 原数组不变
     expect(result.items).toHaveLength(2);
     expect(result.items[0]).toEqual({ type: "user", content: "original" });
-    expect(result.items[1]).toEqual({ type: "user", content: "new" });
+    expect(result.items[1]).toEqual(expect.objectContaining({ type: "user", content: "new" }));
   });
 });

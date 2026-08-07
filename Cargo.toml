@@ -133,7 +133,7 @@ opt-level = 3
 lto = "thin"          # 薄 LTO：减少二进制体积，编译时间可控
 codegen-units = 1     # 单一代码生成单元：最大化优化
 strip = true          # 去除调试符号
-panic = "abort"       # 发布模式使用 abort 减少二进制体积
+panic = "unwind"     # 使用 unwind：Tokio 可捕获命令中的 panic，避免单次 panic 导致整进程闪退
 
 [profile.dev]
 # 开发构建优化：自身代码 opt-level=0 保证快速增量编译

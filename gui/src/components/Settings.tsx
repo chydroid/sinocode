@@ -591,6 +591,9 @@ export default function Settings({ onClose }: SettingsProps) {
         delete pendingApiKeysRef.current[provider];
         if (mountedRef.current) {
           toast("success", `${provider} API 密钥已保存`, 2000);
+          // 通知其他组件（如 Layout 状态栏）刷新连接状态：
+          // 若修改的是当前默认提供商的密钥，health_check 需重新检测
+          window.dispatchEvent(new CustomEvent("config-changed"));
         }
       } catch (err) {
         if (mountedRef.current) {
@@ -779,6 +782,8 @@ export default function Settings({ onClose }: SettingsProps) {
         return { ...prev, api_keys: newKeys };
       });
       toast("success", `已删除 ${provider} 的 API Key`);
+      // 删除密钥可能影响连接状态，通知 Layout 重新检测
+      window.dispatchEvent(new CustomEvent("config-changed"));
     } catch (err) {
       toast("error", `删除 API Key 失败: ${err}`);
     }

@@ -36,6 +36,7 @@ import {
   FiArchive,
   FiCpu,
   FiGitBranch,
+  FiMessageSquare,
 } from "react-icons/fi";
 import type { FileEntry, AppConfig } from "../types";
 
@@ -773,6 +774,14 @@ export default function FileTree() {
     }
   };
 
+  // 添加到对话：通过全局事件通知 ChatPanel 在输入框插入 @file 引用
+  const handleAddToConversation = (path: string) => {
+    window.dispatchEvent(
+      new CustomEvent("add-file-to-conversation", { detail: path })
+    );
+    toast("success", `已添加到对话: ${path.split(/[/\\]/).pop() || path}`);
+  };
+
   // R16-DEEP-037: 在系统文件资源管理器中打开
   const handleOpenInExplorer = async (path: string) => {
     try {
@@ -859,6 +868,7 @@ export default function FileTree() {
       });
     } else {
       // 文件菜单
+      // 组1：编辑操作
       items.push({
         label: "重命名",
         icon: <FiEdit3 className="w-3 h-3" />,
@@ -879,6 +889,14 @@ export default function FileTree() {
         icon: <FiLink className="w-3 h-3" />,
         onClick: () => handleCopyPath(entry.path),
       });
+      // 组2：对话操作
+      items.push({ label: "", icon: <></>, onClick: () => {}, separator: true });
+      items.push({
+        label: "添加到对话",
+        icon: <FiMessageSquare className="w-3 h-3" />,
+        onClick: () => handleAddToConversation(entry.path),
+      });
+      // 组3：危险操作
       items.push({ label: "", icon: <></>, onClick: () => {}, separator: true });
       items.push({
         label: "删除",

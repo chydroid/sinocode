@@ -15,8 +15,8 @@ export type ToolCallDisplayItem = {
 };
 
 export type ChatDisplayItem =
-  | { type: "user"; content: string }
-  | { type: "assistant"; content: string }
+  | { type: "user"; content: string; timestamp?: string }
+  | { type: "assistant"; content: string; reasoning?: string; timestamp?: string }
   | ToolCallDisplayItem
   | {
       type: "approval";
@@ -45,8 +45,8 @@ export function displayItemsFromMessages(
   return messages
     .filter((m) => m.content.trim().length > 0)
     .map((m) => {
-      if (m.role === "user") return { type: "user", content: m.content };
-      if (m.role === "assistant") return { type: "assistant", content: m.content };
+      if (m.role === "user") return { type: "user", content: m.content, timestamp: m.timestamp };
+      if (m.role === "assistant") return { type: "assistant", content: m.content, timestamp: m.timestamp };
       return { type: "system", content: m.content };
     });
 }
@@ -55,30 +55,44 @@ export function rebuildDisplayItemsFromEvents(
   events: AgentStreamEvent[]
 ): ChatDisplayItem[] {
   const items: ChatDisplayItem[] = [];
-  let currentAssistantMessage: { type: "assistant"; content: string } | null =
-    null;
+  // 用数组累积 token/thinking 文本，避免 += 在长会话上的 O(n²) 字符串复制。
+  // flush 时一次性 join 为最终字符串。
+  let currentBuilder: StreamingBuilder | null = null;
+
+  const flushAssistant = () => {
+    if (!currentBuilder) return;
+    const content = currentBuilder.contentParts.join("");
+    const reasoning = currentBuilder.reasoningParts.join("");
+    currentBuilder = null;
+    const hasContent = content.trim().length >= 2;
+    const hasReasoning = reasoning.trim().length >= 2;
+    if (hasContent || hasReasoning) {
+      items.push(
+        flushStreamingToItem({ content, reasoning }, new Date().toISOString())
+      );
+    }
+  };
 
   for (const event of events) {
     switch (event.type) {
       case "user":
-        if (currentAssistantMessage) {
-          items.push(currentAssistantMessage);
-          currentAssistantMessage = null;
-        }
-        items.push({ type: "user", content: event.content || "" });
+        flushAssistant();
+        items.push({ type: "user", content: event.content || "", timestamp: new Date().toISOString() });
         break;
       case "token":
-      case "thinking":
-        if (!currentAssistantMessage) {
-          currentAssistantMessage = { type: "assistant", content: "" };
+        if (!currentBuilder) {
+          currentBuilder = { contentParts: [], reasoningParts: [] };
         }
-        currentAssistantMessage.content += event.content || "";
+        currentBuilder.contentParts.push(event.content || "");
+        break;
+      case "thinking":
+        if (!currentBuilder) {
+          currentBuilder = { contentParts: [], reasoningParts: [] };
+        }
+        currentBuilder.reasoningParts.push(event.content || "");
         break;
       case "tool_call_started": {
-        if (currentAssistantMessage) {
-          items.push(currentAssistantMessage);
-          currentAssistantMessage = null;
-        }
+        flushAssistant();
         const toolName = event.tool_name || "";
         const hasRunningSameTool = items.some(
           (it) => it.type === "tool_call" && it.tool_name === toolName && it.status === "running"
@@ -95,10 +109,7 @@ export function rebuildDisplayItemsFromEvents(
         break;
       }
       case "tool_call_finished": {
-        if (currentAssistantMessage) {
-          items.push(currentAssistantMessage);
-          currentAssistantMessage = null;
-        }
+        flushAssistant();
         const callId = event.call_id || "";
         const lastToolCallIdx = [...items.keys()]
           .reverse()
@@ -121,34 +132,22 @@ export function rebuildDisplayItemsFromEvents(
         break;
       }
       case "approval_required":
-        if (currentAssistantMessage) {
-          items.push(currentAssistantMessage);
-          currentAssistantMessage = null;
-        }
+        flushAssistant();
         items.push({ type: "approval", tools: event.tools || [] });
         break;
       case "permission_required":
-        if (currentAssistantMessage) {
-          items.push(currentAssistantMessage);
-          currentAssistantMessage = null;
-        }
+        flushAssistant();
         items.push({
           type: "permission",
           tools: (event.tools as unknown as Array<{ tool_name: string; reason: string; args: string }>) || [],
         });
         break;
       case "error":
-        if (currentAssistantMessage) {
-          items.push(currentAssistantMessage);
-          currentAssistantMessage = null;
-        }
+        flushAssistant();
         items.push({ type: "error", content: event.content || "未知错误" });
         break;
       case "warning":
-        if (currentAssistantMessage) {
-          items.push(currentAssistantMessage);
-          currentAssistantMessage = null;
-        }
+        flushAssistant();
         items.push({ type: "warning", content: event.content || "" });
         break;
       case "system":
@@ -165,10 +164,7 @@ export function rebuildDisplayItemsFromEvents(
       case "simplify_started":
       case "simplify_completed":
       case "session_stats":
-        if (currentAssistantMessage) {
-          items.push(currentAssistantMessage);
-          currentAssistantMessage = null;
-        }
+        flushAssistant();
         items.push({ type: "system", content: event.content || event.line || "" });
         break;
       case "inference_start":
@@ -179,35 +175,74 @@ export function rebuildDisplayItemsFromEvents(
     }
   }
 
-  if (currentAssistantMessage) {
-    items.push(currentAssistantMessage);
-  }
+  flushAssistant();
 
   return items.filter((item) => {
-    if (item.type === "user" || item.type === "assistant" || item.type === "system" || item.type === "error" || item.type === "warning") {
+    if (item.type === "user" || item.type === "system" || item.type === "error" || item.type === "warning") {
       return item.content.trim().length >= 2;
+    }
+    if (item.type === "assistant") {
+      // 内容或思考过程任一非空即保留（思考可能先于正文到达）
+      return item.content.trim().length >= 2 || (item.reasoning?.trim().length ?? 0) >= 2;
     }
     return true;
   });
 }
 
+/// 流式助手消息的中间状态：content 为正文，reasoning 为思考过程
+export type StreamingAssistant = { content: string; reasoning: string };
+
+/// 流式累积的内部构造器：用数组收集 token/thinking 片段，
+/// 避免对逐渐增长的字符串反复 += 触发 O(n²) 复制。flush 时一次性 join。
+type StreamingBuilder = { contentParts: string[]; reasoningParts: string[] };
+
+/// 将构造器归一化为 StreamingAssistant（join 数组为字符串）
+function builderToStreaming(b: StreamingBuilder): StreamingAssistant {
+  return { content: b.contentParts.join(""), reasoning: b.reasoningParts.join("") };
+}
+
+/// 将 StreamingAssistant 转回构造器（用于 appendEvents 接续上一次的累积）
+function streamingToBuilder(s: StreamingAssistant): StreamingBuilder {
+  return {
+    contentParts: s.content.length > 0 ? [s.content] : [],
+    reasoningParts: s.reasoning.length > 0 ? [s.reasoning] : [],
+  };
+}
+
+/// 将流式中间态归一化为 ChatDisplayItem（reasoning 为空时不携带该字段）
+/// timestamp 为该条助手消息的完成时间（由调用方传入，通常为 flush 时刻）
+function flushStreamingToItem(
+  streaming: StreamingAssistant,
+  timestamp: string
+): Extract<ChatDisplayItem, { type: "assistant" }> {
+  const { content, reasoning } = streaming;
+  return reasoning.trim().length > 0
+    ? { type: "assistant", content, reasoning, timestamp }
+    : { type: "assistant", content, timestamp };
+}
+
 /// 增量追加事件到 displayItems（避免全量 rebuild 的 O(n²)）
 export function appendEvents(
   items: ChatDisplayItem[],
-  streaming: { content: string } | null,
+  streaming: StreamingAssistant | null,
   toolIdx: Map<string, number>,
   newEvents: AgentStreamEvent[]
-): { items: ChatDisplayItem[]; streaming: { content: string } | null } {
+): { items: ChatDisplayItem[]; streaming: StreamingAssistant | null } {
   const newItems = items.slice();
-  let currentStreaming = streaming ? { content: streaming.content } : null;
+  // 内部用 builder（数组）累积，避免长会话流式时 += 的 O(n²) 复制。
+  let currentBuilder: StreamingBuilder | null = streaming
+    ? streamingToBuilder(streaming)
+    : null;
 
   const flushStreaming = () => {
-    if (currentStreaming && currentStreaming.content.trim().length >= 2) {
-      newItems.push({ type: "assistant", content: currentStreaming.content });
-      currentStreaming = null;
-    } else if (currentStreaming) {
-      currentStreaming = null;
+    if (!currentBuilder) return;
+    const s = builderToStreaming(currentBuilder);
+    const hasContent = s.content.trim().length >= 2;
+    const hasReasoning = s.reasoning.trim().length >= 2;
+    if (hasContent || hasReasoning) {
+      newItems.push(flushStreamingToItem(s, new Date().toISOString()));
     }
+    currentBuilder = null;
   };
 
   for (const event of newEvents) {
@@ -215,13 +250,16 @@ export function appendEvents(
       case "user":
         flushStreaming();
         if ((event.content || "").trim().length >= 2) {
-          newItems.push({ type: "user", content: event.content || "" });
+          newItems.push({ type: "user", content: event.content || "", timestamp: new Date().toISOString() });
         }
         break;
       case "token":
+        if (!currentBuilder) currentBuilder = { contentParts: [], reasoningParts: [] };
+        currentBuilder.contentParts.push(event.content || "");
+        break;
       case "thinking":
-        if (!currentStreaming) currentStreaming = { content: "" };
-        currentStreaming.content += event.content || "";
+        if (!currentBuilder) currentBuilder = { contentParts: [], reasoningParts: [] };
+        currentBuilder.reasoningParts.push(event.content || "");
         break;
       case "tool_call_started": {
         flushStreaming();
@@ -319,5 +357,5 @@ export function appendEvents(
     }
   }
 
-  return { items: newItems, streaming: currentStreaming };
+  return { items: newItems, streaming: currentBuilder ? builderToStreaming(currentBuilder) : null };
 }

@@ -25,6 +25,8 @@ import {
   FiAlertCircle,
   FiExternalLink,
   FiFile,
+  FiMic,
+  FiZap,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -39,7 +41,12 @@ import {
   displayItemsFromMessages,
   rebuildDisplayItemsFromEvents,
   appendEvents,
+  type StreamingAssistant,
 } from "../utils/chatTransformers";
+import {
+  generateMockReasoningEvents,
+  MOCK_INJECTION_INTERVAL_MS,
+} from "../utils/mockStreamingReasoning";
 import { detectAtReference, getTypeCandidates } from "../utils/refAutocomplete";
 import { useI18n } from "../i18n";
 import { useTheme } from "../hooks/useTheme";
@@ -159,7 +166,10 @@ const SkillInstallButton = memo(({ gitUrl }: { gitUrl: string }) => {
   // 清理确认超时定时器
   useEffect(() => {
     return () => {
-      if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+      if (confirmTimerRef.current) {
+        clearTimeout(confirmTimerRef.current);
+        confirmTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -250,7 +260,7 @@ interface ChatSession {
   id: string;
   title: string;
   displayItems: ChatDisplayItem[];
-  streamingAssistant: { content: string } | null;
+  streamingAssistant: StreamingAssistant | null;
   isLoading: boolean;
 }
 
@@ -262,13 +272,14 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
     [&_p]:my-2.5 [&_p]:leading-[1.7]
     [&_ul]:my-2.5 [&_ol]:my-2.5
     [&_li]:my-1 [&_li]:leading-[1.6]
-    [&_h1]:mt-4 [&_h1]:mb-2 [&_h1]:font-normal
-    [&_h2]:mt-3.5 [&_h2]:mb-2 [&_h2]:font-normal
-    [&_h3]:mt-3 [&_h3]:mb-1.5 [&_h3]:font-normal
-    [&_pre]:my-3
+    [&_h1]:mt-4 [&_h1]:mb-2 [&_h1]:font-normal [&_h1]:text-base
+    [&_h2]:mt-3.5 [&_h2]:mb-2 [&_h2]:font-normal [&_h2]:text-sm
+    [&_h3]:mt-3 [&_h3]:mb-1.5 [&_h3]:font-medium [&_h3]:text-sm
+    [&_pre]:my-3 [&_pre]:rounded-lg
     [&_code]:font-light
-    [&_blockquote]:my-3 [&_blockquote]:leading-[1.7]
-    [&_hr]:my-4
+    [&_blockquote]:my-3 [&_blockquote]:leading-[1.7] [&_blockquote]:border-l-2 [&_blockquote]:border-accent/40 [&_blockquote]:pl-3 [&_blockquote]:text-text-secondary
+    [&_a]:text-accent [&_a]:no-underline hover:[&_a]:underline
+    [&_hr]:my-4 [&_hr]:border-border
   ">
     <ReactMarkdown
       components={{
@@ -324,6 +335,107 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
   );
 });
 
+/// 思考过程段落折叠预览长度（字符数）
+const REASONING_PREVIEW_LEN = 50;
+
+/// 单个思考段落：完成态显示前 50 字 + 折叠箭头，流式态全展开 + 光标
+const ReasoningBlock = memo(function ReasoningBlock({
+  block,
+  streaming,
+}: {
+  block: string;
+  streaming: boolean;
+}) {
+  const [expanded, setExpanded] = useState(streaming);
+
+  // 仅在 streaming 状态切换时调整：流式→展开；完成且超长→折叠
+  useEffect(() => {
+    if (streaming) {
+      setExpanded(true);
+    } else if (block.length > REASONING_PREVIEW_LEN) {
+      setExpanded(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [streaming]);
+
+  const isLong = block.length > REASONING_PREVIEW_LEN;
+  const showToggle = !streaming && isLong;
+  const preview = isLong ? block.slice(0, REASONING_PREVIEW_LEN) + "…" : block;
+
+  return (
+    <div className="reasoning-block border-l-2 border-accent/40 pl-2.5 py-1 text-xs text-text-secondary bg-surface-active/40 rounded-r-md">
+      <div className="flex items-start gap-1">
+        {showToggle ? (
+          <button
+            type="button"
+            className="mt-0.5 text-text-tertiary hover:text-accent transition-colors shrink-0"
+            onClick={() => setExpanded((v) => !v)}
+            aria-label={expanded ? "收起此段思考" : "展开此段思考"}
+          >
+            {expanded ? (
+              <FiChevronDown className="w-3 h-3" />
+            ) : (
+              <FiChevronRight className="w-3 h-3" />
+            )}
+          </button>
+        ) : (
+          <span className="w-3 h-3 shrink-0 mt-0.5" />
+        )}
+        <div className="flex-1 min-w-0 whitespace-pre-wrap break-words leading-[1.6]">
+          {expanded || !isLong ? (
+            streaming ? (
+              <>
+                {block}
+                <span className="streaming-cursor" />
+              </>
+            ) : (
+              block
+            )
+          ) : (
+            preview
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+/// 思考过程渲染：按 \n\n 分段，每段独立折叠，流式态最后一段展开+光标
+const ReasoningBlocks = memo(function ReasoningBlocks({
+  reasoning,
+  isStreaming,
+}: {
+  reasoning: string;
+  isStreaming: boolean;
+}) {
+  const blocks = useMemo(() => {
+    return reasoning
+      .split(/\n\n+/)
+      .map((b) => b.trim())
+      .filter((b) => b.length > 0);
+  }, [reasoning]);
+
+  if (blocks.length === 0) return null;
+
+  const lastIdx = blocks.length - 1;
+
+  return (
+    <div className="mb-2 space-y-1.5">
+      <div className="flex items-center gap-1 text-[11px] font-medium text-text-tertiary select-none uppercase tracking-wide">
+        <FiChevronRight className="w-3 h-3" />
+        <span>思考过程</span>
+      </div>
+      {blocks.map((block, idx) => (
+        <ReasoningBlock
+          key={idx}
+          block={block}
+          streaming={isStreaming && idx === lastIdx}
+        />
+      ))}
+    </div>
+  );
+});
+
 interface MessageItemProps {
   item: ChatDisplayItem;
   index: number;
@@ -365,9 +477,10 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
         {isLong && !collapsed && (
           <button
             type="button"
-            className="mt-1 text-xs text-accent hover:underline"
+            className="mt-1.5 text-xs text-accent hover:underline flex items-center gap-0.5"
             onClick={() => setCollapsed(true)}
           >
+            <FiChevronDown className="w-3 h-3" />
             收起
           </button>
         )}
@@ -384,46 +497,73 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
 
   return (
     <div>
-      <div className="opacity-90">
+      <div className="opacity-95">
         <MarkdownContent content={headContent} />
-      </div>
-      <div className="my-1 text-center text-xs text-text-tertiary">
-        ⋯ 已折叠 {hiddenCount} 行 ⋯
-      </div>
-      <div className="opacity-90">
-        <MarkdownContent content={tailContent} />
       </div>
       <button
         type="button"
-        className="mt-1 text-xs text-accent hover:underline"
+        className="my-1.5 w-full flex items-center justify-center gap-1 text-xs text-text-tertiary hover:text-accent transition-colors py-1"
         onClick={() => setCollapsed(false)}
       >
-        展开全部
+        <span className="h-px flex-1 bg-border/60" />
+        <FiChevronRight className="w-3 h-3" />
+        <span>已折叠 {hiddenCount} 行</span>
+        <FiChevronRight className="w-3 h-3" />
+        <span className="h-px flex-1 bg-border/60" />
       </button>
+      <div className="opacity-95">
+        <MarkdownContent content={tailContent} />
+      </div>
     </div>
   );
 });
+
+/// 格式化消息时间戳为 HH:MM（本地时间），无效或缺失返回 null
+function formatMessageTime(ts?: string): string | null {
+  if (!ts) return null;
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return null;
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
 
 const MessageItem = memo(
   ({ item, index, isStreaming, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none" }: MessageItemProps) => {
     const { t } = useI18n();
     switch (item.type) {
-      case "user":
+      case "user": {
+        const userTime = formatMessageTime(item.timestamp);
         return (
-          <div className="flex flex-col items-end">
-            <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-accent text-white">
-              <p className="whitespace-pre-wrap">{item.content}</p>
+          <div className="flex flex-col items-end fade-in">
+            <div className="max-w-[90%] text-sm">
+              <p className="whitespace-pre-wrap leading-[1.6]">{item.content}</p>
             </div>
+            {userTime && (
+              <span className="mt-0.5 text-[10px] text-text-tertiary select-none">{userTime}</span>
+            )}
           </div>
         );
-      case "assistant":
+      }
+      case "assistant": {
+        const assistantTime = formatMessageTime(item.timestamp);
         return (
           <div className="flex flex-col items-start fade-in">
-            <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-surface-hover text-text">
+            <div className="max-w-[90%] text-sm">
+              {item.reasoning && (
+                <ReasoningBlocks
+                  reasoning={item.reasoning}
+                  isStreaming={!!isStreaming}
+                />
+              )}
               <CollapsibleAssistantContent content={item.content} isStreaming={!!isStreaming} />
             </div>
+            {assistantTime && !isStreaming && (
+              <span className="mt-0.5 text-[10px] text-text-tertiary select-none">{assistantTime}</span>
+            )}
           </div>
         );
+      }
       case "tool_call": {
         const toggleId = item.call_id || String(index);
         const isFileEditing = FILE_EDITING_TOOLS.has(item.tool_name);
@@ -737,6 +877,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const runningSessionIdRef = useRef<string | null>(null);
   const processedEventCountRef = useRef(0);
   const toolCallIndexRef = useRef<Map<string, number>>(new Map());
+  // DEV-only: mock 流式推理注入定时器（用于本地测试思考过程折叠/展开流畅性）
+  const mockInjectionTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const slashCommandsRef = useRef<{ name: string; desc: string; category: string }[] | null>(null);
   const isMountedRef = useRef(true);
   const virtuosoRef = useRef<React.ComponentRef<typeof Virtuoso> | null>(null);
@@ -748,6 +890,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // R15-F1: 消息队列状态（推理期间发送的消息入队等待）
   const [pendingQueueCount, setPendingQueueCount] = useState(0);
   const pendingQueueCountRef = useRef(0);
+
+  // 语音输入状态（Web Speech API）
+  const [isListening, setIsListening] = useState(false);
+  const speechRecognitionRef = useRef<any>(null);
+
+  // 提示词优化状态
+  const [isOptimizing, setIsOptimizing] = useState(false);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0] || {
     id: "empty",
@@ -882,18 +1031,165 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
   }, [activeSessionId]);
 
+  // 语音输入切换（Web Speech API，中文识别）
+  const handleToggleVoiceInput = useCallback(() => {
+    console.log("[VoiceInput] 按钮点击, isListening=", isListening);
+    const SpeechRecognitionCtor =
+      (window as any).SpeechRecognition ||
+      (window as any).webkitSpeechRecognition;
+
+    if (!SpeechRecognitionCtor) {
+      console.warn("[VoiceInput] 当前浏览器不支持 SpeechRecognition API");
+      toast("error", "当前浏览器不支持语音识别，请使用 Chrome/Edge");
+      return;
+    }
+
+    // 已在录音 → 停止
+    if (speechRecognitionRef.current && isListening) {
+      console.log("[VoiceInput] 停止录音");
+      speechRecognitionRef.current.stop();
+      return;
+    }
+
+    const recognition = new SpeechRecognitionCtor();
+    recognition.lang = "zh-CN";
+    recognition.continuous = true;
+    recognition.interimResults = false;
+    console.log("[VoiceInput] 创建 recognition, lang=zh-CN continuous=true interimResults=false");
+
+    recognition.onresult = (event: any) => {
+      let transcript = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        if (event.results[i].isFinal) {
+          transcript += event.results[i][0].transcript;
+        }
+      }
+      console.log("[VoiceInput] onresult, finalResults=", event.results.length - event.resultIndex, "transcriptLen=", transcript.length, "transcript=", JSON.stringify(transcript));
+      if (transcript) {
+        setInput((prev) => {
+          const sep = prev.length > 0 && !/\s$/.test(prev) ? " " : "";
+          const next = prev + sep + transcript;
+          console.log("[VoiceInput] 追加到输入框, prevLen=", prev.length, "nextLen=", next.length);
+          return next;
+        });
+      } else {
+        console.log("[VoiceInput] onresult 无 final transcript，跳过追加");
+      }
+    };
+
+    recognition.onerror = (event: any) => {
+      console.error("[VoiceInput] onerror, error=", event.error, "message=", event.message ?? "");
+      setIsListening(false);
+      if (event.error === "not-allowed") {
+        toast("error", "请允许浏览器使用麦克风权限");
+      } else if (event.error !== "aborted" && event.error !== "no-speech") {
+        toast("error", `语音识别错误: ${event.error}`);
+      }
+    };
+
+    recognition.onend = () => {
+      console.log("[VoiceInput] onend, 录音会话结束");
+      setIsListening(false);
+      speechRecognitionRef.current = null;
+    };
+
+    try {
+      console.log("[VoiceInput] 调用 recognition.start()");
+      recognition.start();
+      speechRecognitionRef.current = recognition;
+      setIsListening(true);
+      console.log("[VoiceInput] 录音已启动, isListening=true");
+    } catch (e) {
+      console.error("[VoiceInput] recognition.start() 抛出异常:", e);
+      toast("error", `启动语音识别失败: ${e}`);
+    }
+  }, [isListening]);
+
+  // 组件卸载时停止语音识别
+  useEffect(() => {
+    return () => {
+      if (speechRecognitionRef.current) {
+        try {
+          speechRecognitionRef.current.stop();
+        } catch {
+          // 忽略停止错误
+        }
+        speechRecognitionRef.current = null;
+      }
+    };
+  }, []);
+
+  // 提示词优化：调用后端 optimize_prompt，用 LLM 重写当前输入
+  const handleOptimizePrompt = useCallback(async () => {
+    const trimmed = input.trim();
+    console.log("[OptimizePrompt] 按钮点击, inputLen=", input.length, "trimmedLen=", trimmed.length, "isRunning=", agent.isRunning, "isOptimizing=", isOptimizing);
+    if (!trimmed) {
+      console.log("[OptimizePrompt] 输入为空，跳过");
+      toast("warning", "请先输入需要优化的提示词");
+      return;
+    }
+    if (agent.isRunning || isOptimizing) {
+      console.log("[OptimizePrompt] 忙碌中（推理或优化进行中），跳过");
+      return;
+    }
+
+    setIsOptimizing(true);
+    const t0 = performance.now();
+    console.log("[OptimizePrompt] 调用 invoke('optimize_prompt'), input=", JSON.stringify(trimmed));
+    try {
+      const optimized = await invoke<string>("optimize_prompt", { input: trimmed });
+      const elapsed = Math.round(performance.now() - t0);
+      if (!isMountedRef.current) {
+        console.log("[OptimizePrompt] 组件已卸载，丢弃结果, elapsedMs=", elapsed);
+        return;
+      }
+      console.log("[OptimizePrompt] 收到结果, elapsedMs=", elapsed, "resultLen=", optimized.length, "result=", JSON.stringify(optimized));
+      if (optimized.trim()) {
+        setInput(optimized);
+        console.log("[OptimizePrompt] 已用优化结果替换输入框内容");
+        toast("success", "提示词已优化");
+      } else {
+        console.warn("[OptimizePrompt] 优化结果为空字符串");
+        toast("warning", "优化结果为空");
+      }
+    } catch (e) {
+      const elapsed = Math.round(performance.now() - t0);
+      console.error("[OptimizePrompt] invoke 失败, elapsedMs=", elapsed, "error=", e);
+      if (isMountedRef.current) {
+        toast("error", `提示词优化失败: ${e}`);
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsOptimizing(false);
+        console.log("[OptimizePrompt] 完成, isOptimizing=false");
+      }
+    }
+  }, [input, agent.isRunning, isOptimizing]);
+
   // 自动滚动由 Virtuoso 的 followOutput 管理，无需手动 scrollIntoView
 
   // 虚拟化渲染项：流式输出时追加临时 assistant 项
   const renderItems = useMemo<ChatDisplayItem[]>(() => {
-    return activeSession.streamingAssistant?.content
-      ? [...activeSession.displayItems, { type: "assistant" as const, content: activeSession.streamingAssistant.content }]
-      : activeSession.displayItems;
-  }, [activeSession.displayItems, activeSession.streamingAssistant?.content]);
+    const sa = activeSession.streamingAssistant;
+    if (sa && (sa.content || sa.reasoning)) {
+      const item: ChatDisplayItem =
+        sa.reasoning.trim().length > 0
+          ? { type: "assistant", content: sa.content, reasoning: sa.reasoning }
+          : { type: "assistant", content: sa.content };
+      return [...activeSession.displayItems, item];
+    }
+    return activeSession.displayItems;
+  }, [
+    activeSession.displayItems,
+    activeSession.streamingAssistant?.content,
+    activeSession.streamingAssistant?.reasoning,
+  ]);
 
-  const streamingIdx = activeSession.streamingAssistant?.content
-    ? renderItems.length - 1
-    : -1;
+  const streamingIdx =
+    activeSession.streamingAssistant &&
+    (activeSession.streamingAssistant.content || activeSession.streamingAssistant.reasoning)
+      ? renderItems.length - 1
+      : -1;
 
   // 挂载时加载可用模型列表与默认模型
   useEffect(() => {
@@ -932,6 +1228,32 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     return () => window.removeEventListener("config-changed", handler);
   }, []);
 
+  // 监听"添加到对话"事件（FileTree 右键菜单触发），在输入框追加 @file 引用
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const path = (e as CustomEvent<string>).detail;
+      if (!path) return;
+      const ref = `@file:${path} `;
+      setInput((prev) => {
+        // 输入框为空直接追加；已有内容则在末尾补一个空格（若需要）后追加
+        if (prev.length === 0) return ref;
+        const sep = /\s$/.test(prev) ? "" : " ";
+        return prev + sep + ref;
+      });
+      // 异步聚焦并把光标移到末尾
+      setTimeout(() => {
+        if (textareaRef.current) {
+          const len = textareaRef.current.value.length;
+          textareaRef.current.selectionStart = len;
+          textareaRef.current.selectionEnd = len;
+          textareaRef.current.focus();
+        }
+      }, 0);
+    };
+    window.addEventListener("add-file-to-conversation", handler);
+    return () => window.removeEventListener("add-file-to-conversation", handler);
+  }, []);
+
   // 将从历史恢复的会话加载到当前 ChatPanel
   useEffect(() => {
     if (!loadedSession) return;
@@ -966,12 +1288,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         if (existing) {
           return prev.map((s) =>
             s.id === session.id
-              ? { ...s, displayItems, streamingAssistant: null, title: session.title || s.title }
-              : s
+              ? { ...s, displayItems, streamingAssistant: null, isLoading: false, title: session.title || s.title }
+              // 切换会话时清掉其他会话残留的 streaming/loading 状态，
+              // 防止切回旧会话时显示陈旧的流式态或永久旋转的 spinner
+              : { ...s, streamingAssistant: null, isLoading: false }
           );
         }
         return [
-          ...prev,
+          ...prev.map((s) => ({ ...s, streamingAssistant: null, isLoading: false })),
           {
             id: session.id,
             title: session.title || t("chat.restored_session"),
@@ -993,6 +1317,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         replayTimerRef.current = null;
       }
       setReplay(null);
+      // 清理 DEV mock 注入定时器：旧会话若在 mock 流式注入中，切换后定时器
+      // 会继续往新会话注入事件，导致显示混乱与卡顿。
+      if (mockInjectionTimerRef.current) {
+        clearInterval(mockInjectionTimerRef.current);
+        mockInjectionTimerRef.current = null;
+      }
 
       // 通知后端恢复会话。若在此期间用户已切换到另一个会话，跳过此后端调用，
       // 避免旧请求的 resume_session 覆盖新会话的后端状态。
@@ -1146,6 +1476,75 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       runningSessionIdRef.current = null;
     }
   }, [agent.isRunning]);
+
+  // DEV-only: 注入模拟流式推理事件，本地测试思考过程折叠/展开流畅性。
+  // 走真实 appendEvents 管道 → renderItems → ReasoningBlocks，验证：
+  //   - 流式态最后一段展开 + streaming-cursor 光标
+  //   - 完成态长段（>50 字）折叠为预览 + 箭头，短段直接展开
+  //   - 用户可点击箭头手动展开/收起
+  // 仅在 import.meta.env.DEV 时渲染入口按钮。
+  const handleInjectMockStreaming = useCallback(() => {
+    // 正在运行或已有 mock 注入进行中时禁止重复触发
+    if (agent.isRunning) return;
+    if (mockInjectionTimerRef.current) return;
+
+    const targetSessionId = activeSessionId;
+    if (!targetSessionId) return;
+
+    const events = generateMockReasoningEvents();
+    let i = 0;
+    // 先标记 loading，重置 streaming
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === targetSessionId ? { ...s, isLoading: true, streamingAssistant: { content: "", reasoning: "" } } : s
+      )
+    );
+
+    mockInjectionTimerRef.current = setInterval(() => {
+      if (i >= events.length) {
+        // 注入完毕：清理定时器与 loading/streaming 状态
+        if (mockInjectionTimerRef.current) {
+          clearInterval(mockInjectionTimerRef.current);
+          mockInjectionTimerRef.current = null;
+        }
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetSessionId
+              ? { ...s, isLoading: false, streamingAssistant: null }
+              : s
+          )
+        );
+        return;
+      }
+      const ev = events[i++];
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== targetSessionId) return s;
+          const result = appendEvents(
+            s.displayItems,
+            s.streamingAssistant,
+            toolCallIndexRef.current,
+            [ev]
+          );
+          return {
+            ...s,
+            displayItems: result.items,
+            streamingAssistant: result.streaming,
+          };
+        })
+      );
+    }, MOCK_INJECTION_INTERVAL_MS);
+  }, [activeSessionId, agent.isRunning]);
+
+  // 组件卸载时清理 mock 注入定时器
+  useEffect(() => {
+    return () => {
+      if (mockInjectionTimerRef.current) {
+        clearInterval(mockInjectionTimerRef.current);
+        mockInjectionTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // 发送消息
   const handleSend = async () => {
@@ -1883,7 +2282,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
       {/* 消息列表（Virtuoso 虚拟化，支持长对话性能） */}
       <div className="flex-1">
-        {activeSession.displayItems.length === 0 && !activeSession.streamingAssistant?.content ? (
+        {activeSession.displayItems.length === 0 &&
+        !activeSession.streamingAssistant?.content &&
+        !activeSession.streamingAssistant?.reasoning ? (
           <div className="flex items-center justify-center h-full text-text-tertiary text-sm">
             <div className="text-center">
               <FiMessageSquare className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
@@ -1931,7 +2332,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               );
             }}
             components={{
-              Footer: () => activeSession.isLoading && !activeSession.streamingAssistant?.content ? (
+              Footer: () => activeSession.isLoading &&
+                !activeSession.streamingAssistant?.content &&
+                !activeSession.streamingAssistant?.reasoning ? (
                 <div className="px-3 py-2 flex items-start" role="status" aria-live="polite" aria-label={t("chat.thinking")}>
                   <div className="bg-surface-hover rounded-lg px-3 py-2 text-sm text-text-secondary flex items-center gap-2">
                     <span className="w-4 h-4 border-2 border-text-tertiary/30 border-t-text-secondary rounded-full animate-spin" />
@@ -2102,6 +2505,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               >
                 <FiRefreshCw className="w-4 h-4" />
               </button>
+              {/* DEV-only: 注入模拟流式推理事件，测试思考过程折叠/展开流畅性 */}
+              {import.meta.env.DEV && (
+                <button
+                  type="button"
+                  onClick={handleInjectMockStreaming}
+                  disabled={agent.isRunning || !!mockInjectionTimerRef.current}
+                  className="p-1.5 rounded text-text-tertiary hover:text-accent hover:bg-surface-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                  title="注入模拟流式推理（仅开发期可见，测试折叠/展开）"
+                  aria-label="注入模拟流式推理"
+                >
+                  <FiPlay className="w-4 h-4" />
+                </button>
+              )}
               {/* R15-F1: 消息队列指示器 — 推理期间发送的消息会入队，显示队列长度和清空按钮 */}
               {pendingQueueCount > 0 && (
                 <div
@@ -2122,8 +2538,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 </div>
               )}
             </div>
-            <div className="flex items-center" style={{ marginRight: "30px" }}>
-              {/* 模型选择下拉框：向上弹出 */}
+            <div className="flex items-center gap-1.5">
+              {/* 模型选择下拉框：向上弹出（右簇最左） */}
               <div className="relative">
                 <button
                   type="button"
@@ -2176,36 +2592,70 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   </>
                 )}
               </div>
+              {/* 提示词优化按钮：调用 LLM 重写当前输入 */}
+              <button
+                type="button"
+                onClick={handleOptimizePrompt}
+                disabled={!input.trim() || agent.isRunning || isOptimizing}
+                className={`p-1.5 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                  isOptimizing
+                    ? "text-accent bg-accent/10"
+                    : "text-text-tertiary hover:text-text hover:bg-surface-hover"
+                }`}
+                title="优化提示词"
+                aria-label="优化提示词"
+              >
+                {isOptimizing ? (
+                  <FiLoader className="w-4 h-4 animate-spin" />
+                ) : (
+                  <FiZap className="w-4 h-4" />
+                )}
+              </button>
+              {/* 语音输入按钮：Web Speech API 中文识别 */}
+              <button
+                type="button"
+                onClick={handleToggleVoiceInput}
+                className={`p-1.5 rounded transition-colors ${
+                  isListening
+                    ? "text-red-500 bg-red-500/10 animate-pulse"
+                    : "text-text-tertiary hover:text-text hover:bg-surface-hover"
+                }`}
+                title={isListening ? "停止语音输入" : "语音输入"}
+                aria-label={isListening ? "停止语音输入" : "语音输入"}
+              >
+                <FiMic className="w-4 h-4" />
+              </button>
+              {/* 发送 / 停止按钮（右簇最右） */}
+              {agent.isRunning ? (
+                <button
+                  onClick={() => agent.stopInference()}
+                  className="btn-danger p-1.5"
+                  title={t("chat.stop_generation")}
+                  aria-label={t("chat.stop_generation")}
+                >
+                  <FiSquare className="w-4 h-4" />
+                </button>
+              ) : replay ? (
+                <button
+                  onClick={stopReplay}
+                  className="btn-danger p-1.5"
+                  title={t("chat.replay.stop_tooltip")}
+                  aria-label={t("chat.replay.stop_tooltip")}
+                >
+                  <FiSquare className="w-4 h-4" />
+                </button>
+              ) : (
+                <button
+                  onClick={handleSend}
+                  disabled={!input.trim() && pastedImages.length === 0}
+                  className="btn-primary p-1.5"
+                  title={!input.trim() && pastedImages.length === 0 ? t("chat.enter_message") : t("chat.send.tooltip")}
+                  aria-label={!input.trim() && pastedImages.length === 0 ? t("chat.enter_message") : t("chat.send")}
+                >
+                  <FiSend className="w-4 h-4" />
+                </button>
+              )}
             </div>
-            {agent.isRunning ? (
-              <button
-                onClick={() => agent.stopInference()}
-                className="btn-danger p-1.5"
-                title={t("chat.stop_generation")}
-                aria-label={t("chat.stop_generation")}
-              >
-                <FiSquare className="w-4 h-4" />
-              </button>
-            ) : replay ? (
-              <button
-                onClick={stopReplay}
-                className="btn-danger p-1.5"
-                title={t("chat.replay.stop_tooltip")}
-                aria-label={t("chat.replay.stop_tooltip")}
-              >
-                <FiSquare className="w-4 h-4" />
-              </button>
-            ) : (
-              <button
-                onClick={handleSend}
-                disabled={!input.trim() && pastedImages.length === 0}
-                className="btn-primary p-1.5"
-                title={!input.trim() && pastedImages.length === 0 ? t("chat.enter_message") : t("chat.send.tooltip")}
-                aria-label={!input.trim() && pastedImages.length === 0 ? t("chat.enter_message") : t("chat.send")}
-              >
-                <FiSend className="w-4 h-4" />
-              </button>
-            )}
           </div>
         </div>
         {pastedImages.length > 0 && (

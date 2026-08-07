@@ -20,12 +20,12 @@ describe("Toast", () => {
   });
 
   it("不同类型渲染对应图标", () => {
-    render(<ToastContainer />);
+    const { container } = render(<ToastContainer />);
     act(() => {
       toast("error", "失败提示");
     });
-    // error 类型的图标是 ✕，关闭按钮也是 ✕，所以应找到多个
-    expect(screen.getAllByText("✕").length).toBeGreaterThan(0);
+    // error 类型渲染 SVG 图标，关闭按钮也是 SVG
+    expect(container.querySelectorAll("svg").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("失败提示")).toBeInTheDocument();
   });
 
@@ -54,36 +54,37 @@ describe("Toast", () => {
   });
 
   it("不同 variant 渲染不同图标", () => {
-    render(<ToastContainer />);
+    const { container } = render(<ToastContainer />);
     act(() => {
       toast("info", "信息消息");
     });
-    // info 类型的图标（ℹ 或其他），验证渲染了某个图标字符
+    // info 类型渲染 SVG 图标
     expect(screen.getByText("信息消息")).toBeInTheDocument();
+    expect(container.querySelectorAll("svg").length).toBeGreaterThanOrEqual(1);
 
     act(() => {
       toast("success", "成功消息");
     });
     expect(screen.getByText("成功消息")).toBeInTheDocument();
-    // success 图标（✓）
-    expect(screen.getByText("✓")).toBeInTheDocument();
+    // success 图标（额外 SVG）
+    expect(container.querySelectorAll("svg").length).toBeGreaterThanOrEqual(2);
   });
 
-  it("warning 类型渲染 ⚠ 图标", () => {
-    render(<ToastContainer />);
+  it("warning 类型渲染图标", () => {
+    const { container } = render(<ToastContainer />);
     act(() => {
       toast("warning", "警告消息");
     });
-    expect(screen.getByText("⚠")).toBeInTheDocument();
+    expect(container.querySelectorAll("svg").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("警告消息")).toBeInTheDocument();
   });
 
-  it("info 类型渲染 ℹ 图标", () => {
-    render(<ToastContainer />);
+  it("info 类型渲染图标", () => {
+    const { container } = render(<ToastContainer />);
     act(() => {
       toast("info", "信息消息");
     });
-    expect(screen.getByText("ℹ")).toBeInTheDocument();
+    expect(container.querySelectorAll("svg").length).toBeGreaterThanOrEqual(1);
   });
 
   it("长 duration 的 toast 在 advanceTimersByTime 不足时不消失", () => {

@@ -25,6 +25,7 @@ export function useSessions() {
       isMountedRef.current = false;
       if (searchTimerRef.current) {
         clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = null;
       }
     };
   }, []);
@@ -92,6 +93,7 @@ export function useSessions() {
     return () => {
       if (searchTimerRef.current) {
         clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = null;
       }
     };
   }, [searchQuery, searchSessions]);

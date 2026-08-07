@@ -269,7 +269,7 @@ fn harden_windows_owner_only(path: &Path) -> HardenResult {
     // 来限制 DACL 仅当前用户可访问。当前未引入该依赖，因此无法执行真正的硬化操作。
     // 此处仅做基本可访问性检查，并返回 Skipped 状态（而非 AlreadySecure，避免误导调用方）。
     // 未来引入 windows-sys 后，应在此处实现真正的 ACL 硬化逻辑。
-    warn!(
+    debug!(
         "Windows 平台权限硬化未实现（需要 windows-sys crate），跳过硬化: {:?}",
         path
     );

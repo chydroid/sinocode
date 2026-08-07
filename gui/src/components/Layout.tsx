@@ -21,6 +21,8 @@ import ProblemsPanel, { type DiagnosticItem } from "./ProblemsPanel";
 import SymbolSearch from "./SymbolSearch";
 import AgentViewPanel from "./AgentViewPanel";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
+import { ErrorBoundary } from "./ErrorBoundary";
+import { toast } from "./Toast";
 import { useAgent } from "../hooks/useAgent";
 import { useI18n } from "../i18n";
 import type { SessionDetail, AppConfig } from "../types";
@@ -146,6 +148,17 @@ export default function Layout() {
     const handleConfigChanged = () => {
       if (!isMountedRef.current) return;
       (async () => {
+        // 先重新加载配置，确保 Layout 的 config 状态与后端同步
+        //（如 default_model 变更后状态栏显示正确的模型名）
+        try {
+          const cfg = await invoke<AppConfig>("get_config");
+          if (isMountedRef.current) {
+            setConfig(cfg);
+          }
+        } catch (e) {
+          console.error("config-changed 后重新加载配置失败:", e);
+        }
+        // 再执行健康检查，同步右下角连接状态
         try {
           const result = await invoke<{ connected: boolean; error: string | null }>("health_check", { model: null });
           if (isMountedRef.current) {
@@ -173,11 +186,18 @@ export default function Layout() {
   // - 配置变更由 ConfigWatcher 自动重载并通知前端
   // - API 临时故障会通过实际对话失败感知
   // - 启动时检查一次确认配置正确即可
+  //
+  // 重试策略：指数退避 + 有限次数（覆盖启动期较长的瞬时故障，如 VPN 预热、
+  // 远程配置/API key 加载延迟、网络初始化），不引入永久轮询。
+  //   尝试 1（立即）→ 失败 → 30s 后尝试 2 → 失败 → 60s 后尝试 3 → 失败 → 120s 后尝试 4 → 停止
+  // 兜底恢复路径：切换模型时触发新检查；agent 收到 token/thinking 事件时同步为已连接。
+  const MAX_HEALTH_RETRIES = 3;
   useEffect(() => {
     if (!config?.default_provider) return;
 
     let cancelled = false;
-    const checkHealth = async () => {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const checkHealth = async (retryCount: number) => {
       try {
         const result = await invoke<{ connected: boolean; error: string | null; provider: string | null; model: string | null }>("health_check", { model: null });
         if (!cancelled && isMountedRef.current) {
@@ -188,12 +208,34 @@ export default function Layout() {
         if (!cancelled && isMountedRef.current) {
           setIsConnected(false);
           setConnectionError("健康检查请求失败");
+          // 指数退避：30s → 60s → 120s，达到 MAX_HEALTH_RETRIES 后停止
+          if (retryCount < MAX_HEALTH_RETRIES) {
+            const delay = 30000 * Math.pow(2, retryCount);
+            console.warn(`[HealthCheck] 失败，${Math.round(delay / 1000)}s 后重试 (${retryCount + 1}/${MAX_HEALTH_RETRIES})`);
+            retryTimer = setTimeout(() => checkHealth(retryCount + 1), delay);
+          } else {
+            console.warn(`[HealthCheck] 已达最大重试次数 ${MAX_HEALTH_RETRIES}，停止重试。可切换模型或发送消息触发重新检测。`);
+          }
         }
       }
     };
-    checkHealth();
-    return () => { cancelled = true; };
+    checkHealth(0);
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
   }, [config?.default_provider]);
+
+  // 修复"未连接"误报：当 agent 收到 token/thinking 事件时，说明对话已成功响应，
+  // 即后端与 LLM 连接正常，立即同步状态栏为已连接。
+  useEffect(() => {
+    if (agent.events.length === 0) return;
+    const last = agent.events[agent.events.length - 1];
+    if (last.type === "token" || last.type === "thinking") {
+      setIsConnected(true);
+      setConnectionError(null);
+    }
+  }, [agent.events]);
 
   // 当前选中的模型（由 ChatPanel 模型选择器同步，用于左下角状态栏显示）
   const [currentModel, setCurrentModel] = useState("");
@@ -860,8 +902,18 @@ export default function Layout() {
         workingDir={config?.project_root || ""}
       />
 
-      {/* 设置面板 */}
-      {settingsOpen && <Settings onClose={() => setSettingsOpen(false)} />}
+      {/* 设置面板 — 用 ErrorBoundary 隔离崩溃，避免整屏白屏/闪退 */}
+      {settingsOpen && (
+        <ErrorBoundary
+          onError={(error) => {
+            console.error("Settings 崩溃，已自动关闭:", error);
+            toast("error", `设置面板发生错误，已自动关闭：${error.message}`, 6000);
+            setSettingsOpen(false);
+          }}
+        >
+          <Settings onClose={() => setSettingsOpen(false)} />
+        </ErrorBoundary>
+      )}
 
       {/* 命令面板 */}
       <CommandPalette
