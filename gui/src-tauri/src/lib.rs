@@ -8040,18 +8040,20 @@ pub fn run() {
             .with_ansi(false)
             .with_target(true);
 
-        // 注意：不使用 try_from_default_env()，因为用户可能设置了 RUST_LOG=info
-        // 导致 INFO/WARN 级别日志大量写入，影响性能并可能掩盖关键错误。
-        // 固定使用 "warn" 级别，只记录 WARN 及更高级别的日志（ERROR + WARN）
+        // 固定使用 "error" 级别，只记录 ERROR 级别的日志
         // - ERROR: 程序错误（如 panic、异常、关键操作失败）
-        // - WARN: 严重问题（如健康检查失败、降级路径、配置错误）
-        // - INFO/DEBUG/TRACE 不记录，避免日志文件膨胀
+        // - WARN/INFO/DEBUG/TRACE 不记录，避免日志文件膨胀
+        // - 程序崩溃等关键问题通过 panic hook 和 VEH 直接写入 crash.log
         if std::env::var("RUST_LOG").is_ok() {
-            eprintln!("[cncoder] 警告: 环境变量 RUST_LOG 已被设置，但被日志系统忽略（固定使用 warn 级别）");
+            eprintln!("[cncoder] 警告: 环境变量 RUST_LOG 已被设置，但被日志系统忽略（固定使用 error 级别）");
         }
-        let env_filter = tracing_subscriber::EnvFilter::new("warn");
+        // 使用 builder 指定自定义环境变量名，避免 RUST_LOG 覆盖固定级别
+        let env_filter = tracing_subscriber::EnvFilter::builder()
+            .with_env_var("CNCODER_LOG")
+            .parse("error")
+            .expect("error 是有效的日志级别");
 
-        // 使用 per-layer filtering 确保每个 layer 都只接收 warn 级别事件
+        // 使用 per-layer filtering 确保每个 layer 都只接收 error 级别事件
         tracing_subscriber::registry()
             .with(file_appender.with_filter(env_filter.clone()))
             .with(
