@@ -8057,10 +8057,18 @@ unsafe fn install_windows_veh() {
             stack_depth,
         );
 
-        // 对于 EXCEPTION_ABORT (0xE0000008)，返回 EXCEPTION_CONTINUE_EXECUTION
-        // 阻止进程崩溃。abort() 通过 RaiseException 触发软件异常，
-        // 返回 CONTINUE_EXECUTION 会让 abort() 返回，程序继续运行。
-        // 这比让进程崩溃更好，因为用户至少可以保存工作。
+        // 检查是否是非连续性异常（EXCEPTION_NONCONTINUABLE）
+        // 标志位 0x00000001 = EXCEPTION_NONCONTINUABLE
+        // 这类异常不能通过 CONTINUE_EXECUTION 恢复，OS 会强制终止进程。
+        // 常见于 abort() 调用，因为它使用 RaiseException(..., EXCEPTION_NONCONTINUABLE, ...)
+        // 对于非连续性异常，我们只记录日志并让 OS 默认处理。
+        // 实际阻止 abort() 的工作由 SIGABRT 信号处理程序完成（在 run() 函数中设置）。
+        if exception_code == 0xE0000008 && (exception_flags & 0x00000001) != 0 {
+            // EXCEPTION_ABORT 且 NONCONTINUABLE：不能继续执行，只记录日志
+            return 0; // EXCEPTION_CONTINUE_SEARCH
+        }
+
+        // 对于非非连续性 EXCEPTION_ABORT（极少数情况），尝试继续执行
         if exception_code == 0xE0000008 {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
@@ -8151,20 +8159,31 @@ pub fn run() {
         }
     }
 
-    // ── WebView2 GPU 加速禁用 ──
-    // 通过在环境变量中设置 WebView2 附加参数来禁用 GPU 加速。
-    // WebView2 在某些 GPU 驱动上可能崩溃，禁用 GPU 渲染可以避免崩溃。
+    // ── WebView2 崩溃防护配置 ──
+    // 通过在环境变量中设置 WebView2 附加参数来禁用潜在崩溃功能。
+    // WebView2 在窗口焦点变化时可能调用 abort() 导致进程崩溃。
+    // 已知触发条件：窗口焦点切换（第 9 次左右），EmbeddedBrowserWebView.dll 调用 abort()。
+    //
+    // 使用的 Chrome 标志说明：
+    // - --disable-gpu: 禁用 GPU 硬件加速（GPU 驱动问题可能导致崩溃）
+    // - --disable-software-rasterizer: 禁用软件光栅化后备
+    // - --disable-gpu-compositing: 禁用 GPU 合成
+    // - --disable-backgrounding-occluded-windows: 窗口被遮挡时不进入后台模式
+    //   （焦点变化时窗口被遮挡，关闭此功能可避免相关崩溃）
+    // - --disable-renderer-backgrounding: 渲染进程不进入后台
+    // - --disable-features=VizDisplayCompositor: 禁用 Viz 显示合成器
     // 使用 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 环境变量，Tauri 2 的 WebView2 会读取此变量。
     {
+        let additional_flags = "--disable-gpu --disable-software-rasterizer --disable-gpu-compositing --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=VizDisplayCompositor";
         let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
-        if !existing.contains("--disable-gpu") {
+        if !existing.contains(additional_flags) {
             let new_val = if existing.is_empty() {
-                "--disable-gpu".to_string()
+                additional_flags.to_string()
             } else {
-                format!("{} --disable-gpu", existing)
+                format!("{} {}", existing, additional_flags)
             };
             std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", new_val);
-            eprintln!("[cncoder] WebView2 GPU 加速已禁用（--disable-gpu）");
+            eprintln!("[cncoder] WebView2 崩溃防护已启用: {}", additional_flags);
         }
     }
 
