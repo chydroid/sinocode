@@ -2301,7 +2301,9 @@ struct HealthCheckResult {
 
 /// 连接健康检查
 ///
-/// 尝试使用当前默认 provider 发送一个最小请求，验证 API 连接是否可用。
+/// 尝试使用 provider 发送一个最小请求，验证 API 连接是否可用。
+/// 当传入 model 参数时，遍历所有已注册提供商找到支持该模型的提供商进行检测；
+/// 否则使用当前默认 provider 检测。
 /// 注意：健康检查会消耗少量 API token。
 #[tauri::command]
 async fn health_check(
@@ -2321,7 +2323,35 @@ async fn health_check(
         });
     }
 
-    match state.get_default_provider().await {
+    // 根据模型名查找正确的提供商（类似 send_message 的查找逻辑）
+    let provider = if let Some(model_name) = &model {
+        let router = state.router.read().await;
+        let mut found_provider: Option<Arc<dyn ModelProvider>> = None;
+        for name in router.list_providers() {
+            if let Some(p) = router.get_provider(name) {
+                if p.config().available_models.iter().any(|m| m == model_name) {
+                    found_provider = Some(p.clone());
+                    tracing::info!("健康检查: 模型 '{}' 匹配到提供商 '{}'", model_name, name);
+                    break;
+                }
+            }
+        }
+        if found_provider.is_none() {
+            tracing::warn!(
+                "健康检查: 模型 '{}' 未匹配到任何提供商，使用默认提供商",
+                model_name
+            );
+        }
+        found_provider.or_else(|| {
+            router
+                .default_provider_name()
+                .and_then(|n| router.get_provider(n).cloned())
+        })
+    } else {
+        state.get_default_provider().await
+    };
+
+    match provider {
         Some(provider) => {
             let cfg = provider.config();
             let default_model = cfg.default_model.clone();

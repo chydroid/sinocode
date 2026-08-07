@@ -69,7 +69,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 use crate::token_counter::TokenCounter;
 
 // =============================================================================
@@ -6117,7 +6117,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 使用 ContextManager 的 PromptBuilder 按分层顺序构建发送给模型的消息列表，
     /// 检查是否需要压缩，然后推进到推理状态。
     async fn step_build_prompt(&mut self) -> CoreResult<()> {
-        debug!("步骤: 构建 Prompt");
+        trace!("步骤: 构建 Prompt");
 
         // UserPromptSubmit hook：用户提交消息后触发，Hook 可拒绝执行
         let mut hook_rejected = false;
@@ -6274,8 +6274,30 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // C2: 注入 few-shot 工具调用示例（对标 MiMo-Code 的 message-based few-shot）
         // 在系统提示词之后、记忆注入之前插入，让模型通过 in-context learning
         // 学习正确的工具调用格式、参数规范和调用时机
-        let few_shot_messages = builder.build_few_shot_messages();
-        final_messages.extend(few_shot_messages);
+        //
+        // Token 节约：few-shot 每轮重新注入（~16 条消息）。但工具调用的格式由
+        // API 的 tools schema 强制约束，few-shot 主要教调用时机与并行策略——这些
+        // 一旦在真实历史中出现，就成为更强的 in-context 示例。因此当真实工具调用
+        // 累计达到阈值后跳过 few-shot 注入，每轮节省约 500 tokens。
+        // 首轮（无历史）仍注入 few-shot 提供初始示范。
+        const FEW_SHOT_REAL_TOOL_CALL_THRESHOLD: usize = 6;
+        let real_tool_call_turns = self
+            .messages
+            .iter()
+            .filter(|m| {
+                m.role == "assistant"
+                    && m.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty())
+            })
+            .count();
+        if real_tool_call_turns < FEW_SHOT_REAL_TOOL_CALL_THRESHOLD {
+            let few_shot_messages = builder.build_few_shot_messages();
+            final_messages.extend(few_shot_messages);
+        } else {
+            debug!(
+                "跳过 few-shot 注入（历史已有 {} 轮真实工具调用，作为 in-context 示例）",
+                real_tool_call_turns
+            );
+        }
 
         // 2. 记忆摘要（注入到系统提示词后）
         if let Some(ref memory) = self.memory {
@@ -6543,7 +6565,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 如果设置了路由器，使用路由器选择模型并推理；
     /// 否则使用默认的 provider 进行推理。
     async fn step_infer(&mut self) -> CoreResult<()> {
-        debug!("步骤: 模型推理");
+        trace!("步骤: 模型推理");
 
         // 修复消息历史中不配对的 tool_calls：
         // 如果最后一条 assistant 消息包含 tool_calls 但后续缺少对应的 tool_result，
@@ -7439,7 +7461,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 在 Plan Mode 下，工具调用不会立即执行，而是记录为计划步骤，
     /// 推理完成后生成计划文件，等待用户审批。
     async fn step_decide(&mut self) -> CoreResult<()> {
-        debug!("步骤: 决策");
+        trace!("步骤: 决策");
 
         // ── doom_loop 检测（对标 MiMo-Code DOOM_LOOP_THRESHOLD）──
         // 检测到连续相同工具调用达到阈值时，弹出权限对话框让用户决定是否继续，
@@ -8764,7 +8786,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ///
     /// 在执行文件修改类工具前，自动创建检查点。
     async fn step_execute(&mut self) -> CoreResult<()> {
-        debug!("步骤: 执行工具");
+        trace!("步骤: 执行工具");
 
         // 取出待执行的工具调用（在 step_decide 中已保存到 last_inference_tool_calls，
         // 但 step_decide 会 take 走。我们需要在 step_infer 中保存到 messages 中，
@@ -10357,7 +10379,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 当上下文 Token 超限时，压缩对话历史。
     /// 先尝试 LLM 摘要压缩（语义保留更好），失败时降级到规则压缩。
     async fn step_compact(&mut self) -> CoreResult<()> {
-        debug!("步骤: 压缩上下文");
+        trace!("步骤: 压缩上下文");
 
         // PreCompact hook：在压缩开始前触发，允许插件观察或记录
         if let Some(ref hook_manager) = self.state.hook_manager {
@@ -12223,7 +12245,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// - `Ok(AgentState)`: 转换后的新状态
     /// - `Err(CoreError)`: 状态转换失败
     pub async fn handle_event(&mut self, event: AgentEvent) -> CoreResult<AgentState> {
-        debug!(
+        trace!(
             "状态转换: {:?} + {:?} → ?",
             self.state.state, event
         );
@@ -12393,7 +12415,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
     /// 执行状态转换
     fn transition_to(&mut self, new_state: AgentState, error_msg: Option<String>) {
-        debug!(
+        trace!(
             "状态转换: {:?} → {:?} (迭代: {})",
             self.state.state, new_state, self.state.iteration
         );
