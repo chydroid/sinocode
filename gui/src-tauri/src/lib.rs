@@ -2383,6 +2383,65 @@ async fn health_check(
     }
 }
 
+/// 优化用户输入的提示词：调用默认 provider，让 LLM 重写为更清晰、具体、有效的提示词
+#[tauri::command]
+async fn optimize_prompt(
+    state: tauri::State<'_, Arc<AppState>>,
+    input: String,
+) -> Result<String, String> {
+    if input.trim().is_empty() {
+        return Err("输入为空，无法优化".to_string());
+    }
+
+    let provider = state
+        .get_default_provider()
+        .await
+        .ok_or_else(|| "无法获取默认模型提供商，请检查配置".to_string())?;
+
+    let cfg = provider.config();
+    let model = if !cfg.available_models.is_empty()
+        && !cfg.available_models.contains(&cfg.default_model)
+    {
+        cfg.available_models[0].clone()
+    } else {
+        cfg.default_model.clone()
+    };
+
+    let system_prompt = "你是一位提示词工程专家。请将用户提供的原始提示词优化为更清晰、更具体、更有效的版本。\
+要求：\n\
+1. 保留用户原始意图，不改变核心诉求，不擅自扩大或缩小范围\n\
+2. 补充必要的上下文、约束条件、角色定义和输出格式要求，让模型明确该做什么、不该做什么\n\
+3. 使用结构化表达（分点、步骤、Markdown 标题等）提升可执行性；复杂任务拆解为有序步骤\n\
+4. 明确成功标准与边界情况处理，使产出可验证\n\
+5. 去除冗余措辞和客套话，保持简洁但信息完整\n\
+6. 仅输出优化后的提示词本身，不要任何解释、前后缀或包裹符号（如代码块标记）\n\
+7. 使用与原始提示词相同的语言";
+
+    let request = ChatRequest::new(
+        &model,
+        vec![
+            ModelChatMessage::system(system_prompt),
+            ModelChatMessage::user(&input),
+        ],
+    );
+
+    match provider.chat(request).await {
+        Ok(response) => {
+            let optimized = response
+                .choices
+                .first()
+                .map(|c| c.message.content.as_text())
+                .unwrap_or_default();
+            if optimized.trim().is_empty() {
+                Err("模型返回空结果".to_string())
+            } else {
+                Ok(optimized)
+            }
+        }
+        Err(e) => Err(format!("优化提示词失败: {}", e)),
+    }
+}
+
 // =============================================================================
 // Tauri Commands - 聊天（兼容旧接口）
 // =============================================================================
@@ -7427,18 +7486,15 @@ async fn task_tree_add(
     };
 
     let new_node = if let Some(pid) = parent_id {
-        // 添加子任务：先查父任务生成 ID，再插入
-        let child_id = tree
-            .find(&pid)
-            .ok_or_else(|| format!("父任务不存在: {}", pid))?
-            .next_child_id();
+        // 添加子任务：单次 find_mut 获取父任务，避免两次遍历和竞态 expect
+        let parent = tree
+            .find_mut(&pid)
+            .ok_or_else(|| format!("父任务不存在: {}", pid))?;
+        let child_id = parent.next_child_id();
         let node = TaskNode::new(child_id, title)
             .with_description(description)
             .with_priority(prio);
         let node_clone = node.clone();
-        let parent = tree
-            .find_mut(&pid)
-            .expect("刚刚 find 成功，find_mut 必然成功");
         parent.add_child(node);
         node_clone
     } else {
@@ -7669,37 +7725,66 @@ pub fn run() {
             .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_target(false))
             .init();
         tracing::info!("日志系统已初始化，当前日志文件: {:?}", log_path);
-    }
 
-    // ── 全局 panic hook ──
-    // 设置自定义 panic hook，将 panic 信息写入日志文件。
-    // 默认情况下，release 模式（windows_subsystem = "windows"）的 panic 信息
-    // 只输出到 stderr，而 stderr 在无控制台窗口时丢失，导致闪退无任何记录。
-    // 此 hook 确保 panic 信息被 tracing 捕获并写入日志文件，便于事后排查。
-    {
-        let default_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let location = info
-                .location()
-                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-                .unwrap_or_else(|| "(unknown location)".to_string());
-            let payload = info
-                .payload()
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.clone()))
-                .unwrap_or_else(|| "(non-string panic payload)".to_string());
-            let backtrace = std::backtrace::Backtrace::capture();
-            tracing::error!(
-                "PANIC at {}: {}\nBacktrace:\n{}",
-                location,
-                payload,
-                backtrace
-            );
-            // 仍然调用默认 hook（如果有）
-            default_hook(info);
-        }));
-        tracing::debug!("全局 panic hook 已安装");
+        // ── 全局 panic hook ──
+        // 设置自定义 panic hook，将 panic 信息写入日志文件。
+        // 默认情况下，release 模式（windows_subsystem = "windows"）的 panic 信息
+        // 只输出到 stderr，而 stderr 在无控制台窗口时丢失，导致闪退无任何记录。
+        //
+        // 关键：即使 panic = "unwind"，主线程 panic 仍会终止进程。
+        // 且 tracing 缓冲可能来不及刷盘，因此额外用同步 I/O 写入 crash.log。
+        {
+            let crash_log_path = log_dir.join("crash.log");
+            let panic_log_path = log_path.clone();
+            let default_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let location = info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                    .unwrap_or_else(|| "(unknown location)".to_string());
+                let payload = info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.clone()))
+                    .unwrap_or_else(|| "(non-string panic payload)".to_string());
+                let backtrace = std::backtrace::Backtrace::capture();
+                let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f UTC");
+                let crash_msg = format!(
+                    "[{}] PANIC at {}: {}\nBacktrace:\n{}\n\n",
+                    timestamp, location, payload, backtrace
+                );
+
+                // 1. 尝试通过 tracing 写入（可能因 abort 来不及刷盘）
+                tracing::error!("{}", crash_msg);
+
+                // 2. 直接同步写入 crash.log（不依赖 tracing 缓冲，确保落盘）
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&crash_log_path)
+                {
+                    use std::io::Write;
+                    let _ = file.write_all(crash_msg.as_bytes());
+                    let _ = file.flush();
+                }
+
+                // 3. 同时写入常规日志文件（同步追加）
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&panic_log_path)
+                {
+                    use std::io::Write;
+                    let _ = file.write_all(crash_msg.as_bytes());
+                    let _ = file.flush();
+                }
+
+                // 仍然调用默认 hook（如果有）
+                default_hook(info);
+            }));
+            tracing::debug!("全局 panic hook 已安装，crash log: {:?}", log_dir.join("crash.log"));
+        }
     }
 
     // ── 运行时前置初始化（G17 权限加固 + G18 启动打点 + G20 配置重载回调） ──
@@ -7859,6 +7944,7 @@ pub fn run() {
             get_messages,
             stop_inference,
             health_check,
+            optimize_prompt,
             // E4: Queued Prompts 消息队列管理
             get_pending_messages,
             clear_pending_messages,
