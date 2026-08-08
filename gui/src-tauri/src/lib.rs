@@ -7854,6 +7854,149 @@ unsafe fn try_restart_process() {
 static ABORT_RESTART_LOCK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// 使用 Windows 注册表检查并更新崩溃计数器
+///
+/// 使用 `HKCU\Software\CnCoder\CrashCounter` 注册表值存储崩溃计数和时间戳，
+/// 比文件级计数器更可靠——注册表 API 在 VEH 和信号处理程序上下文中都安全。
+///
+/// 计数器格式（8 字节）：
+/// - 前 4 字节：崩溃次数（u32, little-endian）
+/// - 后 4 字节：上次崩溃时间戳（u32, GetTickCount/1000 秒级）
+///
+/// 返回值：
+/// - `true`: 允许重启（过去 60 秒内崩溃次数 <= 3）
+/// - `false`: 放弃重启（过去 60 秒内崩溃次数 > 3）
+///
+/// # Safety
+/// 在 VEH 异常处理程序或信号处理程序上下文中调用。
+#[cfg(target_os = "windows")]
+unsafe fn check_registry_crash_counter() -> bool {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            hKey: usize,
+            lpSubKey: *const u16,
+            Reserved: u32,
+            lpClass: *const u16,
+            dwOptions: u32,
+            samDesired: u32,
+            lpSecurityAttributes: *const std::ffi::c_void,
+            phkResult: *mut usize,
+            lpdwDisposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hKey: usize,
+            lpValueName: *const u16,
+            Reserved: u32,
+            dwType: u32,
+            lpData: *const u8,
+            cbData: u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hKey: usize,
+            lpValueName: *const u16,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hKey: usize) -> i32;
+        fn GetTickCount() -> u32;
+    }
+
+    const HKEY_CURRENT_USER: usize = 0x80000001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const REG_BINARY: u32 = 3;
+    const ERROR_SUCCESS: i32 = 0;
+
+    // 注册表路径和值名
+    let key_path: &[u16] = &[
+        'S' as u16, 'o' as u16, 'f' as u16, 't' as u16, 'w' as u16, 'a' as u16,
+        'r' as u16, 'e' as u16, '\\' as u16, 'C' as u16, 'n' as u16, 'C' as u16,
+        'o' as u16, 'd' as u16, 'e' as u16, 'r' as u16, 0u16,
+    ];
+    let value_name: &[u16] = &[
+        'C' as u16, 'r' as u16, 'a' as u16, 's' as u16, 'h' as u16,
+        'C' as u16, 'o' as u16, 'u' as u16, 'n' as u16, 't' as u16,
+        'e' as u16, 'r' as u16, 0u16,
+    ];
+
+    // 打开/创建注册表键
+    let mut h_key: usize = 0;
+    let mut disposition: u32 = 0;
+    let ret = RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        key_path.as_ptr(),
+        0,
+        std::ptr::null(),
+        0,
+        KEY_SET_VALUE | KEY_QUERY_VALUE,
+        std::ptr::null(),
+        &mut h_key,
+        &mut disposition,
+    );
+
+    if ret != ERROR_SUCCESS || h_key == 0 {
+        return true; // 无法访问注册表，允许重启
+    }
+
+    // 读取现有计数器值
+    let mut count_data: [u8; 8] = [0u8; 8];
+    let mut data_size: u32 = 8;
+    let mut value_type: u32 = 0;
+    let query_ret = RegQueryValueExW(
+        h_key,
+        value_name.as_ptr(),
+        std::ptr::null_mut(),
+        &mut value_type,
+        count_data.as_mut_ptr(),
+        &mut data_size,
+    );
+
+    let (mut crash_count, mut last_time) = if query_ret == ERROR_SUCCESS && data_size == 8 && value_type == REG_BINARY {
+        let c = u32::from_ne_bytes([count_data[0], count_data[1], count_data[2], count_data[3]]);
+        let t = u32::from_ne_bytes([count_data[4], count_data[5], count_data[6], count_data[7]]);
+        (c, t)
+    } else {
+        (0u32, 0u32)
+    };
+
+    let now = GetTickCount();
+    let now_sec = now / 1000;
+
+    // 如果上次崩溃在 60 秒内，增加计数；否则重置
+    if last_time > 0 && now_sec.wrapping_sub(last_time) < 60 {
+        crash_count = crash_count.wrapping_add(1);
+    } else {
+        crash_count = 1;
+    }
+    last_time = now_sec;
+
+    // 写回更新后的计数器
+    count_data[0..4].copy_from_slice(&crash_count.to_ne_bytes());
+    count_data[4..8].copy_from_slice(&last_time.to_ne_bytes());
+    RegSetValueExW(
+        h_key,
+        value_name.as_ptr(),
+        0,
+        REG_BINARY,
+        count_data.as_ptr(),
+        8,
+    );
+
+    RegCloseKey(h_key);
+
+    // 如果过去 60 秒内崩溃超过 3 次，放弃重启
+    if crash_count > 3 {
+        const MSG: &[u8] = b"[CRASH] too many crashes in 60s, giving up restart\n";
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
+        false
+    } else {
+        true
+    }
+}
+
 /// 使用 Windows API 写入 crash log（VEH 安全）
 ///
 /// 仅使用 `CreateFileW` / `WriteFile` / `CloseHandle`，这些是 VEH 上下文安全的。
@@ -8072,10 +8215,11 @@ fn exception_code_extra(code: u32) -> &'static str {
 /// 缓存了 NONCONTINUABLE 标志，VEH 无法通过清除标志来继续执行。
 /// MSDN 明确指出：非连续性异常的处理程序"不得"尝试继续执行。
 ///
-/// 真正的崩溃预防策略是 SIGABRT 信号处理程序（在 run() 中安装）：
-/// abort() 在调用 RaiseException 之前先触发 SIGABRT 信号，
-/// SIGABRT 处理程序会调用 CreateProcessW 启动新进程实例，
-/// 实现自动重启，用户无感知。
+/// 崩溃预防策略：
+/// 1. VEH 处理程序记录崩溃信息并尝试重启（使用注册表计数器限制重启次数）
+/// 2. SIGABRT 信号处理程序作为补充（在 abort() 调用 RaiseException 之前触发）
+/// 3. 注册表计数器 HKCU\Software\CnCoder\CrashCounter 确保跨进程实例的计数一致
+/// 4. 如果过去 60 秒内崩溃超过 3 次，放弃重启
 #[cfg(target_os = "windows")]
 unsafe fn install_windows_veh() {
     use windows::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
@@ -8140,20 +8284,36 @@ unsafe fn install_windows_veh() {
             stack_depth,
         );
 
-        // ── 注意：不在 VEH 中重启进程 ──
-        // VEH 上下文（EXCEPTION_ABORT 是非连续性异常）中调用 CreateProcessW
-        // 存在以下风险：
-        // 1. 非连续性异常的处理程序"不得"尝试继续执行（MSDN）
-        // 2. VEH 上下文中调用 Windows API 可能导致不可预测的行为
-        // 3. 即使成功创建新进程，新进程也会因相同的 WebView2 问题立即崩溃
-        // 4. 这会导致崩溃-重启-崩溃的无限循环，填满 crash.log
+        // ── VEH 中崩溃计数器 + 自动重启 ──
+        // 对于 EXCEPTION_ABORT (0xE0000008)，使用注册表崩溃计数器检查，
+        // 如果过去 60 秒内崩溃次数不超过 3 次，则自动重启进程。
         //
-        // 重启策略由以下机制提供：
-        // 1. SIGABRT 信号处理程序（在 abort() 调用 RaiseException 前触发）
-        // 2. RegisterApplicationRestart（系统级自动重启）
-        // 3. 文件级崩溃计数器防止无限循环
+        // 为什么在 VEH 中处理而不是依赖 SIGABRT：
+        // - WebView2 的 abort() 可能通过不同 CRT 调用，SIGABRT 信号处理程序可能不被触发
+        // - VEH 是内核级机制，总是能捕获所有异常（包括 EXCEPTION_ABORT）
+        // - 注册表计数器使用 HKCU\Software\CnCoder\CrashCounter，比文件级更可靠
+        //
+        // 使用注册表而非文件的原因是：
+        // - 在 VEH 上下文中，文件系统 I/O (CreateFileW) 可能因进程终止而失败
+        // - 注册表 API (RegCreateKeyExW) 通过内核直接访问配置单元，不受进程状态影响
+        // - 注册表值在系统重启后仍然保留，提供跨会话的持久性
+        const EXCEPTION_ABORT: u32 = 0xE0000008;
+        if exception_code == EXCEPTION_ABORT {
+            // 注册表计数器检查
+            if check_registry_crash_counter() {
+                // 延迟 2 秒再重启，避免紧耦合的崩溃循环
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn Sleep(dwMilliseconds: u32);
+                }
+                Sleep(2000);
 
-        // 所有异常由 SIGABRT 处理程序处理，VEH 仅记录日志
+                const MSG: &[u8] = b"[VEH] abort() called, auto-restarting new process...\n";
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
+                try_restart_process();
+            }
+        }
+
         0 // EXCEPTION_CONTINUE_SEARCH
     }
 
@@ -8193,36 +8353,6 @@ pub fn run() {
         // SAFETY: SetErrorMode 是线程安全的 Windows API 调用
         unsafe {
             SetErrorMode(SEM_NOGPFAULTERRORBOX);
-        }
-    }
-
-    // ── RegisterApplicationRestart（系统级自动重启） ──
-    // 注册应用崩溃后自动重启。这是第三重保障（在 SIGABRT 和 VEH 重启之外）。
-    // 当应用因异常退出后，Windows Error Reporting 机制会自动重新启动应用。
-    // 优势：无需任何运行时处理，完全由操作系统管理。
-    // 注意：即使 VEH 和 SIGABRT 都未能成功重启，此机制仍能生效。
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn RegisterApplicationRestart(
-                pwzCommandLine: *const u16,
-                dwFlags: u32,
-            ) -> i32; // HRESULT
-        }
-        // 不限制重启原因（flags=0），允许在任何崩溃后重启
-        // 也可以使用 RESTART_NO_CRASH 等标志来限制，但这里我们允许所有情况
-        unsafe {
-            let result = RegisterApplicationRestart(std::ptr::null(), 0);
-            if result == 0 {
-                // S_OK
-                eprintln!("[cncoder] RegisterApplicationRestart 已注册（系统级自动重启保障）");
-            } else {
-                // 非 0 表示失败（如应用未打包、路径包含空格等），但这不是致命错误
-                eprintln!(
-                    "[cncoder] RegisterApplicationRestart 注册失败: HRESULT=0x{:08X}（非致命，继续启动）",
-                    result
-                );
-            }
         }
     }
 
@@ -8277,9 +8407,15 @@ pub fn run() {
     // 1. VEH 处理程序无法阻止非连续性异常（EXCEPTION_NONCONTINUABLE）
     //    因为 Windows 内核缓存了 NONCONTINUABLE 标志，VEH 无法清除它
     // 2. SIGABRT 信号在 abort() 调用 RaiseException 之前触发
-    // 3. 在 SIGABRT 信号处理程序中，调用 CreateProcessW 启动新进程实例
-    // 4. 返回后 abort() 调用 _exit(3) 终止当前进程
-    // 5. 新进程已启动，用户无感知
+    // 3. 在 SIGABRT 信号处理程序中，使用注册表崩溃计数器检查重启次数
+    // 4. 如果未超过限制，调用 CreateProcessW 启动新进程实例
+    // 5. 返回后 abort() 调用 _exit(3) 终止当前进程
+    // 6. 新进程已启动，用户无感知
+    //
+    // 使用注册表计数器的原因（替代文件级计数器）：
+    // - 文件级计数器在 VEH 上下文中 CreateFileW 可能失败（进程终止时）
+    // - 注册表 API 通过内核直接访问配置单元，更可靠
+    // - VEH 和 SIGABRT 使用相同的注册表路径，计数一致
     #[cfg(target_os = "windows")]
     {
         // SIGABRT 信号处理程序
@@ -8291,159 +8427,16 @@ pub fn run() {
                 return; // 已经在处理中，跳过
             }
 
-            // ── 文件级崩溃计数器 ──
-            // 检查并更新磁盘上的崩溃计数文件，防止跨进程实例的无限重启循环。
-            // 如果过去 60 秒内崩溃次数超过阈值，则放弃重启。
-            // 使用文件（而非仅内存原子变量）是因为：
-            // 1. 每次崩溃后进程都会终止，内存计数器会丢失
-            // 2. RegisterApplicationRestart 会启动全新的进程实例
-            // 3. 文件计数器可以跨进程实例持久化
-            //
-            // 所有 Windows API 使用直接 FFI 声明，避免堆分配和依赖初始化。
-            // 使用栈上固定大小数组而非 Vec。
-            {
-                // 在信号处理程序顶部声明所有需要的 FFI 函数
-                #[link(name = "kernel32")]
-                extern "system" {
-                    fn GetTempPathW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
-                    fn CreateFileW(
-                        lpFileName: *const u16,
-                        dwDesiredAccess: u32,
-                        dwShareMode: u32,
-                        lpSecurityAttributes: *const std::ffi::c_void,
-                        dwCreationDisposition: u32,
-                        dwFlagsAndAttributes: u32,
-                        hTemplateFile: *const std::ffi::c_void,
-                    ) -> isize;
-                    fn ReadFile(
-                        hFile: isize,
-                        lpBuffer: *mut std::ffi::c_void,
-                        nNumberOfBytesToRead: u32,
-                        lpNumberOfBytesRead: *mut u32,
-                        lpOverlapped: *const std::ffi::c_void,
-                    ) -> i32;
-                    fn WriteFile(
-                        hFile: isize,
-                        lpBuffer: *const std::ffi::c_void,
-                        nNumberOfBytesToWrite: u32,
-                        lpNumberOfBytesWritten: *mut u32,
-                        lpOverlapped: *const std::ffi::c_void,
-                    ) -> i32;
-                    fn CloseHandle(hObject: isize) -> i32;
-                    fn SetFilePointer(
-                        hFile: isize,
-                        lDistanceToMove: i32,
-                        lpDistanceToMoveHigh: *mut i32,
-                        dwMoveMethod: u32,
-                    ) -> u32;
-                    fn GetTickCount() -> u32;
-                    fn Sleep(dwMilliseconds: u32);
-                }
-
-                const GENERIC_READ: u32 = 0x80000000;
-                const GENERIC_WRITE: u32 = 0x40000000;
-                const FILE_SHARE_READ: u32 = 0x00000001;
-                const FILE_SHARE_WRITE: u32 = 0x00000002;
-                const OPEN_ALWAYS: u32 = 4;
-                const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
-                const INVALID_HANDLE_VALUE: isize = -1;
-                const FILE_BEGIN: u32 = 0;
-
-                // 获取临时目录路径（栈上固定缓冲区，无堆分配）
-                let mut temp_buf = [0u16; 260];
-                let temp_len = GetTempPathW(260, temp_buf.as_mut_ptr());
-                if temp_len > 0 && (temp_len as usize) < temp_buf.len() {
-                    // 构建崩溃计数器文件路径: %TEMP%\cncoder_crash_count
-                    // 使用栈上固定大小数组，将临时路径和文件名拼接
-                    let suffix: &[u16] = &[
-                        'c' as u16, 'n' as u16, 'c' as u16, 'o' as u16, 'd' as u16,
-                        'e' as u16, 'r' as u16, '_' as u16, 'c' as u16, 'r' as u16,
-                        'a' as u16, 's' as u16, 'h' as u16, '_' as u16, 'c' as u16,
-                        'o' as u16, 'u' as u16, 'n' as u16, 't' as u16, 0u16, // null terminator
-                    ];
-                    let mut counter_path_buf = [0u16; 280];
-                    let mut idx = 0usize;
-                    for i in 0..temp_len as usize {
-                        if idx < counter_path_buf.len() {
-                            counter_path_buf[idx] = temp_buf[i];
-                            idx += 1;
-                        }
-                    }
-                    for &c in suffix {
-                        if idx < counter_path_buf.len() {
-                            counter_path_buf[idx] = c;
-                            idx += 1;
-                        }
-                    }
-
-                    // 打开/创建计数器文件
-                    let mut count_data: [u8; 8] = [0u8; 8]; // 前4字节为计数，后4字节为时间戳
-                    let h_file = CreateFileW(
-                        counter_path_buf.as_ptr(),
-                        GENERIC_READ | GENERIC_WRITE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        std::ptr::null(),
-                        OPEN_ALWAYS,
-                        FILE_ATTRIBUTE_NORMAL,
-                        std::ptr::null(),
-                    );
-
-                    if h_file != INVALID_HANDLE_VALUE {
-                        let mut bytes_read: u32 = 0;
-                        let read_ok = ReadFile(
-                            h_file,
-                            count_data.as_mut_ptr() as *mut std::ffi::c_void,
-                            8,
-                            &mut bytes_read,
-                            std::ptr::null(),
-                        );
-
-                        let (mut crash_count, mut last_time) = if read_ok != 0 && bytes_read == 8 {
-                            let c = u32::from_ne_bytes([count_data[0], count_data[1], count_data[2], count_data[3]]);
-                            let t = u32::from_ne_bytes([count_data[4], count_data[5], count_data[6], count_data[7]]);
-                            (c, t)
-                        } else {
-                            (0u32, 0u32)
-                        };
-
-                        let now = GetTickCount(); // 毫秒
-                        let now_sec = now / 1000;
-
-                        // 如果上次崩溃在 60 秒内，增加计数；否则重置
-                        if last_time > 0 && now_sec.wrapping_sub(last_time) < 60 {
-                            crash_count = crash_count.wrapping_add(1);
-                        } else {
-                            crash_count = 1;
-                        }
-                        last_time = now_sec;
-
-                        // 更新文件中的计数器
-                        count_data[0..4].copy_from_slice(&crash_count.to_ne_bytes());
-                        count_data[4..8].copy_from_slice(&last_time.to_ne_bytes());
-                        SetFilePointer(h_file, 0, std::ptr::null_mut(), FILE_BEGIN);
-                        let mut written: u32 = 0;
-                        WriteFile(
-                            h_file,
-                            count_data.as_ptr() as *const std::ffi::c_void,
-                            8,
-                            &mut written,
-                            std::ptr::null(),
-                        );
-                        CloseHandle(h_file);
-
-                        // 如果过去 60 秒内崩溃超过 3 次，放弃重启
-                        if crash_count > 3 {
-                            const MSG: &[u8] = b"[SIGABRT] too many crashes in 60s, giving up restart\n";
-                            let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
-                            return;
-                        }
-                    }
-                }
+            // ── 注册表级崩溃计数器 ──
+            // 使用 HKCU\Software\CnCoder\CrashCounter 注册表值进行跨进程崩溃计数，
+            // 与 VEH 处理程序使用相同的注册表计数器，确保计数一致。
+            // 注册表 API 在信号处理程序上下文中也是安全的（不需要堆分配）。
+            if !check_registry_crash_counter() {
+                // 注册表计数器返回 false 表示超过重启限制
+                return;
             }
 
             // 延迟 2 秒再重启，避免紧耦合的崩溃循环
-            // 在信号处理程序中使用 Sleep 是安全的（不会阻塞关键资源）
-            // 单独声明 Sleep，因为之前的 extern block 在内部作用域中
             #[link(name = "kernel32")]
             extern "system" {
                 fn Sleep(dwMilliseconds: u32);
@@ -8514,7 +8507,7 @@ pub fn run() {
     // 不使用 --single-process 模式，因为测试显示该模式反而增加崩溃频率。
     // 使用 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 环境变量，Tauri 2 的 WebView2 会读取此变量。
     {
-        let additional_flags = "--disable-gpu --disable-software-rasterizer --disable-accelerated-2d-canvas --disable-accelerated-video-decode --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-networking --disable-sync --disable-extensions --disable-component-update --no-experiments --num-raster-threads=1 --renderer-process-limit=1 --disable-features=VizDisplayCompositor,TranslateUI,BackgroundMode,OptimizationGuideModelDownloading,MediaRouter,UseSkiaRenderer";
+        let additional_flags = "--disable-gpu --disable-software-rasterizer --disable-accelerated-2d-canvas --disable-accelerated-video-decode --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-networking --disable-sync --disable-extensions --disable-component-update --no-experiments --disable-field-trial-config --num-raster-threads=1 --renderer-process-limit=1 --disable-features=VizDisplayCompositor,TranslateUI,BackgroundMode,OptimizationGuideModelDownloading,MediaRouter,UseSkiaRenderer,Crashpad,RendererCodeIntegrity,ChromeCleanup,ChromeWhatsNewUI,ChromeLabs,InterestFeedContentSuggestions,MediaSession,MediaRemoting,PasswordGeneration,PasswordImport,PictureInPicture,PrivacySandboxSettings4,WebRTC,WebRtcHideLocalIpsWithMdns,WebRtcIPHandling,WebRtcRemoteEventLog,WebRtcTextLog,WebXr,WebXrArModule,WebXrHitTest,WebXrIncubations,WebXrInternals,WebXrPermissionsApi,WebXrPlanarDetection";
         let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
         if !existing.contains("--disable-gpu") {
             let new_val = if existing.is_empty() {
