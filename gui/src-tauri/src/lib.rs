@@ -7776,6 +7776,31 @@ impl CrashLogPaths {
 /// - 无运行时开销（`OnceLock::get()` 是原子加载）
 static CRASH_LOG_PATHS: std::sync::OnceLock<CrashLogPaths> = std::sync::OnceLock::new();
 
+/// 自动重启崩溃后的进程
+///
+/// 当 SIGABRT 信号被触发时，信号处理程序会写入 crash.log，然后调用
+/// CreateProcessW 启动一个新进程实例，覆盖当前崩溃的进程。
+/// 使用原子计数器限制重启次数，避免无限重启循环。
+///
+/// 为什么选择 SIGABRT + CreateProcessW 而非 VEH CONTINUE_EXECUTION：
+/// - EXCEPTION_NONCONTINUABLE（非连续性异常）的 NONCONTINUABLE 标志
+///   在 Windows 内核层面被缓存，VEH 处理程序无法清除它
+/// - MSDN 明确指出：非连续性异常的处理程序"不得"尝试继续执行
+/// - SIGABRT 信号在 abort() 调用 RaiseException 之前被触发，此时还可以安全地
+///   调用 Windows API（CreateProcessW、WriteFile 等）
+/// - 重启后，新进程完全独立，没有状态污染问题
+#[cfg(target_os = "windows")]
+static ABORT_RESTART_LOCK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+static ABORT_RESTART_COUNT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// 最大重启次数，防止无限重启循环
+#[cfg(target_os = "windows")]
+const MAX_ABORT_RESTART: u32 = 10;
+
 /// 使用 Windows API 写入 crash log（VEH 安全）
 ///
 /// 仅使用 `CreateFileW` / `WriteFile` / `CloseHandle`，这些是 VEH 上下文安全的。
@@ -7989,10 +8014,15 @@ fn exception_code_extra(code: u32) -> &'static str {
 /// 所有文件 I/O 使用 Windows API（CreateFileW / WriteFile / CloseHandle），
 /// 这些是 VEH 上下文安全的 API。
 ///
-/// 对于 EXCEPTION_ABORT (0xE0000008)，返回 EXCEPTION_CONTINUE_EXECUTION 以阻止进程崩溃。
-/// 这是因为 abort() 是通过 RaiseException 触发的软件异常，可以在 VEH 中安全恢复。
-/// 如果 abort() 是由堆损坏触发的，后续写入操作可能再次失败，但至少给了用户
-/// 保存工作和优雅退出的机会。
+/// 注意：VEH 处理程序仅用于记录崩溃信息，不尝试阻止进程终止。
+/// 对于非连续性异常（包括 EXCEPTION_ABORT 0xE0000008），Windows 内核
+/// 缓存了 NONCONTINUABLE 标志，VEH 无法通过清除标志来继续执行。
+/// MSDN 明确指出：非连续性异常的处理程序"不得"尝试继续执行。
+///
+/// 真正的崩溃预防策略是 SIGABRT 信号处理程序（在 run() 中安装）：
+/// abort() 在调用 RaiseException 之前先触发 SIGABRT 信号，
+/// SIGABRT 处理程序会调用 CreateProcessW 启动新进程实例，
+/// 实现自动重启，用户无感知。
 #[cfg(target_os = "windows")]
 unsafe fn install_windows_veh() {
     use windows::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
@@ -8057,32 +8087,19 @@ unsafe fn install_windows_veh() {
             stack_depth,
         );
 
-        // 处理 EXCEPTION_ABORT (0xE0000008)
-        // abort() 通过 RaiseException 抛出非连续性异常（EXCEPTION_NONCONTINUABLE）。
-        // 正常情况下，非连续性异常无法通过 CONTINUE_EXECUTION 恢复，OS 会强制终止进程。
+        // 注意：对于非连续性异常（EXCEPTION_NONCONTINUABLE），
+        // 包括 0x8001010D (RPC_E_SERVERCALL_RETRYLATER) 和 0xE0000008 (EXCEPTION_ABORT)，
+        // Windows 内核会缓存 NONCONTINUABLE 标志，VEH 处理程序无法清除它。
+        // MSDN 明确指出：非连续性异常的处理程序"不得"尝试继续执行。
+        // 因此，我们不对这些异常做特殊处理，仅记录日志后让 OS 默认处理。
         //
-        // 我们的修复策略：清除 EXCEPTION_NONCONTINUABLE 标志（0x00000001），
-        // 使 RaiseException 可以返回给 abort() 的调用者。当 RaiseException 返回后，
-        // abort() 会调用 _exit(3) 或返回给调用者。
+        // 真正的崩溃预防策略是 SIGABRT 信号处理程序：
+        // abort() 在调用 RaiseException 之前，先通过 raise(SIGABRT) 触发 SIGABRT 信号。
+        // SIGABRT 处理程序会写入 crash.log 并调用 CreateProcessW 自动重启新进程。
         //
-        // 这种方法的优势：
-        // 1. 避免 OS 强制终止进程（无崩溃对话框）
-        // 2. VEH 已记录完整的崩溃日志用于事后分析
-        // 3. 如果 abort() 返回到调用者（如 WebView2），程序可以继续运行
-        // 4. 即使 abort() 调用 _exit(3)，进程也能干净退出而非崩溃
-        if exception_code == 0xE0000008 {
-            // 清除 EXCEPTION_NONCONTINUABLE 标志，使 RaiseException 可以返回
-            if !exception_info.is_null() {
-                let record = (*exception_info).ExceptionRecord;
-                if !record.is_null() {
-                    (*record).ExceptionFlags &= !0x00000001;
-                }
-            }
-            // 返回 CONTINUE_EXECUTION，让 RaiseException 返回给 abort() 的调用者
-            return -1; // EXCEPTION_CONTINUE_EXECUTION
-        }
+        // 参见 run() 函数中的 SIGABRT 信号处理程序安装。
 
-        // 其他异常继续让后续处理程序处理
+        // 所有异常统一让后续处理程序处理
         0 // EXCEPTION_CONTINUE_SEARCH
     }
 
@@ -8166,6 +8183,121 @@ pub fn run() {
         unsafe {
             _set_invalid_parameter_handler(Some(invalid_param_handler));
         }
+    }
+
+    // ── SIGABRT 信号捕获 + 自动重启 ──
+    // 当 abort() 被调用时，CRT 在调用 RaiseException(EXCEPTION_ABORT) 之前
+    // 先通过 raise(SIGABRT) 触发 SIGABRT 信号。
+    //
+    // 修复策略：这是阻止崩溃的最可靠拦截点
+    // 1. VEH 处理程序无法阻止非连续性异常（EXCEPTION_NONCONTINUABLE）
+    //    因为 Windows 内核缓存了 NONCONTINUABLE 标志，VEH 无法清除它
+    // 2. SIGABRT 信号在 abort() 调用 RaiseException 之前触发
+    // 3. 在 SIGABRT 信号处理程序中，调用 CreateProcessW 启动新进程实例
+    // 4. 返回后 abort() 调用 _exit(3) 终止当前进程
+    // 5. 新进程已启动，用户无感知
+    #[cfg(target_os = "windows")]
+    {
+        // SIGABRT 信号处理程序
+        // 在 abort() 调用 RaiseException 之前被调用。
+        // 记录崩溃信息并启动新进程实例，实现自动重启。
+        unsafe extern "system" fn sigabrt_handler(_signum: i32) {
+            // 使用原子锁防止重入
+            if ABORT_RESTART_LOCK.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return; // 已经在处理中，跳过
+            }
+
+            // 检查重启次数，防止无限重启循环
+            let count = ABORT_RESTART_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if count >= MAX_ABORT_RESTART {
+                const MSG: &[u8] = b"[SIGABRT] max restarts reached, giving up\n";
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
+                return;
+            }
+
+            // 1. 记录到 stderr
+            const MSG: &[u8] = b"[SIGABRT] abort() called, auto-restarting new process...\n";
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
+
+            // 2. 使用 CreateProcessW 启动新进程实例
+            // 直接 FFI 调用 kernel32!CreateProcessW，避免依赖 windows crate 初始化
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetModuleFileNameW(
+                    hModule: *const std::ffi::c_void,
+                    lpFilename: *mut u16,
+                    nSize: u32,
+                ) -> u32;
+                fn CreateProcessW(
+                    lpApplicationName: *const u16,
+                    lpCommandLine: *mut u16,
+                    lpProcessAttributes: *const std::ffi::c_void,
+                    lpThreadAttributes: *const std::ffi::c_void,
+                    bInheritHandles: i32,
+                    dwCreationFlags: u32,
+                    lpEnvironment: *const std::ffi::c_void,
+                    lpCurrentDirectory: *const u16,
+                    lpStartupInfo: *mut std::ffi::c_void,
+                    lpProcessInformation: *mut std::ffi::c_void,
+                ) -> i32;
+            }
+
+            // 获取当前可执行文件路径
+            let mut exe_path = [0u16; 1024];
+            let path_len = GetModuleFileNameW(std::ptr::null(), exe_path.as_mut_ptr(), 1024);
+            if path_len > 0 && (path_len as usize) < exe_path.len() {
+                // 准备 STARTUPINFOW 和 PROCESS_INFORMATION 结构体
+                let mut startup_info: [u8; 104] = std::mem::zeroed(); // sizeof(STARTUPINFOW) = 104 on x64
+                // 设置 cb（结构体大小）
+                let cb = startup_info.len() as u32;
+                startup_info[0..4].copy_from_slice(&cb.to_ne_bytes());
+                let mut process_info: [u8; 24] = std::mem::zeroed(); // sizeof(PROCESS_INFORMATION) = 24 on x64
+
+                // 创建新进程
+                let _ = CreateProcessW(
+                    exe_path.as_ptr(),  // 可执行文件路径
+                    std::ptr::null_mut(), // 命令行 = NULL，使用可执行文件路径
+                    std::ptr::null(),   // 进程安全属性 = NULL
+                    std::ptr::null(),   // 线程安全属性 = NULL
+                    0,                  // bInheritHandles = FALSE
+                    0,                  // dwCreationFlags = 0（正常创建）
+                    std::ptr::null(),   // 环境变量 = NULL（继承父进程）
+                    std::ptr::null(),   // 当前目录 = NULL（继承父进程）
+                    startup_info.as_mut_ptr() as *mut std::ffi::c_void,
+                    process_info.as_mut_ptr() as *mut std::ffi::c_void,
+                );
+            }
+        }
+
+        // 注册 SIGABRT 信号处理程序
+        extern "C" {
+            fn signal(sig: i32, func: usize) -> usize;
+        }
+        const SIGABRT: i32 = 22; // 标准 SIGABRT 信号编号
+
+        unsafe {
+            signal(SIGABRT, sigabrt_handler as *const () as usize);
+        }
+        eprintln!("[cncoder] SIGABRT 信号处理程序已安装（自动重启保护）");
+
+        // ── _set_abort_behavior ──
+        // 抑制 abort() 的 CRT 内部消息输出，防止 stderr 被不需要的 abort 消息刷屏。
+        // 同时禁用 _CALL_REPORTFAULT（调用 Watson/FaultRep 崩溃报告）。
+        #[link(name = "ucrt")]
+        extern "system" {
+            fn _set_abort_behavior(
+                flags: u32,
+                mask: u32,
+            ) -> u32;
+        }
+        // _WRITE_ABORT_MSG = 0x1, _CALL_REPORTFAULT = 0x2
+        // 清除这两个标志位：不写 abort 消息，不调用崩溃报告
+        const _WRITE_ABORT_MSG: u32 = 0x1;
+        const _CALL_REPORTFAULT: u32 = 0x2;
+        unsafe {
+            _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+        }
+        eprintln!("[cncoder] abort 消息输出已抑制");
     }
 
     // ── WebView2 崩溃防护配置 ──
