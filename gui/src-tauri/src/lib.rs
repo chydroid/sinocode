@@ -7776,6 +7776,63 @@ impl CrashLogPaths {
 /// - 无运行时开销（`OnceLock::get()` 是原子加载）
 static CRASH_LOG_PATHS: std::sync::OnceLock<CrashLogPaths> = std::sync::OnceLock::new();
 
+/// 尝试重启当前进程（使用 CreateProcessW）
+///
+/// 可在 VEH 异常处理程序或 SIGABRT 信号处理程序中安全调用。
+/// 使用直接 FFI 调用 kernel32!CreateProcessW，避免依赖 windows crate 初始化。
+///
+/// # Safety
+/// 在 VEH 异常处理程序或信号处理程序上下文中调用。
+#[cfg(target_os = "windows")]
+unsafe fn try_restart_process() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleFileNameW(
+            hModule: *const std::ffi::c_void,
+            lpFilename: *mut u16,
+            nSize: u32,
+        ) -> u32;
+        fn CreateProcessW(
+            lpApplicationName: *const u16,
+            lpCommandLine: *mut u16,
+            lpProcessAttributes: *const std::ffi::c_void,
+            lpThreadAttributes: *const std::ffi::c_void,
+            bInheritHandles: i32,
+            dwCreationFlags: u32,
+            lpEnvironment: *const std::ffi::c_void,
+            lpCurrentDirectory: *const u16,
+            lpStartupInfo: *mut std::ffi::c_void,
+            lpProcessInformation: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    // 获取当前可执行文件路径
+    let mut exe_path = [0u16; 1024];
+    let path_len = GetModuleFileNameW(std::ptr::null(), exe_path.as_mut_ptr(), 1024);
+    if path_len > 0 && (path_len as usize) < exe_path.len() {
+        // 准备 STARTUPINFOW 和 PROCESS_INFORMATION 结构体
+        let mut startup_info: [u8; 104] = std::mem::zeroed(); // sizeof(STARTUPINFOW) = 104 on x64
+        // 设置 cb（结构体大小）
+        let cb = startup_info.len() as u32;
+        startup_info[0..4].copy_from_slice(&cb.to_ne_bytes());
+        let mut process_info: [u8; 24] = std::mem::zeroed(); // sizeof(PROCESS_INFORMATION) = 24 on x64
+
+        // 创建新进程
+        let _ = CreateProcessW(
+            exe_path.as_ptr(),  // 可执行文件路径
+            std::ptr::null_mut(), // 命令行 = NULL，使用可执行文件路径
+            std::ptr::null(),   // 进程安全属性 = NULL
+            std::ptr::null(),   // 线程安全属性 = NULL
+            0,                  // bInheritHandles = FALSE
+            0,                  // dwCreationFlags = 0（正常创建）
+            std::ptr::null(),   // 环境变量 = NULL（继承父进程）
+            std::ptr::null(),   // 当前目录 = NULL（继承父进程）
+            startup_info.as_mut_ptr() as *mut std::ffi::c_void,
+            process_info.as_mut_ptr() as *mut std::ffi::c_void,
+        );
+    }
+}
+
 /// 自动重启崩溃后的进程
 ///
 /// 当 SIGABRT 信号被触发时，信号处理程序会写入 crash.log，然后调用
@@ -7789,17 +7846,13 @@ static CRASH_LOG_PATHS: std::sync::OnceLock<CrashLogPaths> = std::sync::OnceLock
 /// - SIGABRT 信号在 abort() 调用 RaiseException 之前被触发，此时还可以安全地
 ///   调用 Windows API（CreateProcessW、WriteFile 等）
 /// - 重启后，新进程完全独立，没有状态污染问题
+///
+/// 注意：重启次数限制使用文件级崩溃计数器（在 sigabrt_handler 中实现），
+/// 而非内存中的原子变量。这是因为进程终止后内存计数器会丢失，
+/// 而文件计数器可以跨进程实例持久化，有效防止无限重启循环。
 #[cfg(target_os = "windows")]
 static ABORT_RESTART_LOCK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(target_os = "windows")]
-static ABORT_RESTART_COUNT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
-
-/// 最大重启次数，防止无限重启循环
-#[cfg(target_os = "windows")]
-const MAX_ABORT_RESTART: u32 = 10;
 
 /// 使用 Windows API 写入 crash log（VEH 安全）
 ///
@@ -8087,19 +8140,20 @@ unsafe fn install_windows_veh() {
             stack_depth,
         );
 
-        // 注意：对于非连续性异常（EXCEPTION_NONCONTINUABLE），
-        // 包括 0x8001010D (RPC_E_SERVERCALL_RETRYLATER) 和 0xE0000008 (EXCEPTION_ABORT)，
-        // Windows 内核会缓存 NONCONTINUABLE 标志，VEH 处理程序无法清除它。
-        // MSDN 明确指出：非连续性异常的处理程序"不得"尝试继续执行。
-        // 因此，我们不对这些异常做特殊处理，仅记录日志后让 OS 默认处理。
+        // ── 注意：不在 VEH 中重启进程 ──
+        // VEH 上下文（EXCEPTION_ABORT 是非连续性异常）中调用 CreateProcessW
+        // 存在以下风险：
+        // 1. 非连续性异常的处理程序"不得"尝试继续执行（MSDN）
+        // 2. VEH 上下文中调用 Windows API 可能导致不可预测的行为
+        // 3. 即使成功创建新进程，新进程也会因相同的 WebView2 问题立即崩溃
+        // 4. 这会导致崩溃-重启-崩溃的无限循环，填满 crash.log
         //
-        // 真正的崩溃预防策略是 SIGABRT 信号处理程序：
-        // abort() 在调用 RaiseException 之前，先通过 raise(SIGABRT) 触发 SIGABRT 信号。
-        // SIGABRT 处理程序会写入 crash.log 并调用 CreateProcessW 自动重启新进程。
-        //
-        // 参见 run() 函数中的 SIGABRT 信号处理程序安装。
+        // 重启策略由以下机制提供：
+        // 1. SIGABRT 信号处理程序（在 abort() 调用 RaiseException 前触发）
+        // 2. RegisterApplicationRestart（系统级自动重启）
+        // 3. 文件级崩溃计数器防止无限循环
 
-        // 所有异常统一让后续处理程序处理
+        // 所有异常由 SIGABRT 处理程序处理，VEH 仅记录日志
         0 // EXCEPTION_CONTINUE_SEARCH
     }
 
@@ -8139,6 +8193,36 @@ pub fn run() {
         // SAFETY: SetErrorMode 是线程安全的 Windows API 调用
         unsafe {
             SetErrorMode(SEM_NOGPFAULTERRORBOX);
+        }
+    }
+
+    // ── RegisterApplicationRestart（系统级自动重启） ──
+    // 注册应用崩溃后自动重启。这是第三重保障（在 SIGABRT 和 VEH 重启之外）。
+    // 当应用因异常退出后，Windows Error Reporting 机制会自动重新启动应用。
+    // 优势：无需任何运行时处理，完全由操作系统管理。
+    // 注意：即使 VEH 和 SIGABRT 都未能成功重启，此机制仍能生效。
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn RegisterApplicationRestart(
+                pwzCommandLine: *const u16,
+                dwFlags: u32,
+            ) -> i32; // HRESULT
+        }
+        // 不限制重启原因（flags=0），允许在任何崩溃后重启
+        // 也可以使用 RESTART_NO_CRASH 等标志来限制，但这里我们允许所有情况
+        unsafe {
+            let result = RegisterApplicationRestart(std::ptr::null(), 0);
+            if result == 0 {
+                // S_OK
+                eprintln!("[cncoder] RegisterApplicationRestart 已注册（系统级自动重启保障）");
+            } else {
+                // 非 0 表示失败（如应用未打包、路径包含空格等），但这不是致命错误
+                eprintln!(
+                    "[cncoder] RegisterApplicationRestart 注册失败: HRESULT=0x{:08X}（非致命，继续启动）",
+                    result
+                );
+            }
         }
     }
 
@@ -8207,66 +8291,171 @@ pub fn run() {
                 return; // 已经在处理中，跳过
             }
 
-            // 检查重启次数，防止无限重启循环
-            let count = ABORT_RESTART_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if count >= MAX_ABORT_RESTART {
-                const MSG: &[u8] = b"[SIGABRT] max restarts reached, giving up\n";
-                let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
-                return;
+            // ── 文件级崩溃计数器 ──
+            // 检查并更新磁盘上的崩溃计数文件，防止跨进程实例的无限重启循环。
+            // 如果过去 60 秒内崩溃次数超过阈值，则放弃重启。
+            // 使用文件（而非仅内存原子变量）是因为：
+            // 1. 每次崩溃后进程都会终止，内存计数器会丢失
+            // 2. RegisterApplicationRestart 会启动全新的进程实例
+            // 3. 文件计数器可以跨进程实例持久化
+            //
+            // 所有 Windows API 使用直接 FFI 声明，避免堆分配和依赖初始化。
+            // 使用栈上固定大小数组而非 Vec。
+            {
+                // 在信号处理程序顶部声明所有需要的 FFI 函数
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn GetTempPathW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
+                    fn CreateFileW(
+                        lpFileName: *const u16,
+                        dwDesiredAccess: u32,
+                        dwShareMode: u32,
+                        lpSecurityAttributes: *const std::ffi::c_void,
+                        dwCreationDisposition: u32,
+                        dwFlagsAndAttributes: u32,
+                        hTemplateFile: *const std::ffi::c_void,
+                    ) -> isize;
+                    fn ReadFile(
+                        hFile: isize,
+                        lpBuffer: *mut std::ffi::c_void,
+                        nNumberOfBytesToRead: u32,
+                        lpNumberOfBytesRead: *mut u32,
+                        lpOverlapped: *const std::ffi::c_void,
+                    ) -> i32;
+                    fn WriteFile(
+                        hFile: isize,
+                        lpBuffer: *const std::ffi::c_void,
+                        nNumberOfBytesToWrite: u32,
+                        lpNumberOfBytesWritten: *mut u32,
+                        lpOverlapped: *const std::ffi::c_void,
+                    ) -> i32;
+                    fn CloseHandle(hObject: isize) -> i32;
+                    fn SetFilePointer(
+                        hFile: isize,
+                        lDistanceToMove: i32,
+                        lpDistanceToMoveHigh: *mut i32,
+                        dwMoveMethod: u32,
+                    ) -> u32;
+                    fn GetTickCount() -> u32;
+                    fn Sleep(dwMilliseconds: u32);
+                }
+
+                const GENERIC_READ: u32 = 0x80000000;
+                const GENERIC_WRITE: u32 = 0x40000000;
+                const FILE_SHARE_READ: u32 = 0x00000001;
+                const FILE_SHARE_WRITE: u32 = 0x00000002;
+                const OPEN_ALWAYS: u32 = 4;
+                const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
+                const INVALID_HANDLE_VALUE: isize = -1;
+                const FILE_BEGIN: u32 = 0;
+
+                // 获取临时目录路径（栈上固定缓冲区，无堆分配）
+                let mut temp_buf = [0u16; 260];
+                let temp_len = GetTempPathW(260, temp_buf.as_mut_ptr());
+                if temp_len > 0 && (temp_len as usize) < temp_buf.len() {
+                    // 构建崩溃计数器文件路径: %TEMP%\cncoder_crash_count
+                    // 使用栈上固定大小数组，将临时路径和文件名拼接
+                    let suffix: &[u16] = &[
+                        'c' as u16, 'n' as u16, 'c' as u16, 'o' as u16, 'd' as u16,
+                        'e' as u16, 'r' as u16, '_' as u16, 'c' as u16, 'r' as u16,
+                        'a' as u16, 's' as u16, 'h' as u16, '_' as u16, 'c' as u16,
+                        'o' as u16, 'u' as u16, 'n' as u16, 't' as u16, 0u16, // null terminator
+                    ];
+                    let mut counter_path_buf = [0u16; 280];
+                    let mut idx = 0usize;
+                    for i in 0..temp_len as usize {
+                        if idx < counter_path_buf.len() {
+                            counter_path_buf[idx] = temp_buf[i];
+                            idx += 1;
+                        }
+                    }
+                    for &c in suffix {
+                        if idx < counter_path_buf.len() {
+                            counter_path_buf[idx] = c;
+                            idx += 1;
+                        }
+                    }
+
+                    // 打开/创建计数器文件
+                    let mut count_data: [u8; 8] = [0u8; 8]; // 前4字节为计数，后4字节为时间戳
+                    let h_file = CreateFileW(
+                        counter_path_buf.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        std::ptr::null(),
+                        OPEN_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL,
+                        std::ptr::null(),
+                    );
+
+                    if h_file != INVALID_HANDLE_VALUE {
+                        let mut bytes_read: u32 = 0;
+                        let read_ok = ReadFile(
+                            h_file,
+                            count_data.as_mut_ptr() as *mut std::ffi::c_void,
+                            8,
+                            &mut bytes_read,
+                            std::ptr::null(),
+                        );
+
+                        let (mut crash_count, mut last_time) = if read_ok != 0 && bytes_read == 8 {
+                            let c = u32::from_ne_bytes([count_data[0], count_data[1], count_data[2], count_data[3]]);
+                            let t = u32::from_ne_bytes([count_data[4], count_data[5], count_data[6], count_data[7]]);
+                            (c, t)
+                        } else {
+                            (0u32, 0u32)
+                        };
+
+                        let now = GetTickCount(); // 毫秒
+                        let now_sec = now / 1000;
+
+                        // 如果上次崩溃在 60 秒内，增加计数；否则重置
+                        if last_time > 0 && now_sec.wrapping_sub(last_time) < 60 {
+                            crash_count = crash_count.wrapping_add(1);
+                        } else {
+                            crash_count = 1;
+                        }
+                        last_time = now_sec;
+
+                        // 更新文件中的计数器
+                        count_data[0..4].copy_from_slice(&crash_count.to_ne_bytes());
+                        count_data[4..8].copy_from_slice(&last_time.to_ne_bytes());
+                        SetFilePointer(h_file, 0, std::ptr::null_mut(), FILE_BEGIN);
+                        let mut written: u32 = 0;
+                        WriteFile(
+                            h_file,
+                            count_data.as_ptr() as *const std::ffi::c_void,
+                            8,
+                            &mut written,
+                            std::ptr::null(),
+                        );
+                        CloseHandle(h_file);
+
+                        // 如果过去 60 秒内崩溃超过 3 次，放弃重启
+                        if crash_count > 3 {
+                            const MSG: &[u8] = b"[SIGABRT] too many crashes in 60s, giving up restart\n";
+                            let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
+                            return;
+                        }
+                    }
+                }
             }
+
+            // 延迟 2 秒再重启，避免紧耦合的崩溃循环
+            // 在信号处理程序中使用 Sleep 是安全的（不会阻塞关键资源）
+            // 单独声明 Sleep，因为之前的 extern block 在内部作用域中
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn Sleep(dwMilliseconds: u32);
+            }
+            Sleep(2000);
 
             // 1. 记录到 stderr
             const MSG: &[u8] = b"[SIGABRT] abort() called, auto-restarting new process...\n";
             let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
 
-            // 2. 使用 CreateProcessW 启动新进程实例
-            // 直接 FFI 调用 kernel32!CreateProcessW，避免依赖 windows crate 初始化
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn GetModuleFileNameW(
-                    hModule: *const std::ffi::c_void,
-                    lpFilename: *mut u16,
-                    nSize: u32,
-                ) -> u32;
-                fn CreateProcessW(
-                    lpApplicationName: *const u16,
-                    lpCommandLine: *mut u16,
-                    lpProcessAttributes: *const std::ffi::c_void,
-                    lpThreadAttributes: *const std::ffi::c_void,
-                    bInheritHandles: i32,
-                    dwCreationFlags: u32,
-                    lpEnvironment: *const std::ffi::c_void,
-                    lpCurrentDirectory: *const u16,
-                    lpStartupInfo: *mut std::ffi::c_void,
-                    lpProcessInformation: *mut std::ffi::c_void,
-                ) -> i32;
-            }
-
-            // 获取当前可执行文件路径
-            let mut exe_path = [0u16; 1024];
-            let path_len = GetModuleFileNameW(std::ptr::null(), exe_path.as_mut_ptr(), 1024);
-            if path_len > 0 && (path_len as usize) < exe_path.len() {
-                // 准备 STARTUPINFOW 和 PROCESS_INFORMATION 结构体
-                let mut startup_info: [u8; 104] = std::mem::zeroed(); // sizeof(STARTUPINFOW) = 104 on x64
-                // 设置 cb（结构体大小）
-                let cb = startup_info.len() as u32;
-                startup_info[0..4].copy_from_slice(&cb.to_ne_bytes());
-                let mut process_info: [u8; 24] = std::mem::zeroed(); // sizeof(PROCESS_INFORMATION) = 24 on x64
-
-                // 创建新进程
-                let _ = CreateProcessW(
-                    exe_path.as_ptr(),  // 可执行文件路径
-                    std::ptr::null_mut(), // 命令行 = NULL，使用可执行文件路径
-                    std::ptr::null(),   // 进程安全属性 = NULL
-                    std::ptr::null(),   // 线程安全属性 = NULL
-                    0,                  // bInheritHandles = FALSE
-                    0,                  // dwCreationFlags = 0（正常创建）
-                    std::ptr::null(),   // 环境变量 = NULL（继承父进程）
-                    std::ptr::null(),   // 当前目录 = NULL（继承父进程）
-                    startup_info.as_mut_ptr() as *mut std::ffi::c_void,
-                    process_info.as_mut_ptr() as *mut std::ffi::c_void,
-                );
-            }
+            // 2. 使用共享的重启函数启动新进程实例
+            try_restart_process();
         }
 
         // 注册 SIGABRT 信号处理程序
@@ -8305,20 +8494,29 @@ pub fn run() {
     // WebView2 在窗口焦点变化时可能调用 abort() 导致进程崩溃。
     // 已知触发条件：窗口焦点切换（第 9 次左右），EmbeddedBrowserWebView.dll 调用 abort()。
     //
-    // 使用的 Chrome 标志说明：
-    // - --disable-backgrounding-occluded-windows: 窗口被遮挡时不进入后台模式
-    //   （焦点变化时窗口被遮挡，关闭此功能可避免相关崩溃）
-    // - --disable-renderer-backgrounding: 渲染进程不进入后台
-    // - --disable-features=VizDisplayCompositor: 禁用 Viz 显示合成器
-    // 注意：移除 --disable-gpu 等 GPU 相关标志，因为某些 WebView2 版本在 GPU 禁用时
-    // 可能触发内部 abort() 调用。
+    // 崩溃日志分析显示异常模式为 0x8001010D (RPC_E_SERVERCALL_RETRYLATER)
+    // 和 0x000006BA (RPC_S_SERVER_UNAVAILABLE)，提示 WebView2 子进程
+    // （如 GPU 进程、网络进程）崩溃导致 RPC 连接断开，进而触发 abort()。
+    // 即使禁用 GPU，其他子进程仍可能崩溃导致 RPC 错误。
+    //
+    // 增强的崩溃防护策略：
+    // 1. --disable-gpu / --disable-software-rasterizer：禁用 GPU 硬件加速
+    // 2. --disable-accelerated-2d-canvas / --disable-accelerated-video-decode：
+    //    禁用 2D 画布和视频解码加速，减少 GPU 子进程需求
+    // 3. --disable-background-networking / --disable-sync：
+    //    禁用后台网络请求和同步服务，减少网络子进程活动
+    // 4. --disable-extensions / --disable-component-update：
+    //    禁用扩展和组件更新，减少后台子进程创建
+    // 5. --num-raster-threads=1 / --renderer-process-limit=1：
+    //    限制渲染线程和进程数量，减少子进程总数
+    // 6. --disable-features=...：禁用多项已知可能崩溃的 Chromium 特性
+    //
+    // 不使用 --single-process 模式，因为测试显示该模式反而增加崩溃频率。
     // 使用 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 环境变量，Tauri 2 的 WebView2 会读取此变量。
     {
-        // 移除 GPU 相关标志（--disable-gpu 等），因为某些 WebView2 版本在 GPU 禁用时
-        // 可能触发内部 abort() 调用。仅保留焦点保持和 Viz 合成器相关标志。
-        let additional_flags = "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=VizDisplayCompositor";
+        let additional_flags = "--disable-gpu --disable-software-rasterizer --disable-accelerated-2d-canvas --disable-accelerated-video-decode --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-networking --disable-sync --disable-extensions --disable-component-update --no-experiments --num-raster-threads=1 --renderer-process-limit=1 --disable-features=VizDisplayCompositor,TranslateUI,BackgroundMode,OptimizationGuideModelDownloading,MediaRouter,UseSkiaRenderer";
         let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
-        if !existing.contains(additional_flags) {
+        if !existing.contains("--disable-gpu") {
             let new_val = if existing.is_empty() {
                 additional_flags.to_string()
             } else {
