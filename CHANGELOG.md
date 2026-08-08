@@ -4,6 +4,22 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.22] - 2026-08-09
+
+### 修复：WebView2 子进程崩溃导致的闪退（v2 增强防护）
+
+> 从 v1.0.19 到 v1.0.21 的 crash.log 分析确认了闪退的根本模式：WebView2 子进程（渲染器/GPU/网络）崩溃 → COM RPC 通道断裂（0x8001010D / 0x000006BA）→ 主进程调用 abort()（0xE0000008）。已有重启兜底机制有效但未解决子进程崩溃的根源。
+
+#### 修复-1: WebView2 崩溃防护 v2 增强
+- **根因**：WebView2 子进程（特别是 GPU 进程和沙箱 broker 进程）崩溃导致 RPC 通道断裂，主进程无法恢复而调用 abort()。
+- **修复**：新增 `--no-sandbox`（禁用沙箱 broker 进程，消除杀毒软件冲突源）、`--disable-site-isolation-trials`（减少子进程数量）、`--disable-background-timer-throttling`（防止后台定时器问题）、`--disable-ipc-flooding-protection`（防止 IPC 通道误杀）、`--in-process-gpu`（GPU 运行在浏览器进程内，消除 GPU 子进程）。新增 `--disable-features=NetworkService,NetworkServiceInProcess,MojoServiceManager` 减少进程间通信复杂度。
+- **文件**：`gui/src-tauri/src/lib.rs`。
+
+#### 修复-2: 崩溃计数器参数优化
+- **根因**：60s/3次的计数器窗口过于激进，导致重启后立即再次崩溃时计数器快速耗尽。
+- **修复**：窗口从 60s 扩展到 300s，阈值从 3 次提高到 5 次。重启延迟从 2000ms 提高到 5000ms，确保前一个 WebView2 子进程完全退出后再启动新进程。
+- **文件**：`gui/src-tauri/src/lib.rs`。
+
 ## [1.0.9] - 2026-08-04
 
 ### 修复：6 轮全面 Bug 审查成果

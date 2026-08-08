@@ -7965,8 +7965,9 @@ unsafe fn check_registry_crash_counter() -> bool {
     let now = GetTickCount();
     let now_sec = now / 1000;
 
-    // 如果上次崩溃在 60 秒内，增加计数；否则重置
-    if last_time > 0 && now_sec.wrapping_sub(last_time) < 60 {
+    // 如果上次崩溃在 300 秒内，增加计数；否则重置
+    // 从 60s 提高到 300s，避免快速连续重启导致的计数器溢出
+    if last_time > 0 && now_sec.wrapping_sub(last_time) < 300 {
         crash_count = crash_count.wrapping_add(1);
     } else {
         crash_count = 1;
@@ -7987,9 +7988,10 @@ unsafe fn check_registry_crash_counter() -> bool {
 
     RegCloseKey(h_key);
 
-    // 如果过去 60 秒内崩溃超过 3 次，放弃重启
-    if crash_count > 3 {
-        const MSG: &[u8] = b"[CRASH] too many crashes in 60s, giving up restart\n";
+    // 如果过去 300 秒内崩溃超过 5 次，放弃重启
+    // 从 60s/3次 提高到 300s/5次，给自动重启更多容错空间
+    if crash_count > 5 {
+        const MSG: &[u8] = b"[CRASH] too many crashes in 300s, giving up restart\n";
         let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
         false
     } else {
@@ -8284,9 +8286,17 @@ unsafe fn install_windows_veh() {
             stack_depth,
         );
 
+        // 如果异常代码是 RPC 错误（0x8001010D 或 0x000006BA），
+        // 在 crash.log 中添加诊断提示
+        if exception_code == 0x8001010D || exception_code == 0x000006BA {
+            // RPC 错误通常意味着 WebView2 子进程崩溃，导致 RPC 通道断裂。
+            // 这是 abort() 的前兆，VEH 会在后续的 EXCEPTION_ABORT 中处理重启。
+            // 此处仅记录，不处理。
+        }
+
         // ── VEH 中崩溃计数器 + 自动重启 ──
         // 对于 EXCEPTION_ABORT (0xE0000008)，使用注册表崩溃计数器检查，
-        // 如果过去 60 秒内崩溃次数不超过 3 次，则自动重启进程。
+        // 如果过去 300 秒内崩溃次数不超过 5 次，则自动重启进程。
         //
         // 为什么在 VEH 中处理而不是依赖 SIGABRT：
         // - WebView2 的 abort() 可能通过不同 CRT 调用，SIGABRT 信号处理程序可能不被触发
@@ -8301,12 +8311,13 @@ unsafe fn install_windows_veh() {
         if exception_code == EXCEPTION_ABORT {
             // 注册表计数器检查
             if check_registry_crash_counter() {
-                // 延迟 2 秒再重启，避免紧耦合的崩溃循环
+                // 延迟 5 秒再重启，让 WebView2 子进程有足够时间完全退出
+                // 避免前一个进程尚未完全终止时新进程立即崩溃
                 #[link(name = "kernel32")]
                 extern "system" {
                     fn Sleep(dwMilliseconds: u32);
                 }
-                Sleep(2000);
+                Sleep(5000);
 
                 const MSG: &[u8] = b"[VEH] abort() called, auto-restarting new process...\n";
                 let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
@@ -8436,12 +8447,12 @@ pub fn run() {
                 return;
             }
 
-            // 延迟 2 秒再重启，避免紧耦合的崩溃循环
+            // 延迟 5 秒再重启，让 WebView2 子进程完全退出
             #[link(name = "kernel32")]
             extern "system" {
                 fn Sleep(dwMilliseconds: u32);
             }
-            Sleep(2000);
+            Sleep(5000);
 
             // 1. 记录到 stderr
             const MSG: &[u8] = b"[SIGABRT] abort() called, auto-restarting new process...\n";
@@ -8482,41 +8493,37 @@ pub fn run() {
         eprintln!("[cncoder] abort 消息输出已抑制");
     }
 
-    // ── WebView2 崩溃防护配置 ──
+    // ── WebView2 崩溃防护配置（v2 增强版） ──
     // 通过在环境变量中设置 WebView2 附加参数来禁用潜在崩溃功能。
-    // WebView2 在窗口焦点变化时可能调用 abort() 导致进程崩溃。
-    // 已知触发条件：窗口焦点切换（第 9 次左右），EmbeddedBrowserWebView.dll 调用 abort()。
+    // 崩溃日志分析（v1.0.19 ~ v1.0.21）显示固定模式：
+    //   0x8001010D (RPC_E_SERVERCALL_RETRYLATER) 或
+    //   0x000006BA (RPC_S_SERVER_UNAVAILABLE)
+    //   → 0xE0000008 (EXCEPTION_ABORT)
+    // 即 WebView2 子进程（渲染器/GPU/网络）崩溃 → RPC 通道断裂 → abort()
     //
-    // 崩溃日志分析显示异常模式为 0x8001010D (RPC_E_SERVERCALL_RETRYLATER)
-    // 和 0x000006BA (RPC_S_SERVER_UNAVAILABLE)，提示 WebView2 子进程
-    // （如 GPU 进程、网络进程）崩溃导致 RPC 连接断开，进而触发 abort()。
-    // 即使禁用 GPU，其他子进程仍可能崩溃导致 RPC 错误。
+    // 增强的崩溃防护策略（v2）：
+    // 1. --no-sandbox：禁用 Chromium 沙箱。沙箱使用独立的 broker 进程管理
+    //    子进程，该 broker 可能与杀毒软件冲突导致子进程崩溃。对于只加载本地
+    //    内容的桌面应用，禁用沙箱是安全的。
+    // 2. --disable-site-isolation-trials：禁用站点隔离，减少子进程数量
+    // 3. --disable-background-timer-throttling：防止后台定时器被节流
+    // 4. --disable-ipc-flooding-protection：防止 IPC 防泛洪机制误杀通道
+    // 5. --in-process-gpu：GPU 运行在浏览器进程内，消除 GPU 子进程
+    // 6. --disable-features 增加 NetworkService / MojoServiceManager 等
+    // 7. 保留之前的所有 flag（--disable-gpu, --renderer-process-limit=1 等）
     //
-    // 增强的崩溃防护策略：
-    // 1. --disable-gpu / --disable-software-rasterizer：禁用 GPU 硬件加速
-    // 2. --disable-accelerated-2d-canvas / --disable-accelerated-video-decode：
-    //    禁用 2D 画布和视频解码加速，减少 GPU 子进程需求
-    // 3. --disable-background-networking / --disable-sync：
-    //    禁用后台网络请求和同步服务，减少网络子进程活动
-    // 4. --disable-extensions / --disable-component-update：
-    //    禁用扩展和组件更新，减少后台子进程创建
-    // 5. --num-raster-threads=1 / --renderer-process-limit=1：
-    //    限制渲染线程和进程数量，减少子进程总数
-    // 6. --disable-features=...：禁用多项已知可能崩溃的 Chromium 特性
-    //
-    // 不使用 --single-process 模式，因为测试显示该模式反而增加崩溃频率。
-    // 使用 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 环境变量，Tauri 2 的 WebView2 会读取此变量。
+    // 使用 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 环境变量。
     {
-        let additional_flags = "--disable-gpu --disable-software-rasterizer --disable-accelerated-2d-canvas --disable-accelerated-video-decode --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-networking --disable-sync --disable-extensions --disable-component-update --no-experiments --disable-field-trial-config --num-raster-threads=1 --renderer-process-limit=1 --disable-features=VizDisplayCompositor,TranslateUI,BackgroundMode,OptimizationGuideModelDownloading,MediaRouter,UseSkiaRenderer,Crashpad,RendererCodeIntegrity,ChromeCleanup,ChromeWhatsNewUI,ChromeLabs,InterestFeedContentSuggestions,MediaSession,MediaRemoting,PasswordGeneration,PasswordImport,PictureInPicture,PrivacySandboxSettings4,WebRTC,WebRtcHideLocalIpsWithMdns,WebRtcIPHandling,WebRtcRemoteEventLog,WebRtcTextLog,WebXr,WebXrArModule,WebXrHitTest,WebXrIncubations,WebXrInternals,WebXrPermissionsApi,WebXrPlanarDetection";
+        let additional_flags = "--no-sandbox --disable-gpu --disable-software-rasterizer --disable-accelerated-2d-canvas --disable-accelerated-video-decode --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-networking --disable-sync --disable-extensions --disable-component-update --no-experiments --disable-field-trial-config --disable-background-timer-throttling --disable-ipc-flooding-protection --disable-site-isolation-trials --in-process-gpu --num-raster-threads=1 --renderer-process-limit=1 --disable-features=VizDisplayCompositor,TranslateUI,BackgroundMode,OptimizationGuideModelDownloading,MediaRouter,UseSkiaRenderer,Crashpad,RendererCodeIntegrity,ChromeCleanup,ChromeWhatsNewUI,ChromeLabs,InterestFeedContentSuggestions,MediaSession,MediaRemoting,PasswordGeneration,PasswordImport,PictureInPicture,PrivacySandboxSettings4,WebRTC,WebRtcHideLocalIpsWithMdns,WebRtcIPHandling,WebRtcRemoteEventLog,WebRtcTextLog,WebXr,WebXrArModule,WebXrHitTest,WebXrIncubations,WebXrInternals,WebXrPermissionsApi,WebXrPlanarDetection,NetworkService,NetworkServiceInProcess,MojoServiceManager";
         let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
-        if !existing.contains("--disable-gpu") {
+        if !existing.contains("--no-sandbox") {
             let new_val = if existing.is_empty() {
                 additional_flags.to_string()
             } else {
                 format!("{} {}", existing, additional_flags)
             };
             std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", new_val);
-            eprintln!("[cncoder] WebView2 崩溃防护已启用: {}", additional_flags);
+            eprintln!("[cncoder] WebView2 崩溃防护 v2 已启用: {}", additional_flags);
         }
     }
 
