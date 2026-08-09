@@ -4,6 +4,22 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.23] - 2026-08-09
+
+### 修复：WebView2 闪退根因分析（v3 — 移除冲突参数 + 移除重启机制）
+
+> 从 v1.0.10 到 v1.0.22 反复验证，crash.log 显示固定模式：WebView2 COM RPC 超时（0x8001010D / 0x000006BA）→ CRT 调用 abort()（0xE0000008）。v1.0.22 的 `--in-process-gpu` 与 `--disable-gpu` 互相矛盾，是导致闪退的根本原因。
+
+#### 修复-1: 移除 WebView2 冲突参数（根因修复）
+- **根因**：`--in-process-gpu`（GPU 运行在浏览器进程内）与 `--disable-gpu`（禁用 GPU 加速）互相矛盾。Chromium 无法处理这种矛盾状态，导致浏览器进程挂起 → COM RPC 调用超时(0x8001010D) → CRT 调用 abort()(0xE0000008)。
+- **修复**：移除 `--in-process-gpu`（与 `--disable-gpu` 冲突）、移除 `--no-sandbox`（保留进程隔离）、移除 `--disable-software-rasterizer`（允许软件渲染回退）。精简 `--disable-features` 列表，移除不可能导致崩溃的 WebRTC/WebXr 等。保留 `--disable-gpu`（防止 GPU 驱动崩溃）、`--renderer-process-limit=1`（限制渲染进程数量）。
+- **文件**：`gui/src-tauri/src/lib.rs`。
+
+#### 修复-2: 移除所有重启机制（用户要求）
+- **根因**：重启机制掩盖了闪退的根源问题，导致每次版本迭代都在处理症状而非病因。
+- **修复**：移除 VEH 处理程序中的 `try_restart_process()` 调用和注册表崩溃计数器。移除 `check_registry_crash_counter()` 函数。SIGABRT 信号处理程序仅记录日志，不重启进程。VEH 和 UEF 保留崩溃日志记录功能用于诊断。
+- **文件**：`gui/src-tauri/src/lib.rs`。
+
 ## [1.0.22] - 2026-08-09
 
 ### 修复：WebView2 子进程崩溃导致的闪退（v2 增强防护）

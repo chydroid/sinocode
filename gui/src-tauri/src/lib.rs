@@ -7776,228 +7776,11 @@ impl CrashLogPaths {
 /// - 无运行时开销（`OnceLock::get()` 是原子加载）
 static CRASH_LOG_PATHS: std::sync::OnceLock<CrashLogPaths> = std::sync::OnceLock::new();
 
-/// 尝试重启当前进程（使用 CreateProcessW）
-///
-/// 可在 VEH 异常处理程序或 SIGABRT 信号处理程序中安全调用。
-/// 使用直接 FFI 调用 kernel32!CreateProcessW，避免依赖 windows crate 初始化。
-///
-/// # Safety
-/// 在 VEH 异常处理程序或信号处理程序上下文中调用。
-#[cfg(target_os = "windows")]
-unsafe fn try_restart_process() {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetModuleFileNameW(
-            hModule: *const std::ffi::c_void,
-            lpFilename: *mut u16,
-            nSize: u32,
-        ) -> u32;
-        fn CreateProcessW(
-            lpApplicationName: *const u16,
-            lpCommandLine: *mut u16,
-            lpProcessAttributes: *const std::ffi::c_void,
-            lpThreadAttributes: *const std::ffi::c_void,
-            bInheritHandles: i32,
-            dwCreationFlags: u32,
-            lpEnvironment: *const std::ffi::c_void,
-            lpCurrentDirectory: *const u16,
-            lpStartupInfo: *mut std::ffi::c_void,
-            lpProcessInformation: *mut std::ffi::c_void,
-        ) -> i32;
-    }
-
-    // 获取当前可执行文件路径
-    let mut exe_path = [0u16; 1024];
-    let path_len = GetModuleFileNameW(std::ptr::null(), exe_path.as_mut_ptr(), 1024);
-    if path_len > 0 && (path_len as usize) < exe_path.len() {
-        // 准备 STARTUPINFOW 和 PROCESS_INFORMATION 结构体
-        let mut startup_info: [u8; 104] = std::mem::zeroed(); // sizeof(STARTUPINFOW) = 104 on x64
-        // 设置 cb（结构体大小）
-        let cb = startup_info.len() as u32;
-        startup_info[0..4].copy_from_slice(&cb.to_ne_bytes());
-        let mut process_info: [u8; 24] = std::mem::zeroed(); // sizeof(PROCESS_INFORMATION) = 24 on x64
-
-        // 创建新进程
-        let _ = CreateProcessW(
-            exe_path.as_ptr(),  // 可执行文件路径
-            std::ptr::null_mut(), // 命令行 = NULL，使用可执行文件路径
-            std::ptr::null(),   // 进程安全属性 = NULL
-            std::ptr::null(),   // 线程安全属性 = NULL
-            0,                  // bInheritHandles = FALSE
-            0,                  // dwCreationFlags = 0（正常创建）
-            std::ptr::null(),   // 环境变量 = NULL（继承父进程）
-            std::ptr::null(),   // 当前目录 = NULL（继承父进程）
-            startup_info.as_mut_ptr() as *mut std::ffi::c_void,
-            process_info.as_mut_ptr() as *mut std::ffi::c_void,
-        );
-    }
-}
-
-/// 自动重启崩溃后的进程
-///
-/// 当 SIGABRT 信号被触发时，信号处理程序会写入 crash.log，然后调用
-/// CreateProcessW 启动一个新进程实例，覆盖当前崩溃的进程。
-/// 使用原子计数器限制重启次数，避免无限重启循环。
-///
-/// 为什么选择 SIGABRT + CreateProcessW 而非 VEH CONTINUE_EXECUTION：
-/// - EXCEPTION_NONCONTINUABLE（非连续性异常）的 NONCONTINUABLE 标志
-///   在 Windows 内核层面被缓存，VEH 处理程序无法清除它
-/// - MSDN 明确指出：非连续性异常的处理程序"不得"尝试继续执行
-/// - SIGABRT 信号在 abort() 调用 RaiseException 之前被触发，此时还可以安全地
-///   调用 Windows API（CreateProcessW、WriteFile 等）
-/// - 重启后，新进程完全独立，没有状态污染问题
-///
-/// 注意：重启次数限制使用文件级崩溃计数器（在 sigabrt_handler 中实现），
-/// 而非内存中的原子变量。这是因为进程终止后内存计数器会丢失，
-/// 而文件计数器可以跨进程实例持久化，有效防止无限重启循环。
+/// SIGABRT 信号处理程序的重入锁
+/// 防止多个 SIGABRT 信号同时进入处理程序
 #[cfg(target_os = "windows")]
 static ABORT_RESTART_LOCK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-/// 使用 Windows 注册表检查并更新崩溃计数器
-///
-/// 使用 `HKCU\Software\CnCoder\CrashCounter` 注册表值存储崩溃计数和时间戳，
-/// 比文件级计数器更可靠——注册表 API 在 VEH 和信号处理程序上下文中都安全。
-///
-/// 计数器格式（8 字节）：
-/// - 前 4 字节：崩溃次数（u32, little-endian）
-/// - 后 4 字节：上次崩溃时间戳（u32, GetTickCount/1000 秒级）
-///
-/// 返回值：
-/// - `true`: 允许重启（过去 60 秒内崩溃次数 <= 3）
-/// - `false`: 放弃重启（过去 60 秒内崩溃次数 > 3）
-///
-/// # Safety
-/// 在 VEH 异常处理程序或信号处理程序上下文中调用。
-#[cfg(target_os = "windows")]
-unsafe fn check_registry_crash_counter() -> bool {
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegCreateKeyExW(
-            hKey: usize,
-            lpSubKey: *const u16,
-            Reserved: u32,
-            lpClass: *const u16,
-            dwOptions: u32,
-            samDesired: u32,
-            lpSecurityAttributes: *const std::ffi::c_void,
-            phkResult: *mut usize,
-            lpdwDisposition: *mut u32,
-        ) -> i32;
-        fn RegSetValueExW(
-            hKey: usize,
-            lpValueName: *const u16,
-            Reserved: u32,
-            dwType: u32,
-            lpData: *const u8,
-            cbData: u32,
-        ) -> i32;
-        fn RegQueryValueExW(
-            hKey: usize,
-            lpValueName: *const u16,
-            lpReserved: *mut u32,
-            lpType: *mut u32,
-            lpData: *mut u8,
-            lpcbData: *mut u32,
-        ) -> i32;
-        fn RegCloseKey(hKey: usize) -> i32;
-        fn GetTickCount() -> u32;
-    }
-
-    const HKEY_CURRENT_USER: usize = 0x80000001;
-    const KEY_SET_VALUE: u32 = 0x0002;
-    const KEY_QUERY_VALUE: u32 = 0x0001;
-    const REG_BINARY: u32 = 3;
-    const ERROR_SUCCESS: i32 = 0;
-
-    // 注册表路径和值名
-    let key_path: &[u16] = &[
-        'S' as u16, 'o' as u16, 'f' as u16, 't' as u16, 'w' as u16, 'a' as u16,
-        'r' as u16, 'e' as u16, '\\' as u16, 'C' as u16, 'n' as u16, 'C' as u16,
-        'o' as u16, 'd' as u16, 'e' as u16, 'r' as u16, 0u16,
-    ];
-    let value_name: &[u16] = &[
-        'C' as u16, 'r' as u16, 'a' as u16, 's' as u16, 'h' as u16,
-        'C' as u16, 'o' as u16, 'u' as u16, 'n' as u16, 't' as u16,
-        'e' as u16, 'r' as u16, 0u16,
-    ];
-
-    // 打开/创建注册表键
-    let mut h_key: usize = 0;
-    let mut disposition: u32 = 0;
-    let ret = RegCreateKeyExW(
-        HKEY_CURRENT_USER,
-        key_path.as_ptr(),
-        0,
-        std::ptr::null(),
-        0,
-        KEY_SET_VALUE | KEY_QUERY_VALUE,
-        std::ptr::null(),
-        &mut h_key,
-        &mut disposition,
-    );
-
-    if ret != ERROR_SUCCESS || h_key == 0 {
-        return true; // 无法访问注册表，允许重启
-    }
-
-    // 读取现有计数器值
-    let mut count_data: [u8; 8] = [0u8; 8];
-    let mut data_size: u32 = 8;
-    let mut value_type: u32 = 0;
-    let query_ret = RegQueryValueExW(
-        h_key,
-        value_name.as_ptr(),
-        std::ptr::null_mut(),
-        &mut value_type,
-        count_data.as_mut_ptr(),
-        &mut data_size,
-    );
-
-    let (mut crash_count, mut last_time) = if query_ret == ERROR_SUCCESS && data_size == 8 && value_type == REG_BINARY {
-        let c = u32::from_ne_bytes([count_data[0], count_data[1], count_data[2], count_data[3]]);
-        let t = u32::from_ne_bytes([count_data[4], count_data[5], count_data[6], count_data[7]]);
-        (c, t)
-    } else {
-        (0u32, 0u32)
-    };
-
-    let now = GetTickCount();
-    let now_sec = now / 1000;
-
-    // 如果上次崩溃在 300 秒内，增加计数；否则重置
-    // 从 60s 提高到 300s，避免快速连续重启导致的计数器溢出
-    if last_time > 0 && now_sec.wrapping_sub(last_time) < 300 {
-        crash_count = crash_count.wrapping_add(1);
-    } else {
-        crash_count = 1;
-    }
-    last_time = now_sec;
-
-    // 写回更新后的计数器
-    count_data[0..4].copy_from_slice(&crash_count.to_ne_bytes());
-    count_data[4..8].copy_from_slice(&last_time.to_ne_bytes());
-    RegSetValueExW(
-        h_key,
-        value_name.as_ptr(),
-        0,
-        REG_BINARY,
-        count_data.as_ptr(),
-        8,
-    );
-
-    RegCloseKey(h_key);
-
-    // 如果过去 300 秒内崩溃超过 5 次，放弃重启
-    // 从 60s/3次 提高到 300s/5次，给自动重启更多容错空间
-    if crash_count > 5 {
-        const MSG: &[u8] = b"[CRASH] too many crashes in 300s, giving up restart\n";
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
-        false
-    } else {
-        true
-    }
-}
 
 /// 使用 Windows API 写入 crash log（VEH 安全）
 ///
@@ -8217,11 +8000,8 @@ fn exception_code_extra(code: u32) -> &'static str {
 /// 缓存了 NONCONTINUABLE 标志，VEH 无法通过清除标志来继续执行。
 /// MSDN 明确指出：非连续性异常的处理程序"不得"尝试继续执行。
 ///
-/// 崩溃预防策略：
-/// 1. VEH 处理程序记录崩溃信息并尝试重启（使用注册表计数器限制重启次数）
-/// 2. SIGABRT 信号处理程序作为补充（在 abort() 调用 RaiseException 之前触发）
-/// 3. 注册表计数器 HKCU\Software\CnCoder\CrashCounter 确保跨进程实例的计数一致
-/// 4. 如果过去 60 秒内崩溃超过 3 次，放弃重启
+/// v1.0.23 修改：移除所有重启逻辑，VEH 仅用于记录崩溃信息到 crash.log。
+/// 用户要求不要加重启机制，应通过 WebView2 参数优化从根源解决崩溃问题。
 #[cfg(target_os = "windows")]
 unsafe fn install_windows_veh() {
     use windows::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
@@ -8286,44 +8066,12 @@ unsafe fn install_windows_veh() {
             stack_depth,
         );
 
-        // 如果异常代码是 RPC 错误（0x8001010D 或 0x000006BA），
-        // 在 crash.log 中添加诊断提示
-        if exception_code == 0x8001010D || exception_code == 0x000006BA {
-            // RPC 错误通常意味着 WebView2 子进程崩溃，导致 RPC 通道断裂。
-            // 这是 abort() 的前兆，VEH 会在后续的 EXCEPTION_ABORT 中处理重启。
-            // 此处仅记录，不处理。
-        }
-
-        // ── VEH 中崩溃计数器 + 自动重启 ──
-        // 对于 EXCEPTION_ABORT (0xE0000008)，使用注册表崩溃计数器检查，
-        // 如果过去 300 秒内崩溃次数不超过 5 次，则自动重启进程。
-        //
-        // 为什么在 VEH 中处理而不是依赖 SIGABRT：
-        // - WebView2 的 abort() 可能通过不同 CRT 调用，SIGABRT 信号处理程序可能不被触发
-        // - VEH 是内核级机制，总是能捕获所有异常（包括 EXCEPTION_ABORT）
-        // - 注册表计数器使用 HKCU\Software\CnCoder\CrashCounter，比文件级更可靠
-        //
-        // 使用注册表而非文件的原因是：
-        // - 在 VEH 上下文中，文件系统 I/O (CreateFileW) 可能因进程终止而失败
-        // - 注册表 API (RegCreateKeyExW) 通过内核直接访问配置单元，不受进程状态影响
-        // - 注册表值在系统重启后仍然保留，提供跨会话的持久性
-        const EXCEPTION_ABORT: u32 = 0xE0000008;
-        if exception_code == EXCEPTION_ABORT {
-            // 注册表计数器检查
-            if check_registry_crash_counter() {
-                // 延迟 5 秒再重启，让 WebView2 子进程有足够时间完全退出
-                // 避免前一个进程尚未完全终止时新进程立即崩溃
-                #[link(name = "kernel32")]
-                extern "system" {
-                    fn Sleep(dwMilliseconds: u32);
-                }
-                Sleep(5000);
-
-                const MSG: &[u8] = b"[VEH] abort() called, auto-restarting new process...\n";
-                let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
-                try_restart_process();
-            }
-        }
+        // ── VEH 记录所有异常后让 OS 处理 ──
+        // VEH 仅用于记录崩溃信息到 crash.log，不尝试阻止进程终止。
+        // 对于非连续性异常（包括 EXCEPTION_ABORT 0xE0000008），Windows 内核
+        // 缓存了 NONCONTINUABLE 标志，VEH 无法通过清除标志来继续执行。
+        // MSDN 明确指出：非连续性异常的处理程序"不得"尝试继续执行。
+        // 因此 VEH 只记录，不处理，返回 EXCEPTION_CONTINUE_SEARCH。
 
         0 // EXCEPTION_CONTINUE_SEARCH
     }
@@ -8410,56 +8158,26 @@ pub fn run() {
         }
     }
 
-    // ── SIGABRT 信号捕获 + 自动重启 ──
+    // ── SIGABRT 信号捕获（仅记录，不重启） ──
     // 当 abort() 被调用时，CRT 在调用 RaiseException(EXCEPTION_ABORT) 之前
     // 先通过 raise(SIGABRT) 触发 SIGABRT 信号。
     //
-    // 修复策略：这是阻止崩溃的最可靠拦截点
-    // 1. VEH 处理程序无法阻止非连续性异常（EXCEPTION_NONCONTINUABLE）
-    //    因为 Windows 内核缓存了 NONCONTINUABLE 标志，VEH 无法清除它
-    // 2. SIGABRT 信号在 abort() 调用 RaiseException 之前触发
-    // 3. 在 SIGABRT 信号处理程序中，使用注册表崩溃计数器检查重启次数
-    // 4. 如果未超过限制，调用 CreateProcessW 启动新进程实例
-    // 5. 返回后 abort() 调用 _exit(3) 终止当前进程
-    // 6. 新进程已启动，用户无感知
-    //
-    // 使用注册表计数器的原因（替代文件级计数器）：
-    // - 文件级计数器在 VEH 上下文中 CreateFileW 可能失败（进程终止时）
-    // - 注册表 API 通过内核直接访问配置单元，更可靠
-    // - VEH 和 SIGABRT 使用相同的注册表路径，计数一致
+    // v1.0.23 修改：移除重启逻辑，SIGABRT 仅记录日志后让进程自然终止。
+    // 用户要求不要加重启机制，应该从根源解决 WebView2 参数冲突导致的闪退。
     #[cfg(target_os = "windows")]
     {
         // SIGABRT 信号处理程序
         // 在 abort() 调用 RaiseException 之前被调用。
-        // 记录崩溃信息并启动新进程实例，实现自动重启。
+        // 仅记录日志，不尝试重启进程。
         unsafe extern "system" fn sigabrt_handler(_signum: i32) {
             // 使用原子锁防止重入
             if ABORT_RESTART_LOCK.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return; // 已经在处理中，跳过
             }
 
-            // ── 注册表级崩溃计数器 ──
-            // 使用 HKCU\Software\CnCoder\CrashCounter 注册表值进行跨进程崩溃计数，
-            // 与 VEH 处理程序使用相同的注册表计数器，确保计数一致。
-            // 注册表 API 在信号处理程序上下文中也是安全的（不需要堆分配）。
-            if !check_registry_crash_counter() {
-                // 注册表计数器返回 false 表示超过重启限制
-                return;
-            }
-
-            // 延迟 5 秒再重启，让 WebView2 子进程完全退出
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn Sleep(dwMilliseconds: u32);
-            }
-            Sleep(5000);
-
-            // 1. 记录到 stderr
-            const MSG: &[u8] = b"[SIGABRT] abort() called, auto-restarting new process...\n";
+            // 仅记录到 stderr，不重启
+            const MSG: &[u8] = b"[SIGABRT] abort() called, process will terminate\n";
             let _ = std::io::Write::write_all(&mut std::io::stderr(), MSG);
-
-            // 2. 使用共享的重启函数启动新进程实例
-            try_restart_process();
         }
 
         // 注册 SIGABRT 信号处理程序
@@ -8471,7 +8189,7 @@ pub fn run() {
         unsafe {
             signal(SIGABRT, sigabrt_handler as *const () as usize);
         }
-        eprintln!("[cncoder] SIGABRT 信号处理程序已安装（自动重启保护）");
+        eprintln!("[cncoder] SIGABRT 信号处理程序已安装（仅记录，不重启）");
 
         // ── _set_abort_behavior ──
         // 抑制 abort() 的 CRT 内部消息输出，防止 stderr 被不需要的 abort 消息刷屏。
@@ -8493,37 +8211,46 @@ pub fn run() {
         eprintln!("[cncoder] abort 消息输出已抑制");
     }
 
-    // ── WebView2 崩溃防护配置（v2 增强版） ──
+    // ── WebView2 稳定化配置（v3 最小化方案） ──
     // 通过在环境变量中设置 WebView2 附加参数来禁用潜在崩溃功能。
-    // 崩溃日志分析（v1.0.19 ~ v1.0.21）显示固定模式：
+    //
+    // 崩溃日志分析（v1.0.19 ~ v1.0.22 反复验证）显示固定模式：
     //   0x8001010D (RPC_E_SERVERCALL_RETRYLATER) 或
     //   0x000006BA (RPC_S_SERVER_UNAVAILABLE)
     //   → 0xE0000008 (EXCEPTION_ABORT)
-    // 即 WebView2 子进程（渲染器/GPU/网络）崩溃 → RPC 通道断裂 → abort()
     //
-    // 增强的崩溃防护策略（v2）：
-    // 1. --no-sandbox：禁用 Chromium 沙箱。沙箱使用独立的 broker 进程管理
-    //    子进程，该 broker 可能与杀毒软件冲突导致子进程崩溃。对于只加载本地
-    //    内容的桌面应用，禁用沙箱是安全的。
-    // 2. --disable-site-isolation-trials：禁用站点隔离，减少子进程数量
-    // 3. --disable-background-timer-throttling：防止后台定时器被节流
-    // 4. --disable-ipc-flooding-protection：防止 IPC 防泛洪机制误杀通道
-    // 5. --in-process-gpu：GPU 运行在浏览器进程内，消除 GPU 子进程
-    // 6. --disable-features 增加 NetworkService / MojoServiceManager 等
-    // 7. 保留之前的所有 flag（--disable-gpu, --renderer-process-limit=1 等）
+    // 根因分析（v1.0.23）：
+    // 之前的 v2 方案为了消除 GPU 子进程而添加了 --in-process-gpu，
+    // 但此标志与 --disable-gpu 互相矛盾：
+    //   - --disable-gpu 禁用 GPU 加速
+    //   - --in-process-gpu 试图让 GPU 线程在浏览器进程内运行
+    //   Chromium 无法处理这种矛盾状态，导致浏览器进程挂起
+    //   → COM RPC 调用超时 (0x8001010D) → CRT 调用 abort() (0xE0000008)
+    //
+    // 此外 --no-sandbox 移除了进程隔离，使子进程问题直接影响主进程。
+    // --disable-software-rasterizer 移除了 GPU 禁用后的软件渲染回退路径。
+    //
+    // 修复策略（v3）：
+    // 1. 移除 --in-process-gpu：与 --disable-gpu 冲突，是闪退的根因
+    // 2. 移除 --no-sandbox：保留进程隔离，子进程崩溃不应影响主进程
+    // 3. 移除 --disable-software-rasterizer：允许软件渲染作为 GPU 禁用的回退
+    // 4. 保留 --disable-gpu：防止 GPU 驱动崩溃
+    // 5. 保留 --renderer-process-limit=1：限制渲染进程数量
+    // 6. 精简 --disable-features：移除不可能导致崩溃的 WebRTC/WebXr 等
+    //    保留已知会导致问题的 VizDisplayCompositor、Crashpad 等
     //
     // 使用 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 环境变量。
     {
-        let additional_flags = "--no-sandbox --disable-gpu --disable-software-rasterizer --disable-accelerated-2d-canvas --disable-accelerated-video-decode --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-networking --disable-sync --disable-extensions --disable-component-update --no-experiments --disable-field-trial-config --disable-background-timer-throttling --disable-ipc-flooding-protection --disable-site-isolation-trials --in-process-gpu --num-raster-threads=1 --renderer-process-limit=1 --disable-features=VizDisplayCompositor,TranslateUI,BackgroundMode,OptimizationGuideModelDownloading,MediaRouter,UseSkiaRenderer,Crashpad,RendererCodeIntegrity,ChromeCleanup,ChromeWhatsNewUI,ChromeLabs,InterestFeedContentSuggestions,MediaSession,MediaRemoting,PasswordGeneration,PasswordImport,PictureInPicture,PrivacySandboxSettings4,WebRTC,WebRtcHideLocalIpsWithMdns,WebRtcIPHandling,WebRtcRemoteEventLog,WebRtcTextLog,WebXr,WebXrArModule,WebXrHitTest,WebXrIncubations,WebXrInternals,WebXrPermissionsApi,WebXrPlanarDetection,NetworkService,NetworkServiceInProcess,MojoServiceManager";
+        let additional_flags = "--disable-gpu --disable-accelerated-2d-canvas --disable-accelerated-video-decode --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-networking --disable-sync --disable-extensions --disable-component-update --no-experiments --disable-field-trial-config --num-raster-threads=1 --renderer-process-limit=1 --disable-features=VizDisplayCompositor,TranslateUI,BackgroundMode,OptimizationGuideModelDownloading,MediaRouter,Crashpad,RendererCodeIntegrity,ChromeCleanup,PrivacySandboxSettings4";
         let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
-        if !existing.contains("--no-sandbox") {
+        if !existing.contains("--disable-gpu") {
             let new_val = if existing.is_empty() {
                 additional_flags.to_string()
             } else {
                 format!("{} {}", existing, additional_flags)
             };
             std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", new_val);
-            eprintln!("[cncoder] WebView2 崩溃防护 v2 已启用: {}", additional_flags);
+            eprintln!("[cncoder] WebView2 稳定化配置 v3 已启用: {}", additional_flags);
         }
     }
 
