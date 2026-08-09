@@ -4,6 +4,38 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.24] - 2026-08-09
+
+### 修复：彻底解决 WebView2 闪退——移除 VEH 异常处理程序（根因修复）
+
+> 从 v1.0.10 到 v1.0.23 反复验证，crash.log 始终显示固定模式：0x8001010D (RPC_E_SERVERCALL_RETRYLATER) → 0xE0000008 (EXCEPTION_ABORT)。v1.0.24 通过深度根因分析，发现闪退的真正原因是 VEH（向量化异常处理程序）干扰了 COM 的正常异常处理机制。
+
+#### 根因分析
+
+`AddVectoredExceptionHandler(1, handler)` 注册了最高优先级的异常处理程序，在 COM 的 SEH（结构化异常处理）之前被调用。当 WebView2 子进程忙碌时，COM 正常返回 `RPC_E_SERVERCALL_RETRYLATER` (0x8001010D) 并通过 SEH 异常进行内部重试。但 VEH 处理程序拦截了这个异常，并执行了以下操作：
+
+1. `CreateFileW` × 2（打开 crash.log 和 weekly log）
+2. `SetFilePointer` × 2（定位到文件末尾）
+3. `WriteFile` × 2（写入崩溃信息）
+4. **`FlushFileBuffers` × 2**（同步磁盘 I/O，可能耗时数毫秒）
+5. `CloseHandle` × 2
+
+这 10 次 Windows API 调用（特别是 `FlushFileBuffers` 的同步磁盘 I/O）延迟了 COM 的异常处理，导致 COM 重试超时。WebView2 认为调用失败，触发 `CHECK()` 断言 → `abort()` (0xE0000008) → 进程闪退。
+
+此外，VEH 处理程序还写入 tracing subscriber 的日志文件，可能造成文件 I/O 竞争。VEH 处理程序也缺少重入保护，如果文件 I/O 触发异常，会导致递归调用和栈溢出。
+
+#### 修复内容
+
+1. **移除 VEH 处理程序**：删除 `install_windows_veh()` 函数和 `AddVectoredExceptionHandler` 调用，不再拦截 COM 的正常异常
+2. **移除 UEF 处理程序**：删除 `SetUnhandledExceptionFilter` 调用和 `unhandled_exception_filter` 函数
+3. **移除 veh_write_crash_log**：删除整个 VEH 安全的文件写入函数及相关数据结构（`CrashLogPaths`、`CRASH_LOG_PATHS`、`VEH_PATH_BUF_SIZE`）
+4. **简化 SIGABRT 处理程序**：仅记录到 stderr，不执行文件 I/O
+5. **简化 panic hook**：仅使用 `eprintln!` 和 `tracing::error!`，移除直接文件 I/O 和 `thread::sleep`
+6. **保留安全设置**：保留 `SetErrorMode`（防止错误对话框）、`_set_invalid_parameter_handler`（防止 CRT abort）、`_set_abort_behavior`（抑制 abort 消息）、WebView2 稳定化参数
+
+#### 修改文件
+- `gui/src-tauri/src/lib.rs`：移除 VEH/UEF 相关代码（约 400 行），简化 panic hook 和 SIGABRT 处理程序
+
 ## [1.0.23] - 2026-08-09
 
 ### 修复：WebView2 闪退根因分析（v3 — 移除冲突参数 + 移除重启机制）

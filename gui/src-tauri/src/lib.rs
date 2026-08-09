@@ -17,8 +17,6 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use futures::FutureExt;
 use tracing_subscriber::prelude::*;
 use chrono::Datelike;
-#[cfg(target_os = "windows")]
-use std::os::windows::ffi::OsStrExt;
 
 // 核心引擎导入
 use cncoder_core::agent::{AgentLoop, AgentStreamEvent, ApprovalDecision, AgentOutput};
@@ -7692,396 +7690,10 @@ fn clean_old_logs(log_dir: &std::path::Path, max_weeks: u32) {
     }
 }
 
-/// VEH 安全的最大路径长度（UTF-16 字符数，含 null 终止符）
-/// Windows MAX_PATH 为 260，但 `\\?\` 前缀可达 32767。
-/// 使用 1024 作为合理上限，实际路径通常远小于此值。
-const VEH_PATH_BUF_SIZE: usize = 1024;
-
-/// 在 VEH 上下文中写入 crash log 的路径（预计算，避免在 VEH 中分配内存）
-///
-/// 在 VEH（向量化异常处理）上下文中，只能安全调用以下 Windows API：
-/// - `CreateFileW`（打开文件）
-/// - `WriteFile`（写入数据）
-/// - `CloseHandle`（关闭文件句柄）
-///
-/// 使用 `format!`、`dirs::data_dir()` 等 Rust 标准库函数在 VEH 上下文中是危险的，
-/// 因为堆可能已损坏，导致嵌套异常（0xC000041D）。
-/// 此结构体在启动时预计算好路径，VEH 处理程序只做简单的文件写入。
-///
-/// 重要：使用固定大小数组而非 `Vec<u16>`，因为 `Vec` 的数据在堆上。
-/// 在 VEH 上下文中，堆可能已损坏，访问堆数据会导致嵌套异常（0xC000041D）。
-/// 固定大小数组存储在 `OnceLock` 的静态存储中（BSS 段），在 VEH 上下文中安全访问。
-struct CrashLogPaths {
-    /// 预计算的 crash log 文件路径（UTF-16 编码，以 null 结尾）
-    crash_log_path: [u16; VEH_PATH_BUF_SIZE],
-    /// crash_log_path 的实际长度（含 null 终止符）
-    crash_log_path_len: u16,
-    /// 预计算的周日志文件路径
-    weekly_log_path: [u16; VEH_PATH_BUF_SIZE],
-    /// weekly_log_path 的实际长度（含 null 终止符）
-    weekly_log_path_len: u16,
-}
-
-impl CrashLogPaths {
-    fn new() -> Self {
-        let data_dir = dirs::data_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let base_dir = data_dir.join("cncoder");
-        let logs_dir = base_dir.join("logs");
-        let _ = std::fs::create_dir_all(&logs_dir);
-
-        let crash_path = logs_dir.join("crash.log");
-        let week_str = format_current_week();
-        let weekly_path = logs_dir.join(format!("app_{}.log", week_str));
-
-        CrashLogPaths {
-            crash_log_path: Self::path_to_fixed(&crash_path),
-            crash_log_path_len: Self::path_to_fixed_len(&crash_path),
-            weekly_log_path: Self::path_to_fixed(&weekly_path),
-            weekly_log_path_len: Self::path_to_fixed_len(&weekly_path),
-        }
-    }
-
-    /// 将路径转换为固定大小 UTF-16 数组（含 null 终止符）
-    fn path_to_fixed(path: &std::path::Path) -> [u16; VEH_PATH_BUF_SIZE] {
-        let mut buf = [0u16; VEH_PATH_BUF_SIZE];
-        let mut i = 0usize;
-        for c in path.as_os_str().encode_wide().chain(std::iter::once(0)) {
-            if i < VEH_PATH_BUF_SIZE {
-                buf[i] = c;
-                i += 1;
-            }
-        }
-        buf
-    }
-
-    /// 计算路径的 UTF-16 长度（含 null 终止符）
-    fn path_to_fixed_len(path: &std::path::Path) -> u16 {
-        let mut len = 0u16;
-        for _ in path.as_os_str().encode_wide().chain(std::iter::once(0)) {
-            len = len.saturating_add(1);
-            if len >= VEH_PATH_BUF_SIZE as u16 {
-                break;
-            }
-        }
-        len
-    }
-}
-
-/// 预初始化的全局 crash log 路径（在启动时初始化）
-///
-/// 使用 `OnceLock` 而非 `static mut` 确保：
-/// - 线程安全的初始化（`static mut` 可能导致编译器优化掉写入，使 VEH 中始终为 None）
-/// - 编译期保证的读写安全性
-/// - 无运行时开销（`OnceLock::get()` 是原子加载）
-static CRASH_LOG_PATHS: std::sync::OnceLock<CrashLogPaths> = std::sync::OnceLock::new();
-
 /// SIGABRT 信号处理程序的重入锁
-/// 防止多个 SIGABRT 信号同时进入处理程序
 #[cfg(target_os = "windows")]
-static ABORT_RESTART_LOCK: std::sync::atomic::AtomicBool =
+static ABORT_LOCK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-/// 使用 Windows API 写入 crash log（VEH 安全）
-///
-/// 仅使用 `CreateFileW` / `WriteFile` / `CloseHandle`，这些是 VEH 上下文安全的。
-/// 使用栈上固定缓冲区，避免任何堆分配。
-///
-/// 参数使用固定大小数组的引用和长度，而非 `&[u16]` 切片，因为：
-/// - 固定大小数组存储在 `OnceLock` 的静态存储中（BSS 段），不是堆上
-/// - 在 VEH 上下文中，堆可能已损坏，访问堆数据会导致嵌套异常（0xC000041D）
-///
-/// # Safety
-/// 在 VEH 异常处理程序上下文中调用。
-#[cfg(target_os = "windows")]
-unsafe fn veh_write_crash_log(
-    crash_log_path: &[u16; VEH_PATH_BUF_SIZE],
-    crash_log_path_len: u16,
-    weekly_log_path: &[u16; VEH_PATH_BUF_SIZE],
-    weekly_log_path_len: u16,
-    exception_code: u32,
-    exception_address: *const std::ffi::c_void,
-    exception_flags: u32,
-    thread_id: u32,
-    process_id: u32,
-    stack_trace: &[*mut std::ffi::c_void; 16],
-    stack_depth: u16,
-) {
-    // 使用栈上固定缓冲区，避免任何堆分配
-    // 增加缓冲区大小以容纳更多上下文信息
-    let mut buf = [0u8; 1024];
-
-    // 辅助函数：写入固定字符串到缓冲区
-    let write_str = |s: &[u8], buf: &mut [u8], pos: &mut usize| {
-        let len = s.len().min(buf.len() - *pos);
-        buf[*pos..*pos+len].copy_from_slice(&s[..len]);
-        *pos += len;
-    };
-
-    // 辅助函数：写入十六进制值到缓冲区
-    let write_hex = |val: u64, digits: usize, buf: &mut [u8], pos: &mut usize| {
-        if *pos + digits <= buf.len() {
-            for i in (0..digits).rev() {
-                let nibble = (val >> (i * 4)) & 0xF;
-                let c = if nibble < 10 { b'0' + nibble as u8 } else { b'A' + (nibble - 10) as u8 };
-                buf[*pos] = c;
-                *pos += 1;
-            }
-        }
-    };
-
-    let mut pos = 0;
-
-    // 写前缀: [VEH] code=0x
-    write_str(b"[VEH] code=0x", &mut buf, &mut pos);
-    // 写异常代码（8 位十六进制）
-    write_hex(exception_code as u64, 8, &mut buf, &mut pos);
-    // 写 addr=0x
-    write_str(b" addr=0x", &mut buf, &mut pos);
-    // 写地址（16 位十六进制）
-    write_hex(exception_address as u64, 16, &mut buf, &mut pos);
-    // 写 flags=0x
-    write_str(b" flags=0x", &mut buf, &mut pos);
-    // 写异常标志（8 位十六进制）
-    write_hex(exception_flags as u64, 8, &mut buf, &mut pos);
-    // 写 tid=0x
-    write_str(b" tid=0x", &mut buf, &mut pos);
-    // 写线程ID（8 位十六进制）
-    write_hex(thread_id as u64, 8, &mut buf, &mut pos);
-    // 写 pid=0x
-    write_str(b" pid=0x", &mut buf, &mut pos);
-    // 写进程ID（8 位十六进制）
-    write_hex(process_id as u64, 8, &mut buf, &mut pos);
-    // 换行
-    if pos < buf.len() {
-        buf[pos] = b'\n';
-        pos += 1;
-    }
-
-    // 写调用栈
-    // 手动构建 stack[i]=0x 前缀，避免使用 format!（堆分配）
-    let max_depth = stack_depth.min(16) as usize;
-    for i in 0..max_depth {
-        let addr = stack_trace[i];
-        // 写 "stack[" 前缀
-        let prefix = b"stack[";
-        if pos + prefix.len() <= buf.len() {
-            buf[pos..pos+prefix.len()].copy_from_slice(prefix);
-            pos += prefix.len();
-        }
-        // 写索引数字（i 最大 15，一位或两位数字）
-        if i >= 10 {
-            if pos < buf.len() {
-                buf[pos] = b'0' + (i / 10) as u8;
-                pos += 1;
-            }
-        }
-        if pos < buf.len() {
-            buf[pos] = b'0' + (i % 10) as u8;
-            pos += 1;
-        }
-        // 写 "]=0x"
-        let suffix = b"]=0x";
-        if pos + suffix.len() <= buf.len() {
-            buf[pos..pos+suffix.len()].copy_from_slice(suffix);
-            pos += suffix.len();
-        }
-        // 写地址（16 位十六进制）
-        write_hex(addr as u64, 16, &mut buf, &mut pos);
-        // 换行
-        if pos < buf.len() {
-            buf[pos] = b'\n';
-            pos += 1;
-        }
-    }
-
-    // 写入两个文件：使用固定数组直接传递指针，避免创建切片
-    // 注意：使用 as_ptr() 直接访问固定数组，这些数组在 BSS 段中，安全可靠
-    for &(ref path_arr, path_len) in &[
-        (crash_log_path, crash_log_path_len),
-        (weekly_log_path, weekly_log_path_len),
-    ] {
-        let path_len = path_len as usize;
-        if path_len == 0 || path_len > VEH_PATH_BUF_SIZE {
-            continue;
-        }
-        // CreateFileW: 打开或创建文件用于追加
-        // 使用 FILE_SHARE_READ | FILE_SHARE_WRITE 确保即使 tracing subscriber
-        // 以写模式打开文件，VEH 也能成功打开
-        if let Ok(handle) = windows::Win32::Storage::FileSystem::CreateFileW(
-            windows::core::PWSTR(path_arr.as_ptr() as *mut u16),
-            windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE.0,
-            windows::Win32::Storage::FileSystem::FILE_SHARE_READ
-                | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
-            Some(std::ptr::null()),
-            windows::Win32::Storage::FileSystem::OPEN_ALWAYS,
-            windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
-            None,
-        ) {
-            if !handle.is_invalid() {
-                // 定位到文件末尾（追加写入）
-                let _ = windows::Win32::Storage::FileSystem::SetFilePointer(
-                    handle,
-                    0,
-                    None,
-                    windows::Win32::Storage::FileSystem::FILE_END,
-                );
-
-                let mut written: u32 = 0;
-                let _ = windows::Win32::Storage::FileSystem::WriteFile(
-                    handle,
-                    Some(&buf[..pos as usize]),
-                    Some(&mut written as *mut u32),
-                    None,
-                );
-
-                // 强制刷盘，确保数据在进程终止前写入磁盘
-                // _exit() 不会刷新文件缓存，必须显式调用 FlushFileBuffers
-                let _ = windows::Win32::Storage::FileSystem::FlushFileBuffers(handle);
-
-                let _ = windows::Win32::Foundation::CloseHandle(handle);
-            }
-        }
-    }
-}
-
-/// 获取异常代码的描述字符串
-fn describe_exception_code(code: u32) -> &'static str {
-    match code {
-        0xC0000005 => "EXCEPTION_ACCESS_VIOLATION (访问违规)",
-        0xC00000FD => "EXCEPTION_STACK_OVERFLOW (栈溢出)",
-        0xC000001D => "EXCEPTION_ILLEGAL_INSTRUCTION (非法指令)",
-        0xC0000006 => "EXCEPTION_IN_PAGE_ERROR (页面错误)",
-        0x80000003 => "EXCEPTION_BREAKPOINT (断点)",
-        0xC0000094 => "EXCEPTION_INT_DIVIDE_BY_ZERO (整数除零)",
-        0xC000008C => "EXCEPTION_ARRAY_BOUNDS_EXCEEDED (数组越界)",
-        0xE0000008 => "EXCEPTION_ABORT (abort() 被调用)",
-        0xC0000409 => "STATUS_FATAL_APP_EXIT (严重应用退出)",
-        0xC000041D => "STATUS_FATAL_APP_EXIT (嵌套异常)",
-        _ => "未知异常代码",
-    }
-}
-
-/// 获取异常代码的额外说明
-fn exception_code_extra(code: u32) -> &'static str {
-    match code {
-        0xE0000008 => {
-            "可能原因：std::process::abort() 被调用、Rust panic=abort、\
-             或 C/C++ 代码中的 abort() 调用。\n\
-             常见场景：WebView2 运行时崩溃、Tauri 内部错误、或在 \n\
-             异常处理中再次调用 abort() 导致进程被强制终止。"
-        }
-        0xC0000005 => {
-            "可能原因：空指针解引用、释放后使用、或 unsafe 代码中的内存访问违规。"
-        }
-        0xC00000FD => {
-            "可能原因：递归过深、栈上分配超大数组、或线程栈溢出。"
-        }
-        _ => {
-            "可能原因：栈溢出、空指针解引用、数组越界、或 unsafe 代码中的内存访问违规。"
-        }
-    }
-}
-
-/// Windows 向量化异常处理程序（Vectored Exception Handler）
-///
-/// 使用 `AddVectoredExceptionHandler(1, handler)` 注册为第一轮异常处理程序。
-/// 与 `SetUnhandledExceptionFilter` 不同的是：
-/// - 第一轮处理程序在结构化异常处理（SEH）之前被调用
-/// - 可以捕获 EXCEPTION_ABORT (0xE0000008) 等 `SetUnhandledExceptionFilter` 无法捕获的异常
-/// - 不会干扰正常的 SEH 链
-///
-/// 重要：此处理程序使用预计算的路径和栈上固定缓冲区，避免任何堆分配。
-/// 所有文件 I/O 使用 Windows API（CreateFileW / WriteFile / CloseHandle），
-/// 这些是 VEH 上下文安全的 API。
-///
-/// 注意：VEH 处理程序仅用于记录崩溃信息，不尝试阻止进程终止。
-/// 对于非连续性异常（包括 EXCEPTION_ABORT 0xE0000008），Windows 内核
-/// 缓存了 NONCONTINUABLE 标志，VEH 无法通过清除标志来继续执行。
-/// MSDN 明确指出：非连续性异常的处理程序"不得"尝试继续执行。
-///
-/// v1.0.23 修改：移除所有重启逻辑，VEH 仅用于记录崩溃信息到 crash.log。
-/// 用户要求不要加重启机制，应通过 WebView2 参数优化从根源解决崩溃问题。
-#[cfg(target_os = "windows")]
-unsafe fn install_windows_veh() {
-    use windows::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
-    use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-
-    // RtlCaptureStackBackTrace 的 FFI 声明
-    // 此函数在 ntdll.dll 中，但 Windows crate 可能未导出它。
-    // 使用直接 FFI 调用，因为它在 VEH 上下文中是安全的（仅使用栈内存）。
-    extern "system" {
-        fn RtlCaptureStackBackTrace(
-            FramesToSkip: u32,
-            FramesToCapture: u32,
-            BackTrace: *mut *mut std::ffi::c_void,
-            BackTraceHash: *mut u32,
-        ) -> u16;
-    }
-
-    unsafe extern "system" fn veh_handler(
-        exception_info: *mut windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
-    ) -> i32 {
-        // 从全局变量获取预计算的路径
-        // 使用 OnceLock::get() 而非 static mut，确保线程安全和编译器优化正确性
-        let Some(paths) = CRASH_LOG_PATHS.get() else {
-            return 0; // EXCEPTION_CONTINUE_SEARCH
-        };
-
-        let (exception_code, exception_address, exception_flags) = if !exception_info.is_null() {
-            let record = (*exception_info).ExceptionRecord;
-            if !record.is_null() {
-                (
-                    (*record).ExceptionCode.0 as u32,
-                    (*record).ExceptionAddress as *const std::ffi::c_void,
-                    (*record).ExceptionFlags as u32,
-                )
-            } else {
-                (0, std::ptr::null(), 0)
-            }
-        } else {
-            (0, std::ptr::null(), 0)
-        };
-
-        // 获取当前线程/进程 ID
-        let thread_id = GetCurrentThreadId();
-        let process_id = GetCurrentProcessId();
-
-        // 捕获调用栈（最多 16 帧，跳过前 2 帧（VEH 自身））
-        let mut stack_trace: [*mut std::ffi::c_void; 16] = [std::ptr::null_mut(); 16];
-        let stack_depth = RtlCaptureStackBackTrace(2, 16, stack_trace.as_mut_ptr(), std::ptr::null_mut());
-
-        // 使用 VEH 安全的写入函数（仅 Windows API，无堆分配）
-        veh_write_crash_log(
-            &paths.crash_log_path,
-            paths.crash_log_path_len,
-            &paths.weekly_log_path,
-            paths.weekly_log_path_len,
-            exception_code,
-            exception_address,
-            exception_flags,
-            thread_id,
-            process_id,
-            &stack_trace,
-            stack_depth,
-        );
-
-        // ── VEH 记录所有异常后让 OS 处理 ──
-        // VEH 仅用于记录崩溃信息到 crash.log，不尝试阻止进程终止。
-        // 对于非连续性异常（包括 EXCEPTION_ABORT 0xE0000008），Windows 内核
-        // 缓存了 NONCONTINUABLE 标志，VEH 无法通过清除标志来继续执行。
-        // MSDN 明确指出：非连续性异常的处理程序"不得"尝试继续执行。
-        // 因此 VEH 只记录，不处理，返回 EXCEPTION_CONTINUE_SEARCH。
-
-        0 // EXCEPTION_CONTINUE_SEARCH
-    }
-
-    // 注册为第一轮 VEH（bFirst = 1），在所有 SEH 处理程序之前被调用
-    let handler: windows::Win32::System::Diagnostics::Debug::PVECTORED_EXCEPTION_HANDLER =
-        Some(veh_handler);
-
-    AddVectoredExceptionHandler(1, handler);
-}
 
 /// Tauri 应用入口
 pub fn run() {
@@ -8171,7 +7783,7 @@ pub fn run() {
         // 仅记录日志，不尝试重启进程。
         unsafe extern "system" fn sigabrt_handler(_signum: i32) {
             // 使用原子锁防止重入
-            if ABORT_RESTART_LOCK.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if ABORT_LOCK.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return; // 已经在处理中，跳过
             }
 
@@ -8335,194 +7947,38 @@ pub fn run() {
         // - 在 catch_unwind 外部不使用任何堆分配操作（如 format!）
         // - 双重 panic 的回退路径使用栈上固定缓冲区
         {
-            let crash_log_path = log_dir.join("crash.log");
-            let panic_log_path = log_path.clone();
             let default_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
                 // 使用 catch_unwind 包裹可能 panic 的代码（如 format!、to_string() 等堆分配操作）
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    // 使用栈上缓冲区构建 panic 消息
-                    let mut buf = [0u8; 2048];
-                    let mut pos = 0usize;
-
-                    // 写入前缀
-                    let prefix = b"PANIC: ";
-                    if pos + prefix.len() <= buf.len() {
-                        buf[pos..pos + prefix.len()].copy_from_slice(prefix);
-                        pos += prefix.len();
-                    }
-
-                    // 写入位置信息（format! 可能分配，但被 catch_unwind 保护）
-                    if let Some(loc) = info.location() {
-                        let loc_str = format!("{}:{}:{} ", loc.file(), loc.line(), loc.column());
-                        let loc_bytes = loc_str.as_bytes();
-                        if pos + loc_bytes.len() <= buf.len() {
-                            buf[pos..pos + loc_bytes.len()].copy_from_slice(loc_bytes);
-                            pos += loc_bytes.len();
-                        }
-                    }
-
-                    // 写入 payload（to_string 可能分配，但被 catch_unwind 保护）
+                    let loc = info.location();
                     let payload = info
                         .payload()
                         .downcast_ref::<&str>()
                         .map(|s| s.to_string())
                         .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.clone()))
                         .unwrap_or_else(|| "(non-string panic payload)".to_string());
-                    let payload_bytes = payload.as_bytes();
-                    if pos + payload_bytes.len() + 1 <= buf.len() {
-                        buf[pos..pos + payload_bytes.len()].copy_from_slice(payload_bytes);
-                        pos += payload_bytes.len();
-                        buf[pos] = b'\n';
-                        pos += 1;
+
+                    if let Some(loc) = loc {
+                        eprintln!("PANIC: {}:{}:{} {}", loc.file(), loc.line(), loc.column(), payload);
+                        tracing::error!("PANIC: {}:{}:{} {}", loc.file(), loc.line(), loc.column(), payload);
+                    } else {
+                        eprintln!("PANIC: {}", payload);
+                        tracing::error!("PANIC: {}", payload);
                     }
-
-                    // 1. 同步写入 crash.log
-                    let _ = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&crash_log_path)
-                        .and_then(|mut f| {
-                            use std::io::Write;
-                            f.write_all(&buf[..pos])?;
-                            f.flush()
-                        });
-
-                    // 2. 同步写入常规日志文件
-                    let _ = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&panic_log_path)
-                        .and_then(|mut f| {
-                            use std::io::Write;
-                            f.write_all(&buf[..pos])?;
-                            f.flush()
-                        });
-
-                    // 3. 写入 stderr
-                    let _ = std::io::Write::write_all(
-                        &mut std::io::stderr(),
-                        &buf[..pos],
-                    );
                 }));
 
-                // 如果 panic hook 内部发生了 panic（双重 panic），使用栈上固定缓冲区写入回退消息
+                // 如果 panic hook 内部发生了 panic（双重 panic），使用 eprintln 输出回退消息
                 if result.is_err() {
-                    let fallback_msg = b"DOUBLE_PANIC: panic hook crashed\n";
-                    let _ = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&crash_log_path)
-                        .and_then(|mut f| {
-                            use std::io::Write;
-                            f.write_all(fallback_msg)?;
-                            f.flush()
-                        });
+                    eprintln!("DOUBLE_PANIC: panic hook crashed");
                 }
 
                 // 安全地调用默认 hook（如果失败则忽略）
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     default_hook(info);
                 }));
-
-                // 给 tracing subscriber 时间刷盘，确保 panic 前的日志也写入文件
-                std::thread::sleep(std::time::Duration::from_millis(200));
             }));
-            tracing::debug!("全局 panic hook 已安装，crash log: {:?}", log_dir.join("crash.log"));
-
-            // ── 初始化 VEH crash log 路径（预计算，避免 VEH 中堆分配） ──
-            // 必须在 VEH 安装前执行，确保路径已预计算
-            #[cfg(target_os = "windows")]
-            {
-                // 使用 OnceLock::set() 初始化全局 crash log 路径
-                // OnceLock 保证只初始化一次，且 get() 在任意线程中可靠
-                let _ = CRASH_LOG_PATHS.set(CrashLogPaths::new());
-                tracing::debug!("VEH crash log 路径已预计算（OnceLock）");
-            }
-
-            // ── Windows 向量化异常处理程序（VEH）：捕获包括 abort() 在内的所有 OS 级崩溃 ──
-            // 使用 VEH 而非 SetUnhandledExceptionFilter：
-            // - VEH 可以捕获 EXCEPTION_ABORT (0xE0000008) 等
-            // - SetUnhandledExceptionFilter 无法捕获 abort()
-            // - VEH 使用预计算路径 + 栈上缓冲区 + Windows API，安全可靠
-            #[cfg(target_os = "windows")]
-            {
-                // SAFETY: AddVectoredExceptionHandler 是线程安全的 Windows API 调用
-                unsafe {
-                    install_windows_veh();
-                }
-                tracing::debug!("Windows VEH 已安装（可捕获 abort 等所有异常）");
-            }
-
-            // ── Windows 未处理异常过滤器（UEF）：作为 VEH 的补充 ──
-            // SetUnhandledExceptionFilter 在异常未被任何 VEH/SEH 处理时调用。
-            // 注意：对于 EXCEPTION_ABORT，VEH 返回 CONTINUE_EXECUTION 表示已处理，
-            // 所以 UEF 不会被调用。UEF 主要用于捕获其他意外异常（如 AV、栈溢出等）。
-            // 使用直接 FFI 避免 windows crate 的 LPTOP_LEVEL_EXCEPTION_FILTER 类型不匹配问题。
-            #[cfg(target_os = "windows")]
-            {
-                #[link(name = "kernel32")]
-                extern "system" {
-                    fn SetUnhandledExceptionFilter(
-                        lpTopLevelExceptionFilter: Option<
-                            unsafe extern "system" fn(
-                                exception_info: *const std::ffi::c_void,
-                            ) -> i32,
-                        >,
-                    ) -> *mut std::ffi::c_void;
-                }
-
-                unsafe extern "system" fn unhandled_exception_filter(
-                    exception_info: *const std::ffi::c_void,
-                ) -> i32 {
-                    // 使用预计算的 VEH 路径写入 crash.log
-                    // 此函数在进程终止前被调用，仅用于记录崩溃信息
-                    if let Some(paths) = CRASH_LOG_PATHS.get() {
-                        let (exception_code, exception_address) = if !exception_info.is_null() {
-                            // SAFETY: exception_info 指向有效的 EXCEPTION_POINTERS 结构体
-                            let ep = exception_info as *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS;
-                            let record = unsafe { (*ep).ExceptionRecord };
-                            if !record.is_null() {
-                                unsafe {
-                                    (
-                                        (*record).ExceptionCode.0 as u32,
-                                        (*record).ExceptionAddress as *const std::ffi::c_void,
-                                    )
-                                }
-                            } else {
-                                (0, std::ptr::null())
-                            }
-                        } else {
-                            (0, std::ptr::null())
-                        };
-
-                        // 写入 crash.log（使用 VEH 安全写入函数，同样适用于 UEF 上下文）
-                        // UEF 上下文比 VEH 更安全（堆仍可用），但为统一使用相同函数
-                        unsafe {
-                            veh_write_crash_log(
-                                &paths.crash_log_path,
-                                paths.crash_log_path_len,
-                                &paths.weekly_log_path,
-                                paths.weekly_log_path_len,
-                                exception_code,
-                                exception_address,
-                                0, // flags
-                                0, // tid
-                                0, // pid
-                                &[std::ptr::null_mut(); 16],
-                                0, // stack_depth
-                            );
-                        }
-                    }
-                    1 // EXCEPTION_EXECUTE_HANDLER：让 OS 默认处理
-                }
-
-                // SAFETY: SetUnhandledExceptionFilter 是线程安全的 Windows API 调用
-                unsafe {
-                    SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
-                }
-                tracing::debug!("Windows UEF 已安装（未处理异常回退）");
-            }
+            tracing::debug!("全局 panic hook 已安装");
         }
     }
 
