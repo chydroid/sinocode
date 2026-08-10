@@ -4,6 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.41] - 2026-08-10
+
+### 新增：系统提示词三级分层，进一步提升输入缓存命中率
+
+> 将原「静态前缀 + 动态后缀」两级拆分升级为「静态前缀 + 半动态中段 + 动态后缀」三级，并把项目技术栈检测、Skills 元数据等原本置于动态段的稳定内容前移至静态前缀，配合 Anthropic 多断点 cache_control，进一步提升重复输入的缓存命中率以降低成本。
+
+### 变更内容
+
+1. **三级拆分**：`PromptBuilder::build_system_message_split` 由返回两部分改为返回三部分 `(static, semi_dynamic, dynamic)`。
+   - **Tier1 静态前缀**：系统提示词 / 沙箱配置 / 开发者指令 / 项目指令 / **项目技术栈检测（前移）** / **Skills 元数据（前移）**。会话期间几乎不变，最高缓存命中率。
+   - **Tier2 半动态中段**：仓库符号地图 / 目录指令 / 输出风格指令 / 会话日期。偶尔变化，放入独立缓存断点，变化时不使静态前缀缓存失效。
+   - **Tier3 动态后缀**：活跃规则 / 长期记忆 / checkpoint / mission。随带变化，置于最末不参与前缀缓存。
+2. **Anthropic 多断点缓存**：`provider.rs` 中 Anthropic 的 system 块对前两个块（Tier1 + Tier2）各标记 `cache_control: ephemeral`，中段变化时只使中段之后的缓存失效，静态前缀仍可命中。
+3. **技术栈/Skills 前移的收益**：二者为大块稳定内容，前移至静态前缀后显著扩大可缓存前缀，降低每轮 prefill 开销与费用。
+
+#### 修改文件
+
+- `crates/cncoder-core/src/context.rs`：`build_system_message_split` 改为三级返回并重分类内容
+- `crates/cncoder-core/src/agent.rs`：按「静态 + 半动态 + 动态」三条系统消息组装，风格/日期移入半动态段
+- `crates/cncoder-models/src/provider.rs`：Anthropic system 块对 Tier1/Tier2 标记 cache_control
+
 ## [1.0.40] - 2026-08-10
 
 ### 新增：仪表盘缓存命中统计（prompt cache 可视化）

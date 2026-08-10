@@ -6250,19 +6250,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.state.consecutive_compactions = 0;
 
         // 使用 PromptBuilder 构建分层 Prompt
-        // 拆分为「静态前缀 + 动态后缀」两条系统消息，提升 provider 端 prompt cache 命中率：
-        //   - 静态前缀（核心规则/沙箱/开发者/项目指令）：会话期间几乎不变，
-        //     Anthropic 对其标记 cache_control，DeepSeek 等命中自动前缀缓存
-        //   - 动态后缀（目录/技能/规则/技术栈/记忆/checkpoint/mission/日期）：可变，
-        //     置于静态之后，避免污染缓存前缀（借鉴 jcode build_system_prompt_split）
+        // 拆分为「静态前缀 + 半动态中段 + 动态后缀」三条系统消息，提升 provider 端
+        // prompt cache 命中率（借鉴成熟 Coder 的多级缓存优化）：
+        //   - Tier1 静态前缀（核心规则/沙箱/开发者/项目指令/技术栈/Skills）：会话期间
+        //     几乎不变，Anthropic 标记 cache_control，DeepSeek 等命中自动前缀缓存
+        //   - Tier2 半动态中段（仓库符号地图/目录指令）：偶尔变化，放入独立缓存断点，
+        //     变化时不使静态前缀缓存失效
+        //   - Tier3 动态后缀（规则/记忆/checkpoint/mission/日期）：随带变化，置于最末
         let builder = self.context.builder();
-        let (static_system, dynamic_base) = builder.build_system_message_split();
+        let (static_system, semi_dynamic, dynamic_base) = builder.build_system_message_split();
+        let mut semi_parts: Vec<String> = Vec::new();
+        if !semi_dynamic.is_empty() {
+            semi_parts.push(semi_dynamic);
+        }
         let mut dynamic_parts: Vec<String> = Vec::new();
         if !dynamic_base.is_empty() {
             dynamic_parts.push(dynamic_base);
         }
 
-        // 注入输出风格指令（会话内稳定，放入动态段末尾，保证静态前缀不变）
+        // 注入输出风格指令（会话内稳定，放入半动态中段，紧邻静态前缀）
         let style_instruction = match &self.config.output_style {
             OutputStyle::Default => String::new(),
             OutputStyle::Explanatory => "\n\n请详细解释你的每一步推理过程，包括为什么选择这种方法、有哪些替代方案、以及权衡考虑。".to_string(),
@@ -6270,13 +6276,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             OutputStyle::Custom { instructions } => format!("\n\n{}", instructions),
         };
         if !style_instruction.is_empty() {
-            dynamic_parts.push(style_instruction);
+            semi_parts.push(style_instruction);
         }
 
         // 注入会话级日期信息（对标 MiMo-Code 的 prompt cache 优化）
         // 使用会话创建时间而非每次推理的当前时间，确保系统提示词在会话期间保持不变，
         // 提高 prompt cache 命中率。日期粒度到天，避免时间变化影响缓存。
-        dynamic_parts.push(format!(
+        semi_parts.push(format!(
             "\n\n--- 环境信息 ---\n当前日期: {} (会话开始时间，不会随推理更新)",
             self.session_created_at.format("%Y-%m-%d")
         ));
@@ -6344,7 +6350,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             final_messages.push(ChatMessage::system(&static_system));
         }
 
-        // 1b. 动态系统后缀（紧随静态之后、few-shot 之前，独立系统消息）
+        // 1b. 半动态系统中段（偶尔变化，独立缓存断点，紧随静态前缀）
+        if !semi_parts.is_empty() {
+            final_messages.push(ChatMessage::system(&semi_parts.join("\n\n")));
+        }
+
+        // 1c. 动态系统后缀（随带变化，不参与前缀缓存，置于最末）
         if !dynamic_parts.is_empty() {
             final_messages.push(ChatMessage::system(&dynamic_parts.join("\n\n")));
         }

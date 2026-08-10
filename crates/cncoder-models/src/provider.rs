@@ -1770,8 +1770,9 @@ impl ModelProvider for AnthropicProvider {
         let mut messages = self.convert_messages(&request.messages);
 
         // 提取 system 消息，输出为 blocks 数组（支持 prompt caching）
-        // 首个 system 块（静态前缀）标记 cache_control ephemeral，其余块（动态后缀）
-        // 不标记，避免动态内容变化导致整个静态前缀缓存失效。
+        // Tier1 静态前缀（第 1 条）与 Tier2 半动态中段（第 2 条）各标记一个
+        // cache_control ephemeral 断点；Tier3 动态后缀不标记。
+        // 多断点缓存：中段变化时只使中段之后的缓存失效，静态前缀仍可命中。
         let system_blocks: Vec<serde_json::Value> = {
             let system_parts: Vec<String> = messages.iter()
                 .filter(|m| m["role"].as_str() == Some("system"))
@@ -1785,8 +1786,8 @@ impl ModelProvider for AnthropicProvider {
                         "type": "text",
                         "text": text,
                     });
-                    // 静态前缀（第 1 条 system 消息）参与缓存
-                    if i == 0 {
+                    // 静态前缀 + 半动态中段参与缓存（前两个系统块）
+                    if i < 2 {
                         block["cache_control"] = serde_json::json!({"type": "ephemeral"});
                     }
                     block
@@ -1982,7 +1983,9 @@ impl ModelProvider for AnthropicProvider {
 
         // 提取 system 消息，输出为 blocks 数组（支持 prompt caching）
         // P6.5: 同 chat()，直接从原始 ChatMessage 提取文本
-        // 首个 system 块（静态前缀）标记 cache_control ephemeral，动态块不标记
+        // Tier1 静态前缀（第 1 条）与 Tier2 半动态中段（第 2 条）各标记一个
+        // cache_control ephemeral 断点；Tier3 动态后缀不标记。
+        // 多断点缓存：中段变化时只使中段之后的缓存失效，静态前缀仍可命中。
         let system_blocks: Vec<serde_json::Value> = {
             let system_parts: Vec<String> = request.messages.iter()
                 .filter(|m| m.role == "system")
@@ -1997,8 +2000,8 @@ impl ModelProvider for AnthropicProvider {
                         "type": "text",
                         "text": text,
                     });
-                    // 静态前缀（第 1 条 system 消息）参与缓存
-                    if i == 0 {
+                    // 静态前缀 + 半动态中段参与缓存（前两个系统块）
+                    if i < 2 {
                         block["cache_control"] = serde_json::json!({"type": "ephemeral"});
                     }
                     block
