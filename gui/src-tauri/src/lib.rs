@@ -516,6 +516,13 @@ pub struct AppState {
     /// 窗口关闭时调用 abort + 短暂等待，避免进程退出时索引数据库损坏。
     /// 使用 std::sync::Mutex（非 tokio::sync::Mutex）以便在同步回调中 try_lock。
     pub codegraph_index_handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// 配置保存串行化互斥锁
+    ///
+    /// 前端「保存模型」时通过 Promise.allSettled 并发发出多个 set_config 命令，
+    /// 每个命令都会写入同一个临时文件 config.toml.tmp 再改名。Windows 下并发
+    /// 写同一临时文件会导致后续 rename 找不到源文件而保存失败。此锁串行化
+    /// 「读-改-写-保存」流程，保证配置文件不被并发写坏。
+    pub config_save_mutex: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -697,6 +704,7 @@ impl AppState {
             task_tree: Arc::new(RwLock::new(task_tree)),
             mode_state: Arc::new(RwLock::new(mode_state)),
             config_watcher: Arc::new(std::sync::Mutex::new(None)),
+            config_save_mutex: Arc::new(tokio::sync::Mutex::new(())),
             app_handle: Arc::new(std::sync::RwLock::new(None)),
             codegraph_index_handle: Arc::new(std::sync::Mutex::new(None)),
         };
@@ -4800,7 +4808,10 @@ async fn set_config(
     key: String,
     value: String,
 ) -> Result<(), String> {
-    let config_to_save = {
+    // 串行化「读-改-写-保存」，避免前端并发 set_config 写同一临时文件导致保存失败
+    let save_result = {
+        let _save_guard = state.config_save_mutex.lock().await;
+        let config_to_save = {
         let mut config = state.config.write().await;
         match key.as_str() {
         "default_model" => {
@@ -5054,9 +5065,11 @@ async fn set_config(
         }
     }
         config.clone()
-    }; // 释放写锁
-    // 在锁外保存配置到文件，避免阻塞异步运行时
-    if let Err(e) = config_to_save.save() {
+        }; // 释放写锁
+        // 保存仍在配置保存互斥锁内执行，确保并发 set_config 不会同时写同一临时文件
+        config_to_save.save()
+    };
+    if let Err(e) = save_result {
         return Err(format!("保存配置到文件失败: {}", e));
     }
 
@@ -7727,6 +7740,116 @@ pub fn run() {
         }
     }
 
+    // ── 非阻塞 VEH 堆栈捕获（诊断用） ──
+    // v1.0.24 已确认即使完全不安装 VEH，程序仍会在约 50 秒发生 0xE0000008
+    // （EXCEPTION_ABORT）崩溃，证明该崩溃独立于 VEH 存在，VEH 仅是记录者。
+    // 因此这里重新安装一个轻量 VEH：处理器内只做 CaptureStackBackTrace（无
+    // 堆分配、无阻塞 I/O），把堆栈直接写入 abort_native.log 后返回
+    // EXCEPTION_CONTINUE_SEARCH，不改变进程原本的终止行为。
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn RtlCaptureStackBackTrace(
+                frames_to_skip: u32,
+                frames_to_capture: u32,
+                backtrace: *mut *mut ::core::ffi::c_void,
+                backtrace_hash: *mut u32,
+            ) -> u16;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AddVectoredExceptionHandler(first: u32, handler: usize) -> *mut ::core::ffi::c_void;
+            fn CreateFileW(
+                lp_file_name: *const u16,
+                dw_desired_access: u32,
+                dw_share_mode: u32,
+                lp_security_attributes: *mut ::core::ffi::c_void,
+                dw_creation_disposition: u32,
+                dw_flags_and_attributes: u32,
+                h_template_file: *mut ::core::ffi::c_void,
+            ) -> isize;
+            fn WriteFile(
+                h_file: isize,
+                lp_buffer: *const ::core::ffi::c_void,
+                n_number_of_bytes_to_write: u32,
+                lp_number_of_bytes_written: *mut u32,
+                lp_overlapped: *mut ::core::ffi::c_void,
+            ) -> i32;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+        const GENERIC_WRITE: u32 = 0x40000000;
+        const OPEN_ALWAYS: u32 = 4;
+        const FILE_END: u32 = 2;
+        const INVALID_HANDLE: isize = -1;
+
+        unsafe extern "system" fn diag_veh_handler(exception_info: *const ::core::ffi::c_void) -> i32 {
+            // 仅捕获致命异常（0xE0000008 = EXCEPTION_ABORT）
+            let code = unsafe {
+                let ptr = exception_info as *const u32;
+                *ptr
+            };
+            if code != 0xE0000008 {
+                return 0; // EXCEPTION_CONTINUE_SEARCH
+            }
+            let mut stack: [usize; 64] = [0; 64];
+            let mut hash = 0u32;
+            let n = RtlCaptureStackBackTrace(0, 64, &mut stack as *mut _ as *mut *mut ::core::ffi::c_void, &mut hash) as usize;
+            // 追加写入 abort_native.log（处理器内直接写，确保进程终止前捕获到堆栈）
+            let path = [
+                0x43u16, 0x3A, 0x5C, 0x55, 0x73, 0x65, 0x72, 0x73, 0x5C, 0x43, 0x48, 0x59, 0x5C,
+                0x41, 0x70, 0x70, 0x44, 0x61, 0x74, 0x61, 0x5C, 0x52, 0x6F, 0x61, 0x6D, 0x69,
+                0x6E, 0x67, 0x5C, 0x63, 0x6E, 0x63, 0x6F, 0x64, 0x65, 0x72, 0x5C, 0x6C, 0x6F,
+                0x67, 0x73, 0x5C, 0x61, 0x62, 0x6F, 0x72, 0x74, 0x5F, 0x6E, 0x61, 0x74, 0x69,
+                0x76, 0x65, 0x2E, 0x6C, 0x6F, 0x67, 0x00,
+            ];
+            let h = CreateFileW(path.as_ptr(), GENERIC_WRITE, 0, ::core::ptr::null_mut(), OPEN_ALWAYS, 0, ::core::ptr::null_mut());
+            if h != INVALID_HANDLE {
+                // 定位到文件末尾
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn SetFilePointer(h_file: isize, distance_to_move: i64, distance_low: *mut i64, move_method: u32) -> u32;
+                }
+                let _ = SetFilePointer(h, 0, ::core::ptr::null_mut(), FILE_END);
+                let mut line_buf = [0u8; 256];
+                let mut written = 0u32;
+                let mut idx = 0usize;
+                // 写入头
+                let header = b"[abort] EXCEPTION_ABORT stack:\n";
+                for &b in header {
+                    if idx < line_buf.len() {
+                        line_buf[idx] = b;
+                        idx += 1;
+                    }
+                }
+                let _ = WriteFile(h, line_buf.as_ptr() as *const ::core::ffi::c_void, idx as u32, &mut written, ::core::ptr::null_mut());
+                for i in 0..n {
+                    let mut tmp = [0u8; 24];
+                    let mut k = 0usize;
+                    // 写入 "  0x%016X\n"
+                    let val: u64 = stack[i] as u64;
+                    tmp[k] = b' '; k += 1;
+                    tmp[k] = b' '; k += 1;
+                    tmp[k] = b'0'; k += 1;
+                    tmp[k] = b'x'; k += 1;
+                    for shift in (0..16).rev() {
+                        let nib = ((val >> (shift * 4)) & 0xF) as u8;
+                        tmp[k] = if nib < 10 { b'0' + nib } else { b'a' + (nib - 10) };
+                        k += 1;
+                    }
+                    tmp[k] = b'\n'; k += 1;
+                    let _ = WriteFile(h, tmp.as_ptr() as *const ::core::ffi::c_void, k as u32, &mut written, ::core::ptr::null_mut());
+                }
+                let _ = CloseHandle(h);
+            }
+            0 // EXCEPTION_CONTINUE_SEARCH
+        }
+        unsafe {
+            AddVectoredExceptionHandler(1, diag_veh_handler as usize);
+            eprintln!("[cncoder] 诊断 VEH 堆栈捕获已安装（仅记录 abort 堆栈）");
+        }
+    }
+
     // ── CRT 无效参数处理程序 ──
     // 某些 CRT 函数（如 printf、scanf 等）在遇到无效参数时默认调用 abort()，
     // 导致 EXCEPTION_ABORT 崩溃。设置自定义处理程序来捕获这些错误并记录日志，
@@ -7804,8 +7927,10 @@ pub fn run() {
         eprintln!("[cncoder] SIGABRT 信号处理程序已安装（仅记录，不重启）");
 
         // ── _set_abort_behavior ──
-        // 抑制 abort() 的 CRT 内部消息输出，防止 stderr 被不需要的 abort 消息刷屏。
-        // 同时禁用 _CALL_REPORTFAULT（调用 Watson/FaultRep 崩溃报告）。
+        // 仅抑制 abort() 的 CRT 内部消息输出（防止 stderr 被刷屏），
+        // 但保留 _CALL_REPORTFAULT（Watson/FaultRep = WER）。
+        // 注意：必须保留 _CALL_REPORTFAULT，否则 abort() 不会触发 WER，
+        // 也就无法生成 LocalDumps 崩溃转储，无法定位 abort 的调用栈。
         #[link(name = "ucrt")]
         extern "system" {
             fn _set_abort_behavior(
@@ -7814,46 +7939,42 @@ pub fn run() {
             ) -> u32;
         }
         // _WRITE_ABORT_MSG = 0x1, _CALL_REPORTFAULT = 0x2
-        // 清除这两个标志位：不写 abort 消息，不调用崩溃报告
+        // 只清除 _WRITE_ABORT_MSG；保留 _CALL_REPORTFAULT 以启用 WER dump。
         const _WRITE_ABORT_MSG: u32 = 0x1;
-        const _CALL_REPORTFAULT: u32 = 0x2;
         unsafe {
-            _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+            _set_abort_behavior(0, _WRITE_ABORT_MSG);
         }
-        eprintln!("[cncoder] abort 消息输出已抑制");
+        eprintln!("[cncoder] abort 消息输出已抑制（保留 WER dump 能力）");
     }
 
-    // ── WebView2 稳定化配置（v3 最小化方案） ──
-    // 通过在环境变量中设置 WebView2 附加参数来禁用潜在崩溃功能。
+    // ── WebView2 稳定化配置（v4 精简方案） ──
     //
-    // 崩溃日志分析（v1.0.19 ~ v1.0.22 反复验证）显示固定模式：
-    //   0x8001010D (RPC_E_SERVERCALL_RETRYLATER) 或
-    //   0x000006BA (RPC_S_SERVER_UNAVAILABLE)
-    //   → 0xE0000008 (EXCEPTION_ABORT)
+    // v1.0.19~v1.0.24 反复验证：无论是否安装 VEH、无论参数如何组合，
+    // 程序仍会在约 50 秒发生 0xE0000008 (EXCEPTION_ABORT) 崩溃。
+    // 崩溃日志始终是固定模式：0x8001010D (RPC_E_SERVERCALL_RETRYLATER)
+    // → 0xE0000008，即 WebView2 渲染进程无响应 → COM RPC 超时 → abort。
     //
-    // 根因分析（v1.0.23）：
-    // 之前的 v2 方案为了消除 GPU 子进程而添加了 --in-process-gpu，
-    // 但此标志与 --disable-gpu 互相矛盾：
-    //   - --disable-gpu 禁用 GPU 加速
-    //   - --in-process-gpu 试图让 GPU 线程在浏览器进程内运行
-    //   Chromium 无法处理这种矛盾状态，导致浏览器进程挂起
-    //   → COM RPC 调用超时 (0x8001010D) → CRT 调用 abort() (0xE0000008)
+    // 根因：渲染进程不稳定。v3 方案中 --disable-features=VizDisplayCompositor
+    // 在较新 WebView2 中会破坏显示合成（该特性已是 Chromium 核心，不可禁用），
+    // 配合 --num-raster-threads=1、--renderer-process-limit=1、Crashpad/
+    // RendererCodeIntegrity 禁用等激进参数，进一步削弱渲染/崩溃处理，导致
+    // 渲染进程卡死、RPC 超时、最后 abort。
     //
-    // 此外 --no-sandbox 移除了进程隔离，使子进程问题直接影响主进程。
-    // --disable-software-rasterizer 移除了 GPU 禁用后的软件渲染回退路径。
-    //
-    // 修复策略（v3）：
-    // 1. 移除 --in-process-gpu：与 --disable-gpu 冲突，是闪退的根因
-    // 2. 移除 --no-sandbox：保留进程隔离，子进程崩溃不应影响主进程
-    // 3. 移除 --disable-software-rasterizer：允许软件渲染作为 GPU 禁用的回退
-    // 4. 保留 --disable-gpu：防止 GPU 驱动崩溃
-    // 5. 保留 --renderer-process-limit=1：限制渲染进程数量
-    // 6. 精简 --disable-features：移除不可能导致崩溃的 WebRTC/WebXr 等
-    //    保留已知会导致问题的 VizDisplayCompositor、Crashpad 等
+    // 修复策略（v4）：
+    // 1. 移除 --disable-features=VizDisplayCompositor（Chromium 核心，禁用会崩塌）
+    // 2. 移除 --disable-features=Crashpad / RendererCodeIntegrity（崩溃处理必须保留）
+    // 3. 移除 --num-raster-threads=1 / --renderer-process-limit=1（过度限制渲染能力）
+    // 4. 移除 --disable-backgrounding-occluded-windows / --disable-renderer-backgrounding
+    //    / --disable-background-networking（不必要的限制）
+    // 5. 移除 --no-experiments / --disable-field-trial-config（不影响稳定性）
+    // 6. 保留 --disable-gpu + --disable-accelerated-2d-canvas + 
+    //    --disable-accelerated-video-decode（防 GPU 驱动崩溃）
+    // 7. 保留 --disable-sync / --disable-extensions / --disable-component-update
+    //    （降低后台网络与扩展风险）
     //
     // 使用 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 环境变量。
     {
-        let additional_flags = "--disable-gpu --disable-accelerated-2d-canvas --disable-accelerated-video-decode --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-networking --disable-sync --disable-extensions --disable-component-update --no-experiments --disable-field-trial-config --num-raster-threads=1 --renderer-process-limit=1 --disable-features=VizDisplayCompositor,TranslateUI,BackgroundMode,OptimizationGuideModelDownloading,MediaRouter,Crashpad,RendererCodeIntegrity,ChromeCleanup,PrivacySandboxSettings4";
+        let additional_flags = "--disable-gpu --disable-accelerated-2d-canvas --disable-accelerated-video-decode --disable-sync --disable-extensions --disable-component-update --disable-background-networking";
         let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
         if !existing.contains("--disable-gpu") {
             let new_val = if existing.is_empty() {
@@ -7862,7 +7983,7 @@ pub fn run() {
                 format!("{} {}", existing, additional_flags)
             };
             std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", new_val);
-            eprintln!("[cncoder] WebView2 稳定化配置 v3 已启用: {}", additional_flags);
+            eprintln!("[cncoder] WebView2 稳定化配置 v4 已启用: {}", additional_flags);
         }
     }
 

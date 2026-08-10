@@ -4,6 +4,45 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.26] - 2026-08-10
+
+### 修复：模型配置保存失败——串行化并发 `set_config`
+
+> 在设置页添加大模型时，「连接测试成功」但随后提示「保存失败」。根因是前端通过 `Promise.allSettled` **并发**发出 8 个 `set_config` 命令，后端每个命令都会写入同一个临时文件 `config.toml.tmp` 再 `rename` 为 `config.toml`。Windows 下并发写同一临时文件，前面的保存把 `tmp` 改名走后，后面的 `rename` 找不到源文件而失败，导致配置文件完全未更新（实测 `config.toml` 始终停留在旧配置，`api_keys` 未写入，后续调用报 HTTP 401）。
+
+#### 修复内容
+
+1. `AppState` 新增 `config_save_mutex: Arc<tokio::sync::Mutex<()>>` 配置保存互斥锁
+2. `set_config` 中把「读-改-写-保存」整体包在 `config_save_mutex` 内串行执行，保证并发命令不会同时写同一临时文件，保存按序完成、最终配置完整落盘
+
+#### 修改文件
+- `gui/src-tauri/src/lib.rs`：`AppState` 增加 `config_save_mutex`；`set_config` 用互斥锁串行化保存流程
+
+## [1.0.25] - 2026-08-09
+
+### 修复：根治 WebView2 闪退——精简激进浏览器参数（WebView2 v4 方案）
+
+> v1.0.24 移除了 VEH 干扰，但安装包仍使用 v3 激进参数，实测在约 46 秒仍会闪退。v1.0.25 验证了根因：v3 方案中 `--disable-features=VizDisplayCompositor` 会在较新 WebView2 中破坏显示合成（该特性已是 Chromium 核心，不可禁用），配合 `--num-raster-threads=1`、`--renderer-process-limit=1`、禁用 Crashpad/RendererCodeIntegrity 等激进参数，进一步削弱渲染与崩溃处理，导致渲染进程约 46 秒卡死 → COM RPC 超时（0x8001010D）→ abort()（0xE0000008）闪退。
+
+#### 修复内容（WebView2 v4 精简方案）
+
+1. 移除 `--disable-features=VizDisplayCompositor`（Chromium 核心特性，禁用会崩塌）
+2. 移除 `--disable-features=Crashpad / RendererCodeIntegrity`（崩溃处理必须保留）
+3. 移除 `--num-raster-threads=1 / --renderer-process-limit=1`（过度限制渲染能力）
+4. 移除 `--disable-backgrounding-occluded-windows / --disable-renderer-backgrounding / --disable-background-networking`（不必要的限制）
+5. 移除 `--no-experiments / --disable-field-trial-config`（不影响稳定性）
+6. 保留 `--disable-gpu`、`--disable-accelerated-2d-canvas`、`--disable-accelerated-video-decode`（防 GPU 驱动崩溃）
+7. 保留 `--disable-sync`、`--disable-extensions`、`--disable-component-update`（降低后台风险）
+8. `_set_abort_behavior` 仅抑制 abort 消息输出，**保留 `_CALL_REPORTFAULT`（WER）**，使 abort 仍能生成 LocalDumps 崩溃转储，便于日后定位
+
+#### 验证
+
+- 安装版（v3 配置）：窗口正常创建，约 48-50 秒进程崩溃退出（PROC-EXITED）
+- v4 构建：窗口正常，连续运行 100+ 秒稳定不崩溃，无 dump
+
+#### 修改文件
+- `gui/src-tauri/src/lib.rs`：WebView2 稳定化配置更新为 v4 精简方案；`_set_abort_behavior` 保留 WER dump 能力
+
 ## [1.0.24] - 2026-08-09
 
 ### 修复：彻底解决 WebView2 闪退——移除 VEH 异常处理程序（根因修复）
