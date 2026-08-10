@@ -525,6 +525,23 @@ pub struct AppState {
     pub config_save_mutex: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// 根据沙箱网络/严格模式配置与项目根目录构建沙箱配置
+///
+/// 打开或恢复项目目录后，将项目根目录加入 `allowed_paths`，使项目内文件操作自动放行
+/// （类似 VS Code 信任当前文件夹）。未设置项目根目录时回退到默认的 `.`。
+fn build_sandbox_config(network_enabled: bool, strict_mode: bool, project_root: &str) -> SandboxConfig {
+    let mut base = SandboxConfig {
+        network_enabled,
+        strict_mode,
+        allowed_paths: vec![std::path::PathBuf::from(".")],
+        ..Default::default()
+    };
+    if !project_root.is_empty() && project_root != "." {
+        base.allowed_paths = vec![std::path::PathBuf::from(project_root)];
+    }
+    base
+}
+
 impl AppState {
     /// 初始化应用状态
     ///
@@ -620,7 +637,17 @@ impl AppState {
         });
 
         // 创建沙箱守卫
-        let sandbox_config = SandboxConfig::default();
+        // 启动时若已配置项目根目录，将其加入 allowed_paths，授予默认沙箱权限
+        let startup_root = config
+            .general
+            .project_root
+            .clone()
+            .unwrap_or_default();
+        let sandbox_config = build_sandbox_config(
+            config.sandbox.network_enabled,
+            config.sandbox.strict_mode,
+            &startup_root,
+        );
         let sandbox_guard = SandboxGuard::new(sandbox_config);
 
         // 初始化持久化记忆存储（SQLite FTS5 + Markdown 双层存储）
@@ -766,11 +793,17 @@ impl AppState {
                 // 此前遗漏此步骤，导致用户修改 sandbox.network_enabled / sandbox.strict_mode
                 // 后 GUI 的 sandbox_guard 仍是旧配置，热重载对沙箱行为无效。
                 // 与 server main.rs 的 reload 逻辑对齐。
-                let new_sandbox_config = SandboxConfig {
-                    network_enabled: new_config.sandbox.network_enabled,
-                    strict_mode: new_config.sandbox.strict_mode,
-                    ..Default::default()
-                };
+                // 同时将项目根目录纳入 allowed_paths，授予默认沙箱权限。
+                let reload_root = new_config
+                    .general
+                    .project_root
+                    .clone()
+                    .unwrap_or_default();
+                let new_sandbox_config = build_sandbox_config(
+                    new_config.sandbox.network_enabled,
+                    new_config.sandbox.strict_mode,
+                    &reload_root,
+                );
                 {
                     let mut guard = app_state.sandbox_guard.write().await;
                     *guard = SandboxGuard::new(new_sandbox_config);
@@ -4871,7 +4904,23 @@ async fn set_config(
                 .strip_prefix(r"\\?\")
                 .unwrap_or(&canonical_str)
                 .to_string();
-            config.general.project_root = Some(canonical_str);
+            config.general.project_root = Some(canonical_str.clone());
+
+            // 打开目录后立即授予该文件夹的默认沙箱权限（类似 VS Code 信任当前文件夹）
+            // 将项目根目录加入 sandbox_guard 的 allowed_paths，使项目内文件操作自动放行，
+            // 并加载该项目已有的持久化审批规则，避免每次会话重复审批。
+            {
+                let root = canonical_str.clone();
+                let new_sandbox_config = build_sandbox_config(
+                    config.sandbox.network_enabled,
+                    config.sandbox.strict_mode,
+                    &root,
+                );
+                let mut guard = state.sandbox_guard.write().await;
+                *guard = SandboxGuard::new(new_sandbox_config);
+                guard.permissions_mut().load_persistent_rules(&root);
+                tracing::info!("GUI 打开目录后已授予默认沙箱权限: {}", root);
+            }
         }
         "plan_mode" => {
             config.agent.plan_mode = value
@@ -6730,6 +6779,84 @@ fn which_command(name: &str) -> Option<std::path::PathBuf> {
     })
 }
 
+/// 查找可用的 Python 解释器命令名
+///
+/// Windows 优先使用 `py` 启动器，其次 `python` / `python3`；
+/// Unix 优先 `python3`，其次 `python`。
+fn find_python() -> String {
+    #[cfg(windows)]
+    {
+        for name in ["py", "python", "python3"] {
+            if which_command(name).is_some() {
+                return name.to_string();
+            }
+        }
+        "python".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        for name in ["python3", "python"] {
+            if which_command(name).is_some() {
+                return name.to_string();
+            }
+        }
+        "python3".to_string()
+    }
+}
+
+/// 运行 Python 文件并返回输出
+///
+/// 在项目根目录下以文件路径作为参数执行 Python 解释器，
+/// 直接传递参数（不经过 shell 解析），避免路径含特殊字符时的注入/转义问题。
+#[tauri::command]
+async fn run_python_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+
+    let python = find_python();
+
+    let mut cmd = tokio::process::Command::new(&python);
+    cmd.arg(&validated)
+        .current_dir(&project_root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW，避免弹出控制台窗口
+    }
+
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        cmd.output(),
+    )
+    .await
+    .map_err(|_| "Python 执行超时 (120秒)".to_string())?
+    .map_err(|e| format!("执行 Python 失败: {}", e))?;
+
+    let stdout = decode_terminal_output(&output.stdout);
+    let stderr = decode_terminal_output(&output.stderr);
+    let code = output.status.code().unwrap_or(-1);
+
+    let mut result = String::new();
+    if !stdout.is_empty() {
+        result.push_str(&stdout);
+    }
+    if !stderr.is_empty() {
+        if !result.is_empty() {
+            result.push('\n');
+        }
+        result.push_str(&format!("[stderr] {}", stderr));
+    }
+    if result.is_empty() {
+        result = format!("程序执行完成 (退出码: {})", code);
+    }
+    Ok(result)
+}
+
 /// 解码终端输出
 ///
 /// 优先使用 UTF-8 解码。如果 UTF-8 解码失败（含替换字符），尝试使用系统编码解码。
@@ -8360,6 +8487,8 @@ pub fn run() {
             install_skill_from_git,
             // 终端
             execute_terminal_command,
+            // Python 文件运行
+            run_python_file,
             // 仪表盘
             get_dashboard_stats,
             // MCP 服务器管理

@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.29] - 2026-08-10
+
+### 新增：HTML/Markdown 预览、Python 运行与打开目录自动授予沙箱权限
+
+> 三个增强：① 在编辑器打开 `.html` / `.md` 文件时新增「预览」切换按钮（Markdown 实时渲染为富文本、HTML 在沙箱 iframe 中渲染），避免每次都要在外部浏览器查看；② `.py` 文件新增「运行」按钮，调用系统 Python 解释器执行当前文件并把标准输出/错误显示在下方输出面板；③ 打开项目目录后，立即将该项目根目录加入沙箱 `allowed_paths` 并加载其持久化审批规则（类似 VS Code 信任当前文件夹），使项目内文件操作自动放行，减少重复审批。
+
+#### 修改文件
+- `gui/src/components/Editor.tsx`：新增 `isPreviewable` 判断、`FilePreview` 组件（ReactMarkdown 渲染 / URL 安全的 iframe）、Python 运行按钮与输出面板
+- `gui/src-tauri/src/lib.rs`：新增 `build_sandbox_config`、`run_python_file` 命令（含路径校验、进程隔离、超时/编码处理）；`set_config("project_root")` 与配置热重载时重建 `sandbox_guard` 并授予项目目录默认沙箱权限
+
 ## [1.0.27] - 2026-08-10
 
 ### 新增：聊天框选中的模型持久化为默认大模型

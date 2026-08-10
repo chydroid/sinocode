@@ -6,7 +6,7 @@
 
 ## 项目状态
 
-🟢 **Stable** | 版本 `1.0.27`
+🟢 **Stable** | 版本 `1.0.29`
 
 核心引擎已稳定，覆盖 Agent Loop、上下文管理、工具系统、安全沙箱、插件生态与桌面 GUI。v0.1.73 完成剩余架构级改造（3 项 Medium）：CircuitBreaker 状态持久化、工具取消信号传递、配置热加载 ConfigWatcher。v0.1.74 针对 v0.1.73 三项改造进行深度完整性提升（G1-G9 共 9 项）。v0.1.75 进行二次全面代码审计，修复 13 项 High 级缺陷，覆盖并发安全（write_locks 内存泄漏、mutex poisoning 级联 panic）、状态一致性（force_compact_context summary/system_msgs 顺序颠倒、SubagentManager 硬编码 agent_type）、参数注入（execute_git_push remote、execute_symlink target_path）、阻塞式资源回收（StdioMcpClient::drop 阻塞 async executor）、React 时序反模式（acceptDiff 先 setTabs 后读 ref）等场景。新增 codegraph 5 处多操作写入事务包裹、agent_running RAII 守卫、apply_replacements 按行号精准替换。v0.1.76 完成 codegraph 事务原子性完整修复：为 6 个批量方法提取 `_inner` 私有变体，`with_transaction` 闭包内调用 `_inner` 版本，彻底解决 SQLite 嵌套事务限制。v0.1.77 进行三次全面代码审计，修复 6 项缺陷：codegraph 事务回滚日志可观测性、死代码清理、GUI 锁 poisoning 恢复、config_watcher 测试一致性、SIGTERM handler 优雅降级、config provider_type 内层 match panic 改为返回错误。v0.1.78 通过运行时日志分析修复 3 项功能缺陷：健康检查 token 浪费（自适应间隔 + 页面可见性感知）、空工具名防护（模型返回空 tool_name 时报错而非触发 ToolNotFound）、tool_calls 消息序列不配对修复（连续失败 break 前为剩余 tool_calls 补占位 tool_result，避免 DeepSeek API 400 错误）。v0.1.79 进一步简化健康检查为仅启动时检查一次，修复 run_single 空响应静默成功和 max_iterations 耗尽误报成功两个缺陷。详见 [CHANGELOG.md](CHANGELOG.md)。
 

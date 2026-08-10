@@ -6,7 +6,8 @@ import type { editor, IRange } from "monaco-editor";
 // 此处不再重复调用，避免潜在冲突。
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo, FiChevronRight, FiColumns, FiAlignJustify, FiPlus, FiMinus } from "react-icons/fi";
+import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo, FiChevronRight, FiColumns, FiAlignJustify, FiPlus, FiMinus, FiEye } from "react-icons/fi";
+import ReactMarkdown from "react-markdown";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { useInlineCompletion } from "../hooks/useInlineCompletion";
@@ -81,6 +82,56 @@ function detectLanguage(filename: string): string {
     xml: "xml",
   };
   return langMap[ext] || "plaintext";
+}
+
+// 判断文件语言是否支持预览（HTML / Markdown）
+function isPreviewable(language: string): boolean {
+  return language === "markdown" || language === "html";
+}
+
+// 文件预览组件：Markdown 渲染 / HTML iframe 预览
+function FilePreview({
+  language,
+  content,
+  name,
+}: {
+  language: string;
+  content: string;
+  name: string;
+}) {
+  if (language === "markdown") {
+    return (
+      <div className="h-full overflow-auto bg-surface px-6 py-4">
+        <div
+          className="prose prose-invert prose-sm max-w-none
+            font-light leading-[1.7]
+            [&_p]:my-2.5 [&_p]:leading-[1.7]
+            [&_ul]:my-2.5 [&_ol]:my-2.5
+            [&_li]:my-1 [&_li]:leading-[1.6]
+            [&_h1]:mt-4 [&_h1]:mb-2 [&_h1]:font-normal [&_h1]:text-base
+            [&_h2]:mt-3.5 [&_h2]:mb-2 [&_h2]:font-normal [&_h2]:text-sm
+            [&_h3]:mt-3 [&_h3]:mb-1.5 [&_h3]:font-medium [&_h3]:text-sm
+            [&_pre]:my-3 [&_pre]:rounded-lg
+            [&_code]:font-light
+            [&_blockquote]:my-3 [&_blockquote]:leading-[1.7] [&_blockquote]:border-l-2 [&_blockquote]:border-accent/40 [&_blockquote]:pl-3 [&_blockquote]:text-text-secondary
+            [&_a]:text-accent [&_a]:no-underline hover:[&_a]:underline
+            [&_hr]:my-4 [&_hr]:border-border
+          "
+        >
+          <ReactMarkdown>{content}</ReactMarkdown>
+        </div>
+      </div>
+    );
+  }
+  // HTML：在沙箱 iframe 中渲染，限制脚本权限
+  return (
+    <iframe
+      title={`预览 ${name}`}
+      srcDoc={content}
+      sandbox="allow-scripts allow-modals allow-forms allow-popups"
+      className="w-full h-full bg-white"
+    />
+  );
 }
 
 // 将本地文件路径转换为 Monaco 可用的 model URI
@@ -252,6 +303,16 @@ export default function EditorPanel() {
   }>({ open: false, position: { top: 0, left: 0 }, references: [] });
   // 诊断列表（保存后更新，同时通过事件发送给 Layout 的 ProblemsPanel）
   const [, setDiagnostics] = useState<DiagnosticItem[]>([]);
+  // HTML/Markdown 预览模式开关
+  const [previewMode, setPreviewMode] = useState(false);
+  // Python 运行输出面板（null=关闭）
+  const [runOutput, setRunOutput] = useState<{ running: boolean; output: string } | null>(null);
+
+  // 切换标签页时重置预览与运行状态，避免残留到其他文件
+  useEffect(() => {
+    setPreviewMode(false);
+    setRunOutput(null);
+  }, [activeTab]);
 
   // 字号缩放快捷键
   const handleZoomKeyDown = useCallback((e: KeyboardEvent) => {
@@ -679,6 +740,19 @@ export default function EditorPanel() {
     }
   }, []);
 
+  // 运行当前 Python 文件（调用后端 run_python_file，输出显示在面板中）
+  const handleRunPython = useCallback(async () => {
+    const tab = tabsRef.current.find((t) => t.path === activeTabRef.current);
+    if (!tab) return;
+    setRunOutput({ running: true, output: "" });
+    try {
+      const output = await invoke<string>("run_python_file", { path: tab.path });
+      setRunOutput({ running: false, output });
+    } catch (e) {
+      setRunOutput({ running: false, output: `运行失败: ${e}` });
+    }
+  }, []);
+
   // Ctrl+K 内联编辑提交
   const handleInlineEditSubmit = useCallback(async (instruction: string) => {
     const currentTab = tabsRef.current.find((t) => t.path === activeTabRef.current);
@@ -1053,6 +1127,30 @@ export default function EditorPanel() {
               : {cursorPosition.line} : {cursorPosition.column}
             </span>
           </div>
+          {/* 预览 / 运行操作 */}
+          {currentTab.language === "python" && (
+            <button
+              onClick={handleRunPython}
+              disabled={runOutput?.running}
+              className="flex items-center gap-1 px-2.5 py-0.5 text-xs bg-accent/15 text-accent rounded hover:bg-accent/25 transition-all font-medium ml-2 flex-shrink-0 disabled:opacity-60 disabled:cursor-wait"
+              title="运行 Python 文件"
+              aria-label="运行 Python 文件"
+            >
+              <FiZap className="w-3 h-3" />
+              {runOutput?.running ? "运行中..." : "运行"}
+            </button>
+          )}
+          {isPreviewable(currentTab.language) && (
+            <button
+              onClick={() => setPreviewMode((prev) => !prev)}
+              className="flex items-center gap-1 px-2.5 py-0.5 text-xs bg-surface-hover text-text-secondary rounded hover:bg-surface-active hover:text-text transition-all ml-2 flex-shrink-0"
+              title={previewMode ? "切换到代码视图" : "切换到预览视图"}
+              aria-label={previewMode ? "切换到代码视图" : "切换到预览视图"}
+            >
+              {previewMode ? <FiCode className="w-3 h-3" /> : <FiEye className="w-3 h-3" />}
+              {previewMode ? "代码" : "预览"}
+            </button>
+          )}
           {/* 字号控制 */}
           <div className="flex items-center gap-1 ml-2 flex-shrink-0">
             <button
@@ -1084,9 +1182,16 @@ export default function EditorPanel() {
       )}
 
       {/* 编辑器 */}
-      <div className="flex-1">
+      <div className="flex-1 flex flex-col min-h-0">
+        <div className="flex-1 min-h-0">
         {currentTab ? (
-          currentTab.isDiffMode && currentTab.diffOriginalContent !== undefined ? (
+          previewMode && isPreviewable(currentTab.language) ? (
+            <FilePreview
+              language={currentTab.language}
+              content={currentTab.content}
+              name={currentTab.name}
+            />
+          ) : currentTab.isDiffMode && currentTab.diffOriginalContent !== undefined ? (
             <DiffEditor
               height="100%"
               original={currentTab.diffOriginalContent}
@@ -1195,6 +1300,34 @@ export default function EditorPanel() {
               <p className="text-xs text-text-tertiary">
                 打开文件或文件夹开始编码
               </p>
+            </div>
+          </div>
+        )}
+        </div>{/* 关闭编辑器/预览内容区 */}
+
+        {/* Python 运行输出面板 */}
+        {runOutput && (
+          <div
+            className="border-t border-border bg-surface-secondary flex flex-col flex-shrink-0"
+            style={{ height: 200 }}
+          >
+            <div className="flex items-center justify-between px-3 py-1 text-xs text-text-secondary border-b border-border flex-shrink-0">
+              <span className="flex items-center gap-1.5">
+                <FiTerminal className="w-3 h-3" />
+                Python 输出
+                {runOutput.running && <span className="text-accent">运行中...</span>}
+              </span>
+              <button
+                onClick={() => setRunOutput(null)}
+                className="p-0.5 hover:bg-surface-active rounded"
+                aria-label="关闭运行输出"
+                title="关闭"
+              >
+                <FiX className="w-3 h-3" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto px-3 py-2 text-xs font-mono text-text whitespace-pre-wrap">
+              {runOutput.running ? "正在运行..." : runOutput.output}
             </div>
           </div>
         )}
