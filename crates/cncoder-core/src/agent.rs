@@ -6244,10 +6244,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.state.consecutive_compactions = 0;
 
         // 使用 PromptBuilder 构建分层 Prompt
+        // 拆分为「静态前缀 + 动态后缀」两条系统消息，提升 provider 端 prompt cache 命中率：
+        //   - 静态前缀（核心规则/沙箱/开发者/项目指令）：会话期间几乎不变，
+        //     Anthropic 对其标记 cache_control，DeepSeek 等命中自动前缀缓存
+        //   - 动态后缀（目录/技能/规则/技术栈/记忆/checkpoint/mission/日期）：可变，
+        //     置于静态之后，避免污染缓存前缀（借鉴 jcode build_system_prompt_split）
         let builder = self.context.builder();
-        let mut system_prompt = builder.build_system_message();
+        let (static_system, dynamic_base) = builder.build_system_message_split();
+        let mut dynamic_parts: Vec<String> = Vec::new();
+        if !dynamic_base.is_empty() {
+            dynamic_parts.push(dynamic_base);
+        }
 
-        // 注入输出风格指令
+        // 注入输出风格指令（会话内稳定，放入动态段末尾，保证静态前缀不变）
         let style_instruction = match &self.config.output_style {
             OutputStyle::Default => String::new(),
             OutputStyle::Explanatory => "\n\n请详细解释你的每一步推理过程，包括为什么选择这种方法、有哪些替代方案、以及权衡考虑。".to_string(),
@@ -6255,13 +6264,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             OutputStyle::Custom { instructions } => format!("\n\n{}", instructions),
         };
         if !style_instruction.is_empty() {
-            system_prompt.push_str(&style_instruction);
+            dynamic_parts.push(style_instruction);
         }
 
         // 注入会话级日期信息（对标 MiMo-Code 的 prompt cache 优化）
         // 使用会话创建时间而非每次推理的当前时间，确保系统提示词在会话期间保持不变，
         // 提高 prompt cache 命中率。日期粒度到天，避免时间变化影响缓存。
-        system_prompt.push_str(&format!(
+        dynamic_parts.push(format!(
             "\n\n--- 环境信息 ---\n当前日期: {} (会话开始时间，不会随推理更新)",
             self.session_created_at.format("%Y-%m-%d")
         ));
@@ -6284,16 +6293,58 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // C2: 移除上一轮注入的 few-shot 消息（通过 name == "fewshot" 标记识别），防止累积
         self.messages.retain(|m| m.name.as_deref() != Some("fewshot"));
 
+        // 2. 记忆摘要（注入动态系统段，避免污染静态缓存前缀）
+        if let Some(ref memory) = self.memory {
+            let summary = memory.memory_summary().await;
+            if !summary.is_empty() {
+                dynamic_parts.push(format!("--- 长期记忆 ---\n{}", summary));
+            }
+        }
+
+        // 2.5 上下文记忆 Checkpoint 注入（对标 MiMo-Code 的 renderRebuildContext）
+        // 在上下文压缩后，将 checkpoint.md + MEMORY.md 注入系统提示，恢复关键信息
+        if let Some(ref cp_manager) = self.memory_checkpoint {
+            if let Some(rebuild_context) = cp_manager.build_rebuild_context() {
+                dynamic_parts.push(rebuild_context);
+                debug!("已注入上下文记忆 checkpoint");
+            }
+        }
+
+        // G5: Mission 系统提醒注入（借鉴 jcode mission active_system_reminder）
+        // 如果当前会话有活跃的 Mission，注入目标提醒让模型记得整体目标，
+        // 避免长任务中"忘记目标"陷入局部优化或偏离方向
+        if let Some(sid) = &self.session_id {
+            if let Some(reminder) = crate::mission::active_system_reminder(sid) {
+                dynamic_parts.push(reminder);
+                debug!("已注入 Mission 系统提醒: session={}", sid);
+            } else {
+                // R10-DEEP-009: mission 未创建或非活跃状态，记录原因便于调试
+                debug!(
+                    "Mission 系统提醒未注入: session={}, 原因: {}",
+                    sid,
+                    match crate::mission::get(sid) {
+                        None => "mission 未创建".to_string(),
+                        Some(m) => format!("mission 状态非活跃: {}", m.status),
+                    }
+                );
+            }
+        }
+
         // 构建最终消息列表
         let mut final_messages = Vec::new();
 
-        // 1. 系统提示词
-        if !system_prompt.is_empty() {
-            final_messages.push(ChatMessage::system(&system_prompt));
+        // 1a. 静态系统提示词（稳定前缀，参与缓存）
+        if !static_system.is_empty() {
+            final_messages.push(ChatMessage::system(&static_system));
+        }
+
+        // 1b. 动态系统后缀（紧随静态之后、few-shot 之前，独立系统消息）
+        if !dynamic_parts.is_empty() {
+            final_messages.push(ChatMessage::system(&dynamic_parts.join("\n\n")));
         }
 
         // C2: 注入 few-shot 工具调用示例（对标 MiMo-Code 的 message-based few-shot）
-        // 在系统提示词之后、记忆注入之前插入，让模型通过 in-context learning
+        // 在系统提示词之后插入，让模型通过 in-context learning
         // 学习正确的工具调用格式、参数规范和调用时机
         //
         // Token 节约：few-shot 每轮重新注入（~16 条消息）。但工具调用的格式由
@@ -6318,61 +6369,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 "跳过 few-shot 注入（历史已有 {} 轮真实工具调用，作为 in-context 示例）",
                 real_tool_call_turns
             );
-        }
-
-        // 2. 记忆摘要（注入到系统提示词后）
-        if let Some(ref memory) = self.memory {
-            let summary = memory.memory_summary().await;
-            if !summary.is_empty() {
-                if let Some(system_msg) = final_messages.first_mut() {
-                    system_msg.content = MessageContent::text(format!("{}\n\n--- 长期记忆 ---\n{}", system_msg.content.as_text(), summary));
-                } else {
-                    final_messages.push(ChatMessage::system(&summary));
-                }
-            }
-        }
-
-        // 2.5 上下文记忆 Checkpoint 注入（对标 MiMo-Code 的 renderRebuildContext）
-        // 在上下文压缩后，将 checkpoint.md + MEMORY.md 注入系统提示，恢复关键信息
-        if let Some(ref cp_manager) = self.memory_checkpoint {
-            if let Some(rebuild_context) = cp_manager.build_rebuild_context() {
-                if let Some(system_msg) = final_messages.first_mut() {
-                    system_msg.content = MessageContent::text(format!(
-                        "{}\n\n{}",
-                        system_msg.content.as_text(),
-                        rebuild_context
-                    ));
-                } else {
-                    final_messages.push(ChatMessage::system(&rebuild_context));
-                }
-                debug!("已注入上下文记忆 checkpoint");
-            }
-        }
-
-        // G5: Mission 系统提醒注入（借鉴 jcode mission active_system_reminder）
-        // 如果当前会话有活跃的 Mission，注入目标提醒让模型记得整体目标，
-        // 避免长任务中"忘记目标"陷入局部优化或偏离方向
-        if let Some(sid) = &self.session_id {
-            if let Some(reminder) = crate::mission::active_system_reminder(sid) {
-                if let Some(system_msg) = final_messages.first_mut() {
-                    system_msg.content = MessageContent::text(format!(
-                        "{}\n{}",
-                        system_msg.content.as_text(),
-                        reminder
-                    ));
-                    debug!("已注入 Mission 系统提醒: session={}", sid);
-                }
-            } else {
-                // R10-DEEP-009: mission 未创建或非活跃状态，记录原因便于调试
-                debug!(
-                    "Mission 系统提醒未注入: session={}, 原因: {}",
-                    sid,
-                    match crate::mission::get(sid) {
-                        None => "mission 未创建".to_string(),
-                        Some(m) => format!("mission 状态非活跃: {}", m.status),
-                    }
-                );
-            }
         }
 
         // 3. 对话历史

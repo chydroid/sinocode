@@ -33,6 +33,8 @@ interface StatusBarProps {
   modelName?: string;
   cost?: number;
   contextUsage?: number;
+  /** 上下文窗口总容量（Token），用于在 Ctx 悬停时展示 "已用/总容量" */
+  contextWindow?: number;
   currentIteration?: number;
   maxIterations?: number;
   toolCallCount?: number;
@@ -46,9 +48,9 @@ export default function StatusBar({
   isConnected = false,
   connectionError = null,
   tokenCount = 0,
-  modelName,
   cost,
   contextUsage,
+  contextWindow = 200000,
   currentIteration,
   maxIterations,
   toolCallCount,
@@ -256,13 +258,7 @@ export default function StatusBar({
           )}
         </div>
 
-        {/* 当前模型 */}
-        {modelName && (
-          <span className="flex items-center gap-1">
-            <span className="text-text-tertiary">模型:</span>
-            <span>{modelName}</span>
-          </span>
-        )}
+        {/* 当前模型（已在聊天框底部显示，此处移除避免重复） */}
       </div>
 
       {/* 右侧信息 */}
@@ -295,6 +291,12 @@ export default function StatusBar({
             className={`flex items-center gap-1 ${
               contextUsage > 0.8 ? "text-warning" : ""
             }`}
+            title={(() => {
+              // 悬停显示具体 Token 用量，以 k 为单位，格式 "已用/总容量"
+              const used = Math.round(contextUsage * contextWindow);
+              const fmtK = (n: number) => (n / 1000).toFixed(1) + "k";
+              return `上下文: ${fmtK(used)} / ${fmtK(contextWindow)}`;
+            })()}
           >
             <span className="text-text-tertiary">Ctx:</span>
             <span>{Math.round(contextUsage * 100)}%</span>

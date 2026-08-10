@@ -1769,17 +1769,29 @@ impl ModelProvider for AnthropicProvider {
         // 使用 convert_messages 转换消息格式
         let mut messages = self.convert_messages(&request.messages);
 
-        // 提取 system 消息
-        let system_prompt = {
+        // 提取 system 消息，输出为 blocks 数组（支持 prompt caching）
+        // 首个 system 块（静态前缀）标记 cache_control ephemeral，其余块（动态后缀）
+        // 不标记，避免动态内容变化导致整个静态前缀缓存失效。
+        let system_blocks: Vec<serde_json::Value> = {
             let system_parts: Vec<String> = messages.iter()
                 .filter(|m| m["role"].as_str() == Some("system"))
                 .map(|m| m["content"].as_str().unwrap_or("").to_string())
                 .collect();
-            if system_parts.is_empty() {
-                None
-            } else {
-                Some(system_parts.join("\n\n"))
-            }
+            system_parts
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    let mut block = serde_json::json!({
+                        "type": "text",
+                        "text": text,
+                    });
+                    // 静态前缀（第 1 条 system 消息）参与缓存
+                    if i == 0 {
+                        block["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                    }
+                    block
+                })
+                .collect()
         };
         messages.retain(|m| m["role"].as_str() != Some("system"));
 
@@ -1790,13 +1802,9 @@ impl ModelProvider for AnthropicProvider {
             "messages": messages,
         });
 
-        if let Some(system) = system_prompt {
+        if !system_blocks.is_empty() {
             // 使用数组格式以支持 cache_control，降低延迟和成本
-            body["system"] = serde_json::json!([{
-                "type": "text",
-                "text": system,
-                "cache_control": {"type": "ephemeral"},
-            }]);
+            body["system"] = serde_json::json!(system_blocks);
         }
 
         // R1.3f: 仅在 tools 非空时设置，避免发送 "tools": [] 导致 Anthropic 400 错误
@@ -1972,15 +1980,30 @@ impl ModelProvider for AnthropicProvider {
         // 转换消息格式
         let mut messages = self.convert_messages(&request.messages);
 
-        // 提取 system 消息
+        // 提取 system 消息，输出为 blocks 数组（支持 prompt caching）
         // P6.5: 同 chat()，直接从原始 ChatMessage 提取文本
-        let system = {
+        // 首个 system 块（静态前缀）标记 cache_control ephemeral，动态块不标记
+        let system_blocks: Vec<serde_json::Value> = {
             let system_parts: Vec<String> = request.messages.iter()
                 .filter(|m| m.role == "system")
                 .map(|m| m.content.as_text())
                 .filter(|s| !s.is_empty())
                 .collect();
-            system_parts.join("\n\n")
+            system_parts
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    let mut block = serde_json::json!({
+                        "type": "text",
+                        "text": text,
+                    });
+                    // 静态前缀（第 1 条 system 消息）参与缓存
+                    if i == 0 {
+                        block["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                    }
+                    block
+                })
+                .collect()
         };
         messages.retain(|m| m["role"].as_str() != Some("system"));
 
@@ -1992,13 +2015,9 @@ impl ModelProvider for AnthropicProvider {
             "max_tokens": request.max_tokens.unwrap_or(4096),
         });
 
-        if !system.is_empty() {
+        if !system_blocks.is_empty() {
             // 使用数组格式以支持 cache_control，降低延迟和成本
-            body["system"] = serde_json::json!([{
-                "type": "text",
-                "text": system,
-                "cache_control": {"type": "ephemeral"},
-            }]);
+            body["system"] = serde_json::json!(system_blocks);
         }
 
         if let Some(ref tools) = request.tools {

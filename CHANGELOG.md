@@ -4,6 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.39] - 2026-08-10
+
+### 新增：Token 用量与费用优化 + 状态栏 Ctx 悬停用量显示
+
+> 本次重点优化 Token 使用量与费用：① 底部 Ctx 悬停显示具体用量（已用/总容量，k 为单位）；② 移除底部重复的模型显示（聊天框底部已显示）；③ 提升输入缓存命中率（系统提示词拆分静态/动态，Anthropic 静态前缀标记 cache_control）；④ 强化输出简洁指令，减少输出 Token 与自我重复。
+
+### 变更内容
+
+1. **Ctx 悬停用量显示**：底部状态栏 Ctx 百分比悬停时显示具体 Token 用量，格式为 `已用 / 总容量`（以 k 为单位，如 `4.2k / 200.0k`），来自后端 `context_window` 配置。
+2. **移除重复模型显示**：底部状态栏不再显示当前模型名（聊天框底部已显示），避免信息重复。
+3. **输入缓存命中率提升**：将系统提示词拆分为「静态前缀 + 动态后缀」两条系统消息。静态前缀（核心规则/沙箱/开发者/项目指令，会话期间几乎不变）在前，动态后缀（目录/技能/记忆/checkpoint/mission/日期）紧随其后。Anthropic 提供商对静态前缀块单独标记 `cache_control: ephemeral`，动态块不标记，避免动态内容变化导致整个静态前缀缓存失效；DeepSeek 等自动前缀缓存提供商同样受益于稳定前缀。
+4. **输出 Token 精简**：强化系统提示词「Token 节约原则」，新增「绝不自我重复」与「控制输出规模」两条指令，提示模型避免重复输出、精简面向用户的最终回复。
+
+#### 修改文件
+
+- `gui/src/components/StatusBar.tsx`：Ctx 悬停显示用量、移除模型显示
+- `gui/src/components/Layout.tsx`：传递 `contextWindow` 配置
+- `crates/cncoder-core/src/context.rs`：强化 Token 节约原则
+- `crates/cncoder-core/src/agent.rs`：拆分静态/动态系统提示词
+- `crates/cncoder-models/src/provider.rs`：Anthropic 静态前缀标记 cache_control
+
 ## [1.0.38] - 2026-08-10
 
 ### 修复：启动会话恢复 + 文件树显示 build 目录
