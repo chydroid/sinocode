@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.27] - 2026-08-10
+
+### 新增：聊天框选中的模型持久化为默认大模型
+
+> 此前在聊天框底部下拉选择模型只更新内存状态，重启后回退到 `config.default_model`。现改为：在聊天框选中模型后，立即通过 `set_config("default_model", model)` 持久化为当前默认大模型，下次打开应用仍保持该模型为默认；后续对话优先调用该模型。
+
+#### 修改文件
+- `gui/src/components/ChatPanel.tsx`：模型下拉选择时调用 `invoke("set_config", { key: "default_model", value: model })` 持久化默认模型
+
 ## [1.0.26] - 2026-08-10
 
 ### 修复：模型配置保存失败——串行化并发 `set_config`

@@ -2577,6 +2577,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                             setSelectedModel(model);
                             setModelDropdownOpen(false);
                             onModelChange?.(model);
+                            // 选中的模型持久化为默认大模型，下次打开仍保持该默认
+                            invoke("set_config", { key: "default_model", value: model }).catch((e) => {
+                              console.error("持久化默认模型失败:", e);
+                              toast("error", `设置默认模型失败：${String(e)}`, 4000);
+                            });
                           }}
                           className={`flex items-center gap-2 w-full px-3 py-1.5 text-left text-xs hover:bg-surface-hover transition-colors ${
                             model === selectedModel
