@@ -4,6 +4,32 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.31] - 2026-08-10
+
+### 修复：卸载时“不保留本地用户数据”未能彻底清除安装残留
+
+> Tauri 默认 NSIS 卸载器在用户勾选“不保留本地用户数据”时，只会删除基于应用标识符（`com.cncoder.app`）的目录，而 CnCoder 真正的用户数据存放在自定义目录中，导致卸载后仍残留大量文件。
+
+#### 问题根因
+
+应用数据实际分布在以下位置，Tauri 卸载器默认只会清理前两个：
+
+| 目录 | 用途 | 默认是否清理 |
+| --- | --- | --- |
+| `%APPDATA%\com.cncoder.app` | Tauri 应用数据 | ✅ 默认清理 |
+| `%LOCALAPPDATA%\com.cncoder.app` | Tauri 应用缓存 | ✅ 默认清理 |
+| `%USERPROFILE%\.cncoder` | 主数据（会话/插件/技能/配置/记忆等） | ❌ 残留 |
+| `%APPDATA%\cncoder` | 日志 | ❌ 残留 |
+| `%LOCALAPPDATA%\cncoder` | ONNX 嵌入模型缓存 | ❌ 残留 |
+
+#### 解决方案
+
+利用 Tauri NSIS 的 `installerHooks` 机制，注入自定义 `NSIS_HOOK_POSTUNINSTALL` 宏：在用户勾选“不保留本地用户数据”且非更新模式时，追加删除上述三个自定义目录及产品名兼容目录。
+
+#### 修改文件
+- `gui/src-tauri/nsis/installer_hooks.nsh`（新增）：自定义 NSIS 卸载 Hook，删除 `~/.cncoder`、`%APPDATA%\cncoder`、`%LOCALAPPDATA%\cncoder` 等目录
+- `gui/src-tauri/tauri.conf.json`：NSIS 配置新增 `installerHooks: "nsis/installer_hooks.nsh"`
+
 ## [1.0.30] - 2026-08-10
 
 ### 修复：移除闪退排查遗留的诊断探针，消除稳定性与兼容性隐患
