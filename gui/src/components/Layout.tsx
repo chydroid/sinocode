@@ -748,6 +748,7 @@ export default function Layout() {
         diffViewerActive={diffViewerVisible}
         dashboardVisible={dashboardVisible}
         focusMode={focusMode}
+        projectRoot={config?.project_root || ""}
       />
 
       {/* 主体区域 */}

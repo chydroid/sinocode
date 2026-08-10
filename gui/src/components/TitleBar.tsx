@@ -40,6 +40,7 @@ interface TitleBarProps {
   gitPanelActive: boolean;
   agentViewActive: boolean;
   focusMode: boolean;
+  projectRoot: string;
 }
 
 export default function TitleBar({
@@ -66,6 +67,7 @@ export default function TitleBar({
   gitPanelActive,
   agentViewActive,
   focusMode,
+  projectRoot,
 }: TitleBarProps) {
   const [appVersion, setAppVersion] = useState("...");
 
@@ -75,6 +77,11 @@ export default function TitleBar({
       .then((v) => setAppVersion(v))
       .catch(() => setAppVersion("unknown"));
   }, []);
+
+  // 当前打开的文件夹名（无项目时显示空白）
+  const projectName = projectRoot
+    ? projectRoot.split(/[\\/]/).filter(Boolean).pop() || ""
+    : "";
 
   // 打开设置面板
   const handleOpenSettings = () => {
@@ -87,8 +94,8 @@ export default function TitleBar({
       <div className="flex items-center gap-2" data-tauri-drag-region>
         {/* 项目图标和名称 */}
         <FiFolder className="w-4 h-4 text-accent" />
-        <span className="text-sm font-medium text-text">CnCoder</span>
-        <span className="text-xs text-text-tertiary">v{appVersion}</span>
+        <span className="text-sm font-medium text-text">{projectName}</span>
+        <span className="text-xs text-text-tertiary">AI编程助手-v{appVersion}</span>
       </div>
 
       {/* 右侧：工具栏按钮 */}

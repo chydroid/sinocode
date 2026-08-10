@@ -4,6 +4,22 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.42] - 2026-08-11
+
+### 变更：标题栏显示优化
+
+> 将顶栏应用名替换为当前打开的文件夹名，并把版本号移到「AI编程助手」之后展示，未打开项目时文件夹名显示空白。
+
+### 变更内容
+
+1. **文件夹名替换应用名**：顶栏左侧不再固定显示「CnCoder」，改为显示当前打开的 `project_root` 文件夹名（取路径最后一段）；未打开项目文件夹时该位置留白。
+2. **版本号位置调整**：版本号从应用名旁移动至「AI编程助手」之后，以 `AI编程助手-v{版本}` 形式显示在标题最末。
+
+#### 修改文件
+
+- `gui/src/components/TitleBar.tsx`：新增 `projectRoot` prop，计算文件夹名并调整标题显示
+- `gui/src/components/Layout.tsx`：向 TitleBar 传入 `config.project_root`
+
 ## [1.0.41] - 2026-08-10
 
 ### 新增：系统提示词三级分层，进一步提升输入缓存命中率
