@@ -2317,12 +2317,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         {sessions.map((session) => (
           <div
             key={session.id}
-            className={`flex items-center gap-2 px-3 py-2 text-sm cursor-pointer border-r border-border whitespace-nowrap ${
+            className={`relative flex items-center gap-1 px-2 py-2 cursor-pointer border-r border-border ${
               session.id === activeSessionId
                 ? "bg-surface text-text border-b-2 border-b-accent"
                 : "text-text-secondary hover:bg-surface-hover"
             }`}
             aria-selected={session.id === activeSessionId}
+            title={session.title}
+            aria-label={session.title}
             {...accessibleClick(() => {
               setActiveSessionId(session.id);
               if (!agent.isRunning) {
@@ -2333,7 +2335,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               }
             })}
           >
-            <span>{session.title}</span>
+            {/* 标签文字默认隐藏，悬停时通过 title 原生提示显示会话名；会话名仅保留在第二行 */}
+            <span className="hidden">{session.title}</span>
+            {/* 紧凑指示点：当前会话高亮，其余弱化，保证标签栏简洁 */}
+            <span
+              className={`flex-shrink-0 w-2 h-2 rounded-full transition-colors ${
+                session.id === activeSessionId ? "bg-accent" : "bg-text-tertiary/60"
+              }`}
+            />
             {sessions.length > 1 && (
               <button
                 onClick={(e) => {
@@ -2490,7 +2499,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         {/* 右侧纵向圆点导航：每一点对应一轮用户消息，悬停显示前 15 字预览，点击精准跳转 */}
         {userMessagePositions.length > 0 && (
           <div
-            className="absolute right-1 top-1/2 -translate-y-1/2 z-10 flex flex-col items-center gap-1.5"
+            className="absolute right-1.5 top-1/2 -translate-y-1/2 z-10 flex flex-col items-center gap-1.5 select-none"
             aria-label={t("chat.nav.dots")}
           >
             {userMessagePositions.map((pos, i) => (
@@ -2504,7 +2513,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 aria-label={pos.preview}
                 title={pos.preview}
               >
-                <span className="w-1.5 h-1.5 rounded-full bg-text-tertiary/40 group-hover:bg-accent group-hover:scale-125 transition-all" />
+                {/* 圆点：全不透明度 + 描边，保证在三种主题下都清晰可见；悬停放大并高亮 */}
+                <span
+                  className={`w-2 h-2 rounded-full border transition-all ${
+                    i === 0
+                      ? "bg-accent border-accent"
+                      : "bg-surface border-text-secondary/80"
+                  } group-hover:bg-accent group-hover:border-accent group-hover:scale-150`}
+                />
                 {/* 悬停提示：前 15 字 */}
                 <span className="pointer-events-none absolute right-full mr-2 whitespace-nowrap rounded bg-surface border border-border px-2 py-1 text-xs text-text shadow opacity-0 group-hover:opacity-100 transition-opacity max-w-[240px] truncate">
                   {pos.preview}

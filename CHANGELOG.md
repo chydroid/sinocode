@@ -4,6 +4,26 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.34] - 2026-08-10
+
+### 修复：右侧圆点导航不可见 + 会话标签栏文字未隐藏 + 聊天框模型列表不全
+
+> 针对 v1.0.33 引入的三处界面/功能问题集中修复。
+
+### 变更内容
+
+1. **右侧纵向圆点导航不可见**：原圆点采用半透明小尺寸（`bg-text-tertiary/40`、1.5px），在三种主题下几乎不可见。现改为 8px、全不透明度并带描边的圆点（首个高亮为 accent 色，其余 surface 底 + text-secondary 描边），悬停放大并高亮，保证在浅色/深色主题下都清晰可见。
+2. **第一行会话标签栏文字未去掉**：此前每个会话标签仍显示会话名文字，加上关闭 `X`、新建 `+`、回放共 4 类内容。现标签文字默认不显示（`hidden`），仅当鼠标悬停在标签上时通过原生 `title` 提示显示会话名；标签本身以紧凑指示点（当前会话高亮）表示，实现"悬停才显示会话名"。
+3. **聊天框只能选到单个 deepseek 模型**：`set_config("default_model")` 会把选中模型压入提供商 `available_models`，内置提供商（deepseek 等）初始为空列表时被误写成单元素，随后 `build_provider_config` 误当作自定义模型列表覆盖掉完整内置列表，导致聊天框只剩 `deepseek-v4-pro`。修复：
+   - 新增 `is_builtin_provider` 判断，内置提供商即使 `available_models` 被写成单元素也始终使用其内置完整模型列表。
+   - `default_model` 处理器仅在 `available_models` 非空时才追加模型，避免污染内置提供商列表。
+   - `build_provider_config` 新增 `provider_name` 参数，仅对自定义提供商（非内置）且非空模型列表时才覆盖默认模型列表。
+
+#### 修改文件
+
+- `gui/src/components/ChatPanel.tsx`：圆点导航样式增强；会话标签文字默认隐藏、悬停显示
+- `gui/src-tauri/src/lib.rs`：新增 `is_builtin_provider`；修正 `build_provider_config` 参数与内置提供商模型覆盖逻辑；修正 `set_config("default_model")` 对内置提供商模型的污染
+
 ## [1.0.33] - 2026-08-10
 
 ### 新增：聊天头部两行布局 + 对话历史下拉 + 右侧轮次导航

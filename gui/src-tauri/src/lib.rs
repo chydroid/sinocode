@@ -911,14 +911,30 @@ impl AppState {
         }
     }
 
+    /// 是否为内置提供商（非用户自定义）
+    ///
+    /// 用于 build_provider_config 判断是否应用 custom_models 覆盖：
+    /// 内置提供商（deepseek/qwen 等）应始终使用其内置的完整默认模型列表，
+    /// 即使配置里 available_models 被误写成单元素也不要覆盖。
+    fn is_builtin_provider(name: &str) -> bool {
+        matches!(
+            name.to_lowercase().as_str(),
+            "openai" | "anthropic" | "deepseek" | "qwen" | "zhipu" | "wenxin"
+                | "ollama" | "openrouter" | "groq" | "mistral" | "together"
+                | "fireworks" | "cohere" | "moonshot" | "minimax" | "baichuan"
+                | "stepfun" | "vllm"
+        )
+    }
+
     /// 根据提供商类型与模型创建 ProviderConfig
     ///
     /// 返回 None 表示暂不支持的类型。api_key / secret_key 缺失时使用空字符串兜底，
     /// 由具体提供商在请求时返回认证错误，避免配置阶段直接失败。
     ///
-    /// `custom_models` 为用户自定义的模型列表（非空时覆盖提供商默认模型列表），
-    /// 用于自定义 OpenAI 格式提供商场景。
+    /// `custom_models` 为用户自定义的模型列表。仅对自定义提供商（名称不在内置集合中）
+    /// 且在非空时才覆盖提供商默认模型列表，用于自定义 OpenAI 格式提供商场景。
     fn build_provider_config(
+        provider_name: &str,
         provider_type: &str,
         model: &str,
         api_key: Option<String>,
@@ -948,9 +964,11 @@ impl AppState {
             "vllm" => ProviderConfig::vllm(model),
             _ => return None,
         };
-        // 用户自定义模型列表非空时覆盖默认模型列表
-        // （自定义 OpenAI 格式提供商不应显示 GPT/o4 等预置模型）
-        if !custom_models.is_empty() {
+        // 用户自定义模型列表：仅对自定义提供商（名称不在内置集合中）且非空时
+        // 才覆盖默认模型列表（自定义 OpenAI 格式提供商不应显示 GPT/o4 等预置模型）。
+        // 内置提供商（deepseek/qwen 等）即使 available_models 被写成单元素，
+        // 也使用其内置的完整默认模型列表，避免聊天框只能选到一个模型。
+        if !custom_models.is_empty() && !Self::is_builtin_provider(provider_name) {
             config.available_models = custom_models.to_vec();
         }
         config.default_model = model.to_string();
@@ -1005,7 +1023,7 @@ impl AppState {
             let api_key = config.get_api_key(&name);
             let secret_key = config.api_keys.get(&format!("{}_secret", name)).cloned();
             let Some(mut provider_config) =
-                Self::build_provider_config(&provider_type, &model, api_key, secret_key, &available_models)
+                Self::build_provider_config(&name, &provider_type, &model, api_key, secret_key, &available_models)
             else {
                 continue;
             };
@@ -4173,6 +4191,7 @@ async fn test_connection(
     // 构建 ProviderConfig
     let provider_type_str = AppState::provider_type_for_name(&provider_type);
     let mut config = AppState::build_provider_config(
+        &provider_type,
         &provider_type_str,
         &model,
         if api_key.is_empty() { None } else { Some(api_key) },
@@ -4250,6 +4269,7 @@ async fn fetch_provider_models(
     // 获取内置默认模型列表
     let builtin_models = || -> Vec<String> {
         let config = AppState::build_provider_config(
+            &provider_type_lower,
             &AppState::provider_type_for_name(&provider_type_lower),
             "",
             if api_key.is_empty() { None } else { Some(api_key.clone()) },
@@ -4263,6 +4283,7 @@ async fn fetch_provider_models(
     let url = if base_url.is_empty() {
         // 从 build_provider_config 获取默认 base_url
         let config = AppState::build_provider_config(
+            &provider_type_lower,
             &AppState::provider_type_for_name(&provider_type_lower),
             "",
             if api_key.is_empty() { None } else { Some(api_key.clone()) },
@@ -4854,13 +4875,18 @@ async fn set_config(
             config.general.default_model = value.clone();
             // 同步更新 providers 列表中对应提供商的 model 字段和 available_models
             // 避免 ProviderEntry.model 与 default_model 不一致导致 rebuild_router 使用过期模型
-            // 同时确保新模型出现在 available_models 中，否则 list_available_models 不会返回它
+            // （default_model 自身已独立持久化，list_available_models 会从内置/自定义模型列表返回）
             let provider_name = config.general.default_provider.clone();
             if !provider_name.is_empty() {
                 if let Some(entry) = config.general.providers.iter_mut().find(|p| p.name == provider_name) {
                     entry.model = value.clone();
-                    // 如果新模型不在 available_models 中，添加它
-                    if !entry.available_models.contains(&value) {
+                    // 仅当 available_models 非空时才追加默认模型。
+                    // 内置提供商（deepseek/qwen 等）的 available_models 初始为空，
+                    // 依赖 build_provider_config 的内置默认模型列表；若在此往空列表压入单个模型，
+                    // 会把它变成单元素列表，历史版本会误当作自定义模型覆盖掉完整内置列表，
+                    // 导致聊天框只显示一个模型（如只剩 deepseek-v4-pro）。
+                    // 自定义提供商创建时已显式写入模型列表（非空），此处追加仍能保证选中模型在列表中。
+                    if !entry.available_models.is_empty() && !entry.available_models.contains(&value) {
                         entry.available_models.push(value);
                     }
                 }
