@@ -1803,6 +1803,9 @@ async fn send_message(
                                             data: serde_json::json!({
                                                 "messages_before": messages_before,
                                                 "messages_after": messages_after,
+                                                // R-COMPACT-VISIBLE: 提供 content 供前端展示，
+                                                // 否则前端会把空内容的 compaction 事件过滤掉，用户看不到任何提示
+                                                "content": format!("上下文已自动压缩（{} 条消息 → {} 条消息），继续执行中...", messages_before, messages_after),
                                             }),
                                         },
                                         AgentStreamEvent::IterationProgress { current, max } => AgentEventData {

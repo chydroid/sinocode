@@ -5735,6 +5735,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                 AgentState::Compacting => {
                     self.emit_state_change(AgentState::Compacting);
+                    // R-COMPACT-VISIBLE: 进入压缩状态时给用户明确、可见的提示，
+                    // 避免"上下文超限后界面静默、疑似卡死"的困惑。
+                    // Warning 事件携带有 content，前端会原样展示。
+                    let compact_hint = "上下文接近/超过限制，正在自动压缩上下文并继续执行，请稍候...";
+                    if let Err(_) = self
+                        .event_tx
+                        .try_send(AgentStreamEvent::Warning(compact_hint.to_string()))
+                    {
+                        warn!("上下文压缩提示（事件通道满，降级为日志）: {}", compact_hint);
+                    }
                     if let Err(e) = self.step_compact().await {
                         let msg = format!("{}", e);
                         error!("Compacting 步骤失败: {}", msg);
@@ -7380,9 +7390,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             "context_limit",
             "token limit",
             "token_limit",
+            "exceeds the maximum",
+            "exceed the maximum context",
+            "over the context",
             "上下文长度",
             "上下文超限",
+            "上下文长度超过",
+            "超出上下文",
             "token 超限",
+            "超出上限",
+            "内容过长",
+            "输入过长",
             "request too large",
             "payload too large",
             "input too long",
@@ -8165,21 +8183,38 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 当模型输出包含异常重复时，注入 MILD/STRONG 或 REMIND/REPLAN 提示，
             // 超过 MAX_RECOVERY 后终止任务。借鉴 MiMo-Code 的两级恢复策略。
             if Self::detect_ngram_repetition(&content) {
-                if self.handle_text_ngram_recovery().await? {
+                // R-LOOP-DEDUP: 优先尝试去重——若模型把同一段内容（如"完成摘要"）连续重复
+                // 输出（后半≈前半），去重后直接作为最终回复继续，避免重复内容污染对话历史，
+                // 也省去一次无谓重跑。
+                if let Some(deduped) = Self::dedup_repeated_block(&content) {
+                    warn!(
+                        "检测到模型输出重复，已自动去重并继续（{} 字符 → {} 字符）",
+                        content.len(),
+                        deduped.len()
+                    );
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Warning(
+                            "检测到模型输出重复，已自动去重并保留第一段内容".to_string(),
+                        ))
+                        .await;
+                    content = deduped;
+                } else if self.handle_text_ngram_recovery().await? {
                     self.transition_to(AgentState::BuildingPrompt, None);
                     return Ok(());
+                } else {
+                    // 恢复次数超限 → 终止任务
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Error(
+                            "检测到模型输出异常重复且恢复次数超限，任务终止".to_string(),
+                        ))
+                        .await;
+                    self.transition_to(AgentState::Error, Some(
+                        "模型输出异常重复（N-gram），恢复次数超限".to_string(),
+                    ));
+                    return Ok(());
                 }
-                // 恢复次数超限 → 终止任务
-                let _ = self
-                    .event_tx
-                    .send(AgentStreamEvent::Error(
-                        "检测到模型输出异常重复且恢复次数超限，任务终止".to_string(),
-                    ))
-                    .await;
-                self.transition_to(AgentState::Error, Some(
-                    "模型输出异常重复（N-gram），恢复次数超限".to_string(),
-                ));
-                return Ok(());
             }
 
             // 任务意图检测已由上方的分类系统（StepClassification::TextToolCall）处理，
@@ -8382,6 +8417,56 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         false
+    }
+
+    /// 去除最终回复中被模型重复输出的块（对标 MiMo-Code text-loop-recovery 的去重优化）。
+    ///
+    /// 当 `detect_ngram_repetition` 判定内容异常重复时调用。部分模型（尤其国内模型）
+    /// 会在单次生成内把同一段总结/表格连续重复输出（后半部分与前半部分高度相似），
+    /// 若直接注入恢复提示重跑，重复内容仍已进入对话历史并展示给用户。
+    ///
+    /// 此函数检测"后半 ≈ 前半"的重复模式，若成立则只保留前半部分，返回去重后的内容，
+    /// 供调用方直接作为最终回复继续，无需多跑一次模型。无法可靠判断重复边界时返回
+    /// `None`，由调用方回退到注入恢复提示重新推理。
+    fn dedup_repeated_block(content: &str) -> Option<String> {
+        let lines: Vec<&str> = content.lines().collect();
+        if lines.len() < 4 {
+            return None;
+        }
+        let half = lines.len() / 2;
+        let first: &[&str] = &lines[..half];
+        let second: &[&str] = &lines[half..];
+
+        // 归一化行：小写、去空白与常见格式标点（|、*、`、#、全角标点等），
+        // 容忍两段重复内容在表格/加粗/空白上的格式差异。
+        let normalize = |l: &str| -> String {
+            l.to_lowercase()
+                .chars()
+                .filter(|c| !c.is_whitespace() && !"|*`#_，。；：、()（）/\\\"'".contains(*c))
+                .collect()
+        };
+        let first_norm: Vec<String> = first
+            .iter()
+            .map(|l| normalize(l.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let second_norm: std::collections::HashSet<String> = second
+            .iter()
+            .map(|l| normalize(l.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if first_norm.len() < 3 || second_norm.is_empty() {
+            return None;
+        }
+
+        // 相似度 = 前半归一化行在后半出现的比例。格式不同但语义重复的行仍能匹配。
+        let overlap = first_norm.iter().filter(|s| second_norm.contains(*s)).count();
+        let ratio = overlap as f64 / first_norm.len() as f64;
+        if ratio >= 0.5 {
+            Some(first.join("\n"))
+        } else {
+            None
+        }
     }
 
     /// Text N-gram 主动恢复（对标 MiMo-Code text-ngram-detection + text-loop-recovery）
@@ -14386,6 +14471,48 @@ mod tests {
     fn test_detect_ngram_repetition_short_text() {
         assert!(!AgentLoop::detect_ngram_repetition("短文本"));
         assert!(!AgentLoop::detect_ngram_repetition("this is a short text"));
+    }
+
+    /// 测试 dedup_repeated_block 去重重复块
+    #[test]
+    fn test_dedup_repeated_block_removes_duplicate() {
+        // 模拟模型把同一段总结连续重复输出（后半≈前半，表格/加粗/空白格式略有差异）
+        let dup = "\
+编译成功。整理最终变更：
+##完成摘要已完全移除人声数节拍功能，涉及以下文件：
+|操作|文件|
+|删除|VoiceEngine.kt、silent_sound.mp3|
+|修改|MetronomeViewModel.kt—移除VoiceEngine字段|
+|修改|MetronomeScreen.kt—简化TopSection|
+|保留|LocaleHelper.kt仍存在但无外部引用（死代码）|
+编译 BUILD SUCCESSFUL。
+
+编译成功。整理最终变更：
+## 完成摘要
+已完全移除人声数节拍功能，涉及以下文件：
+| 操作 | 文件 |
+|------|------|
+| **删除** | `VoiceEngine.kt`、`silent_sound.mp3` |
+| **修改** | `MetronomeViewModel.kt` — 移除 VoiceEngine 字段 |
+| **修改** | `MetronomeScreen.kt` — 简化 TopSection |
+| **保留** | `LocaleHelper.kt` 仍存在但无外部引用（死代码） |
+编译 **BUILD SUCCESSFUL**，仅有一个与本次修改无关的预先存在的 warning。";
+        let deduped = AgentLoop::dedup_repeated_block(dup).expect("应成功去重");
+        // 去重后应只保留第一段，不再包含第二段"完成摘要"块
+        assert!(!deduped.contains("## 完成摘要"));
+        assert!(deduped.contains("##完成摘要"));
+        assert!(deduped.contains("BUILD SUCCESSFUL"));
+    }
+
+    /// 测试 dedup_repeated_block 对正常无重复内容返回 None
+    #[test]
+    fn test_dedup_repeated_block_normal_content_returns_none() {
+        let normal = "\
+第一行：开始任务分析。
+第二行：检查了配置文件并确认设置正确。
+第三行：执行了编译命令，构建过程顺利通过。
+第四行：最终输出文件已生成，任务完成。";
+        assert!(AgentLoop::dedup_repeated_block(normal).is_none());
     }
 
     /// 测试 Checkpoint Rebuild 增强版的 generate_progress_summary 包含任务树状态
