@@ -1,5 +1,4 @@
-import {
-  FiSidebar,
+import { FiSidebar,
   FiMessageSquare,
   FiSettings,
   FiFolder,
@@ -13,8 +12,6 @@ import {
   FiCpu,
   FiMaximize,
 } from "react-icons/fi";
-import { useState, useEffect } from "react";
-import { invoke } from "@tauri-apps/api/core";
 
 interface TitleBarProps {
   onToggleFileTree: () => void;
@@ -69,15 +66,6 @@ export default function TitleBar({
   focusMode,
   projectRoot,
 }: TitleBarProps) {
-  const [appVersion, setAppVersion] = useState("...");
-
-  // 从后端获取真实版本号
-  useEffect(() => {
-    invoke<string>("get_version")
-      .then((v) => setAppVersion(v))
-      .catch(() => setAppVersion("unknown"));
-  }, []);
-
   // 当前打开的文件夹名（无项目时显示空白）
   const projectName = projectRoot
     ? projectRoot.split(/[\\/]/).filter(Boolean).pop() || ""
@@ -95,7 +83,6 @@ export default function TitleBar({
         {/* 项目图标和名称 */}
         <FiFolder className="w-4 h-4 text-accent" />
         <span className="text-sm font-medium text-text">{projectName}</span>
-        <span className="text-xs text-text-tertiary">AI编程助手-v{appVersion}</span>
       </div>
 
       {/* 右侧：工具栏按钮 */}

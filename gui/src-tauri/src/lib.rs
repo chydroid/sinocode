@@ -8634,6 +8634,14 @@ pub fn run() {
                     });
                     tracing::debug!("会话备份清理任务已启动（每小时一次）");
                 }
+
+                // 原生窗口标题：CnCoder - AI编码助手-v版本号
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_title(&format!(
+                        "CnCoder - AI编码助手-v{}",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                }
                 Ok(())
             }
         })

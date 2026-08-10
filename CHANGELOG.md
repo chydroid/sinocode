@@ -6,18 +6,20 @@
 
 ## [1.0.42] - 2026-08-11
 
-### 变更：标题栏显示优化
+### 变更：窗口标题与标题栏显示优化
 
-> 将顶栏应用名替换为当前打开的文件夹名，并把版本号移到「AI编程助手」之后展示，未打开项目时文件夹名显示空白。
+> 原生窗口标题在「CnCoder - AI编码助手」之后追加版本号；资源管理器上方的自定义标题栏只显示当前打开的文件夹名。
 
 ### 变更内容
 
-1. **文件夹名替换应用名**：顶栏左侧不再固定显示「CnCoder」，改为显示当前打开的 `project_root` 文件夹名（取路径最后一段）；未打开项目文件夹时该位置留白。
-2. **版本号位置调整**：版本号从应用名旁移动至「AI编程助手」之后，以 `AI编程助手-v{版本}` 形式显示在标题最末。
+1. **原生窗口标题追加版本号**：整个 App 的窗口标题由「CnCoder - AI编码助手」改为「CnCoder - AI编码助手-v{版本}」，版本号在启动时通过 `CARGO_PKG_VERSION` 动态追加。
+2. **标题栏只显示文件夹名**：资源管理器上方的自定义标题栏去掉固定应用名「CnCoder」与版本号，改为仅显示当前打开的 `project_root` 文件夹名（取路径最后一段）；未打开项目文件夹时该位置留白。
 
 #### 修改文件
 
-- `gui/src/components/TitleBar.tsx`：新增 `projectRoot` prop，计算文件夹名并调整标题显示
+- `gui/src-tauri/src/lib.rs`：setup 中设置窗口标题 `CnCoder - AI编码助手-v{版本}`
+- `gui/src-tauri/tauri.conf.json`：窗口静态标题改为 `CnCoder - AI编码助手`
+- `gui/src/components/TitleBar.tsx`：新增 `projectRoot` prop，标题栏仅显示文件夹名
 - `gui/src/components/Layout.tsx`：向 TitleBar 传入 `config.project_root`
 
 ## [1.0.41] - 2026-08-10
