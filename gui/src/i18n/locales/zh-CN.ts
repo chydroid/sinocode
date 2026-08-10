@@ -78,6 +78,7 @@ const zhCN = {
   // 回滚
   "chat.rollback.agent_running": "Agent 运行中，无法回滚",
   "chat.rollback.failed": "回滚失败",
+  "chat.rollback.tooltip": "点此回退到本轮聊天之前的状态",
 
   // 模型加载
   "chat.model.load_failed": "加载模型列表失败",

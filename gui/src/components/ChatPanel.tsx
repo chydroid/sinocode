@@ -493,6 +493,10 @@ interface MessageItemProps {
   onAccept?: () => void;
   onReject?: () => void;
   acceptRejectState?: "none" | "accepted" | "rejected";
+  /// 用户消息可回退到的轮次序号（D1/D2/...，0 基准）；用户消息传入，其余类型为 undefined
+  roundIndex?: number;
+  /// 点击"回退到本轮聊天之前的状态"按钮时触发
+  onRollback?: (roundIndex: number) => void;
 }
 
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
@@ -796,15 +800,29 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
 });
 
 const MessageItem = memo(
-  ({ item, index, isStreaming, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none" }: MessageItemProps) => {
+  ({ item, index, isStreaming, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback }: MessageItemProps) => {
     const { t } = useI18n();
     switch (item.type) {
       case "user": {
         const userTime = formatMessageTime(item.timestamp);
         return (
           <div className="flex flex-col items-end fade-in">
-            <div className="max-w-[90%] text-sm">
-              <p className="whitespace-pre-wrap leading-[1.6]">{item.content}</p>
+            <div className="flex items-start gap-2 max-w-[90%]">
+              {/* 回退到本轮聊天之前的状态按钮（位于用户消息内容左侧） */}
+              {typeof roundIndex === "number" && onRollback && (
+                <button
+                  type="button"
+                  onClick={() => onRollback(roundIndex)}
+                  title={t("chat.rollback.tooltip")}
+                  aria-label={t("chat.rollback.tooltip")}
+                  className="group mt-0.5 shrink-0 w-6 h-6 flex items-center justify-center rounded text-text-tertiary hover:text-accent hover:bg-surface-hover transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  <FiRotateCcw className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <div className="text-sm">
+                <p className="whitespace-pre-wrap leading-[1.6]">{item.content}</p>
+              </div>
             </div>
             {userTime && (
               <span className="mt-0.5 text-[10px] text-text-tertiary select-none">{userTime}</span>
@@ -1484,6 +1502,17 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       }
     });
     return positions;
+  }, [renderItems]);
+
+  // renderItems 索引 -> 轮次序号（第 N 条用户消息对应第 N 轮，0 基准），用于回退按钮
+  const roundIndexByRenderIndex = useMemo(() => {
+    const map = new Map<number, number>();
+    renderItems.forEach((item, idx) => {
+      if (item.type === "user") {
+        map.set(idx, map.size);
+      }
+    });
+    return map;
   }, [renderItems]);
 
   // 用户消息轮次变化（新增/加载会话）时，默认高亮最新一轮（最后一个用户消息）的圆点。
@@ -2435,6 +2464,47 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
   }, [agent.isRunning, t, toolCallDecisions]);
 
+  // 回退到"本轮聊天之前的状态"（用户消息左侧回退按钮）
+  // 对接后端 rewind_to_round：回滚文件 + 截断对话历史到该轮之前，随后重新加载会话。
+  const isRollingBackRef = useRef(false);
+  const handleRollbackRound = useCallback(
+    async (roundIndex: number) => {
+      if (agent.isRunning) {
+        toast("error", t("chat.rollback.agent_running"));
+        return;
+      }
+      if (isRollingBackRef.current) return; // 防止重复点击
+      isRollingBackRef.current = true;
+      const targetSessionId = activeSessionId;
+      try {
+        const result = await invoke<{
+          success: boolean;
+          roundIndex: number;
+          restoredMessageCount: number;
+          restoredFiles: string[];
+          deletedFiles: string[];
+          message: string;
+        }>("rewind_to_round", { sessionId: targetSessionId, roundIndex });
+        if (result.success) {
+          toast("success", result.message);
+          // 重新加载会话，使对话历史与文件状态保持一致
+          const detail = await invoke<SessionDetail>("get_session", { id: targetSessionId });
+          if (!isMountedRef.current) return;
+          latestLoadSessionIdRef.current = targetSessionId;
+          await applyLoadedSession(detail);
+        } else {
+          toast("error", result.message || t("chat.rollback.failed"));
+        }
+      } catch (err) {
+        console.error("回退到本轮聊天之前失败:", err);
+        toast("error", `${t("chat.rollback.failed")}: ${err}`);
+      } finally {
+        isRollingBackRef.current = false;
+      }
+    },
+    [agent.isRunning, t, activeSessionId, applyLoadedSession]
+  );
+
   // 开始回放当前会话的事件流
   const startReplay = useCallback((sessionId: string) => {
     const events = sessionEventsRef.current.get(sessionId);
@@ -2572,10 +2642,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
       {/* 第一行：会话标签栏（会话标签 + 新建 + 回放） */}
       <div className="flex items-center border-b border-border overflow-x-auto">
-        {sessions.map((session) => (
+        {sessions.map((session, tabIdx) => (
           <div
             key={session.id}
-            className={`relative flex items-center gap-1 px-2 py-2 cursor-pointer border-r border-border ${
+            className={`relative flex items-center gap-1.5 px-2.5 py-2 cursor-pointer border-r border-border ${
               session.id === activeSessionId
                 ? "bg-surface text-text border-b-2 border-b-accent"
                 : "text-text-secondary hover:bg-surface-hover"
@@ -2593,14 +2663,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               }
             })}
           >
-            {/* 标签文字默认隐藏，悬停时通过 title 原生提示显示会话名；会话名仅保留在第二行 */}
-            <span className="hidden">{session.title}</span>
-            {/* 紧凑指示点：当前会话高亮，其余弱化，保证标签栏简洁 */}
+            {/* 用 D1/D2 文字区分不同对话标签；悬停时通过原生 title 显示对话名；当前对话加粗 */}
             <span
-              className={`flex-shrink-0 w-2 h-2 rounded-full transition-colors ${
-                session.id === activeSessionId ? "bg-accent" : "bg-text-tertiary/60"
+              className={`select-none leading-none ${
+                session.id === activeSessionId
+                  ? "font-bold text-text"
+                  : "font-medium text-text-secondary"
               }`}
-            />
+            >
+              D{tabIdx + 1}
+            </span>
             {sessions.length > 1 && (
               <button
                 onClick={(e) => {
@@ -2745,6 +2817,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         : undefined
                     }
                     acceptRejectState={decision ?? "none"}
+                    roundIndex={
+                      typedItem.type === "user"
+                        ? roundIndexByRenderIndex.get(index)
+                        : undefined
+                    }
+                    onRollback={typedItem.type === "user" ? handleRollbackRound : undefined}
                   />
                 </div>
               );

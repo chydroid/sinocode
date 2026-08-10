@@ -5594,6 +5594,7 @@ async fn resume_session(
     // 切换到目标会话：清空会话文件变更记录与共享事件缓存
     if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
         callback.clear_session_changes();
+        callback.clear_round_checkpoints();
         state.current_events.write().await.clear();
     }
 
@@ -5683,6 +5684,7 @@ async fn new_session(
     // 清空本次会话的文件变更记录（新会话开始）
     if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
         callback.clear_session_changes();
+        callback.clear_round_checkpoints();
         // 同时清空共享事件缓存，避免串到新会话
         state.current_events.write().await.clear();
     }
@@ -6504,8 +6506,8 @@ async fn marketplace_search(
     query: String,
     market_name: Option<String>,
 ) -> Result<Vec<cncoder_plugins::MarketplaceSkillEntry>, String> {
-    let client = cncoder_plugins::MarketplaceClient::new();
-    let config = cncoder_plugins::MarketplaceConfig::load().await;
+    let client = Arc::new(cncoder_plugins::MarketplaceClient::new());
+    let mut config = cncoder_plugins::MarketplaceConfig::load().await;
 
     let sources_to_search: Vec<_> = match &market_name {
         Some(n) => config.find(n).into_iter().cloned().collect(),
@@ -6521,10 +6523,40 @@ async fn marketplace_search(
     let mut errors: Vec<String> = Vec::new();
     let mut success_count = 0;
 
-    for source in &sources_to_search {
-        match client.fetch_manifest(source).await {
+    // R17-DEEP-032: 并行拉取所有市场清单，并对整体操作加全局超时。
+    // 此前串行拉取 + 每个源内部多个 fallback URL 顺序尝试，在多个源 × 多个
+    // URL 时累计可达数分钟，导致市场浏览"一直转圈"。现在并行 + 全局超时，
+    // 即使网络再差也会在数秒内收敛并给出明确结果。
+    let fetch_futures: Vec<_> = sources_to_search
+        .iter()
+        .map(|source| {
+            let source = source.clone();
+            let client = client.clone();
+            async move {
+                let fetched = client.fetch_manifest(&source).await;
+                (source, fetched)
+            }
+        })
+        .collect();
+
+    let search_timeout = std::time::Duration::from_secs(30);
+    let outcomes = match tokio::time::timeout(search_timeout, futures::future::join_all(fetch_futures)).await {
+        Ok(outcomes) => outcomes,
+        Err(_) => {
+            return Err(format!(
+                "市场搜索超时（{} 秒内未完成）。国内网络访问 GitHub 可能不稳定，\
+                 建议：1) 重试；2) 配置代理；3) 添加 Gitee 镜像市场源",
+                search_timeout.as_secs()
+            ));
+        }
+    };
+
+    for (source, fetched) in outcomes {
+        match fetched {
             Ok(manifest) => {
                 success_count += 1;
+                // 缓存成功拉取的清单，供网络失败时离线回退
+                config.set_manifest_cache(&source.name, manifest.clone());
                 for skill in manifest.skills {
                     if skill.name.to_lowercase().contains(&query_lower)
                         || skill.description.to_lowercase().contains(&query_lower)
@@ -6535,11 +6567,37 @@ async fn marketplace_search(
                 }
             }
             Err(e) => {
-                tracing::warn!("从市场 {} 拉取清单失败: {}", source.name, e);
-                errors.push(format!("{}: {}", source.name, e));
+                // R17-DEEP-032: 网络拉取失败时，回退展示上次成功缓存的清单，
+                // 避免"无结果"或"一直转圈"，并提示数据可能非最新。
+                match config.cached_manifest(&source.name) {
+                    Some(cached) if !cached.skills.is_empty() => {
+                        success_count += 1;
+                        tracing::warn!(
+                            "市场 {} 拉取失败（{}），回退到缓存清单（{} 个技能）",
+                            source.name,
+                            e,
+                            cached.skills.len()
+                        );
+                        for skill in &cached.skills {
+                            if skill.name.to_lowercase().contains(&query_lower)
+                                || skill.description.to_lowercase().contains(&query_lower)
+                                || skill.tags.iter().any(|t| t.to_lowercase().contains(&query_lower))
+                            {
+                                results.push(skill.clone());
+                            }
+                        }
+                    }
+                    _ => {
+                        tracing::warn!("从市场 {} 拉取清单失败: {}", source.name, e);
+                        errors.push(format!("{}: {}", source.name, e));
+                    }
+                }
             }
         }
     }
+
+    // 保存成功拉取的清单缓存（含网络成功部分）
+    let _ = config.save().await;
 
     // R16-DEEP-031: 所有市场都失败时返回 Err，让前端给出"加载失败"而非"无结果"的提示
     if success_count == 0 && !errors.is_empty() {
@@ -7634,6 +7692,110 @@ async fn rewind_checkpoint(
     })
 }
 
+/// 轮次回退 DTO（前端格式）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindRoundResultDto {
+    pub success: bool,
+    /// 回滚到的轮次序号（D1/D2/...）
+    pub round_index: usize,
+    /// 回退后保留的对话消息数（截断到该轮之前）
+    pub restored_message_count: usize,
+    pub restored_files: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub message: String,
+}
+
+/// 回退到"本轮聊天之前的状态"（对标 Claude Code /rewind）
+///
+/// 用户在聊天中对某轮用户消息点击"回退"按钮时调用：
+/// 1. 通过轮次注册表找到该轮创建的轮次检查点；
+/// 2. 回滚检查点之后的所有文件修改（恢复/删除）；
+/// 3. 将当前会话的对话历史截断到该轮之前。
+#[tauri::command]
+async fn rewind_to_round(
+    state: tauri::State<'_, Arc<AppState>>,
+    session_id: String,
+    round_index: usize,
+) -> Result<RewindRoundResultDto, String> {
+    // 先 clone Arc 释放读锁，避免跨 rewind 文件 I/O await 持有锁阻塞写者
+    let callback = {
+        let cp_callback = state.checkpoint_callback.read().await;
+        cp_callback
+            .as_ref()
+            .ok_or_else(|| "检查点管理器未初始化".to_string())?
+            .clone()
+    };
+
+    // 查找该轮的回退目标检查点
+    let round_info = callback
+        .find_round_checkpoint(round_index)
+        .ok_or_else(|| format!("未找到第 {} 轮的回退检查点", round_index + 1))?;
+
+    // 回滚文件到该轮的轮次检查点
+    let manager = callback.manager();
+    let result = manager
+        .rewind(&round_info.checkpoint_id)
+        .await
+        .map_err(|e| format!("回滚失败: {}", e))?;
+
+    // 截断会话对话历史到该轮之前（该轮的用户消息及其后的消息一并移除）
+    let data = state
+        .session_store
+        .load(&session_id)
+        .await
+        .map_err(|e| format!("加载会话失败: {}", e))?;
+
+    // message_count 为创建该轮检查点时的对话消息数（含该轮用户消息），
+    // 回退后应保留 message_count - 1 条（即去掉该轮用户消息及其后的全部消息）
+    let truncate_to = round_info.message_count.saturating_sub(1);
+    let original_len = data.messages.len();
+    let mut new_data = data.clone();
+    new_data.messages.truncate(truncate_to);
+    new_data.updated_at = chrono::Utc::now();
+    // 清空旧的事件流，避免前端恢复出已回退掉的流式事件
+    new_data.events = None;
+    state
+        .session_store
+        .save_data(&new_data)
+        .await
+        .map_err(|e| format!("保存会话失败: {}", e))?;
+
+    // 同步内存中的当前消息与事件缓存
+    {
+        let mut messages = state.current_messages.write().await;
+        messages.clear();
+        for msg in &new_data.messages {
+            messages.push(msg.clone());
+        }
+    }
+    state.current_events.write().await.clear();
+
+    tracing::info!(
+        "已回退到第 {} 轮聊天之前：消息 {} -> {} 条，恢复 {} 个文件，删除 {} 个文件",
+        round_index + 1,
+        original_len,
+        truncate_to,
+        result.restored_files.len(),
+        result.deleted_files.len()
+    );
+
+    Ok(RewindRoundResultDto {
+        success: true,
+        round_index,
+        restored_message_count: truncate_to,
+        restored_files: result.restored_files.clone(),
+        deleted_files: result.deleted_files.clone(),
+        message: format!(
+            "已回退到第 {} 轮聊天之前：对话回退到 {} 条，恢复 {} 个文件，删除 {} 个文件",
+            round_index + 1,
+            truncate_to,
+            result.restored_files.len(),
+            result.deleted_files.len()
+        ),
+    })
+}
+
 // =============================================================================
 // 会话文件变更（任务完成总结）Tauri Commands
 // =============================================================================
@@ -8657,6 +8819,7 @@ pub fn run() {
             diff_checkpoints,
             rewind_checkpoint,
             rewind_last_checkpoint,
+            rewind_to_round,
             // 会话文件变更（任务完成总结）
             get_session_changes,
             diff_session_file,

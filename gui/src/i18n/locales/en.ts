@@ -80,6 +80,7 @@ const en: TranslationDict = {
   // Rollback
   "chat.rollback.agent_running": "Agent is running, cannot rollback",
   "chat.rollback.failed": "Rollback failed",
+  "chat.rollback.tooltip": "Click to roll back to the state before this conversation round",
 
   // Model loading
   "chat.model.load_failed": "Failed to load model list",

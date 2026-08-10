@@ -72,6 +72,11 @@ pub struct CheckpointMeta {
     pub message_count: usize,
     /// 关联的子代理 ID（如果有）
     pub subagent_id: Option<String>,
+    /// 轮次序号（本轮用户消息对应的回退检查点标记）
+    /// 为 `Some(n)` 表示该检查点在用户消息 n 发送后、Agent 处理前创建，
+    /// 用作"回退到本轮聊天之前的状态"的目标检查点。
+    #[serde(default)]
+    pub round_index: Option<usize>,
 }
 
 /// 检查点触发原因
@@ -283,6 +288,40 @@ impl CheckpointManager {
         affected_files: Vec<String>,
         conversation: &[serde_json::Value],
     ) -> CoreResult<String> {
+        self.create_checkpoint_inner(trigger, description, affected_files, conversation, None)
+            .await
+    }
+
+    /// 创建"轮次检查点"（本轮用户消息对应的回退目标）
+    ///
+    /// 在用户消息发送后、Agent 处理前调用，保存当前文件状态与对话快照，
+    /// 并标记 `round_index`，供前端"回退到本轮聊天之前的状态"使用。
+    pub async fn create_round_checkpoint(
+        &self,
+        round_index: usize,
+        description: String,
+        affected_files: Vec<String>,
+        conversation: &[serde_json::Value],
+    ) -> CoreResult<String> {
+        self.create_checkpoint_inner(
+            CheckpointTrigger::Manual,
+            description,
+            affected_files,
+            conversation,
+            Some(round_index),
+        )
+        .await
+    }
+
+    /// 创建检查点（内部实现，支持可选轮次标记）
+    async fn create_checkpoint_inner(
+        &self,
+        trigger: CheckpointTrigger,
+        description: String,
+        affected_files: Vec<String>,
+        conversation: &[serde_json::Value],
+        round_index: Option<usize>,
+    ) -> CoreResult<String> {
         let checkpoint_id = Uuid::new_v4().to_string();
         let created_at = Utc::now();
 
@@ -352,6 +391,7 @@ impl CheckpointManager {
             affected_files: affected_files.clone(),
             message_count: conversation.len(),
             subagent_id: None,
+            round_index,
         };
 
         let checkpoint = Checkpoint {
@@ -843,6 +883,7 @@ impl CheckpointManager {
             affected_files: affected_files.clone(),
             message_count: conversation.len(),
             subagent_id: None,
+            round_index: None,
         };
         let checkpoint_id_for_log = checkpoint_id.clone();
 
@@ -1361,6 +1402,21 @@ pub struct CheckpointCallbackWrapper {
     /// 当前会话内被修改文件 → 其基线检查点 ID（首次修改前创建的检查点）
     /// 用 std Mutex 保护，仅在同步块内持锁，不跨 await。
     session_changes: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// 轮次检查点注册表：按用户消息发送顺序记录每个轮次的回退目标检查点
+    round_checkpoints: std::sync::Mutex<Vec<RoundCheckpointInfo>>,
+}
+
+/// 轮次回退检查点信息（供前端"回退到本轮聊天之前的状态"）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoundCheckpointInfo {
+    /// 轮次序号（自 0 递增，对应每条用户消息）
+    pub round_index: usize,
+    /// 该轮的回退目标检查点 ID
+    pub checkpoint_id: String,
+    /// 创建该轮检查点时的对话消息数（用于回退后截断消息）
+    pub message_count: usize,
+    /// 该轮的用户消息原文（用于前端匹配展示）
+    pub user_message: String,
 }
 
 /// 会话内单个文件变更记录（供前端展示）
@@ -1378,6 +1434,7 @@ impl CheckpointCallbackWrapper {
         Self {
             inner: Arc::new(manager),
             session_changes: std::sync::Mutex::new(std::collections::HashMap::new()),
+            round_checkpoints: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1438,6 +1495,86 @@ impl CheckpointCallbackWrapper {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         map.clear();
+    }
+
+    /// 创建"轮次检查点"并登记到注册表
+    ///
+    /// 在用户消息进入 Agent 处理前调用，保存当前对话与文件状态作为该轮的回退目标。
+    /// 返回该轮次的序号（自 0 递增）；失败时返回 None（不阻断主流程）。
+    pub async fn create_round_checkpoint(
+        &self,
+        user_message: &str,
+        conversation: &[serde_json::Value],
+    ) -> Option<usize> {
+        let round_index = {
+            let mut reg = self
+                .round_checkpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let idx = reg.len();
+            reg.push(RoundCheckpointInfo {
+                round_index: idx,
+                checkpoint_id: String::new(), // 占位，创建成功后填充
+                message_count: conversation.len(),
+                user_message: user_message.to_string(),
+            });
+            idx
+        };
+
+        let desc = format!("本轮聊天开始（D{}）", round_index + 1);
+        match self
+            .inner
+            .create_round_checkpoint(round_index, desc, vec![], conversation)
+            .await
+        {
+            Ok(checkpoint_id) => {
+                let mut reg = self
+                    .round_checkpoints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = reg.get_mut(round_index) {
+                    entry.checkpoint_id = checkpoint_id.clone();
+                }
+                info!("已创建轮次检查点 D{}: {}", round_index + 1, checkpoint_id);
+                Some(round_index)
+            }
+            Err(e) => {
+                warn!("创建轮次检查点失败: {}", e);
+                // 创建失败时移除占位，避免留下无效回退目标
+                let mut reg = self
+                    .round_checkpoints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                reg.retain(|r| r.round_index != round_index);
+                None
+            }
+        }
+    }
+
+    /// 获取所有轮次检查点信息（按轮次升序）
+    pub fn list_round_checkpoints(&self) -> Vec<RoundCheckpointInfo> {
+        self.round_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 按轮次序号查找回退目标检查点 ID
+    pub fn find_round_checkpoint(&self, round_index: usize) -> Option<RoundCheckpointInfo> {
+        self.round_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|r| r.round_index == round_index)
+            .cloned()
+    }
+
+    /// 清空轮次检查点注册表（切换会话/新会话时调用，避免跨会话串扰）
+    pub fn clear_round_checkpoints(&self) {
+        self.round_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -1806,6 +1943,7 @@ mod tests {
             affected_files: vec!["a.rs".to_string(), "b.rs".to_string()],
             message_count: 5,
             subagent_id: Some("sub-1".to_string()),
+            round_index: Some(3),
         };
 
         let json = serde_json::to_string(&meta).unwrap();
@@ -1816,6 +1954,7 @@ mod tests {
         assert_eq!(deserialized.affected_files.len(), 2);
         assert_eq!(deserialized.message_count, 5);
         assert_eq!(deserialized.subagent_id, Some("sub-1".to_string()));
+        assert_eq!(deserialized.round_index, Some(3));
     }
 
     /// 测试回滚结果序列化

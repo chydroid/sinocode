@@ -581,11 +581,11 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
               <div className="flex items-center justify-center py-8 text-text-tertiary text-sm">
                 <div className="text-center">
                   <FiPackage className="w-8 h-8 mx-auto mb-2 text-text-tertiary" />
-                  <p>{skillResults !== null ? "未找到匹配的 Skill" : "暂无插件"}</p>
+                  <p>{skillResults !== null ? "未找到匹配的 Skill" : "暂无已安装插件"}</p>
                   <p className="text-xs mt-1 text-text-tertiary">
                     {skillResults !== null
                       ? "尝试更换关键词，或清除搜索查看全部"
-                      : '点击上方"安装"按钮添加插件，或切换到"市场浏览"'}
+                      : '这是正常现象：尚未通过上方"安装"或"市场浏览"安装任何插件。切换到"市场浏览"即可挑选安装中文文档、代码工具等插件'}
                   </p>
                 </div>
               </div>
@@ -869,7 +869,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                   <FiRefreshCw className="w-8 h-8 mx-auto mb-2 text-text-tertiary animate-spin" />
                   <p>正在从市场源拉取技能清单…</p>
                   <p className="text-xs mt-1 text-text-tertiary">
-                    国内访问 GitHub 可能较慢，正在尝试 CDN 加速
+                    已内置国内 CDN 加速，最多等待 30 秒，不会无限转圈
                   </p>
                 </div>
               </div>
@@ -899,7 +899,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                     可输入关键词筛选（支持 name、description、tags）
                   </p>
                   <p className="text-xs mt-1 text-text-tertiary">
-                    若持续无结果，可能是网络问题，请尝试添加 Gitee 镜像源
+                    若持续为空，可能是网络受限：可点击下方"添加市场源"添加 Gitee 镜像，或配置系统代理后重试
                   </p>
                 </div>
               </div>

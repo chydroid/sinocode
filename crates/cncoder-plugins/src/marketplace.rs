@@ -125,7 +125,13 @@ fn default_entry_type() -> String {
 }
 
 /// 市场清单（对应 .claude-plugin/marketplace.json）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// R17-DEEP-032: 支持两种清单格式：
+/// - 旧格式：顶层直接是 `skills: [ {name, description, path, ...} ]`
+/// - 新格式（Claude Code 现行）：顶层是 `plugins: [ {name, description, author,
+///   category, source:{path,...}} ]`，每个成员通过 `source.path` 指向仓库内目录。
+/// 通过自定义 Deserialize 将两种格式统一归一化为 `skills` 列表。
+#[derive(Debug, Clone, Serialize)]
 pub struct MarketplaceManifest {
     /// 市场名称
     pub name: String,
@@ -135,6 +141,78 @@ pub struct MarketplaceManifest {
     /// 市场中的技能/插件列表
     #[serde(default)]
     pub skills: Vec<MarketplaceSkillEntry>,
+}
+
+/// 新格式（plugins）清单的原始条目，用于反序列化后归一化。
+#[derive(Debug, Deserialize)]
+struct MarketplacePluginEntryRaw {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    author: Option<serde_json::Value>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    source: Option<serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for MarketplaceManifest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            name: String,
+            #[serde(default)]
+            description: String,
+            #[serde(default)]
+            skills: Vec<MarketplaceSkillEntry>,
+            #[serde(default)]
+            plugins: Vec<MarketplacePluginEntryRaw>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let mut skills = raw.skills;
+        for p in raw.plugins {
+            // 提取 source.path（新格式 git-subdir 的仓库内路径）；缺省用插件名
+            let path = match &p.source {
+                Some(serde_json::Value::Object(map)) => map
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&p.name)
+                    .to_string(),
+                Some(serde_json::Value::String(s)) => s.clone(),
+                _ => p.name.clone(),
+            };
+            // author 既可能是字符串也可能是 { "name": ... }
+            let author = match &p.author {
+                Some(serde_json::Value::String(s)) => Some(s.to_string()),
+                Some(serde_json::Value::Object(map)) => map
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                _ => None,
+            };
+            let tags = p.category.map(|c| vec![c]).unwrap_or_default();
+            skills.push(MarketplaceSkillEntry {
+                name: p.name,
+                description: p.description,
+                version: "1.0.0".to_string(),
+                path,
+                author,
+                tags,
+                triggers: Vec::new(),
+                entry_type: "plugin".to_string(),
+            });
+        }
+        Ok(MarketplaceManifest {
+            name: raw.name,
+            description: raw.description,
+            skills,
+        })
+    }
 }
 
 /// 插件包清单（对应 .claude-plugin/plugin.json）
@@ -343,9 +421,24 @@ pub struct MarketplaceConfig {
     /// 已注册的市场源列表
     #[serde(default)]
     pub marketplaces: Vec<MarketplaceSource>,
+    /// 市场清单缓存（市场名 → 最近一次成功拉取的清单）
+    ///
+    /// R17-DEEP-032: 网络不佳时（尤其是国内访问 GitHub），市场浏览可能全部拉取失败。
+    /// 缓存上次成功的清单，网络失败时回退展示缓存，避免"一直转圈"空等。
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    manifest_cache: std::collections::HashMap<String, MarketplaceManifest>,
 }
 
 impl MarketplaceConfig {
+    /// 写入某市场的清单缓存（成功拉取后调用）
+    pub fn set_manifest_cache(&mut self, market_name: &str, manifest: MarketplaceManifest) {
+        self.manifest_cache.insert(market_name.to_string(), manifest);
+    }
+
+    /// 读取某市场的清单缓存
+    pub fn cached_manifest(&self, market_name: &str) -> Option<&MarketplaceManifest> {
+        self.manifest_cache.get(market_name)
+    }
     /// 默认配置路径: ~/.cncoder/marketplaces.json
     pub fn default_path() -> PluginResult<PathBuf> {
         let home = dirs::home_dir()
@@ -446,6 +539,7 @@ impl MarketplaceConfig {
                 MarketplaceSource::anthropic_claude_code(),
                 MarketplaceSource::wshobson_agents(),
             ],
+            manifest_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -588,14 +682,17 @@ impl MarketplaceClient {
         // 版本号不会随发布更新，导致服务端无法识别实际客户端版本用于兼容性判断。
         // 改为使用 CARGO_PKG_VERSION 宏，编译时自动注入当前 crate 版本。
         let user_agent = format!("cncoder-marketplace/{}", env!("CARGO_PKG_VERSION"));
+        // R17-DEEP-032: 市场清单都是几 KB 的轻量 JSON，8s 超时足够；
+        // 过长的超时（此前 30s）在多个源 × 多个 fallback URL 顺序尝试时，
+        // 会让市场浏览长时间"转圈"，用户以为卡死。缩短后能快速失败并给出提示。
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(8))
             .user_agent(user_agent)
             .build()
             .unwrap_or_else(|e| {
                 tracing::warn!("HTTP 客户端构建失败（{}），回退到仅保留超时的默认客户端", e);
                 reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(30))
+                    .timeout(std::time::Duration::from_secs(8))
                     .build()
                     .unwrap_or_else(|e2| {
                         // R10-DEEP-024: 极端情况下两次构建都失败（如 TLS 后端不可用），
@@ -788,43 +885,48 @@ impl MarketplaceClient {
     /// 从 GitHub 拉取清单（带国内 CDN fallback）
     ///
     /// R16-DEEP-030: 国内访问 raw.githubusercontent.com 经常超时或被屏蔽，
-    /// 现按以下顺序尝试：
+    /// 现按以下顺序尝试多个镜像：
     /// 1. raw.githubusercontent.com（直连）
     /// 2. jsdelivr CDN（cdn.jsdelivr.net，国内有节点）
-    /// 3. ghproxy 代理（ghproxy.com，备用）
+    /// 3. gh-proxy.com 代理
+    /// 4. ghproxy.net 代理（备用）
+    /// 5. ghfast.top 代理（备用）
     /// 同时尝试 .claude-plugin/marketplace.json 和根目录 marketplace.json 两个路径。
+    ///
+    /// R17-DEEP-032: 候选 URL 较多，配合 8s 单请求超时与全局搜索超时，
+    /// 即使全部失败也会在数秒内快速收敛，不会让市场浏览长时间转圈。
     async fn fetch_manifest_github(
         &self,
         source: &MarketplaceSource,
     ) -> PluginResult<MarketplaceManifest> {
-        // 候选 URL 列表：先尝试 .claude-plugin/marketplace.json，再尝试根目录 marketplace.json
-        // 每个 path 在不同镜像下生成一个 URL，整体顺序：直连主路径 → CDN 主路径 → 代理主路径 → 直连备路径 → CDN 备路径 → 代理备路径
-        let paths = [
+        // 直连 + 各镜像的代理前缀（按成功率从高到低排列）
+        let direct = format!(
+            "raw.githubusercontent.com/{}/{}/",
+            source.source, source.branch
+        );
+        let mirrors = [
+            format!("https://{}", direct), // 直连
             format!(
-                "https://raw.githubusercontent.com/{}/{}/.claude-plugin/marketplace.json",
-                source.source, source.branch
-            ),
-            format!(
-                "https://cdn.jsdelivr.net/gh/{}/{}@{}/.claude-plugin/marketplace.json",
+                "https://cdn.jsdelivr.net/gh/{}/{}@{}/",
                 source.source, source.branch, source.branch
             ),
-            format!(
-                "https://gh-proxy.com/https://raw.githubusercontent.com/{}/{}/.claude-plugin/marketplace.json",
-                source.source, source.branch
-            ),
-            format!(
-                "https://raw.githubusercontent.com/{}/{}/marketplace.json",
-                source.source, source.branch
-            ),
-            format!(
-                "https://cdn.jsdelivr.net/gh/{}/{}@{}/marketplace.json",
-                source.source, source.branch, source.branch
-            ),
-            format!(
-                "https://gh-proxy.com/https://raw.githubusercontent.com/{}/{}/marketplace.json",
-                source.source, source.branch
-            ),
+            format!("https://gh-proxy.com/https://{}", direct),
+            format!("https://ghproxy.net/https://{}", direct),
+            format!("https://ghfast.top/https://{}", direct),
         ];
+
+        // 两个候选路径：优先 .claude-plugin/marketplace.json，备选根目录 marketplace.json
+        let paths: Vec<String> = [
+            ".claude-plugin/marketplace.json",
+            "marketplace.json",
+        ]
+        .iter()
+        .flat_map(|p| {
+            mirrors
+                .iter()
+                .map(move |base| format!("{}{}", base, p))
+        })
+        .collect();
 
         info!(
             "从 GitHub 拉取市场清单（含国内 CDN fallback）：{}（共 {} 个候选地址）",

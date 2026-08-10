@@ -11,6 +11,7 @@ repository = "https://github.com/cncoder-community/cncoder"
 # 异步运行时
 tokio = { workspace = true }
 async-trait = { workspace = true }
+futures = { workspace = true }
 
 # 序列化
 serde = { workspace = true }

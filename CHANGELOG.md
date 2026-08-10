@@ -4,6 +4,35 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.37] - 2026-08-10
+
+### 新增与修复：按轮次回退 + 对话标签标识 + 插件市场可用性
+
+> 本次围绕三个诉求：① 用户消息左侧增加"回退到本轮聊天之前的状态"按钮（对标 Claude Code `/rewind`）；② 用 D1/D2 文字区分不同对话标签；③ 修复插件管理"暂无插件"误判、市场浏览"一直转圈"，并增强国内访问插件的镜像能力。
+
+### 变更内容
+
+1. **按轮次回退**：新增轮次检查点机制。用户消息进入 Agent 处理前创建带 `round_index` 的检查点并登记；用户消息左侧新增回退按钮，悬停提示"点此回退到本轮聊天之前的状态"。点击后通过 `rewind_to_round` 命令回滚该轮之后的所有文件修改（恢复/删除）并将对话历史截断到该轮之前，随后前端自动重载会话。
+2. **对话标签 D1/D2 标识**：会话标签以 D1/D2 文字区分不同对话，当前对话加粗高亮，悬停通过原生 `title` 显示完整对话名（不再使用绿点）。
+3. **插件市场"暂无插件"文案**：区分"确实未安装"与"搜索无结果"，未安装时给出"这是正常现象"的引导文案，避免误判。
+4. **市场浏览防转圈**：
+   - 市场清单拉取改为**并行**（`join_all`）并对整体操作加 **30 秒全局超时**，不再因多个源 × 多个 fallback URL 顺序尝试而长时间"转圈"。
+   - 单请求超时由 30s 缩短至 **8s**，快速失败并给出明确提示。
+   - 新增**清单缓存**：网络拉取失败时回退展示上次成功缓存，避免"无结果"空等。
+5. **国内/镜像访问增强**：GitHub 市场源新增 `ghproxy.net`、`ghfast.top` 等国内可用 CDN/代理镜像，配合原有 jsdelivr/gh-proxy 形成多级 fallback。
+6. **兼容 Claude Code 现行市场格式**：支持 `marketplace.json` 的 `plugins:` 顶层格式（新格式），与旧 `skills:` 格式统一归一化，使 `anthropics/claude-plugins-official`、`anthropics/skills` 等官方市场能正确解析出插件列表（此前会因字段不匹配返回空结果）。
+
+#### 修改文件
+
+- `crates/cncoder-core/src/agent.rs`：用户消息入队后创建轮次检查点
+- `crates/cncoder-core/src/checkpoint.rs`：`CheckpointMeta.round_index`、`create_round_checkpoint`、`RoundCheckpointInfo` 注册表及查询/清空
+- `gui/src-tauri/src/lib.rs`：新增 `rewind_to_round` 命令；`marketplace_search` 并行 + 全局超时 + 缓存回退；会话切换/新建时清空轮次检查点
+- `crates/cncoder-plugins/src/marketplace.rs`：8s 超时、多镜像 fallback、`MarketplaceManifest` 支持 `plugins`/`skills` 双格式、清单缓存
+- `crates/cncoder-plugins/Cargo.toml`：新增 `futures` 依赖
+- `gui/src/components/ChatPanel.tsx`：用户消息回退按钮、D1/D2 会话标签
+- `gui/src/components/PluginManager.tsx`：空状态文案、市场加载/防转圈提示
+- `gui/src/i18n/locales/zh-CN.ts`、`en.ts`：回退按钮 tooltip 文案
+
 ## [1.0.36] - 2026-08-10
 
 ### 新增：会话实时保存 + 输出格式化全面提升
