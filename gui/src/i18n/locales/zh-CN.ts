@@ -86,6 +86,19 @@ const zhCN = {
   "chat.send.failed": "发送消息失败",
   "chat.approval.failed": "提交审批失败",
 
+  // 任务完成总结
+  "chat.summary.title": "任务完成总结",
+  "chat.summary.counts": "共 {total} 个文件（修改 {modified} · 新增 {added} · 删除 {deleted}）",
+  "chat.summary.acceptAll": "全部接受",
+  "chat.summary.revertAll": "全部还原",
+  "chat.summary.revertFile": "还原",
+  "chat.summary.revertFileTip": "仅还原此文件的修改",
+  "chat.summary.revertedFile": "已还原该文件的修改",
+  "chat.summary.revertedAll": "已还原 {count} 个文件的修改",
+  "chat.summary.revertFailed": "还原失败",
+  "chat.summary.acceptedAll": "已接受全部修改",
+  "chat.summary.acceptFailed": "接受修改失败",
+
   // Settings - 通用
   "settings.title": "设置",
   "settings.close": "关闭",

@@ -52,6 +52,7 @@ import { detectAtReference, getTypeCandidates } from "../utils/refAutocomplete";
 import { useI18n } from "../i18n";
 import { useTheme } from "../hooks/useTheme";
 import { MermaidDiagram } from "./MermaidDiagram";
+import { DiffPatchView } from "./DiffViewer";
 
 interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
@@ -282,6 +283,29 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
     [&_a]:text-accent [&_a]:no-underline hover:[&_a]:underline
     [&_hr]:my-4 [&_hr]:border-border
   ">
+    <style>{`
+      /* 带序号多步骤：ol 重置计数器，li::before 显示编号徽标 */
+      .md-step-list { counter-reset: md-step; }
+      .md-step-list > .md-list-li,
+      .md-dot-list > .md-list-li {
+        display: flex; align-items: flex-start; gap: 0.5rem;
+        margin: 0.375rem 0; line-height: 1.7;
+      }
+      .md-step-list > .md-list-li::before {
+        counter-increment: md-step;
+        content: counter(md-step);
+        display: inline-flex; align-items: center; justify-content: center;
+        flex-shrink: 0; width: 1.25rem; height: 1.25rem; margin-top: 0.125rem;
+        border-radius: 0.375rem; font-size: 11px; font-weight: 500;
+        color: var(--accent); background: rgba(var(--accent-rgb) / 0.15);
+        border: 1px solid rgba(var(--accent-rgb) / 0.25);
+      }
+      .md-dot-list > .md-list-li::before {
+        content: ""; display: inline-block; flex-shrink: 0;
+        width: 0.375rem; height: 0.375rem; margin-top: 0.62em; border-radius: 9999px;
+        background: var(--text-tertiary); opacity: 0.7;
+      }
+    `}</style>
     <ReactMarkdown
       components={{
         code({ className, children, ...props }) {
@@ -307,6 +331,26 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
               {children}
             </code>
           );
+        },
+        // 带序号的多步骤渲染：有序列表显示为带编号徽标的步骤，
+        // 无序列表显示为圆点项目符。react-markdown v9 不向 li 传 ordered/index，
+        // 因此使用 CSS 计数器（md-step）自动编号，支持嵌套列表逐级重新编号。
+        ol(_props) {
+          return (
+            <ol className="md-step-list my-2.5 space-y-1 list-none pl-0">
+              {_props.children}
+            </ol>
+          );
+        },
+        ul(_props) {
+          return (
+            <ul className="md-dot-list my-2.5 space-y-1 list-none pl-0">
+              {_props.children}
+            </ul>
+          );
+        },
+        li(_props) {
+          return <li className="md-list-li">{_props.children}</li>;
         },
         // 检测 Git 仓库链接（GitHub/GitLab/Bitbucket），在链接旁渲染「安装 skill」按钮
         a({ href, children, ...props }) {
@@ -548,6 +592,209 @@ function formatHistoryTime(ts?: string): string {
   return `${y}-${m}-${day}`;
 }
 
+// =============================================================================
+// 任务完成总结卡片
+// =============================================================================
+// 展示本次会话中被修改的文件列表，支持逐一查看 diff、
+// 一键接受所有修改、一键撤销所有修改或单独撤销某个文件。
+// 数据来自后端会话文件变更跟踪（checkpoint 基线对比）。
+
+interface SessionFileChangeDto {
+  filePath: string;
+  baselineCheckpointId: string;
+  diffType: string;
+}
+interface SessionChangesDto {
+  files: SessionFileChangeDto[];
+  modifiedCount: number;
+  addedCount: number;
+  deletedCount: number;
+}
+interface SessionFileDiffDto {
+  filePath: string;
+  diffType: string;
+  patch: string;
+  linesAdded: number;
+  linesRemoved: number;
+}
+
+const DIFF_TYPE_STYLE: Record<string, { label: string; cls: string }> = {
+  Added: { label: "新增", cls: "bg-success/15 text-success" },
+  Modified: { label: "修改", cls: "bg-warning/15 text-warning" },
+  Deleted: { label: "删除", cls: "bg-error/15 text-error" },
+};
+
+const TaskSummaryCard = memo(function TaskSummaryCard() {
+  const { t } = useI18n();
+  const [changes, setChanges] = useState<SessionChangesDto | null>(null);
+  const [diffs, setDiffs] = useState<Record<string, SessionFileDiffDto>>({});
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+
+  const refresh = useCallback(async () => {
+    try {
+      const data = await invoke<SessionChangesDto>("get_session_changes");
+      setChanges(data);
+    } catch (e) {
+      console.error("加载会话文件变更失败:", e);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  const toggleFile = useCallback(async (filePath: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(filePath)) next.delete(filePath);
+      else next.add(filePath);
+      return next;
+    });
+    if (!diffs[filePath]) {
+      try {
+        const d = await invoke<SessionFileDiffDto>("diff_session_file", { filePath });
+        setDiffs((prev) => ({ ...prev, [filePath]: d }));
+      } catch (e) {
+        console.error("加载文件 diff 失败:", e);
+      }
+    }
+  }, [diffs]);
+
+  const handleRevertFile = useCallback(async (filePath: string) => {
+    setBusy(true);
+    try {
+      await invoke("revert_session_file", { filePath });
+      toast("success", t("chat.summary.revertedFile"));
+      await refresh();
+    } catch (e) {
+      toast("error", `${t("chat.summary.revertFailed")}: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [refresh, t]);
+
+  const handleAcceptAll = useCallback(async () => {
+    setBusy(true);
+    try {
+      await invoke("accept_all_session_changes");
+      toast("success", t("chat.summary.acceptedAll"));
+      await refresh();
+    } catch (e) {
+      toast("error", `${t("chat.summary.acceptFailed")}: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [refresh, t]);
+
+  const handleRevertAll = useCallback(async () => {
+    setBusy(true);
+    try {
+      const reverted = await invoke<string[]>("revert_all_session_changes");
+      toast("success", t("chat.summary.revertedAll", { count: reverted.length }));
+      await refresh();
+    } catch (e) {
+      toast("error", `${t("chat.summary.revertFailed")}: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [refresh, t]);
+
+  if (loading) {
+    return null;
+  }
+  if (!changes || changes.files.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="my-2 border rounded bg-surface-active/40 border-accent/25 fade-in">
+      {/* 头部：标题 + 统计 + 一键操作 */}
+      <div className="px-3 py-2 border-b border-border flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs min-w-0">
+          <FiLayers className="w-3.5 h-3.5 text-accent shrink-0" />
+          <span className="font-medium text-text whitespace-nowrap">{t("chat.summary.title")}</span>
+          <span className="text-text-tertiary whitespace-nowrap">
+            {t("chat.summary.counts", {
+              modified: changes.modifiedCount,
+              added: changes.addedCount,
+              deleted: changes.deletedCount,
+              total: changes.files.length,
+            })}
+          </span>
+        </div>
+        <div className="flex gap-2 text-xs shrink-0">
+          <button
+            onClick={handleAcceptAll}
+            disabled={busy}
+            className="flex items-center gap-1 px-2 py-1 rounded bg-success/20 text-success hover:bg-success/30 transition-colors disabled:opacity-50"
+          >
+            <FiCheck className="w-3 h-3" />
+            {t("chat.summary.acceptAll")}
+          </button>
+          <button
+            onClick={handleRevertAll}
+            disabled={busy}
+            className="flex items-center gap-1 px-2 py-1 rounded bg-error/20 text-error hover:bg-error/30 transition-colors disabled:opacity-50"
+          >
+            <FiRotateCcw className="w-3 h-3" />
+            {t("chat.summary.revertAll")}
+          </button>
+        </div>
+      </div>
+
+      {/* 文件列表 */}
+      <div className="px-3 py-2">
+        <div className="space-y-1">
+          {changes.files.map((f) => {
+            const style = DIFF_TYPE_STYLE[f.diffType] || DIFF_TYPE_STYLE.Modified;
+            const isOpen = expanded.has(f.filePath);
+            const d = diffs[f.filePath];
+            return (
+              <div key={f.filePath} className="border border-border rounded overflow-hidden">
+                <div className="flex items-center gap-2 px-2 py-1.5 text-xs hover:bg-surface-hover/50 transition-colors">
+                  <button
+                    type="button"
+                    className="flex items-center gap-1 flex-1 min-w-0 text-left"
+                    onClick={() => toggleFile(f.filePath)}
+                    aria-expanded={isOpen}
+                  >
+                    {isOpen ? (
+                      <FiChevronDown className="w-3 h-3 text-text-tertiary shrink-0" />
+                    ) : (
+                      <FiChevronRight className="w-3 h-3 text-text-tertiary shrink-0" />
+                    )}
+                    <FiFile className="w-3 h-3 shrink-0 text-text-secondary" />
+                    <span className="font-mono truncate text-text">{f.filePath}</span>
+                  </button>
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${style.cls}`}>{style.label}</span>
+                  <button
+                    onClick={() => handleRevertFile(f.filePath)}
+                    disabled={busy}
+                    className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-error/15 text-error hover:bg-error/25 transition-colors shrink-0 disabled:opacity-50"
+                    title={t("chat.summary.revertFileTip")}
+                  >
+                    <FiRotateCcw className="w-3 h-3" />
+                    {t("chat.summary.revertFile")}
+                  </button>
+                </div>
+                {isOpen && d && (
+                  <div className="border-t border-border max-h-80 overflow-auto">
+                    <DiffPatchView patch={d.patch} />
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+});
+
 const MessageItem = memo(
   ({ item, index, isStreaming, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none" }: MessageItemProps) => {
     const { t } = useI18n();
@@ -768,6 +1015,8 @@ const MessageItem = memo(
             </div>
           </div>
         );
+      case "task_summary":
+        return <TaskSummaryCard />;
       case "system":
         return (
           <div className="flex flex-col items-start">

@@ -468,6 +468,9 @@ pub struct AppState {
     pub current_messages: Arc<RwLock<Vec<ModelChatMessage>>>,
     /// 当前会话 ID
     pub current_session_id: Arc<RwLock<Option<String>>>,
+    /// 当前 Agent 运行期间收集的事件（供周期/停止时保存会话快照）
+    /// 由 send_message 写入，stop_inference 读取用于中断前保存进度
+    pub current_events: Arc<RwLock<Vec<AgentStreamEvent>>>,
     /// R9-F11: 当前会话元数据（resume_session 时从 SessionData 同步）
     pub current_session_meta: Arc<RwLock<Option<cncoder_core::session::SessionMeta>>>,
     /// 当前运行的 Agent 任务句柄（用于取消）
@@ -714,6 +717,7 @@ impl AppState {
             // Agent 集成字段
             current_messages: Arc::new(RwLock::new(Vec::new())),
             current_session_id: Arc::new(RwLock::new(None)),
+            current_events: Arc::new(RwLock::new(Vec::new())),
             current_session_meta: Arc::new(RwLock::new(None)),
             agent_handle: Arc::new(RwLock::new(None)),
             approval_tx: Arc::new(RwLock::new(None)),
@@ -1142,6 +1146,49 @@ impl AppState {
 // Tauri Commands - 对话相关
 // =============================================================================
 
+/// 构建并保存当前会话的增量快照（周期保存 / 停止推理 / 最终保存复用）
+///
+/// 从共享状态读取当前消息与已收集事件，合并已有会话元数据（title/created_at/config）
+/// 后写入持久化存储。这样在 Agent 长时间运行期间发生断电或进程被杀时，
+/// 已产生的消息与工具调用事件不会丢失，重启后可恢复。
+async fn persist_session_snapshot(
+    session_store: Arc<SessionStore>,
+    session_id: &str,
+    current_messages: Arc<RwLock<Vec<ModelChatMessage>>>,
+    events: Arc<RwLock<Vec<AgentStreamEvent>>>,
+    status: cncoder_core::session::SessionStatus,
+) {
+    let now = chrono::Utc::now();
+    let messages_snapshot = current_messages.read().await.clone();
+    let events_snapshot = events.read().await.clone();
+    // R11-F12: load 失败时记录日志而非静默吞没
+    let existing = match session_store.load(session_id).await {
+        Ok(d) => Some(d),
+        Err(e) => {
+            tracing::warn!("加载会话数据失败（将使用空元数据）: {}", e);
+            None
+        }
+    };
+    let session_data = cncoder_core::session_store::SessionData {
+        id: session_id.to_string(),
+        title: existing.as_ref().and_then(|d| d.title.clone()),
+        created_at: existing.as_ref().map(|d| d.created_at).unwrap_or(now),
+        updated_at: now,
+        status,
+        config: existing.as_ref().map(|d| d.config.clone()).unwrap_or_default(),
+        messages: messages_snapshot,
+        snapshots: existing.as_ref().map(|d| d.snapshots.clone()).unwrap_or_default(),
+        snapshot_index: existing.as_ref().map(|d| d.snapshot_index).unwrap_or(0),
+        events: if events_snapshot.is_empty() { None } else { Some(events_snapshot) },
+        parent_session_id: existing.as_ref().and_then(|d| d.parent_session_id.clone()),
+        agent_loop_state: None,
+        model: existing.as_ref().and_then(|d| d.model.clone()),
+    };
+    if let Err(e) = session_store.save_data(&session_data).await {
+        tracing::warn!("保存会话快照失败: {}", e);
+    }
+}
+
 /// 发送消息并获取流式响应
 ///
 /// 通过 AgentLoop 驱动完整的 Agent 循环：
@@ -1272,9 +1319,13 @@ async fn send_message(
     }
 
     // 记录用户事件到会话事件流，并立即推送到前端
-    let collected_events: Arc<RwLock<Vec<AgentStreamEvent>>> = Arc::new(RwLock::new(vec![
-        AgentStreamEvent::User { content: message.clone() },
-    ]));
+    // 复用 state.current_events 的共享 Arc：event_consume 与 stop_inference
+    // 读写同一份数据，保证中断时能保存到最新进度
+    let collected_events: Arc<RwLock<Vec<AgentStreamEvent>>> = state.current_events.clone();
+    collected_events.write().await.clear();
+    collected_events.write().await.push(AgentStreamEvent::User {
+        content: message.clone(),
+    });
     let user_event_data = AgentEventData {
         event_type: "user".to_string(),
         session_id: session_id.clone(),
@@ -1728,11 +1779,28 @@ async fn send_message(
         // 确保所有残余事件被消费后退出，避免 event_consume 永久挂起。
         let event_app_handle = app_handle_clone.clone();
         let consume_events = collected_events.clone();
+        // 周期增量保存：克隆所需引用供事件消费任务内使用
+        let save_session_store = session_store.clone();
+        let save_current_messages = current_messages.clone();
+        let save_events = collected_events.clone();
+        // 每 2 秒保存一次会话快照，防止 Agent 长时间运行期间断电/进程被杀丢失历史
+        let mut save_interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
+        save_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let event_consume = async move {
             if let Some(mut rx) = event_rx {
                 let mut done_rx = done_rx;
                 loop {
                     tokio::select! {
+                        // 周期增量保存
+                        _ = save_interval.tick() => {
+                            persist_session_snapshot(
+                                save_session_store.clone(),
+                                &session_id,
+                                save_current_messages.clone(),
+                                save_events.clone(),
+                                cncoder_core::session::SessionStatus::Running,
+                            ).await;
+                        }
                         // 正常接收事件
                         event = rx.recv() => {
                             match event {
@@ -2267,6 +2335,19 @@ async fn stop_inference(
 
         // 清除审批通道（避免泄漏；此时 Agent task 已被取消，不会再使用）
         *state.approval_tx.write().await = None;
+
+        // 保存已产生的会话快照：abort 后最终保存逻辑不会执行，
+        // 这里主动保存一次，避免用户中断时已产生的消息/工具事件丢失
+        if !session_id.is_empty() {
+            persist_session_snapshot(
+                state.session_store.clone(),
+                &session_id,
+                state.current_messages.clone(),
+                state.current_events.clone(),
+                cncoder_core::session::SessionStatus::Running,
+            )
+            .await;
+        }
 
         // 向前端发送 done 事件，让 UI 停止转圈
         // 关键：abort 后 tokio::join! 之后的代码（result_rx.await、会话保存、done/error 事件）
@@ -5510,6 +5591,12 @@ async fn resume_session(
     // 清除审批通道（与 stop_inference/new_session 保持一致）
     *state.approval_tx.write().await = None;
 
+    // 切换到目标会话：清空会话文件变更记录与共享事件缓存
+    if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
+        callback.clear_session_changes();
+        state.current_events.write().await.clear();
+    }
+
     // R13-F14: 清理 cancel_token，避免切换会话后 stop_inference 读到陈旧 token
     *state.cancel_token.write().await = None;
 
@@ -5591,6 +5678,13 @@ async fn new_session(
     {
         let mut tx = state.approval_tx.write().await;
         *tx = None;
+    }
+
+    // 清空本次会话的文件变更记录（新会话开始）
+    if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
+        callback.clear_session_changes();
+        // 同时清空共享事件缓存，避免串到新会话
+        state.current_events.write().await.clear();
     }
 
     // R13-F14: 清理 cancel_token，与 load_session 保持一致
@@ -7540,6 +7634,250 @@ async fn rewind_checkpoint(
     })
 }
 
+// =============================================================================
+// 会话文件变更（任务完成总结）Tauri Commands
+// =============================================================================
+// 这些命令服务"任务完成总结"卡片：列出本次会话中被修改的文件，
+// 支持逐一查看 diff、一键确认所有修改、一键撤销所有修改或单独撤销某个文件。
+// 借鉴 Cursor/Claude Code 的 "Accept/Reject all changes" 交互。
+
+/// 会话内文件变更项（前端格式）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFileChangeDto {
+    pub file_path: String,
+    pub baseline_checkpoint_id: String,
+    /// 变更类型：Added / Modified / Deleted（与基线检查点对比）
+    pub diff_type: String,
+}
+
+/// 会话文件 diff（前端格式）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFileDiffDto {
+    pub file_path: String,
+    pub diff_type: String,
+    pub patch: String,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+}
+
+/// 会话文件变更汇总（前端格式）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionChangesDto {
+    pub files: Vec<SessionFileChangeDto>,
+    pub modified_count: usize,
+    pub added_count: usize,
+    pub deleted_count: usize,
+}
+
+/// 获取本次会话中被修改的文件列表（含基线检查点 ID）
+#[tauri::command]
+async fn get_session_changes(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<SessionChangesDto, String> {
+    let callback = {
+        let cp_callback = state.checkpoint_callback.read().await;
+        cp_callback
+            .as_ref()
+            .ok_or_else(|| "检查点管理器未初始化".to_string())?
+            .clone()
+    };
+    let changes = callback.session_changes();
+
+    let mut files = Vec::with_capacity(changes.len());
+    let (mut modified_count, mut added_count, mut deleted_count) = (0, 0, 0);
+
+    // 逐个文件判断变更类型（基于基线检查点 vs 当前磁盘）
+    let manager = callback.manager();
+    for ch in &changes {
+        let diff = match manager
+            .diff_checkpoint_file_with_current(&ch.baseline_checkpoint_id, &ch.file_path)
+            .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                // 基线检查点可能已被清理，跳过该文件但记录日志
+                tracing::warn!("获取文件变更类型失败 {}: {}", ch.file_path, e);
+                files.push(SessionFileChangeDto {
+                    file_path: ch.file_path.clone(),
+                    baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),
+                    diff_type: "Modified".to_string(),
+                });
+                continue;
+            }
+        };
+        let diff_type = match diff.diff_type {
+            cncoder_core::checkpoint::FileDiffType::Added => {
+                added_count += 1;
+                "Added".to_string()
+            }
+            cncoder_core::checkpoint::FileDiffType::Deleted => {
+                deleted_count += 1;
+                "Deleted".to_string()
+            }
+            _ => {
+                modified_count += 1;
+                "Modified".to_string()
+            }
+        };
+        files.push(SessionFileChangeDto {
+            file_path: ch.file_path.clone(),
+            baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),
+            diff_type,
+        });
+    }
+
+    Ok(SessionChangesDto {
+        files,
+        modified_count,
+        added_count,
+        deleted_count,
+    })
+}
+
+/// 获取指定会话文件的 diff（基线检查点 vs 当前磁盘）
+#[tauri::command]
+async fn diff_session_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    file_path: String,
+) -> Result<SessionFileDiffDto, String> {
+    let callback = {
+        let cp_callback = state.checkpoint_callback.read().await;
+        cp_callback
+            .as_ref()
+            .ok_or_else(|| "检查点管理器未初始化".to_string())?
+            .clone()
+    };
+    // 通过会话变更记录找到该文件的基线检查点
+    let baseline = callback
+        .session_changes()
+        .into_iter()
+        .find(|c| c.file_path == file_path)
+        .ok_or_else(|| format!("文件 {} 不在本次会话的变更记录中", file_path))?
+        .baseline_checkpoint_id;
+
+    let manager = callback.manager();
+    let diff = manager
+        .diff_checkpoint_file_with_current(&baseline, &file_path)
+        .await
+        .map_err(|e| format!("获取文件 diff 失败: {}", e))?;
+
+    let patch = diff.patch.clone().unwrap_or_default();
+    let (lines_added, lines_removed) = (count_diff_lines(&patch, '+'), count_diff_lines(&patch, '-'));
+
+    Ok(SessionFileDiffDto {
+        file_path: diff.path.clone(),
+        diff_type: format!("{:?}", diff.diff_type),
+        patch,
+        lines_added,
+        lines_removed,
+    })
+}
+
+/// 撤销本次会话中单个文件的修改（恢复到基线检查点状态）
+#[tauri::command]
+async fn revert_session_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    file_path: String,
+) -> Result<(), String> {
+    let callback = {
+        let cp_callback = state.checkpoint_callback.read().await;
+        cp_callback
+            .as_ref()
+            .ok_or_else(|| "检查点管理器未初始化".to_string())?
+            .clone()
+    };
+    let baseline = callback
+        .session_changes()
+        .into_iter()
+        .find(|c| c.file_path == file_path)
+        .ok_or_else(|| format!("文件 {} 不在本次会话的变更记录中", file_path))?
+        .baseline_checkpoint_id;
+
+    let manager = callback.manager();
+    manager
+        .revert_checkpoint_file(&baseline, &file_path)
+        .await
+        .map_err(|e| format!("还原文件失败: {}", e))?;
+
+    // 撤销后移除此文件的变更记录（已回到基线，无需再展示）
+    callback.remove_session_change(&file_path);
+
+    tracing::info!("已还原会话文件: {}", file_path);
+    Ok(())
+}
+
+/// 一键撤销本次会话所有文件的修改
+#[tauri::command]
+async fn revert_all_session_changes(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, String> {
+    let callback = {
+        let cp_callback = state.checkpoint_callback.read().await;
+        cp_callback
+            .as_ref()
+            .ok_or_else(|| "检查点管理器未初始化".to_string())?
+            .clone()
+    };
+    let changes = callback.session_changes();
+    let manager = callback.manager();
+    let mut reverted = Vec::new();
+
+    for ch in &changes {
+        match manager
+            .revert_checkpoint_file(&ch.baseline_checkpoint_id, &ch.file_path)
+            .await
+        {
+            Ok(()) => {
+                reverted.push(ch.file_path.clone());
+                callback.remove_session_change(&ch.file_path);
+            }
+            Err(e) => {
+                tracing::warn!("撤销文件失败 {}: {}", ch.file_path, e);
+            }
+        }
+    }
+
+    tracing::info!("一键撤销会话文件修改，共 {} 个", reverted.len());
+    Ok(reverted)
+}
+
+/// 确认（接受）本次会话的所有文件修改：清空变更记录。
+/// 文件内容已保留在磁盘，仅清除跟踪状态，避免下次总结重复展示。
+#[tauri::command]
+async fn accept_all_session_changes(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let callback = {
+        let cp_callback = state.checkpoint_callback.read().await;
+        cp_callback
+            .as_ref()
+            .ok_or_else(|| "检查点管理器未初始化".to_string())?
+            .clone()
+    };
+    callback.clear_session_changes();
+    tracing::info!("已接受本次会话的所有文件修改（清空变更记录）");
+    Ok(())
+}
+
+/// 清除本次会话的文件变更记录（切换会话 / 新会话开始时调用）
+#[tauri::command]
+async fn clear_session_changes(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let callback = {
+        let cp_callback = state.checkpoint_callback.read().await;
+        cp_callback
+            .as_ref()
+            .ok_or_else(|| "检查点管理器未初始化".to_string())?
+            .clone()
+    };
+    callback.clear_session_changes();
+    Ok(())
+}
+
 /// 回滚到上一个检查点
 #[tauri::command]
 async fn rewind_last_checkpoint(
@@ -8319,6 +8657,13 @@ pub fn run() {
             diff_checkpoints,
             rewind_checkpoint,
             rewind_last_checkpoint,
+            // 会话文件变更（任务完成总结）
+            get_session_changes,
+            diff_session_file,
+            revert_session_file,
+            revert_all_session_changes,
+            accept_all_session_changes,
+            clear_session_changes,
             // 持久化记忆（借鉴 MiMo-Code）
             memory_list,
             memory_search,

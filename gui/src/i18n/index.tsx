@@ -32,7 +32,8 @@ interface I18nContextValue {
   /// 当前语言
   language: Language;
   /// 翻译函数：t("chat.title") → "AI 助手" / "AI Assistant"
-  t: (key: TranslationKey) => string;
+  /// 支持插值：t("chat.summary.counts", { total: 3 }) 替换字符串中的 {total}
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   /// 切换语言（同时持久化到后端配置）
   setLanguage: (lang: Language) => void;
   /// 是否已初始化（已从后端读取语言配置）
@@ -99,14 +100,23 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const t = useCallback(
-    (key: TranslationKey): string => {
+    (key: TranslationKey, params?: Record<string, string | number>): string => {
       const dict = DICTIONARIES[language];
       const value = dict[key];
+      let resolved: string;
       if (value === undefined) {
         // 回退到中文字典
-        return zhCN[key] ?? String(key);
+        resolved = zhCN[key] ?? String(key);
+      } else {
+        resolved = value;
       }
-      return value;
+      // 插值：将 {param} 替换为传入值（split/join 兼容非 es2021 target）
+      if (params) {
+        for (const [k, v] of Object.entries(params)) {
+          resolved = resolved.split(`{${k}}`).join(String(v));
+        }
+      }
+      return resolved;
     },
     [language]
   );

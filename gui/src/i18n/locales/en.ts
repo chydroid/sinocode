@@ -88,6 +88,18 @@ const en: TranslationDict = {
   "chat.send.failed": "Failed to send message",
   "chat.approval.failed": "Failed to submit approval",
 
+  "chat.summary.title": "Task Summary",
+  "chat.summary.counts": "{total} files ({modified} modified · {added} added · {deleted} deleted)",
+  "chat.summary.acceptAll": "Accept all",
+  "chat.summary.revertAll": "Revert all",
+  "chat.summary.revertFile": "Revert",
+  "chat.summary.revertFileTip": "Revert changes to this file only",
+  "chat.summary.revertedFile": "File changes reverted",
+  "chat.summary.revertedAll": "Reverted {count} files",
+  "chat.summary.revertFailed": "Revert failed",
+  "chat.summary.acceptedAll": "All changes accepted",
+  "chat.summary.acceptFailed": "Failed to accept changes",
+
   // Settings - General
   "settings.title": "Settings",
   "settings.close": "Close",

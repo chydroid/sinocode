@@ -304,40 +304,42 @@ impl CheckpointManager {
             None
         };
 
-        // 为受影响的文件创建快照（git 仓库时作为 fallback，非 git 仓库时为主快照）
+        // 为受影响的文件创建快照。
+        // 注意：无论是否为 git 仓库都会保存文件内容快照，而非仅将 git 快照作为
+        // 唯一来源。这样 `diff_checkpoint_file_with_current` / `revert_file_in_checkpoint`
+        // 在 git 仓库中也能基于内容做 per-file diff 与还原（git 快照仅用于整棵树的
+        // 快速回滚优化）。对修改的文件而言，复制内容成本可接受。
         let mut file_snapshots = Vec::with_capacity(affected_files.len());
-        if git_tree_hash.is_none() {
-            for file_path in &affected_files {
-                let full_path = match Self::validate_path_within_root(file_path, &self.project_root) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        warn!("文件路径验证失败 {}: {}", file_path, e);
-                        file_snapshots.push(FileSnapshot {
-                            path: file_path.clone(),
-                            content: None,
-                            hash: None,
-                        });
-                        continue;
-                    }
-                };
-                let snapshot = Self::snapshot_file(&full_path).await;
-                match snapshot {
-                    Ok(s) => {
-                        file_snapshots.push(FileSnapshot {
-                            path: file_path.clone(),
-                            content: s.content,
-                            hash: s.hash,
-                        });
-                    }
-                    Err(e) => {
-                        // 快照失败不阻断主流程，记录警告
-                        warn!("文件快照失败 {}: {}", file_path, e);
-                        file_snapshots.push(FileSnapshot {
-                            path: file_path.clone(),
-                            content: None,
-                            hash: None,
-                        });
-                    }
+        for file_path in &affected_files {
+            let full_path = match Self::validate_path_within_root(file_path, &self.project_root) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!("文件路径验证失败 {}: {}", file_path, e);
+                    file_snapshots.push(FileSnapshot {
+                        path: file_path.clone(),
+                        content: None,
+                        hash: None,
+                    });
+                    continue;
+                }
+            };
+            let snapshot = Self::snapshot_file(&full_path).await;
+            match snapshot {
+                Ok(s) => {
+                    file_snapshots.push(FileSnapshot {
+                        path: file_path.clone(),
+                        content: s.content,
+                        hash: s.hash,
+                    });
+                }
+                Err(e) => {
+                    // 快照失败不阻断主流程，记录警告
+                    warn!("文件快照失败 {}: {}", file_path, e);
+                    file_snapshots.push(FileSnapshot {
+                        path: file_path.clone(),
+                        content: None,
+                        hash: None,
+                    });
                 }
             }
         }
@@ -723,6 +725,96 @@ impl CheckpointManager {
             lines_added,
             lines_removed,
         })
+    }
+
+    /// 比较指定检查点中单个文件与当前磁盘状态的差异
+    ///
+    /// 用于"任务完成总结"中展示单个文件的修改 diff：
+    /// 加载检查点中该文件的快照（修改前的状态），与当前磁盘内容对比。
+    ///
+    /// # 参数
+    /// - `checkpoint_id`: 检查点 ID（通常为该文件在任务中最早被修改时创建的检查点，即基线）
+    /// - `file_path`: 文件路径（相对于项目根目录）
+    ///
+    /// # 返回
+    /// 该文件与当前状态的差异
+    pub async fn diff_checkpoint_file_with_current(
+        &self,
+        checkpoint_id: &str,
+        file_path: &str,
+    ) -> CoreResult<FileDiff> {
+        let checkpoint = self.load_checkpoint(checkpoint_id).await?;
+        let snapshot = checkpoint
+            .file_snapshots
+            .iter()
+            .find(|s| s.path == file_path)
+            .ok_or_else(|| {
+                CoreError::Internal(format!(
+                    "检查点中不包含文件 {}（可能未在该检查点记录）: {}",
+                    file_path, checkpoint_id
+                ))
+            })?;
+
+        let full_path = Self::validate_path_within_root(file_path, &self.project_root)?;
+        let old_content = snapshot.content.as_deref().unwrap_or("");
+        let old_exists = snapshot.content.is_some();
+
+        // R6-BUG-002 同 diff_with_current：只调用一次 try_exists，避免 TOCTOU 竞态
+        let new_exists = tokio::fs::try_exists(&full_path).await.unwrap_or(false);
+        let new_content = if new_exists {
+            tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+                CoreError::Internal(format!("读取文件 {} 失败: {}", full_path.display(), e))
+            })?
+        } else {
+            String::new()
+        };
+
+        let (diff_type, patch) = if !old_exists && new_exists {
+            (FileDiffType::Added, Some(generate_unified_diff(file_path, "", &new_content)))
+        } else if old_exists && !new_exists {
+            (FileDiffType::Deleted, Some(generate_unified_diff(file_path, old_content, "")))
+        } else if old_content == new_content {
+            (FileDiffType::Unchanged, None)
+        } else {
+            (
+                FileDiffType::Modified,
+                Some(generate_unified_diff(file_path, old_content, &new_content)),
+            )
+        };
+
+        Ok(FileDiff {
+            path: file_path.to_string(),
+            diff_type,
+            patch,
+        })
+    }
+
+    /// 将单个文件恢复到指定检查点中的状态（还原该文件的本次修改）
+    ///
+    /// 用于"任务完成总结"中的"还原单个文件"操作：
+    /// 将文件恢复到任务最早检查点（基线）时的内容。若基线中文件不存在则删除该文件。
+    ///
+    /// # 参数
+    /// - `checkpoint_id`: 检查点 ID（通常为该文件在任务中最早被修改时创建的检查点，即基线）
+    /// - `file_path`: 文件路径（相对于项目根目录）
+    pub async fn revert_checkpoint_file(
+        &self,
+        checkpoint_id: &str,
+        file_path: &str,
+    ) -> CoreResult<()> {
+        let checkpoint = self.load_checkpoint(checkpoint_id).await?;
+        let snapshot = checkpoint
+            .file_snapshots
+            .iter()
+            .find(|s| s.path == file_path)
+            .ok_or_else(|| {
+                CoreError::Internal(format!(
+                    "检查点中不包含文件 {}（可能未在该检查点记录）: {}",
+                    file_path, checkpoint_id
+                ))
+            })?;
+
+        Self::restore_file(snapshot, &self.project_root).await
     }
 
     /// 后台异步创建检查点（Checkpoint Writer 子代理模式）
@@ -1259,9 +1351,25 @@ fn count_diff_lines(old_content: &str, new_content: &str) -> (usize, usize) {
 /// 包装 CheckpointManager 并满足 cncoder-tools 中 CheckpointCallback trait 的接口要求。
 /// CheckpointManager 自身已使用内部可变性，因此 wrapper 不再额外加锁，
 /// 避免 create_checkpoint 等异步方法持锁跨 await。
+///
+/// 额外职责：跟踪"当前会话"中每个被修改文件的基线检查点 ID。
+/// 每次写操作前创建的检查点保存了文件修改前的状态，记录 `file_path -> checkpoint_id`
+/// 映射，供前端"任务完成总结"展示单个文件的 diff 并支持一键确认/还原。
 pub struct CheckpointCallbackWrapper {
     /// 共享的检查点管理器
     inner: Arc<CheckpointManager>,
+    /// 当前会话内被修改文件 → 其基线检查点 ID（首次修改前创建的检查点）
+    /// 用 std Mutex 保护，仅在同步块内持锁，不跨 await。
+    session_changes: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+/// 会话内单个文件变更记录（供前端展示）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionFileChange {
+    /// 文件路径（相对于项目根目录）
+    pub file_path: String,
+    /// 基线检查点 ID（保存了该文件本次修改前的状态）
+    pub baseline_checkpoint_id: String,
 }
 
 impl CheckpointCallbackWrapper {
@@ -1269,6 +1377,7 @@ impl CheckpointCallbackWrapper {
     pub fn new(manager: CheckpointManager) -> Self {
         Self {
             inner: Arc::new(manager),
+            session_changes: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -1285,6 +1394,50 @@ impl CheckpointCallbackWrapper {
     /// 获取检查点列表快照
     pub fn list_checkpoints_snapshot(&self) -> Vec<crate::checkpoint::CheckpointMeta> {
         self.inner.list_checkpoints()
+    }
+
+    /// 记录一个文件被修改（关联到其基线检查点）
+    ///
+    /// 仅当该文件在本次会话中尚未被记录时写入最早（基线）检查点 ID，
+    /// 保证后续 diff/还原都基于"本次修改前"的状态。
+    pub fn record_session_change(&self, file_path: &str, checkpoint_id: &str) {
+        let mut map = self
+            .session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(file_path.to_string()).or_insert_with(|| checkpoint_id.to_string());
+    }
+
+    /// 获取本次会话中被修改的文件及基线检查点 ID 列表
+    pub fn session_changes(&self) -> Vec<SessionFileChange> {
+        let map = self
+            .session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .map(|(f, c)| SessionFileChange {
+                file_path: f.clone(),
+                baseline_checkpoint_id: c.clone(),
+            })
+            .collect()
+    }
+
+    /// 移除一个文件的变更记录（该文件被还原/确认后不再跟踪）
+    pub fn remove_session_change(&self, file_path: &str) {
+        let mut map = self
+            .session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(file_path);
+    }
+
+    /// 清空本次会话的文件变更记录（新会话开始时调用）
+    pub fn clear_session_changes(&self) {
+        let mut map = self
+            .session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.clear();
     }
 }
 
@@ -1303,10 +1456,14 @@ impl CheckpointCallback for CheckpointCallbackWrapper {
         let cp_id = self.inner.create_checkpoint_background(
             CheckpointTrigger::FileModified,
             description.to_string(),
-            affected_files,
+            affected_files.clone(),
             vec![], // 自动检查点不保存对话历史
         );
-        debug!("写操作前已调度后台检查点: {}", cp_id);
+        // 记录每个受影响文件到其基线检查点
+        for f in &affected_files {
+            self.record_session_change(f, &cp_id);
+        }
+        debug!("写操作前已调度后台检查点: {}（{} 个文件）", cp_id, affected_files.len());
     }
 }
 

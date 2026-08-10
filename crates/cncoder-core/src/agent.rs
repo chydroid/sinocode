@@ -9478,9 +9478,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             let checkpoint_id = manager.create_checkpoint_background(
                                 crate::checkpoint::CheckpointTrigger::AutoBeforeWrite,
                                 description,
-                                affected_files,
+                                affected_files.clone(),
                                 conversation_json,
                             );
+                            // 记录受影响文件到会话变更跟踪（任务完成总结展示文件列表/一键还原）
+                            for f in &affected_files {
+                                callback.record_session_change(f, &checkpoint_id);
+                            }
                             debug!("写操作前自动检查点已创建: {} -> {}", tool_name, checkpoint_id);
                         }
                     }

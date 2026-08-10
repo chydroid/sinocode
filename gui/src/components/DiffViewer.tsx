@@ -701,7 +701,7 @@ const CompareFilesMode: React.FC = () => {
 // Diff Patch 渲染子组件
 // =============================================================================
 
-const DiffPatchView = React.memo(function DiffPatchView({ patch }: { patch: string }) {
+export const DiffPatchView = React.memo(function DiffPatchView({ patch }: { patch: string }) {
   if (!patch) {
     return <div className="p-4 text-xs text-gray-500">（无 diff 内容）</div>;
   }

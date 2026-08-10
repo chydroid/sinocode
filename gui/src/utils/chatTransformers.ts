@@ -28,7 +28,8 @@ export type ChatDisplayItem =
     }
   | { type: "system"; content: string }
   | { type: "error"; content: string }
-  | { type: "warning"; content: string };
+  | { type: "warning"; content: string }
+  | { type: "task_summary" };
 
 /// 为 ChatDisplayItem 生成稳定 ID（用于 React key 和 Virtuoso）
 export function getItemId(item: ChatDisplayItem, index: number): string {
@@ -169,6 +170,13 @@ export function rebuildDisplayItemsFromEvents(
         break;
       case "inference_start":
         // 推理开始事件：仅用于状态指示，不产生显示项
+        break;
+      case "done":
+        // 任务完成：插入任务总结卡片（去重）
+        flushAssistant();
+        if (items[items.length - 1]?.type !== "task_summary") {
+          items.push({ type: "task_summary" });
+        }
         break;
       default:
         break;
@@ -333,6 +341,10 @@ export function appendEvents(
         break;
       case "done":
         flushStreaming();
+        // 任务完成时插入任务总结卡片（去重：避免重复 done 事件产生多个卡片）
+        if (newItems[newItems.length - 1]?.type !== "task_summary") {
+          newItems.push({ type: "task_summary" });
+        }
         break;
       case "system":
       case "command_output":

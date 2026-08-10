@@ -4,6 +4,35 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.36] - 2026-08-10
+
+### 新增：会话实时保存 + 输出格式化全面提升
+
+> 针对两个核心问题：① 会话历史仅在消息发送/推理结束时保存，长任务运行途中断电或进程被杀会丢失进度；② 对话输出格式化与主流 Coder 项目差距较大，缺少任务步骤序号、任务完成总结与文件修改管理。
+
+### 变更内容
+
+1. **会话实时增量保存**：Agent 运行期间每 2 秒将当前消息与事件流快照保存到会话存储（`persist_session_snapshot`），用户中断（`stop_inference`）时也主动保存一次，避免意外断电/进程被杀导致历史丢失。周期保存失败仅告警不阻断推理。
+2. **带序号的多步骤渲染**：重写 Markdown 渲染的 `ol`/`ul`/`li` 组件。有序列表显示为带编号徽标的步骤（CSS 计数器自动编号，支持嵌套逐级重新编号）；无序列表显示为圆点项目符。任务计划/执行步骤可读性大幅提升。
+3. **任务完成总结卡片**：Agent 发送 `done` 事件时在对话中自动插入「任务完成总结」卡片，展示本次会话修改/新增/删除的文件列表（含变更类型标签），支持：
+   - 展开单个文件查看 diff（复用 DiffViewer 高亮渲染）。
+   - 一键「全部接受」修改（清空变更跟踪，磁盘内容保留）。
+   - 一键「全部还原」修改（恢复基线检查点状态）。
+   - 单独「还原」某个文件的修改。
+4. **会话文件变更跟踪**：文件写操作前创建基线检查点时同步记录受影响文件（`record_session_change`），供总结卡片与逐文件 diff/还原使用；`get_session_changes`/`diff_session_file`/`revert_session_file`/`revert_all_session_changes`/`accept_all_session_changes` 后端命令完成数据支撑。
+5. **i18n 插值支持**：`t()` 翻译函数新增可选参数，支持 `{key}` 占位符替换（如统计数字），同步补充中英文案。
+
+#### 修改文件
+
+- `gui/src-tauri/src/lib.rs`：新增 `persist_session_snapshot` 周期保存；`stop_inference` 保存；新增会话文件变更相关命令并注册
+- `crates/cncoder-core/src/agent.rs`：文件写操作前检查点创建时记录受影响文件到会话变更跟踪
+- `crates/cncoder-core/src/checkpoint.rs`：`diff_checkpoint_file_with_current`/`revert_checkpoint_file`/`SessionFileChange`/`record_session_change` 等
+- `gui/src/components/ChatPanel.tsx`：`TaskSummaryCard` 组件、`task_summary` 渲染、Markdown 多步骤/圆点渲染
+- `gui/src/utils/chatTransformers.ts`：`task_summary` 显示项类型与 `done` 事件生成
+- `gui/src/components/DiffViewer.tsx`：导出 `DiffPatchView` 复用
+- `gui/src/i18n/index.tsx`：`t()` 支持插值参数
+- `gui/src/i18n/locales/zh-CN.ts`、`en.ts`：新增 `chat.summary.*` 文案
+
 ## [1.0.35] - 2026-08-10
 
 ### 修复：右侧圆点导航高亮逻辑
