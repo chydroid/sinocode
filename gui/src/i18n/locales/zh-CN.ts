@@ -21,6 +21,14 @@ const zhCN = {
   "chat.replay.in_progress": "回放进行中，请先停止回放",
   "chat.replay.speed": "回放速度",
 
+  // 对话历史（第二行下拉）
+  "chat.history": "对话历史",
+  "chat.history.empty": "暂无历史对话",
+  "chat.history.messages": "条消息",
+  "chat.history.load_failed": "加载对话历史失败",
+  "chat.loading": "加载中...",
+  "chat.nav.dots": "对话导航（点击跳转到对应轮次）",
+
   // Accept/Reject
   "chat.accept": "接受",
   "chat.reject": "拒绝并回滚",

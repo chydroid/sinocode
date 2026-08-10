@@ -27,10 +27,11 @@ import {
   FiFile,
   FiMic,
   FiZap,
+  FiClock,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
-import type { SessionDetail, SymbolInfo, RefCandidate } from "../types";
+import type { SessionDetail, SessionMetadata, SymbolInfo, RefCandidate } from "../types";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { accessibleClick } from "../utils/a11y";
@@ -528,6 +529,25 @@ function formatMessageTime(ts?: string): string | null {
   return `${hh}:${mm}`;
 }
 
+/// 格式化会话更新时间为人性化相对时间（用于历史下拉列表）
+function formatHistoryTime(ts?: string): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return "";
+  const diffMs = Date.now() - d.getTime();
+  const diffMin = Math.floor(diffMs / 60000);
+  if (diffMin < 1) return "刚刚";
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay < 30) return `${diffDay} 天前`;
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 const MessageItem = memo(
   ({ item, index, isStreaming, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none" }: MessageItemProps) => {
     const { t } = useI18n();
@@ -872,6 +892,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const sessionEventsRef = useRef<Map<string, AgentStreamEvent[]>>(new Map());
   // 回放定时器引用
   const replayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 对话历史下拉（第二行）：加载的会话历史列表与打开状态
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historySessions, setHistorySessions] = useState<SessionMetadata[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const historyRef = useRef<HTMLDivElement>(null);
   const [pastedImages, setPastedImages] = useState<PastedImage[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const runningSessionIdRef = useRef<string | null>(null);
@@ -1191,6 +1216,23 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       ? renderItems.length - 1
       : -1;
 
+  // 右侧圆点导航：为每一轮用户消息记录其在 renderItems 中的索引、内容与前 15 字预览。
+  // 悬停显示预览，点击可精准跳转到对应的聊天位置。
+  const userMessagePositions = useMemo(() => {
+    const positions: { index: number; content: string; preview: string }[] = [];
+    renderItems.forEach((item, idx) => {
+      if (item.type === "user") {
+        const content = item.content;
+        positions.push({
+          index: idx,
+          content,
+          preview: content.replace(/\s+/g, " ").trim().slice(0, 15),
+        });
+      }
+    });
+    return positions;
+  }, [renderItems]);
+
   // 挂载时加载可用模型列表与默认模型
   useEffect(() => {
     const loadModels = async () => {
@@ -1255,20 +1297,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   }, []);
 
   // 将从历史恢复的会话加载到当前 ChatPanel
-  useEffect(() => {
-    if (!loadedSession) return;
-
-    const sessionId = loadedSession.id;
-    latestLoadSessionIdRef.current = sessionId;
-
-    // 如果当前已经是该会话且已存在于本地状态，避免重复清空事件和重置状态。
-    // 这能防止文件树刷新、面板重渲染等无关操作意外清除当前聊天记录。
-    if (activeSessionId === sessionId) {
-      onSessionLoaded?.();
-      return;
-    }
-
-    const loadSession = async (session: SessionDetail) => {
+  // 抽出为可复用回调：既响应 loadedSession（启动/外部导航），也供对话历史下拉使用
+  const applyLoadedSession = useCallback(
+    async (session: SessionDetail) => {
       const events = (session.events || []) as AgentStreamEvent[];
       // 保存原始事件流用于后续回放
       if (events.length > 0) {
@@ -1328,10 +1359,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       // 避免旧请求的 resume_session 覆盖新会话的后端状态。
       try {
         await invoke("resume_session", { sessionId: session.id });
-        if (latestLoadSessionIdRef.current !== sessionId) return;
+        if (latestLoadSessionIdRef.current !== session.id) return;
         if (!isMountedRef.current) return;
       } catch (e) {
-        if (latestLoadSessionIdRef.current !== sessionId) return;
+        if (latestLoadSessionIdRef.current !== session.id) return;
         if (!isMountedRef.current) return;
         console.error("恢复会话失败:", e);
         toast("error", `${t("chat.session.resume_failed")}: ${e}`);
@@ -1340,10 +1371,69 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       // 必须在异步操作完成后才通知 Layout 清空 loadedSession，
       // 否则会导致 loadedSession 在会话真正加载前被清空，会话历史不显示。
       onSessionLoaded?.();
-    };
+    },
+    [agent, t, onSessionLoaded]
+  );
 
-    loadSession(loadedSession);
-  }, [loadedSession, onSessionLoaded, activeSessionId]);
+  useEffect(() => {
+    if (!loadedSession) return;
+
+    const sessionId = loadedSession.id;
+    latestLoadSessionIdRef.current = sessionId;
+
+    // 如果当前已经是该会话且已存在于本地状态，避免重复清空事件和重置状态。
+    // 这能防止文件树刷新、面板重渲染等无关操作意外清除当前聊天记录。
+    if (activeSessionId === sessionId) {
+      onSessionLoaded?.();
+      return;
+    }
+
+    applyLoadedSession(loadedSession);
+  }, [loadedSession, onSessionLoaded, activeSessionId, applyLoadedSession]);
+
+  // 加载对话历史列表（用于第二行右侧的历史下拉）
+  const loadHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    try {
+      const list = await invoke<SessionMetadata[]>("list_sessions");
+      if (!isMountedRef.current) return;
+      setHistorySessions(list);
+    } catch (e) {
+      console.error("加载对话历史失败:", e);
+      if (isMountedRef.current) toast("error", `${t("chat.history.load_failed")}: ${e}`);
+    } finally {
+      if (isMountedRef.current) setHistoryLoading(false);
+    }
+  }, [t]);
+
+  // 从历史下拉中选择会话：拉取详情并加载到当前聊天窗口
+  const handleLoadFromHistory = useCallback(
+    async (meta: SessionMetadata) => {
+      setHistoryOpen(false);
+      try {
+        const detail = await invoke<SessionDetail>("get_session", { id: meta.id });
+        if (!isMountedRef.current) return;
+        latestLoadSessionIdRef.current = meta.id;
+        await applyLoadedSession(detail);
+      } catch (e) {
+        console.error("加载会话详情失败:", e);
+        if (isMountedRef.current) toast("error", `${t("chat.session.resume_failed")}: ${e}`);
+      }
+    },
+    [applyLoadedSession, t]
+  );
+
+  // 点击历史下拉外部时关闭下拉
+  useEffect(() => {
+    if (!historyOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (historyRef.current && !historyRef.current.contains(e.target as Node)) {
+        setHistoryOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [historyOpen]);
 
   // R4.3g: 切换会话时保存旧会话输入草稿，恢复新会话草稿
   // R16-DEEP-032: 持久化到 localStorage，组件卸载（切换到仪表盘等）也不丢失
@@ -2222,7 +2312,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         </div>
       )}
 
-      {/* 会话标签栏 */}
+      {/* 第一行：会话标签栏（会话标签 + 新建 + 回放） */}
       <div className="flex items-center border-b border-border overflow-x-auto">
         {sessions.map((session) => (
           <div
@@ -2280,8 +2370,60 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           )}
       </div>
 
+      {/* 第二行：当前对话名 + 右侧历史下拉箭头 */}
+      <div className="flex items-center justify-between gap-2 pl-4 pr-2 py-1.5 border-b border-border bg-surface-active/30">
+        <div className="flex items-center gap-2 min-w-0">
+          <FiMessageSquare className="w-3.5 h-3.5 text-text-tertiary flex-shrink-0" />
+          <span className="text-xs font-medium text-text truncate">{activeSession.title}</span>
+        </div>
+        <div className="relative flex-shrink-0" ref={historyRef}>
+          <button
+            type="button"
+            onClick={() => {
+              if (!historyOpen) loadHistory();
+              setHistoryOpen((v) => !v);
+            }}
+            className="flex items-center gap-0.5 px-1.5 py-1 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            aria-label={t("chat.history")}
+            aria-expanded={historyOpen}
+            title={t("chat.history")}
+          >
+            <FiClock className="w-3.5 h-3.5" />
+            <FiChevronDown className={`w-3 h-3 transition-transform ${historyOpen ? "rotate-180" : ""}`} />
+          </button>
+          {historyOpen && (
+            <div className="absolute right-0 top-full mt-1 z-50 w-72 max-h-80 overflow-y-auto rounded-lg border border-border bg-surface shadow-lg">
+              <div className="px-3 py-1.5 text-xs font-medium text-text-secondary border-b border-border">
+                {t("chat.history")}
+              </div>
+              {historyLoading ? (
+                <div className="px-3 py-3 text-xs text-text-tertiary text-center">{t("chat.loading")}</div>
+              ) : historySessions.length === 0 ? (
+                <div className="px-3 py-3 text-xs text-text-tertiary text-center">{t("chat.history.empty")}</div>
+              ) : (
+                historySessions.map((meta) => (
+                  <button
+                    key={meta.id}
+                    type="button"
+                    onClick={() => handleLoadFromHistory(meta)}
+                    className={`flex flex-col gap-0.5 w-full px-3 py-2 text-left hover:bg-surface-hover transition-colors ${
+                      meta.id === activeSessionId ? "bg-surface-active" : ""
+                    }`}
+                  >
+                    <span className="text-xs text-text truncate">{meta.title || t("chat.new_session")}</span>
+                    <span className="text-[10px] text-text-tertiary">
+                      {meta.messageCount} {t("chat.history.messages")} · {formatHistoryTime(meta.updatedAt)}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* 消息列表（Virtuoso 虚拟化，支持长对话性能） */}
-      <div className="flex-1">
+      <div className="relative flex-1">
         {activeSession.displayItems.length === 0 &&
         !activeSession.streamingAssistant?.content &&
         !activeSession.streamingAssistant?.reasoning ? (
@@ -2345,9 +2487,33 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             }}
           />
         )}
+        {/* 右侧纵向圆点导航：每一点对应一轮用户消息，悬停显示前 15 字预览，点击精准跳转 */}
+        {userMessagePositions.length > 0 && (
+          <div
+            className="absolute right-1 top-1/2 -translate-y-1/2 z-10 flex flex-col items-center gap-1.5"
+            aria-label={t("chat.nav.dots")}
+          >
+            {userMessagePositions.map((pos, i) => (
+              <button
+                key={i}
+                type="button"
+                onClick={() =>
+                  virtuosoRef.current?.scrollToIndex({ index: pos.index, align: "center" })
+                }
+                className="group relative w-4 h-4 flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded"
+                aria-label={pos.preview}
+                title={pos.preview}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-text-tertiary/40 group-hover:bg-accent group-hover:scale-125 transition-all" />
+                {/* 悬停提示：前 15 字 */}
+                <span className="pointer-events-none absolute right-full mr-2 whitespace-nowrap rounded bg-surface border border-border px-2 py-1 text-xs text-text shadow opacity-0 group-hover:opacity-100 transition-opacity max-w-[240px] truncate">
+                  {pos.preview}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
-
-      {/* 输入区域 */}
       <div className="border-t border-border p-2">
         {/* 粘贴图像预览 */}
         {pastedImages.length > 0 && (

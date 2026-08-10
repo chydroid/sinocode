@@ -4,6 +4,26 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.33] - 2026-08-10
+
+### 新增：聊天头部两行布局 + 对话历史下拉 + 右侧轮次导航
+
+> 聊天框顶部原先将「会话标签栏 + 当前对话名 + 新建 + 回放」挤在一行，内容过多显示不下；同时长对话缺少快速定位工具。
+
+#### 变更内容
+
+1. **头部改为两行**：
+   - 第一行仍是会话标签栏（会话标签 + 关闭 + 新建 `+` + 回放）。
+   - 第二行显示当前对话名，右侧新增历史下拉箭头按钮。
+2. **对话历史下拉**：点击第二行右侧的历史/箭头按钮，弹出下拉列表展示全部会话历史（标题、消息数、相对时间），点击某一项即可 `get_session` + 加载该会话到当前聊天窗口（复用 `applyLoadedSession` 回调，含 `resume_session` 后端恢复）。
+3. **右侧纵向圆点导航**：消息列表右侧生成纵向小圆点，每一个圆点对应一轮用户消息；鼠标悬停显示该轮用户输入的前 15 字预览，点击可精准滚动跳转到对应聊天位置（Virtuoso `scrollToIndex`，居中对齐）。
+4. **i18n**：新增 `chat.history`、`chat.history.empty`、`chat.history.messages`、`chat.history.load_failed`、`chat.loading`、`chat.nav.dots` 中英文翻译键。
+
+#### 修改文件
+
+- `gui/src/components/ChatPanel.tsx`：头部拆两行；新增历史下拉（`loadHistory` / `handleLoadFromHistory` / 外部点击关闭）；新增 `userMessagePositions` 与右侧圆点导航；抽出 `applyLoadedSession` 为可复用回调
+- `gui/src/i18n/locales/zh-CN.ts`、`gui/src/i18n/locales/en.ts`：新增翻译键
+
 ## [1.0.32] - 2026-08-10
 
 ### 修复：模型思考超过上下文限制时静默停下，无任何提示

@@ -23,6 +23,14 @@ const en: TranslationDict = {
   "chat.replay.in_progress": "Replay in progress, please stop first",
   "chat.replay.speed": "Replay speed",
 
+  // Conversation history (second row dropdown)
+  "chat.history": "Conversation History",
+  "chat.history.empty": "No history yet",
+  "chat.history.messages": "msgs",
+  "chat.history.load_failed": "Failed to load history",
+  "chat.loading": "Loading...",
+  "chat.nav.dots": "Conversation navigation (click to jump)",
+
   // Accept/Reject
   "chat.accept": "Accept",
   "chat.reject": "Reject & Rollback",
