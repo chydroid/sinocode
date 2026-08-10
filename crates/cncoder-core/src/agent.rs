@@ -662,6 +662,12 @@ pub enum AgentStreamEvent {
         prompt_tokens: Option<u32>,
         /// 输出 Token 数（可能为空，取决于模型是否返回）
         completion_tokens: Option<u32>,
+        /// 命中缓存的输入 Token 数（prompt cache），用于统计节省费用
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_tokens: Option<u32>,
+        /// 写入缓存的输入 Token 数（prompt cache creation）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_creation_tokens: Option<u32>,
         /// 估算费用（美元）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
@@ -7824,6 +7830,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     has_tool_calls: true,
                     prompt_tokens,
                     completion_tokens,
+                    cache_read_tokens,
+                    cache_creation_tokens,
                     cost_usd,
                     context_usage_ratio,
                     model_name: Some(model_name),
@@ -8160,6 +8168,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     has_tool_calls: false,
                     prompt_tokens,
                     completion_tokens,
+                    cache_read_tokens,
+                    cache_creation_tokens,
                     cost_usd,
                     context_usage_ratio,
                     model_name: Some(model_name),

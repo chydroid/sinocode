@@ -373,6 +373,42 @@ export default function Dashboard() {
             </div>
           </div>
 
+          {/* 缓存命中统计（prompt cache） */}
+          {(token_usage.cache_read_tokens ?? 0) > 0 && (
+            <div className="mt-4 rounded-md bg-surface-active p-3">
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-xs text-text">缓存命中</span>
+                <span className="text-xs font-semibold text-success">
+                  {formatTokens(token_usage.cache_read_tokens ?? 0)} tokens (
+                  {totalTokens > 0
+                    ? Math.min(
+                        100,
+                        Math.round(
+                          ((token_usage.cache_read_tokens ?? 0) /
+                            totalTokens) *
+                            100
+                        )
+                      )
+                    : 0}
+                  %)
+                </span>
+              </div>
+              <ProgressBar
+                percent={
+                  totalTokens > 0
+                    ? Math.min(
+                        100,
+                        ((token_usage.cache_read_tokens ?? 0) / totalTokens) *
+                          100
+                      )
+                    : 0
+                }
+                color="bg-success"
+                label="命中缓存的输入 Token 占比"
+              />
+            </div>
+          )}
+
           {/* 按模型分类 */}
           {modelEntries.length > 0 && (
             <div className="mt-4">

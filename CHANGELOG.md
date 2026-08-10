@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.40] - 2026-08-10
+
+### 新增：仪表盘缓存命中统计（prompt cache 可视化）
+
+> 在「Token 使用统计」面板新增缓存命中展示，直观呈现输入缓存命中率与节省情况，呼应 v1.0.39 的缓存优化目标。
+
+### 变更内容
+
+1. **缓存命中数据透传**：`AgentStreamEvent::InferenceComplete` 新增 `cache_read_tokens` 与 `cache_creation_tokens` 字段（默认缺省，兼容旧会话历史），随会话事件持久化。
+2. **仪表盘聚合展示**：`get_dashboard_stats` 从会话历史聚合缓存命中/写入 Token 数，`TokenUsageStats` 新增 `cache_read_tokens` / `cache_creation_tokens` 字段；前端仪表盘在输入/输出分配下方新增「缓存命中」卡片，展示命中 Token 数与占总 Token 比例进度条。
+
+#### 修改文件
+
+- `crates/cncoder-core/src/agent.rs`：`InferenceComplete` 事件新增缓存字段并在两处发送点透传
+- `gui/src-tauri/src/lib.rs`：`TokenUsageStats` 新增缓存字段并聚合统计
+- `gui/src/types/index.ts`：`TokenUsageStats` 类型补充缓存字段
+- `gui/src/components/Dashboard.tsx`：新增「缓存命中」展示卡片
+
 ## [1.0.39] - 2026-08-10
 
 ### 新增：Token 用量与费用优化 + 状态栏 Ctx 悬停用量显示

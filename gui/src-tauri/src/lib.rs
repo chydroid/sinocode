@@ -365,6 +365,12 @@ struct TokenUsageStats {
     by_model: HashMap<String, u64>,
     input_tokens: u64,
     output_tokens: u64,
+    /// 命中缓存的输入 Token 数（prompt cache hit），可用于估算节省的费用
+    #[serde(default)]
+    cache_read_tokens: u64,
+    /// 写入缓存的输入 Token 数（prompt cache creation）
+    #[serde(default)]
+    cache_creation_tokens: u64,
 }
 
 /// 任务信息
@@ -7103,6 +7109,8 @@ async fn get_dashboard_stats(
 
     let mut total_input: u64 = 0;
     let mut total_output: u64 = 0;
+    let mut total_cache_read: u64 = 0;
+    let mut total_cache_creation: u64 = 0;
     let mut today_input: u64 = 0;
     let mut today_output: u64 = 0;
     let mut week_input: u64 = 0;
@@ -7122,6 +7130,8 @@ async fn get_dashboard_stats(
                         if let AgentStreamEvent::InferenceComplete {
                             prompt_tokens,
                             completion_tokens,
+                            cache_read_tokens,
+                            cache_creation_tokens,
                             model_name,
                             ..
                         } = event
@@ -7130,6 +7140,8 @@ async fn get_dashboard_stats(
                             let c = (*completion_tokens).unwrap_or(0) as u64;
                             input += p;
                             output += c;
+                            total_cache_read += (*cache_read_tokens).unwrap_or(0) as u64;
+                            total_cache_creation += (*cache_creation_tokens).unwrap_or(0) as u64;
                             if let Some(model) = model_name {
                                 *by_model.entry(model.clone()).or_insert(0) += p + c;
                             }
@@ -7216,6 +7228,8 @@ async fn get_dashboard_stats(
             by_model,
             input_tokens: total_input,
             output_tokens: total_output,
+            cache_read_tokens: total_cache_read,
+            cache_creation_tokens: total_cache_creation,
         },
         tasks,
         cost: CostEstimate {
