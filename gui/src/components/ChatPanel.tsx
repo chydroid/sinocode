@@ -923,6 +923,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 提示词优化状态
   const [isOptimizing, setIsOptimizing] = useState(false);
 
+  // 右侧圆点导航当前高亮项：点击某圆点后高亮该项；随滚动实时更新；
+  // 无点击或新增消息时默认高亮代表最新一轮（最后一个用户消息）的圆点。
+  const [activeDot, setActiveDot] = useState(-1);
+
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0] || {
     id: "empty",
     title: t("chat.empty_session"),
@@ -1232,6 +1236,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     });
     return positions;
   }, [renderItems]);
+
+  // 用户消息轮次变化（新增/加载会话）时，默认高亮最新一轮（最后一个用户消息）的圆点。
+  useEffect(() => {
+    setActiveDot(Math.max(userMessagePositions.length - 1, -1));
+  }, [userMessagePositions]);
 
   // 挂载时加载可用模型列表与默认模型
   useEffect(() => {
@@ -2448,6 +2457,15 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             ref={virtuosoRef}
             className="h-full"
             followOutput={(isAtBottom) => isAtBottom ? "smooth" : false}
+            rangeChanged={({ startIndex }) => {
+              // 随滚动实时更新高亮圆点：高亮当前视口顶部最近的一轮用户消息（其 index 最接近且不超过 startIndex）。
+              // 滚到底部时该值即最新一轮，与"无点击默认高亮最新一轮"一致。
+              let nearest = 0;
+              userMessagePositions.forEach((p, idx) => {
+                if (p.index <= startIndex) nearest = idx;
+              });
+              setActiveDot(userMessagePositions.length > 0 ? nearest : -1);
+            }}
             data={renderItems}
             computeItemKey={(index, item) => getItemId(item as ChatDisplayItem, index)}
             itemContent={(index, item) => {
@@ -2506,17 +2524,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               <button
                 key={i}
                 type="button"
-                onClick={() =>
-                  virtuosoRef.current?.scrollToIndex({ index: pos.index, align: "center" })
-                }
+                onClick={() => {
+                  setActiveDot(i);
+                  virtuosoRef.current?.scrollToIndex({ index: pos.index, align: "center" });
+                }}
                 className="group relative w-4 h-4 flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded"
                 aria-label={pos.preview}
                 title={pos.preview}
               >
-                {/* 圆点：全不透明度 + 描边，保证在三种主题下都清晰可见；悬停放大并高亮 */}
+                {/* 圆点：全不透明度 + 描边，保证在三种主题下都清晰可见；悬停放大并高亮。
+                    高亮项 = 当前 activeDot（点击或滚动到对应轮次），无点击时默认高亮最新一轮。 */}
                 <span
                   className={`w-2 h-2 rounded-full border transition-all ${
-                    i === 0
+                    i === activeDot
                       ? "bg-accent border-accent"
                       : "bg-surface border-text-secondary/80"
                   } group-hover:bg-accent group-hover:border-accent group-hover:scale-150`}
