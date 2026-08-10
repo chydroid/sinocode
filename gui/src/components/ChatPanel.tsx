@@ -1612,15 +1612,26 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               : { ...s, streamingAssistant: null, isLoading: false }
           );
         }
+        // 仅当本地只有一个空的初始会话（启动时默认的空白 D1）时，
+        // 用加载到的会话替换它，而不是新增标签——
+        // 保证启动时与上次关闭一致，避免"空白 D1 + 历史变 D2"的错误。
+        const onlyEmptyDefault =
+          prev.length === 1 &&
+          prev[0].id === "default" &&
+          prev[0].displayItems.length === 0;
+        const loadedTab: ChatSession = {
+          id: session.id,
+          title: session.title || t("chat.restored_session"),
+          displayItems,
+          streamingAssistant: null,
+          isLoading: false,
+        };
+        if (onlyEmptyDefault) {
+          return [loadedTab];
+        }
         return [
           ...prev.map((s) => ({ ...s, streamingAssistant: null, isLoading: false })),
-          {
-            id: session.id,
-            title: session.title || t("chat.restored_session"),
-            displayItems,
-            streamingAssistant: null,
-            isLoading: false,
-          },
+          loadedTab,
         ];
       });
       setActiveSessionId(session.id);

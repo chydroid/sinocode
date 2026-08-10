@@ -21,7 +21,6 @@ const IGNORED_DIRS: &[&str] = &[
     ".vscode",
     ".idea",
     "dist",
-    "build",
     ".next",
     ".nuxt",
     "vendor",

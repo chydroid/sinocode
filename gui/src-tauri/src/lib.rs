@@ -3440,7 +3440,7 @@ async fn list_directory(
     let validated = validate_path_within_root(&path, &project_root, true).await?;
     let mut entries = Vec::new();
     let ignore_dirs = [
-        ".git", "node_modules", "target", "__pycache__", ".vs", "dist", "build",
+        ".git", "node_modules", "target", "__pycache__", ".vs", "dist",
     ];
 
     let mut read_dir = tokio::fs::read_dir(&validated)
@@ -3527,7 +3527,7 @@ fn walk_project_files(
         return;
     };
     let ignored = [
-        "target", "node_modules", ".git", "dist", "build", "__pycache__",
+        "target", "node_modules", ".git", "dist", "__pycache__",
         ".venv", "venv", "env", ".tox", ".cache", "coverage", ".next",
         ".nuxt", "out", "vendor", ".idea", ".vscode", ".cncoder",
     ];
@@ -3846,7 +3846,6 @@ async fn search_files(
                             || name == "target"
                             || name == "__pycache__"
                             || name == "dist"
-                            || name == "build"
                             || name == ".git"
                         {
                             continue;
@@ -3899,7 +3898,6 @@ async fn grep_content(
                             || name == "target"
                             || name == "__pycache__"
                             || name == "dist"
-                            || name == "build"
                             || name == ".git"
                         {
                             continue;
