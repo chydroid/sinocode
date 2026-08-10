@@ -4,6 +4,26 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.43] - 2026-08-11
+
+### 变更：仪表盘接入真实数据 + 输入命中（缓存）统计
+
+> 修复仪表盘中近似占位的数据：工具使用 Top 5 由会话事件真实工具调用统计支撑；最近活动并入真实工具调用记录；并修复国内模型（DeepSeek）缓存命中字段未捕获导致「输入命中」卡片不显示的问题。
+
+### 变更内容
+
+1. **真实工具使用统计**：后端 `get_dashboard_stats` 遍历会话事件中的 `ToolCallStarted`，聚合每种工具的真实调用次数，新增 `tool_usage` 字段返回；前端「工具使用 Top 5」不再依赖不存在的活动记录，改用真实统计。
+2. **最近活动接入真实数据**：活动记录由「纯会话对话」扩展为「会话对话 + 真实工具调用」，按时间倒序取前 20 条，工具调用活动带工具名。
+3. **DeepSeek 缓存命中解析**：`cncoder-models` 的 `Usage` 反序列化新增捕获 DeepSeek 的 `prompt_cache_hit_tokens` 字段并合并到 `cache_read_input_tokens`，使国内模型的输入命中（缓存）数据真实可用。
+4. **输入命中卡片始终显示**：仪表盘「输入命中（缓存）」卡片不再因命中数为 0 而隐藏，始终展示命中 Token 数及占比（无命中时显示 0）。
+
+#### 修改文件
+
+- `crates/cncoder-models/src/types.rs`：Usage 反序列化捕获 DeepSeek `prompt_cache_hit_tokens`
+- `gui/src-tauri/src/lib.rs`：`get_dashboard_stats` 新增 `tool_usage` 统计与真实工具调用活动
+- `gui/src/types/index.ts`：新增 `ToolUsageEntry` 与 `DashboardStats.tool_usage`
+- `gui/src/components/Dashboard.tsx`：工具使用 Top 5 用真实数据；输入命中卡片始终显示
+
 ## [1.0.42] - 2026-08-11
 
 ### 变更：窗口标题与标题栏显示优化

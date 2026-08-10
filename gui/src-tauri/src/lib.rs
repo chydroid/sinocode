@@ -354,6 +354,16 @@ struct DashboardStats {
     tasks: Vec<TaskInfo>,
     cost: CostEstimate,
     recent_activities: Vec<ActivityRecord>,
+    /// 工具使用统计（来自会话事件中的真实工具调用记录）
+    #[serde(default)]
+    tool_usage: Vec<ToolUsageEntry>,
+}
+
+/// 工具使用统计条目
+#[derive(Serialize, Clone)]
+struct ToolUsageEntry {
+    name: String,
+    count: u64,
 }
 
 /// Token 使用统计
@@ -7119,8 +7129,12 @@ async fn get_dashboard_stats(
     let mut month_output: u64 = 0;
     let mut by_model: HashMap<String, u64> = HashMap::new();
     let mut session_token_map: HashMap<String, (u64, u64)> = HashMap::new();
+    // 真实工具调用统计与活动记录（来自会话事件）
+    let mut tool_usage_map: HashMap<String, u64> = HashMap::new();
+    let mut tool_activities: Vec<(String, String, chrono::DateTime<chrono::Utc>)> = Vec::new();
 
     for meta in &sessions {
+        let updated_at = meta.updated_at;
         let session_tokens: (u64, u64) = match state.session_store.load(&meta.id).await {
             Ok(data) => {
                 let mut input: u64 = 0;
@@ -7145,6 +7159,9 @@ async fn get_dashboard_stats(
                             if let Some(model) = model_name {
                                 *by_model.entry(model.clone()).or_insert(0) += p + c;
                             }
+                        } else if let AgentStreamEvent::ToolCallStarted { tool_name, .. } = event {
+                            *tool_usage_map.entry(tool_name.clone()).or_insert(0) += 1;
+                            tool_activities.push((meta.id.clone(), tool_name.clone(), updated_at));
                         }
                     }
                 }
@@ -7200,15 +7217,14 @@ async fn get_dashboard_stats(
         })
         .collect();
 
-    // 从会话历史派生最近活动
-    let recent_activities: Vec<ActivityRecord> = sessions
+    // 从会话历史派生真实最近活动：会话对话 + 工具调用，按时间倒序取前 20 条
+    let mut recent_activities: Vec<ActivityRecord> = sessions
         .iter()
         .rev()
-        .take(20)
         .map(|s| {
             let (input, output) = session_token_map.get(&s.id).copied().unwrap_or((0, 0));
             ActivityRecord {
-                id: s.id.clone(),
+                id: format!("session-{}", s.id),
                 action: "对话".to_string(),
                 target: s
                     .title
@@ -7219,6 +7235,25 @@ async fn get_dashboard_stats(
             }
         })
         .collect();
+    // 追加真实的工具调用活动
+    recent_activities.extend(tool_activities.into_iter().map(|(sid, name, ts)| {
+        ActivityRecord {
+            id: format!("tool-{}-{}", sid, name),
+            action: "工具调用".to_string(),
+            target: name,
+            timestamp: ts.to_rfc3339(),
+            tokens_used: 0,
+        }
+    }));
+    recent_activities.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    recent_activities.truncate(20);
+
+    // 真实工具使用统计（按调用次数倒序）
+    let mut tool_usage: Vec<ToolUsageEntry> = tool_usage_map
+        .into_iter()
+        .map(|(name, count)| ToolUsageEntry { name, count })
+        .collect();
+    tool_usage.sort_by(|a, b| b.count.cmp(&a.count));
 
     Ok(DashboardStats {
         token_usage: TokenUsageStats {
@@ -7240,6 +7275,7 @@ async fn get_dashboard_stats(
             currency: "CNY".to_string(),
         },
         recent_activities,
+        tool_usage,
     })
 }
 

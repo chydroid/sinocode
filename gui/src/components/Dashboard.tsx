@@ -271,17 +271,8 @@ export default function Dashboard() {
       ? sessions.reduce((sum, s) => sum + s.messageCount, 0) / totalSessions
       : 0;
 
-  // 工具使用 Top 5（从 recent_activities 中提取工具调用记录）
-  const toolUsageMap = new Map<string, number>();
-  recent_activities.forEach((a) => {
-    if (a.action === "工具调用" && a.target) {
-      toolUsageMap.set(a.target, (toolUsageMap.get(a.target) || 0) + 1);
-    }
-  });
-  const topTools = Array.from(toolUsageMap.entries())
-    .map(([name, count]) => ({ name, count }))
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 5);
+  // 工具使用 Top 5（来自后端真实工具调用统计）
+  const topTools = (stats.tool_usage || []).slice(0, 5);
   const maxToolCount = topTools.length > 0 ? topTools[0].count : 1;
 
   // 效率指标
@@ -374,40 +365,37 @@ export default function Dashboard() {
           </div>
 
           {/* 缓存命中统计（prompt cache） */}
-          {(token_usage.cache_read_tokens ?? 0) > 0 && (
-            <div className="mt-4 rounded-md bg-surface-active p-3">
-              <div className="flex items-center justify-between mb-1">
-                <span className="text-xs text-text">缓存命中</span>
-                <span className="text-xs font-semibold text-success">
-                  {formatTokens(token_usage.cache_read_tokens ?? 0)} tokens (
-                  {totalTokens > 0
-                    ? Math.min(
-                        100,
-                        Math.round(
-                          ((token_usage.cache_read_tokens ?? 0) /
-                            totalTokens) *
-                            100
-                        )
-                      )
-                    : 0}
-                  %)
-                </span>
-              </div>
-              <ProgressBar
-                percent={
-                  totalTokens > 0
-                    ? Math.min(
-                        100,
+          <div className="mt-4 rounded-md bg-surface-active p-3">
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-xs text-text">输入命中（缓存）</span>
+              <span className="text-xs font-semibold text-success">
+                {formatTokens(token_usage.cache_read_tokens ?? 0)} tokens (
+                {totalTokens > 0
+                  ? Math.min(
+                      100,
+                      Math.round(
                         ((token_usage.cache_read_tokens ?? 0) / totalTokens) *
                           100
                       )
-                    : 0
-                }
-                color="bg-success"
-                label="命中缓存的输入 Token 占比"
-              />
+                    )
+                  : 0}
+                %)
+              </span>
             </div>
-          )}
+            <ProgressBar
+              percent={
+                totalTokens > 0
+                  ? Math.min(
+                      100,
+                      ((token_usage.cache_read_tokens ?? 0) / totalTokens) *
+                        100
+                    )
+                  : 0
+              }
+              color="bg-success"
+              label="命中缓存的输入 Token 占比"
+            />
+          </div>
 
           {/* 按模型分类 */}
           {modelEntries.length > 0 && (

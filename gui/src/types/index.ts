@@ -142,12 +142,20 @@ export interface ActivityRecord {
   tokens_used: number;
 }
 
+/// 工具使用统计条目
+export interface ToolUsageEntry {
+  name: string;
+  count: number;
+}
+
 /// 仪表盘统计数据
 export interface DashboardStats {
   token_usage: TokenUsageStats;
   tasks: TaskInfo[];
   cost: CostEstimate;
   recent_activities: ActivityRecord[];
+  /** 真实工具使用统计（来自会话事件中的工具调用记录） */
+  tool_usage?: ToolUsageEntry[];
 }
 
 // =============================================================================

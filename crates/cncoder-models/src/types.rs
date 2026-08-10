@@ -617,6 +617,9 @@ impl<'de> Deserialize<'de> for Usage {
             cache_creation_input_tokens: u32,
             // OpenAI 的嵌套字段：prompt_tokens_details.cached_tokens
             prompt_tokens_details: Option<PromptTokensDetails>,
+            // DeepSeek 的缓存字段：prompt_cache_hit_tokens（命中）/ prompt_cache_miss_tokens（未命中）
+            prompt_cache_hit_tokens: u32,
+            prompt_cache_miss_tokens: u32,
             // Anthropic 的别名（部分兼容 API 可能用这些字段名）
             input_tokens: Option<u32>,
             output_tokens: Option<u32>,
@@ -658,6 +661,8 @@ impl<'de> Deserialize<'de> for Usage {
         if let Some(details) = raw.prompt_tokens_details {
             usage.merge_openai_cached_tokens(details.cached_tokens);
         }
+        // 合并 DeepSeek 的 prompt_cache_hit_tokens（命中缓存的部分即为 cache read）
+        usage.merge_openai_cached_tokens(raw.prompt_cache_hit_tokens);
 
         Ok(usage)
     }
