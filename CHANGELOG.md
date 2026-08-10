@@ -4,6 +4,29 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.30] - 2026-08-10
+
+### 修复：移除闪退排查遗留的诊断探针，消除稳定性与兼容性隐患
+
+> 前序版本（v1.0.12~v1.0.24）为定位 WebView2 闪退问题，在 `run()` 启动流程中附加了大量运行期诊断代码。v1.0.25 已通过 WebView2 v4 精简方案根治闪退根因，这些诊断探针不再必要，且其中部分存在明确 bug 或稳定性风险，现予以清理。
+
+#### 清理内容
+
+1. **移除 VEH 异常处理器诊断块**：该块硬编码了 `C:\Users\CHY\...\abort_native.log` 用户特定路径（其他机器上无效），并在异常回调内做文件 I/O（在异常上下文中执行 `CreateFileW/WriteFile` 有稳定性风险），纯诊断用
+2. **移除 CRT 无效参数处理程序**：拦截后 `abort()` 不再触发，改变了系统默认崩溃行为，可能掩盖真实错误
+3. **移除 SIGABRT 信号捕获与 `_set_abort_behavior`**：抑制 abort 行为的纯诊断代码
+4. **移除 `windows` crate 依赖**：其 features（`Win32_System_Diagnostics_Debug` 等）均为此类崩溃诊断添加，现已无任何使用点
+
+#### 保留项（正常功能，不影响）
+- `SetErrorMode(SEM_NOGPFAULTERRORBOX)`：防止错误弹窗，合理
+- WebView2 v4 精简配置（真正的根因修复）
+- 日志系统 / panic hook / crash.log 写入：正常日志功能
+- `build.rs` 的 `catch_unwind` 重试逻辑：构建期竞态防护，非运行期诊断
+
+#### 修改文件
+- `gui/src-tauri/src/lib.rs`：删除 VEH 诊断、CRT 无效参数、SIGABRT 三个诊断块
+- `gui/src-tauri/Cargo.toml`：移除未使用的 `windows` 崩溃诊断依赖
+
 ## [1.0.29] - 2026-08-10
 
 ### 新增：HTML/Markdown 预览、Python 运行与打开目录自动授予沙箱权限

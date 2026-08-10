@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-gui"
-version = "1.0.29"
+version = "1.0.30"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -774,7 +774,6 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uuid",
- "windows 0.58.0",
 ]
 
 [[package]]
