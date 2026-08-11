@@ -1124,7 +1124,7 @@ impl ReplSession {
                     println!("\x1b[2m📊 会话统计: {} 入 / {} 出 tokens, ${:.4}, {} 次工具调用, {} 轮迭代\x1b[0m",
                         total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count);
                 }
-                AgentStreamEvent::InferenceStart { model_name, iteration } => {
+                AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
                     if let Some(m) = model_name {
                         println!("\x1b[2m🤖 推理开始: {} (第 {} 轮)\x1b[0m", m, iteration + 1);
                     } else {

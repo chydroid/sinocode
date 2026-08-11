@@ -357,6 +357,9 @@ struct DashboardStats {
     /// 工具使用统计（来自会话事件中的真实工具调用记录）
     #[serde(default)]
     tool_usage: Vec<ToolUsageEntry>,
+    /// 平均推理响应时间（毫秒），来自事件时间戳；无数据时为 None
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    avg_response_ms: Option<f64>,
 }
 
 /// 工具使用统计条目
@@ -2012,7 +2015,7 @@ async fn send_message(
                                                 "iteration_count": iteration_count,
                                             }),
                                         },
-                                        AgentStreamEvent::InferenceStart { model_name, iteration } => AgentEventData {
+                                        AgentStreamEvent::InferenceStart { model_name, iteration, .. } => AgentEventData {
                                             session_id: session_id.clone(),
                                             event_type: "inference_start".to_string(),
                                             data: serde_json::json!({
@@ -5437,7 +5440,7 @@ async fn get_session(
                     AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count } => {
                         serde_json::json!({ "type": "session_stats", "content": format!("📊 {}入/{}出 tokens, ${:.4}, {} 工具, {} 轮", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count) })
                     }
-                    AgentStreamEvent::InferenceStart { model_name, iteration } => {
+                    AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
                         serde_json::json!({ "type": "inference_start", "model_name": model_name, "iteration": iteration })
                     }
                     AgentStreamEvent::StreamKeepalive { .. } => {
@@ -7089,14 +7092,6 @@ fn decode_terminal_output(bytes: &[u8]) -> String {
 // Tauri Commands - 仪表盘
 // =============================================================================
 
-/// 估算调用成本（固定近似单价，CNY）
-///
-/// 输入 0.015 CNY / 1K tokens，输出 0.06 CNY / 1K tokens。
-/// 后续版本可从配置读取各模型实际单价。
-fn estimate_dashboard_cost(input_tokens: u64, output_tokens: u64) -> f64 {
-    (input_tokens as f64) * 0.000015 + (output_tokens as f64) * 0.00006
-}
-
 /// 获取仪表盘统计
 ///
 /// 返回前端 Dashboard 组件期望的数据结构，包括 Token 使用统计、任务进度、
@@ -7127,11 +7122,17 @@ async fn get_dashboard_stats(
     let mut week_output: u64 = 0;
     let mut month_input: u64 = 0;
     let mut month_output: u64 = 0;
+    let mut today_cost: f64 = 0.0;
+    let mut week_cost: f64 = 0.0;
+    let mut month_cost: f64 = 0.0;
     let mut by_model: HashMap<String, u64> = HashMap::new();
     let mut session_token_map: HashMap<String, (u64, u64)> = HashMap::new();
     // 真实工具调用统计与活动记录（来自会话事件）
     let mut tool_usage_map: HashMap<String, u64> = HashMap::new();
     let mut tool_activities: Vec<(String, String, chrono::DateTime<chrono::Utc>)> = Vec::new();
+    // 平均推理响应时间：累积所有推理时长（毫秒）与次数
+    let mut response_total_ms: f64 = 0.0;
+    let mut response_count: u64 = 0;
 
     for meta in &sessions {
         let updated_at = meta.updated_at;
@@ -7139,6 +7140,9 @@ async fn get_dashboard_stats(
             Ok(data) => {
                 let mut input: u64 = 0;
                 let mut output: u64 = 0;
+                let mut session_cost: f64 = 0.0;
+                // 记录最近一次推理开始时间，用于配对计算单次响应时长
+                let mut pending_start: Option<chrono::DateTime<chrono::Utc>> = None;
                 if let Some(events) = &data.events {
                     for event in events {
                         if let AgentStreamEvent::InferenceComplete {
@@ -7147,6 +7151,8 @@ async fn get_dashboard_stats(
                             cache_read_tokens,
                             cache_creation_tokens,
                             model_name,
+                            cost_usd,
+                            created_at,
                             ..
                         } = event
                         {
@@ -7156,14 +7162,39 @@ async fn get_dashboard_stats(
                             output += c;
                             total_cache_read += (*cache_read_tokens).unwrap_or(0) as u64;
                             total_cache_creation += (*cache_creation_tokens).unwrap_or(0) as u64;
+                            if let Some(cost) = cost_usd {
+                                session_cost += *cost;
+                            }
                             if let Some(model) = model_name {
                                 *by_model.entry(model.clone()).or_insert(0) += p + c;
                             }
+                            // 用推理完整事件自带的时间戳计算单次响应时长
+                            if let Some(ts) = created_at {
+                                if let Some(start) = pending_start.take() {
+                                    let dur_ms =
+                                        (*ts - start).num_milliseconds().max(0) as f64;
+                                    response_total_ms += dur_ms;
+                                    response_count += 1;
+                                }
+                            }
+                        } else if let AgentStreamEvent::InferenceStart { created_at, .. } = event {
+                            pending_start = *created_at;
                         } else if let AgentStreamEvent::ToolCallStarted { tool_name, .. } = event {
                             *tool_usage_map.entry(tool_name.clone()).or_insert(0) += 1;
                             tool_activities.push((meta.id.clone(), tool_name.clone(), updated_at));
                         }
                     }
+                }
+                // 按会话创建日期归入今日/本周/本月成本
+                let created_date = meta.created_at.date_naive();
+                if created_date >= today_start {
+                    today_cost += session_cost;
+                }
+                if created_date >= week_start {
+                    week_cost += session_cost;
+                }
+                if created_date >= month_start {
+                    month_cost += session_cost;
                 }
                 (input, output)
             }
@@ -7268,14 +7299,19 @@ async fn get_dashboard_stats(
         },
         tasks,
         cost: CostEstimate {
-            today: estimate_dashboard_cost(today_input, today_output),
-            week: estimate_dashboard_cost(week_input, week_output),
-            month: estimate_dashboard_cost(month_input, month_output),
+            today: today_cost,
+            week: week_cost,
+            month: month_cost,
             budget: None,
-            currency: "CNY".to_string(),
+            currency: "$".to_string(),
         },
         recent_activities,
         tool_usage,
+        avg_response_ms: if response_count > 0 {
+            Some(response_total_ms / response_count as f64)
+        } else {
+            None
+        },
     })
 }
 

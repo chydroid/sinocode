@@ -156,6 +156,8 @@ export interface DashboardStats {
   recent_activities: ActivityRecord[];
   /** 真实工具使用统计（来自会话事件中的工具调用记录） */
   tool_usage?: ToolUsageEntry[];
+  /** 平均推理响应时间（毫秒）；无数据时为 null */
+  avg_response_ms?: number | null;
 }
 
 // =============================================================================

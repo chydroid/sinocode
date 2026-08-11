@@ -4,6 +4,28 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.44] - 2026-08-11
+
+### 变更：仪表盘响应时间/成本估算修正 + 标题栏显示完整路径
+
+> 修复仪表盘「平均响应时间」错误地统计为会话总时长（曾出现 261.8 分钟）的问题，改为基于推理事件时间戳统计真实响应时长；成本估算由固定单价改为按模型官方定价（models.dev）逐次累加，并修正货币符号（美元用 `$`，人民币用 `¥`）；标题栏资源管理器上方由文件夹名改为完整路径。
+
+### 变更内容
+
+1. **平均响应时间修正**：`cncoder-core` 的 `InferenceStart`/`InferenceComplete` 事件新增 `created_at` 时间戳；后端 `get_dashboard_stats` 按会话配对推理开始/结束时间计算真实单次响应时长，新增 `avg_response_ms` 字段返回；前端不再用会话总时长（`updatedAt - createdAt`）近似，无数据时显示 `—`，小于 1 分钟以秒展示。
+2. **成本估算改用官方定价**：后端不再使用固定 0.015/0.06 近似单价，改为累加各 `InferenceComplete` 事件携带的 `cost_usd`（该值由 `cncoder-models` 按 models.dev 官方分模型单价 + 缓存价计算），按会话创建日期归入今日/本周/本月。
+3. **货币符号修正**：`CostEstimate.currency` 统一为 `$`（models.dev 为美元定价）；前端 `formatCost` 按货币映射符号（CNY/RMB → `¥`，其余 → `$`），消除「CNY $15.76」这类符号错位。
+4. **标题栏显示完整路径**：`TitleBar` 左侧由仅文件夹名改为显示完整 `projectRoot` 路径，超长自动截断，悬停 `title` 显示完整路径；右侧按钮区 `shrink-0` 防挤压。
+
+#### 修改文件
+
+- `crates/cncoder-core/src/agent.rs`：`InferenceStart`/`InferenceComplete` 新增 `created_at` 时间戳并在发射处填充
+- `crates/cncoder-cli/src/main.rs`：`InferenceStart` 模式匹配补 `..`
+- `gui/src-tauri/src/lib.rs`：`DashboardStats` 新增 `avg_response_ms`；`get_dashboard_stats` 按官方定价累加成本、统计真实响应时长；移除 `estimate_dashboard_cost` 固定费率函数；`InferenceStart` 模式匹配补 `..`
+- `gui/src/types/index.ts`：`DashboardStats` 新增 `avg_response_ms`
+- `gui/src/components/Dashboard.tsx`：平均响应时间用后端真实值并优化展示；`formatCost` 货币符号映射修正
+- `gui/src/components/TitleBar.tsx`：显示完整项目路径并截断防溢出
+
 ## [1.0.43] - 2026-08-11
 
 ### 变更：仪表盘接入真实数据 + 输入命中（缓存）统计

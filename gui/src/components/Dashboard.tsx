@@ -21,9 +21,10 @@ export function formatTokens(n: number): string {
   return n.toString();
 }
 
-// 格式化成本
+// 格式化成本（按后端返回的货币符号直接拼接，避免出现 "CNY $" 这类错误）
 export function formatCost(n: number, currency: string): string {
-  return `${currency} $${n.toFixed(2)}`;
+  const symbol = currency === "CNY" || currency === "RMB" ? "¥" : currency || "$";
+  return `${symbol}${n.toFixed(2)}`;
 }
 
 // 任务状态图标
@@ -281,16 +282,9 @@ export default function Dashboard() {
   const totalFinishedTasks = completedTasks + failedTasks;
   const toolSuccessRate =
     totalFinishedTasks > 0 ? (completedTasks / totalFinishedTasks) * 100 : 0;
-  // 平均响应时间：会话平均持续时间（毫秒转分钟）
-  const avgResponseMs =
-    totalSessions > 0
-      ? sessions.reduce((sum, s) => {
-          const created = new Date(s.createdAt).getTime();
-          const updated = new Date(s.updatedAt).getTime();
-          return sum + Math.max(0, updated - created);
-        }, 0) / totalSessions
-      : 0;
-  const avgResponseMin = avgResponseMs / 60000;
+  // 平均响应时间：优先使用后端基于事件时间戳统计的真实推理时长
+  const avgResponseMs = stats.avg_response_ms ?? null;
+  const avgResponseMin = avgResponseMs != null ? avgResponseMs / 60000 : 0;
 
   return (
     <div className="h-full overflow-auto p-6 bg-surface">
@@ -628,7 +622,11 @@ export default function Dashboard() {
             <div className="bg-surface-active rounded p-3 text-center">
               <p className="text-xs text-text-secondary mb-1">平均响应时间</p>
               <p className="text-lg font-semibold text-text">
-                {avgResponseMin > 0 ? `${avgResponseMin.toFixed(1)} 分钟` : "—"}
+                {avgResponseMin > 0
+                  ? avgResponseMin < 1
+                    ? `${(avgResponseMin * 60).toFixed(1)} 秒`
+                    : `${avgResponseMin.toFixed(1)} 分钟`
+                  : "—"}
               </p>
             </div>
             <div className="bg-surface-active rounded p-3 text-center">

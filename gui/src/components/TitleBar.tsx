@@ -66,10 +66,8 @@ export default function TitleBar({
   focusMode,
   projectRoot,
 }: TitleBarProps) {
-  // 当前打开的文件夹名（无项目时显示空白）
-  const projectName = projectRoot
-    ? projectRoot.split(/[\\/]/).filter(Boolean).pop() || ""
-    : "";
+  // 当前打开的文件夹完整路径（无项目时显示空白）
+  const projectPath = projectRoot || "";
 
   // 打开设置面板
   const handleOpenSettings = () => {
@@ -78,15 +76,20 @@ export default function TitleBar({
 
   return (
     <div className="flex items-center justify-between h-9 px-3 bg-surface-secondary border-b border-border select-none" data-tauri-drag-region>
-      {/* 左侧：菜单和项目名 */}
-      <div className="flex items-center gap-2" data-tauri-drag-region>
-        {/* 项目图标和名称 */}
-        <FiFolder className="w-4 h-4 text-accent" />
-        <span className="text-sm font-medium text-text">{projectName}</span>
+      {/* 左侧：菜单和项目路径 */}
+      <div className="flex items-center gap-2 min-w-0 flex-1" data-tauri-drag-region>
+        {/* 项目图标和完整路径 */}
+        <FiFolder className="w-4 h-4 text-accent shrink-0" />
+        <span
+          className="text-sm font-medium text-text truncate"
+          title={projectPath}
+        >
+          {projectPath}
+        </span>
       </div>
 
       {/* 右侧：工具栏按钮 */}
-      <div className="flex items-center gap-1">
+      <div className="flex items-center gap-1 shrink-0">
         <button
           onClick={onToggleDashboard}
           className={`p-1.5 rounded transition-colors ${

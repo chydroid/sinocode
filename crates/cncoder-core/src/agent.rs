@@ -647,6 +647,9 @@ pub enum AgentStreamEvent {
         model_name: Option<String>,
         /// 当前迭代轮次
         iteration: usize,
+        /// 推理开始时间（用于仪表盘统计真实响应时间）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at: Option<chrono::DateTime<chrono::Utc>>,
     },
 
     /// 扩展思考内容：模型在思考过程中产生的内容片段
@@ -677,6 +680,9 @@ pub enum AgentStreamEvent {
         /// 使用的模型名称
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_name: Option<String>,
+        /// 推理完成时间（用于仪表盘统计真实响应时间）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at: Option<chrono::DateTime<chrono::Utc>>,
     },
 
     /// 工具调用开始
@@ -6612,6 +6618,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .send(AgentStreamEvent::InferenceStart {
                 model_name: self.last_inference_model.clone(),
                 iteration: self.state.iteration,
+                created_at: Some(chrono::Utc::now()),
             })
             .await;
 
@@ -7846,6 +7853,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     cost_usd,
                     context_usage_ratio,
                     model_name: Some(model_name),
+                    created_at: Some(chrono::Utc::now()),
                 })
                 .await;
 
@@ -8184,6 +8192,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     cost_usd,
                     context_usage_ratio,
                     model_name: Some(model_name),
+                    created_at: Some(chrono::Utc::now()),
                 })
                 .await;
 
