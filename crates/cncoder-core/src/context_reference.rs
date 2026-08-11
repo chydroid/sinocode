@@ -11,18 +11,22 @@
 //! - `@docs:keyword`                - 引用文档段落
 //! - `@url:https://example.com`     - 引用 URL 内容（F1: 自动获取）
 //!
-//! # 展开
+//! # 展开格式
 //!
-//! 展开后的内容会追加到原始消息末尾，格式如下：
+//! 展开后的内容使用 XML 结构化标签（借鉴 pi-app 的 `<file>` 标签格式），
+//! 确保输出格式确定性、可解析，提升 LLM prefix cache 命中率：
 //!
 //! ```text
 //! 原始消息文本
 //!
-//! --- 引用上下文 ---
-//! [文件: src/main.rs]
+//! <context_references>
+//!   <file path="src/main.rs" label="main.rs">
 //! <文件内容>
-//! [符号: function_name]
+//!   </file>
+//!   <symbol name="function_name" kind="function">
 //! <符号定义>
+//!   </symbol>
+//! </context_references>
 //! ```
 
 use crate::token_counter::TokenCounter;
@@ -220,7 +224,7 @@ pub async fn expand_reference(
 
 /// 展开文本中的所有引用，返回展开后的文本和引用详情
 ///
-/// 展开后的内容会追加到原始消息末尾，以 `--- 引用上下文 ---` 分隔。
+/// 展开后的内容会追加到原始消息末尾，以 `<context_references>` 标签包裹。
 /// 原始消息中的 @ 引用文本保持不变。
 pub async fn expand_references_in_text(
     text: &str,
@@ -236,16 +240,16 @@ pub async fn expand_references_in_text(
 
     for reference in &refs {
         let expanded = expand_reference(reference, working_dir).await;
-        let label = reference_label(reference);
+        let (open_tag, close_tag) = reference_xml_tags(reference);
         if expanded.success {
-            context_blocks.push(format!("{}\n{}\n", label, expanded.content));
+            context_blocks.push(format!("{}\n{}\n{}", open_tag, expanded.content, close_tag));
             debug!(
                 "引用展开成功: {} ({} tokens)",
                 reference.raw, expanded.estimated_tokens
             );
         } else {
             let err = expanded.error.as_deref().unwrap_or("未知错误");
-            context_blocks.push(format!("{}\n[展开失败: {}]\n", label, err));
+            context_blocks.push(format!("{}\n[展开失败: {}]\n{}", open_tag, err, close_tag));
             debug!("引用展开失败: {} - {}", reference.raw, err);
         }
         expansions.push(expanded);
@@ -253,11 +257,14 @@ pub async fn expand_references_in_text(
 
     let mut result = String::new();
     result.push_str(text);
-    result.push_str("\n\n--- 引用上下文 ---\n\n");
+    // 使用 XML 结构化标签（借鉴 pi-app 的 `<file>` 标签格式），
+    // 提升 prefix cache 确定性命中率
+    result.push_str("\n\n<context_references>\n\n");
     for block in &context_blocks {
         result.push_str(block);
         result.push('\n');
     }
+    result.push_str("</context_references>");
 
     (result, expansions)
 }
@@ -699,14 +706,16 @@ fn collect_files(
     }
 }
 
-/// 生成引用的标签文本
-fn reference_label(reference: &ContextReference) -> String {
+/// 生成 XML 结构化标签对（借鉴 pi-app 的确定性结构化格式，提升 prefix cache 命中率）
+///
+/// 返回 `(open_tag, close_tag)`，例如 `("<file path=\"src/main.rs\">", "</file>")`。
+fn reference_xml_tags(reference: &ContextReference) -> (String, String) {
     match reference.ref_type {
-        ReferenceType::File => format!("[文件: {}]", reference.target),
-        ReferenceType::Folder => format!("[目录: {}]", reference.target),
-        ReferenceType::Symbol => format!("[符号: {}]", reference.target),
-        ReferenceType::Docs => format!("[文档: {}]", reference.target),
-        ReferenceType::Url => format!("[URL: {}]", reference.target),
+        ReferenceType::File => (format!("  <file path=\"{}\">", reference.target), "  </file>".to_string()),
+        ReferenceType::Folder => (format!("  <folder path=\"{}\">", reference.target), "  </folder>".to_string()),
+        ReferenceType::Symbol => (format!("  <symbol name=\"{}\">", reference.target), "  </symbol>".to_string()),
+        ReferenceType::Docs => (format!("  <docs query=\"{}\">", reference.target), "  </docs>".to_string()),
+        ReferenceType::Url => (format!("  <url href=\"{}\">", reference.target), "  </url>".to_string()),
     }
 }
 
@@ -1139,8 +1148,8 @@ mod tests {
 
         // 展开后的文本应包含原始消息和引用上下文
         assert!(expanded.contains("请查看这个文件"));
-        assert!(expanded.contains("--- 引用上下文 ---"));
-        assert!(expanded.contains("[文件:"));
+        assert!(expanded.contains("<context_references>"));
+        assert!(expanded.contains("<file path="));
         assert!(expanded.contains("fn hello()"));
     }
 

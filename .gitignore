@@ -52,3 +52,12 @@ tauri_final_build.txt
 
 # Release binaries
 release/
+
+# Crash dumps
+crashdumps/
+
+# Monitor scripts
+monitor_*.ps1
+
+# Dev tools
+tools/

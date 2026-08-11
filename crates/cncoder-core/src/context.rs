@@ -1345,29 +1345,29 @@ impl PromptBuilder {
             parts.push(DEFAULT_SYSTEM_PROMPT.to_string());
         }
 
-        // 沙箱配置
+        // 沙箱配置（XML 结构化标签 — 借鉴 pi-app 的确定性结构化格式，提升 prefix cache 命中率）
         if !self.sandbox_config.is_empty() {
-            parts.push(format!("--- 沙箱配置 ---\n{}", self.sandbox_config));
+            parts.push(format!("<sandbox_config>\n{}\n</sandbox_config>", self.sandbox_config));
         }
 
         // 开发者指令
         if !self.developer_instructions.is_empty() {
-            parts.push(format!("--- 开发者指令 ---\n{}", self.developer_instructions));
+            parts.push(format!("<developer_instructions>\n{}\n</developer_instructions>", self.developer_instructions));
         }
 
         // 项目指令
         if !self.project_instructions.is_empty() {
-            parts.push(format!("--- 项目指令 ---\n{}", self.project_instructions));
+            parts.push(format!("<project_instructions>\n{}\n</project_instructions>", self.project_instructions));
         }
 
         // 目录指令
         for (dir, instructions) in &self.directory_instructions {
-            parts.push(format!("--- 目录指令 ({}) ---\n{}", dir, instructions));
+            parts.push(format!("<directory_instructions path=\"{}\">\n{}\n</directory_instructions>", dir, instructions));
         }
 
         // Skills 元数据
         if !self.skills_metadata.is_empty() {
-            parts.push(format!("--- 已启用 Skills ---\n{}", self.skills_metadata));
+            parts.push(format!("<skills_metadata>\n{}\n</skills_metadata>", self.skills_metadata));
         }
 
         // 活跃规则
@@ -1379,13 +1379,13 @@ impl PromptBuilder {
         if let Some(ref project_dir) = self.project_dir {
             let project_context = Self::detect_project_context(project_dir);
             if !project_context.is_empty() {
-                parts.push(format!("--- 项目技术栈 ---\n{}", project_context.trim_end()));
+                parts.push(format!("<project_context>\n{}\n</project_context>", project_context.trim_end()));
             }
         }
 
         // 仓库符号地图（帮助 Agent 快速理解项目结构）
         if !self.repo_map_summary.is_empty() {
-            parts.push(format!("--- 仓库符号地图 ---\n{}", self.repo_map_summary));
+            parts.push(format!("<repo_map>\n{}\n</repo_map>", self.repo_map_summary));
         }
 
         parts.join("\n\n")
@@ -1450,39 +1450,39 @@ impl PromptBuilder {
         }
 
         if !self.sandbox_config.is_empty() {
-            static_parts.push(format!("--- 沙箱配置 ---\n{}", self.sandbox_config));
+            static_parts.push(format!("<sandbox_config>\n{}\n</sandbox_config>", self.sandbox_config));
         }
 
         if !self.developer_instructions.is_empty() {
-            static_parts.push(format!("--- 开发者指令 ---\n{}", self.developer_instructions));
+            static_parts.push(format!("<developer_instructions>\n{}\n</developer_instructions>", self.developer_instructions));
         }
 
         if !self.project_instructions.is_empty() {
-            static_parts.push(format!("--- 项目指令 ---\n{}", self.project_instructions));
+            static_parts.push(format!("<project_instructions>\n{}\n</project_instructions>", self.project_instructions));
         }
 
         // 项目技术栈检测：由稳定的项目文件确定性生成，会话内几乎不变，前移至静态前缀
         if let Some(ref project_dir) = self.project_dir {
             let project_context = Self::detect_project_context(project_dir);
             if !project_context.is_empty() {
-                static_parts.push(format!("--- 项目技术栈 ---\n{}", project_context.trim_end()));
+                static_parts.push(format!("<project_context>\n{}\n</project_context>", project_context.trim_end()));
             }
         }
 
         // Skills 元数据：启动时注入，会话内稳定，前移至静态前缀
         if !self.skills_metadata.is_empty() {
-            static_parts.push(format!("--- 已启用 Skills ---\n{}", self.skills_metadata));
+            static_parts.push(format!("<skills_metadata>\n{}\n</skills_metadata>", self.skills_metadata));
         }
 
         // ===== Tier2 半动态中段 =====
         // 仓库符号地图：仅在重新索引时变化，放入独立缓存断点
         if !self.repo_map_summary.is_empty() {
-            semi_parts.push(format!("--- 仓库符号地图 ---\n{}", self.repo_map_summary));
+            semi_parts.push(format!("<repo_map>\n{}\n</repo_map>", self.repo_map_summary));
         }
 
         // 目录指令：追加式增长，已探索路径段稳定
         for (dir, instructions) in &self.directory_instructions {
-            semi_parts.push(format!("--- 目录指令 ({}) ---\n{}", dir, instructions));
+            semi_parts.push(format!("<directory_instructions path=\"{}\">\n{}\n</directory_instructions>", dir, instructions));
         }
 
         // ===== Tier3 动态后缀 =====
@@ -1849,16 +1849,23 @@ impl ContextManager {
     /// 2. 压缩层：中间的对话历史压缩为结构化摘要
     /// 3. 丢弃层：工具调用细节（保留结果摘要）
     ///
-    /// 摘要格式：
+    /// 摘要格式（XML 结构化标签，借鉴 pi-app 的确定性结构化格式）：
     /// ```text
-    /// [上下文摘要 - 压缩 #{n}]
-    /// ## 已完成操作
-    /// - 读取了 src/main.rs，发现入口函数
-    /// - 修改了 src/lib.rs，添加了新模块
-    /// ## 关键决策
-    /// - 选择使用 tokio 异步运行时
-    /// ## 当前状态
-    /// - 正在实现用户认证模块
+    /// <compaction count="{n}">
+    ///   <actions>
+    ///     <action>读取了 src/main.rs，发现入口函数</action>
+    ///     <action>修改了 src/lib.rs，添加了新模块</action>
+    ///   </actions>
+    ///   <decisions>
+    ///     <decision>选择使用 tokio 异步运行时</decision>
+    ///   </decisions>
+    ///   <read-files>
+    ///     <file>src/main.rs</file>
+    ///   </read-files>
+    ///   <modified-files>
+    ///     <file>src/lib.rs</file>
+    ///   </modified-files>
+    /// </compaction>
     /// ```
     pub fn compact(&mut self, messages: &[ChatMessage]) -> Vec<ChatMessage> {
         self.compaction_count += 1;
@@ -2005,6 +2012,8 @@ impl ContextManager {
         let mut decisions: Vec<String> = Vec::new();     // 关键决策
         let mut tool_summaries: Vec<String> = Vec::new(); // 工具调用摘要
         let mut user_intents: Vec<String> = Vec::new();   // 用户意图
+        let mut read_files: Vec<String> = Vec::new();     // 读取的文件（借鉴 pi-app 的 file tracking）
+        let mut modified_files: Vec<String> = Vec::new(); // 修改的文件
 
         for msg in messages {
             match msg.role.as_str() {
@@ -2013,6 +2022,30 @@ impl ContextManager {
                     let extracted = extract_assistant_info(&msg.content.as_text());
                     actions.extend(extracted.actions);
                     decisions.extend(extracted.decisions);
+
+                    // 跟踪文件操作（借鉴 pi-app compaction file tracking）
+                    if let Some(ref tool_calls) = msg.tool_calls {
+                        for tc in tool_calls {
+                            let name = &tc.function.name;
+                            if let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.function.arguments) {
+                                let path = args.get("file_path")
+                                    .or_else(|| args.get("path"))
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string());
+                                if let Some(p) = path {
+                                    match name.as_str() {
+                                        "read_file" | "read_file_lines" | "grep_search" | "search_files" | "search_content" => {
+                                            if !read_files.contains(&p) { read_files.push(p); }
+                                        }
+                                        "write_file" | "edit_file" | "apply_patch" => {
+                                            if !modified_files.contains(&p) { modified_files.push(p); }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 "tool" => {
                     // 提取工具名和结果摘要
@@ -2028,37 +2061,60 @@ impl ContextManager {
             }
         }
 
-        // 构建结构化摘要文本
+        // 构建结构化摘要文本（XML 格式 — 借鉴 pi-app 的确定性结构化格式，提升 prefix cache 命中率）
         let mut parts = Vec::new();
-        parts.push(format!("[上下文摘要 - 压缩 #{}]", self.compaction_count));
+        parts.push(format!("<compaction count=\"{}\">", self.compaction_count));
 
         if !actions.is_empty() {
-            parts.push("## 已完成操作".to_string());
+            parts.push("  <actions>".to_string());
             for action in &actions {
-                parts.push(format!("- {}", action));
+                parts.push(format!("    <action>{}</action>", escape_xml(action)));
             }
+            parts.push("  </actions>".to_string());
         }
 
         if !decisions.is_empty() {
-            parts.push("## 关键决策".to_string());
+            parts.push("  <decisions>".to_string());
             for decision in &decisions {
-                parts.push(format!("- {}", decision));
+                parts.push(format!("    <decision>{}</decision>", escape_xml(decision)));
             }
+            parts.push("  </decisions>".to_string());
         }
 
         if !tool_summaries.is_empty() {
-            parts.push("## 工具调用摘要".to_string());
+            parts.push("  <tool_calls>".to_string());
             for summary in &tool_summaries {
-                parts.push(format!("- {}", summary));
+                parts.push(format!("    <tool>{}</tool>", escape_xml(summary)));
             }
+            parts.push("  </tool_calls>".to_string());
         }
 
         if !user_intents.is_empty() {
-            parts.push("## 用户指令".to_string());
+            parts.push("  <user_intents>".to_string());
             for intent in &user_intents {
-                parts.push(format!("- {}", intent));
+                parts.push(format!("    <intent>{}</intent>", escape_xml(intent)));
             }
+            parts.push("  </user_intents>".to_string());
         }
+
+        // 结构化文件引用（借鉴 pi-app 的 <read-files>/<modified-files> 格式）
+        if !read_files.is_empty() {
+            parts.push("  <read-files>".to_string());
+            for f in &read_files {
+                parts.push(format!("    <file>{}</file>", escape_xml(f)));
+            }
+            parts.push("  </read-files>".to_string());
+        }
+
+        if !modified_files.is_empty() {
+            parts.push("  <modified-files>".to_string());
+            for f in &modified_files {
+                parts.push(format!("    <file>{}</file>", escape_xml(f)));
+            }
+            parts.push("  </modified-files>".to_string());
+        }
+
+        parts.push("</compaction>".to_string());
 
         let mut summary = parts.join("\n");
         Self::verify_compaction_quality(messages, &mut summary);
@@ -3085,6 +3141,18 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         let truncated: String = s.chars().take(max_chars).collect();
         format!("{}...", truncated)
     }
+}
+
+/// 转义 XML 特殊字符（借鉴 pi-app 的 escape_xml_attr，确保结构化标签内容安全）
+///
+/// 在 XML 结构化输出中，文本内容可能包含 `&`、`<`、`>`、`"`、`'` 等字符，
+/// 必须转义为对应的 XML 实体，否则破坏 <tag> 结构并导致 LLM 解析错误。
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 /// 紧急截断工具输出（借鉴 jcode `emergency_truncated_tool_result`）
@@ -4158,8 +4226,8 @@ mod tests {
         assert!(result.iter().any(|m| m.content.as_text() == "最近的用户消息"));
         assert!(result.iter().any(|m| m.content.as_text() == "最近的助手回复"));
 
-        // 应该有摘要消息
-        assert!(result.iter().any(|m| m.content.as_text().contains("[上下文摘要")));
+        // 应该有摘要消息（XML 格式）
+        assert!(result.iter().any(|m| m.content.as_text().contains("<compaction")));
     }
 
     #[test]
@@ -4176,7 +4244,7 @@ mod tests {
         let result = ctx.compact(&messages);
 
         // 消息少，不应生成摘要
-        assert!(!result.iter().any(|m| m.content.as_text().contains("[上下文摘要")));
+        assert!(!result.iter().any(|m| m.content.as_text().contains("<compaction")));
         // 原始消息应全部保留
         assert_eq!(result.len(), 3);
     }
@@ -4201,11 +4269,11 @@ mod tests {
 
         let result = ctx.compact(&messages);
 
-        // 摘要中应包含操作信息
-        let summary_msg = result.iter().find(|m| m.content.contains("[上下文摘要"));
+        // 摘要中应包含操作信息（XML 格式）
+        let summary_msg = result.iter().find(|m| m.content.contains("<compaction"));
         assert!(summary_msg.is_some());
         let summary = &summary_msg.unwrap().content;
-        assert!(summary.contains("已完成操作"));
+        assert!(summary.contains("<actions>"));
     }
 
     #[test]
@@ -4231,11 +4299,11 @@ mod tests {
 
         let result = ctx.compact(&messages);
 
-        // 摘要中应包含工具调用摘要
-        let summary_msg = result.iter().find(|m| m.content.contains("[上下文摘要"));
+        // 摘要中应包含工具调用摘要（XML 格式）
+        let summary_msg = result.iter().find(|m| m.content.contains("<compaction"));
         assert!(summary_msg.is_some());
         let summary = &summary_msg.unwrap().content;
-        assert!(summary.contains("工具调用摘要"));
+        assert!(summary.contains("<tool_calls>"));
         assert!(summary.contains("read_file"));
     }
 
@@ -4510,14 +4578,14 @@ mod tests {
 
         let result = ctx.compact(&messages);
 
-        let summary_msg = result.iter().find(|m| m.content.contains("[上下文摘要"));
+        let summary_msg = result.iter().find(|m| m.content.contains("<compaction"));
         assert!(summary_msg.is_some());
         let summary = &summary_msg.unwrap().content;
 
         // 摘要应包含压缩编号
-        assert!(summary.contains("压缩 #1"));
-        // 摘要应包含操作和决策分类
-        assert!(summary.contains("## 已完成操作") || summary.contains("## 关键决策") || summary.contains("## 用户指令"));
+        assert!(summary.contains("count=\"1\""));
+        // 摘要应包含操作和决策分类（XML 格式）
+        assert!(summary.contains("<actions>") || summary.contains("<decisions>") || summary.contains("<user_intents>"));
     }
 
     // =========================================================================

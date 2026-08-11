@@ -4,6 +4,31 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.45] - 2026-08-11
+
+### 变更：借鉴 pi-app 的 prompt 构造与输出格式化，全面改用 XML 结构化标签提升输入缓存命中率
+
+> 深度分析参考项目 pi-app 的 prompt 构造策略（高输入缓存命中率）和输出格式化方案，将系统提示、压缩摘要、文件引用、引用展开等全部改为 XML 结构化标签格式，消除 Markdown 标题的不确定性，显著提升 LLM prefix cache 命中率。同时新增文件操作追踪（read_files/modified_files）和 XML 转义函数，确保结构化标签内容安全。
+
+### 变更内容
+
+1. **系统提示改用 XML 结构化标签**：`build_system_message` 和 `build_system_message_split` 中的 Markdown 分隔符（`--- 沙箱配置 ---`、`--- 开发者指令 ---` 等）全部替换为 XML 标签（`<sandbox_config>`、`<developer_instructions>`、`<project_instructions>`、`<directory_instructions>`、`<skills_metadata>`、`<project_context>`、`<repo_map>`），使系统提示结构更稳定确定，提升 LLM prefix cache 命中率。
+
+2. **压缩摘要结构化改造**：`build_compaction_summary` 输出格式从 Markdown 列表（`[上下文摘要 - 压缩 #N]` + `## 已完成操作` + `- item`）改为 XML 结构化标签（`<compaction count="N">` + `<actions>`/`<decisions>`/`<tool_calls>`/`<user_intents>` 分组 + `<action>`/`<decision>` 等子标签），借鉴 pi-app 的 `<read-files>`/`<modified-files>` 格式新增文件追踪。
+
+3. **文件引用格式统一**：`context_reference.rs` 中的引用标签从 `[文件: path]`/`[符号: name]` 改为 XML 标签（`<file path="path">`/`<symbol name="name">`/`<folder path="path">`/`<docs query="query">`/`<url href="url">`），包裹在 `<context_references>` 容器中，确保引用展开格式确定性。
+
+4. **新增文件操作追踪**：在 `build_compaction_summary` 中遍历 assistant 消息的 `tool_calls`，提取 `read_file`/`write_file`/`edit_file` 等工具调用的文件路径，分别归入 `<read-files>` 和 `<modified-files>` 分组，帮助 LLM 快速定位关键文件。
+
+5. **新增 XML 转义函数**：`escape_xml` 函数转义 `&`、`<`、`>`、`"`、`'` 为 XML 实体，确保所有标签内容安全，避免破坏 XML 结构。
+
+6. **测试用例更新**：修复 4 个受格式变更影响的测试（`test_compact_preserves_recent_messages`、`test_compact_extracts_actions`、`test_compact_extracts_tool_summaries`、`test_compact_summary_structure`），更新断言以匹配新的 XML 格式。
+
+#### 修改文件
+
+- `crates/cncoder-core/src/context.rs`：系统提示改用 XML 标签；压缩摘要改为 XML 结构化格式；新增文件操作追踪；新增 `escape_xml` 函数；更新文档注释；修复 4 个测试
+- `crates/cncoder-core/src/context_reference.rs`：引用标签改为 XML 格式；更新文档注释；修复测试用例
+
 ## [1.0.44] - 2026-08-11
 
 ### 变更：仪表盘响应时间/成本估算修正 + 标题栏显示完整路径
