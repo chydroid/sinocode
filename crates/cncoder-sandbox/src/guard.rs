@@ -13,6 +13,7 @@ use crate::permission::{
 
 /// 沙箱守卫
 /// 统一的安全检查入口，整合权限管理和审计日志
+#[derive(Clone)]
 pub struct SandboxGuard {
     permission_manager: PermissionManager,
     audit_logger: AuditLogger,

@@ -2691,7 +2691,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     .to_string();
                 (OperationType::CommandExecute, target, SandboxRiskLevel::High)
             }
-            "web_fetch" | "web_search" => {
+            "web_fetch" | "web_search" | "http_request" => {
                 let target = args
                     .get("url")
                     .or_else(|| args.get("query"))

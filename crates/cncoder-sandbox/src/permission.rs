@@ -395,6 +395,7 @@ pub type PermissionNotifier = Box<
 >;
 
 /// 权限管理器
+#[derive(Clone)]
 pub struct PermissionManager {
     config: SandboxConfig,
     permissions: Vec<Permission>,

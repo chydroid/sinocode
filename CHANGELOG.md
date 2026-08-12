@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.46] - 2026-08-12
+
+### 修复：让「安全与沙箱」设置在 Agent 主流程中真正落地
+
+### 变更内容
+
+1. **沙箱守卫注入 Agent Loop**：此前 GUI 在 AppState 中初始化了 `sandbox_guard`，但从未调用 `agent.set_sandbox_guard()` 将其注入 Agent 主循环，导致 agent.rs 的 `check_sandbox_guard` 因 `sandbox_guard=None` 恒返回 `Ok(())`，`network_enabled=false` 与 `strict_mode` 在对话流程中形同虚设。现已在 `send_message` 中通过快照注入守卫，使危险命令/路径越界/网络白名单/严格模式在每次工具执行前真正生效。
+
+2. **`http_request` 纳入网络访问管控**：`build_operation_request` 的网络工具映射补充 `http_request`，使 `network_enabled=false` 时 HTTP 请求也被拦截。
+
+3. **`SandboxGuard` 支持克隆**：为 `SandboxGuard`/`PermissionManager`/`AuditLogger` 增加 `Clone` 派生，支持从 AppState 快照注入（审计日志为按次追加写，多实例共存安全）。
+
 ## [1.0.45] - 2026-08-11
 
 ### 变更：借鉴 pi-app 的 prompt 构造与输出格式化，全面改用 XML 结构化标签提升输入缓存命中率

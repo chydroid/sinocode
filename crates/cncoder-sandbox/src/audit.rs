@@ -48,6 +48,7 @@ pub struct AuditFilter {
 }
 
 /// 审计日志管理器
+#[derive(Clone)]
 pub struct AuditLogger {
     /// 日志文件路径
     log_file: PathBuf,

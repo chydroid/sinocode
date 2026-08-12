@@ -1420,6 +1420,17 @@ async fn send_message(
     let fresh_executor = Arc::new(state.executor.clone_shared_with_fresh_token());
     let mut agent = AgentLoop::new(agent_config, provider, fresh_executor);
 
+    // 注入沙箱守卫到 Agent Loop：使 strict_mode / network_enabled / 危险命令 / 路径越界
+    // 等「安全与沙箱」设置在 agent 主流程（check_sandbox_guard → guard_operation）中真正生效。
+    // 未注入前 agent.rs 的 check_sandbox_guard 因 sandbox_guard=None 恒返回 Ok(())，
+    // 导致 network_enabled=false / strict_mode 在 agent 对话流程中形同虚设。
+    {
+        let guard_snapshot = state.sandbox_guard.read().await.clone();
+        let guard_mutex: Arc<tokio::sync::Mutex<SandboxGuard>> =
+            Arc::new(tokio::sync::Mutex::new(guard_snapshot));
+        agent.set_sandbox_guard(guard_mutex);
+    }
+
     // 保存取消令牌到 AppState，供 cancel_chat 优雅取消 WaitingApproval
     *state.cancel_token.write().await = Some(agent.cancellation_token().clone());
 
