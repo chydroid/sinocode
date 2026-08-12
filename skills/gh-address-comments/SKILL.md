@@ -1,6 +1,6 @@
 ---
 name: gh-address-comments
-description: Use this skill when you need to address reviewer comments on a GitHub pull request using the gh CLI.
+description: 处理 GitHub PR 上的评审评论。拉取当前分支关联的 PR 评论，编号摘要后由用户选择要处理的条目，逐条应用修复并回复。适用于 code-review 完成后需要落实具体修改意见时。
 version: 1.0.0
 tags:
   - github
@@ -12,6 +12,7 @@ triggers:
   - 评审意见
   - review comments
   - address comments
+disable-model-invocation: true
 ---
 
 # gh-address-comments

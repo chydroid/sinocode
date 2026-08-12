@@ -1,6 +1,6 @@
 ---
 name: changelog-generator
-description: Use this skill when you need to generate a user-friendly changelog from git commit history for a release or release notes.
+description: 从 git 提交历史自动生成面向用户的变更日志。适用于用户要求生成 release notes、发布说明，或总结某段时间内的改动时。
 version: 1.0.0
 tags:
   - git
@@ -12,6 +12,8 @@ triggers:
   - changelog
   - release notes
   - 发布说明
+disable-model-invocation: true
+argument-hint: "版本范围或标签（如 v1.0.0..v1.0.1）"
 ---
 
 # changelog-generator

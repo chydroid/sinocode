@@ -1,6 +1,6 @@
 ---
 name: codebase-migrate
-description: Use this skill when performing large-scale codebase migrations or multi-file refactors, such as framework upgrades, API renames, or config format changes.
+description: 大规模代码库迁移和多文件重构的标准工作流。适用于框架升级、API 批量重命名、配置文件格式迁移或跨模块结构性重构。核心原则：分批次、可验证、可回滚。
 version: 1.0.0
 tags:
   - refactoring
@@ -13,6 +13,8 @@ triggers:
   - 批量重构
   - API 重命名
   - migrate
+disable-model-invocation: true
+argument-hint: "迁移类型和范围描述"
 ---
 
 # codebase-migrate

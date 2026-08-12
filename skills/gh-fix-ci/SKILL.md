@@ -1,6 +1,6 @@
 ---
 name: gh-fix-ci
-description: Use this skill when a GitHub PR's CI checks are failing and you need to diagnose and fix the failures using the gh CLI.
+description: 检查 GitHub PR 的 CI 检查状态，拉取失败的 GitHub Actions 日志，摘要失败上下文，制定修复计划并实施。适用于 CI checks 失败、Actions 报错或需要诊断构建/测试失败时。
 version: 1.0.0
 tags:
   - github
@@ -13,6 +13,7 @@ triggers:
   - fix ci
   - actions 失败
   - checks failed
+disable-model-invocation: true
 ---
 
 # gh-fix-ci

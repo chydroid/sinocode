@@ -1,6 +1,6 @@
 ---
 name: skill-creator
-description: Use this skill when you need to create or improve a CnCoder skill (SKILL.md), ensuring it follows structure conventions, best practices, and avoids common pitfalls.
+description: 创建或改进 CnCoder skill 的指南。确保遵循结构规范、最佳实践和常见陷阱。适用于需要编写新 skill、改进现有 skill 或了解 skill 系统架构时。
 version: 1.0.0
 tags:
   - meta
@@ -122,12 +122,13 @@ triggers:
 | 字段 | 必需 | 说明 |
 |------|------|------|
 | `name` | 是 | skill 唯一标识，小写连字符（如 `create-plan`） |
-| `description` | 是 | 一句话描述何时使用，以 "Use this skill when..." 开头 |
+| `description` | 是 | 一句话描述何时使用，面向人和 AI 双目标。用户触发的 skill 用人类可读的描述，AI 触发的 skill 包含触发措辞 |
 | `version` | 否 | 语义化版本号，默认 `1.0.0` |
 | `tags` | 否 | 分类标签，便于检索 |
 | `triggers` | 否 | 触发关键词列表，用户输入匹配时建议该 skill |
 | `author` | 否 | 作者标识 |
-| `disable_model_invocation` | 否 | 设为 true 则禁止 AI 自动调用（有副作用的 skill 应设为 true） |
+| `disable-model-invocation` | 否 | 设为 true 则禁止 AI 自动调用（有副作用的 skill 应设为 true） |
+| `argument-hint` | 否 | 用户调用时的参数提示，如 `"版本范围或标签"` |
 
 ### 正文写作要求
 
@@ -161,16 +162,24 @@ triggers:
 Description 是 skill 最重要的部分——它决定 AI 是否会在正确时机选择这个 skill。
 
 ```
-✅ "Use this skill when you need to draft a concise execution plan for a coding task before writing any code."
-✅ "Use this skill when a GitHub PR's CI checks are failing and you need to diagnose and fix the failures."
+# User-invoked skill（disable-model-invocation: true）
+✅ "从 git 提交历史自动生成面向用户的变更日志。适用于用户要求生成 release notes 时。"
+
+# Model-invoked skill（默认）
+✅ "面向棘手缺陷和性能回退的诊断循环。适用于用户说 'diagnose' / 'debug this'，或报告某些东西 broken、throwing、failing、slow 时。"
+
 ❌ "This skill helps with planning."  （太模糊）
-❌ "A comprehensive guide to creating execution plans for software development tasks..."  （太啰嗦）
+❌ "A comprehensive guide to..."  （太啰嗦）
 ```
 
 Description 三要素：
 1. **何时使用**（when）：触发场景
 2. **做什么**（what）：核心动作
 3. **关键约束**（可选）：范围限定
+
+两种类型区分：
+- **User-invoked**：description 面向人类，简洁说明"有什么用"
+- **Model-invoked**：description 面向 AI，包含丰富的触发措辞（如 "diagnose"、"debug"、"broken"）
 
 ### 正文组织
 

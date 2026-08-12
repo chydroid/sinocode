@@ -1,6 +1,6 @@
 ---
 name: sentry-triage
-description: Use this skill when you need to diagnose a Sentry error issue by fetching details, events, breadcrumbs, and suspect commits, then map stack frames to local source code and propose a fix.
+description: 诊断 Sentry 错误问题。拉取问题详情、事件、面包屑、可疑提交，将堆栈帧映射到本地源代码，直接提出修复方案。适用于线上错误诊断、Sentry issue 分析和生产环境故障排查。
 version: 1.0.0
 tags:
   - sentry
@@ -13,6 +13,7 @@ triggers:
   - error triage
   - 线上错误
   - sentry issue
+disable-model-invocation: true
 ---
 
 # sentry-triage

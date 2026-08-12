@@ -1,6 +1,6 @@
 ---
 name: mcp-builder
-description: Use this skill when you need to design and build a high-quality MCP (Model Context Protocol) server that integrates external tools and data into AI assistants.
+description: 创建高质量 MCP (Model Context Protocol) 服务器的指南。适用于需要让 AI 助手访问外部 API/数据库/服务，或构建可复用的工具集供多个 AI 客户端使用时。
 version: 1.0.0
 tags:
   - mcp
@@ -12,6 +12,7 @@ triggers:
   - mcp server
   - model context protocol
   - mcp 开发
+disable-model-invocation: true
 ---
 
 # mcp-builder

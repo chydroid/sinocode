@@ -1,6 +1,6 @@
 ---
 name: create-plan
-description: Use this skill when you need to draft a concise execution plan for a coding task before writing any code, especially for multi-step or risky changes.
+description: 在动手编码之前使用结构化的方式起草一份简洁的执行计划。适用于用户描述多步骤、多文件改动或高风险变更时，或明确要求 "先规划再执行"。
 version: 1.0.0
 tags:
   - planning
@@ -13,6 +13,8 @@ triggers:
   - 执行计划
   - 怎么实现
   - 分解任务
+disable-model-invocation: true
+argument-hint: "要规划的任务描述"
 ---
 
 # create-plan

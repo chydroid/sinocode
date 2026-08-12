@@ -1,6 +1,6 @@
 ---
 name: webapp-testing
-description: Use this skill when you need to test a local web application using Playwright, including verifying frontend behavior, debugging UI, and capturing screenshots.
+description: 使用 Playwright 测试本地 Web 应用。适用于需要验证前端功能、调试 UI 行为、截取浏览器截图或查看浏览器日志时。包含服务器生命周期管理。
 version: 1.0.0
 tags:
   - testing
@@ -14,6 +14,7 @@ triggers:
   - UI 测试
   - 截图
   - e2e 测试
+disable-model-invocation: true
 ---
 
 # webapp-testing

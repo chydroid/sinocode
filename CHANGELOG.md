@@ -4,6 +4,66 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.47] - 2026-08-12
+
+### 新增：移植 mattpocock-skills 高质量技能并重构现有技能体系
+
+> 深度分析参考项目 mattpocock-skills-zh-CN 的精粹，移植了 8 个高质量技能（code-review、tdd、diagnosing-bugs、grilling、domain-modeling、to-spec、handoff、wait-what），并重构了全部 9 个现有技能（changelog-generator、create-plan、webapp-testing、codebase-migrate、gh-address-comments、gh-fix-ci、mcp-builder、sentry-triage、skill-creator），引入 User-invoked / Model-invoked 二分法体系。
+
+### 变更内容
+
+#### 方案B - 移植新技能（新增 8 个）
+
+1. **code-review**：双轴审查（Standards + Spec），12 种 Fowler 代码异味检查，并行子代理
+2. **tdd**：测试驱动开发，seam 概念、3 种反模式（Implementation-coupled / Tautological / Horizontal slicing）
+3. **diagnosing-bugs**：6 阶段纪律化调试循环（Feedback Loop → Reproduce → Hypothesise → Instrument → Fix → Cleanup）
+4. **grilling**：Design Tree 追问法，frontier 逐轮推进
+5. **domain-modeling**：CONTEXT.md + ADR 领域模型，多 context 支持
+6. **to-spec**：对话转 spec，含 Problem Statement / User Stories / Implementation Decisions / Testing Decisions / Out of Scope
+7. **handoff**：会话压缩交接文档，含 suggested skills
+8. **wait-what**：即时澄清请求，ASD-STE100 Simplified Technical English
+
+#### 方案C - 重构现有技能（9 个）
+
+1. **changelog-generator**：新增 `disable-model-invocation: true`、`argument-hint`；description 改为双目标描述
+2. **create-plan**：同上，新增 `argument-hint: "要规划的任务描述"`
+3. **webapp-testing**：新增 `disable-model-invocation: true`
+4. **codebase-migrate**：同上，新增 `argument-hint: "迁移类型和范围描述"`
+5. **gh-address-comments**：新增 `disable-model-invocation: true`，description 关联 code-review
+6. **gh-fix-ci**：同上，description 关联 diagnosing-bugs
+7. **mcp-builder**：新增 `disable-model-invocation: true`
+8. **sentry-triage**：同上，description 关联 diagnosing-bugs
+9. **skill-creator**：更新 frontmatter 模板（新增 `disable-model-invocation`、`argument-hint` 字段说明）；更新 Description 写法指南（区分 User-invoked / Model-invoked）
+
+#### 借鉴的核心设计理念
+
+- **User-invoked vs Model-invoked 二分法**：User-invoked 只能由人类调用，可调用 model-invoked 但不能调用其他 user-invoked
+- **Description 双目标**：User-invoked 面向人类简洁说明；Model-invoked 面向 AI 包含丰富触发措辞
+- **工具使用要点表格**：每个 skill 末尾统一添加工具映射表
+- **技能间引用**：通过 prose invocation 引用其他 skill（如 `diagnosing-bugs` 引用 `code-review`）
+
+#### 修改文件
+
+- `skills/code-review/SKILL.md`：新增
+- `skills/tdd/SKILL.md`：新增
+- `skills/diagnosing-bugs/SKILL.md`：新增
+- `skills/grilling/SKILL.md`：新增
+- `skills/domain-modeling/SKILL.md`：新增
+- `skills/to-spec/SKILL.md`：新增
+- `skills/handoff/SKILL.md`：新增
+- `skills/wait-what/SKILL.md`：新增
+- `skills/changelog-generator/SKILL.md`：重构 frontmatter + description
+- `skills/create-plan/SKILL.md`：重构 frontmatter + description
+- `skills/webapp-testing/SKILL.md`：重构 frontmatter + description
+- `skills/codebase-migrate/SKILL.md`：重构 frontmatter + description
+- `skills/gh-address-comments/SKILL.md`：重构 frontmatter + description
+- `skills/gh-fix-ci/SKILL.md`：重构 frontmatter + description
+- `skills/mcp-builder/SKILL.md`：重构 frontmatter + description
+- `skills/sentry-triage/SKILL.md`：重构 frontmatter + description
+- `skills/skill-creator/SKILL.md`：更新模板字段说明和 Description 指南
+- `README.md`：版本号更新
+- `gui/package.json` / `gui/src-tauri/Cargo.toml` / `gui/src-tauri/tauri.conf.json`：版本号 v1.0.47
+
 ## [1.0.46] - 2026-08-12
 
 ### 修复：让「安全与沙箱」设置在 Agent 主流程中真正落地
