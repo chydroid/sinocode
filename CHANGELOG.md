@@ -4,6 +4,26 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.48] - 2026-08-12
+
+### 新增：权限模式自动联动工具权限策略
+
+> 选择安全与沙箱中的"全权/严格/推荐/宽松"权限模式时，自动设置所有工具的权限策略，无需逐个手动调整。
+
+#### 变更内容
+
+- **权限模式联动逻辑**：选择权限模式时，根据 `risk_level` 自动设置 `tool_permissions`：
+  - **全权**：所有工具 → 自动允许
+  - **严格**：所有工具 → 需要确认
+  - **推荐**：低/中风险 → 自动允许；高风险及以上 → 需要确认
+  - **宽松**：Dangerous → 需要确认；其余 → 自动允许
+- **模式描述更新**：各模式说明文字更准确反映实际行为
+- 用户仍可手动微调单个工具的权限策略
+
+#### 修改文件
+
+- `gui/src/components/Settings.tsx`：权限模式 onChange 添加自动设置 tool_permissions 逻辑
+
 ## [1.0.47] - 2026-08-12
 
 ### 新增：移植 mattpocock-skills 高质量技能并重构现有技能体系

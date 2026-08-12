@@ -2219,22 +2219,22 @@ export default function Settings({ onClose }: SettingsProps) {
                   {
                     value: "strict",
                     label: "严格",
-                    desc: "大多数操作均需要授权（High 及以上风险均需审批）",
+                    desc: "所有工具调用均需用户确认审批",
                   },
                   {
                     value: "recommended",
                     label: "推荐",
-                    desc: "敏感操作需要授权（仅 Dangerous 需审批，平衡安全与效率）",
+                    desc: "基本工具（低/中风险）自动允许，敏感操作（高风险及以上）需确认",
                   },
                   {
                     value: "relaxed",
                     label: "宽松",
-                    desc: "只有危险操作才需要授权（仅 Dangerous 级别审批）",
+                    desc: "仅危险操作（Dangerous 级别）需确认，其余自动允许",
                   },
                   {
                     value: "full",
                     label: "全权",
-                    desc: "除删除项目目录和修改沙箱外文件外，其它均无须授权",
+                    desc: "所有工具自动允许，无需审批",
                   },
                 ].map((mode) => (
                   <label
@@ -2259,6 +2259,34 @@ export default function Settings({ onClose }: SettingsProps) {
                         } else {
                           updateConfig("auto_approve_low_risk", true);
                         }
+                        // 根据权限模式自动设置所有工具的权限策略
+                        const newPermissions: Record<string, string> = {};
+                        for (const tool of availableTools) {
+                          const risk = tool.risk_level?.toLowerCase() ?? "low";
+                          switch (mode) {
+                            case "full":
+                              // 全权：所有工具自动允许
+                              newPermissions[tool.name] = "auto";
+                              break;
+                            case "strict":
+                              // 严格：所有工具需要确认
+                              newPermissions[tool.name] = "confirm";
+                              break;
+                            case "recommended":
+                              // 推荐：基本工具自动允许，敏感工具（High/Dangerous）需要确认
+                              newPermissions[tool.name] =
+                                risk === "high" || risk === "dangerous" ? "confirm" : "auto";
+                              break;
+                            case "relaxed":
+                              // 宽松：仅危险操作（Dangerous）需要确认，其余自动允许
+                              newPermissions[tool.name] =
+                                risk === "dangerous" ? "confirm" : "auto";
+                              break;
+                            default:
+                              newPermissions[tool.name] = "confirm";
+                          }
+                        }
+                        updateConfig("tool_permissions", newPermissions);
                         updateConfig("permission_mode", mode);
                       }}
                       className="mt-0.5"
