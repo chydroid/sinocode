@@ -934,9 +934,8 @@ const PRICING_TABLE: &[(&str, f64, f64)] = &[
     ("gemini-2", 0.00125, 0.005),
     ("gemini-1.5-pro", 0.00125, 0.005),
     ("gemini-1.5-flash", 0.000075, 0.0003),
-    ("deepseek-v3", 0.00027, 0.0011),
-    ("deepseek-chat", 0.00027, 0.0011),
-    ("deepseek-r1", 0.00055, 0.00219),
+    ("deepseek-v4-flash", 0.000139, 0.000278),
+    ("deepseek-v4-pro", 0.000417, 0.000833),
     ("qwen-max", 0.0024, 0.0096),
     ("qwen-plus", 0.0004, 0.0012),
     ("qwen-turbo", 0.00005, 0.0002),
@@ -4930,7 +4929,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         "search_content".to_string(),
                     ]),
                     model_selection: crate::subagent::ModelSelectionStrategy::Auto {
-                        simple_model: Some("deepseek-chat".to_string()),
+                        simple_model: Some("deepseek-v4-flash".to_string()),
                         medium_model: Some(self.model_name().to_string()),
                         complex_model: Some(self.model_name().to_string()),
                     },
@@ -5137,7 +5136,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         "search_content".to_string(),
                     ]),
                     model_selection: crate::subagent::ModelSelectionStrategy::Auto {
-                        simple_model: Some("deepseek-chat".to_string()),
+                        simple_model: Some("deepseek-v4-flash".to_string()),
                         medium_model: Some(self.model_name().to_string()),
                         complex_model: Some(self.model_name().to_string()),
                     },
@@ -11451,7 +11450,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 根据类型选择内置配置或创建自定义配置
         // 使用 Auto 模型选择策略，根据任务复杂度自动选模型
         let auto_model_selection = ModelSelectionStrategy::Auto {
-            simple_model: Some("deepseek-chat".to_string()),
+            simple_model: Some("deepseek-v4-flash".to_string()),
             medium_model: Some(self.model_name().to_string()),
             complex_model: Some("claude-sonnet-4-20250514".to_string()),
         };
@@ -13787,8 +13786,8 @@ mod tests {
         let cost = estimate_cost("gpt-4o-mini", 1000, 500).unwrap();
         assert!((cost - (0.15 + 0.3)) < 0.001);
 
-        // DeepSeek V3
-        let cost = estimate_cost("deepseek-v3", 1000, 500).unwrap();
+        // DeepSeek V4 Flash
+        let cost = estimate_cost("deepseek-v4-flash", 1000, 500).unwrap();
         assert!(cost > 0.0);
 
         // Qwen Max

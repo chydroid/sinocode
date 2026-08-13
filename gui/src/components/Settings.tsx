@@ -2776,8 +2776,6 @@ export default function Settings({ onClose }: SettingsProps) {
                   <span>命令: <code className="text-text-secondary">uvx</code> 参数: <code className="text-text-secondary">mcp-server-fetch</code>（Python 包，需安装 <code className="text-text-secondary">uv</code>）</span>
                   <span className="text-accent">Tavily Search</span>
                   <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y tavily-mcp@latest</code>（API Key 填在下方"API Key"字段，国内可用）</span>
-                  <span className="text-accent">Brave Search</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @modelcontextprotocol/server-brave-search</code>（API Key 填在下方"API Key"字段，大陆访问受限）</span>
                   <span className="text-accent">npm 搜索</span>
                   <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y mcp-server-npm-search</code>（无需 API Key）</span>
                 </div>

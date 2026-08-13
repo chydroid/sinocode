@@ -642,7 +642,7 @@ impl CnCoderConfig {
 # 文档: https://github.com/cncoder-community/cncoder/blob/main/docs/config.md
 
 [general]
-# 默认模型（用户自定义模型名，如 cm-code-latest、deepseek-chat 等）
+# 默认模型（用户自定义模型名，如 cm-code-latest、deepseek-v4-flash 等）
 default_model = "custom-model-name"
 # 默认提供商
 default_provider = "custom"
@@ -671,7 +671,7 @@ api_key_env = "OPENAI_API_KEY"
 # [[general.providers]]
 # name = "deepseek"
 # provider_type = "deepseek"
-# model = "deepseek-chat"
+# model = "deepseek-v4-flash"
 # api_key_env = "DEEPSEEK_API_KEY"
 # base_url = "https://api.deepseek.com/v1"
 
@@ -1162,7 +1162,7 @@ mod tests {
 
         let mut config = CnCoderConfig::default();
         config.general.default_provider = "deepseek".to_string();
-        config.general.default_model = "deepseek-v3".to_string();
+        config.general.default_model = "deepseek-v4-flash".to_string();
         config.api_keys.insert("deepseek".to_string(), "sk-ds-test".to_string());
 
         // 保存
@@ -1172,7 +1172,7 @@ mod tests {
         // 加载
         let loaded = CnCoderConfig::load_from_file(&config_path).unwrap();
         assert_eq!(loaded.general.default_provider, "deepseek");
-        assert_eq!(loaded.general.default_model, "deepseek-v3");
+        assert_eq!(loaded.general.default_model, "deepseek-v4-flash");
         assert_eq!(loaded.api_keys.get("deepseek").unwrap(), "sk-ds-test");
     }
 

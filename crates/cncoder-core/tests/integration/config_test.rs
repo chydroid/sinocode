@@ -187,7 +187,7 @@ default_provider = "deepseek"
 fn test_config_serialize_deserialize_consistency() {
     let mut config = CnCoderConfig::default();
     config.general.default_provider = "deepseek".to_string();
-    config.general.default_model = "deepseek-v3".to_string();
+    config.general.default_model = "deepseek-v4-flash".to_string();
     config
         .api_keys
         .insert("deepseek".to_string(), "sk-ds-test".to_string());
@@ -201,7 +201,7 @@ fn test_config_serialize_deserialize_consistency() {
     let deserialized: CnCoderConfig = toml::from_str(&toml_str).unwrap();
 
     assert_eq!(deserialized.general.default_provider, "deepseek");
-    assert_eq!(deserialized.general.default_model, "deepseek-v3");
+    assert_eq!(deserialized.general.default_model, "deepseek-v4-flash");
     assert_eq!(
         deserialized.api_keys.get("deepseek").unwrap(),
         "sk-ds-test"

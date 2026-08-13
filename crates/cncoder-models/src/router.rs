@@ -608,8 +608,7 @@ impl ModelRouter {
             "claude-haiku-3-20250514" => 200_000,
             "claude-opus-4-6-20250605" => 1_000_000,
             // DeepSeek
-            "deepseek-chat" => 128_000,
-            "deepseek-reasoner" => 128_000,
+            "deepseek-v4-pro" | "deepseek-v4-flash" => 1_000_000,
             // Qwen
             "qwen-max" => 128_000,
             "qwen-plus" => 128_000,
@@ -857,14 +856,14 @@ mod tests {
         assert_eq!(router.get_context_window("gpt-5"), 256_000);
         assert_eq!(router.get_context_window("gpt-5.4"), 1_000_000);
         assert_eq!(router.get_context_window("claude-sonnet-4-20250514"), 200_000);
-        assert_eq!(router.get_context_window("deepseek-chat"), 128_000);
+        assert_eq!(router.get_context_window("deepseek-v4-pro"), 1_000_000);
 
         // 未知模型使用默认值
         assert_eq!(router.get_context_window("unknown-model"), 200_000);
     }
 
     /// 模拟用户发送编码任务的完整路由流程：
-    /// 1. 注册 deepseek 提供商（available_models 包含 deepseek-chat 等）
+    /// 1. 注册 deepseek 提供商（available_models 包含 deepseek-v4-pro 等）
     /// 2. 设置 RouterConfig 使用实际可用的模型（非硬编码 GPT 模型）
     /// 3. 设置 user_override 为用户选择的模型
     /// 4. 路由应返回正确的提供商和模型
@@ -876,10 +875,8 @@ mod tests {
         config.available_models = vec![
             "deepseek-v4-pro".to_string(),
             "deepseek-v4-flash".to_string(),
-            "deepseek-chat".to_string(),
-            "deepseek-reasoner".to_string(),
         ];
-        let provider = MockProvider::with_config(config, "deepseek-chat", "编码任务完成");
+        let provider = MockProvider::with_config(config, "deepseek-v4-flash", "编码任务完成");
         router.add_provider("deepseek", Arc::new(provider), None);
 
         // 设置 RouterConfig 使用实际可用的模型（模拟 rebuild_router 的行为）
@@ -891,13 +888,13 @@ mod tests {
             user_override: None,
         });
 
-        // 用户在前端选择了 "deepseek-chat" 模型
-        router.set_user_override(Some("deepseek-chat".to_string()));
+        // 用户在前端选择了 "deepseek-v4-flash" 模型
+        router.set_user_override(Some("deepseek-v4-flash".to_string()));
 
-        // 路由应返回 deepseek 提供商和 deepseek-chat 模型
+        // 路由应返回 deepseek 提供商和 deepseek-v4-flash 模型
         let (provider_name, model) = router.route("帮我创建一个 hello world 程序").unwrap();
         assert_eq!(provider_name, "deepseek");
-        assert_eq!(model, "deepseek-chat"); // user_override 优先
+        assert_eq!(model, "deepseek-v4-flash"); // user_override 优先
     }
 
     /// 测试：不设置 user_override 时，使用 RouterConfig 自动路由
@@ -934,22 +931,22 @@ mod tests {
     #[test]
     fn test_set_router_config_preserves_user_override() {
         let mut router = ModelRouter::new();
-        router.add_provider("deepseek", Arc::new(MockProvider::new("deepseek-chat", "回复")), None);
+        router.add_provider("deepseek", Arc::new(MockProvider::new("deepseek-v4-flash", "回复")), None);
 
         // 先设置 user_override
-        router.set_user_override(Some("deepseek-chat".to_string()));
+        router.set_user_override(Some("deepseek-v4-flash".to_string()));
         assert!(router.user_override().is_some());
 
         // 设置 RouterConfig 应保留 user_override
         router.set_router_config(RouterConfig {
-            simple_model: "deepseek-chat".to_string(),
-            medium_model: "deepseek-chat".to_string(),
-            complex_model: "deepseek-chat".to_string(),
-            exploration_model: "deepseek-chat".to_string(),
+            simple_model: "deepseek-v4-flash".to_string(),
+            medium_model: "deepseek-v4-flash".to_string(),
+            complex_model: "deepseek-v4-flash".to_string(),
+            exploration_model: "deepseek-v4-flash".to_string(),
             user_override: None,
         });
 
         // user_override 应仍然存在
-        assert_eq!(router.user_override(), Some("deepseek-chat".to_string()));
+        assert_eq!(router.user_override(), Some("deepseek-v4-flash".to_string()));
     }
 }

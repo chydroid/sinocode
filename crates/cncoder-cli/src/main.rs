@@ -3967,7 +3967,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             if args.is_empty() {
                 println!("当前模型: {}", session.current_model);
                 println!("用法: /model <模型名称>");
-                println!("示例: /model gpt-4o, /model claude-sonnet-4-20250514, /model deepseek-v3");
+                println!("示例: /model gpt-4o, /model claude-sonnet-4-20250514, /model deepseek-v4-flash");
                 println!("使用 /models 查看所有可用模型");
             } else {
                     if let Err(e) = session.switch_model(args) {

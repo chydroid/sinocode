@@ -2876,7 +2876,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   className={`w-2 h-2 rounded-full border transition-all ${
                     i === activeDot
                       ? "bg-accent border-accent"
-                      : "bg-surface border-text-secondary/80"
+                      : "bg-transparent border-accent/60"
                   } group-hover:bg-accent group-hover:border-accent group-hover:scale-150`}
                 />
                 {/* 悬停提示：前 15 字 */}

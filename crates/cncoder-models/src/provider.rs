@@ -333,9 +333,6 @@ impl ProviderConfig {
             available_models: vec![
                 "deepseek-v4-pro".to_string(),
                 "deepseek-v4-flash".to_string(),
-                "deepseek-v3.2-exp".to_string(),
-                "deepseek-chat".to_string(),
-                "deepseek-reasoner".to_string(),
             ],
             max_context_window: 1_000_000,
             max_output_tokens: 384_000,
@@ -3210,7 +3207,7 @@ impl Stream for GeminiSseStream {
 /// DeepSeek API 兼容 OpenAI 格式，直接复用 OpenAiProvider 的逻辑。
 /// 差异：
 /// - base_url: https://api.deepseek.com/v1
-/// - 支持 deepseek-chat 和 deepseek-reasoner 模型
+/// - 支持 deepseek-v4-pro 和 deepseek-v4-flash 模型
 /// - reasoner 模型返回 reasoning_content 字段
 pub struct DeepSeekProvider {
     /// 内部使用 OpenAI 兼容实现
