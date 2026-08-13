@@ -7411,6 +7411,20 @@ async fn get_mcp_server_status(
         }
     }
 
+    // ── 内置 MCP 服务器 ──
+    // 这些服务器以原生 Rust 实现，无需外部子进程，始终可用
+    let builtin_servers = cncoder_tools::builtin_mcp::get_builtin_tools();
+    for (server_name, tools) in builtin_servers {
+        statuses.push(McpServerStatus {
+            name: server_name,
+            connected: true,
+            tool_count: tools.len(),
+            transport: "builtin".to_string(),
+            latency_ms: Some(0),
+            healthy: true,
+        });
+    }
+
     Ok(statuses)
 }
 

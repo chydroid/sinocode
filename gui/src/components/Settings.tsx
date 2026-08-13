@@ -18,6 +18,7 @@ import {
   FiTrash2,
   FiRefreshCw,
   FiCircle,
+  FiStar,
   FiCommand,
   FiSave,
   FiWifi,
@@ -409,6 +410,7 @@ export default function Settings({ onClose }: SettingsProps) {
 
   // MCP server management state
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([]);
+  const [builtinMcpServers, setBuiltinMcpServers] = useState<McpServerInfo[]>([]);
   const [mcpLoading, setMcpLoading] = useState(false);
   const [newMcpName, setNewMcpName] = useState("");
   const [newMcpCommand, setNewMcpCommand] = useState("");
@@ -798,8 +800,15 @@ export default function Settings({ onClose }: SettingsProps) {
 
       // 并行拉取真实连接状态（含 tool_count / latency）
       let statusMap: Map<string, { connected: boolean; tool_count: number; latency_ms: number | null }> = new Map();
+      let statuses: Array<{
+        name: string;
+        connected: boolean;
+        tool_count: number;
+        transport: string;
+        latency_ms: number | null;
+      }> = [];
       try {
-        const statuses = await invoke<Array<{
+        statuses = await invoke<Array<{
           name: string;
           connected: boolean;
           tool_count: number;
@@ -828,6 +837,18 @@ export default function Settings({ onClose }: SettingsProps) {
         };
       });
       setMcpServers(servers);
+
+      // 提取内置 MCP 服务器（transport 为 "builtin"）
+      const builtinStatuses = statuses.filter(s => s.transport === "builtin");
+      const builtinServers: McpServerInfo[] = builtinStatuses.map(s => ({
+        name: s.name,
+        command: "内置",
+        args: [],
+        env: {},
+        status: "online" as const,
+        toolCount: s.tool_count,
+      }));
+      setBuiltinMcpServers(builtinServers);
     } catch (err) {
       console.error("Failed to load MCP servers:", err);
       toast("error", `加载 MCP 服务器列表失败: ${err}`);
@@ -2564,6 +2585,51 @@ export default function Settings({ onClose }: SettingsProps) {
                     </button>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {/* 内置 MCP 服务器 */}
+            {!mcpLoading && builtinMcpServers.length > 0 && (
+              <div className="mt-6">
+                <h4 className="text-sm font-medium text-text mb-2 flex items-center gap-2">
+                  <FiStar className="w-3.5 h-3.5 text-accent" />
+                  内置 MCP 服务器
+                  <span className="text-xs text-text-tertiary font-normal">（原生实现，无需配置，始终可用）</span>
+                </h4>
+                <div className="space-y-2">
+                  {builtinMcpServers.map((server) => (
+                    <div
+                      key={server.name}
+                      className="flex items-center gap-3 p-3 rounded border border-accent/30 bg-accent/5"
+                    >
+                      {/* 状态指示器 */}
+                      <div className="flex-shrink-0" title="在线">
+                        <FiCircle className="w-3 h-3 text-success fill-success" />
+                      </div>
+
+                      {/* 服务器信息 */}
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm text-text font-medium truncate">
+                            {server.name.replace("builtin_", "")}
+                          </span>
+                          <span className="text-xs px-1.5 py-0.5 rounded bg-accent/20 text-accent font-medium">
+                            内置
+                          </span>
+                          <span className="text-xs text-text-tertiary">
+                            {server.toolCount} 个工具
+                          </span>
+                        </div>
+                        <div className="text-xs text-text-tertiary mt-0.5">
+                          {server.name === "builtin_memory" && "跨会话持久化记忆系统，支持存取键值知识"}
+                          {server.name === "builtin_github" && "GitHub API 集成，可浏览仓库、Issue、PR 和搜索代码"}
+                          {server.name === "builtin_sqlite" && "SQLite 数据库查询与 Schema 检查，支持只读查询"}
+                          {server.name === "builtin_filesystem" && "沙箱化文件访问，限制在项目目录内"}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 
