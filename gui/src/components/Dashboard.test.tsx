@@ -59,8 +59,10 @@ describe("formatTokens", () => {
 
 describe("formatCost", () => {
   it("保留两位小数并带货币符号", () => {
-    expect(formatCost(3.1415, "CNY")).toBe("CNY $3.14");
-    expect(formatCost(0, "USD")).toBe("USD $0.00");
+    expect(formatCost(3.1415, "CNY")).toBe("¥3.14");
+    expect(formatCost(0, "USD")).toBe("$0.00");
+    expect(formatCost(0.000278, "USD")).toBe("$0.000278");
+    expect(formatCost(0.00278, "USD")).toBe("$0.002780");
   });
 });
 

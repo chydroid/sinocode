@@ -22,8 +22,12 @@ export function formatTokens(n: number): string {
 }
 
 // 格式化成本（按后端返回的货币符号直接拼接，避免出现 "CNY $" 这类错误）
+// 对极小值显示更多小数位，避免 DeepSeek 等低价模型显示为 $0.00
 export function formatCost(n: number, currency: string): string {
   const symbol = currency === "CNY" || currency === "RMB" ? "¥" : currency || "$";
+  if (n > 0 && n < 0.01) {
+    return `${symbol}${n.toFixed(6)}`;
+  }
   return `${symbol}${n.toFixed(2)}`;
 }
 

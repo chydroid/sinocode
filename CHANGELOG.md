@@ -4,13 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [1.0.60] - 2026-08-13
+## [1.0.60] - 2026-08-14
 
 ### 变更
 - 更换项目 LOGO 图标和 ICO 图片
+- 修复桌面快捷方式图标不显示新图标的问题：使用 Tauri CLI 的 `icon` 命令从 256x256 PNG 源生成多分辨率 ICO 文件（包含 32x32~256x256 多种尺寸），确保 Windows 桌面快捷方式正确显示红色新图标
 - 调整浅色模式聊天框右侧垂直话题导航圆点样式：非当前轮次圆点改为空心圆点（透明背景 + 青色边框），当前高亮圆点保持实心青色不变
 - DeepSeek 提供商模型列表仅保留 `deepseek-v4-pro` 和 `deepseek-v4-flash`，移除 `deepseek-v3.2-exp`、`deepseek-chat`、`deepseek-reasoner`
 - 更新 DeepSeek 模型定价表，参考官方定价页面（https://api-docs.deepseek.com/zh-cn/quick_start/pricing/）精确计算成本
+- 修复仪表盘成本估算显示为 $0.00 的问题：`formatCost` 对极小值（< $0.01）显示 6 位小数，避免 DeepSeek 低价模型成本被截断
 - 移除 Brave Search MCP 推荐（大陆访问受限）
 
 ## [1.0.59] - 2026-08-13
