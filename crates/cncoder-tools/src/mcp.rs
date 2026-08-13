@@ -251,6 +251,8 @@ struct StdioMcpClient {
     stdin: Option<Arc<Mutex<tokio::process::ChildStdin>>>,
     /// 子进程的 stdout 读取端
     stdout: Option<Arc<Mutex<BufReader<tokio::process::ChildStdout>>>>,
+    /// 子进程的 stderr 输出缓冲区（后台任务持续读取，防止管道缓冲区满阻塞进程）
+    stderr_output: Option<Arc<Mutex<String>>>,
     /// 可用工具列表
     tools: Vec<McpTool>,
     /// JSON-RPC 请求 ID 计数器
@@ -296,6 +298,7 @@ impl StdioMcpClient {
             child: None,
             stdin: None,
             stdout: None,
+            stderr_output: None,
             tools: Vec::new(),
             next_id: Arc::new(AtomicU64::new(1)),
             pending_requests: Arc::new(RwLock::new(HashMap::new())),
@@ -365,17 +368,52 @@ impl StdioMcpClient {
                 ))
             })?;
 
-        // 获取 stdin/stdout 句柄
+        // 获取 stdin/stdout/stderr 句柄
         let stdin = process_tree_child.stdin().ok_or_else(|| {
             ToolError::Internal("无法获取 MCP 服务器 stdin".to_string())
         })?;
         let stdout = process_tree_child.stdout().ok_or_else(|| {
             ToolError::Internal("无法获取 MCP 服务器 stdout".to_string())
         })?;
+        let stderr = process_tree_child.stderr().ok_or_else(|| {
+            ToolError::Internal("无法获取 MCP 服务器 stderr".to_string())
+        })?;
+
+        // 后台任务：持续读取 stderr 到缓冲区，防止管道缓冲区满阻塞子进程
+        let stderr_output = Arc::new(Mutex::new(String::new()));
+        let stderr_output_clone = stderr_output.clone();
+        let server_name = self.config.name.clone();
+        tokio::spawn(async move {
+            let mut stderr_reader = tokio::io::BufReader::new(stderr);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                // 使用 read_until 读取到换行符
+                match tokio::io::AsyncBufReadExt::read_until(&mut stderr_reader, b'\n', &mut buf).await
+                {
+                    Ok(0) => break, // EOF
+                    Ok(_) => {
+                        if let Ok(s) = String::from_utf8(buf.clone()) {
+                            let mut output = stderr_output_clone.lock().await;
+                            output.push_str(&s);
+                            // 限制缓冲区大小，防止内存泄漏
+                            if output.len() > 1024 * 1024 {
+                                // 保留最后 1MB
+                                let drain = output.len() - 1024 * 1024;
+                                output.drain(..drain);
+                            }
+                        }
+                        tracing::trace!("[MCP {}] stderr: {}", server_name, String::from_utf8_lossy(&buf).trim());
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
 
         self.child = Some(process_tree_child);
         self.stdin = Some(Arc::new(Mutex::new(stdin)));
         self.stdout = Some(Arc::new(Mutex::new(BufReader::new(stdout))));
+        self.stderr_output = Some(stderr_output);
 
         tracing::info!("MCP 服务器 '{}' 已启动 (stdio)", self.config.name);
 
@@ -699,7 +737,29 @@ impl StdioMcpClient {
                 .map_err(|e| ToolError::Internal(format!("读取 MCP 服务器 stdout 失败: {}", e)))?;
 
                 if read_result == 0 {
-                    return Err(ToolError::Internal("MCP 服务器关闭了 stdout".to_string()));
+                    // 进程关闭了 stdout，捕获 stderr 输出以提供更完整的错误信息
+                    let stderr_hint = if let Some(stderr_buf) = &self.stderr_output {
+                        let buf = stderr_buf.lock().await;
+                        let trimmed = buf.trim();
+                        if !trimmed.is_empty() {
+                            // 只取最后 2000 字符，避免错误信息过长
+                            let excerpt = if trimmed.len() > 2000 {
+                                format!("...（省略 {} 字符）", trimmed.len() - 2000)
+                            } else {
+                                String::new()
+                            };
+                            let tail = trimmed.chars().rev().take(2000).collect::<String>()
+                                .chars().rev().collect::<String>();
+                            format!("\nstderr 输出:\n{}{}", excerpt, tail)
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    return Err(ToolError::Internal(format!(
+                        "MCP 服务器关闭了 stdout{}", stderr_hint
+                    )));
                 }
 
                 // 解析 JSON-RPC 响应

@@ -7594,9 +7594,14 @@ async fn resolve_command_path(command: &str) -> Result<String, String> {
     // 使用系统工具搜索 PATH
     #[cfg(target_os = "windows")]
     {
-        let output = tokio::process::Command::new("where.exe")
-            .arg(command)
-            .output()
+        let mut cmd = tokio::process::Command::new("where.exe");
+        cmd.arg(command);
+        // R14-FIX-031: Windows 上添加 CREATE_NO_WINDOW 避免弹出CLI窗口
+        #[allow(unused_imports)]
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let output = cmd.output()
             .await
             .map_err(|e| format!("无法执行 where.exe: {}", e))?;
 

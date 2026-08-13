@@ -4,6 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.50] - 2026-08-13
+
+### 修复
+- 修复 MCP 服务器安装时弹 CLI 窗口的问题（`resolve_command_path` 中 `where.exe` 未添加 `CREATE_NO_WINDOW`）
+- 修复 MCP 子进程 stderr 管道未消费导致缓冲区满阻塞、进程退出、报"关闭了 stdout"的问题
+- 添加 MCP 子进程 stderr 后台捕获机制，失败时输出 stderr 日志以辅助排查
+- 确认内置 MCP 服务器（Memory/GitHub/SQLite/Filesystem）为原生 Rust 实现，无需外部子进程，始终可用
+
 ## [1.0.49] - 2026-08-13
 
 ### 新增：内置 MCP 服务器系统（Memory / GitHub / SQLite / Filesystem）
