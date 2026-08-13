@@ -1152,6 +1152,7 @@ export default function Settings({ onClose }: SettingsProps) {
       setNewMcpCommand("");
       setNewMcpArgs("");
       loadMcpServers();
+      toast("success", `MCP 服务器 '${newMcpName.trim()}' 安装成功`, 3000);
     } catch (err) {
       console.error("Failed to add MCP server:", err);
       toast("error", `添加 MCP 服务器失败: ${err}`, 4000);
@@ -2705,7 +2706,7 @@ export default function Settings({ onClose }: SettingsProps) {
                   <span className="text-accent">Brave Search</span>
                   <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @modelcontextprotocol/server-brave-search</code></span>
                   <span className="text-accent">Puppeteer</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y puppeteer-mcp-server</code></span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @ratiofu/mcp-puppeteer</code></span>
                 </div>
                 <div className="pt-1 border-t border-border/50">
                   <p className="font-medium text-text-secondary">⚠ 如果添加失败：</p>

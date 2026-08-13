@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.53] - 2026-08-13
+
+### 修复
+- 添加 MCP 安装成功后的成功提示 Toast
+- 修复 Puppeteer MCP 示例命令：`puppeteer-mcp-server` 已废弃，改用 `@ratiofu/mcp-puppeteer`
+
 ## [1.0.52] - 2026-08-13
 
 ### 修复
