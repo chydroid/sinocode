@@ -101,8 +101,10 @@ pub struct McpTool {
     /// 工具名称
     pub name: String,
     /// 工具描述
+    #[serde(default)]
     pub description: String,
-    /// 输入参数 Schema（JSON Schema 格式）
+    /// 输入参数 Schema（JSON Schema 格式），MCP 协议标准字段名为 inputSchema（驼峰）
+    #[serde(rename = "inputSchema")]
     pub input_schema: serde_json::Value,
 }
 

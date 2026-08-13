@@ -4,6 +4,11 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.52] - 2026-08-13
+
+### 修复
+- 修复 MCP 工具定义反序列化错误：MCP 协议标准输入 Schema 字段名为 `inputSchema`（驼峰），添加 `#[serde(rename)]` 注解匹配协议规范
+
 ## [1.0.51] - 2026-08-13
 
 ### 修复
