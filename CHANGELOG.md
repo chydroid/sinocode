@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.58] - 2026-08-13
+
+### 变更
+- 将 MCP 推荐示例从 Brave Search 替换为 Tavily Search（`tavily-mcp`），因 Brave Search 在大陆网络环境下不可用
+- Tavily Search 提供 `tavily-search` 和 `tavily-extract` 两个工具，免费额度每月 1000 次搜索，国内镜像 `api.tavily.cn` 可用
+- 更新 `.env.example` 中 Tavily 环境变量说明
+
 ## [1.0.57] - 2026-08-13
 
 ### 修复
