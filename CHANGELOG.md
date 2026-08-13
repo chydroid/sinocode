@@ -4,6 +4,11 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.51] - 2026-08-13
+
+### 修复
+- 修复 Settings 中 Fetch MCP 服务器示例命令错误：`@modelcontextprotocol/server-fetch` 不存在于 npm，改用 `uvx mcp-server-fetch`（Python 包）
+
 ## [1.0.50] - 2026-08-13
 
 ### 修复

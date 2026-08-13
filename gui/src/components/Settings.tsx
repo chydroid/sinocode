@@ -2701,7 +2701,7 @@ export default function Settings({ onClose }: SettingsProps) {
                   <span className="text-accent">Docker</span>
                   <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @anthonymdowney/mcp-server-docker</code></span>
                   <span className="text-accent">Fetch</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @modelcontextprotocol/server-fetch</code></span>
+                  <span>命令: <code className="text-text-secondary">uvx</code> 参数: <code className="text-text-secondary">mcp-server-fetch</code>（Python 包，需安装 <code className="text-text-secondary">uv</code>）</span>
                   <span className="text-accent">Brave Search</span>
                   <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @modelcontextprotocol/server-brave-search</code></span>
                   <span className="text-accent">Puppeteer</span>
