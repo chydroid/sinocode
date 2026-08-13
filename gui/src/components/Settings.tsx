@@ -415,6 +415,9 @@ export default function Settings({ onClose }: SettingsProps) {
   const [newMcpName, setNewMcpName] = useState("");
   const [newMcpCommand, setNewMcpCommand] = useState("");
   const [newMcpArgs, setNewMcpArgs] = useState("");
+  const [newMcpEnvKey, setNewMcpEnvKey] = useState("");
+  const [newMcpEnvValue, setNewMcpEnvValue] = useState("");
+  const [mcpConfigs, setMcpConfigs] = useState<Record<string, Record<string, string>>>({});
 
   // Hooks management state
   const [hooksList, setHooksList] = useState<HookEntry[]>([]);
@@ -868,6 +871,23 @@ export default function Settings({ onClose }: SettingsProps) {
         toolCount: s.tool_count,
       }));
       setBuiltinMcpServers(builtinServers);
+
+      // 4. 加载持久化的 MCP 配置（含环境变量）
+      try {
+        const configs = await invoke<Array<{
+          name: string;
+          command: string;
+          args: string[];
+          env: Record<string, string>;
+        }>>("get_mcp_configs");
+        const configMap: Record<string, Record<string, string>> = {};
+        for (const cfg of configs) {
+          configMap[cfg.name] = cfg.env;
+        }
+        setMcpConfigs(configMap);
+      } catch (err) {
+        console.error("Failed to load MCP configs:", err);
+      }
     } catch (err) {
       console.error("Failed to load MCP servers:", err);
       toast("error", `加载 MCP 服务器列表失败: ${err}`);
@@ -1161,22 +1181,28 @@ export default function Settings({ onClose }: SettingsProps) {
     if (!newMcpName.trim() || !newMcpCommand.trim()) return;
     try {
       const args = newMcpArgs.trim() ? newMcpArgs.trim().split(/\s+/) : [];
+      const env: Record<string, string> = {};
+      if (newMcpEnvKey.trim() && newMcpEnvValue.trim()) {
+        env[newMcpEnvKey.trim()] = newMcpEnvValue.trim();
+      }
       await invoke("install_mcp_skill", {
         name: newMcpName.trim(),
         command: newMcpCommand.trim(),
         args,
-        env: {},
+        env,
       });
       setNewMcpName("");
       setNewMcpCommand("");
       setNewMcpArgs("");
+      setNewMcpEnvKey("");
+      setNewMcpEnvValue("");
       loadMcpServers();
       toast("success", `MCP 服务器 '${newMcpName.trim()}' 安装成功`, 3000);
     } catch (err) {
       console.error("Failed to add MCP server:", err);
       toast("error", `添加 MCP 服务器失败: ${err}`, 4000);
     }
-  }, [newMcpName, newMcpCommand, newMcpArgs, loadMcpServers]);
+  }, [newMcpName, newMcpCommand, newMcpArgs, newMcpEnvKey, newMcpEnvValue, loadMcpServers]);
 
   // Delete MCP server（显示确认对话框）
   const deleteMcpServer = useCallback((name: string) => {
@@ -2593,6 +2619,15 @@ export default function Settings({ onClose }: SettingsProps) {
                           {server.args.join(" ")}
                         </div>
                       )}
+                      {/* 显示已配置的环境变量 */}
+                      {mcpConfigs[server.name] && Object.keys(mcpConfigs[server.name]).length > 0 && (
+                        <div className="flex items-center gap-1.5 mt-1">
+                          <span className="text-xs px-1.5 py-0.5 rounded bg-success/20 text-success font-medium">已配置</span>
+                          {Object.keys(mcpConfigs[server.name]).map(key => (
+                            <span key={key} className="text-xs text-text-tertiary font-mono">{key}=****</span>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     {/* 删除按钮 */}
@@ -2696,6 +2731,23 @@ export default function Settings({ onClose }: SettingsProps) {
                     className="input flex-1"
                   />
                 </div>
+                <div className="flex items-center gap-2">
+                  <label className="text-xs text-text-tertiary w-16 flex-shrink-0">API Key</label>
+                  <input
+                    type="text"
+                    value={newMcpEnvKey}
+                    onChange={e => setNewMcpEnvKey(e.target.value)}
+                    placeholder="TAVILY_API_KEY"
+                    className="input flex-1"
+                  />
+                  <input
+                    type="password"
+                    value={newMcpEnvValue}
+                    onChange={e => setNewMcpEnvValue(e.target.value)}
+                    placeholder="tvly-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                    className="input flex-1"
+                  />
+                </div>
                 <div className="flex justify-end">
                   <button
                     onClick={addMcpServer}
@@ -2723,9 +2775,9 @@ export default function Settings({ onClose }: SettingsProps) {
                   <span className="text-accent">Fetch</span>
                   <span>命令: <code className="text-text-secondary">uvx</code> 参数: <code className="text-text-secondary">mcp-server-fetch</code>（Python 包，需安装 <code className="text-text-secondary">uv</code>）</span>
                   <span className="text-accent">Tavily Search</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y tavily-mcp@latest</code>（需配置 <code className="text-text-secondary">TAVILY_API_KEY</code> 环境变量，国内可用）</span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y tavily-mcp@latest</code>（API Key 填在下方"API Key"字段，国内可用）</span>
                   <span className="text-accent">Brave Search</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @modelcontextprotocol/server-brave-search</code>（需配置 <code className="text-text-secondary">BRAVE_API_KEY</code> 环境变量，大陆访问受限）</span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @modelcontextprotocol/server-brave-search</code>（API Key 填在下方"API Key"字段，大陆访问受限）</span>
                   <span className="text-accent">npm 搜索</span>
                   <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y mcp-server-npm-search</code>（无需 API Key）</span>
                 </div>

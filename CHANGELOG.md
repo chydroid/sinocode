@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.59] - 2026-08-13
+
+### 新增
+- MCP 服务器添加表单新增"API Key"输入字段（Key 名称 + 密码框），用户可直接在界面输入 API Key 并保存，无需手动编辑 `.env` 文件
+- 新增后端 `get_mcp_configs` 命令，前端加载已持久化的 MCP 配置（含环境变量）
+- MCP 服务器列表显示"已配置"标记和已保存的环境变量名称（`KEY=****`）
+
+### 变更
+- 更新 MCP 示例说明，标注 API Key 可直接在表单中填写
+
 ## [1.0.58] - 2026-08-13
 
 ### 变更

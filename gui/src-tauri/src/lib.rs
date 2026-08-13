@@ -7487,6 +7487,12 @@ async fn remove_mcp_config(name: &str) -> Result<(), String> {
     save_mcp_configs(&configs).await
 }
 
+/// 获取所有持久化的 MCP 服务器配置（含环境变量）
+#[tauri::command]
+async fn get_mcp_configs() -> Result<Vec<cncoder_tools::mcp::McpServerConfig>, String> {
+    Ok(load_mcp_configs().await)
+}
+
 /// 安装 MCP Skill（带 dry-run 验证）
 ///
 /// 启动 MCP 服务器并调用 list_tools 验证连接是否正常。
@@ -9169,6 +9175,7 @@ pub fn run() {
             get_dashboard_stats,
             // MCP 服务器管理
             get_mcp_server_status,
+            get_mcp_configs,
             install_mcp_skill,
             reload_mcp_servers,
             uninstall_mcp_server,
