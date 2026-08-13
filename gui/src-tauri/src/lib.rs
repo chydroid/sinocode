@@ -7487,7 +7487,21 @@ async fn install_mcp_skill(
         )
     })?;
 
-    // 1. 创建 MCP 客户端配置（使用解析后的完整路径）
+    // 1.1 Windows 上 .cmd/.bat 文件不能直接 CreateProcess
+    //     需要经由 cmd.exe /c 执行，否则报 "%1 不是有效的 Win32 应用程序"
+    #[cfg(target_os = "windows")]
+    let (resolved_command, args) = {
+        let lower = resolved_command.to_lowercase();
+        if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            let mut new_args = vec!["/c".to_string(), resolved_command];
+            new_args.extend(args.into_iter());
+            ("cmd.exe".to_string(), new_args)
+        } else {
+            (resolved_command, args)
+        }
+    };
+
+    // 2. 创建 MCP 客户端配置（使用解析后的完整路径）
     let config = McpServerConfig {
         name: name.clone(),
         command: resolved_command,

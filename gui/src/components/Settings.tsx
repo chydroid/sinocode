@@ -2689,21 +2689,21 @@ export default function Settings({ onClose }: SettingsProps) {
                 <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
                   <span className="text-accent">Playwright</span>
                   <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @playwright/mcp</code></span>
-                  <span className="text-accent">GitHub</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @modelcontextprotocol/server-github</code></span>
-                  <span className="text-accent">Filesystem</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @modelcontextprotocol/server-filesystem /path/to/project</code></span>
-                  <span className="text-accent">Memory</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @modelcontextprotocol/server-memory</code></span>
+                  <span className="text-accent">Docker</span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @anthonymdowney/mcp-server-docker</code></span>
+                  <span className="text-accent">Fetch</span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @modelcontextprotocol/server-fetch</code></span>
                   <span className="text-accent">Brave Search</span>
                   <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @modelcontextprotocol/server-brave-search</code></span>
+                  <span className="text-accent">Puppeteer</span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y puppeteer-mcp-server</code></span>
                 </div>
                 <div className="pt-1 border-t border-border/50">
-                  <p className="font-medium text-text-secondary">⚠ 如果添加失败提示 "program not found"：</p>
+                  <p className="font-medium text-text-secondary">⚠ 如果添加失败：</p>
                   <ol className="list-decimal list-inside mt-1 space-y-0.5">
                     <li>确认已安装对应的运行时（Node.js、Python 等）</li>
-                    <li>在终端中执行 <code className="text-text-secondary">where npx</code>（Windows）或 <code className="text-text-secondary">which npx</code>（macOS/Linux）确认命令所在路径</li>
-                    <li>将完整路径填入"命令"字段（如 <code className="text-text-secondary">C:\Users\用户名\AppData\Roaming\npm\npx.cmd</code>）</li>
+                    <li>如果报 "program not found"，在终端执行 <code className="text-text-secondary">where npx</code> 确认命令所在路径，填入"命令"字段</li>
+                    <li>如果报 "不是有效的 Win32 应用程序"，在"命令"字段填入 <code className="text-text-secondary">cmd.exe</code>，参数开头加 <code className="text-text-secondary">/c</code> 和原命令路径（如 <code className="text-text-secondary">/c C:\Users\用户名\AppData\Roaming\npm\npx.cmd</code>）</li>
                     <li>添加后重启 CnCoder 生效</li>
                   </ol>
                 </div>
