@@ -2626,6 +2626,15 @@ export default function Settings({ onClose }: SettingsProps) {
                           {server.name === "builtin_sqlite" && "SQLite 数据库查询与 Schema 检查，支持只读查询"}
                           {server.name === "builtin_filesystem" && "沙箱化文件访问，限制在项目目录内"}
                         </div>
+                        {server.name === "builtin_github" && (
+                          <div className="mt-0.5 text-xs text-warning flex items-center gap-1">
+                            <span>⚠ 需配置</span>
+                            <code className="text-text-secondary">GITHUB_TOKEN</code>
+                            <span>环境变量（见项目根目录</span>
+                            <code className="text-text-secondary">.env.example</code>
+                            <span>），否则有速率限制</span>
+                          </div>
+                        )}
                       </div>
                     </div>
                   ))}

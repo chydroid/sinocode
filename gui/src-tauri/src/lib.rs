@@ -7602,9 +7602,25 @@ async fn resolve_command_path(command: &str) -> Result<String, String> {
 
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            let first_line = stdout.lines().next().unwrap_or("").trim();
-            if !first_line.is_empty() {
-                return Ok(first_line.to_string());
+            // where.exe 返回多个结果，优先选择 .cmd/.bat/.exe
+            // 避免选中无扩展名的 Unix shell 脚本（Windows 上无法直接执行）
+            let mut fallback = None;
+            for line in stdout.lines() {
+                let line = line.trim();
+                if line.is_empty() { continue; }
+                let lower = line.to_lowercase();
+                if lower.ends_with(".cmd") || lower.ends_with(".bat") || lower.ends_with(".exe") {
+                    // 确保文件真的存在（where.exe 有时返回非实际文件）
+                    if std::path::Path::new(line).exists() {
+                        return Ok(line.to_string());
+                    }
+                }
+                if fallback.is_none() {
+                    fallback = Some(line.to_string());
+                }
+            }
+            if let Some(path) = fallback {
+                return Ok(path);
             }
         }
         // where.exe 没找到，再尝试常见 npm 安装路径
