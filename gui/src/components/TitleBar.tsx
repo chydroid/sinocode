@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import { FiSidebar,
   FiMessageSquare,
   FiSettings,
@@ -12,6 +13,8 @@ import { FiSidebar,
   FiCpu,
   FiMaximize,
 } from "react-icons/fi";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import WindowControls from "./WindowControls";
 
 interface TitleBarProps {
   onToggleFileTree: () => void;
@@ -66,30 +69,31 @@ export default function TitleBar({
   focusMode,
   projectRoot,
 }: TitleBarProps) {
-  // 当前打开的文件夹完整路径（无项目时显示空白）
   const projectPath = projectRoot || "";
 
-  // 打开设置面板
   const handleOpenSettings = () => {
     onOpenSettings();
   };
 
+  const handleDoubleClick = useCallback(() => {
+    getCurrentWindow().toggleMaximize();
+  }, []);
+
   return (
-    <div className="flex items-center justify-between h-9 px-3 bg-surface-secondary border-b border-border select-none" data-tauri-drag-region>
-      {/* 左侧：菜单和项目路径 */}
-      <div className="flex items-center gap-2 min-w-0 flex-1" data-tauri-drag-region>
-        {/* 项目图标和完整路径 */}
+    <div className="flex items-center h-9 bg-surface-secondary border-b border-border select-none" data-tauri-drag-region onDoubleClick={handleDoubleClick}>
+      {/* 左侧：App 图标 + 项目路径 */}
+      <div className="flex items-center gap-2 min-w-0 flex-1 px-3">
         <FiFolder className="w-4 h-4 text-accent shrink-0" />
         <span
           className="text-sm font-medium text-text truncate"
           title={projectPath}
         >
-          {projectPath}
+          {projectPath || "CnCoder - AI编码助手"}
         </span>
       </div>
 
-      {/* 右侧：工具栏按钮 */}
-      <div className="flex items-center gap-1 shrink-0">
+      {/* 中间：工具栏按钮（非拖拽区域） */}
+      <div className="flex items-center gap-1 shrink-0 px-2" data-tauri-drag-region="false">
         <button
           onClick={onToggleDashboard}
           className={`p-1.5 rounded transition-colors ${
@@ -142,6 +146,7 @@ export default function TitleBar({
         >
           <FiMaximize className="w-4 h-4" />
         </button>
+        <div className="w-px h-4 bg-border mx-0.5" />
         <button
           onClick={onToggleSessionHistory}
           className={`p-1.5 rounded transition-colors ${
@@ -233,8 +238,7 @@ export default function TitleBar({
         >
           <FiGitCommit className="w-4 h-4" />
         </button>
-
-        {/* 设置按钮 */}
+        <div className="w-px h-4 bg-border mx-0.5" />
         <button
           onClick={handleOpenSettings}
           className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
@@ -244,6 +248,9 @@ export default function TitleBar({
           <FiSettings className="w-4 h-4" />
         </button>
       </div>
+
+      {/* 右侧：窗口控件 */}
+      <WindowControls />
     </div>
   );
 }

@@ -225,6 +225,49 @@ body {
 }
 
 /* =============================================================================
+   窗口控件按钮（一体化标题栏）
+   ============================================================================= */
+
+.window-control-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+  outline: none;
+}
+
+.window-control-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.window-control-btn:active {
+  background: var(--surface-active);
+}
+
+.window-control-btn:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+/* 双击标题栏最大化 */
+.titlebar-drag-area {
+  -webkit-app-region: drag;
+  app-region: drag;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.titlebar-drag-area:active {
+  cursor: default;
+}
+
+/* =============================================================================
    自定义 Tooltip（替代原生 title，显示延迟 < 200ms）
    用法：将 title="xxx" 改为 data-tooltip="xxx"
    ============================================================================= */
