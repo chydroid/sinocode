@@ -55,6 +55,7 @@ mod diff_preview;
 mod completer;
 mod provider_factory;
 mod subagent_worker;
+mod spinner;
 
 // =============================================================================
 // CLI 参数定义
@@ -149,6 +150,22 @@ pub struct Cli {
     /// 以 MCP Server 模式运行（通过 stdio 暴露工具给外部 AI Agent）
     #[arg(long = "mcp-server", default_value_t = false)]
     pub mcp_server: bool,
+
+    /// 自动确认所有操作（跳过权限提示，对标 --dangerously-skip-permissions）
+    #[arg(long = "yes", default_value_t = false)]
+    pub yes: bool,
+
+    /// 退出时不自动保存会话
+    #[arg(long = "no-save", default_value_t = false)]
+    pub no_save: bool,
+
+    /// 指定配置文件路径（默认: ~/.cncoder/config.toml）
+    #[arg(long = "config")]
+    pub config: Option<String>,
+
+    /// 将非交互模式输出写入文件（而非 stdout）
+    #[arg(long = "output")]
+    pub output: Option<String>,
 
     /// 子命令
     #[command(subcommand)]
@@ -387,6 +404,15 @@ struct ReplSession {
 
     /// 权限规则共享句柄（与 ToolExecutor 共享，支持运行时热更新）
     permission_rules: Arc<StdRwLock<PermissionRules>>,
+
+    /// 自动确认模式（--yes 标志）
+    auto_approve: bool,
+
+    /// 退出时不自动保存会话（--no-save 标志）
+    no_save: bool,
+
+    /// 详细输出模式（--verbose 标志）
+    verbose: bool,
 }
 
 /// 批量任务执行结果
@@ -415,6 +441,7 @@ impl ReplSession {
         project_dir: PathBuf,
         max_iterations: usize,
         plugin_runtime: Arc<RwLock<PluginRuntime>>,
+        verbose: bool,
     ) -> Self {
         // 从工具注册表导出工具定义
         let mut tools = executor
@@ -534,6 +561,9 @@ impl ReplSession {
             plugin_runtime,
             session_id: None,
             permission_rules,
+            auto_approve: false,
+            no_save: false,
+            verbose,
         }
     }
 
@@ -922,9 +952,17 @@ impl ReplSession {
     async fn process_agent_events(&self, mut rx: tokio::sync::mpsc::Receiver<AgentStreamEvent>, approval_tx: Option<&tokio::sync::mpsc::Sender<ApprovalDecision>>) {
         use std::io::Write;
 
+        // 推理进度指示器：在 token 流式输出间隙显示 spinner
+        let mut spinner: Option<spinner::Spinner> = None;
+        let mut last_token_time = std::time::Instant::now();
+        const SPINNER_IDLE_MS: u64 = 2000; // 2秒无输出时显示 spinner
+
         while let Some(event) = rx.recv().await {
             // 检查中断标志
             if !self.agent_running.load(Ordering::Relaxed) {
+                if let Some(s) = spinner.take() {
+                    s.stop();
+                }
                 println!("\n[中断] 推理已取消");
                 break;
             }
@@ -934,17 +972,41 @@ impl ReplSession {
                     // 用户消息已在 prompt 中显示，无需重复输出
                 }
                 AgentStreamEvent::Token(text) => {
+                    // 收到 token 时停止 spinner
+                    if let Some(s) = spinner.take() {
+                        s.stop();
+                    }
                     // 流式文本输出
                     print!("{}", text);
                     let _ = std::io::stdout().flush();
+                    last_token_time = std::time::Instant::now();
                 }
                 AgentStreamEvent::Thinking { content } => {
+                    // 收到 thinking 时停止 spinner
+                    if let Some(s) = spinner.take() {
+                        s.stop();
+                    }
                     // 灰色 ANSI 显示思考过程
-                    print!("\x1b[90m{}\x1b[0m", content);
+                    // verbose 模式下显示完整思考内容，否则只显示前 200 字符
+                    let display = if self.verbose {
+                        content
+                    } else {
+                        let truncated: String = content.chars().take(200).collect();
+                        if content.chars().count() > 200 {
+                            format!("{}...（思考内容较长，使用 --verbose 查看完整内容）", truncated)
+                        } else {
+                            truncated
+                        }
+                    };
+                    print!("\x1b[90m{}\x1b[0m", display);
                     let _ = std::io::stdout().flush();
+                    last_token_time = std::time::Instant::now();
                 }
                 AgentStreamEvent::StateChanged { from, to } => {
                     // 状态变更（仅 verbose 模式显示）
+                    if self.verbose {
+                        println!("\x1b[2m[AgentLoop] 状态变更: {} -> {}\x1b[0m", from, to);
+                    }
                     tracing::debug!("[AgentLoop] 状态变更: {} -> {}", from, to);
                 }
                 AgentStreamEvent::InferenceComplete { content: _, has_tool_calls, prompt_tokens, completion_tokens, .. } => {
@@ -970,6 +1032,9 @@ impl ReplSession {
                     println!("\n[AgentLoop] 上下文已压缩: {} → {} 条消息", messages_before, messages_after);
                 }
                 AgentStreamEvent::IterationProgress { current, max } => {
+                    if self.verbose {
+                        println!("\x1b[2m[AgentLoop] 迭代进度: {}/{}\x1b[0m", current, max);
+                    }
                     tracing::debug!("[AgentLoop] 迭代进度: {}/{}", current, max);
                 }
                 AgentStreamEvent::ApprovalRequired { tools } => {
@@ -1036,24 +1101,31 @@ impl ReplSession {
                     }
                     println!("━━━━━━━━━━━━━━━");
 
-                    // 交互式审批
+                    // 交互式审批（--yes 标志自动批准）
                     if let Some(tx) = approval_tx {
-                        print!("[y] 批准 [n] 拒绝 [a] 全部批准: ");
-                        let _ = std::io::stdout().flush();
+                        if self.auto_approve {
+                            // --yes 模式：自动批准
+                            if let Err(e) = tx.send(ApprovalDecision::Approved).await {
+                                tracing::warn!("发送审批决定失败（agent 可能已退出）: {}", e);
+                            }
+                        } else {
+                            print!("[y] 批准 [n] 拒绝 [a] 全部批准: ");
+                            let _ = std::io::stdout().flush();
 
-                        let mut input = String::new();
-                        let _ = std::io::stdin().read_line(&mut input);
-                        let answer = input.trim().to_lowercase();
+                            let mut input = String::new();
+                            let _ = std::io::stdin().read_line(&mut input);
+                            let answer = input.trim().to_lowercase();
 
-                        let decision = match answer.as_str() {
-                            "y" | "yes" => ApprovalDecision::Approved,
-                            "a" | "all" => ApprovalDecision::ApprovedAll,
-                            _ => ApprovalDecision::Rejected { reason: "用户拒绝".to_string() },
-                        };
+                            let decision = match answer.as_str() {
+                                "y" | "yes" => ApprovalDecision::Approved,
+                                "a" | "all" => ApprovalDecision::ApprovedAll,
+                                _ => ApprovalDecision::Rejected { reason: "用户拒绝".to_string() },
+                            };
 
-                        // Bug L3 修复：审批决定丢失会导致 agent 永久阻塞，必须记录
-                        if let Err(e) = tx.send(decision).await {
-                            tracing::warn!("发送审批决定失败（agent 可能已退出）: {}", e);
+                            // Bug L3 修复：审批决定丢失会导致 agent 永久阻塞，必须记录
+                            if let Err(e) = tx.send(decision).await {
+                                tracing::warn!("发送审批决定失败（agent 可能已退出）: {}", e);
+                            }
                         }
                     } else {
                         // 没有审批 channel，自动拒绝
@@ -1135,6 +1207,15 @@ impl ReplSession {
                     // 流式心跳事件：CLI 无需处理，保持连接活跃即可
                 }
             }
+
+            // 检查是否需要在无输出时显示 spinner
+            if spinner.is_none() && last_token_time.elapsed().as_millis() as u64 > SPINNER_IDLE_MS {
+                spinner = Some(spinner::Spinner::start("思考中", true));
+            }
+        }
+        // 确保 spinner 在退出时停止
+        if let Some(s) = spinner.take() {
+            s.stop();
         }
     }
 
@@ -3893,68 +3974,433 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         "/mcp" => {
             handle_mcp_slash(args, session).await;
         }
-        "/help" | "/h" | "/?" => {
-            println!();
-            println!("CnCoder 交互命令:");
-            println!("  /help            显示此帮助信息");
-            println!("  /exit            退出 CnCoder");
-            println!("  /quit            退出 CnCoder");
-            println!("  /model <name>    切换模型");
-            println!("  /models          列出所有可用模型");
-            println!("  /plan            切换 Plan 模式（只读）");
-            println!("  /approve         批准当前计划并执行");
-            println!("  /reject          拒绝当前计划");
-            println!("  /showplan        显示当前计划步骤");
-            println!("  /compact         手动压缩上下文");
-            println!("  /recap           生成会话回顾摘要");
-            println!("  /think           切换扩展思考模式");
-            println!("  /think <level>   设置思考级别 (low/medium/high/xhigh)");
-            println!("  /fast            快速模式（更快、更便宜）");
-            println!("  /normal          标准模式（默认）");
-            println!("  /high            高级模式（更强、更全面）");
-            println!("  /ultra           超级模式（动态工作流、并行子代理）");
-            println!("  /review [files]  代码审查（安全性/性能/可维护性/风格）");
-            println!("  /simplify <files> 代码简化分析");
-            println!("  /init            生成 CNCODER.md 项目指令初稿");
-            println!("  /status          显示当前状态");
-            println!("  /rewind [n|last] 回滚到指定检查点（默认回滚上一个）");
-            println!("  /undo            撤销最近一次写操作（细粒度）");
-            println!("  /redo            重做最近一次被撤销的操作");
-            println!("  /checkpoints     列出所有检查点");
-            println!("  /sessions        列出所有已保存的会话");
-            println!("  /preview <id>    预览指定会话（不加载完整历史）");
-            println!("  /schedule <cron> <cmd>  添加定时任务（cron 表达式）");
-            println!("  /loop <interval> <cmd>  添加循环任务");
-            println!("  /tasks           列出所有定时任务");
-            println!("  /style <style>   设置输出风格 (default/explanatory/learning/自定义)");
-            println!("  /batch t1 | t2   并行执行多个任务（在独立 worktree 中）");
-            println!("  /context         显示上下文使用情况");
-            println!("  /cost [--all]    显示 Token 用量与成本（--all 跨会话汇总）");
-            println!("  /tools-audit     审计工具 Token 成本（按工具名聚合调用次数与 token 消耗）");
-            println!("  /agents          列出自定义 Agent");
-            println!("  /agent <name> [args]  调用自定义 Agent");
-            println!("  /plugin [list|install|uninstall|search|marketplace|enable|disable]  插件/技能管理");
-            println!("  /permissions [list|add|remove|clear] [allow|deny|ask] <rule>  权限规则管理");
-            println!("  /memory [show|open|path]  记忆文件管理");
-            println!("  /hooks [list|event <EventName>]  Hooks 配置查看");
-            println!("  /mcp [list|add|remove]  MCP 服务器管理");
-            println!();
-            println!("  内置斜杠命令（来自 slash_commands.rs，与 GUI 自动补全一致）:");
-            for (cmd, desc) in cncoder_core::slash_commands::list_commands() {
-                println!("  /{:<16} {}", cmd.name(), desc);
+        "/history" => {
+            // 显示最近使用的命令历史
+            let history_path = dirs::config_dir()
+                .map(|d| d.join("cncoder").join("history"))
+                .unwrap_or_else(|| std::path::PathBuf::from(".cncoder/history"));
+            let count = args.trim().parse::<usize>().unwrap_or(30);
+
+            match std::fs::read_to_string(&history_path) {
+                Ok(content) => {
+                    let lines: Vec<&str> = content.lines().filter(|l| !l.is_empty()).collect();
+                    let total = lines.len();
+                    let start = if total > count { total - count } else { 0 };
+                    println!("📋 命令历史记录 (共 {} 条，显示最近 {} 条):", total, total.min(count));
+                    println!("{}", "─".repeat(60));
+                    for (i, line) in lines.iter().enumerate().skip(start) {
+                        println!("  {:>4}. {}", i + 1, line);
+                    }
+                    println!("{}", "─".repeat(60));
+                }
+                Err(_) => {
+                    println!("ℹ️  暂无命令历史记录。");
+                }
             }
-            // 列出自定义命令
-            if !session.custom_commands.is_empty() {
+        }
+        "/help" | "/h" | "/?" => {
+            if args.is_empty() {
+                // 通用帮助
                 println!();
-                println!("  自定义命令:");
-                for cmd in &session.custom_commands {
-                    let hint = cmd.argument_hint.as_deref().unwrap_or("");
-                    let desc = if cmd.description.is_empty() {
-                        cmd.prompt.lines().next().unwrap_or("").chars().take(50).collect::<String>()
-                    } else {
-                        cmd.description.clone()
-                    };
-                    println!("  /{} {:<16} {}", cmd.name, hint, desc);
+                println!("CnCoder 交互命令:");
+                println!("  /help [command]   显示此帮助信息，或指定命令的详细帮助");
+                println!("  /history          显示最近使用的命令历史");
+                println!("  /exit             退出 CnCoder");
+                println!("  /quit             退出 CnCoder");
+                println!("  /model <name>     切换模型");
+                println!("  /models           列出所有可用模型");
+                println!("  /plan             切换 Plan 模式（只读）");
+                println!("  /approve          批准当前计划并执行");
+                println!("  /reject           拒绝当前计划");
+                println!("  /showplan         显示当前计划步骤");
+                println!("  /compact          手动压缩上下文");
+                println!("  /recap            生成会话回顾摘要");
+                println!("  /think            切换扩展思考模式");
+                println!("  /think <level>    设置思考级别 (low/medium/high/xhigh)");
+                println!("  /fast             快速模式（更快、更便宜）");
+                println!("  /normal           标准模式（默认）");
+                println!("  /high             高级模式（更强、更全面）");
+                println!("  /ultra            超级模式（动态工作流、并行子代理）");
+                println!("  /review [files]   代码审查（安全性/性能/可维护性/风格）");
+                println!("  /simplify <files> 代码简化分析");
+                println!("  /init             生成 CNCODER.md 项目指令初稿");
+                println!("  /status           显示当前状态");
+                println!("  /rewind [n|last]  回滚到指定检查点（默认回滚上一个）");
+                println!("  /undo             撤销最近一次写操作（细粒度）");
+                println!("  /redo             重做最近一次被撤销的操作");
+                println!("  /checkpoints      列出所有检查点");
+                println!("  /sessions         列出所有已保存的会话");
+                println!("  /preview <id>     预览指定会话（不加载完整历史）");
+                println!("  /schedule <cron> <cmd>   添加定时任务（cron 表达式）");
+                println!("  /loop <interval> <cmd>   添加循环任务");
+                println!("  /tasks            列出所有定时任务");
+                println!("  /style <style>    设置输出风格 (default/explanatory/learning/自定义)");
+                println!("  /batch t1 | t2    并行执行多个任务（在独立 worktree 中）");
+                println!("  /context          显示上下文使用情况");
+                println!("  /cost [--all]     显示 Token 用量与成本（--all 跨会话汇总）");
+                println!("  /tools-audit      审计工具 Token 成本");
+                println!("  /agents           列出自定义 Agent");
+                println!("  /agent <name> [args]   调用自定义 Agent");
+                println!("  /plugin [list|install|uninstall|search|marketplace|enable|disable|update|info]  插件/技能管理");
+                println!("  /permissions [list|add|remove|clear] [allow|deny|ask] <rule>  权限规则管理");
+                println!("  /memory [show|open|path]  记忆文件管理");
+                println!("  /hooks [list|event <EventName>]  Hooks 配置查看");
+                println!("  /mcp [list|add|remove]  MCP 服务器管理");
+                println!();
+                println!("  内置斜杠命令（来自 slash_commands.rs，与 GUI 自动补全一致）:");
+                for (cmd, desc) in cncoder_core::slash_commands::list_commands() {
+                    println!("  /{:<16} {}", cmd.name(), desc);
+                }
+                // 列出自定义命令
+                if !session.custom_commands.is_empty() {
+                    println!();
+                    println!("  自定义命令:");
+                    for cmd in &session.custom_commands {
+                        let hint = cmd.argument_hint.as_deref().unwrap_or("");
+                        let desc = if cmd.description.is_empty() {
+                            cmd.prompt.lines().next().unwrap_or("").chars().take(50).collect::<String>()
+                        } else {
+                            cmd.description.clone()
+                        };
+                        println!("  /{} {:<16} {}", cmd.name, hint, desc);
+                    }
+                }
+                println!();
+                println!("💡 提示: 使用 /help <command> 查看特定命令的详细帮助");
+            } else {
+                // 特定命令的详细帮助
+                let cmd_name = args.trim().strip_prefix('/').unwrap_or(args.trim());
+                match cmd_name {
+                    "help" | "h" => {
+                        println!("📖 /help [command] - 显示帮助信息");
+                        println!("  用法: /help [command]");
+                        println!("  示例: /help model");
+                        println!("         /help /review");
+                        println!("  说明: 不指定参数时显示所有命令列表，指定命令时显示其详细用法。");
+                    }
+                    "exit" | "quit" | "q" => {
+                        println!("📖 /exit - 退出 CnCoder");
+                        println!("  别名: /quit, /q");
+                        println!("  说明: 退出当前交互式会话。未保存的会话会自动保存。");
+                    }
+                    "model" => {
+                        println!("📖 /model - 切换当前使用的 AI 模型");
+                        println!("  用法: /model <模型名称>");
+                        println!("  示例: /model gpt-4o");
+                        println!("         /model claude-sonnet-4-20250514");
+                        println!("         /model deepseek-v4-flash");
+                        println!("  说明: 切换模型后，后续对话将使用新模型。");
+                        println!("  提示: 使用 /models 查看所有可用模型。");
+                    }
+                    "models" => {
+                        println!("📖 /models - 列出所有可用的 AI 模型");
+                        println!("  用法: /models");
+                        println!("  说明: 按提供商分组显示所有可用的模型列表。");
+                    }
+                    "plan" => {
+                        println!("📖 /plan - 切换 Plan 模式（只读模式）");
+                        println!("  用法: /plan");
+                        println!("  说明: Plan 模式下，Agent 不会修改任何文件，");
+                        println!("        只进行探索和分析，生成计划步骤。");
+                        println!("  相关: /approve, /reject, /showplan");
+                    }
+                    "approve" => {
+                        println!("📖 /approve - 批准当前计划并执行");
+                        println!("  用法: /approve");
+                        println!("  说明: 批准 Plan 模式下生成的计划，");
+                        println!("        按顺序执行所有计划步骤。");
+                    }
+                    "reject" => {
+                        println!("📖 /reject - 拒绝当前计划");
+                        println!("  用法: /reject");
+                        println!("  说明: 拒绝 Plan 模式下生成的计划，清空所有步骤。");
+                    }
+                    "showplan" => {
+                        println!("📖 /showplan - 显示当前计划步骤");
+                        println!("  用法: /showplan");
+                        println!("  说明: 显示 Plan 模式下记录的待审批计划步骤。");
+                    }
+                    "compact" => {
+                        println!("📖 /compact - 手动压缩对话上下文");
+                        println!("  用法: /compact");
+                        println!("  说明: 当对话历史过长时，压缩早期消息以节省 Token。");
+                        println!("        保留系统消息和最近 4 条消息。");
+                    }
+                    "recap" => {
+                        println!("📖 /recap - 生成会话回顾摘要");
+                        println!("  用法: /recap");
+                        println!("  说明: 使用当前模型生成对话的回顾摘要，");
+                        println!("        包括已完成的工作和未完成的任务。");
+                    }
+                    "think" => {
+                        println!("📖 /think - 切换扩展思考模式");
+                        println!("  用法: /think [level]");
+                        println!("  示例: /think");
+                        println!("         /think high");
+                        println!("  级别: low, medium, high, xhigh");
+                        println!("  说明: 扩展思考模式让模型在回答前进行深度思考，");
+                        println!("        适用于复杂问题。级别越高，思考预算越多。");
+                    }
+                    "fast" => {
+                        println!("📖 /fast - 快速模式");
+                        println!("  用法: /fast");
+                        println!("  说明: 切换到快速模式（更快、更便宜），");
+                        println!("        适用于简单任务。对标 Claude Code 的 /fast。");
+                    }
+                    "normal" => {
+                        println!("📖 /normal - 标准模式（默认）");
+                        println!("  用法: /normal");
+                        println!("  说明: 切换到标准模式，平衡速度和质量。");
+                    }
+                    "high" => {
+                        println!("📖 /high - 高级模式");
+                        println!("  用法: /high");
+                        println!("  说明: 切换到高级模式（更强、更全面），");
+                        println!("        适用于复杂任务。对标 Claude Code 的 /xhigh。");
+                    }
+                    "ultra" => {
+                        println!("📖 /ultra - 超级模式");
+                        println!("  用法: /ultra");
+                        println!("  说明: 切换到超级模式，使用动态工作流和并行子代理，");
+                        println!("        适用于最复杂的任务。对标 Claude Code 的 Ultra。");
+                    }
+                    "review" => {
+                        println!("📖 /review - 代码审查");
+                        println!("  用法: /review [files]");
+                        println!("  示例: /review");
+                        println!("         /review src/main.rs src/lib.rs");
+                        println!("  说明: 对指定文件或整个项目进行多维度审查，");
+                        println!("  维度: 安全性、性能、可维护性、代码风格。");
+                    }
+                    "simplify" => {
+                        println!("📖 /simplify - 代码简化分析");
+                        println!("  用法: /simplify <文件路径>");
+                        println!("  示例: /simplify src/main.rs");
+                        println!("  说明: 分析代码复杂性，提出简化建议。");
+                    }
+                    "init" => {
+                        println!("📖 /init - 生成 CNCODER.md 项目指令初稿");
+                        println!("  用法: /init");
+                        println!("  说明: 根据项目结构生成 CNCODER.md 文件，");
+                        println!("        包含项目概述、技术栈、编码规范等。");
+                        println!("  提示: 使用 /init! 强制覆盖已存在的文件。");
+                    }
+                    "status" => {
+                        println!("📖 /status - 显示当前会话状态");
+                        println!("  用法: /status");
+                        println!("  说明: 显示当前模型、提供商、对话统计、工具等状态信息。");
+                    }
+                    "rewind" => {
+                        println!("📖 /rewind - 回滚到指定检查点");
+                        println!("  用法: /rewind [n|last|checkpoint_id]");
+                        println!("  示例: /rewind       ← 回滚上一步");
+                        println!("         /rewind 3     ← 回滚 3 步");
+                        println!("         /rewind last  ← 回滚上一步");
+                        println!("  说明: 回滚到指定检查点，恢复文件和对话历史。");
+                    }
+                    "undo" => {
+                        println!("📖 /undo - 撤销最近一次写操作");
+                        println!("  用法: /undo");
+                        println!("  说明: 撤销最近一次文件写操作，支持多步撤销。");
+                    }
+                    "redo" => {
+                        println!("📖 /redo - 重做最近一次被撤销的操作");
+                        println!("  用法: /redo");
+                        println!("  说明: 重做最近一次被撤销的写操作。");
+                    }
+                    "checkpoints" => {
+                        println!("📖 /checkpoints - 列出所有检查点");
+                        println!("  用法: /checkpoints");
+                        println!("  说明: 显示所有保存的检查点列表，包括时间、触发原因等。");
+                    }
+                    "sessions" => {
+                        println!("📖 /sessions - 列出所有已保存的会话");
+                        println!("  用法: /sessions [search <关键词>]");
+                        println!("  示例: /sessions");
+                        println!("         /sessions search bug fix");
+                        println!("  说明: 列出所有已保存的会话，支持搜索。");
+                    }
+                    "preview" => {
+                        println!("📖 /preview - 预览指定会话");
+                        println!("  用法: /preview <会话ID>");
+                        println!("  示例: /preview abc12345");
+                        println!("  说明: 预览指定会话的详细信息，不加载完整历史。");
+                        println!("  提示: 使用 /sessions 查看所有会话及其 ID。");
+                    }
+                    "schedule" => {
+                        println!("📖 /schedule - 添加定时任务");
+                        println!("  用法: /schedule <cron表达式> <命令>");
+                        println!("  示例: /schedule '0 9 * * 1-5' /review");
+                        println!("  说明: 添加按 cron 表达式定时执行的命令。");
+                    }
+                    "loop" => {
+                        println!("📖 /loop - 添加循环任务");
+                        println!("  用法: /loop <间隔> <命令>");
+                        println!("  示例: /loop 5m /review");
+                        println!("         /loop 1h /status");
+                        println!("  间隔: s(秒) m(分) h(时) d(天)");
+                        println!("  说明: 添加按固定间隔循环执行的命令。");
+                    }
+                    "tasks" => {
+                        println!("📖 /tasks - 列出所有定时任务");
+                        println!("  用法: /tasks");
+                        println!("  说明: 显示所有已配置的定时任务和循环任务。");
+                    }
+                    "style" => {
+                        println!("📖 /style - 设置输出风格");
+                        println!("  用法: /style <风格>");
+                        println!("  示例: /style explanatory");
+                        println!("         /style learning");
+                        println!("  风格: default, explanatory, learning, <自定义指令>");
+                        println!("  说明: 设置模型输出的风格偏好。");
+                    }
+                    "batch" => {
+                        println!("📖 /batch - 并行执行多个任务");
+                        println!("  用法: /batch task1 | task2 | task3");
+                        println!("  示例: /batch add tests for utils | add tests for api");
+                        println!("  说明: 在独立的 git worktree 中并行执行多个任务。");
+                    }
+                    "context" => {
+                        println!("📖 /context - 显示上下文使用情况");
+                        println!("  用法: /context");
+                        println!("  说明: 显示当前对话的消息数、Token 使用量等信息。");
+                    }
+                    "cost" => {
+                        println!("📖 /cost - 显示 Token 用量与成本估算");
+                        println!("  用法: /cost [--all]");
+                        println!("  示例: /cost");
+                        println!("         /cost --all");
+                        println!("  说明: --all 参数跨会话聚合显示历史总用量和成本。");
+                    }
+                    "tools-audit" => {
+                        println!("📖 /tools-audit - 审计工具 Token 成本");
+                        println!("  用法: /tools-audit");
+                        println!("  说明: 按工具名聚合显示调用次数与 Token 消耗。");
+                    }
+                    "agents" => {
+                        println!("📖 /agents - 列出自定义 Agent");
+                        println!("  用法: /agents");
+                        println!("  说明: 显示所有已加载的自定义 Agent 配置。");
+                        println!("  提示: 在 .cncoder/agents/ 目录下创建 .md 文件定义 Agent。");
+                    }
+                    "agent" => {
+                        println!("📖 /agent - 调用自定义 Agent");
+                        println!("  用法: /agent <名称> [参数]");
+                        println!("  示例: /agent architect design a new API");
+                        println!("  说明: 调用指定名称的自定义 Agent 执行任务。");
+                        println!("  提示: 使用 /agents 查看可用 Agent。");
+                    }
+                    "plugin" => {
+                        println!("📖 /plugin - 插件/技能管理");
+                        println!("  用法: /plugin <子命令> [参数]");
+                        println!("  子命令:");
+                        println!("    list                     列出已安装插件/技能");
+                        println!("    install <name> [--git|--path] [--scope X]  安装");
+                        println!("    uninstall <name>         卸载");
+                        println!("    search <query>           搜索市场");
+                        println!("    marketplace add/list/remove/update  市场管理");
+                        println!("    enable <name>            启用插件");
+                        println!("    disable <name>           禁用插件");
+                        println!("    update [name]            更新插件");
+                        println!("    info <name>              显示插件信息");
+                    }
+                    "permissions" => {
+                        println!("📖 /permissions - 权限规则管理");
+                        println!("  用法: /permissions <子命令> [参数]");
+                        println!("  子命令:");
+                        println!("    list               显示所有规则");
+                        println!("    add allow|deny|ask <rule>  添加规则");
+                        println!("    remove allow|deny|ask <rule>  移除规则");
+                        println!("    clear [allow|deny|ask]  清空规则列表");
+                        println!("  示例: /permissions add allow Bash(git status)");
+                    }
+                    "memory" => {
+                        println!("📖 /memory - 记忆文件管理");
+                        println!("  用法: /memory <子命令>");
+                        println!("  子命令:");
+                        println!("    show       显示已加载的记忆文件（默认）");
+                        println!("    open       用编辑器打开项目记忆文件");
+                        println!("    path       仅打印记忆文件路径");
+                    }
+                    "hooks" => {
+                        println!("📖 /hooks - Hooks 配置查看");
+                        println!("  用法: /hooks [list|event <EventName>]");
+                        println!("  示例: /hooks");
+                        println!("         /hooks event PreToolUse");
+                        println!("  说明: 查看当前项目配置的 Hooks 触发器和事件。");
+                    }
+                    "mcp" => {
+                        println!("📖 /mcp - MCP 服务器管理");
+                        println!("  用法: /mcp <子命令> [参数]");
+                        println!("  子命令:");
+                        println!("    list                   列出已加载 MCP 服务器（默认）");
+                        println!("    add <name> <command> [args...]  添加 MCP 服务器");
+                        println!("    remove <name>          移除 MCP 服务器");
+                        println!("  说明: 对标 Claude Code 的 MCP 服务器管理。");
+                        println!("  配置文件: .mcp.json 或 .cncoder/mcp.json");
+                    }
+                    "history" => {
+                        println!("📖 /history - 显示最近使用的命令历史");
+                        println!("  用法: /history [n]");
+                        println!("  示例: /history");
+                        println!("         /history 20");
+                        println!("  说明: 显示最近使用的命令历史记录。");
+                    }
+                    "diff" => {
+                        println!("📖 /diff - 显示 Git 变更");
+                        println!("  用法: /diff");
+                        println!("  说明: 显示当前工作区的 Git 变更统计和完整 diff。");
+                    }
+                    "changes" => {
+                        println!("📖 /changes - 显示当前会话修改的文件");
+                        println!("  用法: /changes");
+                        println!("  说明: 显示当前会话中修改的文件列表。");
+                    }
+                    "test" | "testfix" => {
+                        println!("📖 /test - 测试驱动修复循环");
+                        println!("  用法: /test [max_iterations]");
+                        println!("  示例: /test");
+                        println!("         /test 5");
+                        println!("  说明: 运行测试，若失败则自动修复并重试，");
+                        println!("        直到测试通过或达到最大迭代次数。");
+                        println!("  默认迭代次数: 3，范围: 1-10");
+                    }
+                    "clear" => {
+                        println!("📖 /clear - 清空对话历史");
+                        println!("  用法: /clear");
+                        println!("  说明: 清空当前对话历史，重置 Token 统计。");
+                    }
+                    "save" => {
+                        println!("📖 /save - 保存当前会话");
+                        println!("  用法: /save");
+                        println!("  说明: 手动保存当前会话到持久化存储。");
+                    }
+                    "export" => {
+                        println!("📖 /export - 导出当前会话");
+                        println!("  用法: /export [--json] [file]");
+                        println!("  示例: /export");
+                        println!("         /export --json session.json");
+                        println!("  说明: 导出当前会话为 Markdown 或 JSON 格式。");
+                    }
+                    _ => {
+                        // 检查是否为自定义命令
+                        if let Some(custom) = session.custom_commands.iter().find(|c| c.name == cmd_name) {
+                            println!("📖 /{} - 自定义命令", custom.name);
+                            if !custom.description.is_empty() {
+                                println!("  描述: {}", custom.description);
+                            }
+                            if let Some(hint) = &custom.argument_hint {
+                                println!("  参数: {}", hint);
+                            }
+                            if let Some(model) = &custom.model {
+                                println!("  模型: {}", model);
+                            }
+                            println!("  提示内容: {}", truncate_str(&custom.prompt, 200));
+                        } else {
+                            println!("未知命令: /{}", cmd_name);
+                            println!("使用 /help 查看所有可用命令。");
+                        }
+                    }
                 }
             }
             println!();
@@ -4863,8 +5309,12 @@ async fn main_inner() -> anyhow::Result<()> {
         println!();
     }
 
-    // ── 加载配置（供子命令和主流程使用） ──
-    let config = CnCoderConfig::load();
+    // ── 加载配置（支持 --config 自定义路径） ──
+    let config = if let Some(ref config_path) = cli.config {
+        CnCoderConfig::load_from_file(Path::new(config_path)).unwrap_or_else(|_| CnCoderConfig::load())
+    } else {
+        CnCoderConfig::load()
+    };
 
     // ── 确定项目目录（供子命令和主流程使用） ──
     let project_dir = cli.project
@@ -5025,6 +5475,21 @@ async fn main_inner() -> anyhow::Result<()> {
         };
 
         let result = headless::run_headless(config).await?;
+        // --output 支持：将输出写入文件而非 stdout
+        if let Some(ref output_path) = cli.output {
+            let output_json = serde_json::to_string_pretty(&result)
+                .unwrap_or_else(|_| "{}".to_string());
+            if let Err(e) = std::fs::write(output_path, &output_json) {
+                eprintln!("[错误] 写入输出文件失败: {}", e);
+            } else {
+                println!("[输出已写入] {}", output_path);
+            }
+        } else {
+            // 正常显示结果
+            if !result.output.is_empty() {
+                println!("{}", result.output);
+            }
+        }
         if !result.success {
             std::process::exit(1);
         }
@@ -5085,7 +5550,7 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── 创建 REPL 会话 ──
-    let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir), cli.max_iterations, plugin_runtime.clone());
+    let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir), cli.max_iterations, plugin_runtime.clone(), cli.verbose);
 
     // ── 加载 MCP 服务器配置 ──
     session.load_mcp_clients().await;
@@ -5257,7 +5722,23 @@ async fn main_inner() -> anyhow::Result<()> {
         }
         println!();
 
+        // 单次执行模式
         session.process_user_message(&prompt).await?;
+
+        // --output 支持：将对话历史写入文件
+        if let Some(ref output_path) = cli.output {
+            let output_text = session.messages.iter()
+                .filter(|m| m.role == "assistant")
+                .last()
+                .map(|m| m.content.as_text())
+                .unwrap_or_default();
+            if let Err(e) = std::fs::write(output_path, output_text) {
+                eprintln!("[错误] 写入输出文件失败: {}", e);
+            } else {
+                println!("[输出已写入] {}", output_path);
+            }
+        }
+
         return Ok(());
     }
 
@@ -5302,16 +5783,79 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
         tracing::debug!("无历史命令文件可加载: {:?}", history_path);
     }
 
+    // 多行输入模式状态
+    let mut in_multiline = false;
+    let mut multiline_buffer = String::new();
+
     // REPL 主循环
     loop {
-        let readline = rl.readline("cncoder> ");
+        let prompt = if in_multiline {
+            "cncoder.. "
+        } else {
+            "cncoder> "
+        };
+        let readline = rl.readline(prompt);
 
         match readline {
             Ok(line) => {
-                let trimmed = line.trim();
+                let trimmed = line.trim_end();
+
+                // 多行输入模式
+                if in_multiline {
+                    // 检测多行结束标记
+                    if trimmed == "```" || trimmed == "'''" || trimmed == "--" {
+                        in_multiline = false;
+                        let full_input = std::mem::take(&mut multiline_buffer);
+                        let full_input = full_input.trim().to_string();
+
+                        if full_input.is_empty() {
+                            continue;
+                        }
+
+                        // 整体添加到历史
+                        let _ = rl.add_history_entry(&full_input);
+                        let _ = rl.save_history(&history_path);
+
+                        // 发送给 Agent
+                        let msg_result = tokio::select! {
+                            biased;
+                            _ = tokio::signal::ctrl_c() => {
+                                if session.is_agent_running() {
+                                    session.interrupt_agent();
+                                    println!("\n[中断] 正在取消当前推理...");
+                                    while session.is_agent_running() {
+                                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    }
+                                    continue;
+                                } else {
+                                    println!("\n再见！");
+                                    break;
+                                }
+                            }
+                            r = session.process_user_message(&full_input) => r,
+                        };
+                        if let Err(e) = msg_result {
+                            println!("[错误] 处理消息失败: {}", e);
+                        }
+                        continue;
+                    }
+
+                    // 累积多行内容
+                    multiline_buffer.push_str(trimmed);
+                    multiline_buffer.push('\n');
+                    continue;
+                }
 
                 // 空输入跳过
                 if trimmed.is_empty() {
+                    continue;
+                }
+
+                // 检测多行输入开始（以 ``` 或 ''' 开头）
+                if trimmed == "```" || trimmed == "'''" {
+                    in_multiline = true;
+                    multiline_buffer = String::new();
+                    println!("[多行输入模式] 输入 ``` 或 ''' 或 -- 结束多行输入");
                     continue;
                 }
 
@@ -5386,7 +5930,8 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
     }
 
     // 会话结束，自动保存到持久化存储（防止数据丢失）
-    if !session.messages.is_empty() {
+    // 仅在 --no-save 未设置时保存
+    if !session.messages.is_empty() && !session.no_save {
         let session_id = session.session_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         match cncoder_core::session_store::SessionStore::default_path() {
             Ok(store) => {
@@ -5432,7 +5977,7 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
     }
 
     // 会话结束，提取记忆到 DreamingEngine
-    if !session.messages.is_empty() {
+    if !session.messages.is_empty() && !session.no_save {
         let mut dreaming = DreamingEngine::new(DreamingConfig::default(), &session.project_dir);
         let session_id = uuid::Uuid::new_v4().to_string();
         let new_memories = dreaming.extract_from_session(&session.messages, &session_id);
@@ -5445,7 +5990,10 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
     // 正常退出时清除快照，避免下次启动误触发恢复。
     // 仅当进程异常终止（panic/被 kill/断电）时快照才会残留，
     // 下次启动通过 is_crash_recovery() 检测残留快照的 PID 是否已不存活来判定崩溃。
-    cncoder_core::clear_snapshot();
+    // --no-save 模式下不清除，以便后续可恢复
+    if !session.no_save {
+        cncoder_core::clear_snapshot();
+    }
 
     Ok(())
 }

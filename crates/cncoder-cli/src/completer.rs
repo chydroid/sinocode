@@ -22,7 +22,8 @@ use std::cell::RefCell;
 /// 与 handle_slash_command 中的 match 分支保持一致。
 /// 每个元素是 (命令名, 简短描述)。
 const BUILTIN_COMMANDS: &[(&str, &str)] = &[
-    ("/help", "显示帮助信息"),
+    ("/help", "显示帮助信息（/help <cmd> 查看特定命令详细帮助）"),
+    ("/history", "显示最近使用的命令历史"),
     ("/exit", "退出 CnCoder"),
     ("/quit", "退出 CnCoder"),
     ("/model", "切换模型"),
@@ -46,7 +47,7 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/rewind", "回滚到指定检查点"),
     ("/undo", "撤销最近一次写操作"),
     ("/redo", "重做最近一次被撤销的操作"),
-    ("/test", "测试驱动修复循环（运行测试→失败→修复→重试）"),
+    ("/test", "测试驱动修复循环"),
     ("/checkpoints", "列出所有检查点"),
     ("/save", "保存当前会话"),
     ("/sessions", "列出所有已保存的会话"),
@@ -56,12 +57,19 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/tasks", "列出所有定时任务"),
     ("/style", "设置输出风格"),
     ("/batch", "并行执行多个任务"),
-    ("/export", "导出当前会话为 Markdown"),
+    ("/export", "导出当前会话为 Markdown/JSON"),
     ("/context", "显示上下文使用情况"),
     ("/cost", "显示 Token 用量与成本估算"),
     ("/tools-audit", "审计工具 Token 成本"),
+    ("/diff", "显示 Git 变更"),
+    ("/changes", "显示当前会话修改的文件"),
     ("/agents", "列出自定义 Agent"),
     ("/agent", "调用自定义 Agent"),
+    ("/plugin", "插件/技能管理"),
+    ("/permissions", "权限规则管理"),
+    ("/memory", "记忆文件管理"),
+    ("/hooks", "Hooks 配置查看"),
+    ("/mcp", "MCP 服务器管理"),
 ];
 
 /// 斜杠命令补全器

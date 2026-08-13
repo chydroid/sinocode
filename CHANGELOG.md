@@ -4,6 +4,22 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.61] - 2026-08-14
+
+### 新增
+- CLI 多行输入支持（输入 ` ``` ` 或 ` ''' ` 进入多行模式）
+- `/help <cmd>` 详细帮助（每个命令都有详细用法说明）
+- `/history` 显示最近使用的命令历史
+- `--no-save` 标志（退出时不自动保存会话）
+- `--output <file>` 标志（将单次执行输出写入文件）
+- `--output <file>` 标志（将 headless 模式输出写入文件为 JSON）
+- 思考进度指示器（Spinner 动画，2秒无输出时显示）
+- `--verbose` 详细模式（显示 AgentLoop 状态变更、迭代进度、完整思考内容）
+
+### 修复
+- `--no-save` 标志现在实际跳过会话保存和记忆提取
+- 更新 completer 补全列表，覆盖所有斜杠命令
+
 ## [1.0.60] - 2026-08-14
 
 ### 变更
