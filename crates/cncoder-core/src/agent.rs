@@ -3116,10 +3116,38 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         // 构建当前工具列表并锁定快照
-        let tools = self.tools.clone();
+        let tools = self.deduplicate_tools(self.tools.clone());
+        let original_count = self.tools.len();
+        let dedup_count = original_count - tools.len();
+        if dedup_count > 0 {
+            warn!(
+                "工具列表发现 {} 个重复名称，已自动去重（原始 {} 个，去重后 {} 个）",
+                dedup_count, original_count, tools.len()
+            );
+        }
         info!("锁定工具列表（{} 个工具）以保持 cache 稳定性", tools.len());
         self.locked_tools = Some(tools.clone());
         tools
+    }
+
+    /// 对工具列表按名称去重（保留首次出现的工具）
+    ///
+    /// 防止 MCP 工具注册或刷新过程中出现重复名称导致 API 报错 `Tool names must be unique`。
+    fn deduplicate_tools(&self, tools: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
+        let mut seen = HashSet::new();
+        let mut result = Vec::with_capacity(tools.len());
+        for tool in tools {
+            if seen.insert(tool.function.name.clone()) {
+                result.push(tool);
+            }
+        }
+        result
+    }
+
+    /// 对 self.tools 原地按名称去重（保留首次出现的工具）
+    fn deduplicate_tools_in_place(&mut self) {
+        let mut seen = HashSet::new();
+        self.tools.retain(|tool| seen.insert(tool.function.name.clone()));
     }
 
     /// 检测 registry 中是否有 locked 快照里没有的 mcp__ 工具
@@ -3232,6 +3260,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         // ToolRegistry 使用 RwLock 实现内部可变性，无需 Arc::get_mut
                         // 先移除该服务器之前注册的 MCP 工具
                         self.executor.registry().unregister_mcp_tools(&server_name);
+
+                        // 从 self.tools 中移除该服务器旧的工具定义，避免重复导致 API 报错
+                        self.tools.retain(|t| {
+                            let prefix = format!("mcp__{}__", server_name);
+                            !t.function.name.starts_with(&prefix)
+                        });
+
                         // 批量注册新的 MCP 工具
                         self.executor.registry().register_mcp_tools(mcp_tools.clone(), &server_name);
 
@@ -3284,6 +3319,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
         }
 
+        // 最终去重：确保 self.tools 中没有重复的工具名称
+        let before = self.tools.len();
+        self.deduplicate_tools_in_place();
+        let after = self.tools.len();
+        if after < before {
+            warn!(
+                "refresh_mcp_tools 最终去重移除了 {} 个重复工具（{} → {}）",
+                before - after,
+                before,
+                after
+            );
+        }
+
         // 借鉴 jcode `locked_tools`：MCP 工具列表变化后解锁快照，
         // 让下次推理重建工具列表（这通常发生在初始化阶段或显式 reload）
         if self.locked_tools.is_some() {
@@ -3303,6 +3351,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         cached_tools: &[cncoder_tools::mcp::McpTool],
     ) {
         self.executor.registry().unregister_mcp_tools(server_name);
+
+        // 从 self.tools 中移除该服务器旧的工具定义，避免重复
+        self.tools.retain(|t| {
+            let prefix = format!("mcp__{}__", server_name);
+            !t.function.name.starts_with(&prefix)
+        });
         self.executor
             .registry()
             .register_mcp_tools(cached_tools.to_vec(), server_name);

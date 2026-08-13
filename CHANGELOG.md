@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.57] - 2026-08-13
+
+### 修复
+- 修复 MCP 工具注册时 `tool_definitions` 返回的工具有重复名称导致模型 API 报错 `Tool names must be unique`：在 `tool_definitions` 和 `refresh_mcp_tools` 中增加名称去重逻辑，确保发送给模型的工具列表始终无重复
+- `tool_definitions` 锁定快照前先按名称去重，`refresh_mcp_tools` 结束后执行最终去重校验
+
+## [1.0.56] - 2026-08-13
+
+### 修复
+- 修复 MCP 工具重复注册导致模型 API 报错 `Tool names must be unique`：`refresh_mcp_tools` 和 `register_mcp_tools_from_cache` 在重新获取 MCP 工具前未从 `self.tools` 移除该服务器旧的工具定义
+- 修复 Brave Search 示例缺少 API Key 说明
+
 ## [1.0.55] - 2026-08-13
 
 ### 修复
