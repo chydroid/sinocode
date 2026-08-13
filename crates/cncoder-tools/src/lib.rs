@@ -8,6 +8,7 @@
 
 pub mod api_doc;
 pub mod batch;
+pub mod builtin_mcp;
 pub mod dep_analyzer;
 pub mod error;
 pub mod executor;

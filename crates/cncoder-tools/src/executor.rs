@@ -1214,6 +1214,22 @@ impl ToolExecutor {
         let server_name = parts[1];
         let actual_tool_name = parts[2];
 
+        // 内置 MCP 工具：直接路由到内置处理器，无需外部 MCP 客户端
+        // 工具名格式: mcp__builtin_{server}__{tool}，如 mcp__builtin_memory__remember
+        if server_name.starts_with("builtin_") {
+            debug!(
+                "execute_mcp_tool: 路由到内置 MCP 处理器，服务器='{}'，工具='{}'",
+                server_name, actual_tool_name
+            );
+            return crate::builtin_mcp::execute_builtin_tool(
+                server_name,
+                actual_tool_name,
+                args,
+                &self.context,
+            )
+            .await;
+        }
+
         // 通过 mcp_clients 调用
         // clone Arc 后立即释放 RwLockReadGuard，避免 guard 跨 await 持有（非 Send）
         let mcp_clients = {

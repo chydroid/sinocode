@@ -77,6 +77,9 @@ pdf-extract = "0.7"
 # 临时文件安全创建（防 symlink 攻击）
 tempfile = { workspace = true }
 
+# SQLite 数据库查询（内置 SQLite MCP 服务器）
+rusqlite = { workspace = true }
+
 # 编码检测/解码（命令输出在中文 Windows 上常为 GBK/cp936，需多编码回退避免乱码）
 encoding_rs = "0.8"
 

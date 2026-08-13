@@ -4,6 +4,28 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.49] - 2026-08-13
+
+### 新增：内置 MCP 服务器系统（Memory / GitHub / SQLite / Filesystem）
+
+> 新增 4 个内置 MCP 服务器，以原生 Rust 实现，无需外部子进程或配置，开箱即用。
+
+#### 新增内容
+
+- **内置 MCP 架构**：新增 `builtin_mcp.rs` 模块，实现内置 MCP 服务器注册与执行路由
+- **Memory MCP**（`builtin_memory`）：跨会话持久化记忆系统，支持 `remember`/`recall`/`forget`/`list_memories`/`search_memories` 5 个工具，数据存储在 `~/.cncoder/builtin-memory.json`
+- **GitHub MCP**（`builtin_github`）：GitHub API 集成，支持 `list_repos`/`list_issues`/`get_issue`/`search_code`/`list_pull_requests`/`get_pull_request`/`create_issue` 7 个工具，支持 `GITHUB_TOKEN` 环境变量认证
+- **SQLite MCP**（`builtin_sqlite`）：SQLite 数据库只读查询，支持 `query`/`list_tables`/`describe_table`/`list_databases` 4 个工具，参数化查询防注入
+- **Filesystem MCP**（`builtin_filesystem`）：沙箱化文件访问，支持 `read_file`/`list_directory`/`search_files`/`get_file_info`/`read_file_lines` 5 个工具，限制在项目目录内
+
+#### 修改文件
+
+- `crates/cncoder-tools/src/builtin_mcp.rs`：新增，实现 4 个内置 MCP 服务器共 21 个工具
+- `crates/cncoder-tools/src/executor.rs`：在 `execute_mcp_tool` 中添加 `builtin_` 前缀路由
+- `crates/cncoder-tools/src/registry.rs`：在 `register_builtin_tools` 中注册内置 MCP 工具
+- `crates/cncoder-tools/src/lib.rs`：导出 `builtin_mcp` 模块
+- `crates/cncoder-tools/Cargo.toml`：添加 `rusqlite` 依赖
+
 ## [1.0.48] - 2026-08-12
 
 ### 新增：权限模式自动联动工具权限策略
