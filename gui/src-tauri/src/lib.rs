@@ -7461,10 +7461,36 @@ async fn install_mcp_skill(
         return Err(format!("MCP 命令 '{}' 被识别为危险命令", command));
     }
 
-    // 1. 创建 MCP 客户端配置
+    // 0.5 解析命令路径，提供友好的未找到提示
+    let resolved_command = resolve_command_path(&command).await.map_err(|_| {
+        let node_msg = if command.contains("npx") || command.contains("node") {
+            "\n   - 安装 Node.js：https://nodejs.org/ （npx 随 Node.js 自动安装）"
+        } else if command.contains("python") || command.contains("uvx") {
+            "\n   - 安装 Python：https://www.python.org/downloads/"
+        } else {
+            ""
+        };
+        format!(
+            "命令 '{command}' 未找到（program not found）。\
+             {node_msg}\n\n\
+             💡 解决办法：\n\
+             1. 在终端中执行 `where {command}`（Windows）或 `which {command}`（macOS/Linux）确认命令是否安装\n\
+             2. 如果终端中可执行，但 CnCoder 中找不到，请使用完整路径代替：\n\
+             {}\n\
+             3. 添加后重启 CnCoder 即可生效",
+            if cfg!(target_os = "windows") {
+                format!("   示例：`C:\\Program Files\\nodejs\\npx.cmd` 或 `C:\\Users\\{}\\AppData\\Roaming\\npm\\npx.cmd`",
+                    std::env::var("USERNAME").as_deref().unwrap_or("用户名"))
+            } else {
+                "   示例：`/usr/local/bin/npx` 或 `$(which npx)`".to_string()
+            }
+        )
+    })?;
+
+    // 1. 创建 MCP 客户端配置（使用解析后的完整路径）
     let config = McpServerConfig {
         name: name.clone(),
-        command,
+        command: resolved_command,
         args,
         env,
     };
@@ -7526,6 +7552,89 @@ async fn install_mcp_skill(
         "tool_count": tool_count,
         "message": format!("MCP 服务器 '{}' 安装成功，注册了 {} 个工具", name, tool_count),
     }))
+}
+
+/// 解析命令路径：在 PATH 中查找可执行文件的完整路径
+///
+/// 如果命令已经是绝对路径，直接检查是否存在。
+/// 否则使用 `where.exe`（Windows）或 `which`（Unix）搜索 PATH。
+async fn resolve_command_path(command: &str) -> Result<String, String> {
+    // 如果是绝对路径，直接检查文件是否存在
+    let path = std::path::Path::new(command);
+    if path.is_absolute() {
+        if path.exists() {
+            return Ok(command.to_string());
+        }
+        return Err(format!("路径不存在: {}", command));
+    }
+
+    // 检查命令是否包含路径分隔符（如 "./npx"、"bin/npx"）
+    if command.contains('/') || (cfg!(target_os = "windows") && command.contains('\\')) {
+        let path = std::path::Path::new(command);
+        if path.exists() {
+            return Ok(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_string());
+        }
+        return Err(format!("路径不存在: {}", command));
+    }
+
+    // 使用系统工具搜索 PATH
+    #[cfg(target_os = "windows")]
+    {
+        let output = tokio::process::Command::new("where.exe")
+            .arg(command)
+            .output()
+            .await
+            .map_err(|e| format!("无法执行 where.exe: {}", e))?;
+
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let first_line = stdout.lines().next().unwrap_or("").trim();
+            if !first_line.is_empty() {
+                return Ok(first_line.to_string());
+            }
+        }
+        // where.exe 没找到，再尝试常见 npm 安装路径
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Default".to_string());
+        let npm_paths = vec![
+            format!("{}\\AppData\\Roaming\\npm\\{}.cmd", home, command),
+            format!("{}\\AppData\\Roaming\\npm\\{}.exe", home, command),
+            format!("C:\\Program Files\\nodejs\\{}.cmd", command),
+            format!("C:\\Program Files\\nodejs\\{}.exe", command),
+            format!("C:\\Program Files\\nodejs\\{}.cmd", command),
+        ];
+        for p in &npm_paths {
+            if std::path::Path::new(p).exists() {
+                return Ok(p.clone());
+            }
+        }
+        // 尝试 PATHEXT 扩展名
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        for ext in pathext.split(';') {
+            let p = format!("{}{}", command, ext.to_lowercase());
+            if std::path::Path::new(&p).exists() {
+                return Ok(p);
+            }
+        }
+        Err("未在 PATH 中找到命令".to_string())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let output = tokio::process::Command::new("which")
+            .arg(command)
+            .output()
+            .await
+            .map_err(|e| format!("无法执行 which: {}", e))?;
+
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let first_line = stdout.lines().next().unwrap_or("").trim();
+            if !first_line.is_empty() {
+                return Ok(first_line.to_string());
+            }
+        }
+        Err("未在 PATH 中找到命令".to_string())
+    }
 }
 
 /// 重新加载 MCP 服务器
