@@ -7428,6 +7428,65 @@ async fn get_mcp_server_status(
     Ok(statuses)
 }
 
+/// 获取 MCP 配置文件路径
+fn mcp_config_path() -> Result<std::path::PathBuf, String> {
+    let config_dir = dirs::config_dir()
+        .ok_or_else(|| "无法获取配置目录".to_string())?
+        .join("cncoder");
+    std::fs::create_dir_all(&config_dir).map_err(|e| format!("创建配置目录失败: {}", e))?;
+    Ok(config_dir.join("mcp_servers.json"))
+}
+
+/// 保存 MCP 服务器配置列表
+async fn save_mcp_configs(configs: &[McpServerConfig]) -> Result<(), String> {
+    let path = mcp_config_path()?;
+    let json = serde_json::to_string_pretty(configs).map_err(|e| format!("序列化 MCP 配置失败: {}", e))?;
+    // 使用原子写入避免文件损坏
+    let tmp_path = path.with_extension("json.tmp");
+    tokio::fs::write(&tmp_path, &json).await.map_err(|e| format!("写入 MCP 配置失败: {}", e))?;
+    tokio::fs::rename(&tmp_path, &path).await.map_err(|e| format!("重命名 MCP 配置失败: {}", e))?;
+    Ok(())
+}
+
+/// 加载 MCP 服务器配置列表
+async fn load_mcp_configs() -> Vec<McpServerConfig> {
+    let path = match mcp_config_path() {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    if !path.exists() {
+        return Vec::new();
+    }
+    match tokio::fs::read_to_string(&path).await {
+        Ok(json) => {
+            serde_json::from_str(&json).unwrap_or_else(|e| {
+                tracing::warn!("解析 MCP 配置失败: {}", e);
+                Vec::new()
+            })
+        }
+        Err(e) => {
+            tracing::warn!("读取 MCP 配置失败: {}", e);
+            Vec::new()
+        }
+    }
+}
+
+/// 添加或更新 MCP 服务器配置（持久化）
+async fn add_mcp_config(config: McpServerConfig) -> Result<(), String> {
+    let mut configs = load_mcp_configs().await;
+    // 替换同名的旧配置
+    configs.retain(|c| c.name != config.name);
+    configs.push(config);
+    save_mcp_configs(&configs).await
+}
+
+/// 删除 MCP 服务器配置（持久化）
+async fn remove_mcp_config(name: &str) -> Result<(), String> {
+    let mut configs = load_mcp_configs().await;
+    configs.retain(|c| c.name != name);
+    save_mcp_configs(&configs).await
+}
+
 /// 安装 MCP Skill（带 dry-run 验证）
 ///
 /// 启动 MCP 服务器并调用 list_tools 验证连接是否正常。
@@ -7487,20 +7546,6 @@ async fn install_mcp_skill(
         )
     })?;
 
-    // 1.1 Windows 上 .cmd/.bat 文件不能直接 CreateProcess
-    //     需要经由 cmd.exe /c 执行，否则报 "%1 不是有效的 Win32 应用程序"
-    #[cfg(target_os = "windows")]
-    let (resolved_command, args) = {
-        let lower = resolved_command.to_lowercase();
-        if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-            let mut new_args = vec!["/c".to_string(), resolved_command];
-            new_args.extend(args.into_iter());
-            ("cmd.exe".to_string(), new_args)
-        } else {
-            (resolved_command, args)
-        }
-    };
-
     // 2. 创建 MCP 客户端配置（使用解析后的完整路径）
     let config = McpServerConfig {
         name: name.clone(),
@@ -7510,7 +7555,7 @@ async fn install_mcp_skill(
     };
 
     // 2. 创建并启动客户端（带 30 秒超时）
-    let mut client = McpClient::new(config);
+    let mut client = McpClient::new(config.clone());
     client.set_server_name(name.clone());
 
     let start_timeout = std::time::Duration::from_secs(30);
@@ -7552,6 +7597,11 @@ async fn install_mcp_skill(
     {
         let mut clients = state.mcp_clients.lock().await;
         clients.push(Arc::new(Mutex::new(client)));
+    }
+
+    // 5.5 持久化 MCP 服务器配置
+    if let Err(e) = add_mcp_config(config).await {
+        tracing::warn!("保存 MCP 配置失败: {}", e);
     }
 
     tracing::info!(
@@ -7754,6 +7804,10 @@ async fn uninstall_mcp_server(
         }
         let registry = state.executor.registry();
         registry.unregister_mcp_tools(&name);
+        // 从持久化配置中删除
+        if let Err(e) = remove_mcp_config(&name).await {
+            tracing::warn!("删除 MCP 配置失败: {}", e);
+        }
         tracing::info!("已卸载 MCP 服务器: {}", name);
         Ok(serde_json::json!({
             "success": true,
@@ -8841,6 +8895,50 @@ pub fn run() {
             let sessions_dir = sessions_dir_for_setup.clone();
             move |app| {
                 app_state_for_setup.set_app_handle(app.handle().clone());
+
+                // 加载持久化的 MCP 服务器配置
+                let app_state_mcp = app_state_for_setup.clone();
+                tauri::async_runtime::spawn(async move {
+                    let configs = load_mcp_configs().await;
+                    if configs.is_empty() {
+                        return;
+                    }
+                    tracing::info!("正在加载 {} 个持久化的 MCP 服务器", configs.len());
+                    // 加载工具注册表需要先获取 executor，再修改
+                    let executor = app_state_mcp.executor.clone();
+                    let mcp_clients = app_state_mcp.mcp_clients.clone();
+                    for config in configs {
+                        let mut client = McpClient::new(config.clone());
+                        client.set_server_name(config.name.clone());
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(30),
+                            client.start(),
+                        ).await {
+                            Ok(Ok(())) => {
+                                // 成功启动，注册工具
+                                match client.list_tools().await {
+                                    Ok(tools) => {
+                                        let count = tools.len();
+                                        executor.registry().register_mcp_tools(tools, &config.name);
+                                        mcp_clients.lock().await.push(Arc::new(Mutex::new(client)));
+                                        tracing::info!("MCP 服务器 '{}' 启动成功（{} 个工具）", config.name, count);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("MCP 服务器 '{}' list_tools 失败: {}", config.name, e);
+                                        let _ = client.stop().await;
+                                    }
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!("MCP 服务器 '{}' 启动失败: {}", config.name, e);
+                            }
+                            Err(_) => {
+                                tracing::warn!("MCP 服务器 '{}' 启动超时", config.name);
+                            }
+                        }
+                    }
+                });
+
                 // G19: 启动会话备份清理任务（每小时一次）
                 //
                 // 注意：Tauri setup 钩子是同步闭包，不在 Tokio runtime guard 上下文中，

@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.54] - 2026-08-13
+
+### 新增
+- MCP 配置持久化：安装/卸载 MCP 服务器后自动保存/删除配置，重启后自动恢复
+- 持久化 MCP 服务器在应用启动时自动加载并连接（30 秒超时）
+
+### 修复
+- 移除 `cmd.exe /c` 包装代码：`resolve_command_path` 已返回正确路径，`Command::new` 可直接处理 `.cmd` 文件
+- 修复前端 MCP 列表显示：以 `get_mcp_server_status` 返回的数据为主要来源，`list_plugins` 仅用于获取内置 MCP 服务器
+
 ## [1.0.53] - 2026-08-13
 
 ### 修复

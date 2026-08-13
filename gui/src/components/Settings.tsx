@@ -795,11 +795,7 @@ export default function Settings({ onClose }: SettingsProps) {
   const loadMcpServers = useCallback(async () => {
     setMcpLoading(true);
     try {
-      const plugins = await invoke<Array<{ name: string; description: string; enabled: boolean }>>("list_plugins");
-      const mcpPlugins = plugins.filter(p => p.name.startsWith("mcp:"));
-
-      // 并行拉取真实连接状态（含 tool_count / latency）
-      let statusMap: Map<string, { connected: boolean; tool_count: number; latency_ms: number | null }> = new Map();
+      // 1. 获取 MCP 服务器真实状态（包含已安装的 MCP 服务器）
       let statuses: Array<{
         name: string;
         connected: boolean;
@@ -815,13 +811,20 @@ export default function Settings({ onClose }: SettingsProps) {
           transport: string;
           latency_ms: number | null;
         }>>("get_mcp_server_status");
-        statusMap = new Map(statuses.map(s => [s.name, { connected: s.connected, tool_count: s.tool_count, latency_ms: s.latency_ms }]));
       } catch (err) {
         console.error("Failed to get MCP server status:", err);
       }
 
+      // 2. 获取插件列表（用于内置 MCP 服务器过滤）
+      const plugins = await invoke<Array<{ name: string; description: string; enabled: boolean }>>("list_plugins");
+      const mcpPlugins = plugins.filter(p => p.name.startsWith("mcp:"));
+
       if (!mountedRef.current) return;
 
+      // 3. 构建所有 MCP 服务器列表
+      const statusMap = new Map(statuses.map(s => [s.name, s]));
+      
+      // 先从插件列表获取 MCP 服务器（兼容旧格式）
       const servers: McpServerInfo[] = mcpPlugins.map(p => {
         const name = p.name.replace("mcp:", "");
         const cmdMatch = p.description.match(/\(([^)]+)\)/);
@@ -836,6 +839,22 @@ export default function Settings({ onClose }: SettingsProps) {
           toolCount: realStatus?.tool_count ?? 0,
         };
       });
+
+      // 再从状态列表获取已安装的 MCP 服务器（持久化 MCP 服务器）
+      const installedNames = new Set(servers.map(s => s.name));
+      for (const status of statuses) {
+        if (!installedNames.has(status.name) && status.transport !== "builtin") {
+          servers.push({
+            name: status.name,
+            command: status.transport === "stdio" ? "npx" : status.transport,
+            args: [],
+            env: {},
+            status: status.connected ? "online" as const : "offline" as const,
+            toolCount: status.tool_count,
+          });
+        }
+      }
+
       setMcpServers(servers);
 
       // 提取内置 MCP 服务器（transport 为 "builtin"）
