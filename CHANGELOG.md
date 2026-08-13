@@ -4,6 +4,11 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.55] - 2026-08-13
+
+### 修复
+- 替换 Puppeteer MCP 示例：`@ratiofu/mcp-puppeteer` 在 Windows + Node.js v24 上有 ESM 加载 bug（`import()` 未使用 `pathToFileURL`），改用 `mcp-server-npm-search`
+
 ## [1.0.54] - 2026-08-13
 
 ### 新增
