@@ -92,8 +92,8 @@ export default function TitleBar({
         </span>
       </div>
 
-      {/* 中间：工具栏按钮（非拖拽区域） */}
-      <div className="flex items-center gap-1 shrink-0 px-2" data-tauri-drag-region="false">
+      {/* 中间：工具栏按钮（Tauri 自动排除交互元素，无需手动标记） */}
+      <div className="flex items-center gap-1 shrink-0 px-2">
         <button
           onClick={onToggleDashboard}
           className={`p-1.5 rounded transition-colors ${
