@@ -89,7 +89,7 @@ const en: TranslationDict = {
   "chat.send.failed": "Failed to send message",
   "chat.approval.failed": "Failed to submit approval",
 
-  "chat.summary.title": "Task Summary",
+  "chat.summary.title": "File Changes",
   "chat.summary.counts": "{total} files ({modified} modified · {added} added · {deleted} deleted)",
   "chat.summary.acceptAll": "Accept all",
   "chat.summary.revertAll": "Revert all",

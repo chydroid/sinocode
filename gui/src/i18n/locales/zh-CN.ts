@@ -88,7 +88,7 @@ const zhCN = {
   "chat.approval.failed": "提交审批失败",
 
   // 任务完成总结
-  "chat.summary.title": "任务完成总结",
+  "chat.summary.title": "文件变动",
   "chat.summary.counts": "共 {total} 个文件（修改 {modified} · 新增 {added} · 删除 {deleted}）",
   "chat.summary.acceptAll": "全部接受",
   "chat.summary.revertAll": "全部还原",

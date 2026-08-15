@@ -305,6 +305,16 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
         width: 0.375rem; height: 0.375rem; margin-top: 0.62em; border-radius: 9999px;
         background: var(--text-tertiary); opacity: 0.7;
       }
+      /* Markdown 表格：细边框 + 交替行色 */
+      .md-table { border-collapse: collapse; width: 100%; margin: 0.75rem 0; font-size: 0.8125rem; }
+      .md-table th, .md-table td {
+        border: 1px solid var(--border); padding: 0.4rem 0.6rem; text-align: left;
+      }
+      .md-table th {
+        font-weight: 500; background: var(--surface-hover);
+      }
+      .md-table tbody tr:nth-child(even) { background: var(--surface-hover); }
+      .md-table tbody tr:nth-child(odd) { background: transparent; }
     `}</style>
     <ReactMarkdown
       components={{
@@ -351,6 +361,14 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
         },
         li(_props) {
           return <li className="md-list-li">{_props.children}</li>;
+        },
+        // Markdown 表格：细边框 + 交替行色
+        table({ children, ...props }) {
+          return (
+            <div className="overflow-x-auto">
+              <table className="md-table" {...props}>{children}</table>
+            </div>
+          );
         },
         // 检测 Git 仓库链接（GitHub/GitLab/Bitbucket），在链接旁渲染「安装 skill」按钮
         a({ href, children, ...props }) {
@@ -639,6 +657,31 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
   const refresh = useCallback(async () => {
     try {
       const data = await invoke<SessionChangesDto>("get_session_changes");
+      // 文件去重：如果同一文件同时出现相对路径和绝对路径，保留相对路径
+      if (data.files.length > 1) {
+        const seen = new Set<string>();
+        const deduped: SessionFileChangeDto[] = [];
+        for (const f of data.files) {
+          // 用正斜杠统一路径分隔符
+          const normalized = f.filePath.replace(/\\/g, "/");
+          // 提取最后一段作为 key（相同文件名视为同一文件）
+          const key = normalized.split("/").filter(Boolean).pop() || normalized;
+          if (!seen.has(key)) {
+            seen.add(key);
+            deduped.push({ ...f, filePath: normalized });
+          }
+        }
+        data.files = deduped;
+        // 重新统计文件变更类型
+        data.modifiedCount = 0;
+        data.addedCount = 0;
+        data.deletedCount = 0;
+        for (const f of deduped) {
+          if (f.diffType === "Added") data.addedCount++;
+          else if (f.diffType === "Deleted") data.deletedCount++;
+          else data.modifiedCount++;
+        }
+      }
       setChanges(data);
     } catch (e) {
       console.error("加载会话文件变更失败:", e);
@@ -734,18 +777,18 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
           <button
             onClick={handleAcceptAll}
             disabled={busy}
-            className="flex items-center gap-1 px-2 py-1 rounded bg-success/20 text-success hover:bg-success/30 transition-colors disabled:opacity-50"
+            title={t("chat.summary.acceptAll")}
+            className="flex items-center justify-center w-6 h-6 rounded bg-success/20 text-success hover:bg-success/30 transition-colors disabled:opacity-50"
           >
-            <FiCheck className="w-3 h-3" />
-            {t("chat.summary.acceptAll")}
+            <FiCheck className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={handleRevertAll}
             disabled={busy}
-            className="flex items-center gap-1 px-2 py-1 rounded bg-error/20 text-error hover:bg-error/30 transition-colors disabled:opacity-50"
+            title={t("chat.summary.revertAll")}
+            className="flex items-center justify-center w-6 h-6 rounded bg-error/20 text-error hover:bg-error/30 transition-colors disabled:opacity-50"
           >
-            <FiRotateCcw className="w-3 h-3" />
-            {t("chat.summary.revertAll")}
+            <FiRotateCcw className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
@@ -778,11 +821,10 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
                   <button
                     onClick={() => handleRevertFile(f.filePath)}
                     disabled={busy}
-                    className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-error/15 text-error hover:bg-error/25 transition-colors shrink-0 disabled:opacity-50"
+                    className="flex items-center justify-center w-5 h-5 rounded bg-error/15 text-error hover:bg-error/25 transition-colors shrink-0 disabled:opacity-50"
                     title={t("chat.summary.revertFileTip")}
                   >
                     <FiRotateCcw className="w-3 h-3" />
-                    {t("chat.summary.revertFile")}
                   </button>
                 </div>
                 {isOpen && d && (
