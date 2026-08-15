@@ -1519,7 +1519,7 @@ impl PromptBuilder {
                 call_type: "function".to_string(),
                 function: FunctionCall {
                     name: "read_file".to_string(),
-                    arguments: r#"{"file_path":"/home/user/project/src/main.rs"}"#.to_string(),
+                    arguments: r#"{"file_path":"src/main.rs"}"#.to_string(),
                 },
             }],
         );
@@ -1534,13 +1534,13 @@ impl PromptBuilder {
                 call_type: "function".to_string(),
                 function: FunctionCall {
                     name: "edit_file".to_string(),
-                    arguments: r#"{"file_path":"/home/user/project/src/main.rs","old_string":"fn main() {\n    println!(\"Hello\");\n}","new_string":"fn main() {\n    println!(\"Hello, World!\");\n}"}"#.to_string(),
+                    arguments: r#"{"file_path":"src/main.rs","old_string":"fn main() {\n    println!(\"Hello\");\n}","new_string":"fn main() {\n    println!(\"Hello, World!\");\n}"}"#.to_string(),
                 },
             }],
         );
         let ex1_tool_2 = ChatMessage::tool_result(
             "call_fewshot_1_2",
-            "已将 /home/user/project/src/main.rs 中的文本替换成功。",
+            "已将 src/main.rs 中的文本替换成功。",
         );
 
         // ----- 示例 2：并行搜索（同时调用两个只读工具）-----
@@ -1553,7 +1553,7 @@ impl PromptBuilder {
                     call_type: "function".to_string(),
                     function: FunctionCall {
                         name: "grep_search".to_string(),
-                        arguments: r#"{"pattern":"fn\\s+parse_config","path":"/home/user/project","glob":"*.rs"}"#.to_string(),
+                        arguments: r#"{"pattern":"fn\\s+parse_config","path":".","glob":"*.rs"}"#.to_string(),
                     },
                 },
                 ToolCall {
@@ -1561,7 +1561,7 @@ impl PromptBuilder {
                     call_type: "function".to_string(),
                     function: FunctionCall {
                         name: "search_files".to_string(),
-                        arguments: r#"{"pattern":"**/config*.rs","path":"/home/user/project"}"#.to_string(),
+                        arguments: r#"{"pattern":"**/config*.rs","path":"."}"#.to_string(),
                     },
                 },
             ],

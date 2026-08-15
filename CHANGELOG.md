@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.72] - 2026-08-15
+
+### 修复
+- 修复 few-shot 示例中硬编码的 Linux 绝对路径导致 AI 误以为在 Linux 环境的问题：所有示例工具调用参数中的 `/home/user/project/` 前缀和 `/home/user/project` 路径已改为相对路径 `src/main.rs` 和 `.`
+- 在系统提示词的环境信息中新增操作系统类型（Windows/Linux/macOS）和项目目录路径，避免 AI 对运行环境做出错误假设
+
 ## [1.0.71] - 2026-08-15
 
 ### 修复

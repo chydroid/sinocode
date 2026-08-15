@@ -6338,11 +6338,21 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             semi_parts.push(style_instruction);
         }
 
-        // 注入会话级日期信息（对标 MiMo-Code 的 prompt cache 优化）
+        // 注入会话级环境信息（对标 MiMo-Code 的 prompt cache 优化）
         // 使用会话创建时间而非每次推理的当前时间，确保系统提示词在会话期间保持不变，
         // 提高 prompt cache 命中率。日期粒度到天，避免时间变化影响缓存。
+        let os_name = std::env::consts::OS;
+        let os_display = match os_name {
+            "windows" => "Windows",
+            "linux" => "Linux",
+            "macos" => "macOS",
+            other => other,
+        };
+        let project_root_str = self.project_root.to_string_lossy();
         semi_parts.push(format!(
-            "\n\n--- 环境信息 ---\n当前日期: {} (会话开始时间，不会随推理更新)",
+            "\n\n--- 环境信息 ---\n操作系统: {}\n项目目录: {}\n当前日期: {} (会话开始时间，不会随推理更新)",
+            os_display,
+            project_root_str,
             self.session_created_at.format("%Y-%m-%d")
         ));
 
