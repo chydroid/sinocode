@@ -305,341 +305,347 @@ export default function Dashboard() {
         </button>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 auto-rows-auto items-start gap-6">
-        {/* Token 使用统计 */}
-        <div className="bg-surface-secondary rounded-lg border border-border p-4">
-          <div className="flex items-center gap-2 mb-4">
-            <FiTrendingUp className="w-5 h-5 text-accent" />
-            <h3 className="text-base font-medium text-text">Token 使用统计</h3>
-          </div>
-
-          {/* 概览数字 */}
-          <div className="grid grid-cols-3 gap-3 mb-4">
-            <div className="bg-surface-active rounded p-3 text-center">
-              <p className="text-xs text-text-secondary mb-1">今日</p>
-              <p className="text-lg font-semibold text-text">
-                {formatTokens(token_usage.today)}
-              </p>
+      <div className="flex gap-6 items-start">
+        {/* 左列：任务进度 + 最近活动 */}
+        <div className="w-[400px] flex-shrink-0 space-y-6">
+          {/* 任务进度 */}
+          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+            <div className="flex items-center gap-2 mb-4">
+              <FiActivity className="w-5 h-5 text-success" />
+              <h3 className="text-base font-medium text-text">任务进度</h3>
             </div>
-            <div className="bg-surface-active rounded p-3 text-center">
-              <p className="text-xs text-text-secondary mb-1">本周</p>
-              <p className="text-lg font-semibold text-text">
-                {formatTokens(token_usage.week)}
-              </p>
-            </div>
-            <div className="bg-surface-active rounded p-3 text-center">
-              <p className="text-xs text-text-secondary mb-1">本月</p>
-              <p className="text-lg font-semibold text-text">
-                {formatTokens(token_usage.month)}
-              </p>
-            </div>
-          </div>
 
-          {/* 柱状图 - 日均用量 */}
-          <p className="text-xs text-text-tertiary mb-2">日均 Token 用量</p>
-          <BarChart
-            data={tokenChartData}
-            maxVal={tokenChartMax}
-          />
-
-          {/* 输入/输出分配 */}
-          <div className="mt-4">
-            <p className="text-xs text-text-tertiary mb-2">
-              输入/输出分配
-            </p>
-            <div className="flex items-center gap-3">
-              <div className="flex-1">
-                <ProgressBar
-                  percent={inputPercent}
-                  color="bg-accent"
-                  label="输入/输出 Token 分配"
-                />
-              </div>
-              <span className="text-xs text-text-secondary w-24 text-right">
-                输入 {formatTokens(token_usage.input_tokens)} / 输出{" "}
-                {formatTokens(token_usage.output_tokens)}
-              </span>
-            </div>
-          </div>
-
-          {/* 缓存命中统计（prompt cache） */}
-          <div className="mt-4 rounded-md bg-surface-active p-3">
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-xs text-text">输入命中（缓存）</span>
-              <span className="text-xs font-semibold text-success">
-                {formatTokens(token_usage.cache_read_tokens ?? 0)} tokens (
-                {totalTokens > 0
-                  ? Math.min(
-                      100,
-                      Math.round(
-                        ((token_usage.cache_read_tokens ?? 0) / totalTokens) *
-                          100
-                      )
-                    )
-                  : 0}
-                %)
-              </span>
-            </div>
-            <ProgressBar
-              percent={
-                totalTokens > 0
-                  ? Math.min(
-                      100,
-                      ((token_usage.cache_read_tokens ?? 0) / totalTokens) *
-                        100
-                    )
-                  : 0
-              }
-              color="bg-success"
-              label="命中缓存的输入 Token 占比"
-            />
-          </div>
-
-          {/* 按模型分类 */}
-          {modelEntries.length > 0 && (
-            <div className="mt-4">
-              <p className="text-xs text-text-tertiary mb-2">按模型分类</p>
-              <div className="space-y-2">
-                {modelEntries.map(([model, tokens]) => (
-                  <div key={model}>
-                    <div className="flex justify-between text-xs mb-1">
-                      <span className="text-text-secondary">{model}</span>
-                      <span className="text-text-secondary">
-                        {formatTokens(tokens)}
+            {tasks.length === 0 ? (
+              <p className="text-sm text-text-tertiary">暂无任务</p>
+            ) : (
+              <div className="space-y-3">
+                {tasks.map((task) => (
+                  <div
+                    key={task.id}
+                    className="bg-surface-active rounded p-3 border border-border/50"
+                  >
+                    <div className="flex items-center gap-2 mb-1">
+                      <TaskStatusIcon status={task.status} />
+                      <span className="text-sm text-text flex-1 truncate">
+                        {task.description}
+                      </span>
+                      <span
+                        className={`text-xs px-2 py-0.5 rounded ${
+                          task.status === "active"
+                            ? "bg-info/15 text-info"
+                            : task.status === "completed"
+                            ? "bg-success/15 text-success"
+                            : "bg-error/15 text-error"
+                        }`}
+                      >
+                        {task.status === "active"
+                          ? "进行中"
+                          : task.status === "completed"
+                          ? "已完成"
+                          : "失败"}
                       </span>
                     </div>
-                    <ProgressBar
-                      percent={(tokens / modelMax) * 100}
-                      color="bg-accent"
-                      label={`Token 使用量：${model}`}
-                    />
+                    <div className="flex items-center justify-between text-xs text-text-tertiary">
+                      <span>
+                        Token 消耗: {formatTokens(task.tokens_used)}
+                      </span>
+                      <span>
+                        {new Date(task.created_at).toLocaleString("zh-CN")}
+                      </span>
+                    </div>
                   </div>
                 ))}
               </div>
-            </div>
-          )}
-        </div>
-
-        {/* 任务进度 */}
-        <div className="bg-surface-secondary rounded-lg border border-border p-4">
-          <div className="flex items-center gap-2 mb-4">
-            <FiActivity className="w-5 h-5 text-success" />
-            <h3 className="text-base font-medium text-text">任务进度</h3>
+            )}
           </div>
 
-          {tasks.length === 0 ? (
-            <p className="text-sm text-text-tertiary">暂无任务</p>
-          ) : (
-            <div className="space-y-3">
-              {tasks.map((task) => (
-                <div
-                  key={task.id}
-                  className="bg-surface-active rounded p-3 border border-border/50"
-                >
-                  <div className="flex items-center gap-2 mb-1">
-                    <TaskStatusIcon status={task.status} />
-                    <span className="text-sm text-text flex-1 truncate">
-                      {task.description}
-                    </span>
-                    <span
-                      className={`text-xs px-2 py-0.5 rounded ${
-                        task.status === "active"
-                          ? "bg-info/15 text-info"
-                          : task.status === "completed"
-                          ? "bg-success/15 text-success"
-                          : "bg-error/15 text-error"
-                      }`}
-                    >
-                      {task.status === "active"
-                        ? "进行中"
-                        : task.status === "completed"
-                        ? "已完成"
-                        : "失败"}
-                    </span>
+          {/* 最近活动 */}
+          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+            <div className="flex items-center gap-2 mb-4">
+              <FiClock className="w-5 h-5 text-info" />
+              <h3 className="text-base font-medium text-text">最近活动</h3>
+            </div>
+
+            {recent_activities.length === 0 ? (
+              <p className="text-sm text-text-tertiary">暂无活动记录</p>
+            ) : (
+              <div className="space-y-2">
+                {recent_activities.map((activity) => (
+                  <div
+                    key={activity.id}
+                    className="flex items-start gap-2 py-2 border-b border-border/30 last:border-0"
+                  >
+                    <ActivityIcon action={activity.action} />
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs text-text-secondary">
+                          {activity.action}
+                        </span>
+                        <span className="text-xs text-text-tertiary truncate">
+                          {activity.target}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 text-xs text-text-tertiary mt-0.5">
+                        <span>
+                          {new Date(activity.timestamp).toLocaleString("zh-CN")}
+                        </span>
+                        <span>
+                          {formatTokens(activity.tokens_used)} tokens
+                        </span>
+                      </div>
+                    </div>
                   </div>
-                  <div className="flex items-center justify-between text-xs text-text-tertiary">
-                    <span>
-                      Token 消耗: {formatTokens(task.tokens_used)}
-                    </span>
-                    <span>
-                      {new Date(task.created_at).toLocaleString("zh-CN")}
-                    </span>
-                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 右列：其余5项 */}
+        <div className="flex-1 space-y-6">
+          {/* Token 使用统计 */}
+          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+            <div className="flex items-center gap-2 mb-4">
+              <FiTrendingUp className="w-5 h-5 text-accent" />
+              <h3 className="text-base font-medium text-text">Token 使用统计</h3>
+            </div>
+
+            {/* 概览数字 */}
+            <div className="grid grid-cols-3 gap-3 mb-4">
+              <div className="bg-surface-active rounded p-3 text-center">
+                <p className="text-xs text-text-secondary mb-1">今日</p>
+                <p className="text-lg font-semibold text-text">
+                  {formatTokens(token_usage.today)}
+                </p>
+              </div>
+              <div className="bg-surface-active rounded p-3 text-center">
+                <p className="text-xs text-text-secondary mb-1">本周</p>
+                <p className="text-lg font-semibold text-text">
+                  {formatTokens(token_usage.week)}
+                </p>
+              </div>
+              <div className="bg-surface-active rounded p-3 text-center">
+                <p className="text-xs text-text-secondary mb-1">本月</p>
+                <p className="text-lg font-semibold text-text">
+                  {formatTokens(token_usage.month)}
+                </p>
+              </div>
+            </div>
+
+            {/* 柱状图 - 日均用量 */}
+            <p className="text-xs text-text-tertiary mb-2">日均 Token 用量</p>
+            <BarChart
+              data={tokenChartData}
+              maxVal={tokenChartMax}
+            />
+
+            {/* 输入/输出分配 */}
+            <div className="mt-4">
+              <p className="text-xs text-text-tertiary mb-2">
+                输入/输出分配
+              </p>
+              <div className="flex items-center gap-3">
+                <div className="flex-1">
+                  <ProgressBar
+                    percent={inputPercent}
+                    color="bg-accent"
+                    label="输入/输出 Token 分配"
+                  />
                 </div>
-              ))}
+                <span className="text-xs text-text-secondary w-24 text-right">
+                  输入 {formatTokens(token_usage.input_tokens)} / 输出{" "}
+                  {formatTokens(token_usage.output_tokens)}
+                </span>
+              </div>
             </div>
-          )}
-        </div>
 
-        {/* 成本估算 */}
-        <div className="bg-surface-secondary rounded-lg border border-border p-4">
-          <div className="flex items-center gap-2 mb-4">
-            <FiDollarSign className="w-5 h-5 text-warning" />
-            <h3 className="text-base font-medium text-text">成本估算</h3>
-          </div>
-
-          <div className="grid grid-cols-3 gap-3 mb-4">
-            <div className="bg-surface-active rounded p-3 text-center">
-              <p className="text-xs text-text-secondary mb-1">今日</p>
-              <p className="text-lg font-semibold text-text">
-                {formatCost(cost.today, cost.currency)}
-              </p>
-            </div>
-            <div className="bg-surface-active rounded p-3 text-center">
-              <p className="text-xs text-text-secondary mb-1">本周</p>
-              <p className="text-lg font-semibold text-text">
-                {formatCost(cost.week, cost.currency)}
-              </p>
-            </div>
-            <div className="bg-surface-active rounded p-3 text-center">
-              <p className="text-xs text-text-secondary mb-1">本月</p>
-              <p className="text-lg font-semibold text-text">
-                {formatCost(cost.month, cost.currency)}
-              </p>
-            </div>
-          </div>
-
-          {/* 预算使用 */}
-          {cost.budget !== null && cost.budget > 0 && (
-            <div>
-              <div className="flex justify-between text-xs mb-1">
-                <span className="text-text-secondary">预算使用</span>
-                <span className="text-text-secondary">
-                  {budgetPercent.toFixed(1)}% ({formatCost(cost.month, cost.currency)} / {formatCost(cost.budget, cost.currency)})
+            {/* 缓存命中统计（prompt cache） */}
+            <div className="mt-4 rounded-md bg-surface-active p-3">
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-xs text-text">输入命中（缓存）</span>
+                <span className="text-xs font-semibold text-success">
+                  {formatTokens(token_usage.cache_read_tokens ?? 0)} tokens (
+                  {totalTokens > 0
+                    ? Math.min(
+                        100,
+                        Math.round(
+                          ((token_usage.cache_read_tokens ?? 0) / totalTokens) *
+                            100
+                        )
+                      )
+                    : 0}
+                  %)
                 </span>
               </div>
               <ProgressBar
-                percent={budgetPercent}
-                color={
-                  budgetPercent > 90
-                    ? "bg-error"
-                    : budgetPercent > 70
-                    ? "bg-warning"
-                    : "bg-success"
+                percent={
+                  totalTokens > 0
+                    ? Math.min(
+                        100,
+                        ((token_usage.cache_read_tokens ?? 0) / totalTokens) *
+                          100
+                      )
+                    : 0
                 }
-                label="预算使用"
+                color="bg-success"
+                label="命中缓存的输入 Token 占比"
               />
             </div>
-          )}
-        </div>
 
-        {/* 最近活动 */}
-        <div className="bg-surface-secondary rounded-lg border border-border p-4">
-          <div className="flex items-center gap-2 mb-4">
-            <FiClock className="w-5 h-5 text-info" />
-            <h3 className="text-base font-medium text-text">最近活动</h3>
-          </div>
-
-          {recent_activities.length === 0 ? (
-            <p className="text-sm text-text-tertiary">暂无活动记录</p>
-          ) : (
-            <div className="space-y-2">
-              {recent_activities.map((activity) => (
-                <div
-                  key={activity.id}
-                  className="flex items-start gap-2 py-2 border-b border-border/30 last:border-0"
-                >
-                  <ActivityIcon action={activity.action} />
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs text-text-secondary">
-                        {activity.action}
-                      </span>
-                      <span className="text-xs text-text-tertiary truncate">
-                        {activity.target}
-                      </span>
+            {/* 按模型分类 */}
+            {modelEntries.length > 0 && (
+              <div className="mt-4">
+                <p className="text-xs text-text-tertiary mb-2">按模型分类</p>
+                <div className="space-y-2">
+                  {modelEntries.map(([model, tokens]) => (
+                    <div key={model}>
+                      <div className="flex justify-between text-xs mb-1">
+                        <span className="text-text-secondary">{model}</span>
+                        <span className="text-text-secondary">
+                          {formatTokens(tokens)}
+                        </span>
+                      </div>
+                      <ProgressBar
+                        percent={(tokens / modelMax) * 100}
+                        color="bg-accent"
+                        label={`Token 使用量：${model}`}
+                      />
                     </div>
-                    <div className="flex items-center gap-3 text-xs text-text-tertiary mt-0.5">
-                      <span>
-                        {new Date(activity.timestamp).toLocaleString("zh-CN")}
-                      </span>
-                      <span>
-                        {formatTokens(activity.tokens_used)} tokens
-                      </span>
-                    </div>
-                  </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
-        </div>
+              </div>
+            )}
+          </div>
 
-        {/* 会话概览 */}
-        <div className="bg-surface-secondary rounded-lg border border-border p-4">
-          <div className="flex items-center gap-2 mb-4">
-            <FiMessageSquare className="w-5 h-5 text-info" />
-            <h3 className="text-base font-medium text-text">会话概览</h3>
-          </div>
-          <div className="grid grid-cols-3 gap-3">
-            <div className="bg-surface-active rounded p-3 text-center">
-              <p className="text-xs text-text-secondary mb-1">总会话</p>
-              <p className="text-lg font-semibold text-text">{totalSessions}</p>
+          {/* 成本估算 */}
+          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+            <div className="flex items-center gap-2 mb-4">
+              <FiDollarSign className="w-5 h-5 text-warning" />
+              <h3 className="text-base font-medium text-text">成本估算</h3>
             </div>
-            <div className="bg-surface-active rounded p-3 text-center">
-              <p className="text-xs text-text-secondary mb-1">今日</p>
-              <p className="text-lg font-semibold text-text">{todaySessions}</p>
-            </div>
-            <div className="bg-surface-active rounded p-3 text-center">
-              <p className="text-xs text-text-secondary mb-1">平均消息</p>
-              <p className="text-lg font-semibold text-text">
-                {avgSessionLength.toFixed(1)}
-              </p>
-            </div>
-          </div>
-        </div>
 
-        {/* 工具使用统计 */}
-        <div className="bg-surface-secondary rounded-lg border border-border p-4">
-          <div className="flex items-center gap-2 mb-4">
-            <FiTool className="w-5 h-5 text-accent" />
-            <h3 className="text-base font-medium text-text">工具使用 Top 5</h3>
+            <div className="grid grid-cols-3 gap-3 mb-4">
+              <div className="bg-surface-active rounded p-3 text-center">
+                <p className="text-xs text-text-secondary mb-1">今日</p>
+                <p className="text-lg font-semibold text-text">
+                  {formatCost(cost.today, cost.currency)}
+                </p>
+              </div>
+              <div className="bg-surface-active rounded p-3 text-center">
+                <p className="text-xs text-text-secondary mb-1">本周</p>
+                <p className="text-lg font-semibold text-text">
+                  {formatCost(cost.week, cost.currency)}
+                </p>
+              </div>
+              <div className="bg-surface-active rounded p-3 text-center">
+                <p className="text-xs text-text-secondary mb-1">本月</p>
+                <p className="text-lg font-semibold text-text">
+                  {formatCost(cost.month, cost.currency)}
+                </p>
+              </div>
+            </div>
+
+            {/* 预算使用 */}
+            {cost.budget !== null && cost.budget > 0 && (
+              <div>
+                <div className="flex justify-between text-xs mb-1">
+                  <span className="text-text-secondary">预算使用</span>
+                  <span className="text-text-secondary">
+                    {budgetPercent.toFixed(1)}% ({formatCost(cost.month, cost.currency)} / {formatCost(cost.budget, cost.currency)})
+                  </span>
+                </div>
+                <ProgressBar
+                  percent={budgetPercent}
+                  color={
+                    budgetPercent > 90
+                      ? "bg-error"
+                      : budgetPercent > 70
+                      ? "bg-warning"
+                      : "bg-success"
+                  }
+                  label="预算使用"
+                />
+              </div>
+            )}
           </div>
-          {topTools.length === 0 ? (
-            <p className="text-sm text-text-tertiary">暂无工具使用记录</p>
-          ) : (
-            <div className="space-y-2">
-              {topTools.map((tool) => {
-                const percent = (tool.count / maxToolCount) * 100;
-                return (
-                  <div key={tool.name}>
-                    <div className="flex justify-between text-xs mb-1">
-                      <span className="text-text-secondary truncate">
-                        {tool.name}
-                      </span>
-                      <span className="text-text-secondary">{tool.count} 次</span>
+
+          {/* 会话概览 */}
+          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+            <div className="flex items-center gap-2 mb-4">
+              <FiMessageSquare className="w-5 h-5 text-info" />
+              <h3 className="text-base font-medium text-text">会话概览</h3>
+            </div>
+            <div className="grid grid-cols-3 gap-3">
+              <div className="bg-surface-active rounded p-3 text-center">
+                <p className="text-xs text-text-secondary mb-1">总会话</p>
+                <p className="text-lg font-semibold text-text">{totalSessions}</p>
+              </div>
+              <div className="bg-surface-active rounded p-3 text-center">
+                <p className="text-xs text-text-secondary mb-1">今日</p>
+                <p className="text-lg font-semibold text-text">{todaySessions}</p>
+              </div>
+              <div className="bg-surface-active rounded p-3 text-center">
+                <p className="text-xs text-text-secondary mb-1">平均消息</p>
+                <p className="text-lg font-semibold text-text">
+                  {avgSessionLength.toFixed(1)}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* 工具使用统计 */}
+          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+            <div className="flex items-center gap-2 mb-4">
+              <FiTool className="w-5 h-5 text-accent" />
+              <h3 className="text-base font-medium text-text">工具使用 Top 5</h3>
+            </div>
+            {topTools.length === 0 ? (
+              <p className="text-sm text-text-tertiary">暂无工具使用记录</p>
+            ) : (
+              <div className="space-y-2">
+                {topTools.map((tool) => {
+                  const percent = (tool.count / maxToolCount) * 100;
+                  return (
+                    <div key={tool.name}>
+                      <div className="flex justify-between text-xs mb-1">
+                        <span className="text-text-secondary truncate">
+                          {tool.name}
+                        </span>
+                        <span className="text-text-secondary">{tool.count} 次</span>
+                      </div>
+                      <ProgressBar percent={percent} color="bg-accent" label={`工具使用次数：${tool.name}`} />
                     </div>
-                    <ProgressBar percent={percent} color="bg-accent" label={`工具使用次数：${tool.name}`} />
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* 效率指标 */}
-        <div className="bg-surface-secondary rounded-lg border border-border p-4">
-          <div className="flex items-center gap-2 mb-4">
-            <FiTrendingUp className="w-5 h-5 text-success" />
-            <h3 className="text-base font-medium text-text">效率指标</h3>
+                  );
+                })}
+              </div>
+            )}
           </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div className="bg-surface-active rounded p-3 text-center">
-              <p className="text-xs text-text-secondary mb-1">平均响应时间</p>
-              <p className="text-lg font-semibold text-text">
-                {avgResponseMin > 0
-                  ? avgResponseMin < 1
-                    ? `${(avgResponseMin * 60).toFixed(1)} 秒`
-                    : `${avgResponseMin.toFixed(1)} 分钟`
-                  : "—"}
-              </p>
+
+          {/* 效率指标 */}
+          <div className="bg-surface-secondary rounded-lg border border-border p-4">
+            <div className="flex items-center gap-2 mb-4">
+              <FiTrendingUp className="w-5 h-5 text-success" />
+              <h3 className="text-base font-medium text-text">效率指标</h3>
             </div>
-            <div className="bg-surface-active rounded p-3 text-center">
-              <p className="text-xs text-text-secondary mb-1">工具调用成功率</p>
-              <p className="text-lg font-semibold text-text">
-                {totalFinishedTasks > 0
-                  ? `${toolSuccessRate.toFixed(1)}%`
-                  : "—"}
-              </p>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="bg-surface-active rounded p-3 text-center">
+                <p className="text-xs text-text-secondary mb-1">平均响应时间</p>
+                <p className="text-lg font-semibold text-text">
+                  {avgResponseMin > 0
+                    ? avgResponseMin < 1
+                      ? `${(avgResponseMin * 60).toFixed(1)} 秒`
+                      : `${avgResponseMin.toFixed(1)} 分钟`
+                    : "—"}
+                </p>
+              </div>
+              <div className="bg-surface-active rounded p-3 text-center">
+                <p className="text-xs text-text-secondary mb-1">工具调用成功率</p>
+                <p className="text-lg font-semibold text-text">
+                  {totalFinishedTasks > 0
+                    ? `${toolSuccessRate.toFixed(1)}%`
+                    : "—"}
+                </p>
+              </div>
             </div>
           </div>
         </div>

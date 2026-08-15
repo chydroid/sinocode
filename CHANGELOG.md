@@ -4,6 +4,11 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.77] - 2026-08-16
+
+### 优化
+- **仪表盘重新布局**：固定两列布局，左列纵向排列"任务进度"和"最近活动"，右列纵向排列其余5项，不再使用 CSS Grid 自动流式排列
+
 ## [1.0.76] - 2026-08-16
 
 ### 修复
