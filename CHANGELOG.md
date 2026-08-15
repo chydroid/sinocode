@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.63] - 2026-08-15
+
+### 修复
+- 修正 MCP 推荐列表中无法安装的包名：Docker 从 `@anthonymdowney/mcp-server-docker` 改为 `mcp-server-docker`（原包不存在于 npm）
+- 修正 Tavily Search 从 `tavily-mcp@latest` 改为官方包 `@tavily/mcp`（原为社区包，非官方推荐）
+- 修正 npm 搜索从 `mcp-server-npm-search` 改为 `mcp-server-npms`（原包不存在于 npm）
+
 ## [1.0.62] - 2026-08-14
 
 ### 新增
@@ -14,6 +21,10 @@
 
 ### 变更
 - 导航栏和工具栏按钮顶到窗口最顶端，内容区域最大化利用
+
+### 修复
+- 为 `capabilities/default.json` 添加 `core:window` 相关权限（`allow-minimize`、`allow-toggle-maximize`、`allow-close`、`allow-start-dragging`、`allow-is-maximized` 等），使窗口控件按钮和拖拽功能正常生效
+- 移除 `TitleBar.tsx` 中无效的 `data-tauri-drag-region="false"` 属性，Tauri 会自动排除拖拽区域内的交互元素
 
 ## [1.0.61] - 2026-08-14
 

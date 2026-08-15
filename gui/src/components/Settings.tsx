@@ -2771,13 +2771,13 @@ export default function Settings({ onClose }: SettingsProps) {
                   <span className="text-accent">Playwright</span>
                   <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @playwright/mcp</code></span>
                   <span className="text-accent">Docker</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @anthonymdowney/mcp-server-docker</code></span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y mcp-server-docker</code>（需安装 Docker Desktop）</span>
                   <span className="text-accent">Fetch</span>
                   <span>命令: <code className="text-text-secondary">uvx</code> 参数: <code className="text-text-secondary">mcp-server-fetch</code>（Python 包，需安装 <code className="text-text-secondary">uv</code>）</span>
                   <span className="text-accent">Tavily Search</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y tavily-mcp@latest</code>（API Key 填在下方"API Key"字段，国内可用）</span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @tavily/mcp</code>（API Key 填在下方"API Key"字段，国内可用，需配置 TAVILY_API_KEY）</span>
                   <span className="text-accent">npm 搜索</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y mcp-server-npm-search</code>（无需 API Key）</span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y mcp-server-npms</code>（无需 API Key）</span>
                 </div>
                 <div className="pt-1 border-t border-border/50">
                   <p className="font-medium text-text-secondary">⚠ 如果添加失败：</p>
