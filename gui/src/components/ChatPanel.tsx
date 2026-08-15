@@ -56,8 +56,6 @@ import { DiffPatchView } from "./DiffViewer";
 
 interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
-  /** 启动时恢复的所有有消息的会话列表，用于恢复多个标签页 */
-  restoreSessions?: SessionDetail[];
   onSessionLoaded?: () => void;
   agent: AgentApi;
   /** 模型选择变化时通知父组件（用于同步左下角状态栏显示） */
@@ -1170,7 +1168,7 @@ const MessageItem = memo(
     prevProps.acceptRejectState === nextProps.acceptRejectState
 );
 
-export default function ChatPanel({ loadedSession, restoreSessions, onSessionLoaded, agent, onModelChange }: ChatPanelProps) {
+export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onModelChange }: ChatPanelProps) {
   const { t } = useI18n();
   const [sessions, setSessions] = useState<ChatSession[]>([
     {
@@ -1201,6 +1199,17 @@ export default function ChatPanel({ loadedSession, restoreSessions, onSessionLoa
   });
   const historyNavIndexRef = useRef(-1); // -1 表示不在历史浏览模式
   const [slashSuggestions, setSlashSuggestions] = useState<{ name: string; desc: string; category: string }[]>([]);
+
+  // 持久化当前打开的会话标签页 ID 列表（排除默认空标签），用于下次启动时恢复
+  const OPEN_SESSIONS_KEY = "cncoder:openSessions";
+  useEffect(() => {
+    const openIds = sessions
+      .filter((s) => s.id !== "default" && s.displayItems.length > 0)
+      .map((s) => s.id);
+    try {
+      localStorage.setItem(OPEN_SESSIONS_KEY, JSON.stringify(openIds));
+    } catch { /* ignore */ }
+  }, [sessions]);
   const [slashOpen, setSlashOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   // @ 引用补全状态
@@ -1753,20 +1762,40 @@ export default function ChatPanel({ loadedSession, restoreSessions, onSessionLoa
     applyLoadedSession(loadedSession);
   }, [loadedSession, onSessionLoaded, activeSessionId, applyLoadedSession]);
 
-  // 启动时恢复所有有消息的会话标签页（仅加载，不重复 resume_session）
+  // 启动时恢复上次关闭时打开的会话标签页（从 localStorage 读取持久化 ID）
+  // 仅恢复非当前会话的标签页，当前会话由 loadedSession 的 useEffect 处理
   useEffect(() => {
-    if (!restoreSessions || restoreSessions.length === 0) return;
+    let cancelled = false;
     const doRestore = async () => {
-      // 逐个加载所有会话，skipResume=true 跳过后端 resume_session
-      for (let i = 0; i < restoreSessions.length; i++) {
-        const isLast = i === restoreSessions.length - 1;
-        // 最后一个会话由 loadedSession 的 useEffect 处理，这里跳过
-        if (isLast) continue;
-        await applyLoadedSession(restoreSessions[i], true);
+      let openIds: string[];
+      try {
+        const raw = localStorage.getItem(OPEN_SESSIONS_KEY);
+        openIds = raw ? JSON.parse(raw) : [];
+      } catch {
+        return;
+      }
+      if (openIds.length === 0) return;
+
+      // 当前会话由 loadedSession 处理，跳过它（避免重复加载）
+      const currentId = loadedSession?.id;
+      const toRestore = currentId
+        ? openIds.filter((id) => id !== currentId)
+        : openIds;
+
+      for (const id of toRestore) {
+        if (cancelled) return;
+        try {
+          const detail = await invoke<SessionDetail>("get_session", { id });
+          if (cancelled) return;
+          await applyLoadedSession(detail, true);
+        } catch {
+          // 会话可能已被删除，忽略
+        }
       }
     };
     doRestore();
-    // 只执行一次，restoreSessions 变化后不再重复执行
+    return () => { cancelled = true; };
+    // 只执行一次，loadedSession 稳定后触发
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
