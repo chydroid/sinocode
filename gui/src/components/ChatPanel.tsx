@@ -1086,6 +1086,16 @@ const MessageItem = memo(
           </div>
         );
       case "system":
+        // 会话统计行（以 📊 开头）使用斜体无边框样式
+        if (item.content.startsWith("📊")) {
+          return (
+            <div className="flex flex-col items-start">
+              <div className="max-w-[90%] px-3 py-1 text-xs text-text-tertiary italic">
+                {item.content}
+              </div>
+            </div>
+          );
+        }
         return (
           <div className="flex flex-col items-start">
             <div className="max-w-[90%] border rounded border-border px-3 py-2 text-xs text-text-secondary">

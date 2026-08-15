@@ -4,6 +4,21 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.71] - 2026-08-15
+
+### 修复
+- 修复模型输出内容重复显示的问题：`rebuildDisplayItemsFromEvents` 和 `appendEvents` 中 `inference_complete`、`system`、`command_output` 等 12 种事件类型通过 fall-through 误落入 `session_stats` 分支，创建了 `system` 类型显示项，导致与 `token` 事件流创建的 `assistant` 类型显示项内容重复；修复为将 `session_stats` 单独列出，其余事件类型仅 `flush` 不产生显示项
+
+## [1.0.70] - 2026-08-15
+
+### 修复
+- 修复任务完成总结卡片重复显示的问题：`session_stats` 事件插入 `system` 类型显示项后，`done` 事件去重检查 `items[length-1]?.type !== "task_summary"` 失效；改为 `items.some(item => item.type === "task_summary")` 全局检索，确保不受中间事件干扰
+- 修复任务完成总结卡片重复显示的问题（`appendEvents` 同步修复）
+
+### 改进
+- 会话统计行格式优化：改为 `📊 本轮对话：输入{}/输出{} tokens，估费¥{:.3}元，{} 工具调用, {} 轮迭代。`，更清晰易读
+- 会话统计行渲染改为斜体无边框样式，与普通系统消息区分
+
 ## [1.0.69] - 2026-08-15
 
 ### 改进

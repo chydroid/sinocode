@@ -5459,7 +5459,7 @@ async fn get_session(
                         serde_json::json!({ "type": "rule_triggered", "content": format!("规则 '{}' 触发（第{}次）: {}", rule_name, trigger_count, reminder), "rule_name": rule_name, "matched_text": matched_text })
                     }
                     AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count } => {
-                        serde_json::json!({ "type": "session_stats", "content": format!("📊 {}入/{}出 tokens, ¥{:.4}, {} 工具, {} 轮", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count) })
+                        serde_json::json!({ "type": "session_stats", "content": format!("📊 本轮对话：输入{}/输出{} tokens，估费¥{:.3}元，{} 工具调用, {} 轮迭代。", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count) })
                     }
                     AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
                         serde_json::json!({ "type": "inference_start", "model_name": model_name, "iteration": iteration })

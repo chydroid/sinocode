@@ -154,6 +154,17 @@ export function rebuildDisplayItemsFromEvents(
         flushAssistant();
         items.push({ type: "warning", content: event.content || "" });
         break;
+      case "session_stats":
+        flushAssistant();
+        // 格式化会话统计：优先使用已有 content（来自会话历史），否则用结构化字段组装
+        {
+          const statsContent = event.content
+            ? event.content
+            : `📊 本轮对话：输入${event.total_input_tokens ?? 0}/输出${event.total_output_tokens ?? 0} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(3)}元，${event.tool_call_count ?? 0} 工具调用, ${event.iteration_count ?? 0} 轮迭代。`;
+          items.push({ type: "system", content: statsContent });
+        }
+        break;
+      // 以下事件类型不产生显示项（避免与 token/thinking 流式内容重复）
       case "system":
       case "command_output":
       case "compaction":
@@ -166,9 +177,7 @@ export function rebuildDisplayItemsFromEvents(
       case "review_completed":
       case "simplify_started":
       case "simplify_completed":
-      case "session_stats":
         flushAssistant();
-        items.push({ type: "system", content: event.content || event.line || "" });
         break;
       case "iteration_progress":
         flushAssistant();
@@ -188,7 +197,7 @@ export function rebuildDisplayItemsFromEvents(
       case "done":
         // 任务完成：插入任务总结卡片（去重）
         flushAssistant();
-        if (items[items.length - 1]?.type !== "task_summary") {
+        if (!items.some(item => item.type === "task_summary")) {
           items.push({ type: "task_summary" });
         }
         break;
@@ -355,11 +364,24 @@ export function appendEvents(
         break;
       case "done":
         flushStreaming();
-        // 任务完成时插入任务总结卡片（去重：避免重复 done 事件产生多个卡片）
-        if (newItems[newItems.length - 1]?.type !== "task_summary") {
+        // 任务完成时插入任务总结卡片（去重：检查是否已存在，避免 session_stats 等事件插入中间破坏去重）
+        if (!newItems.some(item => item.type === "task_summary")) {
           newItems.push({ type: "task_summary" });
         }
         break;
+      case "session_stats":
+        flushStreaming();
+        // 格式化会话统计：优先使用已有 content（来自会话历史），否则用结构化字段组装
+        {
+          const statsContent = event.content
+            ? event.content
+            : `📊 本轮对话：输入${event.total_input_tokens ?? 0}/输出${event.total_output_tokens ?? 0} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(3)}元，${event.tool_call_count ?? 0} 工具调用, ${event.iteration_count ?? 0} 轮迭代。`;
+          if (statsContent.trim().length >= 2) {
+            newItems.push({ type: "system", content: statsContent });
+          }
+        }
+        break;
+      // 以下事件类型不产生显示项（避免与 token/thinking 流式内容重复）
       case "system":
       case "command_output":
       case "compaction":
@@ -372,12 +394,7 @@ export function appendEvents(
       case "review_completed":
       case "simplify_started":
       case "simplify_completed":
-      case "session_stats":
         flushStreaming();
-        const systemContent = event.content || event.line || "";
-        if (systemContent.trim().length >= 2) {
-          newItems.push({ type: "system", content: systemContent });
-        }
         break;
       case "iteration_progress":
         flushStreaming();
