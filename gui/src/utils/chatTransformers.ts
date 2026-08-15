@@ -29,7 +29,8 @@ export type ChatDisplayItem =
   | { type: "system"; content: string }
   | { type: "error"; content: string }
   | { type: "warning"; content: string }
-  | { type: "task_summary" };
+  | { type: "task_summary" }
+  | { type: "iteration_progress"; content: string; current: number; max: number };
 
 /// 为 ChatDisplayItem 生成稳定 ID（用于 React key 和 Virtuoso）
 export function getItemId(item: ChatDisplayItem, index: number): string {
@@ -56,6 +57,8 @@ export function rebuildDisplayItemsFromEvents(
   events: AgentStreamEvent[]
 ): ChatDisplayItem[] {
   const items: ChatDisplayItem[] = [];
+  // 迭代计数器：每5次显示一条
+  let iterationCounter = 0;
   // 用数组累积 token/thinking 文本，避免 += 在长会话上的 O(n²) 字符串复制。
   // flush 时一次性 join 为最终字符串。
   let currentBuilder: StreamingBuilder | null = null;
@@ -154,7 +157,6 @@ export function rebuildDisplayItemsFromEvents(
       case "system":
       case "command_output":
       case "compaction":
-      case "iteration_progress":
       case "state_changed":
       case "inference_complete":
       case "plan_generated":
@@ -167,6 +169,18 @@ export function rebuildDisplayItemsFromEvents(
       case "session_stats":
         flushAssistant();
         items.push({ type: "system", content: event.content || event.line || "" });
+        break;
+      case "iteration_progress":
+        flushAssistant();
+        iterationCounter++;
+        if (iterationCounter % 5 === 0) {
+          items.push({
+            type: "iteration_progress",
+            content: event.content || `迭代 ${event.current}/${event.max}`,
+            current: event.current ?? 0,
+            max: event.max ?? 50,
+          });
+        }
         break;
       case "inference_start":
         // 推理开始事件：仅用于状态指示，不产生显示项
@@ -349,7 +363,6 @@ export function appendEvents(
       case "system":
       case "command_output":
       case "compaction":
-      case "iteration_progress":
       case "state_changed":
       case "inference_complete":
       case "plan_generated":
@@ -365,6 +378,10 @@ export function appendEvents(
         if (systemContent.trim().length >= 2) {
           newItems.push({ type: "system", content: systemContent });
         }
+        break;
+      case "iteration_progress":
+        flushStreaming();
+        // appendEvents 中迭代事件单独处理（每5次显示一次的逻辑在独立计数器中处理）
         break;
     }
   }

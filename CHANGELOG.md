@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.67] - 2026-08-15
+
+### 改进
+- 迭代进度显示改为斜体无边框样式，每 5 次迭代显示一次，减少信息冗余
+- 调整边框颜色：深色主题 `--border` 改为 `#4a4a4a`（深灰），浅色主题改为 `#a0a8b4`（淡灰），提升边框可见性
+
 ## [1.0.66] - 2026-08-15
 
 ### 改进

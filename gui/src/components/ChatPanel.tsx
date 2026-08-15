@@ -715,7 +715,7 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
   }
 
   return (
-    <div className="my-2 border rounded border-border/70 fade-in">
+    <div className="my-2 border rounded border-border fade-in">
       {/* 头部：标题 + 统计 + 一键操作 */}
       <div className="px-3 py-2 border-b border-border flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs min-w-0">
@@ -1035,10 +1035,18 @@ const MessageItem = memo(
         );
       case "task_summary":
         return <TaskSummaryCard />;
+      case "iteration_progress":
+        return (
+          <div className="flex flex-col items-start">
+            <div className="max-w-[90%] px-3 py-1 text-xs text-text-tertiary italic">
+              {item.content}
+            </div>
+          </div>
+        );
       case "system":
         return (
           <div className="flex flex-col items-start">
-            <div className="max-w-[90%] border rounded border-border/70 px-3 py-2 text-xs text-text-secondary">
+            <div className="max-w-[90%] border rounded border-border px-3 py-2 text-xs text-text-secondary">
               <MarkdownContent content={item.content} />
             </div>
           </div>

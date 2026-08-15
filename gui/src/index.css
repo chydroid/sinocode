@@ -17,9 +17,9 @@
   --surface-active: #333333;
   --surface-middle: #000000;
 
-  --border: #333333;
-  --border-hover: #4a4a4a;
-  --border-active: #5c5c5c;
+  --border: #4a4a4a;
+  --border-hover: #5c5c5c;
+  --border-active: #6e6e6e;
 
   --text: #e0e0e0;
   --text-secondary: #a8a8a8;
@@ -71,9 +71,9 @@
   --surface-active: #dde2e9;
   --surface-middle: #f5f6f8;
 
-  --border: #c4c9d2;
-  --border-hover: #a8aeb8;
-  --border-active: #8a909c;
+  --border: #a0a8b4;
+  --border-hover: #8a909c;
+  --border-active: #6a707c;
 
   --text: #2a2d3a;
   --text-secondary: #3d4050;
