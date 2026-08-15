@@ -4,6 +4,21 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.64] - 2026-08-15
+
+### 修复
+- 修复仪表盘成本估算今日/本周/本月为 0 的问题：根因是 `Session::to_data()` 不持久化 events，`get_dashboard_stats` 从事件中读取 `cost_usd` 永远为空；修复为从已持久化的 `agent_loop_state.total_cost_usd` 回退读取
+- 将成本估算中的美元符号 `$` 全部改为人民币符号 `￥`（后端 `currency` 字段从 `"$"` 改为 `"CNY"`，StatusBar 和 SessionStats 消息中的硬编码 `$` 改为 `¥`）
+
+### 分析
+- 全面分析设置功能（Settings.tsx），确认 9 个标签页（模型/Agent/安全/工具/MCP/Hooks/服务器/外观/项目）及所有后端命令均正常，包括：
+  - 模型配置：提供商切换、API Key 管理、连接测试、首次配置向导、自定义提供商
+  - MCP 管理：添加/删除/重载/环境变量
+  - Hooks 管理：添加/删除/启用切换
+  - 安全设置：工具权限管理
+  - 外观主题：深色/浅色/高对比度
+  - 国际模型开关、提供商排序、面板宽度可拖拽等
+
 ## [1.0.63] - 2026-08-15
 
 ### 修复

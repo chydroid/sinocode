@@ -5449,7 +5449,7 @@ async fn get_session(
                         serde_json::json!({ "type": "rule_triggered", "content": format!("规则 '{}' 触发（第{}次）: {}", rule_name, trigger_count, reminder), "rule_name": rule_name, "matched_text": matched_text })
                     }
                     AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count } => {
-                        serde_json::json!({ "type": "session_stats", "content": format!("📊 {}入/{}出 tokens, ${:.4}, {} 工具, {} 轮", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count) })
+                        serde_json::json!({ "type": "session_stats", "content": format!("📊 {}入/{}出 tokens, ¥{:.4}, {} 工具, {} 轮", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count) })
                     }
                     AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
                         serde_json::json!({ "type": "inference_start", "model_name": model_name, "iteration": iteration })
@@ -7196,6 +7196,12 @@ async fn get_dashboard_stats(
                         }
                     }
                 }
+                // 如果事件中没有费用信息（events 未持久化），从 agent_loop_state 读取
+                if session_cost == 0.0 {
+                    if let Some(loop_state) = &data.agent_loop_state {
+                        session_cost = loop_state.total_cost_usd;
+                    }
+                }
                 // 按会话创建日期归入今日/本周/本月成本
                 let created_date = meta.created_at.date_naive();
                 if created_date >= today_start {
@@ -7314,7 +7320,7 @@ async fn get_dashboard_stats(
             week: week_cost,
             month: month_cost,
             budget: None,
-            currency: "$".to_string(),
+            currency: "CNY".to_string(),
         },
         recent_activities,
         tool_usage,

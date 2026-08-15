@@ -273,7 +273,7 @@ export default function StatusBar({
         {cost !== undefined && cost > 0 && (
           <span className="flex items-center gap-1">
             <span className="text-text-tertiary">费用:</span>
-            <span>~${cost.toFixed(4)}</span>
+            <span>~¥{cost.toFixed(4)}</span>
           </span>
         )}
 
