@@ -201,7 +201,7 @@ impl ToolRegistry {
     /// 工具名称格式为 `mcp__{server_name}__{tool_name}`，
     /// 以便与内置工具区分，并在执行时路由到正确的 MCP 服务器。
     pub fn register_mcp_tool(&self, tool: McpTool, server_name: String) {
-        let registered_name = format!("mcp__{}__{}", server_name, tool.name);
+        let registered_name = crate::types::sanitize_tool_name(&format!("mcp__{}__{}", server_name, tool.name));
         let registered = Tool::new(
             &registered_name,
             tool.description.clone(),
@@ -252,7 +252,7 @@ impl ToolRegistry {
     ///
     /// 根据 `mcp__{server_name}__` 前缀匹配并移除对应的工具。
     pub fn unregister_mcp_tools(&self, server_name: &str) {
-        let prefix = format!("mcp__{}__", server_name);
+        let prefix = format!("mcp__{}__", crate::types::sanitize_tool_name(server_name));
         let to_remove: Vec<String> = {
             let tools = self.tools.read().unwrap_or_else(|e| e.into_inner());
             tools

@@ -1340,8 +1340,18 @@ async fn send_message(
     // 记录用户事件到会话事件流，并立即推送到前端
     // 复用 state.current_events 的共享 Arc：event_consume 与 stop_inference
     // 读写同一份数据，保证中断时能保存到最新进度
+    // M7: 保留历史事件——从已保存的会话文件加载历史事件，追加到 current_events 中，
+    // 避免只保存最新一轮事件导致重新打开 App 时只显示最新一轮对话。
     let collected_events: Arc<RwLock<Vec<AgentStreamEvent>>> = state.current_events.clone();
+    let loaded_events = state.session_store.load(&session_id).await
+        .ok()
+        .and_then(|d| d.events)
+        .unwrap_or_default();
     collected_events.write().await.clear();
+    // 先追加历史事件（来自之前轮次的 user/token/tool_call 等），再追加新消息
+    for evt in &loaded_events {
+        collected_events.write().await.push(evt.clone());
+    }
     collected_events.write().await.push(AgentStreamEvent::User {
         content: message.clone(),
     });

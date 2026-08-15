@@ -3262,7 +3262,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                         // 从 self.tools 中移除该服务器旧的工具定义，避免重复导致 API 报错
                         self.tools.retain(|t| {
-                            let prefix = format!("mcp__{}__", server_name);
+                            let prefix = format!("mcp__{}__", cncoder_tools::types::sanitize_tool_name(&server_name));
                             !t.function.name.starts_with(&prefix)
                         });
 
@@ -3271,7 +3271,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                         // 将 MCP 工具添加到工具定义列表（使用 mcp__ 前缀格式）
                         for mcp_tool in &mcp_tools {
-                            let prefixed_name = format!("mcp__{}__{}", server_name, mcp_tool.name);
+                            let prefixed_name = cncoder_tools::types::sanitize_tool_name(&format!("mcp__{}__{}", server_name, mcp_tool.name));
                             let prefixed_tool = cncoder_tools::mcp::McpTool {
                                 name: prefixed_name.clone(),
                                 description: mcp_tool.description.clone(),
@@ -3353,7 +3353,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 从 self.tools 中移除该服务器旧的工具定义，避免重复
         self.tools.retain(|t| {
-            let prefix = format!("mcp__{}__", server_name);
+            let prefix = format!("mcp__{}__", cncoder_tools::types::sanitize_tool_name(server_name));
             !t.function.name.starts_with(&prefix)
         });
         self.executor
@@ -3361,7 +3361,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .register_mcp_tools(cached_tools.to_vec(), server_name);
 
         for mcp_tool in cached_tools {
-            let prefixed_name = format!("mcp__{}__{}", server_name, mcp_tool.name);
+            let prefixed_name = cncoder_tools::types::sanitize_tool_name(&format!("mcp__{}__{}", server_name, mcp_tool.name));
             let prefixed_tool = cncoder_tools::mcp::McpTool {
                 name: prefixed_name.clone(),
                 description: mcp_tool.description.clone(),
@@ -12331,7 +12331,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 if let Some(server) = target_server {
                     let name_match = {
                         let guard = client_arc.lock().await;
-                        guard.server_name() == server
+                        // 使用 sanitized 名称比较，确保 MCP 服务器名含特殊字符（如点号）
+                        // 时也能正确匹配 sanitized 后的工具名前缀
+                        cncoder_tools::types::sanitize_tool_name(guard.server_name()) == server
                     };
                     if !name_match {
                         continue;

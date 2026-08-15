@@ -54,7 +54,7 @@ pub async fn execute_builtin_tool(
         "builtin_sqlite" => execute_sqlite_tool(tool_name, args, context).await,
         "builtin_filesystem" => execute_filesystem_tool(tool_name, args, context).await,
         _ => Err(ToolError::ExecutionFailed {
-            tool: format!("mcp__builtin__{}__{}", server_name, tool_name),
+            tool: crate::types::sanitize_tool_name(&format!("mcp__builtin__{}__{}", server_name, tool_name)),
             message: format!("未知的内置 MCP 服务器: '{}'", server_name),
         }),
     }

@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.68] - 2026-08-15
+
+### 修复
+- 修复关闭再打开 App 时聊天历史只显示最新一轮对话的问题：`send_message` 中每轮开始前清空 `current_events` 导致上一轮的事件（user/token/tool_call 等）全部丢失，`persist_session_snapshot` 只保存了最新一轮事件；修复为从已保存的会话文件加载历史事件并追加到 `current_events` 中，确保所有轮次的事件被累积保存和恢复
+- 修复模型调用错误 `Invalid 'tools[155].function.name': string does not match pattern`：MCP 工具名通过 `format!("mcp__{}__{}", server_name, tool_name)` 生成时，`server_name` 可能包含点号、冒号等非法字符，不符合 LLM API 要求的 `^[a-zA-Z0-9_-]+$` 格式；新增 `sanitize_tool_name` 函数将非法字符替换为下划线，并在工具名生成、注册、前缀过滤、服务器匹配等所有相关位置应用清洗
+
 ## [1.0.67] - 2026-08-15
 
 ### 改进

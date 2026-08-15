@@ -1329,3 +1329,20 @@ mod tests {
         assert!(ctx.stdin_request_tx.is_some());
     }
 }
+
+/// 清洗工具名称，确保只包含 LLM API 允许的字符 `[a-zA-Z0-9_-]`。
+///
+/// 工具名在发送给 LLM API 时必须匹配 `^[a-zA-Z0-9_-]+$` 模式。
+/// 用户配置的 MCP 服务器名（如 `my.server`、`tool:name`）可能包含非法字符，
+/// 此函数将非法字符替换为 `_`，确保工具名始终合法。
+pub fn sanitize_tool_name(name: &str) -> String {
+    let mut sanitized = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            sanitized.push(c);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    sanitized
+}
