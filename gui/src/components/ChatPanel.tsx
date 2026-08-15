@@ -56,6 +56,8 @@ import { DiffPatchView } from "./DiffViewer";
 
 interface ChatPanelProps {
   loadedSession?: SessionDetail | null;
+  /** 启动时恢复的所有有消息的会话列表，用于恢复多个标签页 */
+  restoreSessions?: SessionDetail[];
   onSessionLoaded?: () => void;
   agent: AgentApi;
   /** 模型选择变化时通知父组件（用于同步左下角状态栏显示） */
@@ -1168,7 +1170,7 @@ const MessageItem = memo(
     prevProps.acceptRejectState === nextProps.acceptRejectState
 );
 
-export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onModelChange }: ChatPanelProps) {
+export default function ChatPanel({ loadedSession, restoreSessions, onSessionLoaded, agent, onModelChange }: ChatPanelProps) {
   const { t } = useI18n();
   const [sessions, setSessions] = useState<ChatSession[]>([
     {
@@ -1646,7 +1648,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 将从历史恢复的会话加载到当前 ChatPanel
   // 抽出为可复用回调：既响应 loadedSession（启动/外部导航），也供对话历史下拉使用
   const applyLoadedSession = useCallback(
-    async (session: SessionDetail) => {
+    async (session: SessionDetail, skipResume = false) => {
       const events = (session.events || []) as AgentStreamEvent[];
       // 保存原始事件流用于后续回放
       if (events.length > 0) {
@@ -1713,22 +1715,24 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         mockInjectionTimerRef.current = null;
       }
 
-      // 通知后端恢复会话。若在此期间用户已切换到另一个会话，跳过此后端调用，
-      // 避免旧请求的 resume_session 覆盖新会话的后端状态。
-      try {
-        await invoke("resume_session", { sessionId: session.id });
-        if (latestLoadSessionIdRef.current !== session.id) return;
-        if (!isMountedRef.current) return;
-      } catch (e) {
-        if (latestLoadSessionIdRef.current !== session.id) return;
-        if (!isMountedRef.current) return;
-        console.error("恢复会话失败:", e);
-        toast("error", `${t("chat.session.resume_failed")}: ${e}`);
+      // 通知后端恢复会话（skipResume=true 时跳过，用于批量恢复多个标签页）
+      if (!skipResume) {
+        try {
+          await invoke("resume_session", { sessionId: session.id });
+          if (latestLoadSessionIdRef.current !== session.id) return;
+          if (!isMountedRef.current) return;
+        } catch (e) {
+          if (latestLoadSessionIdRef.current !== session.id) return;
+          if (!isMountedRef.current) return;
+          console.error("恢复会话失败:", e);
+          toast("error", `${t("chat.session.resume_failed")}: ${e}`);
+        }
       }
 
-      // 必须在异步操作完成后才通知 Layout 清空 loadedSession，
-      // 否则会导致 loadedSession 在会话真正加载前被清空，会话历史不显示。
-      onSessionLoaded?.();
+      // 必须在异步操作完成后才通知 Layout 清空 loadedSession
+      if (!skipResume) {
+        onSessionLoaded?.();
+      }
     },
     [agent, t, onSessionLoaded]
   );
@@ -1748,6 +1752,23 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
     applyLoadedSession(loadedSession);
   }, [loadedSession, onSessionLoaded, activeSessionId, applyLoadedSession]);
+
+  // 启动时恢复所有有消息的会话标签页（仅加载，不重复 resume_session）
+  useEffect(() => {
+    if (!restoreSessions || restoreSessions.length === 0) return;
+    const doRestore = async () => {
+      // 逐个加载所有会话，skipResume=true 跳过后端 resume_session
+      for (let i = 0; i < restoreSessions.length; i++) {
+        const isLast = i === restoreSessions.length - 1;
+        // 最后一个会话由 loadedSession 的 useEffect 处理，这里跳过
+        if (isLast) continue;
+        await applyLoadedSession(restoreSessions[i], true);
+      }
+    };
+    doRestore();
+    // 只执行一次，restoreSessions 变化后不再重复执行
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // 加载对话历史列表（用于第二行右侧的历史下拉）
   const loadHistory = useCallback(async () => {

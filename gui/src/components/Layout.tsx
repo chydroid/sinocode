@@ -362,6 +362,8 @@ export default function Layout() {
 
   // 会话恢复处理
   const [loadedSession, setLoadedSession] = useState<SessionDetail | null>(null);
+  // 启动时加载的所有有消息的会话，用于恢复多个标签页
+  const [restoreSessions, setRestoreSessions] = useState<SessionDetail[]>([]);
   const handleSelectSession = useCallback(
     (session: SessionDetail) => {
       setRightPanel("chat");
@@ -372,27 +374,10 @@ export default function Layout() {
   );
   const handleSessionLoaded = useCallback(() => setLoadedSession(null), []);
 
-  // 启动时自动加载上次活跃会话，方便连续工作
+  // 启动时自动加载所有有消息的会话，方便连续工作
   useEffect(() => {
     const loadLastSession = async () => {
       try {
-        // 优先使用持久化的上次活跃会话 ID（精确记录用户最后操作的会话）
-        const lastSessionId = await invoke<string | null>("get_last_session_id");
-        if (lastSessionId && isMountedRef.current) {
-          try {
-            const lastSession = await invoke<SessionDetail>("get_session", {
-              id: lastSessionId,
-            });
-            if (isMountedRef.current) {
-              setLoadedSession(lastSession);
-              return;
-            }
-          } catch {
-            // 持久化的会话可能已被删除，fallback 到列表排序逻辑
-          }
-        }
-
-        // Fallback：按更新时间降序取最近的有消息的会话
         const sessions = await invoke<
           Array<{ id: string; updatedAt: string; messageCount: number }>
         >("list_sessions");
@@ -403,13 +388,26 @@ export default function Layout() {
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
         if (sorted.length === 0) return;
 
-        const lastSession = await invoke<SessionDetail>("get_session", {
-          id: sorted[0].id,
-        });
-        if (!isMountedRef.current) return;
-        setLoadedSession(lastSession);
+        // 加载所有有消息的会话详情
+        const details = await Promise.all(
+          sorted.map((s) =>
+            invoke<SessionDetail>("get_session", { id: s.id }).catch(() => null)
+          )
+        );
+        const validDetails = details.filter((d): d is SessionDetail => d !== null);
+        if (!isMountedRef.current || validDetails.length === 0) return;
+
+        // 优先使用持久化的上次活跃会话 ID 确定当前会话
+        const lastSessionId = await invoke<string | null>("get_last_session_id");
+        const lastDetail =
+          validDetails.find((d) => d.id === lastSessionId) || validDetails[validDetails.length - 1];
+
+        // 更新状态：restoreSessions 用于恢复多个标签页
+        setRestoreSessions(validDetails);
+        // loadedSession 用于激活最后一个会话
+        setLoadedSession(lastDetail);
       } catch (e) {
-        console.error("启动时加载最近会话失败:", e);
+        console.error("启动时加载会话列表失败:", e);
       }
     };
     loadLastSession();
@@ -686,6 +684,7 @@ export default function Layout() {
         return (
           <ChatPanel
             loadedSession={loadedSession}
+            restoreSessions={restoreSessions}
             onSessionLoaded={handleSessionLoaded}
             agent={agent}
             onModelChange={handleModelChange}
@@ -843,11 +842,11 @@ export default function Layout() {
           </div>
         )}
 
-        {/* 右侧面板（仪表盘模式下隐藏） */}
-        {!dashboardVisible && !rightPanelCollapsed && (
+        {/* 右侧面板：仪表盘模式下不卸载 ChatPanel，仅用 CSS 隐藏 */}
+        {!rightPanelCollapsed && (
           <>
-            {/* 拖拽分隔条（纯交互模式下隐藏，右侧面板全宽） */}
-            {!focusMode && (
+            {/* 拖拽分隔条（纯交互或仪表盘模式下隐藏） */}
+            {!focusMode && !dashboardVisible && (
               <div
                 className="w-1.5 cursor-col-resize bg-transparent hover:bg-accent/30 transition-colors flex-shrink-0"
                 onMouseDown={(e) => handleMouseDown("chatPanel", e)}
@@ -856,6 +855,8 @@ export default function Layout() {
             <div
               style={focusMode ? undefined : { width: chatPanelWidth }}
               className={`${
+                dashboardVisible ? 'hidden' : ''
+              } ${
                 focusMode
                   ? "flex-1 overflow-hidden flex flex-col"
                   : "flex-shrink-0 border-l border-border bg-surface-secondary overflow-hidden flex flex-col transition-all duration-200"

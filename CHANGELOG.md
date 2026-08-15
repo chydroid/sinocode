@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.76] - 2026-08-16
+
+### 修复
+- **修复仪表盘打开时会话消失**：`Layout.tsx` 中右侧面板在仪表盘模式下不再卸载 ChatPanel 组件，改用 CSS `hidden` 类隐藏，保留所有 React 状态（会话标签页、聊天记录等）
+- **修复启动时只加载一个会话**：启动时加载所有有消息的会话，ChatPanel 恢复所有标签页（D1、D2...），跳过空会话，仅对最后一个会话调用 `resume_session` 激活后端状态
+
 ## [1.0.75] - 2026-08-16
 
 ### 修复
