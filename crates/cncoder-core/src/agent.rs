@@ -6793,11 +6793,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             self.last_inference_had_thinking,
                         ) {
                             // R5-BUG-008: Warning 通道满时降级为 warn! 日志
-                            if let Err(_) = self
-                                .event_tx
-                                .try_send(AgentStreamEvent::Warning(notice.clone()))
-                            {
-                                warn!("Provider guardrail notice（事件通道满，降级为日志）: {}", notice);
+                            // 空响应告警由内部重试机制处理，无需展示给用户
+                            if !notice.contains("空响应") {
+                                if let Err(_) = self
+                                    .event_tx
+                                    .try_send(AgentStreamEvent::Warning(notice.clone()))
+                                {
+                                    warn!("Provider guardrail notice（事件通道满，降级为日志）: {}", notice);
+                                }
                             }
                         }
                         content
@@ -7096,11 +7099,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         self.last_inference_had_thinking,
                     ) {
                         // R5-BUG-008: Warning 通道满时降级为 warn! 日志
-                        if let Err(_) = self
-                            .event_tx
-                            .try_send(AgentStreamEvent::Warning(notice.clone()))
-                        {
-                            warn!("Provider guardrail notice（事件通道满，降级为日志）: {}", notice);
+                        // 空响应告警由内部重试机制处理，无需展示给用户
+                        if !notice.contains("空响应") {
+                            if let Err(_) = self
+                                .event_tx
+                                .try_send(AgentStreamEvent::Warning(notice.clone()))
+                            {
+                                warn!("Provider guardrail notice（事件通道满，降级为日志）: {}", notice);
+                            }
                         }
                     }
                     content

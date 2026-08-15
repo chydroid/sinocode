@@ -3123,32 +3123,25 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
         };
 
         // 保留受保护文件检查（防止授权工具读取 .env、.ssh 等敏感文件）
+        // 已授权工具允许读取项目根目录外的文件，但项目根目录内的文件仍需检查受保护文件列表
         let root_normalized = strip_verbatim_prefix(&normalize_path(&working_dir));
         let full_path_normalized = strip_verbatim_prefix(&full_path);
-        // R12-F2: 绝对路径必须在项目根目录内，strip_prefix 失败时拒绝而非回退到绝对路径
-        // 防止授权工具通过绝对路径绕过受保护文件检查
-        let relative_to_root = match full_path_normalized.strip_prefix(&root_normalized) {
-            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
-            Err(_) => {
-                return Err(ToolError::PermissionDenied(format!(
-                    "路径不在项目根目录内: {}（项目根目录: {}）",
-                    file_path,
-                    working_dir.display()
-                )));
-            }
-        };
-        for protected in &context.protected_files {
-            let protected_normalized = protected.replace('\\', "/");
-            let protected_trimmed = protected_normalized.trim_end_matches('/');
-            if relative_to_root == protected_trimmed
-                || relative_to_root.starts_with(&format!("{}/", protected_trimmed))
-            {
-                return Err(ToolError::PermissionDenied(format!(
-                    "访问受保护文件被拒绝: {}",
-                    file_path
-                )));
+        if let Ok(relative_to_root) = full_path_normalized.strip_prefix(&root_normalized) {
+            let relative_str = relative_to_root.to_string_lossy().replace('\\', "/");
+            for protected in &context.protected_files {
+                let protected_normalized = protected.replace('\\', "/");
+                let protected_trimmed = protected_normalized.trim_end_matches('/');
+                if relative_str == protected_trimmed
+                    || relative_str.starts_with(&format!("{}/", protected_trimmed))
+                {
+                    return Err(ToolError::PermissionDenied(format!(
+                        "访问受保护文件被拒绝: {}",
+                        file_path
+                    )));
+                }
             }
         }
+        // 项目根目录外的文件不受保护文件限制，已授权工具可以访问
 
         return Ok(full_path);
     }
