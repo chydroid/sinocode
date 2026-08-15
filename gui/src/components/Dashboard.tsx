@@ -305,7 +305,7 @@ export default function Dashboard() {
         </button>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-2 auto-rows-auto items-start gap-6">
         {/* Token 使用统计 */}
         <div className="bg-surface-secondary rounded-lg border border-border p-4">
           <div className="flex items-center gap-2 mb-4">

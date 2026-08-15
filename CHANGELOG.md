@@ -4,6 +4,11 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.65] - 2026-08-15
+
+### 改进
+- 仪表盘布局优化：7 个卡片改为 `auto-rows-auto items-start` 流式布局，各卡片按内容自适应高度，不再强制等高拉伸
+
 ## [1.0.64] - 2026-08-15
 
 ### 修复
