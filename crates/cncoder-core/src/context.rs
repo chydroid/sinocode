@@ -39,7 +39,8 @@ use tracing::{debug, info, warn};
 // CRITICAL_THRESHOLD / EMERGENCY_TOOL_RESULT_MAX_CHARS / CHARS_PER_TOKEN。
 
 /// 默认 Token 预算（与 TokenBudget::default 的 total_capacity 对齐）
-pub const DEFAULT_TOKEN_BUDGET: usize = 200_000;
+/// 从 200K 增加到 300K，为大型文件读取和工具输出提供更多空间
+pub const DEFAULT_TOKEN_BUDGET: usize = 300_000;
 
 /// 常规压缩阈值比例（0.80 = 80% 触发常规压缩）
 ///
@@ -72,11 +73,12 @@ pub const CHARS_PER_TOKEN: usize = 4;
 /// 超过 `token_budget * 0.90` 时，对单条输出做截断保护。
 pub const CONTEXT_GUARD_THRESHOLD: f64 = 0.90;
 
-/// 上下文溢出保护：单输出占比上限（30%）
+/// 上下文溢出保护：单输出占比上限（50%）
 ///
-/// 借鉴 jcode `SINGLE_OUTPUT_MAX_FRACTION = 0.30`：单条工具输出不得超过
-/// `token_budget * 0.30`，否则截断并附说明（防止单条 grep/cat 撑爆历史）。
-pub const SINGLE_OUTPUT_MAX_FRACTION: f64 = 0.30;
+/// 借鉴 jcode `SINGLE_OUTPUT_MAX_FRACTION = 0.30`，但增大到 0.50 以允许
+/// 更大的单条工具输出（如读取大文件），避免模型频繁因截断而重复读取。
+/// 单条工具输出不得超过 `token_budget * 0.50`，否则截断并附说明。
+pub const SINGLE_OUTPUT_MAX_FRACTION: f64 = 0.50;
 
 /// 图片固定 token 成本（借鉴 jcode `IMAGE_TOKEN_COST = 1600`）
 ///
@@ -573,10 +575,10 @@ pub struct TokenBudget {
 }
 
 impl Default for TokenBudget {
-    /// 创建默认的 200K Token 预算
+    /// 创建默认的 Token 预算（与 DEFAULT_TOKEN_BUDGET 对齐）
     fn default() -> Self {
         Self {
-            total_capacity: 200_000,
+            total_capacity: DEFAULT_TOKEN_BUDGET,
             system_prompt: 3_000,
             sandbox_config: 2_000,
             project_instructions: 3_000,
@@ -588,7 +590,7 @@ impl Default for TokenBudget {
             tool_results: 20_000,
             buffer: 82_000,
             used: 0,
-            max_tool_result_chars: 50_000,
+            max_tool_result_chars: 500_000,
             max_messages: 100,
             keep_recent_count: 20,
         }
@@ -598,8 +600,8 @@ impl Default for TokenBudget {
 impl TokenBudget {
     /// 创建新的 Token 预算
     pub fn new(total_capacity: usize) -> Self {
-        // 按比例分配预算
-        let ratio = total_capacity as f64 / 200_000.0;
+        // 按比例分配预算（以 DEFAULT_TOKEN_BUDGET 为基准）
+        let ratio = total_capacity as f64 / DEFAULT_TOKEN_BUDGET as f64;
         Self {
             total_capacity,
             system_prompt: (3_000.0 * ratio) as usize,
@@ -613,7 +615,7 @@ impl TokenBudget {
             tool_results: (20_000.0 * ratio) as usize,
             buffer: (82_000.0 * ratio) as usize,
             used: 0,
-            max_tool_result_chars: (50_000.0 * ratio) as usize,
+            max_tool_result_chars: std::cmp::max((DEFAULT_TOKEN_BUDGET as f64 * ratio) as usize, 50_000),
             max_messages: std::cmp::max((100.0 * ratio) as usize, 20),
             keep_recent_count: std::cmp::max((20.0 * ratio) as usize, 4),
         }
@@ -646,7 +648,7 @@ impl TokenBudget {
                     + (dynamic as f64 * 0.10) as usize,
             ),
             used: 0,
-            max_tool_result_chars: std::cmp::max((total as f64 * 0.25) as usize, 10_000),
+            max_tool_result_chars: std::cmp::max((total as f64 * 0.50) as usize, 50_000),
             max_messages: std::cmp::max((total as f64 / 2000.0) as usize, 20),
             keep_recent_count: std::cmp::max((total as f64 / 10000.0) as usize, 4),
         }
@@ -4074,7 +4076,7 @@ mod tests {
     #[test]
     fn test_token_budget_default() {
         let budget = TokenBudget::default();
-        assert_eq!(budget.total_capacity, 200_000);
+        assert_eq!(budget.total_capacity, DEFAULT_TOKEN_BUDGET);
         assert!(budget.fixed_overhead() > 0);
         assert!(budget.available_dynamic() > 0);
     }
@@ -4417,19 +4419,19 @@ mod tests {
     #[test]
     fn test_token_budget_threshold_methods() {
         let mut budget = TokenBudget::default();
-        // 200K 容量，80% = 160K，95% = 190K
+        // 300K 容量，80% = 240K，95% = 285K
 
         budget.used = 100_000;
         assert!(!budget.is_compaction_threshold_reached());
         assert!(!budget.is_critical_threshold_reached());
         assert!(budget.usage_ratio() < 0.80);
 
-        budget.used = 170_000;
+        budget.used = 250_000;
         assert!(budget.is_compaction_threshold_reached());
         assert!(!budget.is_critical_threshold_reached());
         assert!(budget.usage_ratio() >= 0.80 && budget.usage_ratio() < 0.95);
 
-        budget.used = 195_000;
+        budget.used = 290_000;
         assert!(budget.is_compaction_threshold_reached());
         assert!(budget.is_critical_threshold_reached());
         assert!(budget.usage_ratio() >= 0.95);
@@ -5064,7 +5066,7 @@ mod tests {
     #[test]
     fn test_token_budget_new_fields_default() {
         let budget = TokenBudget::default();
-        assert_eq!(budget.max_tool_result_chars, 50_000);
+        assert_eq!(budget.max_tool_result_chars, 500_000);
         assert_eq!(budget.max_messages, 100);
         assert_eq!(budget.keep_recent_count, 20);
     }

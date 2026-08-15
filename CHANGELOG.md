@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.75] - 2026-08-16
+
+### 修复
+- **彻底修复文件读取截断问题**：移除 `read_file` 和 `read_file_lines` 工具内部的 `truncate_output_smart` 二次截断调用，工具返回原始完整内容，由高层上下文预算系统统一管理截断，消除模型端看到的"前N行已省略"混乱输出
+- **增大上下文预算**：`DEFAULT_TOKEN_BUDGET` 从 200K 提升到 300K，`SINGLE_OUTPUT_MAX_FRACTION` 从 0.30 提升到 0.50，`max_tool_result_chars` 从 200K 提升到 500K，为大型文件读取提供更多空间
+- **支持多编码文件读取**：`read_file` 改用 `decode_output` 替代 `String::from_utf8`，支持 UTF-8/GBK/Shift_JIS/Big5 等多种编码的中文文件，不再因编码问题报错
+
 ## [1.0.74] - 2026-08-16
 
 ### 修复

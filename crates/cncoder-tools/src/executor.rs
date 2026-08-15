@@ -3773,12 +3773,8 @@ async fn execute_read_file(
             ),
         });
     }
-    let content = String::from_utf8(raw_bytes).map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "read_file".to_string(),
-            message: format!("文件 '{}' 不是有效的 UTF-8 文本: {}", full_path.display(), e),
-        }
-    })?;
+    // 使用 decode_output 支持多编码（UTF-8/GBK/Shift_JIS/Big5）
+    let content = crate::decode_output(&raw_bytes);
 
     // 先截断到最大大小，避免大文件格式化行号时内存爆炸
     // 对于 Markdown 文件，使用 section-aware 截断（保留结构骨架 + 按章节填充预算）
@@ -3876,7 +3872,7 @@ async fn execute_read_file(
         result_content
     };
 
-    Ok(ToolExecutionResult::success("read_file", truncate_output_smart(&result_content, 50000)))
+    Ok(ToolExecutionResult::success("read_file", result_content))
 }
 
 /// 执行 write_file：写入文件内容
@@ -9048,7 +9044,7 @@ async fn execute_read_file_lines(
         .collect();
 
     let result = format!(
-        "文件: {} (共 {} 行，显示第 {}-{} 行)\n{}",
+        "{} ({}行, {}-{}行):\n{}",
         full_path.display(),
         total_lines,
         start_idx + 1,
@@ -9058,7 +9054,7 @@ async fn execute_read_file_lines(
 
     Ok(ToolExecutionResult::success(
         "read_file_lines",
-        truncate_output_smart(&result, 50000),
+        result,
     ))
 }
 
