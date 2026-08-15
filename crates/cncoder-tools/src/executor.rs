@@ -3305,19 +3305,19 @@ fn safe_truncate(s: &str, max_bytes: usize) -> &str {
 /// 而搜索结果（无关键行）仍走原头尾截断逻辑。
 ///
 /// UTF-8 边界安全。
-pub fn truncate_output_smart(content: &str, max_chars: usize) -> String {
-    if content.len() <= max_chars {
+pub fn truncate_output_smart(content: &str, max_bytes: usize) -> String {
+    if content.len() <= max_bytes {
         return content.to_string();
     }
 
     // 尝试错误行优先截断
-    if let Some(result) = truncate_with_error_priority(content, max_chars) {
+    if let Some(result) = truncate_with_error_priority(content, max_bytes) {
         return result;
     }
 
     // 回退：保留 60% 头部 + 40% 尾部
-    let head_size = (max_chars as f64 * 0.6) as usize;
-    let tail_size = max_chars.saturating_sub(head_size);
+    let head_size = (max_bytes as f64 * 0.6) as usize;
+    let tail_size = max_bytes.saturating_sub(head_size);
 
     let head = safe_truncate(content, head_size);
 
@@ -3332,13 +3332,13 @@ pub fn truncate_output_smart(content: &str, max_chars: usize) -> String {
     format!(
         "{}\n\n... [已截断 {} 字节] ...\n\n{}",
         head,
-        // R5-BUG-001 修复：原实现 `content.chars().count() - max_chars` 在内容含大量
-        // 多字节 UTF-8 字符（如中文）时会下溢——`content.len()`（字节）已 > max_chars，
-        // 但 `content.chars().count()`（字符数）可能 < max_chars，导致减法回绕为
+        // R5-BUG-001 修复：原实现 `content.chars().count() - max_bytes` 在内容含大量
+        // 多字节 UTF-8 字符（如中文）时会下溢——`content.len()`（字节）已 > max_bytes，
+        // 但 `content.chars().count()`（字符数）可能 < max_bytes，导致减法回绕为
         // usize::MAX（release）或 panic（debug）。
-        // 此外，函数内 max_chars 始终作为字节预算使用（truncate_with_error_priority
+        // 此外，函数内 max_bytes 始终作为字节预算使用（truncate_with_error_priority
         // 内部全用 `.len()`），故显示"截断字节数"语义一致。
-        content.len().saturating_sub(max_chars),
+        content.len().saturating_sub(max_bytes),
         tail
     )
 }
@@ -3883,7 +3883,7 @@ async fn execute_read_file(
         result_content
     };
 
-    Ok(ToolExecutionResult::success("read_file", result_content))
+    Ok(ToolExecutionResult::success("read_file", truncate_output_smart(&result_content, 50000)))
 }
 
 /// 执行 write_file：写入文件内容
@@ -5547,11 +5547,17 @@ async fn execute_search_content_fallback(
                     continue;
                 }
 
-                // 尝试读取文件内容
-                let file_content = match tokio::fs::read_to_string(&entry).await {
-                    Ok(c) => c,
-                    Err(_) => continue, // 跳过无法读取的文件（二进制文件等）
+                // 使用 decode_output 支持多编码（UTF-8/GBK/Shift_JIS/Big5）
+                let raw_bytes = match tokio::fs::read(&entry).await {
+                    Ok(b) => b,
+                    Err(_) => continue,
                 };
+                // 二进制文件检测：检查前 8KB 是否包含 null 字节
+                let check_len = raw_bytes.len().min(8192);
+                if raw_bytes.len() >= 4 && raw_bytes[..check_len].contains(&0x00) {
+                    continue;
+                }
+                let file_content = crate::decode_output(&raw_bytes);
 
                 // 逐行搜索匹配
                 for (line_num, line) in file_content.lines().enumerate() {
@@ -5581,7 +5587,7 @@ async fn execute_search_content_fallback(
         )
     };
 
-    Ok(ToolExecutionResult::success("search_content", result))
+    Ok(ToolExecutionResult::success("search_content", truncate_output_smart(&result, 50000)))
 }
 
 // =============================================================================
@@ -9007,12 +9013,25 @@ async fn execute_read_file_lines(
 
     let full_path = resolve_path(file_path, context)?;
 
-    let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+    // 二进制文件检测 + 多编码支持：先读取原始字节
+    let raw_bytes = tokio::fs::read(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "read_file_lines".to_string(),
             message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
         }
     })?;
+    // 检查前 8KB 是否包含 null 字节（二进制文件的典型特征）
+    let check_len = raw_bytes.len().min(8192);
+    if raw_bytes.len() >= 4 && raw_bytes[..check_len].contains(&0x00) {
+        return Err(ToolError::ExecutionFailed {
+            tool: "read_file_lines".to_string(),
+            message: format!(
+                "文件 '{}' 是二进制文件（包含 null 字节），无法作为文本读取",
+                full_path.display()
+            ),
+        });
+    }
+    let content = crate::decode_output(&raw_bytes);
 
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
@@ -10670,10 +10689,17 @@ async fn execute_grep_fallback(
                     continue;
                 }
 
-                let file_content = match tokio::fs::read_to_string(&entry).await {
-                    Ok(c) => c,
-                    Err(_) => continue, // 跳过无法读取的文件
+                // 使用 decode_output 支持多编码（UTF-8/GBK/Shift_JIS/Big5）
+                let raw_bytes = match tokio::fs::read(&entry).await {
+                    Ok(b) => b,
+                    Err(_) => continue,
                 };
+                // 二进制文件检测：检查前 8KB 是否包含 null 字节
+                let check_len = raw_bytes.len().min(8192);
+                if raw_bytes.len() >= 4 && raw_bytes[..check_len].contains(&0x00) {
+                    continue;
+                }
+                let file_content = crate::decode_output(&raw_bytes);
 
                 // 逐行正则匹配
                 for (line_num, line) in file_content.lines().enumerate() {

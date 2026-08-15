@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.73] - 2026-08-16
+
+### 修复
+- 修复 `grep_search` 和 `search_content` 的 fallback 路径仅支持 UTF-8 编码的问题：改用 `decode_output` 替代 `tokio::fs::read_to_string`，支持 GBK、Shift_JIS、Big5 等多编码文件的搜索
+- 修复 `read_file_lines` 缺少二进制文件检测的问题：新增前 8KB null 字节检查，对二进制文件返回明确错误提示而非模糊的读取失败
+- 为 `search_content` fallback 路径添加 `truncate_output_smart` 截断，防止返回过长结果
+- 为 `read_file` 添加 `truncate_output_smart` 截断，确保输出符合上下文预算
+- 修正 `truncate_output_smart` 参数名 `max_chars` → `max_bytes`，消除"按字符截断"的语义误导（实际始终按字节截断）
+
 ## [1.0.72] - 2026-08-15
 
 ### 修复
