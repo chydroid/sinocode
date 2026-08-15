@@ -715,7 +715,7 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
   }
 
   return (
-    <div className="my-2 border rounded bg-surface-active/40 border-accent/25 fade-in">
+    <div className="my-2 border rounded border-border/70 fade-in">
       {/* 头部：标题 + 统计 + 一键操作 */}
       <div className="px-3 py-2 border-b border-border flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs min-w-0">
@@ -821,7 +821,7 @@ const MessageItem = memo(
                 </button>
               )}
               <div className="text-sm">
-                <p className="whitespace-pre-wrap leading-[1.6]">{item.content}</p>
+                <MarkdownContent content={item.content} />
               </div>
             </div>
             {userTime && (
@@ -1038,8 +1038,8 @@ const MessageItem = memo(
       case "system":
         return (
           <div className="flex flex-col items-start">
-            <div className="max-w-[90%] rounded-lg px-3 py-1.5 text-xs bg-surface-active text-text-tertiary">
-              <p className="whitespace-pre-wrap">{item.content}</p>
+            <div className="max-w-[90%] border rounded border-border/70 px-3 py-2 text-xs text-text-secondary">
+              <MarkdownContent content={item.content} />
             </div>
           </div>
         );

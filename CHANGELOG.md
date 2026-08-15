@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.66] - 2026-08-15
+
+### 改进
+- 对话完成总结卡片（TaskSummaryCard）去掉浅灰背景色，改为纯边框样式，解决灰白背景上灰白字体看不清的问题
+- 用户消息和系统消息均改为通过 ReactMarkdown 渲染，所有 markdown 内容（标题、列表、代码块、加粗等）在会话中都以最终渲染效果显示
+
+### 修复
+- 修复 TaskSummaryCard 背景色 `bg-surface-active/40` 太浅导致灰白字看不清的问题，改为 `border-border/70` 纯边框
+
 ## [1.0.65] - 2026-08-15
 
 ### 改进
