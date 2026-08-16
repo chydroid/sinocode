@@ -78,6 +78,9 @@ pub enum Language {
     Java,
     C,
     Cpp,
+    Html,
+    Css,
+    Vue,
     Unknown,
 }
 
@@ -97,6 +100,9 @@ pub fn detect_language(path: &Path) -> Language {
         "java" => Language::Java,
         "c" | "h" => Language::C,
         "cpp" | "cc" | "cxx" | "hpp" | "hxx" => Language::Cpp,
+        "html" | "htm" => Language::Html,
+        "css" | "scss" | "less" | "sass" => Language::Css,
+        "vue" | "svelte" => Language::Vue,
         _ => Language::Unknown,
     }
 }
@@ -156,6 +162,18 @@ fn symbol_patterns(lang: Language) -> Vec<(SymbolKind, &'static str)> {
             (SymbolKind::Class, r"^\s*(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)"),
             (SymbolKind::Constant, r"^\s*(?:constexpr\s+)?const\s+\w+\s+([A-Za-z_][A-Za-z0-9_]*)"),
         ],
+        Language::Html => vec![
+            (SymbolKind::Function, r#"<([A-Za-z_][A-Za-z0-9_-]*)(?:\s+[^>]*)?>"#),
+        ],
+        Language::Css => vec![
+            (SymbolKind::Class, r"\.([A-Za-z_][A-Za-z0-9_-]*)\s*\{"),
+            (SymbolKind::Constant, r"--([A-Za-z_][A-Za-z0-9_-]*)\s*:"),
+        ],
+        Language::Vue => vec![
+            (SymbolKind::Function, r"(?:^\s*|export\s+(?:default\s+)?)(?:const\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:defineComponent|defineAsyncComponent)\s*\("),
+            (SymbolKind::Function, r"^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)"),
+            (SymbolKind::Class, r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)"),
+        ],
         Language::Unknown => vec![],
     }
 }
@@ -188,6 +206,19 @@ fn import_patterns(lang: Language) -> Vec<&'static str> {
             r"import\s+(?:static\s+)?([A-Za-z_][A-Za-z0-9_.]*);",
         ],
         Language::C | Language::Cpp => vec![r#"#include\s*[<"]([^>"]*)[>"]"#],
+        Language::Html => vec![
+            r#"<link[^>]*href\s*=\s*["']([^"']+)["']"#,
+            r#"<script[^>]*src\s*=\s*["']([^"']+)["']"#,
+            r#"<img[^>]*src\s*=\s*["']([^"']+)["']"#,
+        ],
+        Language::Css => vec![
+            r#"@import\s+['"]([^'"]+)['"]"#,
+            r#"url\(['"]?([^'"\)]+)['"]?\)"#,
+        ],
+        Language::Vue => vec![
+            r#"import\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            r#"import\s*\{([^}]+)\}"#,
+        ],
         Language::Unknown => vec![],
     }
 }
@@ -548,6 +579,9 @@ mod tests {
         assert_eq!(detect_language(Path::new("app.py")), Language::Python);
         assert_eq!(detect_language(Path::new("index.ts")), Language::TypeScript);
         assert_eq!(detect_language(Path::new("main.go")), Language::Go);
+        assert_eq!(detect_language(Path::new("index.html")), Language::Html);
+        assert_eq!(detect_language(Path::new("style.css")), Language::Css);
+        assert_eq!(detect_language(Path::new("App.vue")), Language::Vue);
         assert_eq!(detect_language(Path::new("README.md")), Language::Unknown);
     }
 

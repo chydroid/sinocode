@@ -103,6 +103,9 @@ const IGNORED_DIRS: &[&str] = &[
 const SOURCE_EXTENSIONS: &[&str] = &[
     "rs", "py", "js", "ts", "tsx", "jsx", "go", "java", "c", "cpp", "h", "hpp", "cc", "cxx", "rb",
     "swift", "kt", "scala", "cs", "php", "m", "mm",
+    "html", "css", "scss", "less", "sass",
+    "vue", "svelte", "astro",
+    "sql", "sh", "bash", "zsh", "ps1", "bat", "cmd",
 ];
 
 /// 符号定义关键字（多语言）

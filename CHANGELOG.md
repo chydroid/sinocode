@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.83] - 2026-08-16
+
+### 修复
+- **search_files 不搜索 html 文件**：系统提示词新增"了解项目结构时先 `list_directory` 查看目录内容，禁止凭猜测扩展名搜索"规则；`SOURCE_EXTENSIONS` 新增 `.html`/`.css`/`.vue`/`.sql`/`.sh` 等扩展名；`repo_map.detect_language` 新增 Html/Css/Vue 语言支持
+- **提问格式改为选择题**：`ask_user` 工具描述改为"必须提供选项，最后一项为'其它'"；系统提示词新增"提问必须给选项，禁止开放式问题"规则
+- **用户提问交互**：`ask_user` 工具的 `options` 参数改为必填（`minItems: 2`），引导 AI 设计选择题
+
 ## [1.0.82] - 2026-08-16
 
 ### 修复

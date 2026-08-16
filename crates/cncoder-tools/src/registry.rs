@@ -945,7 +945,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "ask_user",
-                "向用户提问。当需要用户决策或澄清时使用。",
+                "向用户提问。当需要用户决策或澄清时使用。**必须提供选项让用户选择**，不要问开放式问题。",
                 ToolCategory::UserInteraction,
                 RiskLevel::Low,
             )
@@ -953,10 +953,15 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "question": {"type": "string", "description": "要问的问题"},
-                    "options": {"type": "array", "description": "可选选项"}
+                    "question": {"type": "string", "description": "要问的问题（简洁明了）"},
+                    "options": {
+                        "type": "array",
+                        "description": "选项列表，每项是供用户选择的具体选项。**必须提供至少2个选项，最后一项为\"其它\"让用户自行输入**",
+                        "items": {"type": "string"},
+                        "minItems": 2
+                    }
                 },
-                "required": ["question"]
+                "required": ["question", "options"]
             })),
         )?;
 
