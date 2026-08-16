@@ -1,8 +1,8 @@
-import { useCallback } from "react";
-import { FiSidebar,
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  FiSidebar,
   FiMessageSquare,
   FiSettings,
-  FiFolder,
   FiClock,
   FiPackage,
   FiGrid,
@@ -12,8 +12,18 @@ import { FiSidebar,
   FiList,
   FiCpu,
   FiMaximize,
+  FiChevronDown,
+  FiFileText,
+  FiHelpCircle,
+  FiInfo,
+  FiRotateCcw,
+  FiRotateCw,
+  FiCopy,
+  FiScissors,
+  FiClipboard,
 } from "react-icons/fi";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { invoke } from "@tauri-apps/api/core";
 import WindowControls from "./WindowControls";
 
 interface TitleBarProps {
@@ -67,9 +77,32 @@ export default function TitleBar({
   gitPanelActive,
   agentViewActive,
   focusMode,
-  projectRoot,
 }: TitleBarProps) {
-  const projectPath = projectRoot || "";
+  const [appVersion, setAppVersion] = useState("");
+  const [showEditMenu, setShowEditMenu] = useState(false);
+  const [showHelpMenu, setShowHelpMenu] = useState(false);
+  const editMenuRef = useRef<HTMLDivElement>(null);
+  const helpMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    invoke<string>("get_version")
+      .then((v) => setAppVersion("v" + v))
+      .catch(() => setAppVersion(""));
+  }, []);
+
+  // 点击外部关闭下拉菜单
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (editMenuRef.current && !editMenuRef.current.contains(e.target as Node)) {
+        setShowEditMenu(false);
+      }
+      if (helpMenuRef.current && !helpMenuRef.current.contains(e.target as Node)) {
+        setShowHelpMenu(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
 
   const handleOpenSettings = () => {
     onOpenSettings();
@@ -79,20 +112,35 @@ export default function TitleBar({
     getCurrentWindow().toggleMaximize();
   }, []);
 
+  // 鼠标按下启动窗口拖拽（按钮等交互元素会被自动排除）
+  const handleMouseDown = useCallback((e: React.MouseEvent) => {
+    const target = e.target as HTMLElement;
+    if (target.closest("button, [role='button'], input, select, textarea, a")) return;
+    if (target.closest('[data-no-drag="true"]')) return;
+    getCurrentWindow().startDragging();
+  }, []);
+
   return (
-    <div className="flex items-center h-9 bg-surface-secondary border-b border-border select-none" data-tauri-drag-region onDoubleClick={handleDoubleClick}>
-      {/* 左侧：App 图标 + 项目路径 */}
-      <div className="flex items-center gap-2 min-w-0 flex-1 px-3">
-        <FiFolder className="w-4 h-4 text-accent shrink-0" />
-        <span
-          className="text-sm font-medium text-text truncate"
-          title={projectPath}
-        >
-          {projectPath || "CnCoder - AI编码助手"}
-        </span>
+    <div
+      className="flex items-center h-9 bg-surface-secondary border-b border-border select-none"
+      onMouseDown={handleMouseDown}
+      onDoubleClick={handleDoubleClick}
+    >
+      {/* 左侧：Logo + CnCoder + 版本号 */}
+      <div className="flex items-center gap-2 shrink-0 pl-3 pr-0">
+        {/* Logo 图标 */}
+        <svg className="w-5 h-5 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <polyline points="16 18 22 12 16 6" />
+          <polyline points="8 6 2 12 8 18" />
+        </svg>
+        <span className="text-sm font-bold text-text tracking-wide">CnCoder</span>
+        <span className="text-xs text-text-tertiary font-mono">{appVersion}</span>
       </div>
 
-      {/* 中间：工具栏按钮（Tauri 自动排除交互元素，无需手动标记） */}
+      {/* 50px 间隔 */}
+      <div className="w-[50px] shrink-0" />
+
+      {/* 中间：工具栏按钮 */}
       <div className="flex items-center gap-1 shrink-0 px-2">
         <button
           onClick={onToggleDashboard}
@@ -249,8 +297,67 @@ export default function TitleBar({
         </button>
       </div>
 
-      {/* 右侧：窗口控件 */}
-      <WindowControls />
+      {/* 右侧：编辑 + 帮助菜单 + 窗口控件 */}
+      <div className="flex items-center shrink-0 ml-auto">
+        {/* 编辑菜单 */}
+        <div className="relative" ref={editMenuRef}>
+          <button
+            className="flex items-center gap-1 px-3 h-9 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
+            onClick={() => { setShowEditMenu(!showEditMenu); setShowHelpMenu(false); }}
+            aria-label="编辑菜单"
+            data-no-drag="true"
+          >
+            编辑 <FiChevronDown className="w-3 h-3" />
+          </button>
+          {showEditMenu && (
+            <div className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[200px]">
+              <MenuItem icon={<FiRotateCcw className="w-3.5 h-3.5" />} label="撤销" shortcut="Ctrl+Z" />
+              <MenuItem icon={<FiRotateCw className="w-3.5 h-3.5" />} label="重做" shortcut="Ctrl+Shift+Z" />
+              <div className="h-px bg-border my-1 mx-2" />
+              <MenuItem icon={<FiCopy className="w-3.5 h-3.5" />} label="复制" shortcut="Ctrl+C" />
+              <MenuItem icon={<FiScissors className="w-3.5 h-3.5" />} label="剪切" shortcut="Ctrl+X" />
+              <MenuItem icon={<FiClipboard className="w-3.5 h-3.5" />} label="粘贴" shortcut="Ctrl+V" />
+            </div>
+          )}
+        </div>
+
+        {/* 帮助菜单 */}
+        <div className="relative" ref={helpMenuRef}>
+          <button
+            className="flex items-center gap-1 px-3 h-9 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
+            onClick={() => { setShowHelpMenu(!showHelpMenu); setShowEditMenu(false); }}
+            aria-label="帮助菜单"
+            data-no-drag="true"
+          >
+            帮助 <FiChevronDown className="w-3 h-3" />
+          </button>
+          {showHelpMenu && (
+            <div className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[200px]">
+              <MenuItem icon={<FiFileText className="w-3.5 h-3.5" />} label="显示更新日志" />
+              <MenuItem icon={<FiPackage className="w-3.5 h-3.5" />} label="检查更新..." />
+              <div className="h-px bg-border my-1 mx-2" />
+              <MenuItem icon={<FiHelpCircle className="w-3.5 h-3.5" />} label="帮助文档" />
+              <MenuItem icon={<FiInfo className="w-3.5 h-3.5" />} label="关于" />
+            </div>
+          )}
+        </div>
+
+        <WindowControls />
+      </div>
     </div>
+  );
+}
+
+/** 菜单项子组件 */
+function MenuItem({ icon, label, shortcut }: { icon: React.ReactNode; label: string; shortcut?: string }) {
+  return (
+    <button
+      className="flex items-center gap-3 w-full px-3 py-1.5 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors text-left"
+      onClick={() => {}}
+    >
+      <span className="shrink-0">{icon}</span>
+      <span className="flex-1">{label}</span>
+      {shortcut && <span className="text-text-tertiary text-[10px] font-mono ml-auto">{shortcut}</span>}
+    </button>
   );
 }

@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.86] - 2026-08-16
+
+### 新增
+- **标题栏重设计**：左上角新增 Logo + CnCoder + 版本号，50px 间隔后保留工具栏按钮
+- **编辑/帮助菜单**：标题栏右侧新增"编辑"菜单（撤销/重做/复制/剪切/粘贴 + 快捷键）和"帮助"菜单（显示更新日志/检查更新/帮助文档/关于）
+- **文件树路径显示**：项目根目录路径移至资源管理器文件列表第一行
+
+### 修复
+- **窗口拖拽失效**：改用 `onMouseDown` + `startDragging()` 替代 `data-tauri-drag-region` 属性，修复窗口无法拖拽的问题
+
 ## [1.0.85] - 2026-08-16
 
 ### 修复

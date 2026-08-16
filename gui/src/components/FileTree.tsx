@@ -954,6 +954,16 @@ export default function FileTree() {
 
       {/* 文件树内容 */}
       <div className="flex-1 overflow-auto py-1">
+        {/* 项目根目录路径（第一行） */}
+        {rootPath && (
+          <div
+            className="flex items-center gap-2 px-3 py-1.5 text-xs text-text-secondary border-b border-border/50 mb-1 cursor-default"
+            title={rootPath}
+          >
+            <FiFolder className="w-3.5 h-3.5 text-accent shrink-0" />
+            <span className="truncate flex-1">{rootPath}</span>
+          </div>
+        )}
         {files.length === 0 ? (
           <div className="px-3 py-4 text-sm text-text-tertiary text-center">
             {rootPath ? "空目录" : (
