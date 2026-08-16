@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.84] - 2026-08-16
+
+### 修复
+- **AI 引用不存在的文件**：系统提示词新增"只引用已确认存在的文件"规则，禁止 AI 凭空编造文件名
+- **Git 面板无仓库初始化功能**：新增 `git_init`/`git_is_repo` Tauri 命令；GitPanel 打开时先检查是否为 Git 仓库，若不是则显示"初始化 Git 仓库"引导界面，点击即可初始化
+- **Git 面板错误提示优化**：移除"打开设置"的 toast 错误提示，改为内联引导 UI，提升用户体验
+
 ## [1.0.83] - 2026-08-16
 
 ### 修复

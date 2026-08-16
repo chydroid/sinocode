@@ -4977,6 +4977,37 @@ async fn git_log(
     Ok(entries)
 }
 
+/// 检查当前项目目录是否为 Git 仓库
+#[tauri::command]
+async fn git_is_repo(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let project_root = get_project_root(&state).await;
+    let dot_git = std::path::Path::new(&project_root).join(".git");
+    Ok(dot_git.exists())
+}
+
+/// 在当前项目目录初始化 Git 仓库
+#[tauri::command]
+async fn git_init(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let output = git_command()
+        .args(["init"])
+        .current_dir(&project_root)
+        .output()
+        .await
+        .map_err(|e| format!("执行 git init 失败: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git init 失败: {}",
+            decode_terminal_output(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
 /// 设置配置项
 #[tauri::command]
 async fn set_config(

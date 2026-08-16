@@ -40,6 +40,7 @@ type ConfirmAction =
   | { type: "stashDrop" };
 
 export default function GitPanel({ onClose }: GitPanelProps) {
+  const [isRepo, setIsRepo] = useState<boolean | null>(null); // null = 正在检查, true/false = 结果
   const [branch, setBranch] = useState("");
   const [branches, setBranches] = useState<string[]>([]);
   const [statusEntries, setStatusEntries] = useState<GitStatusEntry[]>([]);
@@ -55,6 +56,7 @@ export default function GitPanel({ onClose }: GitPanelProps) {
   const [showBranchList, setShowBranchList] = useState(false);
   const [showStash, setShowStash] = useState(false);
   const [stashList, setStashList] = useState<string>("");
+  const [initLoading, setInitLoading] = useState(false);
 
   // 提交历史
   const [logEntries, setLogEntries] = useState<GitLogEntry[]>([]);
@@ -73,6 +75,17 @@ export default function GitPanel({ onClose }: GitPanelProps) {
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
+      // 先检查是否为 Git 仓库
+      const repo = await invoke<boolean>("git_is_repo");
+      if (!isMountedRef.current) return;
+      if (!repo) {
+        setIsRepo(false);
+        setBranch("");
+        setStatusEntries([]);
+        setBranches([]);
+        return;
+      }
+      setIsRepo(true);
       // R12-F18: 使用 allSettled 避免单点失败导致全部状态无法加载
       const [branchResult, entriesResult, branchListResult] = await Promise.allSettled([
         invoke<string>("git_branch"),
@@ -91,22 +104,7 @@ export default function GitPanel({ onClose }: GitPanelProps) {
         branchListResult.status === "rejected"
       ) {
         const errMsg = String(branchResult.reason);
-        // R16-DEEP-031: 友好的 Git 错误提示，使用语义分类图标
-        if (errMsg.includes("not a git repository") || errMsg.includes("不是 git 仓库") || errMsg.includes("not a git repo")) {
-          // 提供"打开设置"操作按钮，通过全局事件触发
-          toastWithAction(
-            "warning",
-            "当前目录不是 Git 仓库，无法显示 Git 状态",
-            {
-              label: "打开设置",
-              onClick: () => {
-                window.dispatchEvent(new CustomEvent("cncoder:open-settings"));
-              },
-            },
-            6000,
-            "git",
-          );
-        } else if (errMsg.includes("No such file or directory") || errMsg.includes("系统找不到指定的文件") || errMsg.includes("not found") || errMsg.includes("无法找到")) {
+        if (errMsg.includes("No such file or directory") || errMsg.includes("系统找不到指定的文件") || errMsg.includes("not found") || errMsg.includes("无法找到")) {
           toastApi.git("未检测到 Git，请安装 Git 后重启应用", 6000);
         } else if (errMsg.includes("timeout") || errMsg.includes("超时")) {
           toastApi.git("Git 操作超时，请检查仓库大小或网络连接", 5000);
@@ -120,6 +118,23 @@ export default function GitPanel({ onClose }: GitPanelProps) {
       }
     }
   }, []);
+
+  // 初始化 Git 仓库
+  const initRepo = useCallback(async () => {
+    setInitLoading(true);
+    try {
+      await invoke("git_init");
+      toast("success", "Git 仓库初始化成功");
+      // 重新检查并加载状态
+      await refresh();
+    } catch (e) {
+      toast("error", `初始化 Git 仓库失败: ${e}`);
+    } finally {
+      if (isMountedRef.current) {
+        setInitLoading(false);
+      }
+    }
+  }, [refresh]);
 
   useEffect(() => {
     refresh();
@@ -358,8 +373,24 @@ export default function GitPanel({ onClose }: GitPanelProps) {
         </div>
       </div>
 
-      {/* 分支列表 */}
-      {showBranchList && branches.length > 0 && (
+      {/* 非 Git 仓库状态：显示初始化引导 */}
+      {isRepo === false && (
+        <div className="flex flex-col items-center justify-center flex-1 gap-4 px-6 text-center">
+          <FiGitBranch className="w-12 h-12 text-text-tertiary" />
+          <p className="text-sm text-text-secondary">当前目录不是 Git 仓库</p>
+          <p className="text-xs text-text-tertiary">初始化 Git 仓库后即可使用版本管理功能</p>
+          <button
+            onClick={initRepo}
+            disabled={initLoading}
+            className="px-4 py-2 text-sm font-medium text-white bg-accent rounded hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {initLoading ? "初始化中..." : "初始化 Git 仓库"}
+          </button>
+        </div>
+      )}
+
+      {/* Git 仓库内容 */}
+      {isRepo === true && (
         <div className="border-b border-border max-h-40 overflow-auto bg-surface-active/50">
           {branches.map((b) => (
             <div
@@ -541,6 +572,7 @@ export default function GitPanel({ onClose }: GitPanelProps) {
       )}
 
       {/* 底部工具栏 */}
+      {isRepo === true && (
       <div className="border-t border-border flex items-center gap-1 px-2 py-1">
         <button
           onClick={toggleStash}
@@ -559,6 +591,7 @@ export default function GitPanel({ onClose }: GitPanelProps) {
           <FiClock className="w-3 h-3" /> 历史
         </button>
       </div>
+      )}
 
       {/* 提交区 */}
       {statusEntries.length > 0 && (
