@@ -775,11 +775,13 @@ export default function FileTree() {
   };
 
   // 添加到对话：通过全局事件通知 ChatPanel 在输入框插入 @file 引用
+  // 优先使用相对路径（相对于项目根目录），避免显示冗长的绝对路径
   const handleAddToConversation = (path: string) => {
+    const relativePath = rootPath ? path.replace(rootPath, "").replace(/^[/\\]+/, "") : path;
     window.dispatchEvent(
-      new CustomEvent("add-file-to-conversation", { detail: path })
+      new CustomEvent("add-file-to-conversation", { detail: relativePath })
     );
-    toast("success", `已添加到对话: ${path.split(/[/\\]/).pop() || path}`);
+    toast("success", `已添加到对话: ${relativePath.split(/[/\\]/).pop() || relativePath}`);
   };
 
   // R16-DEEP-037: 在系统文件资源管理器中打开

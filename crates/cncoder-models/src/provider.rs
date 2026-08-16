@@ -1684,9 +1684,48 @@ impl AnthropicProvider {
                     }));
                 }
                 "user" => {
+                    // 检查内容是否包含多模态块（图像等）
+                    let content_value = match &m.content {
+                        MessageContent::Blocks(blocks) => {
+                            let has_image = blocks.iter().any(|b| matches!(b, ContentBlock::Image { .. }));
+                            if has_image && self.supports_images() {
+                                // 转换为 OpenAI 多模态格式
+                                let parts: Vec<serde_json::Value> = blocks.iter().filter_map(|block| {
+                                    match block {
+                                        ContentBlock::Text { text } => {
+                                            Some(serde_json::json!({"type": "text", "text": text}))
+                                        }
+                                        ContentBlock::Image { source } => {
+                                            match source {
+                                                ImageSource::Base64 { media_type, data } => {
+                                                    Some(serde_json::json!({
+                                                        "type": "image_url",
+                                                        "image_url": {
+                                                            "url": format!("data:{};base64,{}", media_type, data)
+                                                        }
+                                                    }))
+                                                }
+                                                ImageSource::Url { url } => {
+                                                    Some(serde_json::json!({
+                                                        "type": "image_url",
+                                                        "image_url": {"url": url}
+                                                    }))
+                                                }
+                                            }
+                                        }
+                                        _ => None,
+                                    }
+                                }).collect();
+                                serde_json::Value::Array(parts)
+                            } else {
+                                serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null)
+                            }
+                        }
+                        _ => serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null),
+                    };
                     result.push(serde_json::json!({
                         "role": "user",
-                        "content": serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null),
+                        "content": content_value,
                     }));
                 }
                 "assistant" => {

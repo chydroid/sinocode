@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.82] - 2026-08-16
+
+### 修复
+- **右键文件"添加到对话"使用绝对路径**：改为相对路径（相对于项目根目录），避免 `@file:\\?\E:\...` 冗长路径
+- **图片粘贴发送格式错误**：OpenAI 兼容 API 的 `convert_messages` 未正确处理 `ContentBlock::Image`，导致图片以错误格式发送，AI 无法识别
+
 ## [1.0.81] - 2026-08-16
 
 ### 修复
