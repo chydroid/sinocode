@@ -160,7 +160,7 @@ export function rebuildDisplayItemsFromEvents(
         {
           const statsContent = event.content
             ? event.content
-            : `📊 本轮对话：输入${event.total_input_tokens ?? 0}/输出${event.total_output_tokens ?? 0} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(3)}元，${event.tool_call_count ?? 0} 工具调用, ${event.iteration_count ?? 0} 轮迭代。`;
+            : `📊 本轮对话：输入${(event.total_input_tokens ?? 0).toLocaleString()} / 输出${(event.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(4)}，${event.tool_call_count ?? 0} 次工具调用、${event.iteration_count ?? 0} 轮迭代`;
           items.push({ type: "system", content: statsContent });
         }
         break;
@@ -375,7 +375,7 @@ export function appendEvents(
         {
           const statsContent = event.content
             ? event.content
-            : `📊 本轮对话：输入${event.total_input_tokens ?? 0}/输出${event.total_output_tokens ?? 0} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(3)}元，${event.tool_call_count ?? 0} 工具调用, ${event.iteration_count ?? 0} 轮迭代。`;
+            : `📊 本轮对话：输入${(event.total_input_tokens ?? 0).toLocaleString()} / 输出${(event.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(4)}，${event.tool_call_count ?? 0} 次工具调用、${event.iteration_count ?? 0} 轮迭代`;
           if (statsContent.trim().length >= 2) {
             newItems.push({ type: "system", content: statsContent });
           }

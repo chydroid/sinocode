@@ -266,8 +266,16 @@ interface ChatSession {
   isLoading: boolean;
 }
 
+/// 预处理 Markdown 内容，将中文序号格式转换为标准 Markdown 有序列表语法
+function preprocessMarkdown(text: string): string {
+  // 行首的 "数字、"（中文顿号）→ "数字. "（标准 Markdown 有序列表）
+  // 行首的 "数字." 后无空格 → "数字. "（补空格）
+  return text.replace(/^(\d+)[、]/gm, "$1. ").replace(/^(\d+\.)(?! )/gm, "$1 ");
+}
+
 const MarkdownContent = memo(({ content }: { content: string }) => {
   const { isDark } = useTheme();
+  const processed = useMemo(() => preprocessMarkdown(content), [content]);
   return (
   <div className="prose prose-invert prose-sm max-w-none
     font-light leading-[1.7]
@@ -290,6 +298,11 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
       .md-dot-list > .md-list-li {
         display: flex; align-items: flex-start; gap: 0.5rem;
         margin: 0.375rem 0; line-height: 1.7;
+      }
+      /* 修复 li 内 p 标签导致 Flex 布局错位：p 以内联块参与 flex 流，不独占一行 */
+      .md-step-list > .md-list-li > p,
+      .md-dot-list > .md-list-li > p {
+        margin: 0; min-width: 0;
       }
       .md-step-list > .md-list-li::before {
         counter-increment: md-step;
@@ -316,7 +329,7 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
       .md-table tbody tr:nth-child(even) { background: var(--surface-hover); }
       .md-table tbody tr:nth-child(odd) { background: transparent; }
     `}</style>
-    <ReactMarkdown
+    <ReactMarkdown key={processed}
       components={{
         code({ className, children, ...props }) {
           const match = /language-(\w+)/.exec(className || "");
@@ -392,7 +405,7 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
         },
       }}
     >
-      {content}
+      {processed}
     </ReactMarkdown>
   </div>
   );

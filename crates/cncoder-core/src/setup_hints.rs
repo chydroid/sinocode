@@ -285,9 +285,18 @@ impl SetupHintManager {
 
     /// 检测 Git 是否安装
     fn detect_git(&self, hints: &mut Vec<SetupHint>) {
-        match std::process::Command::new("git")
-            .arg("--version")
-            .output()
+        let output = {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let mut cmd = std::process::Command::new("git");
+                cmd.arg("--version").creation_flags(0x08000000);
+                cmd.output()
+            }
+            #[cfg(not(target_os = "windows"))]
+            std::process::Command::new("git").arg("--version").output()
+        };
+        match output
         {
             Ok(output) if output.status.success() => {
                 let version = String::from_utf8_lossy(&output.stdout)
@@ -317,9 +326,18 @@ impl SetupHintManager {
 
     /// 检测 Node.js 是否安装
     fn detect_nodejs(&self, hints: &mut Vec<SetupHint>) {
-        match std::process::Command::new("node")
-            .arg("--version")
-            .output()
+        let output = {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let mut cmd = std::process::Command::new("node");
+                cmd.arg("--version").creation_flags(0x08000000);
+                cmd.output()
+            }
+            #[cfg(not(target_os = "windows"))]
+            std::process::Command::new("node").arg("--version").output()
+        };
+        match output
         {
             Ok(output) if output.status.success() => {
                 let version = String::from_utf8_lossy(&output.stdout)
@@ -349,9 +367,18 @@ impl SetupHintManager {
 
     /// 检测 Rust 工具链
     fn detect_rust_toolchain(&self, hints: &mut Vec<SetupHint>) {
-        match std::process::Command::new("rustc")
-            .arg("--version")
-            .output()
+        let output = {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let mut cmd = std::process::Command::new("rustc");
+                cmd.arg("--version").creation_flags(0x08000000);
+                cmd.output()
+            }
+            #[cfg(not(target_os = "windows"))]
+            std::process::Command::new("rustc").arg("--version").output()
+        };
+        match output
         {
             Ok(output) if output.status.success() => {
                 let version = String::from_utf8_lossy(&output.stdout)
@@ -367,8 +394,18 @@ impl SetupHintManager {
                 });
 
                 // 检测 cargo
-                if let Ok(cargo_output) =
+                let cargo_output = {
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let mut cmd = std::process::Command::new("cargo");
+                        cmd.arg("--version").creation_flags(0x08000000);
+                        cmd.output()
+                    }
+                    #[cfg(not(target_os = "windows"))]
                     std::process::Command::new("cargo").arg("--version").output()
+                };
+                if let Ok(cargo_output) = cargo_output
                 {
                     if cargo_output.status.success() {
                         let cargo_version = String::from_utf8_lossy(&cargo_output.stdout)

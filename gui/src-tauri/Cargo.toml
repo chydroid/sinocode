@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-gui"
-version = "1.0.74"
+version = "1.0.81"
 edition = "2021"
 description = "CnCoder GUI - Tauri 桌面应用"
 

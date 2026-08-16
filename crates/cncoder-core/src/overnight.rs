@@ -746,9 +746,17 @@ impl PreflightRunner {
         _errors: &mut Vec<String>,
     ) {
         // 检查 Git 是否可用
-        let git_available = std::process::Command::new("git")
-            .arg("--version")
-            .output()
+        let git_available = {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let mut cmd = std::process::Command::new("git");
+                cmd.arg("--version").creation_flags(0x08000000);
+                cmd.output()
+            }
+            #[cfg(not(target_os = "windows"))]
+            std::process::Command::new("git").arg("--version").output()
+        }
             .map(|o| o.status.success())
             .unwrap_or(false);
         let check = PreflightCheck {
@@ -769,9 +777,17 @@ impl PreflightRunner {
 
         // 检查 Rust 工具链（如果工作目录是 Rust 项目）
         if self.working_dir.join("Cargo.toml").exists() {
-            let rust_available = std::process::Command::new("rustc")
-                .arg("--version")
-                .output()
+            let rust_available = {
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let mut cmd = std::process::Command::new("rustc");
+                    cmd.arg("--version").creation_flags(0x08000000);
+                    cmd.output()
+                }
+                #[cfg(not(target_os = "windows"))]
+                std::process::Command::new("rustc").arg("--version").output()
+            }
                 .map(|o| o.status.success())
                 .unwrap_or(false);
             let check = PreflightCheck {
@@ -839,16 +855,30 @@ impl PreflightRunner {
         // 检查是否有未提交的更改
         let git_dir = self.working_dir.join(".git");
         if git_dir.exists() {
-            let dirty = std::process::Command::new("git")
-                .args(["diff", "--quiet"])
-                .current_dir(&self.working_dir)
-                .status()
+            let dirty = {
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let mut cmd = std::process::Command::new("git");
+                    cmd.args(["diff", "--quiet"]).current_dir(&self.working_dir).creation_flags(0x08000000);
+                    cmd.status()
+                }
+                #[cfg(not(target_os = "windows"))]
+                std::process::Command::new("git").args(["diff", "--quiet"]).current_dir(&self.working_dir).status()
+            }
                 .map(|s| !s.success())
                 .unwrap_or(false);
-            let staged = std::process::Command::new("git")
-                .args(["diff", "--cached", "--quiet"])
-                .current_dir(&self.working_dir)
-                .status()
+            let staged = {
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let mut cmd = std::process::Command::new("git");
+                    cmd.args(["diff", "--cached", "--quiet"]).current_dir(&self.working_dir).creation_flags(0x08000000);
+                    cmd.status()
+                }
+                #[cfg(not(target_os = "windows"))]
+                std::process::Command::new("git").args(["diff", "--cached", "--quiet"]).current_dir(&self.working_dir).status()
+            }
                 .map(|s| !s.success())
                 .unwrap_or(false);
 
@@ -923,17 +953,37 @@ fn disk_space(path: &PathBuf) -> Result<DiskInfo, String> {
             })
             .unwrap_or_else(|| "C:".to_string());
 
-        let output = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "Get-PSDrive -Name {} | Select-Object Used,Free | ForEach-Object {{ $_.Used + $_.Free }},{{ $_.Free }}",
-                    drive
-                ),
-            ])
-            .output()
-            .map_err(|e| format!("无法获取磁盘空间: {}", e))?;
+        let output = {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let mut cmd = std::process::Command::new("powershell");
+                cmd.args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!(
+                        "Get-PSDrive -Name {} | Select-Object Used,Free | ForEach-Object {{ $_.Used + $_.Free }},{{ $_.Free }}",
+                        drive
+                    ),
+                ])
+                .creation_flags(0x08000000);
+                cmd.output()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                std::process::Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        &format!(
+                            "Get-PSDrive -Name {} | Select-Object Used,Free | ForEach-Object {{ $_.Used + $_.Free }},{{ $_.Free }}",
+                            drive
+                        ),
+                    ])
+                    .output()
+            }
+        }
+        .map_err(|e| format!("无法获取磁盘空间: {}", e))?;
 
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);

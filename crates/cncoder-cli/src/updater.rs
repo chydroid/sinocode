@@ -924,16 +924,34 @@ exit /b 0
     );
 
     // 启动批处理脚本（在后台运行，等待主程序退出）
-    let _ = std::process::Command::new("cmd.exe")
-        .args([
-            "/C",
-            "start",
-            "",
-            "cmd.exe",
-            "/C",
-            &bat_path.to_string_lossy(),
-        ])
-        .spawn();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "start",
+                "",
+                "cmd.exe",
+                "/C",
+                &bat_path.to_string_lossy(),
+            ])
+            .creation_flags(0x08000000)
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "start",
+                "",
+                "cmd.exe",
+                "/C",
+                &bat_path.to_string_lossy(),
+            ])
+            .spawn();
+    }
 
     Ok(())
 }

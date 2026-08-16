@@ -516,12 +516,20 @@ impl HookManager {
             if let Some(ref wd) = hook.working_dir {
                 c.current_dir(wd);
             }
+            #[cfg(target_os = "windows")]
+            {
+                c.creation_flags(0x08000000);
+            }
             c
         } else {
             // 系统命令
             let mut c = tokio::process::Command::new(&hook.command);
             if let Some(ref wd) = hook.working_dir {
                 c.current_dir(wd);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                c.creation_flags(0x08000000);
             }
             c
         };

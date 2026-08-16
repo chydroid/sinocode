@@ -4551,14 +4551,14 @@ struct GitStatusEntry {
 
 /// Windows 创建进程标志：不创建控制台窗口
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+const NO_CONSOLE_FLAGS: u32 = 0x08000000 | 0x00000004;
 
-/// 创建 Git 子进程，Windows 下附加 CREATE_NO_WINDOW 标志，避免弹窗
+/// 创建 Git 子进程，Windows 下附加 NO_CONSOLE_FLAGS 标志，避免弹窗
 fn git_command() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
     #[cfg(windows)]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(NO_CONSOLE_FLAGS);
     }
     // P7.3d: 设置 kill_on_drop，避免前端取消/超时/窗口关闭时 git 子进程泄漏
     cmd.kill_on_drop(true);
@@ -5459,7 +5459,7 @@ async fn get_session(
                         serde_json::json!({ "type": "rule_triggered", "content": format!("规则 '{}' 触发（第{}次）: {}", rule_name, trigger_count, reminder), "rule_name": rule_name, "matched_text": matched_text })
                     }
                     AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count } => {
-                        serde_json::json!({ "type": "session_stats", "content": format!("📊 本轮对话：输入{}/输出{} tokens，估费¥{:.3}元，{} 工具调用, {} 轮迭代。", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count) })
+                        serde_json::json!({ "type": "session_stats", "content": format!("📊 本轮对话：输入{} / 输出{} tokens，估费¥{:.4}，{} 次工具调用、{} 轮迭代", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count) })
                     }
                     AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
                         serde_json::json!({ "type": "inference_start", "model_name": model_name, "iteration": iteration })
@@ -7206,7 +7206,13 @@ async fn get_dashboard_stats(
                         }
                     }
                 }
-                // 如果事件中没有费用信息（events 未持久化），从 agent_loop_state 读取
+                // 如果事件中没有 token/费用信息（events 未持久化），从 agent_loop_state 读取
+                if input == 0 && output == 0 {
+                    if let Some(loop_state) = &data.agent_loop_state {
+                        input = loop_state.total_input_tokens;
+                        output = loop_state.total_output_tokens;
+                    }
+                }
                 if session_cost == 0.0 {
                     if let Some(loop_state) = &data.agent_loop_state {
                         session_cost = loop_state.total_cost_usd;

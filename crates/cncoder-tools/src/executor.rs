@@ -28,9 +28,10 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
-/// Windows 创建进程时隐藏控制台窗口的标志。
+/// Windows 创建进程时隐藏控制台窗口的标志（CREATE_NO_WINDOW | DETACHED_PROCESS）。
+/// 双重保障：CREATE_NO_WINDOW 防止控制台窗口创建，DETACHED_PROCESS 防止进程附加到父进程控制台。
 #[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+const NO_CONSOLE_FLAGS: u32 = 0x08000000 | 0x00000004;
 
 /// 创建外部命令，Windows 平台自动附加 `CREATE_NO_WINDOW` 标志，
 /// 避免每次调用都弹出控制台窗口。
@@ -38,7 +39,7 @@ fn command_no_window(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Co
     let mut cmd = tokio::process::Command::new(program);
     #[cfg(target_os = "windows")]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(NO_CONSOLE_FLAGS);
     }
     // P7.3d: 设置 kill_on_drop，确保 future 被 drop（取消/超时）时子进程被杀死，
     // 避免僵尸/孤儿进程。git_*、ripgrep 等短命令工具都通过此工厂创建。
@@ -2380,11 +2381,11 @@ impl ToolExecutor {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
 
-        // Windows 下隐藏控制台窗口
+        // Windows 下隐藏控制台窗口（CREATE_NO_WINDOW | DETACHED_PROCESS）
         #[cfg(target_os = "windows")]
         {
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            child_cmd.creation_flags(CREATE_NO_WINDOW);
+            const NO_CONSOLE_FLAGS: u32 = 0x08000000 | 0x00000004;
+            child_cmd.creation_flags(NO_CONSOLE_FLAGS);
         }
 
         // R14-DEEP-001: 使用 spawn_with_process_tree 以进程树隔离启动，
@@ -2653,11 +2654,18 @@ impl ToolExecutor {
 
         // 等待子进程退出，回收资源（防止僵尸进程）
         // R15-DEEP-034: 错误需记录日志，否则僵尸进程/回收失败无法感知
-        if let Err(e) = handle.child.wait().await {
-            warn!(
-                "等待后台进程 {} 退出失败（可能是已被外部回收）: {}",
-                id, e
-            );
+        // R15-DEEP-035: 添加 5 秒超时，防止进程不响应 terminate_tree 时永久挂起
+        match tokio::time::timeout(Duration::from_secs(5), handle.child.wait()).await {
+            Ok(Ok(_status)) => {}
+            Ok(Err(e)) => {
+                warn!(
+                    "等待后台进程 {} 退出失败（可能是已被外部回收）: {}",
+                    id, e
+                );
+            }
+            Err(_) => {
+                warn!("等待后台进程 {} 退出超时（5秒），进程可能已被强制终止", id);
+            }
         }
 
         Ok(format!("已终止后台进程 {}", id))

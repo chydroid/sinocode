@@ -4,6 +4,29 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.81] - 2026-08-16
+
+### 修复
+- **仪表盘 Token 使用统计为 0**：`Session::to_data()` 将 `events` 设为 `None` 导致仪表盘无法从事件读取 token 数，新增从 `agent_loop_state.total_input_tokens`/`total_output_tokens` 回退读取
+- **run_python 工具调用窗口弹窗**：`os_sandbox.rs` 中 `execute_in_sandbox` 只使用了 `CREATE_NO_WINDOW`，补充 `DETACHED_PROCESS` 标志双重保障静默执行
+
+## [1.0.80] - 2026-08-16
+
+### 修复
+- **run_python 调用时窗口弹窗**：修复 `process_tree.rs` 中 `run_command_windows` 函数创建 `std::process::Command` 时缺少 `CREATE_NO_WINDOW` 标志，导致 Python 解释器执行时弹出控制台窗口
+
+## [1.0.79] - 2026-08-16
+
+### 修复
+- **Markdown 有序列表渲染**：添加 `preprocessMarkdown` 预处理函数，将中文序号格式（`1、`）转换为标准 Markdown 有序列表语法（`1. `），使 `react-markdown` 正确识别并渲染带编号徽标的步骤列表
+- **li 内 p 标签 Flex 布局错位**：修复 CSS 中 `.md-list-li > p` 的 `margin: 0` 和 `min-width: 0`，消除 `<p>` 在 Flex 容器中独占一行导致的编号徽标与内容错位
+- **会话统计格式优化**：统一 `session_stats` 输出格式，添加千分位分隔符、空格分隔、统一使用中文标点
+
+## [1.0.78] - 2026-08-16
+
+### 修复
+- **工具调用窗口闪退**：排查并修复了多处进程创建时缺少 `CREATE_NO_WINDOW` 标志的问题，涵盖 `overnight.rs`（Git/Rustc/PowerShell 检测）、`setup_hints.rs`（Git/Node/Rustc/Cargo 检测）、`hooks.rs`（Hook 执行）、`updater.rs`（更新脚本启动），所有子进程调用均改为静默方式，不再弹出命令行窗口
+
 ## [1.0.77] - 2026-08-16
 
 ### 优化

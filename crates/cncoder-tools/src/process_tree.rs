@@ -139,8 +139,12 @@ pub fn spawn_with_process_tree(cmd: &mut Command) -> std::io::Result<ProcessTree
     {
         #[allow(unused_imports)]
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        // 使用 CREATE_NO_WINDOW | DETACHED_PROCESS 双重保障，
+        // 确保无论何种情况都不会创建控制台窗口。
+        // CREATE_NO_WINDOW 防止控制台窗口创建，
+        // DETACHED_PROCESS 防止进程附加到父进程控制台。
+        const NO_CONSOLE_FLAGS: u32 = 0x08000000 | 0x00000004;
+        cmd.creation_flags(NO_CONSOLE_FLAGS);
     }
 
 let child = cmd.spawn()?;
@@ -236,6 +240,7 @@ async fn run_command_unix(
 mod windows_impl {
     use super::*;
     use std::io::{Read, Result as IoResult};
+    use std::os::windows::process::CommandExt;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -335,6 +340,12 @@ impl Drop for SendHandle {
                 .current_dir(&cwd)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            // R12-F10: 补齐 CREATE_NO_WINDOW | DETACHED_PROCESS，
+            // 避免 run_python/run_javascript 等代码执行工具弹窗。
+            // 双重保障：CREATE_NO_WINDOW 防止控制台窗口创建，
+            // DETACHED_PROCESS 防止进程附加到父进程控制台。
+            const NO_CONSOLE_FLAGS: u32 = 0x08000000 | 0x00000004;
+            cmd.creation_flags(NO_CONSOLE_FLAGS);
 
             // 创建 Job Object
             let job = JobObject::new()?;
