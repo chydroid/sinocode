@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { toast, toastApi, toastWithAction } from "./Toast";
+import { toast, toastApi } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { accessibleClick } from "../utils/a11y";
 import {

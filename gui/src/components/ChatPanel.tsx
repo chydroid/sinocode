@@ -1217,7 +1217,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const OPEN_SESSIONS_KEY = "cncoder:openSessions";
   useEffect(() => {
     const openIds = sessions
-      .filter((s) => s.id !== "default" && s.displayItems.length > 0)
+      .filter((s) => s.id !== "default")
       .map((s) => s.id);
     try {
       localStorage.setItem(OPEN_SESSIONS_KEY, JSON.stringify(openIds));

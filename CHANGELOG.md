@@ -4,6 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.85] - 2026-08-16
+
+### 修复
+- **关闭确认文案冗余**：移除"未保存的对话进度可能会丢失"文案，已有自动保存机制
+- **新会话恢复丢失**：`new_session` 新增 `save_last_session_id` 调用；`OPEN_SESSIONS_KEY` 持久化不再排除空会话，确保新创建的会话重启后也能恢复
+- **文件变动卡片位置错误**：`appendEvents` 和 `rebuildDisplayItemsFromEvents` 新增 `task_summary` 末尾固定逻辑，确保文件变动卡片始终显示在对话最底部
+- **总结输出乱码**：修复 `guard_context_overflow` 中 `max_chars` 字符数被误当字节数传入 `truncate_str_boundary`，改用 `chars().take()` 实现字符级安全截断，避免 CJK 多字节字符被截断丢失
+
 ## [1.0.84] - 2026-08-16
 
 ### 修复

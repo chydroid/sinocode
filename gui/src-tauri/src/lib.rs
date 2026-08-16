@@ -5761,6 +5761,9 @@ async fn new_session(
     // R13-F14: 清理 cancel_token，与 load_session 保持一致
     *state.cancel_token.write().await = None;
 
+    // 保存为新会话 ID，确保应用重启后能恢复到此会话
+    save_last_session_id(&session_id).await;
+
     tracing::info!("创建新会话: {}", session_id);
     Ok(session_id)
 }
@@ -9054,7 +9057,7 @@ pub fn run() {
                 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
                 // .dialog().message() 返回 MessageDialogBuilder，其 .show() 是回调式（非 async）
                 window.dialog()
-                    .message("确定要关闭 CnCoder 吗？未保存的对话进度可能会丢失。")
+                    .message("确定要关闭 CnCoder 吗？")
                     .title("确认关闭")
                     .buttons(MessageDialogButtons::OkCancelCustom(
                         "关闭".to_string(),

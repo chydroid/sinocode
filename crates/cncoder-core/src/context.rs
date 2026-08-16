@@ -3247,7 +3247,10 @@ pub fn guard_context_overflow(
 
     // 单输出最大字符数（由 single_max_tokens 反推）
     let max_chars = single_max_tokens.saturating_mul(CHARS_PER_TOKEN).max(4_000);
-    let kept = truncate_str_boundary(output, max_chars);
+    // 注意：max_chars 是字符数，但 truncate_str_boundary 期望字节数。
+    // 对于 CJK 等多字节字符，直接传 max_chars 会导致过早截断并丢失字符。
+    // 正确做法：取前 max_chars 个 UTF-8 字符（to_bytes 时会自动处理边界）。
+    let kept: String = output.chars().take(max_chars).collect();
     format!(
         "{}\n\n⚠️ OUTPUT TRUNCATED: tool `{}` produced {} chars (≈{} tokens); \
          kept first {} chars to protect context budget (current {}/{}, single-output limit {}). \

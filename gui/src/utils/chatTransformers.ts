@@ -208,16 +208,22 @@ export function rebuildDisplayItemsFromEvents(
 
   flushAssistant();
 
-  return items.filter((item) => {
+  // 确保 task_summary 始终在末尾
+  const items2 = items.filter((item) => {
     if (item.type === "user" || item.type === "system" || item.type === "error" || item.type === "warning") {
       return item.content.trim().length >= 2;
     }
     if (item.type === "assistant") {
-      // 内容或思考过程任一非空即保留（思考可能先于正文到达）
       return item.content.trim().length >= 2 || (item.reasoning?.trim().length ?? 0) >= 2;
     }
     return true;
   });
+  const summaryIdx = items2.findIndex(item => item.type === "task_summary");
+  if (summaryIdx !== -1 && summaryIdx !== items2.length - 1) {
+    const [summary] = items2.splice(summaryIdx, 1);
+    items2.push(summary);
+  }
+  return items2;
 }
 
 /// 流式助手消息的中间状态：content 为正文，reasoning 为思考过程
@@ -401,6 +407,13 @@ export function appendEvents(
         // appendEvents 中迭代事件单独处理（每5次显示一次的逻辑在独立计数器中处理）
         break;
     }
+  }
+
+  // 确保 task_summary 始终在末尾：如果存在 task_summary 且不在最后，将其移到末尾
+  const summaryIdx = newItems.findIndex(item => item.type === "task_summary");
+  if (summaryIdx !== -1 && summaryIdx !== newItems.length - 1) {
+    const [summary] = newItems.splice(summaryIdx, 1);
+    newItems.push(summary);
   }
 
   return { items: newItems, streaming: currentBuilder ? builderToStreaming(currentBuilder) : null };
