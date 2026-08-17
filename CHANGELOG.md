@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.88] - 2026-08-17
+
+### 修复
+- **基本命令执行全部超时（根因修复）**：Windows 下 `run_command` / `run_python` / `run_javascript` 等工具运行 `cmd /C` 时常挂起不退出（0 CPU、无子进程、永不结束），导致工具超时失败。定位到进程创建标志 `CREATE_NO_WINDOW | DETACHED_PROCESS`（`0x08000000 | 0x00000004`）中，`DETACHED_PROCESS` 与管道重定向 stdio 组合会令 `cmd` 挂起。已将所有 `NO_CONSOLE_FLAGS` 改为仅 `CREATE_NO_WINDOW`（覆盖 executor / process_tree / sandbox / GUI git 子进程四处），命令正常秒级退出
+- **新增回归测试**：`test_run_command_cmd_join_nowindow_no_hang` 在 Windows 上验证 `cmd /C echo` 配合管道 stdio 能快速退出，防止该问题再次引入
+- **工具健壮性延续**：`analyze_project_structure` 补齐实现、路径大小写不敏感校验（`path_lexically_within`）、`run_command` 无效 cwd 回退、`list_directory` 跳过不可读条目等
+
 ## [1.0.87] - 2026-08-17
 
 ### 修复

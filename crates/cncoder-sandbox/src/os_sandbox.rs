@@ -563,7 +563,7 @@ async fn execute_with_process_limits(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    sandbox_cmd.creation_flags(0x08000000 | 0x00000004); // CREATE_NO_WINDOW | DETACHED_PROCESS
+    sandbox_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW（勿叠加 DETACHED_PROCESS，会与管道 stdio 组合令进程挂起）
     let child = sandbox_cmd
         .spawn()
         .map_err(|e| OsSandboxError::ExecutionError(format!("执行失败: {}", e)))?;

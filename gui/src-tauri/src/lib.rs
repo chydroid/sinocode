@@ -4549,9 +4549,11 @@ struct GitStatusEntry {
     file: String,
 }
 
-/// Windows 创建进程标志：不创建控制台窗口
+/// Windows 创建进程标志：不创建控制台窗口。
+/// 仅用 CREATE_NO_WINDOW，勿叠加 DETACHED_PROCESS（会与管道 stdio 组合令
+/// cmd/git 等进程挂起，导致命令超时）。
 #[cfg(windows)]
-const NO_CONSOLE_FLAGS: u32 = 0x08000000 | 0x00000004;
+const NO_CONSOLE_FLAGS: u32 = 0x08000000;
 
 /// 创建 Git 子进程，Windows 下附加 NO_CONSOLE_FLAGS 标志，避免弹窗
 fn git_command() -> tokio::process::Command {

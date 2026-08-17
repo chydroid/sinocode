@@ -139,11 +139,10 @@ pub fn spawn_with_process_tree(cmd: &mut Command) -> std::io::Result<ProcessTree
     {
         #[allow(unused_imports)]
         use std::os::windows::process::CommandExt;
-        // 使用 CREATE_NO_WINDOW | DETACHED_PROCESS 双重保障，
-        // 确保无论何种情况都不会创建控制台窗口。
-        // CREATE_NO_WINDOW 防止控制台窗口创建，
-        // DETACHED_PROCESS 防止进程附加到父进程控制台。
-        const NO_CONSOLE_FLAGS: u32 = 0x08000000 | 0x00000004;
+        // 仅使用 CREATE_NO_WINDOW 隐藏控制台窗口。
+        // 切勿叠加 DETACHED_PROCESS：实测它与管道重定向 stdio 组合会让 `cmd /C`
+        // 等进程挂起（0 CPU、无子进程、永不退出），导致 run_command 全部超时。
+        const NO_CONSOLE_FLAGS: u32 = 0x08000000;
         cmd.creation_flags(NO_CONSOLE_FLAGS);
     }
 
@@ -340,11 +339,9 @@ impl Drop for SendHandle {
                 .current_dir(&cwd)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            // R12-F10: 补齐 CREATE_NO_WINDOW | DETACHED_PROCESS，
-            // 避免 run_python/run_javascript 等代码执行工具弹窗。
-            // 双重保障：CREATE_NO_WINDOW 防止控制台窗口创建，
-            // DETACHED_PROCESS 防止进程附加到父进程控制台。
-            const NO_CONSOLE_FLAGS: u32 = 0x08000000 | 0x00000004;
+            // 仅使用 CREATE_NO_WINDOW，勿叠加 DETACHED_PROCESS（会与管道 stdio
+            // 组合导致 cmd /C 挂起，见 R19）。
+            const NO_CONSOLE_FLAGS: u32 = 0x08000000;
             cmd.creation_flags(NO_CONSOLE_FLAGS);
 
             // 创建 Job Object

@@ -28,10 +28,15 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
-/// Windows 创建进程时隐藏控制台窗口的标志（CREATE_NO_WINDOW | DETACHED_PROCESS）。
-/// 双重保障：CREATE_NO_WINDOW 防止控制台窗口创建，DETACHED_PROCESS 防止进程附加到父进程控制台。
+/// Windows 创建进程时隐藏控制台窗口的标志。
+///
+/// 仅使用 `CREATE_NO_WINDOW`（0x08000000）隐藏控制台窗口，**不要**叠加
+/// `DETACHED_PROCESS`（0x00000004）：实测 DETACHED_PROCESS 与管道重定向 stdio
+/// 组合会导致 `cmd /C` 等命令挂起不退出（0 CPU、无子进程、永不结束），使
+/// run_command 超时。CREATE_NO_WINDOW 单独即可抑制控制台窗口，且 exe 输出
+/// 已被重定向到管道，无需 DETACHED_PROCESS 防止附加到父控制台。
 #[cfg(target_os = "windows")]
-const NO_CONSOLE_FLAGS: u32 = 0x08000000 | 0x00000004;
+const NO_CONSOLE_FLAGS: u32 = 0x08000000;
 
 /// 创建外部命令，Windows 平台自动附加 `CREATE_NO_WINDOW` 标志，
 /// 避免每次调用都弹出控制台窗口。
@@ -2381,12 +2386,8 @@ impl ToolExecutor {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
 
-        // Windows 下隐藏控制台窗口（CREATE_NO_WINDOW | DETACHED_PROCESS）
-        #[cfg(target_os = "windows")]
-        {
-            const NO_CONSOLE_FLAGS: u32 = 0x08000000 | 0x00000004;
-            child_cmd.creation_flags(NO_CONSOLE_FLAGS);
-        }
+        // Windows 下隐藏控制台窗口（仅 CREATE_NO_WINDOW，勿叠加 DETACHED_PROCESS）
+        // 注：command_no_window 已应用正确 flags，此处无需重复设置。
 
         // R14-DEEP-001: 使用 spawn_with_process_tree 以进程树隔离启动，
         // 确保 drop 时能回收整个进程树（含孙子进程），避免孤儿进程。
@@ -2948,6 +2949,7 @@ async fn match_tool_and_execute(
         "run_command" => execute_run_command(args, context).await,
         "run_python" => execute_run_python(args, context).await,
         "run_javascript" => execute_run_javascript(args, context).await,
+        "analyze_project_structure" => execute_analyze_project_structure(args, context).await,
         "apply_patch" => crate::patch::execute_apply_patch(args, context).await,
         "hash_edit" => crate::hashline::execute_hash_edit(args, context).await,
         "task" => execute_task(args, context).await,
@@ -3074,6 +3076,51 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
+/// 判断 `full` 是否词法上位于 `root` 之内（或相等），用于路径沙箱边界校验。
+///
+/// 相比原生 `Path::starts_with` 的两点增强：
+/// 1. 先去除 Windows verbatim 前缀（`\\?\`），避免 `starts_with` 因前缀差异误判；
+/// 2. Windows 上按组件逐段不区分大小写比较。用户/模型传入的路径大小写可能与
+///    配置或磁盘实际大小写不同（如 `E:\develop\Cncoder` vs `E:\develop\cncoder`），
+///    Windows 文件系统大小写不敏感，这些路径实际指向项目内文件；
+///    原实现直接 `starts_with` 会因大小写不一致返回 false → 误报 PermissionDenied，
+///    导致本应成功的读文件/写文件/列表操作反复失败。
+fn path_lexically_within(full: &Path, root: &Path) -> bool {
+    let full = strip_verbatim_prefix(full);
+    let root = strip_verbatim_prefix(root);
+
+    use std::path::Component;
+    let root_comps: Vec<Component<'_>> = root.components().collect();
+    let full_comps: Vec<Component<'_>> = full.components().collect();
+    if full_comps.len() < root_comps.len() {
+        return false;
+    }
+    for (r, f) in root_comps.iter().zip(full_comps.iter()) {
+        match (r, f) {
+            (Component::Normal(rn), Component::Normal(fn_)) => {
+                #[cfg(windows)]
+                {
+                    if !rn.to_string_lossy().eq_ignore_ascii_case(&fn_.to_string_lossy()) {
+                        return false;
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    if rn != fn_ {
+                        return false;
+                    }
+                }
+            }
+            _ => {
+                if std::mem::discriminant(r) != std::mem::discriminant(f) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// 解析文件路径，将相对路径解析为基于工作目录的绝对路径，
 /// 并验证路径不会逃逸出工作目录（防止路径遍历攻击）
 ///
@@ -3163,7 +3210,7 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
     if path.is_absolute() {
         let normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
         let normalized_path = strip_verbatim_prefix(&normalize_path(path));
-        if normalized_path.starts_with(&normalized_working) {
+        if path_lexically_within(&normalized_path, &normalized_working) {
             // 绝对路径在项目根目录内，转为相对路径继续处理
             let relative = normalized_path
                 .strip_prefix(&normalized_working)
@@ -3193,7 +3240,7 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
     let root_normalized = normalize_path(&working_dir);
 
     // 验证解析后的路径仍在工作目录内
-    if !full_path.starts_with(&root_normalized) {
+    if !path_lexically_within(&full_path, &root_normalized) {
         return Err(ToolError::PermissionDenied(format!(
             "路径超出项目范围: {}",
             file_path
@@ -3206,7 +3253,7 @@ fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
         Ok(canonical_full) => {
             match std::fs::canonicalize(&root_normalized) {
                 Ok(canonical_root) => {
-                    if !canonical_full.starts_with(&canonical_root) {
+                    if !path_lexically_within(&canonical_full, &canonical_root) {
                         return Err(ToolError::PermissionDenied(format!(
                             "路径（经符号链接解析后）超出项目范围: {}",
                             file_path
@@ -5887,10 +5934,35 @@ async fn execute_run_command(
         ));
     }
 
-    let cwd = get_optional_string_arg(args, "cwd")
-        .map(|p| resolve_path(p, context))
-        .transpose()?
-        .unwrap_or_else(|| PathBuf::from(&context.working_dir));
+    // 解析工作目录：默认项目根目录；显式传入的 cwd 若不存在（模型常传尚未创建的
+    // 目标目录，或在切换上下文时误传了失效路径），若硬用会导致命令无法启动（"执行
+    // 命令失败"）。此处回退到项目根目录并附加提示，保证命令仍能执行成功。
+    let mut cwd_fallback_note = String::new();
+    let cwd = match get_optional_string_arg(args, "cwd") {
+        Some(p) => match resolve_path(p, context) {
+            Ok(resolved) if resolved.is_dir() => resolved,
+            Ok(resolved) => {
+                let fallback = PathBuf::from(&context.working_dir);
+                if resolved != fallback {
+                    cwd_fallback_note = format!(
+                        "[提示] 指定的工作目录 '{}' 不存在，已回退到项目根目录 '{}' 执行。\n",
+                        resolved.display(),
+                        fallback.display()
+                    );
+                }
+                fallback
+            }
+            Err(_) => {
+                let fallback = PathBuf::from(&context.working_dir);
+                cwd_fallback_note = format!(
+                    "[提示] 无法解析指定工作目录 '{}'，已回退到项目根目录 '{}' 执行。\n",
+                    p, fallback.display()
+                );
+                fallback
+            }
+        },
+        None => PathBuf::from(&context.working_dir),
+    };
 
     // 命令执行超时：
     // 1. 优先使用本次调用传入的 timeout_ms（毫秒）
@@ -5964,7 +6036,10 @@ async fn execute_run_command(
                 )
             };
 
-            return Ok(ToolExecutionResult::success("run_command", result_content));
+            return Ok(ToolExecutionResult::success(
+                "run_command",
+                format!("{}{}", cwd_fallback_note, result_content),
+            ));
         }
     }
 
@@ -5982,7 +6057,23 @@ async fn execute_run_command(
     // 如果有流式输出回调且 stream_output 为 true，使用流式模式
     let has_output_callback = context.output_callback.read().unwrap_or_else(|e| e.into_inner()).is_some();
     if stream_output && has_output_callback {
-        return execute_run_command_streaming(command, &cwd, effective_timeout, shell, shell_arg, context).await;
+        let mut res = execute_run_command_streaming(
+            command,
+            &cwd,
+            effective_timeout,
+            shell,
+            shell_arg,
+            context,
+        )
+        .await?;
+        if !cwd_fallback_note.is_empty() {
+            let note = cwd_fallback_note.clone();
+            res.content = Some(match res.content.take() {
+                Some(inner) => format!("{}{}", note, inner),
+                None => note.trim_end().to_string(),
+            });
+        }
+        return Ok(res);
     }
 
     // 非流式模式：使用进程树隔离执行命令，Windows 通过 Job Object 保证超时后
@@ -6043,7 +6134,10 @@ async fn execute_run_command(
     };
 
     // 即使命令执行失败（非零退出码），也返回成功的结果，将错误信息包含在内容中
-    Ok(ToolExecutionResult::success("run_command", result_content))
+    Ok(ToolExecutionResult::success(
+        "run_command",
+        format!("{}{}", cwd_fallback_note, result_content),
+    ))
 }
 
 /// 流式执行命令：使用 spawn + 逐行读取，实时通过回调发送输出
@@ -6635,6 +6729,103 @@ async fn execute_run_javascript(
     );
 
     Ok(ToolExecutionResult::success("run_javascript", result_content))
+}
+
+/// 执行 analyze_project_structure：分析项目文件结构并生成 Markdown 报告
+///
+/// 参数: project_path(可选，默认工作目录), max_depth(可选，默认10),
+///       show_hidden(可选), ignore_patterns(可选), large_file_threshold(可选),
+///       generate_markdown(可选), generate_tree_text(可选)
+///
+/// 此工具在 registry 注册后曾缺失执行逻辑与分发分支，导致任何调用都落入
+/// `match_tool_and_execute` 的默认分支报"尚未实现"。这里补全完整实现：
+/// 参数零散解析改为直接反序列化为 ProjectStructConfig，同步分析放入
+/// spawn_blocking 避免阻塞异步执行器，输出支持 Markdown 报告与精简纯文本两种模式。
+async fn execute_analyze_project_structure(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    use crate::proj_struct::{ProjectStructAnalyzer, ProjectStructConfig};
+
+    // 工具参数 JSON Schema 与 ProjectStructConfig 字段一一对应，
+    // serde defaults 会为未传字段提供默认值，未知字段（如排除目录）被忽略。
+    let mut config: ProjectStructConfig =
+        serde_json::from_value(args.clone()).map_err(|e| ToolError::InvalidArguments {
+            tool: "analyze_project_structure".to_string(),
+            message: format!("无效的参数: {}", e),
+        })?;
+
+    // 解析项目根目录：默认当前工作目录；显式传入时需在项目范围内（resolve_path 校验）
+    let project_path = match config.project_path.clone() {
+        Some(p) if !p.trim().is_empty() => resolve_path(p.trim(), context)?,
+        _ => PathBuf::from(&context.working_dir),
+    };
+    // 校验路径必须存在且是目录，给出中文可读错误（analyze_project 内部亦有校验）
+    let project_path_filtered = if project_path.is_dir() {
+        project_path
+    } else {
+        return Err(ToolError::ExecutionFailed {
+            tool: "analyze_project_structure".to_string(),
+            message: format!("项目路径 '{}' 不存在或不是目录", project_path.display()),
+        });
+    };
+    config.project_path = Some(project_path_filtered.to_string_lossy().into_owned());
+
+    // 捕获输出模式标志（config 随后被移入 analyzer）
+    let generate_markdown = config.generate_markdown;
+    let generate_tree_text = config.generate_tree_text;
+
+    // 同步分析放入 spawn_blocking，避免阻塞异步执行器；取消信号交给上层 select 处理
+    let analyzer = ProjectStructAnalyzer::new(config);
+    let path_for_closure = project_path_filtered.clone();
+    let analysis = tokio::task::spawn_blocking(move || analyzer.analyze_project(&path_for_closure))
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "analyze_project_structure".to_string(),
+            message: format!("分析任务执行失败: {}", e),
+        })?
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "analyze_project_structure".to_string(),
+            message: e,
+        })?;
+
+    let output = if generate_markdown {
+        crate::proj_struct::generate_report(&analysis)
+    } else {
+        // 精简纯文本模式：仅摘要 + 目录树 + 大型文件/空目录
+        let mut s = format!(
+            "项目结构分析: {}\n文件总数: {} | 目录总数: {} | 最大深度: {} | 大型文件: {} | 空目录: {} | 耗时: {}ms",
+            analysis.project_path,
+            analysis.tree.total_files,
+            analysis.tree.total_dirs,
+            analysis.tree.max_depth,
+            analysis.large_files.len(),
+            analysis.empty_dirs.len(),
+            analysis.elapsed_ms,
+        );
+        if generate_tree_text {
+            s.push_str("\n\n目录树:\n");
+            s.push_str(&crate::proj_struct::generate_tree_text(&analysis.tree));
+        }
+        if !analysis.large_files.is_empty() {
+            s.push_str("\n大型文件:\n");
+            for f in &analysis.large_files {
+                s.push_str(&format!("- {} ({})\n", f.path, f.size_human));
+            }
+        }
+        if !analysis.empty_dirs.is_empty() {
+            s.push_str("\n空目录:\n");
+            for d in &analysis.empty_dirs {
+                s.push_str(&format!("- {} (深度: {})\n", d.path, d.depth));
+            }
+        }
+        s
+    };
+
+    Ok(ToolExecutionResult::success(
+        "analyze_project_structure",
+        truncate_output_smart(&output, 60000),
+    ))
 }
 
 /// 执行 task：启动子代理执行任务
@@ -8739,31 +8930,43 @@ fn list_directory_recursive<'a>(
             return Ok(());
         }
 
-        let mut read_dir = tokio::fs::read_dir(dir).await.map_err(|e| {
-            ToolError::ExecutionFailed {
-                tool: "list_directory".to_string(),
-                message: format!("读取目录 '{}' 失败: {}", dir.display(), e),
+        // 加固：目录读取失败不再中断整个列表（尤其是递归扫描时，个别子目录
+        // 因权限/损坏导致整个 list_directory 失败会让工具"经常失败"）。
+        // 改为记录 [SKIP] 提示后继续，把错误信息保留给上层判断。
+        let mut read_dir = match tokio::fs::read_dir(dir).await {
+            Ok(rd) => rd,
+            Err(e) => {
+                entries.push(format!("[SKIP] 无法读取目录 '{}': {}", dir.display(), e));
+                return Ok(());
             }
-        })?;
+        };
 
-        while let Some(entry) = read_dir.next_entry().await.map_err(|e| {
-            ToolError::ExecutionFailed {
-                tool: "list_directory".to_string(),
-                message: format!("读取目录条目失败: {}", e),
-            }
-        })? {
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            let file_type = entry.file_type().await.map_err(|e| {
-                ToolError::ExecutionFailed {
-                    tool: "list_directory".to_string(),
-                    message: format!("获取文件类型失败: {}", e),
+        loop {
+            let next = match read_dir.next_entry().await {
+                Ok(Some(e)) => Some(e),
+                Ok(None) => None,
+                Err(e) => {
+                    entries.push(format!("[SKIP] 读取目录条目失败: {}", e));
+                    break;
                 }
-            })?;
+            };
+            let Some(entry) = next else { break };
+
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            // 单项类型获取失败时不中断，记录提示后继续下一个
+            let file_type = match entry.file_type().await {
+                Ok(t) => t,
+                Err(e) => {
+                    entries.push(format!("[SKIP] 无法获取文件类型 '{}': {}", file_name, e));
+                    continue;
+                }
+            };
 
             if file_type.is_dir() {
                 entries.push(format!("[DIR]  {}", file_name));
                 if recursive {
-                    list_directory_recursive(&entry.path(), true, depth + 1, entries).await?;
+                    // 子目录读取失败由递归内部降级为 [SKIP]，不影响整体结果
+                    let _ = list_directory_recursive(&entry.path(), true, depth + 1, entries).await;
                 }
             } else {
                 entries.push(format!("[FILE] {}", file_name));
@@ -12915,6 +13118,99 @@ mod tests {
         assert!(!content.contains("b.txt"));
     }
 
+    // ── analyze_project_structure 测试 ──
+
+    #[tokio::test]
+    async fn test_analyze_project_structure_default() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("main.rs"), "fn main() {}").await.unwrap();
+        tokio::fs::create_dir_all(temp_dir.path().join("src")).await.unwrap();
+        tokio::fs::write(temp_dir.path().join("src").join("lib.rs"), "pub fn add() {}").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("analyze_project_structure", &serde_json::json!({}))
+            .await
+            .unwrap();
+
+        assert!(result.success, "analyze_project_structure 应成功，实际失败: {:?}", result.error);
+        let content = result.content.unwrap_or_default();
+        assert!(content.contains("main.rs"), "报告应包含 main.rs: {}", content);
+        assert!(content.contains("lib.rs"), "报告应包含 lib.rs: {}", content);
+    }
+
+    #[tokio::test]
+    async fn test_analyze_project_structure_plain_text_mode() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("a.txt"), "hello").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "analyze_project_structure",
+                &serde_json::json!({"generate_markdown": false}),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "纯文本模式应成功: {:?}", result.error);
+        let content = result.content.unwrap_or_default();
+        assert!(content.contains("文件总数"));
+        assert!(content.contains("a.txt"));
+    }
+
+    // ── run_command cwd 回退测试 ──
+
+    #[tokio::test]
+    async fn test_run_command_falls_back_when_cwd_missing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // cwd 指向不存在的目录，应回退到项目根目录并成功执行
+        let missing_cwd = temp_dir.path().join("does_not_exist");
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "run_command",
+                &serde_json::json!({"command": "echo ok", "cwd": missing_cwd.to_string_lossy().to_string()}),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "cwd 不存在也应成功执行: {:?}", result.error);
+        let content = result.content.unwrap_or_default();
+        assert!(
+            content.contains("回退到项目根目录"),
+            "应提示 cwd 回退，实际: {}",
+            content
+        );
+    }
+
+    // ── path_lexically_within 单元测试 ──
+
+    #[test]
+    fn test_path_lexically_within() {
+        use std::path::Path;
+
+        let root = Path::new("/project");
+        assert!(super::path_lexically_within(Path::new("/project"), root));
+        assert!(super::path_lexically_within(Path::new("/project/src"), root));
+        assert!(super::path_lexically_within(Path::new("/project/src/main.rs"), root));
+        assert!(!super::path_lexically_within(Path::new("/other"), root));
+        assert!(!super::path_lexically_within(Path::new("/projectxyz"), root));
+        assert!(!super::path_lexically_within(Path::new("/"), root));
+
+        let root_w = Path::new("E:\\develop\\cncoder");
+        assert!(super::path_lexically_within(Path::new("E:\\develop\\cncoder\\gui\\src\\App.tsx"), root_w));
+        // Windows 大小写不敏感：Cncoder 应视为 cncoder
+        assert!(super::path_lexically_within(Path::new("E:\\develop\\Cncoder"), root_w));
+    }
+
     // ── search_content 测试 ──
 
     #[tokio::test]
@@ -12957,6 +13253,40 @@ mod tests {
         assert!(result.success);
         let content = result.content.unwrap();
         assert!(content.contains("hello"));
+    }
+
+    // R19 回归：Windows 上 `cmd /C echo` 在管道 stdio + CREATE_NO_WINDOW（不叠加
+    // DETACHED_PROCESS）下必须快速退出。实测 DETACHED_PROCESS 组合会导致命令挂起。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_run_command_cmd_join_nowindow_no_hang() {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "echo hello"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(0x08000000); // 仅 CREATE_NO_WINDOW
+        let mut child = cmd.spawn().unwrap();
+        let t = std::time::Instant::now();
+        let mut stdout = Vec::new();
+        while t.elapsed().as_secs() < 5 {
+            match child.try_wait().unwrap() {
+                Some(_) => {
+                    use std::io::Read;
+                    child.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
+                    break;
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(40)),
+            }
+        }
+        let _ = child.kill();
+        let out = String::from_utf8_lossy(&stdout);
+        assert!(
+            out.contains("hello"),
+            "CREATE_NO_WINDOW + 管道 stdio 下 cmd /C echo 应正常输出，实际: {:?} (elapsed {:?})",
+            out,
+            t.elapsed()
+        );
     }
 
     // R9-F8: split_command_chain 单元测试 - 安全关键函数必须有测试覆盖
