@@ -221,10 +221,7 @@ export default function TitleBar({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Logo */}
-        <svg className="w-16 h-16 text-accent mx-auto mb-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-          <polyline points="16 18 22 12 16 6" />
-          <polyline points="8 6 2 12 8 18" />
-        </svg>
+        <img src="/logo.png" alt="CnCoder" className="w-16 h-16 object-contain mx-auto mb-4" />
         <h2 className="text-xl font-bold text-text">CnCoder</h2>
         <p className="text-sm text-text-secondary mt-1">版本 {appVersion}</p>
         <p className="text-xs text-text-tertiary mt-4 leading-relaxed">
@@ -263,10 +260,7 @@ export default function TitleBar({
       >
         {/* 左侧：Logo + CnCoder */}
         <div className="flex items-center gap-2 shrink-0 pl-3 pr-0">
-          <svg className="w-5 h-5 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <polyline points="16 18 22 12 16 6" />
-            <polyline points="8 6 2 12 8 18" />
-          </svg>
+          <img src="/logo.png" alt="CnCoder" className="w-5 h-5 object-contain" />
           <span className="text-sm font-bold text-text tracking-wide">CnCoder</span>
         </div>
 

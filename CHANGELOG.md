@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.87] - 2026-08-17
+
+### 修复
+- **窗口左上角 Logo 图标**：将内置 SVG 图标替换为 `public/logo.png` 图片，Logo 显示正确
+- **窗口控制按钮点击区域**：将 `.window-control-btn` 的 `height: 100%` 改为固定 `36px`，使最小化/最大化/关闭按钮可点击区域占满标题栏整行高度
+
 ## [1.0.86] - 2026-08-16
 
 ### 新增
