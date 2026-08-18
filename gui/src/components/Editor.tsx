@@ -132,7 +132,7 @@ function FilePreview({
       <iframe
         title={`预览 ${name}`}
         src={`${htmlPreviewUrl}/${encodedName}`}
-        sandbox="allow-scripts allow-modals allow-forms allow-popups"
+        sandbox="allow-scripts allow-modals allow-forms allow-popups allow-same-origin"
         className="w-full h-full bg-white"
       />
     );
@@ -142,7 +142,7 @@ function FilePreview({
     <iframe
       title={`预览 ${name}`}
       srcDoc={content}
-      sandbox="allow-scripts allow-modals allow-forms allow-popups"
+      sandbox="allow-scripts allow-modals allow-forms allow-popups allow-same-origin"
       className="w-full h-full bg-white"
     />
   );
@@ -649,6 +649,81 @@ export default function EditorPanel() {
     };
   }, []);
 
+  // 监听 session-changes-updated 事件：会话文件变更发生变化时（聊天卡片或其他入口接受/还原后），
+  // 同步清理对应 diff 标签，保持聊天卡片与编辑器按钮状态联动
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    const setup = async () => {
+      unlisten = await listen<{ action: string; file_path?: string; files?: string[] }>(
+        "session-changes-updated",
+        (event) => {
+          const { action, file_path, files } = event.payload;
+          if (action === "accept_all" || action === "revert_all") {
+            // 全部接受/全部还原：退出所有 diff 标签，还原内容（revert 时从磁盘重读取）
+            setTabs((prev) =>
+              prev.map((t) => {
+                if (!t.isDiffMode) return t;
+                return {
+                  ...t,
+                  isDiffMode: false,
+                  diffOriginalContent: undefined,
+                };
+              })
+            );
+            // 若为还原，重新读取所有 diff 文件内容（accept 保留修改内容，无需重读）
+            if (action === "revert_all" && files && files.length > 0) {
+              (async () => {
+                for (const fp of files) {
+                  try {
+                    const c = await invoke<string>("read_file", { path: fp });
+                    setTabs((prev) =>
+                      prev.map((t) =>
+                        t.path === fp
+                          ? { ...t, content: c, originalContent: c }
+                          : t
+                      )
+                    );
+                  } catch {
+                    /* 忽略读取失败 */
+                  }
+                }
+              })().catch(() => {});
+            }
+          } else if ((action === "accept_file" || action === "revert_file") && file_path) {
+            // 单文件接受/还原：退出该文件的 diff 模式
+            setTabs((prev) =>
+              prev.map((t) =>
+                t.path === file_path
+                  ? { ...t, isDiffMode: false, diffOriginalContent: undefined }
+                  : t
+              )
+            );
+            if (action === "revert_file") {
+              // 还原时重新从磁盘读取内容
+              invoke<string>("read_file", { path: file_path })
+                .then((c) => {
+                  setTabs((prev) =>
+                    prev.map((t) =>
+                      t.path === file_path
+                        ? { ...t, content: c, originalContent: c }
+                        : t
+                    )
+                  );
+                })
+                .catch(() => {});
+            }
+          }
+        }
+      );
+    };
+    setup().catch((err) => {
+      console.error("Failed to listen session-changes-updated:", err);
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
   // 当活动标签页切换时，重新注册补全 Provider
   useEffect(() => {
     if (!monacoRef.current || !activeTab) return;
@@ -841,15 +916,22 @@ export default function EditorPanel() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [handleSave]);
 
-  // 接受 diff：保留修改后的内容，退出 diff 模式并保存
+  // 接受 diff：保存到磁盘并退出 diff 模式，同时通知后端清除该文件的会话变更记录
   const acceptDiff = useCallback(
     async (path: string) => {
-      // R3b-12: 先读取 ref 内容再 setTabs，避免 setState 后立即读 ref 的时序反模式
-      // （tabsRef 通过 useEffect 在渲染后同步，setTabs 后立即读取会得到旧值）
       const tab = tabsRef.current.find((t) => t.path === path);
       if (!tab) return;
 
-      // 退出 diff 模式，保留修改后的内容作为 originalContent
+      // 保存到磁盘
+      try {
+        await invoke("write_file", { path: tab.path, content: tab.content });
+      } catch (err) {
+        console.error("保存文件失败:", err);
+        toast("error", `保存文件失败: ${err}`);
+        return;
+      }
+
+      // 退出 diff 模式
       setTabs((prev) =>
         prev.map((t) =>
           t.path === path
@@ -862,35 +944,34 @@ export default function EditorPanel() {
             : t
         )
       );
-      // 保存到磁盘
+
+      // 通知后端：该文件已接受，从会话变更记录中移除（后端会广播联动聊天卡片）
       try {
-        await invoke("write_file", { path: tab.path, content: tab.content });
+        await invoke("accept_session_file", { filePath: path });
       } catch (err) {
-        console.error("保存文件失败:", err);
-        toast("error", `保存文件失败: ${err}`);
+        console.error("标记文件已接受失败:", err);
       }
     },
     []
   );
 
-  // 拒绝 diff：恢复到修改前的内容，退出 diff 模式
+  // 拒绝 diff：调用后端命令还原到基线检查点内容并退出 diff 模式
   const rejectDiff = useCallback(
     async (path: string) => {
       const tab = tabsRef.current.find((t) => t.path === path);
       if (!tab || tab.diffOriginalContent === undefined) return;
       try {
-        // 恢复原始内容到磁盘
-        await invoke("write_file", {
-          path: tab.path,
-          content: tab.diffOriginalContent,
-        });
+        // 后端会还原磁盘内容 + 移除会话变更记录 + 广播事件
+        await invoke("revert_session_file", { filePath: path });
+        // 重新读取还原后的内容并退出 diff 模式
+        const reverted = await invoke<string>("read_file", { path });
         setTabs((prev) =>
           prev.map((t) =>
             t.path === path
               ? {
                   ...t,
-                  content: t.diffOriginalContent!,
-                  originalContent: t.diffOriginalContent!,
+                  content: reverted,
+                  originalContent: reverted,
                   isDiffMode: false,
                   diffOriginalContent: undefined,
                 }

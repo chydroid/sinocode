@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, memo, useCallback, useMemo } from "react";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { Virtuoso } from "react-virtuoso";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneDark, oneLight } from "react-syntax-highlighter/dist/esm/styles/prism";
@@ -330,6 +331,7 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
       .md-table tbody tr:nth-child(odd) { background: transparent; }
     `}</style>
     <ReactMarkdown key={processed}
+      remarkPlugins={[remarkGfm]}
       components={{
         code({ className, children, ...props }) {
           const match = /language-(\w+)/.exec(className || "");
@@ -411,20 +413,23 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
   );
 });
 
-/// 思考过程段落折叠预览长度（字符数）：显示完毕后仅保留前 15 字，其余自动折叠
-const REASONING_PREVIEW_LEN = 15;
+/// 思考过程段落折叠预览长度（字符数）：当前回合流式输出完成后，超长段落仅保留前 25 字
+const REASONING_PREVIEW_LEN = 25;
 
-/// 单个思考段落：完成态显示前 50 字 + 折叠箭头，流式态全展开 + 光标
+/// 单个思考段落：流式期间始终全展开，回合整体完成后自动折叠
 const ReasoningBlock = memo(function ReasoningBlock({
   block,
   streaming,
+  showCursor,
 }: {
   block: string;
   streaming: boolean;
+  showCursor: boolean;
 }) {
+  // 初始即流式态，先展示完整内容
   const [expanded, setExpanded] = useState(streaming);
 
-  // 仅在 streaming 状态切换时调整：流式→展开；完成且超长→折叠
+  // 流式期间保持展开；仅在回合整体完成后（streaming 变 false）才按长度折叠
   useEffect(() => {
     if (streaming) {
       setExpanded(true);
@@ -459,7 +464,7 @@ const ReasoningBlock = memo(function ReasoningBlock({
         )}
         <div className="flex-1 min-w-0 whitespace-pre-wrap break-words leading-[1.6]">
           {expanded || !isLong ? (
-            streaming ? (
+            showCursor ? (
               <>
                 {block}
                 <span className="streaming-cursor" />
@@ -476,7 +481,7 @@ const ReasoningBlock = memo(function ReasoningBlock({
   );
 });
 
-/// 思考过程渲染：按 \n\n 分段，每段独立折叠，流式态最后一段展开+光标
+/// 思考过程渲染：按 \n\n 分段。整轮流式期间所有段落全展开，回合完成后超长段自动折叠；最后一段显示流式光标
 const ReasoningBlocks = memo(function ReasoningBlocks({
   reasoning,
   isStreaming,
@@ -505,7 +510,8 @@ const ReasoningBlocks = memo(function ReasoningBlocks({
         <ReasoningBlock
           key={idx}
           block={block}
-          streaming={isStreaming && idx === lastIdx}
+          streaming={isStreaming}
+          showCursor={isStreaming && idx === lastIdx}
         />
       ))}
     </div>
@@ -532,6 +538,13 @@ interface MessageItemProps {
 
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
 const COLLAPSE_LINE_THRESHOLD = 30;
+
+/// 判断是否为「任务完成总结」：内容以 `## 任务完成` 或 `## 任务总结` 开头
+function isTaskSummaryContent(content: string): boolean {
+  const trimmed = content.trimStart();
+  return trimmed.startsWith("## 任务完成") || trimmed.startsWith("## 任务总结");
+}
+
 const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   content,
   isStreaming,
@@ -540,9 +553,22 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   isStreaming: boolean;
 }) {
   const [collapsed, setCollapsed] = useState(true);
+  const isSummary = isTaskSummaryContent(content);
   const lines = content.split("\n");
-  const isLong = !isStreaming && lines.length > COLLAPSE_LINE_THRESHOLD;
+  // 总结内容不折叠；其他长文本完成后才按行数折叠
+  const isLong = !isStreaming && !isSummary && lines.length > COLLAPSE_LINE_THRESHOLD;
 
+  // —— 总结流式态：显示「正在生成任务完成总结」动画，不展示原始文本
+  if (isSummary && isStreaming) {
+    return (
+      <div className="flex items-center gap-2 text-xs text-text-secondary py-1.5 fade-in">
+        <FiLoader className="w-3.5 h-3.5 text-accent animate-spin" />
+        <span>正在生成任务完成总结…</span>
+      </div>
+    );
+  }
+
+  // —— 总结完成态 / 短文本 / 已展开：完整渲染
   if (!isLong || !collapsed) {
     return (
       <>
@@ -705,6 +731,17 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
 
   useEffect(() => {
     refresh();
+    // 监听后端广播：会话文件变更发生变化时刷新（联动编辑器/其他入口的接受/还原操作）
+    let unlisten: (() => void) | null = null;
+    const setup = async () => {
+      unlisten = await listen("session-changes-updated", () => {
+        refresh();
+      });
+    };
+    setup().catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
   }, [refresh]);
 
   const toggleFile = useCallback(async (filePath: string) => {

@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.90] - 2026-08-18
+
+### 修复
+- **HTML 预览空白/被阻止**：Tauri CSP 新增 `frame-src` 显式放行本地回环（127.0.0.1 / localhost）及 data/blob，解决 iframe 加载本地预览服务器页面被 CSP 拦截的问题；iframe sandbox 补 `allow-same-origin`，使相对路径 fetch / localStorage 等 API 可正常工作
+- **文件变动确认按钮不联动**：新增后端 `session-changes-updated` 事件广播（`accept_all` / `revert_all` / `revert_file` / 新增 `accept_session_file`），聊天卡片与编辑器 diff 模式同时监听该事件，任意一处点击接受/拒绝，另一侧按钮同步消失，状态完全一致
+
+### 优化
+- **思考过程折叠**：预览长度从 15 字增至 25 字；整轮流式输出期间所有思考段落全展开（不折叠），本轮完成后超长段才自动折叠，避免流式中频繁折叠造成阅读断层
+- **任务完成总结**：总结内容不再折叠，全部完整显示；启用 GFM 表格插件（`remark-gfm`），Markdown 表格正确渲染并带交替行色美化；总结流式期间显示「正在生成任务完成总结…」+ 加载动画，完成后一次性渲染完整 Markdown，避免流式中显示未格式化的原始文本
+- **AI 面板优先保留**：ChatPanel 改为始终挂载（非 chat 面板时用 CSS 隐藏而非卸载），Git / 会话历史 / 插件管理器 / 记忆 / 任务树 / 子智能体 等面板改为覆盖层显示，关闭任意面板后自动回退到 AI 面板，对话状态与流式进度不再因切面板而丢失
+
 ## [1.0.89] - 2026-08-18
 
 ### 新增

@@ -331,12 +331,15 @@ export default function Layout() {
   const handleToggleRightPanel = useCallback(
     (panel: RightPanel) => {
       if (rightPanelCollapsed) {
+        // 已折叠 → 展开并切到该面板
         setRightPanelCollapsed(false);
         setRightPanel(panel);
       } else if (rightPanel === panel) {
-        // focusMode 下禁止折叠右侧面板（避免白屏），仅切换面板类型
-        if (!focusMode) {
-          setRightPanelCollapsed(true);
+        // 点当前面板：chat 面板才折叠（非 focusMode 下）；其他面板回退到 chat（AI 面板优先保留）
+        if (panel === "chat") {
+          if (!focusMode) setRightPanelCollapsed(true);
+        } else {
+          setRightPanel("chat");
         }
       } else {
         setRightPanel(panel);
@@ -679,46 +682,54 @@ export default function Layout() {
     [t, handleToggleRightPanel, handleToggleFocusMode]
   );
 
-  // 渲染右侧面板内容
+  // 关闭非 chat 面板时：回退到 AI 面板（chat），保持右侧可见
+  const closeOverlayPanel = useCallback(() => {
+    setRightPanel("chat");
+  }, []);
+
+  // 渲染右侧面板内容：ChatPanel 始终挂载（底层），其他面板作为覆盖层
+  // —— 保证切换面板 / 关闭面板时 AI 面板状态不丢失
   const renderRightPanel = () => {
-    switch (rightPanel) {
-      case "chat":
-        return (
+    const isOverlay = rightPanel !== "chat";
+    return (
+      <div className="relative flex-1 min-h-0">
+        {/* 底层：AI 聊天面板，始终挂载（非 chat 时用 CSS 隐藏，不卸载） */}
+        <div className={`absolute inset-0 ${isOverlay ? "invisible pointer-events-none" : ""}`}>
           <ChatPanel
             loadedSession={loadedSession}
             onSessionLoaded={handleSessionLoaded}
             agent={agent}
             onModelChange={handleModelChange}
           />
-        );
-      case "sessionHistory":
-        return (
-          <SessionHistory
-            onSelectSession={handleSelectSession}
-            onClose={() => setRightPanelCollapsed(true)}
-          />
-        );
-      case "pluginManager":
-        return (
-          <PluginManager onClose={() => setRightPanelCollapsed(true)} />
-        );
-      case "memory":
-        return (
-          <MemoryPanel onClose={() => setRightPanelCollapsed(true)} />
-        );
-      case "taskTree":
-        return (
-          <TaskTreeView onClose={() => setRightPanelCollapsed(true)} />
-        );
-      case "git":
-        return (
-          <GitPanel onClose={() => setRightPanelCollapsed(true)} />
-        );
-      case "agents":
-        return (
-          <AgentViewPanel onClose={() => setRightPanelCollapsed(true)} />
-        );
-    }
+        </div>
+        {/* 覆盖层：其他右侧面板（Git / 会话历史 / 插件 / 记忆 / 任务树 / 子智能体） */}
+        {isOverlay && (
+          <div className="absolute inset-0 bg-surface-secondary">
+            {rightPanel === "sessionHistory" && (
+              <SessionHistory
+                onSelectSession={handleSelectSession}
+                onClose={closeOverlayPanel}
+              />
+            )}
+            {rightPanel === "pluginManager" && (
+              <PluginManager onClose={closeOverlayPanel} />
+            )}
+            {rightPanel === "memory" && (
+              <MemoryPanel onClose={closeOverlayPanel} />
+            )}
+            {rightPanel === "taskTree" && (
+              <TaskTreeView onClose={closeOverlayPanel} />
+            )}
+            {rightPanel === "git" && (
+              <GitPanel onClose={closeOverlayPanel} />
+            )}
+            {rightPanel === "agents" && (
+              <AgentViewPanel onClose={closeOverlayPanel} />
+            )}
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -738,7 +749,7 @@ export default function Layout() {
         onToggleFocusMode={handleToggleFocusMode}
         onOpenSettings={() => setSettingsOpen(true)}
         fileTreeCollapsed={fileTreeCollapsed || focusMode}
-        chatPanelCollapsed={rightPanelCollapsed || rightPanel !== "chat"}
+        chatPanelCollapsed={rightPanelCollapsed}
         sessionHistoryActive={!rightPanelCollapsed && rightPanel === "sessionHistory"}
         pluginManagerActive={!rightPanelCollapsed && rightPanel === "pluginManager"}
         memoryPanelActive={!rightPanelCollapsed && rightPanel === "memory"}

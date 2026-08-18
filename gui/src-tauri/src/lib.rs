@@ -8431,6 +8431,12 @@ async fn revert_session_file(
     callback.remove_session_change(&file_path);
 
     tracing::info!("已还原会话文件: {}", file_path);
+
+    // 广播：会话文件变更已更新
+    if let Some(handle) = state.app_handle.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        let _ = handle.emit("session-changes-updated", serde_json::json!({ "action": "revert_file", "file_path": file_path }));
+    }
+
     Ok(())
 }
 
@@ -8466,7 +8472,40 @@ async fn revert_all_session_changes(
     }
 
     tracing::info!("一键撤销会话文件修改，共 {} 个", reverted.len());
+
+    // 广播：会话文件变更已更新
+    if !reverted.is_empty() {
+        if let Some(handle) = state.app_handle.read().unwrap_or_else(|e| e.into_inner()).clone() {
+            let _ = handle.emit("session-changes-updated", serde_json::json!({ "action": "revert_all", "files": reverted }));
+        }
+    }
+
     Ok(reverted)
+}
+
+/// 确认（接受）单个会话文件的修改：从变更记录中移除。
+/// 文件内容已保留在磁盘，仅清除跟踪状态。
+#[tauri::command]
+async fn accept_session_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    file_path: String,
+) -> Result<(), String> {
+    let callback = {
+        let cp_callback = state.checkpoint_callback.read().await;
+        cp_callback
+            .as_ref()
+            .ok_or_else(|| "检查点管理器未初始化".to_string())?
+            .clone()
+    };
+    callback.remove_session_change(&file_path);
+    tracing::info!("已接受会话文件修改: {}", file_path);
+
+    // 广播：会话文件变更已更新
+    if let Some(handle) = state.app_handle.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        let _ = handle.emit("session-changes-updated", serde_json::json!({ "action": "accept_file", "file_path": file_path }));
+    }
+
+    Ok(())
 }
 
 /// 确认（接受）本次会话的所有文件修改：清空变更记录。
@@ -8484,6 +8523,12 @@ async fn accept_all_session_changes(
     };
     callback.clear_session_changes();
     tracing::info!("已接受本次会话的所有文件修改（清空变更记录）");
+
+    // 广播：会话文件变更已更新，前端聊天卡片与编辑器 diff 模式同步刷新
+    if let Some(handle) = state.app_handle.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        let _ = handle.emit("session-changes-updated", serde_json::json!({ "action": "accept_all" }));
+    }
+
     Ok(())
 }
 
@@ -9344,6 +9389,7 @@ pub fn run() {
             revert_session_file,
             revert_all_session_changes,
             accept_all_session_changes,
+            accept_session_file,
             clear_session_changes,
             // 持久化记忆（借鉴 MiMo-Code）
             memory_list,
