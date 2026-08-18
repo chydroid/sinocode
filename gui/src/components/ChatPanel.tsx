@@ -413,8 +413,8 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
   );
 });
 
-/// 思考过程段落折叠预览长度（字符数）：当前回合流式输出完成后，超长段落仅保留前 25 字
-const REASONING_PREVIEW_LEN = 25;
+/// 思考过程段落折叠预览长度（字符数）：当前回合流式输出完成后，超长段落仅保留前 60 字
+const REASONING_PREVIEW_LEN = 60;
 
 /// 单个思考段落：流式期间始终全展开，回合整体完成后自动折叠
 const ReasoningBlock = memo(function ReasoningBlock({
@@ -539,10 +539,16 @@ interface MessageItemProps {
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
 const COLLAPSE_LINE_THRESHOLD = 30;
 
-/// 判断是否为「任务完成总结」：内容以 LLM 输出的确定性总结标志 `<summary-start>` 开头
+/// 判断是否为「任务完成总结」：
+/// - 新格式：以 LLM 输出的确定性总结标志 `<summary-start>` 开头（可兼容任意总结开头文案）
+/// - 兜底：以 `## 任务完成` / `## 任务总结` 标题开头（兼容仍按旧格式输出的模型）
 function isTaskSummaryContent(content: string): boolean {
   const trimmed = content.trimStart();
-  return trimmed.startsWith("<summary-start>");
+  return (
+    trimmed.startsWith("<summary-start>") ||
+    trimmed.startsWith("## 任务完成") ||
+    trimmed.startsWith("## 任务总结")
+  );
 }
 
 /// 移除 LLM 输出包裹总结内容的确定性标志标签，仅保留内部 Markdown
@@ -3160,16 +3166,28 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               );
             }}
             components={{
-              Footer: () => activeSession.isLoading &&
-                !activeSession.streamingAssistant?.content &&
-                !activeSession.streamingAssistant?.reasoning ? (
-                <div className="px-3 py-2 flex items-start" role="status" aria-live="polite" aria-label={t("chat.thinking")}>
-                  <div className="bg-surface-hover rounded-lg px-3 py-2 text-sm text-text-secondary flex items-center gap-2">
-                    <span className="w-4 h-4 border-2 border-text-tertiary/30 border-t-text-secondary rounded-full animate-spin" />
-                    <span>{t("chat.thinking")}</span>
+              Footer: () => {
+                // 任务被中断提醒：输出停止后，在内容之后另起一行显示深黄字提示
+                if (agent.interruptReason && !agent.isRunning) {
+                  return (
+                    <div className="px-4 py-2">
+                      <span className="text-sm font-medium text-amber-500">
+                        ⚠ {agent.interruptReason}
+                      </span>
+                    </div>
+                  );
+                }
+                return activeSession.isLoading &&
+                  !activeSession.streamingAssistant?.content &&
+                  !activeSession.streamingAssistant?.reasoning ? (
+                  <div className="px-3 py-2 flex items-start" role="status" aria-live="polite" aria-label={t("chat.thinking")}>
+                    <div className="bg-surface-hover rounded-lg px-3 py-2 text-sm text-text-secondary flex items-center gap-2">
+                      <span className="w-4 h-4 border-2 border-text-tertiary/30 border-t-text-secondary rounded-full animate-spin" />
+                      <span>{t("chat.thinking")}</span>
+                    </div>
                   </div>
-                </div>
-              ) : null,
+                ) : null;
+              },
             }}
           />
         )}

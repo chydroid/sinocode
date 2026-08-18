@@ -56,6 +56,8 @@ export function useAgent() {
   const [maxIterations, setMaxIterations] = useState(50);
   const [modelName, setModelName] = useState<string>("");
   const [toolCallCount, setToolCallCount] = useState(0);
+  // 本轮任务被中断的原因（如"用户手工中断"）；正常完成或新一轮开始时为 null
+  const [interruptReason, setInterruptReason] = useState<string | null>(null);
   const unlistenRef = useRef<UnlistenFn | null>(null);
   const pendingRef = useRef<AgentStreamEvent[]>([]);
   const rafRef = useRef<number | null>(null);
@@ -309,6 +311,7 @@ export function useAgent() {
         console.warn(`isRunning 超时 (${elapsed}ms > ${RUNNING_TIMEOUT_MS}ms)，自动重置状态`);
         isRunningRef.current = false;
         setIsRunning(false);
+        setInterruptReason("运行超时，任务已自动停止");
       } else {
         // 不静默 return，而是 throw 错误让调用方能在对话窗口显示
         throw new Error("正在处理上一个请求，请稍候或点击停止按钮");
@@ -326,6 +329,8 @@ export function useAgent() {
     setMaxIterations(50);
     setModelName("");
     setToolCallCount(0);
+    // 新一轮开始：清除上一轮的中断提示
+    setInterruptReason(null);
 
     try {
       await invoke<string>("send_message", {
@@ -349,6 +354,7 @@ export function useAgent() {
           push({ type: "error", content: diagMsg, session_id: "" } as AgentStreamEvent, true);
           isRunningRef.current = false;
           setIsRunning(false);
+          setInterruptReason("长时间未收到响应，任务已停止");
         }
       }, NO_EVENT_TIMEOUT_MS);
     } catch (e) {
@@ -387,6 +393,7 @@ export function useAgent() {
     setCurrentIteration(0);
     setMaxIterations(50);
     setModelName("");
+    setInterruptReason(null);
     // 注意：不重置 isRunning，避免在 Agent 仍在运行时导致状态不一致。
     // isRunning 仅由 sendMessage(true) 和 done/error 事件(false) 控制。
   }, []);
@@ -396,6 +403,7 @@ export function useAgent() {
       await invoke("stop_inference");
       isRunningRef.current = false;
       setIsRunning(false);
+      setInterruptReason("用户手工中断");
       if (noEventTimerRef.current) {
         clearTimeout(noEventTimerRef.current);
         noEventTimerRef.current = null;
@@ -405,6 +413,7 @@ export function useAgent() {
       // 即使 invoke 失败也必须重置 isRunning，否则 spinner 永久旋转
       isRunningRef.current = false;
       setIsRunning(false);
+      setInterruptReason("用户手工中断");
       if (noEventTimerRef.current) {
         clearTimeout(noEventTimerRef.current);
         noEventTimerRef.current = null;
@@ -423,6 +432,7 @@ export function useAgent() {
 
   return {
     isRunning,
+    interruptReason,
     events,
     droppedEventCount,
     tokenCount,
