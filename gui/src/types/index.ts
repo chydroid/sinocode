@@ -195,6 +195,8 @@ export interface SessionDetail {
   status: string;
   messages: SessionMessage[];
   events?: AgentStreamEvent[];
+  /** 该会话最近一次任务被中断的原因（重开后恢复中断提示） */
+  interruptReason?: string | null;
 }
 
 // Agent 流式事件（与 useAgent 保持一致）

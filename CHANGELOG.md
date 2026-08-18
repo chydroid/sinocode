@@ -4,6 +4,25 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.96] - 2026-08-18
+
+### 修复
+- **根治启动假死（加载对话需 1 分钟、关闭/拖动窗口卡死）**：根因是历史版本将海量 `StateChanged` 状态变更事件无上限持久化，导致单个会话 JSON 膨胀到数百 MB（实测一个会话达 246MB、数百万条事件）。即使可见聊天内容很少，`get_session` 内部也会 `load()` 整份文件并把海量事件跨 IPC 返回给前端，`JSON.parse` 直接阻塞 JS 主线程。本次：
+  - **持久化剔除 `StateChanged`**：`persist_session_snapshot` 落盘前统一过滤掉无展示价值的 `StateChanged` 事件，从源头杜绝会话文件再次膨胀
+  - **`get_session` 事件回放截断**：事件数超过 4000 条时不再回放明细事件，前端回退用紧凑的 `messages` 重建对话（对话显示仍完整）
+  - **后台压缩超大历史会话**：启动 1.5 秒后在 tokio 线程后台遍历会话目录，对超过 5MB 的存量文件剔除 `StateChanged` 后重写（不阻塞 UI），把历史超大文件压缩回合理体积（实测 246MB → 0.66MB）
+- **乱码修复**：`read_file`/`format_file`/多行替换/全文搜索等读取用户文件内容的场景，统一改为 `decode_file_content` 多编码解码——优先 UTF-8，其次按 GBK → Shift_JIS → Big5 兜底，并处理 UTF-8/UTF-16 的 BOM。中文以 GBK 编码保存的代码文件不再显示为乱码（应用自身的 UTF-8 JSON 配置读取保持不变）
+
+### 新增
+- **输入/输出 Tokens 千分位显示**：仪表盘 Token 用量按从右向左每三位加逗号显示（如 12,345,678）
+
+### 改进
+- **文件变动统计只显示非零项**：原「共 1 个文件（修改 1 · 新增 0 · 删除 0）」改为仅展示非零分类，如「共 1 个文件（修改 1）」
+- **中断提示持久化**：用户中断任务后显示的深黄提示（如「⚠ 用户手工中断」）现会持久化到会话文件；关闭并重新打开应用后仍能恢复显示，不再丢失
+
+### 测试
+- `cncoder-core` 新增 `SessionStore::compact_oversized` 单元逻辑并实测压缩 246MB 会话文件成功；`cargo check -p cncoder-gui` 与前端 `tsc --noEmit` 通过
+
 ## [1.0.95] - 2026-08-18
 
 ### 新增

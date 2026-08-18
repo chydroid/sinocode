@@ -90,6 +90,11 @@ const zhCN = {
   // 任务完成总结
   "chat.summary.title": "文件变动",
   "chat.summary.counts": "共 {total} 个文件（修改 {modified} · 新增 {added} · 删除 {deleted}）",
+  "chat.summary.countsTotal": "共 {total} 个文件",
+  "chat.summary.countsFormat": "共 {total} 个文件（{segments}）",
+  "chat.summary.countModified": "修改",
+  "chat.summary.countAdded": "新增",
+  "chat.summary.countDeleted": "删除",
   "chat.summary.acceptAll": "全部接受",
   "chat.summary.revertAll": "全部还原",
   "chat.summary.revertFile": "还原",

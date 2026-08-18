@@ -108,6 +108,9 @@ pub struct SessionData {
     /// 最近一次推理使用的模型名称
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// 最近一次任务被中断的原因（如"用户手工中断"），用于重开应用后恢复中断提示
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt_reason: Option<String>,
 }
 
 // =============================================================================
@@ -350,6 +353,78 @@ impl SessionStore {
         }
 
         Ok(())
+    }
+
+    /// 压缩超大历史会话文件：剔除无展示价值的 `StateChanged` 事件并重写。
+    ///
+    /// 历史版本会无上限持久化 `StateChanged` 事件（一个长会话可累积数十万到数百万条），
+    /// 导致单个会话 JSON 膨胀到数百 MB，使启动 `get_session`/`get_dashboard_stats`
+    /// 全量反序列化耗时数分钟、UI 假死。该方法对超过 `threshold`（字节）的文件加载并
+    /// 剔除 `StateChanged` 后重写，将存量超大文件压缩回合理体积。返回已压缩的会话 id 列表。
+    pub async fn compact_oversized(&self, threshold: u64) -> CoreResult<Vec<String>> {
+        let mut ids = Vec::new();
+        let mut entries = match tokio::fs::read_dir(&self.storage_dir).await {
+            Ok(e) => e,
+            Err(e) => {
+                return Err(CoreError::Internal(format!(
+                    "读取会话目录 {:?} 失败: {}",
+                    self.storage_dir, e
+                )))
+            }
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let name = match path.file_stem().and_then(|s| s.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            if uuid::Uuid::parse_str(&name).is_ok() {
+                if let Ok(meta) = tokio::fs::metadata(&path).await {
+                    if meta.len() > threshold {
+                        ids.push(name);
+                    }
+                }
+            }
+        }
+
+        let mut result = Vec::new();
+        for id in ids {
+            let mut data = match self.load(&id).await {
+                Ok(d) => d,
+                Err(e) => {
+                    warn!("压缩会话 {} 加载失败: {}", id, e);
+                    continue;
+                }
+            };
+            let orig_len = data.events.as_ref().map(|e| e.len()).unwrap_or(0);
+            let cleaned = data
+                .events
+                .take()
+                .map(|evs| {
+                    evs.into_iter()
+                        .filter(|ev| !matches!(ev, AgentStreamEvent::StateChanged { .. }))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            // 仅当确实剔除了事件（存在 StateChanged）时才重写，避免无谓写入
+            if cleaned.len() < orig_len {
+                let cleaned_len = cleaned.len();
+                data.events = if cleaned.is_empty() { None } else { Some(cleaned) };
+                if let Err(e) = self.save_data(&data).await {
+                    warn!("压缩会话 {} 写入失败: {}", id, e);
+                } else {
+                    info!(
+                        "已压缩超大历史会话 {}: 事件 {} -> {}",
+                        id, orig_len, cleaned_len
+                    );
+                    result.push(id);
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// 原子写入文件：先写入同目录临时文件，再 rename 替换目标文件
@@ -1149,6 +1224,7 @@ mod tests {
             parent_session_id: None,
             agent_loop_state: None,
             model: None,
+            interrupt_reason: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -1178,6 +1254,7 @@ mod tests {
             parent_session_id: None,
             agent_loop_state: None,
             model: None,
+            interrupt_reason: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -1212,6 +1289,7 @@ mod tests {
             parent_session_id: None,
             agent_loop_state: None,
             model: None,
+            interrupt_reason: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -1238,6 +1316,7 @@ mod tests {
             parent_session_id: None,
             agent_loop_state: None,
             model: None,
+            interrupt_reason: None,
         };
 
         let json = SessionStore::export_json(&data).unwrap();
@@ -1269,6 +1348,7 @@ mod tests {
             parent_session_id: None,
             agent_loop_state: None,
             model: None,
+            interrupt_reason: None,
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -1301,6 +1381,7 @@ mod tests {
             parent_session_id: None,
             agent_loop_state: None,
             model: None,
+            interrupt_reason: None,
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -1504,6 +1585,7 @@ mod tests {
                 parent_session_id: None,
                 agent_loop_state: None,
                 model: None,
+            interrupt_reason: None,
             };
             handles.push(tokio::spawn(async move {
                 store_clone
@@ -1587,6 +1669,7 @@ mod tests {
                 parent_session_id: None,
                 agent_loop_state: None,
                 model: None,
+            interrupt_reason: None,
             };
             handles.push(tokio::spawn(async move {
                 store_clone
@@ -1631,6 +1714,7 @@ mod tests {
             parent_session_id: None,
             agent_loop_state: None,
             model: None,
+            interrupt_reason: None,
         };
 
         // 第一次保存（无 .bak 生成，因为文件不存在）

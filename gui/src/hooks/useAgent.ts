@@ -327,6 +327,8 @@ export function useAgent() {
         isRunningRef.current = false;
         setIsRunning(false);
         setInterruptReason("运行超时，任务已自动停止");
+        // 持久化中断原因，重开应用后仍能恢复提示
+        invoke("set_session_interrupt", { reason: "运行超时，任务已自动停止" }).catch(() => {});
       } else {
         // 不静默 return，而是 throw 错误让调用方能在对话窗口显示
         throw new Error("正在处理上一个请求，请稍候或点击停止按钮");
@@ -370,6 +372,8 @@ export function useAgent() {
           isRunningRef.current = false;
           setIsRunning(false);
           setInterruptReason("长时间未收到响应，任务已停止");
+          // 持久化中断原因，重开应用后仍能恢复提示
+          invoke("set_session_interrupt", { reason: "长时间未收到响应，任务已停止" }).catch(() => {});
         }
       }, NO_EVENT_TIMEOUT_MS);
     } catch (e) {
@@ -448,6 +452,7 @@ export function useAgent() {
   return {
     isRunning,
     interruptReason,
+    setInterruptReason,
     events,
     droppedEventCount,
     tokenCount,

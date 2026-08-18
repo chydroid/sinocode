@@ -453,8 +453,8 @@ export default function Dashboard() {
                   />
                 </div>
                 <span className="text-xs text-text-secondary w-24 text-right">
-                  输入 {formatTokens(token_usage.input_tokens)} / 输出{" "}
-                  {formatTokens(token_usage.output_tokens)}
+                  输入 {token_usage.input_tokens.toLocaleString()} / 输出{" "}
+                  {token_usage.output_tokens.toLocaleString()}
                 </span>
               </div>
             </div>

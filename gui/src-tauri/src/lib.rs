@@ -1182,12 +1182,44 @@ impl AppState {
 /// 从共享状态读取当前消息与已收集事件，合并已有会话元数据（title/created_at/config）
 /// 后写入持久化存储。这样在 Agent 长时间运行期间发生断电或进程被杀时，
 /// 已产生的消息与工具调用事件不会丢失，重启后可恢复。
+///
+/// 事件持久化策略：`StateChanged`（状态变更）事件发生极其频繁（一个长会话可累积数
+/// 十万到数百万条），且对会话 UI 重建无展示价值（与会话恢复恢复无关），若全部落盘会
+/// 使单个会话 JSON 膨胀到数百 MB，导致启动时 `get_session` 全量反序列化耗时数分钟、
+/// UI 假死。因此持久化时统一剔除 `StateChanged`。
+fn clean_persist_events(events: Vec<AgentStreamEvent>) -> Vec<AgentStreamEvent> {
+    events
+        .into_iter()
+        .filter(|ev| !matches!(ev, AgentStreamEvent::StateChanged { .. }))
+        .collect()
+}
+
+/// 后台压缩超大历史会话文件
+///
+/// 历史版本曾将海量 `StateChanged` 事件无上限持久化，导致某些会话 JSON 膨胀到数百 MB，
+/// 使 `get_session`/`get_dashboard_stats` 启动时全量反序列化耗时数分钟、UI 假死。
+/// 该函数在启动后台异步执行，复用 core 的 `compact_oversized` 对超过阈值大小的文件
+/// 剔除 `StateChanged` 后重写，从而把存量超大文件压缩回合理体积。运行在 tokio 线程而非
+/// UI 线程，不阻塞窗口交互。
+const COMPACT_SESSION_SIZE_THRESHOLD: u64 = 5 * 1024 * 1024; // 5MB 以上的会话文件疑似事件账本膨胀，需要压缩
+async fn compact_large_session_files(store: Arc<SessionStore>, _sessions_dir: &std::path::Path) {
+    match store.compact_oversized(COMPACT_SESSION_SIZE_THRESHOLD).await {
+        Ok(compacted) => {
+            if !compacted.is_empty() {
+                tracing::info!("已后台压缩超大历史会话: {}", compacted.join(", "));
+            }
+        }
+        Err(e) => tracing::warn!("后台压缩超大历史会话失败: {}", e),
+    }
+}
+
 async fn persist_session_snapshot(
     session_store: Arc<SessionStore>,
     session_id: &str,
     current_messages: Arc<RwLock<Vec<ModelChatMessage>>>,
     events: Arc<RwLock<Vec<AgentStreamEvent>>>,
     status: cncoder_core::session::SessionStatus,
+    interrupt_reason: Option<String>,
 ) {
     let now = chrono::Utc::now();
     let messages_snapshot = current_messages.read().await.clone();
@@ -1210,10 +1242,11 @@ async fn persist_session_snapshot(
         messages: messages_snapshot,
         snapshots: existing.as_ref().map(|d| d.snapshots.clone()).unwrap_or_default(),
         snapshot_index: existing.as_ref().map(|d| d.snapshot_index).unwrap_or(0),
-        events: if events_snapshot.is_empty() { None } else { Some(events_snapshot) },
+        events: if events_snapshot.is_empty() { None } else { Some(clean_persist_events(events_snapshot)) },
         parent_session_id: existing.as_ref().and_then(|d| d.parent_session_id.clone()),
         agent_loop_state: None,
         model: existing.as_ref().and_then(|d| d.model.clone()),
+        interrupt_reason,
     };
     if let Err(e) = session_store.save_data(&session_data).await {
         tracing::warn!("保存会话快照失败: {}", e);
@@ -1343,6 +1376,9 @@ async fn send_message(
                 .as_ref()
                 .and_then(|d| d.agent_loop_state.clone()),
             model: existing_data.as_ref().and_then(|d| d.model.clone()),
+            interrupt_reason: existing_data
+                .as_ref()
+                .and_then(|d| d.interrupt_reason.clone()),
         };
         if let Err(e) = state.session_store.save_data(&session_data).await {
             tracing::warn!("增量保存会话失败（用户消息阶段）: {}", e);
@@ -1362,6 +1398,9 @@ async fn send_message(
     collected_events.write().await.clear();
     // 先追加历史事件（来自之前轮次的 user/token/tool_call 等），再追加新消息
     for evt in &loaded_events {
+        if matches!(evt, AgentStreamEvent::StateChanged { .. }) {
+            continue;
+        }
         collected_events.write().await.push(evt.clone());
     }
     collected_events.write().await.push(AgentStreamEvent::User {
@@ -1851,6 +1890,7 @@ async fn send_message(
                                 save_current_messages.clone(),
                                 save_events.clone(),
                                 cncoder_core::session::SessionStatus::Running,
+                                None,
                             ).await;
                         }
                         // 正常接收事件
@@ -2078,8 +2118,10 @@ async fn send_message(
                                         tracing::warn!("推送 Agent 事件到前端失败: {}", e);
                                     }
 
-                                    // 收集事件用于会话恢复
-                                    consume_events.write().await.push(event.clone());
+                                    // 收集事件用于会话恢复（剔除无展示价值的状态变更事件）
+                                    if !matches!(event, AgentStreamEvent::StateChanged { .. }) {
+                                        consume_events.write().await.push(event.clone());
+                                    }
                                 }
                                 None => break, // channel 已关闭
                             }
@@ -2140,7 +2182,9 @@ async fn send_message(
                                         if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
                                             tracing::warn!("排空模式推送事件失败: {}", e);
                                         }
-                                        consume_events.write().await.push(event);
+                                        if !matches!(event, AgentStreamEvent::StateChanged { .. }) {
+                                            consume_events.write().await.push(event);
+                                        }
                                     }
                                     Ok(None) => break, // channel 已关闭
                                     Err(_) => {
@@ -2216,10 +2260,11 @@ async fn send_message(
                     messages: messages_snapshot,
                     snapshots: existing.as_ref().map(|d| d.snapshots.clone()).unwrap_or_default(),
                     snapshot_index: existing.as_ref().map(|d| d.snapshot_index).unwrap_or(0),
-                    events: if events_snapshot.is_empty() { None } else { Some(events_snapshot) },
+                    events: if events_snapshot.is_empty() { None } else { Some(clean_persist_events(events_snapshot)) },
                     parent_session_id: existing.as_ref().and_then(|d| d.parent_session_id.clone()),
                     agent_loop_state: None,
                     model: existing.as_ref().and_then(|d| d.model.clone()),
+                    interrupt_reason: existing.as_ref().and_then(|d| d.interrupt_reason.clone()),
                 };
                 if let Err(e) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存会话失败: {}", e);
@@ -2255,10 +2300,11 @@ async fn send_message(
                     messages: messages_snapshot,
                     snapshots: existing.as_ref().map(|d| d.snapshots.clone()).unwrap_or_default(),
                     snapshot_index: existing.as_ref().map(|d| d.snapshot_index).unwrap_or(0),
-                    events: if events_snapshot.is_empty() { None } else { Some(events_snapshot) },
+                    events: if events_snapshot.is_empty() { None } else { Some(clean_persist_events(events_snapshot)) },
                     parent_session_id: existing.as_ref().and_then(|d| d.parent_session_id.clone()),
                     agent_loop_state: None,
                     model: existing.as_ref().and_then(|d| d.model.clone()),
+                    interrupt_reason: existing.as_ref().and_then(|d| d.interrupt_reason.clone()),
                 };
                 if let Err(save_err) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存失败会话失败: {}", save_err);
@@ -2405,6 +2451,7 @@ async fn stop_inference(
                 state.current_messages.clone(),
                 state.current_events.clone(),
                 cncoder_core::session::SessionStatus::Running,
+                Some("用户手工中断".to_string()),
             )
             .await;
         }
@@ -2428,6 +2475,30 @@ async fn stop_inference(
         Ok(())
     } else {
         Err("当前没有正在运行的推理任务".to_string())
+    }
+}
+
+/// 记录当前会话被中断的原因（前端在检测到本轮任务超时/无响应时调用，
+/// 以便重开应用后仍能恢复显示中断提示）。用户主动停止已由 stop_inference 直接持久化。
+#[tauri::command]
+async fn set_session_interrupt(
+    state: tauri::State<'_, Arc<AppState>>,
+    reason: String,
+) -> Result<(), String> {
+    let session_id = state.current_session_id.read().await.clone().unwrap_or_default();
+    if session_id.is_empty() {
+        return Ok(());
+    }
+    let session_store = state.session_store.clone();
+    match session_store.load(&session_id).await {
+        Ok(mut data) => {
+            data.interrupt_reason = Some(reason);
+            if let Err(e) = session_store.save_data(&data).await {
+                tracing::warn!("保存中断原因失败: {}", e);
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("加载会话失败: {}", e)),
     }
 }
 
@@ -3351,9 +3422,10 @@ async fn apply_replacements(
     let mut count = 0u32;
     for (file_path, items) in by_file {
         let validated = validate_path_within_root(&file_path, &project_root, true).await?;
-        let content = tokio::fs::read_to_string(&validated)
+        let content_bytes = tokio::fs::read(&validated)
             .await
             .map_err(|e| format!("读取文件失败 {}: {}", file_path, e))?;
+        let content = decode_file_content(&content_bytes);
 
         // R3b-11: 按行号精准替换，而非全量字符串替换
         // 此前 new_content.replace(old_text, new_text) 会替换文件中所有匹配行，
@@ -3416,9 +3488,11 @@ async fn format_file(
         _ => return Ok(None),
     };
 
-    let content = tokio::fs::read_to_string(&validated)
-        .await
-        .map_err(|e| format!("读取文件失败: {}", e))?;
+    let content = decode_file_content(
+        &tokio::fs::read(&validated)
+            .await
+            .map_err(|e| format!("读取文件失败: {}", e))?,
+    );
 
     let ext_clone = ext.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
@@ -3679,8 +3753,9 @@ async fn read_file_content(
         ));
     }
 
-    tokio::fs::read_to_string(&validated)
+    tokio::fs::read(&validated)
         .await
+        .map(|bytes| decode_file_content(&bytes))
         .map_err(|e| format!("读取文件失败: {}", e))
 }
 
@@ -4044,7 +4119,7 @@ async fn grep_content(
                         }
                         walk_dir(&path, pattern, results);
                     } else if path.is_file() {
-                        if let Ok(content) = std::fs::read_to_string(&path) {
+                        if let Ok(content) = std::fs::read(&path).map(|b| decode_file_content(&b)) {
                             for (line_num, line) in content.lines().enumerate() {
                                 if line.contains(pattern) {
                                     let preview: String = line.trim().chars().take(200).collect();
@@ -5487,10 +5562,17 @@ async fn get_session(
     // 转换为前端友好的 camelCase 格式（含 timestamp/model/tokensUsed 补齐）
     let messages = map_session_messages(&data);
 
-    // 转换事件为前端格式
-    let events = data.events.as_ref().map(|evs| {
-        evs.iter()
-            .map(|event| {
+    // 转换事件为前端格式。token 级事件会被无限持久化，长会话可达数十万条，
+    // 一次性序列化 + 跨 IPC 传输会在前端主线程引发秒级/分钟级假死（关闭、拖动失效）。
+    // 超过上限时不再回放明细事件，前端回退用紧凑的 messages 重建（对话仍完整显示）。
+    const SESSION_EVENTS_CAP: usize = 4000;
+    let events = data.events.as_ref().and_then(|evs| {
+        if evs.len() > SESSION_EVENTS_CAP {
+            return None;
+        }
+        Some(
+            evs.iter()
+                .map(|event| {
                 use cncoder_core::agent::AgentStreamEvent;
                 match event {
                     AgentStreamEvent::User { content } => {
@@ -5606,7 +5688,8 @@ async fn get_session(
                     }
                 }
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>(),
+        )
     });
 
     Ok(serde_json::json!({
@@ -5617,6 +5700,7 @@ async fn get_session(
         "status": data.status,
         "messages": messages,
         "events": events,
+        "interruptReason": data.interrupt_reason,
     }))
 }
 
@@ -5897,6 +5981,7 @@ pub(crate) fn branch_session_data(
         parent_session_id: Some(source_id.to_string()),
         agent_loop_state: None,
         model: source.model.clone(),
+        interrupt_reason: None,
     }
 }
 
@@ -7246,6 +7331,43 @@ fn decode_terminal_output(bytes: &[u8]) -> String {
 
     // 最终回退：使用 lossy 解码
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// 解码文件内容字节为字符串
+///
+/// 在 `decode_terminal_output` 多编码兜底之外，额外处理常见的 BOM：
+/// - UTF-8 BOM (`EF BB BF`)：剥离后再解码
+/// - UTF-16 LE (`FF FE`) / UTF-16 BE (`FE FF`)：按字节序解码（用户文件可能由
+///   Windows 记事本以"Unicode"另存，实为 UTF-16 LE）
+/// 无 BOM 时按“UTF-8 → GBK → Shift_JIS → Big5 → lossy”顺序兜底，避免中文
+/// 代码文件以 GBK 编码保存时在编辑器中显示乱码。
+fn decode_file_content(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        // UTF-8 BOM：剥离 BOM，再走多编码兜底
+        return decode_terminal_output(&bytes[3..]);
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16(&bytes[2..], false);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return decode_utf16(&bytes[2..], true);
+    }
+    decode_terminal_output(bytes)
+}
+
+/// 按 16-bit code unit 解码 UTF-16 内容（不处理 BOM，由调用方剥离）
+fn decode_utf16(data: &[u8], big_endian: bool) -> String {
+    let mut units: Vec<u16> = Vec::with_capacity(data.len() / 2);
+    let mut i = 0;
+    while i + 1 < data.len() {
+        units.push(if big_endian {
+            u16::from_be_bytes([data[i], data[i + 1]])
+        } else {
+            u16::from_le_bytes([data[i], data[i + 1]])
+        });
+        i += 2;
+    }
+    String::from_utf16_lossy(&units)
 }
 
 // =============================================================================
@@ -9186,6 +9308,19 @@ pub fn run() {
                     tracing::debug!("会话备份清理任务已启动（每小时一次）");
                 }
 
+                // 后台压缩超大历史会话文件（消除历史的 StateChanged 事件膨胀导致的 258MB 级文件，
+                // 使启动时 get_session/get_dashboard_stats 不再全量反序列化海量事件）
+                if sessions_dir_for_setup.exists() {
+                    let compact_store = app_state_for_setup.session_store.clone();
+                    let compact_dir = sessions_dir_for_setup.clone();
+                    tauri::async_runtime::spawn(async move {
+                        // 延迟 1.5s，让窗口/UI 先完成首帧渲染，避免与启动抢 CPU
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                        compact_large_session_files(compact_store, &compact_dir).await;
+                    });
+                    tracing::debug!("后台会话压缩任务已启动");
+                }
+
                 // 原生窗口标题：CnCoder - AI编码助手-v版本号
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.set_title(&format!(
@@ -9274,6 +9409,7 @@ pub fn run() {
             send_message,
             get_messages,
             stop_inference,
+            set_session_interrupt,
             health_check,
             optimize_prompt,
             // E4: Queued Prompts 消息队列管理
@@ -9527,6 +9663,7 @@ mod session_field_tests {
             parent_session_id: None,
             agent_loop_state: None,
             model,
+            interrupt_reason: None,
         }
     }
 

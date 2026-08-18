@@ -856,12 +856,16 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
           <FiLayers className="w-3.5 h-3.5 text-accent shrink-0" />
           <span className="font-medium text-text whitespace-nowrap">{t("chat.summary.title")}</span>
           <span className="text-text-tertiary whitespace-nowrap">
-            {t("chat.summary.counts", {
-              modified: changes.modifiedCount,
-              added: changes.addedCount,
-              deleted: changes.deletedCount,
-              total: changes.files.length,
-            })}
+            {(() => {
+              // 为 0 的统计项不显示，只保留不为零的类别（如：共 1 个文件（修改 1））
+              const segs: string[] = [];
+              if (changes.modifiedCount > 0) segs.push(`${t("chat.summary.countModified")} ${changes.modifiedCount}`);
+              if (changes.addedCount > 0) segs.push(`${t("chat.summary.countAdded")} ${changes.addedCount}`);
+              if (changes.deletedCount > 0) segs.push(`${t("chat.summary.countDeleted")} ${changes.deletedCount}`);
+              return segs.length
+                ? t("chat.summary.countsFormat", { total: changes.files.length, segments: segs.join(" · ") })
+                : t("chat.summary.countsTotal", { total: changes.files.length });
+            })()}
           </span>
         </div>
         <div className="flex gap-2 text-xs shrink-0">
@@ -1883,6 +1887,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       });
       setActiveSessionId(session.id);
       agent.clearEvents();
+      // 恢复该会话持久化的中断提示（clearEvents 会重置 interruptReason）
+      if (session.interruptReason) {
+        agent.setInterruptReason(session.interruptReason);
+      }
       processedEventCountRef.current = 0;
       runningSessionIdRef.current = null;
       toolCallIndexRef.current = new Map();

@@ -91,6 +91,11 @@ const en: TranslationDict = {
 
   "chat.summary.title": "File Changes",
   "chat.summary.counts": "{total} files ({modified} modified · {added} added · {deleted} deleted)",
+  "chat.summary.countsTotal": "{total} files",
+  "chat.summary.countsFormat": "{total} files ({segments})",
+  "chat.summary.countModified": "modified",
+  "chat.summary.countAdded": "added",
+  "chat.summary.countDeleted": "deleted",
   "chat.summary.acceptAll": "Accept all",
   "chat.summary.revertAll": "Revert all",
   "chat.summary.revertFile": "Revert",
