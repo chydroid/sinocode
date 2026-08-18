@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-gui"
-version = "1.0.88"
+version = "1.0.89"
 edition = "2021"
 description = "CnCoder GUI - Tauri 桌面应用"
 
@@ -38,6 +38,8 @@ base64 = "0.22"
 regex = { workspace = true }
 glob = { workspace = true }
 reqwest = { workspace = true }
+axum = { workspace = true }
+tower-http = { workspace = true, features = ["fs"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

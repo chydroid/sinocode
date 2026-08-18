@@ -94,10 +94,12 @@ function FilePreview({
   language,
   content,
   name,
+  htmlPreviewUrl,
 }: {
   language: string;
   content: string;
   name: string;
+  htmlPreviewUrl: string | null;
 }) {
   if (language === "markdown") {
     return (
@@ -123,7 +125,19 @@ function FilePreview({
       </div>
     );
   }
-  // HTML：在沙箱 iframe 中渲染，限制脚本权限
+  // HTML：优先使用临时 http 服务器预览（JS/CSS 相对引用可正常加载），失败时降级为 srcDoc
+  if (htmlPreviewUrl) {
+    const encodedName = encodeURIComponent(name);
+    return (
+      <iframe
+        title={`预览 ${name}`}
+        src={`${htmlPreviewUrl}/${encodedName}`}
+        sandbox="allow-scripts allow-modals allow-forms allow-popups"
+        className="w-full h-full bg-white"
+      />
+    );
+  }
+  // 降级：在沙箱 iframe 中渲染，限制脚本权限
   return (
     <iframe
       title={`预览 ${name}`}
@@ -307,6 +321,29 @@ export default function EditorPanel() {
   const [previewMode, setPreviewMode] = useState(false);
   // Python 运行输出面板（null=关闭）
   const [runOutput, setRunOutput] = useState<{ running: boolean; output: string } | null>(null);
+  // R21: HTML 预览临时 http 服务器根地址（null=未启动）
+  const [htmlPreviewUrl, setHtmlPreviewUrl] = useState<string | null>(null);
+
+  // R21: 预览 HTML 时启动临时 http 服务器，关闭预览/切换标签时停止
+  useEffect(() => {
+    let cancelled = false;
+    setHtmlPreviewUrl(null);
+    if (previewMode && currentTab && currentTab.language === "html") {
+      invoke<string>("start_preview_server", { path: currentTab.path })
+        .then((base) => {
+          if (!cancelled) setHtmlPreviewUrl(base);
+        })
+        .catch(() => {
+          if (!cancelled) setHtmlPreviewUrl(null);
+        });
+    }
+    return () => {
+      cancelled = true;
+      // 关闭预览或切换标签时关闭临时服务器
+      invoke("stop_preview_server").catch(() => {});
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewMode, activeTab]);
 
   // 切换标签页时重置预览与运行状态，避免残留到其他文件
   useEffect(() => {
@@ -1190,6 +1227,7 @@ export default function EditorPanel() {
               language={currentTab.language}
               content={currentTab.content}
               name={currentTab.name}
+              htmlPreviewUrl={htmlPreviewUrl}
             />
           ) : currentTab.isDiffMode && currentTab.diffOriginalContent !== undefined ? (
             <DiffEditor

@@ -545,6 +545,17 @@ pub struct AppState {
     /// 写同一临时文件会导致后续 rename 找不到源文件而保存失败。此锁串行化
     /// 「读-改-写-保存」流程，保证配置文件不被并发写坏。
     pub config_save_mutex: Arc<tokio::sync::Mutex<()>>,
+    /// R21: HTML 文件预览临时 http 服务器句柄（关闭预览时 abort，切换/关 tab 时清理）
+    pub(crate) preview_server: Arc<tokio::sync::Mutex<Option<PreviewServerHandle>>>,
+}
+
+/// R21: HTML 预览临时 http 服务器句柄
+///
+/// 仅绑定 127.0.0.1 随机端口，服务该 HTML 文件所在目录（使相对引用的 CSS/JS/图片
+/// 可再生），并在关闭预览时 abort 底层的 tokio 任务以释放端口。
+struct PreviewServerHandle {
+    /// 服务器运行任务（abort 即停止）
+    task: tauri::async_runtime::JoinHandle<()>,
 }
 
 /// 根据沙箱网络/严格模式配置与项目根目录构建沙箱配置
@@ -757,6 +768,7 @@ impl AppState {
             config_save_mutex: Arc::new(tokio::sync::Mutex::new(())),
             app_handle: Arc::new(std::sync::RwLock::new(None)),
             codegraph_index_handle: Arc::new(std::sync::Mutex::new(None)),
+            preview_server: Arc::new(tokio::sync::Mutex::new(None)),
         };
 
         // 启动时重建路由器，注册所有已配置的提供商（支持全量提供商类型）
@@ -3671,6 +3683,86 @@ async fn read_file(
     path: String,
 ) -> Result<String, String> {
     read_file_content(state, path).await
+}
+
+/// R21: 启动 HTML 文件预览临时 http 服务器，返回服务根地址
+///
+/// 绑定 127.0.0.1 随机端口，服务该 HTML 文件所在目录，使 iframe 内相对引用的
+/// CSS/JS/图片 可正常加载（直接渲染 file:// 或 srcDoc 时这些 JS 无法工作）。
+/// 前端用返回地址拼接 `/{encodeURIComponent(文件名)}` 作为 iframe 的 src。
+#[tauri::command]
+async fn start_preview_server(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<String, String> {
+    // 先停止旧预览服务器，避免重复启动占用端口
+    stop_preview_server_inner(&state).await;
+
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+    let metadata = tokio::fs::metadata(&validated)
+        .await
+        .map_err(|e| format!("预览文件不存在或不可读: {}", e))?;
+    if !metadata.is_file() {
+        return Err(format!("仅支持预览文件，给定路径不是文件: {}", validated.display()));
+    }
+    let fext = validated
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if fext != "html" && fext != "htm" {
+        return Err(format!("仅支持预览 .html/.htm 文件，实际为 .{}", fext));
+    }
+
+    let file_name = validated
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "无法解析预览文件名".to_string())?;
+    let server_root = validated
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("绑定预览服务器端口失败: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("获取预览端口失败: {}", e))?
+        .port();
+
+    // 仅服务该 html 所在目录；fallback 到该目录，相对资源可正确加载
+    let serve_dir = tower_http::services::ServeDir::new(&server_root)
+        .append_index_html_on_directories(true);
+    let app = axum::Router::new().fallback_service(serve_dir);
+    let task = tauri::async_runtime::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!("HTML 预览服务器退出异常: {}", e);
+        }
+    });
+
+    let mut guard = state.preview_server.lock().await;
+    if let Some(prev) = guard.take() {
+        prev.task.abort();
+    }
+    *guard = Some(PreviewServerHandle { task });
+
+    tracing::info!("已启动 HTML 预览服务器: http://127.0.0.1:{}/{} (root={})", port, file_name, server_root.display());
+    Ok(format!("http://127.0.0.1:{}", port))
+}
+
+/// R21: 停止 HTML 文件预览临时 http 服务器（关闭预览/切换标签时调用）
+#[tauri::command]
+async fn stop_preview_server(state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
+    stop_preview_server_inner(&state).await;
+    Ok(())
+}
+
+async fn stop_preview_server_inner(state: &AppState) {
+    if let Some(handle) = state.preview_server.lock().await.take() {
+        handle.task.abort();
+    }
 }
 
 /// 写入文件
@@ -9150,6 +9242,8 @@ pub fn run() {
             list_files,
             read_file_content,
             read_file,
+            start_preview_server,
+            stop_preview_server,
             write_file_content,
             write_file,
             create_dir,
