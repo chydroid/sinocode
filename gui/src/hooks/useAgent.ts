@@ -418,25 +418,21 @@ export function useAgent() {
   }, []);
 
   const stopInference = useCallback(async () => {
+    // 乐观重置：立即停止 spinner，不等后端返回。
+    // 此前先 await invoke("stop_inference") 再重置状态——若后端命令因 tokio worker
+    // 被阻塞或 IPC 异常而挂起，isRunning 永远保持 true，spinner 永久旋转、停止按钮看似无效。
+    // 现在点击停止立即退出「思考中」，后端 stop_inference 仍在后台执行（cancel + abort）。
+    isRunningRef.current = false;
+    setIsRunning(false);
+    setInterruptReason("用户手工中断");
+    if (noEventTimerRef.current) {
+      clearTimeout(noEventTimerRef.current);
+      noEventTimerRef.current = null;
+    }
     try {
       await invoke("stop_inference");
-      isRunningRef.current = false;
-      setIsRunning(false);
-      setInterruptReason("用户手工中断");
-      if (noEventTimerRef.current) {
-        clearTimeout(noEventTimerRef.current);
-        noEventTimerRef.current = null;
-      }
     } catch (e) {
       console.error("停止推理失败:", e);
-      // 即使 invoke 失败也必须重置 isRunning，否则 spinner 永久旋转
-      isRunningRef.current = false;
-      setIsRunning(false);
-      setInterruptReason("用户手工中断");
-      if (noEventTimerRef.current) {
-        clearTimeout(noEventTimerRef.current);
-        noEventTimerRef.current = null;
-      }
     }
   }, []);
 

@@ -6841,13 +6841,39 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 编码任务使用低 temperature，确保确定性输出
             request = request.with_temperature(0.2);
 
-            // 尝试路由流式推理
-            let response_result = match self.try_route_stream_inference(&user_input_owned, request.clone()).await {
-                Ok(result) => Ok(result),
-                Err(_) => {
-                    // 路由流式推理失败，回退到路由非流式推理
-                    debug!("路由流式推理不可用，回退到路由非流式推理");
-                    self.try_route_non_stream_inference(&user_input_owned, request).await
+            // 尝试路由流式推理（带取消 + 超时包装）
+            //
+            // 与 step_infer_with_provider 相同的 M6 加固：推理入口支持取消。
+            // 此前直接 await try_route_stream_inference，其连接阶段（provider.chat_stream /
+            // router.route_and_chat_stream）不感知取消信号——模型 API 连接挂起时
+            // token.cancel() 无效，只能等 provider 内部超时（连接 300s + body idle 180s），
+            // 单次推理最长挂 ~480s，期间前端收不到任何事件，表现为「一直思考中、
+            // 输出也没有、停止按钮无效」，最终由外层 1800s 超时兜底。
+            // 改造为 select! { biased; 取消优先; timeout(inference_timeout, ...) }：
+            // - 取消信号到达时立即返回 Err（drop 底层 future 会中断连接中的请求）
+            // - 超时（inference_timeout_secs，默认 120s）后回退到路由非流式推理
+            let cancel_token = self.cancellation_token.clone();
+            let inference_timeout = std::time::Duration::from_secs(
+                self.config.inference_timeout_secs,
+            );
+            let response_result = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    info!("推理被用户取消（step_infer router 分支）");
+                    return Err(CoreError::Internal("推理已被用户取消".to_string()));
+                }
+                r = tokio::time::timeout(
+                    inference_timeout,
+                    self.try_route_stream_inference(&user_input_owned, request.clone()),
+                ) => {
+                    match r {
+                        Ok(result) => result,
+                        Err(_) => {
+                            // 路由流式推理超时，回退到路由非流式推理
+                            warn!("路由流式推理超时（{}秒），回退到路由非流式推理", self.config.inference_timeout_secs);
+                            self.try_route_non_stream_inference(&user_input_owned, request).await
+                        }
+                    }
                 }
             };
 

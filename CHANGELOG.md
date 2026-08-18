@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.98] - 2026-08-18
+
+### 修复
+- **根治「窗口卡死 + 停止按钮无效 + 一直思考中」**：模型 API 连接挂起时，Agent 推理卡在连接阶段（`step_infer` 的 router 分支直接 `await try_route_stream_inference`，其连接阶段不感知取消信号），前端收不到任何事件，表现为一直思考中、输出也没有、停止按钮无效，最终由 1800s 外层超时兜底。本次修复：
+  - **后端：router 分支加取消 + 超时包装**：`step_infer` 的 router 分支改为 `tokio::select! { biased; 取消优先; timeout(inference_timeout_secs=120s, try_route_stream_inference) }`。取消信号到达时立即返回（drop 底层 future 会中断连接中的请求）；流式推理超时后回退到路由非流式推理，不再无限挂起
+  - **前端：停止按钮乐观重置**：`stopInference` 点击后立即重置 `isRunning` 并清空 spinner，再异步调用后端 `stop_inference`。即使后端命令因 tokio worker 被阻塞或 IPC 异常而挂起，UI 也能立即退出「思考中」，保证停止按钮始终可用
+  - **前端：修复 ReactMarkdown key 反模式**：`<ReactMarkdown key={processed}>` 将 key 绑定到完整 markdown 字符串，内容变化时整树卸载重挂载 + Prism 全量高亮，长会话/大代码块时阻塞主线程导致窗口假死。改为稳定 key，React 复用 DOM 树，仅更新变化部分
+
+### 测试
+- `cncoder-core` 编译通过；前端 `tsc --noEmit` 通过；`chatTransformers` 等 152 个前端单测通过（2 个既有失败 `formatCost`/`StatusBar` 与本次改动无关）
+
 ## [1.0.97] - 2026-08-18
 
 ### 修复

@@ -330,7 +330,7 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
       .md-table tbody tr:nth-child(even) { background: var(--surface-hover); }
       .md-table tbody tr:nth-child(odd) { background: transparent; }
     `}</style>
-    <ReactMarkdown key={processed}
+    <ReactMarkdown
       remarkPlugins={[remarkGfm]}
       components={{
         code({ className, children, ...props }) {
