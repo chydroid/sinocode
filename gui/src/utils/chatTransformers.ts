@@ -173,12 +173,30 @@ export function rebuildDisplayItemsFromEvents(
           items.push({ type: "system", content: statsContent });
         }
         break;
+      case "inference_complete": {
+        // 会话历史持久化已剔除 Token 事件（防膨胀），助手正文改由 InferenceComplete.content
+        // 完整承载。这里仅当当前段落未积累正文（无 Token）时用它补全；若 Token 已存在
+        // （旧版文件或流式追加），仍以 Token 为准，避免重复。reasoning 保留已有的思考部分。
+        const content = event.content || "";
+        const pendingReasoning: string[] = currentBuilder?.reasoningParts ?? [];
+        const hasPendingContent = currentBuilder
+          ? currentBuilder.contentParts.join("").trim().length > 0
+          : false;
+        if (content.trim().length >= 2 && !hasPendingContent) {
+          currentBuilder = {
+            contentParts: [content],
+            reasoningParts: pendingReasoning,
+            likelySummary: sawToolCall ? true : undefined,
+          };
+        }
+        flushAssistant();
+        break;
+      }
       // 以下事件类型不产生显示项（避免与 token/thinking 流式内容重复）
       case "system":
       case "command_output":
       case "compaction":
       case "state_changed":
-      case "inference_complete":
       case "plan_generated":
       case "plan_approved":
       case "plan_rejected":

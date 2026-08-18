@@ -858,6 +858,32 @@ pub enum AgentStreamEvent {
     },
 }
 
+impl AgentStreamEvent {
+    /// 该事件是否值得持久化到会话文件，用于重开应用后重建「结构完整、可读」的对话。
+    ///
+    /// 返回 `false` 的事件都是「发生极其频繁」或「对 UI 重建无独立价值」的高频账本事件：
+    /// - `StateChanged`：一个长会话可累积数十万到数百万条，且状态变更对 UI 恢复无关；
+    /// - `Token`：流式文本增量，最终文本已由对应的 `InferenceComplete.content` 完整承载；
+    /// - `CommandOutput`：命令逐行输出，可能非常巨大，且前端不产生任何显示项；
+    /// - `RuleTriggered`：流式规则触发日志，只影响推理流程，不参与 UI 重建；
+    /// - `StreamKeepalive`：心跳事件，仅用于保持连接活跃。
+    ///
+    /// 若将以上事件全部落盘，单个会话 JSON 会膨胀到数百 MB，导致启动 `get_session` 全量
+    /// 反序列化耗时数分钟、UI 假死。剔除它们后，其余事件（用户消息、InferenceComplete 完整
+    /// 正文、Thinking 推理、工具调用、任务总结、计划/审查/简化、会话统计、任务步骤等）原样
+    /// 保留，体积保持在合理范围，且对话仍结构完整、可读。
+    pub fn should_persist(&self) -> bool {
+        !matches!(
+            self,
+            AgentStreamEvent::StateChanged { .. }
+                | AgentStreamEvent::Token(_)
+                | AgentStreamEvent::CommandOutput { .. }
+                | AgentStreamEvent::RuleTriggered { .. }
+                | AgentStreamEvent::StreamKeepalive { .. }
+        )
+    }
+}
+
 /// 会话统计快照
 ///
 /// 通过 `AgentLoop::session_stats()` 获取，或在 `AgentStreamEvent::SessionStats` 中接收。

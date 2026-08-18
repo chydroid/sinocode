@@ -1183,14 +1183,20 @@ impl AppState {
 /// 后写入持久化存储。这样在 Agent 长时间运行期间发生断电或进程被杀时，
 /// 已产生的消息与工具调用事件不会丢失，重启后可恢复。
 ///
-/// 事件持久化策略：`StateChanged`（状态变更）事件发生极其频繁（一个长会话可累积数
-/// 十万到数百万条），且对会话 UI 重建无展示价值（与会话恢复恢复无关），若全部落盘会
-/// 使单个会话 JSON 膨胀到数百 MB，导致启动时 `get_session` 全量反序列化耗时数分钟、
-/// UI 假死。因此持久化时统一剔除 `StateChanged`。
+/// 事件持久化策略：剔除仅用于流式/账本、对「重开应用后重建对话」无独立价值的
+/// 高频事件（`StateChanged` 状态变更、`Token` 流式增量、`CommandOutput` 命令输出、
+/// `RuleTriggered` 规则日志、`StreamKeepalive` 心跳），其余事件（用户消息、
+/// InferenceComplete 完整正文、Thinking 推理、工具调用、任务总结、计划/审查/简化、
+/// 会话统计、任务步骤等）原样保留，保证重开应用后对话仍结构完整、可读。
+///
+/// Token 的最终文本已由 `InferenceComplete.content` 完整承载，剔除 Token 不影响正文；
+/// 状态变更、命令输出、规则日志、心跳对 UI 重建均无关。若全部落盘会使单个会话 JSON 膨胀
+/// 到数百 MB，导致启动 `get_session` 全量反序列化耗时数分钟、UI 假死。
+/// 过滤规则与 core 的 `AgentStreamEvent::should_persist()` 一致，二者共用保证一致。
 fn clean_persist_events(events: Vec<AgentStreamEvent>) -> Vec<AgentStreamEvent> {
     events
         .into_iter()
-        .filter(|ev| !matches!(ev, AgentStreamEvent::StateChanged { .. }))
+        .filter(|ev| ev.should_persist())
         .collect()
 }
 
@@ -5562,17 +5568,12 @@ async fn get_session(
     // 转换为前端友好的 camelCase 格式（含 timestamp/model/tokensUsed 补齐）
     let messages = map_session_messages(&data);
 
-    // 转换事件为前端格式。token 级事件会被无限持久化，长会话可达数十万条，
-    // 一次性序列化 + 跨 IPC 传输会在前端主线程引发秒级/分钟级假死（关闭、拖动失效）。
-    // 超过上限时不再回放明细事件，前端回退用紧凑的 messages 重建（对话仍完整显示）。
-    const SESSION_EVENTS_CAP: usize = 4000;
-    let events = data.events.as_ref().and_then(|evs| {
-        if evs.len() > SESSION_EVENTS_CAP {
-            return None;
-        }
-        Some(
-            evs.iter()
-                .map(|event| {
+    // 转换事件为前端格式。token/state 级高频事件在持久化时已被剔除
+    // （见 clean_persist_events），会话文件保持在合理体积，因此这里始终回放全量事件，
+    // 前端用它们重建出结构完整、可读的对话（推理、工具调用卡片、任务总结分隔线等）。
+    let events = data.events.as_ref().map(|evs| {
+        evs.iter()
+            .map(|event| {
                 use cncoder_core::agent::AgentStreamEvent;
                 match event {
                     AgentStreamEvent::User { content } => {
@@ -5688,8 +5689,7 @@ async fn get_session(
                     }
                 }
             })
-            .collect::<Vec<_>>(),
-        )
+            .collect::<Vec<_>>()
     });
 
     Ok(serde_json::json!({

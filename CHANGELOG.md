@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.97] - 2026-08-18
+
+### 修复
+- **重新平衡「启动假死」修复，恢复会话内容可读性**：v1.0.96 为根治启动卡顿，对 `get_session` 的事件回放设置了 4000 条上限——超限后前端回退用紧凑的 `messages` 重建对话，虽然加载变快，但丢失了工具调用卡片、思考过程、任务总结分隔线等结构化信息，长会话变成无法阅读的纯文本堆叠。本次改为「从源头控制文件体积，而非事后截断」：
+  - **统一事件持久化过滤**：在 core 新增 `AgentStreamEvent::should_persist()`，持久化时剔除仅用于流式/账本的 5 类高频事件（`StateChanged` 状态变更、`Token` 流式增量、`CommandOutput` 命令输出、`RuleTriggered` 规则日志、`StreamKeepalive` 心跳），其余结构化事件（用户消息、`InferenceComplete` 完整正文、`Thinking` 推理、工具调用、任务总结、计划/审查/简化、会话统计、任务步骤等）原样保留。`Token` 的最终文本已由对应的 `InferenceComplete.content` 完整承载，剔除 Token 对正文无损
+  - **移除 `get_session` 4000 条上限**：由于落盘前已剔除了海量账本事件，会话文件体积始终受控，`get_session` 现在始终回放全量（精简后的）事件，前端据此重建出结构完整、可读的对话（推理块、工具调用卡片、任务总结分隔线俱全）
+  - **存量超大文件按同规则压缩**：`SessionStore::compact_oversized` 从「仅剔 StateChanged」升级为按 `should_persist()` 剔除全部 5 类账本事件，把历史遗留、仅剔过 StateChanged 仍残留海量 Token/CommandOutput 的文件也压缩回合理体积
+  - **前端按 `InferenceComplete` 重建助手正文**：`rebuildDisplayItemsFromEvents` 新增 `inference_complete` 分支，当段落无 Token 事件时用其 `content` 补全助手正文、保留已有思考（reasoning）；若旧文件仍有 Token（未压缩），仍以 Token 为准、不重复拼接
+
+### 测试
+- `cncoder-core`、`cncoder-gui` 编译通过；`chatTransformers` 33 个单测全部通过；前端 `tsc --noEmit` 通过
+
 ## [1.0.96] - 2026-08-18
 
 ### 修复

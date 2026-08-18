@@ -355,12 +355,14 @@ impl SessionStore {
         Ok(())
     }
 
-    /// 压缩超大历史会话文件：剔除无展示价值的 `StateChanged` 事件并重写。
+    /// 压缩超大历史会话文件：剔除对 UI 重建无价值的账本事件并重写。
     ///
-    /// 历史版本会无上限持久化 `StateChanged` 事件（一个长会话可累积数十万到数百万条），
-    /// 导致单个会话 JSON 膨胀到数百 MB，使启动 `get_session`/`get_dashboard_stats`
-    /// 全量反序列化耗时数分钟、UI 假死。该方法对超过 `threshold`（字节）的文件加载并
-    /// 剔除 `StateChanged` 后重写，将存量超大文件压缩回合理体积。返回已压缩的会话 id 列表。
+    /// 历史版本会无上限持久化 `StateChanged`/`Token` 等高频事件（一个长会话可累积数十万到
+    /// 数百万条），导致单个会话 JSON 膨胀到数百 MB，使启动 `get_session`/`get_dashboard_stats`
+    /// 全量反序列化耗时数分钟、UI 假死。该方法对超过 `threshold`（字节）的文件加载后按
+    /// `AgentStreamEvent::should_persist()` 剔除 StateChanged/Token/CommandOutput/RuleTriggered/
+    /// StreamKeepalive 后重写（正文由 InferenceComplete 完整承载，可读性不受影响），
+    /// 将存量超大文件压缩回合理体积。返回已压缩的会话 id 列表。
     pub async fn compact_oversized(&self, threshold: u64) -> CoreResult<Vec<String>> {
         let mut ids = Vec::new();
         let mut entries = match tokio::fs::read_dir(&self.storage_dir).await {
@@ -405,11 +407,11 @@ impl SessionStore {
                 .take()
                 .map(|evs| {
                     evs.into_iter()
-                        .filter(|ev| !matches!(ev, AgentStreamEvent::StateChanged { .. }))
+                        .filter(|ev| ev.should_persist())
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            // 仅当确实剔除了事件（存在 StateChanged）时才重写，避免无谓写入
+            // 仅当确实剔除了事件（存在应剔除的账本事件）时才重写，避免无谓写入
             if cleaned.len() < orig_len {
                 let cleaned_len = cleaned.len();
                 data.events = if cleaned.is_empty() { None } else { Some(cleaned) };
