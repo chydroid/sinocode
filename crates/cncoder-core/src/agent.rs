@@ -4226,7 +4226,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 std::collections::HashMap::new();
 
             futures::pin_mut!(stream);
-            while let Some(chunk_result) = stream.next().await {
+            // M6 加固：infer_stream（run_single/子代理路径）流消费支持取消。
+            // 此前 `while let Some(chunk_result) = stream.next().await` 阻塞在 stream 上，
+            // 取消信号需等下一个 chunk 到达或外层 120s 超时才能生效。改为 select! 后，
+            // 取消信号到达时立即退出（保留已收集的部分内容），子代理/批量任务挂起时
+            // 也能快速响应停止。
+            loop {
+                let chunk_result = tokio::select! {
+                    biased;
+                    _ = self.cancellation_token.cancelled() => {
+                        info!("推理流被用户取消（infer_stream，已收集 content 长度={}）", chunk_content.len());
+                        break;
+                    }
+                    chunk = stream.next() => match chunk {
+                        Some(c) => c,
+                        None => break,
+                    }
+                };
                 match chunk_result {
                     Ok(chunk) => {
                         for choice in chunk.choices {
