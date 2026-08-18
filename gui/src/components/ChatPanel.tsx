@@ -539,10 +539,32 @@ interface MessageItemProps {
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
 const COLLAPSE_LINE_THRESHOLD = 30;
 
-/// 判断是否为「任务完成总结」：内容以 `## 任务完成` 或 `## 任务总结` 开头
+/// 判断是否为「任务完成总结」：内容以 LLM 输出的确定性总结标志 `<summary-start>` 开头
 function isTaskSummaryContent(content: string): boolean {
   const trimmed = content.trimStart();
-  return trimmed.startsWith("## 任务完成") || trimmed.startsWith("## 任务总结");
+  return trimmed.startsWith("<summary-start>");
+}
+
+/// 移除 LLM 输出包裹总结内容的确定性标志标签，仅保留内部 Markdown
+function stripSummaryMarkers(content: string): string {
+  return content
+    .replace(/^\s*<summary-start>\s*/g, "")
+    .replace(/\s*<\/summary-end>\s*$/g, "");
+}
+
+/// 总结内容前的美化分隔线：左侧 16x16 logo + 渐变细线
+function SummaryDivider() {
+  return (
+    <div className="flex items-center gap-2 my-3 select-none">
+      <img
+        src="/logo.png"
+        alt=""
+        className="w-4 h-4 object-contain shrink-0 opacity-80"
+        draggable={false}
+      />
+      <div className="h-px flex-1 bg-gradient-to-r from-border to-transparent" />
+    </div>
+  );
 }
 
 const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
@@ -577,6 +599,11 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
             {content}
             <span className="streaming-cursor" />
           </p>
+        ) : isSummary ? (
+          <>
+            <SummaryDivider />
+            <MarkdownContent content={stripSummaryMarkers(content)} />
+          </>
         ) : (
           <MarkdownContent content={content} />
         )}

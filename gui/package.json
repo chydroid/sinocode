@@ -1,6 +1,6 @@
 {
   "name": "cncoder-gui",
-  "version": "1.0.90",
+  "version": "1.0.91",
   "type": "module",
   "scripts": {
     "dev": "vite",
