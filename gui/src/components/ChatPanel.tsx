@@ -553,6 +553,15 @@ function stripSummaryMarkers(content: string): string {
     .replace(/\s*<\/summary-end>\s*$/g, "");
 }
 
+/// 移除任务步骤声明标记（[task-step]/[/task-step]/[task-current N]）。
+/// 这些标记由后端解析驱动「任务进度」进度条，不应原样显示在聊天正文里。
+function stripTaskStepMarkers(content: string): string {
+  return content
+    .replace(/\[task-step\]/g, "")
+    .replace(/\[\/task-step\]/g, "")
+    .replace(/\[task-current \d+\]/g, "");
+}
+
 /// 总结内容前的美化分隔线：左侧 16x16 logo + 渐变细线
 function SummaryDivider() {
   return (
@@ -601,16 +610,16 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
       <>
         {isStreaming ? (
           <p className="whitespace-pre-wrap">
-            {content}
+            {stripTaskStepMarkers(content)}
             <span className="streaming-cursor" />
           </p>
         ) : isSummary ? (
           <>
             <SummaryDivider />
-            <MarkdownContent content={stripSummaryMarkers(content)} />
+            <MarkdownContent content={stripSummaryMarkers(stripTaskStepMarkers(content))} />
           </>
         ) : (
-          <MarkdownContent content={content} />
+          <MarkdownContent content={stripTaskStepMarkers(content)} />
         )}
         {isLong && !collapsed && (
           <button
@@ -1254,66 +1263,14 @@ const MessageItem = memo(
     prevProps.acceptRejectState === nextProps.acceptRejectState
 );
 
-/// 从 agent 流式事件中提取可展示的执行步骤
-function buildTaskSteps(events: AgentStreamEvent[]) {
-  const steps: { id: string; label: string; done: boolean }[] = [];
-  for (const ev of events) {
-    switch (ev.type) {
-      case "iteration_progress":
-        steps.push({
-          id: `iter-${steps.length}-${ev.current ?? 0}-${ev.max ?? 0}`,
-          label: `迭代 ${ev.current ?? 0}/${ev.max ?? 0}`,
-          done: true,
-        });
-        break;
-      case "plan_approved":
-        steps.push({
-          id: `plan-${steps.length}`,
-          label: `批准执行计划（${(ev as AgentStreamEvent & { steps?: number }).steps ?? "—"} 步）`,
-          done: true,
-        });
-        break;
-      case "tool_call_started":
-        steps.push({
-          id: `tool-${steps.length}-${ev.tool_name ?? ""}`,
-          label: `执行 ${ev.tool_name ?? "工具"}…`,
-          done: false,
-        });
-        break;
-      case "tool_call_finished":
-        // 找到最后一个未完成的同名工具步骤并标记完成，否则追加一条完成记录
-        let found = -1;
-        for (let i = steps.length - 1; i >= 0; i--) {
-          if (!steps[i].done && steps[i].label.startsWith(`执行 ${ev.tool_name ?? ""}`)) {
-            found = i;
-            break;
-          }
-        }
-        if (found >= 0) {
-          steps[found].done = !!ev.success;
-        } else {
-          steps.push({
-            id: `done-${steps.length}-${ev.tool_name ?? ""}`,
-            label: `${ev.tool_name ?? "工具"} · ${ev.success ? "完成" : "失败"}`,
-            done: !!ev.success,
-          });
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  return steps;
-}
-
-/// 吸附在聊天窗口顶部的「任务进度」折叠条：一行显示进度，点击展开步骤列表
+/// 吸附在聊天窗口顶部的「任务进度」折叠条：一行显示总进度，点击展开勾选式步骤清单
 const TaskProgressBar = memo(function TaskProgressBar({ agent }: { agent: AgentApi }) {
-  const { currentIteration, maxIterations, events } = agent;
+  const { taskSteps } = agent;
   const [expanded, setExpanded] = useState(false);
   const barRef = useRef<HTMLDivElement>(null);
 
-  // 只扫描最近一段事件计算步骤，避免长会话逐 token 全量重算
-  const steps = useMemo(() => buildTaskSteps(events.slice(-3000)), [events]);
+  const steps = taskSteps?.steps ?? [];
+  const done = Math.max(0, Math.min(taskSteps?.current ?? 0, steps.length));
 
   // 点击展开区域以外的区域时折叠
   useEffect(() => {
@@ -1327,10 +1284,8 @@ const TaskProgressBar = memo(function TaskProgressBar({ agent }: { agent: AgentA
     return () => document.removeEventListener("mousedown", onDown);
   }, [expanded]);
 
-  // 无任何进度/步骤时不显示
-  if ((!currentIteration || currentIteration <= 0) && steps.length === 0) return null;
-
-  const doneSteps = steps.filter((s) => s.done).length;
+  // 尚无任务步骤计划时不显示
+  if (steps.length === 0) return null;
 
   return (
     <div
@@ -1351,35 +1306,38 @@ const TaskProgressBar = memo(function TaskProgressBar({ agent }: { agent: AgentA
           )}
         </span>
         <span className="font-medium">任务进度</span>
-        <span className="text-text-tertiary tabular-nums">
-          （{Math.min(currentIteration || 0, maxIterations || 0)}/{maxIterations || "—"}）
-        </span>
-        <span className="ml-auto inline-flex items-center gap-1 text-text-tertiary">
-          <FiLayers className="w-3 h-3" />
-          {doneSteps}/{steps.length} 步
+        <span className="ml-auto inline-flex items-center gap-1 text-text-tertiary tabular-nums">
+          {done}/{steps.length} 步已完成
         </span>
       </button>
       {expanded && (
         <div className="max-h-[450px] overflow-y-auto border-t border-border/60 py-1 px-2">
-          {steps.length === 0 ? (
-            <div className="px-2 py-2 text-xs text-text-tertiary">暂无执行步骤</div>
-          ) : (
-            steps.map((s) => (
+          {steps.map((label, i) => {
+            const isDone = i < done;
+            return (
               <div
-                key={s.id}
-                className="flex items-center gap-2 px-2 py-1 text-xs text-text-secondary leading-6"
+                key={`${i}-${label}`}
+                className="flex items-start gap-2 px-2 py-1 text-xs leading-6"
               >
                 <span
-                  className={`inline-flex items-center gap-1 w-3 h-3 shrink-0 rounded-full ${
-                    s.done ? "bg-accent/80" : "bg-border animate-pulse"
+                  className={`inline-flex items-center justify-center w-3.5 h-3.5 shrink-0 mt-1 rounded border ${
+                    isDone
+                      ? "bg-accent border-accent text-white"
+                      : "border-text-tertiary/60 text-transparent"
                   }`}
                 >
-                  {s.done && <FiCheck className="w-3 h-3 text-white" />}
+                  <FiCheck className="w-3 h-3" strokeWidth={3} />
                 </span>
-                <span className="truncate">{s.label}</span>
+                <span
+                  className={`truncate ${
+                    isDone ? "text-text-tertiary line-through" : "text-text"
+                  }`}
+                >
+                  {label}
+                </span>
               </div>
-            ))
-          )}
+            );
+          })}
         </div>
       )}
     </div>

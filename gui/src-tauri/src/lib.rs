@@ -1954,6 +1954,14 @@ async fn send_message(
                                                 "max": max,
                                             }),
                                         },
+                                        AgentStreamEvent::TaskSteps { steps, current } => AgentEventData {
+                                            session_id: session_id.clone(),
+                                            event_type: "task_steps".to_string(),
+                                            data: serde_json::json!({
+                                                "steps": steps,
+                                                "current": current,
+                                            }),
+                                        },
                                         AgentStreamEvent::Done { output } => AgentEventData {
                                             session_id: session_id.clone(),
                                             event_type: "done".to_string(),
@@ -5588,6 +5596,9 @@ async fn get_session(
                     }
                     AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
                         serde_json::json!({ "type": "inference_start", "model_name": model_name, "iteration": iteration })
+                    }
+                    AgentStreamEvent::TaskSteps { steps, current } => {
+                        serde_json::json!({ "type": "task_steps", "steps": steps, "current": current })
                     }
                     AgentStreamEvent::StreamKeepalive { .. } => {
                         // 心跳事件不持久化到会话历史

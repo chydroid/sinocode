@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.95] - 2026-08-18
+
+### 新增
+- **勾选式「任务进度」步骤清单**：聊天窗口顶部的任务进度条不再堆叠显示「执行 edit_file…」等工具调用流水，改为按步骤展示。系统提示词要求 LLM 把复杂任务拆分为若干步骤，并用 `[task-step]步骤描述[/task-step]`（声明步骤表）与 `[task-current N]`（声明已完成的步数）标记驱动进度。任务进度条仅显示「任务进度 + N/M 步已完成」，点击展开为一份每行一个步骤的清单：已完成步骤前打勾、文字灰显带删除线；未完成步骤文字为高亮色（深色主题白、浅色主题黑）。迭代轮次（Iter:17/150）仍保留在窗口最底部行。
+
+### 实现
+- **后端全链路打通**：`agent.rs` 新增 `AgentStreamEvent::TaskSteps` 事件与 `sync_task_steps` 解析逻辑；`lib.rs` 补齐 TaskSteps 事件的实时推送序列化与会话历史持久化序列化两个 match arm；8 处 `AgentLoopState` 初始化补上 `task_steps`/`task_current` 字段；任务结束时自动把当前步数推进到步骤总数（全部勾选）
+- **前端状态消费**：`types/index.ts` 的 `AgentStreamEvent` 增加 `steps` 字段，`useAgent` 监听 `task_steps` 事件更新 `taskSteps` 状态；`ChatPanel` 重写 `TaskProgressBar` 为勾选式清单，并新增 `stripTaskStepMarkers` 把 `[task-step]`/`[task-current]` 标记从正文剥离，不干扰对话显示；会话重载忽略 `task_steps` 事件不产生显示项
+
+### 测试
+- `cncoder-core` 与 `cncoder-gui` 编译通过；`chatTransformers` 33 个单测全部通过；前端 `tsc --noEmit` 通过
+
 ## [1.0.94] - 2026-08-18
 
 ### 修复

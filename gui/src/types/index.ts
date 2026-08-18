@@ -215,6 +215,8 @@ export interface AgentStreamEvent {
   messages_after?: number;
   current?: number;
   max?: number;
+  // TaskSteps 事件：勾选式任务步骤清单
+  steps?: string[];
   input_tokens?: number;
   output_tokens?: number;
   cost_usd?: number;

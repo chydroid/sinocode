@@ -723,6 +723,15 @@ pub enum AgentStreamEvent {
         max: usize,
     },
 
+    /// 任务步骤计划（任务进度栏的勾选式步骤列表）。
+    /// 模型在任务开始/推进时声明计划步骤，前端据此渲染「已完成打勾灰色、未完成亮色」的清单。
+    TaskSteps {
+        /// 有序步骤描述列表
+        steps: Vec<String>,
+        /// 已完成步骤数（0..=steps.len()）
+        current: usize,
+    },
+
     /// Agent 执行完成
     Done {
         /// 最终输出
@@ -1581,6 +1590,12 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub circuit_breaker: CircuitBreaker,
 
+    /// 任务步骤计划（任务进度栏的勾选式清单）：有序步骤描述 + 已确定完成的步骤数
+    #[serde(default)]
+    pub task_steps: Vec<String>,
+    #[serde(default)]
+    pub task_current: usize,
+
     /// Hook 管理器（可选，用于在 Agent 执行过程中触发 Hooks）
     #[serde(skip)]
     pub hook_manager: Option<Arc<tokio::sync::RwLock<HookManager>>>,
@@ -1773,6 +1788,8 @@ impl Default for AgentLoopState {
             invalid_output_continuation_count: 0,
             circuit_breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
             hook_manager: None,
+            task_steps: Vec::new(),
+            task_current: 0,
             total_input_tokens: 0,
             total_output_tokens: 0,
             total_cost_usd: 0.0,
@@ -2169,6 +2186,8 @@ impl AgentLoop {
                     config.circuit_breaker_config.clone().unwrap_or_default()
                 ),
                 hook_manager: None,
+                task_steps: Vec::new(),
+                task_current: 0,
                 total_input_tokens: 0,
                 total_output_tokens: 0,
                 total_cost_usd: 0.0,
@@ -2299,6 +2318,8 @@ impl AgentLoop {
             // M5: 导出当前 circuit_breaker 实例（参与序列化，重启后恢复熔断状态）
             circuit_breaker: self.state.circuit_breaker.clone(),
             hook_manager: None,
+            task_steps: self.state.task_steps.clone(),
+            task_current: self.state.task_current,
             total_input_tokens: self.state.total_input_tokens,
             total_output_tokens: self.state.total_output_tokens,
             total_cost_usd: self.state.total_cost_usd,
@@ -2360,6 +2381,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // M5: 从持久化恢复 circuit_breaker（保持熔断状态）
             circuit_breaker: saved.circuit_breaker,
             hook_manager,
+            task_steps: saved.task_steps,
+            task_current: saved.task_current,
             total_input_tokens: saved.total_input_tokens,
             total_output_tokens: saved.total_output_tokens,
             total_cost_usd: saved.total_cost_usd,
@@ -3841,6 +3864,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 timestamp: chrono::Utc::now().to_rfc3339(),
             });
 
+            // 从模型本次输出中刷新任务步骤计划（首轮声明步骤、推进时更新当前步骤）
+            self.sync_task_steps(&content).await;
+
             // 如果没有工具调用，检查是否需要注入停止提醒
             if tool_calls.is_empty() {
                 // 如果有未完成任务且未注入过提醒，注入停止提醒继续执行
@@ -5262,6 +5288,64 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
     }
 
+    /// 从模型本次输出中解析并同步任务步骤计划（任务进度栏的勾选式清单）。
+    ///
+    /// 兼容两种声明方式：
+    /// - `[task-step]步骤描述[/task-step]`：声明/更新有序步骤列表（可多个，按出现顺序）
+    /// - `[task-current N]`：标记已完成步骤数（1..=len）
+    /// 任一发生变化时向前端发射 TaskSteps 事件。
+    async fn sync_task_steps(&mut self, content: &str) {
+        if content.trim().is_empty() {
+            return;
+        }
+        let marker_open = "[task-step]";
+        let marker_close = "[/task-step]";
+        let mut new_steps: Vec<String> = Vec::new();
+        let mut rest = content;
+        while let Some(s) = rest.find(marker_open) {
+            let after = &rest[s + marker_open.len()..];
+            if let Some(e) = after.find(marker_close) {
+                let label = after[..e].trim();
+                if !label.is_empty() {
+                    new_steps.push(label.to_string());
+                }
+                rest = &after[e + marker_close.len()..];
+            } else {
+                break;
+            }
+        }
+
+        let mut current = self.state.task_current;
+        let cur_open = "[task-current ";
+        if let Some(s) = content.find(cur_open) {
+            let after = &content[s + cur_open.len()..];
+            if let Some(e) = after.find(']') {
+                if let Ok(n) = after[..e].trim().parse::<usize>() {
+                    current = n;
+                }
+            }
+        }
+
+        let steps_changed = !new_steps.is_empty() && new_steps != self.state.task_steps;
+        if steps_changed {
+            self.state.task_steps = new_steps;
+        }
+        let current_changed = current != self.state.task_current;
+        if current_changed {
+            self.state.task_current = current;
+        }
+
+        if (steps_changed || current_changed) && !self.state.task_steps.is_empty() {
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::TaskSteps {
+                    steps: self.state.task_steps.clone(),
+                    current: self.state.task_current,
+                })
+                .await;
+        }
+    }
+
     /// 批准当前计划，切换到执行模式并逐步执行计划步骤
     pub async fn approve_plan(&mut self) -> CoreResult<()> {
         if self.planned_steps.is_empty() {
@@ -5870,6 +5954,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             iteration_count: self.state.iteration,
                         })
                         .await;
+
+                    // 任务正常结束：若已有任务步骤计划，将当前步推进到完成态，前端可据此勾选全部
+                    if !self.state.task_steps.is_empty() {
+                        self.state.task_current = self.state.task_steps.len();
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::TaskSteps {
+                                steps: self.state.task_steps.clone(),
+                                current: self.state.task_steps.len(),
+                            })
+                            .await;
+                    }
 
                     let _ = self
                         .event_tx
@@ -6759,7 +6855,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
                             circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                             hook_manager: self.state.hook_manager.clone(),
-total_input_tokens: self.state.total_input_tokens,
+task_steps: self.state.task_steps.clone(),
+            task_current: self.state.task_current,
+            total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
@@ -6949,7 +7047,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
                         circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                         hook_manager: self.state.hook_manager.clone(),
-total_input_tokens: self.state.total_input_tokens,
+task_steps: self.state.task_steps.clone(),
+            task_current: self.state.task_current,
+            total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
@@ -7009,7 +7109,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
                     circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                     hook_manager: self.state.hook_manager.clone(),
-total_input_tokens: self.state.total_input_tokens,
+task_steps: self.state.task_steps.clone(),
+            task_current: self.state.task_current,
+            total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
@@ -7060,7 +7162,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
                         circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
                         hook_manager: self.state.hook_manager.clone(),
-total_input_tokens: self.state.total_input_tokens,
+task_steps: self.state.task_steps.clone(),
+            task_current: self.state.task_current,
+            total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,
@@ -12689,7 +12793,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             invalid_output_continuation_count: 0,
             circuit_breaker,
             hook_manager: self.state.hook_manager.clone(),
-total_input_tokens: self.state.total_input_tokens,
+task_steps: self.state.task_steps.clone(),
+            task_current: self.state.task_current,
+            total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
 tool_call_count: self.state.tool_call_count,

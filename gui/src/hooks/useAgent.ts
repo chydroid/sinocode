@@ -36,6 +36,7 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "system"
     | "session_stats"
     | "stream_keepalive"
+    | "task_steps"
     | "error"
     | "warning"
     | "done";
@@ -54,6 +55,11 @@ export function useAgent() {
   const [contextUsage, setContextUsage] = useState(0);
   const [currentIteration, setCurrentIteration] = useState(0);
   const [maxIterations, setMaxIterations] = useState(50);
+  // 任务步骤计划（任务进度栏的勾选式清单），随 TaskSteps 事件更新
+  const [taskSteps, setTaskSteps] = useState<{ steps: string[]; current: number }>({
+    steps: [],
+    current: 0,
+  });
   const [modelName, setModelName] = useState<string>("");
   const [toolCallCount, setToolCallCount] = useState(0);
   // 本轮任务被中断的原因（如"用户手工中断"）；正常完成或新一轮开始时为 null
@@ -150,6 +156,7 @@ export function useAgent() {
           messages_after: agentEvent.data?.messages_after,
           current: agentEvent.data?.current,
           max: agentEvent.data?.max,
+          steps: agentEvent.data?.steps,
           input_tokens: agentEvent.data?.prompt_tokens ?? agentEvent.data?.input_tokens,
           output_tokens: agentEvent.data?.completion_tokens ?? agentEvent.data?.output_tokens,
           cost_usd: agentEvent.data?.cost_usd,
@@ -214,6 +221,14 @@ export function useAgent() {
             }
             if (typeof streamEvent.max === "number") {
               setMaxIterations(streamEvent.max!);
+            }
+            break;
+          case "task_steps":
+            if (Array.isArray(streamEvent.steps)) {
+              setTaskSteps({
+                steps: streamEvent.steps,
+                current: streamEvent.current ?? 0,
+              });
             }
             break;
           case "command_output":
@@ -440,6 +455,7 @@ export function useAgent() {
     contextUsage,
     currentIteration,
     maxIterations,
+    taskSteps,
     modelName,
     toolCallCount,
     sendMessage,
