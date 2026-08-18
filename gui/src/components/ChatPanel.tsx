@@ -539,16 +539,10 @@ interface MessageItemProps {
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
 const COLLAPSE_LINE_THRESHOLD = 30;
 
-/// 判断是否为「任务完成总结」：
-/// - 新格式：以 LLM 输出的确定性总结标志 `<summary-start>` 开头（可兼容任意总结开头文案）
-/// - 兜底：以 `## 任务完成` / `## 任务总结` 标题开头（兼容仍按旧格式输出的模型）
+/// 判断是否为「任务完成总结」：以 LLM 输出的确定性总结标志 `<summary-start>` 开头。
+/// 由后端兜底在 run 结束时为任务总结补上该标志，因此无论总结以何种文案开头都能被识别。
 function isTaskSummaryContent(content: string): boolean {
-  const trimmed = content.trimStart();
-  return (
-    trimmed.startsWith("<summary-start>") ||
-    trimmed.startsWith("## 任务完成") ||
-    trimmed.startsWith("## 任务总结")
-  );
+  return content.trimStart().startsWith("<summary-start>");
 }
 
 /// 移除 LLM 输出包裹总结内容的确定性标志标签，仅保留内部 Markdown

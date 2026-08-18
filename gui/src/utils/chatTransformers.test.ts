@@ -286,7 +286,7 @@ describe("appendEvents", () => {
       new Map(),
       [makeEvent({ type: "done" })]
     );
-    expect(result.items).toHaveLength(1);
+    expect(result.items).toHaveLength(2);
     expect(result.items[0]).toEqual(expect.objectContaining({ type: "assistant", content: "streaming content" }));
     expect((result.items[0] as any).reasoning).toBeUndefined();
     expect(result.streaming).toBeNull();
@@ -299,12 +299,36 @@ describe("appendEvents", () => {
       new Map(),
       [makeEvent({ type: "done" })]
     );
-    expect(result.items).toHaveLength(1);
+    expect(result.items).toHaveLength(2);
     expect(result.items[0]).toEqual(expect.objectContaining({
       type: "assistant",
       content: "final answer",
       reasoning: "thought process",
     }));
+  });
+
+  it("工具调用式任务完成后，为最后一个 assistant 消息注入 <summary-start> 标志", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "tool_call_started", tool_name: "read_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "read_file", success: true }),
+      makeEvent({ type: "token", content: "Bug已修复！问题已解决" }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0].content.trimStart().startsWith("<summary-start>")).toBe(true);
+  });
+
+  it("无工具调用的纯问答，done 不注入 <summary-start> 标志", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "token", content: "答案是 42" }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter((i) => i.type === "assistant");
+    expect(assistants).toHaveLength(1);
+    expect((assistants[0] as Extract<ChatDisplayItem, { type: "assistant" }>).content.trimStart().startsWith("<summary-start>")).toBe(false);
   });
 
   it("tool_call_finished 通过 toolIdx 精确匹配更新状态", () => {

@@ -282,6 +282,10 @@ export function appendEvents(
     currentBuilder = null;
   };
 
+  // 本轮是否执行过工具调用：用于在 run 结束时把最后一个助手消息判定为「任务完成总结」。
+  // 只有执行过工具调用的多步骤任务，其结尾消息才应视为任务总结；纯问答不予标记。
+  let sawToolCall = false;
+
   for (const event of newEvents) {
     switch (event.type) {
       case "user":
@@ -300,6 +304,7 @@ export function appendEvents(
         break;
       case "tool_call_started": {
         flushStreaming();
+        sawToolCall = true;
         const toolName = event.tool_name || "";
         const hasRunningSameTool = newItems.some(
           (it) => it.type === "tool_call" && it.tool_name === toolName && it.status === "running"
@@ -370,6 +375,24 @@ export function appendEvents(
         break;
       case "done":
         flushStreaming();
+        // ── 完善 <summary-start> 标志功能 ──
+        // 任务完成总结在 run 结束时才可确定（即最后一个助手消息）。本轮若执行过工具调用，
+        // 认定其为任务总结，并为该消息内容补上 <summary-start> 开头标志，使前端能仅凭此标志
+        // 可靠识别为总结（无论总结以「Bug已修复！」等何种文案开头），随后由分隔线 + 结构化
+        // Markdown 渲染。模型本身已输出 <summary-start> 时不再重复注入。
+        if (sawToolCall) {
+          const last = newItems[newItems.length - 1];
+          if (
+            last &&
+            last.type === "assistant" &&
+            !last.content.trimStart().startsWith("<summary-start>")
+          ) {
+            newItems[newItems.length - 1] = {
+              ...last,
+              content: `<summary-start>\n${last.content}`,
+            };
+          }
+        }
         // 任务完成时插入任务总结卡片（去重：检查是否已存在，避免 session_stats 等事件插入中间破坏去重）
         if (!newItems.some(item => item.type === "task_summary")) {
           newItems.push({ type: "task_summary" });
