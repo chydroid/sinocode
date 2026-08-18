@@ -437,21 +437,32 @@ export function appendEvents(
       case "done":
         flushStreaming();
         // ── 完善 <summary-start> 标志功能 ──
-        // 任务完成总结在 run 结束时才可确定（即最后一个助手消息）。本轮若执行过工具调用，
-        // 认定其为任务总结，并为该消息内容补上 <summary-start> 开头标志，使前端能仅凭此标志
-        // 可靠识别为总结（无论总结以「Bug已修复！」等何种文案开头），随后由分隔线 + 结构化
-        // Markdown 渲染。模型本身已输出 <summary-start> 时不再重复注入。
-        if (sawToolCall) {
-          const last = newItems[newItems.length - 1];
-          if (
-            last &&
-            last.type === "assistant" &&
-            !last.content.trimStart().startsWith("<summary-start>")
-          ) {
-            newItems[newItems.length - 1] = {
-              ...last,
-              content: `<summary-start>\n${last.content}`,
-            };
+        // 任务完成总结在 run 结束时才可确定（即最后一个助手消息）。判断依据：
+        // 1) 最后一个 user 消息之后是否出现过工具调用（跨批次持久——工具调用可能发生在
+        //    更早的事件批次中，不能依赖本批的 sawToolCall；多轮会话中纯问答轮次不受影响）；
+        // 2) 找到最后一个 assistant 消息（session_stats 等事件已在 items 末尾插入统计行，
+        //    不能假设最后一个 assistant 就是 items 的最后一项）。
+        // 模型本身已输出 <summary-start> 时不再重复注入。
+        {
+          const lastUserIdx = [...newItems.keys()]
+            .reverse()
+            .find((i) => newItems[i].type === "user");
+          const hadToolCalls = newItems.some(
+            (item, i) => item.type === "tool_call" && (lastUserIdx === undefined || i > lastUserIdx)
+          );
+          if (hadToolCalls) {
+            const lastAssistantIdx = [...newItems.keys()]
+              .reverse()
+              .find((i) => newItems[i].type === "assistant");
+            if (lastAssistantIdx !== undefined) {
+              const last = newItems[lastAssistantIdx];
+              if (last.type === "assistant" && !last.content.trimStart().startsWith("<summary-start>")) {
+                newItems[lastAssistantIdx] = {
+                  ...last,
+                  content: `<summary-start>\n${last.content}`,
+                };
+              }
+            }
           }
         }
         // 任务完成时插入任务总结卡片（去重：检查是否已存在，避免 session_stats 等事件插入中间破坏去重）

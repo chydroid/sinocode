@@ -251,9 +251,11 @@ async fn boundary_write_file_huge_content() {
 
     assert!(read.success, "大文件读取应成功");
     let read_content = read.content.unwrap_or_default();
-    // read_file 会在每行前添加行号，因此校验内容包含原字符串片段即可
+    // read_file 会在每行前添加行号，且超长行（>2000 字符）会被截断显示，
+    // 因此校验内容包含原始长行的前 2000 字符片段即可
+    let line_prefix: String = line.chars().take(2000).collect();
     assert!(
-        read_content.contains(&line),
+        read_content.contains(&line_prefix),
         "读取内容应包含原始长行片段"
     );
     // 5MB 内容超过 cap_tool_output 的 512KB 限制，输出会被截断。

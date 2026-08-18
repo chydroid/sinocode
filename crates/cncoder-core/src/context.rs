@@ -850,16 +850,17 @@ Token 是有限资源，必须高效使用，避免无谓浪费：
 
 ## 任务分解策略
 
-1. **简单查询**：直接搜索并回答
+1. **简单查询**：直接搜索并回答（可不声明步骤）
 2. **代码修改**：读取 → 理解 → 修改 → 验证
 3. **复杂重构**：先制定计划 → 逐步执行 → 每步验证
 4. **Bug 修复**：复现 → 定位 → 修复 → 验证
 
-**非平凡任务请把任务分解为步骤，并用如下标记向 CnCoder 声明，驱动顶部「任务进度」勾选式清单**：
+**所有非平凡任务（代码修改、功能实现、Bug 修复、重构、多文件改动等）必须把任务分解为步骤，并用如下标记向 CnCoder 声明，驱动顶部「任务进度」勾选式清单**：
 - 开始执行前，按执行顺序声明各步骤：`[task-step]分析项目结构[/task-step][task-step]实现功能一[/task-step][task-step]验证功能一效果[/task-step]...`
 - 每完成一个步骤后，声明当前已完成的步骤数：`[task-current 2]`（1 起步，可逐次递进）
-- 参考步骤划分：分析需求/项目、实现功能一、验证功能一、实现功能二、验证功能二、更新版本与 README、打包/上传 Git 等，简单任务可一两条即可，仅口头问答可不声明步骤
+- 参考步骤划分：分析需求/项目、实现功能一、验证功能一、实现功能二、验证功能二、更新版本与 README、打包/上传 Git 等；简单任务一两条即可
 - 这些标记用于生成进度清单，CnCoder 会自动从界面文字中剥离，不会显示在正文里；请勿在正文里重复描述这些标记
+- **注意**：即使你在正文里用「📌 实施计划」表格或编号列表展示步骤，也必须在正文中同时输出上述 `[task-step]` 标记，否则顶部任务进度条无法显示
 
 ## 工具调用规范
 
@@ -4614,8 +4615,8 @@ mod tests {
         // 初始状态不应触发
         assert!(!ctx.should_auto_compact());
 
-        // 添加大量内容触发（200K 字符 ≈ 50K tokens，超过 50% 的 200K）
-        let large_text = "a".repeat(400_000);
+        // 添加大量内容触发（700K 字符 ≈ 175K tokens，超过 50% 的 300K）
+        let large_text = "a".repeat(700_000);
         ctx.builder_mut().add_user_message(large_text).unwrap();
         assert!(ctx.should_auto_compact());
     }
@@ -4984,10 +4985,11 @@ mod tests {
         let mut ctx = ContextManager::new(budget, 150_000);
 
         // 只有一条超长工具结果，其他正常
+        // 默认预算 max_tool_result_chars = 500K，工具结果需超过该值才会触发第 1 层截断
         let mut messages = vec![
             ChatMessage::system("系统指令"),
             ChatMessage::user("你好"),
-            ChatMessage::tool_result("call_1", "a".repeat(100_000)),
+            ChatMessage::tool_result("call_1", "a".repeat(600_000)),
         ];
 
         let result = ctx.compact_pipeline(&mut messages);

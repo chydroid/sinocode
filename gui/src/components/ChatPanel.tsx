@@ -547,10 +547,12 @@ function isTaskSummaryContent(content: string): boolean {
 }
 
 /// 移除 LLM 输出包裹总结内容的确定性标志标签，仅保留内部 Markdown
+/// 兼容 `<summary-end>` 与 `</summary-end>` 两种写法（部分模型省略结束斜杠），
+/// 且无论标签出现在内容何处都剥离（模型可能在标签后残留换行或多余内容）
 function stripSummaryMarkers(content: string): string {
   return content
     .replace(/^\s*<summary-start>\s*/g, "")
-    .replace(/\s*<\/summary-end>\s*$/g, "");
+    .replace(/<\/?summary-end>\s*/g, "");
 }
 
 /// 移除任务步骤声明标记（[task-step]/[/task-step]/[task-current N]）。

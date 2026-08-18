@@ -29,6 +29,8 @@ import type { SessionDetail, AppConfig } from "../types";
 
 // 面板最小宽度
 const MIN_PANEL_WIDTH = 200;
+// 聊天窗口拖动调节时的最小宽度
+const MIN_CHAT_PANEL_WIDTH = 500;
 const FILE_TREE_DEFAULT_WIDTH = 260;
 const CHAT_PANEL_DEFAULT_WIDTH = 360;
 const TERMINAL_DEFAULT_HEIGHT = 200;
@@ -304,7 +306,7 @@ export default function Layout() {
         setFileTreeWidth(newWidth);
       } else if (dragging.current === "chatPanel") {
         const delta = e.clientX - startX.current;
-        const newWidth = Math.max(MIN_PANEL_WIDTH, startWidth.current - delta);
+        const newWidth = Math.max(MIN_CHAT_PANEL_WIDTH, startWidth.current - delta);
         setChatPanelWidth(newWidth);
       } else if (dragging.current === "terminal") {
         const delta = e.clientY - startY.current;

@@ -409,8 +409,10 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "文件绝对路径"},
-                    "offset": {"type": "integer", "description": "起始行号"},
+                    "offset": {"type": "integer", "description": "起始行号（0-based，与 start_line 二选一）"},
                     "limit": {"type": "integer", "description": "读取行数"},
+                    "start_line": {"type": "integer", "description": "起始行号（1-based，与 offset 二选一）"},
+                    "end_line": {"type": "integer", "description": "结束行号（1-based，需与 start_line 搭配）"},
                     "with_hashes": {"type": "boolean", "description": "是否在每行添加内容哈希注释（用于 hash_edit 工具）"}
                 },
                 "required": ["file_path"]
@@ -448,7 +450,9 @@ impl ToolRegistry {
                 "properties": {
                     "file_path": {"type": "string", "description": "文件绝对路径"},
                     "old_str": {"type": "string", "description": "要替换的旧内容"},
-                    "new_str": {"type": "string", "description": "替换后的新内容"}
+                    "new_str": {"type": "string", "description": "替换后的新内容"},
+                    "start_line": {"type": "integer", "description": "1-based 行号，用于多匹配时缩小搜索范围"},
+                    "replace_all": {"type": "boolean", "description": "是否替换所有匹配（默认 false，多匹配时需配合 start_line 或设为 true）"}
                 },
                 "required": ["file_path", "old_str", "new_str"]
             })),
@@ -1373,9 +1377,9 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "正则表达式搜索模式"},
+                    "pattern": {"type": "string", "description": "正则表达式搜索模式（别名: query）"},
                     "path": {"type": "string", "description": "搜索路径（文件或目录）"},
-                    "file_pattern": {"type": "string", "description": "文件过滤 glob 模式"},
+                    "file_pattern": {"type": "string", "description": "文件过滤 glob 模式（别名: include/glob）"},
                     "case_insensitive": {"type": "boolean", "description": "是否忽略大小写", "default": false}
                 },
                 "required": ["pattern"]

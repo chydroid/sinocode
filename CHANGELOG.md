@@ -4,6 +4,30 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.99] - 2026-08-18
+
+### 新增
+- **聊天窗口最小宽度 500px**：拖动聊天面板分隔条调节宽度时，最小宽度从统一的 200px 提升为 500px，避免误拖导致聊天区过窄无法阅读
+
+### 修复
+- **任务进度条未出现（LLM 输出「📌 实施计划」表格时）**：此前任务进度仅识别 `[task-step]` 标记，LLM 用编号表格/列表展示步骤（如「📌 实施计划（8 步）」+ `1\t内容\t说明` 表格行）时无法解析，顶部任务进度条不显示。本次：
+  - **后端回退解析**：`sync_task_steps` 在标记解析为空且尚无计划时，回退解析「计划/步骤」段落中的编号列表（`1. xxx`/`1、xxx`）与表格行（`1\t内容\t说明`/`| 1 | 内容 |`），并增强计划标题识别（支持「Task Plan」等英文标题、过滤「这不是计划」等否定语境与普通编号列表）
+  - **系统提示词强化**：明确要求所有非平凡任务必须输出 `[task-step]` 标记，即使正文用表格展示步骤也必须同时输出标记，保证进度条稳定显示
+  - **新增 8 个单元测试**：覆盖标记解析、表格回退解析（用户实测 8 步场景）、编号列表、否定语境过滤、多分隔符步骤行等
+- **任务完成总结末尾残留 `<summary-end>`**：`stripSummaryMarkers` 原正则仅匹配 `</summary-end>`（带斜杠），部分模型输出 `<summary-end>`（无斜杠）导致标签残留。现兼容两种写法，且无论标签出现在内容何处都剥离
+- **任务完成统计行缺失**：`appendEvents` 的 `done` 分支原假设「最后一个 assistant 就是 items 最后一项」，但 `session_stats` 事件已在 items 末尾插入「📊 本轮对话」统计行，导致总结 `<summary-start>` 注入失败、统计行也不显示。现改为跨批次判断「最后一个 user 消息之后是否执行过工具调用」，并定位最后一个 assistant 消息注入标志；新增 4 个前端单测覆盖真实流式分批场景
+- **前端构建类型错误**：`chatTransformers.ts` 中 assistant 类型收窄缺失导致 `tsc` 报错，补显式类型判断
+
+### 改进（借鉴 jcode 提升基本工具功能与调用成功率）
+- **read_file**：文件不存在时扫描同目录给出相似文件建议（帮助模型从路径拼写错误恢复）；超长行（>2000 字符）截断显示避免撑爆上下文；支持 `start_line`/`end_line`（1-based）与 `offset`/`limit`（0-based）两种行范围风格（互斥校验）；截断后给出精确续读 `offset` 提示
+- **edit_file**：`old_str` 与 `new_str` 相同时拒绝无意义编辑；支持 `replace_all` 全部替换；支持 `start_line` 缩小多匹配搜索范围；编辑后输出带行号的紧凑 diff 与「编辑后上下文」回显（帮助模型确认修改结果并连续编辑）
+- **grep_search**：支持参数别名（`query`→`pattern`、`include`/`glob`→`file_pattern`），提高模型调用成功率
+- **ask_user**：支持 `options` 选项列表，编号输出方便用户直接选择
+- **run_command**：超时提示明确 `timeout_ms` 单位为毫秒（如 1000=1 秒），避免模型误当秒传参
+
+### 测试
+- `cncoder-tools` 743 个单测、`cncoder-core` 1793 个单测、`boundary_resource_fault` 10 个集成测试全部通过；前端 `chatTransformers` 38 个单测通过；`tsc && vite build` 生产构建通过
+
 ## [1.0.98] - 2026-08-18
 
 ### 修复

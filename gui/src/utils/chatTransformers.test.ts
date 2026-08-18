@@ -42,6 +42,11 @@ const makeEvent = (partial: Partial<AgentStreamEvent> & { type: string }): Agent
     tools: partial.tools,
     line: partial.line,
     model_name: partial.model_name,
+    total_input_tokens: partial.total_input_tokens,
+    total_output_tokens: partial.total_output_tokens,
+    total_cost_usd: partial.total_cost_usd,
+    tool_call_count: partial.tool_call_count,
+    iteration_count: partial.iteration_count,
   }) as AgentStreamEvent;
 
 // ============================================================================
@@ -331,6 +336,58 @@ describe("appendEvents", () => {
     expect((assistants[0] as Extract<ChatDisplayItem, { type: "assistant" }>).content.trimStart().startsWith("<summary-start>")).toBe(false);
   });
 
+  it("真实流式场景：工具调用与总结在不同批次，done 仍为最后一个 assistant 注入 <summary-start>", () => {
+    // 模拟真实事件流：工具调用发生在较早的批次（rAF 分批 flush），
+    // 总结正文 + session_stats + done 在最后一批到达。
+    // 此时本批 sawToolCall 为 false，且 session_stats 已在 items 末尾插入统计行，
+    // 旧实现会因「最后一项不是 assistant」而注入失败，导致总结无法识别。
+    const batch1 = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "帮我修复 bug" }),
+      makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "edit_file", success: true }),
+      makeEvent({ type: "token", content: "正在修复…" }),
+    ]);
+    const result = appendEvents(batch1.items, batch1.streaming, new Map(), [
+      makeEvent({ type: "token", content: "Bug已修复！" }),
+      makeEvent({ type: "session_stats", tool_call_count: 1, iteration_count: 3 }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants).toHaveLength(1);
+    // 最后一个 assistant 消息（总结）应被注入 <summary-start>
+    const last = assistants[assistants.length - 1];
+    expect(last.content).toContain("Bug已修复！");
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(true);
+    // session_stats 生成的统计行应保留
+    const stats = result.items.filter((i) => i.type === "system" && i.content.startsWith("📊"));
+    expect(stats).toHaveLength(1);
+    expect(stats[0].content).toContain("1 次工具调用");
+  });
+
+  it("真实流式场景：多轮会话中纯问答轮次不注入 <summary-start>", () => {
+    // 第一轮：工具调用式任务（含总结）
+    const turn1 = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "帮我改功能" }),
+      makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "edit_file", success: true }),
+      makeEvent({ type: "token", content: "功能已添加！" }),
+      makeEvent({ type: "done" }),
+    ]);
+    // 第二轮：纯问答（无工具调用），不应把答案误判为总结
+    const turn2 = appendEvents(turn1.items, null, new Map(), [
+      makeEvent({ type: "user", content: "这个功能怎么用？" }),
+      makeEvent({ type: "token", content: "点击按钮即可使用" }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = turn2.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    const last = assistants[assistants.length - 1];
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(false);
+  });
+
   it("流式阶段：工具调用后流出的正文以 likelySummary=true 标识（供总结动画显示）", () => {
     // 工具调用后正在流式输出总结正文（尚未 done），streaming 结果应带 likelySummary=true
     const result = appendEvents([], null, new Map(), [
@@ -434,5 +491,75 @@ describe("appendEvents", () => {
     expect(result.items).toHaveLength(2);
     expect(result.items[0]).toEqual({ type: "user", content: "original" });
     expect(result.items[1]).toEqual(expect.objectContaining({ type: "user", content: "new" }));
+  });
+
+  it("appendEvents：session_stats 事件生成「📊 本轮对话」统计行", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "token", content: "任务完成" }),
+      makeEvent({
+        type: "session_stats",
+        total_input_tokens: 1886828,
+        total_output_tokens: 5382,
+        total_cost_usd: 0.0,
+        tool_call_count: 17,
+        iteration_count: 17,
+      }),
+      makeEvent({ type: "done" }),
+    ]);
+    const stats = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "system" }> => i.type === "system"
+    );
+    expect(stats).toHaveLength(1);
+    expect(stats[0].content).toContain("📊 本轮对话");
+    expect(stats[0].content).toContain("输入1,886,828");
+    expect(stats[0].content).toContain("17 次工具调用");
+    expect(stats[0].content).toContain("17 轮迭代");
+    // 统计行应位于 task_summary 卡片之前
+    const statsIdx = result.items.findIndex((i) => i.type === "system");
+    const summaryIdx = result.items.findIndex((i) => i.type === "task_summary");
+    expect(statsIdx).toBeGreaterThan(-1);
+    expect(summaryIdx).toBeGreaterThan(statsIdx);
+  });
+
+  it("rebuildDisplayItemsFromEvents：session_stats 事件生成统计行（会话重载路径）", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "user", content: "帮我改功能" }),
+      makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "edit_file", success: true }),
+      makeEvent({
+        type: "inference_complete",
+        content: "<summary-start>\n## 任务完成\n功能已实现\n<summary-end>",
+      }),
+      makeEvent({
+        type: "session_stats",
+        total_input_tokens: 1234,
+        total_output_tokens: 567,
+        total_cost_usd: 0.0012,
+        tool_call_count: 3,
+        iteration_count: 5,
+      }),
+      makeEvent({ type: "done" }),
+    ]);
+    const stats = items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "system" }> => i.type === "system"
+    );
+    expect(stats).toHaveLength(1);
+    expect(stats[0].content).toContain("📊 本轮对话");
+    expect(stats[0].content).toContain("输入1,234");
+    expect(stats[0].content).toContain("3 次工具调用");
+    // 统计行在 task_summary 之前
+    const statsIdx = items.findIndex((i) => i.type === "system");
+    const summaryIdx = items.findIndex((i) => i.type === "task_summary");
+    expect(statsIdx).toBeGreaterThan(-1);
+    expect(summaryIdx).toBeGreaterThan(statsIdx);
+  });
+
+  it("appendEvents：无 session_stats 事件时不生成统计行", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "token", content: "任务完成" }),
+      makeEvent({ type: "done" }),
+    ]);
+    const stats = result.items.filter((i) => i.type === "system");
+    expect(stats).toHaveLength(0);
   });
 });

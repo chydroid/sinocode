@@ -3811,12 +3811,33 @@ async fn execute_read_file(
     let full_path = resolve_path(file_path, context)?;
 
     // R4.3k: 二进制文件检测，避免 read_to_string 遇到非 UTF-8 直接失败
-    let raw_bytes = tokio::fs::read(&full_path).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "read_file".to_string(),
-            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+    let raw_bytes = match tokio::fs::read(&full_path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 借鉴 jcode read：文件不存在时扫描同目录相似文件给出建议，
+            // 帮助模型从路径拼写错误中恢复，提升工具调用成功率
+            let suggestions = find_similar_files(&full_path);
+            let msg = if suggestions.is_empty() {
+                format!("文件 '{}' 不存在", full_path.display())
+            } else {
+                format!(
+                    "文件 '{}' 不存在。你是否想找:\n{}",
+                    full_path.display(),
+                    suggestions.join("\n")
+                )
+            };
+            return Err(ToolError::ExecutionFailed {
+                tool: "read_file".to_string(),
+                message: msg,
+            });
         }
-    })?;
+        Err(e) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "read_file".to_string(),
+                message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+            });
+        }
+    };
     // 检查前 8KB 是否包含 null 字节（二进制文件的典型特征）
     let check_len = raw_bytes.len().min(8192);
     if raw_bytes[..check_len].contains(&0x00) {
@@ -3852,9 +3873,50 @@ async fn execute_read_file(
         (content, false)
     };
 
-    // 支持 offset/limit 按行读取
-    let offset = get_optional_u64_arg(args, "offset").unwrap_or(0) as usize;
-    let limit = get_optional_u64_arg(args, "limit");
+    // 支持 offset/limit 按行读取（0-based）；同时兼容 start_line/end_line（1-based），
+    // 借鉴 jcode read 的两种行范围风格，二者不可混用
+    let offset_arg = get_optional_u64_arg(args, "offset");
+    let limit_arg = get_optional_u64_arg(args, "limit");
+    let start_line_arg = get_optional_u64_arg(args, "start_line");
+    let end_line_arg = get_optional_u64_arg(args, "end_line");
+
+    if start_line_arg.is_some() && offset_arg.is_some() {
+        return Err(ToolError::InvalidArguments {
+            tool: "read_file".to_string(),
+            message: "start_line（1-based）与 offset（0-based）不能同时使用，请只使用其中一种风格".to_string(),
+        });
+    }
+
+    let (offset, limit) = if let Some(sl) = start_line_arg {
+        if sl == 0 {
+            return Err(ToolError::InvalidArguments {
+                tool: "read_file".to_string(),
+                message: "start_line 必须 ≥ 1（1-based）".to_string(),
+            });
+        }
+        let start = (sl - 1) as usize;
+        let lim = match end_line_arg {
+            Some(el) => {
+                if el == 0 {
+                    return Err(ToolError::InvalidArguments {
+                        tool: "read_file".to_string(),
+                        message: "end_line 必须 ≥ 1（1-based）".to_string(),
+                    });
+                }
+                if el < sl {
+                    return Err(ToolError::InvalidArguments {
+                        tool: "read_file".to_string(),
+                        message: format!("end_line ({}) 不能小于 start_line ({})", el, sl),
+                    });
+                }
+                Some((el - sl + 1) as usize)
+            }
+            None => limit_arg.map(|l| l as usize),
+        };
+        (start, lim)
+    } else {
+        (offset_arg.unwrap_or(0) as usize, limit_arg.map(|l| l as usize))
+    };
     let with_hashes = get_optional_bool_arg(args, "with_hashes").unwrap_or(false);
 
     let result_content = if offset > 0 || limit.is_some() {
@@ -3865,14 +3927,14 @@ async fn execute_read_file(
             Some(l) => start.saturating_add(l as usize).min(lines.len()),
             None => lines.len(),
         };
-        // 带行号输出
+        // 带行号输出（超长行截断，借鉴 jcode read 的 MAX_LINE_LEN）
         if with_hashes {
             lines[start..end]
                 .iter()
                 .enumerate()
                 .map(|(i, line)| {
                     let hash = crate::hashline::hash_line(line);
-                    format!("{:>6}\t#{} | {}", start + i + 1, hash, line)
+                    format!("{:>6}\t#{} | {}", start + i + 1, hash, format_read_line(line))
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -3880,7 +3942,7 @@ async fn execute_read_file(
             lines[start..end]
                 .iter()
                 .enumerate()
-                .map(|(i, line)| format!("{:>6}\t{}", start + i + 1, line))
+                .map(|(i, line)| format!("{:>6}\t{}", start + i + 1, format_read_line(line)))
                 .collect::<Vec<_>>()
                 .join("\n")
         }
@@ -3892,7 +3954,7 @@ async fn execute_read_file(
                 .enumerate()
                 .map(|(i, line)| {
                     let hash = crate::hashline::hash_line(line);
-                    format!("{:>6}\t#{} | {}", i + 1, hash, line)
+                    format!("{:>6}\t#{} | {}", i + 1, hash, format_read_line(line))
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -3900,17 +3962,26 @@ async fn execute_read_file(
             content
                 .lines()
                 .enumerate()
-                .map(|(i, line)| format!("{:>6}\t{}", i + 1, line))
+                .map(|(i, line)| format!("{:>6}\t{}", i + 1, format_read_line(line)))
                 .collect::<Vec<_>>()
                 .join("\n")
         }
     };
 
+    // 空文件提示（借鉴 jcode read 的 "(empty file)"）
+    let result_content = if result_content.trim().is_empty() {
+        "(空文件)".to_string()
+    } else {
+        result_content
+    };
+
     // 如果之前截断过，追加截断提示和 offset 读取提示
     let result_content = if was_truncated {
+        // 借鉴 jcode read：给出精确的续读 offset，避免模型反复猜测
+        let shown_lines = content.lines().count();
         format!(
-            "{}\n\n[文件过大，已截断到 ~{} 字节。使用 read_file 的 offset 参数可读取剩余内容]",
-            result_content, context.max_file_read_size
+            "{}\n\n[文件过大，已截断到 ~{} 字节（共 {} 行）。使用 read_file 的 offset={} 参数可继续读取剩余内容]",
+            result_content, context.max_file_read_size, shown_lines, shown_lines
         )
     } else {
         result_content
@@ -3928,6 +3999,58 @@ async fn execute_read_file(
     };
 
     Ok(ToolExecutionResult::success("read_file", result_content))
+}
+
+/// 读取文件时单行最大长度（借鉴 jcode read 的 MAX_LINE_LEN=2000）。
+/// 超过该长度的行截断显示，避免单行超长内容撑爆上下文。
+const MAX_READ_LINE_LEN: usize = 2000;
+
+/// 格式化读取输出中的单行：超长行截断并追加省略标记
+fn format_read_line(line: &str) -> String {
+    if line.chars().count() > MAX_READ_LINE_LEN {
+        let mut truncated: String = line.chars().take(MAX_READ_LINE_LEN).collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        line.to_string()
+    }
+}
+
+/// 扫描目标文件所在目录，找出文件名相近的文件作为建议（借鉴 jcode read）。
+/// 用于文件不存在时帮助模型从路径拼写错误中恢复。
+fn find_similar_files(path: &Path) -> Vec<String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let filename = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    let mut suggestions: Vec<String> = Vec::new();
+    if filename.is_empty() {
+        return suggestions;
+    }
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name == filename {
+                continue;
+            }
+            // 简单相似度：目标名包含候选名，或候选名包含目标名（忽略扩展名差异）
+            let target_stem = filename.rsplit_once('.').map(|(s, _)| s).unwrap_or(&filename);
+            let name_stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+            if name.contains(&filename)
+                || filename.contains(&name)
+                || name_stem.contains(target_stem)
+                || target_stem.contains(name_stem)
+            {
+                suggestions.push(entry.path().display().to_string());
+                if suggestions.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    suggestions
 }
 
 /// 执行 write_file：写入文件内容
@@ -4003,6 +4126,14 @@ async fn execute_edit_file(
         message: "缺少必需参数 new_str".to_string(),
     })?;
 
+    // 借鉴 jcode edit：old_str 与 new_str 相同时拒绝无意义编辑
+    if old_str == new_str {
+        return Err(ToolError::InvalidArguments {
+            tool: "edit_file".to_string(),
+            message: "old_str 与 new_str 相同，编辑无意义。请确认要替换的内容是否正确。".to_string(),
+        });
+    }
+
     let start_line = get_optional_u64_arg(args, "start_line");
 
     let full_path = resolve_path(file_path, context)?;
@@ -4018,9 +4149,22 @@ async fn execute_edit_file(
     // 查找 old_str 的匹配次数
     let match_count = content.matches(old_str).count();
 
+    // 是否替换所有匹配（借鉴 jcode edit 的 replace_all）
+    let replace_all = args
+        .get("replace_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // 编辑后的内容（各分支赋值，供后续 diff 摘要使用）
+    let mut new_content: String;
+
     if match_count == 1 {
         // 精确匹配唯一，直接替换
-        let new_content = content.replacen(old_str, new_str, 1);
+        new_content = content.replacen(old_str, new_str, 1);
+        write_edit_file(&full_path, &new_content)?;
+    } else if match_count > 1 && replace_all {
+        // 多处匹配且要求全部替换（借鉴 jcode edit：replace_all 时直接全部替换）
+        new_content = content.replace(old_str, new_str);
         write_edit_file(&full_path, &new_content)?;
     } else if match_count > 1 {
         // 多处精确匹配，尝试用 start_line 缩小范围
@@ -4055,7 +4199,7 @@ async fn execute_edit_file(
                 let range_pos = range_content.find(old_str).unwrap();
                 let original_pos = range_start_byte + range_pos;
 
-                let mut new_content = content.clone();
+                new_content = content.clone();
                 new_content.replace_range(original_pos..original_pos + old_str.len(), new_str);
                 write_edit_file(&full_path, &new_content)?;
             } else {
@@ -4101,7 +4245,7 @@ async fn execute_edit_file(
             }
 
             warn!("精确匹配失败，使用缩进无关匹配");
-            let mut new_content = content.clone();
+            new_content = content.clone();
             new_content.replace_range(original_start..original_end, new_str);
             write_edit_file(&full_path, &new_content)?;
         } else if fuzzy_count > 1 {
@@ -4132,19 +4276,133 @@ async fn execute_edit_file(
         }
     }
 
-    // 生成变更摘要，帮助模型确认修改是否正确
+    // 生成变更摘要，帮助模型确认修改是否正确（借鉴 jcode edit 的带行号 diff）
     let old_preview = truncate_str_preview(old_str, 200);
     let new_preview = truncate_str_preview(new_str, 200);
+    let diff = generate_edit_diff(&content, &new_content, 30);
+    // 实际替换次数：replace_all 时为全部匹配数，否则 1
+    let replaced_count = if replace_all && match_count > 1 {
+        match_count
+    } else {
+        1
+    };
+    // 编辑后上下文回显（借鉴 jcode edit 的 extract_context）：通过新旧内容首个
+    // 差异位置定位编辑行，展示附近行，帮助模型确认编辑结果并基于最新内容连续编辑
+    let context_block = first_diff_pos(&content, &new_content)
+        .map(|pos| {
+            let start_line = byte_pos_to_line(&content, pos);
+            let end_line = start_line + new_str.lines().count().saturating_sub(1);
+            let ctx = extract_edit_context(&new_content, start_line, end_line, 3);
+            if ctx.is_empty() {
+                String::new()
+            } else {
+                format!("\n\n--- 编辑后上下文 (第 {} 行附近) ---\n{}", start_line, ctx)
+            }
+        })
+        .unwrap_or_default();
     let summary = format!(
-        "文件: {}\n替换: 1 处\n原始: {} 字符 → 替换: {} 字符\n\n--- 原始内容 ---\n{}\n--- 替换内容 ---\n{}",
+        "文件: {}\n替换: {} 处\n原始: {} 字符 → 替换: {} 字符\n\n--- 变更 diff ---\n{}\n\n--- 原始内容 ---\n{}\n--- 替换内容 ---\n{}{}",
         full_path.display(),
+        replaced_count,
         old_str.len(),
         new_str.len(),
+        diff,
         old_preview,
-        new_preview
+        new_preview,
+        context_block
     );
 
     Ok(ToolExecutionResult::success("edit_file", summary))
+}
+
+/// 生成编辑前后内容的紧凑 diff（带行号，借鉴 jcode edit 的 generate_diff）。
+/// 仅输出发生变化的行（- 删除 / + 新增），最多显示 max_changes 组。
+fn generate_edit_diff(old_content: &str, new_content: &str, max_changes: usize) -> String {
+    let old_lines: Vec<&str> = old_content.lines().collect();
+    let new_lines: Vec<&str> = new_content.lines().collect();
+    let max_len = old_lines.len().max(new_lines.len());
+
+    let mut output = String::new();
+    let mut shown = 0usize;
+    for i in 0..max_len {
+        let old_line = old_lines.get(i).copied().unwrap_or("");
+        let new_line = new_lines.get(i).copied().unwrap_or("");
+        if old_line == new_line {
+            continue;
+        }
+        // 该行有变化：输出删除行（若原文件有该行）与新增行
+        if i < old_lines.len() {
+            let _ = std::fmt::write(
+                &mut output,
+                format_args!("{:>6}- {}\n", i + 1, truncate_str_preview(old_line, 200)),
+            );
+        }
+        if i < new_lines.len() {
+            let _ = std::fmt::write(
+                &mut output,
+                format_args!("{:>6}+ {}\n", i + 1, truncate_str_preview(new_line, 200)),
+            );
+        }
+        shown += 1;
+        if shown >= max_changes {
+            output.push_str(&format!("... 还有更多变更未显示（共 {} 行差异）\n", max_len - i - 1));
+            break;
+        }
+    }
+    if output.is_empty() {
+        "(无行级差异，可能是行内替换)".to_string()
+    } else {
+        output.trim_end().to_string()
+    }
+}
+
+/// 将字节位置转换为 1-based 行号（借鉴 jcode edit 的 find_line_number）
+fn byte_pos_to_line(content: &str, pos: usize) -> usize {
+    let pos = pos.min(content.len());
+    if pos >= content.len() {
+        // 位置在文件末尾：返回最后一行号
+        return content.lines().count().max(1);
+    }
+    content[..pos].lines().count() + 1
+}
+
+/// 找到新旧内容首个差异的字节位置（用于定位编辑发生处）
+fn first_diff_pos(old: &str, new: &str) -> Option<usize> {
+    let min_len = old.len().min(new.len());
+    let old_bytes = old.as_bytes();
+    let new_bytes = new.as_bytes();
+    for i in 0..min_len {
+        if old_bytes[i] != new_bytes[i] {
+            return Some(i);
+        }
+    }
+    if old.len() != new.len() {
+        Some(min_len)
+    } else {
+        None
+    }
+}
+
+/// 提取编辑位置附近的上下文行（借鉴 jcode edit 的 extract_context），
+/// 帮助模型确认编辑结果并基于最新内容进行连续编辑。
+/// edit_start/edit_end 为 1-based 行号，padding 为前后额外行数。
+fn extract_edit_context(content: &str, edit_start: usize, edit_end: usize, padding: usize) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        return String::new();
+    }
+    let start = edit_start.saturating_sub(padding + 1);
+    let end = (edit_end + padding).min(total_lines);
+    if start >= end {
+        return String::new();
+    }
+    lines[start..end]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{:>6}\t{}", start + i + 1, line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// 写入编辑后的文件内容
@@ -6104,10 +6362,21 @@ async fn execute_run_command(
     };
     let output = cmd_result.map_err(|e| {
         if e.kind() == std::io::ErrorKind::TimedOut {
-            ToolError::TimeoutError(format!(
-                "命令执行超时 ({:?}): {}",
-                effective_timeout, command
-            ))
+            // 借鉴 jcode bash 的 timeout_message：明确毫秒单位，
+            // 避免模型把 timeout_ms 误当秒（如传 1000 以为 1000 秒）
+            let secs = effective_timeout.as_secs_f64();
+            let mut msg = format!(
+                "命令执行超时 ({}ms, {:.1}s): {}",
+                effective_timeout.as_millis(),
+                secs,
+                command
+            );
+            if effective_timeout.as_millis() <= 5000 {
+                msg.push_str(
+                    "。注意: timeout_ms 参数单位是毫秒而非秒。如需更长限制请传更大值（如 600000 = 10 分钟）或省略该参数使用默认超时。",
+                );
+            }
+            ToolError::TimeoutError(msg)
         } else {
             ToolError::ExecutionFailed {
                 tool: "run_command".to_string(),
@@ -8838,7 +9107,7 @@ pub(crate) async fn resolve_and_check_ssrf(host: &str) -> Result<std::net::IpAdd
 
 /// 执行 ask_user：返回需要用户输入的提示
 ///
-/// 参数: question (必须)
+/// 参数: question (必须), options (可选，至少 2 个选项，最后一项通常为"其它")
 async fn execute_ask_user(
     args: &serde_json::Value,
     _context: &ToolContext,
@@ -8847,9 +9116,30 @@ async fn execute_ask_user(
         tool: "ask_user".to_string(),
         message: "缺少必需参数 question".to_string(),
     })?;
+
+    // 选项列表（借鉴 jcode communicate 的选项结构化输出）：
+    // 将模型提供的选项编号列出，方便用户直接选择
+    let options_block = match args.get("options").and_then(|v| v.as_array()) {
+        Some(options) if !options.is_empty() => {
+            let mut lines = Vec::new();
+            for (i, opt) in options.iter().enumerate() {
+                let text = opt.as_str().unwrap_or("").trim();
+                if !text.is_empty() {
+                    lines.push(format!("{}. {}", i + 1, text));
+                }
+            }
+            if lines.is_empty() {
+                String::new()
+            } else {
+                format!("\n选项:\n{}", lines.join("\n"))
+            }
+        }
+        _ => String::new(),
+    };
+
     Ok(ToolExecutionResult::success(
         "ask_user",
-        format!("[需要用户输入] {}", question),
+        format!("[需要用户输入] {}{}", question, options_block),
     ))
 }
 
@@ -10743,14 +11033,18 @@ fn parse_git_blame_porcelain(output: &str) -> Vec<serde_json::Value> {
 ///
 /// 参数: pattern (必须), path (可选), file_pattern (可选), case_insensitive (可选)
 /// 优先使用系统安装的 ripgrep (rg)，不可用时降级为逐文件正则匹配。
+/// 兼容常见参数别名（借鉴 jcode agentgrep）：query→pattern、include/glob→file_pattern，
+/// 提高模型调用成功率。
 async fn execute_grep_search(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let pattern = get_string_arg(args, "pattern").map_err(|_| ToolError::InvalidArguments {
-        tool: "grep_search".to_string(),
-        message: "缺少必需参数 pattern".to_string(),
-    })?;
+    let pattern = get_string_arg(args, "pattern")
+        .or_else(|_| get_string_arg(args, "query"))
+        .map_err(|_| ToolError::InvalidArguments {
+            tool: "grep_search".to_string(),
+            message: "缺少必需参数 pattern（或别名 query）".to_string(),
+        })?;
 
     let case_insensitive = args
         .get("case_insensitive")
@@ -10778,7 +11072,10 @@ async fn execute_grep_with_ripgrep(
     args: &serde_json::Value,
     case_insensitive: bool,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_pattern = get_optional_string_arg(args, "file_pattern");
+    // 兼容别名：include/glob → file_pattern
+    let file_pattern = get_optional_string_arg(args, "file_pattern")
+        .or_else(|| get_optional_string_arg(args, "include"))
+        .or_else(|| get_optional_string_arg(args, "glob"));
 
     let mut cmd = command_no_window("rg");
     cmd.arg("--line-number")
@@ -10848,7 +11145,10 @@ async fn execute_grep_fallback(
             message: format!("无效的正则表达式 '{}': {}", pattern, e),
         })?;
 
-    let file_glob = get_optional_string_arg(args, "file_pattern").unwrap_or("**/*");
+    let file_glob = get_optional_string_arg(args, "file_pattern")
+        .or_else(|| get_optional_string_arg(args, "include"))
+        .or_else(|| get_optional_string_arg(args, "glob"))
+        .unwrap_or("**/*");
 
     // 构建 glob 模式
     let full_glob = if Path::new(file_glob).is_absolute() {
@@ -16746,5 +17046,242 @@ mod tests {
             "F4: 取消后应快速返回，实际耗时 {:?}",
             cancel_elapsed
         );
+    }
+
+    // ===================================================================
+    // 借鉴 jcode 的工具增强测试
+    // ===================================================================
+
+    /// find_similar_files：文件不存在时给出相似文件建议
+    #[test]
+    fn test_find_similar_files() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("config.json"), "{}").unwrap();
+        std::fs::write(temp_dir.path().join("config.dev.json"), "{}").unwrap();
+        std::fs::write(temp_dir.path().join("README.md"), "# readme").unwrap();
+
+        // 目标 config.jso（拼写错误）应建议 config.json
+        let target = temp_dir.path().join("config.jso");
+        let suggestions = find_similar_files(&target);
+        assert!(
+            suggestions.iter().any(|s| s.ends_with("config.json")),
+            "应建议 config.json，实际: {:?}",
+            suggestions
+        );
+
+        // 完全无关的文件不应有建议
+        let unrelated = temp_dir.path().join("zzz_nonexistent_xyz");
+        let suggestions2 = find_similar_files(&unrelated);
+        assert!(suggestions2.is_empty(), "无关文件不应有建议: {:?}", suggestions2);
+    }
+
+    /// format_read_line：超长行截断
+    #[test]
+    fn test_format_read_line_truncates_long_lines() {
+        let short = "hello";
+        assert_eq!(format_read_line(short), "hello");
+
+        let long = "x".repeat(3000);
+        let formatted = format_read_line(&long);
+        assert!(formatted.ends_with("..."), "超长行应以省略号结尾");
+        assert!(formatted.chars().count() <= MAX_READ_LINE_LEN + 3);
+    }
+
+    /// generate_edit_diff：生成带行号的紧凑 diff
+    #[test]
+    fn test_generate_edit_diff() {
+        let old = "line1\nline2\nline3\nline4";
+        let new = "line1\nline2 modified\nline3\nline4";
+        let diff = generate_edit_diff(old, new, 30);
+        assert!(diff.contains("2- line2"), "应包含删除行: {}", diff);
+        assert!(diff.contains("2+ line2 modified"), "应包含新增行: {}", diff);
+        assert!(!diff.contains("line1"), "未变化行不应出现: {}", diff);
+
+        // 无变化
+        let no_change = generate_edit_diff("same", "same", 30);
+        assert!(no_change.contains("无行级差异"), "无变化时应提示: {}", no_change);
+    }
+
+    /// read_file 支持 start_line/end_line（1-based）
+    #[tokio::test]
+    async fn test_read_file_start_line_end_line() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("sample.txt");
+        std::fs::write(&f, "line1\nline2\nline3\nline4\nline5").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file_path": "sample.txt",
+            "start_line": 2,
+            "end_line": 4
+        });
+        let result = execute_read_file(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("line2"), "应包含第 2 行: {}", content);
+        assert!(content.contains("line3"));
+        assert!(content.contains("line4"));
+        assert!(!content.contains("line1"), "不应包含第 1 行: {}", content);
+        assert!(!content.contains("line5"), "不应包含第 5 行: {}", content);
+    }
+
+    /// read_file 文件不存在时给出相似文件建议
+    #[tokio::test]
+    async fn test_read_file_not_found_suggests_similar() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("config.json"), "{}").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({ "file_path": "config.jso" });
+        let result = execute_read_file(&args, &context).await;
+        assert!(result.is_err(), "文件不存在应报错");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("config.json"), "错误信息应包含相似文件建议: {}", err);
+    }
+
+    /// edit_file：old_str 与 new_str 相同时拒绝
+    #[tokio::test]
+    async fn test_edit_file_same_old_new_rejected() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("a.txt");
+        std::fs::write(&f, "hello world").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file_path": "a.txt",
+            "old_str": "hello",
+            "new_str": "hello"
+        });
+        let result = execute_edit_file(&args, &context).await;
+        assert!(result.is_err(), "old_str 与 new_str 相同应被拒绝");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("无意义"), "错误信息应说明无意义编辑: {}", err);
+        // 文件内容不应被修改
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "hello world");
+    }
+
+    /// edit_file：变更摘要包含带行号 diff
+    #[tokio::test]
+    async fn test_edit_file_summary_contains_diff() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("b.txt");
+        std::fs::write(&f, "foo\nbar\nbaz").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file_path": "b.txt",
+            "old_str": "bar",
+            "new_str": "BAR"
+        });
+        let result = execute_edit_file(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("变更 diff"), "摘要应包含 diff 区块: {}", content);
+        assert!(content.contains("2- bar"), "diff 应包含删除行: {}", content);
+        assert!(content.contains("2+ BAR"), "diff 应包含新增行: {}", content);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "foo\nBAR\nbaz");
+    }
+
+    #[test]
+    fn test_byte_pos_to_line() {
+        let content = "line 1\nline 2\nline 3";
+        // 位置 0（"line 1" 起始）在第 1 行
+        assert_eq!(byte_pos_to_line(content, 0), 1);
+        // 位置 7（"line 2" 起始）在第 2 行
+        assert_eq!(byte_pos_to_line(content, 7), 2);
+        // 位置 14（"line 3" 起始）在第 3 行
+        assert_eq!(byte_pos_to_line(content, 14), 3);
+        // 越界位置钳制到末尾
+        assert_eq!(byte_pos_to_line(content, 9999), 3);
+    }
+
+    #[test]
+    fn test_extract_edit_context_middle() {
+        let content = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10";
+        // 编辑在第 5 行，padding 2 → 显示第 3-7 行
+        let ctx = extract_edit_context(content, 5, 5, 2);
+        assert!(ctx.contains("3\tl3"), "应包含第 3 行: {}", ctx);
+        assert!(ctx.contains("5\tl5"), "应包含第 5 行: {}", ctx);
+        assert!(ctx.contains("7\tl7"), "应包含第 7 行: {}", ctx);
+        assert!(!ctx.contains("l2"), "不应包含第 2 行: {}", ctx);
+        assert!(!ctx.contains("l8"), "不应包含第 8 行: {}", ctx);
+    }
+
+    #[test]
+    fn test_extract_edit_context_at_start() {
+        let content = "l1\nl2\nl3\nl4\nl5";
+        // 编辑在第 1 行，padding 2 → 不越界到负行号
+        let ctx = extract_edit_context(content, 1, 1, 2);
+        assert!(ctx.contains("1\tl1"), "应包含第 1 行: {}", ctx);
+        assert!(!ctx.contains("l0"), "不应出现第 0 行: {}", ctx);
+    }
+
+    #[test]
+    fn test_extract_edit_context_at_end() {
+        let content = "l1\nl2\nl3\nl4\nl5";
+        // 编辑在第 5 行，padding 2 → 不越界到末尾之后
+        let ctx = extract_edit_context(content, 5, 5, 2);
+        assert!(ctx.contains("5\tl5"), "应包含第 5 行: {}", ctx);
+        assert!(!ctx.contains("l6"), "不应出现第 6 行: {}", ctx);
+    }
+
+    /// edit_file：replace_all 替换所有匹配
+    #[tokio::test]
+    async fn test_edit_file_replace_all() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("c.txt");
+        std::fs::write(&f, "a\nb\na\nc\na").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file_path": "c.txt",
+            "old_str": "a",
+            "new_str": "X",
+            "replace_all": true
+        });
+        let result = execute_edit_file(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("替换: 3 处"), "应显示替换 3 处: {}", content);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "X\nb\nX\nc\nX");
+    }
+
+    /// edit_file：摘要包含编辑后上下文回显
+    #[tokio::test]
+    async fn test_edit_file_context_after_edit() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("d.txt");
+        std::fs::write(&f, "line1\nline2\nline3\nline4\nline5").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file_path": "d.txt",
+            "old_str": "line3",
+            "new_str": "CHANGED"
+        });
+        let result = execute_edit_file(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(
+            content.contains("编辑后上下文"),
+            "摘要应包含编辑后上下文: {}",
+            content
+        );
+        assert!(content.contains("3\tCHANGED"), "上下文应包含修改后的第 3 行: {}", content);
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "line1\nline2\nCHANGED\nline4\nline5"
+        );
+    }
+
+    /// ask_user：输出包含选项列表
+    #[tokio::test]
+    async fn test_ask_user_with_options() {
+        let context = test_context(std::path::Path::new("."));
+        let args = serde_json::json!({
+            "question": "你想怎么做？",
+            "options": ["创建新项目", "添加功能", "其它（请说明）"]
+        });
+        let result = execute_ask_user(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("需要用户输入"), "应包含提示: {}", content);
+        assert!(content.contains("1. 创建新项目"), "应包含选项 1: {}", content);
+        assert!(content.contains("3. 其它（请说明）"), "应包含选项 3: {}", content);
     }
 }

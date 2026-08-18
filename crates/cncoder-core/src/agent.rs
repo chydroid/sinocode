@@ -5332,32 +5332,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
     /// 从模型本次输出中解析并同步任务步骤计划（任务进度栏的勾选式清单）。
     ///
-    /// 兼容两种声明方式：
+    /// 兼容多种声明方式：
     /// - `[task-step]步骤描述[/task-step]`：声明/更新有序步骤列表（可多个，按出现顺序）
     /// - `[task-current N]`：标记已完成步骤数（1..=len）
+    /// - 未使用标记时，回退解析「计划/步骤」段落中的编号列表或表格行（如「📌 实施计划（8 步）」后的 1. xxx / 1\txxx\t说明）
     /// 任一发生变化时向前端发射 TaskSteps 事件。
     async fn sync_task_steps(&mut self, content: &str) {
         if content.trim().is_empty() {
             return;
         }
-        let marker_open = "[task-step]";
-        let marker_close = "[/task-step]";
-        let mut new_steps: Vec<String> = Vec::new();
-        let mut rest = content;
-        while let Some(s) = rest.find(marker_open) {
-            let after = &rest[s + marker_open.len()..];
-            if let Some(e) = after.find(marker_close) {
-                let label = after[..e].trim();
-                if !label.is_empty() {
-                    new_steps.push(label.to_string());
-                }
-                rest = &after[e + marker_close.len()..];
-            } else {
-                break;
-            }
-        }
-
+        let mut new_steps: Vec<String> = Self::parse_task_step_markers(content);
         let mut current = self.state.task_current;
+
         let cur_open = "[task-current ";
         if let Some(s) = content.find(cur_open) {
             let after = &content[s + cur_open.len()..];
@@ -5366,6 +5352,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     current = n;
                 }
             }
+        }
+
+        // 未使用标记声明步骤时，回退解析「计划/步骤」段落；仅当尚无计划时生效，
+        // 避免后续普通编号列表（如总结要点）覆盖已建立的任务计划
+        if new_steps.is_empty() && self.state.task_steps.is_empty() {
+            new_steps = Self::parse_plan_section_steps(content);
         }
 
         let steps_changed = !new_steps.is_empty() && new_steps != self.state.task_steps;
@@ -5386,6 +5378,137 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 })
                 .await;
         }
+    }
+
+    /// 解析 `[task-step]...[/task-step]` 标记声明
+    fn parse_task_step_markers(content: &str) -> Vec<String> {
+        let marker_open = "[task-step]";
+        let marker_close = "[/task-step]";
+        let mut steps: Vec<String> = Vec::new();
+        let mut rest = content;
+        while let Some(s) = rest.find(marker_open) {
+            let after = &rest[s + marker_open.len()..];
+            if let Some(e) = after.find(marker_close) {
+                let label = after[..e].trim();
+                if !label.is_empty() {
+                    steps.push(label.to_string());
+                }
+                rest = &after[e + marker_close.len()..];
+            } else {
+                break;
+            }
+        }
+        steps
+    }
+
+    /// 从「计划/步骤」段落中回退解析编号列表或表格行（如「📌 实施计划（8 步）」）。
+    /// 仅在出现计划类标题后收集编号行，遇到非编号正文行即停止。
+    fn parse_plan_section_steps(content: &str) -> Vec<String> {
+        let mut steps: Vec<String> = Vec::new();
+        let mut in_plan_section = false;
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if !in_plan_section {
+                if Self::is_plan_section_header(line) {
+                    in_plan_section = true;
+                }
+                continue;
+            }
+            // 表格分隔行（|---|---|）跳过
+            if line.starts_with('|') && line.contains("---") {
+                continue;
+            }
+            if let Some(step) = Self::parse_numbered_step_line(line) {
+                if !steps.contains(&step) {
+                    steps.push(step);
+                }
+            } else if !line.starts_with('|') && !line.starts_with('-') && !line.starts_with('*') {
+                // 已收集到步骤后遇到普通正文行，结束段落
+                if !steps.is_empty() {
+                    break;
+                }
+            }
+        }
+        steps
+    }
+
+    /// 判断一行是否为「计划/步骤」段落标题
+    fn is_plan_section_header(line: &str) -> bool {
+        let lower = line.to_lowercase();
+        if line.chars().count() > 40 {
+            return false;
+        }
+        // 去除标题符号（#、📌 等）后判断
+        let trimmed = line
+            .trim()
+            .trim_start_matches(|c| c == '#' || c == ' ' || c == '📌' || c == '📋' || c == '📝' || c == '·');
+        // 编号列表项 / 项目符号 / 表格行不是标题（如「1. 这不是计划」）
+        let first_char = trimmed.chars().next();
+        if first_char.map_or(false, |c| c.is_ascii_digit() || c == '-' || c == '*' || c == '|') {
+            return false;
+        }
+        // 否定语境（「这不是计划」「计划外」等）不是标题
+        if lower.contains("不是计划")
+            || lower.contains("非计划")
+            || lower.contains("计划外")
+            || lower.contains("按计划")
+            || lower.contains("按照计划")
+            || lower.contains("计划中")
+            || lower.contains("无需计划")
+        {
+            return false;
+        }
+        // 关键词出现在标题开头（前 16 字符内，覆盖 "Task Plan" 等英文标题）
+        let head: String = trimmed.chars().take(16).collect();
+        let head_lower = head.to_lowercase();
+        let has_head_keyword = ["计划", "步骤", "任务分解", "实施步骤", "执行步骤", "task plan", "plan", "steps", "实施计划", "执行计划"]
+            .iter()
+            .any(|kw| head_lower.contains(*kw));
+        if has_head_keyword {
+            return true;
+        }
+        // 兜底：整行含关键词且以标题符号结尾（如「📌 实施计划（8 步）」）
+        let has_keyword = lower.contains("计划")
+            || lower.contains("步骤")
+            || lower.contains("任务分解")
+            || lower.contains("plan");
+        let ends_with_title = trimmed.ends_with('：')
+            || trimmed.ends_with(':')
+            || trimmed.ends_with('）')
+            || trimmed.ends_with(')')
+            || trimmed.ends_with('步');
+        has_keyword && ends_with_title
+    }
+
+    /// 解析编号步骤行：支持 `1. xxx` / `1、xxx` / `1) xxx` / `1\t内容\t说明` / `| 1 | 内容 | 说明`
+    fn parse_numbered_step_line(line: &str) -> Option<String> {
+        let trimmed = line.trim().trim_start_matches('|').trim();
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == 0 {
+            return None;
+        }
+        let rest = &trimmed[i..];
+        let sep = rest.chars().next()?;
+        if !matches!(sep, '.' | '、' | ')' | '）' | '．' | ' ' | '\t' | '|') {
+            return None;
+        }
+        let after = rest[sep.len_utf8()..].trim().trim_start_matches('|').trim();
+        if after.is_empty() {
+            return None;
+        }
+        // 表格行取第一个分隔符前的内容列（如 "1\t内容\t说明" 取 "内容"）
+        let cell = after.split(['\t', '|']).next().unwrap_or(after).trim();
+        if cell.is_empty() || cell.contains("---") || cell.chars().count() > 80 {
+            return None;
+        }
+        Some(cell.to_string())
     }
 
     /// 批准当前计划，切换到执行模式并逐步执行计划步骤
@@ -15425,5 +15548,93 @@ mod tests {
             MAX_CONTEXT_LIMIT_RETRIES >= lower && MAX_CONTEXT_LIMIT_RETRIES <= upper,
             "MAX_CONTEXT_LIMIT_RETRIES 应在 3-10 之间"
         );
+    }
+
+    // ===================================================================
+    // 任务步骤解析测试（任务进度条驱动）
+    // ===================================================================
+
+    /// 解析 `[task-step]` 标记
+    #[test]
+    fn test_parse_task_step_markers() {
+        let content = "[task-step]分析项目结构[/task-step][task-step]实现功能一[/task-step][task-step]验证功能一效果[/task-step]";
+        let steps = AgentLoop::parse_task_step_markers(content);
+        assert_eq!(steps, vec!["分析项目结构", "实现功能一", "验证功能一效果"]);
+    }
+
+    /// 标记为空或未闭合时忽略
+    #[test]
+    fn test_parse_task_step_markers_empty_and_unclosed() {
+        let content = "[task-step][/task-step][task-step]有效步骤[/task-step][task-step]未闭合";
+        let steps = AgentLoop::parse_task_step_markers(content);
+        assert_eq!(steps, vec!["有效步骤"]);
+    }
+
+    /// 回退解析「📌 实施计划」编号表格（用户实测场景：8 步表格）
+    #[test]
+    fn test_parse_plan_section_steps_table() {
+        let content = "\
+📌 实施计划（8 步）
+步骤\t内容\t说明
+1\tBug 修复\t在分发块中补全 6 个缺失的 handler 调用
+2\t图片叠加\t在底图上叠加其他图片，支持位置/大小/透明度调节
+3\t文字添加\t在图片指定位置添加自定义文字（字体/大小/颜色/位置）
+4\t透明度调节\t调整输出图片整体透明度
+5\t背景移除\t基础版白底/指定颜色背景移除（可调阈值）
+6\t批量预设尺寸\t一键导出多种常用尺寸（favicon、社交媒体头像等）
+7\tICO 尺寸选择\t在格式转换选择 ICO 时，显示多选框让用户勾选所需尺寸
+8\t完整性检查\t验证所有功能是否正常工作
+开始执行...";
+        let steps = AgentLoop::parse_plan_section_steps(content);
+        assert_eq!(steps.len(), 8, "应解析出 8 个步骤，实际: {:?}", steps);
+        assert_eq!(steps[0], "Bug 修复");
+        assert_eq!(steps[1], "图片叠加");
+        assert_eq!(steps[7], "完整性检查");
+    }
+
+    /// 回退解析编号列表（1. xxx 格式）
+    #[test]
+    fn test_parse_plan_section_steps_numbered_list() {
+        let content = "\
+执行步骤：
+1. 分析项目结构
+2. 实现功能一
+3. 验证功能一效果
+4. 更新版本和 Readme";
+        let steps = AgentLoop::parse_plan_section_steps(content);
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0], "分析项目结构");
+        assert_eq!(steps[3], "更新版本和 Readme");
+    }
+
+    /// 无计划标题时不误解析普通正文
+    #[test]
+    fn test_parse_plan_section_steps_ignores_plain_text() {
+        let content = "这是普通正文\n1. 这不是计划\n2. 只是列表";
+        let steps = AgentLoop::parse_plan_section_steps(content);
+        assert!(steps.is_empty(), "无计划标题时不应解析出步骤");
+    }
+
+    /// 计划标题识别
+    #[test]
+    fn test_is_plan_section_header() {
+        assert!(AgentLoop::is_plan_section_header("📌 实施计划（8 步）"));
+        assert!(AgentLoop::is_plan_section_header("执行步骤："));
+        assert!(AgentLoop::is_plan_section_header("Task Plan"), "Task Plan 应识别为计划标题");
+        assert!(!AgentLoop::is_plan_section_header("1. 这不是计划"));
+        assert!(!AgentLoop::is_plan_section_header("这不是计划"));
+        assert!(!AgentLoop::is_plan_section_header("这是一段很长的普通正文，不包含任何计划关键词，长度也超过四十个字符的限制，所以不会被误判为计划标题"));
+    }
+
+    /// 编号步骤行解析：支持多种分隔符与表格单元格
+    #[test]
+    fn test_parse_numbered_step_line() {
+        assert_eq!(AgentLoop::parse_numbered_step_line("1. 分析项目"), Some("分析项目".to_string()));
+        assert_eq!(AgentLoop::parse_numbered_step_line("2、实现功能"), Some("实现功能".to_string()));
+        assert_eq!(AgentLoop::parse_numbered_step_line("3) 验证效果"), Some("验证效果".to_string()));
+        assert_eq!(AgentLoop::parse_numbered_step_line("1\tBug 修复\t说明"), Some("Bug 修复".to_string()));
+        assert_eq!(AgentLoop::parse_numbered_step_line("| 1 | 内容 | 说明 |"), Some("内容".to_string()));
+        assert_eq!(AgentLoop::parse_numbered_step_line("普通文本"), None);
+        assert_eq!(AgentLoop::parse_numbered_step_line("1"), None);
     }
 }
