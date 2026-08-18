@@ -6885,9 +6885,32 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     match r {
                         Ok(result) => result,
                         Err(_) => {
-                            // 路由流式推理超时，回退到路由非流式推理
+                            // 路由流式推理超时，回退到路由非流式推理（同样带取消 + 超时保护，
+                            // 避免非流式调用（router.route_and_chat）在连接阶段挂起时无法取消/超时，
+                            // 否则仍会卡到外层 1800s 总超时）
                             warn!("路由流式推理超时（{}秒），回退到路由非流式推理", self.config.inference_timeout_secs);
-                            self.try_route_non_stream_inference(&user_input_owned, request).await
+                            tokio::select! {
+                                biased;
+                                _ = cancel_token.cancelled() => {
+                                    info!("推理被用户取消（step_infer router 非流式回退）");
+                                    return Err(CoreError::Internal("推理已被用户取消".to_string()));
+                                }
+                                r2 = tokio::time::timeout(
+                                    inference_timeout,
+                                    self.try_route_non_stream_inference(&user_input_owned, request),
+                                ) => {
+                                    match r2 {
+                                        Ok(result) => result,
+                                        Err(_) => {
+                                            warn!("路由非流式推理超时（{}秒），终止本次推理", self.config.inference_timeout_secs);
+                                            return Err(CoreError::Internal(format!(
+                                                "路由推理超时（{}秒），请检查网络连接或模型配置",
+                                                self.config.inference_timeout_secs
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
