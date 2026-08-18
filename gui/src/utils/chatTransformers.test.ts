@@ -331,6 +331,54 @@ describe("appendEvents", () => {
     expect((assistants[0] as Extract<ChatDisplayItem, { type: "assistant" }>).content.trimStart().startsWith("<summary-start>")).toBe(false);
   });
 
+  it("流式阶段：工具调用后流出的正文以 likelySummary=true 标识（供总结动画显示）", () => {
+    // 工具调用后正在流式输出总结正文（尚未 done），streaming 结果应带 likelySummary=true
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "tool_call_started", tool_name: "read_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "read_file", success: true }),
+      makeEvent({ type: "token", content: "Bug已修复！" }),
+      makeEvent({ type: "token", content: "问题已解决" }),
+    ]);
+    expect(result.streaming?.content).toContain("Bug已修复！");
+    expect(result.streaming?.likelySummary).toBe(true);
+  });
+
+  it("流式阶段：无工具调用的纯问答，likelySummary 为 undefined（不误判为总结）", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "token", content: "你好" }),
+    ]);
+    expect(result.streaming?.likelySummary).toBeUndefined();
+  });
+
+  it("rebuildDisplayItemsFromEvents：执行过工具调用的会话，最后一个助手消息注入 <summary-start>", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "user", content: "帮我改一个功能" }),
+      makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "edit_file", success: true }),
+      makeEvent({ type: "token", content: "功能添加完成！" }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants.length).toBeGreaterThan(0);
+    const last = assistants[assistants.length - 1];
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(true);
+  });
+
+  it("rebuildDisplayItemsFromEvents：纯问答会话不注入 <summary-start>", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "user", content: "2+2=?" }),
+      makeEvent({ type: "token", content: "答案是 4" }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    const last = assistants[assistants.length - 1];
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(false);
+  });
+
   it("tool_call_finished 通过 toolIdx 精确匹配更新状态", () => {
     const toolIdx = new Map<string, number>();
     const initial: ChatDisplayItem[] = [

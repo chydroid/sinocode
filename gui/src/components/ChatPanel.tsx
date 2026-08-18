@@ -522,6 +522,7 @@ interface MessageItemProps {
   item: ChatDisplayItem;
   index: number;
   isStreaming: boolean;
+  streamingLikelySummary?: boolean;
   isExpanded: boolean;
   onToggleExpand: (id: string) => void;
   onApproval: (approved: boolean, approveAll?: boolean) => void;
@@ -570,18 +571,22 @@ function SummaryDivider() {
 const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   content,
   isStreaming,
+  streamingLikelySummary,
 }: {
   content: string;
   isStreaming: boolean;
+  streamingLikelySummary?: boolean;
 }) {
   const [collapsed, setCollapsed] = useState(true);
   const isSummary = isTaskSummaryContent(content);
   const lines = content.split("\n");
   // 总结内容不折叠；其他长文本完成后才按行数折叠
   const isLong = !isStreaming && !isSummary && lines.length > COLLAPSE_LINE_THRESHOLD;
+  // 流式阶段无法读取 <summary-start>（run 结束才注入），用 likelySummary 提前判定总结流式态
+  const streamingSummary = isStreaming && (isSummary || streamingLikelySummary);
 
   // —— 总结流式态：显示「正在生成任务完成总结」动画，不展示原始文本
-  if (isSummary && isStreaming) {
+  if (streamingSummary) {
     return (
       <div className="flex items-center gap-2 text-xs text-text-secondary py-1.5 fade-in">
         <FiLoader className="w-3.5 h-3.5 text-accent animate-spin" />
@@ -919,7 +924,7 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
 });
 
 const MessageItem = memo(
-  ({ item, index, isStreaming, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback }: MessageItemProps) => {
     const { t } = useI18n();
     switch (item.type) {
       case "user": {
@@ -960,7 +965,11 @@ const MessageItem = memo(
                   isStreaming={!!isStreaming}
                 />
               )}
-              <CollapsibleAssistantContent content={item.content} isStreaming={!!isStreaming} />
+              <CollapsibleAssistantContent
+                content={item.content}
+                isStreaming={!!isStreaming}
+                streamingLikelySummary={streamingLikelySummary}
+              />
             </div>
             {assistantTime && !isStreaming && (
               <span className="mt-0.5 text-[10px] text-text-tertiary select-none">{assistantTime}</span>
@@ -3131,6 +3140,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                     item={typedItem}
                     index={index}
                     isStreaming={index === streamingIdx}
+                    streamingLikelySummary={
+                      index === streamingIdx
+                        ? activeSession.streamingAssistant?.likelySummary
+                        : undefined
+                    }
                     isExpanded={expandedTools.has(
                       typedItem.type === "tool_call" ? callId : ""
                     )}

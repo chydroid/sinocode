@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.94] - 2026-08-18
+
+### 修复
+- **总结流式阶段不再裸露原始 Markdown**：`<summary-start>` 标志只在 run 结束时注入，导致总结流式输出期间判断不出是总结、直接把原始 Markdown 逐字展示。现为流式助手消息增加 `likelySummary` 判定——只要正文出现在工具调用之后，流式期间即显示「正在生成任务完成总结…」旋转动画，完成后仍一次性渲染「分隔线 + 结构化 Markdown」，全程不再出现未格式化的原始文本
+- **会话重载路径也按标志识别历史总结**：此前标志注入只发生在实时流式的 `appendEvents`，重载历史会话时无法识别总结。现 `rebuildDisplayItemsFromEvents` 同样为「工具调用之后流出」的最后助手消息补上 `<summary-start>`，历史总结也能正确显示分隔线；并修正「工具调用前的中间陈述被误判为总结」的边界问题
+- **列表粘连 bug**：总结中编号/项目列表末尾的结束语（如「这是一个功能非常全面的 Web 图片处理工具了！」）被 LLM 直接粘在最后一个列表项之后，导致被误当成新增列表项（如把 18 个功能误数成 19 个）。系统提示词已强制要求「列表与结束语之间必须用空行隔开、独立成段」（覆盖 context.rs 与 agent.rs 各注入收尾提示）
+
+### 测试
+- `chatTransformers` 单测新增 5 项：流式阶段 `likelySummary` 判定、纯问答不误判、rebuild 路径注入标志、纯问答 rebuild 不注入；连同既有共 33 个全部通过。前端 `tsc --noEmit` 通过
+
 ## [1.0.93] - 2026-08-18
 
 ### 修复

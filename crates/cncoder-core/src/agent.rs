@@ -7795,6 +7795,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             .await;
                         self.messages.push(ChatMessage::user(
                             "请继续执行任务。如果你已经完成了任务，请用 `<summary-start>` 和 `</summary-end>` 包裹的方式输出规范 Markdown 总结（`## 任务完成` 标题 + 列表/加粗分区）总结完成的内容；\
+                             列表结束后若有结束语，必须先空一行再独立成段，禁止把结束语粘贴在最后一个列表项后面或紧邻的下一行；\
                              如果任务还未完成，请使用工具继续工作。",
                         ));
                         self.transition_to(AgentState::BuildingPrompt, None);
@@ -12465,7 +12466,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 let nudge = format!(
                     "你已达到最大迭代次数（{}轮）。请立即用 `<summary-start>` 和 `</summary-end>` 包裹的方式输出规范 Markdown 总结（`## 任务完成` 标题 + 列表/加粗分区，一行一类）总结你的工作进度，\
                      如果任务已完成请给出最终结果；如果未完成，请说明已完成的部分\
-                     和剩余的工作。不要再调用工具。",
+                     和剩余的工作。列表结束后若有结束语，必须先空一行再独立成段，禁止把结束语粘贴在最后一个列表项后面或紧邻的下一行。不要再调用工具。",
                     self.config.max_iterations
                 );
                 self.messages.push(ChatMessage::user(&nudge));

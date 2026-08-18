@@ -62,11 +62,16 @@ export function rebuildDisplayItemsFromEvents(
   // 用数组累积 token/thinking 文本，避免 += 在长会话上的 O(n²) 字符串复制。
   // flush 时一次性 join 为最终字符串。
   let currentBuilder: StreamingBuilder | null = null;
+  // 会话范围内是否执行过工具调用：用于把工具调用之后的助手消息判定为「任务完成总结」
+  let sawToolCall = false;
+  // 记录「工具调用之后流出」的助手消息在 items 中的索引（即任务总结），用于结束时光注 <summary-start>
+  let summaryAssistantIdx = -1;
 
   const flushAssistant = () => {
     if (!currentBuilder) return;
     const content = currentBuilder.contentParts.join("");
     const reasoning = currentBuilder.reasoningParts.join("");
+    const isLikelySummary = !!currentBuilder.likelySummary;
     currentBuilder = null;
     const hasContent = content.trim().length >= 2;
     const hasReasoning = reasoning.trim().length >= 2;
@@ -74,6 +79,8 @@ export function rebuildDisplayItemsFromEvents(
       items.push(
         flushStreamingToItem({ content, reasoning }, new Date().toISOString())
       );
+      // 该助手消息出现在工具调用之后 → 它就是任务总结
+      if (isLikelySummary) summaryAssistantIdx = items.length - 1;
     }
   };
 
@@ -87,6 +94,7 @@ export function rebuildDisplayItemsFromEvents(
         if (!currentBuilder) {
           currentBuilder = { contentParts: [], reasoningParts: [] };
         }
+        if (sawToolCall) currentBuilder.likelySummary = true;
         currentBuilder.contentParts.push(event.content || "");
         break;
       case "thinking":
@@ -97,6 +105,7 @@ export function rebuildDisplayItemsFromEvents(
         break;
       case "tool_call_started": {
         flushAssistant();
+        sawToolCall = true;
         const toolName = event.tool_name || "";
         const hasRunningSameTool = items.some(
           (it) => it.type === "tool_call" && it.tool_name === toolName && it.status === "running"
@@ -208,6 +217,21 @@ export function rebuildDisplayItemsFromEvents(
 
   flushAssistant();
 
+  // ── 重载路径的 <summary-start> 标志 ──
+  // 会话重载（rebuild）时，为「工具调用之后流出」的那条助手消息补上标志，从而使历史总结
+  // 也能仅凭该确定性标志被识别为「任务完成总结」，而不依赖标题开头或模型是否真的输出了标志。
+  // 仅标记真正出现在工具调用之后的助手消息（summaryAssistantIdx），避免把工具调用前的中间
+  // 陈述误判为总结；模型已输出该标志时不再重复注入。
+  if (summaryAssistantIdx !== -1) {
+    const last = items[summaryAssistantIdx];
+    if (last.type === "assistant" && !last.content.trimStart().startsWith("<summary-start>")) {
+      items[summaryAssistantIdx] = {
+        ...last,
+        content: `<summary-start>\n${last.content}`,
+      };
+    }
+  }
+
   // 确保 task_summary 始终在末尾
   const items2 = items.filter((item) => {
     if (item.type === "user" || item.type === "system" || item.type === "error" || item.type === "warning") {
@@ -223,19 +247,35 @@ export function rebuildDisplayItemsFromEvents(
     const [summary] = items2.splice(summaryIdx, 1);
     items2.push(summary);
   }
+
   return items2;
 }
 
 /// 流式助手消息的中间状态：content 为正文，reasoning 为思考过程
-export type StreamingAssistant = { content: string; reasoning: string };
+/// likelySummary：仅用于流式阶段，表示当前这条正文消息出现在工具调用之后
+/// （即多步骤任务接近尾声、正在输出任务总结）。此时前端显示「正在生成任务完成总结…」
+/// 动画而非原始 Markdown；run 结束时由 done 分支为最终条目补上 `<summary-start>` 标志。
+export type StreamingAssistant = {
+  content: string;
+  reasoning: string;
+  likelySummary?: boolean;
+};
 
 /// 流式累积的内部构造器：用数组收集 token/thinking 片段，
 /// 避免对逐渐增长的字符串反复 += 触发 O(n²) 复制。flush 时一次性 join。
-type StreamingBuilder = { contentParts: string[]; reasoningParts: string[] };
+type StreamingBuilder = {
+  contentParts: string[];
+  reasoningParts: string[];
+  likelySummary?: boolean;
+};
 
 /// 将构造器归一化为 StreamingAssistant（join 数组为字符串）
 function builderToStreaming(b: StreamingBuilder): StreamingAssistant {
-  return { content: b.contentParts.join(""), reasoning: b.reasoningParts.join("") };
+  return {
+    content: b.contentParts.join(""),
+    reasoning: b.reasoningParts.join(""),
+    likelySummary: b.likelySummary,
+  };
 }
 
 /// 将 StreamingAssistant 转回构造器（用于 appendEvents 接续上一次的累积）
@@ -243,6 +283,7 @@ function streamingToBuilder(s: StreamingAssistant): StreamingBuilder {
   return {
     contentParts: s.content.length > 0 ? [s.content] : [],
     reasoningParts: s.reasoning.length > 0 ? [s.reasoning] : [],
+    likelySummary: s.likelySummary,
   };
 }
 
@@ -296,6 +337,8 @@ export function appendEvents(
         break;
       case "token":
         if (!currentBuilder) currentBuilder = { contentParts: [], reasoningParts: [] };
+        // 正文在工具调用之后到来 → 判定为正在生成任务总结，流式阶段据此显示总结动画
+        if (sawToolCall) currentBuilder.likelySummary = true;
         currentBuilder.contentParts.push(event.content || "");
         break;
       case "thinking":
