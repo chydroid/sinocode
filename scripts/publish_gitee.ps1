@@ -25,30 +25,89 @@ if (-not $exePath) {
 $size = (Get-Item $exePath).Length
 Write-Output ("安装包: {0} ({1} bytes)" -f $exePath, $size)
 
-# 读取 CHANGELOG 首段作为 release 说明
-$changelog = Get-Content (Join-Path $repoRoot "CHANGELOG.md") -Raw
+# ── 读取 CHANGELOG 首段作为 release 说明 ──
+# 必须显式按 UTF-8 解码：Windows PowerShell 5.1 的 Get-Content -Raw 默认按系统 ANSI 代码页
+#（中文系统为 GBK/CP936）读取，而 CHANGELOG.md 是 UTF-8 无 BOM，二者不匹配会把中文读成乱码。
+$changelogPath = Join-Path $repoRoot "CHANGELOG.md"
+$changelog = [System.IO.File]::ReadAllText($changelogPath, [System.Text.Encoding]::UTF8)
 $match = [regex]::Match($changelog, "(?s)## \[$Version\].*?(?=\n## \[|\z)")
-$body = if ($match.Success) { $match.Value } else { "CnCoder $Version" }
+$body = if ($match.Success) { $match.Value.TrimEnd("`r", "`n") } else { "CnCoder $Version" }
 
-# 1) 尝试创建 release（若存在同名则跳过）
-$createBody = @{
+# ── Helper：以 UTF-8 字节显式发送 JSON body（POST/PATCH），杜绝中文乱码 + 网关拦截 ──
+# 1) 编码：正文读取显式按 UTF-8 解码、发送用 UTF-8 无 BOM 临时文件作为请求体，保证字节级 UTF-8。
+# 2) 网关：.NET HttpClient / Invoke-RestMethod 直接发送含中文的 body 时，Gitee 前端的 ADAS 网关
+#    会偶发返回 400 Bad Request（HTML），且可重复性差；改用系统自带 curl.exe（C:\Windows\System32\curl.exe，
+#    显式带 .exe 后缀以避开 PS5.1 的 curl 别名 → Invoke-WebRequest），实测能稳定穿透网关。
+# 3) 容错：网关对中文请求偶发 400，故自动重试 MaxAttempt 次，2xx 才返回成功。
+function Invoke-GiteeJson {
+  param(
+    [string]$Method,
+    [string]$Uri,
+    $Payload,
+    [int]$MaxAttempt = 5
+  )
+  $tmp = [System.IO.Path]::GetTempFileName()
+  try {
+    $json = $Payload | ConvertTo-Json -Depth 8
+    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    $ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    $code = 0; $respBody = ""
+    for ($i = 1; $i -le $MaxAttempt; $i++) {
+      $out = & curl.exe -sS -o - -w "`n`nHTTPCODE:%{http_code}" -X $Method `
+        -H "Authorization: token $token" `
+        -H "User-Agent: $ua" `
+        -H "Accept: application/json" `
+        -H "Content-Type: application/json" `
+        --data-binary "@$tmp" "$Uri"
+      if ($out -is [array]) { $out = $out -join "`n" }
+      $outStr = [string]$out
+      $m = [regex]::Match($outStr, "HTTPCODE:(\d+)$")
+      if ($m.Success) { $code = [int]$m.Groups[1].Value }
+      $respBody = $outStr -replace "`r?`n`r?`n?HTTPCODE:\d+$", ""
+      if ($code -ge 200 -and $code -lt 300) {
+        return @{ Success = $true; Status = $code; Body = $respBody; Attempt = $i }
+      }
+      if ($i -lt $MaxAttempt) { Start-Sleep -Seconds 3 }
+    }
+    return @{ Success = $false; Status = $code; Body = $respBody; Attempt = $MaxAttempt }
+  } finally {
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+  }
+}
+
+# ── 1) 优先查询 tag 对应 release：存在则更新 body（顺手修正历史乱码），不存在则创建 ──
+$existingRel = $null
+try {
+  $existingRel = Invoke-RestMethod -Method Get -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases/tags/$Tag" -Headers $headers
+} catch {
+  $existingRel = $null
+}
+
+$releasePayload = @{
   tag_name = $Tag
   name = "CnCoder v$Version"
   body = $body
   target_commitish = "master"
   draft = $false
   prerelease = $false
-} | ConvertTo-Json
-$release = $null
-try {
-  $release = Invoke-RestMethod -Method Post -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases" -Headers $headers -ContentType "application/json;charset=UTF-8" -Body $createBody
-  Write-Output ("已创建 release: {0} (id={1})" -f $Tag, $release.id)
-} catch {
-  Write-Output "创建 release 失败（可能已存在），尝试查询现有 release"
-  $all = Invoke-RestMethod -Method Get -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases?per_page=100" -Headers $headers
-  $release = $all | Where-Object { $_.tag_name -eq $Tag } | Select-Object -First 1
-  if (-not $release) { Write-Error "无法创建或找到 release $Tag"; exit 1 }
-  Write-Output ("复用现有 release: {0}" -f $release.id)
+}
+if ($existingRel) {
+  $rid = [string]$existingRel.id
+  $update = Invoke-GiteeJson -Method "Patch" -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases/$rid" -Payload $releasePayload
+  if ($update.Success) {
+    Write-Output ("已更新 release body（id={0}）" -f $rid)
+  } else {
+    Write-Warning ("更新 release body 失败 HTTP {0}: {1}（继续走上传流程）" -f $update.Status, $update.Body)
+  }
+  $release = $existingRel
+} else {
+  $create = Invoke-GiteeJson -Method "Post" -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases" -Payload $releasePayload
+  if (-not $create.Success) {
+    Write-Error ("创建 release 失败 HTTP {0}: {1}" -f $create.Status, $create.Body)
+    exit 1
+  }
+  $release = $create.Body | ConvertFrom-Json
+  Write-Output ("已创建 release: {0}（id={1}）" -f $Tag, $release.id)
 }
 
 # 2) 幂等上传：若已存在同名资产则先删除
@@ -72,6 +131,7 @@ $uploadUrl = "$baseUrl`?access_token=$token"
 Write-Output ("上传 URL: {0}" -f $uploadUrl)
 Add-Type -AssemblyName System.Net.Http
 $client = New-Object System.Net.Http.HttpClient
+$client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 $multipart = New-Object System.Net.Http.MultipartFormDataContent
 $fs = [System.IO.File]::OpenRead($exePath)
 $fileContent = New-Object System.Net.Http.StreamContent($fs)
