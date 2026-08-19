@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.106] - 2026-08-20
+
+### 修复
+- **任务进度条不及时更新（根因修复）**：此前任务进度条仅依赖模型输出 `[task-step]`/`[task-current N]` 标记更新，模型调用 `todo_write` 工具后不再输出标记时进度条会停滞不更新（任务全部完成仍显示 0 完成）。本次在 `todo_write` 工具执行成功后自动解析 todos 列表：提取任务描述作为步骤、统计 `completed` 状态作为完成数，实时发射 `TaskSteps` 事件驱动进度条更新；支持 `merge=true` 部分更新（按描述匹配更新状态、新任务追加到末尾），并新增 `task_step_statuses` 状态字段持久化合并进度。同时修复 `execute_todo_write` 只读取 `content` 字段、模型输出 `description` 字段时全部显示"未命名任务"的问题（现兼容两种字段名）
+- **任务总结编号列表被拆行**：模型把有序列表编号与正文分行输出（如 `1` 独占一行、正文在下一行）时，CommonMark 无法识别为列表项导致逐行断裂。`preprocessMarkdown` 新增规则：行首孤立编号（`1` 或 `1.` 独占一行）与下一行正文合并为有序列表项（`1. 正文`），且编号后跟空行时不合并避免误伤
+
+### 测试
+- 新增 `test_todo_write_full_list_syncs_task_steps`、`test_todo_write_content_field_syncs_task_steps`、`test_todo_write_merge_partial_update`、`test_todo_write_empty_no_event` 4 个后端回归测试；新增「孤立编号与正文合并」3 个前端测试；cncoder-core 1808 个、cncoder-tools 756 个、前端 184 个测试全部通过
+
 ## [1.0.105] - 2026-08-19
 
 ### 新增

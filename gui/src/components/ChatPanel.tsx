@@ -37,6 +37,13 @@ import type { SessionDetail, SessionMetadata, SymbolInfo, RefCandidate } from ".
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { accessibleClick } from "../utils/a11y";
+import {
+  preprocessMarkdown,
+  isTaskSummaryContent,
+  splitSummaryContent,
+  stripSummaryMarkers,
+  stripTaskStepMarkers,
+} from "../utils/summary";
 import { extractFilePaths } from "./Editor";
 import {
   type ChatDisplayItem,
@@ -269,22 +276,7 @@ interface ChatSession {
   isLoading: boolean;
 }
 
-/// 预处理 Markdown 内容：
-/// - 标题 `###xxx` 无空格 → `### xxx`（CommonMark 要求 # 后必须有空格才识别为标题）
-/// - 行首中文序号 "数字、" → 标准 Markdown 有序列表 "数字. "
-/// - 行首 "数字." 后无空格 → 补空格
-/// - 中文后紧跟编号项（如 "功能5. 测试验证"）→ 补换行，避免列表项被上一行吞并
-/// - 中文后紧跟无序列表项（如 "迁移- PSR-4"）→ 补换行
-function preprocessMarkdown(text: string): string {
-  text = text.replace(/^(#{1,6})(?!#)(?=\S)/gm, "$1 ");
-  text = text.replace(/^(\d+)[、]/gm, "$1. ");
-  text = text.replace(/^(\d+\.)(?! )/gm, "$1 ");
-  text = text.replace(/([\u4e00-\u9fa5])(\d+\.\s)/g, "$1\n$2");
-  text = text.replace(/([\u4e00-\u9fa5])(\d+、)/g, "$1\n$2");
-  text = text.replace(/([\u4e00-\u9fa5])-\s/g, "$1\n- ");
-  return text;
-}
-
+/// 预处理 Markdown 内容（实现见 ../utils/summary）
 const MarkdownContent = memo(({ content }: { content: string }) => {
   const { isDark } = useTheme();
   const processed = useMemo(() => preprocessMarkdown(content), [content]);
@@ -559,30 +551,6 @@ interface MessageItemProps {
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
 const COLLAPSE_LINE_THRESHOLD = 30;
 
-/// 判断是否为「任务完成总结」：以 LLM 输出的确定性总结标志 `<summary-start>` 开头。
-/// 由后端兜底在 run 结束时为任务总结补上该标志，因此无论总结以何种文案开头都能被识别。
-function isTaskSummaryContent(content: string): boolean {
-  return content.trimStart().startsWith("<summary-start>");
-}
-
-/// 移除 LLM 输出包裹总结内容的确定性标志标签，仅保留内部 Markdown
-/// 兼容 `<summary-end>` 与 `</summary-end>` 两种写法（部分模型省略结束斜杠），
-/// 且无论标签出现在内容何处都剥离（模型可能在标签后残留换行或多余内容）
-function stripSummaryMarkers(content: string): string {
-  return content
-    .replace(/^\s*<summary-start>\s*/g, "")
-    .replace(/<\/?summary-end>\s*/g, "");
-}
-
-/// 移除任务步骤声明标记（[task-step]/[/task-step]/[task-current N]）。
-/// 这些标记由后端解析驱动「任务进度」进度条，不应原样显示在聊天正文里。
-function stripTaskStepMarkers(content: string): string {
-  return content
-    .replace(/\[task-step\]/g, "")
-    .replace(/\[\/task-step\]/g, "")
-    .replace(/\[task-current \d+\]/g, "");
-}
-
 /// 总结内容前的美化分隔线：左侧 16x16 logo + 渐变细线
 function SummaryDivider() {
   return (
@@ -609,6 +577,7 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
 }) {
   const [collapsed, setCollapsed] = useState(true);
   const isSummary = isTaskSummaryContent(content);
+  const summaryParts = isSummary ? splitSummaryContent(content) : null;
   const lines = content.split("\n");
   // 总结内容不折叠；其他长文本完成后才按行数折叠
   const isLong = !isStreaming && !isSummary && lines.length > COLLAPSE_LINE_THRESHOLD;
@@ -634,10 +603,15 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
             {stripTaskStepMarkers(content)}
             <span className="streaming-cursor" />
           </p>
-        ) : isSummary ? (
+        ) : isSummary && summaryParts ? (
           <>
+            {summaryParts.leadIn && (
+              <MarkdownContent content={stripTaskStepMarkers(summaryParts.leadIn)} />
+            )}
             <SummaryDivider />
-            <MarkdownContent content={stripSummaryMarkers(stripTaskStepMarkers(content))} />
+            <MarkdownContent
+              content={stripSummaryMarkers(stripTaskStepMarkers(summaryParts.body))}
+            />
           </>
         ) : (
           <MarkdownContent content={stripTaskStepMarkers(content)} />

@@ -11915,7 +11915,9 @@ async fn execute_todo_write(
     // 格式化任务列表
     let mut output = String::from("任务列表已更新:\n");
     for todo in todos.iter() {
+        // 兼容 description/content 两种字段名（模型输出可能用任意一种）
         let content = todo.get("content")
+            .or_else(|| todo.get("description"))
             .and_then(|v| v.as_str())
             .unwrap_or("未命名任务");
         let status = todo.get("status")

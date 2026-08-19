@@ -1621,6 +1621,10 @@ pub struct AgentLoopState {
     pub task_steps: Vec<String>,
     #[serde(default)]
     pub task_current: usize,
+    /// 任务步骤状态（与 task_steps 平行，值: pending/in_progress/completed）
+    /// 由 todo_write 工具同步，用于合并更新时准确计算已完成步数
+    #[serde(default)]
+    pub task_step_statuses: Vec<String>,
 
     /// Hook 管理器（可选，用于在 Agent 执行过程中触发 Hooks）
     #[serde(skip)]
@@ -1816,6 +1820,7 @@ impl Default for AgentLoopState {
             hook_manager: None,
             task_steps: Vec::new(),
             task_current: 0,
+            task_step_statuses: Vec::new(),
             total_input_tokens: 0,
             total_output_tokens: 0,
             total_cost_usd: 0.0,
@@ -2226,6 +2231,7 @@ impl AgentLoop {
                 hook_manager: None,
                 task_steps: Vec::new(),
                 task_current: 0,
+                task_step_statuses: Vec::new(),
                 total_input_tokens: 0,
                 total_output_tokens: 0,
                 total_cost_usd: 0.0,
@@ -2361,6 +2367,7 @@ impl AgentLoop {
             hook_manager: None,
             task_steps: self.state.task_steps.clone(),
             task_current: self.state.task_current,
+            task_step_statuses: self.state.task_step_statuses.clone(),
             total_input_tokens: self.state.total_input_tokens,
             total_output_tokens: self.state.total_output_tokens,
             total_cost_usd: self.state.total_cost_usd,
@@ -2424,6 +2431,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             hook_manager,
             task_steps: saved.task_steps,
             task_current: saved.task_current,
+            task_step_statuses: saved.task_step_statuses,
             total_input_tokens: saved.total_input_tokens,
             total_output_tokens: saved.total_output_tokens,
             total_cost_usd: saved.total_cost_usd,
@@ -4027,6 +4035,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 let result = self.executor.execute(tool_name, &args).await;
                 match result {
                     Ok(exec_result) => {
+                        // todo_write 是任务列表的权威来源：成功后同步任务进度条，
+                        // 确保模型调用 todo_write 后进度实时更新（不依赖后续 [task-step] 标记）
+                        if tool_name == "todo_write" && exec_result.success {
+                            self.sync_task_steps_from_todo_write(&args).await;
+                        }
                         let raw_content = if exec_result.success {
                             // E2: 工具成功，归零连续失败计数
                             self.state.consecutive_tool_failures = 0;
@@ -5381,10 +5394,95 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let steps_changed = !new_steps.is_empty() && new_steps != self.state.task_steps;
         if steps_changed {
             self.state.task_steps = new_steps;
+            // 步骤列表被模型标记重建时，清空 todo_write 同步的状态数组，
+            // 避免后续 merge 更新基于过期状态计算完成数
+            self.state.task_step_statuses.clear();
         }
         let current_changed = current != self.state.task_current;
         if current_changed {
             self.state.task_current = current;
+        }
+
+        if (steps_changed || current_changed) && !self.state.task_steps.is_empty() {
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::TaskSteps {
+                    steps: self.state.task_steps.clone(),
+                    current: self.state.task_current,
+                })
+                .await;
+        }
+    }
+
+    /// 从 todo_write 工具参数同步任务步骤（任务进度栏的勾选式清单）。
+    ///
+    /// todo_write 是任务列表的权威来源：每次调用后根据 todos 更新步骤与完成数，
+    /// 确保进度条实时反映任务状态变化。此前仅依赖模型输出 `[task-step]` 标记，
+    /// 模型调用 todo_write 后不再输出标记时进度条会停滞不更新。
+    async fn sync_task_steps_from_todo_write(&mut self, args: &serde_json::Value) {
+        let Some(todos) = args.get("todos").and_then(|v| v.as_array()) else {
+            return;
+        };
+        if todos.is_empty() {
+            return;
+        }
+        let merge = args.get("merge").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        // 提取每个任务的描述与状态（兼容 description/content 两种字段名）
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for todo in todos {
+            let desc = todo
+                .get("description")
+                .or_else(|| todo.get("content"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if desc.is_empty() {
+                continue;
+            }
+            let status = todo
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pending")
+                .to_string();
+            entries.push((desc, status));
+        }
+        if entries.is_empty() {
+            return;
+        }
+
+        // merge=true 时与现有步骤合并（按描述匹配更新状态，新描述追加到末尾）
+        let mut steps: Vec<String>;
+        let mut statuses: Vec<String>;
+        if merge && !self.state.task_steps.is_empty() {
+            steps = self.state.task_steps.clone();
+            statuses = self.state.task_step_statuses.clone();
+            // 补齐长度（旧会话可能没有状态数组）
+            while statuses.len() < steps.len() {
+                statuses.push("pending".to_string());
+            }
+            for (desc, status) in entries {
+                if let Some(idx) = steps.iter().position(|s| s == &desc) {
+                    statuses[idx] = status.clone();
+                } else {
+                    steps.push(desc.clone());
+                    statuses.push(status.clone());
+                }
+            }
+        } else {
+            steps = entries.iter().map(|(d, _)| d.clone()).collect();
+            statuses = entries.iter().map(|(_, s)| s.clone()).collect();
+        }
+
+        let completed = statuses.iter().filter(|s| *s == "completed").count();
+        let steps_changed = steps != self.state.task_steps;
+        let current_changed = completed != self.state.task_current;
+        if steps_changed {
+            self.state.task_steps = steps;
+            self.state.task_step_statuses = statuses;
+        }
+        if current_changed {
+            self.state.task_current = completed;
         }
 
         if (steps_changed || current_changed) && !self.state.task_steps.is_empty() {
@@ -7152,6 +7250,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             hook_manager: self.state.hook_manager.clone(),
 task_steps: self.state.task_steps.clone(),
             task_current: self.state.task_current,
+            task_step_statuses: self.state.task_step_statuses.clone(),
             total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
@@ -7346,6 +7445,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         hook_manager: self.state.hook_manager.clone(),
 task_steps: self.state.task_steps.clone(),
             task_current: self.state.task_current,
+            task_step_statuses: self.state.task_step_statuses.clone(),
             total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
@@ -7408,6 +7508,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     hook_manager: self.state.hook_manager.clone(),
 task_steps: self.state.task_steps.clone(),
             task_current: self.state.task_current,
+            task_step_statuses: self.state.task_step_statuses.clone(),
             total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
@@ -7461,6 +7562,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         hook_manager: self.state.hook_manager.clone(),
 task_steps: self.state.task_steps.clone(),
             task_current: self.state.task_current,
+            task_step_statuses: self.state.task_step_statuses.clone(),
             total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
@@ -13133,6 +13235,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             hook_manager: self.state.hook_manager.clone(),
 task_steps: self.state.task_steps.clone(),
             task_current: self.state.task_current,
+            task_step_statuses: self.state.task_step_statuses.clone(),
             total_input_tokens: self.state.total_input_tokens,
 total_output_tokens: self.state.total_output_tokens,
 total_cost_usd: self.state.total_cost_usd,
@@ -15885,6 +15988,108 @@ mod tests {
             }
             other => panic!("期望 TaskSteps 事件，实际: {:?}", other),
         }
+    }
+
+    /// todo_write 全量列表（merge=false，全部完成）应同步步骤并更新完成数
+    #[tokio::test]
+    async fn test_todo_write_full_list_syncs_task_steps() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let args = serde_json::json!({
+            "todos": [
+                {"description": "创建目录结构", "status": "completed"},
+                {"description": "配置自动加载", "status": "completed"},
+                {"description": "实现数据库连接", "status": "pending"}
+            ],
+            "merge": false
+        });
+        agent.sync_task_steps_from_todo_write(&args).await;
+
+        let event = event_rx.recv().await.expect("应收到 TaskSteps 事件");
+        match event {
+            AgentStreamEvent::TaskSteps { steps, current } => {
+                assert_eq!(steps, vec!["创建目录结构", "配置自动加载", "实现数据库连接"]);
+                assert_eq!(current, 2, "2 个 completed 任务应更新完成数为 2");
+            }
+            other => panic!("期望 TaskSteps 事件，实际: {:?}", other),
+        }
+    }
+
+    /// todo_write 使用 content 字段名也应正确解析
+    #[tokio::test]
+    async fn test_todo_write_content_field_syncs_task_steps() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let args = serde_json::json!({
+            "todos": [
+                {"content": "读取相关文件", "status": "completed"},
+                {"content": "修复 bug", "status": "in_progress"}
+            ]
+        });
+        agent.sync_task_steps_from_todo_write(&args).await;
+
+        let event = event_rx.recv().await.expect("应收到 TaskSteps 事件");
+        match event {
+            AgentStreamEvent::TaskSteps { steps, current } => {
+                assert_eq!(steps, vec!["读取相关文件", "修复 bug"]);
+                assert_eq!(current, 1, "completed 数量为 1");
+            }
+            other => panic!("期望 TaskSteps 事件，实际: {:?}", other),
+        }
+    }
+
+    /// todo_write merge=true 部分更新：按描述匹配更新状态，不丢失已有步骤
+    #[tokio::test]
+    async fn test_todo_write_merge_partial_update() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        // 先建立 3 步计划（2 完成）
+        let args1 = serde_json::json!({
+            "todos": [
+                {"description": "步骤一", "status": "completed"},
+                {"description": "步骤二", "status": "completed"},
+                {"description": "步骤三", "status": "pending"}
+            ],
+            "merge": false
+        });
+        agent.sync_task_steps_from_todo_write(&args1).await;
+        let _ = event_rx.recv().await;
+
+        // merge=true 将步骤三标记为完成
+        let args2 = serde_json::json!({
+            "todos": [{"description": "步骤三", "status": "completed"}],
+            "merge": true
+        });
+        agent.sync_task_steps_from_todo_write(&args2).await;
+
+        let event = event_rx.recv().await.expect("应收到 TaskSteps 事件");
+        match event {
+            AgentStreamEvent::TaskSteps { steps, current } => {
+                assert_eq!(steps, vec!["步骤一", "步骤二", "步骤三"], "merge 不应丢失已有步骤");
+                assert_eq!(current, 3, "全部完成应更新完成数为 3");
+            }
+            other => panic!("期望 TaskSteps 事件，实际: {:?}", other),
+        }
+    }
+
+    /// todo_write 空 todos 或空描述时不发送事件
+    #[tokio::test]
+    async fn test_todo_write_empty_no_event() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        agent.sync_task_steps_from_todo_write(&serde_json::json!({"todos": [], "merge": false})).await;
+        agent.sync_task_steps_from_todo_write(&serde_json::json!({"todos": [{"description": "  ", "status": "pending"}], "merge": false})).await;
+
+        let timeout = tokio::time::timeout(std::time::Duration::from_millis(100), event_rx.recv()).await;
+        assert!(timeout.is_err(), "空 todos 不应触发 TaskSteps 事件");
     }
 
     /// run 全流程：模型输出 `[task-step]` 标记时，TaskSteps 事件在运行中被发送
