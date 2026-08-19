@@ -25,9 +25,9 @@ describe("StatusBar", () => {
     cleanup();
   });
 
-  it("渲染当前模型名", () => {
+  it("模型名已在聊天框底部显示，状态栏不再重复渲染", () => {
     renderWithTheme(<StatusBar modelName="deepseek-chat" />);
-    expect(screen.getByText("deepseek-chat")).toBeInTheDocument();
+    expect(screen.queryByText("deepseek-chat")).not.toBeInTheDocument();
   });
 
   it("渲染 Token 使用量", () => {

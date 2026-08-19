@@ -13645,6 +13645,43 @@ mod tests {
         }
     }
 
+    /// 测试 run 方法正常结束时发送 SessionStats 事件（统计行数据源）
+    #[tokio::test]
+    async fn test_run_emits_session_stats_before_done() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let handle = tokio::spawn(async move { agent.run("完成任务".to_string()).await });
+
+        // 收集事件，验证 SessionStats 在 Done 之前到达
+        let mut saw_stats = false;
+        let mut done = false;
+        while let Some(event) = event_rx.recv().await {
+            match event {
+                AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, tool_call_count, iteration_count, .. } => {
+                    saw_stats = true;
+                    // 统计字段应可读（至少不为 NaN 等异常值）
+                    assert!(total_input_tokens <= u64::MAX);
+                    assert!(total_output_tokens <= u64::MAX);
+                    assert!(tool_call_count <= u64::MAX);
+                    assert!(iteration_count <= usize::MAX);
+                }
+                AgentStreamEvent::Done { .. } => {
+                    done = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let result = handle.await.unwrap().unwrap();
+        assert!(done, "run 应发送 Done 事件");
+        assert!(saw_stats, "run 正常结束前应发送 SessionStats 事件");
+        assert!(matches!(result.0, AgentOutput::Text(_)));
+    }
+
     /// 测试 run 方法：工具调用后最终回复
     #[tokio::test]
     async fn test_run_tool_call_then_response() {

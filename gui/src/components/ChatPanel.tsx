@@ -293,30 +293,34 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
     [&_hr]:my-4 [&_hr]:border-border
   ">
     <style>{`
+      /* 中文排版：text-wrap: pretty 减少孤字/孤行；CJK 保持默认按字符断行（keep-all 会因中文无空格而溢出） */
+      .prose { text-wrap: pretty; overflow-wrap: break-word; }
       /* 带序号多步骤：ol 重置计数器，li::before 显示编号徽标 */
       .md-step-list { counter-reset: md-step; }
       .md-step-list > .md-list-li,
       .md-dot-list > .md-list-li {
-        display: flex; align-items: flex-start; gap: 0.5rem;
+        position: relative;
+        padding-left: 1.75rem;
         margin: 0.375rem 0; line-height: 1.7;
       }
-      /* 修复 li 内 p 标签导致 Flex 布局错位：p 以内联块参与 flex 流，不独占一行 */
+      /* li 内 p 标签（多段落列表项）不额外留边距 */
       .md-step-list > .md-list-li > p,
       .md-dot-list > .md-list-li > p {
-        margin: 0; min-width: 0;
+        margin: 0;
       }
       .md-step-list > .md-list-li::before {
         counter-increment: md-step;
         content: counter(md-step);
+        position: absolute; left: 0; top: 0.125rem;
         display: inline-flex; align-items: center; justify-content: center;
-        flex-shrink: 0; width: 1.25rem; height: 1.25rem; margin-top: 0.125rem;
+        width: 1.25rem; height: 1.25rem;
         border-radius: 0.375rem; font-size: 11px; font-weight: 500;
         color: var(--accent); background: rgba(var(--accent-rgb) / 0.15);
         border: 1px solid rgba(var(--accent-rgb) / 0.25);
       }
       .md-dot-list > .md-list-li::before {
-        content: ""; display: inline-block; flex-shrink: 0;
-        width: 0.375rem; height: 0.375rem; margin-top: 0.62em; border-radius: 9999px;
+        content: ""; position: absolute; left: 0.6875rem; top: 0.62em;
+        width: 0.375rem; height: 0.375rem; border-radius: 9999px;
         background: var(--text-tertiary); opacity: 0.7;
       }
       /* Markdown 表格：细边框 + 交替行色 */
@@ -2127,7 +2131,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           session.displayItems,
           session.streamingAssistant,
           toolCallIndexRef.current,
-          newEvents
+          newEvents,
+          {
+            total_input_tokens: agent.inputTokenCount,
+            total_output_tokens: agent.outputTokenCount,
+            total_cost_usd: agent.cost,
+            tool_call_count: agent.toolCallCount,
+            iteration_count: agent.currentIteration,
+          }
         );
         return {
           ...session,

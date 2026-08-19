@@ -51,6 +51,9 @@ export function useAgent() {
   // R8.3b: 跟踪被截断丢弃的事件总数，供 ChatPanel 正确计算 slice 起点
   const [droppedEventCount, setDroppedEventCount] = useState(0);
   const [tokenCount, setTokenCount] = useState(0);
+  // 输入/输出 token 独立跟踪：用于 session_stats 事件缺失时兜底构造统计行
+  const [inputTokenCount, setInputTokenCount] = useState(0);
+  const [outputTokenCount, setOutputTokenCount] = useState(0);
   const [cost, setCost] = useState(0);
   const [contextUsage, setContextUsage] = useState(0);
   const [currentIteration, setCurrentIteration] = useState(0);
@@ -200,9 +203,11 @@ export function useAgent() {
             push(streamEvent, true);
             if (typeof streamEvent.input_tokens === "number") {
               setTokenCount(prev => prev + streamEvent.input_tokens!);
+              setInputTokenCount(prev => prev + streamEvent.input_tokens!);
             }
             if (typeof streamEvent.output_tokens === "number") {
               setTokenCount(prev => prev + streamEvent.output_tokens!);
+              setOutputTokenCount(prev => prev + streamEvent.output_tokens!);
             }
             if (typeof streamEvent.cost_usd === "number") {
               setCost(prev => prev + streamEvent.cost_usd!);
@@ -251,6 +256,10 @@ export function useAgent() {
             // 用后端累计值覆盖前端估算（后端数据更准确）
             if (typeof streamEvent.total_input_tokens === "number") {
               setTokenCount(streamEvent.total_input_tokens + (streamEvent.total_output_tokens ?? 0));
+              setInputTokenCount(streamEvent.total_input_tokens);
+            }
+            if (typeof streamEvent.total_output_tokens === "number") {
+              setOutputTokenCount(streamEvent.total_output_tokens);
             }
             if (typeof streamEvent.total_cost_usd === "number") {
               setCost(streamEvent.total_cost_usd);
@@ -340,6 +349,8 @@ export function useAgent() {
 
     setIsRunning(true);
     setTokenCount(0);
+    setInputTokenCount(0);
+    setOutputTokenCount(0);
     setCost(0);
     setContextUsage(0);
     setCurrentIteration(0);
@@ -407,6 +418,8 @@ export function useAgent() {
     setEvents([]);
     setDroppedEventCount(0);
     setTokenCount(0);
+    setInputTokenCount(0);
+    setOutputTokenCount(0);
     setCost(0);
     setContextUsage(0);
     setCurrentIteration(0);
@@ -452,6 +465,8 @@ export function useAgent() {
     events,
     droppedEventCount,
     tokenCount,
+    inputTokenCount,
+    outputTokenCount,
     cost,
     contextUsage,
     currentIteration,

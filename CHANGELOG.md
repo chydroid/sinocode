@@ -4,6 +4,21 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.100] - 2026-08-19
+
+### 新增（内置 MCP filesystem 工具全面提升，借鉴 jcode read/ls/find）
+- **read_file**：自动检测二进制文件（前 8KB 含 null 字节即拒绝并提示）；多编码解码（UTF-8/GBK/Shift_JIS/Big5）；默认带行号输出；超长行（>2000 字符）截断；文件不存在时扫描同目录给出相似文件建议；支持 `start_line`/`end_line`（1-based）与 `offset`/`limit`（0-based）两种行范围风格（互斥校验）；支持 `max_bytes` 预算截断并提示续读
+- **list_directory**：支持 `recursive` 递归模式（自动跳过 node_modules/target/.git 等大型目录）；`include_hidden` 隐藏文件开关；`limit` 数量上限（默认 500）；每个条目返回大小（含人类可读格式）、修改时间、类型；输出文件/目录计数与截断标记
+- **search_files**：自动跳过 node_modules/target/.git 等被忽略目录（避免结果污染）；`limit` 上限（默认 200）；结果含大小、修改时间；输出 `skipped_ignored` 统计
+- **get_file_info**：新增文件类型分类（源码/文本/图片/可执行/压缩/文档/其他）、二进制提示、创建/修改/访问时间戳、扩展名、人类可读大小
+- **read_file_lines**：参数校验（start/end ≥ 1、end ≥ start、起始行不超总行数）；二进制文件检测；带行号输出；超长行截断
+
+### 安全加固
+- **路径解析统一复用 `resolve_path`**：内置 filesystem 工具原使用简单的 `resolve_safe_path`（仅拼接路径，无安全防护），现统一复用 executor 的 `resolve_path`（NUL 字节过滤、路径遍历防护、工作目录限制、受保护文件检查），彻底封堵路径穿越与敏感文件读取漏洞
+
+### 测试
+- `cncoder-tools` 新增 13 个单元测试（二进制检测、大小格式化、忽略目录、相似文件建议、行范围、递归列表、glob 搜索、文件信息、参数校验、路径穿越拦截），全部通过；`cncoder-tools` 共 809 个测试通过
+
 ## [1.0.99] - 2026-08-18
 
 ### 新增

@@ -318,11 +318,19 @@ function flushStreamingToItem(
 }
 
 /// 增量追加事件到 displayItems（避免全量 rebuild 的 O(n²)）
+/// fallbackStats：session_stats 事件缺失时，由 done 事件兜底构造统计行（数据来自 useAgent 状态）
 export function appendEvents(
   items: ChatDisplayItem[],
   streaming: StreamingAssistant | null,
   toolIdx: Map<string, number>,
-  newEvents: AgentStreamEvent[]
+  newEvents: AgentStreamEvent[],
+  fallbackStats?: {
+    total_input_tokens: number;
+    total_output_tokens: number;
+    total_cost_usd: number;
+    tool_call_count: number;
+    iteration_count: number;
+  }
 ): { items: ChatDisplayItem[]; streaming: StreamingAssistant | null } {
   const newItems = items.slice();
   // 内部用 builder（数组）累积，避免长会话流式时 += 的 O(n²) 复制。
@@ -468,6 +476,25 @@ export function appendEvents(
         // 任务完成时插入任务总结卡片（去重：检查是否已存在，避免 session_stats 等事件插入中间破坏去重）
         if (!newItems.some(item => item.type === "task_summary")) {
           newItems.push({ type: "task_summary" });
+        }
+        // 兜底：若本轮任务未收到 session_stats 事件（异常/竞态），用 useAgent 状态补一条统计行，
+        // 保证任务完成后统计信息始终可见。仅当最后一个 user 消息之后没有任何 📊 统计行时补全。
+        if (fallbackStats) {
+          const lastUserIdx = [...newItems.keys()]
+            .reverse()
+            .find((i) => newItems[i].type === "user");
+          const hasStatsAfterUser = newItems.some(
+            (item, i) =>
+              item.type === "system" &&
+              (item.content || "").startsWith("📊") &&
+              (lastUserIdx === undefined || i > lastUserIdx)
+          );
+          if (!hasStatsAfterUser) {
+            newItems.push({
+              type: "system",
+              content: `📊 本轮对话：输入${(fallbackStats.total_input_tokens ?? 0).toLocaleString()} / 输出${(fallbackStats.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(fallbackStats.total_cost_usd ?? 0).toFixed(4)}，${fallbackStats.tool_call_count ?? 0} 次工具调用、${fallbackStats.iteration_count ?? 0} 轮迭代`,
+            });
+          }
         }
         break;
       case "session_stats":

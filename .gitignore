@@ -61,3 +61,13 @@ monitor_*.ps1
 
 # Dev tools
 tools/
+
+# e2e 临时诊断脚本与截图（排查问题用，不入库）
+gui/e2e/diag-*.cjs
+gui/e2e/diag-*.png
+gui/e2e/diag-*.spec.ts
+gui/e2e/md-render-test.html
+gui/e2e/real-summary*.png
+gui/e2e/real-summary*.spec.ts
+gui/e2e/summary-render*.png
+gui/e2e/summary-render*.spec.ts

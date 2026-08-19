@@ -3126,7 +3126,7 @@ fn path_lexically_within(full: &Path, root: &Path) -> bool {
 ///
 /// 对于绝对路径：如果路径在 working_dir 内，自动转为相对路径处理；
 /// 如果在 working_dir 外，拒绝访问。
-fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
+pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
     // 安全加固：拒绝包含 NUL 字节 (\0) 的文件名
     //
     // NUL 字节在 C 字符串中是终止符，某些 OS API（特别是 POSIX 系统的 C 接口）
@@ -3329,7 +3329,7 @@ fn get_optional_bool_arg(args: &serde_json::Value, key: &str) -> Option<bool> {
 /// 安全截断字符串到指定字节数，保证 UTF-8 边界安全
 ///
 /// 如果截断位置在多字节 UTF-8 字符中间，会回退到最近的有效边界。
-fn safe_truncate(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn safe_truncate(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -4003,10 +4003,10 @@ async fn execute_read_file(
 
 /// 读取文件时单行最大长度（借鉴 jcode read 的 MAX_LINE_LEN=2000）。
 /// 超过该长度的行截断显示，避免单行超长内容撑爆上下文。
-const MAX_READ_LINE_LEN: usize = 2000;
+pub(crate) const MAX_READ_LINE_LEN: usize = 2000;
 
 /// 格式化读取输出中的单行：超长行截断并追加省略标记
-fn format_read_line(line: &str) -> String {
+pub(crate) fn format_read_line(line: &str) -> String {
     if line.chars().count() > MAX_READ_LINE_LEN {
         let mut truncated: String = line.chars().take(MAX_READ_LINE_LEN).collect();
         truncated.push_str("...");
@@ -4018,7 +4018,7 @@ fn format_read_line(line: &str) -> String {
 
 /// 扫描目标文件所在目录，找出文件名相近的文件作为建议（借鉴 jcode read）。
 /// 用于文件不存在时帮助模型从路径拼写错误中恢复。
-fn find_similar_files(path: &Path) -> Vec<String> {
+pub(crate) fn find_similar_files(path: &Path) -> Vec<String> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let filename = path
         .file_name()

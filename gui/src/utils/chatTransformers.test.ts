@@ -562,4 +562,146 @@ describe("appendEvents", () => {
     const stats = result.items.filter((i) => i.type === "system");
     expect(stats).toHaveLength(0);
   });
+
+  it("真实 LIVE 流：session_stats 事件仅携带结构化字段（无 content），统计行仍应生成", () => {
+    // 后端实时推送的 session_stats 事件只带结构化字段、不带 content（content 仅会话回放时补齐），
+    // 前端必须用结构化字段组装统计行。
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "token", content: "## 任务完成\n功能已实现" }),
+      makeEvent({
+        type: "session_stats",
+        total_input_tokens: 1886828,
+        total_output_tokens: 5382,
+        total_cost_usd: 0.0,
+        tool_call_count: 17,
+        iteration_count: 17,
+      }),
+      makeEvent({ type: "done" }),
+    ]);
+    const stats = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "system" }> => i.type === "system"
+    );
+    expect(stats).toHaveLength(1);
+    expect(stats[0].content).toContain("📊 本轮对话");
+    expect(stats[0].content).toContain("输入1,886,828");
+    expect(stats[0].content).toContain("输出5,382");
+    expect(stats[0].content).toContain("17 次工具调用");
+    expect(stats[0].content).toContain("17 轮迭代");
+    // 统计行位于 assistant 总结与 task_summary 卡片之间
+    const assistantIdx = result.items.findIndex((i) => i.type === "assistant");
+    const statsIdx = result.items.findIndex((i) => i.type === "system");
+    const summaryIdx = result.items.findIndex((i) => i.type === "task_summary");
+    expect(assistantIdx).toBeGreaterThan(-1);
+    expect(statsIdx).toBeGreaterThan(assistantIdx);
+    expect(summaryIdx).toBeGreaterThan(statsIdx);
+  });
+
+  it("真实会话回放：InferenceComplete(总结) → session_stats → done 序列生成统计行", () => {
+    // 模拟 get_session 从会话文件转换出的前端事件（session_stats 带 content）
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "user", content: "帮我修复 bug" }),
+      makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "edit_file", success: true }),
+      makeEvent({
+        type: "inference_complete",
+        content: "<summary-start>\n\n## 任务完成\n\n功能已实现\n\n<summary-end>",
+      }),
+      makeEvent({
+        type: "session_stats",
+        content: "📊 本轮对话：输入4149157 / 输出6958 tokens，估费¥0.0000，92 次工具调用、50 轮迭代",
+        total_input_tokens: 4149157,
+        total_output_tokens: 6958,
+        total_cost_usd: 0.0,
+        tool_call_count: 92,
+        iteration_count: 50,
+      }),
+      makeEvent({ type: "done" }),
+    ]);
+    const stats = items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "system" }> => i.type === "system"
+    );
+    expect(stats).toHaveLength(1);
+    expect(stats[0].content).toContain("📊 本轮对话");
+    expect(stats[0].content).toContain("输入4149157");
+    expect(stats[0].content).toContain("92 次工具调用");
+    const statsIdx = items.findIndex((i) => i.type === "system");
+    const summaryIdx = items.findIndex((i) => i.type === "task_summary");
+    expect(statsIdx).toBeGreaterThan(-1);
+    expect(summaryIdx).toBeGreaterThan(statsIdx);
+  });
+
+  it("兜底：session_stats 事件缺失但传入 fallbackStats 时，done 生成统计行", () => {
+    // 异常/竞态场景：session_stats 事件未到达，但 useAgent 已累计 token/费用/工具次数。
+    // done 事件必须用 fallbackStats 兜底补出统计行，保证任务完成后统计始终可见。
+    const result = appendEvents(
+      [],
+      null,
+      new Map(),
+      [
+        makeEvent({ type: "user", content: "帮我修复 bug" }),
+        makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c1" }),
+        makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "edit_file", success: true }),
+        makeEvent({ type: "token", content: "## 任务完成\n功能已实现" }),
+        makeEvent({ type: "done" }),
+      ],
+      {
+        total_input_tokens: 1886828,
+        total_output_tokens: 5382,
+        total_cost_usd: 0.0,
+        tool_call_count: 17,
+        iteration_count: 17,
+      }
+    );
+    const stats = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "system" }> => i.type === "system"
+    );
+    expect(stats).toHaveLength(1);
+    expect(stats[0].content).toContain("📊 本轮对话");
+    expect(stats[0].content).toContain("输入1,886,828");
+    expect(stats[0].content).toContain("输出5,382");
+    expect(stats[0].content).toContain("17 次工具调用");
+    expect(stats[0].content).toContain("17 轮迭代");
+    // 统计行位于 assistant 总结与 task_summary 卡片之间
+    const assistantIdx = result.items.findIndex((i) => i.type === "assistant");
+    const statsIdx = result.items.findIndex((i) => i.type === "system");
+    const summaryIdx = result.items.findIndex((i) => i.type === "task_summary");
+    expect(assistantIdx).toBeGreaterThan(-1);
+    expect(statsIdx).toBeGreaterThan(assistantIdx);
+    expect(summaryIdx).toBeGreaterThan(statsIdx);
+  });
+
+  it("兜底：已有 session_stats 统计行时不重复补全", () => {
+    // 正常路径：session_stats 已生成统计行，done 的 fallback 不应再重复添加
+    const result = appendEvents(
+      [],
+      null,
+      new Map(),
+      [
+        makeEvent({ type: "user", content: "帮我修复 bug" }),
+        makeEvent({ type: "token", content: "## 任务完成\n功能已实现" }),
+        makeEvent({
+          type: "session_stats",
+          total_input_tokens: 100,
+          total_output_tokens: 200,
+          total_cost_usd: 0.0,
+          tool_call_count: 3,
+          iteration_count: 5,
+        }),
+        makeEvent({ type: "done" }),
+      ],
+      {
+        total_input_tokens: 999,
+        total_output_tokens: 999,
+        total_cost_usd: 0.0,
+        tool_call_count: 99,
+        iteration_count: 99,
+      }
+    );
+    const stats = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "system" }> => i.type === "system"
+    );
+    expect(stats).toHaveLength(1);
+    expect(stats[0].content).toContain("输入100");
+    expect(stats[0].content).not.toContain("输入999");
+  });
 });

@@ -21,10 +21,10 @@ export function formatTokens(n: number): string {
   return n.toString();
 }
 
-// 格式化成本（按后端返回的货币符号直接拼接，避免出现 "CNY $" 这类错误）
+// 格式化成本（按货币映射符号：CNY/RMB → ¥，其余 → $，避免 "CNY $" 这类符号错位）
 // 对极小值显示更多小数位，避免 DeepSeek 等低价模型显示为 $0.00
 export function formatCost(n: number, currency: string): string {
-  const symbol = currency === "CNY" || currency === "RMB" ? "¥" : currency || "$";
+  const symbol = currency === "CNY" || currency === "RMB" ? "¥" : "$";
   if (n > 0 && n < 0.01) {
     return `${symbol}${n.toFixed(6)}`;
   }
