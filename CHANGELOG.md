@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.103] - 2026-08-19
+
+### 修复
+- **探索新项目时默认按 Rust 项目处理（根因修复）**：首轮注入的 few-shot 工具调用示例全部硬编码 Rust 场景（编辑 `src/main.rs`、搜索 `*.rs` 文件、运行 `cargo test`），导致模型对任何新项目（如 ASP/PHP/HTML 项目）都产生"默认 Rust"的强烈倾向。本次将 few-shot 示例全部语言中立化：编辑 `docs/guide.md` 纯文本、搜索通用 `config` 文件与 `TODO` 标记、`git status` 验证修改；并在系统提示词中明确"不要预设项目语言，先 `list_directory` 根据实际扩展名/配置文件判断技术栈"
+- **新增回归测试**：`test_few_shot_messages_are_language_neutral` 断言 few-shot 示例中不含 `main.rs`/`cargo`/`println`/`*.rs`/`parse_config`/`tokio` 等 Rust 特定内容，防止未来回退；context 模块 78 个、cncoder-core 完整 1800 个测试全部通过
+
 ## [1.0.102] - 2026-08-19
 
 ### 修复

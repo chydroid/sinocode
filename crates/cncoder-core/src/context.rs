@@ -749,7 +749,7 @@ const DEFAULT_SYSTEM_PROMPT: &str = r#"你是 CnCoder，一个专业的 AI 编�
 7. **如实汇报**：测试失败就带输出说明失败；跳过了某步就明说；完成并验证了就直说，不闪烁其词。不夸大、不隐瞒
 8. **多方案时主动暴露**：如果存在多种实现方式，列出优劣并推荐，不默默选一种
 9. **优先编辑而非新建**：优先编辑现有文件完成目标，不轻易创建新文件（尤其是文档/README，除非用户明确要求）
-10. **只引用已确认存在的文件**：描述项目状态时，只引用你通过 `list_directory`/`search_files` 实际确认存在的文件。**禁止凭空编造文件名或引用不存在的文件**，不要根据之前会话的记忆假设文件存在。如果项目目录中只有 `.html` 文件，就不要说"之前修改的 src/main.rs"
+10. **只引用已确认存在的文件**：描述项目状态时，只引用你通过 `list_directory`/`search_files` 实际确认存在的文件。**禁止凭空编造文件名或引用不存在的文件**，不要根据之前会话的记忆假设文件存在，也不要预设项目语言——先 `list_directory` 查看实际文件，根据扩展名/配置文件判断技术栈。如果项目目录中只有 `.html` 文件，就不要说"之前修改的某个源码文件"
 
 ## Token 节约原则
 
@@ -874,7 +874,7 @@ Token 是有限资源，必须高效使用，避免无谓浪费：
 - `run_command` 执行前必须确认当前操作系统，使用平台原生兼容命令：
   - **Windows**：使用 PowerShell 或 cmd 兼容语法（路径用反斜杠 `\`、`$env:VAR` 读取环境变量、`Select-String` 替代 `grep`、`Get-Content` 替代 `cat`、`Get-ChildItem` 替代 `ls`），命令间用 `;` 分隔而非 `&&`
   - **类 Unix（Linux/macOS）**：使用 sh 兼容语法（路径用正斜杠 `/`、`$VAR`、`grep`/`cat`/`ls`、`&&` 串联）
-  - 不确定平台时优先用 Rust 标准库或跨平台工具（如 `rg`），避免假设特定 GNU 工具存在
+  - 不确定平台时优先用跨平台工具（如 `rg`），避免假设特定 GNU 工具存在
 
 ## 沟通风格
 
@@ -1522,8 +1522,8 @@ impl PromptBuilder {
     /// 3. 示例内容贴近真实场景，参数格式正确，避免误导
     /// 4. 控制总 token 数，避免占用过多上下文预算
     pub fn build_few_shot_messages(&self) -> Vec<ChatMessage> {
-        // ----- 示例 1：读取文件后精确编辑（串行两步）-----
-        let ex1_user = ChatMessage::user("请把 src/main.rs 里的 \"Hello\" 改成 \"Hello, World!\"。");
+        // ----- 示例 1：读取文件后精确编辑（串行两步，语言中立）-----
+        let ex1_user = ChatMessage::user("请把 docs/guide.md 里的 \"旧标题\" 改成 \"新标题\"。");
         let ex1_assistant_1 = ChatMessage::assistant_with_tools(
             "我先读取文件内容，确认要替换的文本。",
             vec![ToolCall {
@@ -1531,13 +1531,13 @@ impl PromptBuilder {
                 call_type: "function".to_string(),
                 function: FunctionCall {
                     name: "read_file".to_string(),
-                    arguments: r#"{"file_path":"src/main.rs"}"#.to_string(),
+                    arguments: r#"{"file_path":"docs/guide.md"}"#.to_string(),
                 },
             }],
         );
         let ex1_tool_1 = ChatMessage::tool_result(
             "call_fewshot_1_1",
-            "     1\tfn main() {\n     2\t    println!(\"Hello\");\n     3\t}",
+            "     1\t# 旧标题\n     2\t\n     3\t这是项目使用说明文档。",
         );
         let ex1_assistant_2 = ChatMessage::assistant_with_tools(
             "已确认文件内容，现在精确替换。",
@@ -1546,26 +1546,26 @@ impl PromptBuilder {
                 call_type: "function".to_string(),
                 function: FunctionCall {
                     name: "edit_file".to_string(),
-                    arguments: r#"{"file_path":"src/main.rs","old_string":"fn main() {\n    println!(\"Hello\");\n}","new_string":"fn main() {\n    println!(\"Hello, World!\");\n}"}"#.to_string(),
+                    arguments: r##"{"file_path":"docs/guide.md","old_string":"# 旧标题","new_string":"# 新标题"}"##.to_string(),
                 },
             }],
         );
         let ex1_tool_2 = ChatMessage::tool_result(
             "call_fewshot_1_2",
-            "已将 src/main.rs 中的文本替换成功。",
+            "已将 docs/guide.md 中的文本替换成功。",
         );
 
-        // ----- 示例 2：并行搜索（同时调用两个只读工具）-----
-        let ex2_user = ChatMessage::user("帮我找到 parse_config 函数的定义，以及所有 config 开头的 rs 文件。");
+        // ----- 示例 2：并行搜索（同时调用两个只读工具，语言中立）-----
+        let ex2_user = ChatMessage::user("帮我找到项目里所有 config 相关文件，以及包含 TODO 标记的代码行。");
         let ex2_assistant = ChatMessage::assistant_with_tools(
-            "同时用正则搜索函数定义，并按文件名查找配置文件。",
+            "同时按文件名搜索配置文件，并正则搜索 TODO 标记。",
             vec![
                 ToolCall {
                     id: "call_fewshot_2_1".to_string(),
                     call_type: "function".to_string(),
                     function: FunctionCall {
                         name: "grep_search".to_string(),
-                        arguments: r#"{"pattern":"fn\\s+parse_config","path":".","glob":"*.rs"}"#.to_string(),
+                        arguments: r#"{"pattern":"TODO","path":".","glob":"*"}"#.to_string(),
                     },
                 },
                 ToolCall {
@@ -1573,36 +1573,36 @@ impl PromptBuilder {
                     call_type: "function".to_string(),
                     function: FunctionCall {
                         name: "search_files".to_string(),
-                        arguments: r#"{"pattern":"**/config*.rs","path":"."}"#.to_string(),
+                        arguments: r#"{"pattern":"**/*config*","path":"."}"#.to_string(),
                     },
                 },
             ],
         );
         let ex2_tool_1 = ChatMessage::tool_result(
             "call_fewshot_2_1",
-            "src/config/parser.rs:42:fn parse_config(path: &Path) -> Result<Config>",
+            "src/config.ini:12: TODO: 需要补充超时处理\nsrc/settings.conf:45: TODO: 待优化性能",
         );
         let ex2_tool_2 = ChatMessage::tool_result(
             "call_fewshot_2_2",
-            "src/config/mod.rs\nsrc/config/parser.rs\nsrc/config/loader.rs",
+            "src/config.ini\nsrc/settings.conf\ndocs/config.example",
         );
 
-        // ----- 示例 3：运行命令验证修改 -----
-        let ex3_user = ChatMessage::user("运行测试验证刚才的修改。");
+        // ----- 示例 3：运行命令验证修改（语言中立）-----
+        let ex3_user = ChatMessage::user("运行命令验证刚才的修改。");
         let ex3_assistant = ChatMessage::assistant_with_tools(
-            "运行 cargo test 验证修改。",
+            "用 git status 查看工作区变更，确认修改已生效。",
             vec![ToolCall {
                 id: "call_fewshot_3_1".to_string(),
                 call_type: "function".to_string(),
                 function: FunctionCall {
                     name: "run_command".to_string(),
-                    arguments: r#"{"command":"cargo test --lib","timeout_ms":60000}"#.to_string(),
+                    arguments: r#"{"command":"git status","timeout_ms":30000}"#.to_string(),
                 },
             }],
         );
         let ex3_tool_1 = ChatMessage::tool_result(
             "call_fewshot_3_1",
-            "running 12 tests\ntest result: ok. 12 passed; 0 failed",
+            " M docs/guide.md\n M src/config.ini",
         );
 
         // ----- 示例 4：任务列表管理 -----
@@ -1865,17 +1865,17 @@ impl ContextManager {
     /// ```text
     /// <compaction count="{n}">
     ///   <actions>
-    ///     <action>读取了 src/main.rs，发现入口函数</action>
-    ///     <action>修改了 src/lib.rs，添加了新模块</action>
+    ///     <action>读取了项目入口文件，理解了整体结构</action>
+    ///     <action>修改了核心模块，添加了新功能</action>
     ///   </actions>
     ///   <decisions>
-    ///     <decision>选择使用 tokio 异步运行时</decision>
+    ///     <decision>采用分层架构组织代码</decision>
     ///   </decisions>
     ///   <read-files>
-    ///     <file>src/main.rs</file>
+    ///     <file>docs/guide.md</file>
     ///   </read-files>
     ///   <modified-files>
-    ///     <file>src/lib.rs</file>
+    ///     <file>src/config.ini</file>
     ///   </modified-files>
     /// </compaction>
     /// ```
@@ -4146,6 +4146,36 @@ mod tests {
         let large_text = "a".repeat(1000);
         builder.add_user_message(large_text).unwrap();
         assert!(builder.needs_compaction());
+    }
+
+    /// few-shot 示例必须语言中立：不包含 Rust 特定文件名/命令/语法，
+    /// 避免模型探索新项目时默认按 Rust 项目处理（回归测试）
+    #[test]
+    fn test_few_shot_messages_are_language_neutral() {
+        let budget = TokenBudget::default();
+        let builder = PromptBuilder::new(budget, 150_000);
+        let messages = builder.build_few_shot_messages();
+        assert_eq!(messages.len(), 15, "few-shot 应包含 15 条消息");
+
+        let joined: String = messages
+            .iter()
+            .map(|m| m.content.as_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Rust 特定内容不应出现在 few-shot 示例中
+        for banned in ["main.rs", "lib.rs", "cargo", "println", "*.rs", "parse_config", "tokio"] {
+            assert!(
+                !joined.to_lowercase().contains(banned),
+                "few-shot 不应包含 Rust 特定内容 '{}'，否则会诱导模型默认按 Rust 项目处理",
+                banned
+            );
+        }
+
+        // 语言中立示例应存在（文档编辑 + 通用配置搜索 + git 验证）
+        assert!(joined.contains("docs/guide.md"), "应包含语言中立的文档编辑示例");
+        assert!(joined.contains("config.ini"), "应包含通用配置文件搜索示例");
+        assert!(joined.contains("git status"), "应包含语言中立的命令验证示例");
     }
 
     #[test]
