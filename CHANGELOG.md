@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.104] - 2026-08-19
+
+### 修复
+- **ask_user 调用后会话直接停止（根因修复）**：模型调用 `ask_user` 工具时，Agent 此前直接执行工具并继续，导致会话在"询问用户"后立即结束，用户根本没有机会回答。本次新增 ask_user 暂停-恢复机制：后端在 `step_execute` 检测到 `ask_user` 调用时发送工具调用开始事件并暂停在 `WaitingApproval` 状态，通过新增的 `user_input` 通道等待用户回答；前端新增 `AskUserCard` 交互卡片渲染问题与选项按钮，用户选择后调用新增的 `submit_user_input` Tauri 命令提交回答，Agent 收到后作为 user 消息注入并继续执行
+- **任务清单 Markdown 渲染修复**：① 编号列表项被上一行吞并（如 `...转换功能5. 测试验证` 挤在同一行）时，`preprocessMarkdown` 现在会在中文后紧跟编号项处补换行，使 `5. 测试验证` 独立成行；② 无序列表项被吞并（如 `迁移- PSR-4`）同样补换行；③ 标题 `###xxx` 无空格时补空格（CommonMark 要求 `#` 后必须有空格才识别为标题），修复"方案对比前出现三个 # 号"的渲染问题；④ 任务进度条步骤标签新增轻量级行内 Markdown 渲染（`**加粗**`/`*斜体*`/`` `代码` ``），不再显示原始标记
+- **盲目规划不探索项目（系统提示词强化）**：新增核心原则「规划/分析前必须先探索」——任何涉及规划/方案/分析/迁移/重构/评估/对比的任务必须先 `list_directory` 并阅读关键文件，禁止在未读取任何项目文件的情况下输出方案对比、推荐技术栈或迁移步骤；即使认为"全新规划不需要查看原项目"也要先确认目录内容。同时强化输出格式规则：禁止把下一项编号直接接在上一项文字末尾
+
+### 测试
+- 新增 `test_run_ask_user_pause_and_resume`（ask_user 暂停-恢复全流程）、`test_run_ask_user_headless_no_pause`（Headless 模式回退普通执行）、`test_system_prompt_requires_exploration_before_planning`、`test_system_prompt_requires_list_newline` 4 个回归测试；cncoder-core 1804 个、cncoder-tools 756 个、前端 163 个测试全部通过
+
 ## [1.0.103] - 2026-08-19
 
 ### 修复

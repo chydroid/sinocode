@@ -14,10 +14,19 @@ export type ToolCallDisplayItem = {
   status: "running" | "success" | "error";
 };
 
+export type AskUserDisplayItem = {
+  type: "ask_user";
+  call_id: string;
+  question: string;
+  options: string[];
+  status: "running" | "success" | "error";
+};
+
 export type ChatDisplayItem =
   | { type: "user"; content: string; timestamp?: string }
   | { type: "assistant"; content: string; reasoning?: string; timestamp?: string }
   | ToolCallDisplayItem
+  | AskUserDisplayItem
   | {
       type: "approval";
       tools: Array<{ tool_name: string; risk_level: string; args: string }>;
@@ -37,8 +46,32 @@ export function getItemId(item: ChatDisplayItem, index: number): string {
   if (item.type === "tool_call") {
     return `tc-${item.call_id || index}`;
   }
+  if (item.type === "ask_user") {
+    return `ask-${item.call_id || index}`;
+  }
   // 使用 index + type 作为后备，保证跨流式追加时的稳定性
   return `${item.type}-${index}`;
+}
+
+/// 从 ask_user 工具参数中解析 question 与 options（参数可能是 JSON 字符串或对象）
+export function parseAskUserArgs(
+  args: unknown
+): { question: string; options: string[] } {
+  let obj: Record<string, unknown> = {};
+  if (typeof args === "string") {
+    try {
+      obj = JSON.parse(args) as Record<string, unknown>;
+    } catch {
+      obj = {};
+    }
+  } else if (args && typeof args === "object") {
+    obj = args as Record<string, unknown>;
+  }
+  const question = typeof obj.question === "string" ? obj.question : "";
+  const options = Array.isArray(obj.options)
+    ? obj.options.filter((o): o is string => typeof o === "string")
+    : [];
+  return { question, options };
 }
 
 export function displayItemsFromMessages(
@@ -107,13 +140,26 @@ export function rebuildDisplayItemsFromEvents(
         flushAssistant();
         sawToolCall = true;
         const toolName = event.tool_name || "";
+        const callId = event.call_id || "";
+        if (toolName === "ask_user") {
+          // ask_user 渲染为交互式提问卡片（含选项按钮），不再显示普通工具调用卡片
+          const { question, options } = parseAskUserArgs(event.tool_args);
+          items.push({
+            type: "ask_user",
+            call_id: callId,
+            question,
+            options,
+            status: "running",
+          });
+          break;
+        }
         const hasRunningSameTool = items.some(
           (it) => it.type === "tool_call" && it.tool_name === toolName && it.status === "running"
         );
         if (!hasRunningSameTool) {
           items.push({
             type: "tool_call",
-            call_id: event.call_id || "",
+            call_id: callId,
             tool_name: toolName,
             tool_args: event.tool_args,
             status: "running",
@@ -124,6 +170,24 @@ export function rebuildDisplayItemsFromEvents(
       case "tool_call_finished": {
         flushAssistant();
         const callId = event.call_id || "";
+        if (event.tool_name === "ask_user") {
+          const askIdx = [...items.keys()]
+            .reverse()
+            .find((i) => {
+              const it = items[i];
+              return (
+                it.type === "ask_user" &&
+                (callId ? it.call_id === callId : true)
+              );
+            });
+          if (askIdx !== undefined && items[askIdx].type === "ask_user") {
+            items[askIdx] = {
+              ...(items[askIdx] as AskUserDisplayItem),
+              status: event.success ? "success" : "error",
+            };
+          }
+          break;
+        }
         const lastToolCallIdx = [...items.keys()]
           .reverse()
           .find((i) => {
@@ -375,11 +439,24 @@ export function appendEvents(
         flushStreaming();
         sawToolCall = true;
         const toolName = event.tool_name || "";
+        const callId = event.call_id || "";
+        if (toolName === "ask_user") {
+          // ask_user 渲染为交互式提问卡片（含选项按钮），不再显示普通工具调用卡片
+          const { question, options } = parseAskUserArgs(event.tool_args);
+          toolIdx.set(callId, newItems.length);
+          newItems.push({
+            type: "ask_user",
+            call_id: callId,
+            question,
+            options,
+            status: "running",
+          });
+          break;
+        }
         const hasRunningSameTool = newItems.some(
           (it) => it.type === "tool_call" && it.tool_name === toolName && it.status === "running"
         );
         if (!hasRunningSameTool) {
-          const callId = event.call_id || "";
           toolIdx.set(callId, newItems.length);
           newItems.push({
             type: "tool_call",
@@ -394,6 +471,27 @@ export function appendEvents(
       case "tool_call_finished": {
         flushStreaming();
         const finishedCallId = event.call_id || "";
+        if (event.tool_name === "ask_user") {
+          const idx = toolIdx.get(finishedCallId);
+          if (idx !== undefined && newItems[idx]?.type === "ask_user") {
+            newItems[idx] = {
+              ...(newItems[idx] as AskUserDisplayItem),
+              status: event.success ? "success" : "error",
+            };
+          } else {
+            for (let i = newItems.length - 1; i >= 0; i--) {
+              const item = newItems[i];
+              if (item.type === "ask_user" && item.status === "running") {
+                newItems[i] = {
+                  ...item,
+                  status: event.success ? "success" : "error",
+                };
+                break;
+              }
+            }
+          }
+          break;
+        }
         const idx = toolIdx.get(finishedCallId);
         if (idx !== undefined && newItems[idx]?.type === "tool_call") {
           newItems[idx] = {

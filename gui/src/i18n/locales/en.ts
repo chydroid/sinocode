@@ -51,6 +51,15 @@ const en: TranslationDict = {
   "chat.tool.error": "Failed",
   "chat.tool.input": "Input:",
 
+  // ask_user interactive card
+  "chat.ask_user.title": "Your input is needed",
+  "chat.ask_user.empty_question": "(empty question)",
+  "chat.ask_user.no_options": "(no options available)",
+  "chat.ask_user.custom_placeholder": "Type your answer...",
+  "chat.ask_user.submit": "Send",
+  "chat.ask_user.answered": "Answered, waiting to continue",
+  "chat.ask_user.send_failed": "Failed to send answer",
+
   // Input area
   "chat.send": "Send message",
   "chat.send.tooltip": "Send message (Ctrl+Enter)",

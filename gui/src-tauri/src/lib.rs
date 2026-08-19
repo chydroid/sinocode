@@ -496,6 +496,8 @@ pub struct AppState {
     pub agent_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
     /// 审批决定发送端
     pub approval_tx: Arc<RwLock<Option<mpsc::Sender<ApprovalDecision>>>>,
+    /// ask_user 用户输入发送端（前端提交用户回答用）
+    pub user_input_tx: Arc<RwLock<Option<mpsc::Sender<String>>>>,
     /// Agent 取消令牌（与 AgentLoop.cancellation_token 共享同一状态）
     /// 在 send_message 中创建 agent 后 clone 存入此处，
     /// cancel_chat 调用 token.cancel() 触发 WaitingApproval 优雅退出
@@ -751,6 +753,7 @@ impl AppState {
             current_session_meta: Arc::new(RwLock::new(None)),
             agent_handle: Arc::new(RwLock::new(None)),
             approval_tx: Arc::new(RwLock::new(None)),
+            user_input_tx: Arc::new(RwLock::new(None)),
             cancel_token: Arc::new(RwLock::new(None)),
             effort_level: Arc::new(RwLock::new(EffortLevel::Medium)),
             mcp_clients,
@@ -1740,6 +1743,13 @@ async fn send_message(
         *tx = approval_sender;
     }
 
+    // 获取 ask_user 用户输入发送端
+    let user_input_sender = agent.user_input_sender();
+    {
+        let mut tx = state.user_input_tx.write().await;
+        *tx = user_input_sender;
+    }
+
     // 在后台运行 Agent
     let app_handle_clone = app_handle.clone();
     let current_messages = state.current_messages.clone();
@@ -2447,6 +2457,8 @@ async fn stop_inference(
 
         // 清除审批通道（避免泄漏；此时 Agent task 已被取消，不会再使用）
         *state.approval_tx.write().await = None;
+        // 清除 ask_user 用户输入通道（避免泄漏）
+        *state.user_input_tx.write().await = None;
 
         // 保存已产生的会话快照：abort 后最终保存逻辑不会执行，
         // 这里主动保存一次，避免用户中断时已产生的消息/工具事件丢失
@@ -5848,6 +5860,8 @@ async fn resume_session(
 
     // 清除审批通道（与 stop_inference/new_session 保持一致）
     *state.approval_tx.write().await = None;
+    // 清除 ask_user 用户输入通道
+    *state.user_input_tx.write().await = None;
 
     // 切换到目标会话：清空会话文件变更记录与共享事件缓存
     if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
@@ -5936,6 +5950,11 @@ async fn new_session(
     // 清除审批通道
     {
         let mut tx = state.approval_tx.write().await;
+        *tx = None;
+    }
+    // 清除 ask_user 用户输入通道
+    {
+        let mut tx = state.user_input_tx.write().await;
         *tx = None;
     }
 
@@ -6218,6 +6237,35 @@ async fn submit_approval(
         Ok(())
     } else {
         Err("当前没有等待审批的操作".to_string())
+    }
+}
+
+/// 提交 ask_user 用户回答
+///
+/// 当 Agent 调用 ask_user 工具暂停等待输入时，前端通过此命令提交用户回答，
+/// Agent 收到后注入 user 消息并继续执行。
+#[tauri::command]
+async fn submit_user_input(
+    state: tauri::State<'_, Arc<AppState>>,
+    answer: String,
+) -> Result<(), String> {
+    let answer = answer.trim().to_string();
+    if answer.is_empty() {
+        return Err("回答内容为空".to_string());
+    }
+    // 用读锁 clone Sender，立即释放锁，避免持锁跨 await 阻塞 stop_inference/send_message
+    // clone 而非 take：保留 Sender 在 state 中，使同一会话内的后续 ask_user 仍可使用
+    let tx = {
+        let tx_guard = state.user_input_tx.read().await;
+        tx_guard.as_ref().cloned()
+    };
+    if let Some(tx) = tx {
+        tx.send(answer)
+            .await
+            .map_err(|e| format!("发送用户回答失败: {}", e))?;
+        Ok(())
+    } else {
+        Err("当前没有等待用户输入的操作".to_string())
     }
 }
 
@@ -9491,6 +9539,8 @@ pub fn run() {
             execute_tool,
             // 审批
             submit_approval,
+            // ask_user 用户输入
+            submit_user_input,
             // 扩展思考
             set_effort_level,
             get_effort_level,

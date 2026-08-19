@@ -2003,6 +2003,15 @@ pub struct AgentLoop {
     /// 审批结果接收端
     approval_rx: Option<mpsc::Receiver<ApprovalDecision>>,
 
+    /// ask_user 用户输入发送端（外部可通过此 channel 发送用户回答）
+    user_input_tx: Option<mpsc::Sender<String>>,
+
+    /// ask_user 用户输入接收端
+    user_input_rx: Option<mpsc::Receiver<String>>,
+
+    /// 待处理的 ask_user 工具调用 ID（WaitingApproval 处理时使用）
+    pending_user_input: Option<String>,
+
     /// 项目根目录（用于生成计划文件）
     project_root: PathBuf,
 
@@ -2142,6 +2151,9 @@ impl AgentLoop {
         // 创建审批 channel，缓冲区大小 16
         let (approval_tx, approval_rx) = mpsc::channel(16);
 
+        // 创建 ask_user 用户输入 channel，缓冲区大小 4
+        let (user_input_tx, user_input_rx) = mpsc::channel(4);
+
         // 从工具注册表导出工具定义
         let tools = executor
             .registry()
@@ -2260,6 +2272,9 @@ impl AgentLoop {
             temp_approved_tools: HashSet::new(),
             approval_tx: Some(approval_tx),
             approval_rx: Some(approval_rx),
+            user_input_tx: Some(user_input_tx),
+            user_input_rx: Some(user_input_rx),
+            pending_user_input: None,
             project_root: PathBuf::from("."),
             planned_steps: Vec::new(),
             session_log: None,
@@ -3557,6 +3572,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         prompt: String,
     ) -> CoreResult<RunSingleResult> {
         let start = std::time::Instant::now();
+
+        // Headless 模式无用户可交互：禁用 ask_user 暂停（回退为普通工具执行）
+        self.user_input_rx = None;
 
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(prompt.clone());
@@ -5668,6 +5686,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.approval_tx.take()
     }
 
+    /// 获取 ask_user 用户输入发送端
+    ///
+    /// 外部通过此发送端提交用户对 ask_user 的回答。
+    /// 调用此方法会取出内部的发送端，后续调用将返回 None。
+    pub fn user_input_sender(&mut self) -> Option<mpsc::Sender<String>> {
+        self.user_input_tx.take()
+    }
+
     /// 提交审批决定
     ///
     /// 便捷方法，直接通过内部 channel 发送审批决定。
@@ -6348,6 +6374,61 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                                 self.pending_tool_calls.clear();
                                 self.pending_permission_denied.clear();
+                                self.transition_to(AgentState::BuildingPrompt, None);
+                            }
+                        }
+                    } else if let Some(ask_call_id) = self.pending_user_input.take() {
+                        // ── ask_user 用户输入等待分支 ──
+                        // 等待用户在 UI 上选择/输入回答，收到后注入 user 消息并继续循环。
+                        // 与审批分支共用 WaitingApproval 状态，通过 pending_user_input 区分。
+                        let answer = if let Some(ref mut user_input_rx) = self.user_input_rx {
+                            // 使用 select! 同时监听用户输入通道和取消令牌，
+                            // 避免在 user_input_rx.recv().await 上无限阻塞
+                            // biased 确保取消信号优先于用户输入，保证取消即时性
+                            tokio::select! {
+                                biased;
+                                _ = self.cancellation_token.cancelled() => {
+                                    info!("ask_user 等待被取消（cancellation_token）");
+                                    None
+                                }
+                                a = user_input_rx.recv() => a,
+                            }
+                        } else {
+                            warn!("未设置用户输入通道，ask_user 自动取消");
+                            None
+                        };
+
+                        match answer {
+                            Some(answer) => {
+                                let answer_trimmed = answer.trim().to_string();
+                                info!("收到 ask_user 用户输入: {}", answer_trimmed);
+                                // 发送工具调用完成事件（前端据此将卡片标记为已回答）
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentStreamEvent::ToolCallFinished {
+                                        call_id: ask_call_id.clone(),
+                                        tool_name: "ask_user".to_string(),
+                                        success: true,
+                                        duration_ms: 0,
+                                    })
+                                    .await;
+                                // 将用户回答作为 user 消息注入，模型据此继续
+                                self.messages.push(ChatMessage::user(&answer_trimmed));
+                                self.transition_to(AgentState::BuildingPrompt, None);
+                            }
+                            None => {
+                                // 用户取消或通道关闭：结束本轮（取消令牌已触发时，
+                                // 主循环顶部会检测到并优雅返回）
+                                info!("ask_user 等待被取消或通道关闭，结束本轮");
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentStreamEvent::ToolCallFinished {
+                                        call_id: ask_call_id.clone(),
+                                        tool_name: "ask_user".to_string(),
+                                        success: false,
+                                        duration_ms: 0,
+                                    })
+                                    .await;
                                 self.transition_to(AgentState::BuildingPrompt, None);
                             }
                         }
@@ -9405,6 +9486,45 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             self.pending_rejected_ids.clear();
             self.handle_event(AgentEvent::ToolExecutionComplete).await?;
             return Ok(());
+        }
+
+        // ── ask_user 特殊处理：暂停执行，等待用户输入 ──
+        // 模型调用 ask_user 时，Agent 不应直接执行工具并继续（否则会话直接结束），
+        // 而应暂停在 WaitingApproval 状态，等待用户在 UI 上选择/输入回答，
+        // 收到回答后作为 user 消息注入并继续循环。
+        // 仅在有用户输入接收通道（GUI 模式）时生效；Headless/子代理无用户可交互，
+        // run_single 已置空 user_input_rx，此处回退为普通工具执行。
+        if self.user_input_rx.is_some() {
+            if let Some(ask_tc) = tool_calls.iter().find(|tc| tc.function.name == "ask_user") {
+                // 发送工具调用开始事件（前端据此渲染 ask_user 交互卡片，
+                // 问题与选项由前端从 arguments JSON 中解析）
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::ToolCallStarted {
+                        call_id: ask_tc.id.clone(),
+                        tool_name: "ask_user".to_string(),
+                        arguments: ask_tc.function.arguments.clone(),
+                    })
+                    .await;
+
+                // 为所有工具调用补 tool_result 占位，避免孤儿 tool_calls 导致 API 400
+                for tc in &tool_calls {
+                    if tc.id == ask_tc.id {
+                        self.messages
+                            .push(ChatMessage::tool_result(&tc.id, "[等待用户输入]"));
+                    } else {
+                        self.messages.push(ChatMessage::tool_result(
+                            &tc.id,
+                            "[已暂停，等待用户对 ask_user 的回答后继续]",
+                        ));
+                    }
+                }
+
+                // 记录待处理的 ask_user 调用，WaitingApproval 分支等待用户输入
+                self.pending_user_input = Some(ask_tc.id.clone());
+                self.transition_to(AgentState::WaitingApproval, None);
+                return Ok(());
+            }
         }
 
         // ── DAG 分区：基于工具间数据依赖关系构建 DAG 并分层 ──
@@ -13377,8 +13497,93 @@ mod tests {
         }
     }
 
+    /// 按顺序返回多个响应的 Mock Provider（用于多轮交互测试，如 ask_user 暂停-恢复）
+    struct MockQueueProvider {
+        config: ProviderConfig,
+        responses: std::sync::Mutex<VecDeque<ChatResponse>>,
+    }
+
+    impl MockQueueProvider {
+        fn new(responses: Vec<ChatResponse>) -> Self {
+            Self {
+                config: ProviderConfig::openai("mock-key"),
+                responses: std::sync::Mutex::new(responses.into()),
+            }
+        }
+
+        fn text_response(text: &str) -> ChatResponse {
+            ChatResponse {
+                id: "mock-id".to_string(),
+                model: "mock-model".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant(text),
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: Usage {
+                    prompt_tokens: 10,
+                    completion_tokens: 20,
+                    total_tokens: 30,
+                    ..Default::default()
+                },
+                thinking: None,
+            }
+        }
+
+        fn ask_user_response() -> ChatResponse {
+            ChatResponse {
+                id: "mock-id".to_string(),
+                model: "mock-model".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant_with_tools(
+                        "",
+                        vec![ToolCall {
+                            id: "call_ask_1".to_string(),
+                            call_type: "function".to_string(),
+                            function: FunctionCall {
+                                name: "ask_user".to_string(),
+                                arguments: r#"{"question": "要继续推进，我需要更多信息：", "options": ["方案A", "方案B"]}"#
+                                    .to_string(),
+                            },
+                        }],
+                    ),
+                    finish_reason: "tool_calls".to_string(),
+                }],
+                usage: Usage {
+                    prompt_tokens: 10,
+                    completion_tokens: 20,
+                    total_tokens: 30,
+                    ..Default::default()
+                },
+                thinking: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for MockQueueProvider {
+        async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+            let mut guard = self
+                .responses
+                .lock()
+                .map_err(|_| cncoder_models::error::ModelError::ApiError("锁失败".to_string()))?;
+            guard
+                .pop_front()
+                .ok_or_else(|| cncoder_models::error::ModelError::ApiError("无响应".to_string()))
+        }
+
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
     /// 创建测试用的 AgentLoop
-    fn create_test_agent(provider: MockProvider) -> AgentLoop {
+    fn create_test_agent<P: ModelProvider + Send + Sync + 'static>(provider: P) -> AgentLoop {
         let registry = Arc::new(ToolRegistry::default());
         let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
         let config = AgentLoopConfig::default();
@@ -15790,5 +15995,123 @@ mod tests {
         assert_eq!(AgentLoop::parse_numbered_step_line("| 1 | 内容 | 说明 |"), Some("内容".to_string()));
         assert_eq!(AgentLoop::parse_numbered_step_line("普通文本"), None);
         assert_eq!(AgentLoop::parse_numbered_step_line("1"), None);
+    }
+
+    // ===================================================================
+    // ask_user 暂停-恢复测试（用户回答后继续执行）
+    // ===================================================================
+
+    /// run 全流程：模型调用 ask_user 后暂停等待用户输入，收到回答后继续执行并完成。
+    /// 回归测试：修复 ask_user 调用后会话直接停止、未真正询问用户的问题。
+    #[tokio::test]
+    async fn test_run_ask_user_pause_and_resume() {
+        let provider = MockQueueProvider::new(vec![
+            MockQueueProvider::ask_user_response(),
+            MockQueueProvider::text_response("好的，已收到你的选择，继续执行。\n## 任务完成\n完成"),
+        ]);
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+        let user_tx = agent.user_input_sender().expect("应能获取 ask_user 用户输入发送端");
+
+        let handle = tokio::spawn(async move { agent.run("请给出建议".to_string()).await });
+
+        let mut saw_ask_started = false;
+        let mut saw_ask_finished = false;
+        let mut saw_done = false;
+
+        // 事件循环带超时保护，避免测试无限挂起
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            async {
+                while let Some(event) = event_rx.recv().await {
+                    match event {
+                        AgentStreamEvent::ToolCallStarted { tool_name, .. } if tool_name == "ask_user" => {
+                            saw_ask_started = true;
+                            // 收到 ask_user 卡片后提交用户回答，Agent 应恢复执行
+                            user_tx.send("方案A".to_string()).await.unwrap();
+                        }
+                        AgentStreamEvent::ToolCallFinished { tool_name, success, .. }
+                            if tool_name == "ask_user" =>
+                        {
+                            saw_ask_finished = true;
+                            assert!(success, "ask_user 工具调用应成功");
+                        }
+                        AgentStreamEvent::Done { .. } => {
+                            saw_done = true;
+                            break;
+                        }
+                        other => {
+                            eprintln!("[debug] event: {:?}", other);
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert!(result.is_ok(), "事件循环应正常结束（未超时）");
+        assert!(saw_ask_started, "应收到 ask_user 工具调用开始事件");
+        assert!(saw_ask_finished, "应收到 ask_user 工具调用完成事件");
+        assert!(saw_done, "用户回答后 Agent 应继续执行并完成");
+
+        let run_result = handle.await.unwrap();
+        assert!(run_result.is_ok(), "run 应成功: {:?}", run_result.err());
+        let (output, messages) = run_result.unwrap();
+        let output_text = match &output {
+            AgentOutput::Text(t) => t.clone(),
+            other => panic!("期望 Text 输出，实际: {:?}", other),
+        };
+        assert!(
+            output_text.contains("继续执行"),
+            "输出应包含用户回答后的继续执行内容: {:?}",
+            output_text
+        );
+        // 用户回答应作为 user 消息注入到对话中
+        assert!(
+            messages.iter().any(|m| m.role == "user" && m.content.as_text().contains("方案A")),
+            "用户回答应作为 user 消息注入"
+        );
+    }
+
+    /// ask_user 在 Headless/子代理模式（无用户输入通道）下回退为普通工具执行，不暂停
+    #[tokio::test]
+    async fn test_run_ask_user_headless_no_pause() {
+        let provider = MockQueueProvider::new(vec![
+            MockQueueProvider::ask_user_response(),
+            MockQueueProvider::text_response(
+                "完成\n<summary-start>\n## 任务完成\n已完成\n</summary-end>",
+            ),
+        ]);
+        let mut agent = create_test_agent(provider);
+        // 模拟 Headless 模式：置空用户输入接收端
+        agent.user_input_rx = None;
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let handle = tokio::spawn(async move { agent.run("请给出建议".to_string()).await });
+
+        // Headless 模式不应暂停等待，应直接执行 ask_user 工具并继续
+        let mut saw_done = false;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            async {
+                while let Some(event) = event_rx.recv().await {
+                    match event {
+                        AgentStreamEvent::Done { .. } => {
+                            saw_done = true;
+                            break;
+                        }
+                        other => {
+                            eprintln!("[debug] event: {:?}", other);
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert!(result.is_ok(), "事件循环应正常结束（未超时）");
+        assert!(saw_done, "Headless 模式应直接完成，不暂停等待用户输入");
+        let run_result = handle.await.unwrap();
+        assert!(run_result.is_ok(), "run 应成功: {:?}", run_result.err());
     }
 }

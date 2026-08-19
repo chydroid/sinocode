@@ -460,6 +460,11 @@ export function useAgent() {
     }
   }, []);
 
+  // 提交 ask_user 用户回答：Agent 暂停等待输入时，将回答发送给后端恢复执行
+  const submitUserInput = useCallback(async (answer: string) => {
+    await invoke("submit_user_input", { answer });
+  }, []);
+
   return {
     isRunning,
     interruptReason,
@@ -481,6 +486,7 @@ export function useAgent() {
     clearEvents,
     stopInference,
     submitApproval,
+    submitUserInput,
     resetRunning,
   };
 }

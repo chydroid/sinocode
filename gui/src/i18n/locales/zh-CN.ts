@@ -49,6 +49,15 @@ const zhCN = {
   "chat.tool.error": "失败",
   "chat.tool.input": "输入:",
 
+  // ask_user 交互卡片
+  "chat.ask_user.title": "需要你确认",
+  "chat.ask_user.empty_question": "（问题为空）",
+  "chat.ask_user.no_options": "（无可用选项）",
+  "chat.ask_user.custom_placeholder": "请输入你的回答...",
+  "chat.ask_user.submit": "发送",
+  "chat.ask_user.answered": "已选择，等待继续",
+  "chat.ask_user.send_failed": "发送回答失败",
+
   // 输入区
   "chat.send": "发送消息",
   "chat.send.tooltip": "发送消息 (Ctrl+Enter)",

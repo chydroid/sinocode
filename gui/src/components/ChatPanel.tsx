@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, memo, useCallback, useMemo } from "react";
+import type { ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Virtuoso } from "react-virtuoso";
@@ -39,6 +40,7 @@ import { accessibleClick } from "../utils/a11y";
 import { extractFilePaths } from "./Editor";
 import {
   type ChatDisplayItem,
+  type AskUserDisplayItem,
   getItemId,
   displayItemsFromMessages,
   rebuildDisplayItemsFromEvents,
@@ -267,11 +269,20 @@ interface ChatSession {
   isLoading: boolean;
 }
 
-/// 预处理 Markdown 内容，将中文序号格式转换为标准 Markdown 有序列表语法
+/// 预处理 Markdown 内容：
+/// - 标题 `###xxx` 无空格 → `### xxx`（CommonMark 要求 # 后必须有空格才识别为标题）
+/// - 行首中文序号 "数字、" → 标准 Markdown 有序列表 "数字. "
+/// - 行首 "数字." 后无空格 → 补空格
+/// - 中文后紧跟编号项（如 "功能5. 测试验证"）→ 补换行，避免列表项被上一行吞并
+/// - 中文后紧跟无序列表项（如 "迁移- PSR-4"）→ 补换行
 function preprocessMarkdown(text: string): string {
-  // 行首的 "数字、"（中文顿号）→ "数字. "（标准 Markdown 有序列表）
-  // 行首的 "数字." 后无空格 → "数字. "（补空格）
-  return text.replace(/^(\d+)[、]/gm, "$1. ").replace(/^(\d+\.)(?! )/gm, "$1 ");
+  text = text.replace(/^(#{1,6})(?!#)(?=\S)/gm, "$1 ");
+  text = text.replace(/^(\d+)[、]/gm, "$1. ");
+  text = text.replace(/^(\d+\.)(?! )/gm, "$1 ");
+  text = text.replace(/([\u4e00-\u9fa5])(\d+\.\s)/g, "$1\n$2");
+  text = text.replace(/([\u4e00-\u9fa5])(\d+、)/g, "$1\n$2");
+  text = text.replace(/([\u4e00-\u9fa5])-\s/g, "$1\n- ");
+  return text;
 }
 
 const MarkdownContent = memo(({ content }: { content: string }) => {
@@ -539,6 +550,10 @@ interface MessageItemProps {
   roundIndex?: number;
   /// 点击"回退到本轮聊天之前的状态"按钮时触发
   onRollback?: (roundIndex: number) => void;
+  /// ask_user 交互卡片：用户选择某个选项时触发（参数为提问 call_id 与选项文本）
+  onAskUserAnswer?: (callId: string, answer: string) => void;
+  /// ask_user 交互卡片：该提问是否已被回答（用于禁用选项按钮）
+  askUserAnswered?: boolean;
 }
 
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
@@ -942,8 +957,105 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
   );
 });
 
+/// ask_user 交互卡片：展示问题与选项按钮，用户点击选项后作为消息发送继续任务。
+/// 「其它」类选项展开输入框让用户自行输入。
+const AskUserCard = memo(function AskUserCard({
+  item,
+  answered,
+  onAnswer,
+}: {
+  item: AskUserDisplayItem;
+  isRunning: boolean;
+  answered: boolean;
+  onAnswer: (answer: string) => void;
+}) {
+  const { t } = useI18n();
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customText, setCustomText] = useState("");
+  // Agent 暂停等待输入时 isRunning 为 true，但按钮应可点击；
+  // 仅已回答或出错时禁用
+  const disabled = answered || item.status === "error";
+
+  const handleOption = (opt: string) => {
+    const isCustom = /其它|其他|other/i.test(opt);
+    if (isCustom) {
+      setCustomOpen(true);
+      return;
+    }
+    onAnswer(opt);
+  };
+
+  const submitCustom = () => {
+    const text = customText.trim();
+    if (!text) return;
+    onAnswer(text);
+  };
+
+  return (
+    <div className="flex flex-col items-start fade-in">
+      <div className="my-1 border rounded bg-surface-active/50 border-accent/20 max-w-[90%] min-w-[280px]">
+        <div className="flex items-center gap-2 px-3 py-2 text-xs border-b border-border/60">
+          <FiMessageSquare className="w-3.5 h-3.5 text-accent shrink-0" />
+          <span className="text-text-secondary font-medium">{t("chat.ask_user.title")}</span>
+          {item.status === "running" && (
+            <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>
+          )}
+          {item.status === "error" && <span className="text-error">{t("chat.tool.error")}</span>}
+        </div>
+        <div className="px-3 py-2.5">
+          <p className="text-sm text-text mb-2 leading-relaxed">{item.question || t("chat.ask_user.empty_question")}</p>
+          {item.options.length > 0 ? (
+            <div className="flex flex-col gap-1.5">
+              {item.options.map((opt, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => handleOption(opt)}
+                  className="text-left text-xs px-3 py-1.5 rounded border border-border bg-surface hover:border-accent/50 hover:bg-surface-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                >
+                  {opt}
+                </button>
+              ))}
+              {customOpen && (
+                <div className="flex items-center gap-1.5 mt-1">
+                  <input
+                    autoFocus
+                    value={customText}
+                    onChange={(e) => setCustomText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") submitCustom();
+                    }}
+                    placeholder={t("chat.ask_user.custom_placeholder")}
+                    className="flex-1 min-w-0 text-xs px-2 py-1.5 rounded border border-accent/40 bg-surface text-text focus:outline-none focus:border-accent"
+                  />
+                  <button
+                    type="button"
+                    onClick={submitCustom}
+                    disabled={!customText.trim()}
+                    className="shrink-0 px-2.5 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent/90 disabled:opacity-50 transition-colors"
+                  >
+                    {t("chat.ask_user.submit")}
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-text-tertiary">{t("chat.ask_user.no_options")}</p>
+          )}
+          {answered && (
+            <p className="mt-2 text-xs text-success flex items-center gap-1">
+              <FiCheck className="w-3 h-3" /> {t("chat.ask_user.answered")}
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
 const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false }: MessageItemProps) => {
     const { t } = useI18n();
     switch (item.type) {
       case "user": {
@@ -1098,6 +1210,15 @@ const MessageItem = memo(
           </div>
         );
       }
+      case "ask_user":
+        return (
+          <AskUserCard
+            item={item}
+            isRunning={isRunning}
+            answered={askUserAnswered}
+            onAnswer={(answer) => onAskUserAnswer?.(item.call_id, answer)}
+          />
+        );
       case "approval":
         return (
           <div className="flex flex-col items-start">
@@ -1270,8 +1391,43 @@ const MessageItem = memo(
     prevProps.isStreaming === nextProps.isStreaming &&
     prevProps.isExpanded === nextProps.isExpanded &&
     prevProps.isRunning === nextProps.isRunning &&
-    prevProps.acceptRejectState === nextProps.acceptRejectState
+    prevProps.acceptRejectState === nextProps.acceptRejectState &&
+    prevProps.askUserAnswered === nextProps.askUserAnswered
 );
+
+/// 轻量级行内 Markdown 渲染：处理 **加粗**、*斜体*、`代码`，用于任务进度条步骤标签
+const InlineMarkdown = memo(function InlineMarkdown({ text }: { text: string }) {
+  const parts = useMemo(() => {
+    const tokens: ReactNode[] = [];
+    const regex = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
+    let last = 0;
+    let key = 0;
+    let m: RegExpExecArray | null;
+    while ((m = regex.exec(text)) !== null) {
+      if (m.index > last) tokens.push(text.slice(last, m.index));
+      const tok = m[0];
+      if (tok.startsWith("**")) {
+        tokens.push(
+          <strong key={key++} className="font-semibold">
+            {tok.slice(2, -2)}
+          </strong>
+        );
+      } else if (tok.startsWith("`")) {
+        tokens.push(
+          <code key={key++} className="px-1 py-0.5 rounded bg-surface-hover text-accent text-[0.9em]">
+            {tok.slice(1, -1)}
+          </code>
+        );
+      } else {
+        tokens.push(<em key={key++}>{tok.slice(1, -1)}</em>);
+      }
+      last = m.index + tok.length;
+    }
+    if (last < text.length) tokens.push(text.slice(last));
+    return tokens;
+  }, [text]);
+  return <>{parts}</>;
+});
 
 /// 吸附在聊天窗口顶部的「任务进度」折叠条：一行显示总进度，点击展开勾选式步骤清单
 const TaskProgressBar = memo(function TaskProgressBar({ agent }: { agent: AgentApi }) {
@@ -1343,7 +1499,7 @@ const TaskProgressBar = memo(function TaskProgressBar({ agent }: { agent: AgentA
                     isDone ? "text-text-tertiary line-through" : "text-text"
                   }`}
                 >
-                  {label}
+                  <InlineMarkdown text={label} />
                 </span>
               </div>
             );
@@ -1426,6 +1582,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const runningSessionIdRef = useRef<string | null>(null);
   const processedEventCountRef = useRef(0);
   const toolCallIndexRef = useRef<Map<string, number>>(new Map());
+  // 已回答的 ask_user 提问（按 call_id 索引），用于禁用选项按钮避免重复回答
+  const [answeredAskUserIds, setAnsweredAskUserIds] = useState<Set<string>>(new Set());
   // DEV-only: mock 流式推理注入定时器（用于本地测试思考过程折叠/展开流畅性）
   const mockInjectionTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const slashCommandsRef = useRef<{ name: string; desc: string; category: string }[] | null>(null);
@@ -2687,6 +2845,37 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
   }, [agent, t]);
 
+  // ask_user 交互卡片：用户选择选项后作为消息发送，让 Agent 继续任务
+  const handleAskUserAnswer = useCallback(async (callId: string, answer: string) => {
+    const text = answer.trim();
+    if (!text) return;
+    // 标记该提问已回答，禁用选项按钮避免重复回答
+    if (callId) {
+      setAnsweredAskUserIds((prev) => {
+        if (prev.has(callId)) return prev;
+        const next = new Set(prev);
+        next.add(callId);
+        return next;
+      });
+    }
+    try {
+      // Agent 正暂停在 WaitingApproval 等待输入，直接提交回答让其恢复执行
+      await agent.submitUserInput(text);
+    } catch (err) {
+      console.error("发送 ask_user 回答失败:", err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      toast("error", `${t("chat.ask_user.send_failed")}: ${errMsg}`);
+      // 发送失败时允许重新回答
+      if (callId) {
+        setAnsweredAskUserIds((prev) => {
+          const next = new Set(prev);
+          next.delete(callId);
+          return next;
+        });
+      }
+    }
+  }, [agent, t]);
+
   // 重试：找到错误之前的最后一条用户消息，重新发送
   const handleRetry = useCallback(async (errorIndex: number) => {
     if (agent.isRunning) return;
@@ -3157,6 +3346,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         : undefined
                     }
                     onRollback={typedItem.type === "user" ? handleRollbackRound : undefined}
+                    onAskUserAnswer={handleAskUserAnswer}
+                    askUserAnswered={
+                      typedItem.type === "ask_user"
+                        ? answeredAskUserIds.has(typedItem.call_id)
+                        : false
+                    }
                   />
                 </div>
               );
