@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import Editor, { DiffEditor, OnMount, Monaco } from "@monaco-editor/react";
 import type { editor, IRange } from "monaco-editor";
 
@@ -6,7 +6,7 @@ import type { editor, IRange } from "monaco-editor";
 // 此处不再重复调用，避免潜在冲突。
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo, FiChevronRight, FiColumns, FiAlignJustify, FiPlus, FiMinus, FiEye } from "react-icons/fi";
+import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo, FiChevronRight, FiChevronLeft, FiColumns, FiAlignJustify, FiPlus, FiMinus, FiEye, FiSave, FiLock, FiUnlock, FiLink } from "react-icons/fi";
 import ReactMarkdown from "react-markdown";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -16,6 +16,7 @@ import { accessibleClick } from "../utils/a11y";
 import { InlineEditInput, InlineEditDiff } from "./InlineEditInput";
 import ReferencesWidget, { type ReferenceItem } from "./ReferencesWidget";
 import type { DiagnosticItem } from "./ProblemsPanel";
+import { sortTabsForDisplay } from "../utils/editorTabs";
 
 // 打开的标签页
 interface Tab {
@@ -26,6 +27,17 @@ interface Tab {
   language: string;
   diffOriginalContent?: string;  // AI 修改前的原始内容（用于 diff 预览）
   isDiffMode?: boolean;          // 是否处于 diff 模式
+  isPinned?: boolean;            // 是否固定（固定标签排在左侧，不参与批量关闭）
+}
+
+// 标签页右键菜单项
+interface TabContextMenuItem {
+  label?: string;
+  icon?: React.ReactNode;
+  onClick?: () => void;
+  danger?: boolean;
+  separator?: boolean;
+  disabled?: boolean;
 }
 
 // 根据文件名推断 Monaco 语言（支持扩展名和常见点文件）
@@ -280,8 +292,10 @@ function computeDiffStats(original: string, modified: string): { additions: numb
 export default function EditorPanel() {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTab, setActiveTab] = useState<string | null>(null);
-  // 待关闭确认的标签页路径（用于弹窗确认未保存修改后再关闭）
-  const [pendingClosePath, setPendingClosePath] = useState<string | null>(null);
+  // 待关闭确认的标签页路径数组（用于弹窗确认未保存修改后再关闭，支持批量）
+  const [pendingClosePaths, setPendingClosePaths] = useState<string[] | null>(null);
+  // 标签页右键菜单状态
+  const [tabContextMenu, setTabContextMenu] = useState<{ x: number; y: number; path: string } | null>(null);
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
   const monacoRef = useRef<Monaco | null>(null);
   const providerRef = useRef<ReturnType<Monaco["languages"]["registerInlineCompletionsProvider"]> | null>(null);
@@ -378,6 +392,20 @@ export default function EditorPanel() {
   useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
+
+  // 点击标签页右键菜单外部时关闭菜单
+  useEffect(() => {
+    const handleClick = () => setTabContextMenu(null);
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTabContextMenu(null);
+    };
+    document.addEventListener("click", handleClick);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("click", handleClick);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, []);
 
   // 注册内联补全 Provider
   const registerInlineCompletionProvider = useCallback(
@@ -739,39 +767,52 @@ export default function EditorPanel() {
     };
   }, [activeTab, registerInlineCompletionProvider]);
 
-  // 实际执行关闭标签页的逻辑（已通过未保存确认或无需确认）
-  const confirmCloseTab = useCallback(
-    (path: string) => {
-      const wasActive = activeTabRef.current === path;
-      // 从 ref 同步计算 nextPath，避免 setState updater 异步执行导致 nextPath 仍为 null
-      const idx = tabsRef.current.findIndex((t) => t.path === path);
-      const newTabs = tabsRef.current.filter((t) => t.path !== path);
-      let nextPath: string | null = null;
-      if (wasActive && newTabs.length > 0) {
-        const nextIdx = Math.min(idx, newTabs.length - 1);
-        nextPath = newTabs[nextIdx].path;
-      }
+  // 实际执行关闭一组标签页的逻辑（已通过未保存确认或无需确认）
+  const confirmCloseTabs = useCallback((paths: string[]) => {
+    if (paths.length === 0) return;
+    const pathSet = new Set(paths);
+    const active = activeTabRef.current;
+    // 从 ref 同步计算 nextPath，避免 setState updater 异步执行导致 nextPath 仍为 null
+    const activeIdx = tabsRef.current.findIndex((t) => t.path === active);
+    const newTabs = tabsRef.current.filter((t) => !pathSet.has(t.path));
+    if (active && !pathSet.has(active)) {
+      // 当前活动标签未被关闭，保持激活
       setTabs(newTabs);
-      if (wasActive) {
-        setActiveTab(nextPath);
+      return;
+    }
+    let nextPath: string | null = null;
+    if (newTabs.length > 0) {
+      const nextIdx = Math.min(Math.max(activeIdx, 0), newTabs.length - 1);
+      nextPath = newTabs[nextIdx].path;
+    }
+    setTabs(newTabs);
+    setActiveTab(nextPath);
+  }, []);
+
+  // 请求关闭一组标签页：存在未保存修改时弹出确认对话框，否则直接关闭
+  const requestCloseTabs = useCallback(
+    (paths: string[]) => {
+      if (paths.length === 0) return;
+      const dirty = paths.filter((p) => {
+        const tab = tabsRef.current.find((t) => t.path === p);
+        return tab && tab.content !== tab.originalContent;
+      });
+      if (dirty.length > 0) {
+        setPendingClosePaths(paths);
+        return;
       }
+      confirmCloseTabs(paths);
     },
-    []
+    [confirmCloseTabs]
   );
 
   // 关闭标签页（检测未保存修改时弹出确认对话框）
   const closeTab = useCallback(
     (path: string, e: React.MouseEvent) => {
       e.stopPropagation();
-      // 检查是否有未保存的修改
-      const tab = tabsRef.current.find((t) => t.path === path);
-      if (tab && tab.content !== tab.originalContent) {
-        setPendingClosePath(path);
-        return;
-      }
-      confirmCloseTab(path);
+      requestCloseTabs([path]);
     },
-    [confirmCloseTab]
+    [requestCloseTabs]
   );
 
   // 编辑器内容变更
@@ -787,13 +828,12 @@ export default function EditorPanel() {
     [activeTab]
   );
 
-  // 保存文件（含可选自动格式化 + 诊断）
-  const handleSave = useCallback(async () => {
-    if (isSavingRef.current) return;
-    const targetPath = activeTabRef.current;
-    if (!targetPath) return;
-    const currentTab = tabsRef.current.find((t) => t.path === targetPath);
-    if (!currentTab) return;
+  // 保存指定标签页（含可选自动格式化；诊断仅在保存的是当前活动标签时运行，避免批量保存重复触发）
+  // 返回是否保存成功（供「保存关闭」判断是否继续关闭，避免保存失败时丢失未保存修改）
+  const saveTab = useCallback(async (path: string): Promise<boolean> => {
+    if (isSavingRef.current) return false;
+    const currentTab = tabsRef.current.find((t) => t.path === path);
+    if (!currentTab) return false;
     isSavingRef.current = true;
     try {
       await invoke("write_file", { path: currentTab.path, content: currentTab.content });
@@ -812,45 +852,202 @@ export default function EditorPanel() {
             await invoke("write_file", { path: fmtPath, content: formatted });
             toast("success", "已保存并格式化");
           } else {
-            setTabs(prev => prev.map(t => t.path === targetPath ? { ...t, originalContent: t.content } : t));
+            setTabs(prev => prev.map(t => t.path === path ? { ...t, originalContent: t.content } : t));
             toast("success", "文件已保存");
           }
         } catch (fmtErr) {
-          setTabs(prev => prev.map(t => t.path === targetPath ? { ...t, originalContent: t.content } : t));
+          setTabs(prev => prev.map(t => t.path === path ? { ...t, originalContent: t.content } : t));
           toast("warning", `格式化失败: ${fmtErr}（文件已保存）`);
         }
       } else {
-        setTabs(prev => prev.map(t => t.path === targetPath ? { ...t, originalContent: t.content } : t));
+        setTabs(prev => prev.map(t => t.path === path ? { ...t, originalContent: t.content } : t));
         toast("success", "文件已保存");
       }
 
-      // 运行诊断
-      try {
-        const diags = await invoke<DiagnosticItem[]>("lint_file", { path: currentTab.path });
-        const diagsWithPath = diags.map(d => ({ ...d, filePath: currentTab.path }));
-        setDiagnostics(diagsWithPath);
-        const model = editorRef.current?.getModel();
-        const monacoInst = monacoRef.current;
-        if (model && monacoInst) {
-          monacoInst.editor.setModelMarkers(model, "cncoder", diags.map(d => ({
-            severity: d.severity === "error" ? monacoInst.MarkerSeverity.Error : d.severity === "warning" ? monacoInst.MarkerSeverity.Warning : monacoInst.MarkerSeverity.Info,
-            message: d.message + (d.code ? ` [${d.code}]` : ""),
-            startLineNumber: d.line,
-            startColumn: d.column,
-            endLineNumber: d.endLine,
-            endColumn: d.endColumn,
-          })));
+      // 运行诊断（仅当前活动标签）
+      if (path === activeTabRef.current) {
+        try {
+          const diags = await invoke<DiagnosticItem[]>("lint_file", { path: currentTab.path });
+          const diagsWithPath = diags.map(d => ({ ...d, filePath: currentTab.path }));
+          setDiagnostics(diagsWithPath);
+          const model = editorRef.current?.getModel();
+          const monacoInst = monacoRef.current;
+          if (model && monacoInst) {
+            monacoInst.editor.setModelMarkers(model, "cncoder", diags.map(d => ({
+              severity: d.severity === "error" ? monacoInst.MarkerSeverity.Error : d.severity === "warning" ? monacoInst.MarkerSeverity.Warning : monacoInst.MarkerSeverity.Info,
+              message: d.message + (d.code ? ` [${d.code}]` : ""),
+              startLineNumber: d.line,
+              startColumn: d.column,
+              endLineNumber: d.endLine,
+              endColumn: d.endColumn,
+            })));
+          }
+          window.dispatchEvent(new CustomEvent("diagnostics-updated", { detail: diagsWithPath }));
+        } catch {
+          // 诊断失败静默处理
         }
-        window.dispatchEvent(new CustomEvent("diagnostics-updated", { detail: diagsWithPath }));
-      } catch {
-        // 诊断失败静默处理
       }
+      return true;
     } catch (err) {
       toast("error", `保存文件失败: ${err}`);
+      return false;
     } finally {
       isSavingRef.current = false;
     }
   }, []);
+
+  // 保存当前活动标签页
+  const handleSave = useCallback(async () => {
+    const targetPath = activeTabRef.current;
+    if (!targetPath) return;
+    await saveTab(targetPath);
+  }, [saveTab]);
+
+  // 保存并关闭指定标签页（保存失败时不关闭，避免丢失未保存修改）
+  const saveAndCloseTab = useCallback(
+    async (path: string) => {
+      const ok = await saveTab(path);
+      if (ok) confirmCloseTabs([path]);
+    },
+    [saveTab, confirmCloseTabs]
+  );
+
+  // 全部保存（依次保存所有标签页），返回是否全部成功
+  const saveAllTabs = useCallback(async (): Promise<boolean> => {
+    const paths = tabsRef.current.map((t) => t.path);
+    let allOk = true;
+    for (const p of paths) {
+      const ok = await saveTab(p);
+      if (!ok) allOk = false;
+    }
+    return allOk;
+  }, [saveTab]);
+
+  // 全部保存并关闭（保留固定标签；仅当全部保存成功时才关闭，避免部分失败时丢失未保存修改）
+  const saveAllAndCloseAll = useCallback(async () => {
+    const allOk = await saveAllTabs();
+    if (!allOk) {
+      toast("warning", "部分文件保存失败，未关闭标签页");
+      return;
+    }
+    const paths = tabsRef.current.filter((t) => !t.isPinned).map((t) => t.path);
+    confirmCloseTabs(paths);
+  }, [saveAllTabs, confirmCloseTabs]);
+
+  // 关闭其它标签页（保留当前标签和固定标签）
+  const closeOtherTabs = useCallback(
+    (path: string) => {
+      const paths = tabsRef.current
+        .filter((t) => t.path !== path && !t.isPinned)
+        .map((t) => t.path);
+      requestCloseTabs(paths);
+    },
+    [requestCloseTabs]
+  );
+
+  // 关闭右侧标签页（按显示顺序，保留固定标签）
+  const closeTabsToRight = useCallback(
+    (path: string) => {
+      const ordered = sortTabsForDisplay(tabsRef.current);
+      const idx = ordered.findIndex((t) => t.path === path);
+      if (idx < 0) return;
+      const paths = ordered.slice(idx + 1).filter((t) => !t.isPinned).map((t) => t.path);
+      requestCloseTabs(paths);
+    },
+    [requestCloseTabs]
+  );
+
+  // 关闭左侧标签页（按显示顺序，保留固定标签）
+  const closeTabsToLeft = useCallback(
+    (path: string) => {
+      const ordered = sortTabsForDisplay(tabsRef.current);
+      const idx = ordered.findIndex((t) => t.path === path);
+      if (idx < 0) return;
+      const paths = ordered.slice(0, idx).filter((t) => !t.isPinned).map((t) => t.path);
+      requestCloseTabs(paths);
+    },
+    [requestCloseTabs]
+  );
+
+  // 关闭已保存的标签页（无未保存修改，保留固定标签）
+  const closeSavedTabs = useCallback(() => {
+    const paths = tabsRef.current
+      .filter((t) => !t.isPinned && t.content === t.originalContent)
+      .map((t) => t.path);
+    confirmCloseTabs(paths);
+  }, [confirmCloseTabs]);
+
+  // 全部关闭（保留固定标签）
+  const closeAllTabs = useCallback(() => {
+    const paths = tabsRef.current.filter((t) => !t.isPinned).map((t) => t.path);
+    requestCloseTabs(paths);
+  }, [requestCloseTabs]);
+
+  // 固定/取消固定标签页
+  const togglePin = useCallback((path: string) => {
+    setTabs((prev) =>
+      prev.map((t) => (t.path === path ? { ...t, isPinned: !t.isPinned } : t))
+    );
+  }, []);
+
+  // 复制标签页路径
+  const copyTabPath = useCallback(async (path: string) => {
+    try {
+      await navigator.clipboard.writeText(path);
+      toast("success", "路径已复制");
+    } catch {
+      toast("error", "复制路径失败");
+    }
+  }, []);
+
+  // 在资源管理器中显示
+  const openTabInExplorer = useCallback(async (path: string) => {
+    try {
+      await invoke("open_in_explorer", { path });
+    } catch (e) {
+      toast("error", `打开失败: ${e}`);
+    }
+  }, []);
+
+  // 标签页右键菜单项
+  const getTabContextMenuItems = useCallback(
+    (path: string): TabContextMenuItem[] => {
+      const tab = tabsRef.current.find((t) => t.path === path);
+      if (!tab) return [];
+      const isPinned = !!tab.isPinned;
+      const ordered = sortTabsForDisplay(tabsRef.current);
+      const idx = ordered.findIndex((t) => t.path === path);
+      const closableCount = tabsRef.current.filter((t) => !t.isPinned).length;
+      const hasModified = tabsRef.current.some((t) => t.content !== t.originalContent);
+      const hasSaved = tabsRef.current.some((t) => !t.isPinned && t.content === t.originalContent);
+      const hasRight = ordered.slice(idx + 1).some((t) => !t.isPinned);
+      const hasLeft = ordered.slice(0, idx).some((t) => !t.isPinned);
+      const unmodified = !tab.isDiffMode && tab.content === tab.originalContent;
+
+      return [
+        { label: "保存", icon: <FiSave className="w-3.5 h-3.5" />, onClick: () => saveTab(path), disabled: unmodified },
+        { label: "保存关闭", icon: <FiSave className="w-3.5 h-3.5" />, onClick: () => saveAndCloseTab(path) },
+        { label: "关闭", icon: <FiX className="w-3.5 h-3.5" />, onClick: () => requestCloseTabs([path]) },
+        { separator: true },
+        { label: "全部保存", icon: <FiSave className="w-3.5 h-3.5" />, onClick: () => saveAllTabs(), disabled: !hasModified },
+        { label: "全部保存关闭", icon: <FiXCircle className="w-3.5 h-3.5" />, onClick: () => saveAllAndCloseAll(), disabled: closableCount === 0 },
+        { label: "全部关闭", icon: <FiXCircle className="w-3.5 h-3.5" />, onClick: () => closeAllTabs(), disabled: closableCount === 0 },
+        { separator: true },
+        { label: "关闭其它", icon: <FiX className="w-3.5 h-3.5" />, onClick: () => closeOtherTabs(path), disabled: closableCount <= 1 },
+        { label: "关闭右侧选项卡", icon: <FiChevronRight className="w-3.5 h-3.5" />, onClick: () => closeTabsToRight(path), disabled: !hasRight },
+        { label: "关闭左侧选项卡", icon: <FiChevronLeft className="w-3.5 h-3.5" />, onClick: () => closeTabsToLeft(path), disabled: !hasLeft },
+        { label: "关闭已经保存", icon: <FiCheck className="w-3.5 h-3.5" />, onClick: () => closeSavedTabs(), disabled: !hasSaved },
+        { separator: true },
+        isPinned
+          ? { label: "取消固定", icon: <FiUnlock className="w-3.5 h-3.5" />, onClick: () => togglePin(path) }
+          : { label: "固定", icon: <FiLock className="w-3.5 h-3.5" />, onClick: () => togglePin(path) },
+        { separator: true },
+        { label: "复制路径", icon: <FiLink className="w-3.5 h-3.5" />, onClick: () => copyTabPath(path) },
+        { label: "在资源管理器中显示", icon: <FiFolder className="w-3.5 h-3.5" />, onClick: () => openTabInExplorer(path) },
+      ];
+    },
+    [saveTab, saveAndCloseTab, requestCloseTabs, saveAllTabs, saveAllAndCloseAll, closeAllTabs, closeOtherTabs, closeTabsToRight, closeTabsToLeft, closeSavedTabs, togglePin, copyTabPath, openTabInExplorer]
+  );
 
   // 运行当前 Python 文件（调用后端 run_python_file，输出显示在面板中）
   const handleRunPython = useCallback(async () => {
@@ -1115,6 +1312,8 @@ export default function EditorPanel() {
   }, []);
 
   const currentTab = tabs.find((t) => t.path === activeTab);
+  // 固定标签排在左侧，其余保持打开顺序
+  const sortedTabs = useMemo(() => sortTabsForDisplay(tabs), [tabs]);
 
   // Monaco 主题跟随应用主题（深色主题使用黑色背景的自定义主题）
   const monacoTheme = isDark || isHighContrast ? "vs-dark-black" : "vs";
@@ -1127,7 +1326,7 @@ export default function EditorPanel() {
         role="tablist"
         aria-label="打开的文件标签页"
       >
-        {tabs.map((tab) => {
+        {sortedTabs.map((tab) => {
           const isActive = tab.path === activeTab;
           const isModified = tab.content !== tab.originalContent;
           return (
@@ -1139,8 +1338,20 @@ export default function EditorPanel() {
                   : "bg-surface-secondary text-text-tertiary hover:bg-surface-hover"
               }`}
               aria-selected={isActive}
+              title={tab.path}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                // 钳制菜单位置，避免靠近屏幕边缘时溢出（菜单约 190px 宽、最长约 460px 高）
+                const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 200));
+                const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 470));
+                setTabContextMenu({ x, y, path: tab.path });
+              }}
               {...accessibleClick(() => setActiveTab(tab.path), "tab")}
             >
+              {tab.isPinned && (
+                <FiLock className="w-2.5 h-2.5 text-text-tertiary flex-shrink-0" />
+              )}
               <span className="truncate max-w-[120px]">{tab.name}</span>
               {tab.isDiffMode && (
                 <span className="text-2xs px-1 py-0.5 bg-accent/20 text-accent rounded">
@@ -1162,6 +1373,42 @@ export default function EditorPanel() {
           );
         })}
       </div>
+
+      {/* 标签页右键菜单 */}
+      {tabContextMenu && (
+        <div
+          className="fixed bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[190px]"
+          style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {getTabContextMenuItems(tabContextMenu.path).map((item, idx) =>
+            item.separator ? (
+              <div key={`sep-${idx}`} className="h-px bg-border my-1 mx-2" />
+            ) : (
+              <button
+                key={item.label}
+                onClick={() => {
+                  if (!item.disabled && item.onClick) {
+                    item.onClick();
+                    setTabContextMenu(null);
+                  }
+                }}
+                disabled={item.disabled}
+                className={`flex items-center gap-2 w-full px-3 py-1.5 text-xs transition-colors ${
+                  item.disabled
+                    ? "text-text-tertiary cursor-not-allowed opacity-50"
+                    : item.danger
+                    ? "text-error hover:bg-surface-hover"
+                    : "text-text hover:bg-surface-hover"
+                }`}
+              >
+                {item.icon}
+                {item.label}
+              </button>
+            )
+          )}
+        </div>
+      )}
 
       {/* Diff 操作栏 */}
       {currentTab?.isDiffMode && (() => {
@@ -1486,17 +1733,23 @@ export default function EditorPanel() {
 
       {/* 关闭未保存标签页的确认对话框 */}
       <ConfirmDialog
-        open={pendingClosePath !== null}
+        open={pendingClosePaths !== null}
         title="确认关闭"
-        message={`"${
-          tabsRef.current.find((t) => t.path === pendingClosePath)?.name ?? ""
-        }" 有未保存的修改，确定要关闭吗？`}
+        message={(() => {
+          const names = (pendingClosePaths ?? [])
+            .map((p) => tabsRef.current.find((t) => t.path === p)?.name ?? "")
+            .filter(Boolean);
+          if (names.length <= 1) {
+            return `"${names[0] ?? ""}" 有未保存的修改，确定要关闭吗？`;
+          }
+          return `"${names.join("、")}" 等 ${names.length} 个文件有未保存的修改，确定要关闭吗？`;
+        })()}
         onConfirm={() => {
-          const p = pendingClosePath;
-          setPendingClosePath(null);
-          if (p) confirmCloseTab(p);
+          const paths = pendingClosePaths ?? [];
+          setPendingClosePaths(null);
+          confirmCloseTabs(paths);
         }}
-        onCancel={() => setPendingClosePath(null)}
+        onCancel={() => setPendingClosePaths(null)}
       />
     </div>
   );
