@@ -30,9 +30,9 @@ import type { SessionDetail, AppConfig } from "../types";
 // 面板最小宽度
 const MIN_PANEL_WIDTH = 200;
 // 聊天窗口拖动调节时的最小宽度
-const MIN_CHAT_PANEL_WIDTH = 500;
+const MIN_CHAT_PANEL_WIDTH = 400;
 const FILE_TREE_DEFAULT_WIDTH = 260;
-const CHAT_PANEL_DEFAULT_WIDTH = 360;
+const CHAT_PANEL_DEFAULT_WIDTH = 450;
 const TERMINAL_DEFAULT_HEIGHT = 200;
 
 // 右侧面板类型

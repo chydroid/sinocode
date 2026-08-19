@@ -4,6 +4,11 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.101] - 2026-08-19
+
+### 调整
+- **AI 面板宽度优化**：最小拖动宽度由 500px 调整为 400px（拖动分隔条可收得更窄），启动后 AI 面板初始宽度由 360px 调整为 450px（默认更宽，提升阅读体验）
+
 ## [1.0.100] - 2026-08-19
 
 ### 新增（内置 MCP filesystem 工具全面提升，借鉴 jcode read/ls/find）
