@@ -91,7 +91,8 @@ $releasePayload = @{
   draft = $false
   prerelease = $false
 }
-if ($existingRel) {
+# 注意：Gitee 对不存在的 tag 查询偶发返回 200 + 空对象 {}（而非 404），需校验 id 非空
+if ($existingRel -and $existingRel.id) {
   $rid = [string]$existingRel.id
   $update = Invoke-GiteeJson -Method "Patch" -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases/$rid" -Payload $releasePayload
   if ($update.Success) {
@@ -103,16 +104,54 @@ if ($existingRel) {
 } else {
   $create = Invoke-GiteeJson -Method "Post" -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases" -Payload $releasePayload
   if (-not $create.Success) {
-    Write-Error ("创建 release 失败 HTTP {0}: {1}" -f $create.Status, $create.Body)
-    exit 1
+    # ADAS 网关对含中文的 POST 偶发 400，但服务端可能已创建（幽灵 release）。
+    # 先按 tag 复查：存在则走 PATCH 补全 body；不存在则用最小 ASCII body 创建再 PATCH。
+    $phantom = $null
+    try {
+      $phantom = Invoke-RestMethod -Method Get -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases/tags/$Tag" -Headers $headers
+    } catch { $phantom = $null }
+    if ($phantom -and $phantom.id) {
+      Write-Warning ("POST 返回 HTTP {0} 但 release 已创建（id={1}），走 PATCH 补全 body" -f $create.Status, $phantom.id)
+      $release = $phantom
+    } else {
+      Write-Warning ("POST 含中文被网关拦截 HTTP {0}，改用最小 ASCII body 创建再 PATCH" -f $create.Status)
+      $minimal = @{
+        tag_name = $Tag
+        name = "CnCoder v$Version"
+        body = "CnCoder v$Version"
+        target_commitish = "master"
+        draft = $false
+        prerelease = $false
+      }
+      $create2 = Invoke-GiteeJson -Method "Post" -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases" -Payload $minimal
+      if (-not $create2.Success) {
+        Write-Error ("创建 release（最小 body）失败 HTTP {0}: {1}" -f $create2.Status, $create2.Body)
+        exit 1
+      }
+      $release = $create2.Body | ConvertFrom-Json
+      Write-Output ("已创建 release（最小 body）: {0}（id={1}）" -f $Tag, $release.id)
+    }
+  } else {
+    $release = $create.Body | ConvertFrom-Json
+    Write-Output ("已创建 release: {0}（id={1}）" -f $Tag, $release.id)
   }
-  $release = $create.Body | ConvertFrom-Json
-  Write-Output ("已创建 release: {0}（id={1}）" -f $Tag, $release.id)
 }
 
 # 2) 幂等上传：若已存在同名资产则先删除
 # 无论新建还是复用，都按 tag 重新拉取一次 release 以拿到可靠的 id（Select-Object 后 .id 可能丢失）
-$release = Invoke-RestMethod -Method Get -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases/tags/$Tag" -Headers $headers
+# 网关偶发返回 200 + 空对象 {}，重试直到拿到有效 id
+$release = $null
+for ($i = 1; $i -le 5; $i++) {
+  try {
+    $release = Invoke-RestMethod -Method Get -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases/tags/$Tag" -Headers $headers
+  } catch { $release = $null }
+  if ($release -and $release.id) { break }
+  if ($i -lt 5) { Start-Sleep -Seconds 3 }
+}
+if (-not $release -or -not $release.id) {
+  Write-Error "按 tag 拉取 release 失败（多次返回空对象），无法继续上传"
+  exit 1
+}
 $rid = [string]$release.id
 Write-Output ("使用 release id={0}（tag={1}）" -f $rid, $release.tag_name)
 $existing = $release.assets | Where-Object { $_.name -eq $ExeName }
