@@ -1893,6 +1893,15 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       });
       setActiveSessionId(session.id);
       agent.clearEvents();
+      // 从历史事件恢复任务步骤（TaskProgressBar 数据源）：
+      // 会话持久化时 task_steps 事件已入库，取最后一个恢复步骤清单与完成数
+      const lastTaskSteps = [...events].reverse().find((e) => e.type === "task_steps");
+      if (lastTaskSteps && Array.isArray(lastTaskSteps.steps)) {
+        agent.setTaskSteps({
+          steps: lastTaskSteps.steps,
+          current: lastTaskSteps.current ?? 0,
+        });
+      }
       // 恢复该会话持久化的中断提示（clearEvents 会重置 interruptReason）
       if (session.interruptReason) {
         agent.setInterruptReason(session.interruptReason);

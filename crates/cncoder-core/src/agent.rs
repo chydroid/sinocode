@@ -7136,6 +7136,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         timestamp: chrono::Utc::now().to_rfc3339(),
                     });
 
+                    // 从模型本次输出中刷新任务步骤计划（任务进度条数据源）
+                    self.sync_task_steps(&content).await;
                     self.last_inference_content = Some(content);
                     self.last_inference_tool_calls = Some(tool_calls);
                     self.last_inference_usage = usage;
@@ -7449,6 +7451,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     timestamp: chrono::Utc::now().to_rfc3339(),
                 });
 
+                // 从模型本次输出中刷新任务步骤计划（任务进度条数据源）
+                self.sync_task_steps(&content).await;
                 // 保存推理结果，供决策步骤使用
                 self.last_inference_content = Some(content);
                 self.last_inference_tool_calls = Some(tool_calls);
@@ -15597,6 +15601,119 @@ mod tests {
         let content = "[task-step]分析项目结构[/task-step][task-step]实现功能一[/task-step][task-step]验证功能一效果[/task-step]";
         let steps = AgentLoop::parse_task_step_markers(content);
         assert_eq!(steps, vec!["分析项目结构", "实现功能一", "验证功能一效果"]);
+    }
+
+    /// sync_task_steps 输出 `[task-step]` 标记时发送 TaskSteps 事件（任务进度条数据源）
+    #[tokio::test]
+    async fn test_sync_task_steps_emits_event() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let content = "[task-step]分析项目结构[/task-step][task-step]实现功能一[/task-step][task-step]验证功能一效果[/task-step]";
+        agent.sync_task_steps(content).await;
+
+        let event = event_rx.recv().await.expect("应收到 TaskSteps 事件");
+        match event {
+            AgentStreamEvent::TaskSteps { steps, current } => {
+                assert_eq!(steps, vec!["分析项目结构", "实现功能一", "验证功能一效果"]);
+                assert_eq!(current, 0);
+            }
+            other => panic!("期望 TaskSteps 事件，实际: {:?}", other),
+        }
+    }
+
+    /// sync_task_steps 无标记时回退解析「📌 实施计划」表格并发送事件
+    #[tokio::test]
+    async fn test_sync_task_steps_plan_fallback_emits_event() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let content = "\
+📌 实施计划（2 步）
+步骤\t内容
+1\t分析项目结构
+2\t实现功能一
+开始执行...";
+        agent.sync_task_steps(content).await;
+
+        let event = event_rx.recv().await.expect("应收到 TaskSteps 事件");
+        match event {
+            AgentStreamEvent::TaskSteps { steps, .. } => {
+                assert_eq!(steps, vec!["分析项目结构", "实现功能一"]);
+            }
+            other => panic!("期望 TaskSteps 事件，实际: {:?}", other),
+        }
+    }
+
+    /// sync_task_steps 输出普通正文（无标记无计划）时不发送事件
+    #[tokio::test]
+    async fn test_sync_task_steps_no_plan_no_event() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        agent.sync_task_steps("这是普通正文，不包含任何计划").await;
+
+        // 短暂等待后应无事件
+        let timeout = tokio::time::timeout(std::time::Duration::from_millis(100), event_rx.recv()).await;
+        assert!(timeout.is_err(), "普通正文不应触发 TaskSteps 事件");
+    }
+
+    /// sync_task_steps 步骤推进：`[task-current N]` 更新当前完成数
+    #[tokio::test]
+    async fn test_sync_task_steps_current_progress() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        agent.sync_task_steps("[task-step]步骤一[/task-step][task-step]步骤二[/task-step]").await;
+        let _ = event_rx.recv().await;
+
+        agent.sync_task_steps("[task-current 1]").await;
+        let event = event_rx.recv().await.expect("应收到 TaskSteps 事件");
+        match event {
+            AgentStreamEvent::TaskSteps { steps, current } => {
+                assert_eq!(steps, vec!["步骤一", "步骤二"]);
+                assert_eq!(current, 1, "task-current 1 应更新当前完成数为 1");
+            }
+            other => panic!("期望 TaskSteps 事件，实际: {:?}", other),
+        }
+    }
+
+    /// run 全流程：模型输出 `[task-step]` 标记时，TaskSteps 事件在运行中被发送
+    #[tokio::test]
+    async fn test_run_emits_task_steps_event() {
+        let provider = MockProvider::new_with_text_response(
+            "我先制定计划。\n[task-step]分析项目结构[/task-step][task-step]实现功能一[/task-step][task-step]验证功能一效果[/task-step]\n## 任务完成\n已完成",
+        );
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let handle = tokio::spawn(async move { agent.run("实现功能".to_string()).await });
+
+        let mut saw_task_steps = false;
+        while let Some(event) = event_rx.recv().await {
+            match event {
+                AgentStreamEvent::TaskSteps { steps, .. } => {
+                    saw_task_steps = true;
+                    assert_eq!(steps.len(), 3, "应解析出 3 个步骤: {:?}", steps);
+                    assert_eq!(steps[0], "分析项目结构");
+                }
+                AgentStreamEvent::Done { .. } => break,
+                AgentStreamEvent::Token(t) => {
+                    eprintln!("[debug] Token: {:?}", t.chars().take(120).collect::<String>());
+                }
+                other => {
+                    eprintln!("[debug] event: {:?}", other);
+                }
+            }
+        }
+
+        let result = handle.await.unwrap();
+        assert!(result.is_ok(), "run 应成功: {:?}", result.err());
+        assert!(saw_task_steps, "run 过程中应发送 TaskSteps 事件");
     }
 
     /// 标记为空或未闭合时忽略

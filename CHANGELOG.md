@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.102] - 2026-08-19
+
+### 修复
+- **任务进度条在 GUI 会话中完全不显示（根因修复）**：`sync_task_steps` 此前仅在 `run_single`（Headless/子代理路径）中被调用，而 GUI 聊天窗口实际走的是 `run` 方法，其推理路径 `step_infer` / `step_infer_with_provider` 中未调用该函数，导致即使模型按系统提示词输出了 `[task-step]` 标记，也不会发送 `TaskSteps` 事件，顶部「任务进度」折叠条永远不会出现。本次在两处推理完成点补上 `sync_task_steps` 调用，模型输出后立即解析并发送任务步骤事件
+- **新增回归测试**：`test_run_emits_task_steps_event` 验证 `run` 全流程模型输出 `[task-step]` 标记时会发送 `TaskSteps` 事件（此前该测试因主路径未接线而失败），连同 `sync_task_steps` 相关 5 个测试全部通过；agent 模块 185 个、cncoder-core 完整 1799 个测试全部通过
+
 ## [1.0.101] - 2026-08-19
 
 ### 调整

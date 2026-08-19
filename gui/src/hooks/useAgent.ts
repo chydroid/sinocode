@@ -426,6 +426,8 @@ export function useAgent() {
     setMaxIterations(50);
     setModelName("");
     setInterruptReason(null);
+    // 清空任务步骤：切换会话时避免残留上一个会话的进度条
+    setTaskSteps({ steps: [], current: 0 });
     // 注意：不重置 isRunning，避免在 Agent 仍在运行时导致状态不一致。
     // isRunning 仅由 sendMessage(true) 和 done/error 事件(false) 控制。
   }, []);
@@ -472,6 +474,7 @@ export function useAgent() {
     currentIteration,
     maxIterations,
     taskSteps,
+    setTaskSteps,
     modelName,
     toolCallCount,
     sendMessage,
