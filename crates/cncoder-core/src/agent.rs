@@ -1297,6 +1297,23 @@ pub struct AgentLoopConfig {
     /// 默认 60 秒，0 表示禁用（仅依赖 idle/总超时）。
     #[serde(default = "default_thinking_only_timeout_secs")]
     pub thinking_only_timeout_secs: u64,
+
+    /// 会话级无正文输出超时（秒）：整个 run 循环中若持续执行工具调用
+    /// 但超过该时长未产出任何正文 Token（仅 thinking/工具调用），即强制
+    /// 终止循环。
+    ///
+    /// 与 `thinking_only_timeout_secs`（单次流式推理内）互补：模型可能
+    /// 陷入"思考→工具调用→再思考"的跨流循环，每个流都很短（以工具调用
+    /// 结束），单流超时无法触发，导致循环直到总超时（1800s）才被中断，
+    /// 期间前端被事件洪泛冻结、停止按钮无效。本字段在 run 循环层面兜底。
+    /// 默认 600 秒（10 分钟），0 表示禁用（仅依赖总超时）。
+    #[serde(default = "default_no_content_timeout_secs")]
+    pub no_content_timeout_secs: u64,
+}
+
+/// `no_content_timeout_secs` 的默认值（供 serde 属性使用）
+fn default_no_content_timeout_secs() -> u64 {
+    600
 }
 
 /// `thinking_only_timeout_secs` 的默认值（供 serde 属性使用）
@@ -1347,6 +1364,7 @@ impl Default for AgentLoopConfig {
             autonomous_mode: false,
             stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
             thinking_only_timeout_secs: default_thinking_only_timeout_secs(),
+            no_content_timeout_secs: default_no_content_timeout_secs(),
         }
     }
 }
@@ -1447,6 +1465,13 @@ impl AgentLoopConfig {
             return Err(ContextError(format!(
                 "AgentLoopConfig.thinking_only_timeout_secs 过大（{}s），最大允许 600s（10分钟）",
                 self.thinking_only_timeout_secs
+            )));
+        }
+        // no_content_timeout_secs 校验（0 表示禁用，允许；过大则警告）
+        if self.no_content_timeout_secs > 3600 {
+            return Err(ContextError(format!(
+                "AgentLoopConfig.no_content_timeout_secs 过大（{}s），最大允许 3600s（1小时）",
+                self.no_content_timeout_secs
             )));
         }
 
@@ -6076,6 +6101,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // ── 主循环 ──
         let run_start = std::time::Instant::now();
+        // 会话级无正文输出超时：最近一次产出正文 Token 的时间点。
+        // 仅在 Inferring 步骤产出正文时重置；thinking/工具调用不重置，
+        // 用于兜底"思考→工具调用→再思考"的跨流循环（每个流很短，单流超时无法触发）。
+        let no_content_timeout_secs = self.config.no_content_timeout_secs;
+        let no_content_timeout_enabled = no_content_timeout_secs > 0;
+        let no_content_timeout = std::time::Duration::from_secs(no_content_timeout_secs);
+        let mut last_content_instant = std::time::Instant::now();
         loop {
             info!("Agent 迭代 #{} 开始，状态: {:?}", self.state.iteration, self.state.state);
 
@@ -6115,6 +6147,39 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 ));
             }
 
+            // 会话级无正文输出超时检查：持续工具调用/思考但长时间无正文 Token 时
+            // 强制终止循环，防止"思考→工具调用→再思考"跨流循环拖到总超时
+            // （期间前端被事件洪泛冻结、停止按钮无效）。
+            if no_content_timeout_enabled
+                && last_content_instant.elapsed() >= no_content_timeout
+            {
+                warn!(
+                    "Agent 连续 {}s 未产出正文 Token（仅思考/工具调用），终止推理循环",
+                    no_content_timeout_secs
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(format!(
+                        "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止任务。请简化任务或更换模型后重试。",
+                        no_content_timeout_secs
+                    )))
+                    .await;
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(format!(
+                        "任务已自动停止：模型连续 {}s 未输出实际内容（仅思考/工具调用）",
+                        no_content_timeout_secs
+                    )))
+                    .await;
+                return Ok((
+                    AgentOutput::Error(format!(
+                        "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
+                        no_content_timeout_secs
+                    )),
+                    std::mem::take(&mut self.messages),
+                ));
+            }
+
             // R9-IMPROVE-012 (POWER-INHIBIT-001): 刷新防休眠锁。
             // systemd/caffeinate 的 inhibit 锁会在 REFRESH_INTERVAL_SECS（30 分钟）后过期，
             // 此前 refresh_if_needed 从未被生产代码调用，导致长任务（如夜间构建、长会话推理）
@@ -6143,7 +6208,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Err(e) = self.step_infer().await {
                         let msg = format!("{}", e);
                         error!("Inferring 步骤失败: {}", msg);
-
                         // R10-DEEP-015: 发布 ErrorOccurred 事件
                         if let Some(sid) = self.session_id.as_deref() {
                             crate::event_bus::publish_error(sid, "inferring", &msg);
@@ -6174,6 +6238,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
+                    }
+                    // 本次推理产出了正文 Token → 重置会话级无正文超时计时器
+                    if self
+                        .last_inference_content
+                        .as_ref()
+                        .map(|c| !c.trim().is_empty())
+                        .unwrap_or(false)
+                    {
+                        last_content_instant = std::time::Instant::now();
                     }
                 }
 
@@ -11514,16 +11587,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             *last_flush = std::time::Instant::now();
         };
 
-        // ── 纯思考超时检测 ──
-        // 模型持续输出 reasoning 但从不产出 Token/工具调用时，idle 超时与
+        // ── 无正文输出超时检测 ──
+        // 模型持续输出 thinking/工具调用但从不产出正文 Token 时，idle 超时与
         // 总超时都无法及时兜底（thinking 数据持续流动使连接保持活跃），
-        // 导致 Agent 长时间空转。超过阈值即强制中断本次推理。
+        // 导致 Agent 长时间空转（"无限思考"或"思考+工具调用循环"）。
+        // 超过阈值即强制中断本次推理。
         let thinking_only_timeout_secs = self.config.thinking_only_timeout_secs;
         let thinking_only_enabled = thinking_only_timeout_secs > 0;
         let thinking_only_timeout =
             std::time::Duration::from_secs(thinking_only_timeout_secs);
-        // 最近一次"非思考输出"（Token/工具调用）的时间点
-        let mut last_output_instant = std::time::Instant::now();
+        // 最近一次正文 Token 输出的时间点。仅正文重置；thinking/工具调用不重置，
+        // 否则"思考+工具调用循环"会不断刷新计时器导致超时永远失效（冻结根因）。
+        let mut last_content_instant = std::time::Instant::now();
+        // 是否已产生任何输出（thinking/工具调用/正文），用于区分"无输出"与"空转循环"
+        let mut has_any_output = false;
 
         // M6 加固：流式推理过程支持取消
         //
@@ -11662,6 +11739,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         // 处理思考增量（扩展思考模式）
                         if let Some(thinking_delta) = choice.delta.thinking {
                             self.last_inference_had_thinking = true;
+                            has_any_output = true;
                             // 限流合并：累积到缓冲，按时间/大小阈值批量发送，
                             // 避免高频率 thinking 事件洪泛前端（冻结根因之一）
                             thinking_buffer.push_str(&thinking_delta);
@@ -11676,8 +11754,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         if let Some(token) = choice.delta.content {
                             // 先冲刷思考缓冲，保证思考内容在正文之前显示
                             flush_thinking(&mut thinking_buffer, &mut last_thinking_flush);
-                            // 收到实际输出，重置纯思考超时计时
-                            last_output_instant = std::time::Instant::now();
+                            // 收到正文输出，重置无正文超时计时
+                            last_content_instant = std::time::Instant::now();
+                            has_any_output = true;
                             content.push_str(&token);
                             // 发送流式 Token 事件
                             // R4.3i: try_send 避免通道满时阻塞推理循环
@@ -11716,8 +11795,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                         // 处理工具调用增量
                         if let Some(deltas) = choice.delta.tool_calls {
-                            // 收到实际输出（工具调用），重置纯思考超时计时
-                            last_output_instant = std::time::Instant::now();
+                            // 工具调用也是"输出"，但不重置无正文超时计时器
+                            has_any_output = true;
                             for delta in deltas {
                                 let entry = tool_calls_map
                                     .entry(delta.index)
@@ -11743,20 +11822,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         }
                     }
 
-                    // 纯思考超时检测：仅收到 thinking 增量、无任何实际输出
-                    // 超过阈值时强制中断本次推理，防止模型"无限思考"死循环
-                    // 拖垮 Agent 与前端（冻结根因之二）
+                    // 无正文输出超时检测：已产生 thinking/工具调用但超过阈值无正文 Token，
+                    // 强制中断本次推理，防止模型"无限思考"或"思考+工具调用循环"死循环
+                    // 拖垮 Agent 与前端（冻结根因）
                     if thinking_only_enabled
-                        && !thinking_buffer.is_empty()
-                        && last_output_instant.elapsed() >= thinking_only_timeout
+                        && has_any_output
+                        && last_content_instant.elapsed() >= thinking_only_timeout
                     {
                         warn!(
-                            "流式响应仅思考内容超过 {}s 无实际输出，强制中断本次推理（已收集 thinking 长度={}）",
+                            "流式响应 {}s 无正文输出（仅 thinking/工具调用），强制中断本次推理（已收集 thinking 长度={}）",
                             thinking_only_timeout_secs,
                             thinking_buffer.len()
                         );
                         if let Err(_) = self.event_tx.try_send(AgentStreamEvent::Warning(format!(
-                            "模型连续思考 {}s 未输出实际内容，已中断本次推理。请简化任务或更换模型后重试。",
+                            "模型连续 {}s 未输出实际内容（仅思考/工具调用），已中断本次推理。请简化任务或更换模型后重试。",
                             thinking_only_timeout_secs
                         ))) {
                             tracing::trace!("Warning 事件因通道满被丢弃");

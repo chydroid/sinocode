@@ -1903,6 +1903,18 @@ async fn send_message(
                 let mut last_thinking_emit: Option<std::time::Instant> = None;
                 const THINKING_EMIT_MIN_INTERVAL: std::time::Duration =
                     std::time::Duration::from_millis(100);
+                // 命令输出事件限流：run_command 可能瞬间产出海量行（目录递归/大文件/长日志），
+                // 逐条 emit 会洪泛 IPC 与前端渲染主线程（冻结根因）。100ms 内最多推送一条，
+                // 其余仅持久化，保证 UI 始终可响应。
+                let mut last_command_output_emit: Option<std::time::Instant> = None;
+                const COMMAND_OUTPUT_EMIT_MIN_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_millis(100);
+                // 工具调用事件限流：模型陷入"思考+工具调用循环"时（冻结场景），
+                // 数百次 tool_call_started/finished 在短时间内连续 emit，逐条推送会
+                // 洪泛 IPC 与前端渲染主线程。100ms 内最多推送一条，其余仅持久化。
+                let mut last_tool_call_emit: Option<std::time::Instant> = None;
+                const TOOL_CALL_EMIT_MIN_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_millis(100);
                 loop {
                     tokio::select! {
                         // 周期增量保存
@@ -2136,19 +2148,42 @@ async fn send_message(
                                         },
                                     };
 
-                                    // 实时推送事件到前端（thinking 事件限流：100ms 内最多推送一条，
-                                    // 其余仅持久化，避免 thinking 洪泛拖垮前端渲染主线程）
+                                    // 实时推送事件到前端（thinking/command_output/tool_call 事件限流：
+                                    // 100ms 内最多推送一条，其余仅持久化，避免高频事件洪泛
+                                    // 拖垮前端渲染主线程）
                                     let is_thinking = matches!(event, AgentStreamEvent::Thinking { .. });
-                                    let throttled = is_thinking
-                                        && last_thinking_emit
+                                    let is_command_output =
+                                        matches!(event, AgentStreamEvent::CommandOutput { .. });
+                                    let is_tool_call = matches!(
+                                        event,
+                                        AgentStreamEvent::ToolCallStarted { .. }
+                                            | AgentStreamEvent::ToolCallFinished { .. }
+                                    );
+                                    let throttled = if is_thinking {
+                                        last_thinking_emit
                                             .map(|t| t.elapsed() < THINKING_EMIT_MIN_INTERVAL)
-                                            .unwrap_or(false);
+                                            .unwrap_or(false)
+                                    } else if is_command_output {
+                                        last_command_output_emit
+                                            .map(|t| t.elapsed() < COMMAND_OUTPUT_EMIT_MIN_INTERVAL)
+                                            .unwrap_or(false)
+                                    } else if is_tool_call {
+                                        last_tool_call_emit
+                                            .map(|t| t.elapsed() < TOOL_CALL_EMIT_MIN_INTERVAL)
+                                            .unwrap_or(false)
+                                    } else {
+                                        false
+                                    };
                                     if !throttled {
                                         if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
                                             tracing::warn!("推送 Agent 事件到前端失败: {}", e);
                                         }
                                         if is_thinking {
                                             last_thinking_emit = Some(std::time::Instant::now());
+                                        } else if is_command_output {
+                                            last_command_output_emit = Some(std::time::Instant::now());
+                                        } else if is_tool_call {
+                                            last_tool_call_emit = Some(std::time::Instant::now());
                                         }
                                     }
 

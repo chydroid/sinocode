@@ -107,7 +107,16 @@ export function useAgent() {
     }
   }, []);
 
-  const push = useCallback((ev: AgentStreamEvent, immediate = false) => {
+  // R10-FREEZE: 所有事件统一走 rAF 批处理，移除 immediate 参数。
+  //
+  // 此前 immediate=true 的事件（tool_call_started/finished、state_changed 等）
+  // 在 Tauri IPC 监听回调中同步调用 flush() → setEvents() → React 重渲染 →
+  // ChatPanel useEffect 同步调用 setSessions() → 再次重渲染，形成同步级联链。
+  // 事件洪泛时主线程被该级联完全阻塞，stopInference 的 invoke 无法派发。
+  //
+  // 统一走 rAF 后，flush() 最多每帧（16ms）调用一次，级联链被限制在帧率内，
+  // 主线程在各帧之间有足够时间处理 paint 和 IPC 消息。
+  const push = useCallback((ev: AgentStreamEvent) => {
     const contentTypes: AgentStreamEvent["type"][] = [
       "user", "token", "thinking", "system", "command_output", 
       "compaction", "iteration_progress", "state_changed", 
@@ -117,13 +126,7 @@ export function useAgent() {
       return;
     }
     pendingRef.current.push(ev);
-    if (immediate) {
-      if (rafRef.current !== null) {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-      flush();
-    } else if (rafRef.current === null) {
+    if (rafRef.current === null) {
       rafRef.current = requestAnimationFrame(flush);
     }
   }, [flush]);
@@ -189,7 +192,7 @@ export function useAgent() {
 
         switch (agentEvent.event_type) {
           case "user":
-            push(streamEvent, true);
+            push(streamEvent);
             break;
           case "inference_start":
             // 推理开始事件：仅用于状态指示，不产生显示项，无需 push
@@ -201,19 +204,19 @@ export function useAgent() {
             push(streamEvent);
             break;
           case "tool_call_started":
-            push(streamEvent, true);
+            push(streamEvent);
             break;
           case "tool_call_finished":
-            push(streamEvent, true);
+            push(streamEvent);
             break;
           case "compaction":
-            push(streamEvent, true);
+            push(streamEvent);
             break;
           case "state_changed":
-            push(streamEvent, true);
+            push(streamEvent);
             break;
           case "inference_complete":
-            push(streamEvent, true);
+            push(streamEvent);
             if (typeof streamEvent.input_tokens === "number") {
               setTokenCount(prev => prev + streamEvent.input_tokens!);
               setInputTokenCount(prev => prev + streamEvent.input_tokens!);
@@ -233,7 +236,7 @@ export function useAgent() {
             }
             break;
           case "iteration_progress":
-            push(streamEvent, true);
+            push(streamEvent);
             if (typeof streamEvent.current === "number") {
               setCurrentIteration(streamEvent.current!);
             }
@@ -250,11 +253,13 @@ export function useAgent() {
             }
             break;
           case "command_output":
-            push(streamEvent, true);
+            // 命令输出不产生显示项（appendEvents 仅冲刷流式缓冲），无需即时 flush。
+            // 走 rAF 批处理可避免命令输出洪泛时逐条触发 React 渲染（冻结根因）。
+            push(streamEvent);
             break;
           case "approval_required":
           case "permission_required":
-            push(streamEvent, true);
+            push(streamEvent);
             break;
           case "plan_generated":
           case "plan_approved":
@@ -263,7 +268,7 @@ export function useAgent() {
           case "review_completed":
           case "simplify_started":
           case "simplify_completed":
-            push(streamEvent, true);
+            push(streamEvent);
             break;
           case "session_stats":
             // 用后端累计值覆盖前端估算（后端数据更准确）
@@ -283,7 +288,7 @@ export function useAgent() {
             if (typeof streamEvent.iteration_count === "number") {
               setCurrentIteration(streamEvent.iteration_count);
             }
-            push(streamEvent, true);
+            push(streamEvent);
             break;
           case "stream_keepalive":
             // 借鉴 jcode StreamKeepalive：应用层心跳，无需显示，仅保持连接活跃
@@ -292,15 +297,15 @@ export function useAgent() {
           case "error":
             isRunningRef.current = false;
             setIsRunning(false);
-            push(streamEvent, true);
+            push(streamEvent);
             break;
           case "warning":
-            push(streamEvent, true);
+            push(streamEvent);
             break;
           case "done":
             isRunningRef.current = false;
             setIsRunning(false);
-            push(streamEvent, true);
+            push(streamEvent);
             break;
           default:
             console.warn("未知 agent 事件类型:", agentEvent.event_type);
@@ -392,7 +397,7 @@ export function useAgent() {
             "",
             "请尝试：点击停止按钮，检查设置中的模型配置，或重启应用。",
           ].join("\n");
-          push({ type: "error", content: diagMsg, session_id: "" } as AgentStreamEvent, true);
+          push({ type: "error", content: diagMsg, session_id: "" } as AgentStreamEvent);
           isRunningRef.current = false;
           setIsRunning(false);
           setInterruptReason("长时间未收到响应，任务已停止");
@@ -401,7 +406,7 @@ export function useAgent() {
         }
       }, NO_EVENT_TIMEOUT_MS);
     } catch (e) {
-      push({ type: "error", content: String(e), session_id: "" } as AgentStreamEvent, true);
+      push({ type: "error", content: String(e), session_id: "" } as AgentStreamEvent);
       isRunningRef.current = false;
       setIsRunning(false);
     }

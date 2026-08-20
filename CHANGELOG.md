@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.110] - 2026-08-20
+
+### 修复
+- **窗口冻结仍未解决，且"停止思考"按钮失效**：v1.0.109 的四层加固仍无法阻止冻结。本次定位到两个根因并彻底修复：
+  - **根因一：前端同步重渲染级联阻塞主线程（useAgent.ts）**：此前 `tool_call_started/finished`、`state_changed`、`iteration_progress` 等事件在 Tauri IPC 监听回调中**同步**调用 `flush()` → `setEvents()` → React 重渲染 → ChatPanel `useEffect` 同步调用 `setSessions()` → 再次重渲染，形成同步级联链。模型陷入"思考+工具调用循环"时事件洪泛，主线程被该级联完全阻塞，`stopInference` 的 `invoke` 无法派发，停止按钮看似无效。本次**移除所有 `immediate=true`，所有事件统一走 rAF 批处理**（`flush()` 最多每帧调用一次），级联链被限制在帧率内，主线程在各帧之间始终有机会处理 paint 与 IPC 消息，停止按钮恢复响应
+  - **根因二：60s 纯思考超时在"思考+工具调用循环"中永不触发（agent.rs）**：v1.0.109 的 `thinking_only_timeout` 计时器在收到 thinking 增量时也会重置，而冻结场景正是模型持续输出 thinking（数据持续流动），计时器被不断刷新导致超时永远失效，Agent 一直空转到总超时（1800s）才被中断（日志证实多次 "Agent 运行超时 (1800s)"）。本次重构为**无正文输出超时**：仅正文 Token 重置计时器，thinking/工具调用只标记 `has_any_output`，模型连续 60s 只思考/调用工具不产出正文即强制中断本次推理
+  - **会话级无正文输出超时兜底（agent.rs）**：新增 `no_content_timeout_secs`（默认 600s），在主循环层面监控正文 Token 产出。模型可能陷入"思考→工具调用→再思考"的跨流循环（每个流都很短、以工具调用结束，单流 60s 超时无法触发），本字段在 run 循环层面兜底，连续 600s 无正文输出即自动终止任务并提示用户
+  - **工具调用事件限流（lib.rs）**：`tool_call_started/finished` 事件增加 100ms 限流（与 thinking/command_output 一致），模型陷入工具调用循环时数百次工具调用事件不再逐条冲击 IPC 与前端渲染主线程，被限流的事件仍完整持久化
+
+### 测试
+- cncoder-core 1808 个、前端 188 个测试全部通过
+
 ## [1.0.109] - 2026-08-20
 
 ### 修复
