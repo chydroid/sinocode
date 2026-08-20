@@ -284,6 +284,23 @@ describe("appendEvents", () => {
     expect(result.streaming).toEqual({ content: "Answer", reasoning: "Let me think" });
   });
 
+  it("超长 thinking 累积时 reasoning 被截断到最近 200000 字符（防冻结）", () => {
+    // 构造 3 段各 100k 字符的 thinking（内容互不相同），总长 300k > 200k 上限
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "thinking", content: "A".repeat(100_000) }),
+      makeEvent({ type: "thinking", content: "B".repeat(100_000) }),
+      makeEvent({ type: "thinking", content: "C".repeat(100_000) }),
+    ]);
+    expect(result.streaming).not.toBeNull();
+    const reasoning = result.streaming!.reasoning;
+    // 截断后仅保留最近 200k 字符（即后两段 B+C）
+    expect(reasoning.length).toBe(200_000);
+    expect(reasoning.endsWith("C".repeat(100_000))).toBe(true);
+    expect(reasoning.startsWith("B".repeat(100_000))).toBe(true);
+    // 最旧的一段 A 已被丢弃
+    expect(reasoning.startsWith("A".repeat(100_000))).toBe(false);
+  });
+
   it("done 事件 flush streaming 为 assistant item（无 reasoning 字段）", () => {
     const result = appendEvents(
       [],

@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.109] - 2026-08-20
+
+### 修复
+- **任务执行中窗口冻结（无法拖动/最小化/最大化/关闭）**：模型陷入"无限思考"死循环时，高频 thinking 事件洪泛前端 IPC 与渲染主线程，且思考内容无限增长导致 DOM 爆炸，无边框窗口（标题栏由 WebView 渲染）因此整体假死。本次从后端到前端四层加固：
+  - **纯思考超时检测（agent.rs）**：新增 `thinking_only_timeout_secs`（默认 60s），模型持续输出 reasoning 但 60s 内无任何 Token/工具调用产出时，强制中断本次推理并提示用户，从根源上终止"无限思考"死循环（此前 idle 超时与总超时都因 thinking 数据持续流动而无法兜底）
+  - **思考增量限流（agent.rs）**：高频率 thinking 增量按 50ms 合并为一条事件（缓冲超 200 字符立即冲刷），单次任务 5000+ 条 Thinking 事件不再逐条冲击事件通道
+  - **前端推送限流（lib.rs）**：事件消费循环对 thinking 事件做第二层降频（100ms 内最多推送一条到前端），被限流的内容仍完整持久化，保证会话回放不丢失
+  - **前端渲染加固（useAgent/ChatPanel/chatTransformers）**：rAF 批处理时合并同一帧内连续 thinking 事件（内容拼接不丢失）；流式期间仅展开最近 3 段思考、更早段落自动折叠为 60 字预览；思考内容总长截断到最近 200,000 字符，防止超长字符串导致 join/渲染/内存失控
+
+### 测试
+- 新增「超长 thinking 累积时 reasoning 被截断到最近 200000 字符」前端回归测试；cncoder-core 1808 个、前端 188 个测试全部通过
+
 ## [1.0.108] - 2026-08-20
 
 ### 优化

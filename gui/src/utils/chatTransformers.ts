@@ -351,11 +351,20 @@ type StreamingBuilder = {
   likelySummary?: boolean;
 };
 
-/// 将构造器归一化为 StreamingAssistant（join 数组为字符串）
+/// 流式思考内容的最大累积长度（字符）。超长思考（模型"无限思考"死循环）
+/// 会让 reasoning 字符串无限增长，导致 join/渲染/内存全部失控。
+/// 超出部分丢弃最旧内容，仅保留最近一段，保证 UI 始终可响应。
+const MAX_REASONING_CHARS = 200_000;
+
+/// 将构造器归一化为 StreamingAssistant（join 数组为字符串，并截断超长思考）
 function builderToStreaming(b: StreamingBuilder): StreamingAssistant {
+  let reasoning = b.reasoningParts.join("");
+  if (reasoning.length > MAX_REASONING_CHARS) {
+    reasoning = reasoning.slice(-MAX_REASONING_CHARS);
+  }
   return {
     content: b.contentParts.join(""),
-    reasoning: b.reasoningParts.join(""),
+    reasoning,
     likelySummary: b.likelySummary,
   };
 }

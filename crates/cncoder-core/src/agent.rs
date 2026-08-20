@@ -1287,6 +1287,21 @@ pub struct AgentLoopConfig {
     /// 默认 60 秒，0 表示禁用 idle 超时（仅使用总超时）。
     #[serde(default = "default_stream_idle_timeout_secs")]
     pub stream_idle_timeout_secs: u64,
+
+    /// 纯思考超时（秒）：流式推理中若仅收到 thinking 增量、
+    /// 没有任何 Token/工具调用输出，超过该时长即强制中断本次推理。
+    ///
+    /// 防止模型陷入"无限思考"死循环（持续输出 reasoning 但从不产出
+    /// 实际内容/工具调用），这类场景下 idle 超时与总超时都无法及时
+    /// 兜底，导致 Agent 长时间空转、前端被 thinking 事件洪泛而冻结。
+    /// 默认 60 秒，0 表示禁用（仅依赖 idle/总超时）。
+    #[serde(default = "default_thinking_only_timeout_secs")]
+    pub thinking_only_timeout_secs: u64,
+}
+
+/// `thinking_only_timeout_secs` 的默认值（供 serde 属性使用）
+fn default_thinking_only_timeout_secs() -> u64 {
+    60
 }
 
 /// `stream_idle_timeout_secs` 的默认值（供 serde 属性使用）
@@ -1331,6 +1346,7 @@ impl Default for AgentLoopConfig {
             token_cap: None,
             autonomous_mode: false,
             stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
+            thinking_only_timeout_secs: default_thinking_only_timeout_secs(),
         }
     }
 }
@@ -1424,6 +1440,13 @@ impl AgentLoopConfig {
             return Err(ContextError(format!(
                 "AgentLoopConfig.stream_idle_timeout_secs 过大（{}s），最大允许 600s（10分钟）",
                 self.stream_idle_timeout_secs
+            )));
+        }
+        // thinking_only_timeout_secs 校验（0 表示禁用，允许；过大则警告）
+        if self.thinking_only_timeout_secs > 600 {
+            return Err(ContextError(format!(
+                "AgentLoopConfig.thinking_only_timeout_secs 过大（{}s），最大允许 600s（10分钟）",
+                self.thinking_only_timeout_secs
             )));
         }
 
@@ -2150,8 +2173,9 @@ impl AgentLoop {
         let budget = TokenBudget::for_model(provider.context_window());
         let context = ContextManager::new(budget, config.compaction_threshold);
 
-        // 创建事件 channel，缓冲区大小 256
-        let (event_tx, event_rx) = mpsc::channel(256);
+        // 创建事件 channel，缓冲区大小 1024
+        // （thinking 限流后事件量大幅下降，1024 提供充足余量避免瞬时洪泛阻塞）
+        let (event_tx, event_rx) = mpsc::channel(1024);
 
         // 创建审批 channel，缓冲区大小 16
         let (approval_tx, approval_rx) = mpsc::channel(16);
@@ -11469,6 +11493,38 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 重置思考标志（在本次推理中如果收到 thinking delta 会被设为 true）
         self.last_inference_had_thinking = false;
 
+        // ── 思考增量限流缓冲 ──
+        // 高频率 thinking 增量若逐条发送，会洪泛前端 IPC 与渲染主线程
+        // （冻结根因之一：单次任务 5000+ 条 Thinking 事件拖垮 UI）。
+        // 50ms 内合并多个小块为一条 Thinking 事件；缓冲超 200 字符立即冲刷。
+        let mut thinking_buffer = String::new();
+        let mut last_thinking_flush = std::time::Instant::now();
+        let thinking_flush_interval = std::time::Duration::from_millis(50);
+        const THINKING_BUFFER_MAX: usize = 200;
+        let thinking_tx = self.event_tx.clone();
+        let flush_thinking = |buffer: &mut String, last_flush: &mut std::time::Instant| {
+            if buffer.is_empty() {
+                return;
+            }
+            if let Err(_) = thinking_tx.try_send(AgentStreamEvent::Thinking {
+                content: std::mem::take(buffer),
+            }) {
+                tracing::trace!("Thinking 事件因通道满被丢弃");
+            }
+            *last_flush = std::time::Instant::now();
+        };
+
+        // ── 纯思考超时检测 ──
+        // 模型持续输出 reasoning 但从不产出 Token/工具调用时，idle 超时与
+        // 总超时都无法及时兜底（thinking 数据持续流动使连接保持活跃），
+        // 导致 Agent 长时间空转。超过阈值即强制中断本次推理。
+        let thinking_only_timeout_secs = self.config.thinking_only_timeout_secs;
+        let thinking_only_enabled = thinking_only_timeout_secs > 0;
+        let thinking_only_timeout =
+            std::time::Duration::from_secs(thinking_only_timeout_secs);
+        // 最近一次"非思考输出"（Token/工具调用）的时间点
+        let mut last_output_instant = std::time::Instant::now();
+
         // M6 加固：流式推理过程支持取消
         //
         // 此前 `while let Some(chunk_result) = stream.next().await` 会阻塞在 stream 上，
@@ -11606,21 +11662,22 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         // 处理思考增量（扩展思考模式）
                         if let Some(thinking_delta) = choice.delta.thinking {
                             self.last_inference_had_thinking = true;
-                            // R4.3i: try_send 避免通道满时阻塞推理循环
-                            // R5-BUG-004: 通道满时记录 debug 日志（不阻塞推理），
-                            // 便于诊断"UI 输出残缺"问题。trace 级别避免日志膨胀。
-                            if let Err(_) = self
-                                .event_tx
-                                .try_send(AgentStreamEvent::Thinking {
-                                    content: thinking_delta,
-                                })
+                            // 限流合并：累积到缓冲，按时间/大小阈值批量发送，
+                            // 避免高频率 thinking 事件洪泛前端（冻结根因之一）
+                            thinking_buffer.push_str(&thinking_delta);
+                            if last_thinking_flush.elapsed() >= thinking_flush_interval
+                                || thinking_buffer.len() >= THINKING_BUFFER_MAX
                             {
-                                tracing::trace!("Thinking 事件因通道满被丢弃");
+                                flush_thinking(&mut thinking_buffer, &mut last_thinking_flush);
                             }
                         }
 
                         // 处理文本增量
                         if let Some(token) = choice.delta.content {
+                            // 先冲刷思考缓冲，保证思考内容在正文之前显示
+                            flush_thinking(&mut thinking_buffer, &mut last_thinking_flush);
+                            // 收到实际输出，重置纯思考超时计时
+                            last_output_instant = std::time::Instant::now();
                             content.push_str(&token);
                             // 发送流式 Token 事件
                             // R4.3i: try_send 避免通道满时阻塞推理循环
@@ -11659,6 +11716,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                         // 处理工具调用增量
                         if let Some(deltas) = choice.delta.tool_calls {
+                            // 收到实际输出（工具调用），重置纯思考超时计时
+                            last_output_instant = std::time::Instant::now();
                             for delta in deltas {
                                 let entry = tool_calls_map
                                     .entry(delta.index)
@@ -11684,6 +11743,27 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         }
                     }
 
+                    // 纯思考超时检测：仅收到 thinking 增量、无任何实际输出
+                    // 超过阈值时强制中断本次推理，防止模型"无限思考"死循环
+                    // 拖垮 Agent 与前端（冻结根因之二）
+                    if thinking_only_enabled
+                        && !thinking_buffer.is_empty()
+                        && last_output_instant.elapsed() >= thinking_only_timeout
+                    {
+                        warn!(
+                            "流式响应仅思考内容超过 {}s 无实际输出，强制中断本次推理（已收集 thinking 长度={}）",
+                            thinking_only_timeout_secs,
+                            thinking_buffer.len()
+                        );
+                        if let Err(_) = self.event_tx.try_send(AgentStreamEvent::Warning(format!(
+                            "模型连续思考 {}s 未输出实际内容，已中断本次推理。请简化任务或更换模型后重试。",
+                            thinking_only_timeout_secs
+                        ))) {
+                            tracing::trace!("Warning 事件因通道满被丢弃");
+                        }
+                        break;
+                    }
+
                     // 如果规则触发，中止整个流
                     if rule_trigger.is_some() {
                         break;
@@ -11705,6 +11785,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 }
             }
         }
+
+        // 流结束/中断，冲刷残留的思考缓冲（保证最后一段思考内容不丢失）
+        flush_thinking(&mut thinking_buffer, &mut last_thinking_flush);
 
         // 将工具调用按索引排序
         let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();

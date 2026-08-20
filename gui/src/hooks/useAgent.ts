@@ -75,8 +75,21 @@ export function useAgent() {
   const flush = useCallback(() => {
     rafRef.current = null;
     if (pendingRef.current.length === 0) return;
-    const batch = pendingRef.current;
+    let batch = pendingRef.current;
     pendingRef.current = [];
+    // 合并同一批内连续的 thinking 事件：thinking 洪泛时一帧内可能累积数十条，
+    // 逐条 setEvents 会触发多次 React 渲染。合并为一条（内容拼接）既保留完整
+    // 思考文本，又把事件条数降到每帧 1 条，显著降低渲染压力（冻结优化）。
+    const merged: AgentStreamEvent[] = [];
+    for (const ev of batch) {
+      const last = merged[merged.length - 1];
+      if (ev.type === "thinking" && last && last.type === "thinking") {
+        last.content = (last.content || "") + (ev.content || "");
+      } else {
+        merged.push(ev);
+      }
+    }
+    batch = merged;
     // 限制 events 数组大小，防止长会话内存泄漏
     // 保留最近 2000 条事件，旧事件已由 ChatPanel 的 processedEventCountRef 处理
     let dropped = 0;

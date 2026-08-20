@@ -1896,6 +1896,13 @@ async fn send_message(
         let event_consume = async move {
             if let Some(mut rx) = event_rx {
                 let mut done_rx = done_rx;
+                // 思考事件前端推送限流：agent.rs 已按 50ms 合并小块，此处再做第二层
+                // 降频（100ms 内最多推送一条 thinking），防止快速模型 thinking 洪泛
+                // 冲击 IPC 与前端渲染主线程（冻结根因）。被限流的 thinking 仍会持久化，
+                // 保证会话回放内容完整。
+                let mut last_thinking_emit: Option<std::time::Instant> = None;
+                const THINKING_EMIT_MIN_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_millis(100);
                 loop {
                     tokio::select! {
                         // 周期增量保存
@@ -2129,9 +2136,20 @@ async fn send_message(
                                         },
                                     };
 
-                                    // 实时推送事件到前端
-                                    if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
-                                        tracing::warn!("推送 Agent 事件到前端失败: {}", e);
+                                    // 实时推送事件到前端（thinking 事件限流：100ms 内最多推送一条，
+                                    // 其余仅持久化，避免 thinking 洪泛拖垮前端渲染主线程）
+                                    let is_thinking = matches!(event, AgentStreamEvent::Thinking { .. });
+                                    let throttled = is_thinking
+                                        && last_thinking_emit
+                                            .map(|t| t.elapsed() < THINKING_EMIT_MIN_INTERVAL)
+                                            .unwrap_or(false);
+                                    if !throttled {
+                                        if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
+                                            tracing::warn!("推送 Agent 事件到前端失败: {}", e);
+                                        }
+                                        if is_thinking {
+                                            last_thinking_emit = Some(std::time::Instant::now());
+                                        }
                                     }
 
                                     // 收集事件用于会话恢复（剔除无展示价值的状态变更事件）

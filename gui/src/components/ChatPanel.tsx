@@ -424,31 +424,35 @@ const MarkdownContent = memo(({ content }: { content: string }) => {
 /// 思考过程段落折叠预览长度（字符数）：当前回合流式输出完成后，超长段落仅保留前 60 字
 const REASONING_PREVIEW_LEN = 60;
 
-/// 单个思考段落：流式期间始终全展开，回合整体完成后自动折叠
+/// 单个思考段落：流式期间最近若干段全展开，更早的段落折叠为预览，
+/// 回合整体完成后超长段自动折叠
 const ReasoningBlock = memo(function ReasoningBlock({
   block,
   streaming,
   showCursor,
+  forceCollapsed,
 }: {
   block: string;
   streaming: boolean;
   showCursor: boolean;
+  forceCollapsed?: boolean;
 }) {
   // 初始即流式态，先展示完整内容
-  const [expanded, setExpanded] = useState(streaming);
+  const [expanded, setExpanded] = useState(streaming && !forceCollapsed);
 
   // 流式期间保持展开；仅在回合整体完成后（streaming 变 false）才按长度折叠
   useEffect(() => {
     if (streaming) {
-      setExpanded(true);
+      setExpanded(!forceCollapsed);
     } else if (block.length > REASONING_PREVIEW_LEN) {
       setExpanded(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [streaming]);
+  }, [streaming, forceCollapsed]);
 
   const isLong = block.length > REASONING_PREVIEW_LEN;
-  const showToggle = !streaming && isLong;
+  // 折叠的长段落显示展开按钮（流式期间被 forceCollapsed 的旧段也可手动展开）
+  const showToggle = isLong && !expanded;
   const preview = isLong ? block.slice(0, REASONING_PREVIEW_LEN) + "…" : block;
 
   return (
@@ -507,6 +511,12 @@ const ReasoningBlocks = memo(function ReasoningBlocks({
   if (blocks.length === 0) return null;
 
   const lastIdx = blocks.length - 1;
+  // 流式期间仅展开最近若干段，更早的段落折叠为预览：
+  // 防止思考内容无限增长时全量展开渲染导致主线程冻结（DOM 爆炸死亡螺旋）
+  const STREAMING_EXPANDED_BLOCKS = 3;
+  const streamingCollapseBefore = isStreaming
+    ? Math.max(0, blocks.length - STREAMING_EXPANDED_BLOCKS)
+    : 0;
 
   return (
     <div className="mb-2 space-y-1.5">
@@ -520,6 +530,7 @@ const ReasoningBlocks = memo(function ReasoningBlocks({
           block={block}
           streaming={isStreaming}
           showCursor={isStreaming && idx === lastIdx}
+          forceCollapsed={idx < streamingCollapseBefore}
         />
       ))}
     </div>
