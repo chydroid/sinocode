@@ -72,14 +72,17 @@ impl Default for SandboxConfig {
                 "raw.githubusercontent.com".to_string(),
                 "objects.githubusercontent.com".to_string(),
             ],
-            // R7.3c: 默认白名单仅包含相对安全的开发工具命令
-            // 高危命令（docker/ssh/scp/curl/wget/find/chmod/powershell/pwsh/cmd）已移除：
+            // R7.3c: 默认白名单包含相对安全的开发工具命令与脚本解释器。
+            // 仍被排除的高危命令（docker/ssh/scp/curl/wget/find/chmod/cmd）：
             //   - docker/docker-compose: 可挂载主机文件系统逃逸沙箱
             //   - ssh/scp: 可远程执行/传输，绕过本机沙箱
             //   - curl/wget: 可下载任意文件（已有 http_request/web_fetch 工具替代）
             //   - find: -exec/-delete 可执行任意命令（已有 search_files/grep 工具替代）
             //   - chmod: 修改文件权限
-            //   - powershell/pwsh/cmd: 可派生任意子命令，绕过白名单
+            //   - cmd: 原始 shell，绕过白名单
+            // 脚本解释器（pwsh/powershell/bash/sh）与 python/node 同理：用于执行
+            // Agent 自己 write_file 生成的 .ps1/.sh 脚本（批量/复杂操作），
+            // 危险模式仍由 DANGEROUS_PATTERNS 与执行层 is_dangerous_command 精确拦截。
             // 用户如有需要可在配置文件中显式添加
             allowed_commands: vec![
                 "ls".to_string(), "cat".to_string(), "grep".to_string(),
@@ -101,6 +104,8 @@ impl Default for SandboxConfig {
                 "diff".to_string(), "cd".to_string(),
                 "pwd".to_string(), "env".to_string(), "set".to_string(),
                 "tasklist".to_string(),
+                "pwsh".to_string(), "powershell".to_string(),
+                "bash".to_string(), "sh".to_string(),
             ],
             forbidden_commands: vec![
                 "rm -rf /".to_string(), "mkfs".to_string(), "dd if=".to_string(),

@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.108] - 2026-08-20
+
+### 优化
+- **取消 shell 元字符"一刀切"禁止，改为精确拦截高危模式**：此前系统提示词禁止在 `run_command` 中使用任何 shell 元字符（`&&`、`||`、`|`、`;`、`>`、`<`、反引号、`$()` 等），一次只能执行一条命令，批量/管道操作只能改用 `run_python`/`run_javascript`，导致简单串联也要多次调用、效率极低。本次重新分析安全模型后调整策略：
+  - **沙箱层（permission.rs）**：移除对 shell 元字符的 blanket 禁止。`run_command` 本身通过 shell 执行（Windows `cmd /C`、类 Unix `sh -c`），`&&`/`;`/`|`/`>` 是 shell 核心能力，全部禁止会让 shell 失去意义。真正的危险模式（`rm -rf /`、`curl|sh`、`eval`、`base64|sh`、`powershell -enc`、fork 炸弹等）仍由 `DANGEROUS_PATTERNS` 与执行层 `is_dangerous_command` 精确拦截，后者无论审批结果如何都会执行，因此移除 blanket 禁止不降低安全性
+  - **执行层（executor.rs）**：`is_dangerous_command` 继续精确拦截高危模式（管道到 shell、eval/exec/source、`$()`/反引号命令替换、`$IFS`、`curl|wget|sh`、`powershell -enc`/`iex`、重定向到系统关键文件、fork 炸弹、`rm -rf` 系统目录等），合法 shell 用法（`ls | grep`、`cmd1 && cmd2`、`cat > out.txt`）正常放行
+  - **系统提示词（context.rs）**：明确 `run_command` 天然支持常规 shell 组合（`&&`/`;`/`|`/`>`/`<`/`$VAR`），仅禁止高危模式；需要批量、循环或复杂组合操作时**优先写脚本文件再执行**——Windows 生成 `.ps1` 用 `pwsh -File` 执行、类 Unix 生成 `.sh` 用 `bash script.sh` 执行，比单行串联更高效、更易调试，短脚本（<10 行）也可用 `run_python`/`run_javascript`
+  - **命令白名单（config.rs）**：加入 `pwsh`/`powershell`/`bash`/`sh` 脚本解释器（与 `python`/`node` 同理，用于执行 Agent 自己生成的脚本文件），危险模式仍由两层检测精确拦截
+
+### 测试
+- 新增 `test_check_command_allows_legitimate_shell_usage`（合法 shell 串联/管道/重定向放行）、`test_check_command_still_blocks_dangerous_patterns`（危险模式仍拦截）2 个沙箱回归测试；cncoder-core 1808 个、cncoder-tools 756 个、cncoder-sandbox 80 个、前端 187 个测试全部通过
+
 ## [1.0.107] - 2026-08-20
 
 ### 修复

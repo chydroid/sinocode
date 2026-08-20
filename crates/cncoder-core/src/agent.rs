@@ -2658,7 +2658,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 注入后，agent loop 的工具执行路径会在 `check_pre_tool_use` +
     /// `check_config_protection` 通过后，调用 `guard_operation` 进行：
     /// - 危险命令检测（sudo / rm -rf / format / mkfs 等）
-    /// - 命令黑名单和 shell 元字符检测
+    /// - 命令黑名单和高危 shell 模式检测（管道到 shell、eval、$()、powershell -enc 等）
     /// - 文件路径越界检测（`..` 组件、符号链接保护）
     /// - 网络域名白名单
     /// - 持久化审批规则匹配（"总是允许"的规则）

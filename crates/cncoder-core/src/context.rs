@@ -876,7 +876,12 @@ Token 是有限资源，必须高效使用，避免无谓浪费：
   - **Windows**：使用 PowerShell 或 cmd 兼容语法（路径用反斜杠 `\`、`$env:VAR` 读取环境变量、`Select-String` 替代 `grep`、`Get-Content` 替代 `cat`、`Get-ChildItem` 替代 `ls`）
   - **类 Unix（Linux/macOS）**：使用 sh 兼容语法（路径用正斜杠 `/`、`$VAR`、`grep`/`cat`/`ls`）
   - 不确定平台时优先用跨平台工具（如 `rg`），避免假设特定 GNU 工具存在
-- **禁止在 run_command 中使用任何 shell 元字符**（`&&`、`||`、`|`、`;`、`>`、`<`、反引号、`$()` 等）：沙箱为防止命令注入会直接拒绝含这些字符的命令。一次 run_command 只能执行一条命令，**绝不串联/管道/重定向**；需要批量、循环、管道或组合操作时，改用 `run_python` 或 `run_javascript` 工具编写脚本实现
+- `run_command` 通过 shell 执行（Windows `cmd /C`、类 Unix `sh -c`），**天然支持常规 shell 组合**：`&&`（串联）、`;`（顺序执行）、`|`（管道）、`>` / `<` / `>>`（重定向）、`$VAR`（变量）。这些是 shell 的核心能力，可正常使用
+- **但禁止使用高危模式**（如 `rm -rf /`、`curl | sh`、`eval`、`base64|sh`、`powershell -enc`、`Invoke-Expression` 等），沙箱会直接拦截，拦截后模型会收到错误提示
+- 需要批量、循环或复杂组合操作时，**优先写脚本文件再执行**，比单行 `run_command` 串联更高效、更易调试：
+  - **Windows**：`write_file` 生成 `.ps1` 脚本，`run_command` 执行 `pwsh -File script.ps1`
+  - **类 Unix（Linux/macOS）**：`write_file` 生成 `.sh` 脚本，`run_command` 执行 `bash script.sh`
+  - 若脚本很短（<10 行），也可直接用 `run_python` 或 `run_javascript` 替代
 - **使用 `docker_run` 前必须先确认 Docker 可用**：先 `run_command` 执行 `docker version`（或 `docker info`）检查 Docker 是否安装并运行；若不可用，立即改用 `run_command` 直接执行本地命令，不要反复尝试 docker_run
 
 ## 沟通风格

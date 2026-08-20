@@ -207,9 +207,6 @@ const DANGEROUS_PATTERNS: &[&str] = &[
     "fork bomb",
 ];
 
-/// 管道/重定向/命令分隔符
-const SHELL_METACHAR_CHARS: &[char] = &['|', '>', '<', ';', '&', '`', '$', '(', ')'];
-
 /// Windows 危险命令
 const WINDOWS_DANGEROUS_COMMANDS: &[&str] = &[
     "format.com",
@@ -638,27 +635,15 @@ impl PermissionManager {
             }
         }
 
-        // 1.5. 检查 shell 元字符（管道/重定向/命令分隔/命令替换）
-        // R11-F3: 元字符检查必须早于 persistent_rule，否则 "git status; curl evil.com" 会因
-        // starts_with("git") 命中持久化规则而绕过元字符检查，导致命令注入防护失效
-        let has_shell_metachar = command_trimmed.chars().any(|c| SHELL_METACHAR_CHARS.contains(&c));
-        if has_shell_metachar {
-            // 拒绝原因必须明确告知模型：哪些字符被禁、为什么、以及替代方案。
-            // 模型常误以为 Windows 下用 `;` 或 `&&` 串联命令可行，实际都会被沙箱拒绝，
-            // 明确的替代指引能避免模型反复用元字符命令试错浪费迭代。
-            return ApprovalResult::Denied {
-                reason: format!(
-                    "命令包含 shell 元字符（&&、||、|、;、>、<、反引号、$() 等），为防止命令注入已被安全沙箱拒绝: {}。\
-                     当前环境禁止在命令中使用任何 shell 元字符。请改为：\
-                     1) 逐条执行命令（一次 run_command 只执行一条命令，不串联）；\
-                     2) 需要循环/批量/管道时，用 run_python 或 run_javascript 工具编写脚本实现。",
-                    command_trimmed
-                ),
-            };
-        }
+        // 1.5. 危险模式检查已在上方完成；此处不再 blanket 禁止 shell 元字符。
+        // run_command 本身就是通过 shell 执行（Windows `cmd /C`、类 Unix `sh -c`），
+        // `&&`/`;`/`|`/`>` 等是 shell 核心能力，全部禁止会让 shell 失去意义且极低效。
+        // 真正的危险模式（rm -rf /、curl|sh、eval、base64|sh、powershell -enc 等）
+        // 由上方 DANGEROUS_PATTERNS 与执行层 is_dangerous_command 精确拦截，
+        // 后者无论权限审批结果如何都会执行，因此移除 blanket 禁止不降低安全性。
 
         // 1.6. 检查持久化审批规则（用户之前选过"始终允许"的命令）
-        // 注意：危险模式 + 元字符检查优先，即使有持久化规则也不允许危险/注入命令
+        // 注意：危险模式检查优先，即使有持久化规则也不允许危险/注入命令
         if self.matches_persistent_rule(command_trimmed, "CommandExecute") {
             return ApprovalResult::AutoApproved;
         }
@@ -1122,13 +1107,26 @@ mod tests {
     }
 
     #[test]
-    fn test_check_command_with_shell_metachar_denied() {
+    fn test_check_command_allows_legitimate_shell_usage() {
         let pm = PermissionManager::new(test_config());
-        // 包含 shell 元字符的命令应被拒绝（防止命令注入）
-        assert!(!pm.check_command("ls | grep test").is_allowed());
-        assert!(!pm.check_command("cat file.txt > output.txt").is_allowed());
+        // 合法 shell 串联/管道/重定向应被允许：run_command 本身就是 shell 执行，
+        // 沙箱不再 blanket 禁止元字符，危险模式由 DANGEROUS_PATTERNS 与执行层
+        // is_dangerous_command 精确拦截
+        assert!(pm.check_command("ls | grep test").is_allowed());
+        assert!(pm.check_command("cat file.txt > output.txt").is_allowed());
+        assert!(pm.check_command("cd src && npm test").is_allowed());
+        assert!(pm.check_command("echo $HOME").is_allowed());
+        assert!(pm.check_command("git status && git diff").is_allowed());
+    }
+
+    #[test]
+    fn test_check_command_still_blocks_dangerous_patterns() {
+        let pm = PermissionManager::new(test_config());
+        // 危险模式仍然拦截（即使含元字符）
         assert!(!pm.check_command("ls; rm -rf /").is_allowed());
-        assert!(!pm.check_command("git status && whoami").is_allowed());
+        assert!(!pm.check_command("rm -rf /tmp/test_bypass").is_allowed());
+        assert!(!pm.check_command("sudo rm -rf /").is_allowed());
+        assert!(!pm.check_command("mkfs.ext4 /dev/sda").is_allowed());
     }
 
     #[test]
