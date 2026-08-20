@@ -643,9 +643,15 @@ impl PermissionManager {
         // starts_with("git") 命中持久化规则而绕过元字符检查，导致命令注入防护失效
         let has_shell_metachar = command_trimmed.chars().any(|c| SHELL_METACHAR_CHARS.contains(&c));
         if has_shell_metachar {
+            // 拒绝原因必须明确告知模型：哪些字符被禁、为什么、以及替代方案。
+            // 模型常误以为 Windows 下用 `;` 或 `&&` 串联命令可行，实际都会被沙箱拒绝，
+            // 明确的替代指引能避免模型反复用元字符命令试错浪费迭代。
             return ApprovalResult::Denied {
                 reason: format!(
-                    "命令包含 shell 元字符（管道/重定向/分隔符），为防止命令注入已拒绝: {}",
+                    "命令包含 shell 元字符（&&、||、|、;、>、<、反引号、$() 等），为防止命令注入已被安全沙箱拒绝: {}。\
+                     当前环境禁止在命令中使用任何 shell 元字符。请改为：\
+                     1) 逐条执行命令（一次 run_command 只执行一条命令，不串联）；\
+                     2) 需要循环/批量/管道时，用 run_python 或 run_javascript 工具编写脚本实现。",
                     command_trimmed
                 ),
             };

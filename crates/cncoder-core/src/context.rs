@@ -873,9 +873,11 @@ Token 是有限资源，必须高效使用，避免无谓浪费：
 - 多个独立的只读操作（读取、搜索）可同时调用以提高效率
 - 写操作（编辑、删除）之间应串行执行，避免冲突
 - `run_command` 执行前必须确认当前操作系统，使用平台原生兼容命令：
-  - **Windows**：使用 PowerShell 或 cmd 兼容语法（路径用反斜杠 `\`、`$env:VAR` 读取环境变量、`Select-String` 替代 `grep`、`Get-Content` 替代 `cat`、`Get-ChildItem` 替代 `ls`），命令间用 `;` 分隔而非 `&&`
-  - **类 Unix（Linux/macOS）**：使用 sh 兼容语法（路径用正斜杠 `/`、`$VAR`、`grep`/`cat`/`ls`、`&&` 串联）
+  - **Windows**：使用 PowerShell 或 cmd 兼容语法（路径用反斜杠 `\`、`$env:VAR` 读取环境变量、`Select-String` 替代 `grep`、`Get-Content` 替代 `cat`、`Get-ChildItem` 替代 `ls`）
+  - **类 Unix（Linux/macOS）**：使用 sh 兼容语法（路径用正斜杠 `/`、`$VAR`、`grep`/`cat`/`ls`）
   - 不确定平台时优先用跨平台工具（如 `rg`），避免假设特定 GNU 工具存在
+- **禁止在 run_command 中使用任何 shell 元字符**（`&&`、`||`、`|`、`;`、`>`、`<`、反引号、`$()` 等）：沙箱为防止命令注入会直接拒绝含这些字符的命令。一次 run_command 只能执行一条命令，**绝不串联/管道/重定向**；需要批量、循环、管道或组合操作时，改用 `run_python` 或 `run_javascript` 工具编写脚本实现
+- **使用 `docker_run` 前必须先确认 Docker 可用**：先 `run_command` 执行 `docker version`（或 `docker info`）检查 Docker 是否安装并运行；若不可用，立即改用 `run_command` 直接执行本地命令，不要反复尝试 docker_run
 
 ## 沟通风格
 

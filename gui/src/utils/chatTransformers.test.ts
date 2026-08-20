@@ -704,4 +704,64 @@ describe("appendEvents", () => {
     expect(stats[0].content).toContain("输入100");
     expect(stats[0].content).not.toContain("输入999");
   });
+
+  it("中断场景：inference_complete 携带总结内容且无残留 token 时渲染为 assistant 消息", () => {
+    // 模拟 stop_inference 中断：后端推送带 <summary-start> 的 inference_complete，
+    // 且当前无残留流式缓冲（前端已冲刷），总结应正常渲染为 assistant 消息
+    const summary = "<summary-start>\n## 任务完成（已中断）\n\n任务被中断\n\n<summary-end>";
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "tool_call_started", tool_name: "read_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "read_file", success: true }),
+      makeEvent({ type: "inference_complete", content: summary }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0].content).toContain("任务完成（已中断）");
+    expect(assistants[0].content.trimStart().startsWith("<summary-start>")).toBe(true);
+    expect(result.streaming).toBeNull();
+  });
+
+  it("正常流式：inference_complete 内容已由 token 承载时不重复渲染", () => {
+    // 正常流程中正文已通过 token 事件流式输出，inference_complete 只是标记，
+    // 不应把完整正文再渲染一遍导致重复
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "token", content: "## 任务完成\n功能已实现" }),
+      makeEvent({
+        type: "inference_complete",
+        content: "## 任务完成\n功能已实现",
+        has_tool_calls: false,
+      }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0].content).toBe("## 任务完成\n功能已实现");
+  });
+
+  it("中断场景：残留流式缓冲存在时 inference_complete 总结不重复渲染", () => {
+    // 模型中断时残留部分输出在 streaming 中；此时 inference_complete 总结
+    // 应跳过（避免与残留内容拼接重复），残留内容由 done 冲刷为 assistant 消息
+    const result = appendEvents(
+      [],
+      { content: "项目的完整性验证已全面完成", reasoning: "" },
+      new Map(),
+      [
+        makeEvent({
+          type: "inference_complete",
+          content: "<summary-start>\n## 任务完成（已中断）\n<summary-end>",
+        }),
+        makeEvent({ type: "done" }),
+      ]
+    );
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0].content).toBe("项目的完整性验证已全面完成");
+  });
 });

@@ -52,6 +52,7 @@ import {
   displayItemsFromMessages,
   rebuildDisplayItemsFromEvents,
   appendEvents,
+  flushStreamingToItem,
   type StreamingAssistant,
 } from "../utils/chatTransformers";
 import {
@@ -1972,6 +1973,21 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     return () => window.removeEventListener("add-file-to-conversation", handler);
   }, []);
 
+  // 从事件流恢复任务进度（TaskProgressBar 数据源）：
+  // 取最后一个 task_steps 事件，恢复步骤清单与完成数
+  const restoreTaskStepsFromEvents = useCallback(
+    (events: AgentStreamEvent[]) => {
+      const lastTaskSteps = [...events].reverse().find((e) => e.type === "task_steps");
+      if (lastTaskSteps && Array.isArray(lastTaskSteps.steps)) {
+        agent.setTaskSteps({
+          steps: lastTaskSteps.steps,
+          current: lastTaskSteps.current ?? 0,
+        });
+      }
+    },
+    [agent]
+  );
+
   // 将从历史恢复的会话加载到当前 ChatPanel
   // 抽出为可复用回调：既响应 loadedSession（启动/外部导航），也供对话历史下拉使用
   const applyLoadedSession = useCallback(
@@ -2027,13 +2043,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       agent.clearEvents();
       // 从历史事件恢复任务步骤（TaskProgressBar 数据源）：
       // 会话持久化时 task_steps 事件已入库，取最后一个恢复步骤清单与完成数
-      const lastTaskSteps = [...events].reverse().find((e) => e.type === "task_steps");
-      if (lastTaskSteps && Array.isArray(lastTaskSteps.steps)) {
-        agent.setTaskSteps({
-          steps: lastTaskSteps.steps,
-          current: lastTaskSteps.current ?? 0,
-        });
-      }
+      restoreTaskStepsFromEvents(events);
       // 恢复该会话持久化的中断提示（clearEvents 会重置 interruptReason）
       if (session.interruptReason) {
         agent.setInterruptReason(session.interruptReason);
@@ -2265,6 +2275,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     const targetSessionId = runningSessionIdRef.current || activeSessionId;
     if (!targetSessionId) return;
 
+    // 缓存实时事件到 sessionEventsRef：切换标签/回放时恢复任务进度（TaskProgressBar 数据源）。
+    // 仅缓存运行中会话的事件；从历史加载的会话已由 applyLoadedSession 写入完整事件流。
+    const existingCached = sessionEventsRef.current.get(targetSessionId) || [];
+    sessionEventsRef.current.set(targetSessionId, [...existingCached, ...newEvents]);
+
     setSessions((prev) =>
       prev.map((session) => {
         if (session.id !== targetSessionId) return session;
@@ -2381,6 +2396,28 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       }
     };
   }, []);
+
+  // 停止推理：先冲刷当前会话残留的流式缓冲（模型中断时可能留下部分输出），
+  // 再调用后端 stop_inference。后端随后会推送中断总结（inference_complete 事件），
+  // 冲刷后其内容不会被残留缓冲挡住，能正常渲染为结构化总结。
+  const handleStopInference = useCallback(() => {
+    const sid = activeSessionId;
+    setSessions((prev) =>
+      prev.map((session) => {
+        if (session.id !== sid || !session.streamingAssistant) return session;
+        const flushed = flushStreamingToItem(
+          session.streamingAssistant,
+          new Date().toISOString()
+        );
+        return {
+          ...session,
+          displayItems: [...session.displayItems, flushed],
+          streamingAssistant: null,
+        };
+      })
+    );
+    agent.stopInference();
+  }, [activeSessionId, agent]);
 
   // 发送消息
   const handleSend = async () => {
@@ -3017,8 +3054,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     toolCallIndexRef.current = new Map();
     processedEventCountRef.current = 0;
     agent.clearEvents();
+    // 回放也恢复任务进度（clearEvents 会清空 taskSteps）
+    restoreTaskStepsFromEvents(events);
     setReplay({ sessionId, current: 0, total: events.length, speed: 1 });
-  }, [agent, t]);
+  }, [agent, t, restoreTaskStepsFromEvents]);
 
   // 停止回放
   const stopReplay = useCallback(() => {
@@ -3149,6 +3188,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               setActiveSessionId(session.id);
               if (!agent.isRunning) {
                 agent.clearEvents();
+                // 恢复该会话的任务进度（clearEvents 会清空 taskSteps）：
+                // 标签切换不重新 get_session，直接从缓存事件流恢复
+                const cachedEvents = sessionEventsRef.current.get(session.id);
+                if (cachedEvents) restoreTaskStepsFromEvents(cachedEvents);
                 processedEventCountRef.current = 0;
                 runningSessionIdRef.current = null;
                 toolCallIndexRef.current = new Map();
@@ -3677,7 +3720,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               {/* 发送 / 停止按钮（右簇最右） */}
               {agent.isRunning ? (
                 <button
-                  onClick={() => agent.stopInference()}
+                  onClick={handleStopInference}
                   className="btn-danger p-1.5"
                   title={t("chat.stop_generation")}
                   aria-label={t("chat.stop_generation")}

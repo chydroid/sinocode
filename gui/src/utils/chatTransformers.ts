@@ -371,7 +371,7 @@ function streamingToBuilder(s: StreamingAssistant): StreamingBuilder {
 
 /// 将流式中间态归一化为 ChatDisplayItem（reasoning 为空时不携带该字段）
 /// timestamp 为该条助手消息的完成时间（由调用方传入，通常为 flush 时刻）
-function flushStreamingToItem(
+export function flushStreamingToItem(
   streaming: StreamingAssistant,
   timestamp: string
 ): Extract<ChatDisplayItem, { type: "assistant" }> {
@@ -612,7 +612,6 @@ export function appendEvents(
       case "command_output":
       case "compaction":
       case "state_changed":
-      case "inference_complete":
       case "plan_generated":
       case "plan_approved":
       case "plan_rejected":
@@ -622,6 +621,21 @@ export function appendEvents(
       case "simplify_completed":
         flushStreaming();
         break;
+      case "inference_complete": {
+        // 实时流中正文已由 token 事件承载；仅当本批无 token 正文时，
+        // 用 InferenceComplete.content 补全（如 stop_inference 中断时后端生成的总结）
+        const content = event.content || "";
+        const hasPendingContent = currentBuilder
+          ? currentBuilder.contentParts.join("").trim().length > 0
+          : false;
+        if (content.trim().length >= 2 && !hasPendingContent) {
+          if (!currentBuilder) currentBuilder = { contentParts: [], reasoningParts: [] };
+          if (sawToolCall) currentBuilder.likelySummary = true;
+          currentBuilder.contentParts.push(content);
+        }
+        flushStreaming();
+        break;
+      }
       case "iteration_progress":
         flushStreaming();
         // appendEvents 中迭代事件单独处理（每5次显示一次的逻辑在独立计数器中处理）

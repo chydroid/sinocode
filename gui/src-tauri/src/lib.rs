@@ -2460,6 +2460,66 @@ async fn stop_inference(
         // 清除 ask_user 用户输入通道（避免泄漏）
         *state.user_input_tx.write().await = None;
 
+        // 生成中断总结：基于已收集的事件（任务步骤、工具调用数），
+        // 让用户中断后也能看到结构化的任务收尾总结，而不是戛然而止
+        let events_snapshot = state.current_events.read().await.clone();
+        let mut task_steps: Vec<String> = Vec::new();
+        let mut task_current = 0usize;
+        let mut tool_call_count = 0u64;
+        for ev in &events_snapshot {
+            match ev {
+                AgentStreamEvent::TaskSteps { steps, current } => {
+                    task_steps = steps.clone();
+                    task_current = *current;
+                }
+                AgentStreamEvent::ToolCallFinished { .. } => {
+                    tool_call_count += 1;
+                }
+                _ => {}
+            }
+        }
+        let mut lines = vec![
+            "<summary-start>".to_string(),
+            "## 任务完成（已中断）".to_string(),
+            String::new(),
+            "任务在执行过程中被中断（用户手工中断），当前进度如下：".to_string(),
+            String::new(),
+        ];
+        if task_steps.is_empty() {
+            lines.push(format!(
+                "- **状态**：任务未规划步骤即被中断，已完成 {} 次工具调用",
+                tool_call_count
+            ));
+        } else {
+            for (i, step) in task_steps.iter().enumerate() {
+                let mark = if i < task_current { "✅" } else { "⬜" };
+                lines.push(format!("- {} {}", mark, step));
+            }
+        }
+        lines.push(String::new());
+        lines.push("**中断原因**：用户手工中断".to_string());
+        lines.push(format!("**执行情况**：{} 次工具调用", tool_call_count));
+        lines.push("</summary-end>".to_string());
+        let summary = lines.join("\n");
+
+        // 追加到事件流，确保会话持久化后重载仍能看到中断总结
+        state
+            .current_events
+            .write()
+            .await
+            .push(AgentStreamEvent::InferenceComplete {
+                content: summary.clone(),
+                has_tool_calls: false,
+                prompt_tokens: None,
+                completion_tokens: None,
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                cost_usd: None,
+                context_usage_ratio: None,
+                model_name: None,
+                created_at: None,
+            });
+
         // 保存已产生的会话快照：abort 后最终保存逻辑不会执行，
         // 这里主动保存一次，避免用户中断时已产生的消息/工具事件丢失
         if !session_id.is_empty() {
@@ -2472,6 +2532,16 @@ async fn stop_inference(
                 Some("用户手工中断".to_string()),
             )
             .await;
+        }
+
+        // 向前端发送中断总结事件（前端渲染为结构化总结）
+        let summary_event = AgentEventData {
+            event_type: "inference_complete".to_string(),
+            session_id: session_id.clone(),
+            data: serde_json::json!({ "content": summary, "has_tool_calls": false }),
+        };
+        if let Err(e) = app_handle.emit("agent-event", &summary_event) {
+            tracing::warn!("发送中断总结事件到前端失败: {}", e);
         }
 
         // 向前端发送 done 事件，让 UI 停止转圈

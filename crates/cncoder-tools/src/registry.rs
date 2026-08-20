@@ -1345,7 +1345,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "docker_run",
-                "在 Docker 容器中执行命令（隔离环境）。将当前工作目录挂载到 /workspace，在指定镜像中运行命令。适合在干净环境测试、运行特定语言工具链、或隔离执行不可信代码。",
+                "在 Docker 容器中执行命令（隔离环境）。将当前工作目录挂载到 /workspace，在指定镜像中运行命令。适合在干净环境测试、运行特定语言工具链、或隔离执行不可信代码。注意：调用前必须先确认 Docker 可用（先 run_command 执行 `docker version` 检查），若 Docker 不可用请改用 run_command 直接执行本地命令。",
                 ToolCategory::System,
                 RiskLevel::High,
             )
