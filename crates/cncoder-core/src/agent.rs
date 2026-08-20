@@ -5103,7 +5103,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         "search_content".to_string(),
                     ]),
                     model_selection: crate::subagent::ModelSelectionStrategy::Auto {
-                        simple_model: Some("deepseek-v4-flash".to_string()),
+                        // 硬编码模型名（deepseek-v4-flash 等）可能不被用户 provider 支持，
+                        // 导致子代理一启动即 400 失败。统一使用父代理当前模型，保证可用。
+                        simple_model: Some(self.model_name().to_string()),
                         medium_model: Some(self.model_name().to_string()),
                         complex_model: Some(self.model_name().to_string()),
                     },
@@ -5310,7 +5312,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         "search_content".to_string(),
                     ]),
                     model_selection: crate::subagent::ModelSelectionStrategy::Auto {
-                        simple_model: Some("deepseek-v4-flash".to_string()),
+                        // 硬编码模型名可能不被用户 provider 支持，统一使用父代理当前模型
+                        simple_model: Some(self.model_name().to_string()),
                         medium_model: Some(self.model_name().to_string()),
                         complex_model: Some(self.model_name().to_string()),
                     },
@@ -12240,12 +12243,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .and_then(|v| v.as_str())
             .unwrap_or("general");
 
-        // 根据类型选择内置配置或创建自定义配置
-        // 使用 Auto 模型选择策略，根据任务复杂度自动选模型
+        // 使用 Auto 模型选择策略，根据任务复杂度自动选模型。
+        // 硬编码模型名（deepseek-v4-flash/claude-sonnet-4-20250514）可能不被用户
+        // provider 支持（实测返回 400 "Unsupported model"），导致 task 工具一启动
+        // 即失败。统一使用父代理当前模型，保证子代理可正常执行。
         let auto_model_selection = ModelSelectionStrategy::Auto {
-            simple_model: Some("deepseek-v4-flash".to_string()),
+            simple_model: Some(self.model_name().to_string()),
             medium_model: Some(self.model_name().to_string()),
-            complex_model: Some("claude-sonnet-4-20250514".to_string()),
+            complex_model: Some(self.model_name().to_string()),
         };
 
         let config = match agent_type_str {

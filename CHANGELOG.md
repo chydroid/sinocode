@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.112] - 2026-08-21
+
+### 修复
+- **task 工具（子代理）一启动即失败（agent.rs）**：`execute_task_tool`、`execute_review`、简化分析三处子代理配置中**硬编码**了 `deepseek-v4-flash`（simple_model）和 `claude-sonnet-4-20250514`（complex_model）。当用户当前 provider 不支持这些模型时，子代理一启动就返回 HTTP 400 `Unsupported model deepseek-v4-flash`，导致 task 工具直接失败。本次将三处子代理的模型选择统一改为使用**父代理当前模型**（`self.model_name()`），保证子代理使用的模型一定是用户 provider 支持的，task 工具可正常执行
+- **task 工具失败后模型陷入长思考**：task 失败后模型收到失败结果仍持续思考不产出正文，v1.0.111 的 180s 无正文超时已能自动停止任务（比 v1.0.110 的 600s 快 3 倍以上）；本次修复 task 失败根因后，该场景不再触发
+
+### 测试
+- cncoder-core 全部测试通过（含 54 个子代理测试）
+
 ## [1.0.111] - 2026-08-21
 
 ### 修复
