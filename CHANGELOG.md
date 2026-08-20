@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.113] - 2026-08-21
+
+### 修复
+- **工具调用循环检测过于激进，正常探索被误判为"循环"而停止任务（agent.rs）**：v1.0.111 引入的 `max_consecutive_no_content_iterations` 仅按"连续无正文迭代次数"计数，任何无正文迭代（无论是否在推进任务）都会递增。用户实测：模型执行 `search_files → read_file → ...` 的正常探索序列时，连续 4 次迭代未输出正文即被误判为"工具调用循环"而自动停止任务。本次修复：
+  - **新增工具调用签名跟踪**：新增 `tool_calls_signature()` 辅助函数，基于工具名+参数哈希生成每次推理的工具调用签名。主循环仅当**连续调用相同工具**（签名不变）或**纯思考无工具调用**时才递增计数；工具调用发生变化（正在推进任务，如 `search_files` → `read_file` → 不同文件）即视为正常进展并重置计数，正常探索序列不再被误判
+  - **提高默认阈值**：`max_consecutive_no_content_iterations` 默认值从 4 提高到 **8**（用户 config.toml 同步更新为 8），仅在连续 8 次重复相同工具调用或纯思考时才判定为病态循环
+- **上下文压缩机制验证**：排查"无限思考是否与上下文超长且不自动压缩有关"。确认 4 层压缩管线（工具结果截断 → 历史裁剪 → 微压缩 → LLM 摘要）工作正常：`step_build_prompt` 已改用 `needs_compaction_for_messages` 基于**实际消息列表**估算 Token（修复了 `budget.used` 不随消息累积更新导致压缩永不触发的 bug），达到阈值（默认 80% 容量）即自动压缩并推送可见提示。无限思考的根因是模型行为而非压缩失效
+
+### 测试
+- cncoder-core 1810 个测试全部通过；新增 `tool_calls_signature` 回归测试（相同调用同签名、不同参数/工具不同签名、空列表稳定签名）
+
 ## [1.0.112] - 2026-08-21
 
 ### 修复

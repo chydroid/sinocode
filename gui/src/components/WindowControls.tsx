@@ -27,19 +27,19 @@ export default function WindowControls() {
   }, [appWindow]);
 
   const handleMinimize = useCallback(() => {
-    appWindow.minimize();
+    appWindow.minimize().catch(() => {});
   }, [appWindow]);
 
   const handleToggleMaximize = useCallback(() => {
-    appWindow.toggleMaximize();
+    appWindow.toggleMaximize().catch(() => {});
   }, [appWindow]);
 
   const handleClose = useCallback(() => {
-    appWindow.close();
+    appWindow.close().catch(() => {});
   }, [appWindow]);
 
   const handleDoubleClick = useCallback(() => {
-    appWindow.toggleMaximize();
+    appWindow.toggleMaximize().catch(() => {});
   }, [appWindow]);
 
   return (

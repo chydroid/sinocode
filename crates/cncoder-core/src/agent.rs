@@ -1325,7 +1325,7 @@ pub struct AgentLoopConfig {
 
 /// `no_content_timeout_secs` 的默认值（供 serde 属性使用）
 fn default_no_content_timeout_secs() -> u64 {
-    180
+    90
 }
 
 /// `max_consecutive_no_content_iterations` 的默认值（供 serde 属性使用）
@@ -1346,6 +1346,20 @@ fn default_stream_idle_timeout_secs() -> u64 {
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
 fn default_agent_timeout_secs() -> u64 {
     1800
+}
+
+/// 生成工具调用的唯一签名（基于工具名和参数的哈希）
+///
+/// 用于区分"正常探索进展"（工具调用发生变化 → 重置无正文计数）与
+/// "病态工具调用循环"（重复相同工具调用 → 递增计数）。
+fn tool_calls_signature(tcs: &[ToolCall]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for tc in tcs {
+        tc.function.name.hash(&mut hasher);
+        tc.function.arguments.hash(&mut hasher);
+    }
+    format!("{:x}", hasher.finish())
 }
 
 impl Default for AgentLoopConfig {
@@ -6143,6 +6157,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let max_no_content_iterations = self.config.max_consecutive_no_content_iterations;
         let max_no_content_iterations_enabled = max_no_content_iterations > 0;
         let mut consecutive_no_content_iterations: u64 = 0;
+        // 上一次无正文迭代的工具调用签名：用于区分"正常探索进展"（工具调用
+        // 发生变化 → 重置计数）与"病态工具调用循环"（重复相同工具调用 → 递增）。
+        let mut last_no_content_tool_signature: Option<String> = None;
         loop {
             info!("Agent 迭代 #{} 开始，状态: {:?}", self.state.iteration, self.state.state);
 
@@ -6316,9 +6333,35 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     {
                         last_content_instant = std::time::Instant::now();
                         consecutive_no_content_iterations = 0;
+                        last_no_content_tool_signature = None;
                     } else {
-                        // 本次推理仅产出思考/工具调用而无正文 → 递增连续无正文计数
-                        consecutive_no_content_iterations += 1;
+                        // 本次推理仅产出思考/工具调用而无正文。
+                        // 改进：若模型调用了与上次不同的工具（正在推进任务），视为正常
+                        // 探索进展，重置连续无正文计数；仅当重复调用相同工具（病态循环）
+                        // 或纯思考无工具调用时递增。修复：原实现任何无正文迭代都递增，
+                        // search_files→read_file 等正常探索序列 4 次即被误判为
+                        // "工具调用循环"而停止任务。
+                        let current_signature = self
+                            .last_inference_tool_calls
+                            .as_ref()
+                            .map(|tcs| tool_calls_signature(tcs));
+                        match current_signature {
+                            Some(sig) => {
+                                if last_no_content_tool_signature.as_deref() != Some(sig.as_str()) {
+                                    // 工具调用发生变化 → 正常进展，重置计数
+                                    consecutive_no_content_iterations = 0;
+                                } else {
+                                    // 重复相同工具调用 → 病态循环信号，递增
+                                    consecutive_no_content_iterations += 1;
+                                }
+                                last_no_content_tool_signature = Some(sig);
+                            }
+                            None => {
+                                // 无工具调用（纯思考）→ 递增
+                                consecutive_no_content_iterations += 1;
+                                last_no_content_tool_signature = None;
+                            }
+                        }
                     }
                 }
 
@@ -6867,28 +6910,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             return Ok(());
         }
 
-        // 检查是否需要上下文压缩（基于 Token 阈值）
-        if self.context.needs_compaction() {
-            self.handle_event(AgentEvent::CompactionNeeded).await?;
-            return Ok(());
-        }
-
-        // 检查是否需要自动压缩（基于使用比率阈值，默认 92%）
-        if self.context.should_auto_compact() {
-            info!("上下文使用率达到 {:.1}%，触发自动压缩", self.context.usage_ratio() * 100.0);
-            self.handle_event(AgentEvent::CompactionNeeded).await?;
-            return Ok(());
-        }
-
-        // 基于动态可用预算检查是否需要压缩
-        // 动态预算 = 总预算 - 预留缓冲 - 已使用的固定部分
-        // 当总使用量超过动态可用预算时，说明动态部分已耗尽，需要压缩
-        let dynamic_available = self.context.dynamic_budget_available();
-        let current_usage = self.context.total_tokens_used();
-        if current_usage > dynamic_available {
+        // 检查是否需要上下文压缩（基于实际消息估算 Token）
+        // 修复：budget.used 在 Agent 循环中不随消息累积更新（仅在会话恢复/压缩时重建），
+        // 导致 needs_compaction/should_auto_compact 基于过期数据永不触发。
+        if self.context.needs_compaction_for_messages(&self.messages) {
+            let estimated = self.context.estimate_tokens_for(&self.messages);
+            let threshold = self.context.builder().compaction_threshold();
             info!(
-                "动态预算检查: 当前使用 {} tokens > 动态可用 {} tokens，触发压缩",
-                current_usage, dynamic_available
+                "上下文估算 {} tokens 超过压缩阈值 {}，触发压缩",
+                estimated, threshold
             );
             self.handle_event(AgentEvent::CompactionNeeded).await?;
             return Ok(());
@@ -13754,6 +13784,58 @@ mod tests {
     use cncoder_tools::executor::ToolExecutor;
     use cncoder_tools::registry::ToolRegistry;
     use cncoder_tools::types::ToolContext;
+
+    /// 回归测试：tool_calls_signature 必须区分不同工具调用、识别相同调用
+    #[test]
+    fn test_tool_calls_signature() {
+        let tc_a = ToolCall {
+            id: "1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: r#"{"file_path":"a.rs"}"#.into(),
+            },
+        };
+        let tc_b = ToolCall {
+            id: "2".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: r#"{"file_path":"b.rs"}"#.into(),
+            },
+        };
+        let tc_c = ToolCall {
+            id: "3".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "search_files".into(),
+                arguments: r#"{"query":"foo"}"#.into(),
+            },
+        };
+
+        // 相同调用 → 相同签名
+        assert_eq!(
+            tool_calls_signature(&[tc_a.clone()]),
+            tool_calls_signature(&[tc_a.clone()])
+        );
+        // 不同参数 → 不同签名（read_file(a) vs read_file(b) 是正常探索，不应视为循环）
+        assert_ne!(
+            tool_calls_signature(&[tc_a.clone()]),
+            tool_calls_signature(&[tc_b.clone()])
+        );
+        // 不同工具 → 不同签名
+        assert_ne!(
+            tool_calls_signature(&[tc_a.clone()]),
+            tool_calls_signature(&[tc_c.clone()])
+        );
+        // 空列表（纯思考）→ 稳定签名
+        assert_eq!(tool_calls_signature(&[]), tool_calls_signature(&[]));
+        // 单调用 vs 多调用 → 不同签名
+        assert_ne!(
+            tool_calls_signature(&[tc_a.clone()]),
+            tool_calls_signature(&[tc_a.clone(), tc_b.clone()])
+        );
+    }
 
     /// 测试用的 Mock 模型提供商
     struct MockProvider {

@@ -1666,6 +1666,11 @@ impl PromptBuilder {
         self.budget.needs_compaction(self.compaction_threshold)
     }
 
+    /// 获取压缩阈值
+    pub fn compaction_threshold(&self) -> usize {
+        self.compaction_threshold
+    }
+
     /// 重置构建器（清空所有消息，保留预算和项目目录）
     pub fn reset(&mut self) {
         self.messages.clear();
@@ -1860,6 +1865,29 @@ impl ContextManager {
     /// 检查是否需要压缩
     pub fn needs_compaction(&self) -> bool {
         self.builder.needs_compaction()
+    }
+
+    /// 基于实际消息列表估算 Token 并判断是否需要压缩
+    ///
+    /// 修复：Agent 循环直接向 `self.messages` 追加消息，`budget.used` 仅在
+    /// 会话恢复/压缩时重建，导致 `needs_compaction`/`should_auto_compact`
+    /// 基于过期数据永不触发。此方法直接基于实际消息估算，确保压缩正常触发。
+    pub fn needs_compaction_for_messages(&self, messages: &[ChatMessage]) -> bool {
+        let estimated = Self::estimate_messages_tokens(messages);
+        if estimated > self.builder.compaction_threshold() {
+            return true;
+        }
+        let budget = self.builder.budget();
+        if budget.total_capacity == 0 {
+            return false;
+        }
+        let usage_ratio = estimated as f64 / budget.total_capacity as f64;
+        usage_ratio >= self.auto_compact_threshold
+    }
+
+    /// 估算消息列表的 Token 数（公开包装 estimate_messages_tokens）
+    pub fn estimate_tokens_for(&self, messages: &[ChatMessage]) -> usize {
+        Self::estimate_messages_tokens(messages)
     }
 
     /// 执行上下文压缩
@@ -4181,6 +4209,31 @@ mod tests {
         let large_text = "a".repeat(1000);
         builder.add_user_message(large_text).unwrap();
         assert!(builder.needs_compaction());
+    }
+
+    /// 回归测试：needs_compaction_for_messages 必须基于实际消息估算，
+    /// 即使 budget.used 未被更新（模拟 Agent 循环直接操作 self.messages 的场景）
+    #[test]
+    fn test_needs_compaction_for_messages_uses_actual_messages() {
+        let budget = TokenBudget::for_model(200_000);
+        let ctx = ContextManager::new(budget.clone(), 150_000);
+
+        // 少量消息：不触发压缩
+        let small_messages = vec![
+            ChatMessage::user("你好".to_string()),
+            ChatMessage::assistant("你好，有什么可以帮你？".to_string()),
+        ];
+        assert!(!ctx.needs_compaction_for_messages(&small_messages));
+
+        // 大量消息（估算 token 超过 150_000 阈值）：触发压缩
+        // 即使 budget.used 仍为 0（模拟循环中未同步用量的场景）
+        assert_eq!(ctx.token_usage(), 0, "前置条件：budget.used 未被更新");
+        let big_text = "x".repeat(800_000);
+        let big_messages = vec![ChatMessage::user(big_text)];
+        assert!(
+            ctx.needs_compaction_for_messages(&big_messages),
+            "基于实际消息估算应触发压缩，即使 budget.used 为 0"
+        );
     }
 
     /// few-shot 示例必须语言中立：不包含 Rust 特定文件名/命令/语法，

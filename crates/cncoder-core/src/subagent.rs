@@ -947,8 +947,34 @@ impl SubagentManager {
         let mut iterations = 0usize;
         let mut total_cost = 0.0f64;
 
+        // ── 超时保护（Inline 模式此前无任何超时，模型无限思考会导致
+        //    父代理阻塞在 manager.execute()，前端冻结、窗口控制失效）──
+        // 总执行超时：优先使用 config.timeout_secs，为 0 时使用默认 600 秒（与 Fork 模式一致）。
+        let total_timeout_secs = if config.timeout_secs > 0 {
+            config.timeout_secs
+        } else {
+            600
+        };
+        let run_start = std::time::Instant::now();
+        // 单次推理超时：非流式 chat() 无法区分"思考中"与"已卡死"，
+        // 超过阈值即强制中断本次推理，防止模型无限思考。
+        const INFERENCE_TIMEOUT_SECS: u64 = 180;
+        let inference_timeout = std::time::Duration::from_secs(INFERENCE_TIMEOUT_SECS);
+
         // Agent Loop 主循环
         loop {
+            // 总执行超时检查（与 Fork 模式一致，防止长任务无限挂起）
+            if run_start.elapsed().as_secs() >= total_timeout_secs {
+                warn!(
+                    "子代理 [{}] 执行超时（{}s），终止",
+                    id, total_timeout_secs
+                );
+                return Err(CoreError::Internal(format!(
+                    "子代理 [{}] 执行超时（{}s）",
+                    id, total_timeout_secs
+                )));
+            }
+
             // 检查迭代次数限制
             if iterations >= config.max_iterations {
                 warn!(
@@ -1004,13 +1030,20 @@ impl SubagentManager {
             // 编码任务使用低 temperature，确保确定性输出
             request = request.with_temperature(0.2);
 
-            // 调用模型推理，同时监听取消令牌
-            // 取消令牌触发时立即中断正在进行的 HTTP 请求
+            // 调用模型推理，同时监听取消令牌与单次推理超时
+            // 取消令牌触发时立即中断正在进行的 HTTP 请求；
+            // 单次推理超过 INFERENCE_TIMEOUT_SECS 无响应时强制中断（防止无限思考）。
             debug!("子代理 [{}] 第 {} 次推理", id, iterations + 1);
             let response = tokio::select! {
                 biased;
                 _ = config.cancellation_token.cancelled() => {
                     return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
+                }
+                _ = tokio::time::sleep(inference_timeout) => {
+                    return Err(CoreError::Internal(format!(
+                        "子代理 [{}] 第 {} 次推理超时（{}s 无响应），已中断",
+                        id, iterations + 1, INFERENCE_TIMEOUT_SECS
+                    )));
                 }
                 r = self.provider.chat(request) => {
                     r.map_err(|e| CoreError::ModelError(format!("{}", e)))?
