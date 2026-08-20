@@ -47,6 +47,7 @@ const zhCN = {
   "chat.tool.running": "运行中...",
   "chat.tool.success": "完成",
   "chat.tool.error": "失败",
+  "chat.tool.interrupted": "已中断",
   "chat.tool.input": "输入:",
 
   // ask_user 交互卡片

@@ -1153,11 +1153,12 @@ const MessageItem = memo(
                 {...accessibleClick(() => onToggleExpand(toggleId))}
               >
                 {isExpanded ? <FiChevronDown className="w-3 h-3 text-text-tertiary" /> : <FiChevronRight className="w-3 h-3 text-text-tertiary" />}
-                <FiCpu className={`w-3 h-3 ${item.status === "error" ? "text-error" : item.status === "success" ? "text-success" : "text-warning"}`} />
-                <span className={`font-mono ${item.status === "error" ? "text-error" : item.status === "success" ? "text-text-secondary" : "text-warning"}`}>{item.tool_name}</span>
+                <FiCpu className={`w-3 h-3 ${item.status === "error" ? "text-error" : item.status === "success" ? "text-success" : item.status === "interrupted" ? "text-text-tertiary" : "text-warning"}`} />
+                <span className={`font-mono ${item.status === "error" ? "text-error" : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
                 {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
                 {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
                 {item.status === "error" && <span className="text-error">{t("chat.tool.error")}</span>}
+                {item.status === "interrupted" && <span className="text-text-tertiary">{t("chat.tool.interrupted")}</span>}
                 {acceptRejectState === "accepted" && (
                   <span className="text-success flex items-center gap-0.5">
                     <FiCheck className="w-3 h-3" /> {t("chat.accepted")}

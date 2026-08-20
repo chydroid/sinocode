@@ -193,6 +193,48 @@ describe("rebuildDisplayItemsFromEvents", () => {
     expect(items[0]).toMatchObject({ type: "tool_call", status: "success" });
   });
 
+  it("done 事件将残留 running 工具卡片标记为 interrupted", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({
+        type: "tool_call_started",
+        call_id: "call-1",
+        tool_name: "read_file",
+      }),
+      makeEvent({ type: "done" }),
+    ]);
+    expect(items[0]).toMatchObject({ type: "tool_call", status: "interrupted" });
+  });
+
+  it("error 事件将残留 running 工具卡片标记为 interrupted", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({
+        type: "tool_call_started",
+        call_id: "call-1",
+        tool_name: "read_file",
+      }),
+      makeEvent({ type: "error", content: "boom" }),
+    ]);
+    expect(items[0]).toMatchObject({ type: "tool_call", status: "interrupted" });
+  });
+
+  it("已完成的工具卡片不受 done 事件影响", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({
+        type: "tool_call_started",
+        call_id: "call-1",
+        tool_name: "read_file",
+      }),
+      makeEvent({
+        type: "tool_call_finished",
+        call_id: "call-1",
+        tool_name: "read_file",
+        success: true,
+      }),
+      makeEvent({ type: "done" }),
+    ]);
+    expect(items[0]).toMatchObject({ type: "tool_call", status: "success" });
+  });
+
   it("error 事件转换为 error item", () => {
     const items = rebuildDisplayItemsFromEvents([
       makeEvent({ type: "error", content: "boom" }),

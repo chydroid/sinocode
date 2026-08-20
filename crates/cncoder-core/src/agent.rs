@@ -1306,14 +1306,31 @@ pub struct AgentLoopConfig {
     /// 陷入"思考→工具调用→再思考"的跨流循环，每个流都很短（以工具调用
     /// 结束），单流超时无法触发，导致循环直到总超时（1800s）才被中断，
     /// 期间前端被事件洪泛冻结、停止按钮无效。本字段在 run 循环层面兜底。
-    /// 默认 600 秒（10 分钟），0 表示禁用（仅依赖总超时）。
+    /// 默认 180 秒（3 分钟），0 表示禁用（仅依赖总超时）。
     #[serde(default = "default_no_content_timeout_secs")]
     pub no_content_timeout_secs: u64,
+
+    /// 连续无正文迭代上限：run 循环中连续多少次迭代（Inferring 步骤）
+    /// 未产出正文 Token（仅思考/工具调用）即判定为"工具调用循环"并强制
+    /// 终止循环。
+    ///
+    /// 与 `no_content_timeout_secs`（纯时间兜底）互补：模型陷入
+    /// "思考→工具调用→再思考"循环时，每次迭代通常只有数秒~数十秒，
+    /// 纯时间超时（180s）仍会让用户等待较久。按迭代计数可在更短时间
+    /// 内识别循环（每次迭代都包含一次完整模型往返）。默认 8 次，
+    /// 0 表示禁用（仅依赖时间超时）。
+    #[serde(default = "default_max_consecutive_no_content_iterations")]
+    pub max_consecutive_no_content_iterations: u64,
 }
 
 /// `no_content_timeout_secs` 的默认值（供 serde 属性使用）
 fn default_no_content_timeout_secs() -> u64 {
-    600
+    180
+}
+
+/// `max_consecutive_no_content_iterations` 的默认值（供 serde 属性使用）
+fn default_max_consecutive_no_content_iterations() -> u64 {
+    8
 }
 
 /// `thinking_only_timeout_secs` 的默认值（供 serde 属性使用）
@@ -1365,6 +1382,8 @@ impl Default for AgentLoopConfig {
             stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
             thinking_only_timeout_secs: default_thinking_only_timeout_secs(),
             no_content_timeout_secs: default_no_content_timeout_secs(),
+            max_consecutive_no_content_iterations:
+                default_max_consecutive_no_content_iterations(),
         }
     }
 }
@@ -1472,6 +1491,13 @@ impl AgentLoopConfig {
             return Err(ContextError(format!(
                 "AgentLoopConfig.no_content_timeout_secs 过大（{}s），最大允许 3600s（1小时）",
                 self.no_content_timeout_secs
+            )));
+        }
+        // max_consecutive_no_content_iterations 校验（0 表示禁用，允许；过大则警告）
+        if self.max_consecutive_no_content_iterations > 100 {
+            return Err(ContextError(format!(
+                "AgentLoopConfig.max_consecutive_no_content_iterations 过大（{}），最大允许 100",
+                self.max_consecutive_no_content_iterations
             )));
         }
 
@@ -6108,6 +6134,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let no_content_timeout_enabled = no_content_timeout_secs > 0;
         let no_content_timeout = std::time::Duration::from_secs(no_content_timeout_secs);
         let mut last_content_instant = std::time::Instant::now();
+        // 连续无正文迭代计数：Inferring 步骤未产出正文 Token 时递增，
+        // 产出正文时清零。超过 max_consecutive_no_content_iterations 即
+        // 判定为"工具调用循环"，比纯时间超时更快中断（每次迭代数秒~数十秒）。
+        let max_no_content_iterations = self.config.max_consecutive_no_content_iterations;
+        let max_no_content_iterations_enabled = max_no_content_iterations > 0;
+        let mut consecutive_no_content_iterations: u64 = 0;
         loop {
             info!("Agent 迭代 #{} 开始，状态: {:?}", self.state.iteration, self.state.state);
 
@@ -6180,6 +6212,39 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 ));
             }
 
+            // 连续无正文迭代检查：模型连续 N 次迭代仅产出思考/工具调用而无正文
+            // Token 时判定为"工具调用循环"。比纯时间超时更快中断（每次迭代
+            // 数秒~数十秒，N 次通常远小于 no_content_timeout_secs）。
+            if max_no_content_iterations_enabled
+                && consecutive_no_content_iterations >= max_no_content_iterations
+            {
+                warn!(
+                    "Agent 连续 {} 次迭代未产出正文 Token（仅思考/工具调用），判定为工具调用循环，终止推理循环",
+                    consecutive_no_content_iterations
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(format!(
+                        "模型连续 {} 次迭代未输出实际内容（仅思考/工具调用），已判定为工具调用循环并自动停止任务。请简化任务或更换模型后重试。",
+                        consecutive_no_content_iterations
+                    )))
+                    .await;
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(format!(
+                        "任务已自动停止：模型连续 {} 次迭代未输出实际内容（仅思考/工具调用）",
+                        consecutive_no_content_iterations
+                    )))
+                    .await;
+                return Ok((
+                    AgentOutput::Error(format!(
+                        "模型连续 {} 次迭代未输出实际内容（仅思考/工具调用），已自动停止。",
+                        consecutive_no_content_iterations
+                    )),
+                    std::mem::take(&mut self.messages),
+                ));
+            }
+
             // R9-IMPROVE-012 (POWER-INHIBIT-001): 刷新防休眠锁。
             // systemd/caffeinate 的 inhibit 锁会在 REFRESH_INTERVAL_SECS（30 分钟）后过期，
             // 此前 refresh_if_needed 从未被生产代码调用，导致长任务（如夜间构建、长会话推理）
@@ -6247,6 +6312,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         .unwrap_or(false)
                     {
                         last_content_instant = std::time::Instant::now();
+                        consecutive_no_content_iterations = 0;
+                    } else {
+                        // 本次推理仅产出思考/工具调用而无正文 → 递增连续无正文计数
+                        consecutive_no_content_iterations += 1;
                     }
                 }
 

@@ -11,7 +11,7 @@ export type ToolCallDisplayItem = {
   call_id: string;
   tool_name: string;
   tool_args?: Record<string, unknown>;
-  status: "running" | "success" | "error";
+  status: "running" | "success" | "error" | "interrupted";
 };
 
 export type AskUserDisplayItem = {
@@ -84,6 +84,17 @@ export function displayItemsFromMessages(
       if (m.role === "assistant") return { type: "assistant", content: m.content, timestamp: m.timestamp };
       return { type: "system", content: m.content };
     });
+}
+
+/// 任务终止（done/error）时，将仍处于 running 状态的工具调用卡片标记为 interrupted，
+/// 避免工具调用被中断（无 tool_call_finished 事件）后卡片永久显示"运行中"。
+function markRunningToolsInterrupted(items: ChatDisplayItem[]): void {
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (it.type === "tool_call" && it.status === "running") {
+      items[i] = { ...it, status: "interrupted" };
+    }
+  }
 }
 
 export function rebuildDisplayItemsFromEvents(
@@ -221,6 +232,8 @@ export function rebuildDisplayItemsFromEvents(
         break;
       case "error":
         flushAssistant();
+        // 任务终止：将残留的 running 工具卡片标记为 interrupted
+        markRunningToolsInterrupted(items);
         items.push({ type: "error", content: event.content || "未知错误" });
         break;
       case "warning":
@@ -286,8 +299,9 @@ export function rebuildDisplayItemsFromEvents(
         // 推理开始事件：仅用于状态指示，不产生显示项
         break;
       case "done":
-        // 任务完成：插入任务总结卡片（去重）
+        // 任务完成：将残留的 running 工具卡片标记为 interrupted，并插入任务总结卡片（去重）
         flushAssistant();
+        markRunningToolsInterrupted(items);
         if (!items.some(item => item.type === "task_summary")) {
           items.push({ type: "task_summary" });
         }

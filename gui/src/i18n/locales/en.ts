@@ -49,6 +49,7 @@ const en: TranslationDict = {
   "chat.tool.running": "Running...",
   "chat.tool.success": "Done",
   "chat.tool.error": "Failed",
+  "chat.tool.interrupted": "Interrupted",
   "chat.tool.input": "Input:",
 
   // ask_user interactive card

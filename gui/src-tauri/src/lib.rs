@@ -1912,8 +1912,13 @@ async fn send_message(
                 // 工具调用事件限流：模型陷入"思考+工具调用循环"时（冻结场景），
                 // 数百次 tool_call_started/finished 在短时间内连续 emit，逐条推送会
                 // 洪泛 IPC 与前端渲染主线程。100ms 内最多推送一条，其余仅持久化。
-                let mut last_tool_call_emit: Option<std::time::Instant> = None;
-                const TOOL_CALL_EMIT_MIN_INTERVAL: std::time::Duration =
+                //
+                // 注意：ToolCallStarted 与 ToolCallFinished 必须使用独立计时器，
+                // 且 ToolCallFinished 永不限流。此前两者共用一个计时器，导致
+                // read_file 等快速工具调用（<100ms 完成）的 finished 事件被限流
+                // 丢弃，前端永远收不到完成通知，工具卡片一直显示"运行中"。
+                let mut last_tool_call_started_emit: Option<std::time::Instant> = None;
+                const TOOL_CALL_STARTED_EMIT_MIN_INTERVAL: std::time::Duration =
                     std::time::Duration::from_millis(100);
                 loop {
                     tokio::select! {
@@ -2148,17 +2153,18 @@ async fn send_message(
                                         },
                                     };
 
-                                    // 实时推送事件到前端（thinking/command_output/tool_call 事件限流：
+                                    // 实时推送事件到前端（thinking/command_output/tool_call_started 事件限流：
                                     // 100ms 内最多推送一条，其余仅持久化，避免高频事件洪泛
-                                    // 拖垮前端渲染主线程）
+                                    // 拖垮前端渲染主线程。tool_call_finished 永不限流，确保前端
+                                    // 始终能收到工具调用完成通知，避免工具卡片永久显示"运行中"）
                                     let is_thinking = matches!(event, AgentStreamEvent::Thinking { .. });
                                     let is_command_output =
                                         matches!(event, AgentStreamEvent::CommandOutput { .. });
-                                    let is_tool_call = matches!(
+                                    let is_tool_call_started = matches!(
                                         event,
                                         AgentStreamEvent::ToolCallStarted { .. }
-                                            | AgentStreamEvent::ToolCallFinished { .. }
                                     );
+                                    // tool_call_finished 永不限流（见上方注释），无需标记变量
                                     let throttled = if is_thinking {
                                         last_thinking_emit
                                             .map(|t| t.elapsed() < THINKING_EMIT_MIN_INTERVAL)
@@ -2167,11 +2173,12 @@ async fn send_message(
                                         last_command_output_emit
                                             .map(|t| t.elapsed() < COMMAND_OUTPUT_EMIT_MIN_INTERVAL)
                                             .unwrap_or(false)
-                                    } else if is_tool_call {
-                                        last_tool_call_emit
-                                            .map(|t| t.elapsed() < TOOL_CALL_EMIT_MIN_INTERVAL)
+                                    } else if is_tool_call_started {
+                                        last_tool_call_started_emit
+                                            .map(|t| t.elapsed() < TOOL_CALL_STARTED_EMIT_MIN_INTERVAL)
                                             .unwrap_or(false)
                                     } else {
+                                        // tool_call_finished 及其它事件永不限流
                                         false
                                     };
                                     if !throttled {
@@ -2182,8 +2189,8 @@ async fn send_message(
                                             last_thinking_emit = Some(std::time::Instant::now());
                                         } else if is_command_output {
                                             last_command_output_emit = Some(std::time::Instant::now());
-                                        } else if is_tool_call {
-                                            last_tool_call_emit = Some(std::time::Instant::now());
+                                        } else if is_tool_call_started {
+                                            last_tool_call_started_emit = Some(std::time::Instant::now());
                                         }
                                     }
 
