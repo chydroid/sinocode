@@ -383,6 +383,8 @@ export default function Settings({ onClose }: SettingsProps) {
   });
   const [testingConnection, setTestingConnection] = useState(false);
   const [modelDirty, setModelDirty] = useState(false);
+  // 模型选择是否被修改（简单/复杂任务模型）
+  const [modelSelectionDirty, setModelSelectionDirty] = useState(false);
   const [providerModels, setProviderModels] = useState<string[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
   // 国际模型开关：默认隐藏国外提供商（国内无法直接访问）
@@ -669,8 +671,6 @@ export default function Settings({ onClose }: SettingsProps) {
         ["inference_timeout_secs", String(modelDraft.inference_timeout_secs)],
         ["agent_timeout_secs", String(modelDraft.agent_timeout_secs)],
         ["compaction_threshold", String(modelDraft.compaction_threshold)],
-        ["simple_model", modelDraft.simple_model],
-        ["complex_model", modelDraft.complex_model],
       ];
       const results = await Promise.allSettled(
         configEntries.map(([key, value]) => invoke("set_config", { key, value }))
@@ -692,8 +692,6 @@ export default function Settings({ onClose }: SettingsProps) {
         inference_timeout_secs: modelDraft.inference_timeout_secs,
         agent_timeout_secs: modelDraft.agent_timeout_secs,
         compaction_threshold: modelDraft.compaction_threshold,
-        simple_model: modelDraft.simple_model,
-        complex_model: modelDraft.complex_model,
       } : prev);
       setModelDirty(false);
       // 通知其他组件（如 ChatPanel）重新加载模型列表
@@ -719,6 +717,38 @@ export default function Settings({ onClose }: SettingsProps) {
       if (mountedRef.current) setTestingConnection(false);
     }
   }, [config, modelDraft, customProviders]);
+
+  // 保存模型选择（简单/复杂任务模型，无需测试连接）
+  const saveModelSelection = useCallback(async () => {
+    if (!config) return;
+    try {
+      const configEntries: Array<[string, string]> = [
+        ["simple_model", modelDraft.simple_model],
+        ["complex_model", modelDraft.complex_model],
+      ];
+      const results = await Promise.allSettled(
+        configEntries.map(([key, value]) => invoke("set_config", { key, value }))
+      );
+      const failures = results.filter(r => r.status === "rejected");
+      if (failures.length > 0) {
+        throw new Error(`${failures.length}/${configEntries.length} 项配置保存失败`);
+      }
+
+      // 更新本地 config state
+      if (!mountedRef.current) return;
+      setConfig(prev => prev ? {
+        ...prev,
+        simple_model: modelDraft.simple_model,
+        complex_model: modelDraft.complex_model,
+      } : prev);
+      setModelSelectionDirty(false);
+      toast("success", "模型选择已保存", 2000);
+      // 通知其他组件（如 ChatPanel）重新加载模型列表
+      window.dispatchEvent(new CustomEvent("config-changed"));
+    } catch (err) {
+      toast("error", `保存失败：${String(err)}`, 4000);
+    }
+  }, [config, modelDraft]);
 
   // 仅测试连接（不保存）
   const testConnectionOnly = useCallback(async () => {
@@ -749,7 +779,12 @@ export default function Settings({ onClose }: SettingsProps) {
     value: typeof modelDraft[K]
   ) => {
     setModelDraft(prev => ({ ...prev, [key]: value }));
-    setModelDirty(true);
+    // simple_model 和 complex_model 单独追踪修改状态
+    if (key === "simple_model" || key === "complex_model") {
+      setModelSelectionDirty(true);
+    } else {
+      setModelDirty(true);
+    }
   }, []);
 
   // 切换 provider 时同步 api_key 和 base_url，并拉取模型列表
@@ -2032,6 +2067,19 @@ export default function Settings({ onClose }: SettingsProps) {
                   )}
                 </SettingField>
               </div>
+              {/* 保存模型选择按钮（独立保存，无需测试连接） */}
+              <div className="flex items-center gap-2 mt-3">
+                <button
+                  onClick={saveModelSelection}
+                  disabled={!modelSelectionDirty}
+                  className="px-3 py-1.5 text-xs bg-green-600/90 text-white rounded-lg hover:bg-green-600 transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+                  title={modelSelectionDirty ? "保存模型选择" : "无未保存的更改"}
+                >
+                  <FiSave className="w-3 h-3" />
+                  保存模型选择
+                  {modelSelectionDirty && <span className="w-1.5 h-1.5 bg-yellow-400 rounded-full" />}
+                </button>
+              </div>
             </div>
 
             {/* 保存与测试按钮 */}
@@ -2049,10 +2097,10 @@ export default function Settings({ onClose }: SettingsProps) {
                 onClick={saveModelConfig}
                 disabled={testingConnection || !modelDirty}
                 className="px-4 py-2 text-sm bg-green-600/90 text-white rounded-lg hover:bg-green-600 transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                title={modelDirty ? "测试连接并保存配置" : "无未保存的更改"}
+                title={modelDirty ? "测试连接并保存模型配置（提供商、API Key等）" : "无未保存的更改"}
               >
                 {testingConnection ? <FiLoader className="w-4 h-4 animate-spin" /> : <FiSave className="w-4 h-4" />}
-                保存配置
+                保存模型配置
                 {modelDirty && <span className="w-2 h-2 bg-yellow-400 rounded-full" />}
               </button>
             </div>
