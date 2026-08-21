@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.116] - 2026-08-21
+
+### 修复
+- **edit_file / multi_edit 工具在中文字符场景下 panic "char boundary"（executor.rs）**：当 `edit_file` 或 `multi_edit` 工具操作包含中文等多字节字符的文件时，可能因字符边界问题导致 Rust panic。本次修复：
+  - **multi_edit search_from 字符边界保护**（executor.rs）：`multi_edit` 工具在查找第 N 次匹配时，`search_from` 变量在每次迭代后被更新为 `search_from + pos + old_text.len()`，当 `old_text` 包含中文（如"删除"为 6 字节）时，更新后的 `search_from` 可能落在多字节字符中间，导致 `content[search_from..]` 切片 panic。已在循环前和每次更新后都添加 `clamp_to_char_boundary` 钳制
+  - **execute_edit_file unwrap() 安全化**（executor.rs）：将两处 `.unwrap()` 调用（`range_content.find()` 和 `normalized_content.find()`）替换为 `.ok_or_else()`，在极端边界情况下返回错误而非 panic
+  - **replace_range 前置安全验证**（executor.rs）：在三处 `replace_range` 调用前添加 `start >= end` 和字符边界检查，双重保险防止 panic
+  - **测试期望值修正**（executor.rs）：`test_map_fuzzy_pos_to_original_chinese` 和 `test_map_fuzzy_pos_to_original_chinese_indented` 修正为正确的 UTF-8 字节长度断言
+  - 全部 765 项工具测试、1811 项核心测试、205 项模型测试通过
+
+### 测试
+- cncoder-tools 765 个测试通过；cncoder-core 1811 个测试通过；cncoder-models 205 个测试通过
+
 ## [1.0.115] - 2026-08-21
 
 ### 修复

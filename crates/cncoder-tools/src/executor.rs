@@ -4196,11 +4196,27 @@ async fn execute_edit_file(
 
             if range_match_count == 1 {
                 // 在范围内找到唯一匹配，定位到原始内容中替换
-                let range_pos = range_content.find(old_str).unwrap();
+                let range_pos = range_content.find(old_str).ok_or_else(|| {
+                    ToolError::ExecutionFailed {
+                        tool: "edit_file".to_string(),
+                        message: "在指定范围内找到匹配但无法定位，文件可能已变化".to_string(),
+                    }
+                })?;
                 let original_pos = range_start_byte + range_pos;
 
                 new_content = content.clone();
-                new_content.replace_range(original_pos..original_pos + old_str.len(), new_str);
+                let start = clamp_to_char_boundary(&new_content, original_pos, true);
+                let end = clamp_to_char_boundary(&new_content, original_pos + old_str.len(), false);
+                if start >= end || !new_content.is_char_boundary(start) || !new_content.is_char_boundary(end) {
+                    return Err(ToolError::ExecutionFailed {
+                        tool: "edit_file".to_string(),
+                        message: format!(
+                            "编辑位置无效: start={}, end={}, content_len={}",
+                            start, end, new_content.len()
+                        ),
+                    });
+                }
+                new_content.replace_range(start..end, new_str);
                 write_edit_file(&full_path, &new_content)?;
             } else {
                 return Err(ToolError::ExecutionFailed {
@@ -4229,7 +4245,12 @@ async fn execute_edit_file(
 
         if fuzzy_count == 1 {
             // 找到唯一模糊匹配，定位到原始内容中替换
-            let fuzzy_pos = normalized_content.find(&normalized_old).unwrap();
+            let fuzzy_pos = normalized_content.find(&normalized_old).ok_or_else(|| {
+                ToolError::ExecutionFailed {
+                    tool: "edit_file".to_string(),
+                    message: "缩进无关匹配找到但无法定位，规范化过程可能改变了匹配位置".to_string(),
+                }
+            })?;
             // 将模糊匹配的位置映射回原始内容。映射失败时拒绝编辑，避免回退到位置 0 损坏文件。
             let (original_start, original_end) =
                 map_fuzzy_pos_to_original(&content, &normalized_content, fuzzy_pos, &normalized_old)
@@ -4246,7 +4267,18 @@ async fn execute_edit_file(
 
             warn!("精确匹配失败，使用缩进无关匹配");
             new_content = content.clone();
-            new_content.replace_range(original_start..original_end, new_str);
+            let start = clamp_to_char_boundary(&new_content, original_start, true);
+            let end = clamp_to_char_boundary(&new_content, original_end, false);
+            if start >= end || !new_content.is_char_boundary(start) || !new_content.is_char_boundary(end) {
+                return Err(ToolError::ExecutionFailed {
+                    tool: "edit_file".to_string(),
+                    message: format!(
+                        "缩进无关映射位置无效: start={}, end={}, content_len={}",
+                        start, end, new_content.len()
+                    ),
+                });
+            }
+            new_content.replace_range(start..end, new_str);
             write_edit_file(&full_path, &new_content)?;
         } else if fuzzy_count > 1 {
             return Err(ToolError::ExecutionFailed {
@@ -4363,21 +4395,31 @@ fn byte_pos_to_line(content: &str, pos: usize) -> usize {
         // 位置在文件末尾：返回最后一行号
         return content.lines().count().max(1);
     }
+    // 钳制到有效字符边界，防止多字节字符中间切片 panic
+    let pos = clamp_to_char_boundary(content, pos, true);
     content[..pos].lines().count() + 1
 }
 
 /// 找到新旧内容首个差异的字节位置（用于定位编辑发生处）
+///
+/// 返回值始终为有效字符边界，避免后续切片操作 panic。
 fn first_diff_pos(old: &str, new: &str) -> Option<usize> {
     let min_len = old.len().min(new.len());
     let old_bytes = old.as_bytes();
     let new_bytes = new.as_bytes();
     for i in 0..min_len {
         if old_bytes[i] != new_bytes[i] {
-            return Some(i);
+            // 钳制到有效字符边界（向回退到字符起点）
+            let mut pos = i;
+            while pos > 0 && !old.is_char_boundary(pos) {
+                pos -= 1;
+            }
+            return Some(pos);
         }
     }
     if old.len() != new.len() {
-        Some(min_len)
+        // 长度不同：钳制到有效边界
+        Some(clamp_to_char_boundary(old, min_len, true))
     } else {
         None
     }
@@ -4714,6 +4756,8 @@ async fn execute_multi_edit(
             let mut found_pos: Option<usize> = None;
             let mut search_from = 0usize;
             let mut count = 0usize;
+            // 钳制 search_from 到有效字符边界，防止多字节字符中间切片 panic
+            search_from = clamp_to_char_boundary(&content, search_from, true);
             while let Some(pos) = content[search_from..].find(old_text) {
                 count += 1;
                 if count == n {
@@ -4722,15 +4766,29 @@ async fn execute_multi_edit(
                 }
                 // 跳过本次匹配，继续搜索（避免重叠匹配导致死循环）
                 search_from = search_from + pos + old_text.len();
-                if search_from > content.len() {
+                // 钳制到有效字符边界，防止多字节字符中间切片 panic
+                search_from = clamp_to_char_boundary(&content, search_from, true);
+                if search_from >= content.len() {
                     break;
                 }
             }
 
             match found_pos {
                 Some(pos) => {
+                    let pos = clamp_to_char_boundary(&content, pos, true);
                     let end = pos + old_text.len();
-                    // 计算行号（用于摘要）
+                    let end = clamp_to_char_boundary(&content, end, false);
+                    // 验证位置有效性，防止 replace_range panic
+                    if pos >= end || !content.is_char_boundary(pos) || !content.is_char_boundary(end) {
+                        return Err(ToolError::ExecutionFailed {
+                            tool: "multi_edit".to_string(),
+                            message: format!(
+                                "edits[{}]: 替换位置无效 pos={}, end={}, content_len={}",
+                                idx, pos, end, content.len()
+                            ),
+                        });
+                    }
+                    // 计算行号（用于摘要）——clamp 后再切片，防止多字节字符中间 panic
                     let line_no = content[..pos].matches('\n').count() + 1;
                     content.replace_range(pos..end, new_text);
                     applied_count += 1;
@@ -5523,11 +5581,41 @@ fn normalize_whitespace(s: &str) -> String {
         .join("\n")
 }
 
+/// 将字节位置钳制到最近的有效字符边界
+///
+/// `prefer_start=true` 时向后找边界（用于范围起始，确保包含完整字符）；
+/// `prefer_start=false` 时向前找边界（用于范围结束，确保包含完整字符）。
+fn clamp_to_char_boundary(s: &str, pos: usize, prefer_start: bool) -> usize {
+    if pos >= s.len() {
+        return s.len();
+    }
+    if s.is_char_boundary(pos) {
+        return pos;
+    }
+    if prefer_start {
+        let mut p = pos;
+        while p > 0 && !s.is_char_boundary(p) {
+            p -= 1;
+        }
+        p
+    } else {
+        let mut p = pos;
+        while p < s.len() && !s.is_char_boundary(p) {
+            p += 1;
+        }
+        p
+    }
+}
+
 /// 将模糊匹配的位置映射回原始内容
 ///
 /// 通过逐字符映射，将规范化内容中的字节位置转换为原始内容中的字节位置。
 /// 注意：fuzzy_pos 和返回值均为字节位置（用于 str::find / replace_range），
 /// 不是字符索引，避免非 ASCII 内容下字节/字符位置混用导致越界。
+///
+/// 修复：当原始内容有中间空白（非行首/行尾被 trim 的空白）时，
+/// 映射器必须同步推进原始和规范化两个迭代器，否则会产生映射间隙，
+/// 导致 fuzzy_end 查找跳过到错误的映射条目，返回非字符边界的字节位置。
 fn map_fuzzy_pos_to_original(
     original: &str,
     normalized: &str,
@@ -5543,31 +5631,34 @@ fn map_fuzzy_pos_to_original(
         (orig_iter.peek(), norm_iter.peek())
     {
         if orig_ch == '\n' {
-            // 原始内容中的换行，检查规范化内容是否也是换行
             if norm_ch == '\n' {
                 norm_to_orig.push((norm_byte, orig_byte));
                 orig_iter.next();
                 norm_iter.next();
             } else {
-                // 原始有换行但规范化没有（行首空白被 trim 了）
                 orig_iter.next();
             }
         } else if orig_ch.is_whitespace() {
-            // 跳过原始内容中的行首空白
-            orig_iter.next();
+            if norm_ch.is_whitespace() && norm_ch != '\n' {
+                // 中间空白：原始和规范化都有，必须同步推进
+                orig_iter.next();
+                norm_iter.next();
+            } else {
+                // 行首/行尾空白：仅原始有，被 trim 掉了
+                orig_iter.next();
+            }
         } else if orig_ch == norm_ch {
             norm_to_orig.push((norm_byte, orig_byte));
             orig_iter.next();
             norm_iter.next();
         } else {
-            // 字符不匹配，推进规范化索引
             norm_iter.next();
         }
     }
 
     // 找到 fuzzy_pos（规范化字节位置）对应的原始字节位置。
-    // 优先精确匹配；失败时回退到 floor 查找（最大的 ni <= fuzzy_pos），
-    // 避免 fallback 到 0 导致文件开头被错误替换。
+    let fuzzy_pos = clamp_to_char_boundary(normalized, fuzzy_pos, true);
+
     let original_start = norm_to_orig
         .iter()
         .find(|&&(ni, _)| ni == fuzzy_pos)
@@ -5580,12 +5671,20 @@ fn map_fuzzy_pos_to_original(
                 .map(|&(_, oi)| oi)
         })?;
 
+    // clamp original_start 到有效字符边界
+    let original_start = clamp_to_char_boundary(original, original_start, true);
+
     let fuzzy_end = fuzzy_pos + normalized_old.len();
+    let fuzzy_end = clamp_to_char_boundary(normalized, fuzzy_end, false);
+
     let original_end = norm_to_orig
         .iter()
         .find(|&&(ni, _)| ni >= fuzzy_end)
         .map(|&(_, oi)| oi)
         .unwrap_or_else(|| original.len());
+
+    // clamp original_end 到有效字符边界
+    let original_end = clamp_to_char_boundary(original, original_end, false);
 
     Some((original_start, original_end))
 }
@@ -17269,6 +17368,247 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&f).unwrap(),
             "line1\nline2\nCHANGED\nline4\nline5"
+        );
+    }
+
+    // ── clamp_to_char_boundary 多字节字符测试 ──
+
+    #[test]
+    fn test_clamp_to_char_boundary_ascii() {
+        let s = "hello world";
+        assert_eq!(clamp_to_char_boundary(s, 0, true), 0);
+        assert_eq!(clamp_to_char_boundary(s, 5, true), 5);
+        assert_eq!(clamp_to_char_boundary(s, 11, false), 11);
+        assert_eq!(clamp_to_char_boundary(s, 20, false), 11);
+    }
+
+    #[test]
+    fn test_clamp_to_char_boundary_multibyte() {
+        let s = "你好世界";
+        // '你' 占 3 字节 (0-2)，'好' (3-5)，'世' (6-8)，'界' (9-11)
+        assert_eq!(clamp_to_char_boundary(s, 0, true), 0);
+        assert_eq!(clamp_to_char_boundary(s, 3, true), 3);
+        assert_eq!(clamp_to_char_boundary(s, 6, true), 6);
+        assert_eq!(clamp_to_char_boundary(s, 9, true), 9);
+        assert_eq!(clamp_to_char_boundary(s, 12, false), 12);
+
+        // 非边界位置：向 start 方向回退
+        assert_eq!(clamp_to_char_boundary(s, 1, true), 0);
+        assert_eq!(clamp_to_char_boundary(s, 4, true), 3);
+        assert_eq!(clamp_to_char_boundary(s, 7, true), 6);
+        assert_eq!(clamp_to_char_boundary(s, 10, true), 9);
+
+        // 非边界位置：向 end 方向前进
+        assert_eq!(clamp_to_char_boundary(s, 1, false), 3);
+        assert_eq!(clamp_to_char_boundary(s, 4, false), 6);
+        assert_eq!(clamp_to_char_boundary(s, 7, false), 9);
+        assert_eq!(clamp_to_char_boundary(s, 10, false), 12);
+    }
+
+    // ── map_fuzzy_pos_to_original 多字节字符测试 ──
+
+    #[test]
+    fn test_map_fuzzy_pos_to_original_chinese() {
+        let original = "    /** 删除 */\n    /** 分页 */";
+        let normalized = "/** 删除 */\n/** 分页 */";
+        let normalized_old = "/** 删除 */";
+
+        // fuzzy_pos = 0 (匹配在规范化内容开头)
+        let (start, end) =
+            map_fuzzy_pos_to_original(original, normalized, 0, normalized_old).unwrap();
+
+        // start 应该指向原始内容中第一个 '/' 的位置 (字节 4，跳过 4 个空格)
+        assert_eq!(start, 4, "start 应指向原始内容中 '/' 的位置");
+        // "/** 删除 */" = 13 字节 (4 ASCII + 2 中文×3 + 3 ASCII)，从字节 4 开始，结束于字节 17 ('\n' 处)
+        assert_eq!(end, 17, "end 应指向匹配结束后的边界 (字节 17，'\\n' 处)");
+
+        // 验证边界合法性
+        assert!(original.is_char_boundary(start));
+        assert!(original.is_char_boundary(end));
+    }
+
+    #[test]
+    fn test_map_fuzzy_pos_to_original_chinese_indented() {
+        // 测试带缩进的中文内容模糊匹配
+        let original = "line1\n    /** 删除 */\nline3";
+        let normalized = "line1\n/** 删除 */\nline3";
+        let normalized_old = "/** 删除 */";
+
+        // 在规范化内容中找到 "/** 删除 */" 的位置
+        // "line1\n" = 6 字节，然后 "/** 删除 */" = 13 字节
+        let fuzzy_pos = 6; // 在 '\n' 之后
+        let (start, end) =
+            map_fuzzy_pos_to_original(original, normalized, fuzzy_pos, normalized_old).unwrap();
+
+        // 原始内容中 "line1\n" = 6 字节，然后 4 个空格 (字节 6-9)，然后 "/** 删除 */" 从字节 10 开始
+        assert_eq!(start, 10, "start 应指向字节 10 (跳过 line1\\n + 4 个空格)");
+        // "/** 删除 */" = 13 字节，结束于字节 10+13=23 ('\n' 处)
+        assert_eq!(end, 23, "end 应指向字节 23 ('\\n' 处)");
+
+        // 验证边界合法性
+        assert!(original.is_char_boundary(start));
+        assert!(original.is_char_boundary(end));
+    }
+
+    #[test]
+    fn test_map_fuzzy_pos_to_original_end_not_at_boundary() {
+        // 模拟原始内容末尾有中文，且 end 计算可能落在字符中间的场景
+        let original = "prefix删除suffix";
+        let normalized = "prefix删除suffix";
+        let normalized_old = "prefix";
+
+        // 匹配 "prefix" (6 字节)
+        let (start, end) =
+            map_fuzzy_pos_to_original(original, normalized, 0, normalized_old).unwrap();
+
+        assert_eq!(start, 0);
+        assert_eq!(end, 6); // "prefix" 长度
+        assert!(original.is_char_boundary(start));
+        assert!(original.is_char_boundary(end));
+    }
+
+    // ── edit_file 多字节字符集成测试 ──
+
+    #[tokio::test]
+    async fn test_edit_file_chinese_exact_match() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("chinese.txt");
+        tokio::fs::write(&file_path, "    /** 删除 */\n    /** 分页 */").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "chinese.txt",
+                    "old_str": "    /** 删除 */",
+                    "new_str": "    /** 已删除 */"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert!(
+            content.contains("    /** 已删除 */"),
+            "替换后内容: {}",
+            content
+        );
+        assert!(
+            content.contains("    /** 分页 */"),
+            "未修改的内容应保留: {}",
+            content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_chinese_fuzzy_match() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("chinese.txt");
+        // 原始内容用 4 空格缩进，old_str 用 2 空格缩进 (触发模糊匹配)
+        tokio::fs::write(&file_path, "    /** 删除 */\n    /** 分页 */").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 使用不同的缩进触发模糊匹配
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "chinese.txt",
+                    "old_str": "  /** 删除 */",
+                    "new_str": "  /** 已删除 */"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "模糊匹配应成功: {:?}", result);
+
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert!(
+            content.contains("  /** 已删除 */"),
+            "替换后内容: {}",
+            content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_multibyte_no_panic() {
+        // 模拟导致 char boundary panic 的场景：
+        // old_str 包含多字节字符，且映射返回的 end 位置在字符中间
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("php_file.php");
+        // 构造包含中文注释的 PHP 文件内容
+        let content = "<?php\n\nclass BaseModel {\n    /** 删除 */\n    public static function delete() {}\n    /** 查询 */\n    public static function find() {}\n}\n";
+        tokio::fs::write(&file_path, &content).await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 精确匹配 "    /** 删除 */"
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "php_file.php",
+                    "old_str": "    /** 删除 */",
+                    "new_str": "    /** 删除 - 已替换 */"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "多字节字符编辑不应 panic: {:?}", result);
+
+        let new_content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert!(
+            new_content.contains("    /** 删除 - 已替换 */"),
+            "替换后内容: {}",
+            new_content
+        );
+        assert!(
+            new_content.contains("    /** 查询 */"),
+            "其他内容应保留: {}",
+            new_content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_multibyte_crlf_no_panic() {
+        // 测试 Windows CRLF 行尾 + 多字节字符场景
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("crlf_file.txt");
+        let content = "line1\r\n    /** 删除 */\r\nline3\r\n";
+        tokio::fs::write(&file_path, content).await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "crlf_file.txt",
+                    "old_str": "    /** 删除 */",
+                    "new_str": "    /** 已处理 */"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "CRLF + 多字节字符编辑不应 panic: {:?}", result);
+
+        let new_content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert!(
+            new_content.contains("    /** 已处理 */"),
+            "替换后内容: {}",
+            new_content
         );
     }
 
