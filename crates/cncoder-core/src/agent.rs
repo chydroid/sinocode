@@ -2033,6 +2033,17 @@ pub struct AgentLoop {
     /// 上一次推理使用的模型名称
     last_inference_model: Option<String>,
 
+    /// 模型超时恢复：是否已尝试切换备选模型
+    ///
+    /// 当模型长时间无正文输出触发超时后，AI 会尝试切换到另一个配置的模型
+    /// （simple ↔ complex）继续执行。此标志防止无限重试。
+    model_recovery_attempted: bool,
+
+    /// 模型超时恢复：触发恢复时使用的原始模型
+    ///
+    /// 用于在日志和通知中告知用户切换前使用的模型。
+    model_recovery_original_model: Option<String>,
+
     /// 上一次推理的 finish_reason（供决策步骤分类使用）
     /// 借鉴 MiMo-Code 的 classifyAssistantStep：根据 finish_reason 和内容
     /// 判断是继续循环还是终止，避免 think-only/empty 响应被误判为最终回复
@@ -2355,6 +2366,8 @@ impl AgentLoop {
             last_inference_tool_calls: None,
             last_inference_usage: None,
             last_inference_model: None,
+            model_recovery_attempted: false,
+            model_recovery_original_model: None,
             last_finish_reason: None,
             last_inference_had_thinking: false,
             last_user_input: None,
@@ -2602,6 +2615,82 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 获取路由器引用（如果存在）
     pub fn router(&self) -> Option<&ModelRouter> {
         self.router.as_ref()
+    }
+
+    /// 尝试因模型病态（超时/循环）进行模型恢复
+    ///
+    /// 当模型长时间无正文输出时（仅思考/工具调用），此方法尝试：
+    /// 1. 获取当前使用的模型
+    /// 2. 从路由器配置中找到备选模型（simple ↔ complex）
+    /// 3. 如果备选模型可用且不同，强制切换到备选模型
+    /// 4. 重置超时计数器，继续执行
+    ///
+    /// # 返回
+    /// - `true`: 已成功切换模型，应重置计数器并继续循环
+    /// - `false`: 无法恢复（已尝试过或无备选模型），应停止任务
+    async fn try_model_recovery(&mut self, reason: &str) -> bool {
+        if self.model_recovery_attempted {
+            return false;
+        }
+
+        let current_model = self.last_inference_model.clone()
+            .unwrap_or_else(|| self.model_name().to_string());
+        let current_str = current_model.as_str();
+
+        // 确定备选模型（只读借用）
+        let alternative = {
+            let router = match self.router.as_ref() {
+                Some(r) => r,
+                None => return false,
+            };
+            let config = router.router_config();
+            let simple = config.simple_model.as_str();
+            let complex = config.complex_model.as_str();
+
+            // 当前是 simple 模型 → 切换到 complex
+            if current_str == simple && !complex.is_empty() && complex != current_str {
+                Some(complex.to_string())
+            // 当前是 complex 模型 → 切换到 simple
+            } else if current_str == complex && !simple.is_empty() && simple != current_str {
+                Some(simple.to_string())
+            // 当前是 medium 或其他 → 优先尝试 complex
+            } else if !complex.is_empty() && complex != current_str {
+                Some(complex.to_string())
+            // 最后尝试 simple
+            } else if !simple.is_empty() && simple != current_str {
+                Some(simple.to_string())
+            } else {
+                None
+            }
+        };
+
+        let alt_model = match alternative {
+            Some(m) if m != current_model => m,
+            _ => return false,
+        };
+
+        // 记录原始模型并切换
+        self.model_recovery_original_model = Some(current_model.clone());
+        self.model_recovery_attempted = true;
+
+        if let Some(ref mut router) = self.router {
+            router.set_user_override(Some(alt_model.clone()));
+        }
+
+        warn!(
+            "模型恢复: 因{}，将模型从 {} 切换到 {}",
+            reason, current_model, alt_model
+        );
+
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::Warning(format!(
+                "🔄 检测到模型 {} 出现异常（{}），自动切换到 {} 继续执行...",
+                current_model, reason, alt_model
+            )))
+            .await;
+
+        true
     }
 
     /// 获取模型提供商的 Arc 引用（用于会话分支）
@@ -6202,9 +6291,24 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 会话级无正文输出超时检查：持续工具调用/思考但长时间无正文 Token 时
             // 强制终止循环，防止"思考→工具调用→再思考"跨流循环拖到总超时
             // （期间前端被事件洪泛冻结、停止按钮无效）。
+            //
+            // 智能恢复：首次超时触发时先尝试切换到备选模型（simple ↔ complex），
+            // 若备选模型可用则继续执行；切换后仍超时或备选不可用则停止任务。
             if no_content_timeout_enabled
                 && last_content_instant.elapsed() >= no_content_timeout
             {
+                let timeout_reason = format!(
+                    "连续 {}s 未输出实际内容",
+                    no_content_timeout_secs
+                );
+                if self.try_model_recovery(&timeout_reason).await {
+                    // 模型切换成功，重置超时计数器
+                    last_content_instant = std::time::Instant::now();
+                    consecutive_no_content_iterations = 0;
+                    last_no_content_tool_signature = None;
+                    // 通知用户模型已切换
+                    continue;
+                }
                 warn!(
                     "Agent 连续 {}s 未产出正文 Token（仅思考/工具调用），终止推理循环",
                     no_content_timeout_secs
@@ -6235,9 +6339,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 连续无正文迭代检查：模型连续 N 次迭代仅产出思考/工具调用而无正文
             // Token 时判定为"工具调用循环"。比纯时间超时更快中断（每次迭代
             // 数秒~数十秒，N 次通常远小于 no_content_timeout_secs）。
+            //
+            // 智能恢复：首次检测到工具调用循环时先尝试切换到备选模型，
+            // 若备选模型可用则继续执行；切换后仍失败或备选不可用则停止任务。
             if max_no_content_iterations_enabled
                 && consecutive_no_content_iterations >= max_no_content_iterations
             {
+                let iter_reason = format!(
+                    "连续 {} 次迭代未输出实际内容",
+                    consecutive_no_content_iterations
+                );
+                if self.try_model_recovery(&iter_reason).await {
+                    // 模型切换成功，重置计数器
+                    last_content_instant = std::time::Instant::now();
+                    consecutive_no_content_iterations = 0;
+                    last_no_content_tool_signature = None;
+                    continue;
+                }
                 warn!(
                     "Agent 连续 {} 次迭代未产出正文 Token（仅思考/工具调用），判定为工具调用循环，终止推理循环",
                     consecutive_no_content_iterations
