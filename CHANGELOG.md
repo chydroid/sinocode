@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.125] - 2026-08-22
+
+### 修复
+- **彻底删除所有默认模型列表**：移除所有 ProviderConfig 构造函数中的默认 available_models，防止 GPT-5 等国际模型污染国内提供商
+- **修复 build_provider_config 逻辑**：用户配置的 available_models 现在始终优先于默认列表
+- **修复 is_model_available 逻辑**：当 available_models 为空时，所有模型默认可用
+
+### 新增
+- **铁律机制**：不允许出现任何国外不可用的大模型，所有模型必须由用户配置
+
 ## [1.0.124] - 2026-08-22
 
 ### 修复

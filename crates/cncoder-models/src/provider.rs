@@ -216,22 +216,15 @@ pub struct ProviderConfig {
 
 impl ProviderConfig {
     /// 创建 OpenAI 配置
+    /// 注意：默认不包含任何国际模型（如 GPT 系列），用户必须通过 available_models 配置
     pub fn openai(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::OpenAI,
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "gpt-5.4".to_string(),
-            available_models: vec![
-                "gpt-5.4".to_string(),
-                "gpt-5.3-instant".to_string(),
-                "gpt-5.3-codex".to_string(),
-                "gpt-5".to_string(),
-                "gpt-5-mini".to_string(),
-                "o4".to_string(),
-                "o4-mini".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 200_000,
             max_output_tokens: 16_384,
             supports_tools: true,
@@ -243,18 +236,15 @@ impl ProviderConfig {
     }
 
     /// 创建 Anthropic 配置
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn anthropic(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Anthropic,
             base_url: "https://api.anthropic.com/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "claude-sonnet-4-20250514".to_string(),
-            available_models: vec![
-                "claude-opus-4-20250514".to_string(),
-                "claude-sonnet-4-20250514".to_string(),
-                "claude-haiku-4-20250514".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 200_000,
             max_output_tokens: 8_192,
             supports_tools: true,
@@ -270,6 +260,7 @@ impl ProviderConfig {
     /// base_url 从 AWS_REGION 环境变量构建，默认使用 us-east-1。
     /// 默认模型为 Anthropic Claude Sonnet 4。
     /// 认证使用 AWS SigV4 签名，需要 AWS_ACCESS_KEY_ID 和 AWS_SECRET_ACCESS_KEY 环境变量。
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn bedrock() -> Self {
         let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
         let base_url = format!("https://bedrock-runtime.{}.amazonaws.com", region);
@@ -279,13 +270,8 @@ impl ProviderConfig {
             base_url,
             api_key: std::env::var("AWS_ACCESS_KEY_ID").ok(),
             secret_key: std::env::var("AWS_SECRET_ACCESS_KEY").ok(),
-            default_model: "anthropic.claude-sonnet-4-20250514-v1:0".to_string(),
-            available_models: vec![
-                "anthropic.claude-sonnet-4-20250514-v1:0".to_string(),
-                "anthropic.claude-opus-4-20250514-v1:0".to_string(),
-                "anthropic.claude-haiku-4-20250514-v1:0".to_string(),
-                "anthropic.claude-3-5-sonnet-20241022-v2:0".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 200_000,
             max_output_tokens: 8_192,
             supports_tools: true,
@@ -301,6 +287,7 @@ impl ProviderConfig {
     /// Ollama 0.3+ 通过 OpenAI 兼容端点支持 function calling 和多模态视觉模型
     /// （如 llava、llama3.2-vision），故默认开启 tools 与 images 能力位。
     /// 实际可用性取决于加载的本地模型，建议配合 `detect_ollama_capabilities()` 探测。
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn ollama(model: impl Into<String>) -> Self {
         let model = model.into();
         Self {
@@ -308,8 +295,8 @@ impl ProviderConfig {
             base_url: "http://localhost:11434/v1".to_string(),
             api_key: None,
             secret_key: None,
-            default_model: model.clone(),
-            available_models: vec![model],
+            default_model: model,
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 4_096,
             supports_tools: true,
@@ -323,17 +310,15 @@ impl ProviderConfig {
     /// 创建 DeepSeek 配置
     ///
     /// DeepSeek API 兼容 OpenAI 格式，base_url 为 https://api.deepseek.com
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn deepseek(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::DeepSeek,
             base_url: "https://api.deepseek.com/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "deepseek-v4-pro".to_string(),
-            available_models: vec![
-                "deepseek-v4-pro".to_string(),
-                "deepseek-v4-flash".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 1_000_000,
             max_output_tokens: 384_000,
             supports_tools: true,
@@ -347,21 +332,15 @@ impl ProviderConfig {
     /// 创建通义千问配置
     ///
     /// 通过 DashScope API 访问，兼容 OpenAI 格式
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn qwen(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Qwen,
             base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "qwen3.7-max".to_string(),
-            available_models: vec![
-                "qwen3.7-max".to_string(),
-                "qwen3-max-thinking".to_string(),
-                "qwen3-max-preview".to_string(),
-                "qwen-plus".to_string(),
-                "qwen-turbo".to_string(),
-                "qwen-coder-plus".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 8_192,
             supports_tools: true,
@@ -375,21 +354,15 @@ impl ProviderConfig {
     /// 创建智谱 GLM 配置
     ///
     /// 兼容 OpenAI 格式
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn zhipu(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Zhipu,
             base_url: "https://open.bigmodel.cn/api/paas/v4".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "glm-5.2".to_string(),
-            available_models: vec![
-                "glm-5.2".to_string(),
-                "glm-5.1".to_string(),
-                "glm-5".to_string(),
-                "glm-4-plus".to_string(),
-                "glm-4-flash".to_string(),
-                "codegeex-4".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 4_096,
             supports_tools: true,
@@ -403,18 +376,15 @@ impl ProviderConfig {
     /// 创建文心一言配置
     ///
     /// 使用百度 API，需要 api_key 和 secret_key
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn wenxin(api_key: impl Into<String>, secret_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Wenxin,
             base_url: "https://aip.baidubce.com".to_string(),
             api_key: Some(api_key.into()),
             secret_key: Some(secret_key.into()),
-            default_model: "ernie-4.0-8k".to_string(),
-            available_models: vec![
-                "ernie-4.0-8k".to_string(),
-                "ernie-4.0-turbo-8k".to_string(),
-                "ernie-speed-128k".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 4_096,
             // R9-IMPROVE-004 (MODELS-002): WenxinProvider 未实现真正的工具调用 ——
@@ -433,22 +403,15 @@ impl ProviderConfig {
     /// 创建 OpenRouter 配置
     ///
     /// OpenRouter 聚合了 200+ 模型，对标 OpenCode 的 75+ providers 支持
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn openrouter(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::OpenRouter,
             base_url: "https://openrouter.ai/api/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "anthropic/claude-sonnet-4".to_string(),
-            available_models: vec![
-                "anthropic/claude-sonnet-4".to_string(),
-                "anthropic/claude-opus-4".to_string(),
-                "openai/gpt-5.4".to_string(),
-                "openai/gpt-5".to_string(),
-                "deepseek/deepseek-v4-pro".to_string(),
-                "google/gemini-2.5-pro".to_string(),
-                "qwen/qwen3.7-max".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 200_000,
             max_output_tokens: 8_192,
             supports_tools: true,
@@ -462,19 +425,15 @@ impl ProviderConfig {
     /// 创建 Groq 配置
     ///
     /// Groq 提供高性能推理，适合 Fast 模式
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn groq(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Groq,
             base_url: "https://api.groq.com/openai/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "llama-4-maverick".to_string(),
-            available_models: vec![
-                "llama-4-maverick".to_string(),
-                "llama-4-scout".to_string(),
-                "mixtral-8x7b-32768".to_string(),
-                "gemma2-9b-it".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 8_192,
             supports_tools: true,
@@ -486,20 +445,15 @@ impl ProviderConfig {
     }
 
     /// Mistral API
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn mistral(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Mistral,
             base_url: "https://api.mistral.ai/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "mistral-large-latest".to_string(),
-            available_models: vec![
-                "mistral-large-latest".to_string(),
-                "mistral-medium-latest".to_string(),
-                "mistral-small-latest".to_string(),
-                "codestral-latest".to_string(),
-                "open-mistral-nemo".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 8_192,
             supports_tools: true,
@@ -511,18 +465,15 @@ impl ProviderConfig {
     }
 
     /// Together AI API
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn together(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Together,
             base_url: "https://api.together.xyz/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "meta-llama/Llama-4-70B-Chat".to_string(),
-            available_models: vec![
-                "meta-llama/Llama-4-70B-Chat".to_string(),
-                "meta-llama/Llama-4-8B-Chat".to_string(),
-                "Qwen/Qwen2.5-72B-Instruct".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 4_096,
             supports_tools: true,
@@ -534,18 +485,15 @@ impl ProviderConfig {
     }
 
     /// Fireworks AI API
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn fireworks(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Fireworks,
             base_url: "https://api.fireworks.ai/inference/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "accounts/fireworks/models/llama4-scout-instruct-basic".to_string(),
-            available_models: vec![
-                "accounts/fireworks/models/llama4-scout-instruct-basic".to_string(),
-                "accounts/fireworks/models/llama4-maverick-instruct-basic".to_string(),
-                "accounts/fireworks/models/qwen2p5-72b-instruct".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 8_192,
             supports_tools: true,
@@ -557,18 +505,15 @@ impl ProviderConfig {
     }
 
     /// Cohere API
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn cohere(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Cohere,
             base_url: "https://api.cohere.ai/compatibility/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "command-r-plus".to_string(),
-            available_models: vec![
-                "command-r-plus".to_string(),
-                "command-r".to_string(),
-                "command-r7b-12-2024".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 4_096,
             supports_tools: true,
@@ -580,20 +525,15 @@ impl ProviderConfig {
     }
 
     /// 月之暗面 Moonshot/Kimi API
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn moonshot(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Moonshot,
             base_url: "https://api.moonshot.cn/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "kimi-k2.5".to_string(),
-            available_models: vec![
-                "kimi-k2.5".to_string(),
-                "kimi-k2-0905-preview".to_string(),
-                "moonshot-v1-128k".to_string(),
-                "moonshot-v1-32k".to_string(),
-                "moonshot-v1-8k".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 4_096,
             supports_tools: true,
@@ -605,18 +545,15 @@ impl ProviderConfig {
     }
 
     /// MiniMax API
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn minimax(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::MiniMax,
             base_url: "https://api.minimax.chat/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "MiniMax-Text-01".to_string(),
-            available_models: vec![
-                "MiniMax-Text-01".to_string(),
-                "abab6.5s-chat".to_string(),
-                "abab6.5-chat".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 1_000_000,
             max_output_tokens: 4_096,
             supports_tools: true,
@@ -628,18 +565,15 @@ impl ProviderConfig {
     }
 
     /// 百川 Baichuan API
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn baichuan(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Baichuan,
             base_url: "https://api.baichuan-ai.com/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "Baichuan4-Turbo".to_string(),
-            available_models: vec![
-                "Baichuan4-Turbo".to_string(),
-                "Baichuan4-Air".to_string(),
-                "Baichuan3-Turbo".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 4_096,
             supports_tools: true,
@@ -651,19 +585,15 @@ impl ProviderConfig {
     }
 
     /// 阶跃 StepFun API
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn stepfun(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::StepFun,
             base_url: "https://api.stepfun.com/v1".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "step-2-16k".to_string(),
-            available_models: vec![
-                "step-2-16k".to_string(),
-                "step-1-8k".to_string(),
-                "step-1v-8k".to_string(),
-                "step-2-mini".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 4_096,
             supports_tools: true,
@@ -697,21 +627,15 @@ impl ProviderConfig {
     ///
     /// 使用 Google AI Gemini API (https://generativelanguage.googleapis.com/v1beta/)
     /// API Key 通过 query parameter `?key=` 传递，而非 Authorization header。
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn gemini(api_key: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Gemini,
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
             api_key: Some(api_key.into()),
             secret_key: None,
-            default_model: "gemini-2.5-pro".to_string(),
-            available_models: vec![
-                "gemini-2.5-pro".to_string(),
-                "gemini-2.5-flash".to_string(),
-                "gemini-2.0-flash".to_string(),
-                "gemini-2.0-flash-lite".to_string(),
-                "gemini-1.5-pro".to_string(),
-                "gemini-1.5-flash".to_string(),
-            ],
+            default_model: String::new(),
+            available_models: Vec::new(),
             max_context_window: 1_000_000,
             max_output_tokens: 8_192,
             supports_tools: true,
@@ -726,6 +650,7 @@ impl ProviderConfig {
     ///
     /// LM Studio 使用 OpenAI 兼容 API，默认端口 1234，无需 API Key。
     /// 模型列表通过 GET /models 端点动态获取。
+    /// 注意：默认不包含任何模型列表，用户必须通过 available_models 配置
     pub fn lmstudio(model: impl Into<String>) -> Self {
         let model = model.into();
         Self {
@@ -733,8 +658,8 @@ impl ProviderConfig {
             base_url: "http://localhost:1234/v1".to_string(),
             api_key: None,
             secret_key: None,
-            default_model: model.clone(),
-            available_models: vec![model],
+            default_model: model,
+            available_models: Vec::new(),
             max_context_window: 128_000,
             max_output_tokens: 4_096,
             supports_tools: true,
@@ -1327,8 +1252,11 @@ pub trait ModelProvider: Send + Sync {
     /// 这样即使 provider 的 available_models 列表未包含用户自定义的 default_model，
     /// 路由逻辑仍能正确找到并使用该模型。
     fn is_model_available(&self, model: &str) -> bool {
+        // 如果 available_models 为空，说明用户没有配置模型列表，默认所有模型都可用
+        if self.config().available_models.is_empty() {
+            return true;
+        }
         self.config().available_models.contains(&model.to_string())
-            || self.config().default_model == model
     }
 }
 
@@ -5124,7 +5052,7 @@ mod tests {
     fn test_provider_config_openai() {
         let config = ProviderConfig::openai("test-key");
         assert_eq!(config.provider_type, ProviderType::OpenAI);
-        assert_eq!(config.default_model, "gpt-5.4");
+        assert!(config.default_model.is_empty());
         assert!(config.supports_tools);
     }
 
@@ -5132,7 +5060,7 @@ mod tests {
     fn test_provider_config_anthropic() {
         let config = ProviderConfig::anthropic("test-key");
         assert_eq!(config.provider_type, ProviderType::Anthropic);
-        assert_eq!(config.default_model, "claude-sonnet-4-20250514");
+        assert!(config.default_model.is_empty());
     }
 
     #[test]

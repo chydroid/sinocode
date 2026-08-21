@@ -1007,11 +1007,11 @@ impl AppState {
             "vllm" => ProviderConfig::vllm(model),
             _ => return None,
         };
-        // 用户自定义模型列表：仅对自定义提供商（名称不在内置集合中）且非空时
-        // 才覆盖默认模型列表（自定义 OpenAI 格式提供商不应显示 GPT/o4 等预置模型）。
-        // 内置提供商（deepseek/qwen 等）即使 available_models 被写成单元素，
-        // 也使用其内置的完整默认模型列表，避免聊天框只能选到一个模型。
-        if !custom_models.is_empty() && !Self::is_builtin_provider(provider_name) {
+        // 用户自定义模型列表：只要非空就覆盖默认模型列表。
+        // 这样可以确保 OpenAI 兼容提供商（如 mimo、Ecloud 等自定义 OpenAI 提供商）
+        // 不会显示 GPT 等国际模型。只有当用户没有配置 available_models 时，
+        // 才使用提供商类型的默认模型列表。
+        if !custom_models.is_empty() {
             config.available_models = custom_models.to_vec();
         }
         config.default_model = model.to_string();
