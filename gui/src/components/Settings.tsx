@@ -456,6 +456,8 @@ export default function Settings({ onClose }: SettingsProps) {
   });
   const [providerDialogTesting, setProviderDialogTesting] = useState(false);
   const [providerDialogTestResult, setProviderDialogTestResult] = useState<{ type: "success" | "error"; message: string } | null>(null);
+  const [providerDialogFetchingModels, setProviderDialogFetchingModels] = useState(false);
+  const [providerDialogFetchError, setProviderDialogFetchError] = useState<string | null>(null);
 
   // MCP server management state
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([]);
@@ -1172,6 +1174,37 @@ export default function Settings({ onClose }: SettingsProps) {
     setEditingProvider(null);
     setProviderDialogTestResult(null);
   }, []);
+
+  // 从提供商官网获取模型列表
+  const fetchProviderDialogModels = useCallback(async () => {
+    const { provider_type, base_url, api_key } = providerDialogForm;
+    if (!api_key.trim() || !base_url.trim()) {
+      setProviderDialogFetchError("请先填写 API Key 和 API 端点");
+      return;
+    }
+    setProviderDialogFetchingModels(true);
+    setProviderDialogFetchError(null);
+    try {
+      const models = await invoke<string[]>("fetch_provider_models", {
+        providerType: provider_type,
+        apiKey: api_key,
+        baseUrl: base_url,
+      });
+      if (models.length > 0) {
+        setProviderDialogForm(prev => ({
+          ...prev,
+          available_models: models,
+        }));
+        setProviderDialogFetchError(null);
+      } else {
+        setProviderDialogFetchError("未获取到模型列表，请检查 API Key 和端点");
+      }
+    } catch (err) {
+      setProviderDialogFetchError(`获取模型列表失败: ${String(err)}`);
+    } finally {
+      setProviderDialogFetchingModels(false);
+    }
+  }, [providerDialogForm]);
 
   // 测试对话框中的连接
   const testProviderDialogConnection = useCallback(async () => {
@@ -3331,11 +3364,40 @@ export default function Settings({ onClose }: SettingsProps) {
                 {editingProvider && (
                   <p className="mt-1 text-xs text-text-tertiary">留空则保留原有 API Key</p>
                 )}
+                <button
+                  type="button"
+                  onClick={fetchProviderDialogModels}
+                  disabled={providerDialogFetchingModels || !providerDialogForm.api_key.trim() || !providerDialogForm.base_url.trim()}
+                  className="mt-2 w-full py-1.5 text-xs rounded border border-border hover:bg-surface-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1"
+                >
+                  {providerDialogFetchingModels ? (
+                    <>
+                      <FiLoader className="w-3 h-3 animate-spin" />
+                      正在获取模型列表...
+                    </>
+                  ) : (
+                    <>
+                      <FiRefreshCw className="w-3 h-3" />
+                      从官网获取可用模型
+                    </>
+                  )}
+                </button>
+                {providerDialogFetchError && (
+                  <p className="mt-1 text-xs text-error">{providerDialogFetchError}</p>
+                )}
               </div>
 
               {/* 默认模型 */}
               <div>
-                <label className="block text-xs text-text-secondary mb-1">默认模型</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs text-text-secondary">默认模型</label>
+                  {providerDialogFetchingModels && (
+                    <span className="text-xs text-text-tertiary flex items-center gap-1">
+                      <FiLoader className="w-3 h-3 animate-spin" />
+                      加载中...
+                    </span>
+                  )}
+                </div>
                 <input
                   type="text"
                   value={providerDialogForm.model}

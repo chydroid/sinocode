@@ -1520,8 +1520,15 @@ async fn send_message(
 
     // 设置模型覆盖：前端传入的模型名优先于 provider.default_model
     // 这样用户在输入框切换模型后立即生效
+    // 注意：当用户选择"让AI自动选择"时，不设置 override_model，
+    // 否则 __cncoder_auto__ 会被传递给 API 调用导致错误
     if let Some(ref model_name) = model {
-        agent.set_override_model(Some(model_name.clone()));
+        if model_name != AUTO_MODEL_SELECT {
+            agent.set_override_model(Some(model_name.clone()));
+        } else {
+            // 清除可能存在的旧 override，让 agent 使用 provider.default_model
+            agent.set_override_model(None);
+        }
     }
 
     // 设置项目根目录（加载 AGENTS.md 项目指令 + 任务树 + 技术栈检测）

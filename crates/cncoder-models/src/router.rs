@@ -102,10 +102,10 @@ pub struct RouterConfig {
 impl Default for RouterConfig {
     fn default() -> Self {
         Self {
-            simple_model: "gpt-5-mini".to_string(),
-            medium_model: "gpt-5".to_string(),
-            complex_model: "gpt-5.4".to_string(),
-            exploration_model: "gpt-5-mini".to_string(),
+            simple_model: String::new(),
+            medium_model: String::new(),
+            complex_model: String::new(),
+            exploration_model: String::new(),
             user_override: None,
         }
     }
@@ -359,6 +359,16 @@ impl ModelRouter {
 
         // 清除上一次路由信息
         *self.last_route_info.lock().unwrap() = None;
+
+        // 如果所有模型配置都为空，直接回退到默认提供商
+        if self.config.simple_model.is_empty()
+            && self.config.medium_model.is_empty()
+            && self.config.complex_model.is_empty()
+            && self.config.exploration_model.is_empty()
+        {
+            tracing::info!("AI 自动选择: 所有模型配置为空，回退到默认提供商");
+            return self.fallback_to_default_provider(complexity, "(未指定)", "(未指定)");
+        }
 
         // 确定主模型和备选模型
         let (primary_model, fallback_model, complexity_label) = match complexity {
@@ -971,8 +981,8 @@ mod tests {
     #[test]
     fn test_router_config_default() {
         let config = RouterConfig::default();
-        assert_eq!(config.simple_model, "gpt-5-mini");
-        assert_eq!(config.complex_model, "gpt-5.4");
+        assert!(config.simple_model.is_empty());
+        assert!(config.complex_model.is_empty());
     }
 
     #[test]
@@ -1012,6 +1022,13 @@ mod tests {
     fn test_route_simple_task() {
         let mut router = ModelRouter::new();
         router.add_provider("openai", Arc::new(MockProvider::new("gpt-5-mini", "你好")), None);
+        router.set_router_config(RouterConfig {
+            simple_model: "gpt-5-mini".to_string(),
+            medium_model: "gpt-5".to_string(),
+            complex_model: "gpt-5.4".to_string(),
+            exploration_model: "gpt-5-mini".to_string(),
+            user_override: None,
+        });
 
         let (provider, model) = router.route("hi").unwrap();
         assert_eq!(provider, "openai");
@@ -1022,6 +1039,13 @@ mod tests {
     fn test_route_complex_task() {
         let mut router = ModelRouter::new();
         router.add_provider("openai", Arc::new(MockProvider::new("gpt-5.4", "你好")), None);
+        router.set_router_config(RouterConfig {
+            simple_model: "gpt-5-mini".to_string(),
+            medium_model: "gpt-5".to_string(),
+            complex_model: "gpt-5.4".to_string(),
+            exploration_model: "gpt-5-mini".to_string(),
+            user_override: None,
+        });
 
         let (provider, model) = router.route("帮我重构整个系统架构").unwrap();
         assert_eq!(provider, "openai");
@@ -1069,6 +1093,13 @@ mod tests {
     fn test_route_info() {
         let mut router = ModelRouter::new();
         router.add_provider("openai", Arc::new(MockProvider::new("gpt-5", "你好")), None);
+        router.set_router_config(RouterConfig {
+            simple_model: "gpt-5-mini".to_string(),
+            medium_model: "gpt-5".to_string(),
+            complex_model: "gpt-5.4".to_string(),
+            exploration_model: "gpt-5-mini".to_string(),
+            user_override: None,
+        });
 
         let (provider, model) = router.route_info("帮我重构架构").unwrap();
         assert_eq!(provider, "openai");
