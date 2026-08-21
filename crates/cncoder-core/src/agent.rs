@@ -6233,9 +6233,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // ── 主循环 ──
         let run_start = std::time::Instant::now();
-        // 会话级无正文输出超时：最近一次产出正文 Token 的时间点。
-        // 仅在 Inferring 步骤产出正文时重置；thinking/工具调用不重置，
-        // 用于兜底"思考→工具调用→再思考"的跨流循环（每个流很短，单流超时无法触发）。
+        // 会话级无正文输出超时：每次迭代开始时重置，仅度量单次迭代内的时间。
+        // 超时检查移至推理完成后执行（Inferring 状态处理部分），仅当表现出
+        // 病态行为（相同工具调用或纯思考）且超时才触发。工具调用变化说明模型
+        // 在正常推进任务，即使耗时长也不应判定为超时。
         let no_content_timeout_secs = self.config.no_content_timeout_secs;
         let no_content_timeout_enabled = no_content_timeout_secs > 0;
         let no_content_timeout = std::time::Duration::from_secs(no_content_timeout_secs);
@@ -6251,6 +6252,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let mut last_no_content_tool_signature: Option<String> = None;
         loop {
             info!("Agent 迭代 #{} 开始，状态: {:?}", self.state.iteration, self.state.state);
+
+            // 每次迭代开始时重置计时器：确保超时检测仅度量单次迭代内的时间，
+            // 避免模型跨多次正常推理的累积时间误触发超时。
+            last_content_instant = std::time::Instant::now();
 
             // E4: 取消令牌检查 — 允许外部优雅取消推理循环（GUI send_message 队列场景）
             if self.cancellation_token.is_cancelled() {
@@ -6288,53 +6293,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 ));
             }
 
-            // 会话级无正文输出超时检查：持续工具调用/思考但长时间无正文 Token 时
-            // 强制终止循环，防止"思考→工具调用→再思考"跨流循环拖到总超时
-            // （期间前端被事件洪泛冻结、停止按钮无效）。
-            //
-            // 智能恢复：首次超时触发时先尝试切换到备选模型（simple ↔ complex），
-            // 若备选模型可用则继续执行；切换后仍超时或备选不可用则停止任务。
-            if no_content_timeout_enabled
-                && last_content_instant.elapsed() >= no_content_timeout
-            {
-                let timeout_reason = format!(
-                    "连续 {}s 未输出实际内容",
-                    no_content_timeout_secs
-                );
-                if self.try_model_recovery(&timeout_reason).await {
-                    // 模型切换成功，重置超时计数器
-                    last_content_instant = std::time::Instant::now();
-                    consecutive_no_content_iterations = 0;
-                    last_no_content_tool_signature = None;
-                    // 通知用户模型已切换
-                    continue;
-                }
-                warn!(
-                    "Agent 连续 {}s 未产出正文 Token（仅思考/工具调用），终止推理循环",
-                    no_content_timeout_secs
-                );
-                let _ = self
-                    .event_tx
-                    .send(AgentStreamEvent::Warning(format!(
-                        "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止任务。请简化任务或更换模型后重试。",
-                        no_content_timeout_secs
-                    )))
-                    .await;
-                let _ = self
-                    .event_tx
-                    .send(AgentStreamEvent::Error(format!(
-                        "任务已自动停止：模型连续 {}s 未输出实际内容（仅思考/工具调用）",
-                        no_content_timeout_secs
-                    )))
-                    .await;
-                return Ok((
-                    AgentOutput::Error(format!(
-                        "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
-                        no_content_timeout_secs
-                    )),
-                    std::mem::take(&mut self.messages),
-                ));
-            }
+            // 注意：会话级无正文超时检查已移至推理完成后执行，
+            // 因为计时器在每次迭代开始时重置，此处检查无意义。
+            // 超时检测逻辑见推理完成后的代码（Inferring 状态处理部分）。
 
             // 连续无正文迭代检查：模型连续 N 次迭代仅产出思考/工具调用而无正文
             // Token 时判定为"工具调用循环"。比纯时间超时更快中断（每次迭代
@@ -6463,6 +6424,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             .last_inference_tool_calls
                             .as_ref()
                             .map(|tcs| tool_calls_signature(tcs));
+                        let is_pathological;
                         match current_signature {
                             Some(sig) => {
                                 if last_no_content_tool_signature.as_deref() != Some(sig.as_str()) {
@@ -6471,9 +6433,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     // 同步重置会话级无正文超时计时器：工具调用变化说明模型
                                     // 在积极推进任务（而非陷入循环），不应被时间超时误杀。
                                     last_content_instant = std::time::Instant::now();
+                                    is_pathological = false;
                                 } else {
                                     // 重复相同工具调用 → 病态循环信号，递增
                                     consecutive_no_content_iterations += 1;
+                                    is_pathological = true;
                                 }
                                 last_no_content_tool_signature = Some(sig);
                             }
@@ -6481,7 +6445,55 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 // 无工具调用（纯思考）→ 递增
                                 consecutive_no_content_iterations += 1;
                                 last_no_content_tool_signature = None;
+                                is_pathological = true;
                             }
+                        }
+
+                        // 会话级无正文超时检查：仅当表现出病态行为（相同工具调用
+                        // 或纯思考）时才触发。工具调用变化说明模型在正常推进任务，
+                        // 即使耗时长也不应判定为超时。
+                        if no_content_timeout_enabled
+                            && is_pathological
+                            && last_content_instant.elapsed() >= no_content_timeout
+                        {
+                            let timeout_reason = format!(
+                                "连续 {}s 未输出实际内容（{}次迭代）",
+                                no_content_timeout_secs,
+                                consecutive_no_content_iterations
+                            );
+                            if self.try_model_recovery(&timeout_reason).await {
+                                // 模型切换成功，重置超时计数器
+                                last_content_instant = std::time::Instant::now();
+                                consecutive_no_content_iterations = 0;
+                                last_no_content_tool_signature = None;
+                                // 通知用户模型已切换
+                                continue;
+                            }
+                            warn!(
+                                "Agent 连续 {}s 未产出正文 Token（仅思考/工具调用），终止推理循环",
+                                no_content_timeout_secs
+                            );
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Warning(format!(
+                                    "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止任务。请简化任务或更换模型后重试。",
+                                    no_content_timeout_secs
+                                )))
+                                .await;
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Error(format!(
+                                    "任务已自动停止：模型连续 {}s 未输出实际内容（仅思考/工具调用）",
+                                    no_content_timeout_secs
+                                )))
+                                .await;
+                            return Ok((
+                                AgentOutput::Error(format!(
+                                    "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
+                                    no_content_timeout_secs
+                                )),
+                                std::mem::take(&mut self.messages),
+                            ));
                         }
                     }
                 }
