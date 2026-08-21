@@ -256,9 +256,11 @@ impl ModelRouter {
             // R9-IMPROVE-014 (MODELS-014): route() 此前不检查 provider_health，
             // 可能返回处于冷却期的 provider，与 chat_with_model/route_and_chat_stream
             // 的实际执行 provider 不一致。现在优先返回非冷却期的 provider。
+            // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models，
+            // 使 default_model 也被视为可用，修复 HTTP 406 "model_not_found" 问题。
             // 第一轮：跳过冷却期的 provider
             for (name, provider) in &self.providers {
-                if provider.config().available_models.contains(user_model)
+                if provider.is_model_available(user_model.as_str())
                     && !crate::provider_health::should_skip_provider(name)
                 {
                     return Ok((name.clone(), user_model.clone()));
@@ -267,7 +269,7 @@ impl ModelRouter {
             // 第二轮：所有支持该模型的 provider 都在冷却期，降级返回第一个支持的
             // （better to try a cooling-down provider than fail outright）
             for (name, provider) in &self.providers {
-                if provider.config().available_models.contains(user_model) {
+                if provider.is_model_available(user_model.as_str()) {
                     tracing::warn!(
                         "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
                         user_model, name
@@ -294,9 +296,10 @@ impl ModelRouter {
 
         // 搜索支持该模型的提供商
         // R9-IMPROVE-014 (MODELS-014): 优先返回非冷却期的 provider
+        // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models
         // 第一轮：跳过冷却期的 provider
         for (name, provider) in &self.providers {
-            if provider.config().available_models.contains(target_model)
+            if provider.is_model_available(target_model.as_str())
                 && !crate::provider_health::should_skip_provider(name)
             {
                 tracing::info!(
@@ -310,7 +313,7 @@ impl ModelRouter {
         }
         // 第二轮：所有支持该模型的 provider 都在冷却期，降级返回第一个支持的
         for (name, provider) in &self.providers {
-            if provider.config().available_models.contains(target_model) {
+            if provider.is_model_available(target_model.as_str()) {
                 tracing::warn!(
                     "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
                     target_model, name
@@ -401,8 +404,9 @@ impl ModelRouter {
 
         // 搜索支持该模型的提供商
         // 借鉴 jcode `provider_health`：跳过处于冷却期的提供商
+        // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models
         for (name, provider) in &self.providers {
-            if provider.config().available_models.contains(&model) {
+            if provider.is_model_available(model.as_str()) {
                 // 检查 per-provider 健康状态，跳过冷却中的提供商
                 if crate::provider_health::should_skip_provider(name) {
                     tracing::info!(
@@ -423,6 +427,9 @@ impl ModelRouter {
         }
 
         // 没有找到显式支持该模型的提供商，使用默认提供商
+        // R14-FIX-001: 回退时必须同时替换模型名为默认 provider 的 default_model，
+        // 否则会将不支持的模型名（如 gpt-5-mini 发给 deepseek）直接传给 API，
+        // 导致 HTTP 406 "model_not_found" 错误。
         if let Some(name) = &self.default_provider {
             if let Some(provider) = self.providers.get(name) {
                 // 默认提供商也检查健康状态
@@ -432,7 +439,16 @@ impl ModelRouter {
                         name
                     );
                 } else {
-                    let result = provider.chat(request).await;
+                    let fallback_model = provider.config().default_model.clone();
+                    if fallback_model != model {
+                        tracing::info!(
+                            "模型 '{}' 在 provider '{}' 中不可用，回退到默认模型 '{}'",
+                            model, name, fallback_model
+                        );
+                    }
+                    let mut fallback_request = request;
+                    fallback_request.model = fallback_model;
+                    let result = provider.chat(fallback_request).await;
                     match &result {
                         Ok(_) => crate::provider_health::record_success(name),
                         Err(_) => crate::provider_health::record_failure(name),
@@ -546,9 +562,10 @@ impl ModelRouter {
                 provider_name
             );
             // 搜索支持同模型的替代提供商
+            // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models
             for (alt_name, alt_provider) in &self.providers {
                 if alt_name != &provider_name
-                    && alt_provider.config().available_models.contains(&model_name)
+                    && alt_provider.is_model_available(model_name.as_str())
                     && !crate::provider_health::should_skip_provider(alt_name)
                 {
                     tracing::info!(

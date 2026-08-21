@@ -1153,8 +1153,13 @@ impl SubagentManager {
     /// 对于 SameAsParent 策略，使用主代理的当前模型；
     /// 对于 Fixed 策略，使用指定模型；
     /// 对于 Auto 策略，根据任务描述估算复杂度后选择对应模型。
+    ///
+    /// **R13-FIX-003 (MODEL-NOT-FOUND)**: 新增模型可用性检查。
+    /// 子代理仅持有单一 provider，若父代理传入的模型不在该 provider 的
+    /// `available_models` 列表中，API 会返回 HTTP 406 "model_not_found"。
+    /// 现在统一在 `select_model` 中校验，不可用时回退到 provider 的默认模型。
     fn select_model(&self, strategy: &ModelSelectionStrategy, task_description: &str) -> (String, String) {
-        match strategy {
+        let (provider_name, model_name) = match strategy {
             ModelSelectionStrategy::SameAsParent => {
                 (self.default_provider.clone(), self.default_model.clone())
             }
@@ -1182,6 +1187,19 @@ impl SubagentManager {
                     }
                 }
             }
+        };
+
+        // R13-FIX-003: 校验所选模型是否在 provider 的可用列表中。
+        // 若不可用（如父代理使用了另一个 provider 的模型），回退到 provider 默认模型。
+        if !self.provider.is_model_available(&model_name) {
+            let available = self.provider.config().available_models.join(", ");
+            warn!(
+                "子代理所选模型 '{}' 不在 provider '{}' 的可用列表 [{}] 中，回退到默认模型 '{}'",
+                model_name, provider_name, available, self.default_model
+            );
+            (provider_name, self.default_model.clone())
+        } else {
+            (provider_name, model_name)
         }
     }
 
@@ -2217,57 +2235,75 @@ mod tests {
     fn test_select_model_fixed() {
         let manager = create_test_manager();
         let strategy = ModelSelectionStrategy::Fixed {
-            model: "deepseek-chat".to_string(),
-            provider: Some("deepseek".to_string()),
+            model: "gpt-5".to_string(),
+            provider: Some("openai".to_string()),
         };
         let (provider, model) = manager.select_model(&strategy, "任意任务");
-        assert_eq!(provider, "deepseek");
-        assert_eq!(model, "deepseek-chat");
+        assert_eq!(provider, "openai");
+        assert_eq!(model, "gpt-5");
     }
 
     #[test]
     fn test_select_model_fixed_no_provider() {
         let manager = create_test_manager();
         let strategy = ModelSelectionStrategy::Fixed {
-            model: "deepseek-chat".to_string(),
+            model: "gpt-5".to_string(),
             provider: None,
         };
         let (provider, model) = manager.select_model(&strategy, "任意任务");
         assert_eq!(provider, manager.default_provider);
-        assert_eq!(model, "deepseek-chat");
+        assert_eq!(model, "gpt-5");
     }
 
     #[test]
     fn test_select_model_auto_simple() {
         let manager = create_test_manager();
         let strategy = ModelSelectionStrategy::Auto {
-            simple_model: Some("deepseek-chat".to_string()),
+            simple_model: Some("gpt-5-mini".to_string()),
             medium_model: Some("gpt-5".to_string()),
-            complex_model: Some("claude-sonnet-4-20250514".to_string()),
+            complex_model: Some("gpt-5.4".to_string()),
         };
         let (_, model) = manager.select_model(&strategy, "查找所有 TODO 注释");
-        assert_eq!(model, "deepseek-chat");
+        assert_eq!(model, "gpt-5-mini");
     }
 
     #[test]
     fn test_select_model_auto_complex() {
         let manager = create_test_manager();
         let strategy = ModelSelectionStrategy::Auto {
+            simple_model: Some("gpt-5-mini".to_string()),
+            medium_model: Some("gpt-5".to_string()),
+            complex_model: Some("gpt-5.4".to_string()),
+        };
+        let (_, model) = manager.select_model(&strategy, "重构整个认证模块的架构");
+        assert_eq!(model, "gpt-5.4");
+    }
+
+    #[test]
+    fn test_select_model_unavailable_fallback() {
+        // R13-FIX-003: 当所选模型不在 available_models 中时，应回退到默认模型
+        let manager = create_test_manager();
+        let strategy = ModelSelectionStrategy::Auto {
             simple_model: Some("deepseek-chat".to_string()),
             medium_model: Some("gpt-5".to_string()),
             complex_model: Some("claude-sonnet-4-20250514".to_string()),
         };
+        // Simple 复杂度选择 "deepseek-chat"（不可用），应回退到默认模型 "gpt-5.4"
+        let (_, model) = manager.select_model(&strategy, "查找所有 TODO 注释");
+        assert_eq!(model, manager.default_model);
+
+        // Complex 复杂度选择 "claude-sonnet-4-20250514"（不可用），也应回退
         let (_, model) = manager.select_model(&strategy, "重构整个认证模块的架构");
-        assert_eq!(model, "claude-sonnet-4-20250514");
+        assert_eq!(model, manager.default_model);
     }
 
     #[test]
     fn test_select_model_auto_medium() {
         let manager = create_test_manager();
         let strategy = ModelSelectionStrategy::Auto {
-            simple_model: Some("deepseek-chat".to_string()),
+            simple_model: Some("gpt-5-mini".to_string()),
             medium_model: Some("gpt-5".to_string()),
-            complex_model: Some("claude-sonnet-4-20250514".to_string()),
+            complex_model: Some("gpt-5.4".to_string()),
         };
         let (_, model) = manager.select_model(&strategy, "修复登录页面的按钮样式问题");
         assert_eq!(model, "gpt-5");

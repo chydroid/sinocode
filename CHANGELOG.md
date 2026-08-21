@@ -4,6 +4,25 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.115] - 2026-08-21
+
+### 修复
+- **模型首次调用报 HTTP 406 "model_not_found"（router.rs / provider.rs）**：用户配置非 OpenAI provider（如 deepseek）并自定义 `default_model` 时，`create_provider_from_entry` 覆盖了 `default_model` 但未同步更新 `available_models` 列表，导致 `is_model_available()` 返回 `false`。加上 `chat_with_model` 回退到默认 provider 时未将模型名改为该 provider 的 `default_model`，直接将不支持的模型名（如 `gpt-5-mini` 发给 deepseek）传给 API，触发 HTTP 406 错误。本次修复：
+  - **`is_model_available()` 增强**（provider.rs）：除检查 `available_models` 列表外，将 provider 的 `default_model` 也视为始终可用——`default_model` 是 provider 原生支持的默认模型，不应被 `available_models` 列表排除
+  - **`chat_with_model` 回退修复**（router.rs）：找不到支持目标模型的 provider 时，回退到默认 provider 的同时，将 `request.model` 替换为默认 provider 的 `default_model`，确保传递给 API 的模型名是该 provider 实际支持的
+  - **路由逻辑统一**（router.rs）：将 `route()`、`chat_with_model()`、`route_and_chat_stream()` 中所有直接访问 `provider.config().available_models.contains()` 的代码改为调用 `provider.is_model_available()`，确保 default_model 在所有路由路径上都被视为可用
+
+### 测试
+- cncoder-models 205 个测试通过；cncoder-core 1811 个测试通过
+
+## [1.0.114] - 2026-08-21
+
+### 修复
+- **子代理首次调用模型报 HTTP 406 "model_not_found"（subagent.rs）**：当用户通过前端切换到非默认 provider 的模型时，父代理的 `model_name()` 返回该模型名，但 `SubagentManager` 使用的是**默认 provider**。若所选模型不在默认 provider 的 `available_models` 列表中（如用户选择了 deepseek 模型但默认 provider 是 OpenAI），API 会返回 HTTP 406 `model_not_found`，导致 task 工具、代码审查、简化分析等所有子代理功能一启动即失败。本次在 `select_model()` 中新增**模型可用性检查**：所选模型不在 provider 可用列表时，自动回退到 provider 的默认模型（`default_model`），确保子代理始终能正常调用
+
+### 测试
+- cncoder-core 全部 1811 个测试通过；新增 `test_select_model_unavailable_fallback` 回归测试，验证不可用模型时的回退行为
+
 ## [1.0.113] - 2026-08-21
 
 ### 修复

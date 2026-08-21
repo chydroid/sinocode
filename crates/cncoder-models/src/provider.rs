@@ -1321,8 +1321,14 @@ pub trait ModelProvider: Send + Sync {
     }
 
     /// 检查模型是否可用
+    ///
+    /// R14-FIX-002: 除了检查 available_models 列表外，还将 provider 的 default_model
+    /// 视为始终可用——因为 default_model 是该 provider 原生支持的默认模型。
+    /// 这样即使 provider 的 available_models 列表未包含用户自定义的 default_model，
+    /// 路由逻辑仍能正确找到并使用该模型。
     fn is_model_available(&self, model: &str) -> bool {
         self.config().available_models.contains(&model.to_string())
+            || self.config().default_model == model
     }
 }
 

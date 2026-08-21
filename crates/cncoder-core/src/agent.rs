@@ -1325,7 +1325,7 @@ pub struct AgentLoopConfig {
 
 /// `no_content_timeout_secs` 的默认值（供 serde 属性使用）
 fn default_no_content_timeout_secs() -> u64 {
-    90
+    180
 }
 
 /// `max_consecutive_no_content_iterations` 的默认值（供 serde 属性使用）
@@ -6350,6 +6350,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 if last_no_content_tool_signature.as_deref() != Some(sig.as_str()) {
                                     // 工具调用发生变化 → 正常进展，重置计数
                                     consecutive_no_content_iterations = 0;
+                                    // 同步重置会话级无正文超时计时器：工具调用变化说明模型
+                                    // 在积极推进任务（而非陷入循环），不应被时间超时误杀。
+                                    last_content_instant = std::time::Instant::now();
                                 } else {
                                     // 重复相同工具调用 → 病态循环信号，递增
                                     consecutive_no_content_iterations += 1;
