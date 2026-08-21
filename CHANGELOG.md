@@ -4,6 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.121] - 2026-08-21
+
+### 修复
+- **隐藏内部模型标识符**：从前端模型列表中过滤 `__cncoder_auto__` 内部标识符
+  - 在 `list_available_models` 中添加过滤，主聊天面板模型选择器不再显示该选项
+  - 在 `list_configured_providers` 中添加过滤，设置页面的简单/复杂任务模型下拉列表不再显示该选项
+  - 后端逻辑保留 `__cncoder_auto__` 用于内部路由决策，但不对用户可见
+
 ## [1.0.120] - 2026-08-21
 
 ### 修复

@@ -30,7 +30,7 @@ use cncoder_core::slash_commands::{build_prompt as build_slash_prompt, SlashComm
 use cncoder_core::subagent::SubagentManager;
 use cncoder_core::task_tree::{TaskNode, TaskPriority, TaskStatus, TaskTree};
 use cncoder_models::provider::{create_provider, ModelProvider, ProviderConfig};
-use cncoder_models::router::{ModelRouter, RouterConfig};
+use cncoder_models::router::{ModelRouter, RouterConfig, AUTO_MODEL_SELECT};
 use cncoder_models::types::{
     ChatMessage as ModelChatMessage, ChatRequest, EffortLevel,
 };
@@ -4395,6 +4395,10 @@ async fn list_available_models(
     for provider_name in router.list_providers() {
         if let Some(models) = router.list_models(provider_name) {
             for model in models {
+                // 过滤掉内部使用的自动选择模型标识符，不在前端显示
+                if model == AUTO_MODEL_SELECT {
+                    continue;
+                }
                 if !all_models.contains(model) {
                     all_models.push(model.clone());
                 }
@@ -4434,6 +4438,11 @@ async fn list_configured_providers(
     let router = state.router.read().await;
     let active_providers: Vec<&str> = router.list_providers();
 
+    // 过滤掉内部使用的自动选择模型标识符
+    let filter_auto_model = |models: &[String]| -> Vec<String> {
+        models.iter().filter(|m| *m != AUTO_MODEL_SELECT).cloned().collect()
+    };
+
     let mut result: Vec<ConfiguredProviderInfo> = Vec::new();
 
     // 从配置的 providers 列表中收集
@@ -4441,7 +4450,7 @@ async fn list_configured_providers(
         let is_active = active_providers.iter().any(|p| *p == entry.name);
         let available_models = router
             .list_models(&entry.name)
-            .map(|m| m.to_vec())
+            .map(|m| filter_auto_model(m))
             .unwrap_or_default();
         result.push(ConfiguredProviderInfo {
             name: entry.name.clone(),
@@ -4461,7 +4470,7 @@ async fn list_configured_providers(
         let is_active = active_providers.iter().any(|p| *p == default_provider);
         let available_models = router
             .list_models(&default_provider)
-            .map(|m| m.to_vec())
+            .map(|m| filter_auto_model(m))
             .unwrap_or_default();
         result.push(ConfiguredProviderInfo {
             name: default_provider.clone(),
