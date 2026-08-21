@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.123] - 2026-08-21
+
+### 修复
+- **修复 simple_model/complex_model 保存后失效问题**：
+  - 在后端 `AppConfig` 结构体中添加 `simple_model` 和 `complex_model` 字段
+  - 在 `get_config()` 中正确返回这两个字段，确保前端能读取已保存的模型选择
+  - 现在保存后重新打开设置，模型选择不会再显示为"未设置"
+
+- **修复 Agent 超时问题**：
+  - 修复用户配置文件中 mimo provider 的 model 字段被错误设置为 `__cncoder_auto__` 的问题
+  - `__cncoder_auto__` 是状态标记而非真实模型名，错误使用会导致模型调用失败或陷入循环
+
+### 优化
+- **重构模型配置界面**：
+  - 移除主界面的 API Key 输入表单，改为通过模态对话框管理提供商
+  - 添加独立的"保存全局设置"按钮，用于保存上下文窗口、超时等参数
+  - 添加独立的"保存模型选择"按钮，用于保存简单/复杂任务模型
+
 ## [1.0.122] - 2026-08-21
 
 ### 修复

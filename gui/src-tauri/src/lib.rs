@@ -186,6 +186,10 @@ struct AppConfig {
     auto_commit_after_task: bool,
     #[serde(default)]
     auto_fix_after_edit: bool,
+    #[serde(default)]
+    simple_model: String,
+    #[serde(default)]
+    complex_model: String,
 }
 
 /// 聊天请求（前端格式）
@@ -4378,6 +4382,8 @@ async fn get_config(
         auto_test_after_edit: config.agent.auto_test_after_edit,
         auto_commit_after_task: config.agent.auto_commit_after_task,
         auto_fix_after_edit: config.agent.auto_fix_after_edit,
+        simple_model: config.general.simple_model.clone(),
+        complex_model: config.general.complex_model.clone(),
     })
 }
 

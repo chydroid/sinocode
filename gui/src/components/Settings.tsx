@@ -432,6 +432,27 @@ export default function Settings({ onClose }: SettingsProps) {
   const [newCustomApiKey, setNewCustomApiKey] = useState("");
   const [addingCustom, setAddingCustom] = useState(false);
 
+  // 提供商管理对话框状态
+  const [showProviderDialog, setShowProviderDialog] = useState(false);
+  const [editingProvider, setEditingProvider] = useState<{
+    name: string;
+    provider_type: string;
+    model: string;
+    available_models: string[];
+    is_active: boolean;
+    base_url?: string;
+  } | null>(null);
+  const [providerDialogForm, setProviderDialogForm] = useState({
+    provider_type: "mimo",
+    name: "",
+    base_url: "",
+    model: "",
+    api_key: "",
+    available_models: [] as string[],
+  });
+  const [providerDialogTesting, setProviderDialogTesting] = useState(false);
+  const [providerDialogTestResult, setProviderDialogTestResult] = useState<{ type: "success" | "error"; message: string } | null>(null);
+
   // MCP server management state
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([]);
   const [builtinMcpServers, setBuiltinMcpServers] = useState<McpServerInfo[]>([]);
@@ -750,28 +771,39 @@ export default function Settings({ onClose }: SettingsProps) {
     }
   }, [config, modelDraft]);
 
-  // 仅测试连接（不保存）
-  const testConnectionOnly = useCallback(async () => {
-    setTestingConnection(true);
-    toast("info", "正在测试连接...", 2000);
+  // 保存全局 Agent 设置（上下文窗口、超时等，无需测试连接）
+  const saveGlobalSettings = useCallback(async () => {
+    if (!config) return;
     try {
-      // 自定义提供商使用 "openai" 类型
-      const isCustom = customProviders.some(p => p.name === modelDraft.default_provider);
-      const providerType = isCustom ? "openai" : modelDraft.default_provider;
-      const testResult = await invoke<string>("test_connection", {
-        providerType,
-        apiKey: modelDraft.api_key,
-        baseUrl: modelDraft.base_url,
-        model: modelDraft.default_model,
-        secretKey: null,
-      });
-      toast("success", `连接测试成功：${testResult}`, 4000);
+      const configEntries: Array<[string, string]> = [
+        ["context_window", String(modelDraft.context_window)],
+        ["inference_timeout_secs", String(modelDraft.inference_timeout_secs)],
+        ["agent_timeout_secs", String(modelDraft.agent_timeout_secs)],
+        ["compaction_threshold", String(modelDraft.compaction_threshold)],
+      ];
+      const results = await Promise.allSettled(
+        configEntries.map(([key, value]) => invoke("set_config", { key, value }))
+      );
+      const failures = results.filter(r => r.status === "rejected");
+      if (failures.length > 0) {
+        throw new Error(`${failures.length}/${configEntries.length} 项配置保存失败`);
+      }
+
+      if (!mountedRef.current) return;
+      setConfig(prev => prev ? {
+        ...prev,
+        context_window: modelDraft.context_window,
+        inference_timeout_secs: modelDraft.inference_timeout_secs,
+        agent_timeout_secs: modelDraft.agent_timeout_secs,
+        compaction_threshold: modelDraft.compaction_threshold,
+      } : prev);
+      setModelDirty(false);
+      toast("success", "全局设置已保存", 2000);
+      window.dispatchEvent(new CustomEvent("config-changed"));
     } catch (err) {
-      toast("error", `连接测试失败：${String(err)}`, 6000);
-    } finally {
-      if (mountedRef.current) setTestingConnection(false);
+      toast("error", `保存失败：${String(err)}`, 4000);
     }
-  }, [modelDraft, customProviders]);
+  }, [config, modelDraft]);
 
   // 更新 model draft 字段
   const updateModelDraft = useCallback(<K extends keyof typeof modelDraft>(
@@ -1092,6 +1124,174 @@ export default function Settings({ onClose }: SettingsProps) {
     }
   }, [loadConfiguredProviders]);
 
+  // 打开添加提供商对话框
+  const openAddProviderDialog = useCallback(() => {
+    setEditingProvider(null);
+    setProviderDialogForm({
+      provider_type: "mimo",
+      name: "",
+      base_url: "",
+      model: "",
+      api_key: "",
+      available_models: [],
+    });
+    setProviderDialogTestResult(null);
+    setShowProviderDialog(true);
+  }, []);
+
+  // 打开编辑提供商对话框
+  const openEditProviderDialog = useCallback((provider: {
+    name: string;
+    provider_type: string;
+    model: string;
+    available_models: string[];
+    is_active: boolean;
+    base_url?: string;
+  }) => {
+    setEditingProvider(provider);
+    setProviderDialogForm({
+      provider_type: provider.provider_type,
+      name: provider.name,
+      base_url: provider.base_url || "",
+      model: provider.model,
+      api_key: config?.api_keys?.[provider.name] || "",
+      available_models: provider.available_models,
+    });
+    setProviderDialogTestResult(null);
+    setShowProviderDialog(true);
+  }, [config]);
+
+  // 关闭提供商对话框
+  const closeProviderDialog = useCallback(() => {
+    setShowProviderDialog(false);
+    setEditingProvider(null);
+    setProviderDialogTestResult(null);
+  }, []);
+
+  // 测试对话框中的连接
+  const testProviderDialogConnection = useCallback(async () => {
+    setProviderDialogTesting(true);
+    setProviderDialogTestResult(null);
+    try {
+      const result = await invoke<string>("test_connection", {
+        providerType: providerDialogForm.provider_type,
+        apiKey: providerDialogForm.api_key,
+        baseUrl: providerDialogForm.base_url,
+        model: providerDialogForm.model,
+        secretKey: null,
+      });
+      setProviderDialogTestResult({ type: "success", message: result });
+    } catch (err) {
+      setProviderDialogTestResult({ type: "error", message: String(err) });
+    } finally {
+      setProviderDialogTesting(false);
+    }
+  }, [providerDialogForm]);
+
+  // 保存对话框中的提供商配置
+  const saveProviderDialog = useCallback(async () => {
+    const { provider_type, name, base_url, model, api_key } = providerDialogForm;
+    if (!name.trim()) {
+      toast("error", "提供商名称不能为空");
+      return;
+    }
+    if (!model.trim()) {
+      toast("error", "请选择默认模型");
+      return;
+    }
+
+    // 先测试连接
+    setProviderDialogTesting(true);
+    setProviderDialogTestResult(null);
+    try {
+      const testResult = await invoke<string>("test_connection", {
+        providerType: provider_type,
+        apiKey: api_key,
+        baseUrl: base_url,
+        model,
+        secretKey: null,
+      });
+      setProviderDialogTestResult({ type: "success", message: testResult });
+
+      // 测试成功后保存
+      if (editingProvider) {
+        // 编辑模式：更新现有提供商
+        const configEntries: Array<[string, string]> = [
+          [`api_key.${name}`, api_key],
+          ["base_url", base_url],
+          ["default_model", model],
+          ["default_provider", name],
+        ];
+        const results = await Promise.allSettled(
+          configEntries.map(([key, value]) => invoke("set_config", { key, value }))
+        );
+        const failures = results.filter(r => r.status === "rejected");
+        if (failures.length > 0) {
+          throw new Error(`${failures.length} 项配置保存失败`);
+        }
+        toast("success", `提供商「${name}」已更新`);
+      } else {
+        // 添加模式：如果是自定义提供商，使用 add_custom_provider
+        const builtinNames = new Set(PROVIDERS.map(p => p.value));
+        if (!builtinNames.has(provider_type)) {
+          // 内置提供商：直接保存配置
+          const configEntries: Array<[string, string]> = [
+            ["default_provider", name],
+            [`api_key.${name}`, api_key],
+            ["base_url", base_url],
+            ["default_model", model],
+          ];
+          const results = await Promise.allSettled(
+            configEntries.map(([key, value]) => invoke("set_config", { key, value }))
+          );
+          const failures = results.filter(r => r.status === "rejected");
+          if (failures.length > 0) {
+            throw new Error(`${failures.length} 项配置保存失败`);
+          }
+          toast("success", `提供商「${name}」已添加`);
+        } else {
+          // 内置提供商：直接保存配置
+          const configEntries: Array<[string, string]> = [
+            ["default_provider", name],
+            [`api_key.${name}`, api_key],
+            ["base_url", base_url],
+            ["default_model", model],
+          ];
+          const results = await Promise.allSettled(
+            configEntries.map(([key, value]) => invoke("set_config", { key, value }))
+          );
+          const failures = results.filter(r => r.status === "rejected");
+          if (failures.length > 0) {
+            throw new Error(`${failures.length} 项配置保存失败`);
+          }
+          toast("success", `提供商「${name}」已添加`);
+        }
+      }
+
+      // 刷新列表
+      await loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent("config-changed"));
+      closeProviderDialog();
+    } catch (err) {
+      toast("error", `保存失败：${String(err)}`, 4000);
+    } finally {
+      setProviderDialogTesting(false);
+    }
+  }, [providerDialogForm, editingProvider, loadConfiguredProviders, closeProviderDialog]);
+
+  // 设置提供商为默认
+  const setProviderAsDefault = useCallback(async (name: string) => {
+    try {
+      await invoke("set_config", { key: "default_provider", value: name });
+      await invoke("reorder_providers", { orderedNames: [name, ...configuredProviders.filter(p => p.name !== name).map(p => p.name)] });
+      await loadConfiguredProviders();
+      window.dispatchEvent(new CustomEvent("config-changed"));
+      toast("success", `已将「${name}」设为默认提供商`);
+    } catch (err) {
+      toast("error", `设置失败：${String(err)}`, 4000);
+    }
+  }, [configuredProviders, loadConfiguredProviders]);
+
   // 组件挂载或模型tab激活时加载已配置提供商
   useEffect(() => {
     if (activeTab === "model") {
@@ -1352,7 +1552,17 @@ export default function Settings({ onClose }: SettingsProps) {
                       （排在前面的优先使用，第一个为默认模型，后续为回退模型）
                     </span>
                   </div>
-                  {reordering && <span className="text-xs text-accent">排序中...</span>}
+                  <div className="flex items-center gap-2">
+                    {reordering && <span className="text-xs text-accent">排序中...</span>}
+                    <button
+                      type="button"
+                      onClick={openAddProviderDialog}
+                      className="flex items-center gap-1 px-2 py-1 text-xs rounded bg-accent/20 text-accent hover:bg-accent/30 transition-colors"
+                    >
+                      <FiPlus className="w-3 h-3" />
+                      添加提供商
+                    </button>
+                  </div>
                 </div>
                 <div className="divide-y divide-border">
                   {configuredProviders.map((p, idx) => (
@@ -1415,6 +1625,35 @@ export default function Settings({ onClose }: SettingsProps) {
                           {p.available_models.length} 个模型
                         </span>
                       )}
+                      {/* 操作按钮 */}
+                      <div className="flex items-center gap-1">
+                        {idx !== 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setProviderAsDefault(p.name)}
+                            className="p-1 rounded text-text-tertiary hover:text-accent hover:bg-accent/10 transition-colors"
+                            title="设为默认"
+                          >
+                            <FiStar className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openEditProviderDialog(p)}
+                          className="p-1 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
+                          title="编辑"
+                        >
+                          <FiRefreshCw className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveCustomProvider(p.name)}
+                          className="p-1 rounded text-text-tertiary hover:text-error hover:bg-error/10 transition-colors"
+                          title="删除"
+                        >
+                          <FiTrash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -1425,6 +1664,22 @@ export default function Settings({ onClose }: SettingsProps) {
                     </p>
                   </div>
                 )}
+              </div>
+            )}
+
+            {/* 无已配置提供商时显示添加按钮 */}
+            {configuredProviders.length === 0 && (
+              <div className="border border-dashed border-border rounded-lg p-6 text-center">
+                <FiServer className="w-8 h-8 text-text-tertiary mx-auto mb-2" />
+                <p className="text-sm text-text-secondary mb-3">暂无已配置的大模型提供商</p>
+                <button
+                  type="button"
+                  onClick={openAddProviderDialog}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm bg-accent/20 text-accent rounded-lg hover:bg-accent/30 transition-colors"
+                >
+                  <FiPlus className="w-4 h-4" />
+                  添加第一个大模型提供商
+                </button>
               </div>
             )}
 
@@ -1837,187 +2092,78 @@ export default function Settings({ onClose }: SettingsProps) {
               </div>
             )}
 
-            {/* 已有已配置提供商时显示手动配置表单 */}
-            {configuredProviders.length > 0 && (
-              <>
-            <SettingField
-              label="默认提供商"
-              description="选择 AI 模型提供商（国内/本地/自定义）"
-            >
-              <select
-                value={modelDraft.default_provider}
-                onChange={(e) => switchProvider(e.target.value)}
-                className="input w-full"
+            {/* 全局 Agent 运行设置 */}
+            <div className="pt-4 border-t border-border">
+              <div className="text-sm font-medium text-text mb-3">Agent 运行设置</div>
+              <SettingField
+                label="上下文窗口"
+                description="模型上下文窗口大小（token 数）"
               >
-                {PROVIDER_GROUPS.filter(g => g.label !== "国际" || showInternationalModels).map((group) => (
-                  <optgroup key={group.label} label={group.label}>
-                    {group.providers.map((p) => (
-                      <option key={p.value} value={p.value}>
-                        {p.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-                {/* 用户添加的自定义 OpenAI 提供商 */}
-                {customProviders.length > 0 && (
-                  <optgroup key="自定义提供商" label="已添加的自定义提供商">
-                    {customProviders.map((p) => (
-                      <option key={p.name} value={p.name}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-              </select>
-            </SettingField>
-
-            {/* 当前选中提供商的 API Key */}
-            <SettingField
-              label={`${findProvider(modelDraft.default_provider)?.label || modelDraft.default_provider} API 密钥`}
-              description={
-                findProvider(modelDraft.default_provider)?.needsApiKey === false
-                  ? "本地模型通常无需 API Key，留空即可"
-                  : `用于访问 ${findProvider(modelDraft.default_provider)?.label || modelDraft.default_provider} 服务的 API Key`
-              }
-            >
-              <div className="relative">
                 <input
-                  type={showApiKey[modelDraft.default_provider] ? "text" : "password"}
-                  value={modelDraft.api_key}
-                  onChange={(e) => updateModelDraft("api_key", e.target.value)}
-                  className="input w-full pr-8"
-                  placeholder={
-                    findProvider(modelDraft.default_provider)?.needsApiKey === false
-                      ? "本地模型无需 API Key"
-                      : `输入 ${modelDraft.default_provider} API Key...`
-                  }
+                  type="number"
+                  value={modelDraft.context_window}
+                  onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("context_window", n); }}
+                  min={1024}
+                  step={1024}
+                  className="input w-full"
                 />
+              </SettingField>
+
+              <SettingField
+                label="推理超时"
+                description="单次模型推理超时时间（秒），默认 120"
+              >
+                <input
+                  type="number"
+                  value={modelDraft.inference_timeout_secs}
+                  onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("inference_timeout_secs", n); }}
+                  min={10}
+                  step={10}
+                  className="input w-full"
+                />
+              </SettingField>
+
+              <SettingField
+                label="Agent 总超时"
+                description="整个 Agent 运行（多轮推理+工具调用）的总超时时间（秒），默认 1800（30 分钟）"
+              >
+                <input
+                  type="number"
+                  value={modelDraft.agent_timeout_secs}
+                  onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("agent_timeout_secs", n); }}
+                  min={60}
+                  step={60}
+                  className="input w-full"
+                />
+              </SettingField>
+
+              <SettingField
+                label="压缩阈值"
+                description="上下文压缩触发的 token 阈值"
+              >
+                <input
+                  type="number"
+                  value={modelDraft.compaction_threshold}
+                  onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("compaction_threshold", n); }}
+                  min={10000}
+                  step={10000}
+                  className="input w-full"
+                />
+              </SettingField>
+              {/* 保存全局设置按钮 */}
+              <div className="flex items-center gap-2 mt-3">
                 <button
-                  type="button"
-                  onClick={() => setShowApiKey(prev => ({ ...prev, [modelDraft.default_provider]: !prev[modelDraft.default_provider] }))}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text transition-colors"
-                  title={showApiKey[modelDraft.default_provider] ? "隐藏" : "显示"}
-                  aria-label={showApiKey[modelDraft.default_provider] ? "隐藏密钥" : "显示密钥"}
+                  onClick={saveGlobalSettings}
+                  disabled={!modelDirty}
+                  className="px-3 py-1.5 text-xs bg-green-600/90 text-white rounded-lg hover:bg-green-600 transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+                  title={modelDirty ? "保存全局设置" : "无未保存的更改"}
                 >
-                  <FiEye className="w-3.5 h-3.5" />
+                  <FiSave className="w-3 h-3" />
+                  保存全局设置
+                  {modelDirty && <span className="w-1.5 h-1.5 bg-yellow-400 rounded-full" />}
                 </button>
               </div>
-            </SettingField>
-
-            <SettingField
-              label="API 端点 (Base URL)"
-              description={
-                customProviders.some(p => p.name === modelDraft.default_provider)
-                  ? "自定义提供商的 API 端点 URL（在添加时已设置）"
-                  : "已自动填入提供商默认端点，可手动修改"
-              }
-            >
-              <input
-                type="text"
-                value={modelDraft.base_url}
-                onChange={(e) => updateModelDraft("base_url", e.target.value)}
-                placeholder="https://your-endpoint.com/v1"
-                className="input w-full"
-              />
-            </SettingField>
-
-            <SettingField
-              label="默认模型"
-              description="选择或输入模型名称（切换提供商时自动拉取可用模型列表）"
-            >
-              <div className="relative">
-                <input
-                  type="text"
-                  value={modelDraft.default_model}
-                  onChange={(e) => updateModelDraft("default_model", e.target.value)}
-                  placeholder="选择或输入模型名称"
-                  className="input w-full pr-8"
-                  list="provider-models-list"
-                />
-                {fetchingModels && (
-                  <FiLoader className="absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 animate-spin text-text-tertiary" />
-                )}
-                <datalist id="provider-models-list">
-                  {providerModels.map((m) => (
-                    <option key={m} value={m} />
-                  ))}
-                </datalist>
-              </div>
-              {providerModels.length > 0 && (
-                <div className="mt-1.5 flex flex-wrap gap-1">
-                  {providerModels.slice(0, 8).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => updateModelDraft("default_model", m)}
-                      className={`px-2 py-0.5 text-xs rounded transition-colors ${
-                        modelDraft.default_model === m
-                          ? "bg-accent/30 text-accent"
-                          : "bg-surface-hover text-text-secondary hover:bg-surface-active"
-                      }`}
-                    >
-                      {m}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </SettingField>
-
-            <SettingField
-              label="上下文窗口"
-              description="模型上下文窗口大小（token 数）"
-            >
-              <input
-                type="number"
-                value={modelDraft.context_window}
-                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("context_window", n); }}
-                min={1024}
-                step={1024}
-                className="input w-full"
-              />
-            </SettingField>
-
-            <SettingField
-              label="推理超时"
-              description="单次模型推理超时时间（秒），默认 120"
-            >
-              <input
-                type="number"
-                value={modelDraft.inference_timeout_secs}
-                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("inference_timeout_secs", n); }}
-                min={10}
-                step={10}
-                className="input w-full"
-              />
-            </SettingField>
-
-            <SettingField
-              label="Agent 总超时"
-              description="整个 Agent 运行（多轮推理+工具调用）的总超时时间（秒），默认 1800（30 分钟）"
-            >
-              <input
-                type="number"
-                value={modelDraft.agent_timeout_secs}
-                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("agent_timeout_secs", n); }}
-                min={60}
-                step={60}
-                className="input w-full"
-              />
-            </SettingField>
-
-            <SettingField
-              label="压缩阈值"
-              description="上下文压缩触发的 token 阈值"
-            >
-              <input
-                type="number"
-                value={modelDraft.compaction_threshold}
-                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateModelDraft("compaction_threshold", n); }}
-                min={10000}
-                step={10000}
-                className="input w-full"
-              />
-            </SettingField>
+            </div>
 
             {/* AI 自动选择模型配置 */}
             <div className="pt-4 border-t border-border mt-4">
@@ -2042,7 +2188,7 @@ export default function Settings({ onClose }: SettingsProps) {
                   </select>
                   {allAvailableModels.length === 0 && (
                     <p className="mt-1 text-xs text-text-tertiary">
-                      暂无可用模型，请先在下方配置模型提供商
+                      暂无可用模型，请先在上方添加模型提供商
                     </p>
                   )}
                 </SettingField>
@@ -2062,7 +2208,7 @@ export default function Settings({ onClose }: SettingsProps) {
                   </select>
                   {allAvailableModels.length === 0 && (
                     <p className="mt-1 text-xs text-text-tertiary">
-                      暂无可用模型，请先在下方配置模型提供商
+                      暂无可用模型，请先在上方添加模型提供商
                     </p>
                   )}
                 </SettingField>
@@ -2081,31 +2227,6 @@ export default function Settings({ onClose }: SettingsProps) {
                 </button>
               </div>
             </div>
-
-            {/* 保存与测试按钮 */}
-            <div className="flex items-center gap-2 pt-4 border-t border-border">
-              <button
-                onClick={testConnectionOnly}
-                disabled={testingConnection}
-                className="px-4 py-2 text-sm bg-accent/20 text-accent rounded-lg hover:bg-accent/30 transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                title="仅测试连接，不保存配置"
-              >
-                {testingConnection ? <FiLoader className="w-4 h-4 animate-spin" /> : <FiWifi className="w-4 h-4" />}
-                测试连接
-              </button>
-              <button
-                onClick={saveModelConfig}
-                disabled={testingConnection || !modelDirty}
-                className="px-4 py-2 text-sm bg-green-600/90 text-white rounded-lg hover:bg-green-600 transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                title={modelDirty ? "测试连接并保存模型配置（提供商、API Key等）" : "无未保存的更改"}
-              >
-                {testingConnection ? <FiLoader className="w-4 h-4 animate-spin" /> : <FiSave className="w-4 h-4" />}
-                保存模型配置
-                {modelDirty && <span className="w-2 h-2 bg-yellow-400 rounded-full" />}
-              </button>
-            </div>
-              </>
-            )}
 
             {/* API 密钥管理 */}
             <div className="pt-4 border-t border-border">
@@ -3109,6 +3230,175 @@ export default function Settings({ onClose }: SettingsProps) {
           </div>
         </div>
       </div>
+
+      {/* 提供商管理对话框 */}
+      {showProviderDialog && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={closeProviderDialog}>
+          <div className="bg-surface border border-border rounded-lg w-full max-w-md mx-4 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between px-4 py-3 border-b border-border">
+              <h3 className="text-sm font-medium text-text">
+                {editingProvider ? "编辑提供商" : "添加提供商"}
+              </h3>
+              <button
+                type="button"
+                onClick={closeProviderDialog}
+                className="p-1 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
+              >
+                <FiX className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-4">
+              {/* 提供商类型 */}
+              <div>
+                <label className="block text-xs text-text-secondary mb-1">提供商类型</label>
+                <select
+                  value={providerDialogForm.provider_type}
+                  onChange={(e) => setProviderDialogForm(prev => ({ ...prev, provider_type: e.target.value }))}
+                  className="input w-full"
+                  disabled={editingProvider !== null}
+                >
+                  {PROVIDER_GROUPS.filter(g => g.label !== "国际" || showInternationalModels).map(group => (
+                    <optgroup key={group.label} label={group.label}>
+                      {group.providers.map(p => (
+                        <option key={p.value} value={p.value}>{p.label}</option>
+                      ))}
+                    </optgroup>
+                  ))}
+                  <optgroup label="自定义">
+                    <option value="custom">自定义 OpenAI 兼容</option>
+                  </optgroup>
+                </select>
+              </div>
+
+              {/* 提供商名称 */}
+              <div>
+                <label className="block text-xs text-text-secondary mb-1">提供商名称 *</label>
+                <input
+                  type="text"
+                  value={providerDialogForm.name}
+                  onChange={(e) => setProviderDialogForm(prev => ({ ...prev, name: e.target.value }))}
+                  placeholder="例如: mimo"
+                  className="input w-full"
+                  disabled={editingProvider !== null}
+                />
+              </div>
+
+              {/* API 端点 */}
+              <div>
+                <label className="block text-xs text-text-secondary mb-1">API 端点 (Base URL)</label>
+                <input
+                  type="text"
+                  value={providerDialogForm.base_url}
+                  onChange={(e) => setProviderDialogForm(prev => ({ ...prev, base_url: e.target.value }))}
+                  placeholder="https://api.example.com/v1"
+                  className="input w-full"
+                />
+              </div>
+
+              {/* API Key */}
+              <div>
+                <label className="block text-xs text-text-secondary mb-1">API Key</label>
+                <div className="relative">
+                  <input
+                    type={showApiKey[providerDialogForm.name] ? "text" : "password"}
+                    value={providerDialogForm.api_key}
+                    onChange={(e) => setProviderDialogForm(prev => ({ ...prev, api_key: e.target.value }))}
+                    placeholder="输入 API Key..."
+                    className="input w-full pr-8"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowApiKey(prev => ({ ...prev, [providerDialogForm.name]: !prev[providerDialogForm.name] }))}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text transition-colors"
+                  >
+                    <FiEye className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                {editingProvider && (
+                  <p className="mt-1 text-xs text-text-tertiary">留空则保留原有 API Key</p>
+                )}
+              </div>
+
+              {/* 默认模型 */}
+              <div>
+                <label className="block text-xs text-text-secondary mb-1">默认模型</label>
+                <input
+                  type="text"
+                  value={providerDialogForm.model}
+                  onChange={(e) => setProviderDialogForm(prev => ({ ...prev, model: e.target.value }))}
+                  placeholder="选择或输入模型名称"
+                  className="input w-full"
+                  list="provider-dialog-models"
+                />
+                <datalist id="provider-dialog-models">
+                  {providerDialogForm.available_models.map(m => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+                {providerDialogForm.available_models.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {providerDialogForm.available_models.slice(0, 8).map(m => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setProviderDialogForm(prev => ({ ...prev, model: m }))}
+                        className={`px-2 py-0.5 text-xs rounded transition-colors ${
+                          providerDialogForm.model === m
+                            ? "bg-accent/30 text-accent"
+                            : "bg-surface-hover text-text-secondary hover:bg-surface-active"
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 连接测试结果 */}
+              {providerDialogTestResult && (
+                <div className={`flex items-start gap-2 p-2.5 rounded-lg text-xs ${
+                  providerDialogTestResult.type === "success"
+                    ? "bg-success/15 text-success border border-success/30"
+                    : "bg-error/15 text-error border border-error/30"
+                }`}>
+                  {providerDialogTestResult.type === "success"
+                    ? <FiCheck className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                    : <FiAlertCircle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />}
+                  <span className="break-all">{providerDialogTestResult.message}</span>
+                </div>
+              )}
+            </div>
+            <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-border bg-surface-hover">
+              <button
+                type="button"
+                onClick={closeProviderDialog}
+                className="px-3 py-1.5 text-xs rounded bg-surface text-text-secondary hover:bg-surface-active transition-colors"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={testProviderDialogConnection}
+                disabled={providerDialogTesting || !providerDialogForm.model.trim()}
+                className="px-3 py-1.5 text-xs rounded bg-accent/20 text-accent hover:bg-accent/30 transition-colors flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {providerDialogTesting ? <FiLoader className="w-3 h-3 animate-spin" /> : <FiWifi className="w-3 h-3" />}
+                测试连接
+              </button>
+              <button
+                type="button"
+                onClick={saveProviderDialog}
+                disabled={providerDialogTesting}
+                className="px-3 py-1.5 text-xs rounded bg-green-600/90 text-white hover:bg-green-600 transition-colors flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {providerDialogTesting ? <FiLoader className="w-3 h-3 animate-spin" /> : <FiSave className="w-3 h-3" />}
+                {editingProvider ? "保存修改" : "添加"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 删除确认对话框 */}
       <ConfirmDialog
