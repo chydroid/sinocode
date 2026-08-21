@@ -28,11 +28,17 @@ export interface ToolCall {
   status: "pending" | "running" | "completed" | "error";
 }
 
+// "让AI自行选择" 模型哨兵值
+export const AUTO_MODEL_SELECT = "__cncoder_auto__";
+export const AUTO_MODEL_SELECT_LABEL = "让AI自行选择";
+
 // 应用配置
 export interface AppConfig {
   model: string;
   default_model: string;
   default_provider: string;
+  simple_model?: string;
+  complex_model?: string;
   api_keys: Record<string, string>;
   theme: string;
   language: string;

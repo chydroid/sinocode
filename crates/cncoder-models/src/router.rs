@@ -15,7 +15,12 @@ use crate::error::ModelResult;
 use crate::provider::ModelProvider;
 use crate::types::{ChatRequest, ChatResponse, ChatStreamChunk};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// "让AI自行选择" 模型哨兵值
+///
+/// 当用户在聊天框选择此值时，模型路由将根据任务复杂度自动选择模型。
+pub const AUTO_MODEL_SELECT: &str = "__cncoder_auto__";
 
 // =============================================================================
 // 任务复杂度级别
@@ -123,6 +128,19 @@ impl RouterConfig {
 // 模型路由器
 // =============================================================================
 
+/// 模型路由信息（用于追踪 fallback 决策）
+#[derive(Debug, Clone, Default)]
+pub struct RouteInfo {
+    /// 是否发生了模型回退
+    pub fallback_occurred: bool,
+    /// 原始请求的模型
+    pub original_model: String,
+    /// 实际使用的模型
+    pub actual_model: String,
+    /// 回退原因描述
+    pub fallback_reason: String,
+}
+
 /// 模型路由器
 ///
 /// 管理多个模型提供商，根据任务复杂度自动选择最优模型。
@@ -152,6 +170,9 @@ pub struct ModelRouter {
 
     /// 模型回退链（主模型失败时按顺序尝试）
     fallback_models: Vec<String>,
+
+    /// 最近一次路由决策信息（用于通知用户模型切换）
+    last_route_info: Mutex<Option<RouteInfo>>,
 }
 
 impl ModelRouter {
@@ -163,7 +184,23 @@ impl ModelRouter {
             config: RouterConfig::default(),
             provider_configs: HashMap::new(),
             fallback_models: Vec::new(),
+            last_route_info: Mutex::new(None),
         }
+    }
+
+    /// 获取最近一次路由决策信息
+    pub fn get_last_route_info(&self) -> Option<RouteInfo> {
+        self.last_route_info.lock().unwrap().clone()
+    }
+
+    /// 清除最近一次路由决策信息
+    pub fn clear_last_route_info(&self) {
+        *self.last_route_info.lock().unwrap() = None;
+    }
+
+    /// 设置最近一次路由决策信息
+    fn set_last_route_info(&self, info: RouteInfo) {
+        *self.last_route_info.lock().unwrap() = Some(info);
     }
 
     /// 添加模型提供商
@@ -236,7 +273,43 @@ impl ModelRouter {
         &self.fallback_models
     }
 
+    /// 查找支持指定模型的提供商
+    ///
+    /// 优先返回非冷却期的提供商。
+    fn find_provider_for_model(
+        &self,
+        model: &str,
+    ) -> Result<(String, String), crate::error::ModelError> {
+        // 第一轮：跳过冷却期的 provider
+        for (name, provider) in &self.providers {
+            if provider.is_model_available(model)
+                && !crate::provider_health::should_skip_provider(name)
+            {
+                return Ok((name.clone(), model.to_string()));
+            }
+        }
+        // 第二轮：所有支持该模型的 provider 都在冷却期，降级返回第一个支持的
+        for (name, provider) in &self.providers {
+            if provider.is_model_available(model) {
+                tracing::warn!(
+                    "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
+                    model, name
+                );
+                return Ok((name.clone(), model.to_string()));
+            }
+        }
+        Err(crate::error::ModelError::ApiError(format!(
+            "模型 '{}' 不在任何已注册提供商的可用模型列表中", model
+        )))
+    }
+
     /// 自动路由：根据任务复杂度选择最优模型
+    ///
+    /// 支持三种模式：
+    /// 1. 用户指定具体模型 → 直接使用（带健康检查）
+    /// 2. 用户选择 "让AI自行选择" → 根据任务复杂度选择 simple_model/complex_model
+    ///    并实现双向回退（simple 不可用 → complex，反之亦然）
+    /// 3. 无用户指定 → 使用 RouterConfig 默认配置
     ///
     /// # 参数
     /// - `user_input`: 用户输入，用于判断任务复杂度
@@ -244,49 +317,226 @@ impl ModelRouter {
     /// # 返回
     /// - `(provider_name, model_name)`: 选中的提供商名称和模型名称
     pub fn route(&self, user_input: &str) -> ModelResult<(String, String)> {
-        // R2.3e: 首次启动未配置时，default_provider 为空，返回友好错误引导用户配置
         if self.providers.is_empty() {
             return Err(crate::error::ModelError::ApiError(
                 "尚未注册任何模型提供商，请先在设置中配置 API Key".to_string()
             ));
         }
 
-        // 如果用户手动指定了模型，搜索支持该模型的提供商
+        // ── 模式 1：用户选择了 "让AI自行选择" ──
         if let Some(ref user_model) = self.config.user_override {
-            // R9-IMPROVE-014 (MODELS-014): route() 此前不检查 provider_health，
-            // 可能返回处于冷却期的 provider，与 chat_with_model/route_and_chat_stream
-            // 的实际执行 provider 不一致。现在优先返回非冷却期的 provider。
-            // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models，
-            // 使 default_model 也被视为可用，修复 HTTP 406 "model_not_found" 问题。
-            // 第一轮：跳过冷却期的 provider
-            for (name, provider) in &self.providers {
-                if provider.is_model_available(user_model.as_str())
-                    && !crate::provider_health::should_skip_provider(name)
-                {
-                    return Ok((name.clone(), user_model.clone()));
-                }
+            if user_model == AUTO_MODEL_SELECT {
+                return self.route_auto_select(user_input);
             }
-            // 第二轮：所有支持该模型的 provider 都在冷却期，降级返回第一个支持的
-            // （better to try a cooling-down provider than fail outright）
-            for (name, provider) in &self.providers {
-                if provider.is_model_available(user_model.as_str()) {
-                    tracing::warn!(
-                        "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
-                        user_model, name
-                    );
-                    return Ok((name.clone(), user_model.clone()));
-                }
-            }
-            // 用户指定的模型不在任何提供商的可用列表中，返回错误
-            return Err(crate::error::ModelError::ApiError(format!(
-                "模型 '{}' 不在任何已注册提供商的可用模型列表中", user_model
-            )));
-        }
 
-        // 判断任务复杂度
+            // ── 模式 2：用户指定了具体模型 ──
+            match self.find_provider_for_model(user_model) {
+                Ok(result) => Ok(result),
+                Err(_) => {
+                    // 用户指定的模型不在任何提供商的可用列表中
+                    // 回退到自动路由
+                    tracing::warn!(
+                        "用户指定的模型 '{}' 不可用，回退到自动路由",
+                        user_model
+                    );
+                    self.route_auto_select(user_input)
+                }
+            }
+        } else {
+            // ── 模式 3：无用户指定 → 使用 RouterConfig 默认配置 ──
+            self.route_default(user_input)
+        }
+    }
+
+    /// AI 自动选择模式：根据任务复杂度从配置的 simple/complex 模型中选择
+    ///
+    /// 回退策略：
+    /// - 简单任务优先使用 simple_model，不可用时回退到 complex_model
+    /// - 复杂/中等/探索任务优先使用 complex_model，不可用时回退到 simple_model
+    /// - 两个都不可用时回退到默认提供商的 default_model
+    fn route_auto_select(&self, user_input: &str) -> ModelResult<(String, String)> {
         let complexity = TaskComplexity::from_user_input(user_input);
 
-        // 根据复杂度选择模型
+        // 清除上一次路由信息
+        *self.last_route_info.lock().unwrap() = None;
+
+        // 确定主模型和备选模型
+        let (primary_model, fallback_model, complexity_label) = match complexity {
+            TaskComplexity::Simple => {
+                let primary = if !self.config.simple_model.is_empty() {
+                    &self.config.simple_model
+                } else {
+                    &self.config.medium_model
+                };
+                let fallback = if !self.config.complex_model.is_empty() {
+                    &self.config.complex_model
+                } else {
+                    &self.config.medium_model
+                };
+                (primary, fallback, "简单")
+            }
+            TaskComplexity::Medium => {
+                let primary = if !self.config.complex_model.is_empty() {
+                    &self.config.complex_model
+                } else if !self.config.medium_model.is_empty() {
+                    &self.config.medium_model
+                } else {
+                    &self.config.simple_model
+                };
+                let fallback = if !self.config.simple_model.is_empty() {
+                    &self.config.simple_model
+                } else {
+                    &self.config.medium_model
+                };
+                (primary, fallback, "中等")
+            }
+            TaskComplexity::Complex | TaskComplexity::Exploration => {
+                let primary = if !self.config.complex_model.is_empty() {
+                    &self.config.complex_model
+                } else if !self.config.medium_model.is_empty() {
+                    &self.config.medium_model
+                } else {
+                    &self.config.simple_model
+                };
+                let fallback = if !self.config.simple_model.is_empty() {
+                    &self.config.simple_model
+                } else {
+                    &self.config.medium_model
+                };
+                (primary, fallback, "复杂")
+            }
+        };
+
+        tracing::info!(
+            "AI 自动选择: 复杂度={:?}({}), 主模型={}, 备选模型={}",
+            complexity,
+            complexity_label,
+            primary_model,
+            fallback_model
+        );
+
+        // 尝试主模型
+        match self.find_provider_for_model(primary_model) {
+            Ok((provider, model)) => {
+                tracing::info!(
+                    "AI 自动选择成功: 使用 {} 模型 (复杂度={})",
+                    model,
+                    complexity_label
+                );
+                // 主模型直接成功，无回退
+                self.set_last_route_info(RouteInfo {
+                    fallback_occurred: false,
+                    original_model: primary_model.to_string(),
+                    actual_model: model.clone(),
+                    fallback_reason: String::new(),
+                });
+                Ok((provider, model))
+            }
+            Err(_) => {
+                // 主模型不可用，尝试回退模型
+                if primary_model != fallback_model && !fallback_model.is_empty() {
+                    tracing::warn!(
+                        "主模型 '{}' 不可用，回退到 '{}'",
+                        primary_model,
+                        fallback_model
+                    );
+                    match self.find_provider_for_model(fallback_model) {
+                        Ok((provider, model)) => {
+                            tracing::info!(
+                                "AI 自动选择回退成功: 使用 {} 模型 (复杂度={}, 回退自 {})",
+                                model,
+                                complexity_label,
+                                primary_model
+                            );
+                            // 记录回退信息
+                            self.set_last_route_info(RouteInfo {
+                                fallback_occurred: true,
+                                original_model: primary_model.to_string(),
+                                actual_model: model.clone(),
+                                fallback_reason: format!(
+                                    "主模型 '{}' 不可用，自动回退到 '{}'",
+                                    primary_model, model
+                                ),
+                            });
+                            Ok((provider, model))
+                        }
+                        Err(_) => {
+                            // 两个模型都不可用，回退到默认提供商
+                            let result = self.fallback_to_default_provider(
+                                complexity,
+                                primary_model,
+                                fallback_model,
+                            );
+                            if let Ok((ref provider, ref model)) = result {
+                                self.set_last_route_info(RouteInfo {
+                                    fallback_occurred: true,
+                                    original_model: primary_model.to_string(),
+                                    actual_model: model.clone(),
+                                    fallback_reason: format!(
+                                        "主模型和备选模型均不可用，回退到默认提供商 {} 的模型 {}",
+                                        provider, model
+                                    ),
+                                });
+                            }
+                            result
+                        }
+                    }
+                } else {
+                    let result = self.fallback_to_default_provider(
+                        complexity,
+                        primary_model,
+                        fallback_model,
+                    );
+                    if let Ok((ref provider, ref model)) = result {
+                        self.set_last_route_info(RouteInfo {
+                            fallback_occurred: true,
+                            original_model: primary_model.to_string(),
+                            actual_model: model.clone(),
+                            fallback_reason: format!(
+                                "主模型不可用，回退到默认提供商 {} 的模型 {}",
+                                provider, model
+                            ),
+                        });
+                    }
+                    result
+                }
+            }
+        }
+    }
+
+    /// 回退到默认提供商的 default_model
+    fn fallback_to_default_provider(
+        &self,
+        complexity: TaskComplexity,
+        primary_model: &str,
+        _fallback_model: &str,
+    ) -> ModelResult<(String, String)> {
+        let provider_name = self
+            .default_provider
+            .as_ref()
+            .ok_or_else(|| crate::error::ModelError::ApiError("没有注册任何模型提供商".to_string()))?;
+
+        let fallback_model = self
+            .providers
+            .get(provider_name)
+            .map(|p| p.config().default_model.clone())
+            .unwrap_or_else(|| primary_model.to_string());
+
+        tracing::warn!(
+            "AI 自动选择最终回退: 复杂度={:?}, 使用默认提供商 {} 的模型 {} (原请求: {})",
+            complexity,
+            provider_name,
+            fallback_model,
+            primary_model
+        );
+
+        Ok((provider_name.clone(), fallback_model))
+    }
+
+    /// 默认路由模式（无用户指定模型时）
+    fn route_default(&self, user_input: &str) -> ModelResult<(String, String)> {
+        let complexity = TaskComplexity::from_user_input(user_input);
+
         let target_model = match complexity {
             TaskComplexity::Simple => &self.config.simple_model,
             TaskComplexity::Medium => &self.config.medium_model,
@@ -294,57 +544,28 @@ impl ModelRouter {
             TaskComplexity::Exploration => &self.config.exploration_model,
         };
 
-        // 搜索支持该模型的提供商
-        // R9-IMPROVE-014 (MODELS-014): 优先返回非冷却期的 provider
-        // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models
-        // 第一轮：跳过冷却期的 provider
-        for (name, provider) in &self.providers {
-            if provider.is_model_available(target_model.as_str())
-                && !crate::provider_health::should_skip_provider(name)
-            {
+        if target_model.is_empty() {
+            return self.fallback_to_default_provider(complexity, "(未指定)", "(未指定)");
+        }
+
+        match self.find_provider_for_model(target_model) {
+            Ok((provider, model)) => {
                 tracing::info!(
                     "模型路由: 任务复杂度={:?}, 提供商={}, 模型={}",
                     complexity,
-                    name,
+                    provider,
+                    model
+                );
+                Ok((provider, model))
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "默认路由模型 '{}' 不可用，回退到默认提供商",
                     target_model
                 );
-                return Ok((name.clone(), target_model.clone()));
+                self.fallback_to_default_provider(complexity, target_model, target_model)
             }
         }
-        // 第二轮：所有支持该模型的 provider 都在冷却期，降级返回第一个支持的
-        for (name, provider) in &self.providers {
-            if provider.is_model_available(target_model.as_str()) {
-                tracing::warn!(
-                    "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
-                    target_model, name
-                );
-                return Ok((name.clone(), target_model.clone()));
-            }
-        }
-
-        // 回退到默认提供商
-        let provider_name = self
-            .default_provider
-            .as_ref()
-            .ok_or_else(|| crate::error::ModelError::ApiError("没有注册任何模型提供商".to_string()))?;
-
-        // R1.3e: 回退时使用默认提供商的 default_model，而非 target_model
-        // 避免将不支持的模型名（如 gpt-5-mini）发给 DeepSeek 等其他提供商
-        let fallback_model = self
-            .providers
-            .get(provider_name)
-            .map(|p| p.config().default_model.clone())
-            .unwrap_or_else(|| target_model.clone());
-
-        tracing::info!(
-            "模型路由(回退): 任务复杂度={:?}, 提供商={}, 模型={}（原请求: {}）",
-            complexity,
-            provider_name,
-            fallback_model,
-            target_model
-        );
-
-        Ok((provider_name.clone(), fallback_model))
     }
 
     /// 获取指定提供商的引用

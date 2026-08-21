@@ -26,6 +26,7 @@ import { toast } from "./Toast";
 import { useAgent } from "../hooks/useAgent";
 import { useI18n } from "../i18n";
 import type { SessionDetail, AppConfig } from "../types";
+import { AUTO_MODEL_SELECT, AUTO_MODEL_SELECT_LABEL } from "../types";
 
 // 面板最小宽度
 const MIN_PANEL_WIDTH = 200;
@@ -243,6 +244,12 @@ export default function Layout() {
   const [currentModel, setCurrentModel] = useState("");
   const handleModelChange = useCallback((model: string) => {
     setCurrentModel(model);
+    // 如果是"让AI自行选择"，跳过健康检查
+    if (model === AUTO_MODEL_SELECT) {
+      setIsConnected(true);
+      setConnectionError(null);
+      return;
+    }
     // R20-BUG-002: 切换模型后立即检查该模型的可用性，同步右下角连接状态
     (async () => {
       try {
@@ -259,7 +266,9 @@ export default function Layout() {
       }
     })();
   }, []);
-  const displayModelName = currentModel || agentModelName || config?.default_model || config?.model || "";
+  const displayModelName = currentModel === AUTO_MODEL_SELECT
+    ? AUTO_MODEL_SELECT_LABEL
+    : (currentModel || agentModelName || config?.default_model || config?.model || "");
 
   // 监听诊断更新事件（从 Editor 组件发出）
   useEffect(() => {

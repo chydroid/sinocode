@@ -34,6 +34,7 @@ import {
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
 import type { SessionDetail, SessionMetadata, SymbolInfo, RefCandidate } from "../types";
+import { AUTO_MODEL_SELECT, AUTO_MODEL_SELECT_LABEL } from "../types";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { accessibleClick } from "../utils/a11y";
@@ -1977,7 +1978,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       setAvailableModels(models);
       // 仅当默认模型存在于可用列表中时才选中，否则清空
       let initialModel = "";
-      if (cfg.default_model && models.includes(cfg.default_model)) {
+      if (cfg.default_model === AUTO_MODEL_SELECT) {
+        // 用户选择了"让AI自行选择"，保留该值
+        initialModel = AUTO_MODEL_SELECT;
+      } else if (cfg.default_model && models.includes(cfg.default_model)) {
         initialModel = cfg.default_model;
       } else if (models.length > 0) {
         // 默认选择第一个可用模型
@@ -3688,12 +3692,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   onClick={() => availableModels.length > 0 && setModelDropdownOpen((v) => !v)}
                   disabled={availableModels.length === 0}
                   className="flex items-center gap-1 px-2 py-1 rounded text-xs text-text-secondary hover:text-text hover:bg-surface-hover transition-colors max-w-[180px] truncate disabled:opacity-60 disabled:cursor-not-allowed"
-                  title={availableModels.length === 0 ? "无配置好的大模型提供商" : selectedModel}
+                  title={availableModels.length === 0 ? "无配置好的大模型提供商" : (selectedModel === AUTO_MODEL_SELECT ? AUTO_MODEL_SELECT_LABEL : selectedModel)}
                   aria-label="选择模型"
                 >
                   <FiCpu className="w-3.5 h-3.5 flex-shrink-0" />
                   <span className="truncate">
-                    {availableModels.length === 0 ? "无可用模型" : selectedModel}
+                    {availableModels.length === 0 ? "无可用模型" : (selectedModel === AUTO_MODEL_SELECT ? AUTO_MODEL_SELECT_LABEL : selectedModel)}
                   </span>
                   {availableModels.length > 0 && <FiChevronDown className="w-3 h-3 flex-shrink-0" />}
                 </button>
@@ -3711,6 +3715,32 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                     />
                     {/* 向上弹出的模型列表 */}
                     <div className="absolute bottom-full left-0 mb-1 z-50 min-w-[200px] max-h-[240px] overflow-y-auto rounded-lg border border-border bg-surface shadow-lg">
+                      {/* "让AI自行选择" 选项（固定在顶部） */}
+                      <button
+                        key={AUTO_MODEL_SELECT}
+                        type="button"
+                        onClick={() => {
+                          setSelectedModel(AUTO_MODEL_SELECT);
+                          setModelDropdownOpen(false);
+                          onModelChange?.(AUTO_MODEL_SELECT);
+                          invoke("set_config", { key: "default_model", value: AUTO_MODEL_SELECT }).catch((e) => {
+                            console.error("持久化默认模型失败:", e);
+                            toast("error", `设置默认模型失败：${String(e)}`, 4000);
+                          });
+                        }}
+                        className={`flex items-center gap-2 w-full px-3 py-1.5 text-left text-xs hover:bg-surface-hover transition-colors border-b border-border ${
+                          selectedModel === AUTO_MODEL_SELECT
+                            ? "text-accent font-medium"
+                            : "text-text-secondary"
+                        }`}
+                      >
+                        {selectedModel === AUTO_MODEL_SELECT && <FiCheck className="w-3 h-3 flex-shrink-0" />}
+                        <span className="flex items-center gap-1">
+                          <FiCpu className="w-3 h-3 opacity-70" />
+                          {AUTO_MODEL_SELECT_LABEL}
+                        </span>
+                      </button>
+                      {/* 实际模型列表 */}
                       {availableModels.map((model) => (
                         <button
                           key={model}

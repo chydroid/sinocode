@@ -1095,7 +1095,7 @@ impl AppState {
                     if !models.is_empty() {
                         let primary = models[0].clone();
                         // 优先选择带有 "flash" / "mini" / "turbo" / "haiku" 的轻量模型作为 simple_model
-                        let simple = models.iter()
+                        let auto_simple = models.iter()
                             .find(|m| {
                                 let ml = m.to_lowercase();
                                 ml.contains("flash") || ml.contains("mini")
@@ -1106,12 +1106,21 @@ impl AppState {
                             .cloned()
                             .unwrap_or_else(|| primary.clone());
                         // 复杂任务用第一个（通常是旗舰模型）
-                        let complex = primary.clone();
-                        let exploration = simple.clone();
+                        let auto_complex = primary.clone();
+                        // 复杂任务用第一个（通常是旗舰模型）
+                        let exploration = auto_simple.clone();
+
+                        // 使用用户配置的 simple_model / complex_model（如果已配置）
+                        // 否则使用自动检测的值
+                        let user_simple = config.general.simple_model.clone();
+                        let user_complex = config.general.complex_model.clone();
+                        let final_simple = if !user_simple.is_empty() { user_simple } else { auto_simple };
+                        let final_complex = if !user_complex.is_empty() { user_complex } else { auto_complex.clone() };
+
                         let route_cfg = RouterConfig {
-                            simple_model: simple,
-                            medium_model: primary.clone(),
-                            complex_model: complex,
+                            simple_model: final_simple,
+                            medium_model: final_complex.clone(),
+                            complex_model: final_complex,
                             exploration_model: exploration,
                             user_override: None,
                         };
@@ -5613,6 +5622,12 @@ async fn set_config(
                 config.api_keys.insert(provider_name.to_lowercase(), value);
             }
         }
+        "simple_model" => {
+            config.general.simple_model = value;
+        }
+        "complex_model" => {
+            config.general.complex_model = value;
+        }
         _ => {
             return Err(format!("未知的配置项: {}", key));
         }
@@ -5630,6 +5645,7 @@ async fn set_config(
     let needs_router_rebuild = matches!(
         key.as_str(),
         "default_model" | "default_provider" | "base_url" | "context_window" | "inference_timeout_secs"
+        | "simple_model" | "complex_model"
     ) || key.starts_with("api_key.");
     if needs_router_rebuild {
         state.rebuild_router().await;

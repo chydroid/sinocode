@@ -7337,6 +7337,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             let model = router.route(&user_input_owned)
                 .map(|(_, m)| m)
                 .unwrap_or_else(|_| self.model_name().to_string());
+
+            // 检查是否发生了模型回退，如果有则通知用户
+            if let Some(route_info) = router.get_last_route_info() {
+                if route_info.fallback_occurred {
+                    let _ = self.event_tx
+                        .send(AgentStreamEvent::Warning(format!(
+                            "🔄 模型已自动切换：{}",
+                            route_info.fallback_reason
+                        )))
+                        .await;
+                }
+            }
+
             self.last_inference_model = Some(model.clone());
             let mut request = ChatRequest::new(model, self.messages.clone());
 

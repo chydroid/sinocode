@@ -134,7 +134,20 @@ pub struct GeneralConfig {
     /// 模型回退链（主模型失败时按顺序尝试）
     #[serde(default)]
     pub fallback_models: Vec<String>,
+
+    /// 简单任务模型（用于 AI 自动选择模式）
+    #[serde(default)]
+    pub simple_model: String,
+
+    /// 复杂任务模型（用于 AI 自动选择模式）
+    #[serde(default)]
+    pub complex_model: String,
 }
+
+/// "让AI自行选择" 模型哨兵值
+///
+/// 当用户在聊天框选择此值时，模型路由将根据任务复杂度自动选择模型。
+pub const AUTO_MODEL_SELECT: &str = "__cncoder_auto__";
 
 /// 提供商配置条目
 ///
@@ -183,6 +196,8 @@ impl Default for GeneralConfig {
             theme: default_theme(),
             language: default_language(),
             fallback_models: Vec::new(),
+            simple_model: String::new(),
+            complex_model: String::new(),
         }
     }
 }

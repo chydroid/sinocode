@@ -67,7 +67,9 @@ type SettingKey =
   | "auto_commit_after_task"
   | "auto_fix_after_edit"
   | "permission_mode"
-  | "show_international_models";
+  | "show_international_models"
+  | "simple_model"
+  | "complex_model";
 
 type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "hooks";
 
@@ -376,6 +378,8 @@ export default function Settings({ onClose }: SettingsProps) {
     inference_timeout_secs: 120,
     agent_timeout_secs: 1800,
     compaction_threshold: 150000,
+    simple_model: "",
+    complex_model: "",
   });
   const [testingConnection, setTestingConnection] = useState(false);
   const [modelDirty, setModelDirty] = useState(false);
@@ -466,6 +470,8 @@ export default function Settings({ onClose }: SettingsProps) {
             inference_timeout_secs: result.inference_timeout_secs ?? 120,
             agent_timeout_secs: result.agent_timeout_secs ?? 1800,
             compaction_threshold: result.compaction_threshold ?? 150000,
+            simple_model: result.simple_model ?? "",
+            complex_model: result.complex_model ?? "",
           });
           setProviderModels(providerInfo?.models ?? []);
           setModelDirty(false);
@@ -645,6 +651,8 @@ export default function Settings({ onClose }: SettingsProps) {
         ["inference_timeout_secs", String(modelDraft.inference_timeout_secs)],
         ["agent_timeout_secs", String(modelDraft.agent_timeout_secs)],
         ["compaction_threshold", String(modelDraft.compaction_threshold)],
+        ["simple_model", modelDraft.simple_model],
+        ["complex_model", modelDraft.complex_model],
       ];
       const results = await Promise.allSettled(
         configEntries.map(([key, value]) => invoke("set_config", { key, value }))
@@ -666,6 +674,8 @@ export default function Settings({ onClose }: SettingsProps) {
         inference_timeout_secs: modelDraft.inference_timeout_secs,
         agent_timeout_secs: modelDraft.agent_timeout_secs,
         compaction_threshold: modelDraft.compaction_threshold,
+        simple_model: modelDraft.simple_model,
+        complex_model: modelDraft.complex_model,
       } : prev);
       setModelDirty(false);
       // 通知其他组件（如 ChatPanel）重新加载模型列表
@@ -1955,6 +1965,46 @@ export default function Settings({ onClose }: SettingsProps) {
                 className="input w-full"
               />
             </SettingField>
+
+            {/* AI 自动选择模型配置 */}
+            <div className="pt-4 border-t border-border mt-4">
+              <div className="text-sm font-medium text-text mb-2">AI 自动选择模型</div>
+              <div className="text-xs text-text-secondary mb-3">
+                当聊天框选择"让AI自行选择"时，AI 根据任务复杂度自动使用以下模型。简单任务用简单模型，复杂任务用复杂模型，一个不可用时自动回退到另一个。
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <SettingField
+                  label="简单任务模型"
+                  description="用于简单任务（代码补全、语法检查等）"
+                >
+                  <select
+                    value={modelDraft.simple_model}
+                    onChange={(e) => updateModelDraft("simple_model", e.target.value)}
+                    className="input w-full"
+                  >
+                    <option value="">未设置（使用默认）</option>
+                    {providerModels.map((m) => (
+                      <option key={m} value={m}>{m}</option>
+                    ))}
+                  </select>
+                </SettingField>
+                <SettingField
+                  label="复杂任务模型"
+                  description="用于复杂任务（重构、架构设计等）"
+                >
+                  <select
+                    value={modelDraft.complex_model}
+                    onChange={(e) => updateModelDraft("complex_model", e.target.value)}
+                    className="input w-full"
+                  >
+                    <option value="">未设置（使用默认）</option>
+                    {providerModels.map((m) => (
+                      <option key={m} value={m}>{m}</option>
+                    ))}
+                  </select>
+                </SettingField>
+              </div>
+            </div>
 
             {/* 保存与测试按钮 */}
             <div className="flex items-center gap-2 pt-4 border-t border-border">

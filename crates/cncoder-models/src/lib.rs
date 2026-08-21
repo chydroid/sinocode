@@ -41,7 +41,7 @@ pub use provider::{
     ModelProvider, OllamaCapabilities, OllamaModelInfo, OllamaProvider, OpenAiProvider,
     OpenRouterProvider, ProviderConfig, ProviderType, QwenProvider, WenxinProvider, ZhipuProvider,
 };
-pub use router::ModelRouter;
+pub use router::{ModelRouter, RouteInfo, AUTO_MODEL_SELECT};
 pub use types::*;
 
 // 重新导出 Embedding 相关类型
