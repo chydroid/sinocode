@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -403,6 +403,24 @@ export default function Settings({ onClose }: SettingsProps) {
     is_active: boolean;
     base_url?: string;
   }>>([]);
+
+  const allAvailableModels = useMemo(() => {
+    const models = new Set<string>();
+    configuredProviders.forEach(p => {
+      if (p.available_models && p.available_models.length > 0) {
+        p.available_models.forEach(m => models.add(m));
+      } else if (p.model) {
+        models.add(p.model);
+      }
+    });
+    customProviders.forEach(p => {
+      if (p.models && p.models.length > 0) {
+        p.models.forEach(m => models.add(m));
+      }
+    });
+    return Array.from(models).sort();
+  }, [configuredProviders, customProviders]);
+
   const [reordering, setReordering] = useState(false);
   // 新建自定义提供商表单
   const [showCustomForm, setShowCustomForm] = useState(false);
@@ -1983,10 +2001,15 @@ export default function Settings({ onClose }: SettingsProps) {
                     className="input w-full"
                   >
                     <option value="">未设置（使用默认）</option>
-                    {providerModels.map((m) => (
+                    {allAvailableModels.map((m) => (
                       <option key={m} value={m}>{m}</option>
                     ))}
                   </select>
+                  {allAvailableModels.length === 0 && (
+                    <p className="mt-1 text-xs text-text-tertiary">
+                      暂无可用模型，请先在下方配置模型提供商
+                    </p>
+                  )}
                 </SettingField>
                 <SettingField
                   label="复杂任务模型"
@@ -1998,10 +2021,15 @@ export default function Settings({ onClose }: SettingsProps) {
                     className="input w-full"
                   >
                     <option value="">未设置（使用默认）</option>
-                    {providerModels.map((m) => (
+                    {allAvailableModels.map((m) => (
                       <option key={m} value={m}>{m}</option>
                     ))}
                   </select>
+                  {allAvailableModels.length === 0 && (
+                    <p className="mt-1 text-xs text-text-tertiary">
+                      暂无可用模型，请先在下方配置模型提供商
+                    </p>
+                  )}
                 </SettingField>
               </div>
             </div>
