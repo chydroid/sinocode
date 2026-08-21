@@ -178,6 +178,10 @@ const PROVIDER_GROUPS: ProviderGroup[] = [
         value: "stepfun", label: "阶跃 (StepFun)", baseUrl: "https://api.stepfun.com/v1", needsApiKey: true,
         models: ["step-2-16k", "step-1-8k", "step-1v-8k", "step-2-mini"],
       },
+      {
+        value: "mimo", label: "小米 Mimo", baseUrl: "https://api.xiaomimimo.com/v1", needsApiKey: true,
+        models: ["mimo-v2.5", "mimo-v2.5-pro"],
+      },
     ],
   },
   {
@@ -1127,13 +1131,14 @@ export default function Settings({ onClose }: SettingsProps) {
   // 打开添加提供商对话框
   const openAddProviderDialog = useCallback(() => {
     setEditingProvider(null);
+    const defaultProvider = findProvider("mimo");
     setProviderDialogForm({
       provider_type: "mimo",
       name: "",
-      base_url: "",
+      base_url: defaultProvider?.baseUrl ?? "",
       model: "",
       api_key: "",
-      available_models: [],
+      available_models: defaultProvider?.models ?? [],
     });
     setProviderDialogTestResult(null);
     setShowProviderDialog(true);
@@ -3253,7 +3258,16 @@ export default function Settings({ onClose }: SettingsProps) {
                 <label className="block text-xs text-text-secondary mb-1">提供商类型</label>
                 <select
                   value={providerDialogForm.provider_type}
-                  onChange={(e) => setProviderDialogForm(prev => ({ ...prev, provider_type: e.target.value }))}
+                  onChange={(e) => {
+                    const providerType = e.target.value;
+                    const providerInfo = findProvider(providerType);
+                    setProviderDialogForm(prev => ({
+                      ...prev,
+                      provider_type: providerType,
+                      available_models: providerInfo?.models ?? [],
+                      base_url: providerInfo?.baseUrl ?? prev.base_url,
+                    }));
+                  }}
                   className="input w-full"
                   disabled={editingProvider !== null}
                 >

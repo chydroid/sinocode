@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.124] - 2026-08-22
+
+### 修复
+- **修复 Ecloud 提供商模型显示错误**：Ecloud 作为自定义 OpenAI 提供商，之前错误显示了 deepseek 和 mimo 的模型，现在只显示 `minimax-m2.5`
+- **修复 deepseek 提供商 model 字段错误**：之前 model 被错误设置为 `minimax-v2.5`，现已修正为 `deepseek-v4-pro`
+
+### 新增
+- **添加已配置提供商的修改功能**：在已配置提供商列表中新增编辑按钮，支持修改 API Key、Base URL、默认模型等配置
+- **添加小米 Mimo 提供商支持**：在提供商选择下拉框中增加小米 Mimo 选项，模型列表包含 `mimo-v2.5` 和 `mimo-v2.5-pro`
+- **提供商类型切换自动填充**：在添加/编辑提供商时，切换提供商类型会自动填充对应的模型列表和 Base URL
+
 ## [1.0.123] - 2026-08-21
 
 ### 修复

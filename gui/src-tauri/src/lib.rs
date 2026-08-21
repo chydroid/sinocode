@@ -946,6 +946,7 @@ impl AppState {
             | "minimax"
             | "baichuan"
             | "stepfun"
+            | "mimo"
             | "vllm" => name.to_lowercase(),
             "lmstudio" | "custom_openai" | "custom" => "openai".to_string(),
             "custom_anthropic" => "anthropic".to_string(),
@@ -964,7 +965,7 @@ impl AppState {
             "openai" | "anthropic" | "deepseek" | "qwen" | "zhipu" | "wenxin"
                 | "ollama" | "openrouter" | "groq" | "mistral" | "together"
                 | "fireworks" | "cohere" | "moonshot" | "minimax" | "baichuan"
-                | "stepfun" | "vllm"
+                | "stepfun" | "mimo" | "vllm"
         )
     }
 
@@ -986,7 +987,7 @@ impl AppState {
         let api_key = api_key.unwrap_or_default();
         let secret_key = secret_key.unwrap_or_default();
         let mut config = match provider_type.to_lowercase().as_str() {
-            "openai" => ProviderConfig::openai(api_key),
+            "openai" | "mimo" => ProviderConfig::openai(api_key),
             "anthropic" => ProviderConfig::anthropic(api_key),
             "deepseek" => ProviderConfig::deepseek(api_key),
             "qwen" => ProviderConfig::qwen(api_key),
