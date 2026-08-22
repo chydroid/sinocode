@@ -3907,7 +3907,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
             // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
             let tools_snapshot = self.tool_definitions().await;
-            if !tools_snapshot.is_empty() {
+            if !tools_snapshot.is_empty() && self.provider.supports_tools() {
                 request = request.with_tools(tools_snapshot);
                 // 达到 max_iterations 时禁止工具调用（对标 MiMo-Code toolChoice: "none"）
                 if self.state.max_iterations_nudge_injected {
@@ -3969,7 +3969,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 self.infer_stream(request),
             ).await;
 
-            let (content, tool_calls) = match infer_result {
+            let (content, mut tool_calls) = match infer_result {
                 Ok(Ok(result)) => {
                     // 推理成功，重置连续超时计数
                     self.state.consecutive_timeouts = 0;
@@ -4079,6 +4079,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 ChatMessage::assistant(&content)
             } else {
                 tool_call_count += tool_calls.len() as u64;
+                // 清洗工具调用参数：流式传输中断可能产生截断的无效 JSON，
+                // 持久化到会话历史会导致后续所有请求被 API 拒绝（400）
+                for tc in &mut tool_calls {
+                    let repaired =
+                        cncoder_models::types::repair_json_arguments(&tc.function.arguments);
+                    if repaired != tc.function.arguments {
+                        warn!(
+                            "修复历史写入前的截断工具参数 [{}]",
+                            tc.function.name
+                        );
+                        tc.function.arguments = repaired;
+                    }
+                }
                 ChatMessage::assistant_with_tools(&content, tool_calls.clone())
             };
             self.messages.push(assistant_msg);
@@ -7290,7 +7303,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             if msg.role == "assistant" {
                 if let Some(ref tool_calls) = msg.tool_calls {
                     if !tool_calls.is_empty() {
-                        let valid: Vec<_> = tool_calls
+                        let mut valid: Vec<_> = tool_calls
                             .iter()
                             .filter(|tc| !tc.id.is_empty() && !tc.function.name.is_empty())
                             .cloned()
@@ -7303,6 +7316,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 removed
                             );
                             changed = true;
+                        }
+
+                        // 修复被截断的工具调用参数（流式传输中断产生）。
+                        // 无效 JSON 会被 API 拒绝（400 Invalid request parameters），
+                        // 且持久化在会话历史中导致每次重试都复现同样的错误。
+                        for tc in &mut valid {
+                            let repaired = cncoder_models::types::repair_json_arguments(
+                                &tc.function.arguments,
+                            );
+                            if repaired != tc.function.arguments {
+                                warn!(
+                                    "修复截断的工具调用参数 [{}]（历史消息）",
+                                    tc.function.name
+                                );
+                                tc.function.arguments = repaired;
+                                changed = true;
+                            }
                         }
 
                         if valid.is_empty() {
@@ -7564,7 +7594,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             };
 
             match response_result {
-                Ok((content, tool_calls, usage, rule_trigger, finish_reason)) => {
+                Ok((content, mut tool_calls, usage, rule_trigger, finish_reason)) => {
                     // TTSR: 如果规则触发，注入提醒并重试推理
                     if let Some(trigger) = rule_trigger {
                         info!(
@@ -7646,6 +7676,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     let assistant_msg = if tool_calls.is_empty() {
                         ChatMessage::assistant(&content)
                     } else {
+                        // 清洗工具调用参数：防止截断的无效 JSON 写入会话历史
+                        for tc in &mut tool_calls {
+                            let repaired =
+                                cncoder_models::types::repair_json_arguments(&tc.function.arguments);
+                            if repaired != tc.function.arguments {
+                                warn!(
+                                    "修复历史写入前的截断工具参数 [{}]",
+                                    tc.function.name
+                                );
+                                tc.function.arguments = repaired;
+                            }
+                        }
                         ChatMessage::assistant_with_tools(&content, tool_calls.clone())
                     };
                     self.messages.push(assistant_msg);
@@ -7876,7 +7918,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         };
 
         match response_result {
-            Ok((content, tool_calls, usage, rule_trigger, finish_reason)) => {
+            Ok((content, mut tool_calls, usage, rule_trigger, finish_reason)) => {
                 // TTSR: 如果规则触发，注入提醒并回到 BuildingPrompt 重试
                 if let Some(trigger) = rule_trigger {
                     info!(
@@ -7964,6 +8006,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 let assistant_msg = if tool_calls.is_empty() {
                     ChatMessage::assistant(&content)
                 } else {
+                    // 清洗工具调用参数：防止截断的无效 JSON 写入会话历史
+                    for tc in &mut tool_calls {
+                        let repaired =
+                            cncoder_models::types::repair_json_arguments(&tc.function.arguments);
+                        if repaired != tc.function.arguments {
+                            warn!(
+                                "修复历史写入前的截断工具参数 [{}]",
+                                tc.function.name
+                            );
+                            tc.function.arguments = repaired;
+                        }
+                    }
                     ChatMessage::assistant_with_tools(&content, tool_calls.clone())
                 };
                 self.messages.push(assistant_msg);

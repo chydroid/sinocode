@@ -1252,11 +1252,26 @@ pub trait ModelProvider: Send + Sync {
     /// 这样即使 provider 的 available_models 列表未包含用户自定义的 default_model，
     /// 路由逻辑仍能正确找到并使用该模型。
     fn is_model_available(&self, model: &str) -> bool {
+        let cfg = self.config();
+        let model_str = model.to_string();
+        
         // 如果 available_models 为空，说明用户没有配置模型列表，默认所有模型都可用
-        if self.config().available_models.is_empty() {
+        if cfg.available_models.is_empty() {
             return true;
         }
-        self.config().available_models.contains(&model.to_string())
+        
+        // 检查模型是否在 available_models 列表中
+        if cfg.available_models.contains(&model_str) {
+            return true;
+        }
+        
+        // R14-FIX-003: 同时检查 default_model，将其视为始终可用
+        // 因为 default_model 是该 provider 原生支持的默认模型
+        if !cfg.default_model.is_empty() && cfg.default_model == model_str {
+            return true;
+        }
+        
+        false
     }
 }
 
@@ -1319,13 +1334,15 @@ impl ModelProvider for OpenAiProvider {
             "stream": false,
         });
 
-        if let Some(ref tools) = request.tools {
-            if !tools.is_empty() {
+        // 只有当 tools 非空时才添加 tools 和 tool_choice
+        let has_tools = request.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+        if has_tools {
+            if let Some(ref tools) = request.tools {
                 body["tools"] = serde_json::json!(tools);
             }
-        }
-        if let Some(ref tc) = request.tool_choice {
-            body["tool_choice"] = tc.to_api_value();
+            if let Some(ref tc) = request.tool_choice {
+                body["tool_choice"] = tc.to_api_value();
+            }
         }
         if let Some(max_tokens) = request.max_tokens {
             body["max_tokens"] = serde_json::json!(max_tokens);
@@ -1373,13 +1390,15 @@ impl ModelProvider for OpenAiProvider {
             "stream": true,
         });
 
-        if let Some(ref tools) = request.tools {
-            if !tools.is_empty() {
+        // 只有当 tools 非空时才添加 tools 和 tool_choice
+        let has_tools = request.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+        if has_tools {
+            if let Some(ref tools) = request.tools {
                 body["tools"] = serde_json::json!(tools);
             }
-        }
-        if let Some(ref tc) = request.tool_choice {
-            body["tool_choice"] = tc.to_api_value();
+            if let Some(ref tc) = request.tool_choice {
+                body["tool_choice"] = tc.to_api_value();
+            }
         }
         if let Some(max_tokens) = request.max_tokens {
             body["max_tokens"] = serde_json::json!(max_tokens);
@@ -1388,10 +1407,10 @@ impl ModelProvider for OpenAiProvider {
             body["temperature"] = serde_json::json!(temperature);
         }
 
-        // 添加 stream_options 以获取 usage 信息（OpenAI 需要此参数才会在最后一个 chunk 返回 usage）
+        // 先尝试带 stream_options 的请求（获取 usage 信息）
         body["stream_options"] = serde_json::json!({"include_usage": true});
 
-        let response = tokio::time::timeout(
+        let response_result = tokio::time::timeout(
             std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
             request_with_retry(
                 &self.client,
@@ -1399,13 +1418,46 @@ impl ModelProvider for OpenAiProvider {
                 DEFAULT_MAX_RETRIES,
             ),
         )
-        .await
-        .map_err(|_| {
-            ModelError::TimeoutError(format!(
-                "流式推理超时（{}秒）",
-                STREAM_TIMEOUT_SECS
-            ))
-        })??;
+        .await;
+
+        // 如果因 stream_options 不被支持而返回 400，移除后重试
+        let response = match response_result {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => {
+                let err_msg = format!("{e}");
+                if err_msg.contains("400") || err_msg.contains("Bad Request") {
+                    tracing::warn!(
+                        "stream_options 不被支持({})，移除后重试",
+                        err_msg
+                    );
+                    body.as_object_mut().map(|m| m.remove("stream_options"));
+
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
+                        request_with_retry(
+                            &self.client,
+                            self.client.post(&url).json(&body),
+                            DEFAULT_MAX_RETRIES,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| {
+                        ModelError::TimeoutError(format!(
+                            "流式推理超时（{}秒）",
+                            STREAM_TIMEOUT_SECS
+                        ))
+                    })??
+                } else {
+                    return Err(e);
+                }
+            }
+            Err(_elapsed) => {
+                return Err(ModelError::TimeoutError(format!(
+                    "流式推理超时（{}秒）",
+                    STREAM_TIMEOUT_SECS
+                )));
+            }
+        };
 
         // 使用带行缓冲的 SSE 流解析器，解决 TCP 分包问题
         let byte_stream = response.bytes_stream().boxed();

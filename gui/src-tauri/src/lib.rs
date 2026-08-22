@@ -5531,18 +5531,66 @@ async fn set_config(
             // 绝不是真实模型名。当聊天框选择"让AI自行选择"时前端会以 default_model 持久化该标记
             // 用于重启后恢复选择状态，但绝不能把它写进提供商的 model / available_models，
             // 否则 rebuild_router 会把它当成真实模型，导致 API 请求 model 字段变成 __cncoder_auto__。
+            //
+            // 跨提供商污染修复：若所选模型属于其他提供商（如 minimax-m2.5 属于 Ecloud），
+            // 绝不能把它写入当前默认提供商（如 mimo）的 model/available_models——
+            // 否则路由会随机把该模型发给不支持它的 API（HashMap 遍历顺序不定），
+            // 触发 HTTP 400 "Unsupported model"。此时应切换默认提供商到模型归属方。
             let provider_name = config.general.default_provider.clone();
             if !provider_name.is_empty() && value != AUTO_MODEL_SELECT {
-                if let Some(entry) = config.general.providers.iter_mut().find(|p| p.name == provider_name) {
-                    entry.model = value.clone();
-                    // 仅当 available_models 非空时才追加默认模型。
-                    // 内置提供商（deepseek/qwen 等）的 available_models 初始为空，
-                    // 依赖 build_provider_config 的内置默认模型列表；若在此往空列表压入单个模型，
-                    // 会把它变成单元素列表，历史版本会误当作自定义模型覆盖掉完整内置列表，
-                    // 导致聊天框只显示一个模型（如只剩 deepseek-v4-pro）。
-                    // 自定义提供商创建时已显式写入模型列表（非空），此处追加仍能保证选中模型在列表中。
-                    if !entry.available_models.is_empty() && !entry.available_models.contains(&value) {
-                        entry.available_models.push(value);
+                // 当前默认提供商是否声明支持该模型（model 字段或 available_models）
+                let current_claims = config.general.providers.iter().any(|p| {
+                    p.name == provider_name
+                        && (p.model == value || p.available_models.contains(&value))
+                });
+                if current_claims {
+                    if let Some(entry) = config
+                        .general
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.name == provider_name)
+                    {
+                        entry.model = value.clone();
+                        // 仅当 available_models 非空时才追加默认模型。
+                        // 内置提供商（deepseek/qwen 等）的 available_models 初始为空，
+                        // 依赖 build_provider_config 的内置默认模型列表；若在此往空列表压入单个模型，
+                        // 会把它变成单元素列表，历史版本会误当作自定义模型覆盖掉完整内置列表，
+                        // 导致聊天框只显示一个模型（如只剩 deepseek-v4-pro）。
+                        // 自定义提供商创建时已显式写入模型列表（非空），此处追加仍能保证选中模型在列表中。
+                        if !entry.available_models.is_empty()
+                            && !entry.available_models.contains(&value)
+                        {
+                            entry.available_models.push(value);
+                        }
+                    }
+                } else {
+                    // 当前默认提供商不支持该模型：查找模型归属的其他提供商
+                    let owner = config
+                        .general
+                        .providers
+                        .iter()
+                        .find(|p| {
+                            p.name != provider_name
+                                && (p.model == value || p.available_models.contains(&value))
+                        })
+                        .map(|p| p.name.clone());
+                    if let Some(owner_name) = owner {
+                        // 模型属于其他提供商：切换默认提供商到归属方，
+                        // 保证请求路由到真正支持该模型的 API
+                        config.general.default_provider = owner_name.clone();
+                    } else if let Some(entry) = config
+                        .general
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.name == provider_name)
+                    {
+                        // 无人声明该模型：视为默认提供商的自定义模型（保持原有行为）
+                        entry.model = value.clone();
+                        if !entry.available_models.is_empty()
+                            && !entry.available_models.contains(&value)
+                        {
+                            entry.available_models.push(value);
+                        }
                     }
                 }
             }

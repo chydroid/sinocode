@@ -666,7 +666,11 @@ impl CnCoderConfig {
     /// 1. 过滤每个提供商 `available_models` 中的内部标记与空值；
     /// 2. `model` 若为内部标记或空值，回退到该提供商第一个可用模型；
     /// 3. 默认提供商的 `model` 仍为空时，回退到用户配置的 simple/complex 模型；
-    /// 4. 清空 `simple_model` / `complex_model` 中的内部标记。
+    /// 4. 清空 `simple_model` / `complex_model` 中的内部标记；
+    /// 5. 移除各提供商 `available_models` 中属于其他提供商默认模型的条目
+    ///    （历史版本 set_config("default_model") 曾把切换前的默认模型残留写入
+    ///    当前提供商的模型列表，导致路由把模型发给不支持它的 API，
+    ///    触发 HTTP 400 "Unsupported model"）。
     ///
     /// 返回 `true` 表示发生了清洗（调用方可选择写回磁盘彻底修复）。
     pub fn sanitize_auto_select_markers(&mut self) -> bool {
@@ -691,6 +695,38 @@ impl CnCoderConfig {
                 let fallback = entry.available_models.first().cloned().unwrap_or_default();
                 if fallback != entry.model {
                     entry.model = fallback;
+                    migrated = true;
+                }
+            }
+        }
+
+        // 5. 移除跨提供商模型污染：
+        //    提供商 P 的 available_models 中不应包含其他提供商 Q 的默认模型（Q.model），
+        //    否则路由按模型查找提供商会随机命中 P（HashMap 遍历顺序不定），
+        //    把 Q 的模型发给 P 的 API，触发 "Unsupported model" 错误。
+        //    注：P 自身的 model 字段仍视为可用（is_model_available 的兜底逻辑），
+        //    共享同一模型的代理场景不受影响。
+        let all_default_models: Vec<String> = self
+            .general
+            .providers
+            .iter()
+            .map(|p| p.model.clone())
+            .filter(|m| !m.is_empty() && m.as_str() != AUTO_MODEL_SELECT)
+            .collect();
+        if all_default_models.len() > 1 {
+            for entry in &mut self.general.providers {
+                let own_model = entry.model.clone();
+                let before = entry.available_models.len();
+                entry.available_models.retain(|m| {
+                    m == &own_model || !all_default_models.contains(m)
+                });
+                if entry.available_models.len() != before {
+                    warn!(
+                        "清理提供商 '{}' available_models 中的跨提供商模型污染（{} → {} 个模型）",
+                        entry.name,
+                        before,
+                        entry.available_models.len()
+                    );
                     migrated = true;
                 }
             }
@@ -1643,5 +1679,90 @@ base_url = "https://api.custom.com/v1"
         assert!(!migrated, "未污染的配置不应返回 true");
         assert_eq!(config.general.providers[0].model, "deepseek-v4-pro");
         assert_eq!(config.general.simple_model, "deepseek-v4-flash");
+    }
+
+    /// 测试跨提供商模型污染清理（用户实际场景）：
+    /// 历史版本 set_config("default_model") 曾把切换过的默认模型残留写入
+    /// 当前提供商的 available_models（如 minimax-m2.5 混入 mimo），
+    /// 导致路由随机把模型发给不支持它的 API（HTTP 400 "Unsupported model"）。
+    /// 清洗后：其他提供商的默认模型应从本提供商列表中移除。
+    #[test]
+    fn test_sanitize_cross_provider_model_pollution() {
+        let mut config = CnCoderConfig::default();
+        config.general.default_provider = "mimo".to_string();
+        config.general.providers.push(ProviderEntry {
+            name: "mimo".to_string(),
+            provider_type: "mimo".to_string(),
+            model: "mimo-v2.5".to_string(),
+            available_models: vec![
+                "mimo-v2.5".to_string(),
+                "mimo-v2.5-pro".to_string(),
+                // 污染：minimax-m2.5 是 Ecloud 的默认模型
+                "minimax-m2.5".to_string(),
+            ],
+            api_key_env: None,
+            base_url: Some("https://api.xiaomimimo.com/v1".to_string()),
+            secret_key_env: None,
+        });
+        config.general.providers.push(ProviderEntry {
+            name: "deepseek".to_string(),
+            provider_type: "deepseek".to_string(),
+            model: "deepseek-v4-pro".to_string(),
+            available_models: vec![
+                "deepseek-v4-pro".to_string(),
+                "deepseek-v4-flash".to_string(),
+            ],
+            api_key_env: None,
+            base_url: None,
+            secret_key_env: None,
+        });
+        config.general.providers.push(ProviderEntry {
+            name: "Ecloud".to_string(),
+            provider_type: "openai".to_string(),
+            model: "minimax-m2.5".to_string(),
+            available_models: vec!["minimax-m2.5".to_string()],
+            api_key_env: None,
+            base_url: Some("https://zhenze-huhehaote.cmecloud.cn/api/coding/v1".to_string()),
+            secret_key_env: None,
+        });
+
+        let migrated = config.sanitize_auto_select_markers();
+        assert!(migrated, "存在跨提供商污染时应返回 true");
+
+        let mimo = config
+            .general
+            .providers
+            .iter()
+            .find(|p| p.name == "mimo")
+            .unwrap();
+        assert_eq!(
+            mimo.available_models,
+            vec!["mimo-v2.5".to_string(), "mimo-v2.5-pro".to_string()],
+            "mimo 列表中的 minimax-m2.5（Ecloud 默认模型）应被移除"
+        );
+
+        let deepseek = config
+            .general
+            .providers
+            .iter()
+            .find(|p| p.name == "deepseek")
+            .unwrap();
+        assert_eq!(
+            deepseek.available_models.len(),
+            2,
+            "deepseek 列表不受影响"
+        );
+
+        let ecloud = config
+            .general
+            .providers
+            .iter()
+            .find(|p| p.name == "Ecloud")
+            .unwrap();
+        assert_eq!(
+            ecloud.available_models,
+            vec!["minimax-m2.5".to_string()],
+            "Ecloud 自身的默认模型保留"
+        );
     }
 }

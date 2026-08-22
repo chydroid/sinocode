@@ -66,6 +66,7 @@ pub async fn create_session(
         parent_session_id: None,
         agent_loop_state: None,
         model: None,
+        interrupt_reason: None,
     };
 
     // 序列化并保存到文件

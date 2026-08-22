@@ -1203,6 +1203,16 @@ impl ReplSession {
                         println!("\x1b[2m🤖 推理开始 (第 {} 轮)\x1b[0m", iteration + 1);
                     }
                 }
+                AgentStreamEvent::TaskSteps { steps, current } => {
+                    // 任务进度步骤（verbose 模式下显示）
+                    if self.verbose {
+                        println!("\x1b[2m📋 任务进度: {}/{} 步\x1b[0m", current, steps.len());
+                        for (i, step) in steps.iter().enumerate() {
+                            let marker = if i < current { "✅" } else { "⬜" };
+                            println!("  {} {}. {}", marker, i + 1, step);
+                        }
+                    }
+                }
                 AgentStreamEvent::StreamKeepalive { .. } => {
                     // 流式心跳事件：CLI 无需处理，保持连接活跃即可
                 }
@@ -3839,6 +3849,7 @@ async fn handle_save_session(session: &ReplSession) {
                 parent_session_id: None,
                 agent_loop_state: None,
                 model: None,
+                interrupt_reason: None,
             };
             match serde_json::to_string_pretty(&data) {
                 Ok(json) => {
@@ -3909,6 +3920,7 @@ async fn handle_export_session(session: &ReplSession, args: &str) {
         parent_session_id: None,
         agent_loop_state: None,
         model: Some(session.current_model.clone()),
+        interrupt_reason: None,
     };
 
     if use_json {
@@ -5955,6 +5967,7 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
                     parent_session_id: None,
                     agent_loop_state: None,
                     model: None,
+                    interrupt_reason: None,
                 };
                 match store.save_data(&session_data).await {
                     Ok(_) => println!("[会话已自动保存，ID: {}]", session_id),

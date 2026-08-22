@@ -22,6 +22,21 @@ use std::sync::{Arc, Mutex};
 /// 当用户在聊天框选择此值时，模型路由将根据任务复杂度自动选择模型。
 pub const AUTO_MODEL_SELECT: &str = "__cncoder_auto__";
 
+/// 判断错误是否为"模型不被提供商支持"类错误
+///
+/// 配置污染可能把模型加入不支持它的提供商列表（如 minimax-m2.5 混入 mimo 的
+/// available_models），此时 API 返回 "Unsupported model" / "model_not_found"。
+/// 此类确定性错误应尝试下一个声明支持该模型的提供商，而不是直接失败
+/// （HashMap 遍历顺序不定，污染会导致同模型随机路由到错误提供商）。
+fn is_model_unsupported_error(err_msg: &str) -> bool {
+    let msg = err_msg.to_lowercase();
+    msg.contains("unsupported model")
+        || msg.contains("model_not_found")
+        || msg.contains("model not found")
+        || msg.contains("model not exist")
+        || msg.contains("no such model")
+}
+
 // =============================================================================
 // 任务复杂度级别
 // =============================================================================
@@ -630,31 +645,80 @@ impl ModelRouter {
     ///
     /// 优先选择支持该模型的提供商；若没有提供商显式支持，
     /// 回退到默认提供商。
+    ///
+    /// R17-FIX: 配置污染场景下多个提供商可能同时声明支持同一模型
+    /// （HashMap 遍历顺序不定），若先命中的提供商被 API 拒绝
+    /// （"Unsupported model"），依次尝试下一个候选提供商。
     async fn chat_with_model(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
         let model = request.model.clone();
 
-        // 搜索支持该模型的提供商
+        // 收集声明支持该模型的提供商
         // 借鉴 jcode `provider_health`：跳过处于冷却期的提供商
         // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models
-        for (name, provider) in &self.providers {
-            if provider.is_model_available(model.as_str()) {
-                // 检查 per-provider 健康状态，跳过冷却中的提供商
-                if crate::provider_health::should_skip_provider(name) {
-                    tracing::info!(
-                        "跳过冷却中的提供商 {}（模型 {}），尝试下一个",
-                        name,
-                        model
-                    );
-                    continue;
-                }
+        let claiming: Vec<(&String, &std::sync::Arc<dyn ModelProvider>)> = self
+            .providers
+            .iter()
+            .filter(|(_, p)| p.is_model_available(model.as_str()))
+            .collect();
+
+        if claiming.len() == 1 {
+            // 单一候选（常态）：直接移交所有权，零克隆
+            let (name, provider) = claiming[0];
+            if !crate::provider_health::should_skip_provider(name) {
                 let result = provider.chat(request).await;
-                // 记录 per-provider 健康状态
                 match &result {
                     Ok(_) => crate::provider_health::record_success(name),
                     Err(_) => crate::provider_health::record_failure(name),
                 }
                 return result;
             }
+            tracing::info!(
+                "跳过冷却中的提供商 {}（模型 {}），回退到默认提供商",
+                name,
+                model
+            );
+        } else if claiming.len() > 1 {
+            // 多个候选（配置污染或共享模型场景）：
+            // 依次尝试，"Unsupported model" 类错误切换下一个候选
+            let mut last_result: Option<ModelResult<ChatResponse>> = None;
+            for (name, provider) in &claiming {
+                if crate::provider_health::should_skip_provider(name) {
+                    tracing::info!(
+                        "跳过冷却中的提供商 {}（模型 {}），尝试下一个候选",
+                        name,
+                        model
+                    );
+                    continue;
+                }
+                // 保留请求副本供后续候选重试
+                let result = provider.chat(request.clone()).await;
+                match &result {
+                    Ok(_) => {
+                        crate::provider_health::record_success(name);
+                        return result;
+                    }
+                    Err(e) => {
+                        crate::provider_health::record_failure(name);
+                        let err_msg = format!("{}", e);
+                        if is_model_unsupported_error(&err_msg) {
+                            tracing::warn!(
+                                "提供商 {} 声明支持模型 {} 但 API 拒绝（{}），尝试下一个候选提供商",
+                                name,
+                                model,
+                                err_msg
+                            );
+                            last_result = Some(result);
+                            continue;
+                        }
+                        return result;
+                    }
+                }
+            }
+            // 所有候选均拒绝该模型 → 返回最后的错误
+            if let Some(result) = last_result {
+                return result;
+            }
+            // 全部候选处于冷却期 → 回退到默认提供商
         }
 
         // 没有找到显式支持该模型的提供商，使用默认提供商
@@ -822,13 +886,91 @@ impl ModelRouter {
             )));
         }
 
-        let result = provider.chat_stream(request).await;
-        if result.is_err() {
-            crate::provider_health::record_failure(&provider_name);
+        // 是否存在其他声明支持该模型的提供商（配置污染时用于切换重试）
+        let has_alt = self.providers.iter().any(|(n, p)| {
+            n != &provider_name && p.is_model_available(model_name.as_str())
+        });
+
+        if !has_alt {
+            // 无候选替代（常态）：直接移交所有权，零克隆
+            let result = provider.chat_stream(request).await;
+            if result.is_err() {
+                crate::provider_health::record_failure(&provider_name);
+            }
+            // 创建成功时不立即记录成功，因为流消费阶段可能仍会失败。
+            // 流消费失败由 agent.rs 的 circuit_breaker 处理。
+            result
+        } else {
+            // 存在候选替代（配置污染/共享模型场景）：
+            // 主提供商被 API 拒绝（"Unsupported model"）时切换候选重试
+            let result = provider.chat_stream(request.clone()).await;
+            match result {
+                Ok(stream) => Ok(stream),
+                Err(e) => {
+                    crate::provider_health::record_failure(&provider_name);
+                    if !is_model_unsupported_error(&format!("{}", e)) {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        "提供商 {} 声明支持模型 {} 但 API 拒绝（{}），流式推理尝试候选提供商",
+                        provider_name,
+                        model_name,
+                        e
+                    );
+                    self.chat_stream_with_model_fallback(
+                        request,
+                        &model_name,
+                        Some(&provider_name),
+                    )
+                    .await
+                }
+            }
         }
-        // 创建成功时不立即记录成功，因为流消费阶段可能仍会失败。
-        // 流消费失败由 agent.rs 的 circuit_breaker 处理。
-        result
+    }
+
+    /// 流式推理：主提供商被 API 拒绝（"Unsupported model"，配置污染场景）时，
+    /// 依次尝试其余声明支持该模型的提供商
+    async fn chat_stream_with_model_fallback(
+        &self,
+        request: ChatRequest,
+        model_name: &str,
+        skip_provider: Option<&str>,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        for (name, provider) in &self.providers {
+            if Some(name.as_str()) == skip_provider
+                || !provider.is_model_available(model_name)
+            {
+                continue;
+            }
+            if crate::provider_health::should_skip_provider(name) {
+                continue;
+            }
+            tracing::warn!("流式推理切换到候选提供商 {}（模型 {}）", name, model_name);
+            let result = provider.chat_stream(request.clone()).await;
+            match result {
+                Ok(stream) => {
+                    return Ok(stream);
+                }
+                Err(e) => {
+                    crate::provider_health::record_failure(name);
+                    let err_msg = format!("{}", e);
+                    if !is_model_unsupported_error(&err_msg) {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        "候选提供商 {} 同样拒绝模型 {}（{}），继续尝试",
+                        name,
+                        model_name,
+                        err_msg
+                    );
+                }
+            }
+        }
+        Err(crate::error::ModelError::ApiError(format!(
+            "所有声明支持模型 '{}' 的提供商均拒绝该模型",
+            model_name
+        )))
     }
 
     /// 获取路由决策信息（不执行推理）

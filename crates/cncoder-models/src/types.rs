@@ -418,6 +418,21 @@ impl ChatMessage {
             reasoning_content: None,
         }
     }
+
+    /// 清洗消息中工具调用参数的无效 JSON（截断修复）
+    ///
+    /// 会话历史中可能存在流式传输中断产生的截断 arguments，
+    /// 直接发给 API 会触发 400 "Invalid request parameters"。
+    pub fn sanitize_tool_call_arguments(&mut self) {
+        if let Some(tool_calls) = &mut self.tool_calls {
+            for tc in tool_calls {
+                let repaired = repair_json_arguments(&tc.function.arguments);
+                if repaired != tc.function.arguments {
+                    tc.function.arguments = repaired;
+                }
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -465,6 +480,14 @@ pub struct ChatRequest {
 impl ChatRequest {
     /// 创建新的请求
     pub fn new(model: impl Into<String>, messages: Vec<ChatMessage>) -> Self {
+        // 清洗工具调用参数：修复会话历史中被截断的无效 JSON。
+        // 历史版本流式传输中断时可能把截断的 tool_call arguments 持久化，
+        // 后续请求携带该数据会被 API 拒绝（HTTP 400 Invalid request parameters），
+        // 且每次重试都会复现。此处对所有出站请求兜底修复（详见 repair_json_arguments）。
+        let mut messages = messages;
+        for msg in &mut messages {
+            msg.sanitize_tool_call_arguments();
+        }
         Self {
             model: model.into(),
             messages,
@@ -860,6 +883,47 @@ pub struct FunctionCall {
 }
 
 // =============================================================================
+// 工具调用参数修复
+// =============================================================================
+
+/// 修复工具调用参数中被截断的 JSON
+///
+/// 流式响应中断（网络错误 / 超时 / 达到 max_tokens）可能导致 tool_call 的
+/// `arguments` 被截断（如缺少闭合的 `}`）。无效 JSON 会被 API 服务端拒绝，
+/// 返回 HTTP 400 "Invalid request parameters"；且该消息持久化在会话历史中，
+/// 导致后续每次重试携带同样的损坏数据而持续失败。
+///
+/// 修复策略：
+/// 1. 空字符串 → `{}`（部分 API 拒绝空字符串参数）；
+/// 2. 合法 JSON → 原样返回；
+/// 3. 截断 JSON → 依次尝试补全常见闭合后缀（`}`、`"}`、`"]}` 等）；
+/// 4. 无法修复 → `{}`（保持 tool_call 与 tool 消息的配对完整，请求仍可发出）。
+pub fn repair_json_arguments(args: &str) -> String {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+        return args.to_string();
+    }
+    // 截断预览（按字符截取，避免多字节字符边界 panic）
+    let preview: String = trimmed.chars().take(60).collect();
+    for suffix in ["}", "\"}", "\"]}", "\"]", "\""] {
+        let candidate = format!("{}{}", trimmed, suffix);
+        if serde_json::from_str::<serde_json::Value>(&candidate).is_ok() {
+            tracing::warn!(
+                "修复被截断的工具调用参数（补全后缀 {:?}）: {}...",
+                suffix,
+                preview
+            );
+            return candidate;
+        }
+    }
+    tracing::warn!("工具调用参数无法修复，回退为空对象: {}...", preview);
+    "{}".to_string()
+}
+
+// =============================================================================
 // 工具选择策略
 // =============================================================================
 
@@ -1034,5 +1098,62 @@ mod tests {
         assert_eq!(deserialized.total_tokens, 1500);
         assert_eq!(deserialized.cache_read_input_tokens, 800);
         assert_eq!(deserialized.cache_creation_input_tokens, 200);
+    }
+
+    #[test]
+    fn test_repair_json_arguments() {
+        // 空 → {}
+        assert_eq!(repair_json_arguments(""), "{}");
+        assert_eq!(repair_json_arguments("   "), "{}");
+        // 合法 JSON 原样返回
+        assert_eq!(
+            repair_json_arguments(r#"{"path":"E:\\test"}"#),
+            r#"{"path":"E:\\test"}"#
+        );
+        // 截断：缺少闭合大括号（会话历史索引261的实际损坏形态）
+        assert_eq!(
+            repair_json_arguments(r#"{"path":"E:\\develop\\csip-php""#),
+            r#"{"path":"E:\\develop\\csip-php"}"#
+        );
+        // 截断：缺少引号和大括号
+        assert_eq!(
+            repair_json_arguments(r#"{"path":"E:\\test"#),
+            r#"{"path":"E:\\test"}"#
+        );
+        // 截断：数组值缺少闭合
+        assert_eq!(
+            repair_json_arguments(r#"{"files":["a.txt","b.txt"#),
+            r#"{"files":["a.txt","b.txt"]}"#
+        );
+        // 截断：值未闭合（补全引号后仍可修复）
+        assert_eq!(
+            repair_json_arguments(r#"{"path": "unclosed"#),
+            r#"{"path": "unclosed"}"#
+        );
+        // 无法修复（结构性语法错误）→ {}
+        assert_eq!(repair_json_arguments(r#"{"path" "no-colon"#), "{}");
+        assert_eq!(repair_json_arguments("not json at all"), "{}");
+    }
+
+    #[test]
+    fn test_chat_request_new_sanitizes_truncated_arguments() {
+        // 模拟会话历史中截断的 tool_call arguments
+        let msg = ChatMessage::assistant_with_tools(
+            "\n\n\n",
+            vec![ToolCall {
+                id: "call_ac064ceaabdd474aba5f0144".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "search_files".to_string(),
+                    arguments: r#"{"path":"E:\\develop\\csip-php""#.to_string(),
+                },
+            }],
+        );
+        let request = ChatRequest::new("mimo-v2.5", vec![msg]);
+        let args = &request.messages[0].tool_calls.as_ref().unwrap()[0]
+            .function
+            .arguments;
+        // 构造请求时自动补全闭合大括号
+        assert_eq!(args, r#"{"path":"E:\\develop\\csip-php"}"#);
     }
 }

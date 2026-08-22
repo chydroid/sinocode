@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.127] - 2026-08-23
+
+### 修复
+- **彻底修复两种 HTTP 400 Bad Request 模型调用错误**：
+  - **错误一 `Unsupported model minimax-m2.5`**（发给 mimo-v2.5 时报错）：根因是 Ecloud 提供商的默认模型 `minimax-m2.5` 被错误混入 mimo 提供商的 `available_models`，导致请求路由到不支持该模型的 mimo API
+    - 修复一（治本）：`Config::load()` 启动时清洗跨提供商模型污染——当多个提供商默认模型互不相同时，各提供商 `available_models` 只保留自身默认模型，移除其他提供商的默认模型
+    - 修复二（堵源头）：`set_config("default_model")` 保存时检查模型归属，若当前默认提供商不拥有该模型，自动把默认提供商切换到真正拥有该模型的提供商，杜绝后续污染
+    - 修复三（兜底）：`router.rs` 新增 `chat_with_model` / `chat_stream_with_model_fallback`，当多个提供商声明同一模型且收到 "Unsupported model" 错误时，自动尝试下一个候选提供商
+  - **错误二 `Invalid request parameters`**（发给 minimax-m2.5 时报错）：根因是会话历史中存在流式传输中断产生的**截断无效 JSON 工具调用参数**（如缺少闭合 `}`），随消息历史回传 API 导致请求参数校验失败
+    - 修复一：`types.rs` 新增 `repair_json_arguments()`，尝试补全闭合后缀（`}`、`"}`、`"]}` 等）修复截断 JSON，无法修复时回退为空对象 `{}`
+    - 修复二：`ChatRequest::new()` 构造请求时自动清洗消息历史中所有工具调用参数
+    - 修复三：`agent.rs` 在助手消息写入会话历史前清洗 tool_calls 参数，防止新污染产生
+
 ## [1.0.126] - 2026-08-22
 
 ### 修复
