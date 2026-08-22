@@ -387,6 +387,25 @@ impl CnCoderConfig {
             .map(|(k, v)| (k.to_lowercase(), v))
             .collect();
 
+        // 迁移清洗：修复历史版本把 __cncoder_auto__ 内部路由标记误写入提供商 model/available_models 的问题。
+        // 该标记是"让AI自行选择"的哨兵值，绝不是真实模型名；一旦进入提供商条目，
+        // 会被当成真实模型传给 API（导致 model_not_found）或显示在设置界面。
+        // 此处仅在加载时对污染数据做一次性修复，不改变未污染配置。
+        let migrated = config.sanitize_auto_select_markers();
+
+        // 迁移发生后写回磁盘，彻底修复被污染的配置文件（避免每次启动都依赖内存清洗）
+        if migrated {
+            if let Some(path) = find_config_file() {
+                if let Err(e) = config.save_to_file(&path) {
+                    warn!("配置迁移清洗后写回失败: {}", e);
+                } else {
+                    info!(
+                        "配置迁移完成：已清除提供商配置中的 __cncoder_auto__ 内部标记并回退有效模型"
+                    );
+                }
+            }
+        }
+
         // P7.3b: 配置加载后验证关键参数范围，防止非法值（如 max_iterations=0）
         // 导致 Agent 立即退出或即时超时。验证失败时回退到默认值并记录警告。
         if let Err(e) = config.agent.validate() {
@@ -635,6 +654,89 @@ impl CnCoderConfig {
             debug!("环境变量覆盖项目根目录: {:?}", val);
             self.general.project_root = Some(val);
         }
+    }
+
+    /// 清洗历史版本可能污染的 `__cncoder_auto__` 内部路由标记
+    ///
+    /// 该标记是"让AI自行选择"的哨兵值，绝不是真实模型名。历史版本在保存
+    /// `default_model` 时会把该标记同步写入默认提供商的 `model` 字段，
+    /// 甚至混入 `available_models`，导致模型被当成真实模型显示或传给 API。
+    ///
+    /// 本方法对污染数据做一次性修复：
+    /// 1. 过滤每个提供商 `available_models` 中的内部标记与空值；
+    /// 2. `model` 若为内部标记或空值，回退到该提供商第一个可用模型；
+    /// 3. 默认提供商的 `model` 仍为空时，回退到用户配置的 simple/complex 模型；
+    /// 4. 清空 `simple_model` / `complex_model` 中的内部标记。
+    ///
+    /// 返回 `true` 表示发生了清洗（调用方可选择写回磁盘彻底修复）。
+    pub fn sanitize_auto_select_markers(&mut self) -> bool {
+        let default_provider_name = self.general.default_provider.clone();
+        let mut migrated = false;
+
+        for entry in &mut self.general.providers {
+            // 1. 过滤 available_models 中的内部标记与空值
+            let filtered: Vec<String> = entry
+                .available_models
+                .iter()
+                .filter(|m| m.as_str() != AUTO_MODEL_SELECT && !m.is_empty())
+                .cloned()
+                .collect();
+            if filtered.len() != entry.available_models.len() {
+                entry.available_models = filtered;
+                migrated = true;
+            }
+
+            // 2. model 字段不能是内部标记；为空时回退到第一个可用模型
+            if entry.model == AUTO_MODEL_SELECT || entry.model.is_empty() {
+                let fallback = entry.available_models.first().cloned().unwrap_or_default();
+                if fallback != entry.model {
+                    entry.model = fallback;
+                    migrated = true;
+                }
+            }
+        }
+
+        // 3. 默认提供商的 model 若仍为空（被污染且无可用模型列表），
+        //    回退到用户配置的简单/复杂任务模型（simple_model 通常是日常模型）。
+        if let Some(entry) = self
+            .general
+            .providers
+            .iter_mut()
+            .find(|p| p.name == default_provider_name)
+        {
+            if entry.model.is_empty() {
+                if !self.general.simple_model.is_empty()
+                    && self.general.simple_model != AUTO_MODEL_SELECT
+                {
+                    entry.model = self.general.simple_model.clone();
+                } else if !self.general.complex_model.is_empty()
+                    && self.general.complex_model != AUTO_MODEL_SELECT
+                {
+                    entry.model = self.general.complex_model.clone();
+                }
+                migrated = true;
+            }
+
+            // 3b. 若默认提供商的模型列表为空（历史版本把模型误存为 __cncoder_auto__ 且
+            //     available_models 被清空），把回退后的 model 写入 available_models，
+            //     否则聊天框下拉列表与路由会看不到任何模型，用户会误以为修复无效。
+            if entry.available_models.is_empty() && !entry.model.is_empty() {
+                entry.available_models = vec![entry.model.clone()];
+                migrated = true;
+            }
+        }
+
+        // 4. simple_model / complex_model 不能是内部标记
+        if self.general.simple_model == AUTO_MODEL_SELECT {
+            self.general.simple_model.clear();
+            migrated = true;
+        }
+        if self.general.complex_model == AUTO_MODEL_SELECT {
+            self.general.complex_model.clear();
+            migrated = true;
+        }
+
+        migrated
     }
 
     /// 初始化默认配置文件
@@ -1450,5 +1552,96 @@ base_url = "https://api.custom.com/v1"
         assert_eq!(config.general.providers.len(), 1);
         assert_eq!(config.general.providers[0].base_url, Some("https://api.custom.com/v1".to_string()));
         assert_eq!(config.general.providers[0].api_key_env, None);
+    }
+
+    /// 测试清洗历史版本污染的 __cncoder_auto__ 内部标记
+    ///
+    /// 模拟用户实际场景：default_model 为哨兵值，mimo 提供商的 model 被污染为
+    /// __cncoder_auto__ 且 available_models 为空。清洗后：
+    /// - available_models 中的哨兵被移除
+    /// - 被污染的 model 回退到第一个可用模型
+    /// - 默认提供商的 model 回退到 simple_model（mimo-v2.5）
+    #[test]
+    fn test_sanitize_auto_select_markers() {
+        let mut config = CnCoderConfig::default();
+        config.general.default_provider = "mimo".to_string();
+        config.general.simple_model = "mimo-v2.5".to_string();
+        config.general.complex_model = "deepseek-v4-flash".to_string();
+        config.general.providers.push(ProviderEntry {
+            name: "mimo".to_string(),
+            provider_type: "mimo".to_string(),
+            model: AUTO_MODEL_SELECT.to_string(),
+            available_models: vec![
+                AUTO_MODEL_SELECT.to_string(),
+                "mimo-v2.5".to_string(),
+                "mimo-v2.5-pro".to_string(),
+            ],
+            api_key_env: None,
+            base_url: Some("https://api.xiaomimimo.com/v1".to_string()),
+            secret_key_env: None,
+        });
+
+        let migrated = config.sanitize_auto_select_markers();
+        assert!(migrated, "存在污染数据时应返回 true");
+
+        let entry = &config.general.providers[0];
+        // 哨兵从 available_models 中被移除
+        assert!(!entry.available_models.contains(&AUTO_MODEL_SELECT.to_string()));
+        // 被污染的 model 回退到第一个可用模型
+        assert_eq!(entry.model, "mimo-v2.5");
+        assert_eq!(
+            entry.available_models,
+            vec!["mimo-v2.5".to_string(), "mimo-v2.5-pro".to_string()]
+        );
+    }
+
+    /// 测试默认提供商 model 为空且无可用模型时，回退到 simple_model
+    #[test]
+    fn test_sanitize_auto_select_fallback_to_simple_model() {
+        let mut config = CnCoderConfig::default();
+        config.general.default_provider = "mimo".to_string();
+        config.general.simple_model = "mimo-v2.5".to_string();
+        config.general.providers.push(ProviderEntry {
+            name: "mimo".to_string(),
+            provider_type: "mimo".to_string(),
+            model: AUTO_MODEL_SELECT.to_string(),
+            available_models: vec![],
+            api_key_env: None,
+            base_url: None,
+            secret_key_env: None,
+        });
+
+        let migrated = config.sanitize_auto_select_markers();
+        assert!(migrated);
+        // 默认提供商 model 回退到 simple_model
+        assert_eq!(config.general.providers[0].model, "mimo-v2.5");
+        // 模型列表为空时，把回退后的 model 写入 available_models，保证下拉列表可见
+        assert_eq!(config.general.providers[0].available_models, vec!["mimo-v2.5".to_string()]);
+    }
+
+    /// 测试未污染配置不会被误修改
+    #[test]
+    fn test_sanitize_auto_select_unchanged_when_clean() {
+        let mut config = CnCoderConfig::default();
+        config.general.default_provider = "deepseek".to_string();
+        config.general.simple_model = "deepseek-v4-flash".to_string();
+        config.general.complex_model = "deepseek-v4-pro".to_string();
+        config.general.providers.push(ProviderEntry {
+            name: "deepseek".to_string(),
+            provider_type: "deepseek".to_string(),
+            model: "deepseek-v4-pro".to_string(),
+            available_models: vec![
+                "deepseek-v4-pro".to_string(),
+                "deepseek-v4-flash".to_string(),
+            ],
+            api_key_env: None,
+            base_url: None,
+            secret_key_env: None,
+        });
+
+        let migrated = config.sanitize_auto_select_markers();
+        assert!(!migrated, "未污染的配置不应返回 true");
+        assert_eq!(config.general.providers[0].model, "deepseek-v4-pro");
+        assert_eq!(config.general.simple_model, "deepseek-v4-flash");
     }
 }

@@ -458,6 +458,8 @@ export default function Settings({ onClose }: SettingsProps) {
   const [providerDialogTestResult, setProviderDialogTestResult] = useState<{ type: "success" | "error"; message: string } | null>(null);
   const [providerDialogFetchingModels, setProviderDialogFetchingModels] = useState(false);
   const [providerDialogFetchError, setProviderDialogFetchError] = useState<string | null>(null);
+  // 对话框中手动添加模型名的输入框
+  const [newDialogModel, setNewDialogModel] = useState("");
 
   // MCP server management state
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([]);
@@ -1143,6 +1145,8 @@ export default function Settings({ onClose }: SettingsProps) {
       available_models: defaultProvider?.models ?? [],
     });
     setProviderDialogTestResult(null);
+    setProviderDialogFetchError(null);
+    setNewDialogModel("");
     setShowProviderDialog(true);
   }, []);
 
@@ -1156,15 +1160,24 @@ export default function Settings({ onClose }: SettingsProps) {
     base_url?: string;
   }) => {
     setEditingProvider(provider);
+    // 清洗可能被污染的模型数据：默认模型不能是内部标记 __cncoder_auto__，
+    // 若为空或为标记则回退到列表第一个；同时过滤掉列表中的内部标记
+    const cleanModels = (provider.available_models || []).filter(m => m !== "__cncoder_auto__");
+    let cleanModel = provider.model;
+    if (cleanModel === "__cncoder_auto__" || !cleanModel) {
+      cleanModel = cleanModels[0] || "";
+    }
     setProviderDialogForm({
       provider_type: provider.provider_type,
       name: provider.name,
       base_url: provider.base_url || "",
-      model: provider.model,
+      model: cleanModel,
       api_key: config?.api_keys?.[provider.name] || "",
-      available_models: provider.available_models,
+      available_models: cleanModels,
     });
     setProviderDialogTestResult(null);
+    setProviderDialogFetchError(null);
+    setNewDialogModel("");
     setShowProviderDialog(true);
   }, [config]);
 
@@ -1173,6 +1186,8 @@ export default function Settings({ onClose }: SettingsProps) {
     setShowProviderDialog(false);
     setEditingProvider(null);
     setProviderDialogTestResult(null);
+    setProviderDialogFetchError(null);
+    setNewDialogModel("");
   }, []);
 
   // 从提供商官网获取模型列表
@@ -1191,10 +1206,16 @@ export default function Settings({ onClose }: SettingsProps) {
         baseUrl: base_url,
       });
       if (models.length > 0) {
-        setProviderDialogForm(prev => ({
-          ...prev,
-          available_models: models,
-        }));
+        setProviderDialogForm(prev => {
+          // 拉取到新模型列表：若当前默认模型不在新列表中，则自动改用第一个模型
+          const currentModel = prev.model;
+          const nextModel = models.includes(currentModel) ? currentModel : models[0];
+          return {
+            ...prev,
+            available_models: models,
+            model: nextModel,
+          };
+        });
         setProviderDialogFetchError(null);
       } else {
         setProviderDialogFetchError("未获取到模型列表，请检查 API Key 和端点");
@@ -1205,6 +1226,34 @@ export default function Settings({ onClose }: SettingsProps) {
       setProviderDialogFetchingModels(false);
     }
   }, [providerDialogForm]);
+
+  // 在对话框中手动添加一个模型
+  const addDialogModel = useCallback(() => {
+    const m = newDialogModel.trim();
+    if (!m) return;
+    if (m === "__cncoder_auto__") {
+      setProviderDialogFetchError("不允许添加内部标记模型 __cncoder_auto__");
+      return;
+    }
+    setProviderDialogForm(prev => {
+      if (prev.available_models.includes(m)) return prev;
+      const available_models = [...prev.available_models, m];
+      // 若尚无默认模型，自动把新添加的模型设为默认
+      const model = prev.model || m;
+      return { ...prev, available_models, model };
+    });
+    setNewDialogModel("");
+    setProviderDialogFetchError(null);
+  }, [newDialogModel]);
+
+  // 从对话框中移除一个模型
+  const removeDialogModel = useCallback((m: string) => {
+    setProviderDialogForm(prev => {
+      const available_models = prev.available_models.filter(x => x !== m);
+      const model = prev.model === m ? (available_models[0] || "") : prev.model;
+      return { ...prev, available_models, model };
+    });
+  }, []);
 
   // 测试对话框中的连接
   const testProviderDialogConnection = useCallback(async () => {
@@ -1226,15 +1275,23 @@ export default function Settings({ onClose }: SettingsProps) {
     }
   }, [providerDialogForm]);
 
-  // 保存对话框中的提供商配置
+  // 保存对话框中的提供商配置（一次可保存多个模型，其中一个是默认模型）
   const saveProviderDialog = useCallback(async () => {
-    const { provider_type, name, base_url, model, api_key } = providerDialogForm;
+    const { provider_type, name, base_url, model, api_key, available_models } = providerDialogForm;
     if (!name.trim()) {
       toast("error", "提供商名称不能为空");
       return;
     }
+    if (available_models.length === 0) {
+      toast("error", "请至少添加一个模型（可点击\"从官网获取可用模型\"或手动输入）");
+      return;
+    }
     if (!model.trim()) {
-      toast("error", "请选择默认模型");
+      toast("error", "请指定一个默认模型");
+      return;
+    }
+    if (!available_models.includes(model)) {
+      toast("error", "默认模型必须在模型列表中");
       return;
     }
 
@@ -1251,60 +1308,17 @@ export default function Settings({ onClose }: SettingsProps) {
       });
       setProviderDialogTestResult({ type: "success", message: testResult });
 
-      // 测试成功后保存
-      if (editingProvider) {
-        // 编辑模式：更新现有提供商
-        const configEntries: Array<[string, string]> = [
-          [`api_key.${name}`, api_key],
-          ["base_url", base_url],
-          ["default_model", model],
-          ["default_provider", name],
-        ];
-        const results = await Promise.allSettled(
-          configEntries.map(([key, value]) => invoke("set_config", { key, value }))
-        );
-        const failures = results.filter(r => r.status === "rejected");
-        if (failures.length > 0) {
-          throw new Error(`${failures.length} 项配置保存失败`);
-        }
-        toast("success", `提供商「${name}」已更新`);
-      } else {
-        // 添加模式：如果是自定义提供商，使用 add_custom_provider
-        const builtinNames = new Set(PROVIDERS.map(p => p.value));
-        if (!builtinNames.has(provider_type)) {
-          // 内置提供商：直接保存配置
-          const configEntries: Array<[string, string]> = [
-            ["default_provider", name],
-            [`api_key.${name}`, api_key],
-            ["base_url", base_url],
-            ["default_model", model],
-          ];
-          const results = await Promise.allSettled(
-            configEntries.map(([key, value]) => invoke("set_config", { key, value }))
-          );
-          const failures = results.filter(r => r.status === "rejected");
-          if (failures.length > 0) {
-            throw new Error(`${failures.length} 项配置保存失败`);
-          }
-          toast("success", `提供商「${name}」已添加`);
-        } else {
-          // 内置提供商：直接保存配置
-          const configEntries: Array<[string, string]> = [
-            ["default_provider", name],
-            [`api_key.${name}`, api_key],
-            ["base_url", base_url],
-            ["default_model", model],
-          ];
-          const results = await Promise.allSettled(
-            configEntries.map(([key, value]) => invoke("set_config", { key, value }))
-          );
-          const failures = results.filter(r => r.status === "rejected");
-          if (failures.length > 0) {
-            throw new Error(`${failures.length} 项配置保存失败`);
-          }
-          toast("success", `提供商「${name}」已添加`);
-        }
-      }
+      // 测试成功后保存（新增或更新提供商，保存完整模型列表）
+      await invoke("save_provider", {
+        name: name.trim(),
+        providerType: provider_type,
+        baseUrl: base_url,
+        model,
+        availableModels: available_models,
+        apiKey: api_key.trim() || null,
+      });
+
+      toast("success", editingProvider ? `提供商「${name.trim()}」已更新` : `提供商「${name.trim()}」已添加`);
 
       // 刷新列表
       await loadConfiguredProviders();
@@ -3387,10 +3401,10 @@ export default function Settings({ onClose }: SettingsProps) {
                 )}
               </div>
 
-              {/* 默认模型 */}
+              {/* 模型列表（支持多选，其中一个为默认） */}
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-xs text-text-secondary">默认模型</label>
+                  <label className="block text-xs text-text-secondary">模型列表（可添加多个）</label>
                   {providerDialogFetchingModels && (
                     <span className="text-xs text-text-tertiary flex items-center gap-1">
                       <FiLoader className="w-3 h-3 animate-spin" />
@@ -3398,37 +3412,76 @@ export default function Settings({ onClose }: SettingsProps) {
                     </span>
                   )}
                 </div>
-                <input
-                  type="text"
-                  value={providerDialogForm.model}
-                  onChange={(e) => setProviderDialogForm(prev => ({ ...prev, model: e.target.value }))}
-                  placeholder="选择或输入模型名称"
-                  className="input w-full"
-                  list="provider-dialog-models"
-                />
-                <datalist id="provider-dialog-models">
-                  {providerDialogForm.available_models.map(m => (
-                    <option key={m} value={m} />
-                  ))}
-                </datalist>
-                {providerDialogForm.available_models.length > 0 && (
-                  <div className="mt-1.5 flex flex-wrap gap-1">
-                    {providerDialogForm.available_models.slice(0, 8).map(m => (
-                      <button
+                <p className="text-[10px] text-text-tertiary mb-1.5">
+                  点击"设为默认"指定默认模型；该提供商将同时支持列表中全部模型。
+                </p>
+                {providerDialogForm.available_models.length > 0 ? (
+                  <div className="space-y-1 max-h-44 overflow-y-auto border border-border rounded p-1.5">
+                    {providerDialogForm.available_models.map(m => (
+                      <div
                         key={m}
-                        type="button"
-                        onClick={() => setProviderDialogForm(prev => ({ ...prev, model: m }))}
-                        className={`px-2 py-0.5 text-xs rounded transition-colors ${
-                          providerDialogForm.model === m
-                            ? "bg-accent/30 text-accent"
-                            : "bg-surface-hover text-text-secondary hover:bg-surface-active"
-                        }`}
+                        className="flex items-center justify-between gap-2 py-0.5 px-1.5 rounded hover:bg-surface-hover transition-colors"
                       >
-                        {m}
-                      </button>
+                        <span className={`text-xs truncate flex-1 ${providerDialogForm.model === m ? "text-accent font-medium" : "text-text"}`}>
+                          {m}
+                          {providerDialogForm.model === m && (
+                            <span className="ml-1 text-[10px] bg-accent/20 text-accent px-1 py-0.5 rounded">默认</span>
+                          )}
+                        </span>
+                        <div className="flex items-center gap-1 flex-shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setProviderDialogForm(prev => ({ ...prev, model: m }))}
+                            disabled={providerDialogForm.model === m}
+                            className={`px-1.5 py-0.5 text-[10px] rounded transition-colors disabled:opacity-40 ${
+                              providerDialogForm.model === m
+                                ? "bg-accent/20 text-accent"
+                                : "bg-surface-hover text-text-secondary hover:bg-surface-active"
+                            }`}
+                          >
+                            设为默认
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => removeDialogModel(m)}
+                            className="p-1 rounded text-text-tertiary hover:text-error transition-colors"
+                            title="移除该模型"
+                          >
+                            <FiX className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
                     ))}
                   </div>
+                ) : (
+                  <p className="text-xs text-text-tertiary border border-dashed border-border rounded p-2">
+                    点击上方"从官网获取可用模型"拉取模型列表，或在下方手动输入模型名称后点击"添加"。
+                  </p>
                 )}
+                {/* 手动添加模型 */}
+                <div className="mt-1.5 flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={newDialogModel}
+                    onChange={(e) => setNewDialogModel(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addDialogModel();
+                      }
+                    }}
+                    placeholder="输入模型名称后回车添加"
+                    className="input flex-1"
+                  />
+                  <button
+                    type="button"
+                    onClick={addDialogModel}
+                    className="px-2.5 py-1.5 text-xs rounded bg-accent/20 text-accent hover:bg-accent/30 transition-colors flex-shrink-0 flex items-center gap-1"
+                  >
+                    <FiPlus className="w-3 h-3" />
+                    添加
+                  </button>
+                </div>
               </div>
 
               {/* 连接测试结果 */}

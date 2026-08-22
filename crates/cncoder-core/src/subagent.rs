@@ -1655,6 +1655,12 @@ mod tests {
                 config: ProviderConfig::openai("mock-key"),
             }
         }
+
+        /// 使用自定义配置创建 Mock 提供商（用于验证模型可用性/回退逻辑）
+        fn with_config(mut config: ProviderConfig) -> Self {
+            config.provider_type = ProviderType::OpenAI;
+            Self { config }
+        }
     }
 
     #[async_trait::async_trait]
@@ -2281,8 +2287,21 @@ mod tests {
 
     #[test]
     fn test_select_model_unavailable_fallback() {
-        // R13-FIX-003: 当所选模型不在 available_models 中时，应回退到默认模型
-        let manager = create_test_manager();
+        // R13-FIX-003: 当所选模型不在 available_models 中时，应回退到默认模型。
+        // v1.0.125 后 ProviderConfig 不再携带内置默认模型列表，因此这里显式构造一个
+        // 携带非空 available_models / default_model 的 Mock 提供商来验证回退逻辑。
+        let provider = Arc::new(MockProvider::with_config(ProviderConfig {
+            default_model: "gpt-5.4".to_string(),
+            available_models: vec![
+                "gpt-5.4".to_string(),
+                "gpt-5".to_string(),
+                "gpt-5-mini".to_string(),
+            ],
+            ..ProviderConfig::openai("mock-key")
+        }));
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let manager = SubagentManager::new(provider, executor);
         let strategy = ModelSelectionStrategy::Auto {
             simple_model: Some("deepseek-chat".to_string()),
             medium_model: Some("gpt-5".to_string()),

@@ -4,6 +4,21 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.126] - 2026-08-22
+
+### 修复
+- **彻底修复"让AI自行选择"把模型变成 `__cncoder_auto__` 的问题**：
+  - 根因一：聊天框选择"让AI自行选择"时，前端以 `default_model` 持久化内部标记 `__cncoder_auto__`，旧版后端把它同步写入了默认提供商的 `model` 字段，导致 mimo 的 `mimo-v2.5` 被覆盖成 `__cncoder_auto__` 并随 API 请求发出
+  - 根因二：上一轮修复仅改了源码，未编译进 v1.0.125 安装包，用户实际仍在运行旧逻辑
+  - 修复：`set_config("default_model")` 现在拒绝把 `__cncoder_auto__` 写入提供商 `model`/`available_models`；`Config::load()` 启动时自动清洗历史被污染配置并写回磁盘；`rebuild_router` 与 `list_configured_providers` 均过滤该内部标记
+- **修复配置迁移回退**：默认提供商模型为空时自动回退到用户配置的 `simple_model`（如 `mimo-v2.5`），并写回 `available_models` 保证前端可见
+
+### 新增
+- **提供商支持配置多个模型并指定默认模型**：
+  - 新增 `save_provider` 后端命令，一次保存完整模型列表 + 默认模型
+  - 添加/编辑提供商对话框重构为多模型管理：可手动添加多个模型、移除模型、点击"设为默认"指定默认模型
+  - 过滤 `__cncoder_auto__` 等非法模型名，保证至少一个真实模型
+
 ## [1.0.125] - 2026-08-22
 
 ### 修复

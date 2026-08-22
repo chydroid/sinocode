@@ -1038,12 +1038,28 @@ impl AppState {
             .general
             .providers
             .iter()
-            .map(|e| ProviderEntryInfo {
-                name: e.name.clone(),
-                provider_type: e.provider_type.clone(),
-                model: e.model.clone(),
-                base_url: e.base_url.clone(),
-                available_models: e.available_models.clone(),
+            .map(|e| {
+                // 清洗可能被污染的模型字段（历史版本曾把 __cncoder_auto__ 误写入 model/available_models）：
+                // - model 若为 __cncoder_auto__ 或为空，回退到第一个可用模型
+                // - available_models 中过滤掉 __cncoder_auto__ 内部标记
+                let available_models: Vec<String> = e
+                    .available_models
+                    .iter()
+                    .filter(|m| m.as_str() != AUTO_MODEL_SELECT)
+                    .cloned()
+                    .collect();
+                let model = if e.model == AUTO_MODEL_SELECT || e.model.is_empty() {
+                    available_models.first().cloned().unwrap_or_default()
+                } else {
+                    e.model.clone()
+                };
+                ProviderEntryInfo {
+                    name: e.name.clone(),
+                    provider_type: e.provider_type.clone(),
+                    model,
+                    base_url: e.base_url.clone(),
+                    available_models,
+                }
             })
             .collect();
         let default_provider = config.general.default_provider.clone();
@@ -1052,13 +1068,35 @@ impl AppState {
                 .iter()
                 .any(|e| e.name.to_lowercase() == default_provider.to_lowercase())
         {
+            // 兜底条目同样要避免使用 __cncoder_auto__ 内部标记作为模型名
+            let fallback_model = if config.general.default_model == AUTO_MODEL_SELECT {
+                String::new()
+            } else {
+                config.general.default_model.clone()
+            };
             entries.push(ProviderEntryInfo {
                 name: default_provider.clone(),
                 provider_type: Self::provider_type_for_name(&default_provider),
-                model: config.general.default_model.clone(),
+                model: fallback_model,
                 base_url: None,
                 available_models: Vec::new(),
             });
+        }
+
+        // 默认提供商的 model 若为空（被 __cncoder_auto__ 污染且无可用模型列表），
+        // 回退到用户配置的简单/复杂任务模型，避免路由器中的默认模型为空字符串导致请求失败。
+        if let Some(entry) = entries.iter_mut().find(|e| e.name == default_provider) {
+            if entry.model.is_empty() {
+                if !config.general.simple_model.is_empty()
+                    && config.general.simple_model != AUTO_MODEL_SELECT
+                {
+                    entry.model = config.general.simple_model.clone();
+                } else if !config.general.complex_model.is_empty()
+                    && config.general.complex_model != AUTO_MODEL_SELECT
+                {
+                    entry.model = config.general.complex_model.clone();
+                }
+            }
         }
 
         for entry in entries {
@@ -1093,50 +1131,58 @@ impl AppState {
         // 避免使用 RouterConfig::default() 中硬编码的 gpt-5-mini 等模型
         // （这些模型在 deepseek/qwen 等国内提供商中不存在，会导致自动路由失败）
         {
+            // 用户配置的 simple_model / complex_model 始终生效（即使默认提供商模型列表为空），
+            // 避免因 available_models 为空而跳过整段逻辑、回退到空的默认 RouterConfig。
+            let mut auto_simple = config.general.simple_model.clone();
+            let mut auto_complex = config.general.complex_model.clone();
+
             let default_name = router.default_provider_name().map(|s| s.to_string());
             if let Some(ref name) = default_name {
                 if let Some(p) = router.get_provider(name) {
                     let models = &p.config().available_models;
                     if !models.is_empty() {
                         let primary = models[0].clone();
-                        // 优先选择带有 "flash" / "mini" / "turbo" / "haiku" 的轻量模型作为 simple_model
-                        let auto_simple = models.iter()
-                            .find(|m| {
-                                let ml = m.to_lowercase();
-                                ml.contains("flash") || ml.contains("mini")
-                                    || ml.contains("turbo") || ml.contains("haiku")
-                                    || ml.contains("speed") || ml.contains("air")
-                            })
-                            .or_else(|| models.iter().find(|m| m.as_str() != primary.as_str()))
-                            .cloned()
-                            .unwrap_or_else(|| primary.clone());
-                        // 复杂任务用第一个（通常是旗舰模型）
-                        let auto_complex = primary.clone();
-                        // 复杂任务用第一个（通常是旗舰模型）
-                        let exploration = auto_simple.clone();
-
-                        // 使用用户配置的 simple_model / complex_model（如果已配置）
-                        // 否则使用自动检测的值
-                        let user_simple = config.general.simple_model.clone();
-                        let user_complex = config.general.complex_model.clone();
-                        let final_simple = if !user_simple.is_empty() { user_simple } else { auto_simple };
-                        let final_complex = if !user_complex.is_empty() { user_complex } else { auto_complex.clone() };
-
-                        let route_cfg = RouterConfig {
-                            simple_model: final_simple,
-                            medium_model: final_complex.clone(),
-                            complex_model: final_complex,
-                            exploration_model: exploration,
-                            user_override: None,
-                        };
-                        tracing::info!(
-                            "已为路由器设置 RouterConfig: simple={}, medium={}, complex={}",
-                            route_cfg.simple_model, route_cfg.medium_model, route_cfg.complex_model
-                        );
-                        router.set_router_config(route_cfg);
+                        // 仅当用户未显式配置时才自动检测：
+                        // - simple 优先选择带有 "flash" / "mini" / "turbo" / "haiku" 的轻量模型
+                        if auto_simple.is_empty() {
+                            auto_simple = models.iter()
+                                .find(|m| {
+                                    let ml = m.to_lowercase();
+                                    ml.contains("flash") || ml.contains("mini")
+                                        || ml.contains("turbo") || ml.contains("haiku")
+                                        || ml.contains("speed") || ml.contains("air")
+                                })
+                                .or_else(|| models.iter().find(|m| m.as_str() != primary.as_str()))
+                                .cloned()
+                                .unwrap_or_else(|| primary.clone());
+                        }
+                        // - complex 用第一个（通常是旗舰模型）
+                        if auto_complex.is_empty() {
+                            auto_complex = primary.clone();
+                        }
                     }
                 }
             }
+
+            // exploration 与 simple 相同；若 simple 为空则回退到 complex
+            let exploration = if auto_simple.is_empty() {
+                auto_complex.clone()
+            } else {
+                auto_simple.clone()
+            };
+
+            let route_cfg = RouterConfig {
+                simple_model: auto_simple,
+                medium_model: auto_complex.clone(),
+                complex_model: auto_complex,
+                exploration_model: exploration,
+                user_override: None,
+            };
+            tracing::info!(
+                "已为路由器设置 RouterConfig: simple={}, medium={}, complex={}",
+                route_cfg.simple_model, route_cfg.medium_model, route_cfg.complex_model
+            );
+            router.set_router_config(route_cfg);
         }
 
         if router.provider_count() == 0 {
@@ -4457,6 +4503,16 @@ async fn list_configured_providers(
         models.iter().filter(|m| *m != AUTO_MODEL_SELECT).cloned().collect()
     };
 
+    // 清洗默认模型：内部标记或空值回退到可用模型列表第一个，
+    // 避免把 __cncoder_auto__ 内部标记作为真实模型显示在设置界面。
+    let sanitize_model = |model: &str, available: &[String]| -> String {
+        if model == AUTO_MODEL_SELECT || model.is_empty() {
+            available.first().cloned().unwrap_or_default()
+        } else {
+            model.to_string()
+        }
+    };
+
     let mut result: Vec<ConfiguredProviderInfo> = Vec::new();
 
     // 从配置的 providers 列表中收集
@@ -4469,7 +4525,7 @@ async fn list_configured_providers(
         result.push(ConfiguredProviderInfo {
             name: entry.name.clone(),
             provider_type: entry.provider_type.clone(),
-            model: entry.model.clone(),
+            model: sanitize_model(&entry.model, &available_models),
             available_models,
             is_active,
             base_url: entry.base_url.clone(),
@@ -4489,7 +4545,7 @@ async fn list_configured_providers(
         result.push(ConfiguredProviderInfo {
             name: default_provider.clone(),
             provider_type: AppState::provider_type_for_name(&default_provider),
-            model: config.general.default_model.clone(),
+            model: sanitize_model(&config.general.default_model, &available_models),
             available_models,
             is_active,
             base_url: None,
@@ -4609,6 +4665,93 @@ async fn add_custom_provider(
     drop(config);
 
     // 重建路由器使新提供商生效
+    state.rebuild_router().await;
+    Ok(())
+}
+
+/// 保存提供商配置（新增或更新），支持一次保存多个模型。
+///
+/// `model` 为默认模型，`available_models` 为该提供商的全部可用模型列表。
+/// 这解决了"一个提供商只能配置一种模型"的问题：添加提供商时可以勾选多个模型，
+/// 并指定其中一个为默认模型。
+#[tauri::command]
+async fn save_provider(
+    state: tauri::State<'_, Arc<AppState>>,
+    name: String,
+    provider_type: String,
+    base_url: String,
+    model: String,
+    available_models: Vec<String>,
+    api_key: Option<String>,
+) -> Result<(), String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("提供商名称不能为空".to_string());
+    }
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err("提供商名称包含非法字符".to_string());
+    }
+
+    // 清洗模型列表：去掉空值与内部路由标记（__cncoder_auto__），并去重
+    let mut models: Vec<String> = Vec::new();
+    for m in available_models {
+        let m = m.trim().to_string();
+        if m.is_empty() || m == AUTO_MODEL_SELECT {
+            continue;
+        }
+        if !models.contains(&m) {
+            models.push(m);
+        }
+    }
+    if models.is_empty() {
+        return Err("请至少添加一个模型".to_string());
+    }
+
+    // 默认模型：优先使用用户指定的真实模型，否则取第一个
+    let default_model = if !model.trim().is_empty() && model.trim() != AUTO_MODEL_SELECT {
+        model.trim().to_string()
+    } else {
+        models[0].clone()
+    };
+    if !models.contains(&default_model) {
+        models.push(default_model.clone());
+    }
+
+    let mut config = state.config.write().await;
+
+    if let Some(entry) = config.general.providers.iter_mut().find(|p| p.name == name) {
+        // 更新已有提供商
+        entry.provider_type = provider_type;
+        entry.model = default_model.clone();
+        entry.available_models = models;
+        entry.base_url = if base_url.trim().is_empty() { None } else { Some(base_url.trim().to_string()) };
+    } else {
+        // 新增提供商
+        config.general.providers.push(ProviderEntry {
+            name: name.clone(),
+            provider_type,
+            model: default_model.clone(),
+            available_models: models,
+            api_key_env: None,
+            base_url: if base_url.trim().is_empty() { None } else { Some(base_url.trim().to_string()) },
+            secret_key_env: None,
+        });
+    }
+
+    // 更新 API Key（非空时覆盖）
+    if let Some(key) = api_key {
+        if !key.trim().is_empty() {
+            config.api_keys.insert(name.clone(), key.trim().to_string());
+        }
+    }
+
+    // 设为本提供商为默认提供商
+    config.general.default_provider = name.clone();
+    config.general.default_model = default_model.clone();
+
+    config.save().map_err(|e| format!("保存配置失败: {}", e))?;
+    drop(config);
+
     state.rebuild_router().await;
     Ok(())
 }
@@ -5383,8 +5526,13 @@ async fn set_config(
             // 同步更新 providers 列表中对应提供商的 model 字段和 available_models
             // 避免 ProviderEntry.model 与 default_model 不一致导致 rebuild_router 使用过期模型
             // （default_model 自身已独立持久化，list_available_models 会从内置/自定义模型列表返回）
+            //
+            // 关键修复：AUTO_MODEL_SELECT（__cncoder_auto__）是"让AI自行选择"的内部路由标记，
+            // 绝不是真实模型名。当聊天框选择"让AI自行选择"时前端会以 default_model 持久化该标记
+            // 用于重启后恢复选择状态，但绝不能把它写进提供商的 model / available_models，
+            // 否则 rebuild_router 会把它当成真实模型，导致 API 请求 model 字段变成 __cncoder_auto__。
             let provider_name = config.general.default_provider.clone();
-            if !provider_name.is_empty() {
+            if !provider_name.is_empty() && value != AUTO_MODEL_SELECT {
                 if let Some(entry) = config.general.providers.iter_mut().find(|p| p.name == provider_name) {
                     entry.model = value.clone();
                     // 仅当 available_models 非空时才追加默认模型。
@@ -5625,7 +5773,12 @@ async fn set_config(
             if let Some(entry) = entry {
                 entry.base_url = if value.is_empty() { None } else { Some(value) };
             } else {
-                let model = config.general.default_model.clone();
+                // 避免把 __cncoder_auto__ 内部标记当作真实模型写入提供商条目
+                let model = if config.general.default_model == AUTO_MODEL_SELECT {
+                    String::new()
+                } else {
+                    config.general.default_model.clone()
+                };
                 config.general.providers.push(ProviderEntry {
                     name: provider_name,
                     provider_type,
@@ -9673,6 +9826,7 @@ pub fn run() {
             reorder_providers,
             add_custom_provider,
             remove_custom_provider,
+            save_provider,
             test_connection,
             fetch_provider_models,
             // Hooks
