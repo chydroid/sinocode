@@ -61,12 +61,15 @@ export function stripTaskStepMarkers(content: string): string {
 /// 这类链接**没有链接文本**（`[]` 直接跟 `(`），react-markdown 将其渲染为
 /// 空 `<a href=""></a>`，浏览器以 U+FFFC（对象替换字符）占位，产生大量 `￼`。
 ///
-/// 匹配策略（四步，与后端 agent.rs::strip_empty_link_refs 保持一致）：
+/// 匹配策略（与后端 agent.rs::strip_empty_link_refs 保持一致）：
 /// 1. `[](content:...,file_path:...,intent:...)` 组合引用：内容可能含 `)`（HTML 属性），
 ///    匹配到非 HTML 续行的 `)` 后跟换行/行尾/下一个引用为止；
 /// 1b. content 简单引用（内部无 `)`），可能后跟同行文本（如 `[](content:abc) 完成`）；
 /// 2. 其他闭合空链接 `[](file_path:...)` 等；
-/// 3. 未闭合空链接（流中断截断，如 `[](path:csip-php/src/Core/Response`）匹配到行尾。
+/// 2b. 单方括号闭合变体（v1.0.131 修复）：模型退化输出 `[pattern:xxx|yyy)`、
+///    `[file_path:xxx)` 等仅含单个 `[` 的空链接伪语法（无 `](`），双括号正则匹配不到；
+/// 3. 未闭合空链接（流中断截断，如 `[](path:csip-php/src/Core/Response`）匹配到行尾；
+/// 3b. 单方括号未闭合变体 `[pattern:class TeacherController`（行尾）。
 /// 绝不影响有文本的正常链接 `[文本](url)` 或图片 `![alt](url)`。
 /// 同时移除 U+FFFC 隐式占位并折叠连续空行。
 export function stripEmptyLinkRefs(content: string): string {
@@ -77,8 +80,12 @@ export function stripEmptyLinkRefs(content: string): string {
     .replace(/\[\]\(content:[^)\n]*\)/g, "")
     // 2. 其他闭合空链接
     .replace(/\[\]\((?:file_path|intent|offset|path|pattern):[^)\n]*\)/g, "")
+    // 2b. 单方括号闭合变体（v1.0.131）
+    .replace(/\[(?:file_path|intent|offset|path|pattern|content):[^)\n]*\)/g, "")
     // 3. 未闭合空链接（流中断截断，匹配到行尾）
     .replace(/\[\]\([^)\n]*$/gm, "")
+    // 3b. 单方括号未闭合变体（v1.0.131，匹配到行尾）
+    .replace(/\[(?:file_path|intent|offset|path|pattern|content):[^)\n]*$/gm, "")
     // 移除 U+FFFC（对象替换字符，空锚点占位符）
     .replace(/\uFFFC/g, "");
   // 折叠 3 个及以上连续空行为 1 个空行，消除清洗后残留的大量空白

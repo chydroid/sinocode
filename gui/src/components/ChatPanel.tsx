@@ -36,6 +36,7 @@ import {
   splitSummaryContent,
   stripSummaryMarkers,
   stripTaskStepMarkers,
+  stripEmptyLinkRefs,
 } from "../utils/summary";
 import { extractFilePaths } from "./Editor";
 import {
@@ -181,11 +182,11 @@ const ReasoningBlock = memo(
             {expanded || !isLong ? (
               showCursor ? (
                 <>
-                  {block}
+                  {stripEmptyLinkRefs(block)}
                   <span className="streaming-cursor" />
                 </>
               ) : (
-                block
+                stripEmptyLinkRefs(block)
               )
             ) : (
               preview
@@ -344,7 +345,7 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
       <>
         {isStreaming ? (
           <p className="whitespace-pre-wrap">
-            {stripTaskStepMarkers(content)}
+            {stripTaskStepMarkers(stripEmptyLinkRefs(content))}
             <span className="streaming-cursor" />
           </p>
         ) : isSummary && summaryParts ? (

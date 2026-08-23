@@ -123,6 +123,37 @@ describe("stripEmptyLinkRefs", () => {
     const result = stripEmptyLinkRefs(input);
     expect(result).toBe("第一行\n\n第二行");
   });
+
+  it("移除单方括号闭合变体 [pattern:xxx|yyy)（v1.0.131）", () => {
+    const input = [
+      "让我继续检查代码质量：",
+      "",
+      "[pattern:TeacherController|advanced-clean|backupList)",
+      "[pattern:advanced-clean|教师管理)",
+      "[pattern:stuScoreBak)",
+      "",
+      "完成",
+    ].join("\n");
+    const result = stripEmptyLinkRefs(input);
+    expect(result).not.toContain("[pattern:");
+    expect(result).toContain("让我继续检查代码质量");
+    expect(result).toContain("完成");
+  });
+
+  it("移除单方括号未闭合变体 [pattern:class TeacherController（行尾）", () => {
+    const input = "让我检查关键功能：\n[pattern:class TeacherController\n[file_path:csip-php/src/Core/Response\n完成";
+    const result = stripEmptyLinkRefs(input);
+    expect(result).not.toContain("[pattern:class TeacherController");
+    expect(result).not.toContain("[file_path:csip-php/src/Core/Response");
+    expect(result).toContain("让我检查关键功能");
+    expect(result).toContain("完成");
+  });
+
+  it("保留有文本的方括号内容（非空链接伪语法）", () => {
+    const input = "参考 [pattern 说明](https://example.com) 与 [配置项](doc)";
+    const result = stripEmptyLinkRefs(input);
+    expect(result).toBe(input);
+  });
 });
 
 describe("preprocessMarkdown", () => {

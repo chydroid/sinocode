@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.131] - 2026-08-23
+
+### 修复
+- **模型空链接刷屏的「单方括号变体」未被识别（补漏）**：实测 mimo 模型除 `[](pattern:...)` 双括号外，还会输出仅含单个 `[` 的退化形式——`[pattern:xxx|yyy)`、`[file_path:xxx)`（grep 工具 pattern 参数复读）以及流中断截断的未闭合形式 `[pattern:class TeacherController`、`[file_path:csip-php/src/Core/Response`。v1.0.130 的清洗正则以 `[](file_path|...)` 开头，匹配不到这些单方括号形式，导致垃圾内容仍残留。现前后端同步补充清洗：
+  - 后端 `agent.rs::strip_empty_link_refs`：新增单方括号闭合变体 `[pattern:...` 与未闭合变体（`RegexBuilder.multi_line` 匹配到行尾）
+  - 前端 `summary.ts::stripEmptyLinkRefs`：同步补充 `[pattern:`/`[file_path:`/`[intent:`/`[offset:`/`[path:`/`[content:` 单方括号清洗
+  - 绝不影响有文本的正常链接 `[pattern 说明](https://...)`（含 `](` 的中括号内容）
+- **`detect_empty_link_spam` 只统计 `[](` 双括号**：模型输出单方括号 `[pattern:` 刷屏时检测失效，垃圾仍写入历史 → 反馈循环继续。现改为统计 `[](` 与 `[pattern:`/`[file_path:` 等单方括号总数，超过阈值（8 处）同样判定退化
+- **流式阶段 GUI 不理解空链接（补漏）**：v1.0.130 只在 `MarkdownRenderer`（单调/完成态）渲染前理解，但流式期间的实时文本（`ChatPanel` 的 `CollapsibleAssistantContent` 流式分支与 `ReasoningBlock` 思考段）走裸文本路径，海量 `[](...)`/`[pattern:...` 会实时刷屏，用户根本"看不下去"。现流式分支与思考段统一应用 `stripEmptyLinkRefs`，流式期间即干净
+
 ## [1.0.130] - 2026-08-23
 
 ### 修复

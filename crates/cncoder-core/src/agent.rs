@@ -9568,15 +9568,35 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .unwrap();
         // re1b：content 简单引用（内部无 `)`），可能后跟同行文本（如 `[](content:abc) 完成`）
         let re1b = regex::Regex::new(r"\[\]\(content:[^)\n]*\)").unwrap();
+        // re2：闭合空链接 `[](file_path:...)` 等
         let re2 = regex::Regex::new(r"\[\]\((?:file_path|intent|offset|path|pattern):[^)\n]*\)")
             .unwrap();
-        let re3 = regex::Regex::new(r"\[\]\([^)\n]*$").unwrap();
+        // re2s：单方括号闭合变体（v1.0.131 修复）——模型退化输出 `[pattern:xxx|yyy)`、
+        // `[file_path:xxx)` 等仅含单个 `[` 的空链接伪语法（无 `](`），原双括号正则匹配不到。
+        let re2s = regex::Regex::new(
+            r"\[(?:file_path|intent|offset|path|pattern|content):[^)\n]*\)",
+        )
+        .unwrap();
+        // re3：未闭合空链接（流中断截断）`[](path:...`，多行模式匹配到行尾
+        let re3 = regex::RegexBuilder::new(r"\[\]\([^)\n]*$")
+            .multi_line(true)
+            .build()
+            .unwrap();
+        // re3s：单方括号未闭合变体 `[pattern:class TeacherController`（行尾）
+        let re3s = regex::RegexBuilder::new(
+            r"\[(?:file_path|intent|offset|path|pattern|content):[^)\n]*$",
+        )
+        .multi_line(true)
+        .build()
+        .unwrap();
         let re4 = regex::Regex::new(r"\n{3,}").unwrap();
         let s = content.replace('\u{FFFC}', "");
         let s = re1.replace_all(&s, "").to_string();
         let s = re1b.replace_all(&s, "").to_string();
         let s = re2.replace_all(&s, "").to_string();
+        let s = re2s.replace_all(&s, "").to_string();
         let s = re3.replace_all(&s, "").to_string();
+        let s = re3s.replace_all(&s, "").to_string();
         re4.replace_all(&s, "\n\n").to_string()
     }
 
@@ -9660,12 +9680,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
     /// 检测模型退化的"空链接引用"刷屏（v1.0.130 修复根因）
     ///
-    /// mimo 等模型退化时把工具调用轨迹式语法 `[](...)` 逐条复读成数百行
-    /// （如 `[](pattern:class TeacherController)`、`[](path:csip-php/src/Core/Response`），
-    /// 每行内容不同，`detect_ngram_repetition` 无法捕获。这里统计 `[](` 空链接
-    /// 出现次数，超过 `EMPTY_LINK_SPAM_THRESHOLD` 判定为退化刷屏。
+    /// mimo 等模型退化时把工具调用轨迹式语法逐条复读成数百行
+    /// （如 `[](pattern:class TeacherController)`、`[](path:csip-php/src/Core/Response`、
+    /// `[pattern:xxx|yyy)`、`[pattern:class TeacherController`），每行内容不同，
+    /// `detect_ngram_repetition` 无法捕获。这里统计 `[](` 双括号空链接与
+    /// `[pattern:...` 单方括号变体（v1.0.131 修复）总数，超过
+    /// `EMPTY_LINK_SPAM_THRESHOLD` 判定为退化刷屏。
     fn detect_empty_link_spam(content: &str) -> bool {
-        content.matches("[](").count() >= EMPTY_LINK_SPAM_THRESHOLD
+        let double = content.matches("[](").count();
+        let single = ["[file_path:", "[intent:", "[offset:", "[path:", "[pattern:", "[content:"]
+            .iter()
+            .map(|k| content.matches(*k).count())
+            .sum::<usize>();
+        (double + single) >= EMPTY_LINK_SPAM_THRESHOLD
     }
 
     /// 去除最终回复中被模型重复输出的块（对标 MiMo-Code text-loop-recovery 的去重优化）。
@@ -16116,6 +16143,16 @@ mod tests {
         // 正常 Markdown 链接/图片不应误判
         let links = "参考[文档](https://example.com)和![图](https://example.com/img.png)，以及 `[](` 代码片段";
         assert!(!AgentLoop::detect_empty_link_spam(links), "正常链接不应误判");
+
+        // 单方括号变体刷屏（v1.0.131）：`[pattern:xxx|yyy)` 逐条复读也应判定为退化
+        let single_spam = (0..12)
+            .map(|i| format!("[pattern:pattern_{}|add|edit|delete)", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            AgentLoop::detect_empty_link_spam(&single_spam),
+            "单方括号 pattern 刷屏应判定为退化"
+        );
     }
 
     /// 测试 dedup_repeated_block 去重重复块
@@ -16249,6 +16286,37 @@ mod tests {
         assert!(!cleaned.contains("[](content:"), "应移除 content 空链接");
         assert!(cleaned.contains("现在创建视图"), "应保留前置正文");
         assert!(cleaned.contains("完成"), "应保留后置正文");
+    }
+
+    /// 测试单方括号空链接变体（v1.0.131 修复根因）
+    ///
+    /// mimo 模型退化时除 `[](pattern:...)` 双括号外，还会输出仅含单个 `[` 的
+    /// `[pattern:xxx|yyy)`、`[file_path:xxx)` 及未闭合的 `[pattern:class TeacherController`。
+    /// 双括号正则以 `[](file_path|...)` 开头，匹配不到这些单方括号形式，需补充清洗。
+    #[test]
+    fn test_strip_empty_link_refs_single_bracket() {
+        // 单方括号闭合形式（grep_search pattern 复读）
+        let input = concat!(
+            "让我检查关键功能：\n",
+            "[pattern:TeacherController|advanced-clean|backupList)\n",
+            "[pattern:advanced-clean|教师管理)\n",
+            "[pattern:stuScoreBak)\n",
+            "正常链接[pattern 说明](https://example.com)保留\n",
+            "完成",
+        );
+        let cleaned = AgentLoop::strip_empty_link_refs(input);
+        assert!(!cleaned.contains("[pattern:"), "应移除单方括号 pattern 空链接");
+        assert!(cleaned.contains("[pattern 说明](https://example.com)"), "应保留有文本链接");
+        assert!(cleaned.contains("让我检查关键功能"), "应保留前置正文");
+        assert!(cleaned.contains("完成"), "应保留后置正文");
+
+        // 单方括号未闭合形式（流中断截断）
+        let unclosed = "让我检查代码：\n[pattern:class TeacherController\n[file_path:csip-php/src/Core/Response\n完成";
+        let cleaned2 = AgentLoop::strip_empty_link_refs(unclosed);
+        assert!(!cleaned2.contains("[pattern:class TeacherController"), "应移除未闭合单方括号");
+        assert!(!cleaned2.contains("[file_path:csip-php/src/Core/Response"), "应移除未闭合 file_path");
+        assert!(cleaned2.contains("让我检查代码"), "应保留正文");
+        assert!(cleaned2.contains("完成"), "应保留结尾");
     }
 
     /// 测试流中断标记纳入截断判断（v1.0.129 修复根因）
