@@ -41,12 +41,17 @@ export interface ToastItem {
 }
 
 // ── 样式与图标映射 ──
-// 按 type 提供基础配色，category 在需要时覆盖图标
+// 统一采用深底 + 白字，避免浅色背景 + 深字在暗色主题下不清晰或被误认为是错误。
+// 语义色系（用户要求）：
+// - 成功：深绿底 + 白字
+// - 信息：深黄（琥珀）底 + 白字
+// - 错误：深红底 + 白字
+// - 警告：深橙黄底 + 白字（与信息同色系但更偏橙以区分）
 const TOAST_STYLES: Record<ToastType, string> = {
-  success: 'bg-success/90 text-black border-success',
-  error: 'bg-error/90 text-white border-error',
-  info: 'bg-accent-hover/90 text-white border-accent-hover',
-  warning: 'bg-warning/90 text-black border-warning',
+  success: "bg-[#1e7d32] text-white border-[#1e7d32]",
+  error: "bg-[#b91c1c] text-white border-[#b91c1c]",
+  info: "bg-[#b45309] text-white border-[#b45309]",
+  warning: "bg-[#ad7400] text-white border-[#ad7400]",
 };
 
 const TOAST_ICONS: Record<ToastType, React.ReactNode> = {

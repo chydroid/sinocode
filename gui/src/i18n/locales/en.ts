@@ -23,6 +23,14 @@ const en: TranslationDict = {
   "chat.replay.in_progress": "Replay in progress, please stop first",
   "chat.replay.speed": "Replay speed",
 
+  // Session tab right-click export
+  "chat.export.title": "Export: {title}",
+  "chat.export.html": "Export as HTML",
+  "chat.export.markdown": "Export as Markdown",
+  "chat.export.done": "Session exported",
+  "chat.export.failed": "Failed to export session",
+  "chat.export.empty": "This session has no messages to export",
+
   // Conversation history (second row dropdown)
   "chat.history": "Conversation History",
   "chat.history.empty": "No history yet",

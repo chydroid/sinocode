@@ -21,6 +21,14 @@ const zhCN = {
   "chat.replay.in_progress": "回放进行中，请先停止回放",
   "chat.replay.speed": "回放速度",
 
+  // 会话标签右键导出
+  "chat.export.title": "导出：{title}",
+  "chat.export.html": "导出为 HTML",
+  "chat.export.markdown": "导出为 Markdown",
+  "chat.export.done": "会话已导出",
+  "chat.export.failed": "导出会话失败",
+  "chat.export.empty": "该会话暂无消息可导出",
+
   // 对话历史（第二行下拉）
   "chat.history": "对话历史",
   "chat.history.empty": "暂无历史对话",

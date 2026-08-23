@@ -17,12 +17,12 @@ import {
   FiAtSign,
   FiLayers,
   FiTrash2,
-  FiRefreshCw,
   FiLoader,
   FiFile,
   FiMic,
   FiZap,
   FiClock,
+  FiDownload,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -54,6 +54,11 @@ import {
   MOCK_INJECTION_INTERVAL_MS,
 } from "../utils/mockStreamingReasoning";
 import { detectAtReference, getTypeCandidates } from "../utils/refAutocomplete";
+import {
+  sessionToMarkdown,
+  sessionToHtml,
+  downloadSession,
+} from "../utils/sessionExport";
 import { useI18n } from "../i18n";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { DiffPatchView } from "./DiffViewer";
@@ -1318,6 +1323,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [pendingQueueCount, setPendingQueueCount] = useState(0);
   const pendingQueueCountRef = useRef(0);
 
+  // 会话标签（D1/D2）右键导出菜单状态
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    x: number;
+    y: number;
+    session: ChatSession;
+  } | null>(null);
+
   // 语音输入状态（Web Speech API）
   const [isListening, setIsListening] = useState(false);
   const speechRecognitionRef = useRef<any>(null);
@@ -1425,43 +1437,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
   }, []);
 
-  // R15-F2: 会话消息刷新 — 利用之前未调用的 get_messages 命令，
-  // 当前端显示与后端不同步时（如外部修改），允许用户手动刷新。
-  const handleRefreshMessages = useCallback(async () => {
-    try {
-      const backendMessages = await invoke<Array<{
-        role: string;
-        content: string;
-        tool_calls?: Array<{ id: string; name: string; arguments: string }>;
-      }>>("get_messages");
-      if (!isMountedRef.current) return;
-      // 适配 SessionMessage 类型（get_messages 不返回 timestamp/model/tokensUsed，填默认值）
-      const sessionMessages = backendMessages.map((m) => ({
-        role: m.role,
-        content: m.content,
-        timestamp: new Date().toISOString(),
-        model: null,
-        tokensUsed: null,
-        toolCalls: null,
-      }));
-      setSessions((prev) =>
-        prev.map((s) =>
-          s.id === activeSessionId
-            ? {
-                ...s,
-                displayItems: displayItemsFromMessages(sessionMessages),
-                isLoading: false,
-                streamingAssistant: null,
-              }
-            : s
-        )
-      );
-      toast("success", "已从后端刷新会话消息");
-    } catch (e) {
-      toast("error", `刷新消息失败: ${e}`);
-    }
-  }, [activeSessionId]);
-
   // 语音输入切换（Web Speech API，中文识别）
   const handleToggleVoiceInput = useCallback(() => {
     console.log("[VoiceInput] 按钮点击, isListening=", isListening);
@@ -1512,7 +1487,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       console.error("[VoiceInput] onerror, error=", event.error, "message=", event.message ?? "");
       setIsListening(false);
       if (event.error === "not-allowed") {
-        toast("error", "请允许浏览器使用麦克风权限");
+        // 信息提示而非错误：这是引导用户授权的提示，不是失败；深黄底白字、
+        // 文案更详细、显示时长较默认 3000ms 长 50%（4500ms）
+        toast(
+          "info",
+          "需要麦克风权限才能使用语音输入。请点击浏览器地址栏左侧的麦克风图标，将权限改为“允许”后再次点击语音按钮重试。",
+          4500
+        );
       } else if (event.error !== "aborted" && event.error !== "no-speech") {
         toast("error", `语音识别错误: ${event.error}`);
       }
@@ -2391,7 +2372,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       }
     }
 
-    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    // 发送快捷键：Enter 发送（与主流 AI Coding 工具一致）；Shift+Enter 换行。
+    // 若 Shift 按下则不接管，textarea 走默认行为（插入换行）。
+    // @引用 / 斜杠补全弹窗打开时，Enter 已在上面分支用于选中补全并 return，
+    // 落到这里说明不在补全导航态，可安全发送。
+    if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       handleSend();
     }
@@ -2599,6 +2584,46 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     setSessions(remaining);
     if (activeSessionId === sessionId && remaining.length > 0) {
       setActiveSessionId(remaining[0].id);
+    }
+  };
+
+  // 会话标签右键：记录弹出位置与目标会话
+  const handleTabContextMenu = (
+    e: React.MouseEvent,
+    session: ChatSession
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    // 菜单紧凑贴近标签，避免超出视口底部被裁剪
+    const menu = 190;
+    const viewportH = window.innerHeight;
+    const x = Math.min(e.clientX, window.innerWidth - menu - 8);
+    const y = Math.min(e.clientY, viewportH - 150);
+    setTabContextMenu({ x: Math.max(0, x), y: Math.max(0, y), session });
+  };
+
+  // 导出当前打开会话
+  const handleExportTab = (
+    target: ChatSession,
+    format: "html" | "markdown"
+  ) => {
+    setTabContextMenu(null);
+    const items = target.displayItems;
+    if (!items || items.length === 0) {
+      toast("warning", t("chat.export.empty"));
+      return;
+    }
+    try {
+      const title = target.title || `会话-${target.id.slice(0, 8)}`;
+      const content =
+        format === "html"
+          ? sessionToHtml(title, items)
+          : sessionToMarkdown(title, items);
+      downloadSession(title, content, format === "html" ? "html" : "md");
+      toast("success", t("chat.export.done"));
+    } catch (err) {
+      console.error("导出会话失败:", err);
+      toast("error", `${t("chat.export.failed")}: ${err}`);
     }
   };
 
@@ -2938,6 +2963,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             aria-selected={session.id === activeSessionId}
             title={session.title}
             aria-label={session.title}
+            onContextMenu={(e) => handleTabContextMenu(e, session)}
             {...accessibleClick(() => {
               setActiveSessionId(session.id);
               if (!agent.isRunning) {
@@ -2997,6 +3023,49 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             </button>
           )}
       </div>
+
+      {/* 会话标签右键菜单（导出会话） */}
+      {tabContextMenu && (
+        <>
+          {/* 点击遮罩关闭菜单 */}
+          <div
+            className="fixed inset-0 z-[40]"
+            onClick={() => setTabContextMenu(null)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setTabContextMenu(null);
+            }}
+          />
+          <div
+            className="fixed z-[41] min-w-[190px] rounded-md border border-border bg-surface shadow-lg py-1"
+            style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
+          >
+            <div className="px-3 py-1.5 text-xs text-text-tertiary border-b border-border">
+              {t("chat.export.title").replace("{title}", tabContextMenu.session.title || "D")}
+            </div>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                handleExportTab(tabContextMenu.session, "html");
+              }}
+              className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-sm text-text hover:bg-surface-hover transition-colors"
+            >
+              <FiDownload className="w-4 h-4 text-accent" />
+              {t("chat.export.html")}
+            </button>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                handleExportTab(tabContextMenu.session, "markdown");
+              }}
+              className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-sm text-text hover:bg-surface-hover transition-colors"
+            >
+              <FiDownload className="w-4 h-4 text-accent" />
+              {t("chat.export.markdown")}
+            </button>
+          </div>
+        </>
+      )}
 
       {/* 第二行：当前对话名 + 右侧历史下拉箭头 */}
       <div className="flex items-center justify-between gap-2 pl-4 pr-2 py-1.5 border-b border-border bg-surface-active/30">
@@ -3337,16 +3406,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 aria-label="粘贴图片"
               >
                 <FiImage className="w-4 h-4" />
-              </button>
-              {/* R15-F2: 刷新会话消息（从后端重新拉取，解决显示不同步问题） */}
-              <button
-                type="button"
-                onClick={handleRefreshMessages}
-                className="p-1.5 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
-                title="从后端刷新会话消息"
-                aria-label="刷新消息"
-              >
-                <FiRefreshCw className="w-4 h-4" />
               </button>
               {/* DEV-only: 注入模拟流式推理事件，测试思考过程折叠/展开流畅性 */}
               {import.meta.env.DEV && (
