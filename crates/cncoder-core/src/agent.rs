@@ -228,6 +228,15 @@ const TEXT_NGRAM_MAX_RECOVERY: u32 = 2;
 /// 正常正文中 `[](` 空链接出现 1~2 次属模型习惯，8 次以上基本可判定为退化。
 const EMPTY_LINK_SPAM_THRESHOLD: usize = 8;
 
+/// JS 内省泄漏/未插值占位符退化阈值（v1.0.136）
+///
+/// 国产模型（mimo 等）在工具返回值拼接、模板插值时，常把未求值的 JS 语义直接
+/// 打在正文里：`undefined`、`NaN`、`[object Object]`，或残留未替换的 `${...}`
+/// 模板占位符。这些内容既不是有效信息也会让下游（Goal Gate）在残缺正文上误判。
+/// 只要最终回复出现 1 处这种独立泄漏（≥阈值）即判定退化，触发定向恢复重新生成。
+/// 正常正文很少会出现独立的 `undefined`/`NaN`/`[object Object]` 或 `${...}`。
+const JS_LEAK_SPAM_THRESHOLD: usize = 1;
+
 /// 任务总结输出规范（供空响应续写、最大迭代收尾等强制总结场景复用）
 ///
 /// 对标主流 AI 编程助手（如 TraeCN）的任务总结结构，明确要求按固定分区输出：
@@ -9354,6 +9363,41 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 }
             }
 
+            // ── JS 内省泄漏 / 未插值占位符退化（v1.0.136 修复根因）──
+            // 国产模型（mimo 等）会把 `${...}` 模板占位符或 `undefined`/`NaN`/
+            // `[object Object]` 直接打进最终回复（如「SSH 执行：undefined」）。
+            // 这类残缺内容既没价值，又会让下游 Goal Gate 在退化正文上误判
+            // （反复注入续写 → 收敛到超限收尾异常）。检测到即注入定向恢复，
+            // 让模型重新生成干净、完整的收尾。
+            let is_js_leak = Self::detect_js_leak_spam(&content);
+            if is_js_leak {
+                warn!(
+                    "检测到模型输出 JS 泄漏/未插值占位符，注入恢复提示（{} 处）",
+                    JS_LEAK_SPAM_THRESHOLD
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(
+                        "检测到模型输出泄漏的 undefined/占位符，已注入恢复提示".to_string(),
+                    ))
+                    .await;
+                if self.handle_text_ngram_recovery("js_leak").await? {
+                    self.transition_to(AgentState::BuildingPrompt, None);
+                    return Ok(());
+                } else {
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Error(
+                            "检测到模型输出泄漏的 undefined/占位符且恢复次数超限，任务终止".to_string(),
+                        ))
+                        .await;
+                    self.transition_to(AgentState::Error, Some(
+                        "模型输出 JS 泄漏（undefined/占位符），恢复次数超限".to_string(),
+                    ));
+                    return Ok(());
+                }
+            }
+
             // 任务意图检测已由上方的分类系统（StepClassification::TextToolCall）处理，
             // 此处不再重复检测。
 
@@ -9617,7 +9661,86 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 包裹性标记而非正文，写入历史前剥离，避免残留显示或进入下一轮反馈循环。
         let s = s.replace("<summary-start>", "").replace("</summary-end>", "");
         let s = s.replace("</summary-end", "");
+        // v1.0.136: 一并剥离 JS 内省泄漏/未插值占位符（undefined/NaN/[object Object]/`${...}`）
+        let s = Self::strip_js_leak_refs(&s);
         re4.replace_all(&s, "\n\n").to_string()
+    }
+
+    /// 剥离模型退化输出的 JS 内省泄漏与未插值模板占位符（v1.0.136 修复根因）
+    ///
+    /// 国产模型（mimo 等）在生成正文时会把 JS 运行时语义直接打出来：`undefined`、
+    /// `NaN`、`[object Object]`，或残留未求值的 `${...}` 模板占位符
+    /// （如「SSH 执行：undefined」秒变工具输出拼接失败的残留）。这些不是有效信息，
+    /// 且会让 Goal Gate 在残缺正文上误判。这里把它们从写入历史/展示的正文中剥离。
+    ///
+    /// **代码围栏感知**：只清理代码围栏（``` ``` ```）之外的正文字面量泄漏，围栏内的
+    /// `${...}`/`undefined` 等可能是合法代码片段，保持原样不误伤。只剥离独立成词的
+    /// 泄漏值（词边界），不破坏正常文本里含这些字母的单词（如 `undefined_variable`）。
+    ///
+    /// 围栏检测按 ```` ``` ```` 分隔符切分（奇偶切换里外），而非踩单个反引号——
+    /// 否则围栏内的内联代码（如 `` `${name}` ``、`` `undefined_variable` ``）也会被
+    /// 奇偶翻转误判为围栏外而被剥掉。内联单/双反引号不参与围栏判定。
+    fn strip_js_leak_refs(content: &str) -> String {
+        // 未求值的模板占位符 `${xxx}`（可能嵌套，保守匹配到第一个 `}`）
+        let re_placeholder = regex::Regex::new(r"\$\{[^{}]*\}").unwrap();
+        // 独立成词的 JS 泄漏值（词边界，多行下一步步匹配）
+        let re_undefined = regex::RegexBuilder::new(r"\bundefined\b")
+            .multi_line(true)
+            .build()
+            .unwrap();
+        let re_nan = regex::RegexBuilder::new(r"\bNaN\b")
+            .multi_line(true)
+            .build()
+            .unwrap();
+        // `[object Object]`（整体匹配）
+        let re_obj = regex::Regex::new(r"\[object\s+Object\]").unwrap();
+
+        const FENCE: &str = "```";
+        let parts: Vec<&str> = content.split(FENCE).collect();
+        let mut out = String::with_capacity(content.len());
+        for (i, part) in parts.iter().enumerate() {
+            if i % 2 == 0 {
+                // 围栏外：剥离泄漏
+                let s = re_placeholder.replace_all(part, "").to_string();
+                let s = re_undefined.replace_all(&s, "").to_string();
+                let s = re_nan.replace_all(&s, "").to_string();
+                let s = re_obj.replace_all(&s, "").to_string();
+                out.push_str(&s);
+            } else {
+                // 围栏内：保留原样
+                out.push_str(part);
+            }
+            if i + 1 < parts.len() {
+                out.push_str(FENCE);
+            }
+        }
+        out
+    }
+
+    /// 检测模型退化的"JS 内省泄漏/未插值占位符"（v1.0.136 修复根因）
+    ///
+    /// 国产模型常把 `${...}` 模板占位符或 `undefined`/`NaN`/`[object Object]` 等
+    /// 泄漏值直接写入最终回复正文（如「SSH 执行：undefined」）。统计**代码围栏之外**
+    /// 的这些独立泄漏出现次数，达到 `JS_LEAK_SPAM_THRESHOLD` 判定为退化，触发定向恢复
+    /// 让模型重新生成，而非让残缺内容被当作最终回复展示给用户。围栏内的 `${}`/
+    /// `undefined` 视为合法代码，不参与判定。
+    fn detect_js_leak_spam(content: &str) -> bool {
+        let re_undefined = regex::Regex::new(r"\bundefined\b").unwrap();
+        let re_nan = regex::Regex::new(r"\bNaN\b").unwrap();
+        let mut count = 0usize;
+        // 按 ``` ``` ``` 围栏分隔符切分（奇偶切换里外），内联反引号不参与判定
+        const FENCE: &str = "```";
+        let parts: Vec<&str> = content.split(FENCE).collect();
+        for (i, part) in parts.iter().enumerate() {
+            if i % 2 != 0 {
+                continue; // 围栏内跳过
+            }
+            count += part.matches("${").count();
+            count += re_undefined.find_iter(part).count();
+            count += re_nan.find_iter(part).count();
+            count += part.matches("[object Object]").count();
+        }
+        count >= JS_LEAK_SPAM_THRESHOLD
     }
 
     /// 清洗会话历史中所有 assistant 消息正文的空链接伪语法与 U+FFFC（v1.0.130 修复根因）
@@ -9793,6 +9916,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
              检测到你的输出包含大量 `[](file_path:...)` / `[](pattern:...)` / `[](content:...)` 等空链接伪语法。\n\
              请立即停止输出这类内容。引用文件或代码位置时，直接用普通文本路径或 Markdown 代码块。\n\
              请重新组织你的回复，输出真正有用的分析内容。\n\
+             </system-reminder>".to_string()
+        } else if reason == "js_leak" {
+            // JS 内省泄漏/未插值占位符退化：定向提示（v1.0.136 修复根因）
+            "<system-reminder>\n\
+             检测到你的输出包含未求值的模板占位符（如 `${...}`）或泄漏的 `undefined`、`NaN`、`null`、\
+             `[object Object]` 等无意义值（例如「SSH 执行：undefined」）。\n\
+             请不要再输出这类内容。需要给出实际值时，请写出真实、具体的内容；不要使用占位符或 `undefined`。\n\
+             请重新组织你的回复，输出完整、清晰、可用的最终结果。\n\
              </system-reminder>".to_string()
         } else if attempt == 1 {
             // 首次：REMIND 提示（温和）
@@ -10032,7 +10163,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         if content_trimmed.len() < 500 {
             let question_signals = [
                 "你能提供", "请告诉我", "请提供", "我需要更多信息",
-                "你能确认", "请问", "需要你提供",
+                "你能确认", "请问", "需要你提供", "告诉我", "请告知", "麻烦你",
                 "can you provide", "please provide", "i need more info",
                 "could you tell", "please clarify",
             ];
@@ -10044,6 +10175,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             let ends_with_question =
                 content_trimmed.ends_with('?') || content_trimmed.ends_with('？');
             if ends_with_question || question_count >= 2 {
+                // v1.0.136: 执行型任务中模型已动过手（tool_call_count>0），现向用户
+                // 索要必要信息（澄清/要我提供…）时，视为「等待用户输入」的正常停点，
+                // 放行（Completed）把问题呈现给用户，避免被误判为「未完成」而反复注入
+                // 续写提示、直到超限收尾异常。仅当模型一开始就抛问题（未调工具=敷衍）
+                // 才仍判未完成注入续写。
+                if self.state.tool_call_count > 0 {
+                    info!("Goal Gate：模型向用户澄清信息（等待用户输入），允许停止");
+                    return GoalGateVerdict::Completed;
+                }
                 self.state.goal_gate_react_count += 1;
                 return GoalGateVerdict::NeedsMoreWork(
                     "你的回复主要是提问。请基于现有信息继续执行任务，\
@@ -10083,6 +10223,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                  请继续使用工具执行任务，全部完成后再输出最终总结。"
                     .to_string(),
             );
+        }
+
+        // 7.7 执行型任务中模型向用户索要必要信息（未以 ? 结尾）→ 等待用户输入，允许停止
+        // 与规则 6 互补：模型已动过手（tool_call_count>0）后，若明确请求用户提供某信息
+        // （如「请检查以上配置后告诉我具体是哪个链接404，我帮你排查」），这是真正在等
+        // 用户回答的正常停点，而非"未完成"。若不拦截，会先落入本函数下方的规则 7.6
+        // （已调工具但无标准总结）被判未完成、注入续写提示，最终循环到 MAX_GOAL_REACT
+        // 超限收尾异常（用户看到"任务可能未完成"刷屏后任务突兀结束）。
+        let strong_ask_signals = [
+            "告诉我", "请告诉我", "请提供", "请告知", "麻烦你告诉我", "你帮我确认",
+            "请你确认", "你来确认", "请你提供", "需要你提供", "还是请你", "请你看看",
+            "麻烦你", "please tell me", "please provide", "could you tell me",
+            "can you provide",
+        ];
+        let has_strong_ask = self.state.tool_call_count > 0
+            && content_trimmed.len() < 500
+            && strong_ask_signals.iter().any(|s| content_lower.contains(*s));
+        if has_strong_ask {
+            info!(
+                "Goal Gate：模型向用户索要必要信息（等待用户输入），允许停止（第 {}/{} 次反应）",
+                self.state.goal_gate_react_count, MAX_GOAL_REACT
+            );
+            return GoalGateVerdict::Completed;
         }
 
         // 7.6 已执行真实任务但最终回复既无标准总结、也无自然完成信号 → 判未完成
@@ -15713,6 +15876,34 @@ mod tests {
         assert_eq!(verdict, GoalGateVerdict::Completed);
     }
 
+    /// 测试 Goal Gate 规则 7.7：已调用工具后向用户索要必要信息 → 等待用户输入放行（v1.0.136）
+    ///
+    /// 对应真实聊天记录场景：模型已排查完给出配置结论，末尾以「请检查以上配置后
+    /// 告诉我具体是哪个链接404，我帮你排查。」等待用户反馈，这是正常停点，不应被
+    /// 误判为「未完成」注入续写提示。
+    #[tokio::test]
+    async fn test_goal_gate_awaits_user_input_after_work() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.config.max_iterations = 50;
+        agent.state.iteration = 2;
+        agent.state.tool_call_count = 5; // 本任务已调用过工具（执行类任务）
+        agent.messages.push(ChatMessage::user("帮我排查 /hero 页面 404 的问题"));
+
+        let content = concat!(
+            "伪静态规则：宝塔面板 → 网站设置 → 伪静态 → 选择 thinkphp 或自定义。\n",
+            "mod_rewrite 模块：SSH 执行：开启重写模块。\n",
+            "请检查以上配置后告诉我具体是哪个链接404（如 /register、/hero 等），我帮你排查。"
+        );
+        let verdict = agent.goal_gate_check(&content).await;
+        assert_eq!(
+            verdict,
+            GoalGateVerdict::Completed,
+            "模型等用户反馈应放行，不应注入续写提示"
+        );
+        assert_eq!(agent.state.goal_gate_react_count, 0, "不应增加续写反应计数");
+    }
+
     /// 测试 request_needs_tools 启发式
     #[test]
     fn test_request_needs_tools() {
@@ -16446,6 +16637,58 @@ mod tests {
         assert!(!cleaned2.contains("[file_path:csip-php/src/Core/Response"), "应移除未闭合 file_path");
         assert!(cleaned2.contains("让我检查代码"), "应保留正文");
         assert!(cleaned2.contains("完成"), "应保留结尾");
+    }
+
+    /// 测试剥离 JS 内省泄漏/未插值占位符（v1.0.136 修复根因）
+    ///
+    /// 对应真实聊天记录退化场景：国产模型在正文给出排查步骤时，
+    /// 直接打出「mod_rewrite 模块：SSH 执行：undefined」这类 JS 泄漏值，
+    /// 或残留 `${...}` 占位符。清洗后应删除泄漏值、保留正文，且代码围栏内的
+    /// `undefined`/`${...}`（合法代码）不被误伤。
+    #[test]
+    fn test_strip_js_leak_refs() {
+        let input = concat!(
+            "伪静态规则：宝塔面板 → 网站设置 → 伪静态 → 选择 thinkphp 或自定义\n",
+            "mod_rewrite 模块：SSH 执行：undefined\n",
+            "参数值=${replace_token}\n",
+            "请检查以上配置后告诉我具体是哪个链接404，我帮你排查。\n\n",
+            "```js\n",
+            "const foo = undefined;\n",
+            "const bar = `${name}`;\n",
+            "```\n",
+        );
+        let cleaned = AgentLoop::strip_js_leak_refs(input);
+        // 正文泄漏值被删、其后正文保留
+        assert!(!cleaned.contains("SSH 执行：undefined"), "应移除正文中的 undefined 泄漏");
+        assert!(!cleaned.contains("参数值=${replace_token}"), "应移除正文中的未插值占位符");
+        assert!(cleaned.contains("伪静态规则"), "应保留配置正文");
+        assert!(cleaned.contains("mod_rewrite 模块：SSH 执行："), "应保留泄漏值后的正文");
+        assert!(cleaned.contains("请检查以上配置后告诉我"), "应保留提问正文");
+        // 代码围栏内的 undefined/占位符视为合法代码，保持原样
+        assert!(cleaned.contains("const foo = undefined;"), "代码围栏内的 undefined 应保留");
+        assert!(cleaned.contains("const bar = `${name}`;"), "代码围栏内的占位符应保留");
+    }
+
+    /// 测试 JS 泄漏退化检测（v1.0.136 修复根因）
+    ///
+    /// 正文（围栏外）出现 `undefined`/`NaN`/`${...}` 即判定退化，触发定向恢复；
+    /// 但代码围栏内的同形内容视为合法代码，不参与判定。
+    #[test]
+    fn test_detect_js_leak_spam() {
+        let clean = concat!(
+            "已完成伪静态配置排查。\n",
+            "```js\nconst x = undefined;\n```\n",
+        );
+        assert!(!AgentLoop::detect_js_leak_spam(clean), "围栏内泄漏不应判定");
+
+        let leaked = "mod_rewrite 模块：SSH 执行：undefined。\n请检查其余配置。";
+        assert!(AgentLoop::detect_js_leak_spam(leaked), "正文独立 undefined 应判定");
+
+        let occupied = "参数=${flag}未插值";
+        assert!(AgentLoop::detect_js_leak_spam(occupied), "正文占位符应判定");
+
+        let mixed = concat!("排查失败，返回 NaN。\n", "```js\nconst m = NaN;\n```\n");
+        assert!(AgentLoop::detect_js_leak_spam(mixed), "围栏外 NaN 应判定");
     }
 
     /// 测试流中断标记纳入截断判断（v1.0.129 修复根因）

@@ -160,7 +160,37 @@ describe("stripEmptyLinkRefs", () => {
     const result = stripEmptyLinkRefs(input);
     expect(result).toBe(input);
   });
+
+  it("剥离 JS 内省泄漏/未插值占位符（v1.0.136 修复根因，对应聊天记录 undefined 场景）", () => {
+    const input = concatMarkdown(
+      "伪静态规则：宝塔面板 → 网站设置 → 伪静态 → 选择 thinkphp 或自定义。",
+      "mod_rewrite 模块：SSH 执行：undefined",
+      "参数值=${replace_token}",
+      "请检查以上配置后告诉我具体是哪个链接404，我帮你排查。"
+    );
+    const result = stripEmptyLinkRefs(input);
+    expect(result).not.toContain("SSH 执行：undefined");
+    expect(result).not.toContain("参数值=${replace_token}");
+    expect(result).toContain("伪静态规则");
+    expect(result).toContain("mod_rewrite 模块：SSH 执行：");
+    expect(result).toContain("请检查以上配置后告诉我");
+  });
+
+  it("JS 泄漏清洗为代码围栏感知：围栏内合法代码不被误删（与后端 strip_js_leak_refs 一致）", () => {
+    const input =
+      "排查脚本如下：\n```js\nconst foo = undefined;\nconst s = `${name}`;\n```\n正文残留一个 undefined。";
+    const result = stripEmptyLinkRefs(input);
+    expect(result).toContain("const foo = undefined;");
+    expect(result).toContain("const s = `${name}`;");
+    // 围栏外的独立 undefined 被删除
+    expect(result).not.toContain("残留一个 undefined");
+    expect(result).toContain("排查脚本如下");
+  });
 });
+
+function concatMarkdown(...lines: string[]): string {
+  return lines.join("\n");
+}
 
 describe("preprocessMarkdown", () => {
   it("标题 ### 后无空格时补空格", () => {

@@ -55,6 +55,32 @@ export function stripTaskStepMarkers(content: string): string {
     .replace(/\[task-current \d+\]/g, "");
 }
 
+/// 剥离 JS 内省泄漏 / 未插值模板占位符（与后端 strip_js_leak_refs 一致的代码围栏感知版）
+///
+/// mimo 等国产模型会把 `${...}` 占位符或 undefined/NaN/null/[object Object]
+/// 直接打进正文（如「mod_rewrite 模块：SSH 执行：undefined」）。仅在代码围栏
+/// （``` ``` ```）之外清洗，围栏内这些字面量可能是合法代码（`const x = undefined;`），
+/// 保留原样不误伤。按围栏分隔符切分（奇偶切换里外），内联单/双反引号不参与判定，
+/// 因此不会像按单反引号切分那样被 `` `${name}` `` 翻转奇偶而误删图表内代码。
+function stripJsLeakOutsideFence(content: string): string {
+  const parts = content.split("```");
+  const out: string[] = new Array(parts.length);
+  for (let i = 0; i < parts.length; i++) {
+    let p = parts[i];
+    if (i % 2 === 0) {
+      // 围栏外：剥离泄漏；每次新建 /g 正则避免 lastIndex 共享副作用
+      p = p
+        .replace(/\$\{[^{}]*\}/g, "")
+        .replace(/\bundefined\b/gi, "")
+        .replace(/\bnull\b/gi, "")
+        .replace(/\bNaN\b/g, "")
+        .replace(/\[object\s+Object\]/gi, "");
+    }
+    out[i] = p;
+  }
+  return out.join("```");
+}
+
 /// 移除模型退化输出的"空链接引用"伪语法与对象替换字符（U+FFFC）。
 ///
 /// mimo 等模型在正文中复读工具调用轨迹式语法：
@@ -89,7 +115,10 @@ export function stripEmptyLinkRefs(content: string): string {
     // 3b. 单方括号未闭合变体（v1.0.131，匹配到行尾）
     .replace(/\[(?:file_path|intent|offset|path|pattern|content):[^)\n]*$/gm, "")
     // 移除 U+FFFC（对象替换字符，空锚点占位符）
-    .replace(/\uFFFC/g, "");
+  s = s.replace(/\uFFFC/g, "");
+  // v1.0.136: 剥离 JS 内省泄漏 / 未插值模板占位符（与后端 strip_js_leak_refs
+  // 保持一致的代码围栏感知：只清围栏外正文，围栏内合法代码不变）
+  s = stripJsLeakOutsideFence(s);
   // 折叠 3 个及以上连续空行为 1 个空行，消除清洗后残留的大量空白
   s = s.replace(/\n{3,}/g, "\n\n");
   return s;
