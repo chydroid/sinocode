@@ -1660,6 +1660,7 @@ mod tests {
                 added_at: "2026-01-01T00:00:00Z".to_string(),
                 last_updated: "2026-01-01T00:00:00Z".to_string(),
             }],
+            manifest_cache: std::collections::HashMap::new(),
         };
         let changed = config.migrate_legacy().await;
         assert!(changed, "迁移应检测到变更");
@@ -1682,6 +1683,7 @@ mod tests {
                 added_at: "2026-01-01T00:00:00Z".to_string(),
                 last_updated: "2026-01-01T00:00:00Z".to_string(),
             }],
+            manifest_cache: std::collections::HashMap::new(),
         };
         let changed = config.migrate_legacy().await;
         assert!(changed);
@@ -1705,6 +1707,7 @@ mod tests {
                 added_at: "2026-01-01T00:00:00Z".to_string(),
                 last_updated: "2026-01-01T00:00:00Z".to_string(),
             }],
+            manifest_cache: std::collections::HashMap::new(),
         };
         let _ = config.migrate_legacy().await;
         // 用户自定义源应保留

@@ -7,13 +7,13 @@ import type { editor, IRange } from "monaco-editor";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FiX, FiCircle, FiCode, FiCheck, FiXCircle, FiFolder, FiSearch, FiTerminal, FiZap, FiInfo, FiChevronRight, FiChevronLeft, FiColumns, FiAlignJustify, FiPlus, FiMinus, FiEye, FiSave, FiLock, FiUnlock, FiLink } from "react-icons/fi";
-import ReactMarkdown from "react-markdown";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { useInlineCompletion } from "../hooks/useInlineCompletion";
 import { useTheme } from "../hooks/useTheme";
 import { accessibleClick } from "../utils/a11y";
 import { InlineEditInput, InlineEditDiff } from "./InlineEditInput";
+import { MarkdownRenderer } from "./MarkdownRenderer";
 import ReferencesWidget, { type ReferenceItem } from "./ReferencesWidget";
 import type { DiagnosticItem } from "./ProblemsPanel";
 import { sortTabsForDisplay } from "../utils/editorTabs";
@@ -114,26 +114,11 @@ function FilePreview({
   htmlPreviewUrl: string | null;
 }) {
   if (language === "markdown") {
+    // 共享完整渲染管线（GFM 表格/任务列表/删除线 + 代码高亮 + Mermaid + 列表徽标），
+    // 与聊天消息渲染质量一致；文件是真实 Markdown，不做 AI 输出格式修复（preprocess=false）
     return (
       <div className="h-full overflow-auto bg-surface px-6 py-4">
-        <div
-          className="prose prose-invert prose-sm max-w-none
-            font-light leading-[1.7]
-            [&_p]:my-2.5 [&_p]:leading-[1.7]
-            [&_ul]:my-2.5 [&_ol]:my-2.5
-            [&_li]:my-1 [&_li]:leading-[1.6]
-            [&_h1]:mt-4 [&_h1]:mb-2 [&_h1]:font-normal [&_h1]:text-base
-            [&_h2]:mt-3.5 [&_h2]:mb-2 [&_h2]:font-normal [&_h2]:text-sm
-            [&_h3]:mt-3 [&_h3]:mb-1.5 [&_h3]:font-medium [&_h3]:text-sm
-            [&_pre]:my-3 [&_pre]:rounded-lg
-            [&_code]:font-light
-            [&_blockquote]:my-3 [&_blockquote]:leading-[1.7] [&_blockquote]:border-l-2 [&_blockquote]:border-accent/40 [&_blockquote]:pl-3 [&_blockquote]:text-text-secondary
-            [&_a]:text-accent [&_a]:no-underline hover:[&_a]:underline
-            [&_hr]:my-4 [&_hr]:border-border
-          "
-        >
-          <ReactMarkdown>{content}</ReactMarkdown>
-        </div>
+        <MarkdownRenderer content={content} />
       </div>
     );
   }

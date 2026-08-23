@@ -8118,7 +8118,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ) -> usize {
         let is_truncated = finish_reason
             .as_deref()
-            .map(|r| matches!(r, "max_tokens" | "length" | "max_output_tokens"))
+            .map(|r| {
+                matches!(
+                    r,
+                    "max_tokens" | "length" | "max_output_tokens" | "stream_interrupted"
+                )
+            })
             .unwrap_or(false);
         if !is_truncated || tool_calls.is_empty() {
             return 0;
@@ -9225,7 +9230,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 // R-LOOP-DEDUP: 优先尝试去重——若模型把同一段内容（如"完成摘要"）连续重复
                 // 输出（后半≈前半），去重后直接作为最终回复继续，避免重复内容污染对话历史，
                 // 也省去一次无谓重跑。
-                if let Some(deduped) = Self::dedup_repeated_block(&content) {
+                //
+                // 放行条件收紧：保留的前半必须不是任务中途的意图叙述。若前半以
+                // 「让我检查…」等意图短语开头，说明模型是在任务执行中途陷入重复
+                // （而非输出最终总结时重复），保留的前半不是合格的最终回复——直接
+                // 放行会让残缺内容被当作最终回复、任务被静默终止。此时回退到注入
+                // 恢复提示让模型重新推理。
+                let deduped = Self::dedup_repeated_block(&content);
+                let dedup_releasable = deduped
+                    .as_ref()
+                    .map(|d| !Self::starts_with_task_intent(d))
+                    .unwrap_or(false);
+
+                if dedup_releasable {
+                    let deduped = deduped.unwrap_or_default();
                     warn!(
                         "检测到模型输出重复，已自动去重并继续（{} 字符 → {} 字符）",
                         content.len(),
@@ -9238,21 +9256,40 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         ))
                         .await;
                     content = deduped;
-                } else if self.handle_text_ngram_recovery().await? {
-                    self.transition_to(AgentState::BuildingPrompt, None);
-                    return Ok(());
                 } else {
-                    // 恢复次数超限 → 终止任务
-                    let _ = self
-                        .event_tx
-                        .send(AgentStreamEvent::Error(
-                            "检测到模型输出异常重复且恢复次数超限，任务终止".to_string(),
-                        ))
-                        .await;
-                    self.transition_to(AgentState::Error, Some(
-                        "模型输出异常重复（N-gram），恢复次数超限".to_string(),
-                    ));
-                    return Ok(());
+                    // 去重不可用（无重复块）或保留的前半是任务中途意图叙述：
+                    // 先用去重结果（若可用）替换历史中最后一条 assistant 消息，
+                    // 避免重复内容继续占据上下文，再注入恢复提示重新推理。
+                    if let Some(d) = &deduped {
+                        if let Some(last) = self.messages.last_mut() {
+                            if last.role == "assistant"
+                                && matches!(&last.content, MessageContent::Text(t) if t == &content)
+                            {
+                                last.content = MessageContent::text(d.clone());
+                                warn!(
+                                    "已将历史中的重复输出替换为去重内容（{} 字符 → {} 字符）",
+                                    content.len(),
+                                    d.len()
+                                );
+                            }
+                        }
+                    }
+                    if self.handle_text_ngram_recovery().await? {
+                        self.transition_to(AgentState::BuildingPrompt, None);
+                        return Ok(());
+                    } else {
+                        // 恢复次数超限 → 终止任务
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::Error(
+                                "检测到模型输出异常重复且恢复次数超限，任务终止".to_string(),
+                            ))
+                            .await;
+                        self.transition_to(AgentState::Error, Some(
+                            "模型输出异常重复（N-gram），恢复次数超限".to_string(),
+                        ));
+                        return Ok(());
+                    }
                 }
             }
 
@@ -9409,6 +9446,42 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         .any(|s| content_lower.starts_with(s));
 
         starts_with_intent
+    }
+
+    /// 检查内容开头是否是任务意图短语（如"让我检查…"、"I need to…"）
+    ///
+    /// 与 `looks_like_task_intent` 的区别：后者附带 500 字符长度限制（长内容通常是
+    /// 最终回复），而本函数专用于把关"这段内容是任务中途的意图叙述而非最终回复"
+    /// ——典型场景是 N-gram 去重后保留的前半、以及流截断后残留的输出：它们以
+    /// 「让我…」开头，明显是模型打算继续工作而非收尾总结。
+    ///
+    /// 只检查开头前 80 个字符：避免长文本中部偶现的"完成/总结"等关键词导致漏判，
+    /// 同时排除本身就是总结性开头的表达（如"让我总结一下…"）。
+    fn starts_with_task_intent(content: &str) -> bool {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let head: String = trimmed.chars().take(80).collect();
+        let head_lower = head.to_lowercase();
+
+        // 开头本身是总结性表达（合法的最终回复开头）→ 不算任务意图
+        let summary_starts = [
+            "让我总结", "让我回顾", "总结一下", "以上就是", "以下是",
+            "let me summarize", "let me conclude", "summary:", "conclusion:",
+        ];
+        if summary_starts.iter().any(|s| head_lower.starts_with(s)) {
+            return false;
+        }
+
+        [
+            "让我", "我需要", "我将", "我来", "我先", "我准备",
+            "接下来我", "首先我", "让我先", "我需要先",
+            "let me", "i need to", "i will ", "i'll ", "i'm going to",
+            "first, let me", "i should",
+        ]
+        .iter()
+        .any(|s| head_lower.starts_with(s))
     }
 
     /// 检测文本中的 ngram 重复模式
@@ -9780,6 +9853,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     );
                 }
             }
+        }
+
+        // 7.5 内容以任务意图短语开头（如「让我检查…」）→ 显然不是最终回复
+        // 流截断/中断或重复去重后的残缺内容可能被分类为 Final，但以意图短语
+        // 开头说明模型本打算继续工作。放行会导致任务被静默终止（无总结、无后续
+        // 工具调用），因此注入续写提示强制回到循环。
+        if Self::starts_with_task_intent(content_trimmed) {
+            self.state.goal_gate_react_count += 1;
+            warn!(
+                "Goal Gate：最终回复以任务意图开头（第 {}/{} 次反应），注入续写提示",
+                self.state.goal_gate_react_count, MAX_GOAL_REACT
+            );
+            return GoalGateVerdict::NeedsMoreWork(
+                "你的回复以任务意图开头（如「让我…」），这不是最终总结。\
+                 请继续使用工具执行任务，全部完成后再输出最终总结。"
+                    .to_string(),
+            );
         }
 
         // 8. 默认 → Completed
@@ -12023,6 +12113,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         if idle_missed_count > MAX_IDLE_RETRIES {
                             // 超过最大重试次数，放弃等待
                             warn!("流式响应 idle 超时达到最大重试次数 {}，终止流式收集", MAX_IDLE_RETRIES);
+                            // 与流错误中断同样处理：标记不完整，交由下游续写/过滤
+                            if finish_reason.is_none() {
+                                finish_reason = Some("stream_interrupted".to_string());
+                            }
                             break;
                         }
                         continue; // 重试，等待下一个 chunk
@@ -12199,6 +12293,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         return Err(CoreError::ModelError(format!(
                             "流式响应在收到任何数据前失败: {}", e
                         )));
+                    }
+                    // 流以错误中断且未收到 finish_reason：标记为 stream_interrupted，
+                    // 让下游把本次输出当作"不完整"处理（截断续写 / 损坏 tool_call 过滤），
+                    // 避免残缺内容被当作正常完成导致任务静默终止。
+                    if finish_reason.is_none() {
+                        finish_reason = Some("stream_interrupted".to_string());
+                        let msg = format!("流式响应中断（{}），已收集内容将尝试自动续写", e);
+                        warn!("{}", msg);
+                        if let Err(_) = self.event_tx.try_send(AgentStreamEvent::Warning(msg)) {
+                            tracing::trace!("流中断 Warning 事件因通道满被丢弃");
+                        }
                     }
                     break;
                 }
@@ -12394,11 +12499,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// - `max_output_tokens`：Anthropic 风格的截断
     /// - `incomplete`：部分 provider 使用的截断标志
     /// - `trunc`：部分 provider 使用的截断标志
+    /// - `stream_interrupted`：流以错误/idle 超时中断且未收到 finish_reason（本地标记）
     fn is_truncated_finish_reason(finish_reason: &Option<String>) -> bool {
         match finish_reason.as_deref() {
             Some(r) => matches!(
                 r,
-                "length" | "max_tokens" | "max_output_tokens" | "incomplete" | "trunc"
+                "length"
+                    | "max_tokens"
+                    | "max_output_tokens"
+                    | "incomplete"
+                    | "trunc"
+                    | "stream_interrupted"
             ),
             None => false,
         }
@@ -15883,6 +15994,65 @@ mod tests {
 第三行：执行了编译命令，构建过程顺利通过。
 第四行：最终输出文件已生成，任务完成。";
         assert!(AgentLoop::dedup_repeated_block(normal).is_none());
+    }
+
+    /// 测试 starts_with_task_intent 识别任务意图开头
+    #[test]
+    fn test_starts_with_task_intent() {
+        // 任务中途的意图叙述（本函数的核心识别目标）
+        assert!(AgentLoop::starts_with_task_intent("让我检查高级试题清理功能："));
+        assert!(AgentLoop::starts_with_task_intent(
+            "让我检查成绩备份功能的实现：\n[](file_path:csip-php/src/Models/Score.php)"
+        ));
+        assert!(AgentLoop::starts_with_task_intent("我需要先读取配置文件，然后修改设置"));
+        assert!(AgentLoop::starts_with_task_intent("Let me check the score backup feature"));
+        assert!(AgentLoop::starts_with_task_intent("接下来我会修改管理员控制器"));
+
+        // 最终回复（非任务意图）
+        assert!(!AgentLoop::starts_with_task_intent("任务完成，已修复所有问题"));
+        assert!(!AgentLoop::starts_with_task_intent("让我总结一下完成的工作：修复了三处 bug"));
+        assert!(!AgentLoop::starts_with_task_intent("让我回顾本次修改的全部内容"));
+        assert!(!AgentLoop::starts_with_task_intent("## 任务完成"));
+        assert!(!AgentLoop::starts_with_task_intent("以上就是本次修改的全部内容"));
+        assert!(!AgentLoop::starts_with_task_intent(""));
+    }
+
+    /// 回归测试：任务中途陷入重复的输出去重后不应被放行为最终回复
+    ///
+    /// 用户场景（v1.0.129 修复根因）：模型输出「让我检查高级试题清理功能：」后陷入
+    /// 重复（后半≈前半），流中断后 tool_calls 为空被分类为 Final，去重保留的前半
+    /// 是任务中途叙述，旧逻辑直接放行 → Goal Gate 默认放行 → 任务静默终止。
+    /// 新逻辑要求去重内容不以意图短语开头才允许放行为最终回复。
+    #[test]
+    fn test_dedup_result_with_task_intent_not_releasable() {
+        let mut repetitive = String::new();
+        for _ in 0..8 {
+            repetitive.push_str(
+                "让我检查高级试题清理功能\n[](file_path:csip-php/src/Controllers/Admin\n",
+            );
+        }
+        let deduped = AgentLoop::dedup_repeated_block(&repetitive)
+            .expect("重复内容应能去重");
+        assert!(
+            AgentLoop::starts_with_task_intent(&deduped),
+            "去重保留的前半以「让我检查…」开头，应被识别为任务中途意图而非最终回复"
+        );
+    }
+
+    /// 测试流中断标记纳入截断判断（v1.0.129 修复根因）
+    ///
+    /// 流以错误/idle 超时中断且未收到 finish_reason 时，collect_stream 本地标记为
+    /// stream_interrupted；该标记必须被 is_truncated_finish_reason 识别，才能触发
+    /// 自动续写，避免残缺输出被当作正常完成。
+    #[test]
+    fn test_stream_interrupted_is_truncated() {
+        assert!(AgentLoop::is_truncated_finish_reason(&Some(
+            "stream_interrupted".to_string()
+        )));
+        assert!(AgentLoop::is_truncated_finish_reason(&Some("length".to_string())));
+        assert!(AgentLoop::is_truncated_finish_reason(&Some("max_tokens".to_string())));
+        assert!(!AgentLoop::is_truncated_finish_reason(&None));
+        assert!(!AgentLoop::is_truncated_finish_reason(&Some("stop".to_string())));
     }
 
     /// 测试 Checkpoint Rebuild 增强版的 generate_progress_summary 包含任务树状态
