@@ -425,6 +425,44 @@ describe("appendEvents", () => {
     expect(stats[0].content).toContain("1 次工具调用");
   });
 
+  it("竞态回归：总结跨多批次累积时，done 批次保留完整总结而非截断", () => {
+    // 模拟真实竞态：总结正文跨多个 rAF 批次流式累积在 streamingAssistant 中，
+    // 最后一批含少量 token + inference_complete + session_stats + done。
+    // 修复前若 streamingAssistant 被提前清空，最后一批只有末尾几个 token，
+    // 且 inference_complete 因 hasPendingContent=true 跳过完整内容，总结被截断。
+    // 修复后 streamingAssistant 原样传入，完整总结应保留为一条 assistant 消息。
+    const batch1 = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "帮我完成重构" }),
+      makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "edit_file", success: true }),
+      makeEvent({ type: "token", content: "## 任务完成\n\n**完成的功能**：重构核心模块" }),
+      makeEvent({ type: "token", content: "\n**修改的文件**：src/core.rs、src/lib.rs" }),
+    ]);
+    // 此时 streamingAssistant 已累积大部分总结
+    expect(batch1.streaming?.content).toContain("重构核心模块");
+
+    // 最后一批：末尾 token + inference_complete（完整内容）+ session_stats + done
+    const result = appendEvents(batch1.items, batch1.streaming, new Map(), [
+      makeEvent({ type: "token", content: "\n**结论**：任务完成" }),
+      makeEvent({
+        type: "inference_complete",
+        content: "## 任务完成\n\n**完成的功能**：重构核心模块\n**修改的文件**：src/core.rs、src/lib.rs\n**结论**：任务完成",
+        has_tool_calls: false,
+      }),
+      makeEvent({ type: "session_stats", tool_call_count: 1, iteration_count: 2 }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    // 完整总结应合并为一条 assistant 消息，而非被截断成末尾碎片
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0].content).toContain("重构核心模块");
+    expect(assistants[0].content).toContain("**结论**：任务完成");
+    expect(assistants[0].content.trimStart().startsWith("<summary-start>")).toBe(true);
+    expect(result.streaming).toBeNull();
+  });
+
   it("真实流式场景：多轮会话中纯问答轮次不注入 <summary-start>", () => {
     // 第一轮：工具调用式任务（含总结）
     const turn1 = appendEvents([], null, new Map(), [

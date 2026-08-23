@@ -139,12 +139,31 @@ struct McpServersFile {
 pub struct PluginCompatLayer {
     /// 项目根目录
     project_root: PathBuf,
+    /// 用户主目录覆盖（测试隔离用）；None 时使用系统真实主目录
+    home_dir: Option<PathBuf>,
 }
 
 impl PluginCompatLayer {
     /// 创建新的插件兼容层
     pub fn new(project_root: PathBuf) -> Self {
-        Self { project_root }
+        Self {
+            project_root,
+            home_dir: None,
+        }
+    }
+
+    /// 指定用户主目录（测试隔离用），避免加载真实 ~/.cncoder 下的全局插件/Skills
+    #[cfg(test)]
+    pub(crate) fn with_home(project_root: PathBuf, home_dir: PathBuf) -> Self {
+        Self {
+            project_root,
+            home_dir: Some(home_dir),
+        }
+    }
+
+    /// 返回用户主目录：优先使用覆盖值，否则回退到系统真实主目录
+    fn home_dir(&self) -> Option<PathBuf> {
+        self.home_dir.clone().or_else(dirs::home_dir)
     }
 
     /// 加载 .claude/ 目录中的所有插件
@@ -812,7 +831,7 @@ impl PluginCompatLayer {
             self.project_root.join(".cncoder").join("plugins"),
             self.project_root.join(".claude").join("plugins"),
         ];
-        let user_bases = if let Some(home) = dirs::home_dir() {
+        let user_bases = if let Some(home) = self.home_dir() {
             vec![
                 home.join(".cncoder").join("plugins"),
                 home.join(".claude").join("plugins"),
@@ -873,7 +892,7 @@ impl PluginCompatLayer {
     ///
     /// 全局 Skills 对所有项目生效，项目级同名 Skills 会覆盖全局 Skills。
     async fn load_global_skills(&self) -> PluginResult<Vec<Skill>> {
-        let home_dir = match dirs::home_dir() {
+        let home_dir = match self.home_dir() {
             Some(dir) => dir,
             None => {
                 debug!("无法获取用户主目录，跳过全局 Skills 加载");
@@ -922,7 +941,7 @@ impl PluginCompatLayer {
     ///
     /// 全局 Hooks 对所有项目生效，项目级同名 Hooks 会覆盖全局 Hooks。
     async fn load_global_hooks(&self) -> PluginResult<Vec<Hook>> {
-        let home_dir = match dirs::home_dir() {
+        let home_dir = match self.home_dir() {
             Some(dir) => dir,
             None => {
                 debug!("无法获取用户主目录，跳过全局 Hooks 加载");
@@ -1235,7 +1254,8 @@ mod tests {
     #[tokio::test]
     async fn test_load_all_with_both_dirs() {
         let dir = create_test_dir("both").await;
-        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let home = tempfile::tempdir().unwrap();
+        let layer = PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
         let plugin = layer.load_all().await.unwrap();
 
         // CNCODER.md 优先于 CLAUDE.md
@@ -1252,7 +1272,8 @@ mod tests {
     #[tokio::test]
     async fn test_load_empty_dir() {
         let dir = create_test_dir("empty").await;
-        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let home = tempfile::tempdir().unwrap();
+        let layer = PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
         let plugin = layer.load_all().await.unwrap();
 
         assert!(plugin.project_instructions.is_none());
@@ -1437,7 +1458,8 @@ mod tests {
         )
         .unwrap();
 
-        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let home = tempfile::tempdir().unwrap();
+        let layer = PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
         let plugin = layer.load_all().await.unwrap();
         assert_eq!(plugin.mcp_servers.len(), 1);
         assert!(plugin.mcp_servers.contains_key("filesystem"));

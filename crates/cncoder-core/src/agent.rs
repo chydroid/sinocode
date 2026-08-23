@@ -1322,7 +1322,7 @@ pub struct AgentLoopConfig {
     /// 与 `inference_timeout_secs`（总超时）解耦：
     /// - `inference_timeout_secs` 保护单次 LLM 调用的总时长
     /// - `stream_idle_timeout_secs` 保护流式响应的活跃度
-    /// 默认 60 秒，0 表示禁用 idle 超时（仅使用总超时）。
+    /// 默认 180 秒，0 表示禁用 idle 超时（仅使用总超时）。
     #[serde(default = "default_stream_idle_timeout_secs")]
     pub stream_idle_timeout_secs: u64,
 
@@ -1373,12 +1373,12 @@ fn default_max_consecutive_no_content_iterations() -> u64 {
 
 /// `thinking_only_timeout_secs` 的默认值（供 serde 属性使用）
 fn default_thinking_only_timeout_secs() -> u64 {
-    60
+    180
 }
 
 /// `stream_idle_timeout_secs` 的默认值（供 serde 属性使用）
 fn default_stream_idle_timeout_secs() -> u64 {
-    60
+    180
 }
 
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）

@@ -2052,14 +2052,25 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 当 stopInference 被调用但后端未发出新事件时（如 abort 后无残余事件），
   // 上面的 useEffect 会因 events 无增长而早返回，导致 isLoading 永远为 true、spinner 永久旋转。
   // 此 effect 确保无论是否有新事件，isRunning=false 时都会清理 loading 状态。
+  // 注意：清理时把残留的流式内容冲刷为正式消息，而非直接丢弃——正常完成路径
+  // 已由 done 事件（useAgent 同步冲刷）处理，此处兜底异常终止/超时等无终止事件的场景。
   useEffect(() => {
     if (!agent.isRunning) {
       setSessions((prev) =>
-        prev.map((session) =>
-          session.isLoading
-            ? { ...session, isLoading: false, streamingAssistant: null }
-            : session
-        )
+        prev.map((session) => {
+          if (!session.isLoading) return session;
+          const sa = session.streamingAssistant;
+          if (sa && (sa.content || sa.reasoning)) {
+            const flushed = flushStreamingToItem(sa, new Date().toISOString());
+            return {
+              ...session,
+              isLoading: false,
+              displayItems: [...session.displayItems, flushed],
+              streamingAssistant: null,
+            };
+          }
+          return { ...session, isLoading: false, streamingAssistant: null };
+        })
       );
       runningSessionIdRef.current = null;
     }

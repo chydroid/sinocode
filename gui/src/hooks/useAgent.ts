@@ -311,16 +311,23 @@ export function useAgent() {
             break;
           case "error":
             isRunningRef.current = false;
-            setIsRunning(false);
+            // 同步冲刷 pending 事件（含 error）：确保终止事件在 isRunning=false 触发
+            // 的前端清理（ChatPanel 会清空 streamingAssistant）之前被 appendEvents 处理，
+            // 否则流式累积的正文会被丢弃——任务结束实时看不到总结，重开软件才可见。
             push(streamEvent);
+            flush();
+            setIsRunning(false);
             break;
           case "warning":
             push(streamEvent);
             break;
           case "done":
             isRunningRef.current = false;
-            setIsRunning(false);
+            // 同上：done 事件必须与最后一批 token/InferenceComplete 一起在
+            // streamingAssistant 被清理前冲刷，保证总结完整写入 displayItems。
             push(streamEvent);
+            flush();
+            setIsRunning(false);
             break;
           default:
             console.warn("未知 agent 事件类型:", agentEvent.event_type);

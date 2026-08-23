@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.137] - 2026-08-23
+
+### 修复
+- **任务正常完成时实时看不到总结（重开软件才可见）**：任务结束前界面不输出任何总结内容，关闭再打开软件后完整总结才出现。根因是前端竞态——后端把总结通过 `Token` 事件流式发送，前端累积在 `streamingAssistant`；但 `done`/`error` 终止事件到达时 `useAgent` 立即复位 `isRunning`，而终止事件本身经 rAF 延迟到下一帧才被 `appendEvents` 处理，期间 ChatPanel 的清理 effect 看到 `isRunning=false` 直接把 `streamingAssistant` 置空，尚未冲刷进消息列表的总结被丢弃。现修复：
+  - `useAgent`：`done`/`error` 事件改为**同步冲刷** pending 事件后再复位 `isRunning`，确保终止事件在 `streamingAssistant` 被清理前被处理，总结完整写入消息列表
+  - `ChatPanel`：清理 effect 不再直接丢弃残留流式内容，而是冲刷为正式消息，兜底异常终止/超时等无终止事件的场景
+- **流式响应空闲超时（60 秒无数据）过于苛刻**：`stream_idle_timeout_secs`（流式推理 idle 超时）与 `thinking_only_timeout_secs`（纯思考超时）默认值由 60 秒提升到 180 秒，避免模型思考/工具执行较长时被误判为连接中断而反复重试
+- **`cncoder-plugins` 空目录测试在装有全局插件的机器上失败**：`load_all` 会合并 `~/.cncoder/plugins` 下的全局插件，测试假设空环境导致 `test_load_empty_dir` 断言 `skills.is_empty()` 失败。现 `PluginCompatLayer` 支持指定 home 目录（测试隔离用），相关 `load_all` 测试改用临时 home，不再受真实用户目录影响
+
 ## [1.0.136] - 2026-08-23
 
 ### 修复
