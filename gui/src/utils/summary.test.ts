@@ -64,6 +64,12 @@ describe("stripSummaryMarkers", () => {
     const result = stripSummaryMarkers("<summary-start>\n## 任务完成\n<summary-end>");
     expect(result).toBe("## 任务完成\n");
   });
+
+  it("兼容残缺的 </summary-end（缺 >，流中断截断/模型退化）", () => {
+    const result = stripSummaryMarkers("<summary-start>\n## 任务完成\n结论 已完成\n</summary-end");
+    expect(result).toBe("## 任务完成\n结论 已完成\n");
+    expect(result).not.toContain("</summary-end");
+  });
 });
 
 describe("stripTaskStepMarkers", () => {

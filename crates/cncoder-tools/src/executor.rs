@@ -5987,6 +5987,12 @@ async fn execute_search_content_with_ripgrep(
        .arg("-e")
        .arg(pattern);
 
+    // 排除各类依赖/构建/版本控制目录，避免在巨大目录上长时间扫描导致工具"卡住"。
+    // 保留 rg 默认行为（尊重 .gitignore/.ignore），仅额外排除常见大目录；
+    // 不传 --hidden/--no-ignore，避免把隐藏目录也扫进来放大扫描量。
+    cmd.arg("--glob")
+       .arg("!**/{.git,.svn,.hg,node_modules,vendor,target,build,dist,out,bin,obj,.venv,venv,__pycache__,dist-newstyle,.cargo,.next}/**");
+
     // 如果指定了 glob 过滤，添加文件类型过滤
     if let Some(glob_pattern) = file_glob {
         // rg 的 --glob 参数不支持 **/* 格式，需要转换
@@ -5998,7 +6004,16 @@ async fn execute_search_content_with_ripgrep(
 
     cmd.arg(search_dir);
 
-    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+    // 超时保护：rg 扫描超大目录可能很慢甚至挂起。此前 `cmd.output().await`
+    // 无超时，用户观察到 search_content「运行中」永远不结束。用 60 秒超时，
+    // 超时返回明确的错误提示而非让界面一直转圈。
+    let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+        .await
+        .map_err(|_| ToolError::TimeoutError(format!(
+            "search_content 搜索 '{}' 超时（60秒），可能目录过大或包含海量文件；请缩小搜索范围",
+            pattern
+        )))?
+        .map_err(|e| ToolError::ExecutionFailed {
         tool: "search_content".to_string(),
         message: format!("执行 ripgrep 失败: {}", e),
     })?;
@@ -11320,6 +11335,10 @@ async fn execute_grep_with_ripgrep(
        .arg("-e")
        .arg(pattern);
 
+    // 排除常见大目录，避免在巨大目录上长时间扫描导致工具"卡住"
+    cmd.arg("--glob")
+       .arg("!**/{.git,.svn,.hg,node_modules,vendor,target,build,dist,out,bin,obj,.venv,venv,__pycache__,dist-newstyle,.cargo,.next}/**");
+
     if case_insensitive {
         cmd.arg("-i");
     }
@@ -11333,7 +11352,13 @@ async fn execute_grep_with_ripgrep(
 
     cmd.arg(search_dir);
 
-    let output = cmd.output().await.map_err(|e| ToolError::ExecutionFailed {
+    let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+        .await
+        .map_err(|_| ToolError::TimeoutError(format!(
+            "grep_search 搜索 '{}' 超时（60秒），可能目录过大或包含海量文件；请缩小搜索范围",
+            pattern
+        )))?
+        .map_err(|e| ToolError::ExecutionFailed {
         tool: "grep_search".to_string(),
         message: format!("执行 ripgrep 失败: {}", e),
     })?;

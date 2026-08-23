@@ -9461,6 +9461,21 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         false
     }
 
+    /// 提取任务总结正文：`<summary-start>` 与 `</summary-end>`（含残缺缺 `>`）之间的内容。
+    /// 无 `<summary-start>` 标签时返回整个内容（此时正文即全部回复）。
+    fn extract_summary_body(content: &str) -> &str {
+        let start = content
+            .find("<summary-start>")
+            .map(|i| i + "<summary-start>".len())
+            .unwrap_or(0);
+        let rest = &content[start..];
+        let end = rest
+            .find("</summary-end")
+            .map(|i| start + i)
+            .unwrap_or(content.len());
+        &content[start..end]
+    }
+
     /// 检测模型输出是否看起来像要执行任务但没有实际工具调用
     ///
     /// 借鉴 MiMo-Code 的 autoContinueInvalidOutput 机制：
@@ -9597,6 +9612,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let s = re2s.replace_all(&s, "").to_string();
         let s = re3.replace_all(&s, "").to_string();
         let s = re3s.replace_all(&s, "").to_string();
+        // re5：残缺/多余的任务总结标签。模型在流中断或退化时可能输出缺 `>` 的
+        // `</summary-end`、多余的 `<summary-start>`/`</summary-end>`，这些是
+        // 包裹性标记而非正文，写入历史前剥离，避免残留显示或进入下一轮反馈循环。
+        let s = s.replace("<summary-start>", "").replace("</summary-end>", "");
+        let s = s.replace("</summary-end", "");
         re4.replace_all(&s, "\n\n").to_string()
     }
 
@@ -9957,9 +9977,41 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             );
         }
 
-        // 4. 强完成信号 → Completed
+        // 4. 强完成信号 → 检查总结质量后再放行
         // 复用已有的 detect_task_completion 检测强完成信号
         if Self::detect_task_completion(content_trimmed) {
+            // 4.1 总结质量检查：模型可能输出含 `<summary-start>`/`## 任务完成`
+            // 标题但正文只有一句结论的"敷衍总结"（如「结论 所有缺失功能已补全，
+            // 系统功能完整。」），用户看不到具体完成内容，感觉"不是完整的结尾"。
+            // 此时判定未完成，注入续写提示要求按分区补全总结。
+            let body = Self::extract_summary_body(content_trimmed).trim();
+            let body_len = body.chars().count();
+            let has_sections = [
+                "**完成", "**修改", "**新增", "**测试", "**验证", "**问题",
+                "**遗留", "**结论", "完成的功能", "修改的文件", "新增的文件",
+                "测试与验证", "遇到的问题", "遗留事项", "后续建议",
+            ]
+            .iter()
+            .any(|s| body.contains(*s));
+            // 正文过短（< 40 字符）且无任何分区标题 → 敷衍总结，判未完成
+            if body_len < 40 && !has_sections {
+                self.state.goal_gate_react_count += 1;
+                warn!(
+                    "Goal Gate：强完成信号但总结正文过短（{} 字符、无分区），判定敷衍总结（第 {}/{} 次反应）",
+                    body_len, self.state.goal_gate_react_count, MAX_GOAL_REACT
+                );
+                return GoalGateVerdict::NeedsMoreWork(
+                    format!(
+                        "你的任务总结过于简短，只有一句结论，用户看不到具体完成内容。\
+                         请用 `<summary-start>` 和 `</summary-end>` 包裹的方式重新输出规范总结，\
+                         正文以 `## 任务完成` 为标题，按分区说明：**完成的功能/模块**、\
+                         **修改/新增的文件**（关键路径+改动要点）、**测试与验证**、\
+                         **遇到的问题与解决**、**遗留事项/后续建议**、**结论**。\
+                         没有的分区可省略，但至少要有完成内容与文件改动。"
+                    )
+                    .to_string(),
+                );
+            }
             return GoalGateVerdict::Completed;
         }
 
@@ -15528,9 +15580,37 @@ mod tests {
         agent.state.iteration = 2;
 
         let verdict = agent
-            .goal_gate_check("我已经完成了所有工作。任务完成。")
+            .goal_gate_check(
+                "<summary-start>\n## 任务完成\n**完成的功能**：创建 hello.py\n**修改的文件**：main.py\n**结论**：任务完成\n</summary-end>",
+            )
             .await;
         assert_eq!(verdict, GoalGateVerdict::Completed);
+    }
+
+    /// 测试 Goal Gate 拦截"敷衍总结"：强完成信号但正文只有一句结论、无分区
+    ///
+    /// 模型可能输出含 `<summary-start>`/`## 任务完成` 标题但正文极短的总结
+    /// （如「结论 所有缺失功能已补全，系统功能完整。」），用户看不到具体完成
+    /// 内容。此时应判定未完成，注入续写提示要求按分区补全。
+    #[tokio::test]
+    async fn test_goal_gate_rejects_short_summary() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.config.max_iterations = 50;
+        agent.state.iteration = 2;
+        agent.state.tool_call_count = 3; // 已调用过工具
+
+        let verdict = agent
+            .goal_gate_check(
+                "<summary-start>\n## 任务完成\n结论 所有缺失功能已补全，系统功能完整。\n</summary-end>",
+            )
+            .await;
+        match verdict {
+            GoalGateVerdict::NeedsMoreWork(_) => {
+                assert_eq!(agent.state.goal_gate_react_count, 1);
+            }
+            other => panic!("期望 NeedsMoreWork，得到 {:?}", other),
+        }
     }
 
     /// 测试 Goal Gate 检测内容过短
@@ -17370,7 +17450,7 @@ mod tests {
         let provider = MockQueueProvider::new(vec![
             MockQueueProvider::ask_user_response(),
             MockQueueProvider::text_response(
-                "完成\n<summary-start>\n## 任务完成\n已完成\n</summary-end>",
+                "完成\n<summary-start>\n## 任务完成\n**完成的功能**：给出建议\n**结论**：已完成\n</summary-end>",
             ),
         ]);
         let mut agent = create_test_agent(provider);
