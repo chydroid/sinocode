@@ -229,6 +229,7 @@ export interface AgentStreamEvent {
   output_tokens?: number;
   cost_usd?: number;
   context_usage_ratio?: number;
+  context_capacity?: number;
   model_name?: string;
   diff_preview?: string;
   tools?: Array<{ tool_name: string; risk_level: string; args: string }>;

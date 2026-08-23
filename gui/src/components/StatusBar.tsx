@@ -305,7 +305,10 @@ export default function StatusBar({
 
         {/* 迭代进度 */}
         {currentIteration !== undefined && maxIterations !== undefined && (
-          <span className="flex items-center gap-1">
+          <span
+            className="flex items-center gap-1"
+            title={`迭代次数：${currentIteration}/${maxIterations}`}
+          >
             <span className="text-text-tertiary">Iter:</span>
             <span>
               {currentIteration}/{maxIterations}

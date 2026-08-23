@@ -220,6 +220,24 @@ const MAX_TASK_BACKOFF_SECS: u64 = 30;
 /// cncoder 将 Text Loop 和 N-gram 检测合并为统一的恢复流程。
 const TEXT_NGRAM_MAX_RECOVERY: u32 = 2;
 
+/// 任务总结输出规范（供空响应续写、最大迭代收尾等强制总结场景复用）
+///
+/// 对标主流 AI 编程助手（如 TraeCN）的任务总结结构，明确要求按固定分区输出：
+/// 完成的功能/模块、修改/新增的文件、测试验证、遇到的问题、遗留事项与结论。
+/// 同时强调与上文保持一致但不重复堆砌，避免出现「重复提示 + 重复结论」。
+const TASK_SUMMARY_INSTRUCTION: &str = "\
+请立即用 `<summary-start>` 和 `</summary-end>` 包裹的方式输出规范 Markdown 总结：\
+正文用 `## 任务完成` 作标题，先单独一行输出 `<summary-start>`，最后单独一行输出 `</summary-end>`。\
+总结正文按以下分区结构化呈现（没有的内容可省略该分区），一行一类、分区清晰：\n\
+- **完成的功能/模块**：一行一类，列出本轮实际完成的工作\n\
+- **修改/新增的文件**：列出关键文件路径及改动要点（可从工具调用历史获取）\n\
+- **测试与验证**：说明已验证或待验证的内容\n\
+- **遇到的问题与解决**：如遇阻碍简述原因与处理方式；无则省略\n\
+- **遗留事项/后续建议**：未完成或建议下一步做的事；全部完成则省略\n\
+- **结论**：一句话概括最终状态\n\
+要求：与上文已输出的内容保持一致但不重复堆砌；列表结束后若有结束语，必须先空一行再独立成段，\
+禁止把结束语粘贴在最后一个列表项后面或紧邻的下一行。";
+
 /// E2: 连续工具调用失败次数上限（Mistake Limits）
 ///
 /// 对标 Cline v3.76 的 mistake limits。工具执行失败（success=false 或 Err）
@@ -677,6 +695,9 @@ pub enum AgentStreamEvent {
         /// 上下文使用率（0.0-1.0）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_usage_ratio: Option<f64>,
+        /// 上下文窗口总容量（Token），与 context_usage_ratio 同源，用于前端展示「已用/总容量」
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_capacity: Option<usize>,
         /// 使用的模型名称
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_name: Option<String>,
@@ -8698,9 +8719,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             )))
                             .await;
                         self.messages.push(ChatMessage::user(
-                            "请继续执行任务。如果你已经完成了任务，请用 `<summary-start>` 和 `</summary-end>` 包裹的方式输出规范 Markdown 总结（`## 任务完成` 标题 + 列表/加粗分区）总结完成的内容；\
-                             列表结束后若有结束语，必须先空一行再独立成段，禁止把结束语粘贴在最后一个列表项后面或紧邻的下一行；\
-                             如果任务还未完成，请使用工具继续工作。",
+                            "请继续执行任务。如果任务还未完成，请使用工具继续工作；如果任务已完成，请立即按以下规范输出总结。\n\n".to_string()
+                                + TASK_SUMMARY_INSTRUCTION,
                         ));
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
@@ -8814,7 +8834,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             if let Some(cost) = cost_usd {
                 self.state.total_cost_usd += cost;
             }
-            let context_usage_ratio = Some(self.context.usage_ratio());
+            // 用模型 API 实际返回的输入 Token 计算上下文使用率（比内部静态估算更真实，多轮后不再恒为 1%-2%）
+            let context_usage_ratio = prompt_tokens
+                .map(|pt| self.context.usage_ratio_for_prompt(pt as usize))
+                .or_else(|| Some(self.context.usage_ratio()));
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::InferenceComplete {
@@ -8826,6 +8849,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     cache_creation_tokens,
                     cost_usd,
                     context_usage_ratio,
+                    context_capacity: Some(self.context.builder().budget().total_capacity),
                     model_name: Some(model_name),
                     created_at: Some(chrono::Utc::now()),
                 })
@@ -9153,7 +9177,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             if let Some(cost) = cost_usd {
                 self.state.total_cost_usd += cost;
             }
-            let context_usage_ratio = Some(self.context.usage_ratio());
+            // 用模型 API 实际返回的输入 Token 计算上下文使用率（比内部静态估算更真实，多轮后不再恒为 1%-2%）
+            let context_usage_ratio = prompt_tokens
+                .map(|pt| self.context.usage_ratio_for_prompt(pt as usize))
+                .or_else(|| Some(self.context.usage_ratio()));
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::InferenceComplete {
@@ -9165,6 +9192,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     cache_creation_tokens,
                     cost_usd,
                     context_usage_ratio,
+                    context_capacity: Some(self.context.builder().budget().total_capacity),
                     model_name: Some(model_name),
                     created_at: Some(chrono::Utc::now()),
                 })
@@ -9398,6 +9426,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 按空白字符分割为词（支持中英文混合）
         let words: Vec<&str> = content.split_whitespace().collect();
+
+        // 过滤无实义词 token：仅由符号/emoji/标点/数字构成的 token（如 ✅、→、|、---）
+        // 不参与 n-gram 计算。结构化表格/清单常含大量重复的 ✅ 等符号，若计入会造成误判，
+        // 使模型在输出正常结论时被误注入恢复提示（表现为反复注入「Text Loop Recovery」并
+        // 重复输出结论）。保留至少含一个字母/汉字的 token 作为真正的重复检测单元。
+        let words: Vec<&str> = words
+            .iter()
+            .copied()
+            .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
+            .collect();
         if words.len() < 20 {
             return false;
         }
@@ -13474,10 +13512,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 self.state.max_iterations_nudge_injected = true;
                 // 注入收尾提示
                 let nudge = format!(
-                    "你已达到最大迭代次数（{}轮）。请立即用 `<summary-start>` 和 `</summary-end>` 包裹的方式输出规范 Markdown 总结（`## 任务完成` 标题 + 列表/加粗分区，一行一类）总结你的工作进度，\
-                     如果任务已完成请给出最终结果；如果未完成，请说明已完成的部分\
-                     和剩余的工作。列表结束后若有结束语，必须先空一行再独立成段，禁止把结束语粘贴在最后一个列表项后面或紧邻的下一行。不要再调用工具。",
-                    self.config.max_iterations
+                    "你已达到最大迭代次数（{}轮），请立即收尾。{} 不要再调用工具。",
+                    self.config.max_iterations,
+                    TASK_SUMMARY_INSTRUCTION
                 );
                 self.messages.push(ChatMessage::user(&nudge));
                 // 回到 BuildingPrompt 让模型生成最终回复
@@ -15772,6 +15809,38 @@ mod tests {
     fn test_detect_ngram_repetition_short_text() {
         assert!(!AgentLoop::detect_ngram_repetition("短文本"));
         assert!(!AgentLoop::detect_ngram_repetition("this is a short text"));
+    }
+
+    /// 回归测试：结构化表格中的重复符号（如 ✅）不应触发循环检测
+    ///
+    /// 用户场景：模型输出「检查完成」结论，表格中每行都带 ✅，旧实现把连续重复的 ✅
+    /// 计入 3-gram 导致误判为输出循环，反复注入「Text Loop Recovery」恢复提示，
+    /// 表现为重复提示、重复结论。过滤纯符号 token 后不应误报。
+    #[test]
+    fn test_detect_ngram_repetition_ignores_symbol_tokens() {
+        let mut conclusion = String::from("检查完成，两个项目功能已完全对齐：\n");
+        for module in [
+            "管理员/教师管理",
+            "科目/试题/考试管理",
+            "试题清理",
+            "考场监控",
+            "成绩管理",
+            "学生管理",
+            "班级/年级管理",
+            "新闻公告",
+            "系统初始化",
+            "图片上传",
+            "前台学生端",
+            "监考教师端",
+            "数据库表对齐",
+        ] {
+            conclusion.push_str(&format!("{}\n✅\n", module));
+        }
+        conclusion.push_str("结论：PHP 项目功能已与 ASP 原系统完全对齐。");
+        assert!(
+            !AgentLoop::detect_ngram_repetition(&conclusion),
+            "结构化表格中重复的 ✅ 符号不应触发循环检测"
+        );
     }
 
     /// 测试 dedup_repeated_block 去重重复块

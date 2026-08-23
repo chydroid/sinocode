@@ -35,6 +35,11 @@ describe("StatusBar", () => {
     expect(screen.getByText("12,345")).toBeInTheDocument();
   });
 
+  it("Ctx 百分比随上下文使用率变化", () => {
+    renderWithTheme(<StatusBar contextUsage={0.5} />);
+    expect(screen.getByText("50%")).toBeInTheDocument();
+  });
+
   it("已连接状态显示绿色已连接", () => {
     renderWithTheme(<StatusBar isConnected={true} />);
     expect(screen.getByText("已连接")).toBeInTheDocument();

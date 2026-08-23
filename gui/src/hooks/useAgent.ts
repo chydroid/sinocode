@@ -1,7 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
-import type { AgentStreamEvent as BaseAgentStreamEvent } from "../types";
+import type { AgentStreamEvent as BaseAgentStreamEvent, AppConfig } from "../types";
 import { toast } from "../components/Toast";
 
 // Agent event types matching backend AgentStreamEvent
@@ -56,8 +56,19 @@ export function useAgent() {
   const [outputTokenCount, setOutputTokenCount] = useState(0);
   const [cost, setCost] = useState(0);
   const [contextUsage, setContextUsage] = useState(0);
+  const [contextCapacity, setContextCapacity] = useState<number | null>(null);
   const [currentIteration, setCurrentIteration] = useState(0);
   const [maxIterations, setMaxIterations] = useState(50);
+  const isMountedRef = useRef(true);
+  // 从后端配置读取最大迭代次数（用户设置的值）
+  const loadMaxIterFromConfig = useCallback(async () => {
+    try {
+      const cfg = await invoke<AppConfig>("get_config");
+      if (isMountedRef.current && typeof cfg.max_iterations === "number" && cfg.max_iterations > 0) {
+        setMaxIterations(cfg.max_iterations);
+      }
+    } catch {}
+  }, []);
   // 任务步骤计划（任务进度栏的勾选式清单），随 TaskSteps 事件更新
   const [taskSteps, setTaskSteps] = useState<{ steps: string[]; current: number }>({
     steps: [],
@@ -180,6 +191,7 @@ export function useAgent() {
           output_tokens: agentEvent.data?.completion_tokens ?? agentEvent.data?.output_tokens,
           cost_usd: agentEvent.data?.cost_usd,
           context_usage_ratio: agentEvent.data?.context_usage_ratio,
+          context_capacity: agentEvent.data?.context_capacity,
           model_name: agentEvent.data?.model_name,
           diff_preview: agentEvent.data?.diff_preview,
           tools: agentEvent.data?.tools,
@@ -230,6 +242,9 @@ export function useAgent() {
             }
             if (typeof streamEvent.context_usage_ratio === "number") {
               setContextUsage(streamEvent.context_usage_ratio!);
+            }
+            if (typeof streamEvent.context_capacity === "number") {
+              setContextCapacity(streamEvent.context_capacity!);
             }
             if (streamEvent.model_name) {
               setModelName(streamEvent.model_name);
@@ -340,6 +355,31 @@ export function useAgent() {
     };
   }, [flush, push]);
 
+  // 初始化：从配置加载用户设置的最大迭代次数
+  useEffect(() => {
+    isMountedRef.current = true;
+    loadMaxIterFromConfig();
+    return () => { isMountedRef.current = false; };
+  }, [loadMaxIterFromConfig]);
+
+  // 监听配置热重载：用户在设置中修改 max_iterations 后及时更新
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let mounted = true;
+    (async () => {
+      try {
+        unlisten = await listen("config-reloaded", async () => {
+          if (!mounted || !isMountedRef.current) return;
+          loadMaxIterFromConfig();
+        });
+      } catch {}
+    })();
+    return () => {
+      mounted = false;
+      if (unlisten) unlisten();
+    };
+  }, [loadMaxIterFromConfig]);
+
   const sendMessage = useCallback(async (
     message: string,
     model?: string,
@@ -371,8 +411,10 @@ export function useAgent() {
     setOutputTokenCount(0);
     setCost(0);
     setContextUsage(0);
+    setContextCapacity(null);
     setCurrentIteration(0);
-    setMaxIterations(50);
+    // 从配置读取用户设置的最大迭代次数，而非硬编码 50
+    loadMaxIterFromConfig();
     setModelName("");
     setToolCallCount(0);
     // 新一轮开始：清除上一轮的中断提示
@@ -440,8 +482,9 @@ export function useAgent() {
     setOutputTokenCount(0);
     setCost(0);
     setContextUsage(0);
+    setContextCapacity(null);
     setCurrentIteration(0);
-    setMaxIterations(50);
+    loadMaxIterFromConfig();
     setModelName("");
     setInterruptReason(null);
     // 清空任务步骤：切换会话时避免残留上一个会话的进度条
@@ -494,6 +537,7 @@ export function useAgent() {
     outputTokenCount,
     cost,
     contextUsage,
+    contextCapacity,
     currentIteration,
     maxIterations,
     taskSteps,

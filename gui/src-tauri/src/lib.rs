@@ -2028,7 +2028,7 @@ async fn send_message(
                                                 "to": format!("{:?}", to),
                                             }),
                                         },
-                                        AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, cost_usd, context_usage_ratio, model_name, .. } => AgentEventData {
+                                        AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, cost_usd, context_usage_ratio, context_capacity, model_name, .. } => AgentEventData {
                                             session_id: session_id.clone(),
                                             event_type: "inference_complete".to_string(),
                                             data: serde_json::json!({
@@ -2038,6 +2038,7 @@ async fn send_message(
                                                 "completion_tokens": completion_tokens,
                                                 "cost_usd": cost_usd,
                                                 "context_usage_ratio": context_usage_ratio,
+                                                "context_capacity": context_capacity,
                                                 "model_name": model_name,
                                             }),
                                         },
@@ -2643,6 +2644,7 @@ async fn stop_inference(
                 cache_creation_tokens: None,
                 cost_usd: None,
                 context_usage_ratio: None,
+                context_capacity: None,
                 model_name: None,
                 created_at: None,
             });

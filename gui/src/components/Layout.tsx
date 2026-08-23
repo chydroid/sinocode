@@ -82,6 +82,7 @@ export default function Layout() {
     tokenCount,
     cost,
     contextUsage,
+    contextCapacity,
     currentIteration,
     maxIterations,
     modelName: agentModelName,
@@ -899,7 +900,7 @@ export default function Layout() {
         modelName={displayModelName}
         cost={cost}
         contextUsage={contextUsage}
-        contextWindow={config?.context_window ?? 200000}
+        contextWindow={contextCapacity ?? config?.context_window ?? 200000}
         currentIteration={currentIteration}
         maxIterations={maxIterations}
         toolCallCount={toolCallCount}
