@@ -721,6 +721,7 @@ dependencies = [
  "cncoder-sandbox",
  "cncoder-tools",
  "dirs 5.0.1",
+ "fancy-regex",
  "filetime",
  "futures",
  "libc",
@@ -746,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-gui"
-version = "1.0.129"
+version = "1.0.130"
 dependencies = [
  "axum",
  "base64 0.22.1",

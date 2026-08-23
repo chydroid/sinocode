@@ -220,6 +220,14 @@ const MAX_TASK_BACKOFF_SECS: u64 = 30;
 /// cncoder 将 Text Loop 和 N-gram 检测合并为统一的恢复流程。
 const TEXT_NGRAM_MAX_RECOVERY: u32 = 2;
 
+/// 空链接引用刷屏退化阈值（v1.0.130 修复根因）
+///
+/// mimo 等模型退化时会把工具调用轨迹式语法 `[](...)` 逐条复读成数百行
+/// （如 `[](pattern:class TeacherController)`），每行内容不同，N-gram 重复检测
+/// 无法捕获。这里统计 `[](` 空链接出现次数，超过阈值判定为退化刷屏。
+/// 正常正文中 `[](` 空链接出现 1~2 次属模型习惯，8 次以上基本可判定为退化。
+const EMPTY_LINK_SPAM_THRESHOLD: usize = 8;
+
 /// 任务总结输出规范（供空响应续写、最大迭代收尾等强制总结场景复用）
 ///
 /// 对标主流 AI 编程助手（如 TraeCN）的任务总结结构，明确要求按固定分区输出：
@@ -4095,9 +4103,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 }
             };
 
+            // 清洗模型退化输出的空链接引用伪语法与 U+FFFC（见 strip_empty_link_refs 注释）
+            let history_content = Self::strip_empty_link_refs(&content);
+
             // 添加助手消息
             let assistant_msg = if tool_calls.is_empty() {
-                ChatMessage::assistant(&content)
+                ChatMessage::assistant(&history_content)
             } else {
                 tool_call_count += tool_calls.len() as u64;
                 // 清洗工具调用参数：流式传输中断可能产生截断的无效 JSON，
@@ -4113,7 +4124,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         tc.function.arguments = repaired;
                     }
                 }
-                ChatMessage::assistant_with_tools(&content, tool_calls.clone())
+                ChatMessage::assistant_with_tools(&history_content, tool_calls.clone())
             };
             self.messages.push(assistant_msg);
 
@@ -4438,8 +4449,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             } else {
                 // 借鉴 jcode `track_attempt_output`：保留已累积的输出，
                 // 追加 assistant 消息（已累积内容）+ user 续写请求
+                // 续写前清洗空链接伪语法，避免模型继续模仿复读轨迹
                 let mut msgs = request.messages.clone();
-                msgs.push(ChatMessage::assistant(&accumulated_content));
+                msgs.push(ChatMessage::assistant(&Self::strip_empty_link_refs(&accumulated_content)));
                 msgs.push(ChatMessage::user(
                     "[系统提示：你的上一次响应在流式传输中中断。\
                      请从你中断的地方继续输出，不要重复已输出的内容。]"
@@ -7493,6 +7505,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     async fn step_infer(&mut self) -> CoreResult<()> {
         trace!("步骤: 模型推理");
 
+        // 清洗历史中的空链接伪语法（兼容旧会话已污染的 history），打断模型复读反馈循环
+        self.clean_history_empty_link_refs();
+
         // 修复消息历史中不配对的 tool_calls：
         // 如果最后一条 assistant 消息包含 tool_calls 但后续缺少对应的 tool_result，
         // 补上占位 tool_result，避免 API 400 "insufficient tool messages" 错误
@@ -7694,8 +7709,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         content
                     };
 
+                    // 清洗模型退化输出的空链接引用伪语法（`[](file_path:)` 等）与 U+FFFC，
+                    // 仅清洗写入会话历史的消息正文：避免模型在下一轮看到自己的复读轨迹
+                    // 而继续模仿（反馈循环），同时保留原始 content 供 Goal Gate 判定。
+                    let history_content = Self::strip_empty_link_refs(&content);
+
                     let assistant_msg = if tool_calls.is_empty() {
-                        ChatMessage::assistant(&content)
+                        ChatMessage::assistant(&history_content)
                     } else {
                         // 清洗工具调用参数：防止截断的无效 JSON 写入会话历史
                         for tc in &mut tool_calls {
@@ -7709,7 +7729,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 tc.function.arguments = repaired;
                             }
                         }
-                        ChatMessage::assistant_with_tools(&content, tool_calls.clone())
+                        ChatMessage::assistant_with_tools(&history_content, tool_calls.clone())
                     };
                     self.messages.push(assistant_msg);
 
@@ -7748,6 +7768,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
     /// 使用默认 provider 进行推理
     async fn step_infer_with_provider(&mut self) -> CoreResult<()> {
+        // 清洗历史中的空链接伪语法（幂等，防御性调用，正常路径已由 step_infer 清洗）
+        self.clean_history_empty_link_refs();
+
         // 构建推理请求
         let model = self.model_name().to_string();
         self.last_inference_model = Some(model.clone());
@@ -8023,9 +8046,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     content
                 };
 
+                // 清洗模型退化输出的空链接引用伪语法与 U+FFFC（见 strip_empty_link_refs 注释），
+                // 仅清洗写入会话历史的消息正文，保留原始 content 供 Goal Gate 判定。
+                let history_content = Self::strip_empty_link_refs(&content);
+
                 // 将助手响应添加到对话历史
                 let assistant_msg = if tool_calls.is_empty() {
-                    ChatMessage::assistant(&content)
+                    ChatMessage::assistant(&history_content)
                 } else {
                     // 清洗工具调用参数：防止截断的无效 JSON 写入会话历史
                     for tc in &mut tool_calls {
@@ -8039,7 +8066,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             tc.function.arguments = repaired;
                         }
                     }
-                    ChatMessage::assistant_with_tools(&content, tool_calls.clone())
+                    ChatMessage::assistant_with_tools(&history_content, tool_calls.clone())
                 };
                 self.messages.push(assistant_msg);
 
@@ -9226,7 +9253,41 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // ── Text Loop / N-gram 主动恢复（对标 MiMo-Code text-loop-recovery + text-ngram-detection）──
             // 当模型输出包含异常重复时，注入 MILD/STRONG 或 REMIND/REPLAN 提示，
             // 超过 MAX_RECOVERY 后终止任务。借鉴 MiMo-Code 的两级恢复策略。
-            if Self::detect_ngram_repetition(&content) {
+            // 同时检测"空链接引用刷屏"退化（`[](...)` 伪语法逐条复读，每行内容不同，
+            // N-gram 无法捕获，见 detect_empty_link_spam）。
+            let is_ngram_loop = Self::detect_ngram_repetition(&content);
+            let is_link_spam = Self::detect_empty_link_spam(&content);
+            if is_ngram_loop || is_link_spam {
+                // 空链接刷屏退化：每行内容不同，去重无效，直接注入定向恢复提示
+                if is_link_spam {
+                    warn!(
+                        "检测到模型输出空链接刷屏退化（{} 处 []() 引用），注入恢复提示",
+                        content.matches("[](").count()
+                    );
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Warning(
+                            "检测到模型输出大量空链接引用，已注入恢复提示".to_string(),
+                        ))
+                        .await;
+                    if self.handle_text_ngram_recovery("empty_link").await? {
+                        self.transition_to(AgentState::BuildingPrompt, None);
+                        return Ok(());
+                    } else {
+                        // 恢复次数超限 → 终止任务
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::Error(
+                                "检测到模型输出空链接刷屏且恢复次数超限，任务终止".to_string(),
+                            ))
+                            .await;
+                        self.transition_to(AgentState::Error, Some(
+                            "模型输出空链接刷屏（[]() 伪语法），恢复次数超限".to_string(),
+                        ));
+                        return Ok(());
+                    }
+                }
+
                 // R-LOOP-DEDUP: 优先尝试去重——若模型把同一段内容（如"完成摘要"）连续重复
                 // 输出（后半≈前半），去重后直接作为最终回复继续，避免重复内容污染对话历史，
                 // 也省去一次无谓重跑。
@@ -9274,7 +9335,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             }
                         }
                     }
-                    if self.handle_text_ngram_recovery().await? {
+                    if self.handle_text_ngram_recovery("ngram").await? {
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
                     } else {
@@ -9484,6 +9545,61 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         .any(|s| head_lower.starts_with(s))
     }
 
+    /// 移除模型退化输出的"空链接引用"伪语法与对象替换字符（U+FFFC）。
+    ///
+    /// mimo 等模型在正文中复读工具调用轨迹式语法：
+    ///   `[](file_path:...)` / `[](intent:...)` / `[](offset:...)` /
+    ///   `[](path:...)` / `[](pattern:...)` / `[](content:...)`
+    /// 这类链接没有链接文本（`[]` 直接跟 `(`），前端 react-markdown 会将其渲染为
+    /// 空 `<a href=""></a>`，浏览器以 U+FFFC 占位产生大量 `￼`。
+    ///
+    /// 匹配策略（三步，与前端 summary.ts::stripEmptyLinkRefs 保持一致）：
+    /// 1. `[](content:...,file_path:...,intent:...)` 组合引用：内容可能含 `)`（HTML 属性），
+    ///    匹配到 `)` 后跟换行/行尾/下一个引用为止；
+    /// 2. 其他闭合空链接 `[](file_path:...)` 等；
+    /// 3. 未闭合空链接（流中断截断，如 `[](path:...`）匹配到行尾。
+    /// 绝不影响有文本的正常链接 `[文本](url)` 或图片 `![alt](url)`。
+    /// 同时移除 U+FFFC 并折叠连续空行。
+    fn strip_empty_link_refs(content: &str) -> String {
+        // re1 使用 fancy-regex（支持 lookahead）：content 组合引用可能含 `)`（HTML 属性），
+        // 需匹配到 `)` 后跟换行/行尾/下一个引用为止。`(?!\n\s*<)` 排除多行 HTML 内容中
+        // 被换行+标签分隔的 `)`（如 `</h3>\n<p>`），避免只截掉前半段。标准 regex crate 不支持 lookahead。
+        let re1 = fancy_regex::Regex::new(r"\[\]\(content:[\s\S]*?\)(?!\n\s*<)(?=\n|$|\[\()")
+            .unwrap();
+        // re1b：content 简单引用（内部无 `)`），可能后跟同行文本（如 `[](content:abc) 完成`）
+        let re1b = regex::Regex::new(r"\[\]\(content:[^)\n]*\)").unwrap();
+        let re2 = regex::Regex::new(r"\[\]\((?:file_path|intent|offset|path|pattern):[^)\n]*\)")
+            .unwrap();
+        let re3 = regex::Regex::new(r"\[\]\([^)\n]*$").unwrap();
+        let re4 = regex::Regex::new(r"\n{3,}").unwrap();
+        let s = content.replace('\u{FFFC}', "");
+        let s = re1.replace_all(&s, "").to_string();
+        let s = re1b.replace_all(&s, "").to_string();
+        let s = re2.replace_all(&s, "").to_string();
+        let s = re3.replace_all(&s, "").to_string();
+        re4.replace_all(&s, "\n\n").to_string()
+    }
+
+    /// 清洗会话历史中所有 assistant 消息正文的空链接伪语法与 U+FFFC（v1.0.130 修复根因）
+    ///
+    /// 兼容旧会话中已污染的 history：v1.0.130 之前的版本会把模型复读的
+    /// `[](file_path:...)` / `[](pattern:...)` 等轨迹写入会话历史，模型在下一轮
+    /// 看到这些内容会继续模仿复读（反馈循环）。在推理入口对历史整体清洗一次，
+    /// 打断反馈循环；清洗是幂等的，对已干净的历史无副作用。
+    fn clean_history_empty_link_refs(&mut self) {
+        for msg in &mut self.messages {
+            if msg.role != "assistant" {
+                continue;
+            }
+            if let MessageContent::Text(t) = &msg.content {
+                let cleaned = Self::strip_empty_link_refs(t);
+                if cleaned != *t {
+                    msg.content = MessageContent::text(cleaned);
+                }
+            }
+        }
+    }
+
     /// 检测文本中的 ngram 重复模式
     ///
     /// 对标 MiMo-Code 的文本重复检测：当模型输出包含大量重复的 ngram 时，
@@ -9540,6 +9656,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         false
+    }
+
+    /// 检测模型退化的"空链接引用"刷屏（v1.0.130 修复根因）
+    ///
+    /// mimo 等模型退化时把工具调用轨迹式语法 `[](...)` 逐条复读成数百行
+    /// （如 `[](pattern:class TeacherController)`、`[](path:csip-php/src/Core/Response`），
+    /// 每行内容不同，`detect_ngram_repetition` 无法捕获。这里统计 `[](` 空链接
+    /// 出现次数，超过 `EMPTY_LINK_SPAM_THRESHOLD` 判定为退化刷屏。
+    fn detect_empty_link_spam(content: &str) -> bool {
+        content.matches("[](").count() >= EMPTY_LINK_SPAM_THRESHOLD
     }
 
     /// 去除最终回复中被模型重复输出的块（对标 MiMo-Code text-loop-recovery 的去重优化）。
@@ -9600,8 +9726,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// - 超过 TEXT_NGRAM_MAX_RECOVERY（2 次）：返回 false，由调用方终止任务
     ///
     /// 同时复用此方法处理 Text Loop 检测（文本循环的恢复策略与 N-gram 相同）。
+    /// `reason` 为 `"empty_link"` 时注入空链接刷屏的定向恢复提示（v1.0.130）。
     /// 返回 true 表示已注入提示应继续循环，false 表示恢复次数超限需终止。
-    async fn handle_text_ngram_recovery(&mut self) -> CoreResult<bool> {
+    async fn handle_text_ngram_recovery(&mut self, reason: &str) -> CoreResult<bool> {
         if self.state.text_ngram_recovery_count >= TEXT_NGRAM_MAX_RECOVERY {
             warn!(
                 "Text N-gram 恢复次数超限（{}/{}），终止任务",
@@ -9613,7 +9740,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.state.text_ngram_recovery_count += 1;
         let attempt = self.state.text_ngram_recovery_count;
 
-        let prompt = if attempt == 1 {
+        let prompt = if reason == "empty_link" {
+            // 空链接刷屏退化：定向提示（v1.0.130 修复根因）
+            "<system-reminder>\n\
+             检测到你的输出包含大量 `[](file_path:...)` / `[](pattern:...)` / `[](content:...)` 等空链接伪语法。\n\
+             请立即停止输出这类内容。引用文件或代码位置时，直接用普通文本路径或 Markdown 代码块。\n\
+             请重新组织你的回复，输出真正有用的分析内容。\n\
+             </system-reminder>".to_string()
+        } else if attempt == 1 {
             // 首次：REMIND 提示（温和）
             "<system-reminder>\n\
              检测到你的输出存在异常重复，可能陷入了循环。\n\
@@ -12437,7 +12571,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
             // 追加 assistant 消息（当前已截断的内容）+ user 续写请求
             // 借鉴 jcode `continuation_prompt_for_stop_reason`：明确指示不要重复已输出内容
-            self.messages.push(ChatMessage::assistant(&content));
+            // 续写前清洗空链接伪语法，避免模型在续写时继续模仿复读轨迹
+            self.messages.push(ChatMessage::assistant(&Self::strip_empty_link_refs(&content)));
             self.messages.push(ChatMessage::user(
                 "[系统提示：你的上一次响应在完成前被截断。请从你中断的地方继续输出，不要重复已输出的内容。]"
             ));
@@ -15954,6 +16089,35 @@ mod tests {
         );
     }
 
+    /// 测试 detect_empty_link_spam 检测空链接引用刷屏退化（v1.0.130 修复根因）
+    ///
+    /// 用户场景：模型把工具调用轨迹式语法 `[](...)` 逐条复读成数百行
+    /// （如 `[](pattern:class TeacherController)`），每行内容不同，N-gram 检测无法捕获。
+    #[test]
+    fn test_detect_empty_link_spam() {
+        // 正常正文：1~2 处空链接引用属模型习惯，不应判定为退化
+        let normal = "让我检查成绩备份功能：\n[](file_path:csip-php/src/Models/Score.php)\n\n继续分析。";
+        assert!(!AgentLoop::detect_empty_link_spam(normal), "少量空链接不应判定为退化");
+
+        // 退化刷屏：大量 `[](...)` 逐条复读（每行内容不同）
+        let spam = (0..12)
+            .map(|i| format!("[](pattern:pattern_{}|add|edit|delete)", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(AgentLoop::detect_empty_link_spam(&spam), "大量空链接应判定为退化");
+
+        // 恰好达到阈值（8 处）也应判定
+        let at_threshold = (0..8)
+            .map(|i| format!("[](file_path:file_{}.php)", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(AgentLoop::detect_empty_link_spam(&at_threshold), "达到阈值应判定为退化");
+
+        // 正常 Markdown 链接/图片不应误判
+        let links = "参考[文档](https://example.com)和![图](https://example.com/img.png)，以及 `[](` 代码片段";
+        assert!(!AgentLoop::detect_empty_link_spam(links), "正常链接不应误判");
+    }
+
     /// 测试 dedup_repeated_block 去重重复块
     #[test]
     fn test_dedup_repeated_block_removes_duplicate() {
@@ -16037,6 +16201,54 @@ mod tests {
             AgentLoop::starts_with_task_intent(&deduped),
             "去重保留的前半以「让我检查…」开头，应被识别为任务中途意图而非最终回复"
         );
+    }
+
+    /// 测试空链接引用伪语法清洗（v1.0.130 修复根因）
+    ///
+    /// 用户场景：模型在纯文本回复中复读 `[](file_path:)`/`[](intent:)`/`[](offset:)`
+    /// 工具调用轨迹式语法（message 317 达 17KB），前端 react-markdown 将其渲染为
+    /// 空 `<a href=""></a>`，浏览器以 U+FFFC 占位产生大量 `￼`。
+    /// 清洗应移除空链接与 U+FFFC，但保留正常链接与图片。
+    #[test]
+    fn test_strip_empty_link_refs() {
+        let input = concat!(
+            "让我检查高级试题清理功能：\n\n",
+            "[](file_path:csip-php/src/Controllers/Admin/QuizController.php)\n\n",
+            "[](intent:检查高级清理功能)\n\n",
+            "[](offset:215)\n\n",
+            "[](path:csip-php/src/Views)\n\n",
+            "[](pattern:import|导入|Excel)\n\n",
+            "正常链接[点击这里](https://example.com)保留\n\n",
+            "图片![alt](https://example.com/img.png)保留\n\n",
+            "含 U+FFFC 的文本\u{FFFC}应被移除",
+        );
+        let cleaned = AgentLoop::strip_empty_link_refs(input);
+        assert!(!cleaned.contains("[](file_path:"), "应移除 file_path 空链接");
+        assert!(!cleaned.contains("[](intent:"), "应移除 intent 空链接");
+        assert!(!cleaned.contains("[](offset:"), "应移除 offset 空链接");
+        assert!(!cleaned.contains("[](path:"), "应移除 path 空链接");
+        assert!(!cleaned.contains("[](pattern:"), "应移除 pattern 空链接");
+        assert!(!cleaned.contains('\u{FFFC}'), "应移除 U+FFFC");
+        assert!(
+            cleaned.contains("[点击这里](https://example.com)"),
+            "应保留有文本的正常链接"
+        );
+        assert!(
+            cleaned.contains("![alt](https://example.com/img.png)"),
+            "应保留图片"
+        );
+        assert!(cleaned.contains("让我检查高级试题清理功能"), "应保留正文");
+    }
+
+    /// 测试空链接清洗不误伤纯文本内容（如 content 引用中的 HTML）
+    #[test]
+    fn test_strip_empty_link_refs_keeps_content_text() {
+        // content 引用独占一行（后跟换行）时整体移除，前后正文保留
+        let input = "现在创建视图：\n[](content:<h3>教师管理</h3><p>内容</p>)\n完成";
+        let cleaned = AgentLoop::strip_empty_link_refs(input);
+        assert!(!cleaned.contains("[](content:"), "应移除 content 空链接");
+        assert!(cleaned.contains("现在创建视图"), "应保留前置正文");
+        assert!(cleaned.contains("完成"), "应保留后置正文");
     }
 
     /// 测试流中断标记纳入截断判断（v1.0.129 修复根因）

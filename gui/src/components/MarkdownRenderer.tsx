@@ -12,7 +12,7 @@ import {
 } from "react-icons/fi";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "./Toast";
-import { preprocessMarkdown } from "../utils/summary";
+import { preprocessMarkdown, stripEmptyLinkRefs } from "../utils/summary";
 import { useTheme } from "../hooks/useTheme";
 import { MermaidDiagram } from "./MermaidDiagram";
 
@@ -201,10 +201,13 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   className = "",
 }: MarkdownRendererProps) {
   const { isDark } = useTheme();
-  const processed = useMemo(
-    () => (preprocess ? preprocessMarkdown(content) : content),
-    [content, preprocess]
-  );
+  const processed = useMemo(() => {
+    // 先清洗模型退化输出的空链接引用伪语法（`[](file_path:)` 等）与 U+FFFC 占位符，
+    // 再对 AI 输出做格式修复（标题空格/中文序号/断行）。文件预览同样清洗，
+    // 保证聊天与预览渲染一致且不产生空 <a> 占位。
+    const cleaned = stripEmptyLinkRefs(content);
+    return preprocess ? preprocessMarkdown(cleaned) : cleaned;
+  }, [content, preprocess]);
 
   return (
     <div

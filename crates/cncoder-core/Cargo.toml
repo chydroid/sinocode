@@ -52,6 +52,7 @@ sha2 = { workspace = true }
 
 # 正则表达式（流式规则引擎）
 regex = { workspace = true }
+fancy-regex = { workspace = true }
 
 # 文本差异比较（检查点 diff）
 similar = { workspace = true }

@@ -83,6 +83,7 @@ glob = "0.3"
 
 # ── 正则表达式 ──
 regex = "1"
+fancy-regex = "0.13"
 
 # ── 测试工具 ──
 proptest = "1"

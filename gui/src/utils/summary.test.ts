@@ -5,6 +5,7 @@ import {
   splitSummaryContent,
   stripSummaryMarkers,
   stripTaskStepMarkers,
+  stripEmptyLinkRefs,
 } from "./summary";
 
 describe("isTaskSummaryContent", () => {
@@ -71,6 +72,56 @@ describe("stripTaskStepMarkers", () => {
       "[task-step]分析项目结构[/task-step][task-current 2]\n开始执行"
     );
     expect(result).toBe("分析项目结构\n开始执行");
+  });
+});
+
+describe("stripEmptyLinkRefs", () => {
+  it("移除模型复读的空链接引用伪语法（file_path/intent/offset/path/pattern/content）", () => {
+    const input = [
+      "让我检查高级试题清理功能：",
+      "",
+      "[](file_path:csip-php/src/Controllers/Admin/QuizController.php)",
+      "",
+      "[](intent:检查高级清理功能)",
+      "",
+      "[](offset:215)",
+      "",
+      "[](path:csip-php/src/Views)",
+      "",
+      "[](pattern:import|导入|Excel)",
+      "",
+      "[](content:<h3>教师管理</h3>\\n<p>内容</p>)",
+      "",
+      "完成",
+    ].join("\n");
+    const result = stripEmptyLinkRefs(input);
+    expect(result).not.toContain("[](file_path:");
+    expect(result).not.toContain("[](intent:");
+    expect(result).not.toContain("[](offset:");
+    expect(result).not.toContain("[](path:");
+    expect(result).not.toContain("[](pattern:");
+    expect(result).not.toContain("[](content:");
+    expect(result).toContain("让我检查高级试题清理功能");
+    expect(result).toContain("完成");
+  });
+
+  it("保留有文本的正常链接与图片", () => {
+    const input = "正常链接[点击这里](https://example.com) 图片![alt](https://example.com/img.png)";
+    const result = stripEmptyLinkRefs(input);
+    expect(result).toBe(input);
+  });
+
+  it("移除 U+FFFC 对象替换字符（空锚点占位符）", () => {
+    const input = "文本\uFFFC\uFFFC应被移除";
+    const result = stripEmptyLinkRefs(input);
+    expect(result).not.toContain("\uFFFC");
+    expect(result).toContain("文本应被移除");
+  });
+
+  it("折叠 3 个及以上连续空行", () => {
+    const input = "第一行\n\n\n\n\n第二行";
+    const result = stripEmptyLinkRefs(input);
+    expect(result).toBe("第一行\n\n第二行");
   });
 });
 

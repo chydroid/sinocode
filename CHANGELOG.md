@@ -4,6 +4,21 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.130] - 2026-08-23
+
+### 修复
+- **流式响应频繁中断（`error decoding response body: operation timed out`）**：根因是各提供商客户端设置了 120 秒全局超时（`.timeout(120)`）。reqwest 的全局 timeout 覆盖整个请求生命周期（含流式响应体读取），当模型推理（尤其思考模式）超过 120 秒时，reqwest 强制中断连接，触发 `stream_interrupted` → 自动续写 → 模型继续输出 → 再次超时的恶性循环。现移除客户端级全局 timeout：流式读取由 Agent 的 idle 超时（`stream_idle_timeout_secs`）保护，非流式读取由 `BODY_READ_TIMEOUT_SECS` 包裹保护，请求建立阶段由 `request_with_retry` 的 120s 超时保护，长流式响应不再被误杀
+- **模型退化输出大量 `[](pattern:...)` 空链接与 `￼`（U+FFFC）占位符**：mimo 等模型在正文中复读工具调用轨迹式语法（`[](file_path:)`/`[](intent:)`/`[](offset:)`/`[](path:)`/`[](pattern:)`/`[](content:)`），前端 react-markdown 将其渲染为空 `<a>` 标签，浏览器以 U+FFFC 占位产生大量 `￼`。现前后端同步实现四步正则清洗（`strip_empty_link_refs` / `stripEmptyLinkRefs`）：
+  - 后端 `agent.rs`：写入会话历史前清洗，避免模型在下一轮看到自己的复读轨迹而继续模仿（反馈循环）
+  - 前端 `MarkdownRenderer`：渲染前清洗，消除空 `<a>` 与 U+FFFC 占位符
+  - 匹配策略：content 组合引用（含 `)` 的 HTML 内容，用 `(?!\n\s*<)` 排除多行 HTML 中被换行+标签分隔的 `)`）、content 简单引用（后跟同行文本）、其他闭合空链接、未闭合空链接（流中断截断）
+  - 绝不影响有文本的正常链接 `[文本](url)` 或图片 `![alt](url)`
+- **后端清洗正则 panic**：`strip_empty_link_refs` 的 content 组合引用正则使用 lookahead `(?=...)`，标准 `regex` crate 不支持导致 `Regex::new().unwrap()` 运行时 panic。引入 `fancy-regex`（已在依赖树中编译）支持 lookahead，与前端正则保持一致
+- **模型空链接刷屏退化（预防 + 兜底 + 历史清理）**：仅清洗显示仍会让模型继续复读数百行 `[](pattern:...)`。三层加固：
+  - 系统提示词新增「禁止空链接伪语法」指令（`context.rs`），从源头阻止模型输出 `[](...)` 轨迹语法
+  - 新增 `detect_empty_link_spam` 退化检测（`agent.rs`）：统计 `[](` 空链接出现次数，超过阈值（8 处）判定为刷屏退化，注入定向恢复提示（`empty_link` 提示），超过恢复上限终止任务。N-gram 检测无法捕获此类退化（每行内容不同）
+  - 新增 `clean_history_empty_link_refs`：推理入口对会话历史整体清洗一次，兼容旧会话已污染的 history，打断「模型看到自己的复读轨迹 → 继续模仿」的反馈循环
+
 ## [1.0.129] - 2026-08-23
 
 ### 修复

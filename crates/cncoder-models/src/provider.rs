@@ -811,7 +811,9 @@ pub fn shared_http_client() -> &'static reqwest::Client {
                 // 回退客户端也必须配置超时，防止无限阻塞
                 reqwest::Client::builder()
                     .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
-                    .timeout(std::time::Duration::from_secs(120))
+                    // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
+            // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
+            // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new())
             })
@@ -1311,10 +1313,12 @@ impl OpenAiProvider {
         headers.insert("Content-Type", reqwest::header::HeaderValue::from_static("application/json"));
 
         // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
-        // 在共享配置基础上追加 default_headers 和 timeout
+        // 在共享配置基础上追加 default_headers
         let client = build_shared_client_builder()
             .default_headers(headers)
-            .timeout(std::time::Duration::from_secs(120))
+            // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
+            // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
+            // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
             .build()
             .map_err(ModelError::HttpError)?;
 
@@ -1623,7 +1627,9 @@ impl AnthropicProvider {
         // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
         let client = build_shared_client_builder()
             .default_headers(headers)
-            .timeout(std::time::Duration::from_secs(120))
+            // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
+            // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
+            // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
             .build()
             .map_err(ModelError::HttpError)?;
 
@@ -2453,7 +2459,9 @@ impl GeminiProvider {
 
         let client = build_shared_client_builder()
             .default_headers(headers)
-            .timeout(std::time::Duration::from_secs(120))
+            // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
+            // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
+            // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
             .build()
             .map_err(ModelError::HttpError)?;
 
@@ -3412,7 +3420,9 @@ impl WenxinProvider {
     pub fn new(config: ProviderConfig) -> ModelResult<Self> {
         // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
         let client = build_shared_client_builder()
-            .timeout(std::time::Duration::from_secs(120))
+            // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
+            // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
+            // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
             .build()
             .map_err(ModelError::HttpError)?;
 
@@ -4133,7 +4143,9 @@ impl BedrockProvider {
 
         let client = build_shared_client_builder()
             .default_headers(headers)
-            .timeout(std::time::Duration::from_secs(120))
+            // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
+            // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
+            // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
             .build()
             .map_err(ModelError::HttpError)?;
 
