@@ -1176,7 +1176,7 @@ const TaskProgressBar = memo(function TaskProgressBar({ agent }: { agent: AgentA
   return (
     <div
       ref={barRef}
-      className="shrink-0 border-b border-border/60 bg-surface z-10"
+      className="shrink-0 border-t border-border/60 bg-surface z-10"
     >
       <button
         type="button"
@@ -2883,8 +2883,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
   return (
     <div className="flex flex-col h-full">
-      {/* R21：吸附于聊天窗口最上一行的「任务进度」折叠条 */}
-      <TaskProgressBar agent={agent} />
       {/* 回放进度条：仅当回放激活且作用于当前会话时显示 */}
       {replay && replay.sessionId === activeSessionId && (
         <div className="flex items-center gap-3 px-3 py-1.5 border-b border-border bg-surface-active/50 text-xs">
@@ -3191,6 +3189,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           </div>
         )}
       </div>
+      {/* 任务进度折叠条：吸附于聊天内容显示区域的最下一行（消息列表底部、输入框上方） */}
+      <TaskProgressBar agent={agent} />
       <div className="border-t border-border p-2">
         {/* 粘贴图像预览 */}
         {pastedImages.length > 0 && (

@@ -82,7 +82,9 @@ export default function Layout() {
     tokenCount,
     cost,
     contextUsage,
+    setContextUsage,
     contextCapacity,
+    setContextCapacity,
     currentIteration,
     maxIterations,
     modelName: agentModelName,
@@ -98,6 +100,19 @@ export default function Layout() {
   const isMountedRef = useRef(true);
   // 保存待清理的定时器，防止组件卸载后派发事件
   const jumpTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 上下文窗口总容量（Token）缺省值，与后端 TokenBudget::default 的 total_capacity 对齐
+  const DEFAULT_CONTEXT_CAPACITY = 300_000;
+  // 用会话已有消息的估算 Token 占用来初始化 Ctx 进度：打开软件时尚未发生推理，
+  // contextUsage 默认 0% 显得不合理。加载到上次会话后，先用其消息 token 数设定初始占用
+  // （会话 messages 文本 / 上下文容量），后续每次推理完成后会被 API 真实 prompt_tokens 覆盖。
+  const initContextUsageFromSession = useCallback((session: SessionDetail | null) => {
+    const tokenUse = session?.tokenCount ?? 0;
+    if (tokenUse <= 0) return;
+    const capacity = contextCapacity ?? DEFAULT_CONTEXT_CAPACITY;
+    if (capacity <= 0) return;
+    setContextCapacity(capacity);
+    setContextUsage(Math.min(1, tokenUse / capacity));
+  }, [contextCapacity, setContextCapacity, setContextUsage]);
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
@@ -399,6 +414,7 @@ export default function Layout() {
               id: lastSessionId,
             });
             if (isMountedRef.current) {
+              initContextUsageFromSession(lastSession);
               setLoadedSession(lastSession);
               return;
             }
@@ -422,12 +438,14 @@ export default function Layout() {
           id: sorted[0].id,
         });
         if (!isMountedRef.current) return;
+        initContextUsageFromSession(lastSession);
         setLoadedSession(lastSession);
       } catch (e) {
         console.error("启动时加载最近会话失败:", e);
       }
     };
     loadLastSession();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // 切换终端

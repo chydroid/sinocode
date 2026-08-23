@@ -6076,6 +6076,26 @@ async fn get_session(
             .collect::<Vec<_>>()
     });
 
+    // 估算会话已有消息的 Token 占用：正文 + 工具调用参数/结果 + 推理内容。
+    // 用于打开软件时初始化 Ctx 进度（否则尚无推理前恒为 0%）；第一次真实推理后
+    // 会被 API 返回的 prompt_tokens 覆盖。
+    let mut token_count = 0usize;
+    for msg in &data.messages {
+        token_count +=
+            cncoder_core::token_counter::TokenCounter::count_tokens(&msg.content.as_text());
+        if let Some(rc) = &msg.reasoning_content {
+            token_count += cncoder_core::token_counter::TokenCounter::count_tokens(rc);
+        }
+        if let Some(calls) = &msg.tool_calls {
+            for tc in calls {
+                token_count +=
+                    cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.name);
+                token_count +=
+                    cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.arguments);
+            }
+        }
+    }
+
     Ok(serde_json::json!({
         "id": data.id,
         "title": data.title,
@@ -6085,6 +6105,7 @@ async fn get_session(
         "messages": messages,
         "events": events,
         "interruptReason": data.interrupt_reason,
+        "tokenCount": token_count,
     }))
 }
 

@@ -138,6 +138,26 @@ pub async fn get_session(
         .await
         .map_err(|_| ApiError::session_not_found(&id))?;
 
+    // 估算会话已有消息的 Token 占用：文本 + 工具调用参数 + 工具结果 + 推理内容，
+    // 作为打开软件时初始化 Ctx 进度的依据（否则无推理前恒为 0%）。
+    let mut token_count = 0usize;
+    for msg in &data.messages {
+        token_count +=
+            cncoder_core::token_counter::TokenCounter::count_tokens(&msg.content.as_text());
+        if let Some(rc) = &msg.reasoning_content {
+            token_count += cncoder_core::token_counter::TokenCounter::count_tokens(rc);
+        }
+        if let Some(calls) = &msg.tool_calls {
+            for tc in calls {
+                token_count +=
+                    cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.name);
+                token_count += cncoder_core::token_counter::TokenCounter::count_tokens(
+                    &tc.function.arguments,
+                );
+            }
+        }
+    }
+
     Ok(Json(SessionDetail {
         id: data.id,
         title: data.title,
@@ -148,6 +168,7 @@ pub async fn get_session(
         model: data.model.clone().unwrap_or_else(|| "unknown".to_string()),
         plan_mode: data.config.plan_mode,
         root_path: data.config.root_path,
+        token_count,
     }))
 }
 

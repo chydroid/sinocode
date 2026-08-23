@@ -64,6 +64,8 @@ pub struct SessionDetail {
     pub plan_mode: bool,
     /// 项目根目录
     pub root_path: Option<String>,
+    /// 会话已有消息的估算 Token 占用（用于打开软件时初始化 Ctx 进度，避免恒为 0%）
+    pub token_count: usize,
 }
 
 // =============================================================================

@@ -203,6 +203,8 @@ export interface SessionDetail {
   events?: AgentStreamEvent[];
   /** 该会话最近一次任务被中断的原因（重开后恢复中断提示） */
   interruptReason?: string | null;
+  /** 会话已有消息的估算 Token 占用（后端 get_session 返回，用于打开时初始化 Ctx 进度） */
+  tokenCount?: number;
 }
 
 // Agent 流式事件（与 useAgent 保持一致）
