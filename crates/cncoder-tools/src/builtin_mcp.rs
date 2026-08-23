@@ -10,7 +10,9 @@
 // =============================================================================
 
 use crate::error::{ToolError, ToolResult};
-use crate::executor::{find_similar_files, format_read_line, resolve_path, safe_truncate};
+use crate::executor::{
+    find_similar_files_deep, format_read_line, resolve_path, safe_truncate,
+};
 use crate::mcp::McpTool;
 use crate::types::ToolExecutionResult;
 use serde::{Deserialize, Serialize};
@@ -1303,8 +1305,9 @@ async fn execute_filesystem_tool(
             let raw_bytes = match tokio::fs::read(&path).await {
                 Ok(b) => b,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // 借鉴 jcode read：文件不存在时扫描同目录相似文件给出建议
-                    let suggestions = find_similar_files(&path);
+                    // 借鉴 jcode read：文件不存在时给出相似文件建议；
+                    // 同目录无匹配时跨目录（有限深度）搜索，提升调用成功率
+                    let suggestions = find_similar_files_deep(&path, &context.working_dir);
                     let msg = if suggestions.is_empty() {
                         format!("文件 '{}' 不存在", path.display())
                     } else {

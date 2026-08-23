@@ -3814,11 +3814,16 @@ async fn execute_read_file(
     let raw_bytes = match tokio::fs::read(&full_path).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // 借鉴 jcode read：文件不存在时扫描同目录相似文件给出建议，
-            // 帮助模型从路径拼写错误中恢复，提升工具调用成功率
-            let suggestions = find_similar_files(&full_path);
+            // 借鉴 jcode read：文件不存在时给出相似文件建议，帮助模型从
+            // 路径拼写错误/臆造路径中恢复，提升工具调用成功率。
+            // 增强：先同目录扫描，无结果时向上层目录递归搜索同名/相似文件，
+            // 覆盖模型臆造整个目录（如 config/database.php 实际在 src/Core/Database.php）的场景。
+            let suggestions = find_similar_files_deep(&full_path, &context.working_dir);
             let msg = if suggestions.is_empty() {
-                format!("文件 '{}' 不存在", full_path.display())
+                format!(
+                    "文件 '{}' 不存在。",
+                    full_path.display()
+                )
             } else {
                 format!(
                     "文件 '{}' 不存在。你是否想找:\n{}",
@@ -4051,6 +4056,137 @@ pub(crate) fn find_similar_files(path: &Path) -> Vec<String> {
         }
     }
     suggestions
+}
+
+/// 深度相似文件搜索（read_file 等文件工具的"文件不存在"兜底增强）
+///
+/// 模型常臆造整个路径（例如读取 `config/database.php`，但实际数据库配置在
+/// `src/Core/Database.php`）。仅扫描同目录（原 `find_similar_files`）在
+/// 目录本身都不匹配时返回空，模型只能继续瞎猜路径。此函数：
+/// 1. 优先复用同目录扫描结果（`find_similar_files`）；
+/// 2. 同目录无结果时，以 `search_root`（通常为工作目录或目标路径能确定
+///    的项目根）为根，向下做有限深度（`FIND_SIMILAR_MAX_DEPTH`）的目录遍历，
+///    按文件名 stem 相似度匹配，优先 `.php` 等常见源码扩展名。
+///
+/// 返回按"接近度"排序的候选绝对路径，最多 3 条；无匹配返回空。
+const FIND_SIMILAR_MAX_DEPTH: usize = 4;
+
+pub(crate) fn find_similar_files_deep(path: &Path, search_root: &str) -> Vec<String> {
+    // 同目录相似文件优先：命中即返回（更高优先级的精确近似）
+    let shallow = find_similar_files(path);
+    if !shallow.is_empty() {
+        return shallow;
+    }
+
+    let filename = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if filename.is_empty() {
+        return Vec::new();
+    }
+    // 去除扩展名用于模糊匹配：`database.php` -> `database`
+    let stem = filename
+        .rsplit_once('.')
+        .map(|(s, _)| s.to_lowercase())
+        .unwrap_or_else(|| filename.to_lowercase());
+    if stem.len() < 3 {
+        // 短文件名相似度匹配噪声太大，放弃递归搜索
+        return Vec::new();
+    }
+
+    // 确定搜索根：优先工作目录；若它不在目标路径的祖先链上则回退到目标的最深现有祖先
+    let working = std::path::Path::new(search_root);
+    let working_norm = if search_root.is_empty() {
+        None
+    } else {
+        Some(normalize_path(working))
+    };
+
+    // 搜索根：工作目录（若可达）否则目标最近存在的祖先目录
+    let search_base = if let Some(w) = &working_norm {
+        if path.starts_with(w) || w.starts_with(path.parent().unwrap_or(w)) {
+            w.clone()
+        } else {
+            let mut anc = path.parent();
+            let mut nearest = None;
+            while let Some(a) = anc {
+                if a.exists() {
+                    nearest = Some(normalize_path(a));
+                }
+                anc = a.parent();
+            }
+            nearest.unwrap_or_else(|| normalize_path(path.parent().unwrap_or(w)))
+        }
+    } else {
+        normalize_path(path.parent().unwrap_or(std::path::Path::new(".")))
+    };
+
+    // 深度优先遍历 search_base，收集文件名同名/相似候选
+    let mut results: Vec<String> = Vec::new();
+    // 记录已访问目录，防止符号链接回环
+    let mut visited = std::collections::HashSet::new();
+    find_similar_walk(
+        &search_base,
+        &stem,
+        0,
+        &mut visited,
+        &mut results,
+    );
+    // 越浅的目录优先，稳定排序后只保留前 3
+    results.sort();
+    results.truncate(3);
+    results
+}
+
+/// 递归遍历目录，查找与目标 stem 相似的文件（限制深度、跳过隐藏目录）
+fn find_similar_walk(
+    dir: &Path,
+    stem: &str,
+    depth: usize,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    results: &mut Vec<String>,
+) {
+    if depth > FIND_SIMILAR_MAX_DEPTH {
+        return;
+    }
+    let norm = normalize_path(dir);
+    if !visited.insert(norm.clone()) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&norm) else { return };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            // 跳过隐藏目录与依赖目录（.git/.svn/node_modules/vendor 等）
+            let dname = entry.file_name().to_string_lossy().to_lowercase();
+            if dname.starts_with('.') || dname == "node_modules" || dname == "vendor" {
+                continue;
+            }
+            find_similar_walk(&entry.path(), stem, depth + 1, visited, results);
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        let name_stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+        // 匹配规则：目标 stem 是候选 stem 的一部分，或候选 stem 是目标 stem 的一部分
+        let stem_match = name_stem.contains(stem) || stem.contains(name_stem);
+        if !stem_match {
+            continue;
+        }
+        let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        // 仅对候选扩展名存在于白名单时纳入，减少误报
+        let interesting = matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "php" | "py" | "js" | "ts" | "json" | "yml" | "yaml" | "toml" | "ini" | "conf"
+                | "cfg" | "env" | "xml" | "vue" | "sql" | "sh" | "go" | "rs" | "java"
+        );
+        if interesting {
+            let display = entry.path().display().to_string();
+            if !results.contains(&display) {
+                results.push(display);
+            }
+        }
+    }
 }
 
 /// 执行 write_file：写入文件内容
@@ -17174,6 +17310,40 @@ mod tests {
         let unrelated = temp_dir.path().join("zzz_nonexistent_xyz");
         let suggestions2 = find_similar_files(&unrelated);
         assert!(suggestions2.is_empty(), "无关文件不应有建议: {:?}", suggestions2);
+    }
+
+    /// find_similar_files_deep：同目录无匹配时，跨目录（向下有限深度）找到同名/相似文件
+    #[test]
+    fn test_find_similar_files_deep_cross_dir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("src").join("Core")).unwrap();
+        std::fs::write(root.join("config").join("app.php"), "<?php").unwrap();
+        // 目标文件实际在深层 src/Core/ 下（模型臆造为 config/database.php 场景的真实落点）
+        std::fs::write(root.join("src").join("Core").join("Database.php"), "<?php").unwrap();
+        std::fs::write(root.join("README.md"), "# readme").unwrap();
+
+        // 臆造路径 config/database.php（同目录无 database.php，仅 app.php，且 app.php 不匹配 stem）
+        let target = root.join("config").join("database.php");
+        let suggestions = find_similar_files_deep(&target, root.to_str().unwrap());
+        assert!(
+            suggestions.iter().any(|s| s.to_lowercase().ends_with("database.php")),
+            "应跨目录找到 Database.php，实际: {:?}",
+            suggestions
+        );
+        assert!(
+            suggestions
+                .iter()
+                .any(|s| s.to_lowercase().contains("src\\core") || s.to_lowercase().contains("src/core")),
+            "候选应位于 src/Core 深目录，实际: {:?}",
+            suggestions
+        );
+
+        // 完全无关的目标不应有跨目录建议
+        let unrelated = root.join("config").join("zzzz_xyz_qqq.php");
+        let sugg2 = find_similar_files_deep(&unrelated, root.to_str().unwrap());
+        assert!(sugg2.is_empty(), "无关文件不应有跨目录建议: {:?}", sugg2);
     }
 
     /// format_read_line：超长行截断

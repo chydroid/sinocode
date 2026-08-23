@@ -10033,6 +10033,55 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             );
         }
 
+        // 7.6 已执行真实任务但最终回复既无标准总结、也无自然完成信号 → 判未完成
+        // 任务类（非单轮问答）中，模型调用过工具、最终却以"评审/评估结论"
+        // 等无完成信号的内容收尾（不含 `<summary-start>`/`## 任务完成`，也未
+        // 明确说"已完成/完成…"），会让用户感觉"任务莫名其妙停止"。此时注入
+        // 续写提示，要求补一个规范的 TASK_SUMMARY_INSTRUCTION 总结。
+        //
+        // 放行条件（避免误伤正常结束）：
+        // - 已调用过工具（说明是执行类任务而非纯问答/评审）
+        // - 非放弃方向（Impossible 信号已在规则 3 处理）
+        // - 内容含着标准总结信号，或含明确的"自然完成信号"（√ 已完成/完成
+        //   了/done/completed/finished 等）→ 视为正常收尾放行
+        //
+        // 只有两者皆无、且内容是"评审结论"式的长文本才拦截。这里刻意只对
+        // 明确的完成动词放行，避免"评估认为 OK"这类隐性收尾绕过检查。
+        let tool_side_worked = self.state.tool_call_count > 0;
+        let has_standard_summary = ["<summary-start>", "## 任务完成"]
+            .iter()
+            .any(|s| content_lower.contains(s));
+        // 自然完成信号：明确表述"已经/已完成/完成了/搞定/done/completed
+        // /finished/successfully/accomplished/all done"，均视作已完成
+        let has_natural_completion = [
+            "已完成", "完成了", "已全部完成", "全部完成", "搞定",
+            "已搞定", "已完成全部", "完成全部", "done", " completed",
+            "finished", "successfully", "accomplished", "已结束", "已收尾",
+        ]
+        .iter()
+        .any(|s| content_lower.contains(*s));
+        if tool_side_worked
+            && !has_standard_summary
+            && !has_natural_completion
+            && content_trimmed.len() >= 30
+        {
+            // 排除明确放弃：若含放弃信号则交由 Impossible 分支；此处只拦截"看似完成却无总结"
+            // 同时避免对很短的、近似"好的/完成"的收尾重复打扰（已有规则 5 处理短内容）
+            self.state.goal_gate_react_count += 1;
+            warn!(
+                "Goal Gate：已调用工具但最终回复缺少标准任务总结（第 {}/{} 次反应），注入续写提示",
+                self.state.goal_gate_react_count, MAX_GOAL_REACT
+            );
+            return GoalGateVerdict::NeedsMoreWork(
+                format!(
+                    "你已执行任务但最终回复缺少规范的任务总结。请立即用 `<summary-start>` 和 `</summary-end>` \
+                     包裹的方式输出标准 Markdown 总结：正文以 `## 任务完成` 为标题，分区块说明本轮完成的功能/模块、\
+                     修改的文件、测试与验证、遇到的问题与解决、遗留事项/后续建议与结论。不要重复堆砌上文，结束语独立成段。"
+                )
+                .to_string(),
+            );
+        }
+
         // 8. 默认 → Completed
         GoalGateVerdict::Completed
     }
