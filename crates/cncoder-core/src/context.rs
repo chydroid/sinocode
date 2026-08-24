@@ -1933,7 +1933,9 @@ impl ContextManager {
         }
 
         // 如果对话消息很少，无需压缩
-        let keep_recent = 4; // 保留最近 4 条消息（约 2 轮对话）
+        // 保留最近 N 条完整对话（N 由 TokenBudget.keep_recent_count 配置，默认 20），
+        // 从硬编码 4 改为配置值：4 条遇多工具长轮次往往不足一轮，压缩后易丢失最后几轮精要。
+        let keep_recent = self.builder.budget().keep_recent_count;
         if conversation_messages.len() <= keep_recent {
             debug!("对话消息数 <= {}, 无需压缩", keep_recent);
             let mut result = system_messages;
@@ -1988,8 +1990,12 @@ impl ContextManager {
             )));
         }
 
-        // 将当前 turn 摘要作为系统消息插入
-        result.push(ChatMessage::system(summary.clone()));
+        // 将当前 turn 摘要作为系统消息插入，并带「已压缩历史 / 最近原始对话」边界说明，
+        // 防止 LLM 把摘要末尾与最近的原始消息混淆、误判为已丢失上下文而重复询问。
+        result.push(ChatMessage::system(format!(
+            "[已压缩历史摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要因摘要在前面而认为上下文已丢失，也不要重复询问已交代过的需求。）",
+            summary
+        )));
 
         // 追加最近的消息
         result.extend(recent.iter().cloned());
@@ -2059,6 +2065,7 @@ impl ContextManager {
     fn generate_summary(&self, messages: &[ChatMessage]) -> String {
         let mut actions: Vec<String> = Vec::new();      // 已完成操作
         let mut decisions: Vec<String> = Vec::new();     // 关键决策
+        let mut narratives: Vec<String> = Vec::new();    // 未命中动词但重要的中文叙述碎片
         let mut tool_summaries: Vec<String> = Vec::new(); // 工具调用摘要
         let mut user_intents: Vec<String> = Vec::new();   // 用户意图
         let mut read_files: Vec<String> = Vec::new();     // 读取的文件（借鉴 pi-app 的 file tracking）
@@ -2071,6 +2078,7 @@ impl ContextManager {
                     let extracted = extract_assistant_info(&msg.content.as_text());
                     actions.extend(extracted.actions);
                     decisions.extend(extracted.decisions);
+                    narratives.extend(extracted.narratives);
 
                     // 跟踪文件操作（借鉴 pi-app compaction file tracking）
                     if let Some(ref tool_calls) = msg.tool_calls {
@@ -2144,6 +2152,15 @@ impl ContextManager {
                 parts.push(format!("    <intent>{}</intent>", escape_xml(intent)));
             }
             parts.push("  </user_intents>".to_string());
+        }
+
+        if !narratives.is_empty() {
+            // 中文叙述碎片：保留推理链/结论，避免被整段截断丢失
+            parts.push("  <context>".to_string());
+            for item in &narratives {
+                parts.push(format!("    <item>{}</item>", escape_xml(item)));
+            }
+            parts.push("  </context>".to_string());
         }
 
         // 结构化文件引用（借鉴 pi-app 的 <read-files>/<modified-files> 格式）
@@ -2813,16 +2830,19 @@ impl ContextManager {
             self.builder.budget.used += summary_tokens;
             self.builder.messages.push(PromptMessage {
                 role: "system".to_string(),
-                content: format!("[压缩的对话摘要]\n{}", summary),
+                content: format!(
+                    "[压缩的对话摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要重复询问已交代过的需求。）",
+                    summary
+                ),
                 source: MessageSource::System,
                 priority: 1,
             });
         }
 
-        // 保留最近的消息
+        // 保留最近的消息（条数对齐配置的 keep_recent_count，而非硬编码 4）
         // 修复：将 tool 消息降级为 user 消息（加 [工具结果] 前缀），
         // 因为 PromptMessage 不存储 tool_call_id，转换后会产生孤立 tool 消息
-        let recent_count = compressed.len().min(4);
+        let recent_count = compressed.len().min(self.builder.budget().keep_recent_count);
         for msg in compressed.iter().rev().take(recent_count).rev() {
             let tokens = TokenCounter::count_tokens(&msg.content.as_text());
             self.builder.budget.used += tokens;
@@ -2915,10 +2935,15 @@ impl ContextManager {
     ///
     /// 参考 Claude Code 的上下文压缩：使用 LLM 摘要替代关键词匹配，
     /// 保留更多语义信息。如果模型不可用则降级到关键词压缩。
+    ///
+    /// # 返回
+    /// - `Ok(true)`: LLM 语义摘要成功生成并生效
+    /// - `Ok(false)`: 未能使用 LLM（无对话/降级到规则关键词压缩），返回给调用方以便记录准确诊断
+    /// - `Err(e)`: provider 调用层出错
     pub async fn compact_with_llm(
         &mut self,
         provider: &dyn ModelProvider,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<bool> {
         // 先克隆消息列表，避免借用冲突
         let messages_clone: Vec<PromptMessage> = self.builder.messages.clone();
         let messages = &messages_clone;
@@ -2931,7 +2956,8 @@ impl ContextManager {
 
         if conversation.is_empty() {
             // 没有对话消息，使用普通压缩
-            return Ok(());
+            debug!("compact_with_llm: 无对话消息，无需 LLM 摘要");
+            return Ok(false);
         }
 
         // 构建压缩提示词
@@ -2958,6 +2984,9 @@ impl ContextManager {
             provider.default_model(),
             vec![ChatMessage::user(compact_prompt)],
         );
+
+        // 记录本次压缩是否真正走 LLM 语义摘要（供上层诊断：降级到规则压缩时需明确提示）
+        let mut llm_summary_generated = false;
 
         match provider.chat(request).await {
             Ok(response) => {
@@ -2993,7 +3022,7 @@ impl ContextManager {
                     // 但 source=ToolResult 的消息转换后 role="tool"，
                     // 此时若无对应 assistant 则产生孤立 tool 消息。
                     // 解决：将 source=ToolResult 的消息在保留时转换为 user 消息。
-                    let recent_count = 4usize;
+                    let recent_count = self.builder.budget().keep_recent_count;
                     let mut recent: Vec<PromptMessage> = messages
                         .iter()
                         .rev()
@@ -3031,12 +3060,15 @@ impl ContextManager {
                         self.builder.messages.push(msg.clone());
                     }
 
-                    // 插入摘要
+                    // 插入摘要（含「已压缩历史 / 最近原始对话」边界说明）
                     let summary_tokens = TokenCounter::count_tokens(&summary);
                     self.builder.budget.used += summary_tokens;
                     self.builder.messages.push(PromptMessage {
                         role: "system".to_string(),
-                        content: format!("[会话摘要]\n{}", summary),
+                        content: format!(
+                            "[会话摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要因摘要在前面而认为上下文已丢失，也不要重复询问已交代过的需求。）",
+                            summary
+                        ),
                         source: MessageSource::System,
                         priority: 1,
                     });
@@ -3050,6 +3082,7 @@ impl ContextManager {
 
                     self.compaction_count += 1;
                     self.compacted_summary = Some(summary.clone());
+                    llm_summary_generated = true;
 
                     // 多层级压缩：LLM 摘要也加入分层树
                     self.summary_hierarchy.push(summary);
@@ -3064,7 +3097,8 @@ impl ContextManager {
                         self.builder.messages.len()
                     );
                 }
-                Ok(())
+                // provider 调用成功：返回是否真正生成了 LLM 语义摘要
+                Ok(llm_summary_generated)
             }
             Err(_) => {
                 // 降级到关键词压缩
@@ -3105,7 +3139,9 @@ impl ContextManager {
                     });
                 }
 
-                Ok(())
+                // provider 调用层出错：已降级到规则关键词压缩，返回 false 供上层诊断
+                warn!("LLM 摘要压缩的 provider 调用失败，已在内部降级到规则关键词压缩");
+                Ok(false)
             }
         }
     }
@@ -3121,6 +3157,9 @@ struct AssistantExtract {
     actions: Vec<String>,
     /// 关键决策（选择、决定类句子）
     decisions: Vec<String>,
+    /// 未命中动作/决策动词、但对理解上下文有价值的中文叙述碎片
+    /// （按分号/冒号/句号切分后的句子，避免整段被截断成 200 字符而丢失推理链）
+    narratives: Vec<String>,
 }
 
 /// 从 assistant 消息内容中提取操作描述和关键决策
@@ -3129,6 +3168,7 @@ struct AssistantExtract {
 fn extract_assistant_info(content: &str) -> AssistantExtract {
     let mut actions = Vec::new();
     let mut decisions = Vec::new();
+    let mut narratives = Vec::new();
 
     // 操作动词（中文）：表示已完成的动作
     let action_verbs = [
@@ -3153,43 +3193,52 @@ fn extract_assistant_info(content: &str) -> AssistantExtract {
         "Analyzed", "Checked", "Verified", "Searched", "Replaced",
     ];
 
-    // 按行处理内容
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    // 按中文/英文句读分句处理（替代原按行处理）
+    // 中文大模型常用"先…再…因此…"连句而非"- "列表，按行+动词前缀匹配会漏判，
+    // 导致整段被截断成 200 字符；按句读切分后逐句分类，未命中的叙述碎片进 narratives 保留推理链。
+    for sentence in split_sentences(content) {
+        // 剥离行首列表/编号前缀
+        let cleaned = sentence
+            .trim_start_matches("- ")
+            .trim_start_matches("* ")
+            .trim_start_matches("+ ")
+            .trim_start_matches("0. ")
+            .trim_start_matches("1. ")
+            .trim_start_matches("2. ")
+            .trim_start_matches("3. ")
+            .trim_start_matches("4. ")
+            .trim_start_matches("5. ")
+            .trim_start_matches("6. ")
+            .trim_start_matches("7. ")
+            .trim_start_matches("8. ")
+            .trim_start_matches("9. ")
+            .to_string();
+        if cleaned.is_empty() {
             continue;
         }
 
         // 检查是否为操作描述
-        let is_action = action_verbs.iter().any(|v| trimmed.starts_with(v))
+        let is_action = action_verbs.iter().any(|v| cleaned.starts_with(v))
             || action_verbs_en.iter().any(|v| {
-                trimmed.starts_with(v)
-                    || trimmed.starts_with(&format!("- {}", v))
-                    || trimmed.starts_with(&format!("* {}", v))
+                cleaned.starts_with(v)
+                    || cleaned.starts_with(&format!("- {}", v))
+                    || cleaned.starts_with(&format!("* {}", v))
             });
 
         // 检查是否为决策描述
-        let is_decision = decision_verbs.iter().any(|v| trimmed.starts_with(v))
+        let is_decision = decision_verbs.iter().any(|v| cleaned.starts_with(v))
             || decision_verbs.iter().any(|v| {
-                trimmed.starts_with(&format!("- {}", v))
-                    || trimmed.starts_with(&format!("* {}", v))
+                cleaned.starts_with(&format!("- {}", v))
+                    || cleaned.starts_with(&format!("* {}", v))
             });
 
         if is_action {
-            // 清理前缀标记
-            let cleaned = trimmed
-                .trim_start_matches("- ")
-                .trim_start_matches("* ")
-                .trim_start_matches("1. ")
-                .trim_start_matches("2. ")
-                .to_string();
             actions.push(cleaned);
         } else if is_decision {
-            let cleaned = trimmed
-                .trim_start_matches("- ")
-                .trim_start_matches("* ")
-                .to_string();
             decisions.push(cleaned);
+        } else if cleaned.chars().count() >= 6 {
+            // 有实质内容的中文叙述碎片保存到 narratives，随后并入摘要，避免信息丢失
+            narratives.push(cleaned);
         }
     }
 
@@ -3198,7 +3247,34 @@ fn extract_assistant_info(content: &str) -> AssistantExtract {
         actions.push(truncate_str(content.trim(), 200));
     }
 
-    AssistantExtract { actions, decisions }
+    AssistantExtract {
+        actions,
+        decisions,
+        narratives,
+    }
+}
+
+/// 按中英文句读标点切分句子，保留推理链碎片（替代整段截断，避免关键结论丢失）
+///
+/// 切分符：`；;。！？：:` 与换行。逗号不进切分符，避免把中文长句过度切碎。
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut sentences: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        current.push(ch);
+        if matches!(ch, '；' | ';' | '。' | '！' | '？' | '：' | ':' | '\n') {
+            let s = current.trim().to_string();
+            if !s.is_empty() {
+                sentences.push(s);
+            }
+            current = String::new();
+        }
+    }
+    let tail = current.trim().to_string();
+    if !tail.is_empty() {
+        sentences.push(tail);
+    }
+    sentences
 }
 
 /// 将字符串截断到指定字符数
@@ -4356,7 +4432,8 @@ mod tests {
 
     #[test]
     fn test_compact_preserves_recent_messages() {
-        let budget = TokenBudget::default();
+        // 显式使用较小的 keep_recent_count，使下方 9 条消息能触发压缩
+        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let messages = vec![
@@ -4404,7 +4481,7 @@ mod tests {
 
     #[test]
     fn test_compact_extracts_actions() {
-        let budget = TokenBudget::default();
+        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let messages = vec![
@@ -4431,7 +4508,7 @@ mod tests {
 
     #[test]
     fn test_compact_extracts_tool_summaries() {
-        let budget = TokenBudget::default();
+        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let mut tool_msg = ChatMessage::tool_result("call_1", "这是工具返回的很长很长的结果内容");
@@ -4713,7 +4790,7 @@ mod tests {
 
     #[test]
     fn test_compact_summary_structure() {
-        let budget = TokenBudget::default();
+        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let messages = vec![
@@ -4739,6 +4816,99 @@ mod tests {
         assert!(summary.contains("count=\"1\""));
         // 摘要应包含操作和决策分类（XML 格式）
         assert!(summary.contains("<actions>") || summary.contains("<decisions>") || summary.contains("<user_intents>"));
+    }
+
+    #[test]
+    fn test_compact_respects_keep_recent_count() {
+        // 验证压缩时保留最近条数取自配置的 keep_recent_count（而非硬编码 4）
+        let budget = TokenBudget { keep_recent_count: 2, ..Default::default() };
+        let mut ctx = ContextManager::new(budget, 150_000);
+
+        let messages = vec![
+            ChatMessage::system("s"),
+            ChatMessage::user("o1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("o2"),
+            ChatMessage::assistant("a2"),
+            ChatMessage::user("o3"),
+            ChatMessage::assistant("a3"),
+            ChatMessage::user("最近1"),
+            ChatMessage::assistant("最近2"),
+        ];
+
+        let result = ctx.compact(&messages);
+
+        // 仅保留最近 2 条原始消息，其余压缩为摘要
+        assert!(result.iter().any(|m| m.content.as_text() == "最近1"));
+        assert!(result.iter().any(|m| m.content.as_text() == "最近2"));
+        assert!(result.iter().any(|m| m.content.as_text().contains("<compaction")));
+        // 更早的 o1 不应以原文形式出现（仅存在于摘要中）
+        assert!(!result.iter().any(|m| m.content.as_text() == "o1"));
+    }
+
+    #[test]
+    fn test_compact_boundary_hint_between_summary_and_recent() {
+        // 修复2：摘要与最近原始对话之间应带「已压缩历史 / 最近对话」边界说明
+        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
+        let mut ctx = ContextManager::new(budget, 150_000);
+
+        let messages = vec![
+            ChatMessage::system("系统指令"),
+            ChatMessage::user("第一条"),
+            ChatMessage::assistant("读取了 a.rs"),
+            ChatMessage::user("第二条"),
+            ChatMessage::assistant("读取了 b.rs"),
+            ChatMessage::user("第三条"),
+            ChatMessage::assistant("读取了 c.rs"),
+            ChatMessage::user("第四条"),
+            ChatMessage::assistant("读取了 d.rs"),
+            ChatMessage::user("最近用户"),
+            ChatMessage::assistant("最近回复"),
+        ];
+
+        let result = ctx.compact(&messages);
+
+        // 边界提示应存在于输出（标在压缩摘要系统消息上）
+        assert!(result
+            .iter()
+            .any(|m| m.content.as_text().contains("已压缩历史") && m.content.as_text().contains("最近原始对话")));
+    }
+
+    #[test]
+    fn test_extract_assistant_info_chinese_narrative_segmentation() {
+        // 修复3：中文连句（非动词开头）应被切分进 narratives，保留推理链，而非整段只留 200 字符
+        let info = extract_assistant_info("我先读取了 src/main.rs；然后修改了配置；因此决定使用 tokio");
+        assert!(info.narratives.iter().any(|n| n.contains("src/main.rs")));
+        assert!(info.narratives.iter().any(|n| n.contains("决定")));
+        assert!(info.narratives.len() >= 2);
+    }
+
+    #[test]
+    fn test_compact_emits_context_block_for_chinese_narrative() {
+        // 修复3：中文叙述碎片应出现在摘要的 <context> 块中
+        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
+        let mut ctx = ContextManager::new(budget, 150_000);
+
+        let messages = vec![
+            ChatMessage::system("系统指令"),
+            ChatMessage::user("分析结构"),
+            ChatMessage::assistant("我先读取了 src/main.rs；然后梳理了依赖；因此决定采用分层架构"),
+            ChatMessage::user("继续"),
+            ChatMessage::assistant("好的"),
+            ChatMessage::user("再读"),
+            ChatMessage::assistant("好的"),
+            ChatMessage::user("继续2"),
+            ChatMessage::assistant("好的"),
+            ChatMessage::user("结束"),
+        ];
+
+        let result = ctx.compact(&messages);
+
+        let summary_msg = result.iter().find(|m| m.content.contains("<compaction"));
+        assert!(summary_msg.is_some());
+        let summary = &summary_msg.unwrap().content;
+        assert!(summary.contains("<context>"));
+        assert!(summary.contains("src/main.rs"));
     }
 
     // =========================================================================
@@ -4783,7 +4953,8 @@ mod tests {
 
     #[test]
     fn test_auto_compact_result() {
-        let budget = TokenBudget::default();
+        // 使用较小 keep_recent_count，使下方 9 条消息能真正触发压缩
+        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let messages = vec![

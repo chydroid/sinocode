@@ -12149,9 +12149,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let mut saved_to_memory: Vec<String> = Vec::new();
 
         // 先尝试 LLM 摘要压缩（语义保留更好）
+        // compact_with_llm 返回 Ok(true)=真正走 LLM 语义摘要；Ok(false)=内部已降级到规则关键词压缩。
+        // 两者都已在内部重建了压缩后的 builder 状态，故统一同步 compacted_messages，
+        // 仅日志与 checkpoint（仅 LLM 摘要存在时保存）不同，避免重复压缩。
         let llm_compact_success = match self.context.compact_with_llm(self.provider.as_ref()).await {
-            Ok(()) => {
-                info!("LLM 压缩成功");
+            Ok(true) => {
+                info!("LLM 摘要压缩成功，已用 LLM 语义摘要替换历史");
                 // LLM 压缩成功，从 builder 中同步压缩后的消息
                 let compacted = self.context.compacted_messages();
                 if !compacted.is_empty() {
@@ -12177,8 +12180,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                 true
             }
+            Ok(false) => {
+                // LLM 未真正执行（无对话/调用失败降级），内部已重建为规则压缩结果
+                warn!("LLM 摘要压缩未执行（降级为规则关键词压缩），同步其压缩结果");
+                let compacted = self.context.compacted_messages();
+                if !compacted.is_empty() {
+                    self.messages = compacted;
+                }
+                false
+            }
             Err(e) => {
-                warn!("LLM 压缩失败，降级到规则压缩: {}", e);
+                warn!("LLM 压缩调用失败，降级到规则压缩: {}", e);
                 false
             }
         };

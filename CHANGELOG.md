@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.139] - 2026-08-24
+
+### 修复
+- **会话历史压缩后，LLM 声称「I've lost context from the compressed history」、上下文保真度不足**。经排查，压缩前生成会话精要的机制（LLM 语义压缩 `compact_with_llm` + 规则结构化摘要 `<compaction>` + 多层级 `session_summary` + checkpoint 记忆）已存在且触发链完整，但存在 4 处缺陷导致其"没正常工作"，本次全部修复：
+  - **最后几次对话只保留 4 条而非「几轮完整对话」**：`compact`/`compact_with_llm`/`auto_compact` 三处硬编码 `keep_recent=4`，与压缩预算配置 `keep_recent_count: 20` 不一致，多工具长轮次往往不足一轮完整对话。改为统一从 `TokenBudget.keep_recent_count` 读取，压缩后保住最近 N 条完整对话（默认 20）。
+  - **压缩后缺少「已压缩历史 / 最近原始对话」边界提示**：摘要与最近消息直接拼接，LLM 可能把最近原始消息误当新问题而重复询问。三处压缩路径统一在摘要系统消息上标注边界说明，引导 LLM 结合两者继续、勿重复询问。
+  - **规则摘要对中文叙述保真度差**：`generate_summary` 原按「动词开头 / `- `列表」逐行匹配，中文大模型常用"先…再…因此…"连句而漏判，整段被截断成 200 字符丢失推理链。新增 `split_sentences` 按中文/英文句读切分，未命中动词的叙述碎片进入新增 `narratives` 字段并渲染为 `<context>` 块。
+  - **LLM 压缩降级无诊断**：`compact_with_llm` 失败降级后仍返回成功，agent 一律误报「LLM 压缩成功」。改为返回 `CoreResult<bool>`，区分真正 LLM 语义摘要 / 内部降级规则压缩 / 调用错误，agent 层分别记 `info`/`warn` 日志，便于确认压缩路径。
+- 同步调整受影响的压缩单元测试并新增 4 条：配置值生效、边界提示、中文叙述切分、`<context>` 渲染。
+
 ## [1.0.138] - 2026-08-24
 
 ### 修复
