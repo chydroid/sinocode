@@ -48,6 +48,8 @@ type SettingKey =
   | "plan_mode"
   | "auto_approve_low_risk"
   | "max_iterations"
+  | "stream_idle_timeout_secs"
+  | "thinking_only_timeout_secs"
   | "output_style"
   | "custom_instructions"
   | "agent_effort_level"
@@ -2397,6 +2399,38 @@ export default function Settings({ onClose }: SettingsProps) {
                 value={config.max_iterations ?? 50}
                 onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("max_iterations", n); }}
                 min={1}
+                step={1}
+                className="input w-full"
+              />
+            </SettingField>
+
+            <SettingField
+              label="流式响应空闲超时（秒）"
+              description="两个流式事件之间的最大间隔时间（0=禁用），默认 180 秒"
+              saving={savingKey === "stream_idle_timeout_secs"}
+              saved={savedKey === "stream_idle_timeout_secs"}
+            >
+              <input
+                type="number"
+                value={config.stream_idle_timeout_secs ?? 180}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("stream_idle_timeout_secs", n); }}
+                min={0}
+                step={1}
+                className="input w-full"
+              />
+            </SettingField>
+
+            <SettingField
+              label="思考超时（秒）"
+              description="模型连续仅输出思考/工具调用的最大时间（0=禁用），默认 180 秒"
+              saving={savingKey === "thinking_only_timeout_secs"}
+              saved={savedKey === "thinking_only_timeout_secs"}
+            >
+              <input
+                type="number"
+                value={config.thinking_only_timeout_secs ?? 180}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("thinking_only_timeout_secs", n); }}
+                min={0}
                 step={1}
                 className="input w-full"
               />

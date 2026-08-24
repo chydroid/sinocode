@@ -860,7 +860,9 @@ plan_mode = false
 # 自动审批低风险工具
 auto_approve_low_risk = true
 # 流式推理 idle 超时（秒，两个 chunk 之间最大间隔，0=禁用）
-stream_idle_timeout_secs = 60
+stream_idle_timeout_secs = 180
+# 模型连续仅输出思考/工具调用的最大时间（秒，0=禁用）
+thinking_only_timeout_secs = 180
 
 [sandbox]
 # 是否启用网络访问

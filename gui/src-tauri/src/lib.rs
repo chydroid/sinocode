@@ -173,6 +173,10 @@ struct AppConfig {
     #[serde(default)]
     compaction_threshold: usize,
     #[serde(default)]
+    stream_idle_timeout_secs: u64,
+    #[serde(default)]
+    thinking_only_timeout_secs: u64,
+    #[serde(default)]
     base_url: String,
     #[serde(default)]
     extended_thinking_enabled: bool,
@@ -4409,6 +4413,8 @@ async fn get_config(
         inference_timeout_secs: config.agent.inference_timeout_secs,
         agent_timeout_secs: config.agent.agent_timeout_secs,
         compaction_threshold: config.agent.compaction_threshold,
+        stream_idle_timeout_secs: config.agent.stream_idle_timeout_secs,
+        thinking_only_timeout_secs: config.agent.thinking_only_timeout_secs,
         base_url: config
             .general
             .providers
@@ -5600,6 +5606,16 @@ async fn set_config(
             config.agent.compaction_threshold = value
                 .parse()
                 .map_err(|e| format!("无效的压缩阈值: {}", e))?;
+        }
+        "stream_idle_timeout_secs" => {
+            config.agent.stream_idle_timeout_secs = value
+                .parse()
+                .map_err(|e| format!("无效的流式空闲超时: {}", e))?;
+        }
+        "thinking_only_timeout_secs" => {
+            config.agent.thinking_only_timeout_secs = value
+                .parse()
+                .map_err(|e| format!("无效的思考超时: {}", e))?;
         }
         "project_root" => {
             let root_path = std::path::Path::new(&value);
