@@ -50,6 +50,19 @@ export function stripSummaryMarkers(content: string): string {
     .replace(/<\/?summary-end\s*>?\s*/g, "");
 }
 
+/// 移除总结正文**开头**的「任务完成」标题行（一级/多级 Markdown 标题、加粗、或裸文字行）。
+/// 前端会在总结正文起始处统一渲染规范样式的「任务完成」标题，
+/// 此处剥离模型自带的开头标题，避免重复。仅处理正文最开头的整行，不误伤正文内其它出现。
+export function stripLeadingDoneHeading(content: string): string {
+  return content
+    .replace(
+      /^\s*(?:#{1,6}\s*)?(?:\*{1,2})?\s*任务完成\s*(?:\*{1,2})?\s*[：:]?\s*[；;。!！.。 、\t]*\s*$/m,
+      ""
+    )
+    // 兼容「任务完成，以下是…」这类嵌在引导句开头的（删除仅开头并列无碍，靠上面的整行匹配兜底）
+    .replace(/^#{1,6}\s*\*{1,2}\s*任务完成\s*\*{1,2}\s*$/m, "");
+}
+
 /// 移除任务步骤声明标记（[task-step]/[/task-step]/[task-current N]）。
 /// 这些标记由后端解析驱动「任务进度」进度条，不应原样显示在聊天正文里。
 export function stripTaskStepMarkers(content: string): string {

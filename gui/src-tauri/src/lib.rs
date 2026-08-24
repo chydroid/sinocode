@@ -954,30 +954,14 @@ impl AppState {
         }
     }
 
-    /// 是否为内置提供商（非用户自定义）
-    ///
-    /// 用于 build_provider_config 判断是否应用 custom_models 覆盖：
-    /// 内置提供商（deepseek/qwen 等）应始终使用其内置的完整默认模型列表，
-    /// 即使配置里 available_models 被误写成单元素也不要覆盖。
-    fn is_builtin_provider(name: &str) -> bool {
-        matches!(
-            name.to_lowercase().as_str(),
-            "openai" | "anthropic" | "deepseek" | "qwen" | "zhipu" | "wenxin"
-                | "ollama" | "openrouter" | "groq" | "mistral" | "together"
-                | "fireworks" | "cohere" | "moonshot" | "minimax" | "baichuan"
-                | "stepfun" | "mimo" | "vllm"
-        )
-    }
-
     /// 根据提供商类型与模型创建 ProviderConfig
     ///
     /// 返回 None 表示暂不支持的类型。api_key / secret_key 缺失时使用空字符串兜底，
     /// 由具体提供商在请求时返回认证错误，避免配置阶段直接失败。
     ///
-    /// `custom_models` 为用户自定义的模型列表。仅对自定义提供商（名称不在内置集合中）
-    /// 且在非空时才覆盖提供商默认模型列表，用于自定义 OpenAI 格式提供商场景。
+    /// `custom_models` 为用户自定义的模型列表。只要非空就覆盖提供商默认模型列表，
+    /// 用于自定义 OpenAI 格式提供商场景。
     fn build_provider_config(
-        provider_name: &str,
         provider_type: &str,
         model: &str,
         api_key: Option<String>,
@@ -1104,7 +1088,7 @@ impl AppState {
             let api_key = config.get_api_key(&name);
             let secret_key = config.api_keys.get(&format!("{}_secret", name)).cloned();
             let Some(mut provider_config) =
-                Self::build_provider_config(&name, &provider_type, &model, api_key, secret_key, &available_models)
+                Self::build_provider_config(&provider_type, &model, api_key, secret_key, &available_models)
             else {
                 continue;
             };
@@ -4810,7 +4794,6 @@ async fn test_connection(
     // 构建 ProviderConfig
     let provider_type_str = AppState::provider_type_for_name(&provider_type);
     let mut config = AppState::build_provider_config(
-        &provider_type,
         &provider_type_str,
         &model,
         if api_key.is_empty() { None } else { Some(api_key) },
@@ -4888,7 +4871,6 @@ async fn fetch_provider_models(
     // 获取内置默认模型列表
     let builtin_models = || -> Vec<String> {
         let config = AppState::build_provider_config(
-            &provider_type_lower,
             &AppState::provider_type_for_name(&provider_type_lower),
             "",
             if api_key.is_empty() { None } else { Some(api_key.clone()) },
@@ -4902,7 +4884,6 @@ async fn fetch_provider_models(
     let url = if base_url.is_empty() {
         // 从 build_provider_config 获取默认 base_url
         let config = AppState::build_provider_config(
-            &provider_type_lower,
             &AppState::provider_type_for_name(&provider_type_lower),
             "",
             if api_key.is_empty() { None } else { Some(api_key.clone()) },
@@ -6710,6 +6691,21 @@ async fn get_project_root(state: &AppState) -> String {
         .project_root
         .clone()
         .unwrap_or_else(|| ".".to_string())
+}
+
+/// 将前端传入的文件路径规范化为相对 project_root 的正斜杠路径，
+/// 与 session_changes 记录（extract_affected_files 规范化）的 key 对齐。
+/// 兼容绝对路径 / 反斜杠，避免 remove/find 因路径格式不一致而失败。
+fn normalize_session_change_path(file_path: &str, project_root: &str) -> String {
+    let p = std::path::Path::new(file_path);
+    if p.is_absolute() {
+        p.strip_prefix(project_root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    } else {
+        file_path.replace('\\', "/")
+    }
 }
 
 /// 校验路径在项目根目录内，防止路径遍历和符号链接逃逸
@@ -8891,6 +8887,17 @@ async fn get_session_changes(
     // 逐个文件判断变更类型（基于基线检查点 vs 当前磁盘）
     let manager = callback.manager();
     for ch in &changes {
+        // 本轮"新增"的文件（首次写操作时磁盘上尚不存在）：即使后续又被多次
+        // 修改/覆盖，仍应统计为"新增"而非"修改"。
+        if ch.was_new {
+            added_count += 1;
+            files.push(SessionFileChangeDto {
+                file_path: ch.file_path.clone(),
+                baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),
+                diff_type: "Added".to_string(),
+            });
+            continue;
+        }
         let diff = match manager
             .diff_checkpoint_file_with_current(&ch.baseline_checkpoint_id, &ch.file_path)
             .await
@@ -8988,21 +8995,24 @@ async fn revert_session_file(
             .ok_or_else(|| "检查点管理器未初始化".to_string())?
             .clone()
     };
+    // 前端可能传入绝对路径/反斜杠，规范化为相对 project_root 的正斜杠路径以匹配记录 key
+    let project_root = get_project_root(&state).await;
+    let normalized = normalize_session_change_path(&file_path, &project_root);
     let baseline = callback
         .session_changes()
         .into_iter()
-        .find(|c| c.file_path == file_path)
-        .ok_or_else(|| format!("文件 {} 不在本次会话的变更记录中", file_path))?
+        .find(|c| c.file_path == normalized)
+        .ok_or_else(|| format!("文件 {} 不在本次会话的变更记录中", normalized))?
         .baseline_checkpoint_id;
 
     let manager = callback.manager();
     manager
-        .revert_checkpoint_file(&baseline, &file_path)
+        .revert_checkpoint_file(&baseline, &normalized)
         .await
         .map_err(|e| format!("还原文件失败: {}", e))?;
 
     // 撤销后移除此文件的变更记录（已回到基线，无需再展示）
-    callback.remove_session_change(&file_path);
+    callback.remove_session_change(&normalized);
 
     tracing::info!("已还原会话文件: {}", file_path);
 
@@ -9071,10 +9081,13 @@ async fn accept_session_file(
             .ok_or_else(|| "检查点管理器未初始化".to_string())?
             .clone()
     };
-    callback.remove_session_change(&file_path);
+    // 前端可能传入绝对路径/反斜杠，规范化为相对 project_root 的正斜杠路径以匹配记录 key
+    let project_root = get_project_root(&state).await;
+    let normalized = normalize_session_change_path(&file_path, &project_root);
+    callback.remove_session_change(&normalized);
     tracing::info!("已接受会话文件修改: {}", file_path);
 
-    // 广播：会话文件变更已更新
+    // 广播：会话文件变更已更新（使用原始路径，前端 tab.path 与之匹配）
     if let Some(handle) = state.app_handle.read().unwrap_or_else(|e| e.into_inner()).clone() {
         let _ = handle.emit("session-changes-updated", serde_json::json!({ "action": "accept_file", "file_path": file_path }));
     }
@@ -9904,6 +9917,8 @@ pub fn run() {
             list_hooks,
             save_hooks,
             // Git
+            git_is_repo,
+            git_init,
             git_status,
             git_diff,
             git_diff_all,

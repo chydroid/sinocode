@@ -106,6 +106,7 @@ const zhCN = {
   "chat.approval.failed": "提交审批失败",
 
   // 任务完成总结
+  "chat.summary.done": "任务完成",
   "chat.summary.title": "文件变动",
   "chat.summary.counts": "共 {total} 个文件（修改 {modified} · 新增 {added} · 删除 {deleted}）",
   "chat.summary.countsTotal": "共 {total} 个文件",
@@ -122,6 +123,9 @@ const zhCN = {
   "chat.summary.revertFailed": "还原失败",
   "chat.summary.acceptedAll": "已接受全部修改",
   "chat.summary.acceptFailed": "接受修改失败",
+  "chat.summary.viewAll": "查看全部",
+  "chat.summary.allChangesTitle": "全部文件变动",
+  "chat.summary.showRecent": "仅显示最近 {count} 个文件",
 
   // Settings - 通用
   "settings.title": "设置",

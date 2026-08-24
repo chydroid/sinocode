@@ -299,7 +299,11 @@ export default function StatusBar({
             })()}
           >
             <span className="text-text-tertiary">Ctx:</span>
-            <span>{Math.round(contextUsage * 100)}%</span>
+          {(() => {
+            // 保留一位小数，避免会话占比较小时（<0.5%）被 Math.round 误显示为 0%
+            const pct = (contextUsage * 100).toFixed(1).replace(/\.0$/, "");
+            return <span>{pct}%</span>;
+          })()}
           </span>
         )}
 

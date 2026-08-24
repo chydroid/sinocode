@@ -107,6 +107,7 @@ const en: TranslationDict = {
   "chat.send.failed": "Failed to send message",
   "chat.approval.failed": "Failed to submit approval",
 
+  "chat.summary.done": "Task Complete",
   "chat.summary.title": "File Changes",
   "chat.summary.counts": "{total} files ({modified} modified · {added} added · {deleted} deleted)",
   "chat.summary.countsTotal": "{total} files",
@@ -123,6 +124,9 @@ const en: TranslationDict = {
   "chat.summary.revertFailed": "Revert failed",
   "chat.summary.acceptedAll": "All changes accepted",
   "chat.summary.acceptFailed": "Failed to accept changes",
+  "chat.summary.viewAll": "View all",
+  "chat.summary.allChangesTitle": "All File Changes",
+  "chat.summary.showRecent": "Showing only the {count} most recent files",
 
   // Settings - General
   "settings.title": "Settings",

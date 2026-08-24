@@ -6295,7 +6295,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let no_content_timeout_secs = self.config.no_content_timeout_secs;
         let no_content_timeout_enabled = no_content_timeout_secs > 0;
         let no_content_timeout = std::time::Duration::from_secs(no_content_timeout_secs);
-        let mut last_content_instant = std::time::Instant::now();
         // 连续无正文迭代计数：Inferring 步骤未产出正文 Token 时递增，
         // 产出正文时清零。超过 max_consecutive_no_content_iterations 即
         // 判定为"工具调用循环"，比纯时间超时更快中断（每次迭代数秒~数十秒）。
@@ -6310,7 +6309,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
             // 每次迭代开始时重置计时器：确保超时检测仅度量单次迭代内的时间，
             // 避免模型跨多次正常推理的累积时间误触发超时。
-            last_content_instant = std::time::Instant::now();
+            let mut last_content_instant = std::time::Instant::now();
 
             // E4: 取消令牌检查 — 允许外部优雅取消推理循环（GUI send_message 队列场景）
             if self.cancellation_token.is_cancelled() {
@@ -6367,7 +6366,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 );
                 if self.try_model_recovery(&iter_reason).await {
                     // 模型切换成功，重置计数器
-                    last_content_instant = std::time::Instant::now();
                     consecutive_no_content_iterations = 0;
                     last_no_content_tool_signature = None;
                     continue;
@@ -6465,7 +6463,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         .map(|c| !c.trim().is_empty())
                         .unwrap_or(false)
                     {
-                        last_content_instant = std::time::Instant::now();
                         consecutive_no_content_iterations = 0;
                         last_no_content_tool_signature = None;
                     } else {
@@ -6518,7 +6515,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             );
                             if self.try_model_recovery(&timeout_reason).await {
                                 // 模型切换成功，重置超时计数器
-                                last_content_instant = std::time::Instant::now();
                                 consecutive_no_content_iterations = 0;
                                 last_no_content_tool_signature = None;
                                 // 通知用户模型已切换
@@ -10765,6 +10761,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                         match result {
                             Ok(exec_result) => {
+                                // todo_write 是任务列表的权威来源：成功后同步任务进度条
+                                if tool_name == "todo_write" && exec_result.success {
+                                    self.sync_task_steps_from_todo_write(&args).await;
+                                }
                                 if exec_result.success {
                                     self.state.circuit_breaker.record_success();
                                     // Bug H1 修复：并行工具路径遗漏 E2 计数。
@@ -11129,6 +11129,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                 match result {
                     Ok(exec_result) => {
+                        // todo_write 是任务列表的权威来源：成功后同步任务进度条，
+                        // 确保模型调用 todo_write 后进度实时更新（不依赖后续 [task-step] 标记）
+                        if tool_name == "todo_write" && exec_result.success {
+                            self.sync_task_steps_from_todo_write(&args).await;
+                        }
                         if exec_result.success {
                             self.state.circuit_breaker.record_success();
                             // E2: 工具成功，归零连续失败计数
@@ -14766,6 +14771,35 @@ mod tests {
                 thinking: None,
             }
         }
+
+        fn tool_call_response(tool_name: &str, args: &str) -> ChatResponse {
+            ChatResponse {
+                id: "mock-id".to_string(),
+                model: "mock-model".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant_with_tools(
+                        "",
+                        vec![ToolCall {
+                            id: "call_tool_1".to_string(),
+                            call_type: "function".to_string(),
+                            function: FunctionCall {
+                                name: tool_name.to_string(),
+                                arguments: args.to_string(),
+                            },
+                        }],
+                    ),
+                    finish_reason: "tool_calls".to_string(),
+                }],
+                usage: Usage {
+                    prompt_tokens: 10,
+                    completion_tokens: 20,
+                    total_tokens: 30,
+                    ..Default::default()
+                },
+                thinking: None,
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -17536,6 +17570,44 @@ mod tests {
                 AgentStreamEvent::Token(t) => {
                     eprintln!("[debug] Token: {:?}", t.chars().take(120).collect::<String>());
                 }
+                other => {
+                    eprintln!("[debug] event: {:?}", other);
+                }
+            }
+        }
+
+        let result = handle.await.unwrap();
+        assert!(result.is_ok(), "run 应成功: {:?}", result.err());
+        assert!(saw_task_steps, "run 过程中应发送 TaskSteps 事件");
+    }
+
+    /// run 全流程（GUI 主路径 step_execute）：模型调用 todo_write 工具时，
+    /// TaskSteps 事件在运行中被发送。此前 todo_write 同步仅接线在 run_single
+    /// （headless/子代理路径），GUI 的 step_execute 路径遗漏导致进度条不显示。
+    #[tokio::test]
+    async fn test_run_todo_write_emits_task_steps_event() {
+        let provider = MockQueueProvider::new(vec![
+            MockQueueProvider::tool_call_response(
+                "todo_write",
+                r#"{"todos":[{"content":"分析项目结构","status":"completed"},{"content":"实现功能一","status":"in_progress"},{"content":"验证功能一效果","status":"pending"}],"merge":false}"#,
+            ),
+            MockQueueProvider::text_response("## 任务完成\n已完成"),
+        ]);
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let handle = tokio::spawn(async move { agent.run("实现功能".to_string()).await });
+
+        let mut saw_task_steps = false;
+        while let Some(event) = event_rx.recv().await {
+            match event {
+                AgentStreamEvent::TaskSteps { steps, current } => {
+                    saw_task_steps = true;
+                    assert_eq!(steps.len(), 3, "应解析出 3 个步骤: {:?}", steps);
+                    assert_eq!(steps[0], "分析项目结构");
+                    assert_eq!(current, 1, "已完成 1 步");
+                }
+                AgentStreamEvent::Done { .. } => break,
                 other => {
                     eprintln!("[debug] event: {:?}", other);
                 }

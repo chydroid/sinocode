@@ -17,6 +17,7 @@ import {
   FiPlus,
   FiTrash2,
   FiRefreshCw,
+  FiEdit,
   FiCircle,
   FiStar,
   FiCommand,
@@ -1695,7 +1696,7 @@ export default function Settings({ onClose }: SettingsProps) {
                           className="p-1 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
                           title="编辑"
                         >
-                          <FiRefreshCw className="w-3.5 h-3.5" />
+                          <FiEdit className="w-3.5 h-3.5" />
                         </button>
                         <button
                           type="button"

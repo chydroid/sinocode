@@ -64,6 +64,9 @@ function detectLanguage(filename: string): string {
   if (dotfileLangMap[lower]) {
     return dotfileLangMap[lower];
   }
+  // 无扩展名 / 组合扩展名特判
+  if (lower === "dockerfile") return "dockerfile";
+  if (lower.endsWith(".blade.php")) return "php";
 
   const langMap: Record<string, string> = {
     rs: "rust",
@@ -92,6 +95,27 @@ function detectLanguage(filename: string): string {
     svelte: "html",
     svg: "xml",
     xml: "xml",
+    php: "php",
+    c: "cpp",
+    h: "cpp",
+    cpp: "cpp",
+    cxx: "cpp",
+    cc: "cpp",
+    hpp: "cpp",
+    hh: "cpp",
+    cs: "csharp",
+    rb: "ruby",
+    lua: "lua",
+    perl: "perl",
+    less: "less",
+    swift: "swift",
+    r: "r",
+    kotlin: "kotlin",
+    vb: "vb",
+    ini: "ini",
+    cfg: "ini",
+    conf: "ini",
+    dockerfile: "dockerfile",
   };
   return langMap[ext] || "plaintext";
 }
@@ -493,6 +517,83 @@ export default function EditorPanel() {
     window.addEventListener("open-file", handleOpenFile);
     return () => window.removeEventListener("open-file", handleOpenFile);
   }, []);
+
+  // 启动后是否已完成标签恢复：恢复完成前不写入持久化，避免清空上次记录
+  const hydratedRef = useRef(false);
+
+  // 恢复上次关闭前打开的编辑器标签（仅路径/元数据，正文启动时从磁盘读取）
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      let saved: {
+        activeTab?: string;
+        tabs?: { path: string; name?: string; language?: string; isPinned?: boolean }[];
+      } | null = null;
+      try {
+        const raw = localStorage.getItem("cncoder:openTabs");
+        if (raw) saved = JSON.parse(raw);
+      } catch {
+        saved = null;
+      }
+      const restorable = saved?.tabs ?? [];
+      if (restorable.length === 0) {
+        hydratedRef.current = active;
+        return;
+      }
+      for (const t of restorable) {
+        if (!active) return;
+        try {
+          const content = await invoke<string>("read_file", { path: t.path });
+          if (!active) return;
+          const name = t.name || t.path.split(/[\\/]/).pop() || t.path;
+          setTabs((prev) => {
+            if (prev.find((x) => x.path === t.path)) return prev;
+            return [
+              ...prev,
+              {
+                path: t.path,
+                name,
+                content,
+                originalContent: content,
+                language: t.language || detectLanguage(name),
+                isPinned: !!t.isPinned,
+              },
+            ];
+          });
+        } catch {
+          /* 文件已不存在则跳过该标签 */
+        }
+      }
+      if (active) {
+        if (saved?.activeTab) setActiveTab(saved.activeTab);
+        hydratedRef.current = true;
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // 编辑器标签变化时持久化（打开标签 + 活动标签），供下次启动恢复；不保存正文内容
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    try {
+      localStorage.setItem(
+        "cncoder:openTabs",
+        JSON.stringify({
+          activeTab: activeTab || null,
+          tabs: tabs.map((t) => ({
+            path: t.path,
+            name: t.name,
+            language: t.language,
+            isPinned: !!t.isPinned,
+          })),
+        })
+      );
+    } catch {
+      /* localStorage 不可用时忽略 */
+    }
+  }, [tabs, activeTab]);
 
   // 监听 Agent 工具调用事件，自动进入 diff 模式
   useEffect(() => {

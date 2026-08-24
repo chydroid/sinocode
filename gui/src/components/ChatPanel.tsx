@@ -35,6 +35,7 @@ import {
   isTaskSummaryContent,
   splitSummaryContent,
   stripSummaryMarkers,
+  stripLeadingDoneHeading,
   stripTaskStepMarkers,
   stripEmptyLinkRefs,
 } from "../utils/summary";
@@ -325,6 +326,7 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   isStreaming: boolean;
   streamingLikelySummary?: boolean;
 }) {
+  const { t } = useI18n();
   const [collapsed, setCollapsed] = useState(true);
   const isSummary = isTaskSummaryContent(content);
   const summaryParts = isSummary ? splitSummaryContent(content) : null;
@@ -359,8 +361,14 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
               <MarkdownContent content={stripTaskStepMarkers(summaryParts.leadIn)} />
             )}
             <SummaryDivider />
+            {/* 总结正文起始处的「任务完成」标题（强调色、较上方文件变动标题协调的正文级字号） */}
+            <div className="text-lg font-semibold text-accent mb-2">
+              {t("chat.summary.done")}
+            </div>
             <MarkdownContent
-              content={stripSummaryMarkers(stripTaskStepMarkers(summaryParts.body))}
+              content={stripLeadingDoneHeading(
+                stripSummaryMarkers(stripTaskStepMarkers(summaryParts.body))
+              )}
             />
           </>
         ) : (
@@ -471,11 +479,66 @@ const DIFF_TYPE_STYLE: Record<string, { label: string; cls: string }> = {
   Deleted: { label: "删除", cls: "bg-error/15 text-error" },
 };
 
+/// 单个文件变动行（内联列表与全量模态框共用）
+const FileChangeRow = memo(function FileChangeRow({
+  file,
+  isOpen,
+  diff,
+  busy,
+  onToggle,
+  onRevert,
+}: {
+  file: SessionFileChangeDto;
+  isOpen: boolean;
+  diff?: SessionFileDiffDto;
+  busy: boolean;
+  onToggle: () => void;
+  onRevert: () => void;
+}) {
+  const { t } = useI18n();
+  const style = DIFF_TYPE_STYLE[file.diffType] || DIFF_TYPE_STYLE.Modified;
+  return (
+    <div className="border border-border rounded overflow-hidden">
+      <div className="flex items-center gap-2 px-2 py-1.5 text-xs hover:bg-surface-hover/50 transition-colors">
+        <button
+          type="button"
+          className="flex items-center gap-1 flex-1 min-w-0 text-left"
+          onClick={onToggle}
+          aria-expanded={isOpen}
+        >
+          {isOpen ? (
+            <FiChevronDown className="w-3 h-3 text-text-tertiary shrink-0" />
+          ) : (
+            <FiChevronRight className="w-3 h-3 text-text-tertiary shrink-0" />
+          )}
+          <FiFile className="w-3 h-3 shrink-0 text-text-secondary" />
+          <span className="font-mono truncate text-text">{file.filePath}</span>
+        </button>
+        <span className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${style.cls}`}>{style.label}</span>
+        <button
+          onClick={onRevert}
+          disabled={busy}
+          className="flex items-center justify-center w-5 h-5 rounded bg-error/15 text-error hover:bg-error/25 transition-colors shrink-0 disabled:opacity-50"
+          title={t("chat.summary.revertFileTip")}
+        >
+          <FiRotateCcw className="w-3 h-3" />
+        </button>
+      </div>
+      {isOpen && diff && (
+        <div className="border-t border-border max-h-80 overflow-auto">
+          <DiffPatchView patch={diff.patch} />
+        </div>
+      )}
+    </div>
+  );
+});
+
 const TaskSummaryCard = memo(function TaskSummaryCard() {
   const { t } = useI18n();
   const [changes, setChanges] = useState<SessionChangesDto | null>(null);
   const [diffs, setDiffs] = useState<Record<string, SessionFileDiffDto>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [showAllFiles, setShowAllFiles] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
@@ -594,6 +657,7 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
   }
 
   return (
+    <>
     <div className="my-2 border rounded border-border fade-in">
       {/* 头部：标题 + 统计 + 一键操作 */}
       <div className="px-3 py-2 border-b border-border flex items-center justify-between gap-2">
@@ -607,9 +671,25 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
               if (changes.modifiedCount > 0) segs.push(`${t("chat.summary.countModified")} ${changes.modifiedCount}`);
               if (changes.addedCount > 0) segs.push(`${t("chat.summary.countAdded")} ${changes.addedCount}`);
               if (changes.deletedCount > 0) segs.push(`${t("chat.summary.countDeleted")} ${changes.deletedCount}`);
-              return segs.length
-                ? t("chat.summary.countsFormat", { total: changes.files.length, segments: segs.join(" · ") })
-                : t("chat.summary.countsTotal", { total: changes.files.length });
+              const totalText = t("chat.summary.countsTotal", { total: changes.files.length });
+              const segText = segs.length ? `（${segs.join(" · ")}）` : "";
+              // 文件过多时，「共 XX 个文件」变为链接，点击弹出全量列表
+              if (changes.files.length > 3) {
+                return (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowAllFiles(true)}
+                      className="text-accent hover:underline underline-offset-2 font-medium"
+                      title={t("chat.summary.viewAll")}
+                    >
+                      {totalText}
+                    </button>
+                    {segText}
+                  </>
+                );
+              }
+              return totalText + segText;
             })()}
           </span>
         </div>
@@ -633,51 +713,83 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
         </div>
       </div>
 
-      {/* 文件列表 */}
+      {/* 文件列表：内联最多显示最近 3 个，其余在模态框中查看 */}
       <div className="px-3 py-2">
         <div className="space-y-1">
-          {changes.files.map((f) => {
-            const style = DIFF_TYPE_STYLE[f.diffType] || DIFF_TYPE_STYLE.Modified;
-            const isOpen = expanded.has(f.filePath);
-            const d = diffs[f.filePath];
-            return (
-              <div key={f.filePath} className="border border-border rounded overflow-hidden">
-                <div className="flex items-center gap-2 px-2 py-1.5 text-xs hover:bg-surface-hover/50 transition-colors">
-                  <button
-                    type="button"
-                    className="flex items-center gap-1 flex-1 min-w-0 text-left"
-                    onClick={() => toggleFile(f.filePath)}
-                    aria-expanded={isOpen}
-                  >
-                    {isOpen ? (
-                      <FiChevronDown className="w-3 h-3 text-text-tertiary shrink-0" />
-                    ) : (
-                      <FiChevronRight className="w-3 h-3 text-text-tertiary shrink-0" />
-                    )}
-                    <FiFile className="w-3 h-3 shrink-0 text-text-secondary" />
-                    <span className="font-mono truncate text-text">{f.filePath}</span>
-                  </button>
-                  <span className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${style.cls}`}>{style.label}</span>
-                  <button
-                    onClick={() => handleRevertFile(f.filePath)}
-                    disabled={busy}
-                    className="flex items-center justify-center w-5 h-5 rounded bg-error/15 text-error hover:bg-error/25 transition-colors shrink-0 disabled:opacity-50"
-                    title={t("chat.summary.revertFileTip")}
-                  >
-                    <FiRotateCcw className="w-3 h-3" />
-                  </button>
-                </div>
-                {isOpen && d && (
-                  <div className="border-t border-border max-h-80 overflow-auto">
-                    <DiffPatchView patch={d.patch} />
-                  </div>
-                )}
-              </div>
-            );
-          })}
+          {changes.files.slice(0, 3).map((f) => (
+            <FileChangeRow
+              key={f.filePath}
+              file={f}
+              isOpen={expanded.has(f.filePath)}
+              diff={diffs[f.filePath]}
+              busy={busy}
+              onToggle={() => toggleFile(f.filePath)}
+              onRevert={() => handleRevertFile(f.filePath)}
+            />
+          ))}
         </div>
+        {changes.files.length > 3 && (
+          <div className="mt-1.5 text-[11px] text-text-tertiary">
+            {t("chat.summary.showRecent", { count: 3 })}
+          </div>
+        )}
       </div>
     </div>
+
+    {/* 全量文件变动模态框 */}
+    {showAllFiles && (
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 animate-fade-in"
+        onClick={() => setShowAllFiles(false)}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="bg-surface border border-border rounded-xl shadow-2xl flex flex-col animate-slide-up"
+          style={{
+            width: 500,
+            height: 800,
+            maxWidth: "calc(100vw - 32px)",
+            maxHeight: "calc(100vh - 64px)",
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between px-4 py-3 border-b border-border shrink-0">
+            <div className="flex items-center gap-2 text-sm min-w-0">
+              <FiLayers className="w-4 h-4 text-accent shrink-0" />
+              <span className="font-medium text-text whitespace-nowrap">{t("chat.summary.allChangesTitle")}</span>
+              <span className="text-text-tertiary text-xs whitespace-nowrap">
+                {t("chat.summary.countsTotal", { total: changes.files.length })}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAllFiles(false)}
+              className="flex items-center justify-center w-7 h-7 rounded hover:bg-surface-hover text-text-secondary transition-colors shrink-0"
+              title={t("settings.close")}
+            >
+              <FiX className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex-1 overflow-y-auto px-3 py-2">
+            <div className="space-y-1">
+              {changes.files.map((f) => (
+                <FileChangeRow
+                  key={f.filePath}
+                  file={f}
+                  isOpen={expanded.has(f.filePath)}
+                  diff={diffs[f.filePath]}
+                  busy={busy}
+                  onToggle={() => toggleFile(f.filePath)}
+                  onRevert={() => handleRevertFile(f.filePath)}
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    )}
+  </>
   );
 });
 

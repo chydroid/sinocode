@@ -191,6 +191,8 @@ const DEFAULT_MAX_CHECKPOINTS: usize = 50;
 
 /// 检查点索引文件名
 const INDEX_FILE_NAME: &str = "index.json";
+/// 会话文件变更记录的持久化文件（存放于每个项目检查点目录下）
+const SESSION_CHANGES_FILE: &str = "session_changes.json";
 
 // =============================================================================
 // 检查点管理器
@@ -607,6 +609,11 @@ impl CheckpointManager {
     /// 获取项目根目录
     pub fn project_root(&self) -> &Path {
         &self.project_root
+    }
+
+    /// 获取检查点存储目录（~/.cncoder/checkpoints/{project_hash}/）
+    pub fn storage_dir(&self) -> &Path {
+        &self.storage_dir
     }
 
     /// 获取检查点数量
@@ -1399,9 +1406,9 @@ fn count_diff_lines(old_content: &str, new_content: &str) -> (usize, usize) {
 pub struct CheckpointCallbackWrapper {
     /// 共享的检查点管理器
     inner: Arc<CheckpointManager>,
-    /// 当前会话内被修改文件 → 其基线检查点 ID（首次修改前创建的检查点）
+    /// 当前会话内被修改文件 → 变更记录（含基线检查点 ID 与是否新增）
     /// 用 std Mutex 保护，仅在同步块内持锁，不跨 await。
-    session_changes: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    session_changes: std::sync::Mutex<std::collections::HashMap<String, SessionFileChange>>,
     /// 轮次检查点注册表：按用户消息发送顺序记录每个轮次的回退目标检查点
     round_checkpoints: std::sync::Mutex<Vec<RoundCheckpointInfo>>,
 }
@@ -1426,15 +1433,61 @@ pub struct SessionFileChange {
     pub file_path: String,
     /// 基线检查点 ID（保存了该文件本次修改前的状态）
     pub baseline_checkpoint_id: String,
+    /// 该文件是否为本轮"新增"（首次记录时磁盘上尚不存在）。
+    /// 新增文件即使本轮后续又被多次修改/覆盖，仍应计为新增而非修改。
+    #[serde(default)]
+    pub was_new: bool,
+    /// 最近修改时间（Unix 毫秒），用于按"最近修改"排序展示
+    #[serde(default)]
+    pub last_modified: u64,
 }
 
 impl CheckpointCallbackWrapper {
-    /// 从 CheckpointManager 创建回调包装器
+    /// 从 CheckpointManager 创建回调包装器。
+    /// 启动时从检查点目录加载上次会话未决的文件变更记录，以便 App 重启后继续展示。
     pub fn new(manager: CheckpointManager) -> Self {
+        let persist_path = manager.storage_dir().join(SESSION_CHANGES_FILE);
+        // 上次会话可能遗留未接受/未拒绝的变更，恢复以便 App 重启后继续展示
+        let restored: std::collections::HashMap<String, SessionFileChange> =
+            std::fs::read_to_string(&persist_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+        if !restored.is_empty() {
+            tracing::info!("恢复上次会话未决文件变更 {} 条", restored.len());
+        }
+        let map = restored
+            .into_iter()
+            .map(|(k, mut v)| {
+                v.file_path = k.clone();
+                (k, v)
+            })
+            .collect();
         Self {
             inner: Arc::new(manager),
-            session_changes: std::sync::Mutex::new(std::collections::HashMap::new()),
+            session_changes: std::sync::Mutex::new(map),
             round_checkpoints: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 会话变更记录持久化文件路径（位于当前项目检查点目录下）
+    fn session_changes_persist_path(&self) -> std::path::PathBuf {
+        self.inner.storage_dir().join(SESSION_CHANGES_FILE)
+    }
+
+    /// 将当前会话变更记录写入磁盘（捕获 IO 失败，不阻塞主流程）
+    fn persist_session_changes(&self) {
+        let data = {
+            let map = self
+                .session_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.clone()
+        };
+        if let Ok(json) = serde_json::to_string(&data) {
+            if std::fs::write(self.session_changes_persist_path(), json).is_err() {
+                tracing::warn!("写入会话变更记录到磁盘失败");
+            }
         }
     }
 
@@ -1457,12 +1510,26 @@ impl CheckpointCallbackWrapper {
     ///
     /// 仅当该文件在本次会话中尚未被记录时写入最早（基线）检查点 ID，
     /// 保证后续 diff/还原都基于"本次修改前"的状态。
+    /// 该写操作在工具真正写文件前调用（钩子），此时若目标文件尚不存在，
+    /// 说明它是本轮"新增"文件，标记 was_new=true，使其统计为"新增"而非"修改"。
     pub fn record_session_change(&self, file_path: &str, checkpoint_id: &str) {
-        let mut map = self
-            .session_changes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.entry(file_path.to_string()).or_insert_with(|| checkpoint_id.to_string());
+        let is_new = !self.inner.project_root().join(file_path).exists();
+        let now = Utc::now().timestamp_millis() as u64;
+        {
+            let mut map = self
+                .session_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.entry(file_path.to_string())
+                .and_modify(|c| c.last_modified = now)
+                .or_insert_with(|| SessionFileChange {
+                    file_path: file_path.to_string(),
+                    baseline_checkpoint_id: checkpoint_id.to_string(),
+                    was_new: is_new,
+                    last_modified: now,
+                });
+        }
+        self.persist_session_changes();
     }
 
     /// 获取本次会话中被修改的文件及基线检查点 ID 列表
@@ -1471,30 +1538,54 @@ impl CheckpointCallbackWrapper {
             .session_changes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.iter()
-            .map(|(f, c)| SessionFileChange {
-                file_path: f.clone(),
-                baseline_checkpoint_id: c.clone(),
+        let mut items: Vec<SessionFileChange> = map
+            .iter()
+            .map(|(k, v)| {
+                let mut c = v.clone();
+                c.file_path = k.clone();
+                c
             })
-            .collect()
+            .collect();
+        // 按最近修改时间倒序，保证前端"最近修改的 3 个文件"语义
+        items.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+        items
     }
 
     /// 移除一个文件的变更记录（该文件被还原/确认后不再跟踪）
     pub fn remove_session_change(&self, file_path: &str) {
-        let mut map = self
-            .session_changes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.remove(file_path);
+        {
+            let mut map = self
+                .session_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // 兼容前端传入的绝对路径/反斜杠：同时尝试原始 key 与规范化 key
+            let normalized = {
+                let p = std::path::Path::new(file_path);
+                if p.is_absolute() {
+                    p.strip_prefix(self.inner.project_root())
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                } else {
+                    file_path.replace('\\', "/")
+                }
+            };
+            map.remove(file_path);
+            map.remove(&normalized);
+        }
+        self.persist_session_changes();
     }
 
     /// 清空本次会话的文件变更记录（新会话开始时调用）
     pub fn clear_session_changes(&self) {
-        let mut map = self
-            .session_changes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.clear();
+        {
+            let mut map = self
+                .session_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.clear();
+        }
+        self.persist_session_changes();
     }
 
     /// 创建"轮次检查点"并登记到注册表
@@ -1687,6 +1778,51 @@ mod tests {
         assert_eq!(checkpoints[0].description, "修改了 test.txt");
         assert_eq!(checkpoints[0].affected_files, vec!["test.txt"]);
         assert_eq!(checkpoints[0].message_count, 1);
+    }
+
+    /// 会话变更：新增文件标记 was_new，且记录持久化后新实例能恢复
+    #[test]
+    fn test_session_change_was_new_and_persistence() {
+        let (project_dir, storage_dir, manager) = create_test_manager();
+        // 现有文件（磁盘上已存在）
+        std::fs::write(project_dir.path().join("exist.txt"), "v1").unwrap();
+
+        let w = CheckpointCallbackWrapper::new(manager);
+        w.record_session_change("exist.txt", "cp_exist");
+        w.record_session_change("new.txt", "cp_new");
+
+        let s = w.session_changes();
+        assert_eq!(s.len(), 2);
+        let exist = s.iter().find(|c| c.file_path == "exist.txt").unwrap();
+        assert!(!exist.was_new, "已存在文件不应标记为新增");
+        let new_file = s.iter().find(|c| c.file_path == "new.txt").unwrap();
+        assert!(new_file.was_new, "本轮新增文件应标记 was_new");
+        assert_eq!(new_file.baseline_checkpoint_id, "cp_new");
+
+        // 模拟 App 重启：用同一存储目录重建 wrapper，应恢复上次未决记录
+        let manager2 =
+            CheckpointManager::new(project_dir.path().to_path_buf(), storage_dir.path().to_path_buf(), 50)
+                .unwrap();
+        let w2 = CheckpointCallbackWrapper::new(manager2);
+        let s2 = w2.session_changes();
+        assert_eq!(s2.len(), 2, "重启后应恢复未决变更记录");
+        assert!(
+            s2.iter().find(|c| c.file_path == "new.txt").unwrap().was_new,
+            "重启后新增标记应保持"
+        );
+
+        // 移除后持久化：再重启不应包含该文件
+        w2.remove_session_change("exist.txt");
+        drop(w2);
+        let manager3 =
+            CheckpointManager::new(project_dir.path().to_path_buf(), storage_dir.path().to_path_buf(), 50)
+                .unwrap();
+        let w3 = CheckpointCallbackWrapper::new(manager3);
+        assert_eq!(w3.session_changes().len(), 1);
+        assert!(
+            w3.session_changes().iter().all(|c| c.file_path == "new.txt"),
+            "移除的文件不应再被恢复"
+        );
     }
 
     /// 测试创建检查点（文件不存在的情况）

@@ -4,6 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.141] - 2026-08-25
+
+### 改进
+- **任务完成总结的文件变动列表过多时占满聊天窗口**：此前全部文件变动一次性内联列出，文件多时（几十个）会把整个聊天窗口撑满。现内联列表最多只显示**最近修改的 3 个文件**（后端 `session_changes` 新增 `last_modified` 时间戳并按最近修改倒序返回），并在列表下方提示"仅显示最近 3 个文件"；统计区"共 XX 个文件"在文件数超过 3 时变为链接，点击弹出**全量文件变动模态框**（500×800px、内容区自动滚动），可查看全部文件的 diff 详情、单独还原或全部接受/还原。
+
+## [1.0.140] - 2026-08-24
+
+### 改进
+- **任务完成总结的「任务完成」标题样式化**：在任务总结正文起始处（分隔线之后）统一渲染「任务完成」标题，使用强调色并采用恰当的字号（较此前更大、但仍收敛，非超大标题）；同时剥离模型在总结正文自带的开头的「任务完成」标题行，避免重复显示。
+- **Ctx 占用率占比过小被误显示为 0%**：状态栏 Ctx 原用 `Math.round(占用率*100)` 取整，会话仅几轮、Token 占比 <0.5% 时取整为 0%，给用户“未实现或异常”的错觉。改为保留一位小数（如 `0.2%`、`1.5%`），并去掉整数的 `.0`（`12%` 而非 `12.0%`）。
+- **文件编辑器部分语言高亮缺失、PHP 全白字**：`detectLanguage` 的语言映射缺少 php 等条目，`.php` 文件被降级为 `plaintext`，Monaco 当成纯文本显示全白。现补全 php、c/cpp/csharp、ruby、lua、perl、kotlin、swift、less、ini/cfg/conf、dockerfile 等常用语言映射（`.c/.h` 映射到 `cpp`，Monaco 无单独 c contribution；支持 `.blade.php`、`Dockerfile` 特判），这些语言文件恢复语法着色。
+
+### 修复
+- **任务执行中多次调用 `todo_write` 工具，聊天框最下一行始终不出现任务进度框/任务列表**：根因是 `todo_write` → `task_steps` 的同步逻辑（`sync_task_steps_from_todo_write`）此前仅接线在 `run_single`（headless/批量/子代理路径），而 GUI 主路径走 `run` → `step_execute`，工具执行成功后从未调用该同步，导致 `task_steps` 事件从未发送、前端进度条数据源始终为空。现已在 `step_execute` 的串行与并发两条工具执行路径补上同步（与 `run_single` 一致），并新增回归测试 `test_run_todo_write_emits_task_steps_event` 验证 GUI 主路径下模型调用 `todo_write` 会发送 `TaskSteps` 事件。
+- **编译警告清理**：修复 5 类 Rust 编译警告。① `agent.rs` 会话级无正文超时计时器 `last_content_instant` 存在 4 处冗余赋值（初始化值及 continue/循环边界前的重置从未被读取），删除冗余赋值、将声明移入主循环；② `lib.rs` 的 `build_provider_config` 未使用的 `provider_name` 参数已删除（同步修改 4 处调用点）；③ 从未被调用的 `is_builtin_provider` 函数已删除（其设计意图与实际逻辑矛盾——内置提供商的 `available_models` 为空、依赖 `custom_models` 填充，实现该判断会导致模型列表被清空）；④ `git_is_repo`/`git_init` 两个 Tauri 命令此前**未注册到 `invoke_handler`**，前端 Git 面板调用会失败（真实 bug），现已注册。
+- **本轮新增的文件被统计为「修改」**：新建文件在工具写盘与基线快照之间存在竞态，基线检查点可能捕获到"文件已存在"，导致 diff 被误判为 `Modified`。现在 `record_session_change` 在记录变更时（写盘前的钩子里）判断目标文件是否已存在于磁盘，若不存在即标记该文件为「本轮新增」（`was_new`），后端统计与前端展示一律计为 `Added`；即使新增文件本轮后续又被多次修改/覆盖，仍正确计为新增。
+- **文件区接受/还原文件后，聊天框文件变动列表未同步**：根因是路径格式不一致——后端 `record_session_change` 记录的是「相对 project_root + 正斜杠」路径（如 `src/foo.php`），而文件树/编辑器传入的是**绝对路径**（如 `E:\project\src\foo.php`），导致 `accept_session_file`/`revert_session_file` 用绝对路径去 map 里 `remove`/`find` 时匹配不到记录：接受后记录未移除、聊天卡片刷新后列表不变；还原时甚至直接报「文件不在变更记录中」。现新增 `normalize_session_change_path` 将前端传入路径统一规范化为相对 project_root 的正斜杠路径后再匹配/移除，并在 `remove_session_change` 内做规范化匹配双保险；广播事件仍使用原始路径以匹配前端 `tab.path`。
+- **设置-模型设置中「已配置提供商」列表的编辑按钮图标错误**：编辑按钮 `title="编辑"` 却使用了 `FiRefreshCw`（刷新）图标，已改为 `FiEdit`（编辑）图标。
+- **APP 关闭再打开后，未接受/未拒绝的文件变动消失**：会话文件变更记录（`session_changes`）此前是纯内存结构，重启即清空。现持久化到项目检查点目录下的 `session_changes.json`，每次记录/移除/清空同步写盘，`CheckpointCallbackWrapper` 启动时自动恢复上次会话的未决变更，重启后继续显示并可继续接受/还原。
+- **文件区已打开的文件，APP 关闭再打开后丢失标签**：编辑器打开的标签仅存于内存。现将打开的标签（路径/名称/语言/固定标记）与活动标签持久化到 `localStorage`，启动后自动重新打开上次的标签并从磁盘加载内容。
+
 ## [1.0.139] - 2026-08-24
 
 ### 修复
