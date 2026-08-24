@@ -10,6 +10,10 @@ export function preprocessMarkdown(text: string): string {
   text = text.replace(/^(\d+)[、]/gm, "$1. ");
   text = text.replace(/^(\d+\.)(?! )/gm, "$1 ");
   text = text.replace(/([\u4e00-\u9fa5])(\d+\.\s)/g, "$1\n$2");
+  // 点后无空格的黏连列表项：LLM 流式输出常把「图片5.提交表单后…」并进上一行，
+  // 「点号后直接跟中文」说明是新列表项序号而非小数/版本号，补换行并补空格。
+  // lookahead 限定点后紧跟中文，排除「价格1.5元」(数字)「版本2.0」(数字)「图5.A」(字母)。
+  text = text.replace(/([\u4e00-\u9fa5])(\d+\.(?=[\u4e00-\u9fa5]))/g, "$1\n$2 ");
   text = text.replace(/([\u4e00-\u9fa5])(\d+、)/g, "$1\n$2");
   text = text.replace(/([\u4e00-\u9fa5])-\s/g, "$1\n- ");
   text = text.replace(/^(\d+)\.?[ \t]*$\n(?=\S)/gm, "$1. ");

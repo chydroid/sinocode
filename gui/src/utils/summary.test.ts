@@ -201,6 +201,21 @@ describe("preprocessMarkdown", () => {
     expect(preprocessMarkdown("功能5. 测试验证")).toBe("功能\n5. 测试验证");
   });
 
+  it("中文后紧跟「数字.」且点后无空格时也补换行+补空格（修复图片5.提交黏连）", () => {
+    expect(preprocessMarkdown("点击\"清除\"可移除已上传的图片5.提交表单后图片路径保存到数据库")).toBe(
+      "点击\"清除\"可移除已上传的图片\n5. 提交表单后图片路径保存到数据库"
+    );
+  });
+
+  it("中文后「数字.」后跟数字（小数/版本号）时不误断", () => {
+    expect(preprocessMarkdown("价格1.5元")).toBe("价格1.5元");
+    expect(preprocessMarkdown("版本2.0发布")).toBe("版本2.0发布");
+  });
+
+  it("中文后「数字.」后跟字母时不误断", () => {
+    expect(preprocessMarkdown("图5.A所示")).toBe("图5.A所示");
+  });
+
   it("行首中文序号「数字、」转为标准有序列表", () => {
     expect(preprocessMarkdown("1、分析项目结构")).toBe("1. 分析项目结构");
   });
