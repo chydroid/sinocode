@@ -5732,23 +5732,83 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
     }
 
-    /// 解析 `[task-step]...[/task-step]` 标记声明
+    /// 解析任务步骤声明标记，兼容模型常见的三种输出风格（按出现顺序提取）：
+    /// 1. `[task-step]步骤[/task-step]` —— 经典成对方括号格式
+    /// 2. `<task-step>步骤</task-step>` —— 成对尖括号（XML）格式
+    /// 3. `<task-step>步骤 <task-step>步骤2 …` —— 无闭标签、以开标签作分隔（模型常把
+    ///    `<task-step>` 当 markdown 列表项前缀连用，此风格此前完全不识别，导致任务进度条不出现）
     fn parse_task_step_markers(content: &str) -> Vec<String> {
-        let marker_open = "[task-step]";
-        let marker_close = "[/task-step]";
+        const OPEN: [&str; 2] = ["[task-step]", "<task-step>"];
+        const CLOSE: [&str; 2] = ["[/task-step]", "</task-step>"];
         let mut steps: Vec<String> = Vec::new();
         let mut rest = content;
-        while let Some(s) = rest.find(marker_open) {
-            let after = &rest[s + marker_open.len()..];
-            if let Some(e) = after.find(marker_close) {
-                let label = after[..e].trim();
-                if !label.is_empty() {
-                    steps.push(label.to_string());
+        while !rest.is_empty() {
+            // 定位最早出现的开标签
+            let mut open_pos: usize = usize::MAX;
+            let mut open_len = 0usize;
+            let mut is_angle_open = false;
+            for o in OPEN.iter() {
+                if let Some(p) = rest.find(o) {
+                    if p < open_pos {
+                        open_pos = p;
+                        open_len = o.len();
+                        is_angle_open = o.starts_with('<');
+                    }
                 }
-                rest = &after[e + marker_close.len()..];
-            } else {
+            }
+            if open_pos == usize::MAX {
                 break;
             }
+            let after = &rest[open_pos + open_len..];
+
+            // 最近的闭标签位置与长度
+            let mut close_pos: usize = usize::MAX;
+            let mut close_len = 0usize;
+            for c in CLOSE.iter() {
+                if let Some(p) = after.find(c) {
+                    if p < close_pos {
+                        close_pos = p;
+                        close_len = c.len();
+                    }
+                }
+            }
+            // 下一个开标签位置（无闭标签分隔风格用）
+            let mut next_open: usize = usize::MAX;
+            for o in OPEN.iter() {
+                if let Some(p) = after.find(o) {
+                    if p < next_open {
+                        next_open = p;
+                    }
+                }
+            }
+
+            let (label_end, consume);
+            if close_pos != usize::MAX && (next_open == usize::MAX || close_pos < next_open) {
+                // 成对标签：步骤取到闭标签，消费闭标签
+                label_end = close_pos;
+                consume = close_pos + close_len;
+            } else if next_open != usize::MAX {
+                // 无闭标签：步骤取到下一个开标签，下一轮循环继续解析
+                label_end = next_open;
+                consume = next_open;
+            } else {
+                // 内容到末尾仍无闭标签：仅当尖括号分隔风格（<task-step> 用作列表项前缀）
+                // 时才把末尾文本视为最后一个步骤；方括号 `[task-step]` 未闭合多半是流式截断，
+                // 忽略之避免产生半截垃圾步骤。
+                if is_angle_open {
+                    let label = after[..after.len()].trim();
+                    if !label.is_empty() {
+                        steps.push(label.to_string());
+                    }
+                }
+                break;
+            }
+
+            let label = after[..label_end].trim();
+            if !label.is_empty() {
+                steps.push(label.to_string());
+            }
+            rest = &after[consume..];
         }
         steps
     }
@@ -17364,6 +17424,39 @@ mod tests {
         let content = "[task-step]分析项目结构[/task-step][task-step]实现功能一[/task-step][task-step]验证功能一效果[/task-step]";
         let steps = AgentLoop::parse_task_step_markers(content);
         assert_eq!(steps, vec!["分析项目结构", "实现功能一", "验证功能一效果"]);
+    }
+
+    /// 解析模型实际常输出的 `<task-step>步骤 <task-step>步骤2 …`（尖括号、无闭标签、开标签作分隔）风格，
+    /// 此种风格此前不被识别，正是任务进度条不出现的原因。
+    #[test]
+    fn test_parse_task_step_markers_angle_bracket_no_close() {
+        let content = "理解，先从根源解决。<task-step>分析数据库所有表字段 <task-step>生成数据库字段改小写SQL <task-step>修改Database.php移除CASE_LOWER <task-step>测试验证所有页面";
+        let steps = AgentLoop::parse_task_step_markers(content);
+        assert_eq!(
+            steps,
+            vec![
+                "分析数据库所有表字段",
+                "生成数据库字段改小写SQL",
+                "修改Database.php移除CASE_LOWER",
+                "测试验证所有页面"
+            ]
+        );
+    }
+
+    /// 解析成对尖括号（XML）风格 `<task-step>A</task-step><task-step>B</task-step>`
+    #[test]
+    fn test_parse_task_step_markers_angle_bracket_paired() {
+        let content = "<task-step>步骤一</task-step><task-step>步骤二</task-step>";
+        let steps = AgentLoop::parse_task_step_markers(content);
+        assert_eq!(steps, vec!["步骤一", "步骤二"]);
+    }
+
+    /// 混合风格与换行分隔也能正确提取
+    #[test]
+    fn test_parse_task_step_markers_mixed() {
+        let content = "[task-step]A[/task-step]\n<task-step>B\n<task-step>C</task-step>";
+        let steps = AgentLoop::parse_task_step_markers(content);
+        assert_eq!(steps, vec!["A", "B", "C"]);
     }
 
     /// sync_task_steps 输出 `[task-step]` 标记时发送 TaskSteps 事件（任务进度条数据源）

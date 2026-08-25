@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.144] - 2026-08-25
+
+### 修复
+- **任务进度条不显示的根因修复**：此前任务进度条只识别模型输出的 `[task-step]...[/task-step]`（方括号成对）标记。而「国产模型」实际常把 `<task-step>` 当成 markdown 列表项前缀连用、以开标签作分隔、不写闭标签（如 `<task-step>步骤A <task-step>步骤B`），这类输出后端解析器完全不识别，导致 `task_steps` 事件从未发出、**任务进度条一直不出现**。现已增强后端 `parse_task_step_markers`，兼容三种风格：成对方括号、成对尖括号（XML）、以及**无闭标签的尖括号分隔风格**（末尾步骤也正确提取；方括号未闭合仍按流式截断忽略，避免半截垃圾步骤）。实测用户场景的 `<task-step>分析数据库所有表字段 <task-step>生成… <task-step>… 测试验证所有页面` 可以正确解析出全部步骤并驱动进度条。
+- **聊天正文不再显示原始 `<task-step>` 标记**：修复前的这些标记会以原始文本形式泄露到聊天正文（如"`<task-step>分析… <task-step>生成…`"）。现前端 `preprocessMarkdown` 在渲染前统一剥离 task-step 系列标记（含 `<task-step>`/`</task-step>`/`[task-step]`/`[/task-step]`/`[task-current N]`），聊天内容更干净。
+
 ## [1.0.143] - 2026-08-25
 
 ### 改进

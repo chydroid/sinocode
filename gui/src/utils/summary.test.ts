@@ -79,6 +79,27 @@ describe("stripTaskStepMarkers", () => {
     );
     expect(result).toBe("分析项目结构\n开始执行");
   });
+
+  it("移除无闭标签的尖括号分隔风格 <task-step>A <task-step>B（模型常见输出）", () => {
+    const result = stripTaskStepMarkers(
+      "理解，先把思路缕一下。<task-step>分析全库所有表字段 <task-step>生成字段改小写SQL <task-step>测试验证"
+    );
+    expect(result).toBe(
+      "理解，先把思路缕一下。分析全库所有表字段 生成字段改小写SQL 测试验证"
+    );
+  });
+
+  it("移除成对尖括号 <task-step>X</task-step> 标记", () => {
+    const result = stripTaskStepMarkers("<task-step>步骤一</task-step>\n<task-step>步骤二</task-step>");
+    expect(result).toBe("步骤一\n步骤二");
+  });
+
+  it("preprocessMarkdown 一并移除 task-step 标记", () => {
+    const result = preprocessMarkdown(
+      "<task-step>分析数据库字段 <task-step>生成SQL\n开始执行"
+    );
+    expect(result).toBe("分析数据库字段 生成SQL\n开始执行");
+  });
 });
 
 describe("stripEmptyLinkRefs", () => {

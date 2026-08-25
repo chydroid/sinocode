@@ -5,7 +5,27 @@
 /// - 中文后紧跟编号项（如 "功能5. 测试验证"）→ 补换行，避免列表项被上一行吞并
 /// - 中文后紧跟无序列表项（如 "迁移- PSR-4"）→ 补换行
 /// - 行首孤立编号（如 "1" 或 "1." 独占一行）与下一行正文合并为有序列表项
+/// 移除任务步骤声明标记，避免其在聊天正文中显示为原始文本（仅用于驱动任务进度条）。
+/// 兼容：
+/// - 成对 `[task-step]X[/task-step]` / `<task-step>X</task-step>`
+/// - 无闭标签、以开标签作分隔的 `<task-step>A <task-step>B`（模型常把 `<task-step>` 当列表项前缀）
+/// - `[task-current N]`（已完成的步骤数标记）
+export function stripTaskStepMarkers(text: string): string {
+  // 成对标签：保留标签内文本
+  text = text.replace(
+    /(?:\[task-step\]|<task-step>)([\s\S]*?)(?:\[\/task-step\]|<\/task-step>)/g,
+    "$1"
+  );
+  // 残留的未配对开标签（分隔风格）与 [task-current N]：整体移除
+  text = text.replace(
+    /\[task-step\]|<task-step>|\[\/task-step\]|<\/task-step>|\[task-current \d+\]/g,
+    ""
+  );
+  return text;
+}
+
 export function preprocessMarkdown(text: string): string {
+  text = stripTaskStepMarkers(text);
   text = text.replace(/^(#{1,6})(?!#)(?=\S)/gm, "$1 ");
   text = text.replace(/^(\d+)[、]/gm, "$1. ");
   text = text.replace(/^(\d+\.)(?! )/gm, "$1 ");
@@ -61,15 +81,6 @@ export function stripLeadingDoneHeading(content: string): string {
     )
     // 兼容「任务完成，以下是…」这类嵌在引导句开头的（删除仅开头并列无碍，靠上面的整行匹配兜底）
     .replace(/^#{1,6}\s*\*{1,2}\s*任务完成\s*\*{1,2}\s*$/m, "");
-}
-
-/// 移除任务步骤声明标记（[task-step]/[/task-step]/[task-current N]）。
-/// 这些标记由后端解析驱动「任务进度」进度条，不应原样显示在聊天正文里。
-export function stripTaskStepMarkers(content: string): string {
-  return content
-    .replace(/\[task-step\]/g, "")
-    .replace(/\[\/task-step\]/g, "")
-    .replace(/\[task-current \d+\]/g, "");
 }
 
 /// 剥离 JS 内省泄漏 / 未插值模板占位符（与后端 strip_js_leak_refs 一致的代码围栏感知版）
