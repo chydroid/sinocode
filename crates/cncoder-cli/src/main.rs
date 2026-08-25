@@ -5391,11 +5391,10 @@ async fn main_inner() -> anyhow::Result<()> {
         std::process::exit(code as i32);
     }
 
-    // ── 打印欢迎信息（美化彩色横幅，终端自适应） ──
+    // ── 打印欢迎信息（美化彩色横幅：仅保留上下边框，避免左右框线在终端字体下对不齐） ──
     {
-        let inner = 48usize; // 边框内显示宽度
+        let inner = 48usize; // 边框显示宽度
         let border = cli_color(&"═".repeat(inner), "\x1b[1;36m");
-        let blank = cli_color(&" ".repeat(inner), "\x1b[1;36m");
         let title_c = cli_color(&cli_center(
             &format!("🚀  CnCoder  v{}", env!("CARGO_PKG_VERSION")),
             inner,
@@ -5403,14 +5402,11 @@ async fn main_inner() -> anyhow::Result<()> {
         let tagline_c = cli_color(&cli_center("中国人的编码神器", inner), "\x1b[33m");
         let sub_c = cli_color(&cli_center("快 · 稳 · 懂你的编码伙伴", inner), "\x1b[2m");
 
-        println!("╔{border}╗");
-        println!("║{blank}║");
-        println!("║{title_c}║");
-        println!("║{tagline_c}║");
-        println!("║{blank}║");
-        println!("║{sub_c}║");
-        println!("║{blank}║");
-        println!("╚{border}╝");
+        println!("{border}");
+        println!("{title_c}");
+        println!("{tagline_c}");
+        println!("{sub_c}");
+        println!("{border}");
         println!();
     }
 
