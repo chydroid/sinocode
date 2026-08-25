@@ -4,7 +4,20 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；本次发布 CLI 1.0.67）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.69）。
+
+## [CLI 1.0.69] - 2026-08-25
+
+### 改进
+- **所有给用户的模型示例全部改为国产模型**：`/model` 用法、`--model` 帮助、`config set default_model` 示例中的 `gpt-4o` / `claude-sonnet-4-20250514` 等国外模型全部替换为国产可用模型（`deepseek-v4-flash` / `minimax-m2.5` / `qwen3.7-max`），确保界面不再引导用户使用国外不可用的大模型。
+
+## [CLI 1.0.68] - 2026-08-25
+
+### 改进
+- **精简启动告警噪音**：默认日志不再输出两类 WARN——
+  - `从配置文件获取 XXX 的 API Key（建议改用环境变量，更安全）`（SCNet / mimo / Ecloud 等每次启动刷屏）→ 降为 `debug`；
+  - `AI 自动选择最终回退: 复杂度=…, 使用默认提供商…（原请求: …）` → 降为 `debug`。
+  「当前使用的模型」仍由 info 级 `模型路由: 复杂度/提供商/模型` 与 Agent 的 `[路由] 提供商/模型` 正常展示；相关信息在 DEBUG 级别依旧可查，不影响排查。
 
 ## [CLI 1.0.67] - 2026-08-25
 

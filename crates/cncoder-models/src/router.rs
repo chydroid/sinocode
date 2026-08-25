@@ -547,7 +547,9 @@ impl ModelRouter {
             .map(|p| p.config().default_model.clone())
             .unwrap_or_else(|| primary_model.to_string());
 
-        tracing::warn!(
+        // 降为 debug：自动回退属正常容错，默认不打扰用户；当前使用的模型由
+        // 上方 info 级"模型路由: 复杂度/提供商/模型"以及 Agent 的[路由]日志展示。
+        tracing::debug!(
             "AI 自动选择最终回退: 复杂度={:?}, 使用默认提供商 {} 的模型 {} (原请求: {})",
             complexity,
             provider_name,

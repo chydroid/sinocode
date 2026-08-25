@@ -688,7 +688,7 @@ mod tests {
             permission_mode: PermissionMode::AutoEdit,
             output_format: OutputFormat::Json,
             working_dir: Some("/tmp/project".to_string()),
-            model: Some("gpt-5".to_string()),
+            model: Some("deepseek-v4-flash".to_string()),
             effort: AgentEffortLevel::Normal,
         };
 

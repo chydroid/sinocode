@@ -4099,9 +4099,9 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                     "model" => {
                         println!("📖 /model - 切换当前使用的 AI 模型");
                         println!("  用法: /model <模型名称>");
-                        println!("  示例: /model gpt-4o");
-                        println!("         /model claude-sonnet-4-20250514");
-                        println!("         /model deepseek-v4-flash");
+                        println!("  示例: /model deepseek-v4-flash");
+                        println!("         /model minimax-m2.5");
+                        println!("         /model qwen3.7-max");
                         println!("  说明: 切换模型后，后续对话将使用新模型。");
                         println!("  提示: 使用 /models 查看所有可用模型。");
                     }
@@ -4426,7 +4426,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             if args.is_empty() {
                 println!("当前模型: {}", session.current_model);
                 println!("用法: /model <模型名称>");
-                println!("示例: /model gpt-4o, /model claude-sonnet-4-20250514, /model deepseek-v4-flash");
+                println!("示例: /model deepseek-v4-flash, /model minimax-m2.5, /model qwen3.7-max");
                 println!("使用 /models 查看所有可用模型");
             } else {
                     if let Err(e) = session.switch_model(args) {
@@ -6173,7 +6173,7 @@ fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
             println!("   cncoder config init              - 初始化配置文件");
             println!();
             println!("   示例:");
-            println!("   cncoder config set general.default_model claude-sonnet-4-20250514");
+            println!("   cncoder config set general.default_model deepseek-v4-flash");
             println!("   cncoder config set api_keys.openai sk-your-key");
         }
     }
@@ -6804,7 +6804,7 @@ fn handle_help() -> anyhow::Result<()> {
     println!("  cncoder --stdin                     从标准输入读取（管道模式）");
     println!("  cncoder -e fast -p \"解释这个函数\"  快速模式");
     println!("  cncoder --plan                      Plan 模式（只读）");
-    println!("  cncoder --model gpt-4o              指定模型");
+    println!("  cncoder --model minimax-m2.5          指定模型");
     println!("  cncoder --oss                       使用本地模型");
     println!("  cncoder -o json -p \"查询状态\"      JSON 输出");
     println!();

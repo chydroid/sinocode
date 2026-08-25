@@ -603,10 +603,10 @@ impl CnCoderConfig {
             }
         }
 
-        // 2. 从配置文件查找（不推荐，有泄露风险）
+        // 2. 从配置文件查找（不推荐，有泄露风险）——仅为启动时打 debug，避免每启动刷屏
         if let Some(key) = self.api_keys.get(&provider_lower) {
             if !key.is_empty() {
-                warn!("从配置文件获取 {} 的 API Key（建议改用环境变量，更安全）", provider);
+                debug!("从配置文件获取 {} 的 API Key（建议改用环境变量，更安全）", provider);
                 return Some(key.clone());
             }
         }
