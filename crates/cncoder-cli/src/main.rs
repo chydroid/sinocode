@@ -41,6 +41,7 @@ use rustyline::history::DefaultHistory;
 use rustyline::Editor;
 use std::path::{Path, PathBuf};
 use std::io::Read;
+use std::io::IsTerminal;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::RwLock;
@@ -87,8 +88,8 @@ pub struct Cli {
     #[arg(long = "stdin")]
     pub stdin: bool,
 
-    /// 指定使用的模型
-    #[arg(long = "model", default_value = "gpt-5.4")]
+    /// 指定使用的模型（留空则使用配置默认模型）
+    #[arg(long = "model", default_value = "")]
     pub model: String,
 
     /// 使用本地模型（Ollama / LM Studio）
@@ -5185,6 +5186,40 @@ fn pause_before_exit(msg: &str) {
     }
 }
 
+// 终端彩色输出（不得在管道/重定向时混入转义序列）
+#[inline]
+fn tty_enabled() -> bool {
+    std::io::stdout().is_terminal()
+}
+
+/// 计算字符串在终端中的显示宽度（CJK/全角/emoji 占 2 格，ASCII 占 1 格）
+fn cli_display_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| if (c as u32) > 0x2E7F { 2 } else { 1 })
+        .sum()
+}
+
+/// 将字符串居中填充到指定显示宽度（不足则右侧补空格）
+fn cli_center(s: &str, width: usize) -> String {
+    let w = cli_display_width(s);
+    if w >= width {
+        return s.to_string();
+    }
+    let total = width - w;
+    let left = total / 2;
+    let right = total - left;
+    format!("{}{}{}", " ".repeat(left), s, " ".repeat(right))
+}
+
+/// 将字符串按指定显示宽度整体着色（转义序列不计入宽度，先定位后上色）
+fn cli_color(s: &str, code: &str) -> String {
+    if tty_enabled() && !code.is_empty() {
+        format!("{code}{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
+}
+
 // =============================================================================
 // 主函数
 // =============================================================================
@@ -5356,12 +5391,28 @@ async fn main_inner() -> anyhow::Result<()> {
         std::process::exit(code as i32);
     }
 
-    // ── 打印欢迎信息 ──
-    println!("╔══════════════════════════════════════════════════╗");
-    println!("║          CnCoder v{}                    ║", env!("CARGO_PKG_VERSION"));
-    println!("║          中国人的编码神器                           ║");
-    println!("╚══════════════════════════════════════════════════╝");
-    println!();
+    // ── 打印欢迎信息（美化彩色横幅，终端自适应） ──
+    {
+        let inner = 48usize; // 边框内显示宽度
+        let border = cli_color(&"═".repeat(inner), "\x1b[1;36m");
+        let blank = cli_color(&" ".repeat(inner), "\x1b[1;36m");
+        let title_c = cli_color(&cli_center(
+            &format!("🚀  CnCoder  v{}", env!("CARGO_PKG_VERSION")),
+            inner,
+        ), "\x1b[1;36m");
+        let tagline_c = cli_color(&cli_center("中国人的编码神器", inner), "\x1b[33m");
+        let sub_c = cli_color(&cli_center("快 · 稳 · 懂你的编码伙伴", inner), "\x1b[2m");
+
+        println!("╔{border}╗");
+        println!("║{blank}║");
+        println!("║{title_c}║");
+        println!("║{tagline_c}║");
+        println!("║{blank}║");
+        println!("║{sub_c}║");
+        println!("║{blank}║");
+        println!("╚{border}╝");
+        println!();
+    }
 
     // ── 处理子命令 ──
     if let Some(command) = cli.command {
@@ -5468,10 +5519,8 @@ async fn main_inner() -> anyhow::Result<()> {
             permission_mode,
             output_format,
             working_dir: cli.project.clone(),
-            model: if cli.model != "gpt-5.4" {
-                // R4-BUG-006 修复：原比较 "gpt-4o" 与实际默认值 "gpt-5.4" 不匹配，
-                // 导致逻辑反转——用户不传 --model 时反而覆盖配置默认值，
-                // 用户传 --model gpt-4o 时反而使用配置默认值。改为匹配实际 default_value。
+            model: if !cli.model.is_empty() {
+                // 显式指定 --model 时使用该模型；否则交由 headless 走配置默认模型
                 Some(cli.model.clone())
             } else {
                 None
@@ -5543,7 +5592,8 @@ async fn main_inner() -> anyhow::Result<()> {
     let executor = create_executor(cli.plan, &project_dir, &config.custom_tools, plugin_runtime.clone());
 
     // ── 确定当前模型名称 ──
-    let current_model = if cli.model != "gpt-4o" {
+    // 显式指定 --model 时使用之；未指定时回退到配置默认提供商的默认模型
+    let current_model = if !cli.model.is_empty() {
         cli.model.clone()
     } else {
         // 使用路由器默认提供商的默认模型
@@ -5762,14 +5812,15 @@ async fn main_inner() -> anyhow::Result<()> {
 
 /// 处理交互模式
 async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
-    println!("🔄 进入交互模式");
-    println!("   模型: {}", session.current_model);
-    println!("   已注册提供商: {}", session.router.provider_count());
+    let model_c = cli_color(&session.current_model.clone(), "\x1b[1;32m");
+    println!("{}", cli_color("🔄 进入交互模式", "\x1b[1;36m"));
+    println!("    模型:   {model_c}");
+    println!("    提供商: {} 个", session.router.provider_count());
     if session.plan_mode {
-        println!("   Plan Mode: 已启用（只读模式）");
+        println!("    Plan:   已启用（只读模式）");
     }
-    println!("   输入 /help 查看可用命令");
-    println!("   输入 /exit 或按 Ctrl+C 退出");
+    println!();
+    println!("    {} 查看可用命令    {} 退出", cli_color("/help", "\x1b[36m"), cli_color("/exit 或 Ctrl+C", "\x1b[36m"));
     println!();
 
     // 初始化 rustyline 编辑器（带斜杠命令 Tab 补全）
