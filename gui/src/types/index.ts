@@ -62,6 +62,7 @@ export interface AppConfig {
   compaction_threshold: number;
   stream_idle_timeout_secs?: number;
   thinking_only_timeout_secs?: number;
+  no_content_wall_clock_timeout_secs?: number;
   base_url?: string;
   extended_thinking_enabled?: boolean;
   thinking_effort_level?: string;

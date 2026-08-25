@@ -1359,6 +1359,22 @@ pub struct AgentLoopConfig {
     /// 0 表示禁用（仅依赖时间超时）。
     #[serde(default = "default_max_consecutive_no_content_iterations")]
     pub max_consecutive_no_content_iterations: u64,
+
+    /// 跨迭代"面向用户正文"墙钟超时（秒）：自上次真正产出正文 Token 起，
+    /// 若整个 run 循环超过该时长仍无任何正文输出（仅思考/工具调用），
+    /// 即判定为"卡死黑洞"，强制触发模型恢复（切换备用模型），无可切换模型
+    /// 时直接止损终止循环。
+    ///
+    /// 与 `no_content_timeout_secs`（迭代内、会因计时器重置而失效）及
+    /// `max_consecutive_no_content_iterations`（依赖"相同工具/无工具"签名）
+    /// 互补：模型陷入"思考→换参数工具调用→再思考"的跨流循环时，每个流都
+    /// 很短、工具签名每次都在变，上述两类检测均不触发，只有本字段以"只在下
+    /// 一次正文出现时重置"的全程墙钟能从根上拦住——否则会一直拖到
+    /// `agent_timeout_secs`（1800s）总超时，期间前端被事件洪泛冻结、停止
+    /// 按钮失效（用户只能强杀进程）。默认 600 秒（10 分钟），0 表示禁用
+    /// （仅依赖迭代计数与总超时）。
+    #[serde(default = "default_no_content_wall_clock_timeout_secs")]
+    pub no_content_wall_clock_timeout_secs: u64,
 }
 
 /// `no_content_timeout_secs` 的默认值（供 serde 属性使用）
@@ -1369,6 +1385,11 @@ fn default_no_content_timeout_secs() -> u64 {
 /// `max_consecutive_no_content_iterations` 的默认值（供 serde 属性使用）
 fn default_max_consecutive_no_content_iterations() -> u64 {
     8
+}
+
+/// `no_content_wall_clock_timeout_secs` 的默认值（供 serde 属性使用）
+fn default_no_content_wall_clock_timeout_secs() -> u64 {
+    600
 }
 
 /// `thinking_only_timeout_secs` 的默认值（供 serde 属性使用）
@@ -1436,6 +1457,8 @@ impl Default for AgentLoopConfig {
             no_content_timeout_secs: default_no_content_timeout_secs(),
             max_consecutive_no_content_iterations:
                 default_max_consecutive_no_content_iterations(),
+            no_content_wall_clock_timeout_secs:
+                default_no_content_wall_clock_timeout_secs(),
         }
     }
 }
@@ -1550,6 +1573,13 @@ impl AgentLoopConfig {
             return Err(ContextError(format!(
                 "AgentLoopConfig.max_consecutive_no_content_iterations 过大（{}），最大允许 100",
                 self.max_consecutive_no_content_iterations
+            )));
+        }
+        // no_content_wall_clock_timeout_secs 校验（0 表示禁用，允许；过大则警告）
+        if self.no_content_wall_clock_timeout_secs > 3600 {
+            return Err(ContextError(format!(
+                "AgentLoopConfig.no_content_wall_clock_timeout_secs 过大（{}s），最大允许 3600s（1小时）",
+                self.no_content_wall_clock_timeout_secs
             )));
         }
 
@@ -6348,6 +6378,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // ── 主循环 ──
         let run_start = std::time::Instant::now();
+        // run 级"面向用户正文"墙钟：只在下一次真正产出正文 Token 时重置，
+        // 迭代边界与工具调用签名变化都【不会】重置。用于兜底"思考+换参数工具
+        // 调用"跨流循环——该场景下每个流很短、签名在变，单流 thinking_only
+        // 超时与迭代内 no_content 计时器均被重置而失效，只有此全程墙钟能拦住
+        // 卡死黑洞（否则拖到 agent_timeout_secs=1800s 总超时，期间 UI 冻结、
+        // 停止按钮失效，用户只能强杀进程）。
+        let mut last_wall_content_instant = std::time::Instant::now();
         // 会话级无正文输出超时：每次迭代开始时重置，仅度量单次迭代内的时间。
         // 超时检查移至推理完成后执行（Inferring 状态处理部分），仅当表现出
         // 病态行为（相同工具调用或纯思考）且超时才触发。工具调用变化说明模型
@@ -6402,6 +6439,54 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     AgentOutput::Error(format!(
                         "Agent 运行超时（{}s / {}s），已停止。",
                         elapsed_secs, self.config.agent_timeout_secs
+                    )),
+                    std::mem::take(&mut self.messages),
+                ));
+            }
+
+            // ── 跨迭代"面向用户正文"墙钟超时检查（run 级兜底）──
+            // 与 agent_timeout_secs 相比大幅提前拦截：只要自上次真正产出正文
+            // Token 起超过阈值（默认 600s/10 分钟）仍无正文，即触发模型恢复
+            // （先切换备用模型再尝试继续）；无备用模型可切换时直接止损。
+            // 工具调用签名变化/迭代边界均不会重置本墙钟，故能堵住
+            // "思考+换参数工具调用"死循环直到 1800s 总超时的黑洞。
+            let wall_no_content_secs = self.config.no_content_wall_clock_timeout_secs;
+            if wall_no_content_secs > 0
+                && last_wall_content_instant.elapsed().as_secs() >= wall_no_content_secs
+            {
+                let wall_reason = format!(
+                    "连续 {}s 未向用户输出任何实际内容（仅思考/工具调用）",
+                    wall_no_content_secs
+                );
+                if self.try_model_recovery(&wall_reason).await {
+                    // 切到备用模型成功：清零墙钟重新计时，继续执行
+                    last_wall_content_instant = std::time::Instant::now();
+                    consecutive_no_content_iterations = 0;
+                    last_no_content_tool_signature = None;
+                    continue;
+                }
+                warn!(
+                    "Agent 全程 {}s 未产出正文 Token（仅思考/工具调用），判定为卡死黑洞，终止推理循环",
+                    wall_no_content_secs
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(format!(
+                        "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止任务。请简化任务或更换模型后重试。",
+                        wall_no_content_secs
+                    )))
+                    .await;
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(format!(
+                        "任务已自动停止：模型连续 {}s 未输出实际内容（仅思考/工具调用）",
+                        wall_no_content_secs
+                    )))
+                    .await;
+                return Ok((
+                    AgentOutput::Error(format!(
+                        "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
+                        wall_no_content_secs
                     )),
                     std::mem::take(&mut self.messages),
                 ));
@@ -6525,6 +6610,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     {
                         consecutive_no_content_iterations = 0;
                         last_no_content_tool_signature = None;
+                        // 真正向用户输出了正文 → 重置 run 级墙钟（卡死黑洞检测基准）
+                        last_wall_content_instant = std::time::Instant::now();
                     } else {
                         // 本次推理仅产出思考/工具调用而无正文。
                         // 改进：若模型调用了与上次不同的工具（正在推进任务），视为正常

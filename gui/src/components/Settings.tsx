@@ -50,6 +50,7 @@ type SettingKey =
   | "max_iterations"
   | "stream_idle_timeout_secs"
   | "thinking_only_timeout_secs"
+  | "no_content_wall_clock_timeout_secs"
   | "output_style"
   | "custom_instructions"
   | "agent_effort_level"
@@ -2431,6 +2432,23 @@ export default function Settings({ onClose }: SettingsProps) {
                 value={config.thinking_only_timeout_secs ?? 180}
                 onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("thinking_only_timeout_secs", n); }}
                 min={0}
+                step={1}
+                className="input w-full"
+              />
+            </SettingField>
+
+            <SettingField
+              label="全程无正文超时（秒）"
+              description="自上次真正输出正文起超过该时长仍仅思考/工具调用，自动切换模型并止损（0=禁用），默认 600 秒"
+              saving={savingKey === "no_content_wall_clock_timeout_secs"}
+              saved={savedKey === "no_content_wall_clock_timeout_secs"}
+            >
+              <input
+                type="number"
+                value={config.no_content_wall_clock_timeout_secs ?? 600}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("no_content_wall_clock_timeout_secs", n); }}
+                min={0}
+                max={3600}
                 step={1}
                 className="input w-full"
               />

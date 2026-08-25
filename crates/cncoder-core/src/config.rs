@@ -863,6 +863,9 @@ auto_approve_low_risk = true
 stream_idle_timeout_secs = 180
 # 模型连续仅输出思考/工具调用的最大时间（秒，0=禁用）
 thinking_only_timeout_secs = 180
+# 跨迭代"仅思考/工具调用、无正文输出"的全程墙钟超时（秒，0=禁用）。
+# 只在下一次真正输出正文时重置，拦截"思考+换工具"死循环直到总超时。
+no_content_wall_clock_timeout_secs = 600
 
 [sandbox]
 # 是否启用网络访问
@@ -1284,6 +1287,14 @@ mod tests {
         assert_eq!(config.agent.compaction_threshold, 150_000);
         assert!(config.agent.auto_approve_low_risk);
         assert!(!config.agent.plan_mode);
+        // 卡死黑洞墙钟默认 600s（10 分钟），低于总超时 1800s 且 0/上限校验合法
+        assert_eq!(config.agent.no_content_wall_clock_timeout_secs, 600);
+        assert!(config.agent.validate().is_ok());
+        let mut cfg = config.agent;
+        cfg.no_content_wall_clock_timeout_secs = 0; // 禁用合法
+        assert!(cfg.validate().is_ok());
+        cfg.no_content_wall_clock_timeout_secs = 3601; // 超上限非法
+        assert!(cfg.validate().is_err());
     }
 
     /// 测试配置序列化和反序列化

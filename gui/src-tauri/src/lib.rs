@@ -177,6 +177,8 @@ struct AppConfig {
     #[serde(default)]
     thinking_only_timeout_secs: u64,
     #[serde(default)]
+    no_content_wall_clock_timeout_secs: u64,
+    #[serde(default)]
     base_url: String,
     #[serde(default)]
     extended_thinking_enabled: bool,
@@ -4415,6 +4417,7 @@ async fn get_config(
         compaction_threshold: config.agent.compaction_threshold,
         stream_idle_timeout_secs: config.agent.stream_idle_timeout_secs,
         thinking_only_timeout_secs: config.agent.thinking_only_timeout_secs,
+        no_content_wall_clock_timeout_secs: config.agent.no_content_wall_clock_timeout_secs,
         base_url: config
             .general
             .providers
@@ -5616,6 +5619,11 @@ async fn set_config(
             config.agent.thinking_only_timeout_secs = value
                 .parse()
                 .map_err(|e| format!("无效的思考超时: {}", e))?;
+        }
+        "no_content_wall_clock_timeout_secs" => {
+            config.agent.no_content_wall_clock_timeout_secs = value
+                .parse()
+                .map_err(|e| format!("无效的全程无正文超时: {}", e))?;
         }
         "project_root" => {
             let root_path = std::path::Path::new(&value);
