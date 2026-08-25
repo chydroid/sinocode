@@ -5,6 +5,7 @@ import {
   displayItemsFromMessages,
   rebuildDisplayItemsFromEvents,
   appendEvents,
+  markStaleRunningTools,
 } from "./chatTransformers";
 import type { AgentStreamEvent } from "../hooks/useAgent";
 import type { SessionMessage } from "../types";
@@ -860,5 +861,53 @@ describe("appendEvents", () => {
     );
     expect(assistants).toHaveLength(1);
     expect(assistants[0].content).toBe("项目的完整性验证已全面完成");
+  });
+
+  it("markStaleRunningTools：超时的 running 工具卡片标记为 interrupted，未超时的不变", () => {
+    const fresh: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "c1",
+      tool_name: "read_file",
+      status: "running",
+      startedAt: Date.now(),
+    };
+    const stale: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "c2",
+      tool_name: "browser_navigate",
+      status: "running",
+      startedAt: Date.now() - 200_000, // 超过 150s 阈值
+    };
+    const finished: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "c3",
+      tool_name: "edit_file",
+      status: "success",
+      startedAt: Date.now() - 999_999,
+    };
+
+    const result = markStaleRunningTools(
+      [fresh, stale, finished],
+      150_000
+    );
+
+    expect(result[0]).toBe(fresh); // 未超时：引用不变
+    expect(result[0].status).toBe("running");
+    expect(result[1].status).toBe("interrupted"); // 超时：标记 interrupted
+    expect(result[2]).toBe(finished); // 已完成：不变
+  });
+
+  it("markStaleRunningTools：无超时卡片时不返回新数组（避免无谓重渲染）", () => {
+    const items: ChatDisplayItem[] = [
+      { type: "user", content: "hi" },
+      {
+        type: "tool_call",
+        call_id: "c1",
+        tool_name: "read_file",
+        status: "running",
+        startedAt: Date.now(),
+      },
+    ];
+    expect(markStaleRunningTools(items, 150_000)).toBe(items);
   });
 });

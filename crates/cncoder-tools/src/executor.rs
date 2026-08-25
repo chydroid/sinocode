@@ -1276,9 +1276,23 @@ impl ToolExecutor {
                     }
                 }
                 // 慢路径：快路径未命中且有服务器忙碌，逐个 .lock().await 匹配
+                // 每个锁加 5 秒超时：目标服务器可能正被其他调用占用，避免无限等待无关忙服务器
                 if found.is_none() && need_slow_path {
                     for client_arc in client_arcs.iter() {
-                        let guard = client_arc.lock().await;
+                        let lock_ok = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            client_arc.lock(),
+                        ).await;
+                        let guard = match lock_ok {
+                            Ok(g) => g,
+                            Err(_) => {
+                                warn!(
+                                    "execute_mcp_tool: 慢路径匹配 '{}' 时锁获取超时（5秒），跳过该服务器",
+                                    server_name
+                                );
+                                continue;
+                            }
+                        };
                         if guard.server_name() == server_name {
                             found = Some(client_arc.clone());
                             break;
@@ -1290,12 +1304,44 @@ impl ToolExecutor {
             // 全局锁已释放
 
             if let Some(client_arc) = target_arc {
+                // MCP 工具调用超时（秒）：优先 tool_timeouts["mcp_timeout_secs"] 或
+                // tool_timeouts["mcp"] 或 tool_timeouts[具体工具名] 覆盖，默认 120s。
+                // 60s 对慢 MCP 服务器（如 Playwright 导航加载慢页面）偏短，易误杀正常调用；
+                // 前端工具卡片对超过 150s 的 running 状态有超时兜底，双层保障不显示永久"运行中"。
+                let mcp_timeout_secs = self
+                    .context
+                    .tool_timeouts
+                    .get("mcp_timeout_secs")
+                    .or_else(|| self.context.tool_timeouts.get("mcp"))
+                    .or_else(|| self.context.tool_timeouts.get(tool_name))
+                    .copied()
+                    .unwrap_or(120)
+                    .max(1);
                 debug!(
-                    "execute_mcp_tool: 找到匹配服务器 '{}'，调用工具 '{}'（60秒超时）",
-                    server_name, actual_tool_name
+                    "execute_mcp_tool: 找到匹配服务器 '{}'，调用工具 '{}'（{}秒超时）",
+                    server_name, actual_tool_name, mcp_timeout_secs
                 );
                 // 单独 lock 目标 client 调用 call_tool（不阻塞其他 MCP 操作）
-                let mut client = client_arc.lock().await;
+                // 加锁设超时，避免前一个调用持锁(hang)导致本调用无限等待，最终前端永久"运行中"。
+                let mut client = match tokio::time::timeout(
+                    std::time::Duration::from_secs(mcp_timeout_secs),
+                    client_arc.lock(),
+                ).await {
+                    Ok(guard) => guard,
+                    Err(_elapsed) => {
+                        warn!(
+                            "execute_mcp_tool: MCP 服务器 '{}' 忙，获取调用锁超时（{}秒），跳过本次调用",
+                            server_name, mcp_timeout_secs
+                        );
+                        return Err(ToolError::ExecutionFailed {
+                            tool: tool_name.to_string(),
+                            message: format!(
+                                "MCP 服务器 '{}' 忙，获取调用锁超时（{}秒）",
+                                server_name, mcp_timeout_secs
+                            ),
+                        });
+                    }
+                };
 
                 // 健康检查：如果进程已死亡，尝试自动重启（最多 1 次）
                 // 避免 MCP 服务器崩溃后调用直接报 ToolNotFound
@@ -1353,10 +1399,11 @@ impl ToolExecutor {
                 }
 
                 let call_start = std::time::Instant::now();
+                let mcp_timeout = std::time::Duration::from_secs(mcp_timeout_secs);
                 let outcome = tokio::select! {
                     biased;
                     _ = self.context.cancellation_token.cancelled() => CallOutcome::Cancelled,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => CallOutcome::Timeout,
+                    _ = tokio::time::sleep(mcp_timeout) => CallOutcome::Timeout,
                     r = client.call_tool_with_cancel(
                         actual_tool_name,
                         args.clone(),
@@ -1383,8 +1430,8 @@ impl ToolExecutor {
                     }
                     CallOutcome::Timeout => {
                         warn!(
-                            "execute_mcp_tool: 工具 '{}' 调用超时（60秒），服务器 '{}' 无响应，标记不健康并终止进程树",
-                            actual_tool_name, server_name
+                            "execute_mcp_tool: 工具 '{}' 调用超时（{}秒），服务器 '{}' 无响应，标记不健康并终止进程树",
+                            actual_tool_name, mcp_timeout_secs, server_name
                         );
                         // Bug M2 修复：超时后主动标记不健康并调度重启，
                         // 避免后续调用持续失败（health_check 内含指数退避 3 次重连）
@@ -1445,8 +1492,8 @@ impl ToolExecutor {
                         return Err(ToolError::ExecutionFailed {
                             tool: tool_name.to_string(),
                             message: format!(
-                                "MCP 工具调用超时 (60秒) (服务器: '{}', 工具: '{}')，服务器已调度重启",
-                                server_name, actual_tool_name
+                                "MCP 工具调用超时 ({}秒) (服务器: '{}', 工具: '{}')，服务器已调度重启",
+                                mcp_timeout_secs, server_name, actual_tool_name
                             ),
                         });
                     }
@@ -4426,7 +4473,12 @@ async fn execute_edit_file(
             });
         } else {
             // 精确和模糊匹配都失败，返回附近行内容帮助模型修正
-            let mut hint = "未找到匹配内容。文件前 10 行:\n".to_string();
+            let mut hint = "未找到匹配内容（大小写不敏感、忽略缩进的模糊匹配也失败）。".to_string();
+            hint.push_str("可能原因与建议：\n");
+            hint.push_str("1. 目标文件路径可能不对——请先用 search_content/list_directory 确认 \'old_str\' 所在的确切文件（模型有时会选错相似文件，如 Models/ 与 Controllers/ 下的同名类）\n");
+            hint.push_str("2. 目标片段已被修改或缩进/换行与文件实际内容差异过大\n");
+            hint.push_str("3. 可用 start_line 参数缩小搜索范围，或改用 write_file 重写整个文件\n");
+            hint.push_str("文件前 10 行:\n");
             for (i, line) in content.lines().take(10).enumerate() {
                 hint.push_str(&format!("{:>6}\t{}\n", i + 1, line));
             }
@@ -5710,9 +5762,12 @@ fn extract_imported_symbol(line: &str, language: &str) -> Option<String> {
 }
 
 /// 规范化空白：去除每行首尾空白，用单个换行连接
+/// 同时将 ASCII 统一为小写，使 edit_file 的模糊匹配在大小写上不敏感——
+/// 模型提供的 old_str 与文件实际内容可能因大小写差异（如 `adminPower` vs `adminpower`）失配。
+/// CRLF/\r\n 由 `lines()` 天然归一（去掉行尾 `\r`），无需额外处理。
 fn normalize_whitespace(s: &str) -> String {
     s.lines()
-        .map(|line| line.trim())
+        .map(|line| line.trim().to_ascii_lowercase())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -5783,7 +5838,7 @@ fn map_fuzzy_pos_to_original(
                 // 行首/行尾空白：仅原始有，被 trim 掉了
                 orig_iter.next();
             }
-        } else if orig_ch == norm_ch {
+        } else if orig_ch.eq_ignore_ascii_case(&norm_ch) {
             norm_to_orig.push((norm_byte, orig_byte));
             orig_iter.next();
             norm_iter.next();
@@ -13634,6 +13689,73 @@ mod tests {
             .await;
 
         assert!(result.is_err());
+    }
+
+    // ── edit_file 大小写不敏感 + 缩进无关模糊匹配 ──
+
+    #[tokio::test]
+    async fn test_edit_file_fuzzy_case_insensitive() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("admin.php");
+        tokio::fs::write(
+            &file_path,
+            "Session::set('adminPower', $admin['adminpower']);",
+        )
+        .await
+        .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 模型提供的 old_str 与文件实际大小写不同（adminPower vs adminpower），
+        // 精确匹配失败，应通过大小写不敏感的模糊匹配成功替换。
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "admin.php",
+                    "old_str": "Session::set('adminPower', $admin['adminPower']);",
+                    "new_str": "Session::set('adminPower', $admin['adminpower']);"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(
+            content,
+            "Session::set('adminPower', $admin['adminpower']);"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_fuzzy_crlf() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("win.txt");
+        // Windows CRLF 行尾：old_str（LF 分隔）与实际内容（CRLF）在换行符上不同，
+        // 精确子串匹配失败，应通过归一化换行（lines() 去掉 \r）后的模糊匹配成功。
+        // 注意：模糊多行替换会把被替换块的 CRLF 归一为 LF（两级 lines()/join 的既有行为）。
+        tokio::fs::write(&file_path, "line one\r\nline two").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "win.txt",
+                    "old_str": "line one\nline two",
+                    "new_str": "line one\nline TWO"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(content, "line one\nline TWO");
     }
 
     // ── delete_file 测试 ──

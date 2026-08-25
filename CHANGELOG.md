@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.143] - 2026-08-25
+
+### 改进
+- **MCP 工具调用超时提升到 120 秒并可配置（原固定 60 秒）**：MCP 工具（如 Playwright 的 `browser_navigate`/`browser_snapshot`）在导航加载较慢页面时经常超过 60 秒而被误判为超时，触发服务器重启、调用失败，前端还易出现永久"运行中"。现将 MCP 调用超时由固定的 60 秒提升到 **默认 120 秒**，并通过 `ToolContext.tool_timeouts` 支持按 `mcp_timeout_secs` / `mcp` / 具体工具名三个键覆盖；同时对 MCP 客户端「获取调用锁」与「慢路径锁匹配」增加显式超时（默认 120s / 5s），避免服务器忙锁等待导致调用无限挂起。
+- **工具调用卡片的「永久运行中」兜底**：此前工具卡片的 running → success/error 状态完全依赖后端 `tool_call_finished` 事件，一旦事件丢失或执行挂起，卡片会永久显示"运行中"（实测可停留半小时）。现在前端为每个进入 running 状态的工具卡片记录启动时间戳，并每 10 秒巡检一次，对运行超过 **150 秒** 的 running 卡片自动标记为 `interrupted`（任务即使已结束也照样清理），杜绝"运行中"卡死不退。
+
+### 修复
+- **`edit_file` 大小写不同导致的偶发失败**：模型提供的 `old_str` 与文件实际内容在大小写上不一致时（如 `adminPower` vs `adminpower`），精确匹配失败且原有模糊匹配不处理大小写，导致编辑失败。现 `edit_file` 的模糊匹配**大小写不敏感**（ASCII 统一小写后再比较），同时保留缩进无关匹配与 CRLF 行尾归一（`lines()` 自动去掉 `\r`），`map_fuzzy_pos_to_original` 位置映射同步改为 `eq_ignore_ascii_case`，提高这类编辑的成功率。
+- **`edit_file` 匹配失败的错误提示过于笼统**：找不到目标内容时仅打印文件前 10 行，模型难以定位原因。现错误信息补充可操作建议：提示"目标文件路径可能不对（模型有时会选错相似文件，如 Models/ 与 Controllers/ 下同名类）"、可用 `start_line` 缩小范围或改用 `write_file` 整文件重写。
+
 ## [1.0.142] - 2026-08-25
 
 ### 改进

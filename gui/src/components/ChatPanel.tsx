@@ -49,6 +49,7 @@ import {
   appendEvents,
   flushStreamingToItem,
   type StreamingAssistant,
+  markStaleRunningTools,
 } from "../utils/chatTransformers";
 import {
   generateMockReasoningEvents,
@@ -2187,6 +2188,28 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       runningSessionIdRef.current = null;
     }
   }, [agent.isRunning]);
+
+  // 前端超时兜底：定期将运行时长超过阈值的 running 工具卡片标记为 interrupted，
+  // 杜绝「MCP 工具调用事件丢失/后端无 tool_call_finished」导致的永久"运行中"。
+  // 不依赖 isLoading 门槛：即使任务早已结束（loading 已清除），残留的 running 卡片
+  // 也会在超过阈值后被清理。MCP 工具后端超时默认 120s，此处取 150s 给足往返余量。
+  const STALE_TOOL_MAX_AGE_MS = 150_000;
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setSessions((prev) =>
+        prev.map((session) => {
+          const next = markStaleRunningTools(
+            session.displayItems,
+            STALE_TOOL_MAX_AGE_MS
+          );
+          return next === session.displayItems
+            ? session
+            : { ...session, displayItems: next };
+        })
+      );
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // DEV-only: 注入模拟流式推理事件，本地测试思考过程折叠/展开流畅性。
   // 走真实 appendEvents 管道 → renderItems → ReasoningBlocks，验证：

@@ -12,6 +12,8 @@ export type ToolCallDisplayItem = {
   tool_name: string;
   tool_args?: Record<string, unknown>;
   status: "running" | "success" | "error" | "interrupted";
+  /** 卡片进入 running 状态的时间戳（毫秒），用于前端超时兜底 */
+  startedAt?: number;
 };
 
 export type AskUserDisplayItem = {
@@ -97,6 +99,30 @@ function markRunningToolsInterrupted(items: ChatDisplayItem[]): void {
   }
 }
 
+/// 前端超时兜底：将运行时长超过 maxAgeMs 的 running 工具卡片标记为 interrupted。
+/// 后端工具调用可能因事件丢失/执行挂起而永不发送 tool_call_finished，导致卡片永久"运行中"。
+/// 无变化时返回原数组引用，避免触发不必要的重渲染。
+export function markStaleRunningTools(
+  items: ChatDisplayItem[],
+  maxAgeMs: number
+): ChatDisplayItem[] {
+  const now = Date.now();
+  let changed = false;
+  const result = items.map((it) => {
+    if (
+      it.type === "tool_call" &&
+      it.status === "running" &&
+      it.startedAt !== undefined &&
+      now - it.startedAt > maxAgeMs
+    ) {
+      changed = true;
+      return { ...it, status: "interrupted" as const };
+    }
+    return it;
+  });
+  return changed ? result : items;
+}
+
 export function rebuildDisplayItemsFromEvents(
   events: AgentStreamEvent[]
 ): ChatDisplayItem[] {
@@ -174,6 +200,7 @@ export function rebuildDisplayItemsFromEvents(
             tool_name: toolName,
             tool_args: event.tool_args,
             status: "running",
+            startedAt: Date.now(),
           });
         }
         break;
@@ -487,6 +514,7 @@ export function appendEvents(
             tool_name: toolName,
             tool_args: event.tool_args,
             status: "running",
+            startedAt: Date.now(),
           });
         }
         break;
