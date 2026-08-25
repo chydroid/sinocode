@@ -18,6 +18,7 @@ use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -1291,6 +1292,10 @@ pub struct OpenAiProvider {
 
     /// HTTP 客户端
     client: reqwest::Client,
+
+    /// 缓存 stream_options 支持状态：一旦流式请求因 400 移除该参数重试成功，置 false，
+    /// 此后该 provider 的所有流式请求不再发送 stream_options，避免每次都多一次 400 往返。
+    stream_options_ok: AtomicBool,
 }
 
 impl OpenAiProvider {
@@ -1322,7 +1327,7 @@ impl OpenAiProvider {
             .build()
             .map_err(ModelError::HttpError)?;
 
-        Ok(Self { config, client })
+        Ok(Self { config, client, stream_options_ok: AtomicBool::new(true) })
     }
 }
 
@@ -1411,8 +1416,11 @@ impl ModelProvider for OpenAiProvider {
             body["temperature"] = serde_json::json!(temperature);
         }
 
-        // 先尝试带 stream_options 的请求（获取 usage 信息）
-        body["stream_options"] = serde_json::json!({"include_usage": true});
+        // 先尝试带 stream_options 的请求（获取 usage 信息）。
+        // 一旦确认该 provider 不支持，之后直接跳过，避免每次请求都多一次 400 往返。
+        if self.stream_options_ok.load(Ordering::Relaxed) {
+            body["stream_options"] = serde_json::json!({"include_usage": true});
+        }
 
         let response_result = tokio::time::timeout(
             std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
@@ -1431,9 +1439,12 @@ impl ModelProvider for OpenAiProvider {
                 let err_msg = format!("{e}");
                 if err_msg.contains("400") || err_msg.contains("Bad Request") {
                     tracing::warn!(
-                        "stream_options 不被支持({})，移除后重试",
+                        "stream_options 不被支持({})，移除后重试；后续请求将不再携带这参数",
                         err_msg
                     );
+                    // 记录该 provider 不支持 stream_options，此后流式请求不再发送，
+                    // 避免每次都触发一次 400 往返。
+                    self.stream_options_ok.store(false, Ordering::Relaxed);
                     body.as_object_mut().map(|m| m.remove("stream_options"));
 
                     tokio::time::timeout(
