@@ -4646,6 +4646,7 @@ async fn add_custom_provider(
         api_key_env: None,
         base_url: Some(base_url),
         secret_key_env: None,
+        send_stream_options: false,
     });
 
     // 保存 API Key（如果提供）
@@ -4730,6 +4731,7 @@ async fn save_provider(
             api_key_env: None,
             base_url: if base_url.trim().is_empty() { None } else { Some(base_url.trim().to_string()) },
             secret_key_env: None,
+            send_stream_options: false,
         });
     }
 
@@ -5842,6 +5844,7 @@ async fn set_config(
                     api_key_env: None,
                     base_url: if value.is_empty() { None } else { Some(value) },
                     secret_key_env: None,
+                    send_stream_options: false,
                 });
             }
         }

@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-gui"
-version = "1.0.145"
+version = "1.0.146"
 dependencies = [
  "axum",
  "base64 0.22.1",

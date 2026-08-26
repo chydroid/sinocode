@@ -1172,4 +1172,54 @@ mod tests {
             Some("user asks for a greeting in chinese")
         );
     }
+
+    /// 回归：SCNet/DeepSeek 流式工具调用中，第一块带有效 id/name，
+    /// 后续块只续传 arguments 但 id/name 为**空字符串**（非 null）。
+    /// 若累积代码用空串覆盖有效值，所有 tool_call 都会因 id+name 都空被丢弃
+    /// （GUI 曾出现"丢弃完全无效的 tool_call…处理了 3 个→保留0"）。
+    /// 这里用真实抓到的 SCNet 流块验证：解析 + 非空保护累积后工具调用必须完整有效。
+    #[test]
+    fn test_scnet_tool_call_empty_continuation_preserves_id_name() {
+        // 实测 SCNet（2026-08-26）流式工具调用三块 + 结束块
+        let chunks = [
+            r#"{"choices":[{"delta":{"content":null,"reasoning_content":null,"tool_calls":[{"index":0,"id":"call_9895b63bc9b14b699d2eee23","type":"function","function":{"name":"list_files","arguments":""}}]},"finish_reason":null,"index":0,"logprobs":null}],"object":"chat.completion.chunk","usage":null,"model":"DeepSeek-V4-Flash","id":"chatcmpl-ce9b9920"}"#,
+            r#"{"choices":[{"delta":{"content":null,"reasoning_content":null,"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"","arguments":"{"}}]},"finish_reason":null,"index":0,"logprobs":null}],"object":"chat.completion.chunk","usage":null,"model":"DeepSeek-V4-Flash","id":"chatcmpl-ce9b9920"}"#,
+            r#"{"choices":[{"delta":{"content":null,"reasoning_content":null,"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"","arguments":"\"path\": \".\"}"}}]},"finish_reason":null,"index":0,"logprobs":null}],"object":"chat.completion.chunk","usage":null,"model":"DeepSeek-V4-Flash","id":"chatcmpl-ce9b9920"}"#,
+        ];
+
+        // 复刻 agent.rs 的非空保护累积逻辑（entry 按 index 复用同一 ToolCall）
+        let mut tc = ToolCall {
+            id: String::new(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: String::new(),
+                arguments: String::new(),
+            },
+        };
+        for raw in chunks {
+            let mut chunk: ChatStreamChunk =
+                serde_json::from_str(raw).expect("真实 SCNet 块应可解析");
+            for delta in chunk.choices[0].delta.tool_calls.take().unwrap_or_default() {
+                if let Some(id) = delta.id {
+                    if !id.is_empty() {
+                        tc.id = id;
+                    }
+                }
+                if let Some(name) = delta.name {
+                    if !name.is_empty() {
+                        tc.function.name = name;
+                    }
+                }
+                if let Some(args) = delta.arguments {
+                    tc.function.arguments.push_str(&args);
+                }
+            }
+        }
+
+        // 若用空串覆盖有效值，id/name 会被掏空 → 回归失败
+        assert_eq!(tc.id, "call_9895b63bc9b14b699d2eee23");
+        assert_eq!(tc.function.name, "list_files");
+        assert_eq!(tc.function.arguments, "{\"path\": \".\"}");
+        assert!(!tc.id.is_empty() && !tc.function.name.is_empty());
+    }
 }
