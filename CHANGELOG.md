@@ -4,7 +4,20 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.78）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.79）。
+
+## [CLI 1.0.79] - 2026-08-26
+
+### 修复
+- **SCNet 等聚合网关间歇性 429 限流时，任务不再死等报错，而是自动切到备用模型继续执行**：
+  - **背景**：1.0.78 已让 TUI 实时显示思考（SCNet/DeepSeek 确实会返回 `reasoning_content`，实测 331 个增量块），但当请求在流式开始前就被 SCNet **429 限流**打回时，一个 reasoning 块都收不到——所以用户长时间只看到 `WARN HTTP 429 Too Many Requests`、看不到思考，最终任务失败。
+  - **修复**：HTTP 层 429 退避重试（0/3）耗尽后，agent 层在 `Inferring` 步骤报错时把 **429/速率限制** 也纳入"备用模型回退"触发条件（原仅认证/凭证类错误触发）。当 SCNet 被限流时自动从 `DeepSeek-V4-Flash` 切到备用提供商模型（simple ↔ complex，如 mimo），任务继续推进，而不是停在"速率限制"错误上。
+  - 判据复用 `ToolErrorClass::from_error_message`（"429"/"too many requests"/"速率限制"→ `RateLimited`）。
+
+### 备注
+- 本版本在 1.0.78（TUI 实时显示思考）基础上叠加，实质是把 1.0.78 的能力在 429 时也能"落到可用模型上"。
+- **验证结论**：SCNet `reasoning_content` 映射 → `thinking` 的链路经单元测试与实测双重确认；429 限流为间歇性（直接 curl 同请求 200，TUI 内部会先退避重试，耗尽后才回退备用模型）。
+- **回归保护**：新增 `test_error_classification_rate_limited_429`——`HTTP 429 Too Many Requests` 与 `HTTP 429: 速率限制` 必须归类为 `RateLimited`，否则回退逻辑不触发。
 
 ## [CLI 1.0.78] - 2026-08-26
 

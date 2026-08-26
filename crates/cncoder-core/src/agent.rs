@@ -6700,17 +6700,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             continue;
                         }
 
-                        // 认证/凭证类错误（API Key 无效、过期、余额不足等）：
-                        // 重试同一模型毫无意义（同样的坏 Key 会再次失败），直接尝试
-                        // 切换到备用模型（simple ↔ complex，往往落在另一提供商），
-                        // 避免任务因单个提供商死 Key 而整个无法工作。
-                        if self.is_auth_error(&msg) && !self.model_recovery_attempted {
-                            if self.try_model_recovery("API Key 无效或过期（认证失败）").await {
-                                info!("认证失败触发模型切换，回退到备用模型后重试");
+                        // 认证/凭证类错误，或持久限流(HTTP 429)：
+                        // 这类错误重试同一模型毫无意义（同样的坏 Key/同样被限流的 Key 会再次失败），
+                        // 直接尝试切换到备用模型（simple ↔ complex，往往落在另一提供商）。
+                        // 尤其 SCNet 等国内聚合网关会间歇性 429，HTTP 层退避重试耗尽后若仍失败，
+                        // 切到备用提供商能让任务继续，避免因单个提供商限流而整体失败。
+                        let is_rate_limited = matches!(
+                            ToolErrorClass::from_error_message(&msg),
+                            ToolErrorClass::RateLimited
+                        );
+                        if (self.is_auth_error(&msg) || is_rate_limited)
+                            && !self.model_recovery_attempted
+                        {
+                            let cause = if is_rate_limited {
+                                "提供商限流(HTTP 429)，自动切到备用模型"
+                            } else {
+                                "API Key 无效或过期（认证失败）"
+                            };
+                            if self.try_model_recovery(cause).await {
+                                info!("{} 触发模型切换，回退到备用模型后重试", cause);
                                 self.transition_to(AgentState::BuildingPrompt, None);
                                 continue;
                             }
-                            // 认证失败且无可切换备用模型 → 走 attempt_task_retry，
+                            // 认证/限流失败且无可切换备用模型 → 走 attempt_task_retry，
                             // 会被判定为"不可重试"并进入 Error 状态，给出明确失败提示。
                         }
 
@@ -15689,6 +15701,20 @@ mod tests {
     }
 
     // ── ToolErrorClass 错误分类测试 ──
+
+    #[test]
+    fn test_error_classification_rate_limited_429() {
+        // SCNet 等聚合网关的 429 限流错误必须归类为 RateLimited，
+        // 才能触发 agent 层的"备用模型回退"（见 Inferring 错误处理分支）。
+        assert_eq!(
+            ToolErrorClass::from_error_message("HTTP 429 Too Many Requests (重试 0/3)"),
+            ToolErrorClass::RateLimited
+        );
+        assert_eq!(
+            ToolErrorClass::from_error_message("HTTP 429: 速率限制"),
+            ToolErrorClass::RateLimited
+        );
+    }
 
     #[test]
     fn test_error_classification_file_not_found() {
