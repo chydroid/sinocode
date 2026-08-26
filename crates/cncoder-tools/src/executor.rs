@@ -3868,12 +3868,14 @@ async fn execute_read_file(
             let suggestions = find_similar_files_deep(&full_path, &context.working_dir);
             let msg = if suggestions.is_empty() {
                 format!(
-                    "文件 '{}' 不存在。",
+                    "文件 '{}' 不存在。请先用 list_directory 或 glob 查看项目实际目录结构，\
+                     再读取真实存在的文件，不要臆造路径。",
                     full_path.display()
                 )
             } else {
                 format!(
-                    "文件 '{}' 不存在。你是否想找:\n{}",
+                    "文件 '{}' 不存在。你是否想找:\n{}\n\
+                     若都不是，请先用 list_directory 或 glob 查看项目实际目录结构。",
                     full_path.display(),
                     suggestions.join("\n")
                 )

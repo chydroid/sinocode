@@ -3813,6 +3813,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         &self.config.agent_effort_level
     }
 
+    /// 判断工具是否为只读（Low 风险）工具
+    ///
+    /// 只读工具（read_file / grep_search / list_directory 等）失败多为
+    /// "文件不存在"等探索性结果，属于模型在陌生项目里正常试错，不应触发
+    /// 工具冷却或计入连续失败上限——否则模型探索时会被 60 秒冷却卡死，
+    /// 表现为 CLI 完全无法工作。MCP 工具一律标记为 High 风险，不受此豁免。
+    fn is_readonly_tool(&self, tool_name: &str) -> bool {
+        self.executor
+            .registry()
+            .get(tool_name)
+            .map(|t| t.risk_level == RiskLevel::Low)
+            .unwrap_or(false)
+    }
+
     // =========================================================================
     // 非交互式单次执行（Headless / run_single）
     // =========================================================================
@@ -4282,7 +4296,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                 // 借鉴 jcode `tool_cooldown`：工具粒度冷却检查
                 // 连续失败的工具会被短期禁用，避免反复触发同一错误
-                if crate::tool_cooldown::is_cooling_down(tool_name) {
+                // 只读工具豁免：其失败多为探索性"文件不存在"，不应被冷却卡死
+                if !self.is_readonly_tool(tool_name)
+                    && crate::tool_cooldown::is_cooling_down(tool_name)
+                {
                     let remaining = crate::tool_cooldown::cooldown_remaining_secs(tool_name);
                     let reason = format!(
                         "工具 '{}' 因连续失败正处于冷却中（剩余 {} 秒），请稍后重试或换用其他工具",
@@ -4310,22 +4327,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             exec_result.content.unwrap_or_default()
                         } else {
                             // E2: 工具执行失败（返回了结果但 success=false）
-                            self.state.consecutive_tool_failures += 1;
-                            // 借鉴 jcode `tool_cooldown`：记录失败，连续失败达阈值后进入冷却
-                            let cooldown_snap =
-                                crate::tool_cooldown::record_failure(tool_name, None, None);
-                            if cooldown_snap.is_cooling_down {
-                                warn!(
-                                    "工具 '{}' 进入冷却（第 {} 次，剩余 {} 秒）",
-                                    tool_name,
-                                    cooldown_snap.cooldown_count,
-                                    cooldown_snap.cooldown_remaining_secs
+                            let err_msg = exec_result.error.as_deref().unwrap_or("未知错误");
+                            if self.is_readonly_tool(tool_name) {
+                                // 只读工具失败多为"文件不存在"等探索性结果：
+                                // 不触发冷却、不计入连续失败上限，避免探索陌生项目被卡死
+                                debug!(
+                                    "只读工具 '{}' 失败（不触发冷却/失败上限）: {}",
+                                    tool_name, err_msg
                                 );
+                            } else {
+                                self.state.consecutive_tool_failures += 1;
+                                // 借鉴 jcode `tool_cooldown`：记录失败，连续失败达阈值后进入冷却
+                                let cooldown_snap =
+                                    crate::tool_cooldown::record_failure(tool_name, None, None);
+                                if cooldown_snap.is_cooling_down {
+                                    warn!(
+                                        "工具 '{}' 进入冷却（第 {} 次，剩余 {} 秒）",
+                                        tool_name,
+                                        cooldown_snap.cooldown_count,
+                                        cooldown_snap.cooldown_remaining_secs
+                                    );
+                                }
                             }
-                            format!(
-                                "工具执行失败: {}",
-                                exec_result.error.as_deref().unwrap_or("未知错误")
-                            )
+                            format!("工具执行失败: {}", err_msg)
                         };
                         // guard_context_overflow：执行期对单条工具输出做预算控制
                         // （借鉴 jcode `guard_context_overflow`，防止单条 grep/cat 撑爆历史）
@@ -4384,19 +4408,27 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             err_content.clone(),
                         ));
 
-                        // E2: 工具执行错误（异常），递增连续失败计数
-                        self.state.consecutive_tool_failures += 1;
-
-                        // 借鉴 jcode `tool_cooldown`：记录异常失败
-                        let cooldown_snap =
-                            crate::tool_cooldown::record_failure(tool_name, None, None);
-                        if cooldown_snap.is_cooling_down {
-                            warn!(
-                                "工具 '{}' 进入冷却（第 {} 次，剩余 {} 秒）",
-                                tool_name,
-                                cooldown_snap.cooldown_count,
-                                cooldown_snap.cooldown_remaining_secs
+                        if self.is_readonly_tool(tool_name) {
+                            // 只读工具异常同样不触发冷却/失败上限（探索性失败）
+                            debug!(
+                                "只读工具 '{}' 执行错误（不触发冷却/失败上限）: {}",
+                                tool_name, e
                             );
+                        } else {
+                            // E2: 工具执行错误（异常），递增连续失败计数
+                            self.state.consecutive_tool_failures += 1;
+
+                            // 借鉴 jcode `tool_cooldown`：记录异常失败
+                            let cooldown_snap =
+                                crate::tool_cooldown::record_failure(tool_name, None, None);
+                            if cooldown_snap.is_cooling_down {
+                                warn!(
+                                    "工具 '{}' 进入冷却（第 {} 次，剩余 {} 秒）",
+                                    tool_name,
+                                    cooldown_snap.cooldown_count,
+                                    cooldown_snap.cooldown_remaining_secs
+                                );
+                            }
                         }
 
                         // 触发 PostToolUseFailure hooks（自愈逻辑）

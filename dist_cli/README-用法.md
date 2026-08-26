@@ -1,4 +1,4 @@
-# CnCoder CLI 使用说明（v1.0.69）
+# CnCoder CLI 使用说明（v1.0.70）
 
 CnCoder CLI 是同一套核心引擎（`cncoder-core`）的终端版本。它**与你已安装的 GUI 共用同一份配置与技能**，但操作更轻、更省内存，适合脚本化、远程与快速任务。
 
@@ -142,6 +142,6 @@ cncoder plugin uninstall <name>              # 卸载
 ## 与 GUI 完全同步吗？是否有 bug？
 
 - 两者**引擎层完全同源**（同一个 workspace 共享 crates），GUI 的 UI 层与 CLI 的 TUI 层各自独立维护。
-- CLI 版本号（v1.0.69）与 GUI（v1.0.145）各自独立计数，但核心能力是一致的。
+- CLI 版本号（v1.0.70）与 GUI（v1.0.145）各自独立计数，但核心能力是一致的。
 - 本次已用当前代码成功构建 CLI，并通过 `doctor` 自检（131 个内置工具、配置/Key/默认模型正常），没有发现阻断性 bug。
 - 免责：CLI 的 TUI 交互与部分 UI 特性（如文件 Diff 可视化）体验比 GUI 弱，但核心编程能力一致。

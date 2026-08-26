@@ -4,7 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.69）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.70）。
+
+## [CLI 1.0.70] - 2026-08-26
+
+### 修复
+- **修复 CLI 探索项目时被工具冷却卡死（"根本无法工作"）**：只读工具（`read_file` / `grep_search` / `list_directory` / `glob` / `search_content` 等 Low 风险工具）失败多为"文件不存在"等探索性结果，属于模型在陌生项目里正常试错。此前连续失败 3 次即触发 60 秒冷却，模型反复调用同一工具时被持续拦截，导致 CLI 完全无法推进任务。现改为：**只读工具失败不触发冷却、也不计入连续失败上限**（`agent.rs` 新增 `is_readonly_tool` 判断，MCP 工具因标记为 High 风险不受此豁免）；非只读工具（写文件、执行命令等）仍保留原有冷却与失败上限保护。
+- **增强 `read_file` "文件不存在"错误提示**：引导模型先用 `list_directory` / `glob` 查看项目实际目录结构再读取真实文件，避免模型臆造路径反复失败。
 
 ## [CLI 1.0.69] - 2026-08-25
 
