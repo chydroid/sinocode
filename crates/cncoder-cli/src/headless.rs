@@ -477,9 +477,11 @@ fn create_headless_router(config: &CnCoderConfig, model: &str) -> anyhow::Result
                     Arc::new(OpenAiProvider::new(pc)?)
                 }
                 _ => {
-                    // R14-F8: 未知 provider_type 回退到 OpenAI 兼容模式，记录 warn
-                    tracing::warn!(
-                        "未知 provider_type '{}' (provider={}), 回退到 openai 兼容模式",
+                    // 未知/自定义 provider_type 回退到 OpenAI 兼容模式（许多国内厂商
+                    // 都用 OpenAI 兼容协议但声明自定义 type），属于正常运行时降级。
+                    // 降为 info 避免启动时噪声。
+                    tracing::info!(
+                        "自定义 provider_type '{}' (provider={}) 使用 OpenAI 兼容模式",
                         entry.provider_type,
                         entry.name
                     );

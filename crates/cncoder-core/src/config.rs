@@ -182,6 +182,13 @@ pub struct ProviderEntry {
     /// Secret Key 环境变量名（文心一言需要，如 "WENXIN_SECRET_KEY"）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret_key_env: Option<String>,
+
+    /// 是否向该提供商发送 `stream_options: { include_usage: true }`。
+    /// 国内聚合网关（SCNet/Ecloud 等）通常不识别此参数并返回误导性 400；
+    /// 默认 `false`（不发送），需要精确 Token 统计时可显式开启。
+    /// 当被网关拒绝时，仍会通过自动探测降级不再发送。
+    #[serde(default)]
+    pub send_stream_options: bool,
 }
 
 impl Default for GeneralConfig {
@@ -1057,6 +1064,7 @@ fn create_provider_from_entry(
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
             }
+            provider_config.send_stream_options = entry.send_stream_options;
             Arc::new(OpenAiProvider::new(provider_config)
                 .map_err(|e| format!("创建 OpenAI 提供商 {} 失败: {}", entry.name, e))?)
         }
@@ -1162,6 +1170,7 @@ fn create_provider_from_entry(
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
             }
+            provider_config.send_stream_options = entry.send_stream_options;
             Arc::new(OpenAiProvider::new(provider_config)
                 .map_err(|e| format!("创建提供商 {} 失败: {}", entry.name, e))?)
         }
@@ -1564,6 +1573,7 @@ default_provider = "deepseek"
             api_key_env: Some("OPENAI_API_KEY".to_string()),
             base_url: None,
             secret_key_env: None,
+            send_stream_options: false,
         };
 
         let toml_str = toml::to_string(&entry).unwrap();
@@ -1628,6 +1638,7 @@ base_url = "https://api.custom.com/v1"
             api_key_env: None,
             base_url: Some("https://api.xiaomimimo.com/v1".to_string()),
             secret_key_env: None,
+            send_stream_options: false,
         });
 
         let migrated = config.sanitize_auto_select_markers();
@@ -1658,6 +1669,7 @@ base_url = "https://api.custom.com/v1"
             api_key_env: None,
             base_url: None,
             secret_key_env: None,
+            send_stream_options: false,
         });
 
         let migrated = config.sanitize_auto_select_markers();
@@ -1686,6 +1698,7 @@ base_url = "https://api.custom.com/v1"
             api_key_env: None,
             base_url: None,
             secret_key_env: None,
+            send_stream_options: false,
         });
 
         let migrated = config.sanitize_auto_select_markers();
@@ -1716,6 +1729,7 @@ base_url = "https://api.custom.com/v1"
             api_key_env: None,
             base_url: Some("https://api.xiaomimimo.com/v1".to_string()),
             secret_key_env: None,
+            send_stream_options: false,
         });
         config.general.providers.push(ProviderEntry {
             name: "deepseek".to_string(),
@@ -1728,6 +1742,7 @@ base_url = "https://api.custom.com/v1"
             api_key_env: None,
             base_url: None,
             secret_key_env: None,
+            send_stream_options: false,
         });
         config.general.providers.push(ProviderEntry {
             name: "Ecloud".to_string(),
@@ -1737,6 +1752,7 @@ base_url = "https://api.custom.com/v1"
             api_key_env: None,
             base_url: Some("https://zhenze-huhehaote.cmecloud.cn/api/coding/v1".to_string()),
             secret_key_env: None,
+            send_stream_options: false,
         });
 
         let migrated = config.sanitize_auto_select_markers();

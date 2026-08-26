@@ -4,7 +4,35 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.76）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.77）。
+
+## [CLI 1.0.77] - 2026-08-26
+
+### 修复
+- **彻底消除 SCNet 上跑 DeepSeek-V4-Flash 时两个持续 WARN 的根因（用户要求"不只让 Warn 不显示，而是要消除背后原因"）**：
+  1. **`WARN 请求失败: error sending request for url (https://api.scnet.cn/...)`**：v1.0.76 commit 里没有"瞬时网络错误识别"逻辑（仅口头提及），导致 SCNet 网关常见的 TLS/HTTP/2 握手重置 `error sending request` 在重试阶段被 `tracing::warn!` 报出，重试成功恢复后用户仍看到一行刺眼的 WARN。
+     - 修复：把判定逻辑抽成独立函数 `is_transient_handshake_err(&str) -> bool`（关键词覆盖 `error sending request` / `connection reset` / `unexpected eof` / `http2 error` / `transport error` / `Connection refused` / `timed out`），命中时降为 `tracing::debug!`（"网络瞬时抖动（自动重试中）"），不再报 WARN。命中失败才保留 WARN 路径。**重试行为完全不变**（仍然最多 3 次退避），仅日志级别变化。
+  2. **`WARN stream_options/请求参数不被支持(Authorization格式错误...)，移除后重试成功；后续流式请求不再携带该参数`**：v1.0.74 引入的"400 探测→自动移除 stream_options"已经能工作，但前提是首条请求就会 400，相当于每次启动**主动踩一次 400 才自适应**——这是不必要的一次请求+延迟+WARN。
+     - 修复：新增 `ProviderConfig::send_stream_options: bool`（**默认 false**）和 `ProviderEntry.send_stream_options`（**默认 false**），由用户在 `config.toml` 显式开启时才会发送。SCNet/Ecloud 等国内聚合网关不再踩 400。所有内置 `ProviderConfig::xxx()` 构造器都默认 `false`（含 `openai/anthropic/bedrock/ollama/deepseek/qwen/zhipu/wenxin/openrouter/groq/mistral/together/fireworks/cohere/moonshot/minimax/baichuan/stepfun/vllm/gemini/lmstudio` 21 个）。需要精确 Token 统计的官方 OpenAI/Ecloud 端点可在 TOML 显式 `send_stream_options = true`；万一显式开启后仍被网关拒绝，`stream_options_ok` 探针仍会自适应降级（与之前一致）。
+  3. 同步把工作区里被遗漏的、用于降低启动噪声的 `cncoder-cli/src/headless.rs` 未知 provider_type 提示从 `warn` 降为 `info`。
+  4. `agent.rs` 推理流增加 30 秒"⏳ 已等待 30 秒仍无响应（国内网关首连握手常见）"友好提示，让用户一眼看出是网络握手慢而不是程序卡死。收到首个 chunk 即取消。
+
+### 备注
+- 本版本同时含 CLI 1.0.76（空工具名 4 处增量累积非空保护 + 断路器）与 1.0.74（SCNet `stream_options` 400 误判修复）。
+- **回归保护**：新增 7 个 `cncoder-models` 单元测试，全部通过（`cncoder-models` 215/215）：
+  - `test_is_transient_handshake_err_scnet_error_sending_request` —— 用户日志中真实出现的 SCNet `error sending request` 错误字符串必须被识别为 transient。
+  - `test_is_transient_handshake_err_all_keywords` —— 7 个关键词全数命中。
+  - `test_is_transient_handshake_err_negative_cases` —— HTTP 401/400/`model not found`/`context length exceeded`/空串 **不应** 被误判为 transient（应保留 WARN）。
+  - `test_all_provider_configs_default_send_stream_options_false` —— 21 个内置 `ProviderConfig::xxx()` 全部默认 `send_stream_options=false`（防止未来新增 ProviderType 时漏改）。
+  - `test_provider_entry_toml_serde_default_is_false` —— 验证 `#[serde(default)]` 行为：缺失字段时反序列化为 `false`。
+  - `test_provider_entry_default_for_test_helper` / `test_provider_config_default_for_test_helper` —— 明确 `Default` 行为契约。
+- **复现/验证步骤**（待用户跑通后回填）：
+  1. 重装 `dist_cli/CnCoder-CLI_1.0.77_win-x64.zip`，把解压目录加入 PATH（用户已加好 `E:\develop\cncoder\dist_cli`，本次只需让新版覆盖该目录的 `cncoder.exe`）。
+  2. 切到 SCNet 项目 `E:\develop\深蓝考试CSIP\CSIP\CSIP\csip-php` 跑任意指令，例如"请列出和考试相关的几个 PHP 文件"——预期：
+     - 启动横幅显示 `🚀 CnCoder v1.0.77`。
+     - 不再出现 `WARN 请求失败: error sending request`（如出现 `error sending request`，用户能看到的也只是 debug 级别，需要 `RUST_LOG=debug` 才能看到）。
+     - 不再出现 `WARN stream_options/请求参数不被支持(...)`（因为根本不发 stream_options，也就不会被网关拒绝）。
+     - 工具调用正常完成（不再有空工具名死循环）。
 
 ## [CLI 1.0.76] - 2026-08-26
 

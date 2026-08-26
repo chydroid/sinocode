@@ -4601,6 +4601,26 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 .await
                 .map_err(|e| CoreError::ModelError(e.to_string()))?;
 
+            // 流式"静默等待"友好提示：30 秒内若未收到任何 chunk，输出 ⏳ 让用户
+            // 知道是网络/网关慢而非卡死。收到第一个 chunk 即自动取消。
+            // 这是 UX 提示，不影响数据流；输出到 stderr，UI/GUI 不受影响。
+            let first_chunk_arrived = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let first_chunk_flag = first_chunk_arrived.clone();
+            let cancel_token = self.cancellation_token.clone();
+            let waiting_notice = tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                        if !first_chunk_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!(
+                                "\n⏳ 已等待 30 秒仍无响应（国内网关首连握手常见），正在继续重试，请稍候..."
+                            );
+                        }
+                    }
+                }
+            });
+
             let mut stream_error: Option<String> = None;
             let mut chunk_content = String::new();
             let mut chunk_tool_calls: std::collections::HashMap<u32, ToolCall> =
@@ -4626,6 +4646,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 };
                 match chunk_result {
                     Ok(chunk) => {
+                        first_chunk_arrived.store(true, std::sync::atomic::Ordering::Relaxed);
+                        waiting_notice.abort();
                         for choice in chunk.choices {
                             if let Some(token) = choice.delta.content {
                                 chunk_content.push_str(&token);
