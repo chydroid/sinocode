@@ -8722,14 +8722,236 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             cleaned_text: cleaned,
         })
     }
+    /// 解析 MiniMax 通用 XML 格式的工具调用
+    ///
+    /// 支持三种格式：
+    /// <summary>
+    /// // 格式1 (invoke + parameter 子元素):
+    /// // <minimax:tool_call>
+    /// //   <invoke name="grep_search">
+    /// //     <parameter name="path">xxx</parameter>
+    /// //   </invoke>
+    /// // </minimax:tool_call>
+    /// //
+    /// // 格式2 (tool_name 作为元素名):
+    /// // <minimax:tool_call>
+    /// //   <grep_search>
+    /// //     <parameter name="path">xxx</parameter>
+    /// //   </grep_search>
+    /// // </minimax:tool_call>
+    /// //
+    /// // 格式3 (invoke 内联 JSON):
+    /// // <minimax:tool_call>
+    /// //   <invoke name="grep_search">{"path":"xxx"}</invoke>
+    /// // </minimax:tool_call>
+    /// </summary>
+    fn parse_minimax_generic_format(text: &str) -> Option<ToolCallRecovery> {
+        let start_marker = "<minimax:tool_call>";
+        let end_marker = "</minimax:tool_call>";
 
-    /// 从字符串起始位置提取平衡的 JSON 对象（匹配 { 和 }）
+        let start_pos = text.find(start_marker)?;
+        let end_pos = text.find(end_marker)?;
+        if end_pos <= start_pos + start_marker.len() {
+            return None;
+        }
 
-    /// Parse MiniMax generic XML format tool calls
-    fn parse_minimax_generic_format(_text: &str) -> Option<ToolCallRecovery> {
-        // Stub implementation - to be completed
-        None
+        let block = &text[start_pos + start_marker.len()..end_pos];
+        let mut calls = Vec::new();
+
+        // Format 1 & 3: <invoke name="tool_name">...(<parameter> or inline JSON)
+        let invoke_pattern = regex::Regex::new(
+            r#"<invoke\s+name="([^"]+)"\s*>(.*?)</invoke>"#
+        ).ok()?;
+
+        for invoke_cap in invoke_pattern.captures_iter(block) {
+            let name = invoke_cap.get(1)?.as_str().to_string();
+            let invoke_body = invoke_cap.get(2)?.as_str();
+
+            // Try Format 3: invoke body is inline JSON
+            let trimmed_body = invoke_body.trim();
+            if !trimmed_body.is_empty() && trimmed_body.starts_with("{") {
+                if let Ok(json_args) = serde_json::from_str::<serde_json::Value>(trimmed_body) {
+                    if json_args.is_object() {
+                        calls.push(ToolCall {
+                            id: format!("minimax_{}", uuid::Uuid::new_v4().as_simple()),
+                            call_type: "function".to_string(),
+                            function: FunctionCall {
+                                name: name,
+                                arguments: json_args.to_string(),
+                            },
+                        });
+                        continue;
+                    }
+                }
+            }
+
+            // Format 1: parse <parameter> elements
+            let param_pattern = regex::Regex::new(
+                r#"<parameter\s+name="([^"]+)"\s*>(.*?)</parameter>"#
+            ).ok()?;
+
+            let mut args = serde_json::Map::new();
+            for param_cap in param_pattern.captures_iter(invoke_body) {
+                let param_name = param_cap.get(1)?.as_str().to_string();
+                let param_value = param_cap.get(2)?.as_str().trim().to_string();
+                let value = serde_json::from_str::<serde_json::Value>(&param_value)
+                    .unwrap_or_else(|_| serde_json::Value::String(param_value));
+                args.insert(param_name, value);
+            }
+
+            calls.push(ToolCall {
+                id: format!("minimax_{}", uuid::Uuid::new_v4().as_simple()),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: name,
+                    arguments: serde_json::Value::Object(args).to_string(),
+                },
+            });
+        }
+
+        // Format 2a: <tool_name>...</invoke> (tool name as element, invoke as closing)
+        // MiniMax generic format where tool name is the tag, closing tag is always </invoke>
+        if calls.is_empty() {
+            let named_pattern = regex::Regex::new(
+                r#"<([a-zA-Z_][a-zA-Z0-9_]*)\b[^>]*>(.*?)</invoke>"#
+            ).ok()?;
+
+            for named_cap in named_pattern.captures_iter(block) {
+                let name = named_cap.get(1)?.as_str().to_string();
+                let body = named_cap.get(2)?.as_str();
+
+                // Skip structural elements
+                if name == "invoke" || name == "parameter" || name == "minimax" {
+                    continue;
+                }
+
+                // Must contain <parameter> elements to be a valid tool call
+                let param_pattern = regex::Regex::new(
+                    r#"<parameter\s+name="([^"]+)"\s*>(.*?)</parameter>"#
+                ).ok()?;
+
+                let mut args = serde_json::Map::new();
+                for param_cap in param_pattern.captures_iter(body) {
+                    let param_name = param_cap.get(1)?.as_str().to_string();
+                    let param_value = param_cap.get(2)?.as_str().trim().to_string();
+                    let value = serde_json::from_str::<serde_json::Value>(&param_value)
+                        .unwrap_or_else(|_| serde_json::Value::String(param_value));
+                    args.insert(param_name, value);
+                }
+
+                if !args.is_empty() {
+                    calls.push(ToolCall {
+                        id: format!("minimax_{}", uuid::Uuid::new_v4().as_simple()),
+                        call_type: "function".to_string(),
+                        function: FunctionCall {
+                            name: name,
+                            arguments: serde_json::Value::Object(args).to_string(),
+                        },
+                    });
+                }
+            }
+        }
+
+        // Format 2b: Fallback - <invoke> block without name, first <parameter> value is tool name
+        // Handles malformed format like: <read,
+
+        if calls.is_empty() {
+            let fallback_pattern = regex::Regex::new(
+                r#"<invoke>\s*(.*?)</invoke>"#
+            ).ok()?;
+
+            for fallback_cap in fallback_pattern.captures_iter(block) {
+                let body = fallback_cap.get(1)?.as_str();
+
+                let param_pattern = regex::Regex::new(
+                    r#"<parameter\s+name="([^"]+)"\s*>(.*?)</parameter>"#
+                ).ok()?;
+
+                let mut args = serde_json::Map::new();
+                let mut tool_name = None;
+
+                for (i, param_cap) in param_pattern.captures_iter(body).enumerate() {
+                    let param_name = param_cap.get(1)?.as_str().to_string();
+                    let param_value = param_cap.get(2)?.as_str().trim().to_string();
+                    let value = serde_json::from_str::<serde_json::Value>(&param_value)
+                        .unwrap_or_else(|_| serde_json::Value::String(param_value.clone()));
+
+                    if i == 0 {
+                        tool_name = Some(param_value);
+                    } else {
+                        args.insert(param_name, value);
+                    }
+                }
+
+                if let Some(name) = tool_name {
+                    calls.push(ToolCall {
+                        id: format!("minimax_{}", uuid::Uuid::new_v4().as_simple()),
+                        call_type: "function".to_string(),
+                        function: FunctionCall {
+                            name,
+                            arguments: serde_json::Value::Object(args).to_string(),
+                        },
+                    });
+                }
+            }
+
+            // Try malformed format: <tool_name, <parameter>...</invoke>
+            if calls.is_empty() {
+                let malformed_pattern = regex::Regex::new(
+                    r#"<([a-zA-Z_][a-zA-Z0-9_]*)\s*,\s*[^>]*>(.*?)</invoke>"#
+                ).ok()?;
+
+                for malformed_cap in malformed_pattern.captures_iter(block) {
+                    let name = malformed_cap.get(1)?.as_str().to_string();
+                    let body = malformed_cap.get(2)?.as_str();
+
+                    if name == "invoke" || name == "parameter" || name == "minimax" {
+                        continue;
+                    }
+
+                    let param_pattern = regex::Regex::new(
+                        r#"<parameter\s+name="([^"]+)"\s*>(.*?)</parameter>"#
+                    ).ok()?;
+
+                    let mut args = serde_json::Map::new();
+                    for param_cap in param_pattern.captures_iter(body) {
+                        let param_name = param_cap.get(1)?.as_str().to_string();
+                        let param_value = param_cap.get(2)?.as_str().trim().to_string();
+                        let value = serde_json::from_str::<serde_json::Value>(&param_value)
+                            .unwrap_or_else(|_| serde_json::Value::String(param_value));
+                        args.insert(param_name, value);
+                    }
+
+                    if !args.is_empty() {
+                        calls.push(ToolCall {
+                            id: format!("minimax_{}", uuid::Uuid::new_v4().as_simple()),
+                            call_type: "function".to_string(),
+                            function: FunctionCall {
+                                name,
+                                arguments: serde_json::Value::Object(args).to_string(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
+        let cleaned = format!(
+            "{}{}",
+            &text[..start_pos],
+            &text[end_pos + end_marker.len()..]
+        );
+
+        Some(ToolCallRecovery {
+            calls,
+            cleaned_text: cleaned,
+        })
     }
+
+    /// 从字符串中提取平衡的 JSON 对象
+    ///
+    /// 从第一个 `{` 开始，找到匹配的 `}` 闭合，
+    /// 处理嵌套大括号和字符串内的大括号。
     fn extract_balanced_json(s: &str) -> Option<&str> {
         let bytes = s.as_bytes();
         if bytes.is_empty() || bytes[0] != b'{' {
@@ -10485,6 +10707,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             || content.contains("</minimax:tool_call>")
             || content.contains("<parameter name=")
             || content.contains("<invoke name=")
+            || content.contains("</invoke>")
             || content.contains("<grep_search>")
             || content.contains("<read_file>")
             || content.contains("<search>")
