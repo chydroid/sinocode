@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-cli"
-version = "1.0.79"
+version = "1.0.80"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-gui"
-version = "1.0.146"
+version = "1.0.147"
 dependencies = [
  "axum",
  "base64 0.22.1",

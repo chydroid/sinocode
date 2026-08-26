@@ -7465,6 +7465,24 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             self.session_created_at.format("%Y-%m-%d")
         ));
 
+        // 注入当前实际使用的模型名，避免模型虚构自身身份
+        // 在构建阶段即解析（与 step_infer 的 route 决策一致），使模型能如实回答
+        // "当前用的什么模型 / 你是什么模型" 之类的问题。
+        let resolved_model = match &self.router {
+            Some(router) => {
+                let ui = self.last_user_input.clone().unwrap_or_default();
+                router
+                    .route(&ui)
+                    .map(|(_, m)| m)
+                    .unwrap_or_else(|_| self.model_name().to_string())
+            }
+            None => self.model_name().to_string(),
+        };
+        semi_parts.push(format!(
+            "\n\n[[当前模型]]\n你当前运行使用的模型名称是: {}\n当用户询问\"当前使用的模型\"或\"你是什么模型\"等问题时，请如实回答该名称，不要虚构或臆造其他模型身份。",
+            resolved_model
+        ));
+
         // 移除上一轮注入的系统消息（系统提示词和自主循环提醒），防止重复注入
         // 仅移除开头和结尾的系统消息，保留对话中间的持久系统消息（如记忆注入、策略提示）
         // PERF-BUG-002 修复：用 drain 替代 while remove(0)，避免 O(N²) 复杂度
@@ -15180,6 +15198,46 @@ mod tests {
         // 模型返回最终回复
         let state = agent.handle_event(AgentEvent::FinalResponse).await.unwrap();
         assert_eq!(state, AgentState::Responding);
+    }
+
+    /// 测试：系统提示注入真实模型名，避免模型虚构身份
+    ///
+    /// 用户询问"当前使用的模型名"时，模型应能如实回答。此测试驱动
+    /// step_build_prompt 构建 Prompt，断言系统提示中注入当前模型名标记。
+    #[tokio::test]
+    async fn test_build_prompt_injects_current_model_name() {
+        let provider = MockProvider::new_with_text_response("你好");
+        let mut agent = create_test_agent(provider);
+
+        // 用户发送消息
+        agent
+            .handle_event(AgentEvent::UserMessage("告诉我当前使用的模型名".to_string()))
+            .await
+            .unwrap();
+        // 直接驱动 Prompt 构建
+        agent.step_build_prompt().await.unwrap();
+
+        // 收集所有系统消息内容
+        let sys_prompt: String = agent
+            .messages
+            .iter()
+            .filter(|m| m.role == "system")
+                .map(|m| m.content.as_text())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+        // 系统提示必须包含当前模型标记块
+        assert!(
+            sys_prompt.contains("[[当前模型]]"),
+            "系统提示应包含 [[当前模型]] 标记"
+        );
+        let expected_model = agent.model_name();
+        assert!(
+            sys_prompt.contains(&expected_model),
+            "系统提示应包含实际模型名({})，实际内容:\n----\n{}\n----",
+            expected_model,
+            sys_prompt
+        );
     }
 
     /// 测试带工具调用的流程：Deciding → Executing → BuildingPrompt → ...
