@@ -1545,7 +1545,13 @@ impl ReplSession {
     ///
     /// 支持切换到路由器中注册的任何模型。
     /// 切换模型后，AgentLoop 将被重建以使用新的提供商。
-    fn switch_model(&mut self, model_name: &str) -> anyhow::Result<()> {
+    fn switch_model(&mut self, raw_model: &str) -> anyhow::Result<()> {
+        // 容错：自动去除用户误加的前导短横与空白（如 `--minimax-m2.5` → `minimax-m2.5`）
+        let trimmed = raw_model.trim();
+        let stripped = trimmed.trim_start_matches('-').trim();
+        let corrected = stripped.len() != trimmed.len();
+        let model_name = stripped;
+
         // 检查模型是否在路由器的某个提供商中可用
         let mut found = false;
         for provider_name in self.router.list_providers() {
@@ -1557,16 +1563,23 @@ impl ReplSession {
             }
         }
 
+        if corrected {
+            println!("已移除模型名前的多余符号 \"-\"，实际切换为: {}", model_name);
+        }
+
         if found {
             self.current_model = model_name.to_string();
             // 同时设置路由器的用户覆盖，确保路由到该模型
             self.router.set_user_override(Some(model_name.to_string()));
             println!("已切换模型到: {}", model_name);
         } else {
-            // 即使不在列表中也允许切换（可能是自定义模型）
+            // 即使不在列表中也允许切换（可能是自定义模型），但给出更明确的引导
             self.current_model = model_name.to_string();
             self.router.set_user_override(Some(model_name.to_string()));
-            println!("已切换模型到: {} (注意: 该模型不在提供商的默认可用列表中)", model_name);
+            println!(
+                "已切换模型到: {} ⚠️（该模型名不在任何提供商的可用列表中，若调用失败请用 /models 确认正确名称）",
+                model_name
+            );
         }
 
         // 尝试重建 AgentLoop 以使用新的模型提供商

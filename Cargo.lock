@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-cli"
-version = "1.0.72"
+version = "1.0.73"
 dependencies = [
  "anyhow",
  "chrono",

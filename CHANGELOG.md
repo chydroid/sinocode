@@ -4,7 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.72）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.73）。
+
+## [CLI 1.0.73] - 2026-08-26
+
+### 功能
+- **`/model` 切换模型容错与更明确提示**：自动剥离模型名前误加的前导短横与空白（如 `/model --minimax-m2.5` 会纠正为 `minimax-m2.5` 并提示"已移除多余符号"），避免模型名拼写笔误导致路由找不到模型、绕到其它提供商后报"Authorization格式错误"的迷惑性失败。同时，当目标模型确实不在任何提供商可用列表中时，明确提示"请用 /models 确认正确名称"。
+- 说明：`Authorization格式错误`（HTTP 400）对 mimo 等网关通常是对**非法模型名**的误报响应，而非 Key 失效；已用 curl 实测确认 mimo 与 Ecloud 的 Key 均有效，仅 SCNet Key 需要更换。
+
+### 备注
+- 本版本同时含 **CLI 1.0.72** 的修复：Ecloud/minimax 的 `reasoning` 推理字段经 serde alias 并入 `reasoning_content` 并合并到 thinking，长推理阶段在 CLI/GUI 实时可见，不再"无输出假卡死"（位于 GUI/CLI 共用的 `cncoder-models` crate）。
 
 ## [CLI 1.0.72] - 2026-08-26
 
