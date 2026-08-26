@@ -10493,6 +10493,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
         }
 
+        // 6b. 执行型任务中，模型以提问向用户征求意见/抛选择（问号出现在任意位置，非仅句尾）
+        // 修复：规则 6 只识别「以 ? 结尾」或命中固定提问关键词。但模型常把询问放在句中、
+        // 以建议收尾，如「你希望用哪种方案修复？我推荐方案一…」——这类真正"等用户拿主意"
+        // 的正常停点，因末尾不是 ?、也不含"告诉我/请提供"等关键词，会一路落入规则 7.6
+        // （已调工具但缺规范总结）被判未完成、注入续写提示，循环打扰直到超限收尾异常。
+        // 现在只要模型已动手（tool_call_count>0）、内容合理长度内且任意位置含问号，
+        // 即视为等待用户回答而放行。
+        let has_any_question_mark =
+            content_trimmed.contains('？') || content_trimmed.contains('?');
+        if self.state.tool_call_count > 0 && has_any_question_mark && content_trimmed.len() < 500 {
+            info!("Goal Gate：模型向用户提问征求方案/意见（等待用户输入），允许停止");
+            return GoalGateVerdict::Completed;
+        }
+
         // 7. 用户请求需要工具操作但模型从未调用工具 → 需要继续工作
         // 检查用户原始请求是否包含动作关键词
         if self.state.tool_call_count == 0 {
@@ -16308,6 +16322,35 @@ mod tests {
             verdict,
             GoalGateVerdict::Completed,
             "模型等用户反馈应放行，不应注入续写提示"
+        );
+        assert_eq!(agent.state.goal_gate_react_count, 0, "不应增加续写反应计数");
+    }
+
+    /// 测试 Goal Gate 规则 6b：模型把选择性问题放在句中、以建议收尾 → 等待用户输入放行
+    ///
+    /// 对应真实聊天记录：模型排查完数据库问题后，末尾输出
+    /// 「你希望用哪种方案修复？我推荐**方案一（修复数据库）**来彻底解决问题。」
+    /// ——问号在句中、以句号结尾，不命中「以 ? 结尾」也不含"告诉我/请提供"等关键词，
+    /// 此前会误落规则 7.6 被判「未完成」注入续写提示（Goal Gate 第 1/12 次）。
+    /// 修复后：已动过手（tool_call_count>0）且内容含问号，应视为等待用户选方案而放行。
+    #[tokio::test]
+    async fn test_goal_gate_awaits_user_choice_midtext_question() {
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.config.max_iterations = 50;
+        agent.state.iteration = 2;
+        agent.state.tool_call_count = 5; // 执行类任务，模型已调用过工具
+        agent.messages.push(ChatMessage::user("数据库连不上，帮我看下怎么修复"));
+
+        let content = concat!(
+            "排查结果：数据库配置文件中的 host 字段配置错误，导致连接失败。\n",
+            "你希望用哪种方案修复？我推荐**方案一（修复数据库配置）**来彻底解决问题。"
+        );
+        let verdict = agent.goal_gate_check(&content).await;
+        assert_eq!(
+            verdict,
+            GoalGateVerdict::Completed,
+            "模型以选择性问题征求用户意见应放行，不应注入续写提示"
         );
         assert_eq!(agent.state.goal_gate_react_count, 0, "不应增加续写反应计数");
     }
