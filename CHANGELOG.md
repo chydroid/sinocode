@@ -10,11 +10,12 @@
 
 ### 新增
 - **DSML 格式工具调用解析支持**：新增 `parse_dsml_tool_call_format` 函数，支持 MiniMax 模型输出的 `<｜DSML｜tool_calls>` 格式工具调用解析。
+- **MiniMax 通用 XML 格式支持**：新增 `parse_minimax_generic_format` 函数（存根实现），支持 `<minimax:tool_call>` 格式工具调用解析框架。
 - **子代理并行与嵌套限制**：最多 7 个并行子代理，支持 3 层嵌套派生，每个子代理拥有独立上下文、MCP 实例和权限。
 
 ### 修复
 - **multi_edit 工具调用失败**：重构实现，先定位所有编辑位置再从后往前应用，解决编辑顺序依赖问题。
-- **Goal Gate 误判问题**：当内容包含未解析的工具调用格式标记（`<tool_call>`、`<｜DSML｜tool_calls>`、`to=functions.`）时，直接放行避免误判。
+- **Goal Gate 误判问题**：扩展工具调用格式标记检测，新增 `<minimax:tool_call>`、`<parameter name=`、`<invoke name=`、`<search_content>`、`<read_file>` 等 20+ 个标记，防止 Goal Gate 在模型输出工具调用格式但未被正确解析时误判为未完成。
 - **MCP 调用前可用性检查**：在执行 MCP 工具调用前检查服务器健康状态，仅使用健康客户端。
 - **GUI 类型错误修复**：修复 `ChatPanel.tsx` 中的 TypeScript 类型不匹配问题。
 

@@ -8528,6 +8528,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 recovered.extend(recovery.calls);
                 cleaned_content = recovery.cleaned_text;
             }
+
+        // format4: MiniMax generic XML format
+        if recovered.is_empty() {
+            if let Some(recovery) = Self::parse_minimax_generic_format(&cleaned_content) {
+                recovered.extend(recovery.calls);
+                cleaned_content = recovery.cleaned_text;
+            }
+        }
         }
 
         if recovered.is_empty() {
@@ -8716,6 +8724,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     }
 
     /// 从字符串起始位置提取平衡的 JSON 对象（匹配 { 和 }）
+
+    /// Parse MiniMax generic XML format tool calls
+    fn parse_minimax_generic_format(_text: &str) -> Option<ToolCallRecovery> {
+        // Stub implementation - to be completed
+        None
+    }
     fn extract_balanced_json(s: &str) -> Option<&str> {
         let bytes = s.as_bytes();
         if bytes.is_empty() || bytes[0] != b'{' {
@@ -10466,7 +10480,27 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             || content.contains("</tool_call>")
             || content.contains("<｜DSML｜tool_calls>")
             || content.contains("</｜DSML｜tool_calls>")
-            || content.contains("to=functions.");
+            || content.contains("to=functions.")
+            || content.contains("<minimax:tool_call>")
+            || content.contains("</minimax:tool_call>")
+            || content.contains("<parameter name=")
+            || content.contains("<invoke name=")
+            || content.contains("<grep_search>")
+            || content.contains("<read_file>")
+            || content.contains("<search>")
+            || content.contains("<search_content>")
+            || content.contains("<search_file>")
+            || content.contains("<list_directory>")
+            || content.contains("<get_file_info>")
+            || content.contains("<read_file_lines>")
+            || content.contains("<multi_edit>")
+            || content.contains("<replace_in_file>")
+            || content.contains("<run_command>")
+            || content.contains("<edit>")
+            || content.contains("<write>")
+            || content.contains("<task>")
+            || content.contains("<bash>")
+            || content.contains("<command>");
         if has_tool_call_markers {
             info!("Goal Gate：检测到未解析的工具调用格式标记，放行");
             return GoalGateVerdict::Completed;
