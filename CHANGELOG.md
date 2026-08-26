@@ -4,7 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.73）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.74）。
+
+## [CLI 1.0.74] - 2026-08-26
+
+### 修复
+- **SCNet 等聚合网关的"Authorization格式错误"400 导致 CLI 无法工作的回归（v1.0.71 引入）**：
+  - 根因：SCNet 网关对"不支持的请求参数"（如 `stream_options`）返回的 400，其文案恰好是误导性的 `Authorization格式错误，正确格式为Bearer <APIKey>`。v1.0.71 若错误地把所有含 `authorization` 的报错都当成真认证失败**直接上抛、不再移除 `stream_options` 重试**，使得每次协议携带 `stream_options` 的请求（CLI 每次启动首个请求）必然 400 且不恢复 → CLI 显示"认证失败"却其实与 Key 无关（curl 不带该参数发送全部成功）。
+  - 修复：`provider.rs` 对 400 一律**先移除 `stream_options` 重试一次**，用重试结果区分两种情形——重试成功即确认是参数性问题并禁用 `stream_options`（后续不再报 400）；重试仍失败才判定为认证/凭证类错误并上抛（供上层切换备用提供商）。两个目标兼得：SCNet 恢复正常可用，真坏的 Key 仍会触发备用模型切换。
+  - 说明：本戏修位于 GUI/CLI 共用的 `cncoder-models` crate，GUI 下次构建同样生效。
+  - 诊断依据：curl 实测同一 Key 非流式/流式均 `http=200`，`reasoning_content` 正常递增，证明 Key 有效、问题出在 CLI 请求里的 `stream_options`。
+
+### 备注
+- 本版本同时含 CLI 1.0.73（`/model` 切换容错）与 1.0.72（Ecloud/minimax `reasoning` 合并到 thinking）的修复。
 
 ## [CLI 1.0.73] - 2026-08-26
 

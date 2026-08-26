@@ -1432,43 +1432,24 @@ impl ModelProvider for OpenAiProvider {
         )
         .await;
 
-        // 如果因 stream_options 不被支持而返回 400，移除后重试
+        // 如果因请求参数（如 stream_options）不被支持而返回 400，先移除参数重试一次
         let response = match response_result {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => {
                 let err_msg = format!("{e}");
-                // 认证/凭证类错误（API Key 无效、过期、余额不足等）与 stream_options 无关：
-                // 不应误判为"stream_options 不被支持"而永久禁用该参数，否则连 usage 信息
-                // 都会丢失。保留原始错误信息上抛，便于上层识别为认证失败并切换到
-                // 提供有效 Key 的备用提供商。
-                let lower = err_msg.to_lowercase();
-                let is_auth_failure = lower.contains("authorization")
-                    || err_msg.contains("401")
-                    || err_msg.contains("认证")
-                    || err_msg.contains("鉴权")
-                    || lower.contains("api key")
-                    || err_msg.contains("apikey")
-                    || lower.contains("unauthorized")
-                    || lower.contains("authentication");
-                if is_auth_failure {
-                    tracing::warn!(
-                        "提供商 API 调用的认证/凭证失败（不重试、不触发 stream_options 降级）: {}",
-                        err_msg
-                    );
-                    return Err(e);
-                }
-                // 其余 400：视为 stream_options 等参数不被支持，移除后重试
+                // SCNet 等聚合网关对"不支持的请求参数"(如 stream_options) 会返回误导性的
+                // "Authorization格式错误" 400，其文案看似认证失败、实为参数性问题。
+                // 因此对 400 一律先尝试移除 stream_options 重试一次，以区分两种情况：
+                //
+                //   重试成功 → 确认为参数性问题，禁用 stream_options，后续不再携带；
+                //   重试仍失败 → 再判定是否为认证/凭证类失败并上抛，供上层切换备用提供商。
                 if err_msg.contains("400") || err_msg.contains("Bad Request") {
-                    tracing::warn!(
-                        "stream_options 不被支持({})，移除后重试；后续请求将不再携带这参数",
-                        err_msg
-                    );
-                    // 记录该 provider 不支持 stream_options，此后流式请求不再发送，
+                    // 记录该 provider 疑似不支持 stream_options，此后流式请求不再发送，
                     // 避免每次都触发一次 400 往返。
                     self.stream_options_ok.store(false, Ordering::Relaxed);
                     body.as_object_mut().map(|m| m.remove("stream_options"));
 
-                    tokio::time::timeout(
+                    let retried = tokio::time::timeout(
                         std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
                         request_with_retry(
                             &self.client,
@@ -1476,13 +1457,43 @@ impl ModelProvider for OpenAiProvider {
                             DEFAULT_MAX_RETRIES,
                         ),
                     )
-                    .await
-                    .map_err(|_| {
-                        ModelError::TimeoutError(format!(
-                            "流式推理超时（{}秒）",
-                            STREAM_TIMEOUT_SECS
-                        ))
-                    })??
+                    .await;
+
+                    match retried {
+                        Ok(Ok(resp)) => {
+                            tracing::warn!(
+                                "stream_options/请求参数不被支持({})，移除后重试成功；后续流式请求不再携带该参数",
+                                err_msg
+                            );
+                            resp
+                        }
+                        Ok(Err(e2)) => {
+                            let err2 = format!("{e2}");
+                            let lower2 = err2.to_lowercase();
+                            let is_auth_failure = lower2.contains("authorization")
+                                || err2.contains("401")
+                                || err2.contains("认证")
+                                || err2.contains("鉴权")
+                                || lower2.contains("api key")
+                                || err2.contains("apikey")
+                                || lower2.contains("unauthorized")
+                                || lower2.contains("authentication");
+                            if is_auth_failure {
+                                tracing::warn!(
+                                    "提供商 API 调用的认证/凭证失败（重试后确认，不重试同一坏 Key）: {}",
+                                    err2
+                                );
+                                return Err(e2);
+                            }
+                            return Err(e2);
+                        }
+                        Err(_elapsed) => {
+                            return Err(ModelError::TimeoutError(format!(
+                                "流式推理超时（{}秒）",
+                                STREAM_TIMEOUT_SECS
+                            )));
+                        }
+                    }
                 } else {
                     return Err(e);
                 }
