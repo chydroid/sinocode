@@ -3368,6 +3368,22 @@ fn get_optional_u64_arg(args: &serde_json::Value, key: &str) -> Option<u64> {
     args.get(key).and_then(|v| v.as_u64())
 }
 
+/// 兼容别名与数字/数字字符串的行号参数提取
+///
+/// `read_file_lines` 等工具既接受 `start_line`/`end_line`（推荐命名），也接受模型
+/// 偶会猜用的 `start`/`end` 别名；同时行号既可能是 JSON number 也可能是数字字符串
+/// （部分网关会以字符串序列化）。统一在此处做宽容解析，保证即便命名或类型略有出入，
+/// 也能在首次调用成功，避免"参数名错 → 改参数再调一次"的浪费往返。
+fn get_line_range_arg(args: &serde_json::Value, key: &str) -> Option<usize> {
+    let v = args.get(key)?;
+    let n = match v {
+        serde_json::Value::Number(num) => num.as_u64(),
+        serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    n.map(|n| n as usize)
+}
+
 /// 从 JSON 参数中获取可选布尔值
 fn get_optional_bool_arg(args: &serde_json::Value, key: &str) -> Option<bool> {
     args.get(key).and_then(|v| v.as_bool())
@@ -9778,21 +9794,19 @@ async fn execute_read_file_lines(
         message: "缺少必需参数 path".to_string(),
     })?;
 
-    let start_line = args
-        .get("start_line")
-        .and_then(|v| v.as_u64())
+    let start_line = get_line_range_arg(args, "start_line")
+        .or_else(|| get_line_range_arg(args, "start"))
         .ok_or_else(|| ToolError::InvalidArguments {
             tool: "read_file_lines".to_string(),
-            message: "缺少必需参数 start_line".to_string(),
-        })? as usize;
+            message: "缺少必需参数 start_line（或别名 start）".to_string(),
+        })?;
 
-    let end_line = args
-        .get("end_line")
-        .and_then(|v| v.as_u64())
+    let end_line = get_line_range_arg(args, "end_line")
+        .or_else(|| get_line_range_arg(args, "end"))
         .ok_or_else(|| ToolError::InvalidArguments {
             tool: "read_file_lines".to_string(),
-            message: "缺少必需参数 end_line".to_string(),
-        })? as usize;
+            message: "缺少必需参数 end_line（或别名 end）".to_string(),
+        })?;
 
     if start_line == 0 || end_line == 0 {
         return Err(ToolError::InvalidArguments {
@@ -17542,6 +17556,43 @@ mod tests {
         assert!(content.contains("line4"));
         assert!(!content.contains("line1"), "不应包含第 1 行: {}", content);
         assert!(!content.contains("line5"), "不应包含第 5 行: {}", content);
+    }
+
+    /// read_file_lines 兼容别名 start/end 与数字字符串表示
+    ///
+    /// 回归场景：模型偶会误用 start/end（而非 start_line/end_line），且部分网关把
+    /// 整数字段序列化为字符串。执行端应宽容解析，保证首次调用即成功，避免
+    /// "参数名错 → 改参数再调一次"的浪费往返。
+    #[tokio::test]
+    async fn test_read_file_lines_accepts_start_end_alias_and_strings() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("alias.txt");
+        std::fs::write(&f, "l1\nl2\nl3\nl4\nl5").unwrap();
+
+        let context = test_context(temp_dir.path());
+        // 别名 + 数字字符串形式（对应真实误调用法）
+        let args = serde_json::json!({
+            "path": "alias.txt",
+            "start": "2",
+            "end": "4"
+        });
+        let result = execute_read_file_lines(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("l2"), "应包含第 2 行: {}", content);
+        assert!(content.contains("l3"));
+        assert!(content.contains("l4"));
+        assert!(!content.contains("l1"), "不应包含第 1 行: {}", content);
+        assert!(!content.contains("l5"), "不应包含第 5 行: {}", content);
+
+        // 标准命名 start_line/end_line（数字值）同样正常
+        let args2 = serde_json::json!({
+            "path": "alias.txt",
+            "start_line": 3,
+            "end_line": 3
+        });
+        let result2 = execute_read_file_lines(&args2, &context).await.unwrap();
+        let content2 = result2.content.unwrap();
+        assert!(content2.contains("l3") && !content2.contains("l2"), "标准命名应只含第3行: {}", content2);
     }
 
     /// read_file 文件不存在时给出相似文件建议

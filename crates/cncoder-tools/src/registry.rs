@@ -1090,8 +1090,8 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "文件路径"},
-                    "start_line": {"type": "integer", "description": "起始行号（从 1 开始）"},
-                    "end_line": {"type": "integer", "description": "结束行号（包含）"}
+                    "start_line": {"type": "integer", "description": "起始行号（从 1 开始）。参数名必须是 start_line，不要写成 start"},
+                    "end_line": {"type": "integer", "description": "结束行号（包含，1-based）。参数名必须是 end_line，不要写成 end"}
                 },
                 "required": ["path", "start_line", "end_line"]
             })),

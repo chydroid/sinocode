@@ -4,7 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.81）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.82）。
+
+## [CLI 1.0.82] - 2026-08-26
+
+### 修复
+- **`read_file_lines` 首次调用即用对参数，不再"参数名错 → 改参数再调一次"**：
+  - **现象**：模型调用 `read_file_lines` 时传了 `{"path": "...", "start": 1, "end": 75}`，而工具实际要求 `start_line`/`end_line`，执行端报"缺少必需参数 start_line"，模型只得修正参数再调用一次，浪费一轮。
+  - **根因（两层）**：
+    1. **命名被带偏**：同一功能存在两套命名——原生 `read_file_lines` 用 `start_line`/`end_line`，内置 filesystem MCP 的 `filesystem_read_file_lines` 用 `start`/`end`。模型面对语义相同的 `start`/`start_line` 二选一时偶尔猜错。
+    2. **执行端零容忍**：原生 `execute_read_file_lines` 只认 `start_line`/`end_line` 且只认 JSON number，一旦命名或类型（部分网关把整数序列化为数字字符串）稍有出入就直接报错。
+  - **修复**：
+    1. `execute_read_file_lines` 新增 `get_line_range_arg` 宽容解析：`start_line`/`end_line` 优先，**兼容别名 `start`/`end`**，并同时接受 JSON number 与数字字符串。即便模型命名或类型猜错，**首次调用即成功**。
+    2. 原生 `read_file_lines` schema 参数描述明确标注"参数名必须是 `start_line`，不要写成 `start`"，从源头引导模型一次用对。
+- 影响范围：CLI 与 GUI 共享 `cncoder-tools`，二者同时受益。
+
+### 备注
+- **回归保护**：新增 `test_read_file_lines_accepts_start_end_alias_and_strings`——用别名 `start`/`end` + 数字字符串形式调用 `execute_read_file_lines` 验证成功且行范围正确；标准命名 `start_line`/`end_line` 数字值同样正常。
+- 同一修复已随 GUI 1.0.149 发布。
 
 ## [CLI 1.0.81] - 2026-08-26
 
@@ -183,6 +200,12 @@
 - **`stream_options` 支持状态缓存**（`cncoder-models`）：SCNet 等聚合平台不兼容 OpenAI 流式的 `stream_options: {include_usage:true}` 参数，每次流式请求都会先返回一次 HTTP 400（网关还误报为"Authorization 格式错误"），代码再移除该参数重试成功——功能不失败但每次请求都多一次 400 往返、拖慢响应并刷屏告警。现为 `OpenAiProvider` 增加 `stream_options_ok` 状态缓存：一旦某 provider 因 400 移除该参数重试成功，后续流式请求直接不再携带 `stream_options`，彻底消除多余的 400 往返。
 - **CLI 交互界面美化**：启动欢迎横幅改为居中、上下边框的彩色样式（终端下显示青/黄/灰彩色，管道/重定向时自动退化为纯文本，不外泄转义序列），并新增品牌副标语。为避免终端字体下中英文框线宽度不一致导致的左右边框对不齐，仅保留上下边框、去掉左右竖线。交互模式信息块同步美化：模型名高亮、帮助/退出口令改为可读的提示式展示。
 - **删除国外不可用默认模型 gpt-5.4**：`--model` 默认值由 `gpt-5.4` 改为空（自动模式），并统一了 headless 与交互模式的模型解析逻辑——此前交互模式因比较哨兵写死为 `gpt-4o`、与默认值 `gpt-5.4` 不匹配，导致不传 `--model` 时横幅错显示 `gpt-5.4`。现在不传 `--model` 时自动回退到配置默认提供商的默认模型（如 `DeepSeek-V4-Flash-0731-Event`），不再出现任何 gpt-5.4 字样；显式 `--model X` 仍优先生效。
+
+## [1.0.149] - 2026-08-26
+
+### 修复
+- **`read_file_lines` 首次调用即用对参数**：此前模型常误传 `start`/`end`（工具要求 `start_line`/`end_line`），执行端零容忍直接报错，模型改参数再调一次。现执行端兼容别名 `start`/`end` 并同时接受 JSON number 与数字字符串（`cncoder-tools`，与 CLI 1.0.82 同一修复），schema 描述也明确"参数名必须是 start_line，不要写成 start"。首次调用即成功，不再浪费一轮往返。
+- 回归保护：新增 `test_read_file_lines_accepts_start_end_alias_and_strings`。
 
 ## [1.0.148] - 2026-08-26
 
