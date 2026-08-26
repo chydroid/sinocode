@@ -4,7 +4,29 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.83）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.151）。
+
+## [GUI & CLI 1.0.151] - 2026-08-27
+
+### 新增
+- **DSML 格式工具调用解析支持**：新增 `parse_dsml_tool_call_format` 函数，支持 MiniMax 模型输出的 `<｜DSML｜tool_calls>` 格式工具调用解析。
+- **子代理并行与嵌套限制**：最多 7 个并行子代理，支持 3 层嵌套派生，每个子代理拥有独立上下文、MCP 实例和权限。
+
+### 修复
+- **multi_edit 工具调用失败**：重构实现，先定位所有编辑位置再从后往前应用，解决编辑顺序依赖问题。
+- **Goal Gate 误判问题**：当内容包含未解析的工具调用格式标记（`<tool_call>`、`<｜DSML｜tool_calls>`、`to=functions.`）时，直接放行避免误判。
+- **MCP 调用前可用性检查**：在执行 MCP 工具调用前检查服务器健康状态，仅使用健康客户端。
+- **GUI 类型错误修复**：修复 `ChatPanel.tsx` 中的 TypeScript 类型不匹配问题。
+
+### 移除
+- **清理冗余 Skills**：删除 8 个功能重复或极少使用的 skills（grilling、handoff、wait-what、skill-creator、mcp-builder、gh-fix-ci、gh-address-comments、sentry-triage）。
+
+### 改进
+- **GUI 消息队列**：发送按钮始终可见，支持消息排队等待，停止功能独立至对话标签右键菜单。
+- **子代理系统**：完善嵌套追踪管理，添加最大并行数和嵌套深度常量。
+
+### 备注
+- 代码已推送到 Gitee：https://gitee.com/chydroid/cncoder
 
 ## [CLI 1.0.83] - 2026-08-26
 

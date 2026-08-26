@@ -8522,6 +8522,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
         }
 
+        // 格式3: DSML 格式（MiniMax 模型）<｜DSML｜tool_calls>...</｜DSML｜tool_calls>
+        if recovered.is_empty() {
+            if let Some(recovery) = Self::parse_dsml_tool_call_format(&cleaned_content) {
+                recovered.extend(recovery.calls);
+                cleaned_content = recovery.cleaned_text;
+            }
+        }
+
         if recovered.is_empty() {
             return 0;
         }
@@ -8630,6 +8638,79 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 call_type: "function".to_string(),
                 function: FunctionCall { name, arguments },
             }],
+            cleaned_text: cleaned,
+        })
+    }
+
+    /// 解析 DSML 格式的工具调用（MiniMax 模型格式）
+    ///
+    /// 格式示例：
+    /// ```xml
+    /// <｜DSML｜tool_calls>
+    /// <｜DSML｜invoke name="read_file">
+    /// <｜DSML｜parameter name="file_path" string="true">/path/to/file</｜DSML｜parameter>
+    /// </｜DSML｜invoke>
+    /// </｜DSML｜tool_calls>
+    /// ```
+    fn parse_dsml_tool_call_format(text: &str) -> Option<ToolCallRecovery> {
+        let start_marker = "<｜DSML｜tool_calls>";
+        let end_marker = "</｜DSML｜tool_calls>";
+
+        let start_pos = text.find(start_marker)?;
+        let end_pos = text.find(end_marker)?;
+        if end_pos <= start_pos + start_marker.len() {
+            return None;
+        }
+
+        let block = &text[start_pos + start_marker.len()..end_pos];
+        let mut calls = Vec::new();
+
+        // 解析每个 <｜DSML｜invoke ...>...</｜DSML｜invoke> 块
+        let invoke_pattern = regex::Regex::new(
+            r#"<｜DSML｜invoke\s+name="([^"]+)"\s*>(.*?)</｜DSML｜invoke>"#
+        ).ok()?;
+
+        for invoke_cap in invoke_pattern.captures_iter(block) {
+            let name = invoke_cap.get(1)?.as_str().to_string();
+            let invoke_body = invoke_cap.get(2)?.as_str();
+
+            // 解析 <｜DSML｜parameter name="xxx">value</｜DSML｜parameter>
+            let param_pattern = regex::Regex::new(
+                r#"<｜DSML｜parameter\s+name="([^"]+)"\s*>(.*?)</｜DSML｜parameter>"#
+            ).ok()?;
+
+            let mut args = serde_json::Map::new();
+            for param_cap in param_pattern.captures_iter(invoke_body) {
+                let param_name = param_cap.get(1)?.as_str().to_string();
+                let param_value = param_cap.get(2)?.as_str().trim().to_string();
+                // 尝试解析为 JSON 值，失败则作为字符串
+                let value = serde_json::from_str::<serde_json::Value>(&param_value)
+                    .unwrap_or_else(|_| serde_json::Value::String(param_value));
+                args.insert(param_name, value);
+            }
+
+            calls.push(ToolCall {
+                id: format!("dsml_{}", uuid::Uuid::new_v4().as_simple()),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name,
+                    arguments: serde_json::Value::Object(args).to_string(),
+                },
+            });
+        }
+
+        if calls.is_empty() {
+            return None;
+        }
+
+        let cleaned = format!(
+            "{}{}",
+            &text[..start_pos],
+            &text[end_pos + end_marker.len()..]
+        );
+
+        Some(ToolCallRecovery {
+            calls,
             cleaned_text: cleaned,
         })
     }
@@ -10379,6 +10460,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 7. 用户请求需要工具操作但模型从未调用工具 → NeedsMoreWork
     /// 8. 默认 → Completed
     async fn goal_gate_heuristic_check(&mut self, content: &str) -> GoalGateVerdict {
+        // 0. 内容包含未解析的工具调用格式标记 → 放行（让工具调用解析逻辑处理）
+        // 防止 Goal Gate 在模型输出工具调用格式但未被正确解析时误判为未完成
+        let has_tool_call_markers = content.contains("<tool_call>")
+            || content.contains("</tool_call>")
+            || content.contains("<｜DSML｜tool_calls>")
+            || content.contains("</｜DSML｜tool_calls>")
+            || content.contains("to=functions.");
+        if has_tool_call_markers {
+            info!("Goal Gate：检测到未解析的工具调用格式标记，放行");
+            return GoalGateVerdict::Completed;
+        }
+
         // 1. 反应次数超限 → 强制停止
         if self.state.goal_gate_react_count >= MAX_GOAL_REACT {
             warn!(
