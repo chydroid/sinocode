@@ -2685,9 +2685,30 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.router.as_ref()
     }
 
-    /// 尝试因模型病态（超时/循环）进行模型恢复
+    /// 判断错误是否为认证/凭证类错误（API Key 无效、过期、余额不足等）。
     ///
-    /// 当模型长时间无正文输出时（仅思考/工具调用），此方法尝试：
+    /// 此类错误重试同一模型毫无意义（同样的坏 Key 会再次失败），
+    /// 应切换到能提供有效 Key 的备用提供商/模型（see try_model_recovery）。
+    fn is_auth_error(&self, msg: &str) -> bool {
+        let m = msg.to_lowercase();
+        m.contains("authorization")
+            || msg.contains("401")
+            || msg.contains("认证")
+            || msg.contains("鉴权")
+            || m.contains("api key")
+            || msg.contains("apikey")
+            || m.contains("unauthorized")
+            || m.contains("authentication")
+            || msg.contains("凭证")
+            || msg.contains("余额")
+            || (m.contains("invalid") && m.contains("key"))
+            || m.contains("insufficient balance")
+    }
+
+    /// 尝试因模型病态（超时/循环/认证失败等原因）进行模型恢复
+    ///
+    /// 当模型长时间无正文输出时（仅思考/工具调用），或单次推理直接抛错
+    /// （如 API Key 认证失败），此方法尝试：
     /// 1. 获取当前使用的模型
     /// 2. 从路由器配置中找到备选模型（simple ↔ complex）
     /// 3. 如果备选模型可用且不同，强制切换到备选模型
@@ -6617,6 +6638,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             self.state.error_message = Some(msg);
                             self.state.state = AgentState::Error;
                             continue;
+                        }
+
+                        // 认证/凭证类错误（API Key 无效、过期、余额不足等）：
+                        // 重试同一模型毫无意义（同样的坏 Key 会再次失败），直接尝试
+                        // 切换到备用模型（simple ↔ complex，往往落在另一提供商），
+                        // 避免任务因单个提供商死 Key 而整个无法工作。
+                        if self.is_auth_error(&msg) && !self.model_recovery_attempted {
+                            if self.try_model_recovery("API Key 无效或过期（认证失败）").await {
+                                info!("认证失败触发模型切换，回退到备用模型后重试");
+                                self.transition_to(AgentState::BuildingPrompt, None);
+                                continue;
+                            }
+                            // 认证失败且无可切换备用模型 → 走 attempt_task_retry，
+                            // 会被判定为"不可重试"并进入 Error 状态，给出明确失败提示。
                         }
 
                         // 尝试任务级重试（双层重试 Layer 2）

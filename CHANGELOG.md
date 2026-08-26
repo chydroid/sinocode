@@ -4,7 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.70）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.71）。
+
+## [CLI 1.0.71] - 2026-08-26
+
+### 修复
+- **修复提供商 API Key 无效/过期导致 CLI 完全无法工作**：
+  - `provider.rs`：认证/凭证类错误（如 SCNet 返回 `Authorization格式错误`）此前被误判为 `stream_options` 不支持而触发降级，既掩盖了真实的认证失败，还会永久禁用 `stream_options`（丢失 usage 信息）。现改为：认证类错误不会误禁用 `stream_options`，并保留原始错误上抛。
+  - `agent.rs`：新增 `is_auth_error` 判定，认证失败时不再重试同一盏坏 Key（重试无意义），而是直接切换到备用模型（`simple ↔ complex`，往往落在另一提供商，如 mimo/Ecloud）。任务因单个提供商死 Key 卡住的问题得以解决。
+- 备注：本修复位于 GUI/CLI 共用的 `cncoder-core` / `cncoder-models` crate，GUI 下次构建发行版同样生效。
 
 ## [CLI 1.0.70] - 2026-08-26
 

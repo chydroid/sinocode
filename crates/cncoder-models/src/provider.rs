@@ -1437,6 +1437,27 @@ impl ModelProvider for OpenAiProvider {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => {
                 let err_msg = format!("{e}");
+                // 认证/凭证类错误（API Key 无效、过期、余额不足等）与 stream_options 无关：
+                // 不应误判为"stream_options 不被支持"而永久禁用该参数，否则连 usage 信息
+                // 都会丢失。保留原始错误信息上抛，便于上层识别为认证失败并切换到
+                // 提供有效 Key 的备用提供商。
+                let lower = err_msg.to_lowercase();
+                let is_auth_failure = lower.contains("authorization")
+                    || err_msg.contains("401")
+                    || err_msg.contains("认证")
+                    || err_msg.contains("鉴权")
+                    || lower.contains("api key")
+                    || err_msg.contains("apikey")
+                    || lower.contains("unauthorized")
+                    || lower.contains("authentication");
+                if is_auth_failure {
+                    tracing::warn!(
+                        "提供商 API 调用的认证/凭证失败（不重试、不触发 stream_options 降级）: {}",
+                        err_msg
+                    );
+                    return Err(e);
+                }
+                // 其余 400：视为 stream_options 等参数不被支持，移除后重试
                 if err_msg.contains("400") || err_msg.contains("Bad Request") {
                     tracing::warn!(
                         "stream_options 不被支持({})，移除后重试；后续请求将不再携带这参数",
