@@ -4,7 +4,38 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.74）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.76）。
+
+## [CLI 1.0.76] - 2026-08-26
+
+### 修复
+- **彻底修复"模型返回空工具名 → 跳过执行 → 死循环卡死"（SCNet/DeepSeek 实测复现并验证）**：
+  - 背景：v1.0.75 只在 `agent.rs` 的 `infer_stream`（交互/完整 AgentLoop 路径）修复了空名覆盖，但用户在命令行 `cncoder --prompt`（headless 路径）仍复现"工具未注册/Doom Loop 空工具 '' 反复调用"，说明同类 bug 存在于多处独立的流式工具调用累积逻辑，修一处不够。
+  - 根因（curl 实测 SCNet 流式原始数据确认）：SCNet/DeepSeek 流式返回工具调用时，首块带 `id` + `function.name`（如 `read_file`），**随后各增量块 `function.name` 均为 `""` 空串**；四处累积循环都用 `if let Some(name) = delta.name { entry.function.name = name; }` 直接覆盖，空串把已累积的有效名覆盖成空。`id` 同理。最终工具名/ID 为空 → 无法执行 → 反复反馈 → 死循环，直至触发服务端 429/认证 400 卡死。
+  - 修复：在**全部 4 处**独立的工具调用增量累积点加上非空保护 `if !name.is_empty()`（`id` 同理），空串增量不再覆盖有效值。涉及：
+    - `cncoder-core/src/agent.rs`（`infer_stream`，CLI/GUI 交互完整循环）——v1.0.75 已修，本版保留；
+    - `cncoder-core/src/agent.rs`（另一处流式累积，子代理/批处理路径）——本版修复；
+    - `cncoder-cli/src/headless.rs`（`--prompt` 单次执行）——本版修复；
+    - `cncoder-cli/src/main.rs`（流式推理辅助路径）——本版修复；
+    - `cncoder-cli/src/tui.rs`（流式显示路径）——本版修复。
+  - 验证：`target/debug/cncoder.exe --prompt` 在隔离项目复现空名死循环后，修复版再次实测——工具名全部正确解析（`read_file`/`mcp__builtin_filesystem__read_file`/`run_command`/`ask_user`），不再出现"工具未注册/Doom Loop 空工具 ''"，并完整走通"调用 `search_files` 定位 → `read_file` 读取 → 报告文件内容 `hello world from e2e`"的成功链路。
+- **新增空工具名断路器（防御纵深）**：`agent.rs` 主循环会对"工具调用全部为空名/空ID 且无正文"的响应计数（`consecutive_empty_tool_runs`）；连续出现时注入一次明确纠正指令，超过 2 次即终止并给出"请切换模型/提供商重试"的可执行提示。即便将来某个提供商/模型原生返回畸形工具调用，也不会再陷入无休止反馈循环耗尽速率/认证配额。仅在异常的"全空工具"响应下触发，正常流不受影响。
+- 说明：核心修复位于 GUI/CLI 共用的 `cncoder-core` crate，GUI 下次构建同样生效，不会破坏 GUI（`cncoder-server` 复用 AgentLoop，不自行累积工具调用增量）。
+
+### 备注
+- 本版本同时含 CLI 1.0.75（agent 主循环空名覆盖修复）与 1.0.74（SCNet `stream_options` 400 误判修复）。
+
+## [CLI 1.0.75] - 2026-08-26
+
+### 修复
+- **SCNet/DeepSeek 流式工具调用被空 name 增量覆盖，导致"模型返回空工具名"死循环、任务卡死**：
+  - 现象：v1.0.74 已能移除 `stream_options` 重试成功，但随后持续刷 `WARN 模型返回空工具名（tool_call_id=），跳过执行`，模型反复返回空工具名，agent 反复 push 反馈 → 死循环，直到触发限流/认证失败卡死。
+  - 根因：`agent.rs` 流式 tool_call 增量合并处 `if let Some(name) = delta.name { entry.function.name = name; }` ——只要 `name` 是 `Some` 就覆盖，**包括空字符串**。SCNet/DeepSeek 流式返回工具调用时，后续 chunk 的 `name` 字段常为 `Some("")`，把先前已累积的非空 name 覆盖成空，最终工具名为空 → 被"空工具名防护"跳过 → 死循环。`id` 同理。
+  - 修复：仅在 `id`/`name` **非空**时才覆盖已累积值（`if !name.is_empty()`），空串增量不再覆盖。与后续合并到 `accumulated_tool_calls` 的既有非空判断保持一致。
+  - 说明：本修复位于 GUI/CLI 共用的 `cncoder-core` crate，GUI 下次构建同样生效，不会破坏 GUI。
+
+### 备注
+- 本版本同时含 CLI 1.0.74（SCNet 网关 `stream_options` 400 误判修复）、1.0.73（`/model` 容错）、1.0.72（Ecloud/minimax `reasoning` 合并到 thinking）。
 
 ## [CLI 1.0.74] - 2026-08-26
 

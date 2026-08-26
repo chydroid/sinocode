@@ -1508,10 +1508,14 @@ impl ReplSession {
                                     });
 
                                 if let Some(id) = delta.id {
-                                    entry.id = id;
+                                    if !id.is_empty() {
+                                        entry.id = id;
+                                    }
                                 }
                                 if let Some(name) = delta.name {
-                                    entry.function.name = name;
+                                    if !name.is_empty() {
+                                        entry.function.name = name;
+                                    }
                                 }
                                 if let Some(args) = delta.arguments {
                                     entry.function.arguments.push_str(&args);

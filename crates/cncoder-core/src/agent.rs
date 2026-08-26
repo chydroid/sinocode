@@ -3888,6 +3888,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let mut final_message = String::new();
         let mut success = true;
 
+        // 断路器：连续"仅空工具名/空ID 且无正文"响应计数。
+        // 防止模型因协议缺陷反复返回空工具调用，陷入"跳过→反馈→再返回"死循环（耗尽速率/认证配额）
+        let mut consecutive_empty_tool_runs: u32 = 0;
+
         // Agent 循环：推理 → 工具调用 → 推理 → ...
         for i in 0..self.config.max_iterations {
             // E4: 取消令牌检查 — 允许外部优雅取消推理循环
@@ -4176,6 +4180,36 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     continue;
                 }
             };
+
+            // 断路器：模型返回的工具调用全部为空名/空ID 且无正文 → 视为协议缺陷。
+            // 连续出现时注入纠正，仍无效则终止，避免"空工具名跳过→反馈→再返回"死循环。
+            let all_empty_tools = !tool_calls.is_empty()
+                && tool_calls.iter().all(
+                    |tc| tc.function.name.trim().is_empty() || tc.id.trim().is_empty(),
+                )
+                && content.trim().is_empty();
+            if all_empty_tools {
+                consecutive_empty_tool_runs += 1;
+                if consecutive_empty_tool_runs >= 3 {
+                    warn!(
+                        "模型连续 {} 轮返回空工具名/空ID，终止以避免死循环",
+                        consecutive_empty_tool_runs
+                    );
+                    final_message = "模型连续多次返回空工具名/空ID（流式工具调用未能正确解析），无法继续执行。请切换模型或提供商后重试。".to_string();
+                    success = false;
+                    break;
+                }
+                warn!(
+                    "模型返回空工具名/空ID 的工具调用（第 {} 次），注入纠正后重试",
+                    consecutive_empty_tool_runs
+                );
+                self.messages.push(ChatMessage::user(
+                    "【系统纠正】你上一轮返回的工具调用缺少工具名或 ID，属于无效调用。\
+                     请基于本对话实际可用的工具名重新发起有效的工具调用；若无需调用工具，请直接用文字回答用户。",
+                ));
+                continue;
+            }
+            consecutive_empty_tool_runs = 0;
 
             // 清洗模型退化输出的空链接引用伪语法与 U+FFFC（见 strip_empty_link_refs 注释）
             let history_content = Self::strip_empty_link_refs(&content);
@@ -4610,10 +4644,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                             },
                                         });
                                     if let Some(id) = delta.id {
-                                        entry.id = id;
+                                        if !id.is_empty() {
+                                            entry.id = id;
+                                        }
                                     }
                                     if let Some(name) = delta.name {
-                                        entry.function.name = name;
+                                        if !name.is_empty() {
+                                            entry.function.name = name;
+                                        }
                                     }
                                     if let Some(args) = delta.arguments {
                                         entry.function.arguments.push_str(&args);
@@ -12900,10 +12938,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     });
 
                                 if let Some(id) = delta.id {
-                                    entry.id = id;
+                                    if !id.is_empty() {
+                                        entry.id = id;
+                                    }
                                 }
                                 if let Some(name) = delta.name {
-                                    entry.function.name = name;
+                                    if !name.is_empty() {
+                                        entry.function.name = name;
+                                    }
                                 }
                                 if let Some(args) = delta.arguments {
                                     entry.function.arguments.push_str(&args);
