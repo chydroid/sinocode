@@ -76,6 +76,10 @@ const zhCN = {
   "chat.images_attached": "张图像已附加",
   "chat.remove_image": "移除图像",
   "chat.paste_image": "粘贴图像",
+  "chat.stop_in_tab": "停止生成",
+  "chat.stop_in_tab_tooltip": "当前会话正在生成，点击停止",
+  "chat.tab_menu.stop": "停止生成",
+  "chat.tab_menu.stop_tooltip": "停止当前会话的生成任务",
 
   // 审批
   "chat.approval.title": "需要审批的操作：",

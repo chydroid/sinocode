@@ -1427,6 +1427,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const slashCommandsRef = useRef<{ name: string; desc: string; category: string }[] | null>(null);
   const isMountedRef = useRef(true);
   const virtuosoRef = useRef<React.ComponentRef<typeof Virtuoso> | null>(null);
+  // 待发送消息队列（Agent运行时可继续发送消息，按顺序排队等待）
+  const [pendingMessages, setPendingMessages] = useState<{ text: string; images: PastedImage[] }[]>([]);
+  void pendingMessages;
+  const pendingMessagesRef = useRef<{ text: string; images: PastedImage[] }[]>([]);
   // 跟踪最新的 loadSession 请求，防止快速切换会话时旧请求的 resume_session 后端调用
   // 覆盖新请求的结果（竞态条件：A 先发起、后完成，但 B 已是当前会话）。
   const latestLoadSessionIdRef = useRef<string | null>(null);
@@ -1643,6 +1647,37 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       }
     };
   }, []);
+
+  // 监控 Agent 状态：当 Agent 完成任务时，自动发送队列中的下一条消息
+  useEffect(() => {
+    if (!agent.isRunning && pendingMessagesRef.current.length > 0) {
+      const next = pendingMessagesRef.current.shift();
+      if (next) {
+        pendingMessagesRef.current = [...pendingMessagesRef.current];
+        setPendingMessages([...pendingMessagesRef.current]);
+        // 自动发送下一条
+        agent.clearEvents();
+        const targetSessionId = activeSessionId;
+        const imagesToSend = next.images.map(({ media_type, data }) => ({ media_type, data }));
+        
+        // 清空输入框
+        setInput("");
+        setPastedImages([]);
+        if (textareaRef.current) {
+          textareaRef.current.style.height = "auto";
+        }
+
+        setSessions((prev) =>
+          prev.map((s) => (s.id === targetSessionId ? { ...s, isLoading: true, streamingAssistant: null } : s))
+        );
+
+        agent.sendMessage(next.text, selectedModel, imagesToSend).catch((err) => {
+          console.error("队列消息发送失败:", err);
+          toast("error", `队列消息发送失败: ${err}`);
+        });
+      }
+    }
+  }, [agent.isRunning, agent, activeSessionId, selectedModel]);
 
   // 提示词优化：调用后端 optimize_prompt，用 LLM 重写当前输入
   const handleOptimizePrompt = useCallback(async () => {
@@ -2299,6 +2334,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         };
       })
     );
+    // 清空前端待发送队列
+    if (pendingMessagesRef.current.length > 0) {
+      pendingMessagesRef.current = [];
+      setPendingMessages([]);
+      toast("info", "已清空待发送消息队列");
+    }
     agent.stopInference();
   }, [activeSessionId, agent]);
 
@@ -2319,11 +2360,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       );
     };
 
-    // 正在运行时禁止发送，并在对话窗口显示提示
-    if (agent.isRunning) {
-      showErrorInChat("正在处理上一个请求，请稍候或点击停止按钮后再发送。");
-      return;
-    }
     // 回放进行中禁止发送
     if (replay) {
       toast("warning", t("chat.replay.in_progress"));
@@ -2334,6 +2370,15 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       showErrorInChat(
         "无配置好的大模型提供商。请先在设置中配置一个提供商并点击「测试连接」成功后再发送消息。"
       );
+      return;
+    }
+
+    // 如果 Agent 正在运行，将消息添加到队列
+    if (agent.isRunning) {
+      const newPending = [...pendingMessagesRef.current, { text: trimmed, images: pastedImages }];
+      pendingMessagesRef.current = newPending;
+      setPendingMessages(newPending);
+      toast("info", `消息已加入队列（共 ${newPending.length} 条），当前任务完成后将自动发送`);
       return;
     }
 
@@ -3170,7 +3215,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           )}
       </div>
 
-      {/* 会话标签右键菜单（导出会话） */}
+      {/* 会话标签右键菜单（导出会话 + 停止生成） */}
       {tabContextMenu && (
         <>
           {/* 点击遮罩关闭菜单 */}
@@ -3189,6 +3234,20 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             <div className="px-3 py-1.5 text-xs text-text-tertiary border-b border-border">
               {t("chat.export.title").replace("{title}", tabContextMenu.session.title || "D")}
             </div>
+            {/* 停止生成选项 - 仅当该会话正在运行时显示 */}
+            {agent.isRunning && tabContextMenu.session.id === activeSessionId && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleStopInference();
+                  setTabContextMenu(null);
+                }}
+                className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-sm text-accent hover:bg-surface-hover transition-colors"
+              >
+                <FiSquare className="w-4 h-4" />
+                {t("chat.tab_menu.stop")}
+              </button>
+            )}
             <button
               onClick={(e) => {
                 e.stopPropagation();
@@ -3704,36 +3763,28 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               >
                 <FiMic className="w-4 h-4" />
               </button>
-              {/* 发送 / 停止按钮（右簇最右） */}
-              {agent.isRunning ? (
-                <button
-                  onClick={handleStopInference}
-                  className="btn-danger p-1.5"
-                  title={t("chat.stop_generation")}
-                  aria-label={t("chat.stop_generation")}
-                >
-                  <FiSquare className="w-4 h-4" />
-                </button>
-              ) : replay ? (
-                <button
-                  onClick={stopReplay}
-                  className="btn-danger p-1.5"
-                  title={t("chat.replay.stop_tooltip")}
-                  aria-label={t("chat.replay.stop_tooltip")}
-                >
-                  <FiSquare className="w-4 h-4" />
-                </button>
-              ) : (
-                <button
-                  onClick={handleSend}
-                  disabled={!input.trim() && pastedImages.length === 0}
-                  className="btn-primary p-1.5"
-                  title={!input.trim() && pastedImages.length === 0 ? t("chat.enter_message") : t("chat.send.tooltip")}
-                  aria-label={!input.trim() && pastedImages.length === 0 ? t("chat.enter_message") : t("chat.send")}
-                >
-                  <FiSend className="w-4 h-4" />
-                </button>
-              )}
+              {/* 发送按钮（始终显示） */}
+              <button
+                onClick={replay ? stopReplay : handleSend}
+                disabled={!replay && !input.trim() && pastedImages.length === 0}
+                className={replay ? "btn-danger p-1.5" : "btn-primary p-1.5"}
+                title={
+                  replay
+                    ? t("chat.replay.stop_tooltip")
+                    : !input.trim() && pastedImages.length === 0
+                    ? t("chat.enter_message")
+                    : t("chat.send.tooltip")
+                }
+                aria-label={
+                  replay
+                    ? t("chat.replay.stop_tooltip")
+                    : !input.trim() && pastedImages.length === 0
+                    ? t("chat.enter_message")
+                    : t("chat.send")
+                }
+              >
+                {replay ? <FiSquare className="w-4 h-4" /> : <FiSend className="w-4 h-4" />}
+              </button>
             </div>
           </div>
         </div>

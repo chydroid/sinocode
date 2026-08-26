@@ -4880,7 +4880,11 @@ async fn execute_replace_lines(
 /// - edits (必须): 编辑操作列表，每个元素包含 old_text / new_text / occurrence (可选)
 ///
 /// 原子性保证：所有编辑全部成功才写入文件；任意一个编辑失败则整体回滚（不修改文件）。
-/// 返回成功应用的编辑数及每处编辑的位置摘要。
+///
+/// 实现策略：
+/// 1. 先在原始内容中计算所有编辑的目标位置（一次性定位，避免前面编辑改变后面编辑的位置）
+/// 2. 按位置从后往前应用编辑（避免前面编辑导致后面编辑位置偏移）
+/// 3. 任意编辑失败则整体回滚（文件未修改）
 async fn execute_multi_edit(
     args: &serde_json::Value,
     context: &ToolContext,
@@ -4909,19 +4913,28 @@ async fn execute_multi_edit(
     let full_path = resolve_path(file, context)?;
 
     // 读取文件内容（文件必须存在）
-    let mut content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+    let original_content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "multi_edit".to_string(),
             message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
         }
     })?;
 
-    // 原子性保证：只在所有编辑成功后才写入文件，任意失败时直接返回错误（content 是局部变量，文件未修改）
+    // ── 阶段一：在原始内容中定位所有编辑的目标位置 ──
+    // 先计算所有位置，避免前面编辑改变后面编辑的 occurrence 定位
+    #[derive(Debug)]
+    struct PlannedEdit {
+        edit_idx: usize,
+        old_text: String,
+        new_text: String,
+        pos: usize,
+        end: usize,
+        line_no: usize,
+        occurrence: usize,
+    }
 
-    let mut applied_count: usize = 0;
-    let mut details: Vec<String> = Vec::new();
+    let mut planned_edits: Vec<PlannedEdit> = Vec::new();
 
-    // 依次应用每个编辑
     for (idx, edit) in edits.iter().enumerate() {
         let old_text = edit
             .get("old_text")
@@ -4948,7 +4961,7 @@ async fn execute_multi_edit(
 
         let occurrence = edit.get("occurrence").and_then(|v| v.as_u64());
 
-        if let Some(n) = occurrence {
+        let (pos, occ) = if let Some(n) = occurrence {
             // 指定 occurrence：只替换第 N 次出现（1-based）
             if n == 0 {
                 return Err(ToolError::InvalidArguments {
@@ -4958,95 +4971,131 @@ async fn execute_multi_edit(
             }
             let n = n as usize;
 
-            // 计算第 N 次出现的字节位置
+            // 计算第 N 次出现的位置
             let mut found_pos: Option<usize> = None;
             let mut search_from = 0usize;
             let mut count = 0usize;
-            // 钳制 search_from 到有效字符边界，防止多字节字符中间切片 panic
-            search_from = clamp_to_char_boundary(&content, search_from, true);
-            while let Some(pos) = content[search_from..].find(old_text) {
+            while let Some(p) = original_content[search_from..].find(old_text) {
                 count += 1;
                 if count == n {
-                    found_pos = Some(search_from + pos);
+                    found_pos = Some(search_from + p);
                     break;
                 }
-                // 跳过本次匹配，继续搜索（避免重叠匹配导致死循环）
-                search_from = search_from + pos + old_text.len();
-                // 钳制到有效字符边界，防止多字节字符中间切片 panic
-                search_from = clamp_to_char_boundary(&content, search_from, true);
-                if search_from >= content.len() {
+                // 跳过本次匹配，继续搜索
+                search_from = search_from + p + old_text.len();
+                if search_from >= original_content.len() {
                     break;
                 }
             }
 
             match found_pos {
-                Some(pos) => {
-                    let pos = clamp_to_char_boundary(&content, pos, true);
-                    let end = pos + old_text.len();
-                    let end = clamp_to_char_boundary(&content, end, false);
-                    // 验证位置有效性，防止 replace_range panic
-                    if pos >= end || !content.is_char_boundary(pos) || !content.is_char_boundary(end) {
-                        return Err(ToolError::ExecutionFailed {
-                            tool: "multi_edit".to_string(),
-                            message: format!(
-                                "edits[{}]: 替换位置无效 pos={}, end={}, content_len={}",
-                                idx, pos, end, content.len()
-                            ),
-                        });
-                    }
-                    // 计算行号（用于摘要）——clamp 后再切片，防止多字节字符中间 panic
-                    let line_no = content[..pos].matches('\n').count() + 1;
-                    content.replace_range(pos..end, new_text);
-                    applied_count += 1;
-                    details.push(format!(
-                        "  #{}: 第 {} 次出现 (行 ~{}) 替换 {} → {} 字符",
-                        idx + 1,
-                        n,
-                        line_no,
-                        old_text.len(),
-                        new_text.len()
-                    ));
-                }
+                Some(p) => (p, n),
                 None => {
-                    // 原子性失败：返回错误，不写入文件
-                    let total = content.matches(old_text).count();
+                    let total = original_content.matches(old_text).count();
                     return Err(ToolError::ExecutionFailed {
                         tool: "multi_edit".to_string(),
                         message: format!(
                             "edits[{}]: 文件中只找到 {} 处 'old_text'，无法替换第 {} 次出现（原子性失败，文件未修改）",
-                            idx,
-                            total,
-                            n
+                            idx, total, n
                         ),
                     });
                 }
             }
         } else {
-            // 未指定 occurrence：替换所有出现
-            let total = content.matches(old_text).count();
-            if total == 0 {
-                // 原子性失败
-                return Err(ToolError::ExecutionFailed {
-                    tool: "multi_edit".to_string(),
-                    message: format!(
-                        "edits[{}]: 文件中未找到 'old_text'（原子性失败，文件未修改）",
-                        idx
-                    ),
-                });
+            // 未指定 occurrence：替换第一处（保持向后兼容）
+            match original_content.find(old_text) {
+                Some(p) => (p, 1),
+                None => {
+                    return Err(ToolError::ExecutionFailed {
+                        tool: "multi_edit".to_string(),
+                        message: format!(
+                            "edits[{}]: 文件中未找到 'old_text'（原子性失败，文件未修改）",
+                            idx
+                        ),
+                    });
+                }
             }
-            content = content.replace(old_text, new_text);
-            applied_count += 1;
-            details.push(format!(
-                "  #{}: 替换所有 {} 处，每处 {} → {} 字符",
-                idx + 1,
-                total,
-                old_text.len(),
-                new_text.len()
-            ));
+        };
+
+        // 验证位置有效性
+        if pos >= original_content.len() || !original_content.is_char_boundary(pos) {
+            return Err(ToolError::ExecutionFailed {
+                tool: "multi_edit".to_string(),
+                message: format!(
+                    "edits[{}]: 替换位置无效 pos={}, content_len={}",
+                    idx, pos, original_content.len()
+                ),
+            });
         }
+        let end = pos + old_text.len();
+        if end > original_content.len() || !original_content.is_char_boundary(end) {
+            return Err(ToolError::ExecutionFailed {
+                tool: "multi_edit".to_string(),
+                message: format!(
+                    "edits[{}]: 替换结束位置无效 end={}, content_len={}",
+                    idx, end, original_content.len()
+                ),
+            });
+        }
+
+        let line_no = original_content[..pos].matches('\n').count() + 1;
+
+        planned_edits.push(PlannedEdit {
+            edit_idx: idx,
+            old_text: old_text.to_string(),
+            new_text: new_text.to_string(),
+            pos,
+            end,
+            line_no,
+            occurrence: occ,
+        });
     }
 
-    // R9-F2: 所有编辑成功后写入文件（使用原子写入，防止崩溃导致半截文件）
+    // ── 阶段二：按位置从后往前应用编辑（避免位置偏移） ──
+    // 按 pos 降序排序
+    planned_edits.sort_by(|a, b| b.pos.cmp(&a.pos));
+
+    let mut content = original_content.clone();
+    let mut applied_count: usize = 0;
+    let mut details: Vec<String> = Vec::new();
+
+    for edit in &planned_edits {
+        // 重新验证位置在当前 content 中是否仍然有效（理论上应该有效，因为从后往前应用）
+        if edit.pos >= content.len() || edit.end > content.len() {
+            return Err(ToolError::ExecutionFailed {
+                tool: "multi_edit".to_string(),
+                message: format!(
+                    "edits[{}]: 应用编辑时位置无效 pos={}, end={}, content_len={}（可能因前面的编辑导致位置变化）",
+                    edit.edit_idx, edit.pos, edit.end, content.len()
+                ),
+            });
+        }
+
+        // 验证 old_text 在目标位置是否匹配（防止重叠编辑冲突）
+        let actual_text = &content[edit.pos..edit.end];
+        if actual_text != edit.old_text {
+            return Err(ToolError::ExecutionFailed {
+                tool: "multi_edit".to_string(),
+                message: format!(
+                    "edits[{}]: 在位置 {} 处的文本与 old_text 不匹配（可能因前面的编辑导致内容变化）。\n  期望: {:?}\n  实际: {:?}",
+                    edit.edit_idx, edit.pos, edit.old_text, actual_text
+                ),
+            });
+        }
+
+        content.replace_range(edit.pos..edit.end, &edit.new_text);
+        applied_count += 1;
+        details.push(format!(
+            "  #{}: 第 {} 次出现 (行 ~{}) 替换 {} → {} 字符",
+            edit.edit_idx + 1,
+            edit.occurrence,
+            edit.line_no,
+            edit.old_text.len(),
+            edit.new_text.len()
+        ));
+    }
+
+    // ── 阶段三：写入文件 ──
     crate::atomic_write_file(&full_path, content.as_bytes()).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "multi_edit".to_string(),

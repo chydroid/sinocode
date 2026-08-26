@@ -78,6 +78,10 @@ const en: TranslationDict = {
   "chat.images_attached": "images attached",
   "chat.remove_image": "Remove image",
   "chat.paste_image": "Paste image",
+  "chat.stop_in_tab": "Stop generation",
+  "chat.stop_in_tab_tooltip": "Current session is generating, click to stop",
+  "chat.tab_menu.stop": "Stop Generation",
+  "chat.tab_menu.stop_tooltip": "Stop the current session's generation task",
 
   // Approval
   "chat.approval.title": "Operations requiring approval:",

@@ -26,6 +26,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 // =============================================================================
+// 常量与限制
+// =============================================================================
+
+/// 最大并发子代理数
+pub const MAX_CONCURRENT_AGENTS: usize = 7;
+
+/// 最大嵌套深度（子代理派生子代理的层数）
+pub const MAX_NESTING_DEPTH: u32 = 3;
+
+// =============================================================================
 // 子代理共享黑板
 // =============================================================================
 
@@ -238,6 +248,12 @@ pub struct SubagentConfig {
     /// 克隆令牌会共享内部状态，因此取消任一克隆会取消所有关联的令牌。
     #[serde(skip, default = "CancellationToken::new")]
     pub cancellation_token: CancellationToken,
+    /// 父代理 ID（用于嵌套追踪）
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// 当前嵌套深度（0 = 顶层，1 = 子代理，2 = 孙子代理，3 = 曾孙代理）
+    #[serde(default)]
+    pub nesting_level: u32,
 }
 
 impl Default for SubagentConfig {
@@ -257,6 +273,8 @@ impl Default for SubagentConfig {
             cost_cap: None,
             id: None,
             cancellation_token: CancellationToken::new(),
+            parent_id: None,
+            nesting_level: 0,
         }
     }
 }
@@ -315,6 +333,10 @@ struct ActiveSubagent {
     status: SubagentStatus,
     /// 取消令牌，与 SubagentConfig.cancellation_token 共享内部状态
     cancellation_token: CancellationToken,
+    /// 父代理 ID（用于嵌套追踪）
+    parent_id: Option<String>,
+    /// 当前嵌套深度
+    nesting_level: u32,
 }
 
 /// 子代理信息（用于列表显示）
@@ -330,6 +352,27 @@ pub struct SubagentInfo {
     pub status: SubagentStatus,
     /// 启动时间
     pub started_at: chrono::DateTime<chrono::Utc>,
+    /// 父代理 ID（用于嵌套追踪）
+    pub parent_id: Option<String>,
+    /// 当前嵌套深度
+    pub nesting_level: u32,
+}
+
+/// 子代理树节点（用于展示嵌套结构）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTreeNode {
+    /// 子代理 ID
+    pub id: String,
+    /// 子代理名称
+    pub name: String,
+    /// 子代理类型
+    pub agent_type: SubagentType,
+    /// 当前状态
+    pub status: SubagentStatus,
+    /// 当前嵌套深度
+    pub nesting_level: u32,
+    /// 子节点（派生出的子代理）
+    pub children: Vec<AgentTreeNode>,
 }
 
 // =============================================================================
@@ -340,6 +383,10 @@ pub struct SubagentInfo {
 ///
 /// 负责创建、执行和管理子代理实例。
 /// 支持单个执行和并行执行，每个子代理拥有独立的对话历史。
+///
+/// 资源限制：
+/// - 最大并行数：MAX_CONCURRENT_AGENTS (7)
+/// - 最大嵌套深度：MAX_NESTING_DEPTH (3层)
 pub struct SubagentManager {
     /// 模型提供商
     provider: Arc<dyn ModelProvider>,
@@ -355,6 +402,10 @@ pub struct SubagentManager {
     blackboard: Arc<SharedBlackboard>,
     /// Fork 模式 worker 可执行文件路径（None 时使用当前进程 exe）
     worker_command: Option<std::path::PathBuf>,
+    /// 最大并发子代理数
+    max_concurrent: usize,
+    /// 当前嵌套深度
+    current_nesting_depth: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl SubagentManager {
@@ -371,7 +422,41 @@ impl SubagentManager {
             default_model,
             blackboard: Arc::new(SharedBlackboard::new()),
             worker_command: None,
+            max_concurrent: MAX_CONCURRENT_AGENTS,
+            current_nesting_depth: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
+    }
+
+    /// 设置最大并发子代理数
+    pub fn with_max_concurrent(mut self, max: usize) -> Self {
+        self.max_concurrent = max.min(MAX_CONCURRENT_AGENTS);
+        self
+    }
+
+    /// 获取当前活跃子代理数量
+    pub async fn active_count(&self) -> usize {
+        self.active_agents.read().await.len()
+    }
+
+    /// 检查是否可以创建新的子代理（检查并行数限制）
+    pub async fn can_create_agent(&self) -> bool {
+        let active = self.active_agents.read().await;
+        active.len() < self.max_concurrent
+    }
+
+    /// 检查嵌套深度是否合法
+    pub fn can_nest(&self, current_level: u32) -> bool {
+        current_level < MAX_NESTING_DEPTH
+    }
+
+    /// 设置当前嵌套深度
+    pub fn set_nesting_depth(&self, level: u32) {
+        self.current_nesting_depth.store(level, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 获取当前嵌套深度
+    pub fn get_nesting_depth(&self) -> u32 {
+        self.current_nesting_depth.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 设置 Fork 模式使用的 worker 可执行文件路径。
@@ -386,6 +471,10 @@ impl SubagentManager {
     ///
     /// 创建独立的对话历史（只有系统提示词 + 任务描述），
     /// 执行 Agent Loop 直到完成或达到限制。
+    ///
+    /// 会检查：
+    /// 1. 活跃子代理数量是否超过最大并行数
+    /// 2. 嵌套深度是否超过最大限制
     pub async fn execute(&self, config: SubagentConfig, task: String) -> CoreResult<SubagentResult> {
         // R7-BUG-005 修复：优先使用外部指定的 id（execute_parallel 预生成），
         // 否则内部生成。让 execute_parallel 能精准识别本批次启动的代理。
@@ -393,9 +482,32 @@ impl SubagentManager {
             .id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        // 检查并行数限制
+        {
+            let agents = self.active_agents.read().await;
+            if agents.len() >= self.max_concurrent {
+                return Err(CoreError::Internal(format!(
+                    "已达到最大并行子代理数限制 ({})，无法创建新的子代理 [{}]",
+                    self.max_concurrent, id
+                )));
+            }
+        }
+
+        // 检查嵌套深度限制
+        if config.nesting_level >= MAX_NESTING_DEPTH {
+            return Err(CoreError::Internal(format!(
+                "已达到最大嵌套深度限制 ({})，无法创建嵌套子代理 [{}]（当前深度: {}）",
+                MAX_NESTING_DEPTH, id, config.nesting_level
+            )));
+        }
+
         let start_time = std::time::Instant::now();
 
-        info!("子代理 [{}] ({}) 开始执行任务: {}", id, config.name, task);
+        info!(
+            "子代理 [{}] ({}) 开始执行任务: {}，嵌套深度: {}",
+            id, config.name, task, config.nesting_level
+        );
 
         // 注册为活跃子代理
         {
@@ -407,6 +519,8 @@ impl SubagentManager {
                 started_at: chrono::Utc::now(),
                 status: SubagentStatus::Running,
                 cancellation_token: config.cancellation_token.clone(),
+                parent_id: config.parent_id.clone(),
+                nesting_level: config.nesting_level,
             });
         }
 
@@ -493,20 +607,60 @@ impl SubagentManager {
     ///
     /// 使用 tokio::task::JoinSet 并行启动多个子代理。
     /// 每个子代理在独立的 tokio task 中运行，任何一个失败不影响其他。
+    ///
+    /// 会检查：
+    /// 1. 活跃子代理数量是否超过最大并行数
+    /// 2. 嵌套深度是否超过最大限制
+    /// 3. 任务数量是否超过可用的并发槽位
     pub async fn execute_parallel(
         &self,
         tasks: Vec<(SubagentConfig, String)>,
     ) -> CoreResult<Vec<SubagentResult>> {
-        let mut join_set = tokio::task::JoinSet::new();
+        // 检查嵌套深度限制
+        for (config, _) in &tasks {
+            if config.nesting_level >= MAX_NESTING_DEPTH {
+                return Err(CoreError::Internal(format!(
+                    "已达到最大嵌套深度限制 ({})，无法创建嵌套子代理（请求深度: {}）",
+                    MAX_NESTING_DEPTH, config.nesting_level
+                )));
+            }
+        }
+
+        // 检查并行数限制，计算可用槽位
+        let available_slots = {
+            let agents = self.active_agents.read().await;
+            self.max_concurrent.saturating_sub(agents.len())
+        };
+
+        if available_slots == 0 {
+            return Err(CoreError::Internal(format!(
+                "已达到最大并行子代理数限制 ({})，无法创建新的子代理",
+                self.max_concurrent
+            )));
+        }
+
+        // 计算实际可执行的任务数量
         let total = tasks.len();
+        let actual_tasks = tasks.len().min(available_slots);
+        let skipped = total - actual_tasks;
+
+        if skipped > 0 {
+            warn!(
+                "并行任务数 ({}) 超过可用槽位 ({})，将只执行前 {} 个任务，跳过 {} 个",
+                total, available_slots, actual_tasks, skipped
+            );
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
 
         // R7-BUG-005 修复：预生成本批次每个子代理的 id，写入 config.id，
         // 清理僵尸时只处理这些 id，避免误伤其他并发批次的 Running 代理。
-        let batch_ids: std::collections::HashSet<String> = (0..total)
+        let batch_ids: std::collections::HashSet<String> = (0..actual_tasks)
             .map(|_| uuid::Uuid::new_v4().to_string())
             .collect();
         let tasks: Vec<(SubagentConfig, String)> = tasks
             .into_iter()
+            .take(actual_tasks)
             .zip(batch_ids.iter().cloned())
             .map(|((mut config, task), id)| {
                 config.id = Some(id);
@@ -514,7 +668,7 @@ impl SubagentManager {
             })
             .collect();
 
-        info!("并行启动 {} 个子代理", total);
+        info!("并行启动 {} 个子代理（可用槽位: {}，跳过: {}）", actual_tasks, available_slots, skipped);
 
         for (config, task) in tasks {
             // 克隆 Arc 引用，每个子代理共享同一个 provider 和 executor
@@ -527,6 +681,8 @@ impl SubagentManager {
             // 修复：传递原 manager 的 worker_command，避免并行执行时
             // 回退到 current_exe() 推导路径导致 Fork 模式启动失败
             let worker_command = self.worker_command.clone();
+            let max_concurrent = self.max_concurrent;
+            let current_nesting_depth = self.current_nesting_depth.clone();
 
             join_set.spawn(async move {
                 // 在每个 tokio task 中创建独立的 SubagentManager
@@ -539,6 +695,8 @@ impl SubagentManager {
                     default_model,
                     blackboard,
                     worker_command,
+                    max_concurrent,
+                    current_nesting_depth,
                 };
                 manager.execute(config, task).await
             });
@@ -636,8 +794,51 @@ impl SubagentManager {
                 agent_type: a.agent_type.clone(), // R3b-3: 使用实际类型，不再硬编码
                 status: a.status.clone(),
                 started_at: a.started_at,
+                parent_id: a.parent_id.clone(),
+                nesting_level: a.nesting_level,
             })
             .collect()
+    }
+
+    /// 列出子代理树（返回嵌套结构）
+    pub async fn get_agent_tree(&self) -> Vec<AgentTreeNode> {
+        let agents = self.active_agents.read().await;
+        let mut roots: Vec<AgentTreeNode> = Vec::new();
+        let mut children_map: HashMap<String, Vec<AgentTreeNode>> = HashMap::new();
+
+        // 构建节点
+        for agent in agents.iter() {
+            let node = AgentTreeNode {
+                id: agent.id.clone(),
+                name: agent.name.clone(),
+                agent_type: agent.agent_type.clone(),
+                status: agent.status.clone(),
+                nesting_level: agent.nesting_level,
+                children: Vec::new(),
+            };
+
+            if let Some(parent_id) = &agent.parent_id {
+                children_map.entry(parent_id.clone()).or_default().push(node);
+            } else {
+                roots.push(node);
+            }
+        }
+
+        // 填充子节点
+        fn fill_children(node: &mut AgentTreeNode, children_map: &HashMap<String, Vec<AgentTreeNode>>) {
+            if let Some(children) = children_map.get(&node.id) {
+                node.children = children.clone();
+                for child in node.children.iter_mut() {
+                    fill_children(child, children_map);
+                }
+            }
+        }
+
+        for root in roots.iter_mut() {
+            fill_children(root, &children_map);
+        }
+
+        roots
     }
 
     /// 取消子代理
@@ -680,6 +881,8 @@ impl SubagentManager {
                 cost_cap: None,
                 id: None,
                 cancellation_token: CancellationToken::new(),
+                parent_id: None,
+                nesting_level: 0,
             },
             // Plan: 规划代理
             SubagentConfig {
@@ -701,6 +904,8 @@ impl SubagentManager {
                 cost_cap: None,
                 id: None,
                 cancellation_token: CancellationToken::new(),
+                parent_id: None,
+                nesting_level: 0,
             },
             // General: 通用代理
             SubagentConfig {
@@ -718,6 +923,8 @@ impl SubagentManager {
                 cost_cap: None,
                 id: None,
                 cancellation_token: CancellationToken::new(),
+                parent_id: None,
+                nesting_level: 0,
             },
             // Code Reviewer: 优先级代码审查代理
             SubagentConfig {
@@ -741,8 +948,27 @@ impl SubagentManager {
                 cost_cap: None,
                 id: None,
                 cancellation_token: CancellationToken::new(),
+                parent_id: None,
+                nesting_level: 0,
             },
         ]
+    }
+
+    /// 创建嵌套子代理配置（从当前配置派生出下级子代理）
+    ///
+    /// 自动增加嵌套深度并设置父代理 ID。
+    /// 当子代理需要派生出下级子代理时使用此方法。
+    pub fn create_nested_config(&self, parent_id: &str, mut config: SubagentConfig) -> CoreResult<SubagentConfig> {
+        let new_level = config.nesting_level + 1;
+        if new_level > MAX_NESTING_DEPTH {
+            return Err(CoreError::Internal(format!(
+                "嵌套深度超过限制 ({} > {})，无法创建嵌套子代理",
+                new_level, MAX_NESTING_DEPTH
+            )));
+        }
+        config.parent_id = Some(parent_id.to_string());
+        config.nesting_level = new_level;
+        Ok(config)
     }
 
     // =========================================================================
@@ -1758,6 +1984,8 @@ mod tests {
             cost_cap: None,
             id: None,
             cancellation_token: CancellationToken::new(),
+            parent_id: None,
+            nesting_level: 0,
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -1891,6 +2119,8 @@ mod tests {
             agent_type: SubagentType::Plan,
             status: SubagentStatus::Running,
             started_at: chrono::Utc::now(),
+            parent_id: None,
+            nesting_level: 0,
         };
 
         let json = serde_json::to_string(&info).unwrap();
@@ -2588,5 +2818,108 @@ mod tests {
             .await;
         assert!(read_all.contains("test_key"));
         assert!(read_all.contains("test_value"));
+    }
+
+    // ── 并行限制测试 ──
+
+    #[test]
+    fn test_max_concurrent_constant() {
+        assert_eq!(MAX_CONCURRENT_AGENTS, 7);
+    }
+
+    #[test]
+    fn test_max_nesting_depth_constant() {
+        assert_eq!(MAX_NESTING_DEPTH, 3);
+    }
+
+    #[tokio::test]
+    async fn test_can_create_agent_when_slots_available() {
+        let manager = create_test_manager();
+        assert!(manager.can_create_agent().await);
+    }
+
+    #[test]
+    fn test_can_nest_within_limit() {
+        let manager = create_test_manager();
+        // 0, 1, 2 层应该可以嵌套
+        assert!(manager.can_nest(0));
+        assert!(manager.can_nest(1));
+        assert!(manager.can_nest(2));
+        // 3 层及以上不可以
+        assert!(!manager.can_nest(3));
+        assert!(!manager.can_nest(4));
+    }
+
+    #[test]
+    fn test_with_max_concurrent_capped() {
+        let manager = create_test_manager();
+        let custom_manager = manager.with_max_concurrent(10);
+        assert_eq!(custom_manager.max_concurrent, 7); // 应被限制在 MAX_CONCURRENT_AGENTS 以内
+    }
+
+    #[test]
+    fn test_nesting_level_tracking() {
+        let manager = create_test_manager();
+        assert_eq!(manager.get_nesting_depth(), 0);
+        manager.set_nesting_depth(2);
+        assert_eq!(manager.get_nesting_depth(), 2);
+    }
+
+    // ── 嵌套子代理配置测试 ──
+
+    #[test]
+    fn test_create_nested_config_success() {
+        let manager = create_test_manager();
+        let config = SubagentConfig {
+            agent_type: SubagentType::Explore,
+            ..Default::default()
+        };
+        let nested = manager.create_nested_config("parent-1", config).unwrap();
+        assert_eq!(nested.parent_id, Some("parent-1".to_string()));
+        assert_eq!(nested.nesting_level, 1);
+    }
+
+    #[test]
+    fn test_create_nested_config_at_max_depth() {
+        let manager = create_test_manager();
+        let config = SubagentConfig {
+            agent_type: SubagentType::Explore,
+            nesting_level: MAX_NESTING_DEPTH, // 已经是最大深度
+            ..Default::default()
+        };
+        let result = manager.create_nested_config("parent-1", config);
+        assert!(result.is_err());
+        let err_msg = format!("{}", result.unwrap_err());
+        assert!(err_msg.contains("嵌套深度超过限制"));
+    }
+
+    #[test]
+    fn test_nested_config_increments_depth() {
+        let manager = create_test_manager();
+        let config = SubagentConfig {
+            agent_type: SubagentType::Explore,
+            nesting_level: 1,
+            ..Default::default()
+        };
+        let nested = manager.create_nested_config("parent-1", config).unwrap();
+        assert_eq!(nested.nesting_level, 2);
+        assert_eq!(nested.parent_id, Some("parent-1".to_string()));
+    }
+
+    // ── AgentTreeNode 测试 ──
+
+    #[test]
+    fn test_subagent_info_contains_nesting_fields() {
+        let info = SubagentInfo {
+            id: "test-id".to_string(),
+            name: "test-agent".to_string(),
+            agent_type: SubagentType::General,
+            status: SubagentStatus::Running,
+            started_at: chrono::Utc::now(),
+            parent_id: Some("parent-id".to_string()),
+            nesting_level: 2,
+        };
+        assert_eq!(info.parent_id, Some("parent-id".to_string()));
+        assert_eq!(info.nesting_level, 2);
     }
 }

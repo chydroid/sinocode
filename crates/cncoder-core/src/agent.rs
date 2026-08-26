@@ -5417,6 +5417,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     // 以便父 agent 取消时级联传播到子代理
                     id: None,
                     cancellation_token: self.child_cancellation_token(),
+                    parent_id: None,
+                    nesting_level: 0,
                 };
 
                 match manager.execute(config, "请审查代码并报告发现的问题。".to_string()).await {
@@ -5624,6 +5626,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     // Bug H3 修复：子代理 cancellation_token 应使用 child_token()
                     id: None,
                     cancellation_token: self.child_cancellation_token(),
+                    parent_id: None,
+                    nesting_level: 0,
                 };
 
                 match manager.execute(config, "请分析代码复杂性并提出简化建议。".to_string()).await {
@@ -13411,13 +13415,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     "search_files".to_string(),
                     "search_content".to_string(),
                 ]),
-                model_selection: auto_model_selection,
+                model_selection: auto_model_selection.clone(),
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
                 cost_cap: None,
                 id: None,
                 // Bug H3 修复：使用 child_token() 让父 agent 取消级联传播
                 cancellation_token: self.child_cancellation_token(),
+                parent_id: None,
+                nesting_level: 0,
             },
             "plan" => SubagentConfig {
                 agent_type: SubagentType::Plan,
@@ -13432,13 +13438,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     "search_files".to_string(),
                     "search_content".to_string(),
                 ]),
-                model_selection: auto_model_selection,
+                model_selection: auto_model_selection.clone(),
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
                 cost_cap: None,
                 id: None,
                 // Bug H3 修复：使用 child_token() 让父 agent 取消级联传播
                 cancellation_token: self.child_cancellation_token(),
+                parent_id: None,
+                nesting_level: 0,
             },
             _ => SubagentConfig {
                 agent_type: SubagentType::General,
@@ -13497,6 +13505,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 id: None,
                 // Bug H3 修复：使用 child_token() 让父 agent 取消级联传播
                 cancellation_token: self.child_cancellation_token(),
+                parent_id: None,
+                nesting_level: 0,
             },
         };
 
@@ -14256,6 +14266,35 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             };
             // 全局锁已释放，逐个 lock 调用 call_tool（不阻塞其他 MCP 操作）
 
+            // ── 快速预检查：在调用前检查 MCP 服务器可用性 ──
+            // 避免"先调用失败再想办法解决"的问题
+            let mut healthy_clients: Vec<cncoder_tools::mcp::SharedMcpClient> = Vec::new();
+            let mut unhealthy_servers: Vec<String> = Vec::new();
+            
+            for client_arc in &client_arcs {
+                let is_healthy = {
+                    let mut guard = client_arc.lock().await;
+                    guard.is_healthy() && guard.is_alive()
+                };
+                if is_healthy {
+                    healthy_clients.push(client_arc.clone());
+                } else {
+                    let server_name = {
+                        let guard = client_arc.lock().await;
+                        guard.server_name().to_string()
+                    };
+                    unhealthy_servers.push(server_name);
+                }
+            }
+            
+            // 如果所有 MCP 服务器都不健康，立即返回错误
+            if healthy_clients.is_empty() {
+                return Err(cncoder_tools::error::ToolError::Internal(format!(
+                    "所有 MCP 服务器均不可用: {}. 请检查 MCP 配置并重启相关服务。",
+                    unhealthy_servers.join(", ")
+                )));
+            }
+
             // 解析 mcp__ 前缀格式
             let (target_server, actual_tool_name) = if tool_name.starts_with("mcp__") {
                 let parts: Vec<&str> = tool_name.splitn(3, "__").collect();
@@ -14268,7 +14307,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 (None, tool_name)
             };
 
-            for client_arc in client_arcs {
+            // 优先在健康客户端中查找
+            let mut last_error = None;
+            for client_arc in &healthy_clients {
                 // 如果指定了目标服务器，只匹配该服务器
                 if let Some(server) = target_server {
                     let name_match = {
@@ -14295,6 +14336,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     Ok(Err(e)) => {
                         // 当前客户端不包含该工具或调用失败，继续尝试下一个
                         debug!("MCP 客户端调用工具 '{}' 失败: {}", tool_name, e);
+                        last_error = Some(e);
                         continue;
                     }
                     Err(_) => {
@@ -14344,6 +14386,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     }
                 }
             }
+            
+            // 健康客户端未找到工具，返回更详细的错误信息
+            return match last_error {
+                Some(e) => Err(cncoder_tools::error::ToolError::ExecutionFailed {
+                    tool: tool_name.to_string(),
+                    message: format!("MCP 服务器健康但调用失败: {}", e),
+                }),
+                None => Err(cncoder_tools::error::ToolError::ToolNotFound(format!(
+                    "工具 '{}' 不存在于任何 MCP 服务器中（已检查 {} 个健康服务器）",
+                    tool_name, healthy_clients.len()
+                ))),
+            };
         }
 
         Err(cncoder_tools::error::ToolError::ToolNotFound(format!(

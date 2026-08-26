@@ -52,6 +52,8 @@ tauri_final_build.txt
 
 # Release binaries
 release/
+dist/
+dist_cli/
 
 # Crash dumps
 crashdumps/
