@@ -1570,13 +1570,17 @@ impl Stream for OpenAiSseStream {
                             return Poll::Ready(None);
                         }
                         if let Ok(mut chunk) = serde_json::from_str::<ChatStreamChunk>(data) {
-                            // DeepSeek reasoner 模型的 reasoning_content 映射为 thinking 增量
+                            // DeepSeek 的 reasoning_content 与 Ecloud 聚合平台的 reasoning（serde alias 已并入）
+                            // 均映射为 thinking 增量，避免长推理阶段前端一片空白
                             for choice in &mut chunk.choices {
                                 if let Some(ref reasoning) = choice.delta.reasoning_content {
                                     if !reasoning.is_empty() {
-                                        // 将 reasoning_content 合并到 thinking 字段
                                         choice.delta.thinking = Some(match choice.delta.thinking.take() {
-                                            Some(existing) => format!("{}{}", existing, reasoning),
+                                            Some(existing) => {
+                                                let mut m = existing;
+                                                m.push_str(reasoning);
+                                                m
+                                            }
                                             None => reasoning.clone(),
                                         });
                                     }

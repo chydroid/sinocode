@@ -4,7 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.71）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.72）。
+
+## [CLI 1.0.72] - 2026-08-26
+
+### 修复
+- **彻底修复切换到 Ecloud / minimax-m2.5 模型后长时间无任何输出**：
+  - 根因：Ecloud 聚合平台流式返回的推理内容放在 `delta.reasoning` 字段（与 DeepSeek 的 `reasoning_content` 字段名不同），而解析器只认 `reasoning_content`，导致 `reasoning` 被 serde 静默丢弃。模型处理复杂 agent 任务时会先进行很长一段推理，期间 `delta.content` 为空，CLI 因看不到思考过程而长时间一片空白，用户误以为程序卡死（只得 Ctrl+C）。
+  - 修复：`types.rs` 的 `DeltaMessage` / `ChatMessage` 的 `reasoning_content` 字段增加 `#[serde(alias = "reasoning")]`，使 Ecloud 的 `reasoning` 反序列化时并入 `reasoning_content`；`provider.rs` 流式解析把 `reasoning_content`（含 Ecloud 的 reasoning）合并进 `thinking` 增量，CLI/GUI 的思考区域随之实时显示推理过程，不再出现长空白。
+  - 已验证：curl 实测 Ecloud (`zhenze-huhehaote.cmecloud.cn/api/coding/v1`) 流式返回确认 `delta.reasoning` 承载推理、`delta.content` 承载正文，修复后两者均能正确解析与展示。
+  - 备注：本修复位于 GUI/CLI 共用的 `cncoder-models` crate，GUI 下次构建发行版同样生效。
 
 ## [CLI 1.0.71] - 2026-08-26
 

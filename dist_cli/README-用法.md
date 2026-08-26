@@ -1,4 +1,4 @@
-# CnCoder CLI 使用说明（v1.0.71）
+# CnCoder CLI 使用说明（v1.0.72）
 
 CnCoder CLI 是同一套核心引擎（`cncoder-core`）的终端版本。它**与你已安装的 GUI 共用同一份配置与技能**，但操作更轻、更省内存，适合脚本化、远程与快速任务。
 

@@ -310,8 +310,8 @@ pub struct ChatMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 
-    /// DeepSeek 推理内容（reasoning_content，仅 assistant 角色）
-    #[serde(default)]
+    /// DeepSeek 推理内容（reasoning_content，仅 assistant 角色）；Ecloud 聚合平台的 reasoning 经 alias 并入
+    #[serde(default, alias = "reasoning")]
     pub reasoning_content: Option<String>,
 }
 
@@ -741,8 +741,8 @@ pub struct DeltaMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
 
-    /// DeepSeek 推理内容（reasoning_content）
-    #[serde(default)]
+    /// DeepSeek 推理内容（reasoning_content）；Ecloud 等聚合平台的 reasoning 字段经 serde alias 并入
+    #[serde(default, alias = "reasoning")]
     pub reasoning_content: Option<String>,
 }
 
@@ -1155,5 +1155,19 @@ mod tests {
             .arguments;
         // 构造请求时自动补全闭合大括号
         assert_eq!(args, r#"{"path":"E:\\develop\\csip-php"}"#);
+    }
+
+    #[test]
+    fn ecloud_minimax_reasoning_field_is_absorbed() {
+        // Ecloud 聚合平台流式返回把推理内容放在 delta.reasoning（而非 DeepSeek 的
+        // reasoning_content），靠 serde alias 并入 reasoning_content，provider 再合并到
+        // thinking，保证 minimax 长推理阶段在 CLI/GUI 可见。
+        let raw = r#"{"id":"chatcmpl-x","model":"minimax-m2.5","choices":[{"index":0,"delta":{"reasoning":"user asks for a greeting in chinese"}}]}"#;
+        let chunk: ChatStreamChunk =
+            serde_json::from_str(raw).expect("应能解析 Ecloud 的 reasoning 字段");
+        assert_eq!(
+            chunk.choices[0].delta.reasoning_content.as_deref(),
+            Some("user asks for a greeting in chinese")
+        );
     }
 }
