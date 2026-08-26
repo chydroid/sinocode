@@ -3031,7 +3031,6 @@ export default function Settings({ onClose }: SettingsProps) {
                           {server.name === "builtin_memory" && "跨会话持久化记忆系统，支持存取键值知识"}
                           {server.name === "builtin_github" && "GitHub API 集成，可浏览仓库、Issue、PR 和搜索代码"}
                           {server.name === "builtin_sqlite" && "SQLite 数据库查询与 Schema 检查，支持只读查询"}
-                          {server.name === "builtin_filesystem" && "沙箱化文件访问，限制在项目目录内"}
                         </div>
                         {server.name === "builtin_github" && (
                           <div className="mt-0.5 text-xs text-warning flex items-center gap-1">

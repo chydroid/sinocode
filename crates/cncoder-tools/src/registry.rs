@@ -2276,7 +2276,7 @@ impl ToolRegistry {
         )?;
 
         // ── 内置 MCP 工具 ──
-        // 注册内置 MCP 服务器工具（Memory、GitHub、SQLite、Filesystem）
+        // 注册内置 MCP 服务器工具（Memory、GitHub、SQLite）
         // 这些工具以 mcp__builtin_{server}__{tool} 格式注册，
         // 执行时由 execute_mcp_tool 方法路由到内置处理器。
         let builtin_servers = crate::builtin_mcp::get_builtin_tools();

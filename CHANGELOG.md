@@ -4,7 +4,22 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.82）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.83）。
+
+## [CLI 1.0.83] - 2026-08-26
+
+### 移除
+- **彻底删除内置 `builtin_filesystem` MCP 服务器**（含 5 个工具：`read_file`/`list_directory`/`search_files`/`get_file_info`/`read_file_lines` 及其执行器、辅助函数、约 20 个专用测试）。
+  - **判断依据（对比原生工具）**：这三个内置 MCP 服务器中，`builtin_filesystem` 的 5 个能力与**原生文件工具 100% 重复**，且原生工具更强或相当（原生 `read_file` 支持多编码/二进制检测/相似文件建议/offset/limit/start_line/end_line/with_hashes）。它不提供任何唯一能力，反而造成：
+    1. **工具列表膨胀**：模型每次都要在同一批文件操作上看到 5 个多余的 `mcp__builtin_filesystem__*` 变体；
+    2. **命名冲突直接引发误调用**：filesystem 的 `read_file_lines` 用 `start`/`end`，原生用 `start_line`/`end_line`——正是上一轮"模型传 `start`/`end` 报参数名错误"的混淆根源（见 CLI 1.0.82）。删掉它后模型只面对唯一一套清晰参数名，从源头消除该问题（CLI 1.0.82 的别名容错作为兜底保留）。
+  - **安全一致性**：原生工具同样受项目沙箱约束（路径限制在工作区），安全级别不因删除而降低。
+- 清理说明：同步移除 `BUILTIN_SERVERS` 条目、`get_builtin_tools` 映射、`execute_builtin_tool` 分发分支、`get_filesystem_tools`/`execute_filesystem_tool` 及专属辅助函数（`looks_like_binary`/`should_skip_dir_name`/`path_has_ignored_dir`/`format_size`/`format_timestamp`/常量）与绑定测试；GUI 设置页删除 filesystem 描述分支；`registry.rs` 注释同步为 3 个内置服务器（Memory/GitHub/SQLite）。
+- 影响范围：CLI 与 GUI 共享 `cncoder-tools`，二者同时受益。
+
+### 备注
+- 验证：`cargo check --workspace` 无错误，`cncoder-tools` 756 项测试全部通过，无残留 `builtin_filesystem` 引用。
+- 同一改动已随 GUI 1.0.150 发布。
 
 ## [CLI 1.0.82] - 2026-08-26
 
@@ -200,6 +215,13 @@
 - **`stream_options` 支持状态缓存**（`cncoder-models`）：SCNet 等聚合平台不兼容 OpenAI 流式的 `stream_options: {include_usage:true}` 参数，每次流式请求都会先返回一次 HTTP 400（网关还误报为"Authorization 格式错误"），代码再移除该参数重试成功——功能不失败但每次请求都多一次 400 往返、拖慢响应并刷屏告警。现为 `OpenAiProvider` 增加 `stream_options_ok` 状态缓存：一旦某 provider 因 400 移除该参数重试成功，后续流式请求直接不再携带 `stream_options`，彻底消除多余的 400 往返。
 - **CLI 交互界面美化**：启动欢迎横幅改为居中、上下边框的彩色样式（终端下显示青/黄/灰彩色，管道/重定向时自动退化为纯文本，不外泄转义序列），并新增品牌副标语。为避免终端字体下中英文框线宽度不一致导致的左右边框对不齐，仅保留上下边框、去掉左右竖线。交互模式信息块同步美化：模型名高亮、帮助/退出口令改为可读的提示式展示。
 - **删除国外不可用默认模型 gpt-5.4**：`--model` 默认值由 `gpt-5.4` 改为空（自动模式），并统一了 headless 与交互模式的模型解析逻辑——此前交互模式因比较哨兵写死为 `gpt-4o`、与默认值 `gpt-5.4` 不匹配，导致不传 `--model` 时横幅错显示 `gpt-5.4`。现在不传 `--model` 时自动回退到配置默认提供商的默认模型（如 `DeepSeek-V4-Flash-0731-Event`），不再出现任何 gpt-5.4 字样；显式 `--model X` 仍优先生效。
+
+## [1.0.150] - 2026-08-26
+
+### 移除
+- **彻底删除内置 `builtin_filesystem` MCP 服务器**（`cncoder-tools` 同 CLI 1.0.83）。其 5 个文件工具（read_file/list_directory/search_files/get_file_info/read_file_lines）与原生工具 100% 重复且参数命名不一，是"传错参数名"等误调用的混淆根源。删除后模型仅面对唯一一套文件工具与参数名，工具列表更精简。
+- 清理：`BUILTIN_SERVERS`/`get_builtin_tools`/`execute_builtin_tool` 分支、执行器与辅助函数及绑定测试全部删除；设置页移除 filesystem 描述分支（现内嵌 3 个内置服务器：Memory/GitHub/SQLite）。
+- 验证：`cargo check --workspace` 通过，`cncoder-tools` 756 项测试全通过。
 
 ## [1.0.149] - 2026-08-26
 
