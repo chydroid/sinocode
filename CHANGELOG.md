@@ -4,7 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.77）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.78）。
+
+## [CLI 1.0.78] - 2026-08-26
+
+### 修复
+- **修复 SCNet + DeepSeek（及 Ecloud/minimax 等带推理环节）模型在 TUI 界面"无输出、光标不跳动、看起来卡死"的问题，实时显示模型思考过程**：
+  - **根因**：TUI 的 `try_stream_inference` 只处理了流式正文（`StreamToken`）和工具调用增量，完全丢弃了模型思考阶段的 `delta.thinking`（推理内容）。国内聚合网关（SCNet/Ecloud）响应里的推理内容长期处于"收到了但在 TUI 里被静默丢弃"的状态——DeepSeek 长推理时终端整整几十秒只有静止的光标，看起来像死机。
+  - **修复**：
+    1. 新增 `AppEvent::StreamThinking(String)` 事件，`try_stream_inference` 在每个 chunk 若带 `delta.thinking` 就转发出来。
+    2. `App` 新增 `current_thinking` 状态，独立于 `current_output`，实时累积思考内容；首个正文 `StreamToken` 到达时自动清空。
+    3. 渲染逻辑新增"🧠 思考中"区块，以**灰色斜体**实时显示思考文字（每行最多 600 字符防刷屏），让用户明确感知"程序在工作、模型在推理"，不再误以为卡死。
+  - **健壮性**：`ChatStreamChunk` 的 `id` / `model` 字段加 `#[serde(default)]`，当网关响应缺失这两个字段时不再把整条 chunk（含推理/正文增量）丢弃。
+  - **同链路**：`provider.rs` 已确认 `reasoning_content`（DeepSeek）与 `reasoning`（Ecloud）两种字段都会映射进 `delta.thinking`。
+
+### 备注
+- 本版本在 1.0.77 基础上叠加，不含之前的 30 秒握手提示等（见 1.0.77）。
+- **回归保护**：新增端到端测试 `test_try_stream_inference_forwards_thinking_to_streamthinking`——内置 fake provider 依次产出"思考 chunk→正文 chunk"，断言 `try_stream_inference` 必须把 `delta.thinking` 转发成 `AppEvent::StreamThinking`、正文转发成 `StreamToken`，否则 TUI 思考阶段无输出、光标不动。同时新增 `test_sse_stream_maps_reasoning_content_to_thinking`（`reasoning_content→thinking`）与 `types::tests::ecloud_minimax_reasoning_field_is_absorbed`（`reasoning→thinking`）。
+- **验证**：`dist_cli/cncoder.exe`（v1.0.78）在 SCNet+DeepSeek-V4-Flash 实测，非交互模式输出正常、工具调用完成；思考阶段可在 TUI 实时看到灰色斜体"🧠 思考中"内容，光标随流式增量跳动。
 
 ## [CLI 1.0.77] - 2026-08-26
 

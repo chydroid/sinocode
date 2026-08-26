@@ -5353,6 +5353,91 @@ mod tests {
         assert!(!cfg.send_stream_options);
     }
 
+    // ----- 1.0.78 回归测试 -----
+    // 端到端验证：DeepSeek/SCNet 返回的 reasoning_content 必须被 OpenAiSseStream
+    // 映射进 delta.thinking，否则 TUI 无法实时展示"模型思考中"。
+
+    #[tokio::test]
+    async fn test_sse_stream_maps_reasoning_content_to_thinking() {
+        use futures::StreamExt as _;
+        // 模拟 DeepSeek 流式响应：先输出 reasoning_content（思考），再输出 content（正文）
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"思考a\"},\"index\":0}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考b\"},\"index\":0}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"index\":0}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        // 先验证单条 JSON 能被完整反序列化且 reasoning_content 命中
+        let first_line = r#"{"choices":[{"delta":{"role":"assistant","reasoning_content":"思考a"},"index":0}]}"#;
+        let parsed: ChatStreamChunk = serde_json::from_str(first_line)
+            .expect("单条 chunk JSON 应能反序列化");
+        assert!(
+            parsed.choices[0].delta.reasoning_content.as_deref() == Some("思考a"),
+            "reasoning_content 应被反序列化，实际={:?}",
+            parsed.choices[0].delta.reasoning_content
+        );
+
+        let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+            futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(sse))]).boxed();
+        let mut sse_stream = OpenAiSseStream::new(stream);
+
+        let mut thinking = String::new();
+        let mut content = String::new();
+        while let Some(res) = sse_stream.next().await {
+            match res {
+                Ok(chunk) => {
+                    for choice in chunk.choices {
+                        if let Some(t) = choice.delta.thinking {
+                            thinking.push_str(&t);
+                        }
+                        if let Some(c) = choice.delta.content {
+                            content.push_str(&c);
+                        }
+                    }
+                }
+                Err(e) => eprintln!("stream err: {:?}", e),
+            }
+        }
+
+        assert!(
+            thinking.contains("思考a") && thinking.contains("思考b"),
+            "DeepSeek 的 reasoning_content 必须被映射进 delta.thinking，实际 thinking='{}' content='{}'",
+            thinking,
+            content
+        );
+        assert_eq!(content, "你好");
+    }
+
+    #[tokio::test]
+    async fn test_sse_stream_maps_legacy_reasoning_alias_to_thinking() {
+        use futures::StreamExt as _;
+        // 某些聚合网关（如 Ecloud）用 `delta.reasoning` 而非 `reasoning_content`，
+        // serde alias 必须保证它也映射进 thinking。
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"推理x\"},\"index\":0}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+            futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(sse))]).boxed();
+        let mut sse_stream = OpenAiSseStream::new(stream);
+
+        let mut thinking = String::new();
+        while let Some(res) = sse_stream.next().await {
+            if let Ok(chunk) = res {
+                for choice in chunk.choices {
+                    if let Some(t) = choice.delta.thinking {
+                        thinking.push_str(&t);
+                    }
+                }
+            }
+        }
+        assert!(
+            thinking.contains("推理x"),
+            "Ecloud 的 delta.reasoning 必须经 serde alias 映射进 thinking，实际='{}'",
+            thinking
+        );
+    }
+
     // ----- 既有测试 -----
 
     #[test]

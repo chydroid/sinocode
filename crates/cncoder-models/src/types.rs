@@ -698,10 +698,12 @@ impl<'de> Deserialize<'de> for Usage {
 /// 流式响应块
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatStreamChunk {
-    /// 响应块 ID
+    /// 响应块 ID（部分聚合网关的增量块可能缺此字段，缺省时容忍为 ""，避免整条 chunk 被丢弃）
+    #[serde(default)]
     pub id: String,
 
-    /// 模型
+    /// 模型（同上，缺省容忍，避免 reasoning/正文增量整条丢失）
+    #[serde(default)]
     pub model: String,
 
     /// 增量内容

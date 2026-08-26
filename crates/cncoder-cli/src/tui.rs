@@ -46,6 +46,9 @@ use tokio::sync::mpsc;
 enum AppEvent {
     /// 模型流式输出增量文本
     StreamToken(String),
+    /// 模型思考（推理）增量文本——用于实时展示"模型正在思考"，
+    /// 避免 DeepSeek 等模型长推理阶段 TUI 无输出、光标不动被误认为卡死。
+    StreamThinking(String),
     /// 模型流式输出中的工具调用增量
     StreamToolCallDelta {
         index: u32,
@@ -106,6 +109,8 @@ pub struct App {
     messages: Vec<ChatMessage>,
     /// 模型当前流式输出
     current_output: String,
+    /// 模型当前思考（推理）内容——实时展示，正文出现后清空
+    current_thinking: String,
     /// 是否正在推理中
     is_generating: bool,
     /// 后台推理任务句柄（用于检测 panic 避免"幽灵 panic"）
@@ -227,6 +232,7 @@ impl App {
             cursor_position: 0,
             messages: Vec::new(),
             current_output: String::new(),
+            current_thinking: String::new(),
             is_generating: false,
             inference_task: None,
             total_prompt_tokens: 0,
@@ -281,6 +287,7 @@ impl App {
         self.is_generating = true;
         self.status = AppStatus::Generating;
         self.current_output.clear();
+        self.current_thinking.clear();
         self.tool_calls.clear();
 
         // 克隆推理所需的状态
@@ -524,7 +531,16 @@ impl App {
     fn handle_app_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::StreamToken(token) => {
+                // 首个正文 token 到达表示思考阶段结束，清空 thinking 区块
+                if !self.current_thinking.is_empty() {
+                    self.current_thinking.clear();
+                }
                 self.current_output.push_str(&token);
+                // 自动滚动到底部
+                self.scroll_offset = 0;
+            }
+            AppEvent::StreamThinking(thinking) => {
+                self.current_thinking.push_str(&thinking);
                 // 自动滚动到底部
                 self.scroll_offset = 0;
             }
@@ -562,6 +578,7 @@ impl App {
                 }
             }
             AppEvent::StreamDone => {
+                self.current_thinking.clear();
                 // 流式输出完成，将当前输出添加到消息历史
                 if !self.current_output.is_empty() || !self.tool_calls.is_empty() {
                     // 收集工具调用
@@ -598,6 +615,7 @@ impl App {
                 self.current_output.clear();
             }
             AppEvent::StreamError(err) => {
+                self.current_thinking.clear();
                 self.status = AppStatus::Error;
                 self.is_generating = false;
                 self.current_output = format!("[流式输出错误] {}", err);
@@ -644,6 +662,7 @@ impl App {
                 }
             }
             AppEvent::InferenceComplete { content, tool_calls } => {
+                self.current_thinking.clear();
                 // 非流式推理完成
                 // 流式路径（StreamDone）已组装 assistant 消息，此处会收到空的 InferenceComplete，
                 // 跳过空内容避免重复推入空气泡
@@ -660,6 +679,7 @@ impl App {
                 self.status = AppStatus::Idle;
             }
             AppEvent::InferenceError(err) => {
+                self.current_thinking.clear();
                 self.status = AppStatus::Error;
                 self.is_generating = false;
                 self.messages.push(ChatMessage::assistant(format!("[错误] {}", err)));
@@ -847,6 +867,14 @@ async fn try_stream_inference(
         match chunk_result {
             Ok(chunk) => {
                 for choice in chunk.choices {
+                    // 处理思考（推理）增量——实时展示"模型正在思考"，
+                    // 否则 DeepSeek 等模型长推理阶段 TUI 无输出、光标不动被误认为卡死
+                    if let Some(thinking) = choice.delta.thinking {
+                        if !thinking.is_empty() {
+                            let _ = tx.send(AppEvent::StreamThinking(thinking));
+                        }
+                    }
+
                     // 处理文本增量
                     if let Some(token) = choice.delta.content {
                         content.push_str(&token);
@@ -1181,6 +1209,37 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
                     Style::default().fg(Color::Yellow),
                 ),
             ]));
+        }
+    }
+
+    // 渲染当前思考（推理）内容——用灰色/斜体区分于 AI 正文，实时展示模型在工作
+    if !app.current_thinking.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(
+                " 🧠 思考中 ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if app.is_generating { " ●" } else { "" },
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::raw(" "),
+        ]));
+        for line in app.current_thinking.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            // 思考内容单行截断到 ~600 字符，防止超长思考占据整屏
+            let trimmed: String = line.chars().take(600).collect();
+            lines.push(Line::from(Span::styled(
+                trimmed,
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
+            )));
         }
     }
 
@@ -1587,4 +1646,121 @@ pub async fn run_tui(
 
     // TerminalGuard 的 Drop 会自动恢复终端
     Ok(())
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cncoder_models::error::{ModelError, ModelResult};
+    use cncoder_models::provider::ProviderConfig;
+    use cncoder_models::provider::ProviderType;
+    use cncoder_models::types::{ChatResponse, ChatStreamChunk, DeltaMessage, StreamChoice};
+
+    /// 内置只读 fake provider：`chat_stream` 依次产出
+    /// ① 带 thinking 的 chunk；② 带 content 的 chunk。
+    /// 用于端到端验证 `try_stream_inference` 会把 `delta.thinking`
+    /// 转发成 `AppEvent::StreamThinking`（否则 TUI 思考阶段无输出）。
+    struct FakeThinkingProvider;
+
+    static FAKE_CFG: std::sync::OnceLock<ProviderConfig> = std::sync::OnceLock::new();
+    fn fake_cfg() -> &'static ProviderConfig {
+        FAKE_CFG.get_or_init(|| ProviderConfig::openai("fake-key"))
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for FakeThinkingProvider {
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            fake_cfg()
+        }
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+        ) -> ModelResult<ChatResponse> {
+            Err(ModelError::UnsupportedFeature("测试用".to_string()))
+        }
+        async fn chat_stream(
+            &self,
+            _request: ChatRequest,
+        ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>> {
+            let thinking_chunk = ChatStreamChunk {
+                id: "x".into(),
+                model: "fake".into(),
+                choices: vec![StreamChoice {
+                    index: 0,
+                    delta: DeltaMessage {
+                        content: None,
+                        tool_calls: None,
+                        thinking: Some("正在思考如何回答…".into()),
+                        reasoning_content: None,
+                    },
+                    finish_reason: None,
+                }],
+                usage: None,
+            };
+            let content_chunk = ChatStreamChunk {
+                id: "x".into(),
+                model: "fake".into(),
+                choices: vec![StreamChoice {
+                    index: 0,
+                    delta: DeltaMessage {
+                        content: Some("最终答案".into()),
+                        tool_calls: None,
+                        thinking: None,
+                        reasoning_content: None,
+                    },
+                    finish_reason: None,
+                }],
+                usage: None,
+            };
+            let stream: Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send> =
+                Box::new(futures::stream::iter(vec![
+                    Ok::<_, ModelError>(thinking_chunk),
+                    Ok::<_, ModelError>(content_chunk),
+                ]));
+            Ok(stream)
+        }
+    }
+
+    /// 端到端验证：`try_stream_inference` 必须把 `delta.thinking`
+    /// 转发成 `AppEvent::StreamThinking`，同时正文仍转发为 `StreamToken`。
+    #[tokio::test]
+    async fn test_try_stream_inference_forwards_thinking_to_streamthinking() {
+        let provider: Arc<dyn ModelProvider> = Arc::new(FakeThinkingProvider);
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+
+        let req = ChatRequest::new("fake-model", vec![ChatMessage::user("hi")]);
+        let (content, tool_calls) =
+            try_stream_inference(&provider, req, &tx).await.unwrap();
+
+        assert_eq!(content, "最终答案");
+        assert!(tool_calls.is_empty());
+
+        let mut saw_thinking = false;
+        let mut saw_token = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AppEvent::StreamThinking(t) => {
+                    if t == "正在思考如何回答…" {
+                        saw_thinking = true;
+                    }
+                }
+                AppEvent::StreamToken(t) => {
+                    if t == "最终答案" {
+                        saw_token = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_thinking, "try_stream_inference 必须把 delta.thinking 转发成 AppEvent::StreamThinking，否则 TUI 思考阶段无输出、光标不动");
+        assert!(saw_token, "正文必须以 StreamToken 转发");
+    }
 }
