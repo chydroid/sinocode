@@ -5269,13 +5269,13 @@ async fn main_inner() -> anyhow::Result<()> {
     };
 
     // ── 初始化日志系统 ──
-    // 优先级：RUST_LOG 环境变量 > --debug > --verbose > 默认 warn
+    // 优先级：RUST_LOG 环境变量 > --debug > --verbose > 默认 error
     let log_level = if debug {
         "trace"
     } else if verbose {
         "debug"
     } else {
-        "warn"
+        "error"
     };
 
     // 创建日志目录

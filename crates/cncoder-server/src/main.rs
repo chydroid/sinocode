@@ -117,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
     // ── 初始化日志 ──
     tracing_subscriber::registry()
         .with(fmt::layer().with_target(false))
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("error")))
         .init();
 
     tracing::info!("CnCoder Server 启动中...");

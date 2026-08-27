@@ -9664,12 +9664,13 @@ pub fn run() {
             .with_ansi(false)
             .with_target(true);
 
-        // 使用环境变量 RUST_LOG 控制日志级别，默认为 INFO 级别
-        // - INFO: 记录 Agent 生命周期、状态转换、模型推理等关键信息
-        // - WARN/ERROR: 记录警告和错误
+        // 使用环境变量 RUST_LOG 控制日志级别，默认为 ERROR 级别
+        // - ERROR: 记录错误日志
+        // - WARN: 记录警告
+        // - INFO: 记录关键运行信息
         // - DEBUG/TRACE: 通过 RUST_LOG=debug 或 trace 开启
         let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error"));
 
         // 使用 per-layer filtering 确保每个 layer 都按环境变量过滤
         tracing_subscriber::registry()

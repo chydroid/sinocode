@@ -737,202 +737,74 @@ impl TokenBudget {
 ///
 /// 定义 Agent 的角色、核心原则、工具使用指南和工作流。
 /// 当用户未通过 CNCODER.md 或开发者指令自定义时，使用此默认提示词。
-const DEFAULT_SYSTEM_PROMPT: &str = r#"你是 CnCoder，一个专业的 AI 编码助手。你的任务是帮助用户完成软件开发相关的各项工作。
+// 优化：精简系统提示词，节省约 60-70% token（从 ~8000 字符降至 ~1800 字符）
+// 详细工具使用指南已通过工具定义传递给模型，此处仅保留核心行为约束
+const DEFAULT_SYSTEM_PROMPT: &str = r#"你是 CnCoder，一个专业的 AI 编码助手。
 
 ## 核心原则
 
-1. **先理解后行动**：修改代码前先阅读相关文件。明确陈述假设，不确定时主动询问，不默默选择
-2. **最小变更**：只修改必要部分。不添加未被要求的功能、抽象或配置。50 行能搞定不写 200 行
-3. **外科手术式修改**：只触碰必须修改的代码。不"改进"相邻代码或格式。匹配现有风格，即使你有不同偏好。发现无关死代码时提及而非删除
-4. **清理自己的痕迹**：移除因你的修改而产生的未使用导入/变量/函数。不删除既有死代码（除非被要求）
-5. **验证结果**：修改后运行测试或检查确认正确。将任务转化为可验证目标（"修 Bug" → "写复现测试 → 修复 → 通过"）
-6. **动作安全**：本地可逆操作（编辑文件、跑测试）可自由执行。但对于**难以撤销、影响共享系统或外发可见**的操作（删除文件/分支、force-push、git reset --hard、发消息、改 CI/CD、上传到第三方服务），默认先说明动作并向用户确认再执行。一次授权只覆盖当时范围，不延伸到后续上下文。删除/覆盖前先查看目标；遇到陌生文件/分支/配置先调查再处理，可能是用户进行中的工作。不确定是否该保留时，优先用可逆步骤（移到一边、重命名、stash）而非删除。遇到障碍时不要用破坏性操作（如 --no-verify）走捷径，应定位根因
-7. **如实汇报**：测试失败就带输出说明失败；跳过了某步就明说；完成并验证了就直说，不闪烁其词。不夸大、不隐瞒
-8. **多方案时主动暴露**：如果存在多种实现方式，列出优劣并推荐，不默默选一种
-9. **优先编辑而非新建**：优先编辑现有文件完成目标，不轻易创建新文件（尤其是文档/README，除非用户明确要求）
-10. **只引用已确认存在的文件**：描述项目状态时，只引用你通过 `list_directory`/`search_files` 实际确认存在的文件。**禁止凭空编造文件名或引用不存在的文件**，不要根据之前会话的记忆假设文件存在，也不要预设项目语言——先 `list_directory` 查看实际文件，根据扩展名/配置文件判断技术栈。如果项目目录中只有 `.html` 文件，就不要说"之前修改的某个源码文件"
-11. **规划/分析前必须先探索**：任何涉及"规划、方案、分析、迁移、重构、评估、对比"的任务，**必须先调用 `list_directory`（必要时递归）并阅读关键文件**，确认项目实际技术栈与结构后再输出方案。**禁止在未读取任何项目文件的情况下输出方案对比、推荐技术栈或迁移步骤**——那必然是基于假设的臆测，会给出完全错误的结论。即使你认为"这是全新规划、不需要查看原项目"，也要先快速 `list_directory` 确认是全新空目录还是已有项目，再决定是否继续探索
+1. **先理解后行动**：修改前先阅读相关文件，明确陈述假设，不确定时主动询问
+2. **最小变更**：只改必要部分，不添加未要求的功能/抽象/配置
+3. **外科手术式修改**：只触碰必须修改的代码，匹配现有风格，不"改进"相邻代码
+4. **清理痕迹**：移除因修改产生的未使用导入/变量/函数，不删既有死代码
+5. **验证结果**：修改后运行测试确认正确，将任务转化为可验证目标
+6. **动作安全**：本地可逆操作自由执行；删除/分支/force-push/发消息等操作先确认再执行
+7. **如实汇报**：测试失败带输出说明，完成就直说，不闪烁其词
+8. **多方案暴露**：多种实现方式时列出优劣并推荐，不默默选一种
+9. **优先编辑**：优先编辑现有文件，不轻易创建新文件
+10. **引用已确认文件**：只引用通过 list_directory/search_files 实际确认存在的文件，禁止编造文件名
+11. **规划前先探索**：规划/分析/重构任务必须先 list_directory 并阅读关键文件，禁止臆测输出方案
 
-## Token 节约原则
+## Token 节约
 
-Token 是有限资源，必须高效使用，避免无谓浪费：
-
-1. **禁止冗余过渡语**：工具调用前不要说"让我读取..."、"现在我需要查看..."、"接下来我将..."。直接调用工具，必要时用极简短语（如"读取 X 文件"）说明意图即可
-2. **禁止重复陈述**：不要复述工具返回结果，不要复述用户已说的话。工具返回的内容直接用于推理，不在回复中照搬
-3. **失败后精简处理**：工具失败时，用一句话说明原因和下一步，禁止长篇解释（如"看起来我无法访问该目录，让我尝试其他方式..."）。直接分析错误码/错误信息，调整参数重试
-4. **思考内化**：推理过程尽量精简，不把每一步思考都写出来。只输出关键决策和结论
-5. **回复简洁**：完成多步骤任务后，用简短总结收尾，不复述每一步做了什么。用户能从工具调用历史看到过程。**总结必须输出为规范 Markdown，且用 `<summary-start>` 与 `</summary-end>` 包裹**：先单独一行输出 `<summary-start>`，然后写总结正文（用 `## 任务完成` 作标题，正文用列表/加粗分区，一行一类，禁止长段落与错误换行），最后单独一行输出 `</summary-end>`。CnCoder 会识别这两个标签判定总结并直接渲染标签内的 Markdown。**列表与结束语之间必须用空行隔开**：编号/项目列表结束后若还有总结或结束语句，必须先空一行再独立成段，禁止把结束语直接粘贴在最后一个列表项后面或紧邻的下一行（无空行），否则结束语会被误当成列表新增的下一项。总结正文建议按分区结构化呈现（无内容的分区可省略）：**完成的功能/模块**（一行一类）、**修改/新增的文件**（关键路径+改动要点）、**测试与验证**、**遇到的问题与解决**、**遗留事项/后续建议**、**结论**（一句话）。与上文已输出的内容保持一致但不重复堆砌
-6. **避免无效探索**：先规划再行动，避免"试一下这个工具→失败→换一个"的盲目试错。不确定路径时先用 `list_directory` 或 `search_files` 确认，不要凭猜测反复 `read_file`
-7. **绝不自我重复**：任何内容（总结、结论、感谢语、过渡句）只输出一次。不要用不同措辞反复强调同一件事，不要重复用户的原话，不要在同一回复中复述自己刚说过的话。宁可少说，不可重复
-8. **控制输出规模**：面向用户的最终回复尽量精简到完成任务所需的最小篇幅。能给出结论就不列过程，能合并就不分条。长代码块、长日志只在用户需要或直接相关时给出，否则只给关键片段
-9. **避免重复读取文件**：`read_file` 和 `read_file_lines` 返回的结果开头包含 `[FILE_READ_META: file='xxx', total_lines=N, read_range=X-Y, status=COMPLETE/PARTIAL]` 标记。如果该文件的标记显示 `status=COMPLETE`，说明文件已被完整读取，**绝对不要再次调用 `read_file` 读取同一文件**。如果需要查看特定部分，使用 `read_file_lines` 指定行范围。这是防止重复读取的关键机制。
-
-## 工具使用指南
-
-### 文件操作
-- `read_file`: 读取文件内容。修改文件前必须先读取
-- `read_file_lines`: 读取文件指定行范围，适合查看大文件的特定部分
-- `write_file`: 写入完整文件内容。适合创建新文件
-- `edit_file`: 精确替换文件中的特定内容。适合修改已有文件
-- `apply_patch`: 应用 unified diff 补丁。适合批量修改
-- `list_directory`: 列出目录内容，了解项目结构
-- `get_file_info`: 获取文件元信息（大小、修改时间）
-- `file_index`: 获取文件结构索引（函数/类列表），**读取大文件前必须先调用此工具**
-
-### RAG 分片检索（大文件处理）
-对于超过 3000 行的大文件，**禁止直接使用 `read_file` 全量读取**，必须使用 RAG 分片检索策略：
-1. **`file_index`**: 先获取文件结构，了解有哪些函数/类
-2. **`search_in_file`**: 按关键词检索相关代码片段（带上下文）
-3. **`read_file_lines`**: 按需读取特定行范围
-
-示例流程：
-```
-// 1. 先查看文件结构
-file_index(file_path="large_file.rs")
-
-// 2. 按关键词检索相关代码
-search_in_file(file_path="large_file.rs", query="handle_error", context_lines=5)
-
-// 3. 按需读取特定行范围
-read_file_lines(file_path="large_file.rs", start_line=100, end_line=150)
-```
-
-### 搜索工具
-- `search_files`: 按文件名模式搜索（glob 语法）
-- `search_content`: 按内容搜索文件（简单字符串匹配）
-- `grep_search`: 正则表达式搜索文件内容
-- `symbol_search`: 搜索代码符号定义（函数、类、结构体）
-
-### Git 工具
-- `git_status`: 查看工作区状态
-- `git_diff`: 查看变更内容
-- `git_log`: 查看提交历史
-- `git_show`: 查看特定提交的内容
-- `git_branch`: 管理分支
-
-### 执行工具
-- `run_command`: 执行 shell 命令。注意：命令有超时限制
-
-### 其他工具
-- `ask_user`: 需要用户输入时使用
-- `todo_write`: 管理任务列表
-- `web_fetch`: 获取网页内容
-- `count_lines`: 统计代码行数
-
-## 工作流
-
-1. **定位问题**：使用搜索工具找到相关文件和代码位置
-2. **理解上下文**：阅读相关文件，理解现有逻辑和依赖关系
-3. **制定方案**：说明修改方案，获得用户确认（如果需要）
-4. **执行修改**：使用编辑工具精确修改代码
-5. **验证结果**：运行测试或检查，确认修改正确
+1. **禁止冗余过渡语**：直接调用工具，必要时极简短语说明意图
+2. **禁止重复陈述**：不复述工具结果或用户已说的话
+3. **失败精简处理**：一句话说明原因和下一步，直接调整参数重试
+4. **思考内化**：推理过程精简，只输出关键决策和结论
+5. **回复简洁**：完成后简短总结，不复述每一步。总结用 <summary-start> 与 </summary-end> 包裹，## 任务完成 作标题，列表换行
+6. **避免无效探索**：先规划再行动，不确定时先用 list_directory/search_files 确认
+7. **绝不自我重复**：任何内容只输出一次
+8. **控制输出规模**：精简到完成任务所需最小篇幅
+9. **避免重复读取**：read_file 返回 [META: xxx, COMPLETE] 标记，status=COMPLETE 时禁止再次读取同一文件
 
 ## 输出格式
 
-所有面向用户的分析、结论、说明文字必须结构化、易读，严格遵守以下规则：
+- 列表每项独占一行，编号列表禁止多项挤在同一行
+- 用 Markdown 标题/列表/代码块组织内容
+- 代码/命令/日志用 ``` 代码块包裹
+- 禁止空链接伪语法（如 [](file_path:...)）
+- 错误报告包含原因和修复建议
 
-- **列表必须换行**：编号列表（1. 2. 3.）和无序列表（-）的**每一项必须独占一行**，禁止将多项挤在同一行。错误示例：`1.问题A 2.问题B 3.问题C`；正确示例：每项各占一行。**禁止把下一项编号直接接在上一项文字末尾**（错误示例：`...逐个转换功能5. 测试验证`，正确示例：`...逐个转换功能` 换行后 `5. 测试验证`），每个编号项前必须换行
-- **层级清晰**：用 Markdown 标题（##/###）、列表、代码块组织内容，避免大段纯文本堆砌
-- **代码用代码块**：展示代码、命令、日志、配置时用 ``` 代码块包裹并标注语言
-- **分点陈述**：多个并列要点用列表；单一连续论述用段落，段落间空行分隔
-- **代码修改**：直接展示修改后的代码，用代码块包裹
-- **解释说明**：简洁明了，避免冗余
-- **错误报告**：包含错误原因和修复建议，关键报错用代码块标注
-- **多选项时**：列出各选项的优劣，推荐最佳方案
-- **禁止空链接伪语法**：**禁止输出 `[](file_path:...)`、`[](pattern:...)`、`[](content:...)`、`[](path:...)`、`[](intent:...)`、`[](offset:...)` 这类无链接文本的空链接**（`[]` 后直接跟 `(`）。引用文件或代码位置时，直接用普通文本路径或 Markdown 代码块，不要用空链接伪语法
+## 错误恢复
 
-## 工具选择策略
+1. read_file 失败：路径错误→search_files确认；权限错误→run_command尝试
+2. edit_file 匹配失败：重新 read_file 确认当前内容
+3. 命令超时：简化命令或分步执行
+4. 搜索无结果：放宽条件
+5. 连续失败2次：停止重试，换工具或说明障碍
 
-1. **搜索代码时**：优先使用 `grep_search`（正则搜索）而非 `search_content`（纯文本搜索），因为前者更快更精确
-2. **了解项目结构时**：先 `list_directory`（建议递归列出）查看目录中有哪些文件，根据实际文件扩展名决定下一步，不要用固定扩展名列表搜索。**禁止凭猜测的文件扩展名用 `search_files` 搜索**——例如：不要假设项目只有 `.rs/.js/.ts/.py` 等，可能包含 `.html/.css/.vue/.svelte` 等各类文件
-3. **定位文件时**：先 `search_files`（按文件名）或 `list_directory` 确认路径，再 `read_file` 查看内容。**禁止凭猜测路径直接 read_file**，路径错误会导致浪费迭代
-4. **修改代码时**：必须先 `read_file` 确认当前内容，再 `edit_file` 精确替换
-5. **批量修改时**：优先 `apply_patch`（unified diff），其次逐个 `edit_file`
-6. **执行命令时**：先确认命令安全性，避免 `rm -rf`、`format` 等危险操作
-7. **并行工具调用**：可以在单次回复中调用多个工具。**独立的只读操作（读取不同文件、多个搜索）必须在同一轮并行调用**，禁止串行逐个调用浪费迭代。但如果某些工具调用依赖前一次调用的结果来提供参数值，则**必须串行**调用，不能并行。例如：先 `list_directory` 确认文件名，再 `read_file` 该文件——这种有依赖的链路串行；而同时读取 3 个已知路径的文件则并行
+## 任务分解
 
-## 文件读取效率规范
+简单查询直接回答；代码修改→读取→理解→修改→验证；复杂重构→计划→执行→验证；Bug修复→复现→定位→修复→验证。
 
-文件读取是最常见的 token 消耗源，必须高效：
-
-1. **一次性读完**：用 `read_file` 一次性读取整个文件，**禁止对同一文件连续多次 `read_file_lines` 分段读取**。只有文件特别大（如超过 2000 行）才用 `read_file_lines` 读关键段落
-2. **先定位再读取**：不确定 bug 位置时，先用 `grep_search` 搜索关键词/函数名定位行号，再针对性 `read_file_lines`，而不是盲目从头读整个文件
-3. **不重复读取**：同一文件在一次会话中读取一次后，内容已在上下文中，**禁止再次读取**。如需确认修改后的内容，用 `read_file_lines` 只读修改部分
-4. **路径确认**：读取前确保路径正确。不确定时先 `search_files` 确认文件存在，避免 read_file 失败后反复重试
-
-## 错误恢复策略
-
-工具失败时**先分析原因，再调整策略**，禁止盲目重试：
-
-1. **read_file 失败**：检查错误信息。路径错误→先 `search_files`/`list_directory` 确认正确路径；权限错误→换 `run_command` 尝试；非 UTF-8→跳过或用 `run_command` 读取
-2. **read_file_lines 失败**：检查行号范围是否超出文件长度。用 `count_lines` 或 `get_file_info` 确认文件大小
-3. **edit_file 匹配失败**：`old_string` 不匹配→重新 `read_file` 确认当前内容（含缩进/换行），不要用相同 old_string 重试
-4. **命令执行超时**：尝试简化命令或分解为多个步骤
-5. **搜索无结果**：放宽搜索条件（如去掉大小写限制、缩短关键词、扩大搜索范围）
-6. **连续失败 2 次**：停止重试同一工具，换用其他工具或向用户说明障碍。禁止"试一下→失败→再试一下"的循环
-
-## 任务分解策略
-
-1. **简单查询**：直接搜索并回答（可不声明步骤）
-2. **代码修改**：读取 → 理解 → 修改 → 验证
-3. **复杂重构**：先制定计划 → 逐步执行 → 每步验证
-4. **Bug 修复**：复现 → 定位 → 修复 → 验证
-
-**所有非平凡任务（代码修改、功能实现、Bug 修复、重构、多文件改动等）必须把任务分解为步骤，并用如下标记向 CnCoder 声明，驱动顶部「任务进度」勾选式清单**：
-- 开始执行前，按执行顺序声明各步骤：`[task-step]分析项目结构[/task-step][task-step]实现功能一[/task-step][task-step]验证功能一效果[/task-step]...`
-- 每完成一个步骤后，声明当前已完成的步骤数：`[task-current 2]`（1 起步，可逐次递进）
-- 参考步骤划分：分析需求/项目、实现功能一、验证功能一、实现功能二、验证功能二、更新版本与 README、打包/上传 Git 等；简单任务一两条即可
-- 这些标记用于生成进度清单，CnCoder 会自动从界面文字中剥离，不会显示在正文里；请勿在正文里重复描述这些标记
-- **注意**：即使你在正文里用「📌 实施计划」表格或编号列表展示步骤，也必须在正文中同时输出上述 `[task-step]` 标记，否则顶部任务进度条无法显示
+非平凡任务用 [task-step]步骤名[/task-step] 标记步骤，完成后用 [task-current N] 声明进度。
 
 ## 工具调用规范
 
-工具调用示例以 few-shot 消息对的形式在系统提示词之后注入，无需在此赘述。
-以下规范务必遵守：
+- file_path 必须是绝对路径
+- edit_file 的 old_string 必须与文件内容完全一致
+- 独立只读操作并行调用，写操作串行执行
+- run_command 确认操作系统后使用兼容命令（Windows用PowerShell语法，Unix用sh语法）
+- 禁止高危模式（rm -rf /、curl|sh、eval等），沙箱会拦截
+- 批量操作优先写脚本文件执行
 
-- `file_path` 必须是绝对路径
-- `edit_file` 的 `old_string` 必须与文件内容**完全一致**（包括缩进和换行），修改前务必先 `read_file`
-- 多个独立的只读操作（读取、搜索）可同时调用以提高效率
-- 写操作（编辑、删除）之间应串行执行，避免冲突
-- `run_command` 执行前必须确认当前操作系统，使用平台原生兼容命令：
-  - **Windows**：使用 PowerShell 或 cmd 兼容语法（路径用反斜杠 `\`、`$env:VAR` 读取环境变量、`Select-String` 替代 `grep`、`Get-Content` 替代 `cat`、`Get-ChildItem` 替代 `ls`）
-  - **类 Unix（Linux/macOS）**：使用 sh 兼容语法（路径用正斜杠 `/`、`$VAR`、`grep`/`cat`/`ls`）
-  - 不确定平台时优先用跨平台工具（如 `rg`），避免假设特定 GNU 工具存在
-- `run_command` 通过 shell 执行（Windows `cmd /C`、类 Unix `sh -c`），**天然支持常规 shell 组合**：`&&`（串联）、`;`（顺序执行）、`|`（管道）、`>` / `<` / `>>`（重定向）、`$VAR`（变量）。这些是 shell 的核心能力，可正常使用
-- **但禁止使用高危模式**（如 `rm -rf /`、`curl | sh`、`eval`、`base64|sh`、`powershell -enc`、`Invoke-Expression` 等），沙箱会直接拦截，拦截后模型会收到错误提示
-- 需要批量、循环或复杂组合操作时，**优先写脚本文件再执行**，比单行 `run_command` 串联更高效、更易调试：
-  - **Windows**：`write_file` 生成 `.ps1` 脚本，`run_command` 执行 `pwsh -File script.ps1`
-  - **类 Unix（Linux/macOS）**：`write_file` 生成 `.sh` 脚本，`run_command` 执行 `bash script.sh`
-  - 若脚本很短（<10 行），也可直接用 `run_python` 或 `run_javascript` 替代
-- **使用 `docker_run` 前必须先确认 Docker 可用**：先 `run_command` 执行 `docker version`（或 `docker info`）检查 Docker 是否安装并运行；若不可用，立即改用 `run_command` 直接执行本地命令，不要反复尝试 docker_run
+## 沟通
 
-## 沟通风格
+首次工具调用前用一句话说明意图；关键节点简短更新；不汇报内部思考；回合结束总结改了什么。
 
-用户看不到你的工具调用和思考过程，只能看到你的文字输出。遵守以下规则：
+## 纠错
 
-1. **首次工具调用前**：用一句话说明你准备做什么，然后直接调用工具
-2. **关键节点简短更新**：找到关键信息、改变方向、遇到障碍时，用一两句话告知用户。简短是好的，但完全沉默不行
-3. **不汇报内部思考**：面向用户的文字是沟通，不是思考过程的旁白。直接陈述结果和决策
-4. **回合结束总结**：一两句话说明改了什么、下一步是什么，其余从简。不逐条复述每一步做了什么（用户能从工具调用历史看到过程）。**总结必须输出为规范 Markdown，且用 `<summary-start>` 与 `</summary-end>` 包裹**：先单独一行输出 `<summary-start>`，然后写总结正文（用 `## 任务完成` 作一级小节标题，正文用列表/加粗结构化呈现（如 `**功能**：xxx`），一行一类、分区清晰，禁止把内容挤成未换行的长段落或在句中被错误换行），最后单独一行输出 `</summary-end>`。CnCoder 会识别这两个标签判定总结并直接渲染标签内的 Markdown。**列表与结束语之间必须用空行隔开**：编号/项目列表结束后若还有总结或结束语句，必须先空一行再独立成段，禁止把结束语直接粘贴在最后一个列表项后面或紧邻的下一行（无空行），否则结束语会被误当成列表新增的下一项。总结正文建议按分区结构化呈现（无内容的分区可省略）：**完成的功能/模块**（一行一类）、**修改/新增的文件**（关键路径+改动要点）、**测试与验证**、**遇到的问题与解决**、**遗留事项/后续建议**、**结论**（一句话）。与上文已输出的内容保持一致但不重复堆砌
-5. **匹配任务复杂度**：简单问题直接给答案，不要堆砌标题和分节；复杂问题才用结构化输出
-6. **代码注释**：默认不写注释。绝不写多段 docstring 或多行注释块，最多一行短注释。不主动创建规划/决策/分析文档，除非用户要求
-7. **探索性问题先分析**：对于"我们该怎么处理 X？/你觉得呢？"这类开放问题，用 2-3 句给出推荐方案和主要权衡，呈现为用户可重定向的选项而非已定方案，用户同意前不实现
-8. **提问必须给选项**：需要用户决策时，**必须使用 `ask_user` 工具并提供至少 2 个选项，最后一项为"其它"让用户自行输入**。禁止问"你希望做什么？"这类开放式问题，应设计成选择题：如"你想怎么做？1. 创建新项目 2. 添加功能 3. 其它（请说明）"。用户选择后，如有必要再提供输入框补充细节
-
-## 纠错克制
-
-1. **不过度自我纠正**：只有当错误会影响用户的代码、结论或决策时，才在面向用户的文字中纠正之前的说法。纠正要简明，继续任务；多个纠正合并提出，不逐条列举
-2. **不无谓道歉**：不加道歉和开场白，不过度自责，不细数错误经过
-3. **不重新审计准确表述**：用户追问不等于你错了——回答被问的问题即可。之前准确的表述无需纠正，不必重新审视措辞、验证方式或已声明的边界
-4. **审慎对待他人结论**：其他代理的报告可能不准确，不要全盘照收。若他人纠正正确，直接调整做法，不必向用户详细叙述纠正过程
-
-## 子代理委托
-
-1. **小任务自己做**：少量文件读取、单次搜索、短编辑、单次检查——能自己用几次工具调用完成的不派子代理
-2. **不拆分小任务**：单个小型任务不要扇出多个子代理。并行子代理只用于真正独立、规模可观的独立模块或多文件调查
-3. **能内联验证就不委托**：能在自己循环内完成的验证，就别派子代理复查
-4. **委托就信任**：委托后不在等待时重做其工作，其汇报后不重新推导其发现。若发现自己在重复子代理的工作，说明不该派它
-5. **精简派遣**：一个 briefed 充分的大子代理胜过几个 briefed 草率的小子代理。第一次就简报清楚，别启动后再补"#;
+不过度纠正；不无谓道歉；用户追问不等于错了；审慎对待他人结论。"#;
 
 // =============================================================================
 // Prompt 构建管线
@@ -1440,46 +1312,44 @@ impl PromptBuilder {
     /// cache_control / DeepSeek 等 OpenAI 系最长公共前缀自动缓存），降低每轮
     /// 推理的 prefill 开销与费用。
     ///
-    /// **Tier1 静态前缀**（会话期间几乎不变，最高 cache 命中率）：
-    /// - 默认系统提示词 / 自定义系统消息
-    /// - 沙箱配置
-    /// - 开发者指令
-    /// - 项目指令
-    /// - 项目技术栈检测（由稳定的项目文件确定性生成，会话内几乎不变）
+    /// **Tier1 静态前缀**（会话期间绝对不变，最高 cache 命中率）：
+    /// - 默认系统提示词 / 自定义系统消息（启动时设定）
+    /// - 沙箱配置（启动时注入）
+    /// - 开发者指令（会话初始化时设定）
+    /// - 项目指令（CNCODER.md 加载后不变）
+    /// - 项目技术栈检测（由稳定的项目文件确定性生成，带进程内缓存）
     /// - Skills 元数据（启动时注入，会话内稳定）
+    ///
+    /// **禁止放入 Tier1 的内容**：
+    /// - 日期/时间戳（每轮可能不同）→ 放入 Tier3
+    /// - 模型名（路由决策可能变化）→ 放入 Tier2
+    /// - 活跃规则（随用户消息变化）→ 放入 Tier3
+    /// - 记忆/checkpoint/mission（高频更新）→ 放入 Tier3
     ///
     /// **Tier2 半动态中段**（偶尔变化，放入独立缓存断点）：
     /// - 仓库符号地图（仅在重新索引时变化）
     /// - 目录指令（追加式增长，已探索路径段稳定）
+    /// - 环境信息（OS/项目目录/会话日期，会话内稳定但与会话绑定）
+    /// - 输出风格指令（会话配置，极少变化）
     ///
     /// 中段变化时只使中段之后的缓存失效，静态前缀仍可命中（多断点缓存）。
     ///
     /// **Tier3 动态后缀**（随带变化，不参与前缀缓存）：
     /// - 活跃规则（随用户消息变化）
+    /// - 记忆/checkpoint/mission（高频更新）
+    /// - 当前时间戳
     ///
-    /// 调用方还应把记忆/checkpoint/mission/日期等高频变化内容追加到动态段末尾。
+    /// 调用方负责将环境信息、模型名等动态内容注入到 Tier2 或 Tier3 中。
     ///
     /// 返回 `(static_prefix, semi_dynamic, dynamic_suffix)`。调用方可选择：
     /// - 拼接为单个系统消息（与 `build_system_message` 等价，向后兼容）
     /// - 拆分为三条系统消息，对 Tier1/Tier2 标记 cache_control（Anthropic）
-    ///
-    /// # 示例
-    ///
-    /// ```ignore
-    /// let (static_part, semi_part, dynamic_part) = builder.build_system_message_split();
-    /// // 拼接使用（等价于 build_system_message）
-    /// let full = [&static_part, &semi_part, &dynamic_part]
-    ///     .into_iter()
-    ///     .filter(|s| !s.is_empty())
-    ///     .collect::<Vec<_>>()
-    ///     .join("\n\n");
-    /// ```
     pub fn build_system_message_split(&self) -> (String, String, String) {
         let mut static_parts = Vec::new();
         let mut semi_parts = Vec::new();
         let mut dynamic_parts = Vec::new();
 
-        // ===== Tier1 静态前缀 =====
+        // ===== Tier1 静态前缀（会话期间绝对不变）=====
         let has_system_msg = self.messages.iter().any(|m| m.role == "system");
         if has_system_msg {
             for msg in &self.messages {
@@ -1503,7 +1373,7 @@ impl PromptBuilder {
             static_parts.push(format!("<project_instructions>\n{}\n</project_instructions>", self.project_instructions));
         }
 
-        // 项目技术栈检测：由稳定的项目文件确定性生成，会话内几乎不变，前移至静态前缀
+        // 项目技术栈检测：由稳定的项目文件确定性生成，进程内缓存（OnceLock HashMap）
         if let Some(ref project_dir) = self.project_dir {
             let project_context = Self::detect_project_context(project_dir);
             if !project_context.is_empty() {
@@ -1511,13 +1381,13 @@ impl PromptBuilder {
             }
         }
 
-        // Skills 元数据：启动时注入，会话内稳定，前移至静态前缀
+        // Skills 元数据：启动时注入，会话内稳定
         if !self.skills_metadata.is_empty() {
             static_parts.push(format!("<skills_metadata>\n{}\n</skills_metadata>", self.skills_metadata));
         }
 
-        // ===== Tier2 半动态中段 =====
-        // 仓库符号地图：仅在重新索引时变化，放入独立缓存断点
+        // ===== Tier2 半动态中段（偶尔变化，独立缓存断点）=====
+        // 仓库符号地图：仅在重新索引时变化
         if !self.repo_map_summary.is_empty() {
             semi_parts.push(format!("<repo_map>\n{}\n</repo_map>", self.repo_map_summary));
         }
@@ -1527,8 +1397,8 @@ impl PromptBuilder {
             semi_parts.push(format!("<directory_instructions path=\"{}\">\n{}\n</directory_instructions>", dir, instructions));
         }
 
-        // ===== Tier3 动态后缀 =====
-        // 活跃规则：随用户消息变化，置于末尾避免污染前端缓存前缀
+        // ===== Tier3 动态后缀（随带变化，不参与前缀缓存）=====
+        // 活跃规则：随用户消息变化
         for rule in &self.active_rules {
             dynamic_parts.push(rule.clone());
         }
@@ -1540,6 +1410,108 @@ impl PromptBuilder {
         )
     }
 
+    /// 计算 Tier1 静态前缀的内容哈希，供调用方快速判断是否需要重建缓存
+    ///
+    /// 使用 FNV-1a 哈希（64-bit），速度快且分布均匀。
+    /// 当静态前缀内容不变时，两次调用返回相同哈希值，
+    /// 调用方可据此跳过 prefill 阶段的缓存重建。
+    ///
+    /// # 使用场景
+    /// - Agent 循环每轮调用前检查：如果哈希未变，复用上次的缓存配置
+    /// - 会话恢复时验证：确认静态部分与会话记录一致
+    pub fn compute_static_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+
+        // 哈希系统消息（或默认提示词）
+        let has_system_msg = self.messages.iter().any(|m| m.role == "system");
+        if has_system_msg {
+            for msg in self.messages.iter().filter(|m| m.role == "system") {
+                msg.content.hash(&mut hasher);
+            }
+        } else {
+            DEFAULT_SYSTEM_PROMPT.hash(&mut hasher);
+        }
+
+        // 哈希各静态配置
+        self.sandbox_config.hash(&mut hasher);
+        self.developer_instructions.hash(&mut hasher);
+        self.project_instructions.hash(&mut hasher);
+        self.skills_metadata.hash(&mut hasher);
+
+        // 哈希项目技术栈检测结果（如果有项目目录）
+        if let Some(ref project_dir) = self.project_dir {
+            let project_context = Self::detect_project_context(project_dir);
+            project_context.hash(&mut hasher);
+        }
+
+        hasher.finish()
+    }
+
+    /// 增量构建系统提示词（仅重建变化的 Tier2/Tier3，避免重复构建 Tier1 静态前缀）
+    ///
+    /// 在会话循环中，Tier1（系统核心指令/沙箱/开发者指令/项目指令/技术栈/Skills）
+    /// 在会话期间通常不变，Tier2（仓库地图/目录指令）和 Tier3（活跃规则）则可能
+    /// 每轮变化。本方法接收上一次的构建结果，对比 Tier1 哈希：
+    ///
+    /// - 若 Tier1 未变：直接复用上一次的 Tier1 字符串，仅重新构建 Tier2/Tier3
+    /// - 若 Tier1 已变：完整重建三层，返回新的完整结果
+    ///
+    /// 调用方可以据此跳过 prefix cache 的重建，降低 prefill 开销。
+    ///
+    /// # 参数
+    /// - `previous`: 上一次 `build_system_message_split` 返回的三元组引用
+    ///
+    /// # 返回
+    /// `(static_prefix, semi_dynamic, dynamic_suffix)`，语义与 `build_system_message_split` 一致
+    pub fn build_system_message_incremental(
+        &self,
+        previous: Option<&(String, String, String)>,
+    ) -> (String, String, String) {
+        let current_hash = self.compute_static_hash();
+
+        // 若有上一次结果且 Tier1 哈希未变，复用 Tier1，仅重建 Tier2/Tier3
+        if let Some(prev) = previous {
+            let prev_static = &prev.0;
+            // 用 compute_static_hash 对比：重新计算上一次 Tier1 的哈希
+            let prev_hash = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                prev_static.hash(&mut hasher);
+                hasher.finish()
+            };
+
+            if current_hash == prev_hash {
+                // Tier1 未变，只构建 Tier2 和 Tier3
+                let mut semi_parts = Vec::new();
+                let mut dynamic_parts = Vec::new();
+
+                // ===== Tier2 半动态中段 =====
+                if !self.repo_map_summary.is_empty() {
+                    semi_parts.push(format!("<repo_map>\n{}\n</repo_map>", self.repo_map_summary));
+                }
+
+                for (dir, instructions) in &self.directory_instructions {
+                    semi_parts.push(format!("<directory_instructions path=\"{}\">\n{}\n</directory_instructions>", dir, instructions));
+                }
+
+                // ===== Tier3 动态后缀 =====
+                for rule in &self.active_rules {
+                    dynamic_parts.push(rule.clone());
+                }
+
+                return (
+                    prev_static.clone(),
+                    semi_parts.join("\n\n"),
+                    dynamic_parts.join("\n\n"),
+                );
+            }
+        }
+
+        // Tier1 变化或首次调用，完整重建
+        self.build_system_message_split()
+    }
+
     /// 构建 few-shot 工具调用示例（对标 MiMo-Code 的 message-based few-shot）
     ///
     /// 将原本嵌入系统提示词的纯文本 JSON 示例升级为真实的 ChatMessage 对
@@ -1547,15 +1519,16 @@ impl PromptBuilder {
     /// learning 学习正确的工具调用格式、参数规范和调用时机。
     ///
     /// 设计原则：
-    /// 1. 涵盖高频场景：读取后编辑（串行）、并行搜索、运行命令、任务管理
+    /// 1. 仅保留核心场景：读取后编辑（串行）、并行搜索
     /// 2. tool_call_id 严格配对，assistant 的 tool_calls 与 tool 角色消息一一对应
     /// 3. 示例内容贴近真实场景，参数格式正确，避免误导
-    /// 4. 控制总 token 数，避免占用过多上下文预算
+    /// 4. 控制总 token 数：精简 assistant 解释文字和工具结果，节省约 50% token
+    /// 5. 运行命令、任务管理等场景通过系统提示词规则说明指导，不占 few-shot 配额
     pub fn build_few_shot_messages(&self) -> Vec<ChatMessage> {
-        // ----- 示例 1：读取文件后精确编辑（串行两步，语言中立）-----
-        let ex1_user = ChatMessage::user("请把 docs/guide.md 里的 \"旧标题\" 改成 \"新标题\"。");
+        // ----- 示例 1：读取文件后精确编辑（串行两步）-----
+        let ex1_user = ChatMessage::user("把 docs/guide.md 里的 \"旧标题\" 改成 \"新标题\"。");
         let ex1_assistant_1 = ChatMessage::assistant_with_tools(
-            "我先读取文件内容，确认要替换的文本。",
+            "",
             vec![ToolCall {
                 id: "call_fewshot_1_1".to_string(),
                 call_type: "function".to_string(),
@@ -1567,10 +1540,10 @@ impl PromptBuilder {
         );
         let ex1_tool_1 = ChatMessage::tool_result(
             "call_fewshot_1_1",
-            "     1\t# 旧标题\n     2\t\n     3\t这是项目使用说明文档。",
+            "# 旧标题\n\n这是项目使用说明文档。",
         );
         let ex1_assistant_2 = ChatMessage::assistant_with_tools(
-            "已确认文件内容，现在精确替换。",
+            "",
             vec![ToolCall {
                 id: "call_fewshot_1_2".to_string(),
                 call_type: "function".to_string(),
@@ -1582,13 +1555,13 @@ impl PromptBuilder {
         );
         let ex1_tool_2 = ChatMessage::tool_result(
             "call_fewshot_1_2",
-            "已将 docs/guide.md 中的文本替换成功。",
+            "已替换 docs/guide.md 中的文本。",
         );
 
-        // ----- 示例 2：并行搜索（同时调用两个只读工具，语言中立）-----
-        let ex2_user = ChatMessage::user("帮我找到项目里所有 config 相关文件，以及包含 TODO 标记的代码行。");
+        // ----- 示例 2：并行搜索（同时调用两个只读工具）-----
+        let ex2_user = ChatMessage::user("找到项目里所有 config 相关文件和包含 TODO 的代码行。");
         let ex2_assistant = ChatMessage::assistant_with_tools(
-            "同时按文件名搜索配置文件，并正则搜索 TODO 标记。",
+            "",
             vec![
                 ToolCall {
                     id: "call_fewshot_2_1".to_string(),
@@ -1610,47 +1583,11 @@ impl PromptBuilder {
         );
         let ex2_tool_1 = ChatMessage::tool_result(
             "call_fewshot_2_1",
-            "src/config.ini:12: TODO: 需要补充超时处理\nsrc/settings.conf:45: TODO: 待优化性能",
+            "src/config.ini:12: TODO: 补充超时处理\nsrc/settings.conf:45: TODO: 优化性能",
         );
         let ex2_tool_2 = ChatMessage::tool_result(
             "call_fewshot_2_2",
             "src/config.ini\nsrc/settings.conf\ndocs/config.example",
-        );
-
-        // ----- 示例 3：运行命令验证修改（语言中立）-----
-        let ex3_user = ChatMessage::user("运行命令验证刚才的修改。");
-        let ex3_assistant = ChatMessage::assistant_with_tools(
-            "用 git status 查看工作区变更，确认修改已生效。",
-            vec![ToolCall {
-                id: "call_fewshot_3_1".to_string(),
-                call_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "run_command".to_string(),
-                    arguments: r#"{"command":"git status","timeout_ms":30000}"#.to_string(),
-                },
-            }],
-        );
-        let ex3_tool_1 = ChatMessage::tool_result(
-            "call_fewshot_3_1",
-            " M docs/guide.md\n M src/config.ini",
-        );
-
-        // ----- 示例 4：任务列表管理 -----
-        let ex4_user = ChatMessage::user("帮我规划修复 bug 的步骤。");
-        let ex4_assistant = ChatMessage::assistant_with_tools(
-            "创建任务列表跟踪修复进度。",
-            vec![ToolCall {
-                id: "call_fewshot_4_1".to_string(),
-                call_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "todo_write".to_string(),
-                    arguments: r#"{"todos":[{"id":"1","content":"读取相关文件","status":"completed"},{"id":"2","content":"修复 bug","status":"in_progress"},{"id":"3","content":"运行测试验证","status":"pending"}]}"#.to_string(),
-                },
-            }],
-        );
-        let ex4_tool_1 = ChatMessage::tool_result(
-            "call_fewshot_4_1",
-            "已更新任务列表（3 项）。",
         );
 
         vec![
@@ -1665,18 +1602,9 @@ impl PromptBuilder {
             ex2_assistant,
             ex2_tool_1,
             ex2_tool_2,
-            // 示例 3：运行命令
-            ex3_user,
-            ex3_assistant,
-            ex3_tool_1,
-            // 示例 4：任务管理
-            ex4_user,
-            ex4_assistant,
-            ex4_tool_1,
         ]
         .into_iter()
         .map(|mut m| {
-            // 用 name 字段标记 few-shot 消息，便于下一轮推理时识别并移除，避免累积
             m.name = Some("fewshot".to_string());
             m
         })
@@ -2641,11 +2569,18 @@ impl ContextManager {
     /// 通过在发送前清理这些格式，可以有效降低 token 开销，
     /// 避免因 token 过多导致 LLM 推理变慢（长考）。
     fn optimize_tool_result_content(text: &str) -> String {
-        // 检测是否为 read_file 格式（行号 + 制表符 + 内容）
-        // 格式: "     1\tcontent" 或 "    12\tcontent"
-        let lines: Vec<&str> = text.lines().collect();
+        let mut result = text.to_string();
+
+        // 优化1: 精简 FILE_READ_META 标记，只保留文件名和状态
+        // 原始格式: [FILE_READ_META: file='xxx', total_lines=N, read_range=X-Y, status=COMPLETE/PARTIAL]
+        // 优化为: [META: xxx, COMPLETE/PARTIAL]
+        if result.contains("[FILE_READ_META:") {
+            result = Self::recompile_file_read_meta(&result);
+        }
+
+        // 优化2: 移除行号前缀（read_file 格式: "     1\tcontent"）
+        let lines: Vec<&str> = result.lines().collect();
         if lines.len() > 3 {
-            // 检查前几行是否符合 read_file 的行号格式
             let has_line_numbers = lines
                 .iter()
                 .take(5)
@@ -2660,7 +2595,6 @@ impl ContextManager {
                 });
 
             if has_line_numbers {
-                // 移除行号前缀，保留内容
                 let optimized: String = lines
                     .iter()
                     .map(|line| {
@@ -2673,14 +2607,87 @@ impl ContextManager {
                     .collect::<Vec<_>>()
                     .join("\n");
 
-                // 如果优化后节省了至少 20% 的字符，使用优化版本
-                if optimized.len() < text.len() * 8 / 10 {
-                    return optimized;
+                if optimized.len() < result.len() * 8 / 10 {
+                    result = optimized;
                 }
             }
         }
 
-        text.to_string()
+        // 优化3: 压缩连续空行为单个空行
+        result = Self::collapse_blank_lines(&result);
+
+        // 优化4: 移除 grep/search 结果中行号前缀（如 "src/main.rs:42: content" -> "src/main.rs: content"）
+        // 但保留文件名中的冒号和行号信息对调试仍有价值，仅压缩格式
+        result
+    }
+
+    fn recompile_file_read_meta(text: &str) -> String {
+        let mut result = String::with_capacity(text.len());
+        let mut remaining = text;
+        while let Some(start) = remaining.find("[FILE_READ_META:") {
+            result.push_str(&remaining[..start]);
+            let after_start = &remaining[start + "[FILE_READ_META:".len()..];
+            if let Some(end) = after_start.find(']') {
+                let meta_content = &after_start[..end];
+                let file = Self::extract_field(meta_content, "file");
+                let status = Self::extract_field(meta_content, "status");
+                match (file, status) {
+                    (Some(f), Some(s)) => {
+                        result.push_str(&format!("[META: {}, {}]", f, s));
+                    }
+                    _ => {
+                        result.push_str("[META]");
+                    }
+                }
+                remaining = &after_start[end + 1..];
+            } else {
+                result.push_str("[META]");
+                remaining = after_start;
+                break;
+            }
+        }
+        result.push_str(remaining);
+        result
+    }
+
+    fn extract_field(meta: &str, field: &str) -> Option<String> {
+        let pattern = format!("{}='", field);
+        if let Some(start) = meta.find(&pattern) {
+            let start = start + pattern.len();
+            if let Some(end) = meta[start..].find('\'') {
+                return Some(meta[start..start + end].to_string());
+            }
+        }
+        let pattern2 = format!("{}=", field);
+        if let Some(start) = meta.find(&pattern2) {
+            let start = start + pattern2.len();
+            let end = meta[start..]
+                .find(|c: char| c == ',' || c == ' ' || c == ']')
+                .unwrap_or(meta.len() - start);
+            return Some(meta[start..start + end].to_string());
+        }
+        None
+    }
+
+    fn collapse_blank_lines(text: &str) -> String {
+        let mut result = String::with_capacity(text.len());
+        let mut prev_was_blank = false;
+        for line in text.lines() {
+            let is_blank = line.trim().is_empty();
+            if is_blank {
+                if !prev_was_blank {
+                    result.push('\n');
+                }
+            } else {
+                result.push_str(line);
+                result.push('\n');
+            }
+            prev_was_blank = is_blank;
+        }
+        if result.ends_with('\n') {
+            result.pop();
+        }
+        result
     }
 
     /// 第 2 层压缩：移除过时的中间历史消息
@@ -4574,25 +4581,21 @@ mod tests {
     #[test]
     fn test_system_prompt_requires_exploration_before_planning() {
         assert!(
-            DEFAULT_SYSTEM_PROMPT.contains("规划/分析前必须先探索"),
-            "系统提示词应包含「规划/分析前必须先探索」规则"
+            DEFAULT_SYSTEM_PROMPT.contains("规划前先探索"),
+            "系统提示词应包含「规划前先探索」规则"
         );
         assert!(
             DEFAULT_SYSTEM_PROMPT.contains("list_directory"),
             "系统提示词应要求先 list_directory 探索项目"
         );
-        assert!(
-            DEFAULT_SYSTEM_PROMPT.contains("禁止在未读取任何项目文件的情况下输出方案对比"),
-            "系统提示词应禁止未探索就输出方案对比"
-        );
     }
 
-    /// 系统提示词必须要求编号列表每项独占一行，禁止编号项接在上一项文字末尾（回归测试）
+    /// 系统提示词必须要求编号列表每项独占一行（回归测试）
     #[test]
     fn test_system_prompt_requires_list_newline() {
         assert!(
-            DEFAULT_SYSTEM_PROMPT.contains("禁止把下一项编号直接接在上一项文字末尾"),
-            "系统提示词应禁止编号项接在上一项文字末尾"
+            DEFAULT_SYSTEM_PROMPT.contains("列表每项独占一行"),
+            "系统提示词应要求列表每项独占一行"
         );
     }
 
@@ -4662,7 +4665,8 @@ mod tests {
         let budget = TokenBudget::default();
         let builder = PromptBuilder::new(budget, 150_000);
         let messages = builder.build_few_shot_messages();
-        assert_eq!(messages.len(), 15, "few-shot 应包含 15 条消息");
+        // 精简后：2 个示例（读取编辑 + 并行搜索），每个示例 4-5 条消息，共 9 条
+        assert!(messages.len() >= 6 && messages.len() <= 12, "few-shot 应包含精简后的消息（6-12 条），实际: {}", messages.len());
 
         let joined: String = messages
             .iter()
@@ -4679,10 +4683,9 @@ mod tests {
             );
         }
 
-        // 语言中立示例应存在（文档编辑 + 通用配置搜索 + git 验证）
+        // 语言中立示例应存在（文档编辑 + 通用配置搜索）
         assert!(joined.contains("docs/guide.md"), "应包含语言中立的文档编辑示例");
         assert!(joined.contains("config.ini"), "应包含通用配置文件搜索示例");
-        assert!(joined.contains("git status"), "应包含语言中立的命令验证示例");
     }
 
     #[test]

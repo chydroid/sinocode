@@ -1234,6 +1234,7 @@ mod tests {
             agent_loop_state: None,
             model: None,
             interrupt_reason: None,
+            context_snapshot: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -1264,6 +1265,7 @@ mod tests {
             agent_loop_state: None,
             model: None,
             interrupt_reason: None,
+            context_snapshot: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -1299,6 +1301,7 @@ mod tests {
             agent_loop_state: None,
             model: None,
             interrupt_reason: None,
+            context_snapshot: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -1326,6 +1329,7 @@ mod tests {
             agent_loop_state: None,
             model: None,
             interrupt_reason: None,
+            context_snapshot: None,
         };
 
         let json = SessionStore::export_json(&data).unwrap();
@@ -1358,6 +1362,7 @@ mod tests {
             agent_loop_state: None,
             model: None,
             interrupt_reason: None,
+            context_snapshot: None,
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -1391,6 +1396,7 @@ mod tests {
             agent_loop_state: None,
             model: None,
             interrupt_reason: None,
+            context_snapshot: None,
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -1595,6 +1601,7 @@ mod tests {
                 agent_loop_state: None,
                 model: None,
             interrupt_reason: None,
+            context_snapshot: None,
             };
             handles.push(tokio::spawn(async move {
                 store_clone
@@ -1679,6 +1686,7 @@ mod tests {
                 agent_loop_state: None,
                 model: None,
             interrupt_reason: None,
+                context_snapshot: None,
             };
             handles.push(tokio::spawn(async move {
                 store_clone
@@ -1724,6 +1732,7 @@ mod tests {
             agent_loop_state: None,
             model: None,
             interrupt_reason: None,
+            context_snapshot: None,
         };
 
         // 第一次保存（无 .bak 生成，因为文件不存在）

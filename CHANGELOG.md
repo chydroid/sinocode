@@ -4,7 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.157）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.158）。
+
+## [GUI & CLI 1.0.158] - 2026-08-27
+
+### 重大修复
+- **sha2-asm 编译警告修复**：移除 Cargo.toml 中 sha2-asm 的 dev profile 配置（该 crate 已合并到 sha2），解决打包警告。
+
+### Token 优化
+- **系统提示词精简**：DEFAULT_SYSTEM_PROMPT 从约 8000 字符精简到约 1800 字符，节省约 75% 的系统提示词 token。
+- **Few-shot 示例精简**：从 4 个示例 15 条消息精简到 2 个示例 9 条消息，节省约 50% 的 few-shot token。
+- **工具输出格式优化**：移除 read_file 行号前缀、精简元信息标记（[FILE_READ_META] → [META]）、压缩空行。
+- **增量 Prompt 构建**：添加 build_system_message_incremental 方法，Tier1 静态前缀未变化时复用缓存，减少重复传输。
+- **Tier1 前缀稳定性增强**：分离静态前缀、半动态中段和动态后缀，提升前缀缓存命中率。
+
+### 改进
+- **日志级别调整**：默认日志级别从 INFO/WARN 改为 ERROR，大幅减少日志输出量。支持 RUST_LOG 环境变量临时调整。
+- **日志自动清理**：启动时自动删除超过 7 天的旧日志文件。
+
+### 新增功能
+- **上下文快照保存与恢复**：关闭软件时保存会话 Ctx 数据，再次打开时自动恢复。
+- **RAG 分片检索建议**：超过 3000 行的文件提示使用 file_index → search_in_file → read_file_lines 分片检索；超过 800 行的文件建议先查看 file_index 结构。
 
 ## [GUI & CLI 1.0.157] - 2026-08-27
 

@@ -1059,7 +1059,7 @@ impl ToolExecutor {
         };
 
         let duration = start.elapsed().as_millis() as u64;
-        let result = result.with_duration(duration);
+        let result = result.with_duration(duration).pre_compress();
 
         // 记录工具使用统计
         self.registry.record_usage(tool_name);
@@ -2476,7 +2476,7 @@ impl ToolExecutor {
                                 }
                                 if truncate_at < guard.len() {
                                     let _ = guard.drain(..truncate_at);
-                                    guard.insert_str(0, "[...输出已截断...]\n");
+                                    guard.insert_str(0, "...[output truncated]...\n");
                                 }
                             }
                         }
@@ -2508,7 +2508,7 @@ impl ToolExecutor {
                                 }
                                 if truncate_at < guard.len() {
                                     let _ = guard.drain(..truncate_at);
-                                    guard.insert_str(0, "[...输出已截断...]\n");
+                                    guard.insert_str(0, "...[output truncated]...\n");
                                 }
                             }
                         }
@@ -3442,14 +3442,8 @@ pub fn truncate_output_smart(content: &str, max_bytes: usize) -> String {
     let tail = &content[tail_boundary..];
 
     format!(
-        "{}\n\n... [已截断 {} 字节] ...\n\n{}",
+        "{}\n...[truncated {} bytes]...\n{}",
         head,
-        // R5-BUG-001 修复：原实现 `content.chars().count() - max_bytes` 在内容含大量
-        // 多字节 UTF-8 字符（如中文）时会下溢——`content.len()`（字节）已 > max_bytes，
-        // 但 `content.chars().count()`（字符数）可能 < max_bytes，导致减法回绕为
-        // usize::MAX（release）或 panic（debug）。
-        // 此外，函数内 max_bytes 始终作为字节预算使用（truncate_with_error_priority
-        // 内部全用 `.len()`），故显示"截断字节数"语义一致。
         content.len().saturating_sub(max_bytes),
         tail
     )
@@ -3573,7 +3567,7 @@ fn truncate_with_error_priority(content: &str, max_chars: usize) -> Option<Strin
                 .map(|l| l.len() + 1)
                 .sum::<usize>();
             result.push_str(&format!(
-                "\n... [已截断 {} 行 / {} 字符] ...\n\n",
+                "\n...[truncated {} lines / {} chars]...\n",
                 start - last_end,
                 skipped
             ));
@@ -3615,7 +3609,7 @@ fn truncate_with_error_priority(content: &str, max_chars: usize) -> Option<Strin
 
     if truncated_chars > 0 {
         result = format!(
-            "{}\n... [总计已截断 {} 字符] ...",
+            "{}\n...[total truncated {} chars]...",
             result.trim_end(),
             truncated_chars
         );
@@ -4080,7 +4074,7 @@ async fn execute_read_file(
         // 借鉴 jcode read：给出精确的续读 offset，避免模型反复猜测
         let shown_lines = content.lines().count();
         format!(
-            "{}\n[文件过大，已截断到 ~{} 字节（共 {} 行）。使用 read_file 的 offset={} 参数可继续读取剩余内容]",
+            "{}\n[file too large, truncated to ~{} bytes ({} lines). Use read_file offset={} to read more]",
             result_content, context.max_file_read_size, shown_lines, shown_lines
         )
     } else {
@@ -6031,13 +6025,13 @@ async fn execute_search_files(
     let pattern_normalized = pattern.replace('\\', "/");
     if Path::new(&pattern).is_absolute() {
         return Err(ToolError::PermissionDenied(format!(
-            "search_files 不允许使用绝对路径 pattern: {}（请在 path 参数指定搜索目录）",
+            "search_files: absolute patterns not allowed: {} (use path param to specify directory)",
             pattern
         )));
     }
     if pattern_normalized.split('/').any(|c| c == "..") {
         return Err(ToolError::PermissionDenied(format!(
-            "search_files pattern 不允许包含 '..': {}",
+            "search_files: '..' not allowed in pattern: {}",
             pattern
         )));
     }
@@ -6079,17 +6073,17 @@ async fn execute_search_files(
         Err(e) => {
             return Err(ToolError::ExecutionFailed {
                 tool: "search_files".to_string(),
-                message: format!("无效的 glob 模式 '{}': {}", pattern, e),
+                message: format!("invalid glob pattern '{}': {}", pattern, e),
             });
         }
     }
 
     let count = matched_files.len();
     let result = if matched_files.is_empty() {
-        format!("未找到匹配 '{}' 的文件", pattern)
+        format!("no files match '{}'", pattern)
     } else {
         format!(
-            "找到 {} 个匹配文件:\n{}",
+            "{} files found:\n{}",
             count,
             matched_files.join("\n")
         )
@@ -6135,24 +6129,17 @@ async fn execute_search_content_with_ripgrep(
     let file_glob = get_optional_string_arg(args, "glob");
 
     let mut cmd = command_no_window("rg");
-    cmd.arg("--line-number")
-       .arg("--color=never")
-       .arg("--max-count=50")      // 每个文件最多 50 条匹配
-       .arg("--max-filesize=10M")   // 跳过大文件
-       .arg("--fixed-strings")      // 纯字符串搜索，非正则
+    cmd.arg("--color=never")
+       .arg("--max-count=50")
+       .arg("--max-filesize=10M")
+       .arg("--fixed-strings")
        .arg("-e")
        .arg(pattern);
 
-    // 排除各类依赖/构建/版本控制目录，避免在巨大目录上长时间扫描导致工具"卡住"。
-    // 保留 rg 默认行为（尊重 .gitignore/.ignore），仅额外排除常见大目录；
-    // 不传 --hidden/--no-ignore，避免把隐藏目录也扫进来放大扫描量。
     cmd.arg("--glob")
        .arg("!**/{.git,.svn,.hg,node_modules,vendor,target,build,dist,out,bin,obj,.venv,venv,__pycache__,dist-newstyle,.cargo,.next}/**");
 
-    // 如果指定了 glob 过滤，添加文件类型过滤
     if let Some(glob_pattern) = file_glob {
-        // rg 的 --glob 参数不支持 **/* 格式，需要转换
-        // 只在 glob 模式不是 **/* 时添加过滤
         if glob_pattern != "**/*" && !glob_pattern.is_empty() {
             cmd.arg("--glob").arg(glob_pattern);
         }
@@ -6160,29 +6147,25 @@ async fn execute_search_content_with_ripgrep(
 
     cmd.arg(search_dir);
 
-    // 超时保护：rg 扫描超大目录可能很慢甚至挂起。此前 `cmd.output().await`
-    // 无超时，用户观察到 search_content「运行中」永远不结束。用 60 秒超时，
-    // 超时返回明确的错误提示而非让界面一直转圈。
     let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
         .await
         .map_err(|_| ToolError::TimeoutError(format!(
-            "search_content 搜索 '{}' 超时（60秒），可能目录过大或包含海量文件；请缩小搜索范围",
+            "search_content timed out (60s) searching '{}'; try narrowing the search scope",
             pattern
         )))?
         .map_err(|e| ToolError::ExecutionFailed {
         tool: "search_content".to_string(),
-        message: format!("执行 ripgrep 失败: {}", e),
+        message: format!("ripgrep execution failed: {}", e),
     })?;
 
     let stdout = crate::decode_output(&output.stdout);
 
     let result = if stdout.is_empty() {
-        format!("未找到包含 '{}' 的内容", pattern)
+        format!("no matches for '{}'", pattern)
     } else {
-        // 限制输出行数
         let lines: Vec<&str> = stdout.lines().take(100).collect();
         let count = lines.len();
-        format!("找到匹配内容 (显示前 {} 行):\n{}", count, lines.join("\n"))
+        format!("{} matches (showing first {}):\n{}", count, count, lines.join("\n"))
     };
 
     Ok(ToolExecutionResult::success("search_content", truncate_output_smart(&result, 50000)))
@@ -6201,13 +6184,13 @@ async fn execute_search_content_fallback(
     let file_glob_normalized = file_glob.replace('\\', "/");
     if Path::new(file_glob).is_absolute() {
         return Err(ToolError::PermissionDenied(format!(
-            "search_content glob 不允许使用绝对路径: {}",
+            "search_content: absolute glob not allowed: {}",
             file_glob
         )));
     }
     if file_glob_normalized.split('/').any(|c| c == "..") {
         return Err(ToolError::PermissionDenied(format!(
-            "search_content glob 不允许包含 '..': {}",
+            "search_content: '..' not allowed in glob: {}",
             file_glob
         )));
     }
@@ -6268,10 +6251,10 @@ async fn execute_search_content_fallback(
                 let file_content = crate::decode_output(&raw_bytes);
 
                 // 逐行搜索匹配
-                for (line_num, line) in file_content.lines().enumerate() {
+                for (_line_num, line) in file_content.lines().enumerate() {
                     if line.contains(pattern) {
                         let file_path_str = entry.to_string_lossy().to_string();
-                        results.push(format!("{}:{}: {}", file_path_str, line_num + 1, line));
+                        results.push(format!("{}: {}", file_path_str, line));
                     }
                 }
             }
@@ -6279,17 +6262,17 @@ async fn execute_search_content_fallback(
         Err(e) => {
             return Err(ToolError::ExecutionFailed {
                 tool: "search_content".to_string(),
-                message: format!("无效的 glob 模式 '{}': {}", file_glob, e),
+                message: format!("invalid glob pattern '{}': {}", file_glob, e),
             });
         }
     }
 
     let count = results.len();
     let result = if results.is_empty() {
-        format!("未找到包含 '{}' 的内容", pattern)
+        format!("no matches for '{}'", pattern)
     } else {
         format!(
-            "找到 {} 处匹配:\n{}",
+            "{} matches:\n{}",
             count,
             results.join("\n")
         )
@@ -11645,14 +11628,12 @@ async fn execute_grep_with_ripgrep(
         .or_else(|| get_optional_string_arg(args, "glob"));
 
     let mut cmd = command_no_window("rg");
-    cmd.arg("--line-number")
-       .arg("--color=never")
-       .arg("--max-count=50")      // 每个文件最多 50 条匹配
-       .arg("--max-filesize=10M")   // 跳过大文件
+    cmd.arg("--color=never")
+       .arg("--max-count=50")
+       .arg("--max-filesize=10M")
        .arg("-e")
        .arg(pattern);
 
-    // 排除常见大目录，避免在巨大目录上长时间扫描导致工具"卡住"
     cmd.arg("--glob")
        .arg("!**/{.git,.svn,.hg,node_modules,vendor,target,build,dist,out,bin,obj,.venv,venv,__pycache__,dist-newstyle,.cargo,.next}/**");
 
@@ -11672,35 +11653,31 @@ async fn execute_grep_with_ripgrep(
     let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
         .await
         .map_err(|_| ToolError::TimeoutError(format!(
-            "grep_search 搜索 '{}' 超时（60秒），可能目录过大或包含海量文件；请缩小搜索范围",
+            "grep_search timed out (60s) searching '{}'; try narrowing the search scope",
             pattern
         )))?
         .map_err(|e| ToolError::ExecutionFailed {
         tool: "grep_search".to_string(),
-        message: format!("执行 ripgrep 失败: {}", e),
+        message: format!("ripgrep execution failed: {}", e),
     })?;
 
-    // rg 返回退出码 1 表示无匹配，2 表示错误
-    // 进程被信号终止时 code() 返回 None，不能默认为 0（会误判为成功），
-    // 用 -1 表示异常终止，落入 else 分支按无匹配或错误处理
     let exit_code = output.status.code().unwrap_or(-1);
     if exit_code == 2 {
         let stderr = crate::decode_output(&output.stderr);
         return Err(ToolError::ExecutionFailed {
             tool: "grep_search".to_string(),
-            message: format!("ripgrep 执行错误: {}", stderr.trim()),
+            message: format!("ripgrep error: {}", stderr.trim()),
         });
     }
 
     let stdout = crate::decode_output(&output.stdout);
 
     let result = if stdout.is_empty() {
-        format!("未找到匹配正则 '{}' 的内容", pattern)
+        format!("no matches for '{}'", pattern)
     } else {
-        // 限制输出行数
         let lines: Vec<&str> = stdout.lines().take(100).collect();
         let count = lines.len();
-        format!("找到匹配内容 (显示前 {} 行):\n{}", count, lines.join("\n"))
+        format!("{} matches (showing first {}):\n{}", count, count, lines.join("\n"))
     };
 
     Ok(ToolExecutionResult::success("grep_search", truncate_output_smart(&result, 50000)))
@@ -11719,7 +11696,7 @@ async fn execute_grep_fallback(
         .build()
         .map_err(|e| ToolError::InvalidArguments {
             tool: "grep_search".to_string(),
-            message: format!("无效的正则表达式 '{}': {}", pattern, e),
+            message: format!("invalid regex '{}': {}", pattern, e),
         })?;
 
     let file_glob = get_optional_string_arg(args, "file_pattern")
@@ -11779,10 +11756,10 @@ async fn execute_grep_fallback(
                 let file_content = crate::decode_output(&raw_bytes);
 
                 // 逐行正则匹配
-                for (line_num, line) in file_content.lines().enumerate() {
+                for (_line_num, line) in file_content.lines().enumerate() {
                     if re.is_match(line) {
                         let file_path_str = entry.to_string_lossy().to_string();
-                        results.push(format!("{}:{}: {}", file_path_str, line_num + 1, line));
+                        results.push(format!("{}: {}", file_path_str, line));
                         if results.len() >= MAX_RESULTS {
                             break;
                         }
@@ -11793,7 +11770,7 @@ async fn execute_grep_fallback(
         Err(e) => {
             return Err(ToolError::ExecutionFailed {
                 tool: "grep_search".to_string(),
-                message: format!("无效的 glob 模式 '{}': {}", file_glob, e),
+                message: format!("invalid glob pattern '{}': {}", file_glob, e),
             });
         }
     }
@@ -11801,15 +11778,15 @@ async fn execute_grep_fallback(
     let count = results.len();
     let truncated = count >= MAX_RESULTS;
     let result = if results.is_empty() {
-        format!("未找到匹配正则 '{}' 的内容", pattern)
+        format!("no matches for '{}'", pattern)
     } else if truncated {
         format!(
-            "找到 {} 处匹配（已达上限 {}，结果可能已截断）:\n{}",
+            "{} matches (limit {}, results may be truncated):\n{}",
             count, MAX_RESULTS, results.join("\n")
         )
     } else {
         format!(
-            "找到 {} 处匹配:\n{}",
+            "{} matches:\n{}",
             count,
             results.join("\n")
         )
@@ -11884,10 +11861,10 @@ async fn execute_symbol_search(
                     Err(_) => continue,
                 };
 
-                for (line_num, line) in file_content.lines().enumerate() {
+                for (_line_num, line) in file_content.lines().enumerate() {
                     if re.is_match(line) {
                         let file_path_str = entry.to_string_lossy().to_string();
-                        results.push(format!("{}:{}: {}", file_path_str, line_num + 1, line.trim()));
+                        results.push(format!("{}: {}", file_path_str, line.trim()));
                     }
                 }
             }
@@ -12003,7 +11980,7 @@ async fn execute_count_lines(
         Err(e) => {
             return Err(ToolError::ExecutionFailed {
                 tool: "count_lines".to_string(),
-                message: format!("无效的 glob 模式 '{}': {}", file_glob, e),
+                message: format!("invalid glob pattern '{}': {}", file_glob, e),
             });
         }
     }
@@ -13048,7 +13025,7 @@ async fn execute_code_review(
                         && content.len() > context.max_file_read_size
                     {
                         let t = safe_truncate(&content, context.max_file_read_size);
-                        format!("{}\n\n[文件过大，已截断到 {} 字节]", t, context.max_file_read_size)
+                        format!("{}\n[file too large, truncated to {} bytes]", t, context.max_file_read_size)
                     } else {
                         content
                     };
@@ -14634,7 +14611,7 @@ mod tests {
         let result = truncate_output_smart(content, 30);
         assert!(result.contains("line1"));
         assert!(result.contains("line10"));
-        assert!(result.contains("已截断"));
+        assert!(result.contains("truncated"));
     }
 
     #[test]
@@ -14663,7 +14640,7 @@ mod tests {
         // content 约 450 字节，max_chars=250 触发截断但能容纳错误行+上下文（7行≈175字节）
         let result = truncate_output_smart(&content, 250);
         assert!(result.contains("ERROR: something went wrong"), "错误行必须保留");
-        assert!(result.contains("已截断"), "应标记截断");
+        assert!(result.contains("truncated"), "应标记截断");
     }
 
     #[test]
@@ -14673,7 +14650,7 @@ mod tests {
         let result = truncate_output_smart(content, 30);
         assert!(result.contains("line1"), "头部应保留");
         assert!(result.contains("line10"), "尾部应保留");
-        assert!(result.contains("已截断"), "应标记截断");
+        assert!(result.contains("truncated"), "应标记截断");
     }
 
     #[test]

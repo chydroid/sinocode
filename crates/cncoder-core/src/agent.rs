@@ -2399,6 +2399,11 @@ pub struct AgentLoop {
     /// 外部通过此 Arc 引用，在 agent 运行期间定期更新 context_snapshot，
     /// 即使 agent 被消费后仍可通过此引用获取最新的上下文状态。
     context_snapshot_store: Option<Arc<tokio::sync::RwLock<Option<crate::context::ContextSnapshot>>>>,
+
+    /// 上一次构建的系统消息三层结果，用于增量构建优化
+    last_system_build: Option<(String, String, String)>,
+    /// 上一次构建时的 Tier1 哈希，用于快速判断是否需要重建
+    last_tier1_hash: u64,
 }
 
 impl Drop for AgentLoop {
@@ -2580,6 +2585,8 @@ impl AgentLoop {
             mcp_late_register_resolved: false,
             cache_tracker: crate::cache_tracker::CacheTracker::new(),
             context_snapshot_store: None,
+            last_system_build: None,
+            last_tier1_hash: 0,
         }
     }
 
@@ -7649,7 +7656,21 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         //     变化时不使静态前缀缓存失效
         //   - Tier3 动态后缀（规则/记忆/checkpoint/mission/日期）：随带变化，置于最末
         let builder = self.context.builder();
-        let (static_system, semi_dynamic, dynamic_base) = builder.build_system_message_split();
+        let current_hash = builder.compute_static_hash();
+        let tier1_unchanged = current_hash == self.last_tier1_hash && self.last_system_build.is_some();
+
+        let (static_system, semi_dynamic, dynamic_base) =
+            builder.build_system_message_incremental(
+                self.last_system_build.as_ref()
+            );
+
+        self.last_system_build = Some((static_system.clone(), semi_dynamic.clone(), dynamic_base.clone()));
+        self.last_tier1_hash = current_hash;
+
+        if tier1_unchanged {
+            debug!("Tier1 静态前缀未变，复用缓存");
+        }
+
         let mut semi_parts: Vec<String> = Vec::new();
         if !semi_dynamic.is_empty() {
             semi_parts.push(semi_dynamic);
@@ -7761,6 +7782,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
         }
 
+        // 4. System-reminder 注入（借鉴 MiMo-Code：防止自主循环中的"乐观停止"）
+        // 在自主循环模式（max_iterations > 1）下每轮注入"继续工作"提醒
+        // 包括 iteration=0，确保模型从第一轮就知道应该使用工具完成任务
+        // 移至 dynamic_parts，避免影响核心缓存前缀
+        if self.config.max_iterations > 1 {
+            let reminder = build_autonomous_loop_reminder(
+                self.state.iteration,
+                self.config.max_iterations,
+            );
+            dynamic_parts.push(reminder);
+            debug!(
+                "已注入自主循环提醒（第 {}/{} 轮）",
+                self.state.iteration + 1,
+                self.config.max_iterations
+            );
+        }
+
         // 构建最终消息列表
         let mut final_messages = Vec::new();
 
@@ -7809,22 +7847,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 3. 对话历史
         final_messages.extend(self.messages.clone());
-
-        // 4. System-reminder 注入（借鉴 MiMo-Code：防止自主循环中的"乐观停止"）
-        // 在自主循环模式（max_iterations > 1）下每轮注入"继续工作"提醒
-        // 包括 iteration=0，确保模型从第一轮就知道应该使用工具完成任务
-        if self.config.max_iterations > 1 {
-            let reminder = build_autonomous_loop_reminder(
-                self.state.iteration,
-                self.config.max_iterations,
-            );
-            final_messages.push(ChatMessage::system(&reminder));
-            debug!(
-                "已注入自主循环提醒（第 {}/{} 轮）",
-                self.state.iteration + 1,
-                self.config.max_iterations
-            );
-        }
 
         // 用构建好的消息列表替换 self.messages，供后续推理使用
         self.messages = final_messages;
@@ -10385,9 +10407,32 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             "task completed",
             "mission accomplished",
             "nothing more to do",
+            "## 任务完成",
+            "## 总结",
+            "## 完成",
+            "## 已完成",
         ];
         for signal in &strong_signals {
             if tail.to_lowercase().contains(signal) {
+                return true;
+            }
+        }
+
+        // 弱完成信号：内容中包含"完成"且出现在结尾附近
+        // 检查最后 100 字符是否包含完成相关表述
+        let tail_end = if tail.len() > 100 {
+            &tail[tail.len() - 100..]
+        } else {
+            tail
+        };
+        let weak_signals = [
+            "已完成", "完成了", "搞定", "已搞定", "优化完成",
+            "修改完成", "实现完成", "修复完成", "更新完成",
+            "已修复", "已更新", "已实现", "已修改", "已优化",
+            "已验证", "已处理", "没问题", "ok了",
+        ];
+        for signal in &weak_signals {
+            if tail_end.to_lowercase().contains(signal) {
                 return true;
             }
         }
@@ -10479,6 +10524,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let summary_starts = [
             "让我总结", "让我回顾", "总结一下", "以上就是", "以下是",
             "let me summarize", "let me conclude", "summary:", "conclusion:",
+            "任务完成", "已完成", "优化完成", "修改完成", "完成情况",
+            "## ", "# ", "**完成", "**修改", "**新增",
+            "本文", "本次", "这次", "此次",
         ];
         if summary_starts.iter().any(|s| head_lower.starts_with(s)) {
             return false;
@@ -11226,16 +11274,31 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .any(|s| content_lower.contains(s));
         // 自然完成信号：明确表述"已经/已完成/完成了/搞定/done/completed
         // /finished/successfully/accomplished/all done"，均视作已完成
+        // 优化：增加更多变体，防止模型使用近义表达时被误判
         let has_natural_completion = [
             "已完成", "完成了", "已全部完成", "全部完成", "搞定",
             "已搞定", "已完成全部", "完成全部", "done", " completed",
             "finished", "successfully", "accomplished", "已结束", "已收尾",
+            "优化完成", "修改完成", "实现完成", "修复完成", "更新完成",
+            "已修复", "已更新", "已实现", "已修改", "已优化", "已验证",
+            "任务完成", "工作完成", "处理完成", "已处理", "已搞定",
+            "所有", "全部搞定", "搞定了", "没问题", "ok了",
         ]
         .iter()
         .any(|s| content_lower.contains(*s));
+        // 附加检查：内容结构看起来像总结（含多个列表项或标题）
+        // 即使没有明确完成信号，有结构的长内容也视为有效总结
+        let looks_structured_summary = content_trimmed.len() >= 200
+            && (content_trimmed.contains('\n')
+                && (content_trimmed.contains("- ")
+                    || content_trimmed.contains("* ")
+                    || content_trimmed.contains("1.")
+                    || content_trimmed.contains("## ")
+                    || content_trimmed.contains("**")));
         if tool_side_worked
             && !has_standard_summary
             && !has_natural_completion
+            && !looks_structured_summary
             && content_trimmed.len() >= 30
         {
             // 排除明确放弃：若含放弃信号则交由 Impossible 分支；此处只拦截"看似完成却无总结"
@@ -15435,6 +15498,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             agent_mode: self.state.agent_mode,
             context_limit_retries: self.state.context_limit_retries,
         };
+        self.last_system_build = None;
+        self.last_tier1_hash = 0;
     }
 }
 

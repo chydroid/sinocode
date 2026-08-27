@@ -552,6 +552,73 @@ impl ToolExecutionResult {
         self
     }
 
+    /// 预压缩结果内容，减少 token 消耗
+    ///
+    /// 对大型文本结果进行快速预压缩：
+    /// - 折叠多余空行（3+ 连续空行 → 1 个）
+    /// - 移除每行尾部空白
+    /// - 超过 1000 字符时才处理，小结果跳过
+    pub fn pre_compress(mut self) -> Self {
+        const COMPRESS_THRESHOLD: usize = 1000;
+        const MAX_CONSECUTIVE_BLANKS: usize = 1;
+
+        if let Some(ref mut c) = self.content {
+            if c.len() > COMPRESS_THRESHOLD {
+                let mut compressed = String::with_capacity(c.len());
+                let mut consecutive_blanks = 0usize;
+
+                for line in c.lines() {
+                    let trimmed = line.trim_end();
+                    if trimmed.is_empty() {
+                        consecutive_blanks += 1;
+                        if consecutive_blanks <= MAX_CONSECUTIVE_BLANKS {
+                            compressed.push('\n');
+                        }
+                    } else {
+                        consecutive_blanks = 0;
+                        compressed.push_str(trimmed);
+                        compressed.push('\n');
+                    }
+                }
+
+                if compressed.ends_with('\n') {
+                    compressed.pop();
+                }
+
+                *c = compressed;
+            }
+        }
+
+        if let Some(ref mut e) = self.error {
+            if e.len() > COMPRESS_THRESHOLD {
+                let mut compressed = String::with_capacity(e.len());
+                let mut consecutive_blanks = 0usize;
+
+                for line in e.lines() {
+                    let trimmed = line.trim_end();
+                    if trimmed.is_empty() {
+                        consecutive_blanks += 1;
+                        if consecutive_blanks <= MAX_CONSECUTIVE_BLANKS {
+                            compressed.push('\n');
+                        }
+                    } else {
+                        consecutive_blanks = 0;
+                        compressed.push_str(trimmed);
+                        compressed.push('\n');
+                    }
+                }
+
+                if compressed.ends_with('\n') {
+                    compressed.pop();
+                }
+
+                *e = compressed;
+            }
+        }
+
+        self
+    }
+
     /// 设置结果标题（借鉴 jcode `ToolOutput.title`）
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = Some(title.into());
