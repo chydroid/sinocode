@@ -8749,13 +8749,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let start_marker = "<minimax:tool_call>";
         let end_marker = "</minimax:tool_call>";
 
-        let start_pos = text.find(start_marker)?;
+        let start_pos = text.find(start_marker);
         let end_pos = text.find(end_marker)?;
-        if end_pos <= start_pos + start_marker.len() {
-            return None;
-        }
 
-        let block = &text[start_pos + start_marker.len()..end_pos];
+        let block = if let Some(sp) = start_pos {
+            if end_pos > sp + start_marker.len() {
+                &text[sp + start_marker.len()..end_pos]
+            } else {
+                return None;
+            }
+        } else {
+            &text[..end_pos]
+        };
         let mut calls = Vec::new();
 
         // Format 1 & 3: <invoke name="tool_name">...(<parameter> or inline JSON)
@@ -8936,11 +8941,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
         }
 
-        let cleaned = format!(
-            "{}{}",
-            &text[..start_pos],
-            &text[end_pos + end_marker.len()..]
-        );
+        let cleaned = match start_pos {
+            Some(sp) => format!(
+                "{}{}",
+                &text[..sp],
+                &text[end_pos + end_marker.len()..]
+            ),
+            None => {
+                format!("{}", &text[end_pos + end_marker.len()..])
+            }
+        };
+
+        if !calls.is_empty() {
+            info!(
+                "MiniMax 工具调用解析成功: {} 个调用, start_pos={:?}, end_pos={}",
+                calls.len(), start_pos, end_pos
+            );
+        } else {
+            debug!("MiniMax 工具调用解析失败: 未找到有效的工具调用");
+        }
 
         Some(ToolCallRecovery {
             calls,
@@ -10725,8 +10744,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             || content.contains("<bash>")
             || content.contains("<command>");
         if has_tool_call_markers {
-            info!("Goal Gate：检测到未解析的工具调用格式标记，放行");
-            return GoalGateVerdict::Completed;
+            let has_complete_minimax = content.contains("<minimax:tool_call>")
+                || content.contains("<invoke name=")
+                || content.contains("<parameter name=")
+                || content.contains("<grep_search>")
+                || content.contains("<read_file>")
+                || content.contains("<search_content>")
+                || content.contains("<search_file>")
+                || content.contains("<list_directory>")
+                || content.contains("<get_file_info>")
+                || content.contains("<read_file_lines>")
+                || content.contains("<multi_edit>")
+                || content.contains("<replace_in_file>")
+                || content.contains("<run_command>")
+                || content.contains("<edit>")
+                || content.contains("<write>")
+                || content.contains("<task>")
+                || content.contains("<bash>")
+                || content.contains("<command>");
+
+            if has_complete_minimax {
+                info!("Goal Gate：检测到完整的工具调用格式标记，放行");
+                return GoalGateVerdict::Completed;
+            }
         }
 
         // 1. 反应次数超限 → 强制停止

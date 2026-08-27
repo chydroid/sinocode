@@ -4,7 +4,25 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.152）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.153）。
+
+## [GUI & CLI 1.0.153] - 2026-08-27
+
+### 重大修复
+- **MiniMax 工具调用解析支持缺失开始标签**：`parse_minimax_generic_format` 函数现在支持只有 `</minimax:tool_call>` 结束标签的格式，能正确解析如 `<search_content>...</invoke></minimax:tool_call>` 等不完整格式。
+- **Goal Gate 标记完整性验证**：修复 Goal Gate 在检测到 `</minimax:tool_call>` 单个结束标签时就放行的问题。现在会验证工具调用格式的完整性，确保只有完整的格式才会放行。
+
+### 根因分析
+- **任务突然结束的根本原因**：
+  1. MiniMax 格式工具调用有时只输出 `</minimax:tool_call>` 结束标签，没有 `<minimax:tool_call>` 开始标签
+  2. 原 `parse_minimax_generic_format` 函数要求必须有开始标签才能解析，导致返回 `None`
+  3. Goal Gate 检测到 `</minimax:tool_call>` 标记就直接放行（返回 `Completed`）
+  4. 结果：工具调用未被解析执行，任务在没有执行任何操作的情况下就结束了
+
+### 修复方案
+1. **修改 `parse_minimax_generic_format`**：支持只有结束标签的情况，使用 `&text[..end_pos]` 作为解析范围
+2. **修改 Goal Gate 判定逻辑**：增加 `has_complete_minimax` 完整性验证，只有存在完整工具调用标记时才放行
+3. **添加调试日志**：在解析成功/失败时输出日志，便于问题排查
 
 ## [GUI & CLI 1.0.152] - 2026-08-27
 
