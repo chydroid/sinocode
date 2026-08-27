@@ -23,6 +23,7 @@ import {
   FiZap,
   FiClock,
   FiDownload,
+  FiCopy,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -897,6 +898,11 @@ const MessageItem = memo(
     switch (item.type) {
       case "user": {
         const userTime = formatMessageTime(item.timestamp);
+        const handleCopy = () => {
+          navigator.clipboard.writeText(item.content).then(() => {
+            toast("success", t("chat.copy.success"));
+          });
+        };
         return (
           <div className="flex flex-col items-end fade-in">
             <div className="flex items-start gap-2 max-w-[90%]">
@@ -912,13 +918,25 @@ const MessageItem = memo(
                   <FiRotateCcw className="w-3.5 h-3.5" />
                 </button>
               )}
-              <div className="text-sm">
+              <div className="text-sm border border-accent/30 rounded px-3 py-1.5">
                 <MarkdownContent content={item.content} />
               </div>
             </div>
-            {userTime && (
-              <span className="mt-0.5 text-[10px] text-text-tertiary select-none">{userTime}</span>
-            )}
+            <div className="flex items-center gap-2 mt-0.5">
+              <button
+                type="button"
+                onClick={handleCopy}
+                title={t("chat.copy.tooltip")}
+                aria-label={t("chat.copy.tooltip")}
+                className="shrink-0 flex items-center gap-0.5 text-[10px] text-text-tertiary hover:text-accent transition-colors select-none"
+              >
+                <FiCopy className="w-3 h-3" />
+                <span>{t("chat.copy")}</span>
+              </button>
+              {userTime && (
+                <span className="text-[10px] text-text-tertiary select-none">{userTime}</span>
+              )}
+            </div>
           </div>
         );
       }

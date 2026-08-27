@@ -102,6 +102,11 @@ const zhCN = {
   "chat.rollback.failed": "回滚失败",
   "chat.rollback.tooltip": "点此回退到本轮聊天之前的状态",
 
+  // 复制
+  "chat.copy": "复制",
+  "chat.copy.tooltip": "复制消息内容",
+  "chat.copy.success": "已复制到剪贴板",
+
   // 模型加载
   "chat.model.load_failed": "加载模型列表失败",
 

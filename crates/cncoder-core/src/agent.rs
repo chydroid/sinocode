@@ -6775,6 +6775,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     // 同步重置会话级无正文超时计时器：工具调用变化说明模型
                                     // 在积极推进任务（而非陷入循环），不应被时间超时误杀。
                                     last_content_instant = std::time::Instant::now();
+                                    // 同步重置 run 级墙钟：工具调用变化说明模型正在推进任务，
+                                    // 即使暂无正文输出也不应被卡死黑洞超时误杀。
+                                    last_wall_content_instant = std::time::Instant::now();
                                     is_pathological = false;
                                 } else {
                                     // 重复相同工具调用 → 病态循环信号，递增

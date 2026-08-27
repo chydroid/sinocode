@@ -104,6 +104,11 @@ const en: TranslationDict = {
   "chat.rollback.failed": "Rollback failed",
   "chat.rollback.tooltip": "Click to roll back to the state before this conversation round",
 
+  // Copy
+  "chat.copy": "Copy",
+  "chat.copy.tooltip": "Copy message content",
+  "chat.copy.success": "Copied to clipboard",
+
   // Model loading
   "chat.model.load_failed": "Failed to load model list",
 
