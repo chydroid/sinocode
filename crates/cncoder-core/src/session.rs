@@ -718,6 +718,7 @@ impl Session {
             agent_loop_state: Some(self.agent_loop.loop_state()),
             model: self.agent_loop.last_inference_model().map(|s| s.to_string()),
             interrupt_reason: None,
+            context_snapshot: Some(self.agent_loop.create_context_snapshot()),
         }
     }
 }

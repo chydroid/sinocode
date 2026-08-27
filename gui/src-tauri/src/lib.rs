@@ -196,6 +196,8 @@ struct AppConfig {
     simple_model: String,
     #[serde(default)]
     complex_model: String,
+    #[serde(default)]
+    reasoning_preview_len: usize,
 }
 
 /// 聊天请求（前端格式）
@@ -559,6 +561,11 @@ pub struct AppState {
     pub config_save_mutex: Arc<tokio::sync::Mutex<()>>,
     /// R21: HTML 文件预览临时 http 服务器句柄（关闭预览时 abort，切换/关 tab 时清理）
     pub(crate) preview_server: Arc<tokio::sync::Mutex<Option<PreviewServerHandle>>>,
+    /// 当前会话的上下文快照（用于持久化）
+    ///
+    /// 在 AgentLoop 运行期间创建并保存，用于在关闭软件时保存上下文状态，
+    /// 当软件重新打开时读取并恢复上下文状态，确保上下文压缩信息不会丢失。
+    pub context_snapshot: Arc<RwLock<Option<cncoder_core::context::ContextSnapshot>>>,
 }
 
 /// R21: HTML 预览临时 http 服务器句柄
@@ -782,6 +789,7 @@ impl AppState {
             app_handle: Arc::new(std::sync::RwLock::new(None)),
             codegraph_index_handle: Arc::new(std::sync::Mutex::new(None)),
             preview_server: Arc::new(tokio::sync::Mutex::new(None)),
+            context_snapshot: Arc::new(RwLock::new(None)),
         };
 
         // 启动时重建路由器，注册所有已配置的提供商（支持全量提供商类型）
@@ -1279,6 +1287,7 @@ async fn persist_session_snapshot(
     events: Arc<RwLock<Vec<AgentStreamEvent>>>,
     status: cncoder_core::session::SessionStatus,
     interrupt_reason: Option<String>,
+    context_snapshot: Option<Arc<RwLock<Option<cncoder_core::context::ContextSnapshot>>>>,
 ) {
     let now = chrono::Utc::now();
     let messages_snapshot = current_messages.read().await.clone();
@@ -1291,6 +1300,15 @@ async fn persist_session_snapshot(
             None
         }
     };
+
+    // 读取上下文快照：优先从参数中获取，否则使用已存在的快照
+    let ctx_snapshot = if let Some(ctx_lock) = context_snapshot {
+        let ctx = ctx_lock.read().await;
+        ctx.clone()
+    } else {
+        existing.as_ref().and_then(|d| d.context_snapshot.clone())
+    };
+
     let session_data = cncoder_core::session_store::SessionData {
         id: session_id.to_string(),
         title: existing.as_ref().and_then(|d| d.title.clone()),
@@ -1306,6 +1324,7 @@ async fn persist_session_snapshot(
         agent_loop_state: None,
         model: existing.as_ref().and_then(|d| d.model.clone()),
         interrupt_reason,
+        context_snapshot: ctx_snapshot,
     };
     if let Err(e) = session_store.save_data(&session_data).await {
         tracing::warn!("保存会话快照失败: {}", e);
@@ -1438,6 +1457,9 @@ async fn send_message(
             interrupt_reason: existing_data
                 .as_ref()
                 .and_then(|d| d.interrupt_reason.clone()),
+            context_snapshot: existing_data
+                .as_ref()
+                .and_then(|d| d.context_snapshot.clone()),
         };
         if let Err(e) = state.session_store.save_data(&session_data).await {
             tracing::warn!("增量保存会话失败（用户消息阶段）: {}", e);
@@ -1550,6 +1572,9 @@ async fn send_message(
             Arc::new(tokio::sync::Mutex::new(guard_snapshot));
         agent.set_sandbox_guard(guard_mutex);
     }
+
+    // 设置上下文快照存储引用，使 agent 能在运行期间保存 context_snapshot
+    agent.set_context_snapshot_store(state.context_snapshot.clone());
 
     // 保存取消令牌到 AppState，供 cancel_chat 优雅取消 WaitingApproval
     *state.cancel_token.write().await = Some(agent.cancellation_token().clone());
@@ -1788,6 +1813,23 @@ async fn send_message(
             tracing::info!("加载 {} 条历史消息到 Agent", history.len());
             agent.set_messages(history);
         }
+        drop(msgs);
+
+        // 从会话存储加载 context_snapshot 并恢复到 Agent
+        if !session_id.is_empty() {
+            if let Ok(existing_data) = state.session_store.load(&session_id).await {
+                if let Some(ref ctx_snapshot) = existing_data.context_snapshot {
+                    tracing::info!("从会话存储恢复 context_snapshot: compaction_count={}, summary_hierarchy_len={}",
+                        ctx_snapshot.compaction_count, ctx_snapshot.summary_hierarchy.len());
+                    agent.restore_from_context_snapshot(ctx_snapshot);
+                    // 同时保存到 AppState，供后续保存时使用
+                    {
+                        let mut ctx_guard = state.context_snapshot.write().await;
+                        *ctx_guard = Some(ctx_snapshot.clone());
+                    }
+                }
+            }
+        }
     }
 
     // 订阅事件流
@@ -1878,6 +1920,8 @@ async fn send_message(
     let app_handle_for_queue = app_handle.clone();
     // Bug M3 修复：clone cancel_token 的 Arc 供 spawn 任务完成后清理
     let cancel_token_state = state.cancel_token.clone();
+    // 克隆 context_snapshot 的 Arc，供 spawn 内访问最新值
+    let context_snapshot_arc = state.context_snapshot.clone();
 
     let handle = tokio::spawn(async move {
         let session_id = session_id_clone.clone();
@@ -1947,6 +1991,7 @@ async fn send_message(
         let save_session_store = session_store.clone();
         let save_current_messages = current_messages.clone();
         let save_events = collected_events.clone();
+        let save_context_snapshot = context_snapshot_arc.clone();
         // 每 2 秒保存一次会话快照，防止 Agent 长时间运行期间断电/进程被杀丢失历史
         let mut save_interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
         save_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1988,6 +2033,7 @@ async fn send_message(
                                 save_events.clone(),
                                 cncoder_core::session::SessionStatus::Running,
                                 None,
+                                Some(save_context_snapshot.clone()),
                             ).await;
                         }
                         // 正常接收事件
@@ -2384,6 +2430,11 @@ async fn send_message(
                         None
                     }
                 };
+                // 读取 context_snapshot 从 AppState
+                let ctx_snapshot = {
+                    let ctx_guard = context_snapshot_arc.read().await;
+                    ctx_guard.clone()
+                };
                 let session_data = cncoder_core::session_store::SessionData {
                     id: session_id_clone,
                     title: existing.as_ref().and_then(|d| d.title.clone()),
@@ -2399,6 +2450,7 @@ async fn send_message(
                     agent_loop_state: None,
                     model: existing.as_ref().and_then(|d| d.model.clone()),
                     interrupt_reason: existing.as_ref().and_then(|d| d.interrupt_reason.clone()),
+                    context_snapshot: ctx_snapshot,
                 };
                 if let Err(e) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存会话失败: {}", e);
@@ -2424,6 +2476,11 @@ async fn send_message(
                         None
                     }
                 };
+                // 读取 context_snapshot（使用已克隆的 Arc，避免借用逃逸）
+                let ctx_snapshot = {
+                    let ctx_guard = context_snapshot_arc.read().await;
+                    ctx_guard.clone()
+                };
                 let session_data = cncoder_core::session_store::SessionData {
                     id: session_id_clone.clone(),
                     title: existing.as_ref().and_then(|d| d.title.clone()),
@@ -2439,6 +2496,7 @@ async fn send_message(
                     agent_loop_state: None,
                     model: existing.as_ref().and_then(|d| d.model.clone()),
                     interrupt_reason: existing.as_ref().and_then(|d| d.interrupt_reason.clone()),
+                    context_snapshot: ctx_snapshot,
                 };
                 if let Err(save_err) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存失败会话失败: {}", save_err);
@@ -2597,10 +2655,10 @@ async fn stop_inference(
             }
         }
         let mut lines = vec![
-            "<summary-start>".to_string(),
-            "## 任务完成（已中断）".to_string(),
+            "<interrupt-start>".to_string(),
+            "## ⚠ 用户手工中断".to_string(),
             String::new(),
-            "任务在执行过程中被中断（用户手工中断），当前进度如下：".to_string(),
+            "任务在执行过程中被用户手工中断，当前任务进度如下：".to_string(),
             String::new(),
         ];
         if task_steps.is_empty() {
@@ -2617,7 +2675,8 @@ async fn stop_inference(
         lines.push(String::new());
         lines.push("**中断原因**：用户手工中断".to_string());
         lines.push(format!("**执行情况**：{} 次工具调用", tool_call_count));
-        lines.push("</summary-end>".to_string());
+        lines.push("**提示**：您可以在新对话中继续执行剩余任务".to_string());
+        lines.push("</interrupt-end>".to_string());
         let summary = lines.join("\n");
 
         // 追加到事件流，确保会话持久化后重载仍能看到中断总结
@@ -2649,6 +2708,7 @@ async fn stop_inference(
                 state.current_events.clone(),
                 cncoder_core::session::SessionStatus::Running,
                 Some("用户手工中断".to_string()),
+                Some(state.context_snapshot.clone()),
             )
             .await;
         }
@@ -4433,6 +4493,7 @@ async fn get_config(
         auto_fix_after_edit: config.agent.auto_fix_after_edit,
         simple_model: config.general.simple_model.clone(),
         complex_model: config.general.complex_model.clone(),
+        reasoning_preview_len: config.general.reasoning_preview_len,
     })
 }
 
@@ -5862,6 +5923,15 @@ async fn set_config(
         "complex_model" => {
             config.general.complex_model = value;
         }
+        "reasoning_preview_len" => {
+            let len: usize = value
+                .parse()
+                .map_err(|e| format!("无效的思考预览字符数: {}", e))?;
+            if len > 1000 {
+                return Err("思考预览字符数最大为 1000".to_string());
+            }
+            config.general.reasoning_preview_len = len;
+        }
         _ => {
             return Err(format!("未知的配置项: {}", key));
         }
@@ -6402,6 +6472,7 @@ pub(crate) fn branch_session_data(
         agent_loop_state: None,
         model: source.model.clone(),
         interrupt_reason: None,
+        context_snapshot: None,
     }
 }
 
@@ -9593,29 +9664,21 @@ pub fn run() {
             .with_ansi(false)
             .with_target(true);
 
-        // 固定使用 "error" 级别，只记录 ERROR 级别的日志
-        // - ERROR: 程序错误（如 panic、异常、关键操作失败）
-        // - WARN/INFO/DEBUG/TRACE 不记录，避免日志文件膨胀
-        // - 程序崩溃等关键问题通过 panic hook 和 VEH 直接写入 crash.log
-        //
-        // 使用 LevelFilter::ERROR 固定过滤，不依赖 EnvFilter 的环境变量机制。
-        // EnvFilter 的 per-layer filtering 在某些 tracing-subscriber 版本中
-        // 行为不可靠（即使 parse("error") 也可能允许 INFO/DEBUG 通过），
-        // LevelFilter 是更简单可靠的过滤方式。
-        if std::env::var("RUST_LOG").is_ok() {
-            eprintln!("[cncoder] 警告: 环境变量 RUST_LOG 已被设置，但被日志系统忽略（固定使用 error 级别）");
-        }
-        // 使用 LevelFilter 固定过滤，不检查环境变量，确保只记录 ERROR 级别
-        let error_filter = tracing_subscriber::filter::LevelFilter::ERROR;
+        // 使用环境变量 RUST_LOG 控制日志级别，默认为 INFO 级别
+        // - INFO: 记录 Agent 生命周期、状态转换、模型推理等关键信息
+        // - WARN/ERROR: 记录警告和错误
+        // - DEBUG/TRACE: 通过 RUST_LOG=debug 或 trace 开启
+        let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-        // 使用 per-layer filtering 确保每个 layer 都只接收 error 级别事件
+        // 使用 per-layer filtering 确保每个 layer 都按环境变量过滤
         tracing_subscriber::registry()
-            .with(file_appender.with_filter(error_filter))
+            .with(file_appender.with_filter(env_filter.clone()))
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_writer(std::io::stderr)
                     .with_target(false)
-                    .with_filter(error_filter),
+                    .with_filter(env_filter),
             )
             .init();
         tracing::info!("日志系统已初始化，当前日志文件: {:?}", log_path);
@@ -9834,7 +9897,8 @@ pub fn run() {
                         if confirmed {
                             // 先 abort 推理任务，避免任务在窗口销毁后继续运行
                             // 可能导致半写入文件或未完成的 git 操作
-                            let app_state = win.state::<Arc<AppState>>();
+                            // 获取 Arc 的克隆，确保在 spawn 中不会借用 win
+                            let app_state: Arc<AppState> = (*win.state::<Arc<AppState>>()).clone();
 
                             // G4: 停止配置热重载监听，释放 ConfigWatcher 及其 reload 任务
                             // 必须在清理 agent_handle / mcp_clients 之前调用，确保
@@ -9851,7 +9915,58 @@ pub fn run() {
                                 }
                             }
 
-                            if let Ok(mut guard) = app_state.agent_handle.try_write() {
+                            // 保存当前会话的 context_snapshot
+                            // 在窗口关闭前保存，确保下次打开时能恢复上下文状态
+                            let app_state_clone = app_state.clone();
+                            let current_session_id = app_state.current_session_id.clone();
+                            let current_messages = app_state.current_messages.clone();
+                            let current_events = app_state.current_events.clone();
+                            let session_store = app_state.session_store.clone();
+                            let mcp_clients = app_state.mcp_clients.clone();
+                            let agent_handle_for_close = app_state.agent_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Some(sid) = current_session_id.read().await.clone() {
+                                    if !sid.is_empty() {
+                                        let ctx_snapshot = {
+                                            let ctx_guard = app_state_clone.context_snapshot.read().await;
+                                            ctx_guard.clone()
+                                        };
+                                        let messages_snapshot = current_messages.read().await.clone();
+                                        let events_snapshot = current_events.read().await.clone();
+                                        let existing = match session_store.load(&sid).await {
+                                            Ok(d) => Some(d),
+                                            Err(e) => {
+                                                tracing::warn!("窗口关闭时加载会话数据失败: {}", e);
+                                                None
+                                            }
+                                        };
+                                        let session_data = cncoder_core::session_store::SessionData {
+                                            id: sid,
+                                            title: existing.as_ref().and_then(|d| d.title.clone()),
+                                            created_at: existing.as_ref().map(|d| d.created_at).unwrap_or_else(chrono::Utc::now),
+                                            updated_at: chrono::Utc::now(),
+                                            status: cncoder_core::session::SessionStatus::Completed,
+                                            config: existing.as_ref().map(|d| d.config.clone()).unwrap_or_default(),
+                                            messages: messages_snapshot,
+                                            snapshots: existing.as_ref().map(|d| d.snapshots.clone()).unwrap_or_default(),
+                                            snapshot_index: existing.as_ref().map(|d| d.snapshot_index).unwrap_or(0),
+                                            events: if events_snapshot.is_empty() { None } else { Some(clean_persist_events(events_snapshot)) },
+                                            parent_session_id: existing.as_ref().and_then(|d| d.parent_session_id.clone()),
+                                            agent_loop_state: None,
+                                            model: existing.as_ref().and_then(|d| d.model.clone()),
+                                            interrupt_reason: existing.as_ref().and_then(|d| d.interrupt_reason.clone()),
+                                            context_snapshot: ctx_snapshot,
+                                        };
+                                        if let Err(e) = session_store.save_data(&session_data).await {
+                                            tracing::warn!("窗口关闭时保存会话失败: {}", e);
+                                        } else {
+                                            tracing::info!("窗口关闭时已保存会话 context_snapshot");
+                                        }
+                                    }
+                                }
+                            });
+
+                            if let Ok(mut guard) = agent_handle_for_close.try_write() {
                                 if let Some(handle) = guard.take() {
                                     handle.abort();
                                     tracing::info!("窗口关闭时已中止推理任务");
@@ -9861,7 +9976,6 @@ pub fn run() {
                             // 清理 MCP 子进程，防止孤儿进程持续占用资源
                             // R16-DEEP-035: 用 tauri::async_runtime::spawn 代替 tokio::spawn，
                             // 窗口关闭回调不在 Tokio runtime guard 上下文中，tokio::spawn 会 panic
-                            let mcp_clients = app_state.mcp_clients.clone();
                             tauri::async_runtime::spawn(async move {
                                 let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
                                     let clients = mcp_clients.lock().await;

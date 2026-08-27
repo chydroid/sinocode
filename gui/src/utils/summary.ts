@@ -40,18 +40,26 @@ export function preprocessMarkdown(text: string): string {
   return text;
 }
 
-/// 判断是否为「任务完成总结」：内容中出现 `<summary-start>` 标志即判定为总结。
+/// 判断是否为「任务完成总结」：内容中出现 `<summary-start>` 或 `<interrupt-start>` 标志即判定为总结。
 /// 兼容模型在标志前输出引导语（如「前三个阶段已全部完成。下面是项目总结：」）的情况，
 /// 避免总结被误判为普通长消息而折叠。
 export function isTaskSummaryContent(content: string): boolean {
-  return content.includes("<summary-start>");
+  return content.includes("<summary-start>") || content.includes("<interrupt-start>");
+}
+
+/// 判断是否为「中断总结」：内容中出现 `<interrupt-start>` 标志即判定为中断。
+/// 用于区分正常任务完成和用户手工中断，显示不同的标题。
+export function isInterruptSummaryContent(content: string): boolean {
+  return content.includes("<interrupt-start>");
 }
 
 /// 将总结内容拆分为「引导语」与「总结正文」：
-/// 引导语为 `<summary-start>` 之前的文本（如「前三个阶段已全部完成。下面是项目总结：」），
+/// 引导语为 `<summary-start>` 或 `<interrupt-start>` 之前的文本（如「前三个阶段已全部完成。下面是项目总结：」），
 /// 总结正文为标志之后的 Markdown。无引导语时 leadIn 为空字符串。
 export function splitSummaryContent(content: string): { leadIn: string; body: string } {
-  const idx = content.indexOf("<summary-start>");
+  // 优先查找 <interrupt-start>，如果没有再查找 <summary-start>
+  const interruptIdx = content.indexOf("<interrupt-start>");
+  const idx = interruptIdx >= 0 ? interruptIdx : content.indexOf("<summary-start>");
   if (idx < 0) return { leadIn: "", body: content };
   return {
     leadIn: content.slice(0, idx).trim(),
@@ -60,14 +68,14 @@ export function splitSummaryContent(content: string): { leadIn: string; body: st
 }
 
 /// 移除 LLM 输出包裹总结内容的确定性标志标签，仅保留内部 Markdown
-/// 兼容 `<summary-end>` 与 `</summary-end>` 两种写法（部分模型省略结束斜杠），
+/// 兼容 `<summary-end>`、`</summary-end>`、`<interrupt-end>`、`</interrupt-end>` 多种写法，
 /// 且无论标签出现在内容何处都剥离（模型可能在标签前残留引导语或多余内容）。
-/// 同时兼容残缺的 `</summary-end`（流中断截断/模型退化缺 `>`），
+/// 同时兼容残缺的结束标签（流中断截断/模型退化缺 `>`），
 /// 避免残缺标签残留显示在总结正文里。
 export function stripSummaryMarkers(content: string): string {
   return content
-    .replace(/<summary-start>\s*/g, "")
-    .replace(/<\/?summary-end\s*>?\s*/g, "");
+    .replace(/<(?:summary|interrupt)-start>\s*/g, "")
+    .replace(/<\/?(?:summary|interrupt)-end\s*>?\s*/g, "");
 }
 
 /// 移除总结正文**开头**的「任务完成」标题行（一级/多级 Markdown 标题、加粗、或裸文字行）。

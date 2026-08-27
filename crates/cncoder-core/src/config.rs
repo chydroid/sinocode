@@ -142,6 +142,10 @@ pub struct GeneralConfig {
     /// 复杂任务模型（用于 AI 自动选择模式）
     #[serde(default)]
     pub complex_model: String,
+
+    /// 思考过程折叠预览字符数（0 表示不折叠，最大 1000）
+    #[serde(default = "default_reasoning_preview_len")]
+    pub reasoning_preview_len: usize,
 }
 
 /// "让AI自行选择" 模型哨兵值
@@ -205,6 +209,7 @@ impl Default for GeneralConfig {
             fallback_models: Vec::new(),
             simple_model: String::new(),
             complex_model: String::new(),
+            reasoning_preview_len: default_reasoning_preview_len(),
         }
     }
 }
@@ -295,6 +300,10 @@ fn default_theme() -> String {
 
 fn default_language() -> String {
     "zh-CN".to_string()
+}
+
+fn default_reasoning_preview_len() -> usize {
+    150
 }
 
 // =============================================================================
@@ -867,12 +876,14 @@ plan_mode = false
 # 自动审批低风险工具
 auto_approve_low_risk = true
 # 流式推理 idle 超时（秒，两个 chunk 之间最大间隔，0=禁用）
-stream_idle_timeout_secs = 180
+# 关键修复：从 180 秒降低到 30 秒，更快检测 LLM 长考
+stream_idle_timeout_secs = 30
 # 模型连续仅输出思考/工具调用的最大时间（秒，0=禁用）
-thinking_only_timeout_secs = 180
+# 关键修复：从 180 秒降低到 60 秒，更快中断只思考不输出的情况
+thinking_only_timeout_secs = 60
 # 跨迭代"仅思考/工具调用、无正文输出"的全程墙钟超时（秒，0=禁用）。
 # 只在下一次真正输出正文时重置，拦截"思考+换工具"死循环直到总超时。
-no_content_wall_clock_timeout_secs = 600
+no_content_wall_clock_timeout_secs = 300
 
 [sandbox]
 # 是否启用网络访问

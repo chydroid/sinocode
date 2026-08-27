@@ -117,6 +117,7 @@ const en: TranslationDict = {
   "chat.approval.failed": "Failed to submit approval",
 
   "chat.summary.done": "Task Complete",
+  "chat.summary.interrupt": "Task Interrupted",
   "chat.summary.title": "File Changes",
   "chat.summary.counts": "{total} files ({modified} modified · {added} added · {deleted} deleted)",
   "chat.summary.countsTotal": "{total} files",
@@ -136,6 +137,8 @@ const en: TranslationDict = {
   "chat.summary.viewAll": "View all",
   "chat.summary.allChangesTitle": "All File Changes",
   "chat.summary.showRecent": "Showing only the {count} most recent files",
+  "chat.summary.expand": "Expand file changes list",
+  "chat.summary.collapse": "Collapse file changes list",
 
   // Settings - General
   "settings.title": "Settings",
@@ -175,6 +178,9 @@ const en: TranslationDict = {
   "settings.appearance.theme_desc": "Application UI theme",
   "settings.appearance.language": "Language",
   "settings.appearance.language_desc": "Application UI language",
+  "settings.appearance.reasoning_preview_len": "Reasoning Preview Length",
+  "settings.appearance.reasoning_preview_len_desc": "Number of characters to keep when collapsing reasoning paragraphs (0 = no collapse, max 1000). Not recommended to set below 20",
+  "settings.appearance.reasoning_preview_len_zero": "No collapse",
 
   // Theme options
   "theme.dark": "Dark",

@@ -9,6 +9,7 @@
 // =============================================================================
 
 use crate::agent::AgentStreamEvent;
+use crate::context::ContextSnapshot;
 use crate::error::{CoreError, CoreResult};
 use crate::session::{Session, SessionConfig, SessionSnapshot, SessionStatus};
 use crate::session_store_sqlite::SqliteIndex;
@@ -111,6 +112,12 @@ pub struct SessionData {
     /// 最近一次任务被中断的原因（如"用户手工中断"），用于重开应用后恢复中断提示
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupt_reason: Option<String>,
+    /// 上下文快照（保存 ContextManager 的关键状态，用于会话恢复）
+    ///
+    /// 当软件关闭时保存当前会话的上下文快照，当软件重新打开时读取并恢复上下文状态，
+    /// 确保上下文压缩信息不会丢失，包括：压缩摘要、分层摘要树、压缩次数等。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_snapshot: Option<ContextSnapshot>,
 }
 
 // =============================================================================

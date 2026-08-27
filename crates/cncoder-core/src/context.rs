@@ -25,6 +25,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::token_counter::TokenCounter;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::types::{ChatMessage, FunctionCall, MessageContent, ToolCall};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -764,6 +765,7 @@ Token 是有限资源，必须高效使用，避免无谓浪费：
 6. **避免无效探索**：先规划再行动，避免"试一下这个工具→失败→换一个"的盲目试错。不确定路径时先用 `list_directory` 或 `search_files` 确认，不要凭猜测反复 `read_file`
 7. **绝不自我重复**：任何内容（总结、结论、感谢语、过渡句）只输出一次。不要用不同措辞反复强调同一件事，不要重复用户的原话，不要在同一回复中复述自己刚说过的话。宁可少说，不可重复
 8. **控制输出规模**：面向用户的最终回复尽量精简到完成任务所需的最小篇幅。能给出结论就不列过程，能合并就不分条。长代码块、长日志只在用户需要或直接相关时给出，否则只给关键片段
+9. **避免重复读取文件**：`read_file` 和 `read_file_lines` 返回的结果开头包含 `[FILE_READ_META: file='xxx', total_lines=N, read_range=X-Y, status=COMPLETE/PARTIAL]` 标记。如果该文件的标记显示 `status=COMPLETE`，说明文件已被完整读取，**绝对不要再次调用 `read_file` 读取同一文件**。如果需要查看特定部分，使用 `read_file_lines` 指定行范围。这是防止重复读取的关键机制。
 
 ## 工具使用指南
 
@@ -775,6 +777,25 @@ Token 是有限资源，必须高效使用，避免无谓浪费：
 - `apply_patch`: 应用 unified diff 补丁。适合批量修改
 - `list_directory`: 列出目录内容，了解项目结构
 - `get_file_info`: 获取文件元信息（大小、修改时间）
+- `file_index`: 获取文件结构索引（函数/类列表），**读取大文件前必须先调用此工具**
+
+### RAG 分片检索（大文件处理）
+对于超过 3000 行的大文件，**禁止直接使用 `read_file` 全量读取**，必须使用 RAG 分片检索策略：
+1. **`file_index`**: 先获取文件结构，了解有哪些函数/类
+2. **`search_in_file`**: 按关键词检索相关代码片段（带上下文）
+3. **`read_file_lines`**: 按需读取特定行范围
+
+示例流程：
+```
+// 1. 先查看文件结构
+file_index(file_path="large_file.rs")
+
+// 2. 按关键词检索相关代码
+search_in_file(file_path="large_file.rs", query="handle_error", context_lines=5)
+
+// 3. 按需读取特定行范围
+read_file_lines(file_path="large_file.rs", start_line=100, end_line=150)
+```
 
 ### 搜索工具
 - `search_files`: 按文件名模式搜索（glob 语法）
@@ -1771,6 +1792,82 @@ pub struct PipelineCompactionResult {
     pub summary: Option<String>,
 }
 
+// =============================================================================
+// 上下文快照（用于持久化）
+// =============================================================================
+
+/// 上下文快照 - 保存 ContextManager 的关键状态，用于会话持久化和恢复
+///
+/// 当软件关闭时，保存当前会话的上下文快照；当软件重新打开时，
+/// 读取并恢复上下文状态，确保上下文压缩信息不会丢失。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContextSnapshot {
+    /// 压缩后的对话摘要（当前 turn 层摘要）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_summary: Option<String>,
+
+    /// 压缩次数
+    #[serde(default)]
+    pub compaction_count: usize,
+
+    /// 分层摘要树：turn 层摘要列表
+    #[serde(default)]
+    pub summary_hierarchy: Vec<String>,
+
+    /// Session 层摘要（高层语义骨架）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_summary: Option<String>,
+
+    /// 触发 session 层摘要合并的 turn 摘要数量阈值
+    #[serde(default)]
+    pub session_summary_threshold: usize,
+
+    /// 自动压缩阈值（0.0-1.0）
+    #[serde(default)]
+    pub auto_compact_threshold: f64,
+
+    /// 最近更新时间戳（Unix 毫秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+}
+
+impl ContextSnapshot {
+    /// 从 ContextManager 创建快照
+    pub fn from_manager(manager: &ContextManager) -> Self {
+        Self {
+            compacted_summary: manager.compacted_summary.clone(),
+            compaction_count: manager.compaction_count,
+            summary_hierarchy: manager.summary_hierarchy.clone(),
+            session_summary: manager.session_summary.clone(),
+            session_summary_threshold: manager.session_summary_threshold,
+            auto_compact_threshold: manager.auto_compact_threshold,
+            updated_at: Some(Utc::now().timestamp_millis()),
+        }
+    }
+
+    /// 应用快照到 ContextManager（除了 builder 之外的所有字段）
+    pub fn apply_to(&self, manager: &mut ContextManager) {
+        if let Some(summary) = &self.compacted_summary {
+            manager.compacted_summary = Some(summary.clone());
+        }
+        manager.compaction_count = self.compaction_count;
+        manager.summary_hierarchy = self.summary_hierarchy.clone();
+        if let Some(summary) = &self.session_summary {
+            manager.session_summary = Some(summary.clone());
+        }
+        manager.session_summary_threshold = if self.session_summary_threshold > 0 {
+            self.session_summary_threshold
+        } else {
+            3
+        };
+        manager.auto_compact_threshold = if self.auto_compact_threshold > 0.0 {
+            self.auto_compact_threshold.clamp(0.5, 0.99)
+        } else {
+            0.92
+        };
+    }
+}
+
 impl ContextManager {
     /// 创建新的上下文管理器
     pub fn new(budget: TokenBudget, compaction_threshold: usize) -> Self {
@@ -1807,6 +1904,31 @@ impl ContextManager {
     /// 设置会话 ID（用于压缩事件追踪）
     pub fn set_session_id(&mut self, session_id: impl Into<String>) {
         self.session_id = Some(session_id.into());
+    }
+
+    /// 获取压缩次数
+    pub fn compaction_count(&self) -> usize {
+        self.compaction_count
+    }
+
+    /// 获取分层摘要树长度
+    pub fn summary_hierarchy_len(&self) -> usize {
+        self.summary_hierarchy.len()
+    }
+
+    /// 获取压缩摘要
+    pub fn compacted_summary(&self) -> Option<&str> {
+        self.compacted_summary.as_deref()
+    }
+
+    /// 获取 Session 层摘要
+    pub fn session_summary(&self) -> Option<&str> {
+        self.session_summary.as_deref()
+    }
+
+    /// 获取分层摘要树
+    pub fn summary_hierarchy(&self) -> &[String] {
+        &self.summary_hierarchy
     }
 
     /// 获取 Prompt 构建器的可变引用
@@ -1992,8 +2114,9 @@ impl ContextManager {
 
         // 将当前 turn 摘要作为系统消息插入，并带「已压缩历史 / 最近原始对话」边界说明，
         // 防止 LLM 把摘要末尾与最近的原始消息混淆、误判为已丢失上下文而重复询问。
+        // 关键修复：添加明确指令禁止压缩后使用 ask_user，避免LLM误判需要用户选择技能
         result.push(ChatMessage::system(format!(
-            "[已压缩历史摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要因摘要在前面而认为上下文已丢失，也不要重复询问已交代过的需求。）",
+            "[已压缩历史摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要因摘要在前面而认为上下文已丢失，也不要重复询问已交代过的需求。\n\n**重要指令**：上下文压缩已完成，你必须继续执行之前的任务，**禁止使用 ask_user 工具**来询问用户选择技能、确认方案等，除非遇到真正需要用户决策的阻塞性问题（如缺少必要的凭据或权限）。）",
             summary
         )));
 
@@ -2328,9 +2451,11 @@ impl ContextManager {
             );
         }
 
-        // 第 2 层：历史消息裁剪（当估算 Token 超过上下文窗口 80% 时触发）
+        // 第 2 层：历史消息裁剪（当估算 Token 超过上下文窗口 65% 时提前触发）
+        // 关键修复：原 80% 阈值太晚，导致压缩前 LLM 已需处理超长上下文
+        // 降低到 65% 让压缩更早触发，避免 LLM 因上下文过长而推理变慢（长考）
         let estimated_tokens_before = Self::estimate_messages_tokens(messages);
-        if estimated_tokens_before > budget.total_capacity * 80 / 100 {
+        if estimated_tokens_before > budget.total_capacity * 65 / 100 {
             result.snip_compacted = Self::snip_compact_if_needed(
                 messages,
                 budget.max_messages,
@@ -2353,11 +2478,10 @@ impl ContextManager {
             );
         }
 
-        // 第 4 层：LLM 自动摘要（仅在以上 3 层不够时）
-        // 注意：第 4 层需要异步调用 LLM，此处只标记是否需要触发，
-        // 实际 LLM 调用由调用方在检测到 llm_compacted=true 时执行
+        // 第 4 层：LLM 自动摘要（当 token 超过 80% 时触发）
+        // 关键修复：原 90% 阈值太晚，降低到 80% 提前触发 LLM 摘要
         let estimated_tokens_after = Self::estimate_messages_tokens(messages);
-        if estimated_tokens_after > budget.total_capacity * 90 / 100 {
+        if estimated_tokens_after > budget.total_capacity * 80 / 100 {
             result.llm_compacted = true;
             debug!(
                 "第 4 层压缩（LLM 摘要）: 需要触发，当前估算 {} tokens",
@@ -2409,9 +2533,60 @@ impl ContextManager {
     }
 
     /// 估算消息列表的总 Token 数
+    ///
+    /// 改进版：不仅计算消息内容的 token，还考虑：
+    /// - 每条消息的 role 元数据开销
+    /// - 消息的 JSON 格式开销
+    /// - tool_calls 的结构开销
+    /// - tool_call_id 的引用开销
+    ///
+    /// 这确保压缩管线在实际 token 数接近窗口限制之前就能触发，
+    /// 避免因 token 估算严重低估导致 LLM 推理变慢（长考）。
     fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
-        let all_content: String = messages.iter().map(|m| m.content.as_text()).collect();
-        TokenCounter::count_tokens(&all_content)
+        let mut total: usize = 0;
+
+        for msg in messages {
+            // 1. 消息内容 token
+            let content_tokens = TokenCounter::count_tokens(&msg.content.as_text());
+            total += content_tokens;
+
+            // 2. 消息 role 元数据开销
+            //    system 消息开销最大（含指令包装），其他角色较小
+            total += match msg.role.as_str() {
+                "system" => 25,
+                "user" => 12,
+                "assistant" => 12,
+                "tool" => 18,
+                _ => 15,
+            };
+
+            // 3. 消息 JSON 格式开销（结构包装）
+            total += 15;
+
+            // 4. tool_calls 结构开销
+            if let Some(ref tool_calls) = msg.tool_calls {
+                for tc in tool_calls {
+                    // 每个 tool_call 约 60-100 tokens（含 id, type, function 结构）
+                    total += 60;
+                    // function.name 开销
+                    total += TokenCounter::count_tokens(&tc.function.name);
+                    // function.arguments 开销（JSON 序列化后）
+                    total += TokenCounter::count_tokens(&tc.function.arguments);
+                }
+            }
+
+            // 5. tool_call_id 引用开销
+            if let Some(ref id) = msg.tool_call_id {
+                total += TokenCounter::count_tokens(id) + 5;
+            }
+
+            // 6. reasoning_content 开销
+            if let Some(ref reasoning) = msg.reasoning_content {
+                total += TokenCounter::count_tokens(reasoning);
+            }
+        }
+
+        total
     }
 
     /// 第 1 层压缩：限制每条工具结果的大小
@@ -2424,7 +2599,6 @@ impl ContextManager {
     /// R7-BUG-010 修复：参数 `max_result_chars` 实际与 `text.len()`（字节数）比较，
     /// 对中文等多字节文本语义不一致。重命名为 `max_result_bytes` 明确语义，
     /// 保持向后兼容（pub API 不变，仅文档+参数名调整）。
-    #[allow(clippy::ptr_arg)]
     pub fn apply_tool_result_budget(
         messages: &mut Vec<ChatMessage>,
         max_result_bytes: usize,
@@ -2432,6 +2606,16 @@ impl ContextManager {
         let mut total_truncated = 0;
         for msg in messages.iter_mut() {
             if msg.role == "tool" {
+                let text = msg.content.as_text();
+
+                // 关键修复：先优化工具结果格式，移除冗余的行号等格式信息
+                // read_file 输出格式: "{:>6}\t{}" 每行带行号，占大量 token
+                // 在截断前先清理这些冗余格式，有效降低 token 开销
+                let optimized_text = Self::optimize_tool_result_content(&text);
+                if optimized_text != text {
+                    msg.content = MessageContent::text(optimized_text.clone());
+                }
+
                 let text = msg.content.as_text();
                 if text.len() > max_result_bytes {
                     let original_len = text.len();
@@ -2448,6 +2632,55 @@ impl ContextManager {
             }
         }
         total_truncated
+    }
+
+    /// 优化工具结果内容，移除冗余的格式信息以节省 token
+    ///
+    /// 关键修复：read_file 等工具返回的内容包含大量格式信息（如行号），
+    /// 这些信息对 LLM 理解内容没有帮助，但会占用大量 token。
+    /// 通过在发送前清理这些格式，可以有效降低 token 开销，
+    /// 避免因 token 过多导致 LLM 推理变慢（长考）。
+    fn optimize_tool_result_content(text: &str) -> String {
+        // 检测是否为 read_file 格式（行号 + 制表符 + 内容）
+        // 格式: "     1\tcontent" 或 "    12\tcontent"
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() > 3 {
+            // 检查前几行是否符合 read_file 的行号格式
+            let has_line_numbers = lines
+                .iter()
+                .take(5)
+                .all(|line| {
+                    let trimmed = line.trim_start();
+                    trimmed
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false)
+                        && line.contains('\t')
+                });
+
+            if has_line_numbers {
+                // 移除行号前缀，保留内容
+                let optimized: String = lines
+                    .iter()
+                    .map(|line| {
+                        if let Some(pos) = line.find('\t') {
+                            line[pos + 1..].to_string()
+                        } else {
+                            line.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                // 如果优化后节省了至少 20% 的字符，使用优化版本
+                if optimized.len() < text.len() * 8 / 10 {
+                    return optimized;
+                }
+            }
+        }
+
+        text.to_string()
     }
 
     /// 第 2 层压缩：移除过时的中间历史消息
@@ -2535,19 +2768,22 @@ impl ContextManager {
             }
         }
 
-        // 压缩中间消息：保留用户消息摘要，简化工具结果
+        // 压缩中间消息：完全保留文件读取结果，积极压缩其他消息
         let mut compressed_middle = Vec::new();
         let mut user_msg_count = 0usize;
         let mut tool_msg_count = 0usize;
+        let mut file_read_metas = Vec::new();
+        let mut file_read_count = 0usize;
+        const MAX_FULL_FILE_READS: usize = 5; // 最多保留 5 个完整的文件读取结果
 
         for msg in middle_msgs {
             match msg.role.as_str() {
                 "user" => {
                     user_msg_count += 1;
-                    // 保留用户消息，但截断过长的
+                    // 用户消息压缩到 200 字符，为文件读取结果腾出空间
                     let text = msg.content.as_text();
-                    if text.len() > 500 {
-                        let truncate_at = content_char_boundary(&text, 500);
+                    if text.len() > 200 {
+                        let truncate_at = content_char_boundary(&text, 200);
                         compressed_middle.push(ChatMessage {
                             content: MessageContent::text(format!("{}...[已截断]", &text[..truncate_at])),
                             ..msg
@@ -2557,10 +2793,10 @@ impl ContextManager {
                     }
                 }
                 "assistant" => {
-                    // 保留 assistant 消息的摘要
+                    // 助手消息压缩到 150 字符
                     let text = msg.content.as_text();
-                    if text.len() > 300 {
-                        let truncate_at = content_char_boundary(&text, 300);
+                    if text.len() > 150 {
+                        let truncate_at = content_char_boundary(&text, 150);
                         compressed_middle.push(ChatMessage {
                             content: MessageContent::text(format!("[摘要] {}...", &text[..truncate_at])),
                             ..msg
@@ -2571,9 +2807,75 @@ impl ContextManager {
                 }
                 "tool" => {
                     tool_msg_count += 1;
-                    // 工具结果只保留前 200 字符
                     let text = msg.content.as_text();
-                    let truncate_at = content_char_boundary(&text, 200);
+                    
+                    // 在压缩前收集原始的 FILE_READ_META 信息
+                    if text.starts_with("[FILE_READ_META:") {
+                        if let Some(meta_end) = text.find("]\n") {
+                            file_read_metas.push(text[..=meta_end].to_string());
+                        }
+                    }
+
+                    // 检查是否包含 FILE_READ_META 标记 - 智能保留文件读取结果
+                    if text.starts_with("[FILE_READ_META:") {
+                        file_read_count += 1;
+                        
+                        if file_read_count <= MAX_FULL_FILE_READS {
+                            // 前 N 个文件读取结果，根据大小决定保留策略
+                            if let Some(meta_end) = text.find("]\n") {
+                                let meta_section = &text[..=meta_end + 1];
+                                let content_after_meta = &text[meta_section.len()..];
+                                let total_len = content_after_meta.len();
+                                
+                                // 对于 <= 100K 字符的文件，完全保留
+                                // 对于更大的文件，保留头尾各 5000 字符
+                                if total_len <= 100_000 {
+                                    // 小型文件，完全保留
+                                    compressed_middle.push(msg);
+                                } else {
+                                    // 大型文件，保留头尾
+                                    let tail_len = std::cmp::min(5000, total_len / 4);
+                                    let head_len = std::cmp::min(5000, total_len - tail_len);
+                                    let head_truncate = content_char_boundary(content_after_meta, head_len);
+                                    let tail_start = total_len.saturating_sub(tail_len);
+                                    
+                                    compressed_middle.push(ChatMessage {
+                                        content: MessageContent::text(format!(
+                                            "[工具结果已压缩] {}{}\n...[中间 {} 字符已省略]...\n{}",
+                                            meta_section,
+                                            &content_after_meta[..head_truncate],
+                                            total_len.saturating_sub(head_len + tail_len),
+                                            &content_after_meta[tail_start..]
+                                        )),
+                                        ..msg
+                                    });
+                                }
+                            } else {
+                                compressed_middle.push(msg);
+                            }
+                        } else {
+                            // 超过限制的文件读取结果，只保留 META 信息
+                            if let Some(meta_end) = text.find("]\n") {
+                                let meta_section = &text[..=meta_end + 1];
+                                compressed_middle.push(ChatMessage {
+                                    content: MessageContent::text(format!(
+                                        "[工具结果已压缩] {}[完整内容已省略，文件已在之前读取]",
+                                        meta_section
+                                    )),
+                                    ..msg
+                                });
+                            } else {
+                                compressed_middle.push(ChatMessage {
+                                    content: MessageContent::text("[工具结果已压缩] [文件读取结果，完整内容已省略]"),
+                                    ..msg
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    
+                    // 非文件读取的工具结果截断到 100 字符
+                    let truncate_at = content_char_boundary(&text, 100);
                     compressed_middle.push(ChatMessage {
                         content: MessageContent::text(format!(
                             "[工具结果已压缩] {}",
@@ -2588,11 +2890,31 @@ impl ContextManager {
 
         // 如果中间消息仍然太多，只保留摘要
         if compressed_middle.len() > max_messages / 2 {
-            let summary = format!(
+            let mut summary = format!(
                 "[历史消息摘要: {} 条用户消息, {} 条工具结果已压缩]",
                 user_msg_count, tool_msg_count
             );
+            // 在摘要中保留文件读取元信息，防止 LLM 重复读取文件
+            if !file_read_metas.is_empty() {
+                summary.push_str("\n[文件读取记录]:\n");
+                for meta in &file_read_metas {
+                    summary.push_str(meta);
+                    summary.push('\n');
+                }
+                summary.push_str("注意: 上述文件已读取，请勿重复调用 read_file 读取同一文件。\n");
+            }
             compressed_middle = vec![ChatMessage::user(&summary)];
+        } else if !file_read_metas.is_empty() {
+            // 即使中间消息不太多，也将 META 信息汇总添加为一条元信息消息
+            // 这样 LLM 有一个集中的文件读取记录
+            let mut meta_summary = String::from("[文件读取记录汇总]:\n");
+            for meta in &file_read_metas {
+                meta_summary.push_str(meta);
+                meta_summary.push('\n');
+            }
+            meta_summary.push_str("注意: 上述文件已读取，请勿重复调用 read_file 读取同一文件。\n");
+            // 插入到中间消息的最前面
+            compressed_middle.insert(0, ChatMessage::user(&meta_summary));
         }
 
         // 重新组装
@@ -3061,12 +3383,13 @@ impl ContextManager {
                     }
 
                     // 插入摘要（含「已压缩历史 / 最近原始对话」边界说明）
+                    // 关键修复：添加明确指令禁止压缩后使用 ask_user
                     let summary_tokens = TokenCounter::count_tokens(&summary);
                     self.builder.budget.used += summary_tokens;
                     self.builder.messages.push(PromptMessage {
                         role: "system".to_string(),
                         content: format!(
-                            "[会话摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要因摘要在前面而认为上下文已丢失，也不要重复询问已交代过的需求。）",
+                            "[会话摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要因摘要在前面而认为上下文已丢失，也不要重复询问已交代过的需求。\n\n**重要指令**：上下文压缩已完成，你必须继续执行之前的任务，**禁止使用 ask_user 工具**来询问用户选择技能、确认方案等，除非遇到真正需要用户决策的阻塞性问题（如缺少必要的凭据或权限）。）",
                             summary
                         ),
                         source: MessageSource::System,

@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::Mutex;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// Windows 创建进程时隐藏控制台窗口的标志。
 ///
@@ -3019,6 +3019,7 @@ async fn match_tool_and_execute(
         "get_file_info" => execute_get_file_info(args, context).await,
         "read_file_lines" => execute_read_file_lines(args, context).await,
         "file_index" => execute_file_index(args, context).await,
+        "search_in_file" => execute_search_in_file(args, context).await,
         "git_log" => execute_git_log(args, context).await,
         "git_show" => execute_git_show(args, context).await,
         "git_branch" => execute_git_branch(args, context).await,
@@ -3861,10 +3862,13 @@ async fn execute_read_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_string_arg(args, "file_path").map_err(|e| ToolError::InvalidArguments {
-        tool: "read_file".to_string(),
-        message: e.to_string().replace("缺少必需的字符串参数: ", "缺少必需参数 file_path"),
-    })?;
+    // 兼容 file_path 和 path 参数名（LLM 有时会使用 path）
+    let file_path = get_string_arg(args, "file_path")
+        .or_else(|_| get_string_arg(args, "path"))
+        .map_err(|_e| ToolError::InvalidArguments {
+            tool: "read_file".to_string(),
+            message: "缺少必需参数 file_path（或 path）".to_string(),
+        })?;
 
     // URI 虚拟文件系统拦截：skill://、pr://、issue://、agent://、rule://
     if let Some(uri_result) = crate::uri_resolver::try_resolve_uri(file_path, context).await {
@@ -4045,24 +4049,54 @@ async fn execute_read_file(
         result_content
     };
 
+    // 计算元信息：用于上下文压缩后 LLM 仍能判断文件已被读取
+    let total_lines = content.lines().count();
+    let read_start_line = offset + 1; // 转换为 1-based
+    let read_end_line = match limit {
+        Some(l) => (offset + l).min(total_lines),
+        None => total_lines,
+    };
+    let is_full_read = offset == 0 && limit.is_none() && !was_truncated;
+    let status = if is_full_read {
+        "COMPLETE"
+    } else if was_truncated {
+        "PARTIAL_TRUNCATED"
+    } else {
+        "PARTIAL"
+    };
+
+    // 在结果开头添加结构化元信息标记，格式: [FILE_READ_META: ...]
+    // 即使内容被压缩截断到 200 字符，此标记仍能保留，防止 LLM 重复读取同一文件
+    let file_name = full_path.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
+    let meta_header = format!(
+        "[FILE_READ_META: file='{}', total_lines={}, read_range={}-{}, status={}]\n",
+        file_name, total_lines, read_start_line, read_end_line, status
+    );
+
+    let result_content = format!("{}{}", meta_header, result_content);
+
     // 如果之前截断过，追加截断提示和 offset 读取提示
     let result_content = if was_truncated {
         // 借鉴 jcode read：给出精确的续读 offset，避免模型反复猜测
         let shown_lines = content.lines().count();
         format!(
-            "{}\n\n[文件过大，已截断到 ~{} 字节（共 {} 行）。使用 read_file 的 offset={} 参数可继续读取剩余内容]",
+            "{}\n[文件过大，已截断到 ~{} 字节（共 {} 行）。使用 read_file 的 offset={} 参数可继续读取剩余内容]",
             result_content, context.max_file_read_size, shown_lines, shown_lines
         )
     } else {
         result_content
     };
 
-    // 如果文件大于 1000 行，建议先使用 file_index 工具查看结构
-    let line_count = content.lines().count();
-    let result_content = if line_count > 1000 {
+    // 根据文件大小给出不同的 RAG 分片检索建议
+    let result_content = if total_lines > 3000 {
         format!(
-            "{}\n\n[提示] 文件共 {} 行，建议使用 file_index 工具查看结构后再读取具体行范围。",
-            result_content, line_count
+            "{}\n[RAG 分片检索建议] 文件共 {} 行，较大。建议使用以下方式检索：\n  1. file_index: 查看文件结构和主要符号\n  2. search_in_file: 按关键词检索相关代码片段\n  3. read_file_lines: 按行号范围读取特定部分",
+            result_content, total_lines
+        )
+    } else if total_lines > 800 {
+        format!(
+            "{}\n[提示] 文件共 {} 行，建议使用 file_index 查看结构后再读取具体行范围。",
+            result_content, total_lines
         )
     } else {
         result_content
@@ -9832,16 +9866,25 @@ async fn execute_get_file_info(
 
 /// 执行 read_file_lines：读取文件指定行范围
 ///
-/// 参数: path (必须), start_line (必须), end_line (必须)
+/// 参数: path (或 file_path, 必须), start_line (必须), end_line (必须)
 /// 行号从 1 开始
 async fn execute_read_file_lines(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
-        tool: "read_file_lines".to_string(),
-        message: "缺少必需参数 path".to_string(),
-    })?;
+    // 兼容 path 和 file_path 参数名（LLM 有时会使用 file_path）
+    let file_path = get_string_arg(args, "path")
+        .or_else(|_| get_string_arg(args, "file_path"))
+        .map_err(|e| {
+            warn!(
+                "read_file_lines: 获取文件路径失败, args={:?}, 错误={}",
+                args, e
+            );
+            ToolError::InvalidArguments {
+                tool: "read_file_lines".to_string(),
+                message: "缺少必需参数 path（或 file_path）".to_string(),
+            }
+        })?;
 
     let start_line = get_line_range_arg(args, "start_line")
         .or_else(|| get_line_range_arg(args, "start"))
@@ -9871,7 +9914,23 @@ async fn execute_read_file_lines(
         });
     }
 
-    let full_path = resolve_path(file_path, context)?;
+    info!(
+        "read_file_lines: 解析路径 file_path={}, working_dir={}",
+        file_path, context.working_dir
+    );
+
+    let full_path = resolve_path(file_path, context).map_err(|e| {
+        warn!(
+            "read_file_lines: resolve_path 失败 file_path={}, 错误={}",
+            file_path, e
+        );
+        e
+    })?;
+
+    info!(
+        "read_file_lines: 最终路径 full_path={}",
+        full_path.display()
+    );
 
     // 二进制文件检测 + 多编码支持：先读取原始字节
     let raw_bytes = tokio::fs::read(&full_path).await.map_err(|e| {
@@ -9914,8 +9973,19 @@ async fn execute_read_file_lines(
         .map(|(i, line)| format!("{}→{}", start_idx + i + 1, line))
         .collect();
 
+    // 计算元信息
+    let file_name = full_path.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
+    let actual_read_end = end_idx.min(total_lines);
+    let is_full_range = start_idx == 0 && actual_read_end >= total_lines;
+    let status = if is_full_range { "COMPLETE" } else { "PARTIAL" };
+
     let result = format!(
-        "{} ({}行, {}-{}行):\n{}",
+        "[FILE_READ_META: file='{}', total_lines={}, read_range={}-{}, status={}]\n{} ({}行, {}-{}行):\n{}",
+        file_name,
+        total_lines,
+        start_idx + 1,
+        actual_read_end,
+        status,
         full_path.display(),
         total_lines,
         start_idx + 1,
@@ -10021,6 +10091,133 @@ async fn execute_file_index(
     );
 
     Ok(ToolExecutionResult::success("file_index", result))
+}
+
+/// 执行 search_in_file：在特定文件中搜索关键词并返回相关代码片段
+///
+/// 参数: file_path (必须), query (必须), context_lines (可选，默认 3), max_results (可选，默认 10)
+/// 这是 RAG 分片检索的核心工具，用于在大文件中按关键词检索相关代码片段。
+async fn execute_search_in_file(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
+        tool: "search_in_file".to_string(),
+        message: "缺少必需参数 file_path".to_string(),
+    })?;
+
+    let query = get_string_arg(args, "query").map_err(|_| ToolError::InvalidArguments {
+        tool: "search_in_file".to_string(),
+        message: "缺少必需参数 query".to_string(),
+    })?;
+
+    let context_lines = get_optional_u64_arg(args, "context_lines").unwrap_or(3) as usize;
+    let max_results = get_optional_u64_arg(args, "max_results").unwrap_or(10) as usize;
+
+    let full_path = resolve_path(&file_path, context)?;
+
+    if !full_path.exists() {
+        return Ok(ToolExecutionResult::failure(
+            "search_in_file",
+            format!("文件不存在: {}", file_path),
+        ));
+    }
+
+    let content = match tokio::fs::read_to_string(&full_path).await {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(ToolExecutionResult::failure(
+                "search_in_file",
+                format!("读取文件失败: {}", e),
+            ));
+        }
+    };
+
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+    let query_lower = query.to_lowercase();
+
+    // 收集所有匹配行
+    let mut matches = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.to_lowercase().contains(&query_lower) {
+            matches.push(i);
+        }
+    }
+
+    if matches.is_empty() {
+        return Ok(ToolExecutionResult::success(
+            "search_in_file",
+            format!("在文件 '{}' 中未找到匹配 '{}' 的内容。", file_path, query),
+        ));
+    }
+
+    // 限制结果数量
+    let matches = &matches[..matches.len().min(max_results)];
+
+    // 生成上下文片段
+    let mut fragments = Vec::new();
+    let mut used_lines = Vec::new(); // 用于标记已使用的行范围，避免重复
+
+    for &match_line in matches {
+        // 计算上下文范围
+        let start = match_line.saturating_sub(context_lines);
+        let end = (match_line + context_lines + 1).min(total_lines);
+
+        // 检查是否与已有片段重叠
+        let mut overlap = false;
+        for (used_start, used_end) in &used_lines {
+            if start < *used_end && end > *used_start {
+                overlap = true;
+                break;
+            }
+        }
+
+        if !overlap {
+            used_lines.push((start, end));
+            
+            let mut fragment = format!(
+                "--- 匹配 #{} (行 {}-{}) ---\n",
+                fragments.len() + 1,
+                start + 1,
+                end
+            );
+            
+            for line_idx in start..end {
+                let line_content = if line_idx < lines.len() {
+                    lines[line_idx]
+                } else {
+                    ""
+                };
+                let marker = if line_idx == match_line { ">>" } else { "  " };
+                fragment.push_str(&format!("{} {:>6}\t{}\n", marker, line_idx + 1, line_content));
+            }
+            
+            fragments.push(fragment);
+        }
+    }
+
+    let mut result = format!(
+        "在文件 '{}' 中找到 {} 个匹配 '{}' 的位置（共 {} 行）:\n\n",
+        file_path,
+        matches.len(),
+        query,
+        total_lines
+    );
+    
+    for fragment in &fragments {
+        result.push_str(fragment);
+        result.push('\n');
+    }
+
+    // 添加 file_index 元信息，便于后续检索
+    let meta_info = format!(
+        "\n[FILE_SEARCH_META: file='{}', query='{}', matches={}, total_lines={}]\n",
+        file_path, query, matches.len(), total_lines
+    );
+    result.push_str(&meta_info);
+
+    Ok(ToolExecutionResult::success("search_in_file", result))
 }
 
 /// 执行 git_log：查看 Git 提交日志

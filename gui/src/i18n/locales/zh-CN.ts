@@ -116,6 +116,7 @@ const zhCN = {
 
   // 任务完成总结
   "chat.summary.done": "任务完成",
+  "chat.summary.interrupt": "任务已中断",
   "chat.summary.title": "文件变动",
   "chat.summary.counts": "共 {total} 个文件（修改 {modified} · 新增 {added} · 删除 {deleted}）",
   "chat.summary.countsTotal": "共 {total} 个文件",
@@ -135,6 +136,8 @@ const zhCN = {
   "chat.summary.viewAll": "查看全部",
   "chat.summary.allChangesTitle": "全部文件变动",
   "chat.summary.showRecent": "仅显示最近 {count} 个文件",
+  "chat.summary.expand": "展开文件变动列表",
+  "chat.summary.collapse": "收起文件变动列表",
 
   // Settings - 通用
   "settings.title": "设置",
@@ -174,6 +177,9 @@ const zhCN = {
   "settings.appearance.theme_desc": "应用界面主题",
   "settings.appearance.language": "语言",
   "settings.appearance.language_desc": "应用界面语言",
+  "settings.appearance.reasoning_preview_len": "思考折叠预览字符数",
+  "settings.appearance.reasoning_preview_len_desc": "思考过程段落折叠时保留的字符数（0 表示不折叠，最大 1000），不建议设置小于 20",
+  "settings.appearance.reasoning_preview_len_zero": "不折叠",
 
   // 主题选项
   "theme.dark": "深色",

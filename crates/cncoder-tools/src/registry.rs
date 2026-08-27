@@ -408,7 +408,7 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径"},
+                    "file_path": {"type": "string", "description": "文件绝对路径（必需）。示例: E:/path/to/file.php"},
                     "offset": {"type": "integer", "description": "起始行号（0-based，与 start_line 二选一）"},
                     "limit": {"type": "integer", "description": "读取行数"},
                     "start_line": {"type": "integer", "description": "起始行号（1-based，与 offset 二选一）"},
@@ -1089,9 +1089,9 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件路径"},
-                    "start_line": {"type": "integer", "description": "起始行号（从 1 开始）。参数名必须是 start_line，不要写成 start"},
-                    "end_line": {"type": "integer", "description": "结束行号（包含，1-based）。参数名必须是 end_line，不要写成 end"}
+                    "path": {"type": "string", "description": "文件路径（必需）。示例: E:/path/to/file.php"},
+                    "start_line": {"type": "integer", "description": "起始行号（从 1 开始）。必须使用 start_line 作为参数名"},
+                    "end_line": {"type": "integer", "description": "结束行号（包含，1-based）。必须使用 end_line 作为参数名"}
                 },
                 "required": ["path", "start_line", "end_line"]
             })),
@@ -1575,6 +1575,28 @@ impl ToolRegistry {
                     "file_path": {"type": "string", "description": "文件路径"}
                 },
                 "required": ["file_path"]
+            })),
+        )?;
+
+        // ── 文件内搜索工具（RAG 分片检索）──
+        self.register(
+            Tool::new(
+                "search_in_file",
+                "在指定文件中搜索关键词并返回相关代码片段（带上下文）。这是 RAG 分片检索的核心工具，适用于大文件的按需检索。对于超过 5000 行的大文件，建议先用 file_index 查看结构，再用本工具按关键词检索相关片段。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_timeout(30)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "要搜索的文件路径"},
+                    "query": {"type": "string", "description": "要搜索的关键词"},
+                    "context_lines": {"type": "integer", "description": "每个匹配周围的上下文行数（默认 3）"},
+                    "max_results": {"type": "integer", "description": "最大返回结果数（默认 10）"}
+                },
+                "required": ["file_path", "query"]
             })),
         )?;
 

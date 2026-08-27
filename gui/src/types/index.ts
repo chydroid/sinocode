@@ -72,6 +72,7 @@ export interface AppConfig {
   auto_fix_after_edit?: boolean;
   permission_mode?: string;
   show_international_models?: boolean;
+  reasoning_preview_len?: number;
 }
 
 // 工具信息

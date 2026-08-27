@@ -150,8 +150,13 @@ export function useAgent() {
   // 首事件超时：invoke 成功后如果 30 秒内未收到任何事件，说明后端可能异常
   // R1.3i: 从 15 秒延长到 30 秒，慢模型/冷启动场景首 token 可能 >15s
   const NO_EVENT_TIMEOUT_MS = 30_000; // 30 秒
+  // 事件间超时：收到事件后如果 120 秒内没有新事件，说明可能卡住了
+  // R1.3j: 从 60 秒延长到 120 秒，为上下文压缩预留足够时间
+  const INTER_EVENT_TIMEOUT_MS = 120_000; // 120 秒
   const firstEventReceivedRef = useRef<boolean>(false);
   const noEventTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastEventTimeRef = useRef<number>(0);
+  const interEventTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Subscribe to agent events
   useEffect(() => {
@@ -169,6 +174,9 @@ export function useAgent() {
             noEventTimerRef.current = null;
           }
         }
+
+        // 更新最后事件时间
+        lastEventTimeRef.current = Date.now();
 
         const agentEvent = event.payload;
         const streamEvent: AgentStreamEvent = {
@@ -411,6 +419,7 @@ export function useAgent() {
     isRunningRef.current = true;
     lastSendTimeRef.current = Date.now();
     firstEventReceivedRef.current = false;
+    lastEventTimeRef.current = Date.now();
 
     setIsRunning(true);
     setTokenCount(0);
@@ -426,6 +435,37 @@ export function useAgent() {
     setToolCallCount(0);
     // 新一轮开始：清除上一轮的中断提示
     setInterruptReason(null);
+
+    // 启动事件间超时检查：每 10 秒检查一次，如果超过 INTER_EVENT_TIMEOUT_MS 没有新事件，
+    // 则发送超时警告，防止一直卡在"思考中"状态
+    if (interEventTimerRef.current) {
+      clearInterval(interEventTimerRef.current);
+    }
+    interEventTimerRef.current = setInterval(() => {
+      if (!isRunningRef.current) {
+        if (interEventTimerRef.current) {
+          clearInterval(interEventTimerRef.current);
+          interEventTimerRef.current = null;
+        }
+        return;
+      }
+      const elapsed = Date.now() - lastEventTimeRef.current;
+      if (elapsed > INTER_EVENT_TIMEOUT_MS && isRunningRef.current) {
+        console.warn(`事件间超时: ${elapsed}ms > ${INTER_EVENT_TIMEOUT_MS}ms`);
+        const timeoutMsg = [
+          `已 ${Math.floor(elapsed / 1000)} 秒未收到新事件，任务可能卡住了。`,
+          "可能的原因：",
+          "1. 模型 API 响应超时或失败",
+          "2. 网络连接问题",
+          "3. 后端 Agent 处理异常",
+          "",
+          "请点击停止按钮重新开始任务。",
+        ].join("\n");
+        push({ type: "warning", content: timeoutMsg, session_id: "" } as AgentStreamEvent);
+        // 重置时间，避免重复警告
+        lastEventTimeRef.current = Date.now();
+      }
+    }, 10_000);
 
     try {
       await invoke<string>("send_message", {
@@ -458,6 +498,10 @@ export function useAgent() {
       push({ type: "error", content: String(e), session_id: "" } as AgentStreamEvent);
       isRunningRef.current = false;
       setIsRunning(false);
+      if (interEventTimerRef.current) {
+        clearInterval(interEventTimerRef.current);
+        interEventTimerRef.current = null;
+      }
     }
   }, []);
 
@@ -469,6 +513,10 @@ export function useAgent() {
       clearTimeout(noEventTimerRef.current);
       noEventTimerRef.current = null;
     }
+    if (interEventTimerRef.current) {
+      clearInterval(interEventTimerRef.current);
+      interEventTimerRef.current = null;
+    }
   }, []);
 
   const clearEvents = useCallback(() => {
@@ -479,6 +527,10 @@ export function useAgent() {
     if (noEventTimerRef.current) {
       clearTimeout(noEventTimerRef.current);
       noEventTimerRef.current = null;
+    }
+    if (interEventTimerRef.current) {
+      clearInterval(interEventTimerRef.current);
+      interEventTimerRef.current = null;
     }
     firstEventReceivedRef.current = false;
     pendingRef.current = [];
@@ -512,6 +564,10 @@ export function useAgent() {
       clearTimeout(noEventTimerRef.current);
       noEventTimerRef.current = null;
     }
+    if (interEventTimerRef.current) {
+      clearInterval(interEventTimerRef.current);
+      interEventTimerRef.current = null;
+    }
     try {
       await invoke("stop_inference");
     } catch (e) {
@@ -540,6 +596,7 @@ export function useAgent() {
     events,
     droppedEventCount,
     tokenCount,
+    setTokenCount,
     inputTokenCount,
     outputTokenCount,
     cost,

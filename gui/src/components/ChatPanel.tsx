@@ -5,6 +5,7 @@ import {
   FiSend,
   FiCpu,
   FiChevronDown,
+  FiChevronUp,
   FiChevronRight,
   FiMessageSquare,
   FiX,
@@ -34,6 +35,7 @@ import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { accessibleClick } from "../utils/a11y";
 import {
   isTaskSummaryContent,
+  isInterruptSummaryContent,
   splitSummaryContent,
   stripSummaryMarkers,
   stripLeadingDoneHeading,
@@ -72,6 +74,8 @@ interface ChatPanelProps {
   agent: AgentApi;
   /** 模型选择变化时通知父组件（用于同步左下角状态栏显示） */
   onModelChange?: (model: string) => void;
+  /** 思考过程折叠预览字符数（0 表示不折叠，最大 1000） */
+  reasoningPreviewLen?: number;
 }
 
 /// 粘贴的图像（Base64 编码）
@@ -127,8 +131,8 @@ const MarkdownContent = memo(({ content }: { content: string }) => (
   <MarkdownRenderer content={content} preprocess enableSkillInstall />
 ));
 
-/// 思考过程段落折叠预览长度（字符数）：当前回合流式输出完成后，超长段落仅保留前 60 字
-const REASONING_PREVIEW_LEN = 60;
+/// 默认思考过程段落折叠预览长度（字符数）
+const DEFAULT_REASONING_PREVIEW_LEN = 150;
 
 /// 单个思考段落：流式期间最近若干段全展开，更早的段落折叠为预览，
 /// 回合整体完成后超长段自动折叠
@@ -143,29 +147,34 @@ const ReasoningBlock = memo(
     streaming,
     showCursor,
     forceCollapsed,
+    reasoningPreviewLen = DEFAULT_REASONING_PREVIEW_LEN,
   }: {
     block: string;
     streaming: boolean;
     showCursor: boolean;
     forceCollapsed?: boolean;
+    reasoningPreviewLen?: number;
   }) {
     // 初始即流式态，先展示完整内容
     const [expanded, setExpanded] = useState(streaming && !forceCollapsed);
+
+    // 预览长度为 0 时表示不折叠
+    const noCollapse = reasoningPreviewLen === 0;
 
     // 流式期间保持展开；仅在回合整体完成后（streaming 变 false）才按长度折叠
     useEffect(() => {
       if (streaming) {
         setExpanded(!forceCollapsed);
-      } else if (block.length > REASONING_PREVIEW_LEN) {
+      } else if (!noCollapse && block.length > reasoningPreviewLen) {
         setExpanded(false);
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [streaming, forceCollapsed]);
+    }, [streaming, forceCollapsed, noCollapse, reasoningPreviewLen]);
 
-    const isLong = block.length > REASONING_PREVIEW_LEN;
+    const isLong = !noCollapse && block.length > reasoningPreviewLen;
     // 折叠的长段落显示展开按钮（流式期间被 forceCollapsed 的旧段也可手动展开）
     const showToggle = isLong && !expanded;
-    const preview = isLong ? block.slice(0, REASONING_PREVIEW_LEN) + "…" : block;
+    const preview = isLong ? block.slice(0, reasoningPreviewLen) + "…" : block;
 
     return (
       <div className="reasoning-block border-l-2 border-accent/40 pl-2.5 py-1 text-xs text-text-secondary bg-surface-active/40 rounded-r-md">
@@ -216,9 +225,11 @@ const ReasoningBlock = memo(
 const ReasoningBlocks = memo(function ReasoningBlocks({
   reasoning,
   isStreaming,
+  reasoningPreviewLen,
 }: {
   reasoning: string;
   isStreaming: boolean;
+  reasoningPreviewLen?: number;
 }) {
   const blocks = useMemo(() => {
     return reasoning
@@ -271,6 +282,7 @@ const ReasoningBlocks = memo(function ReasoningBlocks({
             streaming={isStreaming}
             showCursor={isStreaming && absIdx === lastIdx}
             forceCollapsed={absIdx < streamingCollapseBefore}
+            reasoningPreviewLen={reasoningPreviewLen}
           />
         );
       })}
@@ -299,6 +311,10 @@ interface MessageItemProps {
   onAskUserAnswer?: (callId: string, answer: string) => void;
   /// ask_user 交互卡片：该提问是否已被回答（用于禁用选项按钮）
   askUserAnswered?: boolean;
+  /// 任务总结卡片：全部接受文件变更时回调
+  onAcceptAllChanges?: () => void;
+  /// 思考过程折叠预览字符数
+  reasoningPreviewLen?: number;
 }
 
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
@@ -329,11 +345,15 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   streamingLikelySummary?: boolean;
 }) {
   const { t } = useI18n();
-  const [collapsed, setCollapsed] = useState(true);
   const isSummary = isTaskSummaryContent(content);
+  const isInterrupt = isSummary && isInterruptSummaryContent(content);
   const summaryParts = isSummary ? splitSummaryContent(content) : null;
   const lines = content.split("\n");
-  // 总结内容不折叠；其他长文本完成后才按行数折叠
+
+  // ⚠️ 硬性规则：总结内容绝对不可折叠
+  // 总结内容（含 <summary-start> 或 <interrupt-start>）必须完整展示，
+  // 任何情况下都不允许折叠。只有非总结的普通长文本才允许折叠。
+  const [collapsed, setCollapsed] = useState(false);
   const isLong = !isStreaming && !isSummary && lines.length > COLLAPSE_LINE_THRESHOLD;
   // 流式阶段无法读取 <summary-start>（run 结束才注入），用 likelySummary 提前判定总结流式态
   const streamingSummary = isStreaming && (isSummary || streamingLikelySummary);
@@ -349,12 +369,14 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   }
 
   // —— 总结完成态 / 短文本 / 已展开：完整渲染
-  if (!isLong || !collapsed) {
+  // 总结内容走这条路（isSummary 为 true 时 isLong 必为 false）
+  // 普通长文本：如果未展开则走折叠分支
+  if (isSummary || !isLong || !collapsed) {
     return (
       <>
         {isStreaming ? (
           <p className="whitespace-pre-wrap">
-            {stripTaskStepMarkers(stripEmptyLinkRefs(content))}
+            {stripSummaryMarkers(stripTaskStepMarkers(stripEmptyLinkRefs(content)))}
             <span className="streaming-cursor" />
           </p>
         ) : isSummary && summaryParts ? (
@@ -363,10 +385,16 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
               <MarkdownContent content={stripTaskStepMarkers(summaryParts.leadIn)} />
             )}
             <SummaryDivider />
-            {/* 总结正文起始处的「任务完成」标题（强调色、较上方文件变动标题协调的正文级字号） */}
-            <div className="text-lg font-semibold text-accent mb-2">
-              {t("chat.summary.done")}
-            </div>
+            {/* 根据是否为中断总结显示不同的标题 */}
+            {isInterrupt ? (
+              <div className="text-lg font-semibold text-warning mb-2">
+                ⚠️ {t("chat.summary.interrupt")}
+              </div>
+            ) : (
+              <div className="text-lg font-semibold text-accent mb-2">
+                {t("chat.summary.done")}
+              </div>
+            )}
             <MarkdownContent
               content={stripLeadingDoneHeading(
                 stripSummaryMarkers(stripTaskStepMarkers(summaryParts.body))
@@ -374,8 +402,9 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
             />
           </>
         ) : (
-          <MarkdownContent content={stripTaskStepMarkers(content)} />
+          <MarkdownContent content={stripSummaryMarkers(stripTaskStepMarkers(content))} />
         )}
+        {/* 只有非总结的长文本才允许收起，总结内容无此按钮 */}
         {isLong && !collapsed && (
           <button
             type="button"
@@ -390,11 +419,12 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
     );
   }
 
-  // 折叠状态：显示前 10 行 + 省略号 + 后 5 行
+  // ⚠️ 此分支仅用于非总结的普通长文本折叠
+  // 总结内容（isSummary 为 true）永远不会进入这里
   const headLines = lines.slice(0, 10);
   const tailLines = lines.slice(-5);
-  const headContent = headLines.join("\n");
-  const tailContent = tailLines.join("\n");
+  const headContent = stripSummaryMarkers(headLines.join("\n"));
+  const tailContent = stripSummaryMarkers(tailLines.join("\n"));
   const hiddenCount = lines.length - headLines.length - tailLines.length;
 
   return (
@@ -535,7 +565,11 @@ const FileChangeRow = memo(function FileChangeRow({
   );
 });
 
-const TaskSummaryCard = memo(function TaskSummaryCard() {
+const TaskSummaryCard = memo(function TaskSummaryCard({
+  onAcceptAllChanges,
+}: {
+  onAcceptAllChanges?: () => void;
+}) {
   const { t } = useI18n();
   const [changes, setChanges] = useState<SessionChangesDto | null>(null);
   const [diffs, setDiffs] = useState<Record<string, SessionFileDiffDto>>({});
@@ -543,6 +577,7 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
   const [showAllFiles, setShowAllFiles] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [isFileListExpanded, setIsFileListExpanded] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -630,13 +665,17 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
     try {
       await invoke("accept_all_session_changes");
       toast("success", t("chat.summary.acceptedAll"));
+      // 通知外部更新 toolCallDecisions 状态
+      if (onAcceptAllChanges) {
+        onAcceptAllChanges();
+      }
       await refresh();
     } catch (e) {
       toast("error", `${t("chat.summary.acceptFailed")}: ${e}`);
     } finally {
       setBusy(false);
     }
-  }, [refresh, t]);
+  }, [refresh, t, onAcceptAllChanges]);
 
   const handleRevertAll = useCallback(async () => {
     setBusy(true);
@@ -697,6 +736,17 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
         </div>
         <div className="flex gap-2 text-xs shrink-0">
           <button
+            onClick={() => setIsFileListExpanded(!isFileListExpanded)}
+            title={isFileListExpanded ? t("chat.summary.collapse") : t("chat.summary.expand")}
+            className="flex items-center justify-center px-2 h-6 rounded bg-surface-hover text-text-secondary hover:text-text transition-colors"
+          >
+            {isFileListExpanded ? (
+              <FiChevronUp className="w-3.5 h-3.5" />
+            ) : (
+              <FiChevronDown className="w-3.5 h-3.5" />
+            )}
+          </button>
+          <button
             onClick={handleAcceptAll}
             disabled={busy}
             title={t("chat.summary.acceptAll")}
@@ -715,27 +765,24 @@ const TaskSummaryCard = memo(function TaskSummaryCard() {
         </div>
       </div>
 
-      {/* 文件列表：内联最多显示最近 3 个，其余在模态框中查看 */}
-      <div className="px-3 py-2">
-        <div className="space-y-1">
-          {changes.files.slice(0, 3).map((f) => (
-            <FileChangeRow
-              key={f.filePath}
-              file={f}
-              isOpen={expanded.has(f.filePath)}
-              diff={diffs[f.filePath]}
-              busy={busy}
-              onToggle={() => toggleFile(f.filePath)}
-              onRevert={() => handleRevertFile(f.filePath)}
-            />
-          ))}
-        </div>
-        {changes.files.length > 3 && (
-          <div className="mt-1.5 text-[11px] text-text-tertiary">
-            {t("chat.summary.showRecent", { count: 3 })}
+      {/* 文件列表：默认折叠，点击展开按钮后显示 */}
+      {isFileListExpanded && (
+        <div className="px-3 py-2 border-t border-border">
+          <div className="space-y-1">
+            {changes.files.map((f) => (
+              <FileChangeRow
+                key={f.filePath}
+                file={f}
+                isOpen={expanded.has(f.filePath)}
+                diff={diffs[f.filePath]}
+                busy={busy}
+                onToggle={() => toggleFile(f.filePath)}
+                onRevert={() => handleRevertFile(f.filePath)}
+              />
+            ))}
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
 
     {/* 全量文件变动模态框 */}
@@ -893,7 +940,7 @@ const AskUserCard = memo(function AskUserCard({
 });
 
 const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, onAcceptAllChanges, reasoningPreviewLen }: MessageItemProps) => {
     const { t } = useI18n();
     switch (item.type) {
       case "user": {
@@ -949,6 +996,7 @@ const MessageItem = memo(
                 <ReasoningBlocks
                   reasoning={item.reasoning}
                   isStreaming={!!isStreaming}
+                  reasoningPreviewLen={reasoningPreviewLen}
                 />
               )}
               <CollapsibleAssistantContent
@@ -1158,7 +1206,7 @@ const MessageItem = memo(
           </div>
         );
       case "task_summary":
-        return <TaskSummaryCard />;
+        return <TaskSummaryCard onAcceptAllChanges={onAcceptAllChanges} />;
       case "iteration_progress":
         return (
           <div className="flex flex-col items-start">
@@ -1366,7 +1414,9 @@ const TaskProgressBar = memo(function TaskProgressBar({ agent }: { agent: AgentA
   );
 });
 
-export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onModelChange }: ChatPanelProps) {
+export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onModelChange, reasoningPreviewLen }: ChatPanelProps) {
+  // 思考过程折叠预览字符数：优先使用配置值，否则使用默认值
+  const effectiveReasoningPreviewLen = reasoningPreviewLen ?? DEFAULT_REASONING_PREVIEW_LEN;
   const { t } = useI18n();
   const [sessions, setSessions] = useState<ChatSession[]>([
     {
@@ -1936,6 +1986,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       });
       setActiveSessionId(session.id);
       agent.clearEvents();
+      // 恢复会话的 tokenCount 和 contextUsage
+      // 后端 get_session 返回 tokenCount 字段，用于恢复该会话的 Tokens 和 Ctx 使用率
+      if (session.tokenCount !== undefined) {
+        agent.setTokenCount(session.tokenCount);
+        // 同时恢复 contextUsage（Ctx 使用率）
+        const capacity = agent.contextCapacity ?? 300000;
+        if (capacity > 0) {
+          agent.setContextUsage(Math.min(1, session.tokenCount / capacity));
+        }
+      }
       // 从历史事件恢复任务步骤（TaskProgressBar 数据源）：
       // 会话持久化时 task_steps 事件已入库，取最后一个恢复步骤清单与完成数
       restoreTaskStepsFromEvents(events);
@@ -2934,6 +2994,23 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     });
   }, []);
 
+  // 全部接受文件变更：更新所有文件编辑工具调用的状态为 accepted
+  const handleAcceptAllToolCalls = useCallback(() => {
+    setToolCallDecisions((prev) => {
+      const next = new Map(prev);
+      // 遍历所有显示项，找到文件编辑工具调用并标记为 accepted
+      activeSession.displayItems.forEach((item) => {
+        if (item.type === "tool_call" && FILE_EDITING_TOOLS.has(item.tool_name)) {
+          const callId = item.call_id;
+          if (callId) {
+            next.set(callId, "accepted");
+          }
+        }
+      });
+      return next;
+    });
+  }, [activeSession.displayItems]);
+
   // 拒绝文件修改：回滚到上一个检查点（即该工具调用之前的状态），并记录状态
   // isRejectingRef 防止双击"Reject"触发两次 rewind_last_checkpoint：
   // 第一次回滚后检查点已变更，第二次会撤销更早的编辑，误伤已接受的修改。
@@ -3415,6 +3492,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         ? answeredAskUserIds.has(typedItem.call_id)
                         : false
                     }
+                    onAcceptAllChanges={handleAcceptAllToolCalls}
+                    reasoningPreviewLen={effectiveReasoningPreviewLen}
                   />
                 </div>
               );

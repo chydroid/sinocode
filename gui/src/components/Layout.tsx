@@ -730,6 +730,7 @@ export default function Layout() {
             onSessionLoaded={handleSessionLoaded}
             agent={agent}
             onModelChange={handleModelChange}
+            reasoningPreviewLen={config?.reasoning_preview_len}
           />
         </div>
         {/* 覆盖层：其他右侧面板（Git / 会话历史 / 插件 / 记忆 / 任务树 / 子智能体） */}

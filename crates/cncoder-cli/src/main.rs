@@ -3868,6 +3868,7 @@ async fn handle_save_session(session: &ReplSession) {
                 agent_loop_state: None,
                 model: None,
                 interrupt_reason: None,
+                context_snapshot: None,
             };
             match serde_json::to_string_pretty(&data) {
                 Ok(json) => {
@@ -3939,6 +3940,7 @@ async fn handle_export_session(session: &ReplSession, args: &str) {
         agent_loop_state: None,
         model: Some(session.current_model.clone()),
         interrupt_reason: None,
+        context_snapshot: None,
     };
 
     if use_json {
@@ -6032,6 +6034,7 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
                     agent_loop_state: None,
                     model: None,
                     interrupt_reason: None,
+                    context_snapshot: None,
                 };
                 match store.save_data(&session_data).await {
                     Ok(_) => println!("[会话已自动保存，ID: {}]", session_id),

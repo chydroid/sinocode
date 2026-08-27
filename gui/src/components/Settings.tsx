@@ -73,7 +73,8 @@ type SettingKey =
   | "permission_mode"
   | "show_international_models"
   | "simple_model"
-  | "complex_model";
+  | "complex_model"
+  | "reasoning_preview_len";
 
 type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "hooks";
 
@@ -2882,6 +2883,35 @@ export default function Settings({ onClose }: SettingsProps) {
                   </option>
                 ))}
               </select>
+            </SettingField>
+
+            <SettingField
+              label={t("settings.appearance.reasoning_preview_len")}
+              description={t("settings.appearance.reasoning_preview_len_desc")}
+              saving={savingKey === "reasoning_preview_len"}
+              saved={savedKey === "reasoning_preview_len"}
+            >
+              <div className="flex items-center gap-2">
+                <input
+                  type="range"
+                  min={0}
+                  max={1000}
+                  step={10}
+                  value={config.reasoning_preview_len ?? 150}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    updateConfig("reasoning_preview_len", String(val));
+                  }}
+                  className="flex-1 h-2 bg-surface-active rounded-lg appearance-none cursor-pointer accent-accent"
+                />
+                <span className="text-sm text-text-secondary w-16 text-right">
+                  {config.reasoning_preview_len ?? 150}
+                </span>
+              </div>
+              <div className="flex justify-between text-xs text-text-tertiary mt-1">
+                <span>{t("settings.appearance.reasoning_preview_len_zero")}</span>
+                <span>1000</span>
+              </div>
             </SettingField>
 
             <SettingField

@@ -73,6 +73,106 @@ use tracing::{debug, error, info, trace, warn};
 use crate::token_counter::TokenCounter;
 
 // =============================================================================
+// JSON 修复辅助函数
+// =============================================================================
+
+/// 尝试修复截断的 JSON 字符串
+///
+/// 当流式响应中断或模型输出被截断时，JSON 参数可能不完整。
+/// 此函数通过分析括号/引号配对来尝试补全缺失的闭合符。
+///
+/// # 示例
+/// ```
+/// // 截断的 JSON: {"path": "/foo", "line": 1
+/// // 修复后: {"path": "/foo", "line": 1}
+/// ```
+fn try_fix_truncated_json(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 如果已经是有效的 JSON，直接返回
+    if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+        return Some(trimmed.to_string());
+    }
+
+    // 尝试逐步修复：从后向前删除字符，直到找到有效 JSON
+    // 这处理了 JSON 在任意位置被截断的情况
+    let bytes = trimmed.as_bytes();
+    for end in (1..=bytes.len()).rev() {
+        let candidate = &trimmed[..end];
+        // 尝试补全闭合括号
+        let fixed = complete_json_brackets(candidate);
+        if serde_json::from_str::<serde_json::Value>(&fixed).is_ok() {
+            return Some(fixed);
+        }
+    }
+
+    None
+}
+
+/// 根据括号配对补全 JSON 字符串
+fn complete_json_brackets(input: &str) -> String {
+    let mut result = input.to_string();
+    let chars: Vec<char> = input.chars().collect();
+
+    let mut brace_count: i32 = 0;
+    let mut bracket_count: i32 = 0;
+    let mut in_string = false;
+    let mut escape_next = false;
+    let mut string_char = ' ';
+
+    for &ch in &chars {
+        if escape_next {
+            escape_next = false;
+            continue;
+        }
+        if in_string {
+            if ch == '\\' {
+                escape_next = true;
+                continue;
+            }
+            if ch == string_char {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                in_string = true;
+                string_char = ch;
+            }
+            '{' => brace_count += 1,
+            '}' => brace_count -= 1,
+            '[' => bracket_count += 1,
+            ']' => bracket_count -= 1,
+            _ => {}
+        }
+    }
+
+    // 补全缺失的引号
+    if in_string {
+        result.push(string_char);
+    }
+
+    // 补全缺失的右括号/大括号
+    for _ in 0..bracket_count {
+        result.push(']');
+    }
+    for _ in 0..brace_count {
+        result.push('}');
+    }
+
+    // 移除末尾的逗号（无效 JSON）
+    if result.ends_with(',') {
+        result.truncate(result.len() - 1);
+    }
+
+    result
+}
+
+// =============================================================================
 // Agent 状态定义
 // =============================================================================
 
@@ -1394,12 +1494,16 @@ fn default_no_content_wall_clock_timeout_secs() -> u64 {
 
 /// `thinking_only_timeout_secs` 的默认值（供 serde 属性使用）
 fn default_thinking_only_timeout_secs() -> u64 {
-    180
+    60
 }
 
 /// `stream_idle_timeout_secs` 的默认值（供 serde 属性使用）
+///
+/// 关键修复：从 180 秒降低到 30 秒
+/// 原 180 秒太长，当 LLM 陷入长考时会导致等待时间过长
+/// 30 秒足够检测网络连接问题，同时给 LLM 足够的响应时间
 fn default_stream_idle_timeout_secs() -> u64 {
-    180
+    30
 }
 
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
@@ -2289,6 +2393,12 @@ pub struct AgentLoop {
     /// 追踪每次请求的消息前缀哈希，检测 provider prompt cache 是否被
     /// 意外破坏。当工具列表变化、rewind、会话切换时调用 reset()。
     cache_tracker: crate::cache_tracker::CacheTracker,
+
+    /// 上下文快照存储引用（可选，用于在 agent 运行期间保存 Ctx 数据）
+    ///
+    /// 外部通过此 Arc 引用，在 agent 运行期间定期更新 context_snapshot，
+    /// 即使 agent 被消费后仍可通过此引用获取最新的上下文状态。
+    context_snapshot_store: Option<Arc<tokio::sync::RwLock<Option<crate::context::ContextSnapshot>>>>,
 }
 
 impl Drop for AgentLoop {
@@ -2469,6 +2579,7 @@ impl AgentLoop {
             locked_tools: None,
             mcp_late_register_resolved: false,
             cache_tracker: crate::cache_tracker::CacheTracker::new(),
+            context_snapshot_store: None,
         }
     }
 
@@ -2669,6 +2780,27 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 获取上下文管理器引用
     pub fn context(&self) -> &ContextManager {
         &self.context
+    }
+
+    /// 创建上下文快照（用于持久化）
+    ///
+    /// 当软件关闭时调用，保存当前会话的上下文状态，
+    /// 包括压缩摘要、分层摘要树、压缩次数等关键信息。
+    pub fn create_context_snapshot(&self) -> crate::context::ContextSnapshot {
+        crate::context::ContextSnapshot::from_manager(&self.context)
+    }
+
+    /// 从快照恢复上下文状态
+    ///
+    /// 当软件重新打开时调用，从保存的快照中恢复上下文状态，
+    /// 确保上下文压缩信息不会丢失。
+    pub fn restore_from_context_snapshot(&mut self, snapshot: &crate::context::ContextSnapshot) {
+        snapshot.apply_to(&mut self.context);
+        info!(
+            "Agent Loop 已从快照恢复上下文状态: compaction_count={}, summary_hierarchy_len={}",
+            self.context.compaction_count(),
+            self.context.summary_hierarchy_len()
+        );
     }
 
     /// 设置模型路由器
@@ -5222,6 +5354,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.memory_checkpoint = Some(manager);
     }
 
+    /// 设置上下文快照存储引用
+    ///
+    /// 设置后，agent.run() 会在关键节点（如压缩后、返回前）更新 context_snapshot，
+    /// 外部可通过此引用获取最新的上下文状态。
+    pub fn set_context_snapshot_store(
+        &mut self,
+        store: Arc<tokio::sync::RwLock<Option<crate::context::ContextSnapshot>>>,
+    ) {
+        self.context_snapshot_store = Some(store);
+    }
+
     /// 设置模型覆盖（由前端模型选择器传入）
     ///
     /// 设置后，所有推理调用优先使用此模型名而非 provider 的 default_model。
@@ -5353,6 +5496,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             if let Err(e) = log.append(&entry) {
                 warn!("追加会话日志失败: {}", e);
             }
+        }
+    }
+
+    /// 保存当前上下文快照到外部存储
+    ///
+    /// 在 agent.run() 的关键节点（如压缩后、返回前）调用，
+    /// 将 ContextSnapshot 存储到外部 Arc<RwLock> 中，
+    /// 即使 agent 被消费后外部仍可获取最新的上下文状态。
+    async fn save_context_snapshot(&self) {
+        if let Some(ref store) = self.context_snapshot_store {
+            let snapshot = self.create_context_snapshot();
+            let mut guard = store.write().await;
+            *guard = Some(snapshot);
         }
     }
 
@@ -5858,14 +6014,22 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         let completed = statuses.iter().filter(|s| *s == "completed").count();
+        // 关键修复：如果没有任务被标记为 completed，但有任务处于 in_progress 状态，
+        // 则将 in_progress 的任务也计入已完成数的统计（从 in_progress 开始计算）
+        let has_in_progress = statuses.iter().any(|s| *s == "in_progress");
+        let effective_completed = if completed == 0 && has_in_progress {
+            statuses.iter().filter(|s| *s == "in_progress" || *s == "completed").count()
+        } else {
+            completed
+        };
         let steps_changed = steps != self.state.task_steps;
-        let current_changed = completed != self.state.task_current;
+        let current_changed = effective_completed != self.state.task_current;
         if steps_changed {
             self.state.task_steps = steps;
             self.state.task_step_statuses = statuses;
         }
         if current_changed {
-            self.state.task_current = completed;
+            self.state.task_current = effective_completed;
         }
 
         if (steps_changed || current_changed) && !self.state.task_steps.is_empty() {
@@ -6668,6 +6832,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             match self.state.state {
                 AgentState::BuildingPrompt => {
                     self.emit_state_change(AgentState::BuildingPrompt);
+                    info!(
+                        "进入 BuildingPrompt 状态，消息数={}, 迭代={}",
+                        self.messages.len(), self.state.iteration
+                    );
                     if let Err(e) = self.step_build_prompt().await {
                         let msg = format!("{}", e);
                         error!("BuildingPrompt 步骤失败: {}", msg);
@@ -6680,10 +6848,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         self.state.state = AgentState::Error;
                         continue;
                     }
+                    info!("BuildingPrompt 步骤完成，当前状态={:?}", self.state.state);
                 }
 
                 AgentState::Inferring => {
                     self.emit_state_change(AgentState::Inferring);
+                    info!(
+                        "进入 Inferring 状态，消息数={}, 迭代={}",
+                        self.messages.len(), self.state.iteration
+                    );
                     if let Err(e) = self.step_infer().await {
                         let msg = format!("{}", e);
                         error!("Inferring 步骤失败: {}", msg);
@@ -6775,9 +6948,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     // 同步重置会话级无正文超时计时器：工具调用变化说明模型
                                     // 在积极推进任务（而非陷入循环），不应被时间超时误杀。
                                     last_content_instant = std::time::Instant::now();
-                                    // 同步重置 run 级墙钟：工具调用变化说明模型正在推进任务，
-                                    // 即使暂无正文输出也不应被卡死黑洞超时误杀。
-                                    last_wall_content_instant = std::time::Instant::now();
+                                    // 注意：不要重置 last_wall_content_instant（run 级墙钟）
+                                    // 因为工具调用变化不等于产出正文，病态循环可能通过改变
+                                    // 工具调用参数绕过检测。墙钟应仅在真正产出正文 token
+                                    // 时才重置（见上方 6766 行），这样 no_content_wall_clock_timeout
+                                    // 才能正确检测"全程无正文输出"的卡死黑洞。
                                     is_pathological = false;
                                 } else {
                                     // 重复相同工具调用 → 病态循环信号，递增
@@ -6840,10 +7015,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             ));
                         }
                     }
+                    info!("Inferring 步骤完成，当前状态={:?}", self.state.state);
                 }
 
                 AgentState::Deciding => {
                     self.emit_state_change(AgentState::Deciding);
+                    info!(
+                        "进入 Deciding 状态，消息数={}, 迭代={}",
+                        self.messages.len(), self.state.iteration
+                    );
                     if let Err(e) = self.step_decide().await {
                         let msg = format!("{}", e);
                         error!("Deciding 步骤失败: {}", msg);
@@ -6855,10 +7035,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         self.state.state = AgentState::Error;
                         continue;
                     }
+                    info!("Deciding 步骤完成，当前状态={:?}", self.state.state);
                 }
 
                 AgentState::Executing => {
                     self.emit_state_change(AgentState::Executing);
+                    info!(
+                        "进入 Executing 状态，消息数={}, 迭代={}",
+                        self.messages.len(), self.state.iteration
+                    );
                     if let Err(e) = self.step_execute().await {
                         let msg = format!("{}", e);
                         error!("Executing 步骤失败: {}", msg);
@@ -6869,6 +7054,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         self.state.state = AgentState::Error;
                         continue;
                     }
+                    info!("Executing 步骤完成，当前状态={:?}", self.state.state);
                 }
 
                 AgentState::Compacting => {
@@ -6893,6 +7079,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         self.state.state = AgentState::Error;
                         continue;
                     }
+                    // 压缩完成后保存 context_snapshot
+                    self.save_context_snapshot().await;
                 }
 
                 AgentState::Responding => {
@@ -6943,6 +7131,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 current: self.state.task_steps.len(),
                             })
                             .await;
+                    } else if self.state.tool_call_count > 0 || self.state.iteration > 0 {
+                        // 兜底：如果模型没输出明确的任务步骤标记，但有工具调用或迭代，
+                        // 基于迭代次数构建进度步骤，避免前端显示 0/0
+                        let steps_count = self.state.iteration.max(1) as usize;
+                        let steps: Vec<String> = (1..=steps_count)
+                            .map(|i| format!("步骤 {}", i))
+                            .collect();
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::TaskSteps {
+                                steps: steps.clone(),
+                                current: steps.len(),
+                            })
+                            .await;
                     }
 
                     let _ = self
@@ -6959,6 +7161,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         );
                     }
                     info!("Agent Loop 正常结束，共迭代 {} 次", self.state.iteration);
+                    // 返回前保存 context_snapshot
+                    self.save_context_snapshot().await;
                     return Ok((output, std::mem::take(&mut self.messages)));
                 }
 
@@ -6993,6 +7197,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             crate::event_bus::SessionEndReason::Crashed,
                         );
                     }
+                    // 返回前保存 context_snapshot
+                    self.save_context_snapshot().await;
                     return Ok((AgentOutput::Error(err_msg), std::mem::take(&mut self.messages)));
                 }
 
@@ -7333,6 +7539,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 检查是否需要压缩，然后推进到推理状态。
     async fn step_build_prompt(&mut self) -> CoreResult<()> {
         trace!("步骤: 构建 Prompt");
+
+        // 调试日志：记录构建 Prompt 时的状态
+        {
+            let msg_count = self.messages.len();
+            let state = &self.state.state;
+            info!(
+                "step_build_prompt 开始：当前状态={:?}, 消息数={}, 迭代={}",
+                state, msg_count, self.state.iteration
+            );
+        }
 
         // UserPromptSubmit hook：用户提交消息后触发，Hook 可拒绝执行
         let mut hook_rejected = false;
@@ -7821,6 +8037,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     async fn step_infer(&mut self) -> CoreResult<()> {
         trace!("步骤: 模型推理");
 
+        // 调试日志：记录推理开始时的状态
+        {
+            let msg_count = self.messages.len();
+            let model = self.model_name().to_string();
+            info!(
+                "step_infer 开始：模型={}, 消息数={}, 迭代={}, 状态={:?}",
+                model, msg_count, self.state.iteration, self.state.state
+            );
+            // 记录消息角色分布
+            let role_counts: Vec<(String, usize)> = {
+                let mut counts = std::collections::HashMap::new();
+                for msg in &self.messages {
+                    *counts.entry(format!("{:?}", msg.role)).or_insert(0) += 1;
+                }
+                counts.into_iter().collect()
+            };
+            info!("消息角色分布: {:?}", role_counts);
+        }
+
         // 清洗历史中的空链接伪语法（兼容旧会话已污染的 history），打断模型复读反馈循环
         self.clean_history_empty_link_refs();
 
@@ -8048,6 +8283,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         ChatMessage::assistant_with_tools(&history_content, tool_calls.clone())
                     };
                     self.messages.push(assistant_msg);
+
+                    // 调试日志：记录推理响应
+                    info!(
+                        "step_infer 响应：content长度={}, tool_calls数={}, finish_reason={:?}, usage={:?}",
+                        content.len(), tool_calls.len(), finish_reason, usage
+                    );
+                    if !tool_calls.is_empty() {
+                        let tool_names: Vec<String> = tool_calls.iter()
+                            .map(|tc| format!("{}({})", tc.function.name, tc.id))
+                            .collect();
+                        info!("工具调用: {:?}", tool_names);
+                    }
 
                     // 追加助手消息日志
                     self.log_entry(LogEntry::AssistantMessage {
@@ -11301,18 +11548,40 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
                     Ok(v) => v,
                     Err(e) => {
-                        // R13-F7: 不记录原始参数（可能含敏感信息），仅记录工具名和错误
-                        tracing::warn!(
-                            "工具参数 JSON 解析失败: {} (工具: {})",
-                            e,
-                            tc.function.name
-                        );
-                        // 返回带错误信息的特殊标记，后续执行时会跳过并反馈给模型
-                        serde_json::json!({
-                            "__parse_error__": true,
-                            "__error_msg__": format!("参数 JSON 解析失败: {}", e),
-                            "__raw_args__": tc.function.arguments.clone(),
-                        })
+                        // 尝试修复截断的 JSON
+                        if let Some(fixed_json) = try_fix_truncated_json(&tc.function.arguments) {
+                            match serde_json::from_str(&fixed_json) {
+                                Ok(v) => {
+                                    tracing::info!(
+                                        "工具参数 JSON 修复成功: {} (工具: {})",
+                                        tc.function.arguments.chars().take(50).collect::<String>(),
+                                        tc.function.name
+                                    );
+                                    v
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        "工具参数 JSON 修复失败: {} (工具: {})",
+                                        e,
+                                        tc.function.name
+                                    );
+                                    serde_json::json!({
+                                        "__parse_error__": true,
+                                        "__error_msg__": format!("参数 JSON 解析失败且无法修复: {}", e),
+                                    })
+                                }
+                            }
+                        } else {
+                            tracing::warn!(
+                                "工具参数 JSON 解析失败且无法修复: {} (工具: {})",
+                                e,
+                                tc.function.name
+                            );
+                            serde_json::json!({
+                                "__parse_error__": true,
+                                "__error_msg__": format!("参数 JSON 解析失败且无法修复: {}", e),
+                            })
+                        }
                     }
                 };
                 (tc.function.name.clone(), args)
@@ -11388,20 +11657,48 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::warn!(
-                                    "工具参数 JSON 解析失败: {} (原始: {})",
-                                    e,
-                                    tc.function.arguments
-                                );
-                                // 参数解析失败，跳过执行并向模型反馈错误，让其重新调用
-                                self.messages.push(ChatMessage::tool_result(
-                                    &tc.id,
-                                    format!(
-                                        "工具参数 JSON 解析失败: {}。请检查参数格式后重新调用。",
-                                        e
-                                    ),
-                                ));
-                                continue;
+                                // 尝试修复截断的 JSON
+                                if let Some(fixed_json) = try_fix_truncated_json(&tc.function.arguments) {
+                                    match serde_json::from_str(&fixed_json) {
+                                        Ok(v) => {
+                                            tracing::info!(
+                                                "工具参数 JSON 修复成功（并发）: {} (工具: {})",
+                                                tc.function.arguments.chars().take(50).collect::<String>(),
+                                                tc.function.name
+                                            );
+                                            v
+                                        }
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                "工具参数 JSON 解析失败且无法修复: {} (工具: {})",
+                                                e,
+                                                tc.function.name
+                                            );
+                                            self.messages.push(ChatMessage::tool_result(
+                                                &tc.id,
+                                                format!(
+                                                    "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
+                                                    e
+                                                ),
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        "工具参数 JSON 解析失败且无法修复: {} (工具: {})",
+                                        e,
+                                        tc.function.name
+                                    );
+                                    self.messages.push(ChatMessage::tool_result(
+                                        &tc.id,
+                                        format!(
+                                            "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
+                                            e
+                                        ),
+                                    ));
+                                    continue;
+                                }
                             }
                         };
                         if self.check_pre_tool_use(&tc.function.name, &args).await {
@@ -11736,20 +12033,48 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
                     Ok(v) => v,
                     Err(e) => {
-                        // R13-F7: 不记录原始参数（可能含敏感信息），仅记录工具名和错误
-                        tracing::warn!(
-                            "工具参数 JSON 解析失败: {} (工具: {})",
-                            e,
-                            tc.function.name
-                        );
-                        self.messages.push(ChatMessage::tool_result(
-                            &call_id,
-                            format!(
-                                "工具参数 JSON 解析失败: {}。请检查参数格式后重新调用。",
-                                e
-                            ),
-                        ));
-                        continue;
+                        // 尝试修复截断的 JSON
+                        if let Some(fixed_json) = try_fix_truncated_json(&tc.function.arguments) {
+                            match serde_json::from_str(&fixed_json) {
+                                Ok(v) => {
+                                    tracing::info!(
+                                        "工具参数 JSON 修复成功（串行）: {} (工具: {})",
+                                        tc.function.arguments.chars().take(50).collect::<String>(),
+                                        tc.function.name
+                                    );
+                                    v
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        "工具参数 JSON 解析失败且无法修复: {} (工具: {})",
+                                        e,
+                                        tc.function.name
+                                    );
+                                    self.messages.push(ChatMessage::tool_result(
+                                        &call_id,
+                                        format!(
+                                            "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
+                                            e
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            tracing::warn!(
+                                "工具参数 JSON 解析失败且无法修复: {} (工具: {})",
+                                e,
+                                tc.function.name
+                            );
+                            self.messages.push(ChatMessage::tool_result(
+                                &call_id,
+                                format!(
+                                    "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
+                                    e
+                                ),
+                            ));
+                            continue;
+                        }
                     }
                 };
 
@@ -12238,6 +12563,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     removed
                 );
             }
+        }
+
+        // 调试日志：工具执行完成，记录消息历史状态
+        {
+            let msg_count = self.messages.len();
+            let last_msgs: Vec<String> = self.messages.iter().rev().take(3).map(|m| {
+                let role = &m.role;
+                let content_preview = m.content.as_text().chars().take(100).collect::<String>();
+                format!("[{:?}] {}...", role, content_preview)
+            }).collect();
+            info!(
+                "工具执行完成：消息总数={}, 最后3条消息: {:?}, 迭代={}",
+                msg_count, last_msgs, self.state.iteration
+            );
         }
 
         self.handle_event(AgentEvent::ToolExecutionComplete).await?;
@@ -12868,6 +13207,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let messages_before = self.messages.len();
         let mut saved_to_memory: Vec<String> = Vec::new();
 
+        // R1.3j: 在压缩开始前发送心跳事件，防止前端超时
+        // 压缩过程（特别是 LLM 摘要压缩）可能需要较长时间，
+        // 需要在压缩开始时重置前端的超时计时器
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::Warning(
+                "正在执行上下文压缩，可能需要一些时间，请稍候...".to_string(),
+            ))
+            .await;
+
         // 先尝试 LLM 摘要压缩（语义保留更好）
         // compact_with_llm 返回 Ok(true)=真正走 LLM 语义摘要；Ok(false)=内部已降级到规则关键词压缩。
         // 两者都已在内部重建了压缩后的 builder 状态，故统一同步 compacted_messages，
@@ -13212,7 +13561,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             None
         };
         let mut idle_missed_count: u32 = 0;
-        const MAX_IDLE_RETRIES: u32 = 2; // idle 超时最多重试 2 次后放弃
+        // idle 超时最多重试 1 次后放弃（共 2 次超时后终止）
+        // 关键修复：原重试 2 次（共 3 次超时）太长，会导致 LLM 长考时等待时间过长
+        const MAX_IDLE_RETRIES: u32 = 1;
 
         // 借鉴 jcode `stream_keepalive_ticker`：应用层心跳事件
         //
@@ -13259,7 +13610,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         );
 
                         // 发送 keepalive 提示事件，让前端知道连接可能不稳定
-                        // R5-BUG-008: Warning 通道满时降级为 warn! 日志
                         let idle_warn = format!(
                             "流式响应空闲超时（{}秒无数据），正在重试...", idle_timeout_secs
                         );
@@ -13267,16 +13617,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             warn!("流式空闲超时（事件通道满，降级为日志）: {}", idle_warn);
                         }
 
+                        // 关键修复：idle 超时后直接 break，不再 continue 重试
+                        // 原逻辑 continue 会导致反复触发 idle timeout，累计等待时间过长
                         if idle_missed_count > MAX_IDLE_RETRIES {
-                            // 超过最大重试次数，放弃等待
                             warn!("流式响应 idle 超时达到最大重试次数 {}，终止流式收集", MAX_IDLE_RETRIES);
-                            // 与流错误中断同样处理：标记不完整，交由下游续写/过滤
                             if finish_reason.is_none() {
-                                finish_reason = Some("stream_interrupted".to_string());
+                                finish_reason = Some("stream_idle_timeout".to_string());
                             }
                             break;
                         }
-                        continue; // 重试，等待下一个 chunk
+                        // 第一次超时后继续等待，但如果再次超时就终止
+                        continue;
                     }
                     chunk = stream.next() => match chunk {
                         Some(c) => c,
@@ -14863,6 +15214,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
             // ── BUILDING_PROMPT 状态转换 ──
             (AgentState::BuildingPrompt, AgentEvent::PromptBuilt) => AgentState::Inferring,
+            (AgentState::BuildingPrompt, AgentEvent::CompactionNeeded) => AgentState::Compacting,
             (AgentState::BuildingPrompt, AgentEvent::ErrorOccurred(msg)) => {
                 self.state.error_message = Some(msg.clone());
                 AgentState::Error
@@ -14975,6 +15327,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 执行状态转换
         self.transition_to(new_state, None);
+        info!(
+            "状态转换完成: {:?} → {:?}, 迭代={}",
+            self.state.previous_state, new_state, self.state.iteration
+        );
         Ok(new_state)
     }
 
