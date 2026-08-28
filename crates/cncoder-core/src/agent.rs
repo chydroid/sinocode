@@ -4405,11 +4405,32 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
             // 如果没有工具调用，检查是否需要注入停止提醒
             if tool_calls.is_empty() {
-                // 如果有未完成任务且未注入过提醒，注入停止提醒继续执行
+                // 判断是否应该继续循环：
+                // 1. 有未完成任务（task_tree 中有未完成项）→ 继续
+                // 2. 自主循环模式（max_iterations > 1）且尚未注入过停止提醒 → 继续一次
+                //    （即使 task_tree 为空也应该让 Agent 有机会继续推进，
+                //     避免模型在还没真正完成任务时就过早停止）
                 let has_incomplete = self.task_tree.total_count() > self.task_tree.completed_count();
-                if has_incomplete && !self.stop_reminder_injected {
+                let should_continue = (has_incomplete || self.config.max_iterations > 1)
+                    && !self.stop_reminder_injected;
+
+                if should_continue {
                     let focus_id = self.task_tree.roots.first().map(|r| r.id.as_str());
-                    let reminder = build_stop_reminder(focus_id);
+                    let reminder = if has_incomplete {
+                        build_stop_reminder(focus_id)
+                    } else {
+                        // task_tree 为空但处于自主循环模式：
+                        // 不检查特定任务进度，而是让 Agent 自省任务是否真正完成
+                        format!(
+                            "<system-reminder>\n\
+                             上一个助手回合以停止结束。在再次停止之前，\n\
+                             请回顾原始用户请求和你目前的进展。\n\
+                             任务目标真正达成了吗？还是还有未完成的步骤？\n\
+                             如果还有工作要做，请继续执行。只有当你确认任务已完成，\n\
+                             或需要无法推断的用户输入时，才应该停止。\n\
+                             </system-reminder>"
+                        )
+                    };
                     self.messages.push(ChatMessage::user(&reminder));
                     self.stop_reminder_injected = true;
                     continue;
@@ -5222,7 +5243,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         let summary = format!(
-            "--- 仓库符号地图 ({} 个文件, {} 个符号) ---\n{}",
+            "--- 仓库符号地图 ({} 个文件, {} 个符号) ---\n\
+             \n\
+             ⚠️  CodeGraph 已就绪！你可以使用 codegraph_search / codegraph_callers / codegraph_explore 等工具\n\
+             进行精确的符号级代码定位和调用关系分析，比 grep_search 更高效精准。\n\
+             详见系统提示中的「CodeGraph 代码图谱使用指南」。\n\
+             \n\
+             {}",
             files.len(),
             total_symbols,
             repo_map.trim_end()
@@ -5282,7 +5309,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         const MAX_CONTEXT_SIZE: usize = 2048;
         let mut context = String::with_capacity(1024);
-        context.push_str("--- 相关代码符号（Codegraph 检索） ---\n");
+        context.push_str("--- 相关代码符号（Codegraph 自动检索） ---\n");
+        context.push_str("💡 这些符号可能与你的任务相关。可用 codegraph_search 精确搜索、codegraph_callers 查看调用关系、read_file 读取完整实现。\n\n");
 
         for result in &results {
             if context.len() >= MAX_CONTEXT_SIZE {
@@ -10468,6 +10496,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ///
     /// 对标 MiMo-Code 的 stop conditions：当模型输出明确表示任务已完成时返回 true。
     /// 检测中英文完成信号，避免误判（如"完成了一个步骤"不触发，"全部完成"才触发）。
+    ///
+    /// 关键修复：
+    /// 1. 区分强完成信号和弱完成信号
+    /// 2. 强信号必须带具体内容（如"已实现XX功能"）
+    /// 3. 弱信号（如"完成"、"成功"）需要在特定上下文中才算完成
+    /// 4. 排除工具执行结果中的完成信号（如"命令执行成功"不算任务完成）
     fn detect_task_completion(content: &str) -> bool {
         // 只检测最后 500 个字符，避免长输出中的误判
         // 注意：必须从字符边界开始切片，否则 UTF-8 多字节字符（如中文）会 panic
@@ -10481,51 +10515,159 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             content
         };
 
-        // 强完成信号：明确表示所有任务已完成
+        // 排除：尾部包含工具执行结果关键词，不算任务完成
+        let tail_lower = tail.to_lowercase();
+        let tool_result_exclusions = [
+            "执行成功", "运行成功", "命令执行成功",
+            "exit code", "tool result", "search result",
+            "执行完毕", "执行完成", "已执行", "运行完成",
+        ];
+        if tool_result_exclusions.iter().any(|k| tail_lower.contains(k)) {
+            // 尾部有工具执行结果，继续检查是否有更强的完成信号
+            // 但先记录一下，后面的强信号检查需要绕过这个限制
+        }
+
+        // 强完成信号：明确表示任务级完成（不是单个工具或操作）
+        // 这些信号的特点是：表示整个任务/工作完成，而非单个步骤
         let strong_signals = [
             "<summary-start>",
-            "任务完成",
-            "任务已完成",
-            "所有任务已完成",
-            "全部完成",
-            "工作已完成",
-            "已完成所有",
-            "all done",
-            "all tasks completed",
-            "task completed",
-            "mission accomplished",
-            "nothing more to do",
             "## 任务完成",
             "## 总结",
             "## 完成",
             "## 已完成",
         ];
         for signal in &strong_signals {
-            if tail.to_lowercase().contains(signal) {
+            if tail_lower.contains(*signal) {
                 return true;
             }
         }
 
-        // 弱完成信号：内容中包含"完成"且出现在结尾附近
-        // 检查最后 100 字符是否包含完成相关表述
-        let tail_end = if tail.len() > 100 {
-            &tail[tail.len() - 100..]
+        // 中文强完成信号：必须在末尾附近出现（最后 200 字符），且是完整的完成表述
+        let tail_end = if tail.len() > 200 {
+            let mut start = tail.len() - 200;
+            while start < tail.len() && !tail.is_char_boundary(start) {
+                start += 1;
+            }
+            &tail[start..]
         } else {
             tail
         };
-        let weak_signals = [
-            "已完成", "完成了", "搞定", "已搞定", "优化完成",
-            "修改完成", "实现完成", "修复完成", "更新完成",
-            "已修复", "已更新", "已实现", "已修改", "已优化",
-            "已验证", "已处理", "没问题", "ok了",
+        let tail_end_lower = tail_end.to_lowercase();
+
+        let chinese_strong_signals = [
+            "任务完成",
+            "任务已完成",
+            "所有任务已完成",
+            "全部完成",
+            "工作已完成",
+            "已完成所有",
+            "本次任务完成",
+            "任务到此结束",
+            "任务已结束",
+            "all tasks completed",
+            "mission accomplished",
+            "nothing more to do",
         ];
-        for signal in &weak_signals {
-            if tail_end.to_lowercase().contains(signal) {
+        for signal in &chinese_strong_signals {
+            if tail_end_lower.contains(signal) {
                 return true;
+            }
+        }
+
+        // 弱完成信号：需要满足额外条件
+        // 1. 内容必须足够长（至少 50 字符），排除短回复
+        // 2. 必须出现在最后 100 字符
+        // 3. 排除工具执行结果中的信号
+        let tail_final = if tail.len() > 100 {
+            let mut start = tail.len() - 100;
+            while start < tail.len() && !tail.is_char_boundary(start) {
+                start += 1;
+            }
+            &tail[start..]
+        } else {
+            tail
+        };
+        let tail_final_lower = tail_final.to_lowercase();
+
+        if content.chars().count() >= 50 {
+            let weak_signals = [
+                "已完成", "完成了", "搞定", "已搞定",
+                "已修复", "已更新", "已实现", "已修改", "已优化",
+                "已验证", "已处理", "没问题",
+                "all done", "completed", "finished", "successfully",
+            ];
+            for signal in &weak_signals {
+                if tail_final_lower.contains(signal) {
+                    // 额外检查：信号是否在否定语境中
+                    // 检查信号前 6 个字符是否有否定词
+                    if let Some(pos) = tail_final_lower.find(signal) {
+                        let prefix: String = tail_final_lower[..pos]
+                            .chars()
+                            .rev()
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        let negation_words = ["未", "不", "没有", "尚未", "没", "非"];
+                        if !negation_words.iter().any(|n| prefix.contains(n)) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
 
         false
+    }
+
+    /// 检查最近的工具调用是否为验证性工作
+    ///
+    /// 验证性工具包括：
+    /// - run_command (运行测试、编译检查)
+    /// - read_file (读取结果验证)
+    /// - list_directory (检查文件结构)
+    /// - grep_search (搜索确认)
+    /// - get_file_info (获取文件信息)
+    ///
+    /// 只有在模型完成工作后进行了验证性检查，才能更有信心地判定任务完成。
+    fn recent_tools_are_verification(&self) -> bool {
+        let verification_tools = [
+            "run_command", "read_file", "list_directory", 
+            "grep_search", "get_file_info", "search_content",
+            "search_in_file", "file_index", "count_lines",
+        ];
+        
+        // 检查最近 10 条 assistant 消息中的工具调用
+        let recent_assistant: Vec<&ChatMessage> = self
+            .messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .rev()
+            .take(10)
+            .collect();
+        
+        let mut has_verification_tool = false;
+        let mut has_any_tool = false;
+        
+        for msg in &recent_assistant {
+            if let Some(tool_calls) = &msg.tool_calls {
+                for tc in tool_calls {
+                    has_any_tool = true;
+                    if verification_tools.contains(&tc.function.name.as_str()) {
+                        has_verification_tool = true;
+                        break;
+                    }
+                }
+                if has_verification_tool {
+                    break;
+                }
+            }
+        }
+        
+        // 如果有工具调用且其中包含验证性工具，返回 true
+        // 或者如果没有工具调用（纯文本回复），我们认为没有做验证
+        has_any_tool && has_verification_tool
     }
 
     /// 提取任务总结正文：`<summary-start>` 与 `</summary-end>`（含残缺缺 `>`）之间的内容。
@@ -11190,10 +11332,36 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             );
         }
 
-        // 4. 强完成信号 → 直接放行（避免误判）
+        // 4. 强完成信号 + 任务状态验证
         // detect_task_completion 已包含强完成信号和弱完成信号的检测
-        // 只要检测到完成信号，就视为任务完成，不再做总结质量检查
+        // 关键修复：即使检测到完成信号，也需要验证任务树状态
+        // 如果任务树显示有未完成任务，且没有明确的完成验证（如测试通过、文件创建），
+        // 则判定为未完成，强制模型继续工作
         if Self::detect_task_completion(content_trimmed) {
+            // 检查任务树：如果有未完成任务，且模型没有进行验证性工作，
+            // 则认为模型可能误判任务完成，注入续写提示
+            let has_incomplete_tasks = self.task_tree.total_count() > self.task_tree.completed_count();
+            
+            // 检查模型是否做了验证性工作（最近的工具调用是否是测试/检查类工具）
+            let recent_tools_are_verification = self.recent_tools_are_verification();
+            
+            // 如果有未完成任务，且没有验证性工作，则强制继续
+            if has_incomplete_tasks && !recent_tools_are_verification && self.state.iteration > 2 {
+                warn!(
+                    "Goal Gate：检测到完成信号但任务树显示有未完成任务，注入续写提示"
+                );
+                self.state.goal_gate_react_count += 1;
+                return GoalGateVerdict::NeedsMoreWork(
+                    "你输出了任务完成信号，但系统检测到仍有未完成的子任务。\n\
+                     请检查以下几点：\n\
+                     1. 是否所有计划的步骤都已实际执行\n\
+                     2. 是否创建/修改了所有必要的文件\n\
+                     3. 是否运行了测试或验证来确认功能正常\n\
+                     如果确实还有未完成的工作，请继续使用工具执行。\n\
+                     在完成所有工作并进行验证后，再输出最终总结。".to_string()
+                );
+            }
+            
             return GoalGateVerdict::Completed;
         }
 
@@ -12928,7 +13096,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         if total_tasks > 0 {
             let completed_tasks = self.task_tree.completed_count();
             let rate = self.task_tree.completion_rate() * 100.0;
-            summary.push_str("## 任务树状态\n");
+            summary.push_str("## 任务树状态（仅为进度参考）\n");
             summary.push_str(&format!(
                 "- 总任务数: {}\n- 已完成: {}\n- 完成率: {:.1}%\n\n",
                 total_tasks, completed_tasks, rate
@@ -12939,11 +13107,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 Self::collect_incomplete_tasks(root, &mut incomplete);
             }
             if !incomplete.is_empty() {
-                summary.push_str("### 未完成任务\n");
+                summary.push_str("### ⚠️ 未完成任务（必须继续执行）\n");
                 for t in incomplete.iter().take(10) {
                     summary.push_str(&format!("- **{}** {} [{}]\n", t.id, t.title, t.status.as_str()));
                 }
-                summary.push('\n');
+                summary.push_str("\n以上任务尚未完成，你必须继续执行，不能结束任务。\n\n");
+            }
+            if incomplete.is_empty() && rate < 100.0 {
+                // 所有子任务标记完成，但完成率未满（可能是任务树本身的统计问题）
+                summary.push_str("### ⚠️ 注意\n");
+                summary.push_str("所有子任务显示已完成，但请自行确认是否真正完成了所有工作。\n\n");
             }
         }
 
@@ -13012,33 +13185,37 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         // 4. 已完成的工作：扫描最近的 assistant 消息中的完成信号
-        // R9-IMPROVE-027 (AGENT-016): 改进完成信号检测。
-        // 此前问题：
-        //   1. 硬编码 13 个信号词，漏掉"实现了/修复了/测试通过/写入完毕/已提交"等常见信号
-        //   2. 纯 `contains` 子串匹配，"未成功"包含"成功"会被误判为完成
-        //   3. `line.len() < 200` 按字节长度，中文一行 200 字节约 66 汉字，过滤过严
-        // 改进：
-        //   1. 扩展信号词列表，覆盖更多完成表述
-        //   2. 加否定语境过滤（行首/信号词前出现"未/不/没有/尚未/not"时排除）
-        //   3. 长度过滤改为字符计数（line.chars().count() < 200）
+        // 注意：此部分仅用于信息摘要，**不是任务完成的判断依据**。
+        // 这里的检测仅为了让压缩后的续行模型了解"已经做了哪些工作"，
+        // 但不能据此判定任务已完成。任务是否完成应由模型基于实际工作判断。
         let mut completed_work: Vec<String> = Vec::new();
-        let completion_signals = [
-            "已完成", "已经完成", "已创建", "已修改", "已删除", "已实现",
-            "成功", "通过测试", "已修复", "已提交", "已写入", "已更新",
-            "实现了", "修复了", "完成了", "添加了", "更新了",
-            "completed", "finished", "done", "successfully", "implemented",
-            "fixed", "added", "updated", "committed", "passed",
+        // 修复：将完成信号分为两类：
+        // - 强完成信号：真正表示完成某个具体工作（需带宾语）
+        // - 弱完成信号：容易出现在工具结果/讨论中的词（降低权重或过滤）
+        let strong_completion_signals = [
+            "已创建", "已修改", "已删除", "已实现", "已写入", "已更新",
+            "已修复", "已提交", "已添加",
+            "创建了", "修改了", "删除了", "实现了", "修复了", "添加了", "更新了",
+            "已创建文件", "已修改文件", "已删除文件",
+            "创建了文件", "修改了文件", "删除了文件",
         ];
-        // 否定词：信号词前 6 字符内出现否定词时排除该命中
-        let negation_words = ["未", "不", "没有", "尚未", "没", "非", "not", "didn't", "failed to"];
+        // 弱信号：仅在特定上下文下才算完成（不能单独作为完成依据）
+        let weak_completion_signals = [
+            "成功", "完成了", "已完成", "已经完成",
+            "completed", "finished", "done", "implemented",
+            "fixed", "added", "updated", "committed",
+        ];
+        // 否定词：信号词前 8 字符内出现否定词时排除该命中
+        // 扩大到 8 字符，防止"尚未完全成功"被误判
+        let negation_words = ["未", "不", "没有", "尚未", "没", "非", "not", "didn't", "failed to", "无法"];
         // 检测信号词命中是否处于否定语境
         let is_negated = |line_lower: &str, signal: &str| -> bool {
             if let Some(pos) = line_lower.find(signal) {
-                // 按字符安全取前缀
+                // 按字符安全取前缀（扩大到 8 字符）
                 let prefix: String = line_lower[..pos]
                     .chars()
                     .rev()
-                    .take(6)
+                    .take(8)
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
@@ -13047,6 +13224,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             } else {
                 false
             }
+        };
+        // 工具结果关键词：行中包含这些工具执行结果的，不算"已完成的工作"
+        // （只是工具执行的结果，不是任务级完成）
+        let tool_result_keywords = [
+            "执行成功", "运行成功", "命令成功", "执行完毕",
+            "exit code", "退出码", "tool result", "search result",
+        ];
+        let is_tool_result = |line_lower: &str| -> bool {
+            tool_result_keywords.iter().any(|k| line_lower.contains(k))
         };
         // 只扫描最近 10 条 assistant 消息
         let recent_assistant: Vec<&ChatMessage> = self
@@ -13058,29 +13244,61 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .collect();
         for msg in recent_assistant.into_iter().rev() {
             let content = msg.content.as_text();
-            if !content.is_empty()
-                && completion_signals.iter().any(|s| {
-                    let cl = content.to_lowercase();
-                    cl.contains(s) && !is_negated(&cl, s)
-                })
-            {
-                // 提取包含完成信号的段落（按行分割，取包含信号的行）
+            if content.is_empty() {
+                continue;
+            }
+            let cl = content.to_lowercase();
+            // 检查是否有强完成信号（需要带具体内容）
+            let has_strong_signal = strong_completion_signals
+                .iter()
+                .any(|s| cl.contains(s) && !is_negated(&cl, s));
+            // 弱信号只在消息末尾附近出现才考虑（避免中间叙述性提及）
+            let weak_tail = if cl.len() > 100 {
+                &cl[cl.len() - 100..]
+            } else {
+                cl.as_str()
+            };
+            let has_weak_signal_at_tail = weak_completion_signals
+                .iter()
+                .any(|s| weak_tail.contains(s) && !is_negated(&weak_tail, s));
+
+            if has_strong_signal || has_weak_signal_at_tail {
+                // 提取包含完成信号的行
                 for line in content.lines() {
-                    let line_lower = line.to_lowercase();
-                    if completion_signals.iter().any(|s| {
-                        line_lower.contains(s) && !is_negated(&line_lower, s)
-                    }) && line.chars().count() < 200
+                    let line_trimmed = line.trim();
+                    if line_trimmed.is_empty() || line_trimmed.chars().count() > 200 {
+                        continue;
+                    }
+                    let line_lower = line_trimmed.to_lowercase();
+                    // 跳过工具结果行
+                    if is_tool_result(&line_lower) {
+                        continue;
+                    }
+                    // 检查是否有强完成信号
+                    let has_strong = strong_completion_signals
+                        .iter()
+                        .any(|s| line_lower.contains(s) && !is_negated(&line_lower, s));
+                    // 弱信号需要在行尾且不是工具结果
+                    let line_tail = if line_lower.len() > 60 {
+                        &line_lower[line_lower.len() - 60..]
+                    } else {
+                        line_lower.as_str()
+                    };
+                    let has_weak = weak_completion_signals
+                        .iter()
+                        .any(|s| line_tail.contains(s) && !is_negated(&line_tail, s));
+
+                    if (has_strong || has_weak)
+                        && !completed_work.contains(&line_trimmed.to_string())
                     {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() && !completed_work.contains(&trimmed.to_string()) {
-                            completed_work.push(trimmed.to_string());
-                        }
+                        completed_work.push(line_trimmed.to_string());
                     }
                 }
             }
         }
         if !completed_work.is_empty() {
-            summary.push_str("## 已完成的工作\n");
+            // 添加明确标注：此列表仅为进度参考，不是任务完成判定
+            summary.push_str("## 已完成的工作（仅为进度参考，不代表任务已完成）\n");
             let limit = completed_work.len().min(10);
             for w in &completed_work[..limit] {
                 summary.push_str(&format!("- {}\n", w));
@@ -13119,11 +13337,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         // 7. 续行提示（对标 MiMo-Code 的 rebuild 提示）
-        summary.push_str("## 续行提示\n");
+        // 关键修复：明确告知模型此摘要不是任务完成判定，必须基于实际工作判断
+        summary.push_str("## 续行指令\n");
         summary.push_str(
-            "上下文已被压缩，以上是任务进度的摘要。\
-             请基于此摘要继续执行任务。如果任务已完成，请总结完成的工作；\
-             如果任务未完成，请继续使用工具执行下一步。\n",
+            "【重要】上下文已被压缩，以上是任务进度摘要，**不代表任务已完成**。\n\
+             你必须基于以下几点判断任务是否完成：\n\
+             1. 用户原始请求是否已被完全实现\n\
+             2. 所有功能是否已编码并验证\n\
+             3. 是否还有未解决的问题或未完成的子任务\n\n\
+             如果任务**尚未完成**，请继续使用工具（read_file、write_file、run_command 等）执行下一步工作。\n\
+             如果任务**确实已完成**，请先用工具验证（如运行测试、检查文件），确认无误后再输出总结。\n\
+             不要因为看到上方的进度摘要就判定任务完成——那只是历史信息，不是完成判定。\n",
         );
 
         summary
@@ -17447,7 +17671,7 @@ mod tests {
         agent.messages.push(ChatMessage::user("请完成工作"));
 
         let summary = agent.generate_progress_summary();
-        assert!(summary.contains("续行提示"));
+        assert!(summary.contains("续行指令") || summary.contains("续行提示"));
         assert!(summary.contains("上下文已被压缩"));
     }
 

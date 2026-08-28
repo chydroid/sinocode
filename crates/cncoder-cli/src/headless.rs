@@ -296,8 +296,35 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
             &config.output_format,
         );
 
-        // 如果没有工具调用，输出最终结果
+        // 如果没有工具调用，检查是否需要继续执行
+        // 关键修复：简单的完成检测，防止模型过早结束任务
         if tool_calls.is_empty() {
+            // 检查内容是否为空
+            if content.trim().is_empty() {
+                // 空响应，注入续写提示
+                messages.push(ChatMessage::user(
+                    "你没有输出任何内容。请继续执行任务，使用工具完成工作。如果任务已完成，请输出总结。"
+                ));
+                continue;
+            }
+            
+            // 检查内容是否包含"继续工作"的信号（如太短、只是计划描述等）
+            let content_lower = content.to_lowercase();
+            let is_too_short = content.chars().count() < 20;
+            
+            // 检查是否为意图描述而非最终回复
+            let intent_signals = ["让我", "我需要", "我将", "我来", "我先", "let me", "i need to", "i will"];
+            let has_intent = intent_signals.iter().any(|s| content_lower.starts_with(s));
+            
+            // 如果内容太短或以意图短语开头，注入续写提示
+            if is_too_short || (has_intent && iterations > 1) {
+                messages.push(ChatMessage::user(
+                    "你的回复太短或只是在描述计划。请使用工具继续执行任务，完成后再输出总结。"
+                ));
+                continue;
+            }
+            
+            // 正常完成
             final_output = content;
             break;
         }

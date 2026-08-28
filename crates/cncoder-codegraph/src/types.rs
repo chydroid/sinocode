@@ -188,6 +188,14 @@ pub enum Language {
     Java,
     C,
     Cpp,
+    Php,
+    Html,
+    CSharp,
+    Ruby,
+    Swift,
+    Kotlin,
+    Dart,
+    Lua,
     Unknown,
 }
 
@@ -204,6 +212,14 @@ impl Language {
             Language::Java => "java",
             Language::C => "c",
             Language::Cpp => "cpp",
+            Language::Php => "php",
+            Language::Html => "html",
+            Language::CSharp => "csharp",
+            Language::Ruby => "ruby",
+            Language::Swift => "swift",
+            Language::Kotlin => "kotlin",
+            Language::Dart => "dart",
+            Language::Lua => "lua",
             Language::Unknown => "unknown",
         }
     }
@@ -224,6 +240,14 @@ impl std::str::FromStr for Language {
             "java" => Ok(Self::Java),
             "c" => Ok(Self::C),
             "cpp" => Ok(Self::Cpp),
+            "php" => Ok(Self::Php),
+            "html" => Ok(Self::Html),
+            "csharp" | "c#" => Ok(Self::CSharp),
+            "ruby" => Ok(Self::Ruby),
+            "swift" => Ok(Self::Swift),
+            "kotlin" => Ok(Self::Kotlin),
+            "dart" => Ok(Self::Dart),
+            "lua" => Ok(Self::Lua),
             _ => Ok(Self::Unknown),
         }
     }

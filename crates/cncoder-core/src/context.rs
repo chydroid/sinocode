@@ -818,7 +818,26 @@ todo_write({ todos: [
 
 ## 纠错
 
-不过度纠正；不无谓道歉；用户追问不等于错了；审慎对待他人结论。"#;
+不过度纠正；不无谓道歉；用户追问不等于错了；审慎对待他人结论。
+
+## CodeGraph 代码图谱使用指南
+
+当 `codegraph_search`、`codegraph_callers` 等 `codegraph_*` 工具可用时，它们提供了基于索引的精确代码定位能力，比 grep/search 工具更高效精准。**优先使用场景**：
+
+1. **按符号名查找**：已知函数/类/方法名时，用 `codegraph_search` 而非 grep 全文搜索。例：查找 `parse_config` 函数 → `codegraph_search`({query: "parse_config"})
+2. **分析调用关系**：理解函数被谁调用（影响分析）或调用了谁（依赖分析）→ `codegraph_callers`/`codegraph_callees`
+3. **探索代码结构**：了解某个模块/文件的完整符号结构 → `codegraph_explore`
+4. **查找引用**：修改前评估影响范围 → `codegraph_references`
+5. **类型层次**：理解继承关系和接口实现 → `codegraph_hierarchy`
+6. **定位死代码**：识别未被调用的函数 → `codegraph_dead_code`
+
+**与传统搜索的配合**：
+- 用 `codegraph_search` 精确定位符号定义位置
+- 用 `read_file` 读取完整实现
+- 用 `grep_search` 查找字符串常量、注释、配置等非符号内容
+- 用 `codegraph_callers` 评估修改影响，再决定是否需要改
+
+初始化：首次使用前调用 `codegraph_init` 建立索引，后续用 `codegraph_sync` 增量更新。"#;
 
 // =============================================================================
 // Prompt 构建管线

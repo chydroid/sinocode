@@ -375,6 +375,17 @@ export default function Layout() {
     [rightPanel, rightPanelCollapsed, focusMode]
   );
 
+  // 在 Editor Tab 中打开工具面板（工具浏览器/MCP服务器/任务树/Git/子智能体等）
+  // 这些面板从右侧覆盖层迁移到 Editor 中间区域的 Tab 栏中，排在文件 Tab 最前面
+  const handleOpenToolTab = useCallback(
+    (toolPath: string, toolName: string, toolComponent: string) => {
+      window.dispatchEvent(new CustomEvent("open-tool-tab", {
+        detail: { path: toolPath, name: toolName, component: toolComponent },
+      }));
+    },
+    []
+  );
+
   // 切换纯交互模式：隐藏左侧文件树和中间编辑器，右侧面板全宽显示
   const handleToggleFocusMode = useCallback(() => {
     setFocusMode((prev) => {
@@ -412,6 +423,7 @@ export default function Layout() {
           try {
             const lastSession = await invoke<SessionDetail>("get_session", {
               id: lastSessionId,
+              maxRounds: 10, // 只加载最近10轮，更早的轮次按需加载
             });
             if (isMountedRef.current) {
               initContextUsageFromSession(lastSession);
@@ -436,6 +448,7 @@ export default function Layout() {
 
         const lastSession = await invoke<SessionDetail>("get_session", {
           id: sorted[0].id,
+          maxRounds: 10, // 只加载最近10轮，更早的轮次按需加载
         });
         if (!isMountedRef.current) return;
         initContextUsageFromSession(lastSession);
@@ -770,11 +783,12 @@ export default function Layout() {
         onToggleFileTree={() => !dashboardVisible && !focusMode && setFileTreeCollapsed(!fileTreeCollapsed)}
         onToggleChatPanel={() => !dashboardVisible && !focusMode && handleToggleRightPanel("chat")}
         onToggleSessionHistory={() => !dashboardVisible && !focusMode && handleToggleRightPanel("sessionHistory")}
-        onTogglePluginManager={() => !dashboardVisible && !focusMode && handleToggleRightPanel("pluginManager")}
-        onToggleMemoryPanel={() => !dashboardVisible && !focusMode && handleToggleRightPanel("memory")}
-        onToggleTaskTree={() => !dashboardVisible && !focusMode && handleToggleRightPanel("taskTree")}
-        onToggleGitPanel={() => !dashboardVisible && !focusMode && handleToggleRightPanel("git")}
-        onToggleAgentView={() => !dashboardVisible && !focusMode && handleToggleRightPanel("agents")}
+        // 工具面板统一在 Editor Tab 中打开（排在文件 Tab 最前面）
+        onTogglePluginManager={() => !dashboardVisible && !focusMode && handleOpenToolTab("__tool__pluginManager", "插件管理", "PluginManager")}
+        onToggleMemoryPanel={() => !dashboardVisible && !focusMode && handleOpenToolTab("__tool__memoryPanel", "记忆面板", "MemoryPanel")}
+        onToggleTaskTree={() => !dashboardVisible && !focusMode && handleOpenToolTab("__tool__taskTree", "任务树", "TaskTreeView")}
+        onToggleGitPanel={() => !dashboardVisible && !focusMode && handleOpenToolTab("__tool__gitPanel", "Git", "GitPanel")}
+        onToggleAgentView={() => !dashboardVisible && !focusMode && handleOpenToolTab("__tool__agentView", "子智能体", "AgentViewPanel")}
         onToggleDiffViewer={() => !dashboardVisible && !focusMode && setDiffViewerVisible(!diffViewerVisible)}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
         onToggleFocusMode={handleToggleFocusMode}

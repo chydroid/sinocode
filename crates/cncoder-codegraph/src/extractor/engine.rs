@@ -1043,6 +1043,29 @@ fn get_parser_language(language: Language) -> Option<tree_sitter::Language> {
         Language::Java => Some(tree_sitter_java::language()),
         Language::C => Some(tree_sitter_c::language()),
         Language::Cpp => Some(tree_sitter_cpp::language()),
+        Language::Php => Some(tree_sitter_php::language_php()),
+        Language::Html => unsafe {
+            let raw = tree_sitter_html::LANGUAGE.into_raw();
+            Some(tree_sitter::Language::from_raw(
+                raw() as *const tree_sitter::ffi::TSLanguage
+            ))
+        },
+        Language::CSharp => unsafe {
+            let raw = tree_sitter_c_sharp::LANGUAGE.into_raw();
+            Some(tree_sitter::Language::from_raw(
+                raw() as *const tree_sitter::ffi::TSLanguage
+            ))
+        },
+        Language::Ruby => unsafe {
+            let raw = tree_sitter_ruby::LANGUAGE.into_raw();
+            Some(tree_sitter::Language::from_raw(
+                raw() as *const tree_sitter::ffi::TSLanguage
+            ))
+        },
+        Language::Swift => Some(tree_sitter_swift::language()),
+        Language::Kotlin => Some(tree_sitter_kotlin::language()),
+        Language::Dart => Some(tree_sitter_dart::language()),
+        Language::Lua => Some(tree_sitter_lua::language()),
         Language::Unknown => None,
     }
 }

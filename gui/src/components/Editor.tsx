@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } from "react";
 import Editor, { DiffEditor, OnMount, Monaco } from "@monaco-editor/react";
 import type { editor, IRange } from "monaco-editor";
 
@@ -18,8 +18,20 @@ import ReferencesWidget, { type ReferenceItem } from "./ReferencesWidget";
 import type { DiagnosticItem } from "./ProblemsPanel";
 import { sortTabsForDisplay } from "../utils/editorTabs";
 
+// 懒加载工具面板组件（只有打开工具 Tab 时才加载，避免 Editor 首屏加载所有面板）
+const PluginManager = lazy(() => import("./PluginManager"));
+const MemoryPanel = lazy(() => import("./MemoryPanel"));
+const TaskTreeView = lazy(() => import("./TaskTreeView"));
+const GitPanel = lazy(() => import("./GitPanel"));
+const AgentViewPanel = lazy(() => import("./AgentViewPanel"));
+const ToolBrowser = lazy(() => import("./ToolBrowser"));
+
+// 标签页类型
+type TabType = "file" | "tool";
+
 // 打开的标签页
 interface Tab {
+  // 文件 Tab 的 path（文件路径）或工具 Tab 的唯一标识
   path: string;
   name: string;
   content: string;
@@ -28,6 +40,12 @@ interface Tab {
   diffOriginalContent?: string;  // AI 修改前的原始内容（用于 diff 预览）
   isDiffMode?: boolean;          // 是否处于 diff 模式
   isPinned?: boolean;            // 是否固定（固定标签排在左侧，不参与批量关闭）
+  // 新增：Tab 类型（默认 "file"，工具 Tab 为 "tool"）
+  tabType?: TabType;
+  // 工具 Tab 的组件名（如 "PluginManager", "MemoryPanel", "TaskTree", "GitPanel", "AgentView"）
+  toolComponent?: string;
+  // 工具 Tab 的图标
+  toolIcon?: string;
 }
 
 // 标签页右键菜单项
@@ -516,6 +534,41 @@ export default function EditorPanel() {
 
     window.addEventListener("open-file", handleOpenFile);
     return () => window.removeEventListener("open-file", handleOpenFile);
+  }, []);
+
+  // 监听打开工具面板事件（从右侧面板/标题栏触发，在 Editor Tab 中打开）
+  useEffect(() => {
+    const handleOpenToolTab = (e: Event) => {
+      const { path, name, component } = (e as CustomEvent).detail as {
+        path: string;       // 唯一标识，如 "__tool__pluginManager"
+        name: string;       // Tab 显示名
+        component: string;  // 工具组件名，如 "PluginManager"
+      };
+      // 检查是否已打开该工具 Tab
+      const existing = tabsRef.current.find((t) => t.path === path);
+      if (existing) {
+        setActiveTab(path);
+        return;
+      }
+      // 创建工具 Tab（content 为空字符串，实际由组件渲染）
+      const newTab: Tab = {
+        path,
+        name,
+        content: "",
+        originalContent: "",
+        language: "",
+        tabType: "tool",
+        toolComponent: component,
+      };
+      setTabs((prev) => {
+        if (prev.find((t) => t.path === path)) return prev;
+        return [...prev, newTab];
+      });
+      setActiveTab(path);
+    };
+
+    window.addEventListener("open-tool-tab", handleOpenToolTab);
+    return () => window.removeEventListener("open-tool-tab", handleOpenToolTab);
   }, []);
 
   // 启动后是否已完成标签恢复：恢复完成前不写入持久化，避免清空上次记录
@@ -1414,7 +1467,8 @@ export default function EditorPanel() {
       >
         {sortedTabs.map((tab) => {
           const isActive = tab.path === activeTab;
-          const isModified = tab.content !== tab.originalContent;
+          const isToolTab = tab.tabType === "tool";
+          const isModified = !isToolTab && tab.content !== tab.originalContent;
           return (
             <div
               key={tab.path}
@@ -1424,8 +1478,10 @@ export default function EditorPanel() {
                   : "bg-surface-secondary text-text-tertiary hover:bg-surface-hover"
               }`}
               aria-selected={isActive}
-              title={tab.path}
+              title={isToolTab ? tab.name : tab.path}
+              // 工具 Tab 不显示右键菜单
               onContextMenu={(e) => {
+                if (isToolTab) return;
                 e.preventDefault();
                 e.stopPropagation();
                 // 钳制菜单位置，避免靠近屏幕边缘时溢出（菜单约 190px 宽、最长约 460px 高）
@@ -1435,16 +1491,16 @@ export default function EditorPanel() {
               }}
               {...accessibleClick(() => setActiveTab(tab.path), "tab")}
             >
-              {tab.isPinned && (
+              {!isToolTab && tab.isPinned && (
                 <FiLock className="w-2.5 h-2.5 text-text-tertiary flex-shrink-0" />
               )}
               <span className="truncate max-w-[120px]">{tab.name}</span>
-              {tab.isDiffMode && (
+              {!isToolTab && tab.isDiffMode && (
                 <span className="text-2xs px-1 py-0.5 bg-accent/20 text-accent rounded">
                   diff
                 </span>
               )}
-              {!tab.isDiffMode && isModified && (
+              {!isToolTab && !tab.isDiffMode && isModified && (
                 <FiCircle className="w-2.5 h-2.5 text-accent flex-shrink-0 fill-current" />
               )}
               <button
@@ -1636,7 +1692,31 @@ export default function EditorPanel() {
       <div className="flex-1 flex flex-col min-h-0">
         <div className="flex-1 min-h-0">
         {currentTab ? (
-          previewMode && isPreviewable(currentTab.language) ? (
+          // 工具 Tab：根据 toolComponent 渲染对应的面板组件
+          currentTab.tabType === "tool" ? (
+            <Suspense fallback={<div className="flex items-center justify-center h-full text-text-tertiary">加载中...</div>}>
+              <div className="h-full overflow-auto">
+                {currentTab.toolComponent === "PluginManager" && (
+                  <PluginManager onClose={() => requestCloseTabs([currentTab.path])} />
+                )}
+                {currentTab.toolComponent === "MemoryPanel" && (
+                  <MemoryPanel onClose={() => requestCloseTabs([currentTab.path])} />
+                )}
+                {currentTab.toolComponent === "TaskTreeView" && (
+                  <TaskTreeView onClose={() => requestCloseTabs([currentTab.path])} />
+                )}
+                {currentTab.toolComponent === "GitPanel" && (
+                  <GitPanel onClose={() => requestCloseTabs([currentTab.path])} />
+                )}
+                {currentTab.toolComponent === "AgentViewPanel" && (
+                  <AgentViewPanel onClose={() => requestCloseTabs([currentTab.path])} />
+                )}
+                {currentTab.toolComponent === "ToolBrowser" && (
+                  <ToolBrowser onClose={() => requestCloseTabs([currentTab.path])} />
+                )}
+              </div>
+            </Suspense>
+          ) : previewMode && isPreviewable(currentTab.language) ? (
             <FilePreview
               language={currentTab.language}
               content={currentTab.content}

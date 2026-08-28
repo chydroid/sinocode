@@ -112,6 +112,14 @@ tree-sitter-go = "0.21"
 tree-sitter-java = "0.21"
 tree-sitter-c = "0.21"
 tree-sitter-cpp = "0.21"
+tree-sitter-php = "0.23"
+tree-sitter-c-sharp = "0.23"
+tree-sitter-ruby = "0.23"
+tree-sitter-swift = "0.5"
+tree-sitter-kotlin = "0.3.8"
+tree-sitter-dart = "0.0.4"
+tree-sitter-lua = "0.1"
+tree-sitter-html = "0.23"
 
 # ── ONNX 推理运行时（本地 Embedding）──
 tract-onnx = "0.21"
@@ -182,6 +190,22 @@ opt-level = 3
 [profile.dev.package."tree-sitter-c"]
 opt-level = 3
 [profile.dev.package."tree-sitter-cpp"]
+opt-level = 3
+[profile.dev.package."tree-sitter-php"]
+opt-level = 3
+[profile.dev.package."tree-sitter-c-sharp"]
+opt-level = 3
+[profile.dev.package."tree-sitter-ruby"]
+opt-level = 3
+[profile.dev.package."tree-sitter-swift"]
+opt-level = 3
+[profile.dev.package."tree-sitter-kotlin"]
+opt-level = 3
+[profile.dev.package."tree-sitter-dart"]
+opt-level = 3
+[profile.dev.package."tree-sitter-lua"]
+opt-level = 3
+[profile.dev.package."tree-sitter-html"]
 opt-level = 3
 
 # ── 正则表达式引擎（ripgrep 核心，grep/glob 工具高频使用）──

@@ -308,7 +308,7 @@ export default function Settings({ onClose }: SettingsProps) {
 
   // 设置面板宽度可拖拽调节（最小 520px，默认 702px = 增加35%）
   // 宽度持久化：从 localStorage 恢复用户上次调节的宽度
-  const MIN_SETTINGS_WIDTH = 520;
+  const MIN_SETTINGS_WIDTH = 400;
   const SETTINGS_WIDTH_KEY = "cncoder:settingsWidth";
   const [settingsWidth, setSettingsWidth] = useState(() => {
     try {
@@ -318,7 +318,7 @@ export default function Settings({ onClose }: SettingsProps) {
         if (!isNaN(w) && w >= MIN_SETTINGS_WIDTH) return w;
       }
     } catch { /* localStorage 不可用时回退默认值 */ }
-    return 702;
+    return 496;
   });
   const settingsDragRef = useRef(false);
   const settingsStartXRef = useRef(0);
@@ -481,7 +481,95 @@ export default function Settings({ onClose }: SettingsProps) {
   const [hooksList, setHooksList] = useState<HookEntry[]>([]);
   const [hooksLoading, setHooksLoading] = useState(false);
   const [newHookEvent, setNewHookEvent] = useState("PreToolUse");
+  const [newHookType, setNewHookType] = useState<"command" | "prompt" | "agent">("command");
   const [newHookCommand, setNewHookCommand] = useState("");
+
+  // 每个 Hook 事件对应的命令示例（供用户参考和快速填充）
+  const HOOK_COMMAND_EXAMPLES: Record<string, string> = {
+    PreToolUse: `# 拦截工具调用，记录到日志并可修改参数
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[PreToolUse] 即将调用工具: $($json.tool_name)"
+Write-Host "[PreToolUse] 参数: $(($json.arguments | ConvertTo-Json -Compress))"
+# 输出 JSON 格式结果（可修改 arguments）
+$json | ConvertTo-Json -Compress`,
+    PostToolUse: `# 工具执行后处理，记录结果
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[PostToolUse] 工具 $($json.tool_name) 执行完成"
+Write-Host "[PostToolUse] 结果: $(($json.result | ConvertTo-Json -Compress))"
+# 可在这里做结果验证或格式化
+$json | ConvertTo-Json -Compress`,
+    UserPromptSubmit: `# 用户提交消息时触发，可做内容审查或增强
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[UserPromptSubmit] 用户消息: $($json.prompt)"
+# 可实现敏感词过滤、自动补充等功能
+$json | ConvertTo-Json -Compress`,
+    Stop: `# 会话停止时触发（正常结束或超时）
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[Stop] 会话结束，原因: $($json.reason)"
+# 可用于自动保存、通知等
+Write-Host "会话已结束：$($json.reason)"`,
+    SessionStart: `# 新会话启动时触发，做初始化
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[SessionStart] 新会话 ID: $($json.session_id)"
+# 可设置环境变量、创建临时文件等
+Write-Host "欢迎开始新会话！"`,
+    SessionStop: `# 会话彻底停止时触发
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[SessionStop] 会话 $($json.session_id) 已停止"
+# 可做清理工作（删除临时文件、关闭连接等）
+Write-Host "会话清理完成"`,
+    Notification: `# 系统通知时触发
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[Notification] $($json.level): $($json.message)"
+# 可转发通知到邮件/IM
+$json | ConvertTo-Json -Compress`,
+    SubagentStart: `# 子智能体启动时触发
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[SubagentStart] 子智能体: $($json.agent_name)"
+# 可监控子智能体生命周期
+Write-Host "子智能体已启动: $($json.agent_name)"`,
+    SubagentStop: `# 子智能体停止时触发
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[SubagentStop] 子智能体: $($json.agent_name)"
+Write-Host "[SubagentStop] 结果: $($json.result)"
+Write-Host "子智能体已停止: $($json.agent_name)"`,
+    TaskCompleted: `# 任务完成时触发
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[TaskCompleted] 任务: $($json.task_name)"
+Write-Host "[TaskCompleted] 状态: $($json.status)"
+# 可触发后续流程、发送完成通知
+Write-Host "任务完成: $($json.task_name) ($($json.status))"`,
+    PreCompact: `# 消息压缩前触发（防止上下文溢出）
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[PreCompact] 即将压缩 $($json.message_count) 条消息"
+# 可在压缩前做备份或重要信息提取
+Write-Host "压缩前快照已保存"`,
+    PreCheckpoint: `# 创建检查点前触发
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[PreCheckpoint] 即将创建检查点"
+# 可做额外的状态保存
+Write-Host "准备创建检查点"`,
+    PostRewind: `# 会话回滚后触发
+$json = Get-Content -Raw | ConvertFrom-Json
+Write-Host "[PostRewind] 回滚到检查点: $($json.checkpoint_id)"
+# 可在回滚后恢复某些外部状态
+Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
+  };
+
+  // 切换事件类型时自动填充对应的命令示例（仅当输入框为空或仍为上一个事件的示例时）
+  useEffect(() => {
+    const example = HOOK_COMMAND_EXAMPLES[newHookEvent];
+    if (!example) return;
+    // 如果输入框为空，或输入框内容与当前事件的示例不匹配（说明用户还没手动改过），则自动填充
+    if (!newHookCommand || newHookCommand.trim() === "" || newHookCommand === HOOK_COMMAND_EXAMPLES[prevEventRef.current] || newHookCommand.startsWith("# 命令，如：")) {
+      setNewHookCommand(example);
+    }
+    prevEventRef.current = newHookEvent;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [newHookEvent]);
+
+  // 记录上一个事件类型，用于判断是否需要自动填充示例
+  const prevEventRef = useRef(newHookEvent);
 
   // Available tools for permission settings
   const [availableTools, setAvailableTools] = useState<ToolInfo[]>([]);
@@ -1402,10 +1490,14 @@ export default function Settings({ onClose }: SettingsProps) {
     const hook: HookEntry = {
       name: `${newHookEvent}-${Date.now()}`,
       event: newHookEvent,
-      hook_type: "command",
-      command: newHookCommand.trim(),
-      prompt: null,
-      agent_config: null,
+      hook_type: newHookType,
+      command: newHookType === "command" ? newHookCommand.trim() : null,
+      prompt: newHookType === "prompt" ? newHookCommand.trim() : null,
+      agent_config: newHookType === "agent" ? {
+        max_iterations: 5,
+        system_prompt: newHookCommand.trim(),
+        read_only: false,
+      } : null,
       matcher: null,
       enabled: true,
       status_message: null,
@@ -1424,7 +1516,7 @@ export default function Settings({ onClose }: SettingsProps) {
       setHooksList(prev); // 回滚乐观更新
       toast("error", `保存 Hook 失败: ${err}`);
     }
-  }, [newHookEvent, newHookCommand, hooksList]);
+  }, [newHookEvent, newHookType, newHookCommand, hooksList]);
 
   const deleteHook = useCallback(async (index: number) => {
     const prev = hooksList;
@@ -3179,37 +3271,92 @@ export default function Settings({ onClose }: SettingsProps) {
           <div className="space-y-5">
             <SettingField
               label="Hooks 管理"
-              description="在 Agent 生命周期事件触发时执行自定义命令。命令通过 stdin 接收 JSON 上下文，stdout 返回结果。"
+              description={
+                <div className="space-y-1.5">
+                  <p>
+                    Hooks 允许你在 Agent 生命周期的特定事件触发时执行自定义逻辑。每次事件触发后，Hook 命令会通过 <code className="px-1 py-0.5 bg-surface-active rounded text-[11px] font-mono">stdin</code> 接收包含上下文信息的 JSON，执行结果通过 <code className="px-1 py-0.5 bg-surface-active rounded text-[11px] font-mono">stdout</code> 返回。
+                  </p>
+                  <p>
+                    <strong>三种 Hook 类型：</strong>
+                  </p>
+                  <ul className="list-disc list-inside space-y-0.5 pl-1 text-[12px]">
+                    <li><strong className="text-accent">command</strong> — 执行外部 shell 命令，适合日志记录、外部通知、API 调用等场景</li>
+                    <li><strong className="text-accent">prompt</strong> — 注入额外的系统提示词，适合修改 Agent 行为、添加约束等场景</li>
+                    <li><strong className="text-accent">agent</strong> — 启动子智能体处理，适合复杂自动化任务</li>
+                  </ul>
+                  <p>
+                    <strong>可用事件：</strong>PreToolUse（工具调用前）、PostToolUse（工具调用后）、UserPromptSubmit（用户提交）、SessionStart/Stop（会话启停）、Stop（会话结束）、SubagentStart/Stop（子智能体启停）、TaskCompleted（任务完成）、PreCompact（压缩前）、PreCheckpoint（检查点前）、PostRewind（回滚后）、Notification（系统通知）
+                  </p>
+                  <p className="text-text-tertiary text-[11px]">
+                    提示：切换下方的事件类型时，命令输入框会自动填充对应的 PowerShell 示例，你可以直接修改使用。
+                  </p>
+                </div>
+              }
             />
-            {/* 添加 Hook */}
-            <div className="space-y-2 p-3 bg-surface-active/50 rounded border border-border">
+            {/* 添加 Hook — 三行布局 */}
+            <div className="space-y-3 p-3 bg-surface-active/50 rounded border border-border">
               <div className="text-xs font-semibold text-text-secondary">添加新 Hook</div>
+
+              {/* 第一行：事件类型选择 */}
               <div className="flex items-center gap-2">
+                <label className="text-xs text-text-secondary w-24 flex-shrink-0">事件类型</label>
                 <select
                   value={newHookEvent}
                   onChange={(e) => setNewHookEvent(e.target.value)}
-                  className="bg-surface-active text-xs text-text border border-border rounded px-2 py-1.5 outline-none focus:border-accent"
+                  className="flex-1 bg-surface-active text-xs text-text border border-border rounded px-2 py-1.5 outline-none focus:border-accent"
                 >
                   {HOOK_EVENTS.map((ev) => (
                     <option key={ev} value={ev}>{ev}</option>
                   ))}
                 </select>
-                <input
-                  type="text"
+              </div>
+
+              {/* 第二行：Hook 类型选择 */}
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-text-secondary w-24 flex-shrink-0">Hook 类型</label>
+                <select
+                  value={newHookType}
+                  onChange={(e) => setNewHookType(e.target.value as "command" | "prompt" | "agent")}
+                  className="flex-1 bg-surface-active text-xs text-text border border-border rounded px-2 py-1.5 outline-none focus:border-accent"
+                >
+                  <option value="command">command — 执行 Shell 命令</option>
+                  <option value="prompt">prompt — 注入提示词</option>
+                  <option value="agent">agent — 启动子智能体</option>
+                </select>
+              </div>
+
+              {/* 第三行：命令/提示词输入 */}
+              <div className="flex gap-2">
+                <label className="text-xs text-text-secondary w-24 flex-shrink-0 pt-1.5">
+                  {newHookType === "command" ? "命令脚本" : newHookType === "prompt" ? "提示词" : "系统提示词"}
+                </label>
+                <textarea
                   value={newHookCommand}
                   onChange={(e) => setNewHookCommand(e.target.value)}
-                  placeholder="命令，如：echo 'hook triggered' >> /tmp/hooks.log"
-                  className="input flex-1 text-xs"
+                  rows={6}
+                  className="input flex-1 text-xs font-mono resize-none"
+                  spellCheck={false}
+                  placeholder={
+                    newHookType === "command"
+                      ? "# 在此输入要执行的命令脚本，PowerShell 5/7 语法"
+                      : newHookType === "prompt"
+                      ? "# 在此输入要注入的提示词"
+                      : "# 在此输入子智能体的系统提示词"
+                  }
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") addHook();
+                    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) addHook();
                   }}
                 />
+              </div>
+
+              {/* 添加按钮 */}
+              <div className="flex justify-end">
                 <button
                   onClick={addHook}
-                  className="flex items-center gap-1 px-3 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent-hover"
+                  className="flex items-center gap-1 px-4 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent-hover"
                 >
                   <FiPlus className="w-3 h-3" />
-                  添加
+                  添加 Hook
                 </button>
               </div>
             </div>
@@ -3225,31 +3372,39 @@ export default function Settings({ onClose }: SettingsProps) {
               </div>
             ) : (
               <div className="space-y-1.5">
-                {hooksList.map((hook, index) => (
-                  <div
-                    key={`${hook.name}-${hook.matcher}-${index}`}
-                    className="flex items-center gap-2 p-2 bg-surface-active/50 rounded border border-border"
-                  >
-                    <button
-                      onClick={() => toggleHook(index)}
-                      className={`w-2 h-2 rounded-full ${hook.enabled ? "bg-success" : "bg-text-tertiary"}`}
-                      title={hook.enabled ? "已启用" : "已禁用"}
-                    />
-                    <span className="text-xs font-mono text-warning min-w-[120px]">
-                      {hook.event}
-                    </span>
-                    <span className={`text-xs font-mono flex-1 truncate ${hook.enabled ? "text-text" : "text-text-tertiary"}`}>
-                      {hook.command || "(无命令)"}
-                    </span>
-                    <button
-                      onClick={() => deleteHook(index)}
-                      className="text-text-tertiary hover:text-error"
-                      title="删除"
+                {hooksList.map((hook, index) => {
+                  const hookContent = hook.command || hook.prompt || hook.agent_config?.system_prompt || "(无内容)";
+                  const typeColor = hook.hook_type === "command" ? "text-info" : hook.hook_type === "prompt" ? "text-warning" : "text-accent";
+                  const typeLabel = hook.hook_type === "command" ? "cmd" : hook.hook_type === "prompt" ? "prmpt" : "agent";
+                  return (
+                    <div
+                      key={`${hook.name}-${hook.matcher}-${index}`}
+                      className="flex items-center gap-2 p-2 bg-surface-active/50 rounded border border-border"
                     >
-                      <FiTrash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+                      <button
+                        onClick={() => toggleHook(index)}
+                        className={`w-2 h-2 rounded-full ${hook.enabled ? "bg-success" : "bg-text-tertiary"}`}
+                        title={hook.enabled ? "已启用" : "已禁用"}
+                      />
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface-active text-text-secondary flex-shrink-0">
+                        <span className={`font-mono ${typeColor}`}>{typeLabel}</span>
+                      </span>
+                      <span className="text-xs font-mono text-warning min-w-[130px]">
+                        {hook.event}
+                      </span>
+                      <span className={`text-xs font-mono flex-1 truncate ${hook.enabled ? "text-text" : "text-text-tertiary"}`} title={hookContent}>
+                        {hookContent}
+                      </span>
+                      <button
+                        onClick={() => deleteHook(index)}
+                        className="text-text-tertiary hover:text-error"
+                        title="删除"
+                      >
+                        <FiTrash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -3641,7 +3796,7 @@ function SettingField({
   children,
 }: {
   label: string;
-  description: string;
+  description: React.ReactNode;
   saving?: boolean;
   saved?: boolean;
   children?: React.ReactNode;

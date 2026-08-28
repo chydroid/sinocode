@@ -3077,6 +3077,8 @@ async fn match_tool_and_execute(
         "codegraph_hierarchy" => crate::codegraph_tools::execute_codegraph_hierarchy(args, context).await,
         "codegraph_dead_code" => crate::codegraph_tools::execute_codegraph_dead_code(args, context).await,
         "codegraph_circular" => crate::codegraph_tools::execute_codegraph_circular(args, context).await,
+        "codegraph_trace" => crate::codegraph_tools::execute_codegraph_trace(args, context).await,
+        "codegraph_find_path" => crate::codegraph_tools::execute_codegraph_find_path(args, context).await,
         // ── 工作流工具 ──
         "test_affected" => crate::codegraph_tools::execute_test_affected(args, context).await,
         // ── 重构工具 ──

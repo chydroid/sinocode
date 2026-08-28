@@ -3,11 +3,13 @@
 export interface SortableTab {
   path: string;
   isPinned?: boolean;
+  tabType?: "file" | "tool";
 }
 
-// 固定标签排在左侧，其余保持打开顺序（用于标签栏渲染与左右关闭操作）
+// 排序优先级：工具 Tab（tabType="tool"）排在最前面，然后是固定文件 Tab，最后是普通文件 Tab
 export function sortTabsForDisplay<T extends SortableTab>(tabs: T[]): T[] {
-  const pinned = tabs.filter((t) => t.isPinned);
-  const unpinned = tabs.filter((t) => !t.isPinned);
-  return [...pinned, ...unpinned];
+  const toolTabs = tabs.filter((t) => t.tabType === "tool");
+  const pinned = tabs.filter((t) => t.tabType !== "tool" && t.isPinned);
+  const unpinned = tabs.filter((t) => t.tabType !== "tool" && !t.isPinned);
+  return [...toolTabs, ...pinned, ...unpinned];
 }

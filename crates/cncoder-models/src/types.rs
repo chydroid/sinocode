@@ -290,7 +290,7 @@ pub struct ThinkingBlock {
 ///
 /// 表示对话中的一条消息，可以是用户消息、系统指令或模型响应。
 /// `content` 字段支持纯文本（向后兼容）和多模态内容块。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ChatMessage {
     /// 消息角色：system, user, assistant, tool
     pub role: String,
@@ -313,6 +313,56 @@ pub struct ChatMessage {
     /// DeepSeek 推理内容（reasoning_content，仅 assistant 角色）；Ecloud 聚合平台的 reasoning 经 alias 并入
     #[serde(default, alias = "reasoning")]
     pub reasoning_content: Option<String>,
+}
+
+// 自定义 Serialize：修复空 content 序列化问题
+//
+// OpenAI 协议和代理层（LiteLLM/Open WebUI）不接受 assistant 消息
+// content 为 "" 且有 tool_calls 的情况。后者会把空 content 替换为
+// "[System: Empty message content sanitised to satisfy protocol]" 占位符，
+// 污染会话历史并在后续轮次可见。
+//
+// 序列化规则：
+// - assistant + tool_calls + content为空 → content 输出 null（API 接受 null）
+// - assistant + tool_calls + content非空 → 正常输出 text
+// - 其他角色 → 正常输出 content（已在 ChatRequest::new 过滤空消息）
+impl Serialize for ChatMessage {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let has_tool_calls = self
+            .tool_calls
+            .as_ref()
+            .map_or(false, |tcs| !tcs.is_empty());
+        let should_null_content = self.role == "assistant" && has_tool_calls && self.content.is_empty();
+
+        let mut state = serializer.serialize_struct("ChatMessage", 6)?;
+        state.serialize_field("role", &self.role)?;
+
+        if should_null_content {
+            state.serialize_field("content", &serde_json::Value::Null)?;
+        } else {
+            state.serialize_field("content", &self.content)?;
+        }
+
+        if self.tool_calls.is_some() {
+            state.serialize_field("tool_calls", &self.tool_calls)?;
+        }
+        if self.tool_call_id.is_some() {
+            state.serialize_field("tool_call_id", &self.tool_call_id)?;
+        }
+        if self.name.is_some() {
+            state.serialize_field("name", &self.name)?;
+        }
+        if self.reasoning_content.is_some() {
+            state.serialize_field("reasoning_content", &self.reasoning_content)?;
+        }
+
+        state.end()
+    }
 }
 
 impl Default for ChatMessage {
@@ -480,14 +530,38 @@ pub struct ChatRequest {
 impl ChatRequest {
     /// 创建新的请求
     pub fn new(model: impl Into<String>, messages: Vec<ChatMessage>) -> Self {
-        // 清洗工具调用参数：修复会话历史中被截断的无效 JSON。
-        // 历史版本流式传输中断时可能把截断的 tool_call arguments 持久化，
-        // 后续请求携带该数据会被 API 拒绝（HTTP 400 Invalid request parameters），
-        // 且每次重试都会复现。此处对所有出站请求兜底修复（详见 repair_json_arguments）。
         let mut messages = messages;
+
+        // 1. 清洗工具调用参数：修复会话历史中被截断的无效 JSON。
         for msg in &mut messages {
             msg.sanitize_tool_call_arguments();
         }
+
+        // 2. 过滤空内容消息，防止触发代理层（LiteLLM/Open WebUI）的
+        //    "_sanitize_empty_text_content" 占位字符串注入问题：
+        //    空 content 被替换为 "[System: Empty message content sanitised
+        //    to satisfy protocol]"，污染会话历史并持久化到后续轮次。
+        //
+        //    过滤规则：
+        //    - assistant 有 tool_calls 时 content 允许为空（AI 只发起工具调用，
+        //      无文本输出是正常行为），但 convert_messages 必须输出 null 而非 ""
+        //    - tool 角色消息有 tool_call_id，content 即使为空也要保留（协议约束）
+        //    - 其他空消息（纯空的 user/system/assistant）丢弃，完全无信息价值
+        messages.retain(|m| {
+            if m.content.is_empty() {
+                match m.role.as_str() {
+                    // tool 消息：即使 content 为空，tool_call_id 仍有协议价值
+                    "tool" => m.tool_call_id.is_some(),
+                    // assistant 有 tool_calls 时 content 允许为空
+                    "assistant" => m.tool_calls.as_ref().map_or(false, |tcs| !tcs.is_empty()),
+                    // user/system：空 content 完全无信息
+                    _ => false,
+                }
+            } else {
+                true
+            }
+        });
+
         Self {
             model: model.into(),
             messages,

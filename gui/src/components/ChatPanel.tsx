@@ -1933,6 +1933,53 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     return () => window.removeEventListener("config-changed", handler);
   }, []);
 
+  // 关键修复：监听项目根目录变更，自动重置会话状态
+  // 当用户在 Settings 或 FileTree 中切换项目后，后端已重置 session_id 和消息历史，
+  // 这里同步清空前端 UI 的会话列表和事件缓存，避免旧会话内容残留
+  useEffect(() => {
+    let mounted = true;
+    let lastRoot = localStorage.getItem("cncoder:lastProjectRoot") || "";
+    const checkAndResetOnProjectChange = async () => {
+      if (!mounted) return;
+      try {
+        const cfg = await invoke<{ project_root?: string }>("get_config");
+        if (!mounted) return;
+        const currentRoot = cfg.project_root || "";
+        if (currentRoot !== lastRoot) {
+          // 项目根目录已变更，清空前端会话 UI
+          lastRoot = currentRoot;
+          localStorage.setItem("cncoder:lastProjectRoot", currentRoot);
+          // 清空会话列表和事件
+          setSessions([{
+            id: "default",
+            title: t("chat.new_session"),
+            displayItems: [],
+            streamingAssistant: null,
+            isLoading: false,
+          }]);
+          setActiveSessionId("default");
+          agent.clearEvents();
+          processedEventCountRef.current = 0;
+          runningSessionIdRef.current = null;
+          sessionEventsRef.current.clear();
+          setToolCallDecisions(new Map());
+          console.log("[ChatPanel] 检测到项目根目录变更，已重置会话状态:", currentRoot);
+        }
+      } catch (e) {
+        console.error("检测项目根目录变更失败:", e);
+      }
+    };
+    // 首次挂载时记录当前 project_root
+    checkAndResetOnProjectChange();
+    // 监听 config-changed 事件进行后续检测
+    const configHandler = () => checkAndResetOnProjectChange();
+    window.addEventListener("config-changed", configHandler);
+    return () => {
+      mounted = false;
+      window.removeEventListener("config-changed", configHandler);
+    };
+  }, [agent, t]);
+
   // 监听"添加到对话"事件（FileTree 右键菜单触发），在输入框追加 @file 引用
   useEffect(() => {
     const handler = (e: Event) => {
@@ -2751,9 +2798,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     historyNavIndexRef.current = -1;
     const textarea = e.target;
     textarea.style.height = "auto";
-    // 根据展开状态调整高度限制：默认 min 88/max 150，展开时 min 200/max 400
-    const minHeight = inputExpanded ? 200 : 88;
-    const maxHeight = inputExpanded ? 400 : 150;
+    // 根据展开状态调整高度限制：默认 min 88/max 150，展开时 min 400/max 800
+    const minHeight = inputExpanded ? 400 : 88;
+    const maxHeight = inputExpanded ? 800 : 150;
     textarea.style.height = Math.min(Math.max(textarea.scrollHeight, minHeight), maxHeight) + "px";
 
     // 斜杠命令补全
@@ -3738,8 +3785,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             placeholder={t("chat.input.placeholder")}
-            rows={inputExpanded ? 12 : 4}
-            className={`input w-full resize-none pb-9 pr-7 ${inputExpanded ? "min-h-[200px]" : "min-h-[88px]"}`}
+            rows={inputExpanded ? 24 : 4}
+            className={`input w-full resize-none pb-9 pr-7 ${inputExpanded ? "min-h-[400px]" : "min-h-[88px]"}`}
           />
           {/* 底部工具栏：引用 / @ / 图片 / 模型选择 / 发送 */}
           <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between">

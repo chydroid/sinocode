@@ -4,7 +4,26 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.160）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.161）。
+
+## [GUI & CLI 1.0.161] - 2026-08-29
+
+### 重大修复
+- **项目切换时会话状态不同步修复**：切换项目根目录后，后端 `send_message` 现在自动同步 `root_path` 为当前全局 `project_root`；`project_root` 变更时触发会话重置（清除历史消息、生成新会话 ID）；前端 `ChatPanel` 检测到 `project_root` 变化时重置 UI 状态。
+- **Agent 过早停止修复**：当 Agent 返回无工具调用的文本响应时，即使 `task_tree` 为空（用户未使用 `todo_write`），只要处于自主循环模式（`max_iterations > 1`），也会注入"自省提醒"让 Agent 检查任务是否真正完成，避免在还没完成任务时就提前退出循环。
+
+### 重大改进
+- **工具面板迁移到 Editor Tab**：插件管理、记忆面板、任务树、Git、子智能体、工具浏览器等工具面板不再使用右侧覆盖层面板，改为在 Editor 中间区域的 Tab 栏中打开。工具 Tab 自动排在所有文件 Tab 最前面，仅显示关闭按钮（无右键菜单）。
+- **工具浏览器组件独立化**：从 `Settings.tsx` 中抽取 `ToolBrowserTab` 为独立组件 `ToolBrowser.tsx`，支持懒加载和 Tab 中打开。
+
+### 新增功能
+- **Hooks 管理三行表单布局**：添加新 Hook 的表单改为三行布局——事件类型选择、Hook 类型选择（command/prompt/agent）、命令/提示词输入。
+- **Hooks 类别命令示例自动填充**：在 Hooks 管理中切换不同事件类型时，命令输入框会自动填充对应的 PowerShell 命令示例。覆盖全部 13 种 Hook 事件（PreToolUse、PostToolUse、UserPromptSubmit、Stop、SessionStart、SessionStop、Notification、SubagentStart、SubagentStop、TaskCompleted、PreCompact、PreCheckpoint、PostRewind）。
+- **Hooks 类型支持扩展**：新增 `prompt`（注入提示词）和 `agent`（启动子智能体）两种 Hook 类型支持，列表显示中带类型标签。
+
+### 改进
+- **设置窗口默认宽度缩小 17%**：从 702px 缩小到 496px，最小宽度从 520px 调整为 400px。
+- **Hooks 管理详细介绍**：重写 Hooks 管理介绍文本，包含 stdin/stdout 数据流向、三种 Hook 类型说明、13 种可用事件列表和使用提示。
 
 ## [GUI & CLI 1.0.160] - 2026-08-28
 

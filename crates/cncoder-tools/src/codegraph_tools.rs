@@ -7,9 +7,10 @@
 //! 对应 codegraph 的 8 个 MCP 工具 + 新增 `codegraph_init` / `codegraph_sync`。
 
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use cncoder_codegraph::{
-    is_initialized, BuildContextOptions, CodeGraph, ContextFormat, FileEntry,
+    is_initialized, BuildContextOptions, CodeGraph, ContextFormat, EdgeKind, FileEntry,
     Node, NodeEdgePair, NodeKind, SearchOptions, Subgraph,
 };
 use serde_json::json;
@@ -274,6 +275,47 @@ pub fn register_codegraph_tools(registry: &ToolRegistry) -> ToolResult<()> {
         .with_parameters(json!({
             "type": "object",
             "properties": {}
+        })),
+    )?;
+
+    // ── 高级分析工具 ──
+
+    registry.register(
+        Tool::new(
+            "codegraph_trace",
+            "完整调用链追踪：从指定符号出发，沿调用边递归遍历，返回完整的调用子图。用于理解函数的完整调用链路、分析代码执行路径。比 codegraph_callees 更详细，展示所有层级的调用关系。",
+            ToolCategory::CodeAnalysis,
+            RiskLevel::Low,
+        )
+        .with_parallelizable(true)
+        .with_timeout(60)
+        .with_parameters(json!({
+            "type": "object",
+            "properties": {
+                "node_id": {"type": "string", "description": "目标节点 ID（可通过 codegraph_search 获取）"},
+                "depth": {"type": "integer", "description": "追踪深度（默认 3，建议 1-5）"}
+            },
+            "required": ["node_id"]
+        })),
+    )?;
+
+    registry.register(
+        Tool::new(
+            "codegraph_find_path",
+            "查找两个符号间的最短调用路径。给定起点和终点符号 ID，返回它们之间通过调用/引用边连接的最短路径。用于分析从入口函数到目标函数的执行路径。",
+            ToolCategory::CodeAnalysis,
+            RiskLevel::Low,
+        )
+        .with_parallelizable(true)
+        .with_timeout(30)
+        .with_parameters(json!({
+            "type": "object",
+            "properties": {
+                "from_id": {"type": "string", "description": "起点节点 ID"},
+                "to_id": {"type": "string", "description": "终点节点 ID"},
+                "edge_kinds": {"type": "array", "items": {"type": "string"}, "description": "限定边类型（可选）：calls/references/contains 等"}
+            },
+            "required": ["from_id", "to_id"]
         })),
     )?;
 
@@ -1297,6 +1339,277 @@ pub async fn execute_codegraph_circular(
             truncate_output_smart(&output, 30000),
         )),
         Err(e) => Ok(ToolExecutionResult::failure("codegraph_circular", e)),
+    }
+}
+
+// =============================================================================
+// 调用链追踪工具
+// =============================================================================
+
+/// 格式化调用图为树形展示
+fn format_call_trace(sg: &Subgraph, title: &str) -> String {
+    if sg.nodes.is_empty() {
+        return format!("**{}:** 无调用关系", title);
+    }
+
+    let mut lines = Vec::new();
+    lines.push(format!("**{}:**", title));
+    lines.push(format!(
+        "共 {} 个节点，{} 条关系",
+        sg.nodes.len(),
+        sg.edges.len()
+    ));
+
+    // 构建调用树：从根节点出发，按深度展示
+    // 建立 node_id → 子节点列表的映射
+    use std::collections::HashMap;
+    let mut children_map: HashMap<&str, Vec<(&str, &str)>> = HashMap::new(); // node_id → [(child_id, edge_kind)]
+    let mut has_incoming: HashMap<&str, bool> = HashMap::new();
+
+    for edge in &sg.edges {
+        if edge.kind == EdgeKind::Calls {
+            children_map
+                .entry(&edge.source)
+                .or_default()
+                .push((&edge.target, edge.kind.as_str()));
+            has_incoming.insert(&edge.target, true);
+        }
+    }
+
+    // 找到根节点（无入边的节点）
+    let roots: Vec<&String> = sg
+        .roots
+        .iter()
+        .filter(|id| !has_incoming.contains_key(id.as_str()))
+        .collect();
+
+    let display_roots: Vec<&String> = if roots.is_empty() {
+        // 如果没有明确的根，取无入边的节点；如果还没有，取 nodes 的前几个
+        let no_incoming: Vec<&String> = sg
+            .nodes
+            .keys()
+            .filter(|id| !has_incoming.contains_key(id.as_str()))
+            .collect();
+        if no_incoming.is_empty() {
+            sg.nodes.keys().take(3).collect()
+        } else {
+            no_incoming.into_iter().take(3).collect()
+        }
+    } else {
+        roots
+    };
+
+    // 限制展示的根数量
+    let max_roots = display_roots.len().min(5);
+
+    for (idx, root_id) in display_roots.iter().take(max_roots).enumerate() {
+        if idx > 0 {
+            lines.push(String::new());
+        }
+        let root_key = root_id.to_string();
+        if let Some(root_node) = sg.nodes.get(&root_key) {
+            lines.push(format!(
+                "  📌 `{}` {} (line {})",
+                root_node.qualified_name,
+                root_node.kind.as_str(),
+                root_node.start_line
+            ));
+        } else {
+            lines.push(format!("  📌 `{}`", root_id));
+        }
+
+        // BFS 遍历，限制深度
+        let mut visited = std::collections::HashSet::new();
+        let mut queue: Vec<(&str, usize)> = vec![(root_id, 0)];
+
+        while let Some((node_id, depth)) = queue.pop() {
+            if depth >= 4 {
+                continue;
+            }
+            if !visited.insert(node_id.to_string()) {
+                continue;
+            }
+
+            if let Some(children) = children_map.get(node_id) {
+                // 排序：按目标节点名排序
+                let mut sorted_children: Vec<(&str, &str)> = children.clone();
+                sorted_children.sort_by_key(|(id, _)| {
+                    let id_key = id.to_string();
+                    sg.nodes
+                        .get(&id_key)
+                        .map(|n| n.qualified_name.clone())
+                        .unwrap_or_else(|| id.to_string())
+                });
+
+                for (child_id, _) in sorted_children {
+                    let indent = "    ".repeat(depth + 1);
+                    let prefix = "├─ ";
+                    let child_key = child_id.to_string();
+                    if let Some(child_node) = sg.nodes.get(&child_key) {
+                        lines.push(format!(
+                            "{}{}`{}` {} (line {})",
+                            indent,
+                            prefix,
+                            child_node.qualified_name,
+                            child_node.kind.as_str(),
+                            child_node.start_line
+                        ));
+                    } else {
+                        lines.push(format!("{}{}`{}`", indent, prefix, child_id));
+                    }
+
+                    // 入队继续遍历
+                    queue.push((child_id, depth + 1));
+                }
+            }
+        }
+    }
+
+    // 如果树太深被截断，添加提示
+    if sg.nodes.len() > 20 {
+        lines.push(format!(
+            "\n  ... ({} 个节点已省略，使用更小的 depth 参数重新追踪)",
+            sg.nodes.len() - 20
+        ));
+    }
+
+    lines.join("\n")
+}
+
+/// codegraph_trace: 完整调用链追踪
+pub async fn execute_codegraph_trace(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let node_id = match args.get("node_id").and_then(|v| v.as_str()) {
+        Some(id) => id.to_string(),
+        None => {
+            return Ok(ToolExecutionResult::failure(
+                "codegraph_trace",
+                "缺少必需参数: node_id",
+            ))
+        }
+    };
+    let depth = args
+        .get("depth")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3) as usize;
+    let working_dir = context.working_dir.clone();
+
+    let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let cg = open_codegraph(&working_dir)?;
+        let sg = cg
+            .get_call_graph(&node_id, depth)
+            .map_err(|e| format!("追踪调用图失败: {}", e))?;
+
+        let output = format_call_trace(&sg, &format!(
+            "调用链追踪 (depth={})",
+            depth
+        ));
+        Ok(output)
+    })
+    .await
+    .map_err(|e| ToolError::ExecutionFailed {
+        tool: "codegraph_trace".to_string(),
+        message: format!("追踪任务失败: {}", e),
+    })?;
+
+    match result {
+        Ok(output) => Ok(ToolExecutionResult::success(
+            "codegraph_trace",
+            truncate_output_smart(&output, 40000),
+        )),
+        Err(e) => Ok(ToolExecutionResult::failure("codegraph_trace", e)),
+    }
+}
+
+/// codegraph_find_path: 查找两个符号间的最短路径
+pub async fn execute_codegraph_find_path(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let from_id = match args.get("from_id").and_then(|v| v.as_str()) {
+        Some(id) => id.to_string(),
+        None => {
+            return Ok(ToolExecutionResult::failure(
+                "codegraph_find_path",
+                "缺少必需参数: from_id",
+            ))
+        }
+    };
+    let to_id = match args.get("to_id").and_then(|v| v.as_str()) {
+        Some(id) => id.to_string(),
+        None => {
+            return Ok(ToolExecutionResult::failure(
+                "codegraph_find_path",
+                "缺少必需参数: to_id",
+            ))
+        }
+    };
+    let edge_kinds: Vec<EdgeKind> = args
+        .get("edge_kinds")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .filter_map(|s| EdgeKind::from_str(s).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let working_dir = context.working_dir.clone();
+
+    let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let cg = open_codegraph(&working_dir)?;
+        let path = cg
+            .find_path(&from_id, &to_id, &edge_kinds)
+            .map_err(|e| format!("路径查找失败: {}", e))?;
+
+        let mut lines = Vec::new();
+        lines.push("**最短路径查找结果:**".to_string());
+
+        match path {
+            Some(pairs) if !pairs.is_empty() => {
+                lines.push(format!("找到路径 ({} 步):", pairs.len()));
+                for (i, pair) in pairs.iter().enumerate() {
+                    let arrow = if i < pairs.len() - 1 { " → " } else { "" };
+                    let edge_info = if i < pairs.len() - 1 {
+                        format!("  [{}]", pairs[i].edge.kind.as_str())
+                    } else {
+                        String::new()
+                    };
+                    lines.push(format!(
+                        "  {}. `{}` {} (line {}){}",
+                        i + 1,
+                        pair.node.qualified_name,
+                        pair.node.kind.as_str(),
+                        pair.node.start_line,
+                        arrow
+                    ));
+                    if !edge_info.is_empty() {
+                        lines.push(format!("     ↑{}", edge_info.trim()));
+                    }
+                }
+            }
+            _ => {
+                lines.push("未找到连接两个符号的路径。".to_string());
+                lines.push("可能原因: 两个符号不在同一组件中，或需要指定更多 edge_kinds（如 references/contains）。".to_string());
+            }
+        }
+
+        Ok(lines.join("\n"))
+    })
+    .await
+    .map_err(|e| ToolError::ExecutionFailed {
+        tool: "codegraph_find_path".to_string(),
+        message: format!("路径查找任务失败: {}", e),
+    })?;
+
+    match result {
+        Ok(output) => Ok(ToolExecutionResult::success(
+            "codegraph_find_path",
+            truncate_output_smart(&output, 30000),
+        )),
+        Err(e) => Ok(ToolExecutionResult::failure("codegraph_find_path", e)),
     }
 }
 
@@ -2346,6 +2659,8 @@ mod tests {
             "codegraph_hierarchy",
             "codegraph_dead_code",
             "codegraph_circular",
+            "codegraph_trace",
+            "codegraph_find_path",
             "test_affected",
             "rename_symbol",
             "extract_function",

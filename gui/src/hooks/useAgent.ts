@@ -3,6 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import type { AgentStreamEvent as BaseAgentStreamEvent, AppConfig } from "../types";
 import { toast } from "../components/Toast";
+import {
+  notifyTaskComplete,
+  notifyQuestion,
+} from "../services/notification";
 
 // Agent event types matching backend AgentStreamEvent
 export interface AgentEvent {
@@ -283,6 +287,22 @@ export function useAgent() {
           case "approval_required":
           case "permission_required":
             push(streamEvent);
+            // 系统通知：需要用户回答/审批
+            {
+              const eventType = agentEvent.event_type;
+              const tools = streamEvent.tools;
+              let details = "";
+              if (tools && tools.length > 0) {
+                const toolNames = tools.map((t: any) => t.tool_name || "未知工具");
+                details = `等待审批: ${toolNames.join(", ")}`;
+              } else {
+                details = eventType === "approval_required"
+                  ? "需要您审批工具调用"
+                  : "需要您授权权限";
+              }
+              // 异步发送通知，不阻塞事件流
+              notifyQuestion(details).catch(() => {});
+            }
             break;
           case "plan_generated":
           case "plan_approved":
@@ -336,6 +356,9 @@ export function useAgent() {
             push(streamEvent);
             flush();
             setIsRunning(false);
+            // 系统通知：任务完成
+            // 收集统计信息用于通知详情
+            notifyTaskComplete().catch(() => {});
             break;
           default:
             console.warn("未知 agent 事件类型:", agentEvent.event_type);

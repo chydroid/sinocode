@@ -24,6 +24,14 @@ pub mod python_extractor;
 pub mod go_extractor;
 pub mod java_extractor;
 pub mod c_extractor;
+pub mod php_extractor;
+pub mod html_extractor;
+pub mod csharp_extractor;
+pub mod ruby_extractor;
+pub mod swift_extractor;
+pub mod kotlin_extractor;
+pub mod dart_extractor;
+pub mod lua_extractor;
 
 pub use trait_def::{LanguageExtractor, ImportInfo, VariableInfo};
 pub use engine::{TreeSitterExtractor, ExtractionEngine};
@@ -33,6 +41,14 @@ pub use python_extractor::PythonExtractor;
 pub use go_extractor::GoExtractor;
 pub use java_extractor::JavaExtractor;
 pub use c_extractor::CExtractor;
+pub use php_extractor::PhpExtractor;
+pub use html_extractor::HtmlExtractor;
+pub use csharp_extractor::CSharpExtractor;
+pub use ruby_extractor::RubyExtractor;
+pub use swift_extractor::SwiftExtractor;
+pub use kotlin_extractor::KotlinExtractor;
+pub use dart_extractor::DartExtractor;
+pub use lua_extractor::LuaExtractor;
 
 use crate::types::Language;
 
@@ -51,6 +67,14 @@ pub fn get_extractor(language: Language) -> Option<Box<dyn LanguageExtractor>> {
         Language::Java => Some(Box::new(JavaExtractor::new())),
         Language::C => Some(Box::new(CExtractor::new_c())),
         Language::Cpp => Some(Box::new(CExtractor::new())),
+        Language::Php => Some(Box::new(PhpExtractor::new())),
+        Language::Html => Some(Box::new(HtmlExtractor::new())),
+        Language::CSharp => Some(Box::new(CSharpExtractor::new())),
+        Language::Ruby => Some(Box::new(RubyExtractor::new())),
+        Language::Swift => Some(Box::new(SwiftExtractor::new())),
+        Language::Kotlin => Some(Box::new(KotlinExtractor::new())),
+        Language::Dart => Some(Box::new(DartExtractor::new())),
+        Language::Lua => Some(Box::new(LuaExtractor::new())),
         _ => None,
     }
 }
@@ -66,9 +90,25 @@ pub fn detect_language(file_path: &str) -> Language {
         "jsx" => Language::Jsx,
         "py" | "pyi" | "pyx" => Language::Python,
         "go" => Language::Go,
-        "java" | "kt" | "kts" => Language::Java,
+        "java" => Language::Java,
         "c" | "h" => Language::C,
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "c++" => Language::Cpp,
+        // PHP
+        "php" | "module" | "install" | "theme" | "inc" => Language::Php,
+        // HTML
+        "html" | "htm" => Language::Html,
+        // CSharp
+        "cs" => Language::CSharp,
+        // Ruby
+        "rb" | "rake" => Language::Ruby,
+        // Swift
+        "swift" => Language::Swift,
+        // Kotlin
+        "kt" | "kts" => Language::Kotlin,
+        // Dart
+        "dart" => Language::Dart,
+        // Lua
+        "lua" => Language::Lua,
         _ => Language::Unknown,
     }
 }

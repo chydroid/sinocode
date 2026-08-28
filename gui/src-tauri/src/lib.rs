@@ -1424,6 +1424,14 @@ async fn send_message(
             .as_ref()
             .map(|d| d.created_at)
             .unwrap_or(now);
+        let mut session_config = existing_data
+            .as_ref()
+            .map(|d| d.config.clone())
+            .unwrap_or_default();
+        // 关键修复：同步 config.root_path 为当前全局 project_root
+        // 之前的代码完全保留旧会话的 config，导致项目切换后会话仍指向旧项目目录
+        let global_root = state.config.read().await.general.project_root.clone();
+        session_config.root_path = global_root;
         let session_data = cncoder_core::session_store::SessionData {
             id: session_id.clone(),
             title: existing_data
@@ -1433,10 +1441,7 @@ async fn send_message(
             created_at,
             updated_at: now,
             status: cncoder_core::session::SessionStatus::Running,
-            config: existing_data
-                .as_ref()
-                .map(|d| d.config.clone())
-                .unwrap_or_default(),
+            config: session_config,
             messages: messages_snapshot,
             snapshots: existing_data
                 .as_ref()
@@ -5734,6 +5739,55 @@ async fn set_config(
                 guard.permissions_mut().load_persistent_rules(&root);
                 tracing::info!("GUI 打开目录后已授予默认沙箱权限: {}", root);
             }
+
+            // 关键修复：项目根目录变更后，立即重置会话状态
+            // 防止旧会话的消息历史/session_id 在新项目中被错误沿用
+            {
+                // 清空消息历史
+                let mut messages = state.current_messages.write().await;
+                messages.clear();
+                drop(messages);
+
+                // 清空当前事件缓存
+                state.current_events.write().await.clear();
+
+                // 生成新的会话 ID
+                let new_session_id = uuid::Uuid::new_v4().to_string();
+                {
+                    let mut sid = state.current_session_id.write().await;
+                    *sid = Some(new_session_id.clone());
+                }
+                save_last_session_id(&new_session_id).await;
+
+                // 清空会话元数据
+                {
+                    let mut meta = state.current_session_meta.write().await;
+                    *meta = None;
+                }
+
+                // 清空审批通道
+                {
+                    let mut tx = state.approval_tx.write().await;
+                    *tx = None;
+                }
+
+                // 清空 checkpoing 回调的会话变更记录
+                if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
+                    callback.clear_session_changes();
+                    callback.clear_round_checkpoints();
+                }
+
+                // 清空取消令牌
+                *state.cancel_token.write().await = None;
+
+                // 同步更新 AppState.project_root 供工具和 executor 使用
+                {
+                    let mut root = state.project_root.write().await;
+                    *root = canonical_str.clone();
+                }
+
+                tracing::info!("项目根目录变更，已重置会话状态: {}", canonical_str);
+            }
         }
         "plan_mode" => {
             config.agent.plan_mode = value
@@ -6031,6 +6085,7 @@ fn map_session_messages(data: &SessionData) -> Vec<serde_json::Value> {
 async fn get_session(
     state: tauri::State<'_, Arc<AppState>>,
     id: String,
+    max_rounds: Option<usize>,
 ) -> Result<serde_json::Value, String> {
     let data = state
         .session_store
@@ -6044,8 +6099,34 @@ async fn get_session(
     // 转换事件为前端格式。token/state 级高频事件在持久化时已被剔除
     // （见 clean_persist_events），会话文件保持在合理体积，因此这里始终回放全量事件，
     // 前端用它们重建出结构完整、可读的对话（推理、工具调用卡片、任务总结分隔线等）。
+    // 支持 max_rounds 参数：只返回最后 N 轮（每个用户消息算一轮），用于懒加载
     let events = data.events.as_ref().map(|evs| {
-        evs.iter()
+        use cncoder_core::agent::AgentStreamEvent;
+        // 如果指定了 max_rounds，只保留最后 N 轮
+        let filtered_evs: Vec<&AgentStreamEvent> = if let Some(max_r) = max_rounds {
+            // 找到最后 max_r 个 User 事件的位置
+            let user_positions: Vec<usize> = evs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    if matches!(e, AgentStreamEvent::User { .. }) {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if user_positions.len() > max_r {
+                let start_idx = user_positions[user_positions.len() - max_r];
+                evs.iter().skip(start_idx).collect()
+            } else {
+                evs.iter().collect()
+            }
+        } else {
+            evs.iter().collect()
+        };
+        filtered_evs
+            .into_iter()
             .map(|event| {
                 use cncoder_core::agent::AgentStreamEvent;
                 match event {
@@ -6196,6 +6277,14 @@ async fn get_session(
         }
     }
 
+    // 计算总轮数（用户消息数）用于前端懒加载判断
+    let total_rounds = data.events.as_ref().map(|evs| {
+        evs.iter()
+            .filter(|e| matches!(e, cncoder_core::agent::AgentStreamEvent::User { .. }))
+            .count()
+    }).unwrap_or(0);
+    let has_more_rounds = max_rounds.map(|mr| total_rounds > mr).unwrap_or(false);
+
     Ok(serde_json::json!({
         "id": data.id,
         "title": data.title,
@@ -6206,6 +6295,8 @@ async fn get_session(
         "events": events,
         "interruptReason": data.interrupt_reason,
         "tokenCount": token_count,
+        "totalRounds": total_rounds,
+        "hasMoreRounds": has_more_rounds,
     }))
 }
 
@@ -6384,6 +6475,19 @@ async fn resume_session(
         messages.len()
     };
 
+    // 恢复事件历史到 current_events（用于后续对话继续时保持完整上下文）
+    if let Some(ref events) = data.events {
+        let mut current_events = state.current_events.write().await;
+        current_events.clear();
+        for evt in events {
+            // 跳过 StateChanged（减少噪音），保留其他所有事件
+            if !matches!(evt, AgentStreamEvent::StateChanged { .. }) {
+                current_events.push(evt.clone());
+            }
+        }
+        tracing::info!("已恢复事件历史，事件数: {}", current_events.len());
+    }
+
     // 设置当前会话 ID 并持久化（用于应用启动时恢复）
     {
         let mut sid = state.current_session_id.write().await;
@@ -6437,17 +6541,91 @@ async fn resume_session(
                     AgentStreamEvent::Token(token) => {
                         serde_json::json!({ "type": "token", "content": token })
                     }
-                    AgentStreamEvent::InferenceComplete { content, has_tool_calls, .. } => {
-                        serde_json::json!({ "type": "assistant", "content": content, "hasToolCalls": has_tool_calls })
+                    AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, cost_usd, context_usage_ratio, model_name, .. } => {
+                        serde_json::json!({
+                            "type": "inference_complete",
+                            "content": content,
+                            "has_tool_calls": has_tool_calls,
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "cost_usd": cost_usd,
+                            "context_usage_ratio": context_usage_ratio,
+                            "model_name": model_name,
+                        })
                     }
                     AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
-                        serde_json::json!({ "type": "inference_start", "modelName": model_name, "iteration": iteration })
+                        serde_json::json!({ "type": "inference_start", "model_name": model_name, "iteration": iteration })
                     }
                     AgentStreamEvent::Thinking { content } => {
                         serde_json::json!({ "type": "thinking", "content": content })
                     }
-                    AgentStreamEvent::ToolExecuted { tool_name, result, is_error, .. } => {
-                        serde_json::json!({ "type": "tool_result", "toolName": tool_name, "content": result, "isError": is_error })
+                    AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => {
+                        serde_json::json!({ "type": "tool_call_started", "call_id": call_id, "tool_name": tool_name, "arguments": arguments })
+                    }
+                    AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms } => {
+                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms })
+                    }
+                    AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
+                        serde_json::json!({ "type": "tool_executed", "tool_name": tool_name, "result": result, "is_error": is_error })
+                    }
+                    AgentStreamEvent::TaskSteps { steps, current } => {
+                        serde_json::json!({ "type": "task_steps", "steps": steps, "current": current })
+                    }
+                    AgentStreamEvent::Done { output } => {
+                        let content = match output {
+                            cncoder_core::agent::AgentOutput::Text(t) => t.clone(),
+                            cncoder_core::agent::AgentOutput::Error(e) => format!("[错误] {}", e),
+                            cncoder_core::agent::AgentOutput::ToolCalls(_) => "[工具调用]".to_string(),
+                            cncoder_core::agent::AgentOutput::ToolResult { tool_name, .. } => format!("[工具结果: {}]", tool_name),
+                        };
+                        serde_json::json!({ "type": "done", "content": content })
+                    }
+                    AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count, elapsed_duration_ms, .. } => {
+                        let elapsed_str = if *elapsed_duration_ms > 0 {
+                            let total_secs = elapsed_duration_ms / 1000;
+                            let mins = total_secs / 60;
+                            let secs = total_secs % 60;
+                            format!("，任务耗时：{}分{}秒", mins, secs)
+                        } else {
+                            String::new()
+                        };
+                        serde_json::json!({ "type": "session_stats", "content": format!("📊 本轮对话：输入{} / 输出{} tokens，估费¥{:.4}，{} 次工具调用、{} 轮迭代{}", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count, elapsed_str) })
+                    }
+                    AgentStreamEvent::CompactionPerformed { messages_before, messages_after } => {
+                        serde_json::json!({ "type": "compaction", "content": format!("上下文压缩: {} -> {} 条消息", messages_before, messages_after) })
+                    }
+                    AgentStreamEvent::IterationProgress { current, max } => {
+                        serde_json::json!({ "type": "iteration_progress", "content": format!("迭代 {}/{}", current, max), "current": current, "max": max })
+                    }
+                    AgentStreamEvent::PlanGenerated { plan_path, content } => {
+                        serde_json::json!({ "type": "plan_generated", "content": content, "plan_path": plan_path })
+                    }
+                    AgentStreamEvent::PlanApproved { steps } => {
+                        serde_json::json!({ "type": "plan_approved", "content": format!("计划已批准，{} 个步骤", steps) })
+                    }
+                    AgentStreamEvent::PlanRejected => {
+                        serde_json::json!({ "type": "plan_rejected", "content": "计划已拒绝" })
+                    }
+                    AgentStreamEvent::ReviewStarted { dimension } => {
+                        serde_json::json!({ "type": "review_started", "content": format!("审查开始: {}", dimension) })
+                    }
+                    AgentStreamEvent::ReviewCompleted { dimension, score, issue_count } => {
+                        serde_json::json!({ "type": "review_completed", "content": format!("审查完成: {} (评分: {}, 问题: {})", dimension, score, issue_count) })
+                    }
+                    AgentStreamEvent::SimplifyStarted { file_path } => {
+                        serde_json::json!({ "type": "simplify_started", "content": format!("简化分析开始: {}", file_path) })
+                    }
+                    AgentStreamEvent::SimplifyCompleted { file_path, suggestion_count, lines_savable } => {
+                        serde_json::json!({ "type": "simplify_completed", "content": format!("简化分析完成: {} (建议: {}, 可节省: {} 行)", file_path, suggestion_count, lines_savable) })
+                    }
+                    AgentStreamEvent::CommandOutput { stream_type, line } => {
+                        serde_json::json!({ "type": "command_output", "content": line, "stream_type": stream_type })
+                    }
+                    AgentStreamEvent::Error(msg) => {
+                        serde_json::json!({ "type": "error", "content": msg })
+                    }
+                    AgentStreamEvent::Warning(msg) => {
+                        serde_json::json!({ "type": "warning", "content": msg })
                     }
                     _ => {
                         serde_json::json!({ "type": "event", "content": format!("{:?}", event) })
@@ -9850,9 +10028,58 @@ pub fn run() {
         })
     });
 
+    // =============================================================================
+    // 系统通知与声音提醒
+    // =============================================================================
+
+    /// 播放系统提示音（借用系统自带声音）
+    #[tauri::command]
+    async fn play_system_sound(
+        _app: tauri::AppHandle,
+        sound_type: String,
+    ) -> Result<(), String> {
+        // 使用 std::process::Command 直接调用系统 API 播放提示音
+        // 避免依赖 shell 插件的 API 版本差异
+
+        #[cfg(target_os = "windows")]
+        {
+            let ps_command = match sound_type.as_str() {
+                "task_complete" => "[System.Media.SystemSounds]::Asterisk.Play()",
+                "question" => "[System.Media.SystemSounds]::Question.Play()",
+                _ => "[System.Media.SystemSounds]::Beep.Play()",
+            };
+
+            let result = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", ps_command])
+                .spawn();
+
+            match result {
+                Ok(_) => tracing::debug!("已播放系统提示音: {}", sound_type),
+                Err(e) => tracing::warn!("播放系统提示音失败: {}", e),
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let sound_cmd = match sound_type.as_str() {
+                "task_complete" => "afplay /System/Library/Sounds/Glass.aiff 2>/dev/null || paplay /usr/share/sounds/freedesktop/stereo/complete.oga 2>/dev/null || true",
+                "question" => "afplay /System/Library/Sounds/Question.aiff 2>/dev/null || paplay /usr/share/sounds/freedesktop/stereo/question.oga 2>/dev/null || true",
+                _ => "afplay /System/Library/Sounds/Blow.aiff 2>/dev/null || paplay /usr/share/sounds/freedesktop/stereo/bell.oga 2>/dev/null || true",
+            };
+
+            let _ = std::process::Command::new("sh")
+                .args(["-c", sound_cmd])
+                .spawn();
+            tracing::debug!("已播放系统提示音: {}", sound_type);
+        }
+
+        Ok(())
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         // G6: 在 setup 钩子中延迟注入 AppHandle 到 AppState，
         // 使配置热重载任务可以 emit "config-reloaded" 事件到前端
         .setup({
@@ -10087,6 +10314,8 @@ pub fn run() {
         })
         .manage(Arc::new(app_state))
         .invoke_handler(tauri::generate_handler![
+            // 系统通知与声音提醒
+            play_system_sound,
             // 对话（Agent 集成）
             send_message,
             get_messages,

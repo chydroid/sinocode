@@ -209,6 +209,10 @@ export interface SessionDetail {
   interruptReason?: string | null;
   /** 会话已有消息的估算 Token 占用（后端 get_session 返回，用于打开时初始化 Ctx 进度） */
   tokenCount?: number;
+  /** 会话总轮数（用户消息数），用于懒加载判断 */
+  totalRounds?: number;
+  /** 是否有更多历史轮数可加载 */
+  hasMoreRounds?: boolean;
 }
 
 // Agent 流式事件（与 useAgent 保持一致）
