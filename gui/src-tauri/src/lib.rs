@@ -2097,6 +2097,15 @@ async fn send_message(
                                                 "duration_ms": duration_ms,
                                             }),
                                         },
+                                        AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => AgentEventData {
+                                            session_id: session_id.clone(),
+                                            event_type: "tool_executed".to_string(),
+                                            data: serde_json::json!({
+                                                "tool_name": tool_name,
+                                                "result": result,
+                                                "is_error": is_error,
+                                            }),
+                                        },
                                         AgentStreamEvent::ApprovalRequired { tools } => AgentEventData {
                                             session_id: session_id.clone(),
                                             event_type: "approval_required".to_string(),
@@ -2229,7 +2238,7 @@ async fn send_message(
                                                 "trigger_count": trigger_count,
                                             }),
                                         },
-                                        AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count } => AgentEventData {
+                                        AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count, elapsed_duration_ms } => AgentEventData {
                                             session_id: session_id.clone(),
                                             event_type: "session_stats".to_string(),
                                             data: serde_json::json!({
@@ -2238,6 +2247,7 @@ async fn send_message(
                                                 "total_cost_usd": total_cost_usd,
                                                 "tool_call_count": tool_call_count,
                                                 "iteration_count": iteration_count,
+                                                "elapsed_duration_ms": elapsed_duration_ms,
                                             }),
                                         },
                                         AgentStreamEvent::InferenceStart { model_name, iteration, .. } => AgentEventData {
@@ -2326,7 +2336,7 @@ async fn send_message(
                                                 event_type: "error".to_string(),
                                                 data: serde_json::json!({ "message": msg }),
                                             },
-                                            AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count } => AgentEventData {
+                                            AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count, elapsed_duration_ms } => AgentEventData {
                                                 session_id: session_id.clone(),
                                                 event_type: "session_stats".to_string(),
                                                 data: serde_json::json!({
@@ -2335,6 +2345,7 @@ async fn send_message(
                                                     "total_cost_usd": total_cost_usd,
                                                     "tool_call_count": tool_call_count,
                                                     "iteration_count": iteration_count,
+                                                    "elapsed_duration_ms": elapsed_duration_ms,
                                                 }),
                                             },
                                             _ => {
@@ -6068,6 +6079,9 @@ async fn get_session(
                     AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms } => {
                         serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms })
                     }
+                    AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
+                        serde_json::json!({ "type": "tool_executed", "tool_name": tool_name, "result": result, "is_error": is_error })
+                    }
                     AgentStreamEvent::CompactionPerformed { messages_before, messages_after } => {
                         serde_json::json!({ "type": "compaction", "content": format!("上下文压缩: {} -> {} 条消息", messages_before, messages_after) })
                     }
@@ -6136,8 +6150,16 @@ async fn get_session(
                     AgentStreamEvent::RuleTriggered { rule_name, matched_text, reminder, trigger_count } => {
                         serde_json::json!({ "type": "rule_triggered", "content": format!("规则 '{}' 触发（第{}次）: {}", rule_name, trigger_count, reminder), "rule_name": rule_name, "matched_text": matched_text })
                     }
-                    AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count } => {
-                        serde_json::json!({ "type": "session_stats", "content": format!("📊 本轮对话：输入{} / 输出{} tokens，估费¥{:.4}，{} 次工具调用、{} 轮迭代", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count) })
+                    AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count, elapsed_duration_ms } => {
+                        let elapsed_str = if *elapsed_duration_ms > 0 {
+                            let total_secs = elapsed_duration_ms / 1000;
+                            let mins = total_secs / 60;
+                            let secs = total_secs % 60;
+                            format!("，任务耗时：{}分{}秒", mins, secs)
+                        } else {
+                            String::new()
+                        };
+                        serde_json::json!({ "type": "session_stats", "content": format!("📊 本轮对话：输入{} / 输出{} tokens，估费¥{:.4}，{} 次工具调用、{} 轮迭代{}", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count, elapsed_str) })
                     }
                     AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
                         serde_json::json!({ "type": "inference_start", "model_name": model_name, "iteration": iteration })
@@ -6309,11 +6331,12 @@ async fn get_last_session_id() -> Result<Option<String>, String> {
 /// 恢复会话
 ///
 /// 从 SessionStore 加载会话数据，恢复消息历史到当前会话。
+/// 返回恢复后的会话数据（含 tokenCount），供前端直接更新 UI 显示。
 #[tauri::command]
 async fn resume_session(
     state: tauri::State<'_, Arc<AppState>>,
     session_id: String,
-) -> Result<(), String> {
+) -> Result<serde_json::Value, String> {
     // 获取发送锁，防止与 send_message 并发导致竞态
     // R10-F10: tokio::sync::Mutex 不会 poison，try_lock 失败仅表示锁被占用
     let _send_guard = state.send_lock
@@ -6380,8 +6403,71 @@ async fn resume_session(
         });
     }
 
-    tracing::info!("已恢复会话，消息数: {}", msg_count);
-    Ok(())
+    // 计算 token 数量，用于前端恢复 Ctx 显示
+    let token_count: usize = data.messages.iter().map(|msg| {
+        let text = msg.content.as_text();
+        let mut t = cncoder_core::token_counter::TokenCounter::count_tokens(&text);
+        if let Some(rc) = &msg.reasoning_content {
+            t += cncoder_core::token_counter::TokenCounter::count_tokens(rc);
+        }
+        if let Some(calls) = &msg.tool_calls {
+            for tc in calls {
+                t += cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.name);
+                t += cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.arguments);
+            }
+        }
+        t
+    }).sum();
+
+    tracing::info!("已恢复会话，消息数: {}, token 数: {}", msg_count, token_count);
+
+    // 返回完整的会话数据供前端更新 UI
+    let messages = map_session_messages(&data);
+    let events = data.events.as_ref().map(|evs| {
+        evs.iter()
+            .map(|event| {
+                use cncoder_core::agent::AgentStreamEvent;
+                match event {
+                    AgentStreamEvent::User { content } => {
+                        serde_json::json!({ "type": "user", "content": content })
+                    }
+                    AgentStreamEvent::StateChanged { from, to } => {
+                        serde_json::json!({ "type": "state_changed", "from": format!("{:?}", from), "to": format!("{:?}", to) })
+                    }
+                    AgentStreamEvent::Token(token) => {
+                        serde_json::json!({ "type": "token", "content": token })
+                    }
+                    AgentStreamEvent::InferenceComplete { content, has_tool_calls, .. } => {
+                        serde_json::json!({ "type": "assistant", "content": content, "hasToolCalls": has_tool_calls })
+                    }
+                    AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
+                        serde_json::json!({ "type": "inference_start", "modelName": model_name, "iteration": iteration })
+                    }
+                    AgentStreamEvent::Thinking { content } => {
+                        serde_json::json!({ "type": "thinking", "content": content })
+                    }
+                    AgentStreamEvent::ToolExecuted { tool_name, result, is_error, .. } => {
+                        serde_json::json!({ "type": "tool_result", "toolName": tool_name, "content": result, "isError": is_error })
+                    }
+                    _ => {
+                        serde_json::json!({ "type": "event", "content": format!("{:?}", event) })
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+
+    Ok(serde_json::json!({
+        "id": data.id,
+        "title": data.title,
+        "createdAt": data.created_at,
+        "updatedAt": data.updated_at,
+        "status": data.status,
+        "messages": messages,
+        "events": events,
+        "interruptReason": data.interrupt_reason,
+        "tokenCount": token_count,
+    }))
 }
 
 /// 创建新会话

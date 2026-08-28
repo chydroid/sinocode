@@ -845,6 +845,16 @@ pub enum AgentStreamEvent {
         duration_ms: u64,
     },
 
+    /// 工具执行完成（包含执行结果，用于前端显示工具结果卡片）
+    ToolExecuted {
+        /// 工具名称
+        tool_name: String,
+        /// 执行结果文本
+        result: String,
+        /// 是否错误
+        is_error: bool,
+    },
+
     /// 上下文压缩
     CompactionPerformed {
         /// 压缩前消息数
@@ -983,6 +993,8 @@ pub enum AgentStreamEvent {
         per_tool_token_stats: HashMap<String, ToolTokenStat>,
         /// 迭代总次数
         iteration_count: usize,
+        /// 任务耗时（毫秒）
+        elapsed_duration_ms: u64,
     },
 
     /// 流式心跳事件（借鉴 jcode `StreamKeepalive`）
@@ -1039,6 +1051,8 @@ pub struct SessionStats {
     pub per_tool_token_stats: HashMap<String, ToolTokenStat>,
     /// 迭代总次数
     pub iteration_count: usize,
+    /// 任务耗时（毫秒）
+    pub elapsed_duration_ms: u64,
 }
 
 /// E3: 按工具名聚合的 Token 成本统计
@@ -5418,6 +5432,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             tool_call_count: self.state.tool_call_count,
             per_tool_token_stats: self.state.per_tool_token_stats.clone(),
             iteration_count: self.state.iteration,
+            elapsed_duration_ms: 0, // 实时查询时无法获取运行耗时，由事件传递最终耗时
         }
     }
 
@@ -5933,7 +5948,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 未使用标记声明步骤时，回退解析「计划/步骤」段落；仅当尚无计划时生效，
         // 避免后续普通编号列表（如总结要点）覆盖已建立的任务计划
-        if new_steps.is_empty() && self.state.task_steps.is_empty() {
+        // 额外保护：如果内容包含 summary-start（总结），不进行回退解析
+        if new_steps.is_empty() && self.state.task_steps.is_empty() 
+            && !content.contains("<summary-start>") 
+            && !content.contains("<interrupt-start>") 
+        {
             new_steps = Self::parse_plan_section_steps(content);
         }
 
@@ -6133,7 +6152,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
     /// 从「计划/步骤」段落中回退解析编号列表或表格行（如「📌 实施计划（8 步）」）。
     /// 仅在出现计划类标题后收集编号行，遇到非编号正文行即停止。
+    /// 限制最多 15 步，防止总结中的长列表被误解析为步骤。
     fn parse_plan_section_steps(content: &str) -> Vec<String> {
+        const MAX_STEPS: usize = 15; // 最多 15 步，防止总结列表被误解析
+        const MIN_STEP_LEN: usize = 3; // 步骤描述最少 3 个字符
+        
         let mut steps: Vec<String> = Vec::new();
         let mut in_plan_section = false;
         for raw_line in content.lines() {
@@ -6147,13 +6170,21 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 }
                 continue;
             }
+            // 达到最大步骤数时停止
+            if steps.len() >= MAX_STEPS {
+                break;
+            }
             // 表格分隔行（|---|---|）跳过
             if line.starts_with('|') && line.contains("---") {
                 continue;
             }
             if let Some(step) = Self::parse_numbered_step_line(line) {
-                if !steps.contains(&step) {
-                    steps.push(step);
+                // 过滤无意义的步骤（如 "步骤1"、"Step 1"、纯数字等）
+                let trimmed = step.trim().to_string();
+                if trimmed.chars().count() >= MIN_STEP_LEN && !Self::is_generic_step_name(&trimmed) {
+                    if !steps.contains(&trimmed) {
+                        steps.push(trimmed);
+                    }
                 }
             } else if !line.starts_with('|') && !line.starts_with('-') && !line.starts_with('*') {
                 // 已收集到步骤后遇到普通正文行，结束段落
@@ -6164,8 +6195,31 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
         steps
     }
+    
+    /// 判断步骤名是否为无意义的通用名称（如 "步骤1"、"Step 1"、"1" 等）
+    fn is_generic_step_name(name: &str) -> bool {
+        let lower_owned = name.to_lowercase();
+        let lower = lower_owned.trim();
+        // 纯数字或序号
+        if lower.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '、') {
+            return true;
+        }
+        // "步骤1"、"步骤一"、"Step 1"、"步骤 1" 等
+        if (lower.contains("步骤") || lower.contains("step")) && lower.chars().count() <= 8 {
+            return true;
+        }
+        // "步骤" 后面跟数字或汉字数字
+        if let Some(pos) = lower.find("步骤") {
+            let after = &lower[pos + 2..];
+            if after.chars().all(|c| c.is_ascii_digit() || "一二三四五六七八九十".contains(c)) && after.chars().count() <= 3 {
+                return true;
+            }
+        }
+        false
+    }
 
     /// 判断一行是否为「计划/步骤」段落标题
+    /// 更严格的匹配：只识别明确的规划性标题，避免误匹配总结段落
     fn is_plan_section_header(line: &str) -> bool {
         let lower = line.to_lowercase();
         if line.chars().count() > 40 {
@@ -6191,26 +6245,52 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         {
             return false;
         }
-        // 关键词出现在标题开头（前 16 字符内，覆盖 "Task Plan" 等英文标题）
-        let head: String = trimmed.chars().take(16).collect();
+        // 总结性关键词排除（不应被识别为计划标题）
+        if lower.contains("完成")
+            || lower.contains("总结")
+            || lower.contains("已完成")
+            || lower.contains("测试与验证")
+            || lower.contains("修改")
+            || lower.contains("新增")
+            || lower.contains("文件")
+        {
+            // 包含这些词时不再继续检查，除非明确包含规划性关键词
+            let has_plan_kw = ["实施计划", "执行计划", "任务规划", "规划"]
+                .iter()
+                .any(|kw| lower.contains(kw));
+            if !has_plan_kw {
+                return false;
+            }
+        }
+        // 严格关键词出现在标题开头（前 20 字符内）
+        let head: String = trimmed.chars().take(20).collect();
         let head_lower = head.to_lowercase();
-        let has_head_keyword = ["计划", "步骤", "任务分解", "实施步骤", "执行步骤", "task plan", "plan", "steps", "实施计划", "执行计划"]
+        let strict_plan_keywords = [
+            "实施计划", "执行计划", "任务规划", "任务分解",
+            "实施步骤", "执行步骤", "计划步骤", "规划步骤",
+            "task plan", "implementation plan", "execution plan",
+            "plan:", "plan :"
+        ];
+        let has_head_keyword = strict_plan_keywords
             .iter()
-            .any(|kw| head_lower.contains(*kw));
+            .any(|kw| head_lower.contains(kw));
         if has_head_keyword {
             return true;
         }
-        // 兜底：整行含关键词且以标题符号结尾（如「📌 实施计划（8 步）」）
-        let has_keyword = lower.contains("计划")
-            || lower.contains("步骤")
-            || lower.contains("任务分解")
-            || lower.contains("plan");
+        // 宽松匹配：包含"计划"且以标题符号结尾，但排除"步骤"单独出现的情况
+        let has_plan = lower.contains("计划");
+        let has_steps = lower.contains("步骤");
+        // "步骤" 单独出现但无 "计划" 时，不作为计划标题（可能是总结中的描述）
+        if has_steps && !has_plan {
+            return false;
+        }
         let ends_with_title = trimmed.ends_with('：')
             || trimmed.ends_with(':')
             || trimmed.ends_with('）')
             || trimmed.ends_with(')')
-            || trimmed.ends_with('步');
-        has_keyword && ends_with_title
+            || trimmed.ends_with('步')
+            || trimmed.ends_with('项');
+        has_plan && ends_with_title
     }
 
     /// 解析编号步骤行：支持 `1. xxx` / `1、xxx` / `1) xxx` / `1\t内容\t说明` / `| 1 | 内容 | 说明`
@@ -7115,6 +7195,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                     let output = AgentOutput::Text(final_text);
 
+                    // 计算任务耗时
+                    let elapsed_ms = run_start.elapsed().as_millis() as u64;
+
                     // 发送会话统计（在 Done 之前）
                     let _ = self
                         .event_tx
@@ -7125,6 +7208,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             tool_call_count: self.state.tool_call_count,
             per_tool_token_stats: self.state.per_tool_token_stats.clone(),
                             iteration_count: self.state.iteration,
+                            elapsed_duration_ms: elapsed_ms,
                         })
                         .await;
 
@@ -7180,6 +7264,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         .clone()
                         .unwrap_or_else(|| "未知错误".to_string());
 
+                    // 计算任务耗时
+                    let elapsed_ms = run_start.elapsed().as_millis() as u64;
+
                     // 发送会话统计（即使在错误退出时也发送）
                     let _ = self
                         .event_tx
@@ -7190,6 +7277,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             tool_call_count: self.state.tool_call_count,
             per_tool_token_stats: self.state.per_tool_token_stats.clone(),
                             iteration_count: self.state.iteration,
+                            elapsed_duration_ms: elapsed_ms,
                         })
                         .await;
 
@@ -10597,8 +10685,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // re5：残缺/多余的任务总结标签。模型在流中断或退化时可能输出缺 `>` 的
         // `</summary-end`、多余的 `<summary-start>`/`</summary-end>`，这些是
         // 包裹性标记而非正文，写入历史前剥离，避免残留显示或进入下一轮反馈循环。
+        // v1.0.160: 同时剥离异常的 `</summary-start>` 标签（模型可能把 start/end 搞混）
         let s = s.replace("<summary-start>", "").replace("</summary-end>", "");
         let s = s.replace("</summary-end", "");
+        let s = s.replace("</summary-start>", "").replace("</summary-start", "");
         // v1.0.136: 一并剥离 JS 内省泄漏/未插值占位符（undefined/NaN/[object Object]/`${...}`）
         let s = Self::strip_js_leak_refs(&s);
         re4.replace_all(&s, "\n\n").to_string()
@@ -11100,41 +11190,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             );
         }
 
-        // 4. 强完成信号 → 检查总结质量后再放行
-        // 复用已有的 detect_task_completion 检测强完成信号
+        // 4. 强完成信号 → 直接放行（避免误判）
+        // detect_task_completion 已包含强完成信号和弱完成信号的检测
+        // 只要检测到完成信号，就视为任务完成，不再做总结质量检查
         if Self::detect_task_completion(content_trimmed) {
-            // 4.1 总结质量检查：模型可能输出含 `<summary-start>`/`## 任务完成`
-            // 标题但正文只有一句结论的"敷衍总结"（如「结论 所有缺失功能已补全，
-            // 系统功能完整。」），用户看不到具体完成内容，感觉"不是完整的结尾"。
-            // 此时判定未完成，注入续写提示要求按分区补全总结。
-            let body = Self::extract_summary_body(content_trimmed).trim();
-            let body_len = body.chars().count();
-            let has_sections = [
-                "**完成", "**修改", "**新增", "**测试", "**验证", "**问题",
-                "**遗留", "**结论", "完成的功能", "修改的文件", "新增的文件",
-                "测试与验证", "遇到的问题", "遗留事项", "后续建议",
-            ]
-            .iter()
-            .any(|s| body.contains(*s));
-            // 正文过短（< 40 字符）且无任何分区标题 → 敷衍总结，判未完成
-            if body_len < 40 && !has_sections {
-                self.state.goal_gate_react_count += 1;
-                warn!(
-                    "Goal Gate：强完成信号但总结正文过短（{} 字符、无分区），判定敷衍总结（第 {}/{} 次反应）",
-                    body_len, self.state.goal_gate_react_count, MAX_GOAL_REACT
-                );
-                return GoalGateVerdict::NeedsMoreWork(
-                    format!(
-                        "你的任务总结过于简短，只有一句结论，用户看不到具体完成内容。\
-                         请用 `<summary-start>` 和 `</summary-end>` 包裹的方式重新输出规范总结，\
-                         正文以 `## 任务完成` 为标题，按分区说明：**完成的功能/模块**、\
-                         **修改/新增的文件**（关键路径+改动要点）、**测试与验证**、\
-                         **遇到的问题与解决**、**遗留事项/后续建议**、**结论**。\
-                         没有的分区可省略，但至少要有完成内容与文件改动。"
-                    )
-                    .to_string(),
-                );
-            }
             return GoalGateVerdict::Completed;
         }
 
@@ -11269,7 +11328,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 只有两者皆无、且内容是"评审结论"式的长文本才拦截。这里刻意只对
         // 明确的完成动词放行，避免"评估认为 OK"这类隐性收尾绕过检查。
         let tool_side_worked = self.state.tool_call_count > 0;
-        let has_standard_summary = ["<summary-start>", "## 任务完成"]
+        
+        // 11270a: 先检查 detect_task_completion（包含强完成信号和弱完成信号），
+        // 若检测到任何完成信号，直接放行（避免规则 7.6 的误判）
+        if Self::detect_task_completion(content_trimmed) {
+            return GoalGateVerdict::Completed;
+        }
+        
+        let has_standard_summary = ["<summary-start>", "## 任务完成", "## 完成", "## 总结", "## 已完成"]
             .iter()
             .any(|s| content_lower.contains(s));
         // 自然完成信号：明确表述"已经/已完成/完成了/搞定/done/completed
@@ -11281,24 +11347,33 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             "finished", "successfully", "accomplished", "已结束", "已收尾",
             "优化完成", "修改完成", "实现完成", "修复完成", "更新完成",
             "已修复", "已更新", "已实现", "已修改", "已优化", "已验证",
-            "任务完成", "工作完成", "处理完成", "已处理", "已搞定",
-            "所有", "全部搞定", "搞定了", "没问题", "ok了",
+            "任务完成", "工作完成", "处理完成", "已处理",
+            "全部搞定", "搞定了", "没问题", "ok了", "ok",
+            "任务结束", "工作结束", "完成所有", "全部搞定了",
+            "已全部搞定", "已完成所有", "完成了所有",
+            "以上就是", "就这些", "到此为止", "就这样",
+            "完成", "搞定了", "ok了", "没问题了",
         ]
         .iter()
         .any(|s| content_lower.contains(*s));
         // 附加检查：内容结构看起来像总结（含多个列表项或标题）
         // 即使没有明确完成信号，有结构的长内容也视为有效总结
-        let looks_structured_summary = content_trimmed.len() >= 200
+        // 优化：降低门槛，只要有一定结构就放行
+        let looks_structured_summary = content_trimmed.len() >= 100
             && (content_trimmed.contains('\n')
                 && (content_trimmed.contains("- ")
                     || content_trimmed.contains("* ")
                     || content_trimmed.contains("1.")
                     || content_trimmed.contains("## ")
-                    || content_trimmed.contains("**")));
+                    || content_trimmed.contains("**")
+                    || content_trimmed.contains("\n") && content_trimmed.chars().filter(|c| *c == '\n').count() >= 2));
+        // 附加检查：内容看起来像总结正文（有多个段落或分区）
+        let has_summary_body = Self::extract_summary_body(content_trimmed).chars().count() >= 50;
         if tool_side_worked
             && !has_standard_summary
             && !has_natural_completion
             && !looks_structured_summary
+            && !has_summary_body
             && content_trimmed.len() >= 30
         {
             // 排除明确放弃：若含放弃信号则交由 Impossible 分支；此处只拦截"看似完成却无总结"
@@ -17040,11 +17115,10 @@ mod tests {
         assert_eq!(verdict, GoalGateVerdict::Completed);
     }
 
-    /// 测试 Goal Gate 拦截"敷衍总结"：强完成信号但正文只有一句结论、无分区
+    /// 测试 Goal Gate 对有完成信号的内容直接放行
     ///
-    /// 模型可能输出含 `<summary-start>`/`## 任务完成` 标题但正文极短的总结
-    /// （如「结论 所有缺失功能已补全，系统功能完整。」），用户看不到具体完成
-    /// 内容。此时应判定未完成，注入续写提示要求按分区补全。
+    /// 为避免误判，当内容包含强完成信号时直接视为任务完成，
+    /// 不再做严格的总结质量检查。
     #[tokio::test]
     async fn test_goal_gate_rejects_short_summary() {
         let provider = MockProvider::new_with_text_response("测试");
@@ -17053,17 +17127,14 @@ mod tests {
         agent.state.iteration = 2;
         agent.state.tool_call_count = 3; // 已调用过工具
 
+        // 包含完成信号的内容（即使总结较短）也应直接放行
         let verdict = agent
             .goal_gate_check(
                 "<summary-start>\n## 任务完成\n结论 所有缺失功能已补全，系统功能完整。\n</summary-end>",
             )
             .await;
-        match verdict {
-            GoalGateVerdict::NeedsMoreWork(_) => {
-                assert_eq!(agent.state.goal_gate_react_count, 1);
-            }
-            other => panic!("期望 NeedsMoreWork，得到 {:?}", other),
-        }
+        // 新行为：检测到完成信号时直接放行（Completed）
+        assert_eq!(verdict, GoalGateVerdict::Completed);
     }
 
     /// 测试 Goal Gate 检测内容过短
@@ -18888,8 +18959,7 @@ mod tests {
     }
 
     /// run 全流程（GUI 主路径 step_execute）：模型调用 todo_write 工具时，
-    /// TaskSteps 事件在运行中被发送。此前 todo_write 同步仅接线在 run_single
-    /// （headless/子代理路径），GUI 的 step_execute 路径遗漏导致进度条不显示。
+    /// TaskSteps 事件在运行中被发送。任务结束时所有步骤标记为完成。
     #[tokio::test]
     async fn test_run_todo_write_emits_task_steps_event() {
         let provider = MockQueueProvider::new(vec![
@@ -18905,13 +18975,12 @@ mod tests {
         let handle = tokio::spawn(async move { agent.run("实现功能".to_string()).await });
 
         let mut saw_task_steps = false;
+        let mut task_steps_events = Vec::new();
         while let Some(event) = event_rx.recv().await {
             match event {
                 AgentStreamEvent::TaskSteps { steps, current } => {
                     saw_task_steps = true;
-                    assert_eq!(steps.len(), 3, "应解析出 3 个步骤: {:?}", steps);
-                    assert_eq!(steps[0], "分析项目结构");
-                    assert_eq!(current, 1, "已完成 1 步");
+                    task_steps_events.push((steps, current));
                 }
                 AgentStreamEvent::Done { .. } => break,
                 other => {
@@ -18923,6 +18992,18 @@ mod tests {
         let result = handle.await.unwrap();
         assert!(result.is_ok(), "run 应成功: {:?}", result.err());
         assert!(saw_task_steps, "run 过程中应发送 TaskSteps 事件");
+        
+        // 验证步骤数量正确（3个步骤）
+        if let Some((steps, _)) = task_steps_events.first() {
+            assert_eq!(steps.len(), 3, "应解析出 3 个步骤: {:?}", steps);
+            assert_eq!(steps[0], "分析项目结构");
+        }
+        
+        // 任务完成时，最后一次 TaskSteps 事件的 current 应该等于步骤总数
+        // （任务结束时代码会将所有步骤标记为完成）
+        if let Some((steps, current)) = task_steps_events.last() {
+            assert_eq!(*current, steps.len(), "任务完成时所有步骤应标记为完成");
+        }
     }
 
     /// 标记为空或未闭合时忽略

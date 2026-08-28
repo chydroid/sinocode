@@ -3393,8 +3393,10 @@ export default function Settings({ onClose }: SettingsProps) {
                     setProviderDialogForm(prev => ({
                       ...prev,
                       provider_type: providerType,
+                      // 自动填充提供商名称（选择类型后，名称默认为提供商名称）
+                      name: providerInfo?.label ?? (providerType === "custom" ? "" : prev.name),
                       available_models: providerInfo?.models ?? [],
-                      base_url: providerInfo?.baseUrl ?? prev.base_url,
+                      base_url: providerInfo?.baseUrl ?? (providerType === "custom" ? "" : prev.base_url),
                     }));
                   }}
                   className="input w-full"

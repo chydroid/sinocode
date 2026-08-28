@@ -1,6 +1,6 @@
 [package]
 name = "cncoder-cli"
-version = "1.0.158"
+version = "1.0.160"
 edition = "2021"
 description = "CnCoder CLI：终端交互界面、命令解析"
 authors = ["CnCoder Team"]

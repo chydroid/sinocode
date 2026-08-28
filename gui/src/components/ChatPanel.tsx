@@ -25,6 +25,7 @@ import {
   FiClock,
   FiDownload,
   FiCopy,
+  FiServer,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -1467,8 +1468,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const projectFilesRef = useRef<RefCandidate[] | null>(null);
   const [selectedModel, setSelectedModel] = useState("");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
+  // 提供商到模型列表的映射（用于分组显示）
+  const [providerModelsMap, setProviderModelsMap] = useState<Map<string, string[]>>(new Map());
   // 底部模型选择下拉框
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
+  // 输入框展开状态（false=默认约5行，true=展开至约12行/400px）
+  const [inputExpanded, setInputExpanded] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
   // 文件编辑工具调用的 Accept/Reject 状态（按 call_id 索引）
   const [toolCallDecisions, setToolCallDecisions] = useState<Map<string, "accepted" | "rejected">>(new Map());
@@ -1847,6 +1852,24 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     return map;
   }, [renderItems]);
 
+  // 按提供商分组的模型列表（用于下拉框分组显示）
+  // 返回 [{ provider: string, models: string[] }] 数组
+  const groupedModels = useMemo(() => {
+    const groups: { provider: string; models: string[] }[] = [];
+    for (const [provider, models] of providerModelsMap) {
+      // 过滤掉已不存在的模型（availableModels 是全集的真子集理论上不会出现此情况，但容错处理）
+      const validModels = models.filter(m => availableModels.includes(m));
+      if (validModels.length > 0) {
+        groups.push({ provider, models: validModels });
+      }
+    }
+    // 如果没有分组信息（providerModelsMap 为空），回退为单一"全部模型"组
+    if (groups.length === 0 && availableModels.length > 0) {
+      groups.push({ provider: "全部模型", models: availableModels });
+    }
+    return groups;
+  }, [providerModelsMap, availableModels]);
+
   // 用户消息轮次变化（新增/加载会话）时，默认高亮最新一轮（最后一个用户消息）的圆点。
   useEffect(() => {
     setActiveDot(Math.max(userMessagePositions.length - 1, -1));
@@ -1856,20 +1879,38 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   useEffect(() => {
     const loadModels = async () => {
       // R12-F18: 使用 allSettled 避免单点失败导致模型列表与配置都无法加载
-      const [modelsResult, cfgResult] = await Promise.allSettled([
+      const [modelsResult, cfgResult, providersResult] = await Promise.allSettled([
         invoke<string[]>("list_available_models"),
         invoke<{ default_model?: string }>("get_config"),
+        invoke<Array<{ name: string; provider_type: string; model: string; available_models: string[]; is_active: boolean; base_url?: string }>>("list_configured_providers"),
       ]);
       if (!isMountedRef.current) return;
       const models = modelsResult.status === "fulfilled" ? modelsResult.value : [];
       const cfg = cfgResult.status === "fulfilled" ? cfgResult.value : {};
+      const providers = providersResult.status === "fulfilled" ? providersResult.value : [];
       if (modelsResult.status === "rejected") {
         console.error("加载模型列表失败:", modelsResult.reason);
       }
       if (cfgResult.status === "rejected") {
         console.error("加载配置失败:", cfgResult.reason);
       }
+      if (providersResult.status === "rejected") {
+        console.error("加载提供商列表失败:", providersResult.reason);
+      }
       setAvailableModels(models);
+
+      // 构建提供商->模型列表映射（用于模型选择下拉框分组显示）
+      const mapping = new Map<string, string[]>();
+      for (const p of providers) {
+        const cleanModels = (p.available_models || []).filter(m => m !== "__cncoder_auto__");
+        if (cleanModels.length > 0) {
+          mapping.set(p.name, cleanModels);
+        } else if (p.model && p.model !== "__cncoder_auto__") {
+          mapping.set(p.name, [p.model]);
+        }
+      }
+      setProviderModelsMap(mapping);
+
       // 仅当默认模型存在于可用列表中时才选中，否则清空
       let initialModel = "";
       if (cfg.default_model === AUTO_MODEL_SELECT) {
@@ -2023,9 +2064,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       // 通知后端恢复会话（skipResume=true 时跳过，用于批量恢复多个标签页）
       if (!skipResume) {
         try {
-          await invoke("resume_session", { sessionId: session.id });
+          const resumeResult = await invoke<{ tokenCount: number }>("resume_session", { sessionId: session.id });
           if (latestLoadSessionIdRef.current !== session.id) return;
           if (!isMountedRef.current) return;
+          
+          // v1.0.159: 使用后端返回的 tokenCount 更新前端状态
+          // 确保切换会话时 Tokens 和 Ctx 正确恢复
+          if (resumeResult?.tokenCount !== undefined && resumeResult.tokenCount > 0) {
+            agent.setTokenCount(resumeResult.tokenCount);
+            const capacity = agent.contextCapacity ?? 300000;
+            if (capacity > 0) {
+              agent.setContextUsage(Math.min(1, resumeResult.tokenCount / capacity));
+            }
+          }
         } catch (e) {
           if (latestLoadSessionIdRef.current !== session.id) return;
           if (!isMountedRef.current) return;
@@ -2700,8 +2751,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     historyNavIndexRef.current = -1;
     const textarea = e.target;
     textarea.style.height = "auto";
-    const minHeight = 88;
-    textarea.style.height = Math.min(Math.max(textarea.scrollHeight, minHeight), 150) + "px";
+    // 根据展开状态调整高度限制：默认 min 88/max 150，展开时 min 200/max 400
+    const minHeight = inputExpanded ? 200 : 88;
+    const maxHeight = inputExpanded ? 400 : 150;
+    textarea.style.height = Math.min(Math.max(textarea.scrollHeight, minHeight), maxHeight) + "px";
 
     // 斜杠命令补全
     if (value.startsWith("/")) {
@@ -3654,6 +3707,30 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               ))}
             </div>
           )}
+          {/* 展开/收起按钮：位于输入框右上角 */}
+          <button
+            type="button"
+            onClick={() => {
+              const newExpanded = !inputExpanded;
+              setInputExpanded(newExpanded);
+              // 切换高度
+              if (textareaRef.current) {
+                textareaRef.current.style.height = "auto";
+                const minHeight = newExpanded ? 200 : 88;
+                const maxHeight = newExpanded ? 400 : 150;
+                textareaRef.current.style.height = Math.min(Math.max(textareaRef.current.scrollHeight, minHeight), maxHeight) + "px";
+              }
+            }}
+            className="absolute top-1 right-1 z-10 p-1 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
+            title={inputExpanded ? "收起输入框" : "展开输入框"}
+            aria-label={inputExpanded ? "收起输入框" : "展开输入框"}
+          >
+            {inputExpanded ? (
+              <FiChevronDown className="w-3.5 h-3.5" />
+            ) : (
+              <FiChevronUp className="w-3.5 h-3.5" />
+            )}
+          </button>
           <textarea
             ref={textareaRef}
             value={input}
@@ -3661,8 +3738,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             placeholder={t("chat.input.placeholder")}
-            rows={4}
-            className="input w-full resize-none pb-9 min-h-[88px]"
+            rows={inputExpanded ? 12 : 4}
+            className={`input w-full resize-none pb-9 pr-7 ${inputExpanded ? "min-h-[200px]" : "min-h-[88px]"}`}
           />
           {/* 底部工具栏：引用 / @ / 图片 / 模型选择 / 发送 */}
           <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between">
@@ -3772,7 +3849,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                       onClick={() => setModelDropdownOpen(false)}
                     />
                     {/* 向上弹出的模型列表 */}
-                    <div className="absolute bottom-full left-0 mb-1 z-50 min-w-[200px] max-h-[240px] overflow-y-auto rounded-lg border border-border bg-surface shadow-lg">
+                    <div className="absolute bottom-full left-0 mb-1 z-50 min-w-[200px] max-h-[260px] overflow-y-auto rounded-lg border border-border bg-surface shadow-lg">
                       {/* "让AI自行选择" 选项（固定在顶部） */}
                       <button
                         key={AUTO_MODEL_SELECT}
@@ -3798,30 +3875,45 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                           {AUTO_MODEL_SELECT_LABEL}
                         </span>
                       </button>
-                      {/* 实际模型列表 */}
-                      {availableModels.map((model) => (
-                        <button
-                          key={model}
-                          type="button"
-                          onClick={() => {
-                            setSelectedModel(model);
-                            setModelDropdownOpen(false);
-                            onModelChange?.(model);
-                            // 选中的模型持久化为默认大模型，下次打开仍保持该默认
-                            invoke("set_config", { key: "default_model", value: model }).catch((e) => {
-                              console.error("持久化默认模型失败:", e);
-                              toast("error", `设置默认模型失败：${String(e)}`, 4000);
-                            });
-                          }}
-                          className={`flex items-center gap-2 w-full px-3 py-1.5 text-left text-xs hover:bg-surface-hover transition-colors ${
-                            model === selectedModel
-                              ? "text-accent font-medium"
-                              : "text-text-secondary"
-                          }`}
-                        >
-                          {model === selectedModel && <FiCheck className="w-3 h-3 flex-shrink-0" />}
-                          <span className="truncate">{model}</span>
-                        </button>
+                      {/* 按提供商分组的模型列表 */}
+                      {groupedModels.map((group, groupIdx) => (
+                        <div key={group.provider}>
+                          {/* 分组标题（非第一个分组时显示分隔线） */}
+                          {groupIdx > 0 && (
+                            <div className="border-t border-border/60 my-0" />
+                          )}
+                          <div className="flex items-center gap-1.5 px-3 py-1 bg-surface-hover/40">
+                            <FiServer className="w-3 h-3 text-text-tertiary" />
+                            <span className="text-[10px] font-medium text-text-tertiary uppercase tracking-wide">
+                              {group.provider}
+                            </span>
+                          </div>
+                          {/* 分组内的模型选项 */}
+                          {group.models.map((model) => (
+                            <button
+                              key={model}
+                              type="button"
+                              onClick={() => {
+                                setSelectedModel(model);
+                                setModelDropdownOpen(false);
+                                onModelChange?.(model);
+                                // 选中的模型持久化为默认大模型，下次打开仍保持该默认
+                                invoke("set_config", { key: "default_model", value: model }).catch((e) => {
+                                  console.error("持久化默认模型失败:", e);
+                                  toast("error", `设置默认模型失败：${String(e)}`, 4000);
+                                });
+                              }}
+                              className={`flex items-center gap-2 w-full px-3 py-1.5 text-left text-xs hover:bg-surface-hover transition-colors ${
+                                model === selectedModel
+                                  ? "text-accent font-medium bg-accent/5"
+                                  : "text-text-secondary"
+                              }`}
+                            >
+                              {model === selectedModel && <FiCheck className="w-3 h-3 flex-shrink-0" />}
+                              <span className="truncate">{model}</span>
+                            </button>
+                          ))}
+                        </div>
                       ))}
                     </div>
                   </>

@@ -68,14 +68,18 @@ export function splitSummaryContent(content: string): { leadIn: string; body: st
 }
 
 /// 移除 LLM 输出包裹总结内容的确定性标志标签，仅保留内部 Markdown
-/// 兼容 `<summary-end>`、`</summary-end>`、`<interrupt-end>`、`</interrupt-end>` 多种写法，
+/// 兼容所有 summary/interrupt 标签变体：
+/// - `<summary-start>`、`</summary-start>`、`<summary-end>`、`</summary-end>`
+/// - `<interrupt-start>`、`</interrupt-start>`、`<interrupt-end>`、`</interrupt-end>`
 /// 且无论标签出现在内容何处都剥离（模型可能在标签前残留引导语或多余内容）。
-/// 同时兼容残缺的结束标签（流中断截断/模型退化缺 `>`），
+/// 同时兼容残缺的标签（流中断截断/模型退化缺 `>`），
 /// 避免残缺标签残留显示在总结正文里。
 export function stripSummaryMarkers(content: string): string {
   return content
-    .replace(/<(?:summary|interrupt)-start>\s*/g, "")
-    .replace(/<\/?(?:summary|interrupt)-end\s*>?\s*/g, "");
+    // 处理所有 summary/interrupt 标签（开始和结束，包括异常的关闭开始标签）
+    .replace(/<\/?(?:summary|interrupt)-(?:start|end)\s*>?\s*/g, "")
+    // 处理可能的残缺标签（没有 > 结尾的情况）
+    .replace(/<\/?(?:summary|interrupt)-(?:start|end)\s*/g, "");
 }
 
 /// 移除总结正文**开头**的「任务完成」标题行（一级/多级 Markdown 标题、加粗、或裸文字行）。

@@ -783,11 +783,25 @@ const DEFAULT_SYSTEM_PROMPT: &str = r#"你是 CnCoder，一个专业的 AI 编�
 4. 搜索无结果：放宽条件
 5. 连续失败2次：停止重试，换工具或说明障碍
 
-## 任务分解
+## 任务规划与进度追踪
 
-简单查询直接回答；代码修改→读取→理解→修改→验证；复杂重构→计划→执行→验证；Bug修复→复现→定位→修复→验证。
+收到非平凡任务时，必须先制定计划再执行：
 
-非平凡任务用 [task-step]步骤名[/task-step] 标记步骤，完成后用 [task-current N] 声明进度。
+1. **先规划后执行**：收到任务后，先用 `todo_write` 工具创建任务清单，每个步骤必须有**具体有意义的名称**（如 "分析项目结构"、"创建用户模型"、"实现登录接口"），禁止使用"步骤1、步骤2"等无意义名称。步骤数应合理（通常 3-8 步）。
+
+2. **规划格式**：
+```
+todo_write({ todos: [
+  { content: "分析项目结构和现有代码", status: "pending", priority: "high" },
+  { content: "创建数据模型和数据库迁移", status: "pending", priority: "high" },
+  { content: "实现核心业务逻辑", status: "pending", priority: "high" },
+  { content: "编写测试并验证", status: "pending", priority: "medium" }
+], merge: false })
+```
+
+3. **执行与更新**：按计划逐步执行，每完成一步立即用 `todo_write` 更新状态为 `completed`，将下一步标记为 `in_progress`。
+
+4. **总结时不要产生新步骤**：任务完成总结中的编号列表（如完成的功能列表）不是新的任务步骤，不要将其解析为进度步骤。
 
 ## 工具调用规范
 

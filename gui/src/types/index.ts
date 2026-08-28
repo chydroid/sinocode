@@ -245,6 +245,7 @@ export interface AgentStreamEvent {
   total_cost_usd?: number;
   tool_call_count?: number;
   iteration_count?: number;
+  elapsed_duration_ms?: number;
 }
 
 // 搜索会话请求

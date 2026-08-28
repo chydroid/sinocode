@@ -271,9 +271,13 @@ export function rebuildDisplayItemsFromEvents(
         flushAssistant();
         // 格式化会话统计：优先使用已有 content（来自会话历史），否则用结构化字段组装
         {
+          const elapsedMs = event.elapsed_duration_ms ?? 0;
+          const elapsedStr = elapsedMs > 0
+            ? `，任务耗时：${Math.floor(elapsedMs / 60000)}分${Math.floor((elapsedMs % 60000) / 1000)}秒`
+            : '';
           const statsContent = event.content
             ? event.content
-            : `📊 本轮对话：输入${(event.total_input_tokens ?? 0).toLocaleString()} / 输出${(event.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(4)}，${event.tool_call_count ?? 0} 次工具调用、${event.iteration_count ?? 0} 轮迭代`;
+            : `📊 本轮对话：输入${(event.total_input_tokens ?? 0).toLocaleString()} / 输出${(event.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(4)}，${event.tool_call_count ?? 0} 次工具调用、${event.iteration_count ?? 0} 轮迭代${elapsedStr}`;
           items.push({ type: "system", content: statsContent });
         }
         break;
@@ -444,6 +448,7 @@ export function appendEvents(
     total_cost_usd: number;
     tool_call_count: number;
     iteration_count: number;
+    elapsed_duration_ms?: number;
   }
 ): { items: ChatDisplayItem[]; streaming: StreamingAssistant | null } {
   const newItems = items.slice();
@@ -639,9 +644,12 @@ export function appendEvents(
               (lastUserIdx === undefined || i > lastUserIdx)
           );
           if (!hasStatsAfterUser) {
+            const elapsedStr = fallbackStats.elapsed_duration_ms && fallbackStats.elapsed_duration_ms > 0
+              ? `，任务耗时：${Math.floor(fallbackStats.elapsed_duration_ms / 60000)}分${Math.floor((fallbackStats.elapsed_duration_ms % 60000) / 1000)}秒`
+              : '';
             newItems.push({
               type: "system",
-              content: `📊 本轮对话：输入${(fallbackStats.total_input_tokens ?? 0).toLocaleString()} / 输出${(fallbackStats.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(fallbackStats.total_cost_usd ?? 0).toFixed(4)}，${fallbackStats.tool_call_count ?? 0} 次工具调用、${fallbackStats.iteration_count ?? 0} 轮迭代`,
+              content: `📊 本轮对话：输入${(fallbackStats.total_input_tokens ?? 0).toLocaleString()} / 输出${(fallbackStats.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(fallbackStats.total_cost_usd ?? 0).toFixed(4)}，${fallbackStats.tool_call_count ?? 0} 次工具调用、${fallbackStats.iteration_count ?? 0} 轮迭代${elapsedStr}`,
             });
           }
         }
@@ -650,9 +658,13 @@ export function appendEvents(
         flushStreaming();
         // 格式化会话统计：优先使用已有 content（来自会话历史），否则用结构化字段组装
         {
+          const elapsedMs = event.elapsed_duration_ms ?? 0;
+          const elapsedStr = elapsedMs > 0
+            ? `，任务耗时：${Math.floor(elapsedMs / 60000)}分${Math.floor((elapsedMs % 60000) / 1000)}秒`
+            : '';
           const statsContent = event.content
             ? event.content
-            : `📊 本轮对话：输入${(event.total_input_tokens ?? 0).toLocaleString()} / 输出${(event.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(4)}，${event.tool_call_count ?? 0} 次工具调用、${event.iteration_count ?? 0} 轮迭代`;
+            : `📊 本轮对话：输入${(event.total_input_tokens ?? 0).toLocaleString()} / 输出${(event.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(4)}，${event.tool_call_count ?? 0} 次工具调用、${event.iteration_count ?? 0} 轮迭代${elapsedStr}`;
           if (statsContent.trim().length >= 2) {
             newItems.push({ type: "system", content: statsContent });
           }

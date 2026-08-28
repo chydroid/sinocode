@@ -16,7 +16,7 @@ use cncoder_core::config::OutputStyle;
 use cncoder_core::convert::tool_to_definition;
 use cncoder_core::dreaming::{DreamingConfig, DreamingEngine};
 use cncoder_core::session_store::SessionStore;
-use cncoder_core::agent::{AgentLoop, AgentLoopConfig, AgentStreamEvent, ApprovalDecision, ReviewDimension, ReviewResult, SimplifyResult};
+use cncoder_core::agent::{AgentLoop, AgentLoopConfig, AgentOutput, AgentStreamEvent, ApprovalDecision, ReviewDimension, ReviewResult, SimplifyResult};
 use cncoder_core::scheduler::TaskScheduler;
 use cncoder_core::slash_commands::SlashCommand;
 use cncoder_models::effort::EffortLevel as AgentEffortLevel;
@@ -957,6 +957,7 @@ impl ReplSession {
         let mut spinner: Option<spinner::Spinner> = None;
         let mut last_token_time = std::time::Instant::now();
         const SPINNER_IDLE_MS: u64 = 2000; // 2秒无输出时显示 spinner
+        let mut has_output_content = false; // 跟踪是否已通过 Token 事件输出内容
 
         while let Some(event) = rx.recv().await {
             // 检查中断标志
@@ -981,6 +982,7 @@ impl ReplSession {
                     print!("{}", text);
                     let _ = std::io::stdout().flush();
                     last_token_time = std::time::Instant::now();
+                    has_output_content = true;
                 }
                 AgentStreamEvent::Thinking { content } => {
                     // 收到 thinking 时停止 spinner
@@ -1010,7 +1012,13 @@ impl ReplSession {
                     }
                     tracing::debug!("[AgentLoop] 状态变更: {} -> {}", from, to);
                 }
-                AgentStreamEvent::InferenceComplete { content: _, has_tool_calls, prompt_tokens, completion_tokens, .. } => {
+                AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, .. } => {
+                    // 如果没有通过 Token 事件输出过内容，且 content 不为空，则显示内容
+                    if !has_output_content && !content.is_empty() {
+                        print!("{}", content);
+                        let _ = std::io::stdout().flush();
+                        has_output_content = true;
+                    }
                     if has_tool_calls {
                         println!("\n[AgentLoop] 推理完成，检测到工具调用");
                     }
@@ -1133,7 +1141,36 @@ impl ReplSession {
                         println!("[审批] 无审批通道，自动拒绝");
                     }
                 }
-                AgentStreamEvent::Done { output: _ } => {
+                AgentStreamEvent::Done { output } => {
+                    // 如果之前没有通过 Token 或 InferenceComplete 输出内容，则显示最终输出
+                    if !has_output_content {
+                        match &output {
+                            AgentOutput::Text(text) => {
+                                if !text.is_empty() {
+                                    println!("{}", text);
+                                }
+                            }
+                            AgentOutput::ToolCalls(calls) => {
+                                if !calls.is_empty() {
+                                    println!("\n[AgentLoop] 任务完成，共调用 {} 个工具", calls.len());
+                                }
+                            }
+                            AgentOutput::ToolResult { tool_name, result, .. } => {
+                                println!("\n[AgentLoop] 工具 {} 执行完成", tool_name);
+                                if result.success {
+                                    if let Some(ref content) = result.content {
+                                        let preview: String = content.chars().take(200).collect();
+                                        println!("  结果: {}", preview);
+                                    }
+                                } else if let Some(ref err) = result.error {
+                                    println!("  错误: {}", err);
+                                }
+                            }
+                            AgentOutput::Error(err) => {
+                                println!("\n[AgentLoop] 错误: {}", err);
+                            }
+                        }
+                    }
                     println!();
                 }
                 AgentStreamEvent::Error(msg) => {
@@ -1193,9 +1230,17 @@ impl ReplSession {
                     println!("\x1b[36m  提醒: {}\x1b[0m", reminder);
                     println!("\x1b[33m  正在注入规则并重试...\x1b[0m");
                 }
-                AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count } => {
-                    println!("\x1b[2m📊 会话统计: {} 入 / {} 出 tokens, ${:.4}, {} 次工具调用, {} 轮迭代\x1b[0m",
-                        total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count);
+                AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count, elapsed_duration_ms } => {
+                    let elapsed_str = if elapsed_duration_ms > 0 {
+                        let total_secs = elapsed_duration_ms / 1000;
+                        let mins = total_secs / 60;
+                        let secs = total_secs % 60;
+                        format!("，任务耗时：{}分{}秒", mins, secs)
+                    } else {
+                        String::new()
+                    };
+                    println!("\x1b[2m📊 会话统计: {} 入 / {} 出 tokens, ${:.4}, {} 次工具调用, {} 轮迭代{}\x1b[0m",
+                        total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count, elapsed_str);
                 }
                 AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
                     if let Some(m) = model_name {
@@ -1216,6 +1261,10 @@ impl ReplSession {
                 }
                 AgentStreamEvent::StreamKeepalive { .. } => {
                     // 流式心跳事件：CLI 无需处理，保持连接活跃即可
+                }
+                AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
+                    let status = if is_error { "❌ 错误" } else { "✅ 成功" };
+                    println!("\n\x1b[2m[{}] {} 执行完成: {}\x1b[0m", status, tool_name, &result[..result.len().min(200)]);
                 }
             }
 
@@ -5573,7 +5622,7 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── 创建模型路由器 ──
-    let router = match config.create_router(&cli.model, cli.oss) {
+    let mut router = match config.create_router(&cli.model, cli.oss) {
         Ok(r) => r,
         Err(e) => {
             println!("[错误] 创建模型路由器失败: {}", e);
@@ -5616,6 +5665,11 @@ async fn main_inner() -> anyhow::Result<()> {
             .map(|p| p.default_model().to_string())
             .unwrap_or_else(|| cli.model.clone())
     };
+
+    // 如果用户指定了模型，设置路由器的 user_override
+    if !cli.model.is_empty() {
+        router.set_user_override(Some(current_model.clone()));
+    }
 
     // ── TUI 模式 ──
     if cli.tui {
