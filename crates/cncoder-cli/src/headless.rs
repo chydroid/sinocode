@@ -170,7 +170,12 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         .model
         .clone()
         .unwrap_or_else(|| app_config.general.default_model.clone());
-    let router = create_headless_router(&app_config, &model_name)?;
+    let mut router = create_headless_router(&app_config, &model_name)?;
+
+    // 如果用户指定了模型（非默认），设置路由器的 user_override
+    if config.model.is_some() {
+        router.set_user_override(Some(model_name.clone()));
+    }
 
     // 4. 创建工具执行器（含检查点回调）
     let plan_mode = config.permission_mode == PermissionMode::Suggest;
@@ -204,11 +209,15 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
     let executor =
         create_headless_executor(plan_mode, skip_approval, &working_dir, checkpoint_callback, plugin_runtime);
 
-    // 5. 获取当前模型名
-    let current_model = router
-        .get_provider(router.default_provider_name().unwrap_or(""))
-        .map(|p| p.default_model().to_string())
-        .unwrap_or(model_name);
+    // 5. 获取当前模型名（优先使用用户指定的模型）
+    let current_model = if config.model.is_some() {
+        model_name.clone()
+    } else {
+        router
+            .get_provider(router.default_provider_name().unwrap_or(""))
+            .map(|p| p.default_model().to_string())
+            .unwrap_or(model_name)
+    };
 
     // 6. 获取工具定义
     let tools: Vec<ToolDefinition> = executor
