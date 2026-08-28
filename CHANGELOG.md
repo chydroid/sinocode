@@ -4,7 +4,20 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.163）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.164）。
+
+## [GUI & CLI 1.0.164] - 2026-08-29
+
+### CLI 修复
+- **`/models` 命令不显示模型名**：仅输出模型提供商，缺失可用模型列表与切换命令示例。根因：`ProviderConfig` 创建后未回填 `available_models`，导致默认模型无法在 Provider 的可用列表中找到。修复：在 `config.rs` 与 `headless.rs` 各 branch 中回填 `provider_config.available_models`。现在 `/models` 与 `models` 子命令会按提供商分组列出全部可用模型，并输出 `/model <名称>` 与 `/set model <名称>` 切换示例。
+- **CLI 路由后卡死无输出**：无论输入什么，只输出 `[路由] 提供商: Ecloud, 模型: minimax-m2.5` 后无下文。根因：路由器的 `available_models` 为空，模型与提供商映射失败，退化为固定默认路由。修复后的默认模型能正确路由到对应提供商（冒烟测试实测：正确路由 SCNet/DeepSeek-V4-Flash、读取文件并输出摘要，无卡死）。
+- **`/diagnostics` 报"未知命令"**：导入内置 `SlashCommand` 分发逻辑，`/diagnostics`、`/verify`、`/security`、`/refactor`、`/explain`、`/optimize`、`/tests`、`/docs`、`/fix`、`/commit` 等此前未被 CLI 分发、会误报"未知命令"的命令现在会被渲染为自然语言指令交由完整 AgentLoop 执行。
+- **`/progress` 也报"未知命令"**：`/progress` 与 `/status` 归为同一 `SlashCommand::Progress`，但 CLI 只有 `/status` 原生实现。修复：为 `/progress` 增加 `/status` 别名，走原生状态展示。
+- **自定义命令被误杀**：未内置识别的 `/xxx` 会被 `SlashCommand::parse` 归为 `Custom`，此前落入"未知命令"分支并被吞掉，导致用户配置的自定义命令无法执行。修复：`Custom` 改为优先走已注册自定义命令的渲染与执行逻辑，未注册才提示未知。
+- **启动确认**：交互模式下未显式指定项目根目录（未用 `--project` 或 config 未设 `project_root`）时，弹出启动确认——询问是否将当前目录作为项目根目录（可输入新路径），并展示安全沙箱网络/严格模式配置。仅标准终端交互会话触发，不影响 headless/单次任务/子命令。
+
+### GUI 修复
+- **ask_user 内容重开后选项消失**：任务中的"需要你确认"卡片在实时流中正常，但关闭 App 重开后卡片显示为空、无可用选项。根因：后端 `get_session`/`resume_session` 反序列化事件时只输出 `arguments` 字段，而前端 `rebuildDisplayItemsFromEvents` 只读取 `tool_args`。修复：后端两处 `ToolCallStarted` 序列化同时输出 `tool_args`；前端改为读取 `tool_args ?? arguments`，保证重开重放时 question 与 options 完整还原。
 
 ## [GUI & CLI 1.0.163] - 2026-08-29
 

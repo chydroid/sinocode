@@ -180,7 +180,9 @@ export function rebuildDisplayItemsFromEvents(
         const callId = event.call_id || "";
         if (toolName === "ask_user") {
           // ask_user 渲染为交互式提问卡片（含选项按钮），不再显示普通工具调用卡片
-          const { question, options } = parseAskUserArgs(event.tool_args);
+          const { question, options } = parseAskUserArgs(
+            (event as any).tool_args ?? (event as any).arguments
+          );
           items.push({
             type: "ask_user",
             call_id: callId,
@@ -495,7 +497,9 @@ export function appendEvents(
         const callId = event.call_id || "";
         if (toolName === "ask_user") {
           // ask_user 渲染为交互式提问卡片（含选项按钮），不再显示普通工具调用卡片
-          const { question, options } = parseAskUserArgs(event.tool_args);
+          const { question, options } = parseAskUserArgs(
+            (event as any).tool_args ?? (event as any).arguments
+          );
           toolIdx.set(callId, newItems.length);
           newItems.push({
             type: "ask_user",

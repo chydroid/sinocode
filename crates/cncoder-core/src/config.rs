@@ -1071,6 +1071,7 @@ fn create_provider_from_entry(
         "openai" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config = ProviderConfig::openai(&key);
+            provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
@@ -1082,6 +1083,7 @@ fn create_provider_from_entry(
         "anthropic" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config = ProviderConfig::anthropic(&key);
+            provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
@@ -1092,6 +1094,7 @@ fn create_provider_from_entry(
         "deepseek" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config = ProviderConfig::deepseek(&key);
+            provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
@@ -1102,6 +1105,7 @@ fn create_provider_from_entry(
         "qwen" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config = ProviderConfig::qwen(&key);
+            provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
@@ -1112,6 +1116,7 @@ fn create_provider_from_entry(
         "zhipu" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let mut provider_config = ProviderConfig::zhipu(&key);
+            provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
@@ -1123,12 +1128,14 @@ fn create_provider_from_entry(
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
             let sk = secret_key.ok_or_else(|| format!("提供商 {} 的 Secret Key 未配置", entry.name))?;
             let mut provider_config = ProviderConfig::wenxin(&key, &sk);
+            provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             Arc::new(WenxinProvider::new(provider_config)
                 .map_err(|e| format!("创建文心提供商 {} 失败: {}", entry.name, e))?)
         }
         "ollama" => {
             let mut provider_config = ProviderConfig::ollama(&entry.model);
+            provider_config.available_models = entry.available_models.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
             }
@@ -1137,6 +1144,7 @@ fn create_provider_from_entry(
         }
         "lmstudio" => {
             let mut provider_config = ProviderConfig::lmstudio(&entry.model);
+            provider_config.available_models = entry.available_models.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
             }
@@ -1177,6 +1185,7 @@ fn create_provider_from_entry(
             // 其他类型默认使用 OpenAI 兼容接口
             let key = api_key.unwrap_or_default();
             let mut provider_config = ProviderConfig::openai(&key);
+            provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();

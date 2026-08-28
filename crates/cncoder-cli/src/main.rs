@@ -4546,7 +4546,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 session.set_effort_level(args);
             }
         }
-        "/status" => {
+        "/status" | "/progress" => {
             session.show_status();
         }
         "/rewind" => {
@@ -5195,7 +5195,44 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         _ => {
             // 检查是否为自定义命令
             let cmd_name = command.strip_prefix('/').unwrap_or(command);
-            if let Some(custom_cmd) = session.custom_commands.iter().find(|c| c.name == cmd_name).cloned() {
+            // 尝试解析为内置 SlashCommand（/diagnostics、/verify、/security、/refactor、
+            // /explain、/optimize、/tests、/docs、/fix、/commit 等 GUI 可用但此前
+            // CLI 未实现分发、会误报"未知命令"的命令）
+            if let Some((slash_cmd, _)) = SlashCommand::parse(command) {
+                // Custom 表示未内置识别的命令（含用户配置的自定义命令）；将其留给
+                // 下方的自定义命令逻辑判断，不能被当作"未知命令"误杀，也不能误触发
+                // 通用 build_prompt 渲染（那样会绕过自定义命令自己的渲染模板）。
+                let is_custom = matches!(&slash_cmd, SlashCommand::Custom(_));
+                if !is_custom {
+                    match &slash_cmd {
+                        // 这组命令 CLI 有专门实现（在其它 match 分支处理），无需走到这里
+                        SlashCommand::Review
+                        | SlashCommand::Test
+                        | SlashCommand::Compact
+                        | SlashCommand::Cost
+                        | SlashCommand::Progress
+                        | SlashCommand::Clear
+                        | SlashCommand::Save
+                        | SlashCommand::Rewind
+                        | SlashCommand::Undo
+                        | SlashCommand::Redo => {
+                            println!("未知命令: {}。输入 /help 查看可用命令", command);
+                        }
+                    // 其余内置命令：渲染为自然语言指令，交给完整 AgentLoop 执行
+                    _ => {
+                        let result = cncoder_core::slash_commands::build_prompt(
+                            &slash_cmd,
+                            args,
+                            None,
+                        );
+                        println!("[{}] 执行中...", slash_cmd.name());
+                        if let Err(e) = session.process_user_message(&result.prompt).await {
+                            println!("[错误] 执行命令 /{} 失败: {}", slash_cmd.name(), e);
+                        }
+                    }
+                }
+                }
+            } else if let Some(custom_cmd) = session.custom_commands.iter().find(|c| c.name == cmd_name).cloned() {
                 let rendered = custom_cmd.render_prompt(args);
                 println!("[自定义命令 /{}] 执行中...", custom_cmd.name);
 
@@ -5444,7 +5481,11 @@ async fn main_inner() -> anyhow::Result<()> {
     };
 
     // ── 确定项目目录（供子命令和主流程使用） ──
-    let project_dir = cli.project
+    // project_dir_explicit：用户是否通过 --project 或 config.general.project_root 显式指定了项目根目录。
+    // 仅在未显式指定时，交互模式下才会弹出启动确认（否则已有明确选择，不应打扰用户）。
+    let project_dir_explicit =
+        cli.project.is_some() || config.general.project_root.is_some();
+    let mut project_dir = cli.project
         .clone()
         .or(config.general.project_root.clone())
         .unwrap_or_else(|| ".".to_string());
@@ -5693,6 +5734,11 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── 创建 REPL 会话 ──
+    // 交互模式启动确认：仅当用户未显式指定项目根目录、且为标准终端（非管道/单次 -m 任务）时，
+    // 询问是否将当前目录作为项目根目录，并展示安全沙箱配置。
+    if !project_dir_explicit && std::io::stdin().is_terminal() && cli.message.is_none() {
+        interactive_startup_confirm(&mut project_dir, &config)?;
+    }
     let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir), cli.max_iterations, plugin_runtime.clone(), cli.verbose);
 
     // ── 加载 MCP 服务器配置 ──
@@ -5888,6 +5934,49 @@ async fn main_inner() -> anyhow::Result<()> {
     // ── 交互模式 ──
     handle_interactive(&mut session).await?;
 
+    Ok(())
+}
+
+/// 交互模式启动确认：询问是否将当前目录作为项目根目录，并展示安全沙箱配置。
+/// 仅在交互式标准终端、且用户未显式指定项目根目录时调用。
+/// 用户拒绝当前目录时允许输入新的项目根目录路径，更新 `project_dir` 后供后续会话使用。
+fn interactive_startup_confirm(project_dir: &mut String, config: &CnCoderConfig) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    // 规范化显示路径（解析 "." 为绝对路径）
+    let project_path = std::path::PathBuf::from(project_dir.as_str());
+    let display_path = std::fs::canonicalize(&project_path)
+        .unwrap_or(project_path)
+        .to_string_lossy()
+        .into_owned();
+
+    println!();
+    println!("{}", cli_color("🔒 启动确认", "\x1b[1;36m"));
+    println!("  项目根目录: {}", display_path);
+
+    print!("  是否将此目录作为项目根目录？[Y/n]: ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let ans = line.trim().to_lowercase();
+    if ans.starts_with('n') {
+        print!("  请输入新的项目根目录路径（Enter 保持当前）: ");
+        std::io::stdout().flush().ok();
+        let mut path = String::new();
+        std::io::stdin().read_line(&mut path)?;
+        let path = path.trim().to_string();
+        if !path.is_empty() {
+            *project_dir = path;
+            println!("  ✓ 已切换项目根目录: {}", project_dir);
+        }
+    }
+
+    // 安全沙箱配置展示（调整请运行 /config 或编辑 config.toml）
+    let net = if config.sandbox.network_enabled { "允许" } else { "禁止" };
+    let strict = if config.sandbox.strict_mode { "开启" } else { "关闭" };
+    println!("  安全沙箱: 网络访问 {}，严格模式 {}", net, strict);
+    println!("  （如需调整: 交互中运行 /config，或修改 config.toml 的 [sandbox]）");
+    println!();
     Ok(())
 }
 

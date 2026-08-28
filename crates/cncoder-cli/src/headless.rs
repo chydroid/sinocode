@@ -506,6 +506,7 @@ fn create_headless_router(config: &CnCoderConfig, model: &str) -> anyhow::Result
                 "openai" => {
                     let key = api_key.unwrap_or_default();
                     let mut pc = ProviderConfig::openai(&key);
+                    pc.available_models = entry.available_models.clone();
                     pc.default_model = entry.model.clone();
                     if let Some(ref base_url) = entry.base_url {
                         pc.base_url = base_url.clone();
@@ -523,6 +524,7 @@ fn create_headless_router(config: &CnCoderConfig, model: &str) -> anyhow::Result
                     );
                     let key = api_key.unwrap_or_default();
                     let mut pc = ProviderConfig::openai(&key);
+                    pc.available_models = entry.available_models.clone();
                     pc.default_model = entry.model.clone();
                     if let Some(ref base_url) = entry.base_url {
                         pc.base_url = base_url.clone();

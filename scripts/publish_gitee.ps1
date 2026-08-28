@@ -1,7 +1,7 @@
-﻿param(
-  [string]$Tag = "v1.0.97",
-  [string]$Version = "1.0.97",
-  [string]$ExeName = "CnCoder_1.0.97_x64-setup.exe"
+param(
+  [string]$Tag = "v1.0.164",
+  [string]$Version = "1.0.164",
+  [string]$ExeName = "CnCoder_1.0.164_x64-setup.exe"
 )
 
 $ErrorActionPreference = "Stop"
