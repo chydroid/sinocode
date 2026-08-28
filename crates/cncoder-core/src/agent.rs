@@ -13680,6 +13680,28 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             crate::event_bus::publish_context_compacted(sid, messages_removed, summary_len);
         }
 
+        // R21-FIX-002: 压缩完成后，注入一个强制继续执行的系统提醒。
+        // 这是为了防止模型在上下文被压缩后"忘记"之前的任务进度，
+        // 直接返回 FinalResponse 导致任务过早结束。
+        // 压缩会丢失大量历史细节（包括已完成的工具调用结果），
+        // 模型可能因此认为"没什么可以继续的了"而停止。
+        // 这里注入一个强提示，明确告诉模型：它之前正在执行多轮复杂任务，
+        // 压缩只是为了适应上下文限制，任务本身还没完成。
+        let forced_continue_msg = r#"<system-reminder>
+你的对话上下文刚刚被自动压缩（因为接近 Token 上限）。
+在压缩之前，你已经执行了多轮工具调用，正在完成一个复杂的编程任务。
+压缩保留了关键摘要和最近的工具结果，但丢失了部分中间历史。
+
+请根据压缩后的摘要和最近的工具结果，继续执行任务。
+不要因为"看不到之前的完整对话"就认为任务已经完成。
+只有当你确认所有用户需求都已满足、所有代码修改都已验证成功后，才可以停止。
+如果还有任何未完成的工作，请继续调用工具完成它。
+</system-reminder>"#;
+        self.messages.push(ChatMessage::user(forced_continue_msg));
+
+        // 重置停止提醒标志，让 should_continue 逻辑可以再次生效
+        self.stop_reminder_injected = false;
+
         // 压缩完成，回到 BuildingPrompt
         self.handle_event(AgentEvent::CompactionComplete).await?;
         Ok(())

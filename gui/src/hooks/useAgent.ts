@@ -628,6 +628,7 @@ export function useAgent() {
     contextCapacity,
     setContextCapacity,
     currentIteration,
+    setCurrentIteration,
     maxIterations,
     taskSteps,
     setTaskSteps,

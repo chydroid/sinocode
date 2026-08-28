@@ -118,6 +118,13 @@ pub struct SessionData {
     /// 确保上下文压缩信息不会丢失，包括：压缩摘要、分层摘要树、压缩次数等。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_snapshot: Option<ContextSnapshot>,
+    /// R21-FIX-004: Agent 运行时迭代计数（用于会话恢复后状态栏 Iter 显示）
+    #[serde(default)]
+    pub iteration_count: usize,
+    /// R21-FIX-001: 工具调用决策状态持久化（call_id → "accepted"/"rejected"）
+    /// 用于关闭 App 后重新打开时恢复 write_file 等工具调用的接受/拒绝状态
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tool_call_decisions: HashMap<String, String>,
 }
 
 // =============================================================================

@@ -719,6 +719,8 @@ impl Session {
             model: self.agent_loop.last_inference_model().map(|s| s.to_string()),
             interrupt_reason: None,
             context_snapshot: Some(self.agent_loop.create_context_snapshot()),
+            iteration_count: self.agent_loop.loop_state().iteration,
+            tool_call_decisions: std::collections::HashMap::new(),
         }
     }
 }

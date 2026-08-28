@@ -3918,6 +3918,12 @@ async fn handle_save_session(session: &ReplSession) {
                 model: None,
                 interrupt_reason: None,
                 context_snapshot: None,
+
+               iteration_count: 0,
+
+
+               tool_call_decisions: std::collections::HashMap::new(),
+
             };
             match serde_json::to_string_pretty(&data) {
                 Ok(json) => {
@@ -3990,6 +3996,12 @@ async fn handle_export_session(session: &ReplSession, args: &str) {
         model: Some(session.current_model.clone()),
         interrupt_reason: None,
         context_snapshot: None,
+
+       iteration_count: 0,
+
+
+       tool_call_decisions: std::collections::HashMap::new(),
+
     };
 
     if use_json {
@@ -6089,6 +6101,12 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
                     model: None,
                     interrupt_reason: None,
                     context_snapshot: None,
+
+                   iteration_count: 0,
+
+
+                   tool_call_decisions: std::collections::HashMap::new(),
+
                 };
                 match store.save_data(&session_data).await {
                     Ok(_) => println!("[会话已自动保存，ID: {}]", session_id),
@@ -7101,6 +7119,7 @@ fn handle_models() -> anyhow::Result<()> {
         // 没有配置 providers，显示默认提供商信息
         println!("  提供商: {} (默认)", config.general.default_provider);
         println!("    默认模型: {}", config.general.default_model);
+        println!("\n切换模型命令: /model <模型名>");
     } else {
         for entry in &config.general.providers {
             println!("  提供商: {} (类型: {})", entry.name, entry.provider_type);
@@ -7108,11 +7127,22 @@ fn handle_models() -> anyhow::Result<()> {
             if let Some(ref base_url) = entry.base_url {
                 println!("    基础 URL: {}", base_url);
             }
+            // R21-CLI-FIX: 显示提供商可用的所有模型
+            if !entry.available_models.is_empty() {
+                println!("    可用模型:");
+                for m in &entry.available_models {
+                    let marker = if m == &entry.model { " (默认)" } else { "" };
+                    println!("      - {}{}", m, marker);
+                }
+            }
         }
     }
 
     println!("\n默认模型: {}", config.general.default_model);
     println!("默认提供商: {}", config.general.default_provider);
+    println!("\n切换模型命令示例:");
+    println!("  /model minimax-m2.5        (设置当前会话使用的模型)");
+    println!("  /set model glm-5-base      (永久修改默认模型)");
     Ok(())
 }
 

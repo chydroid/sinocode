@@ -538,6 +538,10 @@ pub struct AppState {
     pub task_tree: Arc<RwLock<TaskTree>>,
     /// Agent 模式状态机（Build/Plan/Compose/Review/Debug）
     pub mode_state: Arc<RwLock<ModeStateMachine>>,
+    /// R21-FIX-004: 当前会话 Agent 运行时迭代计数（用于保存到 session 以恢复状态栏 Iter）
+    pub current_iteration_count: Arc<RwLock<usize>>,
+    /// R21-FIX-001: 当前会话工具调用决策状态（call_id → "accepted"/"rejected"）
+    pub current_tool_call_decisions: Arc<RwLock<std::collections::HashMap<String, String>>>,
     /// M14: 配置文件热重载监听器（持有 notify watcher，drop 即停止监听）
     /// 通过 `Arc<Mutex<Option<ConfigWatcher>>>` 包装，便于在运行时替换或停止
     pub config_watcher: Arc<std::sync::Mutex<Option<ConfigWatcher>>>,
@@ -752,6 +756,10 @@ impl AppState {
         // 初始化 Agent 模式状态机（默认 Build 模式）
         let mode_state = ModeStateMachine::new();
 
+        // R21-FIX-004/001: 初始化运行时迭代计数和工具决策状态
+        let current_iteration_count = Arc::new(RwLock::new(0usize));
+        let current_tool_call_decisions = Arc::new(RwLock::new(std::collections::HashMap::<String, String>::new()));
+
         // 借鉴 jcode `prune_old_backups`：启动时后台清理过期 .bak 备份（保留 30 天）
         let session_store = Arc::new(session_store);
         session_store.spawn_backup_prune_task(30);
@@ -784,6 +792,8 @@ impl AppState {
             memory_store: Arc::new(RwLock::new(memory_store)),
             task_tree: Arc::new(RwLock::new(task_tree)),
             mode_state: Arc::new(RwLock::new(mode_state)),
+            current_iteration_count: current_iteration_count,
+            current_tool_call_decisions: current_tool_call_decisions,
             config_watcher: Arc::new(std::sync::Mutex::new(None)),
             config_save_mutex: Arc::new(tokio::sync::Mutex::new(())),
             app_handle: Arc::new(std::sync::RwLock::new(None)),
@@ -1288,6 +1298,8 @@ async fn persist_session_snapshot(
     status: cncoder_core::session::SessionStatus,
     interrupt_reason: Option<String>,
     context_snapshot: Option<Arc<RwLock<Option<cncoder_core::context::ContextSnapshot>>>>,
+    iteration_count: usize,
+    tool_call_decisions: std::collections::HashMap<String, String>,
 ) {
     let now = chrono::Utc::now();
     let messages_snapshot = current_messages.read().await.clone();
@@ -1325,6 +1337,8 @@ async fn persist_session_snapshot(
         model: existing.as_ref().and_then(|d| d.model.clone()),
         interrupt_reason,
         context_snapshot: ctx_snapshot,
+        iteration_count,
+        tool_call_decisions,
     };
     if let Err(e) = session_store.save_data(&session_data).await {
         tracing::warn!("保存会话快照失败: {}", e);
@@ -1459,12 +1473,10 @@ async fn send_message(
                 .as_ref()
                 .and_then(|d| d.agent_loop_state.clone()),
             model: existing_data.as_ref().and_then(|d| d.model.clone()),
-            interrupt_reason: existing_data
-                .as_ref()
-                .and_then(|d| d.interrupt_reason.clone()),
-            context_snapshot: existing_data
-                .as_ref()
-                .and_then(|d| d.context_snapshot.clone()),
+            interrupt_reason: existing_data.as_ref().and_then(|d| d.interrupt_reason.clone()),
+            context_snapshot: existing_data.as_ref().and_then(|d| d.context_snapshot.clone()),
+            iteration_count: *state.current_iteration_count.read().await,
+            tool_call_decisions: state.current_tool_call_decisions.read().await.clone(),
         };
         if let Err(e) = state.session_store.save_data(&session_data).await {
             tracing::warn!("增量保存会话失败（用户消息阶段）: {}", e);
@@ -1927,6 +1939,9 @@ async fn send_message(
     let cancel_token_state = state.cancel_token.clone();
     // 克隆 context_snapshot 的 Arc，供 spawn 内访问最新值
     let context_snapshot_arc = state.context_snapshot.clone();
+    // R21-FIX-004/001: 克隆运行时状态 Arc，供 async move 内部访问（避免 move state）
+    let spawn_iteration_count = state.current_iteration_count.clone();
+    let spawn_tool_call_decisions = state.current_tool_call_decisions.clone();
 
     let handle = tokio::spawn(async move {
         let session_id = session_id_clone.clone();
@@ -2000,6 +2015,9 @@ async fn send_message(
         // 每 2 秒保存一次会话快照，防止 Agent 长时间运行期间断电/进程被杀丢失历史
         let mut save_interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
         save_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // R21-FIX-004/001: 为 event_consume 闭包 clone 一份（避免 move 原始变量供后续代码使用）
+        let ec_iteration_count = spawn_iteration_count.clone();
+        let ec_tool_call_decisions = spawn_tool_call_decisions.clone();
         let event_consume = async move {
             if let Some(mut rx) = event_rx {
                 let mut done_rx = done_rx;
@@ -2031,6 +2049,8 @@ async fn send_message(
                     tokio::select! {
                         // 周期增量保存
                         _ = save_interval.tick() => {
+                            let iter = *ec_iteration_count.read().await;
+                            let decisions = ec_tool_call_decisions.read().await.clone();
                             persist_session_snapshot(
                                 save_session_store.clone(),
                                 &session_id,
@@ -2039,6 +2059,8 @@ async fn send_message(
                                 cncoder_core::session::SessionStatus::Running,
                                 None,
                                 Some(save_context_snapshot.clone()),
+                                iter,
+                                decisions,
                             ).await;
                         }
                         // 正常接收事件
@@ -2317,6 +2339,13 @@ async fn send_message(
                                     if !matches!(event, AgentStreamEvent::StateChanged { .. }) {
                                         consume_events.write().await.push(event.clone());
                                     }
+
+                                    // R21-FIX-004: 实时更新当前迭代计数，用于保存到 session 恢复状态栏 Iter
+                                    if let AgentStreamEvent::InferenceStart { iteration, .. } = &event {
+                                        *ec_iteration_count.write().await = *iteration;
+                                    } else if let AgentStreamEvent::SessionStats { iteration_count, .. } = &event {
+                                        *ec_iteration_count.write().await = *iteration_count;
+                                    }
                                 }
                                 None => break, // channel 已关闭
                             }
@@ -2467,6 +2496,8 @@ async fn send_message(
                     model: existing.as_ref().and_then(|d| d.model.clone()),
                     interrupt_reason: existing.as_ref().and_then(|d| d.interrupt_reason.clone()),
                     context_snapshot: ctx_snapshot,
+                    iteration_count: *spawn_iteration_count.read().await,
+                    tool_call_decisions: spawn_tool_call_decisions.read().await.clone(),
                 };
                 if let Err(e) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存会话失败: {}", e);
@@ -2513,6 +2544,8 @@ async fn send_message(
                     model: existing.as_ref().and_then(|d| d.model.clone()),
                     interrupt_reason: existing.as_ref().and_then(|d| d.interrupt_reason.clone()),
                     context_snapshot: ctx_snapshot,
+                    iteration_count: *spawn_iteration_count.read().await,
+                    tool_call_decisions: spawn_tool_call_decisions.read().await.clone(),
                 };
                 if let Err(save_err) = session_store.save_data(&session_data).await {
                     tracing::warn!("保存失败会话失败: {}", save_err);
@@ -2717,6 +2750,8 @@ async fn stop_inference(
         // 保存已产生的会话快照：abort 后最终保存逻辑不会执行，
         // 这里主动保存一次，避免用户中断时已产生的消息/工具事件丢失
         if !session_id.is_empty() {
+            let iter = *state.current_iteration_count.read().await;
+            let decisions = state.current_tool_call_decisions.read().await.clone();
             persist_session_snapshot(
                 state.session_store.clone(),
                 &session_id,
@@ -2725,6 +2760,8 @@ async fn stop_inference(
                 cncoder_core::session::SessionStatus::Running,
                 Some("用户手工中断".to_string()),
                 Some(state.context_snapshot.clone()),
+                iter,
+                decisions,
             )
             .await;
         }
@@ -2938,14 +2975,38 @@ async fn health_check(
                 &model,
                 vec![ModelChatMessage::user("ping")],
             )
-            .with_max_tokens(1);
+            // R21-FIX-003: health_check 使用 max_tokens=1 可能导致某些 OpenAI 兼容提供商
+            // （如 minimax-m2.5、GLM-5-Base 等）拒绝请求或返回异常，
+            // 因为它们对极小 max_tokens 有限制或存在 bug。
+            // 改为 10，与 provider_doctor.rs 中的测试一致，确保兼容性。
+            .with_max_tokens(10);
             match provider.chat(request).await {
-                Ok(_) => Ok(HealthCheckResult {
-                    connected: true,
-                    error: None,
-                    provider: Some(provider_name),
-                    model: Some(model),
-                }),
+                Ok(resp) => {
+                    // R21-FIX-003: 即使请求成功，也检查返回内容是否合理，
+                    // 排除空响应或仅错误信息的情况
+                    let has_valid_content = resp.choices.iter().any(|c| {
+                        c.message.content.as_text().trim().is_empty() == false
+                    });
+                    if has_valid_content {
+                        Ok(HealthCheckResult {
+                            connected: true,
+                            error: None,
+                            provider: Some(provider_name),
+                            model: Some(model),
+                        })
+                    } else {
+                        tracing::warn!(
+                            "健康检查返回空内容 (provider={}, model={})",
+                            provider_name, model
+                        );
+                        Ok(HealthCheckResult {
+                            connected: false,
+                            error: Some("提供商返回了空响应内容".to_string()),
+                            provider: Some(provider_name),
+                            model: Some(model),
+                        })
+                    }
+                }
                 Err(e) => {
                     let err_str = e.to_string();
                     tracing::warn!("健康检查失败 (provider={}, model={}): {}", provider_name, model, err_str);
@@ -6507,6 +6568,12 @@ async fn resume_session(
         });
     }
 
+    // R21-FIX-004/001: 恢复 iteration_count 和 tool_call_decisions 到 AppState
+    {
+        *state.current_iteration_count.write().await = data.iteration_count;
+        *state.current_tool_call_decisions.write().await = data.tool_call_decisions.clone();
+    }
+
     // 计算 token 数量，用于前端恢复 Ctx 显示
     let token_count: usize = data.messages.iter().map(|msg| {
         let text = msg.content.as_text();
@@ -6645,7 +6712,54 @@ async fn resume_session(
         "events": events,
         "interruptReason": data.interrupt_reason,
         "tokenCount": token_count,
+        "iterationCount": data.iteration_count,
+        "toolCallDecisions": data.tool_call_decisions,
     }))
+}
+
+/// R21-FIX-001/004: 保存工具调用决策状态（accept/reject）和迭代计数到当前会话
+/// 前端在用户点击"接受"或"拒绝"后调用，确保持久化到 session 文件
+#[tauri::command]
+async fn save_tool_call_decisions(
+    state: tauri::State<'_, Arc<AppState>>,
+    tool_call_decisions: std::collections::HashMap<String, String>,
+    iteration_count: Option<usize>,
+) -> Result<(), String> {
+    // 更新运行时状态
+    {
+        let mut decisions = state.current_tool_call_decisions.write().await;
+        *decisions = tool_call_decisions.clone();
+    }
+    if let Some(iter) = iteration_count {
+        *state.current_iteration_count.write().await = iter;
+    }
+
+    // 持久化到会话文件
+    let session_id = state
+        .current_session_id
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "无当前会话".to_string())?;
+
+    let mut data = state
+        .session_store
+        .load(&session_id)
+        .await
+        .map_err(|e| format!("加载会话失败: {}", e))?;
+
+    data.tool_call_decisions = tool_call_decisions;
+    if let Some(iter) = iteration_count {
+        data.iteration_count = iter;
+    }
+
+    state
+        .session_store
+        .save_data(&data)
+        .await
+        .map_err(|e| format!("保存会话失败: {}", e))?;
+
+    Ok(())
 }
 
 /// 创建新会话
@@ -6737,6 +6851,8 @@ pub(crate) fn branch_session_data(
         model: source.model.clone(),
         interrupt_reason: None,
         context_snapshot: None,
+        iteration_count: source.iteration_count,
+        tool_call_decisions: source.tool_call_decisions.clone(),
     }
 }
 
@@ -10270,6 +10386,8 @@ pub fn run() {
                                             model: existing.as_ref().and_then(|d| d.model.clone()),
                                             interrupt_reason: existing.as_ref().and_then(|d| d.interrupt_reason.clone()),
                                             context_snapshot: ctx_snapshot,
+                                            iteration_count: existing.as_ref().map(|d| d.iteration_count).unwrap_or(0),
+                                            tool_call_decisions: existing.as_ref().map(|d| d.tool_call_decisions.clone()).unwrap_or_default(),
                                         };
                                         if let Err(e) = session_store.save_data(&session_data).await {
                                             tracing::warn!("窗口关闭时保存会话失败: {}", e);
@@ -10396,6 +10514,7 @@ pub fn run() {
             search_sessions,
             export_session,
             resume_session,
+            save_tool_call_decisions,
             new_session,
             branch_session,
             get_last_session_id,

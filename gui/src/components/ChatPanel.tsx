@@ -2111,10 +2111,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       // 通知后端恢复会话（skipResume=true 时跳过，用于批量恢复多个标签页）
       if (!skipResume) {
         try {
-          const resumeResult = await invoke<{ tokenCount: number }>("resume_session", { sessionId: session.id });
+          const resumeResult = await invoke<{
+            tokenCount: number;
+            iterationCount?: number;
+            toolCallDecisions?: Record<string, string>;
+          }>("resume_session", { sessionId: session.id });
           if (latestLoadSessionIdRef.current !== session.id) return;
           if (!isMountedRef.current) return;
-          
+
           // v1.0.159: 使用后端返回的 tokenCount 更新前端状态
           // 确保切换会话时 Tokens 和 Ctx 正确恢复
           if (resumeResult?.tokenCount !== undefined && resumeResult.tokenCount > 0) {
@@ -2123,6 +2127,22 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             if (capacity > 0) {
               agent.setContextUsage(Math.min(1, resumeResult.tokenCount / capacity));
             }
+          }
+
+          // R21-FIX-004: 恢复 iterationCount 到状态栏
+          if (typeof resumeResult?.iterationCount === "number" && resumeResult.iterationCount > 0) {
+            agent.setCurrentIteration(resumeResult.iterationCount);
+          }
+
+          // R21-FIX-001: 恢复 toolCallDecisions（accept/reject 状态）
+          if (resumeResult?.toolCallDecisions && Object.keys(resumeResult.toolCallDecisions).length > 0) {
+            const decisionsMap = new Map<string, "accepted" | "rejected">();
+            for (const [callId, decision] of Object.entries(resumeResult.toolCallDecisions)) {
+              if (decision === "accepted" || decision === "rejected") {
+                decisionsMap.set(callId, decision);
+              }
+            }
+            setToolCallDecisions(decisionsMap);
           }
         } catch (e) {
           if (latestLoadSessionIdRef.current !== session.id) return;
@@ -3085,14 +3105,38 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
   }, [agent, activeSession.displayItems, activeSessionId, selectedModel, availableModels]);
 
+  // R21-FIX-001: 保存工具调用决策到后端持久化
+  const saveToolCallDecisions = useCallback(
+    async (decisions: Map<string, "accepted" | "rejected">) => {
+      try {
+        const record: Record<string, string> = {};
+        for (const [k, v] of decisions.entries()) {
+          record[k] = v;
+        }
+        await invoke("save_tool_call_decisions", {
+          toolCallDecisions: record,
+          iterationCount: agent.currentIteration,
+        });
+      } catch (e) {
+        console.warn("保存工具决策状态失败:", e);
+      }
+    },
+    [agent.currentIteration]
+  );
+
   // 接受文件修改：仅记录状态（修改已应用到磁盘）
-  const handleAcceptToolCall = useCallback((callId: string) => {
-    setToolCallDecisions((prev) => {
-      const next = new Map(prev);
-      next.set(callId, "accepted");
-      return next;
-    });
-  }, []);
+  const handleAcceptToolCall = useCallback(
+    (callId: string) => {
+      setToolCallDecisions((prev) => {
+        const next = new Map(prev);
+        next.set(callId, "accepted");
+        // R21-FIX-001: 持久化到后端
+        saveToolCallDecisions(next);
+        return next;
+      });
+    },
+    [saveToolCallDecisions]
+  );
 
   // 全部接受文件变更：更新所有文件编辑工具调用的状态为 accepted
   const handleAcceptAllToolCalls = useCallback(() => {
@@ -3107,9 +3151,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           }
         }
       });
+      // R21-FIX-001: 持久化到后端
+      saveToolCallDecisions(next);
       return next;
     });
-  }, [activeSession.displayItems]);
+  }, [activeSession.displayItems, saveToolCallDecisions]);
 
   // 拒绝文件修改：回滚到上一个检查点（即该工具调用之前的状态），并记录状态
   // isRejectingRef 防止双击"Reject"触发两次 rewind_last_checkpoint：
@@ -3144,6 +3190,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         setToolCallDecisions((prev) => {
           const next = new Map(prev);
           next.set(callId, "rejected");
+          // R21-FIX-001: 持久化到后端
+          saveToolCallDecisions(next);
           return next;
         });
         toast("success", result.message);
@@ -3156,7 +3204,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     } finally {
       isRejectingRef.current = false;
     }
-  }, [agent.isRunning, t, toolCallDecisions]);
+  }, [agent.isRunning, t, toolCallDecisions, saveToolCallDecisions]);
 
   // 回退到"本轮聊天之前的状态"（用户消息左侧回退按钮）
   // 对接后端 rewind_to_round：回滚文件 + 截断对话历史到该轮之前，随后重新加载会话。
