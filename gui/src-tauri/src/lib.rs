@@ -585,6 +585,20 @@ struct PreviewServerHandle {
 ///
 /// 打开或恢复项目目录后，将项目根目录加入 `allowed_paths`，使项目内文件操作自动放行
 /// （类似 VS Code 信任当前文件夹）。未设置项目根目录时回退到默认的 `.`。
+/// 格式化数字为千分位字符串（如 1234567 -> "1,234,567"）
+fn fmt_num(n: &u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut result = String::with_capacity(len + len / 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            result.push(',');
+        }
+        result.push(*b as char);
+    }
+    result
+}
 fn build_sandbox_config(network_enabled: bool, strict_mode: bool, project_root: &str) -> SandboxConfig {
     let mut base = SandboxConfig {
         network_enabled,
@@ -6301,7 +6315,7 @@ async fn get_session(
                         } else {
                             String::new()
                         };
-                        serde_json::json!({ "type": "session_stats", "content": format!("📊 本轮对话：输入{} / 输出{} tokens，估费¥{:.4}，{} 次工具调用、{} 轮迭代{}", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count, elapsed_str) })
+                        serde_json::json!({ "type": "session_stats", "content": format!("📊 本轮对话：输入{} / 输出{} tokens，估费¥{:.4}，{} 次工具调用、{} 轮迭代{}", fmt_num(total_input_tokens), fmt_num(total_output_tokens), total_cost_usd, tool_call_count, iteration_count, elapsed_str) })
                     }
                     AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
                         serde_json::json!({ "type": "inference_start", "model_name": model_name, "iteration": iteration })
@@ -6656,7 +6670,7 @@ async fn resume_session(
                         } else {
                             String::new()
                         };
-                        serde_json::json!({ "type": "session_stats", "content": format!("📊 本轮对话：输入{} / 输出{} tokens，估费¥{:.4}，{} 次工具调用、{} 轮迭代{}", total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, iteration_count, elapsed_str) })
+                        serde_json::json!({ "type": "session_stats", "content": format!("📊 本轮对话：输入{} / 输出{} tokens，估费¥{:.4}，{} 次工具调用、{} 轮迭代{}", fmt_num(total_input_tokens), fmt_num(total_output_tokens), total_cost_usd, tool_call_count, iteration_count, elapsed_str) })
                     }
                     AgentStreamEvent::CompactionPerformed { messages_before, messages_after } => {
                         serde_json::json!({ "type": "compaction", "content": format!("上下文压缩: {} -> {} 条消息", messages_before, messages_after) })

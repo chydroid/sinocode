@@ -889,7 +889,7 @@ const AskUserCard = memo(function AskUserCard({
           {item.status === "error" && <span className="text-error">{t("chat.tool.error")}</span>}
         </div>
         <div className="px-3 py-2.5">
-          <p className="text-sm text-text mb-2 leading-relaxed">{item.question || t("chat.ask_user.empty_question")}</p>
+          <div className="text-sm text-text mb-2 leading-relaxed prose-sm"><MarkdownRenderer content={item.question || t("chat.ask_user.empty_question")} preprocess /></div>
           {item.options.length > 0 ? (
             <div className="flex flex-col gap-1.5">
               {item.options.map((opt, i) => (

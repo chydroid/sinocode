@@ -7174,16 +7174,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                 AgentState::Compacting => {
                     self.emit_state_change(AgentState::Compacting);
-                    // R-COMPACT-VISIBLE: 进入压缩状态时给用户明确、可见的提示，
-                    // 避免"上下文超限后界面静默、疑似卡死"的困惑。
-                    // Warning 事件携带有 content，前端会原样展示。
-                    let compact_hint = "上下文接近/超过限制，正在自动压缩上下文并继续执行，请稍候...";
-                    if let Err(_) = self
-                        .event_tx
-                        .try_send(AgentStreamEvent::Warning(compact_hint.to_string()))
-                    {
-                        warn!("上下文压缩提示（事件通道满，降级为日志）: {}", compact_hint);
-                    }
+                    // R-COMPACT-VISIBLE: 压缩提示已由 step_compact() 内部统一发送，
+                    // 此处避免重复（用户只需要看到一句精简的提示）
                     if let Err(e) = self.step_compact().await {
                         let msg = format!("{}", e);
                         error!("Compacting 步骤失败: {}", msg);
@@ -7250,21 +7242,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 current: self.state.task_steps.len(),
                             })
                             .await;
-                    } else if self.state.tool_call_count > 0 || self.state.iteration > 0 {
-                        // 兜底：如果模型没输出明确的任务步骤标记，但有工具调用或迭代，
-                        // 基于迭代次数构建进度步骤，避免前端显示 0/0
-                        let steps_count = self.state.iteration.max(1) as usize;
-                        let steps: Vec<String> = (1..=steps_count)
-                            .map(|i| format!("步骤 {}", i))
-                            .collect();
-                        let _ = self
-                            .event_tx
-                            .send(AgentStreamEvent::TaskSteps {
-                                steps: steps.clone(),
-                                current: steps.len(),
-                            })
-                            .await;
                     }
+                    // 不再生成无意义的兜底步骤（"步骤1、步骤2..."），
+                    // 避免误导用户；前端会正确显示 "0/0 步已完成" 或直接隐藏进度条
 
                     let _ = self
                         .event_tx
@@ -13575,7 +13555,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let _ = self
             .event_tx
             .send(AgentStreamEvent::Warning(
-                "正在执行上下文压缩，可能需要一些时间，请稍候...".to_string(),
+                "正在执行上下文压缩，请稍候...".to_string(),
             ))
             .await;
 

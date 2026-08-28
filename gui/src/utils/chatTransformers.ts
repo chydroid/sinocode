@@ -283,14 +283,12 @@ export function rebuildDisplayItemsFromEvents(
         break;
       case "inference_complete": {
         // 会话历史持久化已剔除 Token 事件（防膨胀），助手正文改由 InferenceComplete.content
-        // 完整承载。这里仅当当前段落未积累正文（无 Token）时用它补全；若 Token 已存在
-        // （旧版文件或流式追加），仍以 Token 为准，避免重复。reasoning 保留已有的思考部分。
+        // 完整承载。即使实时流中 Token 已累积（流式追加路径），也必须用 InferenceComplete.content
+        // 替换，因为 Token 可能因 event_tx 通道满被 try_send 丢弃导致截断，而 InferenceComplete.content
+        // 是后端 collect_stream 完整收集的最终文本，是权威来源。reasoning 保留已有的思考部分。
         const content = event.content || "";
         const pendingReasoning: string[] = currentBuilder?.reasoningParts ?? [];
-        const hasPendingContent = currentBuilder
-          ? currentBuilder.contentParts.join("").trim().length > 0
-          : false;
-        if (content.trim().length >= 2 && !hasPendingContent) {
+        if (content.trim().length >= 2) {
           currentBuilder = {
             contentParts: [content],
             reasoningParts: pendingReasoning,
@@ -685,16 +683,14 @@ export function appendEvents(
         flushStreaming();
         break;
       case "inference_complete": {
-        // 实时流中正文已由 token 事件承载；仅当本批无 token 正文时，
-        // 用 InferenceComplete.content 补全（如 stop_inference 中断时后端生成的总结）
+        // 实时流中正文可能因 event_tx 通道满被 try_send 丢弃导致截断，
+        // InferenceComplete.content 是后端 collect_stream 完整收集的最终文本，是权威来源。
+        // 总是用它替换（而非合并），因为它一定包含所有已发送的 Token 内容。
         const content = event.content || "";
-        const hasPendingContent = currentBuilder
-          ? currentBuilder.contentParts.join("").trim().length > 0
-          : false;
-        if (content.trim().length >= 2 && !hasPendingContent) {
+        if (content.trim().length >= 2) {
           if (!currentBuilder) currentBuilder = { contentParts: [], reasoningParts: [] };
           if (sawToolCall) currentBuilder.likelySummary = true;
-          currentBuilder.contentParts.push(content);
+          currentBuilder.contentParts = [content];
         }
         flushStreaming();
         break;
