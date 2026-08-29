@@ -876,16 +876,22 @@ impl ReplSession {
             self.agent_cancel_token = Some(agent_loop.cancellation_token().clone());
 
             // 并发执行：run_single 在后台运行，process_agent_events 实时消费事件
+            // Agent 完成后通知事件消费者进入“排空模式”。
+            // 注意：event_tx 在 ToolExecutor 中有 clone，event channel 永远不会收到 None，
+            // 若只等 rx.recv() 会永久阻塞 → 交互模式在“[路由]”后卡死无输出的根因。
+            // 用 done 信号在 run_single 结束时唤醒事件消费并退出。
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
             let user_msg_owned = user_message.to_string();
             let agent_handle = tokio::spawn(async move {
                 let result = agent_loop.run_single(user_msg_owned).await;
+                let _ = done_tx.send(());
                 // 将 agent_loop 和结果一起返回，避免丢失
                 (agent_loop, result)
             });
 
             // 实时处理事件流输出（与 run_single 并发）
             if let Some(rx) = event_rx {
-                self.process_agent_events(rx, approval_tx.as_ref()).await;
+                self.process_agent_events(rx, approval_tx.as_ref(), done_rx).await;
             } else {
                 // 没有事件流，仍需等待 agent_handle 完成
                 drop(approval_tx);
@@ -911,6 +917,16 @@ impl ReplSession {
 
                     if !run_result.success {
                         println!("\n[AgentLoop] 执行未成功: {}", run_result.message);
+                    } else {
+                        // run_single 不通过事件流输出推理内容，
+                        // 最终答案保存在 message 中，需在此显式打印，
+                        // 否则交互模式在"[路由]"之后看不到任何回答。
+                        let answer = run_result.message.trim();
+                        if !answer.is_empty() {
+                            println!();
+                            println!("{}", answer);
+                            println!();
+                        }
                     }
 
                     // 显示执行统计
@@ -950,7 +966,7 @@ impl ReplSession {
     /// - ApprovalRequired -> 审批提示
     /// - Done -> 完成通知
     /// - Error -> 错误输出
-    async fn process_agent_events(&self, mut rx: tokio::sync::mpsc::Receiver<AgentStreamEvent>, approval_tx: Option<&tokio::sync::mpsc::Sender<ApprovalDecision>>) {
+    async fn process_agent_events(&self, mut rx: tokio::sync::mpsc::Receiver<AgentStreamEvent>, approval_tx: Option<&tokio::sync::mpsc::Sender<ApprovalDecision>>, mut done_rx: tokio::sync::oneshot::Receiver<()>) {
         use std::io::Write;
 
         // 推理进度指示器：在 token 流式输出间隙显示 spinner
@@ -959,14 +975,26 @@ impl ReplSession {
         const SPINNER_IDLE_MS: u64 = 2000; // 2秒无输出时显示 spinner
         let mut has_output_content = false; // 跟踪是否已通过 Token 事件输出内容
 
-        while let Some(event) = rx.recv().await {
+        'content_loop: loop {
+            tokio::select! {
+                // Agent 已完成：进入排空模式，消费残余事件（2 秒超时）后退出
+                _ = &mut done_rx => {
+                    self.drain_events(&mut rx, &mut spinner, &mut has_output_content).await;
+                    break 'content_loop;
+                }
+                event = rx.recv() => {
+            // 收到事件：
+            let event = match event {
+                Some(ev) => ev,
+                None => break 'content_loop,
+            };
             // 检查中断标志
             if !self.agent_running.load(Ordering::Relaxed) {
                 if let Some(s) = spinner.take() {
                     s.stop();
                 }
                 println!("\n[中断] 推理已取消");
-                break;
+                break 'content_loop;
             }
 
             match event {
@@ -1272,10 +1300,78 @@ impl ReplSession {
             if spinner.is_none() && last_token_time.elapsed().as_millis() as u64 > SPINNER_IDLE_MS {
                 spinner = Some(spinner::Spinner::start("思考中", true));
             }
-        }
+                } // 结束 select 的 rx.recv() 分支
+        } // 结束 tokio::select!
+        } // 结束 content_loop
         // 确保 spinner 在退出时停止
         if let Some(s) = spinner.take() {
             s.stop();
+        }
+    }
+
+    /// Agent 运行完成后排空残余事件。
+    ///
+    /// 由于 event_tx 在 ToolExecutor 中有 clone，channel 永远不会关闭，
+    /// 排空模式用 2 秒超时兜底，消费掉 agent 完成前后尚在队列中的关键事件
+    /// （Token / Error / Done），避免 stdout 遗漏最终输出。
+    async fn drain_events(
+        &self,
+        rx: &mut tokio::sync::mpsc::Receiver<AgentStreamEvent>,
+        spinner: &mut Option<spinner::Spinner>,
+        has_output_content: &mut bool,
+    ) {
+        use std::io::Write;
+        if let Some(s) = spinner.take() {
+            s.stop();
+        }
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await {
+                Ok(Some(event)) => {
+                    match event {
+                    AgentStreamEvent::Token(text) => {
+                        print!("{}", text);
+                        let _ = std::io::stdout().flush();
+                        *has_output_content = true;
+                    }
+                    AgentStreamEvent::Error(msg) => {
+                        println!("\n[AgentLoop] 错误: {}", msg);
+                    }
+                    AgentStreamEvent::Done { output } => {
+                        if !*has_output_content {
+                            match &output {
+                                AgentOutput::Text(text) => {
+                                    if !text.is_empty() {
+                                        println!("{}", text);
+                                    }
+                                }
+                                AgentOutput::ToolCalls(calls) => {
+                                    if !calls.is_empty() {
+                                        println!("\n[AgentLoop] 任务完成，共调用 {} 个工具", calls.len());
+                                    }
+                                }
+                                AgentOutput::ToolResult { tool_name, result, .. } => {
+                                    println!("\n[AgentLoop] 工具 {} 执行完成", tool_name);
+                                    if result.success {
+                                        if let Some(ref content) = result.content {
+                                            let preview: String = content.chars().take(200).collect();
+                                            println!("  结果: {}", preview);
+                                        }
+                                    } else if let Some(ref err) = result.error {
+                                        println!("  错误: {}", err);
+                                    }
+                                }
+                                AgentOutput::Error(err) => {
+                                    println!("\n[AgentLoop] 错误: {}", err);
+                                }
+                            }
+                        }
+                        println!();
+                    }
+                    _ => {} // 其余残余事件无需在 CLI 输出
+                }
+                }
+                _ => break, // channel 关闭或 2 秒超时
+            }
         }
     }
 
