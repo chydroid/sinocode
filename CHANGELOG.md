@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.173] - 2026-08-30
+
+### CLI 增强：最大迭代次数默认提高到 200 / 读取共享配置
+
+CLI 的最大迭代次数原先硬编码默认 50，复杂任务容易过早中止。修复：`--max-iterations` 改为可选参数，未显式指定时优先读取 GUI/CLI 共享配置的 `agent.max_iterations`（用户自定义更高值时采用）；仍为默认值（50）或未配置时，CLI 回落到 200，避免长任务提前结束。[main.rs](file:///e:/develop/cncoder/crates/cncoder-cli/src/main.rs)
+
+### CLI 修复：任务完成后 Token 统计严重不准确
+
+CLI 交互模式的 Token 统计此前依赖字符数估算（`chars.len()/4`），与实际计费偏差大。修复：
+
+- **捕获真实 API usage**。`infer_stream` 在流式消费过程中捕获末块的 `usage`，写入 `last_inference_usage`，由 `run_single` 累加到 `total_input_tokens` / `total_output_tokens`（此前恒为 0）[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
+- **`/cost` 与 `[AgentLoop]` 统计改为按输入/输出精确累加**，不再把 totals 单值错误塞入 prompt_tokens [main.rs](file:///e:/develop/cncoder/crates/cncoder-cli/src/main.rs)
+- **耗时显示单位由 ms 改为秒（保留 1 位小数）**，覆盖 `[AgentLoop]`、`[工具结果]`、工具执行等所有耗时展示点
+
+### CLI 增强：工具调用输出
+
+CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExecuted` 事件定义了但核心从未发送）。修复：`run_single` 的工具执行循环现在发送 `ToolCallStarted`（显示正在执行的工具与参数）与 `ToolExecuted`（携带工具输出内容）事件；CLI 以"工具调用块"形式渲染工具输出（字符安全截断 600 字符，防止 UTF-8 边界 panic），实时可见工具做了什么、返回了什么 [agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) / [main.rs](file:///e:/develop/cncoder/crates/cncoder-cli/src/main.rs)
+
 ## [GUI 1.0.172] - 2026-08-30
 
 ### 严重修复：上下文压缩后任务总结与前面任务不相关 / 任务提前结束

@@ -141,8 +141,12 @@ impl HeadlessEvent {
 pub struct HeadlessResult {
     /// 最终输出
     pub output: String,
-    /// 使用的 Token 数
+    /// 使用的 Token 总数（输入 + 输出）
     pub tokens_used: usize,
+    /// 输入 Token 数
+    pub prompt_tokens: usize,
+    /// 输出 Token 数
+    pub completion_tokens: usize,
     /// 执行的迭代次数
     pub iterations: usize,
     /// 是否成功
@@ -229,7 +233,8 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
 
     // 7. 执行 Agent 循环
     let mut messages = vec![ChatMessage::user(&config.prompt)];
-    let mut total_tokens = 0usize;
+    let mut total_prompt_tokens = 0usize;
+    let mut total_completion_tokens = 0usize;
     let mut iterations = 0usize;
     let mut final_output = String::new();
     let mut success = true;
@@ -265,7 +270,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         request = request.with_max_tokens(effort_max_tokens);
 
         // 推理
-        let (content, tool_calls) = match try_stream_inference(&router, &config.prompt, request)
+        let (content, tool_calls, usage) = match try_stream_inference(&router, &config.prompt, request)
             .await
         {
             Ok(result) => result,
@@ -284,8 +289,15 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         };
         messages.push(assistant_msg);
 
-        // 粗略估算 token 使用量
-        total_tokens += content.chars().count() / 4;
+        // 累加本轮真实 token 用量（优先取 API usage；若接口未返回则回退到字符估算）
+        let prompt_tokens = usage.prompt_tokens as usize;
+        let completion_tokens = usage.completion_tokens as usize;
+        if prompt_tokens > 0 || completion_tokens > 0 {
+            total_prompt_tokens += prompt_tokens;
+            total_completion_tokens += completion_tokens;
+        } else {
+            total_prompt_tokens += content.chars().count() / 4;
+        }
 
         emit_event(
             &HeadlessEvent::InferenceComplete {
@@ -457,7 +469,9 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
     // 输出结果
     let result = HeadlessResult {
         output: final_output.clone(),
-        tokens_used: total_tokens,
+        tokens_used: total_prompt_tokens + total_completion_tokens,
+        prompt_tokens: total_prompt_tokens,
+        completion_tokens: total_completion_tokens,
         iterations,
         success,
         duration_ms,
@@ -474,7 +488,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
             emit_event(
                 &HeadlessEvent::Done {
                     output: final_output,
-                    tokens_used: total_tokens,
+                    tokens_used: total_prompt_tokens + total_completion_tokens,
                     iterations,
                     success,
                     duration_ms,
@@ -599,12 +613,12 @@ fn emit_event(event: &HeadlessEvent, output_format: &OutputFormat) {
     }
 }
 
-/// 尝试流式推理
+/// 尝试流式推理，返回 (内容文本, 工具调用列表, token 用量)
 async fn try_stream_inference(
     router: &ModelRouter,
     user_input: &str,
     request: ChatRequest,
-) -> anyhow::Result<(String, Vec<ToolCall>)> {
+) -> anyhow::Result<(String, Vec<ToolCall>, StreamUsage)> {
     // 尝试流式推理
     match router.route_and_chat_stream(user_input, request.clone()).await {
         Ok(stream) => collect_stream(stream).await,
@@ -614,14 +628,31 @@ async fn try_stream_inference(
                 .route_and_chat(user_input, request)
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let usage = StreamUsage {
+                prompt_tokens: response.usage.prompt_tokens,
+                completion_tokens: response.usage.completion_tokens,
+            };
             let choice = response
                 .choices
                 .into_iter()
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("模型返回空响应"))?;
-            Ok((choice.message.content.as_text(), choice.message.tool_calls.unwrap_or_default()))
+            Ok((
+                choice.message.content.as_text(),
+                choice.message.tool_calls.unwrap_or_default(),
+                usage,
+            ))
         }
     }
+}
+
+/// 流式推理的 Token 用量统计
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StreamUsage {
+    /// 累计输入 token
+    pub prompt_tokens: u32,
+    /// 累计输出 token
+    pub completion_tokens: u32,
 }
 
 /// 从流式响应中收集完整内容
@@ -631,14 +662,25 @@ async fn collect_stream(
             + Unpin
             + Send,
     >,
-) -> anyhow::Result<(String, Vec<ToolCall>)> {
+) -> anyhow::Result<(String, Vec<ToolCall>, StreamUsage)> {
     let mut content = String::new();
     let mut tool_calls_map: std::collections::HashMap<u32, ToolCall> =
         std::collections::HashMap::new();
+    let mut usage = StreamUsage::default();
 
     while let Some(chunk_result) = stream.next().await {
         match chunk_result {
             Ok(chunk) => {
+                // 从流式块的 usage 中累加真实 token 用量（多数 OpenAI 兼容接口
+                // 仅在末块携带完整 usage，其余块为 None，累加非 None 即可得到总数）
+                if let Some(u) = chunk.usage {
+                    if u.prompt_tokens > 0 {
+                        usage.prompt_tokens = u.prompt_tokens;
+                    }
+                    if u.completion_tokens > 0 {
+                        usage.completion_tokens = u.completion_tokens;
+                    }
+                }
                 for choice in chunk.choices {
                     if let Some(token) = choice.delta.content {
                         content.push_str(&token);
@@ -683,7 +725,7 @@ async fn collect_stream(
     tool_calls.sort_by_key(|(idx, _)| *idx);
     let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
 
-    Ok((content, tool_calls))
+    Ok((content, tool_calls, usage))
 }
 
 /// 截断字符串（字符级别，UTF-8 安全）
@@ -745,6 +787,8 @@ mod tests {
         let result = HeadlessResult {
             output: "修复完成".to_string(),
             tokens_used: 1500,
+            prompt_tokens: 1000,
+            completion_tokens: 500,
             iterations: 5,
             success: true,
             duration_ms: 3200,

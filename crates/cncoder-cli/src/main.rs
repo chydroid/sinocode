@@ -297,9 +297,9 @@ pub struct Cli {
     #[arg(short = 'e', long = "effort")]
     pub effort: Option<String>,
 
-    /// 最大迭代次数
-    #[arg(long = "max-iterations", default_value_t = 50)]
-    pub max_iterations: usize,
+    /// 最大迭代次数（默认取 config 的 agent.max_iterations，未配置时回落到 200）
+    #[arg(long = "max-iterations")]
+    pub max_iterations: Option<usize>,
 
     /// 检查更新
     #[arg(long = "check-update", default_value_t = false)]
@@ -1075,8 +1075,10 @@ impl ReplSession {
                     // 同步 AgentLoop 的对话历史到 ReplSession
                     self.messages = returned_agent_loop.messages().to_vec();
 
-                    // 更新 Token 统计
-                    self.total_prompt_tokens += run_result.tokens_used;
+                    // 更新 Token 统计：用 agent 累计的输入/输出 token 精确累加，
+                    // 而非把 totals 单值错误地塞入 prompt_tokens（修复 /cost 统计错乱）
+                    self.total_prompt_tokens += run_result.input_tokens;
+                    self.total_completion_tokens += run_result.output_tokens;
 
                     if !run_result.success {
                         println!("\n[AgentLoop] 执行未成功: {}", run_result.message);
@@ -1093,8 +1095,13 @@ impl ReplSession {
 
                     // 显示执行统计
                     if run_result.tool_call_count > 0 {
-                        println!("[AgentLoop] 工具调用: {} 次, Token: {}, 耗时: {}ms",
-                            run_result.tool_call_count, run_result.tokens_used, run_result.duration_ms);
+                        let secs = run_result.duration_ms as f64 / 1000.0;
+                        println!("[AgentLoop] 工具调用: {} 次, Token(入/出/总): {}/{}/{}, 耗时: {:.1}s",
+                            run_result.tool_call_count,
+                            run_result.input_tokens,
+                            run_result.output_tokens,
+                            run_result.tokens_used,
+                            secs);
                     }
 
                     // 将 AgentLoop 放回，并刷新审批 channel
@@ -1228,9 +1235,9 @@ impl ReplSession {
                 }
                 AgentStreamEvent::ToolCallFinished { call_id: _, tool_name, success, duration_ms } => {
                     if success {
-                        println!("[工具结果] {} 成功 (耗时: {}ms)", tool_name, duration_ms);
+                        println!("[工具结果] {} 成功 (耗时: {:.1}s)", tool_name, duration_ms as f64 / 1000.0);
                     } else {
-                        println!("[工具结果] {} 失败 (耗时: {}ms)", tool_name, duration_ms);
+                        println!("[工具结果] {} 失败 (耗时: {:.1}s)", tool_name, duration_ms as f64 / 1000.0);
                     }
                 }
                 AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, .. } => {
@@ -1465,7 +1472,21 @@ impl ReplSession {
                 }
                 AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
                     let status = if is_error { "❌ 错误" } else { "✅ 成功" };
-                    println!("\n\x1b[2m[{}] {} 执行完成: {}\x1b[0m", status, tool_name, &result[..result.len().min(200)]);
+                    // 工具输出预览：字符安全截断（避免在 UTF-8 多字节字符中间切片 panic）
+                    let preview: String = {
+                        let chars: Vec<char> = result.chars().collect();
+                        if chars.len() > 600 {
+                            let head: String = chars[..600].iter().collect();
+                            format!("{}...（共 {} 字符）", head.trim_end(), chars.len())
+                        } else {
+                            result
+                        }
+                    };
+                    // 换行缩进成"工具调用块"，保持输出可读性
+                    println!("\n\x1b[2m[{status}] {tool_name} 执行完成\x1b[0m");
+                    for line in preview.lines() {
+                        println!("\x1b[90m  │ {}\x1b[0m", line);
+                    }
                 }
             }
 
@@ -1697,7 +1718,7 @@ impl ReplSession {
                 match result {
                     Ok(exec_result) => {
                         if exec_result.success {
-                            println!("[工具结果] 成功 (耗时: {}ms)", exec_result.duration_ms);
+                            println!("[工具结果] 成功 (耗时: {:.1}s)", exec_result.duration_ms as f64 / 1000.0);
                         } else {
                             println!(
                                 "[工具结果] 失败: {}",
@@ -2017,7 +2038,7 @@ impl ReplSession {
             match result {
                 Ok(exec_result) => {
                     if exec_result.success {
-                        println!("  ✅ 成功 (耗时: {}ms)", exec_result.duration_ms);
+                        println!("  ✅ 成功 (耗时: {:.1}s)", exec_result.duration_ms as f64 / 1000.0);
                     } else {
                         println!("  ❌ 失败: {}", exec_result.error.as_deref().unwrap_or("未知错误"));
                     }
@@ -5744,7 +5765,7 @@ async fn main_inner() -> anyhow::Result<()> {
     // R4-BUG-010 修复：校验 max_iterations >= 1。
     // AgentLoopConfig::validate() 禁止 0，但 AgentLoop::new 不调用 validate，
     // 0 会静默通过导致空任务。此处提前拦截，给出明确错误。
-    if cli.max_iterations == 0 {
+    if cli.max_iterations == Some(0) {
         anyhow::bail!("--max-iterations 不能为 0，最小值为 1");
     }
 
@@ -5779,6 +5800,21 @@ async fn main_inner() -> anyhow::Result<()> {
         CnCoderConfig::load_from_file(Path::new(config_path)).unwrap_or_else(|_| CnCoderConfig::load())
     } else {
         CnCoderConfig::load()
+    };
+
+    // ── 解析 CLI 最大迭代次数 ──
+    // 1) 用户显式 --max-iterations 时优先采用；
+    // 2) 否则读取 GUI/CLI 共享配置的 agent.max_iterations（用户已自定义更高值时采用）；
+    // 3) 仍为默认值（50）或未配置时，CLI 回落到 200，避免长任务过早中止。
+    let max_iterations = match cli.max_iterations {
+        Some(n) => n,
+        None => {
+            if config.agent.max_iterations > 50 {
+                config.agent.max_iterations
+            } else {
+                200
+            }
+        }
     };
 
     // ── 确定项目目录（供子命令和主流程使用） ──
@@ -5933,7 +5969,7 @@ async fn main_inner() -> anyhow::Result<()> {
 
         let config = headless::HeadlessConfig {
             prompt,
-            max_iterations: cli.max_iterations,
+            max_iterations,
             permission_mode,
             output_format,
             working_dir: cli.project.clone(),
@@ -6041,7 +6077,7 @@ async fn main_inner() -> anyhow::Result<()> {
     if !project_dir_explicit && std::io::stdin().is_terminal() && cli.message.is_none() {
         interactive_startup_confirm(&mut project_dir, &config)?;
     }
-    let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir), cli.max_iterations, plugin_runtime.clone(), cli.verbose);
+    let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir), max_iterations, plugin_runtime.clone(), cli.verbose);
 
     // ── 加载 MCP 服务器配置 ──
     session.load_mcp_clients().await;

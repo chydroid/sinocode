@@ -1239,8 +1239,12 @@ pub struct RunSingleResult {
     pub message: String,
     /// 工具调用次数
     pub tool_call_count: u64,
-    /// 使用的 Token 数
+    /// 使用的 Token 总数
     pub tokens_used: u64,
+    /// 本次执行累计输入 token
+    pub input_tokens: u64,
+    /// 本次执行累计输出 token
+    pub output_tokens: u64,
     /// 执行耗时（毫秒）
     pub duration_ms: u64,
 }
@@ -4596,6 +4600,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     continue;
                 }
 
+                // 发送工具调用开始事件（CLI/前端据此实时展示正在执行的工具）
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::ToolCallStarted {
+                        call_id: tc.id.clone(),
+                        tool_name: tool_name.clone(),
+                        arguments: tc.function.arguments.clone(),
+                    })
+                    .await;
+
                 // 执行工具
                 let result = self.executor.execute(tool_name, &args).await;
                 match result {
@@ -4653,6 +4667,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         );
                         self.messages.push(ChatMessage::tool_result(&tc.id, &result_content));
 
+                        // 发送工具执行结果事件（包含输出内容，CLI/前端据此展示工具输出）
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::ToolExecuted {
+                                tool_name: tool_name.clone(),
+                                result: result_content.clone(),
+                                is_error: !exec_result.success,
+                            })
+                            .await;
+
                         // 追加工具结果日志
                         self.log_entry(LogEntry::ToolResult {
                             tool_call_id: tc.id.clone(),
@@ -4693,6 +4717,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             &tc.id,
                             err_content.clone(),
                         ));
+
+                        // 发送工具执行结果事件（错误）
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::ToolExecuted {
+                                tool_name: tool_name.clone(),
+                                result: err_content.clone(),
+                                is_error: true,
+                            })
+                            .await;
 
                         if self.is_readonly_tool(tool_name) {
                             // 只读工具异常同样不触发冷却/失败上限（探索性失败）
@@ -4778,6 +4812,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             message: final_message,
             tool_call_count,
             tokens_used: total_tokens,
+            input_tokens: self.state.total_input_tokens,
+            output_tokens: self.state.total_output_tokens,
             duration_ms,
         })
     }
@@ -4789,7 +4825,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 最多重试 `MID_STREAM_MAX_RETRIES` 次（默认 2），避免无限循环。
     /// 重试时追加"继续"指令让模型从断点补全，而非重发整段 prompt。
     async fn infer_stream(
-        &self,
+        &mut self,
         request: ChatRequest,
     ) -> CoreResult<InferResult> {
         const MID_STREAM_MAX_RETRIES: u32 = 2;
@@ -4800,6 +4836,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let mut attempts = 0u32;
 
         loop {
+            // 每次尝试独立捕获流式末块的完整 token 用量（OpenAI 兼容接口多在末块携带 usage）
+            let mut last_usage: Option<cncoder_models::types::Usage> = None;
             // 构建本次尝试的请求：首次用原 request，重试时追加"继续"指令
             let attempt_request = if attempts == 0 {
                 request.clone()
@@ -4879,6 +4917,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     Ok(chunk) => {
                         first_chunk_arrived.store(true, std::sync::atomic::Ordering::Relaxed);
                         waiting_notice.abort();
+                        // 捕获流式块的 usage（多数接口仅末块携带完整 usage，取最后一个非空即可）
+                        if let Some(u) = chunk.usage {
+                            last_usage = Some(u);
+                        }
                         for choice in chunk.choices {
                             if let Some(token) = choice.delta.content {
                                 chunk_content.push_str(&token);
@@ -4926,6 +4968,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     }
                 }
             }
+
+            // 记下本次推理的真实 token 用量供 run 循环统计（累计 input/output 与 /cost）
+            // 优先 API usage 总数，接口未返回时回退到字符估算
+            let usage_total = last_usage
+                .as_ref()
+                .map(|u| (u.prompt_tokens + u.completion_tokens) as u64);
+            self.last_inference_usage = last_usage;
 
             // 借鉴 jcode `OpenAIStreamFailure`：根据错误类型决定是否重试
             if let Some(err) = stream_error {
@@ -4997,7 +5046,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 return Ok(InferResult {
                     content: accumulated_content,
                     tool_calls,
-                    tokens_used: total_tokens,
+                    tokens_used: usage_total.unwrap_or(total_tokens),
                 });
             }
 
@@ -5029,7 +5078,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             return Ok(InferResult {
                 content: accumulated_content,
                 tool_calls,
-                tokens_used: total_tokens,
+                tokens_used: usage_total.unwrap_or(total_tokens),
             });
         }
     }
