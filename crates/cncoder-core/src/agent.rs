@@ -4826,6 +4826,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             if let Some(token) = choice.delta.content {
                                 chunk_content.push_str(&token);
                                 total_tokens += (token.chars().count() as u64).div_ceil(4);
+                                // 流式输出：实时把内容 Token 转发到事件通道，
+                                // 使 CLI 交互模式 / 子代理能边推理边显示，而非等结束后一次性打印
+                                // （与 run() 的 collect_stream 行为一致）。
+                                if let Err(to) = self.event_tx.try_send(AgentStreamEvent::Token(token)) {
+                                    tracing::trace!("Token 事件因通道满被丢弃: {}", to);
+                                }
                             }
                             if let Some(deltas) = choice.delta.tool_calls {
                                 for delta in deltas {

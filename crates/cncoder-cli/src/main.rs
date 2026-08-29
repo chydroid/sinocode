@@ -890,8 +890,9 @@ impl ReplSession {
             });
 
             // 实时处理事件流输出（与 run_single 并发）
+            let mut content_streamed = false; // 推理内容是否已通过事件流实时输出
             if let Some(rx) = event_rx {
-                self.process_agent_events(rx, approval_tx.as_ref(), done_rx).await;
+                content_streamed = self.process_agent_events(rx, approval_tx.as_ref(), done_rx).await;
             } else {
                 // 没有事件流，仍需等待 agent_handle 完成
                 drop(approval_tx);
@@ -917,10 +918,9 @@ impl ReplSession {
 
                     if !run_result.success {
                         println!("\n[AgentLoop] 执行未成功: {}", run_result.message);
-                    } else {
-                        // run_single 不通过事件流输出推理内容，
-                        // 最终答案保存在 message 中，需在此显式打印，
-                        // 否则交互模式在"[路由]"之后看不到任何回答。
+                    } else if !content_streamed {
+                        // 仅当推理内容未通过事件流实时输出时，才在此一次性兜底打印，
+                        // 避免与已流式输出的内容重复。
                         let answer = run_result.message.trim();
                         if !answer.is_empty() {
                             println!();
@@ -966,7 +966,7 @@ impl ReplSession {
     /// - ApprovalRequired -> 审批提示
     /// - Done -> 完成通知
     /// - Error -> 错误输出
-    async fn process_agent_events(&self, mut rx: tokio::sync::mpsc::Receiver<AgentStreamEvent>, approval_tx: Option<&tokio::sync::mpsc::Sender<ApprovalDecision>>, mut done_rx: tokio::sync::oneshot::Receiver<()>) {
+    pub async fn process_agent_events(&self, mut rx: tokio::sync::mpsc::Receiver<AgentStreamEvent>, approval_tx: Option<&tokio::sync::mpsc::Sender<ApprovalDecision>>, mut done_rx: tokio::sync::oneshot::Receiver<()>) -> bool {
         use std::io::Write;
 
         // 推理进度指示器：在 token 流式输出间隙显示 spinner
@@ -1307,6 +1307,8 @@ impl ReplSession {
         if let Some(s) = spinner.take() {
             s.stop();
         }
+        // 返回推理内容是否已通过事件流实时输出，供调用方决定是否兜底打印
+        has_output_content
     }
 
     /// Agent 运行完成后排空残余事件。
