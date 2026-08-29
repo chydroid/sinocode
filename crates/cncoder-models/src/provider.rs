@@ -2589,13 +2589,10 @@ impl GeminiProvider {
         };
         let api_key = self.config.api_key.as_deref().unwrap_or("");
         format!(
-            "{}?alt=sse&key={}",
-            format!(
-                "{}/models/{}:{}",
-                self.config.base_url.trim_end_matches('/'),
-                model,
-                action
-            ),
+            "{}/models/{}:{}?alt=sse&key={}",
+            self.config.base_url.trim_end_matches('/'),
+            model,
+            action,
             api_key
         )
     }
@@ -2782,7 +2779,7 @@ impl GeminiProvider {
             }
         }
 
-        if gen_config.as_object().map_or(true, |o| o.is_empty()) {
+        if gen_config.as_object().is_none_or(|o| o.is_empty()) {
             // 不发送空的 generationConfig
         } else {
             body["generationConfig"] = gen_config;
@@ -2892,8 +2889,8 @@ impl GeminiProvider {
     pub async fn list_models(&self) -> ModelResult<Vec<String>> {
         let api_key = self.config.api_key.as_deref().unwrap_or("");
         let url = format!(
-            "{}?key={}",
-            format!("{}/models", self.config.base_url.trim_end_matches('/')),
+            "{}/models?key={}",
+            self.config.base_url.trim_end_matches('/'),
             api_key
         );
 
@@ -3120,10 +3117,7 @@ impl GeminiSseStream {
             ))));
         }
 
-        let candidates = match parsed["candidates"].as_array() {
-            Some(c) => c,
-            None => return None,
-        };
+        let candidates = parsed["candidates"].as_array()?;
 
         if candidates.is_empty() {
             return None;
@@ -3131,10 +3125,7 @@ impl GeminiSseStream {
 
         let first = &candidates[0];
         let content = &first["content"];
-        let parts = match content["parts"].as_array() {
-            Some(p) => p,
-            None => return None,
-        };
+        let parts = content["parts"].as_array()?;
 
         let mut text_chunks = Vec::new();
         let mut tool_call_chunks: Vec<ToolCallDelta> = Vec::new();

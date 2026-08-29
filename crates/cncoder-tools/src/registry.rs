@@ -408,14 +408,14 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径（必需）。示例: E:/path/to/file.php"},
+                    "file_path": {"type": "string", "description": "文件绝对路径（必需）。示例: E:/path/to/file.php"}, "path": {"type": "string", "description": "文件绝对路径（必需）。示例: E:/path/to/file.php"},
                     "offset": {"type": "integer", "description": "起始行号（0-based，与 start_line 二选一）"},
                     "limit": {"type": "integer", "description": "读取行数"},
                     "start_line": {"type": "integer", "description": "起始行号（1-based，与 offset 二选一）"},
                     "end_line": {"type": "integer", "description": "结束行号（1-based，需与 start_line 搭配）"},
                     "with_hashes": {"type": "boolean", "description": "是否在每行添加内容哈希注释（用于 hash_edit 工具）"}
                 },
-                "required": ["file_path"]
+                "required": []
             })),
         )?;
 
@@ -430,10 +430,10 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径"},
+                    "file_path": {"type": "string", "description": "文件绝对路径"}, "path": {"type": "string", "description": "文件绝对路径"},
                     "content": {"type": "string", "description": "文件内容"}
                 },
-                "required": ["file_path", "content"]
+                "required": ["content"]
             })),
         )?;
 
@@ -448,13 +448,15 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径"},
+                    "file_path": {"type": "string", "description": "文件绝对路径"}, "path": {"type": "string", "description": "文件绝对路径"},
                     "old_str": {"type": "string", "description": "要替换的旧内容"},
+                    "old_string": {"type": "string", "description": "要替换的旧内容（别名: old_str）"},
                     "new_str": {"type": "string", "description": "替换后的新内容"},
+                    "new_string": {"type": "string", "description": "替换后的新内容（别名: new_str）"},
                     "start_line": {"type": "integer", "description": "1-based 行号，用于多匹配时缩小搜索范围"},
                     "replace_all": {"type": "boolean", "description": "是否替换所有匹配（默认 false，多匹配时需配合 start_line 或设为 true）"}
                 },
-                "required": ["file_path", "old_str", "new_str"]
+                "required": ["old_str", "new_str"]
             })),
         )?;
 
@@ -469,9 +471,9 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "要删除的文件绝对路径"}
+                    "file_path": {"type": "string", "description": "要删除的文件绝对路径"}, "path": {"type": "string", "description": "要删除的文件绝对路径"}
                 },
-                "required": ["file_path"]
+                "required": []
             })),
         )?;
 
@@ -493,13 +495,13 @@ impl ToolRegistry {
                             "type": "object",
                             "properties": {
                                 "type": {"type": "string", "enum": ["replace", "insert", "delete", "create"], "description": "操作类型"},
-                                "file_path": {"type": "string", "description": "文件路径（相对于项目根目录）"},
+                                "file_path": {"type": "string", "description": "文件路径（相对于项目根目录）"}, "path": {"type": "string", "description": "文件路径（相对于项目根目录）"},
                                 "old_content": {"type": "string", "description": "要替换的旧内容（replace 操作需要）"},
                                 "new_content": {"type": "string", "description": "替换后的新内容（replace 操作需要）"},
                                 "after": {"type": "string", "description": "插入位置前的内容（insert 操作需要）"},
                                 "content": {"type": "string", "description": "要插入或删除的内容"}
                             },
-                            "required": ["type", "file_path"]
+                            "required": ["type"]
                         }
                     }
                 },
@@ -525,7 +527,7 @@ impl ToolRegistry {
                             "type": "object",
                             "properties": {
                                 "type": {"type": "string", "enum": ["hash_replace", "hash_delete", "hash_insert_after", "hash_insert_before", "hash_replace_range"], "description": "操作类型"},
-                                "file_path": {"type": "string", "description": "文件路径（相对于项目根目录）"},
+                                "file_path": {"type": "string", "description": "文件路径（相对于项目根目录）"}, "path": {"type": "string", "description": "文件路径（相对于项目根目录）"},
                                 "hash": {"type": "string", "description": "目标行哈希（12 字符 hex）"},
                                 "start_hash": {"type": "string", "description": "起始行哈希（hash_replace_range 需要）"},
                                 "end_hash": {"type": "string", "description": "结束行哈希（hash_replace_range 需要）"},
@@ -534,7 +536,7 @@ impl ToolRegistry {
                                 "anchor_hash": {"type": "string", "description": "可选：相邻行哈希，用于哈希冲突时消歧"},
                                 "anchor_position": {"type": "string", "enum": ["before", "after"], "description": "锚点位置：before=锚点在目标行之前，after=锚点在目标行之后"}
                             },
-                            "required": ["type", "file_path"]
+                            "required": ["type"]
                         }
                     }
                 },
@@ -644,11 +646,13 @@ impl ToolRegistry {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "file_path": {"type": "string", "description": "文件绝对路径"},
+                                "file_path": {"type": "string", "description": "文件绝对路径"}, "path": {"type": "string", "description": "文件绝对路径"},
                                 "old_str":  {"type": "string", "description": "要替换的旧内容（在所属文件内必须唯一匹配）"},
-                                "new_str":  {"type": "string", "description": "替换后的新内容"}
+                                "old_string":  {"type": "string", "description": "要替换的旧内容（别名: old_str）"},
+                                "new_str":  {"type": "string", "description": "替换后的新内容"},
+                                "new_string":  {"type": "string", "description": "替换后的新内容（别名: new_str）"}
                             },
-                            "required": ["file_path", "old_str", "new_str"]
+                            "required": ["old_str", "new_str"]
                         }
                     }
                 },
@@ -690,7 +694,9 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "glob 模式，如 **/*.rs"},
-                    "path": {"type": "string", "description": "搜索根目录"}
+                    "query": {"type": "string", "description": "glob 模式（别名: pattern）"},
+                    "search": {"type": "string", "description": "glob 模式（别名: pattern）"},
+                    "path": {"type": "string", "description": "搜索根目录"}, "file_path": {"type": "string", "description": "搜索根目录"}
                 },
                 "required": ["pattern"]
             })),
@@ -708,7 +714,9 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "搜索模式（支持正则表达式）"},
-                    "path": {"type": "string", "description": "搜索路径（文件或目录）"},
+                    "query": {"type": "string", "description": "搜索模式（别名: pattern）"},
+                    "search": {"type": "string", "description": "搜索模式（别名: pattern）"},
+                    "path": {"type": "string", "description": "搜索路径（文件或目录）"}, "file_path": {"type": "string", "description": "搜索路径（文件或目录）"},
                     "glob": {"type": "string", "description": "文件过滤 glob"}
                 },
                 "required": ["pattern"]
@@ -868,6 +876,8 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "搜索查询"},
+                    "pattern": {"type": "string", "description": "搜索查询（别名: query）"},
+                    "search": {"type": "string", "description": "搜索查询（别名: query）"},
                     "num": {"type": "integer", "description": "结果数量", "default": 5}
                 },
                 "required": ["query"]
@@ -938,10 +948,23 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "todos": {"type": "array", "description": "任务列表"},
-                    "merge": {"type": "boolean", "description": "是否合并到现有列表"}
+                    "todos": {
+                        "type": "array",
+                        "description": "任务列表。每个元素是一个对象",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": {"type": "string", "description": "任务描述（推荐）"},
+                                "description": {"type": "string", "description": "任务描述（content 的别名）"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "任务状态"},
+                                "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "优先级"}
+                            },
+                            "required": ["content"]
+                        }
+                    },
+                    "merge": {"type": "boolean", "description": "是否合并到现有列表（默认 false，即全量替换）"}
                 },
-                "required": ["todos", "merge"]
+                "required": ["todos"]
             })),
         )?;
 
@@ -949,7 +972,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "ask_user",
-                "向用户提问。当需要用户决策或澄清时使用。**必须提供选项让用户选择**，不要问开放式问题。",
+                "向用户提问，等待用户回答后继续。可通过 ask_kind 选择交互方式：select=选项单选（默认，需提供 options）、confirm=确认/取消、input=单行文本输入、editor=多行编辑。需要用户做明确决策时用 select/confirm；需要用户提供自由文本或代码时用 input/editor。",
                 ToolCategory::UserInteraction,
                 RiskLevel::Low,
             )
@@ -958,14 +981,26 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "question": {"type": "string", "description": "要问的问题（简洁明了）"},
+                    "ask_kind": {
+                        "type": "string",
+                        "enum": ["select", "confirm", "input", "editor"],
+                        "description": "提问方式：select=选项单选（默认），confirm=确认按钮，input=单行文本输入，editor=多行文本编辑"
+                    },
                     "options": {
                         "type": "array",
-                        "description": "选项列表，每项是供用户选择的具体选项。**必须提供至少2个选项，最后一项为\"其它\"让用户自行输入**",
-                        "items": {"type": "string"},
-                        "minItems": 2
+                        "description": "选项列表（仅 ask_kind=select 时需要），每项是供用户选择的具体选项。最后一项建议为\"其它\"让用户自行输入",
+                        "items": {"type": "string"}
+                    },
+                    "placeholder": {
+                        "type": "string",
+                        "description": "输入框占位提示（ask_kind=input/editor 时使用）"
+                    },
+                    "submission_schema": {
+                        "type": "object",
+                        "description": "结构化回填 schema（可选）。声明用户应填写/选择的字段名与含义，如 {\"field\":\"目标文件路径\",\"field2\":\"实现方案\"}；用户提交后以前后端返回的字段化对象回填。纯文本类提问可省略。"
                     }
                 },
-                "required": ["question", "options"]
+                "required": ["question"]
             })),
         )?;
 
@@ -1001,10 +1036,10 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "目录路径"},
+                    "path": {"type": "string", "description": "目录路径"}, "file_path": {"type": "string", "description": "目录路径"},
                     "recursive": {"type": "boolean", "description": "是否递归列出子目录", "default": false}
                 },
-                "required": ["path"]
+                "required": []
             })),
         )?;
 
@@ -1019,9 +1054,9 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "要创建的目录路径"}
+                    "path": {"type": "string", "description": "要创建的目录路径"}, "file_path": {"type": "string", "description": "要创建的目录路径"}
                 },
-                "required": ["path"]
+                "required": []
             })),
         )?;
 
@@ -1037,7 +1072,9 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "source": {"type": "string", "description": "源文件路径"},
-                    "destination": {"type": "string", "description": "目标文件路径"}
+                    "src": {"type": "string", "description": "源文件路径（别名: source）"},
+                    "destination": {"type": "string", "description": "目标文件路径"},
+                    "dst": {"type": "string", "description": "目标文件路径（别名: destination）"}
                 },
                 "required": ["source", "destination"]
             })),
@@ -1055,7 +1092,9 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "source": {"type": "string", "description": "源文件路径"},
-                    "destination": {"type": "string", "description": "目标文件路径"}
+                    "src": {"type": "string", "description": "源文件路径（别名: source）"},
+                    "destination": {"type": "string", "description": "目标文件路径"},
+                    "dst": {"type": "string", "description": "目标文件路径（别名: destination）"}
                 },
                 "required": ["source", "destination"]
             })),
@@ -1072,9 +1111,9 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件路径"}
+                    "path": {"type": "string", "description": "文件路径"}, "file_path": {"type": "string", "description": "文件路径"}
                 },
-                "required": ["path"]
+                "required": []
             })),
         )?;
 
@@ -1089,11 +1128,12 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件路径（必需）。示例: E:/path/to/file.php"},
+                    "path": {"type": "string", "description": "文件路径（推荐参数名）。示例: E:/path/to/file.php"},
+                    "file_path": {"type": "string", "description": "文件路径（path 的别名，等价使用）。示例: E:/path/to/file.php"},
                     "start_line": {"type": "integer", "description": "起始行号（从 1 开始）。必须使用 start_line 作为参数名"},
                     "end_line": {"type": "integer", "description": "结束行号（包含，1-based）。必须使用 end_line 作为参数名"}
                 },
-                "required": ["path", "start_line", "end_line"]
+                "required": ["start_line", "end_line"]
             })),
         )?;
 
@@ -1111,7 +1151,7 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "count": {"type": "integer", "description": "显示的提交数量", "default": 10},
-                    "path": {"type": "string", "description": "限制到指定路径的提交"}
+                    "path": {"type": "string", "description": "限制到指定路径的提交"}, "file_path": {"type": "string", "description": "限制到指定路径的提交"}
                 }
             })),
         )?;
@@ -1377,8 +1417,10 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "正则表达式搜索模式（别名: query）"},
-                    "path": {"type": "string", "description": "搜索路径（文件或目录）"},
+                    "pattern": {"type": "string", "description": "正则表达式搜索模式"},
+                    "query": {"type": "string", "description": "正则表达式搜索模式（别名: pattern）"},
+                    "search": {"type": "string", "description": "正则表达式搜索模式（别名: pattern）"},
+                    "path": {"type": "string", "description": "搜索路径（文件或目录）"}, "file_path": {"type": "string", "description": "搜索路径（文件或目录）"},
                     "file_pattern": {"type": "string", "description": "文件过滤 glob 模式（别名: include/glob）"},
                     "case_insensitive": {"type": "boolean", "description": "是否忽略大小写", "default": false}
                 },
@@ -1398,7 +1440,7 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "symbol": {"type": "string", "description": "要搜索的符号名称"},
-                    "path": {"type": "string", "description": "搜索路径（文件或目录）"}
+                    "path": {"type": "string", "description": "搜索路径（文件或目录）"}, "file_path": {"type": "string", "description": "搜索路径（文件或目录）"}
                 },
                 "required": ["symbol"]
             })),
@@ -1415,10 +1457,10 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件或目录路径"},
+                    "path": {"type": "string", "description": "文件或目录路径"}, "file_path": {"type": "string", "description": "文件或目录路径"},
                     "file_pattern": {"type": "string", "description": "文件过滤 glob 模式"}
                 },
-                "required": ["path"]
+                "required": []
             })),
         )?;
 
@@ -1434,7 +1476,7 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "项目根目录路径（默认为当前工作目录）"},
+                    "path": {"type": "string", "description": "项目根目录路径（默认为当前工作目录）"}, "file_path": {"type": "string", "description": "项目根目录路径（默认为当前工作目录）"},
                     "max_tokens": {"type": "integer", "description": "输出最大 token 预算（约 4 字符 ≈ 1 token），默认 2000", "default": 2000}
                 }
             })),
@@ -1554,7 +1596,7 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "要查看的路径"}
+                    "path": {"type": "string", "description": "要查看的路径"}, "file_path": {"type": "string", "description": "要查看的路径"}
                 }
             })),
         )?;
@@ -1572,9 +1614,9 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件路径"}
+                    "file_path": {"type": "string", "description": "文件路径"}, "path": {"type": "string", "description": "文件路径"}
                 },
-                "required": ["file_path"]
+                "required": []
             })),
         )?;
 
@@ -1591,12 +1633,14 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "要搜索的文件路径"},
+                    "file_path": {"type": "string", "description": "要搜索的文件路径"}, "path": {"type": "string", "description": "要搜索的文件路径"},
                     "query": {"type": "string", "description": "要搜索的关键词"},
+                    "pattern": {"type": "string", "description": "要搜索的关键词（别名: query）"},
+                    "search": {"type": "string", "description": "要搜索的关键词（别名: query）"},
                     "context_lines": {"type": "integer", "description": "每个匹配周围的上下文行数（默认 3）"},
                     "max_results": {"type": "integer", "description": "最大返回结果数（默认 10）"}
                 },
-                "required": ["file_path", "query"]
+                "required": ["query"]
             })),
         )?;
 
@@ -1613,10 +1657,10 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "要检查或监听的文件/目录路径"},
+                    "path": {"type": "string", "description": "要检查或监听的文件/目录路径"}, "file_path": {"type": "string", "description": "要检查或监听的文件/目录路径"},
                     "duration_secs": {"type": "integer", "description": "监听时长（秒），提供时进入持续监听模式，默认 30，最大 300", "default": 30, "minimum": 1, "maximum": 300}
                 },
-                "required": ["path"]
+                "required": []
             })),
         )?;
 
@@ -1633,11 +1677,11 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "要监听的文件或目录路径"},
+                    "path": {"type": "string", "description": "要监听的文件或目录路径"}, "file_path": {"type": "string", "description": "要监听的文件或目录路径"},
                     "duration_secs": {"type": "integer", "description": "监听时长（秒），默认 30，最大 300", "default": 30, "minimum": 1, "maximum": 300},
                     "recursive": {"type": "boolean", "description": "是否递归监听子目录，默认 true", "default": true}
                 },
-                "required": ["path"]
+                "required": []
             })),
         )?;
 
@@ -1684,9 +1728,9 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "图像文件路径"}
+                    "file_path": {"type": "string", "description": "图像文件路径"}, "path": {"type": "string", "description": "图像文件路径"}
                 },
-                "required": ["file_path"]
+                "required": []
             })),
         )?;
 
@@ -1702,11 +1746,11 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "PDF 文件绝对路径"},
+                    "file_path": {"type": "string", "description": "PDF 文件绝对路径"}, "path": {"type": "string", "description": "PDF 文件绝对路径"},
                     "start_page": {"type": "integer", "description": "起始页码（1-based，可选，默认为第 1 页）"},
                     "end_page": {"type": "integer", "description": "结束页码（1-based，可选，默认为最后一页）"}
                 },
-                "required": ["file_path"]
+                "required": []
             })),
         )?;
 
@@ -1891,7 +1935,7 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "可选：仅检查指定文件（目前按项目整体检查）"}
+                    "file_path": {"type": "string", "description": "可选：仅检查指定文件（目前按项目整体检查）"}, "path": {"type": "string", "description": "可选：仅检查指定文件（目前按项目整体检查）"}
                 }
             })),
         )?;
@@ -2009,12 +2053,12 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["create", "extract"], "description": "操作类型：create=创建压缩包，extract=解压"},
-                    "path": {"type": "string", "description": "create 时为输出压缩包路径，extract 时为输入压缩包路径"},
+                    "path": {"type": "string", "description": "create 时为输出压缩包路径，extract 时为输入压缩包路径"}, "file_path": {"type": "string", "description": "create 时为输出压缩包路径，extract 时为输入压缩包路径"},
                     "format": {"type": "string", "enum": ["zip", "tar", "tar_gz"], "description": "压缩格式"},
                     "source": {"type": "string", "description": "create 时被压缩的目录或文件路径（相对工作目录）"},
                     "dest": {"type": "string", "description": "extract 时解压目标目录路径（相对工作目录）"}
                 },
-                "required": ["action", "path", "format"]
+                "required": ["action", "format"]
             })),
         )?;
 
@@ -2053,10 +2097,10 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["get", "set"], "description": "操作类型：get=查询权限，set=设置权限"},
-                    "path": {"type": "string", "description": "文件路径（相对工作目录）"},
+                    "path": {"type": "string", "description": "文件路径（相对工作目录）"}, "file_path": {"type": "string", "description": "文件路径（相对工作目录）"},
                     "mode": {"type": "string", "description": "set 时必填，Unix 八进制权限字符串如 755、644"}
                 },
-                "required": ["action", "path"]
+                "required": ["action"]
             })),
         )?;
 
@@ -2127,14 +2171,14 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "要生成测试的源文件路径"},
+                    "file_path": {"type": "string", "description": "要生成测试的源文件路径"}, "path": {"type": "string", "description": "要生成测试的源文件路径"},
                     "language": {"type": "string", "description": "语言（auto=自动检测，rust/python/javascript/typescript/go/java）", "default": "auto"},
                     "framework": {"type": "string", "description": "测试框架（auto=自动选择）", "default": "auto"},
                     "include_edge_cases": {"type": "boolean", "description": "是否包含边界条件测试", "default": true},
                     "incremental": {"type": "boolean", "description": "是否增量模式（只生成缺失的测试）", "default": false},
                     "output_file": {"type": "string", "description": "输出文件路径（默认自动生成）"}
                 },
-                "required": ["file_path"]
+                "required": []
             })),
         )?;
 
@@ -2151,14 +2195,14 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "要生成文档的文件或目录路径"},
+                    "path": {"type": "string", "description": "要生成文档的文件或目录路径"}, "file_path": {"type": "string", "description": "要生成文档的文件或目录路径"},
                     "language": {"type": "string", "description": "语言（auto=自动检测，rust/python/javascript/typescript/go）", "default": "auto"},
                     "include_private": {"type": "boolean", "description": "是否包含私有 API", "default": false},
                     "recursive": {"type": "boolean", "description": "是否递归扫描子目录", "default": true},
                     "generate_toc": {"type": "boolean", "description": "是否生成目录", "default": true},
                     "include_docstrings": {"type": "boolean", "description": "是否包含文档注释", "default": true}
                 },
-                "required": ["path"]
+                "required": []
             })),
         )?;
 
@@ -2290,7 +2334,7 @@ impl ToolRegistry {
                     "keyword": {"type": "string", "description": "搜索关键词（search 操作时可选）"},
                     "sort_order": {"type": "string", "enum": ["title", "created_at", "updated_at", "usage_count", "language"], "description": "排序方式（search/list 操作时可选）", "default": "updated_at"},
                     "limit": {"type": "integer", "description": "返回结果数量上限（search/list/popular 操作时可选）"},
-                    "path": {"type": "string", "description": "文件路径（extract/import/export 操作时必需）"},
+                    "path": {"type": "string", "description": "文件路径（extract/import/export 操作时必需）"}, "file_path": {"type": "string", "description": "文件路径（extract/import/export 操作时必需）"},
                     "context": {"type": "string", "description": "AI 上下文描述（prompt 操作时可选）"}
                 },
                 "required": ["action"]

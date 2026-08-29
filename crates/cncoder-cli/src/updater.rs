@@ -549,13 +549,13 @@ pub async fn download_and_install(release: &ReleaseInfo, current_exe: &Path) -> 
     );
 
     // 2. 下载文件
-    let temp_file = download_asset_with_progress(&asset, None).await?;
+    let temp_file = download_asset_with_progress(asset, None).await?;
 
     tracing::info!("下载完成: {}", temp_file.display());
 
     // 3. 验证 SHA256（如果存在对应的 .sha256 文件）
     let sha256_asset = find_sha256_asset(release, &asset.name);
-    if let Some(ref sha_asset) = sha256_asset {
+    if let Some(sha_asset) = sha256_asset {
         tracing::info!("正在验证 SHA256 校验和...");
         let expected_sha256 = download_sha256_checksum(sha_asset).await?;
         verify_sha256_file(&temp_file, &expected_sha256)?;
@@ -597,14 +597,13 @@ fn find_platform_asset(release: &ReleaseInfo) -> anyhow::Result<&AssetInfo> {
     // 如果没有找到平台特定文件，尝试找通用二进制
     for asset in &release.assets {
         let name_lower = asset.name.to_lowercase();
-        if name_lower.ends_with(".exe") || name_lower.contains("cncoder") {
-            if !name_lower.ends_with(".sha256")
+        if (name_lower.ends_with(".exe") || name_lower.contains("cncoder"))
+            && !name_lower.ends_with(".sha256")
                 && !name_lower.ends_with(".sha512")
                 && !name_lower.ends_with(".md5")
             {
                 return Ok(asset);
             }
-        }
     }
 
     anyhow::bail!(

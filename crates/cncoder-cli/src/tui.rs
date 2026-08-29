@@ -1751,11 +1751,10 @@ mod tests {
                         saw_thinking = true;
                     }
                 }
-                AppEvent::StreamToken(t) => {
-                    if t == "最终答案" {
+                AppEvent::StreamToken(t)
+                    if t == "最终答案" => {
                         saw_token = true;
                     }
-                }
                 _ => {}
             }
         }

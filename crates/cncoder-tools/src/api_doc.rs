@@ -36,6 +36,7 @@ pub enum DocLanguage {
 
 impl DocLanguage {
     /// 从字符串解析语言
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "rust" => Some(DocLanguage::Rust),
@@ -461,7 +462,7 @@ fn extract_rust_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
             let return_type = caps.get(4).map(|m| m.as_str().trim().to_string());
             let is_async = line.trim().contains("async fn");
 
-            let is_pub = visibility.as_deref().map_or(false, |v| v.starts_with("pub"));
+            let is_pub = visibility.as_deref().is_some_and(|v| v.starts_with("pub"));
             if !include_private && !is_pub {
                 i += 1;
                 continue;
@@ -493,7 +494,7 @@ fn extract_rust_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
         if let Some(caps) = struct_re.captures(line) {
             let name = caps.get(2).unwrap().as_str().to_string();
             let visibility = caps.get(1).map(|m| m.as_str().trim().to_string());
-            let is_pub = visibility.as_deref().map_or(false, |v| v.starts_with("pub"));
+            let is_pub = visibility.as_deref().is_some_and(|v| v.starts_with("pub"));
 
             if !include_private && !is_pub {
                 i += 1;
@@ -532,7 +533,7 @@ fn extract_rust_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
         if let Some(caps) = enum_re.captures(line) {
             let name = caps.get(2).unwrap().as_str().to_string();
             let visibility = caps.get(1).map(|m| m.as_str().trim().to_string());
-            let is_pub = visibility.as_deref().map_or(false, |v| v.starts_with("pub"));
+            let is_pub = visibility.as_deref().is_some_and(|v| v.starts_with("pub"));
 
             if !include_private && !is_pub {
                 i += 1;
@@ -565,7 +566,7 @@ fn extract_rust_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
         if let Some(caps) = trait_re.captures(line) {
             let name = caps.get(2).unwrap().as_str().to_string();
             let visibility = caps.get(1).map(|m| m.as_str().trim().to_string());
-            let is_pub = visibility.as_deref().map_or(false, |v| v.starts_with("pub"));
+            let is_pub = visibility.as_deref().is_some_and(|v| v.starts_with("pub"));
 
             if !include_private && !is_pub {
                 i += 1;
@@ -597,7 +598,7 @@ fn extract_rust_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
         if let Some(caps) = mod_re.captures(line) {
             let name = caps.get(2).unwrap().as_str().to_string();
             let visibility = caps.get(1).map(|m| m.as_str().trim().to_string());
-            let is_pub = visibility.as_deref().map_or(false, |v| v.starts_with("pub"));
+            let is_pub = visibility.as_deref().is_some_and(|v| v.starts_with("pub"));
 
             if !include_private && !is_pub {
                 i += 1;
@@ -627,7 +628,7 @@ fn extract_rust_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
         if let Some(caps) = type_re.captures(line) {
             let name = caps.get(2).unwrap().as_str().to_string();
             let visibility = caps.get(1).map(|m| m.as_str().trim().to_string());
-            let is_pub = visibility.as_deref().map_or(false, |v| v.starts_with("pub"));
+            let is_pub = visibility.as_deref().is_some_and(|v| v.starts_with("pub"));
 
             if !include_private && !is_pub {
                 i += 1;
@@ -657,7 +658,7 @@ fn extract_rust_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
         if let Some(caps) = const_re.captures(line) {
             let name = caps.get(2).unwrap().as_str().to_string();
             let visibility = caps.get(1).map(|m| m.as_str().trim().to_string());
-            let is_pub = visibility.as_deref().map_or(false, |v| v.starts_with("pub"));
+            let is_pub = visibility.as_deref().is_some_and(|v| v.starts_with("pub"));
 
             if !include_private && !is_pub {
                 i += 1;
@@ -744,6 +745,9 @@ fn extract_rust_struct_fields(lines: &[&str], start_line: usize) -> Vec<ApiField
     let mut i = start_line;
     let mut depth = 0;
     let mut in_block = false;
+    let field_re = regex::Regex::new(
+        r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?(\w+)\s*:\s*(.+?)(?:,|\s*$)"
+    ).unwrap();
 
     while i < lines.len() {
         let line = lines[i];
@@ -766,9 +770,6 @@ fn extract_rust_struct_fields(lines: &[&str], start_line: usize) -> Vec<ApiField
         if in_block && depth > 0 {
             let trimmed = line.trim();
             if !trimmed.is_empty() && !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
-                let field_re = regex::Regex::new(
-                    r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?(\w+)\s*:\s*(.+?)(?:,|\s*$)"
-                ).unwrap();
                 if let Some(caps) = field_re.captures(trimmed) {
                     let name = caps.get(2).unwrap().as_str().to_string();
                     let type_name = caps.get(3).map(|m| m.as_str().trim().trim_end_matches(',').to_string());
@@ -797,6 +798,9 @@ fn extract_rust_enum_variants(lines: &[&str], start_line: usize, _enum_name: &st
     let mut i = start_line;
     let mut depth = 0;
     let mut in_block = false;
+    let variant_re = regex::Regex::new(
+        r"^\s*(\w+)\s*(?:\(([^)]*)\)|\{[^}]*\}|=.+)?,?"
+    ).unwrap();
 
     while i < lines.len() {
         let line = lines[i];
@@ -819,9 +823,6 @@ fn extract_rust_enum_variants(lines: &[&str], start_line: usize, _enum_name: &st
         if in_block && depth > 0 {
             let trimmed = line.trim();
             if !trimmed.is_empty() && !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
-                let variant_re = regex::Regex::new(
-                    r"^\s*(\w+)\s*(?:\(([^)]*)\)|\{[^}]*\}|=.+)?,?"
-                ).unwrap();
                 if let Some(caps) = variant_re.captures(trimmed) {
                     variants.push(caps.get(1).unwrap().as_str().to_string());
                 }
@@ -1275,8 +1276,8 @@ fn extract_jsdoc(lines: &[&str], current_line: usize) -> Option<String> {
                     if !content.is_empty() {
                         doc_lines.push(content);
                     }
-                    for k in (j + 1)..i {
-                        let mid = lines[k].trim();
+                    for line in lines.iter().take(i).skip(j + 1) {
+                        let mid = line.trim();
                         let cleaned = mid.trim_start_matches('*').trim();
                         if !cleaned.is_empty() {
                             doc_lines.push(cleaned);
@@ -1463,7 +1464,7 @@ fn extract_go_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
         // 函数
         if let Some(caps) = fn_re.captures(line) {
             let name = caps.get(3).unwrap().as_str().to_string();
-            let is_exported = name.chars().next().map_or(false, |c| c.is_uppercase());
+            let is_exported = name.chars().next().is_some_and(|c| c.is_uppercase());
             if !include_private && !is_exported {
                 i += 1;
                 continue;
@@ -1501,7 +1502,7 @@ fn extract_go_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
         // 结构体
         if let Some(caps) = struct_re.captures(line) {
             let name = caps.get(1).unwrap().as_str().to_string();
-            let is_exported = name.chars().next().map_or(false, |c| c.is_uppercase());
+            let is_exported = name.chars().next().is_some_and(|c| c.is_uppercase());
             if !include_private && !is_exported {
                 i += 1;
                 continue;
@@ -1533,7 +1534,7 @@ fn extract_go_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
         // 接口
         if let Some(caps) = interface_re.captures(line) {
             let name = caps.get(1).unwrap().as_str().to_string();
-            let is_exported = name.chars().next().map_or(false, |c| c.is_uppercase());
+            let is_exported = name.chars().next().is_some_and(|c| c.is_uppercase());
             if !include_private && !is_exported {
                 i += 1;
                 continue;
@@ -1568,7 +1569,7 @@ fn extract_go_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
                 i += 1;
                 continue;
             }
-            let is_exported = name.chars().next().map_or(false, |c| c.is_uppercase());
+            let is_exported = name.chars().next().is_some_and(|c| c.is_uppercase());
             if !include_private && !is_exported {
                 i += 1;
                 continue;
@@ -1598,7 +1599,7 @@ fn extract_go_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
         // 常量
         if let Some(caps) = const_re.captures(line) {
             let name = caps.get(1).unwrap().as_str().to_string();
-            let is_exported = name.chars().next().map_or(false, |c| c.is_uppercase());
+            let is_exported = name.chars().next().is_some_and(|c| c.is_uppercase());
             if !include_private && !is_exported {
                 i += 1;
                 continue;
@@ -1683,7 +1684,7 @@ fn extract_go_struct_fields(lines: &[&str], start_line: usize) -> Vec<ApiField> 
                 if parts.len() >= 2 {
                     let name = parts[0].trim_end_matches(',').to_string();
                     let type_name = parts[1].trim_end_matches(',').to_string();
-                    let is_exported = name.chars().next().map_or(false, |c| c.is_uppercase());
+                    let is_exported = name.chars().next().is_some_and(|c| c.is_uppercase());
                     fields.push(ApiField {
                         name,
                         type_name: Some(type_name),
@@ -1753,7 +1754,7 @@ pub fn format_doc(symbols: &[ApiSymbol], language: &DocLanguage, config: &ApiDoc
     let mut output = String::new();
 
     // 标题
-    output.push_str(&format!("# API 文档\n\n"));
+    output.push_str("# API 文档\n\n");
     output.push_str(&format!("> 语言: {} | 符号总数: {}\n\n", language.as_str(), symbols.len()));
 
     // 目录
@@ -2403,8 +2404,7 @@ func (s *Server) Start(port int) error {
                 parent: None,
             },
         ];
-        let mut config = ApiDocConfig::default();
-        config.generate_toc = false;
+        let config = ApiDocConfig { generate_toc: false, ..Default::default() };
         let markdown = format_doc(&symbols, &DocLanguage::Rust, &config);
         assert!(!markdown.contains("## 目录"));
     }
@@ -2517,8 +2517,7 @@ pub fn add(a: i32, b: i32) -> i32 {
 }
 "#).unwrap();
 
-        let mut config = ApiDocConfig::default();
-        config.recursive = false;
+        let config = ApiDocConfig { recursive: false, ..Default::default() };
         let generator = ApiDocGenerator::new(config);
         let result = generator.generate_docs(dir.path(), Some("rust")).unwrap();
 
@@ -2543,8 +2542,7 @@ pub fn public_api() -> bool {
 }
 "#).unwrap();
 
-        let mut config = ApiDocConfig::default();
-        config.include_private = true;
+        let config = ApiDocConfig { include_private: true, ..Default::default() };
         let generator = ApiDocGenerator::new(config);
         let result = generator.generate_docs(&file_path, Some("rust")).unwrap();
 
@@ -2589,8 +2587,7 @@ pub fn documented() -> i32 {
 }
 "#).unwrap();
 
-        let mut config = ApiDocConfig::default();
-        config.include_docstrings = false;
+        let config = ApiDocConfig { include_docstrings: false, ..Default::default() };
         let generator = ApiDocGenerator::new(config);
         let result = generator.generate_docs(&file_path, Some("rust")).unwrap();
 

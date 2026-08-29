@@ -1153,6 +1153,23 @@ impl Default for ToolContext {
     }
 }
 
+/// 清洗工具名称，确保只包含 LLM API 允许的字符 `[a-zA-Z0-9_-]`。
+///
+/// 工具名在发送给 LLM API 时必须匹配 `^[a-zA-Z0-9_-]+$` 模式。
+/// 用户配置的 MCP 服务器名（如 `my.server`、`tool:name`）可能包含非法字符，
+/// 此函数将非法字符替换为 `_`，确保工具名始终合法。
+pub fn sanitize_tool_name(name: &str) -> String {
+    let mut sanitized = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            sanitized.push(c);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    sanitized
+}
+
 // =============================================================================
 // 单元测试
 // =============================================================================
@@ -1391,25 +1408,7 @@ mod tests {
     #[test]
     fn test_tool_context_with_stdin_channel() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<StdinInputRequest>();
-        let mut ctx = ToolContext::default();
-        ctx.stdin_request_tx = Some(tx);
+        let ctx = ToolContext { stdin_request_tx: Some(tx), ..Default::default() };
         assert!(ctx.stdin_request_tx.is_some());
     }
-}
-
-/// 清洗工具名称，确保只包含 LLM API 允许的字符 `[a-zA-Z0-9_-]`。
-///
-/// 工具名在发送给 LLM API 时必须匹配 `^[a-zA-Z0-9_-]+$` 模式。
-/// 用户配置的 MCP 服务器名（如 `my.server`、`tool:name`）可能包含非法字符，
-/// 此函数将非法字符替换为 `_`，确保工具名始终合法。
-pub fn sanitize_tool_name(name: &str) -> String {
-    let mut sanitized = String::with_capacity(name.len());
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-            sanitized.push(c);
-        } else {
-            sanitized.push('_');
-        }
-    }
-    sanitized
 }

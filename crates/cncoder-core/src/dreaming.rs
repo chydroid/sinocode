@@ -554,11 +554,9 @@ fn normalize_for_fingerprint(content: &str) -> String {
             while i < chars.len() && chars[i].is_ascii_digit() {
                 i += 1;
             }
-            // 跳过紧跟的 "行"、"line" 等后缀
-            if i < chars.len() && (chars[i] == '行' || chars[i] == ' ') {
-                if chars[i] == '行' {
-                    i += 1;
-                }
+            // 跳过紧随的 "行" 后缀（原条件冗余，已化简）
+            if i < chars.len() && chars[i] == '行' {
+                i += 1;
             }
             continue;
         }

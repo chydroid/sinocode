@@ -102,15 +102,9 @@ pub fn harden_directory(path: impl AsRef<Path>) -> HardenResult {
         for entry in entries.flatten() {
             let entry_path = entry.path();
             if entry_path.is_dir() {
-                match harden_directory(&entry_path) {
-                    HardenResult::Failed(e) => failed.push(format!("{:?}: {}", entry_path, e)),
-                    _ => {}
-                }
+                if let HardenResult::Failed(e) = harden_directory(&entry_path) { failed.push(format!("{:?}: {}", entry_path, e)) }
             } else {
-                match harden_file_owner_only(&entry_path) {
-                    HardenResult::Failed(e) => failed.push(format!("{:?}: {}", entry_path, e)),
-                    _ => {}
-                }
+                if let HardenResult::Failed(e) = harden_file_owner_only(&entry_path) { failed.push(format!("{:?}: {}", entry_path, e)) }
             }
         }
     }

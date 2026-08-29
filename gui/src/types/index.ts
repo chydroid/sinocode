@@ -50,6 +50,7 @@ export interface AppConfig {
   plan_mode: boolean;
   auto_approve_low_risk: boolean;
   max_iterations: number;
+  auto_review: boolean;
   output_style: string;
   agent_effort_level: string;
   custom_instructions: string;

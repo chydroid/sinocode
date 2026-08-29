@@ -44,6 +44,8 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "error"
     | "warning"
     | "done";
+  /** 压缩事件的 LLM 摘要正文（若后端提供），供 ChatPanel 独立展示压缩进度 */
+  summary?: string;
 }
 
 export type AgentApi = ReturnType<typeof useAgent>;
@@ -207,6 +209,7 @@ export function useAgent() {
           model_name: agentEvent.data?.model_name,
           diff_preview: agentEvent.data?.diff_preview,
           tools: agentEvent.data?.tools,
+          summary: agentEvent.data?.summary || agentEvent.data?.compacted_summary,
           total_input_tokens: agentEvent.data?.total_input_tokens,
           total_output_tokens: agentEvent.data?.total_output_tokens,
           total_cost_usd: agentEvent.data?.total_cost_usd,
@@ -607,9 +610,20 @@ export function useAgent() {
     }
   }, []);
 
-  // 提交 ask_user 用户回答：Agent 暂停等待输入时，将回答发送给后端恢复执行
-  const submitUserInput = useCallback(async (answer: string) => {
+  // 提交 ask_user 用户回答：Agent 暂停等待输入时，将回答发送给后端恢复执行。
+  // answer 支持字符串或结构化对象（A3：携带 submission_schema 的提问回填字段化对象）。
+  const submitUserInput = useCallback(async (answer: string | Record<string, unknown>) => {
     await invoke("submit_user_input", { answer });
+  }, []);
+
+  // 手动上下文压缩（/compact 命令 + 压缩按钮）：
+  // 统一走后端 compress_context——运行中的 Agent 入队 ManualCompact 软中断走 step_compact，
+  // 空闲态直接压缩当前会话消息。directives 为可选的自定义压缩指令。
+  const compressContext = useCallback(async (directives?: string) => {
+    return invoke<string>("compress_context", {
+      directives: directives || "",
+      session_id: "",
+    });
   }, []);
 
   return {
@@ -639,6 +653,7 @@ export function useAgent() {
     stopInference,
     submitApproval,
     submitUserInput,
+    compressContext,
     resetRunning,
   };
 }

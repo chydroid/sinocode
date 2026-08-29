@@ -400,7 +400,7 @@ fn extract_go_functions(source: &str) -> Vec<FunctionSignature> {
             }
             let params_str = caps.get(4).map(|m| m.as_str()).unwrap_or("");
             let return_type = caps.get(5).map(|m| m.as_str().trim().to_string());
-            let is_exported = name.chars().next().map_or(false, |c| c.is_uppercase());
+            let is_exported = name.chars().next().is_some_and(|c| c.is_uppercase());
 
             let params = parse_go_params(params_str);
 
@@ -546,7 +546,7 @@ fn generate_rust_tests(functions: &[FunctionSignature], config: &TestGenConfig, 
 
     // 如果函数来自外部模块，需要 use
     if !module_name.is_empty() {
-        code.push_str(&format!("use super::*;\n\n"));
+        code.push_str("use super::*;\n\n");
     }
 
     code.push_str("#[cfg(test)]\n");
@@ -560,9 +560,9 @@ fn generate_rust_tests(functions: &[FunctionSignature], config: &TestGenConfig, 
             format!("test_{}", func.name)
         };
 
-        code.push_str(&format!("    #[test]\n"));
+        code.push_str("    #[test]\n");
         if func.is_async {
-            code.push_str(&format!("    #[tokio::test]\n"));
+            code.push_str("    #[tokio::test]\n");
         }
         code.push_str(&format!("    fn {}() {{\n", test_name));
 
@@ -571,7 +571,7 @@ fn generate_rust_tests(functions: &[FunctionSignature], config: &TestGenConfig, 
             code.push_str(&format!("        // TODO: 调用 {}() 并验证结果\n", func.name));
             code.push_str(&format!("        // let result = {}();\n", func.name));
         } else {
-            code.push_str(&format!("        // 准备测试数据\n"));
+            code.push_str("        // 准备测试数据\n");
             for param in &func.params {
                 let default_val = default_value_for_type(param.type_name.as_deref(), "rust");
                 code.push_str(&format!("        let {} = {};\n", param.name, default_val));
@@ -591,7 +591,7 @@ fn generate_rust_tests(functions: &[FunctionSignature], config: &TestGenConfig, 
 
         // 边界测试
         if config.include_edge_cases {
-            code.push_str(&format!("    #[test]\n"));
+            code.push_str("    #[test]\n");
             code.push_str(&format!("    fn {}_edge_cases() {{\n", test_name));
             code.push_str("        // TODO: 边界条件测试\n");
             code.push_str("        // - 空输入\n");
@@ -612,7 +612,7 @@ fn generate_python_tests(functions: &[FunctionSignature], config: &TestGenConfig
     code.push_str("# 运行: pytest\n\n");
     code.push_str("import pytest\n");
     if !module_name.is_empty() {
-        code.push_str(&format!("from {} import *\n\n", module_name.replace('/', ".").replace('\\', ".").trim_end_matches(".py")));
+        code.push_str(&format!("from {} import *\n\n", module_name.replace(['/', '\\'], ".").trim_end_matches(".py")));
     }
 
     for func in functions {
@@ -751,7 +751,7 @@ fn generate_java_tests(functions: &[FunctionSignature], config: &TestGenConfig, 
     code.push_str(&format!("class {}Test {{\n", class_name));
 
     for func in functions {
-        code.push_str(&format!("    @Test\n"));
+        code.push_str("    @Test\n");
         code.push_str(&format!("    void test{}() {{\n", capitalize_first(&func.name)));
 
         if func.params.is_empty() {
@@ -773,7 +773,7 @@ fn generate_java_tests(functions: &[FunctionSignature], config: &TestGenConfig, 
         code.push_str("    }\n\n");
 
         if config.include_edge_cases {
-            code.push_str(&format!("    @Test\n"));
+            code.push_str("    @Test\n");
             code.push_str(&format!("    void test{}EdgeCases() {{\n", capitalize_first(&func.name)));
             code.push_str("        // TODO: 边界条件测试\n");
             code.push_str("    }\n\n");
@@ -797,7 +797,7 @@ fn generate_generic_tests(
 
     for func in functions {
         code.push_str(&format!("## 测试 {}\n", func.name));
-        code.push_str(&format!("```\n"));
+        code.push_str("```\n");
         code.push_str(&format!("fn test_{}() {{\n", func.name));
         code.push_str("    // TODO: 调用函数\n");
         code.push_str("    // TODO: 验证结果\n");
@@ -1102,8 +1102,7 @@ func (s *Server) Start(port int) error {
     #[test]
     fn test_incremental_generation() {
         // 测试增量模式：已有测试的函数不应再生成
-        let funcs = vec![
-            FunctionSignature {
+        let funcs = [FunctionSignature {
                 name: "add".to_string(),
                 signature: "fn add(a: i32, b: i32) -> i32".to_string(),
                 params: vec![],
@@ -1122,9 +1121,8 @@ func (s *Server) Start(port int) error {
                 is_async: false,
                 docstring: None,
                 line: 5,
-            },
-        ];
-        let existing = vec!["test_add".to_string()];
+            }];
+        let existing = ["test_add".to_string()];
         let new_funcs: Vec<_> = funcs.iter()
             .filter(|f| !existing.contains(&format!("test_{}", f.name)))
             .collect();

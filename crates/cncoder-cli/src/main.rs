@@ -102,7 +102,7 @@ impl MarkdownFormatter {
         let mut out = String::new();
         while let Some(pos) = self.buf.find('\n') {
             let line = self.buf.drain(..=pos).collect::<String>();
-            let _ = write!(out, "{}\n", self.render_line(&line));
+            let _ = writeln!(out, "{}", self.render_line(&line));
         }
         out
     }
@@ -144,7 +144,7 @@ impl MarkdownFormatter {
         // 标题：#+ 空格 + 内容 => 青蓝色加粗
         if trim.starts_with('#') {
             let heading = sanitize_inline(trim.trim_start_matches('#').trim_start());
-            return self.paint("\x1b[1;36m", &format!("{}", heading));
+            return self.paint("\x1b[1;36m", &heading.to_string());
         }
         // 分割线：仅由 -/*/_/= 组成且至少 3 个
         if trim.chars().next().is_some()
@@ -164,9 +164,7 @@ impl MarkdownFormatter {
         let mut out = String::new();
         out.push_str(&" ".repeat(indent));
 
-        if body.len() >= 2 && (body.starts_with("- ") || body.starts_with("+ ")) {
-            out.push_str(&self.paint("", &format!("• {}", sanitize_inline(body[2..].trim_start()))));
-        } else if body.len() >= 2 && body.starts_with("* ") {
+        if body.len() >= 2 && (body.starts_with("- ") || body.starts_with("+ ") || body.starts_with("* ")) {
             out.push_str(&self.paint("", &format!("• {}", sanitize_inline(body[2..].trim_start()))));
         } else if let Some((num, rest)) = ordered_head(body) {
             out.push_str(&self.paint("\x1b[1;33m", &format!("{}.", num)));
@@ -597,6 +595,7 @@ impl ReplSession {
     /// 尝试从路由器的默认提供商创建 AgentLoop。
     /// 如果创建成功，process_user_message 将通过 AgentLoop 执行；
     /// 如果创建失败，降级为简化循环。
+    #[allow(clippy::too_many_arguments)]
     fn new(
         router: ModelRouter,
         executor: Arc<ToolExecutor>,
@@ -1234,8 +1233,13 @@ impl ReplSession {
                         println!("[工具结果] {} 失败 (耗时: {}ms)", tool_name, duration_ms);
                     }
                 }
-                AgentStreamEvent::CompactionPerformed { messages_before, messages_after } => {
+                AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary } => {
                     println!("\n[AgentLoop] 上下文已压缩: {} → {} 条消息", messages_before, messages_after);
+                    if let Some(s) = summary {
+                        // 仅打印摘要头（首行），避免刷屏；摘要全文已持久化
+                        let head = s.lines().next().unwrap_or(&s).trim();
+                        println!("[AgentLoop] 压缩摘要: {}", head);
+                    }
                 }
                 AgentStreamEvent::IterationProgress { current, max } => {
                     if self.verbose {
@@ -1503,59 +1507,56 @@ impl ReplSession {
         if let Some(s) = spinner.take() {
             s.stop();
         }
-        loop {
-            match tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await {
-                Ok(Some(event)) => {
-                    match event {
-                    AgentStreamEvent::Token(text) => {
-                        let rendered = md.feed(&text);
-                        if !rendered.is_empty() {
-                            print!("{}", rendered);
-                            let _ = std::io::stdout().flush();
-                        }
-                        *has_output_content = true;
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await
+        {
+            match event {
+                AgentStreamEvent::Token(text) => {
+                    let rendered = md.feed(&text);
+                    if !rendered.is_empty() {
+                        print!("{}", rendered);
+                        let _ = std::io::stdout().flush();
                     }
-                    AgentStreamEvent::Error(msg) => {
-                        println!("\n[AgentLoop] 错误: {}", msg);
-                    }
-                    AgentStreamEvent::Done { output } => {
-                        if !*has_output_content {
-                            match &output {
-                                AgentOutput::Text(text) => {
-                                    if !text.is_empty() {
-                                        let mut rendered = md.feed(text);
-                                        rendered.push_str(&md.flush());
-                                        print!("{}", rendered);
-                                        let _ = std::io::stdout().flush();
-                                    }
-                                }
-                                AgentOutput::ToolCalls(calls) => {
-                                    if !calls.is_empty() {
-                                        println!("\n[AgentLoop] 任务完成，共调用 {} 个工具", calls.len());
-                                    }
-                                }
-                                AgentOutput::ToolResult { tool_name, result, .. } => {
-                                    println!("\n[AgentLoop] 工具 {} 执行完成", tool_name);
-                                    if result.success {
-                                        if let Some(ref content) = result.content {
-                                            let preview: String = content.chars().take(200).collect();
-                                            println!("  结果: {}", preview);
-                                        }
-                                    } else if let Some(ref err) = result.error {
-                                        println!("  错误: {}", err);
-                                    }
-                                }
-                                AgentOutput::Error(err) => {
-                                    println!("\n[AgentLoop] 错误: {}", err);
+                    *has_output_content = true;
+                }
+                AgentStreamEvent::Error(msg) => {
+                    println!("\n[AgentLoop] 错误: {}", msg);
+                }
+                AgentStreamEvent::Done { output } => {
+                    if !*has_output_content {
+                        match &output {
+                            AgentOutput::Text(text) => {
+                                if !text.is_empty() {
+                                    let mut rendered = md.feed(text);
+                                    rendered.push_str(&md.flush());
+                                    print!("{}", rendered);
+                                    let _ = std::io::stdout().flush();
                                 }
                             }
+                            AgentOutput::ToolCalls(calls) => {
+                                if !calls.is_empty() {
+                                    println!("\n[AgentLoop] 任务完成，共调用 {} 个工具", calls.len());
+                                }
+                            }
+                            AgentOutput::ToolResult { tool_name, result, .. } => {
+                                println!("\n[AgentLoop] 工具 {} 执行完成", tool_name);
+                                if result.success {
+                                    if let Some(ref content) = result.content {
+                                        let preview: String = content.chars().take(200).collect();
+                                        println!("  结果: {}", preview);
+                                    }
+                                } else if let Some(ref err) = result.error {
+                                    println!("  错误: {}", err);
+                                }
+                            }
+                            AgentOutput::Error(err) => {
+                                println!("\n[AgentLoop] 错误: {}", err);
+                            }
                         }
-                        println!();
                     }
-                    _ => {} // 其余残余事件无需在 CLI 输出
+                    println!();
                 }
-                }
-                _ => break, // channel 关闭或 2 秒超时
+                _ => {} // 其余残余事件无需在 CLI 输出
             }
         }
         // 刷新最后一段未换行的 markdown 缓冲
@@ -4378,7 +4379,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 Ok(content) => {
                     let lines: Vec<&str> = content.lines().filter(|l| !l.is_empty()).collect();
                     let total = lines.len();
-                    let start = if total > count { total - count } else { 0 };
+                    let start = total.saturating_sub(count);
                     println!("📋 命令历史记录 (共 {} 条，显示最近 {} 条):", total, total.min(count));
                     println!("{}", "─".repeat(60));
                     for (i, line) in lines.iter().enumerate().skip(start) {
@@ -6217,9 +6218,7 @@ async fn main_inner() -> anyhow::Result<()> {
 
         // --output 支持：将对话历史写入文件
         if let Some(ref output_path) = cli.output {
-            let output_text = session.messages.iter()
-                .filter(|m| m.role == "assistant")
-                .last()
+            let output_text = session.messages.iter().rfind(|m| m.role == "assistant")
                 .map(|m| m.content.as_text())
                 .unwrap_or_default();
             if let Err(e) = std::fs::write(output_path, output_text) {

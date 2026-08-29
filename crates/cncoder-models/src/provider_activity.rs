@@ -179,10 +179,7 @@ fn ensure_loaded() {
     // CONC-BUG-005 修复：Mutex 中毒恢复
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
     if store.is_none() {
-        let loaded = match load_from_disk() {
-            Some(store) => store,
-            None => ProviderActivityStore::default(),
-        };
+        let loaded = load_from_disk().unwrap_or_default();
         *store = Some(loaded);
     }
 }
@@ -272,7 +269,7 @@ pub fn record_use(source_key: &str) {
     let entry = store
         .entries
         .entry(source_key.to_string())
-        .or_insert_with(Default::default);
+        .or_default();
     entry.last_used_unix_secs = Some(Utc::now().timestamp() as u64);
 
     // best-effort 持久化

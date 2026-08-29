@@ -27,8 +27,10 @@ use tracing::{debug, info, warn};
 /// 健康状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum ProviderHealthState {
     /// 健康：可正常使用
+    #[default]
     Healthy,
     /// 降级：连续失败较多，但仍可尝试（冷却期已过，正在探测恢复）
     Degraded,
@@ -36,11 +38,6 @@ pub enum ProviderHealthState {
     Dead,
 }
 
-impl Default for ProviderHealthState {
-    fn default() -> Self {
-        Self::Healthy
-    }
-}
 
 /// 单个 Provider 的健康记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -600,21 +597,27 @@ mod tests {
             let stale_threshold = now_unix().saturating_sub(STALE_PROVIDER_TTL + 100);
             for i in 0..(MAX_HEALTHY_PROVIDERS + 10) {
                 let key = format!("stale_provider_{}", i);
-                let mut record = ProviderHealthRecord::default();
-                record.state = ProviderHealthState::Healthy;
-                record.last_success_unix = stale_threshold; // 远古时间
+                let record = ProviderHealthRecord {
+                    state: ProviderHealthState::Healthy,
+                    last_success_unix: stale_threshold, // 远古时间
+                    ..Default::default()
+                };
                 reg.insert(key, record);
             }
             // 再加一个"新鲜"的 provider，不应被清理
-            let mut fresh = ProviderHealthRecord::default();
-            fresh.state = ProviderHealthState::Healthy;
-            fresh.last_success_unix = now_unix();
+            let fresh = ProviderHealthRecord {
+                state: ProviderHealthState::Healthy,
+                last_success_unix: now_unix(),
+                ..Default::default()
+            };
             reg.insert("fresh_provider".to_string(), fresh);
             // 再加一个 Dead 状态的 stale provider，不应被清理（保留冷却状态）
-            let mut dead = ProviderHealthRecord::default();
-            dead.state = ProviderHealthState::Dead;
-            dead.last_failure_unix = stale_threshold;
-            dead.cooldown_until_unix = now_unix() + 60;
+            let dead = ProviderHealthRecord {
+                state: ProviderHealthState::Dead,
+                last_failure_unix: stale_threshold,
+                cooldown_until_unix: now_unix() + 60,
+                ..Default::default()
+            };
             reg.insert("dead_stale".to_string(), dead);
 
             cleanup_stale_providers(&mut reg);
@@ -644,9 +647,11 @@ mod tests {
             // 仅 MAX_HEALTHY_PROVIDERS - 1 个 stale provider，不应触发清理
             for i in 0..(MAX_HEALTHY_PROVIDERS - 1) {
                 let key = format!("below_threshold_{}", i);
-                let mut record = ProviderHealthRecord::default();
-                record.state = ProviderHealthState::Healthy;
-                record.last_success_unix = stale_threshold;
+                let record = ProviderHealthRecord {
+                    state: ProviderHealthState::Healthy,
+                    last_success_unix: stale_threshold,
+                    ..Default::default()
+                };
                 reg.insert(key, record);
             }
             cleanup_stale_providers(&mut reg);

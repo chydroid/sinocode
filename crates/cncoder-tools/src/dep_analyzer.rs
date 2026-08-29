@@ -43,6 +43,7 @@ impl DependencyType {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "dev" | "dev-dependencies" | "devdependencies" | "development" => {
@@ -566,14 +567,14 @@ fn parse_cargo_dep_line(
 fn extract_inline_value(body: &str, key: &str) -> Option<String> {
     // 尝试双引号格式: key = "value"
     let quoted_pattern = format!(r#"{}\s*=\s*"([^"]*)""#, key);
-    if let Some(re) = regex::Regex::new(&quoted_pattern).ok() {
+    if let Ok(re) = regex::Regex::new(&quoted_pattern) {
         if let Some(caps) = re.captures(body) {
             return caps.get(1).map(|m| m.as_str().to_string());
         }
     }
     // 尝试无引号格式: key = value（用于布尔值等）
     let unquoted_pattern = format!(r#"{}\s*=\s*([^\s,}}]+)"#, key);
-    if let Some(re) = regex::Regex::new(&unquoted_pattern).ok() {
+    if let Ok(re) = regex::Regex::new(&unquoted_pattern) {
         if let Some(caps) = re.captures(body) {
             return caps.get(1).map(|m| m.as_str().to_string());
         }
@@ -1640,8 +1641,7 @@ criterion = "0.5"
         )
         .unwrap();
 
-        let mut config = DepAnalyzerConfig::default();
-        config.ignore_dev_deps = true;
+        let config = DepAnalyzerConfig { ignore_dev_deps: true, ..Default::default() };
         let analyzer = DependencyAnalyzer::new(config);
         let result = analyzer.analyze_project(dir.path()).unwrap();
 
@@ -1670,8 +1670,7 @@ criterion = "0.5"
         )
         .unwrap();
 
-        let mut config = DepAnalyzerConfig::default();
-        config.generate_markdown = false;
+        let config = DepAnalyzerConfig { generate_markdown: false, ..Default::default() };
         let analyzer = DependencyAnalyzer::new(config);
         let result = analyzer.analyze_project(dir.path()).unwrap();
 

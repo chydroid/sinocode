@@ -178,6 +178,7 @@ pub enum SortOrder {
 
 impl SortOrder {
     /// 从字符串解析排序方式
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "title" => SortOrder::Title,
@@ -423,7 +424,7 @@ impl SnippetManager {
         // 排序
         match query.sort_order {
             SortOrder::Title => {
-                results.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+                results.sort_by_key(|a| a.title.to_lowercase());
             }
             SortOrder::CreatedAt => {
                 results.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -432,10 +433,10 @@ impl SnippetManager {
                 results.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
             }
             SortOrder::UsageCount => {
-                results.sort_by(|a, b| b.usage_count.cmp(&a.usage_count));
+                results.sort_by_key(|b| std::cmp::Reverse(b.usage_count));
             }
             SortOrder::Language => {
-                results.sort_by(|a, b| a.language.to_lowercase().cmp(&b.language.to_lowercase()));
+                results.sort_by_key(|a| a.language.to_lowercase());
             }
         }
 
@@ -577,7 +578,7 @@ impl SnippetManager {
     /// - `limit`: 返回数量上限
     pub fn get_popular_snippets(&self, limit: usize) -> Vec<&CodeSnippet> {
         let mut snippets: Vec<&CodeSnippet> = self.snippets.values().collect();
-        snippets.sort_by(|a, b| b.usage_count.cmp(&a.usage_count));
+        snippets.sort_by_key(|b| std::cmp::Reverse(b.usage_count));
         if limit > 0 && snippets.len() > limit {
             snippets.truncate(limit);
         }
@@ -796,12 +797,12 @@ fn detect_snippet_language(path: &Path) -> String {
 /// 从 Rust 源码中提取函数和结构体定义
 fn extract_rust_definitions(content: &str, file_path: &str) -> Vec<CodeSnippet> {
     let mut snippets = Vec::new();
-    let mut lines = content.lines().enumerate().peekable();
+    let lines = content.lines().enumerate().peekable();
 
     // 收集前面的文档注释
     let mut doc_comment = String::new();
 
-    while let Some((line_num, line)) = lines.next() {
+    for (line_num, line) in lines {
         let trimmed = line.trim();
 
         // 收集文档注释

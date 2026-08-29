@@ -273,20 +273,18 @@ impl ConfigImporter {
         }
 
         // 特殊处理：Copilot 的配置在 .github/copilot-instructions.md
-        if source == ImportSource::Copilot {
-            if current.join(".github").join("copilot-instructions.md").exists() {
+        if source == ImportSource::Copilot
+            && current.join(".github").join("copilot-instructions.md").exists() {
                 return true;
             }
-        }
 
         // 特殊处理：Aider 的配置文件 .aider.conf.yml
-        if source == ImportSource::Aider {
-            if current.join(".aider.conf.yml").exists()
-                || home.join(".aider.conf.yml").exists()
+        if source == ImportSource::Aider
+            && (current.join(".aider.conf.yml").exists()
+                || home.join(".aider.conf.yml").exists())
             {
                 return true;
             }
-        }
 
         false
     }
@@ -868,19 +866,16 @@ impl ConfigImporter {
         source: ImportSource,
         target_dir: &Path,
     ) -> PluginResult<Vec<ImportResult>> {
-        let mut results = Vec::new();
-
-        // API Keys
-        results.push(Self::import_api_keys(source, target_dir)?);
-
-        // Skills
-        results.push(Self::import_skills(source, target_dir)?);
-
-        // MCP 配置
-        results.push(Self::import_mcp_config(source, target_dir)?);
-
-        // 命令
-        results.push(Self::import_commands(source, target_dir)?);
+        let results = vec![
+            // API Keys
+            Self::import_api_keys(source, target_dir)?,
+            // Skills
+            Self::import_skills(source, target_dir)?,
+            // MCP 配置
+            Self::import_mcp_config(source, target_dir)?,
+            // 命令
+            Self::import_commands(source, target_dir)?,
+        ];
 
         Ok(results)
     }
@@ -930,8 +925,7 @@ impl ConfigImporter {
     /// 导致栈溢出。
     fn copy_dir_recursive_with_depth(source: &Path, target: &Path, depth: u32) -> PluginResult<()> {
         if depth > MAX_COPY_DEPTH {
-            return Err(PluginError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            return Err(PluginError::Io(std::io::Error::other(
                 format!(
                     "目录复制深度超过限制 {} (当前深度: {})，可能存在循环链接或嵌套过深",
                     MAX_COPY_DEPTH, depth

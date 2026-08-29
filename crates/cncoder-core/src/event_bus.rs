@@ -167,10 +167,7 @@ impl Subscription {
 
     /// 尝试同步接收（非阻塞）
     pub fn try_recv(&mut self) -> Option<BusEvent> {
-        match self.rx.try_recv() {
-            Ok(event) => Some(event),
-            Err(_) => None,
-        }
+        self.rx.try_recv().ok()
     }
 
     /// 订阅已存活时间

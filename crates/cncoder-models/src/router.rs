@@ -101,6 +101,7 @@ impl TaskComplexity {
 
 /// 模型路由配置
 #[derive(Debug, Clone)]
+#[derive(Default)]
 pub struct RouterConfig {
     /// 简单任务使用的模型
     pub simple_model: String,
@@ -114,17 +115,6 @@ pub struct RouterConfig {
     pub user_override: Option<String>,
 }
 
-impl Default for RouterConfig {
-    fn default() -> Self {
-        Self {
-            simple_model: String::new(),
-            medium_model: String::new(),
-            complex_model: String::new(),
-            exploration_model: String::new(),
-            user_override: None,
-        }
-    }
-}
 
 impl RouterConfig {
     /// 创建适用于 Anthropic 模型的配置

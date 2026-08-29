@@ -336,7 +336,7 @@ impl Serialize for ChatMessage {
         let has_tool_calls = self
             .tool_calls
             .as_ref()
-            .map_or(false, |tcs| !tcs.is_empty());
+            .is_some_and(|tcs| !tcs.is_empty());
         let should_null_content = self.role == "assistant" && has_tool_calls && self.content.is_empty();
 
         let mut state = serializer.serialize_struct("ChatMessage", 6)?;
@@ -553,7 +553,7 @@ impl ChatRequest {
                     // tool 消息：即使 content 为空，tool_call_id 仍有协议价值
                     "tool" => m.tool_call_id.is_some(),
                     // assistant 有 tool_calls 时 content 允许为空
-                    "assistant" => m.tool_calls.as_ref().map_or(false, |tcs| !tcs.is_empty()),
+                    "assistant" => m.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty()),
                     // user/system：空 content 完全无信息
                     _ => false,
                 }

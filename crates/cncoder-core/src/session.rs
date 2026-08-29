@@ -18,7 +18,7 @@ use cncoder_tools::executor::ToolExecutor;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
 
 // =============================================================================
@@ -28,13 +28,21 @@ use uuid::Uuid;
 /// 唯一的会话 ID
 ///
 /// 使用 UUID v4 确保全局唯一性。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SessionId(pub Uuid);
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionId(pub String);
 
 impl SessionId {
-    /// 生成新的会话 ID
+    /// 生成新的会话 ID（UUID v4 格式，CLI 内部使用）
+    ///
+    /// GUI 端通过 `generate_session_id()` 生成可读格式 `{项目文件夹名}_{YYYYMMDDHHMMSS}`，
+    /// 直接用 SessionId(String) 构造。此处的 new() 仅用于 CLI / 内部自动生成场景。
     pub fn new() -> Self {
-        Self(Uuid::new_v4())
+        Self(Uuid::new_v4().to_string())
+    }
+
+    /// 从字符串构造（兼容 UUID 格式和可读格式）
+    pub fn from_string(s: impl Into<String>) -> Self {
+        Self(s.into())
     }
 }
 
@@ -271,7 +279,7 @@ impl Session {
 
     /// 获取会话 ID
     pub fn id(&self) -> SessionId {
-        self.id
+        self.id.clone()
     }
 
     /// 获取创建时间
@@ -587,13 +595,13 @@ impl Session {
             snapshots: Vec::new(),
             snapshot_index: 0,
             rewind_undo_snapshot: None,
-            parent_session_id: Some(self.id),
+            parent_session_id: Some(self.id.clone()),
         })
     }
 
     /// 获取父会话 ID（如果是分支会话）
     pub fn parent_session_id(&self) -> Option<SessionId> {
-        self.parent_session_id
+        self.parent_session_id.clone()
     }
 
     /// 将会话序列化为 JSON 用于持久化
@@ -624,10 +632,8 @@ impl Session {
         let agent_config = data.config.agent_config.clone();
         let context_window = data.config.context_window;
 
-        // 解析 SessionId
-        let id = uuid::Uuid::parse_str(&data.id)
-            .map(SessionId)
-            .unwrap_or_else(|_| SessionId::new());
+        // 直接使用原始 id 字符串（兼容旧 UUID 格式和新可读格式）
+        let id = SessionId::from_string(&data.id);
 
         // 校验并修正 snapshot_index，防止越界
         let snapshots_len = data.snapshots.len();
@@ -671,19 +677,7 @@ impl Session {
             parent_session_id: data
                 .parent_session_id
                 .as_deref()
-                .and_then(|s| match uuid::Uuid::parse_str(s) {
-                    Ok(u) => Some(SessionId(u)),
-                    // R11-DEEP-007: 不再静默丢弃解析错误。parent_session_id 损坏会
-                    // 导致分支链断裂（无法追溯源会话），记录 warn 便于排查
-                    // 持久化数据损坏问题。返回 None 仍允许会话正常加载。
-                    Err(e) => {
-                        warn!(
-                            "parent_session_id 解析失败，已忽略分支关系: {} (raw={:?})",
-                            e, s
-                        );
-                        None
-                    }
-                }),
+                .map(SessionId::from_string),
         }
     }
 
@@ -714,7 +708,7 @@ impl Session {
             snapshots: self.snapshots.clone(),
             snapshot_index: self.snapshot_index,
             events: None,
-            parent_session_id: self.parent_session_id.map(|id| id.to_string()),
+            parent_session_id: self.parent_session_id.as_ref().map(|id| id.to_string()),
             agent_loop_state: Some(self.agent_loop.loop_state()),
             model: self.agent_loop.last_inference_model().map(|s| s.to_string()),
             interrupt_reason: None,
@@ -747,7 +741,7 @@ impl Serialize for Session {
         }
 
         let s = SessionSerialize {
-            id: self.id,
+            id: self.id.clone(),
             created_at: self.created_at,
             updated_at: self.updated_at,
             status: self.status.clone(),
@@ -900,7 +894,7 @@ mod tests {
         assert_ne!(branched.id(), original_id);
 
         // 分支应记录父会话 ID
-        assert_eq!(branched.parent_session_id(), Some(original_id));
+        assert_eq!(branched.parent_session_id(), Some(original_id.clone()));
 
         // 分支应继承标题和消息
         assert_eq!(branched.title(), Some("原始会话"));

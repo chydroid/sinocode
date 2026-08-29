@@ -37,6 +37,7 @@ use tracing::{debug, info};
 /// 运行时执行策略（借鉴 jcode `RuntimeStrategy`）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum RuntimeStrategy {
     /// 顺序执行：单 Agent 顺序完成任务
     Sequential,
@@ -45,14 +46,10 @@ pub enum RuntimeStrategy {
     /// Swarm 协作：多 Agent 通过消息通道协调
     Swarm,
     /// 自适应：根据任务复杂度自动选择策略
+    #[default]
     Adaptive,
 }
 
-impl Default for RuntimeStrategy {
-    fn default() -> Self {
-        Self::Adaptive
-    }
-}
 
 impl RuntimeStrategy {
     pub fn as_str(&self) -> &'static str {
@@ -781,18 +778,22 @@ mod tests {
 
     #[test]
     fn test_runtime_metrics_token_efficiency() {
-        let mut metrics = RuntimeMetrics::default();
-        metrics.total_input_tokens = 1000;
-        metrics.total_output_tokens = 500;
+        let metrics = RuntimeMetrics {
+            total_input_tokens: 1000,
+            total_output_tokens: 500,
+            ..Default::default()
+        };
         assert!((metrics.token_efficiency() - 0.5).abs() < 0.001);
     }
 
     #[test]
     fn test_runtime_metrics_tool_success_rate() {
-        let mut metrics = RuntimeMetrics::default();
-        metrics.total_tool_calls = 10;
-        metrics.successful_tool_calls = 8;
-        metrics.failed_tool_calls = 2;
+        let metrics = RuntimeMetrics {
+            total_tool_calls: 10,
+            successful_tool_calls: 8,
+            failed_tool_calls: 2,
+            ..Default::default()
+        };
         assert!((metrics.tool_success_rate() - 0.8).abs() < 0.001);
     }
 
@@ -886,13 +887,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_runtime_timeout() {
-        let mut config = RuntimeConfig::default();
-        config.total_timeout_secs = 0; // 无限制
+        let config = RuntimeConfig {
+            total_timeout_secs: 0, // 无限制
+            ..Default::default()
+        };
         let runtime = AgentRuntime::new(config);
         assert!(!runtime.is_timed_out());
 
-        let mut config = RuntimeConfig::default();
-        config.total_timeout_secs = 3600; // 1小时
+        let config = RuntimeConfig {
+            total_timeout_secs: 3600, // 1小时
+            ..Default::default()
+        };
         let runtime = AgentRuntime::new(config);
         assert!(!runtime.is_timed_out());
     }

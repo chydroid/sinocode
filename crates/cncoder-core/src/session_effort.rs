@@ -59,7 +59,7 @@ pub fn set_reasoning_effort(session_id: &str, effort: ReasoningEffort) {
     let mut reg = lock_registry();
     let entry = reg
         .entry(session_id.to_string())
-        .or_insert_with(SessionEffortEntry::default);
+        .or_default();
     entry.reasoning = effort;
     entry.user_override = true;
     entry.updated_at = chrono::Utc::now().to_rfc3339();
@@ -77,7 +77,7 @@ pub fn sync_effort_level(session_id: &str, level: EffortLevel) {
     let mut reg = lock_registry();
     let entry = reg
         .entry(session_id.to_string())
-        .or_insert_with(SessionEffortEntry::default);
+        .or_default();
 
     entry.effort_level = level.clone();
     if !entry.user_override {
@@ -137,7 +137,7 @@ pub fn effective_reasoning_effort(
         return ReasoningEffort::None;
     }
 
-    if ladder.iter().any(|&e| e == desired) {
+    if ladder.contains(&desired) {
         return desired;
     }
 

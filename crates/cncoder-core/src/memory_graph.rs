@@ -527,7 +527,7 @@ impl MemoryGraph {
                 let passes_filter = ctx
                     .node_filter
                     .as_ref()
-                    .map_or(true, |f| f.contains(&node.node_type));
+                    .is_none_or(|f| f.contains(&node.node_type));
                 let important_enough = node.effective_importance(30.0) >= ctx.min_importance;
 
                 if passes_filter && important_enough {
@@ -541,7 +541,7 @@ impl MemoryGraph {
                 let passes_edge_filter = ctx
                     .edge_filter
                     .as_ref()
-                    .map_or(true, |f| f.contains(&edge.edge_type));
+                    .is_none_or(|f| f.contains(&edge.edge_type));
                 if passes_edge_filter && !visited.contains(&edge.target_id) {
                     visited.insert(edge.target_id.clone());
                     queue.push_back((edge.target_id.clone(), depth + 1));
@@ -605,7 +605,7 @@ impl MemoryGraph {
             .collect();
 
         // 按分数降序排序
-        scored.sort_by(|a, b| b.1.cmp(&a.1));
+        scored.sort_by_key(|b| std::cmp::Reverse(b.1));
         scored.truncate(max_results);
 
         scored.into_iter().map(|(node, _)| node).collect()
@@ -1003,7 +1003,7 @@ mod tests {
         assert!(graph.edges.contains_key(&edge_id));
         assert_eq!(graph.outgoing_edges(&n1).len(), 1);
         // 双向关系应该自动添加反向边
-        assert!(graph.incoming_edges(&n1).len() >= 1);
+        assert!(!graph.incoming_edges(&n1).is_empty());
     }
 
     #[test]
@@ -1044,7 +1044,7 @@ mod tests {
         graph.relate(&n2, &n3, MemoryEdgeType::DependsOn, 0.6, None);
 
         let ctx = GraphTraversalContext::default();
-        let result = graph.bfs_traverse(&[n1.clone()], &ctx);
+        let result = graph.bfs_traverse(std::slice::from_ref(&n1), &ctx);
 
         assert!(result.nodes.len() >= 2);
         assert!(result.depth_reached >= 1);
@@ -1095,13 +1095,15 @@ mod tests {
         let mut graph = MemoryGraph::new(100, 500);
         let n1 = graph.add_node(create_test_node("Rust 项目", "使用 Rust 开发", MemoryNodeType::Fact));
         let n2 = graph.add_node(create_test_node("tokio 运行时", "异步运行时选择", MemoryNodeType::Decision));
-        let n3 = graph.add_node(create_test_node("无关节点", "Python 脚本", MemoryNodeType::Note));
+        let _n3 = graph.add_node(create_test_node("无关节点", "Python 脚本", MemoryNodeType::Note));
 
         graph.relate(&n1, &n2, MemoryEdgeType::DependsOn, 0.8, None);
 
-        let result = graph.retrieve_context("Rust", &[n1.clone()], 10);
+        let result = graph.retrieve_context("Rust", std::slice::from_ref(&n1), 10);
         assert!(result.nodes.iter().any(|n| n.title.contains("Rust")));
         assert!(result.nodes.iter().any(|n| n.title.contains("tokio")));
+        // 无关节点（与检索主题无关联）不应被召回
+        assert!(!result.nodes.iter().any(|n| n.title.contains("无关节点")));
     }
 
     #[test]

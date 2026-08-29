@@ -26,6 +26,7 @@ import {
   FiDownload,
   FiCopy,
   FiServer,
+  FiMinimize2,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -308,8 +309,8 @@ interface MessageItemProps {
   roundIndex?: number;
   /// 点击"回退到本轮聊天之前的状态"按钮时触发
   onRollback?: (roundIndex: number) => void;
-  /// ask_user 交互卡片：用户选择某个选项时触发（参数为提问 call_id 与选项文本）
-  onAskUserAnswer?: (callId: string, answer: string) => void;
+  /// ask_user 交互卡片：用户选择某个选项时触发（参数为提问 call_id 与回答，可为字符串或结构化对象）
+  onAskUserAnswer?: (callId: string, answer: string | Record<string, unknown>) => void;
   /// ask_user 交互卡片：该提问是否已被回答（用于禁用选项按钮）
   askUserAnswered?: boolean;
   /// 任务总结卡片：全部接受文件变更时回调
@@ -562,6 +563,81 @@ const FileChangeRow = memo(function FileChangeRow({
           <DiffPatchView patch={diff.patch} />
         </div>
       )}
+    </div>
+  );
+});
+
+const CompactionSummaryCard = memo(function CompactionSummaryCard({
+  item,
+}: {
+  item: ChatDisplayItem & { type: "compaction_summary" };
+}) {
+  const [open, setOpen] = useState(false);
+  const { readFiles, modifiedFiles } = item;
+  const hasFiles = readFiles.length + modifiedFiles.length > 0;
+  return (
+    <div className="flex flex-col items-start max-w-[92%]">
+      <div className="w-full border border-border/60 rounded bg-surface/40">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="w-full flex items-center gap-2 px-3 py-2 text-xs text-text-secondary hover:bg-border/20 rounded"
+          aria-expanded={open}
+        >
+          <span
+            className={`inline-block transition-transform text-[8px] ${open ? "rotate-90" : ""}`}
+            aria-hidden
+          >
+            ▶
+          </span>
+          <span className="font-medium">{item.header}</span>
+        </button>
+        {open && (
+          <div className="border-t border-border/60 px-3 py-2">
+            <div className="text-xs text-text-secondary max-h-64 overflow-auto">
+              <MarkdownContent content={item.body} />
+            </div>
+            {hasFiles && (
+              <div className="mt-2 space-y-2">
+                {modifiedFiles.length > 0 && (
+                  <div>
+                    <div className="text-[10px] text-text-tertiary mb-1">
+                      已修改 / 新增文件（{modifiedFiles.length}）
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {modifiedFiles.map((f) => (
+                        <code
+                          key={f}
+                          className="px-1 py-0.5 rounded bg-border/20 text-primary text-[10px]"
+                        >
+                          {f}
+                        </code>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {readFiles.length > 0 && (
+                  <div>
+                    <div className="text-[10px] text-text-tertiary mb-1">
+                      已读取文件（{readFiles.length}）
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {readFiles.map((f) => (
+                        <code
+                          key={f}
+                          className="px-1 py-0.5 rounded bg-border/20 text-text-secondary text-[10px]"
+                        >
+                          {f}
+                        </code>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 });
@@ -843,8 +919,9 @@ const TaskSummaryCard = memo(function TaskSummaryCard({
   );
 });
 
-/// ask_user 交互卡片：展示问题与选项按钮，用户点击选项后作为消息发送继续任务。
-/// 「其它」类选项展开输入框让用户自行输入。
+/// ask_user 交互卡片：按 ask_kind 渲染不同输入 UI——
+/// select=选项单选（默认），confirm=确认按钮，input=单行文本输入，editor=多行编辑。
+/// 支持 submission_schema 结构化回填：提交字段化对象而非纯字符串（A3）。
 const AskUserCard = memo(function AskUserCard({
   item,
   answered,
@@ -853,14 +930,19 @@ const AskUserCard = memo(function AskUserCard({
   item: AskUserDisplayItem;
   isRunning: boolean;
   answered: boolean;
-  onAnswer: (answer: string) => void;
+  onAnswer: (answer: string | Record<string, unknown>) => void;
 }) {
   const { t } = useI18n();
   const [customOpen, setCustomOpen] = useState(false);
   const [customText, setCustomText] = useState("");
+  const [textValue, setTextValue] = useState("");
   // Agent 暂停等待输入时 isRunning 为 true，但按钮应可点击；
   // 仅已回答或出错时禁用
   const disabled = answered || item.status === "error";
+  const kind = item.kind ?? "select";
+  const schemaEntries = item.submissionSchema
+    ? Object.entries(item.submissionSchema).map(([key, label]) => ({ key, label: String(label) }))
+    : [];
 
   const handleOption = (opt: string) => {
     const isCustom = /其它|其他|other/i.test(opt);
@@ -868,21 +950,46 @@ const AskUserCard = memo(function AskUserCard({
       setCustomOpen(true);
       return;
     }
+    // 结构化 schema 时回填字段化对象 { field0: 选中项 }
+    if (schemaEntries.length === 1 && !schemaEntries[0].key.startsWith("field")) {
+      onAnswer({ [schemaEntries[0].key]: opt });
+      return;
+    }
     onAnswer(opt);
+  };
+
+  const buildStructuredFromText = (text: string): string | Record<string, unknown> => {
+    const value = text.trim();
+    if (schemaEntries.length === 1 && !schemaEntries[0].key.startsWith("field")) {
+      return { [schemaEntries[0].key]: value };
+    }
+    return value;
   };
 
   const submitCustom = () => {
     const text = customText.trim();
     if (!text) return;
-    onAnswer(text);
+    onAnswer(buildStructuredFromText(text));
   };
+
+  const submitText = () => {
+    const text = textValue.trim();
+    if (!text) return;
+    onAnswer(buildStructuredFromText(text));
+  };
+
+  const submitConfirm = () => {
+    onAnswer(schemaEntries.length > 0 ? Object.fromEntries(schemaEntries.map((s) => [s.key, "是"])) : "确认");
+  };
+
+  const headerLabel = kind === "confirm" ? "chat.ask_user.title" : "chat.ask_user.title";
 
   return (
     <div className="flex flex-col items-start fade-in">
       <div className="my-1 border rounded bg-surface-active/50 border-accent/20 max-w-[90%] min-w-[280px]">
         <div className="flex items-center gap-2 px-3 py-2 text-xs border-b border-border/60">
           <FiMessageSquare className="w-3.5 h-3.5 text-accent shrink-0" />
-          <span className="text-text-secondary font-medium">{t("chat.ask_user.title")}</span>
+          <span className="text-text-secondary font-medium">{t(headerLabel)}</span>
           {item.status === "running" && (
             <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>
           )}
@@ -890,7 +997,31 @@ const AskUserCard = memo(function AskUserCard({
         </div>
         <div className="px-3 py-2.5">
           <div className="text-sm text-text mb-2 leading-relaxed prose-sm"><MarkdownRenderer content={item.question || t("chat.ask_user.empty_question")} preprocess /></div>
-          {item.options.length > 0 ? (
+
+          {/* confirm：确认/取消 */}
+          {kind === "confirm" && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={submitConfirm}
+                className="px-3 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent/90 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              >
+                {t("chat.ask_user.confirm")}
+              </button>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => onAnswer(schemaEntries.length > 0 ? Object.fromEntries(schemaEntries.map((s) => [s.key, "否"])) : "取消")}
+                className="px-3 py-1.5 text-xs border border-border bg-surface rounded hover:bg-surface-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              >
+                {t("chat.ask_user.cancel")}
+              </button>
+            </div>
+          )}
+
+          {/* select：选项按钮 + 其它自定义输入（默认） */}
+          {kind === "select" && item.options.length > 0 && (
             <div className="flex flex-col gap-1.5">
               {item.options.map((opt, i) => (
                 <button
@@ -926,9 +1057,61 @@ const AskUserCard = memo(function AskUserCard({
                 </div>
               )}
             </div>
-          ) : (
+          )}
+
+          {/* input：单行文本输入 */}
+          {kind === "input" && (
+            <div className="flex items-center gap-1.5">
+              <input
+                autoFocus
+                value={textValue}
+                onChange={(e) => setTextValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") submitText();
+                }}
+                placeholder={item.placeholder || t("chat.ask_user.custom_placeholder")}
+                className="flex-1 min-w-0 text-xs px-2 py-1.5 rounded border border-accent/40 bg-surface text-text focus:outline-none focus:border-accent"
+              />
+              <button
+                type="button"
+                onClick={submitText}
+                disabled={!textValue.trim()}
+                className="shrink-0 px-2.5 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent/90 disabled:opacity-50 transition-colors"
+              >
+                {t("chat.ask_user.submit")}
+              </button>
+            </div>
+          )}
+
+          {/* editor：多行编辑 */}
+          {kind === "editor" && (
+            <div className="flex flex-col gap-1.5">
+              <textarea
+                autoFocus
+                value={textValue}
+                onChange={(e) => setTextValue(e.target.value)}
+                rows={4}
+                placeholder={item.placeholder || t("chat.ask_user.editor_placeholder")}
+                className="w-full text-xs px-2 py-1.5 rounded border border-accent/40 bg-surface text-text focus:outline-none focus:border-accent resize-y"
+              />
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={submitText}
+                  disabled={!textValue.trim()}
+                  className="shrink-0 px-3 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent/90 disabled:opacity-50 transition-colors"
+                >
+                  {t("chat.ask_user.submit")}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* 无可用输入方式（select 但无 options）兜底 */}
+          {kind === "select" && item.options.length === 0 && (
             <p className="text-xs text-text-tertiary">{t("chat.ask_user.no_options")}</p>
           )}
+
           {answered && (
             <p className="mt-2 text-xs text-success flex items-center gap-1">
               <FiCheck className="w-3 h-3" /> {t("chat.ask_user.answered")}
@@ -1206,6 +1389,10 @@ const MessageItem = memo(
             </div>
           </div>
         );
+      case "compaction_summary": {
+        // 压缩摘要独立卡片：默认折叠，点击展开查看压缩前进展与已读/已修改文件
+        return <CompactionSummaryCard item={item} />;
+      }
       case "task_summary":
         return <TaskSummaryCard onAcceptAllChanges={onAcceptAllChanges} />;
       case "iteration_progress":
@@ -1504,6 +1691,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [pendingMessages, setPendingMessages] = useState<{ text: string; images: PastedImage[] }[]>([]);
   void pendingMessages;
   const pendingMessagesRef = useRef<{ text: string; images: PastedImage[] }[]>([]);
+  // QueuedMessages: Agent 运行中发送的补充消息（steering）状态列表
+  // status: pending=排队中(已入后端队列，等待 Agent 消费) / received=已发送给 Agent / failed=发送失败
+  type SteerItem = { id: string; text: string; sentAtEventCount: number; status: "pending" | "received" | "failed" };
+  const [steerItems, setSteerItems] = useState<SteerItem[]>([]);
+  const steerItemsRef = useRef<SteerItem[]>([]);
+  const updateSteerItems = (next: SteerItem[]) => {
+    steerItemsRef.current = next;
+    setSteerItems(next);
+  };
+  const clearSteerItems = () => updateSteerItems([]);
   // 跟踪最新的 loadSession 请求，防止快速切换会话时旧请求的 resume_session 后端调用
   // 覆盖新请求的结果（竞态条件：A 先发起、后完成，但 B 已是当前会话）。
   const latestLoadSessionIdRef = useRef<string | null>(null);
@@ -2443,6 +2640,39 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
   }, [agent.isRunning]);
 
+  // QueuedMessages: 补充消息(steering)状态推进
+  // - 运行期间，一旦 Agent 在该补充消息之后产出新内容/工具调用，视为已消费 → pending→received。
+  // - 任务结束（isRunning 变 false 或会话切换）时清空补充消息列表。
+  useEffect(() => {
+    const list = steerItemsRef.current;
+    const anyPending = list.some((s) => s.status === "pending");
+    if (!agent.isRunning) {
+      if (list.length > 0) clearSteerItems();
+      return;
+    }
+    if (!anyPending) return;
+    const last = agent.events[agent.events.length - 1];
+    const nonProgress = new Set([
+      "warning",
+      "error",
+      "state_changed",
+      "session_stats",
+      "stream_keepalive",
+      "done",
+      "user",
+      "inference_start",
+    ]);
+    const progressed = last && !nonProgress.has(last.type);
+    if (progressed) {
+      const next = list.map((s) =>
+        s.status === "pending" && agent.events.length > s.sentAtEventCount
+          ? { ...s, status: "received" as const }
+          : s
+      );
+      if (next.some((s, i) => s.status !== list[i].status)) updateSteerItems(next);
+    }
+  }, [agent.events, agent.isRunning, activeSessionId]);
+
   // 前端超时兜底：定期将运行时长超过阈值的 running 工具卡片标记为 interrupted，
   // 杜绝「MCP 工具调用事件丢失/后端无 tool_call_finished」导致的永久"运行中"。
   // 不依赖 isLoading 门槛：即使任务早已结束（loading 已清除），残留的 running 卡片
@@ -2559,6 +2789,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       setPendingMessages([]);
       toast("info", "已清空待发送消息队列");
     }
+    // 会话切换时清空补充消息(steering)队列，避免串到其他会话
+    if (steerItemsRef.current.length > 0) clearSteerItems();
     agent.stopInference();
   }, [activeSessionId, agent]);
 
@@ -2592,12 +2824,79 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       return;
     }
 
-    // 如果 Agent 正在运行，将消息添加到队列
+    // /compact 手动上下文压缩：统一走后端 compress_context。
+    // 运行中 → 入队 ManualCompact 软中断，由 Agent 走 step_compact；
+    // 空闲 → 直接压缩当前会话消息。可选跟随压缩指令（directives）。
+    const compactMatch = trimmed.match(/^\/compact(?:\s+([\s\S]*))?$/i);
+    if (compactMatch) {
+      const directives = (compactMatch[1] || "").trim();
+      const compactSessionId = activeSessionId;
+      setInput("");
+      setPastedImages([]);
+      if (textareaRef.current) textareaRef.current.style.height = "auto";
+      if (agent.isRunning) {
+        // 运行中：加一条"压缩中"状态项，成功后由后端的 compaction 事件渲染摘要卡片
+        updateSteerItems([
+          ...steerItemsRef.current,
+          {
+            id: `compact-${Date.now()}`,
+            text: t("chat.compact.requested") || "压缩中...",
+            sentAtEventCount: agent.events.length,
+            status: "pending",
+          },
+        ]);
+      } else {
+        // 空闲：回显一条用户消息，避免"点了没反应"
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === compactSessionId
+              ? { ...s, displayItems: [...s.displayItems, { type: "user" as const, content: trimmed }] }
+              : s
+          )
+        );
+      }
+      try {
+        await agent.compressContext(directives);
+        if (agent.isRunning) {
+          updateSteerItems(
+            steerItemsRef.current.map((s) =>
+              s.id.startsWith("compact-") ? { ...s, status: "received" } : s
+            )
+          );
+        }
+      } catch (err) {
+        console.error("手动压缩失败:", err);
+        toast("error", `手动压缩失败：${String(err)}`);
+        updateSteerItems(
+          steerItemsRef.current.map((s) =>
+            s.id.startsWith("compact-") ? { ...s, status: "failed" } : s
+          )
+        );
+      }
+      return;
+    }
+
+    // 如果 Agent 正在运行，将本条消息作为「补充消息」(steering) 排入运行时消息队列，
+    // 由 Agent 在当前任务的下一个安全点消费并回应 —— 支持连续发送多条消息。
     if (agent.isRunning) {
-      const newPending = [...pendingMessagesRef.current, { text: trimmed, images: pastedImages }];
-      pendingMessagesRef.current = newPending;
-      setPendingMessages(newPending);
-      toast("info", `消息已加入队列（共 ${newPending.length} 条），当前任务完成后将自动发送`);
+      const steerId = `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const sentAt = agent.events.length;
+      updateSteerItems([
+        ...steerItemsRef.current,
+        { id: steerId, text: trimmed, sentAtEventCount: sentAt, status: "pending" },
+      ]);
+      setInput("");
+      setPastedImages([]);
+      if (textareaRef.current) textareaRef.current.style.height = "auto";
+      try {
+        await invoke("queue_user_steer", { sessionId: activeSessionId, content: trimmed });
+      } catch (err) {
+        console.error("补充消息入队失败:", err);
+        updateSteerItems(
+          steerItemsRef.current.map((s) => (s.id === steerId ? { ...s, status: "failed" } : s))
+        );
+        toast("error", `补充消息发送失败：${String(err)}`);
+      }
       return;
     }
 
@@ -3049,10 +3348,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
   }, [agent, t]);
 
-  // ask_user 交互卡片：用户选择选项后作为消息发送，让 Agent 继续任务
-  const handleAskUserAnswer = useCallback(async (callId: string, answer: string) => {
-    const text = answer.trim();
-    if (!text) return;
+  // ask_user 交互卡片：用户提交回答后作为消息发送，让 Agent 继续任务。
+  // answer 可为字符串或结构化对象（携带 submission_schema 时回填字段化对象）
+  const handleAskUserAnswer = useCallback(async (callId: string, answer: string | Record<string, unknown>) => {
+    const text = typeof answer === "string" ? answer.trim() : JSON.stringify(answer);
+    if (!text || text === "{}") return;
     // 标记该提问已回答，禁用选项按钮避免重复回答
     if (callId) {
       setAnsweredAskUserIds((prev) => {
@@ -3734,6 +4034,48 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       {/* 任务进度折叠条：吸附于聊天内容显示区域的最下一行（消息列表底部、输入框上方） */}
       <TaskProgressBar agent={agent} />
       <div className="border-t border-border/40 p-2">
+        {/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理 */}
+        {steerItems.length > 0 && (
+          <div className="mb-2 max-h-32 overflow-auto rounded border border-border/60 bg-surface/40">
+            <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] text-text-secondary border-b border-border/40">
+              <FiZap className="w-3 h-3 text-accent" />
+              <span>补充消息（Agent 运行中发送，将在下一个安全点处理）</span>
+              <span className="ml-auto text-text-tertiary">
+                {steerItems.filter((s) => s.status === "pending").length} 排队中
+              </span>
+            </div>
+            <ul className="divide-y divide-border/40">
+              {steerItems.map((s) => (
+                <li key={s.id} className="flex items-center gap-2 px-3 py-1.5 text-xs">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      s.status === "pending"
+                        ? "bg-amber-500"
+                        : s.status === "received"
+                        ? "bg-success"
+                        : "bg-error"
+                    }`}
+                    aria-hidden
+                  />
+                  <span className="flex-1 truncate text-text-secondary" title={s.text}>
+                    {s.text}
+                  </span>
+                  <span
+                    className={`shrink-0 text-[10px] ${
+                      s.status === "pending"
+                        ? "text-amber-500"
+                        : s.status === "received"
+                        ? "text-success"
+                        : "text-error"
+                    }`}
+                  >
+                    {s.status === "pending" ? "排队中…" : s.status === "received" ? "已发送" : "发送失败"}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         {/* 粘贴图像预览 */}
         {pastedImages.length > 0 && (
           <div className="flex flex-wrap gap-2 mb-2 p-2 bg-surface-active/50 rounded">
@@ -3903,6 +4245,25 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 aria-label="粘贴图片"
               >
                 <FiImage className="w-4 h-4" />
+              </button>
+              {/* 手动上下文压缩：等价于在输入框输入 /compact，运行中入队软中断，空闲态直接压缩 */}
+              <button
+                type="button"
+                onClick={() => {
+                  setInput("/compact ");
+                  setRefOpen(false);
+                  if (textareaRef.current) {
+                    textareaRef.current.focus();
+                    const len = "/compact ".length;
+                    textareaRef.current.selectionStart = len;
+                    textareaRef.current.selectionEnd = len;
+                  }
+                }}
+                className="p-1.5 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
+                title="手动压缩上下文 (/compact)"
+                aria-label="手动压缩上下文"
+              >
+                <FiMinimize2 className="w-4 h-4" />
               </button>
               {/* DEV-only: 注入模拟流式推理事件，测试思考过程折叠/展开流畅性 */}
               {import.meta.env.DEV && (

@@ -5,6 +5,7 @@
 
 import type { AgentStreamEvent } from "../hooks/useAgent";
 import type { SessionMessage } from "../types";
+import { parseCompactionSummary } from "./summary";
 
 export type ToolCallDisplayItem = {
   type: "tool_call";
@@ -16,12 +17,20 @@ export type ToolCallDisplayItem = {
   startedAt?: number;
 };
 
+export type AskUserKind = "select" | "confirm" | "input" | "editor";
+
 export type AskUserDisplayItem = {
   type: "ask_user";
   call_id: string;
   question: string;
   options: string[];
   status: "running" | "success" | "error";
+  /** 提问方式：select=选项单选（默认）/ confirm=确认 / input=单行输入 / editor=多行编辑 */
+  kind: AskUserKind;
+  /** 输入框占位提示（input/editor 使用） */
+  placeholder?: string;
+  /** 结构化回填 schema（可选），提交时回填字段化对象 */
+  submissionSchema?: Record<string, unknown>;
 };
 
 export type ChatDisplayItem =
@@ -41,7 +50,30 @@ export type ChatDisplayItem =
   | { type: "error"; content: string }
   | { type: "warning"; content: string }
   | { type: "task_summary" }
-  | { type: "iteration_progress"; content: string; current: number; max: number };
+  | { type: "iteration_progress"; content: string; current: number; max: number }
+  | {
+      // 压缩摘要独立卡片（借鉴 pi-app TimelineSummary）：压缩前进展、已读/已改文件分层展示
+      type: "compaction_summary";
+      header: string;
+      body: string;
+      readFiles: string[];
+      modifiedFiles: string[];
+    };
+
+// 从 compaction 事件生成可折叠的摘要显示项。
+// 优先使用后端 LLM 摘要（summary 字段）并结构化解析 read-files/modified-files；
+// 摘要缺失时降级为事件的简短提示文本。
+function pushCompactionItem(items: ChatDisplayItem[], event: AgentStreamEvent): void {
+  const summary = event.summary?.trim() || event.content?.trim() || "";
+  const parsed = summary ? parseCompactionSummary(summary) : null;
+  items.push({
+    type: "compaction_summary",
+    header: "上下文已自动压缩（保留任务连续性）",
+    body: parsed?.body || summary || "（无可用的压缩摘要）",
+    readFiles: parsed?.readFiles ?? [],
+    modifiedFiles: parsed?.modifiedFiles ?? [],
+  });
+}
 
 /// 为 ChatDisplayItem 生成稳定 ID（用于 React key 和 Virtuoso）
 export function getItemId(item: ChatDisplayItem, index: number): string {
@@ -55,10 +87,11 @@ export function getItemId(item: ChatDisplayItem, index: number): string {
   return `${item.type}-${index}`;
 }
 
-/// 从 ask_user 工具参数中解析 question 与 options（参数可能是 JSON 字符串或对象）
+/// 从 ask_user 工具参数中解析 question / options / kind / placeholder / submissionSchema
+///（参数可能是 JSON 字符串或对象）
 export function parseAskUserArgs(
   args: unknown
-): { question: string; options: string[] } {
+): { question: string; options: string[]; kind: AskUserKind; placeholder?: string; submissionSchema?: Record<string, unknown> } {
   let obj: Record<string, unknown> = {};
   if (typeof args === "string") {
     try {
@@ -73,7 +106,15 @@ export function parseAskUserArgs(
   const options = Array.isArray(obj.options)
     ? obj.options.filter((o): o is string => typeof o === "string")
     : [];
-  return { question, options };
+  const rawKind = typeof obj.ask_kind === "string" ? obj.ask_kind : "";
+  const kind: AskUserKind =
+    rawKind === "confirm" || rawKind === "input" || rawKind === "editor" ? rawKind : "select";
+  const placeholder = typeof obj.placeholder === "string" ? obj.placeholder : undefined;
+  const submissionSchema =
+    obj.submission_schema && typeof obj.submission_schema === "object"
+      ? (obj.submission_schema as Record<string, unknown>)
+      : undefined;
+  return { question, options, kind, placeholder, submissionSchema };
 }
 
 export function displayItemsFromMessages(
@@ -180,7 +221,7 @@ export function rebuildDisplayItemsFromEvents(
         const callId = event.call_id || "";
         if (toolName === "ask_user") {
           // ask_user 渲染为交互式提问卡片（含选项按钮），不再显示普通工具调用卡片
-          const { question, options } = parseAskUserArgs(
+          const { question, options, kind, placeholder, submissionSchema } = parseAskUserArgs(
             (event as any).tool_args ?? (event as any).arguments
           );
           items.push({
@@ -188,6 +229,9 @@ export function rebuildDisplayItemsFromEvents(
             call_id: callId,
             question,
             options,
+            kind,
+            placeholder,
+            submissionSchema,
             status: "running",
           });
           break;
@@ -285,12 +329,15 @@ export function rebuildDisplayItemsFromEvents(
         break;
       case "inference_complete": {
         // 会话历史持久化已剔除 Token 事件（防膨胀），助手正文改由 InferenceComplete.content
-        // 完整承载。即使实时流中 Token 已累积（流式追加路径），也必须用 InferenceComplete.content
-        // 替换，因为 Token 可能因 event_tx 通道满被 try_send 丢弃导致截断，而 InferenceComplete.content
-        // 是后端 collect_stream 完整收集的最终文本，是权威来源。reasoning 保留已有的思考部分。
+        // 完整承载。InferenceComplete.content 是后端 collect_stream 完整收集的最终文本，是权威来源，
+// 可在无正文时补全。但若当前段落已累积正文（残留流式缓冲/已流式加载的 token），应保留已呈现
+// 内容，避免用「中断总结」重复覆盖用户已看到的内容；仅在无正文时用其补全。
         const content = event.content || "";
         const pendingReasoning: string[] = currentBuilder?.reasoningParts ?? [];
-        if (content.trim().length >= 2) {
+        const hasPendingContent = currentBuilder
+          ? currentBuilder.contentParts.join("").trim().length > 0
+          : false;
+        if (content.trim().length >= 2 && !hasPendingContent) {
           currentBuilder = {
             contentParts: [content],
             reasoningParts: pendingReasoning,
@@ -303,7 +350,6 @@ export function rebuildDisplayItemsFromEvents(
       // 以下事件类型不产生显示项（避免与 token/thinking 流式内容重复）
       case "system":
       case "command_output":
-      case "compaction":
       case "state_changed":
       case "plan_generated":
       case "plan_approved":
@@ -313,6 +359,12 @@ export function rebuildDisplayItemsFromEvents(
       case "simplify_started":
       case "simplify_completed":
         flushAssistant();
+        break;
+      case "compaction":
+        // 压缩摘要独立卡片：把压缩前进展以可折叠方式告知用户，
+        // 避免"压缩后任务无端中断/不可见"（借鉴 pi-app TimelineSummary）
+        flushAssistant();
+        pushCompactionItem(items, event);
         break;
       case "iteration_progress":
         flushAssistant();
@@ -497,7 +549,7 @@ export function appendEvents(
         const callId = event.call_id || "";
         if (toolName === "ask_user") {
           // ask_user 渲染为交互式提问卡片（含选项按钮），不再显示普通工具调用卡片
-          const { question, options } = parseAskUserArgs(
+          const { question, options, kind, placeholder, submissionSchema } = parseAskUserArgs(
             (event as any).tool_args ?? (event as any).arguments
           );
           toolIdx.set(callId, newItems.length);
@@ -506,6 +558,9 @@ export function appendEvents(
             call_id: callId,
             question,
             options,
+            kind,
+            placeholder,
+            submissionSchema,
             status: "running",
           });
           break;
@@ -675,7 +730,6 @@ export function appendEvents(
       // 以下事件类型不产生显示项（避免与 token/thinking 流式内容重复）
       case "system":
       case "command_output":
-      case "compaction":
       case "state_changed":
       case "plan_generated":
       case "plan_approved":
@@ -686,12 +740,19 @@ export function appendEvents(
       case "simplify_completed":
         flushStreaming();
         break;
+      case "compaction":
+        flushStreaming();
+        pushCompactionItem(newItems, event);
+        break;
       case "inference_complete": {
-        // 实时流中正文可能因 event_tx 通道满被 try_send 丢弃导致截断，
-        // InferenceComplete.content 是后端 collect_stream 完整收集的最终文本，是权威来源。
-        // 总是用它替换（而非合并），因为它一定包含所有已发送的 Token 内容。
+        // InferenceComplete.content 是最终文本的权威来源，可在本段落无正文时补全（如纯回放、
+        // 中断后的总结）。但若当前已累积正文（token 已流式加载/残留流式缓冲），须保留已呈现
+        // 内容，避免用「中断总结」重复覆盖用户已看到的部分。
         const content = event.content || "";
-        if (content.trim().length >= 2) {
+        const hasPendingContent = currentBuilder
+          ? currentBuilder.contentParts.join("").trim().length > 0
+          : false;
+        if (content.trim().length >= 2 && !hasPendingContent) {
           if (!currentBuilder) currentBuilder = { contentParts: [], reasoningParts: [] };
           if (sawToolCall) currentBuilder.likelySummary = true;
           currentBuilder.contentParts = [content];

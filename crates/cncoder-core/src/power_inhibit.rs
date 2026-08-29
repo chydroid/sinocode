@@ -82,7 +82,7 @@ fn detect_platform() -> InhibitPlatform {
 
     #[cfg(target_os = "windows")]
     {
-        return InhibitPlatform::WindowsExecutionState;
+        InhibitPlatform::WindowsExecutionState
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

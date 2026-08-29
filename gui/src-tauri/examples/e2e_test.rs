@@ -72,6 +72,7 @@ async fn main() {
             api_key_env: None,
             base_url: Some("https://zhenze-huhehaote.cmecloud.cn/api/coding/v1".to_string()),
             secret_key_env: None,
+            send_stream_options: false,
         });
         config.api_keys.insert("ecloud".to_string(), "sac_0vJZM2EcR7V8qEsBGqnxd2Vc6ppiVnbdznklXHk".to_string());
         config.general.default_provider = "ECloud".to_string();
@@ -425,6 +426,7 @@ async fn main() {
                     tool_call_count,
                     per_tool_token_stats: _,
                     iteration_count,
+                    elapsed_duration_ms: _,
                 } => {
                     println!("\n[事件] SessionStats:");
                     println!(

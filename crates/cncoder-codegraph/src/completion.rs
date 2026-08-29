@@ -141,18 +141,15 @@ pub struct CompletionItem {
 /// 插入文本格式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum InsertTextFormat {
     /// 纯文本
+    #[default]
     PlainText,
     /// 代码片段（含占位符）
     Snippet,
 }
 
-impl Default for InsertTextFormat {
-    fn default() -> Self {
-        Self::PlainText
-    }
-}
 
 /// 补全请求
 #[derive(Debug, Clone, Serialize, Deserialize)]

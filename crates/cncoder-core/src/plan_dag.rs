@@ -231,8 +231,10 @@ impl HandoffArtifact {
 /// 节点状态（借鉴 jcode `PlanGraphSummary` 的状态集）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum NodeStatus {
     /// 待定（依赖未完成）
+    #[default]
     Pending,
     /// 就绪（所有依赖已完成，可执行）
     Ready,
@@ -248,11 +250,6 @@ pub enum NodeStatus {
     Skipped,
 }
 
-impl Default for NodeStatus {
-    fn default() -> Self {
-        Self::Pending
-    }
-}
 
 /// 计划节点（增强版：支持 DAG 高级特性）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -594,7 +591,7 @@ impl PlanGraph {
         // Deep 模式验证产物
         if self.mode.requires_gates() && !is_gate {
             if artifact.findings.trim().is_empty() {
-                return Err(format!("Deep 模式要求非空 findings"));
+                return Err("Deep 模式要求非空 findings".to_string());
             }
             if artifact.what_i_did_not_check.is_empty() {
                 return Err("Deep 模式要求列出 'what_i_did_not_check'".into());

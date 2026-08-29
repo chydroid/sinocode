@@ -32,6 +32,8 @@ pub enum SoftInterruptSource {
     SystemNotification,
     /// 工具建议（如 post_edit 扫描发现的问题）
     ToolSuggestion,
+    /// 手动上下文压缩（/compact 命令）——content 存放可选的压缩指令（user directives）
+    ManualCompact,
 }
 
 /// 软中断条目（借鉴 jcode `SoftInterrupt`）
@@ -107,7 +109,7 @@ pub fn queue_soft_interrupt(
 
     let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
     q.entry(session_id.to_string())
-        .or_insert_with(Vec::new)
+        .or_default()
         .push(interrupt);
 
     debug!(
@@ -118,6 +120,68 @@ pub fn queue_soft_interrupt(
     // 持久化（best-effort）
     drop(q);
     let _ = persist_soft_interrupts(session_id);
+}
+
+/// 入队一次手动上下文压缩请求（/compact 命令）
+///
+/// 以 `urgent=true` 的 `ManualCompact` 软中断入队，运行中的 Agent 会在下一个
+/// 安全点（工具执行后 / 迭代边界）取出并调用 `step_compact`。
+/// `directives` 为可选的压缩指令（可为空字符串），供用户自定义压缩要求。
+pub fn queue_manual_compact(session_id: &str, directives: &str) {
+    queue_soft_interrupt(
+        session_id,
+        directives.to_string(),
+        true,
+        SoftInterruptSource::ManualCompact,
+    );
+}
+
+/// 仅取出指定来源的软中断（供手动压缩等需特殊处理的来源使用）
+///
+/// 与 `take_post_tool_soft_interrupt` 类似，但只取 `source` 匹配的中断，
+/// 其余来源的软中断保留在队列中等待后续注入。
+pub fn take_source_soft_interrupt(
+    session_id: &str,
+    source: SoftInterruptSource,
+) -> Vec<SoftInterrupt> {
+    let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(interrupts) = q.get_mut(session_id) else {
+        return Vec::new();
+    };
+    let mut taken = Vec::new();
+    let mut remaining: Vec<SoftInterrupt> = Vec::new();
+    for i in interrupts.drain(..) {
+        if i.source == source {
+            taken.push(i);
+        } else {
+            remaining.push(i);
+        }
+    }
+    if taken.is_empty() {
+        if remaining.is_empty() {
+            q.remove(session_id);
+        } else {
+            *interrupts = remaining;
+        }
+        drop(q);
+        let _ = persist_soft_interrupts(session_id);
+        return Vec::new();
+    }
+    if remaining.is_empty() {
+        q.remove(session_id);
+    } else {
+        *interrupts = remaining;
+    }
+    drop(q);
+
+    debug!(
+        "SoftInterrupt 取出 {} 条 (source=ManualCompact, session={})",
+        taken.len(),
+        session_id
+    );
+
+    let _ = persist_soft_interrupts(session_id);
+    taken
 }
 
 /// 在工具执行后取出待注入的软中断（借鉴 jcode `take_post_tool_soft_interrupt`）
@@ -208,7 +272,7 @@ fn persist_soft_interrupts(session_id: &str) -> std::io::Result<()> {
     })();
     if let Err(e) = write_result {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.into());
+        return Err(e);
     }
 
     debug!(

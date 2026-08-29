@@ -97,7 +97,7 @@ pub fn record_token_usage(session_id: &str, total_tokens: u64, output_tokens: u6
 
     let metrics = reg
         .entry(session_id.to_string())
-        .or_insert_with(Default::default);
+        .or_default();
 
     metrics.token_samples.push((now, total_tokens, output_tokens));
     metrics.cumulative_total_tokens += total_tokens;
@@ -117,7 +117,7 @@ pub fn record_turn(session_id: &str) {
 
     let metrics = reg
         .entry(session_id.to_string())
-        .or_insert_with(Default::default);
+        .or_default();
 
     metrics.turns += 1;
     metrics.last_activity = Some(now);
@@ -133,7 +133,7 @@ pub fn record_activity(session_id: &str) {
 
     let metrics = reg
         .entry(session_id.to_string())
-        .or_insert_with(Default::default);
+        .or_default();
 
     metrics.last_activity = Some(now);
 }

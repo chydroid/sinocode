@@ -673,6 +673,7 @@ pub struct PreflightRunner {
     /// 工作目录
     working_dir: PathBuf,
     /// 自定义检查
+    #[allow(clippy::type_complexity)]
     custom_checks: Vec<Box<dyn Fn(&OvernightTaskCard) -> PreflightCheck + Send + Sync>>,
 }
 
@@ -935,6 +936,7 @@ struct DiskInfo {
     total_gb: f64,
 }
 
+#[allow(clippy::ptr_arg)]
 fn disk_space(path: &PathBuf) -> Result<DiskInfo, String> {
     // 使用平台无关的方式获取磁盘空间
     #[cfg(windows)]
@@ -1107,6 +1109,7 @@ pub struct CoordinatorProgress {
 pub const MAX_TASK_CARDS: usize = 500;
 
 /// 任务协调器
+#[allow(clippy::type_complexity)]
 pub struct TaskCoordinator {
     config: CoordinatorConfig,
     /// 任务卡片队列
@@ -1335,11 +1338,9 @@ impl TaskCoordinator {
         } else {
             1
         };
-        let current_batch = if self.config.batch_size > 0 {
-            (completed + failed + skipped) / self.config.batch_size + 1
-        } else {
-            1
-        };
+        let current_batch = (completed + failed + skipped)
+            .checked_div(self.config.batch_size)
+            .map_or(1, |q| q + 1);
 
         CoordinatorProgress {
             total_tasks: total,
@@ -1696,7 +1697,7 @@ impl OvernightManager {
 
         // 检查待执行队列中的任务
         // BinaryHeap 不支持按 id 移除，需要重建
-        let old_queue = std::mem::replace(&mut self.pending_tasks, BinaryHeap::new());
+        let old_queue = std::mem::take(&mut self.pending_tasks);
         let mut found = false;
         for pt in old_queue {
             if pt.task.id == task_id {

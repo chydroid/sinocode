@@ -140,9 +140,10 @@ pub fn fuzzy_match(pattern: &str, target: &str) -> f64 {
 /// - `score`: 匹配得分 (0.0 ~ 1.0)
 /// - `highlights`: 匹配高亮区间列表，每个区间为 `(start, end)` —
 ///   原始字符串中的字节偏移量
-pub fn fuzzy_match_list<'a>(
+#[allow(clippy::type_complexity)]
+pub fn fuzzy_match_list(
     pattern: &str,
-    candidates: &'a [String],
+    candidates: &[String],
     max_results: usize,
 ) -> Vec<(usize, f64, Vec<(usize, usize)>)> {
     let mut results: Vec<_> = candidates

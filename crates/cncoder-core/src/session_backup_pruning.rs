@@ -37,14 +37,11 @@ fn claim_prune_slot() -> bool {
     let mut last = LAST_PRUNE.lock().unwrap_or_else(|e| e.into_inner());
     let now = SystemTime::now();
 
-    match *last {
-        Some(last_time) => {
-            let elapsed = now.duration_since(last_time).unwrap_or(Duration::ZERO);
-            if elapsed < Duration::from_secs(PRUNE_INTERVAL_SECS) {
-                return false;
-            }
+    if let Some(last_time) = *last {
+        let elapsed = now.duration_since(last_time).unwrap_or(Duration::ZERO);
+        if elapsed < Duration::from_secs(PRUNE_INTERVAL_SECS) {
+            return false;
         }
-        None => {}
     }
 
     *last = Some(now);
@@ -156,7 +153,6 @@ pub fn retention_days() -> u64 {
 mod tests {
     use super::*;
     use std::fs;
-    use std::thread::sleep;
 
     #[test]
     fn test_prune_removes_old_bak() {

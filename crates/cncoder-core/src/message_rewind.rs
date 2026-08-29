@@ -110,7 +110,7 @@ pub fn rewind_to_message(
         let has_tool_calls = target_msg
             .tool_calls
             .as_ref()
-            .map_or(false, |calls| !calls.is_empty());
+            .is_some_and(|calls| !calls.is_empty());
 
         if has_tool_calls && target_idx > 0 {
             // 回退到前一条可回滚消息

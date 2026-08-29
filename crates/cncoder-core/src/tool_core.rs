@@ -649,21 +649,19 @@ impl ToolDiscoverer {
                     }
                 }
                 // 类别过滤
-                if !query.categories.is_empty() {
-                    if !query
+                if !query.categories.is_empty()
+                    && !query
                         .categories
                         .iter()
                         .any(|c| tool.categories.contains(c))
                     {
                         return false;
                     }
-                }
                 // 标签过滤
-                if !query.tags.is_empty() {
-                    if !query.tags.iter().any(|t| tool.tags.contains(t)) {
+                if !query.tags.is_empty()
+                    && !query.tags.iter().any(|t| tool.tags.contains(t)) {
                         return false;
                     }
-                }
                 // 只读过滤
                 if let Some(read_only) = query.read_only {
                     if tool.read_only != read_only {
@@ -768,7 +766,7 @@ impl ToolDiscoverer {
                     .map(|s| (t, s))
             })
             .collect();
-        pairs.sort_by(|a, b| b.1.call_count.cmp(&a.1.call_count));
+        pairs.sort_by_key(|b| std::cmp::Reverse(b.1.call_count));
         pairs.truncate(top_n);
         pairs
     }

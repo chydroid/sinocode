@@ -40,6 +40,7 @@ pub enum MetricsLanguage {
 
 impl MetricsLanguage {
     /// 从字符串解析语言
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "rust" => Some(MetricsLanguage::Rust),
@@ -627,11 +628,10 @@ impl CodeMetricsAnalyzer {
                 }
                 if !found_open {
                     // 单行箭头函数（无花括号）：如 `const f = (x) => x + 1`
-                    if lang == &MetricsLanguage::JavaScript || lang == &MetricsLanguage::TypeScript {
-                        if line.contains("=>") {
+                    if (lang == &MetricsLanguage::JavaScript || lang == &MetricsLanguage::TypeScript)
+                        && line.contains("=>") {
                             lengths.push(1);
                         }
-                    }
                     i += 1;
                 }
             } else {
@@ -711,8 +711,8 @@ impl CodeMetricsAnalyzer {
         while i < lines.len() {
             let line = lines[i].trim();
             if fn_pattern.is_match(line) {
-                let mut max_depth = 0;
-                let mut current_depth = 0;
+                let mut max_depth: usize = 0;
+                let mut current_depth: usize = 0;
                 let mut found_open = false;
                 let mut j = i;
                 let mut fn_done = false;
@@ -727,7 +727,7 @@ impl CodeMetricsAnalyzer {
                                 found_open = true;
                             }
                             '}' => {
-                                if current_depth > 0 { current_depth -= 1; }
+                                current_depth = current_depth.saturating_sub(1);
                                 if current_depth == 0 && found_open {
                                     depths.push(max_depth);
                                     fn_done = true;
@@ -766,6 +766,7 @@ impl CodeMetricsAnalyzer {
     }
 
     /// 生成文件警告
+    #[allow(clippy::too_many_arguments)]
     fn generate_warnings(
         &self,
         file_path: &str,
@@ -1077,6 +1078,9 @@ pub fn count_lines(content: &str, lang: &MetricsLanguage) -> (usize, usize, usiz
 pub fn calculate_complexity(content: &str, lang: &MetricsLanguage) -> usize {
     let mut complexity = 1; // 基数
 
+    let arm_re = regex::Regex::new(r"^\s*\S.*\s*=>\s*\{?").unwrap();
+    let ternary_re = regex::Regex::new(r"\?\s*\S+\s*:").unwrap();
+
     for line in content.lines() {
         let trimmed = line.trim();
 
@@ -1120,16 +1124,14 @@ pub fn calculate_complexity(content: &str, lang: &MetricsLanguage) -> usize {
             complexity += 1;
         }
         // match 的每个分支（Rust 的 => 模式）
-        if lang == &MetricsLanguage::Rust {
-            if trimmed.contains("=>") && !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
+        if lang == &MetricsLanguage::Rust
+            && trimmed.contains("=>") && !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
                 // 用正则匹配 match arm 模式
-                let arm_re = regex::Regex::new(r"^\s*\S.*\s*=>\s*\{?").unwrap();
                 if arm_re.is_match(trimmed) && !trimmed.contains("->") {
                     // 排除函数返回类型中的 -> 和闭包
                     complexity += 1;
                 }
             }
-        }
 
         // 逻辑运算符 && 和 ||
         // 统计行内逻辑运算符数量（每个额外增加 1）
@@ -1145,7 +1147,6 @@ pub fn calculate_complexity(content: &str, lang: &MetricsLanguage) -> usize {
             if lang == &MetricsLanguage::Rust {
                 // Rust 的 ? 可能用于错误传播，需要区分
                 // 三元运算符模式：条件 ? 值1 : 值2
-                let ternary_re = regex::Regex::new(r"\?\s*\S+\s*:").unwrap();
                 let count = ternary_re.find_iter(trimmed).count();
                 complexity += count;
             } else {
@@ -1421,6 +1422,7 @@ fn generate_suggestions(
 ///
 /// # 返回
 /// Markdown 格式的字符串
+#[allow(clippy::too_many_arguments)]
 pub fn generate_report(
     score: u32,
     grade: &str,
@@ -2188,7 +2190,7 @@ def calculate(x: int, y: int) -> int:
 
         assert_eq!(result.code_metrics.function_count, 2);
         assert_eq!(result.todo_items.len(), 2);
-        assert!(result.scanned_files.len() >= 1);
+        assert!(!result.scanned_files.is_empty());
     }
 
     #[test]
@@ -2275,8 +2277,7 @@ pub fn add(a: i32, b: i32) -> i32 {
         )
         .unwrap();
 
-        let mut config = HealthCheckConfig::default();
-        config.check_complexity = false;
+        let config = HealthCheckConfig { check_complexity: false, ..Default::default() };
         let analyzer = CodeMetricsAnalyzer::new(config);
         let result = analyzer.analyze_project(dir.path()).unwrap();
 
@@ -2299,8 +2300,7 @@ pub fn add(a: i32, b: i32) -> i32 {
         )
         .unwrap();
 
-        let mut config = HealthCheckConfig::default();
-        config.track_todos = false;
+        let config = HealthCheckConfig { track_todos: false, ..Default::default() };
         let analyzer = CodeMetricsAnalyzer::new(config);
         let result = analyzer.analyze_project(dir.path()).unwrap();
 
@@ -2317,8 +2317,7 @@ pub fn add(a: i32, b: i32) -> i32 {
         )
         .unwrap();
 
-        let mut config = HealthCheckConfig::default();
-        config.generate_markdown = false;
+        let config = HealthCheckConfig { generate_markdown: false, ..Default::default() };
         let analyzer = CodeMetricsAnalyzer::new(config);
         let result = analyzer.analyze_project(dir.path()).unwrap();
 

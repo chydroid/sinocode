@@ -293,7 +293,7 @@ impl BackgroundIndexer {
                 if let Ok(Some(hash)) = self.get_file_hash(file_path) {
                     if self.is_file_unchanged(file_path, &hash) {
                         skipped = skipped.saturating_add(1);
-                        if (i + 1) as u64 % self.config.progress_report_interval == 0 {
+                        if ((i + 1) as u64).is_multiple_of(self.config.progress_report_interval) {
                             self.update_progress(indexed, failed, skipped, Some(file_path)).await;
                         }
                         continue;
@@ -322,7 +322,7 @@ impl BackgroundIndexer {
                         }
                     }
 
-                    if (indexed + failed) % self.config.progress_report_interval == 0 {
+                    if (indexed + failed).is_multiple_of(self.config.progress_report_interval) {
                         self.update_progress(indexed, failed, skipped, Some(&path)).await;
                     }
                 }
@@ -585,12 +585,10 @@ fn glob_match(pattern: &str, name: &str) -> bool {
         let inner = &pattern[1..pattern.len() - 1];
         return name.contains(inner);
     }
-    if pattern.starts_with('*') {
-        let suffix = &pattern[1..];
+    if let Some(suffix) = pattern.strip_prefix('*') {
         return name.ends_with(suffix);
     }
-    if pattern.ends_with('*') {
-        let prefix = &pattern[..pattern.len() - 1];
+    if let Some(prefix) = pattern.strip_suffix('*') {
         return name.starts_with(prefix);
     }
     false
@@ -620,6 +618,8 @@ mod tests {
     fn test_is_source_file() {
         let tmp = TempDir::new().unwrap();
         let db_path = tmp.path().join("test.db");
+        // DatabaseConnection 非 Sync；此处 Arc 仅在单线程测试内使用，未跨线程共享。
+        #[allow(clippy::arc_with_non_send_sync)]
         let db = Arc::new(DatabaseConnection::initialize(&db_path).unwrap());
         let indexer = BackgroundIndexer::new(
             BackgroundIndexConfig::default(),

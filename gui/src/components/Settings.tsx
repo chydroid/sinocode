@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { UpdateSettings } from "./UpdateSettings";
 import {
   FiX,
   FiLoader,
@@ -27,6 +28,7 @@ import {
   FiChevronDown,
   FiTool,
   FiPlay,
+  FiArrowDown,
 } from "react-icons/fi";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
@@ -48,6 +50,7 @@ type SettingKey =
   | "plan_mode"
   | "auto_approve_low_risk"
   | "max_iterations"
+  | "auto_review"
   | "stream_idle_timeout_secs"
   | "thinking_only_timeout_secs"
   | "no_content_wall_clock_timeout_secs"
@@ -76,7 +79,7 @@ type SettingKey =
   | "complex_model"
   | "reasoning_preview_len";
 
-type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "hooks";
+type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "hooks" | "update";
 
 interface TabDef {
   id: TabId;
@@ -94,6 +97,7 @@ const TABS: TabDef[] = [
   { id: "server", labelKey: "settings.tab.server", icon: <FiServer className="w-4 h-4" /> },
   { id: "appearance", labelKey: "settings.tab.appearance", icon: <FiEye className="w-4 h-4" /> },
   { id: "project", labelKey: "settings.tab.project", icon: <FiFolder className="w-4 h-4" /> },
+  { id: "update", labelKey: "settings.tab.update", icon: <FiArrowDown className="w-4 h-4" /> },
 ];
 
 // 提供商分组结构（国内/国际/本地/自定义）
@@ -2445,6 +2449,19 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             </SettingField>
 
             <SettingField
+              label="自动代码审查 (auto_review)"
+              description="任务产生最终答复前自动触发 repo_map + review 子代理校验并回写小结（默认关闭，避免额外模型成本，需配置子智能体管理系统）"
+              saving={savingKey === "auto_review"}
+              saved={savedKey === "auto_review"}
+            >
+              <ToggleSwitch
+                checked={config.auto_review ?? false}
+                onChange={(v) => updateConfig("auto_review", v)}
+                label="自动代码审查"
+              />
+            </SettingField>
+
+            <SettingField
               label="流式响应空闲超时（秒）"
               description="两个流式事件之间的最大间隔时间（0=禁用），默认 180 秒"
               saving={savingKey === "stream_idle_timeout_secs"}
@@ -3243,21 +3260,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             <div className="space-y-3 p-3 bg-surface-active/50 rounded border border-border">
               <div className="text-xs font-semibold text-text-secondary">添加新 Hook</div>
 
-              {/* 第一行：事件类型选择 */}
-              <div className="flex items-center gap-2">
-                <label className="text-xs text-text-secondary w-24 flex-shrink-0">事件类型</label>
-                <select
-                  value={newHookEvent}
-                  onChange={(e) => setNewHookEvent(e.target.value)}
-                  className="flex-1 bg-surface-active text-xs text-text border border-border rounded px-2 py-1.5 outline-none focus:border-accent"
-                >
-                  {HOOK_EVENTS.map((ev) => (
-                    <option key={ev} value={ev}>{ev}</option>
-                  ))}
-                </select>
-              </div>
-
-              {/* 第二行：Hook 类型选择 */}
+              {/* 第一行：Hook 类型选择 */}
               <div className="flex items-center gap-2">
                 <label className="text-xs text-text-secondary w-24 flex-shrink-0">Hook 类型</label>
                 <select
@@ -3268,6 +3271,20 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   <option value="command">command — 执行 Shell 命令</option>
                   <option value="prompt">prompt — 注入提示词</option>
                   <option value="agent">agent — 启动子智能体</option>
+                </select>
+              </div>
+
+              {/* 第二行：事件类型选择 */}
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-text-secondary w-24 flex-shrink-0">事件类型</label>
+                <select
+                  value={newHookEvent}
+                  onChange={(e) => setNewHookEvent(e.target.value)}
+                  className="flex-1 bg-surface-active text-xs text-text border border-border rounded px-2 py-1.5 outline-none focus:border-accent"
+                >
+                  {HOOK_EVENTS.map((ev) => (
+                    <option key={ev} value={ev}>{ev}</option>
+                  ))}
                 </select>
               </div>
 
@@ -3384,6 +3401,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             </SettingField>
           </div>
         );
+      case "update":
+        return <UpdateSettings />;
     }
   };
 

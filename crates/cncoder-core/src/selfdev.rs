@@ -306,9 +306,7 @@ fn extract_value(content: &str, key: &str) -> Option<String> {
         if trimmed.starts_with(&format!("{} ", key))
             || trimmed.starts_with(&format!("{}=", key))
         {
-            let value_part = trimmed
-                .splitn(2, '=')
-                .nth(1)?
+            let value_part = trimmed.split_once('=')?.1
                 .trim()
                 .trim_matches('"')
                 .to_string();

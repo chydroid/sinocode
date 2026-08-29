@@ -4,7 +4,7 @@
 >
 > AI 开发框架，支持 GUI 与 CLI 双界面，兼容 Claude Code 插件生态与 MCP 协议。
 
-🟢 **Stable** | 当前版本 `1.0.167`
+🟢 **Stable** | 当前版本 `1.0.171`
 
 ## 主要特性
 
@@ -22,6 +22,7 @@
 - **MCP 健康检查**：调用 MCP 工具前自动检查服务器可用性，避免无效调用
 - **原子批量编辑**：`multi_edit` 重构，支持先定位后应用的安全编辑策略
 - **GUI 消息队列**：发送队列支持排队消息，停止功能独立至标签右键菜单
+- **补充消息 steering**：Agent 运行中可连续发多条补充消息，在任务内安全点实时 follow-up，输入框上方面板显示排队中/已发送状态
 - **会话持久化**：JSON 权威源 + SQLite 元数据索引，支持断线重连与跨会话历史
 - **CLI**：TUI 全屏交互、Headless 模式（CI/CD）、MCP Server 模式、rustyline Tab 补全
 - **GUI 桌面应用**：Tauri + React + Monaco Editor，含文件树、Diff 审查、终端、内联补全、会话历史

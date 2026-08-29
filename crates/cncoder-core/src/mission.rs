@@ -31,8 +31,10 @@ fn ensure_init() {
 /// 使命状态（借鉴 jcode `MissionStatus`）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum MissionStatus {
     /// 活跃中：任务正在执行
+    #[default]
     Active,
     /// 暂停：用户或系统暂停了任务
     Paused,
@@ -44,11 +46,6 @@ pub enum MissionStatus {
     Cancelled,
 }
 
-impl Default for MissionStatus {
-    fn default() -> Self {
-        Self::Active
-    }
-}
 
 impl std::fmt::Display for MissionStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -301,7 +298,7 @@ pub fn active_system_reminder(session_id: &str) -> Option<String> {
 /// 中断后恢复时，生成续跑提示让模型快速回到状态。
 pub fn continuation_prompt(session_id: &str) -> Option<String> {
     let mission = get(session_id)?;
-    let mut prompt = format!("# 任务续跑\n\n");
+    let mut prompt = "# 任务续跑\n\n".to_string();
     prompt.push_str(&format!("**目标**: {}\n", mission.objective));
     if !mission.long_horizon_intent.is_empty() {
         prompt.push_str(&format!("**长程意图**: {}\n", mission.long_horizon_intent));
@@ -331,7 +328,7 @@ pub fn summary_report(session_id: &str) -> String {
     match get(session_id) {
         None => "使命未创建".to_string(),
         Some(mission) => {
-            let mut output = format!("=== 使命摘要 ===\n");
+            let mut output = "=== 使命摘要 ===\n".to_string();
             output.push_str(&format!("目标: {}\n", mission.objective));
             output.push_str(&format!("状态: {}\n", mission.status));
             if !mission.long_horizon_intent.is_empty() {

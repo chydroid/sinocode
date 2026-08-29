@@ -130,6 +130,7 @@ fn default_entry_type() -> String {
 /// - 旧格式：顶层直接是 `skills: [ {name, description, path, ...} ]`
 /// - 新格式（Claude Code 现行）：顶层是 `plugins: [ {name, description, author,
 ///   category, source:{path,...}} ]`，每个成员通过 `source.path` 指向仓库内目录。
+///
 /// 通过自定义 Deserialize 将两种格式统一归一化为 `skills` 列表。
 #[derive(Debug, Clone, Serialize)]
 pub struct MarketplaceManifest {
@@ -847,9 +848,7 @@ impl MarketplaceClient {
                 Ok(resp) if resp.status() == 404 => {
                     // 404 不是网络错误，记日志后尝试下一个 URL
                     tracing::debug!("URL 返回 404: {}", url);
-                    last_err = Some(PluginError::Other(format!(
-                        "市场清单不存在（HTTP 404）"
-                    )));
+                    last_err = Some(PluginError::Other("市场清单不存在（HTTP 404）".to_string()));
                 }
                 Ok(resp) => {
                     tracing::debug!("URL 返回 HTTP {}: {}", resp.status(), url);
@@ -891,6 +890,7 @@ impl MarketplaceClient {
     /// 3. gh-proxy.com 代理
     /// 4. ghproxy.net 代理（备用）
     /// 5. ghfast.top 代理（备用）
+    ///
     /// 同时尝试 .claude-plugin/marketplace.json 和根目录 marketplace.json 两个路径。
     ///
     /// R17-DEEP-032: 候选 URL 较多，配合 8s 单请求超时与全局搜索超时，

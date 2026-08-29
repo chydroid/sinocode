@@ -66,6 +66,10 @@ const zhCN = {
   "chat.ask_user.submit": "发送",
   "chat.ask_user.answered": "已选择，等待继续",
   "chat.ask_user.send_failed": "发送回答失败",
+  "chat.ask_user.confirm": "确认",
+  "chat.ask_user.cancel": "取消",
+  "chat.ask_user.editor_placeholder": "请输入或编辑你的回答...",
+  "chat.compact.requested": "正在压缩上下文...",
 
   // 输入区
   "chat.send": "发送消息",
@@ -161,6 +165,7 @@ const zhCN = {
   "settings.tab.server": "服务器",
   "settings.tab.appearance": "外观",
   "settings.tab.project": "项目",
+  "settings.tab.update": "更新",
 
   // Settings - Agent 行为
   "settings.agent.auto_lint": "自动 Lint",

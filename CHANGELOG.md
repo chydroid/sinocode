@@ -4,6 +4,96 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [GUI 1.0.171] - 2026-08-30
+
+### 新功能：参照 Pi 项目的后续改进（C 缓存微优化 + A 组中优先级）
+
+> 本版本实现了 improvements-vs-pi.md 中列出的 C 与 A 组核心项，并打通配置持久化闭环。
+
+- **C. 缓存微优化：避免污染 Tier1 静态前缀**。`forced_continue_msg` / `progress_summary` 不再作为 `system` 插到消息队首（位置 0，会使 Tier1 哈希每轮变动、破坏整段静态前缀缓存），改为插入动态后缀之前；在保证模型能看到靠后提醒的前提下，显著提升 prompt cache 命中率。
+- **A1. `/compact` 手动压缩命令**。暴露 `compress_context` Tauri 命令：Agent 运行态时以软中断（`SoftInterruptSource::ManualCompact`）进队列、在迭代边界统一走 `step_compact`；空闲态时直接调用共享的 `ContextManager::compact_conversation_direct` 一次性语义摘要。手动与自动压缩语义一致，支持可选 user directives 自定义压缩指令。[context.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs)
+- **A2. `ask_user` 多模态 ExtensionUi**。扩展 `ask_user` schema 支持 `ask_kind=select`（默认，选项单选）/ `confirm`（确认/取消）/ `input`（单行文本）/ `editor`（多行编辑）；后端 `ApprovalRequired` 携带 `kind + submissionSchema`，前端 `ChatPanel` 按 kind 渲染 combobox / 文本框 / 多行编辑器，取代原固定确认卡片。[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs)
+- **A3. ExtensionUi 双向结构化回填**。`submit_user_input` 除纯字符串外支持提交字段化对象（按 `submission_schema` 序列化），Agent 收到结构化答案而非仅文本，与 A2 配套。
+- **A4. `auto_review` 子 Agent 自动编排**。借鉴 pi 的 ModeAgent/PlanCheck：任务产生最终答复前自动触发 `execute_review`（Security / Performance / Maintainability 维度）子代理校验后回写小结；配置开关 `auto_review`（默认关，避免额外模型成本，需配置 `SubagentManager`）。后端 `AgentLoopConfig.auto_review` 已贯通持久化与运行时。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
+
+## [GUI 1.0.170] - 2026-08-30
+
+### 新功能：QueuedMessages 队列化 —— Agent 运行中可连续发多条补充消息（steering）
+
+> 用户青睐的一项功能：Agent 执行任务过程中，不再只能干等 `done`，而是可以在运行中输入多条消息，实时 steering/followUp，由 Agent 在当前任务的下一个安全点（迭代边界 / 工具执行后）处理。
+
+- **后端：新增 `queue_user_steer` Tauri 命令**。复用既有 `soft_interrupt` 软中断队列，把用户补充消息写入队列（`SoftInterruptSource::UserMessage`），返回该会话当前待处理条数；session_id 为空时回退到当前全局会话。[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs)
+- **后端：新增迭代边界注入 `drain_steering_queue`**。每次推理开始前消费队列并注入补充消息；配合既有 G14 工具后置注入，覆盖「非工具路径」也能及时响应。用户来源统一以 `role:user` 注入（模型当作新指令回应）、系统通知仍为 `system`，通过共享方法 `inject_soft_interrupts` 保证注入语义一致。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
+- **前端：运行中可发消息入队**。`handleSend` 运行分支不再排队等任务结束后自动发送，而是调用 `invoke("queue_user_steer")` 实时 steering；输入框在运行中保持可发送。[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)
+- **前端：补充消息队列面板**。在输入框上方展示每条补充消息的状态（排队中 / 已发送 / 发送失败）与待处理计数；Agent 产出新内容时推进为「已发送」，任务结束或切换会话时自动清空，避免串到别的会话。
+- **与 `send_message` 的关系**：`send_message` 仍为「立即打断并新起一轮」；steering 为「当前任务内从安全点插入指令」，二者互补。
+
+## [GUI 1.0.169] - 2026-08-30
+
+### 严重修复：API 密钥全变成 *** 号（密钥管理失效）
+
+- **`get_config` 命令用 `mask_secret` 把所有密钥 mask 成 `"***"`**：前端 `Settings.tsx` 里 API key 输入框虽然有 `type="password"` + 点击切换 `show/hide` 逻辑，但后端返回的配置里密钥值已经是固定的 `"***"` 字符串。用户不管点多少次"显示"按钮，看到的永远是三个星号。删除 mask_secret 调用，直接返回原始密钥值。前端 `type="password"` 默认隐藏 + 点击"显示"后可见的机制已经足够提供安全 UI。
+
+### 严重修复：上下文压缩后任务突然结束
+
+> 触发场景：一次 55 轮、89 次工具调用的长会话中，run_command 执行 simulation 脚本 → 触发上下文压缩 → 压缩后 Agent 调用 list_directory（用了 `file_path` 参数失败、重试 `path` 成功）→ Agent 返回一段总结文本 → **任务突然结束**。用户要求的"执行脚本→发现问题→修复"全部没做。
+
+根因链（两处独立问题叠加）：
+
+- **`forced_continue_msg` 是固定文本、没引用 `compacted_summary`**：压缩摘要（LLM 自己写的"到目前为止做了什么"）生成后存在 `context.compacted_summary` 里，但 `step_compact` 注入的继续执行提醒是硬编码的固定文本，完全没包含摘要内容。LLM 压缩后失忆——它只看最后几条消息（list_directory 成功），忘了之前还写了 simulation 脚本没执行，以为任务就是"看目录"。修复：把 `compacted_summary` 直接嵌入 forced_continue_msg，让模型能回忆起挂起的工作。
+- **`should_continue` 给 LLM 的自省机会只有 1 次**：压缩后 LLM 第一次返回纯文本 → stop_reminder 注入 → `stop_reminder_injected=true` → LLM 第二次还是返回纯文本 → `should_continue = (...) && !true = false` → **直接 break 循环结束**。修复：新增 `compaction_tolerance_remaining: u8` 计数器（压缩后设为 3），在归零前 **强制 continue** 且豁免 stop_reminder 检查。给 LLM 3 次额外机会回忆起压缩前的挂起任务。
+
+### 上下文压缩管线深度改进：结构化保留 todo / 计划 / 任务树
+
+> 用户反馈："压缩前要把已经有上下文的核心内容如 todo 等要完整保留下来。哪些要压缩掉、哪些需要保留，要做合理的取舍。"
+
+改进了压缩管线的**分层保留策略**，参考优秀 Agent 项目的实践：
+
+- **compact_with_llm 摘要输入**：原代码对所有对话消息统一 `take(300)` 截断 → 一个 5 条的 todo 列表肯定被截断！现改为：关键状态类消息（含 `"任务列表已更新"` / `"[x]"`+`"[ ]"` 状态标记 / `"[PLAN]"` / `"[TASK_TREE]"` 标记）**完整保留不截断**，其他放宽到 800 字符。
+- **compact_with_llm 摘要 prompt 重写**：从泛泛的"保留关键信息"改为**明确的保留/压缩分层**：
+  - 【必须完整保留】todo 列表/任务清单 → 原样 Markdown 清单，保留状态标记和优先级
+  - 【必须保留】话题目标、决策、已完成/未完成工作、技术细节
+  - 【可以压缩】早期已被覆盖的探索性工具结果、重复思考、大文件中间部分
+- **snip_compact_if_needed 裁剪层**：新增两处关键状态保护：
+  - assistant 消息里 tool_calls 包含 `todo_write` / `plan_mode` / `task_write` → 完整保留（arguments JSON 里有完整 todo 列表）
+  - tool 消息里包含关键状态标记（`"任务列表已更新"`、`"[x]"`+`"[ ]"`、`"[PLAN]"`、`"[TASK_TREE]"`）→ 完整保留（原逻辑统一截断到 100 字符）
+
+### 压缩过程透明化：压缩摘要独立卡片展示（借鉴 pi-app TimelineSummary）
+
+> 背景：此前 `compaction` 事件前端只是 `flushAssistant()` 丢弃，用户对"上下文被压缩了、压缩后丢了什么"完全不可见。长任务（如 55 轮、89 次工具调用）压缩后任务无端中断时，用户无从判断是否还有挂起工作。
+
+借鉴 pi-app `@earendil-works/pi-coding-agent` 的 **TimelineSummary 独立消息**与 `parseCompactionSummary` 结构化分离思路：
+
+- **后端 `AgentStreamEvent::CompactionPerformed` 新增 `summary: Option<String>`**：发送上下文压缩事件时把 `context.compacted_summary`（LLM 压缩摘要）随事件带上。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L859) / [agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L13679)
+- **Tauri 事件透传**：lib.rs 实时路径与两处会话历史回放路径均把 `summary` 放入事件 data（历史回放点直接用 `summary.unwrap_or_default()`），CLI 也打印摘要首行。[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs#L2176)
+- **前端新增 `compaction_summary` 显示项类型**：`useAgent` 提取后端 `summary` 字段；`chatTransformers` 不再丢弃 compaction 事件，而是生成可折叠的摘要卡片。[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts)
+- **`summary.ts` 新增 `parseCompactionSummary`**：解析压缩摘要中的 `<read-files>` / `<modified-files>` 结构化标签，把「压缩前正文」「已读取文件」「已修改/新增文件」分层返回。[summary.ts](file:///e:/develop/cncoder/gui/src/utils/summary.ts)
+- **`ChatPanel` 新增 `CompactionSummaryCard`**：默认折叠，展开后分三区展示（正文 Markdown + 已修改文件 + 已读取文件），用户一眼看到压缩保留了哪些关键信息、避免重复读取。
+
+### 工具调用成功率：参数别名弹性改造
+
+> 触发场景：用 csip-php 项目实际测试 CnCoder 的工具调用能力时，发现 LLM 对"文件路径类"工具的参数名命名不一致——有的写 `path`，有的写 `file_path`；有的写 `old_str`，有的写 `old_string`。schema 层虽已同时声明多个 key，但 executor 层只用 `get_string_arg(args, "path")` 硬编码查主键，导致 LLM 用别名时 executor 找不到参数直接报错，**一次调用失败、浪费往返**。
+
+- **executor 层新增 7 个 alias-fallback helper**：`get_path_arg`（path→file_path）、`get_optional_path_arg`、`get_old_str_arg`（old_str→old_string）、`get_new_str_arg`（new_str→new_string）、`get_source_arg`（source→src）、`get_destination_arg`（destination→dst）、`get_pattern_arg`（pattern→query→search）。优先查主键、找不到自动 fallback 到别名。
+- **executor 层 36 处硬编码替换**：17 处必需路径参数、7 处可选路径参数、4 处 old/new_str、4 处 source/destination、4 处 pattern/query 全部改用 helper，附带的 `.map_err(|_| ToolError::InvalidArguments {...})` 块一并移除（helper 自带统一错误消息）。
+- **registry schema 层 9 个工具补声明别名 properties**：edit_file、multi_edit 加 old_string/new_string；move_file、copy_file 加 src/dst；search_files、search_content、grep_search、web_search、search_in_file 加 query/search。required 数组仍只声明主键，避免两个参数同时传导致 JSON Schema required 校验冲突。
+
+### 严重修复：会话持久化断裂
+
+- **`session_file_path` UUID 校验拦截新格式会话保存**（根因）：`generate_session_id()` 已将会话 ID 改为 `{项目文件夹名}_{YYYYMMDDHHMMSS}` 可读格式（如 `cncoder_20260829143000`），但 `SessionStore::session_file_path()` 仍强制 UUID 格式校验。所有新建会话的 `save_data()`/`save()`/`load()`/`delete()` 调用都会返回"无效的会话 ID 格式"错误，导致会话 JSON 文件从未被写入磁盘。修复：UUID 校验改为 **合法文件名字符校验**（禁止路径分隔符 `/\`、Windows 非法字符 `:*?"<>|`、`.`/`..`），同时保持路径遍历防护。
+- **`compact_oversized` 只扫描 UUID 格式文件**：后台压缩超大历史会话时用 `Uuid::parse_str` 过滤，新格式会话永远不会被压缩。修复：去掉 UUID 过滤，所有 `.json` 文件都进入大小检查。
+- **`SessionId` 仍包装 `Uuid`**：`Session` 内部的 `SessionId(pub Uuid)` 在 `from_data()` 恢复非 UUID 的 `SessionData.id` 时，`unwrap_or_else(SessionId::new())` 会生成全新随机 UUID，彻底丢失原始可读 ID，`to_data()` 后又回写成 UUID 格式。修复：`SessionId` 改为包装 `String`，`from_data()` 直接保留原始 id，`parent_session_id` 同理。
+
+### 自动更新机制
+
+- **Gitee Release 版本检查**：应用启动后自动从 Gitee API 抓取最新 release tag，与当前版本比对，判断是否需要更新。
+- **后台下载 + 原子落盘**：下载安装包到临时 `.part` 文件，完成后校验大小并原子重命名为目标文件，避免半成品。
+- **安装脚本 + 自杀重启**：下载完成后生成 PowerShell 安装脚本，主程序退出后自动执行安装并重启。
+- **设置页更新 Tab**：新增"更新"设置 Tab，支持自动更新开关（默认允许）、手动检查、手动下载、手动安装三个按钮。
+- **帮助按钮绿色徽章**：下载完成后"帮助"按钮右上角显示绿色小圆点 "1"，hover 显示"更新已就绪，重启本项目更新"。
+- **单一状态源**：仅通过 `update_pending.json` 一个状态文件标记待安装状态，避免锁文件/版本判定/清理时机互相打架导致无限重启。
+- **跨平台保护**：`install_update` 仅 Windows 平台可用，其他平台返回不支持提示，编译时条件编译避免无效代码。
+
 > CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.168）。
 
 ## [GUI & CLI 1.0.168] - 2026-08-29

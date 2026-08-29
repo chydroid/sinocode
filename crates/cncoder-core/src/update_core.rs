@@ -106,6 +106,7 @@ pub struct GitHubAsset {
 
 /// 更新检查结果
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum UpdateCheckResult {
     /// 已是最新版本
     UpToDate {
@@ -455,7 +456,7 @@ impl UpdateManager {
         // 尝试查找 SHA256SUMS 资源
         if let Some(checksum_asset) = release.assets.iter().find(|a| a.name == "SHA256SUMS") {
             debug!("下载 SHA256SUMS 校验文件...");
-            match self.download_checksums(&checksum_asset).await {
+            match self.download_checksums(checksum_asset).await {
                 Ok(checksums) => {
                     if let Some(expected) = checksums.get(&asset.name) {
                         if let Err(e) = Self::verify_checksum(&file_path, expected) {

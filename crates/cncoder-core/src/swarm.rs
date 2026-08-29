@@ -34,24 +34,23 @@ use tracing::{debug, info, warn};
 /// 智能体角色（借鉴 jcode `SwarmRole`）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum SwarmRole {
     /// 普通智能体（执行具体任务）
+    #[default]
     Agent,
     /// 协调者（分配任务、整合结果）
     Coordinator,
 }
 
-impl Default for SwarmRole {
-    fn default() -> Self {
-        Self::Agent
-    }
-}
 
 /// 生命周期状态（借鉴 jcode `SwarmLifecycleStatus`）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum SwarmLifecycleStatus {
     /// 已创建（等待初始化）
+    #[default]
     Spawned,
     /// 就绪（已初始化，等待任务）
     Ready,
@@ -67,11 +66,6 @@ pub enum SwarmLifecycleStatus {
     Terminated,
 }
 
-impl Default for SwarmLifecycleStatus {
-    fn default() -> Self {
-        Self::Spawned
-    }
-}
 
 /// 通道索引（借鉴 jcode `ChannelIndex`）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -334,7 +328,7 @@ impl SwarmState {
         let msgs = self
             .messages
             .entry(msg.channel)
-            .or_insert_with(Vec::new);
+            .or_default();
         if msgs.len() >= MAX_MESSAGES_PER_CHANNEL {
             let drop_count = msgs.len() - MAX_MESSAGES_PER_CHANNEL + 1;
             msgs.drain(0..drop_count);

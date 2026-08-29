@@ -101,7 +101,7 @@ pub fn record_failure(
 
     let state = reg
         .entry(tool_name.to_string())
-        .or_insert_with(ToolCooldownState::default);
+        .or_default();
 
     state.consecutive_failures += 1;
     state.last_updated = now;
@@ -313,8 +313,7 @@ pub fn cooling_down_tools() -> Vec<String> {
         .filter_map(|(name, state)| {
             state
                 .cooldown_until
-                .map(|until| if now < until { Some(name.clone()) } else { None })
-                .flatten()
+                .and_then(|until| if now < until { Some(name.clone()) } else { None })
         })
         .collect()
 }

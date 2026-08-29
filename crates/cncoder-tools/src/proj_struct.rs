@@ -461,7 +461,7 @@ pub fn analyze_file_types(tree: &DirectoryTree) -> Vec<FileTypeStats> {
         .collect();
 
     // 按文件数降序排列
-    stats.sort_by(|a, b| b.file_count.cmp(&a.file_count));
+    stats.sort_by_key(|b| std::cmp::Reverse(b.file_count));
     stats
 }
 
@@ -504,7 +504,7 @@ pub fn find_large_files(tree: &DirectoryTree, threshold: u64) -> Vec<LargeFileIn
     collect_large_files(&tree.root, threshold, &mut large_files);
 
     // 按大小降序排列
-    large_files.sort_by(|a, b| b.size.cmp(&a.size));
+    large_files.sort_by_key(|b| std::cmp::Reverse(b.size));
     large_files
 }
 
@@ -1028,8 +1028,7 @@ mod tests {
             current = sub;
         }
 
-        let mut config = ProjectStructConfig::default();
-        config.max_depth = 2;
+        let config = ProjectStructConfig { max_depth: 2, ..Default::default() };
         let analyzer = ProjectStructAnalyzer::new(config);
         let tree = analyzer.build_tree(dir.path(), 0).unwrap();
 
@@ -1061,8 +1060,7 @@ mod tests {
         std::fs::write(dir.path().join("visible.txt"), "hello").unwrap();
         std::fs::write(dir.path().join(".hidden.txt"), "secret").unwrap();
 
-        let mut config = ProjectStructConfig::default();
-        config.show_hidden = true;
+        let config = ProjectStructConfig { show_hidden: true, ..Default::default() };
         let analyzer = ProjectStructAnalyzer::new(config);
         let tree = analyzer.build_tree(dir.path(), 0).unwrap();
 
@@ -1102,13 +1100,15 @@ mod tests {
         )
         .unwrap();
 
-        let mut config = ProjectStructConfig::default();
-        config.ignore_patterns = vec![
-            "vendor".to_string(),
-            "my_custom_dir".to_string(),
-            "target".to_string(),
-            ".git".to_string(),
-        ];
+        let config = ProjectStructConfig {
+            ignore_patterns: vec![
+                "vendor".to_string(),
+                "my_custom_dir".to_string(),
+                "target".to_string(),
+                ".git".to_string(),
+            ],
+            ..Default::default()
+        };
         let analyzer = ProjectStructAnalyzer::new(config);
         let tree = analyzer.build_tree(dir.path(), 0).unwrap();
 

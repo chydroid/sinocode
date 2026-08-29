@@ -213,7 +213,7 @@ impl ProductivityTracker {
         let sp = self
             .session_trackers
             .entry(session_id.to_string())
-            .or_insert_with(Default::default);
+            .or_default();
 
         sp.messages += 1;
         sp.tokens_in += tokens_in;
@@ -242,7 +242,7 @@ impl ProductivityTracker {
         let sp = self
             .session_trackers
             .entry(session_id.to_string())
-            .or_insert_with(Default::default);
+            .or_default();
 
         sp.tool_calls += 1;
         sp.last_activity = Some(Instant::now());
@@ -265,7 +265,7 @@ impl ProductivityTracker {
         let sp = self
             .session_trackers
             .entry(session_id.to_string())
-            .or_insert_with(Default::default);
+            .or_default();
 
         sp.file_ops += 1;
         sp.lines_changed += lines;
@@ -287,7 +287,7 @@ impl ProductivityTracker {
         let sp = self
             .session_trackers
             .entry(session_id.to_string())
-            .or_insert_with(Default::default);
+            .or_default();
 
         sp.reviews += 1;
         sp.last_activity = Some(Instant::now());
@@ -307,7 +307,7 @@ impl ProductivityTracker {
         let sp = self
             .session_trackers
             .entry(session_id.to_string())
-            .or_insert_with(Default::default);
+            .or_default();
 
         sp.tests += 1;
         sp.last_activity = Some(Instant::now());
@@ -324,7 +324,7 @@ impl ProductivityTracker {
         let sp = self
             .session_trackers
             .entry(session_id.to_string())
-            .or_insert_with(Default::default);
+            .or_default();
 
         *sp.models_used
             .entry(model.to_string())
@@ -388,12 +388,12 @@ impl ProductivityTracker {
         if let Some(stats) = self.daily_stats.get_mut(date) {
             // 排序取前 5 个工具
             let mut tools: Vec<(String, u64)> = all_tools.into_iter().collect();
-            tools.sort_by(|a, b| b.1.cmp(&a.1));
+            tools.sort_by_key(|b| std::cmp::Reverse(b.1));
             stats.top_tools = tools.into_iter().take(5).collect();
 
             // 排序取前 5 个模型
             let mut models: Vec<(String, u64)> = all_models.into_iter().collect();
-            models.sort_by(|a, b| b.1.cmp(&a.1));
+            models.sort_by_key(|b| std::cmp::Reverse(b.1));
             stats.top_models = models.into_iter().take(5).collect();
         }
     }
@@ -728,11 +728,11 @@ pub fn generate_report(tracker: &ProductivityTracker, from: &str, to: &str) -> P
         }
     }
     let mut tools: Vec<(String, u64)> = all_tools.into_iter().collect();
-    tools.sort_by(|a, b| b.1.cmp(&a.1));
+    tools.sort_by_key(|b| std::cmp::Reverse(b.1));
     total.top_tools = tools.into_iter().take(5).collect();
 
     let mut models: Vec<(String, u64)> = all_models.into_iter().collect();
-    models.sort_by(|a, b| b.1.cmp(&a.1));
+    models.sort_by_key(|b| std::cmp::Reverse(b.1));
     total.top_models = models.into_iter().take(5).collect();
 
     total.productivity_score = ProductivityTracker::calculate_score(&total);
@@ -764,6 +764,7 @@ fn analyze_trends(daily_stats: &[ProductivityStats]) -> Vec<Trend> {
     let first = &daily_stats[0];
     let last = &daily_stats[daily_stats.len() - 1];
 
+    #[allow(clippy::type_complexity)]
     let metrics: Vec<(&str, Box<dyn Fn(&ProductivityStats) -> f64>)> = vec![
         ("总消息数", Box::new(|s: &ProductivityStats| s.total_messages as f64)),
         ("总 Token 消耗", Box::new(|s: &ProductivityStats| s.total_tokens as f64)),
@@ -1041,12 +1042,14 @@ mod tests {
 
     #[test]
     fn test_calculate_score() {
-        let mut stats = ProductivityStats::default();
-        stats.active_minutes = 60;
-        stats.total_tokens = 60000; // 1000 tokens/min
-        stats.tool_calls = 30; // 3 * 3 = 9
-        stats.code_reviews = 2; // 2 * 5 = 10
-        stats.tests_run = 3; // 3 * 2 = 6
+        let stats = ProductivityStats {
+            active_minutes: 60,
+            total_tokens: 60000, // 1000 tokens/min
+            tool_calls: 30, // 3 * 3 = 9
+            code_reviews: 2, // 2 * 5 = 10
+            tests_run: 3, // 3 * 2 = 6
+            ..Default::default()
+        };
 
         let score = ProductivityTracker::calculate_score(&stats);
         // 50 + 5 (1000 tokens/min) + 9 + 10 + 6 = 80
@@ -1055,12 +1058,14 @@ mod tests {
 
     #[test]
     fn test_calculate_score_max() {
-        let mut stats = ProductivityStats::default();
-        stats.active_minutes = 60;
-        stats.total_tokens = 600000; // 10000 tokens/min → capped at 20
-        stats.tool_calls = 100; // 10 * 3 = 30 → capped at 15
-        stats.code_reviews = 10; // 10 * 5 = 50 → capped at 15
-        stats.tests_run = 10; // 10 * 2 = 20 → capped at 10
+        let stats = ProductivityStats {
+            active_minutes: 60,
+            total_tokens: 600000, // 10000 tokens/min → capped at 20
+            tool_calls: 100, // 10 * 3 = 30 → capped at 15
+            code_reviews: 10, // 10 * 5 = 50 → capped at 15
+            tests_run: 10, // 10 * 2 = 20 → capped at 10
+            ..Default::default()
+        };
 
         let score = ProductivityTracker::calculate_score(&stats);
         // 50 + 20 + 15 + 15 + 10 = 110 → capped at 100

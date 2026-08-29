@@ -1547,7 +1547,7 @@ impl CheckpointCallbackWrapper {
             })
             .collect();
         // 按最近修改时间倒序，保证前端"最近修改的 3 个文件"语义
-        items.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+        items.sort_by_key(|b| std::cmp::Reverse(b.last_modified));
         items
     }
 

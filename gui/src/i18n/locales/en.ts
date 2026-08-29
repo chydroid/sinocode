@@ -68,6 +68,10 @@ const en: TranslationDict = {
   "chat.ask_user.submit": "Send",
   "chat.ask_user.answered": "Answered, waiting to continue",
   "chat.ask_user.send_failed": "Failed to send answer",
+  "chat.ask_user.confirm": "Confirm",
+  "chat.ask_user.cancel": "Cancel",
+  "chat.ask_user.editor_placeholder": "Type or edit your answer...",
+  "chat.compact.requested": "Compacting context...",
 
   // Input area
   "chat.send": "Send message",
@@ -162,6 +166,7 @@ const en: TranslationDict = {
   "settings.tab.server": "Server",
   "settings.tab.appearance": "Appearance",
   "settings.tab.project": "Project",
+  "settings.tab.update": "Update",
 
   // Settings - Agent behavior
   "settings.agent.auto_lint": "Auto Lint",

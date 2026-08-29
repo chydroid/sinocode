@@ -319,7 +319,7 @@ impl ProviderFailoverPrompt {
             }
         };
         // 移除可能的换行（虽然 serde_json 默认不输出换行，但 reason 内可能含 \n）
-        let single_line = json.replace('\n', " ").replace('\r', " ");
+        let single_line = json.replace(['\n', '\r'], " ");
         format!("[provider_failover] {}", single_line)
     }
 

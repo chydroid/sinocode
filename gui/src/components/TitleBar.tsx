@@ -24,6 +24,7 @@ import {
   FiGithub,
 } from "react-icons/fi";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { subscribeUpdate, getDownloadState } from "../services/update";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-shell";
 import WindowControls from "./WindowControls";
@@ -92,6 +93,19 @@ export default function TitleBar({
     invoke<string>("get_version")
       .then((v) => setAppVersion("v" + v))
       .catch(() => setAppVersion(""));
+  }, []);
+
+  // 订阅更新状态，决定是否显示"帮助"按钮右侧徽章
+  const [updateReady, setUpdateReady] = useState(false);
+  const [hoverHelp, setHoverHelp] = useState(false);
+  useEffect(() => {
+    const unsub = subscribeUpdate((s) => {
+      setUpdateReady(s.phase === "ready");
+    });
+    // 初始状态检查（如果应用启动时自动下载已经完成）
+    const init = getDownloadState();
+    if (init.phase === "ready") setUpdateReady(true);
+    return unsub;
   }, []);
 
   // 点击外部关闭下拉菜单 + 关于弹窗
@@ -450,14 +464,35 @@ export default function TitleBar({
 
           {/* 帮助菜单 */}
           <div className="relative" ref={helpMenuRef}>
-            <button
-              className="flex items-center gap-1 px-3 h-9 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
-              onClick={() => { setShowHelpMenu(!showHelpMenu); setShowEditMenu(false); }}
-              aria-label="帮助菜单"
-              data-no-drag="true"
+            <div
+              className="relative"
+              onMouseEnter={() => setHoverHelp(true)}
+              onMouseLeave={() => setHoverHelp(false)}
             >
-              帮助 <FiChevronDown className="w-3 h-3" />
-            </button>
+              <button
+                className="relative flex items-center gap-1 px-3 h-9 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
+                onClick={() => { setShowHelpMenu(!showHelpMenu); setShowEditMenu(false); }}
+                aria-label="帮助菜单"
+                data-no-drag="true"
+              >
+                帮助
+                {updateReady && (
+                  <span
+                    className="absolute -top-0.5 -right-0.5 w-4 h-4 bg-green-500 text-white text-[10px] leading-4 rounded-full flex items-center justify-center font-bold shadow-sm ring-2 ring-surface"
+                    title="更新已就绪，重启本项目更新"
+                  >
+                    1
+                  </span>
+                )}
+                <FiChevronDown className="w-3 h-3" />
+              </button>
+              {/* hover 提示气泡 */}
+              {updateReady && hoverHelp && !showHelpMenu && (
+                <div className="absolute top-full left-1/2 -translate-x-1/2 mt-1 px-2.5 py-1 text-[11px] bg-green-500 text-white rounded shadow-lg whitespace-nowrap z-40">
+                  更新已就绪，重启本项目更新
+                </div>
+              )}
+            </div>
             {showHelpMenu && (
               <div className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[200px]">
                 <MenuItem icon={<FiFileText className="w-3.5 h-3.5" />} label="显示更新日志" onClick={handleShowChangelog} />

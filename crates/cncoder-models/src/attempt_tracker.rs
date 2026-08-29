@@ -245,7 +245,7 @@ pub fn record_attempt(session_id: &str, record: AttemptRecord) {
     let mut reg = lock_registry();
     let history = reg
         .entry(session_id.to_string())
-        .or_insert_with(AttemptHistory::default);
+        .or_default();
     history.record(record);
 }
 
@@ -701,7 +701,7 @@ mod tests {
         // n=1000, rank = 999 * 0.99 = 989.01, lower=989 (val=990), upper=990 (val=991)
         // P99 = 990 + (991 - 990) * 0.01 = 990.01 → round → 990
         assert!(
-            p99 >= 990 && p99 <= 991,
+            (990..=991).contains(&p99),
             "P99 大样本应接近最大值 1000，实际: {}",
             p99
         );

@@ -387,13 +387,12 @@ impl ConversationExporter {
                         }
                     }
                 }
-                "system" => {
-                    if self.config.include_system_messages {
+                "system"
+                    if self.config.include_system_messages => {
                         buf.push_str("**系统**:\n\n");
                         buf.push_str(&self.extract_text_content(&msg.content));
                         buf.push_str("\n\n");
                     }
-                }
                 _ => {}
             }
         }
@@ -799,7 +798,7 @@ mod tests {
     use chrono::Utc;
 
     fn create_test_session() -> ExportSessionData {
-        use cncoder_models::types::{ContentBlock, MessageContent};
+        use cncoder_models::types::MessageContent;
         ExportSessionData {
             session_id: "test-session-001".to_string(),
             title: Some("测试会话".to_string()),

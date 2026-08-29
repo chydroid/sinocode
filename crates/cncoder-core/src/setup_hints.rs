@@ -51,6 +51,7 @@ pub struct SetupStep {
 
 /// 设置配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct SetupConfig {
     /// 是否已完成设置
     pub setup_completed: bool,
@@ -60,15 +61,6 @@ pub struct SetupConfig {
     pub preferences: HashMap<String, String>,
 }
 
-impl Default for SetupConfig {
-    fn default() -> Self {
-        Self {
-            setup_completed: false,
-            skip_optional: false,
-            preferences: HashMap::new(),
-        }
-    }
-}
 
 /// 设置向导
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -980,7 +972,7 @@ mod tests {
         if save_result.is_ok() {
             let loaded = SetupHintManager::load_config();
             if let Ok(config) = loaded {
-                assert_eq!(config.skip_optional, true);
+                assert!(config.skip_optional);
                 assert_eq!(
                     config.preferences.get("test_key"),
                     Some(&"test_value".to_string())

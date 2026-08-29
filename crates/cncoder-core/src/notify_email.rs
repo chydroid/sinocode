@@ -1000,7 +1000,7 @@ impl EmailNotifier {
         self.pending_notifications.push_back(notification);
         // 按优先级降序排列（高优先级先发送）
         let mut notifications: Vec<_> = self.pending_notifications.drain(..).collect();
-        notifications.sort_by(|a, b| b.priority.cmp(&a.priority));
+        notifications.sort_by_key(|b| std::cmp::Reverse(b.priority));
         self.pending_notifications = notifications.into();
     }
 
@@ -1164,8 +1164,10 @@ mod tests {
 
     #[test]
     fn test_email_config_should_notify() {
-        let mut config = EmailConfig::default();
-        config.enabled = true;
+        let mut config = EmailConfig {
+            enabled: true,
+            ..Default::default()
+        };
 
         assert!(config.should_notify(NotificationType::TaskCompleted));
         assert!(config.should_notify(NotificationType::TaskFailed));
@@ -1277,8 +1279,10 @@ mod tests {
 
     #[test]
     fn test_notifier_config_access() {
-        let mut config = EmailConfig::default();
-        config.smtp_host = "smtp.test.com".to_string();
+        let config = EmailConfig {
+            smtp_host: "smtp.test.com".to_string(),
+            ..Default::default()
+        };
         let notifier = EmailNotifier::new(config);
 
         assert_eq!(notifier.config().smtp_host, "smtp.test.com");
@@ -1289,8 +1293,10 @@ mod tests {
         let config = EmailConfig::default();
         let mut notifier = EmailNotifier::new(config);
 
-        let mut new_config = EmailConfig::default();
-        new_config.smtp_host = "new.smtp.com".to_string();
+        let new_config = EmailConfig {
+            smtp_host: "new.smtp.com".to_string(),
+            ..Default::default()
+        };
         notifier.update_config(new_config);
 
         assert_eq!(notifier.config().smtp_host, "new.smtp.com");
@@ -1477,8 +1483,10 @@ mod tests {
 
     #[test]
     fn test_notifier_disabled_config_skips_send() {
-        let mut config = EmailConfig::default();
-        config.enabled = false;
+        let config = EmailConfig {
+            enabled: false,
+            ..Default::default()
+        };
         let mut notifier = EmailNotifier::new(config);
 
         let notification = EmailNotification::new(
@@ -1497,9 +1505,11 @@ mod tests {
 
     #[test]
     fn test_notifier_filtered_type_skips_send() {
-        let mut config = EmailConfig::default();
-        config.enabled = true;
-        config.notify_on = vec![NotificationType::TaskCompleted];
+        let config = EmailConfig {
+            enabled: true,
+            notify_on: vec![NotificationType::TaskCompleted],
+            ..Default::default()
+        };
         let mut notifier = EmailNotifier::new(config);
 
         let notification = EmailNotification::new(
@@ -1518,9 +1528,11 @@ mod tests {
 
     #[test]
     fn test_notifier_invalid_config_skips_send() {
-        let mut config = EmailConfig::default();
-        config.enabled = true;
-        config.notify_on = vec![NotificationType::TaskCompleted];
+        let config = EmailConfig {
+            enabled: true,
+            notify_on: vec![NotificationType::TaskCompleted],
+            ..Default::default()
+        };
         let mut notifier = EmailNotifier::new(config);
 
         let notification = EmailNotification::new(
@@ -1539,13 +1551,15 @@ mod tests {
 
     #[test]
     fn test_notifier_empty_recipients_skips_send() {
-        let mut config = EmailConfig::default();
-        config.enabled = true;
-        config.smtp_host = "smtp.test.com".to_string();
-        config.from_email = "test@test.com".to_string();
-        config.username = "user".to_string();
-        config.password = "pass".to_string();
-        config.notify_on = vec![NotificationType::TaskCompleted];
+        let config = EmailConfig {
+            enabled: true,
+            smtp_host: "smtp.test.com".to_string(),
+            from_email: "test@test.com".to_string(),
+            username: "user".to_string(),
+            password: "pass".to_string(),
+            notify_on: vec![NotificationType::TaskCompleted],
+            ..Default::default()
+        };
         let mut notifier = EmailNotifier::new(config);
 
         let notification = EmailNotification::new(
@@ -1564,8 +1578,10 @@ mod tests {
 
     #[test]
     fn test_global_notifier_init_and_access() {
-        let mut config = EmailConfig::default();
-        config.smtp_host = "smtp.test.com".to_string();
+        let config = EmailConfig {
+            smtp_host: "smtp.test.com".to_string(),
+            ..Default::default()
+        };
         init_email_notifier(config);
 
         let notifier = global_email_notifier();

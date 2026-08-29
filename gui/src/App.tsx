@@ -1,21 +1,38 @@
 import { useEffect } from "react";
 import Layout from "./components/Layout";
-import { ToastContainer } from "./components/Toast";
+import { ToastContainer, toast } from "./components/Toast";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { NotificationToast } from "./components/NotificationToast";
 import { useConfigReload } from "./hooks/useConfigReload";
 import { ensureNotificationPermission } from "./services/notification";
+import { runAutoUpdateFlow, readPending, clearPending } from "./services/update";
 
 export default function App() {
   // G6: 监听后端配置热重载事件（外部编辑 config.toml 触发），
   // 桥接为前端 "config-changed" DOM CustomEvent，统一刷新所有监听组件
   useConfigReload();
 
-  // 应用启动时检查通知权限
+  // 应用启动时：通知权限 + 自动更新检查 + pending 标记处理
   useEffect(() => {
-    ensureNotificationPermission().catch(() => {
-      // 权限请求失败不阻塞应用启动
-    });
+    // 1) 通知权限（静默，失败不阻塞）
+    ensureNotificationPermission().catch(() => {});
+
+    // 2) 检查 pending 标记（上次更新是否成功完成）
+    readPending()
+      .then((pending) => {
+        if (pending) {
+          toast(
+            "success",
+            `已成功更新到 ${pending.version}`,
+            3500,
+          );
+          clearPending().catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    // 3) 自动更新检查 + 后台下载
+    runAutoUpdateFlow().catch(() => {});
   }, []);
 
   return (

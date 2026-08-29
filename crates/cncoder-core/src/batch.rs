@@ -163,11 +163,7 @@ impl BatchProgress {
 
     /// 格式化进度条
     pub fn progress_bar(&self, width: usize) -> String {
-        let filled = if self.total == 0 {
-            0
-        } else {
-            (self.completed * width) / self.total
-        };
+        let filled = (self.completed * width).checked_div(self.total).unwrap_or(0);
         let empty = width.saturating_sub(filled);
         format!(
             "[{}{}] {}/{} ({:.0}%)",

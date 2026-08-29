@@ -33,10 +33,12 @@ use std::collections::HashMap;
 /// 渲染输出格式（借鉴 jcode `RenderFormat`）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum RenderFormat {
     /// 纯文本（无格式）
     PlainText,
     /// Markdown 格式
+    #[default]
     Markdown,
     /// ANSI 终端格式（带颜色）
     Ansi,
@@ -48,11 +50,6 @@ pub enum RenderFormat {
     Stream,
 }
 
-impl Default for RenderFormat {
-    fn default() -> Self {
-        Self::Markdown
-    }
-}
 
 // =============================================================================
 // 渲染策略
@@ -61,20 +58,17 @@ impl Default for RenderFormat {
 /// 渲染策略（借鉴 jcode `RenderStrategy`）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum RenderStrategy {
     /// 增量渲染：逐 token 渲染，低延迟
     Incremental,
     /// 缓冲渲染：收集完整块后渲染，适合格式化输出
     Buffered,
     /// 混合渲染：小片段用增量，大块用缓冲
+    #[default]
     Hybrid,
 }
 
-impl Default for RenderStrategy {
-    fn default() -> Self {
-        Self::Hybrid
-    }
-}
 
 // =============================================================================
 // 颜色支持
@@ -83,6 +77,7 @@ impl Default for RenderStrategy {
 /// 终端颜色支持级别
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum ColorSupport {
     /// 无颜色支持
     None,
@@ -91,14 +86,10 @@ pub enum ColorSupport {
     /// 256 色
     Ansi256,
     /// 真彩色（24-bit）
+    #[default]
     TrueColor,
 }
 
-impl Default for ColorSupport {
-    fn default() -> Self {
-        Self::TrueColor
-    }
-}
 
 // =============================================================================
 // 渲染上下文
@@ -433,7 +424,7 @@ impl RenderPipeline {
 
         for line in text.lines() {
             // 代码块处理
-            if line.starts_with("```") {
+            if let Some(remainder) = line.strip_prefix("```") {
                 if in_code_block {
                     // 结束代码块
                     chunks.push(RenderChunk::code_block(
@@ -445,7 +436,7 @@ impl RenderPipeline {
                     in_code_block = false;
                 } else {
                     // 开始代码块
-                    code_lang = Some(line[3..].trim().to_string());
+                    code_lang = Some(remainder.trim().to_string());
                     if code_lang.as_deref() == Some("") {
                         code_lang = None;
                     }
@@ -463,16 +454,16 @@ impl RenderPipeline {
             }
 
             // 标题
-            if line.starts_with("# ") {
-                chunks.push(RenderChunk::heading(1, &line[2..]));
-            } else if line.starts_with("## ") {
-                chunks.push(RenderChunk::heading(2, &line[3..]));
-            } else if line.starts_with("### ") {
-                chunks.push(RenderChunk::heading(3, &line[4..]));
-            } else if line.starts_with("#### ") {
-                chunks.push(RenderChunk::heading(4, &line[5..]));
-            } else if line.starts_with("> ") {
-                chunks.push(RenderChunk::text(&line[2..]));
+            if let Some(stripped) = line.strip_prefix("# ") {
+                chunks.push(RenderChunk::heading(1, stripped));
+            } else if let Some(stripped) = line.strip_prefix("## ") {
+                chunks.push(RenderChunk::heading(2, stripped));
+            } else if let Some(stripped) = line.strip_prefix("### ") {
+                chunks.push(RenderChunk::heading(3, stripped));
+            } else if let Some(stripped) = line.strip_prefix("#### ") {
+                chunks.push(RenderChunk::heading(4, stripped));
+            } else if let Some(stripped) = line.strip_prefix("> ") {
+                chunks.push(RenderChunk::text(stripped));
             } else if line.is_empty() {
                 // 空行跳过
             } else {
@@ -494,7 +485,7 @@ impl RenderPipeline {
     /// 渲染纯文本为渲染块
     pub fn render_plain_text(&self, text: &str) -> Vec<RenderChunk> {
         text.lines()
-            .map(|line| RenderChunk::text(line))
+            .map(RenderChunk::text)
             .collect()
     }
 
@@ -648,7 +639,7 @@ impl Renderer for AnsiRenderer {
             ChunkType::CodeBlock { language } => {
                 let lang_tag = language
                     .as_ref()
-                    .map(|l| format!("{}", l))
+                    .map(|l| l.to_string())
                     .unwrap_or_default();
                 format!(
                     "{}{}{}\n{}{}\n{}",

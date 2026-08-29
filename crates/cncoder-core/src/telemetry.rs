@@ -193,6 +193,7 @@ impl TelemetryClient {
     }
 
     /// 记录模型请求
+    #[allow(clippy::too_many_arguments)]
     pub fn track_model_request(
         &mut self,
         provider: &str,
@@ -494,6 +495,7 @@ pub fn init_telemetry(config: TelemetryConfig) {
 }
 
 /// 便捷方法：记录模型请求
+#[allow(clippy::too_many_arguments)]
 pub fn global_track_model_request(
     provider: &str,
     model: &str,
@@ -571,6 +573,7 @@ pub fn global_track_performance(metric: &str, value: f64, unit: &str) {
 }
 
 /// 便捷方法：刷新全局遥测缓冲区
+#[allow(clippy::await_holding_lock)]
 pub async fn global_flush() -> anyhow::Result<()> {
     let client = global_telemetry();
     match client.lock() {

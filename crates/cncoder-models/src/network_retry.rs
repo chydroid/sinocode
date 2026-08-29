@@ -441,7 +441,7 @@ mod tests {
         use std::io;
         // 构造带 source 链的错误
         let root = io::Error::new(io::ErrorKind::ConnectionReset, "connection reset by peer");
-        let wrapper = std::io::Error::new(io::ErrorKind::Other, format!("wrapped: {root}"));
+        let wrapper = std::io::Error::other(format!("wrapped: {root}"));
         assert!(classify_network_interruption(&wrapper).is_some());
     }
 

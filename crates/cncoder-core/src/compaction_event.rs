@@ -266,7 +266,7 @@ pub fn record_global(session_id: &str, event: CompactionEvent) {
         .unwrap_or_else(|e| e.into_inner());
     let tracker = trackers
         .entry(sid.to_string())
-        .or_insert_with(CompactionEventTracker::new);
+        .or_default();
     tracker.record(event);
 }
 
@@ -374,7 +374,7 @@ mod tests {
     fn test_tracker_max_history() {
         let tracker = CompactionEventTracker::with_max_history(3);
 
-        for i in 0..5 {
+        for _ in 0..5 {
             let event = CompactionEvent::new(CompactionTrigger::Auto);
             tracker.record(event);
         }

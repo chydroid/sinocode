@@ -2236,7 +2236,7 @@ impl ToolExecutor {
 
         // 检查命令白名单（与前台路径一致）
         if let Some(allowed) = &self.context.allowed_commands {
-            let sub_commands = split_command_chain(&command);
+            let sub_commands = split_command_chain(command);
             for sub in &sub_commands {
                 let cmd_first = sub.split_whitespace().next().unwrap_or(sub.as_str());
                 let is_allowed = allowed.iter().any(|pattern| {
@@ -2262,7 +2262,7 @@ impl ToolExecutor {
         }
 
         // 检查危险命令
-        if is_dangerous_command(&command) {
+        if is_dangerous_command(command) {
             return Ok(ToolExecutionResult::failure(
                 "run_command",
                 format!("危险命令被阻止: {}", command),
@@ -2296,7 +2296,7 @@ impl ToolExecutor {
         };
 
         // 启动为后台进程
-        let bg_id = match self.spawn_background_process(&command, &cwd).await {
+        let bg_id = match self.spawn_background_process(command, &cwd).await {
             Ok(id) => id,
             Err(e) => {
                 return Ok(ToolExecutionResult::failure(
@@ -3361,6 +3361,87 @@ fn get_string_arg<'a>(args: &'a serde_json::Value, key: &str) -> ToolResult<&'a 
         })
 }
 
+/// 文件路径参数专用提取器：同时接受 `path` 和 `file_path` 两个参数名
+///
+/// LLM 对"文件路径类"工具的参数名命名不一致——有的用 `path`，有的用 `file_path`。
+/// schema 层已同时声明两个 key，但 executor 之前只用 `get_string_arg(args, "path")`，
+/// 导致 LLM 写成 `file_path` 时 executor 找不到参数而报"缺少必需参数 path"。
+///
+/// 此函数先查 `path`（主要键），找不到再 fallback `file_path`（别名），
+/// 统一在一个地方解决命名不一致问题，保证文件系统类工具的首次调用成功率。
+fn get_path_arg(args: &serde_json::Value) -> ToolResult<&str> {
+    args.get("path")
+        .or_else(|| args.get("file_path"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: String::new(),
+            message: "缺少必需的路径参数 (path 或 file_path)".to_string(),
+        })
+}
+
+/// 可选版本的路径参数提取器
+fn get_optional_path_arg(args: &serde_json::Value) -> Option<&str> {
+    args.get("path")
+        .or_else(|| args.get("file_path"))
+        .and_then(|v| v.as_str())
+}
+
+/// old_str / old_string alias (edit_file, multi_edit)
+fn get_old_str_arg(args: &serde_json::Value) -> ToolResult<&str> {
+    args.get("old_str")
+        .or_else(|| args.get("old_string"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: String::new(),
+            message: "缺少必需参数 old_str (或 old_string)".to_string(),
+        })
+}
+
+/// new_str / new_string alias (edit_file, multi_edit)
+fn get_new_str_arg(args: &serde_json::Value) -> ToolResult<&str> {
+    args.get("new_str")
+        .or_else(|| args.get("new_string"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: String::new(),
+            message: "缺少必需参数 new_str (或 new_string)".to_string(),
+        })
+}
+
+/// source / src alias (copy_file, move_file)
+fn get_source_arg(args: &serde_json::Value) -> ToolResult<&str> {
+    args.get("source")
+        .or_else(|| args.get("src"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: String::new(),
+            message: "缺少必需参数 source (或 src)".to_string(),
+        })
+}
+
+/// destination / dst alias (copy_file, move_file)
+fn get_destination_arg(args: &serde_json::Value) -> ToolResult<&str> {
+    args.get("destination")
+        .or_else(|| args.get("dst"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: String::new(),
+            message: "缺少必需参数 destination (或 dst)".to_string(),
+        })
+}
+
+/// pattern / query / search alias (search tools)
+fn get_pattern_arg(args: &serde_json::Value) -> ToolResult<&str> {
+    args.get("pattern")
+        .or_else(|| args.get("query"))
+        .or_else(|| args.get("search"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: String::new(),
+            message: "缺少必需参数 pattern (或 query / search)".to_string(),
+        })
+}
+
 /// 从 JSON 参数中获取可选字符串值
 fn get_optional_string_arg<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(|v| v.as_str())
@@ -3858,13 +3939,7 @@ async fn execute_read_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    // 兼容 file_path 和 path 参数名（LLM 有时会使用 path）
-    let file_path = get_string_arg(args, "file_path")
-        .or_else(|_| get_string_arg(args, "path"))
-        .map_err(|_e| ToolError::InvalidArguments {
-            tool: "read_file".to_string(),
-            message: "缺少必需参数 file_path（或 path）".to_string(),
-        })?;
+    let file_path = get_path_arg(args)?;
 
     // URI 虚拟文件系统拦截：skill://、pr://、issue://、agent://、rule://
     if let Some(uri_result) = crate::uri_resolver::try_resolve_uri(file_path, context).await {
@@ -3994,7 +4069,7 @@ async fn execute_read_file(
         let start = offset.min(lines.len());
         let end = match limit {
             // R13-F2: 使用 saturating_add 防止 limit 极大值导致整数溢出 panic
-            Some(l) => start.saturating_add(l as usize).min(lines.len()),
+            Some(l) => start.saturating_add(l).min(lines.len()),
             None => lines.len(),
         };
         // 带行号输出（超长行截断，借鉴 jcode read 的 MAX_LINE_LEN）
@@ -4291,10 +4366,7 @@ async fn execute_write_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
-        tool: "write_file".to_string(),
-        message: "缺少必需参数 file_path".to_string(),
-    })?;
+    let file_path = get_path_arg(args)?;
     let content = get_string_arg(args, "content").map_err(|_| ToolError::InvalidArguments {
         tool: "write_file".to_string(),
         message: "缺少必需参数 content".to_string(),
@@ -4335,14 +4407,8 @@ async fn execute_edit_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
-        tool: "edit_file".to_string(),
-        message: "缺少必需参数 file_path".to_string(),
-    })?;
-    let old_str = get_string_arg(args, "old_str").map_err(|_| ToolError::InvalidArguments {
-        tool: "edit_file".to_string(),
-        message: "缺少必需参数 old_str".to_string(),
-    })?;
+    let file_path = get_path_arg(args)?;
+    let old_str = get_old_str_arg(args)?;
 
     // 检查 old_str 是否为空字符串
     if old_str.is_empty() {
@@ -4352,10 +4418,7 @@ async fn execute_edit_file(
         });
     }
 
-    let new_str = get_string_arg(args, "new_str").map_err(|_| ToolError::InvalidArguments {
-        tool: "edit_file".to_string(),
-        message: "缺少必需参数 new_str".to_string(),
-    })?;
+    let new_str = get_new_str_arg(args)?;
 
     // 借鉴 jcode edit：old_str 与 new_str 相同时拒绝无意义编辑
     if old_str == new_str {
@@ -5083,7 +5146,7 @@ async fn execute_multi_edit(
 
     // ── 阶段二：按位置从后往前应用编辑（避免位置偏移） ──
     // 按 pos 降序排序
-    planned_edits.sort_by(|a, b| b.pos.cmp(&a.pos));
+    planned_edits.sort_by_key(|b| std::cmp::Reverse(b.pos));
 
     let mut content = original_content.clone();
     let mut applied_count: usize = 0;
@@ -5984,10 +6047,7 @@ async fn execute_delete_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
-        tool: "delete_file".to_string(),
-        message: "缺少必需参数 file_path".to_string(),
-    })?;
+    let file_path = get_path_arg(args)?;
 
     let full_path = resolve_path(file_path, context)?;
 
@@ -6011,12 +6071,9 @@ async fn execute_search_files(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let pattern = get_string_arg(args, "pattern").map_err(|_| ToolError::InvalidArguments {
-        tool: "search_files".to_string(),
-        message: "缺少必需参数 pattern".to_string(),
-    })?;
+    let pattern = get_pattern_arg(args)?;
 
-    let search_dir = get_optional_string_arg(args, "path")
+    let search_dir = get_optional_path_arg(args)
         .map(|p| resolve_path(p, context))
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
@@ -6103,12 +6160,9 @@ async fn execute_search_content(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let pattern = get_string_arg(args, "pattern").map_err(|_| ToolError::InvalidArguments {
-        tool: "search_content".to_string(),
-        message: "缺少必需参数 pattern".to_string(),
-    })?;
+    let pattern = get_pattern_arg(args)?;
 
-    let search_dir = get_optional_string_arg(args, "path")
+    let search_dir = get_optional_path_arg(args)
         .map(|p| resolve_path(p, context))
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
@@ -6253,7 +6307,7 @@ async fn execute_search_content_fallback(
                 let file_content = crate::decode_output(&raw_bytes);
 
                 // 逐行搜索匹配
-                for (_line_num, line) in file_content.lines().enumerate() {
+                for line in file_content.lines() {
                     if line.contains(pattern) {
                         let file_path_str = entry.to_string_lossy().to_string();
                         results.push(format!("{}: {}", file_path_str, line));
@@ -7080,7 +7134,8 @@ fn detect_node_interpreter() -> Option<&'static str> {
     use std::sync::OnceLock;
     static NODE_INTERPRETER: OnceLock<Option<&'static str>> = OnceLock::new();
     *NODE_INTERPRETER.get_or_init(|| {
-        for cmd in &["node"] {
+        {
+            let cmd = &"node";
             let mut command = std::process::Command::new(cmd);
             command.arg("--version")
                 .stdout(std::process::Stdio::null())
@@ -7587,10 +7642,7 @@ async fn execute_web_search(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let query = get_string_arg(args, "query").map_err(|_| ToolError::InvalidArguments {
-        tool: "web_search".to_string(),
-        message: "缺少必需参数 query".to_string(),
-    })?;
+    let query = get_pattern_arg(args)?;
     let num = args
         .get("num")
         .and_then(|v| v.as_u64())
@@ -8381,10 +8433,7 @@ async fn execute_archive(
             message: format!("无效的 format '{}'，仅支持 zip/tar/tar_gz", format),
         });
     }
-    let path_raw = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
-        tool: "archive".to_string(),
-        message: "缺少必需参数 path".to_string(),
-    })?;
+    let path_raw = get_path_arg(args)?;
 
     match action {
         "create" => {
@@ -9021,10 +9070,7 @@ async fn execute_file_permissions(
             message: "缺少必需参数 action".to_string(),
         }
     })?;
-    let path_raw = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
-        tool: "file_permissions".to_string(),
-        message: "缺少必需参数 path".to_string(),
-    })?;
+    let path_raw = get_path_arg(args)?;
     let path =
         resolve_path_within_workdir(path_raw, &context.working_dir, "file_permissions")?;
 
@@ -9498,7 +9544,8 @@ pub(crate) async fn resolve_and_check_ssrf(host: &str) -> Result<std::net::IpAdd
 
 /// 执行 ask_user：返回需要用户输入的提示
 ///
-/// 参数: question (必须), options (可选，至少 2 个选项，最后一项通常为"其它")
+/// 参数: question (必须), ask_kind (可选: select/confirm/input/editor), options (select 时可选),
+///       placeholder (可选), submission_schema (可选)
 async fn execute_ask_user(
     args: &serde_json::Value,
     _context: &ToolContext,
@@ -9509,7 +9556,7 @@ async fn execute_ask_user(
     })?;
 
     // 选项列表（借鉴 jcode communicate 的选项结构化输出）：
-    // 将模型提供的选项编号列出，方便用户直接选择
+    // 将模型提供的选项编号列出，方便用户直接选择（仅 select 类型有意义）
     let options_block = match args.get("options").and_then(|v| v.as_array()) {
         Some(options) if !options.is_empty() => {
             let mut lines = Vec::new();
@@ -9545,10 +9592,7 @@ async fn execute_list_directory(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let dir_path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
-        tool: "list_directory".to_string(),
-        message: "缺少必需参数 path".to_string(),
-    })?;
+    let dir_path = get_path_arg(args)?;
 
     let full_path = resolve_path(dir_path, context)?;
 
@@ -9676,10 +9720,7 @@ async fn execute_create_directory(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let dir_path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
-        tool: "create_directory".to_string(),
-        message: "缺少必需参数 path".to_string(),
-    })?;
+    let dir_path = get_path_arg(args)?;
 
     let full_path = resolve_path(dir_path, context)?;
 
@@ -9703,14 +9744,8 @@ async fn execute_move_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let source = get_string_arg(args, "source").map_err(|_| ToolError::InvalidArguments {
-        tool: "move_file".to_string(),
-        message: "缺少必需参数 source".to_string(),
-    })?;
-    let destination = get_string_arg(args, "destination").map_err(|_| ToolError::InvalidArguments {
-        tool: "move_file".to_string(),
-        message: "缺少必需参数 destination".to_string(),
-    })?;
+    let source = get_source_arg(args)?;
+    let destination = get_destination_arg(args)?;
 
     let src_path = resolve_path(source, context)?;
     let dst_path = resolve_path(destination, context)?;
@@ -9754,14 +9789,8 @@ async fn execute_copy_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let source = get_string_arg(args, "source").map_err(|_| ToolError::InvalidArguments {
-        tool: "copy_file".to_string(),
-        message: "缺少必需参数 source".to_string(),
-    })?;
-    let destination = get_string_arg(args, "destination").map_err(|_| ToolError::InvalidArguments {
-        tool: "copy_file".to_string(),
-        message: "缺少必需参数 destination".to_string(),
-    })?;
+    let source = get_source_arg(args)?;
+    let destination = get_destination_arg(args)?;
 
     let src_path = resolve_path(source, context)?;
     let dst_path = resolve_path(destination, context)?;
@@ -9805,10 +9834,7 @@ async fn execute_get_file_info(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
-        tool: "get_file_info".to_string(),
-        message: "缺少必需参数 path".to_string(),
-    })?;
+    let file_path = get_path_arg(args)?;
 
     let full_path = resolve_path(file_path, context)?;
 
@@ -9857,19 +9883,7 @@ async fn execute_read_file_lines(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    // 兼容 path 和 file_path 参数名（LLM 有时会使用 file_path）
-    let file_path = get_string_arg(args, "path")
-        .or_else(|_| get_string_arg(args, "file_path"))
-        .map_err(|e| {
-            warn!(
-                "read_file_lines: 获取文件路径失败, args={:?}, 错误={}",
-                args, e
-            );
-            ToolError::InvalidArguments {
-                tool: "read_file_lines".to_string(),
-                message: "缺少必需参数 path（或 file_path）".to_string(),
-            }
-        })?;
+    let file_path = get_path_arg(args)?;
 
     let start_line = get_line_range_arg(args, "start_line")
         .or_else(|| get_line_range_arg(args, "start"))
@@ -9992,10 +10006,7 @@ async fn execute_file_index(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
-        tool: "file_index".to_string(),
-        message: "缺少必需参数 file_path".to_string(),
-    })?;
+    let file_path = get_path_arg(args)?;
 
     let full_path = resolve_path(file_path, context)?;
 
@@ -10086,20 +10097,14 @@ async fn execute_search_in_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
-        tool: "search_in_file".to_string(),
-        message: "缺少必需参数 file_path".to_string(),
-    })?;
+    let file_path = get_path_arg(args)?;
 
-    let query = get_string_arg(args, "query").map_err(|_| ToolError::InvalidArguments {
-        tool: "search_in_file".to_string(),
-        message: "缺少必需参数 query".to_string(),
-    })?;
+    let query = get_pattern_arg(args)?;
 
     let context_lines = get_optional_u64_arg(args, "context_lines").unwrap_or(3) as usize;
     let max_results = get_optional_u64_arg(args, "max_results").unwrap_or(10) as usize;
 
-    let full_path = resolve_path(&file_path, context)?;
+    let full_path = resolve_path(file_path, context)?;
 
     if !full_path.exists() {
         return Ok(ToolExecutionResult::failure(
@@ -10227,7 +10232,7 @@ async fn execute_git_log(
         .stderr(std::process::Stdio::piped());
 
     // 如果指定了路径，添加路径过滤
-    if let Some(path) = get_optional_string_arg(args, "path") {
+    if let Some(path) = get_optional_path_arg(args) {
         cmd.arg("--").arg(path);
     }
 
@@ -11591,19 +11596,14 @@ async fn execute_grep_search(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let pattern = get_string_arg(args, "pattern")
-        .or_else(|_| get_string_arg(args, "query"))
-        .map_err(|_| ToolError::InvalidArguments {
-            tool: "grep_search".to_string(),
-            message: "缺少必需参数 pattern（或别名 query）".to_string(),
-        })?;
+    let pattern = get_pattern_arg(args)?;
 
     let case_insensitive = args
         .get("case_insensitive")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let search_dir = get_optional_string_arg(args, "path")
+    let search_dir = get_optional_path_arg(args)
         .map(|p| resolve_path(p, context))
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
@@ -11758,7 +11758,7 @@ async fn execute_grep_fallback(
                 let file_content = crate::decode_output(&raw_bytes);
 
                 // 逐行正则匹配
-                for (_line_num, line) in file_content.lines().enumerate() {
+                for line in file_content.lines() {
                     if re.is_match(line) {
                         let file_path_str = entry.to_string_lossy().to_string();
                         results.push(format!("{}: {}", file_path_str, line));
@@ -11813,7 +11813,7 @@ async fn execute_symbol_search(
         message: "缺少必需参数 symbol".to_string(),
     })?;
 
-    let search_dir = get_optional_string_arg(args, "path")
+    let search_dir = get_optional_path_arg(args)
         .map(|p| resolve_path(p, context))
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
@@ -11863,7 +11863,7 @@ async fn execute_symbol_search(
                     Err(_) => continue,
                 };
 
-                for (_line_num, line) in file_content.lines().enumerate() {
+                for line in file_content.lines() {
                     if re.is_match(line) {
                         let file_path_str = entry.to_string_lossy().to_string();
                         results.push(format!("{}: {}", file_path_str, line.trim()));
@@ -11903,10 +11903,7 @@ async fn execute_count_lines(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let target_path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
-        tool: "count_lines".to_string(),
-        message: "缺少必需参数 path".to_string(),
-    })?;
+    let target_path = get_path_arg(args)?;
 
     let full_path = resolve_path(target_path, context)?;
 
@@ -12011,7 +12008,7 @@ async fn execute_repo_map(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let target_path = get_optional_string_arg(args, "path")
+    let target_path = get_optional_path_arg(args)
         .map(|p| resolve_path(p, context))
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
@@ -12365,7 +12362,7 @@ async fn execute_disk_usage(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let target_path = get_optional_string_arg(args, "path")
+    let target_path = get_optional_path_arg(args)
         .map(|p| resolve_path(p, context))
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
@@ -12694,10 +12691,7 @@ async fn execute_file_watch(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
-        tool: "file_watch".to_string(),
-        message: "缺少必需参数 path".to_string(),
-    })?;
+    let path = get_path_arg(args)?;
 
     let full_path = resolve_path(path, context)?;
 
@@ -12768,10 +12762,7 @@ async fn execute_watch_files(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let path = get_string_arg(args, "path").map_err(|_| ToolError::InvalidArguments {
-        tool: "watch_files".to_string(),
-        message: "缺少必需参数 path".to_string(),
-    })?;
+    let path = get_path_arg(args)?;
 
     let full_path = resolve_path(path, context)?;
 
@@ -12925,10 +12916,7 @@ async fn execute_read_image(
 ) -> ToolResult<ToolExecutionResult> {
     use base64::Engine as _;
 
-    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
-        tool: "read_image".to_string(),
-        message: "缺少必需参数 file_path".to_string(),
-    })?;
+    let file_path = get_path_arg(args)?;
 
     let full_path = resolve_path(file_path, context)?;
 
@@ -12972,10 +12960,7 @@ async fn execute_read_pdf(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_string_arg(args, "file_path").map_err(|_| ToolError::InvalidArguments {
-        tool: "read_pdf".to_string(),
-        message: "缺少必需参数 file_path".to_string(),
-    })?;
+    let file_path = get_path_arg(args)?;
 
     let start_page = get_optional_u64_arg(args, "start_page");
     let end_page = get_optional_u64_arg(args, "end_page");
@@ -13748,14 +13733,15 @@ mod tests {
         let registry = Arc::new(ToolRegistry::default());
         let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
 
-        let result = executor
-            .execute("read_file", &serde_json::json!({}))
-            .await
-            .unwrap();
+        let result = executor.execute("read_file", &serde_json::json!({})).await;
 
-        // JSON Schema 验证失败返回 Ok(failure) 而非 Err
-        assert!(!result.success);
-        assert!(result.error.as_ref().unwrap().contains("参数验证失败"));
+        // v1.0.169 起 path/file_path 二选一、schema 去除 required；缺失时由 executor
+        // 的 get_path_arg fallback 直接返回 Err（而不再是 Ok(failure)）
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("缺少必需的路径参数"),
+            "错误应提示缺少路径参数"
+        );
     }
 
     // ── JSON Schema 验证测试 ──
@@ -13765,12 +13751,15 @@ mod tests {
         let registry = Arc::new(ToolRegistry::default());
         let executor = ToolExecutor::new(registry, ToolContext::default());
 
-        // read_file 需要 file_path 参数
-        let args = serde_json::json!({}); // 缺少 file_path
-        let result = executor.execute("read_file", &args).await.unwrap();
+        // read_file 缺少 path/file_path 时返回 Err（schema 已不设 required，由运行时 fallback 兜底）
+        let args = serde_json::json!({}); // 缺少 path 与 file_path
+        let result = executor.execute("read_file", &args).await;
 
-        assert!(!result.success);
-        assert!(result.error.as_ref().unwrap().contains("参数验证失败"));
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("缺少必需的路径参数"),
+            "错误应提示缺少路径参数"
+        );
     }
 
     // ── 工具超时配置测试 ──
@@ -14184,6 +14173,7 @@ mod tests {
     // DETACHED_PROCESS）下必须快速退出。实测 DETACHED_PROCESS 组合会导致命令挂起。
     #[cfg(target_os = "windows")]
     #[test]
+    #[allow(clippy::zombie_processes)]
     fn test_run_command_cmd_join_nowindow_no_hang() {
         use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new("cmd");
@@ -15734,14 +15724,16 @@ mod tests {
             tool.parallelizable,
             "watch_files 应可并发（只读监听）"
         );
-        // path 应为必需参数
+        // v1.0.169 起 path/file_path 二选一、schema 去除 required：path 传属性但不在 required 中
+        let props = tool.parameters.get("properties").unwrap();
+        assert!(props.get("path").is_some(), "应有 path 参数");
+        assert!(props.get("file_path").is_some(), "应有 file_path 别名参数");
         let required = tool.parameters.get("required").unwrap().as_array().unwrap();
         assert!(
-            required.iter().any(|v| v == "path"),
-            "path 应为必需参数"
+            !required.iter().any(|v| v == "path"),
+            "path 应为可选参数（不在 required 中）"
         );
-        // duration_secs 与 recursive 应在可选参数中
-        let props = tool.parameters.get("properties").unwrap();
+        // duration_secs 与 recursive 应有之
         assert!(props.get("duration_secs").is_some(), "应有 duration_secs 参数");
         assert!(props.get("recursive").is_some(), "应有 recursive 参数");
     }
@@ -16020,7 +16012,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_multi_edit_basic() {
-        // 基本多次替换：两处独立替换都成功
+        // 基本多次替换：两处独立替换都成功。multi_edit 默认安全模式：
+        // 未指定 occurrence 时每处只替换第一个匹配（v1.0.143「先定位后应用」策略）
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("multi.txt");
         std::fs::write(&file_path, "foo bar\nbaz qux\nfoo again").unwrap();
@@ -16037,9 +16030,9 @@ mod tests {
         assert!(result.is_ok(), "multi_edit 应成功: {:?}", result);
         let res = result.unwrap();
         assert!(res.success, "应返回成功: {:?}", res.error);
-        // foo 全局替换（2 处）+ baz 替换
+        // 每处编辑替换第一个匹配：首行 foo→FOO、baz→BAZ，第三行 foo 保留
         let new_content = std::fs::read_to_string(&file_path).unwrap();
-        assert_eq!(new_content, "FOO bar\nBAZ qux\nFOO again");
+        assert_eq!(new_content, "FOO bar\nBAZ qux\nfoo again");
     }
 
     #[tokio::test]

@@ -20,8 +20,10 @@ use tracing::debug;
 
 /// 性能档位（借鉴 jcode `PerformanceTier`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Default)]
 pub enum PerformanceTier {
     /// 满档：系统空闲，全部功能开启
+    #[default]
     Full,
     /// 降级档：系统繁忙，减少非必要消耗
     Reduced,
@@ -29,11 +31,6 @@ pub enum PerformanceTier {
     Critical,
 }
 
-impl Default for PerformanceTier {
-    fn default() -> Self {
-        Self::Full
-    }
-}
 
 impl PerformanceTier {
     /// 该档位建议的最大 redraw FPS
@@ -617,8 +614,10 @@ mod tests {
 
     #[test]
     fn test_perf_policy_update_with_change() {
-        let mut policy = PerfPolicy::default();
-        policy.min_switch_interval = Duration::from_millis(0); // 测试中不防抖
+        let mut policy = PerfPolicy {
+            min_switch_interval: Duration::from_millis(0), // 测试中不防抖
+            ..Default::default()
+        };
 
         let heavy = SystemProfile {
             cpu_count: 4,

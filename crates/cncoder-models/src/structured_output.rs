@@ -138,16 +138,13 @@ impl StructuredOutputParser {
                 if self.config.auto_fix {
                     // 尝试修复常见的 JSON 格式错误
                     if let Some(fixed) = fix_json_errors(&json_str) {
-                        match serde_json::from_str::<Value>(&fixed) {
-                            Ok(value) => {
-                                return ValidationResult {
-                                    valid: true,
-                                    errors: vec![format!("JSON 已自动修复: {}", e)],
-                                    fixed_content: Some(serde_json::to_string_pretty(&value).unwrap_or_default()),
-                                    extracted: Some(value),
-                                };
-                            }
-                            Err(_) => {}
+                        if let Ok(value) = serde_json::from_str::<Value>(&fixed) {
+                            return ValidationResult {
+                                valid: true,
+                                errors: vec![format!("JSON 已自动修复: {}", e)],
+                                fixed_content: Some(serde_json::to_string_pretty(&value).unwrap_or_default()),
+                                extracted: Some(value),
+                            };
                         }
                     }
                 }
@@ -315,7 +312,7 @@ fn extract_from_markdown_code_block(text: &str, lang: &str) -> Option<String> {
     let after_start = &text[content_start..];
 
     // 跳过开头的换行
-    let after_start = after_start.trim_start_matches(|c: char| c == '\n' || c == '\r');
+    let after_start = after_start.trim_start_matches(['\n', '\r']);
 
     let end = after_start.find("```")?;
     Some(after_start[..end].trim().to_string())
@@ -469,11 +466,10 @@ fn validate_json_schema(value: &Value, schema: &Value) -> Vec<String> {
                     errors.push(format!("期望 {} 类型", schema_type));
                 }
             }
-            "boolean" => {
-                if !value.is_boolean() {
+            "boolean"
+                if !value.is_boolean() => {
                     errors.push("期望 boolean 类型".to_string());
                 }
-            }
             _ => {}
         }
     }

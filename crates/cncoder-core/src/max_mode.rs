@@ -601,8 +601,12 @@ impl MaxModeRunner {
                         for i in 0..lines.len().saturating_sub(1) {
                             let low = lines[i].to_lowercase();
                             if low.contains("for ") || low.contains("while ") {
-                                for j in (i + 1)..lines.len().min(i + 6) {
-                                    let low2 = lines[j].to_lowercase();
+                                for low2 in lines
+                                    .iter()
+                                    .take(lines.len().min(i + 6))
+                                    .skip(i + 1)
+                                    .map(|l| l.to_lowercase())
+                                {
                                     if low2.contains("for ") || low2.contains("while ") {
                                         nested = true;
                                         break;
@@ -643,7 +647,7 @@ impl MaxModeRunner {
                         total as f64 / non_empty.len() as f64
                     };
                     // 平均行长评分：理想区间 [30, 80]
-                    let len_score: f64 = if avg_line_len <= 80.0 && avg_line_len >= 30.0 {
+                    let len_score: f64 = if (30.0..=80.0).contains(&avg_line_len) {
                         0.4
                     } else if avg_line_len < 30.0 {
                         0.3
@@ -657,7 +661,7 @@ impl MaxModeRunner {
                         .filter(|l| l.trim_start().starts_with("//") || l.trim_start().starts_with('#') || l.trim_start().starts_with("///"))
                         .count();
                     let comment_ratio = comment_lines as f64 / non_empty.len() as f64;
-                    let comment_score = if comment_ratio >= 0.05 && comment_ratio <= 0.25 {
+                    let comment_score = if (0.05..=0.25).contains(&comment_ratio) {
                         0.3
                     } else if comment_ratio > 0.25 && comment_ratio <= 0.5 {
                         0.2
@@ -669,7 +673,7 @@ impl MaxModeRunner {
                     // 空行比例：合理分段（理想 5%-30%）
                     let blank = lines.len() - non_empty.len();
                     let blank_ratio = if lines.is_empty() { 0.0 } else { blank as f64 / lines.len() as f64 };
-                    let blank_score = if blank_ratio >= 0.05 && blank_ratio <= 0.3 {
+                    let blank_score = if (0.05..=0.3).contains(&blank_ratio) {
                         0.3
                     } else if blank_ratio > 0.3 {
                         0.15

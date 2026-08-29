@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 /// 控制 thinking tokens 数量，影响推理深度和成本。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum ReasoningEffort {
     /// 不使用 thinking tokens
     None,
@@ -25,6 +26,7 @@ pub enum ReasoningEffort {
     /// 少量 thinking tokens
     Low,
     /// 中等 thinking tokens（默认）
+    #[default]
     Medium,
     /// 大量 thinking tokens
     High,
@@ -34,11 +36,6 @@ pub enum ReasoningEffort {
     Max,
 }
 
-impl Default for ReasoningEffort {
-    fn default() -> Self {
-        Self::Medium
-    }
-}
 
 impl ReasoningEffort {
     /// OpenAI 原生支持的 effort 阶梯
@@ -66,6 +63,7 @@ impl ReasoningEffort {
     }
 
     /// 从字符串解析（大小写不敏感，借鉴 jcode `canonical_reasoning_effort`）
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "none" => Some(Self::None),
@@ -191,9 +189,7 @@ impl ReasoningEffort {
         provider_name: Option<&str>,
         model_name: Option<&str>,
     ) -> bool {
-        Self::ladder_for(provider_name, model_name)
-            .iter()
-            .any(|&e| e == self)
+        Self::ladder_for(provider_name, model_name).contains(&self)
     }
 }
 

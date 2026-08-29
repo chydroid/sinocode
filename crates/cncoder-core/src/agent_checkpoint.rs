@@ -196,6 +196,7 @@ impl AgentCheckpointManager {
     }
 
     /// 创建检查点
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_checkpoint(
         &mut self,
         session_id: &str,
@@ -484,7 +485,7 @@ impl AgentCheckpointManager {
             CoreError::ContextError(format!("遍历检查点目录失败: {}", e))
         })? {
             let path = entry.path();
-            if path.extension().map_or(false, |ext| ext == "json") {
+            if path.extension().is_some_and(|ext| ext == "json") {
                 if let Ok(data) = tokio::fs::read_to_string(&path).await {
                     if let Ok(checkpoint) = serde_json::from_str::<AgentCheckpoint>(&data) {
                         let summary = CheckpointSummary {

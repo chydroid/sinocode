@@ -163,3 +163,50 @@ export function stripEmptyLinkRefs(content: string): string {
   s = s.replace(/\n{3,}/g, "\n\n");
   return s;
 }
+
+// =============================================================================
+// 压缩摘要结构化解析（借鉴 pi-app @earendil-works/pi-coding-agent 的
+// `parseCompactionSummary`：用 <read-files> / <modified-files> XML 标签块
+// 让运行层把「已读文件」「已修改文件」从摘要正文中结构化分离，
+// 前端由此避免重复读取/修改，并能在压缩卡片里分层展示。）
+// =============================================================================
+
+export interface ParsedCompactionSummary {
+  /** 正文（已剥离尾部文件清单块与 summary/interrupt 标记） */
+  body: string;
+  /** 已完整读取过的文件路径列表 */
+  readFiles: string[];
+  /** 已修改/创建/删除的文件路径列表 */
+  modifiedFiles: string[];
+}
+
+const FILE_SECTION_RE =
+  /<(read-files|modified-files)>\s*([\s\S]*?)\s*<\/\1>/g;
+const TRAILING_FILE_SECTIONS_RE =
+  /(?:\r?\n){2,}((?:[ \t]*<(?:read-files|modified-files)>[ \t]*\r?\n[\s\S]*?\r?\n[ \t]*<\/(?:read-files|modified-files)>[ \t]*(?:\r?\n)?)+)\s*$/;
+
+export function parseCompactionSummary(summary: string): ParsedCompactionSummary {
+  const readFiles: string[] = [];
+  const modifiedFiles: string[] = [];
+  const metadataMatch = summary.match(TRAILING_FILE_SECTIONS_RE);
+  const metadataBlock = metadataMatch?.[1] ?? "";
+  const body = metadataMatch?.index === undefined
+    ? summary
+    : summary.slice(0, metadataMatch.index);
+
+  metadataBlock.replace(FILE_SECTION_RE, (_match, section: string, content: string) => {
+    const files = content
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean);
+    if (section === "read-files") readFiles.push(...files);
+    else modifiedFiles.push(...files);
+    return "";
+  });
+
+  return {
+    body: stripSummaryMarkers(body).trim(),
+    readFiles,
+    modifiedFiles,
+  };
+}

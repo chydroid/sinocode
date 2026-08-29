@@ -935,7 +935,7 @@ mod tests {
             system_reminder: None,
         };
         let encoded = encode_request(&req);
-        let decoded: ProtocolRequest = decode_request(&encoded.trim()).unwrap();
+        let decoded: ProtocolRequest = decode_request(encoded.trim()).unwrap();
         assert_eq!(decoded.id(), 1);
     }
 
@@ -947,7 +947,7 @@ mod tests {
         };
         let encoded = encode_event(&event);
         assert!(encoded.ends_with('\n'));
-        let decoded: ProtocolEvent = serde_json::from_str(&encoded.trim()).unwrap();
+        let decoded: ProtocolEvent = serde_json::from_str(encoded.trim()).unwrap();
         match decoded {
             ProtocolEvent::TextDelta { content, message_id } => {
                 assert_eq!(content, "Hello");

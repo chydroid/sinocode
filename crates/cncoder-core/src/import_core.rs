@@ -686,8 +686,11 @@ mod tests {
     #[test]
     fn test_detect_available() {
         let available = ImportSource::detect_available();
-        // 至少返回空列表，不会 panic
-        assert!(available.len() >= 0);
+        // 至少返回空列表，不会 panic；且不含重复项
+        let mut seen = std::collections::HashSet::new();
+        for s in &available {
+            assert!(seen.insert(*s), "检测结果不应出现重复的导入源");
+        }
     }
 
     #[test]

@@ -372,7 +372,7 @@ impl SkillManager {
         }
 
         // 按优先级排序
-        matched.sort_by(|a, b| b.priority.cmp(&a.priority));
+        matched.sort_by_key(|b| std::cmp::Reverse(b.priority));
         matched
     }
 

@@ -19,6 +19,7 @@ use cncoder_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -27,10 +28,15 @@ use tracing::{debug, info, warn};
 // 会话 ID 生成
 // =============================================================================
 
-/// 生成人类可读的会话 ID：`{项目文件夹名}_{YYYYMMDDHHMMSS}`
+/// 会话 ID 内的进程内单调递增序号：保证同一毫秒内多次生成也唯一，
+/// 避免并发创建会话时（同一毫秒）ID 冲突覆盖彼此的文件。
+static SESSION_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 生成人类可读的会话 ID：`{项目文件夹名}_{YYYYMMDDHHMMSS}{毫秒}{序号}`
 ///
 /// - 项目文件夹名来自 `root_path` 的最后一段（根目录退化为 `"session"`）
-/// - 时间为本地时间，精确到秒
+/// - 时间为本地时间，精确到毫秒
+/// - 追加进程内单调递增序号，保证同一毫秒内并发生成也唯一
 /// - 项目名中的 Windows 非法文件名字符会被替换为 `_`，空字符串退化为 `"session"`
 pub fn generate_session_id(root_path: Option<&Path>) -> String {
     let folder = root_path
@@ -47,8 +53,9 @@ pub fn generate_session_id(root_path: Option<&Path>) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "session".to_string());
 
-    let now = Local::now().format("%Y%m%d%H%M%S");
-    format!("{}_{}", folder, now)
+    let now = Local::now().format("%Y%m%d%H%M%S%3f");
+    let seq = SESSION_ID_SEQ.fetch_add(1, Ordering::Relaxed) % 10000;
+    format!("{}_{}{:04}", folder, now, seq)
 }
 
 // =============================================================================
@@ -275,12 +282,35 @@ impl SessionStore {
     /// 获取会话文件路径
     ///
     /// 每个会话保存为 `{storage_dir}/{session_id}.json`
-    /// 验证 session_id 为合法的 UUID 格式，防止路径遍历攻击
+    /// 校验 session_id 为合法文件名字符，防止路径遍历攻击。
+    /// 支持旧 UUID 格式（历史会话）和新格式 `{项目文件夹名}_{YYYYMMDDHHMMSS}`。
     fn session_file_path(&self, id: &str) -> CoreResult<PathBuf> {
-        // 验证 id 是合法的 UUID 格式
-        if uuid::Uuid::parse_str(id).is_err() {
+        // 不能为空
+        if id.is_empty() {
+            return Err(CoreError::SessionError(
+                "会话 ID 不能为空".to_string(),
+            ));
+        }
+        // 不能是 "." 或 ".."（防止路径遍历）
+        if id == "." || id == ".." {
             return Err(CoreError::SessionError(format!(
-                "无效的会话 ID 格式: {}",
+                "无效的会话 ID: {}",
+                id
+            )));
+        }
+        // 不能包含路径分隔符或 Windows 非法文件名字符
+        let invalid_chars = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+        if let Some(c) = id.chars().find(|c| invalid_chars.contains(c)) {
+            return Err(CoreError::SessionError(format!(
+                "会话 ID 包含非法字符 '{}': {}",
+                c, id
+            )));
+        }
+        // 长度上限（防止极端长文件名）
+        if id.len() > 200 {
+            return Err(CoreError::SessionError(format!(
+                "会话 ID 过长 ({}): {}",
+                id.len(),
                 id
             )));
         }
@@ -425,11 +455,10 @@ impl SessionStore {
                 Some(n) => n.to_string(),
                 None => continue,
             };
-            if uuid::Uuid::parse_str(&name).is_ok() {
-                if let Ok(meta) = tokio::fs::metadata(&path).await {
-                    if meta.len() > threshold {
-                        ids.push(name);
-                    }
+            // 所有 .json 会话文件都检查大小（支持旧 UUID 格式和新可读格式）
+            if let Ok(meta) = tokio::fs::metadata(&path).await {
+                if meta.len() > threshold {
+                    ids.push(name);
                 }
             }
         }
@@ -1270,6 +1299,8 @@ mod tests {
             model: None,
             interrupt_reason: None,
             context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -1301,6 +1332,8 @@ mod tests {
             model: None,
             interrupt_reason: None,
             context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -1337,6 +1370,8 @@ mod tests {
             model: None,
             interrupt_reason: None,
             context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -1365,6 +1400,8 @@ mod tests {
             model: None,
             interrupt_reason: None,
             context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
         };
 
         let json = SessionStore::export_json(&data).unwrap();
@@ -1398,6 +1435,8 @@ mod tests {
             model: None,
             interrupt_reason: None,
             context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -1432,6 +1471,8 @@ mod tests {
             model: None,
             interrupt_reason: None,
             context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -1494,17 +1535,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().to_path_buf());
 
-        // 合法 UUID 应成功
-        let valid_uuid = cncoder_core::generate_session_id(None);
+        // 合法 ID 应成功（可读式 ID，不再是 UUID）
+        let valid_uuid = generate_session_id(None);
         let path = store.session_file_path(&valid_uuid).unwrap();
         assert_eq!(
             path,
             dir.path().join(format!("{}.json", valid_uuid))
         );
+        assert!(store.session_file_path("abc-123").is_ok());
 
-        // 非法 ID 应失败
-        assert!(store.session_file_path("abc-123").is_err());
+        // 非法 ID 应失败（含路径分隔符 / Windows 非法文件名字符 / "."、".."）
         assert!(store.session_file_path("../../etc/passwd").is_err());
+        assert!(store.session_file_path("会话:123").is_err());
+        assert!(store.session_file_path(".").is_err());
+        assert!(store.session_file_path("..").is_err());
     }
 
     /// 测试 SQLite 索引与 JSON 文件的一致性
@@ -1610,7 +1654,7 @@ mod tests {
         let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
 
         // 使用同一 session_id 进行并发保存（必须是合法 UUID 格式）
-        let session_id = cncoder_core::generate_session_id(None);
+        let session_id = generate_session_id(None);
 
         // 构造 N 个不同的 SessionData 变体（每个有不同 user/assistant 内容，便于验证完整性）
         let n = 8;
@@ -1637,6 +1681,8 @@ mod tests {
                 model: None,
             interrupt_reason: None,
             context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
             };
             handles.push(tokio::spawn(async move {
                 store_clone
@@ -1705,7 +1751,7 @@ mod tests {
         let mut handles = Vec::new();
         for _ in 0..n {
             let store_clone = store.clone();
-            let session_id = cncoder_core::generate_session_id(None);
+            let session_id = generate_session_id(None);
             let data = SessionData {
                 id: session_id.clone(),
                 title: None,
@@ -1722,6 +1768,8 @@ mod tests {
                 model: None,
             interrupt_reason: None,
                 context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
             };
             handles.push(tokio::spawn(async move {
                 store_clone
@@ -1751,7 +1799,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().to_path_buf());
 
-        let session_id = cncoder_core::generate_session_id(None);
+        let session_id = generate_session_id(None);
         let mut data = SessionData {
             id: session_id.clone(),
             title: Some("v1".to_string()),
@@ -1768,6 +1816,8 @@ mod tests {
             model: None,
             interrupt_reason: None,
             context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
         };
 
         // 第一次保存（无 .bak 生成，因为文件不存在）

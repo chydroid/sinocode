@@ -65,7 +65,7 @@ pub fn read_pdf(
     }
 
     let text = extract_text_internal(&bytes).map_err(|e| {
-        let err_msg = format!("{}", e);
+        let err_msg = e.to_string();
         if err_msg.contains("password") || err_msg.contains("encrypt") {
             PdfError::PasswordProtected
         } else if err_msg.contains("invalid") || err_msg.contains("corrupt") {

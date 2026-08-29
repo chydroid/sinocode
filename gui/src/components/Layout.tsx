@@ -374,11 +374,16 @@ export default function Layout() {
   // 这些面板从右侧覆盖层迁移到 Editor 中间区域的 Tab 栏中，排在文件 Tab 最前面
   const handleOpenToolTab = useCallback(
     (toolPath: string, toolName: string, toolComponent: string) => {
+      // 纯交互模式下先退出，让中间编辑器区域可见
+      if (focusMode) {
+        setFocusMode(false);
+        try { localStorage.setItem("cncoder:focusMode", "false"); } catch { /* ignore */ }
+      }
       window.dispatchEvent(new CustomEvent("open-tool-tab", {
         detail: { path: toolPath, name: toolName, component: toolComponent },
       }));
     },
-    []
+    [focusMode]
   );
 
   // 切换纯交互模式：隐藏左侧文件树和中间编辑器，右侧面板全宽显示
@@ -776,15 +781,24 @@ export default function Layout() {
       {/* 标题栏 */}
       <TitleBar
         onToggleFileTree={() => !dashboardVisible && !focusMode && setFileTreeCollapsed(!fileTreeCollapsed)}
-        onToggleChatPanel={() => !dashboardVisible && !focusMode && handleToggleRightPanel("chat")}
-        onToggleSessionHistory={() => !dashboardVisible && !focusMode && handleToggleRightPanel("sessionHistory")}
+        onToggleChatPanel={() => {
+          if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch { /* ignore */ } }
+          if (!dashboardVisible) handleToggleRightPanel("chat");
+        }}
+        onToggleSessionHistory={() => {
+          if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch { /* ignore */ } }
+          if (!dashboardVisible) handleToggleRightPanel("sessionHistory");
+        }}
         // 工具面板统一在 Editor Tab 中打开（排在文件 Tab 最前面）
-        onTogglePluginManager={() => !dashboardVisible && !focusMode && handleOpenToolTab("__tool__pluginManager", "插件管理", "PluginManager")}
-        onToggleMemoryPanel={() => !dashboardVisible && !focusMode && handleOpenToolTab("__tool__memoryPanel", "记忆面板", "MemoryPanel")}
-        onToggleTaskTree={() => !dashboardVisible && !focusMode && handleOpenToolTab("__tool__taskTree", "任务树", "TaskTreeView")}
-        onToggleGitPanel={() => !dashboardVisible && !focusMode && handleOpenToolTab("__tool__gitPanel", "Git", "GitPanel")}
-        onToggleAgentView={() => !dashboardVisible && !focusMode && handleOpenToolTab("__tool__agentView", "子智能体", "AgentViewPanel")}
-        onToggleDiffViewer={() => !dashboardVisible && !focusMode && setDiffViewerVisible(!diffViewerVisible)}
+        onTogglePluginManager={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__pluginManager", "插件管理", "PluginManager"); }}
+        onToggleMemoryPanel={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__memoryPanel", "记忆面板", "MemoryPanel"); }}
+        onToggleTaskTree={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__taskTree", "任务树", "TaskTreeView"); }}
+        onToggleGitPanel={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__gitPanel", "Git", "GitPanel"); }}
+        onToggleAgentView={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__agentView", "子智能体", "AgentViewPanel"); }}
+        onToggleDiffViewer={() => {
+          if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch { /* ignore */ } }
+          if (!dashboardVisible) setDiffViewerVisible(!diffViewerVisible);
+        }}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
         onToggleFocusMode={handleToggleFocusMode}
         onOpenSettings={() => handleOpenToolTab("__tool__settings", "设置", "Settings")}

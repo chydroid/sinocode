@@ -821,8 +821,10 @@ mod tests {
     #[test]
     fn test_lru_eviction() {
         let dir = TempDir::new().unwrap();
-        let mut config = ToolCacheConfig::default();
-        config.max_entries = 4;
+        let config = ToolCacheConfig {
+            max_entries: 4,
+            ..Default::default()
+        };
         let mut cache = ToolResultCache::new(config, dir.path().to_path_buf());
 
         // 插入 4 个条目填满缓存
@@ -882,8 +884,10 @@ mod tests {
     #[test]
     fn test_disabled_cache() {
         let dir = TempDir::new().unwrap();
-        let mut config = ToolCacheConfig::default();
-        config.enabled = false;
+        let config = ToolCacheConfig {
+            enabled: false,
+            ..Default::default()
+        };
         let mut cache = ToolResultCache::new(config, dir.path().to_path_buf());
 
         assert!(!cache.is_cacheable("read"));

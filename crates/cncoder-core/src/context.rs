@@ -2178,9 +2178,8 @@ impl ContextManager {
                                         "read_file" | "read_file_lines" | "grep_search" | "search_files" | "search_content" => {
                                             if !read_files.contains(&p) { read_files.push(p); }
                                         }
-                                        "write_file" | "edit_file" | "apply_patch" => {
-                                            if !modified_files.contains(&p) { modified_files.push(p); }
-                                        }
+                                        "write_file" | "edit_file" | "apply_patch"
+                                            if !modified_files.contains(&p) => { modified_files.push(p); }
                                         _ => {}
                                     }
                                 }
@@ -2560,6 +2559,7 @@ impl ContextManager {
     /// R7-BUG-010 修复：参数 `max_result_chars` 实际与 `text.len()`（字节数）比较，
     /// 对中文等多字节文本语义不一致。重命名为 `max_result_bytes` 明确语义，
     /// 保持向后兼容（pub API 不变，仅文档+参数名调整）。
+    #[allow(clippy::ptr_arg)]
     pub fn apply_tool_result_budget(
         messages: &mut Vec<ChatMessage>,
         max_result_bytes: usize,
@@ -2695,7 +2695,7 @@ impl ContextManager {
         if let Some(start) = meta.find(&pattern2) {
             let start = start + pattern2.len();
             let end = meta[start..]
-                .find(|c: char| c == ',' || c == ' ' || c == ']')
+                .find([',', ' ', ']'])
                 .unwrap_or(meta.len() - start);
             return Some(meta[start..start + end].to_string());
         }
@@ -2833,6 +2833,18 @@ impl ContextManager {
                     }
                 }
                 "assistant" => {
+                    // 调用 todo_write / plan 等关键状态工具的消息完整保留
+                    // 因为 tool_calls arguments 里包含了完整的 todo 列表 JSON
+                    let has_critical_tool_call = msg.tool_calls.as_ref().is_some_and(|tcs| {
+                        tcs.iter().any(|tc| {
+                            let name = tc.function.name.as_str();
+                            name == "todo_write" || name == "plan_mode" || name == "task_write"
+                        })
+                    });
+                    if has_critical_tool_call {
+                        compressed_middle.push(msg);
+                        continue;
+                    }
                     // 助手消息压缩到 150 字符
                     let text = msg.content.as_text();
                     if text.len() > 150 {
@@ -2913,7 +2925,18 @@ impl ContextManager {
                         }
                         continue;
                     }
-                    
+
+                    // 关键状态类工具结果（todo/plan/task tree）完整保留
+                    // 这些是任务进度的核心标记，不能截断
+                    let is_critical_state = text.contains("任务列表已更新")
+                        || (text.contains("[x]") && text.contains("[ ]"))
+                        || text.contains("[PLAN]")
+                        || text.contains("[TASK_TREE]");
+                    if is_critical_state {
+                        compressed_middle.push(msg);
+                        continue;
+                    }
+
                     // 非文件读取的工具结果截断到 100 字符
                     let truncate_at = content_char_boundary(&text, 100);
                     compressed_middle.push(ChatMessage {
@@ -3293,6 +3316,74 @@ impl ContextManager {
         self.session_summary = None;
     }
 
+    /// 直接对一段对话消息执行 LLM 语义压缩（供手动 /compact 在 Agent 非运行态调用）。
+    ///
+    /// 复用 [`ContextManager::compact_with_llm`] 压缩引擎，与运行中 Agent 的
+    /// `step_compact` 走同一压缩路径，保证自动与手动压缩语义一致。
+    /// 系统消息完整保留在最前，对话消息被 LLM 摘要替换为压缩后消息。
+    ///
+    /// # 返回
+    /// 压缩摘要（`compacted_summary`）。若无需压缩（无对话消息/未生效）返回 `None`。
+    pub async fn compact_conversation_direct(
+        messages: &mut Vec<ChatMessage>,
+        provider: &dyn ModelProvider,
+        directives: &str,
+    ) -> CoreResult<Option<String>> {
+        let system_msgs: Vec<ChatMessage> = messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .cloned()
+            .collect();
+        let conv: Vec<ChatMessage> = messages
+            .iter()
+            .filter(|m| m.role != "system")
+            .cloned()
+            .collect();
+        if conv.is_empty() {
+            return Ok(None);
+        }
+
+        let budget = TokenBudget::for_model(provider.context_window());
+        // 阈值设为 usize::MAX：逐条 add 时不触发内部自动压缩，
+        // 统一由下方显式调用 compact_with_llm 一次性完成语义摘要。
+        let mut ctx = ContextManager::new(budget, usize::MAX);
+        for m in system_msgs.iter() {
+            let _ = ctx.builder_mut().add_system_prompt(m.content.as_text());
+        }
+        for m in conv.iter() {
+            match m.role.as_str() {
+                "user" => {
+                    let _ = ctx.builder_mut().add_user_message(m.content.as_text());
+                }
+                "assistant" => {
+                    let _ = ctx.builder_mut().add_assistant_message(m.content.as_text());
+                }
+                "tool" | "tool_result" => {
+                    let _ = ctx.builder_mut().add_tool_result(m.content.as_text());
+                }
+                _ => {
+                    let _ = ctx.builder_mut().add_conversation(m.content.as_text());
+                }
+            }
+        }
+
+        let _llm_ok = ctx.compact_with_llm(provider, directives).await?;
+        let compacted: Vec<ChatMessage> = ctx
+            .compacted_messages()
+            .into_iter()
+            .filter(|m| m.role != "system")
+            .collect();
+        if compacted.is_empty() || compacted.len() >= conv.len() {
+            return Ok(None);
+        }
+
+        let mut out = Vec::with_capacity(system_msgs.len() + compacted.len());
+        out.extend(system_msgs);
+        out.extend(compacted);
+        *messages = out;
+        Ok(ctx.compacted_summary.clone())
+    }
+
     /// 使用 LLM 生成压缩摘要
     ///
     /// 参考 Claude Code 的上下文压缩：使用 LLM 摘要替代关键词匹配，
@@ -3305,6 +3396,7 @@ impl ContextManager {
     pub async fn compact_with_llm(
         &mut self,
         provider: &dyn ModelProvider,
+        directives: &str,
     ) -> CoreResult<bool> {
         // 先克隆消息列表，避免借用冲突
         let messages_clone: Vec<PromptMessage> = self.builder.messages.clone();
@@ -3323,22 +3415,65 @@ impl ContextManager {
         }
 
         // 构建压缩提示词
+        // 改进：对关键状态类消息（todo 列表、计划、任务树）完整保留，
+        // 其他消息放宽到 800 字符（原 300 太短会截断 todo 列表）
         let conversation_text = conversation
             .iter()
-            .map(|m| format!("{}: {}", m.role, m.content.chars().take(300).collect::<String>()))
+            .map(|m| {
+                let content = m.content.as_str();
+                let is_critical_state = content.contains("任务列表已更新")
+                    || content.contains("[x]") && content.contains("[ ]") && content.contains("[~]")
+                    || content.contains("[PLAN]")
+                    || content.contains("[TASK_TREE]");
+                let trimmed = if is_critical_state {
+                    content.to_string()
+                } else {
+                    content.chars().take(800).collect::<String>()
+                };
+                format!("{}: {}", m.role, trimmed)
+            })
             .collect::<Vec<_>>()
             .join("\n");
 
         let compact_prompt = format!(
-            "请将以下对话压缩为一个简洁的摘要，保留以下关键信息：\n\
+            "请将以下对话压缩为一个简洁的摘要，**必须完整保留以下关键状态结构**：\n\
+             \n\
+             ▶ 【必须完整保留】todo 列表 / 任务清单：\n\
+             - 以 Markdown 清单格式原样列出所有条目\n\
+             - 保留状态标记：[x] 已完成 / [~] 进行中 / [ ] 待执行\n\
+             - 保留优先级标记和任务内容\n\
+             - 不要用一句话概括 todo，必须保留完整清单\n\
+             \n\
+             ▶ 【必须保留】其他关键信息：\n\
              1. 讨论的主要话题和目标\n\
              2. 已做出的重要决策及原因\n\
-             3. 已完成的工作（包括调用的工具名称和操作的文件路径）\n\
-             4. 未完成的任务和下一步（包括尚未完成的工具调用链）\n\
-             5. 重要的技术细节（如 API 名称、配置值、文件路径、命令执行结果摘要等）\n\
-             6. 工具调用的关键信息：工具名称、关键参数（文件路径、命令）、执行结果摘要（成功/失败、关键输出）\n\n\
-             注意：工具结果中的文件路径、命令输出、错误信息是重要的历史记录，必须保留在摘要中。\n\n\
-             对话内容:\n{}",
+             3. 已完成的工作（工具名 + 文件路径 + 操作摘要）\n\
+             4. 未完成的任务和下一步（工具调用链、挂起工作项）\n\
+             5. 重要技术细节（API、配置值、命令输出摘要）\n\
+             \n\
+             ▶ 【可以压缩】中间探索性内容：\n\
+             - 早期已被后续 read_file 看过的 list_directory / grep 结果\n\
+             - 重复的思考过程和自我纠错\n\
+             - 大文件读取的中间部分（保留 META 和头尾即可）\n\
+             \n\
+             ▶ 【结构化输出】摘要末尾必须追加以下 XML 标签块（每行一个路径）：\n\
+             <read-files>\n\
+             对话中已完整读取过的文件路径列表\n\
+             </read-files>\n\
+             <modified-files>\n\
+             对话中已修改/创建/删除的文件路径列表\n\
+             </modified-files>\n\
+             这两个标签块用于防止重复读取/修改，必须严格输出。\n\
+             \n\
+             {}对话内容:\n{}",
+            if directives.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "▶ 【用户附加压缩指令】（用户主动 /compact 自定义，必须遵从）：\n{}\n\n",
+                    directives
+                )
+            },
             conversation_text
         );
 
@@ -4052,18 +4187,19 @@ pub fn emergency_strip_large_images_with_options(
             if let Some(msg) = messages.get_mut(msg_idx) {
                 if let MessageContent::Blocks(blocks) = &mut msg.content {
                     if let Some(block) = blocks.get_mut(block_idx) {
-                        if let ContentBlock::Image { source } = block {
-                            if let ImageSource::Base64 { data, .. } = source {
-                                let img_bytes = data.len();
-                                *block = ContentBlock::Text {
-                                    text: "[Latest image omitted during emergency context recovery to fit provider payload limit]".to_string(),
-                                };
-                                stripped += 1;
-                                // bytes_freed 用于诊断；更新累计释放字节数
-                                // R14-DEEP-015: 修复笔误，原 `let _ = bytes_freed.wrapping_add(img_bytes)`
-                                // 丢弃了计算结果导致 bytes_freed 未更新
-                                bytes_freed = bytes_freed.wrapping_add(img_bytes);
-                            }
+                        if let ContentBlock::Image {
+                            source: ImageSource::Base64 { data, .. },
+                        } = block
+                        {
+                            let img_bytes = data.len();
+                            *block = ContentBlock::Text {
+                                text: "[Latest image omitted during emergency context recovery to fit provider payload limit]".to_string(),
+                            };
+                            stripped += 1;
+                            // bytes_freed 用于诊断；更新累计释放字节数
+                            // R14-DEEP-015: 修复笔误，原 `let _ = bytes_freed.wrapping_add(img_bytes)`
+                            // 丢弃了计算结果导致 bytes_freed 未更新
+                            bytes_freed = bytes_freed.wrapping_add(img_bytes);
                         }
                     }
                 }
@@ -5005,10 +5141,11 @@ mod tests {
 
     #[test]
     fn test_token_budget_threshold_methods() {
-        let mut budget = TokenBudget::default();
+        let mut budget = TokenBudget {
+            used: 100_000,
+            ..Default::default()
+        };
         // 300K 容量，80% = 240K，95% = 285K
-
-        budget.used = 100_000;
         assert!(!budget.is_compaction_threshold_reached());
         assert!(!budget.is_critical_threshold_reached());
         assert!(budget.usage_ratio() < 0.80);
@@ -5123,8 +5260,8 @@ mod tests {
     #[test]
     fn test_emergency_truncate_tool_results_batch() {
         let mut messages = vec![
-            ChatMessage::tool_result("c1", &"a".repeat(50)),
-            ChatMessage::tool_result("c2", &"b".repeat(200)),
+            ChatMessage::tool_result("c1", "a".repeat(50)),
+            ChatMessage::tool_result("c2", "b".repeat(200)),
             ChatMessage::user("keep"),
         ];
         let count = emergency_truncate_tool_results(&mut messages, 100);
@@ -5828,7 +5965,6 @@ mod tests {
     // =========================================================================
 
     fn make_msg_with_base64_image(text: &str, data_len: usize) -> ChatMessage {
-        use cncoder_models::types::{ContentBlock, ImageSource};
         let data = "x".repeat(data_len);
         ChatMessage::user_multimodal(
             text,

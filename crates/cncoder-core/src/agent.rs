@@ -734,6 +734,7 @@ pub enum AgentEvent {
 ///
 /// 表示 Agent 在一次执行循环中可能产生的输出。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum AgentOutput {
     /// 文本回复：模型生成的最终文本回复
     Text(String),
@@ -861,6 +862,8 @@ pub enum AgentStreamEvent {
         messages_before: usize,
         /// 压缩后消息数
         messages_after: usize,
+        /// LLM 生成的压缩摘要（若有），用于前端独立展示压缩进度、避免"失忆"
+        summary: Option<String>,
     },
 
     /// 迭代进度
@@ -1436,6 +1439,7 @@ pub struct AgentLoopConfig {
     /// 与 `inference_timeout_secs`（总超时）解耦：
     /// - `inference_timeout_secs` 保护单次 LLM 调用的总时长
     /// - `stream_idle_timeout_secs` 保护流式响应的活跃度
+    ///
     /// 默认 180 秒，0 表示禁用 idle 超时（仅使用总超时）。
     #[serde(default = "default_stream_idle_timeout_secs")]
     pub stream_idle_timeout_secs: u64,
@@ -1489,6 +1493,12 @@ pub struct AgentLoopConfig {
     /// （仅依赖迭代计数与总超时）。
     #[serde(default = "default_no_content_wall_clock_timeout_secs")]
     pub no_content_wall_clock_timeout_secs: u64,
+
+    /// 任务完成前自动触发代码审查（子 Agent 编排，借鉴 pi 的 ModeAgent/PlanCheck）。
+    /// 开启后，任务产生最终答复前会自动运行 repo_map + review 子代理校验并把小结回写。
+    /// 默认关闭（避免额外模型成本）；开启需配置 SubagentManager。
+    #[serde(default)]
+    pub auto_review: bool,
 }
 
 /// `no_content_timeout_secs` 的默认值（供 serde 属性使用）
@@ -1577,6 +1587,7 @@ impl Default for AgentLoopConfig {
                 default_max_consecutive_no_content_iterations(),
             no_content_wall_clock_timeout_secs:
                 default_no_content_wall_clock_timeout_secs(),
+            auto_review: false,
         }
     }
 }
@@ -1843,6 +1854,14 @@ pub struct AgentLoopState {
     /// 连续压缩次数（防止压缩循环无限循环）
     pub consecutive_compactions: usize,
 
+    /// R21-FIX-003: 压缩后剩余的"额外容忍次数"。
+    /// 每次压缩后设为 3，LLM 返回纯文本（无 tool_calls）时递减。
+    /// 在此计数器归零前，should_continue 的 stop_reminder 检查被豁免——
+    /// 即使 task_tree 已空也强制注入 continue 提醒，给模型足够机会
+    /// 回忆起压缩前的挂起任务（如"还没执行 simulation 脚本"）。
+    #[serde(default)]
+    pub compaction_tolerance_remaining: u8,
+
     /// 最近 N 次工具调用签名（用于循环检测）
     /// R3b-5: 使用 VecDeque 替代 Vec，使 pop_front() 为 O(1) 而非 O(n)
     #[serde(default)]
@@ -2082,6 +2101,7 @@ impl Default for AgentLoopState {
             error_message: None,
             waiting_for_user: true,
             consecutive_compactions: 0,
+                compaction_tolerance_remaining: 0,
             recent_tool_signatures: VecDeque::new(),
             loop_detection_threshold: 3,
             failed_approaches: Vec::new(),
@@ -2514,6 +2534,7 @@ impl AgentLoop {
                 error_message: None,
                 waiting_for_user: true,
                 consecutive_compactions: 0,
+                compaction_tolerance_remaining: 0,
                 recent_tool_signatures: VecDeque::new(),
                 loop_detection_threshold: 3,
                 failed_approaches: Vec::new(),
@@ -2686,6 +2707,7 @@ text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             agent_mode: self.state.agent_mode,
             context_limit_retries: self.state.context_limit_retries,
+            compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
         }
     }
 
@@ -2750,6 +2772,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 text_ngram_recovery_count: saved.text_ngram_recovery_count,
                 agent_mode: saved.agent_mode,
                 context_limit_retries: saved.context_limit_retries,
+                compaction_tolerance_remaining: saved.compaction_tolerance_remaining,
         };
         info!(
             "已恢复 Agent Loop 状态: 迭代={}, 连续超时={}, 状态={:?}",
@@ -4405,6 +4428,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
             // 如果没有工具调用，检查是否需要注入停止提醒
             if tool_calls.is_empty() {
+                // R21-FIX-003: 压缩后容忍计数器——在此期间强制 continue，
+                // 豁免 stop_reminder 检查。给 LLM 3 次机会回忆起压缩前的挂起任务。
+                if self.state.compaction_tolerance_remaining > 0 {
+                    self.state.compaction_tolerance_remaining -= 1;
+                    info!(
+                        "压缩后容忍计数器递减至 {}，强制注入 continue 提醒",
+                        self.state.compaction_tolerance_remaining
+                    );
+                    let reminder = format!(
+                        "<system-reminder>\n\
+                         这是上下文压缩后的恢复阶段（剩余 {} 次额外容忍机会）。\n\
+                         请回顾你自己写的压缩摘要中提到的所有工作项，\n\
+                         特别是「待执行」「计划」「下一步」等还没完成的事项。\n\
+                         不要因为最后几条消息看起来完成了就停止——\n\
+                         压缩摘要才是完整的进展记录。\n\
+                         如果还有任何未执行的工作，请立即调用工具执行。\n\
+                         </system-reminder>",
+                        self.state.compaction_tolerance_remaining
+                    );
+                    self.messages.push(ChatMessage::user(&reminder));
+                    continue;
+                }
+
                 // 判断是否应该继续循环：
                 // 1. 有未完成任务（task_tree 中有未完成项）→ 继续
                 // 2. 自主循环模式（max_iterations > 1）且尚未注入过停止提醒 → 继续一次
@@ -4421,15 +4467,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     } else {
                         // task_tree 为空但处于自主循环模式：
                         // 不检查特定任务进度，而是让 Agent 自省任务是否真正完成
-                        format!(
-                            "<system-reminder>\n\
+                        "<system-reminder>\n\
                              上一个助手回合以停止结束。在再次停止之前，\n\
                              请回顾原始用户请求和你目前的进展。\n\
                              任务目标真正达成了吗？还是还有未完成的步骤？\n\
                              如果还有工作要做，请继续执行。只有当你确认任务已完成，\n\
                              或需要无法推断的用户输入时，才应该停止。\n\
-                             </system-reminder>"
-                        )
+                             </system-reminder>".to_string()
                     };
                     self.messages.push(ChatMessage::user(&reminder));
                     self.stop_reminder_injected = true;
@@ -4751,7 +4795,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 // 追加 assistant 消息（已累积内容）+ user 续写请求
                 // 续写前清洗空链接伪语法，避免模型继续模仿复读轨迹
                 let mut msgs = request.messages.clone();
-                msgs.push(ChatMessage::assistant(&Self::strip_empty_link_refs(&accumulated_content)));
+                msgs.push(ChatMessage::assistant(Self::strip_empty_link_refs(&accumulated_content)));
                 msgs.push(ChatMessage::user(
                     "[系统提示：你的上一次响应在流式传输中中断。\
                      请从你中断的地方继续输出，不要重复已输出的内容。]"
@@ -5588,7 +5632,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         file_paths: Option<Vec<String>>,
     ) -> CoreResult<Vec<ReviewResult>> {
         let mut results = Vec::with_capacity(dimensions.len());
-
         for dimension in dimensions {
             let prompt = self.build_review_prompt(&dimension, &file_paths);
 
@@ -5687,6 +5730,26 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         Ok(results)
+    }
+
+    /// 任务完成前自动代码审查（auto_review 配置开关，默认关）。
+    ///
+    /// 借鉴 pi 的 ModeAgent/PlanCheck：任务产生最终答复前，自动触发 repo_map +
+    /// review 子代理校验，审查小结通过 ReviewStarted/ReviewCompleted 事件回写。
+    /// `auto_review` 关闭或未配置 SubagentManager 时不做任何事（避免额外成本）。
+    async fn maybe_run_auto_review(&mut self) -> CoreResult<()> {
+        if !self.config.auto_review || self.subagent_manager.is_none() {
+            return Ok(());
+        }
+        // 审查范围：对整个项目做定点校验（未跟踪修改文件时最稳妥）。
+        let file_paths: Option<Vec<String>> = None;
+        let dimensions = vec![
+            ReviewDimension::Security,
+            ReviewDimension::Performance,
+            ReviewDimension::Maintainability,
+        ];
+        let _ = self.execute_review(dimensions, file_paths).await;
+        Ok(())
     }
 
     /// 构建审查提示词
@@ -5962,6 +6025,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// - `[task-step]步骤描述[/task-step]`：声明/更新有序步骤列表（可多个，按出现顺序）
     /// - `[task-current N]`：标记已完成步骤数（1..=len）
     /// - 未使用标记时，回退解析「计划/步骤」段落中的编号列表或表格行（如「📌 实施计划（8 步）」后的 1. xxx / 1\txxx\t说明）
+    ///
     /// 任一发生变化时向前端发射 TaskSteps 事件。
     async fn sync_task_steps(&mut self, content: &str) {
         if content.trim().is_empty() {
@@ -6215,11 +6279,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             if let Some(step) = Self::parse_numbered_step_line(line) {
                 // 过滤无意义的步骤（如 "步骤1"、"Step 1"、纯数字等）
                 let trimmed = step.trim().to_string();
-                if trimmed.chars().count() >= MIN_STEP_LEN && !Self::is_generic_step_name(&trimmed) {
-                    if !steps.contains(&trimmed) {
+                if trimmed.chars().count() >= MIN_STEP_LEN && !Self::is_generic_step_name(&trimmed)
+                    && !steps.contains(&trimmed) {
                         steps.push(trimmed);
                     }
-                }
             } else if !line.starts_with('|') && !line.starts_with('-') && !line.starts_with('*') {
                 // 已收集到步骤后遇到普通正文行，结束段落
                 if !steps.is_empty() {
@@ -6262,10 +6325,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 去除标题符号（#、📌 等）后判断
         let trimmed = line
             .trim()
-            .trim_start_matches(|c| c == '#' || c == ' ' || c == '📌' || c == '📋' || c == '📝' || c == '·');
+            .trim_start_matches(['#', ' ', '📌', '📋', '📝', '·']);
         // 编号列表项 / 项目符号 / 表格行不是标题（如「1. 这不是计划」）
         let first_char = trimmed.chars().next();
-        if first_char.map_or(false, |c| c.is_ascii_digit() || c == '-' || c == '*' || c == '|') {
+        if first_char.is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '*' || c == '|') {
             return false;
         }
         // 否定语境（「这不是计划」「计划外」等）不是标题
@@ -6645,6 +6708,79 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     // 核心 run 方法
     // =========================================================================
 
+    /// 迭代边界消费软中断队列（QueuedMessages steering）。
+    ///
+    /// 用户在 Agent 运行期间发送的补充消息（`queue_user_steer` → `SoftInterruptSource::UserMessage`）
+    /// 会在每个迭代开始前被取出并注入为一条 user 消息，让模型在新一轮推理中看到并回应；
+    /// 非用户来源（如系统通知）仍以 system 消息注入，保持与既有 G14 后置注入一致。
+    async fn drain_steering_queue(&mut self) {
+        // 优先处理手动压缩请求（@compact 软中断），其余补充消息再按来源注入
+        if let Err(e) = self.handle_manual_compact().await {
+            warn!("ManualCompact 处理失败: {}", e);
+        }
+        let Some(sid) = self.session_id.as_deref() else {
+            return;
+        };
+        let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(sid);
+        self.inject_soft_interrupts(interrupts);
+    }
+
+    /// 将软中断（含 QueuedMessages steering 补充消息）统一注入为对话消息。
+    ///
+    /// 用户来源（UserMessage）以 `role: user` 注入，让模型把补充信息当作新一轮用户指令来回应；
+    /// 其他来源（系统通知等）以 `role: system` 注入。G14 后置注入与迭代边界的
+    /// `drain_steering_queue` 共用本方法，保证注入语义一致。
+    fn inject_soft_interrupts(&mut self, interrupts: Vec<crate::soft_interrupt::SoftInterrupt>) {
+        if interrupts.is_empty() {
+            return;
+        }
+        let Some(msg) = crate::soft_interrupt::format_injected_message(&interrupts) else {
+            return;
+        };
+        let all_user = interrupts
+            .iter()
+            .all(|i| i.source == crate::soft_interrupt::SoftInterruptSource::UserMessage);
+        info!(
+            "QueuedMessages: 注入补充消息 {} 条（user_role={}）",
+            interrupts.len(),
+            all_user
+        );
+        if all_user {
+            self.messages.push(ChatMessage::user(&msg));
+        } else {
+            self.messages.push(ChatMessage::system(&msg));
+        }
+    }
+
+    /// 处理手动压缩（/compact）软中断。
+    ///
+    /// 取出队列中的 `ManualCompact` 中断，若存在则调用 `step_compact_with`
+    /// 执行真实的上下文压缩（自动与手动统一走同一压缩路径），并把首个中断的
+    /// content 作为用户自定义压缩指令传入。
+    ///
+    /// # 返回
+    /// `Ok(true)` 表示本次执行了压缩；`Ok(false)` 表示队列中没有待压缩请求。
+    async fn handle_manual_compact(&mut self) -> CoreResult<bool> {
+        let Some(sid) = self.session_id.as_deref() else {
+            return Ok(false);
+        };
+        let interrupts = crate::soft_interrupt::take_source_soft_interrupt(
+            sid,
+            crate::soft_interrupt::SoftInterruptSource::ManualCompact,
+        );
+        if interrupts.is_empty() {
+            return Ok(false);
+        }
+        let directives = interrupts
+            .into_iter()
+            .next()
+            .map(|i| i.content)
+            .unwrap_or_default();
+        info!("ManualCompact: 手动压缩请求已到达，执行 step_compact (directives={})", directives.len());
+        self.step_compact_with(&directives).await?;
+        Ok(true)
+    }
+
     /// 运行 Agent 循环
     ///
     /// 驱动完整的 Agent 执行流程：
@@ -6662,7 +6798,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// - `user_message`: 用户输入的消息文本
     ///
     /// # 返回
-    /// Agent 的最终输出
+    /// 最终输出与完整消息历史
     pub async fn run(mut self, user_message: String) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
         info!("Agent Loop 开始运行，用户消息: {:?}", user_message);
 
@@ -6809,6 +6945,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 每次迭代开始时重置计时器：确保超时检测仅度量单次迭代内的时间，
             // 避免模型跨多次正常推理的累积时间误触发超时。
             let mut last_content_instant = std::time::Instant::now();
+
+            // QueuedMessages: 迭代边界消费用户补充消息（steering），
+            // 在每次推理前注入，确保非工具路径也能及时响应用户运行中发送的消息。
+            self.drain_steering_queue().await;
 
             // E4: 取消令牌检查 — 允许外部优雅取消推理循环（GUI send_message 队列场景）
             if self.cancellation_token.is_cancelled() {
@@ -7911,12 +8051,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 1b. 半动态系统中段（偶尔变化，独立缓存断点，紧随静态前缀）
         if !semi_parts.is_empty() {
-            final_messages.push(ChatMessage::system(&semi_parts.join("\n\n")));
+            final_messages.push(ChatMessage::system(semi_parts.join("\n\n")));
         }
 
         // 1c. 动态系统后缀（随带变化，不参与前缀缓存，置于最末）
         if !dynamic_parts.is_empty() {
-            final_messages.push(ChatMessage::system(&dynamic_parts.join("\n\n")));
+            final_messages.push(ChatMessage::system(dynamic_parts.join("\n\n")));
         }
 
         // C2: 注入 few-shot 工具调用示例（对标 MiMo-Code 的 message-based few-shot）
@@ -8353,6 +8493,7 @@ text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         agent_mode: self.state.agent_mode,
                     context_limit_retries: self.state.context_limit_retries,
+                    compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
                         };
                         return Ok(());
                     }
@@ -8372,14 +8513,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         ) {
                             // R5-BUG-008: Warning 通道满时降级为 warn! 日志
                             // 空响应告警由内部重试机制处理，无需展示给用户
-                            if !notice.contains("空响应") {
-                                if let Err(_) = self
+                            if !notice.contains("空响应")
+                                && self
                                     .event_tx
-                                    .try_send(AgentStreamEvent::Warning(notice.clone()))
+                                    .try_send(AgentStreamEvent::Warning(notice.clone())).is_err()
                                 {
                                     warn!("Provider guardrail notice（事件通道满，降级为日志）: {}", notice);
                                 }
-                            }
                         }
                         content
                     };
@@ -8580,6 +8720,7 @@ text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     agent_mode: self.state.agent_mode,
                     context_limit_retries: self.state.context_limit_retries,
+                    compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
                     };
                     return Err(CoreError::ModelError(err_msg));
                 }
@@ -8643,6 +8784,7 @@ text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 agent_mode: self.state.agent_mode,
                 context_limit_retries: self.state.context_limit_retries,
+                compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
                 };
                 return Ok(());
             }
@@ -8697,6 +8839,7 @@ text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     agent_mode: self.state.agent_mode,
                     context_limit_retries: self.state.context_limit_retries,
+                    compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
                     };
                     return Ok(());
                 }
@@ -8721,14 +8864,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     ) {
                         // R5-BUG-008: Warning 通道满时降级为 warn! 日志
                         // 空响应告警由内部重试机制处理，无需展示给用户
-                        if !notice.contains("空响应") {
-                            if let Err(_) = self
+                        if !notice.contains("空响应")
+                            && self
                                 .event_tx
-                                .try_send(AgentStreamEvent::Warning(notice.clone()))
+                                .try_send(AgentStreamEvent::Warning(notice.clone())).is_err()
                             {
                                 warn!("Provider guardrail notice（事件通道满，降级为日志）: {}", notice);
                             }
-                        }
                     }
                     content
                 };
@@ -8797,7 +8939,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         crate::oversized_compaction::log_oversized_diagnostic(&info);
                         let diag = crate::oversized_compaction::diagnostic_message(&info);
                         // R5-BUG-008: Warning 事件包含重要诊断信息，通道满时降级为 warn! 日志
-                        if let Err(_) = self.event_tx.try_send(AgentStreamEvent::Warning(diag.clone())) {
+                        if self.event_tx.try_send(AgentStreamEvent::Warning(diag.clone())).is_err() {
                             warn!("上下文超限诊断（事件通道满，降级为日志）: {}", diag);
                         }
                     }
@@ -9034,6 +9176,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// </｜DSML｜invoke>
     /// </｜DSML｜tool_calls>
     /// ```
+    #[allow(clippy::regex_creation_in_loops)]
     fn parse_dsml_tool_call_format(text: &str) -> Option<ToolCallRecovery> {
         let start_marker = "<｜DSML｜tool_calls>";
         let end_marker = "</｜DSML｜tool_calls>";
@@ -9055,6 +9198,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         for invoke_cap in invoke_pattern.captures_iter(block) {
             let name = invoke_cap.get(1)?.as_str().to_string();
             let invoke_body = invoke_cap.get(2)?.as_str();
+            #[allow(clippy::regex_creation_in_loops)]
 
             // 解析 <｜DSML｜parameter name="xxx">value</｜DSML｜parameter>
             let param_pattern = regex::Regex::new(
@@ -9067,7 +9211,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 let param_value = param_cap.get(2)?.as_str().trim().to_string();
                 // 尝试解析为 JSON 值，失败则作为字符串
                 let value = serde_json::from_str::<serde_json::Value>(&param_value)
-                    .unwrap_or_else(|_| serde_json::Value::String(param_value));
+                    .unwrap_or(serde_json::Value::String(param_value));
                 args.insert(param_name, value);
             }
 
@@ -9119,6 +9263,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// //   <invoke name="grep_search">{"path":"xxx"}</invoke>
     /// // </minimax:tool_call>
     /// </summary>
+    #[allow(clippy::regex_creation_in_loops)]
     fn parse_minimax_generic_format(text: &str) -> Option<ToolCallRecovery> {
         let start_marker = "<minimax:tool_call>";
         let end_marker = "</minimax:tool_call>";
@@ -9145,6 +9290,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         for invoke_cap in invoke_pattern.captures_iter(block) {
             let name = invoke_cap.get(1)?.as_str().to_string();
             let invoke_body = invoke_cap.get(2)?.as_str();
+            #[allow(clippy::regex_creation_in_loops)]
 
             // Try Format 3: invoke body is inline JSON
             let trimmed_body = invoke_body.trim();
@@ -9155,7 +9301,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             id: format!("minimax_{}", uuid::Uuid::new_v4().as_simple()),
                             call_type: "function".to_string(),
                             function: FunctionCall {
-                                name: name,
+                                name,
                                 arguments: json_args.to_string(),
                             },
                         });
@@ -9174,7 +9320,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 let param_name = param_cap.get(1)?.as_str().to_string();
                 let param_value = param_cap.get(2)?.as_str().trim().to_string();
                 let value = serde_json::from_str::<serde_json::Value>(&param_value)
-                    .unwrap_or_else(|_| serde_json::Value::String(param_value));
+                    .unwrap_or(serde_json::Value::String(param_value));
                 args.insert(param_name, value);
             }
 
@@ -9182,7 +9328,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 id: format!("minimax_{}", uuid::Uuid::new_v4().as_simple()),
                 call_type: "function".to_string(),
                 function: FunctionCall {
-                    name: name,
+                    name,
                     arguments: serde_json::Value::Object(args).to_string(),
                 },
             });
@@ -9196,6 +9342,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             ).ok()?;
 
             for named_cap in named_pattern.captures_iter(block) {
+                #[allow(clippy::regex_creation_in_loops)]
                 let name = named_cap.get(1)?.as_str().to_string();
                 let body = named_cap.get(2)?.as_str();
 
@@ -9214,7 +9361,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     let param_name = param_cap.get(1)?.as_str().to_string();
                     let param_value = param_cap.get(2)?.as_str().trim().to_string();
                     let value = serde_json::from_str::<serde_json::Value>(&param_value)
-                        .unwrap_or_else(|_| serde_json::Value::String(param_value));
+                        .unwrap_or(serde_json::Value::String(param_value));
                     args.insert(param_name, value);
                 }
 
@@ -9223,7 +9370,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         id: format!("minimax_{}", uuid::Uuid::new_v4().as_simple()),
                         call_type: "function".to_string(),
                         function: FunctionCall {
-                            name: name,
+                            name,
                             arguments: serde_json::Value::Object(args).to_string(),
                         },
                     });
@@ -9297,7 +9444,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         let param_name = param_cap.get(1)?.as_str().to_string();
                         let param_value = param_cap.get(2)?.as_str().trim().to_string();
                         let value = serde_json::from_str::<serde_json::Value>(&param_value)
-                            .unwrap_or_else(|_| serde_json::Value::String(param_value));
+                            .unwrap_or(serde_json::Value::String(param_value));
                         args.insert(param_name, value);
                     }
 
@@ -9322,7 +9469,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 &text[end_pos + end_marker.len()..]
             ),
             None => {
-                format!("{}", &text[end_pos + end_marker.len()..])
+                text[end_pos + end_marker.len()..].to_string()
             }
         };
 
@@ -9507,12 +9654,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 0. JC-IDEA-005：别名映射（functions. 前缀剥离 + Claude Code/OAuth 别名）
         let resolved = cncoder_tools::types::resolve_tool_name(requested);
-        if resolved != requested {
-            if registered.iter().any(|n| n == resolved) {
+        if resolved != requested
+            && registered.iter().any(|n| n == resolved) {
                 debug!("工具名规范化: {} → {}（别名映射）", requested, resolved);
                 return resolved.to_string();
             }
-        }
 
         // 1. 精确匹配
         if registered.iter().any(|n| n == requested) {
@@ -10253,6 +10399,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 })
                 .await;
 
+            // A4: auto_review（配置开关，默认关）——任务产生最终答复前，自动触发
+            // repo_map + review 子代理校验，审查小结通过 Review 事件回写。
+            if self.config.auto_review && self.subagent_manager.is_some() {
+                info!("auto_review 开启，任务完成前自动执行代码审查");
+                if let Err(e) = self.maybe_run_auto_review().await {
+                    warn!("auto_review 执行失败: {}", e);
+                }
+            }
+
             // Plan Mode：推理完成后如果有计划步骤，生成计划文件
             if self.config.plan_mode && !self.planned_steps.is_empty() {
                 if let Err(e) = self.generate_plan(&content).await {
@@ -10771,6 +10926,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ///    匹配到 `)` 后跟换行/行尾/下一个引用为止；
     /// 2. 其他闭合空链接 `[](file_path:...)` 等；
     /// 3. 未闭合空链接（流中断截断，如 `[](path:...`）匹配到行尾。
+    ///
     /// 绝不影响有文本的正常链接 `[文本](url)` 或图片 `![alt](url)`。
     /// 同时移除 U+FFFC 并折叠连续空行。
     fn strip_empty_link_refs(content: &str) -> String {
@@ -11538,11 +11694,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 self.state.goal_gate_react_count, MAX_GOAL_REACT
             );
             return GoalGateVerdict::NeedsMoreWork(
-                format!(
-                    "你已执行任务但最终回复缺少规范的任务总结。请立即用 `<summary-start>` 和 `</summary-end>` \
+                "你已执行任务但最终回复缺少规范的任务总结。请立即用 `<summary-start>` 和 `</summary-end>` \
                      包裹的方式输出标准 Markdown 总结：正文以 `## 任务完成` 为标题，分区块说明本轮完成的功能/模块、\
-                     修改的文件、测试与验证、遇到的问题与解决、遗留事项/后续建议与结论。不要重复堆砌上文，结束语独立成段。"
-                )
+                     修改的文件、测试与验证、遇到的问题与解决、遗留事项/后续建议与结论。不要重复堆砌上文，结束语独立成段。".to_string()
                 .to_string(),
             );
         }
@@ -12067,7 +12221,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             Ok(exec_result) => {
                                 // todo_write 是任务列表的权威来源：成功后同步任务进度条
                                 if tool_name == "todo_write" && exec_result.success {
-                                    self.sync_task_steps_from_todo_write(&args).await;
+                                    self.sync_task_steps_from_todo_write(args).await;
                                 }
                                 if exec_result.success {
                                     self.state.circuit_breaker.record_success();
@@ -12153,17 +12307,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 self.record_file_activity(&tool_name, args, exec_result.success, &result_content);
 
                                 // BUG-002 修复：并发工具路径遗漏软中断注入（与串行路径 9257 对称）
-                                if let Some(sid) = &self.session_id {
-                                    let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(sid);
-                                    if !interrupts.is_empty() {
-                                        if let Some(msg) = crate::soft_interrupt::format_injected_message(&interrupts) {
-                                            info!(
-                                                "并发路径注入软中断: {} 条",
-                                                interrupts.len()
-                                            );
-                                            self.messages.push(ChatMessage::system(&msg));
-                                        }
+                                let session_id = self.session_id.clone();
+                                if let Some(sid) = &session_id {
+                                    if let Err(e) = self.handle_manual_compact().await {
+                                        warn!("ManualCompact 处理失败: {}", e);
                                     }
+                                    let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(sid);
+                                    self.inject_soft_interrupts(interrupts);
                                 }
 
                                 // Bug H1 修复：并行工具路径遗漏 E2 limit 检查。
@@ -12620,20 +12770,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                         // G14: 软中断注入（借鉴 jcode soft_interrupt）
                         // 在工具执行后的安全点，检查是否有用户补充信息待注入。
-                        // 如果有，格式化为系统消息加入对话历史，让模型在下一轮推理时看到。
-                        if let Some(sid) = &self.session_id {
-                            let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(sid);
-                            if !interrupts.is_empty() {
-                                if let Some(msg) = crate::soft_interrupt::format_injected_message(&interrupts) {
-                                    let has_urgent = interrupts.iter().any(|i| i.urgent);
-                                    info!(
-                                        "注入软中断: {} 条（紧急={}）",
-                                        interrupts.len(),
-                                        has_urgent
-                                    );
-                                    self.messages.push(ChatMessage::system(&msg));
-                                }
+                        // 统一走 inject_soft_interrupts：用户来源以 user 消息注入，
+                        // 让模型在下一轮推理时作为新指令看到。
+                        if let Some(sid) = { self.session_id.clone() } {
+                            if let Err(e) = self.handle_manual_compact().await {
+                                warn!("ManualCompact 处理失败: {}", e);
                             }
+                            let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(&sid);
+                            self.inject_soft_interrupts(interrupts);
                         }
 
                         // E2: Mistake Limits 检查（Ok 分支，仅失败时触发）
@@ -12841,11 +12985,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     .unwrap_or_else(|e| e.into_inner());
                 for name in self.temp_approved_tools.drain() {
                     // 仅当工具不在 trusted_tools 中时才移除
-                    if !self.config.trusted_tools.contains(&name) {
-                        if overrides_write.remove(&name) {
+                    if !self.config.trusted_tools.contains(&name)
+                        && overrides_write.remove(&name) {
                             removed.push(name);
                         }
-                    }
                 }
             }
             if !removed.is_empty() {
@@ -12952,19 +13095,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 // 2.2 执行硬截断
                 self.messages.drain(0..cutoff);
 
-                // 2.3 将保留的 system 消息与 progress_summary 注入到消息列表开头
-                //     R3b-1 修复：先插入 summary，再反转后逐个 insert(0, ...) 插入原始 system
-                //     使最终顺序为 [sys1, ..., sysN, summary, ...other]
-                //     原始系统指令（安全规则、工具约束等）占据位置 0，优先级最高
-                if !progress_summary.is_empty() {
-                    let summary_msg = ChatMessage::system(&progress_summary);
-                    self.messages.insert(0, summary_msg);
-                }
+                // 2.3 将保留的原始 system 消息注入到消息列表开头（R3b-1 修复）
+                //     （build_messages 会 drain 前导 system，此处保留以维持安全规则优先级语义）
                 if !preserved_system_msgs.is_empty() {
                     preserved_system_msgs.reverse();
                     for msg in preserved_system_msgs {
                         self.messages.insert(0, msg);
                     }
+                }
+
+                // CACH-OPT-001: progress_summary 改为 trailing user 续行提示（而非前导 system）：
+                // 前导 system 在 build_messages 时会被 drain 丢弃、模型根本看不到，且作为动态
+                // system 混入前缀会影响缓存语义；改为 trailing user 后与 step_compact 的
+                // forced_continue_msg 统一，确保模型能看到进度摘要，同时不污染 Tier1 静态前缀。
+                if !progress_summary.is_empty() {
+                    let continue_msg = format!(
+                        "<system-reminder>\n你的对话上下文刚刚被强制压缩（Token 接近硬上限）。\n\
+                         以下是压缩前生成的进度摘要，帮助你回忆任务上下文以继续执行：\n\n\
+                         === 压缩前进度摘要 ===\n{}\n=== 压缩前进度摘要（结束） ===\n\n\
+                         请基于以上摘要和最近的工具结果继续执行任务；\
+                         若摘要中提到了任何挂起的工作项，请先完成它们。\n</system-reminder>",
+                        progress_summary
+                    );
+                    self.messages.push(ChatMessage::user(continue_msg));
                 }
             }
 
@@ -13246,7 +13399,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             };
             let has_weak_signal_at_tail = weak_completion_signals
                 .iter()
-                .any(|s| weak_tail.contains(s) && !is_negated(&weak_tail, s));
+                .any(|s| weak_tail.contains(s) && !is_negated(weak_tail, s));
 
             if has_strong_signal || has_weak_signal_at_tail {
                 // 提取包含完成信号的行
@@ -13272,7 +13425,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     };
                     let has_weak = weak_completion_signals
                         .iter()
-                        .any(|s| line_tail.contains(s) && !is_negated(&line_tail, s));
+                        .any(|s| line_tail.contains(s) && !is_negated(line_tail, s));
 
                     if (has_strong || has_weak)
                         && !completed_work.contains(&line_trimmed.to_string())
@@ -13478,7 +13631,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ///
     /// 当上下文 Token 超限时，压缩对话历史。
     /// 先尝试 LLM 摘要压缩（语义保留更好），失败时降级到规则压缩。
-    async fn step_compact(&mut self) -> CoreResult<()> {
+    /// 手动压缩（/compact）也可通过 `directives` 传入用户自定义压缩指令，
+    /// 自动压缩路径传空字符串。
+    pub async fn step_compact(&mut self) -> CoreResult<()> {
+        self.step_compact_with("").await
+    }
+
+    /// 执行上下文压缩，`directives` 为可选的用户自定义压缩指令（自动压缩传入空字符串）。
+    async fn step_compact_with(&mut self, directives: &str) -> CoreResult<()> {
         trace!("步骤: 压缩上下文");
 
         // PreCompact hook：在压缩开始前触发，允许插件观察或记录
@@ -13569,7 +13729,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // compact_with_llm 返回 Ok(true)=真正走 LLM 语义摘要；Ok(false)=内部已降级到规则关键词压缩。
         // 两者都已在内部重建了压缩后的 builder 状态，故统一同步 compacted_messages，
         // 仅日志与 checkpoint（仅 LLM 摘要存在时保存）不同，避免重复压缩。
-        let llm_compact_success = match self.context.compact_with_llm(self.provider.as_ref()).await {
+        let llm_compact_success = match self
+            .context
+            .compact_with_llm(self.provider.as_ref(), directives)
+            .await
+        {
             Ok(true) => {
                 info!("LLM 摘要压缩成功，已用 LLM 语义摘要替换历史");
                 // LLM 压缩成功，从 builder 中同步压缩后的消息
@@ -13640,6 +13804,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .send(AgentStreamEvent::CompactionPerformed {
                 messages_before,
                 messages_after,
+                summary: self.context.compacted_summary.clone(),
             })
             .await;
 
@@ -13666,24 +13831,41 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             crate::event_bus::publish_context_compacted(sid, messages_removed, summary_len);
         }
 
-        // R21-FIX-002: 压缩完成后，注入一个强制继续执行的系统提醒。
-        // 这是为了防止模型在上下文被压缩后"忘记"之前的任务进度，
-        // 直接返回 FinalResponse 导致任务过早结束。
-        // 压缩会丢失大量历史细节（包括已完成的工具调用结果），
-        // 模型可能因此认为"没什么可以继续的了"而停止。
-        // 这里注入一个强提示，明确告诉模型：它之前正在执行多轮复杂任务，
-        // 压缩只是为了适应上下文限制，任务本身还没完成。
-        let forced_continue_msg = r#"<system-reminder>
-你的对话上下文刚刚被自动压缩（因为接近 Token 上限）。
-在压缩之前，你已经执行了多轮工具调用，正在完成一个复杂的编程任务。
-压缩保留了关键摘要和最近的工具结果，但丢失了部分中间历史。
+        // R21-FIX-002: 压缩完成后，注入一个包含压缩摘要的强制继续执行提醒。
+        // 之前的 forced_continue_msg 是固定文本，LLM 压缩后"失忆"忘了具体做了什么——
+        // 比如忘了"还没执行 simulation 脚本"——导致只凭最后几条消息就判定任务完成。
+        // 现在把 compacted_summary（LLM 自己写的"到目前为止的进展摘要"）直接嵌入提醒，
+        // 让模型能回忆起挂起的工作。
+        let compacted_summary_text = self
+            .context
+            .compacted_summary
+            .as_deref()
+            .unwrap_or("（压缩摘要生成失败）");
 
-请根据压缩后的摘要和最近的工具结果，继续执行任务。
+        let forced_continue_msg = format!(
+            r#"<system-reminder>
+你的对话上下文刚刚被自动压缩（因为接近 Token 上限）。
+压缩保留了以下摘要（这是你自己在上文写的，代表压缩前的完整进展）：
+
+=== 压缩前进展摘要 ===
+{}
+=== 压缩前进展摘要（结束） ===
+
+请根据以上摘要和最近的工具结果，继续执行任务。
 不要因为"看不到之前的完整对话"就认为任务已经完成。
+特别注意：如果摘要中提到了"待执行"、"计划执行"、"下一步"或任何挂起的工作项，
+你必须先执行它们，不能跳过。
 只有当你确认所有用户需求都已满足、所有代码修改都已验证成功后，才可以停止。
-如果还有任何未完成的工作，请继续调用工具完成它。
-</system-reminder>"#;
+</system-reminder>"#,
+            compacted_summary_text
+        );
         self.messages.push(ChatMessage::user(forced_continue_msg));
+
+        // R21-FIX-003: 压缩后增加 3 次"额外容忍次数"——在此期间 should_continue 的
+        // stop_reminder 检查被豁免，给 LLM 足够机会回忆起挂起任务并继续工作。
+        // 这解决了"压缩后 LLM 返回纯文本总结 → stop_reminder 给 1 次自省机会 →
+        // 第二次还是纯文本就 break"的问题。
+        self.state.compaction_tolerance_remaining = 3;
 
         // 重置停止提醒标志，让 should_continue 逻辑可以再次生效
         self.stop_reminder_injected = false;
@@ -13885,9 +14067,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             if buffer.is_empty() {
                 return;
             }
-            if let Err(_) = thinking_tx.try_send(AgentStreamEvent::Thinking {
+            if thinking_tx.try_send(AgentStreamEvent::Thinking {
                 content: std::mem::take(buffer),
-            }) {
+            }).is_err() {
                 tracing::trace!("Thinking 事件因通道满被丢弃");
             }
             *last_flush = std::time::Instant::now();
@@ -13983,7 +14165,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         let idle_warn = format!(
                             "流式响应空闲超时（{}秒无数据），正在重试...", idle_timeout_secs
                         );
-                        if let Err(_) = self.event_tx.try_send(AgentStreamEvent::Warning(idle_warn.clone())) {
+                        if self.event_tx.try_send(AgentStreamEvent::Warning(idle_warn.clone())).is_err() {
                             warn!("流式空闲超时（事件通道满，降级为日志）: {}", idle_warn);
                         }
 
@@ -14074,9 +14256,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             // R4.3i: try_send 避免通道满时阻塞推理循环
                             // R5-BUG-004: Token 是 UI 输出的核心数据，通道满时
                             // 记录 debug 日志（不阻塞推理），便于诊断输出残缺。
-                            if let Err(_) = self
+                            if self
                                 .event_tx
-                                .try_send(AgentStreamEvent::Token(token))
+                                .try_send(AgentStreamEvent::Token(token)).is_err()
                             {
                                 tracing::trace!("Token 事件因通道满被丢弃");
                             }
@@ -14085,14 +14267,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             if let Some(trigger) = self.stream_rules.check(&content) {
                                 let trigger_count = self.stream_rules.trigger_count(&trigger.rule_name);
                                 // R4.3i: try_send 避免通道满时阻塞推理循环
-                                if let Err(_) = self
+                                if self
                                     .event_tx
                                     .try_send(AgentStreamEvent::RuleTriggered {
                                         rule_name: trigger.rule_name.clone(),
                                         matched_text: trigger.matched_text.clone(),
                                         reminder: trigger.reminder.clone(),
                                         trigger_count,
-                                    })
+                                    }).is_err()
                                 {
                                     tracing::debug!(
                                         "RuleTriggered 事件因通道满被丢弃: rule={}",
@@ -14150,10 +14332,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             thinking_only_timeout_secs,
                             thinking_buffer.len()
                         );
-                        if let Err(_) = self.event_tx.try_send(AgentStreamEvent::Warning(format!(
+                        if self.event_tx.try_send(AgentStreamEvent::Warning(format!(
                             "模型连续 {}s 未输出实际内容（仅思考/工具调用），已中断本次推理。请简化任务或更换模型后重试。",
                             thinking_only_timeout_secs
-                        ))) {
+                        ))).is_err() {
                             tracing::trace!("Warning 事件因通道满被丢弃");
                         }
                         break;
@@ -14183,7 +14365,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         finish_reason = Some("stream_interrupted".to_string());
                         let msg = format!("流式响应中断（{}），已收集内容将尝试自动续写", e);
                         warn!("{}", msg);
-                        if let Err(_) = self.event_tx.try_send(AgentStreamEvent::Warning(msg)) {
+                        if self.event_tx.try_send(AgentStreamEvent::Warning(msg)).is_err() {
                             tracing::trace!("流中断 Warning 事件因通道满被丢弃");
                         }
                     }
@@ -14320,7 +14502,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // 追加 assistant 消息（当前已截断的内容）+ user 续写请求
             // 借鉴 jcode `continuation_prompt_for_stop_reason`：明确指示不要重复已输出内容
             // 续写前清洗空链接伪语法，避免模型在续写时继续模仿复读轨迹
-            self.messages.push(ChatMessage::assistant(&Self::strip_empty_link_refs(&content)));
+            self.messages.push(ChatMessage::assistant(Self::strip_empty_link_refs(&content)));
             self.messages.push(ChatMessage::user(
                 "[系统提示：你的上一次响应在完成前被截断。请从你中断的地方继续输出，不要重复已输出的内容。]"
             ));
@@ -15775,6 +15957,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             error_message: None,
             waiting_for_user: true,
             consecutive_compactions: 0,
+                compaction_tolerance_remaining: 0,
             recent_tool_signatures: VecDeque::new(),
             loop_detection_threshold: 3,
             failed_approaches: Vec::new(),
@@ -16103,24 +16286,24 @@ mod tests {
 
         // 相同调用 → 相同签名
         assert_eq!(
-            tool_calls_signature(&[tc_a.clone()]),
-            tool_calls_signature(&[tc_a.clone()])
+            tool_calls_signature(std::slice::from_ref(&tc_a)),
+            tool_calls_signature(std::slice::from_ref(&tc_a))
         );
         // 不同参数 → 不同签名（read_file(a) vs read_file(b) 是正常探索，不应视为循环）
         assert_ne!(
-            tool_calls_signature(&[tc_a.clone()]),
-            tool_calls_signature(&[tc_b.clone()])
+            tool_calls_signature(std::slice::from_ref(&tc_a)),
+            tool_calls_signature(std::slice::from_ref(&tc_b))
         );
         // 不同工具 → 不同签名
         assert_ne!(
-            tool_calls_signature(&[tc_a.clone()]),
-            tool_calls_signature(&[tc_c.clone()])
+            tool_calls_signature(std::slice::from_ref(&tc_a)),
+            tool_calls_signature(std::slice::from_ref(&tc_c))
         );
         // 空列表（纯思考）→ 稳定签名
         assert_eq!(tool_calls_signature(&[]), tool_calls_signature(&[]));
         // 单调用 vs 多调用 → 不同签名
         assert_ne!(
-            tool_calls_signature(&[tc_a.clone()]),
+            tool_calls_signature(std::slice::from_ref(&tc_a)),
             tool_calls_signature(&[tc_a.clone(), tc_b.clone()])
         );
     }
@@ -16422,7 +16605,7 @@ mod tests {
         );
         let expected_model = agent.model_name();
         assert!(
-            sys_prompt.contains(&expected_model),
+            sys_prompt.contains(expected_model),
             "系统提示应包含实际模型名({})，实际内容:\n----\n{}\n----",
             expected_model,
             sys_prompt
@@ -16647,13 +16830,8 @@ mod tests {
         let mut done = false;
         while let Some(event) = event_rx.recv().await {
             match event {
-                AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, tool_call_count, iteration_count, .. } => {
+                AgentStreamEvent::SessionStats { .. } => {
                     saw_stats = true;
-                    // 统计字段应可读（至少不为 NaN 等异常值）
-                    assert!(total_input_tokens <= u64::MAX);
-                    assert!(total_output_tokens <= u64::MAX);
-                    assert!(tool_call_count <= u64::MAX);
-                    assert!(iteration_count <= usize::MAX);
                 }
                 AgentStreamEvent::Done { .. } => {
                     done = true;
@@ -17488,7 +17666,7 @@ mod tests {
             "mod_rewrite 模块：SSH 执行：开启重写模块。\n",
             "请检查以上配置后告诉我具体是哪个链接404（如 /register、/hero 等），我帮你排查。"
         );
-        let verdict = agent.goal_gate_check(&content).await;
+        let verdict = agent.goal_gate_check(content).await;
         assert_eq!(
             verdict,
             GoalGateVerdict::Completed,
@@ -17517,7 +17695,7 @@ mod tests {
             "排查结果：数据库配置文件中的 host 字段配置错误，导致连接失败。\n",
             "你希望用哪种方案修复？我推荐**方案一（修复数据库配置）**来彻底解决问题。"
         );
-        let verdict = agent.goal_gate_check(&content).await;
+        let verdict = agent.goal_gate_check(content).await;
         assert_eq!(
             verdict,
             GoalGateVerdict::Completed,
@@ -18658,8 +18836,7 @@ mod tests {
     /// profile="full" 等价于不限制
     #[test]
     fn test_tool_profile_full_unrestricted() {
-        let mut config = AgentLoopConfig::default();
-        config.tool_profile = "full".to_string();
+        let config = AgentLoopConfig { tool_profile: "full".to_string(), ..Default::default() };
         assert_eq!(config.resolve_allowed_tools(), None);
         assert!(config.is_tool_profile_allowed("read_file"));
         assert!(config.is_tool_profile_allowed("any_tool"));
@@ -18668,8 +18845,7 @@ mod tests {
     /// profile="minimal" 仅允许核心读写工具
     #[test]
     fn test_tool_profile_minimal() {
-        let mut config = AgentLoopConfig::default();
-        config.tool_profile = "minimal".to_string();
+        let config = AgentLoopConfig { tool_profile: "minimal".to_string(), ..Default::default() };
         let allowed = config.resolve_allowed_tools().expect("minimal 应返回 Some(set)");
         // 核心工具应被允许
         for tool in ["read_file", "write_file", "edit_file", "list_files", "grep", "glob", "search"] {
@@ -18685,8 +18861,7 @@ mod tests {
     /// profile="lite" 是 "minimal" 的别名
     #[test]
     fn test_tool_profile_lite_alias() {
-        let mut config = AgentLoopConfig::default();
-        config.tool_profile = "lite".to_string();
+        let config = AgentLoopConfig { tool_profile: "lite".to_string(), ..Default::default() };
         let allowed = config.resolve_allowed_tools().expect("lite 应返回 Some(set)");
         assert!(allowed.contains("read_file"));
         assert!(!allowed.contains("run_command"));
@@ -18695,8 +18870,7 @@ mod tests {
     /// profile="none" 不允许任何内置工具
     #[test]
     fn test_tool_profile_none_blocks_all() {
-        let mut config = AgentLoopConfig::default();
-        config.tool_profile = "none".to_string();
+        let config = AgentLoopConfig { tool_profile: "none".to_string(), ..Default::default() };
         let allowed = config.resolve_allowed_tools().expect("none 应返回 Some(空集)");
         assert!(allowed.is_empty());
         assert!(!config.is_tool_profile_allowed("read_file"));
@@ -18707,8 +18881,7 @@ mod tests {
     #[test]
     fn test_tool_profile_off_alias() {
         for alias in ["off", "disabled"] {
-            let mut config = AgentLoopConfig::default();
-            config.tool_profile = alias.to_string();
+            let config = AgentLoopConfig { tool_profile: alias.to_string(), ..Default::default() };
             let allowed = config.resolve_allowed_tools().expect("应返回 Some");
             assert!(allowed.is_empty(), "{} 应阻止所有工具", alias);
         }
@@ -18717,8 +18890,7 @@ mod tests {
     /// profile 大小写不敏感
     #[test]
     fn test_tool_profile_case_insensitive() {
-        let mut config = AgentLoopConfig::default();
-        config.tool_profile = "MINIMAL".to_string();
+        let config = AgentLoopConfig { tool_profile: "MINIMAL".to_string(), ..Default::default() };
         let allowed = config.resolve_allowed_tools().expect("MINIMAL 应返回 Some(set)");
         assert!(allowed.contains("read_file"));
         assert!(!allowed.contains("run_command"));
@@ -18727,8 +18899,7 @@ mod tests {
     /// 未知 profile 值保守起见不限制
     #[test]
     fn test_tool_profile_unknown_unrestricted() {
-        let mut config = AgentLoopConfig::default();
-        config.tool_profile = "unknown_profile".to_string();
+        let config = AgentLoopConfig { tool_profile: "unknown_profile".to_string(), ..Default::default() };
         assert_eq!(config.resolve_allowed_tools(), None);
         assert!(config.is_tool_profile_allowed("any_tool"));
     }
@@ -18736,9 +18907,11 @@ mod tests {
     /// enabled_tools=["*"] 或 ["all"] 启用全部
     #[test]
     fn test_enabled_tools_wildcard() {
-        let mut config = AgentLoopConfig::default();
-        config.tool_profile = "minimal".to_string(); // 即使 profile 限制，enabled="*" 应覆盖
-        config.enabled_tools = vec!["*".to_string()];
+        let mut config = AgentLoopConfig {
+            tool_profile: "minimal".to_string(), // 即使 profile 限制，enabled="*" 应覆盖
+            enabled_tools: vec!["*".to_string()],
+            ..Default::default()
+        };
         assert_eq!(config.resolve_allowed_tools(), None);
         assert!(config.is_tool_profile_allowed("any_tool"));
 
@@ -18749,9 +18922,7 @@ mod tests {
     /// enabled_tools 显式列表优先于 profile
     #[test]
     fn test_enabled_tools_explicit_list() {
-        let mut config = AgentLoopConfig::default();
-        config.tool_profile = "none".to_string(); // profile 阻止全部
-        config.enabled_tools = vec!["read_file".to_string(), "grep".to_string()];
+        let config = AgentLoopConfig { tool_profile: "none".to_string(), enabled_tools: vec!["read_file".to_string(), "grep".to_string()], ..Default::default() };
         let allowed = config
             .resolve_allowed_tools()
             .expect("enabled_tools 显式列表应返回 Some(set)");
@@ -18764,9 +18935,7 @@ mod tests {
     /// disabled_tools 从 allowed 集合中移除
     #[test]
     fn test_disabled_tools_override() {
-        let mut config = AgentLoopConfig::default();
-        config.tool_profile = "minimal".to_string();
-        config.disabled_tools = vec!["write_file".to_string()];
+        let config = AgentLoopConfig { tool_profile: "minimal".to_string(), disabled_tools: vec!["write_file".to_string()], ..Default::default() };
         let allowed = config
             .resolve_allowed_tools()
             .expect("minimal + disabled 应返回 Some(set)");
@@ -18781,9 +18950,7 @@ mod tests {
     /// disabled_tools 在 profile=full（不限制）时仍应生效
     #[test]
     fn test_disabled_tools_with_full_profile() {
-        let mut config = AgentLoopConfig::default();
-        config.tool_profile = "full".to_string();
-        config.disabled_tools = vec!["run_command".to_string()];
+        let config = AgentLoopConfig { tool_profile: "full".to_string(), disabled_tools: vec!["run_command".to_string()], ..Default::default() };
         // resolve 返回 None（不限制），但 is_tool_profile_allowed 应阻止 disabled 工具
         assert_eq!(config.resolve_allowed_tools(), None);
         assert!(!config.is_tool_profile_allowed("run_command"));
@@ -18793,13 +18960,15 @@ mod tests {
     /// enabled_tools + disabled_tools 组合
     #[test]
     fn test_enabled_plus_disabled_combination() {
-        let mut config = AgentLoopConfig::default();
-        config.enabled_tools = vec![
-            "read_file".to_string(),
-            "write_file".to_string(),
-            "grep".to_string(),
-        ];
-        config.disabled_tools = vec!["write_file".to_string()];
+        let config = AgentLoopConfig {
+            enabled_tools: vec![
+                "read_file".to_string(),
+                "write_file".to_string(),
+                "grep".to_string(),
+            ],
+            disabled_tools: vec!["write_file".to_string()],
+            ..Default::default()
+        };
         let allowed = config
             .resolve_allowed_tools()
             .expect("enabled + disabled 组合应返回 Some(set)");
@@ -18813,9 +18982,7 @@ mod tests {
     /// 带引号和空格的工具名应被正确规范化
     #[test]
     fn test_tool_name_normalization() {
-        let mut config = AgentLoopConfig::default();
-        config.enabled_tools = vec!["\"read_file\"".to_string(), " write_file ".to_string()];
-        config.disabled_tools = vec!["\"write_file\"".to_string()];
+        let config = AgentLoopConfig { enabled_tools: vec!["\"read_file\"".to_string(), " write_file ".to_string()], disabled_tools: vec!["\"write_file\"".to_string()], ..Default::default() };
         let allowed = config
             .resolve_allowed_tools()
             .expect("规范化后应返回 Some(set)");
@@ -18827,8 +18994,7 @@ mod tests {
     /// 空字符串工具名应被忽略
     #[test]
     fn test_empty_tool_names_ignored() {
-        let mut config = AgentLoopConfig::default();
-        config.enabled_tools = vec!["".to_string(), "   ".to_string(), "read_file".to_string()];
+        let config = AgentLoopConfig { enabled_tools: vec!["".to_string(), "   ".to_string(), "read_file".to_string()], ..Default::default() };
         let allowed = config
             .resolve_allowed_tools()
             .expect("应返回 Some(set)");
@@ -18839,9 +19005,7 @@ mod tests {
     /// disabled_tools 大小写不敏感
     #[test]
     fn test_disabled_tools_case_insensitive() {
-        let mut config = AgentLoopConfig::default();
-        config.tool_profile = "full".to_string();
-        config.disabled_tools = vec!["RUN_COMMAND".to_string()];
+        let config = AgentLoopConfig { tool_profile: "full".to_string(), disabled_tools: vec!["RUN_COMMAND".to_string()], ..Default::default() };
         assert!(!config.is_tool_profile_allowed("run_command"));
         assert!(!config.is_tool_profile_allowed("Run_Command"));
     }

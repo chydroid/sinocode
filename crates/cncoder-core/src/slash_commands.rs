@@ -975,14 +975,21 @@ fn build_diagnostics_prompt(args: &str) -> (String, Vec<String>) {
     (prompt, vec![])
 }
 
-fn build_compact_prompt(_args: &str) -> (String, Vec<String>) {
-    let prompt = "请立即压缩当前会话上下文：\n\n\
-        1. 保留最近的用户请求和关键决策\n\
-        2. 概括已完成的工作和工具调用结果\n\
-        3. 丢弃冗余的中间输出和大段代码内容\n\
-        4. 保持压缩后的上下文仍可继续当前任务\n\n\
-        压缩后请简要说明保留的关键信息。"
-        .to_string();
+fn build_compact_prompt(args: &str) -> (String, Vec<String>) {
+    let additional = if args.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\n用户附加压缩指令（必须遵从）：{}", args.trim())
+    };
+    let prompt = format!(
+        "请立即压缩当前会话上下文：\n\n\
+         1. 保留最近的用户请求和关键决策\n\
+         2. 概括已完成的工作和工具调用结果\n\
+         3. 丢弃冗余的中间输出和大段代码内容\n\
+         4. 保持压缩后的上下文仍可继续当前任务{}\n\n\
+         压缩后请简要说明保留的关键信息。",
+        additional
+    );
     (prompt, vec![])
 }
 
@@ -1726,7 +1733,7 @@ mod tests {
     fn test_cost_command_in_builtin_list() {
         let builtins = SlashCommand::builtin_commands();
         assert!(
-            builtins.iter().any(|c| *c == SlashCommand::Cost),
+            builtins.contains(&SlashCommand::Cost),
             "Cost 命令应出现在 builtin_commands 列表中"
         );
     }

@@ -157,7 +157,7 @@ impl SessionFileActivity {
         let stats = self
             .file_stats
             .entry(path.clone())
-            .or_insert_with(FileStats::default);
+            .or_default();
         stats.total_accesses += 1;
         match kind {
             FileActivityKind::Read => stats.read_count += 1,
@@ -195,7 +195,7 @@ impl SessionFileActivity {
             .iter()
             .map(|(p, s)| (p.clone(), s.clone()))
             .collect();
-        files.sort_by(|a, b| b.1.heat_score().cmp(&a.1.heat_score()));
+        files.sort_by_key(|b| std::cmp::Reverse(b.1.heat_score()));
         files.truncate(n);
         files
     }
@@ -208,7 +208,7 @@ impl SessionFileActivity {
             .filter(|(_, s)| s.modify_count > 0)
             .filter_map(|(p, s)| s.last_access.map(|t| (p.clone(), t)))
             .collect();
-        files.sort_by(|a, b| b.1.cmp(&a.1));
+        files.sort_by_key(|b| std::cmp::Reverse(b.1));
         files.truncate(n);
         files.into_iter().map(|(p, _)| p).collect()
     }
@@ -246,7 +246,7 @@ pub fn record(rec: FileActivityRecord) {
     let mut reg = lock_registry();
     let activity = reg
         .entry(rec.session_id.clone())
-        .or_insert_with(SessionFileActivity::default);
+        .or_default();
     activity.record(rec);
 }
 
@@ -326,7 +326,7 @@ pub fn touch_failed(
 pub fn get_activity(session_id: &str) -> Option<SessionFileActivity> {
     let reg = lock_registry();
     reg.get(session_id).map(|a| SessionFileActivity {
-        records: a.records.iter().cloned().collect(),
+        records: a.records.to_vec(),
         file_stats: a.file_stats.clone(),
         modifying_ops: a.modifying_ops,
     })
@@ -612,9 +612,11 @@ mod tests {
 
     #[test]
     fn test_file_stats_heat_score_recency() {
-        let mut stats = FileStats::default();
-        stats.total_accesses = 5;
-        stats.last_access = Some(Utc::now()); // 刚访问
+        let mut stats = FileStats {
+            total_accesses: 5,
+            last_access: Some(Utc::now()), // 刚访问
+            ..Default::default()
+        };
         let score_recent = stats.heat_score();
 
         stats.last_access = Some(Utc::now() - chrono::Duration::days(2));

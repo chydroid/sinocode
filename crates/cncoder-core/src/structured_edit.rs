@@ -869,7 +869,7 @@ pub fn parse_search_replace_blocks(text: &str) -> Vec<SearchReplaceBlock> {
 ///
 /// 支持多种格式：
 /// 1. SEARCH/REPLACE 块
-/// 2. ```diff 代码块
+/// 2. diff 语言围栏代码块
 /// 3. 文件路径标记 + 代码块
 pub fn parse_edit_instructions(text: &str) -> Vec<EditOperation> {
     let mut operations = Vec::new();
@@ -910,7 +910,7 @@ static GLOBAL_EDITOR: std::sync::OnceLock<StructuredEditor> = std::sync::OnceLoc
 
 /// 获取全局编辑器
 pub fn global_editor() -> &'static StructuredEditor {
-    GLOBAL_EDITOR.get_or_init(|| StructuredEditor::new())
+    GLOBAL_EDITOR.get_or_init(StructuredEditor::new)
 }
 
 // =============================================================================
@@ -936,7 +936,7 @@ mod tests {
         let content = "hello   world\nhello\t\tworld\n";
         let matches = editor.find_matches_fuzzy(content, "hello world");
         // 模糊匹配将空白规范化后匹配
-        assert!(matches.len() >= 1);
+        assert!(!matches.is_empty());
     }
 
     #[test]

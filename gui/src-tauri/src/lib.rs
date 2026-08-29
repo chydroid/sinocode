@@ -18,6 +18,10 @@ use futures::FutureExt;
 use tracing_subscriber::prelude::*;
 use chrono::Datelike;
 
+// 自动更新模块（单一状态源 + 原子 rename 下载落盘 + PowerShell 外部安装脚本）
+mod update;
+pub use update::*;
+
 // 核心引擎导入
 use cncoder_core::agent::{AgentLoop, AgentStreamEvent, ApprovalDecision, AgentOutput};
 use cncoder_core::agent_mode::{AgentMode, ModeStateMachine, ModeTransition};
@@ -152,6 +156,8 @@ struct AppConfig {
     show_international_models: bool,
     #[serde(default)]
     max_iterations: usize,
+    #[serde(default)]
+    auto_review: bool,
     #[serde(default)]
     output_style: String,
     #[serde(default)]
@@ -592,7 +598,7 @@ fn fmt_num(n: &u64) -> String {
     let len = bytes.len();
     let mut result = String::with_capacity(len + len / 3);
     for (i, b) in bytes.iter().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             result.push(',');
         }
         result.push(*b as char);
@@ -806,8 +812,8 @@ impl AppState {
             memory_store: Arc::new(RwLock::new(memory_store)),
             task_tree: Arc::new(RwLock::new(task_tree)),
             mode_state: Arc::new(RwLock::new(mode_state)),
-            current_iteration_count: current_iteration_count,
-            current_tool_call_decisions: current_tool_call_decisions,
+            current_iteration_count,
+            current_tool_call_decisions,
             config_watcher: Arc::new(std::sync::Mutex::new(None)),
             config_save_mutex: Arc::new(tokio::sync::Mutex::new(())),
             app_handle: Arc::new(std::sync::RwLock::new(None)),
@@ -1304,6 +1310,7 @@ async fn compact_large_session_files(store: Arc<SessionStore>, _sessions_dir: &s
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn persist_session_snapshot(
     session_store: Arc<SessionStore>,
     session_id: &str,
@@ -2169,16 +2176,20 @@ async fn send_message(
                                                 })).collect::<Vec<_>>(),
                                             }),
                                         },
-                                        AgentStreamEvent::CompactionPerformed { messages_before, messages_after } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "compaction".to_string(),
-                                            data: serde_json::json!({
-                                                "messages_before": messages_before,
-                                                "messages_after": messages_after,
-                                                // R-COMPACT-VISIBLE: 提供 content 供前端展示，
-                                                // 否则前端会把空内容的 compaction 事件过滤掉，用户看不到任何提示
-                                                "content": format!("上下文已自动压缩（{} 条消息 → {} 条消息），继续执行中...", messages_before, messages_after),
-                                            }),
+                                        AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary } => {
+                                            let body = summary.clone().unwrap_or_default();
+                                            AgentEventData {
+                                                session_id: session_id.clone(),
+                                                event_type: "compaction".to_string(),
+                                                data: serde_json::json!({
+                                                    "messages_before": messages_before,
+                                                    "messages_after": messages_after,
+                                                    "summary": body,
+                                                    // R-COMPACT-VISIBLE: 提供 content 供前端展示，
+                                                    // 否则前端会把空内容的 compaction 事件过滤掉，用户看不到任何提示
+                                                    "content": format!("上下文已自动压缩（{} 条消息 → {} 条消息），继续执行中...", messages_before, messages_after),
+                                                }),
+                                            }
                                         },
                                         AgentStreamEvent::IterationProgress { current, max } => AgentEventData {
                                             session_id: session_id.clone(),
@@ -2999,7 +3010,7 @@ async fn health_check(
                     // R21-FIX-003: 即使请求成功，也检查返回内容是否合理，
                     // 排除空响应或仅错误信息的情况
                     let has_valid_content = resp.choices.iter().any(|c| {
-                        c.message.content.as_text().trim().is_empty() == false
+                        !c.message.content.as_text().trim().is_empty()
                     });
                     if has_valid_content {
                         Ok(HealthCheckResult {
@@ -4507,11 +4518,6 @@ async fn grep_content(
 // Tauri Commands - 配置
 // =============================================================================
 
-/// 掩码敏感字符串，统一返回固定掩码，避免泄露长度、前缀或后缀。
-fn mask_secret(_s: &str) -> String {
-    "***".to_string()
-}
-
 /// 获取应用版本号
 ///
 /// 返回 Cargo.toml 中定义的版本号（与 tauri.conf.json 保持一致）。
@@ -4533,11 +4539,14 @@ async fn get_config(
         .iter()
         .map(|(k, v)| (k.clone(), format!("{:?}", v).to_lowercase()))
         .collect();
-    // 向前端返回掩码后的 API Key，避免敏感信息泄露
+    // 直接返回原始密钥值（前端用 type="password" 默认隐藏，点击"显示"后可见）。
+    // 之前用 mask_secret(v) 全 mask 成 "***" 导致密钥管理无法工作——
+    // 用户看不到自己配过什么密钥、也无法编辑已有密钥。
+    // 前端本身就能通过 save_config 提交明文密钥，read 回明文不是新安全漏洞。
     let api_keys: HashMap<String, String> = config
         .api_keys
         .iter()
-        .map(|(k, v)| (k.clone(), mask_secret(v)))
+        .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     Ok(AppConfig {
         model: config.general.default_model.clone(),
@@ -4556,6 +4565,7 @@ async fn get_config(
         permission_mode: config.agent.permission_mode.clone(),
         show_international_models: config.agent.show_international_models,
         max_iterations: config.agent.max_iterations,
+        auto_review: config.agent.auto_review,
         output_style: format!("{:?}", config.agent.output_style),
         agent_effort_level: format!("{:?}", config.agent.agent_effort_level).to_lowercase(),
         custom_instructions: String::new(),
@@ -4667,7 +4677,7 @@ async fn list_configured_providers(
         let is_active = active_providers.iter().any(|p| *p == entry.name);
         let available_models = router
             .list_models(&entry.name)
-            .map(|m| filter_auto_model(m))
+            .map(&filter_auto_model)
             .unwrap_or_default();
         result.push(ConfiguredProviderInfo {
             name: entry.name.clone(),
@@ -4687,7 +4697,7 @@ async fn list_configured_providers(
         let is_active = active_providers.iter().any(|p| *p == default_provider);
         let available_models = router
             .list_models(&default_provider)
-            .map(|m| filter_auto_model(m))
+            .map(filter_auto_model)
             .unwrap_or_default();
         result.push(ConfiguredProviderInfo {
             name: default_provider.clone(),
@@ -5874,6 +5884,11 @@ async fn set_config(
                 .parse()
                 .map_err(|e| format!("无效的布尔值: {}", e))?;
         }
+        "auto_review" => {
+            config.agent.auto_review = value
+                .parse()
+                .map_err(|e| format!("无效的布尔值: {}", e))?;
+        }
         "permission_mode" => {
             config.agent.permission_mode = value.clone();
             // 同步更新执行器上下文中的权限模式，使正在运行/后续的工具调用立即感知
@@ -6238,8 +6253,12 @@ async fn get_session(
                     AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
                         serde_json::json!({ "type": "tool_executed", "tool_name": tool_name, "result": result, "is_error": is_error })
                     }
-                    AgentStreamEvent::CompactionPerformed { messages_before, messages_after } => {
-                        serde_json::json!({ "type": "compaction", "content": format!("上下文压缩: {} -> {} 条消息", messages_before, messages_after) })
+                    AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary } => {
+                        serde_json::json!({
+                            "type": "compaction",
+                            "content": format!("上下文压缩: {} -> {} 条消息", messages_before, messages_after),
+                            "summary": summary.clone().unwrap_or_default()
+                        })
                     }
                     AgentStreamEvent::IterationProgress { current, max } => {
                         serde_json::json!({ "type": "iteration_progress", "content": format!("迭代 {}/{}", current, max) })
@@ -6672,8 +6691,12 @@ async fn resume_session(
                         };
                         serde_json::json!({ "type": "session_stats", "content": format!("📊 本轮对话：输入{} / 输出{} tokens，估费¥{:.4}，{} 次工具调用、{} 轮迭代{}", fmt_num(total_input_tokens), fmt_num(total_output_tokens), total_cost_usd, tool_call_count, iteration_count, elapsed_str) })
                     }
-                    AgentStreamEvent::CompactionPerformed { messages_before, messages_after } => {
-                        serde_json::json!({ "type": "compaction", "content": format!("上下文压缩: {} -> {} 条消息", messages_before, messages_after) })
+                    AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary } => {
+                        serde_json::json!({
+                            "type": "compaction",
+                            "content": format!("上下文压缩: {} -> {} 条消息", messages_before, messages_after),
+                            "summary": summary.clone().unwrap_or_default()
+                        })
                     }
                     AgentStreamEvent::IterationProgress { current, max } => {
                         serde_json::json!({ "type": "iteration_progress", "content": format!("迭代 {}/{}", current, max), "current": current, "max": max })
@@ -7110,13 +7133,21 @@ async fn submit_approval(
 ///
 /// 当 Agent 调用 ask_user 工具暂停等待输入时，前端通过此命令提交用户回答，
 /// Agent 收到后注入 user 消息并继续执行。
+///
+/// `answer` 支持标量字符串或结构化对象（携带 `submission_schema` 的提问，
+/// 前端回填字段化对象，Agent 拿到结构化答案）。底层用户输入通道保持 `String`，
+/// 对象以紧凑 JSON 序列化后注入，供模型解析。
 #[tauri::command]
 async fn submit_user_input(
     state: tauri::State<'_, Arc<AppState>>,
-    answer: String,
+    answer: serde_json::Value,
 ) -> Result<(), String> {
-    let answer = answer.trim().to_string();
-    if answer.is_empty() {
+    // 标量字符串直接用；对象/数组序列化为紧凑 JSON，实现结构化回填
+    let answer_text = match &answer {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+    };
+    if answer_text.is_empty() {
         return Err("回答内容为空".to_string());
     }
     // 用读锁 clone Sender，立即释放锁，避免持锁跨 await 阻塞 stop_inference/send_message
@@ -7126,13 +7157,199 @@ async fn submit_user_input(
         tx_guard.as_ref().cloned()
     };
     if let Some(tx) = tx {
-        tx.send(answer)
+        tx.send(answer_text)
             .await
             .map_err(|e| format!("发送用户回答失败: {}", e))?;
         Ok(())
     } else {
         Err("当前没有等待用户输入的操作".to_string())
     }
+}
+
+// =============================================================================
+// QueuedMessages: Agent 运行中发送补充消息（steering）
+// =============================================================================
+
+/// 将用户补充消息排入 Agent 运行时消息队列（QueuedMessages steering）。
+///
+/// 与 `send_message`（立即打断并新起一轮）不同，本命令把消息写入
+/// `soft_interrupt` 队列，Agent 会在迭代边界 / 工具后安全点消费并注入，
+/// 使模型在下一轮推理中看到并回应——支持 Agent 运行中连续发送多条消息。
+///
+/// # 参数
+/// - `session_id`: 目标会话 ID；为空时回退到当前全局会话。
+/// - `content`: 补充消息文本。
+/// - `urgent`: 是否紧急（紧急会跳过剩余待执行工具并提前注入），默认 false。
+///
+/// # 返回
+/// 入队后该会话当前待处理的补充消息条数。
+#[tauri::command]
+async fn queue_user_steer(
+    state: tauri::State<'_, Arc<AppState>>,
+    app_handle: tauri::AppHandle,
+    session_id: String,
+    content: String,
+    urgent: Option<bool>,
+) -> Result<usize, String> {
+    let content = content.trim().to_string();
+    if content.is_empty() {
+        return Err("补充消息内容为空".to_string());
+    }
+    let sid = if session_id.is_empty() {
+        state
+            .current_session_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default()
+    } else {
+        session_id
+    };
+    if sid.is_empty() {
+        return Err("当前没有运行中的会话".to_string());
+    }
+
+    cncoder_core::soft_interrupt::queue_soft_interrupt(
+        &sid,
+        content,
+        urgent.unwrap_or(false),
+        cncoder_core::soft_interrupt::SoftInterruptSource::UserMessage,
+    );
+    let count = cncoder_core::soft_interrupt::pending_count(&sid);
+
+    let _ = app_handle.emit(
+        "steer-queued",
+        serde_json::json!({ "session_id": sid, "count": count }),
+    );
+    tracing::info!(
+        "QueuedMessages: 补充消息已入队 queue_user_steer session={} count={}",
+        sid,
+        count
+    );
+    Ok(count)
+}
+
+// =============================================================================
+// Tauri Commands - 手动上下文压缩
+// =============================================================================
+
+/// 手动上下文压缩（/compact 命令 + 前端压缩按钮）
+///
+/// 统一走 `step_compact` 同一压缩路径：
+/// - 若 Agent 正在运行：入队一个 `ManualCompact` 软中断（urgent），由运行中的 Agent
+///   在下一个安全点（工具执行后/迭代边界）取出并调用 `step_compact_with`；
+/// - 若 Agent 空闲：直接调用 `ContextManager::compact_conversation_direct`
+///   （复用 `compact_with_llm` 压缩引擎）压缩当前会话消息。
+///
+/// `directives` 为可选的用户自定义压缩指令（如 `/compact 专注于保留 todo 列表`）。
+#[tauri::command]
+async fn compress_context(
+    state: tauri::State<'_, Arc<AppState>>,
+    app_handle: tauri::AppHandle,
+    directives: Option<String>,
+    session_id: Option<String>,
+) -> Result<String, String> {
+    let directives = directives.unwrap_or_default().trim().to_string();
+    let sid = match session_id {
+        Some(s) if !s.is_empty() => s,
+        _ => state
+            .current_session_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default(),
+    };
+    if sid.is_empty() {
+        return Err("当前没有活跃会话，无法执行压缩".to_string());
+    }
+
+    // 运行中的 Agent：入队 ManualCompact 软中断，交由 step_compact 处理
+    let running = {
+        let h = state.agent_handle.read().await;
+        h.as_ref().map(|h| !h.is_finished()).unwrap_or(false)
+    };
+    if running {
+        cncoder_core::soft_interrupt::queue_manual_compact(&sid, &directives);
+        let _ = app_handle.emit(
+            "compact-requested",
+            serde_json::json!({ "session_id": sid, "mode": "queued" }),
+        );
+        tracing::info!(
+            "compress_context: 已入队手动压缩 (session={}, directives={}字)",
+            sid,
+            directives.chars().count()
+        );
+        return Ok("queued".to_string());
+    }
+
+    // 空闲态：直接压缩当前会话消息
+    let provider = state
+        .get_default_provider()
+        .await
+        .ok_or_else(|| "未配置任何模型提供商，请在设置中配置并测试通过一个提供商".to_string())?;
+    let before;
+    let after;
+    let summary = {
+        let mut msgs = state.current_messages.write().await;
+        before = msgs.len();
+        let result = cncoder_core::context::ContextManager::compact_conversation_direct(
+            &mut msgs,
+            provider.as_ref(),
+            &directives,
+        )
+        .await
+        .map_err(|e| format!("手动压缩失败: {}", e))?;
+        after = msgs.len();
+        result
+    };
+
+    // 更新合并后快照并持久化会话
+    {
+        let mut ctx_guard = state.context_snapshot.write().await;
+        if let Some(ref mut cs) = *ctx_guard {
+            cs.compacted_summary = summary.clone();
+            cs.compaction_count = cs.compaction_count.saturating_add(1);
+        } else {
+            *ctx_guard = Some(cncoder_core::context::ContextSnapshot {
+                compacted_summary: summary.clone(),
+                compaction_count: 1,
+                ..Default::default()
+            });
+        }
+    }
+    persist_session_snapshot(
+        state.session_store.clone(),
+        &sid,
+        state.current_messages.clone(),
+        state.current_events.clone(),
+        cncoder_core::session::SessionStatus::Completed,
+        None,
+        Some(state.context_snapshot.clone()),
+        *state.current_iteration_count.read().await,
+        state.current_tool_call_decisions.read().await.clone(),
+    )
+    .await;
+
+    let _ = app_handle.emit(
+        "agent-event",
+        serde_json::json!({
+            "session_id": sid,
+            "event_type": "compaction",
+            "data": {
+                "messages_before": before,
+                "messages_after": after,
+                "summary": summary,
+                "content": summary,
+            }
+        }),
+    );
+    tracing::info!(
+        "compress_context: 空闲态直接压缩完成 {} -> {} (session={})",
+        before,
+        after,
+        sid
+    );
+    Ok("compacted".to_string())
 }
 
 // =============================================================================
@@ -8268,8 +8485,8 @@ fn decode_terminal_output(bytes: &[u8]) -> String {
 /// - UTF-8 BOM (`EF BB BF`)：剥离后再解码
 /// - UTF-16 LE (`FF FE`) / UTF-16 BE (`FE FF`)：按字节序解码（用户文件可能由
 ///   Windows 记事本以"Unicode"另存，实为 UTF-16 LE）
-/// 无 BOM 时按“UTF-8 → GBK → Shift_JIS → Big5 → lossy”顺序兜底，避免中文
-/// 代码文件以 GBK 编码保存时在编辑器中显示乱码。
+///   无 BOM 时按“UTF-8 → GBK → Shift_JIS → Big5 → lossy”顺序兜底，避免中文
+///   代码文件以 GBK 编码保存时在编辑器中显示乱码。
 fn decode_file_content(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         // UTF-8 BOM：剥离 BOM，再走多编码兜底
@@ -8507,7 +8724,7 @@ async fn get_dashboard_stats(
         .into_iter()
         .map(|(name, count)| ToolUsageEntry { name, count })
         .collect();
-    tool_usage.sort_by(|a, b| b.count.cmp(&a.count));
+    tool_usage.sort_by_key(|b| std::cmp::Reverse(b.count));
 
     Ok(DashboardStats {
         token_usage: TokenUsageStats {
@@ -10101,7 +10318,7 @@ pub fn run() {
                         .payload()
                         .downcast_ref::<&str>()
                         .map(|s| s.to_string())
-                        .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.clone()))
+                        .or_else(|| info.payload().downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "(non-string panic payload)".to_string());
 
                     if let Some(loc) = loc {
@@ -10540,6 +10757,10 @@ pub fn run() {
             submit_approval,
             // ask_user 用户输入
             submit_user_input,
+            // QueuedMessages: Agent 运行中发送补充消息（steering）
+            queue_user_steer,
+            // 手动上下文压缩（/compact 命令 + 前端压缩按钮）
+            compress_context,
             // 扩展思考
             set_effort_level,
             get_effort_level,
@@ -10605,6 +10826,12 @@ pub fn run() {
             // 子代理管理（对标 Claude Code Agent View）
             list_subagents,
             cancel_subagent,
+            // 自动更新
+            update_check,
+            update_download,
+            update_install,
+            update_pending_status,
+            update_clear_pending,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|e| {
@@ -10713,6 +10940,9 @@ mod session_field_tests {
             agent_loop_state: None,
             model,
             interrupt_reason: None,
+            context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: std::collections::HashMap::new(),
         }
     }
 

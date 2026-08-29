@@ -36,8 +36,10 @@ use tracing::{debug, info, warn};
 /// Ambient 循环状态
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum AmbientStatus {
     /// 已启动，等待首次循环
+    #[default]
     Pending,
     /// 循环进行中
     Running,
@@ -53,11 +55,6 @@ pub enum AmbientStatus {
     Failed,
 }
 
-impl Default for AmbientStatus {
-    fn default() -> Self {
-        Self::Pending
-    }
-}
 
 /// 调度策略
 #[derive(Debug, Clone, Serialize, Deserialize)]

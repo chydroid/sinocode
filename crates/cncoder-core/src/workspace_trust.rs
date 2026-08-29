@@ -614,8 +614,10 @@ mod tests {
     #[test]
     fn test_cleanup_expired() {
         let (_dir, manager) = create_manager();
-        let mut policy = TrustPolicy::default();
-        policy.trust_expiry_days = 365; // 1 年
+        let policy = TrustPolicy {
+            trust_expiry_days: 365, // 1 年
+            ..Default::default()
+        };
         manager.update_policy(policy);
 
         manager.trust_workspace(Path::new("/tmp/fresh"), None);

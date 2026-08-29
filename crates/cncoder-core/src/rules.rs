@@ -354,7 +354,7 @@ impl RuleSet {
             .filter(|r| r.is_active_for(user_message, agent_mode, project_root))
             .collect();
         // 按优先级排序（高优先级在前）
-        rules.sort_by(|a, b| b.priority.cmp(&a.priority));
+        rules.sort_by_key(|b| std::cmp::Reverse(b.priority));
         rules
     }
 

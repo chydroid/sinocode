@@ -127,17 +127,16 @@ mod tests {
     }
 
     #[test]
-    fn estimate_tokens_delegates_to_token_counter() {
-        // R10-DEEP-021: estimate_tokens 现委托给 TokenCounter::count_tokens
-        // 不再使用 chars / 4 简陋算法。验证委托正确性。
+    fn token_counter_counts_reasonably() {
+        // token 计数统一走 TokenCounter::count_tokens（历史 estimate_tokens 已废弃）
         let s = "hello world";
-        assert_eq!(
-            estimate_tokens(s),
-            crate::token_counter::TokenCounter::count_tokens(s)
+        assert!(
+            crate::token_counter::TokenCounter::count_tokens(s) > 0,
+            "英文 token 计数应 > 0"
         );
         // 中文应给出更准确的计数（每字符约 1.5 token，4 字符约 6-8 token）
         let cn = "你好世界";
-        let cn_tokens = estimate_tokens(cn);
+        let cn_tokens = crate::token_counter::TokenCounter::count_tokens(cn);
         assert!(
             cn_tokens >= 5,
             "中文 token 计数应 >= 5（每字符约 1.5 token），实际: {}",

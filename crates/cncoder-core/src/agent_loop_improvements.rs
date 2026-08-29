@@ -295,8 +295,10 @@ pub struct PlanStep {
 /// 步骤状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum PlanStepStatus {
     /// 待执行
+    #[default]
     Pending,
     /// 执行中
     InProgress,
@@ -308,11 +310,6 @@ pub enum PlanStepStatus {
     Skipped,
 }
 
-impl Default for PlanStepStatus {
-    fn default() -> Self {
-        Self::Pending
-    }
-}
 
 /// 执行计划
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -840,17 +837,13 @@ impl ProgressTracker {
         let avg_duration = self.step_durations.iter().sum::<u64>() / self.step_durations.len() as u64;
         let remaining = self.total_steps.saturating_sub(self.completed_steps);
         Some(std::time::Duration::from_millis(
-            (avg_duration as u64).saturating_mul(remaining as u64),
+            avg_duration.saturating_mul(remaining as u64),
         ))
     }
 
     /// 格式化进度条
     pub fn progress_bar(&self, width: usize) -> String {
-        let filled = if self.total_steps == 0 {
-            0
-        } else {
-            (self.completed_steps * width) / self.total_steps
-        };
+        let filled = (self.completed_steps * width).checked_div(self.total_steps).unwrap_or(0);
         let empty = width.saturating_sub(filled);
         format!(
             "[{}{}] {}/{}",
@@ -1030,6 +1023,7 @@ impl NestedAgentScheduler {
     }
 
     /// 创建并提交子代理任务
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_agent(
         &mut self,
         parent_id: impl Into<String>,
@@ -1160,8 +1154,7 @@ impl NestedAgentScheduler {
     pub fn aggregate_results(&self) -> Vec<&NestedAgentResult> {
         self.completed_tasks
             .values()
-            .filter(|t| t.result.is_some())
-            .map(|t| t.result.as_ref().unwrap())
+            .filter_map(|t| t.result.as_ref())
             .collect()
     }
 
@@ -1233,7 +1226,7 @@ impl NestedAgentScheduler {
     /// 按优先级排序队列
     fn sort_queue_by_priority(&mut self) {
         let mut tasks: Vec<_> = self.task_queue.drain(..).collect();
-        tasks.sort_by(|a, b| b.priority.cmp(&a.priority));
+        tasks.sort_by_key(|b| std::cmp::Reverse(b.priority));
         self.task_queue = tasks.into();
     }
 }
@@ -1573,6 +1566,7 @@ impl AgentLoopImprovements {
     }
 
     /// 派生子代理执行任务
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_sub_agent(
         &mut self,
         parent_id: impl Into<String>,
@@ -1587,8 +1581,7 @@ impl AgentLoopImprovements {
         if !self.enable_nested_agents {
             return None;
         }
-        if let Some(ref mut scheduler) = self.nested_agent_scheduler {
-            Some(scheduler.spawn_agent(
+        self.nested_agent_scheduler.as_mut().map(|scheduler| scheduler.spawn_agent(
                 parent_id,
                 role,
                 name,
@@ -1598,9 +1591,6 @@ impl AgentLoopImprovements {
                 max_iterations,
                 priority,
             ))
-        } else {
-            None
-        }
     }
 
     /// 创建委托任务并提交到调度器
@@ -1771,7 +1761,7 @@ mod tests {
         engine.record_error("test");
         assert_eq!(engine.error_counts.get("test"), Some(&2));
         engine.reset_error_count("test");
-        assert!(engine.error_counts.get("test").is_none());
+        assert!(!engine.error_counts.contains_key("test"));
     }
 
     #[test]
