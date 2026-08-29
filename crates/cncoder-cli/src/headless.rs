@@ -464,9 +464,9 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
     };
 
     match config.output_format {
-        OutputFormat::Text => {
-            println!("{}", final_output);
-        }
+        // Text / Quiet 不再在此打印，统一由 main.rs 在拿到 HeadlessResult 后经
+        // markdown 渲染器输出一次，避免与调用方重复打印并支持终端格式美化。
+        OutputFormat::Text => {}
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
@@ -482,9 +482,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                 &config.output_format,
             );
         }
-        OutputFormat::Quiet => {
-            println!("{}", final_output);
-        }
+        OutputFormat::Quiet => {}
     }
 
     Ok(result)
