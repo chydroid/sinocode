@@ -2,6 +2,9 @@ import { describe, it, expect } from "vitest";
 import {
   type ChatDisplayItem,
   getItemId,
+  hashString,
+  getMessageAnchorId,
+  computeFileEditWarnings,
   displayItemsFromMessages,
   rebuildDisplayItemsFromEvents,
   appendEvents,
@@ -88,9 +91,135 @@ describe("getItemId", () => {
   });
 });
 
-// ============================================================================
-// displayItemsFromMessages
-// ============================================================================
+describe("getMessageAnchorId", () => {
+  it("hashString 对相同输入返回相同值，对不同输入返回不同值", () => {
+    expect(hashString("task-a")).toBe(hashString("task-a"));
+    expect(hashString("task-a")).not.toBe(hashString("task-b"));
+    expect(hashString("")).toBe(hashString(""));
+  });
+
+  it("user 消息返回 u- 前缀锚点且稳定", () => {
+    const item: ChatDisplayItem = {
+      type: "user",
+      content: "请检查项目结构",
+      timestamp: "2026-07-02T10:00:00Z",
+    };
+    expect(getMessageAnchorId(item)).toMatch(/^u-[0-9a-z]+$/);
+    expect(getMessageAnchorId(item)).toBe(getMessageAnchorId(item));
+  });
+
+  it("assistant 消息返回 a- 前缀锚点且稳定", () => {
+    const item: ChatDisplayItem = {
+      type: "assistant",
+      content: "已检查完毕",
+      timestamp: "2026-07-02T10:00:05Z",
+    };
+    expect(getMessageAnchorId(item)).toMatch(/^a-[0-9a-z]+$/);
+  });
+
+  it("user 与 assistant 锚点前缀不同", () => {
+    const u: ChatDisplayItem = { type: "user", content: "相同内容" };
+    const a: ChatDisplayItem = { type: "assistant", content: "相同内容" };
+    expect(getMessageAnchorId(u)).not.toBe(getMessageAnchorId(a));
+  });
+
+  it("内容相同但时间戳不同 → 锚点不同（保证会话内唯一）", () => {
+    const a: ChatDisplayItem = { type: "user", content: "x", timestamp: "t1" };
+    const b: ChatDisplayItem = { type: "user", content: "x", timestamp: "t2" };
+    expect(getMessageAnchorId(a)).not.toBe(getMessageAnchorId(b));
+  });
+
+  it("非 user/assistant 类型（tool_call 等）返回 null", () => {
+    const toolItem: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "c1",
+      tool_name: "read_file",
+      status: "success",
+    };
+    expect(getMessageAnchorId(toolItem)).toBeNull();
+  });
+});
+
+describe("computeFileEditWarnings", () => {
+  const editCall = (callId: string, tool_name: string, args: unknown): ChatDisplayItem => ({
+    type: "tool_call",
+    call_id: callId,
+    tool_name,
+    tool_args: args,
+    status: "success",
+  });
+
+  it("单文件单次修改 → 无警告", () => {
+    const items = [editCall("c1", "edit_file", { file_path: "a.ts", old_str: "x", new_str: "y" })];
+    expect(computeFileEditWarnings(items).size).toBe(0);
+  });
+
+  it("同一文件被编辑两次 → 第二次产生 priorEditCount=1 警告", () => {
+    const items = [
+      editCall("c1", "edit_file", { file_path: "a.ts" }),
+      editCall("c2", "edit_file", { file_path: "a.ts" }),
+    ];
+    const map = computeFileEditWarnings(items);
+    expect(map.has("c1")).toBe(false);
+    expect(map.has("c2")).toBe(true);
+    const w = map.get("c2")!;
+    expect(w).toHaveLength(1);
+    expect(w[0]).toEqual({ callId: "c2", file: "a.ts", priorEditCount: 1 });
+  });
+
+  it("两文件分别编辑一次、某文件两次 → 只对重复文件产生警告", () => {
+    const items = [
+      editCall("c1", "edit_file", { file_path: "a.ts" }),
+      editCall("c2", "edit_file", { file_path: "b.ts" }),
+      editCall("c3", "edit_file", { file_path: "a.ts" }),
+      editCall("c4", "edit_file", { file_path: "c.ts" }),
+    ];
+    const map = computeFileEditWarnings(items);
+    expect(map.has("c1")).toBe(false);
+    expect(map.has("c2")).toBe(false);
+    expect(map.has("c3")).toBe(true);
+    expect(map.has("c4")).toBe(false);
+    expect(map.get("c3")![0].file).toBe("a.ts");
+  });
+
+  it("同一文件第三次编辑 → priorEditCount=2", () => {
+    const items = [
+      editCall("c1", "write_file", { path: "f.ts" }),
+      editCall("c2", "edit_file", { path: "f.ts" }),
+      editCall("c3", "delete_file", { file_path: "f.ts" }),
+    ];
+    const map = computeFileEditWarnings(items);
+    expect(map.get("c3")![0]).toEqual({ callId: "c3", file: "f.ts", priorEditCount: 2 });
+  });
+
+  it("multi_file_edit 一次改动多文件，各文件分别计数", () => {
+    const items = [
+      editCall("c1", "edit_file", { file_path: "a.ts" }),
+      editCall("c2", "multi_file_edit", {
+        edits: [
+          { file_path: "a.ts", old_str: "1", new_str: "2" },
+          { file_path: "b.ts", old_str: "3", new_str: "4" },
+        ],
+      }),
+    ];
+    const map = computeFileEditWarnings(items);
+    const ws = map.get("c2")!;
+    expect(ws).toHaveLength(1);
+    expect(ws[0]).toEqual({ callId: "c2", file: "a.ts", priorEditCount: 1 });
+  });
+
+  it("非编辑工具与 tool 参数为空/非法 → 不参与追踪", () => {
+    const items: ChatDisplayItem[] = [
+      editCall("c1", "read_file", { file_path: "a.ts" }), // 非编辑工具
+      editCall("c2", "edit_file", { file_path: "a.ts" }), // 合法编辑
+      editCall("c3", "edit_file", { file_path: "a.ts" }), // 重复编辑
+      editCall("c4", "edit_file", "not-json"), // 参数非法
+    ];
+    const map = computeFileEditWarnings(items);
+    expect(map.has("c3")).toBe(true);
+    expect(map.has("c4")).toBe(false);
+  });
+});
 
 describe("displayItemsFromMessages", () => {
   it("空消息列表返回空数组", () => {

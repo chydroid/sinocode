@@ -1233,7 +1233,7 @@ impl ReplSession {
                         println!("[工具结果] {} 失败 (耗时: {}ms)", tool_name, duration_ms);
                     }
                 }
-                AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary } => {
+                AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, .. } => {
                     println!("\n[AgentLoop] 上下文已压缩: {} → {} 条消息", messages_before, messages_after);
                     if let Some(s) = summary {
                         // 仅打印摘要头（首行），避免刷屏；摘要全文已持久化

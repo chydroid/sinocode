@@ -4,6 +4,28 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [GUI 1.0.172] - 2026-08-30
+
+### 严重修复：上下文压缩后任务总结与前面任务不相关 / 任务提前结束
+
+> 触发场景：长会话压缩后，Agent 输出一段与原始任务无关的通用结束语，导致"修了一半"就停。根因是压缩路径为保持"任务连续性"注入的续行消息逻辑错误——普通压缩路径没有保留「原始用户任务目标」，压缩后模型看不到最初的任务目标，依据残存的片段自行"认为任务已完成"。
+
+- **压缩前先捕获「原始任务目标」**。在 `step_compact` 前提取第一条非工具 `user` 消息作为硬性目标（截断到 500 字符），不再依赖后续环境去看历史。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
+- **压缩前生成「确定性系统进度摘要」**。复用 `generate_progress_summary`，压缩前同步产出当前任务树 / 关键文件 / 已完成工作，与 LLM 摘要互补。
+- **增强强制续行消息**。把「原始任务目标 + 压缩摘要 + 系统进度摘要 + 最近工具结果」一并注入续行 reminder，并显式要求：若摘要/目标提到“待执行 / 计划执行 / 下一步”，必须先执行，不得跳过；最终总结必须准确反映本次实际完成的工作，不得输出无关通用结束语；只有确认所有需求满足、修改验证通过才可停止。
+- 同时压缩完成后 emit `CompactionPerformed.source`（尾部最多 30 条被裁消息快照），供前端懒加载查看原始消息（#7）。
+
+### Bug 修复：search_in_file 工具的 `pattern` / `query` 参数兼容
+
+`search_in_file` schema 的 `required` 只声明了 `query`，导致 LLM 偶发用 `pattern` 传参时被 schema 拒绝而首次调用失败。修复：`required` 置空（执行器已有 `pattern → query → search` 优先级解析回退），并新增回归测试 `test_search_in_file_pattern_query_alias` 验证 `pattern` / `query` 与缺参报错三种情况。[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs)
+
+### 新功能：B 组低优先级改进（improvements-vs-pi.md #5/#7/#8/#10）
+
+- **#7 压缩卡片懒加载——查看被压缩的原始消息**。压缩卡片新增「查看被压缩的原始消息」入口，按需展开尾部最多 30 条（role + 截断内容）被裁消息，压缩过程对用户可见可回溯。
+- **#8 会话/消息引用跳转**。djb2 哈希为 user/assistant 消息生成稳定锚点 `#msg-<id>`；监听 `hashchange` 自动滚动定位 + 短暂高亮；每条消息带「复制跳转链接」按钮，支持跨消息定位。[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts) / [ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)
+- **#5 编辑冲突检测**。`computeFileEditWarnings` 对 edit 类工具调用做 file→edits 追踪，同一文件被重复修改时在工具卡片显示黄色「潜在冲突」提示（含此前修改次数），提前规避多轮编辑位置重叠。
+- **#10 repo_map 失效事件**。`notify` 递归监听项目根（排除 `target`/`node_modules`/`.git`/`.cncoder` 等），900ms 去抖合并后 emit `repo_map_invalidated`；新增 `codegraph_refresh` 命令重建 CodeGraph 索引；前端 `useRepoMapInvalidation` 弹出「刷新索引」toast，完成后提示符号数。[fs_watch.rs](file:///e:/develop/cncoder/gui/src-tauri/src/fs_watch.rs) / [useRepoMapInvalidation.ts](file:///e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts)
+
 ## [GUI 1.0.171] - 2026-08-30
 
 ### 新功能：参照 Pi 项目的后续改进（C 缓存微优化 + A 组中优先级）

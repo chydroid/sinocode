@@ -1640,7 +1640,7 @@ impl ToolRegistry {
                     "context_lines": {"type": "integer", "description": "每个匹配周围的上下文行数（默认 3）"},
                     "max_results": {"type": "integer", "description": "最大返回结果数（默认 10）"}
                 },
-                "required": ["query"]
+                "required": []
             })),
         )?;
 

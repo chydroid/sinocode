@@ -27,6 +27,8 @@ import {
   FiCopy,
   FiServer,
   FiMinimize2,
+  FiLink,
+  FiAlertTriangle,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -49,6 +51,8 @@ import {
   type ChatDisplayItem,
   type AskUserDisplayItem,
   getItemId,
+  getMessageAnchorId,
+  computeFileEditWarnings,
   displayItemsFromMessages,
   rebuildDisplayItemsFromEvents,
   appendEvents,
@@ -317,6 +321,12 @@ interface MessageItemProps {
   onAcceptAllChanges?: () => void;
   /// 思考过程折叠预览字符数
   reasoningPreviewLen?: number;
+  /// 消息锚点 ID（user/assistant 才有）：用于 `#msg-<id>` 定位跳转，渲染为 DOM id 与链接
+  msgAnchorId?: string;
+  /// 是否为 `#msg-<id>` 跳转目标（短暂高亮提示用户定位到哪条消息）
+  msgFocused?: boolean;
+  /// #5 编辑冲突检测：本编辑调用触及的、此前已被修改过的文件列表（重复/潜在冲突提示）
+  conflictFiles?: Array<{ file: string; priorEditCount: number }>;
 }
 
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
@@ -573,8 +583,15 @@ const CompactionSummaryCard = memo(function CompactionSummaryCard({
   item: ChatDisplayItem & { type: "compaction_summary" };
 }) {
   const [open, setOpen] = useState(false);
-  const { readFiles, modifiedFiles } = item;
+  const [srcOpen, setSrcOpen] = useState(false);
+  const { readFiles, modifiedFiles, source } = item;
   const hasFiles = readFiles.length + modifiedFiles.length > 0;
+  const hasSource = Array.isArray(source) && source.length > 0;
+
+  // 角色标签文案（与 ChatPanel 其他消息一致）
+  const roleLabel = (role: string) =>
+    role === "user" ? "你" : role === "assistant" ? "助手" : `[工具结果]`;
+
   return (
     <div className="flex flex-col items-start max-w-[92%]">
       <div className="w-full border border-border/60 rounded bg-surface/40">
@@ -597,6 +614,32 @@ const CompactionSummaryCard = memo(function CompactionSummaryCard({
             <div className="text-xs text-text-secondary max-h-64 overflow-auto">
               <MarkdownContent content={item.body} />
             </div>
+            {hasSource && (
+              <div className="mt-3">
+                <button
+                  type="button"
+                  onClick={() => setSrcOpen((v) => !v)}
+                  className="text-[10px] text-primary underline decoration-dotted underline-offset-2 hover:text-primary/80"
+                  aria-expanded={srcOpen}
+                >
+                  {srcOpen
+                    ? `收起被压缩的原始消息（${source.length} 条）`
+                    : "查看被压缩的原始消息"}
+                </button>
+                {srcOpen && (
+                  <div className="mt-2 space-y-2 border border-border/40 rounded p-2 max-h-72 overflow-auto text-[11px]">
+                    {source.map((m, i) => (
+                      <div key={i} className="flex flex-col gap-0.5">
+                        <span className="text-[9px] text-text-tertiary">{roleLabel(m.role)}</span>
+                        <pre className="whitespace-pre-wrap font-mono text-text-secondary bg-border/10 p-1.5 rounded">
+                          {m.content}
+                        </pre>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             {hasFiles && (
               <div className="mt-2 space-y-2">
                 {modifiedFiles.length > 0 && (
@@ -1124,8 +1167,28 @@ const AskUserCard = memo(function AskUserCard({
 });
 
 const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, onAcceptAllChanges, reasoningPreviewLen }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, onAcceptAllChanges, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [] }: MessageItemProps) => {
     const { t } = useI18n();
+    // 复制指向本条消息的 `#msg-<id>` 链接（供跨消息引用与定位跳转）
+    const handleCopyLink = () => {
+      if (!msgAnchorId) return;
+      const url = `${location.origin}${location.pathname}#msg-${msgAnchorId}`;
+      navigator.clipboard.writeText(url).then(() => {
+        toast("success", t("chat.copy.link"));
+      });
+    };
+    const LinkButton = (
+      <button
+        type="button"
+        onClick={handleCopyLink}
+        disabled={!msgAnchorId}
+        title={msgAnchorId ? t("chat.copy-link.tooltip") : undefined}
+        aria-label={t("chat.copy-link.tooltip")}
+        className="shrink-0 flex items-center gap-0.5 text-[10px] text-text-tertiary hover:text-accent transition-colors select-none disabled:opacity-40"
+      >
+        <FiLink className="w-3 h-3" />
+      </button>
+    );
     switch (item.type) {
       case "user": {
         const userTime = formatMessageTime(item.timestamp);
@@ -1135,7 +1198,12 @@ const MessageItem = memo(
           });
         };
         return (
-          <div className="flex flex-col items-end fade-in">
+          <div
+            className={`flex flex-col items-end fade-in ${
+              msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""
+            }`}
+            id={msgAnchorId ? `msg-${msgAnchorId}` : undefined}
+          >
             <div className="flex items-start gap-2 max-w-[90%]">
               {/* 回退到本轮聊天之前的状态按钮（位于用户消息内容左侧） */}
               {typeof roundIndex === "number" && onRollback && (
@@ -1164,6 +1232,7 @@ const MessageItem = memo(
                 <FiCopy className="w-3 h-3" />
                 <span>{t("chat.copy")}</span>
               </button>
+              {LinkButton}
               {userTime && (
                 <span className="text-[10px] text-text-tertiary select-none">{userTime}</span>
               )}
@@ -1174,7 +1243,12 @@ const MessageItem = memo(
       case "assistant": {
         const assistantTime = formatMessageTime(item.timestamp);
         return (
-          <div className="flex flex-col items-start fade-in">
+          <div
+            className={`flex flex-col items-start fade-in ${
+              msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""
+            }`}
+            id={msgAnchorId ? `msg-${msgAnchorId}` : undefined}
+          >
             <div className="max-w-[90%] text-sm">
               {item.reasoning && (
                 <ReasoningBlocks
@@ -1189,9 +1263,12 @@ const MessageItem = memo(
                 streamingLikelySummary={streamingLikelySummary}
               />
             </div>
-            {assistantTime && !isStreaming && (
-              <span className="mt-0.5 text-[10px] text-text-tertiary select-none">{assistantTime}</span>
-            )}
+            <div className="flex items-center gap-2 mt-0.5">
+              {assistantTime && !isStreaming && (
+                <span className="text-[10px] text-text-tertiary select-none">{assistantTime}</span>
+              )}
+              {!isStreaming && LinkButton}
+            </div>
           </div>
         );
       }
@@ -1210,6 +1287,15 @@ const MessageItem = memo(
           ? extractFilePaths(item.tool_args)
           : [];
         const showMultiFileSummary = multiFiles.length > 1;
+        // #5 冲突提示文案与 tooltip（提前计算，避免 JSX 内联复杂表达式）
+        const conflictText = conflictFiles.length === 0
+          ? ""
+          : conflictFiles.length === 1
+            ? t("chat.conflict.single", { file: conflictFiles[0].file.split(/[\\/]/).pop() || conflictFiles[0].file, n: conflictFiles[0].priorEditCount })
+            : t("chat.conflict.multi", { n: conflictFiles.length });
+        const conflictTooltip = conflictFiles
+          .map((cf) => `${cf.file}：此前已被编辑 ${cf.priorEditCount} 次，注意修改位置是否重叠（潜在冲突）`)
+          .join("\n");
         return (
           <div className="flex flex-col items-start fade-in">
             <div className={`my-1 border rounded bg-surface-active/50 transition-colors ${item.status === "error" ? "border-error/30" : isFileEditing ? "border-accent/20" : "border-border"}`}>
@@ -1238,6 +1324,15 @@ const MessageItem = memo(
                 {isFileEditing && item.tool_name !== "delete_file" && item.status === "success" && (
                   <span className="text-accent/70 text-[10px]" title="Diff 预览已在编辑器中打开">
                     · Diff 预览
+                  </span>
+                )}
+                {conflictFiles.length > 0 && (
+                  <span
+                    className="text-amber-500 flex items-center gap-0.5 text-[10px]"
+                    title={conflictTooltip}
+                  >
+                    <FiAlertTriangle className="w-3 h-3" />
+                    {conflictText}
                   </span>
                 )}
               </div>
@@ -2071,6 +2166,66 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     });
     return map;
   }, [renderItems]);
+
+  // #8 消息引用跳转：锚点 ID -> renderItems 索引 的映射，供 `#msg-<id>` 定位
+  const anchorIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    renderItems.forEach((item, idx) => {
+      const anchorId = getMessageAnchorId(item as ChatDisplayItem);
+      if (anchorId) map.set(anchorId, idx);
+    });
+    return map;
+  }, [renderItems]);
+
+  // #5 编辑冲突检测：file→edits 追踪，检测同一文件被重复/潜在冲突修改
+  const fileEditWarnings = useMemo(
+    () => computeFileEditWarnings(renderItems as ChatDisplayItem[]),
+    [renderItems]
+  );
+
+  // 当前被 `#msg-<id>` 跳转定位到的消息锚点，用于短暂高亮
+  const [focusedMsgAnchor, setFocusedMsgAnchor] = useState<string | null>(null);
+
+  // #8：监听 URL hash（如 `window.location.hash === "#msg-u-xxx"`），滚动定位并高亮对应消息。
+  // 打开会话后 displayItems 可能尚未加载，因此在 hashchange 与列表变化时都会重新尝试。
+  const pendingAnchorRef = useRef<string | null>(null);
+  const attemptAnchorJump = useCallback((anchorId: string) => {
+    const index = anchorIndexMap.get(anchorId);
+    if (index === undefined) return false;
+    pendingAnchorRef.current = null;
+    setFocusedMsgAnchor(anchorId);
+    // Virtuoso 虚拟化渲染可能需多帧完成，多次尝试滚动
+    [30, 120, 300].forEach((d) => {
+      setTimeout(() => { virtuosoRef.current?.scrollToIndex({ index, align: "center" }); }, d);
+    });
+    // 高亮 2.2s 后淡出
+    window.setTimeout(() => setFocusedMsgAnchor((cur) => (cur === anchorId ? null : cur)), 2200);
+    return true;
+  }, [anchorIndexMap]);
+
+  useEffect(() => {
+    const parseAndJump = () => {
+      const m = /#msg-(.+)$/.exec(window.location.hash);
+      const anchorId = m ? decodeURIComponent(m[1]) : null;
+      if (!anchorId) {
+        pendingAnchorRef.current = null;
+        return;
+      }
+      if (!attemptAnchorJump(anchorId)) {
+        pendingAnchorRef.current = anchorId; // 列表尚未就绪，待后续重试
+      }
+    };
+    parseAndJump();
+    window.addEventListener("hashchange", parseAndJump);
+    return () => window.removeEventListener("hashchange", parseAndJump);
+  }, [attemptAnchorJump]);
+
+  // 会话列表加载完成但仍未找到目标时重试一次
+  useEffect(() => {
+    if (!pendingAnchorRef.current) return;
+    const anchorId = pendingAnchorRef.current;
+    attemptAnchorJump(anchorId);
+  }, [renderItems.length, attemptAnchorJump]);
 
   // 按提供商分组的模型列表（用于下拉框分组显示）
   // 返回 [{ provider: string, models: string[] }] 数组
@@ -3965,6 +4120,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                     }
                     onAcceptAllChanges={handleAcceptAllToolCalls}
                     reasoningPreviewLen={effectiveReasoningPreviewLen}
+                    msgAnchorId={getMessageAnchorId(typedItem) ?? undefined}
+                    msgFocused={!!focusedMsgAnchor && focusedMsgAnchor === getMessageAnchorId(typedItem)}
+                    conflictFiles={
+                      typedItem.type === "tool_call" && typedItem.call_id
+                        ? fileEditWarnings.get(typedItem.call_id) ?? []
+                        : []
+                    }
                   />
                 </div>
               );

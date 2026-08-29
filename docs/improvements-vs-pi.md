@@ -56,13 +56,13 @@ CnCoder 此前 `compaction` 事件在前端只是 `flushAssistant()` 丢弃，�
 | 2 | ask_user 多模态 ExtensionUi（select/confirm/input/editor/custom） | 仅单选 options 的 ask_user | 扩展 `ask_user` 工具 schema：`ask_kind ∈ {select,confirm,input,editor}`；后端 `ApprovalRequired` 带 `kind` + `submissionSchema`；前端按 kind 渲染对应输入 UI（combobox/文本/多行编辑器） | 中 |
 | 3 | QueuedMessages 队列化（运行时 steering / followUp） | 运行时不可插话，只能等 done | 后端新增 `queue_user_steer` Tauri 命令，把消息写入既有 `soft_interrupt` 队列（UserMessage）；Agent 在**迭代边界 + 工具后安全点**消费并注入为 `user` 消息；前端运行中可连续发多条补充消息，面板展示「排队中 / 已发送 / 失败」状态 | ⭐用户青睐 → 本轮已实施 |
 
-| 4 | code review / refactor / test 子 Agent 自动编排 | 有 subagent 框架但缺少面向任务的默认编排 & 结果回写 | 借鉴 pi 的 ModeAgent/PlanCheck：任务完成前自动触发 `repo_map` + review 子 agent 校验，产出并入总结；加入 `auto_review` 配置开关（默认关，避免成本） | 中 |
-| 5 | 编辑冲突检测与并行编辑合并 | 无：单会话串行编辑 | 在多轮 edit 之间做 file→edits 追踪，检测同一文件被重复/冲突修改，提示用户或自动合并；优先级低但不引回归 | 低 |
+| 4 | code review / refactor / test 子 Agent 自动编排 | 有 subagent 框架但缺少面向任务的默认编排 & 结果回写 | 借鉴 pi 的 ModeAgent/PlanCheck：任务完成前自动触发 `repo_map` + review 子 agent 校验，产出并入总结；加入 `auto_review` 配置开关（默认关，避免成本） | 中 · 本轮已实施 (v1.0.171) |
+| 5 | 编辑冲突检测与并行编辑合并 | 无：单会话串行编辑 | 在多轮 edit 之间做 file→edits 追踪，检测同一文件被重复/冲突修改，提示用户或自动合并；优先级低但不引回归 | 低 · 本轮已实施 (v1.0.172) |
 | 6 | 手工工具执行 hook（preTool/postTool） | 工具调用仅内建，无可插拔 hook | 在 executor 前后增加 hook 点；纳入 PluginManager 生命周期；需先有插件系统（已有雏形）再扩展 | 低 |
-| 7 | TimelineSummary 允许"展开原始 diff/长输出" | 已有 DiffViewer，但压缩卡片不可展开原始消息 | 压缩卡片预留"查看被压缩的原始消息"懒加载入口（按需向后端取，前 `N` 条被裁消息） | 低 |
-| 8 | 会话/消息引用跳转（链接式） | 无跨消息跳转 | 前端给 user/assistant 消息加稳定 id 锚点，支持 `#msg-<id>` 定位与跳转 | 低 |
-| 9 | ExtensionUi 双向（agent 请求 / 用户回填再注入） | ask_user 结果仅回调 | 扩展 submitUserInput 返回结构化值（对象）而非仅 string，供 agent 拿到字段化答案 | 中 |
-| 10 | 索引/索引失效的增量事件 | 会话事件里无 repo_map 失效通知 | 订阅 fs 变更，repo_map 变化时发 `repo_map_invalidated` 事件，前端提示刷新符号/引用 | 低 |
+| 7 | TimelineSummary 允许"展开原始 diff/长输出" | 已有 DiffViewer，但压缩卡片不可展开原始消息 | 压缩卡片预留"查看被压缩的原始消息"懒加载入口（按需向后端取，前 `N` 条被裁消息） | 低 · 本轮已实施 (v1.0.172) |
+| 8 | 会话/消息引用跳转（链接式） | 无跨消息跳转 | 前端给 user/assistant 消息加稳定 id 锚点，支持 `#msg-<id>` 定位与跳转 | 低 · 本轮已实施 (v1.0.172) |
+| 9 | ExtensionUi 双向（agent 请求 / 用户回填再注入） | ask_user 结果仅回调 | 扩展 submitUserInput 返回结构化值（对象）而非仅 string，供 agent 拿到字段化答案 | 中 · 本轮已实施 (v1.0.171) |
+| 10 | 索引/索引失效的增量事件 | 会话事件里无 repo_map 失效通知 | 订阅 fs 变更，repo_map 变化时发 `repo_map_invalidated` 事件，前端提示刷新符号/引用 | 低 · 本轮已实施 (v1.0.172) |
 
 ### 收敛原则
 - 优先做「到达用户价值高、回归风险低」的：如 `/compact`（#1）、压缩卡片懒加载（#7）、扩展 ask_user 结构化回填（#9）。
@@ -79,6 +79,15 @@ CnCoder 此前 `compaction` 事件在前端只是 `flushAssistant()` 丢弃，�
   - [`ChatPanel.tsx`](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx) `handleSend` 运行分支改为调用 `invoke("queue_user_steer", { sessionId, content })`；输入框在运行中保持可发送。
   - 新增「补充消息」队列面板：展示每条的状态（排队中 / 已发送 / 发送失败）、待处理计数；Agent 产出新内容或任务结束、切换会话时自动推进状态并清空。
 - **收益**：Agent 运行中可连续发多条消息实时 steering/followUp，无需等 `done`。区分于 `send_message`（立即打断重开一轮）。
+
+### [x] B 组低优先级项（本轮实施，v1.0.172）
+
+在修复「压缩后任务总结不相关 / 提前结束」「search_in_file 参数兼容」两大关键问题后，实施 B 组低优先级改进：
+
+- **#7 压缩卡片懒加载**：[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 在压缩时对尾部最多 30 条被裁消息做 `CompactionSourceMsg`（role + 截断 content）快照，随 `CompactionPerformed.source` 下发；[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx) 的 `CompactionSummaryCard` 增加「查看被压缩的原始消息」懒加载入口，按需展开原始内容。
+- **#8 会话/消息引用跳转**：[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts) 用 djb2 哈希为 user/assistant 消息生成稳定锚点 `#msg-<id>`；ChatPanel 监听 `hashchange` 自动滚动定位 + 短暂高亮，每条消息带「复制跳转链接」按钮。
+- **#5 编辑冲突检测**：[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts) `computeFileEditWarnings` 追踪 file→edits 序列，对同一文件被重复修改的编辑工具调用在卡片上显示黄色「潜在冲突」提示（含此前修改次数）。
+- **#10 repo_map 失效事件**：[fs_watch.rs](file:///e:/develop/cncoder/gui/src-tauri/src/fs_watch.rs) 用 `notify` 递归监听项目根，排除 `target`/`node_modules`/`.git`/`.cncoder` 等噪音目录，900ms 去抖合并后 emit `repo_map_invalidated`；[lib.rs 新增 `codegraph_refresh` 命令](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs) 重建 CodeGraph 索引；[useRepoMapInvalidation.ts](file:///e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts) 前端监听并弹「刷新索引」toast，完成后提示符号数。
 
 ---
 

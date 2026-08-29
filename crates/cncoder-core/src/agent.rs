@@ -761,7 +761,16 @@ pub enum AgentOutput {
 /// 在 Agent 执行过程中，通过 mpsc channel 发送给外部消费者的事件。
 /// 外部消费者（如 CLI、TUI、Server）可以据此实时展示 Agent 的执行状态。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionSourceMsg {
+    /// 消息角色（user / assistant / tool 等）
+    pub role: String,
+    /// 消息内容（截断后的文本，防脉冲）
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AgentStreamEvent {
+
     /// 用户消息（用于 UI 恢复）
     User { content: String },
 
@@ -864,6 +873,10 @@ pub enum AgentStreamEvent {
         messages_after: usize,
         /// LLM 生成的压缩摘要（若有），用于前端独立展示压缩进度、避免"失忆"
         summary: Option<String>,
+        /// 压缩时被移除的原始消息尾部快照（懒加载查看用）。
+        /// 前端默认不展示，点击"查看被压缩的原始消息"时按需渲染。
+        #[serde(default)]
+        source: Vec<CompactionSourceMsg>,
     },
 
     /// 迭代进度
@@ -13715,6 +13728,42 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let messages_before = self.messages.len();
         let mut saved_to_memory: Vec<String> = Vec::new();
 
+        // R22-FIX: 压缩前先捕获原始任务目标（首个非"工具结果"的 user 消息），
+        // 并同时生成一份确定性的进度摘要（含任务目标、未完成任务、关键文件）。
+        // 压缩后 self.messages 会被重建消息替换，若原始用户任务消息被移出
+        // "最近 N 条"、且 LLM 摘要又只做了改写，模型就会丢失任务目标，
+        // 导致压缩结束后的总结与前面的任务不相关（用户报告的"重大问题"）。
+        // 此处原生保留目标与进度，压缩后随强制继续提醒一并注入，保证连续性。
+        let original_task_goal = self
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.content.as_text())
+            .find(|c| {
+                let t = c.trim();
+                !t.is_empty() && !t.starts_with("[工具结果]")
+            })
+            .map(|c| truncate_str(c.as_str(), 500))
+            .unwrap_or_default();
+        let progress_summary_before = self.generate_progress_summary();
+
+        // R23-FIX(#7): 压缩前快照"被移除的原始消息"尾部（最多 30 条，每条截断到 600 字符），
+        // 随 CompactionPerformed 事件透传给前端，供前端默认折叠、"查看被压缩的原始消息"时懒加载展示。
+        // 排除 system 外层提示词（过长且属于稳定前缀，无查看价值）。
+        let source_msgs: Vec<CompactionSourceMsg> = self
+            .messages
+            .iter()
+            .filter(|m| m.role != "system")
+            .rev()
+            .take(30)
+            .map(|m| CompactionSourceMsg {
+                role: m.role.clone(),
+                content: truncate_str(m.content.as_text().as_str(), 600),
+            })
+            .collect::<Vec<_>>();
+        // 还原为正序（自旧到新），便于前端顺序展示
+        let source_msgs: Vec<CompactionSourceMsg> = source_msgs.into_iter().rev().collect();
+
         // R1.3j: 在压缩开始前发送心跳事件，防止前端超时
         // 压缩过程（特别是 LLM 摘要压缩）可能需要较长时间，
         // 需要在压缩开始时重置前端的超时计时器
@@ -13805,6 +13854,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 messages_before,
                 messages_after,
                 summary: self.context.compacted_summary.clone(),
+                source: source_msgs,
             })
             .await;
 
@@ -13842,23 +13892,41 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .as_deref()
             .unwrap_or("（压缩摘要生成失败）");
 
-        let forced_continue_msg = format!(
+        // R22-FIX: 在提醒中额外注入 (1) 压缩前原生捕获的原始任务目标，
+        // (2) 确定性的进度摘要（含未完成任务/关键文件）。
+        // LLM 摘要可能改写/弱化任务目标，而这两个来源是确定性的、不随模型波动，
+        // 能保证压缩后模型仍能准确回忆"最初要做什么"，从而让最终总结与任务相关。
+        let mut forced_continue_msg = String::new();
+        if !original_task_goal.is_empty() {
+            forced_continue_msg.push_str(&format!(
+                "=== 原始用户任务目标 ===\n{}\n\n",
+                original_task_goal
+            ));
+        }
+        forced_continue_msg.push_str(&format!(
             r#"<system-reminder>
 你的对话上下文刚刚被自动压缩（因为接近 Token 上限）。
+上面的"原始用户任务目标"是你最初收到的完整任务，作为硬性目标必须继续完成、不得偏离。
 压缩保留了以下摘要（这是你自己在上文写的，代表压缩前的完整进展）：
 
 === 压缩前进展摘要 ===
 {}
 === 压缩前进展摘要（结束） ===
 
-请根据以上摘要和最近的工具结果，继续执行任务。
+=== 系统确定性进度摘要 ===
+{}
+
+请根据以上"原始任务目标 + 压缩摘要 + 系统进度摘要 + 最近的工具结果"继续执行任务。
 不要因为"看不到之前的完整对话"就认为任务已经完成。
-特别注意：如果摘要中提到了"待执行"、"计划执行"、"下一步"或任何挂起的工作项，
-你必须先执行它们，不能跳过。
+特别注意：如果摘要、进度摘要或任务目标中提到了"待执行"、"计划执行"、"下一步"
+或任何挂起的工作项，你必须先执行它们，不能跳过。
+你最终的任务总结必须准确反映你本次为上述任务目标实际完成的工作，
+不得输出与任务目标无关的通用结束语。
 只有当你确认所有用户需求都已满足、所有代码修改都已验证成功后，才可以停止。
 </system-reminder>"#,
-            compacted_summary_text
-        );
+            compacted_summary_text,
+            progress_summary_before
+        ));
         self.messages.push(ChatMessage::user(forced_continue_msg));
 
         // R21-FIX-003: 压缩后增加 3 次"额外容忍次数"——在此期间 should_continue 的

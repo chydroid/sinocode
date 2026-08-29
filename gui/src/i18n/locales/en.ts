@@ -112,6 +112,19 @@ const en: TranslationDict = {
   "chat.copy": "Copy",
   "chat.copy.tooltip": "Copy message content",
   "chat.copy.success": "Copied to clipboard",
+  "chat.copy.link": "Message link copied",
+  "chat.copy-link.tooltip": "Copy jump link to this message",
+
+  // #5 Edit conflict detection
+  "chat.conflict.single": "⚠ File {file} has been edited {n} times",
+  "chat.conflict.multi": "⚠ {n} files were edited before",
+
+  // #10 Index invalidation
+  "repoMap.stale": "Project files changed; the symbol index may be stale",
+  "repoMap.refresh": "Refresh index",
+  "repoMap.refreshFailed": "Failed to refresh symbol index: {err}",
+  "repoMap.refreshed": "Symbol index refreshed ({files} files, {nodes} symbols)",
+  "repoMap.alreadyRunning": "Index is refreshing in background…",
 
   // Model loading
   "chat.model.load_failed": "Failed to load model list",

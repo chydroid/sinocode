@@ -58,6 +58,8 @@ export type ChatDisplayItem =
       body: string;
       readFiles: string[];
       modifiedFiles: string[];
+      /** 压缩时被移除的原始消息快照（懒加载"查看被压缩的原始消息"用） */
+      source?: Array<{ role: string; content: string }>;
     };
 
 // 从 compaction 事件生成可折叠的摘要显示项。
@@ -72,6 +74,8 @@ function pushCompactionItem(items: ChatDisplayItem[], event: AgentStreamEvent): 
     body: parsed?.body || summary || "（无可用的压缩摘要）",
     readFiles: parsed?.readFiles ?? [],
     modifiedFiles: parsed?.modifiedFiles ?? [],
+    // R23(#7): 透传被压缩的原始消息快照，卡片内"查看被压缩的原始消息"时懒加载展示
+    source: event.source,
   });
 }
 
@@ -85,6 +89,121 @@ export function getItemId(item: ChatDisplayItem, index: number): string {
   }
   // 使用 index + type 作为后备，保证跨流式追加时的稳定性
   return `${item.type}-${index}`;
+}
+
+/// 稳定字符串哈希（djb2，base36 输出）——用于生成消息锚点 ID，跨渲染保持稳定
+export function hashString(str: string): string {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) {
+    // << 5 与 +h 组合为 h*33，>>> 0 保持 32 位无符号
+    h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
+  }
+  return h.toString(36);
+}
+
+/// 为 user / assistant 消息计算稳定的锚点 ID（用于 `#msg-<id>` 定位与跳转）。
+/// 锚点基于角色 + 时间戳 + 内容推导，同一消息跨渲染稳定；其余类型无锚点返回 null。
+export function getMessageAnchorId(item: ChatDisplayItem): string | null {
+  if (item.type !== "user" && item.type !== "assistant") return null;
+  const raw = `${item.type}|${item.timestamp ?? ""}|${item.content}`;
+  return `${item.type === "user" ? "u" : "a"}-${hashString(raw)}`;
+}
+
+// ============================================================================
+// #5 编辑冲突检测：file→edits 追踪
+// ============================================================================
+
+/// 会修改文件内容/结构的工具名集合（与前端 ChatPanel 的 FILE_EDITING_TOOLS 保持一致）
+export const FILE_EDITING_TOOL_NAMES = new Set<string>([
+  "write_file",
+  "edit_file",
+  "multi_edit",
+  "multi_file_edit",
+  "hash_edit",
+  "syntax_aware_edit",
+  "insert_at_line",
+  "replace_lines",
+  "delete_file",
+]);
+
+export interface FileEditWarning {
+  /// 触发警告的编辑工具调用的 call_id
+  callId: string;
+  /// 被重复/冲突修改的文件路径
+  file: string;
+  /// 在该次修改之前，同一文件已被修改的次数
+  priorEditCount: number;
+}
+
+/// 从 edit 类工具参数中提取其会写入/删除的文件路径（支持单文件与 multi_file_edit 的 edits/files 数组）
+function filePathsOfTool(item: ToolCallDisplayItem): string[] {
+  let obj: Record<string, unknown>;
+  if (typeof item.tool_args === "string") {
+    try {
+      obj = JSON.parse(item.tool_args) as Record<string, unknown>;
+    } catch {
+      return [];
+    }
+  } else if (item.tool_args && typeof item.tool_args === "object") {
+    obj = item.tool_args as Record<string, unknown>;
+  } else {
+    return [];
+  }
+
+  const paths: string[] = [];
+  // Case 1: 顶层单文件路径参数（write_file / edit_file / multi_edit 等）
+  for (const k of ["file_path", "path", "file"] as const) {
+    const v = obj[k];
+    if (typeof v === "string" && v.trim()) paths.push(v);
+  }
+  // Case 2: edit 数组，每个元素可能带独立 file_path/path（multi_file_edit）
+  const collectEntries = (arr: unknown) => {
+    if (!Array.isArray(arr)) return;
+    for (const e of arr) {
+      if (e && typeof e === "object") {
+        for (const k of ["file_path", "path", "file"] as const) {
+          const v = (e as Record<string, unknown>)[k];
+          if (typeof v === "string" && v.trim()) paths.push(v);
+        }
+      }
+    }
+  };
+  collectEntries(obj.edits);
+  collectEntries(obj.files);
+  collectEntries(obj.operations);
+  // 去重并保序
+  return [...new Set(paths)];
+}
+
+/// 在给定显示项序列中追踪 file→edits，检测同一文件被多次（潜在冲突）修改。
+/// 返回 `Map<callId, FileEditWarning[]>`：一个编辑调用可能一次触及多个文件，故每个文件一个警告。
+export function computeFileEditWarnings(
+  items: ChatDisplayItem[]
+): Map<string, FileEditWarning[]> {
+  const fileCallIds = new Map<string, string[]>(); // file -> 有序的 callId 列表
+  const seenCallFile = new Set<string>(); // 去重同一 call+file
+  const result = new Map<string, FileEditWarning[]>();
+
+  for (const item of items) {
+    if (item.type !== "tool_call") continue;
+    if (!FILE_EDITING_TOOL_NAMES.has(item.tool_name)) continue;
+    const callId = item.call_id || "";
+    const files = filePathsOfTool(item);
+    for (const file of files) {
+      const key = `${callId}::${file}`;
+      if (seenCallFile.has(key)) continue;
+      seenCallFile.add(key);
+      const prior = fileCallIds.get(file) ?? [];
+      if (prior.length > 0) {
+        const warnings = result.get(callId) ?? [];
+        warnings.push({ callId, file, priorEditCount: prior.length });
+        result.set(callId, warnings);
+      }
+      prior.push(callId);
+      fileCallIds.set(file, prior);
+    }
+  }
+  return result;
 }
 
 /// 从 ask_user 工具参数中解析 question / options / kind / placeholder / submissionSchema

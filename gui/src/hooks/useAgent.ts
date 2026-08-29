@@ -46,6 +46,8 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "done";
   /** 压缩事件的 LLM 摘要正文（若后端提供），供 ChatPanel 独立展示压缩进度 */
   summary?: string;
+  /** 压缩时被移除的原始消息快照（懒加载"查看被压缩的原始消息"用） */
+  source?: Array<{ role: string; content: string }>;
 }
 
 export type AgentApi = ReturnType<typeof useAgent>;
@@ -210,6 +212,7 @@ export function useAgent() {
           diff_preview: agentEvent.data?.diff_preview,
           tools: agentEvent.data?.tools,
           summary: agentEvent.data?.summary || agentEvent.data?.compacted_summary,
+          source: agentEvent.data?.source,
           total_input_tokens: agentEvent.data?.total_input_tokens,
           total_output_tokens: agentEvent.data?.total_output_tokens,
           total_cost_usd: agentEvent.data?.total_cost_usd,

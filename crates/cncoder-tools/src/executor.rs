@@ -14149,6 +14149,47 @@ mod tests {
         assert!(!content.contains("b.txt"));
     }
 
+    // R22 回归：search_in_file 的搜索关键词参数必须同时兼容 `pattern` 与 `query`。
+    // 此前的 bug：registry schema 里 `required: ["query"]`，模型只传 `pattern` 时
+    // 会被 schema 校验拒绝，而 `query` 能成功。现已将 required 置空、
+    // executor 用 get_pattern_arg（pattern→query→search 优先解析）。
+    #[tokio::test]
+    async fn test_search_in_file_pattern_query_alias() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = temp_dir.path().join("search.rs");
+        tokio::fs::write(&file, "fn main() {\n    let x = Foo::bar();\n}\n").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 用 `pattern` 参数必须成功
+        let res_pattern = executor
+            .execute("search_in_file", &serde_json::json!({
+                "file_path": "search.rs",
+                "pattern": "Foo",
+            }))
+            .await
+            .unwrap();
+        assert!(res_pattern.success, "pattern 参数应成功: {:?}", res_pattern.content);
+        assert!(res_pattern.content.unwrap().contains("Foo"));
+
+        // 用 `query` 参数也必须成功
+        let res_query = executor
+            .execute("search_in_file", &serde_json::json!({
+                "path": "search.rs",
+                "query": "Foo",
+            }))
+            .await
+            .unwrap();
+        assert!(res_query.success, "query 参数应成功: {:?}", res_query.content);
+
+        // 两个都没传时报缺参（executor 抛 InvalidArguments 错误）
+        let res_missing = executor
+            .execute("search_in_file", &serde_json::json!({"file_path": "search.rs"}))
+            .await;
+        assert!(res_missing.is_err(), "缺关键词应报错，实际: {:?}", res_missing);
+    }
+
     // ── run_command 测试 ──
 
     #[tokio::test]

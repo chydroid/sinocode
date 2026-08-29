@@ -20,6 +20,7 @@ use chrono::Datelike;
 
 // 自动更新模块（单一状态源 + 原子 rename 下载落盘 + PowerShell 外部安装脚本）
 mod update;
+mod fs_watch;
 pub use update::*;
 
 // 核心引擎导入
@@ -2176,7 +2177,7 @@ async fn send_message(
                                                 })).collect::<Vec<_>>(),
                                             }),
                                         },
-                                        AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary } => {
+                                        AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, source, .. } => {
                                             let body = summary.clone().unwrap_or_default();
                                             AgentEventData {
                                                 session_id: session_id.clone(),
@@ -2185,6 +2186,8 @@ async fn send_message(
                                                     "messages_before": messages_before,
                                                     "messages_after": messages_after,
                                                     "summary": body,
+                                                    // R23(#7): 透传被压缩的原始消息快照，供前端"查看被压缩的原始消息"懒加载展示
+                                                    "source": source,
                                                     // R-COMPACT-VISIBLE: 提供 content 供前端展示，
                                                     // 否则前端会把空内容的 compaction 事件过滤掉，用户看不到任何提示
                                                     "content": format!("上下文已自动压缩（{} 条消息 → {} 条消息），继续执行中...", messages_before, messages_after),
@@ -4098,6 +4101,96 @@ async fn search_symbols(
     .map_err(|e| format!("搜索任务失败: {}", e))?;
 
     result
+}
+
+/// 刷新 CodeGraph 符号索引（#10 索引失效事件配套）。
+///
+/// 项目文件变更（`repo_map_invalidated` 事件）后调用，对当前项目根重新执行全量索引。
+/// 复用与首次自动索引相同的 8MB 栈独立线程模式，避免 tree-sitter 递归解析栈溢出；
+/// 完成后 emit `codegraph_indexed`（含节点/边/文件数），供前端刷新符号面板。
+#[tauri::command]
+async fn codegraph_refresh(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<serde_json::Value, String> {
+    let working_dir = get_project_root(&state).await;
+    let root = std::path::PathBuf::from(&working_dir);
+    if !root.is_dir() {
+        return Err(format!("项目根目录不存在: {}", working_dir));
+    }
+
+    // 若已有索引任务在跑，避免重复堆积：复用已有任务，仅提示前端"索引进行中"
+    {
+        let guard = state.codegraph_index_handle.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(handle) = guard.as_ref() {
+            if !handle.is_finished() {
+                let _ = app.emit(
+                    "codegraph_index_pending",
+                    serde_json::json!({ "project_root": working_dir.replace('\\', "/") }),
+                );
+                return Ok(serde_json::json!({ "started": false, "already_running": true }));
+            }
+        }
+    }
+
+    let app_handle_for_index = app.clone();
+    let root_for_index = root.clone();
+    let state_for_handle = state.inner().clone();
+    let handle = tokio::task::spawn(async move {
+        let thread = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024) // 8MB 栈，与首次自动索引一致
+            .name("codegraph-refresh".to_string())
+            .spawn(move || {
+                tracing::info!("CodeGraph 刷新索引开始: {}", root_for_index.display());
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cncoder_codegraph::CodeGraph::init_or_open(&root_for_index)
+                }));
+                let indexed = match result {
+                    Ok(Ok(cg)) => {
+                        let index_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            cg.index_all::<fn(&cncoder_codegraph::IndexProgress)>(None)
+                        }));
+                        index_result.ok().and_then(|r| r.ok())
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!("CodeGraph 刷新初始化失败: {}", e);
+                        None
+                    }
+                    Err(p) => {
+                        tracing::error!(
+                            "CodeGraph 刷新 panic: {}",
+                            p.downcast_ref::<String>().map(|s| s.as_str()).unwrap_or("(非字符串 panic)")
+                        );
+                        None
+                    }
+                };
+                if let Some(result) = indexed {
+                    tracing::info!(
+                        "CodeGraph 刷新索引完成: {} 节点, {} 边, {} 文件",
+                        result.nodes_created,
+                        result.edges_created,
+                        result.files_indexed
+                    );
+                    let _ = app_handle_for_index.emit(
+                        "codegraph_indexed",
+                        serde_json::json!({
+                            "nodes": result.nodes_created,
+                            "edges": result.edges_created,
+                            "files": result.files_indexed,
+                        }),
+                    );
+                }
+            });
+        if let Err(e) = thread {
+            tracing::error!("启动 CodeGraph 刷新线程失败: {}", e);
+        }
+    });
+    // 存入 AppState，窗口关闭时可 abort
+    if let Ok(mut guard) = state_for_handle.codegraph_index_handle.lock() {
+        *guard = Some(handle);
+    }
+
+    Ok(serde_json::json!({ "started": true, "project_root": working_dir }))
 }
 
 /// 读取文件内容
@@ -6253,7 +6346,7 @@ async fn get_session(
                     AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
                         serde_json::json!({ "type": "tool_executed", "tool_name": tool_name, "result": result, "is_error": is_error })
                     }
-                    AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary } => {
+                    AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, .. } => {
                         serde_json::json!({
                             "type": "compaction",
                             "content": format!("上下文压缩: {} -> {} 条消息", messages_before, messages_after),
@@ -6691,7 +6784,7 @@ async fn resume_session(
                         };
                         serde_json::json!({ "type": "session_stats", "content": format!("📊 本轮对话：输入{} / 输出{} tokens，估费¥{:.4}，{} 次工具调用、{} 轮迭代{}", fmt_num(total_input_tokens), fmt_num(total_output_tokens), total_cost_usd, tool_call_count, iteration_count, elapsed_str) })
                     }
-                    AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary } => {
+                    AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, .. } => {
                         serde_json::json!({
                             "type": "compaction",
                             "content": format!("上下文压缩: {} -> {} 条消息", messages_before, messages_after),
@@ -10435,6 +10528,9 @@ pub fn run() {
             move |app| {
                 app_state_for_setup.set_app_handle(app.handle().clone());
 
+                // #10 索引失效事件：订阅 fs 变更，repo_map 变化时 emit "repo_map_invalidated"
+                fs_watch::spawn_repo_map_watcher(app.handle().clone(), std::sync::Arc::new(app_state_for_setup.clone()));
+
                 // 加载持久化的 MCP 服务器配置
                 let app_state_mcp = app_state_for_setup.clone();
                 tauri::async_runtime::spawn(async move {
@@ -10707,6 +10803,7 @@ pub fn run() {
             grep_content,
             list_project_files,
             search_symbols,
+            codegraph_refresh,
             // 配置
             get_config,
             get_version,
