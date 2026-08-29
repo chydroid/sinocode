@@ -1,7 +1,8 @@
 param(
-  [string]$Tag = "v1.0.164",
-  [string]$Version = "1.0.164",
-  [string]$ExeName = "CnCoder_1.0.164_x64-setup.exe"
+  [string]$Tag = "v1.0.173",
+  [string]$Version = "1.0.173",
+  [string]$ExeName = "CnCoder_1.0.173_x64-setup.exe",
+  [string]$CliZipName = "CnCoder_CLI_1.0.173_x64.zip"
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,7 +31,7 @@ Write-Output ("安装包: {0} ({1} bytes)" -f $exePath, $size)
 #（中文系统为 GBK/CP936）读取，而 CHANGELOG.md 是 UTF-8 无 BOM，二者不匹配会把中文读成乱码。
 $changelogPath = Join-Path $repoRoot "CHANGELOG.md"
 $changelog = [System.IO.File]::ReadAllText($changelogPath, [System.Text.Encoding]::UTF8)
-$match = [regex]::Match($changelog, "(?s)## \[(?:GUI(?: & CLI)? )?$Version\].*?(?=\n## \[|\z)")
+$match = [regex]::Match($changelog, "(?s)## \[(?:GUI|CLI|CLI/GUI)?(?: & CLI)? ?$Version\].*?(?=\n## \[|\z)")
 $body = if ($match.Success) { $match.Value.TrimEnd("`r", "`n") } else { "CnCoder $Version" }
 
 # ── Helper：以 UTF-8 字节显式发送 JSON body（POST/PATCH），杜绝中文乱码 + 网关拦截 ──
@@ -191,4 +192,43 @@ try {
   $fs.Dispose(); $client.Dispose()
   Write-Error "上传异常: $($_.Exception.Message)"
   exit 1
+}
+
+# 4) 上传 CLI zip 便携包（可选：本地存在才上传）
+$cliZipPath = Join-Path $repoRoot $CliZipName
+if (Test-Path $cliZipPath) {
+  Write-Output ("CLI 包: {0} ({1} bytes)" -f $cliZipPath, (Get-Item $cliZipPath).Length)
+  # 幂等：已存在同名资产则先删除
+  try {
+    $existingZip = $release.assets | Where-Object { $_.name -eq $CliZipName }
+    if ($existingZip) {
+      Invoke-RestMethod -Method Delete -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases/$rid/attach_files/$($existingZip.id)" -Headers $headers | Out-Null
+      Write-Output ("删除已存在的同名 zip 资产 id={0}" -f $existingZip.id)
+    }
+  } catch {
+    Write-Output "删除旧 zip 资产失败（继续覆盖上传）: $($_.Exception.Message)"
+  }
+  $fs2 = [System.IO.File]::OpenRead($cliZipPath)
+  $fileContent2 = New-Object System.Net.Http.StreamContent($fs2)
+  $fileContent2.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/zip")
+  $client2 = New-Object System.Net.Http.HttpClient
+  $client2.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+  $multipart2 = New-Object System.Net.Http.MultipartFormDataContent
+  $multipart2.Add($fileContent2, "file", $CliZipName)
+  try {
+    $resp2 = $client2.PostAsync([Uri]$uploadUrl, $multipart2).GetAwaiter().GetResult()
+    $body2 = $resp2.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    if (-not $resp2.IsSuccessStatusCode) {
+      Write-Warning "CLI zip 上传失败 HTTP $([int]$resp2.StatusCode): $body2"
+    } else {
+      $res2 = $body2 | ConvertFrom-Json
+      Write-Output ("CLI zip 上传成功: {0}" -f $res2.name)
+    }
+  } catch {
+    Write-Warning "CLI zip 上传异常: $($_.Exception.Message)"
+  } finally {
+    $fs2.Dispose(); $client2.Dispose()
+  }
+} else {
+  Write-Warning "未找到 CLI zip 包，已跳过: $cliZipPath"
 }
