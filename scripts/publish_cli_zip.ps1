@@ -16,7 +16,7 @@ $size = (Get-Item $zipPath).Length
 Write-Output ("CLI zip: {0} ({1} bytes)" -f $zipPath, $size)
 
 $changelog = [System.IO.File]::ReadAllText((Join-Path $repoRoot "CHANGELOG.md"), [System.Text.Encoding]::UTF8)
-$match = [regex]::Match($changelog, "(?s)## \[GUI & CLI $Version\].*?(?=\n## \[|\z)")
+$match = [regex]::Match($changelog, "(?s)## \[(?:GUI & CLI |GUI )?$Version\].*?(?=\n## \[|\z)")
 $body = if ($match.Success) { $match.Value.TrimEnd("`r", "`n") } else { "CnCoder v$Version" }
 
 # 创建或更新 release

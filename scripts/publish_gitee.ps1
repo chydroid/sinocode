@@ -30,7 +30,7 @@ Write-Output ("安装包: {0} ({1} bytes)" -f $exePath, $size)
 #（中文系统为 GBK/CP936）读取，而 CHANGELOG.md 是 UTF-8 无 BOM，二者不匹配会把中文读成乱码。
 $changelogPath = Join-Path $repoRoot "CHANGELOG.md"
 $changelog = [System.IO.File]::ReadAllText($changelogPath, [System.Text.Encoding]::UTF8)
-$match = [regex]::Match($changelog, "(?s)## \[$Version\].*?(?=\n## \[|\z)")
+$match = [regex]::Match($changelog, "(?s)## \[(?:GUI(?: & CLI)? )?$Version\].*?(?=\n## \[|\z)")
 $body = if ($match.Success) { $match.Value.TrimEnd("`r", "`n") } else { "CnCoder $Version" }
 
 # ── Helper：以 UTF-8 字节显式发送 JSON body（POST/PATCH），杜绝中文乱码 + 网关拦截 ──
