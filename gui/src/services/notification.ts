@@ -150,6 +150,9 @@ async function playSound(soundType: string): Promise<void> {
  *
  * 优先使用系统级通知（右下角弹出）+ 声音提醒
  * 如果系统通知不可用，降级为应用内 Toast 提醒
+ *
+ * 每次发送前主动向系统请求/确认通知权限，确保 Windows 上应用
+ * 在首次使用时被标记为允许发送通知。
  */
 export async function sendNotification(options: NotificationOptions): Promise<void> {
   const {
@@ -159,6 +162,13 @@ export async function sendNotification(options: NotificationOptions): Promise<vo
     sound = true,
     showPopup = true,
   } = options;
+
+  // 0. 先确保通知权限已被系统授予（首次会触发系统权限申请）
+  try {
+    await ensureNotificationPermission();
+  } catch {
+    // 权限请求失败不阻塞通知，继续尝试发送
+  }
 
   // 1. 播放声音（独立于系统通知）
   if (sound) {

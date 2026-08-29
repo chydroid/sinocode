@@ -18,7 +18,7 @@ pub async fn create_session(
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<Json<SessionInfo>, ApiError> {
     // 生成会话 ID
-    let session_id = uuid::Uuid::new_v4().to_string();
+    let session_id = cncoder_core::generate_session_id(None);
     let now = chrono::Utc::now();
 
     // 获取当前配置中的默认模型
@@ -68,6 +68,8 @@ pub async fn create_session(
         model: None,
         interrupt_reason: None,
         context_snapshot: None,
+        iteration_count: 0,
+        tool_call_decisions: std::collections::HashMap::new(),
     };
 
     // 序列化并保存到文件

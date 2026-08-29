@@ -246,7 +246,7 @@ pub use secrets_scan::{
 };
 pub use session::{Session, SessionConfig, SessionId, SessionSnapshot, SessionStatus};
 pub use session_log::{LogEntry, SessionConfigSnapshot, SessionLog, ToolCallSnapshot};
-pub use session_store::{CostAggregate, SessionData, SessionMetadata, SessionStore};
+pub use session_store::{generate_session_id, CostAggregate, SessionData, SessionMetadata, SessionStore};
 pub use skills::{
     Skill, SkillActivation, SkillManager, SkillParam, SkillTrigger, activate_skill,
     active_skills_prompt, create_builtin_skills, deactivate_skill, global_skill_manager,

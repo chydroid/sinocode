@@ -4,7 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.167）。
+> CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.168）。
+
+## [GUI & CLI 1.0.168] - 2026-08-29
+
+### CLI 修复
+- **`cncoder-server` 编译失败**：`handlers/session.rs` 中 `SessionData` 构造器遗漏 `iteration_count` 和 `tool_call_decisions` 字段，release build 报 `E0063`。补齐后全 crate 链编译通过。
+
+### 通用
+- **会话 ID 由 UUID 改为可读格式**：`generate_session_id()` 取代 `Uuid::new_v4().to_string()` 成为持久化会话 ID 的标准生成器，格式为 `{项目文件夹名}_{YYYYMMDDHHMMSS}`（本地时间，精确到秒），项目文件夹名取 `root_path` 的最后一段并过滤 Windows 非法文件名字符（`/\:*?"<>|` → `_`）。同一秒内同项目不会生成重复 ID；root_path 为空时退化为 `session_YYYYMMDDHHMMSS`。函数在 `cncoder-core::session_store` 模块公开，并导出到 crate 根 `cncoder_core::generate_session_id(Option<&Path>)`。**已替换的调用点**：CLI main.rs 全部 5 处、GUI lib.rs 全部 4 处、cncoder-server session handler 1 处、session_store.rs 测试 3 处。
+
+### GUI 新增
+- **设置窗口改为 Tab 页打开**：设置面板不再以独立模态窗口弹出，改为在 Editor Tab 栏以工具 Tab 形式打开（类似子智能体视图），与文件编辑区同层浏览。打开方式：`Ctrl+,` 快捷键、标题栏齿轮按钮、命令面板（`Ctrl+Shift+P` → "打开设置"）。实现：`Settings.tsx` 从右侧模态覆盖层改为普通容器组件，外层改为 `h-full w-full flex flex-col` 以填满 Tab 容器；`Editor.tsx` 新增 `toolComponent === "Settings"` 分支；`Layout.tsx` 移除 `Settings` 模态挂载，统一派发 `open-tool-tab` 事件；Tab 持久化逻辑过滤工具 Tab，避免下次启动恢复时出现空路径。
+- **语音输入主动申请麦克风权限**：点击输入框右侧麦克风按钮时，先通过 `navigator.mediaDevices.getUserMedia({ audio: true })` 主动触发系统原生权限弹窗，授权成功后再启动 Web Speech API 的 SpeechRecognition 识别会话，停止录音/识别结束/报错时正确释放 MediaStream（`getTracks().forEach(t => t.stop())`）归还资源。拒绝权限时 Toast 提示"麦克风权限被拒绝，请在系统隐私设置中允许本应用使用麦克风后重试"。
+- **系统通知主动申请权限**：每次发送系统通知（任务完成、等待用户交互）前，主动调用 `ensureNotificationPermission()` 向 Windows 请求通知权限，确保首次遇到通知场景时自动触发系统授权弹窗，而非只在应用启动时静默检查一次。权限授予后继续发送 `notification:notify`，被拒绝时静默降级为应用内右下角 Toast 弹窗。
+
+### GUI 调整
+- **任务进度条分割线细化**：聊天内容区底部 TaskProgressBar 上边线由 `border-border/60` 改为 `border-border/40`，同时下方输入区上边线也统一为 `border-border/40`，两条边线现在等细等灰，视觉更低调。
 
 ## [GUI & CLI 1.0.167] - 2026-08-29
 

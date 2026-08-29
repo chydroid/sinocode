@@ -4200,7 +4200,7 @@ async fn handle_save_session(session: &ReplSession) {
                 .iter()
                 .find(|m| m.role == "user")
                 .map(|m| truncate_str(&m.content.as_text(), 50));
-            let session_id = uuid::Uuid::new_v4().to_string();
+            let session_id = cncoder_core::generate_session_id(None);
             let now = chrono::Utc::now();
             let data = cncoder_core::session_store::SessionData {
                 id: session_id.clone(),
@@ -4274,7 +4274,7 @@ async fn handle_export_session(session: &ReplSession, args: &str) {
     let session_id = session
         .session_id
         .clone()
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        .unwrap_or_else(|| cncoder_core::generate_session_id(None));
     let now = chrono::Utc::now();
     let data = cncoder_core::session_store::SessionData {
         id: session_id,
@@ -6166,7 +6166,7 @@ async fn main_inner() -> anyhow::Result<()> {
     // 此处保存的快照在 REPL 正常退出前会通过 clear_snapshot() 清除；
     // 仅当进程异常终止（崩溃/被 kill）时快照才会残留，触发下次启动恢复。
     {
-        let sid = session.session_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let sid = session.session_id.clone().unwrap_or_else(|| cncoder_core::generate_session_id(None));
         let display_name = session.messages.first()
             .and_then(|m| match &m.content {
                 cncoder_models::types::MessageContent::Text(t) => Some(t.chars().take(80).collect::<String>()),
@@ -6466,7 +6466,7 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
     // 会话结束，自动保存到持久化存储（防止数据丢失）
     // 仅在 --no-save 未设置时保存
     if !session.messages.is_empty() && !session.no_save {
-        let session_id = session.session_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let session_id = session.session_id.clone().unwrap_or_else(|| cncoder_core::generate_session_id(None));
         match cncoder_core::session_store::SessionStore::default_path() {
             Ok(store) => {
                 let now = chrono::Utc::now();
@@ -6521,7 +6521,7 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
     // 会话结束，提取记忆到 DreamingEngine
     if !session.messages.is_empty() && !session.no_save {
         let mut dreaming = DreamingEngine::new(DreamingConfig::default(), &session.project_dir);
-        let session_id = uuid::Uuid::new_v4().to_string();
+        let session_id = cncoder_core::generate_session_id(None);
         let new_memories = dreaming.extract_from_session(&session.messages, &session_id);
         if !new_memories.is_empty() {
             println!("[Dreaming] 已从本次会话提取 {} 条记忆", new_memories.len());

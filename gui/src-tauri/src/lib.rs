@@ -1428,7 +1428,7 @@ async fn send_message(
     let session_id = {
         let mut sid = state.current_session_id.write().await;
         if sid.is_none() {
-            *sid = Some(uuid::Uuid::new_v4().to_string());
+            *sid = Some(cncoder_core::generate_session_id(None));
         }
         // R4.3e: 用 expect 带说明替代裸 unwrap，panic 时有清晰定位
         sid.clone().expect("current_session_id 已在上文初始化")
@@ -5827,7 +5827,7 @@ async fn set_config(
                 state.current_events.write().await.clear();
 
                 // 生成新的会话 ID
-                let new_session_id = uuid::Uuid::new_v4().to_string();
+                let new_session_id = cncoder_core::generate_session_id(None);
                 {
                     let mut sid = state.current_session_id.write().await;
                     *sid = Some(new_session_id.clone());
@@ -6804,7 +6804,7 @@ async fn new_session(
     }
 
     // 生成新会话 ID
-    let session_id = uuid::Uuid::new_v4().to_string();
+    let session_id = cncoder_core::generate_session_id(None);
     {
         let mut sid = state.current_session_id.write().await;
         *sid = Some(session_id.clone());
@@ -6847,7 +6847,7 @@ pub(crate) fn branch_session_data(
     source: &cncoder_core::session_store::SessionData,
     source_id: &str,
 ) -> cncoder_core::session_store::SessionData {
-    let new_id = uuid::Uuid::new_v4().to_string();
+    let new_id = cncoder_core::generate_session_id(None);
     let now = chrono::Utc::now();
     cncoder_core::session_store::SessionData {
         id: new_id,

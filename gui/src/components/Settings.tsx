@@ -306,60 +306,6 @@ export default function Settings({ onClose }: SettingsProps) {
   const [savedKey, setSavedKey] = useState<SettingKey | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("model");
 
-  // 设置面板宽度可拖拽调节（最小 520px，默认 702px = 增加35%）
-  // 宽度持久化：从 localStorage 恢复用户上次调节的宽度
-  const MIN_SETTINGS_WIDTH = 400;
-  const SETTINGS_WIDTH_KEY = "cncoder:settingsWidth";
-  const [settingsWidth, setSettingsWidth] = useState(() => {
-    try {
-      const saved = localStorage.getItem(SETTINGS_WIDTH_KEY);
-      if (saved) {
-        const w = parseInt(saved, 10);
-        if (!isNaN(w) && w >= MIN_SETTINGS_WIDTH) return w;
-      }
-    } catch { /* localStorage 不可用时回退默认值 */ }
-    return 496;
-  });
-  const settingsDragRef = useRef(false);
-  const settingsStartXRef = useRef(0);
-  const settingsStartWidthRef = useRef(MIN_SETTINGS_WIDTH);
-
-  const handleSettingsResizeStart = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    settingsDragRef.current = true;
-    settingsStartXRef.current = e.clientX;
-    settingsStartWidthRef.current = settingsWidth;
-    document.body.style.cursor = "col-resize";
-    document.body.style.userSelect = "none";
-  }, [settingsWidth]);
-
-  useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
-      if (!settingsDragRef.current) return;
-      // 面板在右侧，向左拖增大宽度
-      const delta = settingsStartXRef.current - e.clientX;
-      const newWidth = Math.max(MIN_SETTINGS_WIDTH, settingsStartWidthRef.current + delta);
-      setSettingsWidth(newWidth);
-    };
-    const handleMouseUp = () => {
-      if (!settingsDragRef.current) return;
-      settingsDragRef.current = false;
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-      // 拖拽结束时保存宽度到 localStorage
-      setSettingsWidth((w) => {
-        try { localStorage.setItem(SETTINGS_WIDTH_KEY, String(w)); } catch { /* ignore */ }
-        return w;
-      });
-    };
-    document.addEventListener("mousemove", handleMouseMove);
-    document.addEventListener("mouseup", handleMouseUp);
-    return () => {
-      document.removeEventListener("mousemove", handleMouseMove);
-      document.removeEventListener("mouseup", handleMouseUp);
-    };
-  }, []);
-
   // 编辑器：保存时自动格式化（纯前端 localStorage，不走后端 config）
   const [autoFormat, setAutoFormat] = useState(() => {
     try {
@@ -3442,38 +3388,9 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
-      {/* Backdrop */}
-      <div
-        className="absolute inset-0 bg-black/50 animate-fade-in"
-        onClick={onClose}
-      />
-
-      {/* Settings panel */}
-      <div
-        className="relative h-full bg-surface border-l border-border shadow-2xl flex flex-col animate-slide-in-right"
-        style={{ width: settingsWidth, maxWidth: "100%" }}
-      >
-        {/* 拖拽分隔条（左边缘，可调节面板宽度） */}
-        <div
-          className="absolute left-0 top-0 bottom-0 w-1.5 cursor-col-resize bg-transparent hover:bg-accent/30 transition-colors z-10"
-          onMouseDown={handleSettingsResizeStart}
-        />
-        {/* Header */}
-        <div className="flex items-center justify-between px-4 py-3 border-b border-border">
-          <span className="text-sm font-semibold text-text">设置</span>
-          <button
-            onClick={onClose}
-            className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
-            title="关闭"
-            aria-label="关闭"
-          >
-            <FiX className="w-4 h-4" />
-          </button>
-        </div>
-
-        {/* Body: sidebar + content */}
-        <div className="flex-1 flex overflow-hidden">
+    <div className="h-full w-full flex flex-col bg-surface">
+      {/* Body: sidebar + content */}
+      <div className="flex-1 flex overflow-hidden">
           {/* Left sidebar tabs */}
           <nav className="w-[140px] flex-shrink-0 border-r border-border py-2 overflow-y-auto">
             {TABS.map((tab) => (
@@ -3518,7 +3435,6 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             {config && !isLoading && renderTabContent()}
           </div>
         </div>
-      </div>
 
       {/* 提供商管理对话框 */}
       {showProviderDialog && (

@@ -14,14 +14,42 @@ use crate::error::{CoreError, CoreResult};
 use crate::session::{Session, SessionConfig, SessionSnapshot, SessionStatus};
 use crate::session_store_sqlite::SqliteIndex;
 use crate::agent::AgentLoopState;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use cncoder_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
+
+// =============================================================================
+// 会话 ID 生成
+// =============================================================================
+
+/// 生成人类可读的会话 ID：`{项目文件夹名}_{YYYYMMDDHHMMSS}`
+///
+/// - 项目文件夹名来自 `root_path` 的最后一段（根目录退化为 `"session"`）
+/// - 时间为本地时间，精确到秒
+/// - 项目名中的 Windows 非法文件名字符会被替换为 `_`，空字符串退化为 `"session"`
+pub fn generate_session_id(root_path: Option<&Path>) -> String {
+    let folder = root_path
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| {
+            s.chars()
+                .map(|c| match c {
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                    _ => c,
+                })
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "session".to_string());
+
+    let now = Local::now().format("%Y%m%d%H%M%S");
+    format!("{}_{}", folder, now)
+}
 
 // =============================================================================
 // 会话元数据
@@ -1467,7 +1495,7 @@ mod tests {
         let store = SessionStore::new(dir.path().to_path_buf());
 
         // 合法 UUID 应成功
-        let valid_uuid = uuid::Uuid::new_v4().to_string();
+        let valid_uuid = cncoder_core::generate_session_id(None);
         let path = store.session_file_path(&valid_uuid).unwrap();
         assert_eq!(
             path,
@@ -1582,7 +1610,7 @@ mod tests {
         let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
 
         // 使用同一 session_id 进行并发保存（必须是合法 UUID 格式）
-        let session_id = uuid::Uuid::new_v4().to_string();
+        let session_id = cncoder_core::generate_session_id(None);
 
         // 构造 N 个不同的 SessionData 变体（每个有不同 user/assistant 内容，便于验证完整性）
         let n = 8;
@@ -1677,7 +1705,7 @@ mod tests {
         let mut handles = Vec::new();
         for _ in 0..n {
             let store_clone = store.clone();
-            let session_id = uuid::Uuid::new_v4().to_string();
+            let session_id = cncoder_core::generate_session_id(None);
             let data = SessionData {
                 id: session_id.clone(),
                 title: None,
@@ -1723,7 +1751,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().to_path_buf());
 
-        let session_id = uuid::Uuid::new_v4().to_string();
+        let session_id = cncoder_core::generate_session_id(None);
         let mut data = SessionData {
             id: session_id.clone(),
             title: Some("v1".to_string()),

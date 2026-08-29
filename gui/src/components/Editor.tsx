@@ -25,6 +25,7 @@ const TaskTreeView = lazy(() => import("./TaskTreeView"));
 const GitPanel = lazy(() => import("./GitPanel"));
 const AgentViewPanel = lazy(() => import("./AgentViewPanel"));
 const ToolBrowser = lazy(() => import("./ToolBrowser"));
+const Settings = lazy(() => import("./Settings"));
 
 // 标签页类型
 type TabType = "file" | "tool";
@@ -628,14 +629,17 @@ export default function EditorPanel() {
   }, []);
 
   // 编辑器标签变化时持久化（打开标签 + 活动标签），供下次启动恢复；不保存正文内容
+  // 工具 Tab 不持久化（每次启动时通过用户操作重新打开）
   useEffect(() => {
     if (!hydratedRef.current) return;
     try {
+      const fileTabs = tabs.filter((t) => t.tabType !== "tool");
+      const activeIsTool = activeTab && tabs.find((t) => t.path === activeTab)?.tabType === "tool";
       localStorage.setItem(
         "cncoder:openTabs",
         JSON.stringify({
-          activeTab: activeTab || null,
-          tabs: tabs.map((t) => ({
+          activeTab: activeIsTool ? null : (activeTab || null),
+          tabs: fileTabs.map((t) => ({
             path: t.path,
             name: t.name,
             language: t.language,
@@ -1713,6 +1717,9 @@ export default function EditorPanel() {
                 )}
                 {currentTab.toolComponent === "ToolBrowser" && (
                   <ToolBrowser onClose={() => requestCloseTabs([currentTab.path])} />
+                )}
+                {currentTab.toolComponent === "Settings" && (
+                  <Settings onClose={() => requestCloseTabs([currentTab.path])} />
                 )}
               </div>
             </Suspense>

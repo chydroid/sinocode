@@ -1361,7 +1361,7 @@ const TaskProgressBar = memo(function TaskProgressBar({ agent }: { agent: AgentA
   return (
     <div
       ref={barRef}
-      className="shrink-0 border-t border-border/60 bg-surface z-10"
+      className="shrink-0 border-t border-border/40 bg-surface z-10"
     >
       <button
         type="button"
@@ -1523,6 +1523,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 语音输入状态（Web Speech API）
   const [isListening, setIsListening] = useState(false);
   const speechRecognitionRef = useRef<any>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
 
   // 提示词优化状态
   const [isOptimizing, setIsOptimizing] = useState(false);
@@ -1644,6 +1645,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     if (speechRecognitionRef.current && isListening) {
       console.log("[VoiceInput] 停止录音");
       speechRecognitionRef.current.stop();
+      // 释放麦克风资源
+      micStreamRef.current?.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
       return;
     }
 
@@ -1676,12 +1680,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     recognition.onerror = (event: any) => {
       console.error("[VoiceInput] onerror, error=", event.error, "message=", event.message ?? "");
       setIsListening(false);
+      // 出错时也释放麦克风资源
+      micStreamRef.current?.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
       if (event.error === "not-allowed") {
-        // 信息提示而非错误：这是引导用户授权的提示，不是失败；深黄底白字、
-        // 文案更详细、显示时长较默认 3000ms 长 50%（4500ms）
         toast(
           "info",
-          "需要麦克风权限才能使用语音输入。请点击浏览器地址栏左侧的麦克风图标，将权限改为“允许”后再次点击语音按钮重试。",
+          "麦克风权限被拒绝，请在系统隐私设置中允许本应用使用麦克风后重试。",
           4500
         );
       } else if (event.error !== "aborted" && event.error !== "no-speech") {
@@ -1693,18 +1698,36 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       console.log("[VoiceInput] onend, 录音会话结束");
       setIsListening(false);
       speechRecognitionRef.current = null;
+      // 释放麦克风资源
+      micStreamRef.current?.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
     };
 
-    try {
-      console.log("[VoiceInput] 调用 recognition.start()");
-      recognition.start();
-      speechRecognitionRef.current = recognition;
-      setIsListening(true);
-      console.log("[VoiceInput] 录音已启动, isListening=true");
-    } catch (e) {
-      console.error("[VoiceInput] recognition.start() 抛出异常:", e);
-      toast("error", `启动语音识别失败: ${e}`);
-    }
+    // 先主动请求系统麦克风权限（会弹出系统权限弹窗），成功后再启动识别
+    const startWithPermission = async () => {
+      try {
+        console.log("[VoiceInput] 请求麦克风权限...");
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        micStreamRef.current = stream;
+        console.log("[VoiceInput] 麦克风权限已授予，启动 recognition");
+        recognition.start();
+        speechRecognitionRef.current = recognition;
+        setIsListening(true);
+      } catch (err: any) {
+        console.error("[VoiceInput] 麦克风权限请求失败:", err?.name || err);
+        if (err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError") {
+          toast(
+            "info",
+            "麦克风权限被拒绝，请在系统隐私设置中允许本应用使用麦克风后重试。",
+            4500
+          );
+        } else {
+          toast("error", `无法访问麦克风: ${err?.message ?? err}`);
+        }
+      }
+    };
+
+    startWithPermission();
   }, [isListening]);
 
   // 组件卸载时停止语音识别
@@ -3710,7 +3733,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       </div>
       {/* 任务进度折叠条：吸附于聊天内容显示区域的最下一行（消息列表底部、输入框上方） */}
       <TaskProgressBar agent={agent} />
-      <div className="border-t border-border p-2">
+      <div className="border-t border-border/40 p-2">
         {/* 粘贴图像预览 */}
         {pastedImages.length > 0 && (
           <div className="flex flex-wrap gap-2 mb-2 p-2 bg-surface-active/50 rounded">

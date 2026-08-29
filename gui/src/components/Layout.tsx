@@ -12,7 +12,6 @@ import PluginManager from "./PluginManager";
 import Dashboard from "./Dashboard";
 import Terminal from "./Terminal";
 import SearchPanel from "./SearchPanel";
-import Settings from "./Settings";
 import { DiffViewer } from "./DiffViewer";
 import MemoryPanel from "./MemoryPanel";
 import TaskTreeView from "./TaskTreeView";
@@ -21,8 +20,6 @@ import ProblemsPanel, { type DiagnosticItem } from "./ProblemsPanel";
 import SymbolSearch from "./SymbolSearch";
 import AgentViewPanel from "./AgentViewPanel";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
-import { ErrorBoundary } from "./ErrorBoundary";
-import { toast } from "./Toast";
 import { useAgent } from "../hooks/useAgent";
 import { useI18n } from "../i18n";
 import type { SessionDetail, AppConfig } from "../types";
@@ -70,8 +67,6 @@ export default function Layout() {
   const [showSymbolSearch, setShowSymbolSearch] = useState(false);
   // 诊断列表（从 Editor 通过事件接收）
   const [diagnostics, setDiagnostics] = useState<DiagnosticItem[]>([]);
-  // 设置面板状态
-  const [settingsOpen, setSettingsOpen] = useState(false);
   // 命令面板状态
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
@@ -475,10 +470,10 @@ export default function Layout() {
         setCommandPaletteOpen(true);
         return;
       }
-      // Ctrl+, - 打开设置（始终触发）
+      // Ctrl+, - 打开设置（始终触发，在 Editor Tab 中打开）
       if (e.ctrlKey && e.key === ",") {
         e.preventDefault();
-        setSettingsOpen(true);
+        handleOpenToolTab("__tool__settings", "设置", "Settings");
         return;
       }
       // Ctrl+Shift+M - 切换纯交互模式（始终触发，即使焦点在输入框内）
@@ -590,10 +585,10 @@ export default function Layout() {
 
   // R16-DEEP-031: 监听全局"打开设置"事件，供 toast 操作按钮等触发
   useEffect(() => {
-    const handler = () => setSettingsOpen(true);
+    const handler = () => handleOpenToolTab("__tool__settings", "设置", "Settings");
     window.addEventListener("cncoder:open-settings", handler);
     return () => window.removeEventListener("cncoder:open-settings", handler);
-  }, []);
+  }, [handleOpenToolTab]);
 
   // 命令面板命令列表
   const paletteCommands: PaletteCommand[] = useMemo(
@@ -719,10 +714,10 @@ export default function Layout() {
         label: t("cmd.palette.open_settings"),
         shortcut: "Ctrl+,",
         group: t("cmd.palette.group.tool"),
-        action: () => setSettingsOpen(true),
+        action: () => handleOpenToolTab("__tool__settings", "设置", "Settings"),
       },
     ],
-    [t, handleToggleRightPanel, handleToggleFocusMode]
+    [t, handleToggleRightPanel, handleToggleFocusMode, handleOpenToolTab]
   );
 
   // 关闭非 chat 面板时：回退到 AI 面板（chat），保持右侧可见
@@ -792,7 +787,7 @@ export default function Layout() {
         onToggleDiffViewer={() => !dashboardVisible && !focusMode && setDiffViewerVisible(!diffViewerVisible)}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}
         onToggleFocusMode={handleToggleFocusMode}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => handleOpenToolTab("__tool__settings", "设置", "Settings")}
         fileTreeCollapsed={fileTreeCollapsed || focusMode}
         chatPanelCollapsed={rightPanelCollapsed}
         sessionHistoryActive={!rightPanelCollapsed && rightPanel === "sessionHistory"}
@@ -961,19 +956,6 @@ export default function Layout() {
         }}
         workingDir={config?.project_root || ""}
       />
-
-      {/* 设置面板 — 用 ErrorBoundary 隔离崩溃，避免整屏白屏/闪退 */}
-      {settingsOpen && (
-        <ErrorBoundary
-          onError={(error) => {
-            console.error("Settings 崩溃，已自动关闭:", error);
-            toast("error", `设置面板发生错误，已自动关闭：${error.message}`, 6000);
-            setSettingsOpen(false);
-          }}
-        >
-          <Settings onClose={() => setSettingsOpen(false)} />
-        </ErrorBoundary>
-      )}
 
       {/* 命令面板 */}
       <CommandPalette
