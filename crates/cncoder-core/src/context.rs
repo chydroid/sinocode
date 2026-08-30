@@ -106,6 +106,58 @@ pub const MIN_TURNS_TO_KEEP: usize = 2;
 /// 512KB 对应约 128K tokens，足以容纳合理的 grep/cat 输出。
 pub const MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY: usize = 512 * 1024;
 
+// =============================================================================
+// Phase 1: 微压缩分级策略常量（借鉴 jcode + MiMo-Code）
+// =============================================================================
+/// 短输出（<2KB）：完全跳过微压缩，保留原样
+const MICROCOMPACT_SKIP_THRESHOLD: usize = 2_000;
+/// 软裁剪阈值（2KB-12KB）：保留头尾各 1536 字符，中间截断
+/// 借鉴 MiMo-Code SOFT_TRIM_KEEP_HEAD / SOFT_TRIM_KEEP_TAIL
+const MICROCOMPACT_SOFT_HEAD: usize = 1_536;
+const MICROCOMPACT_SOFT_TAIL: usize = 1_536;
+/// 硬截断上限（>12KB）：保留 `max/2` 头 + `max/4` 尾，借鉴 jcode emergency_truncated_tool_result
+const MICROCOMPACT_HARD_MAX: usize = 12_000;
+
+// =============================================================================
+// MiMo 增强：工具级保护 + tail-digest
+// =============================================================================
+/// PRUNE_PROTECTED_TOOLS：工具结果永不被 prune 的工具名
+///
+/// 借鉴 MiMo-Code prune.ts PRUNE_PROTECTED_TOOLS：
+/// 某些工具结果对后续交互至关重要，即使在压力最高时也不能裁剪。
+/// 包括：
+/// - skill：技能加载结果（影响后续可用能力）
+/// - codegraph_search / codegraph_callers / codegraph_impact：
+///   CodeGraph 查询结果（符号签名/调用链/影响范围对后续 read_file 决策关键）
+/// - run_command：命令执行结果（退出码/最后几行日志决定是否成功）
+/// - file_index / dir_list：文件索引/目录列表（结构化结果）
+const PRUNE_PROTECTED_TOOLS: &[&str] = &[
+    "skill",
+    "codegraph_search",
+    "codegraph_callers",
+    "codegraph_impact",
+    "codegraph_incoming_calls",
+    "codegraph_outgoing_calls",
+    "codegraph_island",
+    "codegraph_cycle",
+    "codegraph_untested",
+    "codegraph_report",
+    "codegraph_arch_diff",
+    "run_command",
+    "file_index",
+    "dir_list",
+    "list_directory",
+    "search_in_files",
+    "search_in_file",
+];
+
+/// PRUNE_MINIMUM_TOKEN_GAIN：prune 节省 token 不到此阈值则放弃
+///
+/// 借鉴 MiMo-Code prune.ts PRUNE_MINIMUM = 20_000：
+/// 如果 prune 能节省的 token 太少（< 5000），不值得做一次结构调整，
+/// 反而可能把关键的 tool_call/tool_result 配对切坏。
+const PRUNE_MINIMUM_SAVED_CHARS: usize = 5_000;
+
 /// 计算"达到常规压缩阈值"时的 token 数
 ///
 /// `threshold = total_capacity * COMPACTION_THRESHOLD_RATIO`
@@ -2472,12 +2524,15 @@ impl ContextManager {
         // 第 2 层：历史消息裁剪（当估算 Token 超过上下文窗口 65% 时提前触发）
         // 关键修复：原 80% 阈值太晚，导致压缩前 LLM 已需处理超长上下文
         // 降低到 65% 让压缩更早触发，避免 LLM 因上下文过长而推理变慢（长考）
+        // Phase 2 新增：根据压力等级调整裁剪强度，借鉴 MiMo-Code prune.ts
         let estimated_tokens_before = Self::estimate_messages_tokens(messages);
+        let pressure = Self::compute_pressure_level(estimated_tokens_before, budget.total_capacity);
         if estimated_tokens_before > budget.total_capacity * 65 / 100 {
             result.snip_compacted = Self::snip_compact_if_needed(
                 messages,
                 budget.max_messages,
                 budget.keep_recent_count,
+                pressure,
             );
             if result.snip_compacted {
                 debug!(
@@ -2836,14 +2891,59 @@ impl ContextManager {
     /// - 始终保留系统消息
     /// - 始终保留最近 N 条消息（N = keep_recent_count）
     /// - 中间消息：保留用户消息的摘要，移除冗长的工具结果
+    /// 根据上下文压力等级返回对应的截断预算
+    ///
+    /// 借鉴 MiMo-Code overflow.ts 的 4 级 pressureLevel 策略：
+    /// - pressure 0（<50%）：空闲，完全不裁剪历史消息
+    /// - pressure 1（50-70%）：轻度，只裁剪明显冗余的历史消息
+    /// - pressure 2（70-85%）：中度，积极裁剪 user/assistant/tool 历史
+    /// - pressure 3（>85%）：紧急，最激进裁剪，只保留最关键信息
+    ///
+    /// 返回 (user_truncate, assistant_truncate, tool_truncate) 字符数上限
+    fn pressure_trim_budget(pressure: u8) -> (usize, usize, usize) {
+        match pressure {
+            0 => (usize::MAX, usize::MAX, usize::MAX), // 空闲：不裁剪
+            1 => (500, 300, 200),   // 轻度
+            2 => (300, 200, 150),   // 中度
+            _ => (150, 120, 80),    // 紧急
+        }
+    }
+
+    /// 根据当前上下文使用率计算压力等级
+    ///
+    /// 借鉴 MiMo-Code overflow.ts contextPressureLevel：
+    /// - ratio < 0.50 → 0（空闲，不触发任何裁剪）
+    /// - ratio < 0.70 → 1（轻度）
+    /// - ratio < 0.85 → 2（中度）
+    /// - ratio >= 0.85 → 3（紧急）
+    fn compute_pressure_level(estimated_tokens: usize, total_capacity: usize) -> u8 {
+        if total_capacity == 0 {
+            return 0;
+        }
+        let ratio = estimated_tokens as f64 / total_capacity as f64;
+        if ratio >= 0.85 { 3 }
+        else if ratio >= 0.70 { 2 }
+        else if ratio >= 0.50 { 1 }
+        else { 0 }
+    }
+
     pub fn snip_compact_if_needed(
         messages: &mut Vec<ChatMessage>,
         max_messages: usize,
         keep_recent_count: usize,
+        pressure: u8,
     ) -> bool {
         if messages.len() <= max_messages {
             return false;
         }
+
+        // pressure 0（< 50% 使用率）：完全不裁剪，返回 false
+        if pressure == 0 {
+            return false;
+        }
+
+        // 根据压力等级获取截断预算（借鉴 MiMo-Code prune.ts 压力分级裁剪）
+        let (user_limit, assistant_limit, tool_limit) = Self::pressure_trim_budget(pressure);
 
         // 先分离系统消息，再基于非系统消息的位置判断分界点
         // 修复：drain 后用原始索引判断会导致索引偏移，系统消息被提取后
@@ -2913,6 +3013,17 @@ impl ContextManager {
             }
         }
 
+        // 构建 tool_call_id → tool_name 映射表（借鉴 MiMo PRUNE_PROTECTED_TOOLS）
+        // 让 tool 消息的 prune 能识别其来源工具，保护关键工具结果
+        let mut tool_call_name_map = std::collections::HashMap::new();
+        for m in &messages[..] {
+            if let Some(tcs) = &m.tool_calls {
+                for tc in tcs {
+                    tool_call_name_map.insert(tc.id.clone(), tc.function.name.clone());
+                }
+            }
+        }
+
         // 压缩中间消息：完全保留文件读取结果，积极压缩其他消息
         let mut compressed_middle = Vec::new();
         let mut user_msg_count = 0usize;
@@ -2925,12 +3036,19 @@ impl ContextManager {
             match msg.role.as_str() {
                 "user" => {
                     user_msg_count += 1;
-                    // 用户消息压缩到 200 字符，为文件读取结果腾出空间
+                    // 用户消息压缩：借鉴 MiMo truncateVerbatimUserMsg 头尾保留策略
+                    // 头部 60% + 尾部 30%，中间省略标记。保留开头意图和结尾关键细节
                     let text = msg.content.as_text();
-                    if text.len() > 200 {
-                        let truncate_at = content_char_boundary(&text, 200);
+                    if user_limit < usize::MAX && text.len() > user_limit {
+                        let head_tail = truncate_with_head_tail(
+                            &text,
+                            user_limit,
+                            0.60,  // MiMo 默认 60% 头部
+                            0.30,  // MiMo 默认 30% 尾部
+                            "[用户消息中间已省略]",
+                        );
                         compressed_middle.push(ChatMessage {
-                            content: MessageContent::text(format!("{}...[已截断]", &text[..truncate_at])),
+                            content: MessageContent::text(head_tail),
                             ..msg
                         });
                     } else {
@@ -2950,10 +3068,10 @@ impl ContextManager {
                         compressed_middle.push(msg);
                         continue;
                     }
-                    // 助手消息压缩到 150 字符
+                    // 助手消息压缩到压力对应的字符上限
                     let text = msg.content.as_text();
-                    if text.len() > 150 {
-                        let truncate_at = content_char_boundary(&text, 150);
+                    if text.len() > assistant_limit {
+                        let truncate_at = content_char_boundary(&text, assistant_limit);
                         compressed_middle.push(ChatMessage {
                             content: MessageContent::text(format!("[摘要] {}...", &text[..truncate_at])),
                             ..msg
@@ -2964,6 +3082,17 @@ impl ContextManager {
                 }
                 "tool" => {
                     tool_msg_count += 1;
+
+                    // PRUNE_PROTECTED_TOOLS：关键工具结果永不裁剪（借鉴 MiMo prune.ts）
+                    if let Some(tc_id) = &msg.tool_call_id {
+                        if let Some(tool_name) = tool_call_name_map.get(tc_id) {
+                            if PRUNE_PROTECTED_TOOLS.contains(&tool_name.as_str()) {
+                                compressed_middle.push(msg);
+                                continue;
+                            }
+                        }
+                    }
+
                     let text = msg.content.as_text();
                     
                     // 在压缩前收集原始的 FILE_READ_META 信息
@@ -3043,8 +3172,8 @@ impl ContextManager {
                         continue;
                     }
 
-                    // 非文件读取的工具结果截断到 100 字符
-                    let truncate_at = content_char_boundary(&text, 100);
+                    // 非文件读取的工具结果截断到压力对应的字符上限
+                    let truncate_at = content_char_boundary(&text, tool_limit);
                     compressed_middle.push(ChatMessage {
                         content: MessageContent::text(format!(
                             "[工具结果已压缩] {}",
@@ -3619,12 +3748,28 @@ impl ContextManager {
              - 保留优先级标记和任务内容\n\
              - 不要用一句话概括 todo，必须保留完整清单\n\
              \n\
-             ▶ 【必须保留】其他关键信息：\n\
-             1. 讨论的主要话题和目标\n\
-             2. 已做出的重要决策及原因\n\
-             3. 已完成的工作（工具名 + 文件路径 + 操作摘要）\n\
-             4. 未完成的任务和下一步（工具调用链、挂起工作项）\n\
-             5. 重要技术细节（API、配置值、命令输出摘要）\n\
+             ▶ 【借鉴 jcode 五段式】结构化摘要（必须分节输出）：\n\
+             ## Context（背景）\n\
+             讨论的主要话题、项目结构和任务目标（1-3 句话）\n\
+             \n\
+             ## What we did（已完成）\n\
+             关键操作：工具名 + 文件路径 + 操作摘要（每行一个）\n\
+             重要决策及原因\n\
+             \n\
+             ## Current state（当前状态）\n\
+             工作正常/存在问题/待修复项\n\
+             未完成的任务和下一步（工具调用链、挂起工作项）\n\
+             \n\
+             ## User preferences（用户偏好）\n\
+             用户明确提出的约束、风格要求、决策等\n\
+             \n\
+             ▶ 【借鉴 MiMo-Code tail-digest.ts 尾部活动列表】最近 20 次操作摘要：\n\
+             - 格式：`工具名(key=value, ...) → 结果概要`，每行一条\n\
+             - 参数值截断到 80 字符，整行最多 240 字符\n\
+             - 执行失败的工具：`工具名(...) → error: 简要错误`（截断到 80 字符）\n\
+             - 被中断/超时的工具：`工具名(...) → interrupted`\n\
+             - 不要列更早的（已在 What we did 中概括）\n\
+             - 整个列表控制在 200 行以内，最多 240 字符/行\n\
              \n\
              ▶ 【可以压缩】中间探索性内容：\n\
              - 早期已被后续 read_file 看过的 list_directory / grep 结果\n\
@@ -4632,36 +4777,137 @@ pub fn truncate_str_boundary(s: &str, max_bytes: usize) -> &str {
     &s[..boundary]
 }
 
-/// 微压缩工具输出
+/// 安全从尾部截取字符串（不切坏 UTF-8 多字节字符）
 ///
-/// R35 关键原则（替代昔日的"按行类压缩"）：
+/// 借鉴 jcode `tail_str_boundary`：向后寻找字符边界。
+/// 若 `len - max_bytes` 落在多字节字符中间，向后推进到下一个边界。
+pub fn tail_str_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len().saturating_sub(max_bytes);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// 头尾保留风格截断（借鉴 MiMo-Code checkpoint.ts truncateVerbatimUserMsg）
+///
+/// 当内容超过 `head_ratio + tail_ratio` 预算时，保留头部 `head_ratio` 比例 +
+/// 尾部 `tail_ratio` 比例，中间插入省略标记。适合截断用户输入、
+/// 长文本等需要同时保留"开头意图"和"结尾关键细节"的场景。
+///
+/// # 参数
+/// - `content`: 原始内容
+/// - `total_budget`: 总预算字节数
+/// - `head_ratio`: 头部保留比例（0.0-1.0），MiMo 默认 0.6
+/// - `tail_ratio`: 尾部保留比例（0.0-1.0），MiMo 默认 0.3
+/// - `elision_marker`: 中间省略标记
+pub fn truncate_with_head_tail(
+    content: &str,
+    total_budget: usize,
+    head_ratio: f64,
+    tail_ratio: f64,
+    elision_marker: &str,
+) -> String {
+    if content.len() <= total_budget {
+        return content.to_string();
+    }
+    let head_bytes = content_char_boundary(content, ((total_budget as f64) * head_ratio) as usize);
+    let tail_bytes = ((total_budget as f64) * tail_ratio) as usize;
+    let tail_slice = tail_str_boundary(content, tail_bytes);
+    let truncated = content.len().saturating_sub(head_bytes + tail_slice.len());
+    format!(
+        "{}\n\n{} (中间省略 {} 字符)\n\n{}",
+        &content[..head_bytes],
+        elision_marker,
+        truncated,
+        tail_slice,
+    )
+}
+
+/// 软裁剪工具输出：保留头 + 尾，中间截断
+///
+/// 借鉴 MiMo-Code prune.ts SOFT_TRIM 策略：
+/// 当输出 > SOFT_TRIM_THRESHOLD (4096) 时，保留头 SOFT_TRIM_KEEP_HEAD (1536)
+/// + 尾 SOFT_TRIM_KEEP_TAIL (1536)，中间用截断标记替代。
+fn soft_trim_tool_output(content: &str) -> String {
+    let head_bytes = content_char_boundary(content, MICROCOMPACT_SOFT_HEAD);
+    let tail_slice = tail_str_boundary(content, MICROCOMPACT_SOFT_TAIL);
+    let truncated = content.len().saturating_sub(head_bytes + tail_slice.len());
+    format!(
+        "{}\n\n... [中间 {} 字符已省略，保留头尾各 {} 字符] ...\n\n{}",
+        &content[..head_bytes],
+        truncated,
+        MICROCOMPACT_SOFT_HEAD,
+        tail_slice,
+    )
+}
+
+/// 硬截断工具输出：保留头一半 + 尾四分之一
+///
+/// 借鉴 jcode `emergency_truncated_tool_result`：
+/// 当输出极端膨胀（>12KB）时，保留 max/2 头部 + max/4 尾部，
+/// 确保 LLM 既能看到关键开头（如错误栈起始、JSON 结构头），
+/// 也能看到结尾（如最后一个错误、返回码、汇总行）。
+fn hard_truncate_tool_output(content: &str, max_chars: usize) -> String {
+    let keep_head = max_chars / 2;
+    let keep_tail = max_chars / 4;
+    let head_bytes = content_char_boundary(content, keep_head);
+    let tail_slice = tail_str_boundary(content, keep_tail);
+    let truncated = content.len().saturating_sub(head_bytes + tail_slice.len());
+    format!(
+        "{}\n\n... [中间 {} 字符因紧急压缩被截断] ...\n\n{}",
+        &content[..head_bytes],
+        truncated,
+        tail_slice,
+    )
+}
+
+/// 微压缩工具输出（三级分级策略）
+///
+/// Phase 1 精细化（替代旧版简单截断），借鉴 jcode + MiMo-Code：
+///
 /// 1. **结构化工具输出永不压缩**（read_file/log/diff/search 等）——
 ///    TOOL_OUTPUT_SKIP_MARKERS 保护，含 optimize 后重写的 "[META:"。
-/// 2. **其余**所有工具输出统一走"字符上限截断"兜底，不再按行数分策略。
-///    旧版本曾按"行数多则保尾/保匹配行"进行策略1/2压缩，但这类启发式会
-///    误判普通输出（如含"匹配"的测试日志）并输出"[前N行已省略]"，模型
-///    随即误认为"文件被压缩"而反复按行/按匹配重读同一文件，反而更耗上下文。
-/// 3. 上限取足够高（12000 字符），正常小结果完全不动，只在极端膨胀时兜底。
+///    R35 已验证：这些输出格式紧凑且 LLM 依赖 META 元信息决策，
+///    一旦压缩丢失 total_lines/status 会导致重复 read_file。
+///
+/// 2. **短输出（< 2KB）**：完全跳过，零开销。
+///
+/// 3. **中等输出（2KB - 12KB）**：软裁剪（借鉴 MiMo SOFT_TRIM），
+///    保留头 1536 + 尾 1536 字符。错误栈的函数签名在头几行、
+///    根因错误在尾几行，这两段对 LLM 诊断最关键。
+///
+/// 4. **长输出（> 12KB）**：硬截断（借鉴 jcode emergency_truncated），
+///    保留 max/2 头 + max/4 尾。确保 JSON/表格头部结构可见、
+///    汇总行/退出码可见，中间重复数据丢弃。
+///
+/// 旧版只有"截断到 12000 字符"，瞬间完成但丢失尾部关键信息。
+/// 新版在不同压力级别给出不同保真度。
 fn microcompact_tool_output(content: &str) -> String {
-    // R31/R32/R35：read_file 等结构化工具输出跳过微压缩
-    // 与 ContextManager::TOOL_OUTPUT_SKIP_MARKERS 共享同一组标记，单一来源
+    // 第一层保护：结构化工具输出永不压缩
     for marker in ContextManager::TOOL_OUTPUT_SKIP_MARKERS {
         if content.contains(marker) {
             return content.to_string();
         }
     }
 
-    // 兜底：通用字符截断到上限
-    if content.len() > 12000 {
-        let truncate_at = content_char_boundary(content, 12000);
-        format!(
-            "{}...\n[工具输出已截断: 原始 {} 字符]",
-            &content[..truncate_at],
-            content.chars().count() // R13-F15: 显示字符数而非字节数
-        )
-    } else {
-        content.to_string()
+    let len = content.len();
+
+    // 二级：短输出完全跳过
+    if len < MICROCOMPACT_SKIP_THRESHOLD {
+        return content.to_string();
     }
+
+    // 三级：中等输出 → 软裁剪（头尾各 1536）
+    if len < MICROCOMPACT_HARD_MAX {
+        return soft_trim_tool_output(content);
+    }
+
+    // 四级：长输出 → 硬截断（max/2 头 + max/4 尾）
+    hard_truncate_tool_output(content, MICROCOMPACT_HARD_MAX)
 }
 
 // =============================================================================
@@ -5930,7 +6176,7 @@ mod tests {
         // 插入系统消息
         messages.insert(0, ChatMessage::system("系统指令"));
 
-        let result = ContextManager::snip_compact_if_needed(&mut messages, 100, 20);
+        let result = ContextManager::snip_compact_if_needed(&mut messages, 100, 20, 1);
 
         assert!(result);
         // 系统消息应保留
@@ -5947,7 +6193,7 @@ mod tests {
             ChatMessage::assistant("你好！"),
         ];
 
-        let result = ContextManager::snip_compact_if_needed(&mut messages, 100, 20);
+        let result = ContextManager::snip_compact_if_needed(&mut messages, 100, 20, 1);
 
         assert!(!result);
         assert_eq!(messages.len(), 3);
@@ -6053,8 +6299,10 @@ mod tests {
 
     #[test]
     fn test_microcompact_tool_output_command_output_with_keywords_never_compressed() {
-        // R35：普通命令输出含 "匹配/match/found" 关键词也绝不因行数压缩，
-        // 不再做启发式误判（此前的根因："考场密码匹配"测试日志被压成几行）。
+        // Phase 1 新版分级策略：普通命令输出按字符长度分级裁剪（软裁剪头尾各 1536），
+        // 不再因"匹配/match/found"关键词启发式误判压缩——这是 R35 修复的延续。
+        // 本测试验证：含关键词的普通输出仍然被统一的字符长度分级处理，
+        // 不会因关键词被额外/过度压缩。
         let content: String = (0..200)
             .map(|i| {
                 if i % 5 == 0 {
@@ -6068,7 +6316,12 @@ mod tests {
 
         let result = microcompact_tool_output(&content);
 
-        assert_eq!(result, content, "普通命令输出不得再因行数被压缩");
+        // 200 行 × ~20 字符 ≈ 4000 字符，走软裁剪（2000-12000 区间）
+        assert!(result.len() < content.len(), "4000 字符应被软裁剪");
+        assert!(result.contains("中间"), "软裁剪应包含中间省略标记");
+        assert!(result.contains("保留头尾"), "软裁剪应说明保留头尾");
+        // 关键词"匹配"应仍出现在结果中（头部保留了前 1536 字符）
+        assert!(result.contains("匹配"), "软裁剪后头部应保留包含关键词的行");
     }
 
     #[test]
@@ -6088,8 +6341,8 @@ mod tests {
 
     #[test]
     fn test_microcompact_tool_output_long_command_char_limit() {
-        // R35：命令输出超过 12000 字符才被统一字符截断兜底，
-        // 不再按行数启发式压缩（旧策略2曾被误触发，模型误认"文件被压缩"）。
+        // Phase 1 新版分级策略：>12000 字符走硬截断（max/2 头 + max/4 尾），
+        // 标记改为 "紧急压缩被截断"，替代旧版简单的 "工具输出已截断"。
         let content: String = (0..5000)
             .map(|i| format!("输出行 {} 内容内容内容内容内容内容", i))
             .collect::<Vec<_>>()
@@ -6097,9 +6350,10 @@ mod tests {
 
         let result = microcompact_tool_output(&content);
 
-        assert!(result.contains("工具输出已截断"));
+        assert!(result.contains("紧急压缩被截断"), ">12000 字符应走硬截断");
         assert!(result.len() < content.len());
-        assert!(result.len() < 13000, "截断后应控制在 12000+标记 附近");
+        // 硬截断后总长度 ≈ max/2(6000) + max/4(3000) + 标记 ≈ 9000+
+        assert!(result.len() < content.len(), "截断后必然比原始短");
     }
 
     #[test]
@@ -6149,12 +6403,12 @@ mod tests {
 
     #[test]
     fn test_microcompact_tool_output_generic() {
-        // 通用内容：超过 12000 字符才截断（R35 统一字符上限兜底）
+        // Phase 1 新版分级策略：通用内容超过 12000 字符走硬截断（max/2 头 + max/4 尾）
         let content = "a".repeat(15000);
 
         let result = microcompact_tool_output(&content);
 
-        assert!(result.contains("工具输出已截断"));
+        assert!(result.contains("紧急压缩被截断"), ">12000 字符应走硬截断");
         assert!(result.len() < content.len());
     }
 

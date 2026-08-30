@@ -4,6 +4,47 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.182] - 2026-08-30
+
+### 上下文压缩精细化（深度借鉴 jcode + MiMo-Code）
+
+**背景**：原压缩只有简单截断（瞬间完成），对比 jcode/MiMo-Code 的"花 2 分钟做 LLM 摘要"发现压缩规则粗糙、缺乏分级策略。本次从两个参考项目系统性借鉴了 8+ 个精细规则。
+
+#### Phase 1：微压缩分级策略（借鉴 jcode + MiMo-Code）
+
+原逻辑：`len > 12000 → 截断前 12000 + "工具输出已截断"`
+
+新逻辑（4 级保真度分级）：
+- 0 级：结构化输出（read_file/log/diff/search 等含 META 标记）→ **永不压缩**
+- 1 级：< 2KB 短输出 → **完全跳过**，零开销
+- 2 级：2KB - 12KB 中等输出 → **软裁剪**（借鉴 MiMo SOFT_TRIM），保留头 1536 + 尾 1536 字符，中间插入"[中间 N 字符已省略]"标记
+- 3 级：> 12KB 长输出 → **硬截断**（借鉴 jcode `emergency_truncated_tool_result`），保留 max/2 头 + max/4 尾，标记"[紧急压缩被截断]"
+
+新增辅助函数 `tail_str_boundary`（借鉴 jcode）——安全从尾部截取字符串，不切坏 UTF-8 多字节字符。
+
+#### Phase 2：Prune 压力分级 + 工具级保护（借鉴 MiMo-Code overflow.ts + prune.ts）
+
+**pressureLevel 升级为 4 级**（借鉴 MiMo overflow.ts contextPressureLevel）：
+- pressure 0（<50% 使用率）：**完全不裁剪**，快速 return
+- pressure 1（50-70%）：轻度裁剪，保留更多中间消息
+- pressure 2（70-85%）：中度裁剪，积极压缩 user/assistant/tool 历史
+- pressure 3（>85%）：紧急裁剪，只保留最精简信息
+
+每级有独立的 user/assistant/tool 字符截断预算，pressure 越高裁剪越积极。
+
+**PRUNE_PROTECTED_TOOLS 工具级保护列表**（借鉴 MiMo prune.ts）：skill、CodeGraph 全部查询工具（search/callers/impact/island/cycle 等）、run_command、file_index、list_directory、search_in_files 等关键工具结果**永不被裁剪**。通过 tool_call_id → tool_name 映射表识别来源工具后直接跳过。
+
+**truncateVerbatimUserMsg 风格 user 消息截断**（借鉴 MiMo checkpoint.ts）：从 head-only 截断改为**头尾保留**（60% 头部 + 30% 尾部 + 中间省略标记），保留用户意图和结尾关键细节。
+
+#### Phase 3+4：LLM 摘要模板精细化（借鉴 jcode 五段式 + MiMo-Code tail-digest）
+
+**jcode 五段式结构化摘要**：Context（背景）/ What we did（已完成）/ Current state（当前状态）/ User preferences（用户偏好）分节输出。
+
+**MiMo tail-digest 尾部活动列表**：最近 20 次工具调用摘要，每行格式 `工具名(key=value, ...) → 结果概要`，参数值截断到 80 字符、整行最多 240 字符，失败工具显示 `→ error:`、被中断工具显示 `→ interrupted`。
+
+**改动文件**：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs)（cncoder-core crate 唯一修改文件）
+**验证**：cargo check ✅ | cargo build --release ✅（8m38s）| 90 个 context 单元测试 ✅
+
 ## [CLI/GUI 1.0.178] - 2026-08-30
 
 ### R38/R39/R40 三大严重问题修复
