@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.185] - 2026-08-31
+
+### 交互/稳定修复
+
+- **右键菜单「停止生成」恢复 + Ctrl+Shift+S 全局快捷键**：此前右键菜单因 `agent.isRunning && session.id === activeSessionId` 条件过严（仅活动会话显示）被移除；现放宽为 `agent.isRunning` 只要会话有运行中的 agent 即显示。同时新增全局 Ctrl+Shift+S / Cmd+Shift+S 快捷键（阻止浏览器默认"另存为"），随时一键停止当前任务。（[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)）
+- **提供商编辑下拉框禁用修复**：大模型提供商编辑对话框内，提供商类型 `<select>` 被 `disabled={editingProvider !== null}` 锁住，编辑时无法切换提供商类型；移除该属性恢复可交互。（[Settings.tsx](file:///e:/develop/cncoder/gui/src/components/Settings.tsx)）
+- **思考过程 Markdown 渲染**：`ReasoningBlock` 组件此前使用纯文本输出思考内容，模型的 Markdown 格式（代码块、列表、加粗等）无法渲染导致可读性差；现使用 `MarkdownRenderer content={block} preprocess` 渲染，支持代码高亮与格式化。（[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)）
+
+### Agent / 工具协议修复
+
+- **InvalidTool UI 事件补发 + 死循环拦截**：模型返回不存在的工具名时，agent 内部会生成 tool_result 反馈并直接 transition_to(BuildingPrompt) 开始下一轮推理，但**从未给 UI 发送 ToolCallStarted/Finished 事件**，导致 UI 永远卡在 `has_tool_calls=true` 等待中，而 agent 已在新循环里——形成 UI 与 Agent 状态严重脱节。现对每个无效工具调用补发 ToolCallStarted + ToolCallFinished(success=false)，UI 正确渲染"工具不存在"卡片；同时新增 `all_invalid_tool_runs` 计数器，连续 ≥2 次全无效时注入包含可用工具列表的强纠正提示，连续 ≥3 次触发 Warning 事件并注入最终纠正，彻底阻断"has_tool_calls=true 但空转重试"死循环（之前 session_202608302350338400000.json 中 iteration 55-67 全轮空转即是此 bug）。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
+- **multi_file_edit 别名参数兼容**：schema `edits` 子项的 `required` 强制 `old_str`/`new_str`，模型使用 `old_string`/`new_string` 别名时被参数校验层直接拒绝（duration_ms=0）；`required` 置空 + executor 添加 `old_str`/`old_string`、`new_str`/`new_string`、`file_path`/`path` 别名回退即可命中。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs)）
+
 ## [CLI/GUI 1.0.184] - 2026-08-31
 
 ### 交互/稳定修复

@@ -2055,6 +2055,11 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub failed_retries: u32,
 
+    /// 所有工具调用均无效的连续次数（InvalidTool 全部被过滤后仍返回无效工具名）
+    /// 防止模型进入 "has_tool_calls=true 但全无效 → 空转重试 → has_tool_calls=true..." 死循环
+    #[serde(default)]
+    pub all_invalid_tool_runs: u32,
+
     /// Goal Gate 反应次数（模型声称完成但启发式判定未完成时注入续写提示）
     /// 借鉴 MiMo-Code 的 MAX_GOAL_REACT=12，超过后允许停止。
     /// 与 think_only_retries 等步骤级重试不同，Goal Gate 是任务级的，
@@ -2215,6 +2220,7 @@ impl Default for AgentLoopState {
             invalid_retries: 0,
             text_tool_call_retries: 0,
             failed_retries: 0,
+            all_invalid_tool_runs: 0,
             goal_gate_react_count: 0,
             task_retry_count: 0,
             task_gate_react_count: 0,
@@ -2663,6 +2669,7 @@ impl AgentLoop {
                 invalid_retries: 0,
                 text_tool_call_retries: 0,
                 failed_retries: 0,
+            all_invalid_tool_runs: 0,
                 goal_gate_react_count: 0,
                 task_retry_count: 0,
             task_gate_react_count: 0,
@@ -2806,6 +2813,7 @@ impl AgentLoop {
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
+            all_invalid_tool_runs: self.state.all_invalid_tool_runs,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
@@ -2871,6 +2879,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             invalid_retries: saved.invalid_retries,
             text_tool_call_retries: saved.text_tool_call_retries,
             failed_retries: saved.failed_retries,
+            all_invalid_tool_runs: saved.all_invalid_tool_runs,
             goal_gate_react_count: saved.goal_gate_react_count,
             task_retry_count: saved.task_retry_count,
                 task_gate_react_count: saved.task_gate_react_count,
@@ -8838,6 +8847,7 @@ think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
+            all_invalid_tool_runs: self.state.all_invalid_tool_runs,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
@@ -9065,6 +9075,7 @@ think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
+            all_invalid_tool_runs: self.state.all_invalid_tool_runs,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
@@ -9129,6 +9140,7 @@ think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
+            all_invalid_tool_runs: self.state.all_invalid_tool_runs,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
@@ -9184,6 +9196,7 @@ think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
+            all_invalid_tool_runs: self.state.all_invalid_tool_runs,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
@@ -10476,21 +10489,47 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
             // ── InvalidTool 兜底（对标 MiMo-Code InvalidTool）──
             // 未注册的工具调用直接生成错误反馈，不进入执行流程
+            // BUG-FIX: 原来 InvalidTool 只生成 tool_result 消息但不发 ToolCallStarted/Finished
+            // 事件给 UI，导致 UI 显示 has_tool_calls=true 但永远等不到工具执行结果，
+            // Agent 内部却已经 transition_to(BuildingPrompt) 开始下一轮 → UI 卡死。
+            // 现在给每个无效工具调用补发 ToolCallStarted + ToolCallFinished(success=false)，
+            // 让 UI 能正确渲染"工具不存在"卡片并与 Agent 内部状态对齐。
             let mut valid_tool_calls = Vec::new();
+            let names_list = self.executor.registry().names().join(", ");
             for tc in tool_calls {
                 if tc.function.name == "task" || self.is_tool_registered(&tc.function.name) {
                     valid_tool_calls.push(tc);
                 } else {
-                    // 工具不存在，生成 InvalidTool 风格的反馈
+                    // 工具不存在，生成 InvalidTool 风格的反馈 + UI 事件
                     warn!(
                         "工具 '{}' 不存在，生成 InvalidTool 反馈",
                         tc.function.name
                     );
+
+                    // BUG-FIX: 补发 UI 事件（ToolCallStarted/Finished）
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::ToolCallStarted {
+                            call_id: tc.id.clone(),
+                            tool_name: tc.function.name.clone(),
+                            arguments: tc.function.arguments.clone(),
+                        })
+                        .await;
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::ToolCallFinished {
+                            call_id: tc.id.clone(),
+                            tool_name: tc.function.name.clone(),
+                            success: false,
+                            duration_ms: 0,
+                        })
+                        .await;
+
                     let feedback = format!(
                         "工具 '{}' 不存在。请使用 list_tools 查看可用工具列表，\
                          或检查工具名拼写。可用工具包括: {}",
                         tc.function.name,
-                        self.executor.registry().names().join(", ")
+                        names_list
                     );
                     self.messages
                         .push(ChatMessage::tool_result(&tc.id, &feedback));
@@ -10498,11 +10537,68 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
 
             if valid_tool_calls.is_empty() {
-                // 所有工具调用都无效，回到 BuildingPrompt 让模型重新决策
-                warn!("所有工具调用都无效，回到 BuildingPrompt");
+                // 所有工具调用都无效，给模型注入强纠正提示 + UI 错误事件
+                self.state.all_invalid_tool_runs += 1;
+                warn!(
+                    "所有工具调用都无效（连续第 {} 次），回到 BuildingPrompt",
+                    self.state.all_invalid_tool_runs
+                );
+
+                // 发送 Error 事件通知 UI
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(format!(
+                        "所有工具调用均无效（第 {} 次）：模型返回的工具名均未在注册表中找到。可用工具包括: {}",
+                        self.state.all_invalid_tool_runs, names_list
+                    )))
+                    .await;
+
+                if self.state.all_invalid_tool_runs >= 3 {
+                    // 连续 3 次全无效 → 发 Warning 让 UI 显示，然后直接 return
+                    // run() 状态机将因后续推理不再产生 has_tool_calls 而正常收尾
+                    warn!(
+                        "模型连续 {} 轮返回全无效工具调用，继续循环但已注入强纠正",
+                        self.state.all_invalid_tool_runs
+                    );
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Warning(
+                            format!(
+                                "模型连续 {} 次返回不存在的工具名，已注入纠正提示并继续执行。若问题持续请检查模型提供商或切换模型。",
+                                self.state.all_invalid_tool_runs
+                            ),
+                        ))
+                        .await;
+                    self.state.all_invalid_tool_runs = 0;
+                    // 注入最终的强纠正：告知模型可用工具列表 + 强调不要返回无效工具
+                    let tool_list = self.executor.registry().names().join(", ");
+                    self.messages.push(ChatMessage::user(format!(
+                        "【最终纠正】你连续 3 次返回的工具名都不存在于可用工具列表中。\n\
+                         可用工具列表（请从中精确选择工具名）: {}\n\
+                         下次回复时，你必须使用上面列表中的实际工具名调用工具；\n\
+                         若确实不需要调用任何工具，请直接用中文文字回答用户，不要虚构工具名。\n\
+                         再次强调：你只有上面列出的工具可用，没有其他工具。",
+                        tool_list
+                    )));
+                    self.transition_to(AgentState::BuildingPrompt, None);
+                    return Ok(());
+                }
+
+                // 注入强纠正提示
+                self.messages.push(ChatMessage::user(format!(
+                    "【系统纠正】你上一轮返回的工具调用全部无效，这些工具名在可用工具列表中不存在。\n\
+                     可用工具列表（请从中选择）: {}\n\
+                     请务必使用上面列表中实际存在的工具名重新发起调用；\n\
+                     若不需要调用任何工具，请直接用文字回答用户。\n\
+                     连续 {} 次全无效后将强制终止任务。",
+                    names_list, self.state.all_invalid_tool_runs
+                )));
                 self.transition_to(AgentState::BuildingPrompt, None);
                 return Ok(());
             }
+
+            // 至少有一个有效工具调用 → 重置计数器
+            self.state.all_invalid_tool_runs = 0;
 
             let tool_calls = valid_tool_calls;
 
@@ -16532,6 +16628,7 @@ think_only_retries: self.state.think_only_retries,
 invalid_retries: self.state.invalid_retries,
 text_tool_call_retries: self.state.text_tool_call_retries,
 failed_retries: self.state.failed_retries,
+            all_invalid_tool_runs: self.state.all_invalid_tool_runs,
 goal_gate_react_count: self.state.goal_gate_react_count,
 task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,

@@ -3490,7 +3490,6 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     }));
                   }}
                   className="input w-full"
-                  disabled={editingProvider !== null}
                 >
                   {PROVIDER_GROUPS.filter(g => g.label !== "国际" || showInternationalModels).map(group => (
                     <optgroup key={group.label} label={group.label}>

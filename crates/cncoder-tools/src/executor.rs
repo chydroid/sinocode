@@ -5314,26 +5314,29 @@ async fn execute_multi_file_edit(
     let mut file_full_paths: Vec<std::path::PathBuf> = Vec::new();
 
     for (idx, edit) in edits.iter().enumerate() {
+        // R42-FIX: edits 子项也支持 file_path/path、old_str/old_string、new_str/new_string 别名，
+        // 与 edit_file 保持一致；否则模型用别名时会在 schema 校验层被拒（dur=0），
+        // 导致 multi_file_edit 从未到达 executor。
         let file_path = edit
-            .get("file_path")
+            .get("file_path").or_else(|| edit.get("path"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidArguments {
                 tool: "multi_file_edit".to_string(),
-                message: format!("edits[{}].file_path 缺失或非字符串", idx),
+                message: format!("edits[{}].file_path (或 path) 缺失或非字符串", idx),
             })?;
         let old_str = edit
-            .get("old_str")
+            .get("old_str").or_else(|| edit.get("old_string"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidArguments {
                 tool: "multi_file_edit".to_string(),
-                message: format!("edits[{}].old_str 缺失或非字符串", idx),
+                message: format!("edits[{}].old_str (或 old_string) 缺失或非字符串", idx),
             })?;
         let new_str = edit
-            .get("new_str")
+            .get("new_str").or_else(|| edit.get("new_string"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidArguments {
                 tool: "multi_file_edit".to_string(),
-                message: format!("edits[{}].new_str 缺失或非字符串", idx),
+                message: format!("edits[{}].new_str (或 new_string) 缺失或非字符串", idx),
             })?;
         if old_str.is_empty() {
             return Err(ToolError::InvalidArguments {

@@ -157,16 +157,18 @@ const ReasoningBlock = memo(
   }) {
     // 单段思考始终全量展开，不再按长度单独折叠。
     // 折叠统一由父级 ReasoningBlocks 在"完整思考过程结束后"整轮折叠。
+    // 内容用 MarkdownRenderer 渲染（支持思考里的列表/代码块/伪代码等），
+    // 但不启 enableSkillInstall（思考里不会有 skill:// 链接）。
     return (
       <div className="reasoning-block border-l-2 border-accent/40 pl-2.5 py-1 text-xs text-text-secondary bg-surface-active/40 rounded-r-md">
-        <div className="whitespace-pre-wrap break-words leading-[1.6]">
+        <div className="leading-[1.6]">
           {showCursor ? (
             <>
-              {stripEmptyLinkRefs(block)}
+              <MarkdownRenderer content={block} preprocess />
               <span className="streaming-cursor" />
             </>
           ) : (
-            stripEmptyLinkRefs(block)
+            <MarkdownRenderer content={block} preprocess />
           )}
         </div>
       </div>
@@ -2944,6 +2946,20 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     agent.stopInference();
   }, [activeSessionId, agent]);
 
+  // 全局快捷键 Ctrl+Shift+S：随时一键停止当前任务（代替 Tab 右键菜单中消失的"停止生成"）
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Ctrl+Shift+S (Windows/Linux) 或 Cmd+Shift+S (Mac)
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === "s" || e.key === "S")) {
+        // 阻止浏览器默认"另存为"
+        e.preventDefault();
+        if (agent.isRunning) handleStopInference();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [agent.isRunning, handleStopInference]);
+
   // 发送消息
   const handleSend = async () => {
     const trimmed = input.trim();
@@ -3950,8 +3966,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             <div className="px-3 py-1.5 text-xs text-text-tertiary border-b border-border">
               {t("chat.export.title").replace("{title}", tabContextMenu.session.title || "D")}
             </div>
-            {/* 停止生成选项 - 仅当该会话正在运行时显示 */}
-            {agent.isRunning && tabContextMenu.session.id === activeSessionId && (
+            {/* 停止生成选项 - 只要 agent 正在运行就显示（不限定 activeSessionId）*/}
+            {agent.isRunning && (
               <button
                 onClick={(e) => {
                   e.stopPropagation();

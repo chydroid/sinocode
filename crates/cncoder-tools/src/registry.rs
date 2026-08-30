@@ -650,13 +650,15 @@ impl ToolRegistry {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "file_path": {"type": "string", "description": "文件绝对路径"}, "path": {"type": "string", "description": "文件绝对路径"},
+                                "file_path": {"type": "string", "description": "文件绝对路径"}, "path": {"type": "string", "description": "文件绝对路径（别名: file_path）"},
                                 "old_str":  {"type": "string", "description": "要替换的旧内容（在所属文件内必须唯一匹配）"},
                                 "old_string":  {"type": "string", "description": "要替换的旧内容（别名: old_str）"},
                                 "new_str":  {"type": "string", "description": "替换后的新内容"},
                                 "new_string":  {"type": "string", "description": "替换后的新内容（别名: new_str）"}
                             },
-                            "required": ["old_str", "new_str"]
+                            // required 置空：executor 接受 old_str/old_string 与 new_str/new_string 别名；
+                            // 缺失参数时由 executor 给出清晰错误，避免参数校验层因别名被拒（dur=0）。
+                            "required": []
                         }
                     }
                 },
