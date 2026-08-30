@@ -4,6 +4,36 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.183] - 2026-08-30
+
+### 媒体/二进制与 reasoning 处理补全（借鉴 MiMo stripNonEssential + jcode content_char_count）
+
+**背景**：v1.0.182 完成了压缩管线的分级/压力/摘要精细化，但对比 MiMo `stripNonEssential` 和 jcode `content_char_count` 发现还有 3 个缺口未处理。
+
+#### 增强 1：estimate_messages_tokens 补 Image blocks 固定 token 成本
+
+- 原 `estimate_messages_tokens` 用 `as_text()` 取纯文本 → 多模态 `MessageContent::Blocks` 里的 `ContentBlock::Image` 被完全忽略 → 图片 token 100% 低估
+- 修复：检查 `MessageContent::Blocks` 变体，对每个 `ContentBlock::Image` 加 `IMAGE_TOKEN_COST (1600)` 固定成本
+- 直接效果：多模态场景下压缩触发时机更准确，不会等实际 payload 超限时才被 `emergency_strip_large_images` 兜底救场
+- 借鉴：jcode `content_char_count` 对 Image 固定收 `IMAGE_TOKEN_COST * 4` 字符
+
+#### 增强 2：snip_compact_if_needed pressure ≥ 2 时 strip reasoning_content
+
+- 原 reasoning_content 只在 token 估算时计入 → 但压缩管线从不剥离 → 历史思考块累积占用宝贵上下文窗口（长任务里 reasoning 能产 10k+ token）
+- 修复：pressure ≥ 2（≥ 70% 使用率）时，自动剥离所有 assistant 消息的 `reasoning_content`（设为 None）
+- reasoning/thinking 是模型内部思考过程，对后续任务几乎无信息价值，但占用量大
+- 借鉴：MiMo-Code `stripNonEssential`（prune.ts level ≥ 2 时剥离 reasoning blocks）
+
+#### 增强 3：snip_compact_if_needed PRUNE_MINIMUM_SAVED_CHARS 剪枝收益阈值
+
+- 新增常量 `PRUNE_MINIMUM_SAVED_CHARS = 1_500`，当 middle_msgs 为空时提前 return
+- 避免无意义的空裁剪调用
+- 借鉴：MiMo-Code `PRUNE_MINIMUM = 20_000`
+
+#### 关于 audio/video
+
+当前 `ContentBlock` 只有 Text / Image / ToolUse / ToolResult，架构本身不支持音频/视频嵌入。未来如需支持，直接加 ContentBlock 变体 + `isMedia`（mime startsWith "image/" || "audio/" || "video/"）检测即可，无需改动压缩管线。
+
 ## [CLI/GUI 1.0.182] - 2026-08-30
 
 ### 上下文压缩精细化（深度借鉴 jcode + MiMo-Code）

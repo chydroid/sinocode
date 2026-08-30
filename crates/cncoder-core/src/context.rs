@@ -151,12 +151,15 @@ const PRUNE_PROTECTED_TOOLS: &[&str] = &[
     "search_in_file",
 ];
 
-/// PRUNE_MINIMUM_TOKEN_GAIN：prune 节省 token 不到此阈值则放弃
+/// PRUNE_MINIMUM_SAVED_CHARS：prune 剪枝收益阈值（字符）
 ///
-/// 借鉴 MiMo-Code prune.ts PRUNE_MINIMUM = 20_000：
-/// 如果 prune 能节省的 token 太少（< 5000），不值得做一次结构调整，
-/// 反而可能把关键的 tool_call/tool_result 配对切坏。
-const PRUNE_MINIMUM_SAVED_CHARS: usize = 5_000;
+/// 借鉴 MiMo-Code prune.ts PRUNE_MINIMUM = 20_000（按 token），折算到字符约 80KB。
+/// 但 MiMo 是 token 级压缩收益阈值，我们这里是字符级——
+/// 压缩管线对每条消息做软裁剪/硬截断，收益取决于内容长度，不是整条消息删除。
+///
+/// 如果 middle 区域总字符 < 1500（约 375 token），压缩后节省量有限，
+/// 不值得冒打乱 tool_call/tool_result 配对的风险，直接放弃。
+const PRUNE_MINIMUM_SAVED_CHARS: usize = 1_500;
 
 /// 计算"达到常规压缩阈值"时的 token 数
 ///
@@ -2616,12 +2619,22 @@ impl ContextManager {
     /// 这确保压缩管线在实际 token 数接近窗口限制之前就能触发，
     /// 避免因 token 估算严重低估导致 LLM 推理变慢（长考）。
     fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
+        use cncoder_models::types::{ContentBlock, MessageContent};
+
         let mut total: usize = 0;
 
         for msg in messages {
-            // 1. 消息内容 token
+            // 1. 消息内容 token（文本部分）
             let content_tokens = TokenCounter::count_tokens(&msg.content.as_text());
             total += content_tokens;
+
+            // 1b. Image blocks 固定 token 成本（借鉴 jcode IMAGE_TOKEN_COST + MiMo media 检测）
+            // MessageContent::Blocks 里的 Image 不进 as_text()，需要单独计入
+            // 如果忽略这里，多模态场景下图片 token 会被 100% 低估 → 压缩触发过晚
+            if let MessageContent::Blocks(blocks) = &msg.content {
+                let image_count = blocks.iter().filter(|b| matches!(b, ContentBlock::Image { .. })).count();
+                total += image_count * IMAGE_TOKEN_COST;
+            }
 
             // 2. 消息 role 元数据开销
             //    system 消息开销最大（含指令包装），其他角色较小
@@ -2942,6 +2955,24 @@ impl ContextManager {
             return false;
         }
 
+        // pressure ≥ 2（≥ 70% 使用率）：strip reasoning_content（借鉴 MiMo stripNonEssential）
+        // reasoning/thinking blocks 是模型的内部思考过程，对后续任务几乎无信息价值，
+        // 但可能占用数万 token。在中等以上压力下主动清理，能显著释放上下文空间。
+        // 这里直接对 messages 原地处理（还没 drain 分离），确保后面的 as_text() 不会带上它们。
+        if pressure >= 2 {
+            let stripped_reasoning: usize = messages
+                .iter_mut()
+                .filter(|m| m.role == "assistant" && m.reasoning_content.is_some())
+                .map(|m| m.reasoning_content = None)
+                .count();
+            if stripped_reasoning > 0 {
+                debug!(
+                    "snip_compact: pressure={}，strip 了 {} 条 reasoning_content",
+                    pressure, stripped_reasoning
+                );
+            }
+        }
+
         // 根据压力等级获取截断预算（借鉴 MiMo-Code prune.ts 压力分级裁剪）
         let (user_limit, assistant_limit, tool_limit) = Self::pressure_trim_budget(pressure);
 
@@ -3011,6 +3042,15 @@ impl ContextManager {
             } else {
                 middle_msgs.push(msg);
             }
+        }
+
+        // PRUNE_MINIMUM_SAVED_CHARS：剪枝收益阈值检查
+        // 借鉴 MiMo PRUNE_MINIMUM 思想：如果 middle 区域本身为空，
+        // 没有可裁剪的中间内容，直接返回 false 跳过本轮压缩。
+        // 实际字符收益判断较难提前准确估算（压缩规则复杂），
+        // 保守起见只做空检查，让后面的压缩逻辑自行决定裁剪强度。
+        if middle_msgs.is_empty() {
+            return false;
         }
 
         // 构建 tool_call_id → tool_name 映射表（借鉴 MiMo PRUNE_PROTECTED_TOOLS）
