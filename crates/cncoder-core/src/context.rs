@@ -3717,6 +3717,40 @@ impl ContextManager {
                         }
                     }
 
+                    // R39-FIX(保留段有界化，防连续压缩循环)：recent 段此前是完整克隆，
+                    // read_file 等结构化工具输出受 microcompact skip_markers 保护不压缩，
+                    // 单条可达数万 token；keep_recent_count=20 条叠加后，压缩结果估算
+                    // token 仍超 80% 阈值 → BuildingPrompt 立即再触发压缩 → 1 分钟内
+                    // 连续 3 次后被强制截断丢弃任务目标（用户实测 16:21/16:22 三连压）。
+                    // 此处对保留段内非关键状态消息截断到上限（头部为主 + 尾部少量），
+                    // 摘要已覆盖历史细节，截断不损失关键信息。
+                    const MAX_RECENT_MSG_CHARS: usize = 2_000;
+                    for msg in recent.iter_mut() {
+                        let content = msg.content.as_text();
+                        let is_critical_state = content.contains("任务列表已更新")
+                            || (content.contains("[x]")
+                                && content.contains("[ ]")
+                                && content.contains("[~]"))
+                            || content.contains("[PLAN]")
+                            || content.contains("[TASK_TREE]");
+                        if is_critical_state {
+                            continue;
+                        }
+                        if content.chars().count() > MAX_RECENT_MSG_CHARS {
+                            let head: String =
+                                content.chars().take(MAX_RECENT_MSG_CHARS * 3 / 4).collect();
+                            let tail_start = content
+                                .chars()
+                                .count()
+                                .saturating_sub(MAX_RECENT_MSG_CHARS / 4);
+                            let tail: String = content.chars().skip(tail_start).collect();
+                            msg.content = MessageContent::text(format!(
+                                "{}\n\n[...中段已截断以控制上下文，完整内容见会话摘要...]\n\n{}",
+                                head, tail
+                            ));
+                        }
+                    }
+
                     let messages_len_before = messages.len();
 
                     // 用摘要替换历史消息

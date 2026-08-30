@@ -14116,6 +14116,54 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
             self.state.consecutive_compactions = 0;
 
+            // R39-FIX(强制截断保留任务目标)：此分支此前提前 return，既不注入
+            // "原始任务目标 + 压缩摘要"的强制续行提醒，也丢弃了摘要消息——
+            // 连续 3 次压缩后被强制截断时，模型只剩系统提示 + 2 条消息，
+            // 完全丢失任务目标（用户实测：16:22 三连压后 LLM 丢失任务目标）。
+            // 此处与正常压缩路径一致，注入确定性任务目标 + 进度摘要 + 压缩摘要。
+            let original_task_goal = self.effective_task_goal();
+            let progress_summary = self.generate_progress_summary();
+            let compacted_summary_text = self
+                .context
+                .compacted_summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| progress_summary.clone());
+            let mut forced_continue_msg = String::new();
+            if !original_task_goal.is_empty() {
+                forced_continue_msg.push_str(&format!(
+                    "=== 原始用户任务目标 ===\n{}\n\n",
+                    original_task_goal
+                ));
+            }
+            forced_continue_msg.push_str(&format!(
+                r#"<system-reminder>
+你的对话上下文因连续多次压缩后被强制截断（只保留系统提示与最近消息）。
+上面的"原始用户任务目标"是你最初收到的完整任务，作为硬性目标必须继续完成、不得偏离。
+以下是压缩前保留的进展摘要与系统进度摘要：
+
+=== 压缩前进展摘要 ===
+{}
+=== 压缩前进展摘要（结束） ===
+
+=== 系统确定性进度摘要 ===
+{}
+
+请根据以上"原始任务目标 + 压缩摘要 + 系统进度摘要 + 最近的工具结果"继续执行任务。
+不要因为"看不到之前的完整对话"就认为任务已经完成。
+特别注意：如果摘要、进度摘要或任务目标中提到了"待执行"、"计划执行"、"下一步"
+或任何挂起的工作项，你必须先执行它们，不能跳过。
+你最终的任务总结必须准确反映你本次为上述任务目标实际完成的工作，
+不得输出与任务目标无关的通用结束语。
+只有当你确认所有用户需求都已满足、所有代码修改都已验证成功后，才可以停止。
+</system-reminder>"#,
+                compacted_summary_text, progress_summary
+            ));
+            self.messages.push(ChatMessage::user(forced_continue_msg));
+            self.state.compaction_tolerance_remaining = 3;
+            self.stop_reminder_injected = false;
+
             // 压缩完成，回到 BuildingPrompt
             self.handle_event(AgentEvent::CompactionComplete).await?;
             return Ok(());

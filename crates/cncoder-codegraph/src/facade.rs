@@ -243,6 +243,15 @@ pub fn spawn_auto_sync_watcher(
     })
 }
 
+/// 进程级 CodeGraph 写锁：串行化全量索引/增量同步/单文件索引。
+///
+/// R38-FIX(并发写锁)：会话启动的后台全量索引、运行时自动监听同步线程、
+/// agent 工具触发的同步可能并发写同一个 SQLite 文件。虽有 WAL + busy_timeout，
+/// 但长事务（万文件全量索引）会令另一个写连接在 busy_timeout 后报
+/// "database is locked"（实测表现为 codegraph_search 等工具偶发失败、
+/// LLM 误判"索引损坏"）。此全局锁保证同一时刻只有一个写者。
+static CODEGRAPH_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl CodeGraph {
     /// 初始化新的 CodeGraph 项目
     ///
@@ -329,45 +338,48 @@ impl CodeGraph {
     // ── 索引与同步 ──
 
     /// 全量索引项目
-    ///
-    /// **注意**：此方法使用同步 IO，在异步上下文中调用时必须通过
-    /// `tokio::task::spawn_blocking` 包装。
-    pub fn index_all<F>(
-        &self,
-        on_progress: Option<F>,
-    ) -> CodeGraphResult<IndexResult>
-    where
-        F: FnMut(&IndexProgress),
-    {
-        let q = self.queries();
-        self.sync_engine().index_all(&q, &self.extraction_engine, on_progress)
-    }
+///
+/// **注意**：此方法使用同步 IO，在异步上下文中调用时必须通过
+/// `tokio::task::spawn_blocking` 包装。
+pub fn index_all<F>(
+    &self,
+    on_progress: Option<F>,
+) -> CodeGraphResult<IndexResult>
+where
+    F: FnMut(&IndexProgress),
+{
+    let _guard = CODEGRAPH_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let q = self.queries();
+    self.sync_engine().index_all(&q, &self.extraction_engine, on_progress)
+}
 
-    /// 增量同步
-    ///
-    /// **注意**：此方法使用同步 IO，在异步上下文中调用时必须通过
-    /// `tokio::task::spawn_blocking` 包装。
-    pub fn sync<F>(
-        &self,
-        on_progress: Option<F>,
-    ) -> CodeGraphResult<SyncResult>
-    where
-        F: FnMut(&IndexProgress),
-    {
-        let q = self.queries();
-        self.sync_engine().sync(&q, &self.extraction_engine, on_progress)
-    }
+/// 增量同步
+///
+/// **注意**：此方法使用同步 IO，在异步上下文中调用时必须通过
+/// `tokio::task::spawn_blocking` 包装。
+pub fn sync<F>(
+    &self,
+    on_progress: Option<F>,
+) -> CodeGraphResult<SyncResult>
+where
+    F: FnMut(&IndexProgress),
+{
+    let _guard = CODEGRAPH_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let q = self.queries();
+    self.sync_engine().sync(&q, &self.extraction_engine, on_progress)
+}
 
-    /// 索引指定文件列表
-    pub fn index_files(&self, rel_paths: &[String]) -> CodeGraphResult<usize> {
-        let q = self.queries();
-        let sync = self.sync_engine();
-        let mut total = 0;
-        for path in rel_paths {
-            total += sync.index_file(&q, &self.extraction_engine, path)?;
-        }
-        Ok(total)
+/// 索引指定文件列表
+pub fn index_files(&self, rel_paths: &[String]) -> CodeGraphResult<usize> {
+    let _guard = CODEGRAPH_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let q = self.queries();
+    let sync = self.sync_engine();
+    let mut total = 0;
+    for path in rel_paths {
+        total += sync.index_file(&q, &self.extraction_engine, path)?;
     }
+    Ok(total)
+}
 
     /// 启动文件监听器
     pub fn start_watcher(&mut self, options: WatchOptions) -> CodeGraphResult<()> {

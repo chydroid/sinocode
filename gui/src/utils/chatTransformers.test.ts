@@ -951,6 +951,28 @@ describe("appendEvents", () => {
     expect(result.streaming).toBeNull();
   });
 
+  it("R40 回归：中断总结（<interrupt-start>）不被 done 再前置 <summary-start> 标记", () => {
+    // 真实 stop_inference 场景：后端推送 <interrupt-start> 中断总结 + done 事件。
+    // done 分支此前只检查 <summary-start> 前缀，会给中断总结再前置 <summary-start>\n，
+    // 该标记被 splitSummaryContent 切入 leadIn 后在渲染时裸露显示（用户实测泄露）。
+    // 修复后不应注入，内容保持以 <interrupt-start> 开头。
+    const interruptSummary = "<interrupt-start>\n## ⚠ 用户手工中断\n\n任务在执行过程中被用户手工中断\n</interrupt-end>";
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "tool_call_started", tool_name: "read_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "read_file", success: true }),
+      makeEvent({ type: "inference_complete", content: interruptSummary }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants.length).toBeGreaterThanOrEqual(1);
+    const last = assistants[assistants.length - 1];
+    expect(last.content.trimStart().startsWith("<interrupt-start>")).toBe(true);
+    // 关键断言：done 未给中断总结前置 <summary-start>（标记泄露根因）
+    expect(last.content).not.toContain("<summary-start>");
+  });
+
   it("正常流式：inference_complete 内容已由 token 承载时不重复渲染", () => {
     // 正常流程中正文已通过 token 事件流式输出，inference_complete 只是标记，
     // 不应把完整正文再渲染一遍导致重复

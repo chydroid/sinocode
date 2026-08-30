@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.178] - 2026-08-30
+
+### R38/R39/R40 三大严重问题修复
+
+- **R38 CodeGraph 并发锁冲突修复（codegraph_search 偶发失败）**：会话启动的后台全量索引、运行时自动监听同步线程、agent 工具查询可能并发访问同一 SQLite 文件；虽有 WAL + busy_timeout，长事务（全量索引）仍会令其他连接报 "database is locked" → 工具失败 → LLM 误判"索引损坏"转而 grep 遍历。修复：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 新增进程级 `CODEGRAPH_WRITE_LOCK` 串行化 index_all/sync/index_files；[codegraph_tools.rs](file://e:/develop/cncoder/crates/cncoder-tools/src/codegraph_tools.rs) `open_codegraph` 对锁冲突错误最多重试 3 次（间隔 800ms）。
+- **R38 索引过期提示轰炸修复**：CodeGraph 运行时自动同步已保证"代码一改索引即更新"，"检测到项目文件变更，符号索引可能已过期"的 toast 已无意义且在 agent 编辑文件时反复弹出。修复：[useRepoMapInvalidation.ts](file://e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts) 不再弹提示，仅静默记录。
+- **R39 连续 3 次压缩丢任务目标修复（保留段有界化）**：LLM 压缩保留的"最近 20 条"是完整克隆，read_file 等结构化输出受 microcompact skip_markers 保护不压缩，单条可达数万 token；压缩后估算 token 仍超 80% 阈值 → 立即再触发压缩 → 1 分钟内连续 3 次后被强制截断（用户实测 16:21/16:22 三连压后 LLM 丢失任务目标）。修复一：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs) 保留段内非关键状态消息截断到 2000 字符（头部 3/4 + 尾部 1/4），todo/计划/任务树完整保留；修复二：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 强制截断分支此前提前 return 不注入任何任务目标与摘要（丢目标直接原因），现与正常压缩路径一致注入"原始任务目标 + 压缩摘要 + 系统进度摘要"强制续行消息 + 3 次压缩容忍。
+- **R40 中断总结 `<summary-start>` 标记泄露修复**：中断时后端发 `<interrupt-start>` 总结，前端 done 分支的注入条件只检查 `<summary-start>` 前缀，会给中断总结再前置 `<summary-start>\n`，被 `splitSummaryContent` 切入 leadIn 后渲染时裸露显示。修复：[chatTransformers.ts](file://e:/develop/cncoder/gui/src/utils/chatTransformers.ts) 两处注入点跳过 `<interrupt-start>` 前缀；[ChatPanel.tsx](file://e:/develop/cncoder/gui/src/components/ChatPanel.tsx) leadIn 渲染补 `stripSummaryMarkers` 双保险；新增 R40 回归测试。
+
 ## [CLI/GUI 1.0.177] - 2026-08-30
 
 ### 加强 CodeGraph 充分使用

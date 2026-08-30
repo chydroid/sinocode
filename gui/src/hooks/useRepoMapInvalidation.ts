@@ -1,6 +1,5 @@
 import { useEffect } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { invoke } from "@tauri-apps/api/core";
 import { toastApi } from "../components/Toast";
 import { useI18n } from "../i18n";
 
@@ -47,33 +46,16 @@ export function useRepoMapInvalidation(): void {
           console.warn("useRepoMapInvalidation: 无法监听事件", e);
         });
 
-    // 项目文件变更 → 提示刷新符号索引
+    // 项目文件变更 → 索引已由 CodeGraph 运行时自动监听增量同步保持新鲜
+    // （spawn_auto_sync_watcher：代码一改索引即自动增量更新），
+    // 因此不再弹出"索引可能已过期"提示，避免 agent 编辑文件时的提示轰炸。
+    // 仅静默记录，供调试。
     track(
-      listen<RepoMapInvalidatedPayload>("repo_map_invalidated", (_ev) => {
-        toastApi.withAction(
-          "info",
-          t("repoMap.stale"),
-          {
-            label: t("repoMap.refresh"),
-            onClick: () => {
-              invoke("codegraph_refresh")
-                .then((res) => {
-                  const started = res as { started: boolean; already_running?: boolean };
-                  if (started && started.started === false && started.already_running) {
-                    toastApi.info(t("repoMap.alreadyRunning"));
-                  }
-                })
-                .catch((err: unknown) => {
-                  toastApi.error(
-                    t("repoMap.refreshFailed", {
-                      err: (err as Error)?.message ?? String(err),
-                    }),
-                  );
-                });
-            },
-          },
-          6000,
-          "default",
+      listen<RepoMapInvalidatedPayload>("repo_map_invalidated", (ev) => {
+        console.debug(
+          "repo_map_invalidated (auto-sync 已处理):",
+          ev.payload.project_root,
+          ev.payload.paths?.length ?? 0,
         );
       }),
     );

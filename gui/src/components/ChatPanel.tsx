@@ -394,7 +394,8 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
         ) : isSummary && summaryParts ? (
           <>
             {summaryParts.leadIn && (
-              <MarkdownContent content={stripTaskStepMarkers(summaryParts.leadIn)} />
+              // R40-FIX：leadIn 也剥离 summary/interrupt 标记（双保险，防标记裸露显示）
+              <MarkdownContent content={stripSummaryMarkers(stripTaskStepMarkers(summaryParts.leadIn))} />
             )}
             <SummaryDivider />
             {/* 根据是否为中断总结显示不同的标题 */}

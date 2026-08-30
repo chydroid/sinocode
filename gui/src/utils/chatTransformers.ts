@@ -522,7 +522,14 @@ export function rebuildDisplayItemsFromEvents(
   // 陈述误判为总结；模型已输出该标志时不再重复注入。
   if (summaryAssistantIdx !== -1) {
     const last = items[summaryAssistantIdx];
-    if (last.type === "assistant" && !last.content.trimStart().startsWith("<summary-start>")) {
+    // R40-FIX(中断标记泄露)：已有 <summary-start> 或 <interrupt-start>（中断总结）
+    // 前缀时均不再注入，否则给中断总结前置 <summary-start> 会被 splitSummaryContent
+    // 切入 leadIn 并在渲染时裸露显示。
+    if (
+      last.type === "assistant" &&
+      !last.content.trimStart().startsWith("<summary-start>") &&
+      !last.content.trimStart().startsWith("<interrupt-start>")
+    ) {
       items[summaryAssistantIdx] = {
         ...last,
         content: `<summary-start>\n${last.content}`,
@@ -794,7 +801,13 @@ export function appendEvents(
               .find((i) => newItems[i].type === "assistant");
             if (lastAssistantIdx !== undefined) {
               const last = newItems[lastAssistantIdx];
-              if (last.type === "assistant" && !last.content.trimStart().startsWith("<summary-start>")) {
+              // R40-FIX(中断标记泄露)：中断总结（<interrupt-start>）已自带标志，
+              // 再前置 <summary-start> 会导致标记切入 leadIn 裸露显示，跳过注入。
+              if (
+                last.type === "assistant" &&
+                !last.content.trimStart().startsWith("<summary-start>") &&
+                !last.content.trimStart().startsWith("<interrupt-start>")
+              ) {
                 newItems[lastAssistantIdx] = {
                   ...last,
                   content: `<summary-start>\n${last.content}`,

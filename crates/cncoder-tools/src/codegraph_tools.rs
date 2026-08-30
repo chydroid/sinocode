@@ -443,6 +443,10 @@ pub fn register_codegraph_tools(registry: &ToolRegistry) -> ToolResult<()> {
 // =============================================================================
 
 /// 从工作目录打开 CodeGraph，未初始化时返回友好错误
+///
+/// R38-FIX(打开重试)：会话启动后台全量索引或自动增量同步进行中时，
+/// 新连接可能因 SQLite 锁短暂打开失败。此处最多重试 3 次（间隔 800ms），
+/// 避免工具偶发失败被 LLM 误判为"索引损坏"而放弃图谱走 grep。
 fn open_codegraph(working_dir: &str) -> Result<CodeGraph, String> {
     let root = PathBuf::from(working_dir);
     if !is_initialized(&root) {
@@ -450,7 +454,23 @@ fn open_codegraph(working_dir: &str) -> Result<CodeGraph, String> {
             "CodeGraph 未初始化。请先调用 codegraph_init 工具创建索引。".to_string(),
         );
     }
-    CodeGraph::open(&root).map_err(|e| format!("打开 CodeGraph 失败: {}", e))
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match CodeGraph::open(&root) {
+            Ok(cg) => return Ok(cg),
+            Err(e) => {
+                last_err = format!("打开 CodeGraph 失败: {}", e);
+                // 仅对疑似锁冲突的错误重试；其余（如文件缺失）直接返回
+                let lockish = e.to_string().to_lowercase().contains("locked")
+                    || e.to_string().to_lowercase().contains("busy");
+                if !lockish || attempt == 2 {
+                    return Err(last_err);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// 格式化单个节点为单行摘要
