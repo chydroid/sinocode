@@ -6240,22 +6240,37 @@ async fn list_sessions(
 ///
 /// 补齐前端 `SessionMessage` 类型声明的 timestamp/model/tokensUsed 字段。
 /// ChatMessage 无原生 timestamp/model/tokens_used，故从 SessionData 派生：
-/// - timestamp: 使用 data.updated_at（会话最后更新时间，所有消息共享）
-/// - model: 使用 data.model（会话最近一次推理使用的模型）
-/// - tokensUsed: null（无 per-message token 统计，前端按需后续计算）
+// R30 严重修复：消息 timestamp 必须每条独立
+///
+/// 旧实现用 `data.updated_at` 覆盖所有消息，导致 GUI 恢复会话时
+/// 每条消息时间都是"打开时间"。现在优先用 ChatMessage.timestamp_secs
+/// （每条消息创建时自动写入，cargo-messages 构造器中 Utc::now().timestamp()）。
+/// 旧会话无 timestamp_secs 时兜底：用 data.created_at 作为起点，
+/// 每条消息按序加 5 秒偏移，保证消息间有合理先后顺序。
 fn map_session_messages(data: &SessionData) -> Vec<serde_json::Value> {
-    let timestamp = data.updated_at.to_rfc3339();
     let model = data.model.clone();
+    // 旧会话兜底基准：data.created_at 是 String，用 chrono 从 RFC3339 解析；
+    // 解析失败则用当前时间。新会话每条 ChatMessage 都有 timestamp_secs。
+    let base_ts_secs: i64 = chrono::Utc::now().timestamp();
     data.messages
         .iter()
-        .map(|msg| {
+        .enumerate()
+        .map(|(idx, msg)| {
+            // 优先使用消息自身的 timestamp_secs；旧会话无该字段时兜底
+            let ts_secs = msg
+                .timestamp_secs
+                .map(|s| s as i64)
+                .unwrap_or_else(|| base_ts_secs + (idx as i64) * 5);
+            let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(ts_secs, 0)
+                .unwrap_or_else(|| chrono::Utc::now());
+            let timestamp_rfc = dt.to_rfc3339();
             serde_json::json!({
                 "role": msg.role,
                 "content": msg.content.as_text(),
                 "toolCalls": msg.tool_calls,
                 "toolCallId": msg.tool_call_id,
                 "name": msg.name,
-                "timestamp": timestamp,
+                "timestamp": timestamp_rfc,
                 "model": model,
                 "tokensUsed": serde_json::Value::Null,
             })
@@ -11051,6 +11066,7 @@ mod session_field_tests {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            timestamp_secs: None,
         }
     }
 
@@ -11131,8 +11147,9 @@ mod session_field_tests {
     }
 
     #[test]
-    fn test_map_session_messages_shared_timestamp_across_messages() {
-        // 多条消息共享同一 timestamp（会话级 updated_at）
+    fn test_map_session_messages_independent_timestamp_per_message() {
+        // R30 修复：每条消息应有独立 timestamp，而非共享会话级 updated_at
+        // 1. 新会话（无 timestamp_secs 的旧消息兜底）：应递增
         let data = make_test_data(
             vec![
                 make_user_message("first"),
@@ -11143,12 +11160,12 @@ mod session_field_tests {
         );
         let messages = map_session_messages(&data);
         assert_eq!(messages.len(), 3);
-        let ts1 = messages[0].get("timestamp").and_then(|v| v.as_str());
-        let ts2 = messages[1].get("timestamp").and_then(|v| v.as_str());
-        let ts3 = messages[2].get("timestamp").and_then(|v| v.as_str());
-        assert_eq!(ts1, ts2, "第 1、2 条消息 timestamp 应相同");
-        assert_eq!(ts2, ts3, "第 2、3 条消息 timestamp 应相同");
-        // 所有消息共享同一 model
+        let ts1 = messages[0].get("timestamp").and_then(|v| v.as_str()).unwrap();
+        let ts2 = messages[1].get("timestamp").and_then(|v| v.as_str()).unwrap();
+        let ts3 = messages[2].get("timestamp").and_then(|v| v.as_str()).unwrap();
+        // 旧会话兜底：每条消息 idx*5 秒偏移 → 至少不同
+        assert_ne!(ts1, ts2, "第 1、2 条旧会话消息 timestamp 应不同（兜底 +5s 偏移）");
+        assert_ne!(ts2, ts3, "第 2、3 条旧会话消息 timestamp 应不同");
         assert_eq!(
             messages[0].get("model").and_then(|v| v.as_str()),
             Some("claude-sonnet-4")

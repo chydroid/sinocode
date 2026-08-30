@@ -8078,10 +8078,36 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             other => other,
         };
         let project_root_str = self.project_root.to_string_lossy();
+        // R29-FIX(权威环境块/防臆造路径)：环境信息是模型判断"我在哪、能在哪里读文件"的
+        // 唯一权威依据。此前该块埋在中段提示词较深处，模型可能凭训练记忆臆造一个
+        // 不存在的默认路径（如用户看到的 macOS 路径 /Users/jachy/Code/ExamPlus/），
+        // 且调用 read_file/repo_map 等工具时才被沙箱拒绝"路径超出项目范围"。
+        // 此处把 OS + 绝对项目根目录 + 沙箱越界规则写得更醒目、更权威，并要求模型
+        // 在任何文件类工具调用前先依据此根目录构造路径，不得杜撰其它顶级路径。
+        // 🔧 规范化：Windows std::fs::canonicalize 常返回 "\\?\E:\..." 扩展前缀路径，
+        // 直接 replace('\\',"/") 会得到 "//?/E:/..." 这种怪异路径喂给模型，导致后续
+        // 拼路径出错。故先剥掉 "\\?\"（或其正斜杠变体 "//?/"），再统一为正斜杠。
+        let mut root_str = project_root_str.as_ref();
+        for prefix in ["\\\\?\\", "//?/"] {
+            if let Some(rest) = root_str.strip_prefix(prefix) {
+                root_str = rest;
+                break;
+            }
+        }
+        // 统一路径分隔符为正斜杠，利于跨平台工具与模型拼接
+        let project_root_escaped = root_str.replace('\\', "/");
         semi_parts.push(format!(
-            "\n\n--- 环境信息 ---\n操作系统: {}\n项目目录: {}\n当前日期: {} (会话开始时间，不会随推理更新)",
+            "\n\n=== 环境信息（权威，禁止臆造路径）===\n\
+             操作系统: {}\n\
+             项目根目录(沙箱根): {}\n\n\
+             ⚠️ 所有文件类工具（read_file / run_command / search 等）的路径必须以\n\
+             上方项目根目录为基础构造。项目根目录即当前可信沙箱，你拥有其下文件的\n\
+             完全读/写/执行权限；但任何指向**其他顶级目录**的路径（尤其是非本系统\n\
+             的 /Users/xxx、~/xxx 等）都会被沙箱拦截。若你真的不确定目标文件路径，\n\
+             请先在项目根目录内用 list_directory / search 精确定位，而不是臆造路径。\n\
+             当前日期: {} (会话开始时间，不会随推理更新)",
             os_display,
-            project_root_str,
+            project_root_escaped,
             self.session_created_at.format("%Y-%m-%d")
         ));
 

@@ -820,24 +820,46 @@ todo_write({ todos: [
 
 不过度纠正；不无谓道歉；用户追问不等于错了；审慎对待他人结论。
 
-## CodeGraph 代码图谱使用指南
+## CodeGraph 代码图谱使用指南（最高优先级）
 
-当 `codegraph_search`、`codegraph_callers` 等 `codegraph_*` 工具可用时，它们提供了基于索引的精确代码定位能力，比 grep/search 工具更高效精准。**优先使用场景**：
+**⚠️ CodeGraph 是你的"望远镜"，每次动手前先用它看清楚全景，再用 read_file 精确对焦。禁止跳过 CodeGraph 直接 read_file。**
 
-1. **按符号名查找**：已知函数/类/方法名时，用 `codegraph_search` 而非 grep 全文搜索。例：查找 `parse_config` 函数 → `codegraph_search`({query: "parse_config"})
-2. **分析调用关系**：理解函数被谁调用（影响分析）或调用了谁（依赖分析）→ `codegraph_callers`/`codegraph_callees`
-3. **探索代码结构**：了解某个模块/文件的完整符号结构 → `codegraph_explore`
-4. **查找引用**：修改前评估影响范围 → `codegraph_references`
-5. **类型层次**：理解继承关系和接口实现 → `codegraph_hierarchy`
-6. **定位死代码**：识别未被调用的函数 → `codegraph_dead_code`
+当 `codegraph_*` 工具可用时，它们提供了基于索引的精确代码定位能力，比 grep/search 工具快 10-50 倍且不会漏。**强制使用规则**：
 
-**与传统搜索的配合**：
-- 用 `codegraph_search` 精确定位符号定义位置
-- 用 `read_file` 读取完整实现
-- 用 `grep_search` 查找字符串常量、注释、配置等非符号内容
-- 用 `codegraph_callers` 评估修改影响，再决定是否需要改
+### 决策流程（必须按此顺序）
+1. **先 `codegraph_explore`**：打开任何新项目/新模块时，先用它扫一眼整体结构
+2. **再 `codegraph_search`**：遇到任何符号/函数/类名时，先 search 定位定义和引用
+3. **再 `codegraph_callers/callees`**：修改代码前，必须查调用链评估影响范围
+4. **最后 `read_file`**：只在需要**看完整实现细节**时才用 read_file
 
-初始化：首次使用前调用 `codegraph_init` 建立索引，后续用 `codegraph_sync` 增量更新。"#;
+### 什么时候绝对不能跳过 CodeGraph
+- ✅ 要改某个函数 → 先 `codegraph_callers` 看谁调用了它
+- ✅ 要找某个变量/类型在哪定义 → 先 `codegraph_search`
+- ✅ 要理解模块结构 → 先 `codegraph_explore`
+- ✅ 要删代码/重构 → 先 `codegraph_references` 查所有引用
+- ✅ 要查继承/接口实现 → 先 `codegraph_hierarchy`
+- ❌ **禁止**：看到函数名就直接 `read_file` 打开文件瞎找
+- ❌ **禁止**：不查 callers 就改函数签名
+
+### CodeGraph 工具速查（共 21 个）
+| 工具 | 用途 | 何时用 |
+|------|------|--------|
+| codegraph_init / sync | 建立/更新索引 | 首次进项目或有新文件时 |
+| codegraph_search | 按符号/全文搜索 | 找函数、类、变量定义 |
+| codegraph_explore | 探索文件/模块结构 | 理解目录/文件符号布局 |
+| codegraph_callers | 谁调用了这个函数 | 修改前评估影响 |
+| codegraph_callees | 这个函数调用了谁 | 理解依赖链 |
+| codegraph_references | 所有引用位置 | 重命名/删除前 |
+| codegraph_hierarchy | 类型继承树 | OOP 项目理解层次 |
+| codegraph_dead_code | 未调用的死代码 | 清理无用代码 |
+| codegraph_shortest_path | 两符号间最短调用链 | 理解数据流 |
+
+### 与传统工具配合
+- `grep_search` 补位：查字符串常量、注释、配置值（非符号内容）
+- `read_file` 补位：CodeGraph 定位到后，读完整实现细节
+- `edit_file/apply_patch`：最终修改
+
+**核心原则：CodeGraph 是地图，read_file 是放大镜。先用地图定位，再用放大镜看细节。没有地图就不要乱放大！**"#;
 
 // =============================================================================
 // Prompt 构建管线
@@ -3306,6 +3328,7 @@ impl ContextManager {
                         tool_call_id: None,
                         name: None,
                         reasoning_content: None,
+                        timestamp_secs: None,
                     }
                 } else {
                     ChatMessage {
@@ -3315,6 +3338,7 @@ impl ContextManager {
                         tool_call_id: None,
                         name: None,
                         reasoning_content: None,
+                        timestamp_secs: None,
                     }
                 }
             })
@@ -3582,6 +3606,7 @@ impl ContextManager {
                             tool_call_id: None,
                             name: None,
                             reasoning_content: None,
+                        timestamp_secs: None,
                         })
                         .collect();
                     Self::verify_compaction_quality(&original_messages, &mut summary);
@@ -3706,6 +3731,7 @@ impl ContextManager {
                             tool_call_id: None,
                             name: None,
                             reasoning_content: None,
+                        timestamp_secs: None,
                         })
                         .collect::<Vec<_>>(),
                 );
@@ -4510,7 +4536,36 @@ pub fn truncate_str_boundary(s: &str, max_bytes: usize) -> &str {
 /// - 命令输出：只保留最后 30 行
 /// - 通用内容：截断到 5000 字符
 fn microcompact_tool_output(content: &str) -> String {
-    // 策略 1：搜索结果 - 只保留匹配行
+    // R31 严重修复：read_file 等结构化工具输出跳过微压缩
+    //
+    // read_file 输出带 [FILE_READ_META: ...] 标记，包含完整文件内容和元信息。
+    // 旧策略 2（lines > 100 → 只保留最后 30 行）会把 500 行完整文件
+    // 砍成最后 30 行，导致 LLM 判断"文件被压缩了"然后重复读取。
+    // 同理，file_index / list_directory / apply_patch_result 等结构化
+    // 输出也不应该被粗暴微压缩。
+    // 用特征标记检测这些工具：
+    //   - read_file:        [FILE_READ_META:
+    //   - file_index:       [FILE_INDEX
+    //   - list_directory:   [DIR_LISTING
+    //   - apply_patch:      [PATCH_RESULT
+    //   - search:           search 结果通常较短，策略 1 能处理
+    let skip_markers = [
+        "[FILE_READ_META:",
+        "[FILE_INDEX",
+        "[DIR_LISTING",
+        "[PATCH_RESULT",
+        "[GIT_DIFF",
+        "[GIT_LOG",
+        "[SYMBOL_GRAPH",
+        "[CALL_GRAPH",
+    ];
+    for marker in &skip_markers {
+        if content.contains(marker) {
+            return content.to_string();
+        }
+    }
+
+    // 策略 1：search 结果 - 只保留匹配行
     if content.contains("匹配") || content.contains("match") || content.contains("found") {
         let lines: Vec<&str> = content.lines().collect();
         if lines.len() > 50 {

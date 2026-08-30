@@ -313,6 +313,16 @@ pub struct ChatMessage {
     /// DeepSeek 推理内容（reasoning_content，仅 assistant 角色）；Ecloud 聚合平台的 reasoning 经 alias 并入
     #[serde(default, alias = "reasoning")]
     pub reasoning_content: Option<String>,
+
+    /// R30 严重修复：消息创建时间戳（Unix 秒）。
+    ///
+    /// GUI 版本恢复会话历史时，若此缺失，每条消息的时间都会变成"打开时间"
+    /// （前端用 new Date() 兜底），导致用户看不到消息真实的创建先后。
+    /// 所有 ChatMessage 构造器（user/system/assistant/tool/assistant_with_tools）
+    /// 都会自动写入 Utc::now().timestamp()；反序列化旧会话无该字段时自动填 None
+    /// （serde default 兼容），GUI 再兜底显示即可。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_secs: Option<u64>,
 }
 
 // 自定义 Serialize：修复空 content 序列化问题
@@ -339,7 +349,8 @@ impl Serialize for ChatMessage {
             .is_some_and(|tcs| !tcs.is_empty());
         let should_null_content = self.role == "assistant" && has_tool_calls && self.content.is_empty();
 
-        let mut state = serializer.serialize_struct("ChatMessage", 6)?;
+        // R30：字段数从 6 增至 7（加 timestamp_secs）；保持为 None 时不输出
+        let mut state = serializer.serialize_struct("ChatMessage", 7)?;
         state.serialize_field("role", &self.role)?;
 
         if should_null_content {
@@ -360,6 +371,9 @@ impl Serialize for ChatMessage {
         if self.reasoning_content.is_some() {
             state.serialize_field("reasoning_content", &self.reasoning_content)?;
         }
+        if self.timestamp_secs.is_some() {
+            state.serialize_field("timestamp_secs", &self.timestamp_secs)?;
+        }
 
         state.end()
     }
@@ -374,6 +388,7 @@ impl Default for ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
         }
     }
 }
@@ -388,6 +403,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
         }
     }
 
@@ -400,6 +416,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
         }
     }
 
@@ -412,6 +429,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
         }
     }
 
@@ -424,6 +442,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
         }
     }
 
@@ -436,6 +455,7 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.into()),
             name: None,
             reasoning_content: None,
+            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
         }
     }
 
@@ -466,6 +486,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
         }
     }
 

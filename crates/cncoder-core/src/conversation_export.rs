@@ -815,6 +815,7 @@ mod tests {
                     tool_call_id: None,
                     name: None,
                     reasoning_content: None,
+                        timestamp_secs: None,
                 },
                 ChatMessage {
                     role: "assistant".to_string(),
@@ -826,6 +827,7 @@ mod tests {
                     tool_call_id: None,
                     name: None,
                     reasoning_content: None,
+                        timestamp_secs: None,
                 },
             ],
             message_count: 2,

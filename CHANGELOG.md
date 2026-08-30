@@ -4,6 +4,38 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.175] - 2026-08-30
+
+### R30 严重修复：GUI 恢复会话时所有消息时间戳重置为"打开时间"
+
+**根因**：两层问题叠加
+- 数据层：`ChatMessage` 结构体缺失 `timestamp_secs` 字段，消息创建时不记录真实创建时间
+- 展示层：`map_session_messages` 硬编码所有消息共享 `data.updated_at`（会话最后更新时间），导致 GUI 恢复任何旧会话时每条消息时间都变成当前打开时间
+
+**修复**：
+- `ChatMessage` 新增 `timestamp_secs: Option<u64>` 字段，所有构造器（user/system/assistant/tool/assistant_with_tools 等）自动写入 `chrono::Utc::now().timestamp() as u64`
+- `map_session_messages` 改为优先读取每条消息独立 `timestamp_secs`，旧会话无该字段时用 `Utc::now() + idx*5s` 兜底，保证消息间有合理先后顺序
+- 全仓库 12 处 ChatMessage 字面量初始化补全 `timestamp_secs` 字段
+
+### R31 严重修复：read_file 输出被 microcompact 灾难性截断导致 LLM 重复读取
+
+**根因**：`microcompact_tool_output` 策略 2 对所有 tool 输出一刀切——超过 100 行就只保留最后 30 行。500 行完整文件被砍成最后 30 行，LLM 收到残缺内容后判断"文件被压缩了"，然后反复发起 read_file 重新读取。
+
+**修复**：在 `microcompact_tool_output` 函数入口新增结构化工具输出跳过检测（skip_markers），识别 `[FILE_READ_META:`、`[FILE_INDEX`、`[DIR_LISTING`、`[PATCH_RESULT`、`[GIT_DIFF`、`[SYMBOL_GRAPH`、`[CALL_GRAPH` 等标记，带这些标记的工具输出直接跳过微压缩，保持完整。
+
+### CodeGraph 强制优先级升级
+
+将系统提示中的 CodeGraph 指南从"可选参考"升级为强制优先级规则：
+- 决策流程：先 `codegraph_explore` → 再 `codegraph_search` → 再 `codegraph_callers/callees` → 最后才 `read_file`
+- 禁止行为：看到函数名就直接 read_file 打开文件瞎找；不查 callers 就改函数签名
+- 新增工具速查表和场景对照表
+
+### 改进：CLI 可信沙箱启动确认 + 环境信息权威注入
+
+- CLI 启动时交互式终端无条件弹"可信沙箱启动确认"，展示操作系统、绝对工作目录、沙箱完全权限
+- 系统提示新增权威环境信息块（`=== 环境信息（权威，禁止臆造路径）===`），明令禁止杜撰 `/Users/xxx` 等非本机路径
+- 修复模型凭空捏造 `~/.local/...` 路径导致沙箱拦截的问题
+
 ## [CLI/GUI 1.0.174] - 2026-08-30
 
 ### 严重修复：上下文压缩后仍可能"立即结束任务并输出与任务无关的旧总结"

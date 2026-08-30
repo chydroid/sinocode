@@ -189,6 +189,7 @@ mod tests {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+                        timestamp_secs: None,
         }
     }
 
@@ -200,6 +201,7 @@ mod tests {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+                        timestamp_secs: None,
         }
     }
 
@@ -211,6 +213,7 @@ mod tests {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+                        timestamp_secs: None,
         }
     }
 
@@ -222,6 +225,7 @@ mod tests {
             tool_call_id: Some(tool_call_id.to_string()),
             name: None,
             reasoning_content: None,
+                        timestamp_secs: None,
         }
     }
 
@@ -233,6 +237,7 @@ mod tests {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
+                        timestamp_secs: None,
         }
     }
 

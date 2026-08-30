@@ -5846,10 +5846,8 @@ async fn main_inner() -> anyhow::Result<()> {
     };
 
     // ── 确定项目目录（供子命令和主流程使用） ──
-    // project_dir_explicit：用户是否通过 --project 或 config.general.project_root 显式指定了项目根目录。
-    // 仅在未显式指定时，交互模式下才会弹出启动确认（否则已有明确选择，不应打扰用户）。
-    let project_dir_explicit =
-        cli.project.is_some() || config.general.project_root.is_some();
+    // 项目目录来源优先级：--project 参数 > config.general.project_root > 当前目录(".")。
+    // R29-FIX：交互式标准终端启动时一律弹出"可信沙箱确认"（见下方），无论是否显式指定。
     let mut project_dir = cli.project
         .clone()
         .or(config.general.project_root.clone())
@@ -6100,9 +6098,11 @@ async fn main_inner() -> anyhow::Result<()> {
     }
 
     // ── 创建 REPL 会话 ──
-    // 交互模式启动确认：仅当用户未显式指定项目根目录、且为标准终端（非管道/单次 -m 任务）时，
-    // 询问是否将当前目录作为项目根目录，并展示安全沙箱配置。
-    if !project_dir_explicit && std::io::stdin().is_terminal() && cli.message.is_none() {
+    // R29-FIX(可信沙箱启动确认)：在交互式标准终端（非管道/非单次 -m 任务）下，
+    // 必然触发一次可信沙箱目录确认，让用户确认 OS + 绝对工作目录 + 沙箱内完全访问。
+    // 此前仅在"未显式指定项目根目录"时才询问，显式 --project 会跳过，导致没有可靠的
+    // 权威环境信号注入，模型可能臆造不存在的默认路径。现改为无论显式与否都先确认。
+    if std::io::stdin().is_terminal() && cli.message.is_none() {
         interactive_startup_confirm(&mut project_dir, &config)?;
     }
     let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir), max_iterations, plugin_runtime.clone(), cli.verbose);
@@ -6307,18 +6307,40 @@ async fn main_inner() -> anyhow::Result<()> {
 fn interactive_startup_confirm(project_dir: &mut String, config: &CnCoderConfig) -> anyhow::Result<()> {
     use std::io::Write;
 
-    // 规范化显示路径（解析 "." 为绝对路径）
+    // R29-FIX(可信沙箱确认)：向用户确认当前目录为可信沙箱根目录，并展示操作系统 +
+    // 解析后的绝对工作目录。通过该确认，CLI 明确"当前操作系统 / 工作目录 / 沙箱内
+    // 完全读-写-执行权限"，后续 Agent 在沙箱根目录内有完全访问权限。
+    // 确认结果会同步到 AgentLoop（set_project_root），进而进入系统提示的环境块，
+    // 杜绝模型臆造不存在的默认路径（如 macOS 的 /Users/jachy/Code/ExamPlus/）。
+    let os_display = match std::env::consts::OS {
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "macos" => "macOS",
+        other => other,
+    };
+
+    // 规范化显示路径（解析 "." 为绝对路径）；剥掉 Windows canonicalize 的
+    // "\\?\"（或 "//?/"）扩展前缀，避免向用户展示/注入怪异路径。
     let project_path = std::path::PathBuf::from(project_dir.as_str());
-    let display_path = std::fs::canonicalize(&project_path)
+    let mut display_path = std::fs::canonicalize(&project_path)
         .unwrap_or(project_path)
         .to_string_lossy()
         .into_owned();
+    for prefix in ["\\\\?\\", "//?/"] {
+        if let Some(rest) = display_path.strip_prefix(prefix) {
+            display_path = rest.to_string();
+            break;
+        }
+    }
 
     println!();
-    println!("{}", cli_color("🔒 启动确认", "\x1b[1;36m"));
-    println!("  项目根目录: {}", display_path);
+    println!("{}", cli_color("🔒 可信沙箱启动确认", "\x1b[1;36m"));
+    println!("  操作系统: {}", os_display);
+    println!("  项目根目录(沙箱根): {}", display_path);
+    println!("  沙箱内授予: 文件的完全 读/写/执行 访问权限");
+    println!("  （沙箱之外及网络访问受 config.toml [sandbox] 限制）");
 
-    print!("  是否将此目录作为项目根目录？[Y/n]: ");
+    print!("  是否将当前目录作为可信项目根(沙箱根)目录？[Y/n]: ");
     std::io::stdout().flush().ok();
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
@@ -6333,12 +6355,14 @@ fn interactive_startup_confirm(project_dir: &mut String, config: &CnCoderConfig)
             *project_dir = path;
             println!("  ✓ 已切换项目根目录: {}", project_dir);
         }
+    } else {
+        println!("  ✓ 已确认 {} 为可信项目根(沙箱根)", display_path);
     }
 
     // 安全沙箱配置展示（调整请运行 /config 或编辑 config.toml）
     let net = if config.sandbox.network_enabled { "允许" } else { "禁止" };
     let strict = if config.sandbox.strict_mode { "开启" } else { "关闭" };
-    println!("  安全沙箱: 网络访问 {}，严格模式 {}", net, strict);
+    println!("    安全沙箱: 网络访问 {}，严格模式 {}", net, strict);
     println!("  （如需调整: 交互中运行 /config，或修改 config.toml 的 [sandbox]）");
     println!();
     Ok(())
