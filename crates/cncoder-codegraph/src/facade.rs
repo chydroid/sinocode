@@ -52,9 +52,17 @@ pub fn get_database_path(project_root: &Path) -> PathBuf {
     get_codegraph_dir(project_root).join("codegraph.db")
 }
 
-/// 判断项目是否已初始化
+/// 判断项目是否已初始化（db 文件存在且有实际内容，不只是空目录）
+///
+/// R41-FIX: 此前只检查 `.codegraph` 目录是否存在，GUI 后台索引器在
+/// `init()` → `create_dir_all` 之后、`DatabaseConnection::initialize`
+/// 建表之前，目录就已存在但 db 还没建好。Agent 启动时
+/// `ensure_codegraph_indexed` 检测到目录存在就走 `open()` 路径，
+/// 打开一个不完整/损坏的 db → 失败。改为检查 db 文件本身，
+/// 只有真正初始化完成（含 schema 建表）才算就绪。
 pub fn is_initialized(project_root: &Path) -> bool {
-    get_codegraph_dir(project_root).is_dir()
+    let db_path = get_database_path(project_root);
+    db_path.exists() && db_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
 }
 
 /// 判断文件路径是否为测试文件
@@ -258,16 +266,20 @@ impl CodeGraph {
     /// 创建 `.codegraph/` 目录与空数据库。不运行索引。
     pub fn init(project_root: impl AsRef<Path>) -> CodeGraphResult<Self> {
         let root = project_root.as_ref().to_path_buf();
-        if is_initialized(&root) {
-            return Err(CodeGraphError::NotInitialized(format!(
-                "CodeGraph already initialized in {}",
-                root.display()
-            )));
-        }
+        // R41-FIX: 竞态保护——多线程并发 init 时，第二个线程可能在第一个
+        // 线程 create_dir_all 之后、DatabaseConnection::initialize 之前
+        // 调 is_initialized 仍返回 false（db 还没建），然后也走 init 路径。
+        // 改为用 fs::create_dir_all 做"获取创建权"——已经存在说明别的线
+        // 程先到了，直接走 open 路径即可；create_dir_all 本身是幂等的。
         let codegraph_dir = get_codegraph_dir(&root);
         std::fs::create_dir_all(&codegraph_dir)?;
         let db_path = get_database_path(&root);
-        let db = DatabaseConnection::initialize(&db_path)?;
+        let db = if db_path.exists() && db_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            // 别的线程已经建好了 db，直接打开
+            DatabaseConnection::open(&db_path)?
+        } else {
+            DatabaseConnection::initialize(&db_path)?
+        };
         Ok(Self {
             db,
             project_root: root,
@@ -799,11 +811,15 @@ mod tests {
     }
 
     #[test]
-    fn test_init_twice_fails() {
+    fn test_init_twice_is_idempotent() {
+        // R41: init 改为幂等——第二次调用返回已初始化的 db，而非报错。
+        // 这是为了支持多线程并发 init/open 场景（GUI 后台索引器 + Agent
+        // ensure_codegraph_indexed 可能同时触发）。
         let tmp = TempDir::new().unwrap();
-        CodeGraph::init(tmp.path()).unwrap();
-        let result = CodeGraph::init(tmp.path());
-        assert!(result.is_err());
+        let cg1 = CodeGraph::init(tmp.path()).unwrap();
+        drop(cg1);
+        let cg2 = CodeGraph::init(tmp.path()).unwrap();
+        assert!(cg2.codegraph_dir().is_dir());
     }
 
     #[test]

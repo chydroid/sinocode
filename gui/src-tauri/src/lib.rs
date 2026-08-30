@@ -1734,15 +1734,16 @@ async fn send_message(
         let memory_cp = cncoder_core::context::CheckpointManager::new(std::path::Path::new(&project_root_str));
         agent.set_memory_checkpoint(memory_cp);
 
-        // CodeGraph 自动索引：首次打开项目时后台索引，使符号搜索/定义跳转开箱即用
+        // CodeGraph 自动索引：打开项目后即启动后台索引（首次全量，之后增量同步）
         //
-        // R3a-6 加固：
-        // 1. 用 `catch_unwind` 包裹索引逻辑，防 panic 污染日志
-        // 2. 把 JoinHandle 存入 AppState，窗口关闭时可 abort + 短暂等待
-        let codegraph_dir = project_root_for_cg.join(".codegraph");
-        if !codegraph_dir.join("codegraph.db").exists() {
+        // R41-FIX: 此前只在 db 不存在时做首次全量索引，已存在的 db 什么都不做——
+        // 但用户可能在 GUI 外修改了代码，索引已过期。改为每次打开项目都启动，
+        // 已初始化则做增量 sync（极快，基于内容哈希），未初始化则全量 index。
+        // 这样用户输入第一条消息前 CodeGraph 就已就绪，无需等 Agent 启动。
+        {
             let root_for_index = project_root_for_cg.clone();
             let app_handle_for_index = app_handle.clone();
+            let was_already_init = cncoder_codegraph::facade::is_initialized(&root_for_index);
             // 使用独立线程（8MB 栈）运行 CodeGraph 索引，而非 spawn_blocking（默认 2MB 栈）。
             // tree-sitter 解析深度嵌套代码时递归较深，2MB 栈可能溢出导致 native segfault，
             // catch_unwind 无法捕获 native 崩溃，整个进程会被操作系统杀死。
@@ -1750,46 +1751,77 @@ async fn send_message(
             let handle = tokio::task::spawn(async move {
                 let thread = std::thread::Builder::new()
                     .stack_size(8 * 1024 * 1024) // 8MB 栈
-                    .name("codegraph-indexer".to_string())
+                    .name(if was_already_init { "codegraph-sync".to_string() } else { "codegraph-indexer".to_string() })
                     .spawn(move || {
-                        tracing::info!("CodeGraph 自动索引开始: {}", root_for_index.display());
+                        tracing::info!(
+                            "CodeGraph 后台{}开始: {}",
+                            if was_already_init { "增量同步" } else { "全量索引" },
+                            root_for_index.display()
+                        );
                         // R3a-6: catch_unwind 防 panic 污染线程
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             cncoder_codegraph::CodeGraph::init_or_open(&root_for_index)
                         }));
                         match result {
                             Ok(Ok(cg)) => {
-                                let index_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    cg.index_all::<fn(&cncoder_codegraph::IndexProgress)>(None)
-                                }));
-                                match index_result {
-                                    Ok(Ok(result)) => {
-                                        tracing::info!(
-                                            "CodeGraph 自动索引完成: {} 节点, {} 边, {} 文件",
-                                            result.nodes_created,
-                                            result.edges_created,
-                                            result.files_indexed
-                                        );
-                                        let _ = app_handle_for_index.emit(
-                                            "codegraph_indexed",
-                                            serde_json::json!({
-                                                "nodes": result.nodes_created,
-                                                "edges": result.edges_created,
-                                                "files": result.files_indexed,
-                                            }),
-                                        );
+                                let op_result = if was_already_init {
+                                    let sync_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        cg.sync::<fn(&cncoder_codegraph::IndexProgress)>(None)
+                                    }));
+                                    match sync_result {
+                                        Ok(Ok(r)) => {
+                                            tracing::info!(
+                                                "CodeGraph 增量同步完成: checked={} added={} modified={} removed={}",
+                                                r.files_checked, r.files_added, r.files_modified, r.files_removed
+                                            );
+                                            Some(("sync", format!("增量同步完成，检查 {} 个文件", r.files_checked)))
+                                        }
+                                        Ok(Err(e)) => {
+                                            tracing::warn!("CodeGraph 增量同步失败: {}", e);
+                                            None
+                                        }
+                                        Err(p) => {
+                                            tracing::error!(
+                                                "CodeGraph 增量同步 panic: {}",
+                                                p.downcast_ref::<String>()
+                                                    .map(|s| s.as_str())
+                                                    .unwrap_or("(非字符串 panic)")
+                                            );
+                                            None
+                                        }
                                     }
-                                    Ok(Err(e)) => {
-                                        tracing::warn!("CodeGraph 索引失败: {}", e);
+                                } else {
+                                    let index_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        cg.index_all::<fn(&cncoder_codegraph::IndexProgress)>(None)
+                                    }));
+                                    match index_result {
+                                        Ok(Ok(r)) => {
+                                            tracing::info!(
+                                                "CodeGraph 全量索引完成: {} 节点, {} 边, {} 文件",
+                                                r.nodes_created, r.edges_created, r.files_indexed
+                                            );
+                                            Some(("index", format!("全量索引完成，{} 文件", r.files_indexed)))
+                                        }
+                                        Ok(Err(e)) => {
+                                            tracing::warn!("CodeGraph 全量索引失败: {}", e);
+                                            None
+                                        }
+                                        Err(p) => {
+                                            tracing::error!(
+                                                "CodeGraph 全量索引 panic: {}",
+                                                p.downcast_ref::<String>()
+                                                    .map(|s| s.as_str())
+                                                    .unwrap_or("(非字符串 panic)")
+                                            );
+                                            None
+                                        }
                                     }
-                                    Err(p) => {
-                                        tracing::error!(
-                                            "CodeGraph 索引 panic: {}",
-                                            p.downcast_ref::<String>()
-                                                .map(|s| s.as_str())
-                                                .unwrap_or("(非字符串 panic)")
-                                        );
-                                    }
+                                };
+                                if let Some((op, summary)) = op_result {
+                                    let _ = app_handle_for_index.emit(
+                                        "codegraph_indexed",
+                                        serde_json::json!({ "op": op, "summary": summary }),
+                                    );
                                 }
                             }
                             Ok(Err(e)) => {
@@ -1811,6 +1843,9 @@ async fn send_message(
             });
             // 存入 AppState，窗口关闭时可 abort
             if let Ok(mut guard) = state.codegraph_index_handle.lock() {
+                if let Some(old) = guard.take() {
+                    old.abort();
+                }
                 *guard = Some(handle);
             }
         }
@@ -9578,6 +9613,9 @@ async fn rewind_to_round(
     };
 
     // 查找该轮的回退目标检查点
+    // R41-FIX: round_checkpoints 是内存 Vec，切换会话时被清空。
+    // 先尝试从持久化检查点重建注册表再查找。
+    callback.rebuild_round_checkpoints_from_storage();
     let round_info = callback
         .find_round_checkpoint(round_index)
         .ok_or_else(|| format!("未找到第 {} 轮的回退检查点", round_index + 1))?;

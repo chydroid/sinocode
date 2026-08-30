@@ -194,7 +194,9 @@ export function computeFileEditWarnings(
       if (seenCallFile.has(key)) continue;
       seenCallFile.add(key);
       const prior = fileCallIds.get(file) ?? [];
-      if (prior.length > 0) {
+      // R41-FIX(减少噪音): 同一文件被编辑 2 次是正常迭代（第一次写、第二次修 bug），
+      // 只有 prior >= 2（加上这次是第 3 次）才提示潜在冲突。避免每次编辑都弹黄色警告。
+      if (prior.length >= 2) {
         const warnings = result.get(callId) ?? [];
         warnings.push({ callId, file, priorEditCount: prior.length });
         result.set(callId, warnings);

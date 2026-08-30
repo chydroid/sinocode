@@ -1667,6 +1667,36 @@ impl CheckpointCallbackWrapper {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+
+    /// R41-FIX: 从持久化检查点重建轮次注册表。
+    ///
+    /// 问题：`round_checkpoints` 是内存 Vec，切换/重载会话时被清空但不恢复，
+    /// 导致用户点"回退到本轮"时 `find_round_checkpoint` 返回 None。
+    /// 解决：从磁盘上持久化的 `CheckpointMeta`（含 round_index 字段）
+    /// 重建内存注册表，使重载会话后回退功能仍可用。
+    pub fn rebuild_round_checkpoints_from_storage(&self) {
+        let mut reg = self
+            .round_checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !reg.is_empty() {
+            return; // 已有数据，无需重建
+        }
+        let checkpoints = self.inner.list_checkpoints();
+        let mut rebuilt: Vec<RoundCheckpointInfo> = checkpoints
+            .into_iter()
+            .filter_map(|meta| {
+                meta.round_index.map(|idx| RoundCheckpointInfo {
+                    round_index: idx,
+                    checkpoint_id: meta.id,
+                    message_count: meta.message_count,
+                    user_message: String::new(), // 持久化时未存原文，留空
+                })
+            })
+            .collect();
+        rebuilt.sort_by_key(|r| r.round_index);
+        *reg = rebuilt;
+    }
 }
 
 #[async_trait::async_trait]

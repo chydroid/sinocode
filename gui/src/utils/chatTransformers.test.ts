@@ -155,32 +155,46 @@ describe("computeFileEditWarnings", () => {
     expect(computeFileEditWarnings(items).size).toBe(0);
   });
 
-  it("同一文件被编辑两次 → 第二次产生 priorEditCount=1 警告", () => {
+  it("同一文件被编辑两次 → 无警告（正常迭代，prior=1 < 阈值2）", () => {
     const items = [
       editCall("c1", "edit_file", { file_path: "a.ts" }),
       editCall("c2", "edit_file", { file_path: "a.ts" }),
     ];
     const map = computeFileEditWarnings(items);
-    expect(map.has("c1")).toBe(false);
-    expect(map.has("c2")).toBe(true);
-    const w = map.get("c2")!;
-    expect(w).toHaveLength(1);
-    expect(w[0]).toEqual({ callId: "c2", file: "a.ts", priorEditCount: 1 });
+    // R41: 阈值从 prior>0 改为 prior>=2，第二次编辑不警告
+    expect(map.size).toBe(0);
   });
 
-  it("两文件分别编辑一次、某文件两次 → 只对重复文件产生警告", () => {
+  it("同一文件被编辑三次 → 第三次产生 priorEditCount=2 警告", () => {
     const items = [
       editCall("c1", "edit_file", { file_path: "a.ts" }),
-      editCall("c2", "edit_file", { file_path: "b.ts" }),
+      editCall("c2", "edit_file", { file_path: "a.ts" }),
       editCall("c3", "edit_file", { file_path: "a.ts" }),
-      editCall("c4", "edit_file", { file_path: "c.ts" }),
     ];
     const map = computeFileEditWarnings(items);
     expect(map.has("c1")).toBe(false);
     expect(map.has("c2")).toBe(false);
     expect(map.has("c3")).toBe(true);
+    const w = map.get("c3")!;
+    expect(w).toHaveLength(1);
+    expect(w[0]).toEqual({ callId: "c3", file: "a.ts", priorEditCount: 2 });
+  });
+
+  it("两文件分别编辑一次、某文件三次 → 只对重复≥2次的文件产生警告", () => {
+    const items = [
+      editCall("c1", "edit_file", { file_path: "a.ts" }),
+      editCall("c2", "edit_file", { file_path: "b.ts" }),
+      editCall("c3", "edit_file", { file_path: "a.ts" }),
+      editCall("c4", "edit_file", { file_path: "c.ts" }),
+      editCall("c5", "edit_file", { file_path: "a.ts" }),
+    ];
+    const map = computeFileEditWarnings(items);
+    expect(map.has("c1")).toBe(false);
+    expect(map.has("c2")).toBe(false);
+    expect(map.has("c3")).toBe(false); // prior=1，不够阈值
     expect(map.has("c4")).toBe(false);
-    expect(map.get("c3")![0].file).toBe("a.ts");
+    expect(map.has("c5")).toBe(true);  // prior=2，触发警告
+    expect(map.get("c5")![0].file).toBe("a.ts");
   });
 
   it("同一文件第三次编辑 → priorEditCount=2", () => {
@@ -193,7 +207,8 @@ describe("computeFileEditWarnings", () => {
     expect(map.get("c3")![0]).toEqual({ callId: "c3", file: "f.ts", priorEditCount: 2 });
   });
 
-  it("multi_file_edit 一次改动多文件，各文件分别计数", () => {
+  it("multi_file_edit 一次改动多文件，各文件分别计数（≥3次才警告）", () => {
+    // R41: prior>=2 才警告，此处 a.ts 只有 prior=1 不触发
     const items = [
       editCall("c1", "edit_file", { file_path: "a.ts" }),
       editCall("c2", "multi_file_edit", {
@@ -204,21 +219,31 @@ describe("computeFileEditWarnings", () => {
       }),
     ];
     const map = computeFileEditWarnings(items);
-    const ws = map.get("c2")!;
-    expect(ws).toHaveLength(1);
-    expect(ws[0]).toEqual({ callId: "c2", file: "a.ts", priorEditCount: 1 });
+    expect(map.size).toBe(0); // prior=1 < 2，不警告
+
+    // 第三次编辑 a.ts 才触发
+    const items3 = [
+      ...items,
+      editCall("c3", "edit_file", { file_path: "a.ts" }),
+    ];
+    const map3 = computeFileEditWarnings(items3);
+    expect(map3.size).toBe(1);
+    expect(map3.get("c3")![0]).toEqual({ callId: "c3", file: "a.ts", priorEditCount: 2 });
   });
 
-  it("非编辑工具与 tool 参数为空/非法 → 不参与追踪", () => {
+  it("非编辑工具与 tool 参数为空/非法 → 不参与追踪（≥3次编辑才警告）", () => {
     const items: ChatDisplayItem[] = [
       editCall("c1", "read_file", { file_path: "a.ts" }), // 非编辑工具
       editCall("c2", "edit_file", { file_path: "a.ts" }), // 合法编辑
-      editCall("c3", "edit_file", { file_path: "a.ts" }), // 重复编辑
+      editCall("c3", "edit_file", { file_path: "a.ts" }), // prior=1，不警告
       editCall("c4", "edit_file", "not-json"), // 参数非法
+      editCall("c5", "edit_file", { file_path: "a.ts" }), // prior=2，警告
     ];
     const map = computeFileEditWarnings(items);
-    expect(map.has("c3")).toBe(true);
+    expect(map.has("c2")).toBe(false);
+    expect(map.has("c3")).toBe(false);
     expect(map.has("c4")).toBe(false);
+    expect(map.has("c5")).toBe(true);
   });
 });
 

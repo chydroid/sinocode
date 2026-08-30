@@ -647,11 +647,8 @@ pub async fn execute_codegraph_init(
                 }
             }
 
-            let cg = if is_initialized(&root) {
-                CodeGraph::open(&root).map_err(|e| format!("打开 CodeGraph 失败: {}", e))?
-            } else {
-                CodeGraph::init(&root).map_err(|e| format!("初始化 CodeGraph 失败: {}", e))?
-            };
+            let cg = cncoder_codegraph::CodeGraph::init_or_open(&root)
+                .map_err(|e| format!("打开或初始化 CodeGraph 失败: {}", e))?;
 
             let index_result = cg
                 .index_all::<fn(&cncoder_codegraph::IndexProgress)>(None)

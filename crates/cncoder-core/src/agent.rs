@@ -184,16 +184,17 @@ fn complete_json_brackets(input: &str) -> String {
 /// 在专用线程中执行 CodeGraph 的初始化 + 全量索引（首次）或增量同步（之后）。
 ///
 /// 供 `AgentLoop::ensure_codegraph_indexed` 调用，封装阻塞式同步 I/O。
+///
+/// R41-FIX: 此前用 `is_initialized`（只检查目录存在）区分 init vs open，
+/// 但 GUI 后台索引器的 create_dir_all 会提前创建空目录，导致 Agent 误判
+/// "已初始化"走 open 路径打开空 db 失败。现在统一用 `init_or_open` 幂等入口，
+/// 由 facade 内部根据 db 文件实际状态决定 init 还是 open。
 fn run_blocking_codegraph_index(root: &std::path::Path) -> Result<(), String> {
     use cncoder_codegraph::facade::{is_initialized, CodeGraph};
     use cncoder_codegraph::IndexProgress;
 
     let was_initialized = is_initialized(root);
-    let cg = if was_initialized {
-        CodeGraph::open(root).map_err(|e| e.to_string())?
-    } else {
-        CodeGraph::init(root).map_err(|e| e.to_string())?
-    };
+    let cg = CodeGraph::init_or_open(root).map_err(|e| e.to_string())?;
 
     if was_initialized {
         let r = cg
