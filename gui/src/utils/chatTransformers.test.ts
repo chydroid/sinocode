@@ -10,6 +10,7 @@ import {
   appendEvents,
   markStaleRunningTools,
 } from "./chatTransformers";
+import { splitSummaryContent, stripSummaryMarkers } from "./summary";
 import type { AgentStreamEvent } from "../hooks/useAgent";
 import type { SessionMessage } from "../types";
 
@@ -971,6 +972,61 @@ describe("appendEvents", () => {
     expect(last.content.trimStart().startsWith("<interrupt-start>")).toBe(true);
     // 关键断言：done 未给中断总结前置 <summary-start>（标记泄露根因）
     expect(last.content).not.toContain("<summary-start>");
+  });
+
+  it("R40 补充回归：正常完成总结（模型自带标记）经渲染管线无标记泄露", () => {
+    // 正常完成场景 A：模型按系统提示输出 <summary-start> 前缀总结。
+    // 验证 done 跳过注入 + splitSummaryContent/stripSummaryMarkers 渲染管线后无标记残留。
+    const modelSummary = "<summary-start>\n## 任务完成\n**完成的功能**：修复路由\n**结论**：已完成\n</summary-end>";
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "修复路由问题" }),
+      makeEvent({ type: "tool_call_started", tool_name: "read_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "read_file", success: true }),
+      makeEvent({ type: "token", content: modelSummary }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants.length).toBeGreaterThanOrEqual(1);
+    const last = assistants[assistants.length - 1];
+    // done 未重复注入（模型已自带前缀，只保留一个 <summary-start>）
+    expect(last.content.indexOf("<summary-start>")).toBe(last.content.lastIndexOf("<summary-start>"));
+    // 渲染管线（ChatPanel 同款：split + strip）后无任何标记残留
+    const { leadIn, body } = splitSummaryContent(last.content);
+    expect(stripSummaryMarkers(leadIn)).not.toContain("<summary-start>");
+    expect(stripSummaryMarkers(body)).not.toContain("<summary");
+    expect(stripSummaryMarkers(body)).toContain("修复路由");
+  });
+
+  it("R40 补充回归：引导语+中部标记的正常总结（最坏双重标记情况）渲染后无泄露", () => {
+    // 正常完成场景 C（最坏情况）：模型输出「引导语 + 中部 <summary-start>」（非前缀），
+    // done 分支 startsWith 检查不命中 → 再前置注入一个 <summary-start>（双重标记）。
+    // splitSummaryContent 以位置 0 的注入标记切分，leadIn 为空；
+    // stripSummaryMarkers 全局剥离所有标记出现 → 渲染无泄露。
+    const modelOutput = "前三个阶段已全部完成。下面是项目总结：\n\n<summary-start>\n\n## 任务完成\n\n功能已实现\n\n</summary-end>";
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "做三个阶段" }),
+      makeEvent({ type: "tool_call_started", tool_name: "write_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "write_file", success: true }),
+      makeEvent({ type: "token", content: modelOutput }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants.length).toBeGreaterThanOrEqual(1);
+    const last = assistants[assistants.length - 1];
+    // done 注入了前缀标记（此时内容含两个 <summary-start>）
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(true);
+    // 渲染管线后：leadIn 与 body 均无任何 summary 标记残留，正文完整保留
+    const { leadIn, body } = splitSummaryContent(last.content);
+    const strippedLeadIn = stripSummaryMarkers(leadIn);
+    const strippedBody = stripSummaryMarkers(body);
+    expect(strippedLeadIn).not.toContain("<summary");
+    expect(strippedBody).not.toContain("<summary");
+    expect(strippedBody).toContain("前三个阶段已全部完成");
+    expect(strippedBody).toContain("功能已实现");
   });
 
   it("正常流式：inference_complete 内容已由 token 承载时不重复渲染", () => {
