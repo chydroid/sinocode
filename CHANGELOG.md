@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.174] - 2026-08-30
+
+### 严重修复：上下文压缩后仍可能"立即结束任务并输出与任务无关的旧总结"
+
+> 触发场景：GUI 长会话自动压缩后（接近 Token 上限），Agent 立即结束任务并输出一段"几个小时前用 CLI 修改 readme 任务"的旧总结，与当前进行的任务完全无关。排除了"压缩过度/信息丢失"的直觉猜测，定位到真正的根因是 **`compacted_summary` 残留旧任务摘要**，而非压缩本身丢信息。
+
+根因有两点：
+
+1. **旧摘要跨任务/跨会话残留**。`ContextManager.compacted_summary` 会跨压缩、并可经会话持久化（from_parts/to_parts）恢复带入新任务。GUI 复用一个恢复会话时，它里面装的还是数小时前某次任务的摘要。
+2. **压缩降级时误用旧摘要**。本次压缩若 LLM 摘要调用失败/降级、未产出新摘要，强制续行提醒会**无条件回退读取这个残留旧摘要**，把它当作"压缩前进展"嵌入上下文，模型于是照它输出无关的旧总结。
+
+修复（[context.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs) / [agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）：
+
+- **每个新任务入口清空残留压缩摘要**：`run()`/`run_single()` 开头调用新增的 `ContextManager::clear_compaction_state()`，杜绝会话恢复带入的旧摘要泄漏。
+- **强制续行提醒只用"本次压缩"的新摘要**：`compacted_summary` 现在只可能来源于本次压缩 —— LLM 摘要成功写入新摘要、LLM 降级规则压缩也写入新摘要、无对话消息则显式置 `None`。三者都不可能再返回旧任务的摘要（此前无条件读取该字段）。
+- **`compact_with_llm` 读取真实对话消息**：修复此前读取仅含系统提示词的 `builder.messages`、导致 LLM 摘要因"看不到对话"直接返回 `Ok(false)`、进而用残缺消息覆盖真实历史、让模型失去任务目标的问题。
+- 保留并强化既有的任务目标注入、压缩容忍计数（压缩后 3 次额外续行机会）、few-shot 剥离等机制。
+
 ## [CLI/GUI 1.0.173] - 2026-08-30
 
 ### CLI 增强：最大迭代次数默认提高到 200 / 读取共享配置

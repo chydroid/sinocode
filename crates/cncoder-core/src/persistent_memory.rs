@@ -828,17 +828,11 @@ impl PersistentMemoryStore {
     pub fn inject_context(&self, query: &str, max_entries: usize) -> CoreResult<String> {
         let results = self.search(query, max_entries)?;
         if results.is_empty() {
-            // 没有匹配时，返回最新的项目级记忆作为 fallback
-            let project_memos = self.list_by_category(MemoryCategory::Project, 3)?;
-            if project_memos.is_empty() {
-                return Ok(String::new());
-            }
-            let mut parts = vec!["[持久记忆-最近项目]".to_string()];
-            for entry in project_memos.iter().take(max_entries) {
-                parts.push(format!("- [{}] {}", entry.title, Self::truncate(&entry.content, 200)));
-                self.increment_reference(&entry.id)?;
-            }
-            return Ok(parts.join("\n"));
+            // 无相关匹配时不注入任何内容。
+            // 原实现曾在无匹配时兜底注入"最近的项目记忆"，但当查询与当前任务无关时，
+            // 兜底注入会把旧任务（如数小时前的 readme 修改）的总结带进当前任务上下文，
+            // 压缩后模型误把旧总结当成当前任务的最终总结输出——这是错误的"兜底总结"思维，予以移除。
+            return Ok(String::new());
         }
 
         let mut parts = vec!["[持久记忆-相关]".to_string()];
@@ -1317,13 +1311,13 @@ mod tests {
     }
 
     #[test]
-    fn test_inject_context_no_match_fallback() {
+    fn test_inject_context_no_match_injects_nothing() {
         let (_tmp, store) = create_test_store();
         store.add(MemoryEntry::project("项目A", "完全无关的内容")).unwrap();
 
-        // 查询不匹配时回退到最新项目记忆
+        // 查询不匹配时不注入任何内容（不再兜底注入最近项目记忆，避免旧总结污染当前任务）
         let injection = store.inject_context("xyzqqq", 5).unwrap();
-        assert!(injection.contains("[持久记忆-最近项目]"));
+        assert!(injection.is_empty());
     }
 
     #[test]

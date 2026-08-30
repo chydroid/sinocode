@@ -1,8 +1,12 @@
+# 1.0.174：压缩后仍可能"立即结束任务并输出无关旧总结"根因修复
+#   - run/run_single 任务入口清除残留旧压缩摘要（clear_compaction_state）
+#   - 强制续行提醒只采用本次压缩的新摘要，杜绝旧摘要泄漏
+#   - compact_with_llm 读取真实对话消息，修复 LLM 摘要"看不到对话"直接失败
 param(
-  [string]$Tag = "v1.0.173",
-  [string]$Version = "1.0.173",
-  [string]$ExeName = "CnCoder_1.0.173_x64-setup.exe",
-  [string]$CliZipName = "CnCoder_CLI_1.0.173_x64.zip"
+  [string]$Tag = "v1.0.174",
+  [string]$Version = "1.0.174",
+  [string]$ExeName = "CnCoder_1.0.174_x64-setup.exe",
+  [string]$CliZipName = "CnCoder_CLI_1.0.174_x64.zip"
 )
 
 $ErrorActionPreference = "Stop"

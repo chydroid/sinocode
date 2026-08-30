@@ -26,7 +26,7 @@
 // =============================================================================
 
 use crate::error::CoreResult;
-use crate::persistent_memory::{MemoryCategory, PersistentMemoryStore};
+use crate::persistent_memory::PersistentMemoryStore;
 use crate::token_counter::TokenCounter;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
@@ -168,20 +168,11 @@ impl<'a> ContextRebuilder<'a> {
             return Ok((String::new(), 0));
         }
 
-        // 先尝试用查询检索；如果查询太短或无匹配，回退到最新项目记忆
-        let mut results = self.memory_store.search(query, 10)?;
-        if results.is_empty() {
-            // 回退：取最新的项目级和决策级记忆
-            let projects = self.memory_store.list_by_category(MemoryCategory::Project, 3)?;
-            let decisions = self.memory_store.list_by_category(MemoryCategory::Decision, 2)?;
-            for entry in projects.iter().chain(decisions.iter()) {
-                results.push(crate::persistent_memory::MemorySearchResult {
-                    entry: entry.clone(),
-                    rank: 100.0,
-                });
-            }
-        }
-
+        // 先尝试用查询检索；仅注入与当前查询真正相关的记忆。
+        // 原实现曾在无匹配时回退注入"最新的项目级/决策级记忆"——这与 inject_context 的兜底
+        // 一样是错误思维：会把与当前任务无关的旧总结（如数小时前的 readme 修改）带进压缩后
+        // 的上下文，导致压缩后模型误把旧总结当成当前任务的最终总结。此处不再兜底，无匹配即不注入。
+        let results = self.memory_store.search(query, 10)?;
         if results.is_empty() {
             return Ok((String::new(), 0));
         }
@@ -351,6 +342,7 @@ impl<'a> ContextRebuilder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persistent_memory::MemoryCategory;
     use tempfile::TempDir;
 
     fn create_test_store() -> (TempDir, PersistentMemoryStore) {
@@ -427,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rebuild_no_matching_memory_fallback() {
+    fn test_rebuild_no_matching_memory_injects_nothing() {
         let (_tmp, store) = create_test_store();
         // 只有不相关的记忆
         store.add(crate::persistent_memory::MemoryEntry::project(
@@ -436,11 +428,12 @@ mod tests {
         )).unwrap();
 
         let rebuilder = ContextRebuilder::new(&store);
-        // 查询不匹配，应回退到最新项目记忆
+        // 查询与记忆不匹配：不再兜底注入无关记忆，应返回空
         let result = rebuilder.rebuild("qqqzzz", "", &ContextRebuildBudget::default()).unwrap();
 
-        // 回退应注入最新项目记忆
-        assert!(result.memory_count > 0);
+        // 无相关匹配时不注入任何内容（避免旧总结污染当前任务）
+        assert_eq!(result.memory_count, 0);
+        assert!(result.memory_injection.is_empty());
     }
 
     #[test]

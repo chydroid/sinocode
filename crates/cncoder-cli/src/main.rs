@@ -1400,6 +1400,35 @@ impl ReplSession {
                         }
                     }
                     println!("━━━━━━━━━━━━━━━");
+
+                    // 交互式审批：本次允许 / 本项目始终允许 / 不允许 三选一。
+                    // 之前此分支只打印不发送审批决定，导致 Agent 在 WaitingApproval 处
+                    // 收不到决定而直接失败/挂起。
+                    if let Some(tx) = approval_tx {
+                        if self.auto_approve {
+                            // --yes 模式：自动批准本次
+                            if let Err(e) = tx.send(ApprovalDecision::Approved).await {
+                                tracing::warn!("发送权限审批决定失败（agent 可能已退出）: {}", e);
+                            }
+                        } else {
+                            print!("[1] 本次允许  [a] 本项目始终允许  [n/其他] 不允许: ");
+                            let _ = std::io::stdout().flush();
+                            let mut input = String::new();
+                            let _ = std::io::stdin().read_line(&mut input);
+                            let answer = input.trim().to_lowercase();
+                            let decision = match answer.as_str() {
+                                "1" | "y" | "yes" | "allow" => ApprovalDecision::Approved,
+                                "a" | "all" | "always" => ApprovalDecision::ApprovedAll,
+                                _ => ApprovalDecision::Rejected { reason: "用户不允许".to_string() },
+                            };
+                            if let Err(e) = tx.send(decision).await {
+                                tracing::warn!("发送权限审批决定失败（agent 可能已退出）: {}", e);
+                            }
+                        }
+                    } else {
+                        // 没有审批通道，拒绝本次但保持循环，避免 Agent 永久阻塞
+                        println!("[权限] 无审批通道，自动拒绝本次");
+                    }
                 }
                 AgentStreamEvent::PlanGenerated { plan_path, content } => {
                     println!("\n📋 计划已生成: {}", plan_path);
@@ -1472,20 +1501,19 @@ impl ReplSession {
                 }
                 AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
                     let status = if is_error { "❌ 错误" } else { "✅ 成功" };
-                    // 工具输出预览：字符安全截断（避免在 UTF-8 多字节字符中间切片 panic）
-                    let preview: String = {
-                        let chars: Vec<char> = result.chars().collect();
-                        if chars.len() > 600 {
-                            let head: String = chars[..600].iter().collect();
-                            format!("{}...（共 {} 字符）", head.trim_end(), chars.len())
-                        } else {
-                            result
-                        }
-                    };
-                    // 换行缩进成"工具调用块"，保持输出可读性
-                    println!("\n\x1b[2m[{status}] {tool_name} 执行完成\x1b[0m");
-                    for line in preview.lines() {
-                        println!("\x1b[90m  │ {}\x1b[0m", line);
+                    let total_chars = result.chars().count();
+                    // 仅展示结果"第一行 + 字符数统计"（首行截断到 200 字符，UTF-8 安全）
+                    let first_line: String = result
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim_end()
+                        .chars()
+                        .take(200)
+                        .collect();
+                    println!("\n\x1b[2m[{status}] {tool_name} 执行完成 (输出 {total_chars} 字符)\x1b[0m");
+                    if !first_line.is_empty() {
+                        println!("\x1b[90m  │ {}\x1b[0m", first_line);
                     }
                 }
             }

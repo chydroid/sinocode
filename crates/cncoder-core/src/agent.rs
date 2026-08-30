@@ -2283,6 +2283,13 @@ pub struct AgentLoop {
     /// 上一次用户输入（供路由器使用）
     last_user_input: Option<String>,
 
+    /// 当前任务目标（run/run_single 开始时捕获的真实用户任务，权威来源）。
+    ///
+    /// 上下文压缩后的强制续行提醒、进度摘要均以此为准，避免从消息历史中
+    /// 误取 few-shot 示例或注入的项目上下文（如 CNCODER.md）当作"原始任务目标"，
+    /// 从而导致压缩后模型无端输出与任务无关的总结（用户报告的"压缩后立即结束任务"）。
+    task_goal: String,
+
     /// 扩展思考配置
     extended_thinking: ExtendedThinkingConfig,
 
@@ -2606,6 +2613,7 @@ impl AgentLoop {
             last_finish_reason: None,
             last_inference_had_thinking: false,
             last_user_input: None,
+            task_goal: String::new(),
             extended_thinking,
             memory: None,
             pending_tool_calls: Vec::new(),
@@ -4055,11 +4063,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ) -> CoreResult<RunSingleResult> {
         let start = std::time::Instant::now();
 
+        // R24-FIX(会话隔离)：同 run() 一致，新任务开始前清除遗留 checkpoint，
+        // 防止旧任务的压缩总结注入当前任务的系统提示、污染最终总结。
+        if let Some(ref cp_manager) = self.memory_checkpoint {
+            if let Err(e) = cp_manager.clear_checkpoint() {
+                warn!("清除遗留 checkpoint 失败（忽略，下次压缩时会覆盖）: {}", e);
+            }
+        }
+
         // Headless 模式无用户可交互：禁用 ask_user 暂停（回退为普通工具执行）
         self.user_input_rx = None;
 
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(prompt.clone());
+
+        // R28-FIX(会话/任务隔离)：清除上下文管理器跨任务残留的旧压缩摘要
+        //（可能从会话恢复带入），避免 LLM 压缩降级时回退误用数小时前旧任务的摘要。
+        self.context.clear_compaction_state();
+
+        // R25-FIX: 捕获权威任务目标（同 run()），供上下文压缩后强制续行提醒使用。
+        self.task_goal = truncate_str(&prompt, 600);
+
+        // R27-FIX: 同步到 ContextManager（同 run()），LLM 压缩提示词保留任务目标。
+        self.context.set_task_goal(self.task_goal.clone());
 
         // Bug High 修复：run_single 此前缺失 persistent_memory 注入（run 方法有），
         // 导致批量任务/子代理使用 run_single 时记忆上下文丢失。
@@ -4453,16 +4479,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         "压缩后容忍计数器递减至 {}，强制注入 continue 提醒",
                         self.state.compaction_tolerance_remaining
                     );
-                    let reminder = format!(
+                    // R25-FIX: 提醒中注入权威任务目标，确保压缩后模型仍知道真实任务，
+                    // 避免仅凭最后几条消息（可能已被压缩掉）就误判任务完成。
+                    let task_goal = self.effective_task_goal();
+                    let mut reminder = format!(
                         "<system-reminder>\n\
-                         这是上下文压缩后的恢复阶段（剩余 {} 次额外容忍机会）。\n\
-                         请回顾你自己写的压缩摘要中提到的所有工作项，\n\
+                         这是上下文压缩后的恢复阶段（剩余 {} 次额外容忍机会）。\n",
+                        self.state.compaction_tolerance_remaining
+                    );
+                    if !task_goal.is_empty() {
+                        reminder.push_str(&format!("=== 原始用户任务目标 ===\n{}\n\n", task_goal));
+                    }
+                    reminder.push_str(
+                        "请回顾你自己的压缩摘要中提到的所有工作项，\n\
                          特别是「待执行」「计划」「下一步」等还没完成的事项。\n\
                          不要因为最后几条消息看起来完成了就停止——\n\
                          压缩摘要才是完整的进展记录。\n\
                          如果还有任何未执行的工作，请立即调用工具执行。\n\
+                         你最终的任务总结必须准确反映你本次为上述任务目标实际完成的工作。\n\
                          </system-reminder>",
-                        self.state.compaction_tolerance_remaining
                     );
                     self.messages.push(ChatMessage::user(&reminder));
                     continue;
@@ -6864,6 +6899,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     pub async fn run(mut self, user_message: String) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
         info!("Agent Loop 开始运行，用户消息: {:?}", user_message);
 
+        // R24-FIX(会话隔离)：每个新任务开始前清除遗留的 checkpoint.md。
+        // checkpoint.md 记录的是"上次任务/上次会话压缩时"的进度摘要，跨任务持久残留。
+        // 若不清除，step_build_prompt 每次都会把旧任务的压缩总结（如数小时前的 readme
+        // 修改）随 build_rebuild_context 注入系统提示，模型会误把旧总结当成当前任务的
+        // 完成总结——这正是用户报告的"压缩后立即结束并输出无关旧总结"的根源之一。
+        // 清除后 checkpoint 只承载"本次任务内"的压缩信息（同一次 run 中压缩时重新写入）。
+        if let Some(ref cp_manager) = self.memory_checkpoint {
+            if let Err(e) = cp_manager.clear_checkpoint() {
+                warn!("清除遗留 checkpoint 失败（忽略，下次压缩时会覆盖）: {}", e);
+            }
+        }
+
         // G16: 防休眠守卫（借鉴 jcode power_inhibit）
         // 在自主循环模式（max_iterations > 1）下，启动防休眠守卫防止系统休眠。
         // RAII guard 在 run 方法返回时自动释放 inhibit 锁。
@@ -6921,6 +6968,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(user_message.clone());
+
+        // R28-FIX(会话/任务隔离)：新任务开始时清除上下文管理器里跨任务残留的
+        // 旧压缩摘要（compacted_summary / session_summary，可能从会话恢复带入）。
+        // 否则本次压缩一旦 LLM 降级未产出新摘要，强制续行提醒会误用数小时前
+        // 旧任务的摘要（如"CLI 修改 readme"），模型会把它误当当前任务的完成总结
+        // 输出——"压缩后立即结束任务并输出无关总结"的根源之一。
+        self.context.clear_compaction_state();
+
+        // R25-FIX: 捕获权威任务目标。此字段用于上下文压缩后的强制续行提醒与进度摘要，
+        // 是"原始任务目标"的唯一可靠来源。此前从 self.messages 扫描首个 user 消息，
+        // 会被 few-shot 示例/注入的项目上下文（如 CNCODER.md）污染，导致压缩后
+        // 模型无端输出与任务无关的旧总结（用户报告的"压缩后立即结束任务"）。
+        self.task_goal = truncate_str(&user_message, 600);
+
+        // R27-FIX: 同步到 ContextManager，LLM 压缩提示词强制保留任务目标，
+        // 确保压缩后的摘要始终围绕真实任务展开（而非 few-shot/CNCODER.md 等注入内容）。
+        self.context.set_task_goal(self.task_goal.clone());
 
         // ── 步骤 1：接收用户消息，进入 BuildingPrompt ──
         self.handle_event(AgentEvent::UserMessage(user_message.clone()))
@@ -7914,6 +7978,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             return Ok(());
         }
 
+        // R26-FIX(压缩前先剥离 few-shot)：上一轮构建 Prompt 时注入的 few-shot 示例
+        // 会残留在 self.messages 中。若在压缩检查/压缩执行时仍保留它们，会被计入 Token
+        // 估算（过早触发压缩）、被 LLM 摘要当成对话内容、并在压缩后残留为 user 角色消息，
+        // 模型会误把 few-shot 示例（如"把 docs/guide.md 旧标题改新标题"）当成真实任务，
+        // 从而在压缩后输出与任务无关的总结（用户报告的"压缩后立即结束任务"）。
+        // 此处先剥离，再检查是否需要压缩；后续若无需压缩，few-shot 会在 prompt 尾部重新注入。
+        self.messages.retain(|m| m.name.as_deref() != Some("fewshot"));
+
         // 检查是否需要上下文压缩（基于实际消息估算 Token）
         // 修复：budget.used 在 Agent 循环中不随消息累积更新（仅在会话恢复/压缩时重建），
         // 导致 needs_compaction/should_auto_compact 基于过期数据永不触发。
@@ -8131,6 +8203,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 累计达到阈值后跳过 few-shot 注入，每轮节省约 500 tokens。
         // 首轮（无历史）仍注入 few-shot 提供初始示范。
         const FEW_SHOT_REAL_TOOL_CALL_THRESHOLD: usize = 6;
+        // R26-FIX: 一旦发生过上下文压缩（compaction_count > 0），绝不重新注入 few-shot。
+        // 压缩后历史由「摘要 + 最近原始消息」组成，若再注入 few-shot 的 user 示例消息，
+        // 模型会误把它们当成真实用户任务（本次会话实测：压缩后模型把 few-shot 的
+        // "改 docs/guide.md 标题 / 找 config 与 TODO" 当成已完成任务输出无关总结）。
+        // 真实对话历史本身就是更强的 in-context 示例，无需再注入教学示例。
         let real_tool_call_turns = self
             .messages
             .iter()
@@ -8139,7 +8216,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     && m.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty())
             })
             .count();
-        if real_tool_call_turns < FEW_SHOT_REAL_TOOL_CALL_THRESHOLD {
+        if self.context.compaction_count() == 0
+            && real_tool_call_turns < FEW_SHOT_REAL_TOOL_CALL_THRESHOLD
+        {
             let few_shot_messages = builder.build_few_shot_messages();
             final_messages.extend(few_shot_messages);
         } else {
@@ -10069,6 +10148,51 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     // 正常流程，继续到下方的工具执行或最终回复处理
                 }
             }
+        }
+
+        // R24-FIX(压缩后强制续行)：run() 状态机路径此前不消费 compaction_tolerance_remaining
+        // （仅在 run_single 中消费），导致 GUI 在自动压缩后，模型一返回纯文本"总结"就被当成
+        // Final 直接收尾——"压缩后立即结束任务"。此处补齐：压缩后第 1~3 次 Final 回复，
+        // 把"原始任务目标 + 系统进度摘要"作为继续提醒回注，强制模型回顾后继续，避免失忆误终止。
+        if classification == StepClassification::Final
+            && self.state.compaction_tolerance_remaining > 0
+        {
+            self.state.compaction_tolerance_remaining -= 1;
+            info!(
+                "压缩后容忍计数器递减至 {}（GUI/run 路径），强制注入 continue 提醒",
+                self.state.compaction_tolerance_remaining
+            );
+            let original_task_goal = self.effective_task_goal();
+            let progress_summary = self.generate_progress_summary();
+            let mut reminder = r#"<system-reminder>
+你的对话上下文刚刚被自动压缩（接近 Token 上限）。这是压缩后的恢复阶段。
+不要因为"看不到之前的完整对话"就认为任务已经完成。
+
+"#.to_string();
+            if !original_task_goal.is_empty() {
+                reminder.push_str(&format!("=== 原始用户任务目标 ===\n{}\n\n", original_task_goal));
+            }
+            reminder.push_str(&format!(
+                "=== 系统确定性进度摘要 ===\n{}\n\n",
+                progress_summary
+            ));
+            reminder.push_str(&format!(
+                "请根据以上原始任务目标 + 进度摘要 + 最近的工具结果继续执行任务。\n\
+                 特别注意：如果其中提到「待执行」「计划」「下一步」等未完成的工作项，必须先执行。\n\
+                 你最终的任务总结必须准确反映你本次为上述任务目标实际完成的工作，\n\
+                 不得输出与任务无关的通用结束语。（剩余额外容忍机会 {} 次）\n\
+                 </system-reminder>",
+                self.state.compaction_tolerance_remaining
+            ));
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::Warning(
+                    "压缩后恢复阶段：强制继续执行未完工作".to_string(),
+                ))
+                .await;
+            self.messages.push(ChatMessage::user(&reminder));
+            self.transition_to(AgentState::BuildingPrompt, None);
+            return Ok(());
         }
 
         if classification == StepClassification::Continue {
@@ -13237,6 +13361,36 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         Ok(())
     }
 
+    /// 获取当前任务的权威任务目标。
+    ///
+    /// R25-FIX: 优先返回 run/run_single 入口捕获的 `self.task_goal`；
+    /// 若为空（如旧会话恢复、子代理场景未显式设置），回退扫描消息历史，
+    /// 但会跳过 few-shot 示例（name=="fewshot"）、工具结果（`[工具结果]` 前缀）与
+    /// 注入的系统提示，避免把 CNCODER.md 等项目上下文误当作任务目标。
+    fn effective_task_goal(&self) -> String {
+        if !self.task_goal.is_empty() {
+            return self.task_goal.clone();
+        }
+        self.messages
+            .iter()
+            .filter(|m| {
+                m.role == "user"
+                    && m.name.as_deref() != Some("fewshot")
+                    && m.name.as_deref() != Some("memory")
+            })
+            .map(|m| m.content.as_text())
+            .find(|c| {
+                let t = c.trim();
+                !t.is_empty()
+                    && !t.starts_with("[工具结果]")
+                    && !t.starts_with("=== 原始用户任务目标 ===")
+                    && !t.starts_with("<system-reminder>")
+                    && !t.contains("# CNCODER")
+            })
+            .map(|c| truncate_str(c.as_str(), 600))
+            .unwrap_or_default()
+    }
+
     /// 生成进度摘要（Checkpoint Rebuild 核心方法）
     ///
     /// 对标 MiMo-Code 的 checkpoint-writer subagent 机制，
@@ -13254,6 +13408,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 6. 失败的方案：failed_approaches 记录
     /// 7. 错误恢复历史：重试计数器、断路器状态（对标 §8 Errors section）
     /// 8. 续行提示：引导模型基于摘要继续执行
+    ///
+    /// R25-FIX: 任务目标改为优先使用权威字段 self.task_goal（run/run_single 入口捕获），
+    /// 不再扫描消息历史——历史中首个 user 消息可能是 few-shot 示例或注入的项目上下文
+    /// （如 CNCODER.md），会被误当作任务目标，导致压缩后总结与任务无关。
     fn generate_progress_summary(&self) -> String {
         let mut summary = String::new();
         summary.push_str("# 任务进度摘要（Checkpoint Rebuild）\n\n");
@@ -13269,27 +13427,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             self.state.total_output_tokens
         ));
 
-        // 1. 任务目标：首个 user message
-        let mut task_goal_extracted = false;
-        for msg in &self.messages {
-            if msg.role == "user" {
-                let content = msg.content.as_text();
-                if !content.is_empty() {
-                    let truncated = if content.len() > 500 {
-                        truncate_str(&content, 500)
-                    } else {
-                        content.clone()
-                    };
-                    summary.push_str("## 任务目标\n");
-                    summary.push_str(&truncated);
-                    summary.push_str("\n\n");
-                    task_goal_extracted = true;
-                    break;
-                }
-            }
-        }
-        if !task_goal_extracted {
-            summary.push_str("## 任务目标\n（未能从历史中提取）\n\n");
+        // 1. 任务目标：优先权威字段，回退到扫描历史（跳过 few-shot / 工具结果）
+        let task_goal = self.effective_task_goal();
+        summary.push_str("## 任务目标\n");
+        if task_goal.is_empty() {
+            summary.push_str("（未能从历史中提取）\n\n");
+        } else {
+            summary.push_str(&task_goal);
+            summary.push_str("\n\n");
         }
 
         // 2. 任务树状态（对标 MiMo-Code 的 tasks ledger）
@@ -13783,17 +13928,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // "最近 N 条"、且 LLM 摘要又只做了改写，模型就会丢失任务目标，
         // 导致压缩结束后的总结与前面的任务不相关（用户报告的"重大问题"）。
         // 此处原生保留目标与进度，压缩后随强制继续提醒一并注入，保证连续性。
-        let original_task_goal = self
-            .messages
-            .iter()
-            .filter(|m| m.role == "user")
-            .map(|m| m.content.as_text())
-            .find(|c| {
-                let t = c.trim();
-                !t.is_empty() && !t.starts_with("[工具结果]")
-            })
-            .map(|c| truncate_str(c.as_str(), 500))
-            .unwrap_or_default();
+        //
+        // R25-FIX: 改用权威字段 self.task_goal（run/run_single 入口捕获），
+        // 不再扫描消息历史——历史中的 few-shot 示例 / CNCODER.md 等注入上下文
+        // 会被误当成任务目标（本次会话实测捕获到的是 CNCODER.md 内容），
+        // 使压缩后模型根本不知道真实任务是什么，从而输出无关总结。
+        let original_task_goal = self.effective_task_goal();
         let progress_summary_before = self.generate_progress_summary();
 
         // R23-FIX(#7): 压缩前快照"被移除的原始消息"尾部（最多 30 条，每条截断到 600 字符），
@@ -13829,7 +13969,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 仅日志与 checkpoint（仅 LLM 摘要存在时保存）不同，避免重复压缩。
         let llm_compact_success = match self
             .context
-            .compact_with_llm(self.provider.as_ref(), directives)
+            .compact_with_llm(&self.messages, self.provider.as_ref(), directives)
             .await
         {
             Ok(true) => {
@@ -13883,6 +14023,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         let messages_after = self.messages.len();
 
+        // R28-FIX(压缩比观测，对标用户 20%~30% 目标)：压缩后确定保留段（任务目标 +
+        // 进度摘要 + 摘要 + 最近消息）的 token 占比应维持在约 20%~30%，既不过度压缩
+        // 丢失关键信息，也不保留过多失去压缩意义。此处记录日志供后续调参。
+        if let Some(ref sum) = self.context.compacted_summary {
+            if sum.trim().is_empty() || progress_summary_before.trim().is_empty() {
+                warn!(
+                    "压缩后摘要为空（compacted_summary 长度={}），将依赖强制续行提醒中的\
+                     确定性子系统摘要保留任务上下文",
+                    sum.trim().len()
+                );
+            }
+        }
+        debug!(
+            "上下文压缩后 estimate tokens={}，压缩前消息数={} → 后={}",
+            self.context.current_tokens(),
+            messages_before,
+            messages_after
+        );
+
         // 如果有长期记忆管理器，将提取的重要信息保存
         if let Some(ref memory) = self.memory {
             if !saved_to_memory.is_empty() {
@@ -13935,11 +14094,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 比如忘了"还没执行 simulation 脚本"——导致只凭最后几条消息就判定任务完成。
         // 现在把 compacted_summary（LLM 自己写的"到目前为止的进展摘要"）直接嵌入提醒，
         // 让模型能回忆起挂起的工作。
-        let compacted_summary_text = self
-            .context
-            .compacted_summary
-            .as_deref()
-            .unwrap_or("（压缩摘要生成失败）");
+        //
+        // R28-FIX(关键根因)：`compacted_summary` 必须只来源于【本次压缩】。
+// - LLM 摘要成功：compact_with_llm 写入新摘要 → 采用；
+// - LLM 降级为规则压缩：compact() 也会写入新摘要 → 同样采用；
+// - 无对话消息：compact_with_llm 已显式置 None → 不会残留旧值。
+// 且每个新任务入口 clear_compaction_state 会清空从会话恢复带入的旧摘要。
+// 保证三者都绝不可能返回数小时前旧任务的摘要（此前无条件读取该字段，导致
+// 压缩后模型输出与任务无关的旧总结——用户报告的"压缩后立即结束任务"）。
+let compacted_summary_text = match self
+    .context
+    .compacted_summary
+    .as_deref()
+    .filter(|s| !s.trim().is_empty())
+{
+    Some(s) => s.to_string(),
+    None => progress_summary_before.clone(),
+};
 
         // R22-FIX: 在提醒中额外注入 (1) 压缩前原生捕获的原始任务目标，
         // (2) 确定性的进度摘要（含未完成任务/关键文件）。

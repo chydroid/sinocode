@@ -1719,6 +1719,13 @@ pub struct ContextManager {
     /// 由 AgentLoop 在设置 session_id 时同步设置。
     /// 未设置时压缩事件归到 "__default__" bucket。
     pub session_id: Option<String>,
+
+    /// 当前任务的权威目标（由 AgentLoop 在 run/run_single 入口捕获并同步）。
+    ///
+    /// 注入 LLM 压缩提示词，强制摘要保留"原始任务目标"，
+    /// 避免压缩后模型把 few-shot 示例 / 项目上下文（CNCODER.md）误当任务，
+    /// 输出与任务无关的总结（用户报告的"压缩后立即结束任务"）。
+    task_goal: Option<String>,
 }
 
 /// 压缩结果
@@ -1841,6 +1848,7 @@ impl ContextManager {
             session_summary: None,
             session_summary_threshold: 3,
             session_id: None,
+            task_goal: None,
         }
     }
 
@@ -1859,12 +1867,18 @@ impl ContextManager {
             session_summary: None,
             session_summary_threshold: 3,
             session_id: None,
+            task_goal: None,
         }
     }
 
     /// 设置会话 ID（用于压缩事件追踪）
     pub fn set_session_id(&mut self, session_id: impl Into<String>) {
         self.session_id = Some(session_id.into());
+    }
+
+    /// 设置当前任务的权威目标（供 LLM 压缩提示词保留任务目标）
+    pub fn set_task_goal(&mut self, goal: impl Into<String>) {
+        self.task_goal = Some(goal.into());
     }
 
     /// 获取压缩次数
@@ -3316,6 +3330,22 @@ impl ContextManager {
         self.session_summary = None;
     }
 
+    /// 清除遗留的压缩摘要状态（保留 builder 对话本身）。
+    ///
+    /// R28-FIX(会话/任务隔离)：`compacted_summary` / `session_summary` 是会跨压缩、
+    /// 并可能经会话持久化（from_parts/to_parts）残留的字段。若一个 GUI 新任务复用了
+    /// 一个恢复的会话，其 compacted_summary 里装的是数小时前旧任务的摘要（例如用户
+    /// 报告的"用 CLI 修改 readme 的总结"）。此时若本次压缩的 LLM 调用失败降级、未产出
+    /// 新摘要，上层强制续行提醒会回退读取这个残留的旧摘要，模型便把它误当当前任务的
+    /// 完成总结输出——"压缩后立即结束任务并输出无关总结"的根源。故每个新任务入口
+    /// 必须清除之。
+    pub fn clear_compaction_state(&mut self) {
+        self.compacted_summary = None;
+        self.compaction_count = 0;
+        self.summary_hierarchy.clear();
+        self.session_summary = None;
+    }
+
     /// 直接对一段对话消息执行 LLM 语义压缩（供手动 /compact 在 Agent 非运行态调用）。
     ///
     /// 复用 [`ContextManager::compact_with_llm`] 压缩引擎，与运行中 Agent 的
@@ -3367,7 +3397,9 @@ impl ContextManager {
             }
         }
 
-        let _llm_ok = ctx.compact_with_llm(provider, directives).await?;
+        // R27-FIX: 传入真实对话消息（与此前 compact_with_llm 签名变更保持一致），
+        // 确保 LLM 摘要基于实际对话而非 builder 中的系统提示词。
+        let _llm_ok = ctx.compact_with_llm(messages, provider, directives).await?;
         let compacted: Vec<ChatMessage> = ctx
             .compacted_messages()
             .into_iter()
@@ -3395,21 +3427,30 @@ impl ContextManager {
     /// - `Err(e)`: provider 调用层出错
     pub async fn compact_with_llm(
         &mut self,
+        messages: &[ChatMessage],
         provider: &dyn ModelProvider,
         directives: &str,
     ) -> CoreResult<bool> {
-        // 先克隆消息列表，避免借用冲突
-        let messages_clone: Vec<PromptMessage> = self.builder.messages.clone();
-        let messages = &messages_clone;
+        // 修复根因：使用调用方传入的【真实对话消息】（Agent 循环中的 self.messages）。
+        // 此前读取 self.builder.messages —— 该列表在 Agent 循环中只含系统提示词、
+        // 从不同步对话历史，导致 LLM 摘要因"无对话消息"直接返回 Ok(false)，
+        // 随后上层 Ok(false) 分支又用仅含系统消息的结果覆盖真实历史，
+        // 造成"压缩后上下文丢失、模型失去任务目标、立即结束任务并输出无关总结"。
+        let messages: &[ChatMessage] = messages;
 
-        // 过滤出对话消息
-        let conversation: Vec<&PromptMessage> = messages
+        // 过滤出对话消息（排除系统消息与 few-shot 教学示例）
+        let conversation: Vec<&ChatMessage> = messages
             .iter()
-            .filter(|m| matches!(m.source, MessageSource::Conversation | MessageSource::User | MessageSource::Assistant | MessageSource::ToolResult))
+            .filter(|m| m.role != "system" && m.name.as_deref() != Some("fewshot"))
             .collect();
 
         if conversation.is_empty() {
             // 没有对话消息，使用普通压缩
+            // R28-FIX：必须显式清空 compacted_summary。否则此路径既不产出新摘要、
+            // 也不重建 builder，上层（step_compact_with）若回退读取 compacted_summary
+            // 会拿到跨压缩/会话恢复残留的旧任务摘要（如数小时前 readme 修改的总结），
+            // 模型误把它当当前任务的完成总结——"压缩后立即结束任务并输出无关总结"。
+            self.compacted_summary = None;
             debug!("compact_with_llm: 无对话消息，无需 LLM 摘要");
             return Ok(false);
         }
@@ -3417,10 +3458,10 @@ impl ContextManager {
         // 构建压缩提示词
         // 改进：对关键状态类消息（todo 列表、计划、任务树）完整保留，
         // 其他消息放宽到 800 字符（原 300 太短会截断 todo 列表）
-        let conversation_text = conversation
+        let mut conversation_text = conversation
             .iter()
             .map(|m| {
-                let content = m.content.as_str();
+                let content = m.content.as_text();
                 let is_critical_state = content.contains("任务列表已更新")
                     || content.contains("[x]") && content.contains("[ ]") && content.contains("[~]")
                     || content.contains("[PLAN]")
@@ -3435,10 +3476,50 @@ impl ContextManager {
             .collect::<Vec<_>>()
             .join("\n");
 
+        // R27-FIX(压缩请求体有界化，借鉴 jcode `build_compaction_prompt` 的
+        // `max_prompt_chars`)：压缩请求本身也是发给模型的对话，若把所有历史
+        // （即使每条截断到 800 字符）一次性塞进提示词，长会话下会超过模型上下文
+        // 窗口，导致压缩调用失败并降级。上限设为窗口容量的 70%（约 4 字符/token），
+        // 保留"头部（任务发起与早期决策）+ 尾部（最近进展）"，中间截断。
+        let max_prompt_chars = {
+            let capacity = self.builder.budget().total_capacity;
+            ((capacity as f64 * 0.70) as usize).clamp(8_000, 200_000)
+        };
+        if conversation_text.len() > max_prompt_chars {
+            let head_len = max_prompt_chars * 2 / 5;
+            let total_chars = conversation_text.chars().count();
+            let tail_len = max_prompt_chars * 3 / 5;
+            let tail_start = total_chars.saturating_sub(tail_len);
+            let head: String = conversation_text.chars().take(head_len).collect();
+            let tail: String = conversation_text
+                .chars()
+                .skip(tail_start)
+                .collect::<String>();
+            conversation_text = format!(
+                "{}...\n\n[中间对话已截断以适配压缩请求，共 {} 字符]\n\n{}",
+                head, conversation_text.len(), tail
+            );
+        }
+
+        // R27-FIX: 任务目标强制保留。把 run/run_single 入口捕获的权威任务目标
+        // 注入压缩提示词，LLM 摘要必须围绕它展开，杜绝压缩后把 few-shot 示例或
+        // CNCODER.md 等注入内容误当作任务、输出无关总结。
+        let task_goal_section = self
+            .task_goal
+            .as_deref()
+            .filter(|g| !g.trim().is_empty())
+            .map(|g| {
+                format!(
+                    "▶ 【当前任务目标（必须保留并围绕其继续）】\n{}\n\n",
+                    g
+                )
+            })
+            .unwrap_or_default();
+
         let compact_prompt = format!(
             "请将以下对话压缩为一个简洁的摘要，**必须完整保留以下关键状态结构**：\n\
              \n\
-             ▶ 【必须完整保留】todo 列表 / 任务清单：\n\
+             {}▶ 【必须完整保留】todo 列表 / 任务清单：\n\
              - 以 Markdown 清单格式原样列出所有条目\n\
              - 保留状态标记：[x] 已完成 / [~] 进行中 / [ ] 待执行\n\
              - 保留优先级标记和任务内容\n\
@@ -3466,6 +3547,7 @@ impl ContextManager {
              这两个标签块用于防止重复读取/修改，必须严格输出。\n\
              \n\
              {}对话内容:\n{}",
+            task_goal_section,
             if directives.is_empty() {
                 String::new()
             } else {
@@ -3504,26 +3586,24 @@ impl ContextManager {
                         .collect();
                     Self::verify_compaction_quality(&original_messages, &mut summary);
 
-                    // 保存系统消息
-                    let system_messages: Vec<PromptMessage> = messages
+                    // 保存系统消息（真实 ChatMessage，按 role 过滤）
+                    let system_messages: Vec<ChatMessage> = messages
                         .iter()
-                        .filter(|m| m.source == MessageSource::System)
+                        .filter(|m| m.role == "system")
                         .cloned()
                         .collect();
 
-                    // 保留最近几条消息
-                    // 修复：如果最近 4 条以 assistant(有 tool_calls 的 PromptMessage
-                    // 不会有 tool_calls 字段，但 source=Assistant 且后续缺少 ToolResult)
-                    // 结尾，将 tool_result 降级为 user 消息避免孤立。
-                    // 注意：PromptMessage 不存储 tool_calls/tool_call_id 字段，
-                    // 但 source=ToolResult 的消息转换后 role="tool"，
-                    // 此时若无对应 assistant 则产生孤立 tool 消息。
-                    // 解决：将 source=ToolResult 的消息在保留时转换为 user 消息。
+                    // 保留最近几条消息（真实 ChatMessage）。
+                    // 由于 PromptMessage 不存储 tool_calls/tool_call_id，压缩后重建的
+                    // builder 无法保留 tool 消息的配对关系，故将保留段内的 tool 消息
+                    // 统一降级为 user 消息并加 [工具结果] 前缀，避免 API 400
+                    // "Message has tool role, but there was no previous assistant message
+                    // with a tool call"。同时跳过 few-shot 教学示例（避免再次污染上下文）。
                     let recent_count = self.builder.budget().keep_recent_count;
-                    let mut recent: Vec<PromptMessage> = messages
+                    let mut recent: Vec<ChatMessage> = messages
                         .iter()
                         .rev()
-                        .filter(|m| m.source != MessageSource::System)
+                        .filter(|m| m.role != "system" && m.name.as_deref() != Some("fewshot"))
                         .take(recent_count)
                         .cloned()
                         .collect::<Vec<_>>()
@@ -3532,15 +3612,13 @@ impl ContextManager {
                         .collect();
 
                     // 将 recent 中孤立的 ToolResult 降级为 user 消息
-                    // （因为 PromptMessage 不含 tool_call_id，无法配对）
                     for msg in recent.iter_mut() {
-                        if msg.source == MessageSource::ToolResult {
-                            // ToolResult 消息在压缩后必然变成孤立 tool 消息
-                            // （因 PromptMessage 不存储 tool_call_id）
-                            // 降级为 user 消息，保留内容并加前缀
+                        if msg.role == "tool" {
+                            let content = msg.content.as_text();
                             msg.role = "user".to_string();
-                            msg.content = format!("[工具结果] {}", msg.content);
-                            msg.source = MessageSource::User;
+                            msg.content = MessageContent::text(format!("[工具结果] {}", content));
+                            msg.tool_call_id = None;
+                            msg.tool_calls = None;
                         }
                     }
 
@@ -3552,9 +3630,15 @@ impl ContextManager {
 
                     // 恢复系统消息
                     for msg in &system_messages {
-                        let tokens = TokenCounter::count_tokens(&msg.content);
+                        let content = msg.content.as_text();
+                        let tokens = TokenCounter::count_tokens(&content);
                         self.builder.budget.used += tokens;
-                        self.builder.messages.push(msg.clone());
+                        self.builder.messages.push(PromptMessage {
+                            role: msg.role.clone(),
+                            content,
+                            source: MessageSource::System,
+                            priority: 0,
+                        });
                     }
 
                     // 插入摘要（含「已压缩历史 / 最近原始对话」边界说明）
@@ -3573,9 +3657,19 @@ impl ContextManager {
 
                     // 追加最近消息
                     for msg in &recent {
-                        let tokens = TokenCounter::count_tokens(&msg.content);
+                        let content = msg.content.as_text();
+                        let tokens = TokenCounter::count_tokens(&content);
                         self.builder.budget.used += tokens;
-                        self.builder.messages.push(msg.clone());
+                        self.builder.messages.push(PromptMessage {
+                            role: msg.role.clone(),
+                            content,
+                            source: if msg.role == "user" {
+                                MessageSource::User
+                            } else {
+                                MessageSource::Assistant
+                            },
+                            priority: 8,
+                        });
                     }
 
                     self.compaction_count += 1;
