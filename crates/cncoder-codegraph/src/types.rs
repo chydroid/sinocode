@@ -494,6 +494,26 @@ pub struct SearchResult {
     pub highlights: Vec<String>,
 }
 
+/// 架构漂移对比报告（git 两版本间文件变更 + 循环依赖影响）
+#[derive(Debug, Clone, Default)]
+pub struct ArchDiffReport {
+    pub base: String,
+    pub head: String,
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub removed: Vec<String>,
+    pub circular_impact: Vec<Vec<String>>,
+}
+
+impl ArchDiffReport {
+    /// 检查某文件是否已收录到循环依赖影响列表
+    pub fn new_circular_contains(&self, file: &str) -> bool {
+        self.circular_impact
+            .iter()
+            .any(|c| c.iter().any(|p| p == file))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphStats {
     pub node_count: usize,

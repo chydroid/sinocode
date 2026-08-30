@@ -181,6 +181,43 @@ fn complete_json_brackets(input: &str) -> String {
     result
 }
 
+/// 在专用线程中执行 CodeGraph 的初始化 + 全量索引（首次）或增量同步（之后）。
+///
+/// 供 `AgentLoop::ensure_codegraph_indexed` 调用，封装阻塞式同步 I/O。
+fn run_blocking_codegraph_index(root: &std::path::Path) -> Result<(), String> {
+    use cncoder_codegraph::facade::{is_initialized, CodeGraph};
+    use cncoder_codegraph::IndexProgress;
+
+    let was_initialized = is_initialized(root);
+    let cg = if was_initialized {
+        CodeGraph::open(root).map_err(|e| e.to_string())?
+    } else {
+        CodeGraph::init(root).map_err(|e| e.to_string())?
+    };
+
+    if was_initialized {
+        let r = cg
+            .sync::<fn(&IndexProgress)>(None)
+            .map_err(|e| e.to_string())?;
+        info!(
+            "CodeGraph 增量同步完成: checked={} added={} modified={} removed={}",
+            r.files_checked, r.files_added, r.files_modified, r.files_removed
+        );
+    } else {
+        let r = cg
+            .index_all::<fn(&IndexProgress)>(None)
+            .map_err(|e| e.to_string())?;
+        info!(
+            "CodeGraph 全量索引完成: {} 文件, {} 节点, {} 边",
+            r.files_indexed, r.nodes_created, r.edges_created
+        );
+        if !r.success {
+            return Err(format!("全量索引未成功: {:?}", r.errors.first()));
+        }
+    }
+    Ok(())
+}
+
 // =============================================================================
 // Agent 状态定义
 // =============================================================================
@@ -1525,6 +1562,31 @@ pub struct AgentLoopConfig {
     /// 默认关闭（避免额外模型成本）；开启需配置 SubagentManager。
     #[serde(default)]
     pub auto_review: bool,
+
+    /// 会话开始时是否自动初始化并同步 CodeGraph 索引。
+    ///
+    /// 开启后：首次进项目时自动 `init + 全量索引`，此后每次会话自动增量 `sync`，
+    /// 让仓库符号地图（repo map）、自动 RAG 检索和全部 `codegraph_*` 工具开箱即用，
+    /// 无需模型手动调用 `codegraph_init`。默认开启。
+    #[serde(default = "default_auto_codegraph_index")]
+    pub auto_codegraph_index: bool,
+
+    /// 会话开始时自动索引/同步 CodeGraph 的等待超时（秒）。
+    ///
+    /// 超过该时间会在本次会话放弃生成仓库地图（避免阻塞 Agent 启动），
+    /// 但索引仍会在后台线程继续构建，供后续自动 RAG 和 `codegraph_*` 工具使用。
+    #[serde(default = "default_auto_codegraph_index_timeout_secs")]
+    pub auto_codegraph_index_timeout_secs: u64,
+}
+
+/// `auto_codegraph_index` 的默认值
+fn default_auto_codegraph_index() -> bool {
+    true
+}
+
+/// `auto_codegraph_index_timeout_secs` 的默认值
+fn default_auto_codegraph_index_timeout_secs() -> u64 {
+    180
 }
 
 /// `no_content_timeout_secs` 的默认值（供 serde 属性使用）
@@ -1614,6 +1676,8 @@ impl Default for AgentLoopConfig {
             no_content_wall_clock_timeout_secs:
                 default_no_content_wall_clock_timeout_secs(),
             auto_review: false,
+            auto_codegraph_index: default_auto_codegraph_index(),
+            auto_codegraph_index_timeout_secs: default_auto_codegraph_index_timeout_secs(),
         }
     }
 }
@@ -2370,6 +2434,12 @@ pub struct AgentLoop {
     /// 树形任务跟踪（持久化到 .cncoder/task_tree.md）
     task_tree: crate::task_tree::TaskTree,
 
+    /// CodeGraph 运行时自动监听同步句柄（会话结束 drop 时自动停止）
+    ///
+    /// 挂载在 `set_project_root`：索引就绪后启动后台监听线程，代码一改自动增量 sync，
+    /// 让 repo map / 自动 RAG / codegraph_* 工具始终基于最新索引（收益点#3）。
+    codegraph_auto_sync: Option<cncoder_codegraph::AutoSyncHandle>,
+
     /// 停止提醒是否已注入（防止无限循环）
     stop_reminder_injected: bool,
 
@@ -2640,6 +2710,7 @@ impl AgentLoop {
             session_log: None,
             stream_rules: crate::stream_rules::StreamRuleEngine::new(),
             task_tree: crate::task_tree::TaskTree::new(),
+            codegraph_auto_sync: None,
             stop_reminder_injected: false,
             session_created_at: chrono::Utc::now(),
             override_model: None,
@@ -5262,10 +5333,93 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         self.project_root = root;
 
-        // D1: 自动生成仓库符号地图（repo map）并注入系统提示词
-        // 对标 Aider 的 repo map 和 Cursor 的 codebase indexing
-        // 如果 codegraph 已初始化且有索引数据，生成符号摘要注入 PromptBuilder
+        // D1: 自动生成仓库符号地图（repo map）并注入系统提示词。
+        // 对客 Aider 的 repo map 和 Cursor 的 codebase indexing。
+        // 先确保 CodeGraph 索引就绪（首次自动 init + 全量索引，此后增量 sync），
+        // 再生成符号摘要注入 PromptBuilder，让全部 codegraph_* 工具开箱即用。
+        self.ensure_codegraph_indexed();
         self.generate_and_inject_repo_map();
+        // 索引就绪后启动运行时自动监听 + 增量同步（代码一改索引即更新）
+        self.start_codegraph_auto_sync();
+    }
+
+    /// 确保 CodeGraph 索引在会话开始时已就绪（自动初始化 + 同步）。
+    ///
+    /// 这是"充分使用 CodeGraph"的关键前置：此前 repo map / 自动 RAG / 工具查询
+    /// 都要求用户或模型先手动 `codegraph_init`，否则索引缺失时这些能力全部静默失效。
+    /// 现在改为：
+    /// - 首次进项目：自动 `init + 全量索引`（一次性代价）。
+    /// - 之后每次会话：自动增量 `sync`（基于内容哈希，极快），保持 repo map 新鲜。
+    ///
+    /// 实现要点：
+    /// - 索引在独立线程中执行同步 I/O（index_all/sync 均为阻塞式），主线程用
+    ///   `recv_timeout` 限时等待，避免大项目全量索引卡死 Agent 启动。
+    /// - 超时后本次放弃生成仓库地图，但后台线程继续构建，供后续自动 RAG 与
+    ///   `codegraph_*` 工具使用。
+    fn ensure_codegraph_indexed(&self) {
+        if !self.config.auto_codegraph_index {
+            debug!("auto_codegraph_index 关闭，跳过自动索引/同步");
+            return;
+        }
+        let root = self.project_root.clone();
+        let timeout = std::time::Duration::from_secs(self.config.auto_codegraph_index_timeout_secs);
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        std::thread::Builder::new()
+            .name("codegraph-auto-index".to_string())
+            .spawn(move || {
+                let result = run_blocking_codegraph_index(&root);
+                let _ = tx.send(result);
+            })
+            .map_err(|e| warn!("启动 CodeGraph 自动索引线程失败: {}", e))
+            .ok();
+
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(())) => info!("CodeGraph 索引已就绪（自动初始化/同步完成）"),
+            Ok(Err(e)) => warn!(
+                "CodeGraph 自动索引/同步失败（仍可手动调用 codegraph_init）: {}",
+                e
+            ),
+            Err(_) => warn!(
+                "CodeGraph 自动索引/同步在 {}s 内未完成，本次跳过仓库地图，后台继续构建中",
+                timeout.as_secs()
+            ),
+        }
+    }
+
+    /// 启动 CodeGraph 运行时自动监听 + 增量同步
+    ///
+    /// 复用 `ensure_codegraph_indexed` 之外的常驻后台监听：当项目内源文件被
+    /// 修改/新增/删除时，后台线程自动增量 `sync` 保持索引新鲜，使 repo map、
+    /// 自动 RAG 与全部 `codegraph_*` 工具始终基于最新代码结构，无需手动
+    /// 调用 codegraph_sync（收益点#3"文件监听自动增量更新"）。
+    ///
+    /// 若索引未就绪或启动失败则静默跳过（不影响 Agent 主流程）。
+    fn start_codegraph_auto_sync(&mut self) {
+        if !self.config.auto_codegraph_index {
+            return;
+        }
+        if self.codegraph_auto_sync.is_some() {
+            return;
+        }
+        use cncoder_codegraph::facade::is_initialized;
+        let root = self.project_root.clone();
+        if !is_initialized(&root) {
+            debug!("CodeGraph 未初始化，跳过运行时自动监听");
+            return;
+        }
+        let poll_ms = if self.config.auto_codegraph_index_timeout_secs == 0 {
+            2000
+        } else {
+            (self.config.auto_codegraph_index_timeout_secs * 250).max(1000)
+        };
+        match cncoder_codegraph::spawn_auto_sync_watcher(root, poll_ms) {
+            Ok(handle) => {
+                self.codegraph_auto_sync = Some(handle);
+                info!("CodeGraph 运行时自动监听同步已启动（delay {}ms）", poll_ms);
+            }
+            Err(e) => warn!("启动 CodeGraph 运行时自动监听失败: {}", e),
+        }
     }
 
     /// 截断签名到 max_chars 字符（按字符而非字节，避免 UTF-8 panic）
@@ -5401,8 +5555,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let summary = format!(
             "--- 仓库符号地图 ({} 个文件, {} 个符号) ---\n\
              \n\
-             ⚠️  CodeGraph 已就绪！你可以使用 codegraph_search / codegraph_callers / codegraph_explore 等工具\n\
-             进行精确的符号级代码定位和调用关系分析，比 grep_search 更高效精准。\n\
+             ⚠️  CodeGraph 已就绪（会话已自动索引 + 运行时监听自动增量同步）！全部 codegraph_* 工具可用且索引始终新鲜：\n\
+             \n\
+             - 定位：codegraph_search / codegraph_explore / codegraph_node\n\
+             - 影响面：codegraph_callers / codegraph_callees / codegraph_impact / codegraph_trace / codegraph_find_path\n\
+             - 重构清理：codegraph_references / rename_symbol / extract_function / codegraph_dead_code / codegraph_circular\n\
+             - 架构审查：codegraph_uncovered（未测试函数）/ codegraph_report（架构报告）/ codegraph_arch_diff（git 架构漂移）\n\
+             - 增量化验证：test_affected（只跑受影响测试）\n\
+             \n\
+             处理代码问题时优先用这些工具定位与评估，比 grep_search 更高效精准，切忌跳过它直接 read_file。\n\
+             代码一旦被修改，索引会自动增量更新，无需手动 codegraph_sync。\n\
              详见系统提示中的「CodeGraph 代码图谱使用指南」。\n\
              \n\
              {}",
@@ -13635,7 +13797,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 .any(|s| cl.contains(s) && !is_negated(&cl, s));
             // 弱信号只在消息末尾附近出现才考虑（避免中间叙述性提及）
             let weak_tail = if cl.len() > 100 {
-                &cl[cl.len() - 100..]
+                // 取末尾 100 字节时，起始索引可能落在多字节 UTF-8 字符（中文/emoji）中间，
+                // 直接切片会 panic（start byte index ... is not a char boundary）。
+                // 用 floor_char_boundary 回退到最近的字符边界，保证切片安全。
+                let tail_start = cl.floor_char_boundary(cl.len() - 100);
+                &cl[tail_start..]
             } else {
                 cl.as_str()
             };
@@ -13661,7 +13827,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         .any(|s| line_lower.contains(s) && !is_negated(&line_lower, s));
                     // 弱信号需要在行尾且不是工具结果
                     let line_tail = if line_lower.len() > 60 {
-                        &line_lower[line_lower.len() - 60..]
+                        let tail_start = line_lower.floor_char_boundary(line_lower.len() - 60);
+                        &line_lower[tail_start..]
                     } else {
                         line_lower.as_str()
                     };

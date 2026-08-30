@@ -382,6 +382,59 @@ pub fn register_codegraph_tools(registry: &ToolRegistry) -> ToolResult<()> {
         })),
     )?;
 
+    // ── 架构 / 增量分析工具 ──
+
+    registry.register(
+        Tool::new(
+            "codegraph_uncovered",
+            "检测未被测试引用的函数/方法（覆盖率审查）。遍历图谱中所有 function/method 业务节点，找出没有被测试文件内符号调用/引用的函数。用于评估测试覆盖盲区、定位高风险代码。",
+            ToolCategory::CodeAnalysis,
+            RiskLevel::Low,
+        )
+        .with_parallelizable(false)
+        .with_timeout(60)
+        .with_parameters(json!({
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "最多返回多少个未覆盖函数（默认全部，建议限制避免超长输出）"}
+            }
+        })),
+    )?;
+
+    registry.register(
+        Tool::new(
+            "codegraph_report",
+            "生成代码架构报告（markdown）。聚合文件统计、语言分布、模块耦合（被依赖 Top）、臃肿模块、循环依赖、未测试覆盖函数，输出结构化架构报告，辅助理解代码库结构与发现坏味道。",
+            ToolCategory::CodeAnalysis,
+            RiskLevel::Low,
+        )
+        .with_parallelizable(false)
+        .with_timeout(120)
+        .with_parameters(json!({
+            "type": "object",
+            "properties": {}
+        })),
+    )?;
+
+    registry.register(
+        Tool::new(
+            "codegraph_arch_diff",
+            "对比两个 git 版本的架构漂移。基于 git 获取 base..head 之间文件变更（新增/修改/删除），结合当前图谱分析受影响文件、标注循环依赖风险。用于评审 PR 的架构影响、发现新增循环依赖与架构漂移。",
+            ToolCategory::CodeAnalysis,
+            RiskLevel::Low,
+        )
+        .with_parallelizable(false)
+        .with_timeout(120)
+        .with_parameters(json!({
+            "type": "object",
+            "properties": {
+                "base": {"type": "string", "description": "基准 git 版本（提交哈希 / 分支 / tag，默认为 HEAD~1）"},
+                "head": {"type": "string", "description": "目标 git 版本（默认 HEAD）"}
+            },
+            "required": ["base"]
+        })),
+    )?;
+
     Ok(())
 }
 
@@ -2661,6 +2714,9 @@ mod tests {
             "codegraph_circular",
             "codegraph_trace",
             "codegraph_find_path",
+            "codegraph_uncovered",
+            "codegraph_report",
+            "codegraph_arch_diff",
             "test_affected",
             "rename_symbol",
             "extract_function",
@@ -3156,5 +3212,152 @@ mod tests {
             "文件行数应增加（原 6 行，现 {} 行）",
             new_line_count
         );
+    }
+}
+
+// =============================================================================
+// 架构 / 增量分析执行函数
+// =============================================================================
+
+/// codegraph_uncovered: 未测试函数检测
+pub async fn execute_codegraph_uncovered(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(100) as usize;
+    let working_dir = context.working_dir.clone();
+
+    let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let cg = open_codegraph(&working_dir)?;
+        let uncovered = cg
+            .find_uncovered_functions()
+            .map_err(|e| format!("未测试函数检测失败: {}", e))?;
+        if uncovered.is_empty() {
+            return Ok("**未测试函数检测:** 所有业务函数均被测试引用 ✔".to_string());
+        }
+        let mut lines = Vec::new();
+        lines.push(format!("**未测试函数检测 (共 {} 个):**", uncovered.len()));
+        for n in uncovered.iter().take(limit) {
+            lines.push(format!(
+                "- [{}] {} @ {}:{}",
+                n.kind.as_str(),
+                n.qualified_name,
+                n.file_path,
+                n.start_line
+            ));
+        }
+        if uncovered.len() > limit {
+            lines.push(format!("… 其余 {} 个（可提高 limit 查看）", uncovered.len() - limit));
+        }
+        Ok(lines.join("\n"))
+    })
+    .await
+    .map_err(|e| ToolError::ExecutionFailed {
+        tool: "codegraph_uncovered".to_string(),
+        message: format!("查询任务失败: {}", e),
+    })?;
+
+    match result {
+        Ok(output) => Ok(ToolExecutionResult::success(
+            "codegraph_uncovered",
+            truncate_output_smart(&output, 30000),
+        )),
+        Err(e) => Ok(ToolExecutionResult::failure("codegraph_uncovered", e)),
+    }
+}
+
+/// codegraph_report: 架构报告
+pub async fn execute_codegraph_report(
+    _args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let working_dir = context.working_dir.clone();
+
+    let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let cg = open_codegraph(&working_dir)?;
+        cg.generate_architecture_report()
+            .map_err(|e| format!("生成架构报告失败: {}", e))
+    })
+    .await
+    .map_err(|e| ToolError::ExecutionFailed {
+        tool: "codegraph_report".to_string(),
+        message: format!("生成任务失败: {}", e),
+    })?;
+
+    match result {
+        Ok(output) => Ok(ToolExecutionResult::success(
+            "codegraph_report",
+            truncate_output_smart(&output, 30000),
+        )),
+        Err(e) => Ok(ToolExecutionResult::failure("codegraph_report", e)),
+    }
+}
+
+/// codegraph_arch_diff: git 架构漂移对比
+pub async fn execute_codegraph_arch_diff(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let base = args
+        .get("base")
+        .and_then(|v| v.as_str())
+        .unwrap_or("HEAD~1")
+        .to_string();
+    let head = args
+        .get("head")
+        .and_then(|v| v.as_str())
+        .unwrap_or("HEAD")
+        .to_string();
+    let working_dir = context.working_dir.clone();
+
+    let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let cg = open_codegraph(&working_dir)?;
+        let report = cg
+            .arch_diff(&base, &head)
+            .map_err(|e| format!("架构漂移对比失败: {}", e))?;
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "# 架构漂移对比 `{}..{}`\n",
+            report.base, report.head
+        ));
+        lines.push(format!("- 新增文件: **{}**", report.added.len()));
+        lines.push(format!("- 修改文件: **{}**", report.modified.len()));
+        lines.push(format!("- 删除文件: **{}**", report.removed.len()));
+
+        if !report.added.is_empty() {
+            lines.push("\n## 新增文件\n".to_string());
+            for f in &report.added {
+                lines.push(format!("- `{}`", f));
+            }
+        }
+        if !report.circular_impact.is_empty() {
+            lines.push("\n## 循环依赖风险\n".to_string());
+            lines.push(format!(
+                "变更文件触及其中的 **{}** 条循环依赖:\n",
+                report.circular_impact.len()
+            ));
+            for cycle in &report.circular_impact {
+                lines.push(format!("- {}", cycle.join(" → ")));
+            }
+        } else {
+            lines.push("\n本次变更未触及现有循环依赖 ✔".to_string());
+        }
+        Ok(lines.join("\n"))
+    })
+    .await
+    .map_err(|e| ToolError::ExecutionFailed {
+        tool: "codegraph_arch_diff".to_string(),
+        message: format!("查询任务失败: {}", e),
+    })?;
+
+    match result {
+        Ok(output) => Ok(ToolExecutionResult::success(
+            "codegraph_arch_diff",
+            truncate_output_smart(&output, 30000),
+        )),
+        Err(e) => Ok(ToolExecutionResult::failure("codegraph_arch_diff", e)),
     }
 }

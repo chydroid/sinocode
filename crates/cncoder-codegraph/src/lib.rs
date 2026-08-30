@@ -41,4 +41,4 @@ pub use graph::{GraphTraverser, GraphQueryManager};
 pub use context::{ContextBuilder, extract_symbols_from_query, format_context_as_markdown, format_context_as_json};
 pub use sync::{SyncEngine, FileWatcher, WatchOptions, IndexProgress, IndexResult, SyncResult};
 pub use resolution::{ReferenceResolver, ResolutionStats};
-pub use facade::{CodeGraph, get_codegraph_dir, get_database_path, is_initialized};
+pub use facade::{CodeGraph, get_codegraph_dir, get_database_path, is_initialized, AutoSyncHandle, spawn_auto_sync_watcher};

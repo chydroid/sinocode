@@ -12,6 +12,7 @@
 //!   `get_type_hierarchy` / `find_usages` / `find_path`
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::context::ContextBuilder;
 use crate::db::DatabaseConnection;
@@ -54,6 +55,192 @@ pub fn get_database_path(project_root: &Path) -> PathBuf {
 /// 判断项目是否已初始化
 pub fn is_initialized(project_root: &Path) -> bool {
     get_codegraph_dir(project_root).is_dir()
+}
+
+/// 判断文件路径是否为测试文件
+///
+/// 通过常见的测试命名习惯识别：路径含 `/test/`、`/tests/`、`_test.`、`_spec.`、
+/// `.spec.`、`.test.`、`test_` 等标志。
+fn is_test_file_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    let candidates = [
+        "/tests/",
+        "/test/",
+        "_test.",
+        ".test.",
+        "_spec.",
+        ".spec.",
+        "test_",
+        "tests",
+    ];
+    candidates.iter().any(|c| lower.contains(c))
+}
+
+/// 将字节数格式化为人类可读大小
+fn format_stats_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+/// 统一路径分隔符（反斜杠转正斜杠）
+fn normalize_slashes(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+/// 通过 git 获取 base..head 之间的文件变更（name-status）
+///
+/// 返回三个集合：新增、修改、删除。依赖本机已安装 `git`。
+fn git_diff_name_status(
+    project_root: &Path,
+    base: &str,
+    head: &str,
+) -> CodeGraphResult<(Vec<String>, Vec<String>, Vec<String>)> {
+    let range = format!("{}..{}", base, head);
+    let output = std::process::Command::new("git")
+        .arg("diff")
+        .arg("--name-status")
+        .arg(&range)
+        .current_dir(project_root)
+        .output()
+        .map_err(|e| CodeGraphError::DatabaseError(format!("git diff 执行失败: {}", e)))?;
+
+    if !output.status.success() {
+        // 可能 head 未指定（默认工作区），回退到 base..HEAD
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CodeGraphError::DatabaseError(format!(
+            "git diff 失败 ({}): {}",
+            range, stderr
+        )));
+    }
+
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut removed = Vec::new();
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, '\t');
+        let status = parts.next().unwrap_or("").trim();
+        let path = parts.next().unwrap_or("").trim().to_string();
+        if path.is_empty() {
+            continue;
+        }
+        match status.chars().next() {
+            Some('A') => added.push(path),
+            Some('M') => modified.push(path),
+            Some('D') => removed.push(path),
+            Some('R') => {
+                // rename：`R100 old -> new` 后带 `\tnew`
+                if let Some((_, new_path)) = line.split_once(" -> ") {
+                    added.push(new_path.trim().to_string());
+                } else if !path.is_empty() {
+                    modified.push(path);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((added, modified, removed))
+}
+
+// ── 运行时自动监听同步 ──
+
+/// 运行时自动监听同步器的停止句柄
+///
+/// Drop 时自动停止后台 worker 线程，避免线程泄漏。
+pub struct AutoSyncHandle {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    _join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for AutoSyncHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl AutoSyncHandle {
+    /// 手动请求停止后台监听/同步线程
+    pub fn stop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(j) = self._join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// 启动运行时自动监听 + 增量同步后台线程
+///
+/// 使 CodeGraph 索引在代码修改后自动保持新鲜（收益点#3"文件监听自动增量更新"）。
+/// 后台线程：
+/// - 用 [`FileWatcher`]（notify）监听项目目录源文件变更，累积到 pending 集合；
+/// - 定期（`poll_interval_ms`，默认 2000ms）检查 `should_sync()`；
+/// - 当有变更且超过 debounce 时间后，重新打开 CodeGraph 并执行增量 `sync()`（内容哈希去重，极快）。
+///
+/// 返回 [`AutoSyncHandle`]；`agent` 会持有它，会话结束 drop 时自动停止。
+///
+/// **注意**：回调内执行 `CodeGraph::open + sync`，是同步阻塞 IO，在本函数内部线程
+/// 执行，不阻塞 Agent 主逻辑。
+pub fn spawn_auto_sync_watcher(
+    project_root: PathBuf,
+    poll_interval_ms: u64,
+) -> CodeGraphResult<AutoSyncHandle> {
+    if !is_initialized(&project_root) {
+        return Err(CodeGraphError::NotInitialized(format!(
+            "CodeGraph not initialized in {}. Run init() first.",
+            project_root.display()
+        )));
+    }
+
+    let mut watcher = FileWatcher::new(&project_root, WatchOptions::default());
+    watcher.start().map_err(|e| {
+        CodeGraphError::DatabaseError(format!("Failed to start auto-sync file watcher: {}", e))
+    })?;
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let poll = std::time::Duration::from_millis(poll_interval_ms);
+
+    let join = std::thread::Builder::new()
+        .name("codegraph-auto-sync".to_string())
+        .spawn(move || {
+            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                // 是否需要增量同步（有变更且超过 debounce）
+                if watcher.should_sync() {
+                    match CodeGraph::open(&project_root) {
+                        Ok(cg) => {
+                            if let Err(e) = cg.sync::<fn(&IndexProgress)>(None) {
+                                tracing::warn!("CodeGraph 自动增量同步失败: {}", e);
+                            }
+                        }
+                        Err(e) => tracing::warn!("CodeGraph 自动同步打开失败: {}", e),
+                    }
+                }
+                std::thread::sleep(poll);
+            }
+        })
+        .map_err(|e| {
+            CodeGraphError::DatabaseError(format!("Failed to spawn auto-sync thread: {}", e))
+        })?;
+
+    Ok(AutoSyncHandle {
+        stop,
+        _join: Some(join),
+    })
 }
 
 impl CodeGraph {
@@ -236,6 +423,209 @@ impl CodeGraph {
         let q = self.queries();
         let m = GraphQueryManager::new(&q);
         m.find_by_qualified_name(pattern)
+    }
+
+    /// 检测未被测试引用的函数/方法（覆盖率审查）
+    ///
+    /// 逻辑：遍历所有 function/method 节点，若该节点所在文件为测试文件
+    /// （路径含 test/tests/_test/_spec/spec 等标志），视为测试辅助函数跳过；
+    /// 否则检查其入边——若没有任何来自"测试文件内符号"的调用/引用边，
+    /// 则认为该函数未被测试覆盖。返回未覆盖节点列表。
+    pub fn find_uncovered_functions(&self) -> CodeGraphResult<Vec<Node>> {
+        let q = self.queries();
+        let files = q.get_all_files()?;
+        // 收集测试文件路径集合
+        let test_file_set: std::collections::HashSet<String> = files
+            .iter()
+            .filter(|f| is_test_file_path(&f.path))
+            .map(|f| f.path.clone())
+            .collect();
+
+        // 找到所有来自测试文件的节点（id -> file_path）作为"已覆盖来源"
+        let mut covered = std::collections::HashSet::new();
+        let mut all_funcs = Vec::new();
+        for kind in [NodeKind::Function, NodeKind::Method] {
+            for node in q.get_nodes_by_kind(kind)? {
+                if test_file_set.contains(&node.file_path) {
+                    // 测试文件自身的函数视为测试辅助，不算业务代码
+                    continue;
+                }
+                all_funcs.push(node);
+            }
+        }
+
+        // 对每个函数：检查入边来源是否处于测试文件
+        for node in &all_funcs {
+            let incoming = q.get_incoming_edges(&node.id, None)?;
+            let mut has_test_caller = false;
+            for e in incoming {
+                if e.kind == EdgeKind::Contains {
+                    continue;
+                }
+                if let Ok(Some(src)) = q.get_node_by_id(&e.source) {
+                    if test_file_set.contains(&src.file_path) {
+                        has_test_caller = true;
+                        break;
+                    }
+                }
+            }
+            if has_test_caller {
+                covered.insert(node.id.clone());
+            }
+        }
+
+        Ok(all_funcs
+            .into_iter()
+            .filter(|n| !covered.contains(&n.id))
+            .collect())
+    }
+
+    /// 生成架构报告（markdown）
+    ///
+    /// 聚合文件统计、语言分布、依赖关系（核心/臃肿模块）、循环依赖与未测试函数，
+    /// 输出结构化 markdown 文本，辅助架构理解与代码审查。
+    pub fn generate_architecture_report(&self) -> CodeGraphResult<String> {
+        let q = self.queries();
+        let stats = q.get_stats()?;
+        let files = q.get_all_files()?;
+        let cycles = {
+            let m = GraphQueryManager::new(&q);
+            m.find_circular_dependencies()?
+        };
+        let uncovered = self.find_uncovered_functions()?;
+
+        let mut s = String::new();
+        s.push_str("# 代码架构报告\n\n");
+        s.push_str(&format!(
+            "- 文件数: **{}**\n- 符号节点: **{}**\n- 关系边: **{}**\n",
+            stats.file_count, stats.node_count, stats.edge_count
+        ));
+        s.push_str("- 数据库体积: ");
+        s.push_str(&format_stats_size(stats.db_size_bytes));
+        s.push('\n');
+
+        // 语言分布
+        if !stats.files_by_language.is_empty() {
+            s.push_str("\n## 语言分布\n\n");
+            let mut langs: Vec<_> = stats.files_by_language.iter().collect();
+            langs.sort_by(|a, b| b.1.cmp(a.1));
+            s.push_str("| 语言 | 文件数 |\n|------|--------|\n");
+            for (lang, count) in langs {
+                s.push_str(&format!("| {} | {} |\n", lang, count));
+            }
+        }
+
+        // 核心/臃肿模块：按每个文件的依赖者数量（被依赖程度）排序
+        s.push_str("\n## 模块耦合（被依赖 Top 10）\n\n");
+        let mut dep_counts: Vec<(String, usize)> = Vec::new();
+        for f in &files {
+            let dependents = q.get_dependent_file_paths(&f.path)?.len();
+            dep_counts.push((f.path.clone(), dependents));
+        }
+        dep_counts.sort_by(|a, b| b.1.cmp(&a.1));
+        s.push_str("| 文件 | 被依赖数 |\n|------|----------|\n");
+        for (path, count) in dep_counts.iter().take(10) {
+            s.push_str(&format!("| `{}` | {} |\n", path, count));
+        }
+
+        // 臃肿模块：按节点数排序
+        s.push_str("\n## 符号最多的文件（臃肿候选 Top 10）\n\n");
+        let mut size_list: Vec<(String, u32)> = files
+            .iter()
+            .map(|f| (f.path.clone(), f.node_count))
+            .collect();
+        size_list.sort_by(|a, b| b.1.cmp(&a.1));
+        for (path, count) in size_list.iter().take(10) {
+            if *count > 0 {
+                s.push_str(&format!("- `{}`: {} 个符号\n", path, count));
+            }
+        }
+
+        // 循环依赖
+        s.push_str("\n## 循环依赖\n\n");
+        if cycles.is_empty() {
+            s.push_str("未发现循环依赖 ✔\n");
+        } else {
+            s.push_str(&format!("发现 **{}** 个循环依赖:\n\n", cycles.len()));
+            for cycle in &cycles {
+                s.push_str(&format!("- {}\n", cycle.join(" → ")));
+            }
+        }
+
+        // 未测试函数
+        s.push_str("\n## 未测试覆盖的函数\n\n");
+        if uncovered.is_empty() {
+            s.push_str("全部业务函数均被测试引用 ✔\n");
+        } else {
+            s.push_str(&format!(
+                "共 **{}** 个业务函数未被测试引用:\n\n",
+                uncovered.len()
+            ));
+            for n in uncovered.iter().take(30) {
+                s.push_str(&format!(
+                    "- `{}` @ {}:{}\n",
+                    n.qualified_name, n.file_path, n.start_line
+                ));
+            }
+            if uncovered.len() > 30 {
+                s.push_str(&format!(
+                    "… 其余 {} 个略（可用 codegraph_uncovered 查看全部）\n",
+                    uncovered.len() - 30
+                ));
+            }
+        }
+
+        Ok(s)
+    }
+
+    /// 对比两个 git 版本的架构漂移（新增依赖/循环依赖）
+    ///
+    /// 通过 git 获取 base..head 之间的文件变更（新增/修改/删除），
+    /// 再结合当前索引分析受影响文件与潜在的循环依赖风险。
+    /// 返回 markdown 报告字符串。
+    pub fn arch_diff(
+        &self,
+        base: &str,
+        head: &str,
+    ) -> CodeGraphResult<ArchDiffReport> {
+        let (added, modified, removed) = git_diff_name_status(&self.project_root, base, head)?;
+        let mut report = ArchDiffReport::default();
+
+        // 填充统计
+        report.base = base.to_string();
+        report.head = head.to_string();
+        report.added = added.clone();
+        report.modified = modified.clone();
+        report.removed = removed.clone();
+
+        // 对新增/修改文件，检查是否引入新的循环依赖（结合文件依赖关系）
+        let q = self.queries();
+        let all_files = q.get_all_files()?;
+        let known: std::collections::HashSet<String> = all_files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+
+        // 一次性计算全部循环依赖，再按变更文件筛选（避免 N 次全图 DFS）
+        let cycles = {
+            let m = GraphQueryManager::new(&q);
+            m.find_circular_dependencies()?
+        };
+        for f in added.iter().chain(modified.iter()) {
+            let norm = normalize_slashes(f);
+            if !known.contains(&norm) {
+                continue;
+            }
+            for cycle in &cycles {
+                if cycle.iter().any(|c| c == &norm) {
+                    if !report.new_circular_contains(&norm) {
+                        report.circular_impact.push(cycle.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(report)
     }
 
     // ── 图遍历 ──

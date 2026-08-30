@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.177] - 2026-08-30
+
+### 加强 CodeGraph 充分使用
+
+- **自动初始化 + 自动同步（核心）**：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 新增 `AgentLoopConfig.auto_codegraph_index`（默认开启）与 `auto_codegraph_index_timeout_secs`。会话开始时 `ensure_codegraph_indexed()` 在独立线程自动 `init + 全量索引`（首次）或增量 `sync`（此后，基于内容哈希极快），让仓库符号地图 / 自动 RAG / 全部 `codegraph_*` 工具开箱即用，不再要求模型手动先调 `codegraph_init`。主线程用 `recv_timeout` 限时等待避免大项目卡死启动，超时则后台继续构建。
+- **系统提示补强**：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs) 的「CodeGraph 代码图谱使用指南」速查表由 9 个补齐为全部 16 个工具，修正失效旧名 `codegraph_shortest_path` → 实际工具 `codegraph_find_path`；决策规则新增 `codegraph_impact`（影响半径）、`codegraph_trace`/`codegraph_find_path`（链路）、`test_affected`（增量测试）、`rename_symbol`/`extract_function`（重构）、`codegraph_circular`（循环依赖）等场景。
+- **仓库地图文案升级**：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 的 repo map 注入消息改为分类罗列全部 `codegraph_*` 工具并注明"会话已自动索引/同步"，强化"先定位再 read_file"的约束。
+- **运行时文件监听自动增量同步（本版本新增强化）**：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 新增 `spawn_auto_sync_watcher` 与 `AutoSyncHandle`；[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 会话就绪后持有句柄，后台线程用 `FileWatcher`（notify）监听源文件变更，达到去抖时间后自动增量 `sync()`（内容哈希去重），实现"代码一改索引即更新"，会话结束 drop 自动停止，无需手动 `codegraph_sync`。
+- **新增未测试函数检测** `codegraph_uncovered`：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 遍历所有 function/method 业务节点，找出未被测试文件内符号调用/引用的函数，评估覆盖盲区与高风险代码。
+- **新增架构报告工具** `codegraph_report`：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 汇总核心模块、臃肿模块、循环依赖、未测试函数，输出 markdown 架构报告，辅助快速理解代码库与发现坏味道。
+- **新增 git 架构漂移对比** `codegraph_arch_diff`：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 通过 `git diff --name-status` 取 base..head 增/改/删文件，结合图谱依赖分析输出架构漂移与新增循环依赖风险，用于 PR 评审。
+- **修复编译警告**：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs) `apply_tool_result_budget` 参数 `&mut Vec<ChatMessage>` → `&mut [ChatMessage]`，消除 clippy `ptr_arg` 警告。
+
 ## [CLI/GUI 1.0.176] - 2026-08-30
 
 ### R35 修复：microcompact 启发式压缩导致 LLM 反复重读文件 / edit_file 失败
