@@ -23,9 +23,11 @@ interface RepoMapInvalidatedPayload {
   timestamp: string;
 }
 interface CodegraphIndexedPayload {
-  nodes: number;
-  edges: number;
-  files: number;
+  op?: string;
+  summary?: string;
+  nodes?: number;
+  edges?: number;
+  files?: number;
 }
 
 export function useRepoMapInvalidation(): void {
@@ -63,12 +65,19 @@ export function useRepoMapInvalidation(): void {
     // 刷新完成 → 成功提示
     track(
       listen<CodegraphIndexedPayload>("codegraph_indexed", (ev) => {
-        toastApi.success(
-          t("repoMap.refreshed", {
-            files: ev.payload.files,
-            nodes: ev.payload.nodes,
-          }),
-        );
+        const p = ev.payload;
+        // 后端可能只带 summary（增量同步/全量索引），也可能只带 files/nodes（手动刷新）。
+        // 优先展示后端生成的真实摘要文本，避免读到 undefined 计数导致"undefined 个文件"的乱码 toast。
+        if (typeof p.summary === "string" && p.summary.length > 0) {
+          toastApi.success(p.summary);
+        } else if (typeof p.files === "number" && typeof p.nodes === "number") {
+          toastApi.success(
+            t("repoMap.refreshed", {
+              files: p.files,
+              nodes: p.nodes,
+            }),
+          );
+        }
       }),
     );
 

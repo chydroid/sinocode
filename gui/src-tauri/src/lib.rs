@@ -1764,7 +1764,10 @@ async fn send_message(
                         }));
                         match result {
                             Ok(Ok(cg)) => {
-                                let op_result = if was_already_init {
+                                // R42-FIX: emit 同时携带数字计数与摘要文本，前端 toast 不再读到
+                                // undefined 的 files/nodes（此前只发 {op, summary}，前端却读 ev.payload.files
+                                // /ev.payload.nodes，导致"符号索引已刷新（undefined 个文件，undefined 个符号）"）。
+                                let op_result: Option<(String, String, i64, i64, i64)> = if was_already_init {
                                     let sync_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                         cg.sync::<fn(&cncoder_codegraph::IndexProgress)>(None)
                                     }));
@@ -1774,7 +1777,13 @@ async fn send_message(
                                                 "CodeGraph 增量同步完成: checked={} added={} modified={} removed={}",
                                                 r.files_checked, r.files_added, r.files_modified, r.files_removed
                                             );
-                                            Some(("sync", format!("增量同步完成，检查 {} 个文件", r.files_checked)))
+                                            Some((
+                                                "sync".to_string(),
+                                                format!("增量同步完成，检查 {} 个文件", r.files_checked),
+                                                r.files_checked as i64,
+                                                0,
+                                                0,
+                                            ))
                                         }
                                         Ok(Err(e)) => {
                                             tracing::warn!("CodeGraph 增量同步失败: {}", e);
@@ -1800,7 +1809,13 @@ async fn send_message(
                                                 "CodeGraph 全量索引完成: {} 节点, {} 边, {} 文件",
                                                 r.nodes_created, r.edges_created, r.files_indexed
                                             );
-                                            Some(("index", format!("全量索引完成，{} 文件", r.files_indexed)))
+                                            Some((
+                                                "index".to_string(),
+                                                format!("全量索引完成，{} 文件，{} 符号", r.files_indexed, r.nodes_created),
+                                                r.files_indexed as i64,
+                                                r.nodes_created as i64,
+                                                r.edges_created as i64,
+                                            ))
                                         }
                                         Ok(Err(e)) => {
                                             tracing::warn!("CodeGraph 全量索引失败: {}", e);
@@ -1817,10 +1832,16 @@ async fn send_message(
                                         }
                                     }
                                 };
-                                if let Some((op, summary)) = op_result {
+                                if let Some((op, summary, files, nodes, edges)) = op_result {
                                     let _ = app_handle_for_index.emit(
                                         "codegraph_indexed",
-                                        serde_json::json!({ "op": op, "summary": summary }),
+                                        serde_json::json!({
+                                            "op": op,
+                                            "summary": summary,
+                                            "files": files,
+                                            "nodes": nodes,
+                                            "edges": edges,
+                                        }),
                                     );
                                 }
                             }

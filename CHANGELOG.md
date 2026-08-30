@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.184] - 2026-08-31
+
+### 交互/稳定修复
+
+- **思考过程整轮折叠**：取消"单段思考按长度单独折叠"，改为在完整思考过程结束后对整轮折叠为单一预览块；折叠时保留字符数由「设置 → 外观 → 思考折叠预览字符数」控制（流式期间仍展开，超长完成态才整轮折叠，可点击展开/收起）。（[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)）
+- **隐藏「消息历史修复」提示**：agent 对不配对的 tool_calls 补占位 tool_result 属后台自愈，不再作为可见 Warning 推给聊天窗，仅保留日志。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
+- **CodeGraph 使用引导无条件注入**：此前仓库符号地图为空时会把"优先使用 codegraph 工具"的引导整体丢弃，模型随退回 grep/read_file 而从不调用 codegraph；现即便地图为空也注入引导（并注明索引起步中可稍后重查）。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
+- **edit_file 参数校验修复**：模型用 `old_string`/`new_string` 别名调用 edit_file 时，因 schema `required` 强制 `old_str`/`new_str` 被参数校验层直接拒绝（多次编辑失败根因）；`required` 置空，executor 端别名回退即可命中。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs)）
+- **「符号索引已刷新」toast 显示 undefined 修复**：任务启动自动索引 emit 只带 `{op,summary}`，前端却读 `files/nodes` 导致乱码；现后端同时携带计数，前端优先展示实际摘要文本。（[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs) / [useRepoMapInvalidation.ts](file:///e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts)）
+
 ## [CLI/GUI 1.0.183] - 2026-08-30
 
 ### 媒体/二进制与 reasoning 处理补全（借鉴 MiMo stripNonEssential + jcode content_char_count）

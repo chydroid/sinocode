@@ -150,84 +150,35 @@ const DEFAULT_REASONING_PREVIEW_LEN = 150;
 const ReasoningBlock = memo(
   function ReasoningBlock({
     block,
-    streaming,
     showCursor,
-    forceCollapsed,
-    reasoningPreviewLen = DEFAULT_REASONING_PREVIEW_LEN,
   }: {
     block: string;
-    streaming: boolean;
     showCursor: boolean;
-    forceCollapsed?: boolean;
-    reasoningPreviewLen?: number;
   }) {
-    // 初始即流式态，先展示完整内容
-    const [expanded, setExpanded] = useState(streaming && !forceCollapsed);
-
-    // 预览长度为 0 时表示不折叠
-    const noCollapse = reasoningPreviewLen === 0;
-
-    // 流式期间保持展开；仅在回合整体完成后（streaming 变 false）才按长度折叠
-    useEffect(() => {
-      if (streaming) {
-        setExpanded(!forceCollapsed);
-      } else if (!noCollapse && block.length > reasoningPreviewLen) {
-        setExpanded(false);
-      }
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [streaming, forceCollapsed, noCollapse, reasoningPreviewLen]);
-
-    const isLong = !noCollapse && block.length > reasoningPreviewLen;
-    // 折叠的长段落显示展开按钮（流式期间被 forceCollapsed 的旧段也可手动展开）
-    const showToggle = isLong && !expanded;
-    const preview = isLong ? block.slice(0, reasoningPreviewLen) + "…" : block;
-
+    // 单段思考始终全量展开，不再按长度单独折叠。
+    // 折叠统一由父级 ReasoningBlocks 在"完整思考过程结束后"整轮折叠。
     return (
       <div className="reasoning-block border-l-2 border-accent/40 pl-2.5 py-1 text-xs text-text-secondary bg-surface-active/40 rounded-r-md">
-        <div className="flex items-start gap-1">
-          {showToggle ? (
-            <button
-              type="button"
-              className="mt-0.5 text-text-tertiary hover:text-accent transition-colors shrink-0"
-              onClick={() => setExpanded((v) => !v)}
-              aria-label={expanded ? "收起此段思考" : "展开此段思考"}
-            >
-              {expanded ? (
-                <FiChevronDown className="w-3 h-3" />
-              ) : (
-                <FiChevronRight className="w-3 h-3" />
-              )}
-            </button>
+        <div className="whitespace-pre-wrap break-words leading-[1.6]">
+          {showCursor ? (
+            <>
+              {stripEmptyLinkRefs(block)}
+              <span className="streaming-cursor" />
+            </>
           ) : (
-            <span className="w-3 h-3 shrink-0 mt-0.5" />
+            stripEmptyLinkRefs(block)
           )}
-          <div className="flex-1 min-w-0 whitespace-pre-wrap break-words leading-[1.6]">
-            {expanded || !isLong ? (
-              showCursor ? (
-                <>
-                  {stripEmptyLinkRefs(block)}
-                  <span className="streaming-cursor" />
-                </>
-              ) : (
-                stripEmptyLinkRefs(block)
-              )
-            ) : (
-              preview
-            )}
-          </div>
         </div>
       </div>
     );
   },
   // 内容级比较：block 字符串内容未变则跳过重渲染（split 每次生成新对象，引用比较会失效）
-  (prev, next) =>
-    prev.block === next.block &&
-    prev.streaming === next.streaming &&
-    prev.showCursor === next.showCursor &&
-    prev.forceCollapsed === next.forceCollapsed
+  (prev, next) => prev.block === next.block && prev.showCursor === next.showCursor
 );
 
-/// 思考过程渲染：按 \n\n 分段。整轮流式期间所有段落全展开，回合完成后超长段自动折叠；最后一段显示流式光标
+/// 思考过程渲染：按 \n\n 分段。流式期间展示最近若干段（DOM 安全防冻结）；
+/// 完整思考过程结束后，若整轮超长则"整轮折叠"为单一预览块（保留字符数由
+/// reasoningPreviewLen 控制），单段不再按长度单独折叠。最后一段显示流式光标。
 const ReasoningBlocks = memo(function ReasoningBlocks({
   reasoning,
   isStreaming,
@@ -244,54 +195,97 @@ const ReasoningBlocks = memo(function ReasoningBlocks({
       .filter((b) => b.length > 0);
   }, [reasoning]);
 
+  // 预览长度为 0 表示永不折叠
+  const noCollapse = reasoningPreviewLen === 0;
+  const previewLen = reasoningPreviewLen ?? DEFAULT_REASONING_PREVIEW_LEN;
+  // 整轮思考是否超长（决定完成态是否折叠整轮）
+  const wholeLong = !noCollapse && reasoning.length > previewLen;
+
+  // 整轮折叠开关：流式期间始终展开；完整思考过程结束且超长时折叠为整轮预览。
+  const [collapsed, setCollapsed] = useState(false);
+  useEffect(() => {
+    if (!isStreaming && wholeLong) {
+      setCollapsed(true);
+    } else {
+      setCollapsed(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isStreaming, wholeLong]);
+
   if (blocks.length === 0) return null;
 
-  const lastIdx = blocks.length - 1;
-  // 流式期间仅展开最近若干段，更早的段落折叠为预览：
-  // 防止思考内容无限增长时全量展开渲染导致主线程冻结（DOM 爆炸死亡螺旋）
+  // 流式期间仅展示最近若干段：防止思考内容无限增长时全量渲染导致
+  // 主线程冻结（DOM 爆炸死亡螺旋）。非流式完成态也设上限防止超长一次性渲染。
   const STREAMING_EXPANDED_BLOCKS = 3;
-  const streamingCollapseBefore = isStreaming
-    ? Math.max(0, blocks.length - STREAMING_EXPANDED_BLOCKS)
-    : 0;
-
-  // 流式期间仅渲染最近 MAX_STREAMING_BLOCKS 段：思考无限增长时 DOM 节点数被
-  // 限制在常量级，配合 ReasoningBlock 的内容级 memo，每次 thinking 更新只重渲染
-  // 新增的少量段落，主线程始终可响应（冻结根因的最终防线）。
-  // 非流式完成态也设上限，防止超长思考一次性渲染过多 DOM 节点导致卡顿。
-  const MAX_STREAMING_BLOCKS = 30;
   const MAX_FINAL_BLOCKS = 500;
-  const renderStart = isStreaming
-    ? Math.max(0, blocks.length - MAX_STREAMING_BLOCKS)
+  const renderStartEffective = isStreaming
+    ? Math.max(0, blocks.length - STREAMING_EXPANDED_BLOCKS)
     : Math.max(0, blocks.length - MAX_FINAL_BLOCKS);
-  const skippedCount = renderStart;
-  const renderedBlocks = renderStart > 0 ? blocks.slice(renderStart) : blocks;
+  const visibleBlocks = blocks.slice(renderStartEffective);
+  const showCursor = isStreaming && visibleBlocks.length > 0;
+  const skipNotice = renderStartEffective > 0
+    ? isStreaming
+      ? `前 ${renderStartEffective} 段思考已折叠（流式期间仅展示最近 ${STREAMING_EXPANDED_BLOCKS} 段）`
+      : `前 ${renderStartEffective} 段思考已略去（超过 ${MAX_FINAL_BLOCKS} 段的旧段落不渲染）`
+    : null;
+
+  // 完成态 + 超长 + 收起 → 整轮折叠为单一预览块（保留字符数由设置控制）
+  if (!isStreaming && wholeLong && collapsed) {
+    const previewText = stripEmptyLinkRefs(reasoning.slice(0, previewLen) + "…");
+    return (
+      <div className="mb-2">
+        <div className="reasoning-block border-l-2 border-accent/40 rounded-r-md flex items-start gap-1">
+          <button
+            type="button"
+            className="mt-[7px] text-text-tertiary hover:text-accent transition-colors shrink-0"
+            onClick={() => setCollapsed(false)}
+            aria-label="展开此思考过程"
+          >
+            <FiChevronRight className="w-3 h-3" />
+          </button>
+          <div className="flex-1 min-w-0 py-1 pr-1">
+            <div className="text-[11px] font-medium text-text-tertiary select-none uppercase tracking-wide mb-0.5">
+              思考过程
+            </div>
+            <div className="whitespace-pre-wrap break-words text-text-secondary text-xs leading-[1.6]">
+              {previewText}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="mb-2 space-y-1.5">
       <div className="flex items-center gap-1 text-[11px] font-medium text-text-tertiary select-none uppercase tracking-wide">
-        <FiChevronRight className="w-3 h-3" />
-        <span>思考过程</span>
+        {!isStreaming && wholeLong ? (
+          <button
+            type="button"
+            className="flex items-center gap-1 hover:text-accent transition-colors"
+            onClick={() => setCollapsed(true)}
+            aria-label="收起此思考过程"
+          >
+            <FiChevronDown className="w-3 h-3" />
+            <span>思考过程</span>
+          </button>
+        ) : (
+          <>
+            <FiChevronRight className="w-3 h-3" />
+            <span>思考过程</span>
+          </>
+        )}
       </div>
-      {skippedCount > 0 && (
-        <div className="text-[11px] text-text-tertiary pl-2.5 select-none">
-          {isStreaming
-            ? `前 ${skippedCount} 段思考已折叠（流式期间仅展示最近 ${MAX_STREAMING_BLOCKS} 段）`
-            : `前 ${skippedCount} 段思考已折叠（仅展示最近 ${MAX_FINAL_BLOCKS} 段）`}
-        </div>
+      {skipNotice && (
+        <div className="text-[11px] text-text-tertiary pl-2.5 select-none">{skipNotice}</div>
       )}
-      {renderedBlocks.map((block, idx) => {
-        const absIdx = renderStart + idx;
-        return (
-          <ReasoningBlock
-            key={absIdx}
-            block={block}
-            streaming={isStreaming}
-            showCursor={isStreaming && absIdx === lastIdx}
-            forceCollapsed={absIdx < streamingCollapseBefore}
-            reasoningPreviewLen={reasoningPreviewLen}
-          />
-        );
-      })}
+      {visibleBlocks.map((block, idx) => (
+        <ReasoningBlock
+          key={renderStartEffective + idx}
+          block={block}
+          showCursor={showCursor && idx === visibleBlocks.length - 1}
+        />
+      ))}
     </div>
   );
 });

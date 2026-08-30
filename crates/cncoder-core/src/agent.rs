@@ -5549,7 +5549,24 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         if repo_map.is_empty() {
-            debug!("Codegraph 仓库符号地图为空（无顶级符号）");
+            // 即便仓库符号地图为空（首次索引尚未完成 / 项目无可解析符号），
+            // 也仍注入 CodeGraph 使用引导，确保模型在代码探索时始终优先选用
+            // codegraph_* 工具而非默认 grep/search_files/read_file —— 此前这里
+            // 直接 return 会导致该引导整体丢失，模型因此从不调用 codegraph。
+            debug!("Codegraph 仓库符号地图为空（无可用符号），仍注入使用引导");
+            let guidance_only = format!(
+                "--- 仓库符号地图 (空) ---\n\
+                 \n\
+                 ⚠️  CodeGraph 已就绪（会话自动索引 + 运行时监听自动增量同步）！全部 codegraph_* 工具可用：\n\
+                 \n\
+                 - 定位：codegraph_search / codegraph_explore / codegraph_node\n\
+                 - 影响面：codegraph_callers / codegraph_callees / codegraph_impact / codegraph_trace / codegraph_find_path\n\
+                 - 重构清理：codegraph_references / rename_symbol / extract_function / codegraph_dead_code / codegraph_circular\n\
+                 \n\
+                 处理代码问题时优先用这些工具定位与评估，比 grep/search_files 更高效精准，切忌跳过它直接 read_file。\n\
+                 若当前返回为空，说明索引仍在构建，可稍后再查或改用手动 codegraph_sync。\n"
+            );
+            self.context.builder_mut().set_repo_map_summary(guidance_only);
             return;
         }
 
@@ -8622,14 +8639,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 original_len,
                 self.messages.len()
             );
+            // 内部自愈：为不配对的 tool_calls 补占位 tool_result，保证消息结构对
+            // API 合法（否则请求会被拒）。纯后台修复，仅记日志，不再作为可见
+            // Warning 推给聊天窗（用户无需看到"68 → 70 条消息"这类内部信息）。
             warn!("{}", msg);
-            let _ = self
-                .event_tx
-                .send(AgentStreamEvent::Warning(format!(
-                    "[消息历史修复] {}",
-                    msg
-                )))
-                .await;
         }
     }
 

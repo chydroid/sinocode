@@ -456,7 +456,11 @@ impl ToolRegistry {
                     "start_line": {"type": "integer", "description": "1-based 行号，用于多匹配时缩小搜索范围"},
                     "replace_all": {"type": "boolean", "description": "是否替换所有匹配（默认 false，多匹配时需配合 start_line 或设为 true）"}
                 },
-                "required": ["old_str", "new_str"]
+                // required 置空：executor 通过 get_old_str_arg/get_new_str_arg 同时接受
+                // old_str/new_str 与别名 old_string/new_string。若在此强制 old_str/new_str，
+                // 模型使用别名 old_string/new_string 时会在参数校验层被立即拒绝（dur=0），
+                // 导致 edit 从未到达 executor。缺失参数时由 executor 给出 "缺少必需参数 old_str (或 old_string)" 的清晰错误。
+                "required": []
             })),
         )?;
 
