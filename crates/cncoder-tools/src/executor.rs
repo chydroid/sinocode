@@ -4516,21 +4516,26 @@ async fn execute_edit_file(
                 new_content.replace_range(start..end, new_str);
                 write_edit_file(&full_path, &new_content)?;
             } else {
+                let matches_info = collect_match_contexts(&content, old_str, 2);
                 return Err(ToolError::ExecutionFailed {
                     tool: "edit_file".to_string(),
                     message: format!(
-                        "在文件 '{}' 中找到 {} 处匹配，在指定行号 {} 附近找到 {} 处匹配，old_str 必须唯一匹配",
-                        full_path.display(), match_count, start, range_match_count
+                        "在文件 '{}' 中找到 {} 处匹配，在指定行号 {} 附近找到 {} 处匹配，old_str 必须唯一匹配。\n\
+                         所有匹配位置:\n{}\n\
+                         建议：提供更长的 old_str 包含前后文，或使用 replace_all=true 替换所有匹配",
+                        full_path.display(), match_count, start, range_match_count, matches_info
                     ),
                 });
             }
         } else {
+            let matches_info = collect_match_contexts(&content, old_str, 2);
             return Err(ToolError::ExecutionFailed {
                 tool: "edit_file".to_string(),
                 message: format!(
-                    "在文件 '{}' 中找到 {} 处匹配，old_str 必须唯一匹配。可以提供 start_line 参数缩小搜索范围",
-                    full_path.display(),
-                    match_count
+                    "在文件 '{}' 中找到 {} 处匹配，old_str 必须唯一匹配。\n\
+                     匹配位置:\n{}\n\
+                     建议：提供 start_line 参数缩小搜索范围，或使用 replace_all=true 替换所有匹配",
+                    full_path.display(), match_count, matches_info
                 ),
             });
         }
@@ -5223,6 +5228,53 @@ async fn execute_multi_edit(
 ///
 /// 若 `edit_transaction_callback` 未配置，退化为非事务模式：
 /// 逐文件应用替换，任一失败时已写入的文件不会回滚（行为同多次 edit_file 串行调用）。
+/// 收集子串在文件内容中的所有匹配位置及上下文
+///
+/// 返回格式为每个匹配一组行号和该匹配所在行前后 ±N 行上下文。
+/// 帮助 LLM 在 old_str 不唯一时快速定位所有匹配点，自行选择更长的唯一匹配串。
+fn collect_match_contexts(content: &str, pattern: &str, context_lines: usize) -> String {
+    let mut result = String::new();
+    let lines: Vec<&str> = content.lines().collect();
+    let mut match_starts = Vec::new();
+    let mut search_from = 0;
+
+    while let Some(pos) = content[search_from..].find(pattern) {
+        let abs_pos = search_from + pos;
+        match_starts.push(abs_pos);
+        search_from = abs_pos + pattern.len();
+        if search_from >= content.len() {
+            break;
+        }
+    }
+
+    for (idx, &pos) in match_starts.iter().enumerate() {
+        // 将 byte 位置转为行号
+        let byte_to_line = |byte_pos: usize| -> usize {
+            content[..byte_pos].chars().filter(|&c| c == '\n').count() + 1
+        };
+        let line_no = byte_to_line(pos);
+        result.push_str(&format!("  匹配 #{} (行 {}):\n", idx + 1, line_no));
+
+        // 输出上下文行
+        let start_line = line_no.saturating_sub(1).saturating_sub(context_lines);
+        let end_line = std::cmp::min(line_no.saturating_sub(1) + context_lines + 1, lines.len());
+        for (li, line) in lines[start_line..end_line].iter().enumerate() {
+            let cur_line_no = start_line + li + 1;
+            let marker = if cur_line_no == line_no { ">>" } else { "  " };
+            // 截断过长行
+            let display = if line.chars().count() > 120 {
+                format!("{}...(行过长，已截断)", line.chars().take(120).collect::<String>())
+            } else {
+                line.to_string()
+            };
+            result.push_str(&format!("  {} L{}: {}\n", marker, cur_line_no, display));
+        }
+        result.push_str("  -----\n");
+    }
+
+    result
+}
+
 /// 此时阶段一仍提供"先校验全部 old_str 再开始写入"的弱原子性保证。
 ///
 /// 对同一文件的多处替换：阶段一用 HashMap 聚合，按 multi_edit 风格在内存中串行应用，
@@ -5326,20 +5378,30 @@ async fn execute_multi_file_edit(
                 return Err(ToolError::ExecutionFailed {
                     tool: "multi_file_edit".to_string(),
                     message: format!(
-                        "文件 '{}' 第 {} 处编辑: 未找到 old_str（原子性失败，未写入任何文件）",
+                        "文件 '{}' 第 {} 处编辑: 未找到 old_str。\n\
+                         建议：先用 search_content 或 read_file 确认当前文件实际内容，\
+                         可能文件已被其他修改更新（原子性失败，未写入任何文件）。\n\
+                         尝试匹配:\n```\n{}\n```",
                         file_display,
-                        sub_idx + 1
+                        sub_idx + 1,
+                        old_str.chars().take(200).collect::<String>()
                     ),
                 });
             }
             if match_count > 1 {
+                // 收集每个匹配的位置和上下文
+                let matches_info = collect_match_contexts(&content, old_str, 3);
                 return Err(ToolError::ExecutionFailed {
                     tool: "multi_file_edit".to_string(),
                     message: format!(
-                        "文件 '{}' 第 {} 处编辑: old_str 在文件中有 {} 处匹配，必须唯一匹配（原子性失败，未写入任何文件）",
+                        "文件 '{}' 第 {} 处编辑: old_str 在文件中有 {} 处匹配，必须唯一匹配。\n\
+                         匹配位置:\n{}\n\
+                         建议：使用更长/更具体的 old_str（包含前后文）来唯一定位目标行，\
+                         或拆分为多次 edit_file 调用（原子性失败，未写入任何文件）",
                         file_display,
                         sub_idx + 1,
-                        match_count
+                        match_count,
+                        matches_info
                     ),
                 });
             }
@@ -6504,7 +6566,63 @@ pub fn is_dangerous_command(command: &str) -> bool {
         return true;
     }
 
+    // PHP/Node/Python 内联脚本危险函数检测
+    // 这些语言的 -r/-e/-c/--eval/ -c "exec(...) 形式会执行任意代码，
+    // 检查是否包含语言级代码执行/命令执行危险函数。
+    if contains_inline_code_execution(&cmd_normalized) {
+        return true;
+    }
+
     false
+}
+
+/// 检测内联脚本（php -r / node -e / python -c 等）中的危险代码执行函数
+///
+/// 仅当命令以已知"执行内联代码"的解释器开关开头时才触发，
+/// 避免普通 shell 命令误杀。
+fn contains_inline_code_execution(cmd: &str) -> bool {
+    // 快速过滤：必须先匹配内联代码执行的解释器模式
+    let has_inline_mode = cmd.starts_with("php -r")
+        || cmd.starts_with("php -e")
+        || cmd.starts_with("python -c")
+        || cmd.starts_with("python3 -c")
+        || cmd.starts_with("node -e")
+        || cmd.starts_with("node --eval")
+        || cmd.starts_with("ruby -e")
+        || cmd.starts_with("perl -e");
+    if !has_inline_mode {
+        return false;
+    }
+
+    // 危险函数列表（语言无关，覆盖 PHP/Python/Node/Ruby/Perl 常见危险函数）
+    // 用 \b 词边界确保只匹配函数名，不匹配变量/字符串中的子串
+    static DANGER_FN_RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    let re = DANGER_FN_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?ix)
+            \beval\s*\(
+            | \bexec\s*\(
+            | \bshell_exec\s*\(
+            | \bpassthru\s*\(
+            | \bsystem\s*\(
+            | \bproc_open\s*\(
+            | \bpopen\s*\(
+            | \bpcntl_exec\s*\(
+            | \bos\.system\s*\(
+            | \bos\.popen\s*\(
+            | \bsubprocess\.call\s*\(
+            | \bsubprocess\.Popen\s*\(
+            | \bchild_process\.exec\s*\(
+            | \bchild_process\.spawn\s*\(
+            | \bchild_process\.fork\s*\(
+            ",
+        )
+        .ok()
+    });
+    match re {
+        Some(r) => r.is_match(cmd),
+        None => false,
+    }
 }
 
 /// 将复合命令按链式操作符（&&、||、;、|）拆分为子命令列表。
@@ -18257,5 +18375,34 @@ mod tests {
         assert!(content.contains("需要用户输入"), "应包含提示: {}", content);
         assert!(content.contains("1. 创建新项目"), "应包含选项 1: {}", content);
         assert!(content.contains("3. 其它（请说明）"), "应包含选项 3: {}", content);
+    }
+
+    #[test]
+    fn test_php_r_not_dangerous() {
+        // 诊断 php -r 被误杀的根因：测试 PHP 常见函数名是否会命中正则
+        let test_cases: Vec<(&str, bool)> = vec![
+            // 安全的 php -r 不应被拦截
+            (r#"php -r "require 'vendor/autoload.php'; echo 'hello';"#, false),
+            (r#"php -r "echo PHP_VERSION;"#, false),
+            (r#"php -r "$pdo = new PDO('mysql:host=localhost'); echo 'ok';"#, false),
+            (r#"php -r "$db = new mysqli('localhost','root','','test'); echo 'ok';"#, false),
+            (r#"php -r "require 'config.php'; echo json_encode(['a'=>1]);""#, false),
+            (r#"php -r "$r = file_get_contents('http://localhost'); echo $r;""#, false),
+            (r#"php -r "$c = curl_init('http://test'); curl_exec($c); curl_close($c);""#, false),
+            // 含 eval 应被拦截
+            (r#"php -r "eval($_GET['x']);""#, true),
+            // 含 exec PHP 函数（执行外部命令）应被拦截
+            (r#"php -r "exec('rm -rf /tmp/test');""#, true),
+            // 含 shell_exec 应被拦截
+            (r#"php -r "shell_exec('whoami');""#, true),
+            // system PHP 函数应被拦截
+            (r#"php -r "system('ls -la');""#, true),
+        ];
+        for (cmd, expect_danger) in test_cases {
+            let actual = is_dangerous_command(cmd);
+            let status = if actual == expect_danger { "OK" } else { "MISMATCH" };
+            eprintln!("{} expect={} actual={} | {}", status, expect_danger, actual, cmd.chars().take(100).collect::<String>());
+            assert_eq!(actual, expect_danger, "命令: {}", cmd);
+        }
     }
 }
