@@ -9596,9 +9596,32 @@ async fn rewind_to_round(
         .await
         .map_err(|e| format!("加载会话失败: {}", e))?;
 
-    // message_count 为创建该轮检查点时的对话消息数（含该轮用户消息），
-    // 回退后应保留 message_count - 1 条（即去掉该轮用户消息及其后的全部消息）
-    let truncate_to = round_info.message_count.saturating_sub(1);
+    // 计算该轮的回退截断点。
+    // 注意：round_info.message_count 是【Agent 内部完整消息数】（含系统提示、
+    // CodeGraph/repo_map/记忆等注入的 system 消息），它远大于 GUI 会话里真正持久化的
+    // user/assistant/tool 消息数。直接用 `message_count - 1` 截断会话消息会导致：
+    //   - 截断点大概率 > 会话消息总数 → Vec::truncate 什么都不做，
+    //     于是"回退"只回滚了文件，对话历史一条没变（表现为按钮"没完全实现"）；
+    //   - 若截断点落在更尾部轮次，还会误删后续轮次的消息。
+    // 正确做法：以该轮检查点快照中【非 system（会话可见）】消息数为准，
+    // 再减 1 去掉本轮用户消息本身，即为回退后应保留的条数。
+    let checkpoint = manager
+        .get_checkpoint(&round_info.checkpoint_id)
+        .await
+        .map_err(|e| format!("读取回退检查点对话快照失败: {}", e))?;
+    let session_visible_count = checkpoint
+        .conversation_snapshot
+        .iter()
+        .filter(|m| {
+            m.get("role")
+                .and_then(|r| r.as_str())
+                .map(|r| r != "system")
+                .unwrap_or(false)
+        })
+        .count();
+    let truncate_to = session_visible_count
+        .saturating_sub(1)
+        .min(data.messages.len());
     let original_len = data.messages.len();
     let mut new_data = data.clone();
     new_data.messages.truncate(truncate_to);

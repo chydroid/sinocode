@@ -1643,7 +1643,7 @@ const TaskProgressBar = memo(function TaskProgressBar({ agent }: { agent: AgentA
   return (
     <div
       ref={barRef}
-      className="shrink-0 border-t border-border/40 bg-surface z-10"
+      className="shrink-0 border-t border-border bg-surface z-10"
     >
       <button
         type="button"
@@ -4195,7 +4195,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       </div>
       {/* 任务进度折叠条：吸附于聊天内容显示区域的最下一行（消息列表底部、输入框上方） */}
       <TaskProgressBar agent={agent} />
-      <div className="border-t border-border/40 p-2">
+      <div className="border-t border-border p-2">
         {/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理 */}
         {steerItems.length > 0 && (
           <div className="mb-2 max-h-32 overflow-auto rounded border border-border/60 bg-surface/40">

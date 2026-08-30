@@ -1,10 +1,10 @@
 [package]
 name = "cncoder-cli"
-version = "1.0.175"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
 description = "CnCoder CLI：终端交互界面、命令解析"
-authors = ["CnCoder Team"]
-license = "Apache-2.0"
 repository = "https://github.com/cncoder-community/cncoder"
 
 # CLI 是二进制 crate

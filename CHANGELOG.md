@@ -4,6 +4,42 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.176] - 2026-08-30
+
+### R35 修复：microcompact 启发式压缩导致 LLM 反复重读文件 / edit_file 失败
+
+**根因**：`microcompact_tool_output` 原先按行数做启发式分策略压缩——
+- 策略1 用裸关键词（"匹配"/"match"/"found"）判定搜索结果并压缩，任何含这些词的普通命令输出（如测试日志"考场密码匹配"）都会被误判成搜索结果显示"[微压缩: N 行 → N 行]"
+- 策略2 对命令输出只保留尾部 N 行，显示"[前 N 行已省略]"
+- 更关键：read_file 经 `optimize_tool_result_content` 优化后，`[FILE_READ_META:]` 被重写为 `[META:]` 形式，而跳过标记列表不含 `[META:`，导致 read_file 输出漏出保护，同样被压缩成几行
+
+模型收到残缺/被标"已压缩"的文件内容后误判"文件被压缩"，于是反复按行/按匹配重读同一文件；又因看不到精确行内容，edit_file 的 old_str 对不上而多次失败。
+
+**修复**：
+- **删除**策略1（search 只留匹配行）和策略2（命令只留尾部）两类启发式按行压缩，统一改为"结构化输出永不压缩 + 其余内容 12000 字符上限截断"兜底，逻辑单一、不再误分类
+- `TOOL_OUTPUT_SKIP_MARKERS` 补充 `"[META:"`（覆盖 optimize 后重写的 read_file 元信息）与 `"[FILE_SEARCH_META"`（search 结果属结构化输出），确保 read_file / search 输出完整保留
+- 新增回归测试：optimize 后 `[META:` 的 read_file 输出、带 `[FILE_SEARCH_META` 的搜索结果、含"匹配"关键词的普通命令输出均不被压缩；命令输出仅超 12000 字符才截断
+
+### R36 严重修复：工具参数含中文 JSON 被截断时 try_fix_truncated_json panic
+
+**现象**：Agent 调用 read_file（参数 `intent:"读取Paper模型"` 等含中文）后崩溃，日志：`Agent 运行失败: 内部错误: Agent 运行时发生 panic: start byte index 72 is not a char boundary; it is inside '范' (bytes 71..74 of string)`。
+
+**根因**：`try_fix_truncated_json` 从后往前修复截断的工具调用 JSON 时，按**字节**回退（`for end in (1..=bytes.len()).rev()`），再执行 `&trimmed[..end]` 切片。当参数含多字节 UTF-8 中文/emoji 时，`end` 会落在某个中文字符中间，`&s[..end]` 直接 panic。**与上下文长度/Ctx 计算无关**（压缩刚做过、远未超限），是纯粹的字节-字符边界错误。
+
+**修复**：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 改为用 `floor_char_boundary(end - 1)` 逐**字符**回退，确保切片始终落在合法字符边界。新增回归测试（含中文参数 JSON 回退不 panic + 纯 ASCII 修复逻辑不被破坏）。
+
+### R36 修复："回退到本轮聊天之前"按钮未完全实现（对话历史不截断）
+
+**现象**：点击用户消息左侧的回退按钮，文件被回滚了，但对话历史一条都删不掉，且可能误删后续轮次。
+
+**根因**：`rewind_to_round` 用 `round_info.message_count - 1` 截断会话消息。但 `message_count` 是 **Agent 内部完整消息数**（含系统提示 + CodeGraph/repo_map/记忆等注入的 system 消息），远大于 GUI 会话真正持久化的 user/assistant/tool 消息数。截断点 ≥ 会话消息总数，`Vec::truncate` 什么都不做 → 对话记录始终不减少。
+
+**修复**：[lib.rs](file://e:/develop/cncoder/gui/src-tauri/src/lib.rs) 改为：读取该轮检查点的 `conversation_snapshot`，统计其中**非 system（会话可见）**消息数，再减 1 去掉本轮用户消息本身，得到正确的回退截断点（并 clamp 到会话消息总数）。
+
+### 改进：任务进度条边框调暗
+
+任务进度条上下的两条横线从 `border-border/40` 调暗为 `border-border`，与输入框四周的线条颜色一致。
+
 ## [CLI/GUI 1.0.175] - 2026-08-30
 
 ### R30 严重修复：GUI 恢复会话时所有消息时间戳重置为"打开时间"

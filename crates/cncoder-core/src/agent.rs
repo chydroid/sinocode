@@ -98,15 +98,24 @@ fn try_fix_truncated_json(input: &str) -> Option<String> {
     }
 
     // 尝试逐步修复：从后向前删除字符，直到找到有效 JSON
-    // 这处理了 JSON 在任意位置被截断的情况
-    let bytes = trimmed.as_bytes();
-    for end in (1..=bytes.len()).rev() {
+    // 这处理了 JSON 在任意位置被截断的情况。
+    // 特别注意：必须逐字符（而非逐字节）回退。若工具调用参数含多字节 UTF-8
+    // 字符（中文/emoji，如图片或路径、intent 字段），按字节回退会让 `end` 落在
+    // 字符中间，`&trimmed[..end]` 直接 panic
+    // （实测报错：start byte index 72 is not a char boundary; it is inside '范'）。
+    let mut end = trimmed.len();
+    loop {
         let candidate = &trimmed[..end];
         // 尝试补全闭合括号
         let fixed = complete_json_brackets(candidate);
         if serde_json::from_str::<serde_json::Value>(&fixed).is_ok() {
             return Some(fixed);
         }
+        if end == 0 {
+            break;
+        }
+        // 回退到前一个字符边界（跳过可能被截断的多字节字符）
+        end = trimmed.floor_char_boundary(end - 1);
     }
 
     None
@@ -19109,6 +19118,26 @@ mod tests {
         let sig = "fn short()";
         let result = AgentLoop::truncate_signature_safe(sig, 80);
         assert_eq!(result, sig);
+    }
+
+    /// Bug C3 回归测试：含多字节 UTF-8 的工具参数 JSON 被截断时，
+    /// try_fix_truncated_json 不应 panic（逐字节回退切片会落在中文字符中间）。
+    #[test]
+    fn test_try_fix_truncated_json_multibyte_no_panic() {
+        // 复现真实崩溃：read_file 参数含中文 intent，JSON 不完整。
+        // 旧实现按字节回退 `&trimmed[..end]`，会在 '范'/'型' 等中文字符中间
+        // 触发 "start byte index XX is not a char boundary" panic。
+        let input =
+            "{\"file_path\":\"E:\\\\csip-php\\\\src\\\\Models\\\\Paper.php\",\"intent\":\"读取Paper模型";
+        // 无论是否成功修复，都绝不允许 panic。
+        let result = std::panic::catch_unwind(|| try_fix_truncated_json(input));
+        assert!(result.is_ok(), "不应 panic");
+
+        // 纯 ASCII 版本仍能正常工作（保证原修复逻辑未被破坏）
+        let ascii = "{\"path\":\"/foo\"}junk";
+        let r = try_fix_truncated_json(ascii);
+        // junk 被去掉后得到 {"path":"/foo"} 应为有效 JSON
+        assert_eq!(r.as_deref(), Some("{\"path\":\"/foo\"}"), "应剔除尾部 junk 并修复");
     }
 
     /// Bug C3 回归测试：恰好等于阈值的签名不截断

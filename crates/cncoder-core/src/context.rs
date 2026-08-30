@@ -766,6 +766,12 @@ const DEFAULT_SYSTEM_PROMPT: &str = r#"你是 CnCoder，一个专业的 AI 编�
 7. **绝不自我重复**：任何内容只输出一次
 8. **控制输出规模**：精简到完成任务所需最小篇幅
 9. **避免重复读取**：read_file 返回 [META: xxx, COMPLETE] 标记，status=COMPLETE 时禁止再次读取同一文件
+10. **读文件前先探测大小/行数，按阈值选策略**（R36）：读取任意文件之前，先用 `get_file_info` 查看文件大小（返回"大小: N 字节"）：
+    - **大小 > 128K 字节**：禁止直接 read_file，直接用 RAG 分片检索（`file_index` 查看结构 + `search_in_file`/`grep_search` 按关键词定位 + 必要时 `read_file_lines` 按行号范围读取）
+    - **大小 ≤ 128K 字节**：改用 `count_lines` 获取行数，再按行数决定策略：
+        - 行数 **≤ 800**：直接 `read_file` 读取，**无需额外提示**
+        - 行数 **> 800**：先 `file_index` 查看结构，再读取具体行范围
+        - 行数 **> 3000**：强制走 RAG 分片检索（file_index + search_in_file + read_file_lines），不要整文件 read_file
 
 ## 输出格式
 
@@ -2596,6 +2602,45 @@ impl ContextManager {
     /// 对中文等多字节文本语义不一致。重命名为 `max_result_bytes` 明确语义，
     /// 保持向后兼容（pub API 不变，仅文档+参数名调整）。
     #[allow(clippy::ptr_arg)]
+    /// R32 工具输出跳过标记（与 microcompact_tool_output 共享）
+    ///
+    /// 这些工具的输出是**结构化、LLM 依赖其精确格式做决策**的：
+    /// - read_file: LLM 依赖 FILE_READ_META 里的 total_lines / status 判断文件是否完整
+    /// - file_index: LLM 依赖符号树结构
+    /// - list_directory: LLM 依赖目录列表判断项目结构
+    /// - apply_patch: LLM 依赖 PATCH_RESULT 判断修改是否成功
+    /// - git diff / log / codegraph: 同理
+    ///
+    /// 对这些输出做 optimize（精简 META、移除行号）或截断会让 LLM 丢失
+    /// 关键决策信息，进而重复发起 read_file / 误判"文件被压缩了"。
+    /// R34: read_file 经 optimize 后 FILE_READ_META 会被重写为 "[META:" 形式
+    /// （见 recompile_file_read_meta），若跳过标记不含 "[META:" 则 read_file
+    /// 输出会漏出保护，被 microcompact 当普通命令压缩成几行，模型误判
+    /// "文件被压缩" 然后反复按行/按匹配反复重读同一文件。
+    /// 因此必须包含 "[META:"，确保 optimize 前后的 read_file 均不受压缩。
+    const TOOL_OUTPUT_SKIP_MARKERS: &[&str] = &[
+        "[FILE_READ_META:",
+        "[META:", // R34: 覆盖 optimize 后重写的 read_file 元信息标记
+        "[FILE_INDEX",
+        "[DIR_LISTING",
+        "[FILE_SEARCH_META", // R35: search 结果也是结构化输出，永不压缩
+        "[PATCH_RESULT",
+        "[GIT_DIFF",
+        "[GIT_LOG",
+        "[SYMBOL_GRAPH",
+        "[CALL_GRAPH",
+    ];
+
+    /// R32 检查工具输出是否应该跳过所有优化/截断
+    fn should_skip_tool_output_processing(text: &str) -> bool {
+        for marker in Self::TOOL_OUTPUT_SKIP_MARKERS {
+            if text.contains(marker) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn apply_tool_result_budget(
         messages: &mut Vec<ChatMessage>,
         max_result_bytes: usize,
@@ -2604,6 +2649,14 @@ impl ContextManager {
         for msg in messages.iter_mut() {
             if msg.role == "tool" {
                 let text = msg.content.as_text();
+
+                // R32 硬保障：结构化工具输出（read_file / file_index 等）
+                // 带 skip markers，完全跳过 optimize 和截断。
+                // 这些输出格式已紧凑，且 LLM 依赖 META 里的 total_lines / status
+                // 判断文件完整性，一旦优化丢失这些信息就会重复 read_file。
+                if Self::should_skip_tool_output_processing(&text) {
+                    continue;
+                }
 
                 // 关键修复：先优化工具结果格式，移除冗余的行号等格式信息
                 // read_file 输出格式: "{:>6}\t{}" 每行带行号，占大量 token
@@ -4530,78 +4583,28 @@ pub fn truncate_str_boundary(s: &str, max_bytes: usize) -> &str {
 
 /// 微压缩工具输出
 ///
-/// 对标 Claude Code 的 microcompactMessages 中的压缩逻辑。
-/// 根据输出内容类型采用不同策略：
-/// - 搜索结果：只保留匹配行
-/// - 命令输出：只保留最后 30 行
-/// - 通用内容：截断到 5000 字符
+/// R35 关键原则（替代昔日的"按行类压缩"）：
+/// 1. **结构化工具输出永不压缩**（read_file/log/diff/search 等）——
+///    TOOL_OUTPUT_SKIP_MARKERS 保护，含 optimize 后重写的 "[META:"。
+/// 2. **其余**所有工具输出统一走"字符上限截断"兜底，不再按行数分策略。
+///    旧版本曾按"行数多则保尾/保匹配行"进行策略1/2压缩，但这类启发式会
+///    误判普通输出（如含"匹配"的测试日志）并输出"[前N行已省略]"，模型
+///    随即误认为"文件被压缩"而反复按行/按匹配重读同一文件，反而更耗上下文。
+/// 3. 上限取足够高（12000 字符），正常小结果完全不动，只在极端膨胀时兜底。
 fn microcompact_tool_output(content: &str) -> String {
-    // R31 严重修复：read_file 等结构化工具输出跳过微压缩
-    //
-    // read_file 输出带 [FILE_READ_META: ...] 标记，包含完整文件内容和元信息。
-    // 旧策略 2（lines > 100 → 只保留最后 30 行）会把 500 行完整文件
-    // 砍成最后 30 行，导致 LLM 判断"文件被压缩了"然后重复读取。
-    // 同理，file_index / list_directory / apply_patch_result 等结构化
-    // 输出也不应该被粗暴微压缩。
-    // 用特征标记检测这些工具：
-    //   - read_file:        [FILE_READ_META:
-    //   - file_index:       [FILE_INDEX
-    //   - list_directory:   [DIR_LISTING
-    //   - apply_patch:      [PATCH_RESULT
-    //   - search:           search 结果通常较短，策略 1 能处理
-    let skip_markers = [
-        "[FILE_READ_META:",
-        "[FILE_INDEX",
-        "[DIR_LISTING",
-        "[PATCH_RESULT",
-        "[GIT_DIFF",
-        "[GIT_LOG",
-        "[SYMBOL_GRAPH",
-        "[CALL_GRAPH",
-    ];
-    for marker in &skip_markers {
+    // R31/R32/R35：read_file 等结构化工具输出跳过微压缩
+    // 与 ContextManager::TOOL_OUTPUT_SKIP_MARKERS 共享同一组标记，单一来源
+    for marker in ContextManager::TOOL_OUTPUT_SKIP_MARKERS {
         if content.contains(marker) {
             return content.to_string();
         }
     }
 
-    // 策略 1：search 结果 - 只保留匹配行
-    if content.contains("匹配") || content.contains("match") || content.contains("found") {
-        let lines: Vec<&str> = content.lines().collect();
-        if lines.len() > 50 {
-            let matches: Vec<&str> = lines
-                .iter()
-                .filter(|l| l.contains("匹配") || l.contains("match") || l.contains(":"))
-                .take(30)
-                .copied()
-                .collect();
-            if !matches.is_empty() {
-                return format!(
-                    "{}\n[微压缩: {} 行 → {} 行]",
-                    matches.join("\n"),
-                    lines.len(),
-                    matches.len()
-                );
-            }
-        }
-    }
-
-    // 策略 2：命令输出 - 只保留最后 30 行
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.len() > 100 {
-        let tail: Vec<&str> = lines.iter().rev().take(30).rev().copied().collect();
-        return format!(
-            "[前 {} 行已省略]\n{}",
-            lines.len().saturating_sub(30),
-            tail.join("\n")
-        );
-    }
-
-    // 策略 3：通用 - 截断到 5000 字符
-    if content.len() > 5000 {
-        let truncate_at = content_char_boundary(content, 5000);
+    // 兜底：通用字符截断到上限
+    if content.len() > 12000 {
+        let truncate_at = content_char_boundary(content, 12000);
         format!(
-            "{}...\n[微压缩: 原始 {} 字符]",
+            "{}...\n[工具输出已截断: 原始 {} 字符]",
             &content[..truncate_at],
             content.chars().count() // R13-F15: 显示字符数而非字节数
         )
@@ -5901,9 +5904,9 @@ mod tests {
 
     #[test]
     fn test_microcompact_messages_compresses_long_tool_output() {
-        // 创建一个超过 2000 字符的工具输出（超过 100 行）
-        let long_output: String = (0..150)
-            .map(|i| format!("第 {} 行输出内容", i))
+        // 创建一个超过 12000 字符的工具输出（R35：统一字符上限截断兜底）
+        let long_output: String = (0..3000)
+            .map(|i| format!("第 {} 行输出内容 这是一段较长的输出来触发字符截断限", i))
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -5977,9 +5980,10 @@ mod tests {
     }
 
     #[test]
-    fn test_microcompact_tool_output_search_results() {
-        // 搜索结果：包含 "match" 关键词，超过 50 行
-        let content: String = (0..80)
+    fn test_microcompact_tool_output_search_meta_never_compressed() {
+        // R35：search 结果带 [FILE_SEARCH_META: 标记，属于结构化输出，
+        // 由 TOOL_OUTPUT_SKIP_MARKERS 保护，永不压缩（旧策略1曾按行压缩）。
+        let content: String = (0..300)
             .map(|i| {
                 if i % 5 == 0 {
                     format!("match: 文件 {}: 匹配内容", i)
@@ -5989,35 +5993,117 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        let content = format!("{}\n[FILE_SEARCH_META: file='x', query='q', matches=60, total_lines=300]", content);
 
         let result = microcompact_tool_output(&content);
 
-        assert!(result.contains("微压缩"));
-        assert!(result.len() < content.len());
+        assert_eq!(result, content, "带 FILE_SEARCH_META 的搜索结果必须原样保留");
     }
 
     #[test]
-    fn test_microcompact_tool_output_long_command() {
-        // 命令输出：超过 100 行
-        let content: String = (0..150)
-            .map(|i| format!("输出行 {}", i))
+    fn test_microcompact_tool_output_command_output_with_keywords_never_compressed() {
+        // R35：普通命令输出含 "匹配/match/found" 关键词也绝不因行数压缩，
+        // 不再做启发式误判（此前的根因："考场密码匹配"测试日志被压成几行）。
+        let content: String = (0..200)
+            .map(|i| {
+                if i % 5 == 0 {
+                    format!("✅ 学生{} 考场密码匹配", i)
+                } else {
+                    format!("普通输出行 {}", i)
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
 
         let result = microcompact_tool_output(&content);
 
-        assert!(result.contains("已省略"));
+        assert_eq!(result, content, "普通命令输出不得再因行数被压缩");
+    }
+
+    #[test]
+    fn test_microcompact_tool_output_marked_read_file_after_optimize() {
+        // R34：read_file 经 optimize 后 FILE_READ_META 被重写为 [META: xxx, PARTIAL]
+        // 形式，必须同样被跳过标记保护，绝不能被压缩成几行，否则模型误判
+        // "文件被压缩" 反复按行/按匹配重读。
+        let content = format!(
+            "[META: test_output_current.txt, PARTIAL]\n{}",
+            (1..=600).map(|i| format!("{:>6}\tline {}", i, i)).collect::<Vec<_>>().join("\n")
+        );
+
+        let result = microcompact_tool_output(&content);
+
+        assert_eq!(result, content, "optimize 后的 [META: read_file 输出必须原样保留");
+    }
+
+    #[test]
+    fn test_microcompact_tool_output_long_command_char_limit() {
+        // R35：命令输出超过 12000 字符才被统一字符截断兜底，
+        // 不再按行数启发式压缩（旧策略2曾被误触发，模型误认"文件被压缩"）。
+        let content: String = (0..5000)
+            .map(|i| format!("输出行 {} 内容内容内容内容内容内容", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let result = microcompact_tool_output(&content);
+
+        assert!(result.contains("工具输出已截断"));
         assert!(result.len() < content.len());
+        assert!(result.len() < 13000, "截断后应控制在 12000+标记 附近");
+    }
+
+    #[test]
+    fn test_microcompact_tool_output_keeps_upto_200_lines() {
+        // R33/R34：200 行内的命令输出不再被压缩，避免模型误判「输出被压缩」
+        let content: String = (0..150)
+            .map(|i| format!("输出行 {}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = microcompact_tool_output(&content);
+        assert_eq!(result, content, "150 行命令输出应原样保留");
+    }
+
+    /// 构造一条 read_file 的完整结果：FILE_READ_META + 全部带行号内容
+    fn read_file_result(total_lines: usize) -> String {
+        let body: String = (1..=total_lines)
+            .map(|i| format!("{:>6}\tline {}", i, i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "[FILE_READ_META: file='test_full_exam.php', total_lines={}, read_range=1-{}, status=COMPLETE]\n{}",
+            total_lines, total_lines, body
+        )
+    }
+
+    #[test]
+    fn test_read_file_full_output_survives_microcompact() {
+        // R32 回归：read_file 完整结果（含 FILE_READ_META）绝不能被微压缩
+        let content = read_file_result(526); // 526 行，反应用户场景中的 test_full_exam.php
+        let result = microcompact_tool_output(&content);
+        assert_eq!(result, content, "read_file 完整输出必须原样保留");
+        assert!(result.contains("status=COMPLETE"));
+    }
+
+    #[test]
+    fn test_read_file_full_output_survives_tool_budget() {
+        // R32 回归：apply_tool_result_budget 对 read_file 输出必须跳过优化与截断
+        let content = read_file_result(526);
+        let mut msg = ChatMessage::tool_result("call_1", content.clone());
+        msg.name = Some("read_file".to_string());
+        let mut msgs = vec![msg];
+        ContextManager::apply_tool_result_budget(&mut msgs, 1000); // 预算远小于内容，仍须跳过
+        assert_eq!(msgs[0].content.as_text(), content, "read_file 输出不能被预算截断");
+        // 行号必须保留（行号是 LLM 定位编辑点的重要信息，不能被 optimize 移除）
+        assert!(msgs[0].content.as_text().contains("\tline 526"));
     }
 
     #[test]
     fn test_microcompact_tool_output_generic() {
-        // 通用内容：超过 5000 字符但不超过 100 行
-        let content = "a".repeat(8000);
+        // 通用内容：超过 12000 字符才截断（R35 统一字符上限兜底）
+        let content = "a".repeat(15000);
 
         let result = microcompact_tool_output(&content);
 
-        assert!(result.contains("微压缩"));
+        assert!(result.contains("工具输出已截断"));
         assert!(result.len() < content.len());
     }
 
