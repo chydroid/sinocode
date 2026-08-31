@@ -9999,11 +9999,16 @@ async fn clear_session_changes(
     Ok(())
 }
 
-/// 回滚到上一个检查点
+/// 回滚到上一个检查点（同时截断对话历史）
+///
+/// 回滚最近一次文件修改产生的检查点，恢复文件内容到检查点状态，
+/// 并将当前会话的对话历史截断到该检查点对应的轮次之前。
+/// 前端"回退到本轮会话之前状态"按钮调用此命令。
 #[tauri::command]
 async fn rewind_last_checkpoint(
     state: tauri::State<'_, Arc<AppState>>,
-) -> Result<RewindResultDto, String> {
+    session_id: String,
+) -> Result<RewindRoundResultDto, String> {
     // 先 clone Arc 释放读锁，避免跨 rewind 文件 I/O await 持有锁阻塞写者
     let callback = {
         let cp_callback = state.checkpoint_callback.read().await;
@@ -10013,21 +10018,82 @@ async fn rewind_last_checkpoint(
             .clone()
     };
     let manager = callback.manager();
-    let result = manager
+
+    // 1. 回滚文件到最近一个检查点
+    let file_result = manager
         .rewind_last()
         .await
-        .map_err(|e| format!("回滚失败: {}", e))?;
+        .map_err(|e| format!("文件回滚失败: {}", e))?;
 
-    Ok(RewindResultDto {
+    // 2. 加载回滚到的检查点，计算对话截断点
+    let checkpoint = manager
+        .get_checkpoint(&file_result.checkpoint_id)
+        .await
+        .map_err(|e| format!("读取检查点快照失败: {}", e))?;
+
+    // 截断逻辑同 rewind_to_round：用快照中非 system 消息数 - 1
+    let session_visible_count = checkpoint
+        .conversation_snapshot
+        .iter()
+        .filter(|m| {
+            m.get("role")
+                .and_then(|r| r.as_str())
+                .map(|r| r != "system")
+                .unwrap_or(false)
+        })
+        .count();
+    let truncate_to = session_visible_count.saturating_sub(1);
+
+    // 3. 加载当前会话并截断
+    let data = state
+        .session_store
+        .load(&session_id)
+        .await
+        .map_err(|e| format!("加载会话失败: {}", e))?;
+
+    let original_len = data.messages.len();
+    let effective_truncate = truncate_to.min(original_len);
+    let mut new_data = data.clone();
+    new_data.messages.truncate(effective_truncate);
+    new_data.updated_at = chrono::Utc::now();
+    // 清空旧的事件流，避免前端恢复出已回退掉的流式事件
+    new_data.events = None;
+    state
+        .session_store
+        .save_data(&new_data)
+        .await
+        .map_err(|e| format!("保存会话失败: {}", e))?;
+
+    // 4. 同步内存中的当前消息与事件缓存
+    {
+        let mut messages = state.current_messages.write().await;
+        messages.clear();
+        for msg in &new_data.messages {
+            messages.push(msg.clone());
+        }
+    }
+    state.current_events.write().await.clear();
+
+    tracing::info!(
+        "已回退到上一个检查点：消息 {} -> {} 条，恢复 {} 个文件，删除 {} 个文件",
+        original_len,
+        effective_truncate,
+        file_result.restored_files.len(),
+        file_result.deleted_files.len()
+    );
+
+    Ok(RewindRoundResultDto {
         success: true,
-        checkpoint_id: result.checkpoint_id.clone(),
-        restored_files: result.restored_files.clone(),
-        deleted_files: result.deleted_files.clone(),
+        round_index: checkpoint.meta.round_index.unwrap_or(0),
+        restored_message_count: effective_truncate,
+        restored_files: file_result.restored_files.clone(),
+        deleted_files: file_result.deleted_files.clone(),
         message: format!(
-            "已回滚到上一个检查点 {}：恢复 {} 个文件，删除 {} 个文件",
-            result.checkpoint_id,
-            result.restored_files.len(),
-            result.deleted_files.len()
+            "已回退：对话 {}→{} 条，恢复 {} 个文件，删除 {} 个文件",
+            original_len,
+            effective_truncate,
+            file_result.restored_files.len(),
+            file_result.deleted_files.len()
         ),
     })
 }

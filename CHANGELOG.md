@@ -4,6 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.187] - 2026-08-31
+
+### 回退到本轮会话之前状态
+
+- **输入框左侧新增回退按钮**（↺ 图标）：点击后弹出确认警告弹窗（"你确定要放弃本轮之后的所有变动，回退到本轮聊天之前的状态吗？"），确认后同时撤销最近一次检查点之后的所有文件修改（通过 git checkout 恢复）和截断对话历史（删除本轮及之后的所有消息）。（[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx#L4407-L4421)）
+- **后端 rewind_last_checkpoint 升级**：此前只回滚文件、不截断对话（前端调用后只恢复文件，聊天记录没变，体验上像"没实现"）；现新增 `session_id` 参数，参考 `rewind_to_round` 的截断逻辑，用检查点快照中的可见消息数 - 1 计算截断点，同时同步内存中的 messages 和 events，确保 UI 与后端状态一致。（[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs#L10002-L10099)）
+- **全链路已就绪，前端缺失是之前的"没实现"根因**：后端 checkpoint/rewind 体系（CheckpointManager、git 快照、rewind_to_round、轮次检查点注册表）已在之前的版本中实现并注册到 Tauri command 层，但前端没有任何 UI 入口调用，导致回退功能看起来"不存在"。本次补齐前端按钮 + 确认弹窗后才形成完整闭环。
+
 ## [CLI/GUI 1.0.186] - 2026-09-01
 
 ### CodeGraph 同步时机 + 使用率优化

@@ -1817,6 +1817,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 提示词优化状态
   const [isOptimizing, setIsOptimizing] = useState(false);
 
+  // 回退到本轮之前状态：确认弹窗 + 执行中状态
+  const [rewindConfirmOpen, setRewindConfirmOpen] = useState(false);
+  const [rewindBusy, setRewindBusy] = useState(false);
+
   // 右侧圆点导航当前高亮项：点击某圆点后高亮该项；随滚动实时更新；
   // 无点击或新增消息时默认高亮代表最新一轮（最后一个用户消息）的圆点。
   const [activeDot, setActiveDot] = useState(-1);
@@ -3130,6 +3134,30 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // runningSessionIdRef 在 done/error 事件处理中通过 agent.isRunning=false 间接清理。
   };
 
+  // ── 回退到上一个检查点：文件 + 对话历史一起撤销 ──
+  const handleRewindLast = useCallback(async () => {
+    if (rewindBusy) return;
+    setRewindBusy(true);
+    setRewindConfirmOpen(false);
+    try {
+      const result = await invoke<{ success: boolean; message: string }>(
+        "rewind_last_checkpoint",
+        { sessionId: activeSessionId }
+      );
+      if (!isMountedRef.current) return;
+      toast("success", result.message || "已回退");
+      // 重新加载当前会话（后端已截断并同步，前端重新拉取渲染）
+      const detail = await invoke<SessionDetail>("get_session", { id: activeSessionId });
+      await applyLoadedSession(detail);
+    } catch (e) {
+      if (!isMountedRef.current) return;
+      const msg = e instanceof Error ? e.message : String(e);
+      toast("error", `回退失败：${msg}`);
+    } finally {
+      setRewindBusy(false);
+    }
+  }, [rewindBusy, activeSessionId, applyLoadedSession]);
+
   // 插入 @ 引用候选项到 textarea
   const insertRefCandidate = (candidate: RefCandidate) => {
     const cursorPos = textareaRef.current?.selectionStart ?? input.length;
@@ -4377,6 +4405,21 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           {/* 底部工具栏：引用 / @ / 图片 / 模型选择 / 发送 */}
           <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between">
             <div className="flex items-center gap-1">
+              {/* 回退到本轮会话之前状态：撤销最近一次文件修改 + 截断对话 */}
+              <button
+                type="button"
+                onClick={() => setRewindConfirmOpen(true)}
+                disabled={agent.isRunning || rewindBusy}
+                className="p-1.5 rounded text-text-tertiary hover:text-error hover:bg-error/10 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                title={agent.isRunning ? "Agent 运行中无法回退" : "回退到本轮会话之前的状态（撤销文件修改 + 对话历史）"}
+                aria-label="回退到本轮之前"
+              >
+                {rewindBusy ? (
+                  <FiLoader className="w-4 h-4 animate-spin" />
+                ) : (
+                  <FiRotateCcw className="w-4 h-4" />
+                )}
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -4636,6 +4679,66 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           </div>
         )}
       </div>
+
+      {/* ── 回退确认弹窗 ── */}
+      {rewindConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 animate-fade-in"
+          onClick={() => !rewindBusy && setRewindConfirmOpen(false)}
+        >
+          <div
+            className="max-w-md w-full mx-4 rounded-lg border border-border bg-surface shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* 头部：警告图标 + 标题 */}
+            <div className="flex items-center gap-2 px-4 py-3 border-b border-border">
+              <FiAlertTriangle className="w-5 h-5 text-error shrink-0" />
+              <h3 className="font-semibold text-text">确认回退操作</h3>
+            </div>
+            {/* 内容：警告信息 */}
+            <div className="px-4 py-4 text-sm text-text-secondary leading-relaxed">
+              <p>
+                你确定要 <span className="text-error font-medium">放弃本轮之后的所有变动</span>，
+                回退到本轮聊天之前的状态吗？
+              </p>
+              <ul className="mt-2 ml-4 list-disc space-y-0.5 text-xs">
+                <li>项目文件将恢复到本轮之前的状态</li>
+                <li>本轮及之后的聊天记录将被删除</li>
+                <li>此操作 <span className="text-error font-medium">不可撤销</span></li>
+              </ul>
+            </div>
+            {/* 按钮区 */}
+            <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-border">
+              <button
+                type="button"
+                onClick={() => setRewindConfirmOpen(false)}
+                disabled={rewindBusy}
+                className="px-3 py-1.5 text-xs rounded text-text-secondary hover:text-text hover:bg-surface-hover transition-colors disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleRewindLast}
+                disabled={rewindBusy || agent.isRunning}
+                className="px-3 py-1.5 text-xs rounded bg-error text-white hover:bg-error/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5"
+              >
+                {rewindBusy ? (
+                  <>
+                    <FiLoader className="w-3 h-3 animate-spin" />
+                    回退中...
+                  </>
+                ) : (
+                  <>
+                    <FiRotateCcw className="w-3 h-3" />
+                    确认回退
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
