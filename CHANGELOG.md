@@ -4,6 +4,36 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.194] - 2026-09-01
+
+### 1:10 后聊天上下文工具调用持续失败根因修复（可恢复错误误触发"连续失败"硬停止）
+
+**Bug — 同一批次内多个可恢复参数错误把 `consecutive_tool_failures` 灌满，硬停止打断批次并孤儿化剩余工具调用**
+
+会话 `session_202609010108418610000`（GUI，01:10 起）实测：迭代 0 模型在同一批调用里发出 8 个 `todo_write`（参数格式错误，缺 `todos` 数组，顶层直接被塞了 `content/status/priority` 等）加 `list_directory`×2、`search_files`。工具执行返回 `InvalidArguments`（`"todos" is a required property`），但代码**无条件** `consecutive_tool_failures += 1`，5 次即达 `MAX_CONSECUTIVE_TOOL_FAILURES=5`，在 [agent.rs 并行路径](file:///E:/develop/cncoder/crates/cncoder-core/src/agent.rs#L12732) 触发硬 `break`（发 Error 事件"连续 5 次工具执行失败，已自动停止推理…"），本批次剩余 6 个 `tool_calls` 没有结果，被全局修复机制灌成 `[工具调用未完成：未收到有效的工具执行结果]` 占位。此后模型陷入"明明反复调工具却永远拿不到结果"的死循环，既有可恢复错误又与占位混在一起，会话彻底瘫痪。
+
+根因：`ToolErrorClass::is_recoverable()` （参数无效/文件不存在/工具不存在/瞬时错误）在设计上"由模型下一轮自我纠正、不记录断路器失败"，但 E2 连续失败计数却在**所有**失败分支无条件累加，二者自相矛盾——把本该自愈的可恢复错误当成致命连续失败。
+
+修复（agent.rs 全部 6 处 `consecutive_tool_failures += 1`）：
+- 仅当 `!error_class.is_recoverable()`（串行/并行 Ok=false 分支）或 `!recoverable`（Err 分支）时才递增连续失败计数；可恢复错误不再计入硬停止阈值，让错误作为 tool_result 反馈给模型自行纠正，批次内其余有效工具（如 `list_directory`/`search_files`）正常执行、成功后计数归零
+- 覆盖两套执行路径（并行工具路径、串行工具路径 + 另一 runner 的串行/并行两分支），保持行为一致
+
+效果：同一批次内多个可恢复参数错误不再把会话打挂；模型能读到真实工具结果并自愈继续任务。（真实网络/持久错误仍由断路器与连续失败阈值守护，避免 token 浪费）
+
+## [CLI/GUI 1.0.193] - 2026-09-01
+
+### /model 切换模型后 AgentLoop 仍绑定旧提供商导致工具调用持续失败（HTTP 431）
+
+**Bug — 切换模型后推理仍打到旧提供商（账号已封禁）**
+
+用户在 CLI 执行 `/model agnes-2.5-flash` 切换到 Agnes 后，`route_info` 正确显示"提供商: Agnes，模型: agnes-2.5-flash"，但真正的推理请求仍打到旧默认提供商 SCNet（账号已被封禁），持续返回 `HTTP 431 Account Suspension`，导致 AgentLoop 所有迭代（含工具调用）全部失败。
+
+根因：`try_create_agent_loop_with_reason` 用 `router.default_provider_name()` 决定绑定哪个 provider，**始终绑定固定默认提供商，完全忽略 `/model` 设置的用户模型覆盖**。于是 AgentLoop 的 ArrowLoop 请求走的是旧 provider 的 base_url，而 `route_info` 却显示新提供商，二者脱节。
+
+修复（router.rs、main.rs）：
+- 新增 `ModelRouter::resolve_agent_provider_name()`：优先返回"提供用户覆盖模型的提供商"（复用 `find_provider_for_model`，含非冷却期优先），否则才回退到默认提供商
+- `try_create_agent_loop_with_reason` 改用该方法选择绑定 AgentLoop 的提供商，确保 `/model` 切换后引擎真正请求新提供商
+
 ## [CLI/GUI 1.0.192] - 2026-09-01
 
 ### 跨轮"失忆"修复（任务规划丢失）+ 工具失败信息透传闭合 + CLI temperature 精度 400

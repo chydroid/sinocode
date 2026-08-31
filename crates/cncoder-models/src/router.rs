@@ -308,6 +308,32 @@ impl ModelRouter {
         )))
     }
 
+    /// 解析当前应生效的推理提供商（用于绑定 AgentLoop）
+    ///
+    /// 若用户通过 /model 覆盖了具体模型，则返回提供该模型的提供商；
+    /// 否则返回默认提供商。
+    ///
+    /// 修复 R27-BUG：此前 AgentLoop 始终绑定 `default_provider`，切换模型后
+    /// 实际请求仍打到旧提供商（如账号已封禁的 SCNet），而 route_info 却显示新
+    /// 提供商，导致用户误以为路由异常且持续收到旧提供商的错误（如 HTTP 431）。
+    pub fn resolve_agent_provider_name(&self) -> Option<String> {
+        if let Some(user_model) = self.config.user_override.as_deref() {
+            if user_model != AUTO_MODEL_SELECT {
+                if let Ok((name, _)) = self.find_provider_for_model(user_model) {
+                    tracing::info!(
+                        "AgentLoop 绑定提供商: {}（用户覆盖模型 {}）",
+                        name,
+                        user_model
+                    );
+                    return Some(name);
+                }
+            }
+        }
+        let fallback = self.default_provider_name().map(String::from);
+        tracing::info!("AgentLoop 绑定默认提供商: {:?}", fallback);
+        fallback
+    }
+
     /// 自动路由：根据任务复杂度选择最优模型
     ///
     /// 支持三种模式：

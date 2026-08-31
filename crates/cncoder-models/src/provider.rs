@@ -1433,7 +1433,7 @@ impl ModelProvider for OpenAiProvider {
             body["temperature"] = serde_json::json!(round_temperature(temperature));
         }
 
-        tracing::debug!("OpenAI API 请求: {} ({} 条消息)", request.model, request.messages.len());
+        tracing::debug!("OpenAI API 请求: {} ({} 条消息) URL={} base={}", request.model, request.messages.len(), url, self.config.base_url);
 
         let response = request_with_retry(
             &self.client,
@@ -1495,6 +1495,8 @@ impl ModelProvider for OpenAiProvider {
         if self.stream_options_ok.load(Ordering::Relaxed) && self.config.send_stream_options {
             body["stream_options"] = serde_json::json!({"include_usage": true});
         }
+
+        tracing::debug!("OpenAI API 流式请求 URL={} base={} tools={}", url, self.config.base_url, has_tools);
 
         let response_result = tokio::time::timeout(
             std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),

@@ -4761,7 +4761,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     tool_name, err_msg
                                 );
                             } else {
-                                self.state.consecutive_tool_failures += 1;
+                                // E2: 仅不可恢复错误才递增连续失败计数（可恢复错误由模型自我纠正）
+                                if !ToolErrorClass::from_error_message(&err_msg).is_recoverable() {
+                                    self.state.consecutive_tool_failures += 1;
+                                }
                                 // 借鉴 jcode `tool_cooldown`：记录失败，连续失败达阈值后进入冷却
                                 let cooldown_snap =
                                     crate::tool_cooldown::record_failure(tool_name, None, None);
@@ -4860,8 +4863,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 tool_name, e
                             );
                         } else {
-                            // E2: 工具执行错误（异常），递增连续失败计数
-                            self.state.consecutive_tool_failures += 1;
+                            // E2: 仅不可恢复错误才递增连续失败计数（可恢复错误由模型自我纠正）
+                            let err_msg = format!("{}", e);
+                            if !ToolErrorClass::from_error_message(&err_msg).is_recoverable() {
+                                self.state.consecutive_tool_failures += 1;
+                            }
 
                             // 借鉴 jcode `tool_cooldown`：记录异常失败
                             let cooldown_snap =
@@ -12750,8 +12756,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         self.state.circuit_breaker.record_failure();
                                     }
                                     // Bug H1 修复：并行工具路径遗漏 E2 计数。
-                                    // 工具执行失败时递增连续失败计数（与串行路径 7481 行一致）
-                                    self.state.consecutive_tool_failures += 1;
+                                    // 仅不可恢复错误才递增连续失败计数；可恢复错误（参数无效、文件
+                                    // 不存在、工具不存在等）可由模型自我纠正，若一并计入，同一批次内
+                                    // 多个可恢复错误会误触发"连续失败"硬停止，打断批次并把其余
+                                    // tool_calls 孤儿化成"[工具调用未完成]"占位，导致会话持续失败。
+                                    if !error_class.is_recoverable() {
+                                        self.state.consecutive_tool_failures += 1;
+                                    }
                                 }
                                 // R3 接入 parallelism_budget：记录工具结果用于自适应调整并行度。
                                 // 成功/失败都会更新 recent_success_rate，maybe_adapt 据此调整 current_concurrent。
@@ -12879,8 +12890,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     self.state.circuit_breaker.record_failure();
                                 }
                                 // Bug H1 修复：并行工具路径遗漏 E2 计数。
-                                // Err 分支同样递增连续失败计数（与串行路径 7685 行一致）
-                                self.state.consecutive_tool_failures += 1;
+                                // 仅不可恢复错误才递增连续失败计数（可恢复错误由模型自我纠正）
+                                if !recoverable {
+                                    self.state.consecutive_tool_failures += 1;
+                                }
 
                                 // R3 接入 parallelism_budget：Err 路径也记录失败，让自适应算法感知错误率。
                                 // 注意：权限拒绝路径已 continue 跳过，不会到达这里。
@@ -13141,8 +13154,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             if !error_class.is_recoverable() {
                                 self.state.circuit_breaker.record_failure();
                             }
-                            // E2: 工具执行失败，递增连续失败计数
-                            self.state.consecutive_tool_failures += 1;
+                            // E2: 工具执行失败，仅不可恢复错误才递增连续失败计数
+                            // （可恢复错误由模型自我纠正，不计入，避免同批次误触发硬停止）
+                            if !error_class.is_recoverable() {
+                                self.state.consecutive_tool_failures += 1;
+                            }
                         }
 
                         // 发送工具调用完成事件
@@ -13389,8 +13405,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             timestamp: chrono::Utc::now().to_rfc3339(),
                         });
 
-                        // E2: 工具执行错误（异常），递增连续失败计数 + Mistake Limits 检查
-                        self.state.consecutive_tool_failures += 1;
+                        // E2: 工具执行错误（异常），仅不可恢复错误才递增连续失败计数 +
+                        //     Mistake Limits 检查（可恢复错误由模型自我纠正，不计入）
+                        if !recoverable {
+                            self.state.consecutive_tool_failures += 1;
+                        }
                         if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
                             warn!(
                                 "连续工具失败达到上限 {}，终止当前迭代",

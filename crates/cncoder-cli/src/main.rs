@@ -737,11 +737,13 @@ impl ReplSession {
         plan_mode: bool,
         max_iterations: usize,
     ) -> Result<AgentLoop, String> {
+        // 优先绑定用户覆盖模型对应的提供商（如 /model 切换到的提供商），
+        // 避免 AgentLoop 始终绑定固定默认提供商导致切模型后请求仍打到旧提供商
         let provider_name = router
-            .default_provider_name()
+            .resolve_agent_provider_name()
             .ok_or_else(|| "未配置默认模型提供商".to_string())?;
         let provider = router
-            .get_provider(provider_name)
+            .get_provider(&provider_name)
             .ok_or_else(|| format!("提供商 '{}' 的 API 密钥未配置或无效", provider_name))?
             .clone();
 
